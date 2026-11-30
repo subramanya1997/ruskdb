@@ -1,0 +1,22 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "ruskdb",
+  "main": "src/index.js",
+  "compatibility_date": "2026-11-30",
+  "observability": { "enabled": true },
+  "containers": [
+    {
+      "class_name": "RuskdbNode",
+      "scheduling_policy": "durable_object",
+      "images": {
+        "base": { "dockerfile": "../../Dockerfile" }
+      }
+    }
+  ],
+  "durable_objects": {
+    "bindings": [{ "name": "NODE", "class_name": "RuskdbNode" }]
+  },
+  "exports": {
+    "RuskdbNode": { "type": "durable-object", "storage": "sqlite" }
+  }
+}

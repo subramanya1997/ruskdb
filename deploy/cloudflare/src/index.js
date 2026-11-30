@@ -1,0 +1,95 @@
+// Runs one RuskDB node in a Cloudflare Container and forwards every request
+// to it. The node keeps all data in R2, so the container holds only caches
+// and can be stopped and restarted freely.
+//
+// Secrets (set with `wrangler secret put`):
+//   RUSKDB_STORAGE          r2://<account-id>/<bucket>/<prefix>
+//   AWS_ACCESS_KEY_ID       R2 API token, access key id
+//   AWS_SECRET_ACCESS_KEY   R2 API token, secret
+//   RUSKDB_ADMIN_KEY        root admin key for the API and console
+import { DurableObject } from "cloudflare:workers";
+
+const PORT = 8080;
+// The container is billed while it runs. After this long without a request
+// it stops; the next request starts it again and it reloads from R2.
+const IDLE_TIMEOUT_MS = 15 * 60 * 1000;
+// 1 vCPU, 6 GiB. Memory is the block cache, so it bounds the index size
+// that can be served without reading R2 on the query path.
+const INSTANCE = "standard-2";
+const CACHE_MB = "4096";
+
+export class RuskdbNode extends DurableObject {
+  starting;
+
+  constructor(ctx, env) {
+    super(ctx, env);
+    if (ctx.container.running) {
+      void ctx.blockConcurrencyWhile(() => ctx.container.setInactivityTimeout(IDLE_TIMEOUT_MS));
+    }
+  }
+
+  async fetch(request) {
+    // Concurrent requests share one startup and readiness check.
+    this.starting ??= this.startAndWait().finally(() => {
+      this.starting = undefined;
+    });
+    await this.starting;
+    const url = new URL(request.url);
+    url.protocol = "http:";
+    url.host = "container";
+    const forwarded = new Request(url, request);
+    forwarded.headers.delete("host");
+    return this.ctx.container.getTcpPort(PORT).fetch(forwarded);
+  }
+
+  async startAndWait() {
+    const container = this.ctx.container;
+    if (!container.running) {
+      const env = this.env;
+      for (const name of ["RUSKDB_STORAGE", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "RUSKDB_ADMIN_KEY"]) {
+        if (!env[name]) throw new Error(`secret ${name} is not set`);
+      }
+      container.start({
+        image: container.images.base,
+        instance: INSTANCE,
+        // The node reaches R2 over its public S3 endpoint.
+        enableInternet: true,
+        env: {
+          RUSKDB_STORAGE: env.RUSKDB_STORAGE,
+          AWS_ACCESS_KEY_ID: env.AWS_ACCESS_KEY_ID,
+          AWS_SECRET_ACCESS_KEY: env.AWS_SECRET_ACCESS_KEY,
+          RUSKDB_ADMIN_KEY: env.RUSKDB_ADMIN_KEY,
+          RUSKDB_CACHE_MB: CACHE_MB,
+        },
+      });
+    }
+    await container.setInactivityTimeout(IDLE_TIMEOUT_MS);
+    const port = container.getTcpPort(PORT);
+    let lastError;
+    for (let attempt = 0; attempt < 150; attempt++) {
+      try {
+        const response = await port.fetch("http://container/_cluster/health", { signal: AbortSignal.timeout(1000) });
+        await response.body?.cancel();
+        if (response.ok) return;
+        lastError = new Error(`health check returned ${response.status}`);
+      } catch (error) {
+        lastError = error;
+      }
+      await scheduler.wait(200);
+    }
+    throw new Error("RuskDB did not become ready", { cause: lastError });
+  }
+}
+
+export default {
+  async fetch(request, env) {
+    try {
+      return await env.NODE.getByName("primary").fetch(request);
+    } catch (error) {
+      return Response.json(
+        { error: { type: "node_unavailable", reason: String(error?.message ?? error) }, status: 503 },
+        { status: 503 },
+      );
+    }
+  },
+};

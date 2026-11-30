@@ -1,0 +1,10 @@
+target
+bench
+docs
+deploy
+.git
+.github
+.wrangler
+.env
+.env.*
+*.md

@@ -1,0 +1,7 @@
+{
+  "name": "ruskdb-cloudflare",
+  "private": true,
+  "type": "module",
+  "scripts": { "deploy": "wrangler deploy" },
+  "devDependencies": { "wrangler": "^4.169.1" }
+}

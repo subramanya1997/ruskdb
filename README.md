@@ -97,6 +97,11 @@ cargo run --release -p ruskdb-bench -- --steps 1000000,5000000 --latency-ms 60 -
 The benchmark writes a Markdown and JSON report to `bench/reports/`. Pass
 `--url http://localhost:9200` to run the same load against Elasticsearch.
 
+## Hosting
+
+[deploy/cloudflare](deploy/cloudflare) runs a node on Cloudflare Containers
+behind a Worker, with data in R2.
+
 ## Documents
 
 - [Architecture](docs/ARCHITECTURE.md)

@@ -41,7 +41,7 @@ struct ServeArgs {
     commit_interval_ms: u64,
 
     /// Memory for the block cache, in MiB.
-    #[arg(long, default_value_t = 1024)]
+    #[arg(long, env = "RUSKDB_CACHE_MB", default_value_t = 1024)]
     cache_mb: u64,
 
     /// Cache block size, in KiB.

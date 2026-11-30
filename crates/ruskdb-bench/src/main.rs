@@ -401,7 +401,12 @@ async fn ingest(
                     client.send(reqwest::Method::POST, &format!("/{INDEX}/_bulk"), Some(body)).await?;
                 latencies.push(sent.elapsed());
                 if response["errors"] == true {
-                    bail!("bulk request reported item errors");
+                    let first = response["items"]
+                        .as_array()
+                        .and_then(|items| items.iter().find_map(|item| item["index"].get("error")))
+                        .cloned()
+                        .unwrap_or_default();
+                    bail!("bulk request reported item errors, first: {first}");
                 }
                 source_bytes += source as u64;
             }

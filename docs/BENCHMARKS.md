@@ -225,6 +225,32 @@ waits on the bucket.
 - These are at 1M documents. At 20M, local-disk numbers above show most
   queries at 1-3 ms and the phrase query at 66 ms.
 
+## Hosted on Cloudflare Containers
+
+One node on a `standard-2` instance (1 vCPU, 6 GiB), data in R2, reached
+through a Worker; 200,000 documents; client on a laptop.
+
+| | Measured |
+|---|---:|
+| Container cold start (first request) | 6.7 s |
+| Bulk ingest | 6,340 docs/s |
+| Single write, acknowledged | 1.8 s |
+| Engine time: word search, aggregation, suggestions | 0-1 ms |
+| Engine time: typo-tolerant search, corrections | 2-3 ms |
+| Engine time: ten newest, phrase | 7-13 ms |
+| Storage requests made by those queries | 0 (1 for the phrase) |
+| Round trip from the laptop, connection reused | 68-89 ms |
+
+- **Engine time is in the 0-13 ms range on one small core**, with no bucket
+  reads on the query path.
+- **The round trip is network**: laptop to Cloudflare to the container and
+  back. A caller in the same region, or logic moved into the Worker, is what
+  would shorten it; the engine is not the bottleneck.
+- **Ingest is CPU-bound here** (one vCPU builds the index). A single write
+  waits about a second for the commit interval plus the uploads.
+- An earlier run stopped at 140,000 documents on an item error that the
+  benchmark did not record; the rerun completed. The cause is unknown.
+
 ## Scaling behaviour
 
 Native run, warm, 32 ingest clients.

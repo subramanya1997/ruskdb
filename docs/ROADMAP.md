@@ -82,7 +82,8 @@ From the side-by-side benchmark. The first round took broad queries from 4-20x b
 - [x] Splits preloaded into the cache and manifests refreshed in the background, so queries make no bucket requests
 - [ ] Disk (NVMe) cache tier, so preloading works for indexes larger than memory
 - [ ] Rate limits and per-key index restrictions
-- [ ] Hosted deployment (container image, TLS, a node close to the bucket)
+- [x] Hosted deployment on Cloudflare Containers (`deploy/cloudflare`, `Dockerfile`)
+- [ ] Find the cause of the unexplained item error seen once during hosted ingest
 
 ## M4: Text analysis and relevance
 
