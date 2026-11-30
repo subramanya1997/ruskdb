@@ -200,3 +200,29 @@ async fn two_nodes_can_ingest_into_the_same_index() {
     let manifest = a.metastore.refresh("logs").await.unwrap();
     assert_eq!((manifest.splits.len(), manifest.num_docs()), (6, 60));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn splits_have_one_segment_unless_configured_otherwise() {
+    async fn cold_gets(single_segment: bool) -> u64 {
+        let cluster = TestCluster::with(Default::default(), |c| {
+            c.writer_threads = 4;
+            c.writer_memory_bytes = 4 * (20 << 20);
+            c.single_segment_splits = single_segment;
+        });
+        cluster.create_index(logs_config("logs")).await;
+        cluster.ingest_lines("logs", LogGenerator::new(12).docs(4000)).await.unwrap();
+        assert_eq!(cluster.metastore.refresh("logs").await.unwrap().num_docs(), 4000);
+        cluster.storage.clear_cache();
+        cluster.search.clear_readers().await;
+        let before = cluster.storage.stats().gets;
+        let found = cluster
+            .search("logs", json!({ "query": { "term": { "level": "error" } }, "size": 0 }))
+            .await
+            .unwrap();
+        assert!(found.total > 0);
+        cluster.storage.stats().gets - before
+    }
+    // Four indexing threads produce several segments; merged into one, a
+    // cold query makes no more requests than the multi-segment split.
+    assert!(cold_gets(true).await <= cold_gets(false).await);
+}

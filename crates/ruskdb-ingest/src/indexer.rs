@@ -17,7 +17,8 @@ use ruskdb_storage::Storage;
 use tantivy::merge_policy::NoMergePolicy;
 use tantivy::schema::Schema;
 use tantivy::{Index, IndexWriter, TantivyDocument};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::task::JoinSet;
 
 use crate::IngestConfig;
 
@@ -69,9 +70,18 @@ pub(crate) fn merge_time_range(a: Option<(i64, i64)>, b: Option<(i64, i64)>) -> 
 }
 
 /// Runs until every sender is dropped, then flushes what is pending.
+///
+/// Commits run as separate tasks, so the indexer keeps accepting documents
+/// into a new batch while earlier ones are built and uploaded. The number in
+/// flight is bounded; when the bound is reached the indexer stops reading
+/// its queue, which pushes back on callers.
 pub(crate) async fn run(ctx: IndexerContext, mut rx: mpsc::Receiver<Batch>) {
+    let ctx = Arc::new(ctx);
+    let permits = Arc::new(Semaphore::new(ctx.config.max_inflight_commits.max(1)));
+    let mut inflight: JoinSet<()> = JoinSet::new();
     let mut pending: Option<Pending> = None;
     loop {
+        while inflight.try_join_next().is_some() {}
         let deadline = pending.as_ref().map(|p| p.deadline);
         let message = match deadline {
             Some(deadline) => tokio::select! {
@@ -91,18 +101,31 @@ pub(crate) async fn run(ctx: IndexerContext, mut rx: mpsc::Receiver<Batch>) {
                     continue;
                 }
             }
-            Some(None) => {
-                if let Some(p) = pending.take() {
-                    commit(&ctx, p).await;
-                }
-                return;
-            }
+            Some(None) => break,
             None => {} // deadline reached
         }
         if let Some(p) = pending.take() {
-            commit(&ctx, p).await;
+            start_commit(&ctx, &permits, &mut inflight, p).await;
         }
     }
+    if let Some(p) = pending.take() {
+        start_commit(&ctx, &permits, &mut inflight, p).await;
+    }
+    while inflight.join_next().await.is_some() {}
+}
+
+async fn start_commit(
+    ctx: &Arc<IndexerContext>,
+    permits: &Arc<Semaphore>,
+    inflight: &mut JoinSet<()>,
+    pending: Pending,
+) {
+    let permit = permits.clone().acquire_owned().await.expect("semaphore is never closed");
+    let ctx = ctx.clone();
+    inflight.spawn(async move {
+        commit(&ctx, pending).await;
+        drop(permit);
+    });
 }
 
 async fn add(ctx: &IndexerContext, pending: &mut Option<Pending>, batch: Batch) -> Result<()> {
@@ -201,11 +224,19 @@ async fn publish(
 ) -> Result<CommitReport> {
     let started = Instant::now();
     let path = dir.to_path_buf();
+    let single_segment = ctx.config.single_segment_splits;
     let built = tokio::task::spawn_blocking(move || {
         let mut writer = Arc::try_unwrap(writer)
             .map_err(|_| Error::Internal("index writer still shared at commit".into()))?;
-        writer.commit().map_err(|e| Error::Index(e.to_string()))?;
-        drop(writer);
+        let err = |e: tantivy::TantivyError| Error::Index(e.to_string());
+        writer.commit().map_err(err)?;
+        if single_segment {
+            let segments = writer.index().searchable_segment_ids().map_err(err)?;
+            if segments.len() > 1 {
+                writer.merge(&segments).wait().map_err(err)?;
+            }
+        }
+        writer.wait_merging_threads().map_err(err)?;
         build_split(&path)
     })
     .await

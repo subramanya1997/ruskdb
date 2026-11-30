@@ -31,6 +31,13 @@ pub struct IngestConfig {
     pub max_batch_bytes: usize,
     pub writer_threads: usize,
     pub writer_memory_bytes: usize,
+    /// Merge each split down to one segment before uploading it. Costs
+    /// indexing CPU; saves object-store requests on every cold query, which
+    /// pays one chain of reads per segment.
+    pub single_segment_splits: bool,
+    /// Splits being built and uploaded at once, per index. Ingest continues
+    /// into a new batch meanwhile; at the limit it applies backpressure.
+    pub max_inflight_commits: usize,
     /// Scratch space for building splits. Holds nothing durable.
     pub data_dir: PathBuf,
     /// Merge small splits in the background after commits.
@@ -47,6 +54,8 @@ impl Default for IngestConfig {
             max_batch_bytes: 256 << 20,
             writer_threads: threads,
             writer_memory_bytes: threads * (128 << 20),
+            single_segment_splits: true,
+            max_inflight_commits: 2,
             data_dir: std::env::temp_dir().join("ruskdb"),
             compaction: Some(MergePolicy::default()),
             retired_grace: Duration::from_secs(300),
@@ -119,7 +128,7 @@ struct Inner {
     config: IngestConfig,
     indexers: Mutex<HashMap<String, Arc<IndexerHandle>>>,
     commits: mpsc::UnboundedSender<CommitReport>,
-    compacting: Mutex<std::collections::HashSet<String>>,
+    compacting: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 #[derive(Clone)]
@@ -145,7 +154,7 @@ impl IngestService {
                 let Some(inner) = weak.upgrade() else { break };
                 let service = IngestService { inner };
                 tokio::spawn(async move {
-                    if let Err(error) = service.compact(&report.index).await {
+                    if let Err(error) = service.compact_if_idle(&report.index).await {
                         tracing::warn!(index = %report.index, %error, "compaction failed");
                     }
                 });
@@ -241,17 +250,31 @@ impl IngestService {
     }
 
     /// Runs merges until the policy has nothing left to do, then deletes
-    /// expired retired splits. At most one compaction per index at a time.
+    /// expired retired splits. One compaction runs per index at a time; this
+    /// waits for one already in progress, so when it returns the index is
+    /// settled as of the call.
     pub async fn compact(&self, index: &str) -> Result<Vec<MergeReport>> {
         let Some(policy) = self.inner.config.compaction.clone() else {
             return Ok(Vec::new());
         };
-        if !self.inner.compacting.lock().insert(index.to_string()) {
-            return Ok(Vec::new());
-        }
-        let result = self.compact_locked(index, &policy).await;
-        self.inner.compacting.lock().remove(index);
-        result
+        let slot = self.compaction_slot(index);
+        let _held = slot.lock().await;
+        self.compact_locked(index, &policy).await
+    }
+
+    /// Like [`compact`](Self::compact), but does nothing if a compaction is
+    /// already running: that run will see the same manifest.
+    async fn compact_if_idle(&self, index: &str) -> Result<()> {
+        let Some(policy) = self.inner.config.compaction.clone() else {
+            return Ok(());
+        };
+        let slot = self.compaction_slot(index);
+        let Ok(_held) = slot.try_lock() else { return Ok(()) };
+        self.compact_locked(index, &policy).await.map(|_| ())
+    }
+
+    fn compaction_slot(&self, index: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.inner.compacting.lock().entry(index.to_string()).or_default().clone()
     }
 
     async fn compact_locked(&self, index: &str, policy: &MergePolicy) -> Result<Vec<MergeReport>> {

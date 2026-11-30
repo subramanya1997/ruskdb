@@ -265,39 +265,32 @@ impl SearchService {
         include_source: bool,
         ranking: &Ranking,
     ) -> Result<Vec<Hit>> {
-        let mut by_split: HashMap<usize, Vec<(usize, DocAddress)>> = HashMap::new();
-        for (position, (_, split, doc)) in page.iter().enumerate() {
-            by_split.entry(*split).or_default().push((position, *doc));
-        }
-        let fetches = by_split.into_iter().map(|(split, docs)| {
-            let searcher = searchers[&split].clone();
+        // One task per document: each load is an independent read from the
+        // split, so on a cold cache they wait on the bucket concurrently
+        // instead of one after another.
+        let fetches = page.iter().enumerate().map(|(position, (_, split, address))| {
+            let searcher = searchers[split].clone();
             let ctx = ctx.clone();
+            let address = *address;
             async move {
                 tokio::task::spawn_blocking(move || {
                     let mapper = ctx.builder.mapper();
-                    docs.into_iter()
-                        .map(|(position, address)| {
-                            let doc: TantivyDocument =
-                                searcher.doc(address).map_err(|e| Error::Index(e.to_string()))?;
-                            let text =
-                                |field| doc.get_first(field).and_then(|v| v.as_str()).map(str::to_owned);
-                            let id = text(mapper.id_field()).unwrap_or_default();
-                            let source = match (include_source, text(mapper.source_field())) {
-                                (true, Some(raw)) => {
-                                    Some(RawValue::from_string(raw).map_err(Error::internal)?)
-                                }
-                                _ => None,
-                            };
-                            Ok((position, id, source))
-                        })
-                        .collect::<Result<Vec<_>>>()
+                    let doc: TantivyDocument =
+                        searcher.doc(address).map_err(|e| Error::Index(e.to_string()))?;
+                    let text = |field| doc.get_first(field).and_then(|v| v.as_str()).map(str::to_owned);
+                    let id = text(mapper.id_field()).unwrap_or_default();
+                    let source = match (include_source, text(mapper.source_field())) {
+                        (true, Some(raw)) => Some(RawValue::from_string(raw).map_err(Error::internal)?),
+                        _ => None,
+                    };
+                    Ok::<_, Error>((position, id, source))
                 })
                 .await
                 .map_err(join_err)?
             }
         });
         let mut loaded: Vec<(usize, String, Option<Box<RawValue>>)> =
-            futures::future::try_join_all(fetches).await?.into_iter().flatten().collect();
+            futures::future::try_join_all(fetches).await?;
         loaded.sort_by_key(|(position, ..)| *position);
         Ok(loaded
             .into_iter()

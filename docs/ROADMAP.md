@@ -8,39 +8,55 @@ Each milestone ends in something runnable and measured. See
 - [x] Cargo workspace, crate boundaries, `ruskdb serve` answering `GET /`
 - [x] Architecture and roadmap
 
-## M1: Single-node vertical slice
+## M1: Single-node vertical slice (done)
 
 Goal: index documents and search them, with the bucket as the only state.
 
-- [ ] `ruskdb-common`: mapping types (text, keyword, long, double, boolean, date), error type, config
-- [ ] `ruskdb-storage`: `object_store` wrapper for local filesystem, S3, and R2; range reads
-- [ ] `ruskdb-metastore`: versioned manifest, put-if-absent commit, retry on conflict
-- [ ] `ruskdb-split`: bundle format with footer and room for non-Tantivy files; tantivy `Directory` over range reads
-- [ ] `ruskdb-ingest`: group commit, build split, upload, publish; ack after publish
-- [ ] `ruskdb-search`: `match`, `term`, `range`, `bool`, `match_all`; top-k merge across splits
-- [ ] `ruskdb-server`: create/delete index, `_bulk`, `_doc`, `_search`, `_count`
-- [ ] Integration tests against local filesystem and MinIO
-- [ ] Benchmark harness: ingest throughput, query latency (cold and warm), requests per query, against Elasticsearch on the same dataset
+- [x] `ruskdb-common`: mapping types (text, keyword, long, double, boolean, date), error type
+- [x] `ruskdb-storage`: `object_store` wrapper for local filesystem, S3, and R2; range reads
+- [x] `ruskdb-metastore`: versioned manifest, put-if-absent commit, retry on conflict
+- [x] `ruskdb-split`: bundle format with footer; tantivy `Directory` over range reads
+- [x] `ruskdb-ingest`: group commit, build split, upload, publish; ack after publish
+- [x] `ruskdb-search`: `match`, `match_phrase`, `term`, `terms`, `ids`, `range`, `exists`, `bool`, `query_string`; top-k merge across splits
+- [x] `ruskdb-server`: create/get/delete index, `_bulk`, `_doc`, `_search`, `_count`, `_cat/indices`
+- [x] Structured logs: access log with request ids, commit and merge reports, slow-query log, JSON format
+- [x] Test suite per crate (113 tests), shared test kit, CI with rustfmt and clippy
+- [x] Benchmark harness with Markdown and JSON reports; `--url` runs the same load against Elasticsearch
+- [ ] Integration tests against MinIO and a real R2 bucket
+- [ ] Elasticsearch run on the same machine and data, for a side-by-side comparison
+- [x] Single-segment splits and pipelined commits (both from benchmark findings, see [BENCHMARKS.md](BENCHMARKS.md))
 
 ## M2: Cold-read performance
 
 Goal: a cold query on a large index costs a handful of GETs.
 
-- [ ] Hotcache in the split tail; split open in one request
-- [ ] Query warm-up: fetch all needed byte ranges in one concurrent batch
-- [ ] Block cache: memory tier, then NVMe tier with size bound
-- [ ] Coalescing of adjacent and concurrent range reads
-- [ ] Split pruning by timestamp range, tag fields, per-field min/max
-- [ ] Early termination for time-sorted queries; counts from the manifest
+- [x] Hotcache in the split tail; split open in one request
+- [x] Block cache, memory tier
+- [x] Coalescing of adjacent blocks into one range read
+- [x] Split pruning by timestamp range
+- [x] Counts of everything answered from the manifest
+- [x] Per-query I/O accounting in the response and logs
+- [x] Concurrent document fetch for the final hits
+- [ ] Query warm-up: fetch all needed byte ranges in one concurrent batch (the largest remaining cold-latency win; needs Tantivy's async read path)
+- [ ] Deduplication of concurrent requests for the same block
+- [ ] NVMe cache tier with size bound
+- [ ] Pruning by tag fields and per-field min/max
+- [ ] Early termination for time-sorted queries; progressive search over many splits
 - [ ] Per-split partial result cache
-- [ ] Per-query I/O accounting exposed in the response and metrics
+- [ ] Approximate hit counts (`track_total_hits`), so top-k queries can skip instead of counting every match
+- [ ] Zero-copy reads for ranges spanning several cache blocks
+- [ ] Docstore compression with zstd, to shrink the index below source size
 
 ## M3: Compaction and lifecycle
 
-- [ ] Tiered merge policy within time windows
-- [ ] Atomic replace of merged splits in the manifest
-- [ ] Retention policies; deferred deletion of unreferenced objects
-- [ ] Manifest garbage collection and checkpointing
+- [x] Tiered merge policy with a maturity cut-off
+- [x] Atomic replace of merged splits in the manifest
+- [x] Deferred deletion of merged-away split objects after a grace period
+- [ ] Merges restricted to time windows
+- [ ] Retention policies
+- [ ] Manifest garbage collection, fenced against stalled writers
+- [ ] Manifest as checkpoint plus delta log; metastore behind a trait
+- [ ] Backpressure on merge backlog
 
 ## M4: Text analysis and relevance
 
@@ -61,10 +77,10 @@ Goal: filtered approximate nearest-neighbour search with a cold query in single-
 
 - [ ] `dense_vector` mapping; vectors stored full-precision in the split
 - [ ] Brute-force exact search with SIMD (baseline and fallback for small splits)
-- [ ] `ruskdb-vector`: k-means training at split build, clustered index files, centroids in the hotcache
+- [ ] `ruskdb-vector`: k-means training on mature splits only, clustered index files, centroids in the hotcache
 - [ ] 1-bit quantization with full-precision rerank
 - [ ] Filter bitmap shared with the text query; planner picks brute force for selective filters
-- [ ] Retrain and rebuild at compaction
+- [ ] Filter-aware cluster selection (probe the nearest clusters that contain matches)
 - [ ] `knn` search option; reciprocal rank fusion and weighted linear fusion
 - [ ] Rescore hook for external rerankers
 - [ ] Benchmarks: recall against latency and GETs per query, on standard ANN datasets, with and without filters
@@ -74,13 +90,16 @@ Goal: filtered approximate nearest-neighbour search with a cold query in single-
 - [ ] Primary-key lookup by `_id`
 - [ ] Delete by `_id` and by query through tombstones, applied at merge
 - [ ] Update by `_id` as delete plus insert
-- [ ] WAL objects: ack after one PUT, index asynchronously; crash recovery by replay
+- [ ] WAL objects: one per node per interval shared by all indexes; ack after one PUT; crash recovery by replay
+- [ ] Queries read the unindexed WAL tail, so splits can be cut every 10-60 s
+- [ ] WAL keys fenced by epoch with put-if-absent
 
 ## M7: Elasticsearch compatibility
 
-- [ ] Aggregations: `terms`, `date_histogram`, `histogram`, `range`, metrics, percentiles
-- [ ] `sort`, `search_after`, `_source` filtering
-- [ ] `query_string`, `exists`, `prefix`, `wildcard`, `function_score`
+- [x] Aggregations: `terms`, `date_histogram`, `histogram`, `range`, metrics, percentiles (through Tantivy)
+- [x] `sort` on one field, `query_string`, `exists`
+- [ ] Multi-key `sort`, `search_after`, `_source` filtering
+- [ ] `prefix`, `wildcard`, `function_score`
 - [ ] `_msearch`, `_cat/indices`, index templates, dynamic mapping
 - [ ] Compatibility test suite driven by the official ES clients
 
@@ -89,7 +108,8 @@ Goal: filtered approximate nearest-neighbour search with a cold query in single-
 - [ ] Role flags: indexer, searcher, compactor
 - [ ] Searcher fan-out with rendezvous hashing for cache affinity
 - [ ] Prefetch of newly published splits
-- [ ] Indexer ownership through manifest epochs (fencing)
+- [ ] Indexer ownership through manifest epochs (fencing); one committer per index
+- [ ] Bounded-load hashing with spill to a secondary searcher; gradual ramp-in of new nodes
 - [ ] Node discovery; autoscaling signals
 - [ ] Sharded ingest for indexes too large for one indexer
 

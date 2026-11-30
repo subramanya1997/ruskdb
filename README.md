@@ -1,17 +1,82 @@
 # RuskDB
 
 A search engine with an Elasticsearch-compatible API that keeps all durable
-state in an object store (Cloudflare R2, S3). Written in Rust.
+state in an object store (Cloudflare R2, S3, or a local directory). Written
+in Rust on top of [Tantivy](https://github.com/quickwit-oss/tantivy).
 
-Status: design and skeleton. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
-and [docs/ROADMAP.md](docs/ROADMAP.md).
+Nodes are stateless: memory and local disk are caches. An acknowledged write
+is already in the bucket and already searchable.
 
-## Run
+**Status: early.** The single-node engine works and is tested. Text analysis
+options, synonyms, vector search, updates and deletes, and multi-node
+operation are designed but not built. See the [roadmap](docs/ROADMAP.md).
+
+## Try it
 
 ```bash
-cargo run -p ruskdb-server -- serve
+cargo run --release -p ruskdb-server -- serve --storage ./data
 ```
 
 ```bash
-curl localhost:9200
+curl -XPUT localhost:9200/logs -d '{"mappings":{"properties":{"message":{"type":"text"},"level":{"type":"keyword"},"ts":{"type":"date"}}},"settings":{"timestamp_field":"ts"}}'
 ```
+
+```bash
+printf '{"index":{}}\n{"message":"connection refused by upstream","level":"error","ts":"2026-11-30T10:00:00Z"}\n' | curl -XPOST localhost:9200/logs/_bulk --data-binary @-
+```
+
+```bash
+curl localhost:9200/logs/_search -d '{"query":{"match":{"message":"upstream"}}}'
+```
+
+For R2, set `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` to an R2 API
+token and pass `--storage r2://<account-id>/<bucket>/<prefix>`. For S3, use
+`--storage s3://<bucket>/<prefix>` with the usual `AWS_*` variables.
+
+## What works
+
+- **Indexes**: create, get, delete; `text`, `keyword`, `long`, `double`, `boolean`, `date` fields.
+- **Ingest**: `_bulk` and `_doc`, with per-item errors.
+- **Queries**: `match`, `match_phrase`, `term`, `terms`, `ids`, `range`, `exists`, `bool`, `query_string`.
+- **Results**: relevance or single-field sort, paging, `_source` on or off.
+- **Aggregations**: `terms`, `histogram`, `date_histogram`, `range`, `avg`, `sum`, `min`, `max`, `stats`, percentiles.
+- **Storage**: one object per split, opened in a single request; time-range pruning from the manifest; background compaction.
+- **Operations**: structured logs (`--log-format json`), request ids, slow-query log, per-query I/O accounting.
+
+## Layout
+
+| Crate | Responsibility |
+|---|---|
+| `ruskdb-common` | Errors, index config and mappings |
+| `ruskdb-storage` | Object store access, block cache, request accounting |
+| `ruskdb-metastore` | Manifest versions committed with put-if-absent |
+| `ruskdb-split` | Split file format, hotcache, Tantivy directory over object storage |
+| `ruskdb-ingest` | Group commit, split building, compaction |
+| `ruskdb-search` | Query DSL, split pruning, fan-out, merge |
+| `ruskdb-server` | REST API, logging, the `ruskdb` binary |
+| `ruskdb-testkit` | In-memory cluster and log generator for tests and benchmarks |
+| `ruskdb-bench` | Load generator and benchmark report |
+
+## Development
+
+```bash
+cargo test --workspace
+```
+
+```bash
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+```bash
+cargo run --release -p ruskdb-bench -- --steps 1000000,5000000 --latency-ms 60 --label my-run
+```
+
+The benchmark writes a Markdown and JSON report to `bench/reports/`. Pass
+`--url http://localhost:9200` to run the same load against Elasticsearch.
+
+## Documents
+
+- [Architecture](docs/ARCHITECTURE.md)
+- [Roadmap](docs/ROADMAP.md)
+- [Benchmarks](docs/BENCHMARKS.md)
+- [What existing systems teach us](docs/PRIOR_ART.md)

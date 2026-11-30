@@ -1,6 +1,11 @@
 # RuskDB architecture
 
-Status: proposal. Nothing below is implemented yet except the workspace skeleton.
+Status: the single-node engine is implemented and tested (storage, manifest,
+splits with hotcache, group-commit ingest, compaction, search, REST API).
+Text analysis, vector search, the write-ahead log, updates and distribution
+are designed below but not built. [ROADMAP.md](ROADMAP.md) tracks which is
+which, [PRIOR_ART.md](PRIOR_ART.md) explains where the design came from, and
+[BENCHMARKS.md](BENCHMARKS.md) has measurements.
 
 ## What it is
 
@@ -91,9 +96,13 @@ behind one interface. It adds what search needs on top:
 
 No external database. Each manifest version is a new object written with
 put-if-absent (`If-None-Match: *`, supported by S3 and R2). Two writers racing
-for version 43 cannot both win; the loser re-reads and retries. Readers list
-the manifest prefix and take the highest version. Old versions are garbage
-collected after a grace period, which also gives cheap point-in-time reads.
+for version 43 cannot both win; the loser re-reads and retries. A reader that
+holds version N checks for N+1 with a single GET and only lists the prefix
+on a cold start, because LIST is billed at 12 times a GET on R2.
+
+Not built yet: garbage collection of old versions (which needs care, see the
+fencing hazard in [PRIOR_ART.md](PRIOR_ART.md)), a checkpoint-plus-delta
+layout for large manifests, and a single committer per index.
 
 One indexer owns an index (later: a shard of an index) at a time. Ownership is
 an epoch number stored in the manifest; a stale indexer's publish fails the
@@ -131,8 +140,19 @@ project differentiates; the storage, caching, and distribution layers are.
 5. Covered WAL objects are deleted. On restart, an indexer replays any WAL
    objects past the recorded position.
 
-Milestone 1 skips steps 2-3 and acknowledges after the split is published
-(simpler, same durability, slower ack). The WAL arrives in milestone 6.
+What is built today skips steps 2-3: a request is acknowledged once its
+split is published, so an acknowledged write is durable and already
+searchable. Commits are pipelined (the indexer fills the next batch while
+earlier ones upload) with a bound on how many are in flight, which is the
+backpressure. The cost is ack latency of about one commit interval.
+
+The write-ahead log (milestone 6) changes more than ack latency. Following
+turbopuffer and Elasticsearch serverless, queries will read the unindexed
+log tail directly, so freshness no longer depends on how often splits are
+built. Splits can then be cut every 10-60 seconds instead of every second,
+which removes most small splits and most manifest churn. The log will be one
+object per node per interval shared by all indexes, so the number of PUTs
+does not grow with the number of indexes.
 
 ### Read path
 
@@ -227,9 +247,11 @@ through the inverted index and produces a doc-id bitmap; cluster scans skip
 ids outside it. When a filter is very selective, the planner skips the vector
 index and brute-forces the matching docs, which is exact and faster.
 
-**Building**: centroids are trained when a split is built and retrained when
-splits merge, so compaction keeps clusters balanced. Fresh small splits are
-brute-forced; they are too small for an index to help.
+**Building**: only mature splits (past the merge policy's target size) get a
+clustered index, so k-means runs once per document rather than at every
+merge. Fresh and mid-sized splits are brute-forced. Retraining at every merge
+was the first plan and was dropped after reviewing turbopuffer's design; a
+single incrementally updated index per shard is the longer-term option.
 
 Mapping uses Elasticsearch's `dense_vector` type with `dims` and `similarity`
 (`cosine`, `dot_product`, `l2_norm`). Embeddings are supplied by the client;
@@ -307,7 +329,23 @@ and cross-cluster features are out of scope.
 | `ruskdb-vector` | Clustered vector index: training, quantization, scan, rerank |
 | `ruskdb-ingest` | Group commit, split building, compaction |
 | `ruskdb-search` | ES DSL parsing, pruning, fan-out, merge, hybrid fusion |
-| `ruskdb-server` | REST API and the `ruskdb` binary |
+| `ruskdb-server` | REST API, logging, and the `ruskdb` binary |
+| `ruskdb-testkit` | In-memory cluster and deterministic log generator, shared by tests and benchmarks |
+| `ruskdb-bench` | Load generator and benchmark report |
+
+Dependencies point one way: `common` <- `storage` <- `metastore`, `split` <-
+`ingest`, `search` <- `server`. `ruskdb-analysis` and `ruskdb-vector` are
+placeholders.
+
+## Observability
+
+Every request gets an id, returned as `x-request-id`, and one access-log line
+with method, path, status and latency. Commits, merges, index creation and
+deletion are logged with their sizes and timings. Searches slower than a
+threshold are logged with the query, splits searched and pruned, and
+object-store requests made. `--log-format json` emits one JSON object per
+line. `GET /_ruskdb/stats` returns object-store request counters, and every
+search response carries the splits and requests it cost under `_ruskdb`.
 
 ## Open decisions
 
@@ -324,10 +362,9 @@ is far along. Recommendation first in each case.
    engine, which only pays off if we find a workload where Tantivy's layout
    is the bottleneck. The vector index is custom either way.
 3. **Vector doc-id alignment.** Vector files address documents by Tantivy
-   doc id, and Tantivy renumbers documents when segments merge. Recommend
-   rebuilding the vector index at every merge (needed for retraining anyway)
-   rather than maintaining a remapping layer. To be proven in the vector
-   milestone.
+   doc id, and Tantivy renumbers documents when segments merge. Building the
+   index only on mature splits, which are never merged again, sidesteps the
+   problem. To be proven in the vector milestone.
 4. **Multi-tenancy.** Recommend one bucket prefix per tenant from the start;
    it costs nothing now and is painful to retrofit.
 

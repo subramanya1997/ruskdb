@@ -56,6 +56,11 @@ struct ServeArgs {
     #[arg(long)]
     no_compaction: bool,
 
+    /// Upload splits with several segments instead of merging each to one.
+    /// Faster ingest, more object-store requests per cold query.
+    #[arg(long)]
+    multi_segment_splits: bool,
+
     /// Add this median delay to every object-store read, to imitate a remote
     /// bucket when benchmarking against local disk. Milliseconds.
     #[arg(long, default_value_t = 0)]
@@ -94,6 +99,7 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
     if args.no_compaction {
         config.ingest.compaction = None;
     }
+    config.ingest.single_segment_splits = !args.multi_segment_splits;
     config.slow_query = Duration::from_millis(args.slow_query_ms);
 
     let node = Node::open(config)?;

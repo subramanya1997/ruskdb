@@ -1,0 +1,775 @@
+{
+  "label": "s3like-60ms-128k-blocks",
+  "target": "in-process ruskdb, 60 ms simulated latency",
+  "cores": 12,
+  "args": {
+    "steps": [
+      1000000,
+      5000000
+    ],
+    "batch_docs": 20000,
+    "clients": 32,
+    "vocabulary": 20000,
+    "latency_ms": 60,
+    "commit_interval_ms": 1000,
+    "cache_mb": 2048,
+    "block_kb": 128,
+    "indexing_threads": null,
+    "no_compaction": false,
+    "multi_segment_splits": false,
+    "cold_iters": 3,
+    "warm_iters": 100,
+    "throughput_secs": 5,
+    "query_clients": 12,
+    "url": null,
+    "work_dir": "bench/work",
+    "report_dir": "bench/reports",
+    "label": "s3like-60ms-128k-blocks"
+  },
+  "steps": [
+    {
+      "target_docs": 1000000,
+      "ingest": {
+        "docs": 1000000,
+        "source_mb": 153.52,
+        "seconds": 5.23,
+        "docs_per_sec": 191371.0,
+        "mb_per_sec": 29.38,
+        "bulk_latency": {
+          "count": 50,
+          "mean_ms": 2603.739,
+          "p50_ms": 2750.845,
+          "p95_ms": 2879.687,
+          "p99_ms": 2936.291,
+          "max_ms": 2936.291
+        }
+      },
+      "index": {
+        "docs": 1000000,
+        "splits_before_merge": 2,
+        "splits": 2,
+        "index_mb": 145.75,
+        "size_ratio": 0.95,
+        "merge_seconds": 0.29
+      },
+      "queries": [
+        {
+          "name": "term_rare",
+          "what": "one rare word, top 10",
+          "hits": 69,
+          "cold": {
+            "count": 3,
+            "mean_ms": 443.464,
+            "p50_ms": 444.044,
+            "p95_ms": 457.791,
+            "p99_ms": 457.791,
+            "max_ms": 457.791
+          },
+          "cold_gets": 18.33,
+          "cold_kb": 3018.5,
+          "warm": {
+            "count": 100,
+            "mean_ms": 0.362,
+            "p50_ms": 0.319,
+            "p95_ms": 0.484,
+            "p99_ms": 1.048,
+            "max_ms": 1.988
+          },
+          "splits_searched": 2,
+          "splits_pruned": 0
+        },
+        {
+          "name": "term_mid",
+          "what": "one mid-frequency word, top 10",
+          "hits": 4813,
+          "cold": {
+            "count": 3,
+            "mean_ms": 469.248,
+            "p50_ms": 474.121,
+            "p95_ms": 540.861,
+            "p99_ms": 540.861,
+            "max_ms": 540.861
+          },
+          "cold_gets": 18.33,
+          "cold_kb": 3018.5,
+          "warm": {
+            "count": 100,
+            "mean_ms": 0.353,
+            "p50_ms": 0.327,
+            "p95_ms": 0.551,
+            "p99_ms": 0.671,
+            "max_ms": 0.734
+          },
+          "splits_searched": 2,
+          "splits_pruned": 0
+        },
+        {
+          "name": "term_common",
+          "what": "one very common word, top 10",
+          "hits": 381683,
+          "cold": {
+            "count": 3,
+            "mean_ms": 509.195,
+            "p50_ms": 502.787,
+            "p95_ms": 603.831,
+            "p99_ms": 603.831,
+            "max_ms": 603.831
+          },
+          "cold_gets": 18.33,
+          "cold_kb": 3274.5,
+          "warm": {
+            "count": 100,
+            "mean_ms": 2.334,
+            "p50_ms": 1.557,
+            "p95_ms": 1.732,
+            "p99_ms": 1.9,
+            "max_ms": 76.738
+          },
+          "splits_searched": 2,
+          "splits_pruned": 0
+        },
+        {
+          "name": "and_2",
+          "what": "two words, both required, top 10",
+          "hits": 661,
+          "cold": {
+            "count": 3,
+            "mean_ms": 607.187,
+            "p50_ms": 553.785,
+            "p95_ms": 719.944,
+            "p99_ms": 719.944,
+            "max_ms": 719.944
+          },
+          "cold_gets": 21.33,
+          "cold_kb": 3530.5,
+          "warm": {
+            "count": 100,
+            "mean_ms": 0.515,
+            "p50_ms": 0.48,
+            "p95_ms": 0.717,
+            "p99_ms": 0.834,
+            "max_ms": 0.862
+          },
+          "splits_searched": 2,
+          "splits_pruned": 0
+        },
+        {
+          "name": "or_3",
+          "what": "three words, any, top 10",
+          "hits": 33912,
+          "cold": {
+            "count": 3,
+            "mean_ms": 703.099,
+            "p50_ms": 688.651,
+            "p95_ms": 769.919,
+            "p99_ms": 769.919,
+            "max_ms": 769.919
+          },
+          "cold_gets": 23.33,
+          "cold_kb": 3786.5,
+          "warm": {
+            "count": 100,
+            "mean_ms": 0.718,
+            "p50_ms": 0.68,
+            "p95_ms": 0.894,
+            "p99_ms": 0.997,
+            "max_ms": 1.056
+          },
+          "splits_searched": 2,
+          "splits_pruned": 0
+        },
+        {
+          "name": "phrase",
+          "what": "two-word phrase, top 10",
+          "hits": 40052,
+          "cold": {
+            "count": 3,
+            "mean_ms": 683.674,
+            "p50_ms": 684.688,
+            "p95_ms": 711.825,
+            "p99_ms": 711.825,
+            "max_ms": 711.825
+          },
+          "cold_gets": 24.33,
+          "cold_kb": 4938.5,
+          "warm": {
+            "count": 100,
+            "mean_ms": 16.878,
+            "p50_ms": 15.776,
+            "p95_ms": 15.99,
+            "p99_ms": 70.375,
+            "max_ms": 71.044
+          },
+          "splits_searched": 2,
+          "splits_pruned": 0
+        },
+        {
+          "name": "recent_errors",
+          "what": "errors in the newest 2% of time, newest first",
+          "hits": 654,
+          "cold": {
+            "count": 3,
+            "mean_ms": 509.516,
+            "p50_ms": 531.37,
+            "p95_ms": 610.87,
+            "p99_ms": 610.87,
+            "max_ms": 610.87
+          },
+          "cold_gets": 15.33,
+          "cold_kb": 2344.52,
+          "warm": {
+            "count": 100,
+            "mean_ms": 0.521,
+            "p50_ms": 0.5,
+            "p95_ms": 0.637,
+            "p99_ms": 0.842,
+            "max_ms": 0.959
+          },
+          "splits_searched": 1,
+          "splits_pruned": 1
+        },
+        {
+          "name": "recent_search",
+          "what": "word search within the newest 2% of time",
+          "hits": 54,
+          "cold": {
+            "count": 3,
+            "mean_ms": 602.925,
+            "p50_ms": 593.984,
+            "p95_ms": 693.012,
+            "p99_ms": 693.012,
+            "max_ms": 693.012
+          },
+          "cold_gets": 16.33,
+          "cold_kb": 3080.08,
+          "warm": {
+            "count": 100,
+            "mean_ms": 0.353,
+            "p50_ms": 0.319,
+            "p95_ms": 0.518,
+            "p99_ms": 0.655,
+            "max_ms": 0.689
+          },
+          "splits_searched": 1,
+          "splits_pruned": 1
+        },
+        {
+          "name": "newest_10",
+          "what": "the ten newest documents",
+          "hits": 1000000,
+          "cold": {
+            "count": 3,
+            "mean_ms": 332.486,
+            "p50_ms": 332.784,
+            "p95_ms": 338.07,
+            "p99_ms": 338.07,
+            "max_ms": 338.07
+          },
+          "cold_gets": 16.0,
+          "cold_kb": 3562.94,
+          "warm": {
+            "count": 100,
+            "mean_ms": 3.018,
+            "p50_ms": 2.982,
+            "p95_ms": 3.182,
+            "p99_ms": 3.248,
+            "max_ms": 3.325
+          },
+          "splits_searched": 2,
+          "splits_pruned": 0
+        },
+        {
+          "name": "count_filter",
+          "what": "count of documents with status 500 or 503",
+          "hits": 249734,
+          "cold": {
+            "count": 3,
+            "mean_ms": 306.35,
+            "p50_ms": 322.199,
+            "p95_ms": 338.767,
+            "p99_ms": 338.767,
+            "max_ms": 338.767
+          },
+          "cold_gets": 7.0,
+          "cold_kb": 842.5,
+          "warm": {
+            "count": 100,
+            "mean_ms": 0.885,
+            "p50_ms": 0.84,
+            "p95_ms": 1.061,
+            "p99_ms": 1.291,
+            "max_ms": 1.396
+          },
+          "splits_searched": 2,
+          "splits_pruned": 0
+        },
+        {
+          "name": "agg_terms_recent",
+          "what": "documents per service in the newest 2% of time",
+          "hits": 10600,
+          "cold": {
+            "count": 3,
+            "mean_ms": 289.673,
+            "p50_ms": 296.937,
+            "p95_ms": 306.606,
+            "p99_ms": 306.606,
+            "max_ms": 306.606
+          },
+          "cold_gets": 4.0,
+          "cold_kb": 1064.52,
+          "warm": {
+            "count": 100,
+            "mean_ms": 1.519,
+            "p50_ms": 0.403,
+            "p95_ms": 0.625,
+            "p99_ms": 0.8,
+            "max_ms": 108.658
+          },
+          "splits_searched": 1,
+          "splits_pruned": 1
+        },
+        {
+          "name": "agg_terms_all",
+          "what": "documents per service over everything",
+          "hits": 1000000,
+          "cold": {
+            "count": 3,
+            "mean_ms": 267.065,
+            "p50_ms": 251.514,
+            "p95_ms": 316.317,
+            "p99_ms": 316.317,
+            "max_ms": 316.317
+          },
+          "cold_gets": 6.0,
+          "cold_kb": 1130.94,
+          "warm": {
+            "count": 100,
+            "mean_ms": 0.866,
+            "p50_ms": 0.853,
+            "p95_ms": 0.941,
+            "p99_ms": 0.999,
+            "max_ms": 1.068
+          },
+          "splits_searched": 2,
+          "splits_pruned": 0
+        },
+        {
+          "name": "agg_stats_filtered",
+          "what": "latency stats for one service",
+          "hits": 61952,
+          "cold": {
+            "count": 3,
+            "mean_ms": 486.473,
+            "p50_ms": 504.811,
+            "p95_ms": 596.41,
+            "p99_ms": 596.41,
+            "max_ms": 596.41
+          },
+          "cold_gets": 10.33,
+          "cold_kb": 8778.5,
+          "warm": {
+            "count": 100,
+            "mean_ms": 0.425,
+            "p50_ms": 0.388,
+            "p95_ms": 0.61,
+            "p99_ms": 0.705,
+            "max_ms": 0.931
+          },
+          "splits_searched": 2,
+          "splits_pruned": 0
+        }
+      ],
+      "throughput": {
+        "clients": 12,
+        "seconds": 5.01,
+        "queries": 12435,
+        "qps": 2483.0,
+        "latency": {
+          "count": 12435,
+          "mean_ms": 4.827,
+          "p50_ms": 1.638,
+          "p95_ms": 22.139,
+          "p99_ms": 38.913,
+          "max_ms": 456.758
+        }
+      }
+    },
+    {
+      "target_docs": 5000000,
+      "ingest": {
+        "docs": 4000000,
+        "source_mb": 614.01,
+        "seconds": 18.99,
+        "docs_per_sec": 210674.0,
+        "mb_per_sec": 32.34,
+        "bulk_latency": {
+          "count": 200,
+          "mean_ms": 2765.196,
+          "p50_ms": 2796.91,
+          "p95_ms": 3017.396,
+          "p99_ms": 3094.902,
+          "max_ms": 3107.726
+        }
+      },
+      "index": {
+        "docs": 5000000,
+        "splits_before_merge": 9,
+        "splits": 9,
+        "index_mb": 727.52,
+        "size_ratio": 0.95,
+        "merge_seconds": 0.25
+      },
+      "queries": [
+        {
+          "name": "term_rare",
+          "what": "one rare word, top 10",
+          "hits": 337,
+          "cold": {
+            "count": 3,
+            "mean_ms": 535.047,
+            "p50_ms": 516.489,
+            "p95_ms": 588.68,
+            "p99_ms": 588.68,
+            "max_ms": 588.68
+          },
+          "cold_gets": 46.33,
+          "cold_kb": 10415.69,
+          "warm": {
+            "count": 100,
+            "mean_ms": 0.434,
+            "p50_ms": 0.415,
+            "p95_ms": 0.559,
+            "p99_ms": 0.609,
+            "max_ms": 0.718
+          },
+          "splits_searched": 9,
+          "splits_pruned": 0
+        },
+        {
+          "name": "term_mid",
+          "what": "one mid-frequency word, top 10",
+          "hits": 23758,
+          "cold": {
+            "count": 3,
+            "mean_ms": 489.024,
+            "p50_ms": 483.512,
+            "p95_ms": 521.04,
+            "p99_ms": 521.04,
+            "max_ms": 521.04
+          },
+          "cold_gets": 46.33,
+          "cold_kb": 9949.86,
+          "warm": {
+            "count": 100,
+            "mean_ms": 1.608,
+            "p50_ms": 0.485,
+            "p95_ms": 1.048,
+            "p99_ms": 2.325,
+            "max_ms": 102.996
+          },
+          "splits_searched": 9,
+          "splits_pruned": 0
+        },
+        {
+          "name": "term_common",
+          "what": "one very common word, top 10",
+          "hits": 1909350,
+          "cold": {
+            "count": 3,
+            "mean_ms": 465.736,
+            "p50_ms": 453.384,
+            "p95_ms": 491.751,
+            "p99_ms": 491.751,
+            "max_ms": 491.751
+          },
+          "cold_gets": 46.0,
+          "cold_kb": 11951.69,
+          "warm": {
+            "count": 100,
+            "mean_ms": 1.837,
+            "p50_ms": 1.797,
+            "p95_ms": 2.199,
+            "p99_ms": 2.291,
+            "max_ms": 4.347
+          },
+          "splits_searched": 9,
+          "splits_pruned": 0
+        },
+        {
+          "name": "and_2",
+          "what": "two words, both required, top 10",
+          "hits": 3405,
+          "cold": {
+            "count": 3,
+            "mean_ms": 599.996,
+            "p50_ms": 593.249,
+            "p95_ms": 649.24,
+            "p99_ms": 649.24,
+            "max_ms": 649.24
+          },
+          "cold_gets": 59.33,
+          "cold_kb": 11741.86,
+          "warm": {
+            "count": 100,
+            "mean_ms": 0.74,
+            "p50_ms": 0.745,
+            "p95_ms": 0.927,
+            "p99_ms": 0.995,
+            "max_ms": 1.021
+          },
+          "splits_searched": 9,
+          "splits_pruned": 0
+        },
+        {
+          "name": "or_3",
+          "what": "three words, any, top 10",
+          "hits": 168439,
+          "cold": {
+            "count": 3,
+            "mean_ms": 728.585,
+            "p50_ms": 723.383,
+            "p95_ms": 792.383,
+            "p99_ms": 792.383,
+            "max_ms": 792.383
+          },
+          "cold_gets": 69.33,
+          "cold_kb": 12893.86,
+          "warm": {
+            "count": 100,
+            "mean_ms": 0.962,
+            "p50_ms": 0.944,
+            "p95_ms": 1.153,
+            "p99_ms": 1.187,
+            "max_ms": 1.355
+          },
+          "splits_searched": 9,
+          "splits_pruned": 0
+        },
+        {
+          "name": "phrase",
+          "what": "two-word phrase, top 10",
+          "hits": 201234,
+          "cold": {
+            "count": 3,
+            "mean_ms": 720.777,
+            "p50_ms": 750.245,
+            "p95_ms": 753.904,
+            "p99_ms": 753.904,
+            "max_ms": 753.904
+          },
+          "cold_gets": 73.33,
+          "cold_kb": 20655.69,
+          "warm": {
+            "count": 100,
+            "mean_ms": 18.732,
+            "p50_ms": 16.944,
+            "p95_ms": 20.487,
+            "p99_ms": 69.537,
+            "max_ms": 84.054
+          },
+          "splits_searched": 9,
+          "splits_pruned": 0
+        },
+        {
+          "name": "recent_errors",
+          "what": "errors in the newest 2% of time, newest first",
+          "hits": 1362,
+          "cold": {
+            "count": 3,
+            "mean_ms": 449.068,
+            "p50_ms": 470.242,
+            "p95_ms": 480.851,
+            "p99_ms": 480.851,
+            "max_ms": 480.851
+          },
+          "cold_gets": 15.33,
+          "cold_kb": 2325.31,
+          "warm": {
+            "count": 100,
+            "mean_ms": 0.54,
+            "p50_ms": 0.483,
+            "p95_ms": 0.816,
+            "p99_ms": 1.95,
+            "max_ms": 2.074
+          },
+          "splits_searched": 1,
+          "splits_pruned": 8
+        },
+        {
+          "name": "recent_search",
+          "what": "word search within the newest 2% of time",
+          "hits": 107,
+          "cold": {
+            "count": 3,
+            "mean_ms": 609.084,
+            "p50_ms": 594.522,
+            "p95_ms": 715.997,
+            "p99_ms": 715.997,
+            "max_ms": 715.997
+          },
+          "cold_gets": 16.33,
+          "cold_kb": 2389.83,
+          "warm": {
+            "count": 100,
+            "mean_ms": 0.314,
+            "p50_ms": 0.301,
+            "p95_ms": 0.383,
+            "p99_ms": 0.432,
+            "max_ms": 0.456
+          },
+          "splits_searched": 1,
+          "splits_pruned": 8
+        },
+        {
+          "name": "newest_10",
+          "what": "the ten newest documents",
+          "hits": 5000000,
+          "cold": {
+            "count": 3,
+            "mean_ms": 400.734,
+            "p50_ms": 354.718,
+            "p95_ms": 522.478,
+            "p99_ms": 522.478,
+            "max_ms": 522.478
+          },
+          "cold_gets": 37.33,
+          "cold_kb": 13071.62,
+          "warm": {
+            "count": 100,
+            "mean_ms": 4.216,
+            "p50_ms": 3.384,
+            "p95_ms": 4.369,
+            "p99_ms": 5.026,
+            "max_ms": 78.075
+          },
+          "splits_searched": 9,
+          "splits_pruned": 0
+        },
+        {
+          "name": "count_filter",
+          "what": "count of documents with status 500 or 503",
+          "hits": 1247916,
+          "cold": {
+            "count": 3,
+            "mean_ms": 330.02,
+            "p50_ms": 343.846,
+            "p95_ms": 358.097,
+            "p99_ms": 358.097,
+            "max_ms": 358.097
+          },
+          "cold_gets": 32.0,
+          "cold_kb": 3805.86,
+          "warm": {
+            "count": 100,
+            "mean_ms": 0.951,
+            "p50_ms": 0.901,
+            "p95_ms": 1.17,
+            "p99_ms": 1.283,
+            "max_ms": 1.451
+          },
+          "splits_searched": 9,
+          "splits_pruned": 0
+        },
+        {
+          "name": "agg_terms_recent",
+          "what": "documents per service in the newest 2% of time",
+          "hits": 20072,
+          "cold": {
+            "count": 3,
+            "mean_ms": 298.102,
+            "p50_ms": 292.505,
+            "p95_ms": 352.673,
+            "p99_ms": 352.673,
+            "max_ms": 352.673
+          },
+          "cold_gets": 4.0,
+          "cold_kb": 533.31,
+          "warm": {
+            "count": 100,
+            "mean_ms": 0.285,
+            "p50_ms": 0.277,
+            "p95_ms": 0.354,
+            "p99_ms": 0.427,
+            "max_ms": 0.447
+          },
+          "splits_searched": 1,
+          "splits_pruned": 8
+        },
+        {
+          "name": "agg_terms_all",
+          "what": "documents per service over everything",
+          "hits": 5000000,
+          "cold": {
+            "count": 3,
+            "mean_ms": 242.777,
+            "p50_ms": 228.164,
+            "p95_ms": 272.266,
+            "p99_ms": 272.266,
+            "max_ms": 272.266
+          },
+          "cold_gets": 27.0,
+          "cold_kb": 5647.62,
+          "warm": {
+            "count": 100,
+            "mean_ms": 1.064,
+            "p50_ms": 1.033,
+            "p95_ms": 1.349,
+            "p99_ms": 1.475,
+            "max_ms": 1.508
+          },
+          "splits_searched": 9,
+          "splits_pruned": 0
+        },
+        {
+          "name": "agg_stats_filtered",
+          "what": "latency stats for one service",
+          "hits": 311965,
+          "cold": {
+            "count": 3,
+            "mean_ms": 509.591,
+            "p50_ms": 518.762,
+            "p95_ms": 532.579,
+            "p99_ms": 532.579,
+            "max_ms": 532.579
+          },
+          "cold_gets": 45.33,
+          "cold_kb": 43741.86,
+          "warm": {
+            "count": 100,
+            "mean_ms": 1.379,
+            "p50_ms": 0.836,
+            "p95_ms": 1.073,
+            "p99_ms": 1.179,
+            "max_ms": 54.438
+          },
+          "splits_searched": 9,
+          "splits_pruned": 0
+        }
+      ],
+      "throughput": {
+        "clients": 12,
+        "seconds": 5.42,
+        "queries": 1924,
+        "qps": 355.0,
+        "latency": {
+          "count": 1924,
+          "mean_ms": 32.462,
+          "p50_ms": 13.415,
+          "p95_ms": 125.824,
+          "p99_ms": 259.399,
+          "max_ms": 611.382
+        }
+      }
+    }
+  ],
+  "storage": {
+    "cache_hit_blocks": 652856,
+    "cache_miss_blocks": 5514,
+    "deletes": 0,
+    "get_bytes": 738628348,
+    "gets": 2983,
+    "lists": 1,
+    "put_bytes": 762875953,
+    "puts": 19
+  }
+}
