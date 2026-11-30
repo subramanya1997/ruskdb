@@ -1,0 +1,259 @@
+//! API keys.
+//!
+//! A key is `rk_<id>_<secret>`. Only a SHA-256 hash of it is stored, one
+//! object per key under `system/keys/` in the bucket, so every node sees the
+//! same keys and a leaked bucket listing reveals no usable secret. The full
+//! key is shown once, when it is created.
+
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use axum::extract::{Request, State};
+use axum::http::{Method, header};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use bytes::Bytes;
+use parking_lot::RwLock;
+use ruskdb_common::{Error, Result};
+use ruskdb_storage::Storage;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::Node;
+use crate::api::ApiError;
+
+const PREFIX: &str = "system/keys";
+/// How long a node may go without noticing keys changed by another node.
+const REFRESH: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    /// Search, count, suggest, and read index metadata.
+    Read,
+    /// Everything `Read` can, plus indexing documents.
+    Write,
+    /// Everything, including creating and deleting indexes and keys.
+    Admin,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KeyRecord {
+    pub id: String,
+    pub name: String,
+    pub role: Role,
+    pub created_at_ms: u64,
+    #[serde(skip_serializing_if = "String::is_empty", default)]
+    hash: String,
+}
+
+impl KeyRecord {
+    /// The record without its hash, for listing.
+    fn public(&self) -> KeyRecord {
+        KeyRecord { hash: String::new(), ..self.clone() }
+    }
+}
+
+fn hash(secret: &str) -> String {
+    Sha256::digest(secret.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+struct Loaded {
+    by_hash: HashMap<String, KeyRecord>,
+    at: Option<Instant>,
+}
+
+pub struct KeyStore {
+    storage: Storage,
+    admin_hash: String,
+    loaded: RwLock<Loaded>,
+}
+
+impl KeyStore {
+    pub fn new(storage: Storage, admin_key: &str) -> Self {
+        Self {
+            storage,
+            admin_hash: hash(admin_key),
+            loaded: RwLock::new(Loaded { by_hash: HashMap::new(), at: None }),
+        }
+    }
+
+    async fn reload(&self) -> Result<()> {
+        let mut by_hash = HashMap::new();
+        for object in self.storage.list(PREFIX, None).await? {
+            let Some(body) = self.storage.get(&object.path).await? else { continue };
+            let Ok(record) = serde_json::from_slice::<KeyRecord>(&body) else { continue };
+            by_hash.insert(record.hash.clone(), record);
+        }
+        *self.loaded.write() = Loaded { by_hash, at: Some(Instant::now()) };
+        Ok(())
+    }
+
+    async fn fresh(&self) -> Result<()> {
+        let stale = self.loaded.read().at.is_none_or(|at| at.elapsed() > REFRESH);
+        if stale { self.reload().await } else { Ok(()) }
+    }
+
+    /// The role a presented key grants, if it is valid.
+    pub async fn authenticate(&self, presented: &str) -> Result<Option<Role>> {
+        let presented = hash(presented);
+        // Both sides are hashes of the secrets, so comparing them leaks
+        // nothing about how much of a guessed key was right.
+        if presented == self.admin_hash {
+            return Ok(Some(Role::Admin));
+        }
+        self.fresh().await?;
+        Ok(self.loaded.read().by_hash.get(&presented).map(|record| record.role))
+    }
+
+    /// Creates a key and returns its record with the secret, which is not
+    /// stored and cannot be shown again.
+    pub async fn create(&self, name: &str, role: Role) -> Result<(KeyRecord, String)> {
+        let name = name.trim();
+        if name.is_empty() || name.len() > 100 {
+            return Err(Error::invalid("key name must be 1 to 100 characters"));
+        }
+        let id = ulid::Ulid::new().to_string().to_lowercase();
+        let random: [u8; 24] = rand::random();
+        let secret: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+        let key = format!("rk_{id}_{secret}");
+        let record = KeyRecord {
+            id: id.clone(),
+            name: name.to_string(),
+            role,
+            created_at_ms: ruskdb_metastore::now_ms(),
+            hash: hash(&key),
+        };
+        let body = serde_json::to_vec(&record).map_err(Error::internal)?;
+        self.storage.put(&format!("{PREFIX}/{id}.json"), Bytes::from(body)).await?;
+        self.reload().await?;
+        tracing::info!(key_id = %id, name, ?role, "api key created");
+        Ok((record.public(), key))
+    }
+
+    pub async fn list(&self) -> Result<Vec<KeyRecord>> {
+        self.reload().await?;
+        let mut keys: Vec<KeyRecord> = self.loaded.read().by_hash.values().map(KeyRecord::public).collect();
+        keys.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(keys)
+    }
+
+    pub async fn delete(&self, id: &str) -> Result<()> {
+        // Ids are ULIDs; refuse anything that could address another object.
+        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return Err(Error::invalid("invalid key id"));
+        }
+        self.reload().await?;
+        if !self.loaded.read().by_hash.values().any(|record| record.id == id) {
+            return Err(Error::NotFound(format!("api key [{id}]")));
+        }
+        self.storage.delete(&format!("{PREFIX}/{id}.json")).await?;
+        self.reload().await?;
+        tracing::info!(key_id = %id, "api key deleted");
+        Ok(())
+    }
+}
+
+/// The least role a request needs, or `None` if it is open to anyone.
+pub fn required_role(method: &Method, path: &str) -> Option<Role> {
+    // The landing probe, health check and the UI's own files carry no data.
+    if matches!(path, "/" | "/_cluster/health") || path == "/_ui" || path.starts_with("/_ui/") {
+        return None;
+    }
+    if path.starts_with("/_ruskdb/keys") || path == "/_ruskdb/cache/clear" || path.ends_with("/_forcemerge") {
+        return Some(Role::Admin);
+    }
+    let last = path.rsplit('/').next().unwrap_or("");
+    let in_doc_path = path.split('/').any(|segment| segment == "_doc");
+    if last == "_bulk" || in_doc_path {
+        return Some(Role::Write);
+    }
+    // Searching is a read even though clients send it as POST.
+    if matches!(last, "_search" | "_count" | "_suggest") || method == Method::GET {
+        return Some(Role::Read);
+    }
+    // What is left creates or deletes indexes.
+    Some(Role::Admin)
+}
+
+fn presented_key(request: &Request) -> Option<&str> {
+    let value = request.headers().get(header::AUTHORIZATION)?.to_str().ok()?;
+    let (scheme, key) = value.split_once(' ')?;
+    (scheme.eq_ignore_ascii_case("bearer") || scheme.eq_ignore_ascii_case("apikey")).then(|| key.trim())
+}
+
+pub async fn require_key(State(node): State<Node>, request: Request, next: Next) -> Response {
+    let Some(keys) = &node.auth else { return next.run(request).await };
+    let Some(needed) = required_role(request.method(), request.uri().path()) else {
+        return next.run(request).await;
+    };
+    let granted = match presented_key(&request) {
+        Some(key) => match keys.authenticate(key).await {
+            Ok(role) => role,
+            Err(error) => return ApiError(error).into_response(),
+        },
+        None => None,
+    };
+    match granted {
+        Some(role) if role >= needed => next.run(request).await,
+        Some(_) => {
+            ApiError(Error::Forbidden(format!("this key cannot do that; it needs the {needed:?} role")))
+                .into_response()
+        }
+        None => ApiError(Error::Unauthorized(
+            "missing or invalid API key; send it as 'Authorization: Bearer <key>'".into(),
+        ))
+        .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roles_by_route() {
+        let role = |method: Method, path: &str| required_role(&method, path);
+        for open in ["/", "/_cluster/health", "/_ui", "/_ui/app.js"] {
+            assert_eq!(role(Method::GET, open), None, "{open}");
+        }
+        for (method, path) in [
+            (Method::GET, "/logs/_search"),
+            (Method::POST, "/logs/_search"),
+            (Method::POST, "/logs/_count"),
+            (Method::POST, "/logs/_suggest"),
+            (Method::GET, "/logs"),
+            (Method::GET, "/logs/_stats"),
+            (Method::GET, "/_cat/indices"),
+            (Method::GET, "/_ruskdb/stats"),
+        ] {
+            assert_eq!(role(method.clone(), path), Some(Role::Read), "{method} {path}");
+        }
+        for (method, path) in [
+            (Method::POST, "/_bulk"),
+            (Method::POST, "/logs/_bulk"),
+            (Method::POST, "/logs/_doc"),
+            (Method::PUT, "/logs/_doc/7"),
+        ] {
+            assert_eq!(role(method.clone(), path), Some(Role::Write), "{method} {path}");
+        }
+        for (method, path) in [
+            (Method::PUT, "/logs"),
+            (Method::DELETE, "/logs"),
+            (Method::POST, "/logs/_forcemerge"),
+            (Method::POST, "/_ruskdb/cache/clear"),
+            (Method::GET, "/_ruskdb/keys"),
+            (Method::POST, "/_ruskdb/keys"),
+            (Method::DELETE, "/_ruskdb/keys/abc"),
+            (Method::POST, "/logs/_unknown"),
+        ] {
+            assert_eq!(role(method.clone(), path), Some(Role::Admin), "{method} {path}");
+        }
+        assert!(Role::Admin > Role::Write && Role::Write > Role::Read);
+    }
+
+    #[test]
+    fn hashes_are_hex_sha256() {
+        assert_eq!(hash("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    }
+}

@@ -10,6 +10,8 @@ use ruskdb_metastore::{Manifest, Metastore};
 use ruskdb_search::{SearchConfig, SearchService};
 use ruskdb_storage::{Storage, StorageOptions};
 
+use crate::auth::KeyStore;
+
 #[derive(Debug, Clone)]
 pub struct NodeConfig {
     /// Where the data lives: `s3://`, `r2://`, `file://`, a path, or `memory://`.
@@ -19,6 +21,9 @@ pub struct NodeConfig {
     pub search: SearchConfig,
     /// Searches slower than this are logged at warn level.
     pub slow_query: Duration,
+    /// Requires API keys. This secret is the root admin key; further keys
+    /// are created through the API and stored in the bucket.
+    pub admin_key: Option<String>,
 }
 
 impl NodeConfig {
@@ -29,6 +34,7 @@ impl NodeConfig {
             ingest: IngestConfig::default(),
             search: SearchConfig::default(),
             slow_query: Duration::from_secs(1),
+            admin_key: None,
         }
     }
 
@@ -46,6 +52,8 @@ pub struct Node {
     pub metastore: Metastore,
     pub ingest: IngestService,
     pub search: SearchService,
+    /// `None` when the node runs without authentication.
+    pub auth: Option<Arc<KeyStore>>,
     pub config: Arc<NodeConfig>,
 }
 
@@ -55,7 +63,8 @@ impl Node {
         let metastore = Metastore::new(storage.clone());
         let ingest = IngestService::new(storage.clone(), metastore.clone(), config.ingest.clone());
         let search = SearchService::new(storage.clone(), metastore.clone(), config.search.clone());
-        Ok(Self { storage, metastore, ingest, search, config: Arc::new(config) })
+        let auth = config.admin_key.as_deref().map(|key| Arc::new(KeyStore::new(storage.clone(), key)));
+        Ok(Self { storage, metastore, ingest, search, auth, config: Arc::new(config) })
     }
 
     pub async fn create_index(&self, config: IndexConfig) -> Result<Arc<Manifest>> {

@@ -735,3 +735,181 @@ async fn cold_queries_warm_all_segments_at_once() {
     assert!(gets >= 3, "{gets} GETs");
     assert!(elapsed < Duration::from_millis(450), "cold query took {elapsed:?} for {gets} GETs");
 }
+
+async fn shop() -> TestCluster {
+    let c = TestCluster::new();
+    c.create_index(index_config("shop", &[("title", FieldType::Text), ("brand", FieldType::Keyword)], None))
+        .await;
+    let item = |id: &str, title: &str, brand: &str| json!({ "_id": id, "title": title, "brand": brand });
+    c.ingest_docs(
+        "shop",
+        &[
+            item("1", "wireless headphones with noise cancelling", "Sonic"),
+            item("2", "wireless keyboard", "Keyline"),
+            item("3", "wired headphones", "Sonic"),
+            item("4", "headphone stand", "Sonar Labs"),
+        ],
+    )
+    .await
+    .unwrap();
+    // A second split, so vocabularies are merged across splits.
+    c.ingest_docs(
+        "shop",
+        &[item("5", "wireless charger", "Keyline"), item("6", "keyboard wrist rest", "Restly")],
+    )
+    .await
+    .unwrap();
+    c
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn suggestions_complete_the_last_word_by_frequency() {
+    let c = shop().await;
+    let texts = |r: ruskdb_search::SuggestResponse| {
+        r.completions.into_iter().map(|c| (c.text, c.doc_count)).collect::<Vec<_>>()
+    };
+    let s = c.search.suggest("shop", "title", "wi", 5).await.unwrap();
+    assert_eq!(texts(s), [("wireless".to_string(), 3), ("with".to_string(), 1), ("wired".to_string(), 1)]);
+    // Earlier words are kept; only the last is completed. Input case is ignored.
+    let s = c.search.suggest("shop", "title", "Wireless HEAD", 5).await.unwrap();
+    assert_eq!(texts(s), [("wireless headphones".to_string(), 2), ("wireless headphone".to_string(), 1)]);
+    // A trailing space means the last word is finished: nothing to complete.
+    assert!(c.search.suggest("shop", "title", "wireless ", 5).await.unwrap().completions.is_empty());
+    assert_eq!(c.search.suggest("shop", "title", "k", 1).await.unwrap().completions.len(), 1);
+    // Keyword fields complete the whole value, case-sensitively.
+    let s = c.search.suggest("shop", "brand", "Son", 5).await.unwrap();
+    assert_eq!(texts(s), [("Sonic".to_string(), 2), ("Sonar Labs".to_string(), 1)]);
+    assert!(c.search.suggest("shop", "brand", "son", 5).await.unwrap().completions.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn suggestions_correct_misspelt_words() {
+    let c = shop().await;
+    let fix = |text: &'static str| {
+        let c = &c;
+        async move { c.search.suggest("shop", "title", text, 5).await.unwrap().correction.map(|f| f.text) }
+    };
+    assert_eq!(fix("wireles headphnes").await.as_deref(), Some("wireless headphones"));
+    assert_eq!(fix("keybaord").await.as_deref(), Some("keyboard"));
+    // An earlier word is corrected while the last is still being typed.
+    let s = c.search.suggest("shop", "title", "wireles head", 5).await.unwrap();
+    assert_eq!(s.correction.unwrap().text, "wireless head");
+    assert_eq!(s.completions[0].text, "wireless headphones");
+    // Correct input, and words nothing resembles, produce no correction.
+    assert_eq!(fix("wireless keyboard").await, None);
+    assert_eq!(fix("zzzzqqqq").await, None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn suggestions_follow_new_documents_and_reject_bad_fields() {
+    let c = shop().await;
+    assert!(c.search.suggest("shop", "title", "tur", 5).await.unwrap().completions.is_empty());
+    c.ingest_docs("shop", &[json!({ "title": "turntable" })]).await.unwrap();
+    assert_eq!(c.search.suggest("shop", "title", "tur", 5).await.unwrap().completions[0].text, "turntable");
+
+    assert!(matches!(c.search.suggest("shop", "nope", "a", 5).await, Err(Error::InvalidRequest(_))));
+    assert!(matches!(c.search.suggest("missing", "title", "a", 5).await, Err(Error::NotFound(_))));
+    let logs = TestCluster::new();
+    logs.create_index(logs_config("logs")).await;
+    assert!(matches!(logs.search.suggest("logs", "status", "5", 5).await, Err(Error::InvalidRequest(_))));
+    // An empty index suggests nothing.
+    assert!(logs.search.suggest("logs", "message", "a", 5).await.unwrap().completions.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fuzzy_matching_tolerates_typos() {
+    let c = shop().await;
+    let ids = |query: Value| {
+        let c = &c;
+        async move { sorted(c.search_ids("shop", json!({ "query": query, "size": 20 })).await) }
+    };
+    assert!(ids(json!({ "match": { "title": "keybaord" } })).await.is_empty());
+    assert_eq!(
+        ids(json!({ "match": { "title": { "query": "keybaord", "fuzziness": "AUTO" } } })).await,
+        ["2", "6"]
+    );
+    assert_eq!(
+        ids(json!({ "match": { "title": { "query": "wirelss", "fuzziness": 1 } } })).await,
+        ["1", "2", "5"]
+    );
+    // Both words required, both misspelt.
+    assert_eq!(
+        ids(json!({ "match": { "title": { "query": "wireles keybord", "fuzziness": "auto", "operator": "and" } } })).await,
+        ["2"]
+    );
+    // Zero edits is exact matching; AUTO never loosens very short words.
+    assert!(ids(json!({ "match": { "title": { "query": "keybaord", "fuzziness": 0 } } })).await.is_empty());
+    assert!(ids(json!({ "match": { "title": { "query": "wo", "fuzziness": "AUTO" } } })).await.is_empty());
+    for bad in [json!(3), json!("lots"), json!(-1)] {
+        let result = c
+            .search("shop", json!({ "query": { "match": { "title": { "query": "x", "fuzziness": bad } } } }))
+            .await;
+        assert!(matches!(result, Err(Error::InvalidRequest(_))));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn preloaded_splits_answer_without_touching_storage() {
+    use ruskdb_search::{SearchConfig, SearchService};
+    use std::time::Duration;
+    let writer = library().await;
+    // A fresh node over the same bucket, configured to preload.
+    let config = SearchConfig {
+        preload_splits: true,
+        manifest_staleness: Duration::from_secs(3600),
+        ..Default::default()
+    };
+    let search = SearchService::new(writer.storage.clone(), writer.metastore.clone(), config);
+    writer.storage.clear_cache();
+    assert_eq!(search.prewarm("books").await.unwrap(), 3);
+    assert_eq!(search.prewarm("books").await.unwrap(), 0, "already loaded");
+
+    let before = writer.storage.stats();
+    for body in [
+        json!({ "query": { "match": { "title": "planet" } } }),
+        json!({ "sort": [{ "year": "desc" }], "size": 3 }),
+        json!({ "size": 0, "aggs": { "g": { "terms": { "field": "genre" } } } }),
+        json!({ "query": { "match_phrase": { "title": "the red planet" } } }),
+    ] {
+        let response =
+            search.search("books", &ruskdb_search::SearchRequest::from_json(&body).unwrap()).await.unwrap();
+        assert!(response.total > 0);
+    }
+    search.suggest("books", "title", "pla", 5).await.unwrap();
+    let after = writer.storage.stats();
+    assert_eq!(after.gets, before.gets, "every read should be served from the preloaded cache");
+
+    // A split added later is picked up by the next maintenance pass.
+    writer
+        .ingest_docs("books", &[json!({ "_id": "new", "title": "A new planet", "year": 2026 })])
+        .await
+        .unwrap();
+    assert_eq!(search.prewarm("books").await.unwrap(), 1);
+    assert!(matches!(search.prewarm("missing").await, Err(Error::NotFound(_))));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn search_as_you_type_matches_the_last_word_as_a_prefix() {
+    let c = shop().await;
+    let ids = |query: Value| {
+        let c = &c;
+        async move {
+            sorted(
+                c.search_ids(
+                    "shop",
+                    json!({ "query": { "match_bool_prefix": { "title": query } }, "size": 20 }),
+                )
+                .await,
+            )
+        }
+    };
+    assert_eq!(ids(json!("wireless k")).await, ["1", "2", "5", "6"], "any word by default");
+    assert_eq!(ids(json!({ "query": "wireless k", "operator": "and" })).await, ["2"]);
+    assert_eq!(ids(json!({ "query": "head", "operator": "and" })).await, ["1", "3", "4"]);
+    // A complete last word still matches, and so does the whole word alone.
+    assert_eq!(ids(json!({ "query": "wireless keyboard", "operator": "and" })).await, ["2"]);
+    // With typo tolerance the earlier word may be misspelt too.
+    assert!(ids(json!({ "query": "wireles keyb", "operator": "and" })).await.is_empty());
+    assert_eq!(ids(json!({ "query": "wireles keyb", "operator": "and", "fuzziness": "AUTO" })).await, ["2"]);
+    assert!(ids(json!("")).await.is_empty());
+}

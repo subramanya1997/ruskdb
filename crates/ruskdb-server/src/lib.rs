@@ -3,6 +3,7 @@
 //! benchmarks can run the same node in-process.
 
 pub mod api;
+pub mod auth;
 pub mod logging;
 mod node;
 

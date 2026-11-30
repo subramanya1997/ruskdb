@@ -20,6 +20,8 @@ pub fn classify(error: &Error) -> (StatusCode, &'static str) {
         Error::NotFound(_) => (StatusCode::NOT_FOUND, "index_not_found_exception"),
         Error::AlreadyExists(_) => (StatusCode::BAD_REQUEST, "resource_already_exists_exception"),
         Error::InvalidRequest(_) => (StatusCode::BAD_REQUEST, "illegal_argument_exception"),
+        Error::Unauthorized(_) => (StatusCode::UNAUTHORIZED, "security_exception"),
+        Error::Forbidden(_) => (StatusCode::FORBIDDEN, "security_exception"),
         Error::Conflict(_) => (StatusCode::CONFLICT, "version_conflict_engine_exception"),
         Error::Storage(_) => (StatusCode::SERVICE_UNAVAILABLE, "storage_exception"),
         Error::Index(_) | Error::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal_exception"),

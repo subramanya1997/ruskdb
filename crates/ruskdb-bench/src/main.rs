@@ -91,6 +91,11 @@ struct Args {
     #[arg(long)]
     url: Option<String>,
 
+    /// API key sent to the server at --url.
+    #[arg(long, env = "RUSKDB_API_KEY", hide_env_values = true)]
+    #[serde(skip)]
+    api_key: Option<String>,
+
     /// Storage for the in-process node, for example
     /// r2://account-id/bucket/prefix (credentials from AWS_* variables).
     /// Defaults to a directory under --work-dir.
@@ -178,6 +183,7 @@ struct Client {
     base: String,
     /// True when talking to RuskDB, which has the `/_ruskdb` endpoints.
     ruskdb: bool,
+    api_key: Option<String>,
 }
 
 impl Client {
@@ -186,6 +192,9 @@ impl Client {
             .http
             .request(method, format!("{}{path}", self.base))
             .header("content-type", "application/json");
+        if let Some(key) = &self.api_key {
+            request = request.bearer_auth(key);
+        }
         if let Some(body) = body {
             request = request.body(body);
         }
@@ -260,9 +269,15 @@ async fn main() -> anyhow::Result<()> {
             )
         }
     };
-    let client = Arc::new(Client { http: reqwest::Client::new(), base, ruskdb: false });
+    let client =
+        Arc::new(Client { http: reqwest::Client::new(), base, ruskdb: false, api_key: args.api_key.clone() });
     let ruskdb = client.get("/").await?["version"]["build_flavor"] == "ruskdb";
-    let client = Arc::new(Client { http: client.http.clone(), base: client.base.clone(), ruskdb });
+    let client = Arc::new(Client {
+        http: client.http.clone(),
+        base: client.base.clone(),
+        ruskdb,
+        api_key: args.api_key.clone(),
+    });
 
     create_index(&client).await?;
 

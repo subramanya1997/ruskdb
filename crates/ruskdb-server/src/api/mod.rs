@@ -4,6 +4,7 @@
 mod bulk;
 mod error;
 mod index;
+mod keys;
 mod search;
 
 use axum::extract::DefaultBodyLimit;
@@ -29,6 +30,10 @@ pub fn router(node: Node) -> Router {
         .route("/_bulk", post(bulk::bulk).put(bulk::bulk))
         .route("/_ruskdb/stats", get(storage_stats))
         .route("/_ruskdb/cache/clear", post(clear_caches))
+        .route("/_ruskdb/keys", get(keys::list_keys).post(keys::create_key))
+        .route("/_ruskdb/keys/{id}", axum::routing::delete(keys::delete_key))
+        .route("/_ui", get(ui))
+        .route("/{index}/_suggest", get(keys::suggest).post(keys::suggest))
         .route("/{index}", get(index::get_index).put(index::create_index).delete(index::delete_index))
         .route("/{index}/_bulk", post(bulk::bulk_into).put(bulk::bulk_into))
         .route("/{index}/_doc", post(bulk::index_doc))
@@ -38,6 +43,7 @@ pub fn router(node: Node) -> Router {
         .route("/{index}/_stats", get(index::index_stats))
         .route("/{index}/_forcemerge", post(index::force_merge))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .layer(axum::middleware::from_fn_with_state(node.clone(), crate::auth::require_key))
         .layer(axum::middleware::from_fn(crate::logging::access_log))
         .with_state(node)
 }
@@ -51,8 +57,9 @@ pub(crate) fn json_body(body: &[u8]) -> Result<Value> {
 }
 
 /// Mirrors the shape of Elasticsearch's root endpoint so clients can probe it.
-async fn info() -> Json<Value> {
+async fn info(axum::extract::State(node): axum::extract::State<Node>) -> Json<Value> {
     Json(json!({
+        "auth_required": node.auth.is_some(),
         "name": "ruskdb",
         "cluster_name": "ruskdb",
         "version": { "number": env!("CARGO_PKG_VERSION"), "build_flavor": "ruskdb" },
@@ -74,4 +81,9 @@ async fn clear_caches(axum::extract::State(node): axum::extract::State<Node>) ->
     node.storage.clear_cache();
     node.search.clear_readers().await;
     Json(json!({ "acknowledged": true }))
+}
+
+/// The admin console: one self-contained page that talks to this API.
+async fn ui() -> axum::response::Html<&'static str> {
+    axum::response::Html(include_str!("../ui.html"))
 }

@@ -6,8 +6,8 @@ use ruskdb_common::{Error, FieldType, Result};
 use ruskdb_split::{DocMapper, parse_date_micros};
 use serde_json::{Map, Value};
 use tantivy::query::{
-    AllQuery, BooleanQuery, ConstScoreQuery, EmptyQuery, ExistsQuery, Occur, PhraseQuery, Query, QueryParser,
-    RangeQuery, TermQuery, TermSetQuery,
+    AllQuery, BooleanQuery, ConstScoreQuery, EmptyQuery, ExistsQuery, FuzzyTermQuery, Occur, PhraseQuery,
+    Query, QueryParser, RangeQuery, TermQuery, TermSetQuery,
 };
 use tantivy::schema::{Field, IndexRecordOption};
 use tantivy::tokenizer::{TextAnalyzer, TokenizerManager};
@@ -18,6 +18,14 @@ pub struct QueryBuilder {
     mapper: DocMapper,
     tokenizers: TokenizerManager,
     analyzer: TextAnalyzer,
+}
+
+/// How many edits a `match` term may be away from an indexed term.
+#[derive(Clone, Copy)]
+enum Fuzziness {
+    Exact,
+    Fixed(u8),
+    Auto,
 }
 
 fn bad(msg: impl Into<String>) -> Error {
@@ -79,7 +87,7 @@ impl QueryBuilder {
         self.mapper.field(name).ok_or_else(|| bad(format!("no mapping found for field [{name}]")))
     }
 
-    fn tokens(&self, text: &str) -> Vec<(usize, String)> {
+    pub(crate) fn tokens(&self, text: &str) -> Vec<(usize, String)> {
         let mut analyzer = self.analyzer.clone();
         let mut stream = analyzer.token_stream(text);
         let mut out = Vec::new();
@@ -192,7 +200,9 @@ impl QueryBuilder {
         match kind {
             "match_all" => Ok(Box::new(AllQuery)),
             "match_none" => Ok(Box::new(EmptyQuery)),
-            "match" => self.match_query(body),
+            "match" => self.match_query(body, "match", false),
+            // Search as you type: the last word matches as a prefix.
+            "match_bool_prefix" => self.match_query(body, "match_bool_prefix", true),
             "match_phrase" => self.match_phrase(body),
             "term" => {
                 let (field, value, _) = field_and_body(body, "term", "value")?;
@@ -242,8 +252,8 @@ impl QueryBuilder {
         }
     }
 
-    fn match_query(&self, body: &Value) -> Result<Box<dyn Query>> {
-        let (name, value, options) = field_and_body(body, "match", "query")?;
+    fn match_query(&self, body: &Value, clause: &str, prefix_last: bool) -> Result<Box<dyn Query>> {
+        let (name, value, options) = field_and_body(body, clause, "query")?;
         let (field, field_type) = self.field(name)?;
         if field_type != FieldType::Text {
             return self.exact(name, value);
@@ -255,12 +265,37 @@ impl QueryBuilder {
             Some(op) => return Err(bad(format!("[match] operator must be and/or, got [{op}]"))),
         };
         let occur = if conjunction { Occur::Must } else { Occur::Should };
-        let mut clauses: Vec<(Occur, Box<dyn Query>)> = self
-            .tokens(&scalar_text(value)?)
+        let fuzziness = match options.and_then(|o| o.get("fuzziness")) {
+            None | Some(Value::Null) => Fuzziness::Exact,
+            Some(Value::String(auto)) if auto.eq_ignore_ascii_case("auto") => Fuzziness::Auto,
+            Some(other) => match other.as_u64().or_else(|| other.as_str().and_then(|s| s.parse().ok())) {
+                Some(edits @ 0..=2) => Fuzziness::Fixed(edits as u8),
+                _ => return Err(bad(format!("[match] fuzziness must be 0, 1, 2 or AUTO, got {other}"))),
+            },
+        };
+        let tokens = self.tokens(&scalar_text(value)?);
+        let last = tokens.len().saturating_sub(1);
+        let mut clauses: Vec<(Occur, Box<dyn Query>)> = tokens
             .into_iter()
-            .map(|(_, text)| {
+            .enumerate()
+            .map(|(position, (_, text))| {
                 let term = Term::from_field_text(field, &text);
-                (occur, Box::new(TermQuery::new(term, IndexRecordOption::WithFreqs)) as Box<dyn Query>)
+                let edits = match fuzziness {
+                    Fuzziness::Exact => 0,
+                    Fuzziness::Fixed(edits) => edits,
+                    // Elasticsearch's AUTO: short words must match exactly.
+                    Fuzziness::Auto => match text.chars().count() {
+                        0..=2 => 0,
+                        3..=5 => 1,
+                        _ => 2,
+                    },
+                };
+                let query: Box<dyn Query> = match (prefix_last && position == last, edits) {
+                    (true, _) => Box::new(FuzzyTermQuery::new_prefix(term, edits, true)),
+                    (false, 0) => Box::new(TermQuery::new(term, IndexRecordOption::WithFreqs)),
+                    (false, _) => Box::new(FuzzyTermQuery::new(term, edits, true)),
+                };
+                (occur, query)
             })
             .collect();
         Ok(match clauses.len() {

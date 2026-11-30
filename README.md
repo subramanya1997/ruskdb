@@ -33,6 +33,26 @@ For R2, set `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` to an R2 API
 token and pass `--storage r2://<account-id>/<bucket>/<prefix>`. For S3, use
 `--storage s3://<bucket>/<prefix>` with the usual `AWS_*` variables.
 
+## Console, API keys, suggestions
+
+Open `http://localhost:9200/_ui` for the built-in console: list and create
+indexes, add documents, search as you type with suggestions and spelling
+corrections, and manage API keys.
+
+Set `RUSKDB_ADMIN_KEY` (16 characters or more) to require keys. That value
+is the root admin key; create scoped keys (`read`, `write`, `admin`) in the
+console or with `POST /_ruskdb/keys`, and send them as
+`Authorization: Bearer <key>`. Without it the node is open to anyone who can
+reach it.
+
+```bash
+curl localhost:9200/logs/_suggest -d '{"field":"message","text":"conection ref"}'
+```
+
+returns completions for the last word and a correction for misspelt ones.
+`match` accepts `"fuzziness": "AUTO"` for typo tolerance, and
+`match_bool_prefix` matches the last word as a prefix.
+
 ## What works
 
 - **Indexes**: create, get, delete; `text`, `keyword`, `long`, `double`, `boolean`, `date` fields.
@@ -41,6 +61,9 @@ token and pass `--storage r2://<account-id>/<bucket>/<prefix>`. For S3, use
 - **Results**: relevance or single-field sort, paging, `_source` on or off.
 - **Aggregations**: `terms`, `histogram`, `date_histogram`, `range`, `avg`, `sum`, `min`, `max`, `stats`, percentiles.
 - **Storage**: one object per split, opened in a single request; time-range pruning from the manifest; background compaction.
+- **Typing help**: `_suggest` completions and corrections, fuzzy `match`, `match_bool_prefix`.
+- **Access control**: API keys with read, write and admin roles, stored hashed in the bucket.
+- **No bucket reads on the query path**: splits are preloaded into the cache and manifests refreshed in the background (`--no-preload` turns this off).
 - **Operations**: structured logs (`--log-format json`), request ids, slow-query log, per-query I/O accounting.
 
 ## Layout

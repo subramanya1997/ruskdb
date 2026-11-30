@@ -20,7 +20,7 @@ Goal: index documents and search them, with the bucket as the only state.
 - [x] `ruskdb-search`: `match`, `match_phrase`, `term`, `terms`, `ids`, `range`, `exists`, `bool`, `query_string`; top-k merge across splits
 - [x] `ruskdb-server`: create/get/delete index, `_bulk`, `_doc`, `_search`, `_count`, `_cat/indices`
 - [x] Structured logs: access log with request ids, commit and merge reports, slow-query log, JSON format
-- [x] Test suite per crate (126 tests), shared test kit, CI with rustfmt and clippy
+- [x] Test suite per crate (143 tests), shared test kit, CI with rustfmt and clippy
 - [x] Benchmark harness with Markdown and JSON reports; `--url` runs the same load against Elasticsearch
 - [x] Conformance test and benchmark against a real R2 bucket (env-gated)
 - [ ] Integration tests against MinIO in CI
@@ -72,6 +72,17 @@ From the side-by-side benchmark. The first round took broad queries from 4-20x b
 - [ ] Manifest garbage collection, fenced against stalled writers
 - [ ] Manifest as checkpoint plus delta log; metastore behind a trait
 - [ ] Backpressure on merge backlog
+
+## Done outside the original milestones
+
+- [x] API keys with read, write and admin roles, hashed at rest in the bucket
+- [x] Admin console served at `/_ui`
+- [x] `_suggest`: completions and spelling corrections from an in-memory vocabulary
+- [x] Fuzzy `match` (`fuzziness`) and `match_bool_prefix` for search as you type
+- [x] Splits preloaded into the cache and manifests refreshed in the background, so queries make no bucket requests
+- [ ] Disk (NVMe) cache tier, so preloading works for indexes larger than memory
+- [ ] Rate limits and per-key index restrictions
+- [ ] Hosted deployment (container image, TLS, a node close to the bucket)
 
 ## M4: Text analysis and relevance
 

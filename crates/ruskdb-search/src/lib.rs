@@ -5,7 +5,8 @@ mod leaf;
 mod query;
 mod request;
 mod service;
+pub mod suggest;
 
 pub use query::{QueryBuilder, time_bounds};
 pub use request::{Hit, SearchRequest, SearchResponse, SearchStats, SortSpec};
-pub use service::{SearchConfig, SearchService};
+pub use service::{SearchConfig, SearchService, SuggestResponse};

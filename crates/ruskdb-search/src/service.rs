@@ -20,6 +20,7 @@ use tantivy::{DocAddress, Executor, Index, ReloadPolicy, Searcher, TantivyDocume
 use crate::leaf::{self, CountPlan, LeafRequest, LeafResponse, Ranking, SortValue};
 use crate::query::QueryBuilder;
 use crate::request::{Hit, SearchRequest, SearchResponse, SearchStats};
+use crate::suggest::{self, Completion, Correction, Vocabulary};
 
 #[derive(Debug, Clone)]
 pub struct SearchConfig {
@@ -35,6 +36,9 @@ pub struct SearchConfig {
     pub search_threads: usize,
     /// Bucket reads issued at once while warming a cold query.
     pub warm_up_concurrency: usize,
+    /// Download every live split into the block cache ahead of queries, so
+    /// no query waits on the bucket. Needs a cache as large as the index.
+    pub preload_splits: bool,
 }
 
 impl Default for SearchConfig {
@@ -46,6 +50,7 @@ impl Default for SearchConfig {
             max_open_splits: 4096,
             search_threads: cores,
             warm_up_concurrency: 64,
+            preload_splits: false,
         }
     }
 }
@@ -70,6 +75,10 @@ struct Inner {
     io_pool: Arc<rayon::ThreadPool>,
     /// Terms already warmed, per split, so warm queries skip warm-up.
     warmed: moka::sync::Cache<(String, tantivy::Term, bool), ()>,
+    /// Splits already downloaded into the block cache.
+    preloaded: Mutex<std::collections::HashSet<String>>,
+    /// Vocabularies by (index, field, manifest version).
+    vocabularies: moka::future::Cache<(String, String, u64), Arc<Vocabulary>>,
 }
 
 #[derive(Clone)]
@@ -104,6 +113,8 @@ impl SearchService {
                 pool: Arc::new(pool),
                 io_pool: Arc::new(io_pool),
                 warmed: moka::sync::Cache::builder().max_capacity(200_000).build(),
+                preloaded: Mutex::default(),
+                vocabularies: moka::future::Cache::builder().max_capacity(64).build(),
             }),
         }
     }
@@ -114,6 +125,7 @@ impl SearchService {
         self.inner.readers.run_pending_tasks().await;
         self.inner.warmed.invalidate_all();
         self.inner.warmed.run_pending_tasks();
+        self.inner.preloaded.lock().clear();
     }
 
     /// Forgets cached state for an index. Call when the index is deleted.
@@ -450,6 +462,180 @@ impl SearchService {
                 Ranking::Field { .. } => Hit { id, score: None, source, sort: Some(value.to_json()) },
             })
             .collect())
+    }
+}
+
+/// Size of the ranges a split is downloaded in when preloading.
+const PRELOAD_CHUNK: u64 = 8 << 20;
+/// Terms read per field for a vocabulary. Beyond this, completions and
+/// corrections see only part of the field's terms.
+const MAX_VOCABULARY_TERMS: usize = 2_000_000;
+
+#[derive(Debug, serde::Serialize)]
+pub struct SuggestResponse {
+    pub took_ms: f64,
+    pub completions: Vec<Completion>,
+    pub correction: Option<Correction>,
+}
+
+impl SearchService {
+    /// Opens every live split of `index` and, if configured, downloads it
+    /// into the block cache. Returns how many splits were newly preloaded.
+    /// Run in the background so queries find everything in memory.
+    pub async fn prewarm(&self, index: &str) -> Result<usize> {
+        let inner = &self.inner;
+        let manifest = inner.metastore.refresh(index).await?;
+        let opened = AtomicUsize::new(0);
+        let mut loaded = 0;
+        for split in &manifest.splits {
+            self.reader(index, split, &opened).await?;
+            if !inner.config.preload_splits || inner.preloaded.lock().contains(&split.id) {
+                continue;
+            }
+            let key: Arc<str> = split_key(index, &split.id).into();
+            let chunks = (0..split.size_bytes).step_by(PRELOAD_CHUNK as usize).map(|start| {
+                let end = (start + PRELOAD_CHUNK).min(split.size_bytes);
+                let (storage, key) = (inner.storage.clone(), key.clone());
+                let size = split.size_bytes;
+                async move { storage.read_cached(&key, size, start..end).await.map(|_| ()) }
+            });
+            futures::stream::iter(chunks).buffer_unordered(4).try_collect::<Vec<()>>().await?;
+            inner.preloaded.lock().insert(split.id.clone());
+            loaded += 1;
+        }
+        if loaded > 0 {
+            tracing::info!(index, splits = loaded, "splits preloaded into cache");
+        }
+        Ok(loaded)
+    }
+
+    /// Keeps manifests fresh and splits open (and preloaded) for every
+    /// index, so searches can use cached state without checking the bucket.
+    pub fn spawn_maintenance(&self, interval: Duration) -> tokio::task::JoinHandle<()> {
+        let service = self.clone();
+        tokio::spawn(async move {
+            let mut indexes: Vec<String> = Vec::new();
+            let mut round = 0u64;
+            loop {
+                // Listing is the expensive request; indexes appear rarely.
+                if round.is_multiple_of(15) {
+                    match service.inner.metastore.list_indexes().await {
+                        Ok(found) => indexes = found,
+                        Err(error) => tracing::warn!(%error, "listing indexes failed"),
+                    }
+                }
+                round += 1;
+                for index in &indexes {
+                    if let Err(error) = service.prewarm(index).await
+                        && !matches!(error, Error::NotFound(_))
+                    {
+                        tracing::warn!(index, %error, "prewarm failed");
+                    }
+                }
+                tokio::time::sleep(interval).await;
+            }
+        })
+    }
+
+    /// Every term of `field` with its document count, sorted by term.
+    async fn vocabulary(
+        &self,
+        index: &str,
+        manifest: &Arc<Manifest>,
+        field: &str,
+    ) -> Result<Arc<Vocabulary>> {
+        let ctx = self.context(manifest)?;
+        let (tantivy_field, field_type) = ctx
+            .builder
+            .mapper()
+            .field(field)
+            .ok_or_else(|| Error::InvalidRequest(format!("no mapping found for field [{field}]")))?;
+        if !matches!(field_type, ruskdb_common::FieldType::Text | ruskdb_common::FieldType::Keyword) {
+            return Err(Error::InvalidRequest(format!("field [{field}] is not a text or keyword field")));
+        }
+        let key = (index.to_string(), field.to_string(), manifest.version);
+        let build = async {
+            let opened = AtomicUsize::new(0);
+            let mut counts: HashMap<String, u64> = HashMap::new();
+            for split in &manifest.splits {
+                let searcher = self.reader(index, split, &opened).await?;
+                let pool = self.inner.io_pool.clone();
+                let terms =
+                    tokio::task::spawn_blocking(move || leaf::term_counts(&searcher, tantivy_field, &pool))
+                        .await
+                        .map_err(join_err)??;
+                for (term, count) in terms {
+                    if counts.len() >= MAX_VOCABULARY_TERMS && !counts.contains_key(&term) {
+                        continue;
+                    }
+                    *counts.entry(term).or_default() += count;
+                }
+            }
+            let mut vocabulary: Vocabulary = counts.into_iter().collect();
+            vocabulary.sort_unstable();
+            Ok::<_, Error>(Arc::new(vocabulary))
+        };
+        self.inner
+            .vocabularies
+            .try_get_with(key, build)
+            .await
+            .map_err(|e: Arc<Error>| Error::Index(e.to_string()))
+    }
+
+    /// Completions for the last word of `text` and a spelling correction for
+    /// the words before it (and for the last word if nothing completes it).
+    pub async fn suggest(
+        &self,
+        index: &str,
+        field: &str,
+        text: &str,
+        size: usize,
+    ) -> Result<SuggestResponse> {
+        let started = Instant::now();
+        let manifest = self.inner.metastore.manifest(index, self.inner.config.manifest_staleness).await?;
+        let vocabulary = self.vocabulary(index, &manifest, field).await?;
+        let ctx = self.context(&manifest)?;
+        let is_text = matches!(ctx.builder.mapper().field(field), Some((_, ruskdb_common::FieldType::Text)));
+        let size = size.clamp(1, 100);
+
+        let (completions, correction) = if !is_text {
+            // Keyword values are whole strings: complete the input as typed.
+            (suggest::complete(&vocabulary, text, size), None)
+        } else {
+            // Analyze as the field does, so input matches indexed terms.
+            let words: Vec<String> = ctx.builder.tokens(text).into_iter().map(|(_, word)| word).collect();
+            let typing_last = !text.ends_with(char::is_whitespace);
+            let (head, last) = match (words.split_last(), typing_last) {
+                (Some((last, head)), true) => (head, Some(last)),
+                _ => (&words[..], None),
+            };
+            let fixed_head = suggest::correct(&vocabulary, head);
+            let head_text = match &fixed_head {
+                Some(fixed) => fixed.text.clone(),
+                None => head.join(" "),
+            };
+            let completions: Vec<Completion> = match last {
+                Some(last) => suggest::complete(&vocabulary, last, size)
+                    .into_iter()
+                    .map(|c| Completion {
+                        text: if head_text.is_empty() { c.text } else { format!("{head_text} {}", c.text) },
+                        doc_count: c.doc_count,
+                    })
+                    .collect(),
+                None => Vec::new(),
+            };
+            // A last word nothing completes is probably misspelt, not unfinished.
+            let correction = match (last, completions.is_empty()) {
+                (Some(_), true) => suggest::correct(&vocabulary, &words),
+                (Some(last), false) => fixed_head.map(|mut fixed| {
+                    fixed.text = format!("{} {last}", fixed.text);
+                    fixed
+                }),
+                (None, _) => fixed_head,
+            };
+            (completions, correction)
+        };
+        Ok(SuggestResponse { took_ms: started.elapsed().as_secs_f64() * 1000.0, completions, correction })
     }
 }
 

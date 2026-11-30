@@ -442,6 +442,8 @@ fn error_classification() {
         (Error::NotFound("x".into()), 404),
         (Error::AlreadyExists("x".into()), 400),
         (Error::InvalidRequest("x".into()), 400),
+        (Error::Unauthorized("x".into()), 401),
+        (Error::Forbidden("x".into()), 403),
         (Error::Conflict("x".into()), 409),
         (Error::Storage("x".into()), 503),
         (Error::Index("x".into()), 500),
@@ -450,4 +452,226 @@ fn error_classification() {
     for (error, status) in cases {
         assert_eq!(api::classify(&error).0.as_u16(), status, "{error:?}");
     }
+}
+
+const ADMIN_KEY: &str = "test-admin-key-0123456789";
+
+fn secured() -> Api {
+    let scratch = tempfile::tempdir().unwrap();
+    let mut config = NodeConfig::in_memory(scratch.path());
+    config.ingest.commit_interval = Duration::from_millis(20);
+    config.ingest.writer_threads = 1;
+    config.ingest.writer_memory_bytes = 32 << 20;
+    config.ingest.compaction = None;
+    config.search.manifest_staleness = Duration::ZERO;
+    config.admin_key = Some(ADMIN_KEY.into());
+    let node = Node::open(config).unwrap();
+    Api { router: api::router(node.clone()), node, _scratch: scratch }
+}
+
+impl Api {
+    async fn with_key(
+        &self,
+        key: Option<&str>,
+        method: Method,
+        path: &str,
+        body: Value,
+    ) -> (StatusCode, Value) {
+        let mut request = Request::builder().method(method).uri(path);
+        if let Some(key) = key {
+            request = request.header("authorization", format!("Bearer {key}"));
+        }
+        let body = if body.is_null() { String::new() } else { body.to_string() };
+        let response = self.router.clone().oneshot(request.body(Body::from(body)).unwrap()).await.unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn api_keys_enforce_roles() {
+    let api = secured();
+    let admin = Some(ADMIN_KEY);
+
+    // Without a key only the probe, health check and console page are open.
+    let (status, body) = api.with_key(None, Method::GET, "/", Value::Null).await;
+    assert_eq!((status, body["auth_required"].as_bool()), (StatusCode::OK, Some(true)));
+    assert_eq!(api.with_key(None, Method::GET, "/_cluster/health", Value::Null).await.0, StatusCode::OK);
+    assert_eq!(api.with_key(None, Method::GET, "/_ui", Value::Null).await.0, StatusCode::OK);
+    for (method, path) in [
+        (Method::GET, "/_cat/indices"),
+        (Method::PUT, "/logs"),
+        (Method::GET, "/_ruskdb/keys"),
+        (Method::POST, "/logs/_search"),
+    ] {
+        let (status, body) = api.with_key(None, method.clone(), path, Value::Null).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {path}");
+        assert_eq!(error_type(&body), "security_exception");
+    }
+    assert_eq!(
+        api.with_key(Some("wrong-key"), Method::GET, "/_cat/indices", Value::Null).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    // A prefix of the right key is still wrong.
+    assert_eq!(
+        api.with_key(Some(&ADMIN_KEY[..10]), Method::GET, "/_cat/indices", Value::Null).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+
+    assert_eq!(api.with_key(admin, Method::PUT, "/logs", logs_mapping()).await.0, StatusCode::OK);
+
+    let mut keys = std::collections::HashMap::new();
+    for role in ["read", "write", "admin"] {
+        let (status, body) = api
+            .with_key(
+                admin,
+                Method::POST,
+                "/_ruskdb/keys",
+                json!({ "name": format!("{role} key"), "role": role }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let key = body["key"].as_str().unwrap().to_owned();
+        assert!(key.starts_with("rk_") && key.len() > 60);
+        assert_eq!(body["record"]["role"], role);
+        assert!(body["record"].get("hash").is_none(), "the hash must not be returned");
+        keys.insert(role, key);
+    }
+
+    let doc = json!({ "message": "hello", "status": 200 });
+    let search = json!({ "query": { "match_all": {} } });
+    // (role, method, path, body, allowed)
+    let cases = [
+        ("read", Method::POST, "/logs/_search", search.clone(), true),
+        ("read", Method::GET, "/logs/_count", Value::Null, true),
+        ("read", Method::GET, "/_cat/indices", Value::Null, true),
+        ("read", Method::POST, "/logs/_doc", doc.clone(), false),
+        ("read", Method::PUT, "/other", json!({}), false),
+        ("read", Method::GET, "/_ruskdb/keys", Value::Null, false),
+        ("write", Method::POST, "/logs/_doc", doc.clone(), true),
+        ("write", Method::POST, "/logs/_search", search.clone(), true),
+        ("write", Method::DELETE, "/logs", Value::Null, false),
+        ("write", Method::POST, "/_ruskdb/keys", json!({ "name": "x" }), false),
+        ("admin", Method::PUT, "/other", json!({}), true),
+        ("admin", Method::GET, "/_ruskdb/keys", Value::Null, true),
+        ("admin", Method::DELETE, "/other", Value::Null, true),
+    ];
+    for (role, method, path, body, allowed) in cases {
+        let (status, response) = api.with_key(Some(&keys[role]), method.clone(), path, body).await;
+        if allowed {
+            assert!(status.is_success(), "{role} {method} {path} -> {status} {response}");
+        } else {
+            assert_eq!(status, StatusCode::FORBIDDEN, "{role} {method} {path}");
+            assert_eq!(error_type(&response), "security_exception");
+        }
+    }
+    // Elasticsearch clients send "ApiKey"; that scheme works too.
+    let request = Request::builder()
+        .uri("/logs/_count")
+        .header("authorization", format!("ApiKey {}", keys["read"]))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(api.router.clone().oneshot(request).await.unwrap().status(), StatusCode::OK);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn api_keys_are_listed_revoked_and_stored_hashed() {
+    let api = secured();
+    let admin = Some(ADMIN_KEY);
+    let (_, created) = api
+        .with_key(admin, Method::POST, "/_ruskdb/keys", json!({ "name": "storefront", "role": "read" }))
+        .await;
+    let (key, id) =
+        (created["key"].as_str().unwrap().to_owned(), created["record"]["id"].as_str().unwrap().to_owned());
+
+    let (_, listed) = api.with_key(admin, Method::GET, "/_ruskdb/keys", Value::Null).await;
+    assert_eq!(listed["keys"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["keys"][0]["name"], "storefront");
+    assert!(!listed.to_string().contains(&key), "listing must never reveal a key");
+
+    // What is in the bucket cannot be used to authenticate.
+    let objects = api.node.storage.list("system/keys", None).await.unwrap();
+    assert_eq!(objects.len(), 1);
+    let stored =
+        String::from_utf8(api.node.storage.get(&objects[0].path).await.unwrap().unwrap().to_vec()).unwrap();
+    assert!(!stored.contains(&key) && stored.contains("\"hash\""));
+    let hash = serde_json::from_str::<Value>(&stored).unwrap()["hash"].as_str().unwrap().to_owned();
+    assert_eq!(
+        api.with_key(Some(&hash), Method::GET, "/_cat/indices", Value::Null).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+
+    assert_eq!(api.with_key(Some(&key), Method::GET, "/_cat/indices", Value::Null).await.0, StatusCode::OK);
+    assert_eq!(
+        api.with_key(admin, Method::DELETE, &format!("/_ruskdb/keys/{id}"), Value::Null).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        api.with_key(Some(&key), Method::GET, "/_cat/indices", Value::Null).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        api.with_key(admin, Method::DELETE, &format!("/_ruskdb/keys/{id}"), Value::Null).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        api.with_key(admin, Method::DELETE, "/_ruskdb/keys/..%2Fx", Value::Null).await.0,
+        StatusCode::BAD_REQUEST
+    );
+
+    for bad in [json!({}), json!({ "name": "" }), json!({ "name": "x", "role": "root" })] {
+        assert_eq!(api.with_key(admin, Method::POST, "/_ruskdb/keys", bad).await.0, StatusCode::BAD_REQUEST);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn open_node_has_no_key_management_and_serves_the_console() {
+    let api = Api::new();
+    assert_eq!(api.get("/").await.1["auth_required"], false);
+    assert_eq!(api.get("/_ruskdb/keys").await.0, StatusCode::BAD_REQUEST);
+    let request = Request::builder().uri("/_ui").body(Body::empty()).unwrap();
+    let response = api.router.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(response.headers()["content-type"].to_str().unwrap().starts_with("text/html"));
+    let page = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert!(String::from_utf8_lossy(&page).contains("RuskDB Console"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn suggest_endpoint() {
+    let api = Api::new();
+    api.create_logs().await;
+    let docs: Vec<String> =
+        ["connection refused by upstream", "connection reset", "connected to upstream", "request completed"]
+            .iter()
+            .map(|m| json!({ "message": m }).to_string())
+            .collect();
+    api.bulk("/logs/_bulk", &bulk_lines(&docs)).await;
+
+    let (status, body) = api.post("/logs/_suggest", json!({ "field": "message", "text": "conn" })).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["completions"][0], json!({ "text": "connection", "doc_count": 2 }));
+    assert_eq!(body["completions"][1]["text"], "connected");
+    assert!(body["took_ms"].is_number());
+    assert_eq!(body["correction"], Value::Null);
+
+    let (_, body) = api
+        .post("/logs/_suggest", json!({ "field": "message", "text": "conection refusd", "size": 3 }))
+        .await;
+    assert_eq!(body["correction"]["text"], "connection refused");
+    assert_eq!(body["correction"]["changes"].as_array().unwrap().len(), 2);
+
+    for bad in [
+        json!({ "text": "a" }),
+        json!({ "field": "message" }),
+        json!({ "field": "status", "text": "2" }),
+        json!({ "field": "message", "text": "a", "size": "many" }),
+    ] {
+        assert_eq!(api.post("/logs/_suggest", bad).await.0, StatusCode::BAD_REQUEST);
+    }
+    assert_eq!(
+        api.post("/missing/_suggest", json!({ "field": "f", "text": "a" })).await.0,
+        StatusCode::NOT_FOUND
+    );
 }

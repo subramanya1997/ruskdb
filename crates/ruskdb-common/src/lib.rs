@@ -16,6 +16,12 @@ pub enum Error {
     AlreadyExists(String),
     #[error("{0}")]
     InvalidRequest(String),
+    /// No valid credentials were presented.
+    #[error("{0}")]
+    Unauthorized(String),
+    /// The credentials are valid but do not allow the action.
+    #[error("{0}")]
+    Forbidden(String),
     /// A concurrent writer kept winning the manifest commit race.
     #[error("commit conflict: {0}")]
     Conflict(String),

@@ -70,6 +70,20 @@ struct ServeArgs {
     #[arg(long, default_value_t = 1000)]
     slow_query_ms: u64,
 
+    /// Require API keys. This value is the root admin key; create further
+    /// keys in the console at /_ui. Prefer the environment variable, so the
+    /// secret stays out of shell history and process listings.
+    #[arg(long, env = "RUSKDB_ADMIN_KEY", hide_env_values = true)]
+    admin_key: Option<String>,
+
+    /// Do not download splits into the cache ahead of queries.
+    #[arg(long)]
+    no_preload: bool,
+
+    /// How often manifests are re-checked in the background, in milliseconds.
+    #[arg(long, default_value_t = 2000)]
+    refresh_interval_ms: u64,
+
     #[arg(long, env = "RUSKDB_LOG_FORMAT", value_enum, default_value = "text")]
     log_format: LogFormat,
 }
@@ -102,7 +116,23 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
     config.ingest.single_segment_splits = !args.multi_segment_splits;
     config.slow_query = Duration::from_millis(args.slow_query_ms);
 
+    config.admin_key = args.admin_key.filter(|key| !key.is_empty());
+    if let Some(key) = &config.admin_key
+        && key.len() < 16
+    {
+        anyhow::bail!("the admin key must be at least 16 characters");
+    }
+    config.search.preload_splits = !args.no_preload;
+    // A background task keeps manifests fresh, so searches need not check
+    // the bucket themselves. Writes through this node are seen at once.
+    let refresh = Duration::from_millis(args.refresh_interval_ms.max(100));
+    config.search.manifest_staleness = refresh * 30;
+
     let node = Node::open(config)?;
+    node.search.spawn_maintenance(refresh);
+    if node.auth.is_none() {
+        tracing::warn!("running without authentication; set RUSKDB_ADMIN_KEY before exposing this node");
+    }
     let listener = tokio::net::TcpListener::bind(args.listen).await?;
     tracing::info!(
         listen = %args.listen,
