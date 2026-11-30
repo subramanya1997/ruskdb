@@ -2016,6 +2016,7 @@ dependencies = [
  "futures",
  "moka",
  "parking_lot",
+ "rayon",
  "ruskdb-common",
  "ruskdb-ingest",
  "ruskdb-metastore",

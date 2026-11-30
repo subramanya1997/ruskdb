@@ -31,6 +31,7 @@ tantivy = { version = "0.27", features = ["quickwit"] }
 bytes = "1"
 futures = "0.3"
 ulid = "1"
+rayon = "1"
 time = { version = "0.3", features = ["parsing", "formatting"] }
 stable_deref_trait = "1"
 tempfile = "3"

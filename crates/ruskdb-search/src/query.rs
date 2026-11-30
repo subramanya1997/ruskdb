@@ -137,6 +137,56 @@ impl QueryBuilder {
         })
     }
 
+    /// How to count the matches of `dsl` most cheaply. Only shapes whose
+    /// count is exactly derivable from index statistics get a special plan.
+    pub(crate) fn count_plan(&self, dsl: &Value) -> crate::leaf::CountPlan {
+        use crate::leaf::CountPlan;
+        let single_pass = CountPlan::Query { separate: false };
+        let Ok((kind, body)) = single_entry(dsl, "query") else { return single_pass };
+        match kind {
+            // One dictionary lookup counts a term.
+            "term" => CountPlan::Query { separate: true },
+            "match" => {
+                let Ok((name, value, options)) = field_and_body(body, "match", "query") else {
+                    return single_pass;
+                };
+                let conjunction = options
+                    .and_then(|o| o.get("operator"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|op| op.eq_ignore_ascii_case("and"));
+                let tokens = match self.field(name) {
+                    Ok((_, FieldType::Text)) => {
+                        scalar_text(value).map(|t| self.tokens(&t).len()).unwrap_or(0)
+                    }
+                    _ => 1,
+                };
+                // One term is counted for free; a union of terms lets the
+                // top hits skip most postings. An intersection does neither.
+                CountPlan::Query { separate: tokens <= 1 || !conjunction }
+            }
+            "terms" => {
+                let Ok((name, Value::Array(values))) = single_entry(body, "terms") else {
+                    return single_pass;
+                };
+                match self.field(name) {
+                    // Dates are matched through the column, and text is
+                    // tokenized, so neither has one dictionary term per value.
+                    Ok((_, FieldType::Date | FieldType::Text)) | Err(_) => return single_pass,
+                    Ok(_) => {}
+                }
+                let Ok(mut terms) = values.iter().map(|v| self.term(name, v)).collect::<Result<Vec<_>>>()
+                else {
+                    return single_pass;
+                };
+                // Frequencies of the same term must not be added twice.
+                terms.sort();
+                terms.dedup();
+                CountPlan::TermSum { field: name.to_string(), terms }
+            }
+            _ => single_pass,
+        }
+    }
+
     pub fn build(&self, dsl: &Value) -> Result<Box<dyn Query>> {
         let (kind, body) = single_entry(dsl, "query")?;
         match kind {

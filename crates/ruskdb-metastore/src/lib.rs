@@ -27,7 +27,20 @@ pub struct SplitMeta {
     /// Min and max of the index's timestamp field, in microseconds.
     #[serde(default)]
     pub time_range: Option<(i64, i64)>,
+    /// Fields that hold more than one value in some document of this split.
+    /// `None` means not recorded (splits written before this was tracked),
+    /// which has to be treated as "any field might".
+    #[serde(default)]
+    pub multi_valued_fields: Option<Vec<String>>,
     pub created_at_ms: u64,
+}
+
+impl SplitMeta {
+    /// Whether every document in this split is known to hold at most one
+    /// value of `field`.
+    pub fn is_single_valued(&self, field: &str) -> bool {
+        self.multi_valued_fields.as_ref().is_some_and(|multi| !multi.iter().any(|f| f == field))
+    }
 }
 
 /// A split removed from the live set (merged away) whose object still exists.
@@ -236,6 +249,7 @@ mod tests {
             size_bytes: 10,
             footer_offset: 5,
             time_range: None,
+            multi_valued_fields: None,
             created_at_ms: 0,
         }
     }
@@ -388,6 +402,12 @@ mod tests {
         let m: Manifest = serde_json::from_str(json).unwrap();
         assert!(m.retired.is_empty());
         assert_eq!(m.splits[0].time_range, None);
+        // Unknown is not the same as "none": nothing may be assumed.
+        assert_eq!(m.splits[0].multi_valued_fields, None);
+        assert!(!m.splits[0].is_single_valued("anything"));
+        let mut known = m.splits[0].clone();
+        known.multi_valued_fields = Some(vec!["tags".into()]);
+        assert!(known.is_single_valued("status") && !known.is_single_valued("tags"));
         assert_eq!((m.num_docs(), m.size_bytes()), (2, 9));
         assert_eq!(serde_json::from_str::<Manifest>(&serde_json::to_string(&m).unwrap()).unwrap(), m);
     }

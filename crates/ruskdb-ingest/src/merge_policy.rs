@@ -13,11 +13,22 @@ pub struct MergePolicy {
     pub max_merge_factor: usize,
     /// Everything smaller than this counts as level 0.
     pub min_level_docs: u64,
+    /// Segments inside a merged split grow to about this size and no
+    /// further. A split is searched one core per segment, so one huge
+    /// segment would leave most cores idle; segments this size also keep
+    /// narrow time ranges, which range filters and time sorts use to skip.
+    pub segment_target_docs: u64,
 }
 
 impl Default for MergePolicy {
     fn default() -> Self {
-        Self { target_docs: 10_000_000, merge_factor: 10, max_merge_factor: 12, min_level_docs: 100_000 }
+        Self {
+            target_docs: 10_000_000,
+            merge_factor: 10,
+            max_merge_factor: 12,
+            min_level_docs: 100_000,
+            segment_target_docs: 1_000_000,
+        }
     }
 }
 
@@ -78,6 +89,7 @@ mod tests {
             size_bytes: num_docs * 100,
             footer_offset: 0,
             time_range: None,
+            multi_valued_fields: None,
             created_at_ms: 0,
         }
     }

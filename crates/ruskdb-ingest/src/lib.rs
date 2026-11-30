@@ -4,7 +4,7 @@ mod compactor;
 mod indexer;
 mod merge_policy;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -82,6 +82,7 @@ pub struct PreparedBatch {
     docs: Vec<TantivyDocument>,
     source_bytes: usize,
     time_range: Option<(i64, i64)>,
+    multi_valued: BTreeSet<String>,
     pub items: Vec<ItemResult>,
 }
 
@@ -91,13 +92,14 @@ impl PreparedBatch {
             docs: Vec::with_capacity(inputs.len()),
             source_bytes: 0,
             time_range: None,
+            multi_valued: BTreeSet::new(),
             items: Vec::with_capacity(inputs.len()),
         };
         for input in inputs {
             let id = input.id.unwrap_or_else(|| ulid::Ulid::new().to_string().to_lowercase());
             let built = serde_json::from_str::<serde_json::Value>(&input.raw)
                 .map_err(|e| Error::invalid(format!("malformed JSON: {e}")))
-                .and_then(|value| mapper.build(&id, &input.raw, &value));
+                .and_then(|value| mapper.build_tracking(&id, &input.raw, &value, &mut batch.multi_valued));
             match built {
                 Ok((doc, timestamp)) => {
                     batch.docs.push(doc);
@@ -170,7 +172,7 @@ impl IngestService {
 
     /// Indexes a batch and returns once it is durable and searchable.
     pub async fn ingest(&self, index: &str, batch: PreparedBatch) -> Result<Vec<ItemResult>> {
-        let PreparedBatch { docs, source_bytes, time_range, items } = batch;
+        let PreparedBatch { docs, source_bytes, time_range, multi_valued, items } = batch;
         if docs.is_empty() {
             return Ok(items);
         }
@@ -179,7 +181,7 @@ impl IngestService {
         // its commit must not keep the indexer from being shut down, since
         // shutting down is what flushes it.
         let tx = self.indexer(index).await?.tx.clone();
-        tx.send(indexer::Batch { docs, source_bytes, time_range, ack })
+        tx.send(indexer::Batch { docs, source_bytes, time_range, multi_valued, ack })
             .await
             .map_err(|_| Error::Internal(format!("indexer for [{index}] has stopped")))?;
         drop(tx);
@@ -287,9 +289,15 @@ impl IngestService {
                 break;
             }
             for inputs in plans {
-                let report =
-                    merge_splits(&inner.storage, &inner.metastore, index, &inputs, &inner.config.data_dir)
-                        .await?;
+                let report = merge_splits(
+                    &inner.storage,
+                    &inner.metastore,
+                    index,
+                    &inputs,
+                    &inner.config.data_dir,
+                    policy.segment_target_docs,
+                )
+                .await?;
                 tracing::info!(
                     index,
                     inputs = report.inputs,

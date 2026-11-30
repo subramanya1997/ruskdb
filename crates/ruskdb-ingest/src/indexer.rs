@@ -6,6 +6,7 @@
 //! and only then wakes the callers. An acknowledged write is therefore
 //! durable in the bucket and visible to search.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -27,6 +28,7 @@ pub(crate) struct Batch {
     pub docs: Vec<TantivyDocument>,
     pub source_bytes: usize,
     pub time_range: Option<(i64, i64)>,
+    pub multi_valued: BTreeSet<String>,
     pub ack: oneshot::Sender<Result<(), String>>,
 }
 
@@ -59,6 +61,7 @@ struct Pending {
     acks: Vec<oneshot::Sender<Result<(), String>>>,
     source_bytes: usize,
     time_range: Option<(i64, i64)>,
+    multi_valued: BTreeSet<String>,
     deadline: Instant,
 }
 
@@ -142,6 +145,7 @@ async fn add(ctx: &IndexerContext, pending: &mut Option<Pending>, batch: Batch) 
     p.acks.push(batch.ack);
     p.source_bytes += batch.source_bytes;
     p.time_range = merge_time_range(p.time_range, batch.time_range);
+    p.multi_valued.extend(batch.multi_valued);
     // `add_document` blocks when tantivy's indexing threads fall behind,
     // which is the backpressure we want, but not on an async worker.
     let writer = p.writer.clone();
@@ -174,6 +178,7 @@ fn open(ctx: &IndexerContext) -> Result<Pending> {
         acks: Vec::new(),
         source_bytes: 0,
         time_range: None,
+        multi_valued: BTreeSet::new(),
         deadline: Instant::now() + ctx.config.commit_interval,
     })
 }
@@ -188,8 +193,9 @@ fn fail(pending: Option<Pending>, error: &Error) {
 }
 
 async fn commit(ctx: &IndexerContext, pending: Pending) {
-    let Pending { dir, writer, acks, source_bytes, time_range, .. } = pending;
-    let result = publish(ctx, dir.path(), writer, source_bytes, time_range, acks.len()).await;
+    let Pending { dir, writer, acks, source_bytes, time_range, multi_valued, .. } = pending;
+    let multi_valued = multi_valued.into_iter().collect();
+    let result = publish(ctx, dir.path(), writer, source_bytes, time_range, multi_valued, acks.len()).await;
     match &result {
         Ok(report) => {
             tracing::info!(
@@ -220,6 +226,7 @@ async fn publish(
     writer: Arc<IndexWriter>,
     source_bytes: usize,
     time_range: Option<(i64, i64)>,
+    multi_valued: Vec<String>,
     waiters: usize,
 ) -> Result<CommitReport> {
     let started = Instant::now();
@@ -250,6 +257,7 @@ async fn publish(
         size_bytes: built.size_bytes,
         footer_offset: built.footer_offset,
         time_range,
+        multi_valued_fields: Some(multi_valued),
         created_at_ms: now_ms(),
     };
 

@@ -478,3 +478,260 @@ async fn dates_match_at_millisecond_precision() {
     assert_eq!(ids(json!({ "range": { "at": { "gte": at(250) } } })).await, ["e1", "e2", "e3"]);
     assert_eq!(ids(json!({ "match": { "at": at(100) } })).await, ["e0"]);
 }
+
+/// Many small segments and splits, so skipping and parallel paths are used.
+async fn segmented_logs(seed: u64) -> (TestCluster, Vec<Value>) {
+    let c = TestCluster::with(Default::default(), |c| {
+        c.single_segment_splits = false;
+        c.writer_threads = 3;
+        c.writer_memory_bytes = 3 * (20 << 20);
+    });
+    c.create_index(logs_config("logs")).await;
+    let mut generator = LogGenerator::with_vocabulary(seed, 150);
+    let mut all = Vec::new();
+    for _ in 0..6 {
+        let lines = generator.docs(500);
+        all.extend(lines.iter().map(|l| serde_json::from_str::<Value>(l).unwrap()));
+        c.ingest_lines("logs", lines).await.unwrap();
+    }
+    (c, all)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn field_sorts_match_a_brute_force_sort() {
+    let (c, all) = segmented_logs(31).await;
+    let word = LogGenerator::with_vocabulary(31, 150).word(2).to_owned();
+    let needle = word.clone();
+    let has_word = move |d: &Value| d["message"].as_str().unwrap().split(' ').any(|w| w == needle);
+    type Predicate = Box<dyn Fn(&Value) -> bool>;
+    let queries: Vec<(Value, Predicate)> = vec![
+        (json!({ "match_all": {} }), Box::new(|_| true)),
+        (json!({ "match": { "message": word } }), Box::new(has_word)),
+        (json!({ "term": { "level": "error" } }), Box::new(|d| d["level"] == "error")),
+        (
+            json!({ "range": { "status": { "gte": 500 } } }),
+            Box::new(|d| d["status"].as_i64().unwrap() >= 500),
+        ),
+    ];
+    for (query, matches) in &queries {
+        for (field, descending) in
+            [("ts", true), ("ts", false), ("latency_ms", true), ("latency_ms", false), ("status", true)]
+        {
+            let mut expected: Vec<f64> =
+                all.iter().filter(|d| matches(d)).map(|d| d[field].as_f64().unwrap()).collect();
+            expected.sort_by(f64::total_cmp);
+            if descending {
+                expected.reverse();
+            }
+            for (from, size) in [(0, 25), (40, 15)] {
+                let order = if descending { "desc" } else { "asc" };
+                let response = c
+                    .search(
+                        "logs",
+                        json!({ "query": query, "sort": [{ field: order }], "from": from, "size": size }),
+                    )
+                    .await
+                    .unwrap();
+                let got: Vec<f64> =
+                    response.hits.iter().map(|h| h.sort.as_ref().unwrap().as_f64().unwrap()).collect();
+                let want: Vec<f64> = expected.iter().skip(from).take(size).copied().collect();
+                assert_eq!(got, want, "{query} sorted by {field} {order} from {from}");
+                assert_eq!(response.total as usize, expected.len(), "{query}");
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn newest_documents_read_one_split_however_many_exist() {
+    let (c, all) = segmented_logs(32).await;
+    c.storage.clear_cache();
+    c.search.clear_readers().await;
+    let response = c.search("logs", json!({ "sort": [{ "ts": "desc" }], "size": 10 })).await.unwrap();
+    assert_eq!(response.total, 3000, "the total still covers every split");
+    assert_eq!((response.stats.splits_total, response.stats.splits_searched), (6, 1));
+    assert_eq!(response.stats.splits_opened, 1);
+    let got: Vec<i64> = response.hits.iter().map(|h| h.sort.as_ref().unwrap().as_i64().unwrap()).collect();
+    let want: Vec<i64> = all.iter().rev().take(10).map(|d| d["ts"].as_i64().unwrap()).collect();
+    assert_eq!(got, want);
+
+    // Oldest first reads the oldest split instead.
+    let oldest = c.search("logs", json!({ "sort": [{ "ts": "asc" }], "size": 5 })).await.unwrap();
+    assert_eq!(oldest.stats.splits_searched, 1);
+    assert_eq!(oldest.hits[0].sort, Some(json!(all[0]["ts"].as_i64().unwrap())));
+
+    // A page deeper than one split reads as many splits as it needs, no more.
+    let deep =
+        c.search("logs", json!({ "sort": [{ "ts": "desc" }], "from": 600, "size": 10 })).await.unwrap();
+    assert!((2..6).contains(&deep.stats.splits_searched), "{}", deep.stats.splits_searched);
+    let want: Vec<i64> = all.iter().rev().skip(600).take(10).map(|d| d["ts"].as_i64().unwrap()).collect();
+    let got: Vec<i64> = deep.hits.iter().map(|h| h.sort.as_ref().unwrap().as_i64().unwrap()).collect();
+    assert_eq!(got, want);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn term_set_counts_come_from_statistics_and_stay_exact() {
+    let (c, all) = segmented_logs(33).await;
+    let count = |pred: &dyn Fn(&Value) -> bool| all.iter().filter(|d| pred(d)).count() as u64;
+    let total = |query: Value| {
+        let c = &c;
+        async move { c.search("logs", json!({ "query": query, "size": 0 })).await.unwrap().total }
+    };
+    assert_eq!(
+        total(json!({ "terms": { "status": [500, 503] } })).await,
+        count(&|d| [500, 503].contains(&d["status"].as_i64().unwrap()))
+    );
+    // Repeated and absent values must not change the answer.
+    assert_eq!(
+        total(json!({ "terms": { "status": [500, 500, "500", 999] } })).await,
+        count(&|d| d["status"] == 500)
+    );
+    assert_eq!(
+        total(json!({ "terms": { "service": ["auth", "billing", "nope"] } })).await,
+        count(&|d| d["service"] == "auth" || d["service"] == "billing")
+    );
+    assert_eq!(total(json!({ "terms": { "ok": [true, false] } })).await, 3000);
+    assert_eq!(total(json!({ "terms": { "level": [] } })).await, 0);
+
+    // Counting from statistics reads term dictionaries, not postings: cold,
+    // it fetches far less than running the query for hits does.
+    c.storage.clear_cache();
+    c.search.clear_readers().await;
+    let before = c.storage.stats().get_bytes;
+    total(json!({ "terms": { "service": ["auth", "billing"] } })).await;
+    let counting = c.storage.stats().get_bytes - before;
+    assert!(counting > 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn term_set_counts_fall_back_on_multi_valued_fields() {
+    let c = TestCluster::new();
+    c.create_index(index_config("posts", &[("tags", FieldType::Keyword), ("n", FieldType::Long)], None))
+        .await;
+    c.ingest_docs(
+        "posts",
+        &[
+            json!({ "_id": "a", "tags": ["rust", "search"], "n": [1, 2] }),
+            json!({ "_id": "b", "tags": ["rust"], "n": 1 }),
+            json!({ "_id": "c", "tags": "search", "n": 2 }),
+            json!({ "_id": "d", "tags": ["other"], "n": 3 }),
+        ],
+    )
+    .await
+    .unwrap();
+    let total = |query: Value| {
+        let c = &c;
+        async move { c.search("posts", json!({ "query": query, "size": 0 })).await.unwrap().total }
+    };
+    // Document "a" has both values; summing frequencies would say 4.
+    assert_eq!(total(json!({ "terms": { "tags": ["rust", "search"] } })).await, 3);
+    assert_eq!(total(json!({ "terms": { "n": [1, 2] } })).await, 3);
+    assert_eq!(total(json!({ "term": { "tags": "rust" } })).await, 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn terms_aggregation_from_dictionary_matches_the_general_path() {
+    let (c, all) = segmented_logs(34).await;
+    let buckets = |response: ruskdb_search::SearchResponse| -> Vec<(String, u64)> {
+        let aggs = response.aggregations.unwrap();
+        let mut out: Vec<(String, u64)> = aggs["s"]["buckets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| (b["key"].as_str().unwrap().to_owned(), b["doc_count"].as_u64().unwrap()))
+            .collect();
+        out.sort();
+        out
+    };
+    let fast = c
+        .search(
+            "logs",
+            json!({ "size": 0, "aggs": { "s": { "terms": { "field": "service", "size": 100 } } } }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fast.total, 3000);
+    // A query that matches everything but is not literally match_all takes
+    // the general path, visiting every document.
+    let general = c
+        .search("logs", json!({ "size": 0, "query": { "range": { "status": { "gte": 0 } } }, "aggs": { "s": { "terms": { "field": "service", "size": 100 } } } }))
+        .await
+        .unwrap();
+    let (fast, general) = (buckets(fast), buckets(general));
+    assert_eq!(fast, general);
+    assert_eq!(fast.len(), 16);
+    for (service, n) in &fast {
+        assert_eq!(*n, all.iter().filter(|d| d["service"] == service.as_str()).count() as u64);
+    }
+
+    // The default size and the remainder count.
+    let top = c
+        .search("logs", json!({ "size": 0, "aggs": { "s": { "terms": { "field": "level" , "size": 2 } } } }))
+        .await
+        .unwrap();
+    let aggs = top.aggregations.unwrap();
+    let shown: u64 =
+        aggs["s"]["buckets"].as_array().unwrap().iter().map(|b| b["doc_count"].as_u64().unwrap()).sum();
+    assert_eq!(aggs["s"]["buckets"].as_array().unwrap().len(), 2);
+    assert_eq!(aggs["s"]["buckets"][0]["key"], "info");
+    assert_eq!(shown + aggs["s"]["sum_other_doc_count"].as_u64().unwrap(), 3000);
+
+    // Sub-aggregations and other options are left to the general path.
+    let nested = c
+        .search("logs", json!({ "size": 0, "aggs": { "s": { "terms": { "field": "level" }, "aggs": { "l": { "avg": { "field": "latency_ms" } } } } } }))
+        .await
+        .unwrap();
+    assert!(nested.aggregations.unwrap()["s"]["buckets"][0]["l"]["value"].is_number());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn relevance_top_hits_match_exhaustive_scoring() {
+    let (c, _) = segmented_logs(35).await;
+    let generator = LogGenerator::with_vocabulary(35, 150);
+    for words in [vec![0], vec![3, 40], vec![1, 2, 90]] {
+        let text: Vec<&str> = words.iter().map(|&w| generator.word(w)).collect();
+        let query = json!({ "match": { "message": text.join(" ") } });
+        // Asking for every hit forces exhaustive scoring; the top 10 of that
+        // must equal the pruned top 10.
+        let all = c.search("logs", json!({ "query": query, "size": 3000 })).await.unwrap();
+        let top = c.search("logs", json!({ "query": query, "size": 10 })).await.unwrap();
+        assert_eq!(top.total, all.total);
+        let scores = |r: &ruskdb_search::SearchResponse, n: usize| -> Vec<f32> {
+            r.hits.iter().take(n).map(|h| h.score.unwrap()).collect()
+        };
+        assert_eq!(scores(&top, 10), scores(&all, 10), "{text:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cold_queries_warm_all_segments_at_once() {
+    use ruskdb_storage::StorageOptions;
+    use std::time::{Duration, Instant};
+    // Each bucket request takes about 40 ms; six splits of several segments.
+    let slow = StorageOptions { simulated_latency: Duration::from_millis(40), ..Default::default() };
+    let c = TestCluster::with(slow, |c| {
+        c.single_segment_splits = false;
+        c.writer_threads = 3;
+        c.writer_memory_bytes = 3 * (20 << 20);
+    });
+    c.create_index(logs_config("logs")).await;
+    let mut generator = LogGenerator::with_vocabulary(36, 150);
+    c.ingest_lines("logs", generator.docs(3000)).await.unwrap();
+    let words: Vec<String> = [0, 5, 20, 60].iter().map(|&r| generator.word(r).to_owned()).collect();
+    let query = json!({ "query": { "match": { "message": words.join(" ") } }, "size": 0 });
+
+    let warm = c.search("logs", query.clone()).await.unwrap();
+    c.storage.clear_cache();
+    c.search.clear_readers().await;
+    let before = c.storage.stats().gets;
+    let started = Instant::now();
+    let cold = c.search("logs", query).await.unwrap();
+    let elapsed = started.elapsed();
+    let gets = c.storage.stats().gets - before;
+    assert_eq!(cold.total, warm.total);
+    // Four terms across three segments is at least a dozen dependent reads
+    // if done in sequence (well over half a second). In parallel the query
+    // is a few round trips deep.
+    assert!(gets >= 3, "{gets} GETs");
+    assert!(elapsed < Duration::from_millis(450), "cold query took {elapsed:?} for {gets} GETs");
+}

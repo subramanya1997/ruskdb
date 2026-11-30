@@ -30,8 +30,14 @@ pub async fn merge_splits(
     index: &str,
     inputs: &[SplitMeta],
     data_dir: &Path,
+    segment_target_docs: u64,
 ) -> Result<MergeReport> {
     let started = Instant::now();
+    // Oldest first, so segments that end up side by side (and get merged
+    // together) cover adjacent stretches of time.
+    let mut ordered = inputs.to_vec();
+    ordered.sort_by(|a, b| a.id.cmp(&b.id));
+    let inputs = &ordered[..];
     std::fs::create_dir_all(data_dir).map_err(Error::internal)?;
     let dir = tempfile::Builder::new().prefix("merge-").tempdir_in(data_dir).map_err(Error::internal)?;
 
@@ -86,9 +92,30 @@ pub async fn merge_splits(
         let index = Index::open_in_dir(&path).map_err(|e| err(&e))?;
         let mut writer: IndexWriter = index.writer_with_num_threads(1, 64 << 20).map_err(|e| err(&e))?;
         writer.set_merge_policy(Box::new(NoMergePolicy));
-        let segments = index.searchable_segment_ids().map_err(|e| err(&e))?;
-        if segments.len() > 1 {
-            writer.merge(&segments).wait().map_err(|e| err(&e))?;
+        // Merge neighbouring segments into groups of about the target size.
+        // Segments already that large are left as they are, so a document
+        // stops being rewritten once its segment is full.
+        let mut groups: Vec<Vec<tantivy::index::SegmentId>> = Vec::new();
+        let (mut group, mut docs) = (Vec::new(), 0u64);
+        for segment in index.searchable_segment_metas().map_err(|e| err(&e))? {
+            group.push(segment.id());
+            docs += u64::from(segment.num_docs());
+            if docs >= segment_target_docs.max(1) {
+                groups.push(std::mem::take(&mut group));
+                docs = 0;
+            }
+        }
+        if !group.is_empty() {
+            groups.push(group);
+        }
+        // Two merges at a time: enough to use the wait on one while the
+        // other runs, without taking the cores ingest and search need.
+        let pending: Vec<&Vec<_>> = groups.iter().filter(|g| g.len() > 1).collect();
+        for pair in pending.chunks(2) {
+            let merges: Vec<_> = pair.iter().map(|g| writer.merge(g)).collect();
+            for merge in merges {
+                merge.wait().map_err(|e| err(&e))?;
+            }
         }
         writer.wait_merging_threads().map_err(|e| err(&e))?;
         build_split_file(&path, &path.join("split.bundle"))
@@ -103,6 +130,17 @@ pub async fn merge_splits(
         size_bytes: built.size_bytes,
         footer_offset: built.footer_offset,
         time_range: inputs.iter().fold(None, |acc, s| merge_time_range(acc, s.time_range)),
+        // Known only if every input knew; then it is their union.
+        multi_valued_fields: inputs
+            .iter()
+            .map(|s| s.multi_valued_fields.clone())
+            .collect::<Option<Vec<Vec<String>>>>()
+            .map(|lists| {
+                let mut all: Vec<String> = lists.into_iter().flatten().collect();
+                all.sort();
+                all.dedup();
+                all
+            }),
         created_at_ms: now_ms(),
     };
     let expected: u64 = inputs.iter().map(|s| s.num_docs).sum();

@@ -15,9 +15,9 @@ use serde_json::value::RawValue;
 use tantivy::aggregation::agg_req::Aggregations;
 use tantivy::aggregation::intermediate_agg_result::IntermediateAggregationResults;
 use tantivy::schema::Value as _;
-use tantivy::{DocAddress, Index, ReloadPolicy, Searcher, TantivyDocument};
+use tantivy::{DocAddress, Executor, Index, ReloadPolicy, Searcher, TantivyDocument};
 
-use crate::leaf::{self, LeafRequest, LeafResponse, Ranking, SortValue};
+use crate::leaf::{self, CountPlan, LeafRequest, LeafResponse, Ranking, SortValue};
 use crate::query::QueryBuilder;
 use crate::request::{Hit, SearchRequest, SearchResponse, SearchStats};
 
@@ -30,6 +30,11 @@ pub struct SearchConfig {
     pub split_concurrency: usize,
     /// Open split readers kept for reuse.
     pub max_open_splits: u64,
+    /// Threads that search the segments of a split in parallel, shared by
+    /// all requests.
+    pub search_threads: usize,
+    /// Bucket reads issued at once while warming a cold query.
+    pub warm_up_concurrency: usize,
 }
 
 impl Default for SearchConfig {
@@ -39,6 +44,8 @@ impl Default for SearchConfig {
             manifest_staleness: Duration::from_secs(1),
             split_concurrency: cores * 2,
             max_open_splits: 4096,
+            search_threads: cores,
+            warm_up_concurrency: 64,
         }
     }
 }
@@ -55,6 +62,14 @@ struct Inner {
     /// Splits are immutable, so an open reader never goes stale.
     readers: moka::future::Cache<String, Searcher>,
     contexts: Mutex<HashMap<String, Arc<QueryContext>>>,
+    /// One pool for every split, so parallelism is bounded by cores and not
+    /// by how many splits happen to be open.
+    pool: Arc<rayon::ThreadPool>,
+    /// Threads that only wait on the bucket, for warm-up reads. Kept apart
+    /// from `pool` so waiting never takes a core from searching.
+    io_pool: Arc<rayon::ThreadPool>,
+    /// Terms already warmed, per split, so warm queries skip warm-up.
+    warmed: moka::sync::Cache<(String, tantivy::Term, bool), ()>,
 }
 
 #[derive(Clone)]
@@ -69,13 +84,36 @@ fn join_err(e: tokio::task::JoinError) -> Error {
 impl SearchService {
     pub fn new(storage: Storage, metastore: Metastore, config: SearchConfig) -> Self {
         let readers = moka::future::Cache::builder().max_capacity(config.max_open_splits).build();
-        Self { inner: Arc::new(Inner { storage, metastore, config, readers, contexts: Mutex::default() }) }
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(config.search_threads.max(1))
+            .thread_name(|i| format!("ruskdb-search-{i}"))
+            .build()
+            .expect("search thread pool");
+        let io_pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(config.warm_up_concurrency.max(1))
+            .thread_name(|i| format!("ruskdb-io-{i}"))
+            .build()
+            .expect("io thread pool");
+        Self {
+            inner: Arc::new(Inner {
+                storage,
+                metastore,
+                config,
+                readers,
+                contexts: Mutex::default(),
+                pool: Arc::new(pool),
+                io_pool: Arc::new(io_pool),
+                warmed: moka::sync::Cache::builder().max_capacity(200_000).build(),
+            }),
+        }
     }
 
     /// Drops every open split reader, so the next search opens them again.
     pub async fn clear_readers(&self) {
         self.inner.readers.invalidate_all();
         self.inner.readers.run_pending_tasks().await;
+        self.inner.warmed.invalidate_all();
+        self.inner.warmed.run_pending_tasks();
     }
 
     /// Forgets cached state for an index. Call when the index is deleted.
@@ -106,9 +144,15 @@ impl SearchService {
                 let directory =
                     SplitDirectory::open(inner.storage.clone(), &key, split.size_bytes, split.footer_offset)
                         .await?;
+                let pool = inner.pool.clone();
                 tokio::task::spawn_blocking(move || {
                     let err = |e: tantivy::TantivyError| Error::Index(e.to_string());
-                    let index = Index::open(directory).map_err(err)?;
+                    let mut index = Index::open(directory).map_err(err)?;
+                    // Tantivy hops onto the pool even for one segment,
+                    // which costs more than a selective query takes.
+                    if index.searchable_segment_ids().map_err(err)?.len() > 1 {
+                        index.set_executor(Executor::ThreadPool(pool));
+                    }
                     let reader =
                         index.reader_builder().reload_policy(ReloadPolicy::Manual).try_into().map_err(err)?;
                     Ok::<_, Error>(reader.searcher())
@@ -159,8 +203,9 @@ impl SearchService {
             None => None,
         };
 
+        let match_all = request.is_match_all();
         // Counting everything needs no I/O: the manifest knows.
-        if request.is_match_all() && request.size == 0 && aggs.is_none() {
+        if match_all && request.size == 0 && aggs.is_none() {
             stats.splits_pruned = stats.splits_total;
             return Ok(SearchResponse {
                 took: started.elapsed(),
@@ -171,46 +216,142 @@ impl SearchService {
                 stats,
             });
         }
+        // Per-term counts over everything come from the term dictionaries.
+        if match_all
+            && request.size == 0
+            && let Some(aggs_json) = &request.aggs
+            && let Some(plan) = TermsFromDictionary::detect(aggs_json, ctx.builder.mapper())
+        {
+            return self.terms_from_dictionary(index, &manifest, plan, stats, started).await;
+        }
 
         let bounds = match (&request.query, &ctx.config.timestamp_field) {
             (Some(dsl), Some(field)) => crate::query::time_bounds(dsl, field),
             _ => (None, None),
         };
         // Owned, so the fan-out futures below borrow nothing from this frame.
-        let splits: Vec<SplitMeta> =
+        let mut splits: Vec<SplitMeta> =
             manifest.splits.iter().filter(|split| overlaps(split.time_range, bounds)).cloned().collect();
-        stats.splits_pruned = stats.splits_total - splits.len();
-        stats.splits_searched = splits.len();
 
         let top_k = request.from + request.size;
+        let count = match &request.query {
+            // Every document matches, so the manifest has the total.
+            _ if match_all && aggs.is_none() => CountPlan::Skip,
+            Some(dsl) => ctx.builder.count_plan(dsl),
+            None => CountPlan::Query { separate: false },
+        };
+        let known_total =
+            matches!(count, CountPlan::Skip).then(|| splits.iter().map(|s| s.num_docs).sum::<u64>());
         let leaf_request = Arc::new(LeafRequest {
             query,
             top_k,
             ranking: ranking.clone(),
             aggs: aggs.clone(),
             tokenizers: ctx.builder.tokenizers().clone(),
+            count,
         });
         let opened = Arc::new(AtomicUsize::new(0));
-        let leaves: Vec<(usize, Searcher, LeafResponse)> =
-            futures::stream::iter(splits.into_iter().enumerate())
-                .map(|(i, split)| {
-                    let leaf_request = leaf_request.clone();
-                    let opened = opened.clone();
-                    let service = self.clone();
-                    let index = index.to_string();
-                    async move {
-                        let searcher = service.reader(&index, &split, &opened).await?;
-                        let blocking = searcher.clone();
-                        let response =
-                            tokio::task::spawn_blocking(move || leaf::search(&blocking, &leaf_request))
-                                .await
-                                .map_err(join_err)??;
-                        Ok::<_, Error>((i, searcher, response))
-                    }
+        let run = |i: usize, split: SplitMeta| {
+            let leaf_request = leaf_request.clone();
+            let opened = opened.clone();
+            let service = self.clone();
+            let index = index.to_string();
+            async move {
+                let searcher = service.reader(&index, &split, &opened).await?;
+                let blocking = searcher.clone();
+                let inner = service.inner.clone();
+                let split_id = split.id.clone();
+                let single_valued = match &leaf_request.count {
+                    CountPlan::TermSum { field, .. } => split.is_single_valued(field),
+                    _ => false,
+                };
+                let response = tokio::task::spawn_blocking(move || {
+                    leaf::warm_up(&blocking, &*leaf_request.query, &inner.io_pool, &|term, positions| {
+                        let key = (split_id.clone(), term.clone(), positions);
+                        if inner.warmed.contains_key(&key) {
+                            return false;
+                        }
+                        inner.warmed.insert(key, ());
+                        true
+                    });
+                    leaf::search(&blocking, &leaf_request, &inner.pool, single_valued)
                 })
-                .buffer_unordered(inner.config.split_concurrency.max(1))
-                .try_collect()
-                .await?;
+                .await
+                .map_err(join_err)??;
+                Ok::<_, Error>((i, searcher, response))
+            }
+        };
+
+        // "Newest N" (or oldest) over everything: the total is known and the
+        // manifest says which splits hold the extreme timestamps, so read
+        // splits best-first and stop once no remaining split can improve the
+        // page. Usually that is one split, however large the index is.
+        let time_sorted = match (&ranking, &ctx.config.timestamp_field) {
+            (Ranking::Field { name, descending, .. }, Some(ts)) if name == ts && known_total.is_some() => {
+                Some(*descending)
+            }
+            _ => None,
+        };
+        let leaves: Vec<(usize, Searcher, LeafResponse)> = match time_sorted {
+            Some(descending) => {
+                // Best bound first; splits without a recorded range cannot
+                // be skipped, so they go first.
+                splits.sort_by_key(|s| match s.time_range {
+                    None => (0, 0),
+                    Some((min, max)) => (1, if descending { -(max as i128) } else { min as i128 }),
+                });
+                let mut leaves: Vec<(usize, Searcher, LeafResponse)> = Vec::new();
+                let mut kth: Option<i64> = None;
+                let mut next = 0;
+                let mut wave = 1;
+                while next < splits.len() {
+                    let beatable = |split: &SplitMeta| match (kth, split.time_range) {
+                        (Some(kth), Some((min, max))) => {
+                            if descending {
+                                max >= kth
+                            } else {
+                                min <= kth
+                            }
+                        }
+                        _ => true,
+                    };
+                    if !beatable(&splits[next]) {
+                        break;
+                    }
+                    let end = (next + wave).min(splits.len());
+                    let batch: Vec<_> = (next..end).filter(|&i| beatable(&splits[i])).collect();
+                    let found: Vec<_> =
+                        futures::future::try_join_all(batch.into_iter().map(|i| run(i, splits[i].clone())))
+                            .await?;
+                    leaves.extend(found);
+                    next = end;
+                    wave *= 2;
+                    // The k-th best timestamp held so far, once k are held.
+                    let mut values: Vec<i64> = leaves
+                        .iter()
+                        .flat_map(|(_, _, leaf)| leaf.hits.iter())
+                        .filter_map(|(value, _)| match value {
+                            SortValue::Date(Some(micros)) => Some(*micros),
+                            _ => None,
+                        })
+                        .collect();
+                    if values.len() >= top_k && top_k > 0 {
+                        values.sort_unstable();
+                        kth = Some(if descending { values[values.len() - top_k] } else { values[top_k - 1] });
+                    }
+                }
+                leaves
+            }
+            None => {
+                futures::stream::iter(splits.iter().cloned().enumerate())
+                    .map(|(i, split)| run(i, split))
+                    .buffer_unordered(inner.config.split_concurrency.max(1))
+                    .try_collect()
+                    .await?
+            }
+        };
+        stats.splits_searched = leaves.len();
+        stats.splits_pruned = stats.splits_total - leaves.len();
         stats.splits_opened = opened.load(Relaxed);
 
         // Merge: totals add, aggregations merge, hits are re-ranked globally.
@@ -218,6 +359,9 @@ impl SearchService {
         let mut merged_aggs: Option<IntermediateAggregationResults> = None;
         let mut candidates: Vec<(SortValue, usize, DocAddress)> = Vec::new();
         let mut searchers: HashMap<usize, Searcher> = HashMap::new();
+        if let Some(known) = known_total {
+            total = known;
+        }
         for (i, searcher, leaf) in leaves {
             total += leaf.total;
             if let Some(leaf_aggs) = leaf.aggs {
@@ -306,6 +450,94 @@ impl SearchService {
                 Ranking::Field { .. } => Hit { id, score: None, source, sort: Some(value.to_json()) },
             })
             .collect())
+    }
+}
+
+/// A request that is exactly one `terms` aggregation on a keyword field,
+/// over every document. Its answer is in the term dictionaries.
+struct TermsFromDictionary {
+    name: String,
+    field: tantivy::schema::Field,
+    size: usize,
+}
+
+impl TermsFromDictionary {
+    fn detect(aggs: &serde_json::Value, mapper: &DocMapper) -> Option<Self> {
+        let aggs = aggs.as_object().filter(|o| o.len() == 1)?;
+        let (name, agg) = aggs.iter().next()?;
+        // No sub-aggregations and no options that change bucket selection.
+        let agg = agg.as_object().filter(|o| o.len() == 1)?;
+        let terms = agg.get("terms")?.as_object()?;
+        if terms.keys().any(|k| k != "field" && k != "size") {
+            return None;
+        }
+        let (field, field_type) = mapper.field(terms.get("field")?.as_str()?)?;
+        if field_type != ruskdb_common::FieldType::Keyword {
+            return None;
+        }
+        let size = match terms.get("size") {
+            None => 10,
+            Some(size) => size.as_u64().filter(|&n| n > 0)? as usize,
+        };
+        Some(Self { name: name.clone(), field, size })
+    }
+}
+
+impl SearchService {
+    async fn terms_from_dictionary(
+        &self,
+        index: &str,
+        manifest: &Manifest,
+        plan: TermsFromDictionary,
+        mut stats: SearchStats,
+        started: Instant,
+    ) -> Result<SearchResponse> {
+        let opened = Arc::new(AtomicUsize::new(0));
+        let field = plan.field;
+        let per_split: Vec<Vec<(String, u64)>> = futures::stream::iter(manifest.splits.iter().cloned())
+            .map(|split| {
+                let service = self.clone();
+                let opened = opened.clone();
+                let index = index.to_string();
+                async move {
+                    let searcher = service.reader(&index, &split, &opened).await?;
+                    let pool = service.inner.io_pool.clone();
+                    tokio::task::spawn_blocking(move || leaf::term_counts(&searcher, field, &pool))
+                        .await
+                        .map_err(join_err)?
+                }
+            })
+            .buffer_unordered(self.inner.config.split_concurrency.max(1))
+            .try_collect()
+            .await?;
+        let mut counts: HashMap<String, u64> = HashMap::new();
+        for (term, count) in per_split.into_iter().flatten() {
+            *counts.entry(term).or_default() += count;
+        }
+        let mut buckets: Vec<(String, u64)> = counts.into_iter().collect();
+        buckets.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let other: u64 = buckets.iter().skip(plan.size).map(|(_, count)| count).sum();
+        let shown: Vec<serde_json::Value> = buckets
+            .into_iter()
+            .take(plan.size)
+            .map(|(key, count)| serde_json::json!({ "key": key, "doc_count": count }))
+            .collect();
+        stats.splits_searched = manifest.splits.len();
+        stats.splits_opened = opened.load(Relaxed);
+        Ok(SearchResponse {
+            took: started.elapsed(),
+            total: manifest.num_docs(),
+            max_score: None,
+            hits: Vec::new(),
+            aggregations: Some(serde_json::json!({
+                plan.name: {
+                    "buckets": shown,
+                    "sum_other_doc_count": other,
+                    "doc_count_error_upper_bound": 0,
+                }
+            })),
+            stats,
+        })
     }
 }
 

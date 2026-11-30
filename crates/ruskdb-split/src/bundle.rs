@@ -105,7 +105,9 @@ pub fn build_split(dir: &Path) -> Result<BuiltSplit> {
 pub fn build_split_file(dir: &Path, out: &Path) -> Result<BuiltSplitFile> {
     let mut writer = BufWriter::with_capacity(1 << 20, File::create(out).map_err(index_err)?);
     let layout = write_split(dir, &mut writer)?;
-    writer.into_inner().map_err(index_err)?.sync_all().map_err(index_err)?;
+    // No fsync: this is a scratch file, read back once and deleted. The
+    // bucket is what makes the split durable.
+    writer.into_inner().map_err(index_err)?;
     Ok(BuiltSplitFile {
         path: out.to_path_buf(),
         size_bytes: layout.size_bytes,

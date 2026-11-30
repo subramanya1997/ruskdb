@@ -1,5 +1,7 @@
 //! Turns an index mapping into a tantivy schema, and JSON into documents.
 
+use std::collections::BTreeSet;
+
 use ruskdb_common::{Error, FieldType, IndexConfig, Result};
 use serde_json::Value;
 use tantivy::schema::{
@@ -88,6 +90,20 @@ impl DocMapper {
     /// is stored as `_source`. Also returns the timestamp in microseconds if
     /// the index has a timestamp field and the document carries it.
     pub fn build(&self, id: &str, raw: &str, value: &Value) -> Result<(TantivyDocument, Option<i64>)> {
+        self.build_tracking(id, raw, value, &mut BTreeSet::new())
+    }
+
+    /// Like [`build`](Self::build), and also records in `multi_valued` the
+    /// name of every field this document gives more than one value. A split
+    /// that knows which fields are single-valued can count term matches
+    /// from the term dictionary alone.
+    pub fn build_tracking(
+        &self,
+        id: &str,
+        raw: &str,
+        value: &Value,
+        multi_valued: &mut BTreeSet<String>,
+    ) -> Result<(TantivyDocument, Option<i64>)> {
         let Value::Object(object) = value else {
             return Err(Error::invalid("document must be a JSON object"));
         };
@@ -112,8 +128,13 @@ impl DocMapper {
             match found {
                 Value::Null => {}
                 Value::Array(items) => {
+                    let mut count = 0;
                     for item in items.iter().filter(|v| !v.is_null()) {
                         add(item)?;
+                        count += 1;
+                    }
+                    if count > 1 && !multi_valued.contains(&mapped.name) {
+                        multi_valued.insert(mapped.name.clone());
                     }
                 }
                 other => add(other)?,
