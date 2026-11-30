@@ -291,7 +291,9 @@ async fn create_index(client: &Client) -> anyhow::Result<()> {
         body["settings"] = json!({ "timestamp_field": "ts" });
     } else {
         // A fair single-node Elasticsearch baseline: no replicas.
-        body["settings"] = json!({ "number_of_replicas": 0 });
+        // The request cache would answer repeated size-0 queries without
+        // running them, which measures the cache, not the engine.
+        body["settings"] = json!({ "number_of_replicas": 0, "index.requests.cache.enable": false });
         let _ = client.send(reqwest::Method::DELETE, &format!("/{INDEX}"), None).await;
     }
     client.send(reqwest::Method::PUT, &format!("/{INDEX}"), Some(body.to_string())).await?;

@@ -8,7 +8,9 @@ mod bundle;
 mod directory;
 mod mapper;
 
-pub use bundle::{BuiltSplit, build_split, unpack_split};
+pub use bundle::{
+    BuiltSplit, BuiltSplitFile, build_split, build_split_file, unpack_split, unpack_split_file,
+};
 pub use directory::SplitDirectory;
 pub use mapper::{DocMapper, ID_FIELD, SOURCE_FIELD, parse_date_micros};
 

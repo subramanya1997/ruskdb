@@ -3,7 +3,9 @@
 use std::path::Path;
 
 use bytes::Bytes;
-use ruskdb_split::{BuiltSplit, DocMapper, SplitDirectory, build_split, unpack_split};
+use ruskdb_split::{
+    BuiltSplit, DocMapper, SplitDirectory, build_split, build_split_file, unpack_split, unpack_split_file,
+};
 use ruskdb_storage::{Storage, StorageOptions};
 use ruskdb_testkit::{LogGenerator, logs_config, memory_storage_with};
 use tantivy::collector::{Count, TopDocs};
@@ -240,4 +242,41 @@ fn building_is_deterministic_in_size_and_counts() {
     assert_eq!(a.num_docs, 500);
     assert!(a.footer_offset > 0 && (a.footer_offset as usize) < a.data.len());
     assert_eq!(&a.data[a.data.len() - 4..], b"RSK1");
+}
+
+#[test]
+fn file_and_memory_paths_produce_identical_splits() {
+    let mapper = DocMapper::new(&logs_config("logs")).unwrap();
+    let source = tempfile::tempdir().unwrap();
+    write_index(source.path(), &mapper, 600, 3);
+    let memory = build_split(source.path()).unwrap();
+
+    let out = tempfile::tempdir().unwrap();
+    let file = build_split_file(source.path(), &out.path().join("s.split")).unwrap();
+    assert_eq!(std::fs::read(&file.path).unwrap(), memory.data.to_vec());
+    assert_eq!(
+        (file.size_bytes, file.footer_offset, file.num_docs),
+        (memory.data.len() as u64, memory.footer_offset, 600)
+    );
+
+    // Unpacking from the file gives the same files as unpacking from memory.
+    let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let meta_a = unpack_split(&memory.data, memory.footer_offset, a.path()).unwrap();
+    let meta_b = unpack_split_file(&file.path, file.footer_offset, b.path()).unwrap();
+    assert_eq!(meta_a, meta_b);
+    let mut compared = 0;
+    for entry in std::fs::read_dir(a.path()).unwrap() {
+        let entry = entry.unwrap();
+        assert_eq!(
+            std::fs::read(entry.path()).unwrap(),
+            std::fs::read(b.path().join(entry.file_name())).unwrap()
+        );
+        compared += 1;
+    }
+    assert!(compared >= 15);
+
+    // A truncated split file is an error, not a short index.
+    let truncated = out.path().join("truncated");
+    std::fs::write(&truncated, &memory.data[..memory.data.len() / 2]).unwrap();
+    assert!(unpack_split_file(&truncated, file.footer_offset, tempfile::tempdir().unwrap().path()).is_err());
 }

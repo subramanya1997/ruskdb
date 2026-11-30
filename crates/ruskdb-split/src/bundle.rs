@@ -12,6 +12,8 @@
 //! without touching the bucket again.
 
 use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
@@ -81,8 +83,44 @@ pub struct BuiltSplit {
     pub num_docs: u64,
 }
 
-/// Packs the committed tantivy index in `dir` into a split.
+/// A split written to a local file, ready to upload.
+pub struct BuiltSplitFile {
+    pub path: PathBuf,
+    pub size_bytes: u64,
+    pub footer_offset: u64,
+    pub num_docs: u64,
+}
+
+/// Packs the committed tantivy index in `dir` into a split held in memory.
+/// For large indexes use [`build_split_file`], which never holds the split
+/// in memory.
 pub fn build_split(dir: &Path) -> Result<BuiltSplit> {
+    let mut data = Vec::new();
+    let layout = write_split(dir, &mut data)?;
+    Ok(BuiltSplit { data: Bytes::from(data), footer_offset: layout.footer_offset, num_docs: layout.num_docs })
+}
+
+/// Packs the committed tantivy index in `dir` into a split at `out`,
+/// streaming from the index files.
+pub fn build_split_file(dir: &Path, out: &Path) -> Result<BuiltSplitFile> {
+    let mut writer = BufWriter::with_capacity(1 << 20, File::create(out).map_err(index_err)?);
+    let layout = write_split(dir, &mut writer)?;
+    writer.into_inner().map_err(index_err)?.sync_all().map_err(index_err)?;
+    Ok(BuiltSplitFile {
+        path: out.to_path_buf(),
+        size_bytes: layout.size_bytes,
+        footer_offset: layout.footer_offset,
+        num_docs: layout.num_docs,
+    })
+}
+
+struct Layout {
+    size_bytes: u64,
+    footer_offset: u64,
+    num_docs: u64,
+}
+
+fn write_split(dir: &Path, out: &mut impl Write) -> Result<Layout> {
     let recorder = RecordingDirectory::new(MmapDirectory::open(dir).map_err(index_err)?);
     let index = Index::open(recorder.clone()).map_err(index_err)?;
 
@@ -110,22 +148,21 @@ pub fn build_split(dir: &Path) -> Result<BuiltSplit> {
         segment.get_store_reader(1).map_err(index_err)?;
     }
     let recorded = recorder.take();
+    drop(searcher);
 
-    let mut data = Vec::new();
+    let mut written = 0u64;
     let mut files = Vec::with_capacity(names.len());
-    let mut contents: Vec<Range<usize>> = Vec::with_capacity(names.len());
     for name in &names {
-        let start = data.len();
-        let bytes = std::fs::read(dir.join(name)).map_err(index_err)?;
-        data.extend_from_slice(&bytes);
-        contents.push(start..data.len());
+        let mut file = File::open(dir.join(name)).map_err(index_err)?;
+        let len = std::io::copy(&mut file, out).map_err(index_err)?;
         files.push(FileEntry {
             name: name.to_string_lossy().into_owned(),
-            start: start as u64,
-            end: data.len() as u64,
+            start: written,
+            end: written + len,
         });
+        written += len;
     }
-    let footer_offset = data.len() as u64;
+    let footer_offset = written;
 
     // Coalesce recorded ranges per file, then copy them after the files.
     let mut by_file: BTreeMap<usize, Vec<Range<usize>>> = BTreeMap::new();
@@ -138,6 +175,7 @@ pub fn build_split(dir: &Path) -> Result<BuiltSplit> {
         }
     }
     let mut hot = Vec::new();
+    let mut buffer = Vec::new();
     for (i, mut ranges) in by_file {
         ranges.sort_by_key(|r| r.start);
         let mut merged: Vec<Range<usize>> = Vec::new();
@@ -147,21 +185,31 @@ pub fn build_split(dir: &Path) -> Result<BuiltSplit> {
                 _ => merged.push(r),
             }
         }
+        let mut file = File::open(dir.join(&names[i])).map_err(index_err)?;
         for r in merged {
-            let offset = data.len() as u64 - footer_offset;
-            let base = contents[i].start;
-            data.extend_from_within(base + r.start..base + r.end);
-            hot.push(HotEntry { file: i as u32, start: r.start as u64, end: r.end as u64, offset });
+            buffer.resize(r.len(), 0);
+            file.seek(SeekFrom::Start(r.start as u64)).map_err(index_err)?;
+            file.read_exact(&mut buffer).map_err(index_err)?;
+            out.write_all(&buffer).map_err(index_err)?;
+            hot.push(HotEntry {
+                file: i as u32,
+                start: r.start as u64,
+                end: r.end as u64,
+                offset: written - footer_offset,
+            });
+            written += r.len() as u64;
         }
     }
 
     let footer =
         serde_json::to_vec(&Footer { version: FORMAT_VERSION, files, hot }).map_err(Error::internal)?;
-    data.extend_from_slice(&footer);
-    data.extend_from_slice(&(footer.len() as u32).to_le_bytes());
-    data.extend_from_slice(MAGIC);
+    out.write_all(&footer).map_err(index_err)?;
+    out.write_all(&(footer.len() as u32).to_le_bytes()).map_err(index_err)?;
+    out.write_all(MAGIC).map_err(index_err)?;
+    written += footer.len() as u64 + 8;
+    out.flush().map_err(index_err)?;
 
-    Ok(BuiltSplit { data: Bytes::from(data), footer_offset, num_docs })
+    Ok(Layout { size_bytes: written, footer_offset, num_docs })
 }
 
 /// Writes a split's index files into `dir`, except `meta.json`, which is
@@ -175,6 +223,34 @@ pub fn unpack_split(data: &[u8], footer_offset: u64, dir: &Path) -> Result<Vec<u
             meta = Some(bytes.to_vec());
         } else {
             std::fs::write(dir.join(&file.name), bytes).map_err(index_err)?;
+        }
+    }
+    meta.ok_or_else(|| Error::Index("split has no meta.json".into()))
+}
+
+/// Like [`unpack_split`], reading the split from a local file without
+/// loading it into memory.
+pub fn unpack_split_file(split: &Path, footer_offset: u64, dir: &Path) -> Result<Vec<u8>> {
+    let mut source = File::open(split).map_err(index_err)?;
+    let mut tail = Vec::new();
+    source.seek(SeekFrom::Start(footer_offset)).map_err(index_err)?;
+    source.read_to_end(&mut tail).map_err(index_err)?;
+    let (footer, _) = Footer::parse(&tail)?;
+    drop(tail);
+    let mut meta = None;
+    for file in &footer.files {
+        source.seek(SeekFrom::Start(file.start)).map_err(index_err)?;
+        let mut section = (&mut source).take(file.end - file.start);
+        if file.name == "meta.json" {
+            let mut bytes = Vec::new();
+            section.read_to_end(&mut bytes).map_err(index_err)?;
+            meta = Some(bytes);
+        } else {
+            let mut target = File::create(dir.join(&file.name)).map_err(index_err)?;
+            let copied = std::io::copy(&mut section, &mut target).map_err(index_err)?;
+            if copied != file.end - file.start {
+                return Err(Error::Index(format!("split file is truncated at {}", file.name)));
+            }
         }
     }
     meta.ok_or_else(|| Error::Index("split has no meta.json".into()))

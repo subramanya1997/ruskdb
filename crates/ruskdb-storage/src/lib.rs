@@ -215,6 +215,65 @@ impl Storage {
         Ok(())
     }
 
+    /// Uploads a local file, reading it in parts so memory use stays at a
+    /// few part-sized buffers however large the file is.
+    pub async fn put_file(&self, key: &str, file: &std::path::Path) -> Result<u64> {
+        use tokio::io::AsyncReadExt;
+        let mut source = tokio::fs::File::open(file).await.map_err(storage_err)?;
+        let size = source.metadata().await.map_err(storage_err)?.len();
+        if size <= MULTIPART_THRESHOLD as u64 {
+            let mut data = Vec::with_capacity(size as usize);
+            source.read_to_end(&mut data).await.map_err(storage_err)?;
+            self.put(key, Bytes::from(data)).await?;
+            return Ok(size);
+        }
+        self.simulate(1.6).await;
+        self.counters.puts.fetch_add(1, Relaxed);
+        self.counters.put_bytes.fetch_add(size, Relaxed);
+        let upload = self.store.put_multipart(&self.full(key)).await.map_err(storage_err)?;
+        let mut writer = WriteMultipart::new_with_chunk_size(upload, MULTIPART_CHUNK);
+        loop {
+            let mut part = BytesMut::with_capacity(MULTIPART_CHUNK);
+            while part.len() < MULTIPART_CHUNK {
+                if source.read_buf(&mut part).await.map_err(storage_err)? == 0 {
+                    break;
+                }
+            }
+            if part.is_empty() {
+                break;
+            }
+            writer.wait_for_capacity(2).await.map_err(storage_err)?;
+            writer.put(part.freeze());
+        }
+        writer.finish().await.map_err(storage_err)?;
+        Ok(size)
+    }
+
+    /// Downloads a whole object to a local file without buffering it in
+    /// memory. Returns its size, or `None` if the object does not exist.
+    pub async fn download(&self, key: &str, file: &std::path::Path) -> Result<Option<u64>> {
+        use futures::StreamExt;
+        use tokio::io::AsyncWriteExt;
+        self.simulate(1.0).await;
+        self.counters.gets.fetch_add(1, Relaxed);
+        let result = match self.store.get(&self.full(key)).await {
+            Ok(result) => result,
+            Err(object_store::Error::NotFound { .. }) => return Ok(None),
+            Err(e) => return Err(storage_err(e)),
+        };
+        let mut target = tokio::fs::File::create(file).await.map_err(storage_err)?;
+        let mut stream = result.into_stream();
+        let mut size = 0u64;
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(storage_err)?;
+            size += chunk.len() as u64;
+            target.write_all(&chunk).await.map_err(storage_err)?;
+        }
+        target.flush().await.map_err(storage_err)?;
+        self.counters.get_bytes.fetch_add(size, Relaxed);
+        Ok(Some(size))
+    }
+
     /// Writes `data` only if `key` does not exist. Returns `false` if it does.
     /// This is the primitive every commit is built on.
     pub async fn put_if_absent(&self, key: &str, data: Bytes) -> Result<bool> {
@@ -538,5 +597,22 @@ mod tests {
             Storage::from_uri("r2://only-account", StorageOptions::default()),
             Err(Error::InvalidRequest(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn files_stream_to_and_from_storage() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = mem(1 << 20);
+        for size in [0usize, 1000, MULTIPART_THRESHOLD + 1, 2 * MULTIPART_CHUNK + MULTIPART_THRESHOLD + 7] {
+            let data: Vec<u8> = (0..size).map(|i| (i % 249) as u8).collect();
+            let source = dir.path().join("source");
+            std::fs::write(&source, &data).unwrap();
+            assert_eq!(s.put_file("obj", &source).await.unwrap(), size as u64);
+            let target = dir.path().join("target");
+            assert_eq!(s.download("obj", &target).await.unwrap(), Some(size as u64));
+            assert!(std::fs::read(&target).unwrap() == data, "round trip of {size} bytes");
+        }
+        assert_eq!(s.download("missing", &dir.path().join("x")).await.unwrap(), None);
+        assert!(s.put_file("obj", &dir.path().join("nope")).await.is_err());
     }
 }

@@ -16,7 +16,13 @@ pub fn suite(vocabulary: usize, oldest_ms: i64, newest_ms: i64) -> Vec<NamedQuer
     let words = LogGenerator::with_vocabulary(0, vocabulary);
     let word = |rank: usize| words.word(rank.min(vocabulary - 1)).to_owned();
     let recent = newest_ms - (newest_ms - oldest_ms) / 50;
-    let q = |name, what, body| NamedQuery { name, what, body };
+    // Exact hit counts everywhere. Elasticsearch stops counting at 10,000 by
+    // default, which lets it skip work RuskDB does not skip yet; asking for
+    // exact totals makes both engines do the same job.
+    let q = |name, what, mut body: Value| {
+        body["track_total_hits"] = true.into();
+        NamedQuery { name, what, body }
+    };
     vec![
         q("term_rare", "one rare word, top 10", json!({ "query": { "match": { "message": word(15_000) } } })),
         q(

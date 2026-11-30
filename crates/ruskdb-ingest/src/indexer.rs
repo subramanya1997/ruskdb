@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use ruskdb_common::{Error, Result};
 use ruskdb_metastore::{Metastore, SplitMeta, now_ms, split_key};
-use ruskdb_split::build_split;
+use ruskdb_split::build_split_file;
 use ruskdb_storage::Storage;
 use tantivy::merge_policy::NoMergePolicy;
 use tantivy::schema::Schema;
@@ -237,7 +237,7 @@ async fn publish(
             }
         }
         writer.wait_merging_threads().map_err(err)?;
-        build_split(&path)
+        build_split_file(&path, &path.join("split.bundle"))
     })
     .await
     .map_err(Error::internal)??;
@@ -247,14 +247,14 @@ async fn publish(
     let meta = SplitMeta {
         id: split_id.clone(),
         num_docs: built.num_docs,
-        size_bytes: built.data.len() as u64,
+        size_bytes: built.size_bytes,
         footer_offset: built.footer_offset,
         time_range,
         created_at_ms: now_ms(),
     };
 
     let started = Instant::now();
-    ctx.storage.put(&split_key(&ctx.index, &split_id), built.data).await?;
+    ctx.storage.put_file(&split_key(&ctx.index, &split_id), &built.path).await?;
     let upload = started.elapsed();
 
     // The split only exists once the manifest says so. If this fails, the

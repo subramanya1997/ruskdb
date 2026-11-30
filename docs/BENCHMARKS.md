@@ -12,14 +12,100 @@ First measurements of the single-node engine, taken 2026-11-30. Full reports
   simulated delay to every object-store request: median about 65 ms, 99th
   percentile about 150 ms, in line with published S3 figures. The simulation
   models round trips, not bandwidth. Nothing here has run against R2 or S3.
-- **No Elasticsearch comparison yet.** These numbers say how RuskDB behaves
-  as data grows, not how it compares. `ruskdb-bench --url` can drive
-  Elasticsearch with the same load; that run has not been done.
+- **The Elasticsearch comparison is on Elasticsearch's home ground**: one
+  node, local disk, everything warm. See the next section. The other
+  sections were measured natively on macOS and are not comparable with it.
 - **Synthetic data.** Log-like documents of about 160 bytes with Zipf-distributed
   pseudo-words. Random words compress worse than real text, which inflates
   index size.
 - **Closed-loop load.** Clients send the next request when the previous one
   returns, so tail latencies under overload are understated.
+
+## RuskDB and Elasticsearch side by side
+
+**Summary: Elasticsearch is faster today on most queries once the data is
+past a few million documents. RuskDB is faster on selective queries at small
+scale and about level on ingest.**
+
+Setup, identical for both: the same Docker Linux VM (12 CPUs, 8 GB), one at
+a time with the other stopped, data on a Docker volume, the same load
+generator in a container beside it, the same documents and queries, exact
+hit counts requested. Elasticsearch 9.2.1, 4 GB heap, one shard, no
+replicas, request cache off. RuskDB with default settings and a 2 GB block
+cache. RuskDB's block cache was warm, so the bucket design is not what is
+being tested here.
+
+### Ingest
+
+| Documents | RuskDB docs/s | Elasticsearch docs/s | RuskDB index MiB | Elasticsearch index MiB |
+|---:|---:|---:|---:|---:|
+| 1M | 197,458 | 161,033 | 147 | 159 |
+| 5M | 230,929 | 262,733 | 724 | 576 |
+| 20M | 237,248 | 204,844 | 2,856 | 3,515 |
+
+Level, within run-to-run variation. The acknowledgements mean different
+things: RuskDB's means durable and searchable, Elasticsearch's means durable
+and searchable within about a second. Elasticsearch's index size depends on
+how far its background merges had got.
+
+### Warm query latency (p50, ms)
+
+| Query | RuskDB 1M | ES 1M | RuskDB 5M | ES 5M | RuskDB 20M | ES 20M |
+|---|---:|---:|---:|---:|---:|---:|
+| One rare word, top 10 | **0.36** | 2.4 | **0.77** | 0.96 | **1.0** | 1.2 |
+| One mid-frequency word, top 10 | **0.36** | 1.6 | **0.67** | 0.90 | 1.4 | **0.87** |
+| Two words, both required | **0.47** | 1.3 | 1.9 | **1.4** | 5.5 | **2.4** |
+| Three words, any | **0.60** | 1.3 | 2.7 | **2.1** | 7.3 | **4.2** |
+| One very common word, top 10 | 1.2 | 1.3 | 7.0 | **1.0** | 27 | **1.2** |
+| Count where status is 500 or 503 | **0.63** | 0.76 | 3.7 | **0.60** | 13 | **1.3** |
+| Per-service counts over everything | **0.66** | 1.1 | 4.0 | **0.95** | 14 | **1.9** |
+| Latency stats for one service | **0.40** | 1.1 | 3.5 | **1.6** | 36 | **5.5** |
+| Ten newest documents | 2.2 | 2.1 | 15 | **7.0** | 64 | **9.5** |
+| Phrase of the two commonest words | 10 | **5.1** | 77 | **17** | 300 | **66** |
+
+The three time-window queries are left out: the two runs ended up with
+different time spans, so their windows held different numbers of documents.
+At 20M RuskDB took about 7 ms on them against Elasticsearch's 1 ms, for the
+range-filter reason below.
+
+### Mixed-load throughput (12 clients)
+
+| Documents | RuskDB queries/s | Elasticsearch queries/s |
+|---:|---:|---:|
+| 1M | 2,498 | 2,616 |
+| 5M | 554 | 784 |
+| 20M | 127 | 180 |
+
+### Why Elasticsearch wins the broad queries
+
+1. **It answers from index statistics.** Counting matches for a single term,
+   a term set, or everything does not visit documents in Lucene: the term
+   dictionary and the points index already hold the counts, and terms
+   aggregations over everything use the same trick. RuskDB iterates every
+   matching document. This explains the 10-20 times gaps on the count and
+   aggregation rows, and it is the cheapest to close.
+2. **It searches one shard on many cores.** Elasticsearch had 56 to 107
+   segments and searches them concurrently. RuskDB's parallelism is per
+   split, and after compaction there were 4 splits of one segment each, so a
+   heavy query used 4 cores of 12. Single-segment splits were chosen to make
+   cold queries cheap; this is the other side of that choice.
+3. **Range filters use an index.** Lucene's points index finds a numeric or
+   date range in logarithmic time. RuskDB scans the column of every split it
+   cannot prune, about 6 ms for a 5M-document split.
+4. **Sorting by a field can skip.** Lucene uses the points index to find the
+   newest documents without reading the whole column.
+
+Elasticsearch was also asked for exact hit counts here. With its default
+(stop counting at 10,000) its top-10 queries would be faster still.
+
+### What this comparison does not show
+
+It does not test what RuskDB is designed for: data in a bucket at a fraction
+of the storage cost, no replicas, search nodes that hold no state and can
+scale to zero. It also does not test Elasticsearch on object storage
+(searchable snapshots), which is the like-for-like architecture. What it
+does show is that the engine underneath is not yet competitive on raw query
+speed for broad queries, and why.
 
 ## Ingest
 
@@ -159,12 +245,15 @@ count, so there is no controlled number for this change.
 - The merge policy looped forever on a pathological split size.
 - The first scaling run measured queries while compaction was still running.
   Force-merge now waits for in-flight compaction.
+- Compaction ran out of memory at 20M documents in an 8 GB VM, because
+  merges and uploads held whole splits in memory. Splits now stream through
+  local files in both directions.
 
 ## What has not been measured
 
 - A real R2 or S3 bucket, including R2 range-read latency from a deployment
   region.
-- Elasticsearch or Quickwit on the same machine and data.
+- Quickwit on the same machine and data, and Elasticsearch searchable snapshots.
 - Datasets larger than memory, where the block cache evicts.
 - Ingest and search running at the same time.
 - Real text (Rally `http_logs`, Wikipedia).

@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use ruskdb_common::{Error, Result};
 use ruskdb_metastore::{Metastore, RetiredSplit, SplitMeta, now_ms, split_key};
-use ruskdb_split::{build_split, unpack_split};
+use ruskdb_split::{build_split_file, unpack_split_file};
 use ruskdb_storage::Storage;
 use tantivy::merge_policy::NoMergePolicy;
 use tantivy::{Index, IndexWriter};
@@ -35,22 +35,35 @@ pub async fn merge_splits(
     std::fs::create_dir_all(data_dir).map_err(Error::internal)?;
     let dir = tempfile::Builder::new().prefix("merge-").tempdir_in(data_dir).map_err(Error::internal)?;
 
-    let mut objects = Vec::with_capacity(inputs.len());
+    // Splits go bucket -> local file -> unpacked index files, one at a
+    // time, so memory use does not depend on how large the splits are.
+    let mut metas = Vec::with_capacity(inputs.len());
     for split in inputs {
         let key = split_key(index, &split.id);
-        let data = storage.get(&key).await?.ok_or_else(|| Error::NotFound(format!("split object {key}")))?;
-        objects.push((data, split.footer_offset));
+        let local = dir.path().join("input.split");
+        storage
+            .download(&key, &local)
+            .await?
+            .ok_or_else(|| Error::NotFound(format!("split object {key}")))?;
+        let (target, footer_offset) = (dir.path().to_path_buf(), split.footer_offset);
+        let meta = tokio::task::spawn_blocking(move || {
+            let meta = unpack_split_file(&local, footer_offset, &target);
+            let _ = std::fs::remove_file(&local);
+            meta
+        })
+        .await
+        .map_err(Error::internal)??;
+        metas.push(meta);
     }
 
     let path = dir.path().to_path_buf();
     let built = tokio::task::spawn_blocking(move || {
         let err = |e: &dyn std::fmt::Display| Error::Index(e.to_string());
-        // Lay every split's segment files side by side (names are unique
-        // UUIDs) under one meta.json that lists all of their segments.
+        // Every split's segment files now sit side by side (names are unique
+        // UUIDs); write one meta.json that lists all of their segments.
         let mut combined: Option<serde_json::Value> = None;
-        for (data, footer_offset) in &objects {
-            let meta = unpack_split(data, *footer_offset, &path)?;
-            let mut meta: serde_json::Value = serde_json::from_slice(&meta).map_err(|e| err(&e))?;
+        for meta in &metas {
+            let mut meta: serde_json::Value = serde_json::from_slice(meta).map_err(|e| err(&e))?;
             match &mut combined {
                 None => combined = Some(meta),
                 Some(all) => {
@@ -66,7 +79,6 @@ pub async fn merge_splits(
                 }
             }
         }
-        drop(objects);
         let combined = combined.ok_or_else(|| Error::invalid("nothing to merge"))?;
         std::fs::write(path.join("meta.json"), serde_json::to_vec(&combined).map_err(|e| err(&e))?)
             .map_err(|e| err(&e))?;
@@ -79,7 +91,7 @@ pub async fn merge_splits(
             writer.merge(&segments).wait().map_err(|e| err(&e))?;
         }
         writer.wait_merging_threads().map_err(|e| err(&e))?;
-        build_split(&path)
+        build_split_file(&path, &path.join("split.bundle"))
     })
     .await
     .map_err(Error::internal)??;
@@ -88,7 +100,7 @@ pub async fn merge_splits(
     let output = SplitMeta {
         id: split_id.clone(),
         num_docs: built.num_docs,
-        size_bytes: built.data.len() as u64,
+        size_bytes: built.size_bytes,
         footer_offset: built.footer_offset,
         time_range: inputs.iter().fold(None, |acc, s| merge_time_range(acc, s.time_range)),
         created_at_ms: now_ms(),
@@ -101,7 +113,7 @@ pub async fn merge_splits(
             output.num_docs
         )));
     }
-    storage.put(&split_key(index, &split_id), built.data).await?;
+    storage.put_file(&split_key(index, &split_id), &built.path).await?;
 
     metastore
         .commit(index, |m| {

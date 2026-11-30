@@ -20,10 +20,10 @@ Goal: index documents and search them, with the bucket as the only state.
 - [x] `ruskdb-search`: `match`, `match_phrase`, `term`, `terms`, `ids`, `range`, `exists`, `bool`, `query_string`; top-k merge across splits
 - [x] `ruskdb-server`: create/get/delete index, `_bulk`, `_doc`, `_search`, `_count`, `_cat/indices`
 - [x] Structured logs: access log with request ids, commit and merge reports, slow-query log, JSON format
-- [x] Test suite per crate (113 tests), shared test kit, CI with rustfmt and clippy
+- [x] Test suite per crate (115 tests), shared test kit, CI with rustfmt and clippy
 - [x] Benchmark harness with Markdown and JSON reports; `--url` runs the same load against Elasticsearch
 - [ ] Integration tests against MinIO and a real R2 bucket
-- [ ] Elasticsearch run on the same machine and data, for a side-by-side comparison
+- [x] Elasticsearch run on the same machine and data (see [BENCHMARKS.md](BENCHMARKS.md): Elasticsearch is ahead on broad queries)
 - [x] Single-segment splits and pipelined commits (both from benchmark findings, see [BENCHMARKS.md](BENCHMARKS.md))
 
 ## M2: Cold-read performance
@@ -45,6 +45,17 @@ Goal: a cold query on a large index costs a handful of GETs.
 - [ ] Per-split partial result cache
 - [ ] Approximate hit counts (`track_total_hits`), so top-k queries can skip instead of counting every match
 - [ ] Zero-copy reads for ranges spanning several cache blocks
+
+### Closing the gap with Elasticsearch on warm queries
+
+In order of expected payoff, from the side-by-side benchmark:
+
+- [ ] Counts from index statistics: term and term-set counts from document frequencies, without visiting documents
+- [ ] Terms aggregations over everything from the term dictionary
+- [ ] Parallel search inside a large split (several segments per mature split, or doc-range partitioning)
+- [ ] Splits sorted by timestamp, so a time range is a binary search instead of a column scan
+- [ ] Sort-by-time that skips using per-block min/max
+- [ ] Phrase query performance on very common terms
 - [ ] Docstore compression with zstd, to shrink the index below source size
 
 ## M3: Compaction and lifecycle
