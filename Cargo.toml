@@ -1,0 +1,37 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.91"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+ruskdb-common = { path = "crates/ruskdb-common" }
+ruskdb-storage = { path = "crates/ruskdb-storage" }
+ruskdb-metastore = { path = "crates/ruskdb-metastore" }
+ruskdb-split = { path = "crates/ruskdb-split" }
+ruskdb-ingest = { path = "crates/ruskdb-ingest" }
+ruskdb-search = { path = "crates/ruskdb-search" }
+ruskdb-analysis = { path = "crates/ruskdb-analysis" }
+ruskdb-vector = { path = "crates/ruskdb-vector" }
+
+anyhow = "1"
+axum = "0.8"
+clap = { version = "4", features = ["derive", "env"] }
+moka = { version = "0.12", features = ["future"] }
+object_store = { version = "0.14", features = ["aws"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tantivy = "0.27"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = "0.3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+debug = "line-tables-only"

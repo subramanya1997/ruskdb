@@ -1,0 +1,339 @@
+# RuskDB architecture
+
+Status: proposal. Nothing below is implemented yet except the workspace skeleton.
+
+## What it is
+
+A search engine with an Elasticsearch-compatible REST API whose only durable
+state lives in an object store (Cloudflare R2, S3, or any S3-compatible
+bucket). Nodes are stateless: local disk and memory are caches, never the
+source of truth. Written in Rust, shipped as one binary.
+
+## Where the advantage over Elasticsearch comes from
+
+| Elasticsearch | RuskDB | Effect |
+|---|---|---|
+| Data on node-local disks, replicated 2-3x by the cluster | Data in the bucket, replicated by the object store | No replica indexing cost, no shard relocation, storage several times cheaper |
+| Compute and storage scale together | Indexers and searchers scale separately, down to zero | Pay for query compute only while querying |
+| JVM, GC pauses, heap sizing | Rust, no GC | Lower and steadier tail latency, less memory per node |
+| Lucene | Tantivy | Faster on most query shapes in public benchmarks |
+| Every shard is searched unless routed | Split metadata (time range, tags) prunes before any I/O | Queries touch a small fraction of the data |
+| Cluster state, master election, shard allocation | A manifest file in the bucket | Far less to operate and far fewer failure modes |
+
+Where it will be worse, by design, and what we do about it:
+
+- **Cold queries.** A first read from object storage costs tens of milliseconds
+  per request. Mitigation: one-request split open (hotcache), a memory and
+  NVMe block cache, request coalescing, and routing a split to the same
+  searcher each time.
+- **Freshness.** Elasticsearch refreshes in about 1 second from local disk.
+  Our floor is one object-store PUT plus an indexing interval. Target: durable
+  ack under 200 ms, searchable within 1-2 seconds.
+- **Frequent updates and deletes.** Immutable files in a bucket suit
+  append-heavy data. Updates by `_id` come later through tombstones and are
+  never going to be as cheap as appends.
+
+"Much better" is a claim to earn with benchmarks, so the benchmark harness is
+part of milestone 1, not an afterthought.
+
+## Core concepts
+
+- **Index**: a named collection with a mapping (field names and types).
+- **Split**: one immutable, self-contained piece of an index, stored as a
+  single object. Roughly what a Lucene segment is, but sized and laid out for
+  range reads over HTTP. Target size after compaction: 1-5 GB.
+- **Manifest**: the list of live splits for an index, plus the mapping and
+  per-split metadata (doc count, time range, size). The manifest is the
+  database; a split not in the manifest does not exist.
+- **WAL object**: a raw batch of ingested documents, written to the bucket
+  before the request is acknowledged.
+
+## Bucket layout
+
+```
+<prefix>/indexes/<index>/manifest/00000000000000000042.json   # one file per version
+<prefix>/indexes/<index>/wal/<epoch>-<seq>.wal                # raw batches, deleted once indexed
+<prefix>/indexes/<index>/splits/<ulid>.split                  # immutable index data
+```
+
+## Components
+
+```mermaid
+flowchart LR
+  C[Clients / ES SDKs] --> API[REST API]
+  API -->|_bulk, _doc| ING[Indexer]
+  API -->|_search| SRCH[Searcher]
+  ING -->|1. PUT WAL object, ack| OBJ[(R2 / S3 bucket)]
+  ING -->|2. build split, PUT| OBJ
+  ING -->|3. publish manifest version| OBJ
+  CMP[Compactor] -->|merge small splits| OBJ
+  SRCH -->|read manifest| OBJ
+  SRCH --> CACHE[Memory + NVMe block cache]
+  CACHE -->|range GET on miss| OBJ
+```
+
+All four roles (API, indexer, searcher, compactor) live in the same binary and
+are switched on by flags. A laptop runs all of them in one process; production
+runs them as separate pools.
+
+### Storage layer
+
+A thin wrapper over the `object_store` crate: S3, R2, and local filesystem
+behind one interface. It adds what search needs on top:
+
+- Range reads aligned to fixed blocks (default 1 MiB), so cache keys are stable.
+- Coalescing: adjacent or concurrent requests for the same blocks become one GET.
+- Two-tier cache: in-memory LRU, then a size-bounded directory on local NVMe.
+- Request accounting per query, because on R2 and S3 the request count is the
+  bill and the latency.
+
+### Metastore
+
+No external database. Each manifest version is a new object written with
+put-if-absent (`If-None-Match: *`, supported by S3 and R2). Two writers racing
+for version 43 cannot both win; the loser re-reads and retries. Readers list
+the manifest prefix and take the highest version. Old versions are garbage
+collected after a grace period, which also gives cheap point-in-time reads.
+
+One indexer owns an index (later: a shard of an index) at a time. Ownership is
+an epoch number stored in the manifest; a stale indexer's publish fails the
+put-if-absent check, so a paused or partitioned node cannot corrupt anything.
+
+### Split format
+
+One object per split:
+
+```
+[ tantivy segment files, concatenated ]
+[ vector index files, if the index has dense_vector fields ]
+[ hotcache: the bytes tantivy reads on open (footers, term dictionary index, fast field headers) ]
+[ footer: file name -> byte range, hotcache range, format version ]
+[ footer length: u64 ]
+```
+
+Opening a split is one range GET on the tail of the object. After that, a
+query reads only the posting lists and column blocks it needs, through a
+tantivy `Directory` implementation backed by the storage layer.
+
+The index core is **Tantivy**. Writing a competitive inverted index, columnar
+store, and query executor from scratch is years of work and not where this
+project differentiates; the storage, caching, and distribution layers are.
+
+### Write path
+
+1. `_bulk` request arrives; documents are validated against the mapping.
+2. Group commit: batches from concurrent requests are combined and written as
+   one WAL object (every 50-100 ms or 8 MiB, whichever comes first).
+3. Requests are acknowledged. The data is now durable in the bucket.
+4. The indexer builds a split from accumulated WAL objects (every 1-2 s or
+   N MiB), uploads it, and publishes a manifest version that adds the split and
+   records the WAL position it covers.
+5. Covered WAL objects are deleted. On restart, an indexer replays any WAL
+   objects past the recorded position.
+
+Milestone 1 skips steps 2-3 and acknowledges after the split is published
+(simpler, same durability, slower ack). The WAL arrives in milestone 6.
+
+### Read path
+
+1. Parse the ES query DSL into an internal query AST.
+2. Load the manifest (cached, revalidated with a conditional GET).
+3. Prune splits: time range against the index's timestamp field, then tag
+   fields. For a typical "last 15 minutes" query this removes almost everything.
+4. Fan out to the remaining splits concurrently; each returns its top-k hits
+   and partial aggregation state.
+5. Merge, then fetch `_source` only for the final hits.
+
+In a cluster, the node receiving the request assigns each split to a searcher
+by rendezvous hashing on the split id, so the same split lands on the same
+node and finds a warm cache.
+
+### Compaction
+
+Fresh splits are small and numerous. A background compactor merges them in
+size tiers (similar to an LSM tree), restricted to splits in the same time
+window so time pruning stays sharp. A merge publishes one manifest version that
+removes the inputs and adds the output atomically. Retention is a manifest
+edit followed by deferred object deletion.
+
+### Text analysis and synonyms
+
+Each text field has an analyzer: a tokenizer followed by filters. Analyzers
+are declared in the index settings using Elasticsearch's JSON shape and built
+on Tantivy's tokenizer pipeline.
+
+- Tokenizers: standard (Unicode word boundaries), whitespace, keyword, ngram,
+  edge-ngram (for search-as-you-type), path hierarchy.
+- Filters: lowercase, ASCII folding, stop words, stemming (Snowball, 18
+  languages), length, word-delimiter splitting, synonyms.
+- A field can have a separate `search_analyzer`, and sub-fields
+  (`title`, `title.raw`, `title.autocomplete`) indexed differently.
+
+**Synonyms are applied at query time, not index time.** Splits are immutable,
+so index-time synonyms would mean rewriting every split whenever the list
+changes. Instead:
+
+- Synonym sets are named objects stored beside the manifest and managed
+  through an Elasticsearch-style `_synonyms` API. An edit takes effect on the
+  next query, with no reindex.
+- At query time the analyzer expands each term into its synonym group, which
+  becomes an OR of terms. Multi-word synonyms ("nyc" = "new york city")
+  become phrase queries, the equivalent of Elasticsearch's `synonym_graph`.
+- Both equivalent sets (`laptop, notebook`) and one-way rules
+  (`iphone => iphone, apple phone`) are supported, in Solr and WordNet format.
+- Expanded terms are scored as one term (as Lucene's `SynonymQuery` does), so
+  a rare synonym does not outrank the word the user typed.
+
+The rest of what a search product expects, by milestone:
+
+- Typo tolerance: `fuzzy` and `match` with `fuzziness`, using Tantivy's
+  Levenshtein automata over the term dictionary.
+- Phrase and proximity: `match_phrase` with `slop`, `match_phrase_prefix`.
+- Autocomplete: edge-ngram fields first, a completion suggester later.
+- Highlighting, field boosts, `multi_match`, `function_score`, `rescore`.
+- Facets through `terms` aggregations on keyword fields.
+
+### Vector search
+
+Tantivy has no vector index, so vectors get their own files inside the split,
+and a design chosen for object storage rather than borrowed from in-memory
+engines.
+
+**Index type: clustered (IVF), not a graph.** HNSW, which Elasticsearch uses,
+walks a graph with hundreds of dependent random reads per query. That is fine
+in RAM and ruinous over range GETs. A clustered index reads a small table of
+centroids, picks the nearest few clusters, and fetches each as one contiguous
+range. A cold query costs a handful of GETs that run in parallel.
+
+Per split:
+
+```
+vectors.centroids   # k-means centroids, small, part of the hotcache
+vectors.clusters    # per cluster: doc ids + quantized codes, contiguous
+vectors.full        # full-precision vectors in doc-id order, for reranking
+```
+
+Query steps:
+
+1. Compare the query vector with the centroids (in memory after split open).
+2. Fetch the `nprobe` nearest clusters, concurrently.
+3. Scan quantized codes with SIMD. Codes are 1 bit per dimension (RaBitQ
+   style), so a 1024-dimension vector scans as 128 bytes.
+4. Rerank the best few hundred candidates against full-precision vectors.
+5. Merge top-k across splits.
+
+**Filtered search** is where engines usually fall over. The filter runs first
+through the inverted index and produces a doc-id bitmap; cluster scans skip
+ids outside it. When a filter is very selective, the planner skips the vector
+index and brute-forces the matching docs, which is exact and faster.
+
+**Building**: centroids are trained when a split is built and retrained when
+splits merge, so compaction keeps clusters balanced. Fresh small splits are
+brute-forced; they are too small for an index to help.
+
+Mapping uses Elasticsearch's `dense_vector` type with `dims` and `similarity`
+(`cosine`, `dot_product`, `l2_norm`). Embeddings are supplied by the client;
+generating them inside RuskDB is a later option.
+
+### Hybrid search
+
+Hybrid search improves result quality rather than latency: text search finds
+exact words and identifiers, vector search finds meaning, and combining them
+beats either alone. A single request carries both a `query` and a `knn`
+clause. Both run concurrently against the same splits and share one filter
+bitmap, then fuse:
+
+- **Reciprocal rank fusion** (default): combines by rank, needs no tuning,
+  and is immune to BM25 and cosine scores living on different scales.
+- **Weighted linear combination** over normalised scores, when the caller
+  wants control.
+- **Rescore** hook: an optional second pass over the fused top-N, for a
+  cross-encoder or custom scoring served outside RuskDB.
+
+The request shape follows Elasticsearch's `knn` search option and `rrf`
+retriever so existing client code carries over.
+
+## Performance levers
+
+What makes queries fast, in rough order of payoff:
+
+1. **Do not read the split.** Prune by time range, tag values and per-field
+   min/max held in the manifest. Answer `match_all` counts from manifest
+   doc counts with zero I/O.
+2. **Stop early.** For "newest first" queries, search splits in time order
+   and stop once the top-k cannot change. Within a split, block-max WAND
+   skips posting blocks that cannot reach the current k-th score.
+3. **Cache at three levels.** Blocks (memory, then NVMe), per-split partial
+   results keyed by (split id, query), and the manifest. Splits are
+   immutable, so cached per-split results never go stale; a repeated
+   dashboard query only computes the newest splits.
+4. **Make cold reads cheap.** Hotcache for one-request split open, warm-up
+   that fetches every byte range a query needs in one concurrent batch before
+   executing, and coalesced range reads.
+5. **Keep caches warm.** Rendezvous hashing sends a split to the same
+   searcher each time; new splits are prefetched as they are published.
+6. **Use the hardware.** SIMD posting-list decoding and vector scans, columnar
+   fast fields for sorts and aggregations, one thread per core with no GC.
+7. **Scale out, not up.** Searchers share nothing but the bucket, so adding
+   nodes adds throughput linearly; indexing scales by sharding ingest.
+
+### API surface
+
+Elasticsearch-compatible subset, grown in order of how much real client
+traffic it unlocks:
+
+- Index management: create, get, delete, mappings.
+- Ingest: `_bulk`, `_doc`.
+- Search: `match`, `match_phrase`, `term`, `terms`, `range`, `bool`,
+  `query_string`, `exists`; `from`/`size`, `sort`, `search_after`.
+- Aggregations: `terms`, `date_histogram`, `histogram`, `range`, metrics,
+  percentiles (Tantivy's aggregation engine already speaks this JSON).
+- `_cat`, `_count`, `_msearch`.
+- Analysis: custom analyzers in index settings, `_analyze`, `_synonyms`.
+- Vectors: `dense_vector` mapping, `knn` search, `rrf` and linear fusion.
+
+Full compatibility is not a goal. Scripting, parent/child joins, percolators,
+and cross-cluster features are out of scope.
+
+## Workspace layout
+
+| Crate | Responsibility |
+|---|---|
+| `ruskdb-common` | Errors, config, mapping and document types |
+| `ruskdb-storage` | Object store access, block cache, coalescing |
+| `ruskdb-metastore` | Manifest versions, put-if-absent commits, epochs |
+| `ruskdb-split` | Split file format, hotcache, tantivy `Directory` |
+| `ruskdb-analysis` | Analyzers, tokenizer filters, synonym sets |
+| `ruskdb-vector` | Clustered vector index: training, quantization, scan, rerank |
+| `ruskdb-ingest` | Group commit, split building, compaction |
+| `ruskdb-search` | ES DSL parsing, pruning, fan-out, merge, hybrid fusion |
+| `ruskdb-server` | REST API and the `ruskdb` binary |
+
+## Open decisions
+
+These change the design enough that they should be settled before milestone 1
+is far along. Recommendation first in each case.
+
+1. **Primary workload.** Synonyms, vectors and hybrid ranking point at
+   document and product search rather than logs. That workload updates and
+   deletes documents by `_id`, so those move ahead of distribution in the
+   roadmap. Still open: how frequent updates are. Occasional (catalogue
+   edits, re-crawls) fits tombstones applied at merge; constant (counters,
+   per-request writes) does not fit this architecture at all.
+2. **Index core.** Recommend Tantivy for text. The alternative is a custom
+   engine, which only pays off if we find a workload where Tantivy's layout
+   is the bottleneck. The vector index is custom either way.
+3. **Vector doc-id alignment.** Vector files address documents by Tantivy
+   doc id, and Tantivy renumbers documents when segments merge. Recommend
+   rebuilding the vector index at every merge (needed for retraining anyway)
+   rather than maintaining a remapping layer. To be proven in the vector
+   milestone.
+4. **Multi-tenancy.** Recommend one bucket prefix per tenant from the start;
+   it costs nothing now and is painful to retrofit.
+
+## Prior art to learn from
+
+Quickwit (Tantivy on object storage, the closest design), turbopuffer
+(object-storage-first with WAL objects), OpenSearch remote-backed storage,
+Elasticsearch searchable snapshots, and SlateDB (manifest and fencing on
+object storage).

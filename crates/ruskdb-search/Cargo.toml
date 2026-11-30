@@ -1,0 +1,12 @@
+[package]
+name = "ruskdb-search"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+ruskdb-common.workspace = true
+ruskdb-storage.workspace = true
+ruskdb-metastore.workspace = true
+ruskdb-split.workspace = true
