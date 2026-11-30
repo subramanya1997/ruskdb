@@ -8,10 +8,10 @@ Measurements of the single-node engine, taken 2026-11-30. Full reports
 
 - **One laptop.** 12 cores, 24 GB of memory, macOS. The load generator and
   the server share the cores.
-- **No real bucket.** Data is on local disk. The "S3-like" runs add a
-  simulated delay to every object-store request: median about 65 ms, 99th
-  percentile about 150 ms, in line with published S3 figures. The simulation
-  models round trips, not bandwidth. Nothing here has run against R2 or S3.
+- **Mostly no real bucket.** Except in the R2 section, data is on local
+  disk. The "S3-like" runs add a simulated delay to every object-store
+  request: median about 65 ms, 99th percentile about 150 ms, in line with
+  published S3 figures. The simulation models round trips, not bandwidth.
 - **Synthetic data.** Log-like documents of about 160 bytes with
   Zipf-distributed pseudo-words. Random words compress worse than real text.
 - **Closed-loop load.** Clients send the next request when the previous one
@@ -147,6 +147,51 @@ Measured natively.
   p50 of 14 ms at 1M documents, and Quickwit about 150 ms for a cold
   search's chain of reads on S3. Different systems, hardware and workloads.
 
+## Real Cloudflare R2, from a laptop
+
+RuskDB on this laptop over a home connection, data in an R2 bucket. This is
+the worst placement for the node (far from the bucket, slow uplink), so it
+shows that the engine works on R2 and what the network costs, not what a
+node deployed near the bucket would do.
+
+**Correctness.** A conformance test (`crates/ruskdb-storage/tests/remote.rs`)
+passes: put-if-absent admits exactly one of 16 racing writers, reads see
+writes immediately, listings are ordered, multipart upload and ranged reads
+round-trip.
+
+**Request latency from here** (p50 / p90):
+
+| Request | Latency |
+|---|---:|
+| GET, 4 KiB range | 174 / 208 ms |
+| GET, 1 MiB range | 201 / 232 ms |
+| GET, missing key | 157 / 186 ms |
+| PUT, 2 KiB, if-absent | 367 / 400 ms |
+| 32 GETs at once | 432 ms in total |
+
+That is about 2.7 times the 65 ms the simulated runs assumed.
+
+**1M documents:**
+
+| | Local disk | R2 from laptop |
+|---|---:|---:|
+| Ingest, docs/s | 179,894 | 23,664 |
+| Acknowledgement latency p50 | 2.9 s | 25 s |
+| Warm queries (all 13) | 0.2-16 ms | 0.2-16 ms |
+| Warm mixed load, queries/s | 2,897 | 2,997 |
+| Cold query p50 | - | 0.36-1.3 s |
+
+- **Warm queries do not touch the bucket**, so they are as fast as on local
+  disk.
+- **Ingest is limited by upload bandwidth** here (146 MiB of splits at about
+  3.5 MiB/s), and a write is acknowledged only after its split is uploaded.
+  The write-ahead log and a node placed near the bucket both address this.
+- **Cold queries take 0.4 to 1.3 s**, four to nine round trips at 160-200 ms
+  each.
+- **Smaller cache blocks matter on a real network.** 128 KiB blocks fetched
+  3 MiB for a term search against 20 MiB with 1 MiB blocks, with fewer
+  requests and similar latency.
+
 ## Scaling behaviour
 
 Native run, warm, 32 ingest clients.
@@ -205,8 +250,7 @@ Native run, warm, 32 ingest clients.
 
 ## What has not been measured
 
-- A real R2 or S3 bucket, including R2 range-read latency from a deployment
-  region.
+- A node running near the bucket (the R2 test ran from a laptop), and S3.
 - Quickwit on the same machine and data, and Elasticsearch searchable
   snapshots (its object-storage mode).
 - Datasets larger than memory, where the block cache evicts.

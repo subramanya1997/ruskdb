@@ -22,7 +22,8 @@ Goal: index documents and search them, with the bucket as the only state.
 - [x] Structured logs: access log with request ids, commit and merge reports, slow-query log, JSON format
 - [x] Test suite per crate (126 tests), shared test kit, CI with rustfmt and clippy
 - [x] Benchmark harness with Markdown and JSON reports; `--url` runs the same load against Elasticsearch
-- [ ] Integration tests against MinIO and a real R2 bucket
+- [x] Conformance test and benchmark against a real R2 bucket (env-gated)
+- [ ] Integration tests against MinIO in CI
 - [x] Elasticsearch run on the same machine and data (see [BENCHMARKS.md](BENCHMARKS.md))
 - [x] Single-segment splits and pipelined commits (both from benchmark findings, see [BENCHMARKS.md](BENCHMARKS.md))
 

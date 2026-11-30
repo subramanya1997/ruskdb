@@ -91,6 +91,13 @@ struct Args {
     #[arg(long)]
     url: Option<String>,
 
+    /// Storage for the in-process node, for example
+    /// r2://account-id/bucket/prefix (credentials from AWS_* variables).
+    /// Defaults to a directory under --work-dir.
+    #[arg(long)]
+    #[serde(skip)]
+    storage: Option<String>,
+
     /// Where the in-process node keeps its bucket and scratch files.
     #[arg(long, default_value = "bench/work")]
     work_dir: PathBuf,
@@ -216,7 +223,11 @@ async fn main() -> anyhow::Result<()> {
         Some(url) => (url.trim_end_matches('/').to_string(), url.clone()),
         None => {
             let _ = std::fs::remove_dir_all(&args.work_dir);
-            let mut config = NodeConfig::new(args.work_dir.join("bucket").to_string_lossy());
+            let storage_uri = match &args.storage {
+                Some(uri) => uri.clone(),
+                None => args.work_dir.join("bucket").to_string_lossy().into_owned(),
+            };
+            let mut config = NodeConfig::new(storage_uri);
             config.ingest.data_dir = args.work_dir.join("scratch");
             config.ingest.commit_interval = Duration::from_millis(args.commit_interval_ms);
             if let Some(threads) = args.indexing_threads {
@@ -238,7 +249,14 @@ async fn main() -> anyhow::Result<()> {
             node = Some(started);
             (
                 format!("http://{address}"),
-                format!("in-process ruskdb, {} ms simulated latency", args.latency_ms),
+                match &args.storage {
+                    // The URI holds an account id; report only the scheme.
+                    Some(uri) => format!(
+                        "in-process ruskdb on {} object storage",
+                        uri.split("://").next().unwrap_or("remote")
+                    ),
+                    None => format!("in-process ruskdb, {} ms simulated latency", args.latency_ms),
+                },
             )
         }
     };
@@ -480,6 +498,13 @@ async fn run_queries(client: &Arc<Client>, args: &Args) -> anyhow::Result<(Vec<Q
             "query measured"
         );
         results.push(result);
+    }
+
+    // The cold runs above emptied the caches before each query, so only the
+    // last query's data is cached now. Run the suite once more so the
+    // throughput phase measures a warm node, not a refill over the network.
+    for query in &suite {
+        client.search(&query.body).await?;
     }
 
     // Closed-loop mixed load: each client runs the suite round-robin.
