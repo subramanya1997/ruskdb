@@ -1,4 +1,542 @@
 //! Object storage access for R2, S3 and the local filesystem.
 //!
-//! Adds block-aligned range reads, request coalescing, a memory and NVMe
-//! block cache, and per-query request accounting on top of `object_store`.
+//! Adds block-aligned cached range reads, request accounting, and optional
+//! simulated latency (for benchmarking cold reads on a laptop) on top of
+//! `object_store`.
+
+use std::ops::Range;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::Duration;
+
+use bytes::{Bytes, BytesMut};
+use futures::TryStreamExt;
+use object_store::aws::AmazonS3Builder;
+use object_store::local::LocalFileSystem;
+use object_store::memory::InMemory;
+use object_store::path::Path;
+use object_store::{
+    GetOptions, GetRange, ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload, WriteMultipart,
+};
+use ruskdb_common::{Error, Result};
+
+/// Objects larger than this are uploaded in parts.
+const MULTIPART_THRESHOLD: usize = 32 << 20;
+const MULTIPART_CHUNK: usize = 16 << 20;
+
+#[derive(Debug, Clone)]
+pub struct StorageOptions {
+    /// Cache granularity. Reads are widened to multiples of this.
+    pub block_size: u64,
+    /// Memory budget for cached blocks.
+    pub cache_bytes: u64,
+    /// Median delay added to every GET, to imitate a remote bucket. PUTs get
+    /// 1.6x this. Zero disables it.
+    pub simulated_latency: Duration,
+}
+
+impl Default for StorageOptions {
+    fn default() -> Self {
+        Self { block_size: 1 << 20, cache_bytes: 1 << 30, simulated_latency: Duration::ZERO }
+    }
+}
+
+#[derive(Debug, Default)]
+struct Counters {
+    gets: AtomicU64,
+    get_bytes: AtomicU64,
+    puts: AtomicU64,
+    put_bytes: AtomicU64,
+    lists: AtomicU64,
+    deletes: AtomicU64,
+    cache_hit_blocks: AtomicU64,
+    cache_miss_blocks: AtomicU64,
+}
+
+/// Point-in-time copy of the request counters.
+#[derive(Debug, Clone, Copy, Default, serde::Serialize)]
+pub struct StorageStats {
+    pub gets: u64,
+    pub get_bytes: u64,
+    pub puts: u64,
+    pub put_bytes: u64,
+    pub lists: u64,
+    pub deletes: u64,
+    pub cache_hit_blocks: u64,
+    pub cache_miss_blocks: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ObjectInfo {
+    /// Key relative to the storage root.
+    pub path: String,
+    pub size: u64,
+}
+
+type BlockKey = (Arc<str>, u64);
+
+#[derive(Clone)]
+pub struct Storage {
+    store: Arc<dyn ObjectStore>,
+    /// Key prefix inside the bucket, without leading or trailing slash.
+    prefix: Arc<str>,
+    options: StorageOptions,
+    counters: Arc<Counters>,
+    blocks: moka::sync::Cache<BlockKey, Bytes>,
+    rng: Arc<AtomicU64>,
+}
+
+impl std::fmt::Debug for Storage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Storage({}, prefix={:?})", self.store, self.prefix)
+    }
+}
+
+impl Storage {
+    /// Opens storage from a URI:
+    ///
+    /// - `file:///abs/path` or a bare path: local directory
+    /// - `memory://`: in-process, for tests
+    /// - `s3://bucket/prefix`: credentials, region and endpoint from `AWS_*` env
+    /// - `r2://account-id/bucket/prefix`: Cloudflare R2, credentials from `AWS_*` env
+    pub fn from_uri(uri: &str, options: StorageOptions) -> Result<Self> {
+        let (store, prefix): (Arc<dyn ObjectStore>, String) = if uri == "memory://" {
+            (Arc::new(InMemory::new()), String::new())
+        } else if let Some(rest) = uri.strip_prefix("s3://") {
+            let (bucket, prefix) = rest.split_once('/').unwrap_or((rest, ""));
+            let s3 = AmazonS3Builder::from_env().with_bucket_name(bucket).build().map_err(storage_err)?;
+            (Arc::new(s3), prefix.to_string())
+        } else if let Some(rest) = uri.strip_prefix("r2://") {
+            let mut parts = rest.splitn(3, '/');
+            let (Some(account), Some(bucket)) = (parts.next(), parts.next()) else {
+                return Err(Error::invalid("r2 uri must be r2://account-id/bucket[/prefix]"));
+            };
+            let r2 = AmazonS3Builder::from_env()
+                .with_bucket_name(bucket)
+                .with_region("auto")
+                .with_endpoint(format!("https://{account}.r2.cloudflarestorage.com"))
+                .build()
+                .map_err(storage_err)?;
+            (Arc::new(r2), parts.next().unwrap_or("").to_string())
+        } else {
+            let dir = uri.strip_prefix("file://").unwrap_or(uri);
+            std::fs::create_dir_all(dir).map_err(storage_err)?;
+            let fs = LocalFileSystem::new_with_prefix(dir).map_err(storage_err)?.with_automatic_cleanup(true);
+            (Arc::new(fs), String::new())
+        };
+        Ok(Self::new(store, prefix.trim_matches('/'), options))
+    }
+
+    pub fn new(store: Arc<dyn ObjectStore>, prefix: &str, options: StorageOptions) -> Self {
+        let blocks = moka::sync::Cache::builder()
+            .max_capacity(options.cache_bytes)
+            .weigher(|_k: &BlockKey, v: &Bytes| v.len().try_into().unwrap_or(u32::MAX))
+            .build();
+        Self {
+            store,
+            prefix: prefix.into(),
+            options,
+            counters: Arc::default(),
+            blocks,
+            rng: Arc::new(AtomicU64::new(0x9E37_79B9_7F4A_7C15)),
+        }
+    }
+
+    pub fn stats(&self) -> StorageStats {
+        let c = &self.counters;
+        StorageStats {
+            gets: c.gets.load(Relaxed),
+            get_bytes: c.get_bytes.load(Relaxed),
+            puts: c.puts.load(Relaxed),
+            put_bytes: c.put_bytes.load(Relaxed),
+            lists: c.lists.load(Relaxed),
+            deletes: c.deletes.load(Relaxed),
+            cache_hit_blocks: c.cache_hit_blocks.load(Relaxed),
+            cache_miss_blocks: c.cache_miss_blocks.load(Relaxed),
+        }
+    }
+
+    /// Drops every cached block, so the next reads are cold.
+    pub fn clear_cache(&self) {
+        self.blocks.invalidate_all();
+        self.blocks.run_pending_tasks();
+    }
+
+    fn full(&self, key: &str) -> Path {
+        if self.prefix.is_empty() { Path::from(key) } else { Path::from(format!("{}/{key}", self.prefix)) }
+    }
+
+    fn relative(&self, path: &Path) -> String {
+        let s = path.as_ref();
+        if self.prefix.is_empty() {
+            s.to_string()
+        } else {
+            s.strip_prefix(&*self.prefix).map(|r| r.trim_start_matches('/')).unwrap_or(s).to_string()
+        }
+    }
+
+    /// Sleeps for a sample from a long-tailed distribution whose median is
+    /// about `1.09 * base` and whose p99 is about `2.5 * base`.
+    async fn simulate(&self, factor: f64) {
+        let base = self.options.simulated_latency;
+        if base.is_zero() {
+            return;
+        }
+        // xorshift64*: cheap, and statistical quality is irrelevant here.
+        let mut x = self.rng.load(Relaxed);
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.rng.store(x, Relaxed);
+        let u = ((x >> 11) as f64 / (1u64 << 53) as f64).max(1e-9);
+        let scale = 0.85 + 0.35 * -u.ln();
+        tokio::time::sleep(base.mul_f64(scale * factor)).await;
+    }
+
+    pub async fn put(&self, key: &str, data: Bytes) -> Result<()> {
+        self.simulate(1.6).await;
+        self.counters.puts.fetch_add(1, Relaxed);
+        self.counters.put_bytes.fetch_add(data.len() as u64, Relaxed);
+        let path = self.full(key);
+        if data.len() <= MULTIPART_THRESHOLD {
+            self.store.put(&path, PutPayload::from(data)).await.map_err(storage_err)?;
+            return Ok(());
+        }
+        let upload = self.store.put_multipart(&path).await.map_err(storage_err)?;
+        let mut writer = WriteMultipart::new_with_chunk_size(upload, MULTIPART_CHUNK);
+        let mut offset = 0;
+        while offset < data.len() {
+            let end = (offset + MULTIPART_CHUNK).min(data.len());
+            writer.wait_for_capacity(4).await.map_err(storage_err)?;
+            writer.put(data.slice(offset..end));
+            offset = end;
+        }
+        writer.finish().await.map_err(storage_err)?;
+        Ok(())
+    }
+
+    /// Writes `data` only if `key` does not exist. Returns `false` if it does.
+    /// This is the primitive every commit is built on.
+    pub async fn put_if_absent(&self, key: &str, data: Bytes) -> Result<bool> {
+        self.simulate(1.6).await;
+        self.counters.puts.fetch_add(1, Relaxed);
+        self.counters.put_bytes.fetch_add(data.len() as u64, Relaxed);
+        let opts = PutOptions { mode: PutMode::Create, ..Default::default() };
+        match self.store.put_opts(&self.full(key), PutPayload::from(data), opts).await {
+            Ok(_) => Ok(true),
+            Err(object_store::Error::AlreadyExists { .. }) => Ok(false),
+            Err(e) => Err(storage_err(e)),
+        }
+    }
+
+    /// Whole object, or `None` if it does not exist.
+    pub async fn get(&self, key: &str) -> Result<Option<Bytes>> {
+        self.simulate(1.0).await;
+        self.counters.gets.fetch_add(1, Relaxed);
+        match self.store.get(&self.full(key)).await {
+            Ok(r) => {
+                let bytes = r.bytes().await.map_err(storage_err)?;
+                self.counters.get_bytes.fetch_add(bytes.len() as u64, Relaxed);
+                Ok(Some(bytes))
+            }
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(e) => Err(storage_err(e)),
+        }
+    }
+
+    /// One uncached range GET.
+    pub async fn get_range(&self, key: &str, range: Range<u64>) -> Result<Bytes> {
+        self.simulate(1.0).await;
+        self.counters.gets.fetch_add(1, Relaxed);
+        let opts = GetOptions { range: Some(GetRange::Bounded(range)), ..Default::default() };
+        let result = self.store.get_opts(&self.full(key), opts).await.map_err(storage_err)?;
+        let bytes = result.bytes().await.map_err(storage_err)?;
+        self.counters.get_bytes.fetch_add(bytes.len() as u64, Relaxed);
+        Ok(bytes)
+    }
+
+    /// Reads `range` of an immutable object through the block cache.
+    ///
+    /// Missing blocks are fetched with one GET per contiguous run. `file_len`
+    /// must be the object's true length so the last block is sized correctly.
+    pub async fn read_cached(&self, key: &Arc<str>, file_len: u64, range: Range<u64>) -> Result<Bytes> {
+        if range.start >= range.end {
+            return Ok(Bytes::new());
+        }
+        if range.end > file_len {
+            return Err(Error::Storage(format!("read {range:?} past end of {key} ({file_len} bytes)")));
+        }
+        let bs = self.options.block_size;
+        let first = range.start / bs;
+        let last = (range.end - 1) / bs;
+
+        let mut blocks: Vec<Option<Bytes>> =
+            (first..=last).map(|i| self.blocks.get(&(key.clone(), i))).collect();
+        let missing = blocks.iter().filter(|b| b.is_none()).count() as u64;
+        self.counters.cache_miss_blocks.fetch_add(missing, Relaxed);
+        self.counters.cache_hit_blocks.fetch_add(blocks.len() as u64 - missing, Relaxed);
+
+        if missing > 0 {
+            // Contiguous runs of missing blocks, as (first index, count).
+            let mut runs: Vec<(usize, usize)> = Vec::new();
+            for (i, block) in blocks.iter().enumerate() {
+                if block.is_some() {
+                    continue;
+                }
+                match runs.last_mut() {
+                    Some((start, len)) if *start + *len == i => *len += 1,
+                    _ => runs.push((i, 1)),
+                }
+            }
+            let fetches = runs.iter().map(|&(start, len)| {
+                let from = (first + start as u64) * bs;
+                let to = ((first + (start + len) as u64) * bs).min(file_len);
+                self.get_range(key, from..to)
+            });
+            let fetched = futures::future::try_join_all(fetches).await?;
+            for (&(start, len), data) in runs.iter().zip(fetched) {
+                for j in 0..len {
+                    let lo = j * bs as usize;
+                    let hi = (lo + bs as usize).min(data.len());
+                    let block = data.slice(lo..hi);
+                    self.blocks.insert((key.clone(), first + (start + j) as u64), block.clone());
+                    blocks[start + j] = Some(block);
+                }
+            }
+        }
+
+        let offset = (range.start - first * bs) as usize;
+        let len = (range.end - range.start) as usize;
+        if blocks.len() == 1 {
+            let block = blocks.pop().flatten().expect("block fetched above");
+            return Ok(block.slice(offset..offset + len));
+        }
+        let mut out = BytesMut::with_capacity(len);
+        for (i, block) in blocks.into_iter().enumerate() {
+            let block = block.expect("block fetched above");
+            let lo = if i == 0 { offset } else { 0 };
+            let hi = block.len().min(lo + (len - out.len()));
+            out.extend_from_slice(&block[lo..hi]);
+        }
+        Ok(out.freeze())
+    }
+
+    /// Objects under `prefix`, in key order. With `after`, only keys greater
+    /// than it, which makes "anything newer than what I have?" cheap.
+    pub async fn list(&self, prefix: &str, after: Option<&str>) -> Result<Vec<ObjectInfo>> {
+        self.simulate(1.0).await;
+        self.counters.lists.fetch_add(1, Relaxed);
+        let prefix = self.full(prefix);
+        let stream = match after {
+            Some(key) => self.store.list_with_offset(Some(&prefix), &self.full(key)),
+            None => self.store.list(Some(&prefix)),
+        };
+        let mut out: Vec<ObjectInfo> = stream
+            .map_ok(|m| ObjectInfo { path: self.relative(&m.location), size: m.size })
+            .try_collect()
+            .await
+            .map_err(storage_err)?;
+        out.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(out)
+    }
+
+    /// Immediate child "directories" of `prefix`.
+    pub async fn list_dirs(&self, prefix: &str) -> Result<Vec<String>> {
+        self.simulate(1.0).await;
+        self.counters.lists.fetch_add(1, Relaxed);
+        let result = self.store.list_with_delimiter(Some(&self.full(prefix))).await.map_err(storage_err)?;
+        Ok(result.common_prefixes.iter().filter_map(|p| p.filename().map(str::to_string)).collect())
+    }
+
+    pub async fn delete(&self, key: &str) -> Result<()> {
+        self.counters.deletes.fetch_add(1, Relaxed);
+        match self.store.delete(&self.full(key)).await {
+            Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
+            Err(e) => Err(storage_err(e)),
+        }
+    }
+}
+
+fn storage_err(e: impl std::fmt::Display) -> Error {
+    Error::Storage(e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mem(block_size: u64) -> Storage {
+        Storage::from_uri("memory://", StorageOptions { block_size, ..Default::default() }).unwrap()
+    }
+
+    #[tokio::test]
+    async fn put_if_absent_is_exclusive() {
+        let s = mem(16);
+        assert!(s.put_if_absent("a", Bytes::from_static(b"1")).await.unwrap());
+        assert!(!s.put_if_absent("a", Bytes::from_static(b"2")).await.unwrap());
+        assert_eq!(s.get("a").await.unwrap().unwrap(), "1");
+        assert!(s.get("missing").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn cached_reads_match_and_coalesce() {
+        let s = mem(8);
+        let data: Vec<u8> = (0..100u8).collect();
+        s.put("f", Bytes::from(data.clone())).await.unwrap();
+        let key: Arc<str> = "f".into();
+        for range in [0..100u64, 3..5, 7..9, 8..16, 95..100, 0..1, 13..77] {
+            let got = s.read_cached(&key, 100, range.clone()).await.unwrap();
+            assert_eq!(&got[..], &data[range.start as usize..range.end as usize]);
+        }
+        // The first read fetched everything in a single GET; the rest were hits.
+        assert_eq!(s.stats().gets, 1);
+
+        s.clear_cache();
+        s.read_cached(&key, 100, 8..16).await.unwrap(); // block 1
+        s.read_cached(&key, 100, 24..32).await.unwrap(); // block 3
+        let before = s.stats().gets;
+        // Blocks 0..=4: two cached, so runs are [0], [2], [4].
+        s.read_cached(&key, 100, 0..40).await.unwrap();
+        assert_eq!(s.stats().gets - before, 3);
+    }
+
+    #[tokio::test]
+    async fn list_after_and_dirs() {
+        let s = mem(8);
+        for k in ["x/m/001", "x/m/002", "x/m/003", "y/m/001"] {
+            s.put(k, Bytes::from_static(b"v")).await.unwrap();
+        }
+        let all = s.list("x/m", None).await.unwrap();
+        assert_eq!(all.len(), 3);
+        let newer = s.list("x/m", Some("x/m/002")).await.unwrap();
+        assert_eq!(newer.iter().map(|o| o.path.as_str()).collect::<Vec<_>>(), ["x/m/003"]);
+        let mut dirs = s.list_dirs("").await.unwrap();
+        dirs.sort();
+        assert_eq!(dirs, ["x", "y"]);
+    }
+
+    #[tokio::test]
+    async fn read_cached_rejects_out_of_bounds_and_handles_empty() {
+        let s = mem(8);
+        s.put("f", Bytes::from(vec![7u8; 20])).await.unwrap();
+        let key: Arc<str> = "f".into();
+        assert!(matches!(s.read_cached(&key, 20, 10..21).await, Err(Error::Storage(_))));
+        assert!(s.read_cached(&key, 20, 5..5).await.unwrap().is_empty());
+        assert_eq!(s.stats().gets, 0, "neither case should reach the store");
+    }
+
+    #[tokio::test]
+    async fn last_block_is_short_and_cached() {
+        let s = mem(8);
+        let data: Vec<u8> = (0..20u8).collect();
+        s.put("f", Bytes::from(data.clone())).await.unwrap();
+        let key: Arc<str> = "f".into();
+        assert_eq!(&s.read_cached(&key, 20, 16..20).await.unwrap()[..], &data[16..]);
+        assert_eq!(&s.read_cached(&key, 20, 18..20).await.unwrap()[..], &data[18..]);
+        let stats = s.stats();
+        assert_eq!((stats.gets, stats.get_bytes), (1, 4));
+        assert_eq!((stats.cache_miss_blocks, stats.cache_hit_blocks), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn clear_cache_makes_reads_cold_again() {
+        let s = mem(8);
+        s.put("f", Bytes::from(vec![1u8; 8])).await.unwrap();
+        let key: Arc<str> = "f".into();
+        s.read_cached(&key, 8, 0..8).await.unwrap();
+        s.read_cached(&key, 8, 0..8).await.unwrap();
+        assert_eq!(s.stats().gets, 1);
+        s.clear_cache();
+        s.read_cached(&key, 8, 0..8).await.unwrap();
+        assert_eq!(s.stats().gets, 2);
+    }
+
+    #[tokio::test]
+    async fn cache_is_keyed_by_object() {
+        let s = mem(8);
+        s.put("a", Bytes::from(vec![1u8; 8])).await.unwrap();
+        s.put("b", Bytes::from(vec![2u8; 8])).await.unwrap();
+        let (a, b): (Arc<str>, Arc<str>) = ("a".into(), "b".into());
+        assert_eq!(s.read_cached(&a, 8, 0..8).await.unwrap()[0], 1);
+        assert_eq!(s.read_cached(&b, 8, 0..8).await.unwrap()[0], 2);
+    }
+
+    #[tokio::test]
+    async fn counters_track_requests_and_bytes() {
+        let s = mem(8);
+        s.put("a", Bytes::from(vec![0u8; 10])).await.unwrap();
+        s.put_if_absent("b", Bytes::from(vec![0u8; 5])).await.unwrap();
+        s.get("a").await.unwrap();
+        s.get_range("a", 2..6).await.unwrap();
+        s.list("", None).await.unwrap();
+        s.delete("a").await.unwrap();
+        s.delete("a").await.unwrap(); // deleting a missing object is not an error
+        let stats = s.stats();
+        assert_eq!((stats.puts, stats.put_bytes), (2, 15));
+        assert_eq!((stats.gets, stats.get_bytes), (2, 14));
+        assert_eq!((stats.lists, stats.deletes), (1, 2));
+        assert!(s.get("a").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn local_filesystem_round_trip_including_multipart() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = format!("file://{}", dir.path().join("bucket").display());
+        let s = Storage::from_uri(&uri, StorageOptions::default()).unwrap();
+
+        // Larger than the multipart threshold, with a recognisable pattern.
+        let big: Vec<u8> = (0..MULTIPART_THRESHOLD + 12_345).map(|i| (i % 251) as u8).collect();
+        s.put("indexes/x/big", Bytes::from(big.clone())).await.unwrap();
+        assert_eq!(s.get("indexes/x/big").await.unwrap().unwrap().len(), big.len());
+        let key: Arc<str> = "indexes/x/big".into();
+        let range = (MULTIPART_CHUNK as u64 - 10)..(MULTIPART_CHUNK as u64 + 10);
+        let got = s.read_cached(&key, big.len() as u64, range.clone()).await.unwrap();
+        assert_eq!(&got[..], &big[range.start as usize..range.end as usize]);
+
+        // Put-if-absent holds on a real filesystem too.
+        assert!(s.put_if_absent("indexes/x/m/1", Bytes::from_static(b"a")).await.unwrap());
+        assert!(!s.put_if_absent("indexes/x/m/1", Bytes::from_static(b"b")).await.unwrap());
+        assert_eq!(s.list_dirs("indexes").await.unwrap(), ["x"]);
+
+        // A second handle on the same directory sees the same objects.
+        let again = Storage::from_uri(&uri, StorageOptions::default()).unwrap();
+        assert_eq!(again.get("indexes/x/m/1").await.unwrap().unwrap(), "a");
+        assert_eq!(again.list("missing", None).await.unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn key_prefix_isolates_tenants() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let a = Storage::new(store.clone(), "tenant-a", StorageOptions::default());
+        let b = Storage::new(store, "tenant-b", StorageOptions::default());
+        a.put("indexes/logs/f", Bytes::from_static(b"A")).await.unwrap();
+        assert!(b.get("indexes/logs/f").await.unwrap().is_none());
+        assert!(b.put_if_absent("indexes/logs/f", Bytes::from_static(b"B")).await.unwrap());
+        let listed = a.list("indexes", None).await.unwrap();
+        assert_eq!(listed.iter().map(|o| o.path.as_str()).collect::<Vec<_>>(), ["indexes/logs/f"]);
+        assert_eq!(a.list_dirs("indexes").await.unwrap(), ["logs"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn simulated_latency_delays_requests() {
+        let options = StorageOptions { simulated_latency: Duration::from_millis(50), ..Default::default() };
+        let s = Storage::from_uri("memory://", options).unwrap();
+        s.put("f", Bytes::from_static(b"x")).await.unwrap();
+        let started = tokio::time::Instant::now();
+        for _ in 0..200 {
+            s.get("f").await.unwrap();
+        }
+        let mean = started.elapsed() / 200;
+        // The model's mean is 1.2x the configured median.
+        assert!(mean > Duration::from_millis(45) && mean < Duration::from_millis(80), "{mean:?}");
+    }
+
+    #[test]
+    fn uri_parsing() {
+        assert!(Storage::from_uri("memory://", StorageOptions::default()).is_ok());
+        assert!(matches!(
+            Storage::from_uri("r2://only-account", StorageOptions::default()),
+            Err(Error::InvalidRequest(_))
+        ));
+    }
+}

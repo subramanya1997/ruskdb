@@ -1,10 +1,12 @@
-//! The `ruskdb` binary: REST API plus the indexer, searcher and compactor roles.
+//! The `ruskdb` binary.
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::time::Duration;
 
-use axum::{Json, Router, routing::get};
 use clap::{Parser, Subcommand};
-use serde_json::{Value, json};
+use ruskdb_server::logging::{self, LogFormat};
+use ruskdb_server::{Node, NodeConfig, api};
 
 #[derive(Parser)]
 #[command(name = "ruskdb", version, about = "Search engine on object storage")]
@@ -16,38 +18,98 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Run a node serving the REST API.
-    Serve {
-        /// Address to listen on.
-        #[arg(long, env = "RUSKDB_LISTEN", default_value = "127.0.0.1:9200")]
-        listen: SocketAddr,
-    },
+    Serve(ServeArgs),
+}
+
+#[derive(clap::Args)]
+struct ServeArgs {
+    /// Address to listen on.
+    #[arg(long, env = "RUSKDB_LISTEN", default_value = "127.0.0.1:9200")]
+    listen: SocketAddr,
+
+    /// Where data lives: s3://bucket/prefix, r2://account-id/bucket/prefix,
+    /// or a local directory. S3 and R2 credentials come from AWS_* variables.
+    #[arg(long, env = "RUSKDB_STORAGE", default_value = "./data")]
+    storage: String,
+
+    /// Scratch directory for building splits. Holds nothing durable.
+    #[arg(long, env = "RUSKDB_SCRATCH_DIR")]
+    scratch_dir: Option<PathBuf>,
+
+    /// Longest a write waits before its split is committed, in milliseconds.
+    #[arg(long, default_value_t = 1000)]
+    commit_interval_ms: u64,
+
+    /// Memory for the block cache, in MiB.
+    #[arg(long, default_value_t = 1024)]
+    cache_mb: u64,
+
+    /// Cache block size, in KiB.
+    #[arg(long, default_value_t = 1024)]
+    block_size_kb: u64,
+
+    /// Indexing threads per active index. Defaults to half the cores, at most 8.
+    #[arg(long)]
+    indexing_threads: Option<usize>,
+
+    /// Disable background merging of small splits.
+    #[arg(long)]
+    no_compaction: bool,
+
+    /// Add this median delay to every object-store read, to imitate a remote
+    /// bucket when benchmarking against local disk. Milliseconds.
+    #[arg(long, default_value_t = 0)]
+    simulated_latency_ms: u64,
+
+    /// Log searches slower than this at warn level. Milliseconds.
+    #[arg(long, default_value_t = 1000)]
+    slow_query_ms: u64,
+
+    #[arg(long, env = "RUSKDB_LOG_FORMAT", value_enum, default_value = "text")]
+    log_format: LogFormat,
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt::init();
     match Cli::parse().command {
-        Command::Serve { listen } => serve(listen).await,
+        Command::Serve(args) => serve(args).await,
     }
 }
 
-async fn serve(listen: SocketAddr) -> anyhow::Result<()> {
-    let app = Router::new().route("/", get(info));
-    let listener = tokio::net::TcpListener::bind(listen).await?;
-    tracing::info!(%listen, "ruskdb listening");
-    axum::serve(listener, app)
+async fn serve(args: ServeArgs) -> anyhow::Result<()> {
+    logging::init(args.log_format);
+
+    let mut config = NodeConfig::new(&args.storage);
+    config.storage.cache_bytes = args.cache_mb << 20;
+    config.storage.block_size = args.block_size_kb << 10;
+    config.storage.simulated_latency = Duration::from_millis(args.simulated_latency_ms);
+    config.ingest.commit_interval = Duration::from_millis(args.commit_interval_ms);
+    if let Some(dir) = args.scratch_dir {
+        config.ingest.data_dir = dir;
+    }
+    if let Some(threads) = args.indexing_threads {
+        config.ingest.writer_threads = threads.max(1);
+        config.ingest.writer_memory_bytes = threads.max(1) * (128 << 20);
+    }
+    if args.no_compaction {
+        config.ingest.compaction = None;
+    }
+    config.slow_query = Duration::from_millis(args.slow_query_ms);
+
+    let node = Node::open(config)?;
+    let listener = tokio::net::TcpListener::bind(args.listen).await?;
+    tracing::info!(
+        listen = %args.listen,
+        storage = %args.storage,
+        version = env!("CARGO_PKG_VERSION"),
+        "ruskdb listening"
+    );
+    axum::serve(listener, api::router(node.clone()))
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
         })
         .await?;
+    tracing::info!("shutting down, flushing pending writes");
+    node.shutdown().await;
     Ok(())
-}
-
-/// Mirrors the shape of Elasticsearch's root endpoint so clients can probe it.
-async fn info() -> Json<Value> {
-    Json(json!({
-        "name": "ruskdb",
-        "version": { "number": env!("CARGO_PKG_VERSION") },
-        "tagline": "Search on object storage",
-    }))
 }

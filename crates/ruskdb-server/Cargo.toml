@@ -5,6 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[lib]
+name = "ruskdb_server"
+path = "src/lib.rs"
+
 [[bin]]
 name = "ruskdb"
 path = "src/main.rs"
@@ -19,7 +23,18 @@ ruskdb-storage.workspace = true
 anyhow.workspace = true
 axum.workspace = true
 clap.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+ulid.workspace = true
+futures.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tower = { version = "0.5", features = ["util"] }
+ruskdb-testkit.workspace = true
+
+[lints]
+workspace = true

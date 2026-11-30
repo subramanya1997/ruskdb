@@ -1,2 +1,11 @@
 //! The read path: Elasticsearch query DSL parsing, split pruning, concurrent
 //! fan-out across splits, and merging of hits and aggregations.
+
+mod leaf;
+mod query;
+mod request;
+mod service;
+
+pub use query::{QueryBuilder, time_bounds};
+pub use request::{Hit, SearchRequest, SearchResponse, SearchStats, SortSpec};
+pub use service::{SearchConfig, SearchService};

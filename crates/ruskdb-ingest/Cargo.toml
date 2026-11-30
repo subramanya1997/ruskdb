@@ -10,3 +10,20 @@ ruskdb-common.workspace = true
 ruskdb-storage.workspace = true
 ruskdb-metastore.workspace = true
 ruskdb-split.workspace = true
+tantivy.workspace = true
+serde_json.workspace = true
+bytes.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+ulid.workspace = true
+tempfile.workspace = true
+parking_lot.workspace = true
+
+[dev-dependencies]
+ruskdb-testkit.workspace = true
+ruskdb-search.workspace = true
+serde_json.workspace = true
+futures.workspace = true
+
+[lints]
+workspace = true

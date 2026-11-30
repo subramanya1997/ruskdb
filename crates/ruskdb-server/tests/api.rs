@@ -1,0 +1,453 @@
+//! The REST API, driven through the router without a network socket.
+
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode};
+use ruskdb_server::{Node, NodeConfig, api};
+use ruskdb_testkit::LogGenerator;
+use serde_json::{Value, json};
+use std::time::Duration;
+use tower::ServiceExt;
+
+struct Api {
+    router: Router,
+    node: Node,
+    _scratch: tempfile::TempDir,
+}
+
+impl Api {
+    fn new() -> Self {
+        let scratch = tempfile::tempdir().unwrap();
+        let mut config = NodeConfig::in_memory(scratch.path());
+        config.ingest.commit_interval = Duration::from_millis(20);
+        config.ingest.writer_threads = 1;
+        config.ingest.writer_memory_bytes = 32 << 20;
+        config.ingest.compaction = None;
+        config.search.manifest_staleness = Duration::ZERO;
+        let node = Node::open(config).unwrap();
+        Self { router: api::router(node.clone()), node, _scratch: scratch }
+    }
+
+    async fn call(
+        &self,
+        method: Method,
+        path: &str,
+        body: impl Into<String>,
+    ) -> (StatusCode, Value, axum::http::HeaderMap) {
+        let request = Request::builder().method(method).uri(path).body(Body::from(body.into())).unwrap();
+        let response = self.router.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let json = if bytes.is_empty() { Value::Null } else { serde_json::from_slice(&bytes).unwrap() };
+        (status, json, headers)
+    }
+
+    async fn get(&self, path: &str) -> (StatusCode, Value) {
+        let (status, json, _) = self.call(Method::GET, path, "").await;
+        (status, json)
+    }
+
+    async fn post(&self, path: &str, body: Value) -> (StatusCode, Value) {
+        let (status, json, _) = self.call(Method::POST, path, body.to_string()).await;
+        (status, json)
+    }
+
+    async fn put(&self, path: &str, body: Value) -> (StatusCode, Value) {
+        let (status, json, _) = self.call(Method::PUT, path, body.to_string()).await;
+        (status, json)
+    }
+
+    async fn create_logs(&self) {
+        let (status, _) = self.put("/logs", logs_mapping()).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    async fn bulk(&self, path: &str, lines: &[String]) -> (StatusCode, Value) {
+        let mut body = lines.join("\n");
+        body.push('\n');
+        let (status, json, _) = self.call(Method::POST, path, body).await;
+        (status, json)
+    }
+}
+
+fn logs_mapping() -> Value {
+    json!({
+        "mappings": { "properties": {
+            "message": { "type": "text" }, "level": { "type": "keyword" }, "service": { "type": "keyword" },
+            "status": { "type": "long" }, "latency_ms": { "type": "double" }, "ok": { "type": "boolean" },
+            "ts": { "type": "date" },
+        } },
+        "settings": { "timestamp_field": "ts" },
+    })
+}
+
+fn bulk_lines(docs: &[String]) -> Vec<String> {
+    docs.iter().flat_map(|doc| [r#"{"index":{}}"#.to_string(), doc.clone()]).collect()
+}
+
+fn error_type(body: &Value) -> &str {
+    body["error"]["type"].as_str().unwrap_or_default()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn root_and_health_look_like_elasticsearch() {
+    let api = Api::new();
+    let (status, body, headers) = api.call(Method::GET, "/", "").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["name"], "ruskdb");
+    assert!(body["version"]["number"].is_string());
+    assert!(headers.contains_key("x-request-id"));
+    let (status, body) = api.get("/_cluster/health").await;
+    assert_eq!((status, body["status"].as_str()), (StatusCode::OK, Some("green")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn request_ids_are_unique_per_request() {
+    let api = Api::new();
+    let (_, _, a) = api.call(Method::GET, "/", "").await;
+    let (_, _, b) = api.call(Method::GET, "/missing/_search", "").await;
+    assert_ne!(a["x-request-id"], b["x-request-id"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn index_lifecycle() {
+    let api = Api::new();
+    let (status, body) = api.put("/logs", logs_mapping()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!((body["acknowledged"].as_bool(), body["index"].as_str()), (Some(true), Some("logs")));
+
+    let (status, body) = api.put("/logs", logs_mapping()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error_type(&body), "resource_already_exists_exception");
+    assert_eq!(body["status"], 400);
+
+    let (status, body) = api.get("/logs").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["logs"]["mappings"]["properties"]["status"]["type"], "long");
+    assert_eq!(body["logs"]["settings"]["timestamp_field"], "ts");
+
+    let (status, body) = api.get("/_cat/indices").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body[0]["index"], "logs");
+    assert_eq!(body[0]["docs.count"], "0");
+
+    let (status, body, _) = api.call(Method::DELETE, "/logs", "").await;
+    assert_eq!((status, body["acknowledged"].as_bool()), (StatusCode::OK, Some(true)));
+    assert_eq!(api.get("/logs").await.0, StatusCode::NOT_FOUND);
+    assert_eq!(api.call(Method::DELETE, "/logs", "").await.0, StatusCode::NOT_FOUND);
+    assert_eq!(api.get("/_cat/indices").await.1, json!([]));
+    // The name is free again.
+    assert_eq!(api.put("/logs", json!({})).await.0, StatusCode::OK);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn create_index_validation() {
+    let api = Api::new();
+    for (path, body) in [
+        ("/Bad_Name", json!({})),
+        ("/logs", json!({ "mappings": { "properties": { "v": { "type": "dense_vector" } } } })),
+        ("/logs", json!({ "settings": { "timestamp_field": "missing" } })),
+        ("/logs", json!({ "settings": { "timestamp_field": 5 } })),
+        ("/logs", json!({ "mappings": { "properties": { "_id": { "type": "keyword" } } } })),
+    ] {
+        let (status, response) = api.put(path, body.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path} {body}");
+        assert_eq!(error_type(&response), "illegal_argument_exception");
+    }
+    let (status, _, _) = api.call(Method::PUT, "/logs", "{ not json").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(api.get("/_cat/indices").await.1, json!([]), "failed creates leave nothing behind");
+    // An empty body creates an index with no mapped fields.
+    let (status, _, _) = api.call(Method::PUT, "/empty", "").await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bulk_ingest_then_search() {
+    let api = Api::new();
+    api.create_logs().await;
+    let docs = LogGenerator::with_vocabulary(5, 100).docs(200);
+    let (status, body) = api.bulk("/logs/_bulk", &bulk_lines(&docs)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["errors"], false);
+    let items = body["items"].as_array().unwrap();
+    assert_eq!(items.len(), 200);
+    assert!(items.iter().all(|i| i["index"]["status"] == 201 && i["index"]["result"] == "created"));
+
+    // Acknowledged means searchable: no refresh call in between.
+    let (status, body) = api.post("/logs/_search", json!({ "size": 3, "sort": [{ "ts": "desc" }] })).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["hits"]["total"], json!({ "value": 200, "relation": "eq" }));
+    assert_eq!(body["hits"]["hits"].as_array().unwrap().len(), 3);
+    assert_eq!(body["hits"]["hits"][0]["_index"], "logs");
+    assert_eq!(body["timed_out"], false);
+    assert!(body["_ruskdb"]["storage"]["gets"].is_u64());
+
+    let (_, body) = api.get("/logs/_count").await;
+    assert_eq!(body["count"], 200);
+    let (_, body) = api.post("/logs/_count", json!({ "query": { "term": { "level": "info" } } })).await;
+    let infos = docs.iter().filter(|d| d.contains(r#""level":"info""#)).count();
+    assert_eq!(body["count"], infos);
+
+    let (_, stats) = api.get("/logs/_stats").await;
+    assert_eq!(stats["docs"]["count"], 200);
+    assert_eq!(stats["splits"]["count"], 1);
+    assert!(stats["store"]["size_in_bytes"].as_u64().unwrap() > 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bulk_reports_each_item_in_order() {
+    let api = Api::new();
+    api.create_logs().await;
+    api.put("/other", json!({ "mappings": { "properties": { "n": { "type": "long" } } } })).await;
+    let lines: Vec<String> = [
+        r#"{"index":{"_id":"a"}}"#,
+        r#"{"message":"first","status":200}"#,
+        r#"{"create":{"_index":"other","_id":7}}"#,
+        r#"{"n":1}"#,
+        r#"{"index":{"_id":"bad"}}"#,
+        r#"{"status":"not-a-number"}"#,
+        r#"{"index":{"_index":"missing"}}"#,
+        r#"{"n":2}"#,
+        "",
+        r#"{"index":{}}"#,
+        r#"{"message":"last"}"#,
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    let (status, body) = api.bulk("/logs/_bulk", &lines).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["errors"], true);
+    let items = body["items"].as_array().unwrap();
+    assert_eq!(items.len(), 5);
+    assert_eq!(
+        items[0]["index"],
+        json!({ "_index": "logs", "_id": "a", "result": "created", "status": 201 })
+    );
+    assert_eq!(items[1]["create"]["_index"], "other");
+    assert_eq!(items[1]["create"]["_id"], "7");
+    assert_eq!(items[2]["index"]["status"], 400);
+    assert_eq!(items[2]["index"]["error"]["type"], "mapper_parsing_exception");
+    assert!(items[2]["index"]["error"]["reason"].as_str().unwrap().contains("status"));
+    assert_eq!(items[3]["index"]["status"], 404);
+    assert_eq!(items[3]["index"]["error"]["type"], "index_not_found_exception");
+    assert_eq!(items[4]["index"]["status"], 201);
+    assert!(!items[4]["index"]["_id"].as_str().unwrap().is_empty());
+
+    assert_eq!(api.get("/logs/_count").await.1["count"], 2);
+    assert_eq!(api.get("/other/_count").await.1["count"], 1);
+    let (_, body) = api.post("/logs/_search", json!({ "query": { "ids": { "values": ["a"] } } })).await;
+    assert_eq!(body["hits"]["hits"][0]["_source"], json!({ "message": "first", "status": 200 }));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn malformed_bulk_bodies_are_rejected_whole() {
+    let api = Api::new();
+    api.create_logs().await;
+    for (body, needle) in [
+        ("{\"index\":{}}\n", "no document"),
+        ("not json\n{}\n", "malformed action"),
+        ("{\"delete\":{\"_id\":\"1\"}}\n{}\n", "not supported"),
+        ("{\"update\":{\"_id\":\"1\"}}\n{}\n", "not supported"),
+        ("[]\n{}\n", "malformed action"),
+        ("{\"index\":{\"_id\":{}}}\n{}\n", "invalid _id"),
+    ] {
+        let (status, response, _) = api.call(Method::POST, "/logs/_bulk", body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(response["error"]["reason"].as_str().unwrap().contains(needle), "{response}");
+    }
+    // Without an index in the path, every action must name one.
+    let (status, response, _) = api.call(Method::POST, "/_bulk", "{\"index\":{}}\n{}\n").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(response["error"]["reason"].as_str().unwrap().contains("no _index"));
+    assert_eq!(api.get("/logs/_count").await.1["count"], 0);
+
+    let (status, body, _) =
+        api.call(Method::POST, "/_bulk", "{\"index\":{\"_index\":\"logs\"}}\n{\"message\":\"hi\"}\n").await;
+    assert_eq!((status, body["errors"].as_bool()), (StatusCode::OK, Some(false)));
+    // An empty bulk is a no-op, not an error.
+    let (status, body, _) = api.call(Method::POST, "/logs/_bulk", "\n\n").await;
+    assert_eq!((status, body["items"].as_array().map(Vec::len)), (StatusCode::OK, Some(0)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn single_document_endpoints() {
+    let api = Api::new();
+    api.create_logs().await;
+    let (status, body) = api.post("/logs/_doc", json!({ "message": "auto id", "status": 1 })).await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(body["result"], "created");
+    let auto_id = body["_id"].as_str().unwrap().to_owned();
+    assert!(!auto_id.is_empty());
+
+    let (status, body) = api.put("/logs/_doc/my-id", json!({ "message": "explicit id", "status": 2 })).await;
+    assert_eq!((status, body["_id"].as_str()), (StatusCode::CREATED, Some("my-id")));
+    let (status, _) = api.post("/logs/_doc/other-id", json!({ "message": "posted", "status": 3 })).await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let (status, body) = api.post("/logs/_doc", json!({ "status": "nope" })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body["error"]["reason"].as_str().unwrap().contains("status"));
+    let (status, _, _) = api.call(Method::POST, "/logs/_doc", "{ broken").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(api.post("/missing/_doc", json!({})).await.0, StatusCode::NOT_FOUND);
+
+    let (_, body) = api
+        .post("/logs/_search", json!({ "query": { "ids": { "values": [auto_id, "my-id", "other-id"] } } }))
+        .await;
+    assert_eq!(body["hits"]["total"]["value"], 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn search_request_forms_and_errors() {
+    let api = Api::new();
+    api.create_logs().await;
+    api.bulk("/logs/_bulk", &bulk_lines(&LogGenerator::with_vocabulary(6, 50).docs(40))).await;
+
+    // GET with no body, GET with a body, POST with an empty body.
+    assert_eq!(api.get("/logs/_search").await.1["hits"]["hits"].as_array().unwrap().len(), 10);
+    let (status, body, _) = api.call(Method::GET, "/logs/_search", json!({ "size": 2 }).to_string()).await;
+    assert_eq!((status, body["hits"]["hits"].as_array().unwrap().len()), (StatusCode::OK, 2));
+    assert_eq!(api.call(Method::POST, "/logs/_search", "").await.0, StatusCode::OK);
+
+    let (_, body) = api
+        .post("/logs/_search", json!({ "size": 0, "aggs": { "levels": { "terms": { "field": "level" } } } }))
+        .await;
+    let buckets = body["aggregations"]["levels"]["buckets"].as_array().unwrap();
+    assert_eq!(buckets.iter().map(|b| b["doc_count"].as_u64().unwrap()).sum::<u64>(), 40);
+
+    for (body, needle) in [
+        (json!({ "query": { "nope": {} } }), "unsupported query type"),
+        (json!({ "query": { "term": { "missing": 1 } } }), "no mapping found"),
+        (json!({ "size": 20000 }), "from + size"),
+        (json!({ "sort": [{ "message": "asc" }] }), "cannot sort"),
+        (json!({ "suggest": {} }), "unsupported search option"),
+        (json!({ "aggs": { "a": { "terms": { "field": "level" }, "bogus": 1 } } }), "aggregations"),
+    ] {
+        let (status, response) = api.post("/logs/_search", body.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body} -> {response}");
+        assert_eq!(error_type(&response), "illegal_argument_exception");
+        assert!(response["error"]["reason"].as_str().unwrap().contains(needle), "{response}");
+        assert_eq!(response["error"]["root_cause"][0]["type"], "illegal_argument_exception");
+    }
+    let (status, _, _) = api.call(Method::POST, "/logs/_search", "{ broken").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, body) = api.get("/missing/_search").await;
+    assert_eq!((status, error_type(&body)), (StatusCode::NOT_FOUND, "index_not_found_exception"));
+    assert_eq!(api.get("/missing/_count").await.0, StatusCode::NOT_FOUND);
+    assert_eq!(api.get("/missing/_stats").await.0, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn force_merge_and_cache_controls() {
+    let api = Api::new();
+    api.create_logs().await;
+    let mut generator = LogGenerator::with_vocabulary(7, 80);
+    for _ in 0..3 {
+        api.bulk("/logs/_bulk", &bulk_lines(&generator.docs(20))).await;
+    }
+    assert_eq!(api.get("/logs/_stats").await.1["splits"]["count"], 3);
+
+    // Compaction is disabled on this node, so force-merge is a no-op...
+    let (status, body) = api.post("/logs/_forcemerge", json!({})).await;
+    assert_eq!((status, body["merges"].as_u64()), (StatusCode::OK, Some(0)));
+    assert_eq!(api.post("/missing/_forcemerge", json!({})).await.0, StatusCode::NOT_FOUND);
+
+    // ...and clearing caches makes the next search fetch from storage again.
+    api.get("/logs/_search").await;
+    let (_, warm) = api.get("/logs/_search").await;
+    assert_eq!(warm["_ruskdb"]["splits"]["splits_opened"], 0);
+    let (status, body) = api.post("/_ruskdb/cache/clear", json!({})).await;
+    assert_eq!((status, body["acknowledged"].as_bool()), (StatusCode::OK, Some(true)));
+    let (_, cold) = api.get("/logs/_search").await;
+    assert_eq!(cold["_ruskdb"]["splits"]["splits_opened"], 3);
+
+    let (status, body) = api.get("/_ruskdb/stats").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body["storage"]["puts"].as_u64().unwrap() >= 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn force_merge_compacts_when_enabled() {
+    let scratch = tempfile::tempdir().unwrap();
+    let mut config = NodeConfig::in_memory(scratch.path());
+    config.ingest.commit_interval = Duration::from_millis(20);
+    config.ingest.writer_threads = 1;
+    config.ingest.writer_memory_bytes = 32 << 20;
+    config.ingest.retired_grace = Duration::ZERO;
+    config.ingest.compaction =
+        Some(ruskdb_ingest::MergePolicy { merge_factor: 2, max_merge_factor: 8, ..Default::default() });
+    config.search.manifest_staleness = Duration::ZERO;
+    let node = Node::open(config).unwrap();
+    let api = Api { router: api::router(node.clone()), node, _scratch: scratch };
+    api.create_logs().await;
+    let mut generator = LogGenerator::with_vocabulary(8, 80);
+    for _ in 0..4 {
+        api.bulk("/logs/_bulk", &bulk_lines(&generator.docs(25))).await;
+    }
+    let (status, body) = api.post("/logs/_forcemerge", json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    // Background compaction may have merged some already; either way one split remains.
+    let mut splits = body["splits"].as_u64().unwrap();
+    for _ in 0..100 {
+        if splits == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        splits = api.post("/logs/_forcemerge", json!({})).await.1["splits"].as_u64().unwrap();
+    }
+    assert_eq!(splits, 1);
+    assert_eq!(api.get("/logs/_count").await.1["count"], 100);
+    let (_, body) =
+        api.post("/logs/_search", json!({ "size": 0, "query": { "term": { "ok": true } } })).await;
+    assert_eq!(body["_shards"]["total"], 1);
+    api.node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn data_survives_a_restart_on_local_storage() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = || {
+        let mut config = NodeConfig::new(dir.path().join("bucket").to_str().unwrap());
+        config.ingest.data_dir = dir.path().join("scratch");
+        config.ingest.commit_interval = Duration::from_millis(20);
+        config.ingest.writer_threads = 1;
+        config.ingest.writer_memory_bytes = 32 << 20;
+        config.ingest.compaction = None;
+        Node::open(config).unwrap()
+    };
+    {
+        let node = open();
+        let api = Api { router: api::router(node.clone()), node, _scratch: tempfile::tempdir().unwrap() };
+        api.create_logs().await;
+        api.bulk("/logs/_bulk", &bulk_lines(&LogGenerator::new(9).docs(60))).await;
+        api.node.shutdown().await;
+    }
+    // A brand-new process: nothing in memory, only the bucket directory.
+    let node = open();
+    let api = Api { router: api::router(node.clone()), node, _scratch: tempfile::tempdir().unwrap() };
+    assert_eq!(api.get("/logs/_count").await.1["count"], 60);
+    let (_, body) =
+        api.post("/logs/_search", json!({ "query": { "term": { "level": "info" } }, "size": 1 })).await;
+    assert!(body["hits"]["total"]["value"].as_u64().unwrap() > 0);
+    assert_eq!(api.get("/_cat/indices").await.1[0]["index"], "logs");
+}
+
+#[test]
+fn error_classification() {
+    use ruskdb_common::Error;
+    let cases = [
+        (Error::NotFound("x".into()), 404),
+        (Error::AlreadyExists("x".into()), 400),
+        (Error::InvalidRequest("x".into()), 400),
+        (Error::Conflict("x".into()), 409),
+        (Error::Storage("x".into()), 503),
+        (Error::Index("x".into()), 500),
+        (Error::Internal("x".into()), 500),
+    ];
+    for (error, status) in cases {
+        assert_eq!(api::classify(&error).0.as_u16(), status, "{error:?}");
+    }
+}

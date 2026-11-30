@@ -1,0 +1,181 @@
+//! The on-bucket layout of a split.
+//!
+//! ```text
+//! [ index files, concatenated ]
+//! [ hotcache: byte ranges tantivy reads while opening the index ]   <- footer_offset
+//! [ footer: JSON file table and hotcache table ]
+//! [ footer length: u32 LE ][ magic "RSK1" ]
+//! ```
+//!
+//! `footer_offset` is recorded in the manifest, so a searcher fetches
+//! everything from there to the end in one request and can open the index
+//! without touching the bucket again.
+
+use std::collections::BTreeMap;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+
+use bytes::Bytes;
+use ruskdb_common::{Error, Result};
+use serde::{Deserialize, Serialize};
+use tantivy::directory::MmapDirectory;
+use tantivy::{Index, ReloadPolicy};
+
+use crate::directory::RecordingDirectory;
+use crate::index_err;
+
+pub(crate) const MAGIC: &[u8; 4] = b"RSK1";
+const FORMAT_VERSION: u32 = 1;
+/// Open-time reads larger than this are left out of the hotcache and fetched
+/// on demand, so one oversized read cannot bloat every split open.
+const MAX_HOT_RANGE: usize = 4 << 20;
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct FileEntry {
+    pub name: String,
+    pub start: u64,
+    pub end: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct HotEntry {
+    /// Index into `Footer::files`.
+    pub file: u32,
+    /// Range within that file.
+    pub start: u64,
+    pub end: u64,
+    /// Where the bytes sit, relative to `footer_offset`.
+    pub offset: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct Footer {
+    pub version: u32,
+    pub files: Vec<FileEntry>,
+    pub hot: Vec<HotEntry>,
+}
+
+impl Footer {
+    /// Parses the tail of a split: everything from `footer_offset` to the end.
+    /// Returns the footer and the length of the hotcache region before it.
+    pub(crate) fn parse(tail: &[u8]) -> Result<(Footer, usize)> {
+        let corrupt = |why: &str| Error::Index(format!("corrupt split footer: {why}"));
+        if tail.len() < 8 || &tail[tail.len() - 4..] != MAGIC {
+            return Err(corrupt("bad magic"));
+        }
+        let len_at = tail.len() - 8;
+        let footer_len = u32::from_le_bytes(tail[len_at..len_at + 4].try_into().unwrap()) as usize;
+        let json_start = len_at.checked_sub(footer_len).ok_or_else(|| corrupt("bad length"))?;
+        let footer: Footer =
+            serde_json::from_slice(&tail[json_start..len_at]).map_err(|e| corrupt(&e.to_string()))?;
+        if footer.version != FORMAT_VERSION {
+            return Err(corrupt(&format!("unsupported version {}", footer.version)));
+        }
+        Ok((footer, json_start))
+    }
+}
+
+pub struct BuiltSplit {
+    pub data: Bytes,
+    pub footer_offset: u64,
+    pub num_docs: u64,
+}
+
+/// Packs the committed tantivy index in `dir` into a split.
+pub fn build_split(dir: &Path) -> Result<BuiltSplit> {
+    let recorder = RecordingDirectory::new(MmapDirectory::open(dir).map_err(index_err)?);
+    let index = Index::open(recorder.clone()).map_err(index_err)?;
+
+    // Only files the committed segments reference; leftovers from in-flight
+    // merges or uncollected garbage stay out.
+    let mut names: Vec<PathBuf> = vec![PathBuf::from("meta.json")];
+    let mut num_docs = 0u64;
+    let metas = index.load_metas().map_err(index_err)?;
+    for segment in &metas.segments {
+        num_docs += u64::from(segment.num_docs());
+    }
+    names.extend(metas.list_segment_files());
+    names.retain(|name| dir.join(name).is_file());
+    names.sort();
+
+    // Replay what a searcher does on open, recording every byte range read.
+    let reader = index.reader_builder().reload_policy(ReloadPolicy::Manual).try_into().map_err(index_err)?;
+    let searcher: tantivy::Searcher = reader.searcher();
+    for segment in searcher.segment_readers() {
+        for (field, entry) in index.schema().fields() {
+            if entry.is_indexed() {
+                segment.inverted_index(field).map_err(index_err)?;
+            }
+        }
+        segment.get_store_reader(1).map_err(index_err)?;
+    }
+    let recorded = recorder.take();
+
+    let mut data = Vec::new();
+    let mut files = Vec::with_capacity(names.len());
+    let mut contents: Vec<Range<usize>> = Vec::with_capacity(names.len());
+    for name in &names {
+        let start = data.len();
+        let bytes = std::fs::read(dir.join(name)).map_err(index_err)?;
+        data.extend_from_slice(&bytes);
+        contents.push(start..data.len());
+        files.push(FileEntry {
+            name: name.to_string_lossy().into_owned(),
+            start: start as u64,
+            end: data.len() as u64,
+        });
+    }
+    let footer_offset = data.len() as u64;
+
+    // Coalesce recorded ranges per file, then copy them after the files.
+    let mut by_file: BTreeMap<usize, Vec<Range<usize>>> = BTreeMap::new();
+    for (path, range) in recorded {
+        if let Some(i) = names.iter().position(|n| n == &path)
+            && range.len() <= MAX_HOT_RANGE
+            && !range.is_empty()
+        {
+            by_file.entry(i).or_default().push(range);
+        }
+    }
+    let mut hot = Vec::new();
+    for (i, mut ranges) in by_file {
+        ranges.sort_by_key(|r| r.start);
+        let mut merged: Vec<Range<usize>> = Vec::new();
+        for r in ranges {
+            match merged.last_mut() {
+                Some(last) if r.start <= last.end => last.end = last.end.max(r.end),
+                _ => merged.push(r),
+            }
+        }
+        for r in merged {
+            let offset = data.len() as u64 - footer_offset;
+            let base = contents[i].start;
+            data.extend_from_within(base + r.start..base + r.end);
+            hot.push(HotEntry { file: i as u32, start: r.start as u64, end: r.end as u64, offset });
+        }
+    }
+
+    let footer =
+        serde_json::to_vec(&Footer { version: FORMAT_VERSION, files, hot }).map_err(Error::internal)?;
+    data.extend_from_slice(&footer);
+    data.extend_from_slice(&(footer.len() as u32).to_le_bytes());
+    data.extend_from_slice(MAGIC);
+
+    Ok(BuiltSplit { data: Bytes::from(data), footer_offset, num_docs })
+}
+
+/// Writes a split's index files into `dir`, except `meta.json`, which is
+/// returned so the caller can combine several splits into one index.
+pub fn unpack_split(data: &[u8], footer_offset: u64, dir: &Path) -> Result<Vec<u8>> {
+    let (footer, _) = Footer::parse(&data[footer_offset as usize..])?;
+    let mut meta = None;
+    for file in &footer.files {
+        let bytes = &data[file.start as usize..file.end as usize];
+        if file.name == "meta.json" {
+            meta = Some(bytes.to_vec());
+        } else {
+            std::fs::write(dir.join(&file.name), bytes).map_err(index_err)?;
+        }
+    }
+    meta.ok_or_else(|| Error::Index("split has no meta.json".into()))
+}

@@ -17,21 +17,40 @@ ruskdb-ingest = { path = "crates/ruskdb-ingest" }
 ruskdb-search = { path = "crates/ruskdb-search" }
 ruskdb-analysis = { path = "crates/ruskdb-analysis" }
 ruskdb-vector = { path = "crates/ruskdb-vector" }
+ruskdb-testkit = { path = "crates/ruskdb-testkit" }
+ruskdb-server = { path = "crates/ruskdb-server" }
 
 anyhow = "1"
 axum = "0.8"
 clap = { version = "4", features = ["derive", "env"] }
-moka = { version = "0.12", features = ["future"] }
+moka = { version = "0.12", features = ["sync", "future"] }
 object_store = { version = "0.14", features = ["aws"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-tantivy = "0.27"
+serde_json = { version = "1", features = ["raw_value"] }
+tantivy = { version = "0.27", features = ["quickwit"] }
+bytes = "1"
+futures = "0.3"
+ulid = "1"
+time = { version = "0.3", features = ["parsing", "formatting"] }
+stable_deref_trait = "1"
+tempfile = "3"
+parking_lot = "0.12"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
-tracing-subscriber = "0.3"
+tracing-subscriber = { version = "0.3", features = ["json", "env-filter"] }
 
 [profile.release]
 lto = "thin"
 codegen-units = 1
 debug = "line-tables-only"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+todo = "warn"
+unwrap_used = "allow"

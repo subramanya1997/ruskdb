@@ -8,3 +8,19 @@ license.workspace = true
 [dependencies]
 ruskdb-common.workspace = true
 ruskdb-storage.workspace = true
+tantivy.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+bytes.workspace = true
+stable_deref_trait.workspace = true
+tokio.workspace = true
+time.workspace = true
+parking_lot.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+ruskdb-testkit.workspace = true
+tokio = { workspace = true }
+
+[lints]
+workspace = true

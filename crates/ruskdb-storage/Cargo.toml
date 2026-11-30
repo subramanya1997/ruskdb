@@ -7,3 +7,17 @@ license.workspace = true
 
 [dependencies]
 ruskdb-common.workspace = true
+object_store.workspace = true
+bytes.workspace = true
+futures.workspace = true
+moka.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+serde = { workspace = true, features = ["derive"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

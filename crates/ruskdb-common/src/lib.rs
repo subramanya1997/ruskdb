@@ -1,3 +1,211 @@
-//! Shared types: errors, configuration, index mappings and documents.
+//! Shared types: errors, index configuration and mappings.
 //!
 //! Everything other crates need to agree on lives here, and nothing else.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("{0} not found")]
+    NotFound(String),
+    #[error("{0} already exists")]
+    AlreadyExists(String),
+    #[error("{0}")]
+    InvalidRequest(String),
+    /// A concurrent writer kept winning the manifest commit race.
+    #[error("commit conflict: {0}")]
+    Conflict(String),
+    #[error("storage: {0}")]
+    Storage(String),
+    #[error("index: {0}")]
+    Index(String),
+    #[error("internal: {0}")]
+    Internal(String),
+}
+
+impl Error {
+    pub fn invalid(msg: impl Into<String>) -> Self {
+        Error::InvalidRequest(msg.into())
+    }
+    pub fn internal(msg: impl std::fmt::Display) -> Self {
+        Error::Internal(msg.to_string())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FieldType {
+    /// Tokenized, scored full text.
+    Text,
+    /// Exact-match string, usable for sorting and aggregations.
+    Keyword,
+    #[serde(alias = "integer", alias = "short", alias = "byte")]
+    Long,
+    #[serde(alias = "float")]
+    Double,
+    Boolean,
+    /// RFC 3339 string or epoch milliseconds.
+    Date,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FieldMapping {
+    #[serde(rename = "type")]
+    pub field_type: FieldType,
+}
+
+/// Field name to type, in Elasticsearch's `{"properties": {...}}` shape.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Mapping {
+    #[serde(default)]
+    pub properties: BTreeMap<String, FieldMapping>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IndexConfig {
+    pub name: String,
+    pub mapping: Mapping,
+    /// Date field used to prune splits by time range. Optional.
+    #[serde(default)]
+    pub timestamp_field: Option<String>,
+}
+
+impl IndexConfig {
+    pub fn validate(&self) -> Result<()> {
+        validate_index_name(&self.name)?;
+        for name in self.mapping.properties.keys() {
+            if name.is_empty() || name.starts_with('_') {
+                return Err(Error::invalid(format!(
+                    "invalid field name [{name}]: must be non-empty and not start with '_'"
+                )));
+            }
+        }
+        if let Some(ts) = &self.timestamp_field {
+            match self.mapping.properties.get(ts) {
+                Some(f) if f.field_type == FieldType::Date => {}
+                _ => {
+                    return Err(Error::invalid(format!(
+                        "timestamp_field [{ts}] must be a mapped date field"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn validate_index_name(name: &str) -> Result<()> {
+    let ok = !name.is_empty()
+        && name.len() <= 255
+        && !name.starts_with(['_', '-', '.'])
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.'));
+    if ok {
+        Ok(())
+    } else {
+        Err(Error::invalid(format!(
+            "invalid index name [{name}]: use lowercase letters, digits, '-', '_', '.'"
+        )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(json: serde_json::Value) -> IndexConfig {
+        serde_json::from_value(json).unwrap()
+    }
+
+    #[test]
+    fn index_names() {
+        for good in ["logs", "logs-2026.11.30", "a", "my_index1"] {
+            assert!(validate_index_name(good).is_ok(), "{good}");
+        }
+        let too_long = "a".repeat(256);
+        for bad in ["", "Logs", "_logs", "-logs", ".logs", "lo gs", "logs/x", "logs*", too_long.as_str()] {
+            assert!(matches!(validate_index_name(bad), Err(Error::InvalidRequest(_))), "{bad}");
+        }
+    }
+
+    #[test]
+    fn mapping_uses_elasticsearch_shape_and_aliases() {
+        let mapping: Mapping = serde_json::from_value(serde_json::json!({
+            "properties": {
+                "title": { "type": "text" },
+                "tag": { "type": "keyword" },
+                "n": { "type": "integer" },
+                "score": { "type": "float" },
+                "ok": { "type": "boolean" },
+                "at": { "type": "date" },
+            }
+        }))
+        .unwrap();
+        let ty = |name: &str| mapping.properties[name].field_type;
+        assert_eq!(ty("title"), FieldType::Text);
+        assert_eq!(ty("tag"), FieldType::Keyword);
+        assert_eq!(ty("n"), FieldType::Long);
+        assert_eq!(ty("score"), FieldType::Double);
+        assert_eq!(ty("ok"), FieldType::Boolean);
+        assert_eq!(ty("at"), FieldType::Date);
+
+        // Aliases normalise on the way out.
+        let out = serde_json::to_value(&mapping).unwrap();
+        assert_eq!(out["properties"]["n"]["type"], "long");
+        assert_eq!(serde_json::from_value::<Mapping>(out).unwrap(), mapping);
+    }
+
+    #[test]
+    fn unknown_field_type_is_rejected() {
+        let result: Result<Mapping, _> =
+            serde_json::from_value(serde_json::json!({ "properties": { "v": { "type": "dense_vector" } } }));
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn empty_mapping_defaults() {
+        assert!(serde_json::from_str::<Mapping>("{}").unwrap().properties.is_empty());
+    }
+
+    #[test]
+    fn config_validation() {
+        let ok = config(serde_json::json!({
+            "name": "logs",
+            "mapping": { "properties": { "ts": { "type": "date" } } },
+            "timestamp_field": "ts",
+        }));
+        assert!(ok.validate().is_ok());
+
+        let mut unmapped = ok.clone();
+        unmapped.timestamp_field = Some("missing".into());
+        assert!(unmapped.validate().is_err());
+
+        let wrong_type = config(serde_json::json!({
+            "name": "logs",
+            "mapping": { "properties": { "ts": { "type": "long" } } },
+            "timestamp_field": "ts",
+        }));
+        assert!(wrong_type.validate().is_err());
+
+        let reserved = config(serde_json::json!({
+            "name": "logs",
+            "mapping": { "properties": { "_id": { "type": "keyword" } } },
+        }));
+        assert!(reserved.validate().is_err());
+
+        let bad_name = config(serde_json::json!({ "name": "LOGS", "mapping": {} }));
+        assert!(bad_name.validate().is_err());
+    }
+
+    #[test]
+    fn error_messages_name_the_subject() {
+        assert_eq!(Error::NotFound("index [x]".into()).to_string(), "index [x] not found");
+        assert_eq!(Error::AlreadyExists("index [x]".into()).to_string(), "index [x] already exists");
+        assert_eq!(Error::invalid("bad").to_string(), "bad");
+    }
+}

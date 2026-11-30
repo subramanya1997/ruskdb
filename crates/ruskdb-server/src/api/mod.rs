@@ -1,0 +1,77 @@
+//! The REST API: an Elasticsearch-compatible subset plus a few `/_ruskdb`
+//! endpoints for operations and benchmarking.
+
+mod bulk;
+mod error;
+mod index;
+mod search;
+
+use axum::extract::DefaultBodyLimit;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use ruskdb_common::{Error, Result};
+use serde_json::{Value, json};
+
+pub use error::{ApiError, classify};
+
+use crate::Node;
+
+pub(crate) type ApiResult<T = Json<Value>> = std::result::Result<T, ApiError>;
+
+/// Largest request body accepted, sized for bulk ingest.
+const MAX_BODY_BYTES: usize = 512 << 20;
+
+pub fn router(node: Node) -> Router {
+    Router::new()
+        .route("/", get(info))
+        .route("/_cluster/health", get(health))
+        .route("/_cat/indices", get(index::cat_indices))
+        .route("/_bulk", post(bulk::bulk).put(bulk::bulk))
+        .route("/_ruskdb/stats", get(storage_stats))
+        .route("/_ruskdb/cache/clear", post(clear_caches))
+        .route("/{index}", get(index::get_index).put(index::create_index).delete(index::delete_index))
+        .route("/{index}/_bulk", post(bulk::bulk_into).put(bulk::bulk_into))
+        .route("/{index}/_doc", post(bulk::index_doc))
+        .route("/{index}/_doc/{id}", post(bulk::index_doc_with_id).put(bulk::index_doc_with_id))
+        .route("/{index}/_search", get(search::search).post(search::search))
+        .route("/{index}/_count", get(search::count).post(search::count))
+        .route("/{index}/_stats", get(index::index_stats))
+        .route("/{index}/_forcemerge", post(index::force_merge))
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .layer(axum::middleware::from_fn(crate::logging::access_log))
+        .with_state(node)
+}
+
+/// Parses a request body that may legitimately be empty.
+pub(crate) fn json_body(body: &[u8]) -> Result<Value> {
+    if body.iter().all(u8::is_ascii_whitespace) {
+        return Ok(Value::Null);
+    }
+    serde_json::from_slice(body).map_err(|e| Error::invalid(format!("malformed JSON body: {e}")))
+}
+
+/// Mirrors the shape of Elasticsearch's root endpoint so clients can probe it.
+async fn info() -> Json<Value> {
+    Json(json!({
+        "name": "ruskdb",
+        "cluster_name": "ruskdb",
+        "version": { "number": env!("CARGO_PKG_VERSION"), "build_flavor": "ruskdb" },
+        "tagline": "Search on object storage",
+    }))
+}
+
+async fn health() -> Json<Value> {
+    Json(json!({ "cluster_name": "ruskdb", "status": "green", "number_of_nodes": 1 }))
+}
+
+/// Object-store request counters since the node started.
+async fn storage_stats(axum::extract::State(node): axum::extract::State<Node>) -> Json<Value> {
+    Json(json!({ "storage": node.storage.stats() }))
+}
+
+/// Drops cached blocks and open split readers, so the next query is cold.
+async fn clear_caches(axum::extract::State(node): axum::extract::State<Node>) -> Json<Value> {
+    node.storage.clear_cache();
+    node.search.clear_readers().await;
+    Json(json!({ "acknowledged": true }))
+}

@@ -1,0 +1,85 @@
+//! One process-worth of RuskDB: storage, manifest, ingest and search.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use ruskdb_common::{IndexConfig, Result};
+use ruskdb_ingest::{IngestConfig, IngestService};
+use ruskdb_metastore::{Manifest, Metastore};
+use ruskdb_search::{SearchConfig, SearchService};
+use ruskdb_storage::{Storage, StorageOptions};
+
+#[derive(Debug, Clone)]
+pub struct NodeConfig {
+    /// Where the data lives: `s3://`, `r2://`, `file://`, a path, or `memory://`.
+    pub storage_uri: String,
+    pub storage: StorageOptions,
+    pub ingest: IngestConfig,
+    pub search: SearchConfig,
+    /// Searches slower than this are logged at warn level.
+    pub slow_query: Duration,
+}
+
+impl NodeConfig {
+    pub fn new(storage_uri: impl Into<String>) -> Self {
+        Self {
+            storage_uri: storage_uri.into(),
+            storage: StorageOptions::default(),
+            ingest: IngestConfig::default(),
+            search: SearchConfig::default(),
+            slow_query: Duration::from_secs(1),
+        }
+    }
+
+    /// Everything in memory, scratch files in a fresh temp directory.
+    pub fn in_memory(scratch: impl Into<PathBuf>) -> Self {
+        let mut config = Self::new("memory://");
+        config.ingest.data_dir = scratch.into();
+        config
+    }
+}
+
+#[derive(Clone)]
+pub struct Node {
+    pub storage: Storage,
+    pub metastore: Metastore,
+    pub ingest: IngestService,
+    pub search: SearchService,
+    pub config: Arc<NodeConfig>,
+}
+
+impl Node {
+    pub fn open(config: NodeConfig) -> Result<Self> {
+        let storage = Storage::from_uri(&config.storage_uri, config.storage.clone())?;
+        let metastore = Metastore::new(storage.clone());
+        let ingest = IngestService::new(storage.clone(), metastore.clone(), config.ingest.clone());
+        let search = SearchService::new(storage.clone(), metastore.clone(), config.search.clone());
+        Ok(Self { storage, metastore, ingest, search, config: Arc::new(config) })
+    }
+
+    pub async fn create_index(&self, config: IndexConfig) -> Result<Arc<Manifest>> {
+        let manifest = self.metastore.create_index(config).await?;
+        tracing::info!(index = %manifest.config.name, "index created");
+        Ok(manifest)
+    }
+
+    pub async fn delete_index(&self, index: &str) -> Result<()> {
+        // Stop writers first so nothing publishes into a deleted index.
+        self.ingest.close_index(index).await;
+        self.metastore.delete_index(index).await?;
+        self.search.forget_index(index);
+        tracing::info!(index, "index deleted");
+        Ok(())
+    }
+
+    /// The current manifest, read fresh from the bucket.
+    pub async fn manifest(&self, index: &str) -> Result<Arc<Manifest>> {
+        self.metastore.manifest(index, self.config.search.manifest_staleness).await
+    }
+
+    /// Flushes pending writes. Call before the process exits.
+    pub async fn shutdown(&self) {
+        self.ingest.shutdown().await;
+    }
+}

@@ -1,0 +1,276 @@
+//! Tantivy directories: one that reads a split from object storage, and one
+//! that records reads so the hotcache can be built.
+
+use std::collections::HashMap;
+use std::io;
+use std::ops::{Deref, Range};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use bytes::Bytes;
+use parking_lot::Mutex;
+use ruskdb_common::Result;
+use ruskdb_storage::Storage;
+use stable_deref_trait::StableDeref;
+use tantivy::Directory;
+use tantivy::HasLen;
+use tantivy::directory::error::{DeleteError, LockError, OpenReadError, OpenWriteError};
+use tantivy::directory::{DirectoryLock, FileHandle, Lock, OwnedBytes, WatchCallback, WatchHandle, WritePtr};
+
+use crate::bundle::Footer;
+
+/// `Bytes` as a tantivy `OwnedBytes` backing store, without copying.
+struct StableBytes(Bytes);
+
+impl Deref for StableBytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+// SAFETY: `Bytes` points at heap or static memory that does not move when the
+// handle is moved, which is all `StableDeref` requires.
+#[allow(unsafe_code)]
+unsafe impl StableDeref for StableBytes {}
+
+fn owned(bytes: Bytes) -> OwnedBytes {
+    OwnedBytes::new(StableBytes(bytes))
+}
+
+fn read_only(path: &Path) -> io::Error {
+    io::Error::new(io::ErrorKind::Unsupported, format!("split is read-only: {path:?}"))
+}
+
+struct SplitFile {
+    /// Position of the file within the split object.
+    range: Range<u64>,
+    /// Preloaded pieces of the file, sorted by start, non-overlapping.
+    hot: Vec<(Range<u64>, Bytes)>,
+}
+
+struct Inner {
+    storage: Storage,
+    key: Arc<str>,
+    size: u64,
+    files: HashMap<PathBuf, Arc<SplitFile>>,
+    runtime: tokio::runtime::Handle,
+}
+
+/// A read-only tantivy directory over one split object.
+///
+/// Reads are synchronous because tantivy's are: call into tantivy only from
+/// blocking threads (`spawn_blocking`), never from an async task.
+#[derive(Clone)]
+pub struct SplitDirectory {
+    inner: Arc<Inner>,
+}
+
+impl std::fmt::Debug for SplitDirectory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SplitDirectory({})", self.inner.key)
+    }
+}
+
+impl SplitDirectory {
+    /// Fetches the footer and hotcache in one request.
+    pub async fn open(storage: Storage, key: &str, size: u64, footer_offset: u64) -> Result<Self> {
+        let tail = storage.get_range(key, footer_offset..size).await?;
+        let (footer, _hot_len) = Footer::parse(&tail)?;
+        let mut hot: Vec<Vec<(Range<u64>, Bytes)>> = vec![Vec::new(); footer.files.len()];
+        for entry in &footer.hot {
+            let len = (entry.end - entry.start) as usize;
+            let offset = entry.offset as usize;
+            hot[entry.file as usize].push((entry.start..entry.end, tail.slice(offset..offset + len)));
+        }
+        let files = footer
+            .files
+            .into_iter()
+            .zip(hot)
+            .map(|(file, mut hot)| {
+                hot.sort_by_key(|(r, _)| r.start);
+                (PathBuf::from(file.name), Arc::new(SplitFile { range: file.start..file.end, hot }))
+            })
+            .collect();
+        Ok(Self {
+            inner: Arc::new(Inner {
+                storage,
+                key: key.into(),
+                size,
+                files,
+                runtime: tokio::runtime::Handle::current(),
+            }),
+        })
+    }
+
+    fn file(&self, path: &Path) -> Result<&Arc<SplitFile>, OpenReadError> {
+        self.inner.files.get(path).ok_or_else(|| OpenReadError::FileDoesNotExist(path.to_path_buf()))
+    }
+}
+
+#[derive(Debug)]
+struct SplitFileHandle {
+    dir: SplitDirectory,
+    file: Arc<SplitFile>,
+}
+
+impl std::fmt::Debug for SplitFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SplitFile({:?})", self.range)
+    }
+}
+
+impl HasLen for SplitFileHandle {
+    fn len(&self) -> usize {
+        (self.file.range.end - self.file.range.start) as usize
+    }
+}
+
+impl FileHandle for SplitFileHandle {
+    fn read_bytes(&self, range: Range<usize>) -> io::Result<OwnedBytes> {
+        if range.is_empty() {
+            return Ok(OwnedBytes::empty());
+        }
+        let (start, end) = (range.start as u64, range.end as u64);
+        // Last hot piece starting at or before `start`.
+        let idx = self.file.hot.partition_point(|(r, _)| r.start <= start);
+        if idx > 0 {
+            let (hot_range, bytes) = &self.file.hot[idx - 1];
+            if end <= hot_range.end {
+                let lo = (start - hot_range.start) as usize;
+                return Ok(owned(bytes.slice(lo..lo + range.len())));
+            }
+        }
+        let inner = &self.dir.inner;
+        let absolute = self.file.range.start + start..self.file.range.start + end;
+        let bytes = inner
+            .runtime
+            .block_on(inner.storage.read_cached(&inner.key, inner.size, absolute))
+            .map_err(io::Error::other)?;
+        Ok(owned(bytes))
+    }
+}
+
+impl Directory for SplitDirectory {
+    fn get_file_handle(&self, path: &Path) -> Result<Arc<dyn FileHandle>, OpenReadError> {
+        let file = self.file(path)?.clone();
+        Ok(Arc::new(SplitFileHandle { dir: self.clone(), file }))
+    }
+
+    fn exists(&self, path: &Path) -> Result<bool, OpenReadError> {
+        Ok(self.inner.files.contains_key(path))
+    }
+
+    fn atomic_read(&self, path: &Path) -> Result<Vec<u8>, OpenReadError> {
+        let handle = self.get_file_handle(path)?;
+        let bytes = handle
+            .read_bytes(0..handle.len())
+            .map_err(|e| OpenReadError::wrap_io_error(e, path.to_path_buf()))?;
+        Ok(bytes.as_slice().to_vec())
+    }
+
+    fn delete(&self, path: &Path) -> Result<(), DeleteError> {
+        Err(DeleteError::IoError { io_error: Arc::new(read_only(path)), filepath: path.to_path_buf() })
+    }
+
+    fn open_write(&self, path: &Path) -> Result<WritePtr, OpenWriteError> {
+        Err(OpenWriteError::wrap_io_error(read_only(path), path.to_path_buf()))
+    }
+
+    fn atomic_write(&self, path: &Path, _data: &[u8]) -> io::Result<()> {
+        Err(read_only(path))
+    }
+
+    fn sync_directory(&self) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn acquire_lock(&self, _lock: &Lock) -> Result<DirectoryLock, LockError> {
+        // Nothing can write to a split, so there is nothing to lock against.
+        Ok(DirectoryLock::from(Box::new(())))
+    }
+
+    fn watch(&self, _callback: WatchCallback) -> tantivy::Result<WatchHandle> {
+        Ok(WatchHandle::empty())
+    }
+}
+
+type ReadLog = Arc<Mutex<Vec<(PathBuf, Range<usize>)>>>;
+
+/// Wraps a directory and logs every byte range read through it.
+#[derive(Clone, Debug)]
+pub(crate) struct RecordingDirectory {
+    inner: Box<dyn Directory>,
+    log: ReadLog,
+}
+
+impl RecordingDirectory {
+    pub(crate) fn new(inner: impl Directory) -> Self {
+        Self { inner: Box::new(inner), log: Arc::default() }
+    }
+
+    pub(crate) fn take(&self) -> Vec<(PathBuf, Range<usize>)> {
+        std::mem::take(&mut self.log.lock())
+    }
+}
+
+#[derive(Debug)]
+struct RecordingHandle {
+    inner: Arc<dyn FileHandle>,
+    path: PathBuf,
+    log: ReadLog,
+}
+
+impl HasLen for RecordingHandle {
+    fn len(&self) -> usize {
+        self.inner.len()
+    }
+}
+
+impl FileHandle for RecordingHandle {
+    fn read_bytes(&self, range: Range<usize>) -> io::Result<OwnedBytes> {
+        self.log.lock().push((self.path.clone(), range.clone()));
+        self.inner.read_bytes(range)
+    }
+}
+
+impl Directory for RecordingDirectory {
+    fn get_file_handle(&self, path: &Path) -> Result<Arc<dyn FileHandle>, OpenReadError> {
+        let inner = self.inner.get_file_handle(path)?;
+        Ok(Arc::new(RecordingHandle { inner, path: path.to_path_buf(), log: self.log.clone() }))
+    }
+
+    fn exists(&self, path: &Path) -> Result<bool, OpenReadError> {
+        self.inner.exists(path)
+    }
+
+    fn atomic_read(&self, path: &Path) -> Result<Vec<u8>, OpenReadError> {
+        let data = self.inner.atomic_read(path)?;
+        self.log.lock().push((path.to_path_buf(), 0..data.len()));
+        Ok(data)
+    }
+
+    fn delete(&self, path: &Path) -> Result<(), DeleteError> {
+        self.inner.delete(path)
+    }
+
+    fn open_write(&self, path: &Path) -> Result<WritePtr, OpenWriteError> {
+        self.inner.open_write(path)
+    }
+
+    fn atomic_write(&self, path: &Path, data: &[u8]) -> io::Result<()> {
+        self.inner.atomic_write(path, data)
+    }
+
+    fn sync_directory(&self) -> io::Result<()> {
+        self.inner.sync_directory()
+    }
+
+    fn acquire_lock(&self, lock: &Lock) -> Result<DirectoryLock, LockError> {
+        self.inner.acquire_lock(lock)
+    }
+
+    fn watch(&self, callback: WatchCallback) -> tantivy::Result<WatchHandle> {
+        self.inner.watch(callback)
+    }
+}
