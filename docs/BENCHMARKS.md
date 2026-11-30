@@ -1,241 +1,195 @@
 # Benchmarks
 
-First measurements of the single-node engine, taken 2026-11-30. Full reports
+Measurements of the single-node engine, taken 2026-11-30. Full reports
 (Markdown and JSON, every query, every percentile) are in
 [`bench/reports/`](../bench/reports).
 
 ## Read this first
 
 - **One laptop.** 12 cores, 24 GB of memory, macOS. The load generator and
-  the server run in the same process and share the cores.
+  the server share the cores.
 - **No real bucket.** Data is on local disk. The "S3-like" runs add a
   simulated delay to every object-store request: median about 65 ms, 99th
   percentile about 150 ms, in line with published S3 figures. The simulation
   models round trips, not bandwidth. Nothing here has run against R2 or S3.
-- **The Elasticsearch comparison is on Elasticsearch's home ground**: one
-  node, local disk, everything warm. See the next section. The other
-  sections were measured natively on macOS and are not comparable with it.
-- **Synthetic data.** Log-like documents of about 160 bytes with Zipf-distributed
-  pseudo-words. Random words compress worse than real text, which inflates
-  index size.
+- **Synthetic data.** Log-like documents of about 160 bytes with
+  Zipf-distributed pseudo-words. Random words compress worse than real text.
 - **Closed-loop load.** Clients send the next request when the previous one
   returns, so tail latencies under overload are understated.
+- **Single runs.** Each configuration ran once. Differences of 10-20% are
+  within what a rerun can change, especially where compaction timing differs.
 
 ## RuskDB and Elasticsearch side by side
 
-**Summary: Elasticsearch is faster today on most queries once the data is
-past a few million documents. RuskDB is faster on selective queries at small
-scale and about level on ingest.**
+**Summary: on warm queries the two are now close. At 20M documents RuskDB is
+faster on 8 of 13 queries, level on 1, and slower on 4 (by 1.2 to 2.3
+times). Elasticsearch ingests 15-20% faster. Before the work described
+below, Elasticsearch was 4 to 20 times faster on broad queries.**
 
 Setup, identical for both: the same Docker Linux VM (12 CPUs, 8 GB), one at
-a time with the other stopped, data on a Docker volume, the same load
-generator in a container beside it, the same documents and queries, exact
-hit counts requested. Elasticsearch 9.2.1, 4 GB heap, one shard, no
-replicas, request cache off. RuskDB with default settings and a 2 GB block
-cache. RuskDB's block cache was warm, so the bucket design is not what is
-being tested here.
+a time, data on a Docker volume, the same load generator in a container, the
+same documents and queries, exact hit counts requested. Elasticsearch 9.2.1,
+4 GB heap, one shard, no replicas, request cache off. RuskDB with default
+settings and a 2 GB block cache, warm. The Elasticsearch numbers are from one
+run earlier the same day; the RuskDB run was repeated after the engine work.
+
+This is Elasticsearch's home ground: one node, local disk, everything warm.
+It does not test what RuskDB is designed for (data in a bucket, no replicas,
+stateless search nodes), nor Elasticsearch on object storage.
+
+### Warm query latency at 20M documents (p50, ms)
+
+| Query | RuskDB before | RuskDB now | Elasticsearch | Now vs Elasticsearch |
+|---|---:|---:|---:|---|
+| Ten newest documents | 64 | **1.3** | 9.5 | 7.1x faster |
+| Per-service counts, newest 2% of time | 6.4 | **0.66** | 1.6 | 2.4x faster |
+| Word search in the newest 2% of time | 6.6 | **0.52** | 0.94 | 1.8x faster |
+| Count where status is 500 or 503 | 13 | **0.76** | 1.3 | 1.7x faster |
+| Per-service counts over everything | 14 | **1.3** | 1.9 | 1.5x faster |
+| Latency stats for one service | 36 | **3.8** | 5.5 | 1.4x faster |
+| Errors in the newest 2% of time | 7.0 | **0.71** | 1.0 | 1.4x faster |
+| Three words, any | 7.3 | **3.3** | 4.2 | 1.3x faster |
+| Phrase of the two commonest words | 300 | 66 | 66 | level |
+| Two words, both required | 5.5 | 2.9 | **2.4** | 1.2x slower |
+| One rare word, top 10 | 1.0 | 2.1 | **1.2** | 1.8x slower |
+| One very common word, top 10 | 27 | 2.5 | **1.2** | 2.2x slower |
+| One mid-frequency word, top 10 | 1.4 | 2.0 | **0.87** | 2.3x slower |
+
+The three time-window rows are indicative only: the runs ended with
+different time spans, so their windows held different numbers of documents.
+
+At 1M documents RuskDB is faster on 12 of 13 queries (1.6 to 5 times). At 5M
+it is faster on 7 and level on 5. The phrase query is the exception at both
+sizes (1.5 and 2 times slower).
+
+### Mixed-load throughput (12 clients, queries per second)
+
+| Documents | RuskDB before | RuskDB now | Elasticsearch |
+|---:|---:|---:|---:|
+| 1M | 2,498 | 2,621 | 2,616 |
+| 5M | 554 | 670 | 784 |
+| 20M | 127 | 194 | 180 |
 
 ### Ingest
 
 | Documents | RuskDB docs/s | Elasticsearch docs/s | RuskDB index MiB | Elasticsearch index MiB |
 |---:|---:|---:|---:|---:|
-| 1M | 197,458 | 161,033 | 147 | 159 |
-| 5M | 230,929 | 262,733 | 724 | 576 |
-| 20M | 237,248 | 204,844 | 2,856 | 3,515 |
+| 1M | 143,558 | 161,033 | 148 | 159 |
+| 5M | 206,305 | 262,733 | 730 | 576 |
+| 20M | 171,392 | 204,844 | 2,894 | 3,515 |
 
-Level, within run-to-run variation. The acknowledgements mean different
-things: RuskDB's means durable and searchable, Elasticsearch's means durable
-and searchable within about a second. Elasticsearch's index size depends on
-how far its background merges had got.
+Elasticsearch is ahead. RuskDB's first version was level with it (197k,
+231k, 237k); the new compaction runs merges two at a time and competes with
+ingest for cores. The acknowledgements also mean different things: RuskDB's
+means durable and searchable, Elasticsearch's means durable and searchable
+within about a second.
 
-### Warm query latency (p50, ms)
+### What closed the gap
 
-| Query | RuskDB 1M | ES 1M | RuskDB 5M | ES 5M | RuskDB 20M | ES 20M |
-|---|---:|---:|---:|---:|---:|---:|
-| One rare word, top 10 | **0.36** | 2.4 | **0.77** | 0.96 | **1.0** | 1.2 |
-| One mid-frequency word, top 10 | **0.36** | 1.6 | **0.67** | 0.90 | 1.4 | **0.87** |
-| Two words, both required | **0.47** | 1.3 | 1.9 | **1.4** | 5.5 | **2.4** |
-| Three words, any | **0.60** | 1.3 | 2.7 | **2.1** | 7.3 | **4.2** |
-| One very common word, top 10 | 1.2 | 1.3 | 7.0 | **1.0** | 27 | **1.2** |
-| Count where status is 500 or 503 | **0.63** | 0.76 | 3.7 | **0.60** | 13 | **1.3** |
-| Per-service counts over everything | **0.66** | 1.1 | 4.0 | **0.95** | 14 | **1.9** |
-| Latency stats for one service | **0.40** | 1.1 | 3.5 | **1.6** | 36 | **5.5** |
-| Ten newest documents | 2.2 | 2.1 | 15 | **7.0** | 64 | **9.5** |
-| Phrase of the two commonest words | 10 | **5.1** | 77 | **17** | 300 | **66** |
+1. **Counts from index statistics.** Totals for everything, for one term,
+   and for a set of terms on a field known to be single-valued come from the
+   manifest and the term dictionaries, without visiting documents. Each
+   split records which fields ever held several values.
+2. **Top hits collected on their own**, so Tantivy can skip posting blocks
+   that cannot reach the current k-th score. The engine picks one pass or
+   two per query shape, because counting separately only pays when the
+   count is free or the top hits skip most of the work.
+3. **Sorts that skip.** Sorting by a number or date visits segments
+   best-first and never opens one whose range cannot beat the k-th value.
+   "Newest N" over everything reads only the newest split.
+4. **Terms aggregations over everything** read the term dictionaries.
+5. **Every core on one split.** Compaction keeps segments near 1M documents
+   instead of merging to one huge segment, and a split's segments are
+   searched in parallel on a shared pool. Segments also keep narrow time
+   ranges, so range filters skip most of them.
 
-The three time-window queries are left out: the two runs ended up with
-different time spans, so their windows held different numbers of documents.
-At 20M RuskDB took about 7 ms on them against Elasticsearch's 1 ms, for the
-range-filter reason below.
+### Where Elasticsearch is still ahead, and why
 
-### Mixed-load throughput (12 clients)
-
-| Documents | RuskDB queries/s | Elasticsearch queries/s |
-|---:|---:|---:|
-| 1M | 2,498 | 2,616 |
-| 5M | 554 | 784 |
-| 20M | 127 | 180 |
-
-### Why Elasticsearch wins the broad queries
-
-1. **It answers from index statistics.** Counting matches for a single term,
-   a term set, or everything does not visit documents in Lucene: the term
-   dictionary and the points index already hold the counts, and terms
-   aggregations over everything use the same trick. RuskDB iterates every
-   matching document. This explains the 10-20 times gaps on the count and
-   aggregation rows, and it is the cheapest to close.
-2. **It searches one shard on many cores.** Elasticsearch had 56 to 107
-   segments and searches them concurrently. RuskDB's parallelism is per
-   split, and after compaction there were 4 splits of one segment each, so a
-   heavy query used 4 cores of 12. Single-segment splits were chosen to make
-   cold queries cheap; this is the other side of that choice.
-3. **Range filters use an index.** Lucene's points index finds a numeric or
-   date range in logarithmic time. RuskDB scans the column of every split it
-   cannot prune, about 6 ms for a 5M-document split.
-4. **Sorting by a field can skip.** Lucene uses the points index to find the
-   newest documents without reading the whole column.
-
-Elasticsearch was also asked for exact hit counts here. With its default
-(stop counting at 10,000) its top-10 queries would be faster still.
-
-### What this comparison does not show
-
-It does not test what RuskDB is designed for: data in a bucket at a fraction
-of the storage cost, no replicas, search nodes that hold no state and can
-scale to zero. It also does not test Elasticsearch on object storage
-(searchable snapshots), which is the like-for-like architecture. What it
-does show is that the engine underneath is not yet competitive on raw query
-speed for broad queries, and why.
-
-## Ingest
-
-| Documents | Docs/s | MB/s of JSON | Ack latency p50 | Index size / source size |
-|---:|---:|---:|---:|---:|
-| 1M | 206,691 | 31.7 | 2.6 s | 0.95 |
-| 5M | 231,866 | 35.6 | 2.5 s | 0.95 |
-| 20M | 228,733 | 35.1 | 2.7 s | 0.93 |
-
-32 clients, 20,000 documents per bulk request, default settings.
-
-- **Throughput is flat from 1M to 20M documents.** Nothing in the write path
-  depends on how much data already exists.
-- **Acknowledgement is slow by design today.** A bulk request returns once
-  its split is published, about 2.6 s here. The write-ahead log (roadmap M6)
-  is what brings this down to one PUT.
-- **The index is about as large as the source.** `_source` is stored with
-  LZ4. Zstd and real text should both improve this; it is not good yet.
-- **The whole 20M run made 101 PUTs.** Request cost on ingest is negligible.
-
-## Warm query latency as data grows
-
-Median latency in milliseconds with caches warm and no simulated delay.
-
-| Query | 1M docs | 5M docs | 20M docs | Hits at 20M |
-|---|---:|---:|---:|---:|
-| One rare word, top 10 | 0.27 | 0.38 | 0.58 | 1,346 |
-| One mid-frequency word, top 10 | 0.26 | 0.37 | 0.88 | 94,168 |
-| Two words, both required | 0.43 | 0.63 | 4.1 | 13,393 |
-| Errors in the newest 2% of time | 0.47 | 0.37 | 0.49 | 8,412 |
-| Word search in the newest 2% of time | 0.28 | 0.29 | 0.28 | 604 |
-| Per-service counts, newest 2% of time | 0.37 | 0.28 | 0.51 | 128,210 |
-| One very common word, top 10 | 1.5 | 1.6 | 23 | 7,634,550 |
-| Count where status is 500 or 503 | 0.83 | 0.87 | 12 | 4,995,949 |
-| Per-service counts over everything | 0.84 | 0.91 | 13 | 20,000,000 |
-| Ten newest documents | 3.0 | 3.2 | 58 | 20,000,000 |
-| Phrase of the two commonest words | 16 | 16 | 287 | 805,294 |
-
-Two groups:
-
-- **Selective and time-bounded queries stay under 1 ms** as data grows 20
-  times. Time-range pruning means a query over the newest 2% reads one split
-  no matter how many exist.
-- **Queries that touch every matching document grow linearly** with the
-  number of matches. These are where efficiency is lost. Each has a known
-  fix: stop early when sorting by time, allow approximate hit counts so
-  top-k can skip (Elasticsearch caps exact counts at 10,000 by default for
-  this reason), and cache per-split results.
-
-The 5M column is flatter than 20M because it had 9 unmerged splits of about
-550k documents each, searched in parallel; at 20M compaction had produced 4
-splits of 5M documents.
-
-## Throughput under mixed load
-
-12 clients running all 13 queries round-robin.
-
-| Documents | Queries/s | p50 | p99 |
-|---:|---:|---:|---:|
-| 1M | 2,849 | 1.7 ms | 30 ms |
-| 5M | 643 | 11 ms | 105 ms |
-| 20M | 139 | 19 ms | 806 ms |
-
-Throughput falls 20 times as data grows 20 times, because the mix includes
-the linear queries above (the phrase query alone takes 287 ms across four
-cores at 20M). This is the limit to push on next, and it is CPU, not storage.
+- **Single-term searches at 20M (about 2x).** The likely cause, not yet
+  profiled: RuskDB's term dictionary is a block-compressed table chosen for
+  cheap range reads from a bucket, every lookup decompresses a block, and a
+  query looks a term up several times per segment. Caching term lookups per
+  split, or fewer and larger segments, should narrow this.
+- **Ingest (15-20%).** Compaction needs to yield to ingest.
+- **Phrase queries on small data.**
+- Elasticsearch was asked for exact hit counts. With its default (stop
+  counting at 10,000) its top-10 queries would be faster still; RuskDB does
+  not have approximate counts yet.
 
 ## Cold queries with S3-like latency
 
 Caches emptied before every query; about 65 ms per object-store round trip.
-5M documents in 9 splits.
+Measured natively.
 
-| Query | Cold p50 | GETs | MiB fetched | Splits read / skipped |
+| Query | 1M docs | 5M docs | 20M docs | GETs at 20M |
 |---|---:|---:|---:|---:|
-| Per-service counts, newest 2% of time | 128 ms | 2 | 1.0 | 1 / 8 |
-| Per-service counts over everything | 293 ms | 26 | 18.5 | 9 / 0 |
-| Count where status is 500 or 503 | 302 ms | 27 | 17.9 | 9 / 0 |
-| Ten newest documents | 399 ms | 36 | 27.5 | 9 / 0 |
-| Errors in the newest 2% of time | 404 ms | 14 | 12.7 | 1 / 8 |
-| One rare word, top 10 | 550 ms | 46 | 36.9 | 9 / 0 |
-| Two words, both required | 565 ms | 55 | 45.9 | 9 / 0 |
-| Three words, any | 717 ms | 63 | 53.9 | 9 / 0 |
+| Per-service counts, newest 2% of time | 255 ms | 122 ms | 238 ms | 3 |
+| Per-service counts over everything | 201 ms | 175 ms | 202 ms | 21 |
+| Count where status is 500 or 503 | 271 ms | 299 ms | 272 ms | 89 |
+| Ten newest documents | 356 ms | 289 ms | 352 ms | 13 |
+| Errors in the newest 2% of time | 432 ms | 435 ms | 424 ms | 15 |
+| One rare word, top 10 | 357 ms | 462 ms | 457 ms | 65 |
+| Two words, both required | 374 ms | 461 ms | 471 ms | 99 |
+| Three words, any | 371 ms | 475 ms | 437 ms | 133 |
+| Phrase of the two commonest words | 450 ms | 514 ms | 549 ms | 133 |
 
-- **Cold latency does not grow with the number of splits**: a rare-word
-  search took 457 ms on 2 splits and 550 ms on 9, because splits are read in
-  parallel.
-- **It is bounded by the chain of dependent reads inside one split**, about 5
-  for a term search with hits (open, term dictionary, postings, norms, then
-  documents), after one manifest check. Quickwit reports a chain of 4 and about 150 ms. Fetching
-  everything a query needs in one concurrent batch (roadmap M2) is the fix,
-  and should bring a cold term search to 2 or 3 round trips.
-- For reference, turbopuffer publishes a cold p50 of 874 ms and warm p50 of
-  14 ms at 1M documents. Their figures are from production infrastructure
-  and include vector search, so this is orientation, not a comparison.
+- **Cold latency is flat from 1M to 20M documents**, about 200 to 550 ms. A
+  cold query is a fixed number of round trips deep (manifest check, split
+  open, terms, postings, documents) however much data there is.
+- **This needed a warm-up step.** Tantivy reads term statistics one segment
+  at a time, so the first multi-segment version took 1.2 s cold at 20M.
+  RuskDB now fetches every term's dictionary entry, postings and norms for
+  all segments at once before the query runs.
+- **The number of requests grows with data** (65 GETs for a term search at
+  20M), because more segments are read. That is cost, not latency: on R2 a
+  million GETs cost $0.36.
+- For orientation only: turbopuffer publishes a cold p50 of 874 ms and warm
+  p50 of 14 ms at 1M documents, and Quickwit about 150 ms for a cold
+  search's chain of reads on S3. Different systems, hardware and workloads.
 
-## Three design choices, measured
+## Scaling behaviour
 
-### One segment per split
+Native run, warm, 32 ingest clients.
 
-Tantivy writes one segment per indexing thread. A cold query pays a chain of
-reads per segment, so RuskDB merges each split to one segment before upload.
+| | 1M docs | 5M docs | 20M docs |
+|---|---:|---:|---:|
+| Ingest, docs/s | 179,894 | 210,495 | 210,494 |
+| Index size / source size | 0.95 | 0.95 | 0.93 |
+| Rare-word search p50 | 0.30 ms | 0.46 ms | 0.92 ms |
+| Search in newest 2% of time p50 | 0.34 ms | 0.32 ms | 0.36 ms |
+| Ten newest documents p50 | 1.6 ms | 0.89 ms | 1.3 ms |
+| Common-word search p50 | 0.37 ms | 0.49 ms | 1.0 ms |
+| Phrase of two commonest words p50 | 16 ms | 18 ms | 69 ms |
+| Mixed load, queries/s | 2,897 | 693 | 198 |
 
-| | Ingest docs/s | Cold rare-word search | GETs | MiB fetched |
-|---|---:|---:|---:|---:|
-| Several segments per split | 317,042 | 1,673 ms | 173 | 164 |
-| One segment per split (default) | 209,793 | 550 ms | 46 | 37 |
+- **Ingest is flat.** Nothing in the write path depends on existing data.
+- **Acknowledgement is slow by design today**, about 2.5 to 3.5 s in these
+  runs: a bulk request returns once its split is published. The write-ahead
+  log (roadmap M6) fixes this.
+- **Every query except the phrase stays near or under 1 ms** at 20 times the
+  data. In the first version, sorts, counts and common-word searches grew
+  linearly (58 ms, 12 ms and 23 ms at 20M).
+- **Mixed throughput still falls** as data grows, because the mix includes
+  the phrase query, whose cost is proportional to its 800,000 matches.
+- **The index is about as large as the source.** `_source` is stored with
+  LZ4; zstd and real text should both improve this.
 
-5M documents, S3-like latency. The merge costs a third of ingest throughput
-and makes cold queries 3 times faster with a quarter of the requests.
-`--multi-segment-splits` reverses the choice for ingest-heavy workloads.
+## Design choices, measured
 
-### Cache block size
-
-| Block size | Cold rare-word search | GETs | MiB fetched | Mixed queries/s (warm) |
-|---|---:|---:|---:|---:|
-| 1 MiB (default) | 550 ms | 46 | 36.9 | 568 |
-| 128 KiB | 516 ms | 46 | 10.2 | 355 |
-
-Smaller blocks fetch 3.6 times fewer bytes for the same number of requests,
-which matters on a real network (the simulation does not model bandwidth).
-Warm throughput dropped, most likely because reads that span several blocks
-are copied on every query. A cache that hands out large reads without
-copying would remove that trade-off; until then the default stays at 1 MiB.
-
-### Pipelined commits
-
-Building and uploading a split used to block the indexer. Now the next
-batch fills while up to two earlier ones upload. Ingest roughly doubled in
-informal before-and-after runs, but those runs also differed in client
-count, so there is no controlled number for this change.
+- **Segment size inside a split.** One segment per split made cold queries
+  cheap (a chain of reads per segment) but left 8 of 12 cores idle on a
+  heavy query. Segments near 1M documents, searched in parallel with
+  warm-up, give both: cold latency stayed flat and broad queries got
+  several times faster.
+- **One segment per fresh split.** Merging a fresh split's segments before
+  upload cost about a third of ingest throughput and cut cold requests by a
+  factor of four when measured on the first version. Still the default;
+  `--multi-segment-splits` reverses it. Worth re-measuring now that
+  warm-up exists.
+- **Cache block size.** 128 KiB blocks fetched 3.6 times fewer bytes than
+  1 MiB blocks for the same number of requests, but lowered warm throughput,
+  most likely because reads spanning several blocks are copied each time.
+  The default stays at 1 MiB until large reads can be served without copying.
 
 ## Bugs the tests and benchmarks found
 
@@ -243,21 +197,23 @@ count, so there is no controlled number for this change.
   Found by a test that compares search results with a brute-force scan.
 - Shutdown deadlocked when a write was still waiting on its commit.
 - The merge policy looped forever on a pathological split size.
-- The first scaling run measured queries while compaction was still running.
-  Force-merge now waits for in-flight compaction.
-- Compaction ran out of memory at 20M documents in an 8 GB VM, because
-  merges and uploads held whole splits in memory. Splits now stream through
-  local files in both directions.
+- Compaction ran out of memory at 20M documents in an 8 GB VM. Splits now
+  stream through local files in both directions.
+- The split writer fsynced a scratch file, which on macOS cut ingest by a
+  third at 20M documents.
+- An early benchmark measured queries while compaction was still running.
 
 ## What has not been measured
 
 - A real R2 or S3 bucket, including R2 range-read latency from a deployment
   region.
-- Quickwit on the same machine and data, and Elasticsearch searchable snapshots.
+- Quickwit on the same machine and data, and Elasticsearch searchable
+  snapshots (its object-storage mode).
 - Datasets larger than memory, where the block cache evicts.
 - Ingest and search running at the same time.
 - Real text (Rally `http_logs`, Wikipedia).
 - More than one node.
+- Repeated runs, to put error bars on any of the above.
 
 ## Reproducing
 
@@ -266,7 +222,14 @@ cargo run --release -p ruskdb-bench -- --steps 1000000,5000000,20000000 --client
 ```
 
 ```bash
-cargo run --release -p ruskdb-bench -- --steps 1000000,5000000 --clients 32 --latency-ms 60 --cold-iters 3 --warm-iters 100 --label s3like-60ms
+cargo run --release -p ruskdb-bench -- --steps 1000000,5000000,20000000 --clients 32 --latency-ms 60 --cold-iters 3 --warm-iters 100 --label s3like-60ms
 ```
 
-Add `--multi-segment-splits` or `--block-kb 128` for the comparison runs.
+```bash
+cargo run --release -p ruskdb-bench -- --url http://localhost:9200 --steps 1000000,5000000,20000000 --clients 32 --label elasticsearch
+```
+
+Reports in `bench/reports/`: `docker-ruskdb-v2` and `docker-elasticsearch`
+are the side-by-side runs; `docker-ruskdb` is RuskDB before the engine work;
+`s3like-60ms-v2` is the current cold and scaling run. The remaining files
+are from the first version of the engine.

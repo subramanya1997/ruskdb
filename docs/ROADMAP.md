@@ -20,10 +20,10 @@ Goal: index documents and search them, with the bucket as the only state.
 - [x] `ruskdb-search`: `match`, `match_phrase`, `term`, `terms`, `ids`, `range`, `exists`, `bool`, `query_string`; top-k merge across splits
 - [x] `ruskdb-server`: create/get/delete index, `_bulk`, `_doc`, `_search`, `_count`, `_cat/indices`
 - [x] Structured logs: access log with request ids, commit and merge reports, slow-query log, JSON format
-- [x] Test suite per crate (115 tests), shared test kit, CI with rustfmt and clippy
+- [x] Test suite per crate (126 tests), shared test kit, CI with rustfmt and clippy
 - [x] Benchmark harness with Markdown and JSON reports; `--url` runs the same load against Elasticsearch
 - [ ] Integration tests against MinIO and a real R2 bucket
-- [x] Elasticsearch run on the same machine and data (see [BENCHMARKS.md](BENCHMARKS.md): Elasticsearch is ahead on broad queries)
+- [x] Elasticsearch run on the same machine and data (see [BENCHMARKS.md](BENCHMARKS.md))
 - [x] Single-segment splits and pipelined commits (both from benchmark findings, see [BENCHMARKS.md](BENCHMARKS.md))
 
 ## M2: Cold-read performance
@@ -37,7 +37,7 @@ Goal: a cold query on a large index costs a handful of GETs.
 - [x] Counts of everything answered from the manifest
 - [x] Per-query I/O accounting in the response and logs
 - [x] Concurrent document fetch for the final hits
-- [ ] Query warm-up: fetch all needed byte ranges in one concurrent batch (the largest remaining cold-latency win; needs Tantivy's async read path)
+- [x] Query warm-up: terms, postings and norms for all segments fetched concurrently (columns and documents are not warmed yet)
 - [ ] Deduplication of concurrent requests for the same block
 - [ ] NVMe cache tier with size bound
 - [ ] Pruning by tag fields and per-field min/max
@@ -48,13 +48,16 @@ Goal: a cold query on a large index costs a handful of GETs.
 
 ### Closing the gap with Elasticsearch on warm queries
 
-In order of expected payoff, from the side-by-side benchmark:
+From the side-by-side benchmark. The first round took broad queries from 4-20x behind to level or ahead:
 
-- [ ] Counts from index statistics: term and term-set counts from document frequencies, without visiting documents
-- [ ] Terms aggregations over everything from the term dictionary
-- [ ] Parallel search inside a large split (several segments per mature split, or doc-range partitioning)
-- [ ] Splits sorted by timestamp, so a time range is a binary search instead of a column scan
-- [ ] Sort-by-time that skips using per-block min/max
+- [x] Counts from index statistics: term and term-set counts from document frequencies, without visiting documents
+- [x] Terms aggregations over everything from the term dictionary
+- [x] Parallel search inside a large split (several segments per mature split, or doc-range partitioning)
+- [x] Time ranges skip whole segments (segments keep narrow time ranges; only boundary segments are scanned)
+- [x] Sorts by number or date that skip segments and splits using their value ranges
+- [ ] Splits sorted by timestamp, so a boundary segment is a binary search instead of a scan
+- [ ] Term-lookup cache per split (single-term searches at 20M are about 2x behind Elasticsearch)
+- [ ] Compaction that yields to ingest (ingest is 15-20% behind Elasticsearch)
 - [ ] Phrase query performance on very common terms
 - [ ] Docstore compression with zstd, to shrink the index below source size
 
