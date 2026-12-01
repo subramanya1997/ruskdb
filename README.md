@@ -7,9 +7,9 @@ in Rust on top of [Tantivy](https://github.com/quickwit-oss/tantivy).
 Nodes are stateless: memory and local disk are caches. An acknowledged write
 is already in the bucket and already searchable.
 
-**Status: early.** The single-node engine works and is tested. Text analysis
-options, synonyms, vector search, updates and deletes, and multi-node
-operation are designed but not built. See the [roadmap](docs/ROADMAP.md).
+**Status: early.** The single-node engine works and is tested. Vector
+search, updates and deletes, and multi-node operation are designed but not
+built. See the [roadmap](docs/ROADMAP.md).
 
 ## Try it
 
@@ -63,6 +63,8 @@ returns completions for the last word and a correction for misspelt ones.
 - **Queries**: `match`, `multi_match` (field boosts as `name^3`; best, most, phrase and prefix types), `match_phrase` with `slop`, `match_phrase_prefix`, `term`, `terms`, `ids`, `range`, `exists`, `prefix`, `wildcard`, `regexp`, `fuzzy`, `bool`, `dis_max`, `constant_score`, `query_string`; `boost`, `fuzziness` and `minimum_should_match` where Elasticsearch has them.
 - **Typo tolerance that ranks**: a misspelt word scores like the indexed words it stands for, lower per edit, so exact matches come first.
 - **Highlighting**: `highlight` returns fragments of the named fields with matched words marked.
+- **Text analysis**: analyzers in index settings, in Elasticsearch's shape: character filters (`mapping`, `pattern_replace`), tokenizers (`standard`, `whitespace`, `keyword`, `letter`, `ngram`, `edge_ngram`, `path_hierarchy`) and filters (`lowercase`, `asciifolding`, `stop`, `stemmer`, `length`, `unique`, `shingle`, `ngram`, `edge_ngram`, `word_delimiter_graph`, `trim`, `reverse`, `truncate`). Fields take `analyzer`, `search_analyzer`, `normalizer` and sub-fields (`fields`).
+- **Synonyms at query time**: `synonym` and `synonym_graph` filters, including multi-word synonyms matched as phrases. Documents are indexed as written, so changing a synonym list needs no reindex.
 - **Results**: relevance or single-field sort, paging, `_source` on or off.
 - **Aggregations**: `terms`, `histogram`, `date_histogram`, `range`, `avg`, `sum`, `min`, `max`, `stats`, percentiles.
 - **Storage**: one object per split, opened in a single request; time-range pruning from the manifest; background compaction.
@@ -77,6 +79,7 @@ returns completions for the last word and a correction for misspelt ones.
 | Crate | Responsibility |
 |---|---|
 | `ruskdb-common` | Errors, index config and mappings |
+| `ruskdb-analysis` | Analyzers: character filters, tokenizers, token filters, synonyms |
 | `ruskdb-storage` | Object store access, block cache, request accounting |
 | `ruskdb-metastore` | Manifest versions committed with put-if-absent |
 | `ruskdb-split` | Split file format, hotcache, Tantivy directory over object storage |

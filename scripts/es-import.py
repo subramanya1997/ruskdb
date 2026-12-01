@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 """Copy indexes from Elasticsearch into RuskDB.
 
-    es-import.py export <dir> <index>...     # Elasticsearch -> <dir>/<index>.ndjson.gz
-    es-import.py load   <dir> <index>...     # <dir> -> RuskDB (creates each index)
+    es-import.py export  <dir> <index>...    # Elasticsearch -> <dir>/<index>.ndjson.gz
+    es-import.py mapping <dir> <index>...    # refresh <dir>/<index>.mapping.json only
+    es-import.py load    <dir> <index>...    # <dir> -> RuskDB (creates each index)
 
 Environment: ES_URL, ES_API_KEY for export; RUSKDB_URL (default
 http://127.0.0.1:9200) and optional RUSKDB_KEY for load.
 
-The mapping is reduced to what RuskDB has: text, keyword, long, double,
-boolean and date. Multi-fields, custom analyzers, flattened objects, vectors
-and wildcard fields are not indexed; everything except vectors stays in
-`_source`. Loading an index twice duplicates its documents.
+The mapping keeps what RuskDB has: text, keyword, long, double, boolean and
+date fields, with their analyzers, normalizers and sub-fields, and the
+index's analysis settings. Flattened objects, vectors and wildcard fields are
+not indexed; everything except vectors stays in `_source`. Loading an index
+twice duplicates its documents.
 """
 
 import gzip
@@ -67,31 +69,64 @@ def rusk(method, path, body=None, content_type="application/json", compress=Fals
     return call(method, os.environ.get("RUSKDB_URL", "http://127.0.0.1:9200").rstrip("/") + path, body, headers)
 
 
+def convert_field(spec):
+    """One field's mapping in RuskDB's terms, or None if it cannot be indexed."""
+    kind = spec.get("type", "object")
+    if kind not in TYPES or spec.get("index") is False:
+        return None
+    field = {"type": TYPES[kind]}
+    if kind == "text":
+        field.update({k: spec[k] for k in ("analyzer", "search_analyzer") if k in spec})
+    if kind == "keyword" and "normalizer" in spec:
+        field["normalizer"] = spec["normalizer"]
+    return field
+
+
 def convert_mapping(properties):
-    """Returns (RuskDB properties, vector field names, {skipped field: why})."""
+    """Returns (RuskDB properties, vector field names, {skipped field: why}).
+
+    Analyzers, normalizers and sub-fields are carried over. Sub-fields of a
+    kind RuskDB lacks are dropped, and named with their parent in `skipped`.
+    """
     kept, vectors, skipped = {}, [], {}
     for name, spec in properties.items():
         kind = spec.get("type", "object")
+        field = convert_field(spec)
         if kind == "dense_vector":
             vectors.append(name)
             skipped[name] = kind
-        elif kind not in TYPES:
-            skipped[name] = kind
-        elif spec.get("index") is False:
-            skipped[name] = "not indexed"
         elif name.startswith("_"):
             skipped[name] = "reserved name"
+        elif field is None:
+            skipped[name] = kind if kind not in TYPES else "not indexed"
         else:
-            kept[name] = {"type": TYPES[kind]}
+            subs = {}
+            for sub, sub_spec in spec.get("fields", {}).items():
+                converted = convert_field(sub_spec)
+                if converted is None:
+                    skipped[f"{name}.{sub}"] = sub_spec.get("type", "object")
+                else:
+                    subs[sub] = converted
+            if subs:
+                field["fields"] = subs
+            kept[name] = field
     return kept, vectors, skipped
 
 
-def export(out_dir, index):
+def write_mapping(out_dir, index):
+    """Writes <index>.mapping.json and returns the vector field names."""
     os.makedirs(out_dir, exist_ok=True)
     mapping = es("GET", f"/{index}/_mapping")[index]["mappings"].get("properties", {})
+    settings = es("GET", f"/{index}/_settings")[index]["settings"]["index"]
     kept, vectors, skipped = convert_mapping(mapping)
     with open(f"{out_dir}/{index}.mapping.json", "w") as f:
-        json.dump({"properties": kept, "skipped": skipped}, f, indent=1, sort_keys=True)
+        json.dump({"properties": kept, "analysis": settings.get("analysis", {}), "skipped": skipped},
+                  f, indent=1, sort_keys=True)
+    return vectors
+
+
+def export(out_dir, index):
+    vectors = write_mapping(out_dir, index)
 
     pit = es("POST", f"/{index}/_pit?keep_alive=5m")["id"]
     body = {"size": PAGE, "sort": ["_shard_doc"], "track_total_hits": False,
@@ -131,8 +166,9 @@ def load(out_dir, index):
     # Gzip bodies unless LOAD_GZIP=0 (Elasticsearch and RuskDB both accept them).
     compress = os.environ.get("LOAD_GZIP", "1") != "0"
     with open(f"{out_dir}/{index}.mapping.json") as f:
-        properties = json.load(f)["properties"]
-    rusk("PUT", f"/{index}", {"mappings": {"properties": properties}})
+        saved = json.load(f)
+    rusk("PUT", f"/{index}", {"mappings": {"properties": saved["properties"]},
+                              "settings": {"analysis": saved.get("analysis", {})}})
     lock, slots = Lock(), BoundedSemaphore(workers * 2)
     state = {"sent": 0, "failed": 0, "first_error": None}
     started = time.time()
@@ -182,9 +218,10 @@ def load(out_dir, index):
 
 
 def main():
-    if len(sys.argv) < 4 or sys.argv[1] not in ("export", "load"):
+    actions = {"export": export, "load": load, "mapping": write_mapping}
+    if len(sys.argv) < 4 or sys.argv[1] not in actions:
         sys.exit(__doc__)
-    action = export if sys.argv[1] == "export" else load
+    action = actions[sys.argv[1]]
     for index in sys.argv[3:]:
         action(sys.argv[2], index)
 

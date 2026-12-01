@@ -26,10 +26,11 @@ pub fn index_config(name: &str, fields: &[(&str, FieldType)], timestamp_field: O
         mapping: Mapping {
             properties: fields
                 .iter()
-                .map(|(field, field_type)| (field.to_string(), FieldMapping { field_type: *field_type }))
+                .map(|(field, field_type)| (field.to_string(), FieldMapping::new(*field_type)))
                 .collect(),
         },
         timestamp_field: timestamp_field.map(str::to_string),
+        ..IndexConfig::default()
     }
 }
 

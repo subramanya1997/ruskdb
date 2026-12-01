@@ -213,6 +213,7 @@ impl IngestService {
         let ctx = indexer::IndexerContext {
             index: index.to_string(),
             schema: mapper.schema().clone(),
+            tokenizers: mapper.tokenizers().clone(),
             storage: self.inner.storage.clone(),
             metastore: self.inner.metastore.clone(),
             config: self.inner.config.clone(),

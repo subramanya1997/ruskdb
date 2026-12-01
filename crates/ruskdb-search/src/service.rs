@@ -825,7 +825,8 @@ impl SearchService {
             (suggest::complete(&vocabulary, text, size), None)
         } else {
             // Analyze as the field does, so input matches indexed terms.
-            let words: Vec<String> = ctx.builder.tokens(text).into_iter().map(|(_, word)| word).collect();
+            let words: Vec<String> =
+                ctx.builder.tokens(field, text).into_iter().map(|(_, word)| word).collect();
             let typing_last = !text.ends_with(char::is_whitespace);
             let (head, last) = match (words.split_last(), typing_last) {
                 (Some((last, head)), true) => (head, Some(last)),

@@ -2,11 +2,14 @@
 
 use std::collections::BTreeSet;
 
-use ruskdb_common::{Error, FieldType, IndexConfig, Result};
+use ruskdb_analysis::{Analyzer, Registry, TantivyAnalyzer};
+use ruskdb_common::{Error, FieldMapping, FieldType, IndexConfig, Result};
 use serde_json::Value;
 use tantivy::schema::{
-    DateOptions, DateTimePrecision, FAST, Field, INDEXED, STORED, STRING, Schema, TEXT, TextOptions,
+    DateOptions, DateTimePrecision, FAST, Field, INDEXED, IndexRecordOption, STORED, STRING, Schema, TEXT,
+    TextFieldIndexing, TextOptions,
 };
+use tantivy::tokenizer::TokenizerManager;
 use tantivy::{DateTime, TantivyDocument};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -16,8 +19,18 @@ pub const SOURCE_FIELD: &str = "_source";
 
 struct MappedField {
     name: String,
+    /// The key of the document this field reads. A sub-field (`title.raw`)
+    /// reads its parent's.
+    source: String,
+    sub_field: bool,
     field_type: FieldType,
     field: Field,
+    /// For text with an analyzer of its own.
+    index_analyzer: Option<Analyzer>,
+    /// For text whose queries are analyzed differently from its documents.
+    search_analyzer: Option<Analyzer>,
+    /// For keywords.
+    normalizer: Option<Analyzer>,
 }
 
 pub struct DocMapper {
@@ -26,19 +39,62 @@ pub struct DocMapper {
     source: Field,
     fields: Vec<MappedField>,
     timestamp: Option<Field>,
+    tokenizers: TokenizerManager,
+}
+
+/// The name an analyzer is registered under with tantivy.
+fn tokenizer_name(analyzer: &str) -> String {
+    format!("ruskdb:{analyzer}")
 }
 
 impl DocMapper {
     pub fn new(config: &IndexConfig) -> Result<Self> {
         config.validate()?;
+        let registry = Registry::new(&config.analysis)?;
+        let tokenizers = TokenizerManager::default();
         let mut builder = Schema::builder();
         let id = builder.add_text_field(ID_FIELD, STRING | STORED);
         // The original JSON, returned verbatim in hits. Stored, not indexed.
         let source = builder.add_text_field(SOURCE_FIELD, TextOptions::default().set_stored());
         let mut fields = Vec::new();
-        for (name, mapping) in &config.mapping.properties {
+        let mut add = |name: &str, source: &str, sub_field: bool, mapping: &FieldMapping| -> Result<()> {
+            let misplaced = |option: &str, wanted: &str| {
+                Error::invalid(format!("field [{name}]: [{option}] is only for {wanted} fields"))
+            };
+            let text = mapping.field_type == FieldType::Text;
+            if !text && (mapping.analyzer.is_some() || mapping.search_analyzer.is_some()) {
+                return Err(misplaced("analyzer", "text"));
+            }
+            if mapping.normalizer.is_some() && mapping.field_type != FieldType::Keyword {
+                return Err(misplaced("normalizer", "keyword"));
+            }
+            let in_field = |e: Error| Error::invalid(format!("field [{name}]: {e}"));
+            let index_analyzer =
+                mapping.analyzer.as_deref().map(|a| registry.analyzer(a)).transpose().map_err(in_field)?;
+            let search_analyzer = mapping
+                .search_analyzer
+                .as_deref()
+                .map(|a| registry.analyzer(a))
+                .transpose()
+                .map_err(in_field)?;
+            let normalizer = mapping
+                .normalizer
+                .as_deref()
+                .map(|n| registry.normalizer(n))
+                .transpose()
+                .map_err(in_field)?;
             let field = match mapping.field_type {
-                FieldType::Text => builder.add_text_field(name, TEXT),
+                FieldType::Text => match (&mapping.analyzer, &index_analyzer) {
+                    (Some(analyzer), Some(built)) => {
+                        let registered = tokenizer_name(analyzer);
+                        tokenizers.register(&registered, TantivyAnalyzer(built.clone()));
+                        let indexing = TextFieldIndexing::default()
+                            .set_tokenizer(&registered)
+                            .set_index_option(IndexRecordOption::WithFreqsAndPositions);
+                        builder.add_text_field(name, TextOptions::default().set_indexing_options(indexing))
+                    }
+                    _ => builder.add_text_field(name, TEXT),
+                },
                 FieldType::Keyword => builder.add_text_field(name, STRING | FAST),
                 FieldType::Long => builder.add_i64_field(name, INDEXED | FAST),
                 FieldType::Double => builder.add_f64_field(name, INDEXED | FAST),
@@ -51,14 +107,66 @@ impl DocMapper {
                         .set_precision(DateTimePrecision::Milliseconds),
                 ),
             };
-            fields.push(MappedField { name: name.clone(), field_type: mapping.field_type, field });
+            fields.push(MappedField {
+                name: name.to_string(),
+                source: source.to_string(),
+                sub_field,
+                field_type: mapping.field_type,
+                field,
+                index_analyzer,
+                search_analyzer,
+                normalizer,
+            });
+            Ok(())
+        };
+        for (name, mapping) in &config.mapping.properties {
+            add(name, name, false, mapping)?;
+            for (sub, sub_mapping) in &mapping.fields {
+                if sub.is_empty() || sub.contains('.') || !sub_mapping.fields.is_empty() {
+                    return Err(Error::invalid(format!(
+                        "field [{name}]: sub-field [{sub}] must have a plain name and no sub-fields of its own"
+                    )));
+                }
+                add(&format!("{name}.{sub}"), name, true, sub_mapping)?;
+            }
         }
         let timestamp = config
             .timestamp_field
             .as_ref()
             .and_then(|ts| fields.iter().find(|f| &f.name == ts))
             .map(|f| f.field);
-        Ok(Self { schema: builder.build(), id, source, fields, timestamp })
+        Ok(Self { schema: builder.build(), id, source, fields, timestamp, tokenizers })
+    }
+
+    /// Tantivy's tokenizers plus this index's analyzers. An index must be
+    /// given these before documents are added to it.
+    pub fn tokenizers(&self) -> &TokenizerManager {
+        &self.tokenizers
+    }
+
+    fn mapped(&self, name: &str) -> Option<&MappedField> {
+        self.fields.iter().find(|f| f.name == name)
+    }
+
+    /// The analyzer for queries on a text field, if it does not use the
+    /// default one.
+    pub fn search_analyzer(&self, name: &str) -> Option<&Analyzer> {
+        self.mapped(name).and_then(|f| f.search_analyzer.as_ref().or(f.index_analyzer.as_ref()))
+    }
+
+    /// The analyzer a text field's documents were indexed with, if not the
+    /// default one.
+    pub fn index_analyzer(&self, name: &str) -> Option<&Analyzer> {
+        self.mapped(name).and_then(|f| f.index_analyzer.as_ref())
+    }
+
+    pub fn normalizer(&self, name: &str) -> Option<&Analyzer> {
+        self.mapped(name).and_then(|f| f.normalizer.as_ref())
+    }
+
+    /// The document key a field reads: its own name, or its parent's.
+    pub fn source_key(&self, name: &str) -> Option<&str> {
+        self.mapped(name).map(|f| f.source.as_str())
     }
 
     pub fn schema(&self) -> &Schema {
@@ -81,14 +189,19 @@ impl DocMapper {
         self.fields.iter().find(|f| f.name == name).map(|f| (f.field, f.field_type))
     }
 
-    /// Every mapped field with its type, in name order.
-    pub fn fields(&self) -> impl Iterator<Item = (&str, FieldType)> {
-        self.fields.iter().map(|f| (f.name.as_str(), f.field_type))
+    /// Every mapped field, sub-fields included, with its type and whether
+    /// it is a sub-field.
+    pub fn fields(&self) -> impl Iterator<Item = (&str, FieldType, bool)> {
+        self.fields.iter().map(|f| (f.name.as_str(), f.field_type, f.sub_field))
     }
 
-    /// Every `text` field, the default targets of a `query_string`.
+    /// Every top-level `text` field, the default targets of a `query_string`.
     pub fn text_fields(&self) -> Vec<Field> {
-        self.fields.iter().filter(|f| f.field_type == FieldType::Text).map(|f| f.field).collect()
+        self.fields
+            .iter()
+            .filter(|f| f.field_type == FieldType::Text && !f.sub_field)
+            .map(|f| f.field)
+            .collect()
     }
 
     /// Builds a document. `raw` is the JSON text `value` was parsed from; it
@@ -118,9 +231,9 @@ impl DocMapper {
         let mut timestamp = None;
         for mapped in &self.fields {
             // A literal key wins over a dotted path into nested objects.
-            let found = object
-                .get(&mapped.name)
-                .or_else(|| mapped.name.contains('.').then(|| lookup_path(value, &mapped.name)).flatten());
+            let found = object.get(&mapped.source).or_else(|| {
+                mapped.source.contains('.').then(|| lookup_path(value, &mapped.source)).flatten()
+            });
             let Some(found) = found else { continue };
             let mut add = |v: &Value| -> Result<()> {
                 if let Some(ts) = self.add_value(&mut doc, mapped, v)?
@@ -154,11 +267,14 @@ impl DocMapper {
             Error::invalid(format!("failed to parse field [{}] of type [{expected}]: value {v}", mapped.name))
         };
         match mapped.field_type {
-            FieldType::Text | FieldType::Keyword => match v {
-                Value::String(s) => doc.add_text(mapped.field, s),
-                Value::Number(n) => doc.add_text(mapped.field, n.to_string()),
-                Value::Bool(b) => doc.add_text(mapped.field, b.to_string()),
-                _ => return Err(bad("text")),
+            FieldType::Text | FieldType::Keyword => match (v, &mapped.normalizer) {
+                (Value::String(s), Some(normalizer)) => doc.add_text(mapped.field, normalizer.normalize(s)),
+                _ => match v {
+                    Value::String(s) => doc.add_text(mapped.field, s),
+                    Value::Number(n) => doc.add_text(mapped.field, n.to_string()),
+                    Value::Bool(b) => doc.add_text(mapped.field, b.to_string()),
+                    _ => return Err(bad("text")),
+                },
             },
             FieldType::Long => {
                 let n = match v {
@@ -223,9 +339,12 @@ mod tests {
 
     #[test]
     fn booleans_accept_what_elasticsearch_accepts() {
-        let properties = [("active".to_string(), FieldMapping { field_type: FieldType::Boolean })].into();
-        let config =
-            IndexConfig { name: "products".into(), mapping: Mapping { properties }, timestamp_field: None };
+        let properties = [("active".to_string(), FieldMapping::new(FieldType::Boolean))].into();
+        let config = IndexConfig {
+            name: "products".into(),
+            mapping: Mapping { properties },
+            ..IndexConfig::default()
+        };
         let mapper = DocMapper::new(&config).unwrap();
         for value in [json!(true), json!(false), json!("true"), json!("false"), json!(""), json!(null)] {
             let doc = json!({ "active": value });

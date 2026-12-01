@@ -140,6 +140,49 @@ impl Query for ScoredFuzzyQuery {
     }
 }
 
+/// Several tokens that stand for the same word of a query: a word and the
+/// phrases or prefixes an analyzer emits in its place. A document scores by
+/// the best of them, each scored as if it were as common as the most common
+/// one, as Elasticsearch does for tokens at one position.
+#[derive(Debug, Clone)]
+pub(crate) struct SameWordQuery {
+    terms: Vec<Term>,
+}
+
+impl SameWordQuery {
+    pub(crate) fn new(terms: Vec<Term>) -> Self {
+        Self { terms }
+    }
+
+    fn any(&self) -> Vec<Box<dyn Query>> {
+        let exact = |term: &Term| {
+            Box::new(TermQuery::new(term.clone(), IndexRecordOption::WithFreqs)) as Box<dyn Query>
+        };
+        self.terms.iter().map(exact).collect()
+    }
+}
+
+impl Query for SameWordQuery {
+    fn weight(&self, enable_scoring: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
+        let EnableScoring::Enabled { searcher, statistics_provider } = enable_scoring else {
+            return DisjunctionMaxQuery::new(self.any()).weight(enable_scoring);
+        };
+        let mut doc_freq = 0;
+        for term in &self.terms {
+            doc_freq = doc_freq.max(statistics_provider.doc_freq(term)?);
+        }
+        let blended = Blended { inner: statistics_provider, doc_freq };
+        let enable_scoring = EnableScoring::Enabled { searcher, statistics_provider: &blended };
+        DisjunctionMaxQuery::new(self.any()).weight(enable_scoring)
+    }
+
+    fn query_terms<'a>(&'a self, visitor: &mut dyn FnMut(&'a Term, bool)) {
+        for term in &self.terms {
+            visitor(term, false);
+        }
+    }
+}
+
 /// Index statistics in which every word is as common as `doc_freq`.
 struct Blended<'a> {
     inner: &'a dyn Bm25StatisticsProvider,

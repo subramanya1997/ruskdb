@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use super::{ApiResult, json_body};
 use crate::Node;
 
-/// `PUT /{index}` with `{"mappings": {"properties": ...}, "settings": {"timestamp_field": ...}}`.
+/// `PUT /{index}` with `{"mappings": {"properties": ...}, "settings": {"timestamp_field": ..., "analysis": ...}}`.
 pub(super) async fn create_index(
     State(node): State<Node>,
     Path(index): Path<String>,
@@ -30,7 +30,14 @@ pub(super) async fn create_index(
             );
         }
     };
-    node.create_index(IndexConfig { name: index.clone(), mapping, timestamp_field }).await?;
+    // Elasticsearch nests it under `index`; both places are accepted.
+    let analysis =
+        match body.pointer("/settings/analysis").or_else(|| body.pointer("/settings/index/analysis")) {
+            None | Some(Value::Null) => Default::default(),
+            Some(analysis) => serde_json::from_value(analysis.clone())
+                .map_err(|e| Error::invalid(format!("invalid settings.analysis: {e}")))?,
+        };
+    node.create_index(IndexConfig { name: index.clone(), mapping, timestamp_field, analysis }).await?;
     Ok(Json(json!({ "acknowledged": true, "shards_acknowledged": true, "index": index })))
 }
 
@@ -39,7 +46,10 @@ pub(super) async fn get_index(State(node): State<Node>, Path(index): Path<String
     Ok(Json(json!({
         index: {
             "mappings": manifest.config.mapping,
-            "settings": { "timestamp_field": manifest.config.timestamp_field },
+            "settings": {
+                "timestamp_field": manifest.config.timestamp_field,
+                "analysis": manifest.config.analysis,
+            },
         }
     })))
 }

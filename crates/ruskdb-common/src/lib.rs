@@ -62,6 +62,46 @@ pub enum FieldType {
 pub struct FieldMapping {
     #[serde(rename = "type")]
     pub field_type: FieldType,
+    /// For text: the analyzer documents are indexed with, and queries are
+    /// analyzed with unless `search_analyzer` names another.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub analyzer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_analyzer: Option<String>,
+    /// For keyword: applied to values and to query terms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normalizer: Option<String>,
+    /// The same value indexed in other ways, queried as `field.name`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fields: BTreeMap<String, FieldMapping>,
+}
+
+impl FieldMapping {
+    pub fn new(field_type: FieldType) -> Self {
+        Self { field_type, analyzer: None, search_analyzer: None, normalizer: None, fields: BTreeMap::new() }
+    }
+}
+
+/// The `analysis` section of index settings, in Elasticsearch's shape. The
+/// definitions are kept as written and built by `ruskdb-analysis`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AnalysisConfig {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub analyzer: BTreeMap<String, serde_json::Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub normalizer: BTreeMap<String, serde_json::Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tokenizer: BTreeMap<String, serde_json::Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub filter: BTreeMap<String, serde_json::Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub char_filter: BTreeMap<String, serde_json::Value>,
+}
+
+impl AnalysisConfig {
+    pub fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
 }
 
 /// Field name to type, in Elasticsearch's `{"properties": {...}}` shape.
@@ -71,13 +111,16 @@ pub struct Mapping {
     pub properties: BTreeMap<String, FieldMapping>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct IndexConfig {
     pub name: String,
     pub mapping: Mapping,
     /// Date field used to prune splits by time range. Optional.
     #[serde(default)]
     pub timestamp_field: Option<String>,
+    /// Analyzers the mapping may name.
+    #[serde(default, skip_serializing_if = "AnalysisConfig::is_empty")]
+    pub analysis: AnalysisConfig,
 }
 
 impl IndexConfig {

@@ -85,6 +85,9 @@ impl Node {
     }
 
     pub async fn create_index(&self, config: IndexConfig) -> Result<Arc<Manifest>> {
+        // Builds every analyzer, so a bad definition is refused now rather
+        // than when the first document arrives.
+        ruskdb_split::DocMapper::new(&config)?;
         let manifest = self.metastore.create_index(config).await?;
         tracing::info!(index = %manifest.config.name, "index created");
         Ok(manifest)

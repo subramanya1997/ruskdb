@@ -145,7 +145,9 @@ impl Highlighter {
     pub(crate) fn highlight(&self, builder: &QueryBuilder, source: &Value) -> Option<Value> {
         let mut out = Map::new();
         for (name, options) in &self.spec.fields {
-            let (Some(matchers), Some(value)) = (self.wanted.get(name), source.get(name)) else { continue };
+            // A sub-field shows its parent's value.
+            let key = builder.mapper().source_key(name).unwrap_or(name);
+            let (Some(matchers), Some(value)) = (self.wanted.get(name), source.get(key)) else { continue };
             let is_text = builder.mapper().field(name).is_some_and(|(_, t)| t == FieldType::Text);
             let values: Vec<&str> = match value {
                 Value::String(text) => vec![text.as_str()],
@@ -162,7 +164,7 @@ impl Highlighter {
                     break;
                 }
                 let found = if is_text {
-                    self.fragments(builder, text, matchers, *options, limit)
+                    self.fragments(builder, name, text, matchers, *options, limit)
                 } else if matchers.iter().any(|m| m.matches(text)) {
                     // A keyword matches as a whole value.
                     vec![format!("{}{text}{}", self.spec.pre_tag, self.spec.post_tag)]
@@ -181,17 +183,28 @@ impl Highlighter {
     fn fragments(
         &self,
         builder: &QueryBuilder,
+        name: &str,
         text: &str,
         matchers: &[Matcher],
         options: FieldOptions,
         limit: usize,
     ) -> Vec<String> {
-        let spans: Vec<(usize, usize)> = builder
-            .token_spans(text)
+        let mut found: Vec<(usize, usize)> = builder
+            .token_spans(name, text)
             .into_iter()
             .filter(|(_, _, word)| matchers.iter().any(|m| m.matches(word)))
             .map(|(from, to, _)| (from, to))
+            .filter(|(from, to)| from < to && text.is_char_boundary(*from) && text.is_char_boundary(*to))
             .collect();
+        // Analyzers that emit phrases or prefixes give overlapping ranges.
+        found.sort_unstable();
+        let mut spans: Vec<(usize, usize)> = Vec::with_capacity(found.len());
+        for (from, to) in found {
+            match spans.last_mut() {
+                Some(last) if from <= last.1 => last.1 = last.1.max(to),
+                _ => spans.push((from, to)),
+            }
+        }
         if spans.is_empty() {
             return Vec::new();
         }
@@ -262,7 +275,7 @@ fn collect(builder: &QueryBuilder, dsl: &Value, wanted: &mut HashMap<String, Vec
             list.push(Matcher::Exact(text));
             return;
         }
-        let tokens = builder.tokens(&text);
+        let tokens = builder.tokens(name, &text);
         let last = tokens.len().saturating_sub(1);
         for (i, (_, word)) in tokens.into_iter().enumerate() {
             let edits = fuzziness.edits(&word);

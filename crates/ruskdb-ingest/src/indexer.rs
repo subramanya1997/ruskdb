@@ -49,6 +49,8 @@ pub struct CommitReport {
 pub(crate) struct IndexerContext {
     pub index: String,
     pub schema: Schema,
+    /// The index's analyzers, which tantivy needs to index text.
+    pub tokenizers: tantivy::tokenizer::TokenizerManager,
     pub storage: Storage,
     pub metastore: Metastore,
     pub config: IngestConfig,
@@ -165,7 +167,8 @@ fn open(ctx: &IndexerContext) -> Result<Pending> {
     std::fs::create_dir_all(&ctx.config.data_dir).map_err(|e| err(&e))?;
     let dir =
         tempfile::Builder::new().prefix("indexing-").tempdir_in(&ctx.config.data_dir).map_err(|e| err(&e))?;
-    let index = Index::create_in_dir(dir.path(), ctx.schema.clone()).map_err(|e| err(&e))?;
+    let mut index = Index::create_in_dir(dir.path(), ctx.schema.clone()).map_err(|e| err(&e))?;
+    index.set_tokenizers(ctx.tokenizers.clone());
     let writer: IndexWriter = index
         .writer_with_num_threads(ctx.config.writer_threads, ctx.config.writer_memory_bytes)
         .map_err(|e| err(&e))?;

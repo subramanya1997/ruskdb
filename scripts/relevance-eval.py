@@ -17,6 +17,8 @@ them as a comparison between engines or between templates.
 Templates (how the typed text becomes a query):
   basic   bool/should of match and term clauses; no boosts, typos or prefixes
   rich    multi_match with field boosts and fuzziness, prefix and phrase clauses
+  analyzed  the same, through sub-fields with stemming, synonyms and
+            part-number analyzers
 
 Per engine, <NAME>_AUTH sets the Authorization header. EVAL_SAMPLE (default
 300) sets how many products are sampled.
@@ -99,7 +101,27 @@ def rich(text):
     ]}}
 
 
-TEMPLATES = {"basic": basic, "rich": rich}
+def analyzed(text):
+    """For an index whose sub-fields carry stemming, synonyms and part-number
+    analyzers (the names are those of the catalogue this was written for)."""
+    return {"bool": {"should": [
+        {"multi_match": {"query": text, "type": "best_fields", "tie_breaker": 0.3, "fuzziness": "AUTO",
+                         "fields": ["short_desc^3", "short_desc.full_text^2", "long_desc.full_text",
+                                    "master_search", "part_number_search^2"]}},
+        {"match": {"short_desc.synonym": {"query": text, "boost": 2}}},
+        {"match_phrase": {"short_desc": {"query": text, "slop": 2, "boost": 2}}},
+        {"match": {"part_number_search": {"query": text, "operator": "and", "boost": 10}}},
+        {"match": {"part_number.text": {"query": text, "boost": 8}}},
+        {"match": {"manufacturer_part_number.text": {"query": text, "boost": 8}}},
+        {"match": {"part_number.ngram": {"query": text, "boost": 40}}},
+        {"match": {"manufacturer_part_number.ngram": {"query": text, "boost": 40}}},
+        {"term": {"part_number.normalized": {"value": text, "boost": 60}}},
+        {"term": {"manufacturer_part_number.normalized": {"value": text, "boost": 60}}},
+        {"term": {"upc": {"value": text, "boost": 60}}},
+    ]}}
+
+
+TEMPLATES = {"basic": basic, "rich": rich, "analyzed": analyzed}
 
 
 def top_ids(url, auth, index, query):

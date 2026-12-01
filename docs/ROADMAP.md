@@ -94,11 +94,17 @@ From the side-by-side benchmark. The first round took broad queries from 4-20x b
 
 Goal: relevance features a search product needs, all changeable without reindexing where possible.
 
-- [ ] `ruskdb-analysis`: analyzers declared in index settings; standard, whitespace, keyword, ngram, edge-ngram tokenizers
-- [ ] Filters: lowercase, ASCII folding, stop words, stemming, length
-- [ ] `search_analyzer` and multi-fields
-- [ ] Synonym sets stored in the bucket, `_synonyms` API, Solr and WordNet formats
-- [ ] Query-time synonym expansion, including multi-word synonyms as phrases, scored as one term
+- [x] `ruskdb-analysis`: analyzers declared in index settings; standard, whitespace, keyword, letter, ngram, edge-ngram and path tokenizers
+- [x] Character filters (`mapping`, `pattern_replace`) with offsets kept for highlighting
+- [x] Filters: lowercase, ASCII folding, stop words, stemming, length, unique, shingle, ngram, edge-ngram, word delimiter, trim, reverse
+- [x] `search_analyzer`, `normalizer` and multi-fields
+- [x] Query-time synonym expansion from the analyzer's synonym filter, including multi-word synonyms as phrases
+- [x] Tokens at one position (a word and its shingles or prefixes) scored as one word
+- [x] A real catalogue's Elasticsearch mapping (61 fields, 90 sub-fields, 24 analyzers) imports unchanged
+- [ ] Synonym sets stored in the bucket with a `_synonyms` API, so they change without recreating the index
+- [ ] Light English stemmer (the standard one stands in for it); other stop-word sets than English
+- [ ] Field length that does not count shingles and prefixes, as Lucene discounts them
+- [ ] Index-time synonyms; `_analyze`
 - [x] `fuzzy` and `fuzziness`, `match_phrase` with slop, `match_phrase_prefix`, `multi_match`, `dis_max`, `constant_score`
 - [x] Fuzzy matches scored like the words they expand to, with blended frequencies, cached per segment
 - [x] Highlighting and field boosts (`boost` on clauses, `name^3` in `multi_match`)

@@ -2,6 +2,7 @@
 
 use std::ops::Bound;
 
+use ruskdb_analysis::Piece;
 use ruskdb_common::{Error, FieldType, Result};
 use ruskdb_split::{DocMapper, parse_date_micros};
 use serde_json::{Map, Value};
@@ -17,7 +18,7 @@ use tantivy::{DateTime, Term};
 /// Builds queries for one index. Cheap to share; build once per mapping.
 pub struct QueryBuilder {
     mapper: DocMapper,
-    tokenizers: TokenizerManager,
+    /// For text fields that name no analyzer of their own.
     analyzer: TextAnalyzer,
 }
 
@@ -226,25 +227,29 @@ pub(crate) fn scalar_text(v: &Value) -> Result<String> {
 
 impl QueryBuilder {
     pub fn new(mapper: DocMapper) -> Self {
-        let tokenizers = TokenizerManager::default();
-        let analyzer = tokenizers.get("default").expect("tantivy registers a default tokenizer");
-        Self { mapper, tokenizers, analyzer }
+        let analyzer = mapper.tokenizers().get("default").expect("tantivy registers a default tokenizer");
+        Self { mapper, analyzer }
     }
 
     pub fn mapper(&self) -> &DocMapper {
         &self.mapper
     }
 
+    /// Tantivy's tokenizers plus this index's analyzers.
     pub fn tokenizers(&self) -> &TokenizerManager {
-        &self.tokenizers
+        self.mapper.tokenizers()
     }
 
     fn field(&self, name: &str) -> Result<(Field, FieldType)> {
         self.mapper.field(name).ok_or_else(|| bad(format!("no mapping found for field [{name}]")))
     }
 
-    /// Each token of `text` with the byte range it came from.
-    pub(crate) fn token_spans(&self, text: &str) -> Vec<(usize, usize, String)> {
+    /// Each token of a value of field `name`, as it was indexed, with the
+    /// byte range it came from.
+    pub(crate) fn token_spans(&self, name: &str, text: &str) -> Vec<(usize, usize, String)> {
+        if let Some(analyzer) = self.mapper.index_analyzer(name) {
+            return analyzer.analyze(text).into_iter().map(|t| (t.start, t.end, t.text)).collect();
+        }
         let mut analyzer = self.analyzer.clone();
         let mut stream = analyzer.token_stream(text);
         let mut out = Vec::new();
@@ -258,8 +263,10 @@ impl QueryBuilder {
     /// boost and `*` matches any characters; with no list, every text field.
     /// Names that are not mapped are ignored, as in Elasticsearch.
     pub(crate) fn expand_fields(&self, spec: Option<&Value>) -> Result<Vec<(String, f32)>> {
-        let all_text =
-            || self.mapper.fields().filter(|(_, t)| *t == FieldType::Text).map(|(n, _)| (n.to_string(), 1.0));
+        let all_text = || {
+            let top_level_text = self.mapper.fields().filter(|(_, t, sub)| *t == FieldType::Text && !sub);
+            top_level_text.map(|(n, ..)| (n.to_string(), 1.0))
+        };
         let items = match spec {
             None | Some(Value::Null) => return Ok(all_text().collect()),
             Some(Value::Array(items)) => items.clone(),
@@ -278,12 +285,8 @@ impl QueryBuilder {
             };
             let before = out.len();
             if pattern.contains('*') {
-                out.extend(
-                    self.mapper
-                        .fields()
-                        .filter(|(n, _)| glob_matches(pattern, n))
-                        .map(|(n, _)| (n.to_string(), boost)),
-                );
+                let matching = self.mapper.fields().filter(|(n, ..)| glob_matches(pattern, n));
+                out.extend(matching.map(|(n, ..)| (n.to_string(), boost)));
             } else if self.mapper.field(pattern).is_some() {
                 out.push((pattern.to_string(), boost));
             }
@@ -297,7 +300,11 @@ impl QueryBuilder {
         Ok(out)
     }
 
-    pub(crate) fn tokens(&self, text: &str) -> Vec<(usize, String)> {
+    /// The words of a query on field `name`, with their positions.
+    pub(crate) fn tokens(&self, name: &str, text: &str) -> Vec<(usize, String)> {
+        if let Some(analyzer) = self.mapper.search_analyzer(name) {
+            return analyzer.analyze(text).into_iter().map(|t| (t.position, t.text)).collect();
+        }
         let mut analyzer = self.analyzer.clone();
         let mut stream = analyzer.token_stream(text);
         let mut out = Vec::new();
@@ -307,12 +314,33 @@ impl QueryBuilder {
         out
     }
 
+    /// The words of a query on field `name`, with the alternatives the
+    /// field's synonyms allow.
+    pub(crate) fn pieces(&self, name: &str, text: &str) -> Vec<Piece> {
+        match self.mapper.search_analyzer(name) {
+            Some(analyzer) => analyzer.analyze_query(text),
+            None => {
+                let tokens = self.tokens(name, text).into_iter();
+                tokens.map(|(position, text)| Piece::Word { position, text }).collect()
+            }
+        }
+    }
+
+    /// A keyword value as it is indexed.
+    fn keyword(&self, name: &str, text: String) -> String {
+        match self.mapper.normalizer(name) {
+            Some(normalizer) => normalizer.normalize(&text),
+            None => text,
+        }
+    }
+
     /// An exact-value term for a field, coerced to the field's type.
     fn term(&self, name: &str, value: &Value) -> Result<Term> {
         let (field, field_type) = self.field(name)?;
         let invalid = || bad(format!("value {value} is not valid for field [{name}]"));
         Ok(match field_type {
-            FieldType::Text | FieldType::Keyword => Term::from_field_text(field, &scalar_text(value)?),
+            FieldType::Text => Term::from_field_text(field, &scalar_text(value)?),
+            FieldType::Keyword => Term::from_field_text(field, &self.keyword(name, scalar_text(value)?)),
             FieldType::Long => {
                 let n = value
                     .as_i64()
@@ -384,11 +412,11 @@ impl QueryBuilder {
                 let plain = options.is_none_or(|o| o.get("fuzziness").is_none_or(Value::is_null));
                 let tokens = match self.field(name) {
                     Ok((field, FieldType::Text)) => {
-                        let tokens = scalar_text(value).map(|t| self.tokens(&t)).unwrap_or_default();
-                        if let ([(_, only)], true) = (&tokens[..], plain) {
-                            return CountPlan::Term(Term::from_field_text(field, only));
+                        let pieces = scalar_text(value).map(|t| self.pieces(name, &t)).unwrap_or_default();
+                        if let ([Piece::Word { text, .. }], true) = (&pieces[..], plain) {
+                            return CountPlan::Term(Term::from_field_text(field, text));
                         }
-                        tokens.len()
+                        pieces.len()
                     }
                     Ok((_, FieldType::Date)) | Err(_) => 1,
                     Ok(_) => match self.term(name, value) {
@@ -579,20 +607,82 @@ impl QueryBuilder {
             return self.exact(name, value);
         }
         let occur = if options.conjunction { Occur::Must } else { Occur::Should };
-        let tokens = self.tokens(&scalar_text(value)?);
-        let last = tokens.len().saturating_sub(1);
-        let mut clauses: Vec<(Occur, Box<dyn Query>)> = tokens
-            .into_iter()
+        // Tokens an analyzer puts in the same place (a word and the phrases
+        // or prefixes that start with it) are one step of the query.
+        let mut steps: Vec<Vec<Piece>> = Vec::new();
+        let mut previous = None;
+        for piece in self.pieces(name, &scalar_text(value)?) {
+            let position = match &piece {
+                Piece::Word { position, .. } | Piece::Any { position, .. } => *position,
+            };
+            match steps.last_mut() {
+                Some(step) if previous == Some(position) => step.push(piece),
+                _ => steps.push(vec![piece]),
+            }
+            previous = Some(position);
+        }
+        let last = steps.len().saturating_sub(1);
+        let term = |text: &str| Term::from_field_text(field, text);
+        let word = |text: &str| -> Box<dyn Query> {
+            Box::new(TermQuery::new(term(text), IndexRecordOption::WithFreqs))
+        };
+        // One piece on its own. `first` is false for the extra tokens of a
+        // step, which are never typed text and so are matched as they are.
+        let single = |piece: &Piece, first: bool, is_last: bool| -> Box<dyn Query> {
+            match piece {
+                Piece::Word { text, .. } => {
+                    let edits = if first { options.fuzziness.edits(text) } else { 0 };
+                    match (first && prefix_last && is_last, edits) {
+                        (true, _) => Box::new(FuzzyTermQuery::new_prefix(term(text), edits, true)),
+                        (false, 0) => word(text),
+                        // Near misses score like the words they turn out to
+                        // be, a little lower per edit, so exact matches
+                        // rank first.
+                        (false, _) => Box::new(crate::fuzzy::ScoredFuzzyQuery::new(term(text), edits)),
+                    }
+                }
+                // Synonyms: the best of the ways to say it. One of several
+                // words must appear as a phrase.
+                Piece::Any { alternatives, .. } => {
+                    let each = alternatives.iter().map(|words| match &words[..] {
+                        [(_, only)] => word(only),
+                        words => {
+                            let terms = words.iter().map(|(at, w)| (*at, term(w)));
+                            Box::new(crate::phrase::PrunedPhraseQuery::new(terms.collect())) as Box<dyn Query>
+                        }
+                    });
+                    Box::new(DisjunctionMaxQuery::new(each.collect()))
+                }
+            }
+        };
+        let mut clauses: Vec<(Occur, Box<dyn Query>)> = steps
+            .iter()
             .enumerate()
-            .map(|(position, (_, text))| {
-                let term = Term::from_field_text(field, &text);
-                let edits = options.fuzziness.edits(&text);
-                let query: Box<dyn Query> = match (prefix_last && position == last, edits) {
-                    (true, _) => Box::new(FuzzyTermQuery::new_prefix(term, edits, true)),
-                    (false, 0) => Box::new(TermQuery::new(term, IndexRecordOption::WithFreqs)),
-                    // Near misses score like the words they turn out to be,
-                    // a little lower per edit, so exact matches rank first.
-                    (false, _) => Box::new(crate::fuzzy::ScoredFuzzyQuery::new(term, edits)),
+            .map(|(index, step)| {
+                let is_last = index == last;
+                let plain: Vec<Term> = step
+                    .iter()
+                    .filter_map(|piece| match piece {
+                        Piece::Word { text, .. } => Some(term(text)),
+                        Piece::Any { .. } => None,
+                    })
+                    .collect();
+                let query: Box<dyn Query> = match &step[..] {
+                    [only] => single(only, true, is_last),
+                    // All plain tokens: scored together as one word, so a
+                    // rare phrase is not mistaken for a rare word.
+                    _ if plain.len() == step.len() => {
+                        let together: Box<dyn Query> = Box::new(crate::fuzzy::SameWordQuery::new(plain));
+                        let typed = single(&step[0], true, is_last);
+                        match (options.fuzziness.edits(step_text(&step[0])), prefix_last && is_last) {
+                            (0, false) => together,
+                            _ => Box::new(DisjunctionMaxQuery::new(vec![together, typed])),
+                        }
+                    }
+                    step => {
+                        let each = step.iter().enumerate().map(|(i, piece)| single(piece, i == 0, is_last));
+                        Box::new(DisjunctionMaxQuery::new(each.collect()))
+                    }
                 };
                 (occur, query)
             })
@@ -617,7 +707,7 @@ impl QueryBuilder {
             return self.exact(name, value);
         }
         let mut terms: Vec<(usize, Term)> = self
-            .tokens(&scalar_text(value)?)
+            .tokens(name, &scalar_text(value)?)
             .into_iter()
             .map(|(position, text)| (position, Term::from_field_text(field, &text)))
             .collect();
@@ -643,7 +733,7 @@ impl QueryBuilder {
             return Err(bad(format!("[match_phrase_prefix] needs a text field, [{name}] is not one")));
         }
         let mut terms: Vec<(usize, Term)> = self
-            .tokens(&scalar_text(value)?)
+            .tokens(name, &scalar_text(value)?)
             .into_iter()
             .map(|(position, text)| (position, Term::from_field_text(field, &text)))
             .collect();
@@ -709,7 +799,7 @@ impl QueryBuilder {
         let text = scalar_text(value)?;
         Ok(match self.field(name)?.1 {
             FieldType::Text => text.to_lowercase(),
-            FieldType::Keyword => text,
+            FieldType::Keyword => self.keyword(name, text),
             _ => return Err(bad(format!("field [{name}] must be text or keyword for this query"))),
         })
     }
@@ -809,7 +899,7 @@ impl QueryBuilder {
         } else {
             names.iter().map(|n| self.field(n).map(|(f, _)| f)).collect::<Result<Vec<_>>>()?
         };
-        let mut parser = QueryParser::new(self.mapper.schema().clone(), defaults, self.tokenizers.clone());
+        let mut parser = QueryParser::new(self.mapper.schema().clone(), defaults, self.tokenizers().clone());
         if body
             .get("default_operator")
             .and_then(Value::as_str)
@@ -818,6 +908,14 @@ impl QueryBuilder {
             parser.set_conjunction_by_default();
         }
         parser.parse_query(text).map_err(|e| bad(format!("failed to parse query_string [{text}]: {e}")))
+    }
+}
+
+/// The text of a piece, when it is a single word.
+fn step_text(piece: &Piece) -> &str {
+    match piece {
+        Piece::Word { text, .. } => text,
+        Piece::Any { .. } => "",
     }
 }
 

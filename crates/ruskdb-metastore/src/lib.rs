@@ -235,11 +235,10 @@ impl Metastore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ruskdb_common::Mapping;
     use ruskdb_storage::StorageOptions;
 
     fn config(name: &str) -> IndexConfig {
-        IndexConfig { name: name.into(), mapping: Mapping::default(), timestamp_field: None }
+        IndexConfig { name: name.into(), ..IndexConfig::default() }
     }
 
     fn split(id: &str) -> SplitMeta {

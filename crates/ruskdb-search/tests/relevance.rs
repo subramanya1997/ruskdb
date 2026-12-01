@@ -261,3 +261,166 @@ async fn highlighting_marks_what_matched() {
 
     assert!(c.search("products", json!({ "highlight": { "fields": 3 } })).await.is_err());
 }
+
+/// A catalogue whose fields are analyzed the way a real one is: stemming,
+/// stop words, trade synonyms, sizes written several ways, part numbers
+/// findable by any piece, and prefixes for typing.
+async fn analyzed_catalogue() -> TestCluster {
+    let config: ruskdb_common::IndexConfig = serde_json::from_value(json!({
+        "name": "parts",
+        "analysis": {
+            "char_filter": {
+                "sizes": { "type": "mapping", "mappings": ["1-1/2 => 1.5", "1/2 => 0.5", "\" => inch"] }
+            },
+            "filter": {
+                "stems": { "type": "stemmer", "language": "light_english" },
+                "trade": { "type": "synonym_graph", "synonyms": [
+                    "sharkbite, push fit, push to connect", "vlv => valve"
+                ] },
+                "prefixes": { "type": "edge_ngram", "min_gram": 2, "max_gram": 10 },
+                "pieces": { "type": "word_delimiter_graph", "preserve_original": true, "catenate_all": true,
+                            "split_on_numerics": false, "split_on_case_change": false }
+            },
+            "analyzer": {
+                "text": { "tokenizer": "standard", "char_filter": ["sizes"], "filter": ["lowercase", "stop", "stems"] },
+                "text_search": { "tokenizer": "standard", "char_filter": ["sizes"],
+                                 "filter": ["lowercase", "trade", "stop", "stems"] },
+                "typing": { "tokenizer": "standard", "filter": ["lowercase", "prefixes"] },
+                "typed": { "tokenizer": "standard", "filter": ["lowercase"] },
+                "part": { "tokenizer": "keyword", "filter": ["lowercase", "pieces"] }
+            },
+            "normalizer": { "plain": { "type": "custom", "filter": ["lowercase", "asciifolding"] } }
+        },
+        "mapping": { "properties": {
+            "name": { "type": "text", "analyzer": "text", "search_analyzer": "text_search", "fields": {
+                "typing": { "type": "text", "analyzer": "typing", "search_analyzer": "typed" },
+                "plain": { "type": "text" }
+            } },
+            "brand": { "type": "keyword", "normalizer": "plain", "fields": { "raw": { "type": "keyword" } } },
+            "part_number": { "type": "keyword", "fields": { "pieces": { "type": "text", "analyzer": "part" } } }
+        } }
+    }))
+    .unwrap();
+    let cluster = TestCluster::new();
+    cluster.create_index(config).await;
+    let product = |id: &str, name: &str, brand: &str, part: &str| json!({ "_id": id, "name": name, "brand": brand, "part_number": part });
+    let docs = [
+        product("ball", "Brass ball valves, 1-1/2\" full port", "Apollo", "77CLF-105-01"),
+        product("coupling", "SharkBite coupling 1/2 inch", "SharkBite", "U008LFA"),
+        product("tee", "Push to connect tee for the fitting of pipes", "Café Brass", "PTC-TEE-34"),
+        product("elbow", "Copper elbows", "Nibco", "607-12"),
+    ];
+    cluster.ingest_docs("parts", &docs[..2]).await.unwrap();
+    cluster.ingest_docs("parts", &docs[2..]).await.unwrap();
+    cluster
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn analyzers_decide_what_matches() {
+    let c = analyzed_catalogue().await;
+    let found = |query: Value| {
+        let c = &c;
+        async move {
+            let mut ids = c.search_ids("parts", json!({ "query": query })).await;
+            ids.sort();
+            ids
+        }
+    };
+    // Stemming: singular finds plural and the other way round.
+    assert_eq!(found(json!({ "match": { "name": "valve" } })).await, ["ball"]);
+    assert_eq!(found(json!({ "match": { "name": "elbow fittings" } })).await, ["elbow", "tee"]);
+    // The sub-field without an analyzer still matches only what was written.
+    assert!(found(json!({ "match": { "name.plain": "valve" } })).await.is_empty());
+    assert_eq!(found(json!({ "match": { "name.plain": "valves" } })).await, ["ball"]);
+    // Stop words are not searched for.
+    assert!(found(json!({ "match": { "name": "the for of" } })).await.is_empty());
+
+    // Sizes written differently meet in the middle.
+    assert_eq!(found(json!({ "match": { "name": "1-1/2\"" } })).await, ["ball"]);
+    assert_eq!(found(json!({ "match": { "name": "1.5inch" } })).await, ["ball"]);
+    assert_eq!(found(json!({ "match": { "name": "0.5" } })).await, ["coupling"]);
+
+    // Synonyms, applied to the query: a brand name finds the generic
+    // phrase, the phrase finds the brand, and an abbreviation is replaced.
+    assert_eq!(found(json!({ "match": { "name": "sharkbite" } })).await, ["coupling", "tee"]);
+    assert_eq!(found(json!({ "match": { "name": "push fit" } })).await, ["coupling", "tee"]);
+    assert_eq!(found(json!({ "match": { "name": "brass vlv" } })).await, ["ball"]);
+    // A synonym with several words must appear as a phrase: "push" or
+    // "connect" alone in a name is not enough.
+    assert_eq!(
+        found(json!({ "match": { "name": { "query": "sharkbite tee", "operator": "and" } } })).await,
+        ["tee"]
+    );
+    let through_multi = json!({ "multi_match": { "query": "vlv", "fields": ["name", "name.plain"] } });
+    assert_eq!(found(through_multi).await, ["ball"]);
+
+    // Prefixes are indexed for typing; the query is not cut up.
+    assert_eq!(found(json!({ "match": { "name.typing": "cou" } })).await, ["coupling"]);
+    assert_eq!(
+        found(json!({ "match": { "name.typing": { "query": "bra val", "operator": "and" } } })).await,
+        ["ball"]
+    );
+
+    // Part numbers by any piece, or run together.
+    for typed in ["77clf-105-01", "77CLF", "105", "77clf10501"] {
+        assert_eq!(found(json!({ "match": { "part_number.pieces": typed } })).await, ["ball"], "{typed}");
+    }
+    assert_eq!(found(json!({ "term": { "part_number": "77CLF-105-01" } })).await, ["ball"]);
+
+    // Normalized keywords ignore case and accents, in terms and prefixes;
+    // the raw sub-field does not.
+    assert_eq!(found(json!({ "term": { "brand": "CAFE BRASS" } })).await, ["tee"]);
+    assert_eq!(found(json!({ "terms": { "brand": ["apollo", "NIBCO"] } })).await, ["ball", "elbow"]);
+    assert_eq!(found(json!({ "prefix": { "brand": "Shark" } })).await, ["coupling"]);
+    assert!(found(json!({ "term": { "brand.raw": "apollo" } })).await.is_empty());
+    assert_eq!(found(json!({ "term": { "brand.raw": "Apollo" } })).await, ["ball"]);
+
+    // Facets on a normalized keyword count the normalized values.
+    let facets = c
+        .search("parts", json!({ "size": 0, "aggs": { "brands": { "terms": { "field": "brand" } } } }))
+        .await
+        .unwrap()
+        .to_json("parts");
+    let keys: Vec<&str> = facets["aggregations"]["brands"]["buckets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|b| b["key"].as_str())
+        .collect();
+    assert!(keys.contains(&"cafe brass") && keys.contains(&"apollo"), "{keys:?}");
+
+    // Highlighting marks the words as written, whatever form matched.
+    let response = c
+        .search(
+            "parts",
+            json!({ "query": { "match": { "name": "valve 1.5inch" } },
+                    "highlight": { "fields": { "name": {} } } }),
+        )
+        .await
+        .unwrap()
+        .to_json("parts");
+    let hits = response["hits"]["hits"].as_array().unwrap();
+    let ball = hits.iter().find(|h| h["_id"] == "ball").unwrap();
+    assert_eq!(ball["highlight"]["name"][0], "Brass ball <em>valves</em>, <em>1-1/2\"</em> full port");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bad_analysis_settings_are_refused() {
+    let refuse = |config: Value| {
+        let config: ruskdb_common::IndexConfig = serde_json::from_value(config).unwrap();
+        ruskdb_split::DocMapper::new(&config).err().map(|e| e.to_string()).unwrap_or_default()
+    };
+    let field = |mapping: Value| json!({ "name": "x", "mapping": { "properties": { "f": mapping } } });
+    assert!(
+        refuse(field(json!({ "type": "text", "analyzer": "nope" })))
+            .contains("analyzer [nope] is not defined")
+    );
+    assert!(refuse(field(json!({ "type": "keyword", "analyzer": "standard" }))).contains("only for text"));
+    assert!(refuse(field(json!({ "type": "text", "normalizer": "lowercase" }))).contains("only for keyword"));
+    assert!(
+        refuse(field(json!({ "type": "text", "fields": { "a.b": { "type": "keyword" } } })))
+            .contains("plain name")
+    );
+    // Built-in analyzers need no settings.
+    assert_eq!(refuse(field(json!({ "type": "text", "analyzer": "english" }))), "");
+}
