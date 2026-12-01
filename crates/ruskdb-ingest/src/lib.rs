@@ -214,6 +214,7 @@ impl IngestService {
             index: index.to_string(),
             schema: mapper.schema().clone(),
             tokenizers: mapper.tokenizers().clone(),
+            settings: mapper.index_settings(),
             storage: self.inner.storage.clone(),
             metastore: self.inner.metastore.clone(),
             config: self.inner.config.clone(),

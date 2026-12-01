@@ -2,7 +2,7 @@
 
 use std::ops::Bound;
 
-use ruskdb_analysis::Piece;
+use ruskdb_analysis::{Expansion, Piece};
 use ruskdb_common::{Error, FieldType, Result};
 use ruskdb_split::{DocMapper, parse_date_micros};
 use serde_json::{Map, Value};
@@ -248,7 +248,7 @@ impl QueryBuilder {
     /// byte range it came from.
     pub(crate) fn token_spans(&self, name: &str, text: &str) -> Vec<(usize, usize, String)> {
         if let Some(analyzer) = self.mapper.index_analyzer(name) {
-            return analyzer.analyze(text).into_iter().map(|t| (t.start, t.end, t.text)).collect();
+            return analyzer.words(text).into_iter().map(|t| (t.start, t.end, t.text)).collect();
         }
         let mut analyzer = self.analyzer.clone();
         let mut stream = analyzer.token_stream(text);
@@ -303,7 +303,7 @@ impl QueryBuilder {
     /// The words of a query on field `name`, with their positions.
     pub(crate) fn tokens(&self, name: &str, text: &str) -> Vec<(usize, String)> {
         if let Some(analyzer) = self.mapper.search_analyzer(name) {
-            return analyzer.analyze(text).into_iter().map(|t| (t.position, t.text)).collect();
+            return analyzer.words(text).into_iter().map(|t| (t.position, t.text)).collect();
         }
         let mut analyzer = self.analyzer.clone();
         let mut stream = analyzer.token_stream(text);
@@ -413,7 +413,8 @@ impl QueryBuilder {
                 let tokens = match self.field(name) {
                     Ok((field, FieldType::Text)) => {
                         let pieces = scalar_text(value).map(|t| self.pieces(name, &t)).unwrap_or_default();
-                        if let ([Piece::Word { text, .. }], true) = (&pieces[..], plain) {
+                        let as_indexed = self.mapper.index_expansion(name).is_none();
+                        if let ([Piece::Word { text, .. }], true, true) = (&pieces[..], plain, as_indexed) {
                             return CountPlan::Term(Term::from_field_text(field, text));
                         }
                         pieces.len()
@@ -623,6 +624,55 @@ impl QueryBuilder {
         }
         let last = steps.len().saturating_sub(1);
         let term = |text: &str| Term::from_field_text(field, text);
+        let index_expansion = self.mapper.index_expansion(name);
+        let search_expansion = self.mapper.search_expansion(name);
+        // Phrases of adjacent typed words, for analyzers that make them.
+        // The index holds words and positions, so a phrase token is found
+        // as those words side by side.
+        let phrases = |min: usize, max: usize| -> Vec<Box<dyn Query>> {
+            let mut out: Vec<Box<dyn Query>> = Vec::new();
+            let mut run: Vec<(usize, &str)> = Vec::new();
+            let mut flush = |run: &mut Vec<(usize, &str)>| {
+                for start in 0..run.len() {
+                    for size in min.max(2)..=max.min(run.len() - start) {
+                        let terms = run[start..start + size].iter().enumerate();
+                        let terms: Vec<(usize, Term)> =
+                            terms.map(|(at, (_, text))| (at, term(text))).collect();
+                        out.push(Box::new(crate::phrase::PrunedPhraseQuery::new(terms)));
+                    }
+                }
+                run.clear();
+            };
+            for step in &steps {
+                match &step[..] {
+                    [Piece::Word { position, text }]
+                        if run.last().is_none_or(|(p, _)| p + 1 == *position) =>
+                    {
+                        run.push((*position, text));
+                    }
+                    [Piece::Word { position, text }] => {
+                        flush(&mut run);
+                        run.push((*position, text));
+                    }
+                    _ => flush(&mut run),
+                }
+            }
+            flush(&mut run);
+            out
+        };
+        // Indexed as phrases only: the typed words count only side by side.
+        if let Some(Expansion::Shingle { min, max, unigrams: false }) = index_expansion {
+            let wanted = match search_expansion {
+                Some(Expansion::Shingle { min: typed_min, max: typed_max, .. }) => {
+                    phrases(min.max(typed_min), max.min(typed_max))
+                }
+                _ => Vec::new(),
+            };
+            return Ok(match wanted.len() {
+                0 => Box::new(EmptyQuery),
+                _ => Box::new(BooleanQuery::new(wanted.into_iter().map(|q| (occur, q)).collect())),
+            });
+        }
         let word = |text: &str| -> Box<dyn Query> {
             Box::new(TermQuery::new(term(text), IndexRecordOption::WithFreqs))
         };
@@ -630,6 +680,26 @@ impl QueryBuilder {
         // step, which are never typed text and so are matched as they are.
         let single = |piece: &Piece, first: bool, is_last: bool| -> Box<dyn Query> {
             match piece {
+                // The field's documents were analyzed into prefixes of each
+                // word. They are not stored: a word matches when the typed
+                // text is a prefix of it, of a length the analyzer makes.
+                Piece::Word { text, .. } if matches!(index_expansion, Some(Expansion::Prefix { .. })) => {
+                    let Some(Expansion::Prefix { min, max }) = index_expansion else { unreachable!() };
+                    let length = text.chars().count();
+                    let typed: Option<String> = match search_expansion {
+                        // The query is cut into prefixes too, so sharing
+                        // the shortest one is enough.
+                        Some(Expansion::Prefix { min: typed_min, .. }) => {
+                            let shortest = min.max(typed_min);
+                            (length >= shortest).then(|| text.chars().take(shortest).collect())
+                        }
+                        _ => (min..=max).contains(&length).then(|| text.clone()),
+                    };
+                    match typed {
+                        Some(prefix) => Box::new(crate::fuzzy::ScoredFuzzyQuery::prefix(term(&prefix))),
+                        None => Box::new(EmptyQuery),
+                    }
+                }
                 Piece::Word { text, .. } => {
                     let edits = if first { options.fuzziness.edits(text) } else { 0 };
                     match (first && prefix_last && is_last, edits) {
@@ -691,13 +761,31 @@ impl QueryBuilder {
             Some(minimum) if !options.conjunction => minimum.required(clauses.len()),
             _ => 0,
         };
-        Ok(match clauses.len() {
+        let matching: Box<dyn Query> = match clauses.len() {
             // Text that analyzes to nothing matches nothing, as in Elasticsearch.
-            0 => Box::new(EmptyQuery),
+            0 => return Ok(Box::new(EmptyQuery)),
             1 => clauses.pop().expect("length checked").1,
             _ if required > 1 => Box::new(BooleanQuery::with_minimum_required_clauses(clauses, required)),
             _ => Box::new(BooleanQuery::new(clauses)),
-        })
+        };
+        // Indexed as words and phrases, and searched the same way: typed
+        // words that stand side by side in a document count for more, as
+        // their phrase tokens would have. They select nothing on their own.
+        let adjacent = match (index_expansion, search_expansion) {
+            (
+                Some(Expansion::Shingle { min, max, unigrams: true }),
+                Some(Expansion::Shingle { min: typed_min, max: typed_max, .. }),
+            ) => phrases(min.max(typed_min), max.min(typed_max)),
+            _ => Vec::new(),
+        };
+        if adjacent.is_empty() {
+            return Ok(matching);
+        }
+        let mut all: Vec<(Occur, Box<dyn Query>)> = vec![(Occur::Must, matching)];
+        all.extend(adjacent.into_iter().map(|phrase| {
+            (Occur::Should, Box::new(BoostQuery::new(phrase, ADJACENT_WORDS_BOOST)) as Box<dyn Query>)
+        }));
+        Ok(Box::new(BooleanQuery::new(all)))
     }
 
     /// The words of `value` next to each other, at most `slop` moves apart.
@@ -711,6 +799,9 @@ impl QueryBuilder {
             .into_iter()
             .map(|(position, text)| (position, Term::from_field_text(field, &text)))
             .collect();
+        // An analyzer may give several tokens for one word (a part number
+        // and its pieces). A phrase is of words: keep the first of each.
+        terms.dedup_by_key(|(position, _)| *position);
         Ok(match terms.len() {
             0 => Box::new(EmptyQuery),
             1 => {
@@ -910,6 +1001,10 @@ impl QueryBuilder {
         parser.parse_query(text).map_err(|e| bad(format!("failed to parse query_string [{text}]: {e}")))
     }
 }
+
+/// How much two typed words standing side by side in a document add to
+/// its score, as a share of the phrase's own score.
+const ADJACENT_WORDS_BOOST: f32 = 0.2;
 
 /// The text of a piece, when it is a single word.
 fn step_text(piece: &Piece) -> &str {

@@ -46,6 +46,7 @@ fn filters() {
             "stemmed": { "tokenizer": "standard", "filter": ["lowercase", "stops", "stems"] },
             "typing": { "tokenizer": "standard", "filter": ["lowercase", "asciifolding", "edges"] },
             "phrases": { "tokenizer": "standard", "filter": ["lowercase", "pairs"] },
+            "lowered": { "tokenizer": "standard", "filter": ["lowercase"] },
             "sized": { "tokenizer": "standard", "filter": ["short", "once"] },
             "part": { "tokenizer": "keyword", "filter": ["lowercase", "parts"] },
             "backwards": { "tokenizer": "keyword", "filter": ["lowercase", "reverse"] },
@@ -64,6 +65,18 @@ fn filters() {
     assert_eq!(words(&r, "backwards", "AB-12"), ["21-ba"]);
     assert_eq!(words(&r, "category", "Valves > Ball Valves"), ["Valves", "Valves > Ball Valves"]);
     assert_eq!(words(&r, "prefixes", "ball-va"), ["ba", "bal", "va"]);
+
+    // The final shingle or prefix filter is what an index leaves out.
+    let typing_analyzer = r.analyzer("typing").unwrap();
+    assert_eq!(typing_analyzer.expansion(), Some(crate::Expansion::Prefix { min: 2, max: 4 }));
+    let stored: Vec<String> = typing_analyzer.words("Café pipe").into_iter().map(|t| t.text).collect();
+    assert_eq!(stored, ["cafe", "pipe"]);
+    let phrases = r.analyzer("phrases").unwrap();
+    assert_eq!(phrases.expansion(), Some(crate::Expansion::Shingle { min: 2, max: 3, unigrams: true }));
+    assert_eq!(r.analyzer("stemmed").unwrap().expansion(), None);
+    // Analyzers that give the same words say so.
+    assert_eq!(phrases.identity(), r.analyzer("lowered").unwrap().identity());
+    assert_ne!(phrases.identity(), typing_analyzer.identity());
 
     // Tokens that stand in the same place share a position.
     let typing = r.analyzer("typing").unwrap().analyze("ab cd");

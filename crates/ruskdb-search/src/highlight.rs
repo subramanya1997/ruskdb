@@ -277,9 +277,12 @@ fn collect(builder: &QueryBuilder, dsl: &Value, wanted: &mut HashMap<String, Vec
         }
         let tokens = builder.tokens(name, &text);
         let last = tokens.len().saturating_sub(1);
+        // A field analyzed into prefixes matches words that start as typed.
+        let prefixes =
+            matches!(builder.mapper().index_expansion(name), Some(ruskdb_analysis::Expansion::Prefix { .. }));
         for (i, (_, word)) in tokens.into_iter().enumerate() {
             let edits = fuzziness.edits(&word);
-            list.push(match (prefix_last && i == last, edits) {
+            list.push(match ((prefix_last && i == last) || prefixes, edits) {
                 (true, _) => Matcher::Prefix(word),
                 (false, 0) => Matcher::Exact(word),
                 (false, _) => Matcher::Fuzzy(word, edits),

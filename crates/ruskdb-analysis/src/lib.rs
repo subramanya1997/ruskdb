@@ -83,11 +83,27 @@ fn strings(def: &Value, key: &str) -> Result<Vec<String>> {
     }
 }
 
+/// What an analyzer's last filter adds to each word. An index does not
+/// store these extra tokens: they can be answered from the words and their
+/// positions, which costs a fraction of the space.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Expansion {
+    /// Phrases of `min` to `max` adjacent words, with or without the words
+    /// themselves.
+    Shingle { min: usize, max: usize, unigrams: bool },
+    /// The first `min` to `max` characters of each word.
+    Prefix { min: usize, max: usize },
+}
+
 struct Inner {
     char_filters: Vec<CharFilter>,
     tokenizer: Tokenizer,
+    /// Every filter but a final shingle or edge n-gram one.
     filters: Vec<Filter>,
+    expansion: Option<(Expansion, Filter)>,
     synonyms: Option<SynonymMap>,
+    /// Two analyzers with the same identity give the same words.
+    identity: String,
 }
 
 /// A built analyzer. Cheap to clone.
@@ -101,11 +117,32 @@ impl std::fmt::Debug for Analyzer {
 }
 
 impl Analyzer {
-    /// The tokens of `text`, without synonym expansion.
+    /// Every token the analyzer defines for `text`, as Elasticsearch would
+    /// give them, without synonym expansion.
     pub fn analyze(&self, text: &str) -> Vec<Token> {
+        let tokens = self.words(text);
+        match &self.0.expansion {
+            Some((_, filter)) => filter.apply(tokens),
+            None => tokens,
+        }
+    }
+
+    /// The words of `text`: its tokens before a final shingle or edge
+    /// n-gram filter. This is what an index stores.
+    pub fn words(&self, text: &str) -> Vec<Token> {
+        self.run(text, true)
+    }
+
+    /// The same words, for indexing: their byte ranges are not mapped back
+    /// through character filters, which nothing reads at that point.
+    pub fn words_for_index(&self, text: &str) -> Vec<Token> {
+        self.run(text, false)
+    }
+
+    fn run(&self, text: &str, original_ranges: bool) -> Vec<Token> {
         let inner = &self.0;
         // `origin[i]` is the byte of `text` that byte `i` of `filtered` came from.
-        let (filtered, origin) = chars::apply(&inner.char_filters, text);
+        let (filtered, origin) = chars::apply(&inner.char_filters, text, original_ranges);
         let mut tokens = inner.tokenizer.tokenize(&filtered);
         for filter in &inner.filters {
             tokens = filter.apply(tokens);
@@ -126,9 +163,27 @@ impl Analyzer {
         tokens
     }
 
+    /// True when every value becomes tokens at one position: the whole
+    /// value, or pieces of it. Such a field has no phrases to find and no
+    /// length worth recording.
+    pub fn single_position(&self) -> bool {
+        matches!(self.0.tokenizer, Tokenizer::Keyword)
+    }
+
+    /// What the final filter adds to the words, if it is one an index
+    /// leaves out.
+    pub fn expansion(&self) -> Option<Expansion> {
+        self.0.expansion.as_ref().map(|(expansion, _)| *expansion)
+    }
+
+    /// Equal for analyzers that give the same words.
+    pub fn identity(&self) -> &str {
+        &self.0.identity
+    }
+
     /// The words of a query, with the alternatives its synonyms allow.
     pub fn analyze_query(&self, text: &str) -> Vec<Piece> {
-        let tokens = self.analyze(text);
+        let tokens = self.words(text);
         match &self.0.synonyms {
             Some(synonyms) => synonyms.expand(tokens),
             None => tokens.into_iter().map(|t| Piece::Word { position: t.position, text: t.text }).collect(),
@@ -137,7 +192,7 @@ impl Analyzer {
 
     /// For a keyword field: the whole value as one normalized string.
     pub fn normalize(&self, text: &str) -> String {
-        self.analyze(text).into_iter().next().map(|t| t.text).unwrap_or_default()
+        self.words(text).into_iter().next().map(|t| t.text).unwrap_or_default()
     }
 }
 
@@ -211,9 +266,15 @@ impl Registry {
             (false, None) => return Err(bad(format!("analyzer [{name}] requires a [tokenizer]"))),
         };
         let mut char_filters = Vec::new();
+        // What the words depend on, for `identity`.
+        let mut steps: Vec<Value> = vec![def.get("tokenizer").cloned().unwrap_or(Value::Null)];
+        steps.extend(
+            def.get("tokenizer").and_then(Value::as_str).and_then(|t| self.config.tokenizer.get(t)).cloned(),
+        );
         for filter in strings(def, "char_filter").map_err(context)? {
-            char_filters
-                .push(CharFilter::build(&filter, self.config.char_filter.get(&filter)).map_err(context)?);
+            let filter_def = self.config.char_filter.get(&filter);
+            steps.push(serde_json::json!(["char_filter", filter, filter_def]));
+            char_filters.push(CharFilter::build(&filter, filter_def).map_err(context)?);
         }
         let mut filters = Vec::new();
         let mut synonym_rules: Vec<String> = Vec::new();
@@ -225,19 +286,34 @@ impl Registry {
                     .ok_or_else(|| bad(format!("{what} [{name}]: filter [{filter}] is not defined")))?;
                 synonym_rules.extend(strings(def, "synonyms").map_err(context)?);
             } else {
+                steps.push(serde_json::json!(["filter", filter, filter_def]));
                 filters.push(Filter::build(&filter, filter_def).map_err(context)?);
             }
         }
+        let expansion = match filters.last().and_then(Filter::expansion) {
+            Some(expansion) => {
+                steps.pop();
+                filters.pop().map(|filter| (expansion, filter))
+            }
+            None => None,
+        };
+        let identity = Value::Array(steps).to_string();
         // Synonym rules are analyzed by the same steps as the text they
         // will be compared with.
-        let plain = Analyzer(Arc::new(Inner { char_filters, tokenizer, filters, synonyms: None }));
+        let plain = Analyzer(Arc::new(Inner {
+            char_filters,
+            tokenizer,
+            filters,
+            expansion,
+            synonyms: None,
+            identity,
+        }));
         if synonym_rules.is_empty() {
             return Ok(plain);
         }
-        let synonyms = SynonymMap::parse(&synonym_rules, &plain);
-        let Inner { char_filters, tokenizer, filters, .. } =
-            Arc::try_unwrap(plain.0).unwrap_or_else(|_| unreachable!("the analyzer was not shared"));
-        Ok(Analyzer(Arc::new(Inner { char_filters, tokenizer, filters, synonyms: Some(synonyms) })))
+        let synonyms = Some(SynonymMap::parse(&synonym_rules, &plain));
+        let inner = Arc::try_unwrap(plain.0).unwrap_or_else(|_| unreachable!("the analyzer was not shared"));
+        Ok(Analyzer(Arc::new(Inner { synonyms, ..inner })))
     }
 }
 

@@ -268,6 +268,7 @@ async fn highlighting_marks_what_matched() {
 async fn analyzed_catalogue() -> TestCluster {
     let config: ruskdb_common::IndexConfig = serde_json::from_value(json!({
         "name": "parts",
+        "format": 2,
         "analysis": {
             "char_filter": {
                 "sizes": { "type": "mapping", "mappings": ["1-1/2 => 1.5", "1/2 => 0.5", "\" => inch"] }
@@ -278,6 +279,8 @@ async fn analyzed_catalogue() -> TestCluster {
                     "sharkbite, push fit, push to connect", "vlv => valve"
                 ] },
                 "prefixes": { "type": "edge_ngram", "min_gram": 2, "max_gram": 10 },
+                "pairs": { "type": "shingle", "min_shingle_size": 2, "max_shingle_size": 2, "output_unigrams": false },
+                "phrases": { "type": "shingle", "min_shingle_size": 2, "max_shingle_size": 3 },
                 "pieces": { "type": "word_delimiter_graph", "preserve_original": true, "catenate_all": true,
                             "split_on_numerics": false, "split_on_case_change": false }
             },
@@ -287,6 +290,8 @@ async fn analyzed_catalogue() -> TestCluster {
                                  "filter": ["lowercase", "trade", "stop", "stems"] },
                 "typing": { "tokenizer": "standard", "filter": ["lowercase", "prefixes"] },
                 "typed": { "tokenizer": "standard", "filter": ["lowercase"] },
+                "pairs": { "tokenizer": "standard", "filter": ["lowercase", "pairs"] },
+                "phrases": { "tokenizer": "standard", "filter": ["lowercase", "phrases"] },
                 "part": { "tokenizer": "keyword", "filter": ["lowercase", "pieces"] }
             },
             "normalizer": { "plain": { "type": "custom", "filter": ["lowercase", "asciifolding"] } }
@@ -294,7 +299,9 @@ async fn analyzed_catalogue() -> TestCluster {
         "mapping": { "properties": {
             "name": { "type": "text", "analyzer": "text", "search_analyzer": "text_search", "fields": {
                 "typing": { "type": "text", "analyzer": "typing", "search_analyzer": "typed" },
-                "plain": { "type": "text" }
+                "plain": { "type": "text" },
+                "pairs": { "type": "text", "analyzer": "pairs" },
+                "phrases": { "type": "text", "analyzer": "phrases" }
             } },
             "brand": { "type": "keyword", "normalizer": "plain", "fields": { "raw": { "type": "keyword" } } },
             "part_number": { "type": "keyword", "fields": { "pieces": { "type": "text", "analyzer": "part" } } }
@@ -361,6 +368,20 @@ async fn analyzers_decide_what_matches() {
         ["ball"]
     );
 
+    assert!(found(json!({ "match": { "name.typing": "c" } })).await.is_empty());
+    assert!(found(json!({ "match": { "name.typing": "couplingsandmore" } })).await.is_empty());
+
+    // A field of word pairs only: the words count side by side, in order.
+    assert_eq!(found(json!({ "match": { "name.pairs": "ball valves" } })).await, ["ball"]);
+    assert_eq!(found(json!({ "match": { "name.pairs": "brass ball valves" } })).await, ["ball"]);
+    assert!(found(json!({ "match": { "name.pairs": "valves ball" } })).await.is_empty());
+    assert!(found(json!({ "match": { "name.pairs": "ball" } })).await.is_empty());
+    // Words and phrases: every word matches, and side by side ranks first.
+    assert_eq!(found(json!({ "match": { "name.phrases": "copper ball" } })).await, ["ball", "elbow"]);
+    let in_order =
+        c.search_ids("parts", json!({ "query": { "match": { "name.phrases": "connect tee brass" } } })).await;
+    assert_eq!(in_order[0], "tee");
+
     // Part numbers by any piece, or run together.
     for typed in ["77clf-105-01", "77CLF", "105", "77clf10501"] {
         assert_eq!(found(json!({ "match": { "part_number.pieces": typed } })).await, ["ball"], "{typed}");
@@ -402,6 +423,49 @@ async fn analyzers_decide_what_matches() {
     let hits = response["hits"]["hits"].as_array().unwrap();
     let ball = hits.iter().find(|h| h["_id"] == "ball").unwrap();
     assert_eq!(ball["highlight"]["name"][0], "Brass ball <em>valves</em>, <em>1-1/2\"</em> full port");
+}
+
+#[test]
+fn fields_indexed_the_same_way_share_storage() {
+    let config: ruskdb_common::IndexConfig = serde_json::from_value(json!({
+        "name": "x",
+        "format": 2,
+        "analysis": {
+            "filter": {
+                "prefixes": { "type": "edge_ngram", "min_gram": 2, "max_gram": 10 },
+                "phrases": { "type": "shingle" },
+                "trade": { "type": "synonym", "synonyms": ["vlv => valve"] }
+            },
+            "analyzer": {
+                "words": { "tokenizer": "standard", "filter": ["lowercase"] },
+                "typing": { "tokenizer": "standard", "filter": ["lowercase", "prefixes"] },
+                "phrases": { "tokenizer": "standard", "filter": ["lowercase", "phrases"] },
+                "with_synonyms": { "tokenizer": "standard", "filter": ["lowercase", "trade"] },
+                "stemmed": { "tokenizer": "standard", "filter": ["lowercase", "stemmer"] }
+            }
+        },
+        "mapping": { "properties": {
+            "name": { "type": "text", "analyzer": "phrases", "fields": {
+                "typing": { "type": "text", "analyzer": "typing", "search_analyzer": "words" },
+                "synonym": { "type": "text", "analyzer": "phrases", "search_analyzer": "with_synonyms" },
+                "stemmed": { "type": "text", "analyzer": "stemmed" },
+                "raw": { "type": "keyword" }
+            } },
+            "other": { "type": "text", "analyzer": "words" }
+        } }
+    }))
+    .unwrap();
+    let mapper = ruskdb_split::DocMapper::new(&config).unwrap();
+    let field = |name: &str| mapper.field(name).unwrap().0;
+    // Same words from the same value: one copy.
+    assert_eq!(field("name"), field("name.typing"));
+    assert_eq!(field("name"), field("name.synonym"));
+    // Different words, or a different value: its own.
+    assert_ne!(field("name"), field("name.stemmed"));
+    assert_ne!(field("name"), field("other"));
+    assert_ne!(field("name"), field("name.raw"));
+    // _id, _source, and four fields holding data.
+    assert_eq!(mapper.schema().fields().count(), 6);
 }
 
 #[tokio::test(flavor = "multi_thread")]

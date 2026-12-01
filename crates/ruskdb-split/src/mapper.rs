@@ -1,14 +1,16 @@
 //! Turns an index mapping into a tantivy schema, and JSON into documents.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
-use ruskdb_analysis::{Analyzer, Registry, TantivyAnalyzer};
+use ruskdb_analysis::{Analyzer, Expansion, Registry, TantivyAnalyzer};
 use ruskdb_common::{Error, FieldMapping, FieldType, IndexConfig, Result};
 use serde_json::Value;
+use tantivy::IndexSettings;
 use tantivy::schema::{
     DateOptions, DateTimePrecision, FAST, Field, INDEXED, IndexRecordOption, STORED, STRING, Schema, TEXT,
     TextFieldIndexing, TextOptions,
 };
+use tantivy::store::{Compressor, ZstdCompressor};
 use tantivy::tokenizer::TokenizerManager;
 use tantivy::{DateTime, TantivyDocument};
 use time::OffsetDateTime;
@@ -17,6 +19,11 @@ use time::format_description::well_known::Rfc3339;
 pub const ID_FIELD: &str = "_id";
 pub const SOURCE_FIELD: &str = "_source";
 
+/// Documents are compressed together in blocks of this size. Larger blocks
+/// compress better, since similar documents share more, and cost more to
+/// open for each hit.
+const DOCSTORE_BLOCK_BYTES: usize = 32 << 10;
+
 struct MappedField {
     name: String,
     /// The key of the document this field reads. A sub-field (`title.raw`)
@@ -24,7 +31,12 @@ struct MappedField {
     source: String,
     sub_field: bool,
     field_type: FieldType,
+    /// Where the values are indexed. Fields that read the same key and
+    /// index it the same way share one.
     field: Field,
+    /// False for a field that shares another's storage: the other one adds
+    /// the values.
+    owner: bool,
     /// For text with an analyzer of its own.
     index_analyzer: Option<Analyzer>,
     /// For text whose queries are analyzed differently from its documents.
@@ -40,23 +52,27 @@ pub struct DocMapper {
     fields: Vec<MappedField>,
     timestamp: Option<Field>,
     tokenizers: TokenizerManager,
+    format: u32,
 }
 
 /// The name an analyzer is registered under with tantivy.
-fn tokenizer_name(analyzer: &str) -> String {
-    format!("ruskdb:{analyzer}")
+fn tokenizer_name(field: &str) -> String {
+    format!("ruskdb:{field}")
 }
 
 impl DocMapper {
     pub fn new(config: &IndexConfig) -> Result<Self> {
         config.validate()?;
+        let lean = config.format >= 2;
         let registry = Registry::new(&config.analysis)?;
         let tokenizers = TokenizerManager::default();
         let mut builder = Schema::builder();
         let id = builder.add_text_field(ID_FIELD, STRING | STORED);
         // The original JSON, returned verbatim in hits. Stored, not indexed.
         let source = builder.add_text_field(SOURCE_FIELD, TextOptions::default().set_stored());
-        let mut fields = Vec::new();
+        let mut fields: Vec<MappedField> = Vec::new();
+        // (document key, how it is indexed) to the field that holds it.
+        let mut stored: HashMap<(String, String), Field> = HashMap::new();
         let mut add = |name: &str, source: &str, sub_field: bool, mapping: &FieldMapping| -> Result<()> {
             let misplaced = |option: &str, wanted: &str| {
                 Error::invalid(format!("field [{name}]: [{option}] is only for {wanted} fields"))
@@ -83,29 +99,70 @@ impl DocMapper {
                 .map(|n| registry.normalizer(n))
                 .transpose()
                 .map_err(in_field)?;
-            let field = match mapping.field_type {
-                FieldType::Text => match (&mapping.analyzer, &index_analyzer) {
-                    (Some(analyzer), Some(built)) => {
-                        let registered = tokenizer_name(analyzer);
-                        tokenizers.register(&registered, TantivyAnalyzer(built.clone()));
-                        let indexing = TextFieldIndexing::default()
-                            .set_tokenizer(&registered)
-                            .set_index_option(IndexRecordOption::WithFreqsAndPositions);
-                        builder.add_text_field(name, TextOptions::default().set_indexing_options(indexing))
+            // Text sub-fields that differ only in how queries are analyzed,
+            // or only by a final shingle or prefix filter, index the same
+            // words: one copy serves them all.
+            let shared_as = match (mapping.field_type, &index_analyzer) {
+                (FieldType::Text, Some(analyzer)) => Some(format!("text:{}", analyzer.identity())),
+                (FieldType::Text, None) => Some("text".to_string()),
+                _ => None,
+            };
+            let existing = shared_as.as_ref().and_then(|how| stored.get(&(source.to_string(), how.clone())));
+            let (field, owner) = match existing {
+                Some(field) => (*field, false),
+                None => {
+                    let field = match mapping.field_type {
+                        FieldType::Text => match &index_analyzer {
+                            Some(analyzer) => {
+                                let registered = tokenizer_name(name);
+                                tokenizers.register(&registered, TantivyAnalyzer(analyzer.clone()));
+                                // A value analyzed whole (a part number
+                                // and its pieces) has no word order and
+                                // no length to weigh.
+                                let whole = lean && analyzer.single_position();
+                                let indexing = TextFieldIndexing::default()
+                                    .set_tokenizer(&registered)
+                                    .set_fieldnorms(!whole)
+                                    .set_index_option(match whole {
+                                        true => IndexRecordOption::WithFreqs,
+                                        false => IndexRecordOption::WithFreqsAndPositions,
+                                    });
+                                builder.add_text_field(
+                                    name,
+                                    TextOptions::default().set_indexing_options(indexing),
+                                )
+                            }
+                            None => builder.add_text_field(name, TEXT),
+                        },
+                        // Keywords are matched whole: their length is
+                        // always one, so recording it per document is
+                        // waste. Sub-fields are for searching; sorting and
+                        // aggregating use the field itself.
+                        FieldType::Keyword if lean => {
+                            let indexing = TextFieldIndexing::default()
+                                .set_tokenizer("raw")
+                                .set_index_option(IndexRecordOption::Basic)
+                                .set_fieldnorms(false);
+                            let options = TextOptions::default().set_indexing_options(indexing);
+                            builder.add_text_field(name, if sub_field { options } else { options | FAST })
+                        }
+                        FieldType::Keyword => builder.add_text_field(name, STRING | FAST),
+                        FieldType::Long => builder.add_i64_field(name, INDEXED | FAST),
+                        FieldType::Double => builder.add_f64_field(name, INDEXED | FAST),
+                        FieldType::Boolean => builder.add_bool_field(name, INDEXED | FAST),
+                        FieldType::Date => builder.add_date_field(
+                            name,
+                            DateOptions::default()
+                                .set_indexed()
+                                .set_fast()
+                                .set_precision(DateTimePrecision::Milliseconds),
+                        ),
+                    };
+                    if let Some(how) = shared_as {
+                        stored.insert((source.to_string(), how), field);
                     }
-                    _ => builder.add_text_field(name, TEXT),
-                },
-                FieldType::Keyword => builder.add_text_field(name, STRING | FAST),
-                FieldType::Long => builder.add_i64_field(name, INDEXED | FAST),
-                FieldType::Double => builder.add_f64_field(name, INDEXED | FAST),
-                FieldType::Boolean => builder.add_bool_field(name, INDEXED | FAST),
-                FieldType::Date => builder.add_date_field(
-                    name,
-                    DateOptions::default()
-                        .set_indexed()
-                        .set_fast()
-                        .set_precision(DateTimePrecision::Milliseconds),
-                ),
+                    (field, true)
+                }
             };
             fields.push(MappedField {
                 name: name.to_string(),
@@ -113,6 +170,7 @@ impl DocMapper {
                 sub_field,
                 field_type: mapping.field_type,
                 field,
+                owner,
                 index_analyzer,
                 search_analyzer,
                 normalizer,
@@ -135,7 +193,20 @@ impl DocMapper {
             .as_ref()
             .and_then(|ts| fields.iter().find(|f| &f.name == ts))
             .map(|f| f.field);
-        Ok(Self { schema: builder.build(), id, source, fields, timestamp, tokenizers })
+        Ok(Self { schema: builder.build(), id, source, fields, timestamp, tokenizers, format: config.format })
+    }
+
+    /// How new splits of this index are written. Documents are most of an
+    /// index's size; the newer format packs them tighter.
+    pub fn index_settings(&self) -> IndexSettings {
+        match self.format {
+            0 | 1 => IndexSettings::default(),
+            _ => IndexSettings {
+                docstore_compression: Compressor::Zstd(ZstdCompressor { compression_level: Some(3) }),
+                docstore_blocksize: DOCSTORE_BLOCK_BYTES,
+                ..IndexSettings::default()
+            },
+        }
     }
 
     /// Tantivy's tokenizers plus this index's analyzers. An index must be
@@ -152,6 +223,17 @@ impl DocMapper {
     /// default one.
     pub fn search_analyzer(&self, name: &str) -> Option<&Analyzer> {
         self.mapped(name).and_then(|f| f.search_analyzer.as_ref().or(f.index_analyzer.as_ref()))
+    }
+
+    /// What the field's analyzer adds to each indexed word, which the index
+    /// leaves out and queries make up for.
+    pub fn index_expansion(&self, name: &str) -> Option<Expansion> {
+        self.index_analyzer(name).and_then(Analyzer::expansion)
+    }
+
+    /// The same for the analyzer its queries go through.
+    pub fn search_expansion(&self, name: &str) -> Option<Expansion> {
+        self.search_analyzer(name).and_then(Analyzer::expansion)
     }
 
     /// The analyzer a text field's documents were indexed with, if not the
@@ -229,7 +311,7 @@ impl DocMapper {
         doc.add_text(self.id, id);
         doc.add_text(self.source, raw);
         let mut timestamp = None;
-        for mapped in &self.fields {
+        for mapped in self.fields.iter().filter(|f| f.owner) {
             // A literal key wins over a dotted path into nested objects.
             let found = object.get(&mapped.source).or_else(|| {
                 mapped.source.contains('.').then(|| lookup_path(value, &mapped.source)).flatten()

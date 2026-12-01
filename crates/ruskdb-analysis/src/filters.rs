@@ -160,6 +160,20 @@ impl Filter {
         })
     }
 
+    /// Set when this filter only adds phrases or prefixes of the words it
+    /// is given, which an index can answer without storing them.
+    pub(crate) fn expansion(&self) -> Option<crate::Expansion> {
+        match self {
+            Filter::Shingle { min, max, unigrams, separator } if separator == " " => {
+                Some(crate::Expansion::Shingle { min: *min, max: *max, unigrams: *unigrams })
+            }
+            Filter::Ngram { min, max, edge: true, preserve_original: false } => {
+                Some(crate::Expansion::Prefix { min: *min, max: *max })
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn apply(&self, mut tokens: Vec<Token>) -> Vec<Token> {
         let each = |tokens: &mut Vec<Token>, change: &dyn Fn(&str) -> String| {
             for token in tokens.iter_mut() {
@@ -167,7 +181,15 @@ impl Filter {
             }
         };
         match self {
-            Filter::Lowercase => each(&mut tokens, &|t| t.to_lowercase()),
+            Filter::Lowercase => {
+                // Most tokens are lowercase ASCII already.
+                for token in tokens
+                    .iter_mut()
+                    .filter(|t| t.text.bytes().any(|b| !b.is_ascii() || b.is_ascii_uppercase()))
+                {
+                    token.text = token.text.to_lowercase();
+                }
+            }
             Filter::Uppercase => each(&mut tokens, &|t| t.to_uppercase()),
             Filter::Trim => each(&mut tokens, &|t| t.trim().to_string()),
             Filter::Reverse => each(&mut tokens, &|t| t.chars().rev().collect()),

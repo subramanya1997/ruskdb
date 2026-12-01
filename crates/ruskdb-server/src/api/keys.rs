@@ -40,6 +40,11 @@ pub(super) async fn delete_key(State(node): State<Node>, Path(id): Path<String>)
     Ok(Json(json!({ "acknowledged": true })))
 }
 
+/// `GET /{index}/_disk_usage`: bytes per field and kind of data.
+pub(super) async fn disk_usage(State(node): State<Node>, Path(index): Path<String>) -> ApiResult {
+    Ok(Json(node.search.disk_usage(&index).await?))
+}
+
 /// `POST /{index}/_suggest` with `{"field": "...", "text": "...", "size": 5}`.
 pub(super) async fn suggest(State(node): State<Node>, Path(index): Path<String>, body: Bytes) -> ApiResult {
     let body = json_body(&body)?;

@@ -35,7 +35,7 @@ pub struct SynonymMap {
 impl SynonymMap {
     pub(crate) fn parse(rules: &[String], analyzer: &Analyzer) -> Self {
         let analyze = |phrase: &str| -> Phrase {
-            let tokens = analyzer.analyze(phrase);
+            let tokens = analyzer.words(phrase);
             let first = tokens.first().map_or(0, |t| t.position);
             tokens.into_iter().map(|t| (t.position - first, t.text)).collect()
         };

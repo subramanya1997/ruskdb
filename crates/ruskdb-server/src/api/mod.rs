@@ -35,6 +35,7 @@ pub fn router(node: Node) -> Router {
         .route("/_ruskdb/keys/{id}", axum::routing::delete(keys::delete_key))
         .route("/_ui", get(ui))
         .route("/{index}/_suggest", get(keys::suggest).post(keys::suggest))
+        .route("/{index}/_disk_usage", get(keys::disk_usage))
         .route("/{index}", get(index::get_index).put(index::create_index).delete(index::delete_index))
         .route("/{index}/_bulk", post(bulk::bulk_into).put(bulk::bulk_into))
         .route("/{index}/_doc", post(bulk::index_doc))

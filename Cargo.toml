@@ -27,7 +27,7 @@ moka = { version = "0.12", features = ["sync", "future"] }
 object_store = { version = "0.14", features = ["aws"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
-tantivy = { version = "0.27", features = ["quickwit"] }
+tantivy = { version = "0.27", features = ["quickwit", "zstd-compression"] }
 bytes = "1"
 futures = "0.3"
 ulid = "1"

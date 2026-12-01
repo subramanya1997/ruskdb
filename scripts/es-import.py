@@ -6,7 +6,8 @@
     es-import.py load    <dir> <index>...    # <dir> -> RuskDB (creates each index)
 
 Environment: ES_URL, ES_API_KEY for export; RUSKDB_URL (default
-http://127.0.0.1:9200) and optional RUSKDB_KEY for load.
+http://127.0.0.1:9200) and optional RUSKDB_KEY for load. LOAD_PLAIN=1 loads
+with field types only, leaving out analyzers and sub-fields.
 
 The mapping keeps what RuskDB has: text, keyword, long, double, boolean and
 date fields, with their analyzers, normalizers and sub-fields, and the
@@ -167,6 +168,9 @@ def load(out_dir, index):
     compress = os.environ.get("LOAD_GZIP", "1") != "0"
     with open(f"{out_dir}/{index}.mapping.json") as f:
         saved = json.load(f)
+    if os.environ.get("LOAD_PLAIN") == "1":
+        # Field types only: no analyzers, normalizers or sub-fields.
+        saved = {"properties": {name: {"type": field["type"]} for name, field in saved["properties"].items()}}
     rusk("PUT", f"/{index}", {"mappings": {"properties": saved["properties"]},
                               "settings": {"analysis": saved.get("analysis", {})}})
     lock, slots = Lock(), BoundedSemaphore(workers * 2)

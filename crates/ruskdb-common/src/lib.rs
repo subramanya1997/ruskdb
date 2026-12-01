@@ -118,13 +118,32 @@ pub struct IndexConfig {
     /// Date field used to prune splits by time range. Optional.
     #[serde(default)]
     pub timestamp_field: Option<String>,
+    /// How splits are laid out. An index keeps the format it was created
+    /// with, since its splits are merged with each other. 1: the original.
+    /// 2: documents compressed with zstd in larger blocks, keywords without
+    /// length norms, keyword sub-fields without columns.
+    #[serde(default = "original_format")]
+    pub format: u32,
     /// Analyzers the mapping may name.
     #[serde(default, skip_serializing_if = "AnalysisConfig::is_empty")]
     pub analysis: AnalysisConfig,
 }
 
+/// The format given to new indexes.
+pub const CURRENT_FORMAT: u32 = 2;
+
+fn original_format() -> u32 {
+    1
+}
+
 impl IndexConfig {
     pub fn validate(&self) -> Result<()> {
+        if self.format > CURRENT_FORMAT {
+            return Err(Error::invalid(format!(
+                "index [{}] has format {}, newer than this version understands ({CURRENT_FORMAT})",
+                self.name, self.format
+            )));
+        }
         validate_index_name(&self.name)?;
         for name in self.mapping.properties.keys() {
             if name.is_empty() || name.starts_with('_') {

@@ -64,7 +64,7 @@ From the side-by-side benchmark. The first round took broad queries from 4-20x b
 - [x] Phrase top hits skip position checks for documents that cannot reach the top k (with capped counts)
 - [ ] Phrase queries with exact counts on very common terms (every candidate's positions are still checked)
 - [ ] Block-max pruning for intersections of terms
-- [ ] Docstore compression with zstd, to shrink the index below source size
+- [x] Docstore compression with zstd (index format 2)
 
 ## M3: Compaction and lifecycle
 
@@ -103,7 +103,11 @@ Goal: relevance features a search product needs, all changeable without reindexi
 - [x] A real catalogue's Elasticsearch mapping (61 fields, 90 sub-fields, 24 analyzers) imports unchanged
 - [ ] Synonym sets stored in the bucket with a `_synonyms` API, so they change without recreating the index
 - [ ] Light English stemmer (the standard one stands in for it); other stop-word sets than English
-- [ ] Field length that does not count shingles and prefixes, as Lucene discounts them
+- [x] Sub-fields that index the same words share storage; shingle and edge n-gram filters answered from positions at query time (no extra tokens indexed, so field length is not inflated either)
+- [x] Index format 2 for new indexes: documents compressed with zstd, keywords without norms, keyword sub-fields without columns, whole-value text without positions
+- [x] `_disk_usage`: bytes per field and kind of data
+- [ ] Infix `ngram` filters are still indexed as written
+- [ ] Share storage between analyzers that differ only by a filter that changes little (ASCII folding)
 - [ ] Index-time synonyms; an `_analyze` endpoint
 - [x] `fuzzy` and `fuzziness`, `match_phrase` with slop, `match_phrase_prefix`, `multi_match`, `dis_max`, `constant_score`
 - [x] Fuzzy matches scored like the words they expand to, with blended frequencies, cached per segment

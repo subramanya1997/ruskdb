@@ -30,6 +30,7 @@ pub fn index_config(name: &str, fields: &[(&str, FieldType)], timestamp_field: O
                 .collect(),
         },
         timestamp_field: timestamp_field.map(str::to_string),
+        format: ruskdb_common::CURRENT_FORMAT,
         ..IndexConfig::default()
     }
 }

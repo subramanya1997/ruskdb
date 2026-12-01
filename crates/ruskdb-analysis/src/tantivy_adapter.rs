@@ -16,9 +16,11 @@ impl Tokenizer for TantivyAnalyzer {
     type TokenStream<'a> = Tokens;
 
     fn token_stream<'a>(&'a mut self, text: &'a str) -> Tokens {
+        // Words only: phrases and prefixes of them are answered at query
+        // time from the words and their positions.
         let tokens = self
             .0
-            .analyze(text)
+            .words_for_index(text)
             .into_iter()
             .map(|token| TantivyToken {
                 offset_from: token.start,

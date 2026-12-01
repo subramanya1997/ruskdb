@@ -37,7 +37,9 @@ pub(super) async fn create_index(
             Some(analysis) => serde_json::from_value(analysis.clone())
                 .map_err(|e| Error::invalid(format!("invalid settings.analysis: {e}")))?,
         };
-    node.create_index(IndexConfig { name: index.clone(), mapping, timestamp_field, analysis }).await?;
+    let format = ruskdb_common::CURRENT_FORMAT;
+    node.create_index(IndexConfig { name: index.clone(), mapping, timestamp_field, format, analysis })
+        .await?;
     Ok(Json(json!({ "acknowledged": true, "shards_acknowledged": true, "index": index })))
 }
 

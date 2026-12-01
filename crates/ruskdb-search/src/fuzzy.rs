@@ -16,8 +16,8 @@ use std::sync::{Arc, LazyLock};
 
 use tantivy::index::SegmentId;
 use tantivy::query::{
-    Bm25StatisticsProvider, BoostQuery, DisjunctionMaxQuery, EmptyQuery, EnableScoring, FuzzyTermQuery,
-    Query, TermQuery, Weight,
+    Bm25StatisticsProvider, BooleanWeight, BoostQuery, DisjunctionMaxCombiner, DisjunctionMaxQuery,
+    EmptyQuery, EnableScoring, FuzzyTermQuery, Occur, Query, TermQuery, Weight,
 };
 use tantivy::schema::Field;
 use tantivy::schema::IndexRecordOption;
@@ -26,12 +26,16 @@ use tantivy::{Searcher, Term};
 /// At most this many indexed words stand in for one typed word, closest
 /// first and then most common first. Elasticsearch's default is the same.
 const MAX_EXPANSIONS: usize = 50;
+/// What a word scores for starting with the typed text when it is not one
+/// of the most common words that do.
+const REST_OF_PREFIX_SCORE: f32 = 0.1;
+
 /// Stop reading a segment's dictionary after this many matching words. It
 /// has to be generous: a six-digit number has thousands of neighbours in a
 /// catalogue of part numbers, and the typed one must not be cut off.
 const MAX_CANDIDATES: usize = 200_000;
 
-type SegmentWord = (SegmentId, Field, String, u8);
+type SegmentWord = (SegmentId, Field, String, u8, bool);
 /// Words with the number of documents holding each.
 type Words = Arc<Vec<(String, u64)>>;
 
@@ -43,15 +47,25 @@ static SEGMENT_WORDS: LazyLock<moka::sync::Cache<SegmentWord, Words>> =
 pub(crate) struct ScoredFuzzyQuery {
     term: Term,
     edits: u8,
+    /// Match words that start with the term instead of words near it.
+    prefix: bool,
 }
 
 impl ScoredFuzzyQuery {
     pub(crate) fn new(term: Term, edits: u8) -> Self {
-        Self { term, edits }
+        Self { term, edits, prefix: false }
+    }
+
+    /// Words that start with `term`, scored like the words they are.
+    pub(crate) fn prefix(term: Term) -> Self {
+        Self { term, edits: 0, prefix: true }
     }
 
     fn flat(&self) -> FuzzyTermQuery {
-        FuzzyTermQuery::new(self.term.clone(), self.edits, true)
+        match self.prefix {
+            true => FuzzyTermQuery::new_prefix(self.term.clone(), 0, true),
+            false => FuzzyTermQuery::new(self.term.clone(), self.edits, true),
+        }
     }
 
     /// The indexed words within reach, with how many edits away each is,
@@ -59,12 +73,14 @@ impl ScoredFuzzyQuery {
     fn expansions(&self, searcher: &Searcher) -> tantivy::Result<(Vec<(Term, usize)>, u64)> {
         let field = self.term.field();
         let typed = self.term.value().as_str().unwrap_or_default().to_string();
+        // A word that starts with the typed text is as good as the text.
+        let distance = |word: &str| if self.prefix { 0 } else { edit_distance(&typed, word) };
         // Word to (edits, documents holding it).
         let mut found: HashMap<String, (usize, u64)> = HashMap::new();
         for segment in searcher.segment_readers() {
             // Segments never change, so what a word expands to in one is
             // worked out once and remembered.
-            let key = (segment.segment_id(), field, typed.clone(), self.edits);
+            let key = (segment.segment_id(), field, typed.clone(), self.edits, self.prefix);
             let words = match SEGMENT_WORDS.get(&key) {
                 Some(words) => words,
                 None => {
@@ -79,7 +95,7 @@ impl ScoredFuzzyQuery {
                     // Keep the closest and most common; the rest can never
                     // be among the expansions.
                     words.sort_by_cached_key(|(word, doc_freq)| {
-                        (edit_distance(&typed, word), std::cmp::Reverse(*doc_freq))
+                        (distance(word), std::cmp::Reverse(*doc_freq))
                     });
                     words.truncate(MAX_EXPANSIONS);
                     let words = Arc::new(words);
@@ -91,7 +107,7 @@ impl ScoredFuzzyQuery {
                 match found.get_mut(word) {
                     Some(entry) => entry.1 += doc_freq,
                     None => {
-                        found.insert(word.clone(), (edit_distance(&typed, word), *doc_freq));
+                        found.insert(word.clone(), (distance(word), *doc_freq));
                     }
                 }
             }
@@ -129,6 +145,19 @@ impl Query for ScoredFuzzyQuery {
                 }
             })
             .collect();
+        if self.prefix && expanded.len() == MAX_EXPANSIONS {
+            // More words start this way than are scored one by one; the
+            // rest still match, below any of those.
+            let rest = BoostQuery::new(Box::new(self.flat()), REST_OF_PREFIX_SCORE);
+            let scored = DisjunctionMaxQuery::new(expanded).weight(enable_scoring)?;
+            let rest = rest.weight(enable_scoring)?;
+            return Ok(Box::new(BooleanWeight::with_minimum_number_should_match(
+                vec![(Occur::Should, scored), (Occur::Should, rest)],
+                1,
+                true,
+                Box::new(|| DisjunctionMaxCombiner::with_tie_breaker(0.0)),
+            )));
+        }
         match expanded.len() {
             0 => EmptyQuery.weight(enable_scoring),
             _ => DisjunctionMaxQuery::new(expanded).weight(enable_scoring),

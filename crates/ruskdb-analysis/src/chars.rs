@@ -104,15 +104,19 @@ fn expand(replacement: &str, captures: &fancy_regex::Captures<'_>) -> String {
     out
 }
 
-/// Runs the filters in order. With the result comes, when anything was
-/// replaced, the byte of the original text each byte of the result came
-/// from.
-pub(crate) fn apply(filters: &[CharFilter], text: &str) -> (String, Option<Vec<usize>>) {
-    let mut current = text.to_string();
+/// Runs the filters in order. With the result comes, when asked for and
+/// when anything was replaced, the byte of the original text each byte of
+/// the result came from.
+pub(crate) fn apply<'a>(
+    filters: &[CharFilter],
+    text: &'a str,
+    want_origin: bool,
+) -> (std::borrow::Cow<'a, str>, Option<Vec<usize>>) {
+    let mut current = std::borrow::Cow::Borrowed(text);
     let mut origin: Option<Vec<usize>> = None;
     for filter in filters {
-        let mut out = String::with_capacity(current.len());
-        let mut map: Vec<usize> = Vec::with_capacity(current.len());
+        let mut out = String::new();
+        let mut map: Vec<usize> = Vec::new();
         let mut copied = 0;
         let mut changed = false;
         let source = |i: usize| origin.as_ref().map_or(i, |o| o[i]);
@@ -120,19 +124,26 @@ pub(crate) fn apply(filters: &[CharFilter], text: &str) -> (String, Option<Vec<u
             if range.start < copied {
                 return;
             }
-            changed = true;
-            map.extend((copied..range.start).map(source));
+            if !changed {
+                out.reserve(current.len());
+                changed = true;
+            }
             out.push_str(&current[copied..range.start]);
-            // Every byte of the replacement points at where the match began.
-            map.extend(std::iter::repeat_n(source(range.start), replacement.len()));
             out.push_str(&replacement);
+            if want_origin {
+                map.extend((copied..range.start).map(source));
+                // Every byte of the replacement points at where the match began.
+                map.extend(std::iter::repeat_n(source(range.start), replacement.len()));
+            }
             copied = range.end;
         });
         if changed {
-            map.extend((copied..current.len()).map(source));
             out.push_str(&current[copied..]);
-            current = out;
-            origin = Some(map);
+            if want_origin {
+                map.extend((copied..current.len()).map(source));
+                origin = Some(map);
+            }
+            current = std::borrow::Cow::Owned(out);
         }
     }
     (current, origin)
