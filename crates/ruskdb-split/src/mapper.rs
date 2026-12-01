@@ -81,6 +81,11 @@ impl DocMapper {
         self.fields.iter().find(|f| f.name == name).map(|f| (f.field, f.field_type))
     }
 
+    /// Every mapped field with its type, in name order.
+    pub fn fields(&self) -> impl Iterator<Item = (&str, FieldType)> {
+        self.fields.iter().map(|f| (f.name.as_str(), f.field_type))
+    }
+
     /// Every `text` field, the default targets of a `query_string`.
     pub fn text_fields(&self) -> Vec<Field> {
         self.fields.iter().filter(|f| f.field_type == FieldType::Text).map(|f| f.field).collect()

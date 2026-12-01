@@ -60,7 +60,9 @@ returns completions for the last word and a correction for misspelt ones.
 - **Indexes**: create, get, delete; `text`, `keyword`, `long`, `double`, `boolean`, `date` fields.
 - **Ingest**: `_bulk` and `_doc`, with per-item errors; request bodies may be gzip or zstd (`Content-Encoding`). Send bulk requests from several connections at once: each waits for its commit, so one stream is far slower than the node.
 - **Import from Elasticsearch**: `scripts/es-import.py` exports indexes and loads them, reducing the mapping to the supported field types.
-- **Queries**: `match`, `match_phrase`, `term`, `terms`, `ids`, `range`, `exists`, `bool`, `query_string`.
+- **Queries**: `match`, `multi_match` (field boosts as `name^3`; best, most, phrase and prefix types), `match_phrase` with `slop`, `match_phrase_prefix`, `term`, `terms`, `ids`, `range`, `exists`, `prefix`, `wildcard`, `regexp`, `fuzzy`, `bool`, `dis_max`, `constant_score`, `query_string`; `boost`, `fuzziness` and `minimum_should_match` where Elasticsearch has them.
+- **Typo tolerance that ranks**: a misspelt word scores like the indexed words it stands for, lower per edit, so exact matches come first.
+- **Highlighting**: `highlight` returns fragments of the named fields with matched words marked.
 - **Results**: relevance or single-field sort, paging, `_source` on or off.
 - **Aggregations**: `terms`, `histogram`, `date_histogram`, `range`, `avg`, `sum`, `min`, `max`, `stats`, percentiles.
 - **Storage**: one object per split, opened in a single request; time-range pruning from the manifest; background compaction.
@@ -102,6 +104,11 @@ cargo run --release -p ruskdb-bench -- --steps 1000000,5000000 --latency-ms 60 -
 
 The benchmark writes a Markdown and JSON report to `bench/reports/`. Pass
 `--url http://localhost:9200` to run the same load against Elasticsearch.
+
+For a product catalogue, `scripts/product-bench.py` times filters, facets
+and sorts, and `scripts/relevance-eval.py` measures how often a known
+product is found from its part number, title words, typos and phrases. Both
+run against any engine with the Elasticsearch search API, side by side.
 
 ## Hosting
 

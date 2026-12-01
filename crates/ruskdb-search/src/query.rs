@@ -6,8 +6,9 @@ use ruskdb_common::{Error, FieldType, Result};
 use ruskdb_split::{DocMapper, parse_date_micros};
 use serde_json::{Map, Value};
 use tantivy::query::{
-    AllQuery, BooleanQuery, ConstScoreQuery, EmptyQuery, ExistsQuery, FuzzyTermQuery, Occur, PhraseQuery,
-    Query, QueryParser, RangeQuery, TermQuery, TermSetQuery,
+    AllQuery, BooleanQuery, BoostQuery, ConstScoreQuery, DisjunctionMaxQuery, EmptyQuery, ExistsQuery,
+    FuzzyTermQuery, Occur, PhrasePrefixQuery, PhraseQuery, Query, QueryParser, RangeQuery, RegexQuery,
+    TermQuery, TermSetQuery,
 };
 use tantivy::schema::{Field, IndexRecordOption};
 use tantivy::tokenizer::{TextAnalyzer, TokenizerManager};
@@ -22,10 +23,165 @@ pub struct QueryBuilder {
 
 /// How many edits a `match` term may be away from an indexed term.
 #[derive(Clone, Copy)]
-enum Fuzziness {
+pub(crate) enum Fuzziness {
     Exact,
     Fixed(u8),
     Auto,
+}
+
+impl Fuzziness {
+    pub(crate) fn parse(value: Option<&Value>, clause: &str) -> Result<Self> {
+        Ok(match value {
+            None | Some(Value::Null) => Fuzziness::Exact,
+            Some(Value::String(auto)) if auto.eq_ignore_ascii_case("auto") => Fuzziness::Auto,
+            Some(other) => match other.as_u64().or_else(|| other.as_str().and_then(|s| s.parse().ok())) {
+                Some(edits @ 0..=2) => Fuzziness::Fixed(edits as u8),
+                _ => return Err(bad(format!("[{clause}] fuzziness must be 0, 1, 2 or AUTO, got {other}"))),
+            },
+        })
+    }
+
+    /// Edits allowed for one word.
+    pub(crate) fn edits(self, word: &str) -> u8 {
+        match self {
+            Fuzziness::Exact => 0,
+            Fuzziness::Fixed(edits) => edits,
+            // Elasticsearch's AUTO: short words must match exactly.
+            Fuzziness::Auto => match word.chars().count() {
+                0..=2 => 0,
+                3..=5 => 1,
+                _ => 2,
+            },
+        }
+    }
+}
+
+/// `minimum_should_match`: a count of words, or a share of them.
+#[derive(Clone, Copy)]
+enum Minimum {
+    Count(usize),
+    Percent(usize),
+}
+
+impl Minimum {
+    fn parse(value: Option<&Value>) -> Result<Option<Self>> {
+        let invalid =
+            |v: &Value| bad(format!("[minimum_should_match] must be a count or a percentage, got {v}"));
+        Ok(match value {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(match (v.as_u64(), v.as_str()) {
+                (Some(n), _) => Minimum::Count(n as usize),
+                (_, Some(text)) => match text.strip_suffix('%') {
+                    Some(percent) => Minimum::Percent(percent.trim().parse().map_err(|_| invalid(v))?),
+                    None => Minimum::Count(text.trim().parse().map_err(|_| invalid(v))?),
+                },
+                _ => return Err(invalid(v)),
+            }),
+        })
+    }
+
+    fn required(self, clauses: usize) -> usize {
+        match self {
+            Minimum::Count(n) => n.min(clauses),
+            Minimum::Percent(percent) => clauses * percent.min(100) / 100,
+        }
+    }
+}
+
+/// Options `match` and `multi_match` share.
+struct MatchOptions {
+    conjunction: bool,
+    fuzziness: Fuzziness,
+    minimum: Option<Minimum>,
+}
+
+impl MatchOptions {
+    fn parse(options: Option<&Map<String, Value>>, clause: &str) -> Result<Self> {
+        let get = |key: &str| options.and_then(|o| o.get(key));
+        let conjunction = match get("operator").and_then(Value::as_str) {
+            None => false,
+            Some(op) if op.eq_ignore_ascii_case("or") => false,
+            Some(op) if op.eq_ignore_ascii_case("and") => true,
+            Some(op) => return Err(bad(format!("[{clause}] operator must be and/or, got [{op}]"))),
+        };
+        Ok(Self {
+            conjunction,
+            fuzziness: Fuzziness::parse(get("fuzziness"), clause)?,
+            minimum: Minimum::parse(get("minimum_should_match"))?,
+        })
+    }
+}
+
+/// The `boost` option of a clause, if it has one.
+fn boost_of(options: Option<&Map<String, Value>>) -> Result<Option<f32>> {
+    match options.and_then(|o| o.get("boost")) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_f64()
+            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+            .filter(|boost| *boost >= 0.0)
+            .map(|boost| Some(boost as f32))
+            .ok_or_else(|| bad(format!("[boost] must be a non-negative number, got {v}"))),
+    }
+}
+
+fn boosted(query: Box<dyn Query>, boost: Option<f32>) -> Box<dyn Query> {
+    match boost {
+        Some(boost) if boost != 1.0 => Box::new(BoostQuery::new(query, boost)),
+        _ => query,
+    }
+}
+
+/// Appends `text` to a regular expression as a literal.
+fn push_literal(pattern: &mut String, text: &str, case_insensitive: bool) {
+    for c in text.chars() {
+        let (lower, upper) = (c.to_lowercase().to_string(), c.to_uppercase().to_string());
+        if case_insensitive && lower != upper && lower.chars().count() == 1 && upper.chars().count() == 1 {
+            pattern.push_str(&format!("[{lower}{upper}]"));
+        } else if c.is_ascii_punctuation() {
+            pattern.push('\\');
+            pattern.push(c);
+        } else {
+            pattern.push(c);
+        }
+    }
+}
+
+/// `*` is any run of characters, `?` any one, `\` makes the next literal.
+fn wildcard_pattern(wildcard: &str, case_insensitive: bool) -> String {
+    let mut pattern = String::new();
+    let mut chars = wildcard.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '*' => pattern.push_str(".*"),
+            '?' => pattern.push('.'),
+            '\\' => {
+                if let Some(next) = chars.next() {
+                    push_literal(&mut pattern, next.encode_utf8(&mut [0; 4]), case_insensitive);
+                }
+            }
+            other => push_literal(&mut pattern, other.encode_utf8(&mut [0; 4]), case_insensitive),
+        }
+    }
+    pattern
+}
+
+/// True when `name` matches `pattern`, where `*` stands for any characters.
+fn glob_matches(pattern: &str, name: &str) -> bool {
+    let mut parts = pattern.split('*');
+    let first = parts.next().unwrap_or("");
+    let Some(mut rest) = name.strip_prefix(first) else { return false };
+    let parts: Vec<&str> = parts.collect();
+    for (i, part) in parts.iter().enumerate() {
+        if i + 1 == parts.len() {
+            return rest.ends_with(part);
+        }
+        match rest.find(part) {
+            Some(at) => rest = &rest[at + part.len()..],
+            None => return false,
+        }
+    }
+    rest.is_empty()
 }
 
 fn bad(msg: impl Into<String>) -> Error {
@@ -33,7 +189,7 @@ fn bad(msg: impl Into<String>) -> Error {
 }
 
 /// A query clause is an object with exactly one key: `{"match": {...}}`.
-fn single_entry<'a>(value: &'a Value, what: &str) -> Result<(&'a str, &'a Value)> {
+pub(crate) fn single_entry<'a>(value: &'a Value, what: &str) -> Result<(&'a str, &'a Value)> {
     match value.as_object() {
         Some(object) if object.len() == 1 => {
             let (key, value) = object.iter().next().expect("length checked");
@@ -44,10 +200,10 @@ fn single_entry<'a>(value: &'a Value, what: &str) -> Result<(&'a str, &'a Value)
 }
 
 /// A clause body split into its field, its main value, and any options.
-type FieldClause<'a> = (&'a str, &'a Value, Option<&'a Map<String, Value>>);
+pub(crate) type FieldClause<'a> = (&'a str, &'a Value, Option<&'a Map<String, Value>>);
 
 /// `{"field": "short form"}` or `{"field": {"<key>": value, ...options}}`.
-fn field_and_body<'a>(body: &'a Value, clause: &str, key: &str) -> Result<FieldClause<'a>> {
+pub(crate) fn field_and_body<'a>(body: &'a Value, clause: &str, key: &str) -> Result<FieldClause<'a>> {
     let (field, value) = single_entry(body, clause)?;
     match value {
         Value::Object(options) => {
@@ -59,7 +215,7 @@ fn field_and_body<'a>(body: &'a Value, clause: &str, key: &str) -> Result<FieldC
     }
 }
 
-fn scalar_text(v: &Value) -> Result<String> {
+pub(crate) fn scalar_text(v: &Value) -> Result<String> {
     match v {
         Value::String(s) => Ok(s.clone()),
         Value::Number(n) => Ok(n.to_string()),
@@ -85,6 +241,60 @@ impl QueryBuilder {
 
     fn field(&self, name: &str) -> Result<(Field, FieldType)> {
         self.mapper.field(name).ok_or_else(|| bad(format!("no mapping found for field [{name}]")))
+    }
+
+    /// Each token of `text` with the byte range it came from.
+    pub(crate) fn token_spans(&self, text: &str) -> Vec<(usize, usize, String)> {
+        let mut analyzer = self.analyzer.clone();
+        let mut stream = analyzer.token_stream(text);
+        let mut out = Vec::new();
+        while let Some(token) = stream.next() {
+            out.push((token.offset_from, token.offset_to, token.text.clone()));
+        }
+        out
+    }
+
+    /// The fields a `fields` list names, with their boosts. `name^2` sets a
+    /// boost and `*` matches any characters; with no list, every text field.
+    /// Names that are not mapped are ignored, as in Elasticsearch.
+    pub(crate) fn expand_fields(&self, spec: Option<&Value>) -> Result<Vec<(String, f32)>> {
+        let all_text =
+            || self.mapper.fields().filter(|(_, t)| *t == FieldType::Text).map(|(n, _)| (n.to_string(), 1.0));
+        let items = match spec {
+            None | Some(Value::Null) => return Ok(all_text().collect()),
+            Some(Value::Array(items)) => items.clone(),
+            Some(single @ Value::String(_)) => vec![single.clone()],
+            Some(other) => return Err(bad(format!("[fields] must be a list of field names, got {other}"))),
+        };
+        let mut out: Vec<(String, f32)> = Vec::new();
+        for item in &items {
+            let text =
+                item.as_str().ok_or_else(|| bad(format!("[fields] entries must be strings, got {item}")))?;
+            let (pattern, boost) = match text.rsplit_once('^') {
+                Some((name, boost)) => {
+                    (name, boost.parse::<f32>().map_err(|_| bad(format!("invalid boost in field [{text}]")))?)
+                }
+                None => (text, 1.0),
+            };
+            let before = out.len();
+            if pattern.contains('*') {
+                out.extend(
+                    self.mapper
+                        .fields()
+                        .filter(|(n, _)| glob_matches(pattern, n))
+                        .map(|(n, _)| (n.to_string(), boost)),
+                );
+            } else if self.mapper.field(pattern).is_some() {
+                out.push((pattern.to_string(), boost));
+            }
+            // A field named twice keeps its first boost.
+            let (seen, added) = out.split_at(before);
+            let keep: Vec<(String, f32)> =
+                added.iter().filter(|(n, _)| !seen.iter().any(|(s, _)| s == n)).cloned().collect();
+            out.truncate(before);
+            out.extend(keep);
+        }
+        Ok(out)
     }
 
     pub(crate) fn tokens(&self, text: &str) -> Vec<(usize, String)> {
@@ -233,10 +443,78 @@ impl QueryBuilder {
             "match" => self.match_query(body, "match", false),
             // Search as you type: the last word matches as a prefix.
             "match_bool_prefix" => self.match_query(body, "match_bool_prefix", true),
-            "match_phrase" => self.match_phrase(body),
+            "match_phrase" => {
+                let (name, value, options) = field_and_body(body, "match_phrase", "query")?;
+                let slop = options.and_then(|o| o.get("slop")).and_then(Value::as_u64).unwrap_or(0) as u32;
+                Ok(boosted(self.phrase_field(name, value, slop)?, boost_of(options)?))
+            }
+            "match_phrase_prefix" => {
+                let (name, value, options) = field_and_body(body, "match_phrase_prefix", "query")?;
+                let expansions = options.and_then(|o| o.get("max_expansions")).and_then(Value::as_u64);
+                Ok(boosted(self.phrase_prefix_field(name, value, expansions)?, boost_of(options)?))
+            }
+            "multi_match" => self.multi_match(body),
+            "dis_max" => {
+                let queries = match body.get("queries") {
+                    Some(Value::Array(items)) => {
+                        items.iter().map(|q| self.build(q)).collect::<Result<Vec<_>>>()?
+                    }
+                    _ => return Err(bad("[dis_max] requires a [queries] array")),
+                };
+                let tie_breaker = body.get("tie_breaker").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+                let query: Box<dyn Query> = match queries.len() {
+                    0 => Box::new(EmptyQuery),
+                    _ => Box::new(DisjunctionMaxQuery::with_tie_breaker(queries, tie_breaker)),
+                };
+                Ok(boosted(query, boost_of(body.as_object())?))
+            }
+            "constant_score" => {
+                let filter = body.get("filter").ok_or_else(|| bad("[constant_score] requires a [filter]"))?;
+                let boost = boost_of(body.as_object())?.unwrap_or(1.0);
+                Ok(Box::new(ConstScoreQuery::new(self.build(filter)?, boost)))
+            }
             "term" => {
-                let (field, value, _) = field_and_body(body, "term", "value")?;
-                self.exact(field, value)
+                let (field, value, options) = field_and_body(body, "term", "value")?;
+                Ok(boosted(self.exact(field, value)?, boost_of(options)?))
+            }
+            "prefix" => {
+                let (name, value, options) = field_and_body(body, "prefix", "value")?;
+                let mut pattern = String::new();
+                push_literal(&mut pattern, &self.automaton_text(name, value)?, case_insensitive(options));
+                pattern.push_str(".*");
+                Ok(boosted(self.regex(name, &pattern)?, boost_of(options)?))
+            }
+            "wildcard" => {
+                let (name, body) = single_entry(body, "wildcard")?;
+                let (value, options) = match body {
+                    Value::Object(options) => (
+                        options
+                            .get("value")
+                            .or_else(|| options.get("wildcard"))
+                            .ok_or_else(|| bad(format!("[wildcard] on [{name}] requires [value]")))?,
+                        Some(options),
+                    ),
+                    other => (other, None),
+                };
+                let pattern = wildcard_pattern(&self.automaton_text(name, value)?, case_insensitive(options));
+                Ok(boosted(self.regex(name, &pattern)?, boost_of(options)?))
+            }
+            "regexp" => {
+                let (name, value, options) = field_and_body(body, "regexp", "value")?;
+                Ok(boosted(self.regex(name, &scalar_text(value)?)?, boost_of(options)?))
+            }
+            "fuzzy" => {
+                let (name, value, options) = field_and_body(body, "fuzzy", "value")?;
+                let (field, _) = self.field(name)?;
+                let text = self.automaton_text(name, value)?;
+                // Elasticsearch's default for this clause is AUTO.
+                let fuzziness = match options.and_then(|o| o.get("fuzziness")) {
+                    None => Fuzziness::Auto,
+                    some => Fuzziness::parse(some, "fuzzy")?,
+                };
+                let term = Term::from_field_text(field, &text);
+                let query = crate::fuzzy::ScoredFuzzyQuery::new(term, fuzziness.edits(&text));
+                Ok(boosted(Box::new(query), boost_of(options)?))
             }
             "terms" => {
                 let (field, values) = single_entry(body, "terms")?;
@@ -284,25 +562,23 @@ impl QueryBuilder {
 
     fn match_query(&self, body: &Value, clause: &str, prefix_last: bool) -> Result<Box<dyn Query>> {
         let (name, value, options) = field_and_body(body, clause, "query")?;
+        let query = self.match_field(name, value, &MatchOptions::parse(options, clause)?, prefix_last)?;
+        Ok(boosted(query, boost_of(options)?))
+    }
+
+    /// The words of `value` on one field: any of them, or all with `and`.
+    fn match_field(
+        &self,
+        name: &str,
+        value: &Value,
+        options: &MatchOptions,
+        prefix_last: bool,
+    ) -> Result<Box<dyn Query>> {
         let (field, field_type) = self.field(name)?;
         if field_type != FieldType::Text {
             return self.exact(name, value);
         }
-        let conjunction = match options.and_then(|o| o.get("operator")).and_then(Value::as_str) {
-            None => false,
-            Some(op) if op.eq_ignore_ascii_case("or") => false,
-            Some(op) if op.eq_ignore_ascii_case("and") => true,
-            Some(op) => return Err(bad(format!("[match] operator must be and/or, got [{op}]"))),
-        };
-        let occur = if conjunction { Occur::Must } else { Occur::Should };
-        let fuzziness = match options.and_then(|o| o.get("fuzziness")) {
-            None | Some(Value::Null) => Fuzziness::Exact,
-            Some(Value::String(auto)) if auto.eq_ignore_ascii_case("auto") => Fuzziness::Auto,
-            Some(other) => match other.as_u64().or_else(|| other.as_str().and_then(|s| s.parse().ok())) {
-                Some(edits @ 0..=2) => Fuzziness::Fixed(edits as u8),
-                _ => return Err(bad(format!("[match] fuzziness must be 0, 1, 2 or AUTO, got {other}"))),
-            },
-        };
+        let occur = if options.conjunction { Occur::Must } else { Occur::Should };
         let tokens = self.tokens(&scalar_text(value)?);
         let last = tokens.len().saturating_sub(1);
         let mut clauses: Vec<(Occur, Box<dyn Query>)> = tokens
@@ -310,39 +586,36 @@ impl QueryBuilder {
             .enumerate()
             .map(|(position, (_, text))| {
                 let term = Term::from_field_text(field, &text);
-                let edits = match fuzziness {
-                    Fuzziness::Exact => 0,
-                    Fuzziness::Fixed(edits) => edits,
-                    // Elasticsearch's AUTO: short words must match exactly.
-                    Fuzziness::Auto => match text.chars().count() {
-                        0..=2 => 0,
-                        3..=5 => 1,
-                        _ => 2,
-                    },
-                };
+                let edits = options.fuzziness.edits(&text);
                 let query: Box<dyn Query> = match (prefix_last && position == last, edits) {
                     (true, _) => Box::new(FuzzyTermQuery::new_prefix(term, edits, true)),
                     (false, 0) => Box::new(TermQuery::new(term, IndexRecordOption::WithFreqs)),
-                    (false, _) => Box::new(FuzzyTermQuery::new(term, edits, true)),
+                    // Near misses score like the words they turn out to be,
+                    // a little lower per edit, so exact matches rank first.
+                    (false, _) => Box::new(crate::fuzzy::ScoredFuzzyQuery::new(term, edits)),
                 };
                 (occur, query)
             })
             .collect();
+        let required = match options.minimum {
+            Some(minimum) if !options.conjunction => minimum.required(clauses.len()),
+            _ => 0,
+        };
         Ok(match clauses.len() {
             // Text that analyzes to nothing matches nothing, as in Elasticsearch.
             0 => Box::new(EmptyQuery),
             1 => clauses.pop().expect("length checked").1,
+            _ if required > 1 => Box::new(BooleanQuery::with_minimum_required_clauses(clauses, required)),
             _ => Box::new(BooleanQuery::new(clauses)),
         })
     }
 
-    fn match_phrase(&self, body: &Value) -> Result<Box<dyn Query>> {
-        let (name, value, options) = field_and_body(body, "match_phrase", "query")?;
+    /// The words of `value` next to each other, at most `slop` moves apart.
+    fn phrase_field(&self, name: &str, value: &Value, slop: u32) -> Result<Box<dyn Query>> {
         let (field, field_type) = self.field(name)?;
         if field_type != FieldType::Text {
             return self.exact(name, value);
         }
-        let slop = options.and_then(|o| o.get("slop")).and_then(Value::as_u64).unwrap_or(0) as u32;
         let mut terms: Vec<(usize, Term)> = self
             .tokens(&scalar_text(value)?)
             .into_iter()
@@ -356,6 +629,96 @@ impl QueryBuilder {
             _ if slop == 0 => Box::new(crate::phrase::PrunedPhraseQuery::new(terms)),
             _ => Box::new(PhraseQuery::new_with_offset_and_slop(terms, slop)),
         })
+    }
+
+    /// A phrase whose last word is a prefix: "ball va" finds "ball valve".
+    fn phrase_prefix_field(
+        &self,
+        name: &str,
+        value: &Value,
+        expansions: Option<u64>,
+    ) -> Result<Box<dyn Query>> {
+        let (field, field_type) = self.field(name)?;
+        if field_type != FieldType::Text {
+            return Err(bad(format!("[match_phrase_prefix] needs a text field, [{name}] is not one")));
+        }
+        let mut terms: Vec<(usize, Term)> = self
+            .tokens(&scalar_text(value)?)
+            .into_iter()
+            .map(|(position, text)| (position, Term::from_field_text(field, &text)))
+            .collect();
+        Ok(match terms.len() {
+            0 => Box::new(EmptyQuery),
+            1 => Box::new(FuzzyTermQuery::new_prefix(terms.pop().expect("length checked").1, 0, true)),
+            _ => {
+                let mut query = PhrasePrefixQuery::new_with_offset(terms);
+                if let Some(expansions) = expansions {
+                    query.set_max_expansions(expansions.min(u32::MAX as u64) as u32);
+                }
+                Box::new(query)
+            }
+        })
+    }
+
+    /// One text searched in several fields. `best_fields` (the default)
+    /// scores a document by its best field plus `tie_breaker` times the
+    /// others; `most_fields` and `cross_fields` add the fields up.
+    /// `cross_fields` is treated as `most_fields`: words are not blended
+    /// across fields.
+    fn multi_match(&self, body: &Value) -> Result<Box<dyn Query>> {
+        let options = body.as_object().ok_or_else(|| bad("[multi_match] must be an object"))?;
+        let value = options.get("query").ok_or_else(|| bad("[multi_match] requires [query]"))?;
+        let kind = options.get("type").and_then(Value::as_str).unwrap_or("best_fields");
+        let match_options = MatchOptions::parse(Some(options), "multi_match")?;
+        let slop = options.get("slop").and_then(Value::as_u64).unwrap_or(0) as u32;
+        let expansions = options.get("max_expansions").and_then(Value::as_u64);
+        let mut queries: Vec<Box<dyn Query>> = Vec::new();
+        for (name, boost) in self.expand_fields(options.get("fields"))? {
+            let text_field = self.field(&name)?.1 == FieldType::Text;
+            let query = match kind {
+                "best_fields" | "most_fields" | "cross_fields" => {
+                    self.match_field(&name, value, &match_options, false)
+                }
+                "bool_prefix" => self.match_field(&name, value, &match_options, true),
+                "phrase" => self.phrase_field(&name, value, slop),
+                "phrase_prefix" if text_field => self.phrase_prefix_field(&name, value, expansions),
+                "phrase_prefix" => continue,
+                other => return Err(bad(format!("[multi_match] type [{other}] is not supported"))),
+            };
+            match query {
+                Ok(query) => queries.push(boosted(query, Some(boost))),
+                // The text is not a valid value for this field (a word in
+                // a number field): the field cannot match, so leave it out.
+                Err(_) if !text_field => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let tie_breaker = options.get("tie_breaker").and_then(Value::as_f64).map(|t| t as f32);
+        let query: Box<dyn Query> = match (queries.len(), kind) {
+            (0, _) => Box::new(EmptyQuery),
+            (1, _) => queries.pop().expect("length checked"),
+            (_, "most_fields" | "cross_fields" | "bool_prefix") => Box::new(BooleanQuery::union(queries)),
+            _ => Box::new(DisjunctionMaxQuery::with_tie_breaker(queries, tie_breaker.unwrap_or(0.0))),
+        };
+        Ok(boosted(query, boost_of(Some(options))?))
+    }
+
+    /// The text of a prefix, wildcard or fuzzy clause. These are not
+    /// analyzed; text fields hold lowercase words, so the text is lowercased.
+    fn automaton_text(&self, name: &str, value: &Value) -> Result<String> {
+        let text = scalar_text(value)?;
+        Ok(match self.field(name)?.1 {
+            FieldType::Text => text.to_lowercase(),
+            FieldType::Keyword => text,
+            _ => return Err(bad(format!("field [{name}] must be text or keyword for this query"))),
+        })
+    }
+
+    fn regex(&self, name: &str, pattern: &str) -> Result<Box<dyn Query>> {
+        let (field, _) = self.field(name)?;
+        let query = RegexQuery::from_pattern(pattern, field)
+            .map_err(|e| bad(format!("invalid pattern for field [{name}]: {e}")))?;
+        Ok(Box::new(query))
     }
 
     fn range(&self, body: &Value) -> Result<Box<dyn Query>> {
@@ -421,19 +784,12 @@ impl QueryBuilder {
         }
         clauses.extend(must_not.into_iter().map(|q| (Occur::MustNot, q)));
 
-        let minimum = match body.get("minimum_should_match") {
-            None => None,
-            Some(v) => Some(
-                v.as_u64()
-                    .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-                    .ok_or_else(|| bad("[minimum_should_match] must be a non-negative integer"))?
-                    as usize,
-            ),
-        };
-        Ok(match minimum {
+        let minimum = Minimum::parse(body.get("minimum_should_match"))?.map(|m| m.required(num_should));
+        let query: Box<dyn Query> = match minimum {
             Some(n) if num_should > 0 => Box::new(BooleanQuery::with_minimum_required_clauses(clauses, n)),
             _ => Box::new(BooleanQuery::new(clauses)),
-        })
+        };
+        Ok(boosted(query, boost_of(Some(body))?))
     }
 
     fn query_string(&self, body: &Value) -> Result<Box<dyn Query>> {
@@ -463,6 +819,10 @@ impl QueryBuilder {
         }
         parser.parse_query(text).map_err(|e| bad(format!("failed to parse query_string [{text}]: {e}")))
     }
+}
+
+fn case_insensitive(options: Option<&Map<String, Value>>) -> bool {
+    options.and_then(|o| o.get("case_insensitive")).and_then(Value::as_bool).unwrap_or(false)
 }
 
 /// The inclusive range of timestamps (microseconds) a query can match on

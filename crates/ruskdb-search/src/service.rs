@@ -11,12 +11,14 @@ use ruskdb_common::{Error, IndexConfig, Result};
 use ruskdb_metastore::{Manifest, Metastore, SplitMeta, split_key};
 use ruskdb_split::{DocMapper, SplitCache, SplitDirectory};
 use ruskdb_storage::Storage;
+use serde_json::Value;
 use serde_json::value::RawValue;
 use tantivy::aggregation::agg_req::Aggregations;
 use tantivy::aggregation::intermediate_agg_result::IntermediateAggregationResults;
 use tantivy::schema::Value as _;
 use tantivy::{DocAddress, Executor, Index, ReloadPolicy, Searcher, TantivyDocument};
 
+use crate::highlight::Highlighter;
 use crate::leaf::{self, CountPlan, LeafRequest, LeafResponse, Ranking, SortValue, SplitStats};
 use crate::query::QueryBuilder;
 use crate::request::{Hit, SearchRequest, SearchResponse, SearchStats, TrackTotal};
@@ -498,7 +500,11 @@ impl SearchService {
         let page: Vec<(SortValue, usize, DocAddress)> =
             candidates.into_iter().skip(request.from).take(request.size).collect();
 
-        let hits = self.fetch(&ctx, &searchers, page, request.include_source, &ranking).await?;
+        let highlighter = request
+            .highlight
+            .as_ref()
+            .map(|spec| Arc::new(Highlighter::new(&ctx.builder, spec, request.query.as_ref())));
+        let hits = self.fetch(&ctx, &searchers, page, request.include_source, &ranking, highlighter).await?;
 
         let aggregations = match (merged_aggs, aggs) {
             (Some(merged), Some(aggs)) => {
@@ -536,23 +542,32 @@ impl SearchService {
         page: Vec<(SortValue, usize, DocAddress)>,
         include_source: bool,
         ranking: &Ranking,
+        highlighter: Option<Arc<Highlighter>>,
     ) -> Result<Vec<Hit>> {
-        type Loaded = (String, Option<Box<RawValue>>);
+        type Loaded = (String, Option<Box<RawValue>>, Option<Value>);
         fn load(
             ctx: &QueryContext,
             searcher: &Searcher,
             address: DocAddress,
             include_source: bool,
+            highlighter: Option<&Highlighter>,
         ) -> Result<Loaded> {
             let mapper = ctx.builder.mapper();
             let doc: TantivyDocument = searcher.doc(address).map_err(|e| Error::Index(e.to_string()))?;
             let text = |field| doc.get_first(field).and_then(|v| v.as_str()).map(str::to_owned);
             let id = text(mapper.id_field()).unwrap_or_default();
-            let source = match (include_source, text(mapper.source_field())) {
+            let raw = text(mapper.source_field());
+            let highlight = match (highlighter, &raw) {
+                (Some(highlighter), Some(raw)) => serde_json::from_str::<Value>(raw)
+                    .ok()
+                    .and_then(|source| highlighter.highlight(&ctx.builder, &source)),
+                _ => None,
+            };
+            let source = match (include_source, raw) {
                 (true, Some(raw)) => Some(RawValue::from_string(raw).map_err(Error::internal)?),
                 _ => None,
             };
-            Ok((id, source))
+            Ok((id, source, highlight))
         }
 
         let targets: Vec<(Searcher, DocAddress, bool)> = page
@@ -568,7 +583,9 @@ impl SearchService {
             tokio::task::spawn_blocking(move || {
                 targets
                     .iter()
-                    .map(|(searcher, address, _)| load(&ctx, searcher, *address, include_source))
+                    .map(|(searcher, address, _)| {
+                        load(&ctx, searcher, *address, include_source, highlighter.as_deref())
+                    })
                     .collect::<Result<Vec<_>>>()
             })
             .await
@@ -579,10 +596,13 @@ impl SearchService {
             // concurrently instead of one after another.
             let fetches = targets.into_iter().map(|(searcher, address, _)| {
                 let ctx = ctx.clone();
+                let highlighter = highlighter.clone();
                 async move {
-                    tokio::task::spawn_blocking(move || load(&ctx, &searcher, address, include_source))
-                        .await
-                        .map_err(join_err)?
+                    tokio::task::spawn_blocking(move || {
+                        load(&ctx, &searcher, address, include_source, highlighter.as_deref())
+                    })
+                    .await
+                    .map_err(join_err)?
                 }
             });
             futures::future::try_join_all(fetches).await?
@@ -590,15 +610,17 @@ impl SearchService {
         Ok(loaded
             .into_iter()
             .zip(page)
-            .map(|((id, source), (value, ..))| match ranking {
+            .map(|((id, source, highlight), (value, ..))| match ranking {
                 Ranking::Score => {
                     let score = match value {
                         SortValue::Score(s) => Some(s),
                         _ => None,
                     };
-                    Hit { id, score, source, sort: None }
+                    Hit { id, score, source, sort: None, highlight }
                 }
-                Ranking::Field { .. } => Hit { id, score: None, source, sort: Some(value.to_json()) },
+                Ranking::Field { .. } => {
+                    Hit { id, score: None, source, sort: Some(value.to_json()), highlight }
+                }
             })
             .collect())
     }

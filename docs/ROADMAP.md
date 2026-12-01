@@ -99,8 +99,13 @@ Goal: relevance features a search product needs, all changeable without reindexi
 - [ ] `search_analyzer` and multi-fields
 - [ ] Synonym sets stored in the bucket, `_synonyms` API, Solr and WordNet formats
 - [ ] Query-time synonym expansion, including multi-word synonyms as phrases, scored as one term
-- [ ] `fuzzy` and `fuzziness`, `match_phrase` with slop, `match_phrase_prefix`, `multi_match`
-- [ ] Highlighting, field boosts, `_analyze`
+- [x] `fuzzy` and `fuzziness`, `match_phrase` with slop, `match_phrase_prefix`, `multi_match`, `dis_max`, `constant_score`
+- [x] Fuzzy matches scored like the words they expand to, with blended frequencies, cached per segment
+- [x] Highlighting and field boosts (`boost` on clauses, `name^3` in `multi_match`)
+- [x] Known-item relevance eval against Elasticsearch on real product data (`scripts/relevance-eval.py`): recall@10 0.83 against 0.84 with the same queries
+- [ ] `cross_fields` that blends words across fields (treated as `most_fields` today); `prefix_length` for fuzzy
+- [ ] `function_score` / ranking by a numeric field such as sales
+- [ ] `_analyze`
 - [ ] Relevance tests: a judged query set with NDCG tracked in CI
 
 ## M5: Vector and hybrid search
@@ -131,7 +136,8 @@ Goal: filtered approximate nearest-neighbour search with a cold query in single-
 - [x] Aggregations: `terms`, `date_histogram`, `histogram`, `range`, metrics, percentiles (through Tantivy)
 - [x] `sort` on one field, `query_string`, `exists`
 - [ ] Multi-key `sort`, `search_after`, `_source` filtering
-- [ ] `prefix`, `wildcard`, `function_score`
+- [x] `prefix`, `wildcard`, `regexp`
+- [x] Compressed request bodies (gzip, zstd)
 - [ ] `_msearch`, `_cat/indices`, index templates, dynamic mapping
 - [ ] Compatibility test suite driven by the official ES clients
 

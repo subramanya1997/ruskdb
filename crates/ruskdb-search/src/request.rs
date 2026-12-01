@@ -38,6 +38,8 @@ pub struct SearchRequest {
     pub aggs: Option<Value>,
     pub include_source: bool,
     pub track_total: TrackTotal,
+    /// Fields to return fragments of, with the matched words marked.
+    pub highlight: Option<crate::highlight::HighlightSpec>,
 }
 
 impl Default for SearchRequest {
@@ -50,6 +52,7 @@ impl Default for SearchRequest {
             aggs: None,
             include_source: true,
             track_total: TrackTotal::Exact,
+            highlight: None,
         }
     }
 }
@@ -90,6 +93,7 @@ impl SearchRequest {
                         _ => return Err(bad("[track_total_hits] must be true, false or a count".into())),
                     }
                 }
+                "highlight" => request.highlight = Some(crate::highlight::HighlightSpec::from_json(value)?),
                 "timeout" | "version" | "explain" => {}
                 other => return Err(bad(format!("unsupported search option [{other}]"))),
             }
@@ -158,6 +162,8 @@ pub struct Hit {
     /// The original document JSON, passed through without re-parsing.
     pub source: Option<Box<RawValue>>,
     pub sort: Option<Value>,
+    /// Field name to marked fragments, when the request asked for them.
+    pub highlight: Option<Value>,
 }
 
 /// What it cost to answer, for logs and benchmarks.
@@ -195,6 +201,9 @@ impl SearchResponse {
                 }
                 if let Some(sort) = &hit.sort {
                     out["sort"] = json!([sort]);
+                }
+                if let Some(highlight) = &hit.highlight {
+                    out["highlight"] = highlight.clone();
                 }
                 out
             })

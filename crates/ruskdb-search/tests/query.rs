@@ -70,7 +70,11 @@ fn accepts_every_supported_clause() {
 
 #[test]
 fn rejects_malformed_clauses_with_useful_messages() {
-    rejects(json!({ "fuzzy": { "message": "x" } }), "unsupported query type [fuzzy]");
+    rejects(json!({ "span_near": { "message": "x" } }), "unsupported query type [span_near]");
+    rejects(json!({ "fuzzy": { "message": { "value": "x", "fuzziness": 9 } } }), "fuzziness must be");
+    rejects(json!({ "match": { "message": { "query": "x", "boost": -1 } } }), "[boost]");
+    rejects(json!({ "multi_match": { "fields": ["message"] } }), "requires [query]");
+    rejects(json!({ "dis_max": {} }), "[queries] array");
     rejects(json!({}), "exactly one key");
     rejects(json!({ "match_all": {}, "term": {} }), "exactly one key");
     rejects(json!("match_all"), "exactly one key");
@@ -91,7 +95,7 @@ fn rejects_malformed_clauses_with_useful_messages() {
     rejects(json!({ "bool": { "musts": [] } }), "does not support [musts]");
     rejects(json!({ "bool": { "must": [{ "nope": {} }] } }), "unsupported query type [nope]");
     rejects(
-        json!({ "bool": { "should": [{ "match_all": {} }], "minimum_should_match": "75%" } }),
+        json!({ "bool": { "should": [{ "match_all": {} }], "minimum_should_match": "most" } }),
         "minimum_should_match",
     );
     rejects(json!({ "query_string": {} }), "[query] string");
