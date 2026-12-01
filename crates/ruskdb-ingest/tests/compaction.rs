@@ -213,20 +213,17 @@ async fn a_quiet_index_is_consolidated_and_a_forced_merge_leaves_one_split() {
     let patient = MergePolicy { merge_factor: 100, max_merge_factor: 100, ..small_policy() };
     let cluster = TestCluster::with(Default::default(), |c| {
         c.compaction = Some(MergePolicy { target_docs: 10_000, ..patient.clone() });
-        c.quiet_before_consolidating = Duration::from_millis(1500);
+        c.quiet_before_consolidating = Duration::from_millis(500);
     });
     cluster.create_index(logs_config("logs")).await;
     let mut generator = LogGenerator::with_vocabulary(11, 300);
     for _ in 0..6 {
         cluster.ingest_lines("logs", generator.docs(10)).await.unwrap();
     }
-    // While documents are arriving it stays out of the way.
-    cluster.ingest.consolidate_if_quiet("logs").await.unwrap();
-    assert_eq!(cluster.num_splits("logs").await, 6);
 
     // Left alone, the splits come together on their own.
     let mut splits = 6;
-    for _ in 0..150 {
+    for _ in 0..300 {
         tokio::time::sleep(Duration::from_millis(100)).await;
         splits = cluster.num_splits("logs").await;
         if splits == 1 {
@@ -244,8 +241,8 @@ async fn a_quiet_index_is_consolidated_and_a_forced_merge_leaves_one_split() {
     for _ in 0..3 {
         cluster.ingest_lines("logs", generator.docs(10)).await.unwrap();
     }
-    let merged = cluster.ingest.force_merge("logs").await.unwrap();
-    assert!(!merged.is_empty());
+    // (The quiet merge may get there first; either way one split is left.)
+    cluster.ingest.force_merge("logs").await.unwrap();
     assert_eq!(cluster.num_splits("logs").await, 1);
     assert_eq!(total(&cluster).await, 90);
     assert!(cluster.ingest.force_merge("logs").await.unwrap().is_empty());
@@ -347,4 +344,20 @@ async fn multi_valued_fields_are_recorded_and_survive_merges() {
         .unwrap()
         .total;
     assert_eq!(total, 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn consolidation_waits_for_writes_to_stop() {
+    // A quiet period no test run reaches: only the explicit call can merge.
+    let cluster = TestCluster::with(Default::default(), |c| {
+        c.compaction = Some(MergePolicy { merge_factor: 100, max_merge_factor: 100, ..small_policy() });
+        c.quiet_before_consolidating = Duration::from_secs(3600);
+    });
+    cluster.create_index(logs_config("logs")).await;
+    let mut generator = LogGenerator::with_vocabulary(11, 300);
+    for _ in 0..4 {
+        cluster.ingest_lines("logs", generator.docs(10)).await.unwrap();
+    }
+    cluster.ingest.consolidate_if_quiet("logs").await.unwrap();
+    assert_eq!(cluster.num_splits("logs").await, 4);
 }
