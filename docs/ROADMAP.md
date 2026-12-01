@@ -104,14 +104,13 @@ Goal: relevance features a search product needs, all changeable without reindexi
 - [ ] Synonym sets stored in the bucket with a `_synonyms` API, so they change without recreating the index
 - [ ] Light English stemmer (the standard one stands in for it); other stop-word sets than English
 - [ ] Field length that does not count shingles and prefixes, as Lucene discounts them
-- [ ] Index-time synonyms; `_analyze`
+- [ ] Index-time synonyms
 - [x] `fuzzy` and `fuzziness`, `match_phrase` with slop, `match_phrase_prefix`, `multi_match`, `dis_max`, `constant_score`
 - [x] Fuzzy matches scored like the words they expand to, with blended frequencies, cached per segment
 - [x] Highlighting and field boosts (`boost` on clauses, `name^3` in `multi_match`)
 - [x] Known-item relevance eval against Elasticsearch on real product data (`scripts/relevance-eval.py`): recall@10 0.83 against 0.84 with the same queries
 - [ ] `cross_fields` that blends words across fields (treated as `most_fields` today); `prefix_length` for fuzzy
 - [ ] `function_score` / ranking by a numeric field such as sales
-- [ ] `_analyze`
 - [ ] Relevance tests: a judged query set with NDCG tracked in CI
 
 ## M5: Vector and hybrid search
