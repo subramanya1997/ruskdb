@@ -15,6 +15,100 @@ pub struct SortSpec {
     pub descending: bool,
 }
 
+/// The fields of a document to return. Names are paths (`price.amount`)
+/// and may use `*`; naming an object keeps everything inside it.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SourceFilter {
+    /// Empty keeps every field that is not excluded.
+    pub includes: Vec<String>,
+    pub excludes: Vec<String>,
+}
+
+impl SourceFilter {
+    pub fn from_json(value: &Value) -> Result<Self> {
+        let bad = || {
+            Error::InvalidRequest("[_source] must be true, false, field names, or includes/excludes".into())
+        };
+        let names = |value: &Value| -> Result<Vec<String>> {
+            match value {
+                Value::String(name) => Ok(vec![name.clone()]),
+                Value::Array(names) => {
+                    names.iter().map(|n| n.as_str().map(str::to_owned).ok_or_else(bad)).collect()
+                }
+                _ => Err(bad()),
+            }
+        };
+        match value {
+            Value::Object(options) => {
+                let mut filter = Self::default();
+                for (key, value) in options {
+                    match key.as_str() {
+                        "includes" | "include" => filter.includes = names(value)?,
+                        "excludes" | "exclude" => filter.excludes = names(value)?,
+                        _ => return Err(bad()),
+                    }
+                }
+                Ok(filter)
+            }
+            other => Ok(Self { includes: names(other)?, excludes: Vec::new() }),
+        }
+    }
+
+    /// `source` with only the wanted fields.
+    pub fn apply(&self, source: &Value) -> Value {
+        self.keep(source, "")
+    }
+
+    fn keep(&self, value: &Value, prefix: &str) -> Value {
+        let Value::Object(object) = value else { return value.clone() };
+        let mut out = serde_json::Map::new();
+        for (key, inner) in object {
+            let path = if prefix.is_empty() { key.clone() } else { format!("{prefix}.{key}") };
+            if self.excludes.iter().any(|pattern| matches(pattern, &path)) {
+                continue;
+            }
+            // Named itself, or inside something named.
+            let wanted = self.includes.is_empty()
+                || self.includes.iter().any(|pattern| {
+                    matches(pattern, &path)
+                        || path.strip_prefix(pattern.as_str()).is_some_and(|rest| rest.starts_with('.'))
+                });
+            let inside = |pattern: &String| {
+                pattern.strip_prefix(path.as_str()).is_some_and(|rest| rest.starts_with('.'))
+            };
+            let narrowed = self.excludes.iter().any(inside) || (!wanted && self.includes.iter().any(inside));
+            if wanted && !narrowed {
+                out.insert(key.clone(), inner.clone());
+            } else if (wanted || narrowed) && inner.is_object() {
+                let kept = self.keep(inner, &path);
+                if wanted || kept.as_object().is_some_and(|o| !o.is_empty()) {
+                    out.insert(key.clone(), kept);
+                }
+            } else if wanted {
+                out.insert(key.clone(), inner.clone());
+            }
+        }
+        Value::Object(out)
+    }
+}
+
+/// True when `path` matches `pattern`, where `*` stands for any characters.
+fn matches(pattern: &str, path: &str) -> bool {
+    let mut parts = pattern.split('*');
+    let Some(mut rest) = path.strip_prefix(parts.next().unwrap_or("")) else { return false };
+    let parts: Vec<&str> = parts.collect();
+    for (i, part) in parts.iter().enumerate() {
+        if i + 1 == parts.len() {
+            return rest.ends_with(part);
+        }
+        match rest.find(part) {
+            Some(at) => rest = &rest[at + part.len()..],
+            None => return false,
+        }
+    }
+    rest.is_empty()
+}
+
 /// Elasticsearch's default `track_total_hits`.
 pub const DEFAULT_TRACK_TOTAL: u64 = 10_000;
 
@@ -37,6 +131,8 @@ pub struct SearchRequest {
     pub sort: Option<SortSpec>,
     pub aggs: Option<Value>,
     pub include_source: bool,
+    /// Which fields of `_source` to return; `None` returns it whole.
+    pub source_filter: Option<SourceFilter>,
     pub track_total: TrackTotal,
     /// Fields to return fragments of, with the matched words marked.
     pub highlight: Option<crate::highlight::HighlightSpec>,
@@ -51,6 +147,7 @@ impl Default for SearchRequest {
             sort: None,
             aggs: None,
             include_source: true,
+            source_filter: None,
             track_total: TrackTotal::Exact,
             highlight: None,
         }
@@ -81,10 +178,10 @@ impl SearchRequest {
                 }
                 "sort" => request.sort = parse_sort(value)?,
                 "aggs" | "aggregations" => request.aggs = Some(value.clone()),
-                "_source" => {
-                    request.include_source =
-                        value.as_bool().ok_or_else(|| bad("[_source] only supports true or false".into()))?
-                }
+                "_source" => match value {
+                    Value::Bool(include) => request.include_source = *include,
+                    other => request.source_filter = Some(SourceFilter::from_json(other)?),
+                },
                 "track_total_hits" => {
                     request.track_total = match (value.as_bool(), value.as_u64()) {
                         (Some(true), _) => TrackTotal::Exact,

@@ -108,6 +108,18 @@ async fn hits_are_ranked_counted_and_paged_together() {
         (Some("shop-orders"), Some("acme"))
     );
 
+    // Only the fields asked for come back, from either index.
+    let slim = c
+        .search("shop-*", json!({ "query": query, "_source": ["name", "customer"], "size": 20 }))
+        .await
+        .unwrap()
+        .to_json("shop-*");
+    for hit in slim["hits"]["hits"].as_array().unwrap() {
+        let source = hit["_source"].as_object().unwrap();
+        assert!(source.contains_key("name") && !source.contains_key("amount"), "{source:?}");
+        assert_eq!(source.contains_key("customer"), hit["_index"] == "shop-orders");
+    }
+
     // Pages do not overlap and together are the whole result.
     let all = hits(&c, "shop-*", json!({ "query": query, "size": 20 })).await;
     let mut paged = Vec::new();

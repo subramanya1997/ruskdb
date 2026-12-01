@@ -69,9 +69,43 @@ fn options() {
     assert!(!request.include_source);
     assert!(request.aggs.is_some());
     assert!(parse(json!({ "aggs": {} })).unwrap().aggs.is_some());
-    assert!(parse(json!({ "_source": ["a"] })).is_err());
+    assert!(parse(json!({ "_source": ["a"] })).unwrap().source_filter.is_some());
     assert!(
         matches!(parse(json!({ "highlight": {} })), Err(Error::InvalidRequest(m)) if m.contains("highlight"))
     );
     assert!(parse(json!([1])).is_err());
+}
+
+#[test]
+fn source_filters() {
+    use ruskdb_search::SourceFilter;
+    let doc = json!({
+        "name": "ball valve", "brand": "Apollo", "long_desc_search": "ball valve brass ...",
+        "price": { "amount": 42.5, "currency": "USD", "tiers": { "bulk": 40 } },
+        "images": [{ "url": "a.png" }]
+    });
+    let keep = |spec: Value| SourceFilter::from_json(&spec).unwrap().apply(&doc);
+    assert_eq!(keep(json!("name")), json!({ "name": "ball valve" }));
+    assert_eq!(keep(json!(["name", "brand", "missing"])), json!({ "name": "ball valve", "brand": "Apollo" }));
+    // Patterns, and leaving things out.
+    assert_eq!(
+        keep(json!({ "excludes": ["*_search", "images", "price"] })),
+        json!({ "name": "ball valve", "brand": "Apollo" })
+    );
+    assert_eq!(keep(json!({ "includes": ["*a*"], "excludes": ["*_search"] }))["brand"], "Apollo");
+    // Paths: an object named keeps everything in it; a path keeps that part.
+    assert_eq!(keep(json!(["price"]))["price"]["tiers"]["bulk"], 40);
+    assert_eq!(keep(json!(["price.amount"])), json!({ "price": { "amount": 42.5 } }));
+    assert_eq!(keep(json!(["price.t*"])), json!({ "price": { "tiers": { "bulk": 40 } } }));
+    assert_eq!(
+        keep(json!({ "includes": ["price"], "excludes": ["price.tiers"] })),
+        json!({ "price": { "amount": 42.5, "currency": "USD" } })
+    );
+
+    let request = SearchRequest::from_json(&json!({ "_source": ["name"] })).unwrap();
+    assert!(request.include_source && request.source_filter.is_some());
+    let request = SearchRequest::from_json(&json!({ "_source": false })).unwrap();
+    assert!(!request.include_source);
+    assert!(SearchRequest::from_json(&json!({ "_source": 3 })).is_err());
+    assert!(SearchRequest::from_json(&json!({ "_source": { "only": ["a"] } })).is_err());
 }

@@ -21,7 +21,7 @@ use tantivy::{DocAddress, Executor, Index, ReloadPolicy, Searcher, TantivyDocume
 use crate::highlight::Highlighter;
 use crate::leaf::{self, CountPlan, LeafRequest, LeafResponse, Ranking, SortValue, SplitStats};
 use crate::query::QueryBuilder;
-use crate::request::{Hit, SearchRequest, SearchResponse, SearchStats, TrackTotal};
+use crate::request::{Hit, SearchRequest, SearchResponse, SearchStats, SourceFilter, TrackTotal};
 use crate::suggest::{self, Completion, Correction, Vocabulary};
 
 #[derive(Debug, Clone)]
@@ -651,6 +651,7 @@ impl SearchService {
 
         // Fetch each index's share of the page with its own mapping, then
         // put the hits back in rank order.
+        let returning = source_of(request);
         let mut hits: Vec<Option<Hit>> = page.iter().map(|_| None).collect();
         for (at, found) in gathered.iter().enumerate() {
             let places: Vec<usize> = (0..page.len()).filter(|&i| page[i].1 == at).collect();
@@ -664,7 +665,7 @@ impl SearchService {
                 .as_ref()
                 .map(|spec| Arc::new(Highlighter::new(&found.ctx.builder, spec, request.query.as_ref())));
             let fetched = self
-                .fetch(&found.ctx, &found.searchers, share, request.include_source, &ranking, highlighter)
+                .fetch(&found.ctx, &found.searchers, share, returning.clone(), &ranking, highlighter)
                 .await?;
             for (place, mut hit) in places.into_iter().zip(fetched) {
                 hit.index = found.index.clone();
@@ -707,7 +708,8 @@ impl SearchService {
         ctx: &Arc<QueryContext>,
         searchers: &HashMap<usize, OpenSplit>,
         page: Vec<(SortValue, usize, DocAddress)>,
-        include_source: bool,
+        // Which fields of `_source` to return, and whether to return it.
+        (source, include_source): (Option<Arc<SourceFilter>>, bool),
         ranking: &Ranking,
         highlighter: Option<Arc<Highlighter>>,
     ) -> Result<Vec<Hit>> {
@@ -717,6 +719,7 @@ impl SearchService {
             searcher: &Searcher,
             address: DocAddress,
             include_source: bool,
+            filter: Option<&SourceFilter>,
             highlighter: Option<&Highlighter>,
         ) -> Result<Loaded> {
             let mapper = ctx.builder.mapper();
@@ -724,14 +727,21 @@ impl SearchService {
             let text = |field| doc.get_first(field).and_then(|v| v.as_str()).map(str::to_owned);
             let id = text(mapper.id_field()).unwrap_or_default();
             let raw = text(mapper.source_field());
-            let highlight = match (highlighter, &raw) {
-                (Some(highlighter), Some(raw)) => serde_json::from_str::<Value>(raw)
-                    .ok()
-                    .and_then(|source| highlighter.highlight(&ctx.builder, &source)),
+            // Parsed only when something needs to look inside it.
+            let wants_fields = include_source && filter.is_some();
+            let parsed: Option<Value> = match &raw {
+                Some(raw) if highlighter.is_some() || wants_fields => serde_json::from_str(raw).ok(),
                 _ => None,
             };
-            let source = match (include_source, raw) {
-                (true, Some(raw)) => Some(RawValue::from_string(raw).map_err(Error::internal)?),
+            let highlight = match (highlighter, &parsed) {
+                (Some(highlighter), Some(source)) => highlighter.highlight(&ctx.builder, source),
+                _ => None,
+            };
+            let source = match (include_source, filter, &parsed, raw) {
+                (true, Some(filter), Some(source), _) => {
+                    Some(RawValue::from_string(filter.apply(source).to_string()).map_err(Error::internal)?)
+                }
+                (true, _, _, Some(raw)) => Some(RawValue::from_string(raw).map_err(Error::internal)?),
                 _ => None,
             };
             Ok((id, source, highlight))
@@ -751,7 +761,14 @@ impl SearchService {
                 targets
                     .iter()
                     .map(|(searcher, address, _)| {
-                        load(&ctx, searcher, *address, include_source, highlighter.as_deref())
+                        load(
+                            &ctx,
+                            searcher,
+                            *address,
+                            include_source,
+                            source.as_deref(),
+                            highlighter.as_deref(),
+                        )
                     })
                     .collect::<Result<Vec<_>>>()
             })
@@ -764,9 +781,17 @@ impl SearchService {
             let fetches = targets.into_iter().map(|(searcher, address, _)| {
                 let ctx = ctx.clone();
                 let highlighter = highlighter.clone();
+                let source = source.clone();
                 async move {
                     tokio::task::spawn_blocking(move || {
-                        load(&ctx, &searcher, address, include_source, highlighter.as_deref())
+                        load(
+                            &ctx,
+                            &searcher,
+                            address,
+                            include_source,
+                            source.as_deref(),
+                            highlighter.as_deref(),
+                        )
                     })
                     .await
                     .map_err(join_err)?
@@ -796,6 +821,11 @@ impl SearchService {
             })
             .collect())
     }
+}
+
+/// What `fetch` needs to know about returning `_source`.
+fn source_of(request: &SearchRequest) -> (Option<Arc<SourceFilter>>, bool) {
+    (request.source_filter.clone().map(Arc::new), request.include_source)
 }
 
 /// How long a listing of index names is trusted. An index created on

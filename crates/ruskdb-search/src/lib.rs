@@ -12,5 +12,5 @@ pub mod suggest;
 
 pub use highlight::HighlightSpec;
 pub use query::{QueryBuilder, time_bounds};
-pub use request::{Hit, SearchRequest, SearchResponse, SearchStats, SortSpec, TrackTotal};
+pub use request::{Hit, SearchRequest, SearchResponse, SearchStats, SortSpec, SourceFilter, TrackTotal};
 pub use service::{SearchConfig, SearchService, SuggestResponse};
