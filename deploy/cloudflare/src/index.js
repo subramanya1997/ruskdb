@@ -32,6 +32,18 @@ export class RuskdbNode extends DurableObject {
   }
 
   async fetch(request) {
+    // A deploy does not replace a running container. This stops it, so the
+    // next request starts the new image. Root admin key only.
+    if (request.method === "POST" && new URL(request.url).pathname === "/_ruskdb/restart") {
+      const key = this.env.RUSKDB_ADMIN_KEY;
+      if (!key || request.headers.get("authorization") !== `Bearer ${key}`) {
+        return Response.json({ error: { type: "security_exception", reason: "admin key required" }, status: 403 }, { status: 403 });
+      }
+      if (this.ctx.container.running) {
+        await this.ctx.container.destroy();
+      }
+      return Response.json({ acknowledged: true });
+    }
     // Concurrent requests share one startup and readiness check.
     this.starting ??= this.startAndWait().finally(() => {
       this.starting = undefined;

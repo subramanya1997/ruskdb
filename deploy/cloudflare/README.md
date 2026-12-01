@@ -37,6 +37,13 @@ The console is at `https://<worker>.workers.dev/console/`. It is static files
 served from the edge, so opening it does not start the container. Sign in with the admin
 key and create scoped keys there.
 
+A deploy does not replace a running container. After deploying a new
+image, restart the node (it reloads from R2):
+
+```bash
+curl -XPOST -H "Authorization: Bearer $RUSKDB_ADMIN_KEY" https://<worker>.workers.dev/_ruskdb/restart
+```
+
 ## What to expect
 
 - **Size and cost.** `src/index.js` starts a `standard-2` instance (1 vCPU,
