@@ -83,6 +83,16 @@ export class RuskdbNode extends DurableObject {
 
 export default {
   async fetch(request, env) {
+    // The console is static files served before this code runs. Send the
+    // old address, and the bare path, to it without waking the container.
+    const { pathname } = new URL(request.url);
+    if (pathname === "/_ui" || pathname === "/console") {
+      return Response.redirect(new URL("/console/", request.url), 302);
+    }
+    // An unknown console path is a missing page, not an API call.
+    if (pathname.startsWith("/console/")) {
+      return new Response("Not found", { status: 404 });
+    }
     try {
       return await env.NODE.getByName("primary").fetch(request);
     } catch (error) {

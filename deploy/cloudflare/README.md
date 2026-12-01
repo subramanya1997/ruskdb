@@ -14,6 +14,12 @@ write access to the bucket.
 npm install
 ```
 
+Build the console into `assets/` (from `console/`, after `npm install` there):
+
+```bash
+npm --prefix ../../console run build:worker
+```
+
 ```bash
 npx wrangler deploy
 ```
@@ -27,7 +33,8 @@ Then set four secrets with `npx wrangler secret put <NAME>`:
 | `AWS_SECRET_ACCESS_KEY` | R2 API token secret |
 | `RUSKDB_ADMIN_KEY` | Root admin key, 16 characters or more |
 
-The console is at `https://<worker>.workers.dev/_ui`. Sign in with the admin
+The console is at `https://<worker>.workers.dev/console/`. It is static files
+served from the edge, so opening it does not start the container. Sign in with the admin
 key and create scoped keys there.
 
 ## What to expect

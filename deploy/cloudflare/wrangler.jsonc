@@ -4,6 +4,9 @@
   "main": "src/index.js",
   "compatibility_date": "2026-11-30",
   "observability": { "enabled": true },
+  // The console (console/, built with `npm run build:worker`) is served
+  // from the edge. Anything that is not a console file goes to the node.
+  "assets": { "directory": "./assets", "not_found_handling": "none" },
   "containers": [
     {
       "class_name": "RuskdbNode",

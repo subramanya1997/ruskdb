@@ -35,9 +35,11 @@ token and pass `--storage r2://<account-id>/<bucket>/<prefix>`. For S3, use
 
 ## Console, API keys, suggestions
 
-Open `http://localhost:9200/_ui` for the built-in console: list and create
-indexes, add documents, search as you type with suggestions and spelling
-corrections, and manage API keys.
+The console is a Next.js app in [console](console): manage indexes, add
+documents, search as you type with suggestions and spelling corrections, and
+manage API keys. On Cloudflare it is served at `/console/`. A single-file
+fallback with the core features is built into the node at
+`http://localhost:9200/_ui`.
 
 Set `RUSKDB_ADMIN_KEY` (16 characters or more) to require keys. That value
 is the root admin key; create scoped keys (`read`, `write`, `admin`) in the
@@ -79,6 +81,8 @@ returns completions for the last word and a correction for misspelt ones.
 | `ruskdb-server` | REST API, logging, the `ruskdb` binary |
 | `ruskdb-testkit` | In-memory cluster and log generator for tests and benchmarks |
 | `ruskdb-bench` | Load generator and benchmark report |
+| `console/` | Web console (Next.js, shadcn/ui), exported as static files |
+| `deploy/cloudflare/` | Worker and container configuration |
 
 ## Development
 
