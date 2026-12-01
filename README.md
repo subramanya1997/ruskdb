@@ -58,7 +58,8 @@ returns completions for the last word and a correction for misspelt ones.
 ## What works
 
 - **Indexes**: create, get, delete; `text`, `keyword`, `long`, `double`, `boolean`, `date` fields.
-- **Ingest**: `_bulk` and `_doc`, with per-item errors.
+- **Ingest**: `_bulk` and `_doc`, with per-item errors; request bodies may be gzip or zstd (`Content-Encoding`). Send bulk requests from several connections at once: each waits for its commit, so one stream is far slower than the node.
+- **Import from Elasticsearch**: `scripts/es-import.py` exports indexes and loads them, reducing the mapping to the supported field types.
 - **Queries**: `match`, `match_phrase`, `term`, `terms`, `ids`, `range`, `exists`, `bool`, `query_string`.
 - **Results**: relevance or single-field sort, paging, `_source` on or off.
 - **Aggregations**: `terms`, `histogram`, `date_histogram`, `range`, `avg`, `sum`, `min`, `max`, `stats`, percentiles.

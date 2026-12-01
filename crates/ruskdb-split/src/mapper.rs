@@ -177,7 +177,8 @@ impl DocMapper {
                 let b = match v {
                     Value::Bool(b) => Some(*b),
                     Value::String(s) if s == "true" => Some(true),
-                    Value::String(s) if s == "false" => Some(false),
+                    // An empty string is false, as in Elasticsearch.
+                    Value::String(s) if s == "false" || s.is_empty() => Some(false),
                     _ => None,
                 };
                 doc.add_bool(mapped.field, b.ok_or_else(|| bad("boolean"))?);
@@ -206,4 +207,28 @@ pub fn parse_date_micros(v: &Value) -> Option<i64> {
 
 fn lookup_path<'a>(value: &'a Value, path: &str) -> Option<&'a Value> {
     path.split('.').try_fold(value, |v, key| v.get(key))
+}
+
+#[cfg(test)]
+mod tests {
+    use ruskdb_common::{FieldMapping, Mapping};
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn booleans_accept_what_elasticsearch_accepts() {
+        let properties = [("active".to_string(), FieldMapping { field_type: FieldType::Boolean })].into();
+        let config =
+            IndexConfig { name: "products".into(), mapping: Mapping { properties }, timestamp_field: None };
+        let mapper = DocMapper::new(&config).unwrap();
+        for value in [json!(true), json!(false), json!("true"), json!("false"), json!(""), json!(null)] {
+            let doc = json!({ "active": value });
+            assert!(mapper.build("1", &doc.to_string(), &doc).is_ok(), "{value}");
+        }
+        for value in [json!("yes"), json!(1)] {
+            let doc = json!({ "active": value });
+            assert!(mapper.build("1", &doc.to_string(), &doc).is_err(), "{value}");
+        }
+    }
 }

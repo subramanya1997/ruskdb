@@ -44,6 +44,10 @@ pub fn router(node: Node) -> Router {
         .route("/{index}/_stats", get(index::index_stats))
         .route("/{index}/_forcemerge", post(index::force_merge))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        // Bodies sent with `Content-Encoding: gzip` or `zstd`. JSON shrinks
+        // about tenfold, which matters when the client's uplink is the
+        // limit. The body limit above applies to the decompressed size.
+        .layer(tower_http::decompression::RequestDecompressionLayer::new())
         .layer(axum::middleware::from_fn_with_state(node.clone(), crate::auth::require_key))
         .layer(axum::middleware::from_fn(crate::logging::access_log))
         .with_state(node)

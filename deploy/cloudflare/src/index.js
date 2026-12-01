@@ -97,6 +97,19 @@ export default {
     if (pathname.startsWith("/console/")) {
       return new Response("Not found", { status: 404 });
     }
+    // The Content-Encoding header does not reach the container, so a gzip
+    // body is decompressed here. Clients on a slow uplink send bulk
+    // requests about ten times smaller this way.
+    if (request.body && request.headers.get("content-encoding")?.toLowerCase() === "gzip") {
+      const headers = new Headers(request.headers);
+      headers.delete("content-encoding");
+      headers.delete("content-length");
+      request = new Request(request.url, {
+        method: request.method,
+        headers,
+        body: request.body.pipeThrough(new DecompressionStream("gzip")),
+      });
+    }
     try {
       return await env.NODE.getByName("primary").fetch(request);
     } catch (error) {

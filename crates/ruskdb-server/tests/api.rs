@@ -197,6 +197,28 @@ async fn bulk_ingest_then_search() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn gzip_request_bodies_are_accepted() {
+    use std::io::Write;
+    let api = Api::new();
+    api.create_logs().await;
+    let docs = LogGenerator::with_vocabulary(5, 100).docs(50);
+    let mut body = bulk_lines(&docs).join("\n");
+    body.push('\n');
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    encoder.write_all(body.as_bytes()).unwrap();
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("/logs/_bulk")
+        .header("content-encoding", "gzip")
+        .body(Body::from(encoder.finish().unwrap()))
+        .unwrap();
+    let response = api.router.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let (_, body) = api.get("/logs/_count").await;
+    assert_eq!(body["count"], 50);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn bulk_reports_each_item_in_order() {
     let api = Api::new();
     api.create_logs().await;
