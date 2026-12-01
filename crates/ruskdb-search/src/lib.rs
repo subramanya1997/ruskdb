@@ -9,6 +9,7 @@ mod query;
 mod request;
 mod service;
 pub mod suggest;
+mod term;
 
 pub use highlight::HighlightSpec;
 pub use query::{QueryBuilder, time_bounds};

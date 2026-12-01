@@ -3,6 +3,8 @@
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Path, State};
+use axum::http::header;
+use axum::response::{IntoResponse, Response};
 use ruskdb_common::Error;
 use ruskdb_search::SearchRequest;
 use serde_json::{Value, json};
@@ -10,7 +12,29 @@ use serde_json::{Value, json};
 use super::{ApiResult, json_body};
 use crate::Node;
 
-pub(super) async fn search(State(node): State<Node>, Path(index): Path<String>, body: Bytes) -> ApiResult {
+/// A JSON body already serialized, with whether it came from the cache.
+fn json_bytes(body: Bytes, cache: &'static str) -> Response {
+    ([(header::CONTENT_TYPE, "application/json"), (X_CACHE, cache)], body).into_response()
+}
+
+const X_CACHE: header::HeaderName = header::HeaderName::from_static("x-ruskdb-cache");
+
+pub(super) async fn search(
+    State(node): State<Node>,
+    Path(index): Path<String>,
+    body: Bytes,
+) -> ApiResult<Response> {
+    // The same request against the same versions of the same indexes has
+    // the same answer.
+    let key = match &node.results {
+        Some(_) => Some((index.clone(), node.search.versions(&index).await?, body.clone())),
+        None => None,
+    };
+    if let (Some(results), Some(key)) = (&node.results, &key)
+        && let Some(found) = results.get(key)
+    {
+        return Ok(json_bytes(found, "hit"));
+    }
     let request = SearchRequest::from_json(&json_body(&body)?)?;
     let before = node.storage.stats();
     let response = node.search.search(&index, &request).await?;
@@ -44,7 +68,11 @@ pub(super) async fn search(State(node): State<Node>, Path(index): Path<String>, 
 
     let mut out = response.to_json(&index);
     out["_ruskdb"] = json!({ "splits": stats, "storage": { "gets": gets, "get_bytes": get_bytes } });
-    Ok(Json(out))
+    let serialized = Bytes::from(serde_json::to_vec(&out).map_err(Error::internal)?);
+    if let (Some(results), Some(key)) = (&node.results, key) {
+        results.insert(key, serialized.clone());
+    }
+    Ok(json_bytes(serialized, if node.results.is_some() { "miss" } else { "off" }))
 }
 
 pub(super) async fn count(State(node): State<Node>, Path(index): Path<String>, body: Bytes) -> ApiResult {
@@ -54,7 +82,7 @@ pub(super) async fn count(State(node): State<Node>, Path(index): Path<String>, b
 }
 
 /// `POST /_search`: every index.
-pub(super) async fn search_all(state: State<Node>, body: Bytes) -> ApiResult {
+pub(super) async fn search_all(state: State<Node>, body: Bytes) -> ApiResult<Response> {
     search(state, Path("_all".to_string()), body).await
 }
 

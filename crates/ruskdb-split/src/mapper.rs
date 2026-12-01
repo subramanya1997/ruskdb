@@ -22,7 +22,7 @@ pub const SOURCE_FIELD: &str = "_source";
 /// Documents are compressed together in blocks of this size. Larger blocks
 /// compress better, since similar documents share more, and cost more to
 /// open for each hit.
-const DOCSTORE_BLOCK_BYTES: usize = 32 << 10;
+const DOCSTORE_BLOCK_BYTES: usize = 16 << 10;
 
 struct MappedField {
     name: String,

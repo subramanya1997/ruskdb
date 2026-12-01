@@ -423,3 +423,37 @@ Reports in `bench/reports/`: `docker-ruskdb-v2` and `docker-elasticsearch`
 are the side-by-side runs; `docker-ruskdb` is RuskDB before the engine work;
 `s3like-60ms-v2` is the current cold and scaling run. The remaining files
 are from the first version of the engine.
+
+
+## Many complex queries on few cores
+
+Product catalogue, 325,436 documents, the full analyzed mapping (61 fields,
+90 sub-fields, 24 analyzers), one split. 194 different requests of ten kinds
+(text across fields with filters, three facets and highlighting; the same
+with typo tolerance; a template with boosts, phrases, part numbers and typos;
+stemming and synonyms; prefixes; phrases with slop; filters with a sort;
+facets over everything; a range with stats), each returning six fields of
+ten hits.
+
+Measured with `loadtest` on the same laptop as the node, which was limited
+with `--search-threads` and `TOKIO_WORKER_THREADS`. The load is open: a
+request is due at a fixed time and its latency counts from then. The sender's
+timer adds up to about 1 ms to every figure.
+
+| Cores | Rate | Response cache | p50 | p95 | p99 | CPU used |
+|---:|---:|---|---:|---:|---:|---:|
+| 2 | 1,000/s | off | 2.0-2.4 ms | 4.6-5.0 ms | 6.6-7.0 ms | 1.25 cores |
+| 4 | 2,000/s | off | 2.1 ms | 4.4 ms | 6.7 ms | 2.6 cores |
+| 2 | 1,000/s | on, every request repeats | 1.5 ms | 3.7 ms | 7.1 ms | 0.18 cores |
+
+Most a node can answer, response cache off: 847/s on one core, 1,674/s on
+two, 3,142/s on four. At the start of this work it was 384/s on one core.
+
+Not under 5 ms at the median: a range filter matching 283,747 documents with
+stats and a facet (about 6.5 ms). At p95 the template with boosts, phrases
+and typos is about 7 ms.
+
+Caveats: one machine, client and server together; the cores are a thread
+limit, not a separate small machine; the cached row repeats 194 requests, so
+it shows the best case; one run of 15 s per row, except the first row, which
+is three.

@@ -17,7 +17,7 @@ use std::sync::{Arc, LazyLock};
 use tantivy::index::SegmentId;
 use tantivy::query::{
     Bm25StatisticsProvider, BooleanQuery, BooleanWeight, BoostQuery, DisjunctionMaxCombiner,
-    DisjunctionMaxQuery, EmptyQuery, EnableScoring, FuzzyTermQuery, Occur, Query, TermQuery, Weight,
+    DisjunctionMaxQuery, EmptyQuery, EnableScoring, FuzzyTermQuery, Occur, Query, Weight,
 };
 use tantivy::schema::Field;
 use tantivy::schema::IndexRecordOption;
@@ -136,9 +136,7 @@ impl Query for ScoredFuzzyQuery {
                 }
                 let any: Vec<Box<dyn Query>> = expansions
                     .into_iter()
-                    .map(|(term, _)| {
-                        Box::new(TermQuery::new(term, IndexRecordOption::Basic)) as Box<dyn Query>
-                    })
+                    .map(|(term, _)| crate::term::CachedTermQuery::boxed(term, IndexRecordOption::Basic))
                     .collect();
                 return match any.len() {
                     0 => EmptyQuery.weight(enable_scoring),
@@ -154,7 +152,7 @@ impl Query for ScoredFuzzyQuery {
         let expanded: Vec<Box<dyn Query>> = expansions
             .into_iter()
             .map(|(term, edits)| {
-                let exact: Box<dyn Query> = Box::new(TermQuery::new(term, IndexRecordOption::WithFreqs));
+                let exact = crate::term::CachedTermQuery::always(term, IndexRecordOption::WithFreqs);
                 match edits {
                     0 => exact,
                     // As Elasticsearch weights them: a share lost per edit.
@@ -203,9 +201,8 @@ impl SameWordQuery {
     }
 
     fn any(&self) -> Vec<Box<dyn Query>> {
-        let exact = |term: &Term| {
-            Box::new(TermQuery::new(term.clone(), IndexRecordOption::WithFreqs)) as Box<dyn Query>
-        };
+        let exact =
+            |term: &Term| crate::term::CachedTermQuery::boxed(term.clone(), IndexRecordOption::WithFreqs);
         self.terms.iter().map(exact).collect()
     }
 }

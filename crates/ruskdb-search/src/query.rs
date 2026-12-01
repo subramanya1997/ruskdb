@@ -673,8 +673,15 @@ impl QueryBuilder {
                 _ => Box::new(BooleanQuery::new(wanted.into_iter().map(|q| (occur, q)).collect())),
             });
         }
+        // One word on its own is best as tantivy's term query, which skips
+        // postings by their best score. Among several, the lookup of where
+        // each word's postings are is what costs, and that is remembered.
+        let alone = steps.len() == 1;
         let word = |text: &str| -> Box<dyn Query> {
-            Box::new(TermQuery::new(term(text), IndexRecordOption::WithFreqs))
+            match alone {
+                true => Box::new(TermQuery::new(term(text), IndexRecordOption::WithFreqs)),
+                false => crate::term::CachedTermQuery::boxed(term(text), IndexRecordOption::WithFreqs),
+            }
         };
         // One piece on its own. `first` is false for the extra tokens of a
         // step, which are never typed text and so are matched as they are.

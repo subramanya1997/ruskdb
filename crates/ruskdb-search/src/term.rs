@@ -1,0 +1,157 @@
+//! A term query that remembers where each term's postings are.
+//!
+//! Tantivy looks a term up in the segment's dictionary every time a query
+//! is run, which means decoding a dictionary block. A query built from many
+//! terms (a typo-tolerant word stands for up to fifty, in each field it is
+//! searched in) spends more time there than reading the postings. Segments
+//! never change, so the answer is kept: the second query for a term goes
+//! straight to its postings.
+//!
+//! Tantivy's own term scorer can skip blocks of postings by their best
+//! score when terms are added up for a top-k, and its type is not public,
+//! so that case is left to tantivy. The cached path is used where that
+//! skipping does not apply: counting and aggregating (every match is
+//! visited, no scores), and the expansions of a typo-tolerant word.
+
+use std::sync::LazyLock;
+
+use tantivy::fieldnorm::FieldNormReader;
+use tantivy::index::SegmentId;
+use tantivy::postings::TermInfo;
+use tantivy::postings::{Postings, SegmentPostings};
+use tantivy::query::{Bm25Weight, EmptyScorer, EnableScoring, Explanation, Query, Scorer, TermQuery, Weight};
+use tantivy::schema::IndexRecordOption;
+use tantivy::{DocId, DocSet, Score, SegmentReader, TantivyError, Term};
+
+/// Where a term's postings are in a segment, or that it has none.
+static POSTINGS: LazyLock<moka::sync::Cache<(SegmentId, Term), Option<TermInfo>>> =
+    LazyLock::new(|| moka::sync::Cache::builder().max_capacity(2_000_000).build());
+
+#[derive(Debug, Clone)]
+pub(crate) struct CachedTermQuery {
+    term: Term,
+    option: IndexRecordOption,
+    /// Score through the cached path too, giving up block skipping.
+    always: bool,
+}
+
+impl CachedTermQuery {
+    /// Cached when counting; tantivy's term query when scoring.
+    pub(crate) fn boxed(term: Term, option: IndexRecordOption) -> Box<dyn Query> {
+        Box::new(Self { term, option, always: false })
+    }
+
+    /// Cached for scoring as well. For terms tantivy would not skip blocks
+    /// for anyway.
+    pub(crate) fn always(term: Term, option: IndexRecordOption) -> Box<dyn Query> {
+        Box::new(Self { term, option, always: true })
+    }
+}
+
+impl Query for CachedTermQuery {
+    fn weight(&self, enable_scoring: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
+        let (similarity, scoring) = match enable_scoring {
+            EnableScoring::Enabled { .. } if !self.always => {
+                return TermQuery::new(self.term.clone(), self.option).weight(enable_scoring);
+            }
+            EnableScoring::Enabled { statistics_provider, .. } => {
+                (Bm25Weight::for_terms(statistics_provider, std::slice::from_ref(&self.term))?, true)
+            }
+            // Never read: without scoring only the documents matter.
+            EnableScoring::Disabled { .. } => (Bm25Weight::for_one_term_without_explain(1, 1, 1.0), false),
+        };
+        // Frequencies are only for scoring.
+        let option = if scoring { self.option } else { IndexRecordOption::Basic };
+        Ok(Box::new(CachedTermWeight { term: self.term.clone(), option, similarity, scoring }))
+    }
+
+    fn query_terms<'a>(&'a self, visitor: &mut dyn FnMut(&'a Term, bool)) {
+        visitor(&self.term, self.option.has_positions());
+    }
+}
+
+struct CachedTermWeight {
+    term: Term,
+    option: IndexRecordOption,
+    similarity: Bm25Weight,
+    scoring: bool,
+}
+
+impl CachedTermWeight {
+    fn term_info(&self, reader: &SegmentReader) -> tantivy::Result<Option<TermInfo>> {
+        let key = (reader.segment_id(), self.term.clone());
+        if let Some(known) = POSTINGS.get(&key) {
+            return Ok(known);
+        }
+        let found = reader.inverted_index(self.term.field())?.get_term_info(&self.term)?;
+        POSTINGS.insert(key, found.clone());
+        Ok(found)
+    }
+
+    fn term_scorer(&self, reader: &SegmentReader, boost: Score) -> tantivy::Result<Option<CachedTermScorer>> {
+        let Some(term_info) = self.term_info(reader)? else { return Ok(None) };
+        let field = self.term.field();
+        let postings = reader.inverted_index(field)?.read_postings_from_terminfo(&term_info, self.option)?;
+        let norms = match (self.scoring, reader.fieldnorms_readers().get_field(field)?) {
+            (true, Some(norms)) => norms,
+            _ => FieldNormReader::constant(reader.max_doc(), 1),
+        };
+        Ok(Some(CachedTermScorer { postings, norms, similarity: self.similarity.boost_by(boost) }))
+    }
+}
+
+impl Weight for CachedTermWeight {
+    fn scorer(&self, reader: &SegmentReader, boost: Score) -> tantivy::Result<Box<dyn Scorer>> {
+        Ok(match self.term_scorer(reader, boost)? {
+            Some(scorer) => Box::new(scorer),
+            None => Box::new(EmptyScorer),
+        })
+    }
+
+    fn explain(&self, reader: &SegmentReader, doc: DocId) -> tantivy::Result<Explanation> {
+        if let Some(mut scorer) = self.term_scorer(reader, 1.0)?
+            && scorer.doc() <= doc
+            && scorer.seek(doc) == doc
+        {
+            return Ok(Explanation::new("term score", scorer.score()));
+        }
+        Err(TantivyError::InvalidArgument(format!("document #{doc} does not match")))
+    }
+
+    fn count(&self, reader: &SegmentReader) -> tantivy::Result<u32> {
+        match reader.alive_bitset() {
+            Some(alive) => Ok(self.scorer(reader, 1.0)?.count(alive)),
+            None => Ok(self.term_info(reader)?.map_or(0, |info| info.doc_freq)),
+        }
+    }
+}
+
+struct CachedTermScorer {
+    postings: SegmentPostings,
+    norms: FieldNormReader,
+    similarity: Bm25Weight,
+}
+
+impl DocSet for CachedTermScorer {
+    fn advance(&mut self) -> DocId {
+        self.postings.advance()
+    }
+
+    fn seek(&mut self, target: DocId) -> DocId {
+        self.postings.seek(target)
+    }
+
+    fn doc(&self) -> DocId {
+        self.postings.doc()
+    }
+
+    fn size_hint(&self) -> u32 {
+        self.postings.size_hint()
+    }
+}
+
+impl Scorer for CachedTermScorer {
+    fn score(&mut self) -> Score {
+        self.similarity.score(self.norms.fieldnorm_id(self.postings.doc()), self.postings.term_freq())
+    }
+}

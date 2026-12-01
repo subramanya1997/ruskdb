@@ -141,6 +141,12 @@ impl Highlighter {
         Self { spec: spec.clone(), wanted }
     }
 
+    /// The document keys whose values highlighting reads.
+    pub(crate) fn source_keys(&self, builder: &QueryBuilder) -> Vec<String> {
+        let keys = self.spec.fields.iter().filter(|(name, _)| self.wanted.contains_key(name));
+        keys.map(|(name, _)| builder.mapper().source_key(name).unwrap_or(name).to_string()).collect()
+    }
+
     /// `{"field": ["fragment", ...]}` for the fields of `source` that matched.
     pub(crate) fn highlight(&self, builder: &QueryBuilder, source: &Value) -> Option<Value> {
         let mut out = Map::new();

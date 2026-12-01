@@ -263,6 +263,51 @@ async fn several_indexes_and_several_searches_in_one_request() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn repeated_searches_are_answered_from_the_result_cache_until_the_index_changes() {
+    let scratch = tempfile::tempdir().unwrap();
+    let mut config = NodeConfig::in_memory(scratch.path());
+    config.ingest.commit_interval = Duration::from_millis(20);
+    config.ingest.compaction = None;
+    config.search.manifest_staleness = Duration::ZERO;
+    config.result_cache_bytes = 1 << 20;
+    let node = Node::open(config).unwrap();
+    let api = Api { router: api::router(node.clone()), node, _scratch: scratch };
+    api.create_logs().await;
+    let docs = LogGenerator::with_vocabulary(5, 100).docs(30);
+    api.bulk("/logs/_bulk", &bulk_lines(&docs[..20])).await;
+
+    let search = |body: &'static str| {
+        let api = &api;
+        async move {
+            let (status, json, headers) = api.call(Method::POST, "/logs/_search", body).await;
+            assert_eq!(status, StatusCode::OK);
+            (json, headers["x-ruskdb-cache"].to_str().unwrap().to_string())
+        }
+    };
+    let body = r#"{"size":2,"query":{"range":{"status":{"gte":0}}}}"#;
+    let (first, cache) = search(body).await;
+    assert_eq!((first["hits"]["total"]["value"].as_u64(), cache.as_str()), (Some(20), "miss"));
+    let (second, cache) = search(body).await;
+    assert_eq!(cache, "hit");
+    assert_eq!(second, first);
+    // Another request is another entry.
+    assert_eq!(search(r#"{"size":3,"query":{"range":{"status":{"gte":0}}}}"#).await.1, "miss");
+
+    // A write publishes a new version of the index: the old answer is
+    // never served again.
+    api.bulk("/logs/_bulk", &bulk_lines(&docs[20..])).await;
+    let (after, cache) = search(body).await;
+    assert_eq!((after["hits"]["total"]["value"].as_u64(), cache.as_str()), (Some(30), "miss"));
+    assert_eq!(search(body).await.1, "hit");
+
+    // Bad requests are not cached as answers.
+    let (status, _, _) = api.call(Method::POST, "/logs/_search", r#"{"query":{"bogus":{}}}"#).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _, _) = api.call(Method::POST, "/logs/_search", r#"{"query":{"bogus":{}}}"#).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn gzip_request_bodies_are_accepted() {
     use std::io::Write;
     let api = Api::new();

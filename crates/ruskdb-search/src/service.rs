@@ -1,6 +1,6 @@
 //! Runs a search across the splits of an index.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
@@ -36,6 +36,10 @@ pub struct SearchConfig {
     /// Threads that search the segments of a split in parallel, shared by
     /// all requests.
     pub search_threads: usize,
+    /// Split searches and hit fetches that may use a core at once, across
+    /// all requests. More than the machine has cores only makes every
+    /// request slower; the rest wait their turn, in arrival order.
+    pub max_concurrent_searches: usize,
     /// Bucket reads issued at once while warming a cold query.
     pub warm_up_concurrency: usize,
     /// Download every live split into the block cache ahead of queries, so
@@ -54,6 +58,7 @@ impl Default for SearchConfig {
             split_concurrency: cores * 2,
             max_open_splits: 4096,
             search_threads: cores,
+            max_concurrent_searches: cores,
             warm_up_concurrency: 64,
             preload_splits: false,
             split_cache: None,
@@ -90,6 +95,10 @@ struct Inner {
     contexts: Mutex<HashMap<String, Arc<QueryContext>>>,
     /// When the index names were last listed, and what they were.
     index_names: Mutex<Option<(Instant, Arc<Vec<String>>)>>,
+    /// Aggregations over all of a split, by (split, aggregations).
+    whole_aggs: moka::sync::Cache<(String, String), Arc<IntermediateAggregationResults>>,
+    /// Turns at the cores, see `SearchConfig::max_concurrent_searches`.
+    cores: tokio::sync::Semaphore,
     /// One pool for every split, so parallelism is bounded by cores and not
     /// by how many splits happen to be open.
     pool: Arc<rayon::ThreadPool>,
@@ -116,6 +125,7 @@ fn join_err(e: tokio::task::JoinError) -> Error {
 impl SearchService {
     pub fn new(storage: Storage, metastore: Metastore, config: SearchConfig) -> Self {
         let readers = moka::future::Cache::builder().max_capacity(config.max_open_splits).build();
+        let cores = tokio::sync::Semaphore::new(config.max_concurrent_searches.max(1));
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(config.search_threads.max(1))
             .thread_name(|i| format!("ruskdb-search-{i}"))
@@ -135,6 +145,8 @@ impl SearchService {
                 live: Mutex::default(),
                 contexts: Mutex::default(),
                 index_names: Mutex::new(None),
+                whole_aggs: moka::sync::Cache::builder().max_capacity(10_000).build(),
+                cores,
                 pool: Arc::new(pool),
                 io_pool: Arc::new(io_pool),
                 warmed: moka::sync::Cache::builder().max_capacity(200_000).build(),
@@ -314,6 +326,17 @@ impl SearchService {
         Ok(chosen)
     }
 
+    /// The indexes an expression names with the version of each, as one
+    /// string. Two searches that see the same string see the same data.
+    pub async fn versions(&self, expression: &str) -> Result<String> {
+        let mut out = String::new();
+        for name in self.resolve(expression).await? {
+            let manifest = self.inner.metastore.manifest(&name, self.inner.config.manifest_staleness).await?;
+            out.push_str(&format!("{name}@{};", manifest.version));
+        }
+        Ok(out)
+    }
+
     /// Every index name, listed from the bucket at most every few seconds.
     async fn index_names(&self) -> Result<Arc<Vec<String>>> {
         if let Some((listed, names)) = &*self.inner.index_names.lock()
@@ -446,7 +469,14 @@ impl SearchService {
             },
         });
         let opened = Arc::new(AtomicUsize::new(0));
+        // Aggregations over every document of a split depend on nothing
+        // but the split, which never changes: computed once, kept.
+        let whole_aggs: Option<String> = match (&request.aggs, match_all && top_k == 0) {
+            (Some(aggs), true) => Some(aggs.to_string()),
+            _ => None,
+        };
         let run = |i: usize, split: SplitMeta| {
+            let whole_aggs = whole_aggs.clone();
             let leaf_request = leaf_request.clone();
             let opened = opened.clone();
             let service = self.clone();
@@ -460,6 +490,19 @@ impl SearchService {
                     CountPlan::TermSum { field, .. } => split.is_single_valued(field),
                     _ => false,
                 };
+                let kept = whole_aggs.map(|aggs| (split.id.clone(), aggs));
+                if let Some(key) = &kept
+                    && let Some(aggs) = service.inner.whole_aggs.get(key)
+                {
+                    let response = LeafResponse {
+                        total: split.num_docs,
+                        total_capped: false,
+                        hits: Vec::new(),
+                        aggs: Some((*aggs).clone()),
+                    };
+                    return Ok((i, open, response));
+                }
+                let _turn = service.inner.cores.acquire().await.map_err(Error::internal)?;
                 let response = tokio::task::spawn_blocking(move || {
                     // A local split has nothing to fetch ahead of the query.
                     if !blocking.directory.is_local() {
@@ -477,6 +520,9 @@ impl SearchService {
                 })
                 .await
                 .map_err(join_err)??;
+                if let (Some(key), Some(aggs)) = (kept, &response.aggs) {
+                    service.inner.whole_aggs.insert(key, Arc::new(aggs.clone()));
+                }
                 Ok::<_, Error>((i, open, response))
             }
         };
@@ -727,21 +773,52 @@ impl SearchService {
             let text = |field| doc.get_first(field).and_then(|v| v.as_str()).map(str::to_owned);
             let id = text(mapper.id_field()).unwrap_or_default();
             let raw = text(mapper.source_field());
-            // Parsed only when something needs to look inside it.
             let wants_fields = include_source && filter.is_some();
-            let parsed: Option<Value> = match &raw {
-                Some(raw) if highlighter.is_some() || wants_fields => serde_json::from_str(raw).ok(),
-                _ => None,
-            };
-            let highlight = match (highlighter, &parsed) {
-                (Some(highlighter), Some(source)) => highlighter.highlight(&ctx.builder, source),
-                _ => None,
-            };
-            let source = match (include_source, filter, &parsed, raw) {
-                (true, Some(filter), Some(source), _) => {
-                    Some(RawValue::from_string(filter.apply(source).to_string()).map_err(Error::internal)?)
+            let Some(raw) = raw else { return Ok((id, None, None)) };
+            if highlighter.is_none() && !wants_fields {
+                let source = include_source
+                    .then(|| RawValue::from_string(raw))
+                    .transpose()
+                    .map_err(Error::internal)?;
+                return Ok((id, source, None));
+            }
+            // Split the document into its top-level fields without parsing
+            // their values: a product is mostly long text that is searched
+            // but not shown, and parsing it all cost more than finding it.
+            let fields: BTreeMap<String, &RawValue> = serde_json::from_str(&raw).unwrap_or_default();
+            let highlight = highlighter.and_then(|highlighter| {
+                let mut wanted = serde_json::Map::new();
+                for key in highlighter.source_keys(&ctx.builder) {
+                    if let Some(value) = fields.get(&key).and_then(|raw| serde_json::from_str(raw.get()).ok())
+                    {
+                        wanted.insert(key, value);
+                    }
                 }
-                (true, _, _, Some(raw)) => Some(RawValue::from_string(raw).map_err(Error::internal)?),
+                highlighter.highlight(&ctx.builder, &Value::Object(wanted))
+            });
+            let source = match (include_source, filter) {
+                (true, Some(filter)) if filter.is_flat() => {
+                    let mut out = String::from("{");
+                    for (key, value) in fields.iter().filter(|(key, _)| filter.keeps(key)) {
+                        if out.len() > 1 {
+                            out.push(',');
+                        }
+                        out.push_str(&serde_json::to_string(key).map_err(Error::internal)?);
+                        out.push(':');
+                        out.push_str(value.get());
+                    }
+                    out.push('}');
+                    Some(RawValue::from_string(out).map_err(Error::internal)?)
+                }
+                // Paths into nested objects need the values parsed.
+                (true, Some(filter)) => {
+                    let parsed: Value = serde_json::from_str(&raw).map_err(Error::internal)?;
+                    Some(RawValue::from_string(filter.apply(&parsed).to_string()).map_err(Error::internal)?)
+                }
+                (true, None) => {
+                    drop(fields);
+                    Some(RawValue::from_string(raw).map_err(Error::internal)?)
+                }
                 _ => None,
             };
             Ok((id, source, highlight))
@@ -756,6 +833,7 @@ impl SearchService {
             .collect();
         let loaded: Vec<Loaded> = if targets.iter().all(|(_, _, local)| *local) {
             // Everything is in local memory: one hop, no waiting on anything.
+            let _turn = self.inner.cores.acquire().await.map_err(Error::internal)?;
             let ctx = ctx.clone();
             tokio::task::spawn_blocking(move || {
                 targets

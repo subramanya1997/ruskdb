@@ -30,6 +30,9 @@ pub struct NodeConfig {
     /// `split_cache_dir` says otherwise.
     pub split_cache_bytes: u64,
     pub split_cache_dir: Option<PathBuf>,
+    /// Memory for whole search responses, reused while the indexes they
+    /// came from have not changed. Zero disables it.
+    pub result_cache_bytes: u64,
 }
 
 impl NodeConfig {
@@ -43,6 +46,7 @@ impl NodeConfig {
             admin_key: None,
             split_cache_bytes: 0,
             split_cache_dir: None,
+            result_cache_bytes: 0,
         }
     }
 
@@ -63,7 +67,15 @@ pub struct Node {
     /// `None` when the node runs without authentication.
     pub auth: Option<Arc<KeyStore>>,
     pub config: Arc<NodeConfig>,
+    /// Finished search responses by (indexes, their versions, request).
+    pub results: Option<ResultCache>,
 }
+
+/// Serialized search responses. A split never changes and every write
+/// publishes a new manifest version, so a response is right for exactly as
+/// long as the versions of the indexes it searched stand; the versions are
+/// part of the key, and stale entries simply stop being asked for.
+pub type ResultCache = moka::sync::Cache<(String, String, bytes::Bytes), bytes::Bytes>;
 
 impl Node {
     pub fn open(mut config: NodeConfig) -> Result<Self> {
@@ -81,7 +93,15 @@ impl Node {
         let ingest = IngestService::new(storage.clone(), metastore.clone(), config.ingest.clone());
         let search = SearchService::new(storage.clone(), metastore.clone(), config.search.clone());
         let auth = config.admin_key.as_deref().map(|key| Arc::new(KeyStore::new(storage.clone(), key)));
-        Ok(Self { storage, metastore, ingest, search, auth, config: Arc::new(config) })
+        let results = (config.result_cache_bytes > 0).then(|| {
+            moka::sync::Cache::builder()
+                .max_capacity(config.result_cache_bytes)
+                .weigher(|key: &(String, String, bytes::Bytes), value: &bytes::Bytes| {
+                    (key.0.len() + key.1.len() + key.2.len() + value.len() + 64).min(u32::MAX as usize) as u32
+                })
+                .build()
+        });
+        Ok(Self { storage, metastore, ingest, search, auth, config: Arc::new(config), results })
     }
 
     pub async fn create_index(&self, config: IndexConfig) -> Result<Arc<Manifest>> {

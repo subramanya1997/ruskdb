@@ -43,7 +43,14 @@ Goal: a cold query on a large index costs a handful of GETs.
 - [x] Disk tier with a size bound: whole splits on local disk, memory-mapped, newest first; reused across restarts; splits built on the node are kept without a download
 - [ ] Pruning by tag fields and per-field min/max
 - [ ] Early termination for time-sorted queries; progressive search over many splits
-- [ ] Per-split partial result cache
+- [x] Response cache keyed by index versions and request; per-split cache of aggregations over every document
+- [x] Postings locations cached per segment for terms inside larger queries (the second lookup of a term skips the dictionary)
+- [x] Hit fetch: 16 KB document blocks, and `_source` filtering and highlighting from a shallow split of the document
+- [x] A bound on concurrent search work (`--search-threads`), and an open-loop load tester
+- [ ] Per-split cache of filter results (bitsets) by clause
+- [ ] Per-split result cache for any query, so a new split does not empty the response cache
+- [ ] A top-k threshold shared across splits and indexes
+- [ ] Aggregations over a large filtered set (a broad range with stats is still about 7 ms on 325k documents)
 - [x] Capped hit counts (`track_total_hits`, 10,000 by default as in Elasticsearch), so top-k queries can skip instead of counting every match
 - [x] Zero-copy reads for splits on the disk tier; cached blocks read without a hop onto the async runtime
 - [ ] Zero-copy reads for ranges spanning several blocks of the memory cache
@@ -59,7 +66,7 @@ From the side-by-side benchmark. The first round took broad queries from 4-20x b
 - [x] Sorts by number or date that skip segments and splits using their value ranges
 - [ ] Splits sorted by timestamp, so a boundary segment is a binary search instead of a scan
 - [x] Term statistics cached per split: a repeated term costs one dictionary lookup per segment, not three
-- [ ] Cache the remaining lookup (the term's postings location), which needs a term scorer of our own
+- [x] Cache the remaining lookup (the term's postings location) where tantivy's block skipping does not apply
 - [x] Compaction that yields to ingest: one merge at a time while documents arrive, more when idle; inputs read from local copies
 - [x] Phrase top hits skip position checks for documents that cannot reach the top k (with capped counts)
 - [ ] Phrase queries with exact counts on very common terms (every candidate's positions are still checked)

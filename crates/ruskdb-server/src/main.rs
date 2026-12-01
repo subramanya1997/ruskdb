@@ -91,6 +91,17 @@ struct ServeArgs {
     #[arg(long)]
     no_preload: bool,
 
+    /// Memory for finished search responses, in MiB. A repeated search is
+    /// answered from here until one of its indexes changes. 0 disables it.
+    #[arg(long, env = "RUSKDB_RESULT_CACHE_MB", default_value_t = 64)]
+    result_cache_mb: u64,
+
+    /// Cores searches may use: the threads that search a split's segments,
+    /// and how many splits are searched at once across all requests.
+    /// Defaults to every core.
+    #[arg(long, env = "RUSKDB_SEARCH_THREADS")]
+    search_threads: Option<usize>,
+
     /// How often manifests are re-checked in the background, in milliseconds.
     #[arg(long, default_value_t = 2000)]
     refresh_interval_ms: u64,
@@ -134,7 +145,12 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
         anyhow::bail!("the admin key must be at least 16 characters");
     }
     config.search.preload_splits = !args.no_preload;
+    if let Some(threads) = args.search_threads {
+        config.search.search_threads = threads.max(1);
+        config.search.max_concurrent_searches = threads.max(1);
+    }
     config.split_cache_bytes = args.disk_cache_mb << 20;
+    config.result_cache_bytes = args.result_cache_mb << 20;
     config.split_cache_dir = args.disk_cache_dir;
     // A background task keeps manifests fresh, so searches need not check
     // the bucket themselves. Writes through this node are seen at once.

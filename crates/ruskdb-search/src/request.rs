@@ -54,6 +54,18 @@ impl SourceFilter {
         }
     }
 
+    /// True when every name is a top-level field, so a document can be
+    /// filtered without parsing the values it keeps.
+    pub fn is_flat(&self) -> bool {
+        !self.includes.iter().chain(&self.excludes).any(|pattern| pattern.contains('.'))
+    }
+
+    /// Whether a top-level field is kept, for a flat filter.
+    pub fn keeps(&self, key: &str) -> bool {
+        !self.excludes.iter().any(|pattern| matches(pattern, key))
+            && (self.includes.is_empty() || self.includes.iter().any(|pattern| matches(pattern, key)))
+    }
+
     /// `source` with only the wanted fields.
     pub fn apply(&self, source: &Value) -> Value {
         self.keep(source, "")

@@ -34,6 +34,7 @@ ulid.workspace = true
 sha2.workspace = true
 rand.workspace = true
 bytes.workspace = true
+moka.workspace = true
 parking_lot.workspace = true
 futures.workspace = true
 

@@ -104,6 +104,9 @@ async fn clear_caches(
     let keep = json_body(&body)?.get("keep_local_files").and_then(Value::as_bool).unwrap_or(false);
     node.storage.clear_cache();
     node.search.clear_readers(keep).await;
+    if let Some(results) = &node.results {
+        results.invalidate_all();
+    }
     Ok(Json(json!({ "acknowledged": true })))
 }
 
