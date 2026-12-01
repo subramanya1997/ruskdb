@@ -16,8 +16,8 @@ use std::sync::{Arc, LazyLock};
 
 use tantivy::index::SegmentId;
 use tantivy::query::{
-    Bm25StatisticsProvider, BooleanWeight, BoostQuery, DisjunctionMaxCombiner, DisjunctionMaxQuery,
-    EmptyQuery, EnableScoring, FuzzyTermQuery, Occur, Query, TermQuery, Weight,
+    Bm25StatisticsProvider, BooleanQuery, BooleanWeight, BoostQuery, DisjunctionMaxCombiner,
+    DisjunctionMaxQuery, EmptyQuery, EnableScoring, FuzzyTermQuery, Occur, Query, TermQuery, Weight,
 };
 use tantivy::schema::Field;
 use tantivy::schema::IndexRecordOption;
@@ -125,7 +125,26 @@ impl Query for ScoredFuzzyQuery {
     fn weight(&self, enable_scoring: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
         let (searcher, statistics) = match enable_scoring {
             EnableScoring::Enabled { searcher, statistics_provider } => (searcher, statistics_provider),
-            // Counting and filtering need no scores.
+            // Counting and aggregating need no scores, but must match the
+            // same documents as ranking does: the same expansions, which
+            // are remembered, where walking the dictionary again is not.
+            EnableScoring::Disabled { searcher_opt: Some(searcher), .. } => {
+                let (expansions, _) = self.expansions(searcher)?;
+                if self.prefix && expansions.len() == MAX_EXPANSIONS {
+                    // Ranking also matches the words beyond these.
+                    return self.flat().weight(enable_scoring);
+                }
+                let any: Vec<Box<dyn Query>> = expansions
+                    .into_iter()
+                    .map(|(term, _)| {
+                        Box::new(TermQuery::new(term, IndexRecordOption::Basic)) as Box<dyn Query>
+                    })
+                    .collect();
+                return match any.len() {
+                    0 => EmptyQuery.weight(enable_scoring),
+                    _ => BooleanQuery::union(any).weight(enable_scoring),
+                };
+            }
             EnableScoring::Disabled { .. } => return self.flat().weight(enable_scoring),
         };
         let length = self.term.value().as_str().unwrap_or_default().chars().count().max(1);
