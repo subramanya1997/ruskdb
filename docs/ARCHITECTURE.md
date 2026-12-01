@@ -87,8 +87,14 @@ A thin wrapper over the `object_store` crate: S3, R2, and local filesystem
 behind one interface. It adds what search needs on top:
 
 - Range reads aligned to fixed blocks (default 1 MiB), so cache keys are stable.
-- Coalescing: adjacent or concurrent requests for the same blocks become one GET.
-- Two-tier cache: in-memory LRU, then a size-bounded directory on local NVMe.
+- Coalescing: adjacent missing blocks become one GET, and a block that is
+  already being fetched is waited for instead of fetched again.
+- Two tiers. Whole splits are copied to a size-bounded directory on local
+  disk and memory-mapped, so reading one is a memory access with no lookup
+  and no copy, and the operating system decides which pages stay in memory.
+  The newest splits that fit are kept there; a split built on the node is
+  kept as it is uploaded, and a restart reuses the files it finds. Anything
+  else is read from the bucket through an in-memory block cache.
 - Request accounting per query, because on R2 and S3 the request count is the
   bill and the latency.
 

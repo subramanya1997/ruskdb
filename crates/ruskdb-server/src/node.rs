@@ -8,6 +8,7 @@ use ruskdb_common::{IndexConfig, Result};
 use ruskdb_ingest::{IngestConfig, IngestService};
 use ruskdb_metastore::{Manifest, Metastore};
 use ruskdb_search::{SearchConfig, SearchService};
+use ruskdb_split::SplitCache;
 use ruskdb_storage::{Storage, StorageOptions};
 
 use crate::auth::KeyStore;
@@ -24,6 +25,11 @@ pub struct NodeConfig {
     /// Requires API keys. This secret is the root admin key; further keys
     /// are created through the API and stored in the bucket.
     pub admin_key: Option<String>,
+    /// Local disk for split copies, read through memory mapping. Zero
+    /// disables it. Kept under the scratch directory unless
+    /// `split_cache_dir` says otherwise.
+    pub split_cache_bytes: u64,
+    pub split_cache_dir: Option<PathBuf>,
 }
 
 impl NodeConfig {
@@ -35,6 +41,8 @@ impl NodeConfig {
             search: SearchConfig::default(),
             slow_query: Duration::from_secs(1),
             admin_key: None,
+            split_cache_bytes: 0,
+            split_cache_dir: None,
         }
     }
 
@@ -58,7 +66,16 @@ pub struct Node {
 }
 
 impl Node {
-    pub fn open(config: NodeConfig) -> Result<Self> {
+    pub fn open(mut config: NodeConfig) -> Result<Self> {
+        if config.split_cache_bytes > 0 {
+            let dir = match &config.split_cache_dir {
+                Some(dir) => dir.clone(),
+                None => config.ingest.data_dir.join("split-cache"),
+            };
+            let cache = SplitCache::open(dir, config.split_cache_bytes)?;
+            config.ingest.split_cache = Some(cache.clone());
+            config.search.split_cache = Some(cache);
+        }
         let storage = Storage::from_uri(&config.storage_uri, config.storage.clone())?;
         let metastore = Metastore::new(storage.clone());
         let ingest = IngestService::new(storage.clone(), metastore.clone(), config.ingest.clone());

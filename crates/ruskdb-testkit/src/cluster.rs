@@ -14,6 +14,8 @@ pub struct TestCluster {
     pub metastore: Metastore,
     pub ingest: IngestService,
     pub search: SearchService,
+    /// Local split copies, when the cluster was built with them.
+    pub split_cache: Option<std::sync::Arc<ruskdb_split::SplitCache>>,
     scratch: tempfile::TempDir,
 }
 
@@ -25,6 +27,13 @@ impl TestCluster {
 
     pub fn with(storage: StorageOptions, configure: impl FnOnce(&mut IngestConfig)) -> Self {
         Self::on(crate::memory_storage_with(storage), configure)
+    }
+
+    /// Like [`new`](Self::new), with local split copies of up to `max_bytes`.
+    pub fn with_split_cache(max_bytes: u64) -> Self {
+        let dir = tempfile::tempdir().expect("create cache dir").keep();
+        let cache = ruskdb_split::SplitCache::open(dir, max_bytes).expect("open split cache");
+        Self::with(StorageOptions::default(), |ingest| ingest.split_cache = Some(cache))
     }
 
     /// A second node over the same bucket shares data but no caches.
@@ -40,11 +49,22 @@ impl TestCluster {
             ..IngestConfig::default()
         };
         configure(&mut ingest_config);
+        // RUSKDB_TEST_SPLIT_CACHE=1 runs any test suite with local split
+        // copies on, so both read paths get the same coverage.
+        if ingest_config.split_cache.is_none() && std::env::var_os("RUSKDB_TEST_SPLIT_CACHE").is_some() {
+            let cache = ruskdb_split::SplitCache::open(scratch.path().join("split-cache"), 1 << 30);
+            ingest_config.split_cache = Some(cache.expect("open split cache"));
+        }
         let metastore = Metastore::new(storage.clone());
+        let split_cache = ingest_config.split_cache.clone();
         let ingest = IngestService::new(storage.clone(), metastore.clone(), ingest_config);
-        let search_config = SearchConfig { manifest_staleness: Duration::ZERO, ..SearchConfig::default() };
+        let search_config = SearchConfig {
+            manifest_staleness: Duration::ZERO,
+            split_cache: split_cache.clone(),
+            ..SearchConfig::default()
+        };
         let search = SearchService::new(storage.clone(), metastore.clone(), search_config);
-        Self { storage, metastore, ingest, search, scratch }
+        Self { storage, metastore, ingest, search, split_cache, scratch }
     }
 
     pub fn scratch_dir(&self) -> &std::path::Path {

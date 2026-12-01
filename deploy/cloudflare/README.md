@@ -40,12 +40,16 @@ key and create scoped keys there.
 ## What to expect
 
 - **Size and cost.** `src/index.js` starts a `standard-2` instance (1 vCPU,
-  6 GiB) with a 4 GiB cache, and stops it after 15 minutes without requests.
-  It is billed while running. Change `INSTANCE`, `CACHE_MB` and
+  6 GiB memory, 12 GB disk) with 8 GiB of disk for local split copies and a
+  1 GiB block cache, and stops it after 15 minutes without requests. It is
+  billed while running. Change `INSTANCE`, `DISK_CACHE_MB`, `CACHE_MB` and
   `IDLE_TIMEOUT_MS` there.
 - **Cold start.** The first request after a stop waits for the container to
   boot (about 7 s when measured) and then for splits to reload from R2.
 - **One node.** Every request goes to a single instance named `primary`.
   More instances would each be a full node sharing the bucket; search scales
   that way, but only one should ingest into an index at a time for now.
-- **Index size.** Queries avoid R2 only while the index fits in the cache.
+- **Index size.** Queries avoid R2 for the splits that fit in the disk
+  cache (newest data first); older splits beyond it are read from R2 through
+  the block cache. The disk is empty after every start, so the node
+  downloads the index again each time it wakes.

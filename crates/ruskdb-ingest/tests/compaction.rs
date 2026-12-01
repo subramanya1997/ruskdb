@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use ruskdb_common::Error;
-use ruskdb_ingest::{MergePolicy, collect_garbage, merge_splits};
+use ruskdb_ingest::{MergeOptions, MergePolicy, collect_garbage, merge_splits};
 use ruskdb_testkit::{LogGenerator, TestCluster, logs_config};
 use serde_json::json;
 
@@ -36,7 +36,7 @@ async fn merge_replaces_inputs_with_one_split_holding_every_document() {
         "logs",
         &before.splits,
         cluster.scratch_dir(),
-        1_000_000,
+        MergeOptions::new(1_000_000),
     )
     .await
     .unwrap();
@@ -62,18 +62,25 @@ async fn merging_is_cheaper_to_search_than_many_splits() {
     let query = json!({ "query": { "term": { "level": "info" } }, "size": 3 });
 
     cluster.storage.clear_cache();
-    cluster.search.clear_readers().await;
+    cluster.search.clear_readers(false).await;
     let before = cluster.storage.stats().gets;
     let unmerged = cluster.search("logs", query.clone()).await.unwrap();
     let gets_unmerged = cluster.storage.stats().gets - before;
 
     let splits = cluster.metastore.refresh("logs").await.unwrap().splits.clone();
-    merge_splits(&cluster.storage, &cluster.metastore, "logs", &splits, cluster.scratch_dir(), 1_000_000)
-        .await
-        .unwrap();
+    merge_splits(
+        &cluster.storage,
+        &cluster.metastore,
+        "logs",
+        &splits,
+        cluster.scratch_dir(),
+        MergeOptions::new(1_000_000),
+    )
+    .await
+    .unwrap();
 
     cluster.storage.clear_cache();
-    cluster.search.clear_readers().await;
+    cluster.search.clear_readers(false).await;
     let before = cluster.storage.stats().gets;
     let merged = cluster.search("logs", query).await.unwrap();
     let gets_merged = cluster.storage.stats().gets - before;
@@ -93,7 +100,7 @@ async fn merge_gives_up_if_an_input_was_already_merged() {
         "logs",
         &splits[..2],
         cluster.scratch_dir(),
-        1_000_000,
+        MergeOptions::new(1_000_000),
     )
     .await
     .unwrap();
@@ -104,7 +111,7 @@ async fn merge_gives_up_if_an_input_was_already_merged() {
         "logs",
         &splits[1..],
         cluster.scratch_dir(),
-        1_000_000,
+        MergeOptions::new(1_000_000),
     )
     .await;
     assert!(matches!(result, Err(Error::Conflict(_))), "{result:?}");
@@ -125,9 +132,16 @@ async fn merge_gives_up_if_an_input_was_already_merged() {
 async fn garbage_collection_waits_for_the_grace_period() {
     let cluster = cluster_with_splits(3, 20).await;
     let splits = cluster.metastore.refresh("logs").await.unwrap().splits.clone();
-    merge_splits(&cluster.storage, &cluster.metastore, "logs", &splits, cluster.scratch_dir(), 1_000_000)
-        .await
-        .unwrap();
+    merge_splits(
+        &cluster.storage,
+        &cluster.metastore,
+        "logs",
+        &splits,
+        cluster.scratch_dir(),
+        MergeOptions::new(1_000_000),
+    )
+    .await
+    .unwrap();
     let objects = || async { cluster.storage.list("indexes/logs/splits", None).await.unwrap().len() };
     assert_eq!(objects().await, 4, "inputs survive the merge");
 
@@ -205,9 +219,15 @@ async fn merging_a_missing_split_object_fails_cleanly() {
     let cluster = cluster_with_splits(2, 10).await;
     let splits = cluster.metastore.refresh("logs").await.unwrap().splits.clone();
     cluster.storage.delete(&ruskdb_metastore::split_key("logs", &splits[0].id)).await.unwrap();
-    let result =
-        merge_splits(&cluster.storage, &cluster.metastore, "logs", &splits, cluster.scratch_dir(), 1_000_000)
-            .await;
+    let result = merge_splits(
+        &cluster.storage,
+        &cluster.metastore,
+        "logs",
+        &splits,
+        cluster.scratch_dir(),
+        MergeOptions::new(1_000_000),
+    )
+    .await;
     assert!(matches!(result, Err(Error::NotFound(_))));
     assert_eq!(cluster.num_splits("logs").await, 2, "manifest untouched");
 }
@@ -221,9 +241,16 @@ async fn merged_splits_keep_segments_near_the_target_size() {
     let newest_before = cluster.search_ids("logs", json!({ "sort": [{ "ts": "desc" }], "size": 20 })).await;
 
     // Six 50-document segments with a 120-document target: two groups of three.
-    merge_splits(&cluster.storage, &cluster.metastore, "logs", &splits, cluster.scratch_dir(), 120)
-        .await
-        .unwrap();
+    merge_splits(
+        &cluster.storage,
+        &cluster.metastore,
+        "logs",
+        &splits,
+        cluster.scratch_dir(),
+        MergeOptions::new(120),
+    )
+    .await
+    .unwrap();
     let manifest = cluster.metastore.refresh("logs").await.unwrap();
     assert_eq!((manifest.splits.len(), manifest.num_docs()), (1, 300));
 
@@ -256,9 +283,16 @@ async fn multi_valued_fields_are_recorded_and_survive_merges() {
         [vec![], vec!["level".to_string()], vec!["service".to_string(), "status".to_string()]]
     );
 
-    merge_splits(&cluster.storage, &cluster.metastore, "logs", &splits, cluster.scratch_dir(), 1_000_000)
-        .await
-        .unwrap();
+    merge_splits(
+        &cluster.storage,
+        &cluster.metastore,
+        "logs",
+        &splits,
+        cluster.scratch_dir(),
+        MergeOptions::new(1_000_000),
+    )
+    .await
+    .unwrap();
     let merged = cluster.metastore.refresh("logs").await.unwrap().splits[0].clone();
     assert_eq!(merged.multi_valued_fields, Some(vec!["level".into(), "service".into(), "status".into()]));
     assert!(merged.is_single_valued("ok") && !merged.is_single_valued("status"));

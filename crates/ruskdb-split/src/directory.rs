@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::io;
 use std::ops::{Deref, Range};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
 use parking_lot::Mutex;
@@ -55,6 +55,8 @@ struct Inner {
     size: u64,
     files: HashMap<PathBuf, Arc<SplitFile>>,
     runtime: tokio::runtime::Handle,
+    /// The whole split, memory-mapped from local disk, once it is there.
+    local: OnceLock<OwnedBytes>,
 }
 
 /// A read-only tantivy directory over one split object.
@@ -76,6 +78,27 @@ impl SplitDirectory {
     /// Fetches the footer and hotcache in one request.
     pub async fn open(storage: Storage, key: &str, size: u64, footer_offset: u64) -> Result<Self> {
         let tail = storage.get_range(key, footer_offset..size).await?;
+        Self::from_tail(storage, key, size, tail, None)
+    }
+
+    /// Opens a split whose bytes are already mapped from local disk. Makes
+    /// no request; `storage` and `key` only name the split.
+    pub fn open_local(storage: Storage, key: &str, footer_offset: u64, local: OwnedBytes) -> Result<Self> {
+        let size = local.len() as u64;
+        if footer_offset > size {
+            return Err(crate::index_err(format!("local copy of {key} is truncated")));
+        }
+        let tail = Bytes::copy_from_slice(&local.as_slice()[footer_offset as usize..]);
+        Self::from_tail(storage, key, size, tail, Some(local))
+    }
+
+    fn from_tail(
+        storage: Storage,
+        key: &str,
+        size: u64,
+        tail: Bytes,
+        local: Option<OwnedBytes>,
+    ) -> Result<Self> {
         let (footer, _hot_len) = Footer::parse(&tail)?;
         let mut hot: Vec<Vec<(Range<u64>, Bytes)>> = vec![Vec::new(); footer.files.len()];
         for entry in &footer.hot {
@@ -99,8 +122,22 @@ impl SplitDirectory {
                 size,
                 files,
                 runtime: tokio::runtime::Handle::current(),
+                local: local.map(OnceLock::from).unwrap_or_default(),
             }),
         })
+    }
+
+    /// Switches reads to a local copy of the split. Readers already open
+    /// on this directory use it from their next read.
+    pub fn attach_local(&self, local: OwnedBytes) {
+        if local.len() as u64 == self.inner.size {
+            let _ = self.inner.local.set(local);
+        }
+    }
+
+    /// Whether reads are served from a local copy.
+    pub fn is_local(&self) -> bool {
+        self.inner.local.get().is_some()
     }
 
     fn file(&self, path: &Path) -> Result<&Arc<SplitFile>, OpenReadError> {
@@ -143,6 +180,13 @@ impl FileHandle for SplitFileHandle {
         }
         let inner = &self.dir.inner;
         let absolute = self.file.range.start + start..self.file.range.start + end;
+        if let Some(local) = inner.local.get() {
+            return Ok(local.slice(absolute.start as usize..absolute.end as usize));
+        }
+        // Blocks already in memory need no hop onto the runtime.
+        if let Some(bytes) = inner.storage.cached(&inner.key, inner.size, absolute.clone()) {
+            return Ok(owned(bytes));
+        }
         let bytes = inner
             .runtime
             .block_on(inner.storage.read_cached(&inner.key, inner.size, absolute))

@@ -18,6 +18,7 @@ ruskdb-common.workspace = true
 ruskdb-ingest.workspace = true
 ruskdb-metastore.workspace = true
 ruskdb-search.workspace = true
+ruskdb-split.workspace = true
 ruskdb-storage.workspace = true
 
 anyhow.workspace = true

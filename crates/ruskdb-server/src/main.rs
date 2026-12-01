@@ -76,6 +76,17 @@ struct ServeArgs {
     #[arg(long, env = "RUSKDB_ADMIN_KEY", hide_env_values = true)]
     admin_key: Option<String>,
 
+    /// Local disk for copies of splits, in MiB. Splits held there are read
+    /// through memory mapping, which is faster than the block cache and
+    /// works for an index larger than memory. 0 disables it.
+    #[arg(long, env = "RUSKDB_DISK_CACHE_MB", default_value_t = 8192)]
+    disk_cache_mb: u64,
+
+    /// Directory for the disk cache. Defaults to a folder in the scratch
+    /// directory.
+    #[arg(long, env = "RUSKDB_DISK_CACHE_DIR")]
+    disk_cache_dir: Option<PathBuf>,
+
     /// Do not download splits into the cache ahead of queries.
     #[arg(long)]
     no_preload: bool,
@@ -123,6 +134,8 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
         anyhow::bail!("the admin key must be at least 16 characters");
     }
     config.search.preload_splits = !args.no_preload;
+    config.split_cache_bytes = args.disk_cache_mb << 20;
+    config.split_cache_dir = args.disk_cache_dir;
     // A background task keeps manifests fresh, so searches need not check
     // the bucket themselves. Writes through this node are seen at once.
     let refresh = Duration::from_millis(args.refresh_interval_ms.max(100));

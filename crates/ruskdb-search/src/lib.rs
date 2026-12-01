@@ -2,11 +2,12 @@
 //! fan-out across splits, and merging of hits and aggregations.
 
 mod leaf;
+mod phrase;
 mod query;
 mod request;
 mod service;
 pub mod suggest;
 
 pub use query::{QueryBuilder, time_bounds};
-pub use request::{Hit, SearchRequest, SearchResponse, SearchStats, SortSpec};
+pub use request::{Hit, SearchRequest, SearchResponse, SearchStats, SortSpec, TrackTotal};
 pub use service::{SearchConfig, SearchService, SuggestResponse};

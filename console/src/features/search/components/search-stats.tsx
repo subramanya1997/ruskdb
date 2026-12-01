@@ -5,7 +5,7 @@ import { formatCount, formatMs } from "@/lib/format";
 export function SearchStats({ response, roundTripMs }: { response: SearchResponse; roundTripMs: number }) {
   const details = [
     `${formatMs(roundTripMs)} round trip`,
-    `${formatCount(response.hits.total.value)} hits`,
+    `${formatCount(response.hits.total.value)}${response.hits.total.relation === "gte" ? "+" : ""} hits`,
     response._ruskdb ? `${response._ruskdb.splits.splits_searched} of ${response._ruskdb.splits.splits_total} splits read` : null,
     response._ruskdb ? `${response._ruskdb.storage.gets} storage requests` : null,
   ].filter(Boolean);

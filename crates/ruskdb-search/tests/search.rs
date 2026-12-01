@@ -304,7 +304,7 @@ async fn aggregations_merge_across_splits() {
 async fn time_ranges_prune_splits_without_reading_them() {
     let c = library().await;
     c.storage.clear_cache();
-    c.search.clear_readers().await;
+    c.search.clear_readers(false).await;
     let before = c.storage.stats().gets;
     let response = c
         .search("books", json!({ "query": { "bool": { "filter": [{ "range": { "published": { "gte": "2000-01-01T00:00:00Z" } } }] } } }))
@@ -318,7 +318,7 @@ async fn time_ranges_prune_splits_without_reading_them() {
     let one_split = c.storage.stats().gets - before;
 
     c.storage.clear_cache();
-    c.search.clear_readers().await;
+    c.search.clear_readers(false).await;
     let before = c.storage.stats().gets;
     c.search("books", json!({ "query": { "match": { "title": "planet" } } })).await.unwrap();
     let all_splits = c.storage.stats().gets - before;
@@ -339,7 +339,7 @@ async fn time_ranges_prune_splits_without_reading_them() {
 async fn counting_everything_reads_nothing() {
     let c = library().await;
     c.storage.clear_cache();
-    c.search.clear_readers().await;
+    c.search.clear_readers(false).await;
     c.metastore.refresh("books").await.unwrap();
     let before = c.storage.stats();
     assert_eq!(c.search.count("books", None).await.unwrap(), 9);
@@ -363,7 +363,7 @@ async fn warm_queries_do_no_io_and_cold_ones_recover() {
     assert_eq!(warm_after.get_bytes, warm_before.get_bytes, "a repeated query reads no split data");
 
     c.storage.clear_cache();
-    c.search.clear_readers().await;
+    c.search.clear_readers(false).await;
     let cold = c.search("books", query).await.unwrap();
     assert_eq!(cold.stats.splits_opened, 3);
     assert_eq!(cold.hits.iter().map(|h| h.id.clone()).collect::<Vec<_>>(), first);
@@ -546,7 +546,7 @@ async fn field_sorts_match_a_brute_force_sort() {
 async fn newest_documents_read_one_split_however_many_exist() {
     let (c, all) = segmented_logs(32).await;
     c.storage.clear_cache();
-    c.search.clear_readers().await;
+    c.search.clear_readers(false).await;
     let response = c.search("logs", json!({ "sort": [{ "ts": "desc" }], "size": 10 })).await.unwrap();
     assert_eq!(response.total, 3000, "the total still covers every split");
     assert_eq!((response.stats.splits_total, response.stats.splits_searched), (6, 1));
@@ -596,7 +596,7 @@ async fn term_set_counts_come_from_statistics_and_stay_exact() {
     // Counting from statistics reads term dictionaries, not postings: cold,
     // it fetches far less than running the query for hits does.
     c.storage.clear_cache();
-    c.search.clear_readers().await;
+    c.search.clear_readers(false).await;
     let before = c.storage.stats().get_bytes;
     total(json!({ "terms": { "service": ["auth", "billing"] } })).await;
     let counting = c.storage.stats().get_bytes - before;
@@ -722,7 +722,7 @@ async fn cold_queries_warm_all_segments_at_once() {
 
     let warm = c.search("logs", query.clone()).await.unwrap();
     c.storage.clear_cache();
-    c.search.clear_readers().await;
+    c.search.clear_readers(false).await;
     let before = c.storage.stats().gets;
     let started = Instant::now();
     let cold = c.search("logs", query).await.unwrap();

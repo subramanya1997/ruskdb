@@ -12,15 +12,17 @@ pub struct NamedQuery {
 
 /// `newest_ms` is the largest timestamp in the index; "recent" queries cover
 /// the final 2% of the indexed time span.
-pub fn suite(vocabulary: usize, oldest_ms: i64, newest_ms: i64) -> Vec<NamedQuery> {
+pub fn suite(vocabulary: usize, oldest_ms: i64, newest_ms: i64, exact_totals: bool) -> Vec<NamedQuery> {
     let words = LogGenerator::with_vocabulary(0, vocabulary);
     let word = |rank: usize| words.word(rank.min(vocabulary - 1)).to_owned();
     let recent = newest_ms - (newest_ms - oldest_ms) / 50;
-    // Exact hit counts everywhere. Elasticsearch stops counting at 10,000 by
-    // default, which lets it skip work RuskDB does not skip yet; asking for
-    // exact totals makes both engines do the same job.
+    // Exact hit counts unless told otherwise. Both engines stop counting at
+    // 10,000 by default, which lets top-hit queries skip work; asking for
+    // exact totals makes every query do all of it.
     let q = |name, what, mut body: Value| {
-        body["track_total_hits"] = true.into();
+        if exact_totals {
+            body["track_total_hits"] = true.into();
+        }
         NamedQuery { name, what, body }
     };
     vec![

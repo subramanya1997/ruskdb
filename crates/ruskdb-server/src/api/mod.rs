@@ -30,6 +30,7 @@ pub fn router(node: Node) -> Router {
         .route("/_bulk", post(bulk::bulk).put(bulk::bulk))
         .route("/_ruskdb/stats", get(storage_stats))
         .route("/_ruskdb/cache/clear", post(clear_caches))
+        .route("/_ruskdb/cache/warm", post(warm_caches))
         .route("/_ruskdb/keys", get(keys::list_keys).post(keys::create_key))
         .route("/_ruskdb/keys/{id}", axum::routing::delete(keys::delete_key))
         .route("/_ui", get(ui))
@@ -71,16 +72,31 @@ async fn health() -> Json<Value> {
     Json(json!({ "cluster_name": "ruskdb", "status": "green", "number_of_nodes": 1 }))
 }
 
-/// Object-store request counters since the node started.
+/// Object-store request counters since the node started, and what the
+/// local split cache holds.
 async fn storage_stats(axum::extract::State(node): axum::extract::State<Node>) -> Json<Value> {
-    Json(json!({ "storage": node.storage.stats() }))
+    let local = node.config.search.split_cache.as_ref().map(|cache| cache.stats());
+    Json(json!({ "storage": node.storage.stats(), "split_cache": local }))
 }
 
-/// Drops cached blocks and open split readers, so the next query is cold.
-async fn clear_caches(axum::extract::State(node): axum::extract::State<Node>) -> Json<Value> {
+/// Drops cached blocks, open split readers and local split copies, so the
+/// next query is cold. With `{"keep_local_files": true}` the local copies
+/// are only set aside until `/_ruskdb/cache/warm`.
+async fn clear_caches(
+    axum::extract::State(node): axum::extract::State<Node>,
+    body: axum::body::Bytes,
+) -> ApiResult {
+    let keep = json_body(&body)?.get("keep_local_files").and_then(Value::as_bool).unwrap_or(false);
     node.storage.clear_cache();
-    node.search.clear_readers().await;
-    Json(json!({ "acknowledged": true }))
+    node.search.clear_readers(keep).await;
+    Ok(Json(json!({ "acknowledged": true })))
+}
+
+/// Opens every split of every index and loads its data ahead of queries.
+async fn warm_caches(axum::extract::State(node): axum::extract::State<Node>) -> ApiResult {
+    node.search.resume_local().await;
+    let loaded = node.search.prewarm_all().await?;
+    Ok(Json(json!({ "acknowledged": true, "splits_loaded": loaded })))
 }
 
 /// The admin console: one self-contained page that talks to this API.

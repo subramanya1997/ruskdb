@@ -213,7 +213,7 @@ async fn splits_have_one_segment_unless_configured_otherwise() {
         cluster.ingest_lines("logs", LogGenerator::new(12).docs(4000)).await.unwrap();
         assert_eq!(cluster.metastore.refresh("logs").await.unwrap().num_docs(), 4000);
         cluster.storage.clear_cache();
-        cluster.search.clear_readers().await;
+        cluster.search.clear_readers(false).await;
         let before = cluster.storage.stats().gets;
         let found = cluster
             .search("logs", json!({ "query": { "term": { "level": "error" } }, "size": 0 }))

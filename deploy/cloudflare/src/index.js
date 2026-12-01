@@ -13,10 +13,13 @@ const PORT = 8080;
 // The container is billed while it runs. After this long without a request
 // it stops; the next request starts it again and it reloads from R2.
 const IDLE_TIMEOUT_MS = 15 * 60 * 1000;
-// 1 vCPU, 6 GiB. Memory is the block cache, so it bounds the index size
-// that can be served without reading R2 on the query path.
+// 1 vCPU, 6 GiB memory, 12 GB disk. Splits are copied to the disk and read
+// through memory mapping, so the disk bounds the index size that can be
+// served without reading R2 on the query path; memory only needs to hold
+// the parts in use. The block cache serves whatever does not fit on disk.
 const INSTANCE = "standard-2";
-const CACHE_MB = "4096";
+const CACHE_MB = "1024";
+const DISK_CACHE_MB = "8192";
 
 export class RuskdbNode extends DurableObject {
   starting;
@@ -60,6 +63,7 @@ export class RuskdbNode extends DurableObject {
           AWS_SECRET_ACCESS_KEY: env.AWS_SECRET_ACCESS_KEY,
           RUSKDB_ADMIN_KEY: env.RUSKDB_ADMIN_KEY,
           RUSKDB_CACHE_MB: CACHE_MB,
+          RUSKDB_DISK_CACHE_MB: DISK_CACHE_MB,
         },
       });
     }

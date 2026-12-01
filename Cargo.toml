@@ -36,6 +36,7 @@ sha2 = "0.10"
 rand = "0.9"
 time = { version = "0.3", features = ["parsing", "formatting"] }
 stable_deref_trait = "1"
+memmap2 = "0.9"
 tempfile = "3"
 parking_lot = "0.12"
 thiserror = "2"

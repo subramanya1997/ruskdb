@@ -54,7 +54,8 @@ export interface SearchHit {
 
 export interface SearchResponse {
   took: number;
-  hits: { total: { value: number }; hits: SearchHit[] };
+  /** `relation` is "gte" when counting stopped early (10,000 by default). */
+  hits: { total: { value: number; relation?: "eq" | "gte" }; hits: SearchHit[] };
   aggregations?: Record<string, unknown>;
   _ruskdb?: {
     splits: { splits_total: number; splits_searched: number; splits_pruned: number; splits_opened: number };

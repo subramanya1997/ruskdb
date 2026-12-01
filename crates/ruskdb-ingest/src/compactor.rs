@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use ruskdb_common::{Error, Result};
 use ruskdb_metastore::{Metastore, RetiredSplit, SplitMeta, now_ms, split_key};
-use ruskdb_split::{build_split_file, unpack_split_file};
+use ruskdb_split::{SplitCache, build_split_file, unpack_split_file};
 use ruskdb_storage::Storage;
 use tantivy::merge_policy::NoMergePolicy;
 use tantivy::{Index, IndexWriter};
@@ -23,6 +23,26 @@ pub struct MergeReport {
     pub elapsed: Duration,
 }
 
+/// How a merge is carried out.
+#[derive(Debug, Clone, Copy)]
+pub struct MergeOptions<'a> {
+    /// Segments inside the merged split are grown to about this many
+    /// documents and then left alone.
+    pub segment_target_docs: u64,
+    /// Segment merges run at once. More finishes sooner and takes more
+    /// cores from ingest and search while it runs.
+    pub concurrent_merges: usize,
+    /// Local split copies: inputs held there are not downloaded, and the
+    /// output is added to it.
+    pub split_cache: Option<&'a SplitCache>,
+}
+
+impl MergeOptions<'_> {
+    pub fn new(segment_target_docs: u64) -> Self {
+        Self { segment_target_docs, concurrent_merges: 2, split_cache: None }
+    }
+}
+
 /// Merges `inputs` into one split and swaps it into the manifest atomically.
 pub async fn merge_splits(
     storage: &Storage,
@@ -30,8 +50,9 @@ pub async fn merge_splits(
     index: &str,
     inputs: &[SplitMeta],
     data_dir: &Path,
-    segment_target_docs: u64,
+    options: MergeOptions<'_>,
 ) -> Result<MergeReport> {
+    let MergeOptions { segment_target_docs, concurrent_merges, split_cache } = options;
     let started = Instant::now();
     // Oldest first, so segments that end up side by side (and get merged
     // together) cover adjacent stretches of time.
@@ -45,13 +66,25 @@ pub async fn merge_splits(
     // time, so memory use does not depend on how large the splits are.
     let mut metas = Vec::with_capacity(inputs.len());
     for split in inputs {
+        let (target, footer_offset) = (dir.path().to_path_buf(), split.footer_offset);
+        // A copy already on local disk saves the download.
+        if let Some(held) = split_cache.and_then(|cache| cache.file(index, &split.id)) {
+            let target = target.clone();
+            let unpacked =
+                tokio::task::spawn_blocking(move || unpack_split_file(&held, footer_offset, &target))
+                    .await
+                    .map_err(Error::internal)?;
+            if let Ok(meta) = unpacked {
+                metas.push(meta);
+                continue;
+            }
+        }
         let key = split_key(index, &split.id);
         let local = dir.path().join("input.split");
         storage
             .download(&key, &local)
             .await?
             .ok_or_else(|| Error::NotFound(format!("split object {key}")))?;
-        let (target, footer_offset) = (dir.path().to_path_buf(), split.footer_offset);
         let meta = tokio::task::spawn_blocking(move || {
             let meta = unpack_split_file(&local, footer_offset, &target);
             let _ = std::fs::remove_file(&local);
@@ -108,10 +141,8 @@ pub async fn merge_splits(
         if !group.is_empty() {
             groups.push(group);
         }
-        // Two merges at a time: enough to use the wait on one while the
-        // other runs, without taking the cores ingest and search need.
         let pending: Vec<&Vec<_>> = groups.iter().filter(|g| g.len() > 1).collect();
-        for pair in pending.chunks(2) {
+        for pair in pending.chunks(concurrent_merges.max(1)) {
             let merges: Vec<_> = pair.iter().map(|g| writer.merge(g)).collect();
             for merge in merges {
                 merge.wait().map_err(|e| err(&e))?;
@@ -152,8 +183,9 @@ pub async fn merge_splits(
         )));
     }
     storage.put_file(&split_key(index, &split_id), &built.path).await?;
+    let adopted = split_cache.is_some_and(|c| c.adopt(index, &split_id, &built.path, built.size_bytes));
 
-    metastore
+    let committed = metastore
         .commit(index, |m| {
             // Another compactor may have taken some inputs already. Merging
             // them again would duplicate their documents, so give up.
@@ -166,7 +198,16 @@ pub async fn merge_splits(
             m.retired.extend(inputs.iter().map(|i| RetiredSplit { id: i.id.clone(), retired_at_ms }));
             Ok(())
         })
-        .await?;
+        .await;
+    if let Some(cache) = split_cache {
+        match &committed {
+            // The inputs are no longer searched; free their space now.
+            Ok(_) => inputs.iter().for_each(|input| cache.remove(index, &input.id)),
+            Err(_) if adopted => cache.remove(index, &split_id),
+            Err(_) => {}
+        }
+    }
+    committed?;
 
     Ok(MergeReport {
         index: index.to_string(),

@@ -15,6 +15,18 @@ pub struct SortSpec {
     pub descending: bool,
 }
 
+/// Elasticsearch's default `track_total_hits`.
+pub const DEFAULT_TRACK_TOTAL: u64 = 10_000;
+
+/// How precisely the number of matches must be reported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrackTotal {
+    Exact,
+    /// Exact up to this many; beyond it, "at least this many" will do.
+    /// Counts that cost nothing extra are still reported exactly.
+    UpTo(u64),
+}
+
 #[derive(Debug, Clone)]
 pub struct SearchRequest {
     /// Query DSL. `None` means match everything.
@@ -25,11 +37,20 @@ pub struct SearchRequest {
     pub sort: Option<SortSpec>,
     pub aggs: Option<Value>,
     pub include_source: bool,
+    pub track_total: TrackTotal,
 }
 
 impl Default for SearchRequest {
     fn default() -> Self {
-        Self { query: None, from: 0, size: DEFAULT_SIZE, sort: None, aggs: None, include_source: true }
+        Self {
+            query: None,
+            from: 0,
+            size: DEFAULT_SIZE,
+            sort: None,
+            aggs: None,
+            include_source: true,
+            track_total: TrackTotal::Exact,
+        }
     }
 }
 
@@ -43,7 +64,8 @@ impl SearchRequest {
                 Err(bad("search body must be a JSON object".into()))
             };
         };
-        let mut request = Self::default();
+        // Over HTTP the default is Elasticsearch's: count up to 10,000.
+        let mut request = Self { track_total: TrackTotal::UpTo(DEFAULT_TRACK_TOTAL), ..Self::default() };
         for (key, value) in body {
             match key.as_str() {
                 "query" => request.query = Some(value.clone()),
@@ -60,7 +82,15 @@ impl SearchRequest {
                     request.include_source =
                         value.as_bool().ok_or_else(|| bad("[_source] only supports true or false".into()))?
                 }
-                "track_total_hits" | "timeout" | "version" | "explain" => {}
+                "track_total_hits" => {
+                    request.track_total = match (value.as_bool(), value.as_u64()) {
+                        (Some(true), _) => TrackTotal::Exact,
+                        (Some(false), _) => TrackTotal::UpTo(0),
+                        (_, Some(limit)) => TrackTotal::UpTo(limit),
+                        _ => return Err(bad("[track_total_hits] must be true, false or a count".into())),
+                    }
+                }
+                "timeout" | "version" | "explain" => {}
                 other => return Err(bad(format!("unsupported search option [{other}]"))),
             }
         }
@@ -145,6 +175,8 @@ pub struct SearchStats {
 pub struct SearchResponse {
     pub took: Duration,
     pub total: u64,
+    /// True when counting stopped early: there are at least `total` matches.
+    pub total_is_lower_bound: bool,
     pub max_score: Option<f32>,
     pub hits: Vec<Hit>,
     pub aggregations: Option<Value>,
@@ -177,7 +209,10 @@ impl SearchResponse {
                 "failed": 0,
             },
             "hits": {
-                "total": { "value": self.total, "relation": "eq" },
+                "total": {
+                    "value": self.total,
+                    "relation": if self.total_is_lower_bound { "gte" } else { "eq" },
+                },
                 "max_score": self.max_score,
                 "hits": hits,
             },

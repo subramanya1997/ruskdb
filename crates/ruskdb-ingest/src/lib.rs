@@ -12,13 +12,13 @@ use std::time::Duration;
 use parking_lot::Mutex;
 use ruskdb_common::{Error, Result};
 use ruskdb_metastore::Metastore;
-use ruskdb_split::DocMapper;
+use ruskdb_split::{DocMapper, SplitCache};
 use ruskdb_storage::Storage;
 use tantivy::TantivyDocument;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
-pub use compactor::{MergeReport, collect_garbage, merge_splits};
+pub use compactor::{MergeOptions, MergeReport, collect_garbage, merge_splits};
 pub use indexer::CommitReport;
 pub use merge_policy::MergePolicy;
 
@@ -44,6 +44,9 @@ pub struct IngestConfig {
     pub compaction: Option<MergePolicy>,
     /// How long a merged-away split object outlives its removal.
     pub retired_grace: Duration,
+    /// Local split copies shared with search. Splits built here are handed
+    /// to it, so the node never downloads what it has just uploaded.
+    pub split_cache: Option<Arc<SplitCache>>,
 }
 
 impl Default for IngestConfig {
@@ -59,6 +62,7 @@ impl Default for IngestConfig {
             data_dir: std::env::temp_dir().join("ruskdb"),
             compaction: Some(MergePolicy::default()),
             retired_grace: Duration::from_secs(300),
+            split_cache: None,
         }
     }
 }
@@ -131,6 +135,8 @@ struct Inner {
     indexers: Mutex<HashMap<String, Arc<IndexerHandle>>>,
     commits: mpsc::UnboundedSender<CommitReport>,
     compacting: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// When a batch last arrived, on any index.
+    last_ingest: Mutex<std::time::Instant>,
 }
 
 #[derive(Clone)]
@@ -148,6 +154,7 @@ impl IngestService {
             indexers: Mutex::default(),
             commits,
             compacting: Mutex::default(),
+            last_ingest: Mutex::new(std::time::Instant::now() - Duration::from_secs(3600)),
         });
         // Compaction is triggered by commits and runs off the ingest path.
         let weak = Arc::downgrade(&inner);
@@ -176,6 +183,7 @@ impl IngestService {
         if docs.is_empty() {
             return Ok(items);
         }
+        *self.inner.last_ingest.lock() = std::time::Instant::now();
         let (ack, done) = oneshot::channel();
         // Hold only a sender, and only while sending: a caller waiting for
         // its commit must not keep the indexer from being shut down, since
@@ -275,6 +283,18 @@ impl IngestService {
         self.compact_locked(index, &policy).await.map(|_| ())
     }
 
+    /// How many segment merges to run at once right now. While documents
+    /// are arriving, compaction takes one core and leaves the rest to
+    /// indexing; once ingest has been quiet for a few commit intervals it
+    /// uses a third of the machine to catch up.
+    fn concurrent_merges(&self) -> usize {
+        let quiet_for = self.inner.last_ingest.lock().elapsed();
+        if quiet_for < self.inner.config.commit_interval * 3 + Duration::from_secs(1) {
+            return 1;
+        }
+        std::thread::available_parallelism().map_or(2, |n| n.get() / 3).clamp(2, 6)
+    }
+
     fn compaction_slot(&self, index: &str) -> Arc<tokio::sync::Mutex<()>> {
         self.inner.compacting.lock().entry(index.to_string()).or_default().clone()
     }
@@ -295,7 +315,11 @@ impl IngestService {
                     index,
                     &inputs,
                     &inner.config.data_dir,
-                    policy.segment_target_docs,
+                    MergeOptions {
+                        segment_target_docs: policy.segment_target_docs,
+                        concurrent_merges: self.concurrent_merges(),
+                        split_cache: inner.config.split_cache.as_deref(),
+                    },
                 )
                 .await?;
                 tracing::info!(

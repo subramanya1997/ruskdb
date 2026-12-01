@@ -65,7 +65,8 @@ returns completions for the last word and a correction for misspelt ones.
 - **Storage**: one object per split, opened in a single request; time-range pruning from the manifest; background compaction.
 - **Typing help**: `_suggest` completions and corrections, fuzzy `match`, `match_bool_prefix`.
 - **Access control**: API keys with read, write and admin roles, stored hashed in the bucket.
-- **No bucket reads on the query path**: splits are preloaded into the cache and manifests refreshed in the background (`--no-preload` turns this off).
+- **No bucket reads on the query path**: the newest splits that fit are kept on local disk and memory-mapped (`--disk-cache-mb`, 8 GiB by default; 0 turns it off), the rest go through a memory cache, and manifests are refreshed in the background.
+- **Hit counts as in Elasticsearch**: exact up to 10,000 by default, `"track_total_hits": true` for exact totals.
 - **Operations**: structured logs (`--log-format json`), request ids, slow-query log, per-query I/O accounting.
 
 ## Layout

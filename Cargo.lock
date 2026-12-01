@@ -2052,6 +2052,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tantivy",
+ "tempfile",
  "tokio",
  "tracing",
 ]
@@ -2071,6 +2072,7 @@ dependencies = [
  "ruskdb-ingest",
  "ruskdb-metastore",
  "ruskdb-search",
+ "ruskdb-split",
  "ruskdb-storage",
  "ruskdb-testkit",
  "serde",
@@ -2089,6 +2091,7 @@ name = "ruskdb-split"
 version = "0.0.1"
 dependencies = [
  "bytes",
+ "memmap2",
  "parking_lot",
  "ruskdb-common",
  "ruskdb-storage",
@@ -2125,6 +2128,7 @@ dependencies = [
  "ruskdb-ingest",
  "ruskdb-metastore",
  "ruskdb-search",
+ "ruskdb-split",
  "ruskdb-storage",
  "serde_json",
  "tempfile",

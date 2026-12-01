@@ -23,6 +23,7 @@ rayon.workspace = true
 [dev-dependencies]
 ruskdb-testkit.workspace = true
 ruskdb-ingest.workspace = true
+tempfile.workspace = true
 serde_json.workspace = true
 
 [lints]

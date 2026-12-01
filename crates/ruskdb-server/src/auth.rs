@@ -160,7 +160,10 @@ pub fn required_role(method: &Method, path: &str) -> Option<Role> {
     if matches!(path, "/" | "/_cluster/health") || path == "/_ui" || path.starts_with("/_ui/") {
         return None;
     }
-    if path.starts_with("/_ruskdb/keys") || path == "/_ruskdb/cache/clear" || path.ends_with("/_forcemerge") {
+    if path.starts_with("/_ruskdb/keys")
+        || path.starts_with("/_ruskdb/cache/")
+        || path.ends_with("/_forcemerge")
+    {
         return Some(Role::Admin);
     }
     let last = path.rsplit('/').next().unwrap_or("");

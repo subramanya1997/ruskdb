@@ -56,6 +56,15 @@ struct Args {
     #[arg(long, default_value_t = 2048)]
     cache_mb: u64,
 
+    /// Local disk cache for splits in MiB; 0 disables it.
+    #[arg(long, default_value_t = 16384)]
+    disk_cache_mb: u64,
+
+    /// Leave hit counting at the engine's default (stop at 10,000) instead
+    /// of asking for exact totals.
+    #[arg(long)]
+    default_totals: bool,
+
     /// Cache block size in KiB.
     #[arg(long, default_value_t = 1024)]
     block_kb: u64,
@@ -248,6 +257,7 @@ async fn main() -> anyhow::Result<()> {
             }
             config.ingest.single_segment_splits = !args.multi_segment_splits;
             config.storage.cache_bytes = args.cache_mb << 20;
+            config.split_cache_bytes = args.disk_cache_mb << 20;
             config.storage.block_size = args.block_kb << 10;
             config.storage.simulated_latency = Duration::from_millis(args.latency_ms);
             let started = Node::open(config)?;
@@ -471,7 +481,7 @@ async fn timestamp_edge(client: &Client, order: &str) -> anyhow::Result<i64> {
 async fn run_queries(client: &Arc<Client>, args: &Args) -> anyhow::Result<(Vec<QueryResult>, Throughput)> {
     let oldest = timestamp_edge(client, "asc").await?;
     let newest = timestamp_edge(client, "desc").await?;
-    let suite = queries::suite(args.vocabulary, oldest, newest);
+    let suite = queries::suite(args.vocabulary, oldest, newest, !args.default_totals);
 
     let mut results = Vec::new();
     for query in &suite {
@@ -479,13 +489,15 @@ async fn run_queries(client: &Arc<Client>, args: &Args) -> anyhow::Result<(Vec<Q
         let (mut cold, mut gets, mut bytes) = (Vec::new(), 0.0, 0.0);
         if client.ruskdb {
             for _ in 0..args.cold_iters {
-                client.post("/_ruskdb/cache/clear", &json!({})).await?;
+                client.post("/_ruskdb/cache/clear", &json!({ "keep_local_files": true })).await?;
                 let started = Instant::now();
                 let response = client.search(&query.body).await?;
                 cold.push(started.elapsed());
                 gets += response["_ruskdb"]["storage"]["gets"].as_f64().unwrap_or(0.0);
                 bytes += response["_ruskdb"]["storage"]["get_bytes"].as_f64().unwrap_or(0.0);
             }
+            // Put local split copies back in use for the warm runs.
+            client.post("/_ruskdb/cache/warm", &json!({})).await?;
         }
         let mut warm = Vec::new();
         let mut last = Value::Null;
@@ -583,7 +595,16 @@ fn write_report(report: &Report) -> anyhow::Result<()> {
         "- Ingest: {} clients x {} docs per bulk, commit interval {} ms",
         a.clients, a.batch_docs, a.commit_interval_ms
     )?;
-    writeln!(md, "- Cache: {} MiB in {} KiB blocks", a.cache_mb, a.block_kb)?;
+    writeln!(
+        md,
+        "- Cache: {} MiB in {} KiB blocks; local split copies up to {} MiB",
+        a.cache_mb, a.block_kb, a.disk_cache_mb
+    )?;
+    writeln!(
+        md,
+        "- Hit counts: {}",
+        if a.default_totals { "engine default (stop at 10,000)" } else { "exact" }
+    )?;
     writeln!(
         md,
         "- Queries: {} cold and {} warm runs each; throughput with {} clients for {} s\n",

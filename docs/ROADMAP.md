@@ -20,10 +20,10 @@ Goal: index documents and search them, with the bucket as the only state.
 - [x] `ruskdb-search`: `match`, `match_phrase`, `term`, `terms`, `ids`, `range`, `exists`, `bool`, `query_string`; top-k merge across splits
 - [x] `ruskdb-server`: create/get/delete index, `_bulk`, `_doc`, `_search`, `_count`, `_cat/indices`
 - [x] Structured logs: access log with request ids, commit and merge reports, slow-query log, JSON format
-- [x] Test suite per crate (143 tests), shared test kit, CI with rustfmt and clippy
+- [x] Test suite per crate (155 tests, run with and without local split copies), shared test kit, CI with rustfmt and clippy
 - [x] Benchmark harness with Markdown and JSON reports; `--url` runs the same load against Elasticsearch
 - [x] Conformance test and benchmark against a real R2 bucket (env-gated)
-- [ ] Integration tests against MinIO in CI
+- [x] Conformance test against a real S3-compatible server in CI (RustFS; the MinIO community project is archived)
 - [x] Elasticsearch run on the same machine and data (see [BENCHMARKS.md](BENCHMARKS.md))
 - [x] Single-segment splits and pipelined commits (both from benchmark findings, see [BENCHMARKS.md](BENCHMARKS.md))
 
@@ -39,13 +39,14 @@ Goal: a cold query on a large index costs a handful of GETs.
 - [x] Per-query I/O accounting in the response and logs
 - [x] Concurrent document fetch for the final hits
 - [x] Query warm-up: terms, postings and norms for all segments fetched concurrently (columns and documents are not warmed yet)
-- [ ] Deduplication of concurrent requests for the same block
-- [ ] NVMe cache tier with size bound
+- [x] Deduplication of concurrent requests for the same block
+- [x] Disk tier with a size bound: whole splits on local disk, memory-mapped, newest first; reused across restarts; splits built on the node are kept without a download
 - [ ] Pruning by tag fields and per-field min/max
 - [ ] Early termination for time-sorted queries; progressive search over many splits
 - [ ] Per-split partial result cache
-- [ ] Approximate hit counts (`track_total_hits`), so top-k queries can skip instead of counting every match
-- [ ] Zero-copy reads for ranges spanning several cache blocks
+- [x] Capped hit counts (`track_total_hits`, 10,000 by default as in Elasticsearch), so top-k queries can skip instead of counting every match
+- [x] Zero-copy reads for splits on the disk tier; cached blocks read without a hop onto the async runtime
+- [ ] Zero-copy reads for ranges spanning several blocks of the memory cache
 
 ### Closing the gap with Elasticsearch on warm queries
 
@@ -57,9 +58,12 @@ From the side-by-side benchmark. The first round took broad queries from 4-20x b
 - [x] Time ranges skip whole segments (segments keep narrow time ranges; only boundary segments are scanned)
 - [x] Sorts by number or date that skip segments and splits using their value ranges
 - [ ] Splits sorted by timestamp, so a boundary segment is a binary search instead of a scan
-- [ ] Term-lookup cache per split (single-term searches at 20M are about 2x behind Elasticsearch)
-- [ ] Compaction that yields to ingest (ingest is 15-20% behind Elasticsearch)
-- [ ] Phrase query performance on very common terms
+- [x] Term statistics cached per split: a repeated term costs one dictionary lookup per segment, not three
+- [ ] Cache the remaining lookup (the term's postings location), which needs a term scorer of our own
+- [x] Compaction that yields to ingest: one merge at a time while documents arrive, more when idle; inputs read from local copies
+- [x] Phrase top hits skip position checks for documents that cannot reach the top k (with capped counts)
+- [ ] Phrase queries with exact counts on very common terms (every candidate's positions are still checked)
+- [ ] Block-max pruning for intersections of terms
 - [ ] Docstore compression with zstd, to shrink the index below source size
 
 ## M3: Compaction and lifecycle
@@ -80,7 +84,8 @@ From the side-by-side benchmark. The first round took broad queries from 4-20x b
 - [x] `_suggest`: completions and spelling corrections from an in-memory vocabulary
 - [x] Fuzzy `match` (`fuzziness`) and `match_bool_prefix` for search as you type
 - [x] Splits preloaded into the cache and manifests refreshed in the background, so queries make no bucket requests
-- [ ] Disk (NVMe) cache tier, so preloading works for indexes larger than memory
+- [x] Readers of merged-away splits are closed when the manifest changes
+- [ ] Disk tier chosen by use (recently queried splits) instead of by recency of data
 - [ ] Rate limits and per-key index restrictions
 - [x] Hosted deployment on Cloudflare Containers (`deploy/cloudflare`, `Dockerfile`)
 - [ ] Find the cause of the unexplained item error seen once during hosted ingest

@@ -264,16 +264,25 @@ async fn publish(
     let started = Instant::now();
     ctx.storage.put_file(&split_key(&ctx.index, &split_id), &built.path).await?;
     let upload = started.elapsed();
+    // Keep the file as the local copy, so the first search of this split
+    // reads memory instead of the bucket.
+    let cache = ctx.config.split_cache.as_deref();
+    let adopted = cache.is_some_and(|c| c.adopt(&ctx.index, &split_id, &built.path, built.size_bytes));
 
     // The split only exists once the manifest says so. If this fails, the
     // uploaded object is unreferenced garbage, never partial data.
     let started = Instant::now();
-    ctx.metastore
+    let committed = ctx
+        .metastore
         .commit(&ctx.index, |m| {
             m.splits.push(meta.clone());
             Ok(())
         })
-        .await?;
+        .await;
+    if let (Err(_), true, Some(cache)) = (&committed, adopted, cache) {
+        cache.remove(&ctx.index, &split_id);
+    }
+    committed?;
     let publish = started.elapsed();
 
     Ok(CommitReport {

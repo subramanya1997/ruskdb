@@ -14,7 +14,7 @@
 //! All of it fans out across the split's segments on a shared thread pool.
 
 use std::cmp::{Ordering, Reverse};
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap};
 
 use rayon::prelude::*;
 use ruskdb_common::{Error, FieldType, Result};
@@ -23,10 +23,11 @@ use tantivy::aggregation::intermediate_agg_result::IntermediateAggregationResult
 use tantivy::aggregation::{AggContextParams, AggregationLimitsGuard, DistributedAggregationCollector};
 use tantivy::collector::{Count, TopDocs};
 use tantivy::columnar::Column;
-use tantivy::query::{EnableScoring, Query, Weight};
+use tantivy::query::{Bm25StatisticsProvider, EnableScoring, Query, Weight};
+use tantivy::schema::Field;
 use tantivy::schema::IndexRecordOption;
 use tantivy::tokenizer::TokenizerManager;
-use tantivy::{DateTime, DocAddress, DocId, Order, Searcher, SegmentReader, Term};
+use tantivy::{DateTime, DocAddress, DocId, DocSet, Order, Searcher, SegmentReader, TERMINATED, Term};
 
 /// A hit's rank key. All keys in one search are the same variant.
 #[derive(Debug, Clone, PartialEq)]
@@ -110,21 +111,94 @@ impl Ranking {
     }
 }
 
+/// Term statistics remembered per term.
+const MAX_CACHED_TERMS: usize = 100_000;
+
+/// A split's reader together with the scoring statistics read from it so
+/// far.
+///
+/// Scoring a term needs its document frequency, which tantivy looks up in
+/// every segment's term dictionary on every query; counting a term's
+/// matches is the same lookup again. A split never changes, so each answer
+/// is kept: a repeated term costs one dictionary lookup per segment (to
+/// find its postings) where it used to cost three.
+pub(crate) struct SplitStats {
+    searcher: Searcher,
+    doc_freqs: parking_lot::RwLock<HashMap<Term, u64>>,
+    tokens: parking_lot::RwLock<HashMap<Field, u64>>,
+    has_deletes: bool,
+}
+
+impl SplitStats {
+    pub(crate) fn new(searcher: Searcher) -> Self {
+        let has_deletes = searcher.segment_readers().iter().any(SegmentReader::has_deletes);
+        Self { searcher, doc_freqs: Default::default(), tokens: Default::default(), has_deletes }
+    }
+
+    pub(crate) fn searcher(&self) -> &Searcher {
+        &self.searcher
+    }
+
+    fn run<C: tantivy::collector::Collector>(&self, query: &dyn Query, collector: &C) -> Result<C::Fruit> {
+        self.searcher.search_with_statistics_provider(query, collector, self).map_err(err)
+    }
+}
+
+impl Bm25StatisticsProvider for SplitStats {
+    fn total_num_tokens(&self, field: Field) -> tantivy::Result<u64> {
+        if let Some(tokens) = self.tokens.read().get(&field) {
+            return Ok(*tokens);
+        }
+        let tokens = Bm25StatisticsProvider::total_num_tokens(&self.searcher, field)?;
+        self.tokens.write().insert(field, tokens);
+        Ok(tokens)
+    }
+
+    fn total_num_docs(&self) -> tantivy::Result<u64> {
+        Bm25StatisticsProvider::total_num_docs(&self.searcher)
+    }
+
+    fn doc_freq(&self, term: &Term) -> tantivy::Result<u64> {
+        if let Some(doc_freq) = self.doc_freqs.read().get(term) {
+            return Ok(*doc_freq);
+        }
+        let doc_freq = Bm25StatisticsProvider::doc_freq(&self.searcher, term)?;
+        let mut doc_freqs = self.doc_freqs.write();
+        if doc_freqs.len() < MAX_CACHED_TERMS {
+            doc_freqs.insert(term.clone(), doc_freq);
+        }
+        Ok(doc_freq)
+    }
+}
+
 /// How the number of matching documents can be obtained.
 #[derive(Debug, Clone)]
 pub(crate) enum CountPlan {
     /// The caller already knows the total; do not compute it.
     Skip,
+    /// One term: its document frequency is the count.
+    Term(Term),
     /// Distinct terms of one field, any of which matches. On a segment where
     /// the field holds at most one value per document, no document can match
     /// two of them, so the count is the sum of their document frequencies.
     TermSum { field: String, terms: Vec<Term> },
-    /// Ask the query. `separate` says whether counting apart from collecting
-    /// the top hits pays off: it does when the count is free (one term, read
-    /// from the dictionary) or when the top hits can skip most postings (a
-    /// union of terms). Otherwise both come from a single pass, because
-    /// visiting every match twice costs more than it saves.
-    Query { separate: bool },
+    /// Ask the query, in the same pass as the top hits or in one of its own.
+    Query { separate: Separate },
+}
+
+/// Whether counting apart from collecting the top hits pays off. Collected
+/// alone, the top hits of some queries can skip most matches; collected
+/// with a count, every match is visited once. Two full passes are the worst
+/// of both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Separate {
+    /// The top hits visit every match anyway (an intersection of terms).
+    Never,
+    /// The top hits skip most postings (a union of terms).
+    Always,
+    /// The top hits skip most of the work, but an exact count redoes all of
+    /// it (a phrase). Worth it only when the count may stop early.
+    WhenCapped,
 }
 
 pub(crate) struct LeafRequest {
@@ -135,6 +209,13 @@ pub(crate) struct LeafRequest {
     pub aggs: Option<Aggregations>,
     pub tokenizers: TokenizerManager,
     pub count: CountPlan,
+    /// Stop counting once this many matches are known, where counting is
+    /// work of its own. `None` counts everything.
+    pub count_limit: Option<u64>,
+    /// Matches counted so far towards the limit by every split of the
+    /// request, so together they count about `count_limit`, not that many
+    /// each.
+    pub counted: std::sync::atomic::AtomicU64,
 }
 
 /// Ranked hits of one split.
@@ -142,6 +223,8 @@ pub(crate) type Hits = Vec<(SortValue, DocAddress)>;
 
 pub(crate) struct LeafResponse {
     pub total: u64,
+    /// Counting stopped at the limit: there are at least `total` matches.
+    pub total_capped: bool,
     pub hits: Vec<(SortValue, DocAddress)>,
     pub aggs: Option<IntermediateAggregationResults>,
 }
@@ -221,12 +304,16 @@ pub(crate) fn warm_up(
 /// `single_valued` says the split is known to hold at most one value per
 /// document in the field of a [`CountPlan::TermSum`].
 pub(crate) fn search(
-    searcher: &Searcher,
+    split: &SplitStats,
     request: &LeafRequest,
     pool: &rayon::ThreadPool,
     single_valued: bool,
 ) -> Result<LeafResponse> {
-    let single_pass = matches!(request.count, CountPlan::Query { separate: false });
+    let single_pass = match request.count {
+        CountPlan::Query { separate: Separate::Never } => true,
+        CountPlan::Query { separate: Separate::WhenCapped } => request.count_limit.is_none(),
+        _ => false,
+    };
     let top = TopDocs::with_limit(request.top_k.max(1));
 
     // Aggregations visit every matching document anyway, so the count rides
@@ -234,50 +321,45 @@ pub(crate) fn search(
     if let Some(aggs) = &request.aggs {
         let context = AggContextParams::new(agg_limits(), request.tokenizers.clone());
         let collector = (Count, DistributedAggregationCollector::from_aggs(aggs.clone(), context));
-        let (count, aggs) = searcher.search(&*request.query, &collector).map_err(err)?;
+        let (count, aggs) = split.run(&*request.query, &collector)?;
         let hits = match request.top_k {
             0 => Vec::new(),
-            _ => top_hits(searcher, request, top, pool, false)?.0,
+            _ => top_hits(split, request, top, pool, false)?.0,
         };
-        return Ok(LeafResponse { total: count as u64, hits, aggs: Some(aggs) });
+        return Ok(LeafResponse { total: count as u64, total_capped: false, hits, aggs: Some(aggs) });
     }
     if request.top_k == 0 {
-        return Ok(LeafResponse {
-            total: count(searcher, request, pool, single_valued)?,
-            hits: Vec::new(),
-            aggs: None,
-        });
+        let (total, total_capped) = count(split, request, pool, single_valued)?;
+        return Ok(LeafResponse { total, total_capped, hits: Vec::new(), aggs: None });
     }
-    let (hits, counted) = top_hits(searcher, request, top, pool, single_pass)?;
-    let total = match counted {
-        Some(total) => total,
-        None => count(searcher, request, pool, single_valued)?,
+    let (hits, counted) = top_hits(split, request, top, pool, single_pass)?;
+    let (total, total_capped) = match counted {
+        Some(total) => (total, false),
+        None => count(split, request, pool, single_valued)?,
     };
-    Ok(LeafResponse { total, hits, aggs: None })
+    Ok(LeafResponse { total, total_capped, hits, aggs: None })
 }
 
 /// The top hits, plus the total match count when `also_count` is set and
 /// the ranking can produce it in the same pass.
 fn top_hits(
-    searcher: &Searcher,
+    split: &SplitStats,
     request: &LeafRequest,
     top: TopDocs,
     pool: &rayon::ThreadPool,
     also_count: bool,
 ) -> Result<(Hits, Option<u64>)> {
+    let searcher = split.searcher();
     let scored = |hits: Vec<(f32, DocAddress)>| {
         hits.into_iter().map(|(score, doc)| (SortValue::Score(score), doc)).collect()
     };
     match &request.ranking {
         Ranking::Score if also_count => {
-            let (hits, count) =
-                searcher.search(&*request.query, &(top.order_by_score(), Count)).map_err(err)?;
+            let (hits, count) = split.run(&*request.query, &(top.order_by_score(), Count))?;
             Ok((scored(hits), Some(count as u64)))
         }
         // Collected alone, so tantivy can prune with block-max scores.
-        Ranking::Score => {
-            Ok((scored(searcher.search(&*request.query, &top.order_by_score()).map_err(err)?), None))
-        }
+        Ranking::Score => Ok((scored(split.run(&*request.query, &top.order_by_score())?), None)),
         Ranking::Field { name, field_type, descending } => {
             let kind = match field_type {
                 FieldType::Long => KeyKind::Long,
@@ -285,9 +367,8 @@ fn top_hits(
                 FieldType::Double => KeyKind::Double,
                 FieldType::Keyword => {
                     let order = if *descending { Order::Desc } else { Order::Asc };
-                    let hits = searcher
-                        .search(&*request.query, &top.order_by_string_fast_field(name, order))
-                        .map_err(err)?
+                    let hits = split
+                        .run(&*request.query, &top.order_by_string_fast_field(name, order))?
                         .into_iter()
                         .map(|(value, doc)| (SortValue::Keyword(value), doc))
                         .collect();
@@ -322,16 +403,28 @@ fn weight(searcher: &Searcher, query: &dyn Query) -> Result<Box<dyn Weight>> {
     query.weight(EnableScoring::disabled_from_searcher(searcher)).map_err(err)
 }
 
+/// The number of matches, and whether counting stopped at the limit.
 fn count(
-    searcher: &Searcher,
+    split: &SplitStats,
     request: &LeafRequest,
     pool: &rayon::ThreadPool,
     single_valued: bool,
-) -> Result<u64> {
-    if matches!(request.count, CountPlan::Skip) {
-        return Ok(0);
+) -> Result<(u64, bool)> {
+    let searcher = split.searcher();
+    match &request.count {
+        CountPlan::Skip => return Ok((0, false)),
+        CountPlan::Term(term) if !split.has_deletes => {
+            return Ok((split.doc_freq(term).map_err(err)?, false));
+        }
+        _ => {}
     }
     let weight = weight(searcher, &*request.query)?;
+    // Only a count that is work of its own is worth cutting short.
+    if let (Some(limit), CountPlan::Query { .. }) = (request.count_limit, &request.count)
+        && !split.has_deletes
+    {
+        return count_up_to(&*weight, searcher.segment_readers(), limit, &request.counted);
+    }
     let per_segment = |segment: &SegmentReader| -> Result<u64> {
         if let CountPlan::TermSum { terms, .. } = &request.count
             && single_valued
@@ -341,7 +434,44 @@ fn count(
         }
         Ok(u64::from(weight.count(segment).map_err(err)?))
     };
-    Ok(for_all(pool, searcher.segment_readers(), per_segment)?.into_iter().sum())
+    Ok((for_all(pool, searcher.segment_readers(), per_segment)?.into_iter().sum(), false))
+}
+
+/// Counts matches segment by segment, stopping once the request as a whole
+/// (`shared`, fed by every split being searched) has counted `limit`.
+/// Returns this split's count and whether it stopped early.
+fn count_up_to(
+    weight: &dyn Weight,
+    segments: &[SegmentReader],
+    limit: u64,
+    shared: &std::sync::atomic::AtomicU64,
+) -> Result<(u64, bool)> {
+    use std::sync::atomic::Ordering::Relaxed;
+    /// Matches counted between looks at the shared total.
+    const STEP: u64 = 64;
+    let mut total = 0u64;
+    let mut unreported = 0u64;
+    for segment in segments {
+        if shared.load(Relaxed) >= limit {
+            return Ok((total, true));
+        }
+        let mut scorer = weight.scorer(segment, 1.0).map_err(err)?;
+        let mut doc = scorer.doc();
+        while doc != TERMINATED {
+            total += 1;
+            unreported += 1;
+            if unreported == STEP {
+                unreported = 0;
+                if shared.fetch_add(STEP, Relaxed) + STEP >= limit {
+                    return Ok((total, true));
+                }
+            }
+            doc = scorer.advance();
+        }
+    }
+    // Every match of this split was counted, so its count is exact.
+    shared.fetch_add(unreported, Relaxed);
+    Ok((total, false))
 }
 
 /// The summed document frequency of `terms`, if that equals the number of

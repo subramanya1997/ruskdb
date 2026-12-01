@@ -19,6 +19,79 @@ Measurements of the single-node engine, taken 2026-11-30. Full reports
 - **Single runs.** Each configuration ran once. Differences of 10-20% are
   within what a rerun can change, especially where compaction timing differs.
 
+## Second round: local split copies, cached statistics, capped counts
+
+Measured 2026-11-30 on the same laptop, natively, before and after this
+round of engine work. 20M documents, warm, p50 in milliseconds.
+
+| Query | Before | After, exact counts | After, default counts |
+|---|---:|---:|---:|
+| One rare word, top 10 | 0.76 | 0.33 | 0.35 |
+| One mid-frequency word, top 10 | 0.72 | 0.34 | 0.35 |
+| One very common word, top 10 | 0.88 | 0.42 | 0.41 |
+| Two words, both required | 1.40 | 0.84 | 0.80 |
+| Three words, any | 1.98 | 1.13 | 0.65 |
+| Phrase of the two commonest words | 43.5 | 43.2 | 12.9 |
+| Errors in the newest 2% of time | 0.38 | 0.26 | 0.28 |
+| Word search in the newest 2% of time | 0.23 | 0.19 | 0.18 |
+| Ten newest documents | 1.00 | 0.59 | 0.58 |
+| Count where status is 500 or 503 | 0.34 | 0.29 | 0.28 |
+| Per-service counts, newest 2% of time | 0.26 | 0.20 | 0.28 |
+| Per-service counts over everything | 0.60 | 0.51 | 0.67 |
+| Latency stats for one service | 2.52 | 1.04 | 1.01 |
+| Mixed load, 12 clients, queries/s | 308 | 326 | 987 |
+
+"Default counts" means hit totals are exact up to 10,000 and "at least
+10,000" beyond, which is what Elasticsearch does unless asked otherwise and
+what RuskDB now does over HTTP. "Exact counts" sends
+`"track_total_hits": true`, as every earlier table in this document did.
+
+What changed:
+
+1. **Splits on local disk, memory-mapped.** A read is a memory access: no
+   cache lookup, no copy across block boundaries, no hop onto the async
+   runtime. The node keeps the file of every split it builds, so nothing
+   is downloaded after an upload, and compaction reads its inputs locally.
+2. **Term statistics remembered per split.** Scoring a term looked it up
+   in every segment's dictionary, finding its postings looked it up again,
+   and counting its matches a third time. A split never changes, so the
+   first and third answers are kept. One lookup per segment remains.
+3. **Counting stops at the limit**, shared across the splits of a request,
+   where counting is work of its own (unions of words, prefixes, phrases).
+   Counts that are free (everything, one term, a set of values) stay exact.
+4. **Phrase top hits skip position checks.** A document's phrase score is
+   bounded by the frequency of its rarest word, known before any position
+   is decoded. Documents that cannot reach the top k are passed over. With
+   an exact count every candidate is still checked, which is why that
+   column did not move.
+5. **Hits are loaded in one step** when their splits are local, instead of
+   one task per document.
+
+Read with care:
+
+- **Single runs, and the splits differ.** Background compaction finished
+  at different points, so "before" searched 13 splits and the "after" runs
+  6 and 4. Fewer splits means fewer task hand-offs, which favours "after".
+  At 5M documents both had 8 splits, and the same queries improved by 1.2
+  to 2.4 times (single words 0.27-0.31 to 0.18-0.22 ms; latency stats 0.61
+  to 0.25 ms); the phrase and "ten newest" did not move there.
+- **Not re-measured against Elasticsearch.** The side-by-side section below
+  predates this round and used exact counts in a Docker VM. Elasticsearch
+  with its default counts would also be faster than the figures there.
+- **Ingest varied more between runs than any change could explain**:
+  160,000 to 255,000 documents per second at the 20M step across six runs
+  made during this work, against 145,000 in the one baseline run. Compaction now
+  takes one core while documents arrive, but these numbers do not prove a
+  gain.
+- **Cold queries are unchanged**: 250 to 600 ms with simulated S3 latency
+  at 20M documents, as before. Requests for the same block are now shared,
+  which did not visibly lower the number of GETs in this workload.
+- **Queries that are still slow**, timed by hand on the 20M index: a phrase
+  of the two commonest words takes 13 ms even without counting, all of it
+  intersecting two posting lists of 7.6M documents each; any of the three
+  commonest words takes 26 ms; a prefix search (`match_bool_prefix`) on a
+  common word and a short prefix takes 16 ms.
+
 ## RuskDB and Elasticsearch side by side
 
 **Summary: on warm queries the two are now close. At 20M documents RuskDB is
@@ -104,6 +177,9 @@ within about a second.
    ranges, so range filters skip most of them.
 
 ### Where Elasticsearch is still ahead, and why
+
+As measured in that run. The second round above halved single-term latency
+natively and added capped counts; the comparison has not been repeated.
 
 - **Single-term searches at 20M (about 2x).** The likely cause, not yet
   profiled: RuskDB's term dictionary is a block-compressed table chosen for
@@ -309,6 +385,10 @@ Native run, warm, 32 ingest clients.
 
 ## What has not been measured
 
+- Elasticsearch against the current build, with exact and with default
+  hit counts.
+- An index larger than the disk tier, where older splits are read through
+  the block cache.
 - A node running near the bucket (the R2 test ran from a laptop), and S3.
 - Quickwit on the same machine and data, and Elasticsearch searchable
   snapshots (its object-storage mode).
@@ -331,6 +411,13 @@ cargo run --release -p ruskdb-bench -- --steps 1000000,5000000,20000000 --client
 ```bash
 cargo run --release -p ruskdb-bench -- --url http://localhost:9200 --steps 1000000,5000000,20000000 --clients 32 --label elasticsearch
 ```
+
+```bash
+cargo run --release -p ruskdb-bench -- --steps 20000000 --clients 32 --default-totals --cold-iters 0 --label default-totals
+```
+
+Reports for the second round: `base-before` (before), `v3-local-exact`,
+`v3-local-default-totals` and `v3-s3like-60ms` (cold queries).
 
 Reports in `bench/reports/`: `docker-ruskdb-v2` and `docker-elasticsearch`
 are the side-by-side runs; `docker-ruskdb` is RuskDB before the engine work;

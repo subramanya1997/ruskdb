@@ -28,6 +28,10 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test
         run: cargo test --workspace
+      - name: Test with local split copies
+        run: cargo test --workspace
+        env:
+          RUSKDB_TEST_SPLIT_CACHE: "1"
 
   console:
     runs-on: ubuntu-latest
@@ -48,3 +52,21 @@ jobs:
         run: npm run typecheck
       - name: Build
         run: npm run build
+
+  # Runs the object-store conformance test (put-if-absent race, multipart,
+  # ranged GET, ordered LIST) against a real S3-compatible server (RustFS).
+  s3-conformance:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Start S3 server
+        run: scripts/s3-test-server.sh start
+      - name: Conformance test
+        run: |
+          eval "$(scripts/s3-test-server.sh env)"
+          cargo test -p ruskdb-storage --test remote -- --nocapture
+      - name: Server logs
+        if: failure()
+        run: docker logs ruskdb-s3-test

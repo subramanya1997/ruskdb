@@ -74,6 +74,21 @@ pub struct ObjectInfo {
 }
 
 type BlockKey = (Arc<str>, u64);
+/// A range GET in progress, shared by everyone waiting on its blocks.
+type Fetch = futures::future::Shared<futures::future::BoxFuture<'static, std::result::Result<Bytes, String>>>;
+type Inflight = std::sync::Mutex<std::collections::HashMap<BlockKey, (Fetch, usize)>>;
+
+/// Joins consecutive blocks and cuts `len` bytes starting `offset` into the
+/// first.
+fn assemble(blocks: Vec<Bytes>, offset: usize, len: usize) -> Bytes {
+    let mut out = BytesMut::with_capacity(len);
+    for (i, block) in blocks.into_iter().enumerate() {
+        let lo = if i == 0 { offset } else { 0 };
+        let hi = block.len().min(lo + (len - out.len()));
+        out.extend_from_slice(&block[lo..hi]);
+    }
+    out.freeze()
+}
 
 #[derive(Clone)]
 pub struct Storage {
@@ -83,6 +98,7 @@ pub struct Storage {
     options: StorageOptions,
     counters: Arc<Counters>,
     blocks: moka::sync::Cache<BlockKey, Bytes>,
+    inflight: Arc<Inflight>,
     rng: Arc<AtomicU64>,
 }
 
@@ -138,6 +154,7 @@ impl Storage {
             options,
             counters: Arc::default(),
             blocks,
+            inflight: Arc::default(),
             rng: Arc::new(AtomicU64::new(0x9E37_79B9_7F4A_7C15)),
         }
     }
@@ -314,10 +331,34 @@ impl Storage {
         Ok(bytes)
     }
 
+    /// Reads `range` from the block cache alone. `None` unless every block
+    /// it touches is cached. Synchronous, for callers that cannot await.
+    pub fn cached(&self, key: &Arc<str>, file_len: u64, range: Range<u64>) -> Option<Bytes> {
+        if range.start >= range.end || range.end > file_len {
+            return None;
+        }
+        let bs = self.options.block_size;
+        let first = range.start / bs;
+        let last = (range.end - 1) / bs;
+        let offset = (range.start - first * bs) as usize;
+        let len = (range.end - range.start) as usize;
+        if first == last {
+            let block = self.blocks.get(&(key.clone(), first))?;
+            self.counters.cache_hit_blocks.fetch_add(1, Relaxed);
+            return Some(block.slice(offset..offset + len));
+        }
+        let blocks: Vec<Bytes> =
+            (first..=last).map(|i| self.blocks.get(&(key.clone(), i))).collect::<Option<_>>()?;
+        self.counters.cache_hit_blocks.fetch_add(blocks.len() as u64, Relaxed);
+        Some(assemble(blocks, offset, len))
+    }
+
     /// Reads `range` of an immutable object through the block cache.
     ///
-    /// Missing blocks are fetched with one GET per contiguous run. `file_len`
-    /// must be the object's true length so the last block is sized correctly.
+    /// Missing blocks are fetched with one GET per contiguous run, and a
+    /// block another reader is already fetching is waited for, not fetched
+    /// again. `file_len` must be the object's true length so the last block
+    /// is sized correctly.
     pub async fn read_cached(&self, key: &Arc<str>, file_len: u64, range: Range<u64>) -> Result<Bytes> {
         if range.start >= range.end {
             return Ok(Bytes::new());
@@ -336,48 +377,88 @@ impl Storage {
         self.counters.cache_hit_blocks.fetch_add(blocks.len() as u64 - missing, Relaxed);
 
         if missing > 0 {
-            // Contiguous runs of missing blocks, as (first index, count).
-            let mut runs: Vec<(usize, usize)> = Vec::new();
-            for (i, block) in blocks.iter().enumerate() {
-                if block.is_some() {
-                    continue;
-                }
-                match runs.last_mut() {
-                    Some((start, len)) if *start + *len == i => *len += 1,
-                    _ => runs.push((i, 1)),
+            // For each missing block: the fetch that will deliver it, and
+            // the block's position within that fetch.
+            let mut waits: Vec<(usize, Fetch, usize)> = Vec::new();
+            {
+                let mut inflight = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+                let mut i = 0;
+                while i < blocks.len() {
+                    if blocks[i].is_some() {
+                        i += 1;
+                        continue;
+                    }
+                    let block = first + i as u64;
+                    if let Some((fetch, at)) = inflight.get(&(key.clone(), block)) {
+                        waits.push((i, fetch.clone(), *at));
+                        i += 1;
+                        continue;
+                    }
+                    // A run of neighbours nobody has or is fetching: one GET.
+                    let mut len = 1;
+                    while i + len < blocks.len()
+                        && blocks[i + len].is_none()
+                        && !inflight.contains_key(&(key.clone(), block + len as u64))
+                    {
+                        len += 1;
+                    }
+                    let fetch = self.fetch_run(key.clone(), file_len, block, len);
+                    for j in 0..len {
+                        inflight.insert((key.clone(), block + j as u64), (fetch.clone(), j));
+                        waits.push((i + j, fetch.clone(), j));
+                    }
+                    i += len;
                 }
             }
-            let fetches = runs.iter().map(|&(start, len)| {
-                let from = (first + start as u64) * bs;
-                let to = ((first + (start + len) as u64) * bs).min(file_len);
-                self.get_range(key, from..to)
-            });
-            let fetched = futures::future::try_join_all(fetches).await?;
-            for (&(start, len), data) in runs.iter().zip(fetched) {
-                for j in 0..len {
-                    let lo = j * bs as usize;
-                    let hi = (lo + bs as usize).min(data.len());
-                    let block = data.slice(lo..hi);
-                    self.blocks.insert((key.clone(), first + (start + j) as u64), block.clone());
-                    blocks[start + j] = Some(block);
+            let fetched = futures::future::join_all(waits.iter().map(|(_, fetch, _)| fetch.clone())).await;
+            for ((i, _, at), data) in waits.into_iter().zip(fetched) {
+                let data = data.map_err(Error::Storage)?;
+                let lo = at * bs as usize;
+                let hi = (lo + bs as usize).min(data.len());
+                if lo >= hi {
+                    return Err(Error::Storage(format!("short read of {key}")));
                 }
+                blocks[i] = Some(data.slice(lo..hi));
             }
         }
 
         let offset = (range.start - first * bs) as usize;
         let len = (range.end - range.start) as usize;
+        let mut blocks: Vec<Bytes> = blocks.into_iter().map(|b| b.expect("block fetched above")).collect();
         if blocks.len() == 1 {
-            let block = blocks.pop().flatten().expect("block fetched above");
-            return Ok(block.slice(offset..offset + len));
+            return Ok(blocks.pop().expect("length checked").slice(offset..offset + len));
         }
-        let mut out = BytesMut::with_capacity(len);
-        for (i, block) in blocks.into_iter().enumerate() {
-            let block = block.expect("block fetched above");
-            let lo = if i == 0 { offset } else { 0 };
-            let hi = block.len().min(lo + (len - out.len()));
-            out.extend_from_slice(&block[lo..hi]);
+        Ok(assemble(blocks, offset, len))
+    }
+
+    /// One GET for `len` blocks starting at `block`, shared by every reader
+    /// that needs any of them. On completion it caches the blocks and
+    /// withdraws itself from the in-flight table.
+    fn fetch_run(&self, key: Arc<str>, file_len: u64, block: u64, len: usize) -> Fetch {
+        use futures::FutureExt;
+        let this = self.clone();
+        async move {
+            let bs = this.options.block_size;
+            let from = block * bs;
+            let to = ((block + len as u64) * bs).min(file_len);
+            let result = this.get_range(&key, from..to).await.map_err(|e| e.to_string());
+            if let Ok(data) = &result {
+                for j in 0..len {
+                    let lo = j * bs as usize;
+                    let hi = (lo + bs as usize).min(data.len());
+                    if lo < hi {
+                        this.blocks.insert((key.clone(), block + j as u64), data.slice(lo..hi));
+                    }
+                }
+            }
+            let mut inflight = this.inflight.lock().unwrap_or_else(|e| e.into_inner());
+            for j in 0..len {
+                inflight.remove(&(key.clone(), block + j as u64));
+            }
+            result
         }
-        Ok(out.freeze())
+        .boxed()
+        .shared()
     }
 
     /// Objects under `prefix`, in key order. With `after`, only keys greater
@@ -457,6 +538,50 @@ mod tests {
         // Blocks 0..=4: two cached, so runs are [0], [2], [4].
         s.read_cached(&key, 100, 0..40).await.unwrap();
         assert_eq!(s.stats().gets - before, 3);
+    }
+
+    #[tokio::test]
+    async fn concurrent_readers_share_one_fetch_per_block() {
+        let options = StorageOptions {
+            block_size: 8,
+            simulated_latency: Duration::from_millis(20),
+            ..Default::default()
+        };
+        let s = Storage::from_uri("memory://", options).unwrap();
+        let data: Vec<u8> = (0..100u8).collect();
+        s.put("f", Bytes::from(data.clone())).await.unwrap();
+        let key: Arc<str> = "f".into();
+        assert!(s.cached(&key, 100, 0..40).is_none());
+
+        // Two readers of the same range: one GET.
+        let (a, b) = tokio::join!(s.read_cached(&key, 100, 0..40), s.read_cached(&key, 100, 0..40));
+        assert_eq!((&a.unwrap()[..], &b.unwrap()[..]), (&data[0..40], &data[0..40]));
+        assert_eq!(s.stats().gets, 1);
+
+        // Overlapping ranges: the second waits for the shared block and
+        // fetches only what nobody is fetching.
+        s.clear_cache();
+        let (a, b) = tokio::join!(s.read_cached(&key, 100, 40..56), s.read_cached(&key, 100, 50..75));
+        assert_eq!((&a.unwrap()[..], &b.unwrap()[..]), (&data[40..56], &data[50..75]));
+        assert_eq!(s.stats().gets, 3);
+
+        // Once cached, reads need neither a request nor the runtime.
+        assert_eq!(&s.cached(&key, 100, 41..70).unwrap()[..], &data[41..70]);
+        assert_eq!(&s.cached(&key, 100, 49..50).unwrap()[..], &data[49..50]);
+        assert!(s.cached(&key, 100, 70..90).is_none());
+        assert!(s.cached(&key, 100, 90..101).is_none());
+        assert_eq!(s.stats().gets, 3);
+    }
+
+    #[tokio::test]
+    async fn a_failed_fetch_fails_every_waiter_and_can_be_retried() {
+        let s = mem(8);
+        let key: Arc<str> = "late".into();
+        // The object does not exist yet: both readers see the error.
+        let (a, b) = tokio::join!(s.read_cached(&key, 16, 0..16), s.read_cached(&key, 16, 0..16));
+        assert!(a.is_err() && b.is_err());
+        s.put("late", Bytes::from(vec![7u8; 16])).await.unwrap();
+        assert_eq!(&s.read_cached(&key, 16, 0..16).await.unwrap()[..], &[7u8; 16][..]);
     }
 
     #[tokio::test]

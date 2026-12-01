@@ -148,12 +148,21 @@ impl QueryBuilder {
     /// How to count the matches of `dsl` most cheaply. Only shapes whose
     /// count is exactly derivable from index statistics get a special plan.
     pub(crate) fn count_plan(&self, dsl: &Value) -> crate::leaf::CountPlan {
-        use crate::leaf::CountPlan;
-        let single_pass = CountPlan::Query { separate: false };
+        use crate::leaf::{CountPlan, Separate};
+        let single_pass = CountPlan::Query { separate: Separate::Never };
         let Ok((kind, body)) = single_entry(dsl, "query") else { return single_pass };
         match kind {
-            // One dictionary lookup counts a term.
-            "term" => CountPlan::Query { separate: true },
+            // A term's document frequency is its count. (Dates are matched
+            // through the column, not a term.)
+            "term" => {
+                let Ok((name, value, _)) = field_and_body(body, "term", "value") else {
+                    return single_pass;
+                };
+                match (self.field(name), self.term(name, value)) {
+                    (Ok((_, FieldType::Date)), _) | (Err(_), _) | (_, Err(_)) => single_pass,
+                    (Ok(_), Ok(term)) => CountPlan::Term(term),
+                }
+            }
             "match" => {
                 let Ok((name, value, options)) = field_and_body(body, "match", "query") else {
                     return single_pass;
@@ -162,15 +171,36 @@ impl QueryBuilder {
                     .and_then(|o| o.get("operator"))
                     .and_then(Value::as_str)
                     .is_some_and(|op| op.eq_ignore_ascii_case("and"));
+                let plain = options.is_none_or(|o| o.get("fuzziness").is_none_or(Value::is_null));
                 let tokens = match self.field(name) {
-                    Ok((_, FieldType::Text)) => {
-                        scalar_text(value).map(|t| self.tokens(&t).len()).unwrap_or(0)
+                    Ok((field, FieldType::Text)) => {
+                        let tokens = scalar_text(value).map(|t| self.tokens(&t)).unwrap_or_default();
+                        if let ([(_, only)], true) = (&tokens[..], plain) {
+                            return CountPlan::Term(Term::from_field_text(field, only));
+                        }
+                        tokens.len()
                     }
-                    _ => 1,
+                    Ok((_, FieldType::Date)) | Err(_) => 1,
+                    Ok(_) => match self.term(name, value) {
+                        Ok(term) => return CountPlan::Term(term),
+                        Err(_) => 1,
+                    },
                 };
                 // One term is counted for free; a union of terms lets the
                 // top hits skip most postings. An intersection does neither.
-                CountPlan::Query { separate: tokens <= 1 || !conjunction }
+                let separate = if tokens <= 1 || !conjunction { Separate::Always } else { Separate::Never };
+                CountPlan::Query { separate }
+            }
+            // Unions of terms, like `match` with several words.
+            "match_bool_prefix" => CountPlan::Query { separate: Separate::Always },
+            "match_phrase" => {
+                let slop = field_and_body(body, "match_phrase", "query")
+                    .ok()
+                    .and_then(|(_, _, options)| options?.get("slop")?.as_u64());
+                match slop.unwrap_or(0) {
+                    0 => CountPlan::Query { separate: Separate::WhenCapped },
+                    _ => single_pass,
+                }
             }
             "terms" => {
                 let Ok((name, Value::Array(values))) = single_entry(body, "terms") else {
@@ -323,6 +353,7 @@ impl QueryBuilder {
             1 => {
                 Box::new(TermQuery::new(terms.pop().expect("length checked").1, IndexRecordOption::WithFreqs))
             }
+            _ if slop == 0 => Box::new(crate::phrase::PrunedPhraseQuery::new(terms)),
             _ => Box::new(PhraseQuery::new_with_offset_and_slop(terms, slop)),
         })
     }

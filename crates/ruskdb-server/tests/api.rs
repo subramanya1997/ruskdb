@@ -370,6 +370,52 @@ async fn force_merge_and_cache_controls() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn local_split_copies_and_cache_controls() {
+    let scratch = tempfile::tempdir().unwrap();
+    let mut config = NodeConfig::in_memory(scratch.path());
+    config.ingest.commit_interval = Duration::from_millis(20);
+    config.ingest.compaction = None;
+    config.search.manifest_staleness = Duration::ZERO;
+    config.split_cache_bytes = 1 << 30;
+    let node = Node::open(config).unwrap();
+    let api = Api { router: api::router(node.clone()), node, _scratch: scratch };
+    api.create_logs().await;
+    let mut generator = LogGenerator::with_vocabulary(7, 80);
+    for _ in 0..3 {
+        api.bulk("/logs/_bulk", &bulk_lines(&generator.docs(20))).await;
+    }
+    let held = |body: &Value| body["split_cache"]["splits"].as_u64();
+    assert_eq!(held(&api.get("/_ruskdb/stats").await.1), Some(3));
+
+    // Local copies answer without opening anything from the bucket.
+    let (_, local) = api.get("/logs/_search").await;
+    assert_eq!(local["_ruskdb"]["splits"]["splits_opened"], 0);
+    assert_eq!(local["_ruskdb"]["storage"]["get_bytes"], 0);
+    assert_eq!(local["hits"]["total"], json!({ "value": 60, "relation": "eq" }));
+
+    // Set aside, the same search is cold; warming brings them back.
+    api.post("/_ruskdb/cache/clear", json!({ "keep_local_files": true })).await;
+    let (_, cold) = api.get("/logs/_search").await;
+    assert_eq!(cold["_ruskdb"]["splits"]["splits_opened"], 3);
+    let (status, warmed) = api.post("/_ruskdb/cache/warm", json!({})).await;
+    assert_eq!((status, warmed["splits_loaded"].as_u64()), (StatusCode::OK, Some(0)));
+    let (_, again) = api.get("/logs/_search").await;
+    assert_eq!(again["_ruskdb"]["splits"]["splits_opened"], 0);
+    assert_eq!(again["hits"]["hits"], local["hits"]["hits"]);
+
+    // A full clear deletes the copies; warming downloads them again.
+    api.post("/_ruskdb/cache/clear", json!({})).await;
+    assert_eq!(held(&api.get("/_ruskdb/stats").await.1), Some(0));
+    let (_, warmed) = api.post("/_ruskdb/cache/warm", json!({})).await;
+    assert_eq!(warmed["splits_loaded"], 3);
+    assert_eq!(held(&api.get("/_ruskdb/stats").await.1), Some(3));
+
+    // Deleting the index deletes its copies.
+    api.call(Method::DELETE, "/logs", "").await;
+    assert_eq!(held(&api.get("/_ruskdb/stats").await.1), Some(0));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn force_merge_compacts_when_enabled() {
     let scratch = tempfile::tempdir().unwrap();
     let mut config = NodeConfig::in_memory(scratch.path());

@@ -16,6 +16,7 @@ stable_deref_trait.workspace = true
 tokio.workspace = true
 time.workspace = true
 parking_lot.workspace = true
+memmap2.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
