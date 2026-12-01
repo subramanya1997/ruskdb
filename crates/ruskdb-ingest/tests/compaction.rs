@@ -208,6 +208,50 @@ async fn compact_runs_the_policy_to_a_fixed_point() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_quiet_index_is_consolidated_and_a_forced_merge_leaves_one_split() {
+    // Tiers that never fire, so only the new paths can merge.
+    let patient = MergePolicy { merge_factor: 100, max_merge_factor: 100, ..small_policy() };
+    let cluster = TestCluster::with(Default::default(), |c| {
+        c.compaction = Some(MergePolicy { target_docs: 10_000, ..patient.clone() });
+        c.quiet_before_consolidating = Duration::from_millis(1500);
+    });
+    cluster.create_index(logs_config("logs")).await;
+    let mut generator = LogGenerator::with_vocabulary(11, 300);
+    for _ in 0..6 {
+        cluster.ingest_lines("logs", generator.docs(10)).await.unwrap();
+    }
+    // While documents are arriving it stays out of the way.
+    cluster.ingest.consolidate_if_quiet("logs").await.unwrap();
+    assert_eq!(cluster.num_splits("logs").await, 6);
+
+    // Left alone, the splits come together on their own.
+    let mut splits = 6;
+    for _ in 0..150 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        splits = cluster.num_splits("logs").await;
+        if splits == 1 {
+            break;
+        }
+    }
+    assert_eq!(splits, 1);
+    async fn total(cluster: &TestCluster) -> u64 {
+        let all = json!({ "size": 0, "query": { "range": { "status": { "gte": 0 } } } });
+        cluster.search("logs", all).await.unwrap().total
+    }
+    assert_eq!(total(&cluster).await, 60);
+
+    // New writes add splits; an explicit merge does not wait for quiet.
+    for _ in 0..3 {
+        cluster.ingest_lines("logs", generator.docs(10)).await.unwrap();
+    }
+    let merged = cluster.ingest.force_merge("logs").await.unwrap();
+    assert!(!merged.is_empty());
+    assert_eq!(cluster.num_splits("logs").await, 1);
+    assert_eq!(total(&cluster).await, 90);
+    assert!(cluster.ingest.force_merge("logs").await.unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn compaction_disabled_does_nothing() {
     let cluster = cluster_with_splits(12, 5).await;
     assert!(cluster.ingest.compact("logs").await.unwrap().is_empty());

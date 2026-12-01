@@ -78,9 +78,105 @@ impl MergePolicy {
     }
 }
 
+impl MergePolicy {
+    /// Merges for an index nothing is being written to. The tiers of
+    /// [`plan`](Self::plan) leave up to `merge_factor` splits in each, which
+    /// suits a stream of writes but makes every search of a small or
+    /// settled index pay for each of them. Here the smallest splits are
+    /// merged together, taking in the next one up while it is no more than
+    /// twice what is already in hand, so a large split is not rewritten to
+    /// absorb a few small ones and each document is still rewritten only
+    /// O(log n) times.
+    pub fn plan_quiet(&self, splits: &[SplitMeta]) -> Vec<Vec<SplitMeta>> {
+        let mut small: Vec<&SplitMeta> = splits.iter().filter(|s| s.num_docs < self.target_docs).collect();
+        small.sort_by(|a, b| a.num_docs.cmp(&b.num_docs).then(a.id.cmp(&b.id)));
+        let mut group: Vec<SplitMeta> = Vec::new();
+        let mut docs = 0u64;
+        for split in small {
+            let comparable = group.len() < 2 || split.num_docs <= docs.saturating_mul(2);
+            if !comparable || docs + split.num_docs > self.target_docs || group.len() == MAX_SPLITS_PER_MERGE
+            {
+                break;
+            }
+            docs += split.num_docs;
+            group.push(split.clone());
+        }
+        // Keep creation order inside the merged split.
+        group.sort_by(|a, b| a.id.cmp(&b.id));
+        if group.len() >= 2 { vec![group] } else { Vec::new() }
+    }
+
+    /// Merges for an explicit request to compact: every split that is not
+    /// mature, oldest first, into as few splits as `target_docs` allows.
+    pub fn plan_all(&self, splits: &[SplitMeta]) -> Vec<Vec<SplitMeta>> {
+        let mut open: Vec<&SplitMeta> = splits.iter().filter(|s| s.num_docs < self.target_docs).collect();
+        open.sort_by(|a, b| a.id.cmp(&b.id));
+        let mut plans = Vec::new();
+        let mut group: Vec<SplitMeta> = Vec::new();
+        let mut docs = 0u64;
+        for split in open {
+            if !group.is_empty()
+                && (docs + split.num_docs > self.target_docs || group.len() == MAX_SPLITS_PER_MERGE)
+            {
+                plans.push(std::mem::take(&mut group));
+                docs = 0;
+            }
+            docs += split.num_docs;
+            group.push(split.clone());
+        }
+        plans.push(group);
+        plans.retain(|group| group.len() >= 2);
+        plans
+    }
+}
+
+/// Splits read at once by one merge outside the tiers.
+const MAX_SPLITS_PER_MERGE: usize = 32;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quiet_merges_take_comparable_splits_and_leave_big_ones() {
+        let policy = MergePolicy::default();
+        let ids = |plans: Vec<Vec<SplitMeta>>| -> Vec<Vec<u64>> {
+            plans.iter().map(|g| g.iter().map(|s| s.num_docs).collect()).collect()
+        };
+        // Ten of a kind, which the tiers would leave alone until the tenth.
+        assert_eq!(ids(policy.plan_quiet(&splits(&[30_000; 6]))), [vec![30_000; 6]]);
+        // A big split is not rewritten for the sake of three small ones.
+        assert_eq!(
+            ids(policy.plan_quiet(&splits(&[300_000, 1_000, 2_000, 1_500]))),
+            [vec![1_000, 2_000, 1_500]]
+        );
+        // Once they are comparable, it is taken in.
+        assert_eq!(ids(policy.plan_quiet(&splits(&[300_000, 200_000, 150_000]))).len(), 1);
+        // One split, or only mature ones: nothing to do.
+        assert!(policy.plan_quiet(&splits(&[5_000])).is_empty());
+        assert!(policy.plan_quiet(&splits(&[policy.target_docs, policy.target_docs])).is_empty());
+        // Repeating it settles.
+        let mut sizes = vec![325_000, 40_000, 32_000, 32_000, 32_000, 7_000, 3_000];
+        for _ in 0..10 {
+            let Some(group) = policy.plan_quiet(&splits(&sizes)).pop() else { break };
+            let merged: u64 = group.iter().map(|s| s.num_docs).sum();
+            for split in &group {
+                let at = sizes.iter().position(|n| *n == split.num_docs).unwrap();
+                sizes.remove(at);
+            }
+            sizes.push(merged);
+        }
+        assert!(sizes.len() <= 2, "{sizes:?}");
+    }
+
+    #[test]
+    fn an_explicit_compaction_merges_everything_that_is_not_mature() {
+        let policy = MergePolicy { target_docs: 1_000, ..MergePolicy::default() };
+        let plans = policy.plan_all(&splits(&[1_000, 300, 10, 600, 5_000, 200, 400]));
+        let sizes: Vec<Vec<u64>> = plans.iter().map(|g| g.iter().map(|s| s.num_docs).collect()).collect();
+        assert_eq!(sizes, [vec![300, 10, 600], vec![200, 400]]);
+        assert!(policy.plan_all(&splits(&[10])).is_empty());
+    }
 
     fn split(id: usize, num_docs: u64) -> SplitMeta {
         SplitMeta {

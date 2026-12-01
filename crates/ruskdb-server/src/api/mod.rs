@@ -28,6 +28,10 @@ pub fn router(node: Node) -> Router {
         .route("/_cluster/health", get(health))
         .route("/_cat/indices", get(index::cat_indices))
         .route("/_bulk", post(bulk::bulk).put(bulk::bulk))
+        .route("/_search", get(search::search_all).post(search::search_all))
+        .route("/_count", get(search::count_all).post(search::count_all))
+        .route("/_msearch", get(search::msearch_all).post(search::msearch_all))
+        .route("/{index}/_msearch", get(search::msearch).post(search::msearch))
         .route("/_ruskdb/stats", get(storage_stats))
         .route("/_ruskdb/cache/clear", post(clear_caches))
         .route("/_ruskdb/cache/warm", post(warm_caches))
@@ -49,6 +53,12 @@ pub fn router(node: Node) -> Router {
         // about tenfold, which matters when the client's uplink is the
         // limit. The body limit above applies to the decompressed size.
         .layer(tower_http::decompression::RequestDecompressionLayer::new())
+        // Responses are compressed for clients that accept it. A page of
+        // hits with facets is around 100 KB of JSON and a tenth of that
+        // compressed, which is most of what crosses the network.
+        .layer(
+            tower_http::compression::CompressionLayer::new().quality(tower_http::CompressionLevel::Fastest),
+        )
         .layer(axum::middleware::from_fn_with_state(node.clone(), crate::auth::require_key))
         .layer(axum::middleware::from_fn(crate::logging::access_log))
         .with_state(node)

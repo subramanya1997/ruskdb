@@ -90,10 +90,12 @@ pub(super) async fn cat_indices(State(node): State<Node>) -> ApiResult {
     Ok(Json(Value::Array(rows)))
 }
 
-/// Runs compaction now instead of waiting for the next commit to trigger it.
+/// Merges the index's splits into as few as possible, now. Fewer splits
+/// means less work per search.
 pub(super) async fn force_merge(State(node): State<Node>, Path(index): Path<String>) -> ApiResult {
     node.manifest(&index).await?;
-    let merges = node.ingest.compact(&index).await?;
+    let mut merges = node.ingest.compact(&index).await?;
+    merges.extend(node.ingest.force_merge(&index).await?);
     let manifest = node.metastore.refresh(&index).await?;
     Ok(Json(json!({
         "acknowledged": true,

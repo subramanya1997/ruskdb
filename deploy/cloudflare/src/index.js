@@ -21,8 +21,20 @@ const INSTANCE = "standard-2";
 const CACHE_MB = "1024";
 const DISK_CACHE_MB = "8192";
 
+// Adds how long a hop took to the response's Server-Timing header, so a
+// slow round trip can be split into its parts: `node` is the wait for the
+// container to answer, `worker` the whole time inside the Worker. Clocks
+// here advance only on I/O, which is what is being measured.
+function timed(response, name, started) {
+  const out = new Response(response.body, response);
+  out.headers.append("Server-Timing", `${name};dur=${Date.now() - started}`);
+  return out;
+}
+
 export class RuskdbNode extends DurableObject {
   starting;
+  // True once the node has passed a readiness check in this object's life.
+  ready = false;
 
   constructor(ctx, env) {
     super(ctx, env);
@@ -39,21 +51,36 @@ export class RuskdbNode extends DurableObject {
       if (!key || request.headers.get("authorization") !== `Bearer ${key}`) {
         return Response.json({ error: { type: "security_exception", reason: "admin key required" }, status: 403 }, { status: 403 });
       }
+      this.ready = false;
       if (this.ctx.container.running) {
         await this.ctx.container.destroy();
       }
       return Response.json({ acknowledged: true });
+    }
+    const url = new URL(request.url);
+    url.protocol = "http:";
+    url.host = "container";
+    const forwarded = new Request(url, request);
+    forwarded.headers.delete("host");
+    // Once the node has answered, requests go straight to it: checking
+    // readiness first would double the trips to the container.
+    if (this.ready && this.ctx.container.running) {
+      try {
+        const started = Date.now();
+        return timed(await this.ctx.container.getTcpPort(PORT).fetch(forwarded), "node", started);
+      } catch (error) {
+        // The container went away. The request's body is spent, so this
+        // one fails; the next request starts the container again.
+        this.ready = false;
+        throw error;
+      }
     }
     // Concurrent requests share one startup and readiness check.
     this.starting ??= this.startAndWait().finally(() => {
       this.starting = undefined;
     });
     await this.starting;
-    const url = new URL(request.url);
-    url.protocol = "http:";
-    url.host = "container";
-    const forwarded = new Request(url, request);
-    forwarded.headers.delete("host");
+    this.ready = true;
     return this.ctx.container.getTcpPort(PORT).fetch(forwarded);
   }
 
@@ -123,7 +150,8 @@ export default {
       });
     }
     try {
-      return await env.NODE.getByName("primary").fetch(request);
+      const started = Date.now();
+      return timed(await env.NODE.getByName("primary").fetch(request), "worker", started);
     } catch (error) {
       return Response.json(
         { error: { type: "node_unavailable", reason: String(error?.message ?? error) }, status: 503 },

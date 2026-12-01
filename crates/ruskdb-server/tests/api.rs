@@ -197,6 +197,72 @@ async fn bulk_ingest_then_search() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn several_indexes_and_several_searches_in_one_request() {
+    let api = Api::new();
+    api.create_logs().await;
+    let (status, _) = api.put("/metrics", logs_mapping()).await;
+    assert_eq!(status, StatusCode::OK);
+    let docs = LogGenerator::with_vocabulary(5, 100).docs(60);
+    api.bulk("/logs/_bulk", &bulk_lines(&docs[..40])).await;
+    api.bulk("/metrics/_bulk", &bulk_lines(&docs[40..])).await;
+
+    // One search over both, by list, by pattern, and with no index at all.
+    for path in ["/logs,metrics/_search", "/*/_search", "/_search", "/_all/_search"] {
+        let (status, body) = api.post(path, json!({ "size": 60 })).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        assert_eq!(body["hits"]["total"]["value"], 60, "{path}");
+        let hits = body["hits"]["hits"].as_array().unwrap();
+        assert_eq!(hits.iter().filter(|h| h["_index"] == "logs").count(), 40, "{path}");
+        assert_eq!(hits.iter().filter(|h| h["_index"] == "metrics").count(), 20, "{path}");
+    }
+    let (_, body) = api.post("/_count", json!({})).await;
+    assert_eq!(body["count"], 60);
+    let (status, _) = api.post("/logs,nope/_search", json!({})).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Several searches at once. Each answers for itself: the header picks
+    // the index, and a failure is reported in its place.
+    let lines = [
+        json!({ "index": "logs" }),
+        json!({ "size": 1 }),
+        json!({}),
+        json!({ "size": 0, "query": { "term": { "level": "info" } } }),
+        json!({ "index": ["logs", "metrics"] }),
+        json!({ "size": 0 }),
+        json!({ "index": "nope" }),
+        json!({}),
+        json!({ "index": "logs" }),
+        json!({ "query": { "bogus": {} } }),
+    ];
+    let body: String = lines.iter().map(|line| format!("{line}\n")).collect();
+    let (status, body, _) = api.call(Method::POST, "/metrics/_msearch", body).await;
+    assert_eq!(status, StatusCode::OK);
+    let responses = body["responses"].as_array().unwrap();
+    assert_eq!(responses.len(), 5);
+    assert_eq!((&responses[0]["status"], &responses[0]["hits"]["total"]["value"]), (&json!(200), &json!(40)));
+    assert_eq!(responses[0]["hits"]["hits"][0]["_index"], "logs");
+    // No index in the header: the one in the path.
+    let infos = docs[40..].iter().filter(|d| d.contains(r#""level":"info""#)).count();
+    assert_eq!(responses[1]["hits"]["total"]["value"], infos);
+    assert_eq!(responses[2]["hits"]["total"]["value"], 60);
+    assert_eq!(
+        (&responses[3]["status"], error_type(&responses[3])),
+        (&json!(404), "index_not_found_exception")
+    );
+    assert_eq!(
+        (&responses[4]["status"], error_type(&responses[4])),
+        (&json!(400), "illegal_argument_exception")
+    );
+    assert!(body["took"].is_u64());
+
+    // Without an index in the path, headers must name one, or all are searched.
+    let (_, body, _) = api.call(Method::POST, "/_msearch", "{}\n{\"size\":0}\n").await;
+    assert_eq!(body["responses"][0]["hits"]["total"]["value"], 60);
+    let (status, body, _) = api.call(Method::POST, "/_msearch", "{}\n").await;
+    assert_eq!((status, error_type(&body)), (StatusCode::BAD_REQUEST, "illegal_argument_exception"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn gzip_request_bodies_are_accepted() {
     use std::io::Write;
     let api = Api::new();

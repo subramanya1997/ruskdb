@@ -143,6 +143,17 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
 
     let node = Node::open(config)?;
     node.search.spawn_maintenance(refresh);
+    // Indexes left in many small splits (by a load that ended just before a
+    // restart, or by another node) are tidied once the node has settled.
+    let tidy = node.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        for index in tidy.metastore.list_indexes().await.unwrap_or_default() {
+            if let Err(error) = tidy.ingest.consolidate_if_quiet(&index).await {
+                tracing::warn!(index, %error, "consolidation failed");
+            }
+        }
+    });
     if node.auth.is_none() {
         tracing::warn!("running without authentication; set RUSKDB_ADMIN_KEY before exposing this node");
     }

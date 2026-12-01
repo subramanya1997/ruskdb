@@ -157,6 +157,8 @@ fn parse_sort(value: &Value) -> Result<Option<SortSpec>> {
 
 #[derive(Debug)]
 pub struct Hit {
+    /// The index the document is in.
+    pub index: String,
     pub id: String,
     pub score: Option<f32>,
     /// The original document JSON, passed through without re-parsing.
@@ -195,6 +197,7 @@ impl SearchResponse {
             .hits
             .iter()
             .map(|hit| {
+                let index = if hit.index.is_empty() { index } else { &hit.index };
                 let mut out = json!({ "_index": index, "_id": hit.id, "_score": hit.score });
                 if let Some(source) = &hit.source {
                     out["_source"] = serde_json::to_value(source).unwrap_or(Value::Null);

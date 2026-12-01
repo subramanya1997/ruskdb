@@ -172,7 +172,7 @@ pub fn required_role(method: &Method, path: &str) -> Option<Role> {
         return Some(Role::Write);
     }
     // Searching is a read even though clients send it as POST.
-    if matches!(last, "_search" | "_count" | "_suggest") || method == Method::GET {
+    if matches!(last, "_search" | "_msearch" | "_count" | "_suggest") || method == Method::GET {
         return Some(Role::Read);
     }
     // What is left creates or deletes indexes.
@@ -225,6 +225,10 @@ mod tests {
             (Method::POST, "/logs/_search"),
             (Method::POST, "/logs/_count"),
             (Method::POST, "/logs/_suggest"),
+            (Method::POST, "/logs/_msearch"),
+            (Method::POST, "/_msearch"),
+            (Method::POST, "/_search"),
+            (Method::POST, "/a,b/_search"),
             (Method::GET, "/logs"),
             (Method::GET, "/logs/_stats"),
             (Method::GET, "/_cat/indices"),

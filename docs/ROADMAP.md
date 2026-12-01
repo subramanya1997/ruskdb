@@ -75,6 +75,7 @@ From the side-by-side benchmark. The first round took broad queries from 4-20x b
 - [ ] Retention policies
 - [ ] Manifest garbage collection, fenced against stalled writers
 - [ ] Manifest as checkpoint plus delta log; metastore behind a trait
+- [x] Quiet indexes consolidate beyond the tiers; `_forcemerge` merges everything that is not mature
 - [ ] Backpressure on merge backlog
 
 ## Done outside the original milestones
@@ -147,7 +148,9 @@ Goal: filtered approximate nearest-neighbour search with a cold query in single-
 - [ ] Multi-key `sort`, `search_after`, `_source` filtering
 - [x] `prefix`, `wildcard`, `regexp`
 - [x] Compressed request bodies (gzip, zstd)
-- [ ] `_msearch`, `_cat/indices`, index templates, dynamic mapping
+- [x] `_msearch`; search and count across several indexes (lists, `*` patterns, `_all`, exclusions)
+- [x] Compressed responses (gzip, zstd)
+- [ ] Index templates, dynamic mapping, aliases
 - [ ] Compatibility test suite driven by the official ES clients
 
 ## M8: Distribution

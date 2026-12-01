@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use parking_lot::Mutex;
 use ruskdb_common::{Error, Result};
-use ruskdb_metastore::Metastore;
+use ruskdb_metastore::{Metastore, SplitMeta};
 use ruskdb_split::{DocMapper, SplitCache};
 use ruskdb_storage::Storage;
 use tantivy::TantivyDocument;
@@ -44,6 +44,9 @@ pub struct IngestConfig {
     pub compaction: Option<MergePolicy>,
     /// How long a merged-away split object outlives its removal.
     pub retired_grace: Duration,
+    /// How long an index must go without a write before its small splits
+    /// are merged beyond what the tiers require.
+    pub quiet_before_consolidating: Duration,
     /// Local split copies shared with search. Splits built here are handed
     /// to it, so the node never downloads what it has just uploaded.
     pub split_cache: Option<Arc<SplitCache>>,
@@ -62,6 +65,7 @@ impl Default for IngestConfig {
             data_dir: std::env::temp_dir().join("ruskdb"),
             compaction: Some(MergePolicy::default()),
             retired_grace: Duration::from_secs(300),
+            quiet_before_consolidating: Duration::from_secs(30),
             split_cache: None,
         }
     }
@@ -165,6 +169,12 @@ impl IngestService {
                 tokio::spawn(async move {
                     if let Err(error) = service.compact_if_idle(&report.index).await {
                         tracing::warn!(index = %report.index, %error, "compaction failed");
+                    }
+                    // If nothing more arrives for a while, tidy up what
+                    // the tiers left behind.
+                    tokio::time::sleep(service.inner.config.quiet_before_consolidating).await;
+                    if let Err(error) = service.consolidate_if_quiet(&report.index).await {
+                        tracing::warn!(index = %report.index, %error, "consolidation failed");
                     }
                 });
             }
@@ -274,6 +284,33 @@ impl IngestService {
         self.compact_locked(index, &policy).await
     }
 
+    /// Merges every split of `index` that is not mature into as few as the
+    /// policy's target size allows, whatever the tiers say. For an explicit
+    /// request to compact.
+    pub async fn force_merge(&self, index: &str) -> Result<Vec<MergeReport>> {
+        let Some(policy) = self.inner.config.compaction.clone() else {
+            return Ok(Vec::new());
+        };
+        let slot = self.compaction_slot(index);
+        let _held = slot.lock().await;
+        self.compact_with(index, &policy, MergePolicy::plan_all).await
+    }
+
+    /// Merges the small splits of an index nothing is being written to, so
+    /// searches pay for fewer of them. Does nothing while documents are
+    /// arriving or a compaction is running.
+    pub async fn consolidate_if_quiet(&self, index: &str) -> Result<()> {
+        let Some(policy) = self.inner.config.compaction.clone() else {
+            return Ok(());
+        };
+        if self.inner.last_ingest.lock().elapsed() < self.inner.config.quiet_before_consolidating {
+            return Ok(());
+        }
+        let slot = self.compaction_slot(index);
+        let Ok(_held) = slot.try_lock() else { return Ok(()) };
+        self.compact_with(index, &policy, MergePolicy::plan_quiet).await.map(|_| ())
+    }
+
     /// Like [`compact`](Self::compact), but does nothing if a compaction is
     /// already running: that run will see the same manifest.
     async fn compact_if_idle(&self, index: &str) -> Result<()> {
@@ -302,11 +339,21 @@ impl IngestService {
     }
 
     async fn compact_locked(&self, index: &str, policy: &MergePolicy) -> Result<Vec<MergeReport>> {
+        self.compact_with(index, policy, MergePolicy::plan).await
+    }
+
+    /// Runs the merges `plan` asks for until it asks for none.
+    async fn compact_with(
+        &self,
+        index: &str,
+        policy: &MergePolicy,
+        plan: fn(&MergePolicy, &[SplitMeta]) -> Vec<Vec<SplitMeta>>,
+    ) -> Result<Vec<MergeReport>> {
         let inner = &self.inner;
         let mut reports = Vec::new();
         loop {
             let manifest = inner.metastore.manifest(index, Duration::ZERO).await?;
-            let plans = policy.plan(&manifest.splits);
+            let plans = plan(policy, &manifest.splits);
             if plans.is_empty() {
                 break;
             }

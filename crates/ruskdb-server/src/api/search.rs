@@ -3,8 +3,9 @@
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Path, State};
+use ruskdb_common::Error;
 use ruskdb_search::SearchRequest;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::{ApiResult, json_body};
 use crate::Node;
@@ -51,3 +52,79 @@ pub(super) async fn count(State(node): State<Node>, Path(index): Path<String>, b
     let count = node.search.count(&index, body.get("query").cloned()).await?;
     Ok(Json(json!({ "count": count })))
 }
+
+/// `POST /_search`: every index.
+pub(super) async fn search_all(state: State<Node>, body: Bytes) -> ApiResult {
+    search(state, Path("_all".to_string()), body).await
+}
+
+/// `POST /_count`: every index.
+pub(super) async fn count_all(state: State<Node>, body: Bytes) -> ApiResult {
+    count(state, Path("_all".to_string()), body).await
+}
+
+/// `POST /_msearch`: several searches in one request.
+pub(super) async fn msearch_all(state: State<Node>, body: Bytes) -> ApiResult {
+    msearch(state, Path("_all".to_string()), body).await
+}
+
+/// `POST /{index}/_msearch`. The body is pairs of lines: a header naming
+/// the index (`{"index": "a,b"}`, or `{}` for the one in the path) and a
+/// search body. The searches run at the same time; each gets its own
+/// response or error, in order, so one bad search does not fail the rest.
+pub(super) async fn msearch(State(node): State<Node>, Path(index): Path<String>, body: Bytes) -> ApiResult {
+    let started = std::time::Instant::now();
+    let text = std::str::from_utf8(&body).map_err(|_| Error::invalid("the body is not valid UTF-8"))?;
+    let lines: Vec<&str> = text.lines().filter(|line| !line.trim().is_empty()).collect();
+    if !lines.len().is_multiple_of(2) {
+        return Err(Error::invalid("[_msearch] needs a header line and a body line for each search").into());
+    }
+    if lines.len() / 2 > MAX_MSEARCH {
+        return Err(Error::invalid(format!("[_msearch] takes at most {MAX_MSEARCH} searches")).into());
+    }
+    let one = |header: &str, search: &str| {
+        let node = node.clone();
+        let default_index = index.clone();
+        let (header, search) = (header.to_string(), search.to_string());
+        async move {
+            let header = json_body(header.as_bytes())?;
+            let target = match header.get("index") {
+                None | Some(Value::Null) => default_index,
+                Some(Value::String(name)) => name.clone(),
+                Some(Value::Array(names)) => {
+                    let names: Option<Vec<&str>> = names.iter().map(Value::as_str).collect();
+                    names
+                        .ok_or_else(|| Error::invalid("[index] must be a name or a list of names"))?
+                        .join(",")
+                }
+                Some(other) => return Err(Error::invalid(format!("[index] must be a name, got {other}"))),
+            };
+            let request = SearchRequest::from_json(&json_body(search.as_bytes())?)?;
+            let response = node.search.search(&target, &request).await?;
+            Ok::<_, Error>(response.to_json(&target))
+        }
+    };
+    let searches = lines.chunks(2).map(|pair| one(pair[0], pair[1]));
+    let responses: Vec<Value> = futures::future::join_all(searches)
+        .await
+        .into_iter()
+        .map(|result| match result {
+            Ok(mut response) => {
+                response["status"] = json!(200);
+                response
+            }
+            Err(error) => {
+                let (status, kind) = super::error::classify(&error);
+                let reason = error.to_string();
+                json!({
+                    "error": { "type": kind, "reason": reason, "root_cause": [{ "type": kind, "reason": reason }] },
+                    "status": status.as_u16(),
+                })
+            }
+        })
+        .collect();
+    Ok(Json(json!({ "took": started.elapsed().as_millis() as u64, "responses": responses })))
+}
+
+/// Searches one `_msearch` request may carry.
+const MAX_MSEARCH: usize = 100;

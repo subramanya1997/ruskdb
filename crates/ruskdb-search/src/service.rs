@@ -88,6 +88,8 @@ struct Inner {
     /// close readers of splits that have been merged away.
     live: Mutex<HashMap<String, LiveSplits>>,
     contexts: Mutex<HashMap<String, Arc<QueryContext>>>,
+    /// When the index names were last listed, and what they were.
+    index_names: Mutex<Option<(Instant, Arc<Vec<String>>)>>,
     /// One pool for every split, so parallelism is bounded by cores and not
     /// by how many splits happen to be open.
     pool: Arc<rayon::ThreadPool>,
@@ -132,6 +134,7 @@ impl SearchService {
                 readers,
                 live: Mutex::default(),
                 contexts: Mutex::default(),
+                index_names: Mutex::new(None),
                 pool: Arc::new(pool),
                 io_pool: Arc::new(io_pool),
                 warmed: moka::sync::Cache::builder().max_capacity(200_000).build(),
@@ -182,6 +185,7 @@ impl SearchService {
 
     /// Forgets cached state for an index. Call when the index is deleted.
     pub fn forget_index(&self, index: &str) {
+        *self.inner.index_names.lock() = None;
         self.inner.contexts.lock().remove(index);
         self.inner.live.lock().remove(index);
         if let Some(cache) = &self.inner.config.split_cache {
@@ -277,8 +281,82 @@ impl SearchService {
         Ok(self.search(index, &request).await?.total)
     }
 
+    /// The indexes an expression names: `a`, `a,b`, `prod-*`, `_all`, with
+    /// `-name` or `-pattern` taking indexes back out. A plain name is
+    /// returned as it is, whether or not the index exists.
+    pub async fn resolve(&self, expression: &str) -> Result<Vec<String>> {
+        if !expression.contains([',', '*']) && expression != "_all" {
+            return Ok(vec![expression.to_string()]);
+        }
+        let all = self.index_names().await?;
+        let mut chosen: Vec<String> = Vec::new();
+        for part in expression.split(',').map(str::trim).filter(|part| !part.is_empty()) {
+            let (exclude, pattern) = match part.strip_prefix('-') {
+                Some(pattern) => (true, pattern),
+                None => (false, part),
+            };
+            let matching: Vec<&String> = match pattern {
+                "_all" | "*" => all.iter().collect(),
+                pattern if pattern.contains('*') => all.iter().filter(|name| glob(pattern, name)).collect(),
+                name => match all.iter().find(|known| *known == name) {
+                    Some(known) => vec![known],
+                    None => return Err(Error::NotFound(format!("index [{name}]"))),
+                },
+            };
+            if exclude {
+                chosen.retain(|name| !matching.contains(&name));
+            } else {
+                chosen.extend(
+                    matching.into_iter().filter(|name| !chosen.contains(name)).cloned().collect::<Vec<_>>(),
+                );
+            }
+        }
+        Ok(chosen)
+    }
+
+    /// Every index name, listed from the bucket at most every few seconds.
+    async fn index_names(&self) -> Result<Arc<Vec<String>>> {
+        if let Some((listed, names)) = &*self.inner.index_names.lock()
+            && listed.elapsed() < INDEX_NAMES_TTL
+        {
+            return Ok(names.clone());
+        }
+        let names = Arc::new(self.inner.metastore.list_indexes().await?);
+        *self.inner.index_names.lock() = Some((Instant::now(), names.clone()));
+        Ok(names)
+    }
+
+    /// Searches one index or several (see [`resolve`](Self::resolve)).
+    /// Across indexes the hits are ranked together, totals add up and
+    /// aggregations are merged, exactly as across the splits of one index.
     pub async fn search(&self, index: &str, request: &SearchRequest) -> Result<SearchResponse> {
         let started = Instant::now();
+        let names = self.resolve(index).await?;
+        let single = names.len() == 1;
+        let outcomes = futures::future::try_join_all(
+            names.iter().map(|name| self.gather(name, request, single, started)),
+        )
+        .await?;
+        let mut gathered = Vec::with_capacity(outcomes.len());
+        for outcome in outcomes {
+            match outcome {
+                Outcome::Done(response) => return Ok(response),
+                Outcome::Gathered(found) => gathered.push(*found),
+            }
+        }
+        self.finish(gathered, request, started).await
+    }
+
+    /// Searches the splits of one index and returns its candidates for the
+    /// page, unfetched. With `shortcuts`, answers that need no merging with
+    /// other indexes are returned finished.
+    async fn gather(
+        &self,
+        index: &str,
+        request: &SearchRequest,
+        shortcuts: bool,
+        started: Instant,
+    ) -> Result<Outcome> {
         let inner = &self.inner;
         let manifest = inner.metastore.manifest(index, inner.config.manifest_staleness).await?;
         let ctx = self.context(&manifest)?;
@@ -312,23 +390,29 @@ impl SearchService {
         // Counting everything needs no I/O: the manifest knows.
         if match_all && request.size == 0 && aggs.is_none() {
             stats.splits_pruned = stats.splits_total;
-            return Ok(SearchResponse {
-                took: started.elapsed(),
+            return Ok(Outcome::Gathered(Box::new(Gathered {
+                index: index.to_string(),
+                ctx,
+                ranking,
+                aggs,
+                candidates: Vec::new(),
+                searchers: HashMap::new(),
+                merged_aggs: None,
                 total: manifest.num_docs(),
-                total_is_lower_bound: false,
-                max_score: None,
-                hits: Vec::new(),
-                aggregations: None,
+                capped: false,
                 stats,
-            });
+            })));
         }
         // Per-term counts over everything come from the term dictionaries.
-        if match_all
+        if shortcuts
+            && match_all
             && request.size == 0
             && let Some(aggs_json) = &request.aggs
             && let Some(plan) = TermsFromDictionary::detect(aggs_json, ctx.builder.mapper())
         {
-            return self.terms_from_dictionary(index, &manifest, plan, stats, started).await;
+            return Ok(Outcome::Done(
+                self.terms_from_dictionary(index, &manifest, plan, stats, started).await?,
+            ));
         }
 
         let bounds = match (&request.query, &ctx.config.timestamp_field) {
@@ -490,21 +574,104 @@ impl SearchService {
             candidates.extend(leaf.hits.into_iter().map(|(value, doc)| (value, i, doc)));
             searchers.insert(i, searcher);
         }
+        Ok(Outcome::Gathered(Box::new(Gathered {
+            index: index.to_string(),
+            ctx,
+            ranking,
+            aggs,
+            candidates,
+            searchers,
+            merged_aggs,
+            total,
+            capped,
+            stats,
+        })))
+    }
+
+    /// Ranks the candidates of every index together, fetches the page and
+    /// finishes the aggregations.
+    async fn finish(
+        &self,
+        mut gathered: Vec<Gathered>,
+        request: &SearchRequest,
+        started: Instant,
+    ) -> Result<SearchResponse> {
+        let Some(first) = gathered.first() else {
+            // The expression named no index: nothing matches.
+            return Ok(SearchResponse {
+                took: started.elapsed(),
+                total: 0,
+                total_is_lower_bound: false,
+                max_score: None,
+                hits: Vec::new(),
+                aggregations: request.aggs.as_ref().map(|_| serde_json::json!({})),
+                stats: SearchStats::default(),
+            });
+        };
+        let ranking = first.ranking.clone();
+        let aggs = first.aggs.clone();
+        if let Some(other) = gathered.iter().find(|g| g.ranking != ranking) {
+            return Err(Error::InvalidRequest(format!(
+                "sort field has different types in [{}] and [{}]",
+                first.index, other.index
+            )));
+        }
         let descending = ranking.descending();
-        // Ties break on split order then doc address, so paging is stable.
-        candidates.sort_by(|a, b| a.0.rank(&b.0, descending).then_with(|| (a.1, a.2).cmp(&(b.1, b.2))));
+        let mut stats = SearchStats::default();
+        let (mut total, mut capped) = (0u64, false);
+        let mut merged_aggs: Option<IntermediateAggregationResults> = None;
+        // (value, which index, which of its splits, document).
+        let mut candidates: Vec<(SortValue, usize, usize, DocAddress)> = Vec::new();
+        for (at, found) in gathered.iter_mut().enumerate() {
+            total += found.total;
+            capped |= found.capped;
+            stats.splits_total += found.stats.splits_total;
+            stats.splits_pruned += found.stats.splits_pruned;
+            stats.splits_searched += found.stats.splits_searched;
+            stats.splits_opened += found.stats.splits_opened;
+            if let Some(index_aggs) = found.merged_aggs.take() {
+                match &mut merged_aggs {
+                    None => merged_aggs = Some(index_aggs),
+                    Some(all) => {
+                        all.merge_fruits(index_aggs).map_err(|e| Error::InvalidRequest(e.to_string()))?
+                    }
+                }
+            }
+            candidates.extend(found.candidates.drain(..).map(|(value, split, doc)| (value, at, split, doc)));
+        }
+        // Ties break on index, split and document order, so paging is stable.
+        candidates
+            .sort_by(|a, b| a.0.rank(&b.0, descending).then_with(|| (a.1, a.2, a.3).cmp(&(b.1, b.2, b.3))));
         let max_score = match (&ranking, candidates.first()) {
             (Ranking::Score, Some((SortValue::Score(score), ..))) => Some(*score),
             _ => None,
         };
-        let page: Vec<(SortValue, usize, DocAddress)> =
+        let page: Vec<(SortValue, usize, usize, DocAddress)> =
             candidates.into_iter().skip(request.from).take(request.size).collect();
 
-        let highlighter = request
-            .highlight
-            .as_ref()
-            .map(|spec| Arc::new(Highlighter::new(&ctx.builder, spec, request.query.as_ref())));
-        let hits = self.fetch(&ctx, &searchers, page, request.include_source, &ranking, highlighter).await?;
+        // Fetch each index's share of the page with its own mapping, then
+        // put the hits back in rank order.
+        let mut hits: Vec<Option<Hit>> = page.iter().map(|_| None).collect();
+        for (at, found) in gathered.iter().enumerate() {
+            let places: Vec<usize> = (0..page.len()).filter(|&i| page[i].1 == at).collect();
+            if places.is_empty() {
+                continue;
+            }
+            let share: Vec<(SortValue, usize, DocAddress)> =
+                places.iter().map(|&i| (page[i].0.clone(), page[i].2, page[i].3)).collect();
+            let highlighter = request
+                .highlight
+                .as_ref()
+                .map(|spec| Arc::new(Highlighter::new(&found.ctx.builder, spec, request.query.as_ref())));
+            let fetched = self
+                .fetch(&found.ctx, &found.searchers, share, request.include_source, &ranking, highlighter)
+                .await?;
+            for (place, mut hit) in places.into_iter().zip(fetched) {
+                hit.index = found.index.clone();
+                hits[place] = Some(hit);
+            }
+        }
+        let hits: Vec<Hit> = hits.into_iter().flatten().collect();
 
         let aggregations = match (merged_aggs, aggs) {
             (Some(merged), Some(aggs)) => {
@@ -616,14 +783,61 @@ impl SearchService {
                         SortValue::Score(s) => Some(s),
                         _ => None,
                     };
-                    Hit { id, score, source, sort: None, highlight }
+                    Hit { index: String::new(), id, score, source, sort: None, highlight }
                 }
-                Ranking::Field { .. } => {
-                    Hit { id, score: None, source, sort: Some(value.to_json()), highlight }
-                }
+                Ranking::Field { .. } => Hit {
+                    index: String::new(),
+                    id,
+                    score: None,
+                    source,
+                    sort: Some(value.to_json()),
+                    highlight,
+                },
             })
             .collect())
     }
+}
+
+/// How long a listing of index names is trusted. An index created on
+/// another node shows up in `prod-*` and `_all` within this time.
+const INDEX_NAMES_TTL: Duration = Duration::from_secs(5);
+
+/// What one index contributes to a search before hits are fetched.
+struct Gathered {
+    index: String,
+    ctx: Arc<QueryContext>,
+    ranking: Ranking,
+    aggs: Option<Aggregations>,
+    /// (value, which split, document) of its best candidates.
+    candidates: Vec<(SortValue, usize, DocAddress)>,
+    searchers: HashMap<usize, OpenSplit>,
+    merged_aggs: Option<IntermediateAggregationResults>,
+    total: u64,
+    capped: bool,
+    stats: SearchStats,
+}
+
+enum Outcome {
+    /// Answered without searching; only for a single index.
+    Done(SearchResponse),
+    Gathered(Box<Gathered>),
+}
+
+/// True when `name` matches `pattern`, where `*` stands for any characters.
+fn glob(pattern: &str, name: &str) -> bool {
+    let mut parts = pattern.split('*');
+    let Some(mut rest) = name.strip_prefix(parts.next().unwrap_or("")) else { return false };
+    let parts: Vec<&str> = parts.collect();
+    for (i, part) in parts.iter().enumerate() {
+        if i + 1 == parts.len() {
+            return rest.ends_with(part);
+        }
+        match rest.find(part) {
+            Some(at) => rest = &rest[at + part.len()..],
+            None => return false,
+        }
+    }
+    rest.is_empty()
 }
 
 /// Size of the ranges a split is downloaded in when preloading.

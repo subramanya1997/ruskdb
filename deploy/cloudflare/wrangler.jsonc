@@ -6,7 +6,8 @@
   "observability": { "enabled": true },
   // The console (console/, built with `npm run build:worker`) is served
   // from the edge. Anything that is not a console file goes to the node.
-  "assets": { "directory": "./assets", "not_found_handling": "none" },
+  // API paths skip the lookup for a console file.
+  "assets": { "directory": "./assets", "not_found_handling": "none", "run_worker_first": ["/*", "!/console/*"] },
   "containers": [
     {
       "class_name": "RuskdbNode",

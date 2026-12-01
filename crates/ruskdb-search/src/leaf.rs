@@ -96,7 +96,7 @@ impl SortValue {
 }
 
 /// How to rank hits, resolved against the mapping.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Ranking {
     Score,
     Field { name: String, field_type: FieldType, descending: bool },

@@ -195,7 +195,13 @@ impl SplitCache {
     /// Adds the file written at [`staging_path`](Self::staging_path).
     pub fn commit(&self, index: &str, id: &str) -> Result<OwnedBytes> {
         let (staged, target) = (self.path(index, id, STAGING_EXTENSION), self.path(index, id, EXTENSION));
-        std::fs::rename(&staged, &target).map_err(io_err)?;
+        match std::fs::rename(&staged, &target) {
+            Ok(()) => {}
+            // Two downloads of the same split raced and the other one won:
+            // its file is this split, complete.
+            Err(_) if target.exists() => {}
+            Err(e) => return Err(io_err(e)),
+        }
         self.register(index, id, &target)
     }
 
