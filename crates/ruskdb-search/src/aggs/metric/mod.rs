@@ -5,6 +5,7 @@ pub(crate) mod digest;
 pub(crate) mod hdr;
 pub(crate) mod matrix;
 pub(crate) mod percentiles;
+pub(crate) mod scripted;
 pub(crate) mod sketch;
 pub(crate) mod stats;
 pub(crate) mod strings;

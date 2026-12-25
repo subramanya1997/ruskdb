@@ -6,8 +6,8 @@ use std::ops::Bound;
 
 use ruskdb_analysis::{Analyzer, Expansion, Registry, TantivyAnalyzer};
 use ruskdb_common::{
-    Error, FieldMapping, FieldType, IndexConfig, IndexMode, KeptSource, Kind, Leaf, Part, Problem, Result,
-    Routing, TIMESTAMP, java_text, mapping_error,
+    DOC_COUNT, Error, FieldMapping, FieldType, IndexConfig, IndexMode, KeptSource, Kind, Leaf, Part, Problem,
+    Result, Routing, TIMESTAMP, java_text, mapping_error,
 };
 use ruskdb_dates::{DateError, DateFormat};
 use ruskdb_geo::Rules;
@@ -209,6 +209,7 @@ pub struct DocMapper {
     id: Field,
     source: Field,
     system: Option<SystemFields>,
+    doc_count: Option<Field>,
     pub(crate) fields: Vec<MappedField>,
     names: HashMap<String, usize>,
     pub(crate) vectors: Vec<VectorField>,
@@ -681,10 +682,15 @@ impl DocMapper {
             return Err(Error::invalid("runtime fields are not supported yet"));
         }
         let mut leaves = config.mapping.leaves();
+        // The fields that were there before documents came to be counted.
+        let mut older = None;
         if grows {
             let order: HashMap<&str, usize> =
                 config.field_order.iter().enumerate().map(|(n, path)| (path.as_str(), n)).collect();
-            leaves.sort_by_key(|leaf| order.get(leaf.path.as_str()).copied().unwrap_or(usize::MAX));
+            let place = |path: &str| order.get(path).copied().unwrap_or(usize::MAX);
+            leaves.sort_by_key(|leaf| place(&leaf.path));
+            let counted = order.get(DOC_COUNT);
+            older = counted.map(|counted| leaves.partition_point(|leaf| place(&leaf.path) < *counted));
         }
         let mut fields = Fields {
             config,
@@ -696,12 +702,17 @@ impl DocMapper {
             shared: HashMap::new(),
         };
         let mut vectors = Vec::new();
-        for leaf in &leaves {
+        let mut add = |fields: &mut Fields<'_>, leaf: &Leaf<'_>| {
             match VectorField::new(&leaf.path, leaf.field).filter(|_| grows) {
                 Some(field) => vectors.push(field),
                 None => fields.add(leaf)?,
             }
-        }
+            Ok::<_, Error>(())
+        };
+        let (before, after) = leaves.split_at(older.unwrap_or(leaves.len()));
+        before.iter().try_for_each(|leaf| add(&mut fields, leaf))?;
+        let doc_count = older.map(|_| fields.builder.add_u64_field(DOC_COUNT, FAST));
+        after.iter().try_for_each(|leaf| add(&mut fields, leaf))?;
         let Fields { tokenizers, registry, builder, mut fields, with_keys, .. } = fields;
         let names: HashMap<String, usize> =
             fields.iter().enumerate().map(|(n, field)| (field.name.clone(), n)).collect();
@@ -720,6 +731,7 @@ impl DocMapper {
             id,
             source,
             system,
+            doc_count,
             tree: Tree::new(config, &fields, &vectors)?,
             fields,
             names,
@@ -883,6 +895,11 @@ impl DocMapper {
     /// `None` for an index from before they were kept.
     pub fn system_fields(&self) -> Option<SystemFields> {
         self.system
+    }
+
+    /// Whether, and where, documents may say that they stand for several.
+    pub fn doc_count(&self) -> Option<Field> {
+        self.doc_count
     }
 
     /// Records the place of a document among the operations of its commit.

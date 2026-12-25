@@ -8,7 +8,7 @@ use ruskdb_metastore::Expand;
 use ruskdb_search::{Params, Scope};
 use serde_json::Value;
 
-use super::{ApiError, json_body, options};
+use super::{ApiError, json_body, options, search_body};
 
 /// A request to an endpoint that searches.
 pub(super) struct Asked {
@@ -61,6 +61,11 @@ impl Asked {
     /// The body, which may be empty.
     pub fn json(&self) -> Result<Value> {
         json_body(&self.body)
+    }
+
+    /// The same for one that is a search or has one in it.
+    pub fn search(&self) -> Result<Value> {
+        search_body(&self.body)
     }
 }
 

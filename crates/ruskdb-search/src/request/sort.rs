@@ -7,6 +7,7 @@ use serde_json::{Map, Value};
 
 use super::SearchRequest;
 use super::options::script;
+use super::order::members;
 use super::parse::{parsing, token, unknown_key, x_content};
 use crate::geo::{Beyond, Distance, around, asked_point, invalid, is_plane, no_point, off_the_earth, unit};
 use crate::query::on_shard;
@@ -387,7 +388,7 @@ pub(crate) fn parse_sort(value: &Value) -> Result<Vec<SortKey>> {
         match item {
             Value::String(field) => keys.push(SortKey::plain(field)),
             Value::Object(fields) => {
-                for (field, spec) in fields {
+                for (field, spec) in members(fields) {
                     keys.push(SortKey::from_json(field, spec)?);
                 }
             }

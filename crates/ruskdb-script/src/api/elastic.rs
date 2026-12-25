@@ -118,12 +118,16 @@ fn install_records(b: &mut Builder) {
 fn install_moving(b: &mut Builder) {
     /// The numbers of a window that are there: gaps are NaN.
     fn present(value: &Value) -> Result<Vec<f64>> {
-        let Value::List(list) = value else { return Err(null_pointer("values")) };
-        Ok(List::with(list, |items| items.iter().map(Value::to_f64).filter(|v| !v.is_nan()).collect()))
+        Ok(numbers(value)?.into_iter().filter(|number| !number.is_nan()).collect())
     }
-    /// The best number, or NaN if there is none.
+    fn numbers(value: &Value) -> Result<Vec<f64>> {
+        let Value::List(list) = value else { return Err(null_pointer("values")) };
+        Ok(List::with(list, |items| items.iter().map(Value::to_f64).collect()))
+    }
+    /// The best number, or NaN if there is none or one is NaN.
     fn best(value: &Value, pick: fn(f64, f64) -> f64) -> Result {
-        Ok(Value::Double(present(value)?.into_iter().reduce(pick).unwrap_or(f64::NAN)))
+        let pick = |a: f64, b: f64| if a.is_nan() || b.is_nan() { f64::NAN } else { pick(a, b) };
+        Ok(Value::Double(numbers(value)?.into_iter().reduce(pick).unwrap_or(f64::NAN)))
     }
     /// The mean with weights that grow over the window.
     fn weighted(values: &[f64]) -> f64 {
@@ -164,7 +168,7 @@ fn install_moving(b: &mut Builder) {
             Ok(Value::Double(holt(&present(&a[0])?, a[1].to_f64(), a[2].to_f64())))
         })
         .fixed("double holtWinters(double[], double, double, double, int, boolean)", |_, a| {
-            let numbers = present(&a[0])?;
+            let (numbers, all) = (present(&a[0])?, numbers(&a[0])?.len());
             let (period, multiply) = (a[4].to_i32(), a[5].truth());
             if period < 1 {
                 return Err(illegal_argument("[period] must be a positive integer."));
@@ -173,15 +177,15 @@ fn install_moving(b: &mut Builder) {
             if numbers.is_empty() {
                 return Ok(Value::Double(f64::NAN));
             }
-            if numbers.len() / 2 < period {
+            if all / 2 < period {
                 return Err(illegal_argument(format!(
                     "Holt-Winters aggregation requires at least (2 * period == 2 * {period} == {}) data-points to \
                      function.  Only [{}] were provided.",
                     2 * period,
-                    numbers.len()
+                    all
                 )));
             }
-            Ok(Value::Double(holt_winters(&numbers, factors, period, multiply)))
+            Ok(Value::Double(holt_winters(&numbers, all, factors, period, multiply)))
         });
 }
 
@@ -199,12 +203,14 @@ fn holt(values: &[f64], alpha: f64, beta: f64) -> f64 {
 
 /// The next value, with a season of so many values that is added or
 /// multiplied. The first two seasons say what level and trend to start with.
+/// Zeros after the values make up for those of `all` that are missing.
 /// All of it is as Elasticsearch computes it, which is not what the books say.
-fn holt_winters(values: &[f64], factors: [f64; 3], period: usize, multiply: bool) -> f64 {
+fn holt_winters(values: &[f64], all: usize, factors: [f64; 3], period: usize, multiply: bool) -> f64 {
     let [alpha, beta, gamma] = factors;
     // Multiplying by zero would lose everything after it.
     let padding = if multiply { 1e-10 } else { 0.0 };
-    let values: Vec<f64> = values.iter().map(|v| v + padding).collect();
+    let mut values: Vec<f64> = values.iter().map(|v| v + padding).collect();
+    values.resize(all, 0.0);
     let length = period as f64;
     let (first, second) = (&values[..period], &values[period..period * 2]);
     let mut level = first.iter().sum::<f64>() / length;
@@ -232,7 +238,7 @@ mod tests {
     #[test]
     fn values_are_smoothed_as_elasticsearch_does() {
         let values = [1.5, 6.0, 10.0, 14.0];
-        let season = |multiply| holt_winters(&values, [0.3, 0.1, 0.2], 2, multiply);
+        let season = |multiply| holt_winters(&values, 4, [0.3, 0.1, 0.2], 2, multiply);
         for (computed, expected) in
             [(holt(&values, 0.3, 0.1), 8.004465), (season(false), 9.643435), (season(true), 9.16127999995927)]
         {
