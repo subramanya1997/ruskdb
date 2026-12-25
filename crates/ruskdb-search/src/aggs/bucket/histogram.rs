@@ -6,6 +6,7 @@ use ruskdb_dates::{Interval, Rounding, parse_offset};
 use serde_json::Value;
 use tantivy::columnar::MonotonicallyMappableToU64;
 
+use super::spans::BoundSpans;
 use super::tally::{Codes, Tally};
 use super::terms::Sizes;
 use crate::aggs::answer::{Answer, Answers, Bucket, Finishing};
@@ -125,7 +126,10 @@ impl Aggregation for Histogram {
     fn bind(&self, binding: &Binding<'_>, agg: &Agg) -> Result<Box<dyn Bound>> {
         Order::resolve(&self.order, &agg.subs)?;
         let accepts = if let Steps::Dates(_) = self.how { Accepts::Dates } else { Accepts::Numbers };
-        let values = self.source.bind(binding, accepts, self.kind())?;
+        let (values, ends) = match self.source.bind_spans(binding, accepts)? {
+            Some((values, ends)) => (values, Some(ends)),
+            None => (self.source.bind(binding, accepts, self.kind())?, None),
+        };
         let extended = self.extended.resolve(&values, binding.now)?;
         let mut hard = self.hard.resolve(&values, binding.now)?;
         for (limits, key) in [(&extended, "extended_bounds"), (&hard, "hard_bounds")] {
@@ -156,7 +160,11 @@ impl Aggregation for Histogram {
             round(&mut hard.min);
             round(&mut hard.max);
         }
-        Ok(Box::new(BoundHistogram { values, how: self.how.clone(), extended, hard }))
+        let how = self.how.clone();
+        Ok(match ends {
+            Some(ends) => Box::new(BoundSpans { values, ends, how, extended, hard }),
+            None => Box::new(BoundHistogram { values, how, extended, hard }),
+        })
     }
 
     fn merge(&self, parts: Vec<Partial>, subs: &Level) -> Result<Partial> {
@@ -263,7 +271,7 @@ impl Steps {
 
     /// The bucket a number is in: how many steps it is away from zero, or
     /// the date it begins.
-    fn key(&self, number: f64) -> Key {
+    pub fn key(&self, number: f64) -> Key {
         match self {
             Steps::Numbers { interval, offset } => {
                 Key::Double(Real::new(((number - offset) / interval).floor()))
@@ -272,7 +280,7 @@ impl Steps {
         }
     }
 
-    fn after(&self, key: &Key) -> Key {
+    pub fn after(&self, key: &Key) -> Key {
         match (self, key) {
             (Steps::Dates(rounding), Key::Long(start)) => Key::Long(rounding.next(*start)),
             (_, Key::Double(step)) => Key::Double(Real::new(step.get() + 1.0)),
@@ -517,16 +525,7 @@ impl Collector for HistogramCollector {
                     hard.min.is_none_or(|min| begins >= min) && hard.max.is_none_or(|max| begins < max)
                 });
             }
-            buckets.sort_unstable_by_key(|bucket| bucket.code);
         }
-        let groups = self.tally.groups(&wanted)?;
-        let part = |(buckets, groups): (Vec<super::tally::Counted>, Vec<Group>)| {
-            if buckets.is_empty() {
-                return Partial::Nothing;
-            }
-            let keys = buckets.iter().map(|bucket| self.coder.key(bucket.code));
-            Partial::Keyed(Box::new(Keyed { buckets: keys.zip(groups).collect(), ..Keyed::default() }))
-        };
-        Ok(wanted.into_iter().zip(groups).map(part).collect())
+        self.tally.keyed(wanted, |code| self.coder.key(code))
     }
 }

@@ -815,19 +815,19 @@ impl Building<'_> {
             true => mapper.text_fields(),
             false => names.iter().filter_map(|name| Some(mapper.field(name)?.0)).collect(),
         };
-        if defaults.is_empty() {
-            return self.finish(&options, Box::new(EmptyQuery));
-        }
-        let mut parser = QueryParser::new(mapper.schema().clone(), defaults, mapper.tokenizers().clone());
-        if conjunction(&options, "default_operator")? {
-            parser.set_conjunction_by_default();
-        }
         let parsed = parse_query_string(&text)?;
         let mut named = names;
         fields_named(&parsed, &mut named);
         // The parser would only see the lower ends of ranges.
         if let Some(name) = named.into_iter().find(|name| self.ends(name).is_some()) {
             return Err(not_yet(format!("[query_string] on the range field [{name}]")));
+        }
+        if defaults.is_empty() {
+            return self.finish(&options, Box::new(EmptyQuery));
+        }
+        let mut parser = QueryParser::new(mapper.schema().clone(), defaults, mapper.tokenizers().clone());
+        if conjunction(&options, "default_operator")? {
+            parser.set_conjunction_by_default();
         }
         let query = parser.build_query_from_user_input_ast(parsed);
         let query = query.map_err(|why| unfit(format!("Failed to parse query [{text}]: {why}")))?;

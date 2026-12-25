@@ -13,6 +13,7 @@ pub(crate) mod range;
 pub(crate) mod rare;
 pub(crate) mod sampler;
 pub(crate) mod single;
+pub(crate) mod spans;
 pub(crate) mod tally;
 pub(crate) mod terms;
 pub(crate) mod tuple;

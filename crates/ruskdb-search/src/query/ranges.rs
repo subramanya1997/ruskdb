@@ -85,17 +85,23 @@ impl SpanColumns {
     /// Sorted, and each only once.
     pub fn spans(&self, doc: DocId) -> Vec<Span> {
         let mut spans = Vec::new();
+        self.read(doc, &mut spans);
+        spans
+    }
+
+    /// The same in place of what is in `spans`.
+    pub fn read(&self, doc: DocId, spans: &mut Vec<Span>) {
+        spans.clear();
         self.any(doc, |span| {
             spans.push(span);
             false
         });
         spans.sort_unstable();
         spans.dedup();
-        spans
     }
 
     /// From the least lower end to the greatest upper one.
-    fn reach(&self) -> Span {
+    pub fn reach(&self) -> Span {
         match self {
             Self::Numbers(from, to) => Span { from: from.min_value().into(), to: to.max_value().into() },
             Self::Addresses(from, to) => {

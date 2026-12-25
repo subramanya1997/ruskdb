@@ -55,6 +55,15 @@ impl Reading {
         Span { from, to }
     }
 
+    /// What a place stands for on a scale of numbers, on which dates are
+    /// milliseconds.
+    pub fn number_at(&self, place: i128) -> f64 {
+        match self.kind {
+            Kind::Double | Kind::Float => number_at(place),
+            _ => place as f64,
+        }
+    }
+
     /// The place next to another. There may be none at the very end.
     fn next_to(&self, place: i128, up: bool) -> Option<i128> {
         let step = |number: f64, float: f32| match (self.kind, up) {
@@ -246,4 +255,89 @@ fn network(text: &str) -> Result<Span, String> {
     let ip = ip.to_bits();
     let place = |bits| place_of_ip(Ipv6Addr::from_bits(bits));
     Ok(Span { from: place(ip & !host), to: place(ip | host) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::DocMapper;
+    use ruskdb_common::{IndexConfig, Mapping};
+
+    /// How the ends of a range of this type are read.
+    fn ends(kind: &str) -> Reading {
+        let mapping = json!({ "properties": { "r": { "type": kind } } });
+        let mapping = Mapping::from_request(&mapping).unwrap();
+        let config = IndexConfig { mapping, ..ruskdb_testkit::index_config("i", &[], None) };
+        let mapper = DocMapper::new(&config).unwrap();
+        *mapper.mapped("r").unwrap().reading().ends.clone().unwrap()
+    }
+
+    /// What is held of a range, as it is shown.
+    fn held(kind: &str, range: Value) -> Result<Value, String> {
+        let ends = ends(kind);
+        ends.span(&range).map(|span| ends.show_span(span, &ends.format))
+    }
+
+    #[test]
+    fn places_are_ordered_like_numbers() {
+        let numbers = [f64::NEG_INFINITY, -1e300, -1.0, -5e-324, 0.0, 5e-324, 1.0, 1.5, f64::INFINITY];
+        assert!(numbers.map(place_of).is_sorted_by(|a, b| a < b));
+        assert_eq!(numbers.map(|number| number_at(place_of(number))), numbers);
+        assert_eq!(place_of(-0.0), place_of(0.0));
+        let addresses = ["::", "::1", "10.0.0.1", "10.0.0.2", "7fff::", "8000::", "ffff::"];
+        let places = addresses.map(|text| place_of_ip(parse_ip(text).unwrap()));
+        assert!(places.is_sorted_by(|a, b| a < b));
+        assert_eq!(places.map(|place| ip_text(ip_at(place))), addresses);
+    }
+
+    #[test]
+    fn ends_that_are_left_out_are_taken_off() {
+        for (kind, range, wanted) in [
+            ("integer_range", json!({ "gt": 1, "lt": 5 }), json!({ "gte": 2, "lte": 4 })),
+            ("integer_range", json!({ "gte": "1.9", "lte": null }), json!({ "gte": 1, "lte": null })),
+            ("integer_range", json!({}), json!({ "gte": null, "lte": null })),
+            (
+                "long_range",
+                json!({ "gt": 9007199254740993_i64 }),
+                json!({ "gte": 9007199254740994_i64, "lte": null }),
+            ),
+            (
+                "double_range",
+                json!({ "gte": 0.5, "lt": 1 }),
+                json!({ "gte": 0.5, "lte": 1.0_f64.next_down() }),
+            ),
+            ("float_range", json!({ "gte": 1.1, "lte": 2.2 }), json!({ "gte": 1.1, "lte": 2.2 })),
+            (
+                "date_range",
+                json!({ "gt": "2024-01-01", "lte": "2024-02-29" }),
+                json!({ "gte": "2024-01-02T00:00:00.000Z", "lte": "2024-02-29T23:59:59.999Z" }),
+            ),
+            ("ip_range", json!("10.1.2.3/16"), json!({ "gte": "10.1.0.0", "lte": "10.1.255.255" })),
+            ("ip_range", json!({ "gt": "10.0.0.255" }), json!({ "gte": "10.0.1.0", "lte": null })),
+        ] {
+            assert_eq!(held(kind, range.clone()), Ok(wanted), "{kind} {range}");
+        }
+    }
+
+    #[test]
+    fn what_is_no_range_is_refused() {
+        for (kind, range) in [
+            ("integer_range", json!({ "gte": 5, "lte": 1 })),
+            ("integer_range", json!({ "gt": 5, "lt": 6 })),
+            ("integer_range", json!({ "gt": i32::MAX })),
+            ("long_range", json!({ "lt": i64::MIN })),
+            ("integer_range", json!({ "gte": i64::MAX })),
+            ("integer_range", json!({ "gte": 1, "gt": 0 })),
+            ("integer_range", json!({ "from": 1 })),
+            ("integer_range", json!({ "gte": [1] })),
+            ("integer_range", json!(5)),
+            ("double_range", json!({ "gte": "NaN" })),
+            ("date_range", json!({ "gte": "now" })),
+            ("ip_range", json!("10.0.0.0/33")),
+            ("ip_range", json!("10.0.0.0")),
+            ("ip_range", json!({ "gt": "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff" })),
+        ] {
+            assert!(held(kind, range.clone()).is_err(), "{kind} {range}");
+        }
+    }
 }
