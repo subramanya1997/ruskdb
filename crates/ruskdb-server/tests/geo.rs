@@ -126,6 +126,10 @@ async fn documents_with_a_point_are_known() {
         ("none", vec![]),
         ("soft", vec!["soft"]),
         ("nul", vec!["null"]),
+        ("bar*", vec!["bare"]),
+        ("co*", vec!["col"]),
+        ("non*", vec![]),
+        ("*u*l", vec!["null"]),
     ] {
         let body = json!({ "size": 20, "query": { "exists": { "field": field } } });
         assert_eq!(ids(&api.ok("POST", "/g/_search", body).await), wanted, "{field}");
