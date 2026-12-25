@@ -496,8 +496,30 @@ impl Building<'_> {
         Ok(PatternQuery::boxed(field, matcher, rewrite))
     }
 
+    /// The matcher of a regular expression no longer than the index allows.
+    pub(super) fn expression(
+        &self,
+        pattern: &str,
+        flags: Flags,
+        any_case: bool,
+        states: u32,
+    ) -> Result<Matcher> {
+        let most = self.index.settings.max_regex_length;
+        let length = pattern.chars().count();
+        if length > most {
+            return Err(failed_to_create(format!(
+                "The length of regex [{length}] used in the Regexp Query request has exceeded the allowed \
+                 maximum of [{most}]. This maximum can be set by changing the [index.max_regex_length] index \
+                 level setting."
+            )));
+        }
+        self.compile(states.min(MOST_STATES), |effort| {
+            regexp::compile(pattern, flags, any_case, effort).map_err(TooComplex)
+        })
+    }
+
     /// The literal parts of a wildcard pattern as they are indexed.
-    fn outside_of_operators(&self, name: &str, pattern: &str) -> Result<String> {
+    pub(super) fn outside_of_operators(&self, name: &str, pattern: &str) -> Result<String> {
         let mut out = String::with_capacity(pattern.len());
         let mut literal = String::new();
         let mut letters = pattern.chars();
@@ -548,18 +570,7 @@ impl Building<'_> {
         rewrite: Rewrite,
     ) -> Result<Box<dyn Query>> {
         let field = self.of_words(name, "regexp", "keyword and text")?;
-        let most = self.index.settings.max_regex_length;
-        let length = pattern.chars().count();
-        if length > most {
-            return Err(failed_to_create(format!(
-                "The length of regex [{length}] used in the Regexp Query request has exceeded the allowed \
-                 maximum of [{most}]. This maximum can be set by changing the [index.max_regex_length] index \
-                 level setting."
-            )));
-        }
-        let matcher = self.compile(states.min(MOST_STATES), |effort| {
-            regexp::compile(pattern, flags, any_case, effort).map_err(TooComplex)
-        })?;
+        let matcher = self.expression(pattern, flags, any_case, states)?;
         Ok(PatternQuery::boxed(field, matcher, rewrite))
     }
 
