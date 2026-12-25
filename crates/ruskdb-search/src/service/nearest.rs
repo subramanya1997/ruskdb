@@ -512,7 +512,7 @@ impl SearchService {
                 if part.gone.is_some() {
                     return Ok(Hits::default());
                 }
-                let ctx = &self.context(&part.manifest)?;
+                let ctx = &self.context_with(&part.manifest, request.runtime_mappings.as_ref()).await?;
                 let (scripts, mishap) = (scripts.clone(), Mishap::with_deadline(deadline));
                 let _work = Abandoned(mishap.clone());
                 let filters = knn.filter.iter().chain(part.filter.as_deref());

@@ -278,6 +278,37 @@ async fn documents_count_by_their_nearest_object() {
     }
 }
 
+/// What a section says holds for the objects it shows as well, and its filter
+/// may be about fields that the request brings along.
+#[tokio::test(flavor = "multi_thread")]
+async fn sections_weigh_the_objects_they_show() {
+    let api = Api::new();
+    for options in ["hnsw", "flat"] {
+        let index = format!("/{options}");
+        api.ok("PUT", &index, mapping(options)).await;
+        let (near, far) = (vec![0.5; DIMS], vec![-0.5; DIMS]);
+        for n in 1..4 {
+            let document = json!({ "n": n, "a": [{ "v": near }, { "v": far }] });
+            api.ok("PUT", &format!("{index}/_doc/{n}?refresh=true"), document).await;
+        }
+        let twice = json!({ "twice": { "type": "long", "script": "emit(doc['n'].value * 2)" } });
+        for (n, boost) in [(1, 1.0), (2, 3.0)] {
+            let section = json!({
+                "field": "a.v", "query_vector": near, "k": 3, "num_candidates": 9, "boost": boost,
+                "filter": { "term": { "twice": n * 2 } }, "inner_hits": {},
+            });
+            let body = json!({ "runtime_mappings": twice, "knn": section });
+            let found = &api.ok("POST", &format!("{index}/_search"), body).await["hits"];
+            assert_eq!(found["total"]["value"], 1, "{options} {n}");
+            let hit = &found["hits"][0];
+            assert_eq!(hit["_id"], n.to_string());
+            assert_eq!(hit["_score"], boost);
+            let shown = &hit["inner_hits"]["a"]["hits"];
+            assert_eq!((&shown["total"]["value"], &shown["max_score"]), (&json!(2), &hit["_score"]));
+        }
+    }
+}
+
 /// Vectors of objects are shown to those who ask, and are there for scripts.
 #[tokio::test(flavor = "multi_thread")]
 async fn objects_show_their_vectors_when_asked() {

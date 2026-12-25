@@ -79,7 +79,7 @@ impl QueryBuilder {
         let occasion = Occasion { nearest: clauses.clone(), ..occasion.clone() };
         let spent = Spent::new(false);
         let root = Building { is_exact: true, ..Building::new(self, &occasion, &spent) };
-        let query = root.at(level, place).compared(knn)?;
+        let query = boosted(root.at(level, place).compared(knn)?, knn.boost);
         let named = knn.name.iter().map(|name| (name.clone(), query.box_clone())).collect();
         let (level, within) = (level.clone(), Vec::new());
         Ok(Some(Shown { name, around: None, level, query, request, named, within }))
