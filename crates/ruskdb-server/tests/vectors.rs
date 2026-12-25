@@ -10,6 +10,9 @@ use ruskdb_server::{Node, NodeConfig, api};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
+#[path = "vectors/features.rs"]
+mod features;
+
 const DIMS: usize = 6;
 
 struct Api {

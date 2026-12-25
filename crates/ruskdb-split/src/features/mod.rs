@@ -152,7 +152,11 @@ pub fn read_weight(value: &Value) -> Result<f32, Problem> {
             text.trim().parse().map_err(|_| not_a_number(format!("For input string: \"{text}\"")))
         }
         other => {
-            let given = token(other);
+            let given = match other {
+                Value::Bool(true) => "VALUE_TRUE",
+                Value::Bool(false) => "VALUE_FALSE",
+                other => token(other),
+            };
             let reason = format!("Current token ({given}) not numeric, can not use numeric value accessors");
             Err(Problem::bad("x_content_parse_exception", reason))
         }

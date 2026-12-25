@@ -1,12 +1,11 @@
 //! The features of the documents of a page.
 
-use ruskdb_common::{Kind, Result, glob};
+use ruskdb_common::{Kind, Problem, Result, glob};
 use ruskdb_split::FeatureField;
 use ruskdb_split::features::{kept_weight, read_weight};
 use serde_json::{Map, Value};
 
 use super::document::Held;
-use crate::query::illegal;
 use crate::request::FieldAsked;
 use crate::response::single;
 use crate::service::QueryContext;
@@ -27,11 +26,14 @@ impl FeaturePlan {
             let fields = ctx.builder.mapper().feature_fields().iter();
             for field in fields.filter(|field| glob(&asked.name, &field.name)) {
                 if asked.format.is_some() {
-                    let kind = field.options.kind.name();
-                    return Err(illegal(format!(
-                        "error fetching [{}]: Field [{}] of type [{kind}] doesn't support formats.",
-                        asked.name, field.name
-                    )));
+                    let of_type = match field.options.kind {
+                        Kind::RankFeature => " of type [rank_feature]",
+                        _ => "",
+                    };
+                    let why = format!("Field [{}]{of_type} doesn't support formats.", field.name);
+                    let whole = format!("error fetching [{}]: {why}", asked.name);
+                    let cause = Problem::bad("illegal_argument_exception", why);
+                    return Err(Problem::bad("illegal_argument_exception", whole).because(cause).into());
                 }
                 if !plan.iter().any(|known| known.name == field.name) {
                     plan.push(field.clone());
@@ -95,8 +97,8 @@ mod tests {
 
     #[test]
     fn a_sparse_vector_is_shown_with_the_best_of_its_weights() {
-        let (one, two) = (json!({ "a": 1.1, "b": 2 }), json!({ "a": "3", "b": 1, "c": null }));
-        assert_eq!(as_kept(&[&one]), Some(json!({ "a": 1.0976562, "b": 2.0 })));
+        let (one, two) = (json!({ "a": 1.3, "b": 2 }), json!({ "a": "3", "b": 1, "c": null }));
+        assert_eq!(as_kept(&[&one]), Some(json!({ "a": single(1.296875), "b": 2.0 })));
         assert_eq!(as_kept(&[&one, &two]), Some(json!({ "a": 3.0, "b": 2.0 })));
         assert_eq!(as_kept(&[&json!({})]), Some(json!({})));
         assert_eq!(as_kept(&[]), None);

@@ -862,6 +862,9 @@ impl Building<'_> {
         if let Some(name) = named.iter().find(|name| mapper.keyed(name).is_some()) {
             return Err(not_yet(format!("[query_string] on [{name}], a key of a flattened field")));
         }
+        if let Some((name, kind)) = named.iter().find_map(|name| Some((name, mapper.special(name)?))) {
+            return Err(not_yet(format!("[query_string] on the {} field [{name}]", kind.name())));
+        }
         let mut parser = QueryParser::new(mapper.schema().clone(), defaults, mapper.tokenizers().clone());
         if conjunction(&options, "default_operator")? {
             parser.set_conjunction_by_default();

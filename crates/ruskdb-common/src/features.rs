@@ -174,7 +174,8 @@ fn mapping_problem(reason: String) -> Problem {
 fn read_index(given: &Value) -> Result<Option<Value>> {
     let refused = |problem: Problem| Error::from(mapping_problem(problem.reason.clone()).because(problem));
     let Value::Object(given) = given else {
-        return Err(refused(Problem::bad("parse_exception", "[index_options] has to be an object")));
+        let reason = "index_options should be a map but was of another type";
+        return Err(refused(Problem::bad("parse_exception", reason)));
     };
     let mut settled = Map::new();
     let mut pruning = None;
@@ -266,7 +267,7 @@ mod tests {
             (json!({ "type": "rank_feature", "null_value": 0 }), "positive normal float"),
             (json!({ "type": "rank_feature", "null_value": "x" }), "For input string: \"x\""),
             (json!({ "type": "rank_feature", "boost": 2 }), "Unknown parameter [boost] on mapper [v]"),
-            (json!({ "type": "sparse_vector", "index_options": [] }), "has to be an object"),
+            (json!({ "type": "sparse_vector", "index_options": [] }), "should be a map"),
             (json!({ "type": "sparse_vector", "index_options": { "x": 1 } }), "unknown field [x]"),
             (
                 json!({ "type": "sparse_vector", "index_options": { "pruning_config": {} } }),

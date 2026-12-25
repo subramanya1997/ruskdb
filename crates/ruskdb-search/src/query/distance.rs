@@ -3,7 +3,7 @@
 
 use std::fmt::Debug;
 
-use ruskdb_common::{Error, Kind, Result};
+use ruskdb_common::{Error, Kind, Problem, Result};
 use ruskdb_split::MappedField;
 use serde_json::Value;
 use tantivy::columnar::Column;
@@ -316,7 +316,11 @@ impl Building<'_> {
     fn origin_of(&self, field: &MappedField, origin: &Value) -> Result<i128> {
         dates::end_of(field, origin, self.now).map_err(|error| match error {
             Error::Problem(mut problem) => match problem.cause.take() {
-                Some(cause) => not_created(*cause),
+                // A range says once more what was to be read.
+                Some(mut cause) => {
+                    let why = cause.cause.take().map(|why| why.reason);
+                    not_created(Problem::bad("parse_exception", why.unwrap_or(cause.reason)))
+                }
                 None => Error::Problem(problem),
             },
             other => other,
