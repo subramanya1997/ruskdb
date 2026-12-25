@@ -344,12 +344,12 @@ impl Amount {
 
     fn of(self, clauses: usize) -> i64 {
         let clauses = clauses as i64;
-        let amount = match self {
-            Self::Count(n) => n,
-            // Towards zero, for a share to leave out as well.
-            Self::Percent(percent) => clauses * percent / 100,
+        // Shares are cut off towards zero, those to leave out as well.
+        let (given, amount) = match self {
+            Self::Count(n) => (n, n),
+            Self::Percent(percent) => (percent, clauses * percent / 100),
         };
-        if amount < 0 { clauses + amount } else { amount }
+        if given < 0 { clauses + amount } else { amount }
     }
 }
 
@@ -414,6 +414,10 @@ mod tests {
             (json!(-9), 5, 0),
             (json!("75%"), 5, 3),
             (json!("-25%"), 5, 4),
+            // A quarter of three is none to leave out.
+            (json!("-25%"), 3, 3),
+            (json!("-0%"), 3, 0),
+            (json!("2<-25% 9<-3"), 3, 3),
             (json!(" 50% "), 3, 1),
             (json!("3<90%"), 3, 3),
             (json!("3<90%"), 10, 9),
