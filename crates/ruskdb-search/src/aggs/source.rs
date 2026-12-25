@@ -95,7 +95,7 @@ impl Source {
         }
         let source = Self::parse_optional(options)?;
         if source.field.is_none() {
-            return Err(refused("Required one of fields [field, script], but none were specified. "));
+            return Err(refused("Required one of fields [field, script], but none were specified."));
         }
         Ok(source)
     }

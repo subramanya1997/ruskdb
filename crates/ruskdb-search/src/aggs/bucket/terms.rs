@@ -160,8 +160,13 @@ pub(crate) fn pick(
     }
     let floor = sizes.floor();
     // A part that was joined with nothing knows what it left out.
-    let error = if keyed.errors.is_empty() { 0 } else { keyed.error };
+    let mut error = if keyed.errors.is_empty() { 0 } else { keyed.error };
     keyed.errors.resize(keyed.buckets.len(), 0);
+    if !order.is_most_first() && !order.is_by_key() && keyed.buckets.len() >= sizes.shard_size {
+        // A shard would have left out some, and nobody knows of these.
+        error = UNKNOWN;
+        keyed.errors.fill(UNKNOWN);
+    }
     let mut waiting: Vec<(Key, Group, u64)> = std::mem::take(&mut keyed.buckets)
         .into_iter()
         .zip(keyed.errors)

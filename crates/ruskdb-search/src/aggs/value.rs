@@ -229,7 +229,7 @@ impl Format {
             (Format::Date(date), Key::Long(millis)) => Some(date.write(*millis)),
             (Format::Decimal(decimal), Key::Long(n)) => Some(decimal.write_whole((*n).into())),
             (Format::Decimal(decimal), Key::Unsigned(n)) => Some(decimal.write_whole((*n).into())),
-            (Format::Unsigned, _) => None,
+            (Format::Unsigned, Key::Unsigned(_)) => None,
             _ => self.number(key.number()?),
         }
     }

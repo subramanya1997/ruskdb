@@ -4,7 +4,7 @@ use std::net::Ipv6Addr;
 use std::sync::Arc;
 
 use ruskdb_common::{Kind, Problem, Result};
-use ruskdb_split::{ip_text, parse_ip};
+use ruskdb_split::{ip_text, parse_ip, to_half};
 use serde_json::{Map, Value};
 use tantivy::columnar::MonotonicallyMappableToU64;
 
@@ -74,14 +74,15 @@ fn network(mask: &str) -> Result<(u128, Option<u128>)> {
     let bad = || refused(format!("Expected [ip/prefix] but was [{mask}]"));
     let (address, length) = mask.split_once('/').ok_or_else(bad)?;
     let ip = parse_ip(address).ok_or_else(|| refused(format!("'{address}' is not an IP string literal.")))?;
+    let most = if address.contains(':') { 128 } else { 32 };
     let length: u32 = length.parse().map_err(|_| bad())?;
-    // The other kind is held as part of this one.
-    let (length, most) = if address.contains(':') { (length, 128) } else { (length.saturating_add(96), 128) };
     if length > most {
         return Err(refused(format!(
-            "illegal prefixLength '{length}'. Must be 0-32 for IPv4 ranges, 0-128 for IPv6 ranges"
+            "Illegal prefix length [{length}] in [{mask}]. Must be 0-32 for IPv4 ranges, 0-128 for IPv6 ranges"
         )));
     }
+    // The shorter addresses are held as part of the longer ones.
+    let length = length + 128 - most;
     let host = u128::MAX.checked_shr(length).unwrap_or(0);
     let first = u128::from(ip) & !host;
     Ok((first, (first | host).checked_add(1)))
@@ -158,11 +159,7 @@ impl Ranges {
                 }
                 (format, value) => parse_number(value, format)?,
             };
-            // What the field would hold for it.
-            Ok(End::Number(match values.kind {
-                Some(Kind::Float) => f64::from(number as f32),
-                _ => number,
-            }))
+            Ok(End::Number(number))
         };
         let end = |value: &Option<Value>| match (value, self.of) {
             (None, _) => Ok(None),
@@ -234,10 +231,11 @@ impl Range {
     }
 
     /// The least and greatest raw value in it, if the column can have any.
-    fn raw(&self, column: &Column) -> Option<(u64, u64)> {
+    fn raw(&self, column: &Column, kind: Option<Kind>) -> Option<(u64, u64)> {
         // The first raw value that is not less than an end. `None` if there
         // is none.
         let first = |end: End| -> Option<u64> {
+            let end = if let End::Number(number) = end { End::Number(as_held(number, kind)) } else { end };
             match (end, column.held()) {
                 (End::Address(ip), _) => {
                     let own = column.code_of_address(ip).map(|(code, _)| code);
@@ -324,6 +322,15 @@ impl Aggregation for Ranges {
     }
 }
 
+/// The number a field would hold for this one.
+fn as_held(number: f64, kind: Option<Kind>) -> f64 {
+    match kind {
+        Some(Kind::Float) => f64::from(number as f32),
+        Some(Kind::HalfFloat) => to_half(number as f32),
+        _ => number,
+    }
+}
+
 struct BoundRanges {
     values: Values,
     ranges: Arc<Vec<Range>>,
@@ -345,10 +352,14 @@ impl Bound for BoundRanges {
         for (place, range) in self.ranges.iter().enumerate() {
             let place = place as u32;
             let Some((code, ip)) = foreign else {
-                found.extend(range.raw(&column).map(|(from, last)| Interval { from, last, place }));
+                found.extend(range.raw(&column, self.values.kind).map(|(from, last)| Interval {
+                    from,
+                    last,
+                    place,
+                }));
                 continue;
             };
-            if let Some((from, last)) = range.raw(&column).filter(|_| code > 0) {
+            if let Some((from, last)) = range.raw(&column, None).filter(|_| code > 0) {
                 let last = last.min(code - 1);
                 if from <= last {
                     found.push(Interval { from, last, place });

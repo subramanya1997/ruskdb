@@ -86,6 +86,12 @@ impl ColumnValues<u64> for AsDouble {
     }
 }
 
+/// The raw value of a date without what is less than a millisecond.
+#[inline(always)]
+fn to_millis(raw: u64) -> u64 {
+    Held::Date.raw_of_millis(Held::Date.whole(raw)).unwrap_or(raw)
+}
+
 impl Column {
     /// A column without any value.
     fn empty(docs: u32, held: Held) -> Self {
@@ -252,7 +258,9 @@ impl Column {
     /// The least and greatest raw value of the segment, the stand-in
     /// included. `None` if there is none.
     pub fn bounds(&self) -> Option<(u64, u64)> {
-        let stored = (self.values.num_vals() > 0).then(|| (self.values.min_value(), self.values.max_value()));
+        let read = |raw: u64| if self.held == Held::DateNanos { to_millis(raw) } else { raw };
+        let stored = (self.values.num_vals() > 0)
+            .then(|| (read(self.values.min_value()), read(self.values.max_value())));
         let fill = self.fill.map(|fill| (fill, fill));
         match (stored, fill) {
             (Some(a), Some(b)) => Some((a.0.min(b.0), a.1.max(b.1))),
@@ -271,9 +279,7 @@ impl Column {
     pub fn fetch(&self, docs: &[DocId], out: &mut Fetched) {
         self.read(docs, out);
         if self.held == Held::DateNanos {
-            out.raws
-                .iter_mut()
-                .for_each(|raw| *raw = Held::Date.raw_of_millis(self.held.whole(*raw)).unwrap_or(*raw));
+            out.raws.iter_mut().for_each(|raw| *raw = to_millis(*raw));
         }
     }
 
