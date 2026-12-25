@@ -915,6 +915,14 @@ async fn requests_choose_the_templates_of_new_fields() {
         assert!(done["error"]["reason"].as_str().unwrap().contains(preview), "{done}");
     }
     assert_eq!(api.get("/d/_mapping").await["d"]["mappings"], mapping);
+    // Nor does it matter what documents after it bring.
+    let lines = [json!({ "x": "word" }), json!({ "x.a": "word" }), json!({ "x": "word" })].map(|chosen| {
+        format!("{}\n{{\"x.a\":\"y\"}}\n", json!({ "index": { "dynamic_templates": chosen } }))
+    });
+    let (_, answer) = api.text("POST", "/d/_bulk", lines.concat()).await;
+    let answer: Value = serde_json::from_str(&answer).unwrap();
+    let each = answer["items"].as_array().unwrap().iter().map(|item| &item["index"]["status"]);
+    assert_eq!(each.collect::<Vec<_>>(), [400, 201, 201], "{answer}");
     for (action, chosen, why) in [
         ("update", json!({ "x": "word" }), "Update request in line [1] does not accept dynamic_templates"),
         (

@@ -333,14 +333,17 @@ pub struct PreparedBatch {
 
 impl PreparedBatch {
     pub fn new(mapper: &Arc<DocMapper>, inputs: impl Into<Arc<Vec<DocInput>>>) -> Self {
-        Self::without(mapper, inputs, &HashMap::new())
+        Self::without(mapper, inputs, &HashMap::new(), false)
     }
 
-    /// Leaves out what has been `refused` already.
+    /// Leaves out what has been `refused` already. Documents often bring the
+    /// same new fields. It takes one of them to have those added, unless they
+    /// are to be `on_their_own` as there is no room for all.
     fn without(
         mapper: &Arc<DocMapper>,
         inputs: impl Into<Arc<Vec<DocInput>>>,
         refused: &HashMap<usize, Error>,
+        on_their_own: bool,
     ) -> Self {
         let inputs = inputs.into();
         let mut batch = PreparedBatch {
@@ -353,9 +356,6 @@ impl PreparedBatch {
             missing: Vec::new(),
             items: Vec::with_capacity(inputs.len()),
         };
-        // Documents often bring the same new fields. It takes one of them to
-        // have those added, unless there is no room for all: then each is
-        // on its own.
         let mut found = NewFields::default();
         for (number, input) in inputs.iter().enumerate() {
             // Documents of time series have ids of their own.
@@ -373,7 +373,7 @@ impl PreparedBatch {
                     if let Some(identity) = identity {
                         id = identity.id;
                     }
-                    if !missing.is_empty() && (found.add_missing(&missing) || !refused.is_empty()) {
+                    if !missing.is_empty() && (found.add_missing(&missing) || on_their_own) {
                         batch.missing.push((number, missing));
                     }
                     batch.source_bytes += input.raw.len();
@@ -674,6 +674,7 @@ impl IngestService {
         docs: &Arc<Vec<DocInput>>,
     ) -> Result<(Arc<DocMapper>, PreparedBatch)> {
         let (mut docs, mut refused) = (docs.clone(), Arc::new(HashMap::new()));
+        let mut on_their_own = false;
         for growths in 0.. {
             let handle = self.indexer(index).await?;
             let (uuid, mapper) = (handle.uuid.clone(), handle.mappers.now());
@@ -688,7 +689,7 @@ impl IngestService {
             // Parsing and analysis are CPU-bound; keep them off the reactor.
             let batch = {
                 let (mapper, docs, refused) = (mapper.clone(), docs.clone(), refused.clone());
-                let prepare = move || PreparedBatch::without(&mapper, docs, &refused);
+                let prepare = move || PreparedBatch::without(&mapper, docs, &refused, on_their_own);
                 tokio::task::spawn_blocking(prepare).await.map_err(Error::internal)?
             };
             if batch.missing.is_empty() {
@@ -703,6 +704,11 @@ impl IngestService {
             } else {
                 more.extend(batch.missing.iter().map(|(number, _)| (*number, growth::never_settled())));
             }
+            on_their_own |= !more.is_empty();
+            // What was refused before anything new came stays so: documents are
+            // taken in order.
+            let before = batch.items.iter().take(batch.missing[0].0).enumerate();
+            more.extend(before.filter_map(|(number, item)| Some((number, item.error.clone()?))));
             Arc::make_mut(&mut refused).extend(more);
         }
         unreachable!("there are only so many documents to refuse")
