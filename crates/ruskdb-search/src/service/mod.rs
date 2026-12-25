@@ -16,11 +16,14 @@ mod vocabulary;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
+use futures::future::BoxFuture;
 use parking_lot::Mutex;
-use ruskdb_common::{Error, FailedShard, IndexConfig, KeptSource, Problem, Result, StoredScripts};
+use ruskdb_common::{
+    Error, FailedShard, IndexConfig, KeptSource, MetricScripts, Problem, Result, StoredScripts,
+};
 use ruskdb_metastore::{Access, Expand, Manifest, Metastore, SplitMeta, Target, VersionsMeta, split_key};
 use ruskdb_split::{DeletedDocs, DocMapper, SplitCache, SplitDirectory, SplitNumbers, Versions, read_error};
 use ruskdb_storage::Storage;
@@ -208,7 +211,11 @@ struct Inner {
     /// How far scrolls have come, and what has been closed, by the key of
     /// the context.
     contexts_seen: moka::sync::Cache<String, contexts::Remembered>,
+    metric_rules: OnceLock<MetricRules>,
 }
+
+/// Finds out which scripts scripted metrics may have at the moment.
+pub type MetricRules = Box<dyn Fn() -> BoxFuture<'static, Result<MetricScripts>> + Send + Sync>;
 
 /// Which indexes a search is about: an expression, and how it is taken.
 #[derive(Debug, Clone, Copy)]
@@ -310,8 +317,15 @@ impl SearchService {
                 vocabularies: moka::future::Cache::builder().max_capacity(64).build(),
                 id_hashes: IdHashes::default(),
                 contexts_seen: contexts::Remembered::cache(),
+                metric_rules: OnceLock::new(),
             }),
         }
+    }
+
+    /// Restricts the scripts of scripted metrics, for good. Without rules any
+    /// may run.
+    pub fn restrict_metrics(&self, rules: MetricRules) {
+        let _ = self.inner.metric_rules.set(rules);
     }
 
     /// Drops every open split reader and every local split copy, so the
@@ -523,6 +537,16 @@ impl SearchService {
             true => self.inner.metastore.registry().read(self.inner.config.manifest_staleness).await,
             false => Ok(Arc::default()),
         }
+    }
+
+    /// Which scripts the scripted metrics of a request may have, if it has
+    /// any of these.
+    async fn metric_scripts_if(&self, has_metrics: bool) -> Result<Arc<MetricScripts>> {
+        Ok(Arc::new(match self.inner.metric_rules.get() {
+            _ if !has_metrics => return Ok(Arc::default()),
+            Some(rules) => rules().await?,
+            None => MetricScripts::All,
+        }))
     }
 
     /// The versions and sequence numbers in an open split of an index.

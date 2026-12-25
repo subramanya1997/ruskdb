@@ -5,7 +5,7 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use ruskdb_common::{Problem, Result, StoredScripts};
-use ruskdb_script::{Asked, Context, Env, Script, ScriptError};
+use ruskdb_script::{Asked, Context, Env, Script};
 
 use super::answer::Finishing;
 use super::options::{Options, refused};
@@ -26,15 +26,17 @@ pub(crate) struct Scripted {
 }
 
 impl Scripted {
-    pub fn parse(options: &Options<'_>, context: Context) -> Result<Self> {
-        let script = options.get("script").ok_or_else(|| options.lacks("script"))?;
-        let asked = Asked::read_field(options.kind(), "script", script)?;
-        Ok(Self { asked, context, compiled: OnceLock::new() })
+    pub fn new(asked: Asked, context: Context) -> Self {
+        Self { asked, context, compiled: OnceLock::new() }
     }
 
-    /// Whether it takes the scripts of the cluster.
-    pub fn is_stored(&self) -> bool {
-        self.asked.is_stored()
+    pub fn parse(options: &Options<'_>, context: Context) -> Result<Self> {
+        let asked = options.script("script")?.ok_or_else(|| options.lacks("script"))?;
+        Ok(Self::new(asked, context))
+    }
+
+    pub fn asked(&self) -> &Asked {
+        &self.asked
     }
 
     pub fn compile(&self, stored: &StoredScripts) -> Result<&Script> {
@@ -63,22 +65,28 @@ pub(crate) struct Runs<'a> {
 impl Runs<'_> {
     /// Runs the script once, with the parameters it came with and those that
     /// `set` adds.
-    pub fn with<T>(
+    pub fn with<T, E>(
         &mut self,
         set: impl FnOnce(&mut Env),
-        run: impl FnOnce(&mut Env) -> std::result::Result<T, Box<ScriptError>>,
-    ) -> Result<T> {
+        run: impl FnOnce(&mut Env) -> std::result::Result<T, E>,
+    ) -> Result<T>
+    where
+        Problem: From<E>,
+    {
         // One run may have changed them for the next.
         self.env.set_params(&self.asked.params);
         self.next(set, run)
     }
 
     /// The same with the parameters as the last run left them.
-    pub fn next<T>(
+    pub fn next<T, E>(
         &mut self,
         set: impl FnOnce(&mut Env),
-        run: impl FnOnce(&mut Env) -> std::result::Result<T, Box<ScriptError>>,
-    ) -> Result<T> {
+        run: impl FnOnce(&mut Env) -> std::result::Result<T, E>,
+    ) -> Result<T>
+    where
+        Problem: From<E>,
+    {
         self.pace.borrow_mut().step(self.mishap);
         if self.mishap.is_set() {
             return Err(refused(format!(

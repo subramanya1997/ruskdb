@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use ruskdb_common::{Problem, Result};
+use ruskdb_script::Asked;
 use serde_json::{Map, Value};
 use tantivy::SegmentReader;
 
@@ -16,7 +17,6 @@ use super::meter::Meters;
 use super::options::{Options, closest, refused, token, unparsable};
 use super::partial::Partial;
 use super::pipeline::Pipeline;
-use super::script::Scripted;
 use super::source::{Binding, Shape};
 use crate::leaf::SplitStats;
 use crate::request::SearchRequest;
@@ -134,9 +134,14 @@ pub(crate) trait Aggregation: Send + Sync {
         false
     }
 
-    /// The script that finishes its answers.
-    fn script(&self) -> Option<&Scripted> {
-        None
+    /// The scripts without which its answers cannot be finished.
+    fn scripts(&self) -> Vec<&Asked> {
+        Vec::new()
+    }
+
+    /// Whether the cluster may restrict which scripts it has.
+    fn is_scripted_metric(&self) -> bool {
+        false
     }
 
     /// What has to be counted among other documents than those the query

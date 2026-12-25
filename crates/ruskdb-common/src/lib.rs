@@ -23,7 +23,7 @@ pub use glob::glob;
 pub use kind::{FieldType, Kind, mapping_error};
 pub use mapping::{DOC_COUNT, Dynamic, FieldMapping, Leaf, METADATA, Mapping, Part, TIMESTAMP, java_text};
 pub use routing::Routing;
-pub use script::{ScriptSource, StoredScripts};
+pub use script::{MetricScripts, ScriptSource, StoredScripts};
 pub use shape::{names, parsing, token, unknown_key};
 pub use source::{KeptSource, SourceFilter, check_mode};
 

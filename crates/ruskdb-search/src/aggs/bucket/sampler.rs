@@ -290,6 +290,7 @@ const SAMPLED: &[&str] = &[
     "percentiles",
     "range",
     "rare_terms",
+    "scripted_metric",
     "significant_terms",
     "significant_text",
     "stats",

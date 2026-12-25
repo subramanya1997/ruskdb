@@ -547,6 +547,7 @@ fn resolve(
             (Body::Metric(numbers), _) if last => {
                 return match answer.numeric(property) {
                     Some(number) => Ok(Some(number)),
+                    None if answer.kind == "scripted_metric" => Err(no_number(&class_name(answer), name)),
                     None if property.is_none() && numbers.len() > 1 => Err(refused(format!(
                         "buckets_path must reference either a number value or a single value numeric metric \
                          aggregation, but [{name}] contains multiple values. Please specify which to use."

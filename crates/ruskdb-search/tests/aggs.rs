@@ -547,6 +547,90 @@ async fn scripts_compute_with_the_answers_of_others() {
     assert_eq!(scores, [0.25, 0.25]);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn scripts_measure_what_is_in_each_bucket() {
+    let cluster = TestCluster::new();
+    cluster.create_index(config("measured")).await;
+    let docs: Vec<Value> = (0..600u32)
+        .map(|n| json!({ "tag": format!("t{}", n * n % 23), "count": n * 7919 % 50, "price": n % 7, "note": "a" }))
+        .collect();
+    for some in docs.chunks(170) {
+        cluster.ingest_docs("measured", some).await.unwrap();
+    }
+    let measure = |more: Value| {
+        let mut scripts = json!({
+            "init_script": "state.sum = 0L; state.seen = [:]",
+            "map_script": "state.sum += doc.count.value * params.by; state.seen[doc.tag.value] = true",
+            "combine_script": "return ['sum': state.sum, 'seen': state.seen.keySet()]",
+            "reduce_script": "long sum = 0; def seen = new HashSet();
+                for (state in states) { sum += state.sum; seen.addAll(state.seen) }
+                return ['sum': sum, 'seen': seen.size()]",
+            "params": { "by": 2 },
+        });
+        scripts.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        json!({ "scripted_metric": scripts })
+    };
+    let subs = json!({
+        "it": measure(json!({})),
+        "sum": { "sum": { "field": "count" } }, "seen": { "cardinality": { "field": "tag" } },
+    });
+    let aggs = json!({
+        "all": { "global": {}, "aggs": subs },
+        "tags": { "terms": { "field": "tag", "size": 4, "min_doc_count": 0 }, "aggs": subs },
+        "best": { "terms": { "field": "tag", "size": 3, "order": { "sum": "desc" } }, "aggs": subs },
+        "steps": { "histogram": { "field": "count", "interval": 6 }, "aggs": subs },
+        "ranges": { "range": { "field": "price", "ranges": [{ "to": 3 }, { "from": 2 }] }, "aggs": subs },
+        "none": { "filter": { "term": { "tag": "nowhere" } }, "aggs": subs },
+    });
+    let answer = aggregate(&cluster, "measured", json!({ "range": { "price": { "gte": 2 } } }), aggs).await;
+    let mut checked = 0;
+    for (name, answer) in answer.as_object().unwrap() {
+        let buckets = answer.get("buckets").and_then(Value::as_array);
+        for bucket in buckets.map_or_else(|| vec![answer], |buckets| buckets.iter().collect()) {
+            let sum = bucket["sum"]["value"].as_f64().unwrap() as i64;
+            let expected = json!({ "value": { "sum": 2 * sum, "seen": bucket["seen"]["value"] } });
+            assert_eq!(bucket["it"], expected, "{name}: {bucket}");
+            checked += 1;
+        }
+    }
+    assert!(checked > 15, "{checked}");
+
+    // Scores are there for those who ask, and what never saw a document has
+    // the state that it began with.
+    let scored = measure(json!({
+        "map_script": "state.sum += (long) (_score * 10)", "combine_script": "return state.sum",
+        "reduce_script": "long all = 0; for (sum in states) { all += sum } return all",
+    }));
+    let query = json!({ "constant_score": { "filter": { "match_all": {} }, "boost": 0.5 } });
+    let answer = aggregate(&cluster, "measured", query, json!({ "it": scored })).await;
+    assert_eq!(answer["it"]["value"], 600 * 5);
+    let begun = measure(json!({ "combine_script": "return 'new'", "reduce_script": "return states" }));
+    let gaps = json!({ "field": "count", "interval": 10, "extended_bounds": { "min": 0, "max": 60 } });
+    let aggs = json!({
+        "it": begun, "gaps": { "histogram": gaps, "aggs": { "it": begun } },
+        "tags": { "terms": { "field": "tag", "min_doc_count": 0, "size": 1 }, "aggs": { "it": begun } },
+    });
+    let answer = aggregate(&cluster, "measured", json!({ "term": { "tag": "nowhere" } }), aggs).await;
+    assert_eq!(answer["it"]["value"], json!(["new"]));
+    assert_eq!(answer["tags"]["buckets"][0]["it"]["value"], json!(["new"]));
+    assert_eq!(answer["gaps"]["buckets"][6]["it"]["value"], json!([null]));
+
+    let search = async |more: Value| {
+        let body = json!({ "size": 0, "aggs": { "it": measure(more) } });
+        cluster.search("measured", body).await
+    };
+    for (wrong, kind) in [
+        (json!({ "reduce_script": "return states +" }), "script_exception"),
+        (json!({ "map_script": "state.sum += doc.nothing.value" }), "script_exception"),
+        (json!({ "combine_script": "state.me = state; return state" }), "illegal_argument_exception"),
+        (json!({ "map_script": { "source": "1", "params": { "by": 1 } } }), "illegal_argument_exception"),
+        (json!({ "map_script": "state.sum = new long[100000000].length" }), "script_exception"),
+    ] {
+        let Error::Problem(problem) = search(wrong.clone()).await.unwrap_err() else { panic!("{wrong}") };
+        assert_eq!(problem.cause.unwrap().kind, kind, "{wrong}");
+    }
+}
+
 /// A document that says it stands for three is in buckets as if it were
 /// there three times. Hits and numbers have it once.
 #[tokio::test(flavor = "multi_thread")]

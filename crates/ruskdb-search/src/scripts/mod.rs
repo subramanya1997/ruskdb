@@ -2,6 +2,7 @@
 //! an environment for each segment.
 
 mod host;
+mod metric;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -17,6 +18,7 @@ use tantivy::{DocId, SegmentReader};
 
 use self::host::Documents;
 pub(crate) use self::host::Fields;
+pub(crate) use self::metric::MetricReady;
 use crate::query::Occasion;
 use crate::query::mishap::Mishap;
 use crate::turn::Pace;

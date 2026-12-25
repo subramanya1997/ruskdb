@@ -61,6 +61,7 @@ mod json;
 mod lexer;
 mod map;
 mod meter;
+mod metric;
 mod mustache;
 mod ops;
 mod parser;
@@ -68,6 +69,7 @@ mod ready;
 mod record;
 mod regexes;
 mod request;
+mod sent;
 mod text;
 mod time;
 mod types;
@@ -77,13 +79,15 @@ mod walk;
 
 pub use context::Context;
 pub use docs::{Column, FieldKind, Host, Values};
-pub use env::{Env, Lang, MAX_SOURCE, Script, State, Statistics, Summary, TermStats, Token, compile};
+pub use env::{Env, Lang, MAX_SOURCE, Script, Statistics, Summary, TermStats, Token, compile};
 pub use error::{Explained, Position, ScriptError};
 pub use ir::Uses;
 pub use meter::Limits;
+pub use metric::{Given, Metric};
 pub use mustache::{Escape, Template};
 pub use request::{
     Asked, CONTENT_TYPE, FOR_TEMPLATES, JSON_CONTENT, TEMPLATES, Which, check_options, check_stored,
     compile_once,
 };
+pub use sent::Sent;
 pub use text::{java_double, java_float};

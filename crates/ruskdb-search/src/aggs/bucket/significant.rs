@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use ruskdb_common::{FieldType, Problem, Result};
+use ruskdb_script::Asked;
 use ruskdb_split::read_error;
 use serde_json::Value;
 use tantivy::schema::{Field, IndexRecordOption};
@@ -156,8 +157,8 @@ impl Aggregation for Significant {
         Ok(Partial::Keyed(Box::new(join_keyed(parts, subs)?)))
     }
 
-    fn script(&self) -> Option<&Scripted> {
-        self.heuristic.script()
+    fn scripts(&self) -> Vec<&Asked> {
+        self.heuristic.script().map(Scripted::asked).into_iter().collect()
     }
 
     fn wanted(&self) -> Option<Wanted> {
