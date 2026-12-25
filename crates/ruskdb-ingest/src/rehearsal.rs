@@ -21,7 +21,9 @@ impl Rehearsal {
     /// The fields of a document that would be left out for their values, or
     /// why it would be refused. No document sees the fields that another one
     /// brings.
-    pub fn write(&self, id: &str, raw: &str) -> Result<Vec<String>> {
+    pub fn write(&self, id: Option<&str>, raw: &str) -> Result<Vec<String>> {
+        // Documents of time series have ids of their own.
+        let id = id.unwrap_or(if self.mapper.series().is_some() { "" } else { "<n/a>" });
         let value = parse(raw)?;
         let built = self.mapper.build(id, raw, &value)?;
         if built.missing.is_empty() {

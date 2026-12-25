@@ -417,4 +417,8 @@ async fn pipelines_decide_about_the_time_of_a_document() {
     for (item, (doc, end)) in written["items"].as_array().unwrap().iter().zip(&docs) {
         assert!(item["create"]["_index"].as_str().unwrap().ends_with(end), "{doc} {item}");
     }
+    let source = json!({ "@timestamp": at(0), "when": at(45), "host": "c" });
+    let tried = json!({ "docs": [{ "_index": "m", "_source": source }] });
+    let tried = api.ok("POST", "/_ingest/_simulate", tried).await["docs"][0]["doc"].take();
+    assert_eq!((&tried["error"], &tried["_source"]["@timestamp"]), (&Value::Null, &json!(at(45))));
 }

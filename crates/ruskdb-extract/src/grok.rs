@@ -198,8 +198,14 @@ fn next_reference(pattern: &str) -> Option<(&str, Reference<'_>, &str)> {
     while let Some(at) = pattern[from..].find("%{") {
         let begin = from + at;
         let inner = &pattern[begin + 2..];
-        from = begin + 2;
         let Some(end) = inner.find('}') else { break };
+        // None of those before the last one can be right, as names have no
+        // braces.
+        if let Some(last) = inner[..end].rfind("%{") {
+            from = begin + 2 + last;
+            continue;
+        }
+        from = begin + 2 + end;
         let (name, field) = match inner[..end].split_once(':') {
             Some((name, field)) => (name, Some(field)),
             None => (&inner[..end], None),
@@ -305,6 +311,18 @@ mod tests {
                 assert!(made.is_ok(), "{name}: {}", made.unwrap_err());
             }
         }
+    }
+
+    #[test]
+    fn references_are_found_soon() {
+        let many = "%{".repeat(500_000);
+        let began = std::time::Instant::now();
+        assert!(next_reference(&(many.clone() + "}")).is_none());
+        let found = next_reference("%{a%{%{A:b} %{B}").unwrap();
+        assert_eq!((found.0, found.1.name, found.1.field, found.2), ("%{a%{", "A", Some("b"), " %{B}"));
+        assert_eq!(next_reference("%{a b}%{}%{B}").unwrap().0, "%{a b}%{}");
+        assert!(grok(&[&(many + "}")], &[]).is_err());
+        assert!(began.elapsed().as_secs() < 10);
     }
 
     #[test]
