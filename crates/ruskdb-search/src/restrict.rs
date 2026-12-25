@@ -6,9 +6,11 @@ use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
 
+use ruskdb_split::ID_FIELD;
 use tantivy::columnar::Column;
 use tantivy::index::SegmentId;
 use tantivy::query::{EnableScoring, Explanation, Query, Scorer, Weight};
+use tantivy::schema::IndexRecordOption;
 use tantivy::{DocId, DocSet, Score, SegmentReader, TERMINATED, TantivyError, Term};
 
 use crate::leaf::SplitStats;
@@ -16,14 +18,91 @@ use crate::leaf::SplitStats;
 /// The documents of each segment that count. Segments left out have none.
 pub(crate) type Ranges = HashMap<SegmentId, Range<DocId>>;
 
-/// One of `max` shares of the documents, which are told apart by a number
-/// they hold. The least counts where there are several, so that no document
-/// is in two shares. Those without one are in the first.
-#[derive(Debug, Clone, PartialEq)]
+/// Memory for the hashes of ids.
+const HASH_BYTES: u64 = 64 << 20;
+
+/// A hash of the `_id` of every document, by segment. Nothing but the
+/// dictionary of ids has them, which takes a while to read.
+#[derive(Clone)]
+pub(crate) struct IdHashes(moka::sync::Cache<SegmentId, Arc<Vec<u32>>>);
+
+impl Default for IdHashes {
+    fn default() -> Self {
+        let weight = |hashes: &Arc<Vec<u32>>| (hashes.len() * 4 + 64).min(u32::MAX as usize) as u32;
+        let cache = moka::sync::Cache::builder().max_capacity(HASH_BYTES);
+        Self(cache.weigher(move |_, hashes| weight(hashes)).build())
+    }
+}
+
+/// The same everywhere and always: shares that are asked for one at a time
+/// have to go together, whichever node they are asked of.
+fn hash_of(id: &[u8]) -> u32 {
+    let hash = id.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
+    });
+    (hash ^ (hash >> 32)) as u32
+}
+
+impl IdHashes {
+    fn of(&self, reader: &SegmentReader) -> tantivy::Result<Arc<Vec<u32>>> {
+        let read = || {
+            let mut hashes = vec![0; reader.max_doc() as usize];
+            let ids = reader.inverted_index(reader.schema().get_field(ID_FIELD)?)?;
+            let mut terms = ids.terms().stream()?;
+            while terms.advance() {
+                let hash = hash_of(terms.key());
+                let mut docs = ids.read_postings_from_terminfo(terms.value(), IndexRecordOption::Basic)?;
+                while docs.doc() != TERMINATED {
+                    hashes[docs.doc() as usize] = hash;
+                    docs.advance();
+                }
+            }
+            Ok(Arc::new(hashes))
+        };
+        self.0.try_get_with(reader.segment_id(), read).map_err(|e: Arc<TantivyError>| (*e).clone())
+    }
+}
+
+/// What documents are told apart by.
+#[derive(Clone)]
+pub(crate) enum ShareBy {
+    /// A number they hold. The least counts where there are several, so that
+    /// no document is in two shares. Those without one are in the first.
+    Column(String),
+    Id(IdHashes),
+}
+
+/// One of `max` shares of the documents.
+#[derive(Clone)]
 pub(crate) struct Share {
-    pub field: String,
+    pub by: ShareBy,
     pub id: u32,
     pub max: u32,
+}
+
+impl fmt::Debug for Share {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let by = match &self.by {
+            ShareBy::Column(name) => name,
+            ShareBy::Id(_) => ID_FIELD,
+        };
+        write!(f, "{} of {} by {by}", self.id, self.max)
+    }
+}
+
+/// The numbers that tell the documents of a segment apart.
+enum Numbers {
+    Column(Option<Column<u64>>),
+    Hashes(Arc<Vec<u32>>),
+}
+
+impl Numbers {
+    fn of(&self, doc: DocId) -> Option<u64> {
+        match self {
+            Self::Column(column) => column.as_ref().and_then(|column| column.values_for_doc(doc).min()),
+            Self::Hashes(hashes) => hashes.get(doc as usize).map(|hash| u64::from(*hash)),
+        }
+    }
 }
 
 impl Share {
@@ -122,8 +201,13 @@ impl Weight for RestrictedWeight {
         };
         let share = match &self.share {
             Some(share) => {
-                let column = reader.fast_fields().u64_lenient(&share.field)?;
-                Some((share.clone(), column.map(|(column, _)| column)))
+                let numbers = match &share.by {
+                    ShareBy::Column(name) => {
+                        Numbers::Column(reader.fast_fields().u64_lenient(name)?.map(|(column, _)| column))
+                    }
+                    ShareBy::Id(hashes) => Numbers::Hashes(hashes.of(reader)?),
+                };
+                Some((share.clone(), numbers))
             }
             None => None,
         };
@@ -153,7 +237,7 @@ struct RestrictedScorer {
     inner: Box<dyn Scorer>,
     end: DocId,
     min_score: Option<Score>,
-    share: Option<(Share, Option<Column<u64>>)>,
+    share: Option<(Share, Numbers)>,
 }
 
 impl RestrictedScorer {
@@ -164,9 +248,8 @@ impl RestrictedScorer {
                 self.inner.advance();
             }
         }
-        if let Some((share, column)) = &self.share {
-            let number = |doc| column.as_ref().and_then(|column| column.values_for_doc(doc).min());
-            while self.inner.doc() < self.end && !share.has(number(self.inner.doc())) {
+        if let Some((share, numbers)) = &self.share {
+            while self.inner.doc() < self.end && !share.has(numbers.of(self.inner.doc())) {
                 self.inner.advance();
             }
         }
