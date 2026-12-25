@@ -120,23 +120,17 @@ struct Tokens {
 }
 
 fn tokens_in(segments: &Segments<'_>, field: Field, sizes: Sizes) -> tantivy::Result<Tokens> {
-    let each = segments.each(|segment| {
-        Ok((segment.inverted_index(field)?.total_num_tokens(), shingles_of(segment, field, sizes)?))
-    })?;
-    Ok(Tokens {
-        words: each.iter().map(|(words, _)| words).sum(),
-        shingles: each.iter().map(|(_, n)| n).sum(),
-    })
+    let known = |segment: &SegmentReader| SHINGLES.get(&(segment.segment_id(), field, sizes));
+    let shingles = segments.recall(known, |segment| shingles_of(segment, field, sizes))?.iter().sum();
+    let words = segments.iter().map(|segment| Ok(segment.inverted_index(field)?.total_num_tokens()));
+    Ok(Tokens { words: words.sum::<tantivy::Result<_>>()?, shingles })
 }
+
+static SHINGLES: LazyLock<moka::sync::Cache<(SegmentId, Field, Sizes), u64>> =
+    LazyLock::new(|| moka::sync::Cache::builder().max_capacity(100_000).build());
 
 /// How many shingles all documents of a segment have in a field.
 fn shingles_of(segment: &SegmentReader, field: Field, sizes: Sizes) -> tantivy::Result<u64> {
-    static KNOWN: LazyLock<moka::sync::Cache<(SegmentId, Field, Sizes), u64>> =
-        LazyLock::new(|| moka::sync::Cache::builder().max_capacity(100_000).build());
-    let key = (segment.segment_id(), field, sizes);
-    if let Some(known) = KNOWN.get(&key) {
-        return Ok(known);
-    }
     // Documents with more words than a shingle have so many of each size
     // less a few, so the sum of their lengths is enough. Short lengths are
     // kept as they are, long ones only nearly.
@@ -157,7 +151,7 @@ fn shingles_of(segment: &SegmentReader, field: Field, sizes: Sizes) -> tantivy::
     let less = (sizes.min as f64 + sizes.max as f64 - 2.0) / 2.0;
     let of_long = kinds * (words as f64 - less * long as f64);
     let count = count.saturating_add(of_long.max(0.0) as u64);
-    KNOWN.insert(key, count);
+    SHINGLES.insert((segment.segment_id(), field, sizes), count);
     Ok(count)
 }
 
@@ -354,12 +348,21 @@ fn doc_freqs_in(segments: &Segments<'_>, words: &[(usize, Term)], sizes: Sizes) 
         if looked_at >= ENOUGH_LOOKED_AT {
             break;
         }
-        let each = segments.each(|segment| held_by(segment, shingle))?;
+        let words: Vec<Term> = shingle.iter().map(|(_, term)| term.clone()).collect();
+        let known = |segment: &SegmentReader| HELD.get(&(segment.segment_id(), words.clone()));
+        let each = segments.recall(known, |segment| {
+            let held = held_by(segment, &words)?;
+            HELD.insert((segment.segment_id(), words.clone()), held);
+            Ok(held)
+        })?;
         found.push(each.iter().map(|here| u64::from(here.documents)).sum());
         looked_at += each.iter().map(|here| u64::from(here.looked_at)).max().unwrap_or(0);
     }
     Ok(found)
 }
+
+static HELD: LazyLock<moka::sync::Cache<(SegmentId, Vec<Term>), Held>> =
+    LazyLock::new(|| moka::sync::Cache::builder().max_capacity(200_000).build());
 
 #[derive(Debug, Clone, Copy, Default)]
 struct Held {
@@ -369,15 +372,9 @@ struct Held {
 
 /// How many documents of a segment hold some words side by side. Where many
 /// hold all the words it is an estimate from the first of these.
-fn held_by(segment: &SegmentReader, words: &[(usize, Term)]) -> tantivy::Result<Held> {
-    static KNOWN: LazyLock<moka::sync::Cache<(SegmentId, Vec<Term>), Held>> =
-        LazyLock::new(|| moka::sync::Cache::builder().max_capacity(200_000).build());
-    let key = (segment.segment_id(), words.iter().map(|(_, term)| term.clone()).collect::<Vec<_>>());
-    if let Some(known) = KNOWN.get(&key) {
-        return Ok(known);
-    }
+fn held_by(segment: &SegmentReader, words: &[Term]) -> tantivy::Result<Held> {
     let mut all = Vec::with_capacity(words.len());
-    for term in &key.1 {
+    for term in words {
         match postings(segment, term, IndexRecordOption::WithFreqsAndPositions)? {
             Some(postings) => all.push(postings),
             None => return Ok(Held::default()),
@@ -410,7 +407,6 @@ fn held_by(segment: &SegmentReader, words: &[(usize, Term)]) -> tantivy::Result<
         held.documents += u32::from(first.iter().any(side_by_side));
         doc += 1;
     }
-    KNOWN.insert(key, held);
     Ok(held)
 }
 

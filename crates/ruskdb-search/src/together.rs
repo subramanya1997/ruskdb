@@ -398,10 +398,24 @@ impl<'a> Segments<'a> {
         self.open.map_or(self.searcher, |open| &open.own)
     }
 
+    /// What is known of each segment, or else comes out of `work`. Threads
+    /// are only woken if there is something to work out.
+    pub fn recall<R: Send>(
+        &self,
+        known: impl Fn(&SegmentReader) -> Option<R> + Sync + Send,
+        work: impl Fn(&SegmentReader) -> tantivy::Result<R> + Sync + Send,
+    ) -> tantivy::Result<Vec<R>> {
+        match self.readers.iter().map(|reader| known(reader)).collect() {
+            Some(all) => Ok(all),
+            None => self.each(|segment| known(segment).map_or_else(|| work(segment), Ok)),
+        }
+    }
+
     /// Does `work` in each segment, in several at a time if they are those
     /// of several splits. Once the time of the search is up, it leaves out
-    /// the rest: nothing more will be found with what they say. The thread keeps its turn at the cores, as the
-    /// others that have one may be waiting for what this comes to.
+    /// the rest: nothing more will be found with what they say. The thread
+    /// keeps its turn at the cores, as the others that have one may be
+    /// waiting for what this comes to.
     pub fn each<R: Send>(
         &self,
         work: impl Fn(&SegmentReader) -> tantivy::Result<R> + Sync + Send,
@@ -411,6 +425,9 @@ impl<'a> Segments<'a> {
             open.mishap.look_at(Instant::now());
             (!open.mishap.is_set()).then(|| work(reader))
         };
-        open.own.pool.install(|| self.readers.par_iter().filter_map(in_time).collect())
+        match self.readers.len() {
+            0 | 1 => self.readers.iter().filter_map(in_time).collect(),
+            _ => open.own.pool.install(|| self.readers.par_iter().filter_map(in_time).collect()),
+        }
     }
 }

@@ -152,18 +152,12 @@ impl Near {
         // Segments never change, so what a word expands to in one is worked
         // out once and remembered.
         let key = |segment: &SegmentReader| (segment.segment_id(), field, typed.clone(), self.reach);
-        let known: Option<Vec<_>> = segments.iter().map(|segment| SEGMENT_WORDS.get(&key(segment))).collect();
-        let by_segment = match known {
-            Some(known) => known,
-            None => segments.each(|segment| {
-                if let Some(words) = SEGMENT_WORDS.get(&key(segment)) {
-                    return Ok(words);
-                }
-                let words = Arc::new(self.closest(segment, &typed)?);
-                SEGMENT_WORDS.insert(key(segment), words.clone());
-                Ok(words)
-            })?,
-        };
+        let known = |segment: &SegmentReader| SEGMENT_WORDS.get(&key(segment));
+        let by_segment = segments.recall(known, |segment| {
+            let words = Arc::new(self.closest(segment, &typed)?);
+            SEGMENT_WORDS.insert(key(segment), words.clone());
+            Ok(words)
+        })?;
         // Word to (edits, documents holding it).
         let mut found: HashMap<String, (usize, u64)> = HashMap::new();
         for words in by_segment {
