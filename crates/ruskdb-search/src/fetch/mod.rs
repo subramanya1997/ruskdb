@@ -488,13 +488,12 @@ impl Fetcher {
         opened: &mut Opened,
         hit: &mut Hit,
     ) -> Result<()> {
-        let Some((root, path, _)) = &self.objects else { return Ok(()) };
         let (doc, segment) =
             (candidate.doc.doc_id, split.searcher().segment_reader(candidate.doc.segment_ord));
         if let Some(object) = object {
             let made = self.made(segment, doc, opened)?;
             let mut holds = |query: &Arc<dyn Query>| opened.holds(query, split.searcher(), candidate.doc);
-            self.read_object(root, path, object, made, doc, &mut holds, hit)?;
+            self.read_object(object, made, doc, &mut holds, hit)?;
         } else if self.with_source && source.is_known() {
             hit.source = Some(RawValue::from_string("{}".into()).map_err(Error::internal)?);
         }
@@ -512,14 +511,13 @@ impl Fetcher {
 
     fn read_object(
         &self,
-        root: &QueryContext,
-        path: &str,
         object: &Map<String, Value>,
         made: Made,
         doc: DocId,
         holds: &mut Holds<'_>,
         hit: &mut Hit,
     ) -> Result<()> {
+        let Some((root, path, _)) = &self.objects else { return Ok(()) };
         // Fields have their full names, in filters as well.
         let raw = wrapped(path, object).to_string();
         let held = Held::new(Some(&raw), None).with(made.marked);

@@ -111,7 +111,7 @@ impl Node {
     /// rest of the path starts. Without any it is all there is.
     fn innermost(&self, path: &str) -> (&Self, usize) {
         let around = path.match_indices('.').filter_map(|(at, _)| Some((self.find(&path[..at])?, at + 1)));
-        around.filter(|(node, _)| node.nested).last().unwrap_or((self, 0))
+        around.rev().find(|(node, _)| node.nested).unwrap_or((self, 0))
     }
 
     /// Takes over what the mapping says about objects and copies.
