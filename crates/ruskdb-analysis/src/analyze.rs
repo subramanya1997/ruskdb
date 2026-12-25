@@ -121,6 +121,26 @@ impl Analyzer {
         Ok(stage)
     }
 
+    /// How many words a text has once every filter is done with it. With
+    /// `gaps`, those that were taken out count as well.
+    pub fn count(&self, text: &str, gaps: bool) -> Result<usize> {
+        let limits = Limits { tokens: usize::MAX, chars: usize::MAX };
+        let source = Source::new(self, text, &limits, &mut |_, _| {})?;
+        let mut tokens = self.tokenize(&source)?;
+        for filter in &self.0.parts.filters {
+            may_make(filter.part.makes(&tokens))?;
+            tokens = filter.part.apply(tokens);
+            check(&tokens)?;
+        }
+        if gaps {
+            return Ok(tokens.end);
+        }
+        let mut places: Vec<usize> = tokens.list.iter().map(|token| token.position).collect();
+        places.sort_unstable();
+        places.dedup();
+        Ok(places.len())
+    }
+
     /// The tokens after every step. The texts follow each other without a
     /// gap here, as they do in Elasticsearch.
     pub fn explain(&self, texts: &[String], limits: &Limits) -> Result<Analysis> {
