@@ -110,7 +110,8 @@ Goal: relevance features a search product needs, all changeable without reindexi
 - [x] Tokens at one position (a word and its shingles or prefixes) scored as one word
 - [x] A real catalogue's Elasticsearch mapping (61 fields, 90 sub-fields, 24 analyzers) imports unchanged
 - [ ] Synonym sets stored in the bucket with a `_synonyms` API, so they change without recreating the index
-- [ ] Light English stemmer (the standard one stands in for it); other stop-word sets than English
+- [x] The English stemmers Elasticsearch has (`light_english`, `minimal_english`, `possessive_english`, `porter2`), word for word the same; an index with a stemmed field built before this has to be loaded again
+- [ ] Light stemmers of other languages (refused); other stop-word sets than English
 - [x] Sub-fields that index the same words share storage; shingle and edge n-gram filters answered from positions at query time (no extra tokens indexed, so field length is not inflated either)
 - [x] Index format 2 for new indexes: documents compressed with zstd, keywords without norms, keyword sub-fields without columns, whole-value text without positions
 - [x] `_disk_usage`: bytes per field and kind of data
@@ -119,6 +120,7 @@ Goal: relevance features a search product needs, all changeable without reindexi
 - [ ] Index-time synonyms; an `_analyze` endpoint
 - [x] `fuzzy` and `fuzziness`, `match_phrase` with slop, `match_phrase_prefix`, `multi_match`, `dis_max`, `constant_score`
 - [x] Fuzzy matches scored like the words they expand to, with blended frequencies, cached per segment
+- [x] Words within reach of a typo found from memory (a word never looked up before: 18.7 to 2.8 ms for a part number across four fields)
 - [x] Highlighting and field boosts (`boost` on clauses, `name^3` in `multi_match`)
 - [x] Known-item relevance eval against Elasticsearch on real product data (`scripts/relevance-eval.py`): recall@10 0.83 against 0.84 with the same queries
 - [ ] `cross_fields` that blends words across fields (treated as `most_fields` today); `prefix_length` for fuzzy

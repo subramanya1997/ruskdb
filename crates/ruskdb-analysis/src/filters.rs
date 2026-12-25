@@ -6,7 +6,7 @@ use ruskdb_common::Result;
 use serde_json::Value;
 use unicode_normalization::UnicodeNormalization;
 
-use crate::{Token, bad, flag, number, strings};
+use crate::{Token, bad, english, flag, number, strings};
 
 /// Elasticsearch's `_english_` stop words.
 const ENGLISH_STOP_WORDS: &[&str] = &[
@@ -34,7 +34,7 @@ pub(crate) enum Filter {
     /// Accented letters to their plain ASCII form.
     AsciiFolding,
     Stop(HashSet<String>),
-    Stemmer(rust_stemmers::Algorithm),
+    Stemmer(Stemmer),
     /// Keep tokens whose length in characters is within the bounds.
     Length {
         min: usize,
@@ -59,6 +59,63 @@ pub(crate) enum Filter {
         preserve_original: bool,
     },
     WordDelimiter(WordDelimiter),
+}
+
+/// How words lose their endings.
+pub(crate) enum Stemmer {
+    Snowball(rust_stemmers::Algorithm),
+    /// Gives nothing when the word stays as it is.
+    English(fn(&str) -> Option<String>),
+}
+
+impl Stemmer {
+    /// The stemmer Elasticsearch uses for a filter of this kind. One that
+    /// is not here is refused: another in its place would quietly find
+    /// other documents.
+    fn build(name: &str, kind: &str, def: &Value) -> Result<Self> {
+        use rust_stemmers::Algorithm;
+        let language = def.get("language").or_else(|| def.get("name")).and_then(Value::as_str);
+        let language = match (kind, language) {
+            ("porter_stem", _) => "porter".to_string(),
+            ("kstem", _) => "light_english".to_string(),
+            ("snowball", None) => "porter2".to_string(),
+            (_, None) => "porter".to_string(),
+            // The snowball filter's English is what the other calls porter2.
+            ("snowball", Some(language)) if language.eq_ignore_ascii_case("english") => "porter2".to_string(),
+            // Its Porter differs from the other's in rare words.
+            ("snowball", Some(language)) if language.eq_ignore_ascii_case("porter") => {
+                return Err(bad(format!("filter [{name}]: use a [stemmer] filter for language [porter]")));
+            }
+            (_, Some(language)) => language.to_ascii_lowercase(),
+        };
+        let algorithm = match language.as_str() {
+            "english" | "porter" => return Ok(Self::English(english::porter)),
+            "light_english" | "lightenglish" | "kstem" => return Ok(Self::English(english::kstem)),
+            "minimal_english" | "minimalenglish" => return Ok(Self::English(english::minimal)),
+            "possessive_english" | "possessiveenglish" => return Ok(Self::English(english::possessive)),
+            "porter2" => return Ok(Self::English(english::porter2)),
+            "arabic" => Algorithm::Arabic,
+            "danish" => Algorithm::Danish,
+            "dutch" => Algorithm::Dutch,
+            "finnish" => Algorithm::Finnish,
+            "french" => Algorithm::French,
+            "german" | "german2" => Algorithm::German,
+            "hungarian" => Algorithm::Hungarian,
+            "italian" => Algorithm::Italian,
+            "norwegian" => Algorithm::Norwegian,
+            "portuguese" => Algorithm::Portuguese,
+            "romanian" => Algorithm::Romanian,
+            "russian" => Algorithm::Russian,
+            "spanish" => Algorithm::Spanish,
+            "swedish" => Algorithm::Swedish,
+            "tamil" => Algorithm::Tamil,
+            "turkish" => Algorithm::Turkish,
+            other => {
+                return Err(bad(format!("filter [{name}]: stemmer language [{other}] is not supported")));
+            }
+        };
+        Ok(Self::Snowball(algorithm))
+    }
 }
 
 impl Filter {
@@ -92,36 +149,7 @@ impl Filter {
                 Filter::Stop(words)
             }
             "stemmer" | "porter_stem" | "kstem" | "snowball" => {
-                use rust_stemmers::Algorithm;
-                let language = def
-                    .get("language")
-                    .or_else(|| def.get("name"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("english")
-                    .to_ascii_lowercase();
-                Filter::Stemmer(match language.trim_start_matches("light_").trim_start_matches("minimal_") {
-                    // The light and minimal English stemmers are stood in
-                    // for by the standard one, which cuts a little deeper.
-                    "english" | "porter" | "porter2" | "possessive_english" | "lovins" | "kstem" => {
-                        Algorithm::English
-                    }
-                    "french" => Algorithm::French,
-                    "german" | "german2" => Algorithm::German,
-                    "spanish" => Algorithm::Spanish,
-                    "italian" => Algorithm::Italian,
-                    "portuguese" => Algorithm::Portuguese,
-                    "dutch" => Algorithm::Dutch,
-                    "swedish" => Algorithm::Swedish,
-                    "norwegian" => Algorithm::Norwegian,
-                    "danish" => Algorithm::Danish,
-                    "finnish" => Algorithm::Finnish,
-                    "russian" => Algorithm::Russian,
-                    other => {
-                        return Err(bad(format!(
-                            "filter [{name}]: stemmer language [{other}] is not supported"
-                        )));
-                    }
-                })
+                Filter::Stemmer(Stemmer::build(name, kind, def)?)
             }
             "length" => Filter::Length { min: number(def, "min", 0)?, max: number(def, "max", usize::MAX)? },
             "truncate" => Filter::Truncate(number(def, "length", 10)?),
@@ -195,9 +223,16 @@ impl Filter {
             Filter::Reverse => each(&mut tokens, &|t| t.chars().rev().collect()),
             Filter::AsciiFolding => each(&mut tokens, &fold),
             Filter::Stop(words) => tokens.retain(|t| !words.contains(&t.text)),
-            Filter::Stemmer(algorithm) => {
+            Filter::Stemmer(Stemmer::Snowball(algorithm)) => {
                 let stemmer = rust_stemmers::Stemmer::create(*algorithm);
                 each(&mut tokens, &|t| stemmer.stem(t).into_owned());
+            }
+            Filter::Stemmer(Stemmer::English(stem)) => {
+                for token in &mut tokens {
+                    if let Some(stem) = stem(&token.text) {
+                        token.text = stem;
+                    }
+                }
             }
             Filter::Length { min, max } => tokens.retain(|t| (*min..=*max).contains(&t.text.chars().count())),
             Filter::Truncate(length) => each(&mut tokens, &|t| t.chars().take(*length).collect()),

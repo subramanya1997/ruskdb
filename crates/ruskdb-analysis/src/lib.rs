@@ -10,6 +10,7 @@
 //! indexed, so editing a synonym list does not require rewriting splits.
 
 mod chars;
+mod english;
 mod filters;
 mod synonyms;
 mod tantivy_adapter;
@@ -80,6 +81,21 @@ fn strings(def: &Value, key: &str) -> Result<Vec<String>> {
             })
             .collect(),
         Some(other) => Err(bad(format!("analysis setting [{key}] must be a list of strings, got {other}"))),
+    }
+}
+
+/// The entries of a list of filters: names, or definitions given in place.
+fn named_or_inline(def: &Value, key: &str) -> Result<Vec<(String, Option<Value>)>> {
+    match def.get(key) {
+        Some(Value::Array(items)) if items.iter().any(Value::is_object) => items
+            .iter()
+            .map(|item| match (item, item.get("type")) {
+                (Value::String(name), _) => Ok((name.clone(), None)),
+                (_, Some(Value::String(kind))) => Ok((kind.clone(), Some(item.clone()))),
+                _ => Err(bad(format!("[{key}] entries must be names or definitions with a [type]"))),
+            })
+            .collect(),
+        _ => Ok(strings(def, key)?.into_iter().map(|name| (name, None)).collect()),
     }
 }
 
@@ -241,7 +257,10 @@ impl Registry {
             "keyword" => serde_json::json!({ "tokenizer": "keyword" }),
             "stop" => serde_json::json!({ "tokenizer": "letter", "filter": ["lowercase", "stop"] }),
             "english" => {
-                serde_json::json!({ "tokenizer": "standard", "filter": ["lowercase", "stop", "stemmer"] })
+                serde_json::json!({
+                    "tokenizer": "standard",
+                    "filter": [{ "type": "stemmer", "language": "possessive_english" }, "lowercase", "stop", "stemmer"]
+                })
             }
             _ => return Err(bad(format!("analyzer [{name}] is not defined"))),
         };
@@ -287,8 +306,8 @@ impl Registry {
         }
         let mut filters = Vec::new();
         let mut synonym_rules: Vec<String> = Vec::new();
-        for filter in strings(def, "filter").map_err(context)? {
-            let filter_def = self.config.filter.get(&filter);
+        for (filter, inline) in named_or_inline(def, "filter").map_err(context)? {
+            let filter_def = inline.as_ref().or_else(|| self.config.filter.get(&filter));
             let kind = filter_def.and_then(|d| d.get("type")).and_then(Value::as_str).unwrap_or(&filter);
             if matches!(kind, "synonym" | "synonym_graph") {
                 let def = filter_def

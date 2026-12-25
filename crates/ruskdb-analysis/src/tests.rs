@@ -1,5 +1,5 @@
 use ruskdb_common::AnalysisConfig;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::{Piece, Registry};
 
@@ -21,7 +21,7 @@ fn built_in_analyzers() {
     );
     assert_eq!(words(&r, "whitespace", "Ball-Valve  1/2"), ["Ball-Valve", "1/2"]);
     assert_eq!(words(&r, "keyword", "Ball Valve"), ["Ball Valve"]);
-    assert_eq!(words(&r, "english", "the valves are fitted"), ["valv", "fit"]);
+    assert_eq!(words(&r, "english", "the plumber\u{2019}s valves are fitted"), ["plumber", "valv", "fit"]);
     assert!(r.analyzer("nope").is_err());
 }
 
@@ -54,7 +54,7 @@ fn filters() {
             "prefixes": { "tokenizer": "grams" }
         }
     }));
-    assert_eq!(words(&r, "stemmed", "The Fittings for 2 inch pipes"), ["fit", "2", "pipe"]);
+    assert_eq!(words(&r, "stemmed", "The Fittings for 2 inch pipes"), ["fitting", "2", "pipes"]);
     assert_eq!(words(&r, "typing", "Café pipe"), ["ca", "caf", "cafe", "pi", "pip", "pipe"]);
     assert_eq!(
         words(&r, "phrases", "brass ball valve"),
@@ -174,4 +174,72 @@ fn normalizers_and_errors() {
                            "analyzer": { "a": { "tokenizer": "standard", "char_filter": ["c"] } } }))
         .contains("invalid pattern")
     );
+}
+
+/// Each stem is what Lucene 10.5 gives for the word.
+#[test]
+fn english_stems() {
+    let text = "couplings unions schedules conditioning fittings galvanized unthreaded crosses calories \
+                flies aided aging happily militarily capacity flexibility productivity resignation \
+                complication definition organizer carrier bibliographical optimal injunctive determinative \
+                disappearance adherence efficiency compensable canonic darkness terrorism agreement baggers \
+                heuristically probably relational generously analogy dying kitty's added skis";
+    let stems = |filter: Value| {
+        let r = registry(json!({
+            "filter": { "stems": filter },
+            "analyzer": { "stemmed": { "tokenizer": "whitespace", "filter": ["stems"] } }
+        }));
+        words(&r, "stemmed", text).join(" ")
+    };
+    let named = |language: &str| stems(json!({ "type": "stemmer", "language": language }));
+    assert_eq!(
+        named("light_english"),
+        "coupling union schedule condition fitting galvanize unthreaded cross calorie flies \
+         aid age happily military capacity flexible productivity resignation complication \
+         definition organize carrier bibliography optimum injunction determine disappearance \
+         adherence efficiency compensate canonical dark terrorism agreement bag heuristic \
+         probably relational generous analogy die kitty's add ski"
+    );
+    assert_eq!(
+        named("english"),
+        "coupl union schedul condit fit galvan unthread cross calori fli aid ag happili \
+         militarili capac flexibl product resign complic definit organ carrier bibliograph \
+         optim injunct determin disappear adher effici compens canon dark terror agreement \
+         bagger heurist probabl relat gener analog dy kitty' ad ski"
+    );
+    assert_eq!(
+        named("porter2"),
+        "coupl union schedul condit fit galvan unthread cross calori fli aid age happili \
+         militarili capac flexibl product resign complic definit organ carrier bibliograph \
+         optim injunct determin disappear adher effici compens canon dark terror agreement \
+         bagger heurist probabl relat generous analog die kitti add ski"
+    );
+    assert_eq!(
+        named("minimal_english"),
+        "coupling union schedule conditioning fitting galvanized unthreaded crosse calory fly \
+         aided aging happily militarily capacity flexibility productivity resignation \
+         complication definition organizer carrier bibliographical optimal injunctive \
+         determinative disappearance adherence efficiency compensable canonic darkness \
+         terrorism agreement bagger heuristically probably relational generously analogy \
+         dying kitty' added ski"
+    );
+    assert_eq!(
+        named("possessive_english"),
+        "couplings unions schedules conditioning fittings galvanized unthreaded crosses \
+         calories flies aided aging happily militarily capacity flexibility productivity \
+         resignation complication definition organizer carrier bibliographical optimal \
+         injunctive determinative disappearance adherence efficiency compensable canonic \
+         darkness terrorism agreement baggers heuristically probably relational generously \
+         analogy dying kitty added skis"
+    );
+    assert_eq!(named("kstem"), named("light_english"));
+    assert_eq!(stems(json!({ "type": "snowball" })), named("porter2"));
+    assert_eq!(stems(json!({ "type": "stemmer" })), named("english"));
+    // Not another stemmer in its place.
+    let unknown = AnalysisConfig {
+        filter: [("x".to_string(), json!({ "type": "stemmer", "language": "light_french" }))].into(),
+        analyzer: [("a".to_string(), json!({ "tokenizer": "standard", "filter": ["x"] }))].into(),
+        ..Default::default()
+    };
+    assert!(Registry::new(&unknown).is_err());
 }
