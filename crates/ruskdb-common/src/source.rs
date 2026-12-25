@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use serde_json::{Map, Value, value::RawValue};
 
 use crate::{Error, IndexConfig, Problem, Result, glob, java_text, mapping_error};
-use crate::{names, parsing, token, unknown_key};
+use crate::{flag, names, parsing, token, unknown_key};
 
 /// Patterns that the mapping may have for what is kept, and bytes in each.
 /// Every field of every document is held against them.
@@ -48,10 +48,14 @@ impl KeptSource {
             let patterns = option(name).and_then(Value::as_array).into_iter().flatten();
             patterns.filter_map(|pattern| pattern.as_str().map(str::to_owned)).collect()
         };
-        let filter = SourceFilter { includes: patterns("includes"), excludes: patterns("excludes") };
-        match filter.includes.is_empty() && filter.excludes.is_empty() {
-            true => Self::Whole,
-            false => Self::Part(filter),
+        let filter = SourceFilter {
+            includes: patterns("includes"),
+            excludes: patterns("excludes"),
+            ..SourceFilter::default()
+        };
+        match filter.chooses() {
+            true => Self::Part(filter),
+            false => Self::Whole,
         }
     }
 
@@ -160,6 +164,9 @@ pub struct SourceFilter {
     /// Empty keeps every field that is not excluded.
     pub includes: Vec<String>,
     pub excludes: Vec<String>,
+    /// Whether to leave out vectors that are not named; if nothing is said it
+    /// depends on the index.
+    pub exclude_vectors: Option<bool>,
 }
 
 impl SourceFilter {
@@ -175,19 +182,27 @@ impl SourceFilter {
                         ("excludes" | "exclude", Value::Array(_) | Value::String(_)) => {
                             filter.excludes = names(key, value)?;
                         }
+                        ("exclude_vectors", Value::Bool(_) | Value::String(_)) => {
+                            filter.exclude_vectors = Some(flag(key, value)?);
+                        }
                         _ => return Err(unknown_key(key, value)),
                     }
                 }
                 Ok(filter)
             }
             Value::Array(_) | Value::String(_) => {
-                Ok(Self { includes: names("_source", value)?, excludes: Vec::new() })
+                Ok(Self { includes: names("_source", value)?, ..Self::default() })
             }
             other => Err(parsing(format!(
                 "Expected one of [VALUE_BOOLEAN, VALUE_STRING, START_ARRAY, START_OBJECT] but found [{}]",
                 token(other)
             ))),
         }
+    }
+
+    /// Whether it names any fields.
+    pub fn chooses(&self) -> bool {
+        !self.includes.is_empty() || !self.excludes.is_empty()
     }
 
     /// The wanted fields of a document given as JSON text.

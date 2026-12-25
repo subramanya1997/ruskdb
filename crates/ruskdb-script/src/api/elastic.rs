@@ -2,8 +2,8 @@
 //! their scripts.
 
 use super::Builder;
-use super::score::{self, Vectors};
-use crate::elastic::{GeoPoint, IpAddress, Vector};
+use super::vectors::{Elements, Measure, of_method};
+use crate::elastic::{GeoBox, GeoPoint, IpAddress, Vector};
 use crate::error::{Result, illegal_argument, null_pointer};
 use crate::ops::wrong_class;
 use crate::record::Record;
@@ -29,6 +29,14 @@ fn install_values(b: &mut Builder) {
         .method("double getLat()", |_, a| Ok(Value::Double(point(&a[0])?.lat)))
         .method("double getLon()", |_, a| Ok(Value::Double(point(&a[0])?.lon)));
 
+    fn corner(value: &Value, which: fn(&GeoBox) -> GeoPoint) -> Result {
+        let found = value.as_obj().ok_or_else(|| wrong_class(value, ty::class(types::GEO_BOX)))?;
+        Ok(Value::obj(which(found)))
+    }
+    b.class(types::GEO_BOX)
+        .method("GeoPoint topLeft()", |_, a| corner(&a[0], |found| found.top_left))
+        .method("GeoPoint bottomRight()", |_, a| corner(&a[0], |found| found.bottom_right));
+
     fn address(value: &Value) -> Result<&IpAddress> {
         value.as_obj().ok_or_else(|| wrong_class(value, ty::class(types::IP_ADDRESS)))
     }
@@ -53,30 +61,28 @@ fn install_vector(b: &mut Builder) {
         if own.numbers.is_empty() { Err(crate::docs::no_vector()) } else { Ok(own) }
     }
     macro_rules! compared {
-        ($members:expr, $($name:literal $run:path)*) => {
+        ($members:expr, $($name:literal $measure:ident)*) => {
             $members$(.method(concat!("double ", $name, "(Object)"), |_, a| {
                 let own = present(&a[0])?;
-                if let other @ Value::Str(_) = &a[1] {
-                    return Err(illegal_argument(format!(
-                        "Cannot use vector [{}] with class [{}] as query vector",
-                        other.to_text()?,
-                        other.class_name()
-                    )));
-                }
-                let query = score::query(&a[1], Some(own.numbers.len()), own.bytes)?;
-                let length = score::magnitude(&query) as f32;
-                $run(Vectors { query: &query, length, own: &own.numbers, bytes: own.bytes }).map(Value::Double)
+                let query = of_method(Measure::$measure, &a[1], own.numbers.len(), own.elements)?;
+                Measure::$measure.of(&query, &own.numbers, own.elements).map(Value::Double)
             }))*
         };
     }
     compared! {
         b.class(types::DENSE_VECTOR),
-        "cosineSimilarity" score::cosine "dotProduct" score::dot "l1Norm" score::l1 "l2Norm" score::l2
+        "cosineSimilarity" Cosine "dotProduct" Dot "l1Norm" L1 "l2Norm" L2
     }
-    .constant("DenseVector EMPTY", || Value::obj(Vector { numbers: Box::default(), bytes: false }))
-    .method("int getDims()", |_, a| Ok(Value::Int(present(&a[0])?.numbers.len() as i32)))
+    .constant("DenseVector EMPTY", || {
+        Value::obj(Vector { numbers: Box::default(), elements: Elements::Floats })
+    })
+    .method("int getDims()", |_, a| {
+        let own = present(&a[0])?;
+        Ok(Value::Int(own.elements.dims(own.numbers.len()) as i32))
+    })
     .method("float getMagnitude()", |_, a| {
-        Ok(Value::Float(score::magnitude(&present(&a[0])?.numbers) as f32))
+        let own = present(&a[0])?;
+        Ok(Value::Float(own.elements.magnitude(&own.numbers)))
     })
     .method("float[] getVector()", |_, a| {
         let numbers = present(&a[0])?.numbers.iter().map(|number| Value::Float(*number)).collect();

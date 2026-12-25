@@ -23,6 +23,7 @@ use super::similarity::{FieldStats, Similarity, lengths};
 use crate::describe::value_of;
 use crate::phrase::{PrunedPhraseQuery, catch_up};
 use crate::term::{CachedTermQuery, postings};
+use crate::together::{Choice, Segments, Together};
 
 /// How many words the shingles of a field have.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -54,9 +55,14 @@ impl Sizes {
 struct Shingled {
     field: Field,
     sizes: Sizes,
+    tokens: Choice<Tokens>,
 }
 
 impl Shingled {
+    fn new(field: Field, sizes: Sizes, splits: &Arc<Together>) -> Self {
+        Self { field, sizes, tokens: splits.for_scores() }
+    }
+
     fn statistics<'a>(&'a self, searcher: &'a Searcher, inner: &'a dyn Bm25StatisticsProvider) -> Longer<'a> {
         Longer { inner, searcher, of: self }
     }
@@ -70,8 +76,13 @@ pub(crate) struct ShingledQuery {
 }
 
 impl ShingledQuery {
-    pub fn boxed(field: Field, sizes: Sizes, inner: Box<dyn Query>) -> Box<dyn Query> {
-        Box::new(Self { of: Shingled { field, sizes }, inner: inner.into() })
+    pub fn boxed(
+        field: Field,
+        sizes: Sizes,
+        inner: Box<dyn Query>,
+        splits: &Arc<Together>,
+    ) -> Box<dyn Query> {
+        Box::new(Self { of: Shingled::new(field, sizes, splits), inner: inner.into() })
     }
 
     pub fn inner(&self) -> &dyn Query {
@@ -106,8 +117,9 @@ impl Bm25StatisticsProvider for Longer<'_> {
         if field != self.of.field {
             return Ok(tokens);
         }
-        // They may be those of more documents than are searched here.
-        let Tokens { words, shingles } = tokens_in(self.searcher, field, self.of.sizes)?;
+        let count = |segments: &Segments<'_>| tokens_in(segments, field, self.of.sizes);
+        let Tokens { words, shingles } = *self.of.tokens.of(self.searcher, count)?;
+        // They may be those of other indexes too, which are not looked at.
         Ok(tokens + (tokens as f64 * shingles as f64 / words.max(1) as f64).round() as u64)
     }
 
@@ -121,29 +133,24 @@ impl Bm25StatisticsProvider for Longer<'_> {
 }
 
 /// How many tokens a field has.
+#[derive(Debug)]
 struct Tokens {
     words: u64,
     shingles: u64,
 }
 
-/// Counts what a searcher has. More of them add up.
-fn tokens_in(searcher: &Searcher, field: Field, sizes: Sizes) -> tantivy::Result<Tokens> {
-    let mut tokens = Tokens { words: 0, shingles: 0 };
-    for segment in searcher.segment_readers() {
-        tokens.words += segment.inverted_index(field)?.total_num_tokens();
-        tokens.shingles += shingles_of(segment, field, sizes)?;
-    }
-    Ok(tokens)
+fn tokens_in(segments: &Segments<'_>, field: Field, sizes: Sizes) -> tantivy::Result<Tokens> {
+    let known = |segment: &SegmentReader| SHINGLES.get(&(segment.segment_id(), field, sizes));
+    let shingles = segments.recall(known, |segment| shingles_of(segment, field, sizes))?.iter().sum();
+    let words = segments.iter().map(|segment| Ok(segment.inverted_index(field)?.total_num_tokens()));
+    Ok(Tokens { words: words.sum::<tantivy::Result<_>>()?, shingles })
 }
+
+static SHINGLES: LazyLock<moka::sync::Cache<(SegmentId, Field, Sizes), u64>> =
+    LazyLock::new(|| moka::sync::Cache::builder().max_capacity(100_000).build());
 
 /// How many shingles all documents of a segment have in a field.
 fn shingles_of(segment: &SegmentReader, field: Field, sizes: Sizes) -> tantivy::Result<u64> {
-    static KNOWN: LazyLock<moka::sync::Cache<(SegmentId, Field, Sizes), u64>> =
-        LazyLock::new(|| moka::sync::Cache::builder().max_capacity(100_000).build());
-    let key = (segment.segment_id(), field, sizes);
-    if let Some(known) = KNOWN.get(&key) {
-        return Ok(known);
-    }
     // Documents with more words than a shingle have so many of each size
     // less a few, so the sum of their lengths is enough. Short lengths are
     // kept as they are, long ones only nearly.
@@ -164,7 +171,7 @@ fn shingles_of(segment: &SegmentReader, field: Field, sizes: Sizes) -> tantivy::
     let less = (sizes.min as f64 + sizes.max as f64 - 2.0) / 2.0;
     let of_long = kinds * (words as f64 - less * long as f64);
     let count = count.saturating_add(of_long.max(0.0) as u64);
-    KNOWN.insert(key, count);
+    SHINGLES.insert((segment.segment_id(), field, sizes), count);
     Ok(count)
 }
 
@@ -187,8 +194,8 @@ pub(crate) struct ShingledWord {
 
 impl ShingledWord {
     /// For more than one word.
-    pub fn boxed(words: Vec<Term>, min: usize, sizes: Sizes) -> Box<dyn Query> {
-        Box::new(Self { of: Shingled { field: words[0].field(), sizes }, words: words.into(), min })
+    pub fn boxed(words: Vec<Term>, min: usize, sizes: Sizes, splits: &Arc<Together>) -> Box<dyn Query> {
+        Box::new(Self { of: Shingled::new(words[0].field(), sizes, splits), words: words.into(), min })
     }
 
     /// The typed shingles that begin with the word.
@@ -369,19 +376,26 @@ pub(crate) struct ShingledPhrase {
     /// Its words, by where they stand in it.
     words: Vec<(usize, Term)>,
     sizes: Sizes,
+    /// How much rarer it is for its shingles.
+    factor: Choice<Score>,
     inner: Arc<dyn Query>,
 }
 
 impl ShingledPhrase {
-    pub fn boxed(words: Vec<(usize, Term)>, sizes: Sizes, inner: Box<dyn Query>) -> Box<dyn Query> {
-        Box::new(Self { single: false, words, sizes, inner: inner.into() })
+    pub fn boxed(
+        words: Vec<(usize, Term)>,
+        sizes: Sizes,
+        inner: Box<dyn Query>,
+        splits: &Arc<Together>,
+    ) -> Box<dyn Query> {
+        Box::new(Self { single: false, words, sizes, factor: splits.for_scores(), inner: inner.into() })
     }
 
     /// One shingle, which is as rare as it is and not as its words are.
-    pub fn single(words: Vec<(usize, Term)>) -> Box<dyn Query> {
+    pub fn single(words: Vec<(usize, Term)>, splits: &Arc<Together>) -> Box<dyn Query> {
         let sizes = Sizes { min: words.len(), max: words.len() };
         let inner = Arc::new(PrunedPhraseQuery::new(words.clone()));
-        Box::new(Self { single: true, words, sizes, inner })
+        Box::new(Self { single: true, words, sizes, factor: splits.for_scores(), inner })
     }
 
     pub fn inner(&self) -> &dyn Query {
@@ -389,16 +403,16 @@ impl ShingledPhrase {
     }
 
     /// How much rarer the phrase is for its shingles, among the documents
-    /// that are searched here.
-    fn factor(&self, searcher: &Searcher) -> tantivy::Result<Score> {
+    /// of its own index.
+    fn worked_out(&self, segments: &Segments<'_>) -> tantivy::Result<Score> {
         let Some((_, first)) = self.words.first() else { return Ok(1.0) };
-        let stats = FieldStats::new(searcher, searcher, first.field())?;
+        let stats = FieldStats::new(segments.searcher(), segments.statistics(), first.field())?;
         let mut words = 0.0;
         for (_, word) in &self.words {
             words += stats.idf(stats.doc_freq(word)?);
         }
         let all: usize = runs(&self.words).into_iter().map(|run| self.sizes.within(run)).sum();
-        let held = doc_freqs_in(searcher, &self.words, self.sizes)?;
+        let held = doc_freqs_in(segments, &self.words, self.sizes)?;
         // What occurs nowhere counts nothing, as for words. The rest of a
         // very long phrase is taken to be like its beginning.
         let each = held.iter().filter(|held| **held > 0).map(|held| stats.idf(*held));
@@ -423,13 +437,13 @@ pub(super) fn runs(words: &[(usize, Term)]) -> Vec<usize> {
 const MOST_ASKED: usize = 64;
 
 /// Documents of a segment that are looked at to tell how common a shingle
-/// is, and those after which no other shingle of the phrase is looked up.
+/// is, and those after which no other shingle of the phrase is looked up,
+/// where most had to be.
 const LOOKED_AT: u32 = 4096;
-const ENOUGH_LOOKED_AT: u32 = 16 * LOOKED_AT;
+const ENOUGH_LOOKED_AT: u64 = 16 * LOOKED_AT as u64;
 
-/// In how many documents of a searcher each shingle of a phrase is, for the
-/// first of them. With more searchers they add up, one by one.
-fn doc_freqs_in(searcher: &Searcher, words: &[(usize, Term)], sizes: Sizes) -> tantivy::Result<Vec<u64>> {
+/// In how many documents each shingle of a phrase is, for the first of them.
+fn doc_freqs_in(segments: &Segments<'_>, words: &[(usize, Term)], sizes: Sizes) -> tantivy::Result<Vec<u64>> {
     let runs = runs(words);
     let each = runs.iter().enumerate().flat_map(|(start, run)| {
         (sizes.min..=sizes.max.min(*run)).map(move |size| &words[start..start + size])
@@ -439,16 +453,21 @@ fn doc_freqs_in(searcher: &Searcher, words: &[(usize, Term)], sizes: Sizes) -> t
         if looked_at >= ENOUGH_LOOKED_AT {
             break;
         }
-        let mut held = 0;
-        for segment in searcher.segment_readers() {
-            let here = held_by(segment, shingle)?;
-            held += u64::from(here.documents);
-            looked_at = here.looked_at.saturating_add(looked_at);
-        }
-        found.push(held);
+        let words: Vec<Term> = shingle.iter().map(|(_, term)| term.clone()).collect();
+        let known = |segment: &SegmentReader| HELD.get(&(segment.segment_id(), words.clone()));
+        let each = segments.recall(known, |segment| {
+            let held = held_by(segment, &words)?;
+            HELD.insert((segment.segment_id(), words.clone()), held);
+            Ok(held)
+        })?;
+        found.push(each.iter().map(|here| u64::from(here.documents)).sum());
+        looked_at += each.iter().map(|here| u64::from(here.looked_at)).max().unwrap_or(0);
     }
     Ok(found)
 }
+
+static HELD: LazyLock<moka::sync::Cache<(SegmentId, Vec<Term>), Held>> =
+    LazyLock::new(|| moka::sync::Cache::builder().max_capacity(200_000).build());
 
 #[derive(Debug, Clone, Copy, Default)]
 struct Held {
@@ -458,15 +477,9 @@ struct Held {
 
 /// How many documents of a segment hold some words side by side. Where many
 /// hold all the words it is an estimate from the first of these.
-fn held_by(segment: &SegmentReader, words: &[(usize, Term)]) -> tantivy::Result<Held> {
-    static KNOWN: LazyLock<moka::sync::Cache<(SegmentId, Vec<Term>), Held>> =
-        LazyLock::new(|| moka::sync::Cache::builder().max_capacity(200_000).build());
-    let key = (segment.segment_id(), words.iter().map(|(_, term)| term.clone()).collect::<Vec<_>>());
-    if let Some(known) = KNOWN.get(&key) {
-        return Ok(known);
-    }
+fn held_by(segment: &SegmentReader, words: &[Term]) -> tantivy::Result<Held> {
     let mut all = Vec::with_capacity(words.len());
-    for term in &key.1 {
+    for term in words {
         match postings(segment, term, IndexRecordOption::WithFreqsAndPositions)? {
             Some(postings) => all.push(postings),
             None => return Ok(Held::default()),
@@ -499,14 +512,15 @@ fn held_by(segment: &SegmentReader, words: &[(usize, Term)]) -> tantivy::Result<
         held.documents += u32::from(first.iter().any(side_by_side));
         doc += 1;
     }
-    KNOWN.insert(key, held);
     Ok(held)
 }
 
 impl Query for ShingledPhrase {
     fn weight(&self, scoring: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
         let factor = match &scoring {
-            EnableScoring::Enabled { searcher, .. } => self.factor(searcher)?,
+            EnableScoring::Enabled { searcher, .. } => {
+                *self.factor.of(searcher, |segments| self.worked_out(segments))?
+            }
             EnableScoring::Disabled { .. } => 1.0,
         };
         Ok(Box::new(ShingledPhraseWeight { factor, inner: self.inner.weight(scoring)? }))

@@ -190,9 +190,16 @@ pub(crate) fn check_id(
     Ok(())
 }
 
+/// Adds to `problems` if a pipeline is asked for that cannot be meant.
+pub(crate) fn check_pipeline(name: Option<&str>, problems: &mut Vec<String>) {
+    if name == Some("") {
+        problems.push("pipeline cannot be an empty string".into());
+    }
+}
+
 /// The answer to a request that leaves out what it must not, or has what it
 /// must not.
-pub(super) fn validation_failed(problems: &[String]) -> Error {
+pub(crate) fn validation_failed(problems: &[String]) -> Error {
     let numbered = problems.iter().enumerate().map(|(i, problem)| format!("{}: {problem};", i + 1));
     let reason = format!("Validation Failed: {}", numbered.collect::<String>());
     Problem::bad("action_request_validation_exception", reason).into()

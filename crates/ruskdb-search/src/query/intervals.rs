@@ -15,9 +15,10 @@ use ruskdb_common::{FieldType, Problem, Result};
 use serde_json::{Map, Value};
 use tantivy::query::{EmptyQuery, Query};
 use tantivy::schema::{Field, Schema};
-use tantivy::{Score, Searcher, SegmentReader, TantivyError, Term};
+use tantivy::{Score, SegmentReader, TantivyError, Term};
 
 use super::automaton::{DEFAULT_STATES, prefix, states_of, wildcard};
+use super::constant::no_match;
 use super::full_text::{Typed, Way};
 use super::options::{Fuzziness, Options, failed_to_create, illegal, not_yet, one_field, unreadable};
 use super::positions::{Pattern, PositionalQuery, Shape, TooMany, Wanted, Words};
@@ -26,7 +27,8 @@ use super::stretches::{Finder, Found, Needs, Stretch};
 use super::term_level::outside_of_operators;
 use super::term_level::reach_options;
 use super::{Building, MAX_CLAUSES};
-use crate::fuzzy::{Reach, ScoredFuzzyQuery};
+use crate::fuzzy::{Near, Reach};
+use crate::together::Segments;
 
 /// Words a pattern may stand for.
 const MAX_WORDS: usize = 1024;
@@ -96,7 +98,7 @@ impl Source {
         match self {
             Self::Words(Wanted::These(terms)) => terms.first().map(Term::field),
             Self::Words(Wanted::Like { field, .. } | Wanted::Between { field, .. }) => Some(*field),
-            Self::Words(Wanted::Near(near)) => Some(near.term().field()),
+            Self::Words(Wanted::Near(near)) => Some(near.term.field()),
             Self::Ordered(all) | Self::Adjacent(all) | Self::Unordered(all) | Self::Any(all) => {
                 all.iter().find_map(Self::field)
             }
@@ -511,11 +513,19 @@ impl Shape for Intervals {
         self.field
     }
 
-    fn resolve(&self, searcher: &Searcher) -> tantivy::Result<Self> {
+    fn is_open(&self) -> bool {
+        // Stops at the first pattern.
+        self.source
+            .clone()
+            .each_mut(&mut |words| if words.is_open() { Err(no_match(0)) } else { Ok(()) })
+            .is_err()
+    }
+
+    fn resolve(&self, segments: &Segments<'_>) -> tantivy::Result<Self> {
         let mut source = self.source.clone();
         let mut all = 0;
         source.each_mut(&mut |words| {
-            *words = words.resolve(searcher)?;
+            *words = words.resolve(segments)?;
             all += words.terms().len();
             match all {
                 ..=MAX_CLAUSES => Ok(()),
@@ -596,9 +606,7 @@ impl Building<'_> {
         let source = self.source(name, kind, rule)?;
         let query = self.lenient_field(name, || {
             Ok(match source {
-                Some(source) => {
-                    Box::new(PositionalQuery(Intervals { source, field: None })) as Box<dyn Query>
-                }
+                Some(source) => PositionalQuery::boxed(Intervals { source, field: None }, self.splits()),
                 None => Box::new(EmptyQuery),
             })
         })?;
@@ -609,7 +617,8 @@ impl Building<'_> {
     /// one word.
     pub(super) fn any_spelling(&self, field: Field, typed: Vec<Typed>) -> Result<Box<dyn Query>> {
         let sources = self.in_places(typed)?;
-        Ok(Box::new(PositionalQuery(Intervals { source: Source::adjacent(sources)?, field: Some(field) })))
+        let shape = Intervals { source: Source::adjacent(sources)?, field: Some(field) };
+        Ok(PositionalQuery::boxed(shape, self.splits()))
     }
 
     /// The field that a rule is about, or none if it is not mapped.
@@ -758,7 +767,7 @@ impl Building<'_> {
                 let text = folded(text)?;
                 let (same, _, swaps) = reach_options(&options.called("fuzzy"))?;
                 let reach = Reach { edits: fuzziness.edits(&text), same, swaps, ..Reach::edits(0) };
-                let near = ScoredFuzzyQuery::new(Term::from_field_text(field, &text), reach);
+                let near = Near { term: Term::from_field_text(field, &text), reach };
                 return Ok(Some(Source::Words(Wanted::Near(near))));
             }
             _ => {

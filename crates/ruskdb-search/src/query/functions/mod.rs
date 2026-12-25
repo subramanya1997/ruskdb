@@ -196,7 +196,7 @@ impl FunctionScoreWeight {
                     Function::Factor(factor) => Here::Factor(factor.on(segment)?),
                     Function::Decay(decay) => Here::Decay(decay.on(segment)?),
                     Function::Random(random) => Here::Random(random.on(segment)?),
-                    Function::Script(script) => Here::Script(script.on(segment)?),
+                    Function::Script(script) => Here::Script(Box::new(script.on(segment)?)),
                 },
                 weight: part.weight.map(f64::from),
             })
@@ -347,7 +347,7 @@ enum Here {
     Factor(FactorHere),
     Decay(DecayHere),
     Random(RandomHere),
-    Script(ScoreRun),
+    Script(Box<ScoreRun>),
 }
 
 impl Here {

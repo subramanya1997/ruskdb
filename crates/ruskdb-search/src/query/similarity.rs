@@ -8,6 +8,7 @@
 
 use std::sync::{Arc, LazyLock};
 
+use ruskdb_split::without_keys;
 use tantivy::columnar::ColumnIndex;
 use tantivy::columnar::column_index::MultiValueIndex;
 use tantivy::fieldnorm::FieldNormReader;
@@ -21,6 +22,10 @@ const B: Score = 0.75;
 
 /// Documents with a value in a field that has a column, by segment.
 static WITH_VALUE: LazyLock<moka::sync::Cache<(SegmentId, Field), u64>> =
+    LazyLock::new(|| moka::sync::Cache::builder().max_capacity(1_000_000).build());
+
+/// Documents of a segment with a length above zero in a field.
+static WITH_LENGTH: LazyLock<moka::sync::Cache<(SegmentId, Field), u64>> =
     LazyLock::new(|| moka::sync::Cache::builder().max_capacity(1_000_000).build());
 
 /// The numbers for one field.
@@ -41,16 +46,15 @@ impl<'a> FieldStats<'a> {
         let entry = schema.get_field_entry(field);
         let docs = match schema.get_field("_field_names") {
             Err(_) => None,
-            Ok(_) if entry.is_fast() => {
-                let segments = searcher.segment_readers().iter();
-                Some(segments.map(|s| with_value(s, field, entry.name())).sum::<tantivy::Result<u64>>()?)
-            }
-            // Fields without a column are listed by name.
-            Ok(names) => Some(inner.doc_freq(&Term::from_field_text(names, entry.name()))?),
+            Ok(names) => Some(match inner.doc_freq(&with_words(names, entry.name()))? {
+                // A bare searcher has no such word.
+                0 => documents_with_words(searcher, field)?,
+                docs => docs,
+            }),
         };
         let tokens = match docs {
-            // Without lengths every document is of average length.
-            Some(docs) if !entry.has_fieldnorms() => docs,
+            // Numbers count each document once.
+            Some(docs) if !entry.field_type().is_str() => docs,
             _ => inner.total_num_tokens(field)?,
         };
         let docs = match docs {
@@ -64,6 +68,63 @@ impl<'a> FieldStats<'a> {
     pub fn idf(&self, doc_freq: u64) -> Score {
         idf(doc_freq, self.docs)
     }
+
+    /// The average length of the field. Where no lengths are recorded each
+    /// document counts as one word long, however many values it has, but they
+    /// do count here.
+    pub fn average(&self) -> Score {
+        self.tokens.max(1) as Score / self.docs.max(1) as Score
+    }
+}
+
+/// Ends the name of a field where the documents are asked for that have words
+/// in it, and not only a value, which may be an empty text. No name has it.
+const WITH_WORDS: char = '\u{0}';
+
+/// What statistics are asked for these documents by.
+fn with_words(names: Field, name: &str) -> Term {
+    Term::from_field_text(names, &format!("{name}{WITH_WORDS}"))
+}
+
+/// The name of the field, if a word asks for that.
+pub(crate) fn name_of_words(word: &str) -> Option<&str> {
+    word.strip_suffix(WITH_WORDS)
+}
+
+/// How many documents have words in a field. Without lengths all count that
+/// have a value.
+pub(crate) fn documents_with_words(searcher: &Searcher, field: Field) -> tantivy::Result<u64> {
+    let schema = searcher.schema();
+    let entry = schema.get_field_entry(field);
+    if entry.has_fieldnorms() {
+        return searcher.segment_readers().iter().map(|segment| with_length(segment, field)).sum();
+    }
+    match schema.get_field("_field_names") {
+        Ok(names) if !entry.is_fast() => {
+            let name = without_keys(entry.name());
+            searcher.doc_freq(&Term::from_field_text(names, name))
+        }
+        _ => documents_with(searcher, field),
+    }
+}
+
+fn with_length(segment: &SegmentReader, field: Field) -> tantivy::Result<u64> {
+    let key = (segment.segment_id(), field);
+    if let Some(known) = WITH_LENGTH.get(&key) {
+        return Ok(known);
+    }
+    // Splits from before there was such a field have no lengths.
+    let count = segment.fieldnorms_readers().get_field(field)?.map_or(0, |lengths| {
+        (0..segment.max_doc()).filter(|doc| lengths.fieldnorm_id(*doc) > 0).count() as u64
+    });
+    WITH_LENGTH.insert(key, count);
+    Ok(count)
+}
+
+/// How many documents have a value in a field with a column.
+fn documents_with(searcher: &Searcher, field: Field) -> tantivy::Result<u64> {
+    let name = searcher.schema().get_field_name(field);
+    searcher.segment_readers().iter().map(|segment| with_value(segment, field, name)).sum()
 }
 
 fn with_value(segment: &SegmentReader, field: Field, name: &str) -> tantivy::Result<u64> {
@@ -99,7 +160,8 @@ impl Bm25StatisticsProvider for FieldStats<'_> {
     }
 
     fn doc_freq(&self, term: &Term) -> tantivy::Result<u64> {
-        Ok(self.inner.doc_freq(term)?.min(self.docs))
+        let doc_freq = self.inner.doc_freq(term)?;
+        Ok(if term.field() == self.field { doc_freq.min(self.docs) } else { doc_freq })
     }
 }
 
@@ -168,7 +230,7 @@ impl Similarity {
                 doc_freq => total += idf(doc_freq, stats.docs),
             }
         }
-        Ok(Self::new(total, stats.tokens as Score / stats.docs.max(1) as Score))
+        Ok(Self::new(total, stats.average()))
     }
 
     /// For terms that are the same word.
@@ -177,7 +239,7 @@ impl Similarity {
         for term in terms {
             held = held.max(stats.doc_freq(term)?);
         }
-        Ok(Self::new(idf(held, stats.docs), stats.tokens as Score / stats.docs.max(1) as Score))
+        Ok(Self::new(idf(held, stats.docs), stats.average()))
     }
 
     pub fn new(idf: Score, average: Score) -> Self {

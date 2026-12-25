@@ -410,7 +410,7 @@ pub(super) async fn statistics(node: &Node) -> Result<serde_json::Value> {
     let pipelines = node.pipelines(node.config.search.manifest_staleness).await?;
     let mut shown = serde_json::Map::new();
     let stats = &node.workshop.stats;
-    for (id, counters) in stats.of(|id| pipelines.get(id).is_some()) {
+    for (id, counters) in stats.of(|id, born| pipelines.get(id).is_some_and(|kept| kept.created == born)) {
         let mut pipeline = count(&counters.all);
         pipeline["ingested_as_first_pipeline_in_bytes"] = counters.taken.load(Relaxed).into();
         pipeline["produced_as_first_pipeline_in_bytes"] = counters.made.load(Relaxed).into();

@@ -26,7 +26,11 @@ impl FieldColumn {
     }
 
     pub fn is_date(&self) -> bool {
-        matches!(self.held, Held::Millis | Held::Nanos)
+        self.held.is_date()
+    }
+
+    pub fn is_point(&self) -> bool {
+        self.held == Held::Point
     }
 
     pub fn is_number(&self) -> bool {
@@ -37,13 +41,12 @@ impl FieldColumn {
 impl Building<'_> {
     /// None if the field is not mapped.
     pub(super) fn field_column(&self, name: &str) -> Result<Option<FieldColumn>> {
-        let found = self.index.fields.find(name).map_err(failed_to_create)?;
-        Ok(found.map(|(column, held, kind)| FieldColumn {
-            name: name.into(),
-            column: column.into_owned(),
-            held,
-            kind,
-        }))
+        let Some((found, kind)) = self.index.fields.find(name).map_err(failed_to_create)? else {
+            return Ok(None);
+        };
+        let no_column = || failed_to_create(format!("the field [{name}] holds vectors and not numbers"));
+        let (column, held) = found.ok_or_else(no_column)?;
+        Ok(Some(FieldColumn { name: name.into(), column: column.into_owned(), held, kind }))
     }
 }
 
@@ -66,8 +69,9 @@ impl Numbers {
             Values::Long(column) => out.extend(column.values_for_doc(doc).map(|n| n as f64)),
             Values::Unsigned(column) => out.extend(column.values_for_doc(doc).map(|n| n as f64)),
             Values::Boolean(column) => out.extend(column.values_for_doc(doc).map(f64::from)),
-            Values::Date(column) => {
-                let millis = |date: DateTime| date.into_timestamp_nanos().div_euclid(1_000_000) as f64;
+            Values::Date(column, unit) => {
+                let nanos = |date: DateTime| i128::from(date.into_timestamp_nanos()) * i128::from(*unit);
+                let millis = |date| nanos(date).div_euclid(1_000_000) as f64;
                 out.extend(column.values_for_doc(doc).map(millis));
             }
             // As precise as the field is, whatever the column holds.
@@ -76,7 +80,7 @@ impl Numbers {
                 FieldKind::HalfFloat => to_half(n as f32),
                 _ => n,
             })),
-            Values::None | Values::Ip(_) | Values::Text(_) | Values::Bytes(_) | Values::Spans(_) => {}
+            _ => {}
         }
     }
 }

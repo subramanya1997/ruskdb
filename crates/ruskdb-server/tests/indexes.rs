@@ -541,6 +541,29 @@ async fn settings_change_as_far_as_they_can() {
     assert_eq!(api.refused("PUT", "/gone*/_mapping", json!({ "properties": {} })).await.0, 404);
 }
 
+/// What has been counted for a whole split is not remembered beyond a change
+/// of how queries are understood.
+#[tokio::test(flavor = "multi_thread")]
+async fn aggregations_follow_a_changed_analyzer() {
+    let api = Api::new();
+    let filter = json!({ "type": "synonym", "synonyms": ["fox, vixen"] });
+    let analyzer = json!({ "tokenizer": "standard", "filter": ["lowercase", "foxes"] });
+    let analysis = json!({ "filter": { "foxes": filter }, "analyzer": { "wide": analyzer } });
+    let mappings = json!({ "properties": { "t": { "type": "text" } } });
+    api.ok("PUT", "/s", json!({ "settings": { "analysis": analysis }, "mappings": mappings })).await;
+    api.ok("PUT", "/s/_doc/1?refresh=true", json!({ "t": "a fox" })).await;
+    api.ok("PUT", "/s/_doc/2?refresh=true", json!({ "t": "a vixen" })).await;
+    let aggs = json!({ "foxes": { "filter": { "match": { "t": "fox" } } } });
+    let request = json!({ "size": 0, "aggs": aggs });
+    let count = async || {
+        api.ok("POST", "/s/_search", request.clone()).await["aggregations"]["foxes"]["doc_count"].clone()
+    };
+    assert_eq!(count().await, 1);
+    let field = json!({ "type": "text", "analyzer": "standard", "search_analyzer": "wide" });
+    api.ok("PUT", "/s/_mapping", json!({ "properties": { "t": field } })).await;
+    assert_eq!(count().await, 2);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn closed_and_blocked_indexes() {
     let api = two_indexes().await;

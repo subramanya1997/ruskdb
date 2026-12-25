@@ -131,7 +131,7 @@ async fn functions_change_scores() {
         ),
         (
             json!({ "exp": { "n": { "origin": "5", "scale": "4" }, "multi_value_mode": "avg" }, "boost_mode": "replace" }),
-            vec![(0, 0.5), (1, 0.7071068), (3, 1.0)],
+            vec![(0, 0.5), (1, 0.5_f64.sqrt()), (3, 1.0)],
         ),
         (
             json!({ "linear": { "x": { "origin": 0, "scale": 60 }, "multi_value_mode": "max" }, "boost_mode": "replace" }),

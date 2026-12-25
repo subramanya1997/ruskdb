@@ -9,7 +9,7 @@ use tantivy::{DocId, SegmentReader};
 
 use super::numbers::{FieldColumn, Numbers};
 use crate::aggs::java_double;
-use crate::query::options::{Options, failed_to_create, illegal, scalar_text, unreadable};
+use crate::query::options::{Options, failed_to_create, illegal, not_yet, scalar_text, unreadable};
 use crate::query::{Building, dates};
 use crate::request::time_value;
 
@@ -86,7 +86,7 @@ fn millis(key: &str, value: &Value) -> Result<f64> {
     let text =
         scalar_text(value).map_err(|_| failed_to_create(format!("[{key}] is not a length of time")))?;
     let time = time_value(&format!("DecayFunctionParser.{key}"), &text);
-    let time = time.map_err(|error| failed_to_create(error))?;
+    let time = time.map_err(failed_to_create)?;
     Ok(time.map_or(-1.0, |time| time.as_nanos() as f64 / 1e6))
 }
 
@@ -105,6 +105,9 @@ impl Building<'_> {
             return Err(unreadable("malformed score function score parameters."));
         };
         let field = self.field_column(name)?.ok_or_else(|| unreadable(format!("unknown field [{name}]")))?;
+        if field.is_point() {
+            return Err(not_yet(format!("a decay function on the geo_point field [{name}]")));
+        }
         if !field.is_number() {
             return Err(failed_to_create(format!(
                 "field [{name}] is of type [{}], but only numeric types are supported.",

@@ -98,9 +98,8 @@ pub(crate) fn ends(field: &MappedField, options: &Options<'_>, now: i128) -> Res
     given(field, options, now, false).map(|(lower, upper)| (millis(lower), millis(upper)))
 }
 
-/// The moments from the first to the last one that a range contains, in
-/// nanoseconds. Neither end is left out, so that both can be compared with
-/// what a column holds.
+/// The moments from the first to the last one that a range contains, as the
+/// column holds them. Neither end is left out.
 pub(crate) fn range(
     field: &MappedField,
     options: &Options<'_>,
@@ -109,11 +108,10 @@ pub(crate) fn range(
 ) -> Result<(Bound<i64>, Bound<i64>)> {
     let (lower, upper) = given(field, options, now, old)?;
     let step = step(field);
-    // Beyond what a column can hold there is nothing to tell apart.
-    let held = |nanos: i128| nanos.clamp(i64::MIN.into(), i64::MAX.into()) as i64;
     // What a field cuts off its values must not keep a bound from them.
     let whole = |(nanos, included): (i128, bool), next: i128| {
-        Bound::Included(held(nanos.div_euclid(step) * step + if included { 0 } else { next }))
+        let nanos = nanos.div_euclid(step) * step + if included { 0 } else { next };
+        Bound::Included(field.reading().date_count(nanos))
     };
     Ok((
         lower.map_or(Bound::Unbounded, |end| whole(end, step)),
@@ -122,7 +120,7 @@ pub(crate) fn range(
 }
 
 /// The first and the last moment of what `value` says, which is a whole day
-/// if it names one and no time.
+/// if it names one and no time, as the column holds them.
 pub(crate) fn period(field: &MappedField, value: &Value, now: i128) -> Result<(i64, i64)> {
     let both = Map::from_iter([("gte".to_string(), value.clone()), ("lte".to_string(), value.clone())]);
     match range(field, &Options::of("term", &both), now, false)? {
@@ -146,5 +144,5 @@ pub(crate) fn moment(field: &MappedField, value: &Value, now: i128) -> Result<Op
         Some(nanos) => nanos,
         None => format.date_math(&text, now, None, false).map_err(|why| no_date(&text, format, why))?,
     };
-    Ok(field.reading().held_date(nanos).ok())
+    Ok(field.reading().held_date(nanos).ok().map(|nanos| field.reading().date_count(nanos)))
 }

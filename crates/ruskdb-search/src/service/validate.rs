@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use super::failures::Stop;
 use super::{Scope, SearchService, join_err};
 use crate::describe::describe;
-use crate::query::{Built, Occasion, calls_stored_scripts};
+use crate::query::{Built, Clauses, Occasion, calls_stored_scripts};
 
 /// What an index makes of a query.
 #[derive(Debug)]
@@ -25,7 +25,7 @@ impl SearchService {
         let Some(part) = parts.first() else { return Ok(()) };
         let ctx = self.context(&part.manifest)?;
         let scripts = self.scripts_if(calls_stored_scripts(query)).await?;
-        let occasion = Occasion { scripts, ..Occasion::now() };
+        let occasion = Occasion { scripts, nearest: Clauses::Unasked, ..Occasion::now() };
         match ctx.builder.build_on(query, &occasion).map_err(Stop::of_query) {
             Err(Stop::Request(error)) => Err(error),
             Err(Stop::Index(_)) | Ok(_) => Ok(()),
@@ -58,7 +58,8 @@ impl SearchService {
                 .as_ref()
                 .map(|filter| json!({ "bool": { "must": [query], "filter": [**filter] } }));
             let (whole, scripts) = (whole.unwrap_or_else(|| query.clone()), scripts.clone());
-            let (building, occasion) = (ctx.clone(), Occasion { scripts, ..Occasion::now() });
+            let (building, occasion) =
+                (ctx.clone(), Occasion { scripts, nearest: Clauses::Unasked, ..Occasion::now() });
             let built = tokio::task::spawn_blocking(move || building.builder.build_on(&whole, &occasion));
             let outcome = match built.await.map_err(join_err)?.map_err(Stop::of_query) {
                 Ok(Built { query, .. }) => Ok(describe(&*query, ctx.builder.mapper().schema()).text),
