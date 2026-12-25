@@ -11,7 +11,7 @@ use serde_json::{Map, Value};
 use tantivy::columnar::MonotonicallyMappableToU64;
 
 use crate::aggs::answer::{Answer, Bucket, Finishing};
-use crate::aggs::block::{Block, Collector, Lease, Owners, Subs, check_buckets};
+use crate::aggs::block::{Block, Collector, Lease, Owners, Subs, check_buckets, inside_of};
 use crate::aggs::column::{Column, Fetched};
 use crate::aggs::options::{Options, not_yet, refused, token, unparsable};
 use crate::aggs::partial::{Group, Partial, join_groups};
@@ -547,14 +547,14 @@ impl Collector for RangeCollector {
     }
 
     fn finish(&mut self, owners: &[u32]) -> Result<Vec<Partial>> {
-        let width = self.width;
-        let numbers: Vec<u32> = owners.iter().flat_map(|owner| owner * width..(owner + 1) * width).collect();
+        let width = self.width as usize;
+        let numbers = inside_of(owners, width);
         let mut subs = self.subs.finish(&numbers)?.into_iter();
         let mut groups = numbers.iter().map(|number| Group {
             count: self.counts.get(*number as usize).copied().unwrap_or(0),
             subs: subs.next().unwrap_or_default(),
         });
-        Ok(owners.iter().map(|_| Partial::Groups(groups.by_ref().take(width as usize).collect())).collect())
+        Ok(owners.iter().map(|_| Partial::Groups(groups.by_ref().take(width).collect())).collect())
     }
 }
 
