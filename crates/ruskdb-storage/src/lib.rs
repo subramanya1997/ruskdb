@@ -5,8 +5,8 @@
 //! `object_store`.
 
 use std::ops::Range;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
@@ -19,6 +19,8 @@ use object_store::{
     GetOptions, GetRange, ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload, WriteMultipart,
 };
 use ruskdb_common::{Error, Result};
+use tokio::runtime::{Builder, Runtime};
+use tokio::task::JoinHandle;
 
 /// Objects larger than this are uploaded in parts.
 const MULTIPART_THRESHOLD: usize = 32 << 20;
@@ -88,6 +90,38 @@ fn assemble(blocks: Vec<Bytes>, offset: usize, len: usize) -> Bytes {
         out.extend_from_slice(&block[lo..hi]);
     }
     out.freeze()
+}
+
+/// Threads that do nothing but talk to the storage, for the whole process.
+///
+/// Queries read splits from threads that may block, and wait there. What they
+/// wait for needs such threads as well: a local file is read on one, and the
+/// address of a bucket is looked up on one. If both took theirs from the same
+/// pool, enough queries at once would leave none for the reads all of them
+/// wait for, and that would be the end of it.
+fn requests() -> &'static Runtime {
+    static REQUESTS: OnceLock<Runtime> = OnceLock::new();
+    REQUESTS.get_or_init(|| {
+        let cores = std::thread::available_parallelism().map_or(2, usize::from);
+        let mut builder = Builder::new_multi_thread();
+        let builder = builder.worker_threads(cores.clamp(2, 4)).thread_name("storage").enable_all();
+        builder.build().expect("the threads that talk to the storage can be started")
+    })
+}
+
+/// A request that is given up when nobody waits for it any more.
+struct Request<T>(JoinHandle<Result<T>>);
+
+impl<T> Drop for Request<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Carries out a request on the threads there are for that.
+async fn apart<T: Send + 'static>(work: impl Future<Output = Result<T>> + Send + 'static) -> Result<T> {
+    let mut request = Request(requests().spawn(work));
+    (&mut request.0).await.map_err(storage_err)?
 }
 
 #[derive(Clone)]
@@ -214,27 +248,35 @@ impl Storage {
         self.simulate(1.6).await;
         self.counters.puts.fetch_add(1, Relaxed);
         self.counters.put_bytes.fetch_add(data.len() as u64, Relaxed);
-        let path = self.full(key);
-        if data.len() <= MULTIPART_THRESHOLD {
-            self.store.put(&path, PutPayload::from(data)).await.map_err(storage_err)?;
-            return Ok(());
-        }
-        let upload = self.store.put_multipart(&path).await.map_err(storage_err)?;
-        let mut writer = WriteMultipart::new_with_chunk_size(upload, MULTIPART_CHUNK);
-        let mut offset = 0;
-        while offset < data.len() {
-            let end = (offset + MULTIPART_CHUNK).min(data.len());
-            writer.wait_for_capacity(4).await.map_err(storage_err)?;
-            writer.put(data.slice(offset..end));
-            offset = end;
-        }
-        writer.finish().await.map_err(storage_err)?;
-        Ok(())
+        let (store, path) = (self.store.clone(), self.full(key));
+        apart(async move {
+            if data.len() <= MULTIPART_THRESHOLD {
+                store.put(&path, PutPayload::from(data)).await.map_err(storage_err)?;
+                return Ok(());
+            }
+            let upload = store.put_multipart(&path).await.map_err(storage_err)?;
+            let mut writer = WriteMultipart::new_with_chunk_size(upload, MULTIPART_CHUNK);
+            let mut offset = 0;
+            while offset < data.len() {
+                let end = (offset + MULTIPART_CHUNK).min(data.len());
+                writer.wait_for_capacity(4).await.map_err(storage_err)?;
+                writer.put(data.slice(offset..end));
+                offset = end;
+            }
+            writer.finish().await.map_err(storage_err)?;
+            Ok(())
+        })
+        .await
     }
 
     /// Uploads a local file, reading it in parts so memory use stays at a
     /// few part-sized buffers however large the file is.
     pub async fn put_file(&self, key: &str, file: &std::path::Path) -> Result<u64> {
+        let (storage, key, file) = (self.clone(), key.to_string(), file.to_path_buf());
+        apart(async move { storage.upload(&key, &file).await }).await
+    }
+
+    async fn upload(&self, key: &str, file: &std::path::Path) -> Result<u64> {
         use tokio::io::AsyncReadExt;
         let mut source = tokio::fs::File::open(file).await.map_err(storage_err)?;
         let size = source.metadata().await.map_err(storage_err)?.len();
@@ -269,7 +311,11 @@ impl Storage {
     /// Downloads a whole object to a local file without buffering it in
     /// memory. Returns its size, or `None` if the object does not exist.
     pub async fn download(&self, key: &str, file: &std::path::Path) -> Result<Option<u64>> {
-        use futures::StreamExt;
+        let (storage, key, file) = (self.clone(), key.to_string(), file.to_path_buf());
+        apart(async move { storage.download_to(&key, &file).await }).await
+    }
+
+    async fn download_to(&self, key: &str, file: &std::path::Path) -> Result<Option<u64>> {
         use tokio::io::AsyncWriteExt;
         self.simulate(1.0).await;
         self.counters.gets.fetch_add(1, Relaxed);
@@ -298,26 +344,33 @@ impl Storage {
         self.counters.puts.fetch_add(1, Relaxed);
         self.counters.put_bytes.fetch_add(data.len() as u64, Relaxed);
         let opts = PutOptions { mode: PutMode::Create, ..Default::default() };
-        match self.store.put_opts(&self.full(key), PutPayload::from(data), opts).await {
-            Ok(_) => Ok(true),
-            Err(object_store::Error::AlreadyExists { .. }) => Ok(false),
-            Err(e) => Err(storage_err(e)),
-        }
+        let (store, path) = (self.store.clone(), self.full(key));
+        apart(async move {
+            match store.put_opts(&path, PutPayload::from(data), opts).await {
+                Ok(_) => Ok(true),
+                Err(object_store::Error::AlreadyExists { .. }) => Ok(false),
+                Err(e) => Err(storage_err(e)),
+            }
+        })
+        .await
     }
 
     /// Whole object, or `None` if it does not exist.
     pub async fn get(&self, key: &str) -> Result<Option<Bytes>> {
         self.simulate(1.0).await;
         self.counters.gets.fetch_add(1, Relaxed);
-        match self.store.get(&self.full(key)).await {
-            Ok(r) => {
-                let bytes = r.bytes().await.map_err(storage_err)?;
-                self.counters.get_bytes.fetch_add(bytes.len() as u64, Relaxed);
-                Ok(Some(bytes))
+        let (store, path) = (self.store.clone(), self.full(key));
+        let found = apart(async move {
+            match store.get(&path).await {
+                Ok(found) => found.bytes().await.map(Some).map_err(storage_err),
+                Err(object_store::Error::NotFound { .. }) => Ok(None),
+                Err(e) => Err(storage_err(e)),
             }
-            Err(object_store::Error::NotFound { .. }) => Ok(None),
-            Err(e) => Err(storage_err(e)),
-        }
+        });
+        let found = found.await?;
+        let size = found.as_ref().map_or(0, Bytes::len);
+        self.counters.get_bytes.fetch_add(size as u64, Relaxed);
+        Ok(found)
     }
 
     /// One uncached range GET.
@@ -325,8 +378,12 @@ impl Storage {
         self.simulate(1.0).await;
         self.counters.gets.fetch_add(1, Relaxed);
         let opts = GetOptions { range: Some(GetRange::Bounded(range)), ..Default::default() };
-        let result = self.store.get_opts(&self.full(key), opts).await.map_err(storage_err)?;
-        let bytes = result.bytes().await.map_err(storage_err)?;
+        let (store, path) = (self.store.clone(), self.full(key));
+        let bytes = apart(async move {
+            let result = store.get_opts(&path, opts).await.map_err(storage_err)?;
+            result.bytes().await.map_err(storage_err)
+        });
+        let bytes = bytes.await?;
         self.counters.get_bytes.fetch_add(bytes.len() as u64, Relaxed);
         Ok(bytes)
     }
@@ -466,16 +523,16 @@ impl Storage {
     pub async fn list(&self, prefix: &str, after: Option<&str>) -> Result<Vec<ObjectInfo>> {
         self.simulate(1.0).await;
         self.counters.lists.fetch_add(1, Relaxed);
-        let prefix = self.full(prefix);
-        let stream = match after {
-            Some(key) => self.store.list_with_offset(Some(&prefix), &self.full(key)),
-            None => self.store.list(Some(&prefix)),
-        };
-        let mut out: Vec<ObjectInfo> = stream
-            .map_ok(|m| ObjectInfo { path: self.relative(&m.location), size: m.size })
-            .try_collect()
-            .await
-            .map_err(storage_err)?;
+        let (storage, prefix, after) = (self.clone(), self.full(prefix), after.map(|key| self.full(key)));
+        let out = apart(async move {
+            let stream = match after {
+                Some(key) => storage.store.list_with_offset(Some(&prefix), &key),
+                None => storage.store.list(Some(&prefix)),
+            };
+            let found = stream.map_ok(|m| ObjectInfo { path: storage.relative(&m.location), size: m.size });
+            found.try_collect::<Vec<_>>().await.map_err(storage_err)
+        });
+        let mut out = out.await?;
         out.sort_by(|a, b| a.path.cmp(&b.path));
         Ok(out)
     }
@@ -484,16 +541,22 @@ impl Storage {
     pub async fn list_dirs(&self, prefix: &str) -> Result<Vec<String>> {
         self.simulate(1.0).await;
         self.counters.lists.fetch_add(1, Relaxed);
-        let result = self.store.list_with_delimiter(Some(&self.full(prefix))).await.map_err(storage_err)?;
+        let (store, prefix) = (self.store.clone(), self.full(prefix));
+        let result =
+            apart(async move { store.list_with_delimiter(Some(&prefix)).await.map_err(storage_err) }).await?;
         Ok(result.common_prefixes.iter().filter_map(|p| p.filename().map(str::to_string)).collect())
     }
 
     pub async fn delete(&self, key: &str) -> Result<()> {
         self.counters.deletes.fetch_add(1, Relaxed);
-        match self.store.delete(&self.full(key)).await {
-            Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
-            Err(e) => Err(storage_err(e)),
-        }
+        let (store, path) = (self.store.clone(), self.full(key));
+        apart(async move {
+            match store.delete(&path).await {
+                Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
+                Err(e) => Err(storage_err(e)),
+            }
+        })
+        .await
     }
 
     /// Deletes objects, many at a time. One that cannot be deleted does not
