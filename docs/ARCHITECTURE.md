@@ -767,7 +767,10 @@ Some more is different where a field has shingles, and finds more:
 - On a field that keeps its words, a pattern without a space goes by these
   alone, and not by the shingles too.
 - `wildcard`, `regexp`, `fuzzy`, `range` and `term` without regard to case are
-  refused where only the shingles could answer them. `prefix` is not.
+  refused where only the shingles could answer them, as they are in
+  `intervals`. `prefix` is not. On a field without its words it also finds a
+  word that no other follows, if the document has a shingle at all: the index
+  does not say where a value ends.
 
 The rest of what a search product expects, by milestone:
 

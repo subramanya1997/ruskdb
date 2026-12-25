@@ -53,7 +53,10 @@ fn config() -> IndexConfig {
             "t": { "type": "text", "fields": {
                 "pairs": field("pairs"),
                 "more": field("more"),
+                "bare": { "type": "text", "analyzer": "pairs", "norms": false },
                 "beside": field("beside"),
+                "plain": { "type": "text", "analyzer": "pairs", "search_analyzer": "standard" },
+                "cut": { "type": "text", "analyzer": "standard", "search_analyzer": "pairs" },
                 "dropped": field("dropped"),
             } },
         } },
@@ -221,6 +224,108 @@ async fn patterns_for_shingles_are_refused() {
             refused.as_ref().is_some_and(|text| text.contains("is not supported yet")),
             "{query}: {refused:?}"
         );
+    }
+}
+
+/// The documents and scores are those of Elasticsearch 9.6, to which a shingle
+/// is one word in the place of its first.
+#[tokio::test(flavor = "multi_thread")]
+async fn intervals_go_by_shingles() {
+    let cluster = index(&TEXTS).await;
+    let typed = |text: &str| json!({ "match": { "query": text } });
+    let ordered =
+        |text: &str, gaps: i32| json!({ "match": { "query": text, "ordered": true, "max_gaps": gaps } });
+    let begun = |text: &str| json!({ "prefix": { "prefix": text } });
+    let within = json!({ "not_contained_by": typed("red boat house") });
+    let half = |ids: &[usize]| ids.iter().map(|id| (*id, 0.5)).collect::<Vec<_>>();
+    let nothing = || half(&[]);
+    let twice = |ids: &[usize]| {
+        let score = |id: &usize| (*id, if *id == 6 { 0.6667 } else { 0.5 });
+        ids.iter().map(score).collect::<Vec<_>>()
+    };
+    let loose = vec![(2, 0.5), (7, 0.5), (10, 0.3333)];
+    for (rule, pairs, more, beside) in [
+        (typed("boat"), nothing(), nothing(), None),
+        (
+            typed("red boat"),
+            twice(&[0, 2, 6, 7, 10]),
+            twice(&[0, 2, 6, 7, 10]),
+            Some(twice(&[0, 2, 6, 7, 10])),
+        ),
+        (typed("boat red"), half(&[1, 6]), half(&[1, 6]), Some(half(&[1, 6]))),
+        (typed("red boat house"), loose.clone(), half(&[2, 7]), Some(half(&[2, 7]))),
+        (ordered("red boat house", 0), half(&[2, 7]), half(&[2, 7]), Some(half(&[2, 7]))),
+        (typed("house red boat"), nothing(), nothing(), Some(nothing())),
+        (begun("red b"), twice(&[0, 2, 6, 7, 10]), twice(&[0, 2, 6, 7, 10]), Some(twice(&[0, 2, 6, 7, 10]))),
+        (begun("red boat h"), nothing(), half(&[2, 7]), Some(nothing())),
+        (
+            json!({ "all_of": {
+                "ordered": true,
+                "max_gaps": 0,
+                "intervals": [typed("red boat"), typed("boat house")],
+            } }),
+            half(&[2, 7]),
+            half(&[2, 7]),
+            Some(loose.clone()),
+        ),
+        (
+            json!({ "match": { "query": "boat house", "filter": within } }),
+            half(&[3, 8]),
+            half(&[2, 3, 7, 8, 10]),
+            None,
+        ),
+    ] {
+        let fields = [("pairs", Some(pairs)), ("more", Some(more)), ("beside", beside)];
+        for (field, wanted) in fields.into_iter().filter_map(|(field, wanted)| Some((field, wanted?))) {
+            let query = json!({ "intervals": { format!("t.{field}"): rule } });
+            let found = scores(&cluster, &query).await;
+            let same = |(a, b): (&(usize, f64), &(usize, f64))| a.0 == b.0 && (a.1 - b.1).abs() < 1e-4;
+            assert!(
+                found.len() == wanted.len() && found.iter().zip(&wanted).all(same),
+                "{query}: {found:?}, not {wanted:?}"
+            );
+        }
+        if rule.get("match").is_some() {
+            for field in ["plain", "cut"] {
+                let query = json!({ "intervals": { format!("t.{field}"): rule } });
+                assert_eq!(scores(&cluster, &query).await, [], "{query}");
+            }
+        }
+    }
+    let request = json!({
+        "query": { "intervals": { "t.pairs": typed("red boat house") } },
+        "highlight": { "fields": { "t.pairs": { "number_of_fragments": 0 } } },
+    });
+    let hits = cluster.search("p", request).await.unwrap().hits;
+    let marked = |id: &str| {
+        let hit = hits.iter().find(|hit| hit.id == id).unwrap();
+        hit.highlight.as_ref().unwrap()["t.pairs"][0].clone()
+    };
+    assert_eq!(marked("7"), "new <em>red</em> <em>boat</em> <em>house</em> in york");
+}
+
+/// Elasticsearch asks for another word after a single one, and the index does
+/// not say where there is one. Documents that have none are left out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prefix_needs_a_shingle() {
+    let cluster = index(&TEXTS).await;
+    let found = async |kind: &str, field: &str, text: &str| {
+        let found = scores(&cluster, &json!({ kind: { field: text } })).await;
+        assert!(found.iter().all(|(_, score)| *score == 1.0 || kind != "prefix"), "{found:?}");
+        found.into_iter().map(|(id, _)| id).collect::<Vec<_>>()
+    };
+    for field in ["t.pairs", "t.more", "t.bare"] {
+        assert_eq!(found("prefix", field, "").await, [0, 1, 2, 3, 6, 7, 8, 9, 10], "{field}");
+        assert_eq!(found("prefix", field, "house").await, [2, 3, 7, 8, 9, 10], "{field}");
+    }
+    assert_eq!(found("match_bool_prefix", "t.plain", "house").await, [2, 3, 7, 8, 9, 10]);
+    let all: Vec<usize> = (0..TEXTS.len()).collect();
+    for field in ["t.beside", "typed._2gram", "typed._3gram"] {
+        assert_eq!(found("prefix", field, "").await, all, "{field}");
+        assert_eq!(found("prefix", field, "house").await, [2, 3, 5, 7, 8, 9, 10], "{field}");
+    }
+    for field in ["typed._2gram", "typed._3gram"] {
+        assert_eq!(found("prefix", field, "red boat h").await, [2, 7], "{field}");
     }
 }
 

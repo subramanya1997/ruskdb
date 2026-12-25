@@ -112,6 +112,12 @@ impl Start {
 /// Stands for a dropped word.
 pub(super) const FILLER: &str = "_";
 
+impl Typed {
+    pub fn is_one_word(&self) -> bool {
+        word(self).is_some()
+    }
+}
+
 /// What was typed in one step, if no way to write it takes several words.
 fn word(step: &Typed) -> Option<&Wanted> {
     match (step.length, &step.ways[..]) {
@@ -158,6 +164,67 @@ pub(super) fn starts(steps: &[Typed], end: usize, typed: Made, indexed: Made) ->
         }
     }
     out
+}
+
+/// Words side by side that are one or more words of a field with shingles.
+/// Each of these takes up one place, however many it is made of.
+pub(super) struct Run {
+    /// How far into the typed text.
+    pub at: usize,
+    /// How far into the run each is. None if no document can have it.
+    pub words: Vec<(usize, Wanted)>,
+    /// How many words of the field they may be.
+    pub tokens: Vec<usize>,
+    /// How few would say the same, if they could.
+    pub fewest: usize,
+}
+
+impl From<Start> for Run {
+    fn from(start: Start) -> Self {
+        let words = if start.is_empty() { Vec::new() } else { start.words };
+        Self { at: start.at, words, tokens: vec![1], fewest: 1 }
+    }
+}
+
+/// What stands for a text that takes up so many places, where shingles are
+/// looked for one by one. One that is longer than the shortest goes over the
+/// place where the next begins, so there all of the text stays together. Only
+/// its last word can then be a long one: after it nothing else follows in the
+/// next place.
+pub(super) fn runs(steps: &[Typed], end: usize, typed: Made, indexed: Made) -> Vec<Run> {
+    let words: Option<Vec<(usize, &Wanted)>> =
+        steps.iter().map(|step| Some((step.at, word(step)?))).collect();
+    let words = words.unwrap_or_default();
+    let shortest = if typed.words { 1 } else { typed.sizes.min };
+    let (first, end) = match (words.first(), words.last()) {
+        (Some((first, _)), Some((last, _))) if typed.words => (*first, last + 1),
+        (Some((first, _)), _) => (first.saturating_sub(shortest - 1), end),
+        _ => return Vec::new(),
+    };
+    let places = (end - first + 1).saturating_sub(shortest);
+    // How many places a longer shingle goes over.
+    let longer = typed.sizes.min.max(shortest + 1) + 1 - shortest..=typed.sizes.max + 1 - shortest;
+    if places < *longer.start() || longer.is_empty() {
+        return starts(steps, end, typed, indexed).into_iter().map(Run::from).collect();
+    }
+    let has = |goes_over: usize| indexed.has(shortest + goes_over - 1);
+    let last = longer.clone().rev().filter(|last| *last <= places).chain([1]);
+    let last = last.filter(|last| has(*last) && (*last == places || has(1)));
+    let tokens: Vec<usize> = last.map(|last| places + 1 - last).collect();
+    let mut fewest = vec![0; places + 1];
+    for place in 1..=places {
+        let others = longer.clone().take_while(|over| *over <= place).map(|over| fewest[place - over]);
+        fewest[place] = 1 + others.chain([fewest[place - 1]]).min().unwrap_or(0);
+    }
+    vec![Run {
+        at: first,
+        words: match tokens.is_empty() {
+            false => words.into_iter().map(|(at, word)| (at - first, word.clone())).collect(),
+            true => Vec::new(),
+        },
+        tokens,
+        fewest: fewest[places],
+    }]
 }
 
 /// Shingles in a field: any of those that begin in one place, or some of

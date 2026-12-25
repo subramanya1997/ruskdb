@@ -280,6 +280,11 @@ impl Analyzer {
         self.single_position() && self.0.indexed.iter().all(|filter| filter.adds_none())
     }
 
+    /// True when no word of a text is dropped or made into several.
+    pub fn keeps_each_word(&self) -> bool {
+        self.0.indexed.iter().all(|filter| filter.keeps_each())
+    }
+
     /// What the final filter adds to the words, if it is one an index
     /// leaves out.
     pub fn expansion(&self) -> Option<Expansion> {

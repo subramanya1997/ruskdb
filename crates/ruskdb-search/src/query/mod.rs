@@ -40,6 +40,7 @@ pub(crate) mod telling;
 mod term_level;
 mod typed_shingles;
 mod vectors;
+mod with_shingles;
 mod word_stats;
 mod wrapper;
 

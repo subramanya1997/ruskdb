@@ -617,6 +617,11 @@ impl Filter {
         matches!(self.action, Change(_) | ChangeWith(_) | ChangeUnmarked(_) | Stem(_) | Keep(_))
     }
 
+    /// Whether each token stays one.
+    pub(crate) fn keeps_each(&self) -> bool {
+        self.adds_none() && !matches!(self.action, Keep(_))
+    }
+
     /// Whether the tokens this filter makes of one stay in its place.
     pub(crate) fn keeps_positions(&self) -> bool {
         self.keeps_positions
