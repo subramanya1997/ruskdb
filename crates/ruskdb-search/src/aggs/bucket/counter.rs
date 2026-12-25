@@ -10,7 +10,7 @@ use super::tuple::Tuples;
 use crate::aggs::block::{Block, Budget, Subs};
 use crate::aggs::column::{Column, Fetched};
 use crate::aggs::partial::Group;
-use crate::aggs::value::Key;
+use crate::aggs::value::{Key, hash_key};
 
 pub(crate) struct Counter {
     pub tally: Tally,
@@ -82,6 +82,14 @@ impl Counter {
         codes
     }
 
+    /// The raw value a code stands for.
+    pub fn raw(&self, code: u64) -> u64 {
+        match &self.from {
+            From::One { base, .. } => code + base,
+            From::Many(_) => code,
+        }
+    }
+
     /// What codes stand for, which are in ascending order.
     fn keys(&self, codes: &[u64]) -> Result<Vec<Key>> {
         match &self.from {
@@ -90,6 +98,18 @@ impl Counter {
                 column.keys(&codes.iter().map(|code| code + base).collect::<Vec<_>>())
             }
             From::Many(tuples) => Ok(tuples.keys(codes)?.into_iter().map(Key::Many).collect()),
+        }
+    }
+
+    /// Hashes of what codes stand for, in no order.
+    pub fn hashes(&self, mut codes: Vec<u64>) -> Result<Vec<u64>> {
+        codes.sort_unstable();
+        match &self.from {
+            From::One { column, base, .. } => {
+                codes.iter_mut().for_each(|code| *code += base);
+                column.hashes(&codes)
+            }
+            From::Many(_) => Ok(self.keys(&codes)?.iter().map(hash_key).collect()),
         }
     }
 

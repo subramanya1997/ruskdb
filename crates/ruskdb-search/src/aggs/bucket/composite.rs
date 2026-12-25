@@ -14,7 +14,7 @@ use crate::aggs::answer::{Answer, Bucket, Finishing};
 use crate::aggs::block::{Block, Collector, Lease, NOWHERE, Subs, check_buckets};
 use crate::aggs::options::{Options, no_number, not_yet, refused, token, unparsable};
 use crate::aggs::partial::{Group, Keyed, Partial, parts};
-use crate::aggs::source::{Accepts, Binding, Shape, Source, Values};
+use crate::aggs::source::{Accepts, Binding, Shape, Source, Values, value_type};
 use crate::aggs::tree::{Agg, Aggregation, Bound, Level, Segment};
 use crate::aggs::value::{Format, Held, Key, NumberMap, Real};
 
@@ -80,7 +80,7 @@ impl Sorted {
             missing: None,
             format: if dates { text("format")? } else { None },
             zone: if dates { text("time_zone")? } else { None },
-            kind: text("value_type")?,
+            kind: value_type(&options)?,
         };
         let descending = match options.text("order")?.map(str::to_lowercase).as_deref() {
             None | Some("asc") => false,

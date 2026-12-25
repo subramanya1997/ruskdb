@@ -42,7 +42,11 @@ async fn nothing_has_an_answer_for_every_aggregation() {
             json!({ "doc_count_error_upper_bound": 0, "sum_other_doc_count": 0, "buckets": [] })
         }),
         ("histogram", json!({ "field": "count", "interval": 5 }), no_buckets.clone()),
-        ("date_histogram", json!({ "field": "day", "fixed_interval": "1d" }), no_buckets),
+        ("date_histogram", json!({ "field": "day", "fixed_interval": "1d" }), no_buckets.clone()),
+        ("rare_terms", json!({ "field": "tag" }), no_buckets.clone()),
+        ("ip_prefix", json!({ "field": "ip", "prefix_length": 8 }), no_buckets.clone()),
+        ("variable_width_histogram", json!({ "field": "count" }), no_buckets),
+        ("auto_date_histogram", json!({ "field": "day" }), json!({ "buckets": [], "interval": "1s" })),
         ("value_count", json!({ "field": "tag" }), json!({ "value": 0 })),
         ("cardinality", json!({ "field": "tag" }), json!({ "value": 0 })),
         ("sum", json!({ "field": "price" }), json!({ "value": 0.0 })),
@@ -239,6 +243,12 @@ async fn answers_do_not_depend_on_how_documents_are_spread() {
         "page": { "composite": { "size": 40, "sources": [
             { "tag": { "terms": { "field": "tag", "order": "desc" } } },
             { "ip": { "terms": { "field": "ip", "missing_bucket": true } } } ] }, "aggs": metrics },
+        "rare": { "rare_terms": { "field": "tag", "max_doc_count": 60 }, "aggs": metrics },
+        "subnets": { "ip_prefix": { "field": "ip", "prefix_length": 31 }, "aggs": metrics },
+        "auto": { "auto_date_histogram": { "field": "day", "buckets": 12 }, "aggs": metrics },
+        "tag_auto": { "terms": tags, "aggs": {
+            "auto": { "auto_date_histogram": { "field": "day", "buckets": 3 }, "aggs": { "tags": { "terms": tags } } } } },
+        "close": { "variable_width_histogram": { "field": "count", "buckets": 8 }, "aggs": metrics },
     });
     for query in [
         json!({ "match_all": {} }),
@@ -273,6 +283,13 @@ async fn answers_do_not_depend_on_how_documents_are_spread() {
             let last = own.iter().map(|doc| doc["day"].as_u64().unwrap()).max().unwrap();
             assert_eq!(bucket["last"]["value"], last as f64, "{bucket}");
         }
+        let rare = one["tags"]["buckets"].as_array().unwrap().iter();
+        let rare = rare.filter(|bucket| bucket["doc_count"].as_u64().unwrap() <= 60).count();
+        assert_eq!(one["rare"]["buckets"].as_array().unwrap().len(), rare);
+        let dated = one["auto"]["buckets"].as_array().unwrap();
+        assert!((1..=12).contains(&dated.len()), "{}", dated.len());
+        let counts = dated.iter().map(|bucket| bucket["doc_count"].as_u64().unwrap());
+        assert_eq!(counts.sum::<u64>(), found.len() as u64);
     }
 }
 

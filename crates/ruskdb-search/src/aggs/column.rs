@@ -571,7 +571,7 @@ impl Fetched {
 
     /// Orders the values of each document, and drops repeated ones with
     /// `distinct`.
-    fn sort_each(&mut self, distinct: bool) {
+    pub fn sort_each(&mut self, distinct: bool) {
         if self.at.is_sorted_by(|a, b| a < b) {
             return;
         }

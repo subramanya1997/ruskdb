@@ -227,6 +227,10 @@ impl Aggregation for Terms {
         self.sizes.floor() == 0
     }
 
+    fn least(&self) -> u64 {
+        self.sizes.floor()
+    }
+
     fn bind(&self, binding: &Binding<'_>, agg: &Agg) -> Result<Box<dyn Bound>> {
         let order = Order::resolve(&self.order, &agg.subs)?;
         let values = self.source.bind(binding, Accepts::Anything, "terms")?;

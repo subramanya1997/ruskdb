@@ -136,7 +136,7 @@ impl Bound for BoundMissing {
 }
 
 /// Has one bucket for each of the parent, with the same number.
-struct OneBucket<F> {
+pub(crate) struct OneBucket<F> {
     subs: Subs,
     counts: Vec<u64>,
     buckets: Vec<u32>,
@@ -146,7 +146,7 @@ struct OneBucket<F> {
 }
 
 impl<F: FnMut(&Block<'_>, &mut [u32]) + Send + 'static> OneBucket<F> {
-    fn boxed(subs: Subs, sift: F) -> Box<dyn Collector> {
+    pub fn boxed(subs: Subs, sift: F) -> Box<dyn Collector> {
         Box::new(Self { subs, counts: Vec::new(), buckets: Vec::new(), sift })
     }
 }

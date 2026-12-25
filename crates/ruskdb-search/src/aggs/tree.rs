@@ -93,7 +93,7 @@ pub(crate) trait Aggregation: Send + Sync {
         Numbers::None
     }
 
-    /// How many fields its buckets are made of.
+    /// How many fields have values that the answer shows.
     fn fields(&self) -> usize {
         1
     }
@@ -107,6 +107,11 @@ pub(crate) trait Aggregation: Send + Sync {
     /// aggregations require.
     fn is_histogram(&self) -> bool {
         false
+    }
+
+    /// The least number of documents its buckets have to have.
+    fn least(&self) -> u64 {
+        0
     }
 
     /// What to show of documents, if the answer has any.
@@ -133,6 +138,12 @@ pub(crate) trait Bound: Send + Sync {
     }
 
     fn needs_scores(&self) -> bool {
+        false
+    }
+
+    /// Whether buckets of a segment may still be put together at the end, so
+    /// that what is in them has to be complete.
+    fn joins_buckets(&self) -> bool {
         false
     }
 
@@ -363,7 +374,9 @@ pub(crate) fn collectors<'a>(
 ) -> Result<Subs> {
     let (mut list, mut heavy) = (Vec::new(), false);
     for agg in aggs {
-        list.push(agg.what.collector(segment, collectors_of(&agg.subs, segment)?)?);
+        let alone = segment.alone && !agg.what.joins_buckets();
+        let subs = collectors_of(&agg.subs, &Segment { alone, ..*segment })?;
+        list.push(agg.what.collector(segment, subs)?);
         heavy |= agg.what.is_heavy();
     }
     Ok(Subs::new(list, heavy))

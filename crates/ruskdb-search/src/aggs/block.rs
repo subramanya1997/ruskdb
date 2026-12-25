@@ -283,7 +283,7 @@ impl Subs {
         let renamed: Vec<u32>;
         let buckets = match self.later.take() {
             Some(later) => {
-                later.replay(buckets, &mut self.list)?;
+                later.replay(buckets.chunks(1), &mut self.list)?;
                 renamed = (0..buckets.len() as u32).collect();
                 &renamed[..]
             }
@@ -297,6 +297,17 @@ impl Subs {
             }
         }
         Ok(out)
+    }
+
+    /// The same for sets of buckets that turned out to belong together. Only
+    /// after [`defer`](Self::defer).
+    pub fn finish_sets(&mut self, sets: &[Vec<u32>]) -> Result<Vec<Vec<Partial>>> {
+        if let Some(later) = self.later.take()
+            && !self.list.is_empty()
+        {
+            later.replay(sets.iter().map(Vec::as_slice), &mut self.list)?;
+        }
+        self.finish(&(0..sets.len() as u32).collect::<Vec<_>>())
     }
 
     /// See [`Collector::peek`].
@@ -320,14 +331,21 @@ impl Later {
         self.lease.hold(4 * (self.docs.capacity() + self.owners.capacity() + self.scores.capacity()))
     }
 
-    /// Shows the collectors the documents of the buckets that are wanted,
-    /// numbered in the order they are wanted.
-    fn replay(self, wanted: &[u32], list: &mut [Box<dyn Collector>]) -> Result<()> {
+    /// Shows the collectors the documents of these sets of buckets, each of
+    /// which is one bucket to them, numbered in the order they come.
+    fn replay<'a>(
+        self,
+        wanted: impl ExactSizeIterator<Item = &'a [u32]>,
+        list: &mut [Box<dyn Collector>],
+    ) -> Result<()> {
+        let buckets = wanted.len() as u32;
         let known = self.owners.iter().copied().max().map_or(0, |last| last as usize + 1);
         let mut number = vec![NOWHERE; known];
-        for (n, &bucket) in wanted.iter().enumerate() {
-            if let Some(slot) = number.get_mut(bucket as usize) {
-                *slot = n as u32;
+        for (n, set) in (0..).zip(wanted) {
+            for &bucket in set {
+                if let Some(slot) = number.get_mut(bucket as usize) {
+                    *slot = n;
+                }
             }
         }
         let (mut docs, mut owners) = (Vec::with_capacity(BLOCK), Vec::with_capacity(BLOCK));
@@ -358,7 +376,7 @@ impl Later {
             let block = Block {
                 docs: &docs,
                 owners: Owners::Each(&owners),
-                buckets: wanted.len() as u32,
+                buckets,
                 scores: (!self.scores.is_empty()).then_some(&scores[..]),
                 weights: (!self.weights.is_empty()).then_some(&weights[..]),
             };

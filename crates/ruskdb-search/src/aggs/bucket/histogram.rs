@@ -194,6 +194,10 @@ impl Aggregation for Histogram {
     fn is_histogram(&self) -> bool {
         true
     }
+
+    fn least(&self) -> u64 {
+        self.least
+    }
 }
 
 impl Histogram {
