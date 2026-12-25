@@ -580,7 +580,7 @@ fn work_out(
     // Changes are made to what a search would return of the document, also if
     // it has only just been written.
     let change = |before: &Now<'_>, changes: &str| {
-        let kept = before.raw.as_deref().map(|raw| mapper.kept_source().apply(raw.into())).transpose()?;
+        let kept = before.raw.as_deref().map(|raw| mapper.keep(raw.into(), None)).transpose()?;
         match kept.flatten() {
             Some(raw) => merge(&raw, changes),
             None => {

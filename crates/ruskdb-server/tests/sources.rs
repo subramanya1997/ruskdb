@@ -136,7 +136,6 @@ async fn modes_are_followed_or_refused() {
     let api = Api::new();
     let with = |mode: &str| json!({ "settings": { "index.mapping.source.mode": mode } });
     for (mode, why) in [
-        ("synthetic", "is not supported yet"),
         ("columnar_stored", "unsupported source mode [COLUMNAR_STORED] for index mode [standard]"),
         ("other", "unknown source mode [other]"),
     ] {
@@ -226,4 +225,99 @@ async fn stored_fields_do_not_need_a_source() {
     let copy = json!({ "source": { "index": "part" }, "dest": { "index": "other" } });
     assert_eq!(api.ok("POST", "/_reindex?refresh=true", copy).await["created"], 1);
     assert_eq!(api.ok("GET", "/other/_doc/1", "").await["_source"], json!({ "n": "n" }));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_synthetic_source_has_the_form_of_the_columns() {
+    let api = Api::new();
+    let fields = json!({
+        "k": { "type": "keyword" }, "n": { "type": "long" }, "t": { "type": "text" },
+        "s": { "type": "keyword", "store": true, "doc_values": false },
+    });
+    let settings = json!({ "index.mapping.source.mode": "synthetic" });
+    api.ok("PUT", "/i", json!({ "settings": settings, "mappings": { "properties": fields } })).await;
+    api.ok("PUT", "/plain", json!({ "mappings": { "properties": fields } })).await;
+    let given =
+        json!({ "k": ["b", "a", "b"], "n": [2, 1, 2], "t": ["y", "x"], "s": ["b", "a"], "o.new": [3, 1] });
+    let formed =
+        json!({ "k": ["a", "b"], "n": [1, 2, 2], "t": ["y", "x"], "s": ["b", "a"], "o": { "new": [1, 3] } });
+    for index in ["i", "plain"] {
+        api.ok("PUT", &format!("/{index}/_doc/1?refresh=true"), &given).await;
+    }
+    assert_eq!(api.ok("GET", "/i/_doc/1", "").await["_source"], formed);
+    assert_eq!(api.ok("GET", "/plain/_doc/1", "").await["_source"], given);
+    let forced = "force_synthetic_source=true";
+    assert_eq!(api.ok("GET", &format!("/plain/_doc/1?{forced}"), "").await["_source"], formed);
+    let several = api.ok("POST", &format!("/plain/_mget?{forced}"), json!({ "ids": ["1"] })).await;
+    assert_eq!(several["docs"][0]["_source"], formed);
+
+    let search = json!({
+        "query": { "match": { "t": "x" } }, "_source": ["n", "o"], "fields": ["k"], "stored_fields": ["s"],
+        "highlight": { "fields": { "t": {} } },
+    });
+    for path in ["/i/_search".to_string(), format!("/plain/_search?{forced}")] {
+        let found = api.ok("POST", &path, &search).await;
+        let hit = &found["hits"]["hits"][0];
+        assert_eq!(hit["_source"], json!({ "n": [1, 2, 2], "o": { "new": [1, 3] } }), "{path}");
+        assert_eq!(hit["fields"], json!({ "k": ["a", "b"], "s": ["b", "a"] }), "{path}");
+        assert_eq!(hit["highlight"], json!({ "t": ["<em>x</em>"] }), "{path}");
+    }
+
+    // An update starts from what the index has, and so does a second one
+    // that comes before the first is committed.
+    let update = json!({ "doc": { "n": [9, 8] } });
+    api.ok("POST", "/i/_update/1", &update).await;
+    api.ok("POST", "/i/_update/1?refresh=true", json!({ "doc": { "k": ["z", "a"] } })).await;
+    let mut updated = formed.clone();
+    updated["n"] = json!([8, 9]);
+    updated["k"] = json!(["a", "z"]);
+    assert_eq!(api.ok("GET", "/i/_doc/1", "").await["_source"], updated);
+    let copy = json!({ "source": { "index": "i" }, "dest": { "index": "copy" } });
+    api.ok("POST", "/_reindex?refresh=true", copy).await;
+    assert_eq!(api.ok("GET", "/copy/_doc/1", "").await["_source"], updated);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_synthetic_source_cannot_be_is_refused() {
+    let api = Api::new();
+    let index = |keep: &str, mappings: Value| {
+        let settings =
+            json!({ "index.mapping.source.mode": "synthetic", "index.mapping.synthetic_source_keep": keep });
+        json!({ "settings": settings, "mappings": mappings })
+    };
+    for (body, reason) in [
+        (
+            index("none", json!({ "_source": { "excludes": ["a"] } })),
+            "filtering the stored _source is incompatible with synthetic source",
+        ),
+        (index("all", json!({})), "index.mapping.synthetic_source_keep can't be set to [all]"),
+        (index("some", json!({})), "for setting [index.mapping.synthetic_source_keep]"),
+        (
+            index(
+                "none",
+                json!({ "properties": { "a": { "type": "long", "synthetic_source_keep": "some" } } }),
+            ),
+            "Unknown synthetic_source_keep value [some], accepted values are [none,arrays,all]",
+        ),
+    ] {
+        let (status, why) = api.refused("PUT", "/i", body).await;
+        assert!(status == 400 && why.contains(reason), "{status} {why}");
+    }
+    let mappings = json!({ "properties": { "a": { "type": "long", "synthetic_source_keep": "all" } } });
+    api.ok("PUT", "/i", index("arrays", mappings)).await;
+    let (status, why) =
+        api.refused("PUT", "/i/_settings", json!({ "index.mapping.synthetic_source_keep": "none" })).await;
+    assert!(status == 400 && why.contains("Can't update non dynamic setting"), "{status} {why}");
+    // What a field keeps may change; documents that are there stay as they are.
+    api.ok("PUT", "/i/_doc/1?refresh=true", json!({ "a": [2, 1] })).await;
+    api.ok(
+        "PUT",
+        "/i/_mapping",
+        json!({ "properties": { "a": { "type": "long", "synthetic_source_keep": "none" } } }),
+    )
+    .await;
+    api.ok("PUT", "/i/_doc/2?refresh=true", json!({ "a": [2, 1] })).await;
+    for (id, expected) in [("1", json!({ "a": [2, 1] })), ("2", json!({ "a": [1, 2] }))] {
+        assert_eq!(api.ok("GET", &format!("/i/_doc/{id}"), "").await["_source"], expected);
+    }
 }

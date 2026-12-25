@@ -41,6 +41,8 @@ pub(crate) struct Fetcher {
     filter: Option<SourceFilter>,
     fields: FieldPlan,
     stored: StoredPlan,
+    /// Whether to give sources the form of synthetic ones.
+    reshapes: bool,
     columns: Vec<ColumnAsked>,
     version: bool,
     seq_no: bool,
@@ -98,6 +100,8 @@ impl Fetcher {
             filter: request.source_filter.clone(),
             fields: FieldPlan::resolve(&request.fields, ctx)?,
             stored: StoredPlan::resolve(request.stored_fields.as_ref(), ctx)?,
+            reshapes: request.force_synthetic_source
+                && *builder.mapper().kept_source() != KeptSource::Synthetic,
             columns,
             version: request.version,
             seq_no: request.seq_no_primary_term,
@@ -271,6 +275,14 @@ impl Fetcher {
     /// Fills in everything that comes from the source, or from the values
     /// that are held `apart` from it.
     fn read_source(&self, raw: Option<&str>, apart: Option<&str>, hit: &mut Hit) -> Result<()> {
+        let reshaped = match raw.filter(|_| self.reshapes) {
+            Some(raw) => {
+                let document = serde_json::from_str(raw).map_err(Error::internal)?;
+                Some(self.ctx.builder.mapper().synthetic(raw, &document).to_string())
+            }
+            None => None,
+        };
+        let raw = reshaped.as_deref().or(raw);
         if let (true, None, Some(raw)) = (self.with_source, &self.filter, raw) {
             hit.source = Some(RawValue::from_string(raw.to_string()).map_err(Error::internal)?);
         }

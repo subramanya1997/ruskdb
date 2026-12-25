@@ -29,4 +29,6 @@ pub use highlight::HighlightSpec;
 pub use query::{Built, QueryBuilder, changes_with_time};
 pub use request::{Params, SearchRequest, SourceFilter, TrackTotal};
 pub use response::{About, Hit, Responses, SearchResponse, SearchStats, View};
-pub use service::{FieldsAsked, Scope, SearchConfig, SearchService, Snapshot, SuggestResponse, Validated};
+pub use service::{
+    FieldsAsked, Returned, Scope, SearchConfig, SearchService, Snapshot, SuggestResponse, Validated,
+};

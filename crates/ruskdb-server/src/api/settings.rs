@@ -114,10 +114,9 @@ const NOT_YET: &[&str] = &[
 fn check_source_mode(mode: &str) -> Result<()> {
     check_mode(mode).map_err(Error::invalid)?;
     match mode.to_ascii_lowercase().as_str() {
-        "synthetic" => Err(Error::invalid("[index.mapping.source.mode=synthetic] is not supported yet")),
         "columnar_stored" => Err(Error::invalid(
             "unsupported source mode [COLUMNAR_STORED] for index mode [standard]; supported values: \
-             [DISABLED, STORED]",
+             [DISABLED, STORED, SYNTHETIC]",
         )),
         _ => Ok(()),
     }
@@ -247,6 +246,9 @@ pub(crate) fn apply(config: &mut IndexConfig, settings: &Value) -> Result<()> {
                 return Err(Error::invalid(format!("[index.mode={text}] is not supported yet")));
             }
             "mapping.source.mode" => check_source_mode(&text)?,
+            "mapping.synthetic_source_keep" if text.eq_ignore_ascii_case("all") => {
+                return Err(Error::invalid(format!("index.{name} can't be set to [all]")));
+            }
             name if is_among(NOT_YET, name) && text != "false" => {
                 return Err(Error::invalid(format!("setting [index.{name}] is not supported yet")));
             }
