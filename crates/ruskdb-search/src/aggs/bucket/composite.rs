@@ -72,19 +72,21 @@ impl Sorted {
             "geotile_grid" => None,
             other => return Err(unparsable(format!("invalid source type: {other}"))),
         };
-        if options.has("script") {
-            return Err(not_yet("[script] in an aggregation"));
-        }
         let cells = (kind == "geotile_grid").then(|| grid::Asked::parse(&kind, &options)).transpose()?;
+        if cells.is_some() && options.get("script").is_some() {
+            return Err(not_yet("[script] of [geotile_grid] in a composite aggregation"));
+        }
         let dates = kind == "date_histogram";
         let text = |key| Ok::<_, Error>(options.text(key)?.map(str::to_owned));
         let source = Source {
-            field: Some(options.required("field")?.to_owned()),
+            field: text("field")?,
+            script: options.script("script")?,
             missing: None,
             format: if dates { text("format")? } else { None },
             zone: if dates { text("time_zone")? } else { None },
             kind: value_type(&options)?,
         };
+        let source = source.given()?;
         let descending = match options.text("order")?.map(str::to_lowercase).as_deref() {
             None | Some("asc") => false,
             Some("desc") => true,

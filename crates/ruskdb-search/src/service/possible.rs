@@ -1,12 +1,14 @@
 //! Which indexes can have something for a filter.
 
-use ruskdb_common::{Kind, MODE_FIELD, Result};
+use ruskdb_common::{Kind, Result};
 use serde_json::{Map, Value, json};
 use tantivy::query::{AllQuery, EmptyQuery};
 
 use super::failures::Stop;
 use super::{Moment, Part, SearchService};
-use crate::query::QueryBuilder;
+use crate::query::constant::ConstantQuery;
+use crate::query::constants::is_constant;
+use crate::query::{Occasion, QueryBuilder};
 use crate::request::{RuntimeMappings, SearchRequest, TrackTotal};
 
 /// What a filter lets through of an index, as far as that can be told
@@ -89,7 +91,7 @@ impl Chance {
     /// Of a clause that holds no others. Those on a field that the index does
     /// not have, or has one value for, are settled, and so are ranges of time
     /// once somebody looks. Anything else may match, as in Elasticsearch.
-    fn of_clause(kind: &str, dsl: &Value, builder: &QueryBuilder) -> Self {
+    fn of_clause(kind: &str, dsl: &Value, builder: &QueryBuilder, occasion: &Occasion) -> Self {
         let field = || dsl[kind].as_object()?.keys().find(|key| !matches!(key.as_str(), "boost" | "_name"));
         let is_settled = match kind {
             "range" => {
@@ -103,14 +105,18 @@ impl Chance {
                 }
                 true
             }
-            "match" => field().is_some_and(|name| name == "_index" || name == MODE_FIELD),
+            "match" => field().is_some_and(|name| is_constant(name)),
             "exists" | "fuzzy" | "ids" | "match_all" | "match_none" | "prefix" | "term" | "terms"
             | "wildcard" => true,
             _ => false,
         };
-        match is_settled.then(|| builder.build(dsl)) {
-            Some(Ok(query)) if query.is::<EmptyQuery>() => Nothing,
-            Some(Ok(query)) if query.is::<AllQuery>() => Everything,
+        let Some(Ok(built)) = is_settled.then(|| builder.build_on(dsl, occasion)) else {
+            return Perhaps(None);
+        };
+        let scored = built.query.downcast_ref::<ConstantQuery>();
+        match scored.map_or(&*built.query, ConstantQuery::inner) {
+            query if query.is::<EmptyQuery>() => Nothing,
+            query if query.is::<AllQuery>() => Everything,
             _ => Perhaps(None),
         }
     }
@@ -135,9 +141,11 @@ impl SearchService {
         let mut possible = Vec::with_capacity(parts.len());
         for part in parts {
             let ctx = self.context_with(&part.manifest, runtime).await?;
+            let other_names = self.other_names(&part.manifest, std::iter::once(filter)).await?;
+            let occasion = Occasion { other_names, ..Occasion::now() };
             // The whole filter has to make sense. If it does not for the
             // fields of an index, searching that will tell.
-            match ctx.builder.build(filter).map_err(Stop::of_query) {
+            match ctx.builder.build_on(filter, &occasion).map_err(Stop::of_query) {
                 Ok(_) => {}
                 Err(Stop::Request(error)) => return Err(error),
                 Err(Stop::Index(_)) => {
@@ -145,7 +153,8 @@ impl SearchService {
                     continue;
                 }
             }
-            let found = match Chance::of(filter, &|kind, dsl| Chance::of_clause(kind, dsl, &ctx.builder)) {
+            let of_clause = |kind: &str, dsl: &Value| Chance::of_clause(kind, dsl, &ctx.builder, &occasion);
+            let found = match Chance::of(filter, &of_clause) {
                 Nothing => false,
                 Everything | Perhaps(None) => true,
                 Perhaps(Some(ranges)) => {
@@ -163,8 +172,7 @@ impl SearchService {
 
 #[cfg(test)]
 mod tests {
-    use ruskdb_common::{CURRENT_FORMAT, IndexConfig, Mapping};
-    use ruskdb_split::DocMapper;
+    use ruskdb_common::{CURRENT_FORMAT, IndexConfig, MODE_FIELD, Mapping};
 
     use super::*;
 
@@ -174,8 +182,10 @@ mod tests {
         let mapping = Mapping::from_request(&mapping).unwrap();
         let config =
             IndexConfig { format: CURRENT_FORMAT, name: "a".into(), mapping, ..IndexConfig::default() };
-        let builder = QueryBuilder::new(DocMapper::new(&config).unwrap());
-        let of = |dsl: Value| Chance::of(&dsl, &|kind, dsl| Chance::of_clause(kind, dsl, &builder));
+        let builder = QueryBuilder::for_index(&config).unwrap();
+        let occasion = Occasion { other_names: ["of-a".to_string()].into(), ..Occasion::now() };
+        let of =
+            |dsl: Value| Chance::of(&dsl, &|kind, dsl| Chance::of_clause(kind, dsl, &builder, &occasion));
         let any = |clauses: Value| json!({ "bool": { "should": clauses } });
         let time = || json!({ "range": { "t": { "gte": 1 } } });
         let word = || json!({ "term": { "k": "x" } });
@@ -185,6 +195,7 @@ mod tests {
         for dsl in [
             none(),
             json!({ "terms": { MODE_FIELD: ["logsdb"] } }),
+            json!({ "prefix": { "_index": "b" } }),
             json!({ "range": { "other": { "gte": 1 } } }),
             json!({ "exists": { "field": "other" } }),
             json!({ "bool": { "must": [time(), none()] } }),
@@ -198,6 +209,8 @@ mod tests {
         for dsl in [
             all(),
             json!({ "bool": {} }),
+            json!({ "match": { "_index": "a" } }),
+            json!({ "term": { "_index": "of-a" } }),
             json!({ "bool": { "must_not": [none()], "should": [word(), all()] } }),
         ] {
             assert_eq!(of(dsl.clone()), Everything, "{dsl}");

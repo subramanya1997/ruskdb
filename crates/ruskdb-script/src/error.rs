@@ -217,6 +217,7 @@ impl ScriptError {
             "illegal_argument_exception" => "illegal_argument_exception",
             "unsupported_operation_exception" => "unsupported_operation_exception",
             "class_cast_exception" => "class_cast_exception",
+            "null_pointer_exception" => "null_pointer_exception",
             _ => return self,
         };
         self.reason = self.cause.reason.clone().unwrap_or_default();
@@ -233,7 +234,7 @@ impl ScriptError {
     /// exceptions are taken to be the fault of who sent the request.
     fn status(&self) -> u16 {
         match self.kind {
-            "unsupported_operation_exception" | "class_cast_exception" => 500,
+            "unsupported_operation_exception" | "class_cast_exception" | "null_pointer_exception" => 500,
             _ => 400,
         }
     }

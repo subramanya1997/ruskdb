@@ -810,13 +810,21 @@ document by document.
   Scripted searches give their core back now and then, and end with the
   request's timeout, its cancellation or the client's leaving. The first error
   of a script ends the search and is what the request answers.
+- **Aggregations** take a script for their values, alone or to change those of
+  a field. Its results for the documents that match are written into columns of
+  a segment before the aggregations run (`ruskdb-search/src/aggs/made.rs`), so
+  that these need not know where values come from. Runtime fields go the same
+  way.
 - **Runtime fields** (`ruskdb-split/src/runtime.rs`) are part of a mapping or a
   request and take no space in the index. Their values come from a script, or
   from the document's source if they have none, and are made for one document
   after the other: queries judge them last, sorting and `fields` read them as
   if they were columns, and for aggregations a column is made in memory of the
   documents that matched. Queries, sorting and aggregations see no difference
-  but the time it takes: there is no index to skip documents by.
+  but the time it takes: there is no index to skip documents by. Points are
+  rounded as a column would, and only `fields` shows them as the script has
+  them. What aggregations find in a split is not kept for later requests when
+  runtime fields are involved.
 - **Fields with a script** (`ruskdb-split/src/scripted.rs`) are calculated when
   a document is indexed, right after its other fields are known, and stored
   like any other. A script may read a field that another one makes; then that

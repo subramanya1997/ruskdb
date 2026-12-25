@@ -185,10 +185,11 @@ impl Ranges {
             asked: asked.collect::<Result<_>>()?,
             keyed: options.flag("keyed")?.unwrap_or(false),
             source: match of {
-                Of::Distances(_) if options.has("script") => {
-                    return Err(not_yet("[script] in an aggregation"));
+                Of::Distances(_) if options.get("script").is_some() => {
+                    return Err(not_yet("[script] in [geo_distance]"));
                 }
                 Of::Distances(_) => Source::of_points(options, "field, script")?,
+                Of::Addresses => Source::parse_field(options)?.given()?,
                 _ => Source::parse(options)?,
             },
         })

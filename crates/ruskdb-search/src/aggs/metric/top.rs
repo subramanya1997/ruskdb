@@ -195,7 +195,7 @@ impl TopMetrics {
     pub fn parse(options: &Options<'_>) -> Result<Self> {
         let source = |value: &Value| -> Result<Source> {
             let inner = Options::of("metrics", value)?;
-            let source = Source::parse(&inner)?;
+            let source = Source::parse_field(&inner)?.given()?;
             inner.done()?;
             Ok(source)
         };
@@ -272,7 +272,7 @@ impl Aggregation for TopMetrics {
         let metrics =
             self.metrics.iter().map(|source| source.bind(binding, Accepts::Anything, "top_metrics"));
         let metrics = metrics.collect::<Result<Vec<Values>>>()?;
-        let is_made = |values: &&Values| values.computed.is_some() && values.codes_words();
+        let is_made = |values: &&Values| values.maker.is_some() && values.codes_words();
         if let Some(Values { column: Some(name), kind: Some(kind), .. }) = metrics.iter().find(is_made) {
             return Err(refused(format!(
                 "top_metrics can only collect bytes that have segment ordinals but Field [{name}] of type [{}] \

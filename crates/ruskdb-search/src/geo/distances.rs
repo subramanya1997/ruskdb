@@ -3,11 +3,13 @@
 use std::sync::Mutex;
 
 use ruskdb_geo::{Area, Origin, Point, plane_distance};
-use tantivy::columnar::{Cardinality, Column};
+use tantivy::columnar::Column;
 use tantivy::{DocId, SegmentReader};
 
+use super::Points;
 use crate::query::mishap::Mishap;
 use crate::request::Mode;
+use crate::scripts::Computed;
 use crate::turn::Pace;
 
 /// Places to measure the points of a field from.
@@ -31,12 +33,14 @@ impl Distance {
 #[derive(Debug, Clone)]
 pub(crate) struct Measure {
     pub distance: Distance,
+    /// The runtime field that has the points, instead of a column.
+    pub computed: Option<Computed>,
     pub mishap: Mishap,
 }
 
 impl PartialEq for Measure {
     fn eq(&self, other: &Self) -> bool {
-        self.distance == other.distance
+        self.distance == other.distance && self.computed == other.computed
     }
 }
 
@@ -53,8 +57,7 @@ pub(crate) fn distance(origin: &Origin, held: i64, is_plane: bool) -> f64 {
 
 /// The distances of the documents of a segment.
 pub(crate) struct Distances {
-    column: Column<i64>,
-    is_multi: bool,
+    points: Points,
     origins: Vec<Origin>,
     is_plane: bool,
     unit: f64,
@@ -75,11 +78,10 @@ impl Distances {
         asked: &Measure,
         mode: Mode,
     ) -> tantivy::Result<Option<Self>> {
-        let Some(column) = segment.fast_fields().column_opt::<i64>(column)? else { return Ok(None) };
-        let Measure { distance: asked, mishap } = asked;
+        let Measure { distance: asked, computed, mishap } = asked;
+        let Some(points) = Points::open(segment, column, computed.as_ref())? else { return Ok(None) };
         Ok(Some(Self {
-            is_multi: column.get_cardinality() == Cardinality::Multivalued,
-            column,
+            points,
             origins: asked.origins.iter().copied().map(Origin::new).collect(),
             is_plane: asked.is_plane,
             unit: asked.unit,
@@ -92,10 +94,23 @@ impl Distances {
     /// `None` for a document without a point.
     #[inline]
     pub fn of(&self, doc: DocId) -> Option<f64> {
-        if let ([origin], false) = (&self.origins[..], self.is_multi) {
-            return self.column.first(doc).map(|held| self.between(origin, held));
+        match self.single() {
+            Some((origin, column)) => column.first(doc).map(|held| self.between(origin, held)),
+            None => self.of_several(doc),
         }
-        self.of_several(doc)
+    }
+
+    /// If there is only one distance for each document, from where it is
+    /// measured to what.
+    #[inline]
+    fn single(&self) -> Option<(&Origin, &Column<i64>)> {
+        let [origin] = &self.origins[..] else { return None };
+        self.points.single().map(|column| (origin, column))
+    }
+
+    /// To be called by the thread that has read them, once it is done.
+    pub fn rest(&self) {
+        self.points.rest();
     }
 
     fn between(&self, origin: &Origin, held: i64) -> f64 {
@@ -110,14 +125,15 @@ impl Distances {
         if self.mishap.is_set() {
             return None;
         }
-        let points = self.column.values_for_doc(doc);
-        let each = points.flat_map(|held| self.origins.iter().map(move |origin| self.between(origin, held)));
-        match self.mode {
-            Mode::Min => return each.min_by(f64::total_cmp),
-            Mode::Max => return each.max_by(f64::total_cmp),
-            Mode::Sum | Mode::Avg | Mode::Median => {}
+        let each = |held| self.origins.iter().map(move |origin| self.between(origin, held));
+        if let Mode::Min | Mode::Max = self.mode {
+            let mut best: Option<f64> = None;
+            let better = if self.mode == Mode::Min { f64::min } else { f64::max };
+            self.points.each(doc, |held| best = best.into_iter().chain(each(held)).reduce(better));
+            return best;
         }
-        let mut all: Vec<f64> = each.collect();
+        let mut all = Vec::new();
+        self.points.each(doc, |held| all.extend(each(held)));
         all.sort_by(f64::total_cmp);
         let middle = all.len() / 2;
         Some(match self.mode {
@@ -148,12 +164,11 @@ impl<'a> Nearest<'a> {
     #[inline]
     pub fn of(&mut self, doc: DocId, worst: Option<f64>) -> Option<f64> {
         let distances = self.distances;
-        let (Some(worst), [origin], false, false) =
-            (worst, &distances.origins[..], distances.is_multi, distances.is_plane)
+        let (Some(worst), Some((origin, column)), false) = (worst, distances.single(), distances.is_plane)
         else {
             return distances.of(doc);
         };
-        let held = distances.column.first(doc)?;
+        let held = column.first(doc)?;
         if self.within.as_ref().is_none_or(|(distance, _)| *distance != worst) {
             self.within = Some((worst, Area::around(origin.point(), worst * distances.unit)));
         }

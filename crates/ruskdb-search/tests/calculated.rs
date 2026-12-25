@@ -184,3 +184,34 @@ fn fields_with_scripts_have_their_rules() {
     }
     assert_eq!(refused(json!({ "type": "long", "script": null })), "");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn points_are_calculated() {
+    let cluster = with_fields(json!({
+        "lat": { "type": "double" },
+        "at": { "type": "geo_point", "script": "emit(doc['lat'].value, 7.5)" },
+        "try": { "type": "geo_point", "script": "emit(doc['lat'].value * 2, 0)", "on_script_error": "continue" },
+    }))
+    .await;
+    let docs = [
+        json!({ "_id": "a", "lat": 10 }),
+        json!({ "_id": "b", "lat": 80 }),
+        json!({ "_id": "c", "lat": 100 }),
+        json!({ "_id": "d", "lat": 1, "at": "1,2" }),
+    ];
+    let written = write(&cluster, &docs).await;
+    assert!(written[..2].iter().all(|item| item.error.is_none()));
+    assert!(reasons(&written[2]).iter().any(|why| why.starts_with("invalid latitude 100.0;")), "{written:?}");
+    let refusal = "Cannot index data directly into a field with a [script] parameter";
+    assert!(reasons(&written[3]).iter().any(|why| why == refusal), "{written:?}");
+    for (query, expected) in [
+        (json!({ "geo_distance": { "distance": "1km", "at": "10,7.5" } }), "a"),
+        (json!({ "exists": { "field": "at" } }), "ab"),
+        (json!({ "exists": { "field": "try" } }), "a"),
+        (json!({ "term": { "_ignored": "try" } }), "b"),
+    ] {
+        assert_eq!(found(&cluster, query.clone()).await, expected, "{query}");
+    }
+    let found = fields(&cluster, json!({ "query": { "ids": { "values": ["a"] } }, "fields": ["at"] })).await;
+    assert_eq!(found["at"], json!([{ "type": "Point", "coordinates": [7.5, 10.0] }]));
+}
