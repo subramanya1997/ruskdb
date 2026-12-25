@@ -22,8 +22,8 @@ use crate::{Manifest, Metastore, decode, index_folder, known_name, manifest_key,
 /// not need a new one each time.
 const STEP_MS: u64 = 5 * 60 * 1000;
 
-/// Clocks of nodes may differ by this much.
-const SKEW_MS: u64 = 60 * 1000;
+/// Clocks of nodes may differ by this much, and from that of the bucket.
+pub const SKEW_MS: u64 = 60 * 1000;
 
 /// Earlier versions an index may be held at for searches that go on. Each
 /// can keep splits from being removed.
@@ -73,8 +73,8 @@ impl Found {
         Some(Self { path: object.path, until, version })
     }
 
-    fn has_ended(&self) -> bool {
-        self.until.saturating_add(SKEW_MS) < now_ms()
+    fn has_ended(&self, now: u64) -> bool {
+        self.until.saturating_add(SKEW_MS) < now
     }
 }
 
@@ -114,7 +114,7 @@ impl Metastore {
     pub async fn pin_first(&self, index: &str, pin: &Pin<'_>) -> Result<()> {
         // At once, as each takes a round trip.
         let ((), found) = tokio::try_join!(self.pin(index, pin), self.pins(index))?;
-        let (ended, live): (Vec<Found>, Vec<Found>) = found.into_iter().partition(Found::has_ended);
+        let (ended, live) = self.sort_out(found, now_ms()).await?;
         self.remove(ended).await?;
         let mut held: BTreeSet<u64> = live.iter().map(|pin| pin.version).collect();
         held.remove(&pin.version);
@@ -139,7 +139,20 @@ impl Metastore {
     /// Whether somebody holds on to an index, at whatever version.
     pub async fn is_held(&self, index: &str) -> Result<bool> {
         known_name(index)?;
-        Ok(self.pins(index).await?.iter().any(|pin| !pin.has_ended()))
+        let (_, live) = self.sort_out(self.pins(index).await?, now_ms()).await?;
+        Ok(!live.is_empty())
+    }
+
+    /// Those that have ended and those that have not, at the time `now` by
+    /// the clock of this node. If that finds some that have ended the bucket
+    /// is asked for the time as well: a clock that is ahead must not take away
+    /// what others hold on to.
+    async fn sort_out(&self, pins: Vec<Found>, now: u64) -> Result<(Vec<Found>, Vec<Found>)> {
+        let now = match pins.iter().any(|pin| pin.has_ended(now)) {
+            true => now.min(self.bucket_time().await?),
+            false => now,
+        };
+        Ok(pins.into_iter().partition(|pin| pin.has_ended(now)))
     }
 
     async fn pins(&self, index: &str) -> Result<Vec<Found>> {
@@ -156,9 +169,8 @@ impl Metastore {
 
     /// Removes the pins of an index that have ended.
     pub async fn remove_ended_pins(&self, index: &str) -> Result<()> {
-        let mut pins = self.pins(index).await?;
-        pins.retain(Found::has_ended);
-        self.remove(pins).await
+        let (ended, _) = self.sort_out(self.pins(index).await?, now_ms()).await?;
+        self.remove(ended).await
     }
 
     /// Something that all nodes of the cluster know and nobody else, for
@@ -185,8 +197,7 @@ impl Metastore {
     /// The ids of the splits and lists that pins keep. Removes pins that
     /// have ended.
     pub async fn pinned(&self, index: &str, uuid: &str) -> Result<HashSet<String>> {
-        let (ended, live): (Vec<Found>, Vec<Found>) =
-            self.pins(index).await?.into_iter().partition(Found::has_ended);
+        let (ended, live) = self.sort_out(self.pins(index).await?, now_ms()).await?;
         let versions: BTreeSet<u64> = live.iter().map(|pin| pin.version).collect();
         let mut kept = HashSet::new();
         for version in versions {
@@ -283,6 +294,22 @@ mod tests {
         end_some().await;
         metastore.remove_ended_pins("a").await.unwrap();
         assert_eq!(metastore.pins("a").await.unwrap().len(), 1);
+    }
+
+    /// Neither that of a node which is ahead nor one that is behind.
+    #[tokio::test]
+    async fn a_wrong_clock_ends_no_pin() {
+        let metastore = Metastore::new(Storage::from_uri("memory://", StorageOptions::default()).unwrap());
+        let (now, hour) = (now_ms(), 3_600_000);
+        for (version, until) in [(1, now - hour), (2, now + hour)] {
+            metastore.pin("a", &Pin { version, until, holder: "x" }).await.unwrap();
+        }
+        for (clock, ended) in [(now, 1), (now + 2 * hour, 1), (now - 2 * hour, 0)] {
+            let pins = metastore.pins("a").await.unwrap();
+            let (gone, live) = metastore.sort_out(pins, clock).await.unwrap();
+            assert_eq!((gone.len(), live.len()), (ended, 2 - ended));
+            assert!(live.iter().any(|pin| pin.version == 2));
+        }
     }
 
     #[tokio::test]

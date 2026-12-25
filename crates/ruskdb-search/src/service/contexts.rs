@@ -268,14 +268,39 @@ impl SearchService {
             indexes: parts.iter().map(index).collect(),
         };
         context.check()?;
-        self.extend(&mut context, parts, keep_alive, holder).await?;
+        let expired = self.inner.metastore.expired(self.inner.config.manifest_staleness).await?;
+        // An index that its data stream has given up is kept for those who
+        // began before that, not for those who come now.
+        let unpinned = match context.indexes.iter().any(|it| expired.of(&it.name, &it.uuid).is_some()) {
+            true => 0,
+            false => self.unpinned(&context),
+        };
+        self.extend_beyond(unpinned, &mut context, parts, keep_alive, holder).await?;
         Ok(context)
+    }
+
+    /// Until when a context can do without pins. Whatever its indexes have
+    /// replaced since stays for a while, and so does an index that its data
+    /// stream has given up.
+    fn unpinned(&self, context: &Context) -> u64 {
+        context.opened + millis(self.inner.config.retired_grace.saturating_sub(MARGIN))
     }
 
     /// Makes a context last for this long from now, if it does not anyway.
     /// `parts` are its indexes.
     pub(super) async fn extend(
         &self,
+        context: &mut Context,
+        parts: &[Part],
+        keep_alive: Option<Duration>,
+        holder: Holder,
+    ) -> Result<()> {
+        self.extend_beyond(self.unpinned(context), context, parts, keep_alive, holder).await
+    }
+
+    async fn extend_beyond(
+        &self,
+        unpinned: u64,
         context: &mut Context,
         parts: &[Part],
         keep_alive: Option<Duration>,
@@ -288,8 +313,6 @@ impl SearchService {
         let now = now_ms();
         let latest = context.opened + millis(MAX_AGE);
         context.until = context.until.max(now + millis(keep_alive)).min(latest);
-        // Whatever the indexes have replaced since stays for a while.
-        let unpinned = context.opened + millis(self.inner.config.retired_grace.saturating_sub(MARGIN));
         let kept = unpinned.max(context.pinned);
         if context.until <= kept {
             return Ok(());
@@ -320,7 +343,12 @@ impl SearchService {
                 }
             }
             let now = self.held_parts(context).await?;
-            if now.iter().zip(parts).any(|(now, part)| now.gone.is_some() && part.gone.is_none()) {
+            let expired = self.inner.metastore.expired(Duration::ZERO).await?;
+            let is_sealed = |it: &HeldIndex| expired.of(&it.name, &it.uuid).is_some_and(|it| it.sealed);
+            if now.iter().zip(parts).any(|(now, part)| now.gone.is_some() && part.gone.is_none())
+                || there.iter().any(|index| is_sealed(index))
+            {
+                self.let_go(context).await;
                 return Err(context.missing());
             }
         }

@@ -1,6 +1,8 @@
 //! What values index settings take, whether they can be changed, and what
 //! holds where nothing is said.
 
+use std::num::IntErrorKind;
+
 use crate::units::parse_time;
 use ruskdb_common::{Error, Problem, Result};
 
@@ -57,6 +59,14 @@ pub const RULES: &[Rule] = &[
     rule("hidden", "false", Flag, Always),
     rule("highlight.max_analyzed_offset", "1000000", Number(1), Always),
     rule("highlight.max_number_of_fragments", "10000", Number(1), Always),
+    rule("lifecycle.indexing_complete", "false", Flag, Always),
+    rule("lifecycle.name", "", Text, Always),
+    rule("lifecycle.origination_date", "-1", Long(-1), Always),
+    rule("lifecycle.parse_origination_date", "false", Flag, Always),
+    rule("lifecycle.prefer_ilm", "true", Flag, Always),
+    rule("lifecycle.rollover_alias", "", Text, Always),
+    rule("lifecycle.skip", "false", Flag, Always),
+    rule("lifecycle.step.wait_time_threshold", "12h", TimeWithin("1h", "106751d"), Always),
     rule("load_fixed_bitset_filters_eagerly", "true", Flag, WhenClosed),
     rule("look_ahead_time", "9m", TimeWithin("1m", "7d"), Always),
     rule("look_back_time", "2h", TimeWithin("1m", "7d"), Always),
@@ -153,6 +163,10 @@ pub fn check(name: &str, text: &str) -> Result<()> {
         OneOf(names) if names.iter().any(|known| known.eq_ignore_ascii_case(text)) => Ok(()),
         OneOf(names) => refuse(&format!("must be one of [{}]", names.join(", "))),
         Number(least) | Long(least) => match text.parse::<i64>() {
+            Err(error) if *error.kind() == IntErrorKind::PosOverflow => {
+                let most = if matches!(rule.kind, Number(_)) { i32::MAX.into() } else { i64::MAX };
+                refuse(&format!("must be <= {most}"))
+            }
             Err(_) => {
                 let cause = Problem::bad("number_format_exception", format!("For input string: \"{text}\""));
                 let reason = format!("Failed to parse value [{text}] for setting [index.{name}]");
@@ -216,6 +230,11 @@ mod tests {
             ("priority", "-1"),
             ("number_of_replicas", "1.5"),
             ("max_result_window", "99999999999"),
+            ("max_result_window", "99999999999999999999"),
+            ("lifecycle.origination_date", "soon"),
+            ("lifecycle.origination_date", "-2"),
+            ("lifecycle.origination_date", "9223372036854775808"),
+            ("lifecycle.step.wait_time_threshold", "59m"),
             ("hidden", "maybe"),
             ("refresh_interval", "5"),
             ("refresh_interval", "-3s"),

@@ -148,6 +148,39 @@ async fn names_are_not_used_twice() {
     api.ok("PUT", "/logs", Value::Null).await;
 }
 
+/// As in Elasticsearch 9.6.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_template_takes_the_place_of_that_of_a_stream() {
+    let api = Api::new();
+    let template = |priority: u64, streams: bool| {
+        let mut template = json!({ "index_patterns": ["logs*"], "priority": priority });
+        if streams {
+            template["data_stream"] = json!({});
+        }
+        template
+    };
+    api.ok("PUT", "/_index_template/t", template(5, true)).await;
+    api.ok("PUT", "/_data_stream/logs", Value::Null).await;
+    let refused = async |method: &str, path: &str, body: Value| {
+        let (status, _, reason) = api.refused(method, path, body).await;
+        assert!(status == 400 && reason.contains("[logs]"), "{method} {path}: {status} {reason}");
+        reason
+    };
+    let why = refused("PUT", "/_index_template/u", template(9000, false)).await;
+    assert!(why.contains("[u] with index patterns [logs*], priority [9000] and no data stream"), "{why}");
+    for path in ["_simulate", "_simulate/u", "_simulate_index/logs", "_simulate_index/x"] {
+        refused("POST", &format!("/_index_template/{path}"), template(9000, false)).await;
+    }
+    // It may be there as long as it is not used for the stream.
+    api.ok("PUT", "/_index_template/v", template(0, false)).await;
+    refused("PUT", "/_index_template/v", template(9000, false)).await;
+    api.ok("PUT", "/_index_template/u", template(9000, true)).await;
+    refused("PUT", "/_index_template/u", template(9000, false)).await;
+    api.ok("DELETE", "/_index_template/t", Value::Null).await;
+    refused("DELETE", "/_index_template/u", Value::Null).await;
+    api.ok("POST", "/logs/_rollover", Value::Null).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn aliases_of_streams() {
     let api = with_template().await;
