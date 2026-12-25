@@ -21,6 +21,7 @@ use tantivy::tokenizer::TokenizerManager;
 use tantivy::{IndexSettings, TantivyDocument};
 
 use crate::document::{Node, Tree};
+use crate::features::FeatureField;
 use crate::flattened::{Flat, with_keys};
 use crate::infer::{as_problem, check_templates};
 use crate::numbers::{IGNORED_FIELD, PLACE_FIELD, ROUTING_FIELD};
@@ -221,6 +222,7 @@ pub struct DocMapper {
     pub(crate) fields: Vec<MappedField>,
     names: HashMap<String, usize>,
     pub(crate) vectors: Vec<VectorField>,
+    pub(crate) features: Vec<FeatureField>,
     /// For each flattened field what holds its values with their keys.
     pub(crate) with_keys: HashMap<String, MappedField>,
     pub(crate) timestamp: Option<Field>,
@@ -750,11 +752,14 @@ impl DocMapper {
             with_keys: HashMap::new(),
             shared: HashMap::new(),
         };
-        let mut vectors = Vec::new();
+        let (mut vectors, mut features) = (Vec::new(), Vec::new());
         let mut add = |fields: &mut Fields<'_>, leaf: &Leaf<'_>| {
-            match VectorField::new(&leaf.path, leaf.field).filter(|_| grows) {
-                Some(field) => vectors.push(field),
-                None => fields.add(leaf)?,
+            if let Some(field) = VectorField::new(&leaf.path, leaf.field).filter(|_| grows) {
+                vectors.push(field);
+            } else if leaf.field.kind.has_features() && grows {
+                features.extend(FeatureField::new(leaf, &mut fields.builder));
+            } else {
+                fields.add(leaf)?;
             }
             Ok::<_, Error>(())
         };
@@ -781,10 +786,11 @@ impl DocMapper {
             source,
             system,
             doc_count,
-            tree: Tree::new(config, &fields, &vectors)?,
+            tree: Tree::new(config, &fields, &vectors, &features)?,
             fields,
             names,
             vectors,
+            features,
             with_keys,
             timestamp,
             required_time,
@@ -855,6 +861,23 @@ impl DocMapper {
     /// All fields of vectors.
     pub fn vectors(&self) -> &[VectorField] {
         &self.vectors
+    }
+
+    /// A field of features.
+    pub fn feature_field(&self, name: &str) -> Option<&FeatureField> {
+        self.features.iter().find(|field| *field.name == *name)
+    }
+
+    /// All fields of features.
+    pub fn feature_fields(&self) -> &[FeatureField] {
+        &self.features
+    }
+
+    /// The type of a field that is held in a way of its own, and has neither
+    /// a column nor values that can be looked up like those of others.
+    pub fn special(&self, name: &str) -> Option<Kind> {
+        let vector = self.vector(name).map(|_| Kind::DenseVector);
+        vector.or_else(|| Some(self.feature_field(name)?.options.kind))
     }
 
     /// The analyzer for queries on a text field, if it does not use the

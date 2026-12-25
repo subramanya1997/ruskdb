@@ -10,6 +10,9 @@ use ruskdb_server::{Node, NodeConfig, api};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
+#[path = "vectors/features.rs"]
+mod features;
+
 const DIMS: usize = 6;
 
 struct Api {
@@ -249,6 +252,18 @@ async fn sections_and_clauses_find_so_many() {
     assert_eq!(deleted["deleted"], 3);
     assert_eq!(api.ok("GET", "/b/_count", Value::Null).await["count"], 7);
 
+    // Neither more nor less is copied than a section finds.
+    api.ok("PUT", "/copies", mapping("hnsw")).await;
+    let copy = json!({ "source": { "index": "b", "size": 1, "knn": knn }, "dest": { "index": "copies" } });
+    let copied = api.ok("POST", "/_reindex?refresh=true", copy).await;
+    assert_eq!((&copied["total"], &copied["created"]), (&json!(3), &json!(3)));
+    let mut copies = ids(api.found("/copies", &json!({})).await);
+    copies.sort_unstable();
+    assert_eq!(copies, ["b4", "b5", "b6"]);
+    let deleted = json!({ "query": { "term": { "n": 0 } }, "knn": knn });
+    let deleted = api.ok("POST", "/copies/_delete_by_query?refresh=true", deleted).await;
+    assert_eq!(deleted["deleted"], 3);
+
     // An index that goes while its nearest are paged through fails alone.
     let first = api.ok("POST", "/b,a/_search?scroll=1m", json!({ "size": 1, "knn": knn })).await;
     assert_eq!(ids(hits(&first)), ["a8"]);
@@ -411,5 +426,40 @@ async fn scripts_and_vectors_go_together() {
     let broken = json!({ "script": { "script": "return doc['n'].value / 0 == 1" } });
     for search in [json!({ "knn": knn(broken.clone()) }), json!({ "query": { "knn": knn(broken) } })] {
         assert_eq!(api.call("POST", "/a/_search", search).await.0, 400);
+    }
+}
+
+/// A filter that chooses its words chooses them among all splits, as a query
+/// does.
+#[tokio::test(flavor = "multi_thread")]
+async fn filters_choose_their_words_among_all_splits() {
+    let api = Api::new();
+    let mut mapping = mapping("hnsw");
+    mapping["mappings"]["properties"]["w"] = json!({ "type": "text" });
+    api.ok("PUT", "/words", mapping).await;
+    let vector = [0.5; DIMS];
+    for (id, word) in ["cart", "care", "card", "cart"].into_iter().enumerate() {
+        // Each is a split of its own.
+        let doc = json!({ "v": vector, "w": format!("red {word}") });
+        api.ok("PUT", &format!("/words/_doc/{id}?refresh=true"), doc).await;
+    }
+    let fuzzy = json!({ "fuzzy": { "w": { "value": "cars", "max_expansions": 1 } } });
+    let prefix = json!({ "match_phrase_prefix": { "w": { "query": "red ca", "max_expansions": 1 } } });
+    for (filter, wanted) in [
+        // The most frequent of the words that are as near.
+        (fuzzy.clone(), vec!["0", "3"]),
+        (json!({ "bool": { "must_not": [fuzzy] } }), vec!["1", "2"]),
+        // The first one of them all.
+        (prefix, vec!["2"]),
+    ] {
+        let section = json!({ "field": "v", "query_vector": vector, "k": 4, "filter": filter });
+        for body in
+            [json!({ "query": filter }), json!({ "knn": section }), json!({ "query": { "knn": section } })]
+        {
+            let found = api.found("/words", &body).await;
+            let mut ids: Vec<&str> = found.iter().map(|(id, _)| id.as_str()).collect();
+            ids.sort_unstable();
+            assert_eq!(ids, wanted, "{body}");
+        }
     }
 }

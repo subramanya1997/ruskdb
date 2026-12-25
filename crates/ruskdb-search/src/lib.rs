@@ -6,6 +6,7 @@ mod best;
 mod context;
 mod decimal;
 mod describe;
+mod features;
 mod fetch;
 mod fuzzy;
 mod geo;
