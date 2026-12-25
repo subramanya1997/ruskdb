@@ -394,14 +394,14 @@ impl Coder {
         let first = rounding.round(least);
         if let (true, Some(millis)) = (held.is_date(), rounding.even())
             && let (Some(raw), Some(length)) =
-                (Held::Date.raw_of_millis(first), millis.checked_mul(1_000_000))
+                (held.raw_of_millis(first), millis.checked_mul(held.per_milli()))
         {
             let how = How::Even { first: raw, length: length as u64, start: first, millis };
             return Self { how, width: ((most - first) / millis) as u64 + 1 };
         }
         // The least raw value of a moment or later.
         let raw = |millis: i64| match held {
-            Held::Date | Held::DateNanos => Held::Date.raw_of_millis(millis),
+            held if held.is_date() => held.raw_of_millis(millis),
             Held::Long => Some(millis.to_u64()),
             _ => None,
         };

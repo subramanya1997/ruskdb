@@ -267,12 +267,14 @@ pub(crate) fn reading(config: &IndexConfig, name: &str, mapping: &FieldMapping) 
             scaling_factor,
             lenient: false,
             date_unit: None,
+            nanos_per_count: 1,
             format,
             ends: None,
         }))
     });
     Ok(Reading {
         kind: mapping.kind,
+        nanos_per_count: if grows && mapping.kind == Kind::Date { 1_000_000 } else { 1 },
         field_type,
         coerce,
         ends,
@@ -510,12 +512,14 @@ impl Fields<'_> {
                 // Looked up as terms, dates are cut to seconds. So they are
                 // looked up in the column, which then has to be there.
                 let fast = fast || indexed;
+                // Newer formats have a `date` as a number of milliseconds,
+                // of which nothing is to be cut off.
                 let precision = match mapping.kind {
-                    Kind::DateNanos => DateTimePrecision::Nanoseconds,
-                    _ => DateTimePrecision::Milliseconds,
+                    Kind::Date if !self.config.can_grow() => DateTimePrecision::Milliseconds,
+                    _ => DateTimePrecision::Nanoseconds,
                 };
                 let mut options = DateOptions::default().set_precision(precision);
-                if indexed {
+                if indexed && !self.config.can_grow() {
                     options = options.set_indexed();
                 }
                 if fast {

@@ -110,9 +110,9 @@ impl ColumnAsked {
         }
         let mut columns = Vec::new();
         for (field, name, column) in mapper.holders(&asked.name) {
-            let held = Held::of(field.kind).filter(|_| field.fast);
+            let held = Held::of(field).filter(|_| field.fast);
             let held = held.ok_or_else(|| no_column(mapper, index, name))?;
-            let is_date = matches!(held, Held::Millis | Held::Nanos) || field.kind == Kind::DateRange;
+            let is_date = held.is_date() || field.kind == Kind::DateRange;
             let format = match asked.format.as_deref().filter(|format| *format != "use_field_mapping") {
                 None if is_date => Format::Date(date_format(ctx, name, field.kind)?),
                 None => Format::Plain,
@@ -145,7 +145,8 @@ pub(crate) enum Values {
     Long(Column<i64>),
     Unsigned(Column<u64>),
     Boolean(Column<bool>),
-    Date(Column<DateTime>),
+    /// With how many nanoseconds each number in it counts for.
+    Date(Column<DateTime>, i64),
     Double(Column<f64>),
     Ip(Column<std::net::Ipv6Addr>),
     Text(Texts),
@@ -160,7 +161,10 @@ impl Values {
             Held::Int | Held::Long => columns.column_opt(name).map_err(err)?.map(Self::Long),
             Held::Unsigned => columns.column_opt(name).map_err(err)?.map(Self::Unsigned),
             Held::Boolean => columns.column_opt(name).map_err(err)?.map(Self::Boolean),
-            Held::Millis | Held::Nanos => columns.column_opt(name).map_err(err)?.map(Self::Date),
+            Held::Millis | Held::OldMillis | Held::Nanos => {
+                let column = columns.column_opt(name).map_err(err)?;
+                column.map(|column| Self::Date(column, held.nanos_per_count()))
+            }
             Held::Double | Held::Float => columns.column_opt(name).map_err(err)?.map(Self::Double),
             Held::Ip => columns.column_opt(name).map_err(err)?.map(Self::Ip),
             Held::Text => Texts::open(segment, name)?.map(Self::Text),
@@ -200,9 +204,10 @@ impl Values {
             Self::Boolean(column) => {
                 sorted(column.values_for_doc(doc)).into_iter().map(Value::from).collect()
             }
-            Self::Date(column) => {
-                let nanos = sorted(column.values_for_doc(doc).map(DateTime::into_timestamp_nanos));
-                nanos.into_iter().map(|nanos| show_date(nanos, format)).collect()
+            Self::Date(column, unit) => {
+                let counts = sorted(column.values_for_doc(doc).map(DateTime::into_timestamp_nanos));
+                let nanos = |count: i64| i128::from(count) * i128::from(*unit);
+                counts.into_iter().map(|count| show_date(nanos(count), format)).collect()
             }
             Self::Double(column) => {
                 let mut numbers: Vec<f64> = column.values_for_doc(doc).collect();
@@ -242,10 +247,10 @@ fn sorted<T: Ord>(values: impl Iterator<Item = T>) -> Vec<T> {
     values
 }
 
-pub(crate) fn show_date(nanos: i64, format: &Format) -> Value {
+pub(crate) fn show_date(nanos: i128, format: &Format) -> Value {
     match format {
-        Format::Date(format) => format.format(nanos.into(), None).map_or(Value::Null, Value::from),
-        _ => nanos.div_euclid(1_000_000).into(),
+        Format::Date(format) => format.format(nanos, None).map_or(Value::Null, Value::from),
+        _ => i64::try_from(nanos.div_euclid(1_000_000)).map_or(Value::Null, Value::from),
     }
 }
 

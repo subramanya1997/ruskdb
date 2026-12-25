@@ -199,8 +199,11 @@ impl Source {
             FieldType::UnsignedLong => Held::Unsigned,
             FieldType::Double => Held::Double,
             FieldType::Boolean => Held::Boolean,
-            FieldType::Date if kind == Some(Kind::DateNanos) => Held::DateNanos,
-            FieldType::Date => Held::Date,
+            FieldType::Date => match mapped.map(|field| (field.kind, field.reading().nanos_per_count)) {
+                Some((Kind::DateNanos, _)) => Held::DateNanos,
+                Some((_, 1)) => Held::OldDate,
+                _ => Held::Date,
+            },
             FieldType::Ip => Held::Address,
             FieldType::Binary
                 if matches!(accepts, Accepts::Anything | Accepts::Presence | Accepts::Words) =>
@@ -268,7 +271,7 @@ impl Source {
             return Err(no_custom("time zones"));
         }
         let format = match (held, &self.format) {
-            (Held::Date | Held::DateNanos, pattern) => {
+            (held, pattern) if held.is_date() => {
                 let own = binding.ctx.config.mapping.get(name).and_then(|field| field.text("format"));
                 let pattern = pattern.as_deref().or(own).unwrap_or(default_date_format(kind));
                 Format::date(date_format(pattern)?, zone)

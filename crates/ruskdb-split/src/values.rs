@@ -48,7 +48,8 @@ pub enum Scalar {
     Double(f64),
     Boolean(bool),
     /// Nanoseconds since the epoch.
-    Date(i64),
+    /// Nanoseconds since the epoch.
+    Date(i128),
     Ip(Ipv6Addr),
     Binary(Vec<u8>),
     Range(Span),
@@ -67,6 +68,8 @@ pub struct Reading {
     /// nanoseconds, if that does not depend on the format. So it was in
     /// older indexes.
     pub date_unit: Option<i64>,
+    /// How many nanoseconds a date counts for each one in its column.
+    pub nanos_per_count: i64,
     /// An older index: whole numbers may have blanks around them, and a range
     /// may end beyond those of the type.
     pub lenient: bool,
@@ -118,7 +121,7 @@ impl Reading {
         Ok(Some(scalar))
     }
 
-    fn date(&self, value: &Value) -> Result<i64, String> {
+    fn date(&self, value: &Value) -> Result<i128, String> {
         let written;
         let text = match value {
             Value::String(text) => text,
@@ -150,15 +153,29 @@ impl Reading {
     }
 
     /// A moment as this type holds it, in nanoseconds since the epoch.
-    pub fn held_date(&self, nanos: i128) -> Result<i64, String> {
+    pub fn held_date(&self, nanos: i128) -> Result<i128, String> {
         if self.kind == Kind::DateNanos {
-            return to_nanos(nanos).map_err(|e| e.to_string());
+            return to_nanos(nanos).map(i128::from).map_err(|e| e.to_string());
         }
         let millis = to_millis(nanos).map_err(|e| e.to_string())?;
-        // Columns hold nanoseconds, which reach less far.
-        millis
-            .checked_mul(1_000_000)
-            .ok_or_else(|| format!("date [{millis}] is out of range: the years 1678 to 2261 are supported"))
+        let nanos = i128::from(millis) * 1_000_000;
+        // Columns of the older formats hold nanoseconds, which reach less far.
+        match self.nanos_per_count == 1 && i64::try_from(nanos).is_err() {
+            true => Err(format!("date [{millis}] is out of range: the years 1678 to 2261 are supported")),
+            false => Ok(nanos),
+        }
+    }
+
+    /// A moment as the number a column has for it. What is further off than
+    /// a column can say is as far as it can.
+    pub fn date_count(&self, nanos: i128) -> i64 {
+        let count = nanos.div_euclid(self.nanos_per_count.into());
+        count.clamp(i64::MIN.into(), i64::MAX.into()) as i64
+    }
+
+    /// The moment that a number in a column stands for.
+    pub fn date_of_count(&self, count: i64) -> i128 {
+        i128::from(count) * i128::from(self.nanos_per_count)
     }
 
     fn number(&self, value: &Value) -> Result<Option<Scalar>, String> {
@@ -473,6 +490,7 @@ mod tests {
             scaling_factor: 100.0,
             format: DateFormat::parse_pattern(DATE_FORMAT).unwrap(),
             date_unit: None,
+            nanos_per_count: if kind == Kind::Date { 1_000_000 } else { 1 },
             lenient: false,
             ends: None,
         }
@@ -501,7 +519,13 @@ mod tests {
         assert_eq!(read(Kind::DateNanos, json!("1969-12-31")), None);
         // Four digits are a year, but not in indexes from before that.
         assert_eq!(read(Kind::Date, json!(2026)), Some(new_year));
-        let old = Reading { date_unit: Some(1_000_000), ..reading(Kind::Date) };
+        for (text, millis) in [("9999-12-31", 253_402_214_400_000), ("0001-01-01", -62_135_596_800_000)] {
+            assert_eq!(read(Kind::Date, json!(text)), Some(millis * 1_000_000), "{text}");
+            assert_eq!(reading(Kind::Date).date_count(millis * 1_000_000 + 999_999), millis as i64);
+            assert_eq!(read(Kind::DateNanos, json!(text)), None, "{text}");
+        }
+        let old = Reading { date_unit: Some(1_000_000), nanos_per_count: 1, ..reading(Kind::Date) };
+        assert!(old.read(&json!("9999-12-31")).is_err());
         assert_eq!(old.read(&json!(2026)), Ok(Some(Scalar::Date(2_026_000_000))));
         assert_eq!(old.read(&json!("2026-01-01")), Ok(Some(Scalar::Date(new_year))));
     }
