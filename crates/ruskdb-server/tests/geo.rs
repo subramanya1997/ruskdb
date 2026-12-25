@@ -336,3 +336,63 @@ async fn documents_are_sorted_by_how_far_they_are() {
         assert!(status == 400 && answer.to_string().contains(reason), "{sort}: {answer}");
     }
 }
+
+#[tokio::test]
+async fn what_is_far_away_counts_for_less() {
+    let api = Api::new();
+    let fields = json!({ "p": { "type": "geo_point" } });
+    api.ok("PUT", "/d", json!({ "mappings": { "properties": fields } })).await;
+    for (id, document) in [
+        ("a", json!({ "p": [0, 0] })),
+        ("b", json!({ "p": [1, 1] })),
+        ("date", json!({ "p": [179.95, 0] })),
+        ("over", json!({ "p": [-179.95, 0] })),
+        ("multi", json!({ "p": [[0, 9], [0, 20], [0, 30]] })),
+        ("nil", json!({ "k": 1 })),
+    ] {
+        api.ok("PUT", &format!("/d/_doc/{id}?refresh"), document).await;
+    }
+    let search = |functions: &Value| {
+        let mut score = functions.clone();
+        score["query"] = json!({ "match_all": {} });
+        json!({ "query": { "function_score": score } })
+    };
+    for (functions, wanted) in [
+        (
+            json!({ "gauss": { "p": { "origin": [0, 0], "scale": "200km" } } }),
+            json!({ "a": 1.0, "nil": 1.0, "b": 0.6514896, "multi": 2.9031614e-08, "date": 0.0 }),
+        ),
+        (
+            json!({ "exp": { "p": { "origin": "0,0", "scale": "200km", "offset": "50km", "decay": 0.2 } } }),
+            json!({ "a": 1.0, "nil": 1.0, "b": 0.4218701, "multi": 0.00047561043 }),
+        ),
+        (
+            json!({ "linear": { "p": { "origin": [180, 0], "scale": 10000 } } }),
+            json!({ "nil": 1.0, "over": 0.7220124, "date": 0.7220119, "a": 0.0 }),
+        ),
+        (
+            json!({ "linear": { "p": { "origin": [0, 9], "scale": "3000km" }, "multi_value_mode": "avg" } }),
+            json!({ "nil": 1.0, "b": 0.8505967, "a": 0.83320737, "multi": 0.8023199, "over": 0.0 }),
+        ),
+        (json!({ "linear": { "p": { "scale": "200km" } } }), json!({ "a": 1.0, "b": 0.606876 })),
+    ] {
+        let answer = api.ok("POST", "/d/_search", search(&functions)).await;
+        let hits = answer["hits"]["hits"].as_array().unwrap();
+        for (id, score) in wanted.as_object().unwrap() {
+            let hit = hits.iter().find(|hit| hit["_id"] == **id).unwrap();
+            let (found, score) = (hit["_score"].as_f64().unwrap(), score.as_f64().unwrap());
+            assert!((found - score).abs() <= score * 1e-6, "{functions} {id}: {found}");
+        }
+    }
+    for (about, reason) in [
+        (json!({ "origin": [0, 0] }), "[origin] and [scale] must be set for geo fields."),
+        (json!({ "origin": "x y", "scale": 1 }), "unsupported symbol [ ] in geohash [x y]"),
+        (json!({ "origin": [0, 0], "scale": "0km" }), "scale must be > 0.0."),
+        (json!({ "origin": [0, 0], "scale": "far" }), "For input string"),
+        (json!({ "origin": [0, 0], "scale": 1, "offset": "-1km" }), "offset must be > 0.0"),
+    ] {
+        let body = search(&json!({ "gauss": { "p": about } }));
+        let (status, answer) = api.call("POST", "/d/_search", body).await;
+        assert!(status == 400 && answer.to_string().contains(reason), "{about}: {answer}");
+    }
+}
