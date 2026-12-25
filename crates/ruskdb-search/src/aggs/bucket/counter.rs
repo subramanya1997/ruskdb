@@ -6,18 +6,27 @@ use ruskdb_common::Result;
 
 use super::include::Allowed;
 use super::tally::{Codes, Counted, Tally};
+use super::tuple::Tuples;
 use crate::aggs::block::{Block, Budget, Subs};
 use crate::aggs::column::{Column, Fetched};
 use crate::aggs::partial::Group;
-use crate::aggs::value::Key;
+use crate::aggs::value::{Key, hash_key};
 
 pub(crate) struct Counter {
-    pub column: Column,
     pub tally: Tally,
-    allowed: Allowed,
-    /// Raw values less than this do not occur. Codes count from here.
-    pub base: u64,
-    fetched: Fetched,
+    from: From,
+}
+
+/// Where values come from.
+enum From {
+    One {
+        column: Column,
+        allowed: Allowed,
+        /// Raw values less than this do not occur. Codes count from here.
+        base: u64,
+        fetched: Fetched,
+    },
+    Many(Tuples),
 }
 
 impl Counter {
@@ -27,41 +36,81 @@ impl Counter {
             None => column.bounds().unwrap_or((0, 0)),
         };
         let tally = Tally::new((last - base).saturating_add(1), subs, budget);
-        Self { column, tally, allowed, base, fetched: Fetched::default() }
+        Self { tally, from: From::One { column, allowed, base, fetched: Fetched::default() } }
+    }
+
+    /// For values of several fields together.
+    pub fn of_tuples(tuples: Tuples, subs: Subs, budget: &Arc<Budget>) -> Self {
+        Self { tally: Tally::new(tuples.width, subs, budget), from: From::Many(tuples) }
     }
 
     pub fn collect(&mut self, block: &Block<'_>) -> Result<()> {
-        if self.column.is_empty() {
-            return Ok(());
-        }
-        self.fetched.only_values = !self.tally.needs_places(block);
-        self.column.fetch_distinct(block.docs, &mut self.fetched);
-        let base = self.base;
-        match &self.allowed {
-            Allowed::All => self.tally.collect(block, &self.fetched, Codes::All, |raw| Some(raw - base)),
+        let (column, allowed, base, fetched) = match &mut self.from {
+            From::One { column, .. } if column.is_empty() => return Ok(()),
+            From::One { column, allowed, base, fetched } => (column, allowed, *base, fetched),
+            From::Many(tuples) => {
+                return self.tally.collect(block, tuples.fetch(block.docs)?, Codes::All, Some);
+            }
+        };
+        fetched.only_values = !self.tally.needs_places(block);
+        column.fetch_distinct(block.docs, fetched);
+        match &*allowed {
+            Allowed::All => self.tally.collect(block, fetched, Codes::All, |raw| Some(raw - base)),
             allowed => {
                 let code = |raw: u64| allowed.has(raw).then(|| raw - base);
-                self.tally.collect(block, &self.fetched, Codes::Some, code)
+                self.tally.collect(block, fetched, Codes::Some, code)
             }
         }
     }
 
-    /// The code of every value that occurs in the segment, in ascending
-    /// order, whatever the query.
+    /// The code of every value of a field that occurs in the segment, in
+    /// ascending order, whatever the query.
     pub fn everything(&mut self, docs: u32) -> Vec<u64> {
-        if let Some(codes) = self.column.codes() {
-            return (0..codes).filter(|&code| self.allowed.has(code)).collect();
+        let From::One { column, allowed, base, fetched } = &mut self.from else { return Vec::new() };
+        if let Some(codes) = column.codes() {
+            return (0..codes).filter(|&code| allowed.has(code)).collect();
         }
         let mut codes = Vec::new();
         let all: Vec<u32> = (0..docs).collect();
         for docs in all.chunks(1 << 16) {
-            self.column.fetch(docs, &mut self.fetched);
-            let raws = self.fetched.raws.iter().copied();
-            codes.extend(raws.filter(|&raw| self.allowed.has(raw)).map(|raw| raw - self.base));
+            column.fetch(docs, fetched);
+            let raws = fetched.raws.iter().copied();
+            codes.extend(raws.filter(|&raw| allowed.has(raw)).map(|raw| raw - *base));
             codes.sort_unstable();
             codes.dedup();
         }
         codes
+    }
+
+    /// The raw value a code stands for.
+    pub fn raw(&self, code: u64) -> u64 {
+        match &self.from {
+            From::One { base, .. } => code + base,
+            From::Many(_) => code,
+        }
+    }
+
+    /// What codes stand for, which are in ascending order.
+    fn keys(&self, codes: &[u64]) -> Result<Vec<Key>> {
+        match &self.from {
+            From::One { column, base: 0, .. } => column.keys(codes),
+            From::One { column, base, .. } => {
+                column.keys(&codes.iter().map(|code| code + base).collect::<Vec<_>>())
+            }
+            From::Many(tuples) => Ok(tuples.keys(codes)?.into_iter().map(Key::Many).collect()),
+        }
+    }
+
+    /// Hashes of what codes stand for, in no order.
+    pub fn hashes(&self, mut codes: Vec<u64>) -> Result<Vec<u64>> {
+        codes.sort_unstable();
+        match &self.from {
+            From::One { column, base, .. } => {
+                codes.iter_mut().for_each(|code| *code += base);
+                column.hashes(&codes)
+            }
+            From::Many(_) => Ok(self.keys(&codes)?.iter().map(hash_key).collect()),
+        }
     }
 
     /// Finishes the buckets that are wanted of each owner, which come out in
@@ -69,17 +118,17 @@ impl Counter {
     pub fn groups(&mut self, mut wanted: Vec<Vec<Counted>>) -> Result<Vec<Vec<(Key, Group)>>> {
         wanted.iter_mut().for_each(|some| some.sort_unstable_by_key(|bucket| bucket.code));
         // Each word is looked up once.
-        let mut raws: Vec<u64> = wanted.iter().flatten().map(|bucket| bucket.code + self.base).collect();
+        let mut codes: Vec<u64> = wanted.iter().flatten().map(|bucket| bucket.code).collect();
         if wanted.len() > 1 {
-            raws.sort_unstable();
-            raws.dedup();
+            codes.sort_unstable();
+            codes.dedup();
         }
-        let keys = self.column.keys(&raws)?;
+        let keys = self.keys(&codes)?;
         let groups = self.tally.groups(&wanted)?;
         let with_keys = |(buckets, groups): (Vec<Counted>, Vec<Group>)| {
             let mut from = 0;
             let with_key = |(bucket, group): (Counted, Group)| {
-                from += raws[from..].partition_point(|raw| *raw < bucket.code + self.base);
+                from += codes[from..].partition_point(|code| *code < bucket.code);
                 (keys[from].clone(), group)
             };
             buckets.into_iter().zip(groups).map(with_key).collect()

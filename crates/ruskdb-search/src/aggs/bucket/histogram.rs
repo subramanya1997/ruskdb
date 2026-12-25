@@ -20,7 +20,7 @@ use crate::aggs::value::{Format, Held, Key, Real, java_double};
 
 /// How values are put into buckets.
 #[derive(Debug, Clone)]
-enum Steps {
+pub(crate) enum Steps {
     Numbers { interval: f64, offset: f64 },
     Dates(Rounding),
 }
@@ -89,31 +89,9 @@ impl Histogram {
     }
 
     pub fn dates(name: &str, options: &Options<'_>) -> Result<Self> {
-        let failed =
-            |key: &'static str, e: ruskdb_dates::DateError| options.failed(key, refused(e.to_string()));
         let source = Source::parse(options)?;
-        let interval = match (options.text("calendar_interval")?, options.text("fixed_interval")?) {
-            (Some(text), None) => Interval::calendar(text).map_err(|e| failed("calendar_interval", e))?,
-            (None, Some(text)) => Interval::fixed(text).map_err(|e| failed("fixed_interval", e))?,
-            (Some(_), Some(_)) => {
-                let cause = "Cannot use [fixed_interval] with [calendar_interval] configuration option.";
-                return Err(options.failed("fixed_interval", refused(cause)));
-            }
-            (None, None) => {
-                return Err(refused("Invalid interval specified, must be non-null and non-empty"));
-            }
-        };
-        let offset = match options.get("offset") {
-            Some(Value::Number(millis)) => millis.as_i64().unwrap_or(0),
-            Some(_) => {
-                let text = options.text("offset")?.unwrap_or_default();
-                parse_offset(text).map_err(|e| failed("offset", e))?
-            }
-            None => 0,
-        };
-        let zone = time_zone(source.zone.as_deref().unwrap_or("UTC"))?;
-        let rounding = Rounding::new(interval, zone, offset).map_err(|e| refused(e.to_string()))?;
-        Self::parse(name, options, Steps::Dates(rounding), source)
+        let how = Steps::of_dates(options, source.zone.as_deref())?;
+        Self::parse(name, options, how, source)
     }
 
     fn parse(name: &str, options: &Options<'_>, how: Steps, source: Source) -> Result<Self> {
@@ -216,16 +194,15 @@ impl Aggregation for Histogram {
     fn is_histogram(&self) -> bool {
         true
     }
+
+    fn least(&self) -> u64 {
+        self.least
+    }
 }
 
 impl Histogram {
     fn bucket(&self, key: Key, count: u64, subs: Answers, format: &Format) -> Bucket {
-        let key = match (&self.how, key) {
-            (Steps::Numbers { interval, offset }, Key::Double(step)) => {
-                Key::Double(Real::new(step.get() * interval + offset))
-            }
-            (_, key) => key,
-        };
+        let key = self.how.start(key);
         let mut bucket = Bucket::with_key(key, format, count, subs);
         if self.keyed {
             let name = bucket.json.get("key_as_string").and_then(|text| text.as_str().map(str::to_owned));
@@ -240,7 +217,50 @@ impl Histogram {
 
 type Buckets = Vec<(Key, Group)>;
 
+/// The number that is as many steps from the offset.
+fn start(interval: f64, offset: f64, steps: Key) -> Key {
+    match steps {
+        Key::Double(steps) => Key::Double(Real::new(steps.get() * interval + offset)),
+        key => key,
+    }
+}
+
 impl Steps {
+    /// Where the bucket with this key begins.
+    pub fn start(&self, key: Key) -> Key {
+        match self {
+            Steps::Numbers { interval, offset } => start(*interval, *offset, key),
+            Steps::Dates(_) => key,
+        }
+    }
+
+    /// Reads the options that say what intervals of time are meant.
+    pub fn of_dates(options: &Options<'_>, zone: Option<&str>) -> Result<Self> {
+        let failed =
+            |key: &'static str, e: ruskdb_dates::DateError| options.failed(key, refused(e.to_string()));
+        let interval = match (options.text("calendar_interval")?, options.text("fixed_interval")?) {
+            (Some(text), None) => Interval::calendar(text).map_err(|e| failed("calendar_interval", e))?,
+            (None, Some(text)) => Interval::fixed(text).map_err(|e| failed("fixed_interval", e))?,
+            (Some(_), Some(_)) => {
+                let cause = "Cannot use [fixed_interval] with [calendar_interval] configuration option.";
+                return Err(options.failed("fixed_interval", refused(cause)));
+            }
+            (None, None) => {
+                return Err(refused("Invalid interval specified, must be non-null and non-empty"));
+            }
+        };
+        let offset = match options.get("offset") {
+            Some(Value::Number(millis)) => millis.as_i64().unwrap_or(0),
+            Some(_) => {
+                let text = options.text("offset")?.unwrap_or_default();
+                parse_offset(text).map_err(|e| failed("offset", e))?
+            }
+            None => 0,
+        };
+        let zone = time_zone(zone.unwrap_or("UTC"))?;
+        Ok(Steps::Dates(Rounding::new(interval, zone, offset).map_err(|e| refused(e.to_string()))?))
+    }
+
     /// The bucket a number is in: how many steps it is away from zero, or
     /// the date it begins.
     fn key(&self, number: f64) -> Key {
@@ -321,10 +341,10 @@ impl Bound for BoundHistogram {
 }
 
 /// The bucket of raw values in a segment.
-struct Coder {
+pub(crate) struct Coder {
     how: How,
     /// Codes are less than this.
-    width: u64,
+    pub width: u64,
 }
 
 enum How {
@@ -344,7 +364,7 @@ enum How {
 const LISTED: usize = 4096;
 
 impl Coder {
-    fn new(how: &Steps, column: &Column) -> Self {
+    pub fn new(how: &Steps, column: &Column) -> Self {
         let held = column.held();
         let (least, most) = column.bounds().unwrap_or((0, 0));
         let rounding = match how {
@@ -392,7 +412,31 @@ impl Coder {
         Self { how: How::Each { rounding: rounding.clone(), first, held }, width }
     }
 
-    fn key(&self, code: u64) -> Key {
+    /// The code of a raw value.
+    pub fn code(&self, raw: u64) -> u64 {
+        let step = |held: Held, interval: f64, offset: f64| ((held.number(raw) - offset) / interval).floor();
+        match &self.how {
+            How::Numbers { interval, offset, first, held } => {
+                (step(*held, *interval, *offset) - first) as u64
+            }
+            How::FarNumbers { interval, offset, held } => Real::new(step(*held, *interval, *offset)).0,
+            How::Even { first, length, .. } => (raw - first) / length,
+            How::Listed(starts) => starts.partition_point(|start| start.0 <= raw).saturating_sub(1) as u64,
+            How::Each { rounding, first, held } => (rounding.round(held.whole(raw)) - first) as u64,
+        }
+    }
+
+    /// Where a bucket begins.
+    pub fn start(&self, code: u64) -> Key {
+        match (&self.how, self.key(code)) {
+            (How::Numbers { interval, offset, .. } | How::FarNumbers { interval, offset, .. }, key) => {
+                start(*interval, *offset, key)
+            }
+            (_, key) => key,
+        }
+    }
+
+    pub fn key(&self, code: u64) -> Key {
         match &self.how {
             How::Numbers { first, .. } => Key::Double(Real::new(first + code as f64)),
             How::FarNumbers { .. } => Key::Double(Real(code)),

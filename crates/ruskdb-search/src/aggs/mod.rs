@@ -111,14 +111,25 @@ impl Request {
         // Words, addresses and numbers cannot be told in one answer.
         let mut mixed = None;
         self.level.each(&mut |agg| {
-            let held = bound.iter().filter_map(|bound| bound.shapes[agg.number].held);
-            let mut sorts = held.map(|held| match held {
-                Held::Word => 0,
-                Held::Address => 1,
-                _ => 2,
+            let sort = |shape: &Shape| match shape.held {
+                None => 0u8,
+                Some(Held::Word) => 1,
+                Some(Held::Address) => 2,
+                Some(_) => 3,
+            };
+            let shapes = bound.iter().map(|bound| &bound.shapes[agg.number]);
+            let sorts = shapes.map(|shape| match shape.parts.is_empty() {
+                true => vec![sort(shape)],
+                false => shape.parts.iter().map(sort).collect(),
             });
-            if sorts.next().is_some_and(|first| sorts.any(|other| other != first)) {
-                mixed = Some(&agg.name);
+            let mut known = vec![0; agg.what.fields()];
+            for sorts in sorts {
+                for (known, sort) in known.iter_mut().zip(sorts).filter(|(_, sort)| *sort != 0) {
+                    if *known != 0 && *known != sort {
+                        mixed = Some(&agg.name);
+                    }
+                    *known = sort;
+                }
             }
         });
         if let Some(name) = mixed {
