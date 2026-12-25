@@ -14,7 +14,7 @@ use super::everywhere::Everywhere;
 use super::failures::{self, Stop};
 use super::gather::{Gathered, Outcome, max_of, place_of};
 use super::nearest::Sections;
-use super::{Moment, OpenSplit, Part, SearchService, join_err};
+use super::{Moment, OpenSplit, Part, QueryContext, SearchService, join_err};
 use crate::aggs;
 use crate::fetch::{Fetcher, Opened};
 use crate::profile::Step;
@@ -68,7 +68,11 @@ impl SearchService {
         let everywhere = Everywhere::new(parts, request, moment);
         // A search within another goes by what that goes by.
         let across = (request.scores_across && parts.len() > 1).then_some(&everywhere);
-        let moment = Moment { everywhere: moment.everywhere.or(across), ..moment };
+        let others = match aggs {
+            Some(aggs) if aggs.fills_in && parts.len() > 1 => self.contexts(parts, request).await,
+            _ => Vec::new(),
+        };
+        let moment = Moment { everywhere: moment.everywhere.or(across), others: &others, ..moment };
         let (found, failures) = match self.gather_all(parts, request, aggs, moment).await? {
             All::Done(response) => return Ok(*response),
             All::Gathered(found, failures) => (found, failures),
@@ -150,10 +154,7 @@ impl SearchService {
                 continue;
             }
             let mut kinds = HashSet::new();
-            for part in parts.iter().filter(|part| part.gone.is_none()) {
-                // One that cannot be made sense of is reported by the search.
-                let ctx = self.context_with(&part.manifest, request.runtime_mappings.as_ref()).await;
-                let Ok(ctx) = ctx else { continue };
+            for ctx in self.contexts(parts, &request).await {
                 let kind = match ctx.builder.mapper().mapped(&key.field) {
                     Some(field) => Some(field.kind),
                     None => key.unmapped_type.as_deref().and_then(Kind::parse),
@@ -171,6 +172,16 @@ impl SearchService {
             }
         }
         Ok(request)
+    }
+
+    /// What queries go by in each index. One that cannot be made sense of is
+    /// left out: its own search reports it.
+    async fn contexts(&self, parts: &[Part], request: &SearchRequest) -> Vec<Arc<QueryContext>> {
+        let mut contexts = Vec::with_capacity(parts.len());
+        for part in parts.iter().filter(|part| part.gone.is_none()) {
+            contexts.extend(self.context_with(&part.manifest, request.runtime_mappings.as_ref()).await);
+        }
+        contexts
     }
 
     /// The same for hits that are wanted in the order in which documents are

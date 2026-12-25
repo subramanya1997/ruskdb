@@ -76,6 +76,9 @@ pub(crate) struct Request {
     pub is_fleeting: bool,
     /// The fields whose values it reads, and maybe others.
     fields: Vec<String>,
+    /// Whether anything stands in for missing values, so that it matters what
+    /// type a field has in other indexes.
+    pub fills_in: bool,
     /// Whether scripts finish the answers, and whether any of them is one of
     /// the cluster's.
     pub has_scripts: bool,
@@ -94,7 +97,8 @@ impl Request {
     pub fn parse(json: &Value) -> Result<Self> {
         let mut fields = Vec::new();
         named_fields(json, &mut fields);
-        Ok(Self { fields, ..Self::of(tree::parse(json)?, crate::query::changes_with_time(json)) })
+        let fills_in = fills_in(json);
+        Ok(Self { fields, fills_in, ..Self::of(tree::parse(json)?, crate::query::changes_with_time(json)) })
     }
 
     fn of(level: Level, mut is_fleeting: bool) -> Self {
@@ -128,6 +132,7 @@ impl Request {
             has_scripts,
             calls_scripts,
             fields,
+            fills_in: false,
             has_scripted_metrics,
             has_buckets,
             counts_once: false,
@@ -257,6 +262,17 @@ fn named_fields(json: &Value, out: &mut Vec<String>) {
             }
         }
         _ => {}
+    }
+}
+
+/// Whether there is a `missing` beside a `field` anywhere.
+fn fills_in(json: &Value) -> bool {
+    match json {
+        Value::Array(items) => items.iter().any(fills_in),
+        Value::Object(object) => {
+            object.contains_key("missing") && object.contains_key("field") || object.values().any(fills_in)
+        }
+        _ => false,
     }
 }
 

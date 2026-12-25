@@ -54,7 +54,7 @@ impl VariableHistogram {
 
 /// Which numbers in a row belong together, so that there are no more than
 /// `most` sets: again and again the two whose means are closest are joined.
-/// Each number comes with how often it is there, the least first. Returns
+/// The same number twice always is. Each number comes with how often it is there, the least first. Returns
 /// where each set begins.
 fn gather(numbers: &[(f64, u64)], most: usize) -> Vec<usize> {
     struct Set {
@@ -82,9 +82,10 @@ fn gather(numbers: &[(f64, u64)], most: usize) -> Vec<usize> {
     };
     let mut pairs: BinaryHeap<_> = (0..sets.len()).filter_map(|at| pair(&sets, at)).collect();
     let mut left = sets.len();
-    while left > most.max(1)
-        && let Some(Reverse((_, at, own, version))) = pairs.pop()
-    {
+    while let Some(Reverse((gap, at, own, version))) = pairs.pop() {
+        if left <= most.max(1) && gap != Real::new(0.0) {
+            break;
+        }
         let other = sets[at].after;
         if sets[at].version != own || sets.get(other).is_none_or(|other| other.version != version) {
             continue;
@@ -127,18 +128,30 @@ fn join(mut clusters: Vec<Cluster>, most: usize, subs: &Level) -> Result<Vec<Clu
     Ok(joined)
 }
 
+/// The mean of numbers that come with how often they are there.
+fn mean(numbers: impl Iterator<Item = (f64, u64)> + Clone) -> f64 {
+    let (first, _) = numbers.clone().next().unwrap_or_default();
+    if numbers.clone().all(|(number, _)| number == first) {
+        // Which a sum of many might not give back.
+        return first;
+    }
+    let (sum, count) = numbers.fold((0.0, 0.0), |(sum, count), (number, times)| {
+        (sum + number * times as f64, count + times as f64)
+    });
+    sum / count
+}
+
 fn one(mut same: Vec<Cluster>, subs: &Level) -> Result<Option<Cluster>> {
     if same.len() <= 1 {
         return Ok(same.pop());
     }
-    let (mut min, mut max, mut sum, mut count) = (f64::INFINITY, f64::NEG_INFINITY, 0.0, 0.0);
+    let (mut min, mut max) = (f64::INFINITY, f64::NEG_INFINITY);
     for cluster in &same {
         (min, max) = (cluster.min.min(min), cluster.max.max(max));
-        sum += cluster.mean * cluster.group.count as f64;
-        count += cluster.group.count as f64;
     }
+    let mean = mean(same.iter().map(|cluster| (cluster.mean, cluster.group.count)));
     let group = Group::join(same.into_iter().map(|cluster| cluster.group).collect(), subs)?;
-    Ok(Some(Cluster { min, max, mean: sum / count, group }))
+    Ok(Some(Cluster { min, max, mean, group }))
 }
 
 impl Aggregation for VariableHistogram {
@@ -243,9 +256,8 @@ impl VariableCollector {
             starts.retain(|&at| at == 0 || step(numbers[at].0) != step(numbers[at - 1].0));
             numbers = sets(&starts, numbers.len())
                 .map(|set| {
-                    let count: u64 = numbers[set.clone()].iter().map(|(_, count)| count).sum();
-                    let sum: f64 = numbers[set].iter().map(|(number, count)| number * *count as f64).sum();
-                    (sum / count as f64, count)
+                    let numbers = numbers[set].iter().copied();
+                    (mean(numbers.clone()), numbers.map(|(_, count)| count).sum())
                 })
                 .collect();
         }
@@ -256,11 +268,10 @@ impl VariableCollector {
         let number = |at: usize| self.held.number(self.counter.raw(values[at].code));
         let cluster = |(set, subs): (std::ops::Range<usize>, Vec<Partial>)| {
             let count: u64 = values[set.clone()].iter().map(|bucket| bucket.count).sum();
-            let sum: f64 = set.clone().map(|at| number(at) * values[at].count as f64).sum();
             Cluster {
                 min: number(set.start),
                 max: number(set.end - 1),
-                mean: sum / count as f64,
+                mean: mean(set.map(|at| (number(at), values[at].count))),
                 group: Group { count, subs },
             }
         };

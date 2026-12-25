@@ -551,7 +551,18 @@ search goes to shards that know nothing of each other:
 - A composite source `geotile_grid` with `bounds` and `missing_bucket` counts
   every document without a point inside the bounds as missing. Elasticsearch
   counts only some of them.
-- `geohex_grid` and `geo_line` need a licence there and are refused here.
+- In a histogram source of `composite`, zeros of both signs are one bucket.
+- What stands in for a `missing` value has the type that the field has in the
+  first of the searched indexes that knows it. Elasticsearch goes by the first
+  index alone, and refuses the request or leaves documents out.
+- A value that is not a number is in no range, and percentiles refuse those
+  and infinite ones, with `hdr` as well.
+- An order by another aggregation may take more buckets than an answer can
+  have. A request gets a thousand times that limit for them.
+- `geohex_grid` and `geo_line` are not supported yet.
+
+Gaps between buckets are only filled once it is known that their number stays
+within the limit, so two dates at both ends of time cost as much as any two.
 
 A profile tells only what was measured, so details of Lucene that have no
 equal are missing from it.

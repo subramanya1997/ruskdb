@@ -317,6 +317,8 @@ struct Moment<'a> {
     after: Option<&'a [SortValue]>,
     /// The splits of all indexes, where scores go by them together.
     everywhere: Option<&'a Everywhere<'a>>,
+    /// All indexes, where aggregations need to know what fields others have.
+    others: &'a [Arc<QueryContext>],
     /// How many the answer may have.
     most_buckets: usize,
 }
@@ -328,6 +330,7 @@ impl Moment<'_> {
             now: crate::query::now(),
             after: None,
             everywhere: None,
+            others: &[],
             most_buckets: MAX_BUCKETS,
         }
     }

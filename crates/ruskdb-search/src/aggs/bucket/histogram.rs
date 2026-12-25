@@ -10,7 +10,7 @@ use super::spans::BoundSpans;
 use super::tally::{Codes, Tally};
 use super::terms::Sizes;
 use crate::aggs::answer::{Answer, Answers, Bucket, Finishing};
-use crate::aggs::block::{Block, Collector, Subs, check_buckets};
+use crate::aggs::block::{Block, Collector, MAX_BUCKETS, Subs, check_buckets};
 use crate::aggs::column::{Column, Fetched};
 use crate::aggs::options::{Options, refused};
 use crate::aggs::order::{self, By, Order, sort_by};
@@ -308,6 +308,7 @@ impl Steps {
             (None, Some(first), Some(last)) => (first, last),
             (None, ..) => return Ok(buckets),
         };
+        check_between(&first, &last)?;
         let mut filled: Buckets = Vec::with_capacity(buckets.len());
         let mut own = buckets.into_iter().peekable();
         let mut next = first;
@@ -328,6 +329,19 @@ impl Steps {
         filled.extend(own);
         Ok(filled)
     }
+}
+
+/// Refuses numbers of steps that are too far apart for a bucket at each.
+pub(super) fn check_between(first: &Key, last: &Key) -> Result<()> {
+    if let (Key::Double(first), Key::Double(last)) = (first, last)
+        && first != last
+    {
+        // Far from zero, one step more may be no step at all.
+        let steps = last.get() - first.get();
+        let few = steps < MAX_BUCKETS as f64 && first.get() + 1.0 > first.get();
+        check_buckets(if few { steps as usize + 1 } else { usize::MAX })?;
+    }
+    Ok(())
 }
 
 struct BoundHistogram {

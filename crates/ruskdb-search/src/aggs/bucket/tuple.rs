@@ -10,11 +10,11 @@ use serde_json::Value;
 use tantivy::DocId;
 
 use super::histogram::Coder;
-use crate::aggs::block::{BLOCK, Budget, Lease};
+use crate::aggs::block::{Budget, Lease};
 use crate::aggs::column::{Column, Fetched};
 use crate::aggs::options::refused;
 use crate::aggs::partial::Partial;
-use crate::aggs::value::{Format, Held, Key, NumberMap, NumberSet, Real};
+use crate::aggs::value::{Format, Key, NumberMap, Real};
 
 /// Combinations of values that the documents of one block may have.
 const MAX_COMBINED: usize = 1 << 20;
@@ -44,9 +44,17 @@ enum By {
     Raw(u64),
     /// Milliseconds, from the first there are.
     Millis(i64),
-    /// Their place among all raw values of the segment.
-    Listed(Vec<u64>, NumberMap<u64, u32>),
     Steps(Coder),
+    /// Their place among all that occur in the segment.
+    Listed(Box<Listed>),
+}
+
+/// Raw values, or the codes of the steps they are in.
+struct Listed {
+    steps: Option<Coder>,
+    codes: Vec<u64>,
+    places: NumberMap<u64, u32>,
+    _leases: (Lease, Lease),
 }
 
 impl Part {
@@ -85,28 +93,26 @@ impl Part {
 
     /// Whether there may be far fewer values than codes.
     fn is_sparse(&self) -> bool {
-        matches!(self.by, By::Raw(_) | By::Millis(_)) && self.column.codes().is_none()
+        match self.by {
+            By::Raw(_) | By::Millis(_) => self.column.codes().is_none(),
+            By::Steps(_) => true,
+            By::Listed(_) => false,
+        }
     }
 
     /// Goes through the whole segment to number the values there are.
-    fn list(&mut self, docs: DocId, lease: &mut Lease) -> Result<()> {
-        let mut seen = NumberSet::default();
-        let mut block = Vec::with_capacity(BLOCK);
-        let mut from = 0;
-        while from < docs {
-            let to = docs.min(from + BLOCK as u32);
-            block.clear();
-            block.extend(from..to);
-            self.column.fetch(&block, &mut self.fetched);
-            seen.extend(self.fetched.raws.iter().copied());
-            lease.hold(32 * seen.capacity())?;
-            from = to;
-        }
-        let mut raws: Vec<u64> = seen.into_iter().collect();
-        raws.sort_unstable();
-        let places = raws.iter().copied().zip(0..).collect();
-        self.values = raws.len().max(1) as u64;
-        self.by = By::Listed(raws, places);
+    fn list(&mut self, docs: DocId, budget: &Arc<Budget>) -> Result<()> {
+        let steps = match std::mem::replace(&mut self.by, By::Raw(0)) {
+            By::Steps(coder) => Some(coder),
+            _ => None,
+        };
+        let code = |raw: u64| steps.as_ref().map_or(raw, |coder| coder.code(raw));
+        let (codes, listed) = self.column.occurring(docs, budget, code)?;
+        let mut numbered = Lease::new(budget);
+        numbered.hold(32 * codes.len())?;
+        let places = codes.iter().copied().zip(0..).collect();
+        self.values = codes.len().max(1) as u64;
+        self.by = By::Listed(Box::new(Listed { steps, codes, places, _leases: (listed, numbered) }));
         Ok(())
     }
 
@@ -126,16 +132,18 @@ impl Part {
                 let held = self.column.held();
                 raws.for_each(|raw| *raw = held.whole(*raw).wrapping_sub(*first) as u64);
             }
-            By::Listed(_, places) => {
-                raws.for_each(|raw| *raw = places.get(raw).copied().unwrap_or_default().into());
+            By::Listed(listed) => {
+                let code = |raw: u64| listed.steps.as_ref().map_or(raw, |coder| coder.code(raw));
+                raws.for_each(|raw| {
+                    *raw = listed.places.get(&code(*raw)).copied().unwrap_or_default().into()
+                });
             }
-            By::Steps(coder) => {
-                raws.for_each(|raw| *raw = coder.code(*raw));
-                if self.column.is_multivalued() {
-                    fetched.drop_repeated();
-                }
-            }
+            By::Steps(coder) => raws.for_each(|raw| *raw = coder.code(*raw)),
         }
+        if self.column.is_multivalued() && self.intervals().is_some() {
+            self.fetched.drop_repeated();
+        }
+        let fetched = &mut self.fetched;
         if self.descending {
             let last = self.values - 1;
             fetched.raws.iter_mut().for_each(|code| *code = last - *code);
@@ -147,6 +155,15 @@ impl Part {
                 fetched.raws.iter_mut().for_each(|code| *code += 1);
                 fetched.fill(docs.len(), 0);
             }
+        }
+    }
+
+    /// The intervals that values are taken for, if they are.
+    fn intervals(&self) -> Option<&Coder> {
+        match &self.by {
+            By::Steps(coder) => Some(coder),
+            By::Listed(listed) => listed.steps.as_ref(),
+            _ => None,
         }
     }
 
@@ -169,8 +186,12 @@ impl Part {
             By::Millis(first) => {
                 values.iter().map(|value| Key::Long(first.wrapping_add(*value as i64))).collect()
             }
-            By::Listed(raws, _) => {
-                self.column.keys(&values.iter().map(|value| raws[*value as usize]).collect::<Vec<_>>())?
+            By::Listed(listed) => {
+                let codes: Vec<u64> = values.iter().map(|value| listed.codes[*value as usize]).collect();
+                match &listed.steps {
+                    Some(coder) => codes.iter().map(|code| coder.key(*code)).collect(),
+                    None => self.column.keys(&codes)?,
+                }
             }
             By::Steps(coder) => values.iter().map(|value| coder.key(*value)).collect(),
         })
@@ -226,8 +247,9 @@ impl Part {
     }
 
     fn compare_value(&self, value: u64, key: &Key) -> Result<Ordering> {
-        let own = match &self.by {
-            By::Steps(coder) => coder.start(value),
+        let own = match (&self.by, self.intervals()) {
+            (By::Listed(listed), Some(coder)) => coder.start(listed.codes[value as usize]),
+            (_, Some(coder)) => coder.start(value),
             _ => self.keys_of(&[value])?.pop().unwrap_or(Key::Missing),
         };
         Ok(own.cmp(key))
@@ -242,13 +264,11 @@ pub(crate) struct Tuples {
     fetched: Fetched,
     spare: Fetched,
     budget: Arc<Budget>,
-    _lease: Lease,
 }
 
 impl Tuples {
     /// `docs` is how many the segment has.
     pub fn new(mut parts: Vec<Part>, docs: DocId, budget: &Arc<Budget>) -> Result<Self> {
-        let mut lease = Lease::new(budget);
         let width = loop {
             let product = parts.iter().try_fold(1u64, |width, part| width.checked_mul(part.width()));
             if let Some(width) = product {
@@ -256,7 +276,7 @@ impl Tuples {
             }
             let sparse = parts.iter_mut().filter(|part| part.is_sparse());
             match sparse.max_by_key(|part| part.values) {
-                Some(part) => part.list(docs, &mut lease)?,
+                Some(part) => part.list(docs, budget)?,
                 None => {
                     return Err(refused(
                         "The fields have too many different values for a bucket of each combination",
@@ -265,7 +285,7 @@ impl Tuples {
             }
         };
         let (fetched, spare) = (Fetched::default(), Fetched::default());
-        Ok(Self { parts, width, fetched, spare, budget: budget.clone(), _lease: lease })
+        Ok(Self { parts, width, fetched, spare, budget: budget.clone() })
     }
 
     /// The codes of `docs`, each once per document.
@@ -369,10 +389,10 @@ pub(crate) fn unify_parts(parts: &mut [Partial]) {
 }
 
 /// How a value is written inside of a key: as text if its field has a format.
-pub(crate) fn key_json(key: &Key, held: Option<Held>, format: &Format) -> Value {
-    match (key, held) {
-        (Key::Long(flag), Some(Held::Boolean)) => (*flag != 0).into(),
-        (Key::Unsigned(number), _) if matches!(format, Format::Unsigned) => number.to_string().into(),
+pub(crate) fn key_json(key: &Key, format: &Format) -> Value {
+    match (key, format) {
+        (Key::Long(flag), Format::Boolean) => (*flag != 0).into(),
+        (Key::Unsigned(number), Format::Unsigned) => number.to_string().into(),
         (key, _) => format.key(key).map_or_else(|| key.to_json(), Into::into),
     }
 }
