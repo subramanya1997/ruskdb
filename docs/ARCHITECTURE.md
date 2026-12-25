@@ -150,6 +150,19 @@ superseded for five minutes are removed by the hourly sweep. The object is
 limited to 16 MiB, because every node reads all of it after a change: what is
 larger should be an object of its own that a section refers to.
 
+`PUT /_cluster/settings` takes three kinds of settings. `action.*` for
+automatic creation and for deleting by pattern do what they say. Those about
+moving shards, electing a master, recovery, log levels and memory limits
+(`indices.breaker.*`, `cluster.max_shards_per_node`) are kept and returned for
+clients that set them, **and have no effect**. All others are refused. Voting
+exclusions are likewise only remembered, `_cluster/reroute` declines every
+command, and `_cluster/allocation/explain` says where the one shard of an index
+is: on any node that is asked.
+
+`_health_report` is about the bucket and the node that answers. An index whose
+manifest cannot be read makes it red, and so does a node with less than 512 MiB
+of disk left; below 5 GiB it is yellow.
+
 One indexer owns an index (later: a shard of an index) at a time. Ownership is
 an epoch number stored in the manifest; a stale indexer's publish fails the
 put-if-absent check, so a paused or partitioned node cannot corrupt anything.

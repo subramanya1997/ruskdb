@@ -1,7 +1,8 @@
-//! The machine this node runs on, as far as it tells: only Linux does,
-//! under `/proc`.
+//! The machine this node runs on, as far as it tells: about memory and load
+//! only Linux does, under `/proc`.
 
 use std::fs::read_to_string;
+use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Memory {
@@ -13,6 +14,22 @@ impl Memory {
     pub fn used_percent(&self) -> u64 {
         100 - (self.free.min(self.total) * 100).checked_div(self.total).unwrap_or(100)
     }
+}
+
+/// The space of a file system, in bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Disk {
+    pub total: u64,
+    pub free: u64,
+    /// What this process may use of what is free.
+    pub available: u64,
+}
+
+/// The file system that a directory is on, or will be on once it exists.
+pub fn disk(dir: &Path) -> Option<Disk> {
+    let dir = dir.ancestors().find(|dir| dir.is_dir())?;
+    let space = fs4::statvfs(dir).ok()?;
+    Some(Disk { total: space.total_space(), free: space.free_space(), available: space.available_space() })
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -46,6 +63,13 @@ pub fn look() -> Machine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn space_of_a_directory_to_be() {
+        let dir = tempfile::tempdir().unwrap();
+        let space = disk(&dir.path().join("a/b")).unwrap();
+        assert!(space.total > 0 && space.available <= space.free && space.free <= space.total, "{space:?}");
+    }
 
     #[test]
     fn what_linux_says() {

@@ -254,7 +254,6 @@ const NOT_COUNTED: &[&str] = &[
     "allocations",
     "breaker",
     "discovery",
-    "fs",
     "http",
     "indexing_pressure",
     "ingest",
@@ -283,12 +282,12 @@ async fn show_stats(
         let reason = format!("request [{path}] contains _all and individual metrics [{names}]");
         return Err(Error::invalid(reason).into());
     }
-    if let Some(name) = names.iter().find(|name| !matches!(**name, "_all" | "indices" | "os")) {
+    if let Some(name) = names.iter().find(|name| !matches!(**name, "_all" | "fs" | "indices" | "os")) {
         if NOT_COUNTED.contains(name) {
             let reason = format!("the metric [{name}] is not supported: nodes have nothing to tell about it");
             return Err(Error::invalid(reason).into());
         }
-        let known = ["indices", "os"].into_iter().chain(NOT_COUNTED.iter().copied());
+        let known = ["fs", "indices", "os"].into_iter().chain(NOT_COUNTED.iter().copied());
         return Err(unrecognized(path, "metric", &[name], known).into());
     }
     let indices = all || names.contains(&"indices");
@@ -336,6 +335,20 @@ async fn show_stats(
         }
         if let Some(memory) = machine.memory {
             out["os"]["mem"] = in_memory(&memory);
+        }
+    }
+    if all || names.contains(&"fs") {
+        out["fs"] = json!({ "timestamp": now_ms() });
+        let dir = &node.config.ingest.data_dir;
+        if let Some(disk) = machine::disk(dir) {
+            let space = json!({
+                "total_in_bytes": disk.total,
+                "free_in_bytes": disk.free,
+                "available_in_bytes": disk.available,
+            });
+            out["fs"]["data"] = json!([space]);
+            out["fs"]["data"][0]["path"] = dir.display().to_string().into();
+            out["fs"]["total"] = space;
         }
     }
     let mut out = about(node, list, || Ok(out))?;

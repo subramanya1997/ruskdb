@@ -2,6 +2,7 @@
 //! endpoints for operations and benchmarking.
 
 mod aliases;
+mod allocation;
 mod analyze;
 mod asked;
 mod bulk;
@@ -14,6 +15,7 @@ mod data_streams;
 mod documents;
 mod error;
 mod field_caps;
+mod health;
 mod index;
 mod keys;
 mod maintain;
@@ -144,6 +146,8 @@ pub fn router(node: Node) -> Router {
         .route("/{index}/_split/{target}", post(resize::split).put(resize::split))
         .route("/{index}/_rollover", post(rollover::roll_over))
         .route("/{index}/_rollover/{target}", post(rollover::roll_over_to))
+        .route("/_resolve/cluster", get(resolve::no_cluster))
+        .route("/_resolve/cluster/{name}", get(resolve::resolve_cluster))
         .route("/_resolve/index/{name}", get(resolve::resolve_index).post(resolve::resolve_index))
         .route("/_aliases", post(aliases::update_aliases))
         .route("/_alias", get(aliases::get_all))
@@ -243,6 +247,14 @@ fn about_the_cluster() -> Router<Node> {
         .route("/_cluster/state/{metrics}/{index}", get(cluster::state_of_indexes))
         .route("/_cluster/stats", get(cluster::stats))
         .route("/_cluster/pending_tasks", get(cluster::pending_tasks))
+        .route("/_cluster/allocation/explain", get(allocation::explain).post(allocation::explain))
+        .route("/_cluster/reroute", post(allocation::reroute))
+        .route(
+            "/_cluster/voting_config_exclusions",
+            post(allocation::exclude_from_voting).delete(allocation::forget_exclusions),
+        )
+        .route("/_health_report", get(health::everything))
+        .route("/_health_report/{indicator}", get(health::one))
         .route("/_nodes", get(nodes::all))
         .route("/_nodes/{names}", get(nodes::some))
         .route("/_nodes/{names}/{parts}", get(nodes::some_parts))

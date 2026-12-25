@@ -174,6 +174,8 @@ pub fn required_role(method: &Method, path: &str) -> Option<Role> {
     match (parts.next(), parts.next()) {
         (Some("_index_template"), Some("_simulate" | "_simulate_index")) => return Some(Role::Read),
         (Some("_resolve"), _) => return Some(Role::Read),
+        // Asked with a body, but only asked.
+        (Some("_cluster"), Some("allocation")) => return Some(Role::Read),
         // Continuing and ending searches, which are in the path or the body.
         (Some("_search"), Some("scroll")) | (Some("_pit"), None) => return Some(Role::Read),
         (Some("_validate"), Some("query")) => return Some(Role::Read),
@@ -346,6 +348,9 @@ mod tests {
             (Method::GET, "/logs/_segments"),
             (Method::GET, "/_cluster/health/logs"),
             (Method::GET, "/_cluster/settings"),
+            (Method::POST, "/_cluster/allocation/explain"),
+            (Method::GET, "/_health_report"),
+            (Method::GET, "/_health_report/disk"),
             (Method::GET, "/_cluster/state/metadata"),
             (Method::GET, "/_nodes/stats"),
             (Method::GET, "/_tasks"),
@@ -412,6 +417,9 @@ mod tests {
         for (method, path) in [
             (Method::PUT, "/logs"),
             (Method::PUT, "/_cluster/settings"),
+            (Method::POST, "/_cluster/reroute"),
+            (Method::POST, "/_cluster/voting_config_exclusions"),
+            (Method::DELETE, "/_cluster/voting_config_exclusions"),
             (Method::POST, "/_tasks/_cancel"),
             (Method::DELETE, "/logs"),
             (Method::POST, "/logs/_forcemerge"),

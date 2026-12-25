@@ -6,14 +6,16 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use ruskdb_common::{Error, FieldMapping, Kind, METADATA, Mapping, TIMESTAMP};
+use ruskdb_common::{Error, FieldMapping, Kind, METADATA, Mapping, Problem, TIMESTAMP};
 use ruskdb_metastore::names::{aliases_of, date_name, matches};
 use ruskdb_metastore::{Access, Expand, Stream, now_ms};
 use serde_json::{Map, Value, json};
 
 use super::ApiResult;
+use super::error::describe;
 use super::options::{Params, expand, flag};
 use crate::Node;
+use crate::units::parse_time;
 
 const MODES: &[&str] = &[
     "standard",
@@ -25,6 +27,61 @@ const MODES: &[&str] = &[
     "vectordb_document",
     "vectordb_columnar",
 ];
+
+/// `GET /_resolve/cluster`: about the other clusters this one can search,
+/// which are none.
+pub(super) async fn no_cluster(Query(params): Query<Params>) -> ApiResult {
+    let options = ["ignore_unavailable", "allow_no_indices", "expand_wildcards", "ignore_throttled"];
+    let given: Vec<&str> = options.into_iter().filter(|name| params.contains_key(*name)).collect();
+    if !given.is_empty() {
+        return Err(Error::invalid(format!(
+            "No index options are allowed on _resolve/cluster when no index expression is specified, but \
+             received: [{}]",
+            given.join(", ")
+        ))
+        .into());
+    }
+    Ok(Json(json!({})))
+}
+
+/// `GET /_resolve/cluster/{name}`: whether a search for these indexes would
+/// find any, on this cluster and on others.
+pub(super) async fn resolve_cluster(
+    State(node): State<Node>,
+    Path(expression): Path<String>,
+    Query(params): Query<Params>,
+) -> ApiResult {
+    if let Some(timeout) = params.get("timeout") {
+        parse_time("timeout", timeout)?;
+    }
+    let mut here = Vec::new();
+    for part in expression.split(',') {
+        // Dates may have a colon in them, for the time zone.
+        match part.split_once(':').filter(|_| !part.trim_start_matches('-').starts_with('<')) {
+            None => here.push(part),
+            Some((cluster, _)) if cluster.contains('*') || cluster.starts_with('-') => {}
+            Some((cluster, _)) => {
+                let reason = format!("no such remote cluster: [{cluster}]");
+                return Err(Error::from(Problem::new(404, "no_such_remote_cluster_exception", reason)).into());
+            }
+        }
+    }
+    if here.is_empty() {
+        return Ok(Json(json!({})));
+    }
+    let expand = expand(&params, Expand::INDEXES)?;
+    let staleness = node.config.search.manifest_staleness;
+    let mut out = json!({ "connected": true, "skip_unavailable": false });
+    match node.metastore.find(&here.join(","), &expand, staleness).await {
+        Ok(found) => {
+            out["matching_indices"] = found.iter().any(|manifest| !manifest.config.closed).into();
+            out["version"] = json!({ "number": node.version(), "build_flavor": "ruskdb" });
+        }
+        Err(error @ Error::NotFound(_)) => out["error"] = describe(&error).reason.into(),
+        Err(error) => return Err(error.into()),
+    }
+    Ok(Json(json!({ "(local)": out })))
+}
 
 /// `GET /_resolve/index/{name}`: the indexes, aliases and data streams that an
 /// expression names.
