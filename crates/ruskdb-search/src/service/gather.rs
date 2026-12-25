@@ -463,7 +463,7 @@ impl SearchService {
             return Err(Stop::Index(gone.clone()));
         }
         let inner = &self.inner;
-        let Moment { started, now, after, everywhere, others, .. } = moment;
+        let Moment { started, now, after, everywhere, others, rules, .. } = moment;
         let manifest = &part.manifest;
         let filtered = part.filter.as_ref().map(|filter| filtered(asked, filter));
         let request = filtered.as_ref().unwrap_or(asked);
@@ -572,6 +572,7 @@ impl SearchService {
         }
         // Per-term counts over everything come from the term dictionaries.
         if shortcuts
+            && rules.reads_counts
             && everything
             && request.size == 0
             && limits.first.is_none()

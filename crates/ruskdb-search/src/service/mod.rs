@@ -44,7 +44,7 @@ use tantivy::{Executor, Index, ReloadPolicy, Searcher};
 use tokio::sync::OnceCell;
 
 use self::everywhere::Everywhere;
-use crate::aggs::{self, MAX_BUCKETS};
+use crate::aggs::{self, AggregationRules, MAX_BUCKETS};
 use crate::leaf::SplitStats;
 use crate::query::constants::asks_index_name;
 use crate::query::mishap::Mishap;
@@ -255,7 +255,7 @@ struct Inner {
     /// the context.
     contexts_seen: moka::sync::Cache<String, contexts::Remembered>,
     metric_rules: OnceLock<Rule<MetricScripts>>,
-    bucket_rule: OnceLock<Rule<usize>>,
+    aggregation_rules: OnceLock<Rule<AggregationRules>>,
 }
 
 /// Finds out what a setting of the cluster is at the moment.
@@ -315,8 +315,7 @@ struct Moment<'a> {
     others: &'a [Arc<QueryContext>],
     /// The lookups it is made for, if it is for any.
     behind: Option<elsewhere::Behind<'a>>,
-    /// How many the answer may have.
-    most_buckets: usize,
+    rules: AggregationRules,
 }
 
 impl Moment<'_> {
@@ -328,7 +327,7 @@ impl Moment<'_> {
             everywhere: None,
             others: &[],
             behind: None,
-            most_buckets: MAX_BUCKETS,
+            rules: AggregationRules::default(),
         }
     }
 }
@@ -378,7 +377,7 @@ impl SearchService {
                 id_hashes: IdHashes::default(),
                 contexts_seen: contexts::Remembered::cache(),
                 metric_rules: OnceLock::new(),
-                bucket_rule: OnceLock::new(),
+                aggregation_rules: OnceLock::new(),
             }),
         }
     }
@@ -389,10 +388,9 @@ impl SearchService {
         let _ = self.inner.metric_rules.set(rules);
     }
 
-    /// Limits how many buckets an answer may have, for good. It never has
-    /// more than [`MAX_BUCKETS`].
-    pub fn limit_buckets(&self, rule: Rule<usize>) {
-        let _ = self.inner.bucket_rule.set(rule);
+    /// Tells where to find the rules for aggregations, for good.
+    pub fn rule_aggregations(&self, rules: Rule<AggregationRules>) {
+        let _ = self.inner.aggregation_rules.set(rules);
     }
 
     /// Drops every open split reader and every local split copy, so the
@@ -651,10 +649,13 @@ impl SearchService {
         }))
     }
 
-    async fn most_buckets(&self, aggs: Option<&Arc<aggs::Request>>) -> Result<usize> {
-        match self.inner.bucket_rule.get() {
-            Some(rule) if aggs.is_some_and(|aggs| aggs.has_buckets) => Ok(rule().await?.min(MAX_BUCKETS)),
-            _ => Ok(MAX_BUCKETS),
+    async fn aggregation_rules(&self, aggs: Option<&Arc<aggs::Request>>) -> Result<AggregationRules> {
+        match self.inner.aggregation_rules.get() {
+            Some(rules) if aggs.is_some_and(|aggs| aggs.has_buckets) => {
+                let rules = rules().await?;
+                Ok(AggregationRules { most_buckets: rules.most_buckets.min(MAX_BUCKETS), ..rules })
+            }
+            _ => Ok(AggregationRules::default()),
         }
     }
 
@@ -810,8 +811,8 @@ impl SearchService {
         self.settled(scope, || async {
             let moment = Moment::begin();
             // Both may have to ask the bucket.
-            let (parts, most_buckets) = tokio::try_join!(self.parts(scope), self.most_buckets(aggs))?;
-            self.search_with(&parts, request, aggs, Moment { most_buckets, ..moment }).await
+            let (parts, rules) = tokio::try_join!(self.parts(scope), self.aggregation_rules(aggs))?;
+            self.search_with(&parts, request, aggs, Moment { rules, ..moment }).await
         })
         .await
     }

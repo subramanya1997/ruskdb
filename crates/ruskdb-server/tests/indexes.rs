@@ -994,6 +994,22 @@ async fn answers_have_as_many_buckets_as_the_cluster_allows() {
     }
     most(json!(0)).await;
     b.ok("POST", "/words/_search", json!({ "aggs": { "all": { "max": { "field": "n" } } } })).await;
+    most(json!(null)).await;
+
+    // Reading counts from the dictionary changes no answer, only the way.
+    let ask = json!({ "size": 0, "profile": true, "aggs": { "words": { "terms": { "field": "w" } } } });
+    let mut answers = Vec::new();
+    for (allowed, way) in [
+        (json!(false), "GlobalOrdinalsStringTermsAggregator"),
+        (json!(null), "StringTermsAggregatorFromFilters"),
+    ] {
+        let settings = json!({ "search.aggs.rewrite_to_filter_by_filter": allowed });
+        a.ok("PUT", "/_cluster/settings", json!({ "persistent": settings })).await;
+        let answer = b.ok("POST", "/words/_search", ask.clone()).await;
+        assert_eq!(answer["profile"]["shards"][0]["aggregations"][0]["type"], way);
+        answers.push(answer["aggregations"].clone());
+    }
+    assert_eq!(answers[0], answers[1]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

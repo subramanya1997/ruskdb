@@ -9,7 +9,7 @@ use parking_lot::RwLock;
 use ruskdb_common::{Error, MetricScripts, Problem, Result, java_text};
 use ruskdb_metastore::names::matches;
 use ruskdb_metastore::{Metastore, Section};
-use ruskdb_search::{MAX_BUCKETS, Rule};
+use ruskdb_search::{AggregationRules, MAX_BUCKETS, Rule};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -57,6 +57,9 @@ const ALLOWED_STORED_METRICS: &str = "search.aggs.allowed_stored_metric_scripts"
 /// memory for.
 const MOST_BUCKETS: &str = "search.max_buckets";
 
+/// Whether counts of words may come from the dictionary of their field.
+const READS_COUNTS: &str = "search.aggs.rewrite_to_filter_by_filter";
+
 /// Settings whose values are lists, kept as JSON: there may be commas in
 /// scripts.
 const LISTS: &[&str] = &[ALLOWED_INLINE_METRICS, ALLOWED_STORED_METRICS, KEEPS_FAILURES];
@@ -74,6 +77,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     (ALLOWED_INLINE_METRICS, "[]"),
     (ALLOWED_STORED_METRICS, "[]"),
     (MOST_BUCKETS, "65536"),
+    (READS_COUNTS, "true"),
 ];
 
 /// Settings and groups of settings that are kept for clients that set them,
@@ -96,7 +100,6 @@ const IDLE: &[&str] = &[
     "indices.recovery.",
     "logger.",
     "network.breaker.",
-    "search.aggs.rewrite_to_filter_by_filter",
     "search.low_level_cancellation",
     "search.query_phase_parallel_collection_enabled",
     "search.worker_threads_enabled",
@@ -151,8 +154,8 @@ fn is_among(name: &str, known: &[&str]) -> bool {
 fn check(kind: &str, name: &str, value: &str) -> Result<()> {
     let is_flag = matches!(value, "true" | "false");
     match name {
-        REQUIRES_NAME | ONLY_ALLOWED_METRICS if is_flag => Ok(()),
-        REQUIRES_NAME | ONLY_ALLOWED_METRICS => {
+        REQUIRES_NAME | ONLY_ALLOWED_METRICS | READS_COUNTS if is_flag => Ok(()),
+        REQUIRES_NAME | ONLY_ALLOWED_METRICS | READS_COUNTS => {
             let reason = format!("Failed to parse value [{value}] as only [true] or [false] are allowed.");
             Err(Error::invalid(reason))
         }
@@ -311,13 +314,15 @@ pub(crate) fn metric_rules(
     })
 }
 
-/// How many buckets an answer may have.
-pub(crate) fn bucket_rule(
+pub(crate) fn aggregation_rules(
     metastore: &Metastore,
     transient: &Transient,
     max_staleness: Duration,
-) -> Rule<usize> {
-    rule(metastore, transient, max_staleness, |find| find(MOST_BUCKETS).parse().unwrap_or(MAX_BUCKETS))
+) -> Rule<AggregationRules> {
+    rule(metastore, transient, max_staleness, |find| AggregationRules {
+        most_buckets: find(MOST_BUCKETS).parse().unwrap_or(MAX_BUCKETS),
+        reads_counts: find(READS_COUNTS) != "false",
+    })
 }
 
 impl Node {
