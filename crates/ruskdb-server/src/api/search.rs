@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use super::options::{Params, expand};
 use super::{ApiResult, json_body};
 use crate::Node;
+use crate::counters::Count;
 
 /// A JSON body already serialized, with whether it came from the cache.
 fn json_bytes(body: Bytes, cache: &'static str) -> Response {
@@ -30,6 +31,7 @@ pub(super) async fn search(
     let scope = Scope { expression: &index, expand: expand(&params, Expand::DOCUMENTS)? };
     // The same request against the same versions of the same indexes has
     // the same answer.
+    let doing = node.searching(scope).await;
     let mut key = match &node.results {
         Some(_) => {
             let versions = node.search.versions(scope).await?;
@@ -40,6 +42,8 @@ pub(super) async fn search(
     if let (Some(results), Some(key)) = (&node.results, &key)
         && let Some(found) = results.get(key)
     {
+        doing.searched(true, false, &[]);
+        doing.count(Count::CacheHits, 1);
         return Ok(json_bytes(found, "hit"));
     }
     let parsed = json_body(&body)?;
@@ -47,8 +51,14 @@ pub(super) async fn search(
         key = None;
     }
     let request = SearchRequest::from_json(&parsed)?;
+    if !request.groups.is_empty() {
+        // Answered from the cache, it would not be counted in them.
+        key = None;
+    }
     let before = node.storage.stats();
-    let response = node.search.search(scope, &request).await?;
+    let result = node.search.search(scope, &request).await;
+    doing.searched(result.is_ok(), request.size > 0, &request.groups);
+    let response = result?;
     let after = node.storage.stats();
 
     let took_ms = response.took.as_secs_f64() * 1000.0;
@@ -82,6 +92,7 @@ pub(super) async fn search(
     let serialized = Bytes::from(serde_json::to_vec(&out).map_err(Error::internal)?);
     if let (Some(results), Some(key)) = (&node.results, key) {
         results.insert(key, serialized.clone());
+        doing.count(Count::CacheMisses, 1);
     }
     Ok(json_bytes(serialized, if node.results.is_some() { "miss" } else { "off" }))
 }
@@ -94,7 +105,10 @@ pub(super) async fn count(
 ) -> ApiResult {
     let scope = Scope { expression: &index, expand: expand(&params, Expand::DOCUMENTS)? };
     let body = json_body(&body)?;
-    let count = node.search.count(scope, body.get("query").cloned()).await?;
+    let doing = node.searching(scope).await;
+    let count = node.search.count(scope, body.get("query").cloned()).await;
+    doing.searched(count.is_ok(), false, &[]);
+    let count = count?;
     Ok(Json(json!({ "count": count })))
 }
 
@@ -221,7 +235,10 @@ pub(super) async fn msearch(
             }
             let request = SearchRequest::from_json(&json_body(search.as_bytes())?)?;
             let scope = Scope { expression: &target, expand: expand(&options, usual)? };
-            let response = node.search.search(scope, &request).await?;
+            let doing = node.searching(scope).await;
+            let result = node.search.search(scope, &request).await;
+            doing.searched(result.is_ok(), request.size > 0, &request.groups);
+            let response = result?;
             Ok::<_, Error>(response.to_json(&target))
         }
     };

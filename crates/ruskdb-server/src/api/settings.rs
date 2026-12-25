@@ -350,7 +350,7 @@ fn given(config: &IndexConfig) -> Map<String, Value> {
 }
 
 /// `{"a.b": 1}` as `{"a": {"b": 1}}`.
-fn nest(flat: Map<String, Value>) -> Value {
+pub(super) fn nest(flat: Map<String, Value>) -> Value {
     let mut out = json!({});
     for (name, value) in flat {
         let mut place = &mut out;

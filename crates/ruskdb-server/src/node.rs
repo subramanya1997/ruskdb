@@ -14,6 +14,8 @@ use ruskdb_storage::{Storage, StorageOptions};
 
 use crate::auth::KeyStore;
 use crate::cluster::Transient;
+use crate::counters::AllCounters;
+use crate::identity::Identity;
 use crate::templates::Content;
 
 #[derive(Debug, Clone)]
@@ -36,6 +38,12 @@ pub struct NodeConfig {
     /// Memory for whole search responses, reused while the indexes they
     /// came from have not changed. Zero disables it.
     pub result_cache_bytes: u64,
+    /// What the node calls itself.
+    pub name: String,
+    /// Where clients reach it, as `host:port`. Only told to those who ask.
+    pub http_address: Option<String>,
+    /// Says that it is Elasticsearch, for clients that insist on that.
+    pub es_compatible_info: bool,
 }
 
 impl NodeConfig {
@@ -50,6 +58,9 @@ impl NodeConfig {
             split_cache_bytes: 0,
             split_cache_dir: None,
             result_cache_bytes: 0,
+            name: "ruskdb".into(),
+            http_address: None,
+            es_compatible_info: false,
         }
     }
 
@@ -70,6 +81,8 @@ pub struct Node {
     /// `None` when the node runs without authentication.
     pub auth: Option<Arc<KeyStore>>,
     pub config: Arc<NodeConfig>,
+    pub identity: Arc<Identity>,
+    pub(crate) counters: AllCounters,
     /// Settings of the cluster that are forgotten when the node stops.
     pub(crate) transient: Transient,
     /// Finished search responses by (indexes, their versions, request).
@@ -111,8 +124,19 @@ impl Node {
                 })
                 .build()
         });
-        let transient = Transient::default();
-        Ok(Self { storage, metastore, ingest, search, auth, config: Arc::new(config), transient, results })
+        let identity = Arc::new(Identity::new(&config.name, config.http_address.clone()));
+        Ok(Self {
+            storage,
+            metastore,
+            ingest,
+            search,
+            auth,
+            config: Arc::new(config),
+            identity,
+            counters: AllCounters::default(),
+            transient: Transient::default(),
+            results,
+        })
     }
 
     pub async fn create_index(&self, config: IndexConfig) -> Result<Arc<Manifest>> {
@@ -163,7 +187,7 @@ impl Node {
         if !known && may_create && docs.iter().any(brings_document) {
             self.ensure_index(index).await?;
         }
-        self.ingest.write(index, docs).await
+        self.write_counted(index, docs).await
     }
 
     async fn ensure_index(&self, index: &str) -> Result<()> {
@@ -211,6 +235,8 @@ impl Node {
         if let Err(error) = self.metastore.registry().purge(SWEEP_GRACE).await {
             tracing::warn!(%error, "could not remove old versions of the registry");
         }
+        let is_there = |name: &str| self.metastore.cached(name).is_some_and(|manifest| !manifest.deleted);
+        self.counters.retain(is_there);
         for name in self.metastore.list_names().await? {
             let removed = match self.metastore.manifest(&name, Duration::MAX).await {
                 Ok(_) => Ok(0),

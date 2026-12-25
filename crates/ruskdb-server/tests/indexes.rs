@@ -716,3 +716,324 @@ async fn names_in_any_script() {
     let folders: Vec<_> = folders.iter().map(std::fs::DirEntry::file_name).collect();
     assert_eq!(folders, ["caf=c3=a9", "test-weird-index-=e4=b8=ad=e6=96=87"]);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn statistics_count_what_was_done() {
+    let api = Api::new();
+    api.ok("PUT", "/a", json!({})).await;
+    api.ok("PUT", "/b", json!({})).await;
+    let all = |stats: &Value| stats["_all"]["total"].clone();
+    let numbers = |stats: &Value, paths: &[&str]| -> Vec<u64> {
+        paths.iter().map(|path| all(stats).pointer(path).and_then(Value::as_u64).expect(path)).collect()
+    };
+
+    api.ok("PUT", "/a/_doc/1", json!({ "t": "x" })).await;
+    api.ok("PUT", "/a/_doc/1", json!({ "t": "y" })).await;
+    api.ok("POST", "/a/_update/1", json!({ "doc": { "t": "y" } })).await;
+    api.ok("PUT", "/a/_doc/2", json!({ "t": "z" })).await;
+    api.ok("DELETE", "/a/_doc/2", Value::Null).await;
+    api.refused("PUT", "/a/_create/1", json!({ "t": "z" })).await;
+    api.get("/a/_doc/1").await;
+    api.refused("GET", "/a/_doc/9", Value::Null).await;
+    api.ok("POST", "/a/_search", json!({ "stats": ["g1", "h"] })).await;
+    for _ in 0..2 {
+        api.ok("POST", "/a,b/_search", json!({ "size": 0 })).await;
+    }
+    api.ok("POST", "/a/_refresh", Value::Null).await;
+
+    let stats = api.get("/a/_stats").await;
+    assert_eq!(stats["_shards"]["failed"], 0);
+    let paths =
+        ["/docs/count", "/indexing/index_total", "/indexing/noop_update_total", "/indexing/delete_total"];
+    assert_eq!(numbers(&stats, &paths), [1, 3, 1, 1]);
+    let paths = ["/indexing/index_failed_due_to_version_conflict", "/get/exists_total", "/get/missing_total"];
+    assert_eq!(numbers(&stats, &paths), [1, 1, 1]);
+    let paths =
+        ["/search/query_total", "/search/query_current", "/request_cache/hit_count", "/refresh/total"];
+    assert_eq!(numbers(&stats, &paths), [3, 0, 1, 1]);
+    assert!(stats["indices"]["a"]["total"]["search"].get("groups").is_none(), "only for those who ask");
+
+    // Groups, metrics and levels.
+    let stats = api.get("/_stats/search?groups=g*&level=shards").await;
+    let searches = &stats["indices"]["a"]["shards"]["0"][0]["search"];
+    assert_eq!(searches["groups"]["g1"]["query_total"], 1, "{stats}");
+    assert!(searches["groups"].get("h").is_none());
+    assert!(all(&stats).get("docs").is_none());
+    assert_eq!(api.get("/_stats?level=cluster").await.get("indices"), None);
+    assert!(api.get("/_stats/docs?human").await["_all"]["total"]["docs"]["total_size"].is_string());
+    for bad in
+        ["/_stats/colour", "/_stats/_all,docs", "/_stats/merge", "/_stats?level=x", "/_stats/docs?groups=x"]
+    {
+        assert_eq!(api.refused("GET", bad, Value::Null).await.1, "illegal_argument_exception", "{bad}");
+    }
+
+    // Another index of the same name is another index.
+    api.ok("DELETE", "/a", Value::Null).await;
+    api.ok("PUT", "/a", json!({})).await;
+    assert_eq!(numbers(&api.get("/a/_stats").await, &["/indexing/index_total", "/get/total"]), [0, 0]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn splits_are_the_segments_of_the_one_shard() {
+    let api = Api::new();
+    api.ok("PUT", "/a/_doc/1", json!({ "t": "x" })).await;
+    api.ok("PUT", "/a/_doc/2", json!({ "t": "x" })).await;
+    api.ok("DELETE", "/a/_doc/2", Value::Null).await;
+    let answer = api.get("/a/_segments").await;
+    let shard = &answer["indices"]["a"]["shards"]["0"][0];
+    let docs: Vec<(u64, u64)> = shard["segments"]
+        .as_object()
+        .unwrap()
+        .values()
+        .map(|split| (split["num_docs"].as_u64().unwrap(), split["deleted_docs"].as_u64().unwrap()))
+        .collect();
+    assert_eq!(
+        docs.iter().map(|(docs, _)| docs).sum::<u64>() - docs.iter().map(|(_, gone)| gone).sum::<u64>(),
+        1
+    );
+    assert_eq!(shard["num_search_segments"], docs.len());
+    for path in ["/_segments", "/_recovery", "/a/_recovery", "/_shard_stores", "/a/_shard_stores"] {
+        assert!(api.get(path).await.is_object(), "{path}");
+    }
+    for path in ["/nope/_segments", "/nope/_recovery", "/nope/_shard_stores"] {
+        assert_eq!(api.refused("GET", path, Value::Null).await.1, "index_not_found_exception", "{path}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tables_for_people_and_programs() {
+    let api = Api::new();
+    api.ok("PUT", "/logs", json!({ "aliases": { "all": { "filter": { "match_all": {} } }, "b": {} } })).await;
+    api.ok("PUT", "/logs/_doc/1", json!({ "t": "x" })).await;
+    api.ok("PUT", "/shut", json!({ "settings": { "number_of_replicas": 0 } })).await;
+    api.ok("POST", "/shut/_close", Value::Null).await;
+    api.ok(
+        "PUT",
+        "/_component_template/c",
+        json!({ "template": { "mappings": { "properties": { "f": { "type": "long" } } } } }),
+    )
+    .await;
+    api.ok(
+        "PUT",
+        "/_index_template/t",
+        json!({ "index_patterns": ["t*", "u"], "composed_of": ["c"], "priority": 7 }),
+    )
+    .await;
+
+    let table = async |path: &str| api.text("GET", path, "").await.1;
+    assert_eq!(
+        table("/_cat/indices?h=index,status,docs.count,rep&s=index").await,
+        "logs open  1 1\nshut close   0\n"
+    );
+    assert_eq!(table("/_cat/indices/shut,logs?h=i,dc&s=i:desc&v").await, "i    dc\nshut   \nlogs  1\n");
+    assert_eq!(table("/_cat/indices/no*").await, "");
+    assert_eq!(table("/_cat/indices?health=red").await, "");
+    assert_eq!(table("/_cat/aliases?s=alias").await, "all logs * - - -\nb   logs - - - -\n");
+    assert_eq!(table("/_cat/aliases/*,-b?h=alias").await, "all\n");
+    assert_eq!(table("/_cat/count/logs,shut?ignore_unavailable&h=count").await, "1\n");
+    assert_eq!(table("/_cat/templates").await, "t [t*, u] 7  [c]\n");
+    assert_eq!(table("/_cat/component_templates").await, "c  0 1 0 0 [t]\n");
+    assert_eq!(table("/_cat/shards/logs?h=index,shard,prirep,state,docs").await, "logs 0 p STARTED 1\n");
+    assert_eq!(table("/_cat/segments/logs?h=index,docs.count").await, "logs 1\n");
+    assert_eq!(table("/_cat/health?ts=false&h=cluster,status,shards").await, "ruskdb green 2\n");
+
+    let rows =
+        api.get("/_cat/indices/logs?format=json&bytes=b&h=index,docs.count,store.size,splits,error").await;
+    let row = &rows[0];
+    assert_eq!(
+        (&row["index"], &row["docs.count"], &row["error"]),
+        (&json!("logs"), &json!("1"), &Value::Null)
+    );
+    assert!(row["store.size"].as_str().unwrap().parse::<u64>().unwrap() > 0);
+
+    // Every table explains itself, and has as many cells as columns.
+    let paths = table("/_cat").await;
+    for path in paths.lines().filter(|path| !path.contains('{')) {
+        let help = table(&format!("{path}?help")).await;
+        assert!(
+            !help.is_empty() && help.lines().all(|line| line.matches(" | ").count() == 2),
+            "{path}: {help}"
+        );
+        let (status, rows) = api.call("GET", &format!("{path}?format=json&h=*"), Value::Null).await;
+        assert_eq!(status, 200, "{path}: {rows}");
+        for row in rows.as_array().unwrap() {
+            assert_eq!(row.as_object().unwrap().len(), help.lines().count(), "{path}: {row}");
+        }
+    }
+    let (status, ..) = api.refused("GET", "/_cat/indices/nope", Value::Null).await;
+    assert_eq!(status, 404);
+    for bad in ["/_cat/indices?s=nope", "/_cat/indices?health=blue", "/_cat/shards?v=maybe"] {
+        assert_eq!(api.refused("GET", bad, Value::Null).await.0, 400, "{bad}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn health_is_waited_for_and_truthful() {
+    let api = Api::new();
+    api.ok("PUT", "/a", json!({})).await;
+    let health = api.get("/_cluster/health/a?level=shards&wait_for_status=yellow&timeout=1ms").await;
+    assert_eq!((&health["status"], &health["timed_out"]), (&json!("green"), &json!(false)));
+    assert_eq!(health["indices"]["a"]["shards"]["0"]["primary_active"], true);
+
+    // An index that is still to come.
+    let create = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        api.ok("PUT", "/later", json!({})).await
+    };
+    let (health, _) = tokio::join!(api.get("/_cluster/health/later?timeout=20s"), create);
+    assert_eq!((&health["status"], &health["active_shards"]), (&json!("green"), &json!(1)));
+
+    for (path, shards) in
+        [("nope", 0), ("a?wait_for_nodes=2", 1), ("a,nope", 1), ("*?wait_for_active_shards=9", 2)]
+    {
+        let sign = if path.contains('?') { '&' } else { '?' };
+        let (status, health) =
+            api.call("GET", &format!("/_cluster/health/{path}{sign}timeout=1ms"), Value::Null).await;
+        assert_eq!((status, &health["timed_out"]), (408, &json!(true)), "{path}: {health}");
+        assert_eq!(health["active_shards"], shards, "{path}: {health}");
+    }
+
+    let manifest = "indexes/broken/manifest/00000000000000000001.json";
+    api.node.storage.put(manifest, "{\"cut".into()).await.unwrap();
+    api.node.metastore.names_changed();
+    let health = api.get("/_cluster/health?level=indices").await;
+    assert_eq!((&health["status"], &health["unassigned_shards"]), (&json!("red"), &json!(1)));
+    assert_eq!(health["indices"]["broken"]["status"], "red");
+    assert_eq!(api.get("/_cluster/stats").await["status"], "red");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn settings_of_the_cluster_reach_other_nodes() {
+    let dir = tempfile::tempdir().unwrap();
+    let bucket = dir.path().to_str().unwrap();
+    let (a, b) = (node_on(bucket, |_| {}), node_on(bucket, |_| {}));
+    let change = json!({
+        "persistent": { "action": { "destructive_requires_name": false } },
+        "transient": { "action.auto_create_index": "-x*,+*" },
+    });
+    let answer = a.ok("PUT", "/_cluster/settings?flat_settings", change).await;
+    assert_eq!(answer["persistent"], json!({ "action.destructive_requires_name": "false" }));
+    assert_eq!(answer["transient"], json!({ "action.auto_create_index": "-x*,+*" }));
+    assert_eq!(a.refused("PUT", "/x1/_doc/1", json!({})).await.0, 404);
+    a.ok("PUT", "/y1/_doc/1", json!({})).await;
+
+    let seen = b.get("/_cluster/settings?include_defaults").await;
+    assert_eq!(seen["persistent"], json!({ "action": { "destructive_requires_name": "false" } }));
+    assert_eq!(
+        (&seen["transient"], &seen["defaults"]["action"]),
+        (&json!({}), &json!({ "auto_create_index": "true" }))
+    );
+    b.ok("DELETE", "/y*", Value::Null).await;
+    b.ok("PUT", "/_cluster/settings", json!({ "persistent": { "action.*": null } })).await;
+    assert_eq!(a.refused("DELETE", "/*", Value::Null).await.0, 400);
+
+    for bad in [
+        Value::Null,
+        json!({}),
+        json!({ "persistent": { "colour": 1 } }),
+        json!({ "colour": {} }),
+        json!({ "persistent": { "cluster.name": "x" } }),
+    ] {
+        assert_eq!(a.refused("PUT", "/_cluster/settings", bad.clone()).await.0, 400, "{bad}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_state_shows_only_what_was_asked_for() {
+    let api = Api::new();
+    api.ok("PUT", "/a", json!({ "aliases": { "x": {} }, "settings": { "index.blocks.read_only": true } }))
+        .await;
+    api.ok("PUT", "/b", json!({ "mappings": { "properties": { "n": { "type": "long" } } } })).await;
+    let state = api.get("/_cluster/state").await;
+    let id = state["master_node"].as_str().unwrap();
+    assert_eq!(state["nodes"][id]["name"], "ruskdb");
+    assert_eq!(state["metadata"]["indices"]["a"]["aliases"], json!(["x"]));
+    assert_eq!(state["metadata"]["indices"]["b"]["mappings"]["_doc"]["properties"]["n"]["type"], "long");
+    let blocks = json!({ "indices": { "a": { "5": {
+        "description": "index read-only (api)", "retryable": false, "levels": ["write", "metadata_write"],
+    } } } });
+    assert_eq!(state["blocks"], blocks);
+    assert_eq!(state["routing_nodes"]["nodes"][id].as_array().unwrap().len(), 2);
+
+    let some = api.get("/_cluster/state/routing_table,colour/b,nope").await;
+    let names: Vec<&String> = some.as_object().unwrap().keys().collect();
+    assert_eq!(names, ["cluster_name", "cluster_uuid", "routing_table"]);
+    assert_eq!(some["routing_table"]["indices"].as_object().unwrap().len(), 1);
+    assert_eq!(api.get("/_cluster/pending_tasks").await, json!({ "tasks": [] }));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_tells_about_itself() {
+    let api = node_on("memory://", |config| config.http_address = Some("10.0.0.7:9200".into()));
+    api.ok("PUT", "/a/_doc/1", json!({ "t": "x" })).await;
+    let id = &api.node.identity.id;
+    let info = api.get("/_nodes").await;
+    assert_eq!(info["nodes"][id]["http"]["publish_address"], "10.0.0.7:9200");
+    let http = api.get("/_nodes/http").await;
+    assert!(http["nodes"][id].get("os").is_none() && http["nodes"][id].get("http").is_some());
+    assert_eq!(api.get("/_nodes/elsewhere").await["nodes"], json!({}));
+    let settings = api.get("/_nodes/_local/settings?flat_settings").await;
+    assert_eq!(settings["nodes"][id]["settings"]["node.name"], "ruskdb");
+
+    let stats = api.get("/_nodes/stats/indices/docs,store?level=indices").await;
+    let indices = &stats["nodes"][id]["indices"];
+    assert_eq!(
+        (&indices["docs"]["count"], &indices["indices"]["a"]["docs"]["count"]),
+        (&json!(1), &json!(1))
+    );
+    assert!(indices.get("search").is_none());
+    for bad in ["colour", "jvm", "os/docs", "indices/colour", "_all,os", "indices?level=x"] {
+        let path = format!("/_nodes/stats/{bad}");
+        assert_eq!(api.refused("GET", &path, Value::Null).await.1, "illegal_argument_exception", "{bad}");
+    }
+
+    let tasks = api.get("/_tasks?group_by=none").await;
+    assert_eq!(tasks["tasks"][0]["node"], id.as_str());
+    assert_eq!(api.get("/_tasks?actions=*search").await["nodes"], json!({}));
+    assert_eq!(api.refused("GET", "/_tasks/x:1", Value::Null).await.0, 404);
+    assert_eq!(api.refused("POST", "/_tasks/x/_cancel", Value::Null).await.0, 400);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn it_is_elasticsearch_only_for_those_who_say_so() {
+    for posing in [false, true] {
+        let api = node_on("memory://", |config| config.es_compatible_info = posing);
+        for path in ["/", "/nope"] {
+            let request = Request::builder().uri(path).body(Body::empty()).unwrap();
+            let response = api.router.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.headers().contains_key("x-elastic-product"), posing, "{path}");
+        }
+        let info = api.get("/").await;
+        let number = info["version"]["number"].as_str().unwrap();
+        assert_eq!(number.starts_with('9'), posing, "{info}");
+        assert_eq!(info["version"]["compatible_version"], "9.0.0");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn strangers_learn_nothing_from_probes() {
+    let key = "a-key-for-the-admin";
+    let api = node_on("memory://", |config| config.admin_key = Some(key.into()));
+    let ask = async |path: &str, key: Option<&str>| {
+        let mut request = Request::builder().uri(path);
+        if let Some(key) = key {
+            request = request.header("authorization", format!("Bearer {key}"));
+        }
+        let response = api.router.clone().oneshot(request.body(Body::empty()).unwrap()).await.unwrap();
+        let status = response.status().as_u16();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (status, serde_json::from_slice::<Value>(&bytes).unwrap())
+    };
+    let up = json!({ "cluster_name": "ruskdb", "status": "green", "number_of_nodes": 1 });
+    for key in [None, Some("wrong")] {
+        assert_eq!(ask("/_cluster/health", key).await, (200, up.clone()));
+        assert_eq!(ask("/_cluster/health?level=indices", key).await.0, 401);
+        assert_eq!(ask("/", key).await.1.get("cluster_uuid"), None);
+        for path in
+            ["/_cluster/health/_all", "/_cluster/state", "/_cat/indices", "/_nodes", "/_tasks", "/_stats"]
+        {
+            assert_eq!(ask(path, key).await.0, 401, "{path}");
+        }
+    }
+    assert_eq!(ask("/_cluster/health", Some(key)).await.1["active_shards"], 0);
+}

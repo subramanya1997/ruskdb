@@ -3,6 +3,8 @@
 
 mod aliases;
 mod bulk;
+mod cat;
+mod cluster;
 mod conditions;
 mod documents;
 mod error;
@@ -10,11 +12,14 @@ mod index;
 mod keys;
 mod maintain;
 mod manage;
+mod nodes;
 mod options;
 mod resolve;
 mod search;
 mod setting_rules;
 pub(crate) mod settings;
+mod shards;
+mod stats;
 mod templates;
 
 use axum::extract::DefaultBodyLimit;
@@ -34,9 +39,9 @@ const MAX_BODY_BYTES: usize = 512 << 20;
 
 pub fn router(node: Node) -> Router {
     Router::new()
-        .route("/", get(info))
-        .route("/_cluster/health", get(health))
-        .route("/_cat/indices", get(index::cat_indices))
+        .route("/", get(nodes::info))
+        .merge(about_the_cluster())
+        .merge(tables())
         .route("/_bulk", post(bulk::bulk).put(bulk::bulk))
         .route("/_mget", get(documents::mget_all).post(documents::mget_all))
         .route("/_search", get(search::search_all).post(search::search_all))
@@ -67,7 +72,16 @@ pub fn router(node: Node) -> Router {
         .route("/{index}/_mget", get(documents::mget).post(documents::mget))
         .route("/{index}/_search", get(search::search).post(search::search))
         .route("/{index}/_count", get(search::count).post(search::count))
-        .route("/{index}/_stats", get(index::index_stats))
+        .route("/_stats", get(stats::all))
+        .route("/_stats/{metrics}", get(stats::all_metrics))
+        .route("/{index}/_stats", get(stats::of_index))
+        .route("/{index}/_stats/{metrics}", get(stats::of_index_metrics))
+        .route("/_segments", get(shards::segments_all))
+        .route("/{index}/_segments", get(shards::segments))
+        .route("/_recovery", get(shards::recovery_all))
+        .route("/{index}/_recovery", get(shards::recovery))
+        .route("/_shard_stores", get(shards::shard_stores_all))
+        .route("/{index}/_shard_stores", get(shards::shard_stores))
         .route("/_mapping", get(index::get_mapping_all))
         .route(
             "/{index}/_mapping",
@@ -145,8 +159,62 @@ pub fn router(node: Node) -> Router {
             tower_http::compression::CompressionLayer::new().quality(tower_http::CompressionLevel::Fastest),
         )
         .layer(axum::middleware::from_fn_with_state(node.clone(), crate::auth::require_key))
+        .layer(axum::middleware::map_response_with_state(node.clone(), name_product))
         .layer(axum::middleware::from_fn(crate::logging::access_log))
         .with_state(node)
+}
+
+fn about_the_cluster() -> Router<Node> {
+    Router::new()
+        .route("/_cluster/health", get(cluster::health))
+        .route("/_cluster/health/{index}", get(cluster::health_of_indexes))
+        .route("/_cluster/settings", get(cluster::get_settings).put(cluster::put_settings))
+        .route("/_cluster/state", get(cluster::state))
+        .route("/_cluster/state/{metrics}", get(cluster::state_metrics))
+        .route("/_cluster/state/{metrics}/{index}", get(cluster::state_of_indexes))
+        .route("/_cluster/stats", get(cluster::stats))
+        .route("/_cluster/pending_tasks", get(cluster::pending_tasks))
+        .route("/_nodes", get(nodes::all))
+        .route("/_nodes/{names}", get(nodes::some))
+        .route("/_nodes/{names}/{parts}", get(nodes::some_parts))
+        .route("/_nodes/stats", get(nodes::stats))
+        .route("/_nodes/stats/{metrics}", get(nodes::stats_metrics))
+        .route("/_nodes/stats/{metrics}/{of_indexes}", get(nodes::stats_index_metrics))
+        .route("/_nodes/{names}/stats", get(nodes::stats_of))
+        .route("/_nodes/{names}/stats/{metrics}", get(nodes::stats_of_metrics))
+        .route("/_nodes/{names}/stats/{metrics}/{of_indexes}", get(nodes::stats_of_index_metrics))
+        .route("/_tasks", get(nodes::tasks))
+        .route("/_tasks/_cancel", post(nodes::cancel_tasks))
+        .route("/_tasks/{id}", get(nodes::task))
+        .route("/_tasks/{id}/_cancel", post(nodes::task))
+}
+
+fn tables() -> Router<Node> {
+    Router::new()
+        .route("/_cat", get(cat::list))
+        .route("/_cat/aliases", get(cat::aliases))
+        .route("/_cat/aliases/{names}", get(cat::aliases_called))
+        .route("/_cat/allocation", get(cat::allocation))
+        .route("/_cat/component_templates", get(cat::component_templates))
+        .route("/_cat/component_templates/{name}", get(cat::component_templates_called))
+        .route("/_cat/count", get(cat::count))
+        .route("/_cat/count/{index}", get(cat::count_of))
+        .route("/_cat/fielddata", get(cat::fielddata))
+        .route("/_cat/health", get(cat::health))
+        .route("/_cat/indices", get(cat::indices))
+        .route("/_cat/indices/{index}", get(cat::indices_of))
+        .route("/_cat/master", get(cat::master))
+        .route("/_cat/nodeattrs", get(cat::node_attributes))
+        .route("/_cat/nodes", get(cat::nodes))
+        .route("/_cat/pending_tasks", get(cat::pending_tasks))
+        .route("/_cat/plugins", get(cat::plugins))
+        .route("/_cat/segments", get(cat::segments))
+        .route("/_cat/segments/{index}", get(cat::segments_of))
+        .route("/_cat/shards", get(cat::shards))
+        .route("/_cat/shards/{index}", get(cat::shards_of))
+        .route("/_cat/tasks", get(cat::tasks))
+        .route("/_cat/templates", get(cat::templates))
+        .route("/_cat/templates/{name}", get(cat::templates_called))
 }
 
 /// Parses a request body that may legitimately be empty.
@@ -157,19 +225,16 @@ pub(crate) fn json_body(body: &[u8]) -> Result<Value> {
     serde_json::from_slice(body).map_err(|e| Error::invalid(format!("malformed JSON body: {e}")))
 }
 
-/// Mirrors the shape of Elasticsearch's root endpoint so clients can probe it.
-async fn info(axum::extract::State(node): axum::extract::State<Node>) -> Json<Value> {
-    Json(json!({
-        "auth_required": node.auth.is_some(),
-        "name": "ruskdb",
-        "cluster_name": "ruskdb",
-        "version": { "number": env!("CARGO_PKG_VERSION"), "build_flavor": "ruskdb" },
-        "tagline": "Search on object storage",
-    }))
-}
-
-async fn health() -> Json<Value> {
-    Json(json!({ "cluster_name": "ruskdb", "status": "green", "number_of_nodes": 1 }))
+/// Clients of Elasticsearch look for its name in every response.
+async fn name_product(
+    axum::extract::State(node): axum::extract::State<Node>,
+    mut response: axum::response::Response,
+) -> axum::response::Response {
+    if node.config.es_compatible_info {
+        let name = axum::http::HeaderValue::from_static("Elasticsearch");
+        response.headers_mut().insert("x-elastic-product", name);
+    }
+    response
 }
 
 /// Object-store request counters since the node started, and what the
