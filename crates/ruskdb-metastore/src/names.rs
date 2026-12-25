@@ -692,7 +692,12 @@ impl Names {
 
     fn add_member<'a>(&'a self, member: &'a Member, row: Row, expand: &Expand, reaches: &mut Vec<Reach<'a>>) {
         match self.stream_of(member) {
-            Some(stream) if expand.streams => reaches.extend(Reach::of(stream, row, Some(&member.alias))),
+            // What the alias asks of documents says nothing about failures:
+            // in those the document is only a part.
+            Some(stream) if expand.streams => {
+                let via = Some(&member.alias).filter(|_| row == Row::Data);
+                reaches.extend(Reach::of(stream, row, via));
+            }
             Some(_) => {}
             None if row == Row::Failures => {}
             None => {
@@ -1102,7 +1107,7 @@ mod tests {
             ("s::data", "s-1 s-2"),
             ("s::failures", "f-1"),
             ("s,s::failures", "f-1 s-1 s-2"),
-            ("both::failures", "f-1?"),
+            ("both::failures", "f-1"),
             ("*::failures", "f-1"),
             ("_all::failures", "f-1"),
             ("*,*::failures,-a", "f-1 s-1 s-2 t-1"),

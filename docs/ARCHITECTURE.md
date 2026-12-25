@@ -239,11 +239,19 @@ the answer says so instead of an error. Nothing is looked up for this until a
 document has been refused, so that those that are taken cost what they did
 before. Whether there is a store is decided by what the stream says itself
 (`_options`, at first from its template) and otherwise by the setting
-`data_streams.failure_store.enabled` of the cluster. What the request is to
-blame for is not kept: conflicts of versions, a missing or forbidden routing, a
-name that must be an alias, a single document that is no JSON. A document that
-cannot be kept either is answered with the error it was refused for, and the
-other one as `suppressed`.
+`data_streams.failure_store.enabled` of the cluster. As a document that is kept
+is answered like one that was written, only what is wrong with the document
+itself is kept: the mapping or a pipeline refuses it, or somebody has set a
+block on writes, as in Elasticsearch. All else goes back to whoever has sent
+it: conflicts of versions, a full disk, faults of the bucket, limits that the
+documents of a request reach only together, and what the request is to blame
+for, such as a missing or forbidden routing or a name that must be an alias.
+`fate_of` decides about all of these in one place. Nor is anything kept that
+names an index of the stream instead of the stream, as such a request changes a
+document that it knows. What `_reindex` copies into a stream is treated the same
+and counts as created. A document that cannot be kept either, such as one that
+is no JSON, is answered with the error it was refused for, and the other one as
+`suppressed`.
 
 A data stream can have a lifecycle (`_data_stream/{name}/_lifecycle`, at first
 from its template): its indexes are deleted when all in them is older than
@@ -1079,8 +1087,10 @@ one by name. What takes texts apart (grok, dissect, user agents, URIs) is in
 - **Safety.** Patterns run on an engine without backtracking, or, where they
   need lookaround, on one with a limit of steps. The pipelines of one request
   may take 30 seconds together. A document may grow to 100 MiB and 128 levels,
-  and all documents of a request together to 512 MiB. Pipelines call each other
-  at most 100 deep, and a circle is an error.
+  and all documents of a request together to 512 MiB. A document that does not
+  get through because of the others in its request is refused with 429, so that
+  it is sent again. Pipelines call each other at most 100 deep, and a circle is
+  an error.
   Compiling is bounded as well, by 256 MiB and 30 seconds for all expressions
   of a pipeline.
 - **Trying them out.** `_ingest/pipeline/_simulate` runs a pipeline alone.

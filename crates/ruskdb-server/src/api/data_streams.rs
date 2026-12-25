@@ -194,16 +194,15 @@ pub(super) async fn get(
     Ok(Json(json!({ "data_streams": out })))
 }
 
-/// The latest time of all documents in a stream, zero if there is none.
-async fn last_time(node: &Node, stream: &str) -> Result<i64> {
+/// The latest time of all documents of an expression, zero if there is none.
+async fn last_time(node: &Node, expression: &str) -> Result<i64> {
     let body = json!({
         "size": 1,
         "sort": [{ TIMESTAMP: "desc" }],
         "_source": false,
         "docvalue_fields": [{ "field": TIMESTAMP, "format": "epoch_millis" }],
     });
-    let scope =
-        Scope { expression: stream, expand: Expand { ignore_unavailable: true, ..Expand::DOCUMENTS } };
+    let scope = Scope { expression, expand: Expand { ignore_unavailable: true, ..Expand::DOCUMENTS } };
     let found = node.search.search(scope, &SearchRequest::from_json(&body)?).await?;
     let last = found.hits.first().and_then(|hit| hit.fields.get(TIMESTAMP)?.get(0)?.as_str());
     Ok(last.and_then(|last| last.parse().ok()).unwrap_or(0))
@@ -239,7 +238,8 @@ pub(super) async fn stats(
         let described = json!({
             "data_stream": name,
             "backing_indices": stream.all().count(),
-            "maximum_timestamp": last_time(&node, &name).await?,
+            // Of what it could not take as well, as with the sizes.
+            "maximum_timestamp": last_time(&node, &format!("{name},{name}::failures")).await?,
         });
         out.push(sized(described, "store_size", bytes));
         total += bytes;

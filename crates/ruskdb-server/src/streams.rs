@@ -26,7 +26,7 @@ use serde_json::json;
 pub(crate) use self::aging::{
     Aging, Limits, check, describe, lifecycle_of, named_policy, origin, policy_of, prefers_policy, thins_out,
 };
-pub(crate) use self::failures::{Kept, Refused, is_blocked, with_suppressed};
+pub(crate) use self::failures::{Fate, Kept, Refused, fate_of, with_suppressed};
 pub use self::lifecycle::keep_to_lifecycles;
 pub(crate) use self::logs::{LOGS, LogStreams, may_be_logs};
 pub(crate) use self::own::{Outlook, Reach, add_own, next_config, reach};
@@ -175,6 +175,19 @@ fn adopt(config: &mut IndexConfig) -> Result<()> {
     settings::apply(config, &json!({ "hidden": true }))?;
     config.mapping.options.insert("_data_stream_timestamp".into(), json!({ "enabled": true }));
     config.mapping.check_timestamp()
+}
+
+/// Takes that back. `before` is what the index was like.
+fn release(config: &mut IndexConfig, before: &IndexConfig) {
+    let (hidden, enabled) = ("hidden", "_data_stream_timestamp");
+    match before.settings.get(hidden) {
+        Some(value) => config.settings.insert(hidden.into(), value.clone()),
+        None => config.settings.remove(hidden),
+    };
+    match before.mapping.options.get(enabled) {
+        Some(value) => config.mapping.options.insert(enabled.into(), value.clone()),
+        None => config.mapping.options.remove(enabled),
+    };
 }
 
 impl Node {
@@ -482,11 +495,6 @@ impl Node {
             }
             indexes.push(manifest);
         }
-        for (action, manifest) in actions.iter().zip(&indexes) {
-            if action.kind == ActionKind::Add {
-                self.reconfigure(manifest, adopt).await?;
-            }
-        }
         let edit = |streams: &mut Streams, expired: &mut Expired| {
             let change = |(action, manifest): (&StreamAction, _)| {
                 let StreamAction { kind, stream, row, index } = action;
@@ -498,7 +506,13 @@ impl Node {
             };
             actions.iter().zip(&indexes).map(|(action, manifest)| (action, &**manifest)).try_for_each(change)
         };
-        self.metastore.registry().update_both(edit).await?;
+        // Nothing is done to the indexes if this is refused.
+        let registry = self.metastore.registry();
+        let (streams, expired) = registry.read_both::<Streams, Expired>(Duration::ZERO).await?;
+        edit(&mut Streams::clone(&streams), &mut Expired::clone(&expired))?;
+        let added = actions.iter().zip(&indexes).filter(|(action, _)| action.kind == ActionKind::Add);
+        let added: Vec<&Manifest> = added.map(|(_, manifest)| &**manifest).collect();
+        self.adopting(&added, registry.update_both(edit)).await?;
         for (action, manifest) in actions.iter().zip(&indexes) {
             match action.kind {
                 ActionKind::Add => {}
@@ -535,6 +549,45 @@ impl Node {
             )));
         }
         adopt(&mut manifest.config.clone())
+    }
+
+    /// Makes indexes fit to be part of a stream, and then has them join. If
+    /// that fails they are as they were.
+    async fn adopting<T>(&self, indexes: &[&Manifest], join: impl Future<Output = Result<T>>) -> Result<T> {
+        let joined = async {
+            // An index may be like this for a moment without being part of
+            // the stream, but not the other way round.
+            for manifest in indexes {
+                self.reconfigure(manifest, adopt).await?;
+            }
+            join.await
+        };
+        let joined = joined.await;
+        if joined.is_err() {
+            for manifest in indexes {
+                if let Err(error) = self.release(manifest).await {
+                    let index = &manifest.config.name;
+                    tracing::warn!(index, %error, "an index that has not joined a data stream is still hidden");
+                }
+            }
+        }
+        joined
+    }
+
+    /// Makes an index again what it was before it was to join a stream,
+    /// unless it is in one by now: somebody else may have been faster, or the
+    /// answer that it has joined was lost.
+    async fn release(&self, before: &Manifest) -> Result<()> {
+        let streams = self.metastore.streams(Duration::ZERO).await?;
+        let of_stream = streams.of(&before.config.name);
+        if of_stream.is_some_and(|(_, stream)| stream.all().any(|backing| backing.uuid == before.uuid)) {
+            return Ok(());
+        }
+        let release = |config: &mut IndexConfig| {
+            release(config, &before.config);
+            Ok(())
+        };
+        self.reconfigure(before, release).await.map(|_| ())
     }
 
     /// Makes an alias a data stream that has the indexes of the alias.
@@ -583,11 +636,8 @@ impl Node {
         for (manifest, _) in &indexes {
             adopt(&mut manifest.config.clone())?;
         }
-        for (manifest, _) in &indexes {
-            self.reconfigure(manifest, adopt).await?;
-        }
-        let indexes = indexes.iter().map(|(manifest, _)| Backing::of(manifest)).collect();
-        let stream = begin(about, &design, 1, indexes)?;
+        let backing = indexes.iter().map(|(manifest, _)| Backing::of(manifest)).collect();
+        let stream = begin(about, &design, 1, backing)?;
         let edit = |all: &mut Aliases, streams: &mut Streams| {
             if all.members(alias) != members {
                 return Err(Error::Conflict(format!("alias [{alias}] has been changed meanwhile")));
@@ -599,7 +649,8 @@ impl Node {
             )?;
             streams.create(alias, stream.clone())
         };
-        self.metastore.change_names(edit).await
+        let manifests: Vec<&Manifest> = indexes.iter().map(|(manifest, _)| &**manifest).collect();
+        self.adopting(&manifests, self.metastore.change_names(edit)).await
     }
 
     /// Refuses an index whose name a stream has.

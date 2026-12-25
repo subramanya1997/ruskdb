@@ -156,7 +156,7 @@ impl<'r> Run<'r> {
     pub fn pipeline(&mut self, pipeline: &Pipeline, document: &mut Document) -> Result<Flow> {
         self.stack.clear();
         self.shown = None;
-        self.spoilt = false;
+        (self.spoilt, self.full) = (false, false);
         (document.rerouted, document.terminated) = (false, false);
         self.failed_at = None;
         let flow = self.whole(pipeline, document).map_err(|failed| {
@@ -179,8 +179,8 @@ impl<'r> Run<'r> {
         self.failed_at.take()
     }
 
-    /// Whether the request was too much. That says nothing about the document
-    /// at hand.
+    /// Whether the last document has failed because all of them together were
+    /// too much. That says nothing about this one.
     pub fn is_spent(&self) -> bool {
         self.full || self.over.is_some()
     }
@@ -193,7 +193,8 @@ impl<'r> Run<'r> {
                 Ok(())
             }
             None => {
-                self.full = true;
+                // One that takes more than that alone always will.
+                self.full = self.room < self.most;
                 Err(illegal(format!(
                     "the documents of this request take more than {} MB; send fewer at once",
                     self.most >> 20

@@ -32,7 +32,7 @@ use ruskdb_common::{
     Error, FailedShard, FieldType, IndexConfig, KeptSource, MetricScripts, Problem, Result, StoredScripts,
 };
 use ruskdb_metastore::{
-    Access, Aliases, Expand, Manifest, Metastore, SplitMeta, Streams, Target, VersionsMeta, split_key,
+    Access, Aliases, Expand, Manifest, Metastore, Row, SplitMeta, Streams, Target, VersionsMeta, split_key,
 };
 use ruskdb_split::{
     DeletedDocs, DocMapper, MappedField, SplitCache, SplitDirectory, SplitNumbers, Versions, read_error,
@@ -621,7 +621,8 @@ impl SearchService {
     }
 
     /// What else an index is called, if one of these queries asks for that:
-    /// its aliases, and the stream it is in with those of the stream.
+    /// its aliases, and the stream it is in with those of the stream. What a
+    /// stream could not take is not meant by its name.
     async fn other_names<'a>(
         &self,
         manifest: &Manifest,
@@ -634,7 +635,10 @@ impl SearchService {
         let staleness = self.inner.config.manifest_staleness;
         let (aliases, streams): (Arc<Aliases>, Arc<Streams>) = registry.read_both(staleness).await?;
         let index = &manifest.config.name;
-        let of_stream = streams.of(index).into_iter().flat_map(|(name, stream)| {
+        let of_data = streams
+            .of(index)
+            .filter(|(_, stream)| stream.row(Row::Data).iter().any(|backing| backing.index == *index));
+        let of_stream = of_data.into_iter().flat_map(|(name, stream)| {
             std::iter::once(name).chain(aliases.of(name, &stream.id).map(|(alias, _)| alias))
         });
         let own = aliases.of(index, &manifest.uuid).map(|(alias, _)| alias);
