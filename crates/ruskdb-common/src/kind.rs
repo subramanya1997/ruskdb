@@ -336,6 +336,15 @@ impl Kind {
                 "similarity",
                 "synthetic_source_keep",
             ],
+            Kind::SparseVector => {
+                &["copy_to", "fields", "index_options", "meta", "store", "synthetic_source_keep"]
+            }
+            Kind::RankFeature => {
+                &["copy_to", "fields", "meta", "null_value", "positive_score_impact", "synthetic_source_keep"]
+            }
+            Kind::RankFeatures => {
+                &["copy_to", "fields", "meta", "positive_score_impact", "synthetic_source_keep"]
+            }
             Kind::GeoPoint => &[
                 "copy_to",
                 "doc_values",
@@ -363,6 +372,7 @@ impl Kind {
     pub(crate) fn takes_null(self, option: &str) -> bool {
         option == "null_value"
             || (self == Kind::DenseVector && matches!(option, "similarity" | "index_options"))
+            || (self == Kind::SparseVector && option == "index_options")
     }
 
     /// Whether fields of this type have such an option.
@@ -371,8 +381,12 @@ impl Kind {
     }
 
     pub(crate) fn check_option(self, field: &str, option: &str) -> Result<()> {
-        if self.field_type().is_none() && !self.is_object() && self != Kind::DenseVector {
+        let is_checked = self.is_object() || self == Kind::DenseVector || self.has_features();
+        if self.field_type().is_none() && !is_checked {
             return Ok(());
+        }
+        if option == "boost" && self.has_features() {
+            return Err(mapping_error(format!("Unknown parameter [boost] on mapper [{field}]")));
         }
         let is_known = match option {
             "scaling_factor" => self == Kind::ScaledFloat,

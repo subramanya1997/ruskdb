@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json};
 
 use crate::kind::mapping_error;
 use crate::source::{merge_source, settle_source};
-use crate::{Error, FieldType, Kind, Problem, Result, vectors};
+use crate::{Error, FieldType, Kind, Problem, Result, features, vectors};
 
 /// What happens to a field of a document that the mapping does not know.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -208,6 +208,8 @@ impl FieldMapping {
         let kind = self.kind;
         if kind == Kind::DenseVector {
             vectors::settle(self, path)?;
+        } else if kind.has_features() {
+            features::settle(self)?;
         } else {
             self.options.retain(|option, value| !is_default(kind, option, value));
         }
@@ -416,7 +418,7 @@ impl FieldMapping {
     }
 
     /// Takes over what `new` says about the field at `path`.
-    fn merge(&mut self, new: &FieldMapping, path: &str) -> Result<()> {
+    pub(crate) fn merge(&mut self, new: &FieldMapping, path: &str) -> Result<()> {
         let conflict = |reason: String| Error::from(Problem::bad("illegal_argument_exception", reason));
         if self.kind != new.kind {
             // Naming fields of an object says nothing about its type.
@@ -458,8 +460,9 @@ impl FieldMapping {
         }
         let mut fixed = self.options.keys().chain(new.options.keys());
         let changeable = |option: &str| match (self.kind, option) {
-            (Kind::Flattened | Kind::GeoPoint, "null_value") => false,
+            (Kind::Flattened | Kind::GeoPoint | Kind::RankFeature, "null_value") => false,
             (Kind::Flattened, "depth_limit") => true,
+            (Kind::SparseVector, "store" | "index_options") => true,
             _ => CHANGEABLE.contains(&option),
         };
         let changed =
@@ -473,6 +476,7 @@ impl FieldMapping {
                 _ => "default",
             };
             let said = |options: &Map<String, Value>| match options.get(option) {
+                value if self.kind.has_features() => features::said(option, value),
                 Some(point) if is_point => format!("{}, {}", point["lat"], point["lon"]),
                 value => value.map_or(unsaid.into(), java_text),
             };
@@ -524,6 +528,7 @@ const FLAGS: &[&str] = &[
     "index_phrases",
     "normalizer_skip_store_original_value",
     "norms",
+    "positive_score_impact",
     "split_queries_on_whitespace",
     "store",
     "time_series_dimension",

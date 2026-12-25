@@ -269,11 +269,15 @@ impl Analyzer {
     }
 
     /// True when every value becomes tokens at one position: the whole
-    /// value, or pieces of it. Such a field has no phrases to find and no
-    /// length worth recording.
+    /// value, or pieces of it. Such a field has no phrases to find.
     pub fn single_position(&self) -> bool {
         matches!(self.0.parts.tokenizer.part, Tokenizer::Keyword)
             && self.0.indexed.iter().all(|filter| filter.keeps_positions())
+    }
+
+    /// True when every value becomes one token at most.
+    pub fn single_word(&self) -> bool {
+        self.single_position() && self.0.indexed.iter().all(|filter| filter.adds_none())
     }
 
     /// What the final filter adds to the words, if it is one an index
@@ -307,6 +311,12 @@ impl Analyzer {
             Some(synonyms) => synonyms.expand(tokens),
             None => tokens.into_iter().map(|t| Piece::Word { position: t.position, text: t.text }).collect(),
         }
+    }
+
+    /// How many words were dropped after the last one that is left.
+    pub fn dropped_at_end(&self, text: &str) -> usize {
+        let tokens = self.all_words(text, false).0;
+        tokens.end.saturating_sub(tokens.list.last().map_or(0, |token| token.position + 1))
     }
 
     /// For a keyword field: the whole value as one normalized string. The

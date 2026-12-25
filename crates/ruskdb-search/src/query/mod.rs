@@ -9,6 +9,9 @@ pub(crate) mod automaton;
 mod compound;
 pub(crate) mod constant;
 mod dates;
+mod distance;
+mod features;
+mod flags;
 mod full_text;
 pub(crate) mod functions;
 mod geo;
@@ -25,10 +28,13 @@ pub(crate) mod same_word;
 pub(crate) mod scripts;
 pub(crate) mod shingles;
 pub(crate) mod similarity;
+pub(crate) mod sought;
 mod steps;
 mod stretches;
 mod strings;
+pub(crate) mod telling;
 mod term_level;
+mod typed_shingles;
 mod vectors;
 mod word_stats;
 
@@ -38,7 +44,9 @@ use std::ops::Bound;
 use std::sync::Arc;
 
 use ruskdb_analysis::{Analyzer, Piece};
-use ruskdb_common::{Error, FieldType, IndexConfig, MetricScripts, Part, Problem, Result, StoredScripts};
+use ruskdb_common::{
+    Error, FieldType, IndexConfig, Kind, MetricScripts, Part, Problem, Result, StoredScripts, glob,
+};
 use ruskdb_split::{DocMapper, MappedField};
 use serde_json::{Map, Value};
 use tantivy::Term;
@@ -47,15 +55,18 @@ use tantivy::schema::{Field, Schema};
 use tantivy::tokenizer::{TextAnalyzer, TokenizerManager};
 
 pub(crate) use self::constant::{everything_scored, narrowed, no_match};
+pub(crate) use self::distance::text as distance_text;
 use self::functions::Numbering;
-use self::kinds::is_searched_by_pattern;
+use self::kinds::{Shingling, is_searched_by_pattern};
 use self::mishap::Mishap;
 pub(crate) use self::options::{
-    Fuzziness, ON_SHARDS, Options, illegal, not_yet, on_shard, scalar_text, unreadable,
+    ON_SHARDS, Options, illegal, not_created, not_yet, on_shard, scalar_text, unreadable,
 };
 use self::options::{token, unfit};
 pub(crate) use self::pattern::boosted;
-use self::positions::{PositionalQuery, Shape};
+use self::positions::{PositionalQuery, Shape, Wanted};
+use self::telling::Named;
+use self::typed_shingles::Shingles;
 pub(crate) use self::vectors::{Clauses, in_filter};
 use crate::knn::refused;
 use crate::scripts::{Fields, Splits};
@@ -172,6 +183,14 @@ pub(crate) fn field_and_body<'a>(body: &'a Value, clause: &str, key: &str) -> Re
 /// out: such a field matches nothing.
 const UNMAPPED: &str = "unmapped_field";
 
+/// A query that is only looked at, to see which words it asks for.
+pub(crate) struct ToMark {
+    pub query: Box<dyn Query>,
+    /// Whether it asks for vectors too, so that nothing in a document need
+    /// be what the words ask for.
+    pub has_vectors: bool,
+}
+
 /// A query with the clauses in it that have a `_name`.
 pub struct Built {
     pub query: Box<dyn Query>,
@@ -235,7 +254,9 @@ impl QueryBuilder {
 
     fn field(&self, name: &str) -> Result<(Field, FieldType)> {
         let keyed = || self.mapper.keyed(name).map(|keyed| (keyed.field.field, keyed.field.field_type));
-        match self.mapper.field(name).or_else(keyed) {
+        // Neither words nor numbers, so clauses for these do not go for it.
+        let features = || self.mapper.feature_field(name).map(|field| (field.field, FieldType::Binary));
+        match self.mapper.field(name).or_else(keyed).or_else(features) {
             Some(field) => Ok(field),
             None if self.mapper.vector(name).is_some() => {
                 Err(refused(format!("Field [{name}] of type [dense_vector] doesn't support term queries")))
@@ -255,7 +276,8 @@ impl QueryBuilder {
 
     /// Whether there is anything to search under a name.
     fn is_known(&self, name: &str) -> bool {
-        self.mapper.field(name).is_some() || self.mapper.keyed(name).is_some()
+        let own = || self.mapper.keyed(name).is_some() || self.mapper.special(name).is_some();
+        self.mapper.field(name).is_some() || own()
     }
 
     /// What holds the values of a field, or of a key of a flattened one.
@@ -267,27 +289,6 @@ impl QueryBuilder {
     fn has_positions(&self, field: Field) -> bool {
         let entry = self.mapper.schema().get_field_entry(field);
         entry.field_type().get_index_record_option().is_some_and(|option| option.has_positions())
-    }
-
-    /// Each token of a value of field `name`, as it was indexed, with the
-    /// byte range it came from.
-    pub(crate) fn token_spans(&self, name: &str, text: &str) -> Vec<(usize, usize, String)> {
-        if let Some(analyzer) = self.mapper.index_analyzer(name) {
-            let words = analyzer.words(text).into_iter();
-            if let Some(Part::Shingles(size)) = self.part(name) {
-                let words = words.map(|t| (t.position, (t.start, t.end), t.text)).collect();
-                let words = kinds::shingled(words, size, |first, last| (first.0, last.1)).into_iter();
-                return words.map(|(_, (start, end), text)| (start, end, text)).collect();
-            }
-            return words.map(|t| (t.start, t.end, t.text)).collect();
-        }
-        let mut analyzer = self.analyzer.clone();
-        let mut stream = analyzer.token_stream(text);
-        let mut out = Vec::new();
-        while let Some(token) = stream.next() {
-            out.push((token.offset_from, token.offset_to, token.text.clone()));
-        }
-        out
     }
 
     /// The fields a `fields` list names, with their boosts. `name^2` sets a
@@ -333,8 +334,8 @@ impl QueryBuilder {
         for (pattern, boost) in asked {
             let by_name = !pattern.contains('*');
             if self.mapper.mapped(pattern).is_none() && self.is_known(pattern) {
-                // Fields every document has, such as `_id`, or a key of a
-                // flattened one.
+                // Fields every document has, such as `_id`, a key of a
+                // flattened one, or what is held in a way of its own.
                 out.push((pattern.to_string(), boost));
                 continue;
             }
@@ -350,6 +351,11 @@ impl QueryBuilder {
                         places.insert(&field.name, out.len());
                         out.push((field.name.clone(), boost));
                     }
+                }
+            }
+            for field in self.mapper.feature_fields().iter().filter(|_| !by_name) {
+                if field.options.kind != Kind::RankFeature && glob(pattern, &field.name) {
+                    out.push((field.name.to_string(), boost));
                 }
             }
         }
@@ -489,7 +495,9 @@ impl QueryBuilder {
                     Ok((_, FieldType::Text)) if !matches!(self.in_dictionary(name), Ok(true)) => 2,
                     Ok((field, FieldType::Text)) => {
                         let pieces = scalar_text(value).map(|t| self.pieces(name, &t)).unwrap_or_default();
-                        let as_indexed = self.mapper.index_expansion(name).is_none();
+                        let as_indexed = self.mapper.index_expansion(name).is_none()
+                            && Shingling::between(self.shingles(name), self.searched_shingles(name))
+                                .is_none();
                         if let ([Piece::Word { text, .. }], true, true) = (&pieces[..], plain, as_indexed) {
                             return CountPlan::Term(Term::from_field_text(field, text));
                         }
@@ -508,7 +516,9 @@ impl QueryBuilder {
                 CountPlan::Query { separate }
             }
             // Unions of terms, like `match` with several words.
-            "match_bool_prefix" => CountPlan::Query { separate: Separate::Always },
+            "match_bool_prefix" | "rank_feature" | "sparse_vector" | "weighted_tokens" => {
+                CountPlan::Query { separate: Separate::Always }
+            }
             "match_phrase" => {
                 let slop = field_and_body(body, "match_phrase", "query")
                     .ok()
@@ -543,7 +553,7 @@ impl QueryBuilder {
 
     /// The one term that finds `value`, if there is one.
     fn only_term(&self, name: &str, value: &Value) -> Option<Term> {
-        if self.part(name).is_some() {
+        if self.part(name).is_some() || self.is_shingle(name, value) {
             return None;
         }
         match (self.in_dictionary(name), self.term(name, value)) {
@@ -558,17 +568,29 @@ impl QueryBuilder {
     }
 
     pub(crate) fn build_on(&self, dsl: &Value, occasion: &Occasion) -> Result<Built> {
-        let building = Building {
+        let building = self.building(occasion);
+        let query = building.clause(dsl)?;
+        Ok(Built { query, named: building.named.into_inner() })
+    }
+
+    /// The same query in a form that [`Sought`] can be made of.
+    pub(crate) fn build_to_mark(&self, dsl: &Value, occasion: &Occasion) -> Result<ToMark> {
+        let building = Building { is_to_mark: true, ..self.building(occasion) };
+        Ok(ToMark { query: building.clause(dsl)?, has_vectors: building.has_vectors.get() })
+    }
+
+    fn building<'a>(&'a self, occasion: &'a Occasion) -> Building<'a> {
+        Building {
             index: self,
             now: occasion.now,
             occasion,
+            is_to_mark: false,
+            has_vectors: Cell::new(false),
             patterns: Cell::new(MAX_PATTERN_EFFORT),
             clauses: Cell::new(0),
             depth: Cell::new(0),
             named: RefCell::new(Vec::new()),
-        };
-        let query = building.clause(dsl)?;
-        Ok(Built { query, named: building.named.into_inner() })
+        }
     }
 
     /// The inclusive range of timestamps (microseconds) a query can match
@@ -728,7 +750,7 @@ pub(crate) struct Occasion {
     pub together: Arc<Together>,
     /// Where scripts find what is not in a column.
     pub splits: Splits,
-    /// What is known about its `knn` clauses.
+    /// What is known for clauses that are about all of the index.
     pub nearest: Clauses,
     /// The numbers of documents, if anything goes by them.
     pub numbering: Numbering,
@@ -744,6 +766,11 @@ impl Occasion {
 struct Building<'a> {
     index: &'a QueryBuilder,
     now: i128,
+    /// Whether this is only to tell which words to mark. Clauses then say
+    /// which field they are on, and those on vectors match everything.
+    is_to_mark: bool,
+    /// Whether one of those was among them.
+    has_vectors: Cell<bool>,
     occasion: &'a Occasion,
     /// What all patterns together may still cost.
     patterns: Cell<u64>,
@@ -774,9 +801,7 @@ const NOT_YET: &[&str] = &[
     "rule",
     "semantic",
     "shape",
-    "sparse_vector",
     "text_expansion",
-    "weighted_tokens",
 ];
 
 /// For telling what a clause that is misspelt may have meant.
@@ -786,6 +811,7 @@ const CLAUSES: &[&str] = &[
     "constant_score",
     "dense_vector",
     "dis_max",
+    "distance_feature",
     "exists",
     "function_score",
     "fuzzy",
@@ -806,12 +832,15 @@ const CLAUSES: &[&str] = &[
     "prefix",
     "query_string",
     "range",
+    "rank_feature",
     "regexp",
     "script",
     "script_score",
     "simple_query_string",
+    "sparse_vector",
     "term",
     "terms",
+    "weighted_tokens",
     "wildcard",
 ];
 
@@ -890,11 +919,26 @@ impl Building<'_> {
             "geo_polygon" => self.geo_polygon(body),
             "knn" => self.knn(body),
             "dense_vector" => self.dense_vector(body),
+            "sparse_vector" => self.sparse_vector(body),
+            "weighted_tokens" => self.weighted_tokens(body),
+            "rank_feature" => self.rank_feature(body),
+            "distance_feature" => self.distance_feature(body),
             "query_string" => self.query_string(body),
             "simple_query_string" => self.simple_query_string(body),
             other if NOT_YET.contains(&other) => Err(not_yet(format!("query [{other}]"))),
             other => Err(unknown_clause(other)),
         }
+    }
+
+    /// Notes, for those who want to know, that a clause is on field `name`,
+    /// and which words it finds if the query does not tell.
+    fn on(
+        &self,
+        name: &str,
+        words: impl FnOnce() -> Option<Wanted>,
+        query: Box<dyn Query>,
+    ) -> Box<dyn Query> {
+        if self.is_to_mark { Named::boxed(name, words(), query) } else { query }
     }
 
     /// Applies what every clause may have: a boost and a name.
@@ -922,6 +966,7 @@ impl Building<'_> {
 pub(crate) fn is_positional(query: &dyn Query) -> bool {
     query.is::<PositionalQuery<phrases::Phrase>>()
         || query.is::<PositionalQuery<intervals::Intervals>>()
+        || query.is::<PositionalQuery<Shingles>>()
         || query.is::<shingles::ShingledWord>()
 }
 
@@ -930,7 +975,9 @@ pub(crate) fn positions_text(query: &dyn Query, schema: &Schema) -> Option<Strin
     fn text<S: Shape>(query: &dyn Query, schema: &Schema) -> Option<String> {
         query.downcast_ref::<PositionalQuery<S>>().map(|query| query.shape().text(schema))
     }
-    text::<phrases::Phrase>(query, schema).or_else(|| text::<intervals::Intervals>(query, schema))
+    text::<phrases::Phrase>(query, schema)
+        .or_else(|| text::<intervals::Intervals>(query, schema))
+        .or_else(|| text::<Shingles>(query, schema))
 }
 
 fn too_many_clauses() -> Error {
