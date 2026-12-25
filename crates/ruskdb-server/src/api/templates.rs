@@ -143,7 +143,7 @@ fn managed(key: &str) -> Error {
     Problem::bad("action_request_validation_exception", failed_validation(&[reason])).into()
 }
 
-fn read_index_template(name: &str, body: &Map<String, Value>) -> Result<IndexTemplate> {
+pub(super) fn read_index_template(name: &str, body: &Map<String, Value>) -> Result<IndexTemplate> {
     let mut template = IndexTemplate::default();
     let mut patterns = None;
     for (key, value) in body {
@@ -208,7 +208,7 @@ fn read_stream_template(value: &Value) -> Result<StreamTemplate> {
     Ok(template)
 }
 
-fn read_component(body: &Map<String, Value>) -> Result<ComponentTemplate> {
+pub(super) fn read_component(body: &Map<String, Value>) -> Result<ComponentTemplate> {
     let mut template = ComponentTemplate::default();
     let mut content = None;
     for (key, value) in body {

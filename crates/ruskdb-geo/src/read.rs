@@ -45,18 +45,24 @@ pub fn points_in(value: &Value) -> Vec<&Value> {
 /// `{"lat": 1, "lon": 2}`, `"1,2"`, `[2, 1]`, `"POINT (2 1)"`, a geohash or
 /// `{"type": "Point", "coordinates": [2, 1]}`.
 pub fn read_point(value: &Value, rules: Rules) -> Result<Point, String> {
-    let point = match value {
-        Value::Object(object) => of_object(object, rules)?,
-        Value::Array(items) => of_list(items, rules)?,
-        Value::String(text) if text.to_ascii_lowercase().contains("point") => return of_wkt(text, rules),
-        Value::String(text) if text.contains(',') => of_text(text, rules)?,
-        Value::String(text) => return point_of_geohash(text),
-        _ => return Err("geo_point expected".into()),
-    };
+    let point = read_unchecked(value, rules.takes_height)?;
     if rules.wraps {
         return wrapped(point).ok_or_else(|| "cannot normalize the point - not a number".into());
     }
     within(point)
+}
+
+/// The same for a point that need not be on the earth.
+pub fn read_unchecked(value: &Value, takes_height: bool) -> Result<Point, String> {
+    let rules = Rules { takes_height, wraps: false };
+    match value {
+        Value::Object(object) => of_object(object, rules),
+        Value::Array(items) => of_list(items, rules),
+        Value::String(text) if text.to_ascii_lowercase().contains("point") => of_wkt(text, rules),
+        Value::String(text) if text.contains(',') => of_text(text, rules),
+        Value::String(text) => point_of_geohash(text),
+        _ => Err("geo_point expected".into()),
+    }
 }
 
 fn within(point: Point) -> Result<Point, String> {
