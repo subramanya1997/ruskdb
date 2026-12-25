@@ -7,12 +7,13 @@
 //! never overwritten, which is a version conflict.
 //!
 //! The first page is written alone. If all goes well with it, several are
-//! under way at once from then on, because a write is only answered with the
-//! next commit of its index. So an operation that stops at a conflict or a
-//! failure still finishes the pages that are under way.
+//! written together from then on, because a write is only answered with a
+//! commit of its index. So an operation that stops at a conflict or a failure
+//! still finishes the pages that are under way.
 //!
 //! It runs as a task of the node, whether or not the client waits for it.
 
+mod change;
 mod copy;
 mod request;
 mod response;
@@ -23,6 +24,7 @@ mod write;
 use std::sync::Arc;
 
 use ruskdb_common::{Error, Result};
+use ruskdb_search::Scope;
 use tokio::task::JoinHandle;
 
 pub(crate) use request::{Kind, Request, per_second};
@@ -42,10 +44,12 @@ pub(crate) const COPY: &str = "indices:data/write/reindex";
 
 fn about(request: &Request, opaque_id: Option<String>) -> About {
     let indexes = request.indexes.split(',').collect::<Vec<_>>().join(", ");
+    // Its text and parameters are for those who sent it.
+    let script = if request.script.is_some() { " updated with a script" } else { "" };
     let (action, description) = match &request.kind {
         Kind::Delete => (DELETE, format!("delete-by-query [{indexes}]")),
-        Kind::Update => (UPDATE, format!("update-by-query [{indexes}]")),
-        Kind::Copy(target) => (COPY, format!("reindex from [{indexes}] to [{}]", target.index)),
+        Kind::Update => (UPDATE, format!("update-by-query [{indexes}]{script}")),
+        Kind::Copy(target) => (COPY, format!("reindex from [{indexes}]{script} to [{}]", target.index)),
     };
     About { action, description, cancellable: true, opaque_id }
 }
@@ -60,6 +64,11 @@ pub(crate) enum Begun {
 
 pub(crate) async fn start(node: &Node, request: Request, opaque_id: Option<String>) -> Result<Begun> {
     let (about, waits) = (about(&request, opaque_id), request.options.wait);
+    // Whoever waits is told by the first search.
+    if let (false, Some(query)) = (waits, &request.search.query) {
+        let scope = Scope { expression: &request.indexes, expand: request.expand };
+        node.search.check_form(scope, query).await?;
+    }
     let operation = Arc::new(Operation::new(request));
     let registered = node.tasks.begin(&node.identity.id, about, operation.clone())?;
     let (task, own) = (registered.clone(), node.clone());

@@ -8,7 +8,7 @@ use serde_json::Value;
 use tantivy::Term;
 use tantivy::query::{
     AllQuery, BooleanQuery, BoostQuery, DisjunctionMaxQuery, EmptyQuery, FuzzyTermQuery, Occur,
-    PhrasePrefixQuery, PhraseQuery, Query, QueryParser, TermQuery,
+    PhrasePrefixQuery, PhraseQuery, Query, QueryParser, QueryParserError, TermQuery,
 };
 use tantivy::schema::{Field, IndexRecordOption};
 
@@ -819,23 +819,25 @@ impl Building<'_> {
         };
         let parsed = parse_query_string(&text)?;
         let mut named = names;
-        fields_named(&parsed, &mut named);
+        fields_named(&parsed, false, &mut named);
         // The parser would only see the lower ends of ranges.
         if let Some(name) = named.iter().find(|name| self.ends(name).is_some()) {
             return Err(not_yet(format!("[query_string] on the range field [{name}]")));
         }
+        fields_named(&parsed, true, &mut named);
         if let Some(name) = named.iter().find(|name| mapper.keyed(name).is_some()) {
             return Err(not_yet(format!("[query_string] on [{name}], a key of a flattened field")));
-        }
-        if defaults.is_empty() {
-            return self.finish(&options, Box::new(EmptyQuery));
         }
         let mut parser = QueryParser::new(mapper.schema().clone(), defaults, mapper.tokenizers().clone());
         if conjunction(&options, "default_operator")? {
             parser.set_conjunction_by_default();
         }
-        let query = parser.build_query_from_user_input_ast(parsed);
-        let query = query.map_err(|why| unfit(format!("Failed to parse query [{text}]: {why}")))?;
+        let query = match parser.build_query_from_user_input_ast(parsed) {
+            // There is nowhere to look for what names no field.
+            Err(QueryParserError::NoDefaultFieldDeclared) => Box::new(EmptyQuery),
+            Err(why) => return Err(unfit(format!("Failed to parse query [{text}]: {why}"))),
+            Ok(query) => query,
+        };
         self.finish(&options, query)
     }
 }

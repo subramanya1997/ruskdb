@@ -1,7 +1,9 @@
 //! Where an aggregation gets its values from: a field, with what stands in
 //! for it where there is none, and how the values are written.
 
-use ruskdb_common::{FieldType, IndexConfig, Kind, Problem, Result, java_text};
+use std::sync::Arc;
+
+use ruskdb_common::{FieldType, Kind, Problem, Result, java_text};
 use ruskdb_dates::{DateFormat, TimeZone};
 use ruskdb_split::{Reading, parse_ip};
 use serde_json::Value;
@@ -13,20 +15,19 @@ use super::column::{Column, Filler};
 use super::decimal::Decimal;
 use super::options::{Options, no_number, not_yet, refused};
 use super::value::{Format, Held};
-use crate::query::QueryBuilder;
+use crate::query::Occasion;
 use crate::ranking::Ranking;
+use crate::service::QueryContext;
 
 /// The index an aggregation is about to run on.
 pub(crate) struct Binding<'a> {
     pub index: &'a str,
     /// Which of the indexes of the search it is.
     pub number: u64,
-    pub config: &'a IndexConfig,
-    pub builder: &'a QueryBuilder,
+    pub ctx: &'a Arc<QueryContext>,
     /// What documents have to match to be there at all.
     pub filter: Option<&'a Value>,
-    /// What `now` stands for, in nanoseconds.
-    pub now: i128,
+    pub occasion: &'a Occasion,
 }
 
 /// The kinds of fields an aggregation takes.
@@ -76,11 +77,11 @@ pub(crate) struct Shape {
     pub held: Option<Held>,
     pub format: Format,
     /// Of those that have ranges, in the order of the answer.
-    pub ranges: Option<std::sync::Arc<Vec<Range>>>,
+    pub ranges: Option<Arc<Vec<Range>>>,
     /// Of histograms, where there are buckets in any case.
     pub limits: Limits,
     /// Of those that return documents.
-    pub ranking: Option<std::sync::Arc<Ranking>>,
+    pub ranking: Option<Arc<Ranking>>,
     /// Of those with several fields.
     pub parts: Vec<Shape>,
 }
@@ -165,7 +166,7 @@ impl Source {
     pub fn bind(&self, binding: &Binding<'_>, accepts: Accepts, agg: &str) -> Result<Values> {
         let zone = self.zone.as_deref().map(time_zone).transpose()?;
         let name = self.field.as_deref().unwrap_or_default();
-        let mapper = binding.builder.mapper();
+        let mapper = binding.ctx.builder.mapper();
         match name {
             // The same for every document.
             "_index" if matches!(accepts, Accepts::Anything | Accepts::Presence | Accepts::Words) => {
@@ -268,7 +269,7 @@ impl Source {
         }
         let format = match (held, &self.format) {
             (Held::Date | Held::DateNanos, pattern) => {
-                let own = binding.config.mapping.get(name).and_then(|field| field.text("format"));
+                let own = binding.ctx.config.mapping.get(name).and_then(|field| field.text("format"));
                 let pattern = pattern.as_deref().or(own).unwrap_or(default_date_format(kind));
                 Format::date(date_format(pattern)?, zone)
             }
@@ -286,7 +287,7 @@ impl Source {
     /// their ends are read. `None` if the field is of another kind.
     pub fn bind_spans(&self, binding: &Binding<'_>, accepts: Accepts) -> Result<Option<(Values, Reading)>> {
         let name = self.field.as_deref().unwrap_or_default();
-        let mapper = binding.builder.mapper();
+        let mapper = binding.ctx.builder.mapper();
         let Some(field) = mapper.mapped(name) else { return Ok(None) };
         let Some(ends) = field.reading().ends.as_deref() else { return Ok(None) };
         if !field.fast {
@@ -317,7 +318,7 @@ impl Source {
         }
         let format = if is_date {
             let zone = self.zone.as_deref().map(time_zone).transpose()?;
-            let own = binding.config.mapping.get(name).and_then(|field| field.text("format"));
+            let own = binding.ctx.config.mapping.get(name).and_then(|field| field.text("format"));
             let pattern = self.format.as_deref().or(own).unwrap_or(default_date_format(None));
             Format::date(date_format(pattern)?, zone)
         } else {
@@ -393,7 +394,7 @@ pub(crate) fn value_type(options: &Options<'_>) -> Result<Option<String>> {
 }
 
 pub(crate) fn decimal(pattern: &str) -> Result<Format> {
-    Ok(Format::Decimal(std::sync::Arc::new(Decimal::parse(pattern).map_err(refused)?)))
+    Ok(Format::Decimal(Arc::new(Decimal::parse(pattern).map_err(refused)?)))
 }
 
 /// A number from a request, which may be written in the format of the field.

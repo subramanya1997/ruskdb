@@ -18,12 +18,15 @@ pub mod request;
 mod rescore;
 mod response;
 mod restrict;
+mod scripts;
 mod service;
+mod software_version;
 pub mod suggest;
 mod suggesters;
 mod term;
 mod texts;
 mod top;
+mod turn;
 mod words;
 
 pub use highlight::HighlightSpec;

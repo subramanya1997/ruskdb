@@ -229,7 +229,7 @@ impl SearchRequest {
             }
         }
         if let Some(sort) = params.get("sort") {
-            self.sort = parse_sort_text(sort)?;
+            self.sort_by(parse_sort_text(sort)?);
         }
         if let Some((include, filter)) = params.source()? {
             (self.include_source, self.source_filter) = (include, filter);

@@ -267,6 +267,27 @@ impl Column {
         }
     }
 
+    /// The raw value of a key, if the segment may have it.
+    pub fn raw_of(&self, key: &Key) -> Result<Option<u64>> {
+        Ok(match (key, self.held) {
+            (Key::Text(word), Held::Word) => match self.code_of_word(word)? {
+                (code, true) => Some(code),
+                _ => None,
+            },
+            (Key::Address(address), Held::Address) => match self.code_of_address(*address) {
+                (code, true) => Some(code),
+                _ => None,
+            },
+            (Key::Long(number), Held::Long) => Some(number.to_u64()),
+            (Key::Long(millis), Held::Date | Held::DateNanos) => self.held.raw_of_millis(*millis),
+            (Key::Unsigned(number), Held::Unsigned) => Some(*number),
+            (key, held) if !matches!(held, Held::Word | Held::Address) => {
+                key.number().and_then(|number| held.raw(number))
+            }
+            _ => None,
+        })
+    }
+
     /// The code of a word by its place in the dictionary.
     pub fn code_of_ord(&self, ord: u64) -> u64 {
         ord + u64::from(self.foreign.as_ref().is_some_and(|(foreign, _)| ord >= *foreign))
@@ -337,7 +358,7 @@ impl Column {
     /// How many different raw values there can be, counted from zero. Only
     /// for strings and addresses.
     pub fn codes(&self) -> Option<u64> {
-        matches!(self.names, Names::Words(_) | Names::Addresses(_)).then_some(self.codes)
+        matches!(self.held, Held::Word | Held::Address).then_some(self.codes)
     }
 
     /// How many different raw values there can be.

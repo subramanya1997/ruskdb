@@ -196,14 +196,7 @@ impl StoredPlan {
                 }
                 continue;
             }
-            let taken = given.into_iter().filter_map(|value| field.taken(value).ok().flatten());
-            let values: Vec<Value> = taken
-                .map(|scalar| match scalar {
-                    // Clients expect these as text, as they may not fit.
-                    Scalar::UnsignedLong(n) => n.to_string().into(),
-                    scalar => shown(field, scalar, format),
-                })
-                .collect();
+            let values: Vec<Value> = as_stored(field, given, format);
             if !values.is_empty() {
                 found.insert(name.clone(), values.into());
             }
@@ -230,6 +223,30 @@ fn indexed(field: &MappedField, object: &Map<String, Value>) -> Option<Value> {
         }
     }
     (!found.is_empty()).then(|| found.into())
+}
+
+fn as_stored(field: &MappedField, given: Vec<&Value>, format: &Format) -> Vec<Value> {
+    let taken = given.into_iter().filter_map(|value| field.taken(value).ok().flatten());
+    let shown = taken.map(|scalar| match scalar {
+        // Clients expect these as text, as they may not fit.
+        Scalar::UnsignedLong(n) => n.to_string().into(),
+        scalar => shown(field, scalar, format),
+    });
+    shown.collect()
+}
+
+/// What is stored of one field, for scripts.
+pub(crate) fn stored_values(field: &MappedField, held: &Held<'_>) -> Vec<Value> {
+    let format = match field.kind {
+        Kind::DateNanos => parse_date_format("strict_date_optional_time_nanos"),
+        Kind::Date => parse_date_format("strict_date_optional_time"),
+        _ => return as_stored(field, given(field, held), &Format::Plain),
+    };
+    format.map(|format| as_stored(field, given(field, held), &Format::Date(format))).unwrap_or_default()
+}
+
+fn given<'a>(field: &MappedField, held: &'a Held<'_>) -> Vec<&'a Value> {
+    held.stored(field).unwrap_or_else(|| held.source.values(&field.source))
 }
 
 fn shown(field: &MappedField, scalar: Scalar, format: &Format) -> Value {

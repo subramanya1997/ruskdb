@@ -458,6 +458,7 @@ pub(crate) fn compile(source: &str, context: Context) -> Compiled<Program> {
         statements: Vec::new(),
         uses: reader.uses,
         puts_source: false,
+        puts_lookups: false,
     })
 }
 

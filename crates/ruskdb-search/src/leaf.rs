@@ -30,6 +30,7 @@ use crate::fetch::SystemColumns;
 use crate::ranking::{Key, Ranking};
 use crate::restrict::{Ranges, Restricted, Share};
 use crate::top::{Candidate, Top, Wanted, top};
+use crate::turn;
 
 /// Term statistics remembered per term.
 const MAX_CACHED_TERMS: usize = 100_000;
@@ -83,7 +84,9 @@ impl SplitStats {
         query: &dyn Query,
         collector: &C,
     ) -> Result<C::Fruit> {
-        self.searcher.search_with_statistics_provider(query, collector, self).map_err(err)
+        let search = || self.searcher.search_with_statistics_provider(query, collector, self).map_err(err);
+        // One segment is searched right here.
+        if self.searcher.segment_readers().len() > 1 { turn::on_pool(search) } else { search() }
     }
 }
 
@@ -492,7 +495,7 @@ pub(crate) fn for_all<T: Sync, R: Send>(
 ) -> Result<Vec<R>> {
     match items {
         [only] => Ok(vec![work(only)?]),
-        _ => pool.install(|| items.par_iter().map(work).collect()),
+        _ => turn::on_pool(|| pool.install(|| items.par_iter().map(work).collect())),
     }
 }
 
