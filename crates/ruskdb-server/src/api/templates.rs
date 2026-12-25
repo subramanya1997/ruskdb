@@ -14,6 +14,7 @@ use serde_json::{Map, Value, json};
 
 use super::aliases::read_aliases;
 use super::bulk::token;
+use super::lifecycle::{self, LIFECYCLE};
 use super::options::{Params, flag};
 use super::stream_options::IN_TEMPLATE;
 use super::{ApiResult, json_body, settings};
@@ -123,11 +124,11 @@ fn read_content(value: &Value) -> Result<Content> {
             None if key == "data_stream_options" => {
                 content.data_stream_options = Some(read_stream_options(value)?);
             }
-            None if key == "lifecycle" => {
-                return Err(Error::invalid(format!("[{key}] in a template is not supported yet")));
+            None if key == LIFECYCLE => {
+                content.lifecycle = Some(lifecycle::IN_TEMPLATE.read_field("template", key, value)?);
             }
             None => {
-                let known = &["settings", "mappings", "aliases", "data_stream_options"];
+                let known = &["settings", "mappings", "aliases", "data_stream_options", LIFECYCLE];
                 let unknown = Reader { what: "template", key, value }.unknown(known);
                 let reason = "failed to parse field [template]";
                 return Err(match unknown {
@@ -302,6 +303,11 @@ impl Style {
             && let Some(settings) = inner.get_mut("settings")
         {
             *settings = settings::by_full_name(settings);
+        }
+        if self.defaults
+            && let Some(lifecycle) = inner.get_mut(LIFECYCLE)
+        {
+            lifecycle::add_defaults(lifecycle)?;
         }
         if self.human {
             for name in ["created_date", "modified_date"] {
@@ -491,6 +497,12 @@ fn simulated(all: &Templates, name: &str, index: &str, params: &Params) -> Resul
     }
     if let Some(options) = design.options {
         out["data_stream_options"] = options;
+    }
+    if let Some(mut lifecycle) = design.lifecycle {
+        if style.defaults {
+            lifecycle::add_defaults(&mut lifecycle)?;
+        }
+        out[LIFECYCLE] = lifecycle;
     }
     let others = all.overlapping(Some(name), &template.index_patterns);
     let others =

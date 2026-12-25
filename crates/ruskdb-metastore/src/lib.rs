@@ -42,7 +42,9 @@ pub use blocks::Access;
 pub use names::{Expand, Target};
 pub use pins::{Pin, end_of_pin};
 pub use registry::{Registry, Section};
-pub use streams::{Backing, Expired, Expiry, FailureOptions, Failures, Lifecycle, Own, Row, Stream, Streams};
+pub use streams::{
+    Backing, Expired, Expiry, FailureOptions, Failures, Lifecycle, Own, Round, Row, Stream, Streams,
+};
 
 pub const MAX_COMMIT_ATTEMPTS: usize = 32;
 

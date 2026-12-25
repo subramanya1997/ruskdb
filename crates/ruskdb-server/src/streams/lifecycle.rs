@@ -1,22 +1,25 @@
-//! The lifecycle of failure stores: they go on with a new index from time to
-//! time, and an index is deleted once all in it is older than it has to be
-//! kept.
+//! The lifecycle of data streams and their failure stores: they go on with a
+//! new index from time to time, and an index is deleted once all in it is
+//! older than it has to be kept.
 //!
 //! Every node sees to that. If two do the same at once, one of them finds
 //! that it has been done. As this deletes data without being asked, it
 //! does so only by what the registry says: which indexes belong to a stream,
 //! when each took its last document, and for how long the stream wants to
-//! keep it. The time is that of the bucket, not of a node.
+//! keep it. The time is that of the bucket, not of a node. A data stream that
+//! has not been given a lifecycle is left alone.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use ruskdb_common::{Error, Result};
-use ruskdb_metastore::{Access, Backing, Expired, Expiry, FailureOptions, Row, Stream, Streams};
+use ruskdb_metastore::{Access, Backing, Expired, Expiry, Manifest, Row, Stream, Streams};
 
+use super::aging::{Aging, Limits, lifecycle_of, origin, policy_of, takes_late_ones, thins_out};
 use crate::Node;
-use crate::rollover::{Condition, Measure, judge_at};
-use crate::units::{parse_time, time_text};
+use crate::cluster::Persistent;
+use crate::rollover::judge_at;
+use crate::units::time_text;
 
 /// How often the ages are looked at.
 const CHECKED_EVERY: Duration = Duration::from_secs(300);
@@ -27,73 +30,14 @@ const TOLERANCE: Duration = Duration::from_secs(60);
 /// Indexes to look at in one pass for when they took their last documents.
 const NOTED_AT_ONCE: usize = 100;
 
-/// The rows of a stream that have a lifecycle.
-const ROWS: [Row; 1] = [Row::Failures];
-
-/// How long failures are kept if nothing is said about it.
-const USUAL_RETENTION: &str = "30d";
-
-const DAY: u128 = 86_400_000_000_000;
-
-/// When an index is to be followed by the next, by how long it is kept: then
-/// not much is kept for much longer.
-const AGES: [(u128, &str); 3] = [(DAY, "1h"), (14 * DAY, "1d"), (90 * DAY, "7d")];
-const OLDEST: &str = "30d";
-
-/// Large enough for one index.
-pub(crate) const MOST_DOCS: u64 = 200_000_000;
-pub(crate) const LARGEST: (&str, u64) = ("50gb", 50 << 30);
-
-/// What the lifecycle of a failure store comes to.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Aging {
-    /// As it was given, or else what is usual.
-    pub retention: String,
-    /// Whether it was given.
-    pub is_own: bool,
-    /// How old an index gets before the next one follows it.
-    pub max_age: &'static str,
-    nanos: u128,
-}
-
-impl Aging {
-    /// None if it was turned off.
-    pub fn of(options: Option<&FailureOptions>) -> Result<Option<Self>> {
-        let lifecycle = options.and_then(|options| options.lifecycle.as_ref());
-        if lifecycle.is_some_and(|lifecycle| !lifecycle.enabled) {
-            return Ok(None);
-        }
-        let own = lifecycle.and_then(|lifecycle| lifecycle.data_retention.clone());
-        let is_own = own.is_some();
-        let retention = own.unwrap_or_else(|| USUAL_RETENTION.into());
-        let nanos = parse_time("data_retention", &retention)?;
-        let max_age = AGES.iter().find(|(most, _)| nanos <= *most).map_or(OLDEST, |(_, age)| age);
-        Ok(Some(Self { retention, is_own, max_age, nanos }))
-    }
-
-    /// Whether what ended then has been kept for long enough by `now`. What
-    /// ends in the future has not.
-    fn is_over(&self, ended_at_ms: u64, now: u64) -> bool {
-        now.checked_sub(ended_at_ms).is_some_and(|age| u128::from(age) * 1_000_000 >= self.nanos)
-    }
-
-    fn conditions(&self) -> Result<[Condition; 4]> {
-        let most = |measure, limit| Condition { measure, required: false, limit };
-        Ok([
-            Condition { measure: Measure::Docs, required: true, limit: 1 },
-            most(Measure::Age, parse_time("max_age", self.max_age)?),
-            most(Measure::ShardDocs, MOST_DOCS.into()),
-            most(Measure::ShardSize, LARGEST.1.into()),
-        ])
-    }
-}
+const ROWS: [Row; 2] = [Row::Data, Row::Failures];
 
 /// What a stream asks for one of its rows. None if nothing in it is to be
 /// touched.
-fn aging(stream: &Stream, row: Row) -> Result<Option<Aging>> {
-    match row {
-        Row::Failures if !stream.failures.indexes.is_empty() => Aging::of(stream.failures.options.as_ref()),
-        _ => Ok(None),
+fn aging(name: &str, stream: &Stream, row: Row, limits: &Limits) -> Result<Option<Aging>> {
+    match stream.row(row).is_empty() {
+        true => Ok(None),
+        false => Aging::of(name, row, lifecycle_of(stream, row), limits),
     }
 }
 
@@ -147,17 +91,79 @@ pub async fn keep_to_lifecycles(node: Node) {
     }
 }
 
+/// What was found out about the indexes in a row of a stream before the
+/// registry is changed.
+struct Seen<'a> {
+    name: &'a str,
+    id: &'a str,
+    row: Row,
+    /// When those took their last documents of which that was not known, by
+    /// their uuids.
+    ended: HashMap<String, u64>,
+    /// Those that may be deleted if they are old enough, and from when their
+    /// documents are at least.
+    can_go: HashMap<String, u64>,
+}
+
+impl Seen<'_> {
+    /// Moves what a stream need not keep any longer to what is to be deleted.
+    /// Only what the registry says in this very change counts for that.
+    fn give_up(
+        &self,
+        streams: &mut Streams,
+        expired: &mut Expired,
+        limits: &Limits,
+        now: u64,
+    ) -> Result<bool> {
+        let (name, row) = (self.name, self.row);
+        let Some(stream) = streams.get(name).filter(|stream| stream.id == self.id).cloned() else {
+            return Ok(false);
+        };
+        streams.note_ends(name, row, &self.ended)?;
+        let Some(aging) = aging(name, &stream, row, limits)? else { return Ok(false) };
+        let Some((retention, _)) = &aging.retention else { return Ok(false) };
+        let mut some = false;
+        for (Backing { index, uuid, .. }, ended_at_ms) in due(&stream, row, &aging, now) {
+            if !self.can_go.get(uuid).is_some_and(|origin| aging.is_over(ended_at_ms.max(*origin), now)) {
+                continue;
+            }
+            streams.remove_index(name, row, index)?;
+            let (uuid, stream, retention) = (uuid.clone(), name.to_string(), retention.clone());
+            expired.0.insert(index.clone(), Expiry { uuid, stream, ended_at_ms, retention });
+            some = true;
+        }
+        Ok(some)
+    }
+}
+
+/// What has been done for a row.
+#[derive(Debug, Default)]
+struct Aged {
+    /// Whether some of its indexes are to be deleted.
+    expired: bool,
+    /// Those that should be, but cannot.
+    stuck: Vec<String>,
+}
+
 impl Node {
     /// The time by the clock of the bucket, unless there is nothing that
     /// could be too old.
     async fn time_if_needed(&self) -> Result<Option<u64>> {
         let staleness = self.config.search.manifest_staleness;
         let (streams, expired) = self.metastore.registry().read_both::<Streams, Expired>(staleness).await?;
-        let ages = |stream: &Stream| ROWS.iter().any(|row| !matches!(aging(stream, *row), Ok(None)));
-        if expired.0.is_empty() && !streams.iter().any(|(_, stream)| ages(stream)) {
+        let limits = self.limits(staleness).await?;
+        let ages = |(name, stream): (&str, &Stream)| {
+            ROWS.iter().any(|row| !matches!(aging(name, stream, *row, &limits), Ok(None)))
+        };
+        if expired.0.is_empty() && !streams.iter().any(ages) {
             return Ok(None);
         }
         self.metastore.bucket_time().await.map(Some)
+    }
+
+    /// How long data streams keep documents, by the settings of the cluster.
+    pub(crate) async fn limits(&self, max_staleness: Duration) -> Result<Limits> {
+        Ok(Limits::of(&self.persistent_settings(max_staleness).await?.settings))
     }
 
     /// When an index took its last document, if it has just been followed by
@@ -181,28 +187,44 @@ impl Node {
         // What was left behind when somebody was interrupted.
         self.delete_expired(now).await?;
         let streams = self.metastore.streams(Duration::ZERO).await?;
-        let mut expired = false;
+        let limits = self.limits(Duration::ZERO).await?;
+        let (mut expired, mut stuck) = (false, BTreeSet::new());
         for (name, stream) in streams.iter() {
             for row in ROWS {
                 // The next pass tries again; the others need not wait.
-                match self.age_row(name, stream, row, now).await {
-                    Ok(some) => expired |= some,
+                match self.age_row(name, stream, row, &limits, now).await {
+                    Ok(aged) => {
+                        expired |= aged.expired;
+                        stuck.extend(aged.stuck);
+                    }
                     Err(error) => {
                         tracing::warn!(stream = name, %error, "could not see to the age of a data stream");
+                        stuck.extend(stream.row(row).last().map(|last| last.index.clone()));
                     }
                 }
             }
         }
+        *self.stuck.lock() = stuck;
         if expired { self.delete_expired(now).await } else { Ok(()) }
     }
 
-    /// Whether some of its indexes are to be deleted.
-    async fn age_row(&self, name: &str, stream: &Stream, row: Row, now: u64) -> Result<bool> {
-        let Some(aging) = aging(stream, row)? else { return Ok(false) };
-        let expired = self.expire(name, stream, row, &aging, now).await?;
+    async fn age_row(
+        &self,
+        name: &str,
+        stream: &Stream,
+        row: Row,
+        limits: &Limits,
+        now: u64,
+    ) -> Result<Aged> {
+        let Some(aging) = aging(name, stream, row, limits)? else { return Ok(Aged::default()) };
+        let aged = self.expire(name, stream, row, &aging, now).await?;
         if let Some(last) = stream.row(row).last() {
             let manifest = self.metastore.refresh(&last.index).await?;
-            if manifest.uuid == last.uuid && judge_at(&aging.conditions()?, &manifest, now).0 {
+            if thins_out(lifecycle_of(stream, row), manifest.config.mode()) {
+                tracing::warn!(stream = name, "time series are not thinned out: that is not supported yet");
+            }
+            let is_managed = manifest.uuid == last.uuid && policy_of(&manifest.config).is_none();
+            if is_managed && judge_at(&aging.conditions()?, &manifest, now).0 {
                 match self.move_on(name, row, stream).await {
                     // Another node has just done it.
                     Ok(_) | Err(Error::Conflict(_)) => {}
@@ -210,13 +232,13 @@ impl Node {
                 }
             }
         }
-        Ok(expired)
+        Ok(aged)
     }
 
     /// Takes the indexes out of a stream that it need not keep any longer.
     /// Which they are is decided in the change of the registry itself, by what
     /// the stream says at that moment.
-    async fn expire(&self, name: &str, stream: &Stream, row: Row, aging: &Aging, now: u64) -> Result<bool> {
+    async fn expire(&self, name: &str, stream: &Stream, row: Row, aging: &Aging, now: u64) -> Result<Aged> {
         let mut ended = HashMap::new();
         let before = stream.row(row).split_last().map_or(&[][..], |(_, before)| before);
         for backing in before.iter().filter(|backing| backing.ended_at_ms.is_none()).take(NOTED_AT_ONCE) {
@@ -226,37 +248,36 @@ impl Node {
                 Err(error) => return Err(error),
             }
         }
-        let mut can_go = HashSet::new();
+        // Those that nothing speaks against, and from when they are at least.
+        let origin_of = |manifest: &Manifest| -> Result<Option<u64>> {
+            let config = &manifest.config;
+            if policy_of(config).is_some() || takes_late_ones(config, now)? {
+                return Ok(None);
+            }
+            manifest.check(Access::Delete)?;
+            Ok(origin(config))
+        };
+        let (mut can_go, mut stuck) = (HashMap::new(), Vec::new());
         for (Backing { index, uuid, .. }, _) in due(stream, row, aging, now) {
             let found = self.metastore.refresh(index).await;
-            match found.and_then(|manifest| manifest.check(Access::Delete).map(|()| manifest)) {
-                Ok(manifest) if manifest.uuid == *uuid => drop(can_go.insert(uuid.as_str())),
-                Ok(_) | Err(Error::NotFound(_)) => {}
-                Err(error) => tracing::warn!(stream = name, index, %error, "cannot delete an old index"),
+            match found.and_then(|manifest| Ok(origin_of(&manifest)?.filter(|_| manifest.uuid == *uuid))) {
+                Ok(origin) => can_go.extend(origin.map(|origin| (uuid.clone(), origin))),
+                Err(Error::NotFound(_)) => {}
+                Err(error) => {
+                    tracing::warn!(stream = name, index, %error, "cannot delete an old index");
+                    stuck.push(index.clone());
+                }
             }
         }
         if ended.is_empty() && can_go.is_empty() {
-            return Ok(false);
+            return Ok(Aged { expired: false, stuck });
         }
-        let edit = |streams: &mut Streams, expired: &mut Expired| {
-            let Some(now_is) = streams.get(name).filter(|now_is| now_is.id == stream.id).cloned() else {
-                return Ok(false);
-            };
-            streams.note_ends(name, row, &ended)?;
-            let Some(aging) = self::aging(&now_is, row)? else { return Ok(false) };
-            let mut some = false;
-            for (backing, ended_at_ms) in due(&now_is, row, &aging, now) {
-                if can_go.contains(backing.uuid.as_str()) {
-                    streams.remove_index(name, row, &backing.index)?;
-                    let (uuid, retention) = (backing.uuid.clone(), aging.retention.clone());
-                    let expiry = Expiry { uuid, stream: name.to_string(), ended_at_ms, retention };
-                    expired.0.insert(backing.index.clone(), expiry);
-                    some = true;
-                }
-            }
-            Ok(some)
+        let seen = Seen { name, id: &stream.id, row, ended, can_go };
+        let edit = |streams: &mut Streams, expired: &mut Expired, cluster: &Persistent| {
+            seen.give_up(streams, expired, &Limits::of(&cluster.settings), now)
         };
-        self.metastore.registry().update_both(edit).await
+        let expired = self.metastore.registry().update_both_by(edit).await?;
+        Ok(Aged { expired, stuck })
     }
 
     /// Deletes the indexes that streams have given up.
@@ -291,59 +312,83 @@ impl Node {
 
 #[cfg(test)]
 mod tests {
-    use ruskdb_metastore::{Failures, Lifecycle};
+    use ruskdb_metastore::Lifecycle;
     use serde_json::json;
 
     use super::*;
 
-    /// As in Elasticsearch 9.6.
-    #[test]
-    fn indexes_are_followed_sooner_the_shorter_they_are_kept() {
-        for (retention, max_age) in [
-            ("0ms", "1h"),
-            ("24h", "1h"),
-            ("25h", "1d"),
-            ("14d", "1d"),
-            ("337h", "7d"),
-            ("90d", "7d"),
-            ("91d", "30d"),
-        ] {
-            let lifecycle = Lifecycle { enabled: true, data_retention: Some(retention.into()) };
-            let options = FailureOptions { enabled: None, lifecycle: Some(lifecycle) };
-            assert_eq!(Aging::of(Some(&options)).unwrap().unwrap().max_age, max_age, "{retention}");
-        }
-        assert_eq!(Aging::of(None).unwrap().unwrap().max_age, "7d");
-        let off = Lifecycle { enabled: false, data_retention: Some("1d".into()) };
-        assert_eq!(Aging::of(Some(&FailureOptions { enabled: None, lifecycle: Some(off) })).unwrap(), None);
+    const HOUR: u64 = 3_600_000;
+    const NOW: u64 = 1_000 * HOUR;
+
+    /// Streams with one that keeps its documents for a day.
+    fn streams() -> Streams {
+        let ended =
+            [Some(NOW - 25 * HOUR), None, Some(NOW - 24 * HOUR), Some(NOW - 23 * HOUR), Some(NOW + 1)];
+        // The last one takes new documents, whatever is noted about it.
+        let all = ended.into_iter().chain([Some(0)]).enumerate();
+        let all = all.map(|(place, ended_at_ms)| {
+            let index = place.to_string();
+            Backing { uuid: index.clone(), index, ended_at_ms }
+        });
+        let stream = json!({
+            "id": "s",
+            "generation": 6,
+            "indexes": all.collect::<Vec<_>>(),
+            "lifecycle": { "enabled": true, "data_retention": "1d" },
+        });
+        serde_json::from_value(json!({ "a": stream })).unwrap()
     }
 
     #[test]
     fn only_what_ended_long_enough_ago_is_due() {
-        const HOUR: u64 = 3_600_000;
-        let now = 1_000 * HOUR;
-        let ended =
-            [Some(now - 25 * HOUR), None, Some(now - 24 * HOUR), Some(now - 23 * HOUR), Some(now + 1)];
-        let backing = |(place, ended_at_ms): (usize, Option<u64>)| Backing {
-            index: place.to_string(),
-            uuid: place.to_string(),
-            ended_at_ms,
-        };
-        // The last one takes new documents, whatever is noted about it.
-        let all = ended.into_iter().chain([Some(0)]).enumerate().map(backing);
-        let failures = Failures { indexes: all.collect(), ..Failures::default() };
-        let first = Backing { index: "data".into(), uuid: "data".into(), ended_at_ms: Some(0) };
-        let stream = json!({ "id": "", "generation": 1, "indexes": [first], "failures": failures });
-        let stream: Stream = serde_json::from_value(stream).unwrap();
-        let lifecycle = Lifecycle { enabled: true, data_retention: Some("1d".into()) };
-        let options = FailureOptions { enabled: None, lifecycle: Some(lifecycle) };
-        let aging = Aging::of(Some(&options)).unwrap().unwrap();
+        let streams = streams();
+        let stream = streams.get("a").unwrap();
+        let aging = aging("a", stream, Row::Data, &Limits::default()).unwrap().unwrap();
         let due_at = |now: u64| {
-            let due = due(&stream, Row::Failures, &aging, now);
+            let due = due(stream, Row::Data, &aging, now);
             due.map(|(backing, _)| backing.index.clone()).collect::<Vec<_>>().join(" ")
         };
-        assert_eq!(due_at(now), "0 2");
-        assert_eq!(due_at(now + HOUR), "0 2 3");
+        assert_eq!(due_at(NOW), "0 2");
+        assert_eq!(due_at(NOW + HOUR), "0 2 3");
         assert_eq!((due_at(0), due_at(u64::MAX)), (String::new(), "0 2 3 4".into()));
+    }
+
+    /// Whatever a node has seen before.
+    #[test]
+    fn what_the_registry_says_in_the_end_decides() {
+        type Change = fn(&mut Streams);
+        let cases: [(&str, Change, &str); 8] = [
+            ("nothing", |_| {}, "0 2"),
+            ("kept for longer", |all| keep(all, Some("25h")), "0"),
+            ("kept for ever", |all| keep(all, None), ""),
+            ("lifecycle off", |all| lifecycle(all, |it| it.enabled = false), ""),
+            ("no lifecycle", |all| all.change("a", |stream| stream.lifecycle = None).unwrap(), ""),
+            ("another stream", |all| all.change("a", |stream| stream.id = "t".into()).unwrap(), ""),
+            ("no stream", |all| drop(all.delete("a")), ""),
+            ("one taken out", |all| all.remove_index("a", Row::Data, "0").unwrap(), "2"),
+        ];
+        for (what, change, gone) in cases {
+            let mut streams = streams();
+            change(&mut streams);
+            // All of them could go, but one says that it is younger.
+            let can_go = (0..6).map(|n| (n.to_string(), if n == 3 { NOW } else { 0 })).collect();
+            let ended = HashMap::from([("1".to_string(), 7)]);
+            let seen = Seen { name: "a", id: "s", row: Row::Data, ended, can_go };
+            let mut expired = Expired::default();
+            let some = seen.give_up(&mut streams, &mut expired, &Limits::default(), NOW).unwrap();
+            let found: Vec<&str> = expired.0.keys().map(String::as_str).collect();
+            assert_eq!((found.join(" "), some), (gone.to_string(), !gone.is_empty()), "{what}");
+            assert!(found.iter().all(|index| streams.of(index).is_none()), "{what}");
+        }
+    }
+
+    fn lifecycle(all: &mut Streams, change: fn(&mut Lifecycle)) {
+        all.change("a", |stream| change(stream.lifecycle.as_mut().unwrap())).unwrap();
+    }
+
+    fn keep(all: &mut Streams, time: Option<&str>) {
+        let time = time.map(str::to_string);
+        all.change("a", |stream| stream.lifecycle.as_mut().unwrap().data_retention = time).unwrap();
     }
 
     #[test]

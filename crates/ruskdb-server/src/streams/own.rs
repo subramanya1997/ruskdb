@@ -3,7 +3,7 @@
 //! that are there already, mappings never.
 
 use futures::StreamExt;
-use ruskdb_common::{Error, IndexConfig, IndexMode, Result, java_text};
+use ruskdb_common::{Error, IndexConfig, Result, java_text};
 use ruskdb_metastore::streams::no_such_stream;
 use ruskdb_metastore::{Backing, Own, Stream, Streams};
 use serde_json::{Map, Value, json};
@@ -53,9 +53,9 @@ pub(super) fn design(templates: &Templates, stream: &str, index: &str, own: &Own
     Ok(design)
 }
 
-/// The mode the next index of a stream is going to be in, if there can be one.
-pub(crate) fn next_mode(templates: &Templates, stream: &str, own: &Own) -> Option<IndexMode> {
-    design(templates, stream, stream, own).ok().map(|design| design.config.mode())
+/// What the next index of a stream is going to be like, if there can be one.
+pub(crate) fn next_config(templates: &Templates, stream: &str, own: &Own) -> Option<IndexConfig> {
+    design(templates, stream, stream, own).ok().map(|design| design.config)
 }
 
 impl Node {

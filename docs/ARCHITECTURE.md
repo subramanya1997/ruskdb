@@ -245,13 +245,22 @@ name that must be an alias, a single document that is no JSON. A document that
 cannot be kept either is answered with the error it was refused for, and the
 other one as `suppressed`.
 
-The indexes of a failure store are deleted when all in them is older than the
-retention, 30 days if none is given. Every node looks for them every five
-minutes, unless it was started with `--no-lifecycles`. As this deletes data
-without being asked, these rules hold:
+A data stream can have a lifecycle (`_data_stream/{name}/_lifecycle`, at first
+from its template): its indexes are deleted when all in them is older than
+`data_retention`. A failure store has one unless it is turned off, with 30 days.
+Settings of the cluster say for how long documents are kept if the stream does
+not, and at most (`data_streams.lifecycle.retention.default`, `.max` and
+`.failures_default`); they are not for streams whose names begin with a dot.
+The last index of a stream that has a lifecycle is followed by the next when it
+is too old, by how long documents are kept, or has 200 million documents or
+50 GB. Every node sees to all that every five minutes, unless it was started
+with `--no-lifecycles`. As this deletes data without being asked, these rules
+hold:
 
-- Only an index that the registry has in the failure store of a stream is
-  deleted, never the last one of the row, which takes the next failure.
+- Only an index that the registry has in the row of a stream with a lifecycle is
+  deleted, never the last one of the row, which takes the next document. A
+  stream that has not been given a lifecycle, like all those from before there
+  were any, keeps its documents for ever.
 - Its age counts from its rollover, which is recorded in the registry by the
   clock of the bucket: the time the bucket gives to the empty object `clock`
   when that is written. If an index has no such record, the time of its last
@@ -260,11 +269,22 @@ without being asked, these rules hold:
   like that of the process since the last pass, the pass is left out; so is the
   first one of a node.
 - The index is taken out of the stream in one conditional change of the
-  registry, by the retention the stream has at that moment. The change also
+  registry, by what the stream and the settings of the cluster say at that
+  moment. The change also
   notes its name and uuid as to be deleted. Only then it is deleted, if it still
   has that uuid; a node that stops in between leaves the note to the others.
 - An index with a block that forbids to delete it stays, with a warning in the
-  log. Every deletion is logged with the index, its age and the retention.
+  log and in `_health_report`. Every deletion is logged with the index, its age
+  and the retention.
+- An index can say that it is younger (`index.lifecycle.origination_date`), but
+  not that it is older. One that names a policy (`index.lifecycle.name`) is left
+  alone, unless it does not prefer that (`index.lifecycle.prefer_ilm`): there
+  are no such policies here, but whoever named one did not ask for this. An
+  index of time series stays until its time is over.
+
+`downsampling` is kept for streams that are not time series, for which it means
+nothing, and refused for those that are. `frozen_after` changes nothing: old
+documents are in the bucket like all others.
 
 `_clone`, `_shrink` and `_split` all make a copy, since the number of shards is
 only a setting here. The bucket copies the files, which get new names, so

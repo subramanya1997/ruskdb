@@ -6,6 +6,7 @@
 //! taken out. A node that stops in between leaves an index that belongs to no
 //! stream; the next one then has a higher number.
 
+mod aging;
 mod failures;
 mod lifecycle;
 mod logs;
@@ -22,15 +23,17 @@ use ruskdb_metastore::streams::{index_name, no_such_stream, validate_stream_name
 use ruskdb_metastore::{Alias, Backing, Expired, Failures, Manifest, Own, Row, Stream, Streams, now_ms};
 use serde_json::json;
 
+pub(crate) use self::aging::{
+    Aging, Limits, check, describe, lifecycle_of, named_policy, policy_of, prefers_policy, thins_out,
+};
 pub(crate) use self::failures::{Kept, Refused, is_blocked, with_suppressed};
 pub use self::lifecycle::keep_to_lifecycles;
-pub(crate) use self::lifecycle::{Aging, LARGEST, MOST_DOCS};
 pub(crate) use self::logs::{LOGS, LogStreams, may_be_logs};
-pub(crate) use self::own::{Outlook, Reach, next_mode, reach};
+pub(crate) use self::own::{Outlook, Reach, next_config, reach};
 pub(crate) use self::times::{joined, prepare};
 use crate::Node;
 use crate::api::settings;
-use crate::templates::{IndexTemplate, StreamTemplate, Templates};
+use crate::templates::{Design, IndexTemplate, StreamTemplate, Templates};
 use crate::warnings::about_dots;
 
 /// Numbers to try for a new index, should those before be taken.
@@ -140,8 +143,10 @@ fn template_of<'a>(templates: &'a Templates, name: &str) -> Result<&'a IndexTemp
 }
 
 /// A stream that is about to be created with these indexes.
-fn begin(about: StreamTemplate, failures: Failures, generation: u64, indexes: Vec<Backing>) -> Stream {
-    Stream {
+/// A stream as its template would have it. What that says later is only for
+/// its indexes.
+fn begin(about: StreamTemplate, design: &Design, generation: u64, indexes: Vec<Backing>) -> Result<Stream> {
+    Ok(Stream {
         id: ulid::Ulid::new().to_string().to_lowercase(),
         generation,
         indexes,
@@ -149,8 +154,9 @@ fn begin(about: StreamTemplate, failures: Failures, generation: u64, indexes: Ve
         allow_custom_routing: about.allow_custom_routing,
         rollover_on_write: false,
         own: Own::default(),
-        failures,
-    }
+        lifecycle: design.lifecycle()?,
+        failures: Failures { options: design.failure_options()?, ..Failures::default() },
+    })
 }
 
 /// The name of the index a stream has with this number, if created now.
@@ -268,26 +274,25 @@ impl Node {
         }
         self.check_not_taken(name).await?;
         let design = templates.compose(name, template)?;
-        let options = design.failure_options()?;
-        let aliases = design.aliases;
-        aliases.values().try_for_each(check_alias_of_stream)?;
+        design.aliases.values().try_for_each(check_alias_of_stream)?;
+
+        let mut stream = begin(about, &design, 1, Vec::new())?;
 
         let (first, generation) = self.create_backing(&templates, name, 1, &Own::default(), &[]).await?;
-        let mut failures = Failures { options, ..Failures::default() };
+        (stream.generation, stream.indexes) = (generation, vec![first.clone()]);
         if with_failures {
             match self.create_failures(name, generation).await {
-                Ok((store, _)) => failures.indexes.push(store),
+                Ok((store, _)) => stream.failures.indexes.push(store),
                 Err(error) => {
                     self.discard(&first).await;
                     return Err(error);
                 }
             }
         }
-        let stream = begin(about, failures, generation, vec![first.clone()]);
         let created = async {
             let edit = |all: &mut Aliases, streams: &mut Streams| {
                 streams.create(name, stream.clone())?;
-                all.change(aliases.iter().map(|(alias, options)| Change::Add {
+                all.change(design.aliases.iter().map(|(alias, options)| Change::Add {
                     index: name.to_string(),
                     uuid: stream.id.clone(),
                     name: alias.clone(),
@@ -572,7 +577,7 @@ impl Node {
         let templates = self.templates().await?;
         let template = template_of(&templates, alias)?;
         let about = template.data_stream.unwrap_or_default();
-        let options = templates.compose(alias, template)?.failure_options()?;
+        let design = templates.compose(alias, template)?;
         // The last one takes new documents.
         indexes.sort_by_key(|(_, writes)| *writes);
         for (manifest, _) in &indexes {
@@ -582,7 +587,7 @@ impl Node {
             self.reconfigure(manifest, adopt).await?;
         }
         let indexes = indexes.iter().map(|(manifest, _)| Backing::of(manifest)).collect();
-        let stream = begin(about, Failures { options, ..Failures::default() }, 1, indexes);
+        let stream = begin(about, &design, 1, indexes)?;
         let edit = |all: &mut Aliases, streams: &mut Streams| {
             if all.members(alias) != members {
                 return Err(Error::Conflict(format!("alias [{alias}] has been changed meanwhile")));
