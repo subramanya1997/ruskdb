@@ -210,6 +210,13 @@ impl IndexConfig {
         self.is_set("mapping.field_name_length.ignore_dynamic_beyond_limit")
     }
 
+    /// How many more fields documents can bring, if those beyond the limit are
+    /// left out rather than refused.
+    pub fn room(&self) -> Option<usize> {
+        let leaves_out = self.is_set("mapping.total_fields.ignore_dynamic_beyond_limit");
+        leaves_out.then(|| (self.max_fields() as usize).saturating_sub(self.mapping.num_fields()))
+    }
+
     /// Adds `new` to the mapping. Returns whether that changed anything.
     pub fn grow(&mut self, new: &Mapping) -> Result<bool> {
         self.check_shape(new)?;
@@ -222,13 +229,17 @@ impl IndexConfig {
     }
 
     /// Adds fields found in documents, unless they have been added in the
-    /// meantime. Returns whether that changed anything.
+    /// meantime. Returns whether that changed anything. It is a conflict if
+    /// there is less room for them than when they were found.
     pub fn discover(&mut self, fields: &BTreeMap<String, FieldMapping>) -> Result<bool> {
         if !self.mapping.lacks(fields) {
             return Ok(false);
         }
         let mut mapping = self.mapping.clone();
         mapping.add_missing(fields);
+        if self.room().is_some() && mapping.num_fields() as u64 > self.max_fields() {
+            return Err(Error::Conflict("other fields were added first".into()));
+        }
         self.replace_mapping(mapping).map(|()| true)
     }
 
@@ -275,17 +286,18 @@ const LONGEST_FOLDER: usize = 255;
 
 /// The folder that holds the files of an index, in the bucket and on disk.
 /// Letters, digits, `-`, `_` and `.` stand for themselves and every other
-/// byte is written as `=` and two hexadecimal digits. Two names never get the
-/// same folder, not even where case or Unicode normalization make no
-/// difference.
+/// byte is written as `=` and two hexadecimal digits. So is a dot at the
+/// start, since many programs pass over files whose names begin with one.
+/// Two names never get the same folder, not even where case or Unicode
+/// normalization make no difference.
 pub fn index_folder(name: &str) -> Cow<'_, str> {
     let is_plain = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.');
-    if name.bytes().all(is_plain) {
+    if name.bytes().all(is_plain) && !name.starts_with('.') {
         return Cow::Borrowed(name);
     }
     let mut out = String::with_capacity(name.len() * 3);
-    for b in name.bytes() {
-        match is_plain(b) {
+    for (i, b) in name.bytes().enumerate() {
+        match is_plain(b) && (i > 0 || b != b'.') {
             true => out.push(b.into()),
             false => {
                 let _ = write!(out, "={b:02x}");
@@ -327,10 +339,9 @@ pub fn validate_index_name(name: &str) -> Result<()> {
         "must not be '.' or '..'".into()
     } else if name.chars().any(char::is_uppercase) {
         "must be lowercase".into()
-    } else if name.starts_with('.') || name.chars().any(char::is_control) {
-        // Stricter than Elasticsearch, where these names belong to the
-        // system.
-        "must not start with '.' or contain control characters".into()
+    } else if name.chars().any(char::is_control) {
+        // Stricter than Elasticsearch.
+        "must not contain control characters".into()
     } else if index_folder(name).len() > LONGEST_FOLDER {
         format!("index name is too long, it takes more than {LONGEST_FOLDER} bytes to write in ASCII")
     } else {
@@ -362,13 +373,17 @@ mod tests {
             ("e\u{301}", "e=cc=81"),
             ("a=2fb", "a=3d2fb"),
             ("%2e%2e", "=252e=252e"),
+            (".logs", "=2elogs"),
+            ("...", "=2e.."),
         ] {
             assert!(validate_index_name(good).is_ok(), "{good}");
             assert_eq!(index_folder(good), folder);
             assert_eq!(index_in_folder(folder).as_deref(), Some(good));
         }
-        for other in ["", "..", "a=2Fb", "a=2fb", "a=61", "a=", "a=e4", "é", "Logs", "a=2", "a=+f", "=2e=2e"]
-        {
+        for other in [
+            "", "..", "a=2Fb", "a=2fb", "a=61", "a=", "a=e4", "é", "Logs", "a=2", "a=+f", "=2e=2e", "=2e.",
+            "=2e", ".logs",
+        ] {
             assert_eq!(index_in_folder(other), None, "{other}");
         }
         let too_long = "a".repeat(256);
@@ -379,7 +394,7 @@ mod tests {
             "É",
             "_logs",
             "-logs",
-            ".logs",
+            ".",
             "..",
             "lo gs",
             "logs/x",
