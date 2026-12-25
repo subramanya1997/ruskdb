@@ -11,6 +11,7 @@ use super::bucket::prefix::Prefixes;
 use super::bucket::range::Ranges;
 use super::bucket::rare::RareTerms;
 use super::bucket::sampler::{RandomSampler, Sampler};
+use super::bucket::significant::Significant;
 use super::bucket::single::Single;
 use super::bucket::terms::Terms;
 use super::bucket::variable::VariableHistogram;
@@ -55,6 +56,8 @@ pub(crate) const KINDS: &[&str] = &[
     "range",
     "rare_terms",
     "sampler",
+    "significant_terms",
+    "significant_text",
     "stats",
     "string_stats",
     "sum",
@@ -89,8 +92,6 @@ const MISSING: &[&str] = &[
     "reverse_nested",
     "roaring_bitmap",
     "scripted_metric",
-    "significant_terms",
-    "significant_text",
     "t_test",
     "time_series",
 ];
@@ -133,6 +134,8 @@ pub(crate) fn parse(kind: &str, name: &str, options: &Options<'_>) -> Result<Opt
         "date_histogram" => agg(Histogram::dates(name, options)?),
         "auto_date_histogram" => agg(AutoHistogram::parse(name, options)?),
         "variable_width_histogram" => agg(VariableHistogram::parse(name, options)?),
+        "significant_terms" => agg(Significant::parse(name, options)?),
+        "significant_text" => leaf(Significant::parse_text(name, options)?),
         "multi_terms" => agg(MultiTerms::parse(name, options)?),
         "composite" => agg(Composite::parse(name, options)?),
         "terms" => agg(Terms::parse(name, options)?),

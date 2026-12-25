@@ -10,7 +10,7 @@ use serde_json::Value as Json;
 
 use crate::context::{Context, Global, Globals};
 use crate::cycles;
-use crate::docs::{Host, Lookup, Values};
+use crate::docs::{Host, Lookup, StoredLookup, Values};
 use crate::error::{
     CompileError, Exception, Excerpts, NOWHERE, Result as Ran, ScriptError, exception_name, pointer,
 };
@@ -266,8 +266,16 @@ impl Env {
             _ => Map::new(MapKind::Hash),
         };
         let constants = program.params.iter().map(|name| map.get_str(name).unwrap_or_default()).collect();
-        let globals =
-            Globals { constants, params: Value::Map(map), doc: Value::obj(Lookup), ..Globals::default() };
+        let (doc, stored) = (Value::obj(Lookup), Value::obj(StoredLookup));
+        for name in program.context.lookups().iter().filter(|_| program.puts_lookups) {
+            let lookup = match *name {
+                "_source" => Value::Null,
+                "_fields" => stored.clone(),
+                _ => doc.clone(),
+            };
+            map.put_str(name, lookup);
+        }
+        let globals = Globals { constants, params: Value::Map(map), doc, stored, ..Globals::default() };
         let vm = Vm::new(program.clone(), globals);
         Env { vm, limits: Limits::default(), owner, baseline, state: None, script }
     }
@@ -456,6 +464,23 @@ impl Env {
         self.guarded(|vm| {
             let result = vm.main()?;
             json::to_json(&result)
+        })
+    }
+
+    /// Runs the script of a script field. A list or a set gives several
+    /// values, an array is one.
+    pub fn run_values(&mut self) -> Result<Vec<Json>, Box<ScriptError>> {
+        self.guarded(|vm| {
+            let result = vm.main()?;
+            let is_one = match &result {
+                Value::List(list) => list.is_array(),
+                Value::Map(map) => !map.set,
+                _ => false,
+            };
+            Ok(match json::to_json_or_say_so(&result)? {
+                Json::Array(values) if !is_one => values,
+                value => vec![value],
+            })
         })
     }
 

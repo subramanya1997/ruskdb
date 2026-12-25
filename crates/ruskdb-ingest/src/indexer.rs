@@ -28,7 +28,7 @@ use tokio::task::JoinSet;
 use crate::ids::{Found, SplitLookup};
 use crate::publish::{Change, Expected, NewVersion, Published, Publisher, WrittenIds};
 use crate::update::{Chain, Step, Updates};
-use crate::{DocInput, IngestConfig, Outcome};
+use crate::{DocInput, IngestConfig, Outcome, Together};
 
 /// What an operation does if its id exists, and if not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,6 +160,7 @@ pub(crate) struct Batch {
     pub source_bytes: usize,
     pub time_range: Option<(i64, i64)>,
     pub multi_valued: BTreeSet<String>,
+    pub together: Option<Together>,
     pub ack: Ack,
 }
 
@@ -318,12 +319,13 @@ pub(crate) async fn run(ctx: IndexerContext, mut rx: mpsc::Receiver<Batch>) {
                 {
                     start_commit(&ctx, &permits, &updates, &mut inflight, p).await;
                 }
+                let complete = batch.together.as_ref().is_some_and(Together::is_complete_with_this);
                 if let Err(e) = add(&ctx, &mut pending, batch).await {
                     fail(pending.take(), &e);
                     continue;
                 }
                 let full = pending.as_ref().is_some_and(|p| p.source_bytes >= ctx.config.max_batch_bytes);
-                if !full {
+                if !full && !complete {
                     continue;
                 }
             }

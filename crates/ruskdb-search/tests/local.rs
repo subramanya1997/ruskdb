@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use ruskdb_ingest::{MergeOptions, merge_splits};
+use ruskdb_search::Hit;
 use ruskdb_split::SplitCache;
 use ruskdb_testkit::{LogGenerator, TestCluster, logs_config};
 use serde_json::{Value, json};
@@ -29,6 +30,7 @@ fn queries(generator: &LogGenerator) -> Vec<Value> {
         json!({ "query": { "match_phrase": { "message": format!("{} {}", word(0), word(1)) } } }),
         json!({ "query": { "term": { "level": "error" } }, "sort": [{ "ts": "desc" }] }),
         json!({ "sort": [{ "latency_ms": "asc" }], "size": 5 }),
+        json!({ "sort": [{ "latency_ms": "desc" }], "size": 700 }),
         json!({ "size": 0, "aggs": { "by": { "terms": { "field": "service" } } } }),
         json!({ "query": { "terms": { "status": [500, 503] } }, "size": 0 }),
     ]
@@ -39,8 +41,9 @@ async fn answers(cluster: &TestCluster, queries: &[Value]) -> Vec<Value> {
     let mut out = Vec::new();
     for query in queries {
         let response = cluster.search("logs", query.clone()).await.unwrap();
+        let source = |hit: &Hit| hit.source.as_ref().map(|source| source.get().to_owned());
         let hits: Vec<Value> =
-            response.hits.iter().map(|h| json!([h.id, h.score, h.sort, h.source.is_some()])).collect();
+            response.hits.iter().map(|h| json!([h.id, h.score, h.sort, source(h)])).collect();
         out.push(json!({ "total": response.total, "hits": hits, "aggs": response.aggregations }));
     }
     out

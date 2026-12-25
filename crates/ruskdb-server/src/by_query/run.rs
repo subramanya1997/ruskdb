@@ -1,15 +1,18 @@
 //! Going through the documents that an operation is about.
 
 use std::collections::HashMap;
+use std::convert::Infallible;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Duration;
 
 use parking_lot::Mutex;
 use ruskdb_common::{Error, Result};
+use ruskdb_ingest::Rewriter;
 use ruskdb_search::request::{self, Slice, SortKey};
 use ruskdb_search::{Hit, Scope, SearchRequest, Snapshot, TrackTotal};
 use serde_json::Value;
+use tokio::sync::{OnceCell, Semaphore};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
@@ -20,18 +23,23 @@ use super::write::Written;
 use crate::Node;
 use crate::tasks::{Progress, Task};
 
-/// Documents in a page once several are under way, unless a page is to have
-/// more anyway.
-const LARGE: usize = 10_000;
+/// Documents in a page once all goes well, unless a page is to have more
+/// anyway.
+pub(super) const LARGE: usize = 10_000;
 /// The sources of a page.
-const PAGE_BYTES: usize = 8 << 20;
-/// Pages of one slice that are being written at once.
-const AT_ONCE: usize = 8;
+pub(super) const PAGE_BYTES: usize = 8 << 20;
+/// Large pages that are written together, in one commit if possible.
+const ROUND: u32 = 4;
+/// The same for deletions. Their pages hold little, and each commit writes
+/// anew which documents of a split are deleted.
+const ROUND_OF_DELETIONS: u32 = 10;
+/// Rounds of one slice that are being written at once.
+const AT_ONCE: usize = 2;
 /// Failures that are told one by one, if a page does not have more documents.
 const FAILURES: usize = 1000;
-/// The longest time between two searches before the snapshot is to be held
-/// for longer.
-const PAUSE: Duration = Duration::from_secs(300);
+/// How long the snapshot is held at a time. Operations that need it for a
+/// few minutes only leave nothing behind in the bucket.
+const HOLD: Duration = Duration::from_secs(120);
 
 /// An operation, with how far it has come.
 pub(super) struct Operation {
@@ -41,7 +49,7 @@ pub(super) struct Operation {
     per_second: Mutex<f32>,
     failures: Mutex<Vec<Failure>>,
     timed_out: AtomicBool,
-    cancelled: Mutex<Option<&'static str>>,
+    pub cancelled: Mutex<Option<&'static str>>,
 }
 
 /// A slice of an operation, or all of it.
@@ -108,7 +116,8 @@ impl Operation {
         }
     }
 
-    /// Copies must not end up among what is being copied.
+    /// Copies must have somewhere to go, and not end up among what is being
+    /// copied.
     async fn check_target(&self, node: &Node, snapshot: &Snapshot) -> Result<()> {
         let Kind::Copy(target) = &self.request.kind else { return Ok(()) };
         match node.index_to_write(&target.index, target.goal(), false).await.map(|to| to.index) {
@@ -116,8 +125,9 @@ impl Operation {
                 let reason = format!("reindex cannot write into an index its reading from [{index}]");
                 Err(request::failed(&[reason]))
             }
-            Err(error) if target.require_alias => Err(error),
-            // If there is something wrong with it, every document will say so.
+            Err(error) if target.require_alias || node.is_alias(&target.index).await? => Err(error),
+            // If there is something wrong with the name, every document will
+            // say so.
             _ => Ok(()),
         }
     }
@@ -125,10 +135,24 @@ impl Operation {
     pub async fn run(self: &Arc<Self>, node: Node, task: Arc<Task>) -> Result<Response> {
         let started = Instant::now();
         let scope = Scope { expression: &self.request.indexes, expand: self.request.expand };
-        let snapshot = node.search.snapshot(scope, PAUSE).await?;
+        let snapshot = node.search.snapshot(scope, HOLD).await?;
         self.check_target(&node, &snapshot).await?;
-        let run = Arc::new(Run { node, operation: self.clone(), snapshot, task });
-        let parts = futures::future::join_all(self.slices.iter().map(|part| run.go_through(part))).await;
+        // As many as there are slices, but half of the cores at most.
+        let cores = std::thread::available_parallelism().map_or(1, |cores| cores.get());
+        let run = Arc::new(Run {
+            node,
+            operation: self.clone(),
+            snapshot,
+            task,
+            rewriter: OnceCell::new(),
+            scripts: Semaphore::new(self.slices.len().min(cores.div_ceil(2))),
+            stop_scripts: Arc::default(),
+        });
+        let parts = futures::future::join_all(self.slices.iter().map(|part| run.go_through(part)));
+        let parts = tokio::select! {
+            parts = parts => parts,
+            never = run.keep_snapshot() => match never {},
+        };
         parts.into_iter().collect::<Result<()>>()?;
         Ok(Response {
             took: started.elapsed(),
@@ -159,94 +183,137 @@ pub(super) struct Run {
     pub node: Node,
     pub operation: Arc<Operation>,
     pub snapshot: Snapshot,
-    task: Arc<Task>,
+    pub task: Arc<Task>,
+    /// The script of the operation, once there is a document for it.
+    pub rewriter: OnceCell<Arc<Rewriter>>,
+    /// Turns at running it.
+    pub scripts: Semaphore,
+    pub stop_scripts: Arc<AtomicBool>,
+}
+
+/// Rounds of a slice that are being written.
+#[derive(Default)]
+struct UnderWay {
+    writes: JoinSet<Result<Written>>,
+    docs: u64,
+    /// Whether pages have been written without a failure, or with one.
+    went_well: bool,
+    failed: bool,
 }
 
 impl Run {
     async fn go_through(self: &Arc<Self>, part: &Part) -> Result<()> {
-        let mut writes = JoinSet::new();
-        let result = self.pages(part, &mut writes).await;
+        let mut under_way = UnderWay::default();
+        let result = self.pages(part, &mut under_way).await;
         // Once this is said to be over, nothing more is written.
-        while writes.join_next().await.is_some() {}
+        while let Some(Ok(Ok(written))) = under_way.writes.join_next().await {
+            self.take_in(part, &mut under_way, written);
+        }
+        while under_way.writes.join_next().await.is_some() {}
         part.over.store(true, Relaxed);
         result
     }
 
-    async fn pages(self: &Arc<Self>, part: &Part, writes: &mut JoinSet<Result<Written>>) -> Result<()> {
-        let mut pages = Pages::new(&self.operation.request, part);
+    async fn pages(self: &Arc<Self>, part: &Part, under_way: &mut UnderWay) -> Result<()> {
+        let request = &self.operation.request;
+        let mut pages = Pages::new(request, part);
         let page_size = pages.search.size;
-        // Documents of the pages that are being written.
-        let mut under_way = 0;
-        let (mut went_well, mut failed) = (false, false);
-        // The page that the speed is to be kept to with a pause.
+        // The page after which there is to be a pause, to keep to the speed.
         let mut last: Option<(usize, Instant)> = None;
         loop {
-            let room = part.max_docs.map(|most| most - part.tally.lock().succeeded() - under_way);
+            let room = part.max_docs.map(|most| most - part.tally.lock().succeeded() - under_way.docs);
             let cancelled = self.task.cancelled();
-            let over = pages.over || failed || cancelled.is_some() || room == Some(0);
-            let fast = went_well && !part.throttle.is_on();
-            if over || writes.len() >= if fast { AT_ONCE } else { 1 } {
-                let Some(written) = writes.join_next().await else {
-                    if cancelled.is_some() && !pages.over {
-                        *self.operation.cancelled.lock() = cancelled;
-                    }
-                    return Ok(());
-                };
-                let written = written.map_err(Error::internal)??;
-                under_way -= written.docs as u64;
-                last = Some((written.docs, written.begun));
-                failed |= !written.failures.is_empty();
-                went_well = !failed;
-                self.take_in(part, written);
-                continue;
-            }
-            if let Some((docs, begun)) = last.take()
+            let over = pages.over || under_way.failed || cancelled.is_some() || room == Some(0);
+            if !over
+                && let Some((docs, begun)) = last.take()
                 && part.throttle.is_on()
             {
-                self.pause(part, docs, begun).await?;
+                self.pause(part, docs, begun, under_way).await?;
                 continue;
             }
-            let size = if fast { page_size.max(LARGE) } else { page_size };
-            let size = room.map_or(size, |room| size.min(usize::try_from(room).unwrap_or(size)));
-            let next = async {
-                let turn = self.node.pages.clone().acquire_owned().await.map_err(Error::internal)?;
-                let begun = Instant::now();
-                Ok::<_, Error>((pages.next(self, part, size).await?, begun, turn))
+            let at_once = if under_way.went_well && !request.is_in_order() { AT_ONCE } else { 1 };
+            if over || under_way.writes.len() >= at_once {
+                match under_way.writes.join_next().await {
+                    Some(written) => {
+                        let written = written.map_err(Error::internal)??;
+                        self.take_in(part, under_way, written);
+                        continue;
+                    }
+                    None => {
+                        if cancelled.is_some() && !pages.over {
+                            *self.operation.cancelled.lock() = cancelled;
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+            let slowed = part.throttle.is_on();
+            // At a given speed, commits come often enough by themselves, unless
+            // the next page has to wait for this one.
+            let promptly = !slowed || request.is_in_order();
+            let (size, count) = match &request.kind {
+                _ if slowed || !under_way.went_well => (page_size, 1),
+                Kind::Delete => (page_size.max(LARGE), ROUND_OF_DELETIONS),
+                _ => (page_size.max(LARGE), ROUND),
             };
-            let (hits, begun, turn) = tokio::select! {
+            let next = async {
+                let turns = self.node.pages.clone().acquire_many_owned(count.min(ROUND)).await;
+                let begun = Instant::now();
+                Ok::<_, Error>((
+                    pages.round(self, part, size, count, room).await?,
+                    begun,
+                    turns.map_err(Error::internal)?,
+                ))
+            };
+            let (hits, begun, turns) = tokio::select! {
                 next = next => next?,
                 () = self.task.until_cancelled() => continue,
             };
             if hits.is_empty() {
                 continue;
             }
-            under_way += hits.len() as u64;
+            last = Some((hits.len(), begun));
+            under_way.docs += hits.len() as u64;
             part.tally.lock().batches += hits.len().div_ceil(page_size) as u64;
             let run = self.clone();
-            writes.spawn(async move {
-                let _turn = turn;
-                run.write(hits, begun).await
+            under_way.writes.spawn(async move {
+                let _turns = turns;
+                run.write(hits, promptly).await
             });
         }
     }
 
-    /// Keeps to the speed there is to be, and the snapshot alive meanwhile.
-    async fn pause(&self, part: &Part, docs: usize, begun: Instant) -> Result<()> {
-        let waiting = part.throttle.wait(docs, begun);
-        tokio::pin!(waiting);
+    /// Holds on to the snapshot while nothing is read, however long that is.
+    async fn keep_snapshot(&self) -> Infallible {
         loop {
-            tokio::select! {
-                () = &mut waiting => return Ok(()),
-                () = self.task.until_cancelled() => {
-                    part.throttle.stop();
-                    return Ok(());
-                }
-                () = tokio::time::sleep(PAUSE / 5) => self.node.search.keep_snapshot(&self.snapshot).await?,
-            }
+            tokio::time::sleep(HOLD / 5).await;
+            // Whoever still wants to read is told then.
+            let _ = self.node.search.keep_snapshot(&self.snapshot).await;
         }
     }
 
-    fn take_in(&self, part: &Part, written: Written) {
+    /// Lets as much time pass since a page was begun as its documents are to
+    /// take, while pages are being written. That ends early if one fails.
+    async fn pause(&self, part: &Part, docs: usize, begun: Instant, under_way: &mut UnderWay) -> Result<()> {
+        let waiting = part.throttle.wait(docs, begun);
+        tokio::pin!(waiting);
+        while !under_way.failed {
+            tokio::select! {
+                () = &mut waiting => return Ok(()),
+                () = self.task.until_cancelled() => break,
+                Some(written) = under_way.writes.join_next() => {
+                    self.take_in(part, under_way, written.map_err(Error::internal)??);
+                }
+            }
+        }
+        part.throttle.stop();
+        Ok(())
+    }
+
+    fn take_in(&self, part: &Part, under_way: &mut UnderWay, written: Written) {
+        under_way.docs -= written.docs as u64;
+        under_way.failed |= !written.failures.is_empty();
+        under_way.went_well = !under_way.failed;
         part.tally.lock().add(&written.tally);
         let mut failures = self.operation.failures.lock();
         let room = FAILURES.max(self.operation.request.search.size).saturating_sub(failures.len());
@@ -278,6 +345,26 @@ impl Pages {
         Self { search, seen: 0, total: None, of_index: HashMap::new(), over: false }
     }
 
+    /// The documents of several pages, but no more than there is `room` for.
+    async fn round(
+        &mut self,
+        run: &Run,
+        part: &Part,
+        size: usize,
+        count: u32,
+        room: Option<u64>,
+    ) -> Result<Vec<Hit>> {
+        let mut round = Vec::new();
+        for _ in 0..count {
+            let room = room.map_or(size, |room| usize::try_from(room).unwrap_or(size) - round.len());
+            if self.over || room == 0 {
+                break;
+            }
+            round.extend(self.next(run, part, size.min(room)).await?);
+        }
+        Ok(round)
+    }
+
     async fn next(&mut self, run: &Run, part: &Part, size: usize) -> Result<Vec<Hit>> {
         let request = &run.operation.request;
         if self.total.is_some() {
@@ -302,7 +389,10 @@ impl Pages {
         let mut hits = found.hits;
         hits.truncate(size);
         self.seen += hits.len() as u64;
-        self.over = hits.is_empty() || self.seen >= total;
+        self.over = self.seen >= total;
+        if hits.is_empty() && !self.over {
+            return Err(Error::internal(format!("found {} documents of {total} only", self.seen)));
+        }
         if let Some(last) = hits.last() {
             self.search.search_after = Some(last.sort.clone());
         }

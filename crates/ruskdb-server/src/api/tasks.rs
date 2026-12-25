@@ -203,6 +203,11 @@ pub(super) async fn cancel(
 ) -> ApiResult {
     let id = Id::read(&id)?;
     let waits = strict_flag(&params, "wait_for_completion")?.unwrap_or(false);
+    let is_stubborn = |record: &Record| !record.completed && record.task["cancellable"] == false;
+    if node.find_task(&id).await?.as_ref().is_some_and(is_stubborn) {
+        let reason = format!("task [{id}] doesn't support cancellation");
+        return Ok(Json(node_failure(&id.node, Problem::bad("illegal_argument_exception", reason))));
+    }
     let Some(record) = node.cancel_task(&id).await? else {
         return Ok(Json(node_failure(&id.node, not_found(format!("task [{id}] is not found")))));
     };

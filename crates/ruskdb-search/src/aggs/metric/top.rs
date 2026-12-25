@@ -153,8 +153,11 @@ impl Aggregation for TopHits {
             )));
         }
         let SearchRequest { sort, track_scores, .. } = &self.section;
-        let mapper = binding.builder.mapper();
-        let mut ranking = Ranking::resolve(sort, None, *track_scores, mapper, binding.index, binding.number)?;
+        let Binding { ctx, occasion, number, .. } = *binding;
+        let mut ranking = Ranking::resolve(sort, None, *track_scores, &ctx.builder, occasion, number)?;
+        if ranking.keys.iter().any(ranking::Key::is_worded) {
+            return Err(refused("sorting by the text of a script is not supported in aggregations yet"));
+        }
         // Sort values are shown as they are in here.
         ranking.keys.iter_mut().for_each(|key| key.format = None);
         let shows_scores = sort.is_empty() || *track_scores;
@@ -238,7 +241,7 @@ impl Aggregation for TopMetrics {
                 self.size
             )));
         }
-        let mapper = binding.builder.mapper();
+        let mapper = binding.ctx.builder.mapper();
         let name = &self.sort.field;
         let failed = |why: Error| {
             let cause = match why {
@@ -258,7 +261,8 @@ impl Aggregation for TopMetrics {
             )
         };
         let keys = std::slice::from_ref(&self.sort);
-        let ranking = Ranking::resolve(keys, None, false, mapper, binding.index, binding.number)?;
+        let ranking =
+            Ranking::resolve(keys, None, false, &binding.ctx.builder, binding.occasion, binding.number)?;
         if ranking.keys.iter().any(|key| !key.held.is_number()) {
             return Err(failed(refused("only supported on numeric fields")));
         }
@@ -550,6 +554,7 @@ impl Collector for TopCollector {
             entries.extend(best);
         }
         // All at once, column by column.
+        self.lanes.iter().for_each(Lane::rest);
         for (at, lane) in self.lanes.iter().enumerate().filter(|_| self.shows_sort) {
             let rank = |entry: &Entry| if at == 0 { entry.first } else { entry.rest[at - 1] };
             let ranks: Vec<i128> = entries.iter().map(rank).collect();

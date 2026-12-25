@@ -79,15 +79,19 @@ pub(crate) trait Collector: Send {
 /// Combinations of values the documents of a request may have.
 const MAX_WORK: u64 = 1 << 32;
 
+/// Bytes of documents the collectors of a request may take apart.
+const MAX_READ: u64 = 1 << 30;
+
 /// What all collectors of a request may take together.
 pub(crate) struct Budget {
     bytes: AtomicU64,
     work: AtomicU64,
+    read: AtomicU64,
 }
 
 impl Budget {
     pub fn new() -> Arc<Self> {
-        Arc::new(Self { bytes: AtomicU64::new(0), work: AtomicU64::new(0) })
+        Arc::new(Self { bytes: AtomicU64::new(0), work: AtomicU64::new(0), read: AtomicU64::new(0) })
     }
 
     /// Takes note of as many combinations of values, which a few documents
@@ -97,6 +101,18 @@ impl Budget {
             return Ok(());
         }
         let reason = format!("The documents have more than [{MAX_WORK}] combinations of values");
+        Err(Problem::bad("illegal_argument_exception", reason).into())
+    }
+
+    /// Takes note of as many bytes of documents that are parsed.
+    pub fn read(&self, bytes: usize) -> Result<()> {
+        if self.read.fetch_add(bytes as u64, Relaxed) <= MAX_READ {
+            return Ok(());
+        }
+        let reason = format!(
+            "The documents an aggregation has to parse have more than [{MAX_READ}] bytes. A [sampler] around \
+             it has it look at the best ones only"
+        );
         Err(Problem::bad("illegal_argument_exception", reason).into())
     }
 }

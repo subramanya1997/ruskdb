@@ -106,9 +106,14 @@ impl Problem {
 
     /// What caused it, unless that is told otherwise.
     fn told_cause(&self) -> Option<&Problem> {
-        // Trouble with a query is described by the failed shards alone.
-        let told = |cause: &Problem| self.kind == ALL_SHARDS_FAILED && cause.kind == "query_shard_exception";
-        self.cause.as_deref().filter(|cause| !told(cause))
+        let cause = self.cause.as_deref()?;
+        if self.failed_shards().is_none() {
+            return Some(cause);
+        }
+        // The failed shards say it themselves, and only lack what is at the
+        // bottom of it.
+        let root = cause.root();
+        (!std::ptr::eq(root, cause) || FOREIGN.contains(&cause.kind)).then_some(root)
     }
 
     /// This, having come up while searching the `index` with that uuid.
@@ -139,13 +144,16 @@ impl Problem {
         }
     }
 
+    fn failed_shards(&self) -> Option<&[FailedShard]> {
+        self.details.iter().find_map(|(_, detail)| match detail {
+            Detail::FailedShards(failed) if !failed.is_empty() => Some(failed.as_slice()),
+            _ => None,
+        })
+    }
+
     /// The same, where each index of a search may have its own.
     fn roots(&self) -> Vec<&Problem> {
-        let failed = self.details.iter().find_map(|(_, detail)| match detail {
-            Detail::FailedShards(failed) if !failed.is_empty() => Some(failed),
-            _ => None,
-        });
-        match failed {
+        match self.failed_shards() {
             Some(failed) => failed.iter().map(|shard| shard.reason.root()).collect(),
             None => vec![self.root()],
         }
@@ -299,6 +307,10 @@ mod tests {
         assert_eq!(told["failed_shards"][0]["reason"]["index"], "logs");
         assert_eq!(told["root_cause"][0]["type"], "query_shard_exception");
         assert!(told["caused_by"].is_null());
+        let broken =
+            Problem::bad("query_shard_exception", "no").because(Problem::bad("script_exception", "x"));
+        let told = serde_json::to_value(broken.in_search("logs", "u")).unwrap();
+        assert_eq!(told["caused_by"]["type"], "script_exception");
         let failed = ["a", "b"].map(|index| FailedShard::new(Problem::bad("x", index), index, "u"));
         let failed = Problem::of_shards(failed.to_vec(), "query", "all shards failed");
         let told = serde_json::to_value(failed.with_root()).unwrap();

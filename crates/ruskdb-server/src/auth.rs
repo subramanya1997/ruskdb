@@ -195,6 +195,9 @@ pub fn required_role(method: &Method, path: &str) -> Option<Role> {
         (Some("_reindex" | "_delete_by_query" | "_update_by_query"), _) if *method == Method::POST => {
             return Some(Role::Write);
         }
+        // Reading the lists and results of tasks tells names of indexes and
+        // ids of documents. That is fine for a key that may read everything;
+        // it would not be if keys were limited to some indexes.
         (Some("_tasks"), Some(id)) if *method == Method::POST && id != "_cancel" => {
             return Some(Role::Write);
         }
@@ -257,6 +260,19 @@ fn presented_key(request: &Request) -> Option<&str> {
     (scheme.eq_ignore_ascii_case("bearer") || scheme.eq_ignore_ascii_case("apikey")).then(|| key.trim())
 }
 
+/// What the key that came with a request allows; everything where nobody has
+/// to show one.
+impl<S: Send + Sync> axum::extract::FromRequestParts<S> for Role {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _: &S,
+    ) -> Result<Self, Self::Rejection> {
+        Ok(parts.extensions.get::<Role>().copied().unwrap_or(Role::Admin))
+    }
+}
+
 /// Whether whoever sent a request may create indexes. Writing to one that
 /// does not exist creates it, but only then: a key for writing is no key for
 /// everything there might be.
@@ -317,6 +333,7 @@ pub async fn require_key(State(node): State<Node>, mut request: Request, next: N
     match granted {
         Some(role) if role >= needed => {
             request.extensions_mut().insert(MayCreate(role >= Role::Admin));
+            request.extensions_mut().insert(role);
             next.run(request).await
         }
         Some(_) => {

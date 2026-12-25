@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use ruskdb_common::{Error, Problem, Result};
-use ruskdb_metastore::{Manifest, Metastore};
+use ruskdb_metastore::{Access, Manifest, Metastore};
 use ruskdb_split::{DocMapper, NewFields};
 
 use crate::publish::recreated;
@@ -42,6 +42,10 @@ pub(crate) async fn grow(
             return Err(recreated(index));
         }
         (refused, changed) = (HashMap::new(), false);
+        if let Err(blocked) = manifest.check(Access::ChangeMetadata) {
+            refused.extend(missing.iter().map(|(number, _)| (*number, blocked.clone())));
+            return Err(Error::Conflict(String::new()));
+        }
         let config = &mut manifest.config;
         let before = config.clone();
         let mut added = Vec::new();
