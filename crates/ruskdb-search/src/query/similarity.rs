@@ -59,6 +59,11 @@ impl<'a> FieldStats<'a> {
         };
         Ok(Self { inner, field, docs, tokens })
     }
+
+    /// What a word is worth that so many documents hold.
+    pub fn idf(&self, doc_freq: u64) -> Score {
+        idf(doc_freq, self.docs)
+    }
 }
 
 fn with_value(segment: &SegmentReader, field: Field, name: &str) -> tantivy::Result<u64> {
@@ -164,6 +169,15 @@ impl Similarity {
             }
         }
         Ok(Self::new(total, stats.tokens as Score / stats.docs.max(1) as Score))
+    }
+
+    /// For terms that are the same word.
+    pub fn for_same(stats: &FieldStats<'_>, terms: &[Term]) -> tantivy::Result<Self> {
+        let mut held = 0;
+        for term in terms {
+            held = held.max(stats.doc_freq(term)?);
+        }
+        Ok(Self::new(idf(held, stats.docs), stats.tokens as Score / stats.docs.max(1) as Score))
     }
 
     pub fn new(idf: Score, average: Score) -> Self {

@@ -18,6 +18,7 @@ pub(crate) struct Counter {
 }
 
 /// Where values come from.
+#[allow(clippy::large_enum_variant)] // There is one for each collector.
 enum From {
     One {
         column: Box<Column>,
@@ -36,8 +37,7 @@ impl Counter {
             None => column.bounds().unwrap_or((0, 0)),
         };
         let tally = Tally::new((last - base).saturating_add(1), subs, budget);
-        let from = From::One { column: Box::new(column), allowed, base, fetched: Fetched::default() };
-        Self { tally, from }
+        Self { tally, from: From::One { column: column.into(), allowed, base, fetched: Fetched::default() } }
     }
 
     /// For values of several fields together.

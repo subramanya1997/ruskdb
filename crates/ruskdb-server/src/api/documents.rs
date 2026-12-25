@@ -27,7 +27,7 @@ use super::{ApiError, ApiResult, scripts, settings};
 use crate::Node;
 use crate::auth::MayCreate;
 use crate::counters::Count;
-use crate::streams::{Goal, admit};
+use crate::streams::{Goal, admit, routed};
 
 pub(super) type Params = HashMap<String, String>;
 
@@ -294,8 +294,9 @@ pub(super) async fn look_up(
 ) -> Result<(String, Option<Found>), Error> {
     let params = realtime.map(|realtime| ("realtime".to_string(), realtime.to_string()));
     let params = params.into_iter().collect();
-    let (index, hit) = read(node, index, id, &params, Source::Whole, vec!["*".into()]).await?;
-    let reading = Reading { version, routing, ..Reading::default() };
+    let mut reading = Reading { version, routing, ..Reading::default() };
+    let stored = vec!["*".into()];
+    let (index, hit) = read(node, index, id, &params, Source::Whole, stored, &mut reading.routing).await?;
     let document = Document::new(node, &index, id, hit.as_ref(), &reading)?;
     let source = document.source.map(|source| source.get().to_string());
     let found = document.version.map(|version| (version, source));
@@ -303,17 +304,21 @@ pub(super) async fn look_up(
     Ok((index, found.map(|(version, source)| Found { version, source, stored })))
 }
 
-/// The index a name stands for, and the document in it.
+/// The index a name stands for, and the document in it. An alias may have a
+/// say in the routing.
 async fn read(
     node: &Node,
-    index: &str,
+    name: &str,
     id: &str,
     params: &Params,
     source: Source,
     stored: Vec<String>,
+    routing: &mut Option<String>,
 ) -> Result<(String, Option<Hit>), Error> {
     let max_staleness = max_staleness(node, params)?;
-    let index = node.metastore.index_to_read(index, node.config.search.manifest_staleness).await?;
+    let index = node.metastore.index_to_read(name, node.config.search.manifest_staleness).await?;
+    let own = node.metastore.routing_of(name, node.config.search.manifest_staleness).await?;
+    *routing = routed(name, own.as_ref(), routing.take())?;
     let ids = vec![id.to_string()];
     let doing = node.doing(&index, None);
     let force_synthetic_source = strict_flag(params, "force_synthetic_source")?.unwrap_or(false);
@@ -333,9 +338,9 @@ pub(super) async fn get(
     Path((index, id)): Path<(String, String)>,
     Query(params): Query<Params>,
 ) -> ApiResult<Response> {
-    let reading = Reading::from_params(&params)?;
-    let (index, hit) =
-        read(&node, &index, &id, &params, reading.source(), reading.stored().cloned().collect()).await?;
+    let mut reading = Reading::from_params(&params)?;
+    let (source, stored) = (reading.source(), reading.stored().cloned().collect());
+    let (index, hit) = read(&node, &index, &id, &params, source, stored, &mut reading.routing).await?;
     let document = Document::new(&node, &index, &id, hit.as_ref(), &reading)?;
     let status = if document.found == Some(true) { StatusCode::OK } else { StatusCode::NOT_FOUND };
     Ok((status, Json(document)).into_response())
@@ -347,11 +352,12 @@ pub(super) async fn get_source(
     Path((index, id)): Path<(String, String)>,
     Query(params): Query<Params>,
 ) -> ApiResult<Response> {
-    let reading = Reading { stored: None, ..Reading::from_params(&params)? };
+    let mut reading = Reading { stored: None, ..Reading::from_params(&params)? };
     if !reading.source().is_wanted() {
         return Err(ApiError(validation_failed(&["fetching source can not be disabled".into()])));
     }
-    let (index, hit) = read(&node, &index, &id, &params, reading.source(), Vec::new()).await?;
+    let source = reading.source();
+    let (index, hit) = read(&node, &index, &id, &params, source, Vec::new(), &mut reading.routing).await?;
     // Not of another version than the caller asked for.
     let document = Document::new(&node, &index, &id, hit.as_ref(), &reading)?;
     match document.source {
@@ -509,7 +515,9 @@ async fn get_many(node: &Node, index: Option<&str>, params: &Params, body: &[u8]
     let searches = lookups.into_iter().map(|Lookup { index, source, mut ids, stored }| async move {
         ids.sort_unstable();
         ids.dedup();
-        let index = node.metastore.index_to_read(&index, node.config.search.manifest_staleness).await?;
+        let name = index;
+        let index = node.metastore.index_to_read(&name, node.config.search.manifest_staleness).await?;
+        let own = node.metastore.routing_of(&name, node.config.search.manifest_staleness).await?;
         let (doing, asked) = (node.doing(&index, None), ids.len());
         let stored = stored.into_iter().collect();
         let returned = Returned { source: source.filter(), stored, force_synthetic_source };
@@ -517,7 +525,7 @@ async fn get_many(node: &Node, index: Option<&str>, params: &Params, body: &[u8]
         doing.done(Count::Found, Count::FoundMicros, hits.len() as u64);
         // Looked for in the same time.
         doing.count(Count::Missing, asked.saturating_sub(hits.len()) as u64);
-        Ok((index.into_owned(), hits))
+        Ok((index.into_owned(), own, hits))
     });
     let mut found = Vec::with_capacity(indexes.len());
     let mut searches = futures::stream::iter(searches).buffered(LOOKUPS_AT_ONCE);
@@ -534,9 +542,13 @@ async fn get_many(node: &Node, index: Option<&str>, params: &Params, body: &[u8]
     struct Documents<'a> {
         docs: Vec<Document<'a>>,
     }
-    let docs = wanted.iter().map(|(lookup, id, reading)| {
+    let docs = wanted.iter_mut().map(|(lookup, id, reading)| {
         let document = match &found[*lookup] {
-            Ok((index, hits)) => Document::new(node, index, id, hits.get(id), reading),
+            Ok((index, own, hits)) => routed(&indexes[*lookup], own.as_ref(), reading.routing.take())
+                .and_then(|routing| {
+                    reading.routing = routing;
+                    Document::new(node, index, id, hits.get(id), reading)
+                }),
             Err(error) => Err(error.clone()),
         };
         document.unwrap_or_else(|error| Document {

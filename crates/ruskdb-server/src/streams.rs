@@ -74,16 +74,19 @@ pub(crate) fn admit(name: &str, to: &Destination, doc: &mut DocInput) -> Result<
     if let Some(within) = &to.within {
         check_write(within, doc)?;
     }
-    match (&to.routing, &doc.routing) {
-        (Some(own), Some(given)) if own != given => Err(Error::invalid(format!(
-            "Alias [{name}] has index routing associated with it [{own}], and was provided with routing value \
-             [{given}], rejecting operation"
+    doc.routing = routed(name, to.routing.as_ref(), doc.routing.take())?;
+    Ok(())
+}
+
+/// The routing of a document that is named with the routing `given`, through
+/// an alias that has `own` for all its documents.
+pub(crate) fn routed(alias: &str, own: Option<&String>, given: Option<String>) -> Result<Option<String>> {
+    match (own, given) {
+        (Some(own), Some(given)) if *own != given => Err(Error::invalid(format!(
+            "Alias [{alias}] has index routing associated with it [{own}], and was provided with routing \
+             value [{given}], rejecting operation"
         ))),
-        (Some(own), None) => {
-            doc.routing = Some(own.clone());
-            Ok(())
-        }
-        _ => Ok(()),
+        (own, given) => Ok(given.or_else(|| own.cloned())),
     }
 }
 

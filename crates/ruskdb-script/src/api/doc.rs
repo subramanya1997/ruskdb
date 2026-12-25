@@ -2,6 +2,7 @@
 
 use std::rc::Rc;
 
+use ruskdb_extract::{Found, Kind};
 use serde_json::Value as Json;
 
 use super::Builder;
@@ -10,7 +11,6 @@ use crate::context::Context;
 use crate::docs::{DocField, DocValues, Stored, Values, missing, value_at};
 use crate::elastic::{GeoPoint, show_ip};
 use crate::error::{Result, illegal_argument, null_pointer, throw};
-use crate::grok::Kind;
 use crate::json;
 use crate::map::{Map, MapKind};
 use crate::meter;
@@ -295,10 +295,20 @@ fn extract(_: &mut Vm, a: &[Value]) -> Result {
             })?;
             meter::work(text.as_str().len() * 8);
             meter::reserve(text.as_str().len() * 2)?;
-            let Some(found) = grok.extract(text.as_str()) else { return Ok(Value::Null) };
-            for (name, texts, kind) in found {
-                let mut values =
-                    texts.iter().map(|text| converted(text, kind)).collect::<Result<Vec<_>>>()?;
+            let found = grok
+                .extract(text.as_str())
+                .map_err(|_| throw(types::RUNTIME_EXCEPTION, "grok pattern matching took too many steps"))?;
+            let Some((_, found)) = found else { return Ok(Value::Null) };
+            // A name that captures several times has a list.
+            let mut fields: Vec<(&str, Vec<Value>)> = Vec::new();
+            for Found { name, text, kind } in found {
+                let value = converted(text, kind)?;
+                match fields.iter_mut().find(|(known, _)| *known == name) {
+                    Some((_, values)) => values.push(value),
+                    None => fields.push((name, vec![value])),
+                }
+            }
+            for (name, mut values) in fields {
                 let value = if values.len() == 1 { values.remove(0) } else { Value::list(values) };
                 map.put(Value::str(name), value);
             }
