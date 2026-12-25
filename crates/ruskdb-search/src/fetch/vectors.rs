@@ -11,6 +11,7 @@ use serde_json::{Map, Value};
 use tantivy::{DocId, Searcher, SegmentReader};
 
 use super::columns::Opened;
+use super::features::as_kept;
 use crate::request::{FieldAsked, SearchRequest, SourceFilter};
 use crate::response::single;
 use crate::service::QueryContext;
@@ -22,7 +23,7 @@ const LEAVES_OUT: &str = "mapping.exclude_source_vectors";
 /// Whether a field holds what is too long to be returned without having been
 /// asked for.
 pub(crate) fn is_long(kind: Kind) -> bool {
-    matches!(kind, Kind::DenseVector) || matches!(kind.name(), "sparse_vector" | "rank_features")
+    matches!(kind, Kind::DenseVector | Kind::SparseVector)
 }
 
 /// Which vectors to return, and how.
@@ -30,7 +31,39 @@ pub(crate) fn is_long(kind: Kind) -> bool {
 pub(crate) struct VectorPlan {
     asked: Vec<Asked>,
     /// Those that a source may have as text and that are shown as numbers.
-    spelled_out: Vec<VectorField>,
+    spelled_out: Vec<Spelled>,
+}
+
+#[derive(Debug)]
+enum Spelled {
+    Dense(VectorField),
+    Sparse(Arc<str>),
+}
+
+impl Spelled {
+    fn name(&self) -> &str {
+        match self {
+            Self::Dense(field) => &field.name,
+            Self::Sparse(name) => name,
+        }
+    }
+
+    /// Writes a value the way its field has it. Tells whether it was written
+    /// another way.
+    fn write(&self, value: &mut Value) -> bool {
+        match self {
+            Self::Dense(field) => in_numbers(value, field),
+            Self::Sparse(_) => {
+                let kept = match &*value {
+                    Value::Array(items) => as_kept(&items.iter().collect::<Vec<_>>()),
+                    one => as_kept(&[one]),
+                };
+                let Some(kept) = kept.filter(|kept| kept != value) else { return false };
+                *value = kept;
+                true
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -69,7 +102,10 @@ impl VectorPlan {
         if !named && filter.exclude_vectors.unwrap_or(!as_written) {
             filter.excludes.extend(ctx.long_fields.iter().cloned());
         } else if !as_written {
-            plan.spelled_out = mapper.vectors().to_vec();
+            let sparse = mapper.feature_fields().iter().filter(|field| is_long(field.options.kind));
+            let sparse = sparse.map(|field| Spelled::Sparse(field.name.clone()));
+            let dense = mapper.vectors().iter().cloned().map(Spelled::Dense);
+            plan.spelled_out = dense.chain(sparse).collect();
         }
         Ok((plan, Some(filter).filter(SourceFilter::chooses)))
     }
@@ -106,20 +142,18 @@ impl VectorPlan {
             serde_json::from_str(source.get()).map_err(Error::internal)?;
         let mut changed: Vec<(String, Box<RawValue>)> = Vec::new();
         for (key, raw) in &fields {
-            let inside = |field: &&VectorField| {
-                field
-                    .name
-                    .strip_prefix(key.as_str())
-                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+            let inside = |field: &&Spelled| {
+                let rest = field.name().strip_prefix(key.as_str());
+                rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
             };
-            let here: Vec<&VectorField> = self.spelled_out.iter().filter(inside).collect();
+            let here: Vec<&Spelled> = self.spelled_out.iter().filter(inside).collect();
             if here.is_empty() {
                 continue;
             }
             let mut value: Value = serde_json::from_str(raw.get()).map_err(Error::internal)?;
             let spelled = here.iter().filter(|field| {
-                let path = field.name[key.len()..].trim_start_matches('.');
-                at(&mut value, path).is_some_and(|vector| in_numbers(vector, field))
+                let path = field.name()[key.len()..].trim_start_matches('.');
+                at(&mut value, path).is_some_and(|vector| field.write(vector))
             });
             if spelled.count() > 0 {
                 let value = serde_json::value::to_raw_value(&value).map_err(Error::internal)?;

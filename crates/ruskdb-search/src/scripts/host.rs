@@ -77,6 +77,9 @@ impl Fields {
             };
             return Ok(Some((None, kind)));
         }
+        if let Some(kind) = self.mapper.special(name) {
+            return Err(crate::fetch::no_column(kind));
+        }
         let Some((field, column)) = self.mapper.holder(name) else { return Ok(None) };
         let name = field.name.as_str();
         match Held::of(field).filter(|_| field.fast) {

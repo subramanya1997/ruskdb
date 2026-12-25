@@ -1,5 +1,5 @@
-//! Finding the documents nearest to a vector, ahead of the search that is
-//! about them.
+//! Finding the documents nearest to a vector, and whatever else a query has
+//! to know about all of an index, ahead of the search that is about them.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
 use futures::{FutureExt, StreamExt, TryStreamExt};
+use parking_lot::Mutex;
 use ruskdb_common::{Error, Problem, Result};
 use ruskdb_metastore::{Expand, SplitMeta};
 use serde_json::{Value, json};
@@ -17,7 +18,8 @@ use tantivy::query::Query;
 use super::failures::Stop;
 use super::gather::overlaps;
 use super::{Moment, OpenSplit, Part, QueryContext, Scope, SearchService, join_err};
-use crate::knn::{self, Best, Findings, Found, Given, Knn, Lookup, Nearest, Sought, Unit};
+use crate::features::{Ask, Tally};
+use crate::knn::{self, Best, Findings, Found, Given, Knn, Lookup, Nearest, Needs, Sought, Unit};
 use crate::limits;
 use crate::query::mishap::{Abandoned, Mishap};
 use crate::query::{Built, Clauses, Occasion, calls_stored_scripts, in_filter, narrowed};
@@ -79,18 +81,24 @@ struct Filter {
 }
 
 impl Hunt<'_> {
-    /// Finds what the `knn` clauses in these queries are about, and returns
-    /// what they can be built with. There may be more such clauses in the
-    /// filter of each.
+    /// Finds out what clauses in these queries have to know, and returns what
+    /// they can be built with. There may be more such clauses in the filter
+    /// of each.
     pub fn known<'a>(&'a self, queries: &'a [&'a Value]) -> BoxFuture<'a, Result<Occasion, Stop>> {
         async move {
             let mut known = Findings { size: self.size, ..Findings::default() };
             for dsl in queries.iter().filter(|dsl| knn::mentions(dsl)) {
-                let listed = Arc::default();
+                let listed: Arc<Mutex<Needs>> = Arc::default();
                 let nearest = Clauses::Listed(Arc::clone(&listed));
                 self.built(dsl, &Occasion { nearest, ..self.occasion.clone() }).await?;
                 let needed = std::mem::take(&mut *listed.lock());
-                for knn in needed {
+                for ask in needed.tallies {
+                    if known.tally(&ask).is_none() {
+                        let tally = self.tally(&ask).await?;
+                        known.tallies.push((ask, tally));
+                    }
+                }
+                for knn in needed.nearest {
                     if known.nearest(&knn).is_some() {
                         continue;
                     }
@@ -103,6 +111,41 @@ impl Hunt<'_> {
             Ok(Occasion { nearest: Clauses::Known(Arc::new(known)), ..self.occasion.clone() })
         }
         .boxed()
+    }
+
+    /// What the index says about tokens.
+    async fn tally(&self, ask: &Ask) -> Result<Tally, Stop> {
+        let splits = futures::stream::iter(self.part.manifest.splits.iter().cloned());
+        let concurrency = self.service.inner.config.split_concurrency.max(1);
+        let mut asked = splits.map(|split| self.tally_of(split, ask.clone())).buffer_unordered(concurrency);
+        let mut tally = Tally::default();
+        while let Some(of_split) = asked.try_next().await? {
+            tally.add(&of_split);
+        }
+        Ok(tally)
+    }
+
+    async fn tally_of(&self, split: SplitMeta, ask: Ask) -> Result<Tally> {
+        let mishap = &self.occasion.mishap;
+        mishap.look_at(Instant::now());
+        if mishap.is_set() {
+            return Ok(Tally::default());
+        }
+        let (service, ctx) = (self.service, self.ctx.clone());
+        let schema = ctx.builder.mapper().schema();
+        let index = &self.part.manifest.config.name;
+        let open = service.reader(index, &split, schema, &AtomicUsize::new(0)).await?;
+        if open.directory.is_local() {
+            let work = move || Tally::of(&open.searcher, ctx.builder.mapper(), &ask, None);
+            return service.compute(work).await?;
+        }
+        let turn = service.remote_turn().await?;
+        let inner = service.inner.clone();
+        let tally = tokio::task::spawn_blocking(move || {
+            let _turn = turn;
+            Tally::of(&open.searcher, ctx.builder.mapper(), &ask, Some(&inner.io_pool))
+        });
+        tally.await.map_err(join_err)?
     }
 
     async fn built(&self, dsl: &Value, occasion: &Occasion) -> Result<Built, Stop> {

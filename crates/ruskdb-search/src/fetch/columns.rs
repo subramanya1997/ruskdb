@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
-use ruskdb_common::{DOC_COUNT, Kind, MODE_FIELD, Problem, Result};
+use ruskdb_common::{DOC_COUNT, Kind, MODE_FIELD, Problem, Result, glob};
 use ruskdb_dates::DateFormat;
 use ruskdb_geo::Point;
 use ruskdb_split::{
@@ -128,6 +128,10 @@ impl ColumnAsked {
                 return Ok(vec![Self { same: Some(same.to_owned()), ..Self::of_series(name) }]);
             }
             _ => {}
+        }
+        let mut features = mapper.feature_fields().iter().filter(|field| glob(&asked.name, &field.name));
+        if let Some(field) = features.next() {
+            return Err(illegal(super::features::no_column(field.options.kind)).into());
         }
         let mut columns = Vec::new();
         for (field, name, column) in mapper.holders(&asked.name) {

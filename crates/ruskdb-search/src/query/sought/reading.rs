@@ -7,7 +7,7 @@ use tantivy::Term;
 use tantivy::query::{
     AllQuery, BooleanQuery, EmptyQuery, Occur, PhrasePrefixQuery, PhraseQuery, Query, TermQuery,
 };
-use tantivy::schema::Type;
+use tantivy::schema::{Field, Type};
 
 use super::{How, Leaf, Looks, Node, Numbers, On, Several, Test};
 use crate::fuzzy::{Blended, Near, ScoredFuzzyQuery};
@@ -19,12 +19,13 @@ use crate::query::intervals::Intervals;
 use crate::query::kinds::ColumnPattern;
 use crate::query::pattern::PatternQuery;
 use crate::query::phrases::{Phrase, Place};
-use crate::query::positions::{PositionalQuery, Wanted};
+use crate::query::positions::{PositionalQuery, Shape, Wanted};
 use crate::query::same_word::SameWordQuery;
 use crate::query::scripts::ScriptScoreQuery;
 use crate::query::shingles::{ShingledPhrase, ShingledQuery, ShingledWord};
 use crate::query::similarity::FieldQuery;
 use crate::query::telling::{BegunQuery, BestOf, Boosted, Named};
+use crate::query::typed_shingles::Shingles;
 use crate::term::CachedTermQuery;
 
 pub(super) struct Making<'a> {
@@ -114,6 +115,13 @@ impl<'a> Making<'a> {
                 None => elsewhere(query, known),
             };
         }
+        if let Some(shingles) = query.downcast_ref::<PositionalQuery<Shingles>>().map(PositionalQuery::shape)
+        {
+            return match self.shingles(shingles, named.is_some(), weight, known) {
+                Some(node) => node,
+                None => elsewhere(query, known),
+            };
+        }
         if query.is::<AllQuery>() {
             return Node::Always;
         }
@@ -123,6 +131,32 @@ impl<'a> Making<'a> {
         match self.looks(query, named.is_some()).filter(|looks| !self.is_apart(looks)) {
             Some(looks) => self.leaf(looks, weight),
             None => elsewhere(query, known),
+        }
+    }
+
+    /// Every run of words that a query for shingles finds.
+    fn shingles(&mut self, shingles: &Shingles, named: bool, weight: f32, known: bool) -> Option<Node> {
+        if !self.is_on(shingles.field()?, named) {
+            return None;
+        }
+        let (runs, slop) = shingles.runs();
+        let mut out = Several { known, least: 1, ..Several::default() };
+        for run in runs {
+            let looks = match &run[..] {
+                [(_, only)] => Looks::Word(self.test(only)),
+                _ => {
+                    let places = run.into_iter().map(|(at, word)| (at as i64, self.test(word)));
+                    Looks::Phrase(places.collect(), i64::from(slop))
+                }
+            };
+            if !self.is_apart(&looks) {
+                out.any.push(self.leaf(looks, weight));
+            }
+        }
+        match out.any.len() {
+            0 => None,
+            1 => out.any.pop(),
+            _ => Some(Node::Several(out)),
         }
     }
 
@@ -205,14 +239,16 @@ impl<'a> Making<'a> {
         Some(Node::Several(out))
     }
 
+    fn is_on(&self, asked: Field, named: bool) -> bool {
+        match self.on {
+            On::Field(field) => named || field.field == asked,
+            On::Any(fields) => fields.contains(&asked),
+        }
+    }
+
     /// Whether a word is one of the field.
     fn has(&self, term: &Term, named: bool) -> bool {
-        let is_word = term.value().typ() == Type::Str;
-        is_word
-            && match self.on {
-                On::Field(field) => named || field.field == term.field(),
-                On::Any(fields) => fields.contains(&term.field()),
-            }
+        term.value().typ() == Type::Str && self.is_on(term.field(), named)
     }
 
     /// What a query on one field looks for, if that is the field.
@@ -234,10 +270,7 @@ impl<'a> Making<'a> {
             return has.then(|| Looks::Word(Test::Near(Near::prefix(query.term().clone()))));
         }
         if let Some(query) = query.downcast_ref::<PatternQuery>() {
-            let has = match self.on {
-                On::Field(field) => named || field.field == query.field(),
-                On::Any(fields) => fields.contains(&query.field()),
-            };
+            let has = self.is_on(query.field(), named);
             self.tests += 1;
             return has.then(|| Looks::Word(Test::Like(query.matcher().clone())));
         }
@@ -264,10 +297,7 @@ impl<'a> Making<'a> {
             return self.word(shingled.word(), named);
         }
         if let Some(phrase) = query.downcast_ref::<PositionalQuery<Phrase>>().map(PositionalQuery::shape) {
-            let has = match self.on {
-                On::Field(field) => named || field.field == phrase.field,
-                On::Any(fields) => fields.contains(&phrase.field),
-            };
+            let has = self.is_on(phrase.field, named);
             let place = |place: &Place| (i64::from(place.offset), self.test(&place.words));
             let places: Vec<(i64, Test)> = phrase.places.iter().map(place).collect();
             return has.then_some(Looks::Phrase(places, i64::from(phrase.slop)));
