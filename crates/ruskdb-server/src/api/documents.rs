@@ -27,7 +27,7 @@ use super::{ApiError, ApiResult, scripts, settings};
 use crate::Node;
 use crate::auth::MayCreate;
 use crate::counters::Count;
-use crate::streams::{Goal, check_write};
+use crate::streams::{Goal, admit};
 
 pub(super) type Params = HashMap<String, String>;
 
@@ -749,9 +749,7 @@ async fn write(
     };
     let creates = may_create.0 && matches!(input.action, Action::Create | Action::Index);
     let to = node.index_to_write(&index, goal, creates).await?;
-    if let Some(within) = &to.within {
-        check_write(within, &input)?;
-    }
+    admit(&index, &to, &mut input)?;
     let index = to.index.into_owned();
     let mut items = node.write(&index, vec![input], may_create.0).await?;
     let item = items.pop().ok_or_else(|| Error::internal("ingest returned no result"))?;

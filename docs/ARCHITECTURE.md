@@ -63,6 +63,8 @@ part of milestone 1, not an afterthought.
 <prefix>/indexes/<index>/deletes/<ulid>.del                   # which documents of one split were replaced or deleted
 <prefix>/system/registry/00000000000000000007.json            # what belongs to no single index, one file per version
 <prefix>/system/keys/<id>.json                                # API keys
+<prefix>/system/tasks/{running,done,ended}/...                # tasks nobody waits for, and their results
+<prefix>/system/tasks/{cancel,speed}/...                      # what is asked of tasks that another node runs
 ```
 
 ## Components
@@ -245,8 +247,8 @@ the shape of Elasticsearch with what is true here:
   replicas to assign, since the bucket keeps the copies, so an index is
   `green` whatever `number_of_replicas` says, or `red` if its manifest cannot
   be read.
-- A node knows of no other. `_nodes`, `_cat/nodes` and `_tasks` are about the
-  node that answers, and so are counters: how many documents were written,
+- A node knows of no other. `_nodes` and `_cat/nodes` are about the node that
+  answers, and so are counters: how many documents were written,
   searches run, splits merged or responses taken from the cache. They are kept
   in memory, begin at zero with the node and with every new index, and have to
   be added up over all nodes by whoever wants the total. Sizes and numbers of
@@ -345,8 +347,68 @@ another node's writes at the next refresh. What one request can have returned
 is bounded (10,000 documents and 128 MiB per `_mget`), since naming one
 document many times costs next to nothing.
 
-Documents have no versions or sequence numbers. Responses do not invent any,
-and requests that depend on them are refused.
+Every document has a version and a sequence number, and a write can be made to
+depend on either (`if_seq_no`, `version_type=external`).
+
+### Changing what a query finds
+
+`_delete_by_query`, `_update_by_query` and `_reindex` are one operation: go
+through a snapshot of the source page by page, and write each page like any
+other write.
+
+- **Reading.** The snapshot is a point in time, so an operation comes to each
+  document once and to none that is written meanwhile, its own included. Pages
+  follow the order in which documents are stored, and each begins where the
+  last one ended, without looking at what is before. If files of the snapshot
+  are gone, the operation fails; it never leaves documents out. The snapshot is
+  held for two minutes at a time, so only operations that take longer than a
+  few minutes need a pin in the bucket.
+- **Writing.** Deletions and updates carry the sequence number of the document
+  that was found. If another writer was faster, on whatever node, that is a
+  version conflict and the document stays as it is. They also carry the uuid of
+  the index, so one that was deleted and created again under the same name is
+  not touched, even if the node that writes has not heard of it yet.
+- **Speed.** A write is answered with a commit of its index, so a page at a
+  time would mean a page per commit. The first page is written alone. If all
+  goes well, the next come in rounds of 4 pages, each of up to 10,000
+  documents or 8 MiB, and two rounds are under way at once. A round is one
+  commit, which begins when all of it has arrived instead of waiting for the
+  interval. An operation that stops at a conflict still finishes the rounds
+  under way. All operations of a node together hold 32 pages at most.
+- **Deletions** come in rounds of 10 pages, since every commit writes anew
+  which documents of a split are deleted, at 4 bytes each. Deleting most of a
+  large split therefore writes several times that list. Merging removes both.
+- **Order.** A copy with `sort` is written in that order, one round after the
+  other: of documents that end up with the same id, the last one stays.
+- **`requests_per_second`** is kept by when pages begin, at the page size that
+  was asked for. It can be changed while the operation runs.
+- **`slices`** share the work out by places in the snapshot, and `auto` is 1
+  since an index is one shard. A slice that a client asks for by itself is
+  made by a hash of `_id`, as the others may come from later snapshots.
+- **Scripts** (`by_query/change.rs`) run on a page before any of it is written,
+  on at most half of the cores. A pipeline would have its place there too.
+- **Limits.** `remote` is refused as a host that is not on the list of allowed
+  ones, and so are pipelines. Writes are visible as soon as they are
+  acknowledged, so `refresh` changes nothing.
+
+### Tasks
+
+What takes a while is a task of the node that was asked: the operations above
+and `_forcemerge`. It goes on if the client goes away. If nobody is to wait for
+it (`wait_for_completion=false`), any node can tell how it is doing:
+
+- The node writes a record to the bucket before it gives out the id, and again
+  every 5 seconds. The result replaces it, and is kept for 7 days, or until
+  there are 10,000 later ones.
+- `_cancel` and `_rethrottle` sent to another node are left in the bucket, where
+  the one that runs the task finds them within 5 seconds.
+- A node that is told to stop, by SIGTERM or Ctrl-C, ends its tasks first. What
+  they have done so far is their result. One that stops without a word leaves
+  a record that nobody renews, and after a minute the task counts as failed.
+  That minute is measured by the clocks of two nodes. No other node takes a
+  task over: whoever sent it has to send it again.
+- `_tasks` lists all tasks of the node that answers, and of the others those
+  that have a record.
 
 ### Split format
 
@@ -444,6 +506,17 @@ they did not exist.
 - `text` with `doc_values`: the words in the index and the whole text in a
   column, to sort and to group by. Without `index`, terms and patterns are
   compared with the whole text.
+- `integer_range`, `long_range`, `float_range`, `double_range`, `date_range`
+  and `ip_range`: a column for each end, the second one named like the field
+  with `..to` behind it. Ends that a range leaves out are taken off before, so
+  what comes back always includes both. A query looks at the columns of the
+  documents the rest of the query leaves, and passes over splits whose ranges
+  are all elsewhere; there is no index to find ranges by. `histogram` and
+  `date_histogram` count a document once in each bucket that its ranges touch.
+  A range in more buckets than an answer may have is refused, as is one
+  without an end unless there are `hard_bounds`. A range cannot have both `gt`
+  and `gte`: which of them came last, and would win in Elasticsearch, is not
+  known here.
 
 ### What is kept of a source
 
@@ -563,6 +636,13 @@ document by document.
   right before the commit, so it sees the document as it then is. If another
   writer was faster, the script runs again. All scripts of one request may
   take 30 seconds together.
+- **Searches** take scripts as a query, for scores (`script_score`, rescoring),
+  for sorting and for fields of the hits. A script is compiled once per
+  request and bound to its columns once per segment. It runs only on documents
+  that everything else in the query has let through, never on deleted ones.
+  Scripted searches give their core back now and then, and end with the
+  request's timeout, its cancellation or the client's leaving. The first error
+  of a script ends the search and is what the request answers.
 - **Regular expressions** run on the `regex` crate, in linear time. Lookaround,
   back references, possessive quantifiers and atomic groups are refused when
   the script is compiled.
@@ -664,6 +744,7 @@ traffic it unlocks:
 - Index management: create, get, delete, open and close, mappings, settings,
   blocks, aliases, templates, data streams, rollover, copies.
 - Ingest: `_bulk`, `_doc`, `_create`, `_update`.
+- By query: `_delete_by_query`, `_update_by_query`, `_reindex`, `_tasks`.
 - Single documents: `_doc`, `_source`, `_mget`.
 - Stored scripts: `_scripts`, `_script_context`, `_script_language`.
 - Search: `match`, `match_phrase`, `term`, `terms`, `range`, `bool`,

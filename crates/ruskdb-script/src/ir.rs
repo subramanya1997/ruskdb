@@ -262,6 +262,8 @@ pub(crate) struct Program {
     pub uses: Uses,
     /// Whether `_source` has to be put into `params` before a run.
     pub puts_source: bool,
+    /// Whether `params` needs the other ways to the document as well.
+    pub puts_lookups: bool,
 }
 
 /// What a script asks the host for.

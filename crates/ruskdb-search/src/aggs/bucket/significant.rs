@@ -118,7 +118,7 @@ impl Aggregation for Significant {
     fn bind(&self, binding: &Binding<'_>, agg: &Agg) -> Result<Box<dyn Bound>> {
         if let Some(query) = &self.background {
             // Told now if it cannot be understood.
-            binding.ctx.builder.build_at(query, binding.now)?;
+            binding.ctx.builder.build_on(query, binding.occasion)?;
         }
         let name = self.source.field.as_deref().unwrap_or_default();
         let field_type = binding.ctx.builder.mapper().field(name).map(|(_, field_type)| field_type);

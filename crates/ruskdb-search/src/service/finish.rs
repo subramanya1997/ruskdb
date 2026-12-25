@@ -1,11 +1,12 @@
 //! Putting together what the indexes of a search have found.
 
-use std::collections::{BTreeMap, HashMap};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::Instant;
 
-use ruskdb_common::{Error, FailedShard, Problem, Result};
+use ruskdb_common::{Error, FailedShard, Kind, Problem, Result};
 use ruskdb_split::SplitNumbers;
 use serde_json::{Value, json};
 
@@ -15,8 +16,8 @@ use super::{Moment, OpenSplit, Part, SearchService, join_err};
 use crate::aggs;
 use crate::fetch::{Fetcher, Opened};
 use crate::profile::Step;
-use crate::ranking::{PLACE_BITS, Ranking, SortValue};
-use crate::request::{SearchRequest, TrackTotal};
+use crate::ranking::{PLACE_BITS, Ranking, SortValue, is_fraction};
+use crate::request::{NumericType, SearchRequest, TrackTotal};
 use crate::response::{Hit, SearchResponse, SearchStats};
 use crate::top::{self, Candidate};
 
@@ -53,12 +54,13 @@ impl SearchService {
         if parts.len() > 1 && in_order(request, moment) {
             return self.search_in_turn(parts, request, moment).await;
         }
+        let request = &*self.comparable(parts, request, moment)?;
         let (found, failures) = match self.gather_all(parts, request, aggs, moment).await? {
             All::Done(response) => return Ok(*response),
             All::Gathered(found, failures) => (found, failures),
         };
         let mut response = self.finish(parts, found, request, aggs, moment).await?;
-        response.failures = failures;
+        response.failures.extend(failures);
         response.took = moment.started.elapsed();
         Ok(response)
     }
@@ -75,24 +77,10 @@ impl SearchService {
         let numbered = parts.iter().enumerate();
         let searches =
             numbered.map(|(number, part)| self.gather((number, part), request, aggs, single, moment));
-        let mut found = Vec::with_capacity(parts.len());
-        let mut failures = Vec::new();
+        let (mut found, mut failures) = (Vec::with_capacity(parts.len()), Vec::new());
         for (outcome, part) in futures::future::join_all(searches).await.into_iter().zip(parts) {
-            match outcome {
-                Ok(Outcome::Done(response)) => return Ok(All::Done(response)),
-                Ok(Outcome::Gathered(gathered)) => {
-                    if gathered.timed_out && request.all_or_nothing {
-                        let late = Problem::new(429, "search_timeout_exception", "Time exceeded");
-                        let index = &part.manifest.config.name;
-                        failures.push(FailedShard::new(late, index, &part.manifest.uuid));
-                    }
-                    found.push(*gathered);
-                }
-                Err(Stop::Request(error)) => return Err(error),
-                Err(Stop::Index(problem)) => {
-                    let index = &part.manifest.config.name;
-                    failures.push(FailedShard::new(problem, index, &part.manifest.uuid));
-                }
+            if let Some(response) = sort_out(outcome, part, request, &mut found, &mut failures)? {
+                return Ok(All::Done(response));
             }
         }
         failures::check(&failures, parts.len(), request.all_or_nothing)?;
@@ -126,6 +114,46 @@ impl SearchService {
         Ok(comparison)
     }
 
+    /// The request with whole numbers of one index and fractions of another
+    /// both sorted by as fractions, so that the last value of a page means the
+    /// same to each.
+    fn comparable<'a>(
+        &self,
+        parts: &[Part],
+        request: &'a SearchRequest,
+        moment: Moment<'_>,
+    ) -> Result<Cow<'a, SearchRequest>> {
+        let mut request = Cow::Borrowed(request);
+        if parts.len() < 2 {
+            return Ok(request);
+        }
+        for at in 0..request.sort.len() {
+            let key = &request.sort[at];
+            if key.numeric_type.is_some() {
+                continue;
+            }
+            let mut kinds = HashSet::new();
+            for part in parts.iter().filter(|part| part.gone.is_none()) {
+                let ctx = self.context(&part.manifest)?;
+                let kind = match ctx.builder.mapper().mapped(&key.field) {
+                    Some(field) => Some(field.kind),
+                    None => key.unmapped_type.as_deref().and_then(Kind::parse),
+                };
+                kinds.extend(kind.and_then(is_fraction));
+            }
+            // An index with fractions may have gone since the last page.
+            if !kinds.is_empty()
+                && matches!(moment.after.and_then(|after| after.get(at)), Some(SortValue::Double(_)))
+            {
+                kinds.insert(true);
+            }
+            if kinds.len() > 1 {
+                request.to_mut().sort[at].numeric_type = Some(NumericType::Double);
+            }
+        }
+        Ok(request)
+    }
+
     /// The same for hits that are wanted in the order in which documents are
     /// held, without a total: one index after the other, until there are
     /// enough.
@@ -135,32 +163,30 @@ impl SearchService {
         request: &SearchRequest,
         moment: Moment<'_>,
     ) -> Result<SearchResponse> {
-        let mut found = Vec::new();
-        let mut enough = request.from + request.size;
+        let (mut found, mut failures) = (Vec::new(), Vec::new());
+        let enough = request.from + request.size;
         let after = match (moment.after, request.search_after.as_deref()) {
             (Some([SortValue::Long(after)]), _) => *after,
             (_, Some([after])) => after.as_i64().unwrap_or(0),
             _ => 0,
         };
-        for (number, part) in parts.iter().enumerate().skip((after >> PLACE_BITS).max(0) as usize) {
-            match self.gather((number, part), request, None, false, moment).await {
-                Ok(Outcome::Done(response)) => return Ok(*response),
-                Ok(Outcome::Gathered(gathered)) => {
-                    enough = enough.saturating_sub(gathered.candidates.len());
-                    found.push(*gathered);
-                }
-                Err(Stop::Request(error)) => return Err(error),
-                Err(Stop::Index(problem)) => {
-                    let manifest = &part.manifest;
-                    let failure = FailedShard::new(problem, &manifest.config.name, &manifest.uuid);
-                    failures::check(&[failure], 1, true)?;
-                }
+        let first = (after >> PLACE_BITS).max(0) as usize;
+        for (number, part) in parts.iter().enumerate() {
+            let hits: usize = found.iter().map(|found: &Gathered| found.candidates.len()).sum();
+            if number < first || hits >= enough {
+                // Nothing is wanted of it, and nobody should think that it
+                // is there.
+                failures.extend(part.failure());
+                continue;
             }
-            if enough == 0 {
-                break;
+            let outcome = self.gather((number, part), request, None, false, moment).await;
+            if let Some(response) = sort_out(outcome, part, request, &mut found, &mut failures)? {
+                return Ok(*response);
             }
         }
+        failures::check(&failures, parts.len(), request.all_or_nothing)?;
         let mut response = self.finish(parts, found, request, None, moment).await?;
+        response.failures = failures;
         response.took = moment.started.elapsed();
         Ok(response)
     }
@@ -182,7 +208,6 @@ impl SearchService {
         };
         let Some(first) = gathered.first() else {
             // The expression named no index: nothing matches.
-            response.aggregations = aggs.map(|_| json!({}));
             limit_total(&mut response, request, false);
             return Ok(response);
         };
@@ -228,6 +253,15 @@ impl SearchService {
 
         response.hits = self.fetch_page(&gathered, &page, request.page_bytes, |found| &found.fetcher).await?;
         page.truncate(response.hits.len());
+        let failed = failed_since(&gathered, parts);
+        if !failed.is_empty() {
+            response.failures = failed.iter().map(|(_, failure)| failure.clone()).collect();
+            failures::check(&response.failures, gathered.len(), request.all_or_nothing)?;
+            let is_whole = |(at, _): &Placed| !failed.iter().any(|(failed, _)| failed == at);
+            let mut each = page.iter().map(is_whole);
+            response.hits.retain(|_| each.next().unwrap_or(false));
+            page.retain(is_whole);
+        }
         response.last = page.last().map(|(_, (_, hit))| hit.keys.clone());
         let rankings: Vec<&Ranking> = gathered.iter().map(|found| &found.ranking).collect();
         show_sort_values(&rankings, &page, &mut response.hits);
@@ -263,6 +297,9 @@ impl SearchService {
             let comparison = self.compare(parts, request, aggs.lookups(&merged)?, moment).await?;
             let mut answers = aggs.finish(merged, &bound, &comparison)?;
             self.fetch_for(&mut answers, &gathered).await?;
+            if let Some((_, failure)) = failed_since(&gathered, parts).into_iter().next() {
+                failures::check(&[failure], 1, true)?;
+            }
             let style = aggs::Style { typed: request.typed_keys, total_as_int: request.total_as_int };
             response.aggregations = Some(answers.render(&style));
         }
@@ -310,8 +347,7 @@ impl SearchService {
         let accounts = targets.iter().any(|target| target.fetcher.accounts());
         if targets.iter().all(|target| target.open.directory.is_local()) {
             // Everything is in local memory: one hop, no waiting on anything.
-            let _turn = self.inner.cores.acquire().await.map_err(Error::internal)?;
-            return tokio::task::spawn_blocking(move || {
+            let load = move || {
                 let mut opened = Opened::default();
                 let mut hits = Vec::with_capacity(targets.len());
                 for (at, target) in targets.iter().enumerate() {
@@ -321,33 +357,42 @@ impl SearchService {
                     }
                 }
                 if accounts { account(&targets, hits) } else { Ok(hits) }
-            })
-            .await
-            .map_err(join_err)?;
+            };
+            return self.compute(load).await?;
         }
-        // One task per document: each load is an independent read from the
-        // split, so on a cold cache they wait on the bucket concurrently
-        // instead of one after another.
+        // Each load is an independent read from the split, so on a cold cache
+        // they wait on the bucket concurrently instead of one after another,
+        // as many as may. Of a larger page, documents near each other share a
+        // task. They finish in any order, and a page has no gaps: it ends at
+        // the first that found no room, even if later ones did. After a very
+        // large source that may leave a single hit, which is enough to go on
+        // from.
+        let mut order: Vec<usize> = (0..targets.len()).collect();
+        order.sort_unstable_by_key(|at| (targets[*at].place, targets[*at].hit.doc));
+        let share = targets.len().div_ceil(self.inner.config.max_remote_fetches.max(1));
         let (targets, room) = (Arc::new(targets), Arc::new(room));
-        let fetches = (0..targets.len()).map(|at| {
-            let (targets, room) = (targets.clone(), room.clone());
+        let fetches = order.chunks(share).map(|some| {
+            let (targets, room, some) = (targets.clone(), room.clone(), some.to_vec());
             async move {
                 let turn = self.remote_turn().await?;
                 tokio::task::spawn_blocking(move || {
                     let _turn = turn;
-                    room.load(&targets[at], at == 0, &mut Opened::default())
+                    let mut opened = Opened::default();
+                    let load = |at: usize| Ok((at, room.load(&targets[at], at == 0, &mut opened)?));
+                    some.into_iter().map(load).collect::<Result<Vec<_>>>()
                 })
                 .await
                 .map_err(join_err)?
             }
         });
         let hits = futures::future::try_join_all(fetches).await?;
-        let hits = hits.into_iter().map_while(|hit| hit).collect();
+        let mut hits: Vec<_> = hits.into_iter().flatten().collect();
+        hits.sort_unstable_by_key(|(at, _)| *at);
+        let hits = hits.into_iter().map_while(|(_, hit)| hit).collect();
         if !accounts {
             return Ok(hits);
         }
-        let _turn = self.inner.cores.acquire().await.map_err(Error::internal)?;
-        tokio::task::spawn_blocking(move || account(&targets, hits)).await.map_err(join_err)?
+        self.compute(move || account(&targets, hits)).await?
     }
 
     /// Loads the documents that are part of aggregations.
@@ -413,6 +458,30 @@ impl SearchService {
     }
 }
 
+/// Puts what came out of searching an index with what was found, or with the
+/// failures. Returns the answer if that is it already.
+fn sort_out(
+    outcome: Result<Outcome, Stop>,
+    part: &Part,
+    request: &SearchRequest,
+    found: &mut Vec<Gathered>,
+    failures: &mut Vec<FailedShard>,
+) -> Result<Option<Box<SearchResponse>>> {
+    match outcome {
+        Ok(Outcome::Done(response)) => return Ok(Some(response)),
+        Ok(Outcome::Gathered(gathered)) => {
+            if gathered.timed_out && request.all_or_nothing {
+                let late = Problem::new(429, "search_timeout_exception", "Time exceeded");
+                failures.push(part.failed(late));
+            }
+            found.push(*gathered);
+        }
+        Err(Stop::Request(error)) => return Err(error),
+        Err(Stop::Index(problem)) => failures.push(part.failed(problem)),
+    }
+    Ok(None)
+}
+
 /// Documents the aggregations of one search may return, and the size of
 /// their sources together.
 const MAX_AGGREGATED_HITS: usize = 100_000;
@@ -420,6 +489,19 @@ const MAX_AGGREGATED_BYTES: usize = 128 << 20;
 
 /// Documents of aggregations that are loaded at the same time.
 const HITS_AT_ONCE: usize = 1000;
+
+/// Those of the indexes, by number, in which something has gone wrong while
+/// documents were fetched.
+fn failed_since(gathered: &[Gathered], parts: &[Part]) -> Vec<(usize, FailedShard)> {
+    let failed = gathered.iter().enumerate().filter_map(|(at, found)| {
+        let problem = found.work.0.check().err()?;
+        let index = found.fetcher.index();
+        let part = parts.iter().find(|part| part.manifest.config.name == index);
+        let uuid = part.map(|part| part.manifest.uuid.as_str()).unwrap_or_default();
+        Some((at, FailedShard::new(problem, index, uuid)))
+    });
+    failed.collect()
+}
 
 /// Whether hits come one index after the other, and nothing else is wanted,
 /// not even what is left if an index fails.
@@ -495,14 +577,8 @@ fn account(targets: &[Target], mut hits: Vec<Hit>) -> Result<Vec<Hit>> {
 
 /// Fills in what the hits were ranked by.
 fn show_sort_values(rankings: &[&Ranking], page: &[Placed], hits: &mut [Hit]) {
-    let widened = Ranking::widen(rankings);
     for (hit, (at, (_, candidate))) in hits.iter_mut().zip(page) {
-        let keys = rankings[*at].keys.iter().zip(&candidate.keys).zip(&widened);
-        hit.sort = keys
-            .map(|((key, value), widened)| match value {
-                SortValue::Long(n) if *widened => Value::from(*n as f64),
-                value => key.show(value),
-            })
-            .collect();
+        let keys = rankings[*at].keys.iter().zip(&candidate.keys);
+        hit.sort = keys.map(|(key, value)| key.show(value)).collect();
     }
 }

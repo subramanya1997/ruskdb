@@ -1,6 +1,7 @@
 //! Scripts the way requests ask for them: written out, or by the name they
 //! are stored under.
 
+use std::fmt;
 use std::sync::LazyLock;
 
 use moka::sync::Cache;
@@ -10,6 +11,8 @@ use serde_json::Value as Json;
 use crate::context::Context;
 use crate::env::{Lang, MAX_SOURCE, Script, compile};
 use crate::error::ScriptError;
+use crate::json::from_json;
+use crate::map::MapKind;
 use crate::mustache::{Escape, Template};
 
 /// The language of templates.
@@ -179,6 +182,26 @@ impl Asked {
     }
 }
 
+/// As Elasticsearch names a script where it explains what it has done.
+impl fmt::Display for Asked {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let params = match &self.params {
+            Json::Null => "{}".to_string(),
+            params => from_json(params, MapKind::Hash).to_text().unwrap_or_default(),
+        };
+        match &self.script {
+            Which::Inline(ScriptSource { lang, source, options }) => {
+                let options = shown(options);
+                write!(f, "Script{{type=inline, lang='{lang}', idOrCode='{source}', options={options}")?;
+            }
+            Which::Stored(id) => {
+                write!(f, "Script{{type=stored, lang='null', idOrCode='{id}', options=null")?;
+            }
+        }
+        write!(f, ", params={params}}}")
+    }
+}
+
 fn painless() -> ScriptSource {
     ScriptSource { lang: Lang::Painless.name().into(), ..ScriptSource::default() }
 }
@@ -262,6 +285,21 @@ mod tests {
             problem = *cause;
         }
         problem.reason
+    }
+
+    #[test]
+    fn scripts_are_named_in_explanations() {
+        let shown = |script: Json| Asked::read(&script).unwrap().to_string();
+        let params = serde_json::json!({ "a": { "b": [1, 2.5] }, "s": "x, y", "n": null, "t": true });
+        assert_eq!(
+            shown(serde_json::json!({ "source": "1", "params": params })),
+            "Script{type=inline, lang='painless', idOrCode='1', options={}, params={a={b=[1, 2.5]}, s=x, y, \
+             t=true, n=null}}"
+        );
+        assert_eq!(
+            shown(serde_json::json!({ "id": "x" })),
+            "Script{type=stored, lang='null', idOrCode='x', options=null, params={}}"
+        );
     }
 
     #[test]

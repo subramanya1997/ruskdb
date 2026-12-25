@@ -285,7 +285,7 @@ impl Aggregation for Ranges {
             Of::Addresses => Accepts::Addresses,
         };
         let values = self.source.bind(binding, accepts, self.of.kind())?;
-        let ranges = Arc::new(self.resolve(&values, binding.now)?);
+        let ranges = Arc::new(self.resolve(&values, binding.occasion.now)?);
         Ok(Box::new(BoundRanges { values, ranges }))
     }
 

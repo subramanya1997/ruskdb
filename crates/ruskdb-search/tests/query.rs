@@ -28,6 +28,9 @@ fn unmapped_fields_match_nothing() {
         let query = b.build(&dsl).unwrap_or_else(|e| panic!("{dsl}: {e}"));
         assert!(query.is::<tantivy::query::EmptyQuery>(), "{dsl}: {query:?}");
     }
+    // That says nothing about a field that the text names itself.
+    let named = json!({ "query_string": { "query": "status:500", "fields": ["nope"] } });
+    assert!(!b.build(&named).unwrap().is::<tantivy::query::EmptyQuery>());
 }
 
 #[test]

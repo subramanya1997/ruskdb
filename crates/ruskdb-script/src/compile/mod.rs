@@ -94,6 +94,7 @@ pub(crate) fn compile(source: &Source, context: Context) -> Compiled<Program> {
     statements.dedup();
     let functions = compiler.functions.into_iter().flatten().collect();
     let puts_source = uses.source && !compiler.params_by_name;
+    let puts_lookups = !compiler.params_by_name;
     Ok(Program {
         context,
         formula: None,
@@ -107,6 +108,7 @@ pub(crate) fn compile(source: &Source, context: Context) -> Compiled<Program> {
         statements,
         uses,
         puts_source,
+        puts_lookups,
     })
 }
 
@@ -282,7 +284,7 @@ impl<'a> Compiler<'a> {
             // Its `_source` may be asked for in ways that cannot be seen here.
             Global::Params => {
                 self.program.uses.source |=
-                    !self.params_by_name && self.source.names_source && self.context.reads_documents();
+                    !self.params_by_name && self.source.names_source && !self.context.lookups().is_empty();
             }
             _ => {}
         }

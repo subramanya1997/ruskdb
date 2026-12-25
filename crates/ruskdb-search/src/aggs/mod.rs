@@ -94,7 +94,7 @@ impl Request {
         }
         collect(&aggs, &mut shapes);
         let everything = match binding.filter {
-            Some(filter) => Some(binding.ctx.builder.build_at(filter, binding.now)?.query),
+            Some(filter) => Some(binding.ctx.builder.build_on(filter, binding.occasion)?.query),
             None => None,
         };
         Ok(Bound { request: self.clone(), aggs, everything, shapes, only_index, meters: None })

@@ -16,6 +16,7 @@ pub(crate) mod sampler;
 pub(crate) mod significant;
 pub(crate) mod single;
 mod source_text;
+pub(crate) mod spans;
 pub(crate) mod tally;
 pub(crate) mod terms;
 pub(crate) mod tuple;

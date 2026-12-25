@@ -325,7 +325,7 @@ impl Statistics {
         for (at, vector) in vectors.iter().enumerate() {
             if !schema.get_field_entry(vector.field).has_fieldnorms() {
                 let query = json!({ "exists": { "field": vector.name } });
-                exists.push((at, ctx.builder.build_at(&query, 0)?.query));
+                exists.push((at, ctx.builder.build(&query)?));
             }
         }
         let wanted: Vec<(Field, bool, Vec<String>)> = vectors

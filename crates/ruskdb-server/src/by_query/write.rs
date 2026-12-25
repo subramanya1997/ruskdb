@@ -1,22 +1,23 @@
 //! Writing a page of documents.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use ruskdb_common::{Error, Problem, Result};
-use ruskdb_ingest::{Action, Condition, DocInput, ItemResult, Outcome, PRIMARY_TERM};
+use ruskdb_ingest::{DocInput, ItemResult, Outcome, Terms, Together};
+use ruskdb_metastore::names::Destination;
 use ruskdb_search::Hit;
-use tokio::time::Instant;
 
-use super::request::{Copies, Kind, Routing};
+use super::change::Changes;
+use super::request::{Copies, Kind};
 use super::response::{Failure, Tally};
-use super::run::Run;
+use super::run::{LARGE, Run};
 use crate::api::{describe, replicas};
-use crate::streams::check_write;
+use crate::streams::admit;
 
 /// What has become of a page.
 pub(super) struct Written {
     pub docs: usize,
-    pub begun: Instant,
     pub tally: Tally,
     /// Of version conflicts only those that are to end the operation.
     pub failures: Vec<Failure>,
@@ -33,6 +34,17 @@ impl Written {
         }
     }
 
+    fn fail_all(
+        &mut self,
+        index: &str,
+        ids: impl IntoIterator<Item = Option<String>>,
+        why: &Error,
+        proceed: bool,
+    ) {
+        let cause = describe(why);
+        ids.into_iter().for_each(|id| self.fail(index, id.unwrap_or_default(), cause.clone(), proceed));
+    }
+
     fn fail(&mut self, index: &str, id: String, cause: Problem, proceed: bool) {
         if cause.kind == "version_conflict_engine_exception" {
             self.tally.conflicts += 1;
@@ -45,75 +57,93 @@ impl Written {
 }
 
 impl Run {
-    pub(super) async fn write(&self, hits: Vec<Hit>, begun: Instant) -> Result<Written> {
+    /// `promptly` means without waiting for what others write.
+    pub(super) async fn write(&self, hits: Vec<Hit>, promptly: bool) -> Result<Written> {
+        let mut written = Written { docs: hits.len(), tally: Tally::default(), failures: Vec::new() };
+        let mut hits = hits.into_iter();
+        while hits.len() > 0 && written.failures.is_empty() {
+            let changes = self.change(&mut hits).await?;
+            written.tally.noops += changes.noops;
+            self.write_changes(changes, promptly, &mut written).await;
+        }
+        Ok(written)
+    }
+
+    async fn write_changes(&self, changes: Changes, promptly: bool, written: &mut Written) {
         let request = &self.operation.request;
         let proceed = request.options.proceed;
-        let mut written = Written { docs: hits.len(), begun, tally: Tally::default(), failures: Vec::new() };
-        let target = match &request.kind {
-            Kind::Copy(target) => {
-                let to = self.node.index_to_write(&target.index, target.goal(), request.may_create).await;
-                Some(to.map_err(|error| (target.index.clone(), error)))
-            }
-            _ => None,
-        };
         let mut by_index: BTreeMap<String, Vec<DocInput>> = BTreeMap::new();
-        for hit in hits {
-            let (index, within) = match &target {
-                Some(Ok(to)) => (to.index.to_string(), to.within.as_ref()),
-                Some(Err((index, _))) => (index.clone(), None),
-                None => (hit.index.clone(), None),
-            };
-            let Some(doc) = change(&request.kind, hit)? else {
-                written.tally.noops += 1;
-                continue;
-            };
-            match within.map(|within| (within, check_write(within, &doc))) {
-                Some((within, Err(error))) => {
-                    written.fail(&within.stream, doc.id.unwrap_or_default(), describe(&error), proceed);
+        for (name, docs) in changes.docs {
+            let to = match self.place_of(&name).await {
+                Ok(to) => to,
+                Err(error) => {
+                    let ids = docs.into_iter().map(|doc| doc.id);
+                    written.fail_all(&name, ids, &error, proceed);
+                    continue;
                 }
-                _ => by_index.entry(index).or_default().push(doc),
+            };
+            for mut doc in docs {
+                match admit(&name, &to, &mut doc) {
+                    Ok(()) => by_index.entry(to.index.to_string()).or_default().push(doc),
+                    Err(error) => {
+                        let name = to.within.as_ref().map_or(&name, |within| &within.stream);
+                        written.fail_all(name, [doc.id], &error, proceed);
+                    }
+                }
             }
         }
-        let refused = target.and_then(Result::err).map(|(_, error)| error);
-        let writes = by_index.into_iter().map(|(index, docs)| {
-            let refused = refused.clone();
-            async move {
-                let ids: Vec<String> = docs.iter().filter_map(|doc| doc.id.clone()).collect();
-                let results = match refused {
-                    Some(error) => Err(error),
-                    None => self.write_to(&index, docs).await,
-                };
-                (index, ids, results)
-            }
+        // Several batches are prepared at once, but documents with the same id
+        // could then change places.
+        let most = if request.is_in_order() { usize::MAX } else { LARGE };
+        let writes = by_index.into_iter().flat_map(|(index, docs)| {
+            let together = promptly.then(|| Together::of(docs.len().div_ceil(most)));
+            batches(docs, most).into_iter().map(move |docs| {
+                let (index, together) = (index.clone(), together.clone());
+                async move {
+                    // Those without an id are about to be given one.
+                    let ids: Vec<Option<String>> = docs.iter().map(|doc| doc.id.clone()).collect();
+                    let results = self.write_to(&index, docs, together.as_ref()).await;
+                    (index, ids, results)
+                }
+            })
         });
         for (index, ids, results) in futures::future::join_all(writes).await {
             match results {
                 Ok(results) => {
                     for (id, result) in ids.into_iter().zip(&results) {
-                        written.count(&index, id, result, proceed);
+                        written.count(&index, id.unwrap_or_default(), result, proceed);
                     }
                 }
-                Err(error) => {
-                    let cause = describe(&error);
-                    ids.into_iter().for_each(|id| written.fail(&index, id, cause.clone(), proceed));
-                }
+                Err(error) => written.fail_all(&index, ids, &error, proceed),
             }
         }
-        Ok(written)
     }
 
-    async fn write_to(&self, index: &str, docs: Vec<DocInput>) -> Result<Vec<ItemResult>> {
+    /// The index that is behind a name to write to.
+    async fn place_of(&self, name: &str) -> Result<Destination<'static>> {
         let request = &self.operation.request;
-        if !matches!(request.kind, Kind::Copy(_)) {
-            // Another index of the same name may well have a document with
-            // the same id and the same numbers.
-            let now = self.node.manifest(index).await?;
-            if self.snapshot.uuid_of(index) != Some(now.uuid.as_str()) {
-                return Err(Error::NotFound(format!("index [{index}]")));
-            }
+        match &request.kind {
+            Kind::Copy(target) => self.node.index_to_write(name, target.goal(), request.may_create).await,
+            // Documents that stay where they are.
+            _ => Ok(Destination { index: Cow::Owned(name.to_string()), within: None, routing: None }),
         }
+    }
+
+    async fn write_to(
+        &self,
+        index: &str,
+        docs: Vec<DocInput>,
+        together: Option<&Together>,
+    ) -> Result<Vec<ItemResult>> {
         self.check_copies(index, docs.len()).await?;
-        self.node.write(index, docs, request.may_create).await
+        if let Kind::Copy(_) = self.operation.request.kind {
+            let terms = Terms { uuid: None, together };
+            return self.node.write_on(index, docs, self.operation.request.may_create, terms).await;
+        }
+        // Not to an index that has got the name since, nor to create one.
+        let missing = || Error::NotFound(format!("index [{index}]"));
+        let uuid = Some(self.snapshot.uuid_of(index).ok_or_else(missing)?);
+        self.node.write_on(index, docs, false, Terms { uuid, together }).await
     }
 
     /// There is one copy of the data that anybody here knows of.
@@ -137,32 +167,14 @@ impl Run {
     }
 }
 
-/// What is to be written for a document that was found, if anything is. This
-/// is where a script or a pipeline would have its say.
-fn change(kind: &Kind, hit: Hit) -> Result<Option<DocInput>> {
-    let about = hit.about.ok_or_else(|| Error::internal("a hit without its version"))?;
-    let raw = match (kind.reads_source(), hit.source) {
-        (false, _) => String::new(),
-        (true, Some(source)) => String::from(Box::<str>::from(source)),
-        (true, None) => {
-            return Err(Error::invalid(format!("[{}][{}] didn't store _source", hit.index, hit.id)));
-        }
-    };
-    let as_found = Some(Condition::SeqNo { seq_no: about.seq_no, primary_term: PRIMARY_TERM });
-    let (action, condition, routing) = match kind {
-        Kind::Delete => (Action::Delete, as_found, about.routing),
-        Kind::Update => (Action::Index, as_found, about.routing),
-        Kind::Copy(target) => {
-            let action = if target.create { Action::Create } else { Action::Index };
-            let version = about.version;
-            let condition = target.external.map(|or_equal| Condition::External { version, or_equal });
-            let routing = match &target.routing {
-                Routing::Keep => about.routing,
-                Routing::Discard => None,
-                Routing::Set(routing) => Some(routing.clone()),
-            };
-            (action, condition, routing)
-        }
-    };
-    Ok(Some(DocInput { id: Some(hit.id), raw, action, condition, routing }))
+/// The documents in their order, at most so many in a batch.
+fn batches(docs: Vec<DocInput>, most: usize) -> Vec<Vec<DocInput>> {
+    if docs.len() <= most {
+        return vec![docs];
+    }
+    let (mut docs, mut batches) = (docs.into_iter(), Vec::new());
+    while docs.len() > 0 {
+        batches.push(docs.by_ref().take(most).collect());
+    }
+    batches
 }
