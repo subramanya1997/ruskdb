@@ -434,7 +434,8 @@ impl Inference {
         if as_runtime {
             return Ok(None);
         }
-        let looks_like_one = VECTOR_LENGTHS.contains(&items.len()) && items.iter().all(|item| item.is_f64());
+        let looks_like_one =
+            VECTOR_LENGTHS.contains(&items.len()) && first.is_f64() && items.iter().all(Value::is_number);
         looks_like_one.then(|| FieldMapping::new(Kind::DenseVector).with_dims(items.len(), path)).transpose()
     }
 
