@@ -119,8 +119,14 @@ impl SplitLookup {
         self.open.run_pending_tasks().await;
     }
 
+    /// Whether this node has a copy of the split.
+    pub(crate) fn is_local(&self, index: &str, split: &SplitMeta) -> bool {
+        let local = self.split_cache.as_ref().and_then(|cache| cache.get(index, &split.id));
+        local.is_some_and(|local| local.len() as u64 == split.size_bytes)
+    }
+
     /// Reads every document of the split, deleted or not.
-    async fn searcher(&self, index: &str, split: &SplitMeta) -> Result<Searcher> {
+    pub(crate) async fn searcher(&self, index: &str, split: &SplitMeta) -> Result<Searcher> {
         let open = async {
             let key = split_key(index, &split.id);
             let local = self.split_cache.as_ref().and_then(|cache| cache.get(index, &split.id));
@@ -173,8 +179,8 @@ impl SplitLookup {
     }
 
     /// Remembers a list this node has just written.
-    pub(crate) async fn remember(&self, deletes_id: &str, deleted: DeletedDocs) {
-        self.lists.insert(deletes_id.to_string(), Arc::new(deleted)).await;
+    pub(crate) async fn remember(&self, deletes_id: &str, deleted: Arc<DeletedDocs>) {
+        self.lists.insert(deletes_id.to_string(), deleted).await;
     }
 
     /// The ids of some of the split's documents, sorted.

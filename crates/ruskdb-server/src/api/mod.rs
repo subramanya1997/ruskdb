@@ -2,6 +2,7 @@
 //! endpoints for operations and benchmarking.
 
 mod bulk;
+mod documents;
 mod error;
 mod index;
 mod keys;
@@ -28,6 +29,7 @@ pub fn router(node: Node) -> Router {
         .route("/_cluster/health", get(health))
         .route("/_cat/indices", get(index::cat_indices))
         .route("/_bulk", post(bulk::bulk).put(bulk::bulk))
+        .route("/_mget", get(documents::mget_all).post(documents::mget_all))
         .route("/_search", get(search::search_all).post(search::search_all))
         .route("/_count", get(search::count_all).post(search::count_all))
         .route("/_msearch", get(search::msearch_all).post(search::msearch_all))
@@ -42,9 +44,18 @@ pub fn router(node: Node) -> Router {
         .route("/{index}/_disk_usage", get(keys::disk_usage))
         .route("/{index}", get(index::get_index).put(index::create_index).delete(index::delete_index))
         .route("/{index}/_bulk", post(bulk::bulk_into).put(bulk::bulk_into))
-        .route("/{index}/_doc", post(bulk::index_doc))
-        .route("/{index}/_doc/{id}", post(bulk::index_doc_with_id).put(bulk::index_doc_with_id))
-        .route("/{index}/_create/{id}", post(bulk::create_doc).put(bulk::create_doc))
+        .route("/{index}/_doc", post(documents::index))
+        .route(
+            "/{index}/_doc/{id}",
+            get(documents::get)
+                .post(documents::index_with_id)
+                .put(documents::index_with_id)
+                .delete(documents::delete),
+        )
+        .route("/{index}/_create/{id}", post(documents::create).put(documents::create))
+        .route("/{index}/_update/{id}", post(documents::update))
+        .route("/{index}/_source/{id}", get(documents::get_source))
+        .route("/{index}/_mget", get(documents::mget).post(documents::mget))
         .route("/{index}/_search", get(search::search).post(search::search))
         .route("/{index}/_count", get(search::count).post(search::count))
         .route("/{index}/_stats", get(index::index_stats))

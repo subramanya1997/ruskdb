@@ -8,8 +8,8 @@ Nodes are stateless: memory and local disk are caches. An acknowledged write
 is already in the bucket and already searchable.
 
 **Status: early.** The single-node engine works and is tested. Vector
-search, deleting single documents and multi-node operation are designed but
-not built. See the [roadmap](docs/ROADMAP.md).
+search and multi-node operation are designed but not built. See the
+[roadmap](docs/ROADMAP.md).
 
 ## Try it
 
@@ -59,7 +59,8 @@ returns completions for the last word and a correction for misspelt ones.
 
 - **Indexes**: create, get, delete; `text`, `keyword`, `long`, `double`, `boolean`, `date` fields.
 - **Ingest**: `_bulk` and `_doc`, with per-item errors; request bodies may be gzip or zstd (`Content-Encoding`). Send bulk requests from several connections at once: each waits for its commit, so one stream is far slower than the node.
-- **Replacing documents**: writing an `_id` that exists replaces the document; `create`, `op_type=create` and `/_create/{id}` refuse it with a 409. Reading, deleting or partly updating one document by `_id` is not there yet, and version conditions (`if_seq_no`, `version`) are refused rather than ignored. Send ids as strings: `_bulk` keeps every digit of an id written as a number, but queries round numbers above 2^64 or with an exponent.
+- **Replacing documents**: writing an `_id` that exists replaces the document; `create`, `op_type=create` and `/_create/{id}` refuse it with a 409. Send ids as strings: `_bulk` keeps every digit of an id written as a number, but queries round numbers above 2^64 or with an exponent.
+- **Single documents**: `GET` and `HEAD` of `/{index}/_doc/{id}` and `/{index}/_source/{id}`, `_mget`, `DELETE /{index}/_doc/{id}`, and `POST /{index}/_update/{id}` with `doc`, `upsert`, `doc_as_upsert`, `detect_noop` and `_source`; `delete` and `update` in `_bulk`. An update never overwrites what another writer changed in between, on this node or another. An `_mget` returns up to 10,000 documents and 128 MiB. A read sees everything acknowledged by any node, which costs one small request to the bucket; `realtime=false` saves it and may miss the last seconds of other nodes. Documents have no versions, so responses lack `_version` and `_seq_no`, and conditions on them (`if_seq_no`, `version`) are refused rather than ignored. Scripts are not supported.
 - **Import from Elasticsearch**: `scripts/es-import.py` exports indexes and loads them, reducing the mapping to the supported field types.
 - **Queries**: `match`, `multi_match` (field boosts as `name^3`; best, most, phrase and prefix types), `match_phrase` with `slop`, `match_phrase_prefix`, `term`, `terms`, `ids`, `range`, `exists`, `prefix`, `wildcard`, `regexp`, `fuzzy`, `bool`, `dis_max`, `constant_score`, `query_string`; `boost`, `fuzziness` and `minimum_should_match` where Elasticsearch has them.
 - **Typo tolerance that ranks**: a misspelt word scores like the indexed words it stands for, lower per edit, so exact matches come first.
@@ -72,7 +73,7 @@ returns completions for the last word and a correction for misspelt ones.
 - **Aggregations**: `terms`, `histogram`, `date_histogram`, `range`, `avg`, `sum`, `min`, `max`, `stats`, percentiles.
 - **Storage**: one object per split, opened in a single request; time-range pruning from the manifest; background compaction.
 - **Typing help**: `_suggest` completions and corrections, fuzzy `match`, `match_bool_prefix`.
-- **Access control**: API keys with read, write and admin roles, stored hashed in the bucket.
+- **Access control**: API keys with read, write and admin roles, stored hashed in the bucket. Deleting and updating documents takes the write role, deleting an index the admin role.
 - **No bucket reads on the query path**: the newest splits that fit are kept on local disk and memory-mapped (`--disk-cache-mb`, 8 GiB by default; 0 turns it off), the rest go through a memory cache, and manifests are refreshed in the background.
 - **Hit counts as in Elasticsearch**: exact up to 10,000 by default, `"track_total_hits": true` for exact totals.
 - **Built for many requests on few cores**: repeated searches are answered from a response cache until an index they searched changes (`--result-cache-mb`); where each term's postings are, what a misspelt word expands to and aggregations over a whole split are remembered; hits are filtered and highlighted without parsing the whole stored document; `--search-threads` bounds the cores searches use. `cargo run --release -p ruskdb-bench --bin loadtest` sends searches at a fixed rate and reports percentiles.

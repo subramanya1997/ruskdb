@@ -1,4 +1,4 @@
-//! Document ingest: `_bulk` and single-document indexing.
+//! `_bulk`: writing, deleting and updating many documents in one request.
 
 use std::collections::HashMap;
 use std::time::Instant;
@@ -6,54 +6,28 @@ use std::time::Instant;
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
 use ruskdb_common::Error;
-use ruskdb_ingest::{DocInput, ItemResult, Outcome};
-use serde::Deserialize;
+use ruskdb_ingest::{Action, DocInput};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use serde_json::value::RawValue;
-use serde_json::{Value, json};
 
-use super::error::classify;
-use super::{ApiError, ApiResult};
+use super::ApiResult;
+use super::documents::{Params, Source, Written, check_id, parse_update, refuse_versions, wants_create};
 use crate::Node;
 
-/// What became of one document: its id, the HTTP status, and either the
-/// `result` or the error to report.
-struct Item {
-    id: String,
-    status: u16,
-    outcome: Result<&'static str, Value>,
-}
-
-impl Item {
-    fn new(result: ItemResult) -> Self {
-        let error = |kind: &str| Err(json!({ "type": kind, "reason": result.error }));
-        let (status, outcome) = match result.outcome {
-            Outcome::Created => (201, Ok("created")),
-            Outcome::Updated => (200, Ok("updated")),
-            Outcome::Exists => (409, error("version_conflict_engine_exception")),
-            Outcome::Invalid => (400, error("mapper_parsing_exception")),
-        };
-        Self { id: result.id, status, outcome }
-    }
-
-    fn failed(id: Option<String>, error: &Error) -> Self {
-        let (status, kind) = classify(error);
-        let error = json!({ "type": kind, "reason": error.to_string() });
-        Self { id: id.unwrap_or_default(), status: status.as_u16(), outcome: Err(error) }
-    }
-}
-
 /// One parsed bulk action, or why it could not be accepted.
-struct Action {
+struct Item {
     op: &'static str,
     index: String,
+    /// How much to return of the document an update leaves.
+    source: Source,
     /// Taken when the document is handed to its index.
-    doc: Option<Result<DocInput, Item>>,
+    input: Option<Result<DocInput, Written>>,
 }
 
 /// What the actions of a bulk request may say about a document. Most of it
-/// means nothing here, and `wants_create` refuses what cannot be honoured.
+/// means nothing here, and `refuse_versions` stops what cannot be honoured.
 const BULK_OPTIONS: &[&str] = &[
     "_id",
     "_if_primary_term",
@@ -78,38 +52,9 @@ const BULK_OPTIONS: &[&str] = &[
     "version_type",
 ];
 
-/// Longest `_id` in bytes, as in Elasticsearch.
-const MAX_ID_BYTES: usize = 512;
-
-/// Whether the options of a write (parameters of the URL, or of a bulk
-/// action) ask for the document to be created only. Options that make a
-/// write depend on the version of the document are refused: ignoring them
-/// would overwrite what the caller meant to protect.
-fn wants_create(option: impl Fn(&str) -> Option<String>) -> Result<bool, Error> {
-    for name in ["if_seq_no", "if_primary_term", "version", "version_type"] {
-        if option(name).is_some() || option(&format!("_{name}")).is_some() {
-            return Err(Error::invalid(format!("[{name}] is not supported: documents have no versions")));
-        }
-    }
-    match option("op_type").as_deref() {
-        None | Some("index") => Ok(false),
-        Some("create") => Ok(true),
-        Some(other) => Err(Error::invalid(format!("[op_type] must be [index] or [create], not [{other}]"))),
-    }
-}
-
-fn check_id(id: &str) -> Result<(), Error> {
-    if id.is_empty() {
-        return Err(Error::invalid("[_id] must not be empty"));
-    }
-    if id.len() > MAX_ID_BYTES {
-        return Err(Error::invalid(format!(
-            "[_id] is too long: {} bytes, and at most {MAX_ID_BYTES} are allowed",
-            id.len()
-        )));
-    }
-    Ok(())
-}
+/// Spellings that Elasticsearch has given up. For the actions that have been
+/// here longer they are put up with.
+const FORMER_OPTIONS: &[&str] = &["_if_primary_term", "_if_seq_no", "_routing", "_version", "_version_type"];
 
 /// The `_id` of an action line as it was written. Numbers are taken digit by
 /// digit: two that differ must not become the same id by being rounded.
@@ -123,8 +68,9 @@ fn id_as_written(line: &str) -> Option<String> {
     action.into_values().next()?.id.map(|id| id.get().to_string())
 }
 
-/// Parses an NDJSON bulk body into actions, in order.
-fn parse_bulk(body: &str, default_index: Option<&str>) -> Result<Vec<Action>, Error> {
+/// Parses an NDJSON bulk body into actions, in order. `source` is what the
+/// request as a whole wants to see of the documents its updates leave.
+fn parse_bulk(body: &str, default_index: Option<&str>, source: Option<Source>) -> Result<Vec<Item>, Error> {
     let mut actions = Vec::new();
     let mut lines = body.lines().enumerate();
     while let Some((number, line)) = lines.next() {
@@ -148,22 +94,28 @@ fn parse_bulk(body: &str, default_index: Option<&str>) -> Result<Vec<Action>, Er
                 number + 1
             )));
         };
-        // A misspelt [_index] or [_id] would write something else, or
-        // elsewhere, than was meant.
-        if let Some(other) = meta.keys().find(|key| !BULK_OPTIONS.contains(&key.as_str())) {
-            let reason = format!("action on line {} contains an unknown parameter [{other}]", number + 1);
-            return Err(Error::invalid(reason));
-        }
         let op = match op.as_str() {
             "index" => "index",
             "create" => "create",
+            "delete" => "delete",
+            "update" => "update",
             other => {
                 return Err(Error::invalid(format!(
-                    "bulk action [{other}] on line {} is not supported; only index and create are",
+                    "bulk action [{other}] on line {} is none of index, create, delete and update",
                     number + 1
                 )));
             }
         };
+        // A misspelt [_index] or [_id] would write something else, or
+        // elsewhere, than was meant.
+        let unknown = |key: &&String| {
+            !BULK_OPTIONS.contains(&key.as_str())
+                || matches!(op, "delete" | "update") && FORMER_OPTIONS.contains(&key.as_str())
+        };
+        if let Some(other) = meta.keys().find(unknown) {
+            let reason = format!("action on line {} contains an unknown parameter [{other}]", number + 1);
+            return Err(Error::invalid(reason));
+        }
         let index = match meta.get("_index") {
             None | Some(Value::Null) => default_index,
             Some(Value::String(name)) => Some(name.as_str()),
@@ -180,8 +132,12 @@ fn parse_bulk(body: &str, default_index: Option<&str>) -> Result<Vec<Action>, Er
             Some(Value::Number(id)) => Some(id_as_written(line).unwrap_or_else(|| id.to_string())),
             Some(other) => return Err(Error::invalid(format!("invalid _id {other}"))),
         };
-        let Some((_, source)) = lines.next() else {
-            return Err(Error::invalid(format!("action on line {} has no document", number + 1)));
+        let line = match op {
+            "delete" => "",
+            _ => lines
+                .next()
+                .map(|(_, line)| line)
+                .ok_or_else(|| Error::invalid(format!("action on line {} has no document", number + 1)))?,
         };
         // What is wrong with one document does not concern the others.
         let option = |name: &str| match meta.get(name) {
@@ -189,31 +145,64 @@ fn parse_bulk(body: &str, default_index: Option<&str>) -> Result<Vec<Action>, Er
             Some(Value::String(value)) => Some(value.clone()),
             Some(value) => Some(value.to_string()),
         };
-        let create = wants_create(option).and_then(|create| {
+        let parse = || {
             id.as_deref().map_or(Ok(()), check_id)?;
-            Ok(create || op == "create")
-        });
-        let doc = match create {
-            Ok(create) => Ok(DocInput { id, raw: source.to_string(), create }),
-            Err(error) => Err(Item::failed(id, &error)),
+            let needs_id = || {
+                id.clone().ok_or_else(|| Error::invalid(format!("an _id is required for the action [{op}]")))
+            };
+            let input = |action| DocInput { id: id.clone(), raw: line.to_string(), action };
+            Ok(match op {
+                "delete" => {
+                    refuse_versions(option)?;
+                    needs_id()?;
+                    (input(Action::Delete), Source::Nothing)
+                }
+                "update" => {
+                    refuse_versions(option)?;
+                    let source = match meta.get("_source") {
+                        None | Some(Value::Null) => source.clone(),
+                        Some(wanted) => Some(Source::from_json(wanted)?),
+                    };
+                    parse_update(needs_id()?, line, source)?
+                }
+                _ if wants_create(option)? || op == "create" => (input(Action::Create), Source::Nothing),
+                _ => (input(Action::Index), Source::Nothing),
+            })
         };
-        actions.push(Action { op, index, doc: Some(doc) });
+        let (input, source) = match parse() {
+            Ok((input, source)) => (Ok(input), source),
+            Err(error) => (Err(Written::failed(index.clone(), id, &error)), Source::Nothing),
+        };
+        actions.push(Item { op, index, source, input: Some(input) });
     }
     Ok(actions)
 }
 
-async fn run_bulk(node: &Node, body: Bytes, default_index: Option<&str>) -> ApiResult {
+#[derive(Serialize)]
+pub(super) struct BulkResponse {
+    took: u64,
+    errors: bool,
+    /// Each under the name of its action.
+    items: Vec<HashMap<&'static str, Written>>,
+}
+
+async fn run_bulk(
+    node: &Node,
+    body: Bytes,
+    default_index: Option<&str>,
+    params: &Params,
+) -> ApiResult<Json<BulkResponse>> {
     let started = Instant::now();
     let body = std::str::from_utf8(&body).map_err(|_| Error::invalid("bulk body is not UTF-8"))?;
-    let mut actions = parse_bulk(body, default_index)?;
+    let mut actions = parse_bulk(body, default_index, Source::from_params(params))?;
 
     // Group documents by index, remembering where each came from.
-    let mut outcomes: Vec<Option<Item>> = (0..actions.len()).map(|_| None).collect();
+    let mut outcomes: Vec<Option<Written>> = (0..actions.len()).map(|_| None).collect();
     let mut by_index: HashMap<String, Vec<(usize, DocInput)>> = HashMap::new();
     for (position, action) in actions.iter_mut().enumerate() {
-        match action.doc.take() {
-            Some(Ok(doc)) => by_index.entry(action.index.clone()).or_default().push((position, doc)),
-            Some(Err(item)) => outcomes[position] = Some(item),
+        match action.input.take() {
+            Some(Ok(input)) => by_index.entry(action.index.clone()).or_default().push((position, input)),
+            Some(Err(refused)) => outcomes[position] = Some(refused),
             None => {}
         }
     }
@@ -221,114 +210,52 @@ async fn run_bulk(node: &Node, body: Bytes, default_index: Option<&str>) -> ApiR
     let tasks = by_index.into_iter().map(|(index, docs)| async move {
         let (positions, inputs): (Vec<usize>, Vec<DocInput>) = docs.into_iter().unzip();
         let ids: Vec<Option<String>> = inputs.iter().map(|doc| doc.id.clone()).collect();
-        (positions, ids, node.ingest.write(&index, inputs).await)
+        let result = node.ingest.write(&index, inputs).await;
+        (index, positions, ids, result)
     });
-    for (positions, ids, result) in futures::future::join_all(tasks).await {
+    for (index, positions, ids, result) in futures::future::join_all(tasks).await {
         match result {
             Ok(items) => {
                 for (position, item) in positions.into_iter().zip(items) {
-                    outcomes[position] = Some(Item::new(item));
+                    let source = &actions[position].source;
+                    outcomes[position] = Some(Written::item(index.clone(), item, source));
                 }
             }
             Err(error) => {
                 for (position, id) in positions.into_iter().zip(ids) {
-                    outcomes[position] = Some(Item::failed(id, &error));
+                    outcomes[position] = Some(Written::failed(index.clone(), id, &error));
                 }
             }
         }
     }
 
-    let mut errors = false;
-    let items: Vec<Value> = actions
-        .iter()
+    // Every document was accounted for above.
+    let lost = |index| Written::failed(index, None, &Error::internal("ingest returned no result"));
+    let items: Vec<(&'static str, Written)> = actions
+        .into_iter()
         .zip(outcomes)
-        .map(|(action, outcome)| {
-            // Every document was accounted for above.
-            let Item { id, status, outcome } =
-                outcome.unwrap_or_else(|| Item::failed(None, &Error::internal("ingest returned no result")));
-            let body = match outcome {
-                Ok(result) => {
-                    json!({ "_index": action.index, "_id": id, "result": result, "status": status })
-                }
-                Err(error) => {
-                    errors = true;
-                    json!({ "_index": action.index, "_id": id, "status": status, "error": error })
-                }
-            };
-            json!({ action.op: body })
-        })
+        .map(|(action, outcome)| (action.op, outcome.unwrap_or_else(|| lost(action.index))))
         .collect();
-    Ok(Json(json!({
-        "took": started.elapsed().as_millis() as u64,
-        "errors": errors,
-        "items": items,
-    })))
+    Ok(Json(BulkResponse {
+        took: started.elapsed().as_millis() as u64,
+        errors: items.iter().any(|(_, item)| item.error.is_some()),
+        items: items.into_iter().map(|item| HashMap::from([item])).collect(),
+    }))
 }
 
-pub(super) async fn bulk(State(node): State<Node>, body: Bytes) -> ApiResult {
-    run_bulk(&node, body, None).await
-}
-
-pub(super) async fn bulk_into(State(node): State<Node>, Path(index): Path<String>, body: Bytes) -> ApiResult {
-    run_bulk(&node, body, Some(&index)).await
-}
-
-async fn index_one(
-    node: &Node,
-    index: String,
-    id: Option<String>,
-    create: bool,
+pub(super) async fn bulk(
+    State(node): State<Node>,
+    Query(params): Query<Params>,
     body: Bytes,
-) -> ApiResult<(StatusCode, Json<Value>)> {
-    if let Some(id) = &id {
-        check_id(id)?;
-    }
-    let raw = String::from_utf8(body.to_vec()).map_err(|_| Error::invalid("document is not UTF-8"))?;
-    let item = node
-        .ingest
-        .write(&index, vec![DocInput { id, raw, create }])
-        .await?
-        .pop()
-        .ok_or_else(|| Error::internal("ingest returned no result"))?;
-    let (status, result) = match (item.outcome, item.error) {
-        (Outcome::Created, _) => (StatusCode::CREATED, "created"),
-        (Outcome::Updated, _) => (StatusCode::OK, "updated"),
-        (Outcome::Exists, reason) => return Err(ApiError(Error::Conflict(reason.unwrap_or_default()))),
-        (Outcome::Invalid, reason) => return Err(ApiError(Error::invalid(reason.unwrap_or_default()))),
-    };
-    Ok((status, Json(json!({ "_index": index, "_id": item.id, "result": result }))))
+) -> ApiResult<Json<BulkResponse>> {
+    run_bulk(&node, body, None, &params).await
 }
 
-type Params = Query<HashMap<String, String>>;
-
-pub(super) async fn index_doc(
+pub(super) async fn bulk_into(
     State(node): State<Node>,
     Path(index): Path<String>,
-    Query(params): Params,
+    Query(params): Query<Params>,
     body: Bytes,
-) -> ApiResult<(StatusCode, Json<Value>)> {
-    // Without an id every document is new, so creating is all it can do.
-    let create = wants_create(|name| params.get(name).cloned())?;
-    index_one(&node, index, None, create, body).await
-}
-
-pub(super) async fn index_doc_with_id(
-    State(node): State<Node>,
-    Path((index, id)): Path<(String, String)>,
-    Query(params): Params,
-    body: Bytes,
-) -> ApiResult<(StatusCode, Json<Value>)> {
-    let create = wants_create(|name| params.get(name).cloned())?;
-    index_one(&node, index, Some(id), create, body).await
-}
-
-/// `PUT /{index}/_create/{id}`: only if there is no document with this id.
-pub(super) async fn create_doc(
-    State(node): State<Node>,
-    Path((index, id)): Path<(String, String)>,
-    Query(params): Params,
-    body: Bytes,
-) -> ApiResult<(StatusCode, Json<Value>)> {
-    wants_create(|name| params.get(name).cloned())?;
-    index_one(&node, index, Some(id), true, body).await
+) -> ApiResult<Json<BulkResponse>> {
+    run_bulk(&node, body, Some(&index), &params).await
 }

@@ -149,9 +149,11 @@ Goal: filtered approximate nearest-neighbour search with a cold query in single-
 - [ ] Remove old manifest versions; steady updates of small batches add one each
 - [ ] Clear scratch folders left by a killed process at start, splits whose manifest write failed without an answer, and files of a deleted and recreated index whose removal was cut short
 - [ ] Open splits are remembered by split id alone, so an index copied by copying its folder reads the original's files until a restart; a checksum for a split's `meta.json`
-- [ ] `GET /{index}/_doc/{id}`, `_mget`
-- [ ] Delete by `_id` and by query
-- [ ] `_update` with a partial document, `_seq_no` and conditional writes
+- [x] `GET /{index}/_doc/{id}`, `/{index}/_source/{id}`, `_mget`
+- [x] Delete by `_id`, alone and in `_bulk`
+- [x] `_update` with a partial document and upserts, alone and in `_bulk`, safe against concurrent writers
+- [ ] `_delete_by_query`
+- [ ] `_version`, `_seq_no` and conditional writes
 - [ ] WAL objects: one per node per interval shared by all indexes; ack after one PUT; crash recovery by replay
 - [ ] Queries read the unindexed WAL tail, so splits can be cut every 10-60 s
 - [ ] WAL keys fenced by epoch with put-if-absent
@@ -168,7 +170,8 @@ Goal: filtered approximate nearest-neighbour search with a cold query in single-
 - [x] Compressed responses (gzip, zstd)
 - [ ] Index templates, dynamic mapping, aliases
 - [x] Run Elasticsearch's own REST test suite (`scripts/es-conformance.py`)
-- [ ] Get, delete and update by id, which most of that suite's tests start with
+- [x] Get, delete and update by id
+- [ ] What stops most of that suite's tests now: field types and mapping options that are not supported (about 1,500 of 4,751), creating an index on the first write to it (350), `_refresh` (230), ingest pipelines (190), index templates (180)
 - [ ] `X-Elastic-Product` header, which the official clients insist on
 
 ## M8: Distribution

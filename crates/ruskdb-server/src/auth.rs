@@ -31,7 +31,7 @@ const REFRESH: Duration = Duration::from_secs(30);
 pub enum Role {
     /// Search, count, suggest, and read index metadata.
     Read,
-    /// Everything `Read` can, plus indexing documents.
+    /// Everything `Read` can, plus writing, updating and deleting documents.
     Write,
     /// Everything, including creating and deleting indexes and keys.
     Admin,
@@ -166,8 +166,12 @@ pub fn required_role(method: &Method, path: &str) -> Option<Role> {
         return Some(Role::Admin);
     }
     // `/{index}/_doc/{id}`, where the id may look like anything.
-    if matches!(path.split('/').nth(2), Some("_doc" | "_create")) {
-        return Some(Role::Write);
+    match path.split('/').nth(2) {
+        Some("_doc" | "_source") if matches!(*method, Method::GET | Method::HEAD) => {
+            return Some(Role::Read);
+        }
+        Some("_doc" | "_source" | "_create" | "_update") => return Some(Role::Write),
+        _ => {}
     }
     let last = path.rsplit('/').next().unwrap_or("");
     if last == "_forcemerge" {
@@ -177,7 +181,7 @@ pub fn required_role(method: &Method, path: &str) -> Option<Role> {
         return Some(Role::Write);
     }
     // Searching is a read even though clients send it as POST.
-    if matches!(last, "_search" | "_msearch" | "_count" | "_suggest")
+    if matches!(last, "_search" | "_msearch" | "_mget" | "_count" | "_suggest")
         || matches!(*method, Method::GET | Method::HEAD)
     {
         return Some(Role::Read);
@@ -248,6 +252,14 @@ mod tests {
             (Method::GET, "/_ruskdb/stats"),
             (Method::POST, "/_ui/_msearch"),
             (Method::GET, "/_ui/anything"),
+            (Method::GET, "/logs/_doc/7"),
+            (Method::HEAD, "/logs/_doc/7"),
+            (Method::GET, "/logs/_doc/_bulk"),
+            (Method::GET, "/logs/_source/_forcemerge"),
+            (Method::HEAD, "/logs/_source/7"),
+            (Method::GET, "/_mget"),
+            (Method::POST, "/_mget"),
+            (Method::POST, "/logs/_mget"),
         ] {
             assert_eq!(role(method.clone(), path), Some(Role::Read), "{method} {path}");
         }
@@ -260,7 +272,13 @@ mod tests {
             (Method::PUT, "/logs/_doc/7"),
             (Method::PUT, "/logs/_doc/_forcemerge"),
             (Method::PUT, "/logs/_create/_search"),
-            (Method::GET, "/logs/_doc/7"),
+            (Method::DELETE, "/logs/_doc/7"),
+            (Method::DELETE, "/logs/_doc/_search"),
+            (Method::POST, "/logs/_doc/_mget"),
+            (Method::POST, "/logs/_update/7"),
+            (Method::POST, "/logs/_update/_search"),
+            (Method::POST, "/logs/_update/_mget"),
+            (Method::GET, "/logs/_update/7"),
         ] {
             assert_eq!(role(method.clone(), path), Some(Role::Write), "{method} {path}");
         }

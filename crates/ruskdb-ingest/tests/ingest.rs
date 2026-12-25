@@ -15,11 +15,11 @@ fn mapper() -> DocMapper {
 #[test]
 fn prepared_batch_keeps_input_order_and_reports_bad_documents() {
     let inputs = vec![
-        DocInput { id: Some("a".into()), raw: r#"{"message":"ok","ts":1000}"#.into(), create: false },
-        DocInput { id: Some("b".into()), raw: r#"{"status":"not a number"}"#.into(), create: false },
-        DocInput { id: None, raw: "{ not json".into(), create: false },
-        DocInput { id: None, raw: r#"{"message":"ok","ts":3000}"#.into(), create: false },
-        DocInput { id: Some("e".into()), raw: "[1,2]".into(), create: false },
+        DocInput { id: Some("a".into()), raw: r#"{"message":"ok","ts":1000}"#.into(), ..Default::default() },
+        DocInput { id: Some("b".into()), raw: r#"{"status":"not a number"}"#.into(), ..Default::default() },
+        DocInput { id: None, raw: "{ not json".into(), ..Default::default() },
+        DocInput { id: None, raw: r#"{"message":"ok","ts":3000}"#.into(), ..Default::default() },
+        DocInput { id: Some("e".into()), raw: "[1,2]".into(), ..Default::default() },
     ];
     let batch = PreparedBatch::new(&std::sync::Arc::new(mapper()), inputs);
     assert_eq!(batch.num_valid(), 2);

@@ -331,6 +331,41 @@ impl SearchService {
         Ok(self.search(index, &request).await?.total)
     }
 
+    /// Those of the documents with these ids that exist, by id. `source` says
+    /// which fields of them to return, all or some; `None` returns no field.
+    /// What another node has written is known `max_staleness` after it was
+    /// acknowledged, and at once if that is zero.
+    pub async fn documents(
+        &self,
+        index: &str,
+        ids: Vec<String>,
+        source: Option<Option<SourceFilter>>,
+        max_staleness: Duration,
+    ) -> Result<HashMap<String, Hit>> {
+        // This is what makes searching it see the latest. It also knows no
+        // index of a name that searching would take for a pattern.
+        self.inner.metastore.manifest(index, max_staleness).await?;
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut request = SearchRequest {
+            size: ids.len(),
+            query: Some(serde_json::json!({ "ids": { "values": ids } })),
+            include_source: source.is_some(),
+            source_filter: source.flatten(),
+            ..Default::default()
+        };
+        loop {
+            let response = self.search(index, &request).await?;
+            // Several of one id, in an index from before ids were unique.
+            // Then the last counts, so all of them are needed.
+            match usize::try_from(response.total).map_err(Error::internal)? {
+                total if total > request.size => request.size = total,
+                _ => return Ok(response.hits.into_iter().map(|hit| (hit.id.clone(), hit)).collect()),
+            }
+        }
+    }
+
     /// The indexes an expression names: `a`, `a,b`, `prod-*`, `_all`, with
     /// `-name` or `-pattern` taking indexes back out. A plain name is
     /// returned as it is, whether or not the index exists.
@@ -913,24 +948,8 @@ impl SearchService {
                 highlighter.highlight(&ctx.builder, &Value::Object(wanted))
             });
             let source = match (include_source, filter) {
-                (true, Some(filter)) if filter.is_flat() => {
-                    let mut out = String::from("{");
-                    for (key, value) in fields.iter().filter(|(key, _)| filter.keeps(key)) {
-                        if out.len() > 1 {
-                            out.push(',');
-                        }
-                        out.push_str(&serde_json::to_string(key).map_err(Error::internal)?);
-                        out.push(':');
-                        out.push_str(value.get());
-                    }
-                    out.push('}');
-                    Some(RawValue::from_string(out).map_err(Error::internal)?)
-                }
-                // Paths into nested objects need the values parsed.
-                (true, Some(filter)) => {
-                    let parsed: Value = serde_json::from_str(&raw).map_err(Error::internal)?;
-                    Some(RawValue::from_string(filter.apply(&parsed).to_string()).map_err(Error::internal)?)
-                }
+                (true, Some(filter)) if filter.is_flat() => Some(filter.pick(&fields)?),
+                (true, Some(filter)) => Some(filter.apply_to_text(&raw)?),
                 (true, None) => {
                     drop(fields);
                     Some(RawValue::from_string(raw).map_err(Error::internal)?)

@@ -4,7 +4,7 @@ use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use ruskdb_common::Error;
-use serde_json::json;
+use serde_json::{Value, json};
 
 pub struct ApiError(pub Error);
 
@@ -29,21 +29,23 @@ pub fn classify(error: &Error) -> (StatusCode, &'static str) {
     }
 }
 
+/// An error as Elasticsearch describes it.
+pub(super) fn error_body(kind: &str, reason: &str) -> Value {
+    json!({ "type": kind, "reason": reason, "root_cause": [{ "type": kind, "reason": reason }] })
+}
+
+/// For errors of a type that [`classify`] does not know.
+pub(super) fn error_response(status: StatusCode, kind: &str, reason: &str) -> Response {
+    let body = json!({ "error": error_body(kind, reason), "status": status.as_u16() });
+    (status, Json(body)).into_response()
+}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let (status, kind) = classify(&self.0);
         if status.is_server_error() {
             tracing::error!(error = %self.0, "request error");
         }
-        let reason = self.0.to_string();
-        let body = json!({
-            "error": {
-                "type": kind,
-                "reason": reason,
-                "root_cause": [{ "type": kind, "reason": reason }],
-            },
-            "status": status.as_u16(),
-        });
-        (status, Json(body)).into_response()
+        error_response(status, kind, &self.0.to_string())
     }
 }

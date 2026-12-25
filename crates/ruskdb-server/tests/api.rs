@@ -382,8 +382,10 @@ async fn malformed_bulk_bodies_are_rejected_whole() {
     for (body, needle) in [
         ("{\"index\":{}}\n", "no document"),
         ("not json\n{}\n", "malformed action"),
-        ("{\"delete\":{\"_id\":\"1\"}}\n{}\n", "not supported"),
-        ("{\"update\":{\"_id\":\"1\"}}\n{}\n", "not supported"),
+        // Nothing but the action belongs to a deletion.
+        ("{\"delete\":{\"_id\":\"1\"}}\n{}\n", "malformed action"),
+        ("{\"update\":{\"_id\":\"1\"}}\n", "no document"),
+        ("{\"remove\":{\"_id\":\"1\"}}\n{}\n", "none of index, create, delete and update"),
         ("[]\n{}\n", "malformed action"),
         ("{\"index\":{\"_id\":{}}}\n{}\n", "invalid _id"),
     ] {
@@ -733,10 +735,22 @@ async fn api_keys_enforce_roles() {
         ("read", Method::GET, "/logs/_count", Value::Null, true),
         ("read", Method::GET, "/_cat/indices", Value::Null, true),
         ("read", Method::POST, "/logs/_doc", doc.clone(), false),
+        ("read", Method::GET, "/logs/_doc/none", Value::Null, true),
+        ("read", Method::GET, "/logs/_source/none", Value::Null, true),
+        ("read", Method::POST, "/logs/_mget", json!({ "ids": ["none"] }), true),
+        ("read", Method::POST, "/_mget", json!({ "docs": [{ "_index": "logs", "_id": "none" }] }), true),
+        ("read", Method::DELETE, "/logs/_doc/none", Value::Null, false),
+        ("read", Method::DELETE, "/logs/_doc/_search", Value::Null, false),
+        ("read", Method::POST, "/logs/_update/none", json!({ "doc": {}, "doc_as_upsert": true }), false),
+        ("read", Method::POST, "/logs/_update/_mget", json!({ "doc": {}, "doc_as_upsert": true }), false),
+        ("read", Method::POST, "/logs/_bulk", Value::Null, false),
         ("read", Method::PUT, "/other", json!({}), false),
         ("read", Method::GET, "/_ruskdb/keys", Value::Null, false),
         ("write", Method::POST, "/logs/_doc", doc.clone(), true),
         ("write", Method::POST, "/logs/_search", search.clone(), true),
+        ("write", Method::POST, "/logs/_update/mine", json!({ "doc": doc, "doc_as_upsert": true }), true),
+        ("write", Method::GET, "/logs/_doc/mine", Value::Null, true),
+        ("write", Method::DELETE, "/logs/_doc/mine", Value::Null, true),
         ("write", Method::DELETE, "/logs", Value::Null, false),
         ("write", Method::POST, "/_ruskdb/keys", json!({ "name": "x" }), false),
         ("admin", Method::PUT, "/other", json!({}), true),
@@ -745,7 +759,9 @@ async fn api_keys_enforce_roles() {
     ];
     for (role, method, path, body, allowed) in cases {
         let (status, response) = api.with_key(Some(&keys[role]), method.clone(), path, body).await;
-        if allowed {
+        if path.ends_with("/none") && allowed {
+            assert_eq!(status, StatusCode::NOT_FOUND, "{role} {method} {path} -> {response}");
+        } else if allowed {
             assert!(status.is_success(), "{role} {method} {path} -> {status} {response}");
         } else {
             assert_eq!(status, StatusCode::FORBIDDEN, "{role} {method} {path}");
@@ -769,12 +785,23 @@ async fn no_path_reaches_data_without_a_key() {
     // Bodies that name the index themselves, sent below every open path.
     let search = "{\"index\":\"orders\"}\n{}\n";
     let write = "{\"index\":{\"_index\":\"orders\",\"_id\":\"intruder\"}}\n{\"level\":\"info\"}\n";
+    let delete = "{\"delete\":{\"_index\":\"orders\",\"_id\":\"1\"}}\n";
+    let upsert = r#"{"doc":{},"doc_as_upsert":true}"#;
+    let many = r#"{"docs":[{"_index":"orders","_id":"1"}]}"#;
     for prefix in ["", "/_ui", "/_cluster", "/orders", "/_all"] {
         for (method, path, body) in [
             (Method::POST, "_msearch", search),
             (Method::GET, "_msearch", search),
             (Method::POST, "_bulk", write),
             (Method::PUT, "_bulk", write),
+            (Method::POST, "_bulk", delete),
+            (Method::GET, "_mget", many),
+            (Method::POST, "_mget", many),
+            (Method::GET, "_doc/1", ""),
+            (Method::HEAD, "_doc/1", ""),
+            (Method::DELETE, "_doc/1", ""),
+            (Method::GET, "_source/1", ""),
+            (Method::POST, "_update/1", upsert),
             (Method::POST, "_search", "{}"),
             (Method::POST, "_count", "{}"),
         ] {
@@ -1245,4 +1272,406 @@ async fn blank_headers_mean_the_index_in_the_path() {
     let (_, body, _) = api.call(Method::POST, "/logs/_msearch", "{}\n\n{}\n{}\n").await;
     assert_eq!(body["responses"][0]["status"], 400, "{body}");
     assert_eq!(body["responses"][1]["status"], 200, "{body}");
+}
+
+/// Two documents to read: `1` with nested fields and a long number, and `2`.
+async fn api_with_documents() -> Api {
+    let api = Api::new();
+    api.create_logs().await;
+    let first = r#"{"status":1,"big":12345678901234567890123,"o":{"x":[1.10,2],"y":"z"},"level":"info"}"#;
+    assert_eq!(api.call(Method::PUT, "/logs/_doc/1", first).await.0, StatusCode::CREATED);
+    assert_eq!(api.put("/logs/_doc/2", json!({ "status": 2 })).await.0, StatusCode::CREATED);
+    api
+}
+
+/// The status and the text of an answer: parsing it would round its numbers.
+async fn text(api: &Api, method: Method, path: &str, body: &str) -> (u16, String) {
+    let request = Request::builder().method(method).uri(path).body(Body::from(body.to_string())).unwrap();
+    let response = api.router.clone().oneshot(request).await.unwrap();
+    let status = response.status().as_u16();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    (status, String::from_utf8(bytes.to_vec()).unwrap())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn documents_are_read_by_id() {
+    let api = api_with_documents().await;
+    let source = r#"{"status":1,"big":12345678901234567890123,"o":{"x":[1.10,2],"y":"z"},"level":"info"}"#;
+    let whole = format!(r#"{{"_index":"logs","_id":"1","found":true,"_source":{source}}}"#);
+    for options in ["", "?realtime=false", "?_source=true", "?refresh=true&preference=_local&routing=a"] {
+        let answer = text(&api, Method::GET, &format!("/logs/_doc/1{options}"), "").await;
+        assert_eq!(answer, (200, whole.clone()), "{options}");
+    }
+    assert_eq!(text(&api, Method::GET, "/logs/_source/1", "").await, (200, source.into()));
+    // Some of its fields.
+    for (options, expected) in [
+        ("_source=status,level", json!({ "status": 1, "level": "info" })),
+        ("_source=o.x", json!({ "o": { "x": [1.10, 2] } })),
+        ("_source_includes=o.*,status&_source_excludes=o.x", json!({ "status": 1, "o": { "y": "z" } })),
+        ("_source_excludes=o,big", json!({ "status": 1, "level": "info" })),
+        ("_source=true&_source_includes=level", json!({ "level": "info" })),
+        ("_source=nothing", json!({})),
+    ] {
+        let (_, body) = api.get(&format!("/logs/_doc/1?{options}")).await;
+        assert_eq!(body["_source"], expected, "{options}");
+        assert_eq!(api.get(&format!("/logs/_source/1?{options}")).await.1, expected, "{options}");
+    }
+    let (_, body) = api.get("/logs/_doc/1?_source=false").await;
+    assert_eq!(body, json!({ "_index": "logs", "_id": "1", "found": true }));
+    assert_eq!(api.get("/logs/_source/1?_source=false").await.0, StatusCode::BAD_REQUEST);
+
+    // Not there.
+    let (status, body) = api.get("/logs/_doc/3").await;
+    assert_eq!(
+        (status, body),
+        (StatusCode::NOT_FOUND, json!({ "_index": "logs", "_id": "3", "found": false }))
+    );
+    let (status, body) = api.get("/logs/_source/3").await;
+    assert_eq!((status, error_type(&body)), (StatusCode::NOT_FOUND, "resource_not_found_exception"));
+    for path in ["/none/_doc/1", "/none/_source/1", "/lo*/_doc/1", "/_all/_doc/1", "/logs,logs/_doc/1"] {
+        let (status, body) = api.get(path).await;
+        assert_eq!(
+            (status, error_type(&body)),
+            (StatusCode::NOT_FOUND, "index_not_found_exception"),
+            "{path}"
+        );
+    }
+    // Asking whether it is there.
+    for (path, expected) in
+        [("/logs/_doc/1", 200), ("/logs/_doc/3", 404), ("/logs/_source/2", 200), ("/logs/_source/3", 404)]
+    {
+        assert_eq!(text(&api, Method::HEAD, path, "").await, (expected, String::new()), "{path}");
+    }
+    // What would not be honoured.
+    for option in ["version=1", "version_type=external", "stored_fields=status", "realtime=maybe"] {
+        for path in ["/logs/_doc/1", "/logs/_source/1"] {
+            let (status, body) = api.get(&format!("{path}?{option}")).await;
+            assert_eq!((status, error_type(&body)), (StatusCode::BAD_REQUEST, "illegal_argument_exception"));
+        }
+    }
+    // Any text can be an id.
+    let id = "a/b c?ü*,\"";
+    let encoded = "a%2Fb%20c%3F%C3%BC*,%22";
+    assert_eq!(api.put(&format!("/logs/_doc/{encoded}"), json!({ "status": 9 })).await.1["_id"], id);
+    let (status, body) = api.get(&format!("/logs/_doc/{encoded}")).await;
+    assert_eq!((status, &body["_id"], &body["_source"]["status"]), (StatusCode::OK, &json!(id), &json!(9)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn many_documents_are_read_at_once() {
+    let api = api_with_documents().await;
+    assert_eq!(api.put("/orders", logs_mapping()).await.0, StatusCode::OK);
+    api.put("/orders/_doc/1", json!({ "status": 100, "level": "paid" })).await;
+    let (status, body) = api
+        .post(
+            "/_mget?_source_includes=status",
+            json!({ "docs": [
+                { "_index": "logs", "_id": "2" },
+                { "_index": "orders", "_id": 1 },
+                { "_index": "logs", "_id": "3", "routing": "a" },
+                { "_index": "none", "_id": "1" },
+                { "_index": "logs", "_id": "1", "_source": ["level", "o.y"] },
+                { "_index": "orders", "_id": "1", "_source": false },
+                { "_index": "orders", "_id": "1", "_source": { "excludes": "status" } },
+                { "_index": "orders", "_id": "1", "_source": true },
+                { "_index": "logs", "_id": "2" },
+            ] }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let reason = "index [none] not found";
+    let kind = "index_not_found_exception";
+    let expected = json!([
+        { "_index": "logs", "_id": "2", "found": true, "_source": { "status": 2 } },
+        { "_index": "orders", "_id": "1", "found": true, "_source": { "status": 100 } },
+        { "_index": "logs", "_id": "3", "found": false },
+        { "_index": "none", "_id": "1", "error": {
+            "type": kind, "reason": reason, "root_cause": [{ "type": kind, "reason": reason }],
+        } },
+        { "_index": "logs", "_id": "1", "found": true, "_source": { "level": "info", "o": { "y": "z" } } },
+        { "_index": "orders", "_id": "1", "found": true },
+        { "_index": "orders", "_id": "1", "found": true, "_source": { "level": "paid" } },
+        { "_index": "orders", "_id": "1", "found": true, "_source": { "status": 100, "level": "paid" } },
+        { "_index": "logs", "_id": "2", "found": true, "_source": { "status": 2 } },
+    ]);
+    assert_eq!(body["docs"], expected);
+
+    // By id alone, in the index of the path. Long numbers are not rounded.
+    let long = "12345678901234567890123";
+    api.put(&format!("/logs/_doc/{long}"), json!({ "status": 5 })).await;
+    let ids = format!(r#"{{"ids":[{long},"1",12345678901234567890124]}}"#);
+    let (_, body) = text(&api, Method::GET, "/logs/_mget?_source=big", &ids).await;
+    let expected = concat!(
+        r#"{"docs":[{"_index":"logs","_id":"12345678901234567890123","found":true,"_source":{}},"#,
+        r#"{"_index":"logs","_id":"1","found":true,"_source":{"big":12345678901234567890123}},"#,
+        r#"{"_index":"logs","_id":"12345678901234567890124","found":false}]}"#
+    );
+    assert_eq!(body, expected);
+    // The index of the path is only for those without one.
+    let docs = json!({ "docs": [{ "_id": "2" }, { "_index": "orders", "_id": "2" }] });
+    let (_, body) = api.post("/logs/_mget", docs).await;
+    assert_eq!((&body["docs"][0]["found"], &body["docs"][1]["found"]), (&json!(true), &json!(false)));
+
+    let invalid = "action_request_validation_exception";
+    for (path, body, kind, needle) in [
+        ("/_mget", json!({}), invalid, " 1: no documents to get;"),
+        ("/logs/_mget", json!({ "ids": [] }), invalid, "no documents to get"),
+        (
+            "/_mget",
+            json!({ "docs": [{ "_id": "1" }, { "_index": "logs" }] }),
+            invalid,
+            " 1: index is missing for doc 0; 2: id is missing for doc 1;",
+        ),
+        (
+            "/logs/_mget",
+            json!({ "ids": vec!["1"; 10_001] }),
+            "illegal_argument_exception",
+            "at most 10000 documents",
+        ),
+        ("/_mget", json!({ "ids": ["1"] }), invalid, "index is missing for doc 0"),
+        ("/logs/_mget", json!({ "id": ["1"] }), "illegal_argument_exception", "[id]"),
+        ("/logs/_mget", json!({ "ids": [["1"]] }), "illegal_argument_exception", "invalid _id"),
+        ("/logs/_mget", json!({ "ids": "1" }), "illegal_argument_exception", "malformed"),
+        (
+            "/logs/_mget",
+            json!({ "docs": [{ "_id": "1", "version": 1 }] }),
+            "illegal_argument_exception",
+            "[version] is not supported",
+        ),
+        (
+            "/logs/_mget",
+            json!({ "docs": [{ "_id": "1", "stored_fields": ["a"] }] }),
+            "illegal_argument_exception",
+            "[stored_fields] is not supported",
+        ),
+    ] {
+        let (status, answer) = api.post(path, body).await;
+        assert_eq!((status, error_type(&answer)), (StatusCode::BAD_REQUEST, kind), "{needle}");
+        assert!(answer["error"]["reason"].as_str().unwrap().contains(needle), "{needle}: {answer}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn documents_are_deleted_by_id() {
+    let api = api_with_documents().await;
+    let delete = async |path: &str| {
+        let (status, body, _) = api.call(Method::DELETE, path, "").await;
+        (status.as_u16(), body)
+    };
+    // Not if it depends on something that is not known.
+    for option in ["if_seq_no=1&if_primary_term=1", "version=3", "version_type=external"] {
+        let (status, body) = delete(&format!("/logs/_doc/1?{option}")).await;
+        assert_eq!((status, error_type(&body)), (400, "illegal_argument_exception"), "{option}");
+    }
+    assert_eq!(api.get("/logs/_count").await.1["count"], 2);
+    let deleted = json!({ "_index": "logs", "_id": "1", "result": "deleted" });
+    assert_eq!(delete("/logs/_doc/1?refresh=wait_for").await, (200, deleted));
+    let missing = json!({ "_index": "logs", "_id": "1", "result": "not_found" });
+    assert_eq!(delete("/logs/_doc/1").await, (404, missing));
+    assert_eq!(api.get("/logs/_doc/1").await.0, StatusCode::NOT_FOUND);
+    let (_, body) = api.post("/logs/_search", json!({})).await;
+    assert_eq!((&body["hits"]["total"]["value"], &body["hits"]["hits"][0]["_id"]), (&json!(1), &json!("2")));
+    let (status, body) = delete("/none/_doc/1").await;
+    assert_eq!((status, error_type(&body)), (404, "index_not_found_exception"));
+    assert_eq!(api.put("/logs/_create/1", json!({ "status": 3 })).await.0, StatusCode::CREATED);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn documents_are_updated_by_id() {
+    let api = api_with_documents().await;
+    let result = |id: &str, result: &str| json!({ "_index": "logs", "_id": id, "result": result });
+    let update = async |path: &str, body: Value| {
+        let (status, body) = api.post(&format!("/logs/_update/{path}"), body).await;
+        (status.as_u16(), body)
+    };
+    let changes = json!({ "doc": { "status": 7, "o": { "y": "new" } } });
+    assert_eq!(update("1", changes.clone()).await, (200, result("1", "updated")));
+    let source = r#"{"status":7,"big":12345678901234567890123,"o":{"x":[1.10,2],"y":"new"},"level":"info"}"#;
+    assert_eq!(text(&api, Method::GET, "/logs/_source/1", "").await, (200, source.into()));
+    assert_eq!(update("1", changes.clone()).await, (200, result("1", "noop")));
+    let insisting = json!({ "doc": { "status": 7 }, "detect_noop": false });
+    assert_eq!(update("1?retry_on_conflict=3", insisting).await, (200, result("1", "updated")));
+
+    let (status, body) = update("3", changes.clone()).await;
+    assert_eq!((status, error_type(&body)), (404, "document_missing_exception"));
+    assert_eq!(body["error"]["reason"], "[3]: document missing");
+    let with = |more: Value| {
+        let mut body = changes.clone();
+        body.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        body
+    };
+    let upsert = with(json!({ "upsert": { "status": 1, "level": "new" } }));
+    assert_eq!(update("3", upsert.clone()).await, (201, result("3", "created")));
+    assert_eq!(api.get("/logs/_source/3").await.1, json!({ "status": 1, "level": "new" }));
+    assert_eq!(update("3", upsert).await, (200, result("3", "updated")));
+    let merged = json!({ "status": 7, "level": "new", "o": { "y": "new" } });
+    assert_eq!(api.get("/logs/_source/3").await.1, merged);
+    // The changes win over what else there is to start from.
+    let both = with(json!({ "upsert": { "status": 1 }, "doc_as_upsert": true }));
+    assert_eq!(update("4", both).await, (201, result("4", "created")));
+    assert_eq!(api.get("/logs/_source/4").await.1, changes["doc"]);
+
+    // The document as it then is.
+    let (status, body) = update("3", json!({ "doc": { "level": "x" }, "_source": ["level"] })).await;
+    let get = json!({ "found": true, "_source": { "level": "x" } });
+    assert_eq!((status, &body["result"], &body["get"]), (200, &json!("updated"), &get));
+    let whole = json!({ "status": 7, "level": "x", "o": { "y": "new" } });
+    let (_, body) = update("3?_source=true", json!({ "doc": {} })).await;
+    assert_eq!((&body["result"], &body["get"]["_source"]), (&json!("noop"), &whole));
+    let (_, body) = update("3?_source_excludes=o", json!({ "doc": {} })).await;
+    assert_eq!(body["get"]["_source"], json!({ "status": 7, "level": "x" }));
+
+    // Nothing of what is refused changes anything.
+    for (path, body, needle) in [
+        ("3", json!({}), "[doc]"),
+        ("3", json!({ "doc": null }), "[doc]"),
+        ("3", json!({ "upsert": {} }), "[doc]"),
+        ("3", json!({ "doc": [1] }), "[doc] must be a JSON object"),
+        ("3", json!({ "doc": {}, "upsert": 1 }), "[upsert] must be a JSON object"),
+        ("3", json!({ "doc": {}, "doc_as_upsert": "yes" }), "[doc_as_upsert] must be true or false"),
+        ("3", json!({ "script": "ctx._source.status++" }), "[script] is not supported"),
+        ("3", json!({ "doc": {}, "scripted_upsert": true }), "[scripted_upsert] is not supported"),
+        ("3", json!({ "doc": {}, "if_seq_no": 1 }), "[if_seq_no] is not supported"),
+        ("3", json!({ "dac": {} }), "[UpdateRequest] unknown field [dac] did you mean [doc]?"),
+        ("3", json!({ "status": 1 }), "[UpdateRequest] unknown field [status]"),
+        ("3", json!({ "doc": { "status": "many" } }), "status"),
+        ("3", json!([]), "malformed update"),
+        ("3?if_seq_no=1&if_primary_term=1", json!({ "doc": { "status": 0 } }), "[if_seq_no]"),
+    ] {
+        let (status, answer) = update(path, body).await;
+        assert_eq!((status, error_type(&answer)), (400, "illegal_argument_exception"), "{needle}: {answer}");
+        assert!(answer["error"]["reason"].as_str().unwrap().contains(needle), "{needle}: {answer}");
+    }
+    assert_eq!(api.get("/logs/_source/3").await.1, whole);
+    assert_eq!(api.call(Method::POST, "/logs/_update/3", "").await.0, StatusCode::BAD_REQUEST);
+    let (status, body) = api.post("/none/_update/3", changes).await;
+    assert_eq!((status, error_type(&body)), (StatusCode::NOT_FOUND, "index_not_found_exception"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bulk_deletes_and_updates_in_order() {
+    let api = api_with_documents().await;
+    let lines = [
+        r#"{"delete":{"_id":"2"}}"#,
+        r#"{"delete":{"_id":"2"}}"#,
+        r#"{"index":{"_id":"2"}}"#,
+        r#"{"status":20}"#,
+        r#"{"update":{"_id":"2","retry_on_conflict":3}}"#,
+        r#"{"doc":{"level":"x"},"_source":true}"#,
+        r#"{"update":{"_id":"2","_source":"status"}}"#,
+        r#"{"doc":{"level":"y"}}"#,
+        r#"{"update":{"_id":"3"}}"#,
+        r#"{"doc":{"level":"y"}}"#,
+        r#"{"update":{"_id":"3"}}"#,
+        r#"{"doc":{"level":"y"},"doc_as_upsert":true}"#,
+        r#"{"create":{"_id":"3"}}"#,
+        r#"{"status":30}"#,
+        r#"{"delete":{}}"#,
+        r#"{"update":{}}"#,
+        r#"{"doc":{}}"#,
+        r#"{"update":{"_id":"3"}}"#,
+        r#"{"script":"x"}"#,
+        r#"{"update":{"_id":"3"}}"#,
+        r#"{"doc":{"status":"many"}}"#,
+        r#"{"delete":{"_id":"3","if_seq_no":1,"if_primary_term":1}}"#,
+        r#"{"delete":{"_id":"1","_index":"none"}}"#,
+        r#"{"delete":{"_id":1}}"#,
+    ];
+    let (status, body) = api.bulk("/logs/_bulk", &lines.map(String::from)).await;
+    assert_eq!((status, &body["errors"]), (StatusCode::OK, &json!(true)));
+    let items: Vec<(String, String, u64)> = body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| {
+            let (action, item) = item.as_object().unwrap().iter().next().unwrap();
+            let what = item["result"].as_str().or(item["error"]["type"].as_str()).unwrap();
+            (action.clone(), what.to_string(), item["status"].as_u64().unwrap())
+        })
+        .collect();
+    let expected = [
+        ("delete", "deleted", 200),
+        ("delete", "not_found", 404),
+        ("index", "created", 201),
+        ("update", "updated", 200),
+        ("update", "updated", 200),
+        ("update", "document_missing_exception", 404),
+        ("update", "created", 201),
+        ("create", "version_conflict_engine_exception", 409),
+        ("delete", "illegal_argument_exception", 400),
+        ("update", "illegal_argument_exception", 400),
+        ("update", "illegal_argument_exception", 400),
+        ("update", "mapper_parsing_exception", 400),
+        ("delete", "illegal_argument_exception", 400),
+        ("delete", "index_not_found_exception", 404),
+        ("delete", "deleted", 200),
+    ];
+    assert_eq!(items, expected.map(|(action, what, status)| (action.into(), what.into(), status)));
+    let get = |i: usize| &body["items"][i]["update"]["get"];
+    assert_eq!(get(3), &json!({ "found": true, "_source": { "status": 20, "level": "x" } }));
+    assert_eq!(get(4), &json!({ "found": true, "_source": { "status": 20 } }));
+    assert!(get(6).is_null());
+    assert_eq!(
+        body["items"][0]["delete"],
+        json!({
+            "_index": "logs", "_id": "2", "result": "deleted", "status": 200
+        })
+    );
+
+    let (_, body) = api.post("/logs/_mget", json!({ "ids": ["1", "2", "3"] })).await;
+    let sources: Vec<&Value> = (0..3).map(|i| &body["docs"][i]["_source"]).collect();
+    assert_eq!(sources, [&Value::Null, &json!({ "status": 20, "level": "y" }), &json!({ "level": "y" })]);
+    assert_eq!(api.get("/logs/_count").await.1["count"], 2);
+
+    // Deleting what is not there is no error, and updates can be asked for
+    // their documents all at once.
+    let lines = [r#"{"delete":{"_id":"9"}}"#, r#"{"update":{"_id":"3"}}"#, r#"{"doc":{}}"#];
+    let (_, body) = api.bulk("/logs/_bulk?_source=true", &lines.map(String::from)).await;
+    assert_eq!(body["errors"], false, "{body}");
+    assert_eq!(body["items"][1]["update"]["get"]["_source"], json!({ "level": "y" }));
+}
+
+/// Naming one document over and over, or many different things to do, costs a
+/// few bytes. What it leads to is bounded.
+#[tokio::test(flavor = "multi_thread")]
+async fn reading_many_documents_is_bounded() {
+    let api = api_with_documents().await;
+    let big = json!({ "level": "x", "note": "x".repeat(3 << 20) });
+    assert_eq!(api.put("/logs/_doc/big", big).await.0, StatusCode::CREATED);
+    let refused = |(status, body): (StatusCode, Value), needle: &str| {
+        assert_eq!((status, error_type(&body)), (StatusCode::BAD_REQUEST, "illegal_argument_exception"));
+        assert!(body["error"]["reason"].as_str().unwrap().contains(needle), "{needle}: {body}");
+    };
+    refused(api.post("/logs/_mget", json!({ "ids": vec!["big"; 50] })).await, "at most 128 MiB");
+    let (status, body) = api.post("/logs/_mget?_source=level", json!({ "ids": vec!["big"; 50] })).await;
+    assert_eq!((status, &body["docs"][49]["_source"]), (StatusCode::OK, &json!({ "level": "x" })));
+
+    let docs = |n: usize| -> Value {
+        let doc = |i| json!({ "_id": "1", "_source": [format!("field{i}"), "level"] });
+        json!({ "docs": (0..n).map(doc).collect::<Vec<_>>() })
+    };
+    refused(api.post("/logs/_mget", docs(101)).await, "different combinations");
+    let (status, body) = api.post("/logs/_mget", docs(100)).await;
+    assert_eq!((status, &body["docs"][99]["_source"]), (StatusCode::OK, &json!({ "level": "info" })));
+
+    refused(api.post("/_mget", json!({ "docs": vec![json!({}); 10_001] })).await, "at most 10000");
+    let long = format!("{{{}}}", " ".repeat(16 << 20));
+    let (status, body) = text(&api, Method::POST, "/_mget", &long).await;
+    refused((StatusCode::from_u16(status).unwrap(), serde_json::from_str(&body).unwrap()), "16 MiB");
+}
+
+/// Elasticsearch refuses these as a whole, rather than document by document.
+#[tokio::test(flavor = "multi_thread")]
+async fn former_options_of_bulk_actions_are_refused() {
+    let api = api_with_documents().await;
+    for option in ["_version", "_version_type", "_routing", "_if_seq_no", "_if_primary_term"] {
+        for action in ["update", "delete"] {
+            let line = json!({ action: { "_id": "1", option: 1 } }).to_string();
+            let (status, body) = api.bulk("/logs/_bulk", &[line, r#"{"doc":{}}"#.into()]).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{action} {option}: {body}");
+            let reason = body["error"]["reason"].as_str().unwrap();
+            assert!(reason.contains(&format!("unknown parameter [{option}]")), "{reason}");
+        }
+    }
+    assert_eq!(api.get("/logs/_doc/1").await.0, StatusCode::OK);
 }

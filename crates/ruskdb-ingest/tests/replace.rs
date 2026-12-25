@@ -1,113 +1,24 @@
 //! Writing a document whose `_id` exists replaces it.
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use common::{assert_holds, doc, merge, model, write};
 use ruskdb_common::Error;
-use ruskdb_ingest::{DocInput, ItemResult, MergeOptions, MergePolicy, Outcome, PreparedBatch, merge_splits};
+use ruskdb_ingest::{Action, DocInput, ItemResult, MergePolicy, Outcome, PreparedBatch};
 use ruskdb_testkit::{TestCluster, logs_config};
 use serde_json::{Value, json};
-
-fn doc(id: &str, status: i64) -> Value {
-    json!({
-        "_id": id, "status": status, "service": format!("svc{}", status % 3),
-        "message": format!("event number{status} quick brown fox"), "ts": 1_700_000_000_000i64 + status,
-        "latency_ms": status as f64 / 2.0,
-    })
-}
-
-async fn write(cluster: &TestCluster, docs: &[Value]) -> Vec<Outcome> {
-    let items = cluster.ingest_docs("logs", docs).await.unwrap();
-    items.into_iter().map(|item| item.outcome).collect()
-}
 
 async fn create(cluster: &TestCluster, docs: &[Value]) -> Vec<ItemResult> {
     let mapper = cluster.ingest.mapper("logs").await.unwrap();
     let inputs = docs.iter().map(|doc| {
         let mut doc = doc.clone();
         let id = doc.as_object_mut().unwrap().remove("_id").unwrap().as_str().unwrap().to_string();
-        DocInput { id: Some(id), raw: doc.to_string(), create: true }
+        DocInput { id: Some(id), raw: doc.to_string(), action: Action::Create }
     });
     cluster.ingest.ingest("logs", PreparedBatch::new(&mapper, inputs.collect::<Vec<_>>())).await.unwrap()
-}
-
-/// Everything the index says about its documents, by every route a deleted
-/// document could slip through, against what they should be.
-async fn assert_holds(cluster: &TestCluster, expected: &BTreeMap<String, i64>, context: &str) {
-    let total = expected.len() as u64;
-    let search = async |body: Value| cluster.search("logs", body).await.unwrap();
-    let manifest = cluster.metastore.refresh("logs").await.unwrap();
-    assert_eq!(manifest.num_docs(), total, "{context}: manifest");
-    assert_eq!(cluster.search.count("logs", None).await.unwrap(), total, "{context}: count");
-    // Sorted by a number, by time and by relevance; each with its own way of
-    // collecting. All of them in one page.
-    let size = expected.len() + 10;
-    for body in [
-        json!({ "size": size, "sort": [{ "status": "asc" }] }),
-        json!({ "size": size, "sort": [{ "ts": "desc" }] }),
-        json!({ "size": size, "query": { "match": { "message": "quick" } } }),
-        json!({ "size": size, "query": { "match_phrase": { "message": "brown fox" } } }),
-        json!({ "size": size, "query": { "match": { "message": { "query": "qick", "fuzziness": 1 } } } }),
-        json!({ "size": size, "query": { "range": { "status": { "gte": -1 } } }, "sort": [{ "status": "desc" }] }),
-    ] {
-        let response = search(body.clone()).await;
-        let mut found: Vec<(String, i64)> = response
-            .hits
-            .iter()
-            .map(|hit| {
-                let source: Value = serde_json::from_str(hit.source.as_ref().unwrap().get()).unwrap();
-                (hit.id.clone(), source["status"].as_i64().unwrap())
-            })
-            .collect();
-        found.sort();
-        let wanted: Vec<(String, i64)> = expected.iter().map(|(id, status)| (id.clone(), *status)).collect();
-        assert_eq!(found, wanted, "{context}: {body}");
-        assert_eq!(response.total, total, "{context}: total of {body}");
-    }
-    // Counted without looking at documents, where possible.
-    let mut services: BTreeMap<String, u64> = BTreeMap::new();
-    for status in expected.values() {
-        *services.entry(format!("svc{}", status % 3)).or_default() += 1;
-    }
-    let sum: i64 = expected.values().sum();
-    for service in ["svc0", "svc1", "svc2"] {
-        let query =
-            json!({ "size": 0, "query": { "term": { "service": service } }, "track_total_hits": true });
-        assert_eq!(
-            search(query).await.total,
-            services.get(service).copied().unwrap_or(0),
-            "{context}: {service}"
-        );
-    }
-    let some =
-        search(json!({ "size": 0, "query": { "terms": { "service": ["svc0", "svc2"] } } })).await.total;
-    let wanted: u64 = services.iter().filter(|(name, _)| *name != "svc1").map(|(_, count)| count).sum();
-    assert_eq!(some, wanted, "{context}: terms");
-    for aggs in [
-        json!({ "by": { "terms": { "field": "service" } } }),
-        json!({ "by": { "terms": { "field": "service" } }, "sum": { "sum": { "field": "status" } } }),
-    ] {
-        for query in [None, Some(json!({ "range": { "status": { "gte": -1 } } }))] {
-            let mut body = json!({ "size": 0, "aggs": aggs });
-            if let Some(query) = &query {
-                body["query"] = query.clone();
-            }
-            let answer = search(body.clone()).await.aggregations.unwrap();
-            let buckets = answer["by"]["buckets"].as_array().cloned().unwrap_or_default();
-            let found: BTreeMap<String, u64> = buckets
-                .iter()
-                .map(|b| (b["key"].as_str().unwrap().to_string(), b["doc_count"].as_u64().unwrap()))
-                .collect();
-            assert_eq!(found, services, "{context}: {body}");
-            if aggs.get("sum").is_some() && total > 0 {
-                assert_eq!(answer["sum"]["value"].as_f64().unwrap(), sum as f64, "{context}: {body}");
-            }
-        }
-    }
-}
-
-fn model(docs: &[(&str, i64)]) -> BTreeMap<String, i64> {
-    docs.iter().map(|(id, status)| (id.to_string(), *status)).collect()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -194,7 +105,8 @@ async fn creating_and_replacing_one_id_in_one_batch() {
     let input = |id: &str, status, create| {
         let mut doc = doc(id, status);
         doc.as_object_mut().unwrap().remove("_id");
-        DocInput { id: Some(id.into()), raw: doc.to_string(), create }
+        let action = if create { Action::Create } else { Action::Index };
+        DocInput { id: Some(id.into()), raw: doc.to_string(), action }
     };
     let inputs = vec![
         input("old", 2, true),
@@ -209,12 +121,6 @@ async fn creating_and_replacing_one_id_in_one_batch() {
     use Outcome::{Created, Exists, Updated};
     assert_eq!(outcomes, [Exists, Updated, Exists, Created, Updated, Exists]);
     assert_holds(&cluster, &model(&[("old", 3), ("new", 6)]), "mixed").await;
-}
-
-async fn merge(cluster: &TestCluster, inputs: &[ruskdb_metastore::SplitMeta]) -> ruskdb_common::Result<()> {
-    let dir = cluster.scratch_dir();
-    let options = MergeOptions::new(1_000_000);
-    merge_splits(&cluster.storage, &cluster.metastore, "logs", inputs, dir, options).await.map(|_| ())
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -423,7 +329,7 @@ async fn documents_for_a_deleted_index_never_reach_the_next_one() {
     let mapper = a.ingest.mapper("logs").await.unwrap();
     let batch = PreparedBatch::new(
         &mapper,
-        vec![DocInput { id: Some("late".into()), raw: "{}".into(), create: false }],
+        vec![DocInput { id: Some("late".into()), raw: "{}".into(), ..Default::default() }],
     );
     // Another node deletes the index and makes a new one with other fields.
     b.metastore.delete_index("logs").await.unwrap();
@@ -449,7 +355,7 @@ async fn documents_for_a_deleted_index_never_reach_the_next_one() {
 async fn documents_are_prepared_again_for_a_recreated_index() {
     let a = TestCluster::new();
     let b = TestCluster::on(a.storage.clone(), |_| {});
-    let input = |raw: &str| vec![DocInput { id: Some("x".into()), raw: raw.into(), create: true }];
+    let input = |raw: &str| vec![DocInput { id: Some("x".into()), raw: raw.into(), action: Action::Create }];
     a.create_index(logs_config("logs")).await;
     a.ingest.write("logs", input(r#"{"status": 1}"#)).await.unwrap();
     b.metastore.delete_index("logs").await.unwrap();
@@ -591,7 +497,7 @@ async fn a_missing_deletion_list_means_looking_again() {
     let input = |id: &str| {
         let mut source = doc(id, 7);
         source.as_object_mut().unwrap().remove("_id");
-        vec![DocInput { id: Some(id.into()), raw: source.to_string(), create: false }]
+        vec![DocInput { id: Some(id.into()), raw: source.to_string(), ..Default::default() }]
     };
     b.create_index(logs_config("logs")).await;
     write(&b, &[doc("x", 1), doc("y", 1), doc("z", 1)]).await;
