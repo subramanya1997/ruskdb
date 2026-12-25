@@ -603,13 +603,13 @@ impl Text<'_> {
                 let of = |(start, end): &(usize, usize)| {
                     let first = marks.partition_point(|mark| mark.start < *start);
                     let last = marks.partition_point(|mark| mark.start < *end);
-                    Fragment { start: *start, end: *end, marks: first..last, score: 0.0 }
+                    Fragment { start: *start, end: *end + 1, marks: first..last, score: 0.0 }
                 };
                 places.iter().map(of).filter(|value| !value.marks.is_empty()).collect()
             }
             most => {
                 let most = if asked.by_score { usize::MAX } else { most };
-                windows::windows(&text[..text.len() - 1], &marks, size, margin, most)
+                windows::windows(&text, &marks, size, margin, most)
             }
         };
         if let Edges::Chars(_, scan) = edges {

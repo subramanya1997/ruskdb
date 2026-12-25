@@ -71,11 +71,12 @@ impl<'a> Seeker<'a> {
 
     /// The same for a value that ends at `last`, with the space after it.
     fn end_within(&mut self, text: &str, at: usize, last: usize) -> usize {
-        if at >= last { last } else { self.end(&text[..last + 1], at).min(last + 1) }
+        if at > last { last } else { self.end(&text[..last + 1], at).min(last + 1) }
     }
 }
 
-/// Windows of `size` units over the marks of a text, at most so many. The
+/// Windows of `size` units over the marks of a text, at most so many. One
+/// that reaches the space after the last value ends beyond that value. The
 /// marks are in order and do not overlap. While looking for more marks that
 /// fit into a window, a `margin` is left before the first.
 pub(super) fn windows(text: &str, marks: &[Mark], size: usize, margin: usize, most: usize) -> Vec<Fragment> {
@@ -150,7 +151,7 @@ pub(super) fn beginning(text: &str, size: usize, edges: &Edges, several: bool) -
     if is_longer && several {
         return None;
     }
-    let end = Seeker::new(text, edges).end_within(text, forth(&text[..value], size), value);
+    let end = Seeker::new(text, edges).end_within(text, forth(text, size), value);
     (end > 0).then_some(0..end)
 }
 
@@ -168,8 +169,8 @@ mod tests {
             })
             .collect();
         marks.sort_unstable();
-        let found = windows(text, &marks, size, 6, usize::MAX);
         let spaced = format!("{text} ");
+        let found = windows(&spaced, &marks, size, 6, usize::MAX);
         // Two values with a bar for the space between them.
         let values = match text.find('|') {
             Some(bar) => vec![(0, bar), (bar + 1, text.len())],
@@ -217,5 +218,8 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert!(found[0].contains(" x ") && found[0].ends_with(". "), "{found:?}");
         assert!(shown(text, &["x"], 18, &Edges::Words)[0].contains(" x "));
+        // The space after a value is one more word of the text.
+        assert_eq!(shown("one x two three four", &["x"], 20, &Edges::Words), ["one x two three four "]);
+        assert_eq!(shown("one x two three four", &["x"], 21, &Edges::Words), ["one x two three four"]);
     }
 }

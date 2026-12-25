@@ -258,8 +258,11 @@ pub(crate) struct Opened {
     columns: HashMap<(SegmentId, String), Values>,
     runs: Vec<(SegmentId, Ready, Run)>,
     /// By where the query is, which stays there for as long as it is here.
-    queries: HashMap<(SegmentId, usize), (Arc<dyn Query>, Box<dyn Scorer>)>,
+    queries: HashMap<(SegmentId, usize), Asking>,
 }
+
+/// A query, and what goes through the documents that match it.
+type Asking = (Arc<dyn Query>, Box<dyn Scorer>);
 
 impl Opened {
     pub fn get(&mut self, segment: &SegmentReader, name: &str, held: Held) -> Result<&Values> {
