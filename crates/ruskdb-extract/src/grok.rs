@@ -145,6 +145,11 @@ impl Grok {
         self.expression.room()
     }
 
+    /// What is probably not meant as it is written.
+    pub fn warnings(&self) -> &[String] {
+        self.expression.warnings()
+    }
+
     /// The names under which it captures something.
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.captures.iter().map(|capture| capture.name.as_str())
@@ -309,6 +314,62 @@ mod tests {
             for name in dictionary(naming).keys() {
                 let made = Grok::new(&[&format!("%{{{name}:x}}")], &BTreeMap::new(), naming);
                 assert!(made.is_ok(), "{name}: {}", made.unwrap_err());
+            }
+        }
+    }
+
+    #[test]
+    fn groups_are_counted_within_the_pattern() {
+        for (pattern, text, expected) in [
+            (r"^(a|b)\1$", "bb", ""),
+            (r"^(a|b)\1$", "ba", "-"),
+            (r"^(a)(b)\2\k<1>$", "abba", ""),
+            (r"^%{WORD:w} (?:x)$", "q x", "w=q"),
+            (r"^(?<x>o)\k<x>$", "oo", "x=o"),
+            // Optional, not just as few as possible.
+            (r"^b(?<x>a{2}?)$", "b", "x="),
+            (r"^(?<x>a{1,2}?)", "aa", "x=a"),
+            (r"^(?<x>\u0061)$", "u0061", "x=u0061"),
+        ] {
+            assert_eq!(show(pattern, text), expected, "{pattern}");
+        }
+    }
+
+    #[test]
+    fn what_is_wrong_is_told_in_the_words_of_ruby() {
+        for (pattern, expected) in [
+            ("(?<7up>.)", "invalid group name <7up>"),
+            ("(?<open", "invalid group name <open>"),
+            ("(?<>.)", "group name is empty"),
+            ("[ab", "premature end of char-class"),
+            ("[]", "empty char-class"),
+            ("[[:no:]]", "invalid POSIX bracket type"),
+            ("[9-0]", "empty range in char class"),
+            ("ab)", "unmatched close parenthesis"),
+            ("(ab", "end pattern with unmatched parenthesis"),
+            ("+b", "target of repeat operator is not specified"),
+            ("b{4,2}", "upper is smaller than lower in repeat range"),
+            (r"\p{Nope}", "invalid character property name <Nope>"),
+            (r"\k<no>", "undefined name <no> reference"),
+            (r"(b)\2", "invalid backref number/name"),
+            (r"%{WORD:w}(b)\1", "numbered backref/call is not allowed. (use name)"),
+            (r"a\Kb", r"\K is not supported"),
+            (r"(?<x>b)\g<x>", r"\g is not supported"),
+        ] {
+            assert_eq!(grok(&[pattern], &[]).unwrap_err(), expected, "{pattern}");
+        }
+    }
+
+    #[test]
+    fn patterns_that_look_wrong_are_warned_of() {
+        let warnings = |pattern: &str| grok(&[pattern], &[]).unwrap().warnings().join("; ");
+        assert_eq!(warnings(r"\w\-\_[\]\w]\Q\u"), "");
+        assert_eq!(warnings(r"\y[\A]"), r"Unknown escape \y is ignored; Unknown escape \A is ignored");
+        assert_eq!(warnings("b]"), "regular expression has ']' without escape");
+        for naming in [Naming::Legacy, Naming::Ecs] {
+            for name in dictionary(naming).keys() {
+                let made = Grok::new(&[&format!("%{{{name}}}")], &BTreeMap::new(), naming).unwrap();
+                assert!(made.warnings().is_empty(), "{name}: {:?}", made.warnings());
             }
         }
     }
