@@ -3,8 +3,8 @@
 
 use std::sync::Arc;
 
-use crate::dissect::Dissect;
-use crate::grok::Grok;
+use ruskdb_extract::{Dissect, Grok};
+
 use crate::regexes::{Pattern, PatternObject};
 use crate::types::{self, ClassId};
 use crate::value::{Object, Value};
