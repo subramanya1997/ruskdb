@@ -18,6 +18,8 @@ mod left_out;
 mod lookups;
 #[path = "vectors/retrievers.rs"]
 mod retrievers;
+#[path = "vectors/totals.rs"]
+mod totals;
 #[path = "vectors/values.rs"]
 mod values;
 
