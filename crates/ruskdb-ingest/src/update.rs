@@ -401,7 +401,8 @@ impl Worker {
         Ok(out)
     }
 
-    /// The document at a place, with its JSON if that is to be `read`.
+    /// The document at a place, with its JSON and its routing value if those
+    /// are to be `read`.
     fn live(&self, place: &Place, read: bool) -> Result<Now<'static>> {
         let gone = || Error::Index(format!("split {} has no segment {}", place.split, place.segment));
         let Opened { searcher, numbers } = self.splits.get(&place.split).ok_or_else(gone)?;
@@ -417,6 +418,8 @@ impl Worker {
             let source =
                 doc.get_first(self.mapper.source_field()).and_then(|v| v.as_str().map(str::to_owned));
             now.raw = source.ok_or_else(|| Error::Index("a document without its source".into()))?.into();
+        }
+        if read || self.mapper.routing().matters() {
             now.routing = Names::open(segment, ROUTING_FIELD)?.of(place.doc)?.pop();
         }
         Ok(now)
@@ -502,9 +505,29 @@ fn work_out(
     // The document made of `now`, if that has been necessary already.
     let mut built = None;
     let mut touched = false;
+    let missing = |context: &Context<'_>| {
+        let reason = format!("[{}]: document missing", chain.id);
+        let problem = Problem::new(404, "document_missing_exception", reason);
+        let error = in_index(problem, context.index, context.uuid);
+        Done { error: Some(error), ..Outcome::Missing.into() }
+    };
     let mut done = Vec::with_capacity(chain.steps.len());
     for (place, step) in (first_place..).zip(&chain.steps) {
         let input = &step.inputs[step.input];
+        // A document routed elsewhere is not there for whoever wants to do
+        // something to it. Written again, it is replaced all the same: there
+        // is only one with an id.
+        let is_hidden = |now: &Now<'_>| {
+            matches!(input.action, Action::Update(_) | Action::Delete)
+                && !mapper.routing().leads_to(&chain.id, now.routing.as_deref(), input.routing.as_deref())
+        };
+        if now.as_ref().is_some_and(is_hidden) {
+            done.push(match input.action {
+                Action::Delete => Done { version: 1, seq_no: SeqNo::Place(place), ..Outcome::Missing.into() },
+                _ => missing(context),
+            });
+            continue;
+        }
         let refused = input.condition.and_then(|condition| {
             // An update looks for the document first.
             let missing = now.is_none() && matches!(input.action, Action::Update(_));
@@ -586,11 +609,7 @@ fn work_out(
                         let source = update.return_source.then(|| now.raw.to_string());
                         Done { source, version: now.version, seq_no: now.seq_no, ..outcome.into() }
                     }
-                    (Ok(_), _) => {
-                        let reason = format!("[{}]: document missing", chain.id);
-                        let problem = Problem::new(404, "document_missing_exception", reason);
-                        Done { error: Some(in_index(problem, index, uuid)), ..Outcome::Missing.into() }
-                    }
+                    (Ok(_), _) => missing(context),
                     (Err(e), _) => Done { error: Some(e), ..Outcome::Invalid.into() },
                 }
             }

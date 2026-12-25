@@ -2,13 +2,15 @@
 
 use axum::Json;
 use axum::body::Bytes;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
 use ruskdb_common::Error;
-use ruskdb_search::SearchRequest;
+use ruskdb_metastore::Expand;
+use ruskdb_search::{Scope, SearchRequest};
 use serde_json::{Value, json};
 
+use super::options::{Params, expand};
 use super::{ApiResult, json_body};
 use crate::Node;
 
@@ -22,12 +24,17 @@ const X_CACHE: header::HeaderName = header::HeaderName::from_static("x-ruskdb-ca
 pub(super) async fn search(
     State(node): State<Node>,
     Path(index): Path<String>,
+    Query(params): Query<Params>,
     body: Bytes,
 ) -> ApiResult<Response> {
+    let scope = Scope { expression: &index, expand: expand(&params, Expand::DOCUMENTS)? };
     // The same request against the same versions of the same indexes has
     // the same answer.
-    let key = match &node.results {
-        Some(_) => Some((index.clone(), node.search.versions(&index).await?, body.clone())),
+    let mut key = match &node.results {
+        Some(_) => {
+            let versions = node.search.versions(scope).await?;
+            versions.map(|versions| (index.clone(), versions, body.clone()))
+        }
         None => None,
     };
     if let (Some(results), Some(key)) = (&node.results, &key)
@@ -35,9 +42,13 @@ pub(super) async fn search(
     {
         return Ok(json_bytes(found, "hit"));
     }
-    let request = SearchRequest::from_json(&json_body(&body)?)?;
+    let parsed = json_body(&body)?;
+    if ruskdb_search::changes_with_time(&parsed) {
+        key = None;
+    }
+    let request = SearchRequest::from_json(&parsed)?;
     let before = node.storage.stats();
-    let response = node.search.search(&index, &request).await?;
+    let response = node.search.search(scope, &request).await?;
     let after = node.storage.stats();
 
     let took_ms = response.took.as_secs_f64() * 1000.0;
@@ -75,40 +86,44 @@ pub(super) async fn search(
     Ok(json_bytes(serialized, if node.results.is_some() { "miss" } else { "off" }))
 }
 
-pub(super) async fn count(State(node): State<Node>, Path(index): Path<String>, body: Bytes) -> ApiResult {
+pub(super) async fn count(
+    State(node): State<Node>,
+    Path(index): Path<String>,
+    Query(params): Query<Params>,
+    body: Bytes,
+) -> ApiResult {
+    let scope = Scope { expression: &index, expand: expand(&params, Expand::DOCUMENTS)? };
     let body = json_body(&body)?;
-    let count = node.search.count(&index, body.get("query").cloned()).await?;
+    let count = node.search.count(scope, body.get("query").cloned()).await?;
     Ok(Json(json!({ "count": count })))
 }
 
 /// `POST /_search`: every index.
-pub(super) async fn search_all(state: State<Node>, body: Bytes) -> ApiResult<Response> {
-    search(state, Path("_all".to_string()), body).await
+pub(super) async fn search_all(
+    state: State<Node>,
+    params: Query<Params>,
+    body: Bytes,
+) -> ApiResult<Response> {
+    search(state, Path("_all".to_string()), params, body).await
 }
 
 /// `POST /_count`: every index.
-pub(super) async fn count_all(state: State<Node>, body: Bytes) -> ApiResult {
-    count(state, Path("_all".to_string()), body).await
+pub(super) async fn count_all(state: State<Node>, params: Query<Params>, body: Bytes) -> ApiResult {
+    count(state, Path("_all".to_string()), params, body).await
 }
 
 /// `POST /_msearch`: several searches in one request.
-pub(super) async fn msearch_all(state: State<Node>, body: Bytes) -> ApiResult {
-    msearch(state, Path("_all".to_string()), body).await
+pub(super) async fn msearch_all(state: State<Node>, params: Query<Params>, body: Bytes) -> ApiResult {
+    msearch(state, Path("_all".to_string()), params, body).await
 }
 
 /// What an `_msearch` header may hold besides the index.
 const MSEARCH_HINTS: &[&str] = &[
-    "allow_no_indices",
-    "allowNoIndices",
     "allow_partial_search_results",
     "ccs_minimize_roundtrips",
     "ccsMinimizeRoundtrips",
-    "expand_wildcards",
-    "expandWildcards",
     "ignore_throttled",
     "ignoreThrottled",
-    "ignore_unavailable",
-    "ignoreUnavailable",
     "max_concurrent_shard_requests",
     "preference",
     "project_routing",
@@ -121,12 +136,38 @@ const MSEARCH_HINTS: &[&str] = &[
     "types",
 ];
 
+/// What an `_msearch` header may say about the index, under each of its
+/// names and under that of the parameter.
+const MSEARCH_EXPAND: &[(&str, &str)] = &[
+    ("allow_no_indices", "allow_no_indices"),
+    ("allowNoIndices", "allow_no_indices"),
+    ("expand_wildcards", "expand_wildcards"),
+    ("expandWildcards", "expand_wildcards"),
+    ("ignore_unavailable", "ignore_unavailable"),
+    ("ignoreUnavailable", "ignore_unavailable"),
+];
+
+/// A value from a header the way a parameter has it.
+fn as_param(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        Value::Array(list) => list.iter().map(as_param).collect::<Vec<_>>().join(","),
+        other => other.to_string(),
+    }
+}
+
 /// `POST /{index}/_msearch`. The body is pairs of lines: a header naming
 /// the index (`{"index": "a,b"}`, or `{}` for the one in the path) and a
 /// search body. The searches run at the same time; each gets its own
 /// response or error, in order, so one bad search does not fail the rest.
-pub(super) async fn msearch(State(node): State<Node>, Path(index): Path<String>, body: Bytes) -> ApiResult {
+pub(super) async fn msearch(
+    State(node): State<Node>,
+    Path(index): Path<String>,
+    Query(params): Query<Params>,
+    body: Bytes,
+) -> ApiResult {
     let started = std::time::Instant::now();
+    let usual = expand(&params, Expand::DOCUMENTS)?;
     let text = std::str::from_utf8(&body).map_err(|_| Error::invalid("the body is not valid UTF-8"))?;
     // A header line may be empty, so blank lines count, except at the end.
     let lines: Vec<&str> = text.trim_end().lines().collect();
@@ -142,7 +183,7 @@ pub(super) async fn msearch(State(node): State<Node>, Path(index): Path<String>,
         let (header, search) = (header.to_string(), search.to_string());
         async move {
             let header = json_body(header.as_bytes())?;
-            let mut named = None;
+            let (mut named, mut options) = (None, Params::new());
             let fields = match &header {
                 Value::Null => None,
                 Value::Object(fields) => Some(fields),
@@ -153,8 +194,12 @@ pub(super) async fn msearch(State(node): State<Node>, Path(index): Path<String>,
                     "index" | "indices" => named = Some(value),
                     // Hints that change nothing here.
                     key if MSEARCH_HINTS.contains(&key) => {}
-                    // A misspelt [index] would search something else.
                     other => {
+                        if let Some((_, param)) = MSEARCH_EXPAND.iter().find(|(name, _)| *name == other) {
+                            options.insert(param.to_string(), as_param(value));
+                            continue;
+                        }
+                        // A misspelt [index] would search something else.
                         let reason = format!("key [{other}] is not supported in the metadata section");
                         return Err(Error::invalid(reason));
                     }
@@ -175,7 +220,8 @@ pub(super) async fn msearch(State(node): State<Node>, Path(index): Path<String>,
                 return Err(Error::invalid("the line after a header must hold a search"));
             }
             let request = SearchRequest::from_json(&json_body(search.as_bytes())?)?;
-            let response = node.search.search(&target, &request).await?;
+            let scope = Scope { expression: &target, expand: expand(&options, usual)? };
+            let response = node.search.search(scope, &request).await?;
             Ok::<_, Error>(response.to_json(&target))
         }
     };

@@ -18,6 +18,8 @@ use crate::leaf::{SplitStats, for_all};
 pub(crate) struct Bound {
     pub request: Arc<Request>,
     pub aggs: Vec<BoundAgg>,
+    /// What aggregations that go past the query see, if not all documents.
+    pub everything: Option<Box<dyn Query>>,
     /// By number of the aggregation.
     pub shapes: Vec<Shape>,
     /// Whether no other index takes part.
@@ -82,7 +84,13 @@ impl Bound {
             return Ok((count, own));
         }
         let mut pass = Pass { aggs: &self.aggs, global: true, segment, subs: None, count: 0 };
-        pass.everything()?;
+        match &self.everything {
+            None => pass.everything()?,
+            Some(query) => {
+                let scoring = EnableScoring::disabled_from_searcher(segment.split.searcher());
+                pass.matches(&*query.weight(scoring).map_err(crate::leaf::err)?, false)?;
+            }
+        }
         let global = pass.finish(true)?;
         let (mut own, mut global) = (own.into_iter(), global.into_iter());
         let next = |agg: &BoundAgg| {

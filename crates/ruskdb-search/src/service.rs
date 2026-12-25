@@ -3,13 +3,13 @@
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use futures::{StreamExt, TryStreamExt};
 use parking_lot::Mutex;
 use ruskdb_common::{Error, IndexConfig, Problem, Result};
-use ruskdb_metastore::{Manifest, Metastore, SplitMeta, VersionsMeta, split_key};
+use ruskdb_metastore::{Access, Expand, Manifest, Metastore, SplitMeta, Target, VersionsMeta, split_key};
 use ruskdb_split::{
     DeletedDocs, DocMapper, DocNumbers, IGNORED_FIELD, Names, ROUTING_FIELD, SplitCache, SplitDirectory,
     SplitNumbers, Versions, read_error,
@@ -24,7 +24,7 @@ use tokio::sync::OnceCell;
 use crate::aggs;
 use crate::highlight::Highlighter;
 use crate::leaf::{self, CountPlan, LeafRequest, LeafResponse, Ranking, SortValue, SplitStats};
-use crate::query::QueryBuilder;
+use crate::query::{QueryBuilder, changes_with_time};
 use crate::request::{About, Hit, SearchRequest, SearchResponse, SearchStats, SourceFilter, TrackTotal};
 use crate::suggest::{self, Completion, Correction, Vocabulary};
 
@@ -113,10 +113,6 @@ struct Inner {
     /// close readers of splits that have been merged away.
     live: Mutex<HashMap<String, LiveSplits>>,
     contexts: Mutex<HashMap<String, Arc<QueryContext>>>,
-    /// When the index names were last listed, and what they were.
-    index_names: Mutex<Option<(Instant, Arc<Vec<String>>)>>,
-    /// How often this node was told that the names changed.
-    name_changes: AtomicU64,
     /// Aggregations over all of a split, by (view, aggregations).
     whole_aggs: moka::sync::Cache<(String, String), Arc<Vec<aggs::Partial>>>,
     /// Turns at the cores, see `SearchConfig::max_concurrent_searches`.
@@ -135,6 +131,25 @@ struct Inner {
     preloaded: Mutex<std::collections::HashSet<String>>,
     /// Vocabularies by (index, field, state of the index).
     vocabularies: moka::future::Cache<(String, String, String), Arc<Vocabulary>>,
+}
+
+/// Which indexes a search is about: an expression, and how it is taken.
+#[derive(Debug, Clone, Copy)]
+pub struct Scope<'a> {
+    pub expression: &'a str,
+    pub expand: Expand,
+}
+
+impl<'a> From<&'a str> for Scope<'a> {
+    fn from(expression: &'a str) -> Self {
+        Self { expression, expand: Expand::DOCUMENTS }
+    }
+}
+
+impl<'a> From<&'a String> for Scope<'a> {
+    fn from(expression: &'a String) -> Self {
+        expression.as_str().into()
+    }
 }
 
 #[derive(Clone)]
@@ -169,8 +184,6 @@ impl SearchService {
                 readers,
                 live: Mutex::default(),
                 contexts: Mutex::default(),
-                index_names: Mutex::new(None),
-                name_changes: AtomicU64::new(0),
                 whole_aggs: moka::sync::Cache::builder().max_capacity(10_000).build(),
                 cores,
                 slow_builds,
@@ -229,22 +242,19 @@ impl SearchService {
         Ok(loaded)
     }
 
-    /// Lists the index names afresh for the next search that needs them.
-    /// Call when an index is created.
-    pub fn names_changed(&self) {
-        let mut kept = self.inner.index_names.lock();
-        self.inner.name_changes.fetch_add(1, Relaxed);
-        *kept = None;
-    }
-
     /// Forgets cached state for an index. Call when the index is deleted.
     pub fn forget_index(&self, index: &str) {
-        self.names_changed();
+        self.inner.metastore.names_changed();
         self.inner.contexts.lock().remove(index);
         self.inner.live.lock().remove(index);
         if let Some(cache) = &self.inner.config.split_cache {
             cache.remove_index(index);
         }
+    }
+
+    /// Refuses a query that could not be run on an index like this.
+    pub fn check_query(&self, config: &IndexConfig, query: &Value) -> Result<()> {
+        QueryBuilder::new(DocMapper::new(config)?).build(query).map(|_| ())
     }
 
     /// Closes readers of splits that left the index since the manifest
@@ -280,7 +290,7 @@ impl SearchService {
         {
             return Ok(ctx.clone());
         }
-        let builder = QueryBuilder::new(DocMapper::new(&manifest.config)?);
+        let builder = QueryBuilder::for_index(&manifest.config)?;
         let ctx = Arc::new(QueryContext { config: manifest.config.clone(), builder });
         self.inner.contexts.lock().insert(name.clone(), ctx.clone());
         Ok(ctx)
@@ -393,9 +403,9 @@ impl SearchService {
         opened.get_or_try_init(open).await.cloned()
     }
 
-    pub async fn count(&self, index: &str, query: Option<serde_json::Value>) -> Result<u64> {
+    pub async fn count(&self, scope: impl Into<Scope<'_>>, query: Option<serde_json::Value>) -> Result<u64> {
         let request = SearchRequest { query, size: 0, track_total: TrackTotal::Exact, ..Default::default() };
-        Ok(self.search(index, &request).await?.total)
+        Ok(self.search(scope, &request).await?.total)
     }
 
     /// Those of the documents with these ids that exist, by id. `source` says
@@ -434,145 +444,98 @@ impl SearchService {
         }
     }
 
-    /// The indexes an expression names: `a`, `a,b`, `prod-*`, `_all`, with
-    /// `-name` or `-pattern` taking indexes back out. A plain name is
-    /// returned as it is, whether or not the index exists.
-    pub async fn resolve(&self, expression: &str) -> Result<Vec<String>> {
-        if !expression.contains([',', '*']) && expression != "_all" {
-            return Ok(vec![expression.to_string()]);
-        }
-        let all = self.index_names().await?;
-        let mut chosen: Vec<String> = Vec::new();
-        for part in expression.split(',').map(str::trim).filter(|part| !part.is_empty()) {
-            let (exclude, pattern) = match part.strip_prefix('-') {
-                Some(pattern) => (true, pattern),
-                None => (false, part),
-            };
-            let matching: Vec<String> = match pattern {
-                "_all" | "*" => all.to_vec(),
-                pattern if pattern.contains('*') => {
-                    all.iter().filter(|name| glob(pattern, name)).cloned().collect()
-                }
-                name => {
-                    // It may be newer than the listing.
-                    if !all.iter().any(|known| known == name) {
-                        match self.inner.metastore.manifest(name, self.inner.config.manifest_staleness).await
-                        {
-                            Ok(_) | Err(Error::Internal(_)) => {}
-                            Err(e) => return Err(e),
-                        }
-                    }
-                    vec![name.to_string()]
-                }
-            };
-            if exclude {
-                chosen.retain(|name| !matching.contains(name));
-            } else {
-                for name in matching {
-                    if !chosen.contains(&name) {
-                        chosen.push(name);
-                    }
-                }
-            }
-        }
-        Ok(chosen)
+    /// The indexes a search is about, see [`Metastore::resolve`].
+    pub async fn resolve(&self, scope: impl Into<Scope<'_>>) -> Result<Vec<Target>> {
+        let (scope, staleness) = (scope.into(), self.inner.config.manifest_staleness);
+        self.inner.metastore.resolve(scope.expression, &scope.expand, staleness).await
     }
 
-    /// The indexes an expression names with the version of each, as one
-    /// string. Two searches that see the same string see the same data.
-    pub async fn versions(&self, expression: &str) -> Result<String> {
+    /// The indexes a search is about with the version of each, and what
+    /// aliases leave of them, as one string. Two searches that see the same
+    /// string see the same data. `None` if that depends on the time.
+    pub async fn versions(&self, scope: impl Into<Scope<'_>>) -> Result<Option<String>> {
+        let (scope, staleness) = (scope.into(), self.inner.config.manifest_staleness);
         let mut out = String::new();
-        for name in self.resolve(expression).await? {
-            let staleness = self.inner.config.manifest_staleness;
-            match self.inner.metastore.manifest(&name, staleness).await {
-                Ok(manifest) => out.push_str(&format!("{name}@{};", state_of(&manifest))),
-                Err(Error::NotFound(_)) if !names_exactly(expression, &name) => {}
-                Err(e) => return Err(e),
+        for target in self.resolve(scope).await? {
+            let found = self.inner.metastore.manifest_of(&target, &scope.expand, staleness).await?;
+            let Some(manifest) = found else { continue };
+            out.push_str(&format!("{}@{};", target.index, state_of(&manifest)));
+            if let Some(filter) = &target.filter {
+                if changes_with_time(filter) {
+                    return Ok(None);
+                }
+                out.push_str(&format!("{filter};"));
             }
         }
-        Ok(out)
-    }
-
-    /// Every index name, listed from the bucket at most every few seconds.
-    async fn index_names(&self) -> Result<Arc<Vec<String>>> {
-        if let Some((listed, names)) = &*self.inner.index_names.lock()
-            && listed.elapsed() < INDEX_NAMES_TTL
-        {
-            return Ok(names.clone());
-        }
-        let changes = self.inner.name_changes.load(Relaxed);
-        let names = Arc::new(self.inner.metastore.list_indexes().await?);
-        let mut kept = self.inner.index_names.lock();
-        // Not if a name came or went meanwhile: it may have been listed before.
-        if self.inner.name_changes.load(Relaxed) == changes {
-            *kept = Some((Instant::now(), names.clone()));
-        }
-        Ok(names)
+        Ok(Some(out))
     }
 
     /// Searches one index or several (see [`resolve`](Self::resolve)).
     /// Across indexes the hits are ranked together, totals add up and
     /// aggregations are merged, exactly as across the splits of one index.
-    pub async fn search(&self, index: &str, request: &SearchRequest) -> Result<SearchResponse> {
-        self.settled(index, || self.search_once(index, request)).await
+    pub async fn search(
+        &self,
+        scope: impl Into<Scope<'_>>,
+        request: &SearchRequest,
+    ) -> Result<SearchResponse> {
+        let scope = scope.into();
+        self.settled(scope, || self.search_once(scope, request)).await
     }
 
     /// Runs a search again if it failed and the data has changed: its splits
     /// may have been removed under it, by deleting the index or by a merge on
     /// another node this one had not heard of.
-    async fn settled<T, F>(&self, expression: &str, run: impl Fn() -> F) -> Result<T>
+    async fn settled<T, F>(&self, scope: Scope<'_>, run: impl Fn() -> F) -> Result<T>
     where
         F: Future<Output = Result<T>>,
     {
-        let names = self.resolve(expression).await?;
-        let known = |names: &[String]| -> Vec<Option<Arc<Manifest>>> {
-            names.iter().map(|name| self.inner.metastore.cached(name)).collect()
+        let metastore = &self.inner.metastore;
+        let targets = self.resolve(scope).await?;
+        let known = |targets: &[Target]| -> Vec<Option<Arc<Manifest>>> {
+            targets.iter().map(|target| metastore.cached(&target.index)).collect()
         };
-        let before = known(&names);
+        let before = known(&targets);
         let error = match run().await {
             Err(error @ (Error::Storage(_) | Error::Index(_) | Error::Internal(_))) => error,
             result => return result,
         };
         // What a pattern stands for may have changed as well.
-        self.names_changed();
-        let names_now = match self.resolve(expression).await {
-            Ok(names) => names,
+        metastore.names_changed();
+        let targets_now = match self.resolve(scope).await {
+            Ok(targets) => targets,
             Err(e @ Error::NotFound(_)) => return Err(e),
             Err(_) => return Err(error),
         };
-        for name in &names_now {
-            match self.inner.metastore.refresh(name).await {
+        for target in &targets_now {
+            match metastore.refresh(&target.index).await {
                 Ok(_) => {}
-                Err(Error::NotFound(_)) if !names_exactly(expression, name) => self.names_changed(),
+                Err(Error::NotFound(_)) if !target.named => metastore.names_changed(),
                 Err(e @ Error::NotFound(_)) => return Err(e),
                 Err(_) => return Err(error),
             }
         }
-        let same = before.iter().zip(known(&names)).all(|(before, now)| match (before, &now) {
+        let same = before.iter().zip(known(&targets)).all(|(before, now)| match (before, &now) {
             (Some(before), Some(now)) => Arc::ptr_eq(before, now),
             _ => false,
         });
-        if same && names == names_now { Err(error) } else { run().await }
+        if same && targets == targets_now { Err(error) } else { run().await }
     }
 
-    async fn search_once(&self, index: &str, request: &SearchRequest) -> Result<SearchResponse> {
+    async fn search_once(&self, scope: Scope<'_>, request: &SearchRequest) -> Result<SearchResponse> {
         let started = Instant::now();
-        let names = self.resolve(index).await?;
-        let single = names.len() == 1;
         let aggs = request.aggs.as_ref().map(aggs::Request::parse).transpose()?.map(Arc::new);
         let aggs = aggs.as_ref();
-        let outcomes = futures::future::try_join_all(names.iter().map(|name| async move {
-            match self.gather(name, request, aggs, single, started).await {
-                // A pattern matches what there is. An index deleted since the
-                // names were listed is not missing, only gone.
-                Err(Error::NotFound(_))
-                    if !names_exactly(index, name)
-                        && self.inner.metastore.cached(name).is_none_or(|m| m.deleted) =>
-                {
-                    Ok(None)
-                }
-                result => result.map(Some),
-            }
+        let targets = self.resolve(scope).await?;
+        let single = targets.len() == 1;
+        let (metastore, staleness) = (&self.inner.metastore, self.inner.config.manifest_staleness);
+        let outcomes = futures::future::try_join_all(targets.iter().map(|target| async move {
+            let found = metastore.manifest_of(target, &scope.expand, staleness).await?;
+            let Some(manifest) = found else { return Ok(None) };
+            manifest.check(Access::Read)?;
+            let filter = target.filter.as_deref();
+            let within = filter.map(|filter| filtered(request, filter));
+            let request = within.as_ref().unwrap_or(request);
+            self.gather(manifest, request, aggs, filter, single, started).await.map(Some)
         }))
         .await?;
         let mut gathered = Vec::with_capacity(outcomes.len());
@@ -586,34 +549,39 @@ impl SearchService {
     }
 
     /// Searches the splits of one index and returns its candidates for the
-    /// page, unfetched. With `shortcuts`, answers that need no merging with
+    /// page, unfetched. Only documents that match `filter` are there, which is
+    /// part of the request already. With `shortcuts`, answers that need no merging with
     /// other indexes are returned finished.
     async fn gather(
         &self,
-        index: &str,
+        manifest: Arc<Manifest>,
         request: &SearchRequest,
         aggs: Option<&Arc<aggs::Request>>,
+        filter: Option<&Value>,
         shortcuts: bool,
         started: Instant,
     ) -> Result<Outcome> {
         let inner = &self.inner;
-        let manifest = inner.metastore.manifest(index, inner.config.manifest_staleness).await?;
+        let index = manifest.config.name.as_str();
         let ctx = self.context(&manifest)?;
         self.observe(&manifest).await;
         let mut stats = SearchStats { splits_total: manifest.splits.len(), ..Default::default() };
 
         // Validate everything before touching a split, so a bad request
         // fails the same way on an empty index as on a full one.
-        let query = match &request.query {
+        let now = crate::query::now();
+        let built = match &request.query {
             Some(dsl) if crate::limits::takes_a_while(dsl) => {
                 // Among themselves they queue; other searches go ahead.
                 let _turn = inner.slow_builds.acquire().await.map_err(Error::internal)?;
                 let (ctx, dsl) = (ctx.clone(), dsl.clone());
-                tokio::task::spawn_blocking(move || ctx.builder.build(&dsl)).await.map_err(join_err)??
+                let built = tokio::task::spawn_blocking(move || ctx.builder.build_at(&dsl, now));
+                built.await.map_err(join_err)?
             }
-            Some(dsl) => ctx.builder.build(dsl)?,
-            None => Box::new(tantivy::query::AllQuery),
+            Some(dsl) => ctx.builder.build_at(dsl, now),
+            None => Ok(crate::query::Built::everything()),
         };
+        let query = built.map_err(|error| crate::query::in_search(error, index, &manifest.uuid))?.query;
         let ranking = match &request.sort {
             None => Ranking::Score,
             Some(sort) => {
@@ -624,8 +592,9 @@ impl SearchService {
         let aggs = match aggs {
             Some(aggs) => {
                 let (config, builder) = (&ctx.config, &ctx.builder);
-                let binding = aggs::Binding { index, config, builder, now: now_nanos() };
-                Some(Arc::new(aggs.bind(&binding, shortcuts)?))
+                let binding = aggs::Binding { index, config, builder, filter, now };
+                let bound = aggs.bind(&binding, shortcuts);
+                Some(Arc::new(bound.map_err(|e| crate::query::in_search(e, index, &manifest.uuid))?))
             }
             None => None,
         };
@@ -660,12 +629,7 @@ impl SearchService {
         }
 
         let bounds = match (&request.query, &ctx.config.timestamp_field) {
-            // Bounds in a format of the field's own may mean something else.
-            (Some(dsl), Some(field))
-                if ctx.config.mapping.get(field).is_some_and(|field| field.text("format").is_none()) =>
-            {
-                crate::query::time_bounds(dsl, field)
-            }
+            (Some(dsl), Some(field)) => ctx.builder.time_bounds(dsl, field, now),
             _ => (None, None),
         };
         let needs_all = aggs.as_ref().is_some_and(|aggs| aggs.request.needs_all_splits);
@@ -1236,21 +1200,11 @@ impl Returning {
     }
 }
 
-/// How long a listing of index names is trusted. An index created on
-/// another node shows up in `prod-*` and `_all` within this time.
-const INDEX_NAMES_TTL: Duration = Duration::from_secs(5);
-
 /// Times the reader of a split is opened again because the mapping has grown.
 const MAX_REOPENINGS: usize = 8;
 
 /// Documents the aggregations of one search may return.
 const MAX_AGGREGATED_HITS: usize = 100_000;
-
-/// What `now` stands for in a request.
-fn now_nanos() -> i128 {
-    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-    since.map_or(0, |since| since.as_nanos() as i128)
-}
 
 /// What one index contributes to a search before hits are fetched.
 struct Gathered {
@@ -1274,27 +1228,12 @@ enum Outcome {
     Gathered(Box<Gathered>),
 }
 
-/// Whether an expression asks for this index by its full name.
-fn names_exactly(expression: &str, name: &str) -> bool {
-    // A plain name is taken as it is, blanks included.
-    expression == name || expression.split(',').any(|part| part.trim() == name)
-}
-
-/// True when `name` matches `pattern`, where `*` stands for any characters.
-fn glob(pattern: &str, name: &str) -> bool {
-    let mut parts = pattern.split('*');
-    let Some(mut rest) = name.strip_prefix(parts.next().unwrap_or("")) else { return false };
-    let parts: Vec<&str> = parts.collect();
-    for (i, part) in parts.iter().enumerate() {
-        if i + 1 == parts.len() {
-            return rest.ends_with(part);
-        }
-        match rest.find(part) {
-            Some(at) => rest = &rest[at + part.len()..],
-            None => return false,
-        }
-    }
-    rest.is_empty()
+/// A search that finds only what an alias lets through. Scores stay the
+/// same.
+fn filtered(request: &SearchRequest, filter: &Value) -> SearchRequest {
+    let query = request.query.clone().unwrap_or_else(|| serde_json::json!({ "match_all": {} }));
+    let query = serde_json::json!({ "bool": { "must": [query], "filter": [filter] } });
+    SearchRequest { query: Some(query), ..request.clone() }
 }
 
 /// Size of the ranges a split is downloaded in when preloading.
@@ -1467,14 +1406,19 @@ impl SearchService {
         }
     }
 
-    /// Keeps manifests fresh and splits open (and preloaded) for every
-    /// index, so searches can use cached state without checking the bucket.
+    /// Keeps the registry and manifests fresh and splits open (and preloaded)
+    /// for every index, so searches can use cached state without checking the
+    /// bucket.
     pub fn spawn_maintenance(&self, interval: Duration) -> tokio::task::JoinHandle<()> {
         let service = self.clone();
         tokio::spawn(async move {
             let mut indexes: Vec<String> = Vec::new();
             let mut round = 0u64;
             loop {
+                // First, as every search needs it.
+                if let Err(error) = service.inner.metastore.registry().refresh().await {
+                    tracing::warn!(%error, "looking for changes of the registry failed");
+                }
                 // Listing is the expensive request; indexes appear rarely.
                 if round.is_multiple_of(15) {
                     match service.inner.metastore.list_indexes().await {
@@ -1561,7 +1505,7 @@ impl SearchService {
         text: &str,
         size: usize,
     ) -> Result<SuggestResponse> {
-        self.settled(index, || self.suggest_once(index, field, text, size)).await
+        self.settled(index.into(), || self.suggest_once(index, field, text, size)).await
     }
 
     async fn suggest_once(
@@ -1572,7 +1516,19 @@ impl SearchService {
         size: usize,
     ) -> Result<SuggestResponse> {
         let started = Instant::now();
-        let manifest = self.inner.metastore.manifest(index, self.inner.config.manifest_staleness).await?;
+        let targets = self.resolve(index).await?;
+        let [target] = targets.as_slice() else {
+            return Err(Error::invalid(format!("suggestions come from one index, and [{index}] is several")));
+        };
+        if target.filter.is_some() {
+            // They come from all documents, also those it hides.
+            return Err(Error::invalid(format!("[{index}] has a filter, which suggestions cannot respect")));
+        }
+        let (metastore, staleness) = (&self.inner.metastore, self.inner.config.manifest_staleness);
+        let manifest = metastore.manifest_of(target, &Expand::DOCUMENTS, staleness).await?;
+        let manifest = manifest.ok_or_else(|| Error::NotFound(format!("index [{index}]")))?;
+        manifest.check(Access::Read)?;
+        let index = target.index.as_str();
         let vocabulary = self.vocabulary(index, &manifest, field).await?;
         let ctx = self.context(&manifest)?;
         let is_text = matches!(ctx.builder.mapper().field(field), Some((_, ruskdb_common::FieldType::Text)));

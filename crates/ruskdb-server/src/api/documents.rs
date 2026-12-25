@@ -11,17 +11,19 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use futures::StreamExt;
-use ruskdb_common::{Error, FieldMapping, Kind, Problem, java_text};
+use ruskdb_common::{Error, FieldMapping, Kind, Problem, Routing, java_text};
 use ruskdb_ingest::{
     Action, DocInput, ItemResult, MAX_RETURNED_BYTES, Outcome, PRIMARY_TERM, Update, Upsert,
 };
 use ruskdb_search::{Hit, SourceFilter};
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 
+use super::bulk::token;
 use super::conditions::{Operation, Versioning, check_id, validation_failed};
 use super::error::{classify, describe, error_body};
+use super::options::strict_flag;
 use super::search::MAX_MSEARCH;
 use super::{ApiError, ApiResult, settings};
 use crate::Node;
@@ -144,6 +146,8 @@ struct Reading {
     stored: Option<Vec<String>>,
     /// The version it has to have.
     version: Option<i64>,
+    /// What it is to be found by, if not its id.
+    routing: Option<String>,
 }
 
 impl Reading {
@@ -151,7 +155,8 @@ impl Reading {
         let stored = params.get("stored_fields");
         let stored = stored.map(|names| names.split(',').map(|name| name.trim().to_string()).collect());
         let version = Versioning::read(|name| params.get(name).cloned())?.wanted();
-        Ok(Self { source: Source::from_params(params), stored, version })
+        let routing = params.get("routing").filter(|routing| !routing.is_empty()).cloned();
+        Ok(Self { source: Source::from_params(params), stored, version, routing })
     }
 
     /// The same with what is missing taken from `other`.
@@ -161,7 +166,17 @@ impl Reading {
             Some(_) => self.source,
             None => self.source.or(other.source.clone()),
         };
-        Self { source, stored: self.stored.or(other.stored.clone()), version: self.version }
+        Self {
+            source,
+            stored: self.stored.or(other.stored.clone()),
+            version: self.version,
+            routing: self.routing.or(other.routing.clone()),
+        }
+    }
+
+    /// Whether something that is kept besides the document is named.
+    fn names(&self, metadata: &str) -> bool {
+        self.stored.iter().flatten().any(|name| name == metadata)
     }
 
     fn stored(&self) -> impl Iterator<Item = &str> {
@@ -170,7 +185,7 @@ impl Reading {
 
     /// How much of the document to return.
     fn source(&self) -> Source {
-        let named = self.stored.as_ref().map(|names| names.iter().any(|name| name == "_source"));
+        let named = self.stored.as_ref().map(|_| self.names("_source"));
         match (&self.source, named) {
             (Some(source), _) => source.clone(),
             (None, Some(false)) => Source::Nothing,
@@ -207,8 +222,12 @@ struct Document<'a> {
     source: Option<Cow<'a, RawValue>>,
     #[serde(skip_serializing_if = "Map::is_empty")]
     fields: Map<String, Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    error: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none", serialize_with = "with_root")]
+    error: Option<Error>,
+}
+
+fn with_root<S: Serializer>(error: &Option<Error>, serializer: S) -> Result<S::Ok, S::Error> {
+    error.as_ref().map(error_body).serialize(serializer)
 }
 
 impl<'a> Document<'a> {
@@ -219,9 +238,20 @@ impl<'a> Document<'a> {
         hit: Option<&'a Hit>,
         reading: &Reading,
     ) -> Result<Self, Error> {
-        let Some(hit) = hit else { return Ok(Self { index, id, found: Some(false), ..Self::default() }) };
-        let about = hit.about.as_ref().ok_or_else(|| Error::internal("nothing known about a document"))?;
         let manifest = node.metastore.cached(index);
+        let routing = manifest.as_ref().map(|manifest| Routing::of(&manifest.config));
+        let given = reading.routing.as_deref();
+        if let Some(routing) = &routing {
+            routing.check(id, given)?;
+        }
+        let is_led_to = |hit: &&Hit| {
+            let kept = hit.about.as_ref().and_then(|about| about.routing.as_deref());
+            routing.as_ref().is_none_or(|routing| routing.leads_to(id, kept, given))
+        };
+        let Some(hit) = hit.filter(is_led_to) else {
+            return Ok(Self { index, id, found: Some(false), ..Self::default() });
+        };
+        let about = hit.about.as_ref().ok_or_else(|| Error::internal("nothing known about a document"))?;
         if let Some(wanted) = reading.version.filter(|wanted| u64::try_from(*wanted) != Ok(about.version)) {
             let version = about.version;
             let why = format!("current version [{version}] is different than the one provided [{wanted}]");
@@ -249,7 +279,7 @@ impl<'a> Document<'a> {
             version: Some(about.version),
             seq_no: Some(about.seq_no),
             primary_term: Some(PRIMARY_TERM),
-            ignored: &about.ignored,
+            ignored: if reading.names("_ignored") { &about.ignored } else { &[] },
             routing: about.routing.as_deref(),
             found: Some(true),
             source,
@@ -278,10 +308,19 @@ fn stored_values(value: &Value, path: &str, field: &FieldMapping, out: &mut Vec<
     }
 }
 
-async fn read(node: &Node, index: &str, id: &str, params: &Params, source: Source) -> ApiResult<Option<Hit>> {
+/// The index a name stands for, and the document in it.
+async fn read(
+    node: &Node,
+    index: &str,
+    id: &str,
+    params: &Params,
+    source: Source,
+) -> ApiResult<(String, Option<Hit>)> {
     let max_staleness = max_staleness(node, params)?;
+    let index = node.metastore.index_to_read(index, node.config.search.manifest_staleness).await?;
     let ids = vec![id.to_string()];
-    Ok(node.search.documents(index, ids, source.filter(), max_staleness).await?.remove(id))
+    let hit = node.search.documents(&index, ids, source.filter(), max_staleness).await?.remove(id);
+    Ok((index.into_owned(), hit))
 }
 
 /// `GET /{index}/_doc/{id}`.
@@ -291,9 +330,9 @@ pub(super) async fn get(
     Query(params): Query<Params>,
 ) -> ApiResult<Response> {
     let reading = Reading::from_params(&params)?;
-    let hit = read(&node, &index, &id, &params, reading.needs()).await?;
-    let status = if hit.is_some() { StatusCode::OK } else { StatusCode::NOT_FOUND };
+    let (index, hit) = read(&node, &index, &id, &params, reading.needs()).await?;
     let document = Document::new(&node, &index, &id, hit.as_ref(), &reading)?;
+    let status = if document.found == Some(true) { StatusCode::OK } else { StatusCode::NOT_FOUND };
     Ok((status, Json(document)).into_response())
 }
 
@@ -307,10 +346,10 @@ pub(super) async fn get_source(
     if !reading.source().is_wanted() {
         return Err(ApiError(validation_failed(&["fetching source can not be disabled".into()])));
     }
-    let hit = read(&node, &index, &id, &params, reading.source()).await?;
+    let (index, hit) = read(&node, &index, &id, &params, reading.source()).await?;
     // Not of another version than the caller asked for.
-    Document::new(&node, &index, &id, hit.as_ref(), &reading)?;
-    match hit.and_then(|hit| hit.source) {
+    let document = Document::new(&node, &index, &id, hit.as_ref(), &reading)?;
+    match document.source {
         Some(source) => Ok(Json(source).into_response()),
         None => {
             let reason = format!("Document not found [{index}]/[{id}]");
@@ -321,11 +360,11 @@ pub(super) async fn get_source(
 
 /// The text of an `_id`. Numbers are taken digit by digit: two that differ
 /// must not become the same id by being rounded.
-fn id_as_written(id: &RawValue) -> Result<String, Error> {
+fn id_as_written(id: &RawValue) -> Option<String> {
     match serde_json::from_str(id.get()) {
-        Ok(Value::String(id)) => Ok(id),
-        Ok(Value::Number(_)) => Ok(id.get().to_string()),
-        _ => Err(Error::invalid(format!("invalid _id {id}"))),
+        Ok(Value::String(id)) => Some(id),
+        Ok(Value::Number(_)) => Some(id.get().to_string()),
+        _ => None,
     }
 }
 
@@ -344,9 +383,15 @@ fn parse_mget(body: &[u8], default_index: Option<&str>) -> Result<Vec<Wanted>, E
         let most = MAX_MGET_BYTES >> 20;
         return Err(Error::invalid(format!("the body of an [_mget] must not exceed {most} MiB")));
     }
+    if body.trim_ascii().is_empty() {
+        let reason = "request body or source parameter is required";
+        return Err(Problem::bad("parse_exception", reason).into());
+    }
     let body: Object<'_> = serde_json::from_slice(body).map_err(malformed)?;
-    if let Some(other) = body.keys().find(|key| !matches!(key.as_str(), "docs" | "ids")) {
-        return Err(Error::invalid(format!("[_mget] has no option [{other}]")));
+    if let Some((other, value)) = body.iter().find(|(key, _)| !matches!(key.as_str(), "docs" | "ids")) {
+        let found = serde_json::from_str(value.get()).map_err(malformed)?;
+        let reason = format!("unknown key [{other}] for a {}, expected [docs] or [ids]", token(&found));
+        return Err(Problem::bad("parsing_exception", reason).into());
     }
     let list = |name: &str| -> Result<Vec<&RawValue>, Error> {
         body.get(name).map_or(Ok(Vec::new()), |list| serde_json::from_str(list.get()).map_err(malformed))
@@ -360,17 +405,20 @@ fn parse_mget(body: &[u8], default_index: Option<&str>) -> Result<Vec<Wanted>, E
     let default_index: Option<Arc<str>> = default_index.map(Arc::from);
     let mut wanted = Vec::with_capacity(count);
     for id in ids {
-        let (index, id) = (default_index.clone(), Some(id_as_written(id)?));
-        wanted.push(Wanted { index, id, reading: Reading::default() });
+        let id =
+            id_as_written(id).ok_or_else(|| Error::invalid("ids array element should only contain ids"))?;
+        wanted.push(Wanted { index: default_index.clone(), id: Some(id), reading: Reading::default() });
     }
     for document in docs {
-        let document: Object<'_> = serde_json::from_str(document.get()).map_err(malformed)?;
+        let odd = || Error::invalid("docs array element should include an object");
+        let document: Object<'_> = serde_json::from_str(document.get()).map_err(|_| odd())?;
         let mut next = Wanted { index: default_index.clone(), id: None, reading: Reading::default() };
         let text = |name: &str| {
             let value: Value = serde_json::from_str(document.get(name)?.get()).ok()?;
             Some(value.as_str().map_or_else(|| value.to_string(), str::to_owned))
         };
         next.reading.version = Versioning::read(text)?.wanted();
+        next.reading.routing = text("routing").filter(|routing| !routing.is_empty() && routing != "null");
         for (key, value) in document {
             match key.as_str() {
                 _ if value.get() == "null" => {}
@@ -378,7 +426,7 @@ fn parse_mget(body: &[u8], default_index: Option<&str>) -> Result<Vec<Wanted>, E
                     let name: String = serde_json::from_str(value.get()).map_err(malformed)?;
                     next.index = Some(name.into());
                 }
-                "_id" => next.id = Some(id_as_written(value)?),
+                "_id" => next.id = Some(id_as_written(value).ok_or_else(odd)?),
                 "_source" => {
                     let wanted = serde_json::from_str(value.get()).map_err(malformed)?;
                     next.reading.source = Some(Source::from_json(&wanted)?);
@@ -392,12 +440,10 @@ fn parse_mget(body: &[u8], default_index: Option<&str>) -> Result<Vec<Wanted>, E
                     let names = names.iter().map(java_text);
                     next.reading.stored = Some(names.collect());
                 }
-                "version" | "_version" | "version_type" | "_version_type" => {}
-                // Says where a document is among the shards of an index.
-                "routing" | "_routing" => {}
+                "version" | "version_type" | "routing" => {}
                 other => {
-                    let reason = format!("[{other}] is not supported for a document of [_mget]");
-                    return Err(Error::invalid(reason));
+                    let reason = format!("failed to parse multi get request. unknown field [{other}]");
+                    return Err(Problem::bad("parse_exception", reason).into());
                 }
             }
         }
@@ -453,7 +499,9 @@ async fn get_many(node: &Node, index: Option<&str>, params: &Params, body: &[u8]
     let searches = lookups.into_iter().map(|Lookup { index, source, mut ids }| async move {
         ids.sort_unstable();
         ids.dedup();
-        node.search.documents(&index, ids, source.filter(), max_staleness).await
+        let index = node.metastore.index_to_read(&index, node.config.search.manifest_staleness).await?;
+        let hits = node.search.documents(&index, ids, source.filter(), max_staleness).await?;
+        Ok((index.into_owned(), hits))
     });
     let mut found = Vec::with_capacity(indexes.len());
     let mut searches = futures::stream::iter(searches).buffered(LOOKUPS_AT_ONCE);
@@ -471,15 +519,14 @@ async fn get_many(node: &Node, index: Option<&str>, params: &Params, body: &[u8]
         docs: Vec<Document<'a>>,
     }
     let docs = wanted.iter().map(|(lookup, id, reading)| {
-        let index = &indexes[*lookup];
         let document = match &found[*lookup] {
-            Ok(hits) => Document::new(node, index, id, hits.get(id), reading),
+            Ok((index, hits)) => Document::new(node, index, id, hits.get(id), reading),
             Err(error) => Err(error.clone()),
         };
         document.unwrap_or_else(|error| Document {
-            index,
+            index: &indexes[*lookup],
             id,
-            error: Some(error_body(&error)),
+            error: Some(error),
             ..Document::default()
         })
     });
@@ -522,7 +569,7 @@ pub(super) struct Written {
     #[serde(rename = "_index")]
     pub index: String,
     #[serde(rename = "_id")]
-    pub id: String,
+    pub id: Option<String>,
     #[serde(rename = "_version", skip_serializing_if = "Option::is_none")]
     version: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -539,7 +586,7 @@ pub(super) struct Written {
     #[serde(skip_serializing_if = "Option::is_none")]
     status: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<Value>,
+    pub error: Option<Problem>,
     #[serde(skip_serializing_if = "Option::is_none")]
     get: Option<Updated>,
 }
@@ -610,7 +657,7 @@ impl Written {
         let seq_no = item.seq_no;
         let written = Self {
             index,
-            id: item.id,
+            id: Some(item.id),
             version: Some(item.version),
             result: Some(result),
             forced_refresh: telling.forced_refresh && done == 1,
@@ -637,7 +684,7 @@ impl Written {
     pub(super) fn failed(index: String, id: Option<String>, error: &Error) -> Self {
         Self {
             index,
-            id: id.unwrap_or_default(),
+            id,
             version: None,
             result: None,
             forced_refresh: false,
@@ -645,7 +692,7 @@ impl Written {
             seq_no: None,
             primary_term: None,
             status: Some(classify(error).0.as_u16()),
-            error: Some(describe(error).to_json()),
+            error: Some(describe(error)),
             get: None,
         }
     }
@@ -667,6 +714,7 @@ async fn write(
     if !problems.is_empty() {
         return Err(validation_failed(&problems).into());
     }
+    let index = node.index_to_write(&index, strict_flag(params, "require_alias")?.unwrap_or(false)).await?;
     let mut items = node.write(&index, vec![input], may_create.0).await?;
     let item = items.pop().ok_or_else(|| Error::internal("ingest returned no result"))?;
     let telling = Telling::of(node, &index, forced_refresh);

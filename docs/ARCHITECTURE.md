@@ -61,6 +61,8 @@ part of milestone 1, not an afterthought.
 <prefix>/indexes/<index>/wal/<epoch>-<seq>.wal                # raw batches, deleted once indexed
 <prefix>/indexes/<index>/splits/<ulid>.split                  # immutable index data
 <prefix>/indexes/<index>/deletes/<ulid>.del                   # which documents of one split were replaced or deleted
+<prefix>/system/registry/00000000000000000007.json            # what belongs to no single index, one file per version
+<prefix>/system/keys/<id>.json                                # API keys
 ```
 
 ## Components
@@ -130,6 +132,23 @@ index is listed with health `red` and does not keep the others from working.
 Not built yet: garbage collection of old versions (which needs care, see the
 fencing hazard in [PRIOR_ART.md](PRIOR_ART.md)), a checkpoint-plus-delta
 layout for large manifests, and a single committer per index.
+
+### Registry
+
+What belongs to the whole cluster (aliases, templates, cluster settings) is one
+more versioned object, changed the way a manifest is: read the newest version,
+put the next one if nobody else has. So a change is atomic even if it concerns
+several indexes, and changes made through different nodes at the same time all
+take effect, one after the other. It is divided into named sections, each with
+a type of its own (`ruskdb_metastore::Section`); a version of RuskDB keeps the
+sections it does not know. Nodes hold the parsed registry in memory. The node a
+change was made through sees it at once; others ask for the next version every
+`--refresh-interval-ms` (2 seconds by default) and act on what they know until
+then. A decision that depends on the registry, such as whether a name is taken,
+is made against the version it is committed on. Versions that have been
+superseded for five minutes are removed by the hourly sweep. The object is
+limited to 16 MiB, because every node reads all of it after a change: what is
+larger should be an object of its own that a section refers to.
 
 One indexer owns an index (later: a shard of an index) at a time. Ownership is
 an epoch number stored in the manifest; a stale indexer's publish fails the

@@ -3,13 +3,14 @@
 use ruskdb_common::{Result, java_text};
 use ruskdb_split::{parse_ip, read_error};
 use serde_json::Value;
-use tantivy_fst::{Automaton, Regex};
+use tantivy_fst::Automaton;
 
 use crate::aggs::column::Column;
 use crate::aggs::options::{Options, no_number, refused, token};
 use crate::aggs::source::parse_number;
 use crate::aggs::value::{Format, Held, Key, NumberSet};
-use crate::limits;
+use crate::query::automaton::{Effort, Matcher};
+use crate::query::regexp::{self, Flags};
 
 #[derive(Debug, Clone)]
 enum Rule {
@@ -100,15 +101,23 @@ fn murmur(bytes: &[u8]) -> i32 {
     (hash ^ (hash >> 16)) as i32
 }
 
-fn compile(pattern: &str) -> Result<Regex> {
-    limits::check_regexp_length(pattern)?;
-    limits::Budget::new().spend_on(pattern)?;
-    Regex::new(pattern).map_err(|e| refused(format!("invalid pattern [{pattern}]: {e}")))
+/// Letters a pattern may have, and states the machine for it.
+const MAX_PATTERN: usize = 1000;
+const MAX_STATES: u32 = 10_000;
+
+fn compile(pattern: &str) -> Result<Matcher> {
+    let length = pattern.chars().count();
+    if length > MAX_PATTERN {
+        return Err(refused(format!(
+            "The length of regex [{length}] used in the request has exceeded the allowed maximum of [{MAX_PATTERN}]"
+        )));
+    }
+    regexp::compile(pattern, Flags::ALL, false, &mut Effort::new(MAX_STATES)).map_err(refused)
 }
 
-fn matches(regex: &Regex, text: &[u8]) -> bool {
-    let end = text.iter().fold(regex.start(), |state, byte| regex.accept(&state, *byte));
-    regex.is_match(&end)
+fn matches(pattern: &Matcher, text: &[u8]) -> bool {
+    let end = text.iter().fold(pattern.start(), |state, byte| pattern.accept(&state, *byte));
+    pattern.is_match(&end)
 }
 
 impl Filter {
@@ -283,8 +292,8 @@ impl Filter {
                     }
                 }
                 Some(Rule::Pattern(pattern)) => {
-                    let regex = compile(pattern)?;
-                    let mut stream = words.dictionary().search(&regex).into_stream().map_err(read_error)?;
+                    let pattern = compile(pattern)?;
+                    let mut stream = words.dictionary().search(&pattern).into_stream().map_err(read_error)?;
                     while stream.advance() {
                         bits.set(stream.term_ord(), on);
                     }

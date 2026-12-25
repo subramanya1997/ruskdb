@@ -1,0 +1,652 @@
+//! Elasticsearch query DSL to tantivy queries.
+//!
+//! One clause becomes one query. What a clause may say is read strictly; an
+//! option nobody knows is an error. [`QueryBuilder`] knows the index, and
+//! [`Building`] one request: what time it is, what has been spent on it and
+//! which clauses have names.
+
+pub(crate) mod automaton;
+mod compound;
+mod constant;
+mod dates;
+mod full_text;
+mod options;
+mod pattern;
+pub(crate) mod regexp;
+pub(crate) mod similarity;
+mod term_level;
+
+use std::cell::{Cell, RefCell};
+use std::ops::Bound;
+
+use ruskdb_analysis::{Analyzer, Piece};
+use ruskdb_common::{Error, FieldType, IndexConfig, Problem, Result};
+use ruskdb_split::{DocMapper, MappedField};
+use serde_json::{Map, Value};
+use tantivy::Term;
+use tantivy::query::{EmptyQuery, Query};
+use tantivy::schema::Field;
+use tantivy::tokenizer::{TextAnalyzer, TokenizerManager};
+
+pub(crate) use self::options::{Fuzziness, scalar_text};
+use self::options::{ON_SHARDS, Options, illegal, not_yet, token, unfit, unreadable};
+use self::pattern::boosted;
+
+/// Clauses in all of a query, and words a pattern may stand for where each
+/// is looked up on its own. Elasticsearch's limit depends on its memory.
+pub(crate) const MAX_CLAUSES: usize = 16_384;
+/// Clauses within clauses. Elasticsearch counts only some of them.
+const MAX_DEPTH: usize = 30;
+
+/// What all patterns of a query may cost, in the units of an [`Effort`].
+///
+/// [`Effort`]: automaton::Effort
+const MAX_PATTERN_EFFORT: u64 = 2_000_000;
+
+/// Builds queries for one index. Cheap to share; build once per mapping.
+pub struct QueryBuilder {
+    mapper: DocMapper,
+    /// For text fields that name no analyzer of their own.
+    analyzer: TextAnalyzer,
+    settings: Settings,
+}
+
+/// The settings of an index that queries heed.
+struct Settings {
+    /// Letters in a regular expression.
+    max_regex_length: usize,
+    /// Values of a `terms` clause.
+    max_terms_count: usize,
+}
+
+impl Settings {
+    fn of(config: &IndexConfig) -> Self {
+        let number = |name: &str, default: usize| {
+            let value = config.settings.get(name);
+            let number = value.and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()));
+            number.map_or(default, |n| n as usize)
+        };
+        Self {
+            max_regex_length: number("max_regex_length", 1000).min(MAX_REGEX_LENGTH),
+            max_terms_count: number("max_terms_count", 65_536),
+        }
+    }
+}
+
+/// However an index is set up.
+const MAX_REGEX_LENGTH: usize = 10_000;
+
+/// True when `name` matches `pattern`, where `*` stands for any characters.
+fn glob_matches(pattern: &str, name: &str) -> bool {
+    let mut parts = pattern.split('*');
+    let first = parts.next().unwrap_or("");
+    let Some(mut rest) = name.strip_prefix(first) else { return false };
+    let parts: Vec<&str> = parts.collect();
+    for (i, part) in parts.iter().enumerate() {
+        if i + 1 == parts.len() {
+            return rest.ends_with(part);
+        }
+        match rest.find(part) {
+            Some(at) => rest = &rest[at + part.len()..],
+            None => return false,
+        }
+    }
+    rest.is_empty()
+}
+
+/// The one entry of an object: `{"match": {...}}`.
+pub(crate) fn single_entry<'a>(value: &'a Value, what: &str) -> Result<(&'a str, &'a Value)> {
+    match value.as_object() {
+        Some(object) if object.len() == 1 => {
+            let (key, value) = object.iter().next().expect("length checked");
+            Ok((key.as_str(), value))
+        }
+        _ => Err(Error::invalid(format!("[{what}] must be an object with exactly one key, got {value}"))),
+    }
+}
+
+/// The field of a clause, its main value, and its options as they are.
+type BuiltClause<'a> = (&'a str, &'a Value, Option<&'a Map<String, Value>>);
+
+/// A clause body split into its field, its main value, and any options. For
+/// looking at a query that has been built, and so is known to be right.
+pub(crate) fn field_and_body<'a>(body: &'a Value, clause: &str, key: &str) -> Result<BuiltClause<'a>> {
+    let (field, value) = single_entry(body, clause)?;
+    match value {
+        Value::Object(options) => match options.get(key) {
+            Some(inner) => Ok((field, inner, Some(options))),
+            None => Err(Error::invalid(format!("[{clause}] on [{field}] requires [{key}]"))),
+        },
+        other => Ok((field, other, None)),
+    }
+}
+
+/// The kind of the error for a field that is not mapped. It does not get
+/// out: such a field matches nothing.
+const UNMAPPED: &str = "unmapped_field";
+
+/// A query with the clauses in it that have a `_name`.
+pub struct Built {
+    pub query: Box<dyn Query>,
+    pub named: Vec<(String, Box<dyn Query>)>,
+}
+
+impl Built {
+    pub fn everything() -> Self {
+        Self { query: Box::new(tantivy::query::AllQuery), named: Vec::new() }
+    }
+}
+
+/// An error in a query, with the index it does not suit.
+pub(crate) fn in_search(error: Error, index: &str, uuid: &str) -> Error {
+    match error {
+        Error::Problem(problem) if problem.kind == ON_SHARDS => match problem.cause {
+            Some(cause) => cause.in_search(index, uuid).into(),
+            None => Error::Problem(problem),
+        },
+        other => other,
+    }
+}
+
+impl QueryBuilder {
+    pub fn new(mapper: DocMapper) -> Self {
+        Self::with_settings(mapper, Settings { max_regex_length: 1000, max_terms_count: 65_536 })
+    }
+
+    /// For an index as it is set up.
+    pub fn for_index(config: &IndexConfig) -> Result<Self> {
+        Ok(Self::with_settings(DocMapper::new(config)?, Settings::of(config)))
+    }
+
+    fn with_settings(mapper: DocMapper, settings: Settings) -> Self {
+        let analyzer = mapper.tokenizers().get("default").expect("tantivy registers a default tokenizer");
+        Self { mapper, analyzer, settings }
+    }
+
+    pub fn mapper(&self) -> &DocMapper {
+        &self.mapper
+    }
+
+    /// Tantivy's tokenizers plus this index's analyzers.
+    pub fn tokenizers(&self) -> &TokenizerManager {
+        self.mapper.tokenizers()
+    }
+
+    /// Whether this is an index of one of the older formats, whose answers
+    /// stay what they were.
+    fn is_old(&self) -> bool {
+        self.mapper.system_fields().is_none()
+    }
+
+    fn field(&self, name: &str) -> Result<(Field, FieldType)> {
+        match self.mapper.field(name) {
+            Some(field) => Ok(field),
+            None if NOT_SEARCHED.contains(&name) => Err(not_yet(format!("searching the field [{name}]"))),
+            None => Err(Problem::bad(UNMAPPED, format!("no mapping found for field [{name}]")).into()),
+        }
+    }
+
+    /// Each token of a value of field `name`, as it was indexed, with the
+    /// byte range it came from.
+    pub(crate) fn token_spans(&self, name: &str, text: &str) -> Vec<(usize, usize, String)> {
+        if let Some(analyzer) = self.mapper.index_analyzer(name) {
+            return analyzer.words(text).into_iter().map(|t| (t.start, t.end, t.text)).collect();
+        }
+        let mut analyzer = self.analyzer.clone();
+        let mut stream = analyzer.token_stream(text);
+        let mut out = Vec::new();
+        while let Some(token) = stream.next() {
+            out.push((token.offset_from, token.offset_to, token.text.clone()));
+        }
+        out
+    }
+
+    /// The fields a `fields` list names, with their boosts. `name^2` sets a
+    /// boost and `*` matches any characters; with no list, every text field.
+    /// Names that are not mapped are ignored, as in Elasticsearch.
+    pub(crate) fn expand_fields(&self, spec: Option<&Value>) -> Result<Vec<(String, f32)>> {
+        let items = match spec {
+            None | Some(Value::Null) => {
+                let top_level_text = self.mapper.fields().filter(|(_, t, sub)| *t == FieldType::Text && !sub);
+                return Ok(top_level_text.map(|(n, ..)| (n.to_string(), 1.0)).collect());
+            }
+            Some(Value::Array(items)) => &items[..],
+            Some(single @ Value::String(_)) => std::slice::from_ref(single),
+            Some(other) => {
+                return Err(illegal(format!("[fields] must be a list of field names, got {other}")));
+            }
+        };
+        let mut out: Vec<(String, f32)> = Vec::new();
+        for item in items {
+            let text = item.as_str().ok_or_else(|| {
+                illegal(format!("[fields] entries must be strings, but found {}", token(item)))
+            })?;
+            let (pattern, boost) = match text.rsplit_once('^') {
+                Some((name, boost)) => match boost.parse::<f32>() {
+                    Ok(boost) if boost.is_finite() && boost >= 0.0 => (name, boost),
+                    Ok(_) => return Err(illegal(format!("negative [boost] are not allowed in [{text}]"))),
+                    Err(_) => {
+                        let why = format!("For input string: \"{boost}\"");
+                        return Err(Problem::bad("number_format_exception", why).into());
+                    }
+                },
+                None => (text, 1.0),
+            };
+            // A field named twice keeps its first boost.
+            let mut add = |name: &str| {
+                if !out.iter().any(|(seen, _)| seen == name) {
+                    out.push((name.to_string(), boost));
+                }
+            };
+            if pattern.contains('*') {
+                self.mapper.fields().filter(|(n, ..)| glob_matches(pattern, n)).for_each(|(n, ..)| add(n));
+            } else if self.mapper.field(pattern).is_some() {
+                add(pattern);
+            }
+        }
+        Ok(out)
+    }
+
+    /// The words of a query on field `name`, with their positions.
+    pub(crate) fn tokens(&self, name: &str, text: &str) -> Vec<(usize, String)> {
+        if let Some(analyzer) = self.mapper.search_analyzer(name) {
+            return analyzer.words(text).into_iter().map(|t| (t.position, t.text)).collect();
+        }
+        let mut analyzer = self.analyzer.clone();
+        let mut stream = analyzer.token_stream(text);
+        let mut out = Vec::new();
+        while let Some(token) = stream.next() {
+            out.push((token.position, token.text.clone()));
+        }
+        out
+    }
+
+    /// The words of a query on field `name`, with the alternatives the
+    /// field's synonyms allow.
+    pub(crate) fn pieces(&self, name: &str, text: &str) -> Vec<Piece> {
+        match self.mapper.search_analyzer(name) {
+            Some(analyzer) => analyzer.analyze_query(text),
+            None => {
+                let tokens = self.tokens(name, text).into_iter();
+                tokens.map(|(position, text)| Piece::Word { position, text }).collect()
+            }
+        }
+    }
+
+    /// A keyword value as it is indexed.
+    fn keyword(&self, name: &str, text: String) -> String {
+        match self.mapper.normalizer(name) {
+            Some(normalizer) => normalizer.normalize(&text),
+            None => text,
+        }
+    }
+
+    /// How to count the matches of `dsl` most cheaply. Only shapes whose
+    /// count is exactly derivable from index statistics get a special plan.
+    pub(crate) fn count_plan(&self, dsl: &Value) -> crate::leaf::CountPlan {
+        use crate::leaf::{CountPlan, Separate};
+        let single_pass = CountPlan::Query { separate: Separate::Never };
+        let Ok((kind, body)) = single_entry(dsl, "query") else { return single_pass };
+        // Options that do not change what matches one word or value.
+        let harmless = |options: Option<&Map<String, Value>>, main: &str| {
+            let known = |key: &String| {
+                key == main
+                    || matches!(
+                        key.as_str(),
+                        "boost" | "_name" | "operator" | "minimum_should_match" | "lenient"
+                    )
+            };
+            options.is_none_or(|options| options.iter().all(|(key, value)| known(key) || value.is_null()))
+        };
+        match kind {
+            // A term's document frequency is its count. (Dates are matched
+            // through the column, not a term.)
+            "term" => match field_and_body(body, "term", "value") {
+                Ok((name, value, options)) if harmless(options, "value") => {
+                    self.only_term(name, value).map_or(single_pass, CountPlan::Term)
+                }
+                _ => single_pass,
+            },
+            "match" => {
+                let Ok((name, value, options)) = field_and_body(body, "match", "query") else {
+                    return single_pass;
+                };
+                let conjunction = options
+                    .and_then(|o| o.get("operator"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|op| op.eq_ignore_ascii_case("and"));
+                let plain = harmless(options, "query");
+                let own_words = options.is_some_and(|o| o.contains_key("analyzer"));
+                let tokens = match self.field(name) {
+                    // Not worth finding out how many words it is for a plan.
+                    Ok((_, FieldType::Text)) if own_words => 2,
+                    Ok((field, FieldType::Text)) => {
+                        let pieces = scalar_text(value).map(|t| self.pieces(name, &t)).unwrap_or_default();
+                        let as_indexed = self.mapper.index_expansion(name).is_none();
+                        if let ([Piece::Word { text, .. }], true, true) = (&pieces[..], plain, as_indexed) {
+                            return CountPlan::Term(Term::from_field_text(field, text));
+                        }
+                        pieces.len()
+                    }
+                    Err(_) => 1,
+                    Ok(_) => match self.only_term(name, value) {
+                        Some(term) if plain => return CountPlan::Term(term),
+                        _ => 1,
+                    },
+                };
+                // One term is counted for free; a union of terms lets the
+                // top hits skip most postings. An intersection does neither.
+                let separate = if tokens <= 1 || !conjunction { Separate::Always } else { Separate::Never };
+                CountPlan::Query { separate }
+            }
+            // Unions of terms, like `match` with several words.
+            "match_bool_prefix" => CountPlan::Query { separate: Separate::Always },
+            "match_phrase" => {
+                let slop = field_and_body(body, "match_phrase", "query")
+                    .ok()
+                    .and_then(|(_, _, options)| options?.get("slop").cloned())
+                    .is_some_and(|slop| slop != 0);
+                if slop { single_pass } else { CountPlan::Query { separate: Separate::WhenCapped } }
+            }
+            "terms" => {
+                let Ok((name, Value::Array(values))) = single_entry(body, "terms") else {
+                    return single_pass;
+                };
+                // Text is tokenized, so it has no one term per value.
+                match self.field(name) {
+                    Ok((_, FieldType::Text)) | Err(_) => return single_pass,
+                    Ok(_) if matches!(self.in_dictionary(name), Ok(true)) => {}
+                    Ok(_) => return single_pass,
+                }
+                if values.iter().any(term_level::is_network) {
+                    return single_pass;
+                }
+                let terms = values.iter().filter_map(|v| self.term(name, v).transpose());
+                let Ok(mut terms) = terms.collect::<Result<Vec<_>>>() else { return single_pass };
+                // Frequencies of the same term must not be added twice.
+                terms.sort();
+                terms.dedup();
+                CountPlan::TermSum { field: name.to_string(), terms }
+            }
+            _ => single_pass,
+        }
+    }
+
+    /// The one term that finds `value`, if there is one.
+    fn only_term(&self, name: &str, value: &Value) -> Option<Term> {
+        match (self.in_dictionary(name), self.term(name, value)) {
+            (Ok(true), Ok(Some(term))) if !term_level::is_network(value) => Some(term),
+            _ => None,
+        }
+    }
+
+    /// The query for `dsl` at this moment.
+    pub fn build(&self, dsl: &Value) -> Result<Box<dyn Query>> {
+        self.build_at(dsl, now()).map(|built| built.query)
+    }
+
+    /// The same if it is `now`, in nanoseconds since the epoch.
+    pub fn build_at(&self, dsl: &Value, now: i128) -> Result<Built> {
+        let building = Building {
+            index: self,
+            now,
+            patterns: Cell::new(MAX_PATTERN_EFFORT),
+            clauses: Cell::new(0),
+            depth: Cell::new(0),
+            named: RefCell::new(Vec::new()),
+        };
+        let query = building.clause(dsl)?;
+        Ok(Built { query, named: building.named.into_inner() })
+    }
+
+    /// The inclusive range of timestamps (microseconds) a query can match
+    /// on `timestamp_field`, derived from `range` clauses that every hit
+    /// must satisfy. Used to skip splits without opening them.
+    /// Conservative: when in doubt it returns an unbounded side.
+    pub fn time_bounds(&self, dsl: &Value, timestamp_field: &str, now: i128) -> (Option<i64>, Option<i64>) {
+        let Ok((kind, body)) = single_entry(dsl, "query") else {
+            return (None, None);
+        };
+        match kind {
+            "range" => match self.mapper.mapped(timestamp_field) {
+                Some(field) if body.get(timestamp_field).is_some_and(Value::is_object) => {
+                    self.moments(field, &body[timestamp_field], now)
+                }
+                _ => (None, None),
+            },
+            "constant_score" => match body.get("filter") {
+                Some(filter) => self.time_bounds(filter, timestamp_field, now),
+                None => (None, None),
+            },
+            "bool" => {
+                let mut bounds: (Option<i64>, Option<i64>) = (None, None);
+                for key in ["must", "filter"] {
+                    let clauses: Vec<&Value> = match body.get(key) {
+                        Some(Value::Array(items)) => items.iter().collect(),
+                        Some(Value::Null) | None => Vec::new(),
+                        Some(single) => vec![single],
+                    };
+                    for clause in clauses {
+                        let (lo, hi) = self.time_bounds(clause, timestamp_field, now);
+                        bounds.0 = match (bounds.0, lo) {
+                            (Some(a), Some(b)) => Some(a.max(b)),
+                            (a, b) => a.or(b),
+                        };
+                        bounds.1 = match (bounds.1, hi) {
+                            (Some(a), Some(b)) => Some(a.min(b)),
+                            (a, b) => a.or(b),
+                        };
+                    }
+                }
+                bounds
+            }
+            _ => (None, None),
+        }
+    }
+
+    fn moments(&self, field: &MappedField, body: &Value, now: i128) -> (Option<i64>, Option<i64>) {
+        let range = body.as_object().map(|map| Options::of("range", map));
+        let range = range.and_then(|options| dates::range(field, &options, now, self.is_old()).ok());
+        let micros = |bound: Bound<i64>| match bound {
+            Bound::Included(nanos) | Bound::Excluded(nanos) => Some(nanos.div_euclid(1000)),
+            Bound::Unbounded => None,
+        };
+        range.map_or((None, None), |(lower, upper)| (micros(lower), micros(upper)))
+    }
+}
+
+/// Nanoseconds since the epoch.
+pub fn now() -> i128 {
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    since.map_or(0, |since| since.as_nanos() as i128)
+}
+
+/// Whether the answer to a request may change although no document does.
+pub fn changes_with_time(request: &Value) -> bool {
+    // As a word of its own: `now-1d/d`, `[now TO *]`, but not `snow`.
+    let says_now = |text: &str| {
+        text.match_indices("now").any(|(at, word)| {
+            let letter = |c: char| c.is_alphanumeric();
+            !text[..at].ends_with(letter) && !text[at + word.len()..].starts_with(letter)
+        })
+    };
+    match request {
+        Value::String(text) => says_now(text),
+        Value::Array(items) => items.iter().any(changes_with_time),
+        Value::Object(object) => object.iter().any(|(key, value)| {
+            (key == "random_score" && value.get("seed").is_none()) || changes_with_time(value)
+        }),
+        _ => false,
+    }
+}
+
+/// The work on one request.
+struct Building<'a> {
+    index: &'a QueryBuilder,
+    now: i128,
+    /// What all patterns together may still cost.
+    patterns: Cell<u64>,
+    clauses: Cell<usize>,
+    depth: Cell<usize>,
+    named: RefCell<Vec<(String, Box<dyn Query>)>>,
+}
+
+/// Fields every document has in Elasticsearch and that are not kept in a
+/// form that can be searched here.
+const NOT_SEARCHED: &[&str] = &["_index", "_primary_term", "_seq_no", "_tier", "_version"];
+
+/// Clauses Elasticsearch has and this does not, yet.
+const NOT_YET: &[&str] = &[
+    "geo_bounding_box",
+    "geo_distance",
+    "geo_grid",
+    "geo_polygon",
+    "geo_shape",
+    "has_child",
+    "has_parent",
+    "knn",
+    "nested",
+    "parent_id",
+    "percolate",
+    "rule",
+    "script",
+    "script_score",
+    "semantic",
+    "shape",
+    "sparse_vector",
+    "text_expansion",
+    "weighted_tokens",
+];
+
+/// For telling what a clause that is misspelt may have meant.
+const CLAUSES: &[&str] = &[
+    "bool",
+    "boosting",
+    "constant_score",
+    "dis_max",
+    "exists",
+    "fuzzy",
+    "ids",
+    "match",
+    "match_all",
+    "match_bool_prefix",
+    "match_none",
+    "match_phrase",
+    "match_phrase_prefix",
+    "multi_match",
+    "prefix",
+    "query_string",
+    "range",
+    "regexp",
+    "simple_query_string",
+    "term",
+    "terms",
+    "wildcard",
+];
+
+impl Building<'_> {
+    fn clause(&self, dsl: &Value) -> Result<Box<dyn Query>> {
+        let Value::Object(object) = dsl else {
+            return Err(unreadable("[_na] query malformed, must start with start_object"));
+        };
+        let mut entries = object.iter();
+        let (kind, body) = match (entries.next(), entries.next()) {
+            (Some(only), None) => only,
+            (None, _) => return Err(illegal("query malformed, empty clause found")),
+            (Some((first, _)), _) => {
+                return Err(unreadable(format!(
+                    "[{first}] malformed query, expected [END_OBJECT] but found [FIELD_NAME]"
+                )));
+            }
+        };
+        self.count(1)?;
+        if self.depth.get() >= MAX_DEPTH {
+            return Err(illegal(format!(
+                "The nested depth of the query exceeds the maximum nested depth for bool queries set in \
+                 [indices.query.bool.max_nested_depth]: [{MAX_DEPTH}]"
+            )));
+        }
+        self.depth.set(self.depth.get() + 1);
+        let built = self.clause_of(kind, body);
+        self.depth.set(self.depth.get() - 1);
+        match built {
+            // No document has a value in a field that is not mapped.
+            Err(Error::Problem(problem)) if problem.kind == UNMAPPED => Ok(Box::new(EmptyQuery)),
+            result => result,
+        }
+    }
+
+    /// Accounts for so many more clauses.
+    fn count(&self, more: usize) -> Result<()> {
+        self.clauses.set(self.clauses.get() + more);
+        if self.clauses.get() > MAX_CLAUSES {
+            return Err(unfit(format!(
+                "failed to create query: Query contains too many nested clauses; maxClauseCount is set to \
+                 {MAX_CLAUSES}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn clause_of(&self, kind: &str, body: &Value) -> Result<Box<dyn Query>> {
+        match kind {
+            "match_all" => self.match_all(body),
+            "match_none" => self.match_none(body),
+            "match" => self.match_clause(body),
+            "match_bool_prefix" => self.match_bool_prefix(body),
+            "match_phrase" => self.match_phrase(body),
+            "match_phrase_prefix" => self.match_phrase_prefix(body),
+            "multi_match" => self.multi_match(body),
+            "dis_max" => self.dis_max(body),
+            "constant_score" => self.constant_score(body),
+            "boosting" => self.boosting(body),
+            "bool" => self.bool_clause(body),
+            "term" => self.term_clause(body),
+            "terms" => self.terms(body),
+            "ids" => self.ids(body),
+            "range" => self.range(body),
+            "exists" => self.exists_clause(body),
+            "prefix" => self.prefix(body),
+            "wildcard" => self.wildcard(body),
+            "regexp" => self.regexp(body),
+            "fuzzy" => self.fuzzy(body),
+            "query_string" | "simple_query_string" => self.query_string(body),
+            other if NOT_YET.contains(&other) => Err(not_yet(format!("query [{other}]"))),
+            other => Err(unknown_clause(other)),
+        }
+    }
+
+    /// Applies what every clause may have: a boost and a name.
+    fn finish(&self, options: &Options<'_>, query: Box<dyn Query>) -> Result<Box<dyn Query>> {
+        let query = boosted(query, options.boost()?);
+        if let Some(name) = options.name()? {
+            self.named.borrow_mut().push((name, query.box_clone()));
+        }
+        Ok(query)
+    }
+
+    /// The analyzer an option names.
+    fn named_analyzer(&self, options: &Options<'_>) -> Result<Option<Analyzer>> {
+        let Some(name) = options.text("analyzer")? else { return Ok(None) };
+        let found = self.index.mapper.analyzer(&name);
+        found.map(Some).map_err(|_| unfit(format!("[{}] analyzer [{name}] not found", options.clause)))
+    }
+}
+
+fn unknown_clause(name: &str) -> Error {
+    let mut near: Vec<(usize, &str)> = CLAUSES
+        .iter()
+        .filter(|_| name.len() < 100)
+        .map(|known| (crate::fuzzy::edit_distance(name, known), *known))
+        .filter(|(edits, known)| edits * 2 < known.len().max(name.len()))
+        .collect();
+    near.sort_unstable();
+    let near: Vec<&str> = near.into_iter().map(|(_, known)| known).collect();
+    let meant = match &near[..] {
+        [] => String::new(),
+        [only] => format!(" did you mean [{only}]?"),
+        several => format!(" did you mean any of [{}]?", several.join(", ")),
+    };
+    let cause = Problem::bad("named_object_not_found_exception", format!("unknown field [{name}]"));
+    Problem::bad("parsing_exception", format!("unknown query [{name}]{meant}")).because(cause).into()
+}

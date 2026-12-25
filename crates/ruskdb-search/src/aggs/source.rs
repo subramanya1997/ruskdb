@@ -20,6 +20,8 @@ pub(crate) struct Binding<'a> {
     pub index: &'a str,
     pub config: &'a IndexConfig,
     pub builder: &'a QueryBuilder,
+    /// What documents have to match to be there at all.
+    pub filter: Option<&'a Value>,
     /// What `now` stands for, in nanoseconds.
     pub now: i128,
 }

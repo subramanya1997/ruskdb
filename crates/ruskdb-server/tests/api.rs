@@ -256,10 +256,7 @@ async fn several_indexes_and_several_searches_in_one_request() {
         (&responses[3]["status"], error_type(&responses[3])),
         (&json!(404), "index_not_found_exception")
     );
-    assert_eq!(
-        (&responses[4]["status"], error_type(&responses[4])),
-        (&json!(400), "illegal_argument_exception")
-    );
+    assert_eq!((&responses[4]["status"], error_type(&responses[4])), (&json!(400), "parsing_exception"));
     assert!(body["took"].is_u64());
 
     // Without an index in the path, headers must name one, or all are searched.
@@ -306,6 +303,22 @@ async fn repeated_searches_are_answered_from_the_result_cache_until_the_index_ch
     let (after, cache) = search(body).await;
     assert_eq!((after["hits"]["total"]["value"].as_u64(), cache.as_str()), (Some(30), "miss"));
     assert_eq!(search(body).await.1, "hit");
+
+    // Nor is what depends on the time, said in the request or by an alias.
+    let since = json!({ "range": { "timestamp": { "lt": "now" } } });
+    let logs = "/logs/_search";
+    let dated = json!({ "query": since }).to_string();
+    let named = json!({ "query": { "match": { "message": "snow" } } }).to_string();
+    for (path, body, second) in
+        [(logs, &dated, "miss"), (logs, &named, "hit"), ("/until/_search", &named, "miss")]
+    {
+        let alias = json!({ "filter": if path == logs { json!({}) } else { since.clone() } });
+        api.put("/logs/_alias/until", alias).await;
+        let (_, _, headers) = api.call(Method::POST, path, body).await;
+        assert_eq!(headers["x-ruskdb-cache"], "miss", "{path} {body}");
+        let (_, _, headers) = api.call(Method::POST, path, body).await;
+        assert_eq!(headers["x-ruskdb-cache"], second, "{path} {body}");
+    }
 
     // Bad requests are not cached as answers.
     let (status, _, _) = api.call(Method::POST, "/logs/_search", r#"{"query":{"bogus":{}}}"#).await;
@@ -392,12 +405,19 @@ async fn malformed_bulk_bodies_are_rejected_whole() {
     for (body, needle) in [
         ("{\"index\":{}}\n", "no document"),
         ("not json\n{}\n", "malformed action"),
+        ("{}\n", "Malformed action/metadata line [1], expected FIELD_NAME but found [END_OBJECT]"),
         // Nothing but the action belongs to a deletion.
-        ("{\"delete\":{\"_id\":\"1\"}}\n{}\n", "malformed action"),
+        ("{\"delete\":{\"_id\":\"1\"}}\n{}\n", "line [2], expected FIELD_NAME"),
         ("{\"update\":{\"_id\":\"1\"}}\n", "no document"),
-        ("{\"remove\":{\"_id\":\"1\"}}\n{}\n", "none of index, create, delete and update"),
-        ("[]\n{}\n", "malformed action"),
-        ("{\"index\":{\"_id\":{}}}\n{}\n", "invalid _id"),
+        (
+            "{\"remove\":{\"_id\":\"1\"}}\n{}\n",
+            "expected field [create], [delete], [index] or [update] but found [remove]",
+        ),
+        ("[]\n{}\n", "expected START_OBJECT but found [START_ARRAY]"),
+        ("{\"index\":null}\n{}\n", "expected START_OBJECT or END_OBJECT but found [VALUE_NULL]"),
+        ("\n\n", "Validation Failed: 1: no requests added;"),
+        ("", "request body is required"),
+        ("{\"index\":{\"_id\":{}}}\n{}\n", "a simple value for field [_id] but found [START_OBJECT]"),
     ] {
         let (status, response, _) = api.call(Method::POST, "/logs/_bulk", body).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
@@ -413,15 +433,12 @@ async fn malformed_bulk_bodies_are_rejected_whole() {
     // Without an index in the path, every action must name one.
     let (status, response, _) = api.call(Method::POST, "/_bulk", "{\"index\":{}}\n{}\n").await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert!(response["error"]["reason"].as_str().unwrap().contains("no _index"));
+    assert!(response["error"]["reason"].as_str().unwrap().contains("1: index is missing;"));
     assert_eq!(api.get("/logs/_count").await.1["count"], 0);
 
     let (status, body, _) =
         api.call(Method::POST, "/_bulk", "{\"index\":{\"_index\":\"logs\"}}\n{\"message\":\"hi\"}\n").await;
     assert_eq!((status, body["errors"].as_bool()), (StatusCode::OK, Some(false)));
-    // An empty bulk is a no-op, not an error.
-    let (status, body, _) = api.call(Method::POST, "/logs/_bulk", "\n\n").await;
-    assert_eq!((status, body["items"].as_array().map(Vec::len)), (StatusCode::OK, Some(0)));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -470,7 +487,6 @@ async fn search_request_forms_and_errors() {
     assert_eq!(buckets.iter().map(|b| b["doc_count"].as_u64().unwrap()).sum::<u64>(), 40);
 
     for (body, needle) in [
-        (json!({ "query": { "nope": {} } }), "unsupported query type"),
         (json!({ "size": 20000 }), "from + size"),
         (json!({ "sort": [{ "message": "asc" }] }), "Fielddata is disabled on [message] in [logs]"),
         (json!({ "suggest": {} }), "unsupported search option"),
@@ -482,6 +498,14 @@ async fn search_request_forms_and_errors() {
         assert!(response["error"]["reason"].as_str().unwrap().contains(needle), "{response}");
         assert_eq!(response["error"]["root_cause"][0]["type"], "illegal_argument_exception");
     }
+    let (status, body) = api.post("/logs/_search", json!({ "query": { "nope": {} } })).await;
+    assert_eq!((status, error_type(&body)), (StatusCode::BAD_REQUEST, "parsing_exception"));
+    assert_eq!(body["error"]["reason"], "unknown query [nope]");
+    // What a shard finds wrong is told as in Elasticsearch, with the index.
+    let (status, body) = api.post("/logs/_search", json!({ "query": { "term": { "status": "x" } } })).await;
+    assert_eq!((status, error_type(&body)), (StatusCode::BAD_REQUEST, "search_phase_execution_exception"));
+    let cause = &body["error"]["root_cause"][0];
+    assert_eq!((&cause["type"], &cause["index"]), (&json!("query_shard_exception"), &json!("logs")));
     let (status, _, _) = api.call(Method::POST, "/logs/_search", "{ broken").await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     let (status, body) = api.get("/missing/_search").await;
@@ -1192,7 +1216,6 @@ async fn requests_that_could_be_read_two_ways_are_refused() {
     assert_eq!(api.put("/orders", logs_mapping()).await.0, StatusCode::OK);
     for header in [
         r#"{"index":{"_id":1},"create":{"_id":2}}"#,
-        r#"{"index":{"_index":5}}"#,
         r#"{"index":{"_index":["orders"]}}"#,
         r#"{"index":"orders"}"#,
         r#"{"index":["orders"]}"#,
@@ -1465,14 +1488,14 @@ async fn many_documents_are_read_at_once() {
             "at most 10000 documents",
         ),
         ("/_mget", json!({ "ids": ["1"] }), invalid, "index is missing for doc 0"),
-        ("/logs/_mget", json!({ "id": ["1"] }), "illegal_argument_exception", "[id]"),
-        ("/logs/_mget", json!({ "ids": [["1"]] }), "illegal_argument_exception", "invalid _id"),
+        ("/logs/_mget", json!({ "id": ["1"] }), "parsing_exception", "unknown key [id] for a START_ARRAY"),
+        ("/logs/_mget", json!({ "ids": [["1"]] }), "illegal_argument_exception", "should only contain ids"),
         ("/logs/_mget", json!({ "ids": "1" }), "illegal_argument_exception", "malformed"),
         (
             "/logs/_mget",
-            json!({ "docs": [{ "_id": "1", "parent": "2" }] }),
-            "illegal_argument_exception",
-            "[parent] is not supported",
+            json!({ "docs": [{ "_id": "1", "_routing": "2" }] }),
+            "parse_exception",
+            "unknown field [_routing]",
         ),
     ] {
         let (status, answer) = api.post(path, body).await;
@@ -1803,6 +1826,111 @@ async fn reads_heed_versions_and_stored_fields() {
     let other = json!({ "other": "x" });
     assert_eq!(sources, [&Value::Null, &doc, &Value::Null, &other, &Value::Null]);
     assert_eq!(docs[2]["error"]["reason"], conflict);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn routing_values_lead_to_documents() {
+    let api = Api::new();
+    let ask = async |method: Method, path: &str, body: Value| {
+        let (status, body, _) = api.call(method, path, body.to_string()).await;
+        (status.as_u16(), body)
+    };
+    // As if on another shard.
+    api.put("/parts", json!({ "settings": { "number_of_shards": 5, "number_of_routing_shards": 5 } })).await;
+    assert_eq!(ask(Method::PUT, "/parts/_doc/1?routing=5", json!({ "a": 1 })).await.0, 201);
+    for (query, expected) in [("", 404), ("?routing=5", 200), ("?routing=", 404)] {
+        for path in ["/parts/_doc/1", "/parts/_source/1"] {
+            assert_eq!(
+                ask(Method::GET, &format!("{path}{query}"), json!({})).await.0,
+                expected,
+                "{path}{query}"
+            );
+        }
+        let update = json!({ "doc": { "a": 2 } });
+        assert_eq!(
+            ask(Method::POST, &format!("/parts/_update/1{query}"), update).await.0,
+            expected,
+            "{query}"
+        );
+    }
+    let docs = json!({ "docs": [{ "_id": "1" }, { "_id": "1", "routing": 5 }] });
+    let (_, body) = ask(Method::POST, "/parts/_mget", docs).await;
+    assert_eq!((&body["docs"][0]["found"], &body["docs"][1]["found"]), (&json!(false), &json!(true)));
+    let (status, body) = ask(Method::DELETE, "/parts/_doc/1", json!({})).await;
+    assert_eq!((status, &body["result"]), (404, &json!("not_found")));
+    assert_eq!(ask(Method::DELETE, "/parts/_doc/1?routing=5", json!({})).await.0, 200);
+
+    api.put("/kept", json!({ "mappings": { "_routing": { "required": true } } })).await;
+    for (method, path) in [
+        (Method::PUT, "/kept/_doc/1"),
+        (Method::POST, "/kept/_update/1"),
+        (Method::DELETE, "/kept/_doc/1"),
+        (Method::GET, "/kept/_doc/1"),
+        (Method::GET, "/kept/_source/1"),
+    ] {
+        let (status, body) = ask(method, path, json!({ "doc": {} })).await;
+        assert_eq!((status, error_type(&body)), (400, "routing_missing_exception"), "{path}");
+        assert_eq!(body["error"]["reason"], "routing is required for [kept]/[1]");
+    }
+    let lines = [
+        r#"{"index":{"_id":"1"}}"#,
+        r#"{"a":1}"#,
+        r#"{"index":{"_id":"2","routing":"r","op_type":"create"}}"#,
+        r#"{"a":1}"#,
+    ];
+    let (_, body) = api.bulk("/kept/_bulk", &lines.map(String::from)).await;
+    assert_eq!(body["items"][0]["index"]["error"]["type"], "routing_missing_exception");
+    assert_eq!(body["items"][1]["create"]["result"], "created");
+    let (_, body) = ask(Method::POST, "/kept/_mget", json!({ "ids": ["2"] })).await;
+    assert_eq!(body["docs"][0]["error"]["type"], "routing_missing_exception");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn documents_and_names_have_limits() {
+    let api = Api::new();
+    let put = async |path: &str, body: Value| {
+        let (status, body) = api.put(path, body).await;
+        (status.as_u16(), body["error"]["reason"].as_str().unwrap_or_default().to_string())
+    };
+    api.put("/lists", json!({ "settings": { "index.mapping.array_objects.limit": 2 } })).await;
+    for (document, expected) in [
+        (json!({ "a": [{ "x": 1 }, { "x": 2 }] }), 201),
+        (json!({ "a": [{ "x": 1 }, { "x": 2 }, { "x": 3 }] }), 400),
+        (json!({ "a": [{ "x": 1 }, { "x": 2 }], "b": [{}] }), 400),
+        (json!({ "c": [[{ "x": 1 }], [{ "x": 1 }, { "x": 1 }]] }), 400),
+        (json!({ "d": [{ "y": [{ "z": 1 }] }, { "x": 1 }] }), 400),
+        (json!({ "e": { "b": { "c": 1 } }, "f": { "e": 1 }, "g": { "g": 1 } }), 201),
+    ] {
+        let (status, reason) = put("/lists/_doc/1", document.clone()).await;
+        assert_eq!(status == 400, expected == 400, "{document}: {reason}");
+        assert_eq!(status == 400, reason.contains("allowed limit of [2]"), "{reason}");
+    }
+    // What was refused has left nothing in the mapping.
+    let (_, body) = api.get("/lists/_mapping").await;
+    let fields: Vec<&String> = body["lists"]["mappings"]["properties"].as_object().unwrap().keys().collect();
+    assert_eq!(fields, ["a", "e", "f", "g"]);
+
+    let short = json!({ "index.mapping.field_name_length.limit": 10 });
+    api.put("/names", json!({ "settings": short })).await;
+    let too_long = "Field name [0123456789x] is longer than the limit of [10] characters";
+    assert_eq!(put("/names/_doc/1", json!({ "a": { "0123456789x": 1 } })).await, (400, too_long.into()));
+    assert_eq!(put("/names/_doc/1", json!({ "0123456789x": null, "éééééééééé": 1 })).await.0, 201);
+    let mapping = json!({ "properties": { "a": { "type": "text", "fields": { "0123456789x": { "type": "keyword" } } } } });
+    let expected = format!("Failed to parse mapping: {too_long}");
+    assert_eq!(put("/names/_mapping", mapping.clone()).await, (400, expected.clone()));
+    assert_eq!(put("/more", json!({ "settings": short, "mappings": mapping })).await, (400, expected));
+
+    let mut lenient = short;
+    lenient["index.mapping.field_name_length.ignore_dynamic_beyond_limit"] = json!(true);
+    api.put("/some", json!({ "settings": lenient })).await;
+    let document = json!({ "a": { "0123456789x": [1, 2], "b": 1 }, "0123456789y": { "c": 1 } });
+    assert_eq!(put("/some/_doc/1", document.clone()).await.0, 201);
+    let (_, body) = api.get("/some/_doc/1?stored_fields=_ignored&_source=true").await;
+    assert_eq!((&body["_ignored"], &body["_source"]), (&json!(["0123456789y", "a.0123456789x"]), &document));
+    assert!(api.get("/some/_doc/1").await.1["_ignored"].is_null());
+    let (_, body) = api.get("/some/_mapping").await;
+    let expected = json!({ "a": { "properties": { "b": { "type": "long" } } } });
+    assert_eq!(body["some"]["mappings"]["properties"], expected);
 }
 
 /// Naming one document over and over, or many different things to do, costs a

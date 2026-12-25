@@ -1,0 +1,673 @@
+//! Clauses that analyze their text: `match` and its relatives.
+
+use ruskdb_analysis::{Analyzer, Expansion, Piece};
+use ruskdb_common::{Error, FieldType, Problem, Result};
+use serde_json::Value;
+use tantivy::Term;
+use tantivy::query::{
+    AllQuery, BooleanQuery, BoostQuery, DisjunctionMaxQuery, EmptyQuery, FuzzyTermQuery, Occur,
+    PhrasePrefixQuery, PhraseQuery, Query, QueryParser, TermQuery,
+};
+use tantivy::schema::{Field, IndexRecordOption};
+
+use super::Building;
+use super::constant::ConstantQuery;
+use super::options::{
+    Fuzziness, Minimum, Options, conjunction, failed_to_create, field_clause, illegal, not_yet, scalar_text,
+    token, unfit, unreadable,
+};
+use super::pattern::{Rewrite, boosted};
+use super::similarity::FieldQuery;
+use super::term_level::{reach_options, union};
+use crate::fuzzy::{Reach, SameWordQuery, ScoredFuzzyQuery};
+use crate::limits::parse_query_string;
+use crate::phrase::PrunedPhraseQuery;
+use crate::term::CachedTermQuery;
+
+/// How much two typed words standing side by side in a document add to
+/// its score, as a share of the phrase's own score.
+const ADJACENT_WORDS_BOOST: f32 = 0.2;
+
+/// Options every clause that analyzes text may have.
+pub(super) const TEXT_OPTIONS: &[&str] = &["analyzer", "zero_terms_query"];
+/// Those of clauses that look for words in any order.
+pub(super) const WORD_OPTIONS: &[&str] = &[
+    "analyzer",
+    "zero_terms_query",
+    "operator",
+    "minimum_should_match",
+    "fuzziness",
+    "prefix_length",
+    "max_expansions",
+    "fuzzy_transpositions",
+    "fuzzy_rewrite",
+    "lenient",
+    "auto_generate_synonyms_phrase_query",
+];
+
+/// How the words of a text are looked for.
+#[derive(Clone)]
+pub(super) struct Matching<'a> {
+    pub conjunction: bool,
+    fuzziness: Fuzziness,
+    /// All but the edits, which depend on the word.
+    reach: Reach,
+    /// Near words all score the same.
+    flat: bool,
+    /// Only looked at when there are several words, as its errors are.
+    pub minimum: Option<&'a Value>,
+    /// Text that is no value of a field finds nothing there.
+    pub lenient: bool,
+    pub analyzer: Option<Analyzer>,
+    /// Text without any words finds everything.
+    pub all_if_empty: bool,
+    /// The last word may go on.
+    pub prefix_last: bool,
+    /// Several words that stand for one have to stand side by side.
+    pub synonyms_as_phrases: bool,
+}
+
+impl<'a> Matching<'a> {
+    pub fn parse(building: &Building<'_>, options: &Options<'a>) -> Result<Self> {
+        let (same, expansions, swaps) = reach_options(&options.called("match"))?;
+        let rewrite = Rewrite::parse(options.text("fuzzy_rewrite")?)?;
+        let expansions = match rewrite {
+            Some(Rewrite::Top(most) | Rewrite::TopConstant(most) | Rewrite::TopBlended(most)) => {
+                expansions.min(most.max(1))
+            }
+            _ => expansions,
+        };
+        Ok(Self {
+            conjunction: conjunction(options, "operator")?,
+            fuzziness: Fuzziness::parse(options.get("fuzziness"))?,
+            reach: Reach { same, expansions, swaps, ..Reach::edits(0) },
+            flat: matches!(rewrite, Some(Rewrite::Constant | Rewrite::ConstantFew | Rewrite::TopConstant(_))),
+            minimum: options.get("minimum_should_match"),
+            lenient: options.flag("lenient", false)?,
+            analyzer: building.named_analyzer(options)?,
+            all_if_empty: all_if_empty(options)?,
+            prefix_last: false,
+            synonyms_as_phrases: options.flag("auto_generate_synonyms_phrase_query", true)?,
+        })
+    }
+
+    fn near(&self, term: Term, edits: u8) -> Box<dyn Query> {
+        let near = Box::new(ScoredFuzzyQuery::new(term, Reach { edits, ..self.reach }));
+        if self.flat { ConstantQuery::boxed(near, 1.0) } else { near }
+    }
+}
+
+/// `zero_terms_query`.
+pub(super) fn all_if_empty(options: &Options<'_>) -> Result<bool> {
+    match options.text("zero_terms_query")?.map(|text| text.to_ascii_lowercase()).as_deref() {
+        None | Some("none") => Ok(false),
+        Some("all") => Ok(true),
+        Some(_) => {
+            let given = options.text("zero_terms_query")?.unwrap_or_default();
+            Err(unreadable(format!("Unsupported zero_terms_query value [{given}]")))
+        }
+    }
+}
+
+/// What an error in the value for one field comes to where the clause is
+/// lenient.
+pub(super) fn or_nothing(lenient: bool, query: Result<Box<dyn Query>>) -> Result<Box<dyn Query>> {
+    match query {
+        Err(Error::Problem(_)) if lenient => Ok(Box::new(EmptyQuery)),
+        other => other,
+    }
+}
+
+impl Building<'_> {
+    pub(super) fn match_clause(&self, body: &Value) -> Result<Box<dyn Query>> {
+        let (name, value, options) = field_clause("match", body, "query", WORD_OPTIONS)?;
+        let matching = Matching::parse(self, &options)?;
+        let query = self.lenient_field(name, || self.match_field(name, value, &matching))?;
+        self.finish(&options, query)
+    }
+
+    /// Search as you type: the last word matches as a prefix.
+    pub(super) fn match_bool_prefix(&self, body: &Value) -> Result<Box<dyn Query>> {
+        let known = [
+            "analyzer",
+            "operator",
+            "minimum_should_match",
+            "fuzziness",
+            "prefix_length",
+            "max_expansions",
+            "fuzzy_transpositions",
+            "fuzzy_rewrite",
+        ];
+        let (name, value, options) = field_clause("match_bool_prefix", body, "query", &known)?;
+        let matching = Matching { prefix_last: true, ..Matching::parse(self, &options)? };
+        let query = self.lenient_field(name, || self.match_field(name, value, &matching))?;
+        self.finish(&options, query)
+    }
+
+    /// The words of a text on a field, with what they may stand for.
+    pub(super) fn pieces_of(&self, name: &str, text: &str, analyzer: Option<&Analyzer>) -> Vec<Piece> {
+        match analyzer {
+            Some(analyzer) => analyzer.analyze_query(text),
+            None => self.index.pieces(name, text),
+        }
+    }
+
+    fn nothing_typed(&self, all: bool) -> Box<dyn Query> {
+        // Text that analyzes to nothing matches nothing, unless asked to.
+        if all { Box::new(AllQuery) } else { Box::new(EmptyQuery) }
+    }
+
+    /// The text of `value` on one field: any of its words, or all with
+    /// `and`.
+    pub(super) fn match_field(
+        &self,
+        name: &str,
+        value: &Value,
+        matching: &Matching<'_>,
+    ) -> Result<Box<dyn Query>> {
+        or_nothing(matching.lenient, self.match_words(name, value, matching))
+    }
+
+    fn match_words(&self, name: &str, value: &Value, matching: &Matching<'_>) -> Result<Box<dyn Query>> {
+        let (field, field_type) = self.index.field(name)?;
+        if field_type == FieldType::Text {
+            return self.match_text(name, field, value, matching);
+        }
+        // Everything else is one value, unless the clause brings its own
+        // idea of what a word is.
+        let words = match &matching.analyzer {
+            Some(analyzer) => analyzer.words(&scalar_text(value)?).into_iter().map(|t| t.text).collect(),
+            None => Vec::new(),
+        };
+        let one = |value: &Value| -> Result<Box<dyn Query>> {
+            let text = scalar_text(value)?;
+            let edits = matching.fuzziness.edits(&text);
+            match field_type {
+                FieldType::Keyword if matching.prefix_last => {
+                    self.starting(name, text, false, Rewrite::Constant)
+                }
+                FieldType::Keyword if edits > 0 => {
+                    let text = self.index.keyword(name, text);
+                    Ok(matching.near(Term::from_field_text(field, &text), edits))
+                }
+                FieldType::Keyword => self.exact(name, value),
+                _ if matching.fuzziness != Fuzziness::Exact && !self.index.is_old() => {
+                    Err(failed_to_create(format!(
+                        "Can only use fuzzy queries on keyword and text fields - not on [{name}] which is of \
+                         type [{}]",
+                        self.type_name(name)
+                    )))
+                }
+                _ => self.exact(name, value),
+            }
+        };
+        if matching.analyzer.is_none() {
+            return one(value);
+        }
+        let each: Result<Vec<_>> = words.into_iter().map(|word: String| one(&Value::String(word))).collect();
+        self.together(each?, matching)
+    }
+
+    /// One query for the words of a text.
+    pub(super) fn together(
+        &self,
+        mut each: Vec<Box<dyn Query>>,
+        matching: &Matching<'_>,
+    ) -> Result<Box<dyn Query>> {
+        self.count(each.len())?;
+        match each.len() {
+            0 => return Ok(self.nothing_typed(matching.all_if_empty)),
+            1 => return Ok(each.pop().expect("length checked")),
+            _ => {}
+        }
+        let optional = if matching.conjunction { 0 } else { each.len() };
+        let occur = if matching.conjunction { Occur::Must } else { Occur::Should };
+        let required = match Minimum::parse(matching.minimum)? {
+            Some(minimum) => minimum.required(optional),
+            None => 0,
+        };
+        if required > optional {
+            // Older indexes took a minimum above the number of words for
+            // all of them, and gave none together with `and` a meaning.
+            match (self.index.is_old(), matching.conjunction) {
+                (false, _) => return Ok(Box::new(EmptyQuery)),
+                (true, true) => {}
+                (true, false) => {
+                    let all = each.into_iter().map(|q| (Occur::Must, q)).collect();
+                    return Ok(Box::new(BooleanQuery::new(all)));
+                }
+            }
+        }
+        let clauses = each.into_iter().map(|query| (occur, query)).collect();
+        Ok(Box::new(match required {
+            _ if matching.conjunction => BooleanQuery::new(clauses),
+            0 | 1 => BooleanQuery::new(clauses),
+            _ => BooleanQuery::with_minimum_required_clauses(clauses, required),
+        }))
+    }
+
+    fn match_text(
+        &self,
+        name: &str,
+        field: Field,
+        value: &Value,
+        matching: &Matching<'_>,
+    ) -> Result<Box<dyn Query>> {
+        let occur = if matching.conjunction { Occur::Must } else { Occur::Should };
+        let steps = steps(self.pieces_of(name, &scalar_text(value)?, matching.analyzer.as_ref()));
+        let last = steps.len().saturating_sub(1);
+        let term = |text: &str| Term::from_field_text(field, text);
+        let index_expansion = self.index.mapper.index_expansion(name);
+        let search_expansion = match &matching.analyzer {
+            Some(analyzer) => analyzer.expansion(),
+            None => self.index.mapper.search_expansion(name),
+        };
+        // Indexed as phrases only: the typed words count only side by side.
+        if let Some(Expansion::Shingle { min, max, unigrams: false }) = index_expansion {
+            let wanted = match search_expansion {
+                Some(Expansion::Shingle { min: typed_min, max: typed_max, .. }) => {
+                    side_by_side(&steps, field, min.max(typed_min), max.min(typed_max))
+                }
+                _ => Vec::new(),
+            };
+            return Ok(match wanted.len() {
+                0 => Box::new(EmptyQuery),
+                _ => Box::new(BooleanQuery::new(wanted.into_iter().map(|q| (occur, q)).collect())),
+            });
+        }
+        // One word on its own is best as tantivy's term query, which skips
+        // postings by their best score. Among several, the lookup of where
+        // each word's postings are is what costs, and that is remembered.
+        let alone = steps.len() == 1;
+        let word = |text: &str| -> Box<dyn Query> {
+            let option = IndexRecordOption::WithFreqs;
+            match alone && self.index.is_old() {
+                true => Box::new(TermQuery::new(term(text), option)),
+                false => CachedTermQuery::boxed(term(text), option),
+            }
+        };
+        // One piece on its own. `first` is false for the extra tokens of a
+        // step, which are never typed text and so are matched as they are.
+        let single = |piece: &Piece, first: bool, is_last: bool| -> Box<dyn Query> {
+            match piece {
+                // The field's documents were analyzed into prefixes of each
+                // word. They are not stored: a word matches when the typed
+                // text is a prefix of it, of a length the analyzer makes.
+                Piece::Word { text, .. } if matches!(index_expansion, Some(Expansion::Prefix { .. })) => {
+                    let Some(Expansion::Prefix { min, max }) = index_expansion else { unreachable!() };
+                    let length = text.chars().count();
+                    let typed: Option<String> = match search_expansion {
+                        // The query is cut into prefixes too, so sharing
+                        // the shortest one is enough.
+                        Some(Expansion::Prefix { min: typed_min, .. }) => {
+                            let shortest = min.max(typed_min);
+                            (length >= shortest).then(|| text.chars().take(shortest).collect())
+                        }
+                        _ => (min..=max).contains(&length).then(|| text.clone()),
+                    };
+                    match typed {
+                        Some(prefix) => Box::new(ScoredFuzzyQuery::prefix(term(&prefix))),
+                        None => Box::new(EmptyQuery),
+                    }
+                }
+                Piece::Word { text, .. } => {
+                    let edits = if first { matching.fuzziness.edits(text) } else { 0 };
+                    match (first && matching.prefix_last && is_last, edits) {
+                        (true, _) => Box::new(FuzzyTermQuery::new_prefix(term(text), edits, true)),
+                        (false, 0) => word(text),
+                        // Near misses score like the words they turn out to
+                        // be, a little lower per edit, so exact matches
+                        // rank first.
+                        (false, _) => matching.near(term(text), edits),
+                    }
+                }
+                // Synonyms: the best of the ways to say it. One of several
+                // words must appear as a phrase.
+                Piece::Any { alternatives, .. } => {
+                    let each = alternatives.iter().map(|words| match &words[..] {
+                        [(_, only)] => word(only),
+                        words if matching.synonyms_as_phrases => {
+                            let terms = words.iter().map(|(at, w)| (*at, term(w)));
+                            Box::new(PrunedPhraseQuery::new(terms.collect())) as Box<dyn Query>
+                        }
+                        words => {
+                            let all = words.iter().map(|(_, w)| (Occur::Must, word(w)));
+                            Box::new(BooleanQuery::new(all.collect()))
+                        }
+                    });
+                    Box::new(DisjunctionMaxQuery::new(each.collect()))
+                }
+            }
+        };
+        let clauses: Vec<Box<dyn Query>> = steps
+            .iter()
+            .enumerate()
+            .map(|(index, step)| {
+                let is_last = index == last;
+                let plain: Vec<Term> = step
+                    .iter()
+                    .filter_map(|piece| match piece {
+                        Piece::Word { text, .. } => Some(term(text)),
+                        Piece::Any { .. } => None,
+                    })
+                    .collect();
+                match &step[..] {
+                    [only] => single(only, true, is_last),
+                    // All plain tokens: scored together as one word, so a
+                    // rare phrase is not mistaken for a rare word.
+                    _ if plain.len() == step.len() => {
+                        let together: Box<dyn Query> = Box::new(SameWordQuery::new(plain));
+                        let typed = single(&step[0], true, is_last);
+                        match (matching.fuzziness.edits(step_text(&step[0])), matching.prefix_last && is_last)
+                        {
+                            (0, false) => together,
+                            _ => Box::new(DisjunctionMaxQuery::new(vec![together, typed])),
+                        }
+                    }
+                    step => {
+                        let each = step.iter().enumerate().map(|(i, piece)| single(piece, i == 0, is_last));
+                        Box::new(DisjunctionMaxQuery::new(each.collect()))
+                    }
+                }
+            })
+            .collect();
+        let nothing = clauses.is_empty();
+        let query = self.together(clauses, matching)?;
+        // Indexed as words and phrases, and searched the same way: typed
+        // words that stand side by side in a document count for more, as
+        // their phrase tokens would have. They select nothing on their own.
+        let adjacent = match (index_expansion, search_expansion) {
+            (
+                Some(Expansion::Shingle { min, max, unigrams: true }),
+                Some(Expansion::Shingle { min: typed_min, max: typed_max, .. }),
+            ) => side_by_side(&steps, field, min.max(typed_min), max.min(typed_max)),
+            _ => Vec::new(),
+        };
+        if nothing || adjacent.is_empty() {
+            return Ok(query);
+        }
+        let mut all: Vec<(Occur, Box<dyn Query>)> = vec![(Occur::Must, query)];
+        all.extend(adjacent.into_iter().map(|phrase| {
+            (Occur::Should, Box::new(BoostQuery::new(phrase, ADJACENT_WORDS_BOOST)) as Box<dyn Query>)
+        }));
+        Ok(Box::new(BooleanQuery::new(all)))
+    }
+
+    pub(super) fn match_phrase(&self, body: &Value) -> Result<Box<dyn Query>> {
+        let known = [TEXT_OPTIONS, &["slop"]].concat();
+        let (name, value, options) = field_clause("match_phrase", body, "query", &known)?;
+        let slop = slop(&options)?;
+        let analyzer = self.named_analyzer(&options)?;
+        let all = all_if_empty(&options)?;
+        let query =
+            self.lenient_field(name, || self.phrase_field(name, value, slop, analyzer.as_ref(), all))?;
+        self.finish(&options, query)
+    }
+
+    /// The words of `value` next to each other, at most `slop` moves apart.
+    pub(super) fn phrase_field(
+        &self,
+        name: &str,
+        value: &Value,
+        slop: u32,
+        analyzer: Option<&Analyzer>,
+        all_if_empty: bool,
+    ) -> Result<Box<dyn Query>> {
+        let (field, field_type) = self.index.field(name)?;
+        if field_type != FieldType::Text {
+            return self.exact(name, value);
+        }
+        let mut terms = self.phrase_terms(name, field, &scalar_text(value)?, analyzer);
+        self.count(terms.len())?;
+        // An analyzer may give several tokens for one word (a part number
+        // and its pieces). A phrase is of words: keep the first of each.
+        terms.dedup_by_key(|(position, _)| *position);
+        Ok(match terms.len() {
+            0 => self.nothing_typed(all_if_empty),
+            1 => {
+                let only = terms.pop().expect("length checked").1;
+                CachedTermQuery::boxed(only, IndexRecordOption::WithFreqs)
+            }
+            _ if slop == 0 => Box::new(PrunedPhraseQuery::new(terms)),
+            _ => FieldQuery::boxed(field, Box::new(PhraseQuery::new_with_offset_and_slop(terms, slop))),
+        })
+    }
+
+    fn phrase_terms(
+        &self,
+        name: &str,
+        field: Field,
+        text: &str,
+        analyzer: Option<&Analyzer>,
+    ) -> Vec<(usize, Term)> {
+        let words = match analyzer {
+            Some(analyzer) => analyzer.words(text).into_iter().map(|t| (t.position, t.text)).collect(),
+            None => self.index.tokens(name, text),
+        };
+        words.into_iter().map(|(at, word)| (at, Term::from_field_text(field, &word))).collect()
+    }
+
+    pub(super) fn match_phrase_prefix(&self, body: &Value) -> Result<Box<dyn Query>> {
+        let known = [TEXT_OPTIONS, &["slop", "max_expansions"]].concat();
+        let (name, value, options) = field_clause("match_phrase_prefix", body, "query", &known)?;
+        let slop = slop(&options)?;
+        let expansions = expansions(&options)?;
+        let analyzer = self.named_analyzer(&options)?;
+        let all = all_if_empty(&options)?;
+        let query = self.lenient_field(name, || {
+            self.phrase_prefix_field(name, value, slop, expansions, analyzer.as_ref(), all)
+        })?;
+        self.finish(&options, query)
+    }
+
+    /// A phrase whose last word is a prefix: "ball va" finds "ball valve".
+    pub(super) fn phrase_prefix_field(
+        &self,
+        name: &str,
+        value: &Value,
+        slop: u32,
+        expansions: u32,
+        analyzer: Option<&Analyzer>,
+        all_if_empty: bool,
+    ) -> Result<Box<dyn Query>> {
+        let (field, field_type) = self.index.field(name)?;
+        if field_type != FieldType::Text {
+            return Err(failed_to_create(format!(
+                "Can only use phrase prefix queries on text fields - not on [{name}] which is of type [{}]",
+                self.type_name(name)
+            )));
+        }
+        if slop > 0 {
+            return Err(not_yet("[match_phrase_prefix] with a [slop]"));
+        }
+        let mut terms = self.phrase_terms(name, field, &scalar_text(value)?, analyzer);
+        self.count(terms.len())?;
+        Ok(match terms.len() {
+            0 => self.nothing_typed(all_if_empty),
+            1 => Box::new(FuzzyTermQuery::new_prefix(terms.pop().expect("length checked").1, 0, true)),
+            _ => {
+                let mut query = PhrasePrefixQuery::new_with_offset(terms);
+                query.set_max_expansions(expansions);
+                FieldQuery::boxed(field, Box::new(query))
+            }
+        })
+    }
+
+    /// One text searched in several fields. `best_fields` (the default)
+    /// scores a document by its best field plus `tie_breaker` times the
+    /// others; `most_fields` adds the fields up.
+    pub(super) fn multi_match(&self, body: &Value) -> Result<Box<dyn Query>> {
+        let options = Options::body("multi_match", body)?;
+        options.only(&[WORD_OPTIONS, &["query", "fields", "type", "slop", "tie_breaker"]].concat())?;
+        let value = match options.get("query") {
+            None => return Err(unreadable("No text specified for multi_match query")),
+            Some(value @ (Value::Array(_) | Value::Object(_))) => {
+                return Err(unreadable(format!(
+                    "[multi_match] unknown token [{}] after [query]",
+                    token(value)
+                )));
+            }
+            Some(value) => value,
+        };
+        let kind = options.text("type")?.unwrap_or_else(|| "best_fields".into()).to_ascii_lowercase();
+        let known = ["best_fields", "most_fields", "cross_fields", "phrase", "phrase_prefix", "bool_prefix"];
+        if !known.contains(&kind.as_str()) {
+            let why = format!("failed to parse [multi_match] query type [{kind}]. unknown type.");
+            return Err(Problem::bad("parse_exception", why).into());
+        }
+        if options.has("fuzziness") && matches!(kind.as_str(), "cross_fields" | "phrase" | "phrase_prefix") {
+            return Err(unreadable(format!("Fuzziness not allowed for type [{kind}]")));
+        }
+        if options.has("slop") && kind == "bool_prefix" {
+            return Err(unreadable("[slop] not allowed for type [bool_prefix]"));
+        }
+        let (slop, expansions) = (slop(&options)?, expansions(&options)?);
+        let fields = self.asked_fields(options.get("fields"))?;
+        let mut matching = Matching::parse(self, &options)?;
+        matching.prefix_last = kind == "bool_prefix";
+        // A word is no number, so a field of numbers cannot match. That is an
+        // error in Elasticsearch unless all fields are searched, and here
+        // only for those who ask.
+        matching.lenient = options.flag("lenient", true)?;
+        let tie_breaker = options.float("tie_breaker")?;
+        let analyzer = matching.analyzer.as_ref();
+        let mut queries: Vec<Box<dyn Query>> = Vec::new();
+        for (name, boost) in &fields {
+            let query = match kind.as_str() {
+                "phrase" => self.phrase_field(name, value, slop, analyzer, matching.all_if_empty),
+                "phrase_prefix" => {
+                    self.phrase_prefix_field(name, value, slop, expansions, analyzer, matching.all_if_empty)
+                }
+                _ => self.match_field(name, value, &matching),
+            };
+            queries.push(boosted(or_nothing(matching.lenient, query)?, *boost));
+        }
+        queries.retain(|query| !query.is::<EmptyQuery>());
+        let summed = matches!(kind.as_str(), "most_fields" | "cross_fields" | "bool_prefix");
+        let query = match (queries.len(), tie_breaker) {
+            (0 | 1, _) => union(queries),
+            (_, None) if summed => union(queries),
+            (_, tie_breaker) => {
+                Box::new(DisjunctionMaxQuery::with_tie_breaker(queries, tie_breaker.unwrap_or(0.0)))
+            }
+        };
+        self.finish(&options, query)
+    }
+
+    /// The fields a clause names, or those it means by naming none.
+    pub(super) fn asked_fields(&self, spec: Option<&Value>) -> Result<Vec<(String, f32)>> {
+        let everything = match spec {
+            None => true,
+            Some(Value::Array(names)) => {
+                names.is_empty() || names.iter().any(|name| name.as_str() == Some("*"))
+            }
+            Some(name) => name.as_str() == Some("*"),
+        };
+        if !everything {
+            return self.index.expand_fields(spec);
+        }
+        if self.index.is_old() {
+            return self.index.expand_fields(None);
+        }
+        // Flags are left out: any word would have to be read as one.
+        let fields = self.index.mapper.fields().filter(|(_, kind, _)| *kind != FieldType::Boolean);
+        Ok(fields.map(|(name, ..)| (name.to_string(), 1.0)).collect())
+    }
+
+    pub(super) fn query_string(&self, body: &Value) -> Result<Box<dyn Query>> {
+        let options = Options::body("query_string", body)?;
+        options.only(&["query", "default_field", "fields", "default_operator"])?;
+        let text = options.text("query")?;
+        let text = text.ok_or_else(|| unreadable("[query_string] must be provided with a [query]"))?;
+        let mut names: Vec<&str> = Vec::new();
+        names.extend(options.get("default_field").and_then(Value::as_str));
+        if let Some(Value::Array(fields)) = options.get("fields") {
+            names.extend(fields.iter().filter_map(Value::as_str));
+        }
+        let mapper = &self.index.mapper;
+        let defaults = match names.is_empty() {
+            true => mapper.text_fields(),
+            false => names.iter().filter_map(|name| Some(mapper.field(name)?.0)).collect(),
+        };
+        if defaults.is_empty() {
+            return self.finish(&options, Box::new(EmptyQuery));
+        }
+        let mut parser = QueryParser::new(mapper.schema().clone(), defaults, mapper.tokenizers().clone());
+        if conjunction(&options, "default_operator")? {
+            parser.set_conjunction_by_default();
+        }
+        let query = parser.build_query_from_user_input_ast(parse_query_string(&text)?);
+        let query = query.map_err(|why| unfit(format!("Failed to parse query [{text}]: {why}")))?;
+        self.finish(&options, query)
+    }
+}
+
+fn slop(options: &Options<'_>) -> Result<u32> {
+    let slop = options.whole("slop")?.unwrap_or(0);
+    u32::try_from(slop).map_err(|_| illegal("No negative slop allowed."))
+}
+
+/// How many words may stand for the last one of a phrase.
+fn expansions(options: &Options<'_>) -> Result<u32> {
+    let expansions = options.whole("max_expansions")?.unwrap_or(crate::fuzzy::MAX_EXPANSIONS as i32);
+    let expansions = u32::try_from(expansions).map_err(|_| illegal("No negative maxExpansions allowed."))?;
+    Ok(expansions.min(1024))
+}
+
+/// Tokens an analyzer puts in the same place (a word and the phrases or
+/// prefixes that start with it) are one step of the query.
+fn steps(pieces: Vec<Piece>) -> Vec<Vec<Piece>> {
+    let mut steps: Vec<Vec<Piece>> = Vec::new();
+    let mut previous = None;
+    for piece in pieces {
+        let position = match &piece {
+            Piece::Word { position, .. } | Piece::Any { position, .. } => *position,
+        };
+        match steps.last_mut() {
+            Some(step) if previous == Some(position) => step.push(piece),
+            _ => steps.push(vec![piece]),
+        }
+        previous = Some(position);
+    }
+    steps
+}
+
+/// The text of a piece, when it is a single word.
+fn step_text(piece: &Piece) -> &str {
+    match piece {
+        Piece::Word { text, .. } => text,
+        Piece::Any { .. } => "",
+    }
+}
+
+/// Phrases of `min` to `max` adjacent typed words, for analyzers that make
+/// them. The index holds words and positions, so a phrase token is found as
+/// those words side by side.
+fn side_by_side(steps: &[Vec<Piece>], field: Field, min: usize, max: usize) -> Vec<Box<dyn Query>> {
+    let mut out: Vec<Box<dyn Query>> = Vec::new();
+    let mut run: Vec<(usize, &str)> = Vec::new();
+    let mut flush = |run: &mut Vec<(usize, &str)>| {
+        for start in 0..run.len() {
+            for size in min.max(2)..=max.min(run.len() - start) {
+                let terms = run[start..start + size].iter().enumerate();
+                let terms = terms.map(|(at, (_, text))| (at, Term::from_field_text(field, text)));
+                out.push(Box::new(PrunedPhraseQuery::new(terms.collect())));
+            }
+        }
+        run.clear();
+    };
+    for step in steps {
+        match &step[..] {
+            [Piece::Word { position, text }] if run.last().is_none_or(|(p, _)| p + 1 == *position) => {
+                run.push((*position, text));
+            }
+            [Piece::Word { position, text }] => {
+                flush(&mut run);
+                run.push((*position, text));
+            }
+            _ => flush(&mut run),
+        }
+    }
+    flush(&mut run);
+    out
+}

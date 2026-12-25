@@ -69,7 +69,7 @@ impl Request {
         for (number, fetch) in fetches {
             by_number[number] = fetch;
         }
-        let is_fleeting = json.to_string().contains("now");
+        let is_fleeting = crate::query::changes_with_time(json);
         Ok(Self { level, count, fetches: by_number, needs_all_splits, wants_sketches, is_fleeting })
     }
 
@@ -84,7 +84,11 @@ impl Request {
             }
         }
         collect(&aggs, &mut shapes);
-        Ok(Bound { request: self.clone(), aggs, shapes, only_index })
+        let everything = match binding.filter {
+            Some(filter) => Some(binding.builder.build_at(filter, binding.now)?.query),
+            None => None,
+        };
+        Ok(Bound { request: self.clone(), aggs, everything, shapes, only_index })
     }
 
     /// Joins what splits or indexes have found.
