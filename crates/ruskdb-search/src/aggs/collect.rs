@@ -8,6 +8,7 @@ use tantivy::query::{AllQuery, EnableScoring, Query, Weight};
 use tantivy::{DocId, SegmentReader};
 
 use super::block::{BLOCK, Block, Budget, Owners, Subs};
+use super::meter::Meters;
 use super::partial::Partial;
 use super::source::Shape;
 use super::tree::{BoundAgg, Segment, any_needs_scores, collectors};
@@ -24,6 +25,8 @@ pub(crate) struct Bound {
     pub shapes: Vec<Shape>,
     /// Whether no other index takes part.
     pub only_index: bool,
+    /// What they spend their time on, if anybody wants to know.
+    pub meters: Option<Arc<Meters>>,
 }
 
 /// What a split has to say.
@@ -71,7 +74,9 @@ impl Bound {
         let alone = only_split && self.only_index && segments.len() == 1 && !self.request.wants_sketches;
         let budget = Budget::new();
         let per_segment = for_all(pool, &segments, |(ordinal, base, reader)| {
-            let segment = Segment { reader, split, ordinal: *ordinal, base: *base, alone, budget: &budget };
+            let meters = self.meters.as_ref();
+            let segment =
+                Segment { reader, split, ordinal: *ordinal, base: *base, alone, budget: &budget, meters };
             self.segment(&segment, weight.as_deref(), scored)
         })?;
         let count = per_segment.iter().map(|(count, _)| count).sum();

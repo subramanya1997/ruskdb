@@ -1,6 +1,9 @@
 //! The aggregations of a request as a tree, and what each kind of them has
 //! to be able to do.
 
+use std::sync::Arc;
+use std::time::Instant;
+
 use ruskdb_common::{Problem, Result};
 use serde_json::{Map, Value};
 use tantivy::SegmentReader;
@@ -8,6 +11,7 @@ use tantivy::SegmentReader;
 use super::answer::{Answer, Answers, Finishing};
 use super::block::{Budget, Collector, Subs};
 use super::bucket::significant::Wanted;
+use super::meter::Meters;
 use super::options::{Options, closest, refused, token, unparsable};
 use super::partial::Partial;
 use super::pipeline::Pipeline;
@@ -48,7 +52,8 @@ pub(crate) struct Segment<'a> {
     pub base: u64,
     /// Whether no other segment takes part in the request.
     pub alone: bool,
-    pub budget: &'a std::sync::Arc<Budget>,
+    pub budget: &'a Arc<Budget>,
+    pub meters: Option<&'a Arc<Meters>>,
 }
 
 /// What numbers an answer has.
@@ -401,9 +406,14 @@ pub(crate) fn collectors<'a>(
 ) -> Result<Subs> {
     let (mut list, mut heavy) = (Vec::new(), false);
     for agg in aggs {
+        let meters = segment.meters.map(|meters| (meters, Instant::now()));
         let alone = segment.alone && !agg.what.joins_buckets();
         let subs = collectors_of(&agg.subs, &Segment { alone, ..*segment })?;
-        list.push(agg.what.collector(segment, subs)?);
+        let collector = agg.what.collector(segment, subs)?;
+        list.push(match meters {
+            Some((meters, since)) => meters.on(agg.number, collector, since),
+            None => collector,
+        });
         heavy |= agg.what.is_heavy();
     }
     Ok(Subs::new(list, heavy))

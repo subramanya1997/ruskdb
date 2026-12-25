@@ -235,7 +235,11 @@ impl SearchService {
             let node = &self.inner.config.node;
             let of_index = |found: &Gathered| {
                 let (profile, fetcher) = (found.profile.as_ref()?, &found.fetcher);
-                Some(profile.show(node, fetcher.index(), fetcher.clock.as_ref()))
+                let mut shard = profile.show(node, fetcher.index(), fetcher.clock.as_ref());
+                if let Some(aggs) = &found.aggs {
+                    shard["aggregations"] = aggs.measured();
+                }
+                Some(shard)
             };
             response.profile =
                 Some(json!({ "shards": gathered.iter().filter_map(of_index).collect::<Value>() }));

@@ -12,6 +12,7 @@ mod collect;
 mod column;
 mod compare;
 mod decimal;
+mod meter;
 mod metric;
 mod moving;
 mod options;
@@ -38,6 +39,7 @@ pub(crate) use partial::Partial;
 pub(crate) use source::Binding;
 
 use answer::Finishing;
+use meter::Meters;
 use options::refused;
 use source::Shape;
 use tree::Level;
@@ -95,7 +97,7 @@ impl Request {
             Some(filter) => Some(binding.ctx.builder.build_at(filter, binding.now)?.query),
             None => None,
         };
-        Ok(Bound { request: self.clone(), aggs, everything, shapes, only_index })
+        Ok(Bound { request: self.clone(), aggs, everything, shapes, only_index, meters: None })
     }
 
     /// Joins what splits or indexes have found.
@@ -161,6 +163,11 @@ impl Request {
 }
 
 impl Bound {
+    /// Has every aggregation measured from here on.
+    pub fn measure(&mut self) {
+        self.meters = Some(Meters::new(self.request.count));
+    }
+
     /// The order of the documents an aggregation returns.
     pub fn ranking(&self, number: usize) -> Option<&Ranking> {
         self.shapes.get(number)?.ranking.as_deref()

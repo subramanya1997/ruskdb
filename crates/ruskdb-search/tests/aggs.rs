@@ -436,3 +436,38 @@ async fn pipelines_treat_empty_buckets_as_asked() {
         assert_eq!(answers["sorted"]["buckets"].as_array().unwrap().len(), sorted, "{gaps}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn profiles_tell_what_each_aggregation_did() {
+    let cluster = TestCluster::new();
+    cluster.create_index(config("measured")).await;
+    let docs = [("a", 1), ("a", 12), ("b", 25)].map(|(tag, count)| json!({ "tag": tag, "count": count }));
+    cluster.ingest_docs("measured", &docs).await.unwrap();
+    let profile = async |query: Value, aggs: Value| {
+        let body = json!({ "size": 0, "profile": true, "query": query, "aggs": aggs });
+        let answer = cluster.search("measured", body).await.unwrap();
+        answer.profile.unwrap()["shards"][0]["aggregations"].clone()
+    };
+
+    let steps = json!({
+        "steps": { "histogram": { "field": "count", "interval": 10 }, "aggs": { "most": { "max": { "field": "count" } } } },
+    });
+    // The second time as well, though the answer could have been kept.
+    for _ in 0..2 {
+        let measured = profile(json!({ "match_all": {} }), steps.clone()).await;
+        assert_eq!(measured[0]["type"], "NumericHistogramAggregator");
+        assert_eq!(measured[0]["description"], "steps");
+        assert_eq!(measured[0]["breakdown"]["collect_count"], 3);
+        assert_eq!(measured[0]["debug"]["total_buckets"], 3);
+        let most = &measured[0]["children"][0];
+        assert_eq!((&most["type"], &most["description"]), (&json!("MaxAggregator"), &json!("most")));
+        assert_eq!(most["breakdown"]["collect_count"], 3);
+        assert!(measured[0]["time_in_nanos"].as_u64() >= most["time_in_nanos"].as_u64());
+    }
+    // Over everything the index knows the counts, over less it does not.
+    let tags = json!({ "tags": { "terms": { "field": "tag" } } });
+    let counted = profile(json!({ "match_all": {} }), tags.clone()).await;
+    assert_eq!(counted[0]["breakdown"]["collect_count"], 0);
+    let walked = profile(json!({ "range": { "count": { "gt": 5 } } }), tags).await;
+    assert_eq!(walked[0]["breakdown"]["collect_count"], 2);
+}
