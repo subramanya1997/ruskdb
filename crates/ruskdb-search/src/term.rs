@@ -30,7 +30,7 @@ use crate::query::similarity::{FieldStats, with_field_stats};
 static POSTINGS: LazyLock<moka::sync::Cache<(SegmentId, Term), Option<TermInfo>>> =
     LazyLock::new(|| moka::sync::Cache::builder().max_capacity(2_000_000).build());
 
-fn term_info(segment: &SegmentReader, term: &Term) -> tantivy::Result<Option<TermInfo>> {
+pub(crate) fn term_info(segment: &SegmentReader, term: &Term) -> tantivy::Result<Option<TermInfo>> {
     let key = (segment.segment_id(), term.clone());
     if let Some(known) = POSTINGS.get(&key) {
         return Ok(known);

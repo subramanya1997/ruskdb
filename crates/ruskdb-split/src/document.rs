@@ -10,6 +10,7 @@ use ruskdb_common::{
 use serde_json::{Map, Value};
 use tantivy::{DateTime, TantivyDocument};
 
+use crate::features::{self, FeatureField};
 use crate::flattened::{Found, Keyed, MOST_WITH_KEYS, each_value};
 use crate::infer::{Inference, not_allowed};
 use crate::mapper::{DocMapper, MappedField};
@@ -53,6 +54,8 @@ pub(crate) struct Node {
     fields: Vec<usize>,
     /// The field of vectors it is.
     vector: Option<usize>,
+    /// The fields that take its values for features.
+    features: Vec<usize>,
     /// Paths of the fields that get a copy of the values.
     copy_to: Vec<String>,
     /// Whether it is a field, though maybe one nothing is indexed of.
@@ -117,6 +120,8 @@ struct Draft<'a> {
     /// How many values each field has got.
     counts: Vec<u32>,
     vectors: Vec<DocVector>,
+    /// By the number of the field.
+    features: Vec<(usize, features::Found)>,
     ignored: BTreeSet<Cow<'a, str>>,
     missing: NewFields,
     /// How many fields `missing` counts for.
@@ -168,7 +173,12 @@ fn within(fields: &mut NewFields, path: &str, add: impl FnOnce(&mut NewFields) -
 }
 
 impl Tree {
-    pub fn new(config: &IndexConfig, fields: &[MappedField], vectors: &[VectorField]) -> Result<Self> {
+    pub fn new(
+        config: &IndexConfig,
+        fields: &[MappedField],
+        vectors: &[VectorField],
+        features: &[FeatureField],
+    ) -> Result<Self> {
         let Mapping { properties, options } = &config.mapping;
         if options.get("subobjects").is_some_and(|v| v != &Value::Bool(true)) {
             return Err(Error::invalid("[subobjects] is not supported yet"));
@@ -194,6 +204,9 @@ impl Tree {
         for (number, field) in vectors.iter().enumerate() {
             root.at(&field.name).vector = Some(number);
         }
+        for (number, field) in features.iter().enumerate() {
+            root.at(&field.source).features.push(number);
+        }
         let exact = config.can_grow();
         let inference = exact.then(|| Inference::new(config)).transpose()?;
         Ok(Self { root, inference, exact, max_listed_objects: config.max_listed_objects() })
@@ -214,6 +227,15 @@ pub(crate) fn unreadable(field: &str, kind: Kind, id: &str, value: &Value, why: 
         java_text(value)
     );
     refused(reason, why)
+}
+
+/// The error of a document with an object that is to be copied.
+fn not_copied(name: &str, target: &str) -> Error {
+    let why = format!(
+        "Cannot copy field [{name}] to fields [{target}]. Copy-to currently only works for value-type fields, not \
+         objects."
+    );
+    refused(format!("failed to parse: {why}"), why)
 }
 
 /// The error of a document with a mere value where there is an object.
@@ -249,10 +271,10 @@ pub(crate) fn is_longer(text: &str, most: usize) -> bool {
 }
 
 /// Bytes a word may have to be indexed whole, as in Lucene.
-const MAX_WORD: usize = 32_766;
+pub(crate) const MAX_WORD: usize = 32_766;
 
 /// Why a word is too long, the way Elasticsearch tells it.
-fn too_long(field: &str, word: &str) -> String {
+pub(crate) fn too_long(field: &str, word: &str) -> String {
     let start: Vec<String> = word.bytes().take(30).map(|byte| (byte as i8).to_string()).collect();
     format!(
         "Document contains at least one immense term in field=\"{field}\" (whose UTF8 encoding is longer than \
@@ -329,6 +351,14 @@ impl DocMapper {
             for vector in &draft.vectors {
                 draft.doc.add_text(system.field_names, &vector.field);
             }
+            for (number, _) in draft.features.iter().filter(|(_, found)| found.is_there()) {
+                draft.doc.add_text(system.field_names, &self.features[*number].name);
+            }
+        }
+        for (number, found) in draft.features {
+            if let Some(text) = found.into_text() {
+                draft.doc.add_pre_tokenized_text(self.features[number].field, text);
+            }
         }
         Ok(Built { doc: draft.doc, vectors: draft.vectors, times: draft.times, missing: draft.missing })
     }
@@ -345,6 +375,7 @@ impl DocMapper {
             times: None,
             counts: vec![0; self.fields.len()],
             vectors: Vec::new(),
+            features: Vec::new(),
             ignored: BTreeSet::new(),
             missing: NewFields::new(),
             brought: 0,
@@ -413,7 +444,7 @@ impl DocMapper {
         }
         path.push_str(name);
         let done = match rest {
-            Some(rest) if child.flat => {
+            Some(rest) if child.flat || !child.features.is_empty() => {
                 let object = Value::Object(Map::from_iter([(rest.to_string(), value.clone())]));
                 self.found(child, path, &object, draft)
             }
@@ -437,6 +468,9 @@ impl DocMapper {
     ) -> Result<()> {
         if let Some(number) = node.vector {
             return self.found_vector(number, node, value, draft);
+        }
+        if !node.features.is_empty() {
+            return self.found_features(node, value, draft);
         }
         match value {
             Value::Array(items) => {
@@ -556,7 +590,10 @@ impl DocMapper {
     fn copy<'a>(&'a self, target: &str, value: &Value, draft: &mut Draft<'a>) -> Result<()> {
         match self.tree.root.find(target) {
             Some(Node { vector: Some(number), .. }) => self.add_vector(*number, value, draft),
-            Some(node) => node.fields.iter().try_for_each(|number| self.add(*number, value, draft)),
+            Some(node) => {
+                self.add_features(node, value, draft)?;
+                node.fields.iter().try_for_each(|number| self.add(*number, value, draft))
+            }
             None => self.unmapped(self.tree.root.dynamic, "", target, value, draft),
         }
     }
@@ -598,17 +635,43 @@ impl DocMapper {
     ) -> Result<()> {
         self.add_vector(number, value, draft)?;
         if let (Some(target), Value::Array(_)) = (node.copy_to.first(), value) {
-            let why = format!(
-                "Cannot copy field [{}] to fields [{target}]. Copy-to currently only works for value-type \
-                 fields, not objects.",
-                self.vectors[number].name
-            );
-            return Err(refused(format!("failed to parse: {why}"), why));
+            return Err(not_copied(&self.vectors[number].name, target));
         }
         match value {
             Value::Null => Ok(()),
             _ => node.copy_to.iter().try_for_each(|target| self.copy(target, value, draft)),
         }
+    }
+
+    /// A value of a field that has features, or has a sub-field with them.
+    fn found_features<'a>(&'a self, node: &'a Node, value: &Value, draft: &mut Draft<'a>) -> Result<()> {
+        if let Value::Array(items) = value {
+            return items.iter().try_for_each(|item| {
+                self.count_listed(item.is_object().into(), draft)?;
+                self.found_features(node, item, draft)
+            });
+        }
+        self.add_features(node, value, draft)?;
+        node.fields.iter().try_for_each(|number| self.add(*number, value, draft))?;
+        match (value, node.copy_to.first(), node.features.first()) {
+            (Value::Null, ..) | (_, None, _) => Ok(()),
+            (Value::Object(_), Some(target), Some(number)) => {
+                Err(not_copied(&self.features[*number].name, target))
+            }
+            _ => node.copy_to.iter().try_for_each(|target| self.copy(target, value, draft)),
+        }
+    }
+
+    fn add_features(&self, node: &Node, value: &Value, draft: &mut Draft<'_>) -> Result<()> {
+        for number in &node.features {
+            let known = draft.features.iter().position(|(other, _)| other == number);
+            let at = known.unwrap_or_else(|| {
+                draft.features.push((*number, features::Found::default()));
+                draft.features.len() - 1
+            });
+            draft.features[at].1.take(&self.features[*number], draft.id, value)?;
+        }
+        Ok(())
     }
 
     fn add_vector(&self, number: usize, value: &Value, draft: &mut Draft<'_>) -> Result<()> {

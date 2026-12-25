@@ -4,7 +4,7 @@
 
 use std::ops::Bound;
 
-use ruskdb_common::{Error, Kind, Problem, Result};
+use ruskdb_common::{Error, Kind, Problem, Result, java_text};
 use ruskdb_dates::{DateFormat, Locale, TimeZone};
 use ruskdb_split::{End, MappedField};
 use serde_json::{Map, Value};
@@ -124,6 +124,15 @@ pub(crate) fn period(field: &MappedField, value: &Value, now: i128) -> Result<(i
     match range(field, &Options::of("term", &both), now, false)? {
         (Bound::Included(first), Bound::Included(last)) => Ok((first, last)),
         _ => Err(illegal("value cannot be null")),
+    }
+}
+
+/// The last moment of what `value` says, in nanoseconds.
+pub(crate) fn end_of(field: &MappedField, value: &Value, now: i128) -> Result<i128> {
+    let reader = Reader { field, given: None, zone: None, now, old: false };
+    match value {
+        Value::Array(_) | Value::Object(_) => reader.read(&java_text(value).into(), true),
+        _ => reader.read(value, true),
     }
 }
 

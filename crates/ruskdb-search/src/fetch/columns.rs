@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 
-use ruskdb_common::{Kind, Problem, Result};
+use ruskdb_common::{Kind, Problem, Result, glob};
 use ruskdb_dates::DateFormat;
 use ruskdb_split::{
     DocNumbers, IGNORED_FIELD, Names, ROUTING_FIELD, Reading, SegmentVectors, Span, base64_text, ip_text,
@@ -110,6 +110,10 @@ impl ColumnAsked {
                 return Err(illegal(reason).into());
             }
             _ => {}
+        }
+        let mut features = mapper.feature_fields().iter().filter(|field| glob(&asked.name, &field.name));
+        if let Some(field) = features.next() {
+            return Err(illegal(super::features::no_column(field.options.kind)).into());
         }
         let mut columns = Vec::new();
         for (field, name, column) in mapper.holders(&asked.name) {

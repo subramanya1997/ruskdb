@@ -37,6 +37,12 @@ pub(crate) fn failed_to_create(why: impl std::fmt::Display) -> Error {
     unfit(format!("failed to create query: {why}"))
 }
 
+/// The same with what is wrong as the cause.
+pub(crate) fn not_created(cause: Problem) -> Error {
+    let reason = format!("failed to create query: {}", cause.reason);
+    on_shard(Problem::bad("query_shard_exception", reason).because(cause))
+}
+
 fn not_a_number(text: &str) -> Error {
     Problem::bad("number_format_exception", format!("For input string: \"{text}\"")).into()
 }

@@ -19,6 +19,7 @@ use super::pattern::{PatternQuery, Rewrite};
 use super::shingles::ShingledPhrase;
 use super::steps::side_by_side;
 use super::{Building, QueryBuilder};
+use crate::knn::refused;
 use crate::phrase::PrunedPhraseQuery;
 
 /// Words that may stand where one was only begun, among others whose places
@@ -54,6 +55,13 @@ pub(super) fn is_searched_by_pattern(field: &MappedField) -> bool {
 }
 
 impl QueryBuilder {
+    /// The type of a field as its mapping has it.
+    pub(super) fn kind_name(&self, name: &str) -> &'static str {
+        let special = || self.mapper.special(name).map(Kind::name);
+        let kind = self.mapped(name).map(|mapped| mapped.reading().kind.name());
+        kind.or_else(special).unwrap_or("keyword")
+    }
+
     pub(super) fn part(&self, name: &str) -> Option<Part> {
         self.mapper.mapped(name).and_then(|field| field.part)
     }
@@ -81,7 +89,16 @@ impl QueryBuilder {
 impl Building<'_> {
     /// Refuses a clause on a field that nothing can be looked up in.
     pub(super) fn searchable(&self, name: &str, clause: &str) -> Result<()> {
+        let features = self.index.mapper().feature_field(name).map(|field| field.options.kind);
         match (self.index.field(name)?.1, clause) {
+            _ if features == Some(Kind::RankFeature) && clause == "term" => {
+                Err(refused("Queries on [rank_feature] fields are not supported"))
+            }
+            _ if features == Some(Kind::RankFeature) || (features.is_some() && clause == "range") => {
+                let kind = self.type_name(name);
+                Err(refused(format!("Field [{name}] of type [{kind}] does not support {clause} queries")))
+            }
+            _ if features.is_some() => Ok(()),
             (FieldType::Binary, "term") => Err(failed_to_create("Binary fields do not support searching")),
             (FieldType::Binary, clause) => Err(failed_to_create(format!(
                 "Field [{name}] of type [binary] does not support {clause} queries"

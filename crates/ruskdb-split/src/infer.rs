@@ -14,6 +14,7 @@ use ruskdb_dates::DateFormat;
 use serde_json::{Map, Value, json};
 
 use crate::document::{no_object, not_an_object, unreadable};
+use crate::features::FeatureField;
 use crate::flattened::{Flat, each_value};
 use crate::mapper::{DocMapper, ignores_malformed, reading, takes_anything};
 use crate::values::parse_double;
@@ -463,6 +464,9 @@ impl Finder<'_, '_> {
     fn check(&self, field: &FieldMapping, path: &str, value: &Value) -> Result<()> {
         if let Some(field) = VectorField::new(path, field) {
             return vectors::take(&field, self.id, value).map(|_| ());
+        }
+        if field.kind.has_features() {
+            return FeatureField::check(path, field, self.id, value);
         }
         let sure = match (field.kind.field_type(), value) {
             // Refused, but not for the value.

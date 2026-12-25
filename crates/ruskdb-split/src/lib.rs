@@ -8,6 +8,7 @@ mod bundle;
 mod deletes;
 mod directory;
 mod document;
+pub mod features;
 mod flattened;
 mod grow;
 mod infer;
@@ -28,6 +29,7 @@ pub use bundle::{
 pub use deletes::DeletedDocs;
 pub use directory::SplitDirectory;
 pub use document::{Built, NewFields};
+pub use features::FeatureField;
 pub use flattened::{Keyed, column_and_key, value_range};
 pub use grow::{complete_lengths, widest_schema};
 pub use local::{SplitCache, SplitCacheStats};

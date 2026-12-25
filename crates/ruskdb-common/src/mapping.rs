@@ -8,7 +8,7 @@ use serde_json::{Map, Value};
 
 use crate::kind::mapping_error;
 use crate::source::{merge_source, settle_source};
-use crate::{Error, FieldType, Kind, Problem, Result, vectors};
+use crate::{Error, FieldType, Kind, Problem, Result, features, vectors};
 
 /// What happens to a field of a document that the mapping does not know.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -206,6 +206,8 @@ impl FieldMapping {
         let kind = self.kind;
         if kind == Kind::DenseVector {
             vectors::settle(self, path)?;
+        } else if kind.has_features() {
+            features::settle(self)?;
         } else {
             self.options.retain(|option, value| !is_default(kind, option, value));
         }
@@ -394,14 +396,18 @@ impl FieldMapping {
         }
         let mut fixed = self.options.keys().chain(new.options.keys());
         let changeable = |option: &str| match (self.kind, option) {
-            (Kind::Flattened, "null_value") => false,
+            (Kind::Flattened | Kind::RankFeature, "null_value") => false,
             (Kind::Flattened, "depth_limit") => true,
+            (Kind::SparseVector, "store" | "index_options") => true,
             _ => CHANGEABLE.contains(&option),
         };
         let changed =
             fixed.find(|option| !changeable(option) && self.options.get(*option) != new.options.get(*option));
         if let Some(option) = changed {
-            let said = |options: &Map<String, Value>| options.get(option).map_or("default".into(), java_text);
+            let said = |options: &Map<String, Value>| match self.kind.has_features() {
+                true => features::said(option, options.get(option)),
+                false => options.get(option).map_or("default".into(), java_text),
+            };
             return Err(conflict(format!(
                 "Mapper for [{path}] conflicts with existing mapper:\n\tCannot update parameter [{option}] \
                  from [{}] to [{}]",
@@ -449,6 +455,7 @@ const FLAGS: &[&str] = &[
     "index_phrases",
     "normalizer_skip_store_original_value",
     "norms",
+    "positive_score_impact",
     "split_queries_on_whitespace",
     "store",
     "time_series_dimension",

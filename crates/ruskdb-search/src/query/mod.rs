@@ -9,6 +9,8 @@ pub(crate) mod automaton;
 mod compound;
 pub(crate) mod constant;
 mod dates;
+mod distance;
+mod features;
 mod full_text;
 mod intervals;
 mod kinds;
@@ -43,10 +45,11 @@ use tantivy::schema::{Field, Schema};
 use tantivy::tokenizer::{TextAnalyzer, TokenizerManager};
 
 pub(crate) use self::constant::{everything_scored, narrowed, no_match};
+pub(crate) use self::distance::text as distance_text;
 use self::kinds::is_searched_by_pattern;
 use self::mishap::Mishap;
 pub(crate) use self::options::{
-    Fuzziness, ON_SHARDS, Options, illegal, not_yet, on_shard, scalar_text, unreadable,
+    Fuzziness, ON_SHARDS, Options, illegal, not_created, not_yet, scalar_text, unreadable,
 };
 use self::options::{token, unfit};
 pub(crate) use self::pattern::boosted;
@@ -221,7 +224,9 @@ impl QueryBuilder {
 
     fn field(&self, name: &str) -> Result<(Field, FieldType)> {
         let keyed = || self.mapper.keyed(name).map(|keyed| (keyed.field.field, keyed.field.field_type));
-        match self.mapper.field(name).or_else(keyed) {
+        // Neither words nor numbers, so clauses for these do not go for it.
+        let features = || self.mapper.feature_field(name).map(|field| (field.field, FieldType::Binary));
+        match self.mapper.field(name).or_else(keyed).or_else(features) {
             Some(field) => Ok(field),
             None if self.mapper.vector(name).is_some() => {
                 Err(refused(format!("Field [{name}] of type [dense_vector] doesn't support term queries")))
@@ -307,7 +312,10 @@ impl QueryBuilder {
             if pattern.contains('*') {
                 let fields = self.mapper.all().iter().filter(|field| glob_matches(pattern, &field.name));
                 fields.filter(|field| is_searched_by_pattern(field)).for_each(|field| add(&field.name));
-            } else if self.mapper.field(pattern).is_some() || self.mapper.keyed(pattern).is_some() {
+            } else if self.mapper.field(pattern).is_some()
+                || self.mapper.keyed(pattern).is_some()
+                || self.mapper.feature_field(pattern).is_some()
+            {
                 add(pattern);
             }
         }
@@ -466,7 +474,9 @@ impl QueryBuilder {
                 CountPlan::Query { separate }
             }
             // Unions of terms, like `match` with several words.
-            "match_bool_prefix" => CountPlan::Query { separate: Separate::Always },
+            "match_bool_prefix" | "rank_feature" | "sparse_vector" | "weighted_tokens" => {
+                CountPlan::Query { separate: Separate::Always }
+            }
             "match_phrase" => {
                 let slop = field_and_body(body, "match_phrase", "query")
                     .ok()
@@ -653,7 +663,7 @@ pub(crate) struct Occasion {
     pub mishap: Mishap,
     /// Where scripts find what is not in a column.
     pub splits: Splits,
-    /// What is known about its `knn` clauses.
+    /// What is known for clauses that are about all of the index.
     pub nearest: Clauses,
 }
 
@@ -694,9 +704,7 @@ const NOT_YET: &[&str] = &[
     "rule",
     "semantic",
     "shape",
-    "sparse_vector",
     "text_expansion",
-    "weighted_tokens",
 ];
 
 /// For telling what a clause that is misspelt may have meant.
@@ -706,6 +714,7 @@ const CLAUSES: &[&str] = &[
     "constant_score",
     "dense_vector",
     "dis_max",
+    "distance_feature",
     "exists",
     "fuzzy",
     "ids",
@@ -721,12 +730,15 @@ const CLAUSES: &[&str] = &[
     "prefix",
     "query_string",
     "range",
+    "rank_feature",
     "regexp",
     "script",
     "script_score",
     "simple_query_string",
+    "sparse_vector",
     "term",
     "terms",
+    "weighted_tokens",
     "wildcard",
 ];
 
@@ -806,6 +818,10 @@ impl Building<'_> {
             "intervals" => self.intervals(body),
             "knn" => self.knn(body),
             "dense_vector" => self.dense_vector(body),
+            "sparse_vector" => self.sparse_vector(body),
+            "weighted_tokens" => self.weighted_tokens(body),
+            "rank_feature" => self.rank_feature(body),
+            "distance_feature" => self.distance_feature(body),
             "query_string" | "simple_query_string" => self.query_string(body),
             other if NOT_YET.contains(&other) => Err(not_yet(format!("query [{other}]"))),
             other => Err(unknown_clause(other)),

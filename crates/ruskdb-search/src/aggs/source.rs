@@ -183,6 +183,21 @@ impl Source {
             "_seq_no" | "_version" => return Err(not_yet(format!("[{name}] in an aggregation"))),
             _ => {}
         }
+        if let Some(kind) = mapper.special(name) {
+            let as_words = matches!(accepts, Accepts::Anything | Accepts::Presence | Accepts::Words);
+            return Err(refused(match kind {
+                Kind::DenseVector if agg == "cardinality" => {
+                    "Cardinality aggregation does not support vector fields".into()
+                }
+                Kind::DenseVector if as_words => {
+                    "String representation of doc values for vector fields is not supported".into()
+                }
+                Kind::DenseVector => {
+                    format!("Field [{name}] of type [dense_vector] is not supported for aggregation [{agg}]")
+                }
+                kind => crate::fetch::no_column(kind),
+            }));
+        }
         let holder = mapper.holder(name);
         let mapped = holder.as_ref().map(|(field, _)| *field);
         let field_type = mapped.map(|field| field.field_type);

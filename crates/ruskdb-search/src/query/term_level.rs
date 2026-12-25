@@ -24,6 +24,7 @@ use super::ranges::Relation;
 use super::regexp::{self, Flags};
 use super::{Building, QueryBuilder, dates};
 use crate::fuzzy::{MAX_EXPANSIONS, Reach, ScoredFuzzyQuery};
+use crate::knn::refused;
 use crate::term::CachedTermQuery;
 
 /// More words near a typed one than anybody would want to look at.
@@ -77,7 +78,9 @@ impl QueryBuilder {
             }
             _ => {}
         }
-        let mapped = self.mapper.mapped(name).expect("others than keywords are mapped");
+        let Some(mapped) = self.mapper.mapped(name) else {
+            return Ok(Some(Term::from_field_text(field, &scalar_text(value)?)));
+        };
         let wanted = mapped.wanted(value).map_err(|why| cannot_have(name, why))?;
         Ok(wanted.map(|scalar| scalar_term(field, scalar)))
     }
@@ -149,8 +152,13 @@ impl QueryBuilder {
             let inside = |field: &str| {
                 field.strip_prefix(name).is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
             };
-            for field in self.mapper.vectors().iter().filter(|field| inside(&field.name)) {
-                let listed = Term::from_field_text(system.field_names, &field.name);
+            let vectors = self.mapper.vectors().iter().map(|field| (&field.name, Kind::DenseVector));
+            let features = self.mapper.feature_fields().iter().map(|field| (&field.name, field.options.kind));
+            for (field, kind) in vectors.chain(features).filter(|(field, _)| inside(field)) {
+                if kind == Kind::RankFeatures {
+                    return Err(refused("[rank_features] fields do not support [exists] queries"));
+                }
+                let listed = Term::from_field_text(system.field_names, field);
                 each.push(CachedTermQuery::boxed(listed, IndexRecordOption::Basic));
             }
         }
@@ -207,6 +215,9 @@ impl Building<'_> {
     pub(super) fn exact(&self, name: &str, value: &Value) -> Result<Box<dyn Query>> {
         let (field, field_type) = self.index.field(name)?;
         self.searchable(name, "term")?;
+        if let Some(query) = self.token(name, scalar_text(value)?)? {
+            return Ok(query);
+        }
         if let Some(part) = self.index.part(name) {
             return self.exact_part(name, part, &scalar_text(value)?);
         }
@@ -258,7 +269,7 @@ impl Building<'_> {
 
     /// The type of a field as its mapping has it.
     pub(super) fn type_name(&self, name: &str) -> &'static str {
-        self.index.mapped(name).map_or("keyword", |mapped| mapped.reading().kind.name())
+        self.index.kind_name(name)
     }
 
     /// Values from `lower` to `upper`, on a field that holds no dates.
