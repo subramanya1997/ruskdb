@@ -583,6 +583,10 @@ impl Building<'_> {
             let texts = values.iter().map(scalar_text).collect::<Result<Vec<_>>>()?;
             return Ok(all_if(texts.iter().any(|text| constant.is_like(text, false))));
         }
+        if values.is_empty() {
+            self.index.field(name)?;
+            return Ok(Box::new(EmptyQuery));
+        }
         self.searchable(name, "term")?;
         if let Some(field) = self.computed(name).filter(|_| !values.iter().any(is_network)) {
             return self.computed_terms(field, values);

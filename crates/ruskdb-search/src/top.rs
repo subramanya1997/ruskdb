@@ -185,7 +185,7 @@ fn one_number(ranking: &Ranking) -> Option<(&Key, Held)> {
     let [key] = ranking.keys.as_slice() else { return None };
     let native = match &key.by {
         By::Column(native) => *native,
-        By::Distance(_) => key.held,
+        By::Distance(asked) if asked.computed.is_none() => key.held,
         _ => return None,
     };
     let simple = native.is_number()
@@ -768,7 +768,7 @@ impl Lane {
             Source::Date(column) => values.extend(column.values_for_doc(doc).map(|date| self.date(date))),
             Source::Double(column) => values.extend(column.values_for_doc(doc).map(|n| self.double(n))),
             Source::Distance(distances) => {
-                values.extend(distances.each(doc).map(|distance| i128::from(f64_key(distance))));
+                distances.each(doc, |distance| values.push(f64_key(distance).into()));
             }
             _ => values.extend(self.own(doc, score)),
         }
@@ -843,6 +843,7 @@ impl Lane {
         match &self.source {
             Source::Script(run) => run.lock().rest(),
             Source::Computed(reader) => reader.lock().rest(),
+            Source::Distance(distances) => distances.rest(),
             _ => {}
         }
     }

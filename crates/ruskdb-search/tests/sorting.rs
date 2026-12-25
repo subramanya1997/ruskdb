@@ -201,3 +201,34 @@ async fn hits_that_a_pass_makes_equal_go_by_place() {
     let page = cluster.search("a", body).await.unwrap();
     assert_eq!(ids(&page).collect::<Vec<_>>().join(" "), "2 0 1 3 4 5 6 7 8 9 10 11");
 }
+
+/// `search_after` may count from a date, but not from now.
+#[tokio::test(flavor = "multi_thread")]
+async fn pages_begin_after_computed_dates() {
+    let config = json!({ "name": "a", "format": 3, "mapping": { "properties": {
+        "d": { "type": "date" }, "n": { "type": "date_nanos" }
+    } } });
+    let cluster = TestCluster::new();
+    cluster.create_index(serde_json::from_value(config).unwrap()).await;
+    let docs: Vec<Value> = (1..5)
+        .map(|day| json!({ "_id": day.to_string(), "d": format!("2020-01-0{day}"), "n": format!("2020-01-0{day}") }))
+        .collect();
+    cluster.ingest_docs("a", &docs).await.unwrap();
+    for field in ["d", "n"] {
+        for sort in [json!([field]), json!([{ field: { "order": "asc", "format": "yyyy-MM-dd" } }])] {
+            for (after, wanted) in [
+                ("2020-01-02", vec!["3", "4"]),
+                ("2020-01-01||+1d", vec!["3", "4"]),
+                ("2020-01-02||/M", vec!["2", "3", "4"]),
+                ("2020-01-01||+1d/d", vec!["3", "4"]),
+            ] {
+                let found = cluster.search_ids("a", json!({ "sort": sort, "search_after": [after] })).await;
+                assert_eq!(found, wanted, "{after}");
+            }
+            for wrong in ["now", "now-10y", "2020-01-01||+", "x||+1d"] {
+                let request = json!({ "sort": sort, "search_after": [wrong] });
+                assert!(cluster.search("a", request).await.is_err(), "{wrong}");
+            }
+        }
+    }
+}

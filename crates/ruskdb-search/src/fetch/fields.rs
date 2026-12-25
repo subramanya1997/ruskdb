@@ -5,15 +5,13 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::ops::ControlFlow;
 
-use ruskdb_common::{DOC_COUNT, Kind, MODE_FIELD, Problem, Result, glob};
-use ruskdb_geo::Point;
+use ruskdb_common::{DOC_COUNT, Kind, MODE_FIELD, Result, glob};
 use ruskdb_split::{MappedField, Scalar, base64_text, ip_text};
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 
-use super::columns::{ColumnAsked, Format, date_format, parse_date_format, point_text, show_date};
+use super::columns::{ColumnAsked, Format, date_format, not_fetched, parse_date_format, show_date};
 use super::document::{Held, Part};
 use super::features::FeaturePlan;
-use crate::aggs::java_double;
 use crate::nested::inner::{each_object, rest_of};
 use crate::query::Occasion;
 use crate::request::{FieldAsked, StoredFields};
@@ -76,16 +74,11 @@ impl FieldPlan {
     ) -> Result<Self> {
         let mut plan = Self { features: FeaturePlan::resolve(asked, ctx)?, ..Self::default() };
         let (builder, mapper) = (&ctx.builder, ctx.builder.mapper());
-        let fails = |name: &str, why: String| {
-            let cause = Problem::bad("illegal_argument_exception", why.clone());
-            Problem::bad("illegal_argument_exception", format!("error fetching [{name}]: {why}"))
-                .because(cause)
-        };
         for asked in asked {
             let name = asked.name.as_str();
             if INTERNAL.contains(&name) {
                 let why = format!("Cannot fetch values for internal field [{name}].");
-                return Err(fails(name, why).into());
+                return Err(not_fetched(name, name, why).into());
             }
             if READABLE.contains(&name) {
                 plan.system.push(name.to_string());
@@ -102,32 +95,23 @@ impl FieldPlan {
             for (field, name, _) in mapper.holders(name).filter(|(_, name, _)| own(name)) {
                 if field.runtime.is_some() || field.script.is_some() {
                     plan.computed.retain(|known| known.name != name);
-                    let format = asked.format.as_deref();
-                    plan.computed.push(ColumnAsked::made(field, format, hit, occasion)?);
+                    plan.computed.push(ColumnAsked::made(field, Some(asked), hit, occasion)?);
                     continue;
                 }
                 let is_date = matches!(field.kind, Kind::Date | Kind::DateNanos | Kind::DateRange);
                 let is_point = field.kind == Kind::GeoPoint;
                 let format = match &asked.format {
+                    form if is_point => {
+                        let format = Format::of_points(form.as_deref(), name);
+                        format.map_err(|why| not_fetched(name, &asked.name, why))?
+                    }
                     None if is_date => Format::Date(date_format(ctx, name, field.kind)?),
                     None => Format::Plain,
                     Some(pattern) if is_date => Format::Date(parse_date_format(pattern)?),
-                    Some(form) if is_point => match form.as_str() {
-                        "geojson" => Format::Plain,
-                        "wkt" => Format::Wkt,
-                        form if form.starts_with("mvt") => {
-                            let why = format!("the format [mvt] of the field [{name}] is not supported yet");
-                            return Err(fails(&asked.name, why).into());
-                        }
-                        _ => {
-                            let why = format!("Unrecognized geometry format [{form}].");
-                            return Err(fails(&asked.name, why).into());
-                        }
-                    },
                     Some(_) => {
                         let kind = field.kind.name();
                         let why = format!("Field [{name}] of type [{kind}] doesn't support formats.");
-                        return Err(fails(&asked.name, why).into());
+                        return Err(not_fetched(name, &asked.name, why).into());
                     }
                 };
                 // Of several requests for a field, the last one counts.
@@ -172,7 +156,7 @@ impl FieldPlan {
         placed: &HashMap<String, Vec<Value>>,
         root: &QueryContext,
     ) -> (Map<String, Value>, Map<String, Value>) {
-        self.read_part(Part::Whole(&held.source), placed, root, root)
+        self.read_part(Part::Whole(held), placed, root, root)
     }
 
     fn read_part(
@@ -237,8 +221,8 @@ impl FieldPlan {
         self.features.read(part, ctx, &mut found);
         if !self.unmapped.is_empty() {
             match part {
-                Part::Whole(document) => {
-                    for (key, value) in document.top() {
+                Part::Whole(held) => {
+                    for (key, value) in held.source.top() {
                         self.unmapped(key, value, ctx, &mut found);
                     }
                 }
@@ -268,8 +252,8 @@ impl FieldPlan {
                 ControlFlow::Continue(())
             };
             let _ = match part {
-                Part::Whole(document) => {
-                    each_object(document.holding(&inside.path), &inside.path, &mut |object| read(object))
+                Part::Whole(held) => {
+                    each_object(held.source.holding(&inside.path), &inside.path, &mut |object| read(object))
                 }
                 Part::Object(_, object) => each_object(object, &inside.name, &mut |object| read(object)),
             };
@@ -389,7 +373,6 @@ fn as_stored(field: &MappedField, given: Vec<&Value>, format: &Format) -> Vec<Va
     let shown = taken.map(|scalar| match scalar {
         // Clients expect these as text, as they may not fit.
         Scalar::UnsignedLong(n) => n.to_string().into(),
-        Scalar::Point(point) => point_text(point).into(),
         scalar => shown(field, scalar, format),
     });
     shown.collect()
@@ -421,9 +404,6 @@ fn shown(field: &MappedField, scalar: Scalar, format: &Format) -> Value {
         Scalar::Ip(ip) => ip_text(ip).into(),
         Scalar::Binary(bytes) => base64_text(&bytes).into(),
         Scalar::Range(span) => format.show_span(span),
-        Scalar::Point(Point { lat, lon }) => match format {
-            Format::Wkt => format!("POINT ({} {})", java_double(lon), java_double(lat)).into(),
-            _ => json!({ "type": "Point", "coordinates": [lon, lat] }),
-        },
+        Scalar::Point(point) => format.show_point(point),
     }
 }

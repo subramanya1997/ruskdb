@@ -237,7 +237,9 @@ impl Analyzer {
     fn run(&self, text: &str, original_ranges: bool) -> Vec<Token> {
         let (tokens, origin) = self.all_words(text, original_ranges);
         let mut tokens = tokens.list;
-        tokens.retain(|t| !t.text.is_empty() && t.text.len() <= MAX_TOKEN_BYTES);
+        // An empty text may be a word: where a value is kept whole, or where
+        // a filter has taken every letter.
+        tokens.retain(|t| t.text.len() <= MAX_TOKEN_BYTES);
         if let Some(origin) = origin {
             for token in &mut tokens {
                 token.start = origin.get(token.start).copied().unwrap_or(text.len());

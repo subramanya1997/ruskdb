@@ -552,6 +552,12 @@ impl DocMapper {
         };
         frame.doc.add_text(self.id_field(), identity.as_ref().map_or(id, |own| &own.id));
         let source = self.keep(raw.into(), Some(value))?;
+        for field in self.left_out().iter().filter(|field| field.is_sparse) {
+            let found = frame.features.iter().find(|(number, _)| self.features[*number].name == field.name);
+            if let Some(vector) = found.and_then(|(_, found)| found.as_object()) {
+                draft.apart.insert(field.name.to_string(), vec![Value::Object(vector)].into());
+            }
+        }
         if !draft.apart.is_empty() {
             frame.doc.add_text(self.source_field(), source.unwrap_or_default());
             frame.doc.add_text(self.source_field(), Value::Object(draft.apart).to_string());

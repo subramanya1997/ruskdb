@@ -14,7 +14,7 @@ use ruskdb_common::{Error, FieldType, Kind, Problem, Result};
 use ruskdb_dates::DateFormat;
 use ruskdb_geo::Point;
 use ruskdb_script::{Column, FieldKind, Host, Limits, Refusal, Values};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tantivy::TantivyDocument;
 use tantivy::schema::Value as _;
 
@@ -176,7 +176,10 @@ impl Page {
         env.set_doc(0);
         let mut emitted = Values::default();
         let refusal = match env.run_field(&mut emitted) {
-            Ok(()) => return Ok(field.keep(field.reading.emitted(&emitted))),
+            Ok(()) => match field.keep(field.reading.emitted(&emitted)) {
+                Ok(made) => return Ok(made),
+                Err(why) => Refusal::Because(why),
+            },
             Err(error) => Refusal::from(error),
         };
         let culprit = self.culprit.take();
@@ -375,8 +378,9 @@ impl MappedField {
         }
     }
 
-    /// What is indexed of the values that a script has made.
-    fn keep(&self, values: Vec<Scalar>) -> Made {
+    /// What is indexed of the values that a script has made, or why there
+    /// can be nothing.
+    fn keep(&self, values: Vec<Scalar>) -> Result<Made, String> {
         let mut made = Made::default();
         for value in values {
             made.values.push(match value {
@@ -388,10 +392,11 @@ impl MappedField {
                     Some(normalizer) => normalizer.normalize(&text),
                     None => text,
                 }),
+                Scalar::Point(point) => Scalar::Point(point.rounded()?),
                 value => value,
             });
         }
-        made
+        Ok(made)
     }
 }
 
@@ -406,6 +411,10 @@ impl Reading {
             FieldType::Long => emitted.longs().iter().copied().map(Scalar::Long).collect(),
             FieldType::Date => emitted.longs().iter().map(date).collect(),
             FieldType::Ip => emitted.strings().filter_map(|ip| parse_ip(&ip)).map(Scalar::Ip).collect(),
+            FieldType::Point => {
+                let point = |(lat, lon): &(f64, f64)| Scalar::Point(Point::new(*lat, *lon));
+                emitted.points().iter().map(point).collect()
+            }
             _ => emitted.strings().map(|text| Scalar::Text(text.into_owned())).collect(),
         }
     }
@@ -430,6 +439,8 @@ impl Scalar {
             (Boolean(a), Boolean(b)) => a.cmp(b),
             (Ip(a), Ip(b)) => a.cmp(b),
             (Binary(a), Binary(b)) => a.cmp(b),
+            // As columns have them.
+            (Point(a), Point(b)) => a.held().cmp(&b.held()),
             _ => Ordering::Equal,
         }
     }
@@ -464,7 +475,8 @@ impl Scalar {
             Scalar::Date(nanos) => dates.format(*nanos, None).map_or(Value::Null, Value::from),
             Scalar::Ip(ip) => ip_text(*ip).into(),
             Scalar::Binary(bytes) => base64_text(bytes).into(),
-            Scalar::Point(_) | Scalar::Range(_) => Value::Null,
+            Scalar::Point(point) => json!({ "lat": point.lat, "lon": point.lon }),
+            Scalar::Range(_) => Value::Null,
         }
     }
 }

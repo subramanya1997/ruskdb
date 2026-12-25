@@ -264,7 +264,8 @@ fn an_index_keeps_parts_in_one_place() {
     assert_eq!(placed, [(0, "AB-12"), (0, "AB"), (0, "12"), (1, "end")]);
     // Longer than a term may be.
     assert!(r.analyzer("keyword").unwrap().words(&"x".repeat(256)).is_empty());
-    assert!(r.analyzer("keyword").unwrap().words("").is_empty());
+    // An empty value is one word nevertheless.
+    assert_eq!(r.analyzer("keyword").unwrap().words("").len(), 1);
 }
 
 fn custom(r: &Registry, tokenizer: &str, filters: Value) -> Result<crate::Analyzer, ruskdb_common::Error> {

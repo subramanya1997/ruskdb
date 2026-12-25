@@ -131,6 +131,7 @@ impl Building<'_> {
     /// Refuses a clause on a field that nothing can be looked up in.
     pub(super) fn searchable(&self, name: &str, clause: &str) -> Result<()> {
         let features = self.index.mapper().feature_field(name).map(|field| field.options.kind);
+        let is_computed = self.index.mapped(name).is_some_and(|field| field.runtime.is_some());
         match (self.index.field(name)?.1, clause) {
             _ if features == Some(Kind::RankFeature) && clause == "term" => {
                 Err(refused("Queries on [rank_feature] fields are not supported"))
@@ -141,7 +142,10 @@ impl Building<'_> {
             }
             _ if features.is_some() => Ok(()),
             (FieldType::Binary, "term") => Err(failed_to_create("Binary fields do not support searching")),
-            (FieldType::Point, "term") => Err(failed_to_create(format!(
+            (FieldType::Point, "range") if is_computed => Err(failed_to_create(format!(
+                "Runtime field [{name}] of type [geo_point] does not support range queries"
+            ))),
+            (FieldType::Point, clause) if is_computed || clause == "term" => Err(failed_to_create(format!(
                 "Geometry fields do not support exact searching, use dedicated geometry queries instead: \
                  [{name}]"
             ))),

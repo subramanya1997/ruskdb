@@ -108,12 +108,12 @@ pub(crate) fn settle_calculated(field: &mut FieldMapping, path: &str) -> Result<
     let Some(given) = options.get_mut("script") else {
         return if options.contains_key("on_script_error") { Err(illegal(NO_SCRIPT)) } else { Ok(()) };
     };
-    use Kind::{Boolean, Date, DateNanos, Double, Ip, Keyword, Long};
-    if !matches!(field.kind, Boolean | Date | DateNanos | Double | Ip | Keyword | Long) {
+    use Kind::{Boolean, Date, DateNanos, Double, GeoPoint, Ip, Keyword, Long};
+    if !matches!(field.kind, Boolean | Date | DateNanos | Double | GeoPoint | Ip | Keyword | Long) {
         return Err(illegal(format!("Unknown parameter [script] for mapper [{path}]")));
     }
     *given = script(given, || format!("stored scripts are not supported on field [{path}]"))?;
-    let of_values = ["null_value", "ignore_malformed", "coerce"];
+    let of_values = ["null_value", "ignore_malformed", "ignore_z_value", "coerce"];
     if let Some(other) = of_values.iter().find(|option| options.contains_key(**option)) {
         return Err(illegal(format!("Field [{other}] cannot be set in conjunction with field [script]")));
     }

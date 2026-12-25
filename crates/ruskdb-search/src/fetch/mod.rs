@@ -313,10 +313,12 @@ impl Fetcher {
             score: candidate.score,
             ..Hit::default()
         };
+        let vector = |name: &str| opened.vector(split.searcher(), segment, name, doc);
+        let source = self.vectors.put_back(mapper, &stored, vector)?;
         let made = self.made(segment, doc, opened)?;
         let mut holds = |query: &Arc<dyn Query>| opened.holds(query, split.searcher(), address);
-        let (raw, apart) = (mapper.source_of(&stored), mapper.held_apart(&stored));
-        self.read_source(raw, apart, made, doc, &mut holds, &mut hit)?;
+        let apart = mapper.held_apart(&stored);
+        self.read_source(source.as_deref(), apart, made, doc, &mut holds, &mut hit)?;
         self.show_computed(segment, doc, opened, &mut hit)?;
         // What `fields` shows is not shown again as `docvalue_fields` would,
         // but values that are stored are followed by those.

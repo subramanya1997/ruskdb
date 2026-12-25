@@ -49,8 +49,14 @@ impl FeaturePlan {
 
     pub fn read(&self, part: Part<'_>, ctx: &QueryContext, found: &mut Map<String, Value>) {
         for field in &self.0 {
-            let sources = std::iter::once(field.source.as_str()).chain(ctx.copied_to(&field.name));
-            let given = sources.flat_map(|source| part.values(source)).collect();
+            let mut given = match field.options.kind {
+                Kind::SparseVector => part.apart(&field.name),
+                _ => Vec::new(),
+            };
+            if given.is_empty() {
+                let sources = std::iter::once(field.source.as_str()).chain(ctx.copied_to(&field.name));
+                given = sources.flat_map(|source| part.values(source)).collect();
+            }
             let values = shown(field, given);
             if !values.is_empty() {
                 found.insert(field.name.to_string(), values.into());

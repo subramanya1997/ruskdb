@@ -108,7 +108,7 @@ impl<'a> Document<'a> {
 /// path. Either way they go by their full names.
 #[derive(Clone, Copy)]
 pub(crate) enum Part<'v> {
-    Whole(&'v Document<'v>),
+    Whole(&'v Held<'v>),
     Object(&'v str, &'v Map<String, Value>),
 }
 
@@ -116,15 +116,23 @@ impl<'v> Part<'v> {
     /// Every value at `path` as `field` takes them, see [`Document::given`].
     pub fn given(self, field: &MappedField, path: &str) -> Vec<&'v Value> {
         match self {
-            Self::Whole(document) => document.given(field, path),
+            Self::Whole(held) => held.source.given(field, path),
             Self::Object(at, object) => taken_apart(field, in_object(at, object, path)),
+        }
+    }
+
+    /// What is held apart under this name.
+    pub fn apart(self, name: &str) -> Vec<&'v Value> {
+        match self {
+            Self::Whole(held) => held.apart.values(name),
+            Self::Object(..) => Vec::new(),
         }
     }
 
     /// Every value at `path`, those in lists one by one.
     pub fn values(self, path: &str) -> Vec<&'v Value> {
         match self {
-            Self::Whole(document) => document.values(path),
+            Self::Whole(held) => held.source.values(path),
             Self::Object(at, object) => in_object(at, object, path).into_iter().flat_map(leaves).collect(),
         }
     }
