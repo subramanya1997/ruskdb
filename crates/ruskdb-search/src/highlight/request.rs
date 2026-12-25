@@ -145,6 +145,9 @@ impl Asked {
                 self.post_tags = post.unwrap_or(self.post_tags);
             }
         }
+        if self.pre_tags.is_empty() || self.post_tags.is_empty() {
+            return Err(Problem::bad("parsing_exception", "pre_tags or post_tags must not be empty").into());
+        }
         if let Some(kind) = options.text("type")? {
             self.kind = Some(kind.to_string());
         }
@@ -320,6 +323,7 @@ mod tests {
         assert_eq!(field["caused_by"]["reason"], "[fields] failed to parse field [t]");
         assert_eq!(field["root_cause"][0]["reason"], "[highlight_field] unknown field [foo]");
         assert_eq!(told(json!({ "pre_tags": "<b>" }))["type"], "parsing_exception");
+        assert_eq!(told(json!({ "pre_tags": [], "post_tags": [] }))["type"], "parsing_exception");
         for wrong in [
             json!({ "fields": 1 }),
             json!({ "fields": null }),
