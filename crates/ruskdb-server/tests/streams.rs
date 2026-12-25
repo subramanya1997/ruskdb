@@ -148,7 +148,8 @@ async fn names_are_not_used_twice() {
     api.ok("PUT", "/logs", Value::Null).await;
 }
 
-/// As in Elasticsearch 9.6.
+/// As in Elasticsearch 9.6, but for the last deletion: there it is enough that
+/// any other template matches, with which the stream could not go on.
 #[tokio::test(flavor = "multi_thread")]
 async fn no_template_takes_the_place_of_that_of_a_stream() {
     let api = Api::new();
