@@ -211,6 +211,10 @@ pub fn check_stored(id: &str, script: &ScriptSource, context: &str) -> Result<()
     if !for_templates && known.is_none() {
         return Err(failed(format!("Unknown context [{context}]")));
     }
+    // Runtime fields have to go on working whatever becomes of a script.
+    if context.ends_with("_field") {
+        return Err(failed(format!("cannot store a script for context [{context}]")));
+    }
     match (Lang::named(lang), known) {
         (None, _) if lang == TEMPLATES && for_templates => {
             Ok(Template::compile(source, Escape::Json).map(drop)?)
@@ -328,6 +332,7 @@ mod tests {
         for (lang, source, context, why) in [
             ("painless", "1", "nothing", "Unknown context [nothing]"),
             ("painless", "1 +", "score", "compile error"),
+            ("painless", "emit(1)", "long_field", "cannot store a script for context [long_field]"),
             (
                 "expression",
                 "1",
