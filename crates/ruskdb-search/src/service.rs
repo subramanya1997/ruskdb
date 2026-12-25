@@ -1,5 +1,6 @@
 //! Runs a search across the splits of an index.
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -8,8 +9,11 @@ use std::time::{Duration, Instant};
 use futures::{StreamExt, TryStreamExt};
 use parking_lot::Mutex;
 use ruskdb_common::{Error, IndexConfig, Problem, Result};
-use ruskdb_metastore::{Access, Expand, Manifest, Metastore, SplitMeta, Target, split_key};
-use ruskdb_split::{DeletedDocs, DocMapper, SplitCache, SplitDirectory, read_error};
+use ruskdb_metastore::{Access, Expand, Manifest, Metastore, SplitMeta, Target, VersionsMeta, split_key};
+use ruskdb_split::{
+    DeletedDocs, DocMapper, DocNumbers, IGNORED_FIELD, Names, ROUTING_FIELD, SplitCache, SplitDirectory,
+    SplitNumbers, Versions, read_error,
+};
 use ruskdb_storage::Storage;
 use serde_json::Value;
 use serde_json::value::RawValue;
@@ -17,11 +21,12 @@ use tantivy::aggregation::agg_req::Aggregations;
 use tantivy::aggregation::intermediate_agg_result::IntermediateAggregationResults;
 use tantivy::schema::{Schema, Value as _};
 use tantivy::{DocAddress, Executor, Index, ReloadPolicy, Searcher, TantivyDocument};
+use tokio::sync::OnceCell;
 
 use crate::highlight::Highlighter;
 use crate::leaf::{self, CountPlan, LeafRequest, LeafResponse, Ranking, SortValue, SplitStats};
 use crate::query::QueryBuilder;
-use crate::request::{Hit, SearchRequest, SearchResponse, SearchStats, SourceFilter, TrackTotal};
+use crate::request::{About, Hit, SearchRequest, SearchResponse, SearchStats, SourceFilter, TrackTotal};
 use crate::suggest::{self, Completion, Correction, Vocabulary};
 
 #[derive(Debug, Clone)]
@@ -78,6 +83,15 @@ struct OpenSplit {
     searcher: Searcher,
     directory: SplitDirectory,
     stats: Arc<SplitStats>,
+    numbers: Arc<Numbers>,
+}
+
+/// The versions and sequence numbers in a split, which most searches do not
+/// ask for.
+struct Numbers {
+    first_seq_no: u64,
+    versions: Option<VersionsMeta>,
+    opened: OnceCell<Arc<SplitNumbers>>,
 }
 
 /// The state of an index and the views of its splits.
@@ -357,10 +371,37 @@ impl SearchService {
                 })
                 .await
                 .map_err(join_err)??;
-                Ok::<_, Error>(OpenSplit { searcher, directory, stats })
+                let numbers = Arc::new(Numbers {
+                    first_seq_no: split.first_seq_no,
+                    versions: split.versions.clone(),
+                    opened: OnceCell::new(),
+                });
+                Ok::<_, Error>(OpenSplit { searcher, directory, stats, numbers })
             })
             .await
             .map_err(|e: Arc<Error>| (*e).clone())
+    }
+
+    /// The versions and sequence numbers in an open split of an index.
+    async fn numbers(&self, index: &str, split: &OpenSplit) -> Result<Arc<SplitNumbers>> {
+        let Numbers { first_seq_no, versions, opened } = &*split.numbers;
+        let open = async || {
+            let versions = match versions {
+                None => Versions::default(),
+                Some(VersionsMeta::Few(runs)) => Versions::from_runs(runs),
+                Some(VersionsMeta::Listed(id)) => {
+                    self.inner.metastore.read_list(index, id, Versions::from_bytes).await?
+                }
+            };
+            let (first_seq_no, split) = (*first_seq_no, split.clone());
+            tokio::task::spawn_blocking(move || {
+                let segments = split.searcher.segment_readers();
+                SplitNumbers::open(&split.directory, segments, first_seq_no, versions).map(Arc::new)
+            })
+            .await
+            .map_err(join_err)?
+        };
+        opened.get_or_try_init(open).await.cloned()
     }
 
     pub async fn count(&self, scope: impl Into<Scope<'_>>, query: Option<serde_json::Value>) -> Result<u64> {
@@ -390,6 +431,7 @@ impl SearchService {
             query: Some(serde_json::json!({ "ids": { "values": ids } })),
             include_source: source.is_some(),
             source_filter: source.flatten(),
+            about: true,
             ..Default::default()
         };
         loop {
@@ -841,7 +883,7 @@ impl SearchService {
 
         // Fetch each index's share of the page with its own mapping, then
         // put the hits back in rank order.
-        let returning = source_of(request);
+        let returning = Returning::of(request);
         let mut hits: Vec<Option<Hit>> = page.iter().map(|_| None).collect();
         for (at, found) in gathered.iter().enumerate() {
             let places: Vec<usize> = (0..page.len()).filter(|&i| page[i].1 == at).collect();
@@ -898,8 +940,7 @@ impl SearchService {
         ctx: &Arc<QueryContext>,
         searchers: &HashMap<usize, OpenSplit>,
         page: Vec<(SortValue, usize, DocAddress)>,
-        // Which fields of `_source` to return, and whether to return it.
-        (source, include_source): (Option<Arc<SourceFilter>>, bool),
+        Returning { source, include_source, about }: Returning,
         ranking: &Ranking,
         highlighter: Option<Arc<Highlighter>>,
     ) -> Result<Vec<Hit>> {
@@ -952,6 +993,22 @@ impl SearchService {
             Ok((id, source, highlight))
         }
 
+        let about: Vec<Option<About>> = if about {
+            let documents: Vec<(usize, DocAddress)> =
+                page.iter().map(|(_, split, address)| (*split, *address)).collect();
+            let mut splits = HashMap::new();
+            for (split, _) in &documents {
+                if !splits.contains_key(split) {
+                    let open = &searchers[split];
+                    let numbers = self.numbers(&ctx.config.name, open).await?;
+                    splits.insert(*split, (open.searcher.clone(), numbers));
+                }
+            }
+            let about = tokio::task::spawn_blocking(move || about_all(&splits, &documents));
+            about.await.map_err(join_err)??.into_iter().map(Some).collect()
+        } else {
+            page.iter().map(|_| None).collect()
+        };
         let targets: Vec<(Searcher, DocAddress, bool)> = page
             .iter()
             .map(|(_, split, address)| {
@@ -1008,13 +1065,14 @@ impl SearchService {
         Ok(loaded
             .into_iter()
             .zip(page)
-            .map(|((id, source, highlight), (value, ..))| match ranking {
+            .zip(about)
+            .map(|(((id, source, highlight), (value, ..)), about)| match ranking {
                 Ranking::Score => {
                     let score = match value {
                         SortValue::Score(s) => Some(s),
                         _ => None,
                     };
-                    Hit { index: String::new(), id, score, source, sort: None, highlight }
+                    Hit { index: String::new(), id, score, source, sort: None, highlight, about }
                 }
                 Ranking::Field { .. } => Hit {
                     index: String::new(),
@@ -1023,15 +1081,55 @@ impl SearchService {
                     source,
                     sort: Some(value.to_json()),
                     highlight,
+                    about,
                 },
             })
             .collect())
     }
 }
 
-/// What `fetch` needs to know about returning `_source`.
-fn source_of(request: &SearchRequest) -> (Option<Arc<SourceFilter>>, bool) {
-    (request.source_filter.clone().map(Arc::new), request.include_source)
+/// What is known about documents besides their JSON, given with the place of
+/// their split in `splits`.
+fn about_all(
+    splits: &HashMap<usize, (Searcher, Arc<SplitNumbers>)>,
+    documents: &[(usize, DocAddress)],
+) -> Result<Vec<About>> {
+    let mut segments = HashMap::new();
+    let mut about = Vec::with_capacity(documents.len());
+    for (split, address) in documents {
+        let (numbers, routing, ignored) = match segments.entry((*split, address.segment_ord)) {
+            Entry::Occupied(open) => open.into_mut(),
+            Entry::Vacant(new) => {
+                let (searcher, numbers) = &splits[split];
+                let segment = searcher.segment_reader(address.segment_ord);
+                let names = |field| Names::open(segment, field);
+                new.insert((numbers.of(segment)?, names(ROUTING_FIELD)?, names(IGNORED_FIELD)?))
+            }
+        };
+        let DocNumbers { version, seq_no } = numbers.get(address.doc_id);
+        let routing = routing.of(address.doc_id)?.pop();
+        about.push(About { version, seq_no, routing, ignored: ignored.of(address.doc_id)? });
+    }
+    Ok(about)
+}
+
+/// What a search returns of each document.
+#[derive(Clone)]
+struct Returning {
+    /// Which fields of `_source`.
+    source: Option<Arc<SourceFilter>>,
+    include_source: bool,
+    about: bool,
+}
+
+impl Returning {
+    fn of(request: &SearchRequest) -> Self {
+        Self {
+            source: request.source_filter.clone().map(Arc::new),
+            include_source: request.include_source,
+            about: request.about,
+        }
+    }
 }
 
 /// Times the reader of a split is opened again because the mapping has grown.

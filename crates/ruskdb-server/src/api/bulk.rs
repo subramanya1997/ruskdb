@@ -14,7 +14,10 @@ use serde_json::Value;
 use serde_json::value::RawValue;
 
 use super::ApiResult;
-use super::documents::{Params, Source, Written, check_id, parse_update, refuse_versions, wants_create};
+use super::conditions::validation_failed;
+use super::documents::{
+    Params, Source, Telling, UpdateBody, Written, add_options, forces_refresh, parse_update,
+};
 use super::options::strict_flag;
 use crate::Node;
 use crate::auth::MayCreate;
@@ -31,8 +34,8 @@ struct Item {
     input: Option<Result<DocInput, Written>>,
 }
 
-/// What the actions of a bulk request may say about a document. Most of it
-/// means nothing here, and `refuse_versions` stops what cannot be honoured.
+/// What the actions of a bulk request may say about a document. Some of it
+/// means nothing here.
 const BULK_OPTIONS: &[&str] = &[
     "_id",
     "_if_primary_term",
@@ -82,6 +85,7 @@ fn parse_bulk(
     require_alias: bool,
 ) -> Result<Vec<Item>, Error> {
     let mut actions = Vec::new();
+    let mut problems = Vec::new();
     let mut lines = body.lines().enumerate();
     while let Some((number, line)) = lines.next() {
         // Between documents, not in place of one: that would store the next
@@ -149,36 +153,35 @@ fn parse_bulk(
                 .map(|(_, line)| line)
                 .ok_or_else(|| Error::invalid(format!("action on line {} has no document", number + 1)))?,
         };
-        // What is wrong with one document does not concern the others.
         let option = |name: &str| match meta.get(name) {
             None | Some(Value::Null) => None,
             Some(Value::String(value)) => Some(value.clone()),
             Some(value) => Some(value.to_string()),
         };
-        let parse = || {
-            id.as_deref().map_or(Ok(()), check_id)?;
-            let needs_id = || {
-                id.clone().ok_or_else(|| Error::invalid(format!("an _id is required for the action [{op}]")))
-            };
-            let input = |action| DocInput { id: id.clone(), raw: line.to_string(), action };
-            Ok(match op {
-                "delete" => {
-                    refuse_versions(option)?;
-                    needs_id()?;
-                    (input(Action::Delete), Source::Nothing)
-                }
+        let mut parse = || {
+            let input =
+                |action| DocInput { id: id.clone(), raw: line.to_string(), action, ..Default::default() };
+            let (mut input, source, condition) = match op {
+                "delete" => (input(Action::Delete), Source::Nothing, Vec::new()),
                 "update" => {
-                    refuse_versions(option)?;
                     let source = match meta.get("_source") {
                         None | Some(Value::Null) => source.clone(),
                         Some(wanted) => Some(Source::from_json(wanted)?),
                     };
-                    parse_update(needs_id()?, line, source)?
+                    let id = id.clone().unwrap_or_default();
+                    let UpdateBody { input, source, condition } = parse_update(id, line, source)?;
+                    (input, source, condition)
                 }
-                _ if wants_create(option)? || op == "create" => (input(Action::Create), Source::Nothing),
-                _ => (input(Action::Index), Source::Nothing),
-            })
+                _ if op == "create" || option("op_type").as_deref() == Some("create") => {
+                    (input(Action::Create), Source::Nothing, Vec::new())
+                }
+                _ => (input(Action::Index), Source::Nothing, Vec::new()),
+            };
+            let of_body = |name: &str| condition.iter().find(|(key, _)| key == name).map(|(_, v)| v.clone());
+            add_options(&mut input, |name| of_body(name).or_else(|| option(name)), &mut problems)?;
+            Ok((input, source))
         };
+        // What is wrong with one document does not concern the others.
         let (input, source) = match parse() {
             Ok((input, source)) => (Ok(input), source),
             Err(error) => (Err(Written::failed(index.clone(), id, &error)), Source::Nothing),
@@ -186,7 +189,9 @@ fn parse_bulk(
         let require_alias = meta.get("require_alias").and_then(Value::as_bool).unwrap_or(require_alias);
         actions.push(Item { op, index, require_alias, source, input: Some(input) });
     }
-    Ok(actions)
+    // Unless its options contradict each other: then nothing is done, before
+    // something is done that was not meant.
+    if problems.is_empty() { Ok(actions) } else { Err(validation_failed(&problems)) }
 }
 
 #[derive(Serialize)]
@@ -205,6 +210,7 @@ async fn run_bulk(
     params: &Params,
 ) -> ApiResult<Json<BulkResponse>> {
     let started = Instant::now();
+    let forced_refresh = forces_refresh(params)?;
     let body = std::str::from_utf8(&body).map_err(|_| Error::invalid("bulk body is not UTF-8"))?;
     let require_alias = strict_flag(params, "require_alias")?.unwrap_or(false);
     let mut actions = parse_bulk(body, default_index, Source::from_params(params), require_alias)?;
@@ -251,9 +257,10 @@ async fn run_bulk(
     for (index, positions, ids, result) in futures::future::join_all(tasks).await {
         match result {
             Ok(items) => {
+                let telling = Telling::of(node, &index, forced_refresh);
                 for (position, item) in positions.into_iter().zip(items) {
                     let source = &actions[position].source;
-                    outcomes[position] = Some(Written::item(index.clone(), item, source));
+                    outcomes[position] = Some(Written::item(index.clone(), item, source, telling));
                 }
             }
             Err(error) => {

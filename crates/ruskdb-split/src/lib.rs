@@ -13,6 +13,7 @@ mod grow;
 mod infer;
 mod local;
 mod mapper;
+mod numbers;
 mod tokens;
 mod values;
 
@@ -26,6 +27,9 @@ pub use document::{Built, NewFields};
 pub use grow::{complete_lengths, widest_schema};
 pub use local::{SplitCache, SplitCacheStats};
 pub use mapper::{DocMapper, ID_FIELD, MappedField, SOURCE_FIELD, SystemFields};
+pub use numbers::{
+    DocNumbers, IGNORED_FIELD, Names, PLACE_FIELD, ROUTING_FIELD, SegmentTable, SplitNumbers, Versions,
+};
 pub use tokens::TokenCounts;
 pub use values::{Reading, Scalar, ip_text, parse_ip};
 
