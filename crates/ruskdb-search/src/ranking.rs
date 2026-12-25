@@ -6,7 +6,8 @@ use std::net::Ipv6Addr;
 
 use ruskdb_common::{Error, FieldType, Kind, Problem, Result, java_text};
 use ruskdb_dates::DateFormat;
-use ruskdb_split::{DocMapper, Scalar, ip_text, parse_ip};
+use ruskdb_split::{DocMapper, MappedField, Scalar, ip_text, parse_ip};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::request::{Missing, Mode, NumericType, SortKey};
@@ -15,15 +16,42 @@ use crate::response::single;
 /// What a hit is ranked by, for one key. Numbers of documents without a
 /// value are the extreme ones that put them where they belong, as in
 /// Elasticsearch.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) enum SortValue {
     Missing,
+    // Bit by bit, as JSON has no infinity.
+    #[serde(with = "bits32")]
     Score(f32),
     Long(i64),
     Unsigned(u64),
+    #[serde(with = "bits64")]
     Double(f64),
     Text(String),
     Ip(Ipv6Addr),
+}
+
+mod bits32 {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(value: &f32, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_u32(value.to_bits())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<f32, D::Error> {
+        u32::deserialize(deserializer).map(f32::from_bits)
+    }
+}
+
+mod bits64 {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(value: &f64, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_u64(value.to_bits())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<f64, D::Error> {
+        u64::deserialize(deserializer).map(f64::from_bits)
+    }
 }
 
 impl SortValue {
@@ -118,8 +146,8 @@ impl Held {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum By {
     Score,
-    /// The place of a document in its index.
-    Place,
+    /// The place of a document in its index, after so many others.
+    Place(u64),
     /// The values of a column, held as given.
     Column(Held),
     /// The name of the index.
@@ -182,11 +210,12 @@ impl Key {
         Self::new("_score", By::Score, Held::Float, true)
     }
 
-    fn resolve(key: &SortKey, mapper: &DocMapper, index: &str) -> Result<Self> {
+    fn resolve(key: &SortKey, mapper: &DocMapper, index: &str, number: u64) -> Result<Self> {
         let plain = |by: By, held: Held| Self::new(&key.field, by, held, key.descending);
         match key.field.as_str() {
             "_score" => return Ok(plain(By::Score, Held::Float)),
-            "_doc" | "_shard_doc" => return Ok(plain(By::Place, Held::Long)),
+            "_doc" => return Ok(plain(By::Place(0), Held::Long)),
+            "_shard_doc" => return Ok(plain(By::Place(number << PLACE_BITS), Held::Long)),
             "_index" => return Ok(plain(By::Index(index.to_string()), Held::Text)),
             "_id" => {
                 return Err(illegal("Fielddata access on the _id field is disallowed: it has no column"));
@@ -427,16 +456,23 @@ fn stand_in(value: &Value, held: Held) -> Result<SortValue> {
     })
 }
 
+/// Places in an index take up so many bits. The number of the index among
+/// those that are searched goes above them, so `_shard_doc` tells all
+/// documents of a search apart.
+pub(crate) const PLACE_BITS: u32 = 40;
+
 impl Ranking {
+    /// `number` says which of the indexes of the search this one is.
     pub(crate) fn resolve(
         keys: &[SortKey],
         after: Option<&[Value]>,
         track_scores: bool,
         mapper: &DocMapper,
         index: &str,
+        number: u64,
     ) -> Result<Self> {
         let keys: Vec<Key> =
-            keys.iter().map(|key| Key::resolve(key, mapper, index)).collect::<Result<_>>()?;
+            keys.iter().map(|key| Key::resolve(key, mapper, index, number)).collect::<Result<_>>()?;
         let after = match after {
             None => None,
             Some(_) if keys.is_empty() => return Err(illegal("Sort must contain at least one field.")),
@@ -504,6 +540,15 @@ impl Ranking {
                 doubles > 0 && doubles < rankings.len()
             })
             .collect()
+    }
+}
+
+/// Whether the numbers of a field have fractions, if it is one of numbers.
+pub(crate) fn is_fraction(field: &MappedField) -> Option<bool> {
+    match Held::of(field.kind)? {
+        Held::Double | Held::Float => Some(true),
+        Held::Int | Held::Long => Some(false),
+        _ => None,
     }
 }
 

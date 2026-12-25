@@ -21,6 +21,7 @@
 pub mod aliases;
 mod blocks;
 pub mod names;
+mod pins;
 pub mod registry;
 
 use std::collections::{HashMap, HashSet};
@@ -353,12 +354,17 @@ pub struct Metastore {
     cache: Arc<RwLock<HashMap<String, Cached>>>,
     /// Lists of deleted documents, by id.
     deletes: moka::sync::Cache<String, Bytes>,
+    /// Manifests of earlier versions, by key.
+    earlier: moka::sync::Cache<String, Arc<Manifest>>,
     registry: Registry,
     listing: Arc<names::Listing>,
 }
 
 /// Memory for lists of deleted documents.
 const DELETES_CACHE_BYTES: u64 = 64 << 20;
+
+/// Manifests of earlier versions that are kept for searches still at them.
+const EARLIER_VERSIONS: u64 = 256;
 
 impl Metastore {
     pub fn new(storage: Storage) -> Self {
@@ -367,7 +373,8 @@ impl Metastore {
             .max_capacity(DELETES_CACHE_BYTES)
             .build();
         let registry = Registry::new(storage.clone());
-        Self { storage, cache: Arc::default(), deletes, registry, listing: Arc::default() }
+        let earlier = moka::sync::Cache::builder().max_capacity(EARLIER_VERSIONS).build();
+        Self { storage, cache: Arc::default(), deletes, earlier, registry, listing: Arc::default() }
     }
 
     /// What belongs to the whole cluster.
@@ -577,10 +584,10 @@ impl Metastore {
         Ok(parsed)
     }
 
-    /// The splits and lists of deleted documents in an index's folder.
+    /// The splits, lists of deleted documents and pins in an index's folder.
     async fn data_objects(&self, index: &str) -> Result<Vec<String>> {
         let mut keys = Vec::new();
-        for kind in ["splits", "deletes"] {
+        for kind in ["splits", "deletes", "pins"] {
             let objects = self.storage.list(&format!("indexes/{}/{kind}", index_folder(index)), None).await?;
             keys.extend(objects.into_iter().map(|object| object.path));
         }

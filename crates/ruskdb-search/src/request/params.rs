@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use ruskdb_common::{Error, Result};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::options::named;
@@ -12,7 +13,7 @@ use super::{SearchRequest, SourceFilter, StoredFields, TrackTotal};
 
 /// The query string of a request, by name. An option given without a value
 /// has an empty one, which for a flag means yes.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Params(BTreeMap<String, String>);
 
 /// Options every route takes.
@@ -250,7 +251,8 @@ impl SearchRequest {
                 &json!({ field: { "text": text, "term": term } }),
             )?);
         }
-        self.scrolls = params.text("scroll").is_some();
+        self.scroll = params.get("scroll").map(|time| time_value("scroll", time)).transpose()?;
+        self.cacheable = params.flag("request_cache")? == Some(true);
         self.check_hints(params)?;
         if params.flag("rest_total_hits_as_int")? == Some(true) {
             self.total_as_int = true;

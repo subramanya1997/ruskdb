@@ -5,6 +5,7 @@ mod aliases;
 mod asked;
 mod bulk;
 mod conditions;
+mod contexts;
 mod documents;
 mod error;
 mod index;
@@ -44,6 +45,15 @@ pub fn router(node: Node) -> Router {
         .route("/_bulk", post(bulk::bulk).put(bulk::bulk))
         .route("/_mget", get(documents::mget_all).post(documents::mget_all))
         .route("/_search", get(search::search_all).post(search::search_all))
+        .route("/_search/scroll", get(contexts::scroll).post(contexts::scroll).delete(contexts::clear_scroll))
+        .route(
+            "/_search/scroll/{id}",
+            get(contexts::scroll_by_path)
+                .post(contexts::scroll_by_path)
+                .delete(contexts::clear_scroll_by_path),
+        )
+        .route("/_pit", post(contexts::open_without_index).delete(contexts::close))
+        .route("/{index}/_pit", post(contexts::open))
         .route("/_count", get(search::count_all).post(search::count_all))
         .route("/_msearch", get(msearch::msearch_all).post(msearch::msearch_all))
         .route("/{index}/_msearch", get(msearch::msearch).post(msearch::msearch))

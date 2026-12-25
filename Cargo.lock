@@ -2194,10 +2194,12 @@ dependencies = [
 name = "ruskdb-search"
 version = "0.0.1"
 dependencies = [
+ "base64 0.22.1",
  "futures",
  "levenshtein_automata",
  "moka",
  "parking_lot",
+ "rand 0.9.5",
  "rayon",
  "ruskdb-analysis",
  "ruskdb-common",
@@ -2214,6 +2216,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+ "zstd",
 ]
 
 [[package]]

@@ -174,6 +174,8 @@ pub fn required_role(method: &Method, path: &str) -> Option<Role> {
     match (parts.next(), parts.next()) {
         (Some("_index_template"), Some("_simulate" | "_simulate_index")) => return Some(Role::Read),
         (Some("_resolve"), _) => return Some(Role::Read),
+        // Continuing and ending searches, which are in the path or the body.
+        (Some("_search"), Some("scroll")) | (Some("_pit"), None) => return Some(Role::Read),
         (Some("_index_template" | "_component_template" | "_template" | "_alias" | "_aliases"), _) => {
             return Some(reading_or(Role::Admin));
         }
@@ -197,7 +199,7 @@ pub fn required_role(method: &Method, path: &str) -> Option<Role> {
         return Some(Role::Write);
     }
     // Searching is a read even though clients send it as POST.
-    if matches!(last, "_search" | "_msearch" | "_mget" | "_count" | "_suggest")
+    if matches!(last, "_search" | "_msearch" | "_mget" | "_count" | "_suggest" | "_pit")
         || matches!(*method, Method::GET | Method::HEAD)
     {
         return Some(Role::Read);
@@ -282,6 +284,12 @@ mod tests {
             (Method::POST, "/_msearch"),
             (Method::POST, "/_search"),
             (Method::POST, "/a,b/_search"),
+            (Method::POST, "/_search/scroll"),
+            (Method::GET, "/_search/scroll/abc"),
+            (Method::DELETE, "/_search/scroll/_forcemerge"),
+            (Method::DELETE, "/_search/scroll"),
+            (Method::POST, "/logs/_pit"),
+            (Method::DELETE, "/_pit"),
             (Method::GET, "/logs"),
             (Method::HEAD, "/logs"),
             (Method::GET, "/logs/_stats"),
