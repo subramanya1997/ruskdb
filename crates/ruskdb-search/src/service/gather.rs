@@ -144,7 +144,7 @@ fn share(slice: &Slice, mapper: &DocMapper, hashes: &IdHashes) -> Result<Option<
         Some(mapped)
             if mapped.fast && mapped.runtime.is_none() && Held::of(mapped).is_some_and(Held::is_number) =>
         {
-            Ok(Some(share(ShareBy::Column(field.to_string()))))
+            Ok(Some(share(ShareBy::Column(mapped.name.clone()))))
         }
         Some(_) => Err(illegal(format!("cannot load numeric doc values on {field}"))),
     }

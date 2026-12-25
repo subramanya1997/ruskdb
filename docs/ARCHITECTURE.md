@@ -608,6 +608,65 @@ they did not exist.
   Distances are calculated with the tables that Lucene has, and are the same
   to the last digit on every machine.
 
+### Names with dots
+
+A name with dots stands for a field in objects: `a.b` is `b` in `a`. With
+`subobjects: false`, for the whole mapping or for one object, there are no
+objects below: a field is called `a.b`, and there may be another one called
+`a`. Objects written in such a mapping are taken apart into names, and those
+of a document are followed by their names. The mapping can say so only when it
+is made, as fields that are there would change their names. A field in Tantivy
+is named by its whole path in either case, so such an index is searched,
+loaded and stored like any other.
+
+A few things follow from that. A value for the name of a sub-field (`t.raw`) is
+passed over, and a field whose name a sub-field has already is refused. Names
+with an empty part (`a..b`) are refused here though Elasticsearch takes them
+in such an index, as the fields that a type brings along are named that way.
+
+### Other names of a field
+
+A field has one name that is its own, by which the index holds it, and may have
+others. An `alias` field is another name for the field in its `path`. The
+fields of a `passthrough` object can be named without the object: `host` is
+`attributes.host`, unless the mapping has a `host` itself or an object with a
+higher `priority` has one. A `flattened` field with `passthrough` does the same
+for the keys among its `properties`.
+
+`Mapping::other_names` lists all of them with the field's own name, and
+`DocMapper` keeps that list. Nothing is indexed for them. A request may use any
+of the names; it is turned into the own name where a column or a list of terms
+is opened (`own_name`, or `whole_name` if it may be a key), and the answer is
+labelled with the name that was asked for. In lists of fields to search, a
+pattern finds a field once, however many of its names fit.
+
+Documents cannot write to an alias. A value for a name that lies in a
+`passthrough` object is kept in the source and not indexed, as in
+Elasticsearch. With `time_series_dimension: true` all fields in such an object
+are dimensions, and new texts in it become keywords.
+
+A runtime field hides whatever else goes by its name, be it a field, an alias,
+the short name of a field in a `passthrough` object or a value that all
+documents have. The other names of a hidden field still lead to what documents
+have, never to the runtime field. An alias may name a runtime field that no
+mapped field has the name of, but then finds nothing, as in Elasticsearch.
+
+### Values that all documents have
+
+A `constant_keyword` field has one value for a whole index, and the mapping is
+the only place that has it. Without a `value` the first document to bring one
+sets it, in the same way as a new field is added; from then on a document with
+another value is refused. There is nothing in the splits, not even for the
+documents that repeat it.
+
+So a query on such a field has its answer before any split is opened: all
+documents or none (`query/constants.rs`). Patterns, ranges and typos are tried
+on the one value. The same code answers for `_index`, which also goes by the
+aliases of the index, and `_index_mode`; these are no words, so expressions,
+ranges and typos are refused there. As in Elasticsearch, a `*` stands for
+anything in every clause on these fields, also in `term`. Sorting, aggregations, scripts and `fields` take it from the
+mapping, also for documents whose source does not have it.
+
 ### What is kept of a source
 
 A split stores the JSON of each document as it was sent, compressed. An index

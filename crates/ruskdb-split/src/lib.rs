@@ -5,6 +5,7 @@
 //! hotcache of the bytes needed to open it, and a footer locating both.
 
 mod bundle;
+mod constant;
 mod deletes;
 mod directory;
 mod document;
@@ -30,6 +31,7 @@ mod written;
 pub use bundle::{
     BuiltSplit, BuiltSplitFile, apply_deletes, build_split, build_split_file, unpack_split, unpack_split_file,
 };
+pub use constant::ConstantField;
 pub use deletes::DeletedDocs;
 pub use directory::SplitDirectory;
 pub use document::Built;

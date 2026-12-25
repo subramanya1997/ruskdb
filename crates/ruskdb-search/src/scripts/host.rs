@@ -12,8 +12,8 @@ use ruskdb_common::Error;
 use ruskdb_geo::Point;
 use ruskdb_script::{Column, FieldKind, Host, Refusal, Script, Values};
 use ruskdb_split::{
-    DocMapper, DocNumbers, ID_FIELD, ROUTING_FIELD, SegmentNumbers, SegmentVectors, as_precise, ip_text,
-    metadata, read_error,
+    ConstantField, DocMapper, DocNumbers, ID_FIELD, ROUTING_FIELD, SegmentNumbers, SegmentVectors,
+    as_precise, ip_text, metadata, read_error,
 };
 use ruskdb_vector::{Element, Numbers};
 use serde_json::Value;
@@ -97,6 +97,10 @@ impl Fields {
             };
             return Ok(Some((None, kind)));
         }
+        if self.mapper.constant(name).is_some() {
+            // Without a value there is no such column, and nothing to read.
+            return Ok(Some((Some((name.into(), Held::Text)), FieldKind::Keyword)));
+        }
         if let Some(kind) = self.mapper.special(name) {
             return Err(crate::fetch::no_column(kind));
         }
@@ -118,6 +122,8 @@ struct Named {
     /// which are not in a column.
     held: Option<(Box<str>, Held)>,
     kind: FieldKind,
+    /// What it is for every document, if that is known.
+    same: Option<Box<str>>,
     /// Opened once a value is asked for.
     column: OnceCell<Opened>,
     vectors: OnceCell<Option<RefCell<VectorReader>>>,
@@ -294,17 +300,22 @@ impl Host for Documents {
         }
         let Some((held, kind)) = self.fields.find(name)? else { return Ok(None) };
         let held = held.map(|(column, held)| (column.into(), held));
+        let same = match name {
+            "_index" => Some(&*self.fields.index),
+            _ => self.fields.mapper.constant(name).and_then(ConstantField::value),
+        };
+        let same = same.map(Into::into);
         let (computed, numbers) = (self.computed(name)?, self.numbers(name)?);
         let (column, vectors, words) = (OnceCell::new(), OnceCell::new(), RefCell::default());
-        let named = Named { name: name.into(), held, kind, column, vectors, words, computed, numbers };
+        let named = Named { name: name.into(), held, kind, same, column, vectors, words, computed, numbers };
         all.push(Rc::new(named));
         Ok(Some(Column { id: all.len() - 1, kind }))
     }
 
     fn read(&self, column: usize, doc: DocId, out: &mut Values) -> Result<(), Refusal> {
         let named = self.named.borrow()[column].clone();
-        if &*named.name == "_index" {
-            out.push_str(&self.fields.index);
+        if let Some(same) = &named.same {
+            out.push_str(same);
             return Ok(());
         }
         if let Some(computed) = &named.computed {

@@ -7,7 +7,7 @@ use std::net::Ipv6Addr;
 use ruskdb_common::{Error, FieldType, IndexMode, Kind, MODE_FIELD, Problem, Result, java_text};
 use ruskdb_dates::{DateFormat, to_nanos};
 use ruskdb_script::Context;
-use ruskdb_split::{DocMapper, MappedField, ip_text, parse_ip};
+use ruskdb_split::{ConstantField, DocMapper, MappedField, ip_text, parse_ip};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -297,7 +297,10 @@ impl Key {
 
     fn resolve(key: &SortKey, builder: &QueryBuilder, occasion: &Occasion, number: u64) -> Result<Self> {
         let (mapper, index) = (builder.mapper(), &*builder.fields().index);
-        let plain = |by: By, held: Held| Self::new(&key.field, by, held, key.descending);
+        let whole = mapper.whole_name(&key.field);
+        // The columns of splits are not hidden by runtime fields.
+        let field = mapper.mapped(&key.field).map_or(&*whole, |mapped| &mapped.name);
+        let plain = |by: By, held: Held| Self::new(field, by, held, key.descending);
         if let Some(SortScript { kind, script }) = &key.script {
             let (context, held) = match kind {
                 ScriptKind::Number => (Context::NumberSort, Held::Double),
@@ -325,33 +328,38 @@ impl Key {
             "_id" => return Err(illegal(no_id_column(mapper))),
             _ => {}
         }
+        let constant = mapper.constant(&key.field);
         let (by, native, kind) = match mapper.holder(&key.field) {
-            Some((field, column)) => {
-                let held = Held::of(field).filter(|_| field.fast);
-                let held = held.ok_or_else(|| no_column(mapper, index, &key.field))?;
+            Some((mapped, column)) => {
+                let held = Held::of(mapped).filter(|_| mapped.fast);
+                let held = held.ok_or_else(|| no_column(mapper, index, field))?;
                 if held == Held::Span {
-                    let reason = format!("Sorting by range field [{}] is not supported", key.field);
+                    let reason = format!("Sorting by range field [{field}] is not supported");
                     return Err(illegal(reason));
                 }
                 if held == Held::Point {
-                    let kinds = if field.runtime.is_some() { "geo_point" } else { "geo_point or point" };
+                    let kinds = if mapped.runtime.is_some() { "geo_point" } else { "geo_point or point" };
                     return Err(illegal(format!(
                         "can't sort on {kinds} field without using specific sorting feature, like geo_distance"
                     )));
                 }
                 if held == Held::Bytes {
-                    let kind = field.kind.name();
+                    let kind = mapped.kind.name();
                     return Err(illegal(format!(
-                        "sorting by the field [{}] of type [{kind}] is not supported yet",
-                        key.field
+                        "sorting by the field [{field}] of type [{kind}] is not supported yet"
                     )));
                 }
                 let by = match Computed::of(&key.field, builder.fields(), occasion) {
-                    Some(field) => By::Computed(field, held),
-                    None if column != key.field => By::Key(column.into_owned()),
+                    Some(computed) => By::Computed(computed, held),
+                    None if column != field => By::Key(column.into_owned()),
                     None => By::Column(held),
                 };
-                (by, held, field.kind)
+                (by, held, mapped.kind)
+            }
+            None if constant.is_some() => {
+                let value = constant.and_then(ConstantField::value);
+                let by = value.map_or(By::Nothing, |value| By::Index(value.to_owned()));
+                (by, Held::Text, Kind::ConstantKeyword)
             }
             None => match (key.field.as_str(), mapper.system_fields(), &key.unmapped_type) {
                 // Kept beside the splits, not in a column.
@@ -445,11 +453,15 @@ impl Key {
 
     /// What documents are grouped by, one of each group being shown.
     pub(crate) fn of_groups(field: &str, mapper: &DocMapper) -> Result<Self> {
+        let refused = |field: &str, kind: Kind| {
+            let kind = kind.name();
+            illegal(format!("collapse is not supported for the field [{field}] of the type [{kind}]"))
+        };
+        if let Some(constant) = mapper.constant(field) {
+            return Err(refused(&constant.name, Kind::ConstantKeyword));
+        }
         if let Some(kind) = mapper.special(field) {
-            return Err(illegal(format!(
-                "collapse is not supported for the field [{field}] of the type [{}]",
-                kind.name()
-            )));
+            return Err(refused(field, kind));
         }
         let Some((mapped, _)) = mapper.holder(field) else {
             return Err(illegal(format!("no mapping found for `{field}` in order to collapse on")));
@@ -464,10 +476,7 @@ impl Key {
                 && mapped.kind != Kind::Flattened
         });
         match held {
-            None => Err(illegal(format!(
-                "collapse is not supported for the field [{field}] of the type [{}]",
-                mapped.kind.name()
-            ))),
+            None => Err(refused(field, mapped.kind)),
             Some(_) if !mapped.fast => {
                 Err(illegal(format!("cannot collapse on field `{field}` without `doc_values`")))
             }

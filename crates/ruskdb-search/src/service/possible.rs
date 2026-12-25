@@ -7,7 +7,6 @@ use tantivy::query::{AllQuery, EmptyQuery};
 use super::failures::Stop;
 use super::{Moment, Part, SearchService};
 use crate::query::constant::ConstantQuery;
-use crate::query::constants::is_constant;
 use crate::query::{Occasion, QueryBuilder};
 use crate::request::{RuntimeMappings, SearchRequest, TrackTotal};
 
@@ -105,7 +104,7 @@ impl Chance {
                 }
                 true
             }
-            "match" => field().is_some_and(|name| is_constant(name)),
+            "match" => field().is_some_and(|name| builder.is_constant(name)),
             "exists" | "fuzzy" | "ids" | "match_all" | "match_none" | "prefix" | "term" | "terms"
             | "wildcard" => true,
             _ => false,

@@ -383,6 +383,7 @@ async fn queries_may_ask_for_the_index() {
         (json!({ "term": { "_index": "SHOP-orders" } }), 0),
         (json!({ "wildcard": { "_index": "shop-order?" } }), 0),
         (json!({ "term": { "_index_mode": "stand*" } }), all),
+        (json!({ "range": { "_index": {} } }), all),
     ] {
         assert_eq!(hits(&cluster, "shop-*", json!({ "query": query })).await.len(), wanted, "{query}");
     }
@@ -394,9 +395,11 @@ async fn queries_may_ask_for_the_index() {
         json!({ "range": { "_index": { "gte": "a" } } }),
         json!({ "regexp": { "_index": "shop.*" } }),
         json!({ "fuzzy": { "_index": "shop" } }),
+        json!({ "match": { "_index": { "query": "shop", "fuzziness": 1 } } }),
         json!({ "match_phrase_prefix": { "_index": "shop" } }),
     ] {
-        assert!(cluster.search("shop-*", json!({ "query": query })).await.is_err(), "{query}");
+        let error = cluster.search("shop-*", json!({ "query": query })).await.unwrap_err();
+        assert!(format!("{error:?}").contains("of type [_index]"), "{query}: {error:?}");
     }
     // What is said of an alias may be another thing the next time.
     assert!(ruskdb_search::changes_with_time(&json!({ "query": { "term": { "_index": "sold" } } })));
