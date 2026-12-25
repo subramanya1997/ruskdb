@@ -499,10 +499,20 @@ async fn random_operations_match_a_map() {
     }
     stop.store(true, Relaxed);
     merging.await.unwrap();
-    a.ingest.force_merge("logs").await.unwrap();
+    // A merge of the other node may still replace splits this one is about
+    // to merge, which then leaves what that made of them.
+    let mut left = (0, 0);
+    for _ in 0..50 {
+        a.ingest.force_merge("logs").await.unwrap();
+        let manifest = a.metastore.refresh("logs").await.unwrap();
+        left = (manifest.splits.len(), manifest.num_deleted());
+        if left == (1, 0) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(left, (1, 0));
     assert_holds(&b, &expected, "merged at the end").await;
-    let manifest = a.metastore.refresh("logs").await.unwrap();
-    assert_eq!((manifest.splits.len(), manifest.num_deleted()), (1, 0));
 }
 
 /// Deletions alone make a split worth rewriting, without anything written.
