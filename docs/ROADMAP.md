@@ -170,7 +170,9 @@ Goal: filtered approximate nearest-neighbour search with a cold query in single-
 - [x] Aggregations: `terms`, `date_histogram`, `histogram`, `range`, metrics, percentiles (through Tantivy)
 - [x] `sort` on one field, `query_string`, `exists`
 - [x] `_source` filtering
-- [ ] Multi-key `sort`, `search_after`
+- [x] Multi-key `sort`, `search_after`, `_search/scroll`, `_pit`, `slice`, `collapse`, `rescore`
+- [x] `suggest` with `term` and `phrase`, `profile`, the highlighters `unified`, `plain` and `fvh`
+- [x] `_validate/query`, `_explain`, `_field_caps`, `_termvectors`, `_rank_eval`, search templates
 - [x] `prefix`, `wildcard`, `regexp`
 - [x] Compressed request bodies (gzip, zstd)
 - [x] `_msearch`; search and count across several indexes (lists, `*` patterns, `_all`, exclusions)
@@ -187,12 +189,12 @@ Goal: filtered approximate nearest-neighbour search with a cold query in single-
 - [x] Fields with a `script`, calculated when a document is indexed
 - [x] Scripts in aggregations: for their values (`script`, alone or over a `field`), `scripted_metric`, `bucket_script`, `bucket_selector`
 - [ ] Refused so far: scripts in `significant_terms`, and over fields of the types `ip` and `geo_point`
-- [ ] Runtime fields of the types `geo_point` and `lookup`
+- [ ] Runtime fields of the type `lookup`
 - [x] Ingest pipelines: 39 processors, `default_pipeline` and `final_pipeline`, `reroute`, `_simulate` for pipelines and for whole writes
 - [ ] Refused so far: the processors `attachment`, `enrich`, `geoip`, `ip_location`, `inference`, `redact` and `set_security_user`, kinds of devices in `user_agent`, full names of time zones when dates are written
 - [x] Data streams, their aliases, settings and mappings, `_rollover`, `_modify`, `_migrate`, `_stats`
 - [x] `geo_point` fields
-- [x] Geo queries on points: `geo_distance`, `geo_bounding_box`, `geo_polygon`, `geo_grid`; sorting by `_geo_distance`
+- [x] Geo queries on points: `geo_distance`, `geo_bounding_box`, `geo_polygon`, `geo_grid`; `distance_feature`; sorting by `_geo_distance`
 - [ ] Grids and other geo aggregations; `geo_shape`, `point` and `shape` fields
 - [ ] Lifecycles and failure stores of data streams, time series
 - [x] Run Elasticsearch's own REST test suite (`scripts/es-conformance.py`)

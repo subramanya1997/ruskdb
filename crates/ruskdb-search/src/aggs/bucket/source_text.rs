@@ -1,10 +1,11 @@
 //! The words of a text field, taken from the sources of documents.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use ruskdb_common::Result;
 use ruskdb_split::read_error;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tantivy::schema::FieldType;
 use tantivy::store::StoreReader;
 use tantivy::tokenizer::TextAnalyzer;
@@ -29,6 +30,8 @@ pub(super) struct Reading {
     /// The fields the text is in.
     names: Vec<String>,
     without_copies: bool,
+    /// The field that is asked about.
+    field: String,
 }
 
 impl Reading {
@@ -48,7 +51,7 @@ impl Reading {
         let analyzer =
             analyzer.ok_or_else(|| refused(format!("The text of field [{name}] is not indexed")))?;
         let names = sources.map_or_else(|| vec![name.to_owned()], <[String]>::to_vec);
-        Ok(Self { ctx: binding.ctx.clone(), analyzer, names, without_copies })
+        Ok(Self { ctx: binding.ctx.clone(), analyzer, names, without_copies, field: name.to_owned() })
     }
 
     pub fn open(&self, segment: &Segment<'_>) -> Result<SourceText> {
@@ -60,7 +63,28 @@ impl Reading {
             analyzer: self.analyzer.clone(),
             copies: self.without_copies.then(|| Copies::new(segment.budget)),
             budget: segment.budget.clone(),
+            work: segment.meters.map(|_| Work { field: self.field.clone(), ..Work::default() }),
         })
+    }
+}
+
+/// What it took to get at the words, for those who want to know.
+#[derive(Default)]
+struct Work {
+    field: String,
+    lookups: u64,
+    values: u64,
+    chars: u64,
+    reading: u64,
+    words: u64,
+    analyzing: u64,
+}
+
+impl Work {
+    /// The time since `clock` was looked at last.
+    fn lap(clock: &mut Instant) -> u64 {
+        let before = std::mem::replace(clock, Instant::now());
+        (clock.duration_since(before).as_nanos() as u64).max(1)
     }
 }
 
@@ -71,11 +95,13 @@ pub(super) struct SourceText {
     analyzer: TextAnalyzer,
     copies: Option<Copies>,
     budget: Arc<Budget>,
+    work: Option<Work>,
 }
 
 impl SourceText {
     /// Calls `with` for each word of a document.
     pub fn words(&mut self, doc: DocId, with: &mut dyn FnMut(&str) -> Result<()>) -> Result<()> {
+        let mut clock = self.work.as_ref().map(|_| Instant::now());
         let stored: TantivyDocument = self.store.get(doc).map_err(read_error)?;
         let mapper = self.ctx.builder.mapper();
         let source = mapper.source_of(&stored);
@@ -85,12 +111,20 @@ impl SourceText {
             let field = mapper.mapped(name);
             let apart = field.and_then(|field| held.stored(field));
             let values = apart.unwrap_or_else(|| held.source.values(mapper.source_key(name).unwrap_or(name)));
+            if let (Some(work), Some(clock)) = (&mut self.work, &mut clock) {
+                work.reading += Work::lap(clock);
+                work.lookups += 1;
+            }
             for value in values {
                 let text = match value {
                     Value::Null | Value::Object(_) => continue,
                     Value::String(text) => std::borrow::Cow::Borrowed(text.as_str()),
                     other => other.to_string().into(),
                 };
+                if let Some(work) = &mut self.work {
+                    work.values += 1;
+                    work.chars += text.encode_utf16().count() as u64;
+                }
                 let mut stream = self.analyzer.token_stream(&text);
                 match &mut self.copies {
                     None => {
@@ -111,8 +145,31 @@ impl SourceText {
                     }
                 }
             }
+            if let (Some(work), Some(clock)) = (&mut self.work, &mut clock) {
+                work.analyzing += Work::lap(clock);
+            }
         }
         Ok(())
+    }
+
+    /// Takes note of how many different words a document had.
+    pub fn found(&mut self, words: usize) {
+        if let Some(work) = &mut self.work {
+            work.words += words as u64;
+        }
+    }
+
+    pub fn details(&self) -> Vec<(&'static str, Value)> {
+        let Some(work) = &self.work else { return Vec::new() };
+        vec![
+            ("collection_strategy", json!(format!("analyze {} from _source", work.field))),
+            ("values_fetched", work.values.into()),
+            ("chars_fetched", work.chars.into()),
+            ("extract_ns", work.reading.into()),
+            ("extract_count", work.lookups.into()),
+            ("collect_analyzed_ns", work.analyzing.into()),
+            ("collect_analyzed_count", work.words.into()),
+        ]
     }
 }
 

@@ -210,6 +210,8 @@ impl Wanted {
                 "noop_update_total": n(Count::Noops),
                 "is_throttled": false,
                 "throttle_time_in_millis": 0,
+                "write_load": tally.write_load(),
+                "recent_write_load": tally.loads.writes,
             }),
             // Of splits. They are held back while documents arrive, but not
             // slowed down.
@@ -256,6 +258,7 @@ impl Wanted {
                 let mut out = searches(&all);
                 out["open_contexts"] = 0.into();
                 out["query_current"] = n(Count::QueriesNow).into();
+                out["recent_search_load"] = tally.loads.searches.into();
                 if !self.groups.is_empty() {
                     let is_wanted = |name: &str| {
                         self.groups.iter().any(|pattern| pattern == "_all" || matches(pattern, name))

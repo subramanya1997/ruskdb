@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::ops::{Index, IndexMut};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use parking_lot::{Mutex, RwLock};
 use ruskdb_common::{DenseVector, Error, Result};
@@ -100,14 +100,57 @@ impl Group {
     }
 }
 
+/// Seconds after which what was done counts for half in the recent load.
+const HALF_LIFE: f64 = 300.0;
+
+/// How long something was done lately. What is longer ago counts for less.
+struct Lately {
+    seconds: f64,
+    at: Instant,
+}
+
+impl Lately {
+    /// What is left at a later moment of what counted at an earlier one.
+    fn left(from: Instant, to: Instant) -> f64 {
+        (-to.duration_since(from).as_secs_f64() / HALF_LIFE).exp2()
+    }
+
+    fn add(&mut self, took: Duration, now: Instant) {
+        self.seconds = self.seconds * Self::left(self.at, now) + took.as_secs_f64();
+        self.at = now;
+    }
+
+    /// How many were at it at a time, on average, if counting began at
+    /// `since`.
+    fn load(&self, since: Instant, now: Instant) -> f64 {
+        if self.seconds == 0.0 {
+            return 0.0;
+        }
+        // Were one always at it, this many seconds would count.
+        let all = (1.0 - Self::left(since, now)) * HALF_LIFE / std::f64::consts::LN_2;
+        self.seconds * Self::left(self.at, now) / all.max(1e-6)
+    }
+}
+
 pub struct Counters {
     counts: [AtomicU64; COUNTS],
     groups: Mutex<BTreeMap<String, Group>>,
+    since: Instant,
+    searches: Mutex<Lately>,
+    writes: Mutex<Lately>,
 }
 
 impl Default for Counters {
     fn default() -> Self {
-        Self { counts: std::array::from_fn(|_| AtomicU64::new(0)), groups: Mutex::default() }
+        let since = Instant::now();
+        let nothing = || Mutex::new(Lately { seconds: 0.0, at: since });
+        Self {
+            counts: std::array::from_fn(|_| AtomicU64::new(0)),
+            groups: Mutex::default(),
+            since,
+            searches: nothing(),
+            writes: nothing(),
+        }
     }
 }
 
@@ -115,20 +158,40 @@ impl Counters {
     fn add(&self, count: Count, n: u64) {
         self.counts[count as usize].fetch_add(n, Relaxed);
     }
+
+    fn loads(&self) -> Loads {
+        let now = Instant::now();
+        Loads {
+            counted: now.duration_since(self.since).as_secs_f64(),
+            searches: self.searches.lock().load(self.since, now),
+            writes: self.writes.lock().load(self.since, now),
+        }
+    }
+}
+
+/// How busy this node was with an index.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Loads {
+    /// Seconds since it began to count.
+    counted: f64,
+    /// Searches and writes at a time, on average and lately.
+    pub searches: f64,
+    pub writes: f64,
 }
 
 /// What was counted, at one moment and for one index or several.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Tally {
     counts: [u64; COUNTS],
     pub groups: BTreeMap<String, Group>,
     /// Bytes of the smallest and the largest split.
     pub split_sizes: Option<(u64, u64)>,
+    pub loads: Loads,
 }
 
 impl Default for Tally {
     fn default() -> Self {
-        Self { counts: [0; COUNTS], groups: BTreeMap::new(), split_sizes: None }
+        Self { counts: [0; COUNTS], groups: BTreeMap::new(), split_sizes: None, loads: Loads::default() }
     }
 }
 
@@ -158,6 +221,19 @@ impl Tally {
             (Some((least, most)), Some((a, b))) => Some((least.min(a), most.max(b))),
             (one, other) => one.or(other),
         };
+        let (own, more) = (&mut self.loads, other.loads);
+        *own = Loads {
+            counted: own.counted + more.counted,
+            searches: own.searches + more.searches,
+            writes: own.writes + more.writes,
+        };
+    }
+
+    /// How many writes there were at a time, on average since this node began
+    /// to count, and over several indexes for each of them.
+    pub fn write_load(&self) -> f64 {
+        let seconds = self[Count::IndexMicros] as f64 / 1e6;
+        if seconds == 0.0 { 0.0 } else { seconds / self.loads.counted.max(1e-6) }
     }
 
     pub fn millis(&self, micros: Count) -> u64 {
@@ -231,9 +307,11 @@ impl Doing {
     /// Counts a search: whether it went well, whether it was for documents,
     /// and the groups it says it belongs to.
     pub fn searched(&self, succeeded: bool, fetched: bool, groups: &[String]) {
+        let now = Instant::now();
+        let took = now.duration_since(self.started);
         let one = Group {
             queries: 1,
-            micros: self.micros(),
+            micros: u64::try_from(took.as_micros()).unwrap_or(u64::MAX),
             failures: (!succeeded).into(),
             fetches: (succeeded && fetched).into(),
         };
@@ -242,6 +320,7 @@ impl Doing {
             counters.add(Count::QueryMicros, one.micros);
             counters.add(Count::QueryFailures, one.failures);
             counters.add(Count::Fetches, one.fetches);
+            counters.searches.lock().add(took, now);
             if groups.is_empty() {
                 continue;
             }
@@ -336,6 +415,9 @@ impl Node {
         ] {
             counters.add(count, n);
         }
+        if !only_deletes {
+            counters.writes.lock().add(Duration::from_micros(took), Instant::now());
+        }
         results
     }
 
@@ -348,6 +430,7 @@ impl Node {
             counts: std::array::from_fn(|i| counters.counts[i].load(Relaxed)),
             groups: counters.groups.lock().clone(),
             split_sizes: sizes().min().zip(sizes().max()),
+            loads: counters.loads(),
         };
         for (count, n) in [
             (Count::Shards, 1),
@@ -427,6 +510,22 @@ impl Node {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_is_long_ago_counts_for_less() {
+        let since = Instant::now();
+        let at = |seconds: u64| since + Duration::from_secs(seconds);
+        let mut lately = Lately { seconds: 0.0, at: since };
+        assert_eq!(lately.load(since, since), 0.0);
+        // Two at a time, all the time.
+        for second in 1..=600 {
+            lately.add(Duration::from_secs(2), at(second));
+        }
+        assert!((lately.load(since, at(600)) - 2.0).abs() < 0.01);
+        let later = lately.load(since, at(900));
+        assert!((later - 2.0 * 0.5 * (1.0 - 0.25) / (1.0 - 0.125)).abs() < 0.01, "{later}");
+        assert!(lately.load(since, at(1_000_000)) < 1e-9);
+    }
 
     #[test]
     fn what_is_going_on_ends() {

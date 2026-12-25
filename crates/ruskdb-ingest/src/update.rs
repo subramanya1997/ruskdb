@@ -11,7 +11,7 @@
 //! number of updates of one document in one batch cost one new document.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -22,6 +22,7 @@ use ruskdb_common::{Error, NewFields, Problem, Result};
 use ruskdb_split::{
     Built, DocMapper, DocNumbers, Names, ROUTING_FIELD, ScriptClock, SegmentVectors, Tally, read_error,
 };
+use tantivy::indexer::UserOperation;
 use tantivy::{DocAddress, Searcher, TantivyDocument};
 use tokio::sync::{Semaphore, oneshot};
 
@@ -44,6 +45,11 @@ const MAX_ROUNDS: usize = 32;
 
 /// Documents read and rewritten one after the other.
 const CHUNK: usize = 32;
+
+/// Bytes of documents a chunk may hold back until those before it are
+/// written. Equally good hits come in the order of the request, but not if
+/// that needs more memory than this.
+const HELD_BYTES: usize = 1 << 20;
 
 /// Documents read at once from splits this node has no copy of. Each read
 /// then mostly waits for the bucket.
@@ -168,14 +174,12 @@ async fn commit_together(ctx: &Arc<IndexerContext>, jobs: Vec<Job>) {
     }
 }
 
-async fn commit(ctx: &Arc<IndexerContext>, mut chains: Vec<Chain>) -> Results {
+async fn commit(ctx: &Arc<IndexerContext>, chains: Vec<Chain>) -> Results {
     fn tell(results: &mut Results, chain: &Chain, done: Vec<Result<Done, Arc<Error>>>) {
         let steps = chain.steps.iter().zip(done);
         results.extend(steps.map(|(step, done)| (step.waiter, step.place, done)));
     }
     let mut results = Results::new();
-    // Lookups want them sorted.
-    chains.sort_unstable_by(|a, b| a.id.cmp(&b.id));
     let mut chains: Vec<Arc<Chain>> = chains.into_iter().map(Arc::new).collect();
     let (mut growths, mut unmapped) = (0, Arc::new(HashMap::new()));
     let script_time = ScriptTime::new(chains.iter().flat_map(|chain| &chain.steps).map(|step| step.waiter));
@@ -274,7 +278,10 @@ async fn run_round(
         return Err(recreated(&ctx.index));
     }
     let publisher = ctx.publisher();
-    let ids: Arc<Vec<String>> = Arc::new(chains.iter().map(|chain| chain.id.clone()).collect());
+    let mut ids: Vec<String> = chains.iter().map(|chain| chain.id.clone()).collect();
+    // Lookups want them so.
+    ids.sort_unstable();
+    let ids = Arc::new(ids);
     let mut found = HashMap::new();
     publisher.look_up(&base, &ids, &mut found).await?;
     let Some(deleted) = publisher.deleted_of(&base, &found).await? else { return Ok(Round::Outrun) };
@@ -290,7 +297,8 @@ async fn run_round(
         .iter()
         .zip(&deleted_versions)
         .map(|(places, version)| Expected { places: places.clone(), deleted_version: Some(*version) });
-    let expected: HashMap<String, Expected> = ids.iter().cloned().zip(expected).collect();
+    let expected: HashMap<String, Expected> =
+        chains.iter().map(|chain| chain.id.clone()).zip(expected).collect();
     let mut operations = 0;
     let mut first_places = Vec::with_capacity(chains.len());
     for chain in &chains {
@@ -313,7 +321,7 @@ async fn run_round(
         let worker = Arc::new(Worker {
             mapper: ctx.mappers.now(),
             ctx,
-            chains,
+            chains: chains.clone(),
             places,
             deleted_versions,
             first_places,
@@ -331,12 +339,32 @@ async fn run_round(
                     tokio::task::spawn_blocking(move || worker.run(start)).await.map_err(Error::internal)?
                 }
             });
+        let mut chunks = futures::stream::iter(chunks).buffered(at_once).enumerate();
+        let (mut all, mut held, mut outcome) =
+            (Vec::with_capacity(worker.chains.len()), Held::default(), Ok(()));
         // All of them, also if one fails: none may still be writing then.
-        let chunks: Vec<Result<Vec<Worked>>> =
-            futures::stream::iter(chunks).buffered(at_once).collect().await;
-        let chunks = chunks.into_iter().collect::<Result<Vec<_>>>()?;
+        while let Some((number, chunk)) = chunks.next().await {
+            let written = match chunk {
+                _ if outcome.is_err() => continue,
+                Err(error) => Err(error),
+                Ok((worked, more)) => {
+                    all.extend(worked);
+                    held.extend(more);
+                    let is_last = (number + 1) * CHUNK >= worker.chains.len();
+                    if held.is_full() || is_last {
+                        let (worker, held) = (worker.clone(), std::mem::take(&mut held));
+                        let writing = tokio::task::spawn_blocking(move || worker.write(held));
+                        writing.await.map_err(Error::internal).flatten()
+                    } else {
+                        Ok(())
+                    }
+                }
+            };
+            outcome = outcome.and(written);
+        }
+        outcome?;
         let draft = worker.draft.lock().take();
-        Ok::<_, Error>((chunks.into_iter().flatten().collect::<Vec<_>>(), draft))
+        Ok::<_, Error>((all, draft))
     };
     let (mut worked, draft): (Vec<Worked>, _) = match working.await {
         Ok(done) => done,
@@ -349,7 +377,8 @@ async fn run_round(
     if !missing.is_empty() {
         return Ok(Round::Lacking(missing));
     }
-    let changes = ids.iter().zip(&worked).filter_map(|(id, worked)| Some((id.clone(), worked.change?)));
+    let changes = chains.iter().zip(&worked);
+    let changes = changes.filter_map(|(chain, worked)| Some((chain.id.clone(), worked.change?)));
     let written = WrittenIds { expected, changes: changes.collect(), ids, operations };
     let published = indexer::publish(ctx, draft, &written, found, waiters.len()).await?;
     Ok(Round::Published { worked, refused: published.refused, first_seq_no: published.first_seq_no })
@@ -417,12 +446,35 @@ struct Worker {
     draft: Mutex<Option<Draft>>,
 }
 
+/// New documents that are to be written, in this order.
+#[derive(Default)]
+struct Held {
+    documents: Vec<(Option<u64>, Document)>,
+    source_bytes: usize,
+    time_range: Option<(i64, i64)>,
+    multi_valued: BTreeSet<String>,
+}
+
+impl Held {
+    fn extend(&mut self, more: Self) {
+        self.documents.extend(more.documents);
+        self.source_bytes += more.source_bytes;
+        self.time_range = merge_time_range(self.time_range, more.time_range);
+        self.multi_valued.extend(more.multi_valued);
+    }
+
+    fn is_full(&self) -> bool {
+        self.documents.len() >= indexer::TOGETHER || self.source_bytes >= HELD_BYTES
+    }
+}
+
 impl Worker {
-    /// Works out the chains from `start` to the end of the chunk.
-    fn run(&self, start: usize) -> Result<Vec<Worked>> {
+    /// Works out the chains from `start` to the end of the chunk. Returns
+    /// the documents that are left to be written as well.
+    fn run(&self, start: usize) -> Result<(Vec<Worked>, Held)> {
         let end = (start + CHUNK).min(self.chains.len());
         let mut out = Vec::with_capacity(end - start);
-        let (mut tally, mut time_range, mut source_bytes) = (Tally::part_of(&self.clock), None, 0);
+        let (mut tally, mut held) = (Tally::part_of(&self.clock), Held::default());
         for number in start..end {
             let chain = &self.chains[number];
             // Only updates look at what a document says.
@@ -446,39 +498,52 @@ impl Worker {
                 End::Kept => None,
                 End::Removed(change) | End::Written { change, .. } => Some(*change),
             };
-            if let End::Written { document: Document { mut doc, vectors }, times, bytes, routing, change } =
-                end
+            if let End::Written { mut document, times, bytes, routing, change } = end
                 && missing.is_empty()
             {
                 if let Some(place) = change.place {
-                    self.mapper.set_place(&mut doc, place);
+                    self.mapper.set_place(&mut document.doc, place);
                 }
                 if let Some(routing) = &routing {
-                    self.mapper.set_routing(&mut doc, routing);
+                    self.mapper.set_routing(&mut document.doc, routing);
                 }
-                source_bytes += bytes;
-                time_range = merge_time_range(time_range, times);
-                let (writer, spool) = {
-                    let mut draft = self.draft.lock();
-                    if draft.is_none() {
-                        *draft = Some(indexer::open(&self.ctx, &self.mapper)?);
-                    }
-                    let draft = draft.as_ref().expect("opened above");
-                    (draft.writer.clone(), draft.vectors.clone())
-                };
-                if let (Some(place), false) = (change.place, vectors.is_empty()) {
-                    spool.lock().add(place, vectors)?;
+                held.source_bytes += bytes;
+                held.time_range = merge_time_range(held.time_range, times);
+                held.documents.push((change.place, document));
+                if held.source_bytes >= HELD_BYTES {
+                    self.write(std::mem::take(&mut held))?;
                 }
-                writer.add_document(doc).map_err(|e| Error::Index(e.to_string()))?;
             }
             out.push(Worked { done, change, missing });
         }
-        if let Some(draft) = &mut *self.draft.lock() {
-            draft.source_bytes += source_bytes;
-            draft.time_range = merge_time_range(draft.time_range, time_range);
-            draft.multi_valued.extend(tally.multi_valued);
+        held.multi_valued.extend(tally.multi_valued);
+        Ok((out, held))
+    }
+
+    fn write(&self, held: Held) -> Result<()> {
+        let (writer, spool) = {
+            let mut draft = self.draft.lock();
+            if draft.is_none() && held.documents.is_empty() {
+                return Ok(());
+            }
+            if draft.is_none() {
+                *draft = Some(indexer::open(&self.ctx, &self.mapper)?);
+            }
+            let draft = draft.as_mut().expect("opened above");
+            draft.source_bytes += held.source_bytes;
+            draft.time_range = merge_time_range(draft.time_range, held.time_range);
+            draft.multi_valued.extend(held.multi_valued);
+            (draft.writer.clone(), draft.vectors.clone())
+        };
+        let mut together = Vec::with_capacity(held.documents.len());
+        for (place, Document { doc, vectors }) in held.documents {
+            if let (Some(place), false) = (place, vectors.is_empty()) {
+                spool.lock().add(place, vectors)?;
+            }
+            together.push(UserOperation::Add(doc));
         }
-        Ok(out)
+        writer.run(together).map_err(|e| Error::Index(e.to_string()))?;
+        Ok(())
     }
 
     /// What is kept of a document, together with the vectors that its source

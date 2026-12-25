@@ -184,7 +184,7 @@ fn one_number(ranking: &Ranking) -> Option<(&Key, Held)> {
     let [key] = ranking.keys.as_slice() else { return None };
     let native = match &key.by {
         By::Column(native) => *native,
-        By::Distance(_) => key.held,
+        By::Distance(asked) if asked.computed.is_none() => key.held,
         _ => return None,
     };
     let simple = native.is_number()
@@ -312,11 +312,11 @@ impl Scan<'_> {
     fn segment(&self, segment: &SegmentReader, column: &KeyColumn) -> Result<SegmentTop> {
         match column {
             KeyColumn::Distance(Some(distances)) if !self.descending => {
-                let mut nearest = Nearest::new(distances);
+                let mut nearest = Nearest::default();
                 self.keys(segment, |doc, best| {
                     let worst = best.peek().filter(|_| best.len() >= self.k).map(|Reverse((rank, _))| *rank);
                     let worst = worst.max(self.threshold).map(|rank| key_f64(!rank));
-                    nearest.of(doc, worst).map(f64_key)
+                    nearest.of(distances, doc, worst).map(f64_key)
                 })
             }
             column if column.is_multi() => self.keys(segment, |doc, _| column.extreme(doc, self.largest)),
@@ -792,6 +792,7 @@ impl Lane {
         match &self.source {
             Source::Script(run) => run.lock().rest(),
             Source::Computed(reader) => reader.lock().rest(),
+            Source::Distance(distances) => distances.rest(),
             _ => {}
         }
     }

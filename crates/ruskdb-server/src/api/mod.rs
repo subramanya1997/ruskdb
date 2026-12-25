@@ -12,6 +12,7 @@ mod cluster;
 mod conditions;
 mod contexts;
 mod data_streams;
+mod disk_usage;
 mod documents;
 mod error;
 mod field_caps;
@@ -95,7 +96,7 @@ pub fn router(node: Node) -> Router {
         .route("/_ruskdb/keys/{id}", axum::routing::delete(keys::delete_key))
         .route("/_ui", get(ui))
         .route("/{index}/_suggest", get(keys::suggest).post(keys::suggest))
-        .route("/{index}/_disk_usage", get(keys::disk_usage))
+        .route("/{index}/_disk_usage", get(disk_usage::brief).post(disk_usage::analyze))
         .route("/{index}", get(index::get_index).put(index::create_index).delete(index::delete_index))
         .route("/{index}/_analyze", get(analyze::analyze_in).post(analyze::analyze_in))
         .route("/{index}/_bulk", post(bulk::bulk_into).put(bulk::bulk_into))

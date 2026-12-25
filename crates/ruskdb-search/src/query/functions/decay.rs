@@ -3,17 +3,15 @@
 
 use std::fmt;
 
-use ruskdb_common::Result;
+use ruskdb_common::{Error, Problem, Result};
 use ruskdb_geo::{Origin, Point, metres_of};
 use serde_json::{Map, Value};
-use tantivy::columnar::Column;
 use tantivy::{DocId, SegmentReader};
 
-use super::numbers::{self, FieldColumn, Numbers};
+use super::numbers::{FieldColumn, Numbers};
 use crate::aggs::java_double;
-use crate::fetch::Values;
-use crate::geo::{around, asked_point};
-use crate::query::options::{Options, failed_to_create, illegal, scalar_text, unreadable};
+use crate::geo::{Points, around, asked_point};
+use crate::query::options::{Options, failed_to_create, illegal, on_shard, scalar_text, unreadable};
 use crate::query::{Building, dates};
 use crate::request::time_value;
 
@@ -102,6 +100,11 @@ fn millis(key: &str, value: &Value) -> Result<f64> {
     Ok(time.map_or(-1.0, |time| time.as_nanos() as f64 / 1e6))
 }
 
+/// Other indexes that are searched may have the field.
+fn unknown(field: &str) -> Error {
+    on_shard(Problem::bad("parsing_exception", format!("unknown field [{field}]")))
+}
+
 /// A length in metres, which is what a number without a unit means.
 fn metres(key: &str, value: &Value) -> Result<f64> {
     let text = scalar_text(value).map_err(|_| failed_to_create(format!("[{key}] is not a length")))?;
@@ -122,7 +125,7 @@ impl Building<'_> {
         let Some((name, given)) = about else {
             return Err(unreadable("malformed score function score parameters."));
         };
-        let field = self.field_column(name)?.ok_or_else(|| unreadable(format!("unknown field [{name}]")))?;
+        let field = self.field_column(name)?.ok_or_else(|| unknown(name))?;
         if !field.is_number() && !field.is_point() {
             return Err(failed_to_create(format!(
                 "field [{name}] is of type [{}], but only numeric types are supported.",
@@ -182,7 +185,7 @@ impl Building<'_> {
     /// milliseconds.
     fn moment(&self, name: &str, value: &Value) -> Result<f64> {
         let field = self.index.mapper.mapped(name);
-        let field = field.ok_or_else(|| unreadable(format!("unknown field [{name}]")))?;
+        let field = field.ok_or_else(|| unknown(name))?;
         Ok(dates::beginning(field, value, self.now)?.div_euclid(1_000_000) as f64)
     }
 }
@@ -205,10 +208,10 @@ impl Decay {
     pub fn on(&self, segment: &SegmentReader) -> tantivy::Result<DecayHere> {
         let held = match self.origin {
             From::Number(origin) => Here::Numbers(Numbers::on(&self.field, segment)?, origin),
-            From::Place(origin) => match self.field.on(segment)? {
-                numbers::From::Column(Values::Points(column)) => Here::Points(column, origin),
-                _ => Here::Nothing,
-            },
+            From::Place(origin) => {
+                let points = self.field.points(segment)?;
+                points.map_or(Here::Nothing, |points| Here::Points(points, origin))
+            }
         };
         Ok(DecayHere { decay: self.clone(), held, read: Vec::new() })
     }
@@ -217,7 +220,7 @@ impl Decay {
 /// The values of a segment, and what they are compared with.
 enum Here {
     Numbers(Numbers, f64),
-    Points(Column<i64>, Origin),
+    Points(Points, Origin),
     /// No document of the segment has a point.
     Nothing,
 }
@@ -236,10 +239,9 @@ impl DecayHere {
                 numbers.read(doc, &mut self.read);
                 self.read.iter_mut().for_each(|n| *n = (*n - *origin).abs());
             }
-            Here::Points(column, origin) => {
+            Here::Points(points, origin) => {
                 self.read.clear();
-                let points = column.values_for_doc(doc).map(Point::of_held);
-                self.read.extend(points.map(|point| origin.metres_to(point)));
+                points.each(doc, |held| self.read.push(origin.metres_to(Point::of_held(held))));
             }
             Here::Nothing => self.read.clear(),
         }
@@ -262,16 +264,17 @@ impl DecayHere {
                 };
                 self.read.iter().map(distance).collect()
             }
-            Here::Points(column, origin) => {
+            Here::Points(points, origin) => {
                 let place = |point: Point| format!("{}, {}", java_double(point.lat), java_double(point.lon));
                 let origin = place(origin.point());
-                let points = column.values_for_doc(doc).map(Point::of_held).map(place);
-                let distance = |point: String| {
-                    format!(
+                let mut each = Vec::new();
+                points.each(doc, |held| {
+                    let point = place(Point::of_held(held));
+                    each.push(format!(
                         "Math.max(arcDistance({point}(=doc value),{origin}(=origin)) - {less}(=offset), 0)"
-                    )
-                };
-                points.map(distance).collect()
+                    ));
+                });
+                each
             }
             Here::Nothing => Vec::new(),
         };

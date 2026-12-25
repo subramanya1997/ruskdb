@@ -27,19 +27,23 @@ pub fn is_point_list(items: &[Value]) -> bool {
     items.first().is_some_and(Value::is_number)
 }
 
-/// What stands for one point each in a value of a document: a list may be a
-/// point or have several.
-pub fn points_in(value: &Value) -> Vec<&Value> {
-    fn collect<'v>(value: &'v Value, out: &mut Vec<&'v Value>) {
-        match value {
-            Value::Array(items) if !is_point_list(items) => items.iter().for_each(|item| collect(item, out)),
-            value => out.push(value),
-        }
-    }
-    let mut out = Vec::new();
-    collect(value, &mut out);
-    out
+/// What stands for one point each in a value of a document: a list is a point
+/// or has several. Lists among several have to have numbers and nothing else.
+/// The others are errors, whatever [`read_point`] makes of them.
+pub fn points_in(value: &Value) -> impl Iterator<Item = Result<&Value, &Value>> {
+    let several = match value {
+        Value::Array(items) if !is_point_list(items) => Some(items),
+        _ => None,
+    };
+    let alone = several.is_none().then_some(Ok(value));
+    let is_wrong = |item: &Value| item.as_array().is_some_and(|items| !items.iter().all(Value::is_number));
+    let each =
+        several.into_iter().flatten().map(move |item| if is_wrong(item) { Err(item) } else { Ok(item) });
+    alone.into_iter().chain(each)
 }
+
+/// What is wrong with such a list.
+pub const NOT_NUMBERS: &str = "numeric value expected";
 
 /// The one point that `value` stands for, or why it stands for none:
 /// `{"lat": 1, "lon": 2}`, `"1,2"`, `[2, 1]`, `"POINT (2 1)"`, a geohash or
@@ -104,9 +108,12 @@ fn number(value: &Value, name: &str) -> Result<f64, String> {
 }
 
 fn of_text(text: &str, rules: Rules) -> Result<Point, String> {
-    let parts: Vec<&str> = text.split(',').take(4).collect();
-    let part =
-        |at: usize, name: &str| parse_number(parts[at]).ok_or_else(|| format!("{name} must be a number"));
+    // Commas at the end are taken for nothing.
+    let parts: Vec<&str> = text.trim_end_matches(',').split(',').take(4).collect();
+    let part = |at: usize, name: &str| {
+        let number = parts.get(at).and_then(|part| parse_number(part));
+        number.ok_or_else(|| format!("{name} must be a number"))
+    };
     if parts.len() > 3 {
         return Err(format!("failed to parse [{text}], expected 2 or 3 coordinates"));
     }
@@ -139,6 +146,9 @@ fn of_object(object: &Map<String, Value>, rules: Rules) -> Result<Point, String>
         return Err(format!("field [{unknown}] not supported - must be one of: {known}"));
     }
     let [lon, lat, height, kind, coordinates] = KNOWN.map(|key| object.get(key));
+    if kind.is_some_and(|kind| !kind.is_string()) {
+        return Err("[type] must be a string".into());
+    }
     match (lat, lon, coordinates) {
         (Some(_), Some(_), Some(_)) => Err("fields matching more than one point format".into()),
         (Some(lat), Some(lon), None) => {
@@ -150,8 +160,7 @@ fn of_object(object: &Map<String, Value>, rules: Rules) -> Result<Point, String>
         (_, _, Some(coordinates)) => {
             match kind {
                 Some(Value::String(kind)) if kind.eq_ignore_ascii_case("point") => {}
-                Some(Value::String(_)) => return Err("[type] for geo_point can only be 'Point'".into()),
-                Some(_) => return Err("[type] must be a string".into()),
+                Some(_) => return Err("[type] for geo_point can only be 'Point'".into()),
                 None => return Err("Required [type]".into()),
             }
             of_list(coordinates.as_array().ok_or("[coordinates] must be an array")?, rules)
@@ -208,6 +217,9 @@ mod tests {
             json!("41.12,-71.34"),
             json!(" 41.12 , -71.34,10 "),
             json!("41.12d,-7134e-2"),
+            json!("41.12,-71.34,"),
+            json!("41.12,-71.34,,,"),
+            json!("41.12,-71.34,5,"),
             json!([-71.34, 41.12]),
             json!([-71.34, "41.12", 10]),
             json!("POINT (-71.34 41.12)"),
@@ -215,6 +227,8 @@ mod tests {
             json!("POINT Z (-71.34 41.12 5)"),
             json!({ "type": "Point", "coordinates": [-71.34, 41.12] }),
             json!({ "type": "point", "coordinates": ["-71.34", 41.12, 7], "lat": 1 }),
+            // Of no use here.
+            json!({ "lat": 41.12, "lon": -71.34, "type": "x" }),
         ] {
             assert_eq!(read_point(&value, Rules::default()), Ok(Point::new(41.12, -71.34)), "{value}");
         }
@@ -224,17 +238,22 @@ mod tests {
 
     #[test]
     fn a_list_is_one_point_or_several() {
-        for (value, points) in [
-            (json!([1, 2]), json!([[1, 2]])),
-            (json!([[1, 2], [3, 4]]), json!([[1, 2], [3, 4]])),
-            (
-                json!(["1,2", { "lat": 1, "lon": 2 }, [[3, 4]], null]),
-                json!(["1,2", { "lat": 1, "lon": 2 }, [3, 4], null]),
-            ),
-            (json!("1,2"), json!(["1,2"])),
-            (json!([]), json!([])),
+        for (value, points, wrong) in [
+            (json!([1, 2]), json!([[1, 2]]), json!([])),
+            (json!([1, "2"]), json!([[1, "2"]]), json!([])),
+            (json!([[1, 2], [3, 4]]), json!([[1, 2], [3, 4]]), json!([])),
+            (json!(["1,2", { "lat": 1 }, [], null, 5]), json!(["1,2", { "lat": 1 }, [], null, 5]), json!([])),
+            (json!([[1, "2"], ["1"], [[3, 4]], [5, 6]]), json!([[5, 6]]), json!([[1, "2"], ["1"], [[3, 4]]])),
+            (json!("1,2"), json!(["1,2"]), json!([])),
+            (json!([]), json!([]), json!([])),
         ] {
-            assert_eq!(json!(points_in(&value)), points, "{value}");
+            let (fine, others): (Vec<_>, Vec<_>) = points_in(&value).partition(Result::is_ok);
+            assert_eq!(json!(fine.into_iter().flatten().collect::<Vec<_>>()), points, "{value}");
+            assert_eq!(
+                json!(others.into_iter().filter_map(Result::err).collect::<Vec<_>>()),
+                wrong,
+                "{value}"
+            );
         }
     }
 
@@ -257,6 +276,9 @@ mod tests {
             json!({ "lat": null, "lon": 2 }),
             json!({ "lat": 1, "lon": 2, "type": "Point", "coordinates": [1, 2] }),
             json!({ "type": "Point" }),
+            json!({ "lat": 1, "lon": 2, "type": 5 }),
+            json!({ "lat": 1, "lon": 2, "type": null }),
+            json!({ "type": ["Point"], "coordinates": [1, 2] }),
             json!({ "coordinates": [1, 2] }),
             json!({ "type": "LineString", "coordinates": [[1, 2], [3, 4]] }),
             json!("1,2,3,4"),
@@ -265,6 +287,11 @@ mod tests {
             json!("0x10,1"),
             json!("abc,1"),
             json!("1,"),
+            json!(","),
+            json!("1,,2"),
+            json!(",1,2"),
+            json!("1,2, "),
+            json!("1,2,3,4,"),
             json!("POINT(1,2)"),
             json!("POINT(1 2"),
             json!("POINT(1 2 3 4)"),

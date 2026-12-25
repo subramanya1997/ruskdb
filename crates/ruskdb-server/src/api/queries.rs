@@ -37,7 +37,7 @@ pub(super) async fn validate_all(state: State<Node>, asked: Asked) -> ApiResult 
 /// here, not an error.
 pub(super) async fn validate(State(node): State<Node>, Path(index): Path<String>, asked: Asked) -> ApiResult {
     const OPTIONS: &[&str] = &["all_shards", "explain", "rewrite", "source", "source_content_type"];
-    asked.allow(&[Params::INDICES, Params::URI_QUERY, OPTIONS])?;
+    asked.allow(&[Params::INDICES, asked.uri_query(), OPTIONS])?;
     let flag = |name: &str| Ok::<_, Error>(asked.params.flag(name)? == Some(true));
     let (by_shard, explain) = (flag("all_shards")?, flag("explain")?);
     let explain = explain || by_shard || flag("rewrite")?;
@@ -91,16 +91,13 @@ pub(super) async fn validate(State(node): State<Node>, Path(index): Path<String>
 }
 
 /// The query of a request: `None` if there is nothing at all, `Some(None)`
-/// if there is a body without one.
+/// if there is a body without one. The URL counts only without a body.
 fn query_of(asked: &Asked) -> Result<Option<Option<Value>>> {
-    if let Some(query) = asked.params.query()? {
-        return Ok(Some(Some(query)));
-    }
     let body = asked.json()?;
-    if body.is_null() || asked.body.is_empty() {
-        return Ok(None);
+    match body.is_null() || asked.body.is_empty() {
+        true => Ok(asked.params.query()?.map(Some)),
+        false => only_query(&body).map(Some),
     }
-    only_query(&body).map(Some)
 }
 
 /// What went wrong in the only index there is.
@@ -126,12 +123,14 @@ pub(super) async fn explain(
         "_source_excludes",
         "_source_includes",
         "preference",
+        // Without a say if there is a body.
+        "q",
         "routing",
         "source",
         "source_content_type",
         "stored_fields",
     ];
-    asked.allow(&[Params::URI_QUERY, OPTIONS])?;
+    asked.allow(&[asked.uri_query(), OPTIONS])?;
     let query = query_of(&asked)?.flatten().ok_or_else(|| failed(&["query is missing"]))?;
     let staleness = node.config.search.manifest_staleness;
     let index = node.metastore.index_to_read(&name, staleness).await?;
@@ -146,7 +145,6 @@ pub(super) async fn explain(
     let scope = asked.scope(&name)?;
     let only = json!({ "ids": { "values": [id] } });
     let mut request = SearchRequest {
-        query: Some(query),
         post_filter: Some(only.clone()),
         size: 1,
         explain: true,
@@ -157,6 +155,7 @@ pub(super) async fn explain(
     let wants_document = OPTIONS[..4].iter().any(|name| asked.params.get(name).is_some())
         && asked.params.get("_source") != Some("false");
     request.apply(&asked.params)?;
+    request.query = Some(query);
     let mut out = json!({ "_index": index, "_id": id });
     let found = node.search.search(scope, &request).await.map_err(of_one_index)?;
     let Some(hit) = found.hits.into_iter().next() else {

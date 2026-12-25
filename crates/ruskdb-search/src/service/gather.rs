@@ -24,6 +24,7 @@ use super::{Moment, OpenSplit, Part, QueryContext, SearchService, join_err};
 use crate::aggs;
 use crate::describe::describe;
 use crate::fetch::Fetcher;
+use crate::highlight::HighlightSpec;
 use crate::knn::NearestQuery;
 use crate::leaf::{self, CountPlan, Known, LeafRequest, LeafResponse, Limits, Separate};
 use crate::profile::{Profile, Times};
@@ -173,6 +174,13 @@ impl Queries {
         request.query.iter().chain(&request.post_filter).chain(rescoring)
     }
 
+    /// All parts of a request that have queries in them, also those that
+    /// have no say in what is found.
+    fn all_sources(request: &SearchRequest) -> impl Iterator<Item = &Value> {
+        let marking = request.highlight.iter().flat_map(HighlightSpec::queries);
+        Self::sources(request).chain(&request.aggs).chain(marking)
+    }
+
     fn build(
         ctx: &QueryContext,
         request: &SearchRequest,
@@ -271,8 +279,8 @@ impl Job<'_> {
     /// Whether to do it aside, as it may take longer than anything should
     /// that others wait for.
     fn takes_a_while(&self) -> bool {
-        let parts = Queries::sources(self.request).chain(&self.request.aggs);
-        self.request.scripts().next().is_some() || { parts }.any(crate::limits::takes_a_while)
+        self.request.scripts().next().is_some()
+            || Queries::all_sources(self.request).any(crate::limits::takes_a_while)
     }
 
     /// Checks a request against the mapping, before touching a split: a bad
@@ -305,13 +313,10 @@ impl Job<'_> {
         let aggs = match self.aggs {
             Some(aggs) => {
                 let (number, filter) = (self.number as u64, self.filter);
-                let (occasion, needs) = (self.beside, Default::default());
-                let binding = aggs::Binding { index, number, ctx, filter, occasion, needs };
-                let mut bound = aggs.bind(&binding, self.only_index)?;
-                if self.request.profile {
-                    bound.measure();
-                }
-                Some(Arc::new(bound))
+                let meters = self.request.profile.then(|| aggs.meters());
+                let (occasion, meters, needs) = (self.beside, meters.as_ref(), Default::default());
+                let binding = aggs::Binding { index, number, ctx, filter, occasion, meters, needs };
+                Some(Arc::new(aggs.bind(&binding, self.only_index)?))
             }
             None => None,
         };
@@ -434,7 +439,7 @@ impl SearchService {
             return Err(Stop::Index(gone.clone()));
         }
         let inner = &self.inner;
-        let Moment { started, now, after, everywhere } = moment;
+        let Moment { started, now, after, everywhere, .. } = moment;
         let manifest = &part.manifest;
         let filtered = part.filter.as_ref().map(|filter| filtered(asked, filter));
         let request = filtered.as_ref().unwrap_or(asked);
@@ -445,7 +450,7 @@ impl SearchService {
         let deadline = request.timeout.map(|timeout| started + timeout);
         let mishap = Mishap::with_deadline(deadline);
         let work = Abandoned(mishap.clone());
-        let may_call = Queries::sources(request).chain(&request.aggs).any(calls_stored_scripts)
+        let may_call = Queries::all_sources(request).any(calls_stored_scripts)
             || request.scripts().any(Asked::is_stored);
         let has_metrics = aggs.is_some_and(|aggs| aggs.has_scripted_metrics);
         let together = Arc::<Together>::default();

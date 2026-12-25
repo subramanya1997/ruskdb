@@ -12,7 +12,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::geo::Measure;
-use crate::query::mishap::Mishap;
 use crate::query::{Occasion, QueryBuilder, on_shard};
 use crate::request::{Missing, Mode, NumericType, ScriptKind, SortDistance, SortKey, SortScript};
 use crate::response::single;
@@ -309,7 +308,7 @@ impl Key {
             return Ok(plain(By::Script(ready), held));
         }
         if let Some(asked) = &key.distance {
-            let by = distance(asked, mapper, index, &key.field, &occasion.mishap)?;
+            let by = distance(asked, builder, &key.field, occasion)?;
             // A document without a point is infinitely far away.
             let absent = match key.descending {
                 true => Absent::As(SortValue::Double(f64::INFINITY)),
@@ -335,9 +334,10 @@ impl Key {
                     return Err(illegal(reason));
                 }
                 if held == Held::Point {
-                    let reason = "can't sort on geo_point or point field without using specific sorting \
-                                  feature, like geo_distance";
-                    return Err(illegal(reason));
+                    let kinds = if field.runtime.is_some() { "geo_point" } else { "geo_point or point" };
+                    return Err(illegal(format!(
+                        "can't sort on {kinds} field without using specific sorting feature, like geo_distance"
+                    )));
                 }
                 if held == Held::Bytes {
                     let kind = field.kind.name();
@@ -532,12 +532,17 @@ impl Key {
             Held::Boolean if text == "true" => SortValue::Long(1),
             Held::Boolean if text == "false" => SortValue::Long(0),
             held if held.is_date() && value.is_string() => {
+                if text.starts_with("now") {
+                    let why = "could not read the current timestamp";
+                    return Err(Problem::bad("parse_exception", why).into());
+                }
                 // In the format it was written in, which is the field's own
                 // unless the sort has one.
                 let nanos = match (&self.format, mapper.mapped(&self.field).map(MappedField::reading)) {
-                    (Some(format), _) => format.parse(&text, None).ok(),
+                    (Some(format), _) => format.date_math(&text, 0, None, false).ok(),
                     (None, Some(reading)) => {
-                        reading.counted_date(&text).or_else(|| reading.format.parse(&text, None).ok())
+                        let read = || reading.format.date_math(&text, 0, None, false).ok();
+                        reading.counted_date(&text).or_else(read)
                     }
                     (None, None) => None,
                 };
@@ -601,14 +606,9 @@ impl Key {
     }
 }
 
-fn distance(
-    asked: &SortDistance,
-    mapper: &DocMapper,
-    index: &str,
-    name: &str,
-    mishap: &Mishap,
-) -> Result<By> {
+fn distance(asked: &SortDistance, builder: &QueryBuilder, name: &str, occasion: &Occasion) -> Result<By> {
     let illegal = |reason: String| on_shard(Problem::bad("illegal_argument_exception", reason));
+    let (mapper, fields) = (builder.mapper(), builder.fields());
     match mapper.mapped(name) {
         None if asked.ignores_unmapped => Ok(By::Nothing),
         None => Err(illegal(format!("failed to find mapper for [{name}] for geo distance based sort"))),
@@ -616,8 +616,11 @@ fn distance(
             "unable to apply geo distance sort to field [{name}] of type [{}]",
             field.kind.name()
         ))),
-        Some(field) if !field.fast => Err(no_column(mapper, index, name)),
-        Some(_) => Ok(By::Distance(Measure { distance: asked.distance.clone(), mishap: mishap.clone() })),
+        Some(field) if !field.fast => Err(no_column(mapper, &fields.index, name)),
+        Some(_) => {
+            let (computed, mishap) = (Computed::of(name, fields, occasion), occasion.mishap.clone());
+            Ok(By::Distance(Measure { distance: asked.distance.clone(), computed, mishap }))
+        }
     }
 }
 
@@ -743,11 +746,17 @@ pub(crate) fn no_id_column(mapper: &DocMapper) -> &'static str {
     }
 }
 
+/// What to say of text whose mapping asks for what there is not.
+pub(crate) fn no_fielddata(name: &str) -> String {
+    format!("[fielddata] on the text field [{name}] is not supported yet; use a keyword field instead")
+}
+
 /// The error for a field whose values cannot be read document by document.
 pub(crate) fn no_column(mapper: &DocMapper, index: &str, name: &str) -> Error {
     let holder = mapper.holder(name).map(|(field, _)| field);
     let (kind, name) = holder.map_or(("keyword", name), |field| (field.kind.name(), &field.name));
     illegal(match mapper.field(name) {
+        _ if holder.is_some_and(|field| field.fielddata) => no_fielddata(name),
         _ if kind == "match_only_text" => format!("{kind} fields do not support sorting and aggregations"),
         _ if kind == "search_as_you_type" => {
             format!("Fielddata is not supported on field [{name}] of type [{kind}]")
