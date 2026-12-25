@@ -129,6 +129,15 @@ impl Pace {
         }
     }
 
+    /// The same for many small steps at once.
+    #[inline]
+    pub fn steps(&mut self, count: u32, mishap: &Mishap) {
+        match self.left.checked_sub(count) {
+            Some(left) => self.left = left,
+            None => self.look(mishap),
+        }
+    }
+
     #[cold]
     fn look(&mut self, mishap: &Mishap) {
         let now = Instant::now();

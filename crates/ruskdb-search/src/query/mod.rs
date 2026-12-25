@@ -32,6 +32,7 @@ pub(crate) mod regexp;
 pub(crate) mod runtime;
 pub(crate) mod same_word;
 pub(crate) mod scripts;
+mod shapes;
 pub(crate) mod shingles;
 pub(crate) mod similarity;
 pub(crate) mod sought;
@@ -54,6 +55,7 @@ use ruskdb_analysis::{Analyzer, Piece};
 use ruskdb_common::{
     Error, FieldType, IndexConfig, Kind, MetricScripts, Part, Problem, Result, StoredScripts, glob,
 };
+use ruskdb_geo::Plane;
 use ruskdb_split::{DocMapper, MappedField};
 use serde_json::{Map, Value};
 use tantivy::Term;
@@ -831,18 +833,8 @@ impl Building<'_> {
 pub(crate) const NOT_SEARCHED: &[&str] = &["_primary_term", "_seq_no", "_tier", "_version"];
 
 /// Clauses Elasticsearch has and this does not, yet.
-const NOT_YET: &[&str] = &[
-    "geo_shape",
-    "has_child",
-    "has_parent",
-    "nested",
-    "parent_id",
-    "percolate",
-    "rule",
-    "semantic",
-    "shape",
-    "text_expansion",
-];
+const NOT_YET: &[&str] =
+    &["has_child", "has_parent", "nested", "parent_id", "percolate", "rule", "semantic", "text_expansion"];
 
 /// For telling what a clause that is misspelt may have meant.
 const CLAUSES: &[&str] = &[
@@ -859,6 +851,7 @@ const CLAUSES: &[&str] = &[
     "geo_distance",
     "geo_grid",
     "geo_polygon",
+    "geo_shape",
     "ids",
     "intervals",
     "knn",
@@ -876,6 +869,7 @@ const CLAUSES: &[&str] = &[
     "regexp",
     "script",
     "script_score",
+    "shape",
     "simple_query_string",
     "sparse_vector",
     "term",
@@ -961,6 +955,8 @@ impl Building<'_> {
             "geo_distance" => self.geo_distance(body),
             "geo_grid" => self.geo_grid(body),
             "geo_polygon" => self.geo_polygon(body),
+            "geo_shape" => self.shape_clause("geo_shape", Plane::Earth, body),
+            "shape" => self.shape_clause("shape", Plane::Flat, body),
             "knn" => self.knn(body),
             "dense_vector" => self.dense_vector(body),
             "sparse_vector" => self.sparse_vector(body),

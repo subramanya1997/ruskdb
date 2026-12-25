@@ -5,6 +5,7 @@ use std::ops::RangeInclusive;
 
 use crate::distance::gap_within;
 use crate::point::{CELL_BITS, squeezed};
+use crate::shape::{Figure, Free, Plane, Stopped, Toll};
 use crate::{EARTH_RADIUS, Origin, Point, Polygon};
 
 /// All places between two latitudes and two longitudes, in the steps that an
@@ -77,13 +78,14 @@ enum Shape {
     Blocks,
     Circle(Circle),
     Polygon(Polygon),
+    Figure(Figure, Plane),
 }
 
 /// Places within a shape.
 #[derive(Debug, Clone)]
 pub struct Area {
-    /// The shape is in here: one block, or two on both sides of the date
-    /// line. None if there is no place in it.
+    /// The shape is in here: one block, or a few with much between them, as
+    /// on both sides of the date line. None if there is no place in it.
     blocks: Vec<Block>,
     shape: Shape,
 }
@@ -99,6 +101,12 @@ const MAX_SPANS: usize = 8;
 impl Area {
     pub fn nothing() -> Self {
         Self { blocks: Vec::new(), shape: Shape::Blocks }
+    }
+
+    /// One place, given as an index holds it.
+    pub fn place(held: i64) -> Self {
+        let (lat, lon) = steps(held);
+        Self::block(Block { south: lat, north: lat, west: lon, east: lon })
     }
 
     pub fn block(block: Block) -> Self {
@@ -138,7 +146,13 @@ impl Area {
         Self { shape, ..Self::rectangle(south_west, north_east) }
     }
 
-    /// What it lies in: one block, or two on both sides of the date line.
+    /// All that a query with a shape finds.
+    pub fn figure(figure: Figure, plane: Plane) -> Self {
+        let blocks = figure.frames().iter().map(|frame| plane.block(frame)).collect();
+        Self { blocks, shape: Shape::Figure(figure, plane) }
+    }
+
+    /// What it lies in: one block, or a few.
     pub fn blocks(&self) -> &[Block] {
         &self.blocks
     }
@@ -149,13 +163,23 @@ impl Area {
 
     /// Whether a point is in it, given as an index holds it.
     pub fn has(&self, held: i64) -> bool {
+        self.look(held, &mut Free).unwrap_or(false)
+    }
+
+    /// The same where that may take long: many edges may be close to one
+    /// point.
+    #[inline]
+    pub fn look<T: Toll>(&self, held: i64, toll: &mut T) -> Result<bool, Stopped> {
         let (lat, lon) = steps(held);
-        self.blocks.iter().any(|block| block.has(lat, lon))
-            && match &self.shape {
-                Shape::Blocks => true,
-                Shape::Circle(circle) => circle.has(Point::of_held(held)),
-                Shape::Polygon(polygon) => polygon.has(Point::of_held(held)),
-            }
+        if !self.blocks.iter().any(|block| block.has(lat, lon)) {
+            return Ok(false);
+        }
+        match &self.shape {
+            Shape::Blocks => Ok(true),
+            Shape::Circle(circle) => Ok(circle.has(Point::of_held(held))),
+            Shape::Polygon(polygon) => polygon.has(Point::of_held(held), toll),
+            Shape::Figure(figure, plane) => figure.has(plane.place(held), toll),
+        }
     }
 
     /// What an index holds of points on its latitudes lies in here.
@@ -171,11 +195,11 @@ impl Area {
         matches!(self.shape, Shape::Blocks)
     }
 
-    pub fn lies(&self, cell: u64) -> Lies {
+    pub fn lies<T: Toll>(&self, cell: u64, toll: &mut T) -> Result<Lies, Stopped> {
         let cell = block_of(cell, ALL_CELL_BITS);
         match &self.shape {
-            Shape::Circle(circle) if self.meets(&cell) => circle.lies(&cell),
-            _ => self.lies_to(&cell),
+            Shape::Circle(circle) if self.meets(&cell) => Ok(circle.lies(&cell)),
+            _ => self.lies_to(&cell, toll),
         }
     }
 
@@ -184,15 +208,16 @@ impl Area {
     }
 
     /// The same for a block of any size.
-    pub(crate) fn lies_to(&self, block: &Block) -> Lies {
+    pub(crate) fn lies_to<T: Toll>(&self, block: &Block, toll: &mut T) -> Result<Lies, Stopped> {
         if !self.meets(block) {
-            return Lies::Outside;
+            return Ok(Lies::Outside);
         }
         match &self.shape {
-            Shape::Blocks if self.blocks.iter().any(|own| own.has_all_of(block)) => Lies::Inside,
-            Shape::Blocks => Lies::Across,
-            Shape::Circle(circle) => circle.lies_to(block),
-            Shape::Polygon(polygon) => polygon.lies(block.corners()),
+            Shape::Blocks if self.blocks.iter().any(|own| own.has_all_of(block)) => Ok(Lies::Inside),
+            Shape::Blocks => Ok(Lies::Across),
+            Shape::Circle(circle) => Ok(circle.lies_to(block)),
+            Shape::Polygon(polygon) => polygon.lies(block.corners(), toll),
+            Shape::Figure(figure, plane) => figure.lies_to(&plane.frame(block), toll),
         }
     }
 
@@ -257,7 +282,7 @@ const HALF_CELL: f64 = {
 };
 
 #[derive(Debug, Clone)]
-struct Circle {
+pub(crate) struct Circle {
     centre: Origin,
     metres: f64,
     /// The gap of points on its edge, of the centre of the farthest cells
@@ -268,7 +293,7 @@ struct Circle {
 }
 
 impl Circle {
-    fn new(centre: Point, metres: f64) -> Self {
+    pub fn new(centre: Point, metres: f64) -> Self {
         Self {
             centre: Origin::new(centre),
             metres,
@@ -278,7 +303,7 @@ impl Circle {
         }
     }
 
-    fn has(&self, point: Point) -> bool {
+    pub fn has(&self, point: Point) -> bool {
         self.centre.gap(point) <= self.edge
     }
 
@@ -294,7 +319,7 @@ impl Circle {
 
     /// The same for a block of any size: every point of it can be reached
     /// from its centre by going up or down first, and then along a parallel.
-    fn lies_to(&self, block: &Block) -> Lies {
+    pub fn lies_to(&self, block: &Block) -> Lies {
         let (centre, (low, high)) = (block.centre(), block.corners());
         let height = (high.lat - low.lat) / 2.0;
         // Parallels are longest close to the equator.
@@ -310,7 +335,7 @@ impl Circle {
     }
 
     /// Parallels and meridians that it lies between.
-    fn blocks(centre: Point, metres: f64) -> Vec<Block> {
+    pub fn blocks(centre: Point, metres: f64) -> Vec<Block> {
         // The distance of points that are close by is not exact.
         let angle = (metres + 1.0) / EARTH_RADIUS;
         let Point { lat, lon } = centre;
@@ -384,7 +409,7 @@ mod tests {
     /// What is looked up by cells is what is found by looking at all points.
     fn sifted(sieve: &Sieve, held: i64) -> bool {
         let mut out = vec![9];
-        sieve.sift([4, 5, 6].into_iter(), &[held; 3], &mut out);
+        sieve.sift([4, 5, 6].into_iter(), &[held; 3], &mut out, &mut Free).unwrap();
         assert!(out == [9] || out == [9, 4, 5, 6]);
         out.len() == 4
     }
@@ -396,7 +421,7 @@ mod tests {
         for n in 0..3000 {
             let area = dice.area();
             // It takes long to make.
-            let sieve = (n % 10 == 0).then(|| Sieve::new(area.clone().into()));
+            let sieve = (n % 10 == 0).then(|| Sieve::new(area.clone().into(), &mut Free).unwrap());
             let spans = area.spans();
             assert!(spans.len() <= MAX_SPANS && spans.is_sorted_by(|a, b| a.end() < b.start()));
             let corners: Vec<(Point, Point)> = area.blocks.iter().map(Block::corners).collect();
@@ -414,7 +439,7 @@ mod tests {
                     sieve.as_ref().is_none_or(|sieve| sifted(sieve, held) == has),
                     "{area:?} {lat} {lon}"
                 );
-                match area.lies(cell) {
+                match area.lies(cell, &mut Free).unwrap() {
                     Lies::Outside => assert!(!has, "{area:?} {lat} {lon}"),
                     Lies::Inside => assert!(has, "{area:?} {lat} {lon}"),
                     Lies::Across => continue,

@@ -1,7 +1,8 @@
-//! `terms` clauses whose values are those of a document, which has to be
-//! read before the query can be made.
+//! `terms` clauses whose values are those of a document, and clauses about
+//! shapes whose shape is one's. It has to be read before the query can be
+//! made.
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 /// Where the values are.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -24,6 +25,80 @@ impl TermsLookup {
         };
         let is_right = lookup.iter().all(is_known);
         Some(Self { index: text("index")?, id: text("id")?, path: text("path")? }).filter(|_| is_right)
+    }
+}
+
+/// Where a shape is.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct ShapeLookup {
+    pub index: String,
+    pub id: String,
+    pub path: String,
+}
+
+impl ShapeLookup {
+    /// `None` for a shape that is given, and for a lookup without a document.
+    fn read(asked: &Value) -> Option<Self> {
+        let asked = asked.as_object()?;
+        if asked.get("shape").is_some_and(|shape| !shape.is_null()) {
+            return None;
+        }
+        let from = asked.get("indexed_shape")?.as_object()?;
+        let text = |key: &str| match from.get(key)? {
+            Value::String(text) => Some(text.clone()),
+            Value::Number(number) => Some(number.to_string()),
+            _ => None,
+        };
+        // Where it was routed to and whatever else is said does not matter.
+        let or = |key: &str, default: &str| text(key).unwrap_or_else(|| default.into());
+        Some(Self { index: or("index", "shapes"), id: text("id")?, path: or("path", "shape") })
+    }
+}
+
+fn is_about_shapes(clause: &str) -> bool {
+    matches!(clause, "geo_shape" | "shape")
+}
+
+/// Whether [`shape_lookups`] would find any.
+pub(crate) fn asks_shapes(dsl: &Value) -> bool {
+    match dsl {
+        Value::Object(object) => object.iter().any(|(key, body)| {
+            let looks_up = |clause: &Map<String, Value>| {
+                is_about_shapes(key) && clause.values().any(|asked| ShapeLookup::read(asked).is_some())
+            };
+            key != "params" && (body.as_object().is_some_and(looks_up) || asks_shapes(body))
+        }),
+        Value::Array(items) => items.iter().any(asks_shapes),
+        _ => false,
+    }
+}
+
+/// What is said about a field where a shape is missing, and where to take it
+/// from.
+pub(crate) fn shape_lookups(dsl: &mut Value) -> Vec<(&mut Map<String, Value>, ShapeLookup)> {
+    let mut found = Vec::new();
+    collect_shapes(dsl, &mut found);
+    found
+}
+
+fn collect_shapes<'a>(dsl: &'a mut Value, found: &mut Vec<(&'a mut Map<String, Value>, ShapeLookup)>) {
+    match dsl {
+        Value::Object(object) => {
+            for (key, body) in object.iter_mut().filter(|(key, _)| *key != "params") {
+                if !is_about_shapes(key) {
+                    collect_shapes(body, found);
+                    continue;
+                }
+                for asked in body.as_object_mut().into_iter().flat_map(Map::values_mut) {
+                    match (ShapeLookup::read(asked), asked) {
+                        (Some(lookup), Value::Object(asked)) => found.push((asked, lookup)),
+                        (_, asked) => collect_shapes(asked, found),
+                    }
+                }
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(|item| collect_shapes(item, found)),
+        _ => {}
     }
 }
 
@@ -109,6 +184,25 @@ mod tests {
         ids.sort();
         assert_eq!(ids, ["1", "2", "3"]);
         assert!(!asks_terms(&dsl));
+    }
+
+    #[test]
+    fn finds_shapes_to_look_up() {
+        let mut dsl = json!({ "bool": { "filter": [
+            { "geo_shape": { "p": { "indexed_shape": { "id": "1" } } } },
+            { "shape": { "shape": { "indexed_shape": { "id": 2, "index": "i", "path": "a.b", "x": 1 } } } },
+            { "shape": { "p": { "indexed_shape": { "id": "3" }, "shape": "POINT(1 2)" } } },
+            { "shape": { "p": { "indexed_shape": { "index": "i" } } } },
+            { "geo_distance": { "p": { "indexed_shape": { "id": "4" } } } }
+        ] } });
+        assert!(asks_shapes(&dsl));
+        let mut lookups = Vec::new();
+        for (asked, ShapeLookup { index, id, path }) in shape_lookups(&mut dsl) {
+            lookups.push([index, id, path].join(" "));
+            asked.insert("shape".into(), json!("POINT(1 2)"));
+        }
+        assert_eq!(lookups, ["shapes 1 shape", "i 2 a.b"]);
+        assert!(!asks_shapes(&dsl));
     }
 
     #[test]

@@ -87,7 +87,7 @@ fn check_height(height: f64, rules: Rules) -> Result<(), String> {
     }
 }
 
-fn parse_number(text: &str) -> Option<f64> {
+pub(crate) fn parse_number(text: &str) -> Option<f64> {
     let text = text.trim();
     // Java takes the letter of a type at the end.
     let text = text.strip_suffix(['d', 'D', 'f', 'F']).unwrap_or(text);

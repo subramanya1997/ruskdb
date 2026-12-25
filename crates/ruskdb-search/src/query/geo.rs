@@ -11,7 +11,9 @@ use tantivy::query::{EmptyQuery, Query};
 use super::Building;
 use super::options::{Options, illegal, not_a_number, not_yet, on_shard, token};
 use super::options::{scalar_text, unfit, unreadable};
-use crate::geo::{Beyond, Sides, WithinQuery, around, asked_point, invalid, no_point, off_the_earth, unit};
+use crate::geo::{
+    Beyond, Sides, Wanted, WithinQuery, around, asked_point, invalid, no_point, off_the_earth, unit,
+};
 
 fn unexpected(clause: &str, name: &str) -> ruskdb_common::Error {
     if clause == "geo_polygon" {
@@ -157,7 +159,7 @@ impl Building<'_> {
     ) -> Result<Box<dyn Query>> {
         let query: Box<dyn Query> = match field {
             Some(field) => match self.computed(&field.name) {
-                Some(computed) => self.computed_in(computed, area),
+                Some(computed) => self.computed_in(computed, area, Wanted::Any),
                 None => {
                     let mishap = self.occasion.mishap.clone();
                     Box::new(WithinQuery::new(&field.name, field.cells, area, text, mishap))

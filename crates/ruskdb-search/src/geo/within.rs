@@ -13,7 +13,7 @@
 use std::ops::{Bound, RangeInclusive};
 use std::sync::Arc;
 
-use ruskdb_geo::{Area, Lies, Sieve};
+use ruskdb_geo::{Area, Lies, Sieve, Stopped, Toll};
 use tantivy::columnar::{Cardinality, Column};
 use tantivy::postings::TermInfo;
 use tantivy::query::{
@@ -26,9 +26,9 @@ use tantivy::{
 };
 use tantivy_common::{BitSet, HasLen};
 
+use super::effort::Effort;
 use crate::query::constant::no_match;
 use crate::query::mishap::Mishap;
-use crate::turn::Pace;
 
 /// What things cost, in nanoseconds. Only how they compare matters.
 mod cost {
@@ -44,6 +44,17 @@ mod cost {
     pub const NEXT: u64 = 5;
 }
 
+/// Which points of a document have to be in the area.
+#[derive(Debug, Clone)]
+pub(crate) enum Wanted {
+    Any,
+    /// All that it has.
+    Every,
+    /// All of these, which it has to have. They are in order, and the first
+    /// one is the area.
+    These(Arc<[i64]>),
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct WithinQuery {
     /// The column with the points.
@@ -51,6 +62,7 @@ pub(crate) struct WithinQuery {
     /// Where cells are looked up, if they are.
     cells: Option<Field>,
     area: Arc<Area>,
+    wanted: Wanted,
     /// In words.
     text: Arc<str>,
     mishap: Mishap,
@@ -58,7 +70,27 @@ pub(crate) struct WithinQuery {
 
 impl WithinQuery {
     pub fn new(column: &str, cells: Option<Field>, area: Area, text: String, mishap: Mishap) -> Self {
-        Self { column: column.into(), cells, area: Arc::new(area), text: text.into(), mishap }
+        let (area, text) = (Arc::new(area), text.into());
+        Self { column: column.into(), cells, area, wanted: Wanted::Any, text, mishap }
+    }
+
+    /// Documents that have all of some places, given as an index holds them.
+    /// `None` for no place.
+    pub fn of_places(
+        column: &str,
+        cells: Option<Field>,
+        mut places: Vec<i64>,
+        text: String,
+        mishap: Mishap,
+    ) -> Option<Self> {
+        places.sort_unstable();
+        places.dedup();
+        let area = Area::place(*places.first()?);
+        Some(Self::new(column, cells, area, text, mishap).wanting(Wanted::These(places.into())))
+    }
+
+    pub fn wanting(self, wanted: Wanted) -> Self {
+        Self { wanted, ..self }
     }
 
     pub fn text(&self) -> &str {
@@ -73,7 +105,14 @@ impl WithinQuery {
         if self.area.is_nothing() || is_apart {
             return Ok(None);
         }
-        let points = Points { is_multi: column.get_cardinality() == Cardinality::Multivalued, column };
+        let is_multi = column.get_cardinality() == Cardinality::Multivalued;
+        let wanted = match &self.wanted {
+            Wanted::These(places) if places.len() == 1 => Wanted::Any,
+            Wanted::These(_) if !is_multi => return Ok(None),
+            Wanted::Every if !is_multi => Wanted::Any,
+            wanted => wanted.clone(),
+        };
+        let points = Points { column, is_multi, wanted };
         let end = segment.max_doc();
         let every = u64::from(end) * cost::NEXT;
         let plan = match self.cells {
@@ -97,8 +136,7 @@ impl WithinQuery {
             patience,
             doc: 0,
             found: None,
-            mishap: self.mishap.clone(),
-            pace: Pace::new(),
+            effort: Effort::new(&self.mishap),
         }))
     }
 }
@@ -130,7 +168,8 @@ impl Weight for WithinQuery {
     }
 
     fn explain(&self, segment: &SegmentReader, doc: DocId) -> tantivy::Result<Explanation> {
-        match self.open(segment)?.is_some_and(|docs| docs.points.any(doc, &docs.area)) {
+        let has = |mut docs: Docs| docs.points.are_wanted(doc, &docs.area, &mut docs.effort) == Ok(true);
+        match self.open(segment)?.is_some_and(has) {
             true => Ok(Explanation::new_with_string(self.text.to_string(), 1.0)),
             false => Err(no_match(doc)),
         }
@@ -140,14 +179,38 @@ impl Weight for WithinQuery {
 struct Points {
     column: Column<i64>,
     is_multi: bool,
+    /// `Any` unless there are several.
+    wanted: Wanted,
 }
 
 impl Points {
-    fn any(&self, doc: DocId, area: &Area) -> bool {
-        match self.is_multi {
-            true => self.column.values_for_doc(doc).any(|held| area.has(held)),
-            false => self.column.first(doc).is_some_and(|held| area.has(held)),
+    /// Whether a document is found once one of its points is in the area.
+    fn is_one_enough(&self) -> bool {
+        matches!(self.wanted, Wanted::Any)
+    }
+
+    /// Whether those points of a document are in the area that have to be.
+    fn are_wanted(&self, doc: DocId, area: &Area, effort: &mut Effort) -> Result<bool, Stopped> {
+        if !self.is_multi {
+            return self.column.first(doc).map_or(Ok(false), |held| area.look(held, effort));
         }
+        let is_every = match &self.wanted {
+            Wanted::Any => false,
+            Wanted::Every => true,
+            Wanted::These(places) => {
+                let mut held: Vec<i64> = self.column.values_for_doc(doc).collect();
+                effort.pay(held.len() as u32)?;
+                held.sort_unstable();
+                return Ok(places.iter().all(|place| held.binary_search(place).is_ok()));
+            }
+        };
+        for held in self.column.values_for_doc(doc) {
+            if area.look(held, effort)? != is_every {
+                return Ok(!is_every);
+            }
+        }
+        // Without a point nothing is in the area.
+        Ok(is_every && self.column.first(doc).is_some())
     }
 }
 
@@ -203,7 +266,7 @@ impl Plan {
         area: &Area,
         points: &Points,
         end: DocId,
-        mut is_over: impl FnMut() -> bool,
+        effort: &mut Effort,
     ) -> std::io::Result<Option<Found>> {
         let limit = u64::from(end) * cost::NEXT;
         let key = |cell: u64| Term::from_field_u64(self.field, cell);
@@ -217,14 +280,15 @@ impl Plan {
             while words.advance() {
                 let Ok(cell) = words.key().try_into().map(u64::from_be_bytes) else { continue };
                 spent += cost::CELL;
-                let lies = area.lies(cell);
+                let Ok(lies) = area.lies(cell, effort) else { return Ok(None) };
                 if lies != Lies::Outside {
+                    let is_inside = lies == Lies::Inside && points.is_one_enough();
                     let docs = u64::from(words.value().doc_freq);
                     most += docs;
-                    spent += docs * if lies == Lies::Inside { cost::DOC } else { cost::CHECK };
-                    cells.push((words.value().clone(), lies == Lies::Inside));
+                    spent += docs * if is_inside { cost::DOC } else { cost::CHECK };
+                    cells.push((words.value().clone(), is_inside));
                 }
-                if spent > limit || is_over() {
+                if spent > limit || effort.is_over() {
                     return Ok(None);
                 }
             }
@@ -235,11 +299,12 @@ impl Plan {
         let mut few = Vec::new();
         for (cell, is_inside) in cells {
             let mut docs = self.index.read_block_postings_from_terminfo(&cell, IndexRecordOption::Basic)?;
-            while !docs.docs().is_empty() && !is_over() {
+            while !docs.docs().is_empty() && !effort.is_over() {
                 let mut block = docs.docs();
                 if !is_inside {
                     few.clear();
-                    few.extend(block.iter().copied().filter(|doc| points.any(*doc, area)));
+                    let is_found = |doc: &DocId| points.are_wanted(*doc, area, effort) == Ok(true);
+                    few.extend(block.iter().copied().filter(is_found));
                     block = &few;
                 }
                 match &mut set {
@@ -312,10 +377,18 @@ impl Next {
 
     /// Looks at the points of the documents from `first` on, and tells
     /// whether there are any left.
-    fn go_on(&mut self, first: DocId, area: &Arc<Area>, column: &Column<i64>, end: DocId) -> bool {
+    fn go_on(
+        &mut self,
+        first: DocId,
+        area: &Arc<Area>,
+        points: &Points,
+        end: DocId,
+        effort: &mut Effort,
+    ) -> Result<bool, Stopped> {
+        let column = &points.column;
         let from = first.max(self.next);
         if from >= end {
-            return false;
+            return Ok(false);
         }
         if first > self.next {
             // They are not asked for one after another.
@@ -325,7 +398,7 @@ impl Next {
         if self.stretch < LONGEST_STRETCH {
             self.stretch *= 2;
         } else if self.sieve.is_none() {
-            self.sieve = Some(Sieve::new(area.clone()));
+            self.sieve = Some(Sieve::new(area.clone(), effort)?);
         }
         let rows = column.index.docid_range_to_rowids(from..self.next);
         let Self { docs, near, held, sieve, .. } = self;
@@ -336,7 +409,7 @@ impl Next {
         {
             held.resize(rows.len(), 0);
             column.values.get_range(rows.start.into(), held);
-            sieve.sift(rows, held, docs);
+            sieve.sift(rows, held, docs, effort)?;
         } else {
             // To compare all with two numbers is faster than to read them.
             near.clear();
@@ -347,15 +420,22 @@ impl Next {
             column.values.get_vals(near, held);
             let near = near.iter().copied();
             match sieve {
-                Some(sieve) => sieve.sift(near, held, docs),
+                Some(sieve) => sieve.sift(near, held, docs, effort)?,
                 None => {
-                    docs.extend(near.zip(&*held).filter(|(_, held)| area.has(**held)).map(|(row, _)| row))
+                    for (row, held) in near.zip(&*held) {
+                        if area.look(*held, effort)? {
+                            docs.push(row);
+                        }
+                    }
                 }
             }
         }
         column.index.select_batch_in_place(from, &mut self.docs);
         self.docs.dedup();
-        true
+        if !points.is_one_enough() {
+            self.docs.retain(|doc| points.are_wanted(*doc, area, effort) == Ok(true));
+        }
+        Ok(true)
     }
 }
 
@@ -378,8 +458,7 @@ struct Docs {
     patience: u32,
     doc: DocId,
     found: Option<Found>,
-    mishap: Mishap,
-    pace: Pace,
+    effort: Effort,
 }
 
 impl Docs {
@@ -389,16 +468,10 @@ impl Docs {
             self.doc = TERMINATED;
             return TERMINATED;
         }
-        let Self { area, points, end, plan, found, mishap, pace, .. } = self;
-        // A look at a point may take long if a polygon has many corners.
-        let mut is_over = || {
-            pace.step(mishap);
-            mishap.is_set()
-        };
+        let Self { area, points, end, plan, found, effort, .. } = self;
         let found = found.get_or_insert_with(|| {
             // Without the index there still are the points.
-            let by_cells =
-                plan.take().and_then(|plan| plan.docs(area, points, *end, &mut is_over).ok().flatten());
+            let by_cells = plan.take().and_then(|plan| plan.docs(area, points, *end, effort).ok().flatten());
             by_cells.unwrap_or_else(|| Found::Next(Next::new()))
         });
         self.doc = match found {
@@ -424,7 +497,7 @@ impl Docs {
                 if let Some(doc) = docs.get(*at) {
                     break *doc;
                 }
-                if is_over() || !stretch.go_on(first, area, &points.column, *end) {
+                if effort.is_over() || stretch.go_on(first, area, points, *end, effort) != Ok(true) {
                     break TERMINATED;
                 }
             },
@@ -446,8 +519,7 @@ impl DocSet for Docs {
     }
 
     fn seek_danger(&mut self, target: DocId) -> SeekDangerResult {
-        self.pace.step(&self.mishap);
-        if target >= self.end || self.mishap.is_set() {
+        if target >= self.end || self.effort.is_over() {
             self.doc = TERMINATED;
             return SeekDangerResult::SeekLowerBound(TERMINATED);
         }
@@ -459,7 +531,7 @@ impl DocSet for Docs {
         };
         if is_asked {
             self.patience = self.patience.saturating_sub(1);
-            if !self.points.any(target, &self.area) {
+            if self.points.are_wanted(target, &self.area, &mut self.effort) != Ok(true) {
                 return SeekDangerResult::SeekLowerBound(target + 1);
             }
             self.doc = target;
@@ -611,18 +683,43 @@ mod tests {
         let is_rare = Term::from_field_u64(rare, 1);
         let is_rare = TermQuery::new(is_rare, IndexRecordOption::Basic);
         let (mut some, mut by_cells) = (0, 0);
-        for _ in 0..60 {
-            let area = area(&mut dice);
+        for round in 0..90 {
+            let mut area = area(&mut dice);
+            let which = match round % 3 {
+                0 => Wanted::Any,
+                1 => Wanted::Every,
+                // Two points of a document, or the only one.
+                _ => {
+                    let (doc, held) = (0..)
+                        .map(|_| dice.between(0.0, 30_000.0) as DocId)
+                        .map(|doc| (doc, columns[0].values_for_doc(doc).take(2).collect::<Vec<_>>()))
+                        .find(|(doc, held)| held.len() == if doc % 20 == 9 { 2 } else { 1 })
+                        .unwrap();
+                    assert!(!held.is_empty(), "{doc}");
+                    let query = WithinQuery::of_places("p", None, held, String::new(), Mishap::default());
+                    let query = query.unwrap();
+                    area = (*query.area).clone();
+                    query.wanted
+                }
+            };
             let mut wanted = Vec::new();
             for (ord, column) in columns.iter().enumerate() {
                 let docs = 0..searcher.segment_reader(ord as u32).max_doc();
-                let has = |doc: &DocId| column.values_for_doc(*doc).any(|held| area.has(held));
+                let has = |doc: &DocId| {
+                    let held: Vec<i64> = column.values_for_doc(*doc).collect();
+                    match &which {
+                        Wanted::Any => held.iter().any(|held| area.has(*held)),
+                        Wanted::Every => !held.is_empty() && held.iter().all(|held| area.has(*held)),
+                        Wanted::These(places) => places.iter().all(|place| held.contains(place)),
+                    }
+                };
                 wanted.extend(docs.filter(has).map(|doc| (ord as u32, doc)));
             }
             some += usize::from(!wanted.is_empty());
             for cells in [Some(cells), None] {
                 let query = WithinQuery::new("p", cells, area.clone(), String::new(), Mishap::default());
-                assert_eq!(found(&searcher, &query), wanted, "{area:?} {cells:?}");
+                let query = query.wanting(which.clone());
+                assert_eq!(found(&searcher, &query), wanted, "{area:?} {which:?} {cells:?}");
                 let count = Query::count(&query, &searcher).unwrap();
                 assert_eq!(count, wanted.len());
                 let both = |other: Box<dyn Query>| {
@@ -639,6 +736,6 @@ mod tests {
             }
         }
         // Otherwise this has shown nothing.
-        assert!(some > 30 && (10..55).contains(&by_cells), "{some} {by_cells}");
+        assert!(some > 45 && (20..85).contains(&by_cells), "{some} {by_cells}");
     }
 }

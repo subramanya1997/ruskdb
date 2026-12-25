@@ -500,6 +500,7 @@ impl SearchService {
 
     async fn fill_in(&self, dsl: &mut Value, expand: Expand, taken: &mut Taken) -> Result<()> {
         self.fill_terms(dsl, expand, taken).await?;
+        self.fill_shapes(dsl, expand, taken).await?;
         // One may be in the filter of another.
         while knn::asks_lookup(dsl) {
             for (clause, lookup) in knn::lookups(dsl)? {
