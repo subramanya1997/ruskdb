@@ -833,11 +833,17 @@ pub(crate) fn no_id_column(mapper: &DocMapper) -> &'static str {
     }
 }
 
+/// What to say of text whose mapping asks for what there is not.
+pub(crate) fn no_fielddata(name: &str) -> String {
+    format!("[fielddata] on the text field [{name}] is not supported yet; use a keyword field instead")
+}
+
 /// The error for a field whose values cannot be read document by document.
 pub(crate) fn no_column(mapper: &DocMapper, index: &str, name: &str) -> Error {
     let holder = mapper.holder(name).map(|(field, _)| field);
     let (kind, name) = holder.map_or(("keyword", name), |field| (field.kind.name(), &field.name));
     illegal(match mapper.field(name) {
+        _ if holder.is_some_and(|field| field.fielddata) => no_fielddata(name),
         _ if kind == "match_only_text" => format!("{kind} fields do not support sorting and aggregations"),
         _ if kind == "search_as_you_type" => {
             format!("Fielddata is not supported on field [{name}] of type [{kind}]")

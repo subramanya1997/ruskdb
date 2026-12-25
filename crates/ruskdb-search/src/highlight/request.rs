@@ -227,6 +227,11 @@ pub struct HighlightSpec {
 }
 
 impl HighlightSpec {
+    /// The queries that fields have of their own.
+    pub(crate) fn queries(&self) -> impl Iterator<Item = &Value> {
+        self.fields.iter().filter_map(|(_, asked)| asked.query.as_ref())
+    }
+
     pub fn from_json(value: &Value) -> Result<Self> {
         let section = Options::of(SECTION, value)?;
         let base = Asked::default().with(&section)?;

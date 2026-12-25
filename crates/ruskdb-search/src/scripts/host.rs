@@ -28,7 +28,7 @@ use crate::fetch::{Held as Stored, Values as Opened, stored_values};
 use crate::knn::VectorReader;
 use crate::nested::given::Given;
 use crate::query::mishap::Mishap;
-use crate::ranking::Held;
+use crate::ranking::{Held, no_fielddata};
 use crate::texts::Texts;
 
 /// Blocks of stored documents a script has at hand.
@@ -116,6 +116,7 @@ impl Fields {
         }
         let elsewhere = || self.everywhere().find_map(|mapper| mapper.mapped(name));
         match self.mapper.holder(name).or_else(|| Some((elsewhere()?, name.into()))) {
+            Some((field, _)) if field.fielddata => Err(no_fielddata(name)),
             Some((field, column)) => {
                 let kind = field.seen_by_scripts(&self.index)?;
                 Ok(Held::of(field).map(|held| (Some((column, held)), kind)))

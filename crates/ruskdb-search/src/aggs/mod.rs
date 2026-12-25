@@ -11,7 +11,6 @@ mod bucket;
 mod collect;
 mod column;
 mod compare;
-mod decimal;
 mod doc_counts;
 mod made;
 mod meter;

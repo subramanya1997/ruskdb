@@ -6,7 +6,7 @@ use std::sync::atomic::AtomicUsize;
 
 use futures::{StreamExt, TryStreamExt};
 use ruskdb_common::{Error, Kind, MODE_FIELD, Mapping, Part as FieldPart, Result, glob, java_text};
-use ruskdb_split::{DocMapper, MappedField, ROUTING_HASH_FIELD, SERIES_FIELD};
+use ruskdb_split::{DocMapper, IGNORED_FIELD, MappedField, ROUTING_FIELD, ROUTING_HASH_FIELD, SERIES_FIELD};
 use serde_json::{Map, Value, json};
 use tantivy::Searcher;
 use tantivy::schema::Field;
@@ -400,7 +400,7 @@ impl SearchService {
             let mut fields = fields_of(mapping, ctx.builder.mapper(), asked, &filters);
             if asked.only_filled {
                 let filled = self.filled(&part, ctx.builder.mapper(), &fields).await?;
-                fields.retain(|path, found| found.metadata || filled.contains(path));
+                fields.retain(|path, _| filled.contains(path));
             }
             if !filters.no_parents {
                 add_parents(&mut fields, mapping);
@@ -417,7 +417,19 @@ impl SearchService {
         // With the path of the nested objects they are in.
         let mut wanted: Vec<(String, Option<Arc<str>>, Field)> = Vec::new();
         let mut filled = HashSet::new();
-        for path in fields.keys() {
+        let holds_any = manifest.splits.iter().any(|split| split.num_docs > 0);
+        for (path, found) in fields {
+            if found.metadata {
+                match (path.as_str(), mapper.schema().get_field(path)) {
+                    // An index has these by itself.
+                    ("_index" | MODE_FIELD, _) => drop(filled.insert(path.clone())),
+                    (IGNORED_FIELD | ROUTING_FIELD, Ok(field)) => wanted.push((path.clone(), None, field)),
+                    // Every document has the others.
+                    _ if holds_any => drop(filled.insert(path.clone())),
+                    _ => {}
+                }
+                continue;
+            }
             let target = mapping.get(path).filter(|field| field.kind == Kind::Alias);
             let own = target.and_then(|field| field.text("path")).unwrap_or(path);
             let level = mapper.level_around(own);
