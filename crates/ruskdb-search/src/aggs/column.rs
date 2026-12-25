@@ -445,14 +445,31 @@ impl Fetched {
         present.rank_if_exists_batch(docs, &mut self.found, &mut self.rows);
         self.aligned = self.found.len() == docs.len();
         if !self.aligned {
-            let mut at = 0;
-            self.at.extend(self.found.iter().map(|doc| {
-                while docs[at] != *doc {
-                    at += 1;
+            // Most often all of a stretch have a value, or few do.
+            const STRETCH: usize = 16;
+            let (mut at, mut kept) = (0, 0);
+            while kept < self.found.len() {
+                let same = |docs: &[DocId], found: &[DocId]| {
+                    docs.iter().zip(found).fold(0, |differ, (a, b)| differ | (a ^ b)) == 0
+                };
+                if let (Some(docs), Some(found)) =
+                    (docs.get(at..at + STRETCH), self.found.get(kept..kept + STRETCH))
+                    && same(docs, found)
+                {
+                    self.at.extend(at as u32..(at + STRETCH) as u32);
+                    (at, kept) = (at + STRETCH, kept + STRETCH);
+                    continue;
                 }
-                at += 1;
-                at as u32 - 1
-            }));
+                let stretch = self.found.len().min(kept + STRETCH);
+                self.at.extend(self.found[kept..stretch].iter().map(|doc| {
+                    while docs[at] != *doc {
+                        at += 1;
+                    }
+                    at += 1;
+                    at as u32 - 1
+                }));
+                kept = stretch;
+            }
         }
     }
 

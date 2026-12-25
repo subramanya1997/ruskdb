@@ -134,6 +134,12 @@ impl<'a> Options<'a> {
         Problem::bad("x_content_parse_exception", reason).because(problem_of(cause)).into()
     }
 
+    /// That what is there does not go together.
+    pub fn unfit(&self, cause: Error) -> Error {
+        let reason = format!("Failed to build [{}] after last required field arrived", self.kind);
+        Problem::bad("x_content_parse_exception", reason).because(problem_of(cause)).into()
+    }
+
     pub fn text(&self, key: &'static str) -> Result<Option<&'a str>> {
         match self.get(key) {
             None => Ok(None),

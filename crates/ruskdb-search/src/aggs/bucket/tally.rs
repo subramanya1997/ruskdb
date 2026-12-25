@@ -82,7 +82,7 @@ impl Tally {
         let counts = &mut self.counts[..];
         match block.weights {
             None if codes == Codes::All => {
-                numbers.iter().for_each(|&number| counts[number as usize] += 1);
+                add(counts, numbers);
             }
             None => {
                 numbers.iter().filter(|&&n| n != NOWHERE).for_each(|&number| counts[number as usize] += 1);
@@ -150,6 +150,16 @@ impl Tally {
             }
             return;
         }
+        if let ([owner], Some(codes)) = (owners, self.slots.codes_of_only()) {
+            if *owner == 0 {
+                for (number, (&count, code)) in self.counts.iter().zip(codes).enumerate() {
+                    if count > 0 {
+                        with(0, Counted { code, number: number as u32, count });
+                    }
+                }
+            }
+            return;
+        }
         let last = owners.iter().copied().max().map_or(0, |last| last as usize + 1);
         let mut places = vec![NOWHERE; last];
         for (place, owner) in owners.iter().enumerate() {
@@ -172,6 +182,29 @@ impl Tally {
         let mut group =
             |bucket: &Counted| Group { count: bucket.count, subs: subs.next().unwrap_or_default() };
         Ok(wanted.iter().map(|buckets| buckets.iter().map(&mut group).collect()).collect())
+    }
+}
+
+/// Counts one for each of these numbers.
+fn add(counts: &mut [u64], numbers: &[u32]) {
+    /// Of so few, one often comes up twice in a row, and then the second
+    /// has to wait for the first. Counted in turns they need not.
+    const FEW: usize = 16;
+    const TURNS: usize = 4;
+    if counts.len() > FEW || numbers.len() < 8 * FEW {
+        numbers.iter().for_each(|&number| counts[number as usize] += 1);
+        return;
+    }
+    let mut parts = [[0u32; FEW]; TURNS];
+    let (turns, rest) = numbers.as_chunks::<TURNS>();
+    for numbers in turns {
+        for (part, number) in parts.iter_mut().zip(numbers) {
+            part[*number as usize % FEW] += 1;
+        }
+    }
+    rest.iter().for_each(|&number| counts[number as usize] += 1);
+    for (at, count) in counts.iter_mut().enumerate() {
+        *count += parts.iter().map(|part| u64::from(part[at])).sum::<u64>();
     }
 }
 

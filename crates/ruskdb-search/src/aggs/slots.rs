@@ -26,6 +26,8 @@ pub(crate) struct Slots {
     known: Vec<(u32, u64)>,
     /// Numbers given out, or that could be.
     count: u32,
+    /// How many buckets the parent has.
+    buckets: u32,
     lease: Lease,
 }
 
@@ -42,7 +44,7 @@ impl Slots {
     /// For codes less than `width`.
     pub fn new(width: u64, with_subs: bool, lease: Lease) -> Self {
         let direct = if with_subs { DIRECT_WITH_SUBS } else { DIRECT };
-        Self { how: How::Direct, width, direct, known: Vec::new(), count: 0, lease }
+        Self { how: How::Direct, width, direct, known: Vec::new(), count: 0, buckets: 0, lease }
     }
 
     /// All numbers given out are less than this.
@@ -55,6 +57,12 @@ impl Slots {
             How::Direct => ((u64::from(number) / self.width) as u32, u64::from(number) % self.width),
             _ => self.known[number as usize],
         }
+    }
+
+    /// The codes of all numbers in turn, if the parent has one bucket and
+    /// they have to be looked up.
+    pub fn codes_of_only(&self) -> Option<impl Iterator<Item = u64>> {
+        (self.buckets <= 1 && self.direct().is_none()).then(|| self.known.iter().map(|(_, code)| *code))
     }
 
     /// The width, if the number of a bucket is that of the parent's times
@@ -80,6 +88,7 @@ impl Slots {
     /// Prepares for a parent with this many buckets, as
     /// [`assign`](Self::assign) does by itself.
     pub fn prepare(&mut self, buckets: u32) -> Result<()> {
+        self.buckets = buckets;
         let possible = u64::from(buckets).saturating_mul(self.width);
         match &mut self.how {
             How::Direct if possible <= self.direct => {

@@ -7,7 +7,7 @@ use tantivy::DocId;
 
 use super::counter::Counter;
 use super::include::Filter;
-use super::tally::Counted;
+use super::tally::{Counted, Tally};
 use crate::aggs::answer::{Answer, Bucket, Finishing, object};
 use crate::aggs::block::{Block, Collector, NOWHERE, Subs};
 use crate::aggs::options::{Options, refused};
@@ -275,7 +275,9 @@ impl Bound for BoundTerms {
         let column = self.values.open(segment.reader)?;
         let allowed = self.filter.allowed(&column, &self.values.format)?;
         let cut = self.sizes.cut(&self.order, segment.alone);
-        let many = column.codes().is_none_or(|codes| codes > cut as u64);
+        let possible =
+            column.codes().or_else(|| column.bounds().map(|(least, most)| (most - least).saturating_add(1)));
+        let many = possible.is_some_and(|possible| possible > cut as u64);
         if subs.is_heavy() && many && !self.order.needs_subs() {
             subs.defer(segment.budget);
         }
@@ -369,16 +371,37 @@ impl<'a> Best<'a> {
     fn push(&mut self, bucket: Counted) {
         self.total += bucket.count;
         self.seen += 1;
-        if let Some(last) = &self.last
-            && self.compare(&bucket, last).is_gt()
-        {
+        if self.last.as_ref().is_some_and(|last| self.compare(&bucket, last).is_gt()) {
             self.most_out = self.most_out.max(bucket.count);
             return;
         }
+        self.add(bucket);
+    }
+
+    fn add(&mut self, bucket: Counted) {
         self.list.push(bucket);
         if self.list.len() >= 4 * self.cut + 256 {
             self.shrink();
         }
+    }
+
+    /// Takes in all buckets of an owner, where those with the most documents
+    /// come first. There may be as many as there are documents, so what
+    /// changes with each is kept at hand.
+    fn take_most(&mut self, tally: &Tally, owner: &[u32]) {
+        let (mut total, mut seen, mut most_out) = (0, 0, 0);
+        let mut last = (0, u64::MAX);
+        tally.each(owner, |_, bucket| {
+            total += bucket.count;
+            seen += 1;
+            if (last.0, bucket.code) > (bucket.count, last.1) {
+                most_out = bucket.count.max(most_out);
+                return;
+            }
+            self.add(bucket);
+            last = self.last.map_or(last, |last| (last.count, last.code));
+        });
+        (self.total, self.seen, self.most_out) = (total, seen, self.most_out.max(most_out));
     }
 
     fn shrink(&mut self) {
@@ -415,7 +438,10 @@ impl Collector for TermsCollector {
     fn finish(&mut self, owners: &[u32]) -> Result<Vec<Partial>> {
         if self.zeros.is_none() && !self.order.needs_subs() {
             let mut best: Vec<Best<'_>> = owners.iter().map(|_| Best::new(&self.order, self.cut)).collect();
-            self.counter.tally.each(owners, |place, bucket| best[place].push(bucket));
+            match &mut best[..] {
+                [only] if self.order.is_usual() => only.take_most(&self.counter.tally, owners),
+                best => self.counter.tally.each(owners, |place, bucket| best[place].push(bucket)),
+            }
             let best = best.into_iter().map(|best| best.finish(self.shard_size));
             let (wanted, cuts) = best.unzip();
             return self.parts(wanted, cuts);

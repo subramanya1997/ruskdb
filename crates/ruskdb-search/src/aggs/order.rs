@@ -158,6 +158,12 @@ impl Order {
         matches!(self.0.as_slice(), [(By::Count, true), ..])
     }
 
+    /// Whether those with the most documents come first, and nothing else
+    /// matters but the key.
+    pub fn is_usual(&self) -> bool {
+        matches!(self.0.as_slice(), [(By::Count, true)] | [(By::Count, true), (By::Key, false)])
+    }
+
     /// Orders two buckets, each given as its count, its numbers for the
     /// targets, and how the keys compare. Equal ones go by their key.
     pub fn compare(&self, a: (u64, &[f64]), b: (u64, &[f64]), keys: impl Fn() -> Ordering) -> Ordering {

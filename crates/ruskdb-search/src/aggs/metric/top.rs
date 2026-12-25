@@ -149,7 +149,9 @@ impl Aggregation for TopHits {
         }
         let SearchRequest { sort, track_scores, .. } = &self.section;
         let mapper = binding.builder.mapper();
-        let ranking = Ranking::resolve(sort, None, *track_scores, mapper, binding.index)?;
+        let mut ranking = Ranking::resolve(sort, None, *track_scores, mapper, binding.index)?;
+        // Sort values are shown as they are in here.
+        ranking.keys.iter_mut().for_each(|key| key.format = None);
         let shows_scores = sort.is_empty() || *track_scores;
         let format = Format::Plain;
         Ok(Box::new(BoundTop { ranking: ranking.into(), format, metrics: Vec::new(), keep, shows_scores }))
@@ -204,7 +206,7 @@ impl TopMetrics {
             (Some(key), _) if section.sort.is_empty() => key,
             // The way every search is sorted.
             (None, sort) if !sort.as_array().is_some_and(Vec::is_empty) => SortKey::by("_score", true),
-            _ => return Err(refused("[sort] must contain exactly one sort")),
+            _ => return Err(options.unfit(refused("[sort] must contain exactly one sort"))),
         };
         if is_by_place(&sort) {
             return Err(refused(format!("sorting by {} is not supported", sort.field)));
