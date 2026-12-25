@@ -386,6 +386,11 @@ searchable. Commits are pipelined (the indexer fills the next batch while
 earlier ones upload) with a bound on how many are in flight, which is the
 backpressure. The cost is ack latency of about one commit interval.
 
+Nothing of a split has to survive a crash before it is uploaded. Its files
+are therefore held in memory while they are small, together up to 8 MB, and
+only larger ones go to the scratch directory, without being synced: a disk
+that is busy or slow to sync does not hold up small batches.
+
 The write-ahead log (milestone 6) changes more than ack latency. Following
 turbopuffer and Elasticsearch serverless, queries will read the unindexed
 log tail directly, so freshness no longer depends on how often splits are
@@ -613,15 +618,20 @@ traffic it unlocks:
 - Single documents: `_doc`, `_source`, `_mget`.
 - Search: `match`, `match_phrase`, `term`, `terms`, `range`, `bool`,
   `query_string`, `exists`; `from`/`size`, `sort`, `search_after`.
-- Aggregations: `terms`, `date_histogram`, `histogram`, `range`, metrics,
-  percentiles (Tantivy's aggregation engine already speaks this JSON).
+- Aggregations by an engine of our own (`ruskdb-search/src/aggs`): buckets of
+  terms, histograms, ranges, filters; metrics, percentiles, `top_hits`; and
+  pipeline aggregations over their results. It is bound to the mapping of each
+  index, reads columns a block at a time, and joins what segments, splits and
+  indexes find before anything is cut off or computed from it.
+- `suggest` with `term` and `phrase`; `profile`.
 - `_count`, `_msearch`.
 - `_stats`, `_segments`, `_cat`, `_cluster`, `_nodes`.
 - Analysis: custom analyzers in index settings, `_analyze`, `_synonyms`.
 - Vectors: `dense_vector` mapping, `knn` search, `rrf` and linear fusion.
 
-Full compatibility is not a goal. Parent/child joins, percolators and
-cross-cluster features are out of scope.
+The goal is to stand in for Elasticsearch, and the measure is how many of its
+own REST tests pass (`scripts/es-conformance.py`). What has no equivalent here
+stays out: moving shards between nodes, and searches across clusters.
 
 ## Workspace layout
 
