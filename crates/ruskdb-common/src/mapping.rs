@@ -64,6 +64,12 @@ pub struct FieldMapping {
 }
 
 impl FieldMapping {
+    /// What it counts for: itself and all it holds.
+    pub fn num_fields(&self) -> usize {
+        let inner = self.properties.values().chain(self.fields.values());
+        1 + inner.map(Self::num_fields).sum::<usize>()
+    }
+
     pub fn new(kind: Kind) -> Self {
         Self { kind, properties: BTreeMap::new(), fields: BTreeMap::new(), options: Map::new() }
     }
@@ -681,10 +687,8 @@ impl Mapping {
 
     /// Fields, objects and sub-fields, which is what their limit counts.
     pub fn num_fields(&self) -> usize {
-        fn count(fields: &BTreeMap<String, FieldMapping>) -> usize {
-            fields.values().map(|field| 1 + count(&field.properties) + count(&field.fields)).sum()
-        }
-        count(&self.properties) + self.runtime().count()
+        let fields: usize = self.properties.values().map(FieldMapping::num_fields).sum();
+        fields + self.runtime().count()
     }
 
     fn to_json(&self) -> Value {

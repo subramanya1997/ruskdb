@@ -11,6 +11,7 @@ use ruskdb_metastore::{Access, Manifest, now_ms};
 
 use crate::Node;
 use crate::aliases::is_an_alias;
+use crate::api::settings::provided_name;
 use crate::node::check_not_console;
 use crate::templates::Content;
 use crate::units::{size_text, time_text};
@@ -113,10 +114,7 @@ impl Node {
         old.check(Access::ReadMetadata)?;
         let given = match name {
             Some(name) => name.to_string(),
-            None => {
-                let provided = old.config.settings.get("provided_name").and_then(|name| name.as_str());
-                next_name(provided.unwrap_or(&old.config.name), &old.config.name)?
-            }
+            None => next_name(provided_name(&old.config), &old.config.name)?,
         };
         let new = date_name(&given, now_ms())?.into_owned();
         self.check_name_is_free(&new).await?;

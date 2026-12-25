@@ -177,7 +177,11 @@ amounts to is checked when it is stored.
 The files of an index are in a folder of its name. Names may be in any script;
 all but `a-z`, digits, `-`, `_` and `.` is written as `=` and two hexadecimal
 digits, so that no two names share a folder, not even where the file system
-takes no notice of case.
+takes no notice of case. So is a dot at the start. Names that begin with one
+are like others, except that patterns with a dot find them when they are
+hidden, and that whoever creates such an index is warned: Elasticsearch
+means to keep these names for itself. Warnings are `Warning` headers. They tell
+of what the API has deprecated, never of something that was left out.
 
 `_rollover` creates the next index first and then moves the alias, as one
 change of the registry that is only made if the alias still stands for the old
@@ -205,7 +209,8 @@ the shape of Elasticsearch with what is true here:
   be read.
 - A node knows of no other. `_nodes`, `_cat/nodes` and `_tasks` are about the
   node that answers, and so are counters: how many documents were written,
-  searches run or responses taken from the cache. They are kept in memory,
+  searches run, splits merged or responses taken from the cache. They are kept
+  in memory,
   begin at zero with the node and with every new index, and have to be added up
   over all nodes by whoever wants the total. Sizes and numbers of documents
   come from the manifest and are the same everywhere.

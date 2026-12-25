@@ -370,6 +370,11 @@ fn number(config: &IndexConfig, name: &str) -> Option<u64> {
     given.as_str().map_or_else(|| given.as_u64(), |text| text.parse().ok())
 }
 
+/// The name an index was asked for by, which may have had a date to fill in.
+pub(crate) fn provided_name(config: &IndexConfig) -> &str {
+    config.settings.get("provided_name").and_then(Value::as_str).unwrap_or(&config.name)
+}
+
 /// How many copies an index is said to have besides the first.
 pub(super) fn replicas(config: &IndexConfig) -> u64 {
     number(config, "number_of_replicas").unwrap_or(1)
@@ -447,7 +452,7 @@ fn all_of(manifest: &Manifest) -> Map<String, Value> {
     ] {
         settings.insert(format!("index.{name}"), value.into());
     }
-    settings.entry("index.provided_name").or_insert_with(|| config.name.as_str().into());
+    settings.entry("index.provided_name").or_insert_with(|| provided_name(config).into());
     settings
 }
 

@@ -13,6 +13,7 @@ use crate::Node;
 use crate::rollover::{Condition, Measure};
 use crate::templates::Content;
 use crate::units::{parse_size, parse_time};
+use crate::warnings::warn;
 
 pub(super) async fn roll_over(
     state: State<Node>,
@@ -101,6 +102,11 @@ fn read_conditions(conditions: &Value) -> Result<Vec<Condition>> {
             matches!(kind, "min" | "max").then_some((kind == "min", measure))
         });
         let (required, measure) = kind.ok_or_else(|| unknown_field("rollover_conditions", name))?;
+        if name == "max_size" {
+            let text = "Use of the [max_size] rollover condition has been deprecated in favour of the \
+                        [max_primary_shard_size] condition and will be removed in a later version";
+            warn(text.into());
+        }
         let text = java_text(value);
         let limit = match measure {
             Measure::Age => parse_time(name, &text)?,

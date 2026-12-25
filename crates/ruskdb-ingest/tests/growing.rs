@@ -162,6 +162,69 @@ async fn a_mapping_only_grows_so_far() {
     assert_eq!(found(&cluster, json!({ "match_all": {} })).await, ["1", "3", "4"]);
 }
 
+/// Whatever becomes a field and whatever does not, every document is kept and
+/// says which of its fields cannot be searched.
+#[tokio::test(flavor = "multi_thread")]
+async fn fields_beyond_the_limit_are_left_out() {
+    let small = |limit: &str| {
+        let mut small = config(json!({ "properties": { "n": { "type": "long" } } }));
+        small.settings.insert("mapping.total_fields.limit".into(), limit.into());
+        small.settings.insert("mapping.total_fields.ignore_dynamic_beyond_limit".into(), "true".into());
+        small
+    };
+    // One document, and what is made of it with room for so many fields.
+    for (limit, document, fields, ignored) in [
+        ("2", json!({ "a": 1, "b": 2 }), vec!["a"], vec!["b"]),
+        ("2", json!({ "a": "text" }), vec![], vec!["a"]),
+        ("3", json!({ "a": "text", "b": 1 }), vec!["a"], vec!["b"]),
+        ("3", json!({ "o": { "x": 1, "y": 2 }, "p": 1 }), vec!["o"], vec!["o.y", "p"]),
+        ("2", json!({ "o": { "x": 1 }, "p": 1 }), vec!["o"], vec!["o.x", "p"]),
+        ("3", json!({ "a.b.c": 1 }), vec!["a"], vec!["a.b.c"]),
+        ("1", json!({ "a": null, "b": [], "o": [{ "x": 1 }, { "y": "z" }] }), vec![], vec!["o"]),
+        ("0", json!({ "n": 5, "a": 1 }), vec![], vec!["a"]),
+    ] {
+        let cluster = TestCluster::new();
+        cluster.create_index(small(limit)).await;
+        let mut document = document;
+        document["_id"] = "1".into();
+        write(&cluster, std::slice::from_ref(&document)).await;
+        let mapping = mapping(&cluster).await;
+        let names = mapping["properties"].as_object().unwrap().keys();
+        assert_eq!(names.filter(|name| *name != "n").collect::<Vec<_>>(), fields, "{document}");
+        for path in ["a", "b", "o", "p", "o.x", "o.y", "a.b", "a.b.c"] {
+            let listed = !found(&cluster, json!({ "term": { "_ignored": path } })).await.is_empty();
+            assert_eq!(listed, ignored.contains(&path), "{path} of {document}");
+        }
+    }
+
+    // Nodes and documents that compete for the last places.
+    let a = TestCluster::new();
+    a.create_index(small("20")).await;
+    let b = TestCluster::on(a.storage.clone(), |_| {});
+    let name = |document: usize, field: usize| format!("f{}", (document * 7 + field * 3) % 40);
+    let documents: Vec<Value> = (0..60)
+        .map(|document| {
+            let fields = (0..5).map(|field| (name(document, field), json!(field)));
+            let id = ("_id".to_string(), json!(document.to_string()));
+            Value::Object(fields.chain([id]).collect())
+        })
+        .collect();
+    futures::join!(write(&a, &documents[..30]), write(&b, &documents[30..]));
+    let mapping = a.metastore.refresh("things").await.unwrap().config.mapping.clone();
+    assert_eq!(mapping.num_fields(), 20);
+    for (id, document) in documents.iter().enumerate() {
+        for field in document.as_object().unwrap().keys().filter(|key| *key != "_id") {
+            let id = json!({ "ids": { "values": [id.to_string()] } });
+            let with = |query: Value| json!({ "bool": { "filter": [id, query] } });
+            let query = match mapping.properties.contains_key(field) {
+                true => json!({ "exists": { "field": field } }),
+                false => json!({ "term": { "_ignored": field } }),
+            };
+            assert_eq!(found(&a, with(query)).await.len(), 1, "{field} of {document}");
+        }
+    }
+}
+
 /// The outcomes of a batch, with the reason of each error.
 async fn outcomes(cluster: &TestCluster, docs: &[Value]) -> Vec<(Outcome, String)> {
     let items = cluster.ingest_docs("things", docs).await.unwrap();

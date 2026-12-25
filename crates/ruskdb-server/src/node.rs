@@ -18,6 +18,7 @@ use crate::cluster::Transient;
 use crate::counters::AllCounters;
 use crate::identity::Identity;
 use crate::templates::Content;
+use crate::warnings;
 
 #[derive(Debug, Clone)]
 pub struct NodeConfig {
@@ -166,7 +167,16 @@ impl Node {
         self.check_aliases(&config, &aliases)?;
         let manifest = self.metastore.create_index(config).await?;
         self.settle_aliases(&manifest, &aliases).await?;
-        tracing::info!(index = %manifest.config.name, "index created");
+        let config = &manifest.config;
+        tracing::info!(index = %config.name, "index created");
+        warnings::about_dots(settings::provided_name(config));
+        if config.name.starts_with('.') && !config.is_hidden() {
+            warnings::warn(format!(
+                "index name [{}] starts with a dot '.', in the next major version, index names starting with a \
+                 dot are reserved for hidden indices and system indices",
+                config.name
+            ));
+        }
         Ok(manifest)
     }
 

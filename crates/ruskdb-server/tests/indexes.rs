@@ -46,6 +46,20 @@ impl Api {
         (status, String::from_utf8(bytes.to_vec()).unwrap())
     }
 
+    /// What a request is warned of.
+    async fn warnings(&self, method: &str, path: &str, body: Value, headers: &[(&str, &str)]) -> Vec<String> {
+        let mut request = Request::builder().method(method).uri(path);
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let request = request.body(Body::from(body.to_string())).unwrap();
+        let response = self.router.clone().oneshot(request).await.unwrap();
+        assert!(response.status().is_success(), "{method} {path}: {response:?}");
+        let told = response.headers().get_all("warning").iter();
+        told.map(|told| told.to_str().unwrap().split_once(" \"").unwrap().1.trim_end_matches('"').into())
+            .collect()
+    }
+
     async fn call(&self, method: &str, path: &str, body: Value) -> (u16, Value) {
         let body = if body.is_null() { String::new() } else { body.to_string() };
         let (status, text) = self.text(method, path, body).await;
@@ -1231,4 +1245,88 @@ async fn copies_of_an_index_are_of_their_own() {
     }
     assert_eq!(api.call("HEAD", "/x", Value::Null).await.0, 404);
     assert_eq!(api.get("/_alias/g").await, json!({ "to": { "aliases": { "g": {} } } }));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn names_that_start_with_a_dot() {
+    let api = Api::new();
+    let first = |name: &str| {
+        format!(
+            "Index [{name}] name begins with a dot (.), which is deprecated, and will not be allowed in a future \
+             Elasticsearch version."
+        )
+    };
+    let second = |name: &str| {
+        format!(
+            "index name [{name}] starts with a dot '.', in the next major version, index names starting with a \
+             dot are reserved for hidden indices and system indices"
+        )
+    };
+    let hidden = json!({ "settings": { "hidden": true } });
+    let product = ("x-elastic-product-origin", "kibana");
+    assert_eq!(api.warnings("PUT", "/.hidden", hidden.clone(), &[]).await, [first(".hidden")]);
+    assert!(api.warnings("PUT", "/.theirs", hidden, &[product]).await.is_empty());
+    let document = json!({ "a": 1 });
+    let told = api.warnings("PUT", "/.shown/_doc/1", document.clone(), &[]).await;
+    assert_eq!(told, [first(".shown"), second(".shown")]);
+    assert!(api.warnings("PUT", "/.shown/_doc/2", document.clone(), &[]).await.is_empty());
+    let lines = "{\"index\":{\"_index\":\"...\"}}\n{\"a\":1}\n";
+    api.text("POST", "/_bulk", lines).await;
+    api.ok("PUT", "/plain/_doc/1", document).await;
+
+    // Only hidden ones are passed over, and patterns with a dot find these.
+    for (pattern, expected) in [
+        ("*", &["...", ".shown", "plain"][..]),
+        (".*", &["...", ".hidden", ".shown", ".theirs"]),
+        ("*h*", &[".shown"]),
+        (".s*,p*", &[".shown", "plain"]),
+        ("_all", &["...", ".shown", "plain"]),
+    ] {
+        let found = api.get(&format!("/{pattern}/_settings")).await;
+        assert_eq!(found.as_object().unwrap().keys().collect::<Vec<_>>(), expected, "{pattern}");
+    }
+    for name in [".", "..", "%2e%2e", ".%2f..", "..%5c"] {
+        assert_eq!(api.call("PUT", &format!("/{name}"), Value::Null).await.0 / 100, 4, "{name}");
+    }
+
+    // Another node finds the same, and all of it can go again.
+    let folders = api.node.storage.list("indexes", None).await.unwrap();
+    assert!(folders.iter().all(|object| !object.path.contains("/.")), "{folders:?}");
+    for name in ["...", ".hidden", ".shown", ".theirs", "plain"] {
+        assert!(api.get("/_cat/indices?expand_wildcards=all&format=json").await.to_string().contains(name));
+        api.ok("DELETE", &format!("/{name}"), Value::Null).await;
+    }
+    assert_eq!(api.get("/*/_settings?expand_wildcards=all").await, json!({}));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn requests_are_told_what_is_out_of_date() {
+    let api = Api::new();
+    let twice = json!({ "dynamic_templates": [
+        { "a": { "mapping": { "type": "keyword" } } }, { "a": { "mapping": { "type": "long" } } },
+    ] });
+    let doubled = |place: &str| {
+        format!(
+            "Dynamic template [a] in {place} is defined more than once. It is not defined which of the duplicate \
+             definitions takes effect. Defining multiple dynamic templates with the same name will be rejected \
+             in a future version."
+        )
+    };
+    let content = json!({ "template": { "mappings": twice } });
+    let index_template = json!({ "index_patterns": ["x*", ".y*"], "template": { "mappings": twice } });
+    let told = api.warnings("PUT", "/_component_template/c", content, &[]).await;
+    assert_eq!(told, [doubled("template [c]")]);
+    let told = api.warnings("PUT", "/_index_template/t", index_template, &[]).await;
+    assert!(told.len() == 2 && told[0].starts_with("Index [.y*]"), "{told:?}");
+    assert_eq!(told[1], doubled("template [t]"));
+    api.ok("PUT", "/i", json!({ "aliases": { "w": {} } })).await;
+    assert_eq!(api.warnings("PUT", "/i/_mapping", twice, &[]).await, [doubled("index [i]")]);
+    for path in ["/_component_template/c", "/_index_template", "/_template/*"] {
+        assert!(api.warnings("GET", path, Value::Null, &[]).await.is_empty(), "{path}");
+        let told = api.warnings("GET", &format!("{path}?local=true"), Value::Null, &[]).await;
+        assert!(told.len() == 1 && told[0].starts_with("the [?local] query parameter"), "{path}: {told:?}");
+    }
+    let conditions = json!({ "conditions": { "max_size": "1gb" } });
+    let told = api.warnings("POST", "/w/_rollover?dry_run=true", conditions, &[]).await;
+    assert!(told.len() == 1 && told[0].starts_with("Use of the [max_size]"), "{told:?}");
 }

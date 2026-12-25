@@ -162,6 +162,7 @@ pub fn router(node: Node) -> Router {
         .route("/_cache/clear", post(maintain::clear_cache_all))
         .route("/{index}/_cache/clear", post(maintain::clear_cache))
         .layer(axum::middleware::from_fn(shape::shape))
+        .layer(axum::middleware::from_fn(crate::warnings::tell))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         // Bodies sent with `Content-Encoding: gzip` or `zstd`. JSON shrinks
         // about tenfold, which matters when the client's uplink is the
