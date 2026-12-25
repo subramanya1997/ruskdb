@@ -145,7 +145,7 @@ fn about(node: &Node, list: &str, describe: impl FnOnce() -> Result<Value>) -> R
 /// Parts of what there is to know about a node. For those with `false` there
 /// is nothing here to tell.
 const PARTS: &[(&str, bool)] = &[
-    ("aggregations", false),
+    ("aggregations", true),
     ("http", true),
     ("indices", false),
     ("ingest", true),
@@ -211,6 +211,10 @@ fn describe(node: &Node, parts: &str, params: &Params) -> Value {
     if wants("ingest") {
         let processors: Vec<Value> = ruskdb_pipeline::names().map(|name| json!({ "type": name })).collect();
         out["ingest"] = json!({ "processors": processors });
+    }
+    if wants("aggregations") {
+        let kinds = ruskdb_search::aggregations();
+        out["aggregations"] = kinds.map(|(kind, types)| (kind, json!({ "types": types }))).collect();
     }
     if wants("plugins") {
         out["plugins"] = json!([]);

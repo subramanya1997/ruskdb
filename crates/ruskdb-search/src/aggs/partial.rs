@@ -7,7 +7,7 @@ use ruskdb_common::Result;
 use ruskdb_script::Sent;
 use serde::{Deserialize, Serialize};
 
-use super::metric::{digest, hdr, matrix, sketch, stats, strings, top, weighted};
+use super::metric::{digest, geo, hdr, matrix, sketch, stats, strings, top, weighted};
 use super::tree::Level;
 use super::value::Key;
 
@@ -21,6 +21,7 @@ pub(crate) enum Partial {
     Digest(Box<digest::Digest>),
     Hdr(Box<hdr::Histogram>),
     Matrix(Box<matrix::Matrix>),
+    Places(Box<geo::Places>),
     Strings(Box<strings::Strings>),
     Top(Box<top::Top>),
     /// What the scripts of a metric made of each segment.
@@ -110,6 +111,7 @@ impl Partial {
             | Partial::Weighted(_)
             | Partial::Sketch(_)
             | Partial::Digest(_)
+            | Partial::Places(_)
             | Partial::Hdr(_)
             | Partial::Strings(_)
             | Partial::Top(_)

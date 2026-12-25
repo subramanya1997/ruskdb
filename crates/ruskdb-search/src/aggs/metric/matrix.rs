@@ -8,7 +8,7 @@ use super::or_null;
 use crate::aggs::answer::{Answer, Finishing, object};
 use crate::aggs::block::{Block, Collector, Lease, Subs};
 use crate::aggs::column::{Column, Fetched};
-use crate::aggs::options::{Options, refused};
+use crate::aggs::options::{Options, refused, token, unparsable};
 use crate::aggs::partial::{Partial, parts, scaled};
 use crate::aggs::source::{Accepts, Binding, Source, Values};
 use crate::aggs::tree::{Agg, Aggregation, Bound, Level, Numbers, Segment};
@@ -45,7 +45,13 @@ pub(crate) struct Matrix {
 }
 
 impl MatrixStats {
-    pub fn parse(options: &Options<'_>) -> Result<Self> {
+    pub fn parse(name: &str, options: &Options<'_>) -> Result<Self> {
+        if let Some(script) = options.get("script") {
+            return Err(unparsable(format!(
+                "Unexpected token {} [script] in [{name}]. Multi-field aggregations do not support scripts.",
+                token(script)
+            )));
+        }
         let names = match options.get("fields") {
             Some(Value::Array(names)) => names.iter().map(Value::as_str).collect::<Option<Vec<_>>>(),
             Some(Value::String(name)) => Some(vec![name.as_str()]),

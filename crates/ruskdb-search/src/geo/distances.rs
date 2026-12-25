@@ -44,6 +44,17 @@ impl PartialEq for Measure {
     }
 }
 
+/// The metres between a place and a point as a column holds it.
+#[inline]
+pub(crate) fn distance(origin: &Origin, held: i64, is_plane: bool) -> f64 {
+    let point = Point::of_held(held);
+    if is_plane {
+        let origin = origin.point();
+        return plane_distance(origin.lat, origin.lon, point.lat, point.lon);
+    }
+    origin.metres_to(point)
+}
+
 /// The distances of the documents of a segment.
 pub(crate) struct Distances {
     points: Points,
@@ -103,15 +114,7 @@ impl Distances {
     }
 
     fn between(&self, origin: &Origin, held: i64) -> f64 {
-        let point = Point::of_held(held);
-        let metres = match self.is_plane {
-            false => origin.metres_to(point),
-            true => {
-                let origin = origin.point();
-                plane_distance(origin.lat, origin.lon, point.lat, point.lon)
-            }
-        };
-        metres / self.unit
+        distance(origin, held, self.is_plane) / self.unit
     }
 
     fn of_several(&self, doc: DocId) -> Option<f64> {

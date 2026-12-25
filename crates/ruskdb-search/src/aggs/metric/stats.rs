@@ -225,6 +225,12 @@ impl Aggregation for StatsAgg {
             _ => Stats::default(),
         };
         let format = &finishing.shape(agg).format;
+        if let (Want::Stats | Want::Extended, Format::Date(date), true) = (self.want, format, stats.count > 0)
+        {
+            for name in ["min", "max", "avg", "sum"] {
+                date.check(name, stats.number(name, self.sigma).unwrap_or(f64::NAN))?;
+            }
+        }
         let kind = self.want.name();
         Ok(match self.want {
             Want::Count => {

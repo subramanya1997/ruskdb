@@ -58,7 +58,7 @@ impl Part {
         };
         let held = column.held();
         let (by, values) = match held.is_date() {
-            true => (By::Millis(held.whole(least)), (held.whole(most) - held.whole(least)) as u64),
+            true => (By::Millis(held.whole(least)), held.whole(most).wrapping_sub(held.whole(least)) as u64),
             false => (By::Raw(least), most - least),
         };
         Self::new(column, by, values.saturating_add(1))
@@ -124,7 +124,7 @@ impl Part {
             By::Raw(first) => raws.for_each(|raw| *raw -= first),
             By::Millis(first) => {
                 let held = self.column.held();
-                raws.for_each(|raw| *raw = (held.whole(*raw) - first) as u64);
+                raws.for_each(|raw| *raw = held.whole(*raw).wrapping_sub(*first) as u64);
             }
             By::Listed(_, places) => {
                 raws.for_each(|raw| *raw = places.get(raw).copied().unwrap_or_default().into());
@@ -166,7 +166,9 @@ impl Part {
             By::Raw(first) => {
                 self.column.keys(&values.iter().map(|value| value + first).collect::<Vec<_>>())?
             }
-            By::Millis(first) => values.iter().map(|value| Key::Long(first + *value as i64)).collect(),
+            By::Millis(first) => {
+                values.iter().map(|value| Key::Long(first.wrapping_add(*value as i64))).collect()
+            }
             By::Listed(raws, _) => {
                 self.column.keys(&values.iter().map(|value| raws[*value as usize]).collect::<Vec<_>>())?
             }
