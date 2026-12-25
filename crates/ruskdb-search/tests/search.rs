@@ -206,11 +206,11 @@ async fn sorting_by_each_field_type_with_missing_values_last() {
 
     // Sort values are reported, dates in epoch milliseconds.
     let response = c.search("books", json!({ "sort": [{ "published": "asc" }], "size": 1 })).await.unwrap();
-    assert_eq!(response.hits[0].sort, Some(json!(-302_486_400_000i64)));
+    assert_eq!(response.hits[0].sort, [json!(-302_486_400_000i64)]);
     assert_eq!(response.hits[0].score, None);
 
     let in_print = c.search("books", json!({ "sort": [{ "in_print": "desc" }], "size": 9 })).await.unwrap();
-    let values: Vec<Value> = in_print.hits.into_iter().map(|hit| hit.sort.unwrap()).collect();
+    let values: Vec<Value> = in_print.hits.into_iter().map(|hit| hit.sort[0].clone()).collect();
     assert!(values.windows(2).all(|pair| pair[0].as_i64() >= pair[1].as_i64()), "{values:?}");
 
     for bad in [json!([{ "title": "asc" }]), json!([{ "nope": "asc" }])] {
@@ -249,15 +249,15 @@ async fn source_is_returned_verbatim_or_omitted() {
     let source: Value = serde_json::from_str(response.hits[0].source.as_ref().unwrap().get()).unwrap();
     assert_eq!(source["title"], "Dune the desert planet");
     assert!(source.get("_id").is_none());
-    let json = response.to_json("books");
+    let json = response.to_json();
     assert_eq!(json["hits"]["hits"][0]["_source"]["year"], 1965);
     assert_eq!(json["hits"]["total"]["value"], 1);
-    assert_eq!(json["_shards"]["total"], 3);
+    assert_eq!(json["_shards"]["total"], 1);
 
     let without =
         c.search("books", json!({ "query": { "term": { "_id": "dune" } }, "_source": false })).await.unwrap();
     assert!(without.hits[0].source.is_none());
-    assert!(without.to_json("books")["hits"]["hits"][0].get("_source").is_none());
+    assert!(without.to_json()["hits"]["hits"][0].get("_source").is_none());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -468,7 +468,7 @@ async fn results_match_a_brute_force_scan_on_generated_data() {
 
     // The newest ten documents, by timestamp, are exactly the last ten ingested.
     let newest = c.search("logs", json!({ "sort": [{ "ts": "desc" }], "size": 10 })).await.unwrap();
-    let got: Vec<i64> = newest.hits.iter().map(|h| h.sort.as_ref().unwrap().as_i64().unwrap()).collect();
+    let got: Vec<i64> = newest.hits.iter().map(|h| h.sort[0].as_i64().unwrap()).collect();
     let want: Vec<i64> = all.iter().rev().take(10).map(|d| d["ts"].as_i64().unwrap()).collect();
     assert_eq!(got, want);
 
@@ -565,8 +565,7 @@ async fn field_sorts_match_a_brute_force_sort() {
                     )
                     .await
                     .unwrap();
-                let got: Vec<f64> =
-                    response.hits.iter().map(|h| h.sort.as_ref().unwrap().as_f64().unwrap()).collect();
+                let got: Vec<f64> = response.hits.iter().map(|h| h.sort[0].as_f64().unwrap()).collect();
                 let want: Vec<f64> = expected.iter().skip(from).take(size).copied().collect();
                 assert_eq!(got, want, "{query} sorted by {field} {order} from {from}");
                 assert_eq!(response.total as usize, expected.len(), "{query}");
@@ -584,21 +583,21 @@ async fn newest_documents_read_one_split_however_many_exist() {
     assert_eq!(response.total, 3000, "the total still covers every split");
     assert_eq!((response.stats.splits_total, response.stats.splits_searched), (6, 1));
     assert_eq!(response.stats.splits_opened, 1);
-    let got: Vec<i64> = response.hits.iter().map(|h| h.sort.as_ref().unwrap().as_i64().unwrap()).collect();
+    let got: Vec<i64> = response.hits.iter().map(|h| h.sort[0].as_i64().unwrap()).collect();
     let want: Vec<i64> = all.iter().rev().take(10).map(|d| d["ts"].as_i64().unwrap()).collect();
     assert_eq!(got, want);
 
     // Oldest first reads the oldest split instead.
     let oldest = c.search("logs", json!({ "sort": [{ "ts": "asc" }], "size": 5 })).await.unwrap();
     assert_eq!(oldest.stats.splits_searched, 1);
-    assert_eq!(oldest.hits[0].sort, Some(json!(all[0]["ts"].as_i64().unwrap())));
+    assert_eq!(oldest.hits[0].sort, [json!(all[0]["ts"].as_i64().unwrap())]);
 
     // A page deeper than one split reads as many splits as it needs, no more.
     let deep =
         c.search("logs", json!({ "sort": [{ "ts": "desc" }], "from": 600, "size": 10 })).await.unwrap();
     assert!((2..6).contains(&deep.stats.splits_searched), "{}", deep.stats.splits_searched);
     let want: Vec<i64> = all.iter().rev().skip(600).take(10).map(|d| d["ts"].as_i64().unwrap()).collect();
-    let got: Vec<i64> = deep.hits.iter().map(|h| h.sort.as_ref().unwrap().as_i64().unwrap()).collect();
+    let got: Vec<i64> = deep.hits.iter().map(|h| h.sort[0].as_i64().unwrap()).collect();
     assert_eq!(got, want);
 }
 
@@ -919,6 +918,29 @@ async fn preloaded_splits_answer_without_touching_storage() {
         .unwrap();
     assert_eq!(search.prewarm("books").await.unwrap(), 1);
     assert!(matches!(search.prewarm("missing").await, Err(Error::NotFound(_))));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cold_hits_take_turns_at_waiting_for_the_bucket() {
+    use ruskdb_search::{SearchConfig, SearchRequest, SearchService};
+    let writer = library().await;
+    let docs: Vec<Value> = (0..40).map(|n| json!({ "_id": n.to_string(), "title": "the many" })).collect();
+    writer.ingest_docs("books", &docs).await.unwrap();
+    // Without local copies, so every hit is read from the bucket.
+    let config = SearchConfig { max_remote_fetches: 2, ..Default::default() };
+    let search = SearchService::new(writer.storage.clone(), writer.metastore.clone(), config);
+    writer.storage.clear_cache();
+    // Versions are read from each split and take turns as well.
+    let request = json!({ "size": 100, "version": true, "query": { "match": { "title": "the" } } });
+    let request = SearchRequest::from_json(&request).unwrap();
+    let searches = futures::future::join_all((0..3).map(|_| search.search("books", &request)));
+    let answers = tokio::time::timeout(std::time::Duration::from_secs(60), searches).await;
+    for response in answers.expect("no search waits for a turn that never comes") {
+        let response = response.unwrap();
+        assert!(response.hits.len() > 40);
+        assert_eq!(response.hits.len() as u64, response.total);
+        assert!(response.hits.iter().all(|hit| hit.version == Some(1) && hit.source.is_some()));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -28,8 +28,8 @@ use tantivy::query::{EmptyQuery, Query};
 use tantivy::schema::Field;
 use tantivy::tokenizer::{TextAnalyzer, TokenizerManager};
 
-pub(crate) use self::options::{Fuzziness, scalar_text};
-use self::options::{ON_SHARDS, Options, illegal, not_yet, token, unfit, unreadable};
+pub(crate) use self::options::{Fuzziness, ON_SHARDS, scalar_text};
+use self::options::{Options, illegal, not_yet, token, unfit, unreadable};
 use self::pattern::boosted;
 
 /// Clauses in all of a query, and words a pattern may stand for where each
@@ -134,17 +134,6 @@ pub struct Built {
 impl Built {
     pub fn everything() -> Self {
         Self { query: Box::new(tantivy::query::AllQuery), named: Vec::new() }
-    }
-}
-
-/// An error in a query, with the index it does not suit.
-pub(crate) fn in_search(error: Error, index: &str, uuid: &str) -> Error {
-    match error {
-        Error::Problem(problem) if problem.kind == ON_SHARDS => match problem.cause {
-            Some(cause) => cause.in_search(index, uuid).into(),
-            None => Error::Problem(problem),
-        },
-        other => other,
     }
 }
 

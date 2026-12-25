@@ -13,6 +13,28 @@ pub(crate) const DATE_FORMAT: &str = "strict_date_optional_time||epoch_millis";
 /// The same for those that hold nanoseconds: here a time has to be whole.
 pub(crate) const DATE_NANOS_FORMAT: &str = "strict_date_optional_time_nanos||epoch_millis";
 
+/// Reads a number with a fraction as Java does: in hexadecimal it is refused,
+/// though.
+pub(crate) fn parse_double(text: &str) -> Option<f64> {
+    let text = text.trim();
+    let (negative, number) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text.strip_prefix('+').unwrap_or(text)),
+    };
+    // Rust also reads "inf" and "nan", in any case.
+    let size = match number {
+        "NaN" => f64::NAN,
+        "Infinity" => f64::INFINITY,
+        _ => {
+            let digits = number.strip_suffix(['f', 'F', 'd', 'D']).unwrap_or(number);
+            let numeric = |b: u8| b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E' | b'+' | b'-');
+            let starts = digits.starts_with(|c: char| c.is_ascii_digit() || c == '.');
+            digits.parse().ok().filter(|_| starts && digits.bytes().all(numeric))?
+        }
+    };
+    Some(if negative { -size } else { size })
+}
+
 /// A value as it is indexed.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Scalar {
@@ -39,9 +61,9 @@ pub struct Reading {
     /// nanoseconds, if that does not depend on the format. So it was in
     /// older indexes.
     pub date_unit: Option<i64>,
-    /// Whether a range may end beyond the whole numbers of the type. So it
-    /// was in older indexes.
-    pub any_bound: bool,
+    /// An older index: whole numbers may have blanks around them, and a range
+    /// may end beyond those of the type.
+    pub lenient: bool,
 }
 
 fn end(scalar: Scalar, inclusive: bool) -> Bound<Scalar> {
@@ -125,6 +147,7 @@ impl Reading {
     }
 
     fn number(&self, value: &Value) -> Result<Option<Scalar>, String> {
+        let whole = self.field_type != FieldType::Double;
         let text;
         let given = match value {
             Value::Number(n) => Given::of(n),
@@ -135,8 +158,8 @@ impl Reading {
                 if s.is_empty() {
                     return Ok(None);
                 }
-                text = s.trim();
-                Given::parse(text).ok_or_else(|| format!("For input string: \"{s}\""))?
+                text = if whole && !self.lenient { s } else { s.trim() };
+                Given::parse(text, whole).ok_or_else(|| format!("For input string: \"{s}\""))?
             }
             Value::Bool(_) => return Err("Current token (VALUE_BOOLEAN) not numeric".into()),
             _ => return Err("Cannot parse object as number".into()),
@@ -151,6 +174,11 @@ impl Reading {
             let held = self.round(number);
             if !held.is_finite() {
                 let name = self.kind.name();
+                let number = match number {
+                    n if n == f64::INFINITY => "Infinity".into(),
+                    n if n == f64::NEG_INFINITY => "-Infinity".into(),
+                    n => n.to_string(),
+                };
                 return Err(format!("[{name}] supports only finite values, but got [{number}]"));
             }
             return Ok(Scalar::Double(held));
@@ -195,7 +223,7 @@ impl Reading {
     fn given(&self, value: &Value) -> Result<Given, String> {
         match value {
             Value::Number(n) => Some(Given::of(n)),
-            Value::String(s) => Given::parse(s.trim()),
+            Value::String(s) => Given::parse(s.trim(), self.field_type != FieldType::Double),
             _ => None,
         }
         .ok_or_else(|| format!("For input string: \"{}\"", java_text(value)))
@@ -257,7 +285,7 @@ impl Reading {
             Kind::Byte | Kind::Short => (i32::MIN.into()..=i32::MAX.into(), "an integer"),
             _ => (limits.clone(), self.article_name()),
         };
-        if !asked.contains(&n) && !self.any_bound && self.field_type != FieldType::UnsignedLong {
+        if !asked.contains(&n) && !self.lenient && self.field_type != FieldType::UnsignedLong {
             return Err(format!("Value [{}] is out of range for {name}", java_text(value)));
         }
         let n = match (exact && !inclusive, upper) {
@@ -340,23 +368,16 @@ impl Given {
         }
     }
 
-    fn parse(text: &str) -> Option<Self> {
+    fn parse(text: &str, whole: bool) -> Option<Self> {
         if let Ok(n) = text.parse() {
             return Some(Self::Signed(n));
         }
         if let Ok(n) = text.parse() {
             return Some(Self::Unsigned(n));
         }
-        // Rust also reads "inf" and "nan", in any case.
-        let numeric =
-            text.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E' | b'+' | b'-'));
-        match text {
-            "NaN" => Some(Self::Float(f64::NAN)),
-            "Infinity" => Some(Self::Float(f64::INFINITY)),
-            "-Infinity" => Some(Self::Float(f64::NEG_INFINITY)),
-            _ if numeric => text.parse().ok().map(Self::Float),
-            _ => None,
-        }
+        // Those of whole numbers have no blanks and no letter for the type.
+        let is_plain = !text.ends_with(['f', 'F', 'd', 'D']) && text.trim() == text;
+        parse_double(text).filter(|_| is_plain || !whole).map(Self::Float)
     }
 
     fn as_f64(self) -> f64 {
@@ -412,7 +433,7 @@ mod tests {
             scaling_factor: 100.0,
             format: DateFormat::parse_pattern(DATE_FORMAT).unwrap(),
             date_unit: None,
-            any_bound: false,
+            lenient: false,
         }
     }
 
@@ -518,7 +539,7 @@ mod tests {
                 assert!(within(Kind::Long, end, value.clone(), &all).is_err(), "{end} {value}");
             }
         }
-        let long = Reading { any_bound: true, ..reading(Kind::Long) };
+        let long = Reading { lenient: true, ..reading(Kind::Long) };
         assert_eq!(long.bound(&json!(1e39), false, false), Ok(None));
         assert_eq!(long.bound(&json!(1e39), true, true), Ok(Some(Bound::Included(Scalar::Long(i64::MAX)))));
         // Numbers without a sign are not held to their limits.

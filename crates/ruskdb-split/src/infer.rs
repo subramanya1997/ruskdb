@@ -13,6 +13,7 @@ use serde_json::{Map, Value, json};
 
 use crate::document::{not_an_object, unreadable};
 use crate::mapper::{DocMapper, ignores_malformed, reading};
+use crate::values::parse_double;
 
 /// Strings in one of these formats are dates, unless the mapping says
 /// otherwise.
@@ -154,10 +155,7 @@ const RULES: &[&str] = &[
 pub(crate) fn check_templates(config: &IndexConfig) -> Result<()> {
     let templates = config.mapping.options.get("dynamic_templates").and_then(Value::as_array);
     for template in templates.into_iter().flatten() {
-        check_template(config, template).map_err(|cause| {
-            let reason = format!("Failed to parse mapping: {}", cause.reason);
-            Problem::bad("mapper_parsing_exception", reason).because(cause)
-        })?;
+        check_template(config, template)?;
     }
     Ok(())
 }
@@ -213,6 +211,7 @@ fn check_template(config: &IndexConfig, template: &Value) -> Result<(), Problem>
         }
         let field = FieldMapping::defined(&format!("__dynamic__{name}"), mapping).map_err(as_problem)?;
         let alone = IndexConfig {
+            name: config.name.clone(),
             format: config.format,
             settings: config.settings.clone(),
             analysis: config.analysis.clone(),
@@ -233,13 +232,19 @@ fn check_template(config: &IndexConfig, template: &Value) -> Result<(), Problem>
     let reason = format!(
         "dynamic template [{name}] has invalid content [{}], attempted to validate it with the following \
          match_mapping_type: [{}]",
-        Value::Object(rule.clone()),
+        written(rule),
         types.join(", ")
     );
     Err(illegal(reason).because(why))
 }
 
-fn as_problem(error: Error) -> Problem {
+/// A dynamic template in the order in which Elasticsearch writes it.
+fn written(rule: &Map<String, Value>) -> String {
+    let said = RULES.iter().filter_map(|key| rule.get(*key).map(|value| format!("\"{key}\":{value}")));
+    format!("{{{}}}", said.collect::<Vec<_>>().join(","))
+}
+
+pub(crate) fn as_problem(error: Error) -> Problem {
     match error {
         Error::Problem(problem) => *problem,
         error => Problem::bad("illegal_argument_exception", error.to_string()),
@@ -317,9 +322,7 @@ impl Inference {
             _ => return ("object", FieldMapping::new(Kind::Object)),
         };
         // Numbers are not taken for dates, although many formats would.
-        // `NaN` is a number in Java, but `nan` is a word.
-        let double =
-            text.parse::<f64>().is_ok_and(|n| n.is_finite() || matches!(text.as_str(), "NaN" | "Infinity"));
+        let double = parse_double(text).is_some();
         let long = text.parse::<i64>().is_ok();
         if self.numeric_detection && long {
             return ("long", FieldMapping::new(Kind::Long));
