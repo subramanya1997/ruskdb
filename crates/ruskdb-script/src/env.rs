@@ -5,13 +5,14 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+use ruskdb_common::Cause;
 use serde_json::Value as Json;
 
 use crate::context::{Context, Global, Globals};
 use crate::cycles;
 use crate::docs::{Host, Lookup, Values};
 use crate::error::{
-    Cause, CompileError, Exception, Excerpts, NOWHERE, Result as Ran, ScriptError, exception_name, pointer,
+    CompileError, Exception, Excerpts, NOWHERE, Result as Ran, ScriptError, exception_name, pointer,
 };
 use crate::ir::{Program, Uses};
 use crate::json;
@@ -36,6 +37,16 @@ impl Lang {
             Lang::Painless => "painless",
             Lang::Expression => "expression",
         }
+    }
+
+    /// What scripts in it can be for.
+    pub fn contexts(self) -> impl Iterator<Item = Context> {
+        let fits = move |context: &Context| self == Lang::Painless || crate::expression::runs_in(*context);
+        Context::ALL.iter().copied().filter(fits)
+    }
+
+    pub fn named(name: &str) -> Option<Lang> {
+        [Lang::Painless, Lang::Expression].into_iter().find(|lang| lang.name() == name)
     }
 }
 
@@ -325,6 +336,14 @@ impl<'h> Env<'h> {
     /// What the script made of `ctx`, as the text of a JSON object.
     pub fn ctx(&mut self) -> Result<String, Box<ScriptError>> {
         self.guarded(|vm| json::write(&vm.globals.subject.clone()))
+    }
+
+    /// The same for one member of `ctx`. None if there is no such member.
+    pub fn ctx_member(&mut self, name: &str) -> Result<Option<String>, Box<ScriptError>> {
+        self.guarded(|vm| match &vm.globals.subject {
+            Value::Map(ctx) => ctx.get_str(name).map(|member| json::write(&member)).transpose(),
+            _ => Ok(None),
+        })
     }
 
     /// `state` of a scripted aggregation.

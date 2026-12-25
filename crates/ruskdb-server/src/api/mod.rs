@@ -24,6 +24,7 @@ mod queries;
 mod resize;
 mod resolve;
 mod rollover;
+mod scripts;
 mod search;
 mod setting_rules;
 pub(crate) mod settings;
@@ -33,6 +34,7 @@ mod stats;
 mod tasks;
 mod templates;
 mod tree;
+mod update_body;
 
 use axum::extract::{DefaultBodyLimit, Request};
 use axum::middleware::Next;
@@ -186,6 +188,7 @@ pub fn router(node: Node) -> Router {
                 .post(templates::put_legacy_template)
                 .delete(templates::delete_legacy_template),
         )
+        .merge(about_scripts())
         .route("/_refresh", get(maintain::refresh_all).post(maintain::refresh_all))
         .route("/{index}/_refresh", get(maintain::refresh).post(maintain::refresh))
         .route("/_flush", get(maintain::flush_all).post(maintain::flush_all))
@@ -246,6 +249,18 @@ fn about_the_cluster() -> Router<Node> {
         .route("/_tasks/_cancel", post(tasks::cancel_all))
         .route("/_tasks/{id}", get(tasks::get))
         .route("/_tasks/{id}/_cancel", post(tasks::cancel))
+}
+
+fn about_scripts() -> Router<Node> {
+    Router::new()
+        .route("/_script_context", get(scripts::contexts))
+        .route("/_script_language", get(scripts::languages))
+        .route("/_scripts/painless/_execute", get(scripts::execute).post(scripts::execute))
+        .route(
+            "/_scripts/{id}",
+            get(scripts::get).put(scripts::put).post(scripts::put).delete(scripts::delete),
+        )
+        .route("/_scripts/{id}/{context}", put(scripts::put_for).post(scripts::put_for))
 }
 
 fn tables() -> Router<Node> {

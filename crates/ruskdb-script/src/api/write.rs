@@ -471,6 +471,20 @@ fn part(on: &Value, key: &str) -> Result {
     Ok(as_map(ctx).and_then(|ctx| ctx.get_str(key)).unwrap_or_default())
 }
 
+/// What a document that is about to be made does not have yet.
+fn later(on: &Value, key: &str) -> Result {
+    let Some(Metadata { ctx, class }) = on.as_obj() else {
+        return Err(wrong_class(on, ty::class(types::METADATA)));
+    };
+    match as_map(ctx).and_then(|ctx| ctx.get_str(key)) {
+        Some(value) => Ok(value),
+        None if *class == types::METADATA => {
+            Err(unsupported(format!("{} is unavailable for insert", &key[1..])))
+        }
+        None => Ok(Value::Null),
+    }
+}
+
 fn set_part(vm: &mut Vm, a: &[Value], key: &str) -> Result {
     let Some(Metadata { ctx, .. }) = a[0].as_obj() else {
         return Err(wrong_class(&a[0], ty::class(types::METADATA)));
@@ -480,7 +494,7 @@ fn set_part(vm: &mut Vm, a: &[Value], key: &str) -> Result {
 }
 
 fn whole(on: &Value, key: &str) -> Result {
-    match part(on, key)? {
+    match later(on, key)? {
         value if value.is_number() => Ok(Value::Long(value.to_i64())),
         Value::Null => Err(throw_bare(types::NULL_POINTER)),
         other => Err(class_cast(format!("Cannot cast {} to java.lang.Number", other.class_name()))),
@@ -492,13 +506,14 @@ fn common(members: Members<'_>) -> Members<'_> {
     members
         .method("String getIndex()", |_, a| part(&a[0], "_index"))
         .method("String getId()", |_, a| part(&a[0], "_id"))
-        .method("String getRouting()", |_, a| part(&a[0], "_routing"))
+        .method("String getRouting()", |_, a| later(&a[0], "_routing"))
         .method("long getVersion()", |_, a| whole(&a[0], "_version"))
 }
 
 fn with_operation(members: Members<'_>) -> Members<'_> {
     members.method("String getOp()", |_, a| part(&a[0], "op")).method("void setOp(String)", |vm, a| {
-        crate::ctx::check_operation(&a[1])?;
+        let new = part(&a[0], "_version")?.is_null();
+        crate::ctx::check_operation(vm.program.context, new, &a[1])?;
         set_part(vm, a, "op")
     })
 }

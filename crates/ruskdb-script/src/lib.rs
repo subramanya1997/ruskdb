@@ -68,6 +68,7 @@ mod parser;
 mod ready;
 mod record;
 mod regexes;
+mod request;
 mod text;
 mod time;
 mod types;
@@ -78,7 +79,11 @@ mod walk;
 pub use context::Context;
 pub use docs::{Column, FieldKind, Host, Values};
 pub use env::{Env, Lang, MAX_SOURCE, Script, State, Statistics, Summary, TermStats, Token, compile};
-pub use error::{Cause, Explained, Position, ScriptError};
+pub use error::{Explained, Position, ScriptError};
 pub use ir::Uses;
 pub use meter::Limits;
 pub use mustache::{Escape, Template};
+pub use request::{
+    Asked, CONTENT_TYPE, FOR_TEMPLATES, JSON_CONTENT, TEMPLATES, Which, check_options, check_stored,
+    compile_once,
+};

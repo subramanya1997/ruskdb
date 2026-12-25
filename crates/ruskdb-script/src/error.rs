@@ -1,7 +1,8 @@
 //! What goes wrong: exceptions thrown while a script runs, and the errors
 //! callers see, which carry what Elasticsearch's `script_exception` does.
 
-use serde_json::{Value as Json, json};
+use ruskdb_common::{Cause, Problem};
+use serde_json::json;
 
 use crate::types::ClassId;
 
@@ -121,6 +122,7 @@ pub struct Position {
     pub end: usize,
 }
 
+/// An exception as the errors of the server have it.
 impl From<&Exception> for Cause {
     fn from(thrown: &Exception) -> Cause {
         Cause {
@@ -128,25 +130,6 @@ impl From<&Exception> for Cause {
             reason: thrown.message.clone(),
             cause: thrown.cause.as_deref().map(|cause| Box::new(cause.into())),
         }
-    }
-}
-
-/// The exception behind a script error, named as Elasticsearch names it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Cause {
-    /// For example `illegal_argument_exception`.
-    pub kind: String,
-    pub reason: Option<String>,
-    pub cause: Option<Box<Cause>>,
-}
-
-impl Cause {
-    fn to_json(&self) -> Json {
-        let mut json = json!({ "type": self.kind, "reason": self.reason });
-        if let Some(cause) = &self.cause {
-            json["caused_by"] = cause.to_json();
-        }
-        json
     }
 }
 
@@ -172,34 +155,40 @@ impl ScriptError {
     pub fn is_compile_error(&self) -> bool {
         self.reason != "runtime error"
     }
+}
 
-    /// The error object as Elasticsearch writes it, without `root_cause`.
-    pub fn to_json(&self) -> Json {
-        if self.kind != "script_exception" {
-            return json!({ "type": self.kind, "reason": self.reason, "caused_by": self.cause.to_json() });
+/// As the server reports it.
+impl From<Box<ScriptError>> for Problem {
+    fn from(error: Box<ScriptError>) -> Problem {
+        let mut problem = Problem::bad(error.kind, error.reason);
+        if error.kind == "script_exception" {
+            problem = problem
+                .with("script_stack", error.script_stack)
+                .with("script", error.script)
+                .with("lang", error.lang);
         }
-        let mut json = json!({
-            "type": self.kind,
-            "reason": self.reason,
-            "script_stack": self.script_stack,
-            "script": self.script,
-            "lang": self.lang,
-        });
-        if let Some(at) = self.position {
-            json["position"] = json!({ "offset": at.offset, "start": at.start, "end": at.end });
+        if let Some(at) = error.position {
+            problem =
+                problem.with("position", json!({ "offset": at.offset, "start": at.start, "end": at.end }));
         }
-        if let Some(explained) = &self.explained {
-            json["to_string"] = explained.text.as_str().into();
+        if let Some(explained) = error.explained {
+            problem = problem.with("to_string", explained.text);
             for (name, class) in
-                [("painless_class", &explained.painless_class), ("java_class", &explained.java_class)]
+                [("painless_class", explained.painless_class), ("java_class", explained.java_class)]
             {
                 if let Some(class) = class {
-                    json[name] = class.as_str().into();
+                    problem = problem.with(name, class);
                 }
             }
         }
-        json["caused_by"] = self.cause.to_json();
-        json
+        problem.thrown = Some(Box::new(error.cause));
+        problem
+    }
+}
+
+impl From<Box<ScriptError>> for ruskdb_common::Error {
+    fn from(error: Box<ScriptError>) -> Self {
+        Problem::from(error).into()
     }
 }
 

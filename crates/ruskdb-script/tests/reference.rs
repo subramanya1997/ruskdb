@@ -10,7 +10,8 @@ use std::sync::LazyLock;
 
 use common::{Segment, file, lines};
 use regex::Regex;
-use ruskdb_script::{Cause, Context, Escape, Lang, Script, ScriptError, Template, Values, compile};
+use ruskdb_common::Cause;
+use ruskdb_script::{Context, Escape, Lang, Script, ScriptError, Template, Values, compile};
 use serde_json::{Value as Json, json};
 
 /// An error the way the files have it.

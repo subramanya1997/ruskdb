@@ -1,9 +1,10 @@
 //! Mustache templates, as search templates and `_render/template` use them.
 
+use ruskdb_common::Cause;
 use serde_json::Value as Json;
 
 use crate::cycles;
-use crate::error::{Cause, Result, ScriptError, Thrown, exception_name, null_pointer, throw};
+use crate::error::{Result, ScriptError, Thrown, exception_name, null_pointer, throw};
 use crate::json;
 use crate::map::MapKind;
 use crate::meter::{self, Limits};

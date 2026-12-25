@@ -7,6 +7,7 @@ mod glob;
 mod kind;
 mod mapping;
 mod routing;
+mod script;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
@@ -15,11 +16,12 @@ use std::fmt::Write;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-pub use error::{Error, FailedShard, Problem, Result};
+pub use error::{Cause, Error, FailedShard, Problem, Result};
 pub use glob::glob;
 pub use kind::{FieldType, Kind, mapping_error};
 pub use mapping::{Dynamic, FieldMapping, Leaf, METADATA, Mapping, java_text};
 pub use routing::Routing;
+pub use script::{ScriptSource, StoredScripts};
 
 /// The `analysis` section of index settings, in Elasticsearch's shape. The
 /// definitions are kept as written and built by `ruskdb-analysis`.
