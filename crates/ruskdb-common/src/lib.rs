@@ -35,7 +35,7 @@ pub use mapping::{
     DOC_COUNT, Dynamic, FieldMapping, Leaf, METADATA, Mapping, NewFields, Part, TIMESTAMP, arrange, java_text,
 };
 pub use mode::{IndexMode, MODE_FIELD};
-pub use names::only_a_name;
+pub use names::{is_blank, is_whitespace, only_a_name, path_of};
 pub use nested::NestedPath;
 pub use routing::Routing;
 pub use runtime::{is_runtime_type, settle_runtime};

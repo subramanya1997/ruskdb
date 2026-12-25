@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::kind::mapping_error;
-use crate::names::priority;
+use crate::names::{is_blank, path_of, priority};
 use crate::runtime::{script_text, settle_calculated};
 use crate::source::{merge_source, settle_source};
 use crate::{Error, FieldType, Kind, Problem, Result, features, vectors};
@@ -411,7 +411,7 @@ impl FieldMapping {
             }
         }
         for (key, field) in &self.properties {
-            if key.split('.').any(|part| part.trim().is_empty()) {
+            if key.split('.').any(is_blank) {
                 return refuse(format!("flattened field [{path}] cannot have a field for the key [{key}]"));
             }
             if field.kind == Kind::ConstantKeyword {
@@ -950,7 +950,7 @@ pub fn arrange(
         return Err(too_deep(DEEPEST as u64));
     }
     if dotted {
-        if let Some(name) = fields.keys().find(|name| name.trim().is_empty()) {
+        if let Some(name) = fields.keys().find(|name| is_blank(name)) {
             return Err(blank_name(name, name));
         }
         if let Cow::Owned(joined) = joined(fields, path, dynamic, true)? {
@@ -961,10 +961,8 @@ pub fn arrange(
         }
     } else {
         for (name, field) in std::mem::take(fields) {
-            if let Some(blank) = name.split('.').find(|part| part.trim().is_empty()) {
-                return Err(blank_name(&name, blank));
-            }
-            insert(fields, &name, field, path, dynamic)?;
+            let inner = path_of(&name).map_err(|blank| blank_name(&name, blank))?;
+            insert(fields, inner, field, path, dynamic)?;
         }
     }
     Ok(())
@@ -972,11 +970,13 @@ pub fn arrange(
 
 /// The error of a name that is `blank` or has such a part.
 fn blank_name(name: &str, blank: &str) -> Error {
-    let mut why = match blank.is_empty() {
-        true => "field name cannot be an empty string".to_string(),
-        false => "field name cannot contain only whitespaces".to_string(),
-    };
-    if name != blank {
+    let only_dots = !name.is_empty() && name.bytes().all(|byte| byte == b'.');
+    let mut why = String::from(match blank.is_empty() {
+        _ if only_dots => "field name cannot contain only dots",
+        true => "field name cannot be an empty string",
+        false => "field name cannot contain only whitespaces",
+    });
+    if name != blank && !only_dots {
         why.push_str(&format!(": [{name}]"));
     }
     Problem::bad("illegal_argument_exception", why).into()
@@ -1156,13 +1156,6 @@ impl Mapping {
                 self.options.remove("_source");
             }
         }
-        for name in self.properties.keys().filter(|name| name.starts_with('_')) {
-            if METADATA.contains(&name.as_str()) {
-                return Err(mapping_error(format!(
-                    "Field [{name}] is defined more than once: it is a metadata field"
-                )));
-            }
-        }
         settle_subobjects(&mut self.options)?;
         let dynamic = self.dynamic().or_else(|| known.dynamic()).unwrap_or(Dynamic::True);
         let dotted = match self.options.contains_key("subobjects") {
@@ -1170,6 +1163,13 @@ impl Mapping {
             false => known.is_dotted(),
         };
         settle_fields(&mut self.properties, "", dynamic, dotted, known)?;
+        for name in self.properties.keys().filter(|name| name.starts_with('_')) {
+            if METADATA.contains(&name.as_str()) {
+                return Err(mapping_error(format!(
+                    "Field [{name}] is defined more than once: it is a metadata field"
+                )));
+            }
+        }
         self.check_names()
     }
 
@@ -1683,6 +1683,7 @@ mod tests {
         for (name, why) in [
             ("", "field name cannot be an empty string"),
             ("a..b", "field name cannot be an empty string: [a..b]"),
+            ("..", "field name cannot contain only dots"),
             ("a. ", "field name cannot contain only whitespaces: [a. ]"),
         ] {
             let error = Mapping::from_request(&json!({ "properties": { name: long } })).unwrap_err();

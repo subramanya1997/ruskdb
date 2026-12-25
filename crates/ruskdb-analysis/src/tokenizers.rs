@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 
 use icu_properties::props::GeneralCategory;
-use ruskdb_common::Result;
+use ruskdb_common::{Result, is_whitespace};
 use serde_json::Value;
 
 use crate::grams::bytes_made;
@@ -40,7 +40,7 @@ fn class_named(name: &str) -> Option<fn(char) -> bool> {
     Some(match name {
         "letter" => unicode::is_letter,
         "digit" => unicode::is_digit,
-        "whitespace" => unicode::is_whitespace,
+        "whitespace" => is_whitespace,
         "punctuation" => unicode::is_punctuation,
         "symbol" => unicode::is_symbol,
         _ => return None,
@@ -239,9 +239,7 @@ impl Tokenizer {
                     )),
                 })
             }
-            Tokenizer::Whitespace { max_length } => {
-                runs(text, |c| !unicode::is_whitespace(c), *max_length, &mut word)
-            }
+            Tokenizer::Whitespace { max_length } => runs(text, |c| !is_whitespace(c), *max_length, &mut word),
             Tokenizer::Letter { lowercase } => {
                 runs(text, unicode::is_letter, MAX_TOKEN_LENGTH, &mut word);
                 if *lowercase {

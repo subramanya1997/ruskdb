@@ -537,9 +537,20 @@ impl Fields<'_> {
             self.shared.entry(key).or_insert(self.fields.len());
         }
         let is_series = self.config.mode() == IndexMode::TimeSeries;
-        let upper = (field_type == FieldType::Range).then(|| self.column_of_ends(&upper_ends(name), mapping));
-        let cells = (field_type == FieldType::Point && indexed)
-            .then(|| self.builder.add_u64_field(&cells(name), NumericOptions::default().set_indexed()));
+        let upper = match field_type {
+            FieldType::Range => {
+                let column = upper_ends(name);
+                Some(self.column_of_ends(self.free(&column, leaf)?, mapping))
+            }
+            _ => None,
+        };
+        let cells = match field_type {
+            FieldType::Point if indexed => {
+                let (column, options) = (cells(name), NumericOptions::default().set_indexed());
+                Some(self.builder.add_u64_field(self.free(&column, leaf)?, options))
+            }
+            _ => None,
+        };
         let above = || setting(self.config, "ignore_above");
         let limit = mapping.options.get("ignore_above").cloned().or_else(above);
         // The normalizer that is built in only changes the case.
@@ -599,7 +610,7 @@ impl Fields<'_> {
         if field.flat.is_some() {
             let hidden = with_keys(name);
             let holder = MappedField {
-                field: self.declare(&hidden, mapping, field_type, None, indexed, fast)?,
+                field: self.declare(self.free(&hidden, leaf)?, mapping, field_type, None, indexed, fast)?,
                 name: format!("{name}._keyed"),
                 stored_as: hidden,
                 ..field.clone()
@@ -617,6 +628,18 @@ impl Fields<'_> {
         self.fields.push(field);
         self.fields.extend(parts);
         Ok(())
+    }
+
+    /// Refuses a second column for a field if another has its name. That can
+    /// only be where names have dots, and with nothing between two of them.
+    fn free<'c>(&self, column: &'c str, leaf: &Leaf<'_>) -> Result<&'c str> {
+        match self.config.mapping.get(column) {
+            Some(other) if !other.is_alias() => Err(not_yet(
+                &leaf.path,
+                format!("type [{}] beside a field [{column}]", leaf.field.kind.name()),
+            )),
+            _ => Ok(column),
+        }
     }
 
     /// Adds a field to the schema.
@@ -745,8 +768,7 @@ impl Fields<'_> {
     }
 }
 
-/// The column of the upper ends of the ranges in the field `name`. No field
-/// can be called so, as none has an empty part in its name.
+/// The column of the upper ends of the ranges in the field `name`.
 pub fn upper_ends(name: &str) -> String {
     format!("{name}..to")
 }
