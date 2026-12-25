@@ -17,9 +17,8 @@ _LOCALTIME %{YEAR}-%{MONTHNUM}-%{MONTHDAY} %{TIME} %{ISO8601_TIMEZONE}
 
 # Logs of Unix.
 TIMESTAMP_YMD [0-9]{4}[/-]%{MONTHNUM2}[/-](?:0[1-9]|[12][0-9]|3[01])[- ]%{TIME}
-SYSLOGBASE2 (?:%{SYSLOGTIMESTAMP:timestamp}|%{TIMESTAMP_ISO8601:timestamp|timestamp8601}) (?:%{SYSLOGFACILITY} )?%{SYSLOGHOST:host.hostname|logsource}(?: %{SYSLOGPROG}:|:|)
 SYSLOGLINE %{SYSLOGBASE2} %{GREEDYDATA:message}
-_PAMSESSION %{WORD:system.auth.pam.module|pam_module}\(%{DATA:system.auth.pam.origin|pam_caller}\): session %{WORD:system.auth.pam.session_state|pam_session_state} for user %{USERNAME:user.name|username}(?: by %{GREEDYDATA:|pam_by})?
+_PAMSESSION %{WORD:system.auth.pam.module|pam_module}\(%{DATA:system.auth.pam.origin|pam_caller}\): session %{WORD:system.auth.pam.session_state|pam_session_state} for user %{USERNAME:user.name|username}(?: by %{GREEDYDATA:|pam_by}|%{GREEDYDATA})
 SYSLOGPAMSESSION %{SYSLOGBASE} %{_PAMSESSION:message}
 SYSLOG5424PRINTASCII [!-~]+
 SYSLOG5424PRI <%{NONNEGINT:log.syslog.priority:int|syslog5424_pri}>
@@ -36,7 +35,6 @@ HTTPD_COMBINEDLOG %{COMBINEDAPACHELOG}
 HTTPDERROR_DATE %{DAY} %{MONTH} %{MONTHDAY} %{TIME} %{YEAR}
 HTTPD20_ERRORLOG \[%{HTTPDERROR_DATE:timestamp}\] \[%{LOGLEVEL:log.level|loglevel}\] (?:\[client %{IPORHOST:source.address|clientip}\] )?%{GREEDYDATA:message}
 _HTTPD24HEAD \[%{HTTPDERROR_DATE:timestamp}\] \[(?:%{WORD:apache.error.module|module})?:%{LOGLEVEL:log.level|loglevel}\] \[pid %{POSINT:process.pid:int|pid}(?::tid %{INT:process.thread.id:int|tid})?\]
-_HTTPD24CLIENT \[client %{IPORHOST:source.address|clientip}(?::%{POSINT:source.port:int|clientport})?\]
 HTTPD_ERRORLOG %{HTTPD20_ERRORLOG}|%{HTTPD24_ERRORLOG}
 _SQUIDNONE 0+
 SQUID3 %{NUMBER:timestamp}\s+%{NUMBER:squid.request.duration:int|duration} %{IP:source.ip|client_address} %{WORD:event.action|cache_result}/(?:%{_SQUIDNONE:|status_code}|%{NONNEGINT:http.response.status_code:int|status_code}) %{NUMBER:http.response.bytes:int|bytes} %{WORD:http.request.method|request_method} %{NOTSPACE:url.original|url} (?:%{_DASH:|user}|%{NOTSPACE:user.name|user}) %{WORD:squid.hierarchy_code|hierarchy_code}/(?:-|%{IPORHOST:destination.address|server}) (?:%{_DASH:|content_type}|%{NOTSPACE:http.response.mime_type|content_type})
@@ -317,7 +315,8 @@ CISCOFW733100 \[\s*%{DATA:cisco.asa.burst.object|drop_type}\] drop %{DATA:cisco.
 
 # Other firewalls.
 _NETSCREENTIME "%{DATA:netscreen.session.start_time|}"
-NETSCREENSESSIONLOG %{SYSLOGTIMESTAMP:timestamp|date} %{IPORHOST:observer.hostname|device} %{NOTSPACE:observer.name|}: %{WORD:observer.product|} device_id=%{WORD:netscreen.device_id|device_id} +(?:\[Root\])?system-notification-%{NONNEGINT:event.code|}\(%{WORD:netscreen.session.type|}\): start_time=%{_NETSCREENTIME:|start_time} duration=%{INT:netscreen.session.duration:int|duration} policy_id=%{INT:netscreen.policy_id|policy_id} service=%{DATA:netscreen.service|service} proto=%{INT:netscreen.protocol_number:int|proto} src zone=%{WORD:observer.ingress.zone|src_zone} dst zone=%{WORD:observer.egress.zone|dst_zone} action=%{WORD:event.action|action} sent=%{INT:source.bytes:long|sent} rcvd=%{INT:destination.bytes:long|rcvd} src=%{IPORHOST:source.address|src_ip} dst=%{IPORHOST:destination.address|dst_ip}(?: src_port=%{INT:source.port:int|src_port} dst_port=%{INT:destination.port:int|dst_port})?(?: src-xlated ip=%{IP:source.nat.ip|src_xlated_ip} port=%{INT:source.nat.port:int|src_xlated_port} dst-xlated ip=%{IP:destination.nat.ip|dst_xlated_ip} port=%{INT:destination.nat.port:int|dst_xlated_port})? session_id=%{INT:netscreen.session.id|session_id} reason=%{GREEDYDATA:netscreen.session.reason|reason}
+_NETSCREENHEAD %{SYSLOGTIMESTAMP:timestamp|date} %{IPORHOST:observer.hostname|device} %{NOTSPACE:observer.name|}: %{WORD:observer.product|} device_id=%{WORD:netscreen.device_id|device_id} +(?:\[Root\])?system-notification-%{NONNEGINT:event.code|}\(%{WORD:netscreen.session.type|}\): start_time=%{_NETSCREENTIME:|start_time} duration=%{INT:netscreen.session.duration:int|duration} policy_id=%{INT:netscreen.policy_id|policy_id} service=%{DATA:netscreen.service|service} proto=%{INT:netscreen.protocol_number:int|proto} src zone=%{WORD:observer.ingress.zone|src_zone} dst zone=%{WORD:observer.egress.zone|dst_zone} action=%{WORD:event.action|action} sent=%{INT:source.bytes:long|sent} rcvd=%{INT:destination.bytes:long|rcvd} src=%{IPORHOST:source.address|src_ip} dst=%{IPORHOST:destination.address|dst_ip}(?: src_port=%{INT:source.port:int|src_port} dst_port=%{INT:destination.port:int|dst_port})?(?: src-xlated ip=%{IP:source.nat.ip|src_xlated_ip} port=%{INT:source.nat.port:int|src_xlated_port} dst-xlated ip=%{IP:destination.nat.ip|dst_xlated_ip} port=%{INT:destination.nat.port:int|dst_xlated_port})?
+_NETSCREENEND session_id=%{INT:netscreen.session.id|session_id} reason=%{GREEDYDATA:netscreen.session.reason|reason}
 RT_FLOW_EVENT RT_FLOW_SESSION_(?:CREATE|CLOSE|DENY)
 _FLOWEVENT %{RT_FLOW_EVENT:juniper.srx.tag|event}
 _FLOWNONE None

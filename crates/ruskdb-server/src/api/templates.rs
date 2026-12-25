@@ -15,6 +15,7 @@ use serde_json::{Map, Value, json};
 use super::aliases::read_aliases;
 use super::bulk::token;
 use super::options::{Params, flag};
+use super::stream_options::IN_TEMPLATE;
 use super::{ApiResult, json_body, settings};
 use crate::Node;
 use crate::streams::prepare;
@@ -119,11 +120,14 @@ fn read_content(value: &Value) -> Result<Content> {
     for (key, value) in value.as_object().into_iter().flatten() {
         match read_part(&mut content, key, value) {
             Some(read) => read?,
-            None if matches!(key.as_str(), "lifecycle" | "data_stream_options") => {
+            None if key == "data_stream_options" => {
+                content.data_stream_options = Some(read_stream_options(value)?);
+            }
+            None if key == "lifecycle" => {
                 return Err(Error::invalid(format!("[{key}] in a template is not supported yet")));
             }
             None => {
-                let known = &["settings", "mappings", "aliases"];
+                let known = &["settings", "mappings", "aliases", "data_stream_options"];
                 let unknown = Reader { what: "template", key, value }.unknown(known);
                 let reason = "failed to parse field [template]";
                 return Err(match unknown {
@@ -136,6 +140,24 @@ fn read_content(value: &Value) -> Result<Content> {
         }
     }
     Ok(content)
+}
+
+fn read_stream_options(value: &Value) -> Result<Value> {
+    if value.is_null() {
+        return Ok(Value::Null);
+    }
+    if !value.is_object() {
+        let found = token(value);
+        let reason = format!("[template] data_stream_options doesn't support values of type: {found}");
+        return Err(Problem::bad("x_content_parse_exception", reason).into());
+    }
+    IN_TEMPLATE.read(value).map_err(|error| match error {
+        Error::Problem(cause) if cause.kind == "x_content_parse_exception" => {
+            let reason = "[template] failed to parse field [data_stream_options]";
+            Problem::bad("x_content_parse_exception", reason).because(*cause).into()
+        }
+        error => error,
+    })
 }
 
 fn managed(key: &str) -> Error {
@@ -197,6 +219,9 @@ fn read_stream_template(value: &Value) -> Result<StreamTemplate> {
         match key.as_str() {
             "hidden" => template.hidden = read.boolean()?,
             "allow_custom_routing" => template.allow_custom_routing = read.boolean()?,
+            // From before there were `data_stream_options` in templates.
+            // Elasticsearch drops it, too.
+            "failure_store" => drop(read.boolean()?),
             _ => return Err(read.unknown(&[])),
         }
         Ok(())
@@ -463,6 +488,9 @@ fn simulated(all: &Templates, name: &str, index: &str, params: &Params) -> Resul
     });
     if design.config.mapping != Mapping::default() {
         out["mappings"] = json!(design.config.mapping);
+    }
+    if let Some(options) = design.options {
+        out["data_stream_options"] = options;
     }
     let others = all.overlapping(Some(name), &template.index_patterns);
     let others =

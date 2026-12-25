@@ -752,6 +752,10 @@ fn fingerprint(tokens: Tokens, separator: char, most: usize) -> Tokens {
     let mut words: Vec<String> = tokens.list.into_iter().map(|token| token.text).collect();
     words.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
     words.dedup();
+    // A word without letters comes first, and only counts by itself.
+    if words.len() > 1 && words[0].is_empty() {
+        words.remove(0);
+    }
     let text = words.join(separator.encode_utf8(&mut [0; 4]));
     let list = match words.is_empty() || unicode::utf16_len(&text) > most {
         true => Vec::new(),

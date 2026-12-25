@@ -14,7 +14,7 @@ use ruskdb_dates::{DateError, DateFormat, TimeZone};
 use serde_json::{Value, json};
 
 use crate::aliases::{Alias, Aliases, Member};
-use crate::streams::{Stream, Streams};
+use crate::streams::{Row, Stream, Streams};
 use crate::{Access, Manifest, Metastore, missing, now_ms};
 
 /// How long a listing of the indexes is used. It takes a request to the
@@ -45,6 +45,9 @@ pub struct Expand {
     /// Data streams stand for their indexes. Otherwise they are passed over,
     /// and to name one is to name nothing.
     pub streams: bool,
+    /// `::failures` after a name means what its data streams could not take,
+    /// and `::data` says that this is not meant.
+    pub rows: bool,
 }
 
 impl Expand {
@@ -58,6 +61,7 @@ impl Expand {
         open_only: true,
         aliases: true,
         streams: true,
+        rows: true,
     };
     /// For what looks at indexes themselves.
     pub const INDEXES: Self = Self { open_only: false, ..Self::DOCUMENTS };
@@ -66,7 +70,7 @@ impl Expand {
     /// For changes that must not reach further than whoever makes them
     /// thinks: every name has to be that of an index.
     pub const EXACTLY: Self =
-        Self { allow_no_indices: false, aliases: false, streams: false, ..Self::INDEXES };
+        Self { allow_no_indices: false, aliases: false, streams: false, rows: false, ..Self::INDEXES };
 }
 
 /// One of the indexes a request means.
@@ -185,7 +189,39 @@ fn invalid_name(name: &str, why: &str) -> Error {
     Problem::bad("invalid_index_name_exception", reason).with("index_uuid", "_na_").with("index", name).into()
 }
 
-fn is_an_alias(name: &str) -> Error {
+/// What stands between a name and which indexes of it are meant.
+const SELECTS: &str = "::";
+const FAILURES: &str = "::failures";
+
+/// Refuses `logs::failures` where only names are understood.
+pub fn check_plain(expression: &str) -> Result<()> {
+    if !expression.contains(SELECTS) {
+        return Ok(());
+    }
+    let reason = format!(
+        "Index component selectors are not supported in this context but found selector in expression [{expression}]"
+    );
+    Err(Problem::bad("unsupported_selector_exception", reason).into())
+}
+
+/// Takes `logs::failures` apart.
+pub fn row_of(name: &str) -> Result<(&str, Row)> {
+    let Some((base, row)) = name.split_once(SELECTS) else { return Ok((name, Row::Data)) };
+    match row {
+        "data" => Ok((base, Row::Data)),
+        "failures" => Ok((base, Row::Failures)),
+        row if row.contains(SELECTS) => Err(invalid_name(
+            name,
+            "Invalid usage of :: separator, only one :: separator is allowed per expression",
+        )),
+        row => {
+            let why = format!("invalid usage of :: separator, [{row}] is not a recognized selector");
+            Err(invalid_name(name, &why))
+        }
+    }
+}
+
+pub fn is_an_alias(name: &str) -> Error {
     Error::invalid(format!(
         "The provided expression [{name}] matches an alias, specify the corresponding concrete indices instead."
     ))
@@ -254,7 +290,9 @@ impl Metastore {
         max_staleness: Duration,
     ) -> Result<Vec<Target>> {
         let names = self.names(max_staleness).await?;
-        let plain = !expression.contains([',', '*', '<']) && !expression.starts_with(['-', '_']);
+        let plain = !expression.contains([',', '*', '<'])
+            && !expression.starts_with(['-', '_'])
+            && !expression.contains(SELECTS);
         if plain && !expression.is_empty() && names.is_unknown(expression) {
             let named = !(expand.ignore_unavailable && expand.allow_no_indices);
             return Ok(vec![Target { index: expression.to_string(), filter: None, named }]);
@@ -289,11 +327,20 @@ impl Metastore {
                 Some(part) => (true, part),
                 None => (false, part),
             };
+            if !expand.rows {
+                check_plain(part)?;
+            }
+            let (part, row) = row_of(part)?;
             let name = date_name(part, now_ms())?;
-            let name = if expression == "_all" { Cow::Borrowed("*") } else { name };
+            let is_all = part == "_all" && (expression == "_all" || row == Row::Failures);
+            let name = if is_all { Cow::Borrowed("*") } else { name };
             if !name.contains('*') {
+                let full = match row {
+                    Row::Data => Cow::Borrowed(&*name),
+                    Row::Failures => Cow::Owned(format!("{name}{FAILURES}")),
+                };
                 if exclude {
-                    chosen.remove(&name);
+                    chosen.remove(&full);
                     continue;
                 }
                 if name.starts_with('_') {
@@ -317,10 +364,13 @@ impl Metastore {
                     }
                     continue;
                 }
-                if self.exists(&name, names, max_staleness).await? {
-                    chosen.entry(&name).named = true;
+                let there = self.exists(&name, names, max_staleness).await?;
+                // Only data streams have failures.
+                let has_row = row == Row::Data || names.has_streams(&name);
+                if there && has_row {
+                    chosen.entry(&full).named = true;
                 } else if !expand.ignore_unavailable {
-                    return Err(missing(&name));
+                    return Err(missing(if there { &full } else { &name }));
                 }
                 continue;
             }
@@ -330,7 +380,7 @@ impl Metastore {
                     false => return Err(missing(&name)),
                 }
             }
-            let matching = self.matching(&name, expand, names, max_staleness).await?;
+            let matching = self.matching(&name, row, expand, names, max_staleness).await?;
             if matching.is_empty() && !expand.allow_no_indices {
                 return Err(missing(&name));
             }
@@ -346,7 +396,11 @@ impl Metastore {
         // still to be told apart.
         let mut found: Ordered<Reached<'_>> = Ordered::new();
         for (name, reached) in chosen.into_iter() {
-            let reaches = if reached.named { names.indexes_of(&name, expand) } else { Vec::new() };
+            let (plain, row) = match name.strip_suffix(FAILURES) {
+                Some(plain) => (plain, Row::Failures),
+                None => (&*name, Row::Data),
+            };
+            let reaches = if reached.named { names.indexes_of(plain, row, expand) } else { Vec::new() };
             for reach in &reaches {
                 if self.is_live(reach.index, reach.uuid, max_staleness).await? {
                     let (entry, named) = (found.entry(reach.index), !expand.ignore_unavailable);
@@ -356,7 +410,7 @@ impl Metastore {
                     }
                 }
             }
-            if reaches.is_empty() {
+            if reaches.is_empty() && row == Row::Data {
                 let entry = found.entry(&name);
                 entry.whole |= reached.whole || reached.named;
                 entry.filters.extend(reached.filters);
@@ -390,7 +444,7 @@ impl Metastore {
         if names.streams.get(name).is_some() {
             return Ok(true);
         }
-        for reach in names.indexes_of(name, &Expand::EVERYTHING) {
+        for reach in names.indexes_of(name, Row::Data, &Expand::EVERYTHING) {
             if self.is_live(reach.index, reach.uuid, max_staleness).await? {
                 return Ok(true);
             }
@@ -418,13 +472,15 @@ impl Metastore {
     async fn matching<'a>(
         &self,
         pattern: &str,
+        row: Row,
         expand: &Expand,
         names: &'a Names,
         max_staleness: Duration,
     ) -> Result<Vec<(String, Option<&'a Alias>)>> {
         let shown = |name: &str, hidden: bool| expand.hidden || may_match(pattern, name, hidden);
         let mut out = Vec::new();
-        for name in self.index_names().await?.iter().filter(|name| matches(pattern, name)) {
+        let indexes = if row == Row::Data { self.index_names().await? } else { Arc::default() };
+        for name in indexes.iter().filter(|name| matches(pattern, name)) {
             let (is_closed, hidden) = match self.manifest(name, max_staleness).await {
                 Ok(manifest) => (manifest.config.closed, manifest.config.is_hidden()),
                 // Whoever asked should hear about it.
@@ -442,13 +498,13 @@ impl Metastore {
             for (name, members) in names.aliases.iter().filter(|(name, _)| matches(pattern, name)) {
                 let members =
                     members.iter().filter(|member| shown(name, member.alias.is_hidden == Some(true)));
-                members.for_each(|member| names.add_member(member, expand, &mut reaches));
+                members.for_each(|member| names.add_member(member, row, expand, &mut reaches));
             }
         }
         if expand.streams {
             let matching = names.streams.iter().filter(|(name, _)| matches(pattern, name));
             let streams = matching.filter(|(name, stream)| shown(name, stream.hidden));
-            streams.for_each(|(_, stream)| reaches.extend(Reach::of(stream, None)));
+            streams.for_each(|(_, stream)| reaches.extend(Reach::of(stream, row, None)));
         }
         for Reach { index, uuid, via } in reaches {
             let is_closed = match self.manifest(index, max_staleness).await {
@@ -502,6 +558,7 @@ impl Metastore {
 
     /// The one index in which documents of this name are looked up by id.
     pub async fn index_to_read<'a>(&self, name: &'a str, max_staleness: Duration) -> Result<Cow<'a, str>> {
+        check_plain(name)?;
         let name = date_name(name, now_ms())?;
         let names = self.names(max_staleness).await?;
         if names.is_unknown(&name) {
@@ -511,7 +568,7 @@ impl Metastore {
             return Err(is_a_stream(&name));
         }
         let mut live = Vec::new();
-        for reach in names.indexes_of(&name, &Expand::EVERYTHING) {
+        for reach in names.indexes_of(&name, Row::Data, &Expand::EVERYTHING) {
             if self.is_live(reach.index, reach.uuid, max_staleness).await? {
                 live.push(reach.index);
             }
@@ -608,8 +665,8 @@ struct Reach<'a> {
 }
 
 impl<'a> Reach<'a> {
-    fn of(stream: &'a Stream, via: Option<&'a Alias>) -> impl Iterator<Item = Self> {
-        stream.indexes.iter().map(move |backing| Self { index: &backing.index, uuid: &backing.uuid, via })
+    fn of(stream: &'a Stream, row: Row, via: Option<&'a Alias>) -> impl Iterator<Item = Self> {
+        stream.row(row).iter().map(move |backing| Self { index: &backing.index, uuid: &backing.uuid, via })
     }
 }
 
@@ -624,10 +681,17 @@ impl Names {
         self.streams.get(&member.index).filter(|stream| stream.id == member.uuid)
     }
 
-    fn add_member<'a>(&'a self, member: &'a Member, expand: &Expand, reaches: &mut Vec<Reach<'a>>) {
+    /// Whether this is a data stream or an alias of some.
+    fn has_streams(&self, name: &str) -> bool {
+        let members = self.aliases.members(name);
+        self.streams.get(name).is_some() || members.iter().any(|member| self.stream_of(member).is_some())
+    }
+
+    fn add_member<'a>(&'a self, member: &'a Member, row: Row, expand: &Expand, reaches: &mut Vec<Reach<'a>>) {
         match self.stream_of(member) {
-            Some(stream) if expand.streams => reaches.extend(Reach::of(stream, Some(&member.alias))),
+            Some(stream) if expand.streams => reaches.extend(Reach::of(stream, row, Some(&member.alias))),
             Some(_) => {}
+            None if row == Row::Failures => {}
             None => {
                 let Member { index, uuid, alias } = member;
                 reaches.push(Reach { index, uuid, via: Some(alias) });
@@ -637,13 +701,14 @@ impl Names {
 
     /// The indexes that an alias or a data stream stands for. Some may have
     /// been deleted.
-    fn indexes_of(&self, name: &str, expand: &Expand) -> Vec<Reach<'_>> {
+    fn indexes_of(&self, name: &str, row: Row, expand: &Expand) -> Vec<Reach<'_>> {
         let mut out = Vec::new();
         if expand.aliases {
-            self.aliases.members(name).iter().for_each(|member| self.add_member(member, expand, &mut out));
+            let members = self.aliases.members(name);
+            members.iter().for_each(|member| self.add_member(member, row, expand, &mut out));
         }
         if expand.streams {
-            out.extend(self.streams.get(name).into_iter().flat_map(|stream| Reach::of(stream, None)));
+            out.extend(self.streams.get(name).into_iter().flat_map(|stream| Reach::of(stream, row, None)));
         }
         out
     }
@@ -966,10 +1031,10 @@ mod tests {
 
     #[tokio::test]
     async fn data_streams() {
-        let indexes = [("a", false, false), ("s-1", false, true), ("s-2", false, true), ("t-1", false, true)];
-        let store = metastore(&indexes).await;
+        let hidden = ["s-1", "s-2", "t-1", "f-1"].map(|name| (name, false, true));
+        let store = metastore(&[&[("a", false, false)][..], &hidden].concat()).await;
         let backing = async |index: &str| Backing::of(&store.manifest(index, FRESH).await.unwrap());
-        let gone = Backing { index: "s-0".into(), uuid: "gone".into() };
+        let gone = Backing { index: "s-0".into(), uuid: "gone".into(), ended_at_ms: None };
         let of_s = vec![gone, backing("s-1").await, backing("s-2").await];
         for (name, indexes, hidden) in [("s", of_s, false), ("t", vec![backing("t-1").await], true)] {
             let stream = Stream {
@@ -980,6 +1045,7 @@ mod tests {
                 allow_custom_routing: false,
                 rollover_on_write: false,
                 own: Default::default(),
+                failures: Default::default(),
             };
             let create = |streams: &mut Streams| streams.create(name, stream.clone());
             store.registry().update(create).await.unwrap();
@@ -1040,6 +1106,41 @@ mod tests {
         }
         assert!(store.index_to_read("s", FRESH).await.is_err());
         assert_eq!(store.index_to_read("s-1", FRESH).await.unwrap(), "s-1");
+
+        // What a stream could not take is found if it is asked for.
+        let first = backing("f-1").await;
+        let keep =
+            |streams: &mut Streams| streams.move_on("s", crate::Row::Failures, None, first.clone(), 3, None);
+        store.registry().update(keep).await.unwrap();
+        for (expression, expected) in [
+            ("s", "s-1 s-2"),
+            ("s::data", "s-1 s-2"),
+            ("s::failures", "f-1"),
+            ("s,s::failures", "f-1 s-1 s-2"),
+            ("both::failures", "f-1?"),
+            ("*::failures", "f-1"),
+            ("_all::failures", "f-1"),
+            ("*,*::failures,-a", "f-1 s-1 s-2 t-1"),
+            ("s*,s*::failures,-s*::failures", "s-1 s-2"),
+            ("a::data", "a"),
+            ("a::failures", "index [a::failures] not found"),
+            ("x::failures", "index [x] not found"),
+            // None so far.
+            ("t::failures", ""),
+        ] {
+            assert_eq!(found(&store, expression, Expand::DOCUMENTS).await, expected, "{expression}");
+        }
+        for (expression, why) in [
+            ("s::x", "[x] is not a recognized selector"),
+            ("s::data::failures", "only one :: separator is allowed"),
+            ("s::", "[] is not a recognized selector"),
+        ] {
+            let refused = found(&store, expression, Expand::DOCUMENTS).await;
+            assert!(refused.contains(why), "{expression}: {refused}");
+        }
+        let refused = found(&store, "f-1::data", Expand::EXACTLY).await;
+        assert!(refused.contains("not supported in this context"), "{refused}");
+        assert!(store.index_to_read("s::failures", FRESH).await.is_err());
     }
 
     #[tokio::test]

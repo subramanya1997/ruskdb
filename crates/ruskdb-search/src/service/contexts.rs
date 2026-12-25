@@ -446,6 +446,7 @@ impl SearchService {
     ) -> Result<SearchResponse> {
         request.validate()?;
         let scope = scope.into();
+        let request = &*request.unwrapped();
         let boosted = self.boosted(scope.expand, request).await?;
         let request = boosted.as_ref().unwrap_or(request);
         let secret = &self.secret().await?;
@@ -453,8 +454,8 @@ impl SearchService {
         let looked_up = self.body_looked_up(body, scope.expand).await?;
         let filled = match &looked_up {
             Some(body) => {
-                let SearchRequest { query, knn, post_filter, rescore, aggs, highlight, .. } =
-                    SearchRequest::from_json(body)?;
+                let read = SearchRequest::from_json(body)?.unwrapped().into_owned();
+                let SearchRequest { query, knn, post_filter, rescore, aggs, highlight, .. } = read;
                 Some(SearchRequest { query, knn, post_filter, rescore, aggs, highlight, ..request.clone() })
             }
             None => None,
@@ -522,6 +523,7 @@ impl SearchService {
         request.apply(&scroll.params)?;
         request.scroll = Some(keep_alive.flatten());
         request.validate()?;
+        let mut request = request.unwrapped().into_owned();
         // What the names stood for when it began.
         request.indices_boost = scroll.indices_boost.clone();
         let pages = Pages::of(request).later();

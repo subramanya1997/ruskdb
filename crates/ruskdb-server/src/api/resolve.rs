@@ -7,8 +7,8 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use ruskdb_common::{Error, FieldMapping, Kind, METADATA, Mapping, Problem, TIMESTAMP};
-use ruskdb_metastore::names::{aliases_of, date_name, matches};
-use ruskdb_metastore::{Access, Expand, Stream, now_ms};
+use ruskdb_metastore::names::{aliases_of, date_name, matches, row_of};
+use ruskdb_metastore::{Access, Expand, Row, Stream, now_ms};
 use serde_json::{Map, Value, json};
 
 use super::ApiResult;
@@ -110,23 +110,25 @@ pub(super) async fn resolve_index(
     metastore.resolve(&expression, &expand, staleness).await?;
     let everything = metastore.find("*", &Expand::EVERYTHING, staleness).await?;
     let (aliases, streams) = (metastore.aliases(staleness).await?, metastore.streams(staleness).await?);
-    let mut members: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+    let mut members: BTreeMap<(String, Row), Vec<&str>> = BTreeMap::new();
     let mut hidden: BTreeSet<String> = BTreeSet::new();
     for manifest in &everything {
         for (name, alias) in aliases_of(&aliases, manifest) {
             if alias.is_hidden == Some(true) {
                 hidden.insert(name.clone());
             }
-            members.entry(name).or_default().push(&manifest.config.name);
+            members.entry((name, Row::Data)).or_default().push(&manifest.config.name);
         }
     }
     for (stream, about) in streams.iter() {
         for (name, _) in aliases.of(stream, &about.id) {
-            let indexes = about.indexes.iter().map(|backing| backing.index.as_str());
-            members.entry(name.to_string()).or_default().extend(indexes);
+            for row in [Row::Data, Row::Failures] {
+                let indexes = about.row(row).iter().map(|backing| backing.index.as_str());
+                members.entry((name.to_string(), row)).or_default().extend(indexes);
+            }
         }
     }
-    let mut chosen: BTreeMap<&str, &Stream> = BTreeMap::new();
+    let mut chosen: BTreeMap<(&str, Row), &Stream> = BTreeMap::new();
 
     let (mut indexes, mut named) = (BTreeSet::new(), BTreeSet::new());
     for part in expression.split(',') {
@@ -134,17 +136,22 @@ pub(super) async fn resolve_index(
             Some(part) => (true, part),
             None => (false, part),
         };
+        let (part, row) = row_of(part)?;
         let name = date_name(part, now_ms())?;
         let name = if name == "_all" { "*" } else { &*name };
         let is_pattern = name.contains('*');
         if exclude {
-            indexes.retain(|index: &&str| !matches(name, index));
-            named.retain(|alias: &&String| !matches(name, alias));
-            chosen.retain(|stream, _| !matches(name, stream));
+            if row == Row::Data {
+                indexes.retain(|index: &&str| !matches(name, index));
+            }
+            named.retain(|(alias, of): &&(String, Row)| *of != row || !matches(name, alias));
+            chosen.retain(|(stream, of), _| *of != row || !matches(name, stream));
             continue;
         }
         let dotted = name.starts_with('.');
-        for manifest in everything.iter().filter(|manifest| matches(name, &manifest.config.name)) {
+        // Only data streams have failures.
+        let plain = everything.iter().filter(|_| row == Row::Data);
+        for manifest in plain.filter(|manifest| matches(name, &manifest.config.name)) {
             let config = &manifest.config;
             let state = if config.closed { expand.closed } else { expand.open };
             if !is_pattern || state && (expand.hidden || dotted || !config.is_hidden()) {
@@ -153,12 +160,12 @@ pub(super) async fn resolve_index(
         }
         for (stream, about) in streams.iter().filter(|(stream, _)| matches(name, stream)) {
             if !is_pattern || expand.hidden || !about.hidden || (dotted && stream.starts_with('.')) {
-                chosen.insert(stream, about);
+                chosen.insert((stream, row), about);
             }
         }
-        for alias in members.keys().filter(|alias| matches(name, alias)) {
-            if !is_pattern || expand.hidden || !hidden.contains(alias) {
-                named.insert(alias);
+        for known in members.keys().filter(|(alias, of)| *of == row && matches(name, alias)) {
+            if !is_pattern || expand.hidden || !hidden.contains(&known.0) {
+                named.insert(known);
             }
         }
     }
@@ -185,9 +192,9 @@ pub(super) async fn resolve_index(
         })
         .collect();
     let named: Vec<Value> =
-        named.into_iter().map(|alias| json!({ "name": alias, "indices": members[alias] })).collect();
-    let chosen = chosen.into_iter().map(|(name, stream)| {
-        let indexes: Vec<&str> = stream.indexes.iter().map(|backing| backing.index.as_str()).collect();
+        named.into_iter().map(|known| json!({ "name": known.0, "indices": members[known] })).collect();
+    let chosen = chosen.into_iter().map(|((name, row), stream)| {
+        let indexes: Vec<&str> = stream.row(row).iter().map(|backing| backing.index.as_str()).collect();
         json!({ "name": name, "backing_indices": indexes, "timestamp_field": TIMESTAMP })
     });
     let chosen: Vec<Value> = chosen.collect();
@@ -201,7 +208,7 @@ fn with_defaults(field: &FieldMapping, described: &mut Value) {
         described.entry(name).or_insert(value);
     };
     match field.kind {
-        Kind::Alias => return,
+        Kind::Alias | Kind::ConstantKeyword => return,
         Kind::Text => {
             set("analyzer", "default".into());
             set("norms", true.into());
@@ -221,7 +228,7 @@ fn each_field<'a>(
     for (name, field) in fields {
         let path = format!("{before}{name}");
         let inside = format!("{path}.");
-        if !matches!(field.kind, Kind::Object | Kind::Nested) {
+        if !field.kind.is_object() {
             visit(path, name, field);
         }
         each_field(&field.properties, &inside, visit);
@@ -241,8 +248,7 @@ fn describe_fields(mapping: &Mapping, names: &[&str], defaults: bool) -> Value {
             if defaults {
                 with_defaults(field, &mut described);
             }
-            let last = name.rsplit('.').next().unwrap_or(name);
-            let described = json!({ "full_name": path, "mapping": { last: described } });
+            let described = json!({ "full_name": path, "mapping": { name: described } });
             out.insert(path, described);
         }
     });

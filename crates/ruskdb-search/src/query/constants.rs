@@ -1,22 +1,17 @@
 //! Fields that have the same value in every document of an index. A clause
 //! about one of them finds all documents or none.
 
-use ruskdb_common::{Error, MODE_FIELD, Result, glob};
+use ruskdb_common::{Kind, MODE_FIELD, Result, glob};
 use ruskdb_metastore::names::{may_match, single_name};
+use ruskdb_split::ConstantField;
 use serde_json::Value;
 use tantivy::query::{AllQuery, EmptyQuery, Query};
 
 use super::constant::ConstantQuery;
-use super::options::failed_to_create;
 use super::wrapper::is_inside;
 use super::{Building, QueryBuilder};
 
 pub(crate) const INDEX_FIELD: &str = "_index";
-
-/// Whether a field is one of these.
-pub(crate) fn is_constant(name: &str) -> bool {
-    name == INDEX_FIELD || name == MODE_FIELD
-}
 
 /// Whether a query is about the name of the index, which may have others.
 /// Says yes too often rather than not often enough.
@@ -36,25 +31,49 @@ pub(crate) fn asks_index_name(dsl: &Value) -> bool {
 
 /// What a field has in every document.
 pub(super) enum Constant<'a> {
-    Value(&'a str),
     /// All the names of the index, and whether patterns pass over them. What
     /// is looked for may be anything that stands for an index in a request.
-    Index {
-        names: Vec<(&'a str, bool)>,
-        now: u64,
-    },
+    Index { names: Vec<(&'a str, bool)>, now: u64 },
+    /// Another that every index has. There are no words in it, so only
+    /// patterns can be held against it.
+    Known(&'a str),
+    /// One of the mapping. It has no value until a document tells it.
+    Mapped(Option<&'a str>),
 }
 
 impl Constant<'_> {
-    /// Whether the value is like `pattern`, in which `*` stands for anything
+    pub fn is_mapped(&self) -> bool {
+        matches!(self, Self::Mapped(_))
+    }
+
+    pub fn is_there(&self) -> bool {
+        !matches!(self, Self::Mapped(None))
+    }
+
+    /// All documents if a value passes the `test`, each as good as the other.
+    pub fn that(&self, mut test: impl FnMut(&str) -> bool) -> Box<dyn Query> {
+        all_if(match self {
+            Self::Index { names, .. } => names.iter().any(|(name, _)| test(name)),
+            Self::Known(value) => test(value),
+            Self::Mapped(value) => value.is_some_and(test),
+        })
+    }
+
+    /// Whether a value is like `pattern`, in which `*` stands for anything
     /// whatever the clause.
     pub fn is_like(&self, pattern: &str, any_case: bool) -> Result<bool> {
-        // Names of indexes have no other letters.
         let lower = any_case.then(|| pattern.to_ascii_lowercase());
         let pattern = lower.as_deref().unwrap_or(pattern);
         let (names, now) = match self {
-            Self::Value(value) => return Ok(glob(pattern, value)),
+            // Those that every index has are in lower case.
             Self::Index { names, now } => (names, *now),
+            Self::Known(value) => return Ok(glob(pattern, value)),
+            Self::Mapped(value) => {
+                return Ok(value.is_some_and(|value| match any_case {
+                    true => glob(pattern, &value.to_ascii_lowercase()),
+                    false => glob(pattern, value),
+                }));
+            }
         };
         let pattern = single_name(pattern, now)?;
         let is_exact = !pattern.contains('*');
@@ -82,11 +101,28 @@ impl QueryBuilder {
     fn index_name(&self) -> &str {
         &self.fields.index
     }
+
+    /// Whether a field is one of these.
+    pub(crate) fn is_constant(&self, name: &str) -> bool {
+        self.kind_of_constant(name).is_some()
+    }
+
+    /// The type of one of these.
+    pub(super) fn kind_of_constant(&self, name: &str) -> Option<&'static str> {
+        if self.mapper.constant(name).is_some() {
+            return Some(Kind::ConstantKeyword.name());
+        }
+        [INDEX_FIELD, MODE_FIELD].into_iter().find(|known| *known == name)
+    }
 }
 
 impl Building<'_> {
     pub(super) fn constant(&self, name: &str) -> Option<Constant<'_>> {
-        Some(match name {
+        let mapper = &self.index.mapper;
+        if let Some(field) = mapper.constant(name) {
+            return Some(Constant::Mapped(ConstantField::value(field)));
+        }
+        Some(match self.index.kind_of_constant(name)? {
             INDEX_FIELD => {
                 let others = self.occasion.other_names.iter();
                 let others = others.map(|(name, is_hidden)| (name.as_str(), *is_hidden));
@@ -94,17 +130,9 @@ impl Building<'_> {
                 let now = u64::try_from(self.now / 1_000_000).unwrap_or(0);
                 Constant::Index { names: others.chain([own]).collect(), now }
             }
-            MODE_FIELD => Constant::Value(self.index.mapper.mode().name()),
-            _ => return None,
+            _ => Constant::Known(mapper.mode().name()),
         })
     }
-}
-
-/// These are no words.
-pub(super) fn only_for_words(clause: &str, name: &str) -> Error {
-    failed_to_create(format!(
-        "Can only use {clause} queries on keyword and text fields - not on [{name}] which is of type [{name}]"
-    ))
 }
 
 #[cfg(test)]

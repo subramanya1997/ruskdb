@@ -63,6 +63,24 @@ impl Reach {
         Self { edits, prefix: false, same: 0, expansions: MAX_EXPANSIONS, swaps: true }
     }
 
+    /// Whether `word` is one that stands in for a typed one.
+    pub fn takes(&self, typed: &str, word: &str) -> bool {
+        if self.prefix {
+            return word.starts_with(typed);
+        }
+        let edits = usize::from(self.edits);
+        // No letter has more than four bytes.
+        typed == word
+            || (typed.len().abs_diff(word.len()) <= 4 * edits
+                && self.starts_alike(typed, word)
+                && is_near(typed, word, edits, self.swaps))
+    }
+
+    /// Whether an indexed word begins as the typed one has to.
+    fn starts_alike(&self, typed: &str, word: &str) -> bool {
+        self.same == 0 || typed.chars().take(self.same).eq(word.chars().take(self.same))
+    }
+
     fn is_plain(&self) -> bool {
         *self == Self { edits: self.edits, prefix: self.prefix, ..Self::edits(0) }
     }
@@ -102,17 +120,7 @@ impl Near {
 
     /// Whether a word is within reach.
     pub(crate) fn takes(&self, word: &str) -> bool {
-        let value = self.term.value();
-        let typed = value.as_str().unwrap_or_default();
-        if self.reach.prefix {
-            return word.starts_with(typed);
-        }
-        let edits = usize::from(self.reach.edits);
-        // No letter has more than four bytes.
-        typed == word
-            || (typed.len().abs_diff(word.len()) <= 4 * edits
-                && self.starts_alike(typed, word)
-                && is_near(typed, word, edits, self.reach.swaps))
+        self.reach.takes(self.term.value().as_str().unwrap_or_default(), word)
     }
 
     fn flat(&self) -> FuzzyTermQuery {
@@ -120,11 +128,6 @@ impl Near {
             true => FuzzyTermQuery::new_prefix(self.term.clone(), 0, true),
             false => FuzzyTermQuery::new(self.term.clone(), self.reach.edits, self.reach.swaps),
         }
-    }
-
-    /// Whether an indexed word begins as the typed one has to.
-    fn starts_alike(&self, typed: &str, word: &str) -> bool {
-        self.reach.same == 0 || typed.chars().take(self.reach.same).eq(word.chars().take(self.reach.same))
     }
 
     /// The closest and most common words of one segment within reach, each
@@ -139,7 +142,7 @@ impl Near {
         {
             let mut near = words.near(typed, self.reach.edits, MAX_CANDIDATES);
             if self.reach.same > 0 {
-                near.retain(|near| self.starts_alike(typed, words.text(near.word)));
+                near.retain(|near| self.reach.starts_alike(typed, words.text(near.word)));
             }
             let rank =
                 |near: &crate::words::Near| (near.edits, Reverse(words.doc_freq(near.word)), near.word);
@@ -160,7 +163,7 @@ impl Near {
         let mut words: Vec<Word> = Vec::new();
         while stream.advance() && words.len() < MAX_CANDIDATES {
             if let Ok(text) = std::str::from_utf8(stream.key())
-                && self.starts_alike(typed, text)
+                && self.reach.starts_alike(typed, text)
             {
                 // A word that starts with the typed text is as good as the text.
                 let edits = if self.reach.prefix { 0 } else { edit_distance(typed, text) };

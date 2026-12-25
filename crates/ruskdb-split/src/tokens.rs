@@ -28,11 +28,19 @@ use crate::scratch::ScratchDirectory;
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TokenCounts {
     /// Segment, field, words.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     token_counts: HashMap<String, HashMap<String, u64>>,
+    /// Whether tantivy's own counts are right for all segments that are not
+    /// listed. Splits have not always said so, nor always been counted.
+    #[serde(default)]
+    exact: bool,
 }
 
 impl TokenCounts {
+    /// What a new index has in its `meta.json`, as long as nothing has been
+    /// deleted from it.
+    pub const OF_NEW: &str = r#"{"exact":true}"#;
+
     fn of_payload(payload: Option<&str>) -> Self {
         payload.and_then(|payload| serde_json::from_str(payload).ok()).unwrap_or_default()
     }
@@ -51,6 +59,11 @@ impl TokenCounts {
         self.token_counts.contains_key(&segment.uuid_string())
     }
 
+    /// Whether the number of words in this segment is known.
+    pub fn knows(&self, segment: SegmentId) -> bool {
+        self.exact || self.covers(segment)
+    }
+
     pub fn get(&self, segment: SegmentId, field: &str) -> Option<u64> {
         if self.token_counts.is_empty() {
             return None;
@@ -58,6 +71,7 @@ impl TokenCounts {
         self.token_counts.get(&segment.uuid_string())?.get(field).copied()
     }
 
+    /// Takes in the counts of another split.
     pub fn extend(&mut self, other: Self) {
         self.token_counts.extend(other.token_counts);
     }
@@ -93,7 +107,8 @@ impl TokenCounts {
         Ok(())
     }
 
-    /// Records the counts of the segments the index in `scratch` has.
+    /// Records the counts of the segments the index in `scratch` has. All
+    /// others have to be right as tantivy has them.
     pub fn write(mut self, scratch: &ScratchDirectory) -> Result<()> {
         let path = Path::new("meta.json");
         let mut meta: serde_json::Value =
@@ -104,10 +119,26 @@ impl TokenCounts {
             .filter_map(|segment| Some(segment["segment_id"].as_str()?.replace('-', "")))
             .collect();
         self.token_counts.retain(|segment, _| present.contains(segment));
-        meta["payload"] = match self.token_counts.is_empty() {
-            true => serde_json::Value::Null,
-            false => serde_json::to_string(&self).map_err(index_err)?.into(),
-        };
+        self.exact = true;
+        meta["payload"] = serde_json::to_string(&self).map_err(index_err)?.into();
         scratch.put(path, serde_json::to_vec(&meta).map_err(index_err)?).map_err(index_err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counts_are_only_trusted_where_a_split_says_so() {
+        let id = SegmentId::generate_random();
+        let older = TokenCounts::of_payload(None);
+        assert!(!older.knows(id) && older.get(id, "k").is_none());
+        let listed = format!(r#"{{"token_counts":{{"{}":{{"k":7}}}}}}"#, id.uuid_string());
+        let listed = TokenCounts::of_payload(Some(&listed));
+        assert_eq!((listed.knows(id), listed.get(id, "k")), (true, Some(7)));
+        assert!(!listed.knows(SegmentId::generate_random()));
+        let new = TokenCounts::of_payload(Some(TokenCounts::OF_NEW));
+        assert!(new.knows(id) && !new.covers(id));
     }
 }

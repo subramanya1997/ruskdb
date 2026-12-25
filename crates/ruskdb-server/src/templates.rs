@@ -18,8 +18,8 @@ use ruskdb_common::{
 };
 use ruskdb_metastore::aliases::validate_alias_name;
 use ruskdb_metastore::names::{date_name, matches};
-use ruskdb_metastore::{Alias, Manifest, Section, Streams, now_ms};
-use serde::{Deserialize, Serialize};
+use ruskdb_metastore::{Alias, FailureOptions, Manifest, Section, Streams, now_ms};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, json};
 
 pub(crate) use self::merge::overlay_values;
@@ -40,6 +40,14 @@ pub struct Content {
     pub mappings: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aliases: Option<BTreeMap<String, Alias>>,
+    /// About the data streams it makes. What is `null` takes back what the
+    /// templates before it say.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "even_null")]
+    pub data_stream_options: Option<Value>,
+}
+
+fn even_null<'de, D: Deserializer<'de>>(from: D) -> std::result::Result<Option<Value>, D::Error> {
+    Value::deserialize(from).map(Some)
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -125,12 +133,46 @@ impl Section for Templates {
 pub struct Design {
     pub config: IndexConfig,
     pub aliases: BTreeMap<String, Alias>,
+    /// Those of a data stream, if anything is said about them.
+    pub options: Option<Value>,
+}
+
+/// Puts what one template says about data streams over what those before it
+/// say. The parts are those that [`Content`] may have.
+fn put_over(under: &mut Option<Value>, over: &Value) {
+    let Value::Object(over) = over else {
+        *under = None;
+        return;
+    };
+    let under = under.get_or_insert_with(|| json!({}));
+    for (name, value) in over {
+        // How long to keep something is a value, even if that is for ever.
+        let is_value = name == "data_retention" || !matches!(value, Value::Object(_) | Value::Null);
+        let mut before = under.get(name).cloned();
+        if is_value {
+            before = Some(value.clone());
+        } else {
+            put_over(&mut before, value);
+        }
+        let Some(under) = under.as_object_mut() else { return };
+        match before {
+            Some(Value::Object(empty)) if empty.is_empty() => under.remove(name),
+            Some(value) => under.insert(name.clone(), value),
+            None => under.remove(name),
+        };
+    }
 }
 
 impl Design {
     fn new(index: &str) -> Self {
         let config = IndexConfig { format: CURRENT_FORMAT, name: index.to_string(), ..Default::default() };
-        Self { config, aliases: BTreeMap::new() }
+        Self { config, ..Self::default() }
+    }
+
+    /// What is asked of the failure store of a data stream.
+    pub(crate) fn failure_options(&self) -> Result<Option<FailureOptions>> {
+        let options = self.options.as_ref().and_then(|options| options.get("failure_store"));
+        options.map(FailureOptions::deserialize).transpose().map_err(Error::internal)
     }
 
     pub(crate) fn add(&mut self, content: &Content) -> Result<()> {
@@ -138,8 +180,11 @@ impl Design {
             settings::apply(&mut self.config, settings)?;
         }
         if let Some(mappings) = &content.mappings {
-            merge::overlay(&mut self.config.mapping, Mapping::from_request(mappings)?);
+            merge::overlay(&mut self.config.mapping, Mapping::from_request(mappings)?)?;
             about_source_mode(mappings);
+        }
+        if let Some(options) = &content.data_stream_options {
+            put_over(&mut self.options, options);
         }
         self.add_aliases(content)
     }
@@ -331,6 +376,15 @@ impl Templates {
         if template.data_stream.is_some() {
             let options = &mut design.config.mapping.options;
             options.insert("_data_stream_timestamp".into(), json!({ "enabled": true }));
+        }
+        // Then no document can be found without its routing.
+        if template.data_stream.is_some_and(|stream| stream.allow_custom_routing) {
+            let options = &mut design.config.mapping.options;
+            if options.get("_routing").is_some_and(|routing| routing["required"] == json!(false)) {
+                let reason = "contradicting `_routing.required` settings";
+                return Err(Problem::bad("mapper_parsing_exception", reason).into());
+            }
+            options.insert("_routing".into(), json!({ "required": true }));
         }
         Ok(design)
     }
@@ -638,7 +692,16 @@ impl Node {
         template: &IndexTemplate,
         scripts: &Arc<StoredScripts>,
     ) -> Result<()> {
-        let checked = all.compose("template-check", template).and_then(|mut design| {
+        let design = all.compose("template-check", template);
+        if template.data_stream.is_none()
+            && design.as_ref().is_ok_and(|design| !matches!(design.failure_options(), Ok(None)))
+        {
+            return Err(Error::invalid(format!(
+                "index template [{name}] specifies data stream options that can only be used in combination with \
+                 a data stream"
+            )));
+        }
+        let checked = design.and_then(|mut design| {
             if template.data_stream.is_some() {
                 prepare(&mut design.config, None)?;
             }
@@ -810,6 +873,40 @@ mod tests {
         ] {
             assert_eq!(overlap(a, b), expected, "{a} {b}");
             assert_eq!(overlap(b, a), expected, "{b} {a}");
+        }
+    }
+
+    /// As in Elasticsearch 9.6.
+    #[test]
+    fn options_are_put_over_each_other() {
+        let store = |of: Value| json!({ "failure_store": of });
+        let kept = |time: Value| json!({ "enabled": true, "data_retention": time });
+        let all = store(json!({ "enabled": true, "lifecycle": kept(json!("10d")) }));
+        let without_time = store(json!({ "lifecycle": null }));
+        let undecided = store(json!({ "enabled": null }));
+        for (parts, expected) in [
+            (vec![&without_time], Some(json!({}))),
+            (vec![&Value::Null], None),
+            (vec![&all, &Value::Null], None),
+            (vec![&all, &store(Value::Null)], Some(json!({}))),
+            (vec![&all, &without_time], Some(store(json!({ "enabled": true })))),
+            (vec![&all, &undecided], Some(store(json!({ "lifecycle": kept(json!("10d")) })))),
+            (vec![&all, &without_time, &undecided], Some(json!({}))),
+            (vec![&undecided, &all], Some(all.clone())),
+            (
+                vec![&all, &store(json!({ "lifecycle": { "enabled": false } }))],
+                Some(store(
+                    json!({ "enabled": true, "lifecycle": { "enabled": false, "data_retention": "10d" } }),
+                )),
+            ),
+            (
+                vec![&all, &store(json!({ "lifecycle": kept(Value::Null) }))],
+                Some(store(json!({ "enabled": true, "lifecycle": kept(Value::Null) }))),
+            ),
+        ] {
+            let mut found = None;
+            parts.iter().for_each(|part| put_over(&mut found, part));
+            assert_eq!(found, expected, "{parts:?}");
         }
     }
 

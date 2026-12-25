@@ -8,7 +8,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use ruskdb_common::{Error, Problem, Result};
-use ruskdb_metastore::names::{aliases_of, matches};
+use ruskdb_metastore::names::{aliases_of, check_plain, matches};
 use ruskdb_metastore::{Alias, Expand};
 use serde_json::{Map, Value, json};
 
@@ -234,6 +234,7 @@ async fn find(
     params: &Params,
 ) -> Result<(Map<String, Value>, Vec<String>)> {
     let expand = expand(params, Expand::EVERYTHING)?;
+    check_plain(index.unwrap_or("_all"))?;
     let staleness = node.config.search.manifest_staleness;
     let (aliases, streams) = (node.metastore.aliases(staleness), node.metastore.streams(staleness));
     let (aliases, streams) = (aliases.await?, streams.await?);

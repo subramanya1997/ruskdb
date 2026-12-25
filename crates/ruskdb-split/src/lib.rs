@@ -5,6 +5,7 @@
 //! hotcache of the bytes needed to open it, and a footer locating both.
 
 mod bundle;
+mod constant;
 mod deletes;
 mod directory;
 mod document;
@@ -31,6 +32,7 @@ mod written;
 pub use bundle::{
     BuiltSplit, BuiltSplitFile, apply_deletes, build_split, build_split_file, unpack_split, unpack_split_file,
 };
+pub use constant::ConstantField;
 pub use deletes::DeletedDocs;
 pub use directory::SplitDirectory;
 pub use document::Built;
@@ -45,7 +47,7 @@ pub use numbers::{
     Versions,
 };
 pub use ranges::{End, Span, ip_at, place_of_ip};
-pub use runtime::{FieldScript, RuntimeField};
+pub use runtime::{FieldScript, Lookup, RuntimeField};
 pub use scratch::ScratchDirectory;
 pub use scripted::{ScriptClock, Tally, as_precise, metadata};
 pub use series::{

@@ -324,6 +324,65 @@ async fn repeated_searches_are_answered_from_the_result_cache_until_the_index_ch
         assert_eq!(headers["x-ruskdb-cache"], second, "{path} {body}");
     }
 
+    // Nor is what a script finds by the clock or by chance, also if the
+    // mapping has the script.
+    let clock = json!({ "script": "doc['status'].value < System.currentTimeMillis()" });
+    let field = |source: &str| json!({ "x": { "type": "long", "script": source } });
+    let ranged = json!({ "range": { "x": { "gte": 0 } } });
+    for (body, second) in [
+        (json!({ "query": { "script": clock } }), "miss"),
+        (json!({ "query": { "script": { "script": "doc['status'].value > 1" } } }), "hit"),
+        (json!({ "aggs": { "a": { "filter": { "script": clock } } } }), "miss"),
+        (json!({ "query": ranged, "runtime_mappings": field("emit(new Date().getTime())") }), "miss"),
+        (json!({ "query": ranged, "runtime_mappings": field("emit((long) (Math.random() * 9))") }), "miss"),
+        (json!({ "query": ranged, "runtime_mappings": field("emit(1)") }), "hit"),
+    ] {
+        for expected in ["miss", second] {
+            let (status, answer, headers) = api.call(Method::POST, logs, &body.to_string()).await;
+            assert_eq!(
+                (status, &headers["x-ruskdb-cache"].to_str().unwrap()),
+                (StatusCode::OK, &expected),
+                "{answer}"
+            );
+        }
+    }
+    api.put("/timed", json!({ "mappings": { "runtime": field("emit(System.nanoTime())") } })).await;
+    api.put("/timed/_doc/1", json!({})).await;
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..5 {
+        let shown = json!({ "query": { "match_all": {} }, "fields": ["x"] }).to_string();
+        let (_, answer, headers) = api.call(Method::POST, "/timed/_search", &shown).await;
+        assert_eq!(headers["x-ruskdb-cache"], "miss");
+        seen.insert(answer["hits"]["hits"][0]["fields"]["x"].to_string());
+        // What is kept of a split does not go by them either.
+        let odd = json!({ "script": { "script": "doc['x'].value % 2 == 1" } });
+        let body = json!({ "size": 0, "aggs": { "a": { "filter": odd } } }).to_string();
+        let (status, answer, _) = api.call(Method::POST, "/timed/_search", &body).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+    }
+    assert!(seen.len() > 1, "{seen:?}");
+
+    // Nor are boosts for an index that a name may no longer stand for.
+    for (index, of) in [("one", "favourite"), ("two", "other")] {
+        api.put(&format!("/{index}"), json!({ "aliases": { of: {} } })).await;
+        api.put(&format!("/{index}/_doc/{index}"), json!({})).await;
+    }
+    let best = async |boosted: &str| {
+        let body = json!({ "indices_boost": [{ boosted: 5 }] }).to_string();
+        let (_, answer, headers) = api.call(Method::POST, "/one,two/_search", &body).await;
+        let cache = headers["x-ruskdb-cache"].to_str().unwrap().to_string();
+        (answer["hits"]["hits"][0]["_id"].as_str().unwrap().to_string(), cache)
+    };
+    let expected = |id: &str, cache: &str| (id.to_string(), cache.to_string());
+    assert_eq!(best("one").await, expected("one", "miss"));
+    assert_eq!(best("one").await, expected("one", "hit"));
+    assert_eq!(best("favourite").await, expected("one", "miss"));
+    let moved = json!({ "actions": [
+        { "remove": { "index": "one", "alias": "favourite" } }, { "add": { "index": "two", "alias": "favourite" } }
+    ] });
+    assert_eq!(api.post("/_aliases", moved).await.0, 200);
+    assert_eq!(best("favourite").await, expected("two", "miss"));
+
     // Nor is what depends on a document of another index.
     let vectors = json!({ "mappings": { "properties": { "v": { "type": "dense_vector", "dims": 2 } } } });
     api.put("/vectors", vectors.clone()).await;
@@ -333,7 +392,14 @@ async fn repeated_searches_are_answered_from_the_result_cache_until_the_index_ch
     }
     let lookup = json!({ "lookup": { "index": "asked", "id": "it", "path": "v" } });
     let knn = json!({ "field": "v", "k": 1, "query_vector_builder": lookup });
-    for body in [json!({ "knn": knn }), json!({ "query": { "bool": { "must": [{ "knn": knn }] } } })] {
+    let again = json!({ "window_size": 1, "query": { "rescore_query": { "match_all": {} } } });
+    let rescorer = json!({ "retriever": { "knn": knn }, "rescore": again });
+    for body in [
+        json!({ "knn": knn }),
+        json!({ "query": { "bool": { "must": [{ "knn": knn }] } } }),
+        json!({ "retriever": { "knn": knn } }),
+        json!({ "retriever": { "rescorer": rescorer } }),
+    ] {
         for (v, expected) in [([0, 1], "1"), ([1, 0], "2")] {
             api.put("/asked/_doc/it", json!({ "v": v })).await;
             let (_, found, _) = api.call(Method::POST, "/vectors/_search", &body.to_string()).await;
