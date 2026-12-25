@@ -6,6 +6,8 @@ mod error;
 mod glob;
 mod kind;
 mod mapping;
+mod mode;
+pub mod murmur3;
 mod routing;
 mod script;
 mod shape;
@@ -22,6 +24,7 @@ pub use error::{Cause, Error, FailedShard, Problem, Result};
 pub use glob::glob;
 pub use kind::{FieldType, Kind, mapping_error};
 pub use mapping::{Dynamic, FieldMapping, Leaf, METADATA, Mapping, Part, TIMESTAMP, java_text};
+pub use mode::{IndexMode, MODE_FIELD};
 pub use routing::Routing;
 pub use script::{ScriptSource, StoredScripts};
 pub use shape::{names, parsing, token, unknown_key};
@@ -147,7 +150,7 @@ impl IndexConfig {
     }
 
     /// A setting that is a number, however it was written.
-    fn number(&self, name: &str) -> Option<u64> {
+    pub fn number(&self, name: &str) -> Option<u64> {
         let value = self.settings.get(name)?;
         value.as_u64().or_else(|| value.as_str().and_then(|text| text.parse().ok()))
     }

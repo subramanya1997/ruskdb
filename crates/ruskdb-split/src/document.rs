@@ -14,6 +14,7 @@ use crate::flattened::{Found, Keyed, MOST_WITH_KEYS, each_value};
 use crate::infer::{Inference, not_allowed};
 use crate::mapper::{DocMapper, MappedField};
 use crate::ranges::ip_at;
+use crate::series::{Dimensions, Identity};
 use crate::synthetic::{Form, Keep, forms};
 use crate::values::Scalar;
 use crate::written::Written;
@@ -30,6 +31,8 @@ pub struct Built {
     /// What has to be added to the mapping first. The document is then to be
     /// built again: as it is, it lacks these.
     pub missing: NewFields,
+    /// What it is known by, if that follows from what it says.
+    pub identity: Option<Identity>,
 }
 
 /// The mapped names, by their parts.
@@ -122,6 +125,10 @@ struct Draft<'a> {
     apart_bytes: usize,
     /// Bytes of the values of flattened fields with their keys.
     keyed_bytes: usize,
+    /// For an index of time series: what says which one it belongs to, and
+    /// when it was, in nanoseconds.
+    dimensions: Dimensions<'a>,
+    time: Option<i64>,
 }
 
 /// Bytes of the values of a document that are held apart. A long text can be
@@ -197,11 +204,21 @@ fn refused(reason: String, why: String) -> Error {
     Problem::bad("document_parsing_exception", reason).because(cause).into()
 }
 
+/// How errors speak of a document. One of a time series has no id before all
+/// of it is read.
+fn document(id: &str) -> String {
+    match id {
+        "" => "a time series document".into(),
+        id => format!("document with id '{id}'"),
+    }
+}
+
 /// The error of the document `id` with a value that a field cannot have.
 pub(crate) fn unreadable(field: &str, kind: Kind, id: &str, value: &Value, why: String) -> Error {
     let reason = format!(
-        "failed to parse field [{field}] of type [{}] in document with id '{id}'. Preview of field's value: '{}'",
+        "failed to parse field [{field}] of type [{}] in {}. Preview of field's value: '{}'",
         kind.name(),
+        document(id),
         java_text(value)
     );
     refused(reason, why)
@@ -226,8 +243,8 @@ pub(crate) fn no_object(field: &str, id: &str, value: &Value) -> Error {
     let why = format!("Failed to parse object: expecting token of type [START_OBJECT] but found [{token}]");
     let cause = Problem::bad("parsing_exception", why);
     let reason = format!(
-        "failed to parse field [{field}] of type [flattened] in document with id '{id}'. Preview of field's \
-         value: '{}'",
+        "failed to parse field [{field}] of type [flattened] in {}. Preview of field's value: '{}'",
+        document(id),
         java_text(value)
     );
     Problem::bad("document_parsing_exception", reason).because(cause).into()
@@ -288,7 +305,8 @@ impl DocMapper {
         value: &Value,
         multi_valued: &mut BTreeSet<String>,
     ) -> Result<Built> {
-        let mut draft = self.read(id, raw, value)?;
+        let hash = self.series.as_ref().map(|series| series.hash(raw, value)).transpose()?;
+        let mut draft = self.read(if hash.is_some() { "" } else { id }, raw, value)?;
         if let Some(number) = self.required_time {
             let times = draft.counts[number];
             if times != 1 {
@@ -297,7 +315,24 @@ impl DocMapper {
                 return Err(refused(format!("failed to parse: {why}"), why));
             }
         }
-        draft.doc.add_text(self.id_field(), id);
+        let identity = match (&self.series, hash) {
+            (Some(series), Some(hash)) => {
+                let kind = self.required_time.map_or(Kind::Date, |number| self.fields[number].kind);
+                let (time, dimensions) =
+                    (draft.time.unwrap_or_default(), std::mem::take(&mut draft.dimensions));
+                let parsed = |why: String| refused(format!("failed to parse: {why}"), why);
+                series.check_time(time).map_err(parsed)?;
+                let own = series.identify(hash, dimensions, time, kind);
+                if !id.is_empty() {
+                    series.check_id(id, &own.id).map_err(parsed)?;
+                }
+                draft.doc.add_text(series.series.field, &own.series);
+                draft.doc.add_text(series.routing_hash.field, &own.routing_hash);
+                Some(own)
+            }
+            _ => None,
+        };
+        draft.doc.add_text(self.id_field(), identity.as_ref().map_or(id, |own| &own.id));
         let source = self.keep(raw.into(), Some(value))?;
         if !draft.apart.is_empty() {
             draft.doc.add_text(self.source_field(), source.unwrap_or_default());
@@ -318,7 +353,7 @@ impl DocMapper {
                 draft.doc.add_text(system.ignored, name.as_ref());
             }
         }
-        Ok(Built { doc: draft.doc, times: draft.times, missing: draft.missing })
+        Ok(Built { doc: draft.doc, times: draft.times, missing: draft.missing, identity })
     }
 
     fn read<'a>(&'a self, id: &'a str, raw: &'a str, value: &Value) -> Result<Draft<'a>> {
@@ -339,6 +374,8 @@ impl DocMapper {
             apart: Map::new(),
             apart_bytes: 0,
             keyed_bytes: 0,
+            dimensions: Dimensions::default(),
+            time: None,
         };
         if self.tree.exact
             && let Some(name) = object.keys().find(|key| METADATA.contains(&key.as_str()))
@@ -510,6 +547,9 @@ impl DocMapper {
             }
             draft.doc.add_text(field.field, &word);
             draft.doc.add_text(with_keys.field, &keyed);
+            if field.dimension_keys.iter().any(|dimension| dimension == key) {
+                draft.dimensions.add_word(format!("{}.{key}", field.name).into(), &word);
+            }
             draft.counts[number] += 1;
             draft.keyed_bytes += keyed.len();
             if draft.keyed_bytes > MOST_WITH_KEYS {
@@ -567,7 +607,10 @@ impl DocMapper {
                 within(&mut draft.missing, parent, |fields| finder.add(fields, parent, key, value))
             }
             (Dynamic::Runtime, _) => Err(Error::invalid("[dynamic: runtime] is not supported yet")),
-            _ => Ok(()),
+            _ => match &self.series {
+                Some(series) => series.check_left_out(parent, key, value),
+                None => Ok(()),
+            },
         }
     }
 
@@ -638,6 +681,9 @@ impl DocMapper {
             }
             draft.doc.add_text(field, word);
             draft.counts[number] += 1;
+            if mapped.dimension {
+                draft.dimensions.add_word(mapped.name.as_str().into(), word);
+            }
             return Ok(());
         }
         let read = match (mapped.reading.read(value), &mapped.null_value) {
@@ -654,6 +700,9 @@ impl DocMapper {
             }
             Err(why) => return Err(unreadable(&mapped.name, mapped.kind, draft.id, value, why)),
         };
+        if mapped.dimension {
+            draft.dimensions.add(mapped.name.as_str().into(), &scalar);
+        }
         match scalar {
             Scalar::Text(text) => draft.doc.add_text(field, text),
             Scalar::Long(n) => draft.doc.add_i64(field, n),
@@ -675,6 +724,9 @@ impl DocMapper {
             }
             Scalar::Date(nanos) => {
                 draft.doc.add_date(field, DateTime::from_timestamp_nanos(nanos));
+                if self.required_time == Some(number) {
+                    draft.time = Some(nanos);
+                }
                 if Some(field) == self.timestamp {
                     let time = nanos.div_euclid(1000);
                     let (first, last) = draft.times.unwrap_or((time, time));

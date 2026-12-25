@@ -17,6 +17,7 @@ use super::bulk::token;
 use super::options::{Params, flag};
 use super::{ApiResult, json_body, settings};
 use crate::Node;
+use crate::streams::prepare;
 use crate::templates::{
     ComponentTemplate, Content, IndexTemplate, LegacyTemplate, StreamTemplate, Templates, failed_validation,
     invalid_template, problem,
@@ -447,7 +448,10 @@ fn simulated(all: &Templates, name: &str, index: &str, params: &Params) -> Resul
     let style = Style::of(params);
     // Names of aliases that depend on the index are shown as they are in
     // the template.
-    let design = all.compose(index, template)?;
+    let mut design = all.compose(index, template)?;
+    if template.data_stream.is_some() {
+        prepare(&mut design.config, None)?;
+    }
     let components = template.composed_of.iter().filter_map(|name| all.component.get(name));
     let contents = components.map(|component| &component.template).chain(&template.template);
     let mut aliases = BTreeMap::new();

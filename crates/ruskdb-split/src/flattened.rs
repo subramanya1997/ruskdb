@@ -188,7 +188,8 @@ impl DocMapper {
     /// What holds the values of `name`, be it a field or a key of a flattened
     /// one, and the name to open its column by.
     pub fn holder<'a>(&'a self, name: &'a str) -> Option<(&'a MappedField, Cow<'a, str>)> {
-        let mapped = self.mapped(name).map(|field| (field, Cow::Borrowed(name)));
+        let mapped = self.mapped(name).or_else(|| self.series_column(name));
+        let mapped = mapped.map(|field| (field, Cow::Borrowed(name)));
         mapped.or_else(|| self.keyed(name).map(|keyed| (keyed.field, Cow::Owned(keyed.column()))))
     }
 
@@ -199,7 +200,7 @@ impl DocMapper {
         pattern: &'a str,
     ) -> impl Iterator<Item = (&'a MappedField, &'a str, Cow<'a, str>)> {
         let keyed = self.keyed(pattern).map(|keyed| (keyed.field, pattern, keyed.column().into()));
-        let mapped = self.matching(pattern);
+        let mapped = self.matching(pattern).chain(self.series_column(pattern));
         mapped.map(|field| (field, field.name.as_str(), field.name.as_str().into())).chain(keyed)
     }
 }

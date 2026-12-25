@@ -277,15 +277,38 @@ async fn run_bulk(
                 if docs.is_empty() {
                     continue;
                 }
-                match by_index.entry(to.index.into_owned()) {
-                    Entry::Vacant(group) => {
-                        group.insert(docs);
+                let mut spread = HashMap::new();
+                match node.times(&to).await {
+                    Ok(None) => {
+                        spread.insert(to.index.into_owned(), docs);
                     }
-                    // Known by several names. What is written to one document
-                    // has to stay in order.
-                    Entry::Occupied(mut group) => {
-                        group.get_mut().append(&mut docs);
-                        group.get_mut().sort_unstable_by_key(|(position, _)| *position);
+                    Ok(Some(mut times)) => {
+                        for (position, doc) in docs {
+                            match times.index_for(&doc).await {
+                                Ok(index) => spread.entry(index).or_default().push((position, doc)),
+                                Err(error) => {
+                                    outcomes[position] = Some(Written::failed(name.clone(), doc.id, &error));
+                                }
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        for (position, doc) in docs {
+                            outcomes[position] = Some(Written::failed(name.clone(), doc.id, &error));
+                        }
+                    }
+                }
+                for (index, mut docs) in spread {
+                    match by_index.entry(index) {
+                        Entry::Vacant(group) => {
+                            group.insert(docs);
+                        }
+                        // Known by several names. What is written to one
+                        // document has to stay in order.
+                        Entry::Occupied(mut group) => {
+                            group.get_mut().append(&mut docs);
+                            group.get_mut().sort_unstable_by_key(|(position, _)| *position);
+                        }
                     }
                 }
             }

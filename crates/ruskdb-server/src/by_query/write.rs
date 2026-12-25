@@ -82,9 +82,26 @@ impl Run {
                     continue;
                 }
             };
+            let mut times = match self.node.times(&to).await {
+                Ok(times) => times,
+                Err(error) => {
+                    written.fail_all(&name, docs.into_iter().map(|doc| doc.id), &error, proceed);
+                    continue;
+                }
+            };
             for mut doc in docs {
-                match admit(&name, &to, &mut doc) {
-                    Ok(()) => by_index.entry(to.index.to_string()).or_default().push(doc),
+                let mut index = admit(&name, &to, &mut doc).map(|()| to.index.to_string());
+                if let (Ok(index), Some(times)) = (&mut index, &mut times) {
+                    match times.index_for(&doc).await {
+                        Ok(found) => *index = found,
+                        Err(error) => {
+                            written.fail_all(&name, [doc.id], &error, proceed);
+                            continue;
+                        }
+                    }
+                }
+                match index {
+                    Ok(index) => by_index.entry(index).or_default().push(doc),
                     Err(error) => {
                         let name = to.within.as_ref().map_or(&name, |within| &within.stream);
                         written.fail_all(name, [doc.id], &error, proceed);
@@ -137,13 +154,13 @@ impl Run {
     ) -> Result<Vec<ItemResult>> {
         self.check_copies(index, docs.len()).await?;
         if let Kind::Copy(_) = self.operation.request.kind {
-            let terms = Terms { uuid: None, together };
+            let terms = Terms { uuid: None, together, copies: true };
             return self.node.write_on(index, docs, self.operation.request.may_create, terms).await;
         }
         // Not to an index that has got the name since, nor to create one.
         let missing = || Error::NotFound(format!("index [{index}]"));
         let uuid = Some(self.snapshot.uuid_of(index).ok_or_else(missing)?);
-        self.node.write_on(index, docs, false, Terms { uuid, together }).await
+        self.node.write_on(index, docs, false, Terms { uuid, together, copies: false }).await
     }
 
     /// There is one copy of the data that anybody here knows of.

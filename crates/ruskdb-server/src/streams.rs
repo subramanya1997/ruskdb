@@ -7,10 +7,11 @@
 //! stream; the next one then has a higher number.
 
 mod own;
+mod times;
 
 use std::time::Duration;
 
-use ruskdb_common::{Error, IndexConfig, Problem, Result, TIMESTAMP};
+use ruskdb_common::{Error, IndexConfig, IndexMode, Problem, Result, TIMESTAMP};
 use ruskdb_ingest::{Action, Condition, DocInput};
 use ruskdb_metastore::aliases::{Aliases, Change};
 use ruskdb_metastore::names::{Destination, Within, date_name};
@@ -18,7 +19,8 @@ use ruskdb_metastore::streams::{index_name, no_such_stream, validate_stream_name
 use ruskdb_metastore::{Alias, Backing, Manifest, Own, Stream, Streams, now_ms};
 use serde_json::json;
 
-pub(crate) use self::own::{Outlook, Reach, reach};
+pub(crate) use self::own::{Outlook, Reach, next_mode, reach};
+pub(crate) use self::times::{joined, prepare};
 use crate::Node;
 use crate::api::settings;
 use crate::templates::{IndexTemplate, StreamTemplate, Templates};
@@ -255,7 +257,7 @@ impl Node {
         let aliases = templates.compose(name, template)?.aliases;
         aliases.values().try_for_each(check_alias_of_stream)?;
 
-        let (first, generation) = self.create_backing(&templates, name, 1, &Own::default()).await?;
+        let (first, generation) = self.create_backing(&templates, name, 1, &Own::default(), &[]).await?;
         let stream = begin(about, generation, vec![first.clone()]);
         let created = async {
             let edit = |all: &mut Aliases, streams: &mut Streams| {
@@ -298,19 +300,29 @@ impl Node {
     }
 
     /// Creates an index for a stream, with the first number from `generation`
-    /// on that is free.
+    /// on that is free. `others` are the indexes the stream has.
     async fn create_backing(
         &self,
         templates: &Templates,
         stream: &str,
         generation: u64,
         own: &Own,
+        others: &[Backing],
     ) -> Result<(Backing, u64)> {
+        let mut periods = None;
         for generation in generation..generation.saturating_add(MAX_TRIES) {
             let mut design = own::design(templates, stream, &name_today(stream, generation)?, own)?;
             adopt(&mut design.config)?;
             // Searches for a time then leave out what is of another.
             design.config.timestamp_field.get_or_insert_with(|| TIMESTAMP.into());
+            if design.config.mode() == IndexMode::TimeSeries {
+                if periods.is_none() {
+                    periods = Some(self.periods(others).await?);
+                }
+                let periods = periods.as_deref().unwrap_or_default();
+                prepare(&mut design.config, periods.iter().map(|(_, period)| period.until).max())?;
+                times::check_apart(&design.config, periods)?;
+            }
             match self.create_index_with(design.config, Default::default()).await {
                 Err(Error::AlreadyExists(_)) => {}
                 created => return Ok((Backing::of(&*created?), generation)),
@@ -331,7 +343,7 @@ impl Node {
     pub(crate) async fn move_on(&self, name: &str, seen: &Stream) -> Result<String> {
         let templates = self.templates().await?;
         let (next, generation) =
-            self.create_backing(&templates, name, seen.generation + 1, &seen.own).await?;
+            self.create_backing(&templates, name, seen.generation + 1, &seen.own, &seen.indexes).await?;
         let last = seen.last();
         let edit = |streams: &mut Streams| {
             if streams.get(name).is_some_and(|stream| stream.id != seen.id) {

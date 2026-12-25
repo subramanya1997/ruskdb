@@ -3,12 +3,12 @@
 //! that are there already, mappings never.
 
 use futures::StreamExt;
-use ruskdb_common::{Error, IndexConfig, Result, java_text};
+use ruskdb_common::{Error, IndexConfig, IndexMode, Result, java_text};
 use ruskdb_metastore::streams::no_such_stream;
 use ruskdb_metastore::{Backing, Own, Stream, Streams};
 use serde_json::{Map, Value, json};
 
-use super::{adopt, template_of};
+use super::{adopt, prepare, template_of};
 use crate::Node;
 use crate::api::describe;
 use crate::api::settings::Update;
@@ -33,7 +33,7 @@ const SETTINGS: &[(&str, Reach)] = &[
 ];
 
 /// Indexes of a stream that are changed at the same time.
-const AT_ONCE: usize = 8;
+pub(super) const AT_ONCE: usize = 8;
 
 pub(crate) fn reach(setting: &str) -> Option<Reach> {
     SETTINGS.iter().find(|(name, _)| *name == setting).map(|(_, reach)| *reach)
@@ -53,6 +53,11 @@ pub(super) fn design(templates: &Templates, stream: &str, index: &str, own: &Own
     Ok(design)
 }
 
+/// The mode the next index of a stream is going to be in, if there can be one.
+pub(crate) fn next_mode(templates: &Templates, stream: &str, own: &Own) -> Option<IndexMode> {
+    design(templates, stream, stream, own).ok().map(|design| design.config.mode())
+}
+
 impl Node {
     /// Fails if no index could be made like that.
     pub(crate) fn outlook(&self, templates: &Templates, stream: &str, own: &Own) -> Result<Outlook> {
@@ -60,6 +65,7 @@ impl Node {
         // That it is hidden goes without saying.
         let settings = design.config.settings.clone();
         adopt(&mut design.config)?;
+        prepare(&mut design.config, None)?;
         self.check_design(&design)?;
         Ok(Outlook { own: own.clone(), next: IndexConfig { settings, ..design.config } })
     }

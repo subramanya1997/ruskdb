@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ruskdb_common::{Error, IndexConfig, Problem, Result};
+use ruskdb_common::{Error, IndexConfig, IndexMode, Problem, Result};
 use ruskdb_metastore::aliases::Alias;
 use ruskdb_metastore::{Access, Manifest};
 use serde_json::Value;
@@ -89,6 +89,12 @@ impl Node {
             let index = &source.config.name;
             return Err(Error::invalid(format!(
                 "cannot resize the write index [{index}] for data stream [{stream}]"
+            )));
+        }
+        if how == Resize::Split && source.config.mode() == IndexMode::TimeSeries {
+            return Err(Error::invalid(format!(
+                "index-split is not supported because the destination index [{}] is in time_series mode",
+                source.config.name
             )));
         }
         if source.check(Access::Write).is_ok() {

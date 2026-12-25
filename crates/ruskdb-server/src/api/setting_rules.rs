@@ -1,10 +1,11 @@
 //! What values index settings take, whether they can be changed, and what
 //! holds where nothing is said.
 
+use crate::units::parse_time;
 use ruskdb_common::{Error, Problem, Result};
 
 use self::Change::{Always, Never, WhenClosed};
-use self::Kind::{Flag, Long, Number, OneOf, Text, Time};
+use self::Kind::{Flag, Long, Number, OneOf, Text, Time, TimeWithin};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -14,6 +15,8 @@ pub enum Kind {
     /// From, with no upper limit.
     Long(i64),
     Time,
+    /// From and up to these.
+    TimeWithin(&'static str, &'static str),
     OneOf(&'static [&'static str]),
     Text,
 }
@@ -52,14 +55,18 @@ pub const RULES: &[Rule] = &[
     rule("hidden", "false", Flag, Always),
     rule("highlight.max_analyzed_offset", "1000000", Number(1), Always),
     rule("load_fixed_bitset_filters_eagerly", "true", Flag, WhenClosed),
+    rule("look_ahead_time", "9m", TimeWithin("1m", "7d"), Always),
+    rule("look_back_time", "2h", TimeWithin("1m", "7d"), Always),
     rule("mapping.array_objects.limit", "50000", Number(1), Always),
     rule("mapping.coerce", "true", Flag, WhenClosed),
     rule("mapping.depth.limit", "20", Number(1), Always),
     rule("mapping.field_name_length.ignore_dynamic_beyond_limit", "false", Flag, Always),
     rule("mapping.field_name_length.limit", "9223372036854775807", Long(1), Always),
     rule("mapping.ignore_malformed", "false", Flag, WhenClosed),
+    rule("mapping.dimension_fields.limit", "32768", Number(0), Always),
     rule("mapping.nested_fields.limit", "100", Number(0), Always),
     rule("mapping.nested_objects.limit", "10000", Number(0), Always),
+    rule("mapping.synthetic_id", "true", Flag, Never),
     rule("mapping.synthetic_source_keep", "none", OneOf(&["none", "arrays"]), WhenClosed),
     rule("mapping.total_fields.ignore_dynamic_beyond_limit", "false", Flag, Always),
     rule("mapping.total_fields.limit", "1000", Number(0), Always),
@@ -93,8 +100,14 @@ pub const RULES: &[Rule] = &[
 
 /// Settings and groups of them that stay as they were when the index was
 /// created, besides those with a rule.
-const FIXED: &[&str] =
-    &["mapping.source.mode", "routing_partition_size", "routing_path", "sort.", "timestamp_field"];
+const FIXED: &[&str] = &[
+    "mapping.source.mode",
+    "routing_partition_size",
+    "routing_path",
+    "sort.",
+    "time_series.start_time",
+    "timestamp_field",
+];
 
 /// Likewise those that only a closed index lets change.
 const WHEN_CLOSED: &[&str] =
@@ -102,6 +115,11 @@ const WHEN_CLOSED: &[&str] =
 
 fn find(name: &str) -> Option<&'static Rule> {
     RULES.iter().find(|rule| rule.name == name)
+}
+
+/// What holds where nothing is said.
+pub fn usual(name: &str) -> Option<&'static str> {
+    find(name).map(|rule| rule.default)
 }
 
 pub fn change_of(name: &str) -> Change {
@@ -141,11 +159,24 @@ pub fn check(name: &str, text: &str) -> Result<()> {
             }
             Ok(_) => Ok(()),
         },
-        Time => check_time(text).map_err(|why| {
-            let reason =
-                format!("failed to parse setting [index.{name}] with value [{text}] as a time value: {why}");
-            Error::invalid(reason)
-        }),
+        Time | TimeWithin(..) => {
+            check_time(text).map_err(|why| {
+                let what = format!("failed to parse setting [index.{name}] with value [{text}]");
+                Error::invalid(format!("{what} as a time value: {why}"))
+            })?;
+            let TimeWithin(least, most) = rule.kind else { return Ok(()) };
+            // Of the times without a unit only `-1` is not one.
+            let length = |text: &str| parse_time(name, text).unwrap_or(0);
+            let refuse = |why: &str, bound: &str| {
+                let what = format!("failed to parse value [{text}] for setting [index.{name}]");
+                Err(Error::invalid(format!("{what}, must be {why} [{bound}]")))
+            };
+            match length(text) {
+                given if given < length(least) => refuse(">=", least),
+                given if given > length(most) => refuse("<=", most),
+                _ => Ok(()),
+            }
+        }
     }
 }
 

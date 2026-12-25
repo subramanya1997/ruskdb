@@ -31,7 +31,7 @@ mod rollover;
 mod scripts;
 mod search;
 mod search_templates;
-mod setting_rules;
+pub(crate) mod setting_rules;
 pub(crate) mod settings;
 mod shape;
 mod shards;

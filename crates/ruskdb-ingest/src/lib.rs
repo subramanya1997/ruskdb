@@ -19,7 +19,7 @@ use std::time::Duration;
 use parking_lot::Mutex;
 use ruskdb_common::{Error, Mapping, Problem, Result};
 use ruskdb_metastore::{Access, Manifest, Metastore, SplitMeta};
-use ruskdb_split::{Built, DocMapper, NewFields, SplitCache};
+use ruskdb_split::{Built, DocMapper, Identity, NewFields, SplitCache};
 use ruskdb_storage::Storage;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -206,6 +206,9 @@ pub struct Terms<'a> {
     pub uuid: Option<&'a str>,
     /// Other writes that it belongs to.
     pub together: Option<&'a Together>,
+    /// Whether the documents are copies of others. An index of time series
+    /// gives them the ids they have there.
+    pub copies: bool,
 }
 
 /// Writes that are meant for one commit. It begins when the last of them has
@@ -270,13 +273,21 @@ impl PreparedBatch {
         // on its own.
         let mut found = Mapping::default();
         for (number, input) in inputs.iter().enumerate() {
-            let id = input.id.clone().unwrap_or_else(|| ulid::Ulid::new().to_string().to_lowercase());
+            // Documents of time series have ids of their own.
+            let made_up = || match mapper.series() {
+                Some(_) => String::new(),
+                None => ulid::Ulid::new().to_string().to_lowercase(),
+            };
+            let mut id = input.id.clone().unwrap_or_else(made_up);
             let prepared = match refused.get(&number) {
                 Some(error) => Err(error.clone()),
                 None => batch.prepare(&id, input),
             };
             let (outcome, error) = match prepared {
-                Ok((write, doc, missing)) => {
+                Ok(Prepared { write, doc, missing, identity }) => {
+                    if let Some(identity) = identity {
+                        id = identity.id;
+                    }
                     if !missing.is_empty() && (found.add_missing(&missing) || !refused.is_empty()) {
                         batch.missing.push((number, missing));
                     }
@@ -291,27 +302,29 @@ impl PreparedBatch {
         batch
     }
 
-    fn prepare(
-        &mut self,
-        id: &str,
-        input: &DocInput,
-    ) -> Result<(indexer::Write, Option<tantivy::TantivyDocument>, NewFields)> {
+    fn prepare(&mut self, id: &str, input: &DocInput) -> Result<Prepared> {
         let mapper = self.mapper.clone();
+        if matches!(input.action, Action::Update(_)) {
+            mapper.routing().check_update()?;
+        }
         mapper.routing().check(id, input.routing.as_deref())?;
         let write = match (&input.action, &input.id) {
-            (Action::Index | Action::Create, None) => indexer::Write::New,
-            (Action::Index, Some(_)) => indexer::Write::Replace,
-            (Action::Create, Some(_)) => indexer::Write::Create,
-            (Action::Delete, Some(_)) => indexer::Write::Delete,
-            (Action::Update(update), Some(_)) => {
+            (Action::Delete | Action::Update(_), None) => {
+                return Err(Error::invalid("an _id is required to delete or update a document"));
+            }
+            (Action::Index | Action::Create, None) if mapper.series().is_none() => indexer::Write::New,
+            (Action::Index, _) => indexer::Write::Replace,
+            (Action::Create, _) => indexer::Write::Create,
+            (Action::Delete, _) => {
+                mapper.routing().check_known(id)?;
+                indexer::Write::Delete
+            }
+            (Action::Update(update), _) => {
                 if update.script.is_none() {
                     patch::check(&input.raw)?;
                 }
                 // Which fields that brings is seen when it is applied.
-                return Ok((indexer::Write::Update, None, NewFields::new()));
-            }
-            (Action::Delete | Action::Update(_), None) => {
-                return Err(Error::invalid("an _id is required to delete or update a document"));
+                return Ok(indexer::Write::Update.into());
             }
         };
         let external = matches!(input.condition, Some(Condition::External { .. }));
@@ -323,23 +336,39 @@ impl PreparedBatch {
         if write == indexer::Write::Delete {
             // It may take a look at the document.
             let plain = input.condition.is_none() && !mapper.routing().matters();
-            return Ok((if plain { write } else { indexer::Write::Update }, None, NewFields::new()));
+            return Ok(if plain { write } else { indexer::Write::Update }.into());
         }
-        let Built { mut doc, times, missing } = build(&self.mapper, id, &input.raw, &mut self.multi_valued)?;
+        let Built { mut doc, times, missing, identity } =
+            build(&self.mapper, id, &input.raw, &mut self.multi_valued)?;
         // What comes of it depends on the document there is.
         if input.condition.is_some() {
-            return Ok((indexer::Write::Update, None, missing));
+            return Ok(Prepared { missing, identity, ..indexer::Write::Update.into() });
         }
         if let Some(routing) = &input.routing {
             self.mapper.set_routing(&mut doc, routing);
         }
         self.time_range = indexer::merge_time_range(self.time_range, times);
-        Ok((write, Some(doc), missing))
+        Ok(Prepared { write, doc: Some(doc), missing, identity })
     }
 
     /// Operations left after refusing those that cannot be carried out.
     pub fn num_valid(&self) -> usize {
         self.operations.len()
+    }
+}
+
+/// What is to be done for an operation.
+struct Prepared {
+    write: indexer::Write,
+    doc: Option<tantivy::TantivyDocument>,
+    /// What the mapping lacks of the document.
+    missing: NewFields,
+    identity: Option<Identity>,
+}
+
+impl From<indexer::Write> for Prepared {
+    fn from(write: indexer::Write) -> Self {
+        Self { write, doc: None, missing: NewFields::new(), identity: None }
     }
 }
 
@@ -519,7 +548,7 @@ impl IngestService {
         }
         let docs = Arc::new(docs);
         for last in (0..MAX_PREPARATIONS).rev().map(|left| left == 0) {
-            let (mapper, batch) = self.prepare(index, terms.uuid, &docs).await?;
+            let (mapper, batch) = self.prepare(index, terms, &docs).await?;
             // Refused by the mapping, which may be that of an index deleted
             // and recreated through another node a moment ago.
             if !last && batch.num_valid() < docs.len() {
@@ -537,20 +566,24 @@ impl IngestService {
     }
 
     /// Prepares documents, after adding to the mapping what they bring that
-    /// is new. `meant` is the uuid of the only index they are for.
+    /// is new.
     async fn prepare(
         &self,
         index: &str,
-        meant: Option<&str>,
+        terms: Terms<'_>,
         docs: &Arc<Vec<DocInput>>,
     ) -> Result<(Arc<DocMapper>, PreparedBatch)> {
-        let mut refused = Arc::new(HashMap::new());
+        let (mut docs, mut refused) = (docs.clone(), Arc::new(HashMap::new()));
         for growths in 0.. {
             let handle = self.indexer(index).await?;
             let (uuid, mapper) = (handle.uuid.clone(), handle.mappers.now());
             drop(handle);
-            if meant.is_some_and(|meant| meant != uuid) {
+            if terms.uuid.is_some_and(|meant| meant != uuid) {
                 return Err(Error::NotFound(format!("index [{index}]")));
+            }
+            if growths == 0 && terms.copies && mapper.series().is_some() {
+                let written = Arc::make_mut(&mut docs).iter_mut();
+                written.filter(|doc| doc.action != Action::Delete).for_each(|doc| doc.id = None);
             }
             // Parsing and analysis are CPU-bound; keep them off the reactor.
             let batch = {
@@ -609,6 +642,7 @@ impl IngestService {
             return Err(publish::recreated(index));
         }
         let (tx, uuid) = (handle.tx.clone(), handle.uuid.clone());
+        let given = mapper.series().is_some().then(|| (mapper.clone(), inputs.clone()));
         drop(handle);
         let batch = indexer::Batch {
             mapper,
@@ -630,8 +664,8 @@ impl IngestService {
         {
             return Err((**error).clone());
         }
-        let valid = items.iter_mut().filter(|item| item.error.is_none());
-        for (item, done) in valid.zip(done) {
+        let valid = items.iter_mut().enumerate().filter(|(_, item)| item.error.is_none());
+        for ((number, item), done) in valid.zip(done) {
             let done = done.unwrap_or_else(|error| indexer::Done {
                 error: Some((*error).clone()),
                 ..Outcome::Failed.into()
@@ -643,7 +677,12 @@ impl IngestService {
             item.error = match done.outcome {
                 Outcome::Exists => {
                     let why = format!("document already exists (current version [{}])", done.version);
-                    Some(publish::conflict(index, &uuid, &item.id, why))
+                    // Ids of time series say little to who reads the error.
+                    let known_as = given.as_ref().and_then(|(mapper, inputs)| {
+                        let built = build(mapper, &item.id, &inputs[number].raw, &mut BTreeSet::new());
+                        Some(format!("{}][{}", item.id, built.ok()?.identity?.name()))
+                    });
+                    Some(publish::conflict(index, &uuid, known_as.as_deref().unwrap_or(&item.id), why))
                 }
                 _ => done.error,
             };

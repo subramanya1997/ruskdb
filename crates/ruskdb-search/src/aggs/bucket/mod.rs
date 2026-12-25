@@ -13,6 +13,7 @@ pub(crate) mod prefix;
 pub(crate) mod range;
 pub(crate) mod rare;
 pub(crate) mod sampler;
+pub(crate) mod series;
 pub(crate) mod significant;
 pub(crate) mod single;
 mod source_text;

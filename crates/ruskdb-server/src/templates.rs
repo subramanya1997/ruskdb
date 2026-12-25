@@ -24,7 +24,7 @@ use serde_json::{Map, Value, json};
 pub(crate) use self::merge::overlay_values;
 use crate::Node;
 use crate::api::settings;
-use crate::streams::only_creates;
+use crate::streams::{only_creates, prepare};
 use crate::warnings::{DYNAMIC_TEMPLATES, about_dots, about_doubles, about_source_mode};
 
 /// Name patterns one template may have.
@@ -613,14 +613,21 @@ impl Node {
 
     /// Refuses a design that no index could be made from.
     pub(crate) fn check_design(&self, design: &Design) -> Result<()> {
-        design.config.validate()?;
-        settings::check_analysis(&design.config)?;
-        ruskdb_split::DocMapper::check(&design.config)?;
-        self.check_aliases(&design.config, &design.aliases)
+        let mut config = design.config.clone();
+        ruskdb_split::complete(&mut config);
+        config.validate()?;
+        settings::check_analysis(&config)?;
+        ruskdb_split::DocMapper::check(&config)?;
+        self.check_aliases(&config, &design.aliases)
     }
 
     fn check_template(&self, all: &Templates, name: &str, template: &IndexTemplate) -> Result<()> {
-        let checked = all.compose("template-check", template).and_then(|design| self.check_design(&design));
+        let checked = all.compose("template-check", template).and_then(|mut design| {
+            if template.data_stream.is_some() {
+                prepare(&mut design.config, None)?;
+            }
+            self.check_design(&design)
+        });
         checked.map_err(|cause| {
             let with = match template.composed_of.is_empty() {
                 true => String::new(),

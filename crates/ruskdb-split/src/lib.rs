@@ -16,6 +16,7 @@ mod mapper;
 mod numbers;
 mod ranges;
 mod scratch;
+mod series;
 mod synthetic;
 mod tokens;
 mod values;
@@ -36,6 +37,10 @@ pub use numbers::{
 };
 pub use ranges::{End, Span, ip_at, place_of_ip};
 pub use scratch::ScratchDirectory;
+pub use series::{
+    Identity, NO_ROUTING, Period, ROUTING_HASH_FIELD, SERIES_FIELD, Series, check_times, complete, instant,
+    route_by_dimensions,
+};
 pub use tokens::TokenCounts;
 pub use values::{Reading, Scalar, base64_text, ip_text, parse_ip, to_half};
 

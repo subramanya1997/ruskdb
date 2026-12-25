@@ -167,10 +167,11 @@ impl Node {
     /// Creates an index that has these aliases from the start.
     pub async fn create_index_with(
         &self,
-        config: IndexConfig,
+        mut config: IndexConfig,
         aliases: BTreeMap<String, Alias>,
     ) -> Result<Arc<Manifest>> {
         check_not_console(&config.name)?;
+        ruskdb_split::complete(&mut config);
         // A bad definition is refused now rather than when the first
         // document arrives.
         settings::check_analysis(&config)?;

@@ -239,6 +239,7 @@ impl<'a> Document<'a> {
         let given = reading.routing.as_deref();
         if let Some(routing) = &routing {
             routing.check(id, given)?;
+            routing.check_known(id)?;
         }
         let is_led_to = |hit: &&Hit| {
             let kept = hit.about.as_ref().and_then(|about| about.routing.as_deref());
@@ -700,10 +701,11 @@ impl Written {
 
     /// As one of the items of a `_bulk`.
     pub(super) fn item(index: String, item: ItemResult, source: &Source, telling: Telling) -> Self {
-        let id = item.id.clone();
+        // It may have been left to the index to choose one.
+        let id = Some(item.id.clone()).filter(|id| !id.is_empty());
         match Self::new(index.clone(), item, source, telling) {
             Ok((status, written)) => Self { status: Some(status.as_u16()), ..written },
-            Err(error) => Self::failed(index, Some(id), &error),
+            Err(error) => Self::failed(index, id, &error),
         }
     }
 
@@ -750,7 +752,10 @@ async fn write(
     let creates = may_create.0 && matches!(input.action, Action::Create | Action::Index);
     let to = node.index_to_write(&index, goal, creates).await?;
     admit(&index, &to, &mut input)?;
-    let index = to.index.into_owned();
+    let index = match node.times(&to).await? {
+        Some(mut times) => times.index_for(&input).await?,
+        None => to.index.into_owned(),
+    };
     let mut items = node.write(&index, vec![input], may_create.0).await?;
     let item = items.pop().ok_or_else(|| Error::internal("ingest returned no result"))?;
     let telling = Telling::of(node, &index, forced_refresh);

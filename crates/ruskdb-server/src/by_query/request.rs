@@ -266,6 +266,7 @@ pub(super) fn all_found(asked: SearchRequest, wrong: &mut Vec<String>) -> Result
             slice
         }),
         timeout: asked.timeout,
+        routing: asked.routing,
         groups: asked.groups,
         size: asked.size,
         include_source: asked.include_source,

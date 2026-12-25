@@ -333,9 +333,12 @@ impl Kind {
         if self.field_type().is_none() && !self.is_object() {
             return Ok(());
         }
-        let known =
-            self.options().contains(&option) && (option != "scaling_factor" || self == Kind::ScaledFloat);
-        if known {
+        let is_known = match option {
+            "scaling_factor" => self == Kind::ScaledFloat,
+            "time_series_dimension" => !matches!(self, Kind::Object | Kind::ScaledFloat),
+            _ => true,
+        };
+        if is_known && self.options().contains(&option) {
             return Ok(());
         }
         Err(mapping_error(format!(

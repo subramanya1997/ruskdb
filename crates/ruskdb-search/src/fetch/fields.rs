@@ -3,11 +3,11 @@
 
 use std::collections::BTreeMap;
 
-use ruskdb_common::{Kind, Problem, Result, glob};
+use ruskdb_common::{Kind, MODE_FIELD, Problem, Result, glob};
 use ruskdb_split::{MappedField, Scalar, base64_text, ip_text};
 use serde_json::{Map, Value};
 
-use super::columns::{Format, date_format, parse_date_format, show_date};
+use super::columns::{ColumnAsked, Format, date_format, parse_date_format, show_date};
 use super::document::Held;
 use crate::request::{FieldAsked, StoredFields};
 use crate::response::single;
@@ -19,12 +19,14 @@ pub(crate) struct FieldPlan {
     mapped: BTreeMap<String, Format>,
     /// Metadata, by name.
     pub system: Vec<String>,
+    /// What says which series a document belongs to.
+    pub series: Vec<ColumnAsked>,
     /// Patterns for what is not mapped.
     unmapped: Vec<String>,
 }
 
 /// Metadata that can be asked for like a field.
-const READABLE: &[&str] = &["_id", "_ignored", "_index", "_routing", "_version"];
+const READABLE: &[&str] = &["_id", "_ignored", "_index", MODE_FIELD, "_routing", "_version"];
 const INTERNAL: &[&str] = &["_field_names", "_primary_term", "_seq_no", "_source"];
 
 impl FieldPlan {
@@ -43,6 +45,11 @@ impl FieldPlan {
             }
             if READABLE.contains(&name) {
                 plan.system.push(name.to_string());
+                continue;
+            }
+            // Not in the source, but in a column.
+            if ctx.builder.mapper().series_column(name).is_some() {
+                plan.series.push(ColumnAsked::of_series(name));
                 continue;
             }
             for (field, name, _) in ctx.builder.mapper().holders(name) {
