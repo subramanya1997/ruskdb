@@ -263,7 +263,12 @@ impl Publisher<'_> {
                 }
             }
             let own = match split {
-                Some(split) => self.less(split, &published.refused, uploaded).await?,
+                Some(split) => match self.less(split, &published.refused, uploaded).await {
+                    Ok(own) => own,
+                    // Removed with the index it was for.
+                    Err(_) if self.is_outdated(&base).await? => continue 'attempts,
+                    Err(e) => return Err(e),
+                },
                 None => None,
             };
             // Operations that were all refused do not count.
@@ -417,14 +422,22 @@ impl Publisher<'_> {
                         Err(e) => return Err(e),
                     };
                     deleted += since.len();
-                    ids.extend(self.lookup.ids_of(self.index, then, since).await?);
+                    match self.lookup.ids_of(self.index, then, since).await {
+                        Ok(found) => ids.extend(found),
+                        Err(_) if self.is_outdated(&base).await? => continue 'attempts,
+                        Err(e) => return Err(e),
+                    }
                 }
             }
             if !ids.is_empty() {
                 ids.sort_unstable();
                 ids.dedup();
                 let mut dropped = DeletedDocs::default();
-                let found = self.lookup.find(self.index, &output, Arc::new(ids)).await?;
+                let found = match self.lookup.find(self.index, &output, Arc::new(ids)).await {
+                    Ok(found) => found,
+                    Err(_) if self.is_outdated(&base).await? => continue 'attempts,
+                    Err(e) => return Err(e),
+                };
                 for at in found.into_values().flatten() {
                     dropped.insert(&at.segment, at.doc);
                 }
