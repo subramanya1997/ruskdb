@@ -4,14 +4,15 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use ruskdb_common::{
-    Dynamic, Error, FieldMapping, FieldType, IndexConfig, Kind, METADATA, Mapping, Problem, Result,
-    TIMESTAMP, java_text,
+    Dynamic, Error, FieldMapping, FieldType, IndexConfig, KeptSource, Kind, METADATA, Mapping, Problem,
+    Result, TIMESTAMP, java_text,
 };
 use serde_json::{Map, Value};
 use tantivy::{DateTime, TantivyDocument};
 
 use crate::infer::{Inference, not_allowed};
 use crate::mapper::{DocMapper, MappedField};
+use crate::synthetic::{Form, Keep, forms};
 use crate::values::Scalar;
 use crate::written::Written;
 
@@ -31,7 +32,7 @@ pub struct Built {
 
 /// The mapped names, by their parts.
 pub(crate) struct Tree {
-    root: Node,
+    pub(crate) root: Node,
     inference: Option<Inference>,
     /// Whether fields of documents are held against the mapping the way
     /// Elasticsearch does. An older index takes what it always took.
@@ -41,17 +42,20 @@ pub(crate) struct Tree {
 }
 
 #[derive(Default)]
-struct Node {
-    children: HashMap<String, Node>,
+pub(crate) struct Node {
+    pub(crate) children: HashMap<String, Node>,
     /// The fields that index the values found here.
     fields: Vec<usize>,
     /// Paths of the fields that get a copy of the values.
     copy_to: Vec<String>,
     /// Whether it is a field, though maybe one nothing is indexed of.
-    leaf: bool,
+    pub(crate) leaf: bool,
     /// What becomes of keys that are not among `children`.
     dynamic: Dynamic,
-    disabled: bool,
+    pub(crate) disabled: bool,
+    /// How its values are written in a synthetic source.
+    pub(crate) form: Form,
+    pub(crate) keep: Keep,
 }
 
 impl Node {
@@ -67,7 +71,8 @@ impl Node {
     }
 
     /// Takes over what the mapping says about objects and copies.
-    fn describe(&mut self, name: &str, mapping: &FieldMapping) -> Result<()> {
+    /// `keep` holds where the mapping says nothing about it.
+    fn describe(&mut self, name: &str, mapping: &FieldMapping, keep: Keep) -> Result<()> {
         if matches!(mapping.kind, Kind::Nested | Kind::Passthrough) {
             let kind = mapping.kind.name();
             return Err(Error::invalid(format!("field [{name}]: type [{kind}] is not supported yet")));
@@ -81,11 +86,12 @@ impl Node {
         if let Some(dynamic) = mapping.dynamic() {
             node.dynamic = dynamic;
         }
+        node.keep = mapping.text("synthetic_source_keep").and_then(Keep::parse).unwrap_or(keep);
         let targets = mapping.options.get("copy_to").and_then(Value::as_array);
         node.copy_to = targets.into_iter().flatten().filter_map(|t| t.as_str().map(str::to_owned)).collect();
         // Parents first, so that children inherit from them.
         for (name, field) in &mapping.properties {
-            node.describe(name, field)?;
+            node.describe(name, field, keep)?;
         }
         Ok(())
     }
@@ -153,13 +159,19 @@ impl Tree {
         if options.get("subobjects").is_some_and(|v| v != &Value::Bool(true)) {
             return Err(Error::invalid("[subobjects] is not supported yet"));
         }
+        let said = |keep: Option<&Value>| Keep::parse(&keep?.as_str()?.to_ascii_lowercase());
         let mut root = Node {
             dynamic: config.dynamic(),
             disabled: !config.mapping.flag("enabled", true),
+            keep: said(config.mapping.options.get("synthetic_source_keep")).unwrap_or_default(),
             ..Node::default()
         };
+        let keep = said(config.settings.get("mapping.synthetic_source_keep")).unwrap_or_default();
         for (name, field) in properties {
-            root.describe(name, field)?;
+            root.describe(name, field, keep)?;
+        }
+        for (number, form) in forms(fields) {
+            root.at(&fields[number].name).form = form;
         }
         let owners = fields.iter().enumerate().filter(|(_, field)| field.stored_as == field.name);
         for (number, field) in owners {
@@ -210,6 +222,23 @@ fn too_long(field: &str, word: &str) -> String {
 }
 
 impl DocMapper {
+    /// What is kept of a document as its source. `value` is what `raw` was
+    /// parsed to, if it has been.
+    pub fn keep<'a>(&self, raw: Cow<'a, str>, value: Option<&Value>) -> Result<Option<Cow<'a, str>>> {
+        if *self.kept_source() != KeptSource::Synthetic {
+            return self.kept_source().apply(raw);
+        }
+        let parsed;
+        let value = match value {
+            Some(value) => value,
+            None => {
+                parsed = serde_json::from_str(&raw).map_err(Error::internal)?;
+                &parsed
+            }
+        };
+        Ok(Some(self.synthetic(&raw, value).to_string().into()))
+    }
+
     /// Builds a document. `raw` is the JSON text `value` was parsed from, of
     /// which is stored what the index keeps.
     pub fn build(&self, id: &str, raw: &str, value: &Value) -> Result<Built> {
@@ -237,7 +266,7 @@ impl DocMapper {
             }
         }
         draft.doc.add_text(self.id_field(), id);
-        let source = self.kept_source().apply(raw.into())?;
+        let source = self.keep(raw.into(), Some(value))?;
         if !draft.apart.is_empty() {
             draft.doc.add_text(self.source_field(), source.unwrap_or_default());
             draft.doc.add_text(self.source_field(), Value::Object(draft.apart).to_string());

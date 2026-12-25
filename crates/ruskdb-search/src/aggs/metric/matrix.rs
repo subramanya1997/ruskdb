@@ -9,7 +9,7 @@ use crate::aggs::answer::{Answer, Finishing, object};
 use crate::aggs::block::{Block, Collector, Lease, Subs};
 use crate::aggs::column::{Column, Fetched};
 use crate::aggs::options::{Options, refused};
-use crate::aggs::partial::{Partial, parts};
+use crate::aggs::partial::{Partial, parts, scaled};
 use crate::aggs::source::{Accepts, Binding, Source, Values};
 use crate::aggs::tree::{Agg, Aggregation, Bound, Level, Numbers, Segment};
 
@@ -36,6 +36,8 @@ pub(crate) struct MatrixStats {
 pub(crate) struct Matrix {
     names: Vec<String>,
     count: u64,
+    /// How many documents each one stands for.
+    factor: f64,
     /// Per field: the mean, and sums of the powers of what is off it.
     fields: Vec<[f64; 4]>,
     /// Products of what is off the means, for each pair of fields.
@@ -90,7 +92,15 @@ fn place(name: &str, count: usize) -> usize {
 impl Matrix {
     fn new(names: Vec<String>) -> Self {
         let size = names.len();
-        Self { names, count: 0, fields: vec![[0.0; 4]; size], products: vec![0.0; size * size] }
+        Self { names, count: 0, factor: 1.0, fields: vec![[0.0; 4]; size], products: vec![0.0; size * size] }
+    }
+
+    pub fn scale(&mut self, by: f64) {
+        self.factor *= by;
+    }
+
+    fn shown_count(&self) -> u64 {
+        scaled(self.count, self.factor)
     }
 
     fn add(&mut self, values: &[f64]) {
@@ -148,7 +158,7 @@ impl Matrix {
     }
 
     fn json(&self) -> Map<String, Value> {
-        let mut out = object([("doc_count", self.count.into())]);
+        let mut out = object([("doc_count", self.shown_count().into())]);
         if self.count == 0 {
             return out;
         }
@@ -172,7 +182,7 @@ impl Matrix {
             };
             Value::Object(object([
                 ("name", self.names[i].clone().into()),
-                ("count", self.count.into()),
+                ("count", self.shown_count().into()),
                 ("mean", or_null(mean)),
                 ("variance", or_null(variance(i))),
                 ("skewness", or_null(n.sqrt() * m3 / m2.powf(1.5))),

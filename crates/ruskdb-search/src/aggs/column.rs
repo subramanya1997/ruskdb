@@ -11,9 +11,10 @@ use std::sync::Arc;
 use ruskdb_common::Result;
 use ruskdb_split::read_error;
 use tantivy::columnar::column_index::{MultiValueIndex, OptionalIndex, Set};
-use tantivy::columnar::column_values::CompactSpaceU64Accessor;
+use tantivy::columnar::column_values::{CompactHit, CompactSpaceU64Accessor};
 use tantivy::columnar::{
     ColumnIndex, ColumnType, ColumnValues, EmptyColumnValues, MonotonicallyMappableToU64, StrColumn,
+    TermOrdHit,
 };
 use tantivy::{DocId, SegmentReader};
 
@@ -41,7 +42,9 @@ pub(crate) struct Column {
     names: Names,
     /// The raw value of documents without one.
     fill: Option<u64>,
-    /// What `fill` stands for, if the segment's dictionary lacks it.
+    /// What `fill` stands for, if the segment's dictionary lacks it. Its code
+    /// is where it belongs in the order, and those after it are one more than
+    /// their place in the dictionary.
     foreign: Option<(u64, Key)>,
     /// Raw values are smaller than this. Only for dictionaries.
     codes: u64,
@@ -193,45 +196,74 @@ impl Column {
     }
 
     fn fill_with(&mut self, filler: &Filler) -> Result<()> {
-        let code = match filler {
+        if self.is_full() {
+            return Ok(());
+        }
+        let ((code, exact), key) = match filler {
             Filler::Raw(raw) => {
                 self.fill = Some(*raw);
                 return Ok(());
             }
-            Filler::Text(text) => match &self.names {
-                Names::Words(words) => words.dictionary().term_ord(text.as_bytes()).map_err(read_error)?,
-                _ => None,
-            },
+            Filler::Text(text) => (self.code_of_word(text)?, Key::Text(text.as_str().into())),
             Filler::Address(address) => {
-                self.code_of_address(u128::from(*address)).filter(|(_, exact)| *exact).map(|(code, _)| code)
+                let address = u128::from(*address);
+                (self.code_of_address(address), Key::Address(address))
             }
         };
-        let key = match filler {
-            Filler::Text(text) => Key::Text(text.as_str().into()),
-            Filler::Address(address) => Key::Address(u128::from(*address)),
-            Filler::Raw(_) => return Ok(()),
-        };
-        self.fill = Some(code.unwrap_or(self.codes));
-        if code.is_none() {
-            self.foreign = Some((self.codes, key));
+        self.fill = Some(code);
+        if !exact {
+            self.foreign = Some((code, key));
             self.codes += 1;
         }
         Ok(())
     }
 
-    /// The code of an address, or of the next greater one the segment has,
-    /// and whether it is the very same.
-    pub fn code_of_address(&self, address: u128) -> Option<(u64, bool)> {
-        let Names::Addresses(addresses) = &self.names else { return None };
-        match addresses.u128_to_next_compact(address) {
-            tantivy::columnar::column_values::CompactHit::Exact(code) => Some((u64::from(code), true)),
-            tantivy::columnar::column_values::CompactHit::Next(code) => Some((u64::from(code), false)),
-            tantivy::columnar::column_values::CompactHit::AfterLast => None,
+    /// The code of an address, or of the next greater one here, and whether it
+    /// is the very same. More than any there is if none is greater.
+    pub fn code_of_address(&self, address: u128) -> (u64, bool) {
+        let own = match &self.names {
+            Names::Addresses(addresses) => match addresses.u128_to_next_compact(address) {
+                CompactHit::Exact(code) => (u64::from(code), true),
+                CompactHit::Next(code) => (u64::from(code), false),
+                CompactHit::AfterLast => (self.codes, false),
+            },
+            _ => (0, false),
+        };
+        self.beside_foreign(own, &Key::Address(address))
+    }
+
+    /// The same for a word.
+    pub fn code_of_word(&self, word: &str) -> Result<(u64, bool)> {
+        let own = match &self.names {
+            Names::Words(words) => {
+                match words.dictionary().term_ord_or_next(word.as_bytes()).map_err(read_error)? {
+                    TermOrdHit::Exact(ord) => (ord, true),
+                    TermOrdHit::Next(ord) => (ord.min(words.num_terms() as u64), false),
+                }
+            }
+            _ => (0, false),
+        };
+        Ok(self.beside_foreign(own, &Key::Text(word.into())))
+    }
+
+    fn beside_foreign(&self, (code, exact): (u64, bool), key: &Key) -> (u64, bool) {
+        match &self.foreign {
+            None => (code.min(self.codes), exact),
+            Some((foreign, stands_for)) if stands_for == key => (*foreign, true),
+            Some((foreign, stands_for)) => {
+                let after = code > *foreign || (code == *foreign && (exact || key > stands_for));
+                ((code + u64::from(after)).min(self.codes), exact)
+            }
         }
     }
 
-    /// The code of an address the segment does not have, but which stands in
-    /// for missing ones, or of such a word.
+    /// The code of a word by its place in the dictionary.
+    pub fn code_of_ord(&self, ord: u64) -> u64 {
+        ord + u64::from(self.foreign.as_ref().is_some_and(|(foreign, _)| ord >= *foreign))
+    }
+
+    /// The code of an address the segment does not have but which stands in
+    /// for missing ones, or of such a word, and what it is.
     pub fn foreign(&self) -> Option<&(u64, Key)> {
         self.foreign.as_ref()
     }
@@ -290,6 +322,12 @@ impl Column {
     /// for strings and addresses.
     pub fn codes(&self) -> Option<u64> {
         matches!(self.names, Names::Words(_) | Names::Addresses(_)).then_some(self.codes)
+    }
+
+    /// How many different raw values there can be.
+    pub fn possible(&self) -> u64 {
+        let between = |(least, most): (u64, u64)| (most - least).saturating_add(1);
+        self.codes().unwrap_or_else(|| self.bounds().map_or(0, between))
     }
 
     /// Reads the values of `docs`, which never decrease. Dates with
@@ -380,8 +418,15 @@ impl Column {
     }
 
     fn read_filled(&self, rows: &[u32], fill: u64, raws: &mut Vec<u64>) {
+        let foreign = self.foreign.as_ref().map_or(u64::MAX, |(code, _)| *code);
         raws.clear();
-        raws.extend(rows.iter().map(|&row| if row == NO_ROW { fill } else { self.values.get_val(row) }));
+        raws.extend(rows.iter().map(|&row| match row {
+            NO_ROW => fill,
+            row => {
+                let raw = self.values.get_val(row);
+                raw + u64::from(raw >= foreign && foreign != u64::MAX)
+            }
+        }));
     }
 
     /// Hashes of what raw values stand for, the same in every segment. They
@@ -399,24 +444,26 @@ impl Column {
     /// What raw values stand for. They must be in ascending order.
     pub fn keys(&self, raws: &[u64]) -> Result<Vec<Key>> {
         debug_assert!(raws.is_sorted());
+        let Some((foreign, key)) = &self.foreign else { return self.own_keys(raws) };
+        let own = raws.iter().filter(|raw| *raw != foreign).map(|raw| raw - u64::from(raw > foreign));
+        let mut keys = self.own_keys(&own.collect::<Vec<_>>())?;
+        let at = raws.partition_point(|raw| raw < foreign);
+        let same = raws.len() - keys.len();
+        keys.splice(at..at, std::iter::repeat_n(key.clone(), same));
+        Ok(keys)
+    }
+
+    fn own_keys(&self, raws: &[u64]) -> Result<Vec<Key>> {
         let mut keys = Vec::with_capacity(raws.len());
         match &self.names {
             Names::Numbers => keys.extend(raws.iter().map(|&raw| self.held.key(raw))),
             Names::Addresses(addresses) => {
-                let own = raws.iter().take_while(|raw| self.foreign.as_ref().is_none_or(|(f, _)| *raw < f));
-                keys.extend(own.map(|&raw| Key::Address(addresses.compact_to_u128(raw as u32))));
+                keys.extend(raws.iter().map(|&raw| Key::Address(addresses.compact_to_u128(raw as u32))));
             }
             Names::Words(words) => {
-                let own = match &self.foreign {
-                    Some((foreign, _)) => &raws[..raws.partition_point(|raw| raw < foreign)],
-                    None => raws,
-                };
                 let mut push = |word: &[u8]| keys.push(Key::Text(String::from_utf8_lossy(word).into()));
-                words.dictionary().sorted_ords_to_term_cb(own, &mut push).map_err(read_error)?;
+                words.dictionary().sorted_ords_to_term_cb(raws, &mut push).map_err(read_error)?;
             }
-        }
-        if let Some((_, key)) = &self.foreign {
-            keys.resize(raws.len(), key.clone());
         }
         if keys.len() != raws.len() {
             return Err(ruskdb_common::Error::Index("a column refers to a word its dictionary lacks".into()));
@@ -524,7 +571,7 @@ impl Fetched {
 
     /// Orders the values of each document, and drops repeated ones with
     /// `distinct`.
-    fn sort_each(&mut self, distinct: bool) {
+    pub fn sort_each(&mut self, distinct: bool) {
         if self.at.is_sorted_by(|a, b| a < b) {
             return;
         }
@@ -556,10 +603,70 @@ impl Fetched {
         self.raws.truncate(kept);
     }
 
+    /// Drops values that are the same as the one before of a document.
+    pub fn drop_repeated(&mut self) {
+        if self.aligned {
+            return;
+        }
+        let mut kept = 0;
+        for read in 0..self.raws.len() {
+            let (at, raw) = (self.at[read], self.raws[read]);
+            if kept == 0 || (self.at[kept - 1], self.raws[kept - 1]) != (at, raw) {
+                (self.at[kept], self.raws[kept]) = (at, raw);
+                kept += 1;
+            }
+        }
+        self.at.truncate(kept);
+        self.raws.truncate(kept);
+    }
+
+    /// Gives this value to each of `docs` documents that has none.
+    pub fn fill(&mut self, docs: usize, raw: u64) {
+        if self.aligned {
+            return;
+        }
+        let (at, raws) = (std::mem::take(&mut self.at), std::mem::take(&mut self.raws));
+        let mut own = at.into_iter().zip(raws).peekable();
+        for doc in 0..docs as u32 {
+            if own.peek().is_none_or(|(at, _)| *at != doc) {
+                self.at.push(doc);
+                self.raws.push(raw);
+            }
+            while let Some((at, raw)) = own.next_if(|(at, _)| *at == doc) {
+                self.at.push(at);
+                self.raws.push(raw);
+            }
+        }
+    }
+
     /// Which document of the block the value at `i` belongs to.
     #[inline(always)]
     pub fn at(&self, i: usize) -> usize {
         if self.aligned { i } else { self.at[i] as usize }
+    }
+}
+
+#[cfg(test)]
+impl Column {
+    /// A number for each document.
+    pub fn of_test(numbers: Vec<u64>) -> Self {
+        struct Numbers(Vec<u64>);
+        impl ColumnValues<u64> for Numbers {
+            fn get_val(&self, row: u32) -> u64 {
+                self.0[row as usize]
+            }
+            fn min_value(&self) -> u64 {
+                self.0.iter().copied().min().unwrap_or(0)
+            }
+            fn max_value(&self) -> u64 {
+                self.0.iter().copied().max().unwrap_or(0)
+            }
+            fn num_vals(&self) -> u32 {
+                self.0.len() as u32
+            }
+        }
+        let (index, held) = (ColumnIndex::Full, Held::Unsigned);
+        Self { index, values: Arc::new(Numbers(numbers)), ..Self::empty(0, held) }
     }
 }
 

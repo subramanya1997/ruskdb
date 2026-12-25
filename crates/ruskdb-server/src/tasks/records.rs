@@ -8,6 +8,7 @@
 //! the record and is kept for a week.
 
 use std::future::Future;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use futures::StreamExt;
@@ -179,6 +180,7 @@ impl Node {
                 result = work => result.map_err(Error::internal).and_then(|result| result),
                 never = node.keep_telling(&name, &task) => match never {},
             };
+            task.settling.store(true, Ordering::Release);
             let record = node.record(&task).done(result);
             node.settle(&name, &record).await;
         });
@@ -248,7 +250,11 @@ impl Node {
         if id.node == self.identity.id
             && let Some(task) = self.tasks.get(id.number)
         {
-            return Ok(Some(self.record(&task)));
+            if !task.settling.load(Ordering::Acquire) {
+                return Ok(Some(self.record(&task)));
+            }
+            // Other nodes may have seen its result already.
+            task.until_ended().await;
         }
         let Some(name) = id.name() else { return Ok(None) };
         // In this order, or it could be done in between and be missed.

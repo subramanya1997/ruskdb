@@ -271,6 +271,11 @@ impl Metastore {
     ) -> Result<Vec<Target>> {
         let Names { aliases, streams } = names;
         let expression = if expression.is_empty() { "_all" } else { expression };
+        // Commas at the end mean nothing, unless there is nothing else.
+        let expression = match expression.trim_end_matches(',') {
+            "" => expression,
+            names => names,
+        };
         if expression.split(',').count() > MAX_PARTS {
             return Err(Error::invalid(format!("more than {MAX_PARTS} names in one index expression")));
         }
@@ -852,7 +857,9 @@ mod tests {
             ("h*", ""),
             ("secret", "b"),
             ("sec*", ""),
+            ("a,,", "a"),
             ("a,,b", "Invalid index name [], expression cannot be empty"),
+            (",a", "Invalid index name [], expression cannot be empty"),
             ("_x", "Invalid index name [_x], must not start with '_'."),
         ] {
             assert_eq!(found(&store, expression, documents).await, expected, "{expression}");
