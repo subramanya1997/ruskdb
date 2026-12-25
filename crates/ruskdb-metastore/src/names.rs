@@ -530,6 +530,21 @@ impl Metastore {
         }
     }
 
+    /// What the alias of this name has its documents routed by, if there is
+    /// such an alias and it says so.
+    pub async fn routing_of(&self, name: &str, max_staleness: Duration) -> Result<Option<String>> {
+        let name = date_name(name, now_ms())?;
+        let names = self.names(max_staleness).await?;
+        for member in names.aliases.members(&name) {
+            if let Some(routing) = routing_by(member)
+                && self.is_live(&member.index, &member.uuid, max_staleness).await?
+            {
+                return Ok(Some(routing.clone()));
+            }
+        }
+        Ok(None)
+    }
+
     /// Where documents written under this name go to. If the name is that of
     /// an index this need not exist. With `require_alias` it must be an
     /// alias.
@@ -565,7 +580,7 @@ impl Metastore {
             several => several.iter().find(|member| member.alias.is_write_index == Some(true)),
         };
         let to = |member: &Member| Destination {
-            routing: member.alias.index_routing.clone().filter(|routing| !routing.is_empty()),
+            routing: routing_by(member).cloned(),
             ..names.destination(Cow::Owned(member.index.clone()))
         };
         chosen.map(|member| to(member)).ok_or_else(|| {
@@ -576,6 +591,10 @@ impl Metastore {
             ))
         })
     }
+}
+
+fn routing_by(member: &Member) -> Option<&String> {
+    member.alias.index_routing.as_ref().filter(|routing| !routing.is_empty())
 }
 
 /// What names stand for, other than indexes of that name.
