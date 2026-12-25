@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ruskdb_common::{Error, IndexConfig, Result};
-use ruskdb_ingest::{Action, DocInput, IngestConfig, IngestService, ItemResult, Upsert};
+use ruskdb_ingest::{Action, DocInput, IngestConfig, IngestService, ItemResult, Together, Upsert};
 use ruskdb_metastore::{Access, Alias, Manifest, Metastore};
 use ruskdb_search::{SearchConfig, SearchService};
 use ruskdb_split::SplitCache;
@@ -201,6 +201,17 @@ impl Node {
     /// Writes documents. An index that does not exist is created, if there is
     /// something to put into it and `may_create` says so.
     pub async fn write(&self, index: &str, docs: Vec<DocInput>, may_create: bool) -> Result<Vec<ItemResult>> {
+        self.write_together(index, docs, may_create, None).await
+    }
+
+    /// Writes documents, `together` with those of other calls.
+    pub async fn write_together(
+        &self,
+        index: &str,
+        docs: Vec<DocInput>,
+        may_create: bool,
+        together: Option<&Together>,
+    ) -> Result<Vec<ItemResult>> {
         let brings_document = |doc: &DocInput| match &doc.action {
             Action::Index | Action::Create => true,
             Action::Update(update) => update.upsert != Upsert::No,
@@ -209,7 +220,7 @@ impl Node {
         if !self.is_known(index) && may_create && docs.iter().any(brings_document) {
             self.ensure_index(index).await?;
         }
-        self.write_counted(index, docs).await
+        self.write_counted(index, docs, together).await
     }
 
     async fn ensure_index(&self, index: &str) -> Result<()> {

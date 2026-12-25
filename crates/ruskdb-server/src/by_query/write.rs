@@ -4,14 +4,14 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use ruskdb_common::{Error, Problem, Result};
-use ruskdb_ingest::{DocInput, ItemResult, Outcome};
+use ruskdb_ingest::{DocInput, ItemResult, Outcome, Together};
 use ruskdb_metastore::names::Destination;
 use ruskdb_search::Hit;
 
 use super::change::Changes;
 use super::request::{Copies, Kind};
 use super::response::{Failure, Tally};
-use super::run::Run;
+use super::run::{LARGE, Run};
 use crate::api::{describe, replicas};
 use crate::streams::check_write;
 
@@ -57,19 +57,21 @@ impl Written {
 }
 
 impl Run {
-    pub(super) async fn write(&self, hits: Vec<Hit>) -> Result<Written> {
+    /// `promptly` means without waiting for what others write.
+    pub(super) async fn write(&self, hits: Vec<Hit>, promptly: bool) -> Result<Written> {
         let mut written = Written { docs: hits.len(), tally: Tally::default(), failures: Vec::new() };
         let mut hits = hits.into_iter();
         while hits.len() > 0 && written.failures.is_empty() {
             let changes = self.change(&mut hits).await?;
             written.tally.noops += changes.noops;
-            self.write_changes(changes, &mut written).await;
+            self.write_changes(changes, promptly, &mut written).await;
         }
         Ok(written)
     }
 
-    async fn write_changes(&self, changes: Changes, written: &mut Written) {
-        let proceed = self.operation.request.options.proceed;
+    async fn write_changes(&self, changes: Changes, promptly: bool, written: &mut Written) {
+        let request = &self.operation.request;
+        let proceed = request.options.proceed;
         let mut by_index: BTreeMap<String, Vec<DocInput>> = BTreeMap::new();
         for (name, docs) in changes.docs {
             let to = match self.place_of(&name).await {
@@ -89,11 +91,20 @@ impl Run {
                 }
             }
         }
-        let writes = by_index.into_iter().map(|(index, docs)| async move {
-            // Those without an id are about to be given one.
-            let ids: Vec<Option<String>> = docs.iter().map(|doc| doc.id.clone()).collect();
-            let results = self.write_to(&index, docs).await;
-            (index, ids, results)
+        // Several batches are prepared at once, but documents with the same id
+        // could then change places.
+        let most = if request.is_in_order() { usize::MAX } else { LARGE };
+        let writes = by_index.into_iter().flat_map(|(index, docs)| {
+            let together = promptly.then(|| Together::of(docs.len().div_ceil(most)));
+            batches(docs, most).into_iter().map(move |docs| {
+                let (index, together) = (index.clone(), together.clone());
+                async move {
+                    // Those without an id are about to be given one.
+                    let ids: Vec<Option<String>> = docs.iter().map(|doc| doc.id.clone()).collect();
+                    let results = self.write_to(&index, docs, together.as_ref()).await;
+                    (index, ids, results)
+                }
+            })
         });
         for (index, ids, results) in futures::future::join_all(writes).await {
             match results {
@@ -120,7 +131,12 @@ impl Run {
         }
     }
 
-    async fn write_to(&self, index: &str, docs: Vec<DocInput>) -> Result<Vec<ItemResult>> {
+    async fn write_to(
+        &self,
+        index: &str,
+        docs: Vec<DocInput>,
+        together: Option<&Together>,
+    ) -> Result<Vec<ItemResult>> {
         let request = &self.operation.request;
         if !matches!(request.kind, Kind::Copy(_)) {
             // Another index of the same name may well have a document with
@@ -131,7 +147,7 @@ impl Run {
             }
         }
         self.check_copies(index, docs.len()).await?;
-        self.node.write(index, docs, request.may_create).await
+        self.node.write_together(index, docs, request.may_create, together).await
     }
 
     /// There is one copy of the data that anybody here knows of.
@@ -153,4 +169,16 @@ impl Run {
         );
         Err(Problem::new(503, "unavailable_shards_exception", reason).into())
     }
+}
+
+/// The documents in their order, at most so many in a batch.
+fn batches(docs: Vec<DocInput>, most: usize) -> Vec<Vec<DocInput>> {
+    if docs.len() <= most {
+        return vec![docs];
+    }
+    let (mut docs, mut batches) = (docs.into_iter(), Vec::new());
+    while docs.len() > 0 {
+        batches.push(docs.by_ref().take(most).collect());
+    }
+    batches
 }

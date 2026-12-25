@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use parking_lot::{Mutex, RwLock};
 use ruskdb_common::{Error, Result};
-use ruskdb_ingest::{Action, DocInput, ItemResult, Outcome};
+use ruskdb_ingest::{Action, DocInput, ItemResult, Outcome, Together};
 use ruskdb_metastore::{Expand, Manifest};
 use ruskdb_search::Scope;
 
@@ -295,11 +295,16 @@ impl Node {
     }
 
     /// Writes documents to an index there is, and counts them.
-    pub(crate) async fn write_counted(&self, index: &str, docs: Vec<DocInput>) -> Result<Vec<ItemResult>> {
+    pub(crate) async fn write_counted(
+        &self,
+        index: &str,
+        docs: Vec<DocInput>,
+        together: Option<&Together>,
+    ) -> Result<Vec<ItemResult>> {
         let doing = self.doing(index, Some(Count::IndexingNow));
         let only_deletes = docs.iter().all(|doc| doc.action == Action::Delete);
         let bytes: usize = docs.iter().map(|doc| doc.raw.len()).sum();
-        let results = self.ingest.write(index, docs).await;
+        let results = self.ingest.write_together(index, docs, together).await;
         let Some(counters) = doing.counters.first() else { return results };
         let took = doing.micros();
         let (mut indexed, mut deleted, mut noops, mut failed, mut conflicts) = (0, 0, 0, 0, 0);

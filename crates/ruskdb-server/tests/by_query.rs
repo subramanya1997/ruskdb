@@ -428,6 +428,16 @@ async fn scripts_decide_where_copies_go() {
     assert_eq!(api.count("b", all()["query"].clone()).await, 3);
     assert_eq!(api.call("GET", "/b/_doc/2", Value::Null).await.0, 404);
 
+    // Of copies with the same id, the last in the order that was asked for.
+    api.fill("many", 25_000).await;
+    for (order, last) in [("asc", 24_999), ("desc", 0)] {
+        let mut body = copy(json!({ "index": "one" }), "ctx._id = 'same'");
+        body["source"] = json!({ "index": "many", "sort": { "n": order } });
+        let answer = api.ok("POST", "/_reindex", body).await;
+        assert_eq!(counted(&answer, ["total", "batches"]), [25_000, 25]);
+        assert_eq!(api.ok("GET", "/one/_doc/same", Value::Null).await["_source"]["n"], last);
+    }
+
     let plain = json!({ "index": "b" });
     let deletes = copy(plain.clone(), "ctx.op = ctx._source.n > 2 ? 'delete' : 'noop'");
     let answer = api.ok("POST", "/_reindex", deletes).await;

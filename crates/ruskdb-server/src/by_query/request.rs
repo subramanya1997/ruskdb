@@ -276,6 +276,12 @@ pub(super) fn all_found(asked: SearchRequest, wrong: &mut Vec<String>) -> Result
 }
 
 impl Request {
+    /// Whether copies have to be written in the order of their documents:
+    /// somebody has chosen one, and the last with an id is the one that stays.
+    pub fn is_in_order(&self) -> bool {
+        matches!(self.kind, Kind::Copy(_)) && !self.search.sort.is_empty()
+    }
+
     /// `_delete_by_query` or `_update_by_query`.
     pub fn read(
         kind: Kind,

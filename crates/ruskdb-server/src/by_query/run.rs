@@ -22,13 +22,18 @@ use super::write::Written;
 use crate::Node;
 use crate::tasks::{Progress, Task};
 
-/// Documents in a page once several are under way, unless a page is to have
-/// more anyway.
-const LARGE: usize = 10_000;
+/// Documents in a page once all goes well, unless a page is to have more
+/// anyway.
+pub(super) const LARGE: usize = 10_000;
 /// The sources of a page.
 pub(super) const PAGE_BYTES: usize = 8 << 20;
-/// Pages of one slice that are being written at once.
-const AT_ONCE: usize = 8;
+/// Large pages that are written together, in one commit if possible.
+const ROUND: u32 = 4;
+/// The same for deletions. Their pages hold little, and each commit writes
+/// anew which documents of a split are deleted.
+const ROUND_OF_DELETIONS: u32 = 10;
+/// Rounds of one slice that are being written at once.
+const AT_ONCE: usize = 2;
 /// Failures that are told one by one, if a page does not have more documents.
 const FAILURES: usize = 1000;
 /// The longest time between two searches before the snapshot is to be held
@@ -179,7 +184,7 @@ pub(super) struct Run {
     pub stop_scripts: Arc<AtomicBool>,
 }
 
-/// Pages of a slice that are being written.
+/// Rounds of a slice that are being written.
 #[derive(Default)]
 struct UnderWay {
     writes: JoinSet<Result<Written>>,
@@ -203,7 +208,8 @@ impl Run {
     }
 
     async fn pages(self: &Arc<Self>, part: &Part, under_way: &mut UnderWay) -> Result<()> {
-        let mut pages = Pages::new(&self.operation.request, part);
+        let request = &self.operation.request;
+        let mut pages = Pages::new(request, part);
         let page_size = pages.search.size;
         // The page after which there is to be a pause, to keep to the speed.
         let mut last: Option<(usize, Instant)> = None;
@@ -218,7 +224,8 @@ impl Run {
                 self.pause(part, docs, begun, under_way).await?;
                 continue;
             }
-            if over || under_way.writes.len() >= if under_way.went_well { AT_ONCE } else { 1 } {
+            let at_once = if under_way.went_well && !request.is_in_order() { AT_ONCE } else { 1 };
+            if over || under_way.writes.len() >= at_once {
                 match under_way.writes.join_next().await {
                     Some(written) => {
                         let written = written.map_err(Error::internal)??;
@@ -233,15 +240,25 @@ impl Run {
                     }
                 }
             }
-            let large = under_way.went_well && !part.throttle.is_on();
-            let size = if large { page_size.max(LARGE) } else { page_size };
-            let size = room.map_or(size, |room| size.min(usize::try_from(room).unwrap_or(size)));
-            let next = async {
-                let turn = self.node.pages.clone().acquire_owned().await.map_err(Error::internal)?;
-                let begun = Instant::now();
-                Ok::<_, Error>((pages.next(self, part, size).await?, begun, turn))
+            let slowed = part.throttle.is_on();
+            // At a given speed, commits come often enough by themselves, unless
+            // the next page has to wait for this one.
+            let promptly = !slowed || request.is_in_order();
+            let (size, count) = match &request.kind {
+                _ if slowed || !under_way.went_well => (page_size, 1),
+                Kind::Delete => (page_size.max(LARGE), ROUND_OF_DELETIONS),
+                _ => (page_size.max(LARGE), ROUND),
             };
-            let (hits, begun, turn) = tokio::select! {
+            let next = async {
+                let turns = self.node.pages.clone().acquire_many_owned(count.min(ROUND)).await;
+                let begun = Instant::now();
+                Ok::<_, Error>((
+                    pages.round(self, part, size, count, room).await?,
+                    begun,
+                    turns.map_err(Error::internal)?,
+                ))
+            };
+            let (hits, begun, turns) = tokio::select! {
                 next = next => next?,
                 () = self.task.until_cancelled() => continue,
             };
@@ -253,8 +270,8 @@ impl Run {
             part.tally.lock().batches += hits.len().div_ceil(page_size) as u64;
             let run = self.clone();
             under_way.writes.spawn(async move {
-                let _turn = turn;
-                run.write(hits).await
+                let _turns = turns;
+                run.write(hits, promptly).await
             });
         }
     }
@@ -311,6 +328,26 @@ impl Pages {
         search.sort.retain(|key| !matches!(key.field.as_str(), "_doc" | "_shard_doc"));
         search.sort.push(SortKey::by("_shard_doc", false));
         Self { search, seen: 0, total: None, of_index: HashMap::new(), over: false }
+    }
+
+    /// The documents of several pages, but no more than there is `room` for.
+    async fn round(
+        &mut self,
+        run: &Run,
+        part: &Part,
+        size: usize,
+        count: u32,
+        room: Option<u64>,
+    ) -> Result<Vec<Hit>> {
+        let mut round = Vec::new();
+        for _ in 0..count {
+            let room = room.map_or(size, |room| usize::try_from(room).unwrap_or(size) - round.len());
+            if self.over || room == 0 {
+                break;
+            }
+            round.extend(self.next(run, part, size.min(room)).await?);
+        }
+        Ok(round)
     }
 
     async fn next(&mut self, run: &Run, part: &Part, size: usize) -> Result<Vec<Hit>> {

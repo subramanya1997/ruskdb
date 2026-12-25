@@ -344,11 +344,18 @@ other write.
   that was found. If another writer was faster, on whatever node, that is a
   version conflict and the document stays as it is. An index that was deleted
   and created again under the same name is not touched.
-- **Speed.** A write is answered with the next commit of its index, so a page
-  at a time would mean a page per commit. The first page is written alone. If
-  all goes well, up to 8 pages of 10,000 documents or 8 MiB are under way at
-  once. An operation that stops at a conflict therefore still finishes those.
-  All operations of a node together hold 32 pages at most.
+- **Speed.** A write is answered with a commit of its index, so a page at a
+  time would mean a page per commit. The first page is written alone. If all
+  goes well, the next come in rounds of 4 pages, each of up to 10,000
+  documents or 8 MiB, and two rounds are under way at once. A round is one
+  commit, which begins when all of it has arrived instead of waiting for the
+  interval. An operation that stops at a conflict still finishes the rounds
+  under way. All operations of a node together hold 32 pages at most.
+- **Deletions** come in rounds of 10 pages, since every commit writes anew
+  which documents of a split are deleted, at 4 bytes each. Deleting most of a
+  large split therefore writes several times that list. Merging removes both.
+- **Order.** A copy with `sort` is written in that order, one round after the
+  other: of documents that end up with the same id, the last one stays.
 - **`requests_per_second`** is kept by when pages begin, at the page size that
   was asked for. It can be changed while the operation runs.
 - **`slices`** share the work out by places in the snapshot, and `auto` is 1

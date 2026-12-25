@@ -7,9 +7,9 @@
 //! never overwritten, which is a version conflict.
 //!
 //! The first page is written alone. If all goes well with it, several are
-//! under way at once from then on, because a write is only answered with the
-//! next commit of its index. So an operation that stops at a conflict or a
-//! failure still finishes the pages that are under way.
+//! written together from then on, because a write is only answered with a
+//! commit of its index. So an operation that stops at a conflict or a failure
+//! still finishes the pages that are under way.
 //!
 //! It runs as a task of the node, whether or not the client waits for it.
 
