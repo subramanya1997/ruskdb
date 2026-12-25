@@ -553,8 +553,9 @@ they did not exist.
   centimetre off. With `index`, a hidden field named like the field with
   `..cells` behind it has the cell of a grid that each point is in, 1.2 km
   high and up to 2.4 km wide. Cells close to each other are mostly close in the
-  dictionary, for queries to go through the few that they touch instead of
-  through all points. Both together take 10 to 13 bytes per point. With
+  dictionary, for [queries](#points-on-the-earth) to go through the few that
+  they touch instead of through all points. Both together take 10 to 13 bytes
+  per point. With
   `ignore_malformed`, a list that is broken as such is left out as a whole.
   Distances are calculated with the tables that Lucene has, and are the same
   to the last digit on every machine.
@@ -794,6 +795,61 @@ bitmap, then fuse:
 The request shape follows Elasticsearch's `knn` search option and `rrf`
 retriever so existing client code carries over.
 
+### Points on the earth
+
+`geo_distance`, `geo_bounding_box`, `geo_polygon` and `geo_grid` all come down
+to an area that can tell of a point whether it lies inside, and of a cell
+whether it lies inside, outside or across the edge (`ruskdb-geo`). Each segment
+finds the documents of an area in the cheapest of three ways:
+
+1. **By cells.** An area is covered with at most eight runs of cells, which are
+   read from the dictionary. The documents of cells inside of it are taken as
+   they are; only the points of those across its edge are looked at.
+2. **All points.** Where the dictionary shows that there are too many cells, the
+   column is read from one end to the other, at 1 to 10 ns per document. A map
+   of the area with 64 times 64 fields decides about most points without a
+   distance being worked out. If a lookup by cells turns out dearer than was
+   thought, it is given up for this, so a bad guess at most doubles the time.
+3. **One by one.** If another clause leaves few documents, only their points are
+   looked at, until that would have cost as much as asking the index.
+
+No thread is woken for any of it, and an index without points does nothing
+more than before. Circles that have a pole in them lie between two parallels
+like all others, so nothing loops over longitudes, and a polygon has at most
+100,000 corners and 1,000 edges on any one parallel. A lookup that takes long
+looks at the time of its request.
+
+The search for the nearest, a sort by `_geo_distance` in ascending order, only
+works out distances within the parallels and meridians around the worst hit so
+far. That leaves two comparisons of whole numbers for almost all documents.
+
+**The size of the cells** is 28 bits, 1.2 km high and up to 2.4 km wide, for
+every index. It was chosen by measuring boxes of 0.5, 5, 50 and 500 km among
+100,000 and a million points, spread evenly, clustered in 300 cities, and all
+in one city. For a million points (µs, best of 7; bytes per point for the
+dictionary and the lists):
+
+| Bits | Cities: 0.5 / 5 / 50 / 500 km | Bytes | One city: 0.5 km | Looked at | Bytes |
+|---|---|---|---|---|---|
+| 24 | 56 / 176 / 390 / 456 | 2.4 | 455 | 64,088 | 0.9 |
+| 28 | 59 / 255 / 579 / 792 | 3.3 | 162 | 9,113 | 1.5 |
+| 32 | 166 / 268 / 1,000 / 2,000 | 4.2 | 255 | 2,259 | 2.0 |
+| 28 and 18 | 60 / 238 / 310 / 356 | 4.9 | 158 | 9,113 | 1.9 |
+
+Larger cells look at too many points where many are close together, which is
+where maps are used most; smaller ones have more words to go through in every
+search and take more room. A second, coarser size beside the first halves the
+time for areas of 500 km, for half as much room again on every point, and such
+searches take less than a millisecond already. With 100,000 points all of them
+are within a few dozen microseconds of each other. The size is part of the
+format: to change it means to write every split again.
+
+What is not the same as in Elasticsearch: `distance_type: plane` always counts
+in a sort, where Elasticsearch leaves it out for a single place in metres; a
+`geo_polygon` on a field without an index finds what it should instead of
+nothing; and a clause with two fields is refused rather than using the last.
+A `geo_grid` query with `geohex` is refused.
+
 ## Performance levers
 
 What makes queries fast, in rough order of payoff:
@@ -833,7 +889,8 @@ traffic it unlocks:
 - Single documents: `_doc`, `_source`, `_mget`.
 - Stored scripts: `_scripts`, `_script_context`, `_script_language`.
 - Search: `match`, `match_phrase`, `term`, `terms`, `range`, `bool`,
-  `query_string`, `exists`; `from`/`size`, `sort`, `search_after`.
+  `query_string`, `exists`; `geo_distance`, `geo_bounding_box`, `geo_polygon`,
+  `geo_grid`; `from`/`size`, `sort`, also by `_geo_distance`, `search_after`.
 - Aggregations by an engine of our own (`ruskdb-search/src/aggs`): buckets of
   terms, histograms, ranges, filters; metrics, percentiles, `top_hits`; and
   pipeline aggregations over their results. It is bound to the mapping of each
@@ -858,7 +915,7 @@ stays out: moving shards between nodes, and searches across clusters.
 | `ruskdb-metastore` | Manifest versions, put-if-absent commits, epochs |
 | `ruskdb-split` | Split file format, hotcache, tantivy `Directory` |
 | `ruskdb-analysis` | Analyzers, tokenizer filters, synonym sets |
-| `ruskdb-geo` | Points: the forms they are written in, how they are held, distances |
+| `ruskdb-geo` | Points: the forms they are written in, how they are held, distances; areas, and which cells lie in them |
 | `ruskdb-script` | Painless, Lucene expressions and Mustache templates |
 | `ruskdb-vector` | Clustered vector index: training, quantization, scan, rerank |
 | `ruskdb-ingest` | Group commit, split building, compaction |
