@@ -1,0 +1,257 @@
+//! Queries on where words stand: phrases and intervals.
+
+use ruskdb_common::IndexConfig;
+use ruskdb_search::Hit;
+use ruskdb_testkit::TestCluster;
+use serde_json::{Value, json};
+
+async fn index(format: u32, texts: &[Value]) -> TestCluster {
+    let config: IndexConfig = serde_json::from_value(json!({
+        "name": "p", "format": format, "mapping": { "properties": { "t": { "type": "text" }, "k": { "type": "keyword" } } }
+    }))
+    .unwrap();
+    let cluster = TestCluster::new();
+    cluster.create_index(config).await;
+    let doc = |(n, text): (usize, &Value)| json!({ "_id": n.to_string(), "t": text });
+    let docs: Vec<Value> = texts.iter().enumerate().map(doc).collect();
+    cluster.ingest_docs("p", &docs).await.unwrap();
+    cluster
+}
+
+/// The documents that `query` finds with their scores, by id.
+async fn scores(cluster: &TestCluster, query: &Value) -> Vec<(usize, f64)> {
+    let answer = cluster.search("p", json!({ "query": query, "size": 1000 })).await.unwrap();
+    let scored = |hit: &Hit| (hit.id.parse().unwrap(), f64::from(hit.score.unwrap()));
+    let mut found: Vec<(usize, f64)> = answer.hits.iter().map(scored).collect();
+    found.sort_by_key(|(id, _)| *id);
+    found
+}
+
+fn same(found: &[(usize, f64)], wanted: &[(usize, f64)]) -> bool {
+    let near = |(a, b): (&(usize, f64), &(usize, f64))| a.0 == b.0 && (a.1 - b.1).abs() < 1e-4 * b.1;
+    found.len() == wanted.len() && found.iter().zip(wanted).all(near)
+}
+
+fn boats() -> Vec<Value> {
+    vec![
+        json!("red boat on the quiet lake"),
+        json!("the lake has a red wooden boat"),
+        json!("boat red boat"),
+        json!("red red boat red"),
+        json!("a quiet lake"),
+        json!(["old red", "boat of wood"]),
+        json!("lake boat lake red lake"),
+    ]
+}
+
+/// The scores are those of Elasticsearch 9.6 for the same texts.
+#[tokio::test(flavor = "multi_thread")]
+async fn phrases_score_as_in_elasticsearch() {
+    let cluster = index(3, &boats()).await;
+    let phrase = |text: &str, slop: u32| json!({ "match_phrase": { "t": { "query": text, "slop": slop } } });
+    let begun = |text: &str, most: u32| json!({ "match_phrase_prefix": { "t": { "query": text, "max_expansions": most } } });
+    let near = vec![(0, 0.373597), (1, 0.213824), (2, 0.487852), (3, 0.508205), (6, 0.151809)];
+    let mut far = near.clone();
+    // The values of an array are a hundred places apart.
+    far.insert(4, (5, 0.007154));
+    for (query, wanted) in [
+        (phrase("red boat", 0), vec![(0, 0.373597), (2, 0.487852), (3, 0.44272)]),
+        (phrase("red boat", 1), vec![(0, 0.373597), (1, 0.213824), (2, 0.487852), (3, 0.44272)]),
+        (phrase("boat red", 2), vec![(0, 0.171205), (2, 0.552184), (3, 0.44272), (6, 0.260356)]),
+        (phrase("red boat", 99), near),
+        (phrase("red boat", 100), far),
+        // Two words of the phrase are never one word of the text.
+        (phrase("red red boat", 3), vec![(3, 0.762307)]),
+        (phrase("lake lake", 2), vec![(6, 1.122888)]),
+        (begun("red bo", 50), vec![(0, 0.373597), (2, 0.487852), (3, 0.44272)]),
+        (begun("red wo", 50), vec![(1, 2.967081)]),
+        (begun("qui", 50), vec![(0, 1.046403), (4, 1.36642)]),
+        (begun("the q", 1), vec![(0, 2.092807)]),
+    ] {
+        let found = scores(&cluster, &query).await;
+        assert!(same(&found, &wanted), "{query}: {found:?}");
+    }
+}
+
+/// Values of an array follow one another without a gap in indexes written
+/// before there was one.
+#[tokio::test(flavor = "multi_thread")]
+async fn older_indexes_have_no_gap_between_values() {
+    let cluster = index(2, &boats()).await;
+    let query = json!({ "match_phrase": { "t": { "query": "red boat", "slop": 1 } } });
+    assert!(scores(&cluster, &query).await.iter().any(|(id, _)| *id == 5));
+}
+
+/// The scores are those of Elasticsearch 9.6 for the same texts.
+#[tokio::test(flavor = "multi_thread")]
+async fn intervals_score_as_in_elasticsearch() {
+    let cluster = index(3, &boats()).await;
+    let half = |ids: &[usize]| ids.iter().map(|id| (*id, 0.5)).collect::<Vec<_>>();
+    let far = (5, 0.009804);
+    for (rule, wanted) in [
+        (
+            json!({ "match": { "query": "red boat" } }),
+            vec![(0, 0.5), (1, 0.333333), (2, 0.666667), (3, 0.666667), far, (6, 0.333333)],
+        ),
+        (
+            json!({ "match": { "query": "red boat", "ordered": true } }),
+            vec![(0, 0.5), (1, 0.333333), (2, 0.5), (3, 0.5), far],
+        ),
+        (
+            json!({ "match": { "query": "red boat", "max_gaps": 0 } }),
+            vec![(0, 0.5), (2, 0.666667), (3, 0.666667)],
+        ),
+        (json!({ "match": { "query": "red red" } }), vec![(3, 0.454545)]),
+        (json!({ "match": { "query": "lake red lake", "ordered": true } }), half(&[6])),
+        (
+            json!({ "any_of": { "intervals": [
+                { "prefix": { "prefix": "WOO" } }, { "match": { "query": "quiet" } }
+            ] } }),
+            half(&[0, 1, 4, 5]),
+        ),
+        (
+            json!({ "match": { "query": "boat", "filter": { "after": { "match": { "query": "red" } } } } }),
+            half(&[0, 1, 2, 3, 5]),
+        ),
+        (
+            json!({ "match": { "query": "red boat", "filter": {
+                "not_containing": { "match": { "query": "wooden" } }
+            } } }),
+            vec![(0, 0.5), (2, 0.666667), (3, 0.666667), far, (6, 0.333333)],
+        ),
+    ] {
+        let found = scores(&cluster, &json!({ "intervals": { "t": rule } })).await;
+        assert!(same(&found, &wanted), "{rule}: {found:?}");
+    }
+}
+
+enum Rule {
+    Word(&'static str),
+    Ordered(Vec<Rule>),
+    Unordered(Vec<Rule>),
+    Any(Vec<Rule>),
+}
+
+impl Rule {
+    fn dsl(&self) -> Value {
+        let each = |rules: &[Rule]| rules.iter().map(Rule::dsl).collect::<Vec<_>>();
+        match self {
+            Self::Word(word) => json!({ "match": { "query": word } }),
+            Self::Ordered(rules) => json!({ "all_of": { "intervals": each(rules), "ordered": true } }),
+            Self::Unordered(rules) => json!({ "all_of": { "intervals": each(rules) } }),
+            Self::Any(rules) => json!({ "any_of": { "intervals": each(rules) } }),
+        }
+    }
+
+    fn least(&self) -> usize {
+        match self {
+            Self::Word(_) => 1,
+            Self::Ordered(rules) | Self::Unordered(rules) => rules.iter().map(Self::least).sum(),
+            Self::Any(rules) => rules.iter().map(Self::least).min().unwrap(),
+        }
+    }
+
+    /// Every stretch that fulfils the rule and contains no other that does,
+    /// found by trying all there are.
+    fn stretches(&self, words: &[&str]) -> Vec<(usize, usize)> {
+        let combined = |rules: &[Rule], ordered: bool| {
+            let mut all: Vec<(usize, usize)> = rules[0].stretches(words);
+            for rule in &rules[1..] {
+                let next = rule.stretches(words);
+                let pairs = all.iter().flat_map(|a| next.iter().map(move |b| (*a, *b)));
+                let pairs = pairs.filter(|(a, b)| !ordered || a.1 <= b.0);
+                all = pairs.map(|(a, b)| (a.0.min(b.0), a.1.max(b.1))).collect();
+            }
+            all
+        };
+        let all = match self {
+            Self::Word(word) => {
+                words.iter().enumerate().filter(|(_, w)| *w == word).map(|(at, _)| (at, at + 1)).collect()
+            }
+            Self::Ordered(rules) => combined(rules, true),
+            Self::Unordered(rules) => combined(rules, false),
+            Self::Any(rules) => rules.iter().flat_map(|rule| rule.stretches(words)).collect(),
+        };
+        let inside = |a: &(usize, usize), b: &(usize, usize)| a != b && a.0 >= b.0 && a.1 <= b.1;
+        let mut out: Vec<_> = all.iter().filter(|one| !all.iter().any(|a| inside(a, one))).copied().collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn intervals_are_the_smallest_there_are() {
+    const WORDS: [&str; 5] = ["ash", "bay", "elm", "fir", "oak"];
+    let mut state = 7u64;
+    let mut next = |below: usize| {
+        state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        (state >> 33) as usize % below
+    };
+    let texts: Vec<Vec<&str>> =
+        (0..60).map(|_| (0..1 + next(14)).map(|_| WORDS[next(5)]).collect()).collect();
+    let docs: Vec<Value> = texts.iter().map(|words| json!(words.join(" "))).collect();
+    let cluster = index(3, &docs).await;
+    for _ in 0..120 {
+        // No word twice, as the same rule twice wants two different places.
+        let mut words = WORDS.to_vec();
+        let mut word = || Rule::Word(words.swap_remove(next(words.len())));
+        let (a, b, c, d) = (word(), word(), word(), word());
+        let mut group = |rules| match next(3) {
+            0 => Rule::Ordered(rules),
+            1 => Rule::Unordered(rules),
+            _ => Rule::Any(rules),
+        };
+        let inner = group(vec![a, b]);
+        let rule = group(vec![inner, c]);
+        let rule = group(vec![d, rule]);
+        let frequency = |words: &Vec<&str>| -> f64 {
+            let weigh = |(start, end): &(usize, usize)| {
+                1.0 / (end - start + 1).saturating_sub(rule.least()).max(1) as f64
+            };
+            rule.stretches(words).iter().map(weigh).sum()
+        };
+        let each = texts.iter().map(frequency).enumerate().filter(|(_, f)| *f > 0.0);
+        let wanted: Vec<(usize, f64)> = each.map(|(id, f)| (id, f / (f + 1.0))).collect();
+        let found = scores(&cluster, &json!({ "intervals": { "t": rule.dsl() } })).await;
+        assert!(same(&found, &wanted), "{}\n{found:?}\n{wanted:?}", rule.dsl());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn intervals_are_read_strictly_and_bounded() {
+    let builder = {
+        let config: IndexConfig = serde_json::from_value(json!({
+            "name": "p", "mapping": { "properties": { "t": { "type": "text" }, "k": { "type": "keyword" } } }
+        }))
+        .unwrap();
+        ruskdb_search::QueryBuilder::new(ruskdb_split::DocMapper::new(&config).unwrap())
+    };
+    let word = |text: &str| json!({ "match": { "query": text } });
+    let pair = |n: usize| json!({ "any_of": { "intervals": [word(&format!("a{n} b{n}")), word(&format!("c{n} d{n} e{n}"))] } });
+    let many: Vec<Value> = (0..40).map(pair).collect();
+    for (field, rule, needle) in [
+        ("t", json!({}), "Missing intervals"),
+        ("t", json!({ "near": {} }), "Unknown interval type [near]"),
+        ("t", json!({ "match": { "query": "a" }, "prefix": { "prefix": "a" } }), "Only one interval rule"),
+        ("t", json!({ "match": { "query": "a", "slop": 1 } }), "[match] unknown field [slop]"),
+        ("t", json!({ "match": {} }), "Required [query]"),
+        ("t", json!({ "range": { "gte": "a" } }), "Either [lte] or [lt]"),
+        ("t", json!({ "match": { "query": "a", "filter": { "near": word("b") } } }), "Unknown filter type"),
+        (
+            "t",
+            json!({ "match": { "query": "a", "filter": { "script": { "source": "1" } } } }),
+            "not supported",
+        ),
+        ("k", word("a"), "Can only use interval queries on text fields"),
+        // Two to the fortieth ways to fulfil it.
+        ("t", json!({ "all_of": { "intervals": many, "max_gaps": 3 } }), "too many ways"),
+    ] {
+        let query = json!({ "intervals": { field: rule } });
+        let error = match builder.build(&query) {
+            Err(ruskdb_common::Error::Problem(problem)) => format!("{problem:?}"),
+            other => panic!("{query}: {:?}", other.map(|_| ())),
+        };
+        assert!(error.contains(needle), "{query}: {error}");
+    }
+}
