@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::Node;
+use crate::units::parse_size;
 
 /// Settings by their full names, as text.
 pub type Settings = BTreeMap<String, String>;
@@ -35,8 +36,21 @@ const REQUIRES_NAME: &str = "action.destructive_requires_name";
 /// `false`, or patterns, those with a `-` for names that are not created.
 const CREATES_INDEXES: &str = "action.auto_create_index";
 
+/// The largest a pipeline may be, how many there may be, and how large they
+/// may be together.
+pub(crate) const MAX_PIPELINE_SIZE: &str = "ingest.pipeline.max_pipeline_size";
+pub(crate) const MAX_PIPELINES: &str = "ingest.pipeline.max_pipelines";
+pub(crate) const MAX_PIPELINES_SIZE: &str = "ingest.pipeline.max_total_metadata_size";
+
 /// The settings that do something, with their defaults.
-pub const DEFAULTS: &[(&str, &str)] = &[(CREATES_INDEXES, "true"), (REQUIRES_NAME, "true")];
+pub const DEFAULTS: &[(&str, &str)] = &[
+    (CREATES_INDEXES, "true"),
+    (REQUIRES_NAME, "true"),
+    (MAX_PIPELINE_SIZE, "1mb"),
+    (MAX_PIPELINES, "10000"),
+    // They share the registry, which takes twice that.
+    (MAX_PIPELINES_SIZE, "8mb"),
+];
 
 /// Settings and groups of settings that are kept for clients that set them,
 /// and change nothing: what they are about does not exist here (shards that
@@ -122,6 +136,11 @@ fn check(kind: &str, name: &str, value: &str) -> Result<()> {
             Err(Error::invalid(format!("[{name}] takes at most {MAX_PATTERNS} patterns")))
         }
         CREATES_INDEXES => Ok(()),
+        MAX_PIPELINE_SIZE | MAX_PIPELINES_SIZE => parse_size(name, value).map(drop),
+        MAX_PIPELINES => match value.parse::<u32>() {
+            Ok(_) => Ok(()),
+            Err(_) => Err(Error::invalid(format!("Failed to parse value [{value}] for setting [{name}]"))),
+        },
         _ if name.starts_with("logger.") && !LEVELS.contains(&value.to_ascii_lowercase().as_str()) => {
             Err(Error::invalid(format!("Unknown level constant [{}].", value.to_uppercase())))
         }
@@ -220,7 +239,7 @@ impl Node {
         Ok((given(persistent), given(transient)))
     }
 
-    async fn setting(&self, name: &str) -> Result<String> {
+    pub(crate) async fn setting(&self, name: &str) -> Result<String> {
         if let Some(value) = self.transient.read().get(name) {
             return Ok(value.clone());
         }

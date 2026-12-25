@@ -144,6 +144,170 @@ async fn phrases_find_synonyms() {
     }
 }
 
+/// All spellings of a word count as one word. The scores are those of
+/// Elasticsearch 9.6 for the same texts.
+#[tokio::test(flavor = "multi_thread")]
+async fn words_find_synonyms() {
+    let index = |format: u32| async move {
+        let config: IndexConfig = serde_json::from_value(json!({
+            "name": "p",
+            "format": format,
+            "analysis": {
+                "filter": { "names": { "type": "synonym_graph", "synonyms": [
+                    "big apple, new york", "loud, noisy", "tree => oak wood"
+                ] } },
+                "analyzer": { "asked": { "tokenizer": "standard", "filter": ["lowercase", "names"] } },
+            },
+            "mapping": { "properties": { "t": { "type": "text", "search_analyzer": "asked" } } },
+        }))
+        .unwrap();
+        let texts = [
+            "the big apple is loud",
+            "new york is loud",
+            "york is new",
+            "apple of the big tree",
+            "loud new big york",
+            "noisy oak wood",
+            "loud noisy loud",
+            "louder",
+        ];
+        let cluster = TestCluster::new();
+        cluster.create_index(config).await;
+        let doc = |(n, text): (usize, &&str)| json!({ "_id": n.to_string(), "t": text });
+        let docs: Vec<Value> = texts.iter().enumerate().map(doc).collect();
+        cluster.ingest_docs("p", &docs).await.unwrap();
+        cluster
+    };
+    let cluster = index(3).await;
+    let loud = vec![(0, 0.58975), (1, 0.654875), (4, 0.654875), (5, 0.73617), (6, 1.123628)];
+    let (phrases, words) = ([(0, 1.89343), (1, 1.784627)], [(2, 2.006167), (3, 1.89343), (4, 1.784627)]);
+    for (query, wanted) in [
+        (json!({ "match": { "t": "loud" } }), loud.clone()),
+        (json!({ "match_phrase": { "t": "noisy" } }), loud.clone()),
+        // A word that stands for others is not taken for a mistyped one.
+        (json!({ "match": { "t": { "query": "loud", "fuzziness": 2 } } }), loud),
+        (
+            json!({ "match": { "t": "noisy york" } }),
+            vec![(0, 0.58975), (1, 1.547189), (2, 1.003083), (4, 1.547189), (5, 0.73617), (6, 1.123628)],
+        ),
+        (
+            json!({ "match": { "t": "big apple noisy" } }),
+            vec![(0, 2.48318), (1, 2.439502), (4, 0.654875), (5, 0.73617), (6, 1.123628)],
+        ),
+        (
+            json!({ "match": { "t": { "query": "big apple", "auto_generate_synonyms_phrase_query": false } } }),
+            [&phrases[..], &words].concat(),
+        ),
+        (json!({ "match_bool_prefix": { "t": "new york" } }), phrases.to_vec()),
+        // What a rule replaces a word by is as good as typed.
+        (json!({ "match": { "t": { "query": "tree", "minimum_should_match": 2 } } }), vec![(5, 3.805944)]),
+        // The beginning of a word is taken as it is.
+        (
+            json!({ "match_bool_prefix": { "t": { "query": "is lout", "fuzziness": 1 } } }),
+            vec![(0, 0.803575), (1, 0.892313), (2, 1.003083)],
+        ),
+    ] {
+        let found = scores(&cluster, &query).await;
+        assert!(same(&found, &wanted), "{query}: {found:?}");
+    }
+
+    // An older index goes by the best of them.
+    let found = scores(&index(1).await, &json!({ "match": { "t": "loud" } })).await;
+    let score = |id: usize| found.iter().find(|(n, _)| *n == id).unwrap().1;
+    assert_eq!(found.len(), 5);
+    assert!(score(6) < 1.5 * score(5), "{found:?}");
+}
+
+/// A document that has several ways to say the same thing counts by the best
+/// of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn ways_of_several_words_are_not_added_up() {
+    let config: IndexConfig = serde_json::from_value(json!({
+        "name": "p",
+        "format": 3,
+        "analysis": {
+            "filter": { "names": { "type": "synonym_graph", "synonyms": ["big apple, new york"] } },
+            "analyzer": { "asked": { "tokenizer": "standard", "filter": ["lowercase", "names"] } },
+        },
+        "mapping": { "properties": { "t": { "type": "text", "search_analyzer": "asked" } } },
+    }))
+    .unwrap();
+    let cluster = TestCluster::new();
+    cluster.create_index(config).await;
+    let docs = [
+        json!({ "_id": "0", "t": "big apple new york in the rain" }),
+        json!({ "_id": "1", "t": "big apple bus tour in the rain" }),
+        json!({ "_id": "2", "t": "new york bus tour in the rain" }),
+    ];
+    cluster.ingest_docs("p", &docs).await.unwrap();
+    let found = scores(&cluster, &json!({ "match": { "t": "new york tour" } })).await;
+    assert_eq!(found.len(), 3);
+    assert!(found[0].1 < found[1].1 && found[0].1 < found[2].1, "{found:?}");
+}
+
+/// The index holds only words, and scores as if it held the shingles. The
+/// scores are those of Elasticsearch 9.6 for the same texts.
+#[tokio::test(flavor = "multi_thread")]
+async fn words_count_with_their_shingles() {
+    let config: IndexConfig = serde_json::from_value(json!({
+        "name": "p",
+        "format": 3,
+        "analysis": {
+            "filter": {
+                "pairs": { "type": "shingle", "min_shingle_size": 2, "max_shingle_size": 3 },
+                "only": { "type": "shingle", "output_unigrams": false },
+                "names": { "type": "synonym_graph", "synonyms": ["boat, ship"] },
+            },
+            "analyzer": {
+                "phrases": { "tokenizer": "standard", "filter": ["lowercase", "pairs"] },
+                "only": { "tokenizer": "standard", "filter": ["lowercase", "only"] },
+                "asked": { "tokenizer": "standard", "filter": ["lowercase", "names"] },
+            },
+        },
+        "mapping": { "properties": { "t": { "type": "text", "analyzer": "phrases", "fields": {
+            "words": { "type": "text", "analyzer": "phrases", "search_analyzer": "asked" },
+            "only": { "type": "text", "analyzer": "phrases", "search_analyzer": "only" },
+        } } } },
+    }))
+    .unwrap();
+    let mut texts = boats();
+    texts[5] = json!("ship");
+    let cluster = TestCluster::new();
+    cluster.create_index(config).await;
+    let doc = |(n, text): (usize, &Value)| json!({ "_id": n.to_string(), "t": text });
+    let docs: Vec<Value> = texts.iter().enumerate().map(doc).collect();
+    cluster.ingest_docs("p", &docs).await.unwrap();
+
+    let words = |field: &str, text: &str| json!({ "match": { field: text } });
+    let phrase = |field: &str, text: &str, slop: u32| json!({ "match_phrase": { field: { "query": text, "slop": slop } } });
+    for (query, wanted) in [
+        (
+            words("t.words", "red boat"),
+            vec![(0, 0.884385), (1, 0.841918), (2, 1.159531), (3, 1.164520), (5, 0.591326), (6, 0.931363)],
+        ),
+        (words("t.only", "red boat red"), vec![(0, 0.975600), (2, 2.766989), (3, 2.611762)]),
+        // An exact phrase counts once more for each shingle it begins with.
+        (phrase("t", "red boat", 0), vec![(0, 2.421178), (2, 2.685688), (3, 2.591322)]),
+        (phrase("t", "red boat", 2), vec![(0, 1.859984), (1, 1.188905), (2, 2.191623), (3, 2.300689)]),
+        (phrase("t", "red boat red", 0), vec![(3, 8.596035)]),
+        (phrase("t", "on the quiet lake", 0), vec![(0, 21.238409)]),
+        (phrase("t.words", "red ship", 0), vec![(0, 2.859918), (2, 3.369846), (3, 3.180799)]),
+    ] {
+        let found = scores(&cluster, &query).await;
+        assert!(same(&found, &wanted), "{query}: {found:?}");
+    }
+
+    // Words found side by side as they were typed count a little more than
+    // they do there.
+    let found = scores(&cluster, &words("t", "red boat")).await;
+    let there = [(0, 1.017803), (1, 0.841918), (2, 1.276990), (3, 1.196943), (6, 0.931363)];
+    assert_eq!(found.len(), there.len());
+    for (ours, theirs) in found.into_iter().zip(there) {
+        let more = if [1, 6].contains(&ours.0) { 0.9999..1.0001 } else { 1.05..1.4 };
+        assert!(ours.0 == theirs.0 && more.contains(&(ours.1 / theirs.1)), "{ours:?} {theirs:?}");
+    }
+}
+
 /// Values of an array follow one another without a gap in indexes written
 /// before there was one.
 #[tokio::test(flavor = "multi_thread")]
