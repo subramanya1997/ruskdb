@@ -123,6 +123,10 @@ pub struct SearchRequest {
     pub typed_keys: bool,
     /// Fail if any index does, rather than answer from the others.
     pub all_or_nothing: bool,
+    /// End the page once its sources have this many bytes, whatever `size`
+    /// says, though not before its first hit. What a page may hold is then
+    /// not limited by the index.
+    pub page_bytes: Option<usize>,
 }
 
 impl Default for SearchRequest {
@@ -165,6 +169,7 @@ impl Default for SearchRequest {
             named_scores: false,
             typed_keys: false,
             all_or_nothing: false,
+            page_bytes: None,
         }
     }
 }
@@ -187,7 +192,7 @@ impl SearchRequest {
     }
 
     /// Takes in one section of a search body.
-    fn read(&mut self, key: &str, value: &Value) -> Result<()> {
+    pub(crate) fn read(&mut self, key: &str, value: &Value) -> Result<()> {
         match (key, value) {
             (_, Value::Null) => return Err(unknown_key(key, value)),
             ("query", Value::Object(_)) => self.query = Some(value.clone()),
@@ -268,7 +273,6 @@ impl SearchRequest {
 
     /// Checks what no option can tell on its own.
     pub fn validate(&self) -> Result<()> {
-        self.refuse_unsupported()?;
         let mut wrong: Vec<&str> = Vec::new();
         if self.search_after.is_some() && self.from > 0 {
             wrong.push("[from] parameter must be set to 0 when [search_after] is used");
@@ -294,16 +298,6 @@ impl SearchRequest {
             wrong.push("[slice] can only be used with [scroll] or [point-in-time] requests");
         }
         invalid(&wrong)
-    }
-
-    /// An option that is understood but not acted on is an error, never a
-    /// surprise in the results.
-    fn refuse_unsupported(&self) -> Result<()> {
-        let unsupported = [("typed_keys", self.typed_keys && self.aggs.is_some())];
-        match unsupported.iter().find(|(_, asked)| *asked) {
-            Some((name, _)) => Err(Error::invalid(format!("[{name}] is not supported yet"))),
-            None => Ok(()),
-        }
     }
 
     /// True when the query matches every document.

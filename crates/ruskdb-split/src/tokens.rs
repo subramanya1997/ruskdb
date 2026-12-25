@@ -5,11 +5,13 @@ use std::path::Path;
 
 use ruskdb_common::Result;
 use serde::{Deserialize, Serialize};
+use tantivy::directory::Directory;
 use tantivy::index::SegmentId;
 use tantivy::schema::IndexRecordOption;
 use tantivy::{Index, SegmentReader};
 
 use crate::index_err;
+use crate::scratch::ScratchDirectory;
 
 /// How many words segments hold of each field without length norms (keywords,
 /// and values analyzed whole).
@@ -91,11 +93,11 @@ impl TokenCounts {
         Ok(())
     }
 
-    /// Records the counts of the segments the index in `dir` has.
-    pub fn write(mut self, dir: &Path) -> Result<()> {
-        let path = dir.join("meta.json");
+    /// Records the counts of the segments the index in `scratch` has.
+    pub fn write(mut self, scratch: &ScratchDirectory) -> Result<()> {
+        let path = Path::new("meta.json");
         let mut meta: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&path).map_err(index_err)?).map_err(index_err)?;
+            serde_json::from_slice(&scratch.atomic_read(path).map_err(index_err)?).map_err(index_err)?;
         let segments = meta["segments"].as_array().map(Vec::as_slice).unwrap_or_default();
         let present: Vec<String> = segments
             .iter()
@@ -106,6 +108,6 @@ impl TokenCounts {
             true => serde_json::Value::Null,
             false => serde_json::to_string(&self).map_err(index_err)?.into(),
         };
-        std::fs::write(&path, serde_json::to_vec(&meta).map_err(index_err)?).map_err(index_err)
+        scratch.put(path, serde_json::to_vec(&meta).map_err(index_err)?).map_err(index_err)
     }
 }

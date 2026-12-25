@@ -24,6 +24,7 @@ mod clone;
 pub mod names;
 mod pins;
 pub mod registry;
+pub mod streams;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -40,6 +41,7 @@ pub use aliases::{Alias, Aliases};
 pub use blocks::Access;
 pub use names::{Expand, Target};
 pub use registry::{Registry, Section};
+pub use streams::{Backing, Stream, Streams};
 
 pub const MAX_COMMIT_ATTEMPTS: usize = 32;
 

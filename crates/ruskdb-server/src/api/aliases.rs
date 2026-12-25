@@ -235,19 +235,31 @@ async fn find(
 ) -> Result<(Map<String, Value>, Vec<String>)> {
     let expand = expand(params, Expand::EVERYTHING)?;
     let staleness = node.config.search.manifest_staleness;
-    let aliases = node.metastore.aliases(staleness).await?;
+    let (aliases, streams) = (node.metastore.aliases(staleness), node.metastore.streams(staleness));
+    let (aliases, streams) = (aliases.await?, streams.await?);
     let wanted = name.map(Wanted::new);
     let (mut out, mut found) = (Map::new(), BTreeSet::new());
     for manifest in node.metastore.find(index.unwrap_or("_all"), &expand, staleness).await? {
-        let mut of_index = aliases_of(&aliases, &manifest);
-        if let Some(wanted) = &wanted {
-            of_index.retain(|name, _| wanted.includes(name));
-            if of_index.is_empty() {
-                continue;
-            }
-            found.extend(of_index.keys().cloned());
+        // The aliases of a data stream are not those of its indexes.
+        let stream = streams.of(&manifest.config.name);
+        let owner = stream.map_or(manifest.config.name.as_str(), |(name, _)| name);
+        if out.contains_key(owner) {
+            continue;
         }
-        out.insert(manifest.config.name.clone(), json!({ "aliases": of_index }));
+        let mut of_owner = match stream {
+            Some((name, stream)) => {
+                aliases.of(name, &stream.id).map(|(name, alias)| (name.to_string(), alias.clone())).collect()
+            }
+            None => aliases_of(&aliases, &manifest),
+        };
+        if let Some(wanted) = &wanted {
+            of_owner.retain(|name, _| wanted.includes(name));
+            found.extend(of_owner.keys().cloned());
+        }
+        if of_owner.is_empty() && (wanted.is_some() || stream.is_some()) {
+            continue;
+        }
+        out.insert(owner.to_string(), json!({ "aliases": of_owner }));
     }
     let missing = wanted.map(|wanted| wanted.missing(&found).into_iter().map(str::to_string).collect());
     Ok((out, missing.unwrap_or_default()))

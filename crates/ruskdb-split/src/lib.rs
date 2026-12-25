@@ -13,6 +13,7 @@ mod infer;
 mod local;
 mod mapper;
 mod numbers;
+mod scratch;
 mod tokens;
 mod values;
 mod written;
@@ -29,8 +30,9 @@ pub use mapper::{DocMapper, ID_FIELD, MappedField, SOURCE_FIELD, SystemFields};
 pub use numbers::{
     DocNumbers, IGNORED_FIELD, Names, PLACE_FIELD, ROUTING_FIELD, SegmentTable, SplitNumbers, Versions,
 };
+pub use scratch::ScratchDirectory;
 pub use tokens::TokenCounts;
-pub use values::{Reading, Scalar, ip_text, parse_ip};
+pub use values::{Reading, Scalar, ip_text, parse_ip, to_half};
 
 /// The error for a failed read through tantivy. Trouble with the bucket,
 /// which may pass, is told apart from trouble with the data.

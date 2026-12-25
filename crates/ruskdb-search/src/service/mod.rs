@@ -25,16 +25,17 @@ use ruskdb_metastore::{Access, Expand, Manifest, Metastore, SplitMeta, Target, V
 use ruskdb_split::{DeletedDocs, DocMapper, SplitCache, SplitDirectory, SplitNumbers, Versions, read_error};
 use ruskdb_storage::Storage;
 use serde_json::Value;
-use tantivy::aggregation::intermediate_agg_result::IntermediateAggregationResults;
 use tantivy::schema::Schema;
 use tantivy::{Executor, Index, ReloadPolicy, Searcher};
 use tokio::sync::OnceCell;
 
+use crate::aggs;
 use crate::leaf::SplitStats;
 use crate::query::{QueryBuilder, changes_with_time};
 use crate::ranking::SortValue;
 use crate::request::{SearchRequest, SourceFilter, TrackTotal};
 use crate::response::{Hit, SearchResponse};
+use crate::restrict::IdHashes;
 use crate::suggest::Vocabulary;
 
 pub use capabilities::FieldsAsked;
@@ -169,7 +170,7 @@ struct Inner {
     live: Mutex<HashMap<String, LiveSplits>>,
     contexts: Mutex<HashMap<String, Arc<QueryContext>>>,
     /// Aggregations over all of a split, by (view, aggregations).
-    whole_aggs: moka::sync::Cache<(String, String), Arc<IntermediateAggregationResults>>,
+    whole_aggs: moka::sync::Cache<(String, String), Arc<Vec<aggs::Partial>>>,
     /// Turns at the cores, see `SearchConfig::max_concurrent_searches`.
     cores: tokio::sync::Semaphore,
     /// Turns at waiting for the bucket, see `SearchConfig::max_remote_fetches`.
@@ -188,6 +189,7 @@ struct Inner {
     preloaded: Mutex<std::collections::HashSet<String>>,
     /// Vocabularies by (index, field, state of the index).
     vocabularies: moka::future::Cache<(String, String, String), Arc<Vocabulary>>,
+    id_hashes: IdHashes,
     /// How far scrolls have come, and what has been closed, by the key of
     /// the context.
     contexts_seen: moka::sync::Cache<String, contexts::Remembered>,
@@ -278,6 +280,7 @@ impl SearchService {
                 warmed: moka::sync::Cache::builder().max_capacity(200_000).build(),
                 preloaded: Mutex::default(),
                 vocabularies: moka::future::Cache::builder().max_capacity(64).build(),
+                id_hashes: IdHashes::default(),
                 contexts_seen: contexts::Remembered::cache(),
             }),
         }
@@ -579,6 +582,8 @@ impl SearchService {
         if let Some(pit) = &request.point_in_time {
             return self.search_at(pit, request).await;
         }
+        let aggs = request.aggs.as_ref().map(aggs::Request::parse).transpose()?.map(Arc::new);
+        let aggs = aggs.as_ref();
         let scope = scope.into();
         let boosted = match request.indices_boost.is_empty() {
             true => None,
@@ -588,7 +593,7 @@ impl SearchService {
         self.settled(scope, || async {
             let moment = Moment::begin();
             let parts = self.parts(scope).await?;
-            self.search_in(&parts, request, moment).await
+            self.search_with(&parts, request, aggs, moment).await
         })
         .await
     }

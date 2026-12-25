@@ -5,10 +5,12 @@ mod aliases;
 mod analyze;
 mod asked;
 mod bulk;
+mod by_query;
 mod cat;
 mod cluster;
 mod conditions;
 mod contexts;
+mod data_streams;
 mod documents;
 mod error;
 mod field_caps;
@@ -31,6 +33,7 @@ pub(crate) mod settings;
 mod shape;
 mod shards;
 mod stats;
+mod tasks;
 mod templates;
 mod tree;
 mod vectors;
@@ -44,7 +47,10 @@ use futures::FutureExt;
 use ruskdb_common::{Error, Result};
 use serde_json::{Value, json};
 
+pub(crate) use error::describe;
 pub use error::{ApiError, classify};
+pub(crate) use settings::replicas;
+pub(crate) use tasks::who;
 
 use crate::Node;
 
@@ -119,6 +125,14 @@ pub fn router(node: Node) -> Router {
         .route("/{index}/_search/template", get(search_templates::search).post(search_templates::search))
         .route("/_msearch/template", get(msearch::templates_all).post(msearch::templates_all))
         .route("/{index}/_msearch/template", get(msearch::templates).post(msearch::templates))
+        .route("/{index}/_delete_by_query", post(by_query::delete))
+        .route("/{index}/_update_by_query", post(by_query::update))
+        .route("/_reindex", post(by_query::copy).get(tasks::list_copying))
+        .route("/_reindex/{id}", get(tasks::get_copying))
+        .route("/_reindex/{id}/_cancel", post(tasks::cancel_copying))
+        .route("/_reindex/{id}/_rethrottle", post(tasks::rethrottle))
+        .route("/_delete_by_query/{id}/_rethrottle", post(tasks::rethrottle))
+        .route("/_update_by_query/{id}/_rethrottle", post(tasks::rethrottle))
         .route("/_stats", get(stats::all))
         .route("/_stats/{metrics}", get(stats::all_metrics))
         .route("/{index}/_stats", get(stats::of_index))
@@ -164,6 +178,15 @@ pub fn router(node: Node) -> Router {
             "/{index}/_aliases/{name}",
             put(aliases::put_alias).post(aliases::put_alias).delete(aliases::delete_alias),
         )
+        .route("/_data_stream", get(data_streams::get_all))
+        .route(
+            "/_data_stream/{name}",
+            get(data_streams::get).put(data_streams::create).delete(data_streams::delete),
+        )
+        .route("/_data_stream/_stats", get(data_streams::stats_all))
+        .route("/_data_stream/{name}/_stats", get(data_streams::stats))
+        .route("/_data_stream/_migrate/{alias}", post(data_streams::migrate))
+        .route("/_data_stream/_modify", post(data_streams::modify))
         .route("/_index_template", get(templates::get_index_templates))
         .route(
             "/_index_template/{name}",
@@ -247,10 +270,10 @@ fn about_the_cluster() -> Router<Node> {
         .route("/_nodes/{names}/stats", get(nodes::stats_of))
         .route("/_nodes/{names}/stats/{metrics}", get(nodes::stats_of_metrics))
         .route("/_nodes/{names}/stats/{metrics}/{of_indexes}", get(nodes::stats_of_index_metrics))
-        .route("/_tasks", get(nodes::tasks))
-        .route("/_tasks/_cancel", post(nodes::cancel_tasks))
-        .route("/_tasks/{id}", get(nodes::task))
-        .route("/_tasks/{id}/_cancel", post(nodes::task))
+        .route("/_tasks", get(tasks::list))
+        .route("/_tasks/_cancel", post(tasks::cancel_all))
+        .route("/_tasks/{id}", get(tasks::get))
+        .route("/_tasks/{id}/_cancel", post(tasks::cancel))
 }
 
 fn tables() -> Router<Node> {
