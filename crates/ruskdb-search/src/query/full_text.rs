@@ -8,7 +8,7 @@ use serde_json::Value;
 use tantivy::Term;
 use tantivy::query::{
     AllQuery, BooleanQuery, BoostQuery, DisjunctionMaxQuery, EmptyQuery, FuzzyTermQuery, Occur,
-    PhrasePrefixQuery, PhraseQuery, Query, QueryParser, TermQuery,
+    PhrasePrefixQuery, PhraseQuery, Query, QueryParser,
 };
 use tantivy::schema::{Field, IndexRecordOption};
 
@@ -22,9 +22,11 @@ use super::options::{
 use super::pattern::{PatternQuery, Rewrite, boosted};
 use super::phrases::{Phrase, Place};
 use super::positions::{PositionalQuery, TooMany, Wanted};
+use super::same_word::SameWordQuery;
 use super::similarity::FieldQuery;
+use super::steps::{Finder, side_by_side, steps, written_out};
 use super::term_level::{reach_options, union};
-use crate::fuzzy::{Reach, SameWordQuery, ScoredFuzzyQuery};
+use crate::fuzzy::{Reach, ScoredFuzzyQuery};
 use crate::limits::parse_query_string;
 use crate::phrase::PrunedPhraseQuery;
 use crate::term::CachedTermQuery;
@@ -54,7 +56,7 @@ pub(super) const WORD_OPTIONS: &[&str] = &[
 #[derive(Clone)]
 pub(super) struct Matching<'a> {
     pub conjunction: bool,
-    fuzziness: Fuzziness,
+    pub fuzziness: Fuzziness,
     /// All but the edits, which depend on the word.
     reach: Reach,
     /// Near words all score the same.
@@ -96,7 +98,7 @@ impl<'a> Matching<'a> {
         })
     }
 
-    fn near(&self, term: Term, edits: u8) -> Box<dyn Query> {
+    pub fn near(&self, term: Term, edits: u8) -> Box<dyn Query> {
         let near = Box::new(ScoredFuzzyQuery::new(term, Reach { edits, ..self.reach }));
         if self.flat { ConstantQuery::boxed(near, 1.0) } else { near }
     }
@@ -268,8 +270,6 @@ impl Building<'_> {
     ) -> Result<Box<dyn Query>> {
         let occur = if matching.conjunction { Occur::Must } else { Occur::Should };
         let steps = steps(self.pieces_of(name, &scalar_text(value)?, matching.analyzer.as_ref()));
-        let last = steps.len().saturating_sub(1);
-        let term = |text: &str| Term::from_field_text(field, text);
         let index_expansion = self.index.mapper.index_expansion(name);
         let search_expansion = match &matching.analyzer {
             Some(analyzer) => analyzer.expansion(),
@@ -288,102 +288,22 @@ impl Building<'_> {
                 _ => Box::new(BooleanQuery::new(wanted.into_iter().map(|q| (occur, q)).collect())),
             });
         }
-        // One word on its own is best as tantivy's term query, which skips
-        // postings by their best score. Among several, the lookup of where
-        // each word's postings are is what costs, and that is remembered.
-        let alone = steps.len() == 1;
-        let word = |text: &str| -> Box<dyn Query> {
-            let option = IndexRecordOption::WithFreqs;
-            match alone && self.index.is_old() {
-                true => Box::new(TermQuery::new(term(text), option)),
-                false => CachedTermQuery::boxed(term(text), option),
-            }
+        let finder = Finder {
+            field,
+            matching,
+            indexed: index_expansion,
+            searched: search_expansion,
+            alone: steps.len() == 1 && self.index.is_old(),
         };
-        // One piece on its own. `first` is false for the extra tokens of a
-        // step, which are never typed text and so are matched as they are.
-        let single = |piece: &Piece, first: bool, is_last: bool| -> Box<dyn Query> {
-            match piece {
-                // The field's documents were analyzed into prefixes of each
-                // word. They are not stored: a word matches when the typed
-                // text is a prefix of it, of a length the analyzer makes.
-                Piece::Word { text, .. } if matches!(index_expansion, Some(Expansion::Prefix { .. })) => {
-                    let Some(Expansion::Prefix { min, max }) = index_expansion else { unreachable!() };
-                    let length = text.chars().count();
-                    let typed: Option<String> = match search_expansion {
-                        // The query is cut into prefixes too, so sharing
-                        // the shortest one is enough.
-                        Some(Expansion::Prefix { min: typed_min, .. }) => {
-                            let shortest = min.max(typed_min);
-                            (length >= shortest).then(|| text.chars().take(shortest).collect())
-                        }
-                        _ => (min..=max).contains(&length).then(|| text.clone()),
-                    };
-                    match typed {
-                        Some(prefix) => Box::new(ScoredFuzzyQuery::prefix(term(&prefix))),
-                        None => Box::new(EmptyQuery),
-                    }
-                }
-                Piece::Word { text, .. } => {
-                    let edits = if first { matching.fuzziness.edits(text) } else { 0 };
-                    match (first && matching.prefix_last && is_last, edits) {
-                        (true, _) => Box::new(FuzzyTermQuery::new_prefix(term(text), edits, true)),
-                        (false, 0) => word(text),
-                        // Near misses score like the words they turn out to
-                        // be, a little lower per edit, so exact matches
-                        // rank first.
-                        (false, _) => matching.near(term(text), edits),
-                    }
-                }
-                // Synonyms: the best of the ways to say it. One of several
-                // words must appear as a phrase.
-                Piece::Any { alternatives, .. } => {
-                    let each = alternatives.iter().map(|words| match &words[..] {
-                        [(_, only)] => word(only),
-                        words if matching.synonyms_as_phrases => {
-                            let terms = words.iter().map(|(at, w)| (*at, term(w)));
-                            Box::new(PrunedPhraseQuery::new(terms.collect())) as Box<dyn Query>
-                        }
-                        words => {
-                            let all = words.iter().map(|(_, w)| (Occur::Must, word(w)));
-                            Box::new(BooleanQuery::new(all.collect()))
-                        }
-                    });
-                    Box::new(DisjunctionMaxQuery::new(each.collect()))
-                }
-            }
+        let clauses = if self.index.is_old() {
+            let each = steps.iter().enumerate();
+            each.map(|(n, step)| finder.best_of(step, n + 1 == steps.len())).collect()
+        } else {
+            let steps = written_out(steps.clone());
+            let last = steps.len().saturating_sub(1);
+            let each = steps.into_iter().enumerate();
+            each.map(|(n, step)| self.step(&finder, step, n == last)).collect::<Result<Vec<_>>>()?
         };
-        let clauses: Vec<Box<dyn Query>> = steps
-            .iter()
-            .enumerate()
-            .map(|(index, step)| {
-                let is_last = index == last;
-                let plain: Vec<Term> = step
-                    .iter()
-                    .filter_map(|piece| match piece {
-                        Piece::Word { text, .. } => Some(term(text)),
-                        Piece::Any { .. } => None,
-                    })
-                    .collect();
-                match &step[..] {
-                    [only] => single(only, true, is_last),
-                    // All plain tokens: scored together as one word, so a
-                    // rare phrase is not mistaken for a rare word.
-                    _ if plain.len() == step.len() => {
-                        let together: Box<dyn Query> = Box::new(SameWordQuery::new(plain));
-                        let typed = single(&step[0], true, is_last);
-                        match (matching.fuzziness.edits(step_text(&step[0])), matching.prefix_last && is_last)
-                        {
-                            (0, false) => together,
-                            _ => Box::new(DisjunctionMaxQuery::new(vec![together, typed])),
-                        }
-                    }
-                    step => {
-                        let each = step.iter().enumerate().map(|(i, piece)| single(piece, i == 0, is_last));
-                        Box::new(DisjunctionMaxQuery::new(each.collect()))
-                    }
-                }
-            })
-            .collect();
         let nothing = clauses.is_empty();
         let query = self.together(clauses, matching)?;
         // Indexed as words and phrases, and searched the same way: typed
@@ -506,10 +426,10 @@ impl Building<'_> {
     }
 
     /// Words that stand in these places.
-    fn placed(&self, field: Field, mut words: Way, slop: u32) -> Box<dyn Query> {
+    pub(super) fn placed(&self, field: Field, mut words: Way, slop: u32) -> Box<dyn Query> {
         if words.len() == 1 {
             return match words.remove(0).1 {
-                Wanted::These(terms) if terms.len() > 1 => Box::new(SameWordQuery::new(terms)),
+                Wanted::These(terms) if terms.len() > 1 => SameWordQuery::boxed(terms),
                 Wanted::These(terms) => match terms.into_iter().next() {
                     Some(only) => CachedTermQuery::boxed(only, IndexRecordOption::WithFreqs),
                     None => Box::new(EmptyQuery),
@@ -547,7 +467,13 @@ impl Building<'_> {
         steps.into_iter().enumerate().map(typed).collect()
     }
 
-    fn typed_step(&self, field: Field, step: Vec<Piece>, begun: Option<usize>, apart: bool) -> Result<Typed> {
+    pub(super) fn typed_step(
+        &self,
+        field: Field,
+        step: Vec<Piece>,
+        begun: Option<usize>,
+        apart: bool,
+    ) -> Result<Typed> {
         let word = |text: &str| Wanted::These(vec![Term::from_field_text(field, text)]);
         let beginning = |texts: &[&str], most: usize| {
             let states = texts.iter().map(|text| states_of(text)).fold(0, u32::saturating_add);
@@ -809,87 +735,4 @@ pub(super) struct Typed {
     /// The places it takes up there.
     pub length: usize,
     pub ways: Vec<Way>,
-}
-
-/// Tokens an analyzer puts in the same place (a word and the phrases or
-/// prefixes that start with it) are one step of the query.
-fn steps(pieces: Vec<Piece>) -> Vec<Vec<Piece>> {
-    let mut steps: Vec<Vec<Piece>> = Vec::new();
-    let mut previous = None;
-    for piece in pieces {
-        let position = match &piece {
-            Piece::Word { position, .. } | Piece::Any { position, .. } => *position,
-        };
-        match steps.last_mut() {
-            Some(step) if previous == Some(position) => step.push(piece),
-            _ => steps.push(vec![piece]),
-        }
-        previous = Some(position);
-    }
-    steps
-}
-
-/// The same steps with what a rule replaced in only one way written out,
-/// as if it had been typed like this.
-fn written_out(steps: Vec<Vec<Piece>>) -> Vec<Vec<Piece>> {
-    let mut out = Vec::with_capacity(steps.len());
-    let (mut more, mut less) = (0, 0);
-    for mut step in steps {
-        for piece in &mut step {
-            let (Piece::Word { position, .. } | Piece::Any { position, .. }) = piece;
-            *position = *position + more - less;
-        }
-        match &step[..] {
-            [Piece::Any { position, length, alternatives }] if alternatives.len() == 1 => {
-                let word = |(at, text): &(usize, String)| {
-                    vec![Piece::Word { position: position + at, text: text.clone() }]
-                };
-                out.extend(alternatives[0].iter().map(word));
-                more += alternatives[0].last().map_or(0, |(at, _)| at + 1);
-                less += length;
-            }
-            _ => out.push(step),
-        }
-    }
-    out
-}
-
-/// The text of a piece, when it is a single word.
-fn step_text(piece: &Piece) -> &str {
-    match piece {
-        Piece::Word { text, .. } => text,
-        Piece::Any { .. } => "",
-    }
-}
-
-/// Phrases of `min` to `max` adjacent typed words, for analyzers that make
-/// them. The index holds words and positions, so a phrase token is found as
-/// those words side by side.
-fn side_by_side(steps: &[Vec<Piece>], field: Field, min: usize, max: usize) -> Vec<Box<dyn Query>> {
-    let mut out: Vec<Box<dyn Query>> = Vec::new();
-    let mut run: Vec<(usize, &str)> = Vec::new();
-    let mut flush = |run: &mut Vec<(usize, &str)>| {
-        for start in 0..run.len() {
-            for size in min.max(2)..=max.min(run.len() - start) {
-                let terms = run[start..start + size].iter().enumerate();
-                let terms = terms.map(|(at, (_, text))| (at, Term::from_field_text(field, text)));
-                out.push(Box::new(PrunedPhraseQuery::new(terms.collect())));
-            }
-        }
-        run.clear();
-    };
-    for step in steps {
-        match &step[..] {
-            [Piece::Word { position, text }] if run.last().is_none_or(|(p, _)| p + 1 == *position) => {
-                run.push((*position, text));
-            }
-            [Piece::Word { position, text }] => {
-                flush(&mut run);
-                run.push((*position, text));
-            }
-            _ => flush(&mut run),
-        }
-    }
-    flush(&mut run);
-    out
 }

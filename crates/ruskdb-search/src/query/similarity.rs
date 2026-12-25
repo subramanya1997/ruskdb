@@ -162,6 +162,15 @@ impl Similarity {
         Ok(Self::new(total, stats.tokens as Score / stats.docs.max(1) as Score))
     }
 
+    /// For terms that are the same word.
+    pub fn for_same(stats: &FieldStats<'_>, terms: &[Term]) -> tantivy::Result<Self> {
+        let mut held = 0;
+        for term in terms {
+            held = held.max(stats.doc_freq(term)?);
+        }
+        Ok(Self::new(idf(held, stats.docs), stats.tokens as Score / stats.docs.max(1) as Score))
+    }
+
     pub fn new(idf: Score, average: Score) -> Self {
         let mut lengths = [K1; 256];
         if average > 0.0 {

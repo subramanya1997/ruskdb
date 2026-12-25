@@ -29,6 +29,30 @@ use crate::query::similarity::{FieldStats, with_field_stats};
 static POSTINGS: LazyLock<moka::sync::Cache<(SegmentId, Term), Option<TermInfo>>> =
     LazyLock::new(|| moka::sync::Cache::builder().max_capacity(2_000_000).build());
 
+fn term_info(segment: &SegmentReader, term: &Term) -> tantivy::Result<Option<TermInfo>> {
+    let key = (segment.segment_id(), term.clone());
+    if let Some(known) = POSTINGS.get(&key) {
+        return Ok(known);
+    }
+    let field = term.field();
+    let found = match crate::words::Words::at_hand(segment.segment_id(), field) {
+        Some(words) => words.term_info(term.serialized_value_bytes()),
+        None => segment.inverted_index(field)?.get_term_info(term)?,
+    };
+    POSTINGS.insert(key, found.clone());
+    Ok(found)
+}
+
+/// The postings of a term in a segment, if it has any.
+pub(crate) fn postings(
+    segment: &SegmentReader,
+    term: &Term,
+    option: IndexRecordOption,
+) -> tantivy::Result<Option<SegmentPostings>> {
+    let Some(info) = term_info(segment, term)? else { return Ok(None) };
+    Ok(Some(segment.inverted_index(term.field())?.read_postings_from_terminfo(&info, option)?))
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct CachedTermQuery {
     term: Term,
@@ -82,25 +106,9 @@ struct CachedTermWeight {
 }
 
 impl CachedTermWeight {
-    fn term_info(&self, reader: &SegmentReader) -> tantivy::Result<Option<TermInfo>> {
-        let key = (reader.segment_id(), self.term.clone());
-        if let Some(known) = POSTINGS.get(&key) {
-            return Ok(known);
-        }
-        let field = self.term.field();
-        let found = match crate::words::Words::at_hand(reader.segment_id(), field) {
-            Some(words) => words.term_info(self.term.serialized_value_bytes()),
-            None => reader.inverted_index(field)?.get_term_info(&self.term)?,
-        };
-        POSTINGS.insert(key, found.clone());
-        Ok(found)
-    }
-
     fn term_scorer(&self, reader: &SegmentReader, boost: Score) -> tantivy::Result<Option<CachedTermScorer>> {
-        let Some(term_info) = self.term_info(reader)? else { return Ok(None) };
-        let field = self.term.field();
-        let postings = reader.inverted_index(field)?.read_postings_from_terminfo(&term_info, self.option)?;
-        let norms = match (self.scoring, reader.fieldnorms_readers().get_field(field)?) {
+        let Some(postings) = postings(reader, &self.term, self.option)? else { return Ok(None) };
+        let norms = match (self.scoring, reader.fieldnorms_readers().get_field(self.term.field())?) {
             (true, Some(norms)) => norms,
             _ => FieldNormReader::constant(reader.max_doc(), 1),
         };
@@ -129,7 +137,7 @@ impl Weight for CachedTermWeight {
     fn count(&self, reader: &SegmentReader) -> tantivy::Result<u32> {
         match reader.alive_bitset() {
             Some(alive) => Ok(self.scorer(reader, 1.0)?.count(alive)),
-            None => Ok(self.term_info(reader)?.map_or(0, |info| info.doc_freq)),
+            None => Ok(term_info(reader, &self.term)?.map_or(0, |info| info.doc_freq)),
         }
     }
 }

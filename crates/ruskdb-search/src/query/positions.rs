@@ -239,6 +239,11 @@ pub(super) trait Pattern: Send + 'static {
     /// How often and how closely the words stand as asked in the document
     /// it is at. Zero if they never do.
     fn frequency(&mut self) -> Score;
+
+    /// Whether they ever do, which may be quicker to say.
+    fn matches(&mut self) -> bool {
+        self.frequency() > 0.0
+    }
 }
 
 /// What words are looked for and how they have to stand.
@@ -381,7 +386,10 @@ impl PositionalScorer {
     /// Goes on to a document that does match, unless this one does.
     fn settle(&mut self) -> DocId {
         while self.doc != TERMINATED {
-            self.frequency = self.pattern.frequency();
+            self.frequency = match self.ranked {
+                Ranked::Same(_) => f32::from(self.pattern.matches()),
+                _ => self.pattern.frequency(),
+            };
             if self.frequency > 0.0 {
                 break;
             }

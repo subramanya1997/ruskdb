@@ -16,7 +16,9 @@ mod pattern;
 mod phrases;
 mod positions;
 mod regexp;
+mod same_word;
 pub(crate) mod similarity;
+mod steps;
 mod stretches;
 mod term_level;
 
