@@ -1249,8 +1249,9 @@ What is different from Elasticsearch:
   of zero, once a `post_filter`, groups or a slice leave fewer than wanted.
 - With pinned documents, those that the `min_score` of the first search leaves
   out are not counted. There they are, though no page shows them.
-- `track_total_hits` with a number says `gte` whenever there is more than was
-  counted. There it may say `eq` with fewer than there are.
+- A total limited by `track_total_hits` never contradicts the exact one: it
+  says `gte` whenever there may be more than was counted. There it may say `eq`
+  with fewer than there are.
 - `pinned` over another part keeps as many documents as its own
   `rank_window_size`, not as many as that part. Over nothing but a `filter`
   they score 0 and not 1, and over a `standard` without a query it works.

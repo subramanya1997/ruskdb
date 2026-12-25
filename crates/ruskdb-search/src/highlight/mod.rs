@@ -74,6 +74,8 @@ struct Planned {
     field: MappedField,
     /// The fields of a document that have its values.
     sources: Vec<String>,
+    /// The value of every document, if they all have the same.
+    constant: Option<Value>,
     asked: Asked,
     /// What to look for, by the field whose words are looked at.
     sought: Vec<(MappedField, Sought)>,
@@ -167,12 +169,21 @@ impl Highlighter {
             let is_whole = |(field, called, _): &(&MappedField, &str, _)| {
                 mapper.mapped(called).is_some_and(|whole| whole.name == field.name)
             };
-            for (field, called, _) in mapper.holders(name).filter(is_whole) {
-                if name.contains('*') && !fits_pattern(ctx, field, asked) {
-                    continue;
-                }
-                let planned = Planned::new(ctx, field, asked, query, is_own, &of_words, &budget)?;
-                let planned = Planned { name: called.to_owned(), ..planned };
+            let holders = mapper.holders(name).filter(is_whole);
+            let holders =
+                holders.filter(|(field, ..)| !name.contains('*') || fits_pattern(ctx, field, asked));
+            let mut wanted: Vec<(Cow<'_, MappedField>, &str, Option<Value>)> =
+                holders.map(|(field, called, _)| (Cow::Borrowed(field), called, None)).collect();
+            // No pattern finds these.
+            if let Some(constant) = mapper.constant(name)
+                && let Some(value) = constant.value()
+            {
+                let field = MappedField::of_constant(&ctx.config, constant, mapper.source_field())?;
+                wanted.push((Cow::Owned(field), name, Some(value.into())));
+            }
+            for (field, called, constant) in wanted {
+                let planned = Planned::new(ctx, &field, asked, query, is_own, &of_words, &budget)?;
+                let planned = Planned { name: called.to_owned(), constant, ..planned };
                 if planned.style.is_ok() && planned.sought.is_empty() && asked.no_match == 0 {
                     continue;
                 }
@@ -324,6 +335,7 @@ impl Planned {
                 .chain(ctx.copied_to(&field.name))
                 .map(str::to_owned)
                 .collect(),
+            constant: None,
             asked: asked.clone(),
             sought,
             how,
@@ -333,10 +345,13 @@ impl Planned {
     }
 
     /// The values of the field that are in the index.
-    fn values<'v>(&self, held: &'v Held<'_>) -> Few<Given<'v>> {
-        let given = held
-            .stored(&self.field)
-            .unwrap_or_else(|| self.sources.iter().flat_map(|source| held.source.values(source)).collect());
+    fn values<'v>(&'v self, held: &'v Held<'_>) -> Few<Given<'v>> {
+        let given = match &self.constant {
+            Some(value) => std::iter::once(value).collect(),
+            None => held.stored(&self.field).unwrap_or_else(|| {
+                self.sources.iter().flat_map(|source| held.source.values(source)).collect()
+            }),
+        };
         let shown = |value: &'v Value| match value {
             Value::String(text) if self.field.field_type == FieldType::Text => Some(text.as_str().into()),
             // As it is in the index, which may be in another case.
