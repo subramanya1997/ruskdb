@@ -1,0 +1,274 @@
+//! What goes wrong: exceptions thrown while a script runs, and the errors
+//! callers see, which carry what Elasticsearch's `script_exception` does.
+
+use serde_json::{Value as Json, json};
+
+use crate::types::ClassId;
+
+/// Stands for the place of instructions that Java's line table says nothing
+/// about, such as those before the first one it lists.
+pub(crate) const NOWHERE: u32 = u32::MAX;
+
+/// An exception on its way up. Boxed, so that results stay two words wide.
+pub(crate) type Thrown = Box<Exception>;
+pub(crate) type Result<T = crate::value::Value> = std::result::Result<T, Thrown>;
+
+#[derive(Debug, Clone)]
+pub(crate) struct Exception {
+    pub class: ClassId,
+    pub message: Option<String>,
+    /// Where in the source, once known. The innermost place wins.
+    pub pos: Option<u32>,
+    /// The exception this one was made from.
+    pub cause: Option<Thrown>,
+    pub explained: Option<Explained>,
+}
+
+/// The value `Debug.explain` was called with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Explained {
+    /// None if scripts know no class of that name.
+    pub painless_class: Option<String>,
+    /// None for null.
+    pub java_class: Option<String>,
+    pub text: String,
+}
+
+impl Exception {
+    pub fn at(mut self: Box<Self>, pos: u32) -> Thrown {
+        self.pos.get_or_insert(pos);
+        self
+    }
+
+    /// Wraps another exception, as `caused by`.
+    pub fn because(mut self: Box<Self>, cause: &Exception) -> Thrown {
+        self.cause = Some(Box::new(cause.clone()));
+        self
+    }
+}
+
+/// An exception of a class with a message.
+#[cold]
+pub(crate) fn throw(class: ClassId, message: impl Into<String>) -> Thrown {
+    Box::new(Exception { class, message: Some(message.into()), pos: None, cause: None, explained: None })
+}
+
+/// An exception without a message.
+#[cold]
+pub(crate) fn throw_bare(class: ClassId) -> Thrown {
+    Box::new(Exception { class, message: None, pos: None, cause: None, explained: None })
+}
+
+macro_rules! throws {
+    ($($name:ident $class:ident;)*) => {
+        $(#[cold] pub(crate) fn $name(message: impl Into<String>) -> Thrown { throw(crate::types::$class, message) })*
+    };
+}
+
+throws! {
+    illegal_argument ILLEGAL_ARGUMENT;
+    illegal_state ILLEGAL_STATE;
+    class_cast CLASS_CAST;
+    null_pointer NULL_POINTER;
+    arithmetic ARITHMETIC;
+    index_out_of_bounds INDEX_OUT_OF_BOUNDS;
+    string_index STRING_INDEX;
+    array_index ARRAY_INDEX;
+    number_format NUMBER_FORMAT;
+    date_time DATE_TIME;
+    date_time_parse DATE_TIME_PARSE;
+    no_such_element NO_SUCH_ELEMENT;
+    unsupported UNSUPPORTED;
+    painless_error PAINLESS_ERROR;
+}
+
+/// A failure to compile: exception class, message and place.
+#[derive(Debug, Clone)]
+pub(crate) struct CompileError {
+    pub class: ClassId,
+    pub message: Option<String>,
+    pub pos: Option<u32>,
+    /// Name of the exception behind this one, where Elasticsearch gives it.
+    pub inner: Option<&'static str>,
+    pub inner_message: Option<String>,
+}
+
+impl CompileError {
+    pub fn because(mut self: Box<Self>, inner: &'static str, message: String) -> Box<Self> {
+        self.inner = Some(inner);
+        self.inner_message = Some(message);
+        self
+    }
+}
+
+pub(crate) type Compiled<T> = std::result::Result<T, Box<CompileError>>;
+
+#[cold]
+pub(crate) fn compile_error<T>(class: ClassId, pos: u32, message: impl Into<String>) -> Compiled<T> {
+    Err(Box::new(CompileError { class, message: Some(message.into()), pos: Some(pos), inner: None, inner_message: None }))
+}
+
+/// The place an error is reported at, in characters of the source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Position {
+    pub offset: usize,
+    pub start: usize,
+    pub end: usize,
+}
+
+impl From<&Exception> for Cause {
+    fn from(thrown: &Exception) -> Cause {
+        Cause {
+            kind: exception_name(thrown.class.name()),
+            reason: thrown.message.clone(),
+            cause: thrown.cause.as_deref().map(|cause| Box::new(cause.into())),
+        }
+    }
+}
+
+/// The exception behind a script error, named as Elasticsearch names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cause {
+    /// For example `illegal_argument_exception`.
+    pub kind: String,
+    pub reason: Option<String>,
+    pub cause: Option<Box<Cause>>,
+}
+
+impl Cause {
+    fn to_json(&self) -> Json {
+        let mut json = json!({ "type": self.kind, "reason": self.reason });
+        if let Some(cause) = &self.cause {
+            json["caused_by"] = cause.to_json();
+        }
+        json
+    }
+}
+
+/// Why a script did not compile or did not finish.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScriptError {
+    /// `script_exception`, but for a few things that Elasticsearch reports
+    /// without saying where in the script they are.
+    pub kind: &'static str,
+    /// `compile error` or `runtime error`, or a full sentence where
+    /// Elasticsearch reports something other than a `script_exception`.
+    pub reason: String,
+    pub script_stack: Vec<String>,
+    pub script: String,
+    pub lang: &'static str,
+    pub position: Option<Position>,
+    pub cause: Cause,
+    pub explained: Option<Explained>,
+}
+
+impl ScriptError {
+    /// Whether the script never ran.
+    pub fn is_compile_error(&self) -> bool {
+        self.reason != "runtime error"
+    }
+
+    /// The error object as Elasticsearch writes it, without `root_cause`.
+    pub fn to_json(&self) -> Json {
+        if self.kind != "script_exception" {
+            return json!({ "type": self.kind, "reason": self.reason, "caused_by": self.cause.to_json() });
+        }
+        let mut json = json!({
+            "type": self.kind,
+            "reason": self.reason,
+            "script_stack": self.script_stack,
+            "script": self.script,
+            "lang": self.lang,
+        });
+        if let Some(at) = self.position {
+            json["position"] = json!({ "offset": at.offset, "start": at.start, "end": at.end });
+        }
+        if let Some(explained) = &self.explained {
+            json["to_string"] = explained.text.as_str().into();
+            for (name, class) in [("painless_class", &explained.painless_class), ("java_class", &explained.java_class)] {
+                if let Some(class) = class {
+                    json[name] = class.as_str().into();
+                }
+            }
+        }
+        json["caused_by"] = self.cause.to_json();
+        json
+    }
+}
+
+impl std::fmt::Display for ScriptError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.reason, self.cause.kind)?;
+        if let Some(reason) = &self.cause.reason {
+            write!(f, ": {reason}")?;
+        }
+        if let Some(at) = self.position {
+            write!(f, " (at character {})", at.offset)?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for ScriptError {}
+
+/// `java.lang.IllegalArgumentException` as `illegal_argument_exception`.
+pub(crate) fn exception_name(class: &str) -> String {
+    let simple = class.rsplit(['.', '$']).next().unwrap_or(class);
+    let simple = simple.strip_prefix("Elasticsearch").unwrap_or(simple);
+    let mut out = String::with_capacity(simple.len() + 4);
+    for (i, c) in simple.chars().enumerate() {
+        if c.is_ascii_uppercase() && i > 0 {
+            out.push('_');
+        }
+        out.push(c.to_ascii_lowercase());
+    }
+    out
+}
+
+/// Points at a character of the line above it.
+pub(crate) fn pointer(at: usize) -> String {
+    format!("{}^---- HERE", " ".repeat(at))
+}
+
+/// Turns places in a source into the excerpts Elasticsearch shows.
+pub(crate) struct Excerpts<'a> {
+    pub source: &'a str,
+    /// Where statements begin, in order.
+    pub statements: &'a [u32],
+}
+
+impl Excerpts<'_> {
+    /// Up to 25 characters on either side.
+    pub fn around(&self, byte: u32) -> (Position, Vec<String>) {
+        let units: Vec<u16> = self.source.encode_utf16().collect();
+        let offset = self.unit_offset(byte);
+        let (start, end) = (offset.saturating_sub(25), (offset + 25).min(units.len()));
+        let mut text = String::from_utf16_lossy(&units[start..end]);
+        let mut pointer = offset - start;
+        if start > 0 {
+            text.insert_str(0, "... ");
+            pointer += 4;
+        }
+        if end < units.len() {
+            text.push_str(" ...");
+        }
+        (Position { offset, start, end }, vec![text, self::pointer(pointer)])
+    }
+
+    /// The statement a place is in.
+    pub fn statement(&self, byte: u32) -> (Position, Vec<String>) {
+        let units: Vec<u16> = self.source.encode_utf16().collect();
+        let offset = self.unit_offset(byte);
+        let after = self.statements.partition_point(|&s| s <= byte);
+        let start = if after == 0 { 0 } else { self.unit_offset(self.statements[after - 1]) };
+        let end = self.statements.get(after).map_or(units.len(), |&next| self.unit_offset(next));
+        let text = String::from_utf16_lossy(&units[start..end]);
+        (Position { offset, start, end }, vec![text, pointer(offset - start)])
+    }
+
+    /// Places are kept as bytes and reported in UTF-16 units, as Java counts.
+    fn unit_offset(&self, byte: u32) -> usize {
+        let before = self.source.char_indices().take_while(|(at, _)| *at < byte as usize);
+        before.map(|(_, c)| c.len_utf16()).sum()
+    }
+}
