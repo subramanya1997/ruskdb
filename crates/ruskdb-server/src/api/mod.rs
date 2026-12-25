@@ -5,11 +5,14 @@ mod aliases;
 mod analyze;
 mod asked;
 mod bulk;
+mod by_query;
 mod cat;
 mod cluster;
 mod conditions;
+mod contexts;
 mod documents;
 mod error;
+mod field_caps;
 mod index;
 mod keys;
 mod maintain;
@@ -17,6 +20,7 @@ mod manage;
 mod msearch;
 mod nodes;
 mod options;
+mod queries;
 mod resize;
 mod resolve;
 mod rollover;
@@ -27,6 +31,7 @@ pub(crate) mod settings;
 mod shape;
 mod shards;
 mod stats;
+mod tasks;
 mod templates;
 mod tree;
 mod update_body;
@@ -40,7 +45,10 @@ use futures::FutureExt;
 use ruskdb_common::{Error, Result};
 use serde_json::{Value, json};
 
+pub(crate) use error::describe;
 pub use error::{ApiError, classify};
+pub(crate) use settings::replicas;
+pub(crate) use tasks::who;
 
 use crate::Node;
 
@@ -58,6 +66,15 @@ pub fn router(node: Node) -> Router {
         .route("/_bulk", post(bulk::bulk).put(bulk::bulk))
         .route("/_mget", get(documents::mget_all).post(documents::mget_all))
         .route("/_search", get(search::search_all).post(search::search_all))
+        .route("/_search/scroll", get(contexts::scroll).post(contexts::scroll).delete(contexts::clear_scroll))
+        .route(
+            "/_search/scroll/{id}",
+            get(contexts::scroll_by_path)
+                .post(contexts::scroll_by_path)
+                .delete(contexts::clear_scroll_by_path),
+        )
+        .route("/_pit", post(contexts::open_without_index).delete(contexts::close))
+        .route("/{index}/_pit", post(contexts::open))
         .route("/_count", get(search::count_all).post(search::count_all))
         .route("/_msearch", get(msearch::msearch_all).post(msearch::msearch_all))
         .route("/{index}/_msearch", get(msearch::msearch).post(msearch::msearch))
@@ -85,7 +102,20 @@ pub fn router(node: Node) -> Router {
         .route("/{index}/_source/{id}", get(documents::get_source))
         .route("/{index}/_mget", get(documents::mget).post(documents::mget))
         .route("/{index}/_search", get(search::search).post(search::search))
+        .route("/_field_caps", get(field_caps::of_all).post(field_caps::of_all))
+        .route("/{index}/_field_caps", get(field_caps::of).post(field_caps::of))
+        .route("/_validate/query", get(queries::validate_all).post(queries::validate_all))
+        .route("/{index}/_validate/query", get(queries::validate).post(queries::validate))
+        .route("/{index}/_explain/{id}", get(queries::explain).post(queries::explain))
         .route("/{index}/_count", get(search::count).post(search::count))
+        .route("/{index}/_delete_by_query", post(by_query::delete))
+        .route("/{index}/_update_by_query", post(by_query::update))
+        .route("/_reindex", post(by_query::copy).get(tasks::list_copying))
+        .route("/_reindex/{id}", get(tasks::get_copying))
+        .route("/_reindex/{id}/_cancel", post(tasks::cancel_copying))
+        .route("/_reindex/{id}/_rethrottle", post(tasks::rethrottle))
+        .route("/_delete_by_query/{id}/_rethrottle", post(tasks::rethrottle))
+        .route("/_update_by_query/{id}/_rethrottle", post(tasks::rethrottle))
         .route("/_stats", get(stats::all))
         .route("/_stats/{metrics}", get(stats::all_metrics))
         .route("/{index}/_stats", get(stats::of_index))
@@ -215,10 +245,10 @@ fn about_the_cluster() -> Router<Node> {
         .route("/_nodes/{names}/stats", get(nodes::stats_of))
         .route("/_nodes/{names}/stats/{metrics}", get(nodes::stats_of_metrics))
         .route("/_nodes/{names}/stats/{metrics}/{of_indexes}", get(nodes::stats_of_index_metrics))
-        .route("/_tasks", get(nodes::tasks))
-        .route("/_tasks/_cancel", post(nodes::cancel_tasks))
-        .route("/_tasks/{id}", get(nodes::task))
-        .route("/_tasks/{id}/_cancel", post(nodes::task))
+        .route("/_tasks", get(tasks::list))
+        .route("/_tasks/_cancel", post(tasks::cancel_all))
+        .route("/_tasks/{id}", get(tasks::get))
+        .route("/_tasks/{id}/_cancel", post(tasks::cancel))
 }
 
 fn about_scripts() -> Router<Node> {

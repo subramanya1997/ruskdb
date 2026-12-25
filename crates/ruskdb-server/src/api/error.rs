@@ -36,7 +36,7 @@ pub fn classify(error: &Error) -> (StatusCode, &'static str) {
 }
 
 /// Any error with everything Elasticsearch would say about it.
-pub(super) fn describe(error: &Error) -> Problem {
+pub(crate) fn describe(error: &Error) -> Problem {
     if let Error::Problem(problem) = error {
         return (**problem).clone();
     }

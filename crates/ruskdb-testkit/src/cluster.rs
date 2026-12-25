@@ -57,10 +57,12 @@ impl TestCluster {
         }
         let metastore = Metastore::new(storage.clone());
         let split_cache = ingest_config.split_cache.clone();
+        let retired_grace = ingest_config.retired_grace;
         let ingest = IngestService::new(storage.clone(), metastore.clone(), ingest_config);
         let search_config = SearchConfig {
             manifest_staleness: Duration::ZERO,
             split_cache: split_cache.clone(),
+            retired_grace,
             ..SearchConfig::default()
         };
         let search = SearchService::new(storage.clone(), metastore.clone(), search_config);

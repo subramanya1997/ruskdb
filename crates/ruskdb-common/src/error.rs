@@ -73,6 +73,7 @@ const FOREIGN: &[&str] = &[
     "index_out_of_bounds_exception",
     "input_coercion_exception",
     "json_parse_exception",
+    "named_object_not_found_exception",
     "null_pointer_exception",
     "number_format_exception",
     "runtime_exception",
