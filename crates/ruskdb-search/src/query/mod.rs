@@ -45,6 +45,7 @@ mod shapes;
 pub(crate) mod shingles;
 pub(crate) mod similarity;
 pub(crate) mod sought;
+mod spans;
 mod steps;
 mod stretches;
 mod strings;
@@ -1057,6 +1058,7 @@ const CLAUSES: &[&str] = &[
     "dis_max",
     "distance_feature",
     "exists",
+    "field_masking_span",
     "function_score",
     "fuzzy",
     "geo_bounding_box",
@@ -1084,6 +1086,14 @@ const CLAUSES: &[&str] = &[
     "script_score",
     "shape",
     "simple_query_string",
+    "span_containing",
+    "span_first",
+    "span_multi",
+    "span_near",
+    "span_not",
+    "span_or",
+    "span_term",
+    "span_within",
     "sparse_vector",
     "term",
     "terms",
@@ -1236,6 +1246,7 @@ impl Building<'_> {
             "distance_feature" => self.distance_feature(body),
             "query_string" => self.query_string(body),
             "simple_query_string" => self.simple_query_string(body),
+            span if spans::SPANS.contains(&span) => self.span_clause(span, body),
             other if NOT_YET.contains(&other) => Err(not_yet(format!("query [{other}]"))),
             other => Err(unknown_clause(other)),
         }
@@ -1282,6 +1293,7 @@ impl Building<'_> {
 pub(crate) fn is_positional(query: &dyn Query) -> bool {
     query.is::<PositionalQuery<phrases::Phrase>>()
         || query.is::<PositionalQuery<intervals::Intervals>>()
+        || query.is::<PositionalQuery<spans::Spans>>()
         || query.is::<PositionalQuery<Shingles>>()
         || query.is::<shingles::ShingledWord>()
 }
@@ -1293,6 +1305,7 @@ pub(crate) fn positions_text(query: &dyn Query, schema: &Schema) -> Option<Strin
     }
     text::<phrases::Phrase>(query, schema)
         .or_else(|| text::<intervals::Intervals>(query, schema))
+        .or_else(|| text::<spans::Spans>(query, schema))
         .or_else(|| text::<Shingles>(query, schema))
 }
 

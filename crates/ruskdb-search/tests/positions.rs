@@ -1,4 +1,4 @@
-//! Queries on where words stand: phrases and intervals.
+//! Queries on where words stand: phrases, intervals and spans.
 
 use ruskdb_common::IndexConfig;
 use ruskdb_search::Hit;
@@ -604,4 +604,144 @@ async fn intervals_are_read_strictly_and_bounded() {
         };
         assert!(error.contains(needle), "{query}: {error}");
     }
+}
+
+fn span(word: &str) -> Value {
+    json!({ "span_term": { "t": word } })
+}
+
+fn near(slop: i32, in_order: bool, clauses: &[Value]) -> Value {
+    json!({ "span_near": { "clauses": clauses, "slop": slop, "in_order": in_order } })
+}
+
+/// The scores are those of Elasticsearch 9.6 for the same texts.
+#[tokio::test(flavor = "multi_thread")]
+async fn spans_score_as_in_elasticsearch() {
+    let cluster = index(3, &boats()).await;
+    let (red, boat, lake) = (span("red"), span("boat"), span("lake"));
+    let gap = json!({ "span_gap": { "t": 1 } });
+    let multi = |kind: &str, what: Value| json!({ "span_multi": { "match": { kind: { "t": what } } } });
+    let not = |places: Value| {
+        let mut clause = json!({ "span_not": { "include": red, "exclude": boat } });
+        clause["span_not"].as_object_mut().unwrap().extend(places.as_object().unwrap().clone());
+        clause
+    };
+    let around = near(3, true, &[lake.clone(), lake.clone()]);
+    for (query, wanted) in [
+        (near(0, true, &[red.clone(), boat.clone()]), vec![(0, 0.373597), (2, 0.487852), (3, 0.44272)]),
+        (
+            near(1, false, &[boat.clone(), red.clone()]),
+            vec![(0, 0.171205), (1, 0.121081), (2, 0.395659), (3, 0.422904), (6, 0.151809)],
+        ),
+        (near(0, true, &[red.clone(), gap, boat.clone()]), vec![(1, 0.346543), (3, 0.44272)]),
+        // One word fills two places, if they need not follow each other.
+        (
+            near(0, false, &[red.clone(), red.clone()]),
+            vec![(0, 0.117404), (1, 0.106912), (2, 0.166387), (3, 0.289088), (5, 0.130178), (6, 0.130178)],
+        ),
+        (
+            json!({ "span_or": { "clauses": [red, lake] } }),
+            vec![
+                (0, 0.999931),
+                (1, 0.947434),
+                (2, 0.919839),
+                (3, 1.271724),
+                (4, 0.919839),
+                (5, 0.76406),
+                (6, 1.311328),
+            ],
+        ),
+        (json!({ "span_first": { "match": red, "end": 1 } }), vec![(0, 0.186798), (3, 0.22136)]),
+        (not(json!({ "post": 1 })), vec![(1, 0.173271), (3, 0.298212), (5, 0.202616), (6, 0.202616)]),
+        (not(json!({ "dist": 1 })), vec![(1, 0.173271), (3, 0.22136), (5, 0.202616), (6, 0.202616)]),
+        (json!({ "span_containing": { "big": around, "little": boat } }), vec![(6, 0.490899)]),
+        (json!({ "span_within": { "big": around, "little": boat } }), vec![(6, 0.76406)]),
+        (
+            near(1, true, &[red.clone(), multi("prefix", json!("bo"))]),
+            vec![(0, 0.373597), (1, 0.213824), (2, 0.487852), (3, 0.534561)],
+        ),
+        (
+            multi("fuzzy", json!("boot")),
+            vec![(0, 0.186798), (1, 0.173271), (2, 0.31803), (3, 0.22136), (5, 0.202616), (6, 0.202616)],
+        ),
+        (multi("range", json!({ "gte": "o", "lt": "r" })), vec![(0, 7.898625), (4, 7.265968), (5, 8.361952)]),
+        (
+            json!({ "field_masking_span": { "query": red, "field": "k" } }),
+            vec![(0, 0.186798), (1, 0.173271), (2, 0.243926), (3, 0.33724), (5, 0.202616), (6, 0.202616)],
+        ),
+        (
+            near(
+                0,
+                true,
+                &[json!({ "span_term": { "nope": "x" } }), json!({ "span_term": { "nope": "y" } })],
+            ),
+            vec![],
+        ),
+    ] {
+        let found = scores(&cluster, &query).await;
+        assert!(same(&found, &wanted), "{query}: {found:?}");
+    }
+
+    // Only the words of a span that is there are marked.
+    let query =
+        near(0, true, &[span("red"), json!({ "span_or": { "clauses": [span("boat"), span("wooden")] } })]);
+    let body = json!({ "query": query, "highlight": { "fields": { "t": {} } } });
+    let answer = cluster.search("p", body).await.unwrap();
+    let marked = |hit: &Hit| hit.highlight.as_ref().unwrap()["t"][0].as_str().unwrap().to_string();
+    let mut marked: Vec<String> = answer.hits.iter().map(marked).collect();
+    marked.sort();
+    assert_eq!(
+        marked,
+        [
+            "<em>red</em> <em>boat</em> on the quiet lake",
+            "boat <em>red</em> <em>boat</em>",
+            "red <em>red</em> <em>boat</em> red",
+            "the lake has a <em>red</em> <em>wooden</em> boat",
+        ]
+    );
+}
+
+#[test]
+fn spans_are_read_strictly() {
+    let config: IndexConfig = serde_json::from_value(json!({
+        "name": "p", "format": 3, "mapping": { "properties": {
+            "t": { "type": "text" }, "u": { "type": "text" }, "k": { "type": "keyword" }
+        } }
+    }))
+    .unwrap();
+    let builder = ruskdb_search::QueryBuilder::new(ruskdb_split::DocMapper::new(&config).unwrap());
+    let (red, term) = (span("red"), json!({ "term": { "t": "red" } }));
+    let other = json!({ "span_term": { "u": "x" } });
+    for (query, needle) in [
+        (json!({ "span_term": { "k": "x" } }), "Span term query requires position data, but field k"),
+        (near(0, true, &[red.clone(), other.clone()]), "Cannot add clause u:x to SpanNearQuery for field t"),
+        (json!({ "span_or": { "clauses": [red, other] } }), "Clauses must have same field."),
+        (
+            near(0, false, &[red.clone(), json!({ "span_gap": { "t": 1 } })]),
+            "Gaps can only be added to ordered near queries",
+        ),
+        (near(101, true, &[json!({ "span_gap": { "t": 1 } }), red.clone()]), "is not supported yet"),
+        (json!({ "span_or": { "clauses": [] } }), "span_or must include [clauses]"),
+        (json!({ "span_or": { "clauses": [term] } }), "span_or [clauses] must be of type span query"),
+        (
+            json!({ "span_or": { "clauses": [{ "span_term": { "t": { "value": "red", "boost": 2 } } }] } }),
+            "can't have non-default boost value [2.0]",
+        ),
+        (json!({ "span_first": { "match": red, "end": -1 } }), "parameter [end] needs to be positive."),
+        (json!({ "span_multi": { "match": term } }), "must be of type multi term query"),
+        (
+            json!({ "span_near": { "clauses": [red], "most": 1 } }),
+            "[span_near] query does not support [most]",
+        ),
+    ] {
+        let error = match builder.build(&query) {
+            Err(ruskdb_common::Error::Problem(problem)) => format!("{problem:?}"),
+            other => panic!("{query}: {:?}", other.map(|_| ())),
+        };
+        assert!(error.contains(needle), "{query}: {error}");
+    }
+    // As deep as other clauses may be, and no deeper.
+    let deep = |levels: usize| (0..levels).fold(red.clone(), |inner, _| near(0, true, &[inner]));
+    assert!(builder.build(&deep(20)).is_ok());
+    assert!(builder.build(&deep(100)).is_err());
 }

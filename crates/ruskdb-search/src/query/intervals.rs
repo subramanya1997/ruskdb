@@ -27,6 +27,7 @@ use super::positions::{Pattern, PositionalQuery, Shape, TooMany, Wanted, worth};
 use super::regexp::Flags;
 use super::shingles::Made;
 use super::similarity::Similarity;
+use super::sought::Placing;
 use super::stretches::{Finder, Found, Needs, Stretch};
 use super::term_level::outside_of_operators;
 use super::term_level::reach_options;
@@ -701,28 +702,21 @@ pub(super) struct Intervals {
     field: Option<Field>,
 }
 
-impl Intervals {
-    /// The words it is about, and with `all` those that others are only
-    /// compared with as well.
-    pub fn each_word(&self, all: bool, visit: &mut dyn FnMut(&Wanted)) {
+impl Placing for Intervals {
+    fn each_word(&self, all: bool, visit: &mut dyn FnMut(&Wanted)) {
         self.source.each_word(all, visit);
     }
 
-    /// How many words after a stretch may still belong to it.
-    pub fn beyond(&self) -> u32 {
+    fn beyond(&self) -> u32 {
         self.source.beyond()
     }
 
-    /// Whether it stands for a phrase that can be written in several ways.
-    pub fn is_phrase(&self) -> bool {
+    /// If it stands for a phrase that can be written in several ways.
+    fn is_strict(&self) -> bool {
         self.field.is_some()
     }
 
-    /// Where it is, given where each of its words stands.
-    pub fn stretches(
-        &self,
-        places: &mut dyn FnMut(&Wanted) -> Vec<Stretch>,
-    ) -> tantivy::Result<Vec<Stretch>> {
+    fn stretches(&self, places: &mut dyn FnMut(&Wanted) -> Vec<Stretch>) -> tantivy::Result<Vec<Stretch>> {
         Ok(self.source.finder(None, &mut |words| Ok(Finder::Here(places(words))))?.stretches(0))
     }
 }

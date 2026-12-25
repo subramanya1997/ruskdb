@@ -8,7 +8,7 @@ use tantivy::Term;
 use tantivy::query::{AllQuery, EmptyQuery, Occur, PhraseQuery, Query, TermQuery};
 use tantivy::schema::{Field, Type};
 
-use super::{How, Leaf, Levels, Looks, Node, Numbers, On, Several, Test};
+use super::{How, Leaf, Levels, Looks, Node, Numbers, On, Placing, Several, Test};
 use crate::fuzzy::{Blended, Near, ScoredFuzzyQuery};
 use crate::phrase::PrunedPhraseQuery;
 use crate::query::NestedQuery;
@@ -29,6 +29,7 @@ use crate::query::same_word::SameWordQuery;
 use crate::query::scripts::ScriptScoreQuery;
 use crate::query::shingles::{ShingledPhrase, ShingledQuery, ShingledWord};
 use crate::query::similarity::FieldQuery;
+use crate::query::spans::Spans;
 use crate::query::telling::{Bare, BegunQuery, BestOf, Boosted, Named};
 use crate::query::typed_shingles::Shingles;
 use crate::term::CachedTermQuery;
@@ -187,9 +188,8 @@ impl<'a> Making<'a> {
                 let last = places.last().map(|(_, test)| test);
                 alone.extend(last.filter(|test| is_begun(test) || matches!(test, Test::Like(_))).cloned());
             }
-            Looks::Intervals(intervals) if self.is_scored => {
-                let intervals = intervals.clone();
-                intervals.each_word(false, &mut |words| alone.push(self.test(words)));
+            Looks::Places(placing) if self.is_scored => {
+                placing.each_word(false, &mut |words| alone.push(self.test(words)));
             }
             _ => {}
         }
@@ -294,7 +294,7 @@ impl<'a> Making<'a> {
                 Looks::Phrase(places, _) => {
                     places.iter().any(|(_, test)| is_begun(test) || matches!(test, Test::Like(_)))
                 }
-                Looks::Intervals(_) => false,
+                Looks::Places(_) => false,
             }
     }
 
@@ -437,15 +437,14 @@ impl<'a> Making<'a> {
             let places: Vec<(i64, Test)> = phrase.places.iter().map(place).collect();
             return has.then_some(Looks::Phrase(places, i64::from(phrase.slop)));
         }
-        if let Some(intervals) =
-            query.downcast_ref::<PositionalQuery<Intervals>>().map(PositionalQuery::shape)
-        {
+        let placing = shape_of::<Intervals>(query).or_else(|| shape_of::<Spans>(query));
+        if let Some(placing) = placing {
             // Its words may be of several fields, which only the name tells.
             if !named {
                 return None;
             }
-            intervals.each_word(true, &mut |words| drop(self.test(words)));
-            return Some(Looks::Intervals(intervals.clone()));
+            placing.each_word(true, &mut |words| drop(self.test(words)));
+            return Some(Looks::Places(placing));
         }
         if let Some(query) = query.downcast_ref::<RuntimeQuery>() {
             if matches!(self.on, On::Field(field) if field.runtime.is_none() || field.name != query.field()) {
@@ -506,6 +505,10 @@ impl<'a> Making<'a> {
             Wanted::Between { lower, upper, .. } => Test::Between(lower.clone(), upper.clone()),
         }
     }
+}
+
+fn shape_of<S: Shape + Placing>(query: &dyn Query) -> Option<Box<dyn Placing>> {
+    Some(Box::new(query.downcast_ref::<PositionalQuery<S>>()?.shape().clone()))
 }
 
 /// Whether it is about words with a beginning.

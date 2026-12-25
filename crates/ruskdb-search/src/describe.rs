@@ -439,6 +439,11 @@ mod tests {
                 "t:NOT_CONTAINING(red,boat)",
             ),
             (
+                r#"{ "span_near": { "clauses": [{ "span_term": { "t": "red" } }, { "span_gap": { "t": 1 } },
+                    { "span_multi": { "match": { "prefix": { "t": "bo" } } } }], "slop": 2 } }"#,
+                "spanNear([t:red, SpanGap(:1), SpanMultiTermQueryWrapper(t:bo*)], 2, true)",
+            ),
+            (
                 r#"{ "multi_match": { "query": "red boat", "fields": ["t", "k^2"] } }"#,
                 "((t:red t:boat) | (k:red boat)^2.0)",
             ),

@@ -66,6 +66,10 @@ async fn every_clause_finds_words_by_their_beginnings() {
     };
     let phrase = |field: &str, text: &str| clause("match_phrase", field, json!(text));
     let intervals = |rule: Value| clause("intervals", "long", rule);
+    let spans =
+        |clauses: &[Value]| json!({ "span_near": { "clauses": clauses, "slop": 0, "in_order": true } });
+    let span = |text: &str| clause("span_term", "long", json!(text));
+    let like = |clause: Value| json!({ "span_multi": { "match": clause } });
     for (query, wanted) in [
         (term("long", "bo"), with_boat),
         (term("long", "Bo"), none),
@@ -103,6 +107,10 @@ async fn every_clause_finds_words_by_their_beginnings() {
         (intervals(json!({ "wildcard": { "pattern": "b?a*n" } })), &[3, 8]),
         (intervals(json!({ "fuzzy": { "term": "boatz" } })), with_boat),
         (clause("intervals", "short", json!({ "range": { "gte": "fi", "lt": "of" } })), &[7, 9]),
+        (spans(&[span("re"), span("bo")]), &[2, 5]),
+        (spans(&[span("boatsmanshi")]), none),
+        (spans(&[like(clause("wildcard", "long", json!("b?a*n"))), span("r")]), &[3]),
+        (spans(&[like(clause("range", "long", json!({ "gte": "bi", "lt": "boa" }))), span("red")]), &[3, 6]),
         (clause("prefix", "short", json!("b")), &[0, 1, 2, 3, 5, 6, 7, 8]),
         (clause("prefix", "short", json!("boats")), none),
         (clause("wildcard", "long", json!("b*t")), with_boat),
