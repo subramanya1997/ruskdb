@@ -431,6 +431,32 @@ The rest of what a search product expects, by milestone:
 - Highlighting, field boosts, `multi_match`, `function_score`, `rescore`.
 - Facets through `terms` aggregations on keyword fields.
 
+### Scripts
+
+`ruskdb-script` compiles and runs Painless, Lucene expressions and Mustache
+templates. It knows nothing of the rest: whoever runs a script implements
+`Host`, which finds a field by name once per segment and then reads its values
+document by document. Nothing calls it yet.
+
+- **Compiling** resolves what it can: variables to slots, methods to
+  functions, arithmetic to the types the source declares. What is left is a
+  tree, walked by a small interpreter. `def` values find their methods by class
+  at run time, and each call site remembers the last one.
+- **Contexts** say which variables exist and what is returned, by the names
+  Elasticsearch has for them (`score`, `filter`, `update`, `ingest`, ...).
+- **Safety.** Whoever may call the API may send a script, and it runs inside
+  the server. Loops end after 1,000,000 iterations, as in Elasticsearch, though
+  counted over the whole run rather than per function. Memory held by strings,
+  lists and maps, steps of work, and nesting of the source, of calls and of
+  values are bounded as well. A script reaches no file, no network and no
+  environment, only the clock and what the host hands it.
+- **Regular expressions** run on the `regex` crate, in linear time. Lookaround,
+  back references, possessive quantifiers and atomic groups are refused when
+  the script is compiled.
+- **Errors** say what Elasticsearch's do, down to the position in the source.
+  The tests hold several thousand scripts with the answers of Elasticsearch
+  9.6; a line with `differs` is a known difference.
+
 ### Vector search
 
 Tantivy has no vector index, so vectors get their own files inside the split,
@@ -535,8 +561,8 @@ traffic it unlocks:
 - Analysis: custom analyzers in index settings, `_analyze`, `_synonyms`.
 - Vectors: `dense_vector` mapping, `knn` search, `rrf` and linear fusion.
 
-Full compatibility is not a goal. Scripting, parent/child joins, percolators,
-and cross-cluster features are out of scope.
+Full compatibility is not a goal. Parent/child joins, percolators and
+cross-cluster features are out of scope.
 
 ## Workspace layout
 
@@ -547,6 +573,7 @@ and cross-cluster features are out of scope.
 | `ruskdb-metastore` | Manifest versions, put-if-absent commits, epochs |
 | `ruskdb-split` | Split file format, hotcache, tantivy `Directory` |
 | `ruskdb-analysis` | Analyzers, tokenizer filters, synonym sets |
+| `ruskdb-script` | Painless, Lucene expressions and Mustache templates |
 | `ruskdb-vector` | Clustered vector index: training, quantization, scan, rerank |
 | `ruskdb-ingest` | Group commit, split building, compaction |
 | `ruskdb-search` | ES DSL parsing, pruning, fan-out, merge, hybrid fusion |

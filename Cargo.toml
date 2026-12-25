@@ -15,6 +15,7 @@ ruskdb-metastore = { path = "crates/ruskdb-metastore" }
 ruskdb-split = { path = "crates/ruskdb-split" }
 ruskdb-ingest = { path = "crates/ruskdb-ingest" }
 ruskdb-search = { path = "crates/ruskdb-search" }
+ruskdb-script = { path = "crates/ruskdb-script" }
 ruskdb-analysis = { path = "crates/ruskdb-analysis" }
 ruskdb-dates = { path = "crates/ruskdb-dates" }
 ruskdb-vector = { path = "crates/ruskdb-vector" }
