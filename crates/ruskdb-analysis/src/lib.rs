@@ -280,7 +280,7 @@ impl Analyzer {
     pub fn has_words(&self, text: &str) -> bool {
         let begins_a_word = text.starts_with(|first: char| first.is_ascii_alphanumeric());
         let short = text.is_ascii() && text.len() <= MAX_TOKEN_BYTES;
-        (self.0.keeps_words && begins_a_word && short) || !self.words_for_index(text).is_empty()
+        (self.0.keeps_words && begins_a_word && short) || !self.words(text).is_empty()
     }
 
     /// True when every value becomes one token at most.

@@ -127,7 +127,7 @@ fn words_are_there_or_not() {
     for name in analyzers.keys() {
         let analyzer = r.analyzer(name).unwrap();
         for text in &texts {
-            let words = analyzer.words_for_index(text);
+            let words = analyzer.words(text);
             assert_eq!(analyzer.has_words(text), !words.is_empty(), "{name}: {text:?}");
         }
     }
