@@ -22,6 +22,7 @@ pub use parse::time_value;
 pub use ruskdb_common::SourceFilter;
 pub use sort::{Missing, Mode, NumericType, ScriptKind, SortKey, SortScript};
 
+use crate::knn::Knn;
 use parse::{flag, float, int, parsing, token, unknown_key};
 
 pub const DEFAULT_SIZE: usize = 10;
@@ -73,8 +74,13 @@ pub type RuntimeMappings = Arc<Map<String, Value>>;
 
 #[derive(Debug, Clone)]
 pub struct SearchRequest {
-    /// Query DSL. `None` means match everything.
+    /// Query DSL. `None` means match everything, or what `knn` finds.
     pub query: Option<Value>,
+    /// What is nearest to vectors, added to what the query finds.
+    pub knn: Vec<Knn>,
+    /// What a `knn` clause goes by that does not say how many documents it
+    /// wants, if that is not `size`.
+    pub nearest: Option<usize>,
     pub from: usize,
     pub size: usize,
     /// Empty sorts by relevance score, descending.
@@ -86,6 +92,8 @@ pub struct SearchRequest {
     pub search_after: Option<Vec<Value>>,
     /// Report scores even if hits are not ranked by them.
     pub track_scores: bool,
+    /// Score by how common words are in all indexes together, not in each.
+    pub scores_across: bool,
     pub aggs: Option<Value>,
     pub include_source: bool,
     /// Which fields of `_source` to return; `None` returns it whole.
@@ -149,12 +157,15 @@ impl Default for SearchRequest {
     fn default() -> Self {
         Self {
             query: None,
+            knn: Vec::new(),
+            nearest: None,
             from: 0,
             size: DEFAULT_SIZE,
             sort: Vec::new(),
             sorts_by_score: false,
             search_after: None,
             track_scores: false,
+            scores_across: false,
             aggs: None,
             include_source: true,
             source_filter: None,
@@ -203,6 +214,8 @@ impl SearchRequest {
                 for (key, value) in body {
                     request.read(key, value)?;
                 }
+                let size = request.size;
+                request.knn.iter_mut().try_for_each(|knn| knn.settle(size))?;
             }
             other => {
                 return Err(parsing(format!("Expected [START_OBJECT] but found [{}]", token(other))));
@@ -216,6 +229,7 @@ impl SearchRequest {
         match (key, value) {
             (_, Value::Null) => return Err(unknown_key(key, value)),
             ("query", Value::Object(_)) => self.query = Some(value.clone()),
+            ("knn", Value::Object(_) | Value::Array(_)) => self.knn = Knn::sections(value)?,
             ("post_filter", Value::Object(_)) => self.post_filter = Some(value.clone()),
             ("from", _) => self.from = parse::from(int(key, value)?)?,
             ("size", _) => self.size = parse::size(int(key, value)?)?,
@@ -262,7 +276,7 @@ impl SearchRequest {
                 self.runtime_mappings = Some(Arc::new(fields.clone())).filter(|fields| !fields.is_empty());
             }
             ("script_fields", Value::Object(fields)) => self.script_fields = options::script_fields(fields)?,
-            ("ext" | "knn" | "retriever" | "rank", Value::Object(_)) | ("knn", Value::Array(_)) => {
+            ("ext" | "retriever" | "rank", Value::Object(_)) => {
                 return Err(Error::invalid(format!("[{key}] is not supported yet")));
             }
             _ => return Err(unknown_key(key, value)),
@@ -322,6 +336,7 @@ impl SearchRequest {
     /// True when the query matches every document.
     pub fn is_match_all(&self) -> bool {
         match &self.query {
+            _ if !self.knn.is_empty() => false,
             None => true,
             Some(q) => q.as_object().is_some_and(|o| {
                 o.len() == 1
@@ -341,6 +356,11 @@ impl SearchRequest {
         }
     }
 
+    /// The size `knn` clauses go by.
+    pub(crate) fn nearest_size(&self) -> usize {
+        self.nearest.unwrap_or(self.size)
+    }
+
     /// The scripts that hits are sorted, scored again or shown by.
     pub(crate) fn scripts(&self) -> impl Iterator<Item = &Asked> {
         let sorting = self.sort.iter().filter_map(|key| Some(&key.script.as_ref()?.script));
@@ -353,7 +373,7 @@ impl SearchRequest {
 
     /// Whether nothing but suggestions is wanted.
     pub(crate) fn only_suggests(&self) -> bool {
-        self.suggest.is_some() && self.query.is_none() && self.aggs.is_none()
+        self.suggest.is_some() && self.query.is_none() && self.knn.is_empty() && self.aggs.is_none()
     }
 }
 

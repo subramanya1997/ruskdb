@@ -2,11 +2,13 @@
 
 mod capabilities;
 mod contexts;
+mod everywhere;
 mod failures;
 mod finish;
 mod gather;
 mod inner;
 mod maintenance;
+mod nearest;
 mod possible;
 mod snapshot;
 mod suggestions;
@@ -15,7 +17,7 @@ mod vectors;
 mod vocabulary;
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -29,6 +31,7 @@ use tantivy::schema::Schema;
 use tantivy::{Executor, Index, ReloadPolicy, Searcher};
 use tokio::sync::OnceCell;
 
+use self::everywhere::Everywhere;
 use crate::aggs;
 use crate::leaf::SplitStats;
 use crate::query::mishap::Mishap;
@@ -99,14 +102,20 @@ impl Default for SearchConfig {
 }
 
 pub(crate) struct QueryContext {
+    /// Another one each time a mapping or a setting has changed.
+    pub number: u64,
     pub config: Arc<IndexConfig>,
     pub builder: QueryBuilder,
     /// The fields whose values are copied to another, by that one.
     copies: BTreeMap<String, Vec<String>>,
+    /// Fields that sources are returned without unless they are asked for.
+    pub long_fields: Vec<String>,
 }
 
 impl QueryContext {
     fn new(config: &IndexConfig) -> Result<Self> {
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        let number = LAST.fetch_add(1, Relaxed);
         let mut copies: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for leaf in config.mapping.leaves() {
             let targets = leaf.field.options.get("copy_to").and_then(Value::as_array);
@@ -115,12 +124,19 @@ impl QueryContext {
             }
         }
         let builder = QueryBuilder::for_index(config)?;
-        Ok(Self { config: Arc::new(config.clone()), builder, copies })
+        let long = config.mapping.leaves().into_iter().filter(|leaf| crate::fetch::is_long(leaf.field.kind));
+        let long_fields = match builder.mapper().system_fields() {
+            Some(_) => long.map(|leaf| leaf.path).collect(),
+            None => Vec::new(),
+        };
+        Ok(Self { number, config: Arc::new(config.clone()), builder, copies, long_fields })
     }
 
     fn with_runtime(&self, definitions: &Map<String, Value>) -> Result<Self> {
         let builder = self.builder.with_runtime(definitions)?;
-        Ok(Self { config: self.config.clone(), builder, copies: self.copies.clone() })
+        let (config, copies, long_fields) =
+            (self.config.clone(), self.copies.clone(), self.long_fields.clone());
+        Ok(Self { number: self.number, config, builder, copies, long_fields })
     }
 
     /// A setting of the index that is a number, which may be given as text.
@@ -264,11 +280,13 @@ struct Moment<'a> {
     now: i128,
     /// What the last hit of the page before was ranked by.
     after: Option<&'a [SortValue]>,
+    /// The splits of all indexes, where scores go by them together.
+    everywhere: Option<&'a Everywhere<'a>>,
 }
 
 impl Moment<'_> {
     fn begin() -> Self {
-        Self { started: Instant::now(), now: crate::query::now(), after: None }
+        Self { started: Instant::now(), now: crate::query::now(), after: None, everywhere: None }
     }
 }
 
@@ -687,6 +705,8 @@ impl SearchService {
         }
         let aggs = request.aggs.as_ref().map(aggs::Request::parse).transpose()?.map(Arc::new);
         let aggs = aggs.as_ref();
+        let looked_up = self.looked_up(request, scope.expand).await?;
+        let request = looked_up.as_ref().unwrap_or(request);
         self.settled(scope, || async {
             let moment = Moment::begin();
             let parts = self.parts(scope).await?;

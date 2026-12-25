@@ -6,19 +6,24 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use ruskdb_common::{Error, Problem};
+use ruskdb_common::Error;
+use ruskdb_geo::Point;
 use ruskdb_script::{Column, FieldKind, Host, Refusal, Script, Values};
 use ruskdb_split::{
-    DocMapper, DocNumbers, ID_FIELD, ROUTING_FIELD, SegmentNumbers, as_precise, ip_text, metadata, read_error,
+    DocMapper, DocNumbers, ID_FIELD, ROUTING_FIELD, SegmentNumbers, SegmentVectors, as_precise, ip_text,
+    metadata, read_error,
 };
+use ruskdb_vector::{Element, Numbers};
 use serde_json::Value;
 use tantivy::schema::Value as _;
 use tantivy::store::StoreReader;
 use tantivy::{DateTime, DocId, SegmentReader, TantivyDocument};
 
+use super::Splits;
 use super::computed::{Chain, MAX_CHAIN, Reader};
-use super::numbers::{Numbers, SEQ_NO, VERSION};
+use super::numbers::{Numbers as DocsNumbers, SEQ_NO, VERSION};
 use crate::fetch::{Held as Stored, Values as Opened, stored_values};
+use crate::knn::VectorReader;
 use crate::query::mishap::Mishap;
 use crate::ranking::Held;
 use crate::texts::Texts;
@@ -30,16 +35,19 @@ const STORE_BLOCKS: usize = 2;
 const MAX_WORDS: usize = 1024;
 const MAX_WORD_LEN: usize = 256;
 
+/// The name of a column and how it is held.
+type InColumn<'a> = (Cow<'a, str>, Held);
+
 /// What scripts can name in an index.
 pub(crate) struct Fields {
     pub mapper: Arc<DocMapper>,
     pub index: Arc<str>,
-    pub numbers: Numbers,
+    pub numbers: DocsNumbers,
 }
 
 impl Fields {
     pub fn new(mapper: Arc<DocMapper>, index: Arc<str>) -> Self {
-        Self { mapper, index, numbers: Numbers::default() }
+        Self { mapper, index, numbers: DocsNumbers::default() }
     }
 
     /// Says what a script will need, by the names that are written in it.
@@ -63,18 +71,27 @@ impl Fields {
             })
     }
 
-    /// The column of a field, how it is held and what scripts take it for, or
-    /// why its values cannot be read document by document.
-    fn find<'a>(&'a self, name: &'a str) -> Result<Option<(Cow<'a, str>, Held, FieldKind)>, String> {
+    /// The column of a field and how it is held, unless it is a vector, and
+    /// what scripts take it for, or why its values cannot be read document by
+    /// document.
+    fn find<'a>(&'a self, name: &'a str) -> Result<Option<(Option<InColumn<'a>>, FieldKind)>, String> {
         if matches!(name, VERSION | SEQ_NO) {
-            return Ok(Some((name.into(), Held::Long, FieldKind::Long)));
+            return Ok(Some((Some((name.into(), Held::Long)), FieldKind::Long)));
+        }
+        if let Some(field) = self.mapper.vector(name) {
+            let kind = match field.vector.element {
+                Element::Float | Element::Bfloat16 => FieldKind::DenseVector,
+                Element::Byte => FieldKind::ByteVector,
+                Element::Bit => FieldKind::BitVector,
+            };
+            return Ok(Some((None, kind)));
         }
         match self.mapper.holder(name) {
             Some((field, column)) => {
                 let kind = field.seen_by_scripts(&self.index)?;
-                Ok(Held::of(field.kind).map(|held| (column, held, kind)))
+                Ok(Held::of(field).map(|held| (Some((column, held)), kind)))
             }
-            None => Ok(metadata(name)?.map(|kind| (name.into(), Held::Text, kind))),
+            None => Ok(metadata(name)?.map(|kind| (Some((name.into(), Held::Text)), kind))),
         }
     }
 }
@@ -82,12 +99,13 @@ impl Fields {
 /// A field a script has named.
 struct Named {
     name: Box<str>,
-    /// The name to open its column by.
-    column_name: Box<str>,
-    held: Held,
+    /// The name to open its column by and how that is held. None for vectors,
+    /// which are not in a column.
+    held: Option<(Box<str>, Held)>,
     kind: FieldKind,
     /// Opened once a value is asked for.
     column: OnceCell<Opened>,
+    vectors: OnceCell<Option<RefCell<VectorReader>>>,
     words: RefCell<HashMap<u64, Rc<str>>>,
     /// Makes the values if they are in no column.
     computed: Option<RefCell<Reader>>,
@@ -98,6 +116,7 @@ pub(super) struct Documents {
     fields: Arc<Fields>,
     /// None to find out only what the mapping says.
     segment: Option<SegmentReader>,
+    splits: Splits,
     /// Whether `params._source` is there.
     has_source: bool,
     mishap: Mishap,
@@ -139,21 +158,19 @@ impl Documents {
     pub fn new(
         fields: Arc<Fields>,
         segment: Option<SegmentReader>,
+        splits: Splits,
         has_source: bool,
         mishap: Mishap,
         chain: Chain,
     ) -> Self {
         let (named, store) = (RefCell::default(), OnceCell::new());
-        Self { fields, segment, has_source, mishap, chain, named, store }
+        Self { fields, segment, splits, has_source, mishap, chain, named, store }
     }
 
     /// What cannot be read is not the fault of the script.
     fn unreadable(&self, error: Error) -> String {
         let why = error.to_string();
-        self.mishap.set(match error {
-            Error::Problem(problem) => *problem,
-            _ => Problem::new(500, "exception", why.clone()),
-        });
+        self.mishap.unreadable(error);
         why
     }
 
@@ -161,11 +178,11 @@ impl Documents {
         if let Some(column) = named.column.get() {
             return Ok(column);
         }
-        let column = match &self.segment {
-            Some(segment) => {
-                Opened::open(segment, &named.column_name, named.held).map_err(|e| self.unreadable(e))?
+        let column = match (&self.segment, &named.held) {
+            (Some(segment), Some((name, held))) => {
+                Opened::open(segment, name, *held).map_err(|e| self.unreadable(e))?
             }
-            None => Opened::None,
+            _ => Opened::None,
         };
         Ok(named.column.get_or_init(|| column))
     }
@@ -179,7 +196,8 @@ impl Documents {
             return Ok(None);
         }
         let chain = self.chain.to(name)?;
-        Ok(Some(RefCell::new(Reader::new(&self.fields, field, segment, &self.mishap, chain, true))))
+        let (fields, splits) = (&self.fields, &self.splits);
+        Ok(Some(RefCell::new(Reader::new(fields, field, segment, splits, &self.mishap, chain, true))))
     }
 
     /// Where the version or the sequence number of a document is found.
@@ -191,6 +209,25 @@ impl Documents {
             format!("the field [{name}] can only be read by scripts that have its name written in them")
         })?;
         numbers.of(segment).map(Some).map_err(|error| self.unreadable(error))
+    }
+
+    fn vector(&self, named: &Named, doc: DocId) -> Result<Option<Numbers>, String> {
+        let Some(segment) = &self.segment else { return Ok(None) };
+        let vectors = match named.vectors.get() {
+            Some(vectors) => vectors,
+            None => {
+                let open = || {
+                    let id = segment.segment_id();
+                    let searcher = self.splits.with(id)?;
+                    let vectors = SegmentVectors::open(searcher.index().directory(), &id.uuid_string())?;
+                    vectors.field(&named.name).cloned().map(VectorReader::new).transpose()
+                };
+                let vectors = open().map_err(|error| self.unreadable(error))?;
+                named.vectors.get_or_init(|| vectors.map(RefCell::new))
+            }
+        };
+        let Some(vectors) = vectors else { return Ok(None) };
+        vectors.borrow_mut().of(doc).map_err(|error| self.unreadable(error))
     }
 
     fn document(&self, doc: DocId) -> Result<Option<TantivyDocument>, String> {
@@ -228,11 +265,11 @@ impl Host for Documents {
         if let Some(id) = all.iter().position(|named| &*named.name == name) {
             return Ok(Some(Column { id, kind: all[id].kind }));
         }
-        let Some((column_name, held, kind)) = self.fields.find(name)? else { return Ok(None) };
-        let column_name = column_name.into();
+        let Some((held, kind)) = self.fields.find(name)? else { return Ok(None) };
+        let held = held.map(|(column, held)| (column.into(), held));
         let (computed, numbers) = (self.computed(name)?, self.numbers(name)?);
-        let (column, words) = (OnceCell::new(), RefCell::default());
-        let named = Named { name: name.into(), column_name, held, kind, column, words, computed, numbers };
+        let (column, vectors, words) = (OnceCell::new(), OnceCell::new(), RefCell::default());
+        let named = Named { name: name.into(), held, kind, column, vectors, words, computed, numbers };
         all.push(Rc::new(named));
         Ok(Some(Column { id: all.len() - 1, kind }))
     }
@@ -254,6 +291,16 @@ impl Host for Documents {
             out.push_long(if &*named.name == VERSION { version } else { seq_no } as i64);
             return Ok(());
         }
+        if named.held.is_none() {
+            match self.vector(&named, doc)? {
+                Some(Numbers::Floats(floats)) => out.push_vector(&floats),
+                Some(Numbers::Bytes(bytes)) => {
+                    out.push_vector(&bytes.into_iter().map(f32::from).collect::<Vec<_>>());
+                }
+                None => {}
+            }
+            return Ok(());
+        }
         match self.opened(&named)? {
             Opened::None | Opened::Spans(_) => {}
             Opened::Long(column) => each(column.values_for_doc(doc), |n| out.push_long(n), Ord::cmp),
@@ -261,10 +308,11 @@ impl Host for Documents {
                 each(column.values_for_doc(doc), |n| out.push_long(n as i64), Ord::cmp)
             }
             Opened::Boolean(column) => each(column.values_for_doc(doc), |b| out.push_bool(b), Ord::cmp),
-            Opened::Date(column) => {
-                let nanos = column.values_for_doc(doc).map(DateTime::into_timestamp_nanos);
-                let unit = if named.kind == FieldKind::DateNanos { 1 } else { 1_000_000 };
-                each(nanos, |nanos| out.push_long(nanos.div_euclid(unit)), Ord::cmp);
+            Opened::Date(column, _) => {
+                let counts = column.values_for_doc(doc).map(DateTime::into_timestamp_nanos);
+                let old = matches!(named.held, Some((_, Held::OldMillis)));
+                let unit = if old { 1_000_000 } else { 1 };
+                each(counts, |count| out.push_long(count.div_euclid(unit)), Ord::cmp);
             }
             Opened::Double(column) => {
                 each(
@@ -272,6 +320,13 @@ impl Host for Documents {
                     |n| out.push_double(as_precise(n, named.kind)),
                     f64::total_cmp,
                 );
+            }
+            Opened::Points(column) => {
+                let push = |held| {
+                    let point = Point::of_held(held);
+                    out.push_point(point.lat, point.lon);
+                };
+                each(column.values_for_doc(doc), push, Ord::cmp);
             }
             Opened::Ip(column) => each_once(column.values_for_doc(doc), |ip| out.push_str(&ip_text(*ip))),
             Opened::Text(column) => {

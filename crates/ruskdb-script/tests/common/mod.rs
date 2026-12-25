@@ -91,6 +91,7 @@ fn kind_of(field: &Json) -> Option<FieldKind> {
         "geo_point" => FieldKind::GeoPoint,
         "binary" => FieldKind::Binary,
         "dense_vector" if field["element_type"] == "byte" => FieldKind::ByteVector,
+        "dense_vector" if field["element_type"] == "bit" => FieldKind::BitVector,
         "dense_vector" => FieldKind::DenseVector,
         _ => return None,
     })
@@ -138,7 +139,7 @@ impl Host for Segment {
                     let engine = base64::engine::general_purpose::STANDARD;
                     out.push_bytes(&engine.decode(value.as_str().unwrap()).unwrap());
                 }
-                FieldKind::DenseVector | FieldKind::ByteVector => {
+                FieldKind::DenseVector | FieldKind::ByteVector | FieldKind::BitVector => {
                     let numbers: Vec<f32> =
                         value.as_array().unwrap().iter().map(|v| v.as_f64().unwrap() as f32).collect();
                     out.push_vector(&numbers);

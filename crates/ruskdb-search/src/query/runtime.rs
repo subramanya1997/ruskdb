@@ -166,14 +166,14 @@ fn written(value: &Scalar) -> String {
         Scalar::Boolean(flag) => flag.to_string(),
         Scalar::Date(nanos) => nanos.div_euclid(1_000_000).to_string(),
         Scalar::Ip(ip) => ruskdb_split::ip_text(*ip),
-        Scalar::Binary(_) | Scalar::Range(_) => String::new(),
+        Scalar::Binary(_) | Scalar::Point(_) | Scalar::Range(_) => String::new(),
     }
 }
 
 impl Building<'_> {
     /// The runtime field of this name, if it is one.
     pub(super) fn computed(&self, name: &str) -> Option<Computed> {
-        Computed::of(name, self.index.fields(), &self.occasion.mishap).map(Computed::unbounded)
+        Computed::of(name, self.index.fields(), self.occasion).map(Computed::unbounded)
     }
 
     /// What `value` stands for in a runtime field, if any document can have
@@ -191,7 +191,7 @@ impl Building<'_> {
                     }
                     other => other,
                 })?;
-                Ok(moment.map(Scalar::Date))
+                Ok(moment.map(|count| Scalar::Date(mapped.reading().date_of_count(count))))
             }
             _ => mapped.wanted(value).map_err(cannot_be),
         }

@@ -49,7 +49,6 @@ mod compile;
 mod context;
 mod ctx;
 mod cycles;
-mod distance;
 mod docs;
 mod elastic;
 mod env;

@@ -3,7 +3,7 @@
 use crate::ast::{Catch, Expr, ExprKind, Stmt, StmtKind, TypeName};
 use crate::error::{Compiled, compile_error};
 use crate::ir::{Block, Node, Op, Prim, St};
-use crate::types::{self, CLASS_CAST, ITERABLE, Ty, ty};
+use crate::types::{self, CLASS_CAST, ITERABLE, ty};
 
 use super::{Compiler, How, Typed, invalid};
 
@@ -108,7 +108,7 @@ impl<'a> Compiler<'a> {
             StmtKind::Declare { ty, vars } => {
                 for var in vars {
                     self.program.statements.push(var.pos);
-                    let Some(ty) = Ty::named(&ty.name, ty.dims) else {
+                    let Some(ty) = self.ty_named(&ty.name, ty.dims) else {
                         return invalid(
                             var.pos,
                             format!("invalid declaration: cannot resolve type [{}]", ty.name),
@@ -345,7 +345,7 @@ impl<'a> Compiler<'a> {
         let scope = self.frame.enter();
         let over = self.expr(over, None)?;
         let from = self.line;
-        let Some(ty) = Ty::named(&ty.name, ty.dims) else {
+        let Some(ty) = self.ty_named(&ty.name, ty.dims) else {
             return invalid(pos, format!("invalid foreach loop: cannot resolve type [{}].", ty.name));
         };
         let slot = self.declare(name, ty, pos)?;
@@ -385,7 +385,7 @@ impl<'a> Compiler<'a> {
         let (block, mut exits) = self.block(body, pos, place)?;
         let mut handlers = Vec::with_capacity(catches.len());
         for catch in catches {
-            let Some(class) = Ty::named(&catch.class.name, catch.class.dims) else {
+            let Some(class) = self.ty_named(&catch.class.name, catch.class.dims) else {
                 let message =
                     format!("invalid catch declaration: cannot resolve type [{}]", catch.class.name);
                 return invalid(catch.pos, message);

@@ -2,6 +2,7 @@
 
 use ruskdb_common::Result;
 use serde_json::Map;
+use tantivy::columnar::MonotonicallyMappableToU64;
 
 use super::sketch::{Distinct, Sketch, precision_of};
 use crate::aggs::answer::{Answer, Finishing};
@@ -307,7 +308,11 @@ impl Collector for Numeric {
         let mut more = 0;
         for (i, &raw) in fetched.raws.iter().enumerate() {
             let distinct = &mut self.distinct[block.owners.of(fetched.at(i)) as usize];
-            let raw = if held == Held::DateNanos { held.whole(raw) as u64 } else { raw };
+            // The same in every index, however it counts.
+            let raw = match held {
+                Held::OldDate | Held::DateNanos => held.whole(raw).to_u64(),
+                _ => raw,
+            };
             let before = distinct.bytes();
             distinct.add(mix(raw), precision);
             more += distinct.bytes().saturating_sub(before);

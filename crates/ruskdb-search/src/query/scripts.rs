@@ -17,6 +17,7 @@ use super::runtime::RuntimeQuery;
 use super::word_stats::{Words, WordsHere};
 use super::{Building, Occasion, QueryBuilder};
 use crate::scripts::{Ready, Run};
+use crate::together::{Choice, Together};
 
 fn malformed(reason: String) -> Error {
     Problem::bad("x_content_parse_exception", reason).into()
@@ -31,7 +32,7 @@ impl Building<'_> {
     /// and `parser` names the clause in errors about its shape.
     pub(super) fn score_script(&self, parser: &str, value: &Value) -> Result<ScoreScript> {
         let script = self.compiled(Asked::read_field(parser, "script", value)?, Context::Score)?;
-        Ok(ScoreScript { script, words: None })
+        Ok(ScoreScript::of(script, self.splits()))
     }
 
     pub(super) fn script_score(&self, body: &Value) -> Result<Box<dyn Query>> {
@@ -58,6 +59,10 @@ impl Building<'_> {
             min_score: options.float("min_score")?,
             boost: 1.0,
         };
+        if query.min_score.is_some() {
+            // Counting goes by scores too, and has to come to the same ones.
+            self.splits().need();
+        }
         self.finish(&options, Box::new(query))
     }
 
@@ -96,6 +101,9 @@ pub(super) fn asks_script(query: &dyn Query) -> bool {
 #[derive(Debug, Clone)]
 pub(crate) struct ScoreScript {
     script: Ready,
+    together: Arc<Together>,
+    /// The words of its query and how common they are, if it asks.
+    counted: Option<Choice<Words>>,
     words: Option<Arc<Words>>,
 }
 
@@ -109,8 +117,12 @@ impl ScoreScript {
     /// For use outside of a query.
     pub fn new(asked: &Asked, builder: &QueryBuilder, occasion: &Occasion) -> Result<Self> {
         let script = Ready::new(asked.clone(), Context::Score, builder.fields(), occasion);
-        let script = script.map_err(uncreated)?;
-        Ok(Self { script, words: None })
+        Ok(Self::of(script.map_err(uncreated)?, &occasion.together))
+    }
+
+    fn of(script: Ready, together: &Arc<Together>) -> Self {
+        let counted = script.script().uses().term_stats.then(|| together.choice());
+        Self { script, together: together.clone(), counted, words: None }
     }
 
     /// Whether it looks at the score a document has without it.
@@ -121,13 +133,14 @@ impl ScoreScript {
     /// The same script for the matches of `query` in a split, whose words it
     /// may ask about.
     pub fn about(&self, query: &dyn Query, scoring: EnableScoring<'_>) -> tantivy::Result<Self> {
-        let words = match scoring.searcher() {
-            Some(searcher) if self.script.script().uses().term_stats => {
-                Some(Arc::new(Words::of(query, searcher)?))
+        let words = match (&self.counted, scoring.searcher()) {
+            (Some(counted), Some(searcher)) => {
+                let statistics = self.together.statistics(searcher);
+                Some(counted.of(searcher, |segments| Words::of(query, statistics, segments))?)
             }
             _ => None,
         };
-        Ok(Self { script: self.script.clone(), words })
+        Ok(Self { words, ..self.clone() })
     }
 
     pub fn on(&self, segment: &SegmentReader) -> tantivy::Result<ScoreRun> {
@@ -228,7 +241,8 @@ impl Query for ScriptScoreQuery {
         let scoring = match scoring {
             scoring if !script.needs_score() => unscored(scoring),
             EnableScoring::Disabled { searcher_opt: Some(searcher), .. } => {
-                EnableScoring::enabled_from_searcher(searcher)
+                let statistics = self.script.together.statistics(searcher);
+                EnableScoring::enabled_from_statistics_provider(statistics, searcher)
             }
             scoring => scoring,
         };

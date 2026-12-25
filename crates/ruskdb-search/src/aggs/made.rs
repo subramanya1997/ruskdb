@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use ruskdb_common::Result;
-use ruskdb_split::{Scalar, read_error};
+use ruskdb_split::{Reading, Scalar, read_error};
 use tantivy::columnar::{ColumnType, ColumnarReader, ColumnarWriter, DynamicColumnHandle};
 use tantivy::{DateTime, DocId, SegmentReader};
 
@@ -83,7 +83,7 @@ fn made(
         match values {
             Ok(values) => {
                 count += values.len();
-                values.iter().for_each(|value| record(&mut writer, doc, value));
+                values.iter().for_each(|value| record(&mut writer, doc, value, field.field().reading()));
             }
             Err(_) => failing.push(doc),
         }
@@ -126,23 +126,26 @@ pub(super) fn column_type(held: Held) -> ColumnType {
         Held::Unsigned => ColumnType::U64,
         Held::Double => ColumnType::F64,
         Held::Boolean => ColumnType::Bool,
-        Held::Date | Held::DateNanos => ColumnType::DateTime,
+        Held::Date | Held::OldDate | Held::DateNanos => ColumnType::DateTime,
         Held::Address => ColumnType::IpAddr,
         Held::Word => ColumnType::Str,
     }
 }
 
-fn record(writer: &mut ColumnarWriter, doc: DocId, value: &Scalar) {
+fn record(writer: &mut ColumnarWriter, doc: DocId, value: &Scalar, reading: &Reading) {
     match value {
         Scalar::Text(text) => writer.record_str(doc, NAME, text),
         Scalar::Long(number) => writer.record_numerical(doc, NAME, *number),
         Scalar::UnsignedLong(number) => writer.record_numerical(doc, NAME, *number),
         Scalar::Double(number) => writer.record_numerical(doc, NAME, *number),
         Scalar::Boolean(flag) => writer.record_bool(doc, NAME, *flag),
-        Scalar::Date(nanos) => writer.record_datetime(doc, NAME, DateTime::from_timestamp_nanos(*nanos)),
+        Scalar::Date(nanos) => {
+            let count = reading.date_count(*nanos);
+            writer.record_datetime(doc, NAME, DateTime::from_timestamp_nanos(count));
+        }
         Scalar::Ip(address) => writer.record_ip_addr(doc, NAME, *address),
         // No runtime field has any of these.
-        Scalar::Binary(_) | Scalar::Range(_) => {}
+        Scalar::Binary(_) | Scalar::Point(_) | Scalar::Range(_) => {}
     }
 }
 

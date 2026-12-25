@@ -105,7 +105,7 @@ impl ColumnValues<u64> for AsDouble {
 /// The raw value of a date without what is less than a millisecond.
 #[inline(always)]
 fn to_millis(raw: u64) -> u64 {
-    Held::Date.raw_of_millis(Held::Date.whole(raw)).unwrap_or(raw)
+    Held::DateNanos.raw_of_millis(Held::DateNanos.whole(raw)).unwrap_or(raw)
 }
 
 /// The first of these numbers if each is one more than the one before.
@@ -268,7 +268,7 @@ impl Column {
                 _ => None,
             },
             (Key::Long(number), Held::Long) => Some(number.to_u64()),
-            (Key::Long(millis), Held::Date | Held::DateNanos) => self.held.raw_of_millis(*millis),
+            (Key::Long(millis), held) if held.is_date() => held.raw_of_millis(*millis),
             (Key::Unsigned(number), Held::Unsigned) => Some(*number),
             (key, held) if !matches!(held, Held::Word | Held::Address) => {
                 key.number().and_then(|number| held.raw(number))

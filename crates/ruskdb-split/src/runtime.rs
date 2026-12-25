@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 
 use ruskdb_common::{Error, FieldMapping, Kind, Problem, Result, StoredScripts};
 use ruskdb_dates::DateFormat;
+use ruskdb_geo::Rules;
 use ruskdb_script::{Asked, Context, Script};
 use serde_json::{Map, Value};
 
@@ -114,7 +115,9 @@ fn reading(name: &str, options: &Map<String, Value>) -> Result<Reading> {
         scaling_factor: 1.0,
         format,
         date_unit: None,
+        nanos_per_count: if known == Kind::Date { 1_000_000 } else { 1 },
         lenient: false,
         ends: None,
+        points: Rules::default(),
     })
 }

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use futures::{StreamExt, TryStreamExt};
 use ruskdb_common::{Error, IndexConfig, Problem, Result};
-use ruskdb_metastore::{Access, Manifest, Pin, SplitMeta, end_of_pin, now_ms};
+use ruskdb_metastore::{Access, Expand, Manifest, Pin, SplitMeta, end_of_pin, now_ms};
 use serde_json::Value;
 
 use super::failures::Stop;
@@ -425,6 +425,9 @@ impl SearchService {
         {
             request.sort.push(SortKey::by("_shard_doc", false));
         }
+        if let Some(looked_up) = self.looked_up(&request, Expand::DOCUMENTS).await? {
+            request = looked_up;
+        }
         let mut response = self.search_in(&parts, &request, Moment::begin()).await?;
         response.point_in_time = Some(context.to_id(&secret)?);
         Ok(response)
@@ -444,6 +447,16 @@ impl SearchService {
         let boosted = self.boosted(scope.expand, request).await?;
         let request = boosted.as_ref().unwrap_or(request);
         let secret = &self.secret().await?;
+        // Later pages are to be near the same.
+        let looked_up = self.body_looked_up(body, scope.expand).await?;
+        let filled = match &looked_up {
+            Some(body) => {
+                let SearchRequest { query, knn, post_filter, rescore, .. } = SearchRequest::from_json(body)?;
+                Some(SearchRequest { query, knn, post_filter, rescore, ..request.clone() })
+            }
+            None => None,
+        };
+        let (request, body) = (filled.as_ref().unwrap_or(request), looked_up.as_ref().unwrap_or(body));
         self.settled(scope, || async {
             let begun = now_ms();
             let moment = Moment::begin();

@@ -137,11 +137,13 @@ impl Operation {
         let scope = Scope { expression: &self.request.indexes, expand: self.request.expand };
         let snapshot = node.search.snapshot(scope, HOLD).await?;
         self.check_target(&node, &snapshot).await?;
+        let search = node.search.for_all_pages(&self.request.search, self.request.expand).await?;
         // As many as there are slices, but half of the cores at most.
         let cores = std::thread::available_parallelism().map_or(1, |cores| cores.get());
         let run = Arc::new(Run {
             node,
             operation: self.clone(),
+            search,
             snapshot,
             task,
             rewriter: OnceCell::new(),
@@ -182,6 +184,7 @@ impl Progress for Operation {
 pub(super) struct Run {
     pub node: Node,
     pub operation: Arc<Operation>,
+    search: SearchRequest,
     pub snapshot: Snapshot,
     pub task: Arc<Task>,
     /// The script of the operation, once there is a document for it.
@@ -216,7 +219,7 @@ impl Run {
 
     async fn pages(self: &Arc<Self>, part: &Part, under_way: &mut UnderWay) -> Result<()> {
         let request = &self.operation.request;
-        let mut pages = Pages::new(request, part);
+        let mut pages = Pages::new(&self.search, part);
         let page_size = pages.search.size;
         // The page after which there is to be a pause, to keep to the speed.
         let mut last: Option<(usize, Instant)> = None;
@@ -276,10 +279,10 @@ impl Run {
             under_way.docs += hits.len() as u64;
             part.tally.lock().batches += hits.len().div_ceil(page_size) as u64;
             let run = self.clone();
-            under_way.writes.spawn(async move {
+            under_way.writes.spawn(crate::warnings::along(async move {
                 let _turns = turns;
                 run.write(hits, promptly).await
-            });
+            }));
         }
     }
 
@@ -333,8 +336,8 @@ struct Pages {
 }
 
 impl Pages {
-    fn new(request: &Request, part: &Part) -> Self {
-        let mut search = request.search.clone();
+    fn new(search: &SearchRequest, part: &Part) -> Self {
+        let mut search = search.clone();
         search.slice = part.slice.clone();
         search.page_bytes = Some(PAGE_BYTES);
         // In the order in which documents are held, which finds the next page

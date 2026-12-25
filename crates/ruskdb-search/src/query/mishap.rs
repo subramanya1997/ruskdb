@@ -7,7 +7,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use parking_lot::Mutex;
-use ruskdb_common::Problem;
+use ruskdb_common::{Error, Problem};
 use tantivy::DocId;
 use tantivy::index::SegmentId;
 
@@ -42,6 +42,14 @@ impl Mishap {
         if !self.0.over.swap(true, Relaxed) {
             let _ = self.0.problem.set(problem);
         }
+    }
+
+    /// The same because something could not be read.
+    pub fn unreadable(&self, error: Error) {
+        self.set(match error {
+            Error::Problem(problem) => *problem,
+            error => Problem::new(500, "exception", error.to_string()),
+        });
     }
 
     /// Ends the work without an error. What was found counts.

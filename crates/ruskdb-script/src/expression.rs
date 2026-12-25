@@ -322,7 +322,8 @@ fn family(field: &DocField) -> Result<Family> {
             | FieldKind::Ip
             | FieldKind::Binary
             | FieldKind::DenseVector
-            | FieldKind::ByteVector,
+            | FieldKind::ByteVector
+            | FieldKind::BitVector,
         ) => {
             let message = format!("Field [{name}] must be numeric, date, or geopoint");
             Err(throw(types::PARSE_EXCEPTION, message).at(5))

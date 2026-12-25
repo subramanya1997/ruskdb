@@ -154,6 +154,7 @@ fn key_ip(key: i128, above: bool) -> Ipv6Addr {
     Ipv6Addr::from((key - i128::from(above)) as u128 ^ (1 << 127))
 }
 
+/// Milliseconds of what counts nanoseconds.
 fn millis(date: DateTime) -> i64 {
     date.into_timestamp_nanos().div_euclid(1_000_000)
 }
@@ -182,7 +183,7 @@ fn one_number(ranking: &Ranking) -> Option<(&Key, Held)> {
     let [key] = ranking.keys.as_slice() else { return None };
     let By::Column(native) = key.by else { return None };
     let simple = native.is_number()
-        && native == key.held
+        && native.as_read() == key.held
         && ranking.after.is_none()
         && key.absent == Absent::Last
         && matches!(key.mode, None | Some(Mode::Min | Mode::Max));
@@ -194,8 +195,8 @@ enum KeyColumn {
     Long(Column<i64>),
     Unsigned(Column<u64>),
     Boolean(Column<bool>),
-    Millis(Column<DateTime>),
-    Nanos(Column<DateTime>),
+    Date(Column<DateTime>),
+    OldMillis(Column<DateTime>),
     Double(Column<f64>),
 }
 
@@ -204,8 +205,8 @@ impl KeyColumn {
         Ok(match held {
             Held::Unsigned => KeyColumn::Unsigned(column(segment, name)?),
             Held::Boolean => KeyColumn::Boolean(column(segment, name)?),
-            Held::Millis => KeyColumn::Millis(column(segment, name)?),
-            Held::Nanos => KeyColumn::Nanos(column(segment, name)?),
+            Held::Millis | Held::Nanos => KeyColumn::Date(column(segment, name)?),
+            Held::OldMillis => KeyColumn::OldMillis(column(segment, name)?),
             Held::Double | Held::Float => KeyColumn::Double(column(segment, name)?),
             _ => KeyColumn::Long(column(segment, name)?),
         })
@@ -217,8 +218,8 @@ impl KeyColumn {
             KeyColumn::Long(c) => (c.min_value(), c.max_value()),
             KeyColumn::Unsigned(c) => (u64_key(c.min_value()), u64_key(c.max_value())),
             KeyColumn::Boolean(c) => (c.min_value().into(), c.max_value().into()),
-            KeyColumn::Millis(c) => (millis(c.min_value()), millis(c.max_value())),
-            KeyColumn::Nanos(c) => {
+            KeyColumn::OldMillis(c) => (millis(c.min_value()), millis(c.max_value())),
+            KeyColumn::Date(c) => {
                 (c.min_value().into_timestamp_nanos(), c.max_value().into_timestamp_nanos())
             }
             KeyColumn::Double(c) => (f64_key(c.min_value()), f64_key(c.max_value())),
@@ -230,7 +231,7 @@ impl KeyColumn {
             KeyColumn::Long(c) => is_multi(c),
             KeyColumn::Unsigned(c) => is_multi(c),
             KeyColumn::Boolean(c) => is_multi(c),
-            KeyColumn::Millis(c) | KeyColumn::Nanos(c) => is_multi(c),
+            KeyColumn::Date(c) | KeyColumn::OldMillis(c) => is_multi(c),
             KeyColumn::Double(c) => is_multi(c),
         }
     }
@@ -240,8 +241,8 @@ impl KeyColumn {
             KeyColumn::Long(c) => c.first(doc),
             KeyColumn::Unsigned(c) => c.first(doc).map(u64_key),
             KeyColumn::Boolean(c) => c.first(doc).map(i64::from),
-            KeyColumn::Millis(c) => c.first(doc).map(millis),
-            KeyColumn::Nanos(c) => c.first(doc).map(DateTime::into_timestamp_nanos),
+            KeyColumn::OldMillis(c) => c.first(doc).map(millis),
+            KeyColumn::Date(c) => c.first(doc).map(DateTime::into_timestamp_nanos),
             KeyColumn::Double(c) => c.first(doc).map(f64_key),
         }
     }
@@ -253,8 +254,8 @@ impl KeyColumn {
             KeyColumn::Long(c) => pick(&mut c.values_for_doc(doc)),
             KeyColumn::Unsigned(c) => pick(&mut c.values_for_doc(doc).map(u64_key)),
             KeyColumn::Boolean(c) => pick(&mut c.values_for_doc(doc).map(i64::from)),
-            KeyColumn::Millis(c) => pick(&mut c.values_for_doc(doc).map(millis)),
-            KeyColumn::Nanos(c) => pick(&mut c.values_for_doc(doc).map(DateTime::into_timestamp_nanos)),
+            KeyColumn::OldMillis(c) => pick(&mut c.values_for_doc(doc).map(millis)),
+            KeyColumn::Date(c) => pick(&mut c.values_for_doc(doc).map(DateTime::into_timestamp_nanos)),
             KeyColumn::Double(c) => pick(&mut c.values_for_doc(doc).map(f64_key)),
         }
     }
@@ -533,13 +534,13 @@ impl Lane {
                 Held::Int | Held::Long => Source::Long(column(segment, name)?),
                 Held::Unsigned => Source::Unsigned(column(segment, name)?),
                 Held::Boolean => Source::Boolean(column(segment, name)?),
-                Held::Millis | Held::Nanos => Source::Date(column(segment, name)?),
+                Held::Millis | Held::OldMillis | Held::Nanos => Source::Date(column(segment, name)?),
                 Held::Double | Held::Float => Source::Double(column(segment, name)?),
                 Held::Ip => match segment.fast_fields().column_opt(name).map_err(err)? {
                     Some(column) => Source::Ip(column),
                     None => Source::Same(key.absent_value()),
                 },
-                Held::Bytes | Held::Span | Held::Version => {
+                Held::Bytes | Held::Span | Held::Point | Held::Version => {
                     return Err(Error::internal("no order to sort these by"));
                 }
                 Held::Text => match Texts::open(segment, name)? {
@@ -755,12 +756,11 @@ impl Lane {
     }
 
     fn date(&self, date: DateTime) -> i128 {
-        match (self.key.held, &self.key.by) {
-            (Held::Millis, _) => millis(date).into(),
-            (Held::Double, _) => self.whole(millis(date)),
-            (Held::Nanos, _) | (_, By::Column(Held::Nanos) | By::Computed(_, Held::Nanos)) => {
-                self.whole(date.into_timestamp_nanos())
-            }
+        let count = date.into_timestamp_nanos();
+        let native = if let By::Column(native) = &self.key.by { *native } else { self.key.held };
+        match (native, self.key.held) {
+            (Held::Millis, Held::Nanos) => self.whole(count.saturating_mul(1_000_000)),
+            (Held::Millis, _) | (_, Held::Nanos) | (Held::Nanos, Held::Long) => self.whole(count),
             _ => self.whole(millis(date)),
         }
     }
@@ -781,7 +781,11 @@ impl Lane {
         Some(match value {
             Scalar::Long(n) => self.whole(*n),
             Scalar::Boolean(flag) => self.whole((*flag).into()),
-            Scalar::Date(nanos) => self.date(DateTime::from_timestamp_nanos(*nanos)),
+            Scalar::Date(nanos) => {
+                let unit = if self.key.held == Held::Nanos { 1 } else { 1_000_000 };
+                let count = nanos.div_euclid(unit).clamp(i64::MIN.into(), i64::MAX.into());
+                self.whole(count as i64)
+            }
             Scalar::Double(n) => match self.key.held {
                 Held::Double | Held::Float => f64_key(*n).into(),
                 _ => (*n as i64).into(),

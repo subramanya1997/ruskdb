@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use ruskdb_common::{Error, FieldType, Kind, Problem, Result};
 use ruskdb_dates::DateFormat;
+use ruskdb_geo::Point;
 use ruskdb_script::{Column, FieldKind, Host, Limits, Refusal, Values};
 use serde_json::Value;
 use tantivy::TantivyDocument;
@@ -174,10 +175,9 @@ impl Page {
         env.bind(Rc::new(Reader(self.clone())));
         env.set_doc(0);
         let mut emitted = Values::default();
-        let done = env.run_field(&mut emitted).map_err(Refusal::from);
-        let refusal = match done.and_then(|()| field.reading.emitted(&emitted)) {
-            Ok(values) => return Ok(field.keep(values)),
-            Err(refusal) => refusal,
+        let refusal = match env.run_field(&mut emitted) {
+            Ok(()) => return Ok(field.keep(field.reading.emitted(&emitted))),
+            Err(error) => Refusal::from(error),
         };
         let culprit = self.culprit.take();
         if calculation.continues {
@@ -219,9 +219,13 @@ impl Page {
                 FieldType::UnsignedLong => Scalar::UnsignedLong(value.as_u64()?),
                 FieldType::Double => Scalar::Double(value.as_f64()?),
                 FieldType::Boolean => Scalar::Boolean(value.as_bool()?),
-                FieldType::Date => Scalar::Date(value.as_datetime()?.into_timestamp_nanos()),
+                FieldType::Date => {
+                    let count = value.as_datetime()?.into_timestamp_nanos();
+                    Scalar::Date(field.reading.date_of_count(count))
+                }
                 FieldType::Ip => Scalar::Ip(value.as_ip_addr()?),
                 FieldType::Binary => Scalar::Binary(value.as_bytes()?.to_vec()),
+                FieldType::Point => Scalar::Point(Point::of_held(value.as_i64()?)),
                 FieldType::Range => return None,
             })
         };
@@ -355,6 +359,7 @@ impl MappedField {
             (_, FieldType::Date) => FieldKind::Date,
             (_, FieldType::Ip) => FieldKind::Ip,
             (_, FieldType::Binary) => FieldKind::Binary,
+            (_, FieldType::Point) => FieldKind::GeoPoint,
             (_, FieldType::Text | FieldType::Keyword | FieldType::Range) => FieldKind::Keyword,
         }
     }
@@ -381,23 +386,17 @@ impl MappedField {
 
 impl Reading {
     /// The values that the script of a field has given out.
-    pub fn emitted(&self, emitted: &Values) -> Result<Vec<Scalar>, Refusal> {
+    pub fn emitted(&self, emitted: &Values) -> Vec<Scalar> {
         let unit = if self.kind == Kind::DateNanos { 1 } else { 1_000_000 };
-        let date = |time: &i64| {
-            time.checked_mul(unit).map(Scalar::Date).ok_or_else(|| {
-                Refusal::Because(format!(
-                    "date [{time}] is out of range: the years 1678 to 2261 are supported"
-                ))
-            })
-        };
-        Ok(match self.field_type {
+        let date = |time: &i64| Scalar::Date(i128::from(*time) * unit);
+        match self.field_type {
             FieldType::Boolean => emitted.longs().iter().map(|flag| Scalar::Boolean(*flag != 0)).collect(),
             FieldType::Double => emitted.doubles().iter().copied().map(Scalar::Double).collect(),
             FieldType::Long => emitted.longs().iter().copied().map(Scalar::Long).collect(),
-            FieldType::Date => emitted.longs().iter().map(date).collect::<Result<_, _>>()?,
+            FieldType::Date => emitted.longs().iter().map(date).collect(),
             FieldType::Ip => emitted.strings().filter_map(|ip| parse_ip(&ip)).map(Scalar::Ip).collect(),
             _ => emitted.strings().map(|text| Scalar::Text(text.into_owned())).collect(),
-        })
+        }
     }
 
     /// The moment a text stands for, in milliseconds since 1970.
@@ -413,7 +412,8 @@ impl Scalar {
         use Scalar::*;
         match (self, other) {
             (Text(a), Text(b)) => a.cmp(b),
-            (Long(a), Long(b)) | (Date(a), Date(b)) => a.cmp(b),
+            (Long(a), Long(b)) => a.cmp(b),
+            (Date(a), Date(b)) => a.cmp(b),
             (UnsignedLong(a), UnsignedLong(b)) => a.cmp(b),
             (Double(a), Double(b)) => a.total_cmp(b),
             (Boolean(a), Boolean(b)) => a.cmp(b),
@@ -431,8 +431,11 @@ impl Scalar {
             Scalar::UnsignedLong(n) => out.push_long(*n as i64),
             Scalar::Double(n) => out.push_double(as_precise(*n, kind)),
             Scalar::Boolean(flag) => out.push_bool(*flag),
-            Scalar::Date(nanos) if kind == FieldKind::DateNanos => out.push_long(*nanos),
-            Scalar::Date(nanos) => out.push_long(nanos.div_euclid(1_000_000)),
+            Scalar::Date(nanos) => {
+                let unit = if kind == FieldKind::DateNanos { 1 } else { 1_000_000 };
+                out.push_long(nanos.div_euclid(unit) as i64);
+            }
+            Scalar::Point(point) => out.push_point(point.lat, point.lon),
             Scalar::Ip(ip) => out.push_str(&ip_text(*ip)),
             Scalar::Binary(bytes) => out.push_bytes(bytes),
             Scalar::Range(_) => {}
@@ -447,10 +450,10 @@ impl Scalar {
             Scalar::UnsignedLong(n) => (*n).into(),
             Scalar::Double(n) => (*n).into(),
             Scalar::Boolean(flag) => (*flag).into(),
-            Scalar::Date(nanos) => dates.format((*nanos).into(), None).map_or(Value::Null, Value::from),
+            Scalar::Date(nanos) => dates.format(*nanos, None).map_or(Value::Null, Value::from),
             Scalar::Ip(ip) => ip_text(*ip).into(),
             Scalar::Binary(bytes) => base64_text(bytes).into(),
-            Scalar::Range(_) => Value::Null,
+            Scalar::Point(_) | Scalar::Range(_) => Value::Null,
         }
     }
 }

@@ -13,11 +13,12 @@ use std::mem::ManuallyDrop;
 use std::rc::Rc;
 use std::sync::{Arc, Weak};
 
-use ruskdb_common::Problem;
+use parking_lot::Mutex;
+use ruskdb_common::{Error, Problem, Result as OrError};
 use ruskdb_script::{Asked, Context, Env, Lang, Limits, Script, ScriptError};
 use ruskdb_split::FieldScript;
 use tantivy::index::SegmentId;
-use tantivy::{DocId, SegmentReader};
+use tantivy::{DocId, Searcher, SegmentReader};
 
 use self::computed::Chain;
 pub(crate) use self::computed::{Computed, Reader};
@@ -26,6 +27,29 @@ pub(crate) use self::host::Fields;
 use crate::query::Occasion;
 use crate::query::mishap::Mishap;
 use crate::turn::Pace;
+
+/// The splits a request has opened, by the segments in them: a segment does
+/// not say where the files next to it are.
+#[derive(Clone, Default)]
+pub(crate) struct Splits(Arc<Mutex<HashMap<SegmentId, Searcher>>>);
+
+impl Splits {
+    pub fn add(&self, searcher: &Searcher) {
+        let segments = searcher.segment_readers().iter().map(SegmentReader::segment_id);
+        self.0.lock().extend(segments.map(|id| (id, searcher.clone())));
+    }
+
+    fn with(&self, segment: SegmentId) -> OrError<Searcher> {
+        let found = self.0.lock().get(&segment).cloned();
+        found.ok_or_else(|| Error::internal("a script runs on a split that has not been opened for it"))
+    }
+}
+
+impl fmt::Debug for Splits {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} segments", self.0.lock().len())
+    }
+}
 
 /// A script with its parameters, ready to be run on the documents of an
 /// index.
@@ -40,6 +64,7 @@ struct Inner {
     /// Whether its loops may only go on for so long.
     is_bounded: bool,
     fields: Arc<Fields>,
+    splits: Splits,
     mishap: Mishap,
 }
 
@@ -79,9 +104,10 @@ impl Ready {
         occasion: &Occasion,
     ) -> Result<Self, Problem> {
         let script = asked.compile(&occasion.scripts, context)?;
-        let (fields, mishap) = (fields.clone(), occasion.mishap.clone());
+        let (fields, splits, mishap) = (fields.clone(), occasion.splits.clone(), occasion.mishap.clone());
         fields.announce(&script, &mishap);
-        let ready = Self(Arc::new(Inner { asked, script, field: None, is_bounded: false, fields, mishap }));
+        let inner = Inner { asked, script, field: None, is_bounded: false, fields, splits, mishap };
+        let ready = Self(Arc::new(inner));
         if ready.script().lang() == Lang::Expression {
             // Names that mean nothing are found before any document is.
             ready.env(None, Chain::default()).link()?;
@@ -96,11 +122,12 @@ impl Ready {
         name: &str,
         is_bounded: bool,
         fields: &Arc<Fields>,
+        splits: &Splits,
         mishap: &Mishap,
     ) -> Self {
         let (asked, script, fields) = (script.asked.clone(), script.script.clone(), fields.clone());
-        let (field, mishap) = (Some(name.into()), mishap.clone());
-        Self(Arc::new(Inner { asked, script, field, is_bounded, fields, mishap }))
+        let (field, splits, mishap) = (Some(name.into()), splits.clone(), mishap.clone());
+        Self(Arc::new(Inner { asked, script, field, is_bounded, fields, splits, mishap }))
     }
 
     pub fn script(&self) -> &Script {
@@ -112,10 +139,11 @@ impl Ready {
     }
 
     fn env(&self, segment: Option<SegmentReader>, chain: Chain) -> Env {
-        let Inner { asked, script, field, is_bounded, fields, mishap } = &*self.0;
+        let Inner { asked, script, field, is_bounded, fields, splits, mishap } = &*self.0;
         // Filters are the only ones that are not given it.
         let has_source = script.context() != Context::Filter;
-        let host = Documents::new(fields.clone(), segment, has_source, mishap.clone(), chain);
+        let (fields, splits) = (fields.clone(), splits.clone());
+        let host = Documents::new(fields, segment, splits, has_source, mishap.clone(), chain);
         let stop = mishap.clone();
         let mut env = script.env(&asked.params).stopped_when(move || stop.is_due());
         if *is_bounded {

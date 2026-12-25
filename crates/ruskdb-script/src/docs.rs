@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use crate::api::vectors::Elements;
 use crate::elastic::{Bytes, GeoPoint, IpAddress, Vector};
 use crate::error::{Refusal, Result, illegal_argument, illegal_state, throw};
 use crate::ir::Program;
@@ -54,8 +55,10 @@ pub enum FieldKind {
     Binary,
     /// Numbers of a dense vector: `push_vector`.
     DenseVector,
-    /// The same, for vectors of bytes or bits.
+    /// The same, for vectors of bytes.
     ByteVector,
+    /// The same, with eight bits in each number.
+    BitVector,
 }
 
 impl FieldKind {
@@ -257,7 +260,9 @@ impl DocField {
                 kind if kind.is_fraction() => values.doubles.len(),
                 FieldKind::GeoPoint => values.points.len(),
                 FieldKind::Keyword | FieldKind::Ip | FieldKind::Binary => values.ends.len(),
-                FieldKind::DenseVector | FieldKind::ByteVector => usize::from(!values.vector.is_empty()),
+                FieldKind::DenseVector | FieldKind::ByteVector | FieldKind::BitVector => {
+                    usize::from(!values.vector.is_empty())
+                }
                 _ => values.longs.len(),
             },
         }
@@ -281,10 +286,10 @@ impl DocField {
                 let (lat, lon) = *values.points.get(at)?;
                 Value::obj(GeoPoint { lat, lon })
             }
-            FieldKind::DenseVector | FieldKind::ByteVector => {
-                let bytes = self.kind == Some(FieldKind::ByteVector);
+            FieldKind::DenseVector | FieldKind::ByteVector | FieldKind::BitVector => {
+                let elements = Elements::of(self.kind);
                 (at == 0 && !values.vector.is_empty())
-                    .then(|| Value::obj(Vector { numbers: values.vector.as_slice().into(), bytes }))?
+                    .then(|| Value::obj(Vector { numbers: values.vector.as_slice().into(), elements }))?
             }
             _ => return None,
         })
@@ -337,7 +342,7 @@ impl DocField {
     }
 
     pub fn is_vector(&self) -> bool {
-        matches!(self.kind, Some(FieldKind::DenseVector | FieldKind::ByteVector))
+        matches!(self.kind, Some(FieldKind::DenseVector | FieldKind::ByteVector | FieldKind::BitVector))
     }
 }
 
@@ -371,7 +376,7 @@ impl Object for DocValues {
             Some(FieldKind::Keyword | FieldKind::Ip) => types::DOC_STRINGS,
             Some(FieldKind::GeoPoint) => types::DOC_GEO_POINTS,
             Some(FieldKind::Binary) => types::DOC_BYTES,
-            Some(FieldKind::DenseVector | FieldKind::ByteVector) => types::DOC_VECTOR,
+            Some(FieldKind::DenseVector | FieldKind::ByteVector | FieldKind::BitVector) => types::DOC_VECTOR,
             _ => types::DOC_LONGS,
         }
     }
@@ -416,7 +421,9 @@ impl Object for NewField {
                 FieldKind::Ip => types::IP_FIELD,
                 FieldKind::GeoPoint => types::GEO_POINT_FIELD,
                 FieldKind::Binary => types::BINARY_FIELD,
-                FieldKind::DenseVector | FieldKind::ByteVector => types::DENSE_VECTOR_FIELD,
+                FieldKind::DenseVector | FieldKind::ByteVector | FieldKind::BitVector => {
+                    types::DENSE_VECTOR_FIELD
+                }
                 FieldKind::Long => types::LONG_FIELD,
             },
         }

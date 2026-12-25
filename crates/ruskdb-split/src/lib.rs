@@ -21,6 +21,7 @@ mod scripted;
 mod synthetic;
 mod tokens;
 mod values;
+mod vectors;
 mod written;
 
 pub use bundle::{
@@ -29,7 +30,7 @@ pub use bundle::{
 pub use deletes::DeletedDocs;
 pub use directory::SplitDirectory;
 pub use document::Built;
-pub use flattened::{Keyed, column_and_key, value_range};
+pub use flattened::{Keyed, column_and_key, value_range, without_keys};
 pub use grow::{complete_lengths, widest_schema};
 pub use local::{SplitCache, SplitCacheStats};
 pub use mapper::{DocMapper, ID_FIELD, MappedField, SOURCE_FIELD, SystemFields, upper_ends};
@@ -43,6 +44,9 @@ pub use scratch::ScratchDirectory;
 pub use scripted::{ScriptClock, Tally, as_precise, metadata};
 pub use tokens::TokenCounts;
 pub use values::{Reading, Scalar, base64_text, ip_text, parse_ip, to_half};
+pub use vectors::{
+    DocIds, DocVector, FieldVectors, Magnitudes, Part, SegmentVectors, VectorField, VectorSpool, join_vectors,
+};
 
 /// The error for a failed read through tantivy. Trouble with the bucket,
 /// which may pass, is told apart from trouble with the data.

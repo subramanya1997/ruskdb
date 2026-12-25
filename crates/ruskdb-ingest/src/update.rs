@@ -25,7 +25,7 @@ use tokio::sync::{Semaphore, oneshot};
 
 use crate::growth::{MAX_GROWTHS, grow, never_settled};
 use crate::ids::Opened;
-use crate::indexer::{self, Done, Draft, IndexerContext, SeqNo, merge_time_range};
+use crate::indexer::{self, Document, Done, Draft, IndexerContext, SeqNo, merge_time_range};
 use crate::patch::merge;
 use crate::publish::{
     Change, Expected, KNOWN_FOR, NewVersion, Place, WrittenIds, conflict, in_index, live_places, recreated,
@@ -437,7 +437,8 @@ impl Worker {
                 End::Kept => None,
                 End::Removed(change) | End::Written { change, .. } => Some(*change),
             };
-            if let End::Written { mut doc, times, bytes, routing, change } = end
+            if let End::Written { document: Document { mut doc, vectors }, times, bytes, routing, change } =
+                end
                 && missing.is_empty()
             {
                 if let Some(place) = change.place {
@@ -448,13 +449,17 @@ impl Worker {
                 }
                 source_bytes += bytes;
                 time_range = merge_time_range(time_range, times);
-                let writer = {
+                let (writer, spool) = {
                     let mut draft = self.draft.lock();
                     if draft.is_none() {
                         *draft = Some(indexer::open(&self.ctx, &self.mapper)?);
                     }
-                    draft.as_ref().expect("opened above").writer.clone()
+                    let draft = draft.as_ref().expect("opened above");
+                    (draft.writer.clone(), draft.vectors.clone())
                 };
+                if let (Some(place), false) = (change.place, vectors.is_empty()) {
+                    spool.lock().add(place, vectors)?;
+                }
                 writer.add_document(doc).map_err(|e| Error::Index(e.to_string()))?;
             }
             out.push(Worked { done, change, missing });
@@ -539,6 +544,14 @@ fn violated(condition: Condition, now: Option<&Now<'_>>, deleted_version: Option
             let too_high = current > version || current == version && !or_equal;
             too_high.then(|| format!("current version [{current}] is {how} the one provided [{version}]"))
         }
+        Condition::Current(version) => match now {
+            None => Some(format!("document does not exist (expected version [{version}])")),
+            Some(now) if now.version == version => None,
+            Some(now) => Some(format!(
+                "current version [{}] is different than the one provided [{version}]",
+                now.version
+            )),
+        },
     }
 }
 
@@ -549,7 +562,7 @@ enum End {
     /// Nothing, but the deletion is to be remembered.
     Removed(Change),
     Written {
-        doc: TantivyDocument,
+        document: Document,
         times: Option<(i64, i64)>,
         bytes: usize,
         routing: Option<String>,
@@ -607,6 +620,28 @@ fn what_next(
         },
         _ => Ok(Next::Written(source.to_string(), outcome)),
     }
+}
+
+/// The same once the document has been given its finish.
+fn finished(
+    context: &Context<'_>,
+    id: &str,
+    step: &Step,
+    update: &Update,
+    now: Option<&Now<'_>>,
+    next: Next,
+) -> Result<Next> {
+    let (raw, outcome, finish) = match (next, &update.finish) {
+        (Next::Written(raw, outcome), Some(finish)) => (raw, outcome, finish),
+        (next, _) => return Ok(next),
+    };
+    let routing = routing_after(update, &step.inputs[step.input], now);
+    let finished = context.limits.script_time.charge(step.waiter, || finish.0(id, routing, raw))?;
+    Ok(match finished {
+        Some(raw) => Next::Written(raw, outcome),
+        None if now.is_some() => Next::Kept,
+        None => Next::Declined,
+    })
 }
 
 /// What a search would return of a document, also if it has only just been
@@ -721,7 +756,8 @@ fn work_out(
                 }
             }
             Action::Update(update) => {
-                let next = what_next(context, &chain.id, step, update, now.as_ref());
+                let next = what_next(context, &chain.id, step, update, now.as_ref())
+                    .and_then(|next| finished(context, &chain.id, step, update, now.as_ref(), next));
                 let next = next.and_then(|next| {
                     let left = match &next {
                         Next::Kept => now.as_ref().and_then(|now| now.raw.as_deref()),
@@ -771,15 +807,16 @@ fn work_out(
             End::Removed(Change { place: None, version, remember: true })
         }
         (true, Some(now)) => match built.map_or_else(|| build(now.raw.as_deref().unwrap_or_default()), Ok) {
-            Ok(Built { doc, times, .. }) => {
+            Ok(Built { doc, vectors, times, .. }) => {
                 let place = match now.seq_no {
                     SeqNo::Place(place) => Some(place),
                     SeqNo::Known(_) => None,
                 };
                 let version = NewVersion::Exactly(now.version);
                 let change = Change { place, version, remember: false };
+                let document = Document { doc, vectors };
                 let bytes = now.raw.map_or(0, |raw| raw.len());
-                End::Written { doc, times, bytes, routing: now.routing, change }
+                End::Written { document, times, bytes, routing: now.routing, change }
             }
             // Checked before it got here. If it fails all the same, none of
             // it has happened.

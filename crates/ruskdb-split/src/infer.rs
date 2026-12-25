@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::ops::RangeInclusive;
 
 use regex::Regex;
 use ruskdb_common::{
@@ -10,16 +11,21 @@ use ruskdb_common::{
     java_text, mapping_error, name_length, name_too_long, settle_runtime,
 };
 use ruskdb_dates::DateFormat;
+use ruskdb_geo::points_in;
 use serde_json::{Map, Value, json};
 
 use crate::document::{NOT_GIVEN, no_object, not_an_object, unreadable};
 use crate::flattened::{Flat, each_value};
 use crate::mapper::{DocMapper, ignores_malformed, reading, takes_anything};
 use crate::values::parse_double;
+use crate::vectors::{self, VectorField};
 
 /// Strings in one of these formats are dates, unless the mapping says
 /// otherwise.
 const DATES: &[&str] = &["strict_date_optional_time", "yyyy/MM/dd HH:mm:ss||yyyy/MM/dd||epoch_millis"];
+
+/// Lists of this many numbers, all of them with decimals, are vectors.
+const VECTOR_LENGTHS: RangeInclusive<usize> = 128..=4096;
 
 /// The rules an index has for new fields.
 pub(crate) struct Inference {
@@ -132,6 +138,11 @@ impl Template {
             && !self.not_types.iter().any(is)
             && self.names.accept(name)
             && self.paths.accept(path)
+    }
+
+    /// The field it makes, which would be of the type `kind` without it.
+    fn field(&self, path: &str, name: &str, kind: &str) -> Result<FieldMapping> {
+        FieldMapping::defined(path, filled(&self.mapping, name, kind))
     }
 }
 
@@ -376,14 +387,11 @@ impl Inference {
             }
             _ => settle_runtime(path, &definition).map(Found::Runtime),
         };
-        match self.templates.iter().find(|template| template.matches(path, name, detected)) {
+        match self.template(path, name, detected) {
             Some(template) if template.is_runtime => {
                 runtime(filled(&template.mapping, name, runtime_type(detected)))
             }
-            Some(template) => {
-                let mapping = filled(&template.mapping, name, default.kind.name());
-                FieldMapping::defined(path, mapping).map(Found::Field)
-            }
+            Some(template) => template.field(path, name, default.kind.name()).map(Found::Field),
             None if as_runtime && detected == "object" => Ok(Found::Path),
             None if as_runtime => runtime(match default.text("format") {
                 Some(format) if detected == "date" => json!({ "type": "date", "format": format }),
@@ -391,6 +399,42 @@ impl Inference {
             }),
             None => Ok(Found::Field(default)),
         }
+    }
+
+    /// The first template that is for a field with values of this type.
+    fn template(&self, path: &str, name: &str, detected: &str) -> Option<&Template> {
+        self.templates.iter().find(|template| template.matches(path, name, detected))
+    }
+
+    /// What a template makes of objects, if there is one for them.
+    fn kind_of_objects(&self, path: &str, name: &str) -> Result<Option<Kind>> {
+        let template = self.template(path, name, "object").filter(|template| !template.is_runtime);
+        template.map(|template| Ok(template.field(path, name, "object")?.kind)).transpose()
+    }
+
+    /// The field of vectors that a list is a value of, if it is one: because a
+    /// template says so, or because it looks like one.
+    fn vector(
+        &self,
+        path: &str,
+        name: &str,
+        items: &[Value],
+        as_runtime: bool,
+    ) -> Result<Option<FieldMapping>> {
+        let Some(first @ Value::Number(_)) = items.first() else { return Ok(None) };
+        let detected = self.detect(first).0;
+        if let Some(template) = self.template(path, name, detected) {
+            if template.is_runtime {
+                return Ok(None);
+            }
+            let field = template.field(path, name, detected)?;
+            return Ok(Some(field).filter(|field| field.kind == Kind::DenseVector));
+        }
+        if as_runtime {
+            return Ok(None);
+        }
+        let looks_like_one = VECTOR_LENGTHS.contains(&items.len()) && items.iter().all(|item| item.is_f64());
+        looks_like_one.then(|| FieldMapping::new(Kind::DenseVector).with_dims(items.len(), path)).transpose()
     }
 
     /// The type of a value as templates call it, and what it becomes if none
@@ -478,8 +522,19 @@ impl Finder<'_, '_> {
             self.ignored.insert(path.into());
             return Ok(());
         }
+        let mut vector = None;
         if let Value::Array(items) = value {
-            return items.iter().try_for_each(|item| self.add(fields, dynamic, parent, key, item));
+            let as_runtime = dynamic == Dynamic::Runtime;
+            vector = self.rules.vector(&path, key, items, as_runtime).map_err(no_field)?;
+            // Otherwise only for points it matters what a list is as a whole.
+            let kind = match fields.get(key) {
+                Some(known) => Some(known.kind),
+                None => self.rules.kind_of_objects(&path, key).map_err(no_field)?,
+            };
+            let is_point = kind == Some(Kind::GeoPoint) && !items.is_empty();
+            if vector.is_none() && !is_point {
+                return items.iter().try_for_each(|item| self.add(fields, dynamic, parent, key, item));
+            }
         }
         let field = match fields.entry(key.to_string()) {
             Entry::Occupied(known) => known.into_mut(),
@@ -497,6 +552,7 @@ impl Finder<'_, '_> {
                 let takes_no_room = self.runtime.contains_key(&path) || (as_runtime && value.is_object());
                 let found = match room {
                     Some(0) if !takes_no_room => None,
+                    _ if vector.is_some() => vector,
                     _ => match self.rules.field(&path, key, value, as_runtime).map_err(no_field)? {
                         Found::Field(field) => Some(field),
                         Found::Runtime(field) => {
@@ -548,6 +604,9 @@ impl Finder<'_, '_> {
     /// Refuses the document if the new field could not take this value. The
     /// field would be there to stay without a document that has it.
     fn check(&self, field: &FieldMapping, path: &str, value: &Value) -> Result<()> {
+        if let Some(field) = VectorField::new(path, field) {
+            return vectors::take(&field, self.id, value).map(|_| ());
+        }
         if field.options.contains_key("script") {
             return Err(unreadable(path, field.kind, self.id, value, NOT_GIVEN.into()));
         }
@@ -561,6 +620,13 @@ impl Finder<'_, '_> {
         };
         if sure || ignores_malformed(&self.rules.index, field) {
             return Ok(());
+        }
+        if field.kind == Kind::GeoPoint {
+            let reading = reading(&self.rules.index, path, field)?;
+            return points_in(value).into_iter().filter(|point| !point.is_null()).try_for_each(|point| {
+                let read = reading.read(point).map(|_| ());
+                read.map_err(|why| unreadable(path, field.kind, self.id, point, why))
+            });
         }
         if let Some(flat) = Flat::of(field) {
             if !value.is_object() {
@@ -697,6 +763,23 @@ mod tests {
             }},
             "n12": { "type": "short" }, "nx": { "type": "long" },
             "raw": { "type": "object", "dynamic": "false" }, "name": { "type": "text", "norms": false },
+        });
+        assert_eq!(inferred(mapping, document), expected);
+    }
+
+    #[test]
+    fn templates_can_make_points() {
+        let mapping = json!({ "dynamic_templates": [
+            { "points": { "match": "at*", "mapping": { "type": "geo_point" } } },
+        ]});
+        let document = json!({
+            "at_object": { "lat": 1, "lon": 2 }, "at_text": "1,2", "at_pair": [2, 1],
+            "at_list": [[2, 1], [3, 4]], "at_objects": [{ "lat": 1, "lon": 2 }], "far": { "lat": 1 },
+        });
+        let point = json!({ "type": "geo_point" });
+        let expected = json!({
+            "at_object": point, "at_text": point, "at_pair": point, "at_list": point, "at_objects": point,
+            "far": { "properties": { "lat": { "type": "long" } } },
         });
         assert_eq!(inferred(mapping, document), expected);
     }

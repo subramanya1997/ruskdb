@@ -10,7 +10,8 @@ use serde_json::Value;
 use tantivy::store::StoreReader;
 use tantivy::{DocId, SegmentReader, TantivyDocument};
 
-use super::{Fields, Ready, Run};
+use super::{Fields, Ready, Run, Splits};
+use crate::query::Occasion;
 use crate::query::mishap::Mishap;
 use crate::turn::Pace;
 
@@ -46,6 +47,7 @@ pub(crate) struct Computed {
     name: Arc<str>,
     is_bounded: bool,
     fields: Arc<Fields>,
+    splits: Splits,
     mishap: Mishap,
 }
 
@@ -63,21 +65,21 @@ impl fmt::Debug for Computed {
 
 impl Computed {
     /// None if that is no runtime field.
-    pub fn of(name: &str, fields: &Arc<Fields>, mishap: &Mishap) -> Option<Self> {
+    pub fn of(name: &str, fields: &Arc<Fields>, occasion: &Occasion) -> Option<Self> {
         fields.mapper.mapped(name)?.runtime.as_ref()?;
-        Self::made(name, fields, mishap)
+        Self::made(name, fields, occasion)
     }
 
     /// The same for a field that had its values made when documents were
     /// indexed, for all that its script gave out. None if it has no script.
-    pub fn made(name: &str, fields: &Arc<Fields>, mishap: &Mishap) -> Option<Self> {
+    pub fn made(name: &str, fields: &Arc<Fields>, occasion: &Occasion) -> Option<Self> {
         let field = fields.mapper.mapped(name)?;
         match script_of(field) {
-            Some(script) => fields.announce(&script.script, mishap),
+            Some(script) => fields.announce(&script.script, &occasion.mishap),
             None => drop(field.runtime.as_ref()?),
         }
-        let (fields, mishap) = (fields.clone(), mishap.clone());
-        Some(Self { name: name.into(), is_bounded: true, fields, mishap })
+        let (fields, splits, mishap) = (fields.clone(), occasion.splits.clone(), occasion.mishap.clone());
+        Some(Self { name: name.into(), is_bounded: true, fields, splits, mishap })
     }
 
     /// The same for a query, in which scripts may take their time.
@@ -96,7 +98,8 @@ impl Computed {
     /// The field in the documents of a segment.
     pub fn on(&self, segment: &SegmentReader) -> Reader {
         let chain = Chain::default().to(&self.name).expect("one is not too many");
-        Reader::new(&self.fields, self.field(), segment, &self.mishap, chain, self.is_bounded)
+        let (fields, splits) = (&self.fields, &self.splits);
+        Reader::new(fields, self.field(), segment, splits, &self.mishap, chain, self.is_bounded)
     }
 }
 
@@ -139,6 +142,7 @@ impl Reader {
         fields: &Arc<Fields>,
         field: &MappedField,
         segment: &SegmentReader,
+        splits: &Splits,
         mishap: &Mishap,
         chain: Chain,
         is_bounded: bool,
@@ -148,7 +152,8 @@ impl Reader {
                 // One that makes several fields goes by their common name.
                 let own = script.member.as_ref().map_or(0, |member| member.len() + 1);
                 let name = &field.name[..field.name.len() - own];
-                let run = Ready::of_field(&script, name, is_bounded, fields, mishap).run(segment, chain);
+                let run = Ready::of_field(&script, name, is_bounded, fields, splits, mishap);
+                let run = run.run(segment, chain);
                 From::Script { run, script, emitted: Values::default() }
             }
             None => From::Source(Source {
@@ -249,7 +254,7 @@ fn made(
     if script.member.is_some() {
         return Some(Ok(values));
     }
-    Some(reading.emitted(emitted))
+    Some(Ok(reading.emitted(emitted)))
 }
 
 /// A value as the field has it. What does not fit is not there.

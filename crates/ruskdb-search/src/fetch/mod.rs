@@ -3,6 +3,7 @@
 mod columns;
 mod document;
 mod fields;
+mod vectors;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -33,6 +34,8 @@ pub(crate) use columns::{Opened, SystemColumns, Values};
 pub(crate) use document::{Document, Held};
 pub(crate) use fields::stored_values;
 use fields::{FieldPlan, StoredPlan};
+use vectors::VectorPlan;
+pub(crate) use vectors::is_long;
 
 /// Fields that may be read from columns, unless the index says otherwise.
 const MAX_COLUMNS: u64 = 100;
@@ -58,6 +61,7 @@ pub(crate) struct Fetcher {
     /// Whether to give sources the form of synthetic ones.
     reshapes: bool,
     columns: Vec<ColumnAsked>,
+    vectors: VectorPlan,
     scripts: Vec<Scripted>,
     version: bool,
     seq_no: bool,
@@ -116,7 +120,8 @@ impl Fetcher {
             columns.extend(ColumnAsked::resolve(asked, ctx, index, occasion)?);
         }
         let builder = &ctx.builder;
-        if request.source_filter.is_some() && *builder.mapper().kept_source() == KeptSource::Nothing {
+        let chooses = request.source_filter.as_ref().is_some_and(SourceFilter::chooses);
+        if chooses && *builder.mapper().kept_source() == KeptSource::Nothing {
             return Err(Error::invalid(format!(
                 "unable to fetch fields from _source field: _source is disabled in the mappings for index [{index}]"
             )));
@@ -134,18 +139,20 @@ impl Fetcher {
         named.reverse();
         named.sort_by(|a, b| a.0.cmp(&b.0));
         named.dedup_by(|a, b| a.0 == b.0);
+        let (vectors, filter) = VectorPlan::resolve(request, ctx)?;
         Ok(Self {
             ctx: ctx.clone(),
             index: index.to_string(),
             // Elasticsearch has it at hand once it runs a script.
             with_id: request.stored_fields != Some(StoredFields::None) || !request.script_fields.is_empty(),
             with_source: request.returns_source(),
-            filter: request.source_filter.clone(),
+            filter,
             fields: FieldPlan::resolve(&request.fields, ctx, occasion)?,
             stored: StoredPlan::resolve(request.stored_fields.as_ref(), ctx)?,
             reshapes: request.force_synthetic_source
                 && *builder.mapper().kept_source() != KeptSource::Synthetic,
             columns,
+            vectors,
             scripts,
             version: request.version,
             seq_no: request.seq_no_primary_term,
@@ -261,6 +268,10 @@ impl Fetcher {
             if !values.is_empty() {
                 hit.fields.insert(name.clone(), values.into());
             }
+        }
+        self.vectors.read(split.searcher(), segment, doc, opened, &mut hit.fields)?;
+        if let Some(source) = hit.source.take() {
+            hit.source = Some(self.vectors.spell_out(source)?);
         }
         if self.columns.is_empty() {
             return Ok(hit);

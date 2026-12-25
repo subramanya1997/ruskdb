@@ -39,6 +39,7 @@ pub(crate) use metric::top::{Address, Found, hit_json};
 pub(crate) use partial::Partial;
 pub(crate) use script::deadline;
 pub(crate) use source::Binding;
+pub(crate) use value::java_double;
 
 use answer::Finishing;
 use meter::Meters;
@@ -227,6 +228,10 @@ impl Bound {
         self.request.is_fleeting || self.makes_values
     }
 
+    pub fn needs_scores(&self) -> bool {
+        tree::any_needs_scores(&self.aggs)
+    }
+
     /// Has every aggregation measured from here on.
     pub fn measure(&mut self) {
         self.meters = Some(Meters::new(self.request.count));
@@ -234,10 +239,5 @@ impl Bound {
     /// The order of the documents an aggregation returns.
     pub fn ranking(&self, number: usize) -> Option<&Ranking> {
         self.shapes.get(number)?.ranking.as_deref()
-    }
-
-    /// Tells apart what decides how a split is read, besides the request.
-    pub fn reading(&self) -> String {
-        self.shapes.iter().map(|shape| format!("{:?},", shape.held)).collect()
     }
 }

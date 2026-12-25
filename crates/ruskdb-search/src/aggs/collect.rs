@@ -75,37 +75,40 @@ impl Bound {
                 query.weight(EnableScoring::disabled_from_searcher(searcher)).map_err(crate::leaf::err)?,
             ),
         };
+        self.aggs.iter().try_for_each(|agg| agg.prepare(split))?;
+        let unscored = || EnableScoring::disabled_from_searcher(searcher);
+        let beyond = match &self.everything {
+            Some(query) if self.aggs.iter().any(|agg| agg.global) => {
+                Some(query.weight(unscored()).map_err(crate::leaf::err)?)
+            }
+            _ => None,
+        };
         let alone = only_split && self.only_index && segments.len() == 1 && !self.request.wants_sketches;
         let budget = Budget::new();
         let per_segment = for_all(pool, &segments, |(ordinal, base, reader)| {
             let (ordinal, base, budget) = (*ordinal, *base, &budget);
             let (sight, meters) = (&Sight::default(), self.meters.as_ref());
             let segment = Segment { reader, split, ordinal, base, alone, budget, sight, meters };
-            self.segment(&segment, weight.as_deref(), scored)
+            self.segment(&segment, weight.as_deref(), scored, beyond.as_deref())
         })?;
         let count = per_segment.iter().map(|(count, _)| count).sum();
         let sets = per_segment.into_iter().map(|(_, parts)| parts).collect();
         Ok(Collected { count, parts: self.request.level.merge(sets)? })
     }
 
+    /// Aggregations that go past the query see what `beyond` finds.
     fn segment(
         &self,
         segment: &Segment<'_>,
         weight: Option<&dyn Weight>,
         scored: bool,
+        beyond: Option<&dyn Weight>,
     ) -> Result<(u64, Vec<Partial>)> {
         let (count, own) = self.pass(segment, weight, scored, false)?;
         if !self.aggs.iter().any(|agg| agg.global) {
             return Ok((count, own));
         }
-        let weight = match &self.everything {
-            None => None,
-            Some(query) => {
-                let scoring = EnableScoring::disabled_from_searcher(segment.split.searcher());
-                Some(query.weight(scoring).map_err(crate::leaf::err)?)
-            }
-        };
-        let (_, global) = self.pass(segment, weight.as_deref(), false, true)?;
+        let (_, global) = self.pass(segment, beyond, false, true)?;
         let (mut own, mut global) = (own.into_iter(), global.into_iter());
         let next = |agg: &BoundAgg| {
             let part = if agg.global { global.next() } else { own.next() };

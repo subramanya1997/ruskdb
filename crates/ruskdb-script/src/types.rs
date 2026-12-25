@@ -263,6 +263,7 @@ classes! {
 
     // Elasticsearch's own.
     GEO_POINT "org.elasticsearch.common.geo.GeoPoint":;
+    GEO_BOX "org.elasticsearch.common.geo.GeoBoundingBox":;
     BYTES_REF "org.apache.lucene.util.BytesRef":;
     BYTE_BUFFER "java.nio.ByteBuffer":;
     IP_ADDRESS "org.elasticsearch.script.field.IPAddress":;
