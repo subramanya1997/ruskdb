@@ -522,6 +522,8 @@ async fn lifecycles_are_given_and_told() {
         ("/_component_template/n", component(Value::Null)),
         ("/_component_template/n", component(json!({ "data_retention": "soon" }))),
         ("/_data_stream/logs/_lifecycle", json!({ "data_retention": "-1" })),
+        // Not six minutes.
+        ("/_data_stream/logs/_lifecycle", json!({ "data_retention": "6M" })),
         ("/_data_stream/logs/_lifecycle", Value::Null),
         ("/_data_stream/logs,none/_lifecycle", json!({})),
         ("/_cluster/settings", json!({ "persistent": { "data_streams.lifecycle.retention.max": "1s" } })),

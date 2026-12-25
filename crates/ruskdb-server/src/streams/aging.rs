@@ -361,6 +361,7 @@ mod tests {
         for (wrong, why) in [
             (&["2w"][..], "unit is missing"),
             (&["1W"], "unit is missing"),
+            (&["5M"], "unit is missing"),
             (&["minute"], "at least five minutes"),
             (&["7d", "1w"], "must be greater"),
             (&["6d", "1w"], "must be a multiple"),

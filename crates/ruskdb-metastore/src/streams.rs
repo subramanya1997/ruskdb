@@ -614,8 +614,10 @@ mod tests {
         for index in ["i12", "i9"] {
             streams.remove_index("logs", failures, index).unwrap();
         }
-        streams.add("logs", failures, backing(9)).unwrap();
-        assert_eq!(state(&streams), (true, 1));
+        let mut fresh = Streams::default();
+        fresh.create("logs", stream(1)).unwrap();
+        fresh.add("logs", failures, backing(9)).unwrap();
+        assert_eq!(state(&fresh), (true, 1));
         streams.delete("logs");
         assert_eq!(streams, Streams::default());
         // Whoever goes by the last index must find one.

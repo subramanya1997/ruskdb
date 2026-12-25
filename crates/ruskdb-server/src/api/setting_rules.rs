@@ -3,7 +3,7 @@
 
 use std::num::IntErrorKind;
 
-use crate::units::parse_time;
+use crate::units::{parse_time, unit_of_time};
 use ruskdb_common::{Error, Problem, Result};
 
 use self::Change::{Always, Never, WhenClosed};
@@ -209,8 +209,7 @@ fn check_time(text: &str) -> Result<(), &'static str> {
         return Err("negative durations are not supported");
     }
     let digits = text.bytes().take_while(u8::is_ascii_digit).count();
-    let units = ["nanos", "micros", "ms", "s", "m", "h", "d"];
-    if !units.contains(&text[digits..].to_ascii_lowercase().as_str()) {
+    if unit_of_time(&text[digits..]).is_none() {
         return Err("unit is missing or unrecognized");
     }
     text[..digits].parse::<i64>().map(|_| ()).map_err(|_| "failed to parse the number")
@@ -235,6 +234,7 @@ mod tests {
             ("lifecycle.origination_date", "-2"),
             ("lifecycle.origination_date", "9223372036854775808"),
             ("lifecycle.step.wait_time_threshold", "59m"),
+            ("lifecycle.step.wait_time_threshold", "2M"),
             ("hidden", "maybe"),
             ("refresh_interval", "5"),
             ("refresh_interval", "-3s"),
