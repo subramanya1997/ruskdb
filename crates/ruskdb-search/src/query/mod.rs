@@ -152,6 +152,8 @@ impl Built {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Span {
     pub text: String,
+    /// Which word of the text it is.
+    pub position: usize,
     /// Where it is, in bytes.
     pub range: std::ops::Range<usize>,
     /// It is made of several words.
@@ -295,22 +297,48 @@ impl QueryBuilder {
     /// `analyzer` makes them or that of the field. Only text is taken apart.
     pub(crate) fn spans(&self, name: &str, analyzer: Option<&Analyzer>, text: &str) -> Vec<Span> {
         let is_text = matches!(self.mapper.field(name), Some((_, FieldType::Text)));
-        if let Some(analyzer) = analyzer.or(self.mapper.search_analyzer(name).filter(|_| is_text)) {
+        let analyzer = analyzer.or(self.mapper.search_analyzer(name).filter(|_| is_text));
+        if analyzer.is_none() && !is_text {
+            let whole = self.keyword(name, text.to_string());
+            return vec![Span { text: whole, position: 0, range: 0..text.len(), joined: false }];
+        }
+        self.taken_apart(analyzer, text)
+    }
+
+    /// The words of a value that `field` has in a document, likewise.
+    pub(crate) fn spans_of_index(
+        &self,
+        field: &MappedField,
+        analyzer: Option<&Analyzer>,
+        value: &str,
+    ) -> Vec<Span> {
+        let is_text = field.field_type == FieldType::Text;
+        let analyzer = analyzer.or(self.mapper.index_analyzer(&field.name).filter(|_| is_text));
+        if analyzer.is_none() && !is_text {
+            return vec![Span { text: value.to_string(), position: 0, range: 0..value.len(), joined: false }];
+        }
+        self.taken_apart(analyzer, value)
+    }
+
+    /// The words that `analyzer` makes of a text, or the default one.
+    fn taken_apart(&self, analyzer: Option<&Analyzer>, text: &str) -> Vec<Span> {
+        if let Some(analyzer) = analyzer {
             let words = analyzer.words(text).into_iter();
             return words
-                .map(|word| Span { joined: word.joins_words(), range: word.start..word.end, text: word.text })
+                .map(|word| Span {
+                    position: word.position,
+                    joined: word.joins_words(),
+                    range: word.start..word.end,
+                    text: word.text,
+                })
                 .collect();
-        }
-        if !is_text {
-            let whole = self.keyword(name, text.to_string());
-            return vec![Span { text: whole, range: 0..text.len(), joined: false }];
         }
         let mut analyzer = self.analyzer.clone();
         let mut stream = analyzer.token_stream(text);
         let mut words = Vec::new();
         while let Some(word) = stream.next() {
             let range = word.offset_from..word.offset_to;
-            words.push(Span { text: word.text.clone(), range, joined: false });
+            words.push(Span { text: word.text.clone(), position: word.position, range, joined: false });
         }
         words
     }

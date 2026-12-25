@@ -2,11 +2,18 @@
 
 use ruskdb_common::Result;
 
+use super::bucket::auto::AutoHistogram;
+use super::bucket::composite::Composite;
 use super::bucket::filters::{Filters, Matrix};
 use super::bucket::histogram::Histogram;
+use super::bucket::multi::MultiTerms;
+use super::bucket::prefix::Prefixes;
 use super::bucket::range::Ranges;
+use super::bucket::rare::RareTerms;
+use super::bucket::sampler::{RandomSampler, Sampler};
 use super::bucket::single::Single;
 use super::bucket::terms::Terms;
+use super::bucket::variable::VariableHistogram;
 use super::metric::cardinality::Cardinality;
 use super::metric::matrix::MatrixStats;
 use super::metric::percentiles::Percentiles;
@@ -21,25 +28,33 @@ use super::tree::{Aggregation, What};
 /// What can be asked for.
 pub(crate) const KINDS: &[&str] = &[
     "adjacency_matrix",
+    "auto_date_histogram",
     "avg",
     "boxplot",
     "cardinality",
+    "composite",
     "date_histogram",
     "date_range",
+    "diversified_sampler",
     "extended_stats",
     "filter",
     "filters",
     "global",
     "histogram",
+    "ip_prefix",
     "ip_range",
     "matrix_stats",
     "max",
     "median_absolute_deviation",
     "min",
     "missing",
+    "multi_terms",
     "percentile_ranks",
     "percentiles",
+    "random_sampler",
     "range",
+    "rare_terms",
+    "sampler",
     "stats",
     "string_stats",
     "sum",
@@ -47,19 +62,17 @@ pub(crate) const KINDS: &[&str] = &[
     "top_hits",
     "top_metrics",
     "value_count",
+    "variable_width_histogram",
     "weighted_avg",
 ];
 
 /// What Elasticsearch has besides those.
 const MISSING: &[&str] = &[
-    "auto_date_histogram",
     "bucket_correlation",
     "bucket_count_ks_test",
     "categorize_text",
     "change_point",
     "children",
-    "composite",
-    "diversified_sampler",
     "frequent_item_sets",
     "geo_bounds",
     "geo_centroid",
@@ -69,22 +82,17 @@ const MISSING: &[&str] = &[
     "geohex_grid",
     "geotile_grid",
     "inference",
-    "ip_prefix",
     "moving_percentiles",
-    "multi_terms",
     "nested",
     "parent",
-    "random_sampler",
-    "rare_terms",
     "rate",
     "reverse_nested",
-    "sampler",
+    "roaring_bitmap",
     "scripted_metric",
     "significant_terms",
     "significant_text",
     "t_test",
     "time_series",
-    "variable_width_histogram",
 ];
 
 /// Reads the options of an aggregation called `name`. `None` if there is no
@@ -123,7 +131,16 @@ pub(crate) fn parse(kind: &str, name: &str, options: &Options<'_>) -> Result<Opt
         "ip_range" => agg(Ranges::addresses(name, options)?),
         "histogram" => agg(Histogram::numbers(name, options)?),
         "date_histogram" => agg(Histogram::dates(name, options)?),
+        "auto_date_histogram" => agg(AutoHistogram::parse(name, options)?),
+        "variable_width_histogram" => agg(VariableHistogram::parse(name, options)?),
+        "multi_terms" => agg(MultiTerms::parse(name, options)?),
+        "composite" => agg(Composite::parse(name, options)?),
         "terms" => agg(Terms::parse(name, options)?),
+        "rare_terms" => agg(RareTerms::parse(name, options)?),
+        "ip_prefix" => agg(Prefixes::parse(options)?),
+        "sampler" => agg(Sampler::parse(name, options, false)?),
+        "diversified_sampler" => agg(Sampler::parse(name, options, true)?),
+        "random_sampler" => agg(RandomSampler::parse(name, options)?),
         kind if MISSING.contains(&kind) => Err(not_yet(format!("Aggregation type [{kind}]"))),
         kind => Ok(pipeline::parse(kind, name, options)?.map(What::Pipeline)),
     }

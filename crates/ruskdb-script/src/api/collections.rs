@@ -219,16 +219,16 @@ pub(crate) fn retain(
     Ok(true)
 }
 
-fn clear(on: &Value) -> Result<()> {
+fn clear(vm: &Vm, on: &Value) -> Result<()> {
     match on {
         Value::List(list) => {
             may_resize(list)?;
             list.edit(Vec::clear);
             Ok(())
         }
-        Value::Map(map) => map::empty(map),
+        Value::Map(map) => map::empty(vm, map),
         _ => match on.as_obj::<View>() {
-            Some(view) => map::empty(&view.map),
+            Some(view) => map::empty(vm, &view.map),
             None => Err(unmodifiable(on)),
         },
     }
@@ -257,7 +257,7 @@ pub(super) fn install(b: &mut Builder) {
             }
             Ok(Value::Bool(changed))
         })
-        .method("void clear()", |_, a| clear(&a[0]).map(|()| Value::Null))
+        .method("void clear()", |vm, a| clear(vm, &a[0]).map(|()| Value::Null))
         .method("boolean contains(def)", |vm, a| contains(vm, &a[0], &a[1]).map(Value::Bool))
         .method("boolean containsAll(Collection)", |vm, a| {
             for item in elements(vm, &a[1])? {

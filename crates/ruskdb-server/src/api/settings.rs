@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use ruskdb_analysis::{GramLimits, Limits, Registry};
-use ruskdb_common::{AnalysisConfig, Error, IndexConfig, Problem, Result};
+use ruskdb_common::{AnalysisConfig, Error, IndexConfig, Problem, Result, check_mode};
 use ruskdb_dates::DateFormat;
 use ruskdb_metastore::names::matches;
 use ruskdb_metastore::{Access, Manifest};
@@ -104,13 +104,23 @@ const KNOWN: &[&str] = &[
 const NOT_YET: &[&str] = &[
     "default_pipeline",
     "final_pipeline",
-    "mapping.source.mode",
     "routing_partition_size",
     "routing_path",
     "similarity.",
     "sort.",
     "time_series.",
 ];
+
+fn check_source_mode(mode: &str) -> Result<()> {
+    check_mode(mode).map_err(Error::invalid)?;
+    match mode.to_ascii_lowercase().as_str() {
+        "columnar_stored" => Err(Error::invalid(
+            "unsupported source mode [COLUMNAR_STORED] for index mode [standard]; supported values: \
+             [DISABLED, STORED, SYNTHETIC]",
+        )),
+        _ => Ok(()),
+    }
+}
 
 fn is_among(names: &[&str], name: &str) -> bool {
     names.iter().any(|known| match known.ends_with('.') {
@@ -121,17 +131,31 @@ fn is_among(names: &[&str], name: &str) -> bool {
 
 /// `{"index": {"a": {"b": 1}}}` as `a.b` and 1.
 fn flatten(value: &Value, path: &str, out: &mut Map<String, Value>) {
+    flatten_with(value, path, &mut |path, value| {
+        out.insert(path.strip_prefix("index.").unwrap_or(path).to_string(), value.clone());
+    });
+}
+
+fn flatten_with(value: &Value, path: &str, add: &mut impl FnMut(&str, &Value)) {
     match value {
         Value::Object(inner) => {
             for (name, value) in inner {
                 let path = if path.is_empty() { name.clone() } else { format!("{path}.{name}") };
-                flatten(value, &path, out);
+                flatten_with(value, &path, add);
             }
         }
-        value => {
-            out.insert(path.strip_prefix("index.").unwrap_or(path).to_string(), value.clone());
-        }
+        value => add(path, value),
     }
+}
+
+/// `{"index": {"a": {"b": 1}}}` as `index.a.b` and 1, for those who tell
+/// apart what is named in full and what is not.
+pub(super) fn flatten_in_full(settings: &Value) -> Map<String, Value> {
+    let mut out = Map::new();
+    flatten_with(settings, "", &mut |path, value| {
+        out.insert(path.to_string(), value.clone());
+    });
+    out
 }
 
 fn unknown(name: &str) -> Error {
@@ -234,6 +258,10 @@ pub(crate) fn apply(config: &mut IndexConfig, settings: &Value) -> Result<()> {
             }
             "mode" if text != "standard" => {
                 return Err(Error::invalid(format!("[index.mode={text}] is not supported yet")));
+            }
+            "mapping.source.mode" => check_source_mode(&text)?,
+            "mapping.synthetic_source_keep" if text.eq_ignore_ascii_case("all") => {
+                return Err(Error::invalid(format!("index.{name} can't be set to [all]")));
             }
             name if is_among(NOT_YET, name) && text != "false" => {
                 return Err(Error::invalid(format!("setting [index.{name}] is not supported yet")));

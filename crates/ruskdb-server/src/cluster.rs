@@ -38,13 +38,77 @@ const CREATES_INDEXES: &str = "action.auto_create_index";
 /// The settings that do something, with their defaults.
 pub const DEFAULTS: &[(&str, &str)] = &[(CREATES_INDEXES, "true"), (REQUIRES_NAME, "true")];
 
-/// About where shards are and how they are moved. There are none to move, so
-/// these are kept for clients that set them around maintenance, and change
-/// nothing.
-const IDLE: &[&str] = &["cluster.routing.allocation.", "cluster.routing.rebalance.", "indices.recovery."];
+/// Settings and groups of settings that are kept for clients that set them,
+/// and change nothing: what they are about does not exist here (shards that
+/// move, a master, copies made by nodes), is bounded by the node itself
+/// (memory), or is a choice between ways to the same result.
+const IDLE: &[&str] = &[
+    "cluster.auto_shrink_voting_configuration",
+    "cluster.info.update.",
+    "cluster.max_shards_per_node",
+    "cluster.max_shards_per_node.frozen",
+    "cluster.no_master_block",
+    "cluster.persistent_tasks.allocation.",
+    "cluster.routing.",
+    "cluster.service.slow_master_task_logging_threshold",
+    "cluster.service.slow_task_logging_threshold",
+    "indices.breaker.",
+    "indices.mapping.dynamic_timeout",
+    "indices.mapping.max_in_flight_updates",
+    "indices.recovery.",
+    "logger.",
+    "network.breaker.",
+    "search.aggs.rewrite_to_filter_by_filter",
+    "search.low_level_cancellation",
+    "search.query_phase_parallel_collection_enabled",
+    "search.worker_threads_enabled",
+];
+
+/// What may be allowed or not elsewhere, and always is here.
+const ALLOWED: &[&str] = &["search.allow_expensive_queries", "search.default_allow_partial_results"];
+
+/// Settings that Elasticsearch has and that would change what users get.
+const NOT_YET: &[&str] = &[
+    "action.",
+    "cluster.blocks.",
+    "cluster.remote.",
+    "data_stream.",
+    "data_streams.",
+    "indices.",
+    "ingest.",
+    "repositories.",
+    "script.",
+    "search.",
+    "slm.",
+    "snapshot.",
+    "synonyms.",
+    "xpack.",
+];
+
+/// What a node is told when it is started, there and here.
+const AT_START: &[&str] = &[
+    "bootstrap.",
+    "cluster.initial_master_nodes",
+    "cluster.name",
+    "discovery.",
+    "gateway.",
+    "http.",
+    "network.",
+    "node.",
+    "path.",
+    "thread_pool.",
+    "transport.",
+];
+
+const LEVELS: &[&str] = &["off", "fatal", "error", "warn", "info", "debug", "trace", "all"];
 
 /// Index patterns one setting may have.
 const MAX_PATTERNS: usize = 1000;
+
+/// Whether a name is one of these, or in one of these groups.
+fn is_among(name: &str, known: &[&str]) -> bool {
+    known.iter().any(|known| *known == name || (known.ends_with('.') && name.starts_with(known)))
+}
 
 fn check(kind: &str, name: &str, value: &str) -> Result<()> {
     let is_flag = matches!(value, "true" | "false");
@@ -58,8 +122,16 @@ fn check(kind: &str, name: &str, value: &str) -> Result<()> {
             Err(Error::invalid(format!("[{name}] takes at most {MAX_PATTERNS} patterns")))
         }
         CREATES_INDEXES => Ok(()),
-        "cluster.name" => Err(Error::invalid(format!("{kind} setting [{name}], not dynamically updateable"))),
-        _ if IDLE.iter().any(|group| name.starts_with(group)) => Ok(()),
+        _ if name.starts_with("logger.") && !LEVELS.contains(&value.to_ascii_lowercase().as_str()) => {
+            Err(Error::invalid(format!("Unknown level constant [{}].", value.to_uppercase())))
+        }
+        _ if is_among(name, IDLE) || (value == "true" && ALLOWED.contains(&name)) => Ok(()),
+        _ if is_among(name, NOT_YET) => {
+            Err(Error::invalid(format!("{kind} setting [{name}] is not supported yet")))
+        }
+        _ if is_among(name, AT_START) => {
+            Err(Error::invalid(format!("{kind} setting [{name}], not dynamically updateable")))
+        }
         _ => Err(Error::invalid(format!("{kind} setting [{name}], not recognized"))),
     }
 }
@@ -222,13 +294,22 @@ mod tests {
         );
         make(&mut settings, &read(json!({ "cluster.*": null })).unwrap());
         assert_eq!(settings.len(), 1);
-        for bad in [
-            json!({ "cluster.name": "x" }),
-            json!({ "colour": 1 }),
-            json!({ "action.destructive_requires_name": 1 }),
-            json!(1),
+        for (bad, reason) in [
+            (json!({ "cluster.name": "x" }), "not dynamically updateable"),
+            (json!({ "colour": 1 }), "not recognized"),
+            (json!({ "indices.breakers": 1 }), "not supported yet"),
+            (json!({ "search": { "max_buckets": 3 } }), "not supported yet"),
+            (json!({ "search.default_allow_partial_results": false }), "not supported yet"),
+            (json!({ "action.destructive_requires_name": 1 }), "Failed to parse"),
+            (json!({ "logger.a": "loud" }), "[LOUD]"),
+            (json!(1), "must be an object"),
         ] {
-            assert!(read(bad.clone()).is_err(), "{bad}");
+            let error = read(bad.clone()).unwrap_err().to_string();
+            assert!(error.contains(reason), "{bad}: {error}");
         }
+        let without_effect = json!({
+            "logger.a": "DEBUG", "indices.breaker.total.limit": "70%", "search.default_allow_partial_results": true,
+        });
+        read(without_effect).unwrap();
     }
 }

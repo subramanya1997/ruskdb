@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use ruskdb_common::{Error, Problem, Result};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::Manifest;
 use crate::aliases::{Member, invalid_alias};
@@ -34,6 +35,22 @@ impl Backing {
     }
 }
 
+/// What the next indexes of a stream get whatever its template says.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Own {
+    /// By their full names.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub settings: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mappings: Option<Value>,
+}
+
+impl Own {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Stream {
     /// Made up when it is created. Tells it from the next of that name.
@@ -49,6 +66,8 @@ pub struct Stream {
     /// Whether the next document goes to a new index.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub rollover_on_write: bool,
+    #[serde(default, skip_serializing_if = "Own::is_empty")]
+    pub own: Own,
 }
 
 impl Stream {
@@ -311,6 +330,7 @@ mod tests {
             hidden: false,
             allow_custom_routing: false,
             rollover_on_write: false,
+            own: Own::default(),
         }
     }
 
@@ -333,6 +353,11 @@ mod tests {
         assert_eq!(logs.indexes, [backing(0), backing(1), backing(3)]);
         assert_eq!((logs.generation, logs.rollover_on_write, logs.last()), (9, false, &backing(3)));
 
+        let own = Own {
+            settings: [("index.refresh_interval".to_string(), "9s".to_string())].into(),
+            mappings: Some(serde_json::json!({ "dynamic": false })),
+        };
+        streams.change("logs", |stream| stream.own = own).unwrap();
         streams.create("metrics", Stream { hidden: true, ..stream(8) }).unwrap();
         for (expression, hidden, found, missing) in [
             ("logs,metrics,x", false, "logs metrics", "x"),

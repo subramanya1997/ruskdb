@@ -4,7 +4,6 @@ mod options;
 mod params;
 pub(crate) mod parse;
 mod sort;
-mod source;
 
 use std::time::Duration;
 
@@ -14,8 +13,8 @@ use serde_json::Value;
 pub use options::{Collapse, FieldAsked, InnerHits, PointInTime, Rescore, ScoreMode, Slice, StoredFields};
 pub use params::Params;
 pub use parse::time_value;
+pub use ruskdb_common::SourceFilter;
 pub use sort::{Missing, Mode, NumericType, SortKey};
-pub use source::SourceFilter;
 
 use parse::{flag, float, int, parsing, token, unknown_key};
 
@@ -82,6 +81,8 @@ pub struct SearchRequest {
     /// The request says itself whether to return the source.
     pub source_asked: bool,
     pub stored_fields: Option<StoredFields>,
+    /// Show sources in the form of synthetic ones, however they are kept.
+    pub force_synthetic_source: bool,
     pub fields: Vec<FieldAsked>,
     pub docvalue_fields: Vec<FieldAsked>,
     /// Whether to return all that is known about a document besides its JSON,
@@ -143,6 +144,7 @@ impl Default for SearchRequest {
             source_filter: None,
             source_asked: false,
             stored_fields: None,
+            force_synthetic_source: false,
             fields: Vec::new(),
             docvalue_fields: Vec::new(),
             about: false,
@@ -317,7 +319,7 @@ impl SearchRequest {
     pub fn returns_source(&self) -> bool {
         match self.stored_fields {
             None => self.include_source,
-            Some(StoredFields::Named { source: true }) => true,
+            Some(StoredFields::Named { source: true, .. }) => true,
             _ => self.source_asked && self.include_source,
         }
     }

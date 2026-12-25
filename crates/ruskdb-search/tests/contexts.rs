@@ -188,9 +188,9 @@ async fn contexts_end() {
     assert_eq!((gone.status, gone.kind), (404, "search_context_missing_exception"));
 
     // Time runs out.
-    let short = Some(Duration::from_millis(1));
+    let short = Some(Duration::from_secs(1));
     let (id, _) = node.search.open_point_in_time("whole", short, None).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
     assert!(node.search("", json!({ "pit": { "id": id } })).await.is_err());
 
     // An index of the same name is another index.

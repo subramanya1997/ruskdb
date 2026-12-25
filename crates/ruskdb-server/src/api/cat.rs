@@ -12,12 +12,13 @@ use serde_json::Value;
 
 use self::table::{Cell, Column, Table, help};
 use super::cluster::{CLUSTER_NAME, ROLES, health_status};
+use super::nodes::is_selected;
 use super::options::{Params, expand, flag, strict_flag};
 use super::stats::Wanted;
 use super::{ApiResult, settings, shards};
-use crate::Node;
 use crate::counters::{Count, Tally};
 use crate::tasks::Record;
+use crate::{Node, machine};
 
 type Columns = &'static [(&'static str, &'static str, &'static str)];
 
@@ -630,6 +631,10 @@ pub(super) async fn component_templates_called(
     show(&params, &headers, columns(COMPONENT_TEMPLATES), rows).await
 }
 
+fn size(bytes: Option<u64>) -> Cell {
+    bytes.map_or(Cell::Empty, Cell::Size)
+}
+
 const NODES: Columns = &[
     ("id", "id,nodeId", "made up when the node started"),
     ("pid", "p", "id of its process"),
@@ -637,6 +642,10 @@ const NODES: Columns = &[
     ("port", "po", "port clients reach it at"),
     ("http_address", "http", "address and port clients reach it at"),
     ("version", "v", "version of RuskDB"),
+    ("disk.total", "dt,diskTotal", "size of the disk it works on"),
+    ("disk.used", "du,diskUsed", "space taken there, by whatever it is"),
+    ("disk.avail", "d,da,disk,diskAvail", "space it may still take there"),
+    ("disk.used_percent", "dup,diskUsedPercent", "how much of that disk is taken"),
     ("heap.percent", "hp,heapPercent", "+always empty: there is no heap of a fixed size"),
     ("ram.percent", "rp,ramPercent", "+how much of the memory of the machine is in use"),
     ("cpu", "", "+always empty: it is not measured"),
@@ -658,7 +667,8 @@ pub(super) async fn nodes(
     all.extend(statistics_columns(false));
     let rows = async || {
         let who = &node.identity;
-        let machine = crate::machine::look();
+        let machine = machine::look();
+        let disk = machine::disk(&node.config.ingest.data_dir);
         let id = match strict_flag(&params, "full_id")?.unwrap_or(false) {
             true => who.id.clone(),
             false => who.id.chars().take(4).collect(),
@@ -671,6 +681,10 @@ pub(super) async fn nodes(
             port(&node).into(),
             who.http_address.as_deref().into(),
             env!("CARGO_PKG_VERSION").into(),
+            size(disk.map(|disk| disk.total)),
+            size(disk.map(|disk| disk.used())),
+            size(disk.map(|disk| disk.available)),
+            disk.map(|disk| format!("{:.2}", 100.0 * disk.used() as f64 / disk.total.max(1) as f64)).into(),
             Cell::Empty,
             machine.memory.map(|memory| memory.used_percent()).into(),
             Cell::Empty,
@@ -767,10 +781,13 @@ pub(super) async fn master(
 
 const ALLOCATION: Columns = &[
     ("shards", "s", "+shards this node answers for: all there are"),
+    ("shards.undesired", "", "+always 0: none belongs elsewhere"),
+    ("write_load.forecast", "wlf,writeLoadForecast", "+always 0: none is made"),
+    ("disk.indices.forecast", "dif,diskIndicesForecast", "+the same as disk.indices: none is made"),
     ("disk.indices", "di,diskIndices", "+what they take in the bucket"),
-    ("disk.used", "du,diskUsed", "+what copies of splits take on the disk of the node"),
-    ("disk.avail", "da,diskAvail", "+how much more they may take"),
-    ("disk.total", "dt,diskTotal", "+how much they may take together"),
+    ("disk.used", "du,diskUsed", "+space taken on the disk of the node, by whatever it is"),
+    ("disk.avail", "da,diskAvail", "+space the node may still take there"),
+    ("disk.total", "dt,diskTotal", "+size of that disk"),
     ("disk.percent", "dp,diskPercent", "+how much of that is used"),
     ("host", "h", "+name of its machine"),
     ("ip", "", "+its address"),
@@ -779,23 +796,36 @@ const ALLOCATION: Columns = &[
 ];
 
 pub(super) async fn allocation(
+    node: State<Node>,
+    params: Query<Params>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    allocation_of(node, Path("_all".into()), params, headers).await
+}
+
+pub(super) async fn allocation_of(
     State(node): State<Node>,
+    Path(nodes): Path<String>,
     Query(params): Query<Params>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
     let rows = async || {
+        if !is_selected(&node, &nodes) {
+            return Ok(Vec::new());
+        }
         let all: Tally = node.tally_all().await?;
         let who = &node.identity;
-        let disk = node.config.search.split_cache.as_ref();
-        let disk = disk.map(|cache| (cache.stats().bytes, cache.max_bytes()));
-        let size = |bytes: Option<u64>| bytes.map_or(Cell::Empty, Cell::Size);
+        let disk = machine::disk(&node.config.ingest.data_dir);
         Ok(vec![vec![
             all[Count::Shards].into(),
+            0u64.into(),
+            "0.0".to_string().into(),
             Cell::Size(all[Count::Bytes]),
-            size(disk.map(|(used, _)| used)),
-            size(disk.map(|(used, most)| most.saturating_sub(used))),
-            size(disk.map(|(_, most)| most)),
-            disk.map(|(used, most)| used * 100 / most.max(1)).into(),
+            Cell::Size(all[Count::Bytes]),
+            size(disk.map(|disk| disk.used())),
+            size(disk.map(|disk| disk.available)),
+            size(disk.map(|disk| disk.total)),
+            disk.map(|disk| disk.used() * 100 / disk.total.max(1)).into(),
             who.host.clone().into(),
             who.ip().into(),
             who.name.clone().into(),
@@ -954,10 +984,13 @@ pub(super) async fn plugins(Query(params): Query<Params>, headers: HeaderMap) ->
 
 /// `GET /_cat`: which tables there are.
 pub(super) async fn list() -> Response {
-    const TABLES: &str = "/_cat/aliases\n/_cat/aliases/{alias}\n/_cat/allocation\n/_cat/component_templates\n\
-        /_cat/count\n/_cat/count/{index}\n/_cat/fielddata\n/_cat/health\n/_cat/indices\n/_cat/indices/{index}\n\
-        /_cat/master\n/_cat/nodeattrs\n/_cat/nodes\n/_cat/pending_tasks\n/_cat/plugins\n/_cat/recovery\n/_cat/recovery/{index}\n/_cat/segments\n\
-        /_cat/segments/{index}\n/_cat/shards\n/_cat/shards/{index}\n/_cat/tasks\n/_cat/templates\n/_cat/templates/{name}\n";
+    const TABLES: &str = "\
+        /_cat/aliases\n/_cat/aliases/{alias}\n/_cat/allocation\n/_cat/allocation/{nodes}\n\
+        /_cat/component_templates\n/_cat/count\n/_cat/count/{index}\n/_cat/fielddata\n/_cat/health\n\
+        /_cat/indices\n/_cat/indices/{index}\n/_cat/master\n/_cat/nodeattrs\n/_cat/nodes\n\
+        /_cat/pending_tasks\n/_cat/plugins\n/_cat/recovery\n/_cat/recovery/{index}\n/_cat/segments\n\
+        /_cat/segments/{index}\n/_cat/shards\n/_cat/shards/{index}\n/_cat/tasks\n/_cat/templates\n\
+        /_cat/templates/{name}\n";
     ([(header::CONTENT_TYPE, "text/plain; charset=UTF-8")], TABLES).into_response()
 }
 

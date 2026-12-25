@@ -765,3 +765,290 @@ async fn a_profile_tells_what_took_how_long() {
     assert_eq!((&plain["hits"], &plain["aggregations"]), (&answer["hits"], &answer["aggregations"]));
     assert!(plain.get("profile").is_none());
 }
+
+#[tokio::test]
+async fn the_words_of_a_document_are_told_with_where_they_are() {
+    let api = Api::new();
+    let properties = json!({
+        "t": { "type": "text", "term_vector": "with_positions_offsets",
+               "fields": { "k": { "type": "keyword" }, "e": { "type": "text", "analyzer": "english" } } },
+        "u": { "type": "text" },
+        "n": { "type": "integer" },
+        "p": { "type": "text", "analyzer": "pairs" },
+    });
+    let mut body = mapping(properties);
+    body["settings"]["analysis"] = json!({
+        "filter": { "pairs": { "type": "shingle" } },
+        "analyzer": { "pairs": { "tokenizer": "standard", "filter": ["pairs"] } },
+    });
+    api.create("v", body).await;
+    let first = json!({ "t": ["The 🦊 fox", "fox foxes"], "u": "something else", "n": 5, "p": "a b" });
+    api.fill("v", &[vec![first], vec![json!({ "t": "a fox" }), json!({ "t": "a a dog" })]]).await;
+
+    let answer = api.ok("GET", "/v/_termvectors/0?term_statistics=true", Value::Null).await;
+    assert_eq!(
+        (&answer["found"], &answer["_version"], &answer["_id"]),
+        (&json!(true), &json!(1), &json!("0"))
+    );
+    // Offsets count as Java does, and there is room between two values.
+    let fox = json!({
+        "doc_freq": 2, "ttf": 3, "term_freq": 2,
+        "tokens": [
+            { "position": 2, "start_offset": 7, "end_offset": 10 },
+            { "position": 103, "start_offset": 11, "end_offset": 14 },
+        ],
+    });
+    let fields = answer["term_vectors"].as_object().unwrap();
+    assert_eq!(fields.keys().collect::<Vec<_>>(), ["t"]);
+    assert_eq!(fields["t"]["terms"]["fox"], fox, "{answer}");
+    let statistics = json!({ "doc_count": 3, "sum_doc_freq": 8, "sum_ttf": 10 });
+    assert_eq!(fields["t"]["field_statistics"], statistics, "{answer}");
+
+    // Others are taken apart when they are asked for.
+    let body = json!({
+        "fields": ["t.*", "u", "n", "nothing"], "offsets": false, "field_statistics": false,
+        "per_field_analyzer": { "u": "keyword" },
+    });
+    let answer = api.ok("POST", "/v/_termvectors/0", body).await;
+    let wanted = json!({
+        "t.e": { "terms": {
+            "🦊": { "term_freq": 1, "tokens": [{ "position": 1 }] },
+            "fox": { "term_freq": 3, "tokens": [{ "position": 2 }, { "position": 103 }, { "position": 104 }] },
+        } },
+        "t.k": { "terms": {
+            "The 🦊 fox": { "term_freq": 1, "tokens": [{ "position": 0 }] },
+            "fox foxes": { "term_freq": 1, "tokens": [{ "position": 1 }] },
+        } },
+        "u": { "terms": { "something else": { "term_freq": 1, "tokens": [{ "position": 0 }] } } },
+    });
+    assert_eq!(answer["term_vectors"], wanted, "{answer}");
+
+    // The words that tell most of a document that is not in the index.
+    let body = json!({
+        "doc": { "t": "a dog dog fox wolf" }, "fields": ["t"], "offsets": false, "positions": false,
+        "filter": { "max_num_terms": 2 },
+    });
+    let answer = api.ok("POST", "/v/_termvectors", body).await;
+    assert!(answer.get("_id").is_none() && answer["found"] == true, "{answer}");
+    let terms = answer["term_vectors"]["t"]["terms"].as_object().unwrap();
+    assert_eq!(terms.keys().collect::<Vec<_>>(), ["a", "dog"]);
+    let score = 2.0 * (1.0 + (4.0f64 / 2.0).ln());
+    assert!((terms["dog"]["score"].as_f64().unwrap() - score).abs() < 1e-5, "{answer}");
+
+    let body = json!({
+        "docs": [{ "_id": "1" }, { "_id": "9" }, { "_index": "none", "_id": "1" }, { "_id": "1", "version": 7 }],
+        "parameters": { "positions": false, "offsets": false, "field_statistics": false },
+    });
+    let answer = api.ok("POST", "/v/_mtermvectors", body).await;
+    let words = json!({ "t": { "terms": { "a": { "term_freq": 1 }, "fox": { "term_freq": 1 } } } });
+    assert_eq!(answer["docs"][0]["term_vectors"], words, "{answer}");
+    assert_eq!(answer["docs"][1]["found"], false);
+    assert_eq!(answer["docs"][2]["error"]["type"], "index_not_found_exception");
+    assert_eq!(answer["docs"][3]["error"]["type"], "version_conflict_engine_exception");
+
+    for (path, body, reason) in [
+        ("/v/_termvectors", json!({}), "id or doc is missing"),
+        ("/v/_termvectors/0", json!({ "doc": {} }), "but not both"),
+        ("/v/_termvectors/0", json!({ "filter": 3 }), "[filter] must be an object"),
+        ("/v/_termvectors/0", json!({ "filter": { "foo": 3 } }), "[foo] is not valid for filter"),
+        ("/v/_termvectors/0", json!({ "foo": 3 }), "unknown field [foo]"),
+        ("/v/_termvectors/0", json!({ "fields": ["p"] }), "[p] are not supported yet"),
+        ("/v/_termvectors/0?foo=1", json!({}), "unrecognized parameter: [foo]"),
+        ("/_mtermvectors", json!({ "ids": ["1"] }), "index is missing"),
+        ("/v/_mtermvectors", json!({}), "no documents requested"),
+    ] {
+        let (status, why) = api.refusal("POST", path, body.clone()).await;
+        assert!(status == 400 && why.contains(reason), "{path} {body}: {status} {why}");
+    }
+
+    // Without the source they are those of values that are stored by
+    // themselves.
+    let kept = |more: Value| {
+        let mut field = json!({ "type": "text" });
+        field.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        field
+    };
+    let vector = json!({ "term_vector": "yes" });
+    let sub = json!({ "store": true, "fields": { "k": kept(json!({})), "v": kept(vector.clone()) } });
+    let fields = json!({ "a": kept(vector), "b": kept(json!({})), "s": kept(sub) });
+    let document = json!({ "a": "red", "b": "red fox", "s": "blue fox" });
+    for (index, source) in [("none", json!({ "enabled": false })), ("part", json!({ "excludes": ["*"] }))] {
+        api.create(index, json!({ "mappings": { "_source": source, "properties": fields } })).await;
+        api.fill(index, &[vec![document.clone()]]).await;
+        let path = format!("/{index}/_termvectors/0?fields=");
+        for (named, wanted) in [("b,s", ["s"]), ("s.*", ["s.v"])] {
+            let answer = api.ok("GET", &format!("{path}{named}"), Value::Null).await;
+            let vectors = answer["term_vectors"].as_object().unwrap();
+            assert!(answer["found"] == true && vectors.keys().eq(&wanted), "{named}: {answer}");
+            assert!(vectors.values().all(|field| field["terms"]["blue"]["term_freq"] == 1), "{answer}");
+        }
+        let (status, why) = api.refusal("GET", &format!("{path}a"), Value::Null).await;
+        assert!(status == 400 && why.contains("term vectors of [a]"), "{why}");
+    }
+}
+
+#[tokio::test]
+async fn rankings_are_judged_by_ratings() {
+    let api = Api::new();
+    let of = |n: i64| json!({ "n": n, "t": if n < 3 { "low" } else { "high" } });
+    let documents: Vec<Value> = (0..5).map(of).collect();
+    api.index("r", json!({ "n": { "type": "long" }, "t": { "type": "text" } }), &documents).await;
+    api.ok("PUT", "/r/_alias/other", Value::Null).await;
+    let rating = |id: &str, rating: i64| json!({ "_index": "r", "_id": id, "rating": rating });
+    let ratings = json!([rating("0", 1), rating("2", 3), rating("4", 2)]);
+    let body = json!({
+        "requests": [
+            { "id": "all", "ratings": ratings, "summary_fields": ["n"],
+              "request": { "sort": ["n"], "size": 1 } },
+            { "id": "some", "ratings": ratings, "template_id": "word", "params": { "w": "high" } },
+            { "id": "broken", "ratings": [], "request": { "sort": ["nothing"] } },
+        ],
+        "templates": [{ "id": "word", "template": { "source": { "query": { "match": { "t": "{{w}}" } } } } }],
+        "metric": { "precision": { "k": 4 } },
+    });
+    for path in ["/r/_rank_eval", "/other/_rank_eval", "/_rank_eval?search_type=query_then_fetch"] {
+        let answer = api.ok("POST", path, body.clone()).await;
+        // As many hits as the metric looks at, and what they are rated.
+        let all = &answer["details"]["all"];
+        let ids = |list: &Value, id: &dyn Fn(&Value) -> Value| -> Value {
+            list.as_array().unwrap().iter().map(id).collect()
+        };
+        let hits = ids(&all["hits"], &|hit| json!([hit["hit"]["_id"], hit["rating"], hit["hit"]["_source"]]));
+        let wanted = json!([["0", 1, { "n": 0 }], ["1", null, { "n": 1 }], ["2", 3, { "n": 2 }], ["3", null, { "n": 3 }]]);
+        assert_eq!(hits, wanted, "{answer}");
+        assert_eq!(
+            all["unrated_docs"],
+            json!([{ "_index": "r", "_id": "1" }, { "_index": "r", "_id": "3" }])
+        );
+        let details = json!({ "precision": { "docs_retrieved": 4, "relevant_docs_retrieved": 2 } });
+        assert_eq!((&all["metric_score"], &all["metric_details"]), (&json!(0.5), &details));
+        assert!(answer["details"]["some"]["hits"][0]["hit"].get("_source").is_none(), "{answer}");
+        assert_eq!(answer["metric_score"], 0.5);
+        // What fails does so by itself.
+        let reasons = answer["failures"]["broken"]["error"]["root_cause"].to_string();
+        assert!(reasons.contains("No mapping found for [nothing]"), "{answer}");
+    }
+    let refused = |requests: Value, metric: Value| json!({ "requests": requests, "metric": metric });
+    let one = |request: Value| json!([{ "id": "q", "request": request, "ratings": [] }]);
+    for (body, reason) in [
+        (refused(json!([]), json!({ "dcg": {} })), "at least one search"),
+        (refused(one(json!({ "aggs": {} })), json!({ "dcg": {} })), "should not contain aggregations"),
+        (refused(one(json!({ "explain": true })), json!({ "dcg": {} })), "should not use explain"),
+        (refused(one(json!({})), json!({ "foo": {} })), "unknown field [foo]"),
+        (refused(json!([{ "id": "q", "ratings": [] }]), json!({ "dcg": {} })), "[template_id]"),
+        (json!({ "requests": one(json!({})) }), "Required [metric]"),
+    ] {
+        let (status, answer) = api.refused("/r/_rank_eval", body.clone()).await;
+        assert!(status == 400 && answer.to_string().contains(reason), "{body}: {answer}");
+    }
+}
+
+#[tokio::test]
+async fn searches_are_filled_in_from_templates() {
+    let api = Api::new();
+    let documents: Vec<Value> = ["one", "two", "say \"two\""].map(|t| json!({ "t": t })).to_vec();
+    api.index("s", json!({ "t": { "type": "text" } }), &documents).await;
+    let template =
+        json!({ "query": { "match": { "t": "{{word}}" } }, "size": "{{size}}{{^size}}5{{/size}}" });
+    let filled = |params: Value| json!({ "source": template, "params": params });
+    let answer = api.ok("POST", "/_render/template", filled(json!({ "word": "a \"b\"" }))).await;
+    assert_eq!(answer["template_output"], json!({ "query": { "match": { "t": "a \"b\"" } }, "size": "5" }));
+
+    let mut body = filled(json!({ "word": "two", "size": 1 }));
+    let answer = api.search("/s/_search/template", body.clone()).await;
+    assert_eq!((&answer["hits"]["total"]["value"], hits(&answer).len()), (&json!(2), 1), "{answer}");
+    // The same request with other parameters is another one, also for the
+    // cache, and options may stand next to the template.
+    body["params"]["word"] = "one".into();
+    body["explain"] = true.into();
+    let answer = api.search("/_search/template", body.clone()).await;
+    assert_eq!(ids(&answer), ["0"]);
+    assert!(hits(&answer)[0]["_explanation"].is_object());
+    let answer = api.search("/_search/template?explain=false", body.clone()).await;
+    assert!(hits(&answer)[0].get("_explanation").is_none());
+
+    let broken = json!({ "source": "{\"query\": {", "params": {} });
+    let unclosed = json!({ "source": "{\"a\": \"{{{word}}\"}" });
+    let stored = json!({ "id": "nothing" });
+    let lines: String =
+        [&body, &broken, &unclosed, &stored].iter().map(|body| format!("{{}}\n{body}\n")).collect();
+    let answer = api.ok("POST", "/s/_msearch/template", lines.into()).await;
+    let of = |n: usize| &answer["responses"][n];
+    assert_eq!(ids(of(0)), ["0"], "{answer}");
+    let causes: Vec<_> =
+        (1..4).map(|n| (&of(n)["status"], &of(n)["error"]["root_cause"][0]["type"])).collect();
+    let wanted = [
+        (&json!(400), &json!("x_content_e_o_f_exception")),
+        (&json!(400), &json!("script_exception")),
+        (&json!(404), &json!("resource_not_found_exception")),
+    ];
+    assert_eq!(causes, wanted, "{answer}");
+    assert_eq!(of(1)["error"]["reason"], "[1:12] Unexpected end of file");
+
+    for (path, body, reason) in [
+        ("/s/_search/template", json!({ "source": "" }), "template is missing"),
+        ("/s/_msearch/template", json!("{}\n{\"params\": {}}\n"), "template is missing"),
+        ("/s/_search/template?size=3", body, "unrecognized parameter: [size]"),
+        ("/s/_search/template", json!({ "source": "{{x}}" }), "must become an object"),
+        ("/_render/template", json!({ "source": "{}", "foo": 1 }), "unknown field [foo]"),
+        ("/_render/template", Value::Null, "request body or source parameter is required"),
+    ] {
+        let (status, why) = api.refusal("POST", path, body).await;
+        assert!(status == 400 && why.contains(reason), "{path}: {status} {why}");
+    }
+}
+
+#[tokio::test]
+async fn templates_are_called_by_name() {
+    let api = Api::new();
+    let documents: Vec<Value> = ["one", "two"].map(|t| json!({ "t": t })).to_vec();
+    api.index("s", json!({ "t": { "type": "text" } }), &documents).await;
+    let template = |source: Value| json!({ "script": { "lang": "mustache", "source": source } });
+    let by_word = json!({ "query": { "match": { "t": "{{word}}" } } });
+    api.ok("PUT", "/_scripts/by-word", template(by_word.clone())).await;
+    api.ok("PUT", "/_scripts/sum", json!({ "script": { "lang": "painless", "source": "1 + 1" } })).await;
+
+    let word = |word: &str| json!({ "word": word });
+    let filled = |word: &str| json!({ "query": { "match": { "t": word } } });
+    let body = json!({ "id": "by-word", "params": word("two") });
+    assert_eq!(ids(&api.search("/s/_search/template", body.clone()).await), ["1"]);
+    assert_eq!(api.ok("POST", "/_render/template", body.clone()).await["template_output"], filled("two"));
+    // The name in the URL goes before anything in the body, and there a
+    // template goes before a name.
+    let both = json!({ "id": "nothing", "source": { "size": 1 }, "params": word("one") });
+    let answer = api.ok("POST", "/_render/template/by-word", both.clone()).await;
+    assert_eq!(answer["template_output"], filled("one"));
+    assert_eq!(api.ok("POST", "/_render/template", both).await["template_output"], json!({ "size": 1 }));
+
+    let bodies = [
+        body,
+        json!({ "id": "nothing" }),
+        json!({ "id": "by-word", "params": word("one") }),
+        json!({ "id": "sum" }),
+    ];
+    let lines: String = bodies.iter().map(|body| format!("{{}}\n{body}\n")).collect();
+    let answer = api.ok("POST", "/s/_msearch/template", lines.into()).await;
+    let of = |n: usize| &answer["responses"][n];
+    assert_eq!([ids(of(0)), ids(of(2))], [["1"], ["0"]], "{answer}");
+    assert_eq!((&of(1)["status"], &of(3)["status"]), (&json!(404), &json!(400)), "{answer}");
+    assert_eq!(of(1)["error"]["reason"], "unable to find script [nothing] in cluster state");
+
+    let ranking = |id: &str| {
+        json!({
+            "requests": [{ "id": "q", "template_id": "t", "params": word("two"),
+                           "ratings": [{ "_index": "s", "_id": "1", "rating": 1 }] }],
+            "templates": [{ "id": "t", "template": { "id": id } }],
+            "metric": { "precision": {} },
+        })
+    };
+    assert_eq!(api.ok("POST", "/s/_rank_eval", ranking("by-word")).await["metric_score"], 1.0);
+    assert_eq!(api.refused("/s/_rank_eval", ranking("nothing")).await.0, 404);
+
+    // A template that has been replaced or removed is not used any more.
+    api.ok("PUT", "/_scripts/by-word", template(json!({ "size": 0 }))).await;
+    let call = json!({ "id": "by-word", "params": word("two") });
+    let answer = api.search("/s/_search/template", call.clone()).await;
+    assert_eq!((&answer["hits"]["total"]["value"], hits(&answer).len()), (&json!(2), 0));
+    api.ok("DELETE", "/_scripts/by-word", Value::Null).await;
+    assert_eq!(api.refused("/s/_search/template", call).await.0, 404);
+}

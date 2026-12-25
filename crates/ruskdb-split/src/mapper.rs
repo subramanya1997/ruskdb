@@ -6,20 +6,20 @@ use std::ops::Bound;
 
 use ruskdb_analysis::{Analyzer, Expansion, Registry, TantivyAnalyzer};
 use ruskdb_common::{
-    Error, FieldMapping, FieldType, IndexConfig, Kind, Leaf, Part, Problem, Result, Routing, TIMESTAMP,
-    java_text, mapping_error,
+    Error, FieldMapping, FieldType, IndexConfig, KeptSource, Kind, Leaf, Part, Problem, Result, Routing,
+    TIMESTAMP, java_text, mapping_error,
 };
 use ruskdb_dates::{DateError, DateFormat};
 use serde_json::Value;
 use tantivy::schema::{
     BytesOptions, DateOptions, DateTimePrecision, FAST, Field, INDEXED, IndexRecordOption, IpAddrOptions,
-    NumericOptions, STORED, STRING, Schema, SchemaBuilder, TEXT, TextFieldIndexing, TextOptions,
+    NumericOptions, STORED, STRING, Schema, SchemaBuilder, TEXT, TextFieldIndexing, TextOptions, Value as _,
 };
 use tantivy::store::{Compressor, ZstdCompressor};
 use tantivy::tokenizer::TokenizerManager;
 use tantivy::{IndexSettings, TantivyDocument};
 
-use crate::document::Tree;
+use crate::document::{Node, Tree};
 use crate::infer::{as_problem, check_templates};
 use crate::numbers::{IGNORED_FIELD, PLACE_FIELD, ROUTING_FIELD};
 use crate::values::{DATE_FORMAT, DATE_NANOS_FORMAT, Reading, Scalar};
@@ -55,6 +55,10 @@ pub struct MappedField {
     pub fast: bool,
     /// Whether a document that has any value is to be known by it.
     pub kept: bool,
+    /// Whether its values are to be stored, to be returned by themselves.
+    pub stored: bool,
+    /// Whether they are held apart, as the source may not have them.
+    pub(crate) held_apart: bool,
     /// For what a `search_as_you_type` field brings along: what it finds of
     /// that field's words.
     pub part: Option<Part>,
@@ -73,6 +77,11 @@ pub struct MappedField {
     search_quote_analyzer: Option<Analyzer>,
     /// For keywords.
     pub(crate) normalizer: Option<Analyzer>,
+    /// For keywords: whether a synthetic source has the values as they were
+    /// given, and not as the normalizer made them.
+    pub(crate) keeps_original: bool,
+    /// The fields that get a copy of the values.
+    copy_to: Vec<String>,
 }
 
 impl MappedField {
@@ -109,6 +118,10 @@ impl MappedField {
         let Some(analyzer) = &self.index_analyzer else { return Ok(0) };
         let count = analyzer.count(text, self.counts_gaps).map_err(|why| why.to_string())?;
         i32::try_from(count).map(i64::from).map_err(|_| "too many words to count".into())
+    }
+
+    pub(crate) fn copies(&self) -> impl Iterator<Item = &str> {
+        self.copy_to.iter().map(String::as_str)
     }
 
     /// How the values are read.
@@ -152,6 +165,7 @@ pub struct DocMapper {
     tokenizers: TokenizerManager,
     registry: Registry,
     routing: Routing,
+    kept_source: KeptSource,
     format: u32,
     pub(crate) tree: Tree,
 }
@@ -349,6 +363,11 @@ impl Fields<'_> {
         }
         let above = || setting(self.config, "ignore_above");
         let limit = mapping.options.get("ignore_above").cloned().or_else(above);
+        // The normalizer that is built in only changes the case.
+        let skips_original = |normalizer: &Analyzer| {
+            mapping.flag("normalizer_skip_store_original_value", !normalizer.is_custom())
+        };
+        let targets = mapping.options.get("copy_to").and_then(Value::as_array);
         let field = MappedField {
             name: name.clone(),
             source: leaf.source.clone(),
@@ -360,6 +379,8 @@ impl Fields<'_> {
             indexed,
             fast,
             kept: !fast && (indexed || mapping.flag("store", false)),
+            stored: mapping.flag("store", false),
+            held_apart: false,
             part: None,
             splits_queries: mapping.flag("split_queries_on_whitespace", false),
             counts_gaps: mapping.flag("enable_position_increments", true),
@@ -373,11 +394,14 @@ impl Fields<'_> {
             index_analyzer,
             search_analyzer,
             search_quote_analyzer,
+            keeps_original: normalizer.as_ref().is_some_and(|normalizer| !skips_original(normalizer)),
+            copy_to: targets.into_iter().flatten().filter_map(|t| t.as_str().map(str::to_owned)).collect(),
             normalizer,
         };
         let parts = mapping.parts().map(|(part, what)| MappedField {
             name: format!("{name}.{part}"),
             sub_field: true,
+            stored: false,
             part: Some(what),
             ..field.clone()
         });
@@ -496,7 +520,8 @@ impl DocMapper {
         let mut builder = Schema::builder();
         let grows = config.can_grow();
         let id = builder.add_text_field(ID_FIELD, if grows { whole() | STORED } else { STRING | STORED });
-        // The original JSON, returned verbatim in hits. Stored, not indexed.
+        // The JSON that hits return. Stored, not indexed. An index that does
+        // not keep it has the field all the same, without values.
         let source = builder.add_text_field(SOURCE_FIELD, TextOptions::default().set_stored());
         let system = grows.then(|| SystemFields {
             field_names: builder.add_text_field("_field_names", whole()),
@@ -524,9 +549,16 @@ impl DocMapper {
         for leaf in &leaves {
             fields.add(leaf)?;
         }
-        let Fields { tokenizers, registry, builder, fields, .. } = fields;
+        let Fields { tokenizers, registry, builder, mut fields, .. } = fields;
         let names: HashMap<String, usize> =
             fields.iter().enumerate().map(|(n, field)| (field.name.clone(), n)).collect();
+        let kept_source = KeptSource::of(config);
+        if kept_source != KeptSource::Whole {
+            let stored = fields.iter().filter(|field| field.stored);
+            let owners: Vec<usize> =
+                stored.filter_map(|field| names.get(&field.stored_as)).copied().collect();
+            owners.into_iter().for_each(|owner| fields[owner].held_apart = true);
+        }
         let timestamp =
             config.timestamp_field.as_ref().and_then(|ts| names.get(ts)).map(|n| fields[*n].field);
         let required_time = config.mapping.wants_timestamp().then(|| names.get(TIMESTAMP).copied()).flatten();
@@ -544,6 +576,7 @@ impl DocMapper {
             registry,
             format: config.format,
             routing: Routing::of(config),
+            kept_source,
         })
     }
 
@@ -551,6 +584,12 @@ impl DocMapper {
     /// further than [`new`](Self::new), which has to take what there is.
     pub fn check(config: &IndexConfig) -> Result<()> {
         config.validate()?;
+        let source = config.mapping.options.get("_source");
+        let filters = |name: &str| source.is_some_and(|options| options.get(name).is_some());
+        if KeptSource::of(config) == KeptSource::Synthetic && (filters("includes") || filters("excludes")) {
+            let reason = "filtering the stored _source is incompatible with synthetic source";
+            return Err(mapping_error(format!("Failed to parse mapping: {reason}")));
+        }
         config.mapping.check_timestamp()?;
         Self::new(config).and_then(|_| check_templates(config)).map_err(|cause| {
             let cause = as_problem(cause);
@@ -644,6 +683,27 @@ impl DocMapper {
 
     pub fn source_field(&self) -> Field {
         self.source
+    }
+
+    /// What is stored of the JSON of a document, to be returned as
+    /// `_source`.
+    pub fn kept_source(&self) -> &KeptSource {
+        &self.kept_source
+    }
+
+    pub(crate) fn root(&self) -> &Node {
+        &self.tree.root
+    }
+
+    /// The source of a document, if it is kept.
+    pub fn source_of<'a>(&self, doc: &'a TantivyDocument) -> Option<&'a str> {
+        doc.get_first(self.source).and_then(|value| value.as_str()).filter(|source| !source.is_empty())
+    }
+
+    /// The values that are held apart from the source: an object with a list
+    /// for each field, by the name it is [stored as](MappedField::stored_as).
+    pub fn held_apart<'a>(&self, doc: &'a TantivyDocument) -> Option<&'a str> {
+        doc.get_all(self.source).nth(1).and_then(|value| value.as_str())
     }
 
     /// `None` for an index from before they were kept.

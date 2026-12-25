@@ -150,6 +150,19 @@ superseded for five minutes are removed by the hourly sweep. The object is
 limited to 16 MiB, because every node reads all of it after a change: what is
 larger should be an object of its own that a section refers to.
 
+`PUT /_cluster/settings` takes three kinds of settings. `action.*` for
+automatic creation and for deleting by pattern do what they say. Those about
+moving shards, electing a master, recovery, log levels and memory limits
+(`indices.breaker.*`, `cluster.max_shards_per_node`) are kept and returned for
+clients that set them, **and have no effect**. All others are refused. Voting
+exclusions are likewise only remembered, `_cluster/reroute` declines every
+command, and `_cluster/allocation/explain` says where the one shard of an index
+is: on any node that is asked.
+
+`_health_report` is about the bucket and the node that answers. An index whose
+manifest cannot be read makes it red, and so does a node with less than 512 MiB
+of disk left; below 5 GiB it is yellow.
+
 One indexer owns an index (later: a shard of an index) at a time. Ownership is
 an epoch number stored in the manifest; a stale indexer's publish fails the
 put-if-absent check, so a paused or partitioned node cannot corrupt anything.
@@ -195,18 +208,26 @@ A data stream is an entry in the registry: its indexes in order, of which the
 last one takes new documents, and the highest number one of them has had. A
 name of a stream is resolved like an alias, into its indexes; aliases of a
 stream belong to the stream and so need no change when it goes on. The first
-`create` for a name that a template with `data_stream` matches creates the
-stream, any other kind of write to it is refused. An index is created before it
-joins a stream and deleted after it has left, so that a stream never refers to
-an index that does not exist. A node that stops in between leaves a hidden
-index that belongs to nothing (`.ds-<stream>-<date>-<number>`); the next one
-takes the next number that is free. Of several nodes that roll a stream over at
-once, one succeeds and the others delete the index they made; those that only
-wanted to write then write to the new one. Another node may add documents to
-the previous index until it asks for the registry again (`--refresh-interval-ms`),
-which is harmless: they are part of the stream all the same. Indexes of a
-stream take one `@timestamp` per document, and use it to leave out segments a
-search for a time cannot find anything in.
+document for a name that a template with `data_stream` matches creates the
+stream, even if it is then refused: only `create` may write to one. An index is
+created before it joins a stream and deleted after it has left, so that a
+stream never refers to an index that does not exist. A node that stops in
+between leaves a hidden index that belongs to nothing
+(`.ds-<stream>-<date>-<number>`); the next one takes the next number that is
+free. Of several nodes that roll a stream over at once, one succeeds and the
+others delete the index they made; those that only wanted to write then write
+to the new one. Another node may add documents to the previous index until it
+asks for the registry again (`--refresh-interval-ms`), which is harmless: they
+are part of the stream all the same. Indexes of a stream take one `@timestamp`
+per document, and use it to leave out segments a search for a time cannot find
+anything in.
+
+The entry also holds settings and mappings the stream has itself
+(`_data_stream/{name}/_settings`, `_mappings`), which its next indexes get over
+what the template says. A refresh interval is also given to the indexes it has,
+and a number of replicas to the last one, after the entry has been changed, so
+that an index created meanwhile has them too. An index that does not let its
+settings be changed is reported, and the others are changed all the same.
 
 `_clone`, `_shrink` and `_split` all make a copy, since the number of shards is
 only a setting here. The bucket copies the files, which get new names, so
@@ -365,6 +386,11 @@ searchable. Commits are pipelined (the indexer fills the next batch while
 earlier ones upload) with a bound on how many are in flight, which is the
 backpressure. The cost is ack latency of about one commit interval.
 
+Nothing of a split has to survive a crash before it is uploaded. Its files
+are therefore held in memory while they are small, together up to 8 MB, and
+only larger ones go to the scratch directory, without being synced: a disk
+that is busy or slow to sync does not hold up small batches.
+
 The write-ahead log (milestone 6) changes more than ack latency. Following
 turbopuffer and Elasticsearch serverless, queries will read the unindexed
 log tail directly, so freshness no longer depends on how often splits are
@@ -418,6 +444,47 @@ they did not exist.
 - `text` with `doc_values`: the words in the index and the whole text in a
   column, to sort and to group by. Without `index`, terms and patterns are
   compared with the whole text.
+
+### What is kept of a source
+
+A split stores the JSON of each document as it was sent, compressed. An index
+can ask for less: nothing (`index.mapping.source.mode: disabled`, or
+`_source.enabled: false`), or a part (`_source.includes` and `excludes`). All
+of a document is indexed either way, and the schema stays the same; the field
+of the source just has no value. This is fixed when the index is created.
+
+Without a source `_update` is refused, and so is a search that wants a part of
+the source, because an answer without it would look as if the document lacked
+those fields. `fields` and `highlight`, which read the source, find nothing.
+Where a part was left out, an update starts from the part that is there.
+
+Fields with `store: true` do not depend on it. Usually their values are taken
+from the source, so that asking for `store` costs nothing. Only an index that
+leaves out some of the source holds them a second time, as JSON next to it,
+which `stored_fields` and `highlight` then read.
+
+In the mode `synthetic` Elasticsearch stores no source and puts one together
+from the columns when it is asked for. RuskDB gives documents the same form,
+but does so while it indexes them, and stores the result like any other
+source. **That saves no space.** What a client sees is the same: objects
+instead of names with dots, lists of objects as one object with lists, no
+empty objects and nulls, and the values of a field the way its column has
+them. Numbers, dates and booleans are sorted; keywords, addresses, `binary`
+and `text` with a column or a keyword sub-field are sorted and lose repeats;
+a `float` has the digits that its precision has. All this happens only
+because a client asked for that mode: any other index returns what it was
+sent.
+
+What the fields could not give back stays as it was: values of fields that
+are not mapped or have no column, that are malformed or too long, that are
+copied to other fields, and those that `synthetic_source_keep` names. Such
+values are not marked, so an update of the document treats them like others.
+`force_synthetic_source` gives a source of any index this form when it is
+read. The form is made by `synthetic.rs` in `ruskdb-split`, from the document
+as it was parsed for indexing.
+
+`_source.mode` in a mapping has no effect but a warning, as in Elasticsearch
+9.
 
 ### Text analysis and synonyms
 
@@ -485,7 +552,7 @@ The rest of what a search product expects, by milestone:
 `ruskdb-script` compiles and runs Painless, Lucene expressions and Mustache
 templates. It knows nothing of the rest: whoever runs a script implements
 `Host`, which finds a field by name once per segment and then reads its values
-document by document. Nothing calls it yet.
+document by document.
 
 - **Compiling** resolves what it can: variables to slots, methods to
   functions, arithmetic to the types the source declares. What is left is a
@@ -499,6 +566,14 @@ document by document. Nothing calls it yet.
   lists and maps, steps of work, and nesting of the source, of calls and of
   values are bounded as well. A script reaches no file, no network and no
   environment, only the clock and what the host hands it.
+- **Requests** name a stored script or bring their own. Stored ones are a
+  section of the cluster's registry, read only when a request asks for one by
+  name. What has been compiled is kept, up to 128 MiB, so that a million
+  updates by the same script compile it once.
+- **Updates** run their script where the changes of a document are worked out,
+  right before the commit, so it sees the document as it then is. If another
+  writer was faster, the script runs again. All scripts of one request may
+  take 30 seconds together.
 - **Regular expressions** run on the `regex` crate, in linear time. Lookaround,
   back references, possessive quantifiers and atomic groups are refused when
   the script is compiled.
@@ -599,19 +674,25 @@ traffic it unlocks:
 
 - Index management: create, get, delete, open and close, mappings, settings,
   blocks, aliases, templates, data streams, rollover, copies.
-- Ingest: `_bulk`, `_doc`, `_create`, `_update` (without scripts).
+- Ingest: `_bulk`, `_doc`, `_create`, `_update`.
 - Single documents: `_doc`, `_source`, `_mget`.
+- Stored scripts: `_scripts`, `_script_context`, `_script_language`.
 - Search: `match`, `match_phrase`, `term`, `terms`, `range`, `bool`,
   `query_string`, `exists`; `from`/`size`, `sort`, `search_after`.
-- Aggregations: `terms`, `date_histogram`, `histogram`, `range`, metrics,
-  percentiles (Tantivy's aggregation engine already speaks this JSON).
+- Aggregations by an engine of our own (`ruskdb-search/src/aggs`): buckets of
+  terms, histograms, ranges, filters; metrics, percentiles, `top_hits`; and
+  pipeline aggregations over their results. It is bound to the mapping of each
+  index, reads columns a block at a time, and joins what segments, splits and
+  indexes find before anything is cut off or computed from it.
+- `suggest` with `term` and `phrase`; `profile`.
 - `_count`, `_msearch`.
 - `_stats`, `_segments`, `_cat`, `_cluster`, `_nodes`.
 - Analysis: custom analyzers in index settings, `_analyze`, `_synonyms`.
 - Vectors: `dense_vector` mapping, `knn` search, `rrf` and linear fusion.
 
-Full compatibility is not a goal. Parent/child joins, percolators and
-cross-cluster features are out of scope.
+The goal is to stand in for Elasticsearch, and the measure is how many of its
+own REST tests pass (`scripts/es-conformance.py`). What has no equivalent here
+stays out: moving shards between nodes, and searches across clusters.
 
 ## Workspace layout
 

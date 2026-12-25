@@ -11,6 +11,7 @@ mod possible;
 mod snapshot;
 mod suggestions;
 mod validate;
+mod vectors;
 mod vocabulary;
 
 use std::collections::{BTreeMap, HashMap};
@@ -19,7 +20,7 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
-use ruskdb_common::{Error, IndexConfig, Result};
+use ruskdb_common::{Error, IndexConfig, KeptSource, Result};
 use ruskdb_metastore::{Access, Expand, Manifest, Metastore, SplitMeta, Target, VersionsMeta, split_key};
 use ruskdb_split::{DeletedDocs, DocMapper, SplitCache, SplitDirectory, SplitNumbers, Versions, read_error};
 use ruskdb_storage::Storage;
@@ -32,7 +33,7 @@ use crate::aggs;
 use crate::leaf::SplitStats;
 use crate::query::{QueryBuilder, changes_with_time};
 use crate::ranking::SortValue;
-use crate::request::{SearchRequest, SourceFilter, TrackTotal};
+use crate::request::{SearchRequest, SourceFilter, StoredFields, TrackTotal};
 use crate::response::{Hit, SearchResponse};
 use crate::restrict::IdHashes;
 use crate::suggest::Vocabulary;
@@ -40,6 +41,7 @@ use crate::suggest::Vocabulary;
 pub use capabilities::FieldsAsked;
 pub use snapshot::Snapshot;
 pub use validate::Validated;
+pub use vectors::{Given, VectorsAsked, WordFilter};
 pub use vocabulary::SuggestResponse;
 
 #[derive(Debug, Clone)]
@@ -127,6 +129,17 @@ impl QueryContext {
     pub fn copied_to(&self, name: &str) -> impl Iterator<Item = &str> {
         self.copies.get(name).into_iter().flatten().map(String::as_str)
     }
+}
+
+/// What to return of documents that are looked up by their ids.
+#[derive(Debug, Clone, Default)]
+pub struct Returned {
+    /// The source, all or some of it.
+    pub source: Option<Option<SourceFilter>>,
+    /// The names of stored fields.
+    pub stored: Vec<String>,
+    /// See [`SearchRequest::force_synthetic_source`].
+    pub force_synthetic_source: bool,
 }
 
 /// An open split: its reader, the directory under it (to switch it to a
@@ -517,17 +530,37 @@ impl SearchService {
         source: Option<Option<SourceFilter>>,
         max_staleness: Duration,
     ) -> Result<HashMap<String, Hit>> {
+        let returned = Returned { source, ..Returned::default() };
+        self.documents_with(index, ids, returned, max_staleness).await
+    }
+
+    /// Like [`documents`](Self::documents), with more to say about what to
+    /// return.
+    pub async fn documents_with(
+        &self,
+        index: &str,
+        ids: Vec<String>,
+        Returned { source, stored, force_synthetic_source }: Returned,
+        max_staleness: Duration,
+    ) -> Result<HashMap<String, Hit>> {
         // This is what makes searching it see the latest. It also knows no
         // index of a name that searching would take for a pattern.
-        self.inner.metastore.manifest(index, max_staleness).await?;
+        let manifest = self.inner.metastore.manifest(index, max_staleness).await?;
         if ids.is_empty() {
             return Ok(HashMap::new());
         }
+        // A search is refused if it wants a part of what is not there. Here
+        // the document is just returned without it.
+        let source = source.filter(|_| KeptSource::of(&manifest.config) != KeptSource::Nothing);
         let mut request = SearchRequest {
             size: ids.len(),
             query: Some(serde_json::json!({ "ids": { "values": ids } })),
             include_source: source.is_some(),
+            source_asked: source.is_some(),
             source_filter: source.flatten(),
+            stored_fields: (!stored.is_empty())
+                .then_some(StoredFields::Named { source: false, names: stored }),
+            force_synthetic_source,
             about: true,
             ..Default::default()
         };

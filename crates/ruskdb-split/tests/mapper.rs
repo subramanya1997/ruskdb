@@ -341,6 +341,30 @@ fn only_what_is_asked_for_is_in_the_schema() {
 }
 
 #[test]
+fn stored_values_are_held_apart_if_the_source_may_lack_them() {
+    let raw = r#"{"a":["x",null,7],"b":"y","n":1.50}"#;
+    let fields = json!({
+        "a": { "type": "keyword", "store": true }, "b": { "type": "keyword" }, "n": { "type": "double" },
+    });
+    let whole = schema_of(json!({ "properties": fields }));
+    for (source, kept, apart) in [
+        (json!({}), Some(raw), None),
+        (json!({ "excludes": ["a"] }), Some(r#"{"b":"y","n":1.50}"#), Some(r#"{"a":["x",7]}"#)),
+        (json!({ "enabled": false }), None, Some(r#"{"a":["x",7]}"#)),
+    ] {
+        let mapping = json!({ "_source": source, "properties": fields });
+        // Splits from before sources could be left out are still read.
+        assert_eq!(schema_of(mapping.clone()), whole);
+        let mapper = DocMapper::new(&config(mapping)).unwrap();
+        let doc = mapper.build("1", raw, &serde_json::from_str(raw).unwrap()).unwrap().doc;
+        assert_eq!((mapper.source_of(&doc), mapper.held_apart(&doc)), (kept, apart));
+        let raw = r#"{"b":"y"}"#;
+        let doc = mapper.build("2", raw, &serde_json::from_str(raw).unwrap()).unwrap().doc;
+        assert_eq!((mapper.source_of(&doc), mapper.held_apart(&doc)), (kept.map(|_| raw), None));
+    }
+}
+
+#[test]
 fn a_field_with_a_column_has_its_own_words() {
     let mapping = |first: bool, second: bool| {
         json!({ "properties": { "f": { "type": "text", "doc_values": first, "fields": {
