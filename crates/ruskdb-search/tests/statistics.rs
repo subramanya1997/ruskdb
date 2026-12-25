@@ -95,6 +95,18 @@ async fn scores_do_not_depend_on_splits() {
         json!({ "query": { "match_phrase_prefix": { "title": { "query": "copper e", "slop": 3 } } } }),
         json!({ "query": { "match_bool_prefix": { "title": "copper e" } } }),
         json!({ "query": { "query_string": { "query": "title:(copper OR brass) AND brand:acme" } } }),
+        json!({ "query": { "query_string": { "query": "coper~ glov* -(set steel) \"copper pipe\"~2^3" } } }),
+        json!({ "query": { "query_string": {
+            "query": "va* +/b.*s/", "fields": ["title^2", "about"], "rewrite": "scoring_boolean"
+        } } }),
+        json!({ "query": { "simple_query_string": {
+            "query": "valvs~1 | (copper + pi*) -blue", "fields": ["title", "about^0.5"]
+        } } }),
+        json!({ "query": { "function_score": {
+            "query": matching,
+            "functions": [{ "weight": 3, "filter": { "match": { "about": "copper" } } },
+                          { "script_score": { "script": "1 + 2 * _score" } }]
+        } } }),
         json!({ "query": { "bool": {
             "must": [matching], "should": [{ "term": { "brand": "bolt" } }, { "match": { "about": "set" } }]
         } } }),
@@ -315,10 +327,18 @@ async fn shingles_are_counted_in_all_splits() {
     for (name, parts) in [("whole", vec![&docs[..]]), ("parts", docs.chunks(30).collect())] {
         let config = json!({ "name": name, "format": 3,
             "analysis": {
-                "filter": { "pairs": { "type": "shingle", "max_shingle_size": 3 } },
-                "analyzer": { "pairs": { "tokenizer": "standard", "filter": ["lowercase", "pairs"] } },
+                "filter": {
+                    "pairs": { "type": "shingle", "max_shingle_size": 3 },
+                    "only": { "type": "shingle", "output_unigrams": false },
+                },
+                "analyzer": {
+                    "pairs": { "tokenizer": "standard", "filter": ["lowercase", "pairs"] },
+                    "only": { "tokenizer": "standard", "filter": ["lowercase", "only"] },
+                },
             },
-            "mapping": { "properties": { "title": { "type": "text", "analyzer": "pairs" } } },
+            "mapping": { "properties": { "title": {
+                "type": "text", "analyzer": "pairs", "fields": { "only": { "type": "text", "analyzer": "only" } }
+            } } },
         });
         cluster.create_index(serde_json::from_value::<IndexConfig>(config).unwrap()).await;
         for docs in parts {
@@ -330,6 +350,12 @@ async fn shingles_are_counted_in_all_splits() {
         json!({ "match": { "title": { "query": "brass valve", "operator": "and" } } }),
         json!({ "match_phrase": { "title": "copper pipe" } }),
         json!({ "match_phrase": { "title": { "query": "nitrile glove", "slop": 2 } } }),
+        json!({ "match": { "title": { "query": "coper pipes elbow", "fuzziness": "AUTO" } } }),
+        json!({ "match_bool_prefix": { "title": "large blue pi" } }),
+        json!({ "match": { "title.only": "copper pipe elbow" } }),
+        json!({ "multi_match": { "query": "small copper pipe", "fields": ["title^2", "title.only"] } }),
+        json!({ "query_string": { "query": "copper pipe \"brass valves\" -nitrile" } }),
+        json!({ "simple_query_string": { "query": "\"blue copper\"~1 | elbow", "fields": ["title*"] } }),
     ] {
         let body = json!({ "query": query, "size": 200 });
         let expected = found(&cluster.search("whole", body.clone()).await.unwrap());

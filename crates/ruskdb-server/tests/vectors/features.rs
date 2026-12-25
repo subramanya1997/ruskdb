@@ -213,3 +213,56 @@ async fn near_dates_count_more() {
     let score = 14.0 * DAY as f64 / (7 * DAY + origin - 12 * DAY) as f64;
     assert_scores(&found, &[score], "one by distance");
 }
+
+/// Clauses that search several fields do not pass over these without a word.
+#[tokio::test(flavor = "multi_thread")]
+async fn clauses_over_many_fields_reach_features() {
+    let api = Api::new();
+    let mapping = json!({ "mappings": { "properties": {
+        "d": { "type": "dense_vector", "dims": 2 }, "v": { "type": "sparse_vector" },
+        "s": { "type": "rank_features" }, "r": { "type": "rank_feature" }, "t": { "type": "text" }
+    } } });
+    api.ok("PUT", "/q", mapping).await;
+    let weights = json!({ "a": 1.5, "b": 2 });
+    for (id, doc) in [
+        ("1", json!({ "d": [1, 2], "v": weights, "s": weights, "r": 3, "t": "a b" })),
+        ("2", json!({ "v": weights })),
+        ("3", json!({ "d": [1, 2] })),
+        ("4", json!({ "r": 2 })),
+    ] {
+        api.ok("PUT", &format!("/q/_doc/{id}?refresh=true"), doc).await;
+    }
+    let strings = |query: &str, fields: Value| json!({ "query": query, "fields": fields });
+    for (query, expected) in [
+        (json!({ "query_string": { "query": "v:a" } }), vec![("1", 1.5), ("2", 1.5)]),
+        (json!({ "query_string": { "query": "s:b" } }), vec![("1", 2.0)]),
+        (json!({ "query_string": { "query": "r:a d:a" } }), vec![]),
+        (json!({ "query_string": { "query": "r:*" } }), vec![("1", 1.0), ("4", 1.0)]),
+        (json!({ "query_string": { "query": "_exists_:d" } }), vec![("1", 1.0), ("3", 1.0)]),
+        (json!({ "query_string": strings("a", json!(["v^2"])) }), vec![("1", 3.0), ("2", 3.0)]),
+        (json!({ "simple_query_string": strings("a b", json!(["v"])) }), vec![("1", 3.5), ("2", 3.5)]),
+        (json!({ "simple_query_string": strings("a b", json!(["s*", "v*"])) }), vec![("1", 7.0), ("2", 3.5)]),
+        (json!({ "multi_match": strings("a", json!(["s", "v*"])) }), vec![("1", 1.5), ("2", 1.5)]),
+        (json!({ "exists": { "field": "v*" } }), vec![("1", 1.0), ("2", 1.0)]),
+        (json!({ "exists": { "field": "d*" } }), vec![("1", 1.0), ("3", 1.0)]),
+        (json!({ "exists": { "field": "r*" } }), vec![("1", 1.0), ("4", 1.0)]),
+        (
+            json!({ "function_score": { "query": { "term": { "v": "a" } }, "weight": 2 } }),
+            vec![("1", 3.0), ("2", 3.0)],
+        ),
+    ] {
+        let mut found = api.found("/q", &json!({ "query": query })).await;
+        found.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let expected: Vec<_> = expected.into_iter().map(|(id, score)| (id.to_string(), score)).collect();
+        assert_eq!(found, expected, "{query}");
+    }
+    for refused in [
+        json!({ "query_string": strings("a", json!(["r"])) }),
+        json!({ "simple_query_string": strings("a", json!(["d", "t"])) }),
+        json!({ "query_string": strings("a*", json!(["v"])) }),
+        json!({ "exists": { "field": "s*" } }),
+    ] {
+        let (status, answer) = api.call("POST", "/q/_search", json!({ "query": refused })).await;
+        assert_eq!(status, 400, "{refused}: {answer}");
+    }
+}

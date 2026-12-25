@@ -11,6 +11,7 @@ use super::MAX_CLAUSES;
 use super::automaton::Matcher;
 use super::constant::ConstantQuery;
 use super::distance;
+use super::functions::FunctionScoreQuery;
 use super::options::failed_to_create;
 use super::scripts::ScriptScoreQuery;
 use crate::features::FeatureQuery;
@@ -178,6 +179,9 @@ pub(crate) fn boosted(query: Box<dyn Query>, boost: f32) -> Box<dyn Query> {
     }
     if let Some(boosted) = distance::boosted(&*query, boost) {
         return boosted;
+    }
+    if let Some(scored) = query.downcast_ref::<FunctionScoreQuery>() {
+        return scored.boosted(boost);
     }
     match query.downcast_ref::<ScriptScoreQuery>() {
         Some(scored) => scored.boosted(boost),

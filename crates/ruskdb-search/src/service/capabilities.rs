@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
 use futures::{StreamExt, TryStreamExt};
-use ruskdb_common::{Error, Kind, Mapping, Part as FieldPart, Result, glob, java_text};
-use ruskdb_split::{DocMapper, MappedField};
+use ruskdb_common::{Error, Kind, MODE_FIELD, Mapping, Part as FieldPart, Result, glob, java_text};
+use ruskdb_split::{DocMapper, MappedField, ROUTING_HASH_FIELD, SERIES_FIELD};
 use serde_json::{Map, Value, json};
 use tantivy::Searcher;
 use tantivy::schema::Field;
@@ -42,6 +42,10 @@ struct Capability {
     /// Of objects: whether their fields go by their own names too.
     passthrough: Option<bool>,
     meta: BTreeMap<String, String>,
+    /// In an index of time series: whether it tells them apart, or what kind
+    /// of measurement it is.
+    dimension: bool,
+    metric: Option<String>,
 }
 
 /// Fields every document has, with their types and whether documents can be
@@ -50,9 +54,12 @@ const METADATA: &[(&str, bool)] = &[
     ("_id", false),
     ("_ignored", true),
     ("_index", true),
+    (MODE_FIELD, true),
     ("_routing", false),
     ("_seq_no", true),
     ("_source", false),
+    (ROUTING_HASH_FIELD, true),
+    (SERIES_FIELD, true),
     ("_version", true),
 ];
 
@@ -113,7 +120,10 @@ impl Capability {
             }
         };
         let meta = field.options.get("meta").and_then(Value::as_object).into_iter().flatten();
+        let mapped = mapper.mapped(path);
         Some(Self {
+            dimension: mapped.is_some_and(|field| field.dimension),
+            metric: mapped.and_then(|field| field.metric.clone()),
             kind: family(field.kind),
             searchable,
             aggregatable,
@@ -164,10 +174,14 @@ fn fields_of(mapping: &Mapping, mapper: &DocMapper, asked: &FieldsAsked, filters
     if filters.metadata != Some(false) {
         let has_all = mapper.system_fields().is_some();
         for (name, aggregatable) in METADATA {
-            if !named(name) || !(has_all || matches!(*name, "_id" | "_index" | "_source")) {
+            let of_series = matches!(*name, ROUTING_HASH_FIELD | SERIES_FIELD);
+            if !named(name)
+                || !(has_all || matches!(*name, "_id" | "_index" | "_source"))
+                || of_series && mapper.series_column(name).is_none()
+            {
                 continue;
             }
-            let searchable = *name != "_source" && !NOT_SEARCHED.contains(name);
+            let searchable = *name != "_source" && !of_series && !NOT_SEARCHED.contains(name);
             let (metadata, aggregatable) = (true, *aggregatable);
             fields.insert(
                 name.to_string(),
@@ -240,6 +254,8 @@ struct Merged {
     not_searchable: Vec<String>,
     not_aggregatable: Vec<String>,
     not_passthrough: Vec<String>,
+    not_dimension: Vec<String>,
+    metrics: BTreeSet<Option<String>>,
     meta: BTreeMap<String, BTreeSet<String>>,
 }
 
@@ -254,6 +270,10 @@ impl Merged {
         if !found.aggregatable {
             self.not_aggregatable.push(named());
         }
+        if !found.dimension {
+            self.not_dimension.push(named());
+        }
+        self.metrics.insert(found.metric);
         if let Some(passthrough) = found.passthrough {
             self.passthrough = Some(self.passthrough.unwrap_or(true) && passthrough);
             if !passthrough {
@@ -285,10 +305,19 @@ impl Merged {
             ("non_searchable_indices", &self.not_searchable),
             ("non_aggregatable_indices", &self.not_aggregatable),
             ("non_passthrough_indices", &self.not_passthrough),
+            ("non_dimension_indices", &self.not_dimension),
         ] {
             if !indexes.is_empty() && indexes.len() < self.indexes.len() {
                 out[name] = json!(indexes);
             }
+        }
+        if self.not_dimension.is_empty() {
+            out["time_series_dimension"] = json!(true);
+        }
+        match self.metrics.first() {
+            _ if self.metrics.len() > 1 => out["metric_conflicts_indices"] = json!(self.indexes),
+            Some(Some(metric)) => out["time_series_metric"] = json!(metric),
+            _ => {}
         }
         if !self.meta.is_empty() {
             out["meta"] = json!(self.meta);
@@ -507,6 +536,33 @@ mod tests {
         assert_eq!(fields(&["*"], &[], &["long"]), "user user.age");
         assert!(fields(&["*"], &["+metadata"], &[]).starts_with("_id _ignored _index"));
         assert!(Filters::parse(&["metadata".into()]).is_err());
+    }
+
+    #[test]
+    fn dimensions_and_metrics_are_told() {
+        let mut series = config(
+            "a",
+            json!({
+                "d": { "type": "keyword", "time_series_dimension": true },
+                "m": { "type": "long", "time_series_metric": "gauge" }
+            }),
+        );
+        let plain = IndexConfig { name: "b".into(), ..series.clone() };
+        series.settings.insert("mode".into(), "time_series".into());
+        series.settings.insert("routing_path".into(), json!(["d"]));
+        let asked = asked(&["*"], &[], &[]);
+        let of_one = |index: &IndexConfig| told(std::slice::from_ref(index), &asked);
+        let of_series = of_one(&series);
+        assert_eq!(of_series["d"]["keyword"]["time_series_dimension"], true);
+        assert_eq!(of_series["m"]["long"]["time_series_metric"], "gauge");
+        let tsid = &of_series["_tsid"]["_tsid"];
+        assert_eq!((&tsid["searchable"], &tsid["aggregatable"]), (&json!(false), &json!(true)));
+        let of_plain = of_one(&plain).to_string();
+        assert!(!of_plain.contains("time_series") && !of_plain.contains("_ts"), "{of_plain}");
+        let both = told(&[series, plain], &asked);
+        assert_eq!(both["d"]["keyword"]["non_dimension_indices"], json!(["b"]));
+        assert_eq!(both["m"]["long"]["metric_conflicts_indices"], json!(["a", "b"]));
+        assert_eq!(both["m"]["long"].get("time_series_metric"), None);
     }
 
     #[test]

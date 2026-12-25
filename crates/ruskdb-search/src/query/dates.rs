@@ -4,14 +4,10 @@
 
 use std::ops::Bound;
 
-use ruskdb_common::{Error, FieldType, Kind, Problem, Result, java_text};
+use ruskdb_common::{Error, Kind, Problem, Result, java_text};
 use ruskdb_dates::{DateFormat, Locale, TimeZone};
-use ruskdb_split::{DocMapper, End, MappedField};
+use ruskdb_split::{End, MappedField};
 use serde_json::{Map, Value};
-use tantivy::DateTime;
-use tantivy::query::Occur;
-use tantivy::query_grammar::{UserInputAst, UserInputBound, UserInputLeaf};
-use tantivy::time::format_description::well_known::Rfc3339;
 
 use super::options::{Options, illegal, on_shard, scalar_text, token, unreadable};
 
@@ -62,6 +58,16 @@ impl Reader<'_> {
     }
 }
 
+/// The `time_zone` of a clause.
+pub(crate) fn zone(options: &Options<'_>) -> Result<Option<TimeZone>> {
+    let Some(id) = options.text("time_zone")? else { return Ok(None) };
+    let zone = TimeZone::parse(&id).map_err(|why| {
+        let cause = Problem::bad("zone_rules_exception", why.to_string());
+        Problem::bad("illegal_argument_exception", why.to_string()).because(cause)
+    });
+    Ok(Some(zone?))
+}
+
 /// The ends of a range as they are given, in nanoseconds.
 fn given(field: &MappedField, options: &Options<'_>, now: i128, old: bool) -> Result<(End, End)> {
     let given = match options.text("format")? {
@@ -71,13 +77,7 @@ fn given(field: &MappedField, options: &Options<'_>, now: i128, old: bool) -> Re
         }
         None => None,
     };
-    let zone = match options.text("time_zone")? {
-        Some(id) => Some(TimeZone::parse(&id).map_err(|why| {
-            let cause = Problem::bad("zone_rules_exception", why.to_string());
-            Problem::bad("illegal_argument_exception", why.to_string()).because(cause)
-        })?),
-        None => None,
-    };
+    let zone = zone(options)?;
     let reader = Reader { field, given, zone, now, old };
     let lower = match (options.get("gte"), options.get("gt")) {
         (Some(from), _) => Some((reader.read(from, false)?, true)),
@@ -138,69 +138,10 @@ pub(crate) fn end_of(field: &MappedField, value: &Value, now: i128) -> Result<i1
     }
 }
 
-/// Has the dates in a query string stand for what the columns hold, written
-/// the only way its parser reads them.
-pub(crate) fn as_held(ast: UserInputAst, mapper: &DocMapper, now: i128) -> Result<UserInputAst> {
-    let leaf = match ast {
-        UserInputAst::Clause(clauses) => {
-            let held = clauses.into_iter().map(|(occur, ast)| Ok((occur, as_held(ast, mapper, now)?)));
-            return held.collect::<Result<_>>().map(UserInputAst::Clause);
-        }
-        UserInputAst::Boost(ast, boost) => {
-            return Ok(UserInputAst::Boost(Box::new(as_held(*ast, mapper, now)?), boost));
-        }
-        UserInputAst::Leaf(leaf) => *leaf,
-    };
-    let is_date = |name: &Option<String>| {
-        let field = mapper.mapped(name.as_deref()?)?;
-        (field.field_type == FieldType::Date).then_some(field)
-    };
-    let written = |count: i64| {
-        let date = DateTime::from_timestamp_nanos(count).into_utc();
-        date.format(&Rfc3339).map_err(|why| Error::internal(why.to_string()))
-    };
-    let bound = |bound: Bound<i64>| {
-        Ok::<_, Error>(match bound {
-            Bound::Included(count) => UserInputBound::Inclusive(written(count)?),
-            Bound::Excluded(count) => UserInputBound::Exclusive(written(count)?),
-            Bound::Unbounded => UserInputBound::Unbounded,
-        })
-    };
-    let within = |name: &str, (lower, upper): (Bound<i64>, Bound<i64>)| {
-        let (field, lower, upper) = (Some(name.to_string()), bound(lower)?, bound(upper)?);
-        Ok::<_, Error>(UserInputLeaf::Range { field, lower, upper }.into())
-    };
-    let one = |field: &MappedField, text: String| {
-        let (first, last) = period(field, &text.into(), now)?;
-        within(&field.name, (Bound::Included(first), Bound::Included(last)))
-    };
-    match leaf {
-        UserInputLeaf::Literal(literal) => match is_date(&literal.field_name) {
-            Some(field) if !literal.prefix => one(field, literal.phrase),
-            _ => Ok(UserInputLeaf::Literal(literal).into()),
-        },
-        UserInputLeaf::Set { field, elements } => match is_date(&field) {
-            Some(field) => {
-                let any = elements.into_iter().map(|text| Ok((Some(Occur::Should), one(field, text)?)));
-                any.collect::<Result<_>>().map(UserInputAst::Clause)
-            }
-            None => Ok(UserInputLeaf::Set { field, elements }.into()),
-        },
-        UserInputLeaf::Range { field, lower, upper } => match is_date(&field) {
-            Some(field) => {
-                let ends = [(lower, ["gte", "gt"]), (upper, ["lte", "lt"])];
-                let given = ends.into_iter().filter_map(|(end, [with, without])| match end {
-                    UserInputBound::Inclusive(text) => Some((with.to_string(), text.into())),
-                    UserInputBound::Exclusive(text) => Some((without.to_string(), text.into())),
-                    UserInputBound::Unbounded => None,
-                });
-                let given = Map::from_iter(given);
-                within(&field.name, range(field, &Options::of("range", &given), now, false)?)
-            }
-            None => Ok(UserInputLeaf::Range { field, lower, upper }.into()),
-        },
-        other => Ok(other.into()),
-    }
+/// The moment `value` says, or the first one of the day or year it says, in
+/// nanoseconds.
+pub(crate) fn beginning(field: &MappedField, value: &Value, now: i128) -> Result<i128> {
+    Reader { field, given: None, zone: None, now, old: false }.read(value, false)
 }
 
 /// The one moment `value` says, as an index of the older formats holds it.

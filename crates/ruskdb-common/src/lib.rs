@@ -7,6 +7,8 @@ mod features;
 mod glob;
 mod kind;
 mod mapping;
+mod mode;
+pub mod murmur3;
 mod routing;
 mod script;
 mod shape;
@@ -25,6 +27,7 @@ pub use features::{FeatureOptions, Pruning};
 pub use glob::glob;
 pub use kind::{FieldType, Kind, mapping_error};
 pub use mapping::{Dynamic, FieldMapping, Leaf, METADATA, Mapping, Part, TIMESTAMP, java_text};
+pub use mode::{IndexMode, MODE_FIELD};
 pub use routing::Routing;
 pub use script::{ScriptSource, StoredScripts};
 pub use shape::{flag, flag_text, names, parsing, token, unknown_key};
@@ -151,14 +154,14 @@ impl IndexConfig {
     }
 
     /// A setting that is a number, however it was written.
-    fn number(&self, name: &str) -> Option<u64> {
+    pub fn number(&self, name: &str) -> Option<u64> {
         let value = self.settings.get(name)?;
         value.as_u64().or_else(|| value.as_str().and_then(|text| text.parse().ok()))
     }
 
     /// Whether a setting that is on or off is on.
     pub fn is_set(&self, setting: &str) -> bool {
-        match self.settings.get(setting) {
+        match self.setting(setting).as_deref() {
             Some(Value::String(value)) => value == "true",
             Some(value) => value == &Value::Bool(true),
             None => false,
@@ -253,6 +256,17 @@ impl IndexConfig {
         self.replace_mapping(mapping).map(|()| true)
     }
 
+    /// Has times that cannot be read refused where every document needs one,
+    /// also if other fields leave out what they cannot read.
+    pub fn settle_time(&mut self) {
+        if self.mapping.wants_timestamp() && self.is_set("mapping.ignore_malformed") {
+            let time = self.mapping.properties.get_mut(TIMESTAMP);
+            if let Some(time) = time.filter(|time| matches!(time.kind, Kind::Date | Kind::DateNanos)) {
+                time.options.entry("ignore_malformed").or_insert(Value::Bool(false));
+            }
+        }
+    }
+
     fn replace_mapping(&mut self, mapping: Mapping) -> Result<()> {
         if !self.can_grow() {
             return Err(Error::invalid(format!(
@@ -276,6 +290,7 @@ impl IndexConfig {
             return Err(Problem::bad("illegal_argument_exception", reason).into());
         }
         self.mapping = mapping;
+        self.settle_time();
         self.settle();
         Ok(())
     }

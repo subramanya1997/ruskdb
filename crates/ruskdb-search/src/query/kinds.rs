@@ -6,7 +6,7 @@ use std::sync::Arc;
 use ruskdb_analysis::Piece;
 use ruskdb_common::{FieldType, Kind, Part, Result};
 use ruskdb_split::MappedField;
-use tantivy::query::{BooleanQuery, EmptyQuery, EnableScoring, Occur, Query, Scorer, Weight};
+use tantivy::query::{EmptyQuery, EnableScoring, Query, Scorer, Weight};
 use tantivy::schema::Field;
 use tantivy::{DocId, DocSet, Score, SegmentReader, TERMINATED};
 use tantivy_common::BitSet;
@@ -43,15 +43,12 @@ pub(super) fn shingled<T>(
     .collect()
 }
 
-/// Whether clauses that name no fields look into this one.
-pub(super) fn is_searched_by_default(field: &MappedField) -> bool {
-    is_searched_by_pattern(field) && field.field_type != FieldType::Boolean
-}
-
-/// Whether a clause that names fields with a pattern looks into this one:
-/// what comes with another field says nothing that field does not.
+/// Whether a clause that names fields with a pattern, or none, looks into
+/// this one: what comes with another field says nothing that field does not.
 pub(super) fn is_searched_by_pattern(field: &MappedField) -> bool {
-    field.part.is_none() && !matches!(field.field_type, FieldType::Binary | FieldType::Point)
+    field.part.is_none()
+        && !matches!(field.field_type, FieldType::Binary | FieldType::Point)
+        && (field.indexed || field.fast)
 }
 
 impl QueryBuilder {
@@ -170,14 +167,13 @@ impl Building<'_> {
 
     /// The typed words on a field that has every `size` of them that stand
     /// side by side as one. The last may go on if `prefix_last`.
-    pub(super) fn match_shingles(
+    pub(super) fn shingles_of(
         &self,
         name: &str,
         steps: &[Vec<Piece>],
         size: usize,
         prefix_last: bool,
-        occur: Occur,
-    ) -> Result<Box<dyn Query>> {
+    ) -> Result<Vec<Box<dyn Query>>> {
         let field = self.index.field(name)?.0;
         let complete = if prefix_last { steps.len().saturating_sub(1) } else { steps.len() };
         let mut each = side_by_side(&steps[..complete], field, (size, size), |words| {
@@ -198,10 +194,10 @@ impl Building<'_> {
                 each.push(self.begun(name, words)?);
             }
         }
-        Ok(match each.len() {
-            0 => Box::new(EmptyQuery),
-            _ => Box::new(BooleanQuery::new(each.into_iter().map(|query| (occur, query)).collect())),
-        })
+        if each.is_empty() {
+            each.push(Box::new(EmptyQuery));
+        }
+        Ok(each)
     }
 
     /// Documents with a word that `matcher` accepts, or with such a value if

@@ -73,7 +73,7 @@ impl Tally {
             let docs = |term: &Term| {
                 Ok(term_info(segment, term).map_err(err)?.map_or(0, |place| u64::from(place.doc_freq)))
             };
-            let words = segment.inverted_index(field).map_err(|error| err(error.into()))?;
+            let words = segment.inverted_index(field).map_err(err)?;
             tally.all += words.total_num_tokens();
             tally.different = tally.different.max(words.terms().num_terms() as u64);
             let counts: Vec<u64> = match pool {

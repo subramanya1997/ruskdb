@@ -7,16 +7,15 @@ use ruskdb_common::{Error, FieldType, Part, Problem, Result};
 use serde_json::Value;
 use tantivy::Term;
 use tantivy::query::{
-    AllQuery, BooleanQuery, BoostQuery, DisjunctionMaxQuery, EmptyQuery, FuzzyTermQuery, Occur,
-    PhrasePrefixQuery, PhraseQuery, Query, QueryParser, QueryParserError,
+    AllQuery, BooleanQuery, DisjunctionMaxQuery, EmptyQuery, FuzzyTermQuery, Occur, PhrasePrefixQuery,
+    PhraseQuery, Query, QueryParser, QueryParserError,
 };
 use tantivy::schema::{Field, IndexRecordOption};
 
 use super::Building;
 use super::automaton::{prefixes, states_of};
-use super::constant::ConstantQuery;
-use super::dates;
-use super::kinds::is_searched_by_default;
+use super::compound::with_beside;
+use super::constant::{ConstantQuery, everything_scored};
 use super::options::{
     Fuzziness, Minimum, Options, conjunction, failed_to_create, field_clause, illegal, not_yet, scalar_text,
     token, unfit, unreadable,
@@ -25,7 +24,7 @@ use super::pattern::{PatternQuery, Rewrite, boosted};
 use super::phrases::{Phrase, Place};
 use super::positions::{PositionalQuery, TooMany, Wanted};
 use super::same_word::SameWordQuery;
-use super::shingles::{ShingledPhrase, ShingledQuery, ShingledWord, Sizes, runs};
+use super::shingles::{ADJACENT_WORDS_BOOST, ShingledPhrase, ShingledQuery, ShingledWord, Sizes, runs};
 use super::similarity::FieldQuery;
 use super::steps::{Finder, side_by_side, steps, written_out};
 use super::term_level::{reach_options, union};
@@ -34,10 +33,6 @@ use crate::limits::{fields_named, parse_query_string};
 use crate::phrase::PrunedPhraseQuery;
 use crate::term::CachedTermQuery;
 use crate::together::Together;
-
-/// How much two typed words standing side by side in a document add to
-/// its score, as a share of the phrase's own score.
-const ADJACENT_WORDS_BOOST: f32 = 0.2;
 
 /// Options every clause that analyzes text may have.
 pub(super) const TEXT_OPTIONS: &[&str] = &["analyzer", "zero_terms_query"];
@@ -75,12 +70,13 @@ const LONGEST_SHINGLE: usize = 16;
 fn shingled_word(
     field: Field,
     steps: &[Vec<Piece>],
+    typed: Sizes,
     sizes: Sizes,
     splits: &Arc<Together>,
 ) -> Option<Box<dyn Query>> {
     let mut words: Vec<Term> = Vec::new();
     let mut expected = None;
-    for step in steps.iter().take(sizes.max.min(LONGEST_SHINGLE)) {
+    for step in steps.iter().take(typed.max.min(LONGEST_SHINGLE)) {
         match &step[..] {
             [Piece::Word { position, text }] if expected.is_none_or(|at| at == *position) => {
                 words.push(Term::from_field_text(field, text));
@@ -89,12 +85,10 @@ fn shingled_word(
             _ => break,
         }
     }
-    if sizes.within(words.len()) == 0 {
+    if typed.within(words.len()) == 0 {
         return None;
     }
-    let next = words.split_off(1);
-    let word = ShingledWord { word: words.remove(0), next, min: sizes.min };
-    Some(PositionalQuery::boxed(word, splits))
+    Some(ShingledWord::boxed(words, typed.min, sizes, splits))
 }
 
 /// Words in these places and the shingles of all that are neighbours, if
@@ -128,9 +122,9 @@ pub(super) struct Matching<'a> {
     pub conjunction: bool,
     pub fuzziness: Fuzziness,
     /// All but the edits, which depend on the word.
-    reach: Reach,
+    pub reach: Reach,
     /// Near words all score the same.
-    flat: bool,
+    pub flat: bool,
     /// Only looked at when there are several words, as its errors are.
     pub minimum: Option<&'a Value>,
     /// Text that is no value of a field finds nothing there.
@@ -166,6 +160,22 @@ impl<'a> Matching<'a> {
             prefix_last: false,
             synonyms_as_phrases: options.flag("auto_generate_synonyms_phrase_query", true)?,
         })
+    }
+
+    /// Words as they are, joined by one operator.
+    pub fn plain(conjunction: bool, analyzer: Option<Analyzer>) -> Self {
+        Self {
+            conjunction,
+            fuzziness: Fuzziness::Exact,
+            reach: Reach::edits(0),
+            flat: false,
+            minimum: None,
+            lenient: false,
+            analyzer,
+            all_if_empty: true,
+            prefix_last: false,
+            synonyms_as_phrases: true,
+        }
     }
 
     pub fn near(&self, term: Term, edits: u8, splits: &Arc<Together>) -> Box<dyn Query> {
@@ -254,7 +264,12 @@ impl Building<'_> {
         or_nothing(matching.lenient, self.match_words(name, value, matching))
     }
 
-    fn match_words(&self, name: &str, value: &Value, matching: &Matching<'_>) -> Result<Box<dyn Query>> {
+    pub(super) fn match_words(
+        &self,
+        name: &str,
+        value: &Value,
+        matching: &Matching<'_>,
+    ) -> Result<Box<dyn Query>> {
         let (field, field_type) = self.index.field(name)?;
         self.searchable(name, if matching.prefix_last { "match_bool_prefix" } else { "match" })?;
         if field_type == FieldType::Text {
@@ -268,11 +283,11 @@ impl Building<'_> {
             None if splits => scalar_text(value)?.split_whitespace().map(str::to_string).collect(),
             None => Vec::new(),
         };
-        let one = |value: &Value| -> Result<Box<dyn Query>> {
+        let one = |value: &Value, is_last: bool| -> Result<Box<dyn Query>> {
             let text = scalar_text(value)?;
             let edits = matching.fuzziness.edits(&text);
             match field_type {
-                FieldType::Keyword if matching.prefix_last => {
+                FieldType::Keyword if matching.prefix_last && is_last => {
                     self.starting(name, text, false, Rewrite::Constant)
                 }
                 FieldType::Keyword if edits > 0 => {
@@ -292,9 +307,12 @@ impl Building<'_> {
             }
         };
         if matching.analyzer.is_none() && !splits {
-            return one(value);
+            return one(value, true);
         }
-        let each: Result<Vec<_>> = words.into_iter().map(|word: String| one(&Value::String(word))).collect();
+        let words: Vec<String> = words;
+        let last = words.len().saturating_sub(1);
+        let each = words.into_iter().enumerate();
+        let each: Result<Vec<_>> = each.map(|(n, word)| one(&Value::String(word), n == last)).collect();
         self.together(each?, matching)
     }
 
@@ -343,7 +361,18 @@ impl Building<'_> {
         value: &Value,
         matching: &Matching<'_>,
     ) -> Result<Box<dyn Query>> {
-        let occur = if matching.conjunction { Occur::Must } else { Occur::Should };
+        let Found { each, beside } = self.words_of(name, field, value, matching)?;
+        Ok(with_beside(self.together(each, matching)?, beside))
+    }
+
+    /// What finds each word of a text.
+    pub(super) fn words_of(
+        &self,
+        name: &str,
+        field: Field,
+        value: &Value,
+        matching: &Matching<'_>,
+    ) -> Result<Found> {
         let steps = steps(self.pieces_of(name, &scalar_text(value)?, matching.analyzer.as_ref()));
         let index_expansion = self.index.mapper.index_expansion(name);
         let search_expansion = match &matching.analyzer {
@@ -354,7 +383,7 @@ impl Building<'_> {
             if matching.fuzziness != Fuzziness::Exact {
                 return Err(not_yet(format!("[fuzziness] on the field [{name}]")));
             }
-            return self.match_shingles(name, &steps, size, matching.prefix_last, occur);
+            return Ok(Found::plain(self.shingles_of(name, &steps, size, matching.prefix_last)?));
         }
         // Words have to be the whole value where only that is known.
         if !self.index.is_old() && !self.index.in_dictionary(name)? {
@@ -362,10 +391,15 @@ impl Building<'_> {
                 Piece::Word { text, .. } => Some(self.exact(name, &text.as_str().into())),
                 Piece::Any { .. } => None,
             });
-            return self.together(words.collect::<Result<_>>()?, matching);
+            return Ok(Found::plain(words.collect::<Result<_>>()?));
         }
         // Indexed or searched as phrases only: the typed words count only
         // side by side.
+        let sizes = shingles_beside_words(index_expansion).filter(|_| !self.index.is_old());
+        let long = |query| match sizes {
+            Some(sizes) => ShingledQuery::boxed(field, sizes, query, self.splits()),
+            None => query,
+        };
         let phrases_only = |expansion| matches!(expansion, Some(Expansion::Shingle { unigrams: false, .. }));
         if phrases_only(index_expansion) || (!self.index.is_old() && phrases_only(search_expansion)) {
             let wanted = match (index_expansion, search_expansion) {
@@ -373,29 +407,31 @@ impl Building<'_> {
                     Some(Expansion::Shingle { min, max, .. }),
                     Some(Expansion::Shingle { min: typed_min, max: typed_max, .. }),
                 ) => {
-                    let sizes = (min.max(typed_min), max.min(typed_max));
+                    let both = (min.max(typed_min), max.min(typed_max));
                     match self.index.is_old() {
-                        true => side_by_side(&steps, field, sizes, as_phrase),
-                        false => side_by_side(&steps, field, sizes, |words| {
+                        true => side_by_side(&steps, field, both, as_phrase),
+                        false => side_by_side(&steps, field, both, |words| {
                             ShingledPhrase::single(words, self.splits())
                         }),
                     }
                 }
                 _ => Vec::new(),
             };
-            if wanted.is_empty() {
-                return Ok(Box::new(EmptyQuery));
-            }
-            let query = Box::new(BooleanQuery::new(wanted.into_iter().map(|q| (occur, q)).collect()));
-            return Ok(match shingles_beside_words(index_expansion).filter(|_| !self.index.is_old()) {
-                Some(sizes) => ShingledQuery::boxed(field, sizes, query, self.splits()),
-                None => query,
-            });
+            let each: Vec<Box<dyn Query>> = match wanted.len() {
+                0 => vec![Box::new(EmptyQuery)],
+                // These never heeded a minimum.
+                _ if self.index.is_old() => {
+                    let occur = if matching.conjunction { Occur::Must } else { Occur::Should };
+                    let wanted = wanted.into_iter().map(|query| (occur, query));
+                    vec![Box::new(BooleanQuery::new(wanted.collect()))]
+                }
+                _ => wanted.into_iter().map(long).collect(),
+            };
+            return Ok(Found::plain(each));
         }
         // Typed words that stand side by side in a document count for more,
         // as their shingles would have.
-        let sizes = shingles_beside_words(index_expansion).filter(|_| !self.index.is_old());
-        let shared = sizes.zip(shingles_beside_words(search_expansion)).map(|(a, b)| a.shared(b));
+        let typed = shingles_beside_words(search_expansion);
         let finder = Finder {
             field,
             matching,
@@ -404,17 +440,18 @@ impl Building<'_> {
             searched: search_expansion,
             alone: steps.len() == 1 && self.index.is_old(),
         };
-        let clauses = if self.index.is_old() {
+        let each = if self.index.is_old() {
             let each = steps.iter().enumerate();
             each.map(|(n, step)| finder.best_of(step, n + 1 == steps.len())).collect()
         } else {
             let steps = written_out(steps.clone());
             let last = steps.len().saturating_sub(1);
-            let shingled = |n: usize| shingled_word(field, &steps[n..], shared?, self.splits());
+            let shingled =
+                |n: usize| shingled_word(field, &steps[n..], sizes?.shared(typed?), sizes?, self.splits());
             let shingled: Vec<_> = (0..steps.len()).map(shingled).collect();
             let each = steps.into_iter().enumerate().zip(shingled);
             each.map(|((n, step), shingled)| {
-                let plain = self.step(&finder, step, n == last)?;
+                let plain = long(self.step(&finder, step, n == last)?);
                 Ok(match shingled {
                     Some(word) if matching.fuzziness == Fuzziness::Exact => word,
                     Some(word) => Box::new(DisjunctionMaxQuery::new(vec![word, plain])),
@@ -423,33 +460,20 @@ impl Building<'_> {
             })
             .collect::<Result<Vec<_>>>()?
         };
-        let clauses: Vec<Box<dyn Query>> =
-            clauses.into_iter().map(|clause| self.index.scored(name, clause)).collect();
-        let nothing = clauses.is_empty();
-        let query = self.together(clauses, matching)?;
-        let query = match sizes {
-            Some(sizes) => ShingledQuery::boxed(field, sizes, query, self.splits()),
-            None => query,
-        };
-        // Indexed as words and phrases, and searched the same way: typed
-        // words that stand side by side in a document count for more still.
-        // Elasticsearch leaves it at their phrase tokens, but this finds more
-        // of what was meant. They select nothing on their own.
-        let adjacent = match (index_expansion, search_expansion) {
+        let each = each.into_iter().map(|clause| self.index.scored(name, clause)).collect();
+        // In older indexes such words add something of their own, and select
+        // nothing.
+        let beside = match (index_expansion, search_expansion) {
             (
                 Some(Expansion::Shingle { min, max, unigrams: true }),
                 Some(Expansion::Shingle { min: typed_min, max: typed_max, .. }),
-            ) => side_by_side(&steps, field, (min.max(typed_min), max.min(typed_max)), as_phrase),
+            ) if self.index.is_old() => {
+                side_by_side(&steps, field, (min.max(typed_min), max.min(typed_max)), as_phrase)
+            }
             _ => Vec::new(),
         };
-        if nothing || adjacent.is_empty() {
-            return Ok(query);
-        }
-        let mut all: Vec<(Occur, Box<dyn Query>)> = vec![(Occur::Must, query)];
-        all.extend(adjacent.into_iter().map(|phrase| {
-            (Occur::Should, Box::new(BoostQuery::new(phrase, ADJACENT_WORDS_BOOST)) as Box<dyn Query>)
-        }));
-        Ok(Box::new(BooleanQuery::new(all)))
+        let beside = beside.into_iter().map(|phrase| boosted(phrase, ADJACENT_WORDS_BOOST));
+        Ok(Found { each, beside: beside.collect() })
     }
 
     pub(super) fn match_phrase(&self, body: &Value) -> Result<Box<dyn Query>> {
@@ -475,7 +499,18 @@ impl Building<'_> {
         let (field, field_type) = self.index.field(name)?;
         self.searchable(name, "match_phrase")?;
         if field_type != FieldType::Text {
-            return self.exact(name, value);
+            let Some(analyzer) = analyzer.filter(|_| !self.index.is_old()) else {
+                return self.exact(name, value);
+            };
+            let mut words = analyzer.words(&scalar_text(value)?);
+            return match (words.pop(), words.is_empty()) {
+                (None, _) => Ok(self.nothing_typed(all_if_empty)),
+                (Some(only), true) => self.exact(name, &Value::String(only.text)),
+                _ => Err(failed_to_create(format!(
+                    "Can only use phrase queries on text fields - not on [{name}] which is of type [{}]",
+                    self.type_name(name)
+                ))),
+            };
         }
         let text = scalar_text(value)?;
         if !self.index.is_old() {
@@ -811,6 +846,7 @@ impl Building<'_> {
         let tie_breaker = options.float("tie_breaker")?;
         let analyzer = matching.analyzer.as_ref();
         let mut queries: Vec<Box<dyn Query>> = Vec::new();
+        let mut everything = !fields.is_empty();
         for (name, boost) in &fields {
             let query = match kind.as_str() {
                 "phrase" => self.phrase_field(name, value, slop, analyzer, matching.all_if_empty),
@@ -820,9 +856,16 @@ impl Building<'_> {
                 _ => self.match_field(name, value, &matching),
             };
             let lenient = matching.lenient && (asked || !lacks_positions(&query));
-            queries.push(boosted(or_nothing(lenient, query)?, *boost));
+            let query = or_nothing(lenient, query)?;
+            everything &= query.is::<AllQuery>();
+            let query = if fields.len() > 1 { everything_scored(query) } else { query };
+            queries.push(boosted(query, *boost));
         }
         queries.retain(|query| !query.is::<EmptyQuery>());
+        if everything && kind == "cross_fields" {
+            // The fields are as one, and no word was looked for in it.
+            queries = vec![Box::new(AllQuery)];
+        }
         let summed = matches!(kind.as_str(), "most_fields" | "cross_fields" | "bool_prefix");
         let query = match (queries.len(), tie_breaker) {
             (0 | 1, _) => union(queries),
@@ -836,29 +879,23 @@ impl Building<'_> {
 
     /// The fields a clause names, or those it means by naming none.
     pub(super) fn asked_fields(&self, spec: Option<&Value>) -> Result<Vec<(String, f32)>> {
-        let everything = match spec {
+        let all = match spec {
             None => true,
-            Some(Value::Array(names)) => {
-                names.is_empty() || names.iter().any(|name| name.as_str() == Some("*"))
+            Some(Value::Array(names)) if self.index.is_old() => {
+                names.is_empty() || names.contains(&"*".into())
             }
-            Some(name) => name.as_str() == Some("*"),
+            Some(Value::Array(names)) => names.is_empty(),
+            Some(name) => self.index.is_old() && name == "*",
         };
-        if !everything {
-            return self.index.expand_fields(spec);
+        match (all, self.index.is_old()) {
+            (false, _) => self.index.expand_fields(spec),
+            (true, true) => self.index.expand_fields(None),
+            (true, false) => self.index.expand_fields(Some(&Value::from("*"))),
         }
-        if self.index.is_old() {
-            return self.index.expand_fields(None);
-        }
-        // Flags are left out: any word would have to be read as one.
-        let fields = self.index.mapper.all().iter().filter(|field| is_searched_by_default(field));
-        Ok(fields.map(|field| (field.name.clone(), 1.0)).collect())
     }
 
-    pub(super) fn query_string(&self, body: &Value) -> Result<Box<dyn Query>> {
-        let options = Options::body("query_string", body)?;
-        options.only(&["query", "default_field", "fields", "default_operator"])?;
-        let text = options.text("query")?;
-        let text = text.ok_or_else(|| unreadable("[query_string] must be provided with a [query]"))?;
+    /// A query string as tantivy reads it, for indexes of older formats.
+    pub(super) fn older_query_string(&self, options: &Options<'_>, text: &str) -> Result<Box<dyn Query>> {
         let mut names: Vec<&str> = Vec::new();
         names.extend(options.get("default_field").and_then(Value::as_str));
         if let Some(Value::Array(fields)) = options.get("fields") {
@@ -869,7 +906,7 @@ impl Building<'_> {
             true => mapper.text_fields(),
             false => names.iter().filter_map(|name| Some(mapper.field(name)?.0)).collect(),
         };
-        let parsed = parse_query_string(&text)?;
+        let parsed = parse_query_string(text)?;
         let mut named = names;
         fields_named(&parsed, false, &mut named);
         // The parser would only see the lower ends of ranges.
@@ -884,15 +921,8 @@ impl Building<'_> {
         if let Some(name) = named.iter().find(|name| mapper.keyed(name).is_some()) {
             return Err(not_yet(format!("[query_string] on [{name}], a key of a flattened field")));
         }
-        if let Some((name, kind)) = named.iter().find_map(|name| Some((name, mapper.special(name)?))) {
-            return Err(not_yet(format!("[query_string] on the {} field [{name}]", kind.name())));
-        }
-        let parsed = match self.index.is_old() {
-            true => parsed,
-            false => dates::as_held(parsed, mapper, self.now)?,
-        };
         let mut parser = QueryParser::new(mapper.schema().clone(), defaults, mapper.tokenizers().clone());
-        if conjunction(&options, "default_operator")? {
+        if conjunction(options, "default_operator")? {
             parser.set_conjunction_by_default();
         }
         let query = match parser.build_query_from_user_input_ast(parsed) {
@@ -901,7 +931,21 @@ impl Building<'_> {
             Err(why) => return Err(unfit(format!("Failed to parse query [{text}]: {why}"))),
             Ok(query) => query,
         };
-        self.finish(&options, query)
+        self.finish(options, query)
+    }
+}
+
+/// What finds the words of a text in a field.
+pub(super) struct Found {
+    /// One clause for each step of what was typed.
+    pub each: Vec<Box<dyn Query>>,
+    /// What only adds to the score.
+    pub beside: Vec<Box<dyn Query>>,
+}
+
+impl Found {
+    fn plain(each: Vec<Box<dyn Query>>) -> Self {
+        Self { each, beside: Vec::new() }
     }
 }
 

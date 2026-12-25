@@ -383,9 +383,12 @@ impl Kind {
         if option == "boost" && self.has_features() {
             return Err(mapping_error(format!("Unknown parameter [boost] on mapper [{field}]")));
         }
-        let known =
-            self.options().contains(&option) && (option != "scaling_factor" || self == Kind::ScaledFloat);
-        if known {
+        let is_known = match option {
+            "scaling_factor" => self == Kind::ScaledFloat,
+            "time_series_dimension" => !matches!(self, Kind::Object | Kind::ScaledFloat),
+            _ => true,
+        };
+        if is_known && self.options().contains(&option) {
             return Ok(());
         }
         Err(mapping_error(format!(

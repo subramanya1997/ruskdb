@@ -17,6 +17,7 @@ mod mapper;
 mod numbers;
 mod ranges;
 mod scratch;
+mod series;
 mod synthetic;
 mod tokens;
 mod values;
@@ -35,10 +36,15 @@ pub use grow::{complete_lengths, widest_schema};
 pub use local::{SplitCache, SplitCacheStats};
 pub use mapper::{DocMapper, ID_FIELD, MappedField, SOURCE_FIELD, SystemFields, upper_ends};
 pub use numbers::{
-    DocNumbers, IGNORED_FIELD, Names, PLACE_FIELD, ROUTING_FIELD, SegmentTable, SplitNumbers, Versions,
+    DocNumbers, IGNORED_FIELD, Names, PLACE_FIELD, ROUTING_FIELD, SegmentTable, SeqNos, SplitNumbers,
+    Versions,
 };
 pub use ranges::{End, Span, ip_at, place_of_ip};
 pub use scratch::ScratchDirectory;
+pub use series::{
+    Identity, NO_ROUTING, Period, ROUTING_HASH_FIELD, SERIES_FIELD, Series, check_times, complete, instant,
+    route_by_dimensions,
+};
 pub use tokens::TokenCounts;
 pub use values::{Reading, Scalar, base64_text, ip_text, parse_ip, to_half};
 pub use vectors::{
