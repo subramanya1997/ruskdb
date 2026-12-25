@@ -2,13 +2,13 @@
 
 use std::sync::Arc;
 
-use tantivy::query::{
-    AllQuery, BooleanQuery, ConstScorer, EnableScoring, Explanation, Occur, Query, Scorer, Weight,
-};
+use tantivy::query::{AllQuery, EnableScoring, Explanation, Occur, Query, Scorer, Weight};
 use tantivy::{DocId, DocSet, Score, SeekDangerResult, SegmentReader, TERMINATED, Term};
 
+use super::guarded::bool_of;
 use super::runtime::RuntimeQuery;
-use super::scripts::{ScriptQuery, asks_script};
+use super::scripts::ScriptQuery;
+use super::two_steps::all_scored;
 
 /// Finds what `inner` finds and scores it `score`. The scores of `inner`
 /// are never worked out, and the best hits are simply the first ones.
@@ -51,12 +51,7 @@ pub(crate) fn narrowed(query: Box<dyn Query>, filter: Box<dyn Query>) -> Box<dyn
     if query.is::<AllQuery>() {
         return ConstantQuery::boxed(filter, 1.0);
     }
-    let scripts_last = asks_script(&*query);
-    let mut both = vec![(Occur::Must, query), (Occur::Must, ConstantQuery::boxed(filter, 0.0))];
-    if scripts_last {
-        both.reverse();
-    }
-    Box::new(BooleanQuery::new(both))
+    bool_of(vec![(Occur::Must, query), (Occur::Must, ConstantQuery::boxed(filter, 0.0))], 0)
 }
 
 /// Scoring turned off.
@@ -101,7 +96,7 @@ struct ConstantWeight {
 
 impl Weight for ConstantWeight {
     fn scorer(&self, reader: &SegmentReader, boost: Score) -> tantivy::Result<Box<dyn Scorer>> {
-        Ok(Box::new(ConstScorer::new(self.inner.scorer(reader, 1.0)?, self.score * boost)))
+        Ok(all_scored(self.inner.scorer(reader, 1.0)?, self.score * boost))
     }
 
     fn scorer_danger(
@@ -111,7 +106,7 @@ impl Weight for ConstantWeight {
         boost: Score,
     ) -> tantivy::Result<(SeekDangerResult, Box<dyn Scorer>)> {
         let (found, inner) = self.inner.scorer_danger(reader, target, 1.0)?;
-        Ok((found, Box::new(ConstScorer::new(inner, self.score * boost))))
+        Ok((found, all_scored(inner, self.score * boost)))
     }
 
     fn explain(&self, reader: &SegmentReader, doc: DocId) -> tantivy::Result<Explanation> {

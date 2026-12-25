@@ -16,7 +16,7 @@ use ruskdb_vector::Numbers;
 use serde_json::{Value, json};
 use tantivy::columnar::{BytesColumn, Column};
 use tantivy::index::SegmentId;
-use tantivy::query::{EnableScoring, Query, Scorer};
+use tantivy::query::{EnableScoring, Query};
 use tantivy::{DateTime, DocAddress, DocId, Searcher, SegmentReader};
 
 use crate::aggs::java_double;
@@ -24,6 +24,7 @@ use crate::decimal::Decimal;
 use crate::leaf::err;
 use crate::query::Occasion;
 use crate::query::ranges::SpanColumns;
+use crate::query::two_steps::Among;
 use crate::ranking::{Held, no_column};
 use crate::request::FieldAsked;
 use crate::scripts::{Computed, Reader, Ready, Run};
@@ -407,7 +408,7 @@ pub(crate) struct Opened {
 }
 
 /// A query, and what goes through the documents that match it.
-type Asking = (Arc<dyn Query>, Box<dyn Scorer>);
+type Asking = (Arc<dyn Query>, Among);
 
 impl Opened {
     pub fn get(&mut self, segment: &SegmentReader, name: &str, held: Held) -> Result<&Values> {
@@ -427,16 +428,16 @@ impl Opened {
         let segment = searcher.segment_reader(segment_ord);
         let key = (segment.segment_id(), Arc::as_ptr(query).cast::<()>() as usize);
         // What looks for documents only goes forward.
-        let open = self.queries.remove(&key).filter(|(_, scorer)| scorer.doc() <= doc);
-        let (query, mut scorer) = match open {
+        let open = self.queries.remove(&key).filter(|(_, among)| among.is_before(doc));
+        let (query, mut among) = match open {
             Some(open) => open,
             None => {
                 let weight = query.weight(EnableScoring::disabled_from_searcher(searcher)).map_err(err)?;
-                (query.clone(), weight.scorer(segment, 1.0).map_err(err)?)
+                (query.clone(), Among::new(weight.scorer(segment, 1.0).map_err(err)?))
             }
         };
-        let holds = scorer.doc() == doc || (scorer.doc() < doc && scorer.seek(doc) == doc);
-        self.queries.insert(key, (query, scorer));
+        let holds = among.has(doc);
+        self.queries.insert(key, (query, among));
         Ok(holds)
     }
 

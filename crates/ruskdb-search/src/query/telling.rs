@@ -9,7 +9,9 @@ use tantivy::query::{
 };
 use tantivy::{Score, Term};
 
+use super::guarded::best_of;
 use super::positions::Wanted;
+use super::scripts::asks_script;
 
 /// `inner` with its scores multiplied.
 #[derive(Debug, Clone)]
@@ -67,6 +69,9 @@ impl BestOf {
 
 impl Query for BestOf {
     fn weight(&self, scoring: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
+        if self.each().any(asks_script) {
+            return best_of(&self.each, self.share, scoring);
+        }
         let each = self.each.iter().map(|query| Ok((Occur::Should, query.weight(scoring)?)));
         let (each, share) = (each.collect::<tantivy::Result<_>>()?, self.share);
         let combined = Box::new(move || DisjunctionMaxCombiner::with_tie_breaker(share));

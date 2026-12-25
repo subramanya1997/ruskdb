@@ -13,7 +13,7 @@ use ruskdb_script::Asked;
 use ruskdb_split::DocMapper;
 use serde_json::{Value, json};
 use tantivy::DocAddress;
-use tantivy::query::{BooleanQuery, Query};
+use tantivy::query::Query;
 
 use super::everywhere::Everywhere;
 use super::failures::Stop;
@@ -28,6 +28,7 @@ use crate::highlight::HighlightSpec;
 use crate::knn::NearestQuery;
 use crate::leaf::{self, CountPlan, Known, LeafRequest, LeafResponse, Limits, Separate};
 use crate::profile::{Profile, Times};
+use crate::query::guarded::union;
 use crate::query::mishap::{Abandoned, Mishap};
 use crate::query::telling::Boosted;
 use crate::query::{Built, Occasion, boosted, calls_stored_scripts, everything_scored, narrowed};
@@ -239,11 +240,7 @@ fn joined(asked: Option<Built>, request: &SearchRequest, nearest: &Sections) -> 
         named.extend(knn.name.clone().map(|name| (name, query.box_clone())));
         any.push(query);
     }
-    let query = match any.len() {
-        1 => any.remove(0),
-        _ => Box::new(BooleanQuery::union(any)),
-    };
-    Built { query, named }
+    Built { query: union(any), named }
 }
 
 /// What a search is made ready from, in one index.

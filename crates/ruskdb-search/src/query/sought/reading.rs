@@ -4,19 +4,17 @@ use std::collections::HashSet;
 
 use ruskdb_common::Kind;
 use tantivy::Term;
-use tantivy::query::{
-    AllQuery, BooleanQuery, EmptyQuery, Occur, PhrasePrefixQuery, PhraseQuery, Query, TermQuery,
-};
+use tantivy::query::{AllQuery, EmptyQuery, Occur, PhrasePrefixQuery, PhraseQuery, Query, TermQuery};
 use tantivy::schema::{Field, Type};
 
 use super::{How, Leaf, Looks, Node, Numbers, On, Several, Test};
 use crate::fuzzy::{Blended, Near, ScoredFuzzyQuery};
 use crate::phrase::PrunedPhraseQuery;
 use crate::query::compound::DemotingQuery;
-use crate::query::compound::as_asked;
 use crate::query::constant::ConstantQuery;
 use crate::query::covering::CoveringQuery;
 use crate::query::functions::FunctionScoreQuery;
+use crate::query::guarded::clauses_of;
 use crate::query::intervals::Intervals;
 use crate::query::kinds::ColumnPattern;
 use crate::query::pattern::PatternQuery;
@@ -103,9 +101,8 @@ impl<'a> Making<'a> {
         if let Some(scored) = query.downcast_ref::<FunctionScoreQuery>() {
             return self.node(scored.inner(), named, weight, known);
         }
-        if let Some(query) = query.downcast_ref::<BooleanQuery>() {
-            let least = query.get_minimum_number_should_match();
-            let clauses = query.clauses().iter().map(as_asked).collect();
+        if let Some((clauses, least)) = clauses_of(query) {
+            let clauses = clauses.iter().map(|(occur, clause)| (*occur, &**clause)).collect();
             return match self.several(clauses, least, named, weight, known) {
                 Some(node) => node,
                 None => elsewhere(query, known),

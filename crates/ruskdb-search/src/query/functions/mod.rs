@@ -11,10 +11,9 @@ use std::fmt;
 use std::sync::Arc;
 
 use ruskdb_common::Problem;
-use tantivy::fastfield::AliveBitSet;
-use tantivy::query::{EnableScoring, Explanation, Query, Scorer, Weight};
+use tantivy::query::{EnableScoring, Explanation, Query, Weight};
 use tantivy::schema::Schema;
-use tantivy::{DocId, DocSet, Score, SeekDangerResult, SegmentReader, TERMINATED, Term};
+use tantivy::{DocId, Score, SegmentReader, TERMINATED, Term};
 
 use self::decay::{Decay, DecayHere};
 use self::factor::{Factor, FactorHere};
@@ -24,6 +23,7 @@ use super::constant::{no_match, unscored};
 use super::mishap::Mishap;
 use super::pattern::boosted;
 use super::scripts::{ScoreRun, ScoreScript, asks_script};
+use super::two_steps::{Among, Clause, Stepping, SteppingWeight, TwoSteps};
 use crate::aggs::java_double;
 use crate::describe::describe;
 
@@ -115,7 +115,12 @@ impl FunctionScoreQuery {
 
     /// Whether a script has a say in what it finds.
     pub fn asks_script(&self) -> bool {
-        let runs_script = |part: &Part| matches!(part.function, Function::Script(_));
+        let runs_script = |part: &Part| match &part.function {
+            Function::One | Function::Random(_) => false,
+            Function::Factor(factor) => factor.is_made(),
+            Function::Decay(decay) => decay.is_made(),
+            Function::Script(_) => true,
+        };
         asks_script(self.inner())
             || self.modes.min_score.is_some()
                 && (self.parts.iter().any(runs_script) || self.filters().any(asks_script))
@@ -162,7 +167,15 @@ impl Query for FunctionScoreQuery {
         }
         let inner = self.query.weight(if needs_score { scoring } else { unscored(scoring) })?;
         let (modes, mishap) = (self.modes.clone(), self.mishap.clone());
-        Ok(Box::new(FunctionScoreWeight { inner, needs_score, parts, modes, mishap }))
+        let asks_script = self.asks_script();
+        Ok(Box::new(SteppingWeight(FunctionScoreWeight {
+            inner,
+            needs_score,
+            parts,
+            modes,
+            mishap,
+            asks_script,
+        })))
     }
 
     fn query_terms<'a>(&'a self, visitor: &mut dyn FnMut(&'a Term, bool)) {
@@ -181,15 +194,22 @@ struct FunctionScoreWeight {
     parts: Vec<(Part, Option<Box<dyn Weight>>)>,
     modes: Modes,
     mishap: Mishap,
+    asks_script: bool,
 }
 
-impl FunctionScoreWeight {
-    fn open(&self, segment: &SegmentReader, boost: Score) -> tantivy::Result<FunctionScorer> {
+impl Stepping for FunctionScoreWeight {
+    type Steps<C: Clause> = FunctionScoreSteps<C>;
+
+    fn asks_script(&self) -> bool {
+        self.asks_script
+    }
+
+    fn on<C: Clause>(&self, segment: &SegmentReader, boost: Score) -> tantivy::Result<FunctionScoreSteps<C>> {
         let part = |(part, filter): &(Part, Option<Box<dyn Weight>>)| {
             Ok(PartHere {
                 filter: filter
                     .as_ref()
-                    .map(|filter| Matches::new(filter.scorer(segment, 1.0)?))
+                    .map(|filter| filter.scorer(segment, 1.0).map(Among::new))
                     .transpose()?,
                 function: match &part.function {
                     Function::One => Here::One,
@@ -201,41 +221,31 @@ impl FunctionScoreWeight {
                 weight: part.weight.map(f64::from),
             })
         };
-        Ok(FunctionScorer {
-            inner: self.inner.scorer(segment, boost)?,
+        Ok(FunctionScoreSteps {
+            inner: C::of(self.inner.scorer(segment, boost)?),
             needs_score: self.needs_score,
             parts: self.parts.iter().map(part).collect::<tantivy::Result<_>>()?,
             modes: self.modes.clone(),
             mishap: self.mishap.clone(),
-            alive: segment.alive_bitset().cloned(),
+            at: 0,
             known: None,
             is_over: false,
         })
     }
-}
 
-impl Weight for FunctionScoreWeight {
-    fn scorer(&self, segment: &SegmentReader, boost: Score) -> tantivy::Result<Box<dyn Scorer>> {
-        let mut scorer = self.open(segment, boost)?;
-        scorer.settle();
-        Ok(Box::new(scorer))
-    }
-
-    fn explain(&self, segment: &SegmentReader, doc: DocId) -> tantivy::Result<Explanation> {
-        let mut scorer = self.open(segment, 1.0)?;
-        if scorer.inner.doc() > doc || scorer.inner.seek(doc) != doc {
-            return Err(no_match(doc));
-        }
-        let score = scorer.scored();
-        if self.modes.min_score.is_some_and(|least| score < least) {
-            return Err(no_match(doc));
-        }
+    fn explain<C: Clause>(
+        &self,
+        segment: &SegmentReader,
+        doc: DocId,
+        mut steps: FunctionScoreSteps<C>,
+    ) -> tantivy::Result<Explanation> {
+        let score = steps.scored();
         if self.parts.is_empty() {
             return self.inner.explain(segment, doc);
         }
-        let before = scorer.before();
-        let Ok(factor) = scorer.factor(doc, before) else { return Err(no_match(doc)) };
-        let functions = self.explain_functions(&mut scorer, segment.schema(), doc, (before, factor));
+        let before = steps.before();
+        let Ok(factor) = steps.factor(doc, before) else { return Err(no_match(doc)) };
+        let functions = self.explain_functions(&mut steps.parts, segment.schema(), doc, (before, factor));
         let most = f64::from(self.modes.max_boost);
         let mut at_most = Explanation::new("min of:", factor.min(most) as Score);
         at_most.add_detail(functions);
@@ -258,13 +268,13 @@ impl Weight for FunctionScoreWeight {
 impl FunctionScoreWeight {
     fn explain_functions(
         &self,
-        scorer: &mut FunctionScorer,
+        parts: &mut [PartHere],
         schema: &Schema,
         doc: DocId,
         (score, factor): (Score, f64),
     ) -> Explanation {
         let mut each = Vec::new();
-        for ((part, _), here) in self.parts.iter().zip(&mut scorer.parts) {
+        for ((part, _), here) in self.parts.iter().zip(parts) {
             if !here.is_about(doc) {
                 continue;
             }
@@ -315,31 +325,6 @@ impl FunctionScoreWeight {
     }
 }
 
-/// Tells whether documents, asked for in their order, are among some.
-struct Matches {
-    docs: Box<dyn Scorer>,
-    /// The next of them, or a document before it.
-    next: DocId,
-    is_match: bool,
-}
-
-impl Matches {
-    fn new(docs: Box<dyn Scorer>) -> tantivy::Result<Self> {
-        let next = docs.doc();
-        Ok(Self { docs, next, is_match: next != TERMINATED })
-    }
-
-    fn has(&mut self, doc: DocId) -> bool {
-        if doc > self.next || (doc == self.next && !self.is_match) {
-            (self.next, self.is_match) = match self.docs.seek_danger(doc) {
-                SeekDangerResult::Found => (doc, true),
-                SeekDangerResult::SeekLowerBound(next) => (next.max(doc + 1), false),
-            };
-        }
-        doc == self.next && self.is_match
-    }
-}
-
 /// A function on the documents of a segment, which are asked for in their
 /// order.
 enum Here {
@@ -375,7 +360,7 @@ impl Here {
 }
 
 struct PartHere {
-    filter: Option<Matches>,
+    filter: Option<Among>,
     function: Here,
     weight: Option<f64>,
 }
@@ -386,19 +371,19 @@ impl PartHere {
     }
 }
 
-struct FunctionScorer {
-    inner: Box<dyn Scorer>,
+struct FunctionScoreSteps<C> {
+    inner: C,
     needs_score: bool,
     parts: Vec<PartHere>,
     modes: Modes,
     mishap: Mishap,
-    alive: Option<AliveBitSet>,
+    at: DocId,
     /// The score of the document it is at, once somebody has asked.
     known: Option<Score>,
     is_over: bool,
 }
 
-impl FunctionScorer {
+impl<C: TwoSteps> FunctionScoreSteps<C> {
     /// What the query says about the document it is at.
     fn before(&mut self) -> Score {
         if self.needs_score { self.inner.score() } else { 0.0 }
@@ -458,49 +443,32 @@ impl FunctionScorer {
         if let Some(score) = self.known {
             return score;
         }
-        let doc = self.inner.doc();
-        let score = self.score_of(doc).unwrap_or_else(|problem| {
-            // Nobody wants to hear what is wrong with a deleted document.
-            if self.alive.as_ref().is_none_or(|alive| alive.is_alive(doc)) {
-                self.mishap.set(problem);
-                self.is_over = true;
-            }
+        let score = self.score_of(self.at).unwrap_or_else(|problem| {
+            self.mishap.set(problem);
+            self.is_over = true;
             0.0
         });
         *self.known.insert(score)
     }
-
-    /// Moves on to the next document that scores enough, if this one does
-    /// not.
-    fn settle(&mut self) -> DocId {
-        self.known = None;
-        if let Some(least) = self.modes.min_score {
-            while self.doc() != TERMINATED && self.scored() < least {
-                self.inner.advance();
-                self.known = None;
-            }
-        }
-        self.doc()
-    }
 }
 
-impl DocSet for FunctionScorer {
-    fn advance(&mut self) -> DocId {
-        self.inner.advance();
-        self.settle()
-    }
-
-    fn seek(&mut self, target: DocId) -> DocId {
-        if self.doc() >= target {
-            return self.doc();
-        }
-        self.inner.seek(target);
-        self.settle()
-    }
-
-    fn doc(&self) -> DocId {
+impl<C: TwoSteps> TwoSteps for FunctionScoreSteps<C> {
+    fn propose(&mut self, target: DocId) -> DocId {
         let is_over = |part: &PartHere| matches!(&part.function, Here::Script(run) if run.is_over());
-        if self.is_over || self.parts.iter().any(is_over) { TERMINATED } else { self.inner.doc() }
+        self.known = None;
+        self.at = match self.is_over || self.parts.iter().any(is_over) {
+            true => TERMINATED,
+            false => self.inner.propose(target),
+        };
+        self.at
+    }
+
+    fn confirm(&mut self) -> bool {
+        self.inner.confirm() && self.modes.min_score.is_none_or(|least| self.scored() >= least)
+    }
+
+    fn score(&mut self) -> Score {
+        self.scored()
     }
 
     fn size_hint(&self) -> u32 {
@@ -510,11 +478,5 @@ impl DocSet for FunctionScorer {
     fn cost(&self) -> u64 {
         let more = if self.modes.min_score.is_some() { 1 + self.parts.len() as u64 } else { 1 };
         self.inner.cost().saturating_mul(more)
-    }
-}
-
-impl Scorer for FunctionScorer {
-    fn score(&mut self) -> Score {
-        self.scored()
     }
 }

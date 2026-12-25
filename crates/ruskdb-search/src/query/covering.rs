@@ -1,27 +1,21 @@
 //! `terms_set`: documents with as many of some values as each of them asks
 //! for.
 
-use std::cell::RefCell;
-use std::cmp::Reverse;
-use std::collections::BinaryHeap;
-use std::collections::binary_heap::PeekMut;
 use std::fmt;
 use std::sync::Arc;
 
 use ruskdb_common::{Problem, Result};
 use ruskdb_script::Context;
 use serde_json::Value;
-use tantivy::fastfield::AliveBitSet;
-use tantivy::query::{EmptyQuery, EnableScoring, Explanation, Occur, Query, Scorer, Weight};
-use tantivy::{DocId, DocSet, Score, SeekDangerResult, SegmentReader, TERMINATED, Term};
+use tantivy::query::{EmptyQuery, EnableScoring, Explanation, Occur, Query, Weight};
+use tantivy::{DocId, Score, SegmentReader, Term};
 
 use super::Building;
 use super::compound::combined;
-use super::constant::no_match;
 use super::functions::{FieldColumn, Numbers};
-use super::judged::COST;
 use super::options::{Minimum, Options, failed_to_create, illegal, on_shard, token, unreadable};
 use super::scripts::asks_script;
+use super::two_steps::{Among, COST, Clause, Several, Stepping, SteppingWeight, TwoSteps};
 use crate::scripts::{Ready, Run};
 
 /// Where it is said how many matches a document needs.
@@ -149,11 +143,11 @@ impl CoveringQuery {
 
 impl Query for CoveringQuery {
     fn weight(&self, scoring: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
-        Ok(Box::new(CoveringWeight {
+        Ok(Box::new(SteppingWeight(CoveringWeight {
             each: self.each.iter().map(|query| query.weight(scoring)).collect::<tantivy::Result<_>>()?,
             least: self.least.clone(),
-            is_scored: scoring.is_scoring_enabled(),
-        }))
+            asks_script: self.asks_script(),
+        })))
     }
 
     fn query_terms<'a>(&'a self, visitor: &mut dyn FnMut(&'a Term, bool)) {
@@ -164,59 +158,46 @@ impl Query for CoveringQuery {
 struct CoveringWeight {
     each: Vec<Box<dyn Weight>>,
     least: Least,
-    is_scored: bool,
+    asks_script: bool,
 }
 
-impl CoveringWeight {
-    fn open(&self, segment: &SegmentReader, boost: Score) -> tantivy::Result<CoveringScorer> {
-        let each = self.each.iter().map(|weight| weight.scorer(segment, boost));
-        let each = each.collect::<tantivy::Result<Vec<_>>>()?;
-        let docs = each.iter().enumerate().map(|(n, scorer)| Reverse((scorer.doc(), n)));
-        let queue = docs.filter(|Reverse((doc, _))| *doc != TERMINATED).collect();
-        let alive = || segment.alive_bitset().cloned();
+struct CoveringSteps<C> {
+    several: Several<C>,
+    least: LeastHere,
+    /// How many matches the document it is at needs.
+    needed: usize,
+}
+
+impl Stepping for CoveringWeight {
+    type Steps<C: Clause> = CoveringSteps<C>;
+
+    fn asks_script(&self) -> bool {
+        self.asks_script
+    }
+
+    fn on<C: Clause>(&self, segment: &SegmentReader, boost: Score) -> tantivy::Result<CoveringSteps<C>> {
+        let each = self.each.iter().map(|weight| weight.scorer(segment, boost).map(C::of));
         let least = match &self.least {
-            Least::Field(field) => {
-                let alive = if field.is_made() { alive() } else { None };
-                LeastHere::Field(Box::new(Numbers::on(field, segment)?), Vec::new(), alive)
-            }
-            Least::Script(script) => LeastHere::Script(Box::new(script.on(segment)), alive()),
+            Least::Field(field) => LeastHere::Field(Box::new(Numbers::on(field, segment)?), Vec::new()),
+            Least::Script(script) => LeastHere::Script(Box::new(script.on(segment))),
         };
-        let (size, cost) = (
-            each.iter().map(|scorer| scorer.size_hint()).max().unwrap_or(0),
-            each.iter().map(|scorer| scorer.cost()).sum(),
-        );
-        let is_scored = self.is_scored;
-        let at = At { doc: 0, is_match: false, matches: 0, needed: 0, score: 0.0 };
-        Ok(CoveringScorer { size, cost, inner: RefCell::new(Matches { each, queue, least, is_scored, at }) })
-    }
-}
-
-impl Weight for CoveringWeight {
-    fn scorer(&self, segment: &SegmentReader, boost: Score) -> tantivy::Result<Box<dyn Scorer>> {
-        Ok(Box::new(self.open(segment, boost)?))
+        let each = each.collect::<tantivy::Result<Vec<C>>>()?;
+        let all = each.len();
+        Ok(CoveringSteps { several: Several::new(each, all, 1), least, needed: 0 })
     }
 
-    fn scorer_danger(
+    fn explain<C: Clause>(
         &self,
         segment: &SegmentReader,
-        target: DocId,
-        boost: Score,
-    ) -> tantivy::Result<(SeekDangerResult, Box<dyn Scorer>)> {
-        let mut scorer = self.open(segment, boost)?;
-        Ok((scorer.seek_danger(target), Box::new(scorer)))
-    }
-
-    fn explain(&self, segment: &SegmentReader, doc: DocId) -> tantivy::Result<Explanation> {
-        let mut scorer = self.open(segment, 1.0)?;
-        if scorer.seek_danger(doc) != SeekDangerResult::Found {
-            return Err(no_match(doc));
-        }
-        let At { matches, needed, score, .. } = scorer.inner.into_inner().at;
+        doc: DocId,
+        mut steps: CoveringSteps<C>,
+    ) -> tantivy::Result<Explanation> {
+        let score = steps.score();
+        let (matches, needed) = (steps.several.matched(), steps.needed);
         let what = format!("{matches} matches for {needed} required matches, sum of:");
-        let mut sum = Explanation::new_with_string(what, score as Score);
+        let mut sum = Explanation::new_with_string(what, score);
         for weight in &self.each {
-            let mut clause = weight.scorer(segment, 1.0)?;
-            if clause.doc() <= doc && clause.seek(doc) == doc {
+            if Among::new(weight.scorer(segment, 1.0)?).has(doc) {
                 sum.add_detail(weight.explain(segment, doc)?);
             }
         }
@@ -225,8 +206,8 @@ impl Weight for CoveringWeight {
 }
 
 enum LeastHere {
-    Field(Box<Numbers>, Vec<f64>, Option<AliveBitSet>),
-    Script(Box<Run>, Option<AliveBitSet>),
+    Field(Box<Numbers>, Vec<f64>),
+    Script(Box<Run>),
 }
 
 impl LeastHere {
@@ -234,164 +215,41 @@ impl LeastHere {
     /// whatever it has.
     fn of(&mut self, doc: DocId) -> Option<usize> {
         let number = match self {
-            // Nobody wants to hear what is wrong with deleted ones.
-            Self::Field(.., Some(alive)) | Self::Script(_, Some(alive)) if alive.is_deleted(doc) => {
-                return None;
-            }
-            Self::Field(numbers, values, _) => {
+            Self::Field(numbers, values) => {
                 numbers.read(doc, values);
                 values.iter().copied().reduce(f64::min)?
             }
-            Self::Script(run, _) => run.on(doc, |env| env.run_number()).flatten()?,
+            Self::Script(run) => run.on(doc, |env| env.run_number()).flatten()?,
         };
         Some((number as usize).max(1))
     }
 }
 
-/// Finds out how many matches a document needs no sooner than somebody has
-/// to know. What another clause excludes is never shown to a script.
-struct CoveringScorer {
-    size: u32,
-    cost: u64,
-    inner: RefCell<Matches>,
-}
-
-/// The document a scorer is at.
-struct At {
-    /// Those before are of no interest any more.
-    doc: DocId,
-    /// Whether that one is known to match.
-    is_match: bool,
-    matches: usize,
-    needed: usize,
-    score: f64,
-}
-
-struct Matches {
-    each: Vec<Box<dyn Scorer>>,
-    /// The next document of every clause that has one.
-    queue: BinaryHeap<Reverse<(DocId, usize)>>,
-    least: LeastHere,
-    is_scored: bool,
-    at: At,
-}
-
-impl Matches {
-    fn next(&self) -> DocId {
-        self.queue.peek().map_or(TERMINATED, |Reverse((doc, _))| *doc)
+impl<C: TwoSteps> TwoSteps for CoveringSteps<C> {
+    fn propose(&mut self, target: DocId) -> DocId {
+        self.several.propose(target)
     }
 
-    /// Moves all clauses that are before `target` to it or behind it.
-    fn skip_to(&mut self, target: DocId) {
-        while let Some(mut first) = self.queue.peek_mut() {
-            let Reverse((doc, n)) = *first;
-            if doc >= target {
-                break;
-            }
-            match self.each[n].seek(target) {
-                TERMINATED => drop(PeekMut::pop(first)),
-                next => first.0.0 = next,
-            }
-        }
-        (self.at.doc, self.at.is_match) = (target, target == TERMINATED);
+    fn confirm(&mut self) -> bool {
+        let needed = self.least.of(self.several.at());
+        self.needed = needed.unwrap_or(0);
+        needed.is_some_and(|needed| self.several.have(needed, true))
     }
 
-    /// Whether the next document of any clause has enough of them. All
-    /// clauses are behind it then.
-    fn try_next(&mut self) -> bool {
-        let doc = self.next();
-        let (mut matches, mut score) = (0, 0.0);
-        while let Some(mut first) = self.queue.peek_mut() {
-            let Reverse((at, n)) = *first;
-            if at != doc {
-                break;
-            }
-            let clause = &mut self.each[n];
-            matches += 1;
-            if self.is_scored {
-                score += f64::from(clause.score());
-            }
-            match clause.advance() {
-                TERMINATED => drop(PeekMut::pop(first)),
-                next => first.0.0 = next,
-            }
-        }
-        let needed = self.least.of(doc);
-        let is_match = needed.is_some_and(|needed| matches >= needed);
-        let doc = if is_match { doc } else { doc + 1 };
-        self.at = At { doc, is_match, matches, needed: needed.unwrap_or(0), score };
-        is_match
-    }
-
-    /// Finds the next match, unless it is there.
-    fn settle(&mut self) -> DocId {
-        while !self.at.is_match {
-            match self.next() {
-                TERMINATED => (self.at.doc, self.at.is_match) = (TERMINATED, true),
-                _ => {
-                    self.try_next();
-                }
-            }
-        }
-        self.at.doc
-    }
-}
-
-impl DocSet for CoveringScorer {
-    fn advance(&mut self) -> DocId {
-        let inner = self.inner.get_mut();
-        // All clauses are behind a match already.
-        if inner.settle() != TERMINATED {
-            inner.at.is_match = false;
-        }
-        inner.settle()
-    }
-
-    fn seek(&mut self, target: DocId) -> DocId {
-        let inner = self.inner.get_mut();
-        if inner.at.doc < target {
-            inner.skip_to(target);
-        }
-        inner.settle()
-    }
-
-    fn seek_danger(&mut self, target: DocId) -> SeekDangerResult {
-        let inner = self.inner.get_mut();
-        if inner.at.doc < target {
-            inner.skip_to(target);
-        }
-        if !inner.at.is_match && inner.next() == target {
-            inner.try_next();
-        } else if !inner.at.is_match {
-            inner.at.doc = inner.at.doc.max(inner.next());
-        }
-        match inner.at.is_match && inner.at.doc == target && target != TERMINATED {
-            true => SeekDangerResult::Found,
-            false => SeekDangerResult::SeekLowerBound(inner.at.doc),
-        }
-    }
-
-    fn doc(&self) -> DocId {
-        self.inner.borrow_mut().settle()
+    fn score(&mut self) -> Score {
+        self.several.scores().map(f64::from).sum::<f64>() as Score
     }
 
     fn size_hint(&self) -> u32 {
-        self.size
+        self.several.size_hint()
     }
 
     fn cost(&self) -> u64 {
-        let is_made = match &self.inner.borrow().least {
-            LeastHere::Field(numbers, ..) => numbers.are_made(),
-            LeastHere::Script(..) => true,
+        let is_made = match &self.least {
+            LeastHere::Field(numbers, _) => numbers.are_made(),
+            LeastHere::Script(_) => true,
         };
-        if is_made { self.cost.saturating_mul(COST) } else { self.cost }
-    }
-}
-
-impl Scorer for CoveringScorer {
-    fn score(&mut self) -> Score {
-        let inner = self.inner.get_mut();
-        inner.settle();
-        inner.at.score as Score
+        let cost = self.several.cost();
+        if is_made { cost.saturating_mul(COST) } else { cost }
     }
 }

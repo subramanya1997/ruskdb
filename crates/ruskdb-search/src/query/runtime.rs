@@ -14,9 +14,9 @@ use tantivy::{DocId, Score, SegmentReader, Term};
 
 use super::automaton::Matcher;
 use super::constant::ConstantQuery;
-use super::judged::{Judge, JudgedWeight, Judging};
 use super::options::{scalar_text, uncreated};
 use super::positions::{TooMany, Wanted};
+use super::two_steps::{Judge, Judged, Judging, SteppingWeight};
 use super::{Building, dates};
 use crate::fuzzy::{Near, Reach};
 use crate::scripts::{Computed, Reader};
@@ -129,7 +129,7 @@ impl fmt::Display for RuntimeQuery {
 
 impl Query for RuntimeQuery {
     fn weight(&self, _: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
-        Ok(Box::new(JudgedWeight(self.clone())))
+        Ok(Box::new(SteppingWeight(Judged(self.clone()))))
     }
 }
 

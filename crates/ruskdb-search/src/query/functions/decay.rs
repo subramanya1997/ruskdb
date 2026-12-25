@@ -225,6 +225,13 @@ enum Here {
     Nothing,
 }
 
+impl Decay {
+    /// Whether a script makes the values.
+    pub fn is_made(&self) -> bool {
+        self.field.is_made()
+    }
+}
+
 pub(super) struct DecayHere {
     decay: Decay,
     held: Here,

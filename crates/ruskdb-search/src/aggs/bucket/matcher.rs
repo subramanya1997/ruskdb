@@ -10,6 +10,8 @@ use super::single::empty_query;
 use crate::aggs::source::Binding;
 use crate::aggs::tree::Segment;
 use crate::leaf::SplitStats;
+use crate::query::scripts::asks_script;
+use crate::query::two_steps::Among;
 
 /// A query as part of an aggregation.
 pub(crate) struct Matcher {
@@ -22,6 +24,8 @@ pub(crate) struct Matcher {
 pub(crate) enum Matches {
     All,
     Some(Box<dyn Scorer>),
+    /// Found by a script, which is only to see the documents asked about.
+    Asked(Among),
 }
 
 impl Matcher {
@@ -49,8 +53,11 @@ impl Matcher {
         if self.query.downcast_ref::<AllQuery>().is_some() {
             return Ok(Matches::All);
         }
-        let weight = self.weight(segment.split)?;
-        Ok(Matches::Some(weight.scorer(segment.reader, 1.0).map_err(read_error)?))
+        let scorer = self.weight(segment.split)?.scorer(segment.reader, 1.0).map_err(read_error)?;
+        Ok(match asks_script(&*self.query) {
+            true => Matches::Asked(Among::new(scorer)),
+            false => Matches::Some(scorer),
+        })
     }
 }
 
@@ -59,9 +66,12 @@ impl Matches {
     /// neither here nor from call to call.
     #[inline]
     pub fn mark(&mut self, docs: &[DocId], mut with: impl FnMut(usize, bool)) {
-        let Matches::Some(scorer) = self else {
-            (0..docs.len()).for_each(|at| with(at, true));
-            return;
+        let scorer = match self {
+            Matches::All => return (0..docs.len()).for_each(|at| with(at, true)),
+            Matches::Asked(among) => {
+                return docs.iter().enumerate().for_each(|(at, &doc)| with(at, among.has(doc)));
+            }
+            Matches::Some(scorer) => scorer,
         };
         let mut next = scorer.doc();
         for (at, &doc) in docs.iter().enumerate() {
