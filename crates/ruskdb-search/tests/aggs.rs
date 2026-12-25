@@ -330,6 +330,89 @@ async fn answers_do_not_depend_on_how_documents_are_spread() {
     }
 }
 
+/// Whatever is asked inside of a bucket has the answer of a search for the
+/// documents of that bucket, also where there are none of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn terms_without_documents_do_not_mix_up_what_is_inside_of_others() {
+    let docs = (0..1200).map(|n| {
+        let ip = format!("10.0.{}.{}", n % 5, n % 7);
+        json!({
+            "tag": format!("t{:02}", n % 40), "flag": n % 2 == 1, "count": n * 7, "price": (n % 9) as f64 / 2.0,
+            "day": 1_600_000_000_000u64 + n * 5_000_000, "ip": ip, "note": format!("word{} thing", n % 3),
+        })
+    });
+    let cluster = TestCluster::new();
+    cluster.create_index(config("odd")).await;
+    cluster.ingest_docs("odd", &docs.collect::<Vec<_>>()).await.unwrap();
+
+    let sum = json!({ "sum": { "sum": { "field": "count" } } });
+    let few = json!([{ "to": 1 }, { "from": 1, "to": 3 }, { "from": 2 }]);
+    let small = json!({ "range": { "price": { "lt": 2 } } });
+    let late = json!({ "range": { "count": { "gte": 4000 } } });
+    let days = json!([{ "to": "2020-09-20" }, { "from": "2020-09-20" }]);
+    let subs = json!({
+        "one": { "filters": { "filters": { "late": late } }, "aggs": sum },
+        "filters": { "filters": { "filters": [late, small], "other_bucket": true }, "aggs": sum },
+        "pairs": { "adjacency_matrix": { "filters": { "late": late, "small": small } }, "aggs": sum },
+        "range": { "range": { "field": "price", "ranges": [{ "from": 2 }] }, "aggs": sum },
+        "ranges": { "range": { "field": "price", "ranges": few }, "aggs": {
+            "again": { "range": { "field": "count", "ranges": [{ "to": 5000 }, { "from": 5000 }] }, "aggs": sum } } },
+        "bare": { "range": { "field": "price", "ranges": few } },
+        "days": { "date_range": { "field": "day", "ranges": days }, "aggs": sum },
+        "nets": { "ip_range": { "field": "ip", "ranges": [{ "mask": "10.0.1.0/24" }, { "from": "10.0.2.0" }] } },
+        "filter": { "filter": late, "aggs": { "ranges": { "range": { "field": "price", "ranges": few } } } },
+        "missing": { "missing": { "field": "price" } },
+        "sample": { "sampler": { "shard_size": 5 }, "aggs": sum },
+        "counts": { "terms": { "field": "count", "size": 3, "order": { "_key": "desc" } } },
+        "with_sum": { "terms": { "field": "count", "size": 3 }, "aggs": sum },
+        "best": { "terms": { "field": "count", "size": 3, "order": { "sum": "desc" } }, "aggs": sum },
+        "empty": { "terms": { "field": "ip", "min_doc_count": 0 }, "aggs": {
+            "ranges": { "range": { "field": "price", "ranges": few }, "aggs": sum } } },
+        "rare": { "rare_terms": { "field": "count" } },
+        "notable": { "significant_terms": { "field": "ip" } },
+        "words": { "significant_text": { "field": "note" } },
+        "steps": { "histogram": { "field": "count", "interval": 7, "min_doc_count": 1 } },
+        "auto": { "auto_date_histogram": { "field": "day", "buckets": 4 }, "aggs": sum },
+        "subnets": { "ip_prefix": { "field": "ip", "prefix_length": 24 }, "aggs": sum },
+        "tuples": { "multi_terms": { "terms": [{ "field": "ip" }, { "field": "price" }] }, "aggs": sum },
+        "stats": { "extended_stats": { "field": "price" } }, "middle": { "percentiles": { "field": "price" } },
+        "hdr": { "percentiles": { "field": "price", "hdr": {} } }, "seen": { "cardinality": { "field": "count" } },
+        "strings": { "string_stats": { "field": "tag" } }, "matrix": { "matrix_stats": { "fields": ["price", "count"] } },
+        "weighted": { "weighted_avg": { "value": { "field": "price" }, "weight": { "field": "count" } } },
+        "top": { "top_metrics": { "metrics": { "field": "count" }, "sort": { "day": "desc" } } },
+        "hits": { "top_hits": { "size": 2, "sort": { "day": "desc" } } }, "sum": { "sum": { "field": "count" } },
+    });
+    let odd = json!({ "term": { "flag": true } });
+    let tags = |more: Value| {
+        let mut tags = json!({ "field": "tag", "min_doc_count": 0 });
+        tags.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        json!({ "terms": tags, "aggs": subs })
+    };
+    let aggs = json!({
+        "all": tags(json!({ "size": 100 })), "few": tags(json!({ "size": 21 })),
+        "names": tags(json!({ "size": 5, "order": { "_key": "desc" } })),
+        "sums": tags(json!({ "size": 23, "order": { "sum": "desc" } })),
+    });
+    let mut alone = BTreeMap::new();
+    for n in 0..40 {
+        let tag = format!("t{n:02}");
+        let query = json!({ "bool": { "filter": [odd, { "term": { "tag": tag } }] } });
+        alone.insert(tag, aggregate(&cluster, "odd", query, subs.clone()).await);
+    }
+    let answer = aggregate(&cluster, "odd", odd.clone(), aggs).await;
+    for (name, buckets, empty) in [("all", 40, 20), ("few", 21, 1), ("names", 5, 2), ("sums", 23, 3)] {
+        let found = answer[name]["buckets"].as_array().unwrap();
+        assert_eq!(found.len(), buckets, "{name}");
+        assert_eq!(found.iter().filter(|bucket| bucket["doc_count"] == 0).count(), empty, "{name}");
+        for bucket in found {
+            let tag = bucket["key"].as_str().unwrap();
+            for (sub, wanted) in alone[tag].as_object().unwrap() {
+                assert_same(&bucket[sub], wanted, &format!("{name}.{tag}.{sub}"));
+            }
+        }
+    }
+}
+
 /// Going from page to page finds every combination of values once, in order,
 /// with as many documents as there are.
 #[tokio::test(flavor = "multi_thread")]
