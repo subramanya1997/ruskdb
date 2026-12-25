@@ -7,11 +7,12 @@ use axum::http::header;
 use axum::response::{IntoResponse, Response};
 use futures::StreamExt;
 use ruskdb_common::{Error, Problem};
-use ruskdb_search::{Params, Responses, SearchRequest, SearchResponse, View};
+use ruskdb_metastore::Expand;
+use ruskdb_search::{Params, Responses, Scope, SearchRequest, SearchResponse, View};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use super::asked::Asked;
+use super::asked::{Asked, expand};
 use super::error::{classify, error_body};
 use super::{ApiResult, json_body};
 use crate::Node;
@@ -170,6 +171,8 @@ async fn search(
         return Err(Error::invalid("the line after a header must hold a search"));
     }
     let mut request = SearchRequest::from_json(&json_body(body.as_bytes())?)?;
-    request.apply(&params.with(options))?;
-    node.search.search(&target, &request).await
+    let params = params.with(options);
+    request.apply(&params)?;
+    let scope = Scope { expression: &target, expand: expand(&params, Expand::DOCUMENTS)? };
+    node.search.search(scope, &request).await
 }

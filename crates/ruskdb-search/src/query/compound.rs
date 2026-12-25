@@ -1,0 +1,239 @@
+//! Clauses made of other clauses.
+
+use std::sync::Arc;
+
+use ruskdb_common::{Error, Problem, Result};
+use serde_json::Value;
+use tantivy::query::{
+    AllQuery, BooleanQuery, DisjunctionMaxQuery, EmptyQuery, EnableScoring, Explanation, Occur, Query,
+    Scorer, Weight,
+};
+use tantivy::{DocId, DocSet, Score, SegmentReader, Term};
+
+use super::Building;
+use super::constant::{ConstantQuery, unscored};
+use super::options::{Minimum, ON_SHARDS, Options, token, unreadable};
+
+impl Building<'_> {
+    /// The clause in `body` under `key`, if there is one.
+    fn inner(&self, options: &Options<'_>, key: &str) -> Result<Option<Box<dyn Query>>> {
+        match options.get(key) {
+            None => Ok(None),
+            Some(Value::Array(_)) => Err(unreadable("unexpected token [START_ARRAY]")),
+            Some(clause) => self.clause(clause).map(Some),
+        }
+    }
+
+    pub(super) fn constant_score(&self, body: &Value) -> Result<Box<dyn Query>> {
+        let options = Options::body("constant_score", body)?;
+        options.only(&["filter"])?;
+        let filter = self.inner(&options, "filter")?;
+        let filter = filter.ok_or_else(|| unreadable("[constant_score] requires a 'filter' element"))?;
+        self.finish(&options, ConstantQuery::boxed(filter, 1.0))
+    }
+
+    pub(super) fn dis_max(&self, body: &Value) -> Result<Box<dyn Query>> {
+        let options = Options::body("dis_max", body)?;
+        options.only(&["queries", "tie_breaker"])?;
+        let queries = match options.get("queries") {
+            None => Vec::new(),
+            Some(Value::Array(clauses)) => {
+                clauses.iter().map(|clause| self.clause(clause)).collect::<Result<_>>()?
+            }
+            Some(clause) => vec![self.clause(clause)?],
+        };
+        if queries.is_empty() {
+            return Err(unreadable("[dis_max] requires 'queries' field with at least one clause"));
+        }
+        let tie_breaker = options.float("tie_breaker")?.unwrap_or(0.0);
+        self.finish(&options, Box::new(DisjunctionMaxQuery::with_tie_breaker(queries, tie_breaker)))
+    }
+
+    pub(super) fn boosting(&self, body: &Value) -> Result<Box<dyn Query>> {
+        let options = Options::body("boosting", body)?;
+        options.only(&["positive", "negative", "negative_boost"])?;
+        let positive = self.inner(&options, "positive")?;
+        let positive =
+            positive.ok_or_else(|| unreadable("[boosting] query requires 'positive' query to be set'"))?;
+        let negative = self.inner(&options, "negative")?;
+        let negative =
+            negative.ok_or_else(|| unreadable("[boosting] query requires 'negative' query to be set'"))?;
+        let factor = options.float("negative_boost")?.filter(|factor| *factor >= 0.0);
+        let factor = factor.ok_or_else(|| {
+            unreadable("[boosting] query requires 'negative_boost' to be set to be a positive value'")
+        })?;
+        self.finish(
+            &options,
+            Box::new(DemotingQuery { positive: positive.into(), negative: negative.into(), factor }),
+        )
+    }
+
+    pub(super) fn bool_clause(&self, body: &Value) -> Result<Box<dyn Query>> {
+        let options = Options::body("bool", body)?;
+        let known = [
+            "must",
+            "filter",
+            "should",
+            "must_not",
+            "mustNot",
+            "minimum_should_match",
+            "adjust_pure_negative",
+            "boost",
+            "_name",
+        ];
+        if let Some((key, _)) = options.iter().find(|(key, _)| !known.contains(&key.as_str())) {
+            let why = format!("[bool] unknown field [{key}]");
+            return Err(Problem::bad("x_content_parse_exception", why).into());
+        }
+        let clauses_of = |key: &str| -> Result<Vec<Box<dyn Query>>> {
+            let within = |clause: &Value| self.clause(clause).map_err(|error| in_field(key, error));
+            match options.get(key) {
+                None => Ok(Vec::new()),
+                Some(Value::Array(clauses)) => clauses.iter().map(within).collect(),
+                Some(clause @ Value::Object(_)) => Ok(vec![within(clause)?]),
+                Some(other) => {
+                    let why = format!("[bool] {key} doesn't support values of type: {}", token(other));
+                    Err(Problem::bad("x_content_parse_exception", why).into())
+                }
+            }
+        };
+        let must = clauses_of("must")?;
+        let filter = clauses_of("filter")?;
+        let should = clauses_of("should")?;
+        let mut must_not = clauses_of("must_not")?;
+        must_not.extend(clauses_of("mustNot")?);
+
+        let optional = should.len();
+        let none_needed = must.is_empty() && filter.is_empty();
+        if none_needed && optional == 0 && must_not.is_empty() {
+            return self.finish(&options, Box::new(AllQuery));
+        }
+        let required = match Minimum::parse(options.get("minimum_should_match").filter(|_| optional > 0))? {
+            // Older indexes took a minimum above their number for all.
+            Some(minimum) if self.index.is_old() => minimum.required(optional).min(optional),
+            Some(minimum) => minimum.required(optional),
+            None => 0,
+        };
+        if required > optional {
+            return self.finish(&options, Box::new(EmptyQuery));
+        }
+        let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
+        clauses.extend(must.into_iter().map(|query| (Occur::Must, query)));
+        // Filters select documents without contributing to the score.
+        clauses.extend(filter.into_iter().map(|query| (Occur::Must, ConstantQuery::boxed(query, 0.0))));
+        clauses.extend(should.into_iter().map(|query| (Occur::Should, query)));
+        if none_needed && optional == 0 {
+            if !options.flag("adjust_pure_negative", true)? {
+                return self.finish(&options, Box::new(EmptyQuery));
+            }
+            // Only exclusions: start from every document.
+            let all: Box<dyn Query> = Box::new(AllQuery);
+            let all = if self.index.is_old() { all } else { ConstantQuery::boxed(all, 0.0) };
+            clauses.push((Occur::Must, all));
+        }
+        clauses.extend(must_not.into_iter().map(|query| (Occur::MustNot, query)));
+        // Without anything else at least one of the optional ones is needed.
+        let required = if none_needed && optional > 0 { required.max(1) } else { required };
+        self.finish(&options, Box::new(BooleanQuery::with_minimum_required_clauses(clauses, required)))
+    }
+}
+
+/// An error in a clause of a `bool`, told as one in the `bool`.
+fn in_field(key: &str, error: Error) -> Error {
+    match error {
+        Error::Problem(problem) if problem.kind != ON_SHARDS && problem.kind != super::UNMAPPED => {
+            let why = format!("[bool] failed to parse field [{key}]");
+            Problem::bad("x_content_parse_exception", why).because(*problem).into()
+        }
+        other => other,
+    }
+}
+
+/// `positive`, with the scores of documents that match `negative` as well
+/// multiplied by `factor`.
+#[derive(Debug, Clone)]
+struct DemotingQuery {
+    positive: Arc<dyn Query>,
+    negative: Arc<dyn Query>,
+    factor: Score,
+}
+
+impl Query for DemotingQuery {
+    fn weight(&self, scoring: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
+        let scored = scoring.is_scoring_enabled();
+        let positive = self.positive.weight(scoring)?;
+        if !scored {
+            return Ok(positive);
+        }
+        let negative = self.negative.weight(unscored(scoring))?;
+        Ok(Box::new(DemotingWeight { positive, negative, factor: self.factor }))
+    }
+
+    fn query_terms<'a>(&'a self, visitor: &mut dyn FnMut(&'a Term, bool)) {
+        self.positive.query_terms(visitor);
+        self.negative.query_terms(visitor);
+    }
+}
+
+struct DemotingWeight {
+    positive: Box<dyn Weight>,
+    negative: Box<dyn Weight>,
+    factor: Score,
+}
+
+impl Weight for DemotingWeight {
+    fn scorer(&self, reader: &SegmentReader, boost: Score) -> tantivy::Result<Box<dyn Scorer>> {
+        let positive = self.positive.scorer(reader, boost)?;
+        let negative = self.negative.scorer(reader, 1.0)?;
+        Ok(Box::new(DemotingScorer { positive, negative, factor: self.factor }))
+    }
+
+    fn explain(&self, reader: &SegmentReader, doc: DocId) -> tantivy::Result<Explanation> {
+        let positive = self.positive.explain(reader, doc)?;
+        let mut negative = self.negative.scorer(reader, 1.0)?;
+        if !(negative.doc() <= doc && negative.seek(doc) == doc) {
+            return Ok(positive);
+        }
+        let mut out = Explanation::new("product of:", positive.value() * self.factor);
+        out.add_detail(positive);
+        out.add_const("negative_boost, as [negative] matches", self.factor);
+        Ok(out)
+    }
+
+    fn count(&self, reader: &SegmentReader) -> tantivy::Result<u32> {
+        self.positive.count(reader)
+    }
+}
+
+struct DemotingScorer {
+    positive: Box<dyn Scorer>,
+    negative: Box<dyn Scorer>,
+    factor: Score,
+}
+
+impl DocSet for DemotingScorer {
+    fn advance(&mut self) -> DocId {
+        self.positive.advance()
+    }
+
+    fn seek(&mut self, target: DocId) -> DocId {
+        self.positive.seek(target)
+    }
+
+    fn doc(&self) -> DocId {
+        self.positive.doc()
+    }
+
+    fn size_hint(&self) -> u32 {
+        self.positive.size_hint()
+    }
+}
+
+impl Scorer for DemotingScorer {
+    fn score(&mut self) -> Score {
+        let doc = self.positive.doc();
+        let score = self.positive.score();
+        let matches = self.negative.doc() <= doc && self.negative.seek(doc) == doc;
+        if matches { score * self.factor } else { score }
+    }
+}

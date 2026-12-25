@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use ruskdb_common::Problem;
+use ruskdb_common::FailedShard;
 use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
@@ -74,19 +74,6 @@ pub struct SearchStats {
     pub splits_opened: usize,
 }
 
-/// An index that could not be searched while others could.
-#[derive(Debug, Clone)]
-pub struct Failure {
-    pub index: String,
-    pub reason: Problem,
-}
-
-impl Failure {
-    pub fn to_json(&self) -> Value {
-        json!({ "shard": 0, "index": self.index, "node": "ruskdb", "reason": self.reason.to_json() })
-    }
-}
-
 #[derive(Debug, Default)]
 pub struct SearchResponse {
     pub took: Duration,
@@ -109,7 +96,8 @@ pub struct SearchResponse {
     pub profile: Option<Value>,
     /// Indexes that were searched, or were to be.
     pub indexes: usize,
-    pub failures: Vec<Failure>,
+    /// What went wrong in those that could not be searched while others could.
+    pub failures: Vec<FailedShard>,
     pub point_in_time: Option<String>,
     pub scroll: Option<String>,
     pub stats: SearchStats,
@@ -139,22 +127,26 @@ impl SearchResponse {
     }
 
     /// How the indexes fared, in terms of shards: each index is one.
-    pub fn shards(&self) -> Value {
-        shards(self.indexes, &self.failures)
+    pub fn shards(&self) -> Shards<'_> {
+        Shards {
+            total: self.indexes,
+            successful: self.indexes - self.failures.len().min(self.indexes),
+            skipped: 0,
+            failed: self.failures.len(),
+            failures: &self.failures,
+        }
     }
 }
 
-pub(crate) fn shards(indexes: usize, failures: &[Failure]) -> Value {
-    let mut shards = json!({
-        "total": indexes,
-        "successful": indexes - failures.len().min(indexes),
-        "skipped": 0,
-        "failed": failures.len(),
-    });
-    if !failures.is_empty() {
-        shards["failures"] = failures.iter().map(Failure::to_json).collect();
-    }
-    shards
+/// How the indexes of a search fared.
+#[derive(serde::Serialize)]
+pub struct Shards<'a> {
+    total: usize,
+    successful: usize,
+    skipped: usize,
+    failed: usize,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    failures: &'a [FailedShard],
 }
 
 /// The part of a response that holds hits.

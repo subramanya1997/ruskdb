@@ -1,6 +1,7 @@
 //! Scoring the best hits once more, with queries too slow to run on all.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use ruskdb_common::Result;
 use serde_json::{Value, json};
@@ -22,11 +23,26 @@ pub(crate) struct Pass {
     mode: ScoreMode,
 }
 
-pub(crate) fn passes(asked: &[Rescore], builder: &QueryBuilder) -> Result<Vec<Pass>> {
+/// What the score of a hit comes from.
+pub(crate) struct Scoring {
+    pub query: Box<dyn Query>,
+    pub passes: Arc<Vec<Pass>>,
+}
+
+/// Makes the passes ready, and adds clauses in them that have a name to
+/// `named`.
+pub(crate) fn passes(
+    asked: &[Rescore],
+    builder: &QueryBuilder,
+    now: i128,
+    named: &mut Vec<(String, Box<dyn Query>)>,
+) -> Result<Vec<Pass>> {
     let pass = |asked: &Rescore| {
+        let built = builder.build_at(&asked.query, now)?;
+        named.extend(built.named);
         Ok(Pass {
             window: asked.window,
-            query: builder.build(&asked.query)?,
+            query: built.query,
             query_weight: asked.query_weight,
             rescore_weight: asked.rescore_weight,
             mode: asked.mode,

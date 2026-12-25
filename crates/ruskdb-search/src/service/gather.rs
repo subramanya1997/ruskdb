@@ -8,21 +8,22 @@ use std::time::Instant;
 
 use futures::{StreamExt, TryStreamExt};
 use ruskdb_common::{Error, Problem, Result, glob};
-use ruskdb_metastore::{Manifest, SplitMeta};
-use serde_json::Value;
+use ruskdb_metastore::SplitMeta;
+use serde_json::{Value, json};
 use tantivy::DocAddress;
 use tantivy::aggregation::agg_req::Aggregations;
 use tantivy::aggregation::intermediate_agg_result::IntermediateAggregationResults;
-use tantivy::query::{AllQuery, BooleanQuery, BoostQuery, ConstScoreQuery, Occur, Query};
+use tantivy::query::{BooleanQuery, BoostQuery, ConstScoreQuery, Occur, Query};
 
 use super::failures::Stop;
 use super::vocabulary::TermsFromDictionary;
-use super::{OpenSplit, QueryContext, SearchService, join_err};
+use super::{Moment, OpenSplit, Part, QueryContext, SearchService, join_err};
 use crate::fetch::Fetcher;
 use crate::leaf::{self, CountPlan, Known, LeafRequest, LeafResponse, Limits, Separate};
+use crate::query::Built;
 use crate::ranking::{Absent, By, Held, Key, Ranking, SortValue};
 use crate::request::{SearchRequest, Slice};
-use crate::rescore::{self, Pass};
+use crate::rescore::{self, Pass, Scoring};
 use crate::response::{SearchResponse, SearchStats};
 use crate::top::{self, Candidate};
 
@@ -106,7 +107,17 @@ struct Plan {
     hits_query: Option<Box<dyn Query>>,
     ranking: Ranking,
     collapse: Option<Key>,
-    passes: Vec<Pass>,
+    passes: Arc<Vec<Pass>>,
+    /// The clauses that have a name, in all of the queries.
+    named: Vec<(String, Box<dyn Query>)>,
+}
+
+/// A search that finds only what an alias lets through. Scores stay the
+/// same.
+fn filtered(request: &SearchRequest, filter: &Value) -> SearchRequest {
+    let query = request.query.clone().unwrap_or_else(|| json!({ "match_all": {} }));
+    let query = json!({ "bool": { "must": [query], "filter": [filter] } });
+    SearchRequest { query: Some(query), ..request.clone() }
 }
 
 impl SearchService {
@@ -117,24 +128,28 @@ impl SearchService {
         ctx: &Arc<QueryContext>,
         index: &str,
         request: &SearchRequest,
+        now: i128,
     ) -> Result<Plan, Stop> {
-        let build = |dsl: &Value| -> Result<Box<dyn Query>> { ctx.builder.build(dsl) };
-        let mut query = match &request.query {
+        let build = |dsl: &Value| ctx.builder.build_at(dsl, now).map_err(Stop::of_query);
+        let Built { mut query, mut named } = match &request.query {
             Some(dsl) if crate::limits::takes_a_while(dsl) => {
                 // Among themselves they queue; other searches go ahead.
                 let _turn = self.inner.slow_builds.acquire().await.map_err(Error::internal)?;
                 let (ctx, dsl) = (ctx.clone(), dsl.clone());
-                tokio::task::spawn_blocking(move || ctx.builder.build(&dsl)).await.map_err(join_err)??
+                let built = tokio::task::spawn_blocking(move || ctx.builder.build_at(&dsl, now));
+                built.await.map_err(join_err)?.map_err(Stop::of_query)?
             }
             Some(dsl) => build(dsl)?,
-            None => Box::new(AllQuery),
+            None => Built::everything(),
         };
         if let Some((_, boost)) = request.indices_boost.iter().find(|(name, _)| glob(name, index)) {
             query = Box::new(BoostQuery::new(query, *boost));
         }
         let hits_query = match &request.post_filter {
             Some(filter) => {
-                let filter: Box<dyn Query> = Box::new(ConstScoreQuery::new(build(filter)?, 0.0));
+                let built = build(filter)?;
+                named.extend(built.named);
+                let filter: Box<dyn Query> = Box::new(ConstScoreQuery::new(built.query, 0.0));
                 let both = vec![(Occur::Must, query.box_clone()), (Occur::Must, filter)];
                 Some(Box::new(BooleanQuery::new(both)) as Box<dyn Query>)
             }
@@ -164,8 +179,9 @@ impl SearchService {
             let reason = "Cannot use [sort] option in conjunction with [rescore].";
             return Err(Stop::Index(illegal(reason.into())));
         }
-        let passes = rescore::passes(&request.rescore, &ctx.builder)?;
-        Ok(Plan { query, hits_query, ranking, collapse, passes })
+        let passes =
+            rescore::passes(&request.rescore, &ctx.builder, now, &mut named).map_err(Stop::of_query)?;
+        Ok(Plan { query, hits_query, ranking, collapse, passes: Arc::new(passes), named })
     }
 
     /// Searches the splits of one index and returns its candidates for the
@@ -173,17 +189,23 @@ impl SearchService {
     /// other indexes are returned finished.
     pub(super) async fn gather(
         &self,
-        manifest: &Manifest,
-        request: &SearchRequest,
+        part: &Part,
+        asked: &SearchRequest,
         shortcuts: bool,
-        started: Instant,
+        Moment { started, now }: Moment,
     ) -> Result<Outcome, Stop> {
         let inner = &self.inner;
+        let manifest = &part.manifest;
+        let filtered = part.filter.as_ref().map(|filter| filtered(asked, filter));
+        let request = filtered.as_ref().unwrap_or(asked);
         let index = manifest.config.name.as_str();
         let ctx = self.context(manifest)?;
         let mut stats = SearchStats { splits_total: manifest.splits.len(), ..Default::default() };
-        let Plan { query, hits_query, ranking, collapse, passes } = self.plan(&ctx, index, request).await?;
-        let fetcher = Arc::new(Fetcher::new(&ctx, index, request)?);
+        let plan = self.plan(&ctx, index, request, now).await?;
+        let Plan { query, hits_query, ranking, collapse, passes, named } = plan;
+        let explain = request.explain.then(|| Scoring { query: query.box_clone(), passes: passes.clone() });
+        // What an alias hides is no reason to highlight anything.
+        let fetcher = Arc::new(Fetcher::new(&ctx, index, asked, explain, named)?);
         let aggs: Option<Aggregations> = match &request.aggs {
             Some(aggs) => Some(
                 serde_json::from_value(aggs.clone())
@@ -238,12 +260,7 @@ impl SearchService {
         }
 
         let bounds = match (&request.query, &ctx.config.timestamp_field) {
-            // Bounds in a format of the field's own may mean something else.
-            (Some(dsl), Some(field))
-                if ctx.config.mapping.get(field).is_some_and(|field| field.text("format").is_none()) =>
-            {
-                crate::query::time_bounds(dsl, field)
-            }
+            (Some(dsl), Some(field)) => ctx.builder.time_bounds(dsl, field, now),
             _ => (None, None),
         };
         // Where the documents of each split begin, in the order the index

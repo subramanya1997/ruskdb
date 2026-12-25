@@ -17,7 +17,7 @@ use tantivy::{DocSet, TantivyDocument};
 use crate::highlight::Highlighter;
 use crate::leaf::{SplitStats, err};
 use crate::request::{SearchRequest, SourceFilter, StoredFields};
-use crate::rescore::{self, Pass};
+use crate::rescore::{self, Scoring};
 use crate::response::{About, Hit, single};
 use crate::service::QueryContext;
 use crate::top::Candidate;
@@ -42,14 +42,22 @@ pub(crate) struct Fetcher {
     version: bool,
     seq_no: bool,
     about: bool,
-    explain: Option<(Box<dyn Query>, Vec<Pass>)>,
+    explain: Option<Scoring>,
     named: Vec<(String, Box<dyn Query>)>,
     named_scores: bool,
     highlighter: Option<Highlighter>,
 }
 
 impl Fetcher {
-    pub fn new(ctx: &Arc<QueryContext>, index: &str, request: &SearchRequest) -> Result<Self> {
+    /// `explain` is what scores are made of, if that is to be told, and
+    /// `named` are the clauses to report on.
+    pub fn new(
+        ctx: &Arc<QueryContext>,
+        index: &str,
+        request: &SearchRequest,
+        explain: Option<Scoring>,
+        mut named: Vec<(String, Box<dyn Query>)>,
+    ) -> Result<Self> {
         let limit = ctx.number_setting("max_docvalue_fields_search", MAX_COLUMNS);
         let wanted: usize = request.docvalue_fields.iter().map(|asked| ColumnAsked::count(asked, ctx)).sum();
         if wanted as u64 > limit {
@@ -68,24 +76,10 @@ impl Fetcher {
             columns.extend(ColumnAsked::resolve(asked, ctx, index)?);
         }
         let builder = &ctx.builder;
-        let explain = match (request.explain, &request.query) {
-            (false, _) => None,
-            (true, query) => {
-                let query = match query {
-                    Some(query) => builder.build(query)?,
-                    None => Box::new(tantivy::query::AllQuery),
-                };
-                Some((query, rescore::passes(&request.rescore, builder)?))
-            }
-        };
-        let mut named = Vec::new();
-        for clause in request.query.iter().chain(&request.post_filter) {
-            for (name, clause) in crate::named::clauses(clause) {
-                named.retain(|(known, _)| *known != name);
-                named.push((name, builder.build(&clause)?));
-            }
-        }
+        // Of clauses with the same name the last one counts.
+        named.reverse();
         named.sort_by(|a, b| a.0.cmp(&b.0));
+        named.dedup_by(|a, b| a.0 == b.0);
         Ok(Self {
             ctx: ctx.clone(),
             index: index.to_string(),
@@ -195,7 +189,7 @@ impl Fetcher {
                 });
             }
         }
-        if let Some((query, passes)) = &self.explain {
+        if let Some(Scoring { query, passes }) = &self.explain {
             let weight = query.weight(scoring).map_err(err)?;
             let first = explained(&weight.explain(segment, doc).map_err(err)?)?;
             hit.explanation = Some(rescore::explain(passes, first, split, segment, doc)?);

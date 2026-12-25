@@ -848,7 +848,7 @@ async fn fuzzy_matching_tolerates_typos() {
         let result = c
             .search("shop", json!({ "query": { "match": { "title": { "query": "x", "fuzziness": bad } } } }))
             .await;
-        assert!(matches!(result, Err(Error::InvalidRequest(_))));
+        assert!(matches!(result, Err(Error::Problem(problem)) if problem.status == 400));
     }
 }
 
@@ -890,6 +890,29 @@ async fn preloaded_splits_answer_without_touching_storage() {
         .unwrap();
     assert_eq!(search.prewarm("books").await.unwrap(), 1);
     assert!(matches!(search.prewarm("missing").await, Err(Error::NotFound(_))));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cold_hits_take_turns_at_waiting_for_the_bucket() {
+    use ruskdb_search::{SearchConfig, SearchRequest, SearchService};
+    let writer = library().await;
+    let docs: Vec<Value> = (0..40).map(|n| json!({ "_id": n.to_string(), "title": "the many" })).collect();
+    writer.ingest_docs("books", &docs).await.unwrap();
+    // Without local copies, so every hit is read from the bucket.
+    let config = SearchConfig { max_remote_fetches: 2, ..Default::default() };
+    let search = SearchService::new(writer.storage.clone(), writer.metastore.clone(), config);
+    writer.storage.clear_cache();
+    // Versions are read from each split and take turns as well.
+    let request = json!({ "size": 100, "version": true, "query": { "match": { "title": "the" } } });
+    let request = SearchRequest::from_json(&request).unwrap();
+    let searches = futures::future::join_all((0..3).map(|_| search.search("books", &request)));
+    let answers = tokio::time::timeout(std::time::Duration::from_secs(60), searches).await;
+    for response in answers.expect("no search waits for a turn that never comes") {
+        let response = response.unwrap();
+        assert!(response.hits.len() > 40);
+        assert_eq!(response.hits.len() as u64, response.total);
+        assert!(response.hits.iter().all(|hit| hit.version == Some(1) && hit.source.is_some()));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

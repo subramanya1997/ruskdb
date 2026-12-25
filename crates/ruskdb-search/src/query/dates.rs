@@ -1,0 +1,116 @@
+//! Moments as a query writes them: in the format of the field or of the
+//! query, relative to now, and standing for a whole day or month where a
+//! range ends.
+
+use std::ops::Bound;
+
+use ruskdb_common::{Error, Kind, Problem, Result};
+use ruskdb_dates::{DateFormat, Locale, TimeZone};
+use ruskdb_split::MappedField;
+use serde_json::Value;
+
+use super::options::{Options, illegal, on_shard, scalar_text, token, unreadable};
+
+/// The finest step between two values of a field, in nanoseconds.
+fn step(field: &MappedField) -> i128 {
+    if field.reading().kind == Kind::DateNanos { 1 } else { 1_000_000 }
+}
+
+/// Why a text is no date, the way a shard says it.
+fn no_date(text: &str, format: &DateFormat, why: impl std::fmt::Display) -> Error {
+    let what = format!("failed to parse date field [{text}] with format [{}]", format.pattern());
+    let cause = Problem::bad("illegal_argument_exception", why.to_string());
+    on_shard(Problem::bad("parse_exception", format!("{what}: [{why}]")).because(cause))
+}
+
+/// How the bounds of one range are read.
+struct Reader<'a> {
+    field: &'a MappedField,
+    given: Option<DateFormat>,
+    zone: Option<TimeZone>,
+    now: i128,
+    /// Indexes of the older formats take `2020-01-01` for its first moment
+    /// at either end of a range.
+    old: bool,
+}
+
+impl Reader<'_> {
+    fn read(&self, value: &Value, round_up: bool) -> Result<i128> {
+        let format = self.given.as_ref().unwrap_or(&self.field.reading().format);
+        let text = match value {
+            Value::Array(_) | Value::Object(_) => {
+                return Err(unreadable(format!("[range] unknown token [{}]", token(value))));
+            }
+            // A number says when, whatever dates look like in this field.
+            Value::Number(number) if self.given.is_none() && !self.old => match number.as_i64() {
+                Some(millis) => return Ok(i128::from(millis) * 1_000_000),
+                None => number.to_string(),
+            },
+            other => scalar_text(other)?,
+        };
+        if let (None, Some(nanos)) = (&self.given, self.field.reading().counted_date(&text)) {
+            return Ok(nanos);
+        }
+        let computed = text.starts_with("now") || text.contains("||");
+        let round_up = round_up && (computed || !self.old);
+        let read = format.date_math(&text, self.now, self.zone.as_ref(), round_up);
+        read.map_err(|why| no_date(&text, format, why))
+    }
+}
+
+/// The moments from the first to the last one that a range contains, in
+/// nanoseconds. Neither end is left out, so that both can be compared with
+/// what a column holds.
+pub(crate) fn range(
+    field: &MappedField,
+    options: &Options<'_>,
+    now: i128,
+    old: bool,
+) -> Result<(Bound<i64>, Bound<i64>)> {
+    let given = match options.text("format")? {
+        Some(pattern) => {
+            let format = DateFormat::parse_pattern(&pattern).map_err(|why| illegal(why.to_string()))?;
+            Some(format.with_locale(Locale::Root))
+        }
+        None => None,
+    };
+    let zone = match options.text("time_zone")? {
+        Some(id) => Some(TimeZone::parse(&id).map_err(|why| {
+            let cause = Problem::bad("zone_rules_exception", why.to_string());
+            Problem::bad("illegal_argument_exception", why.to_string()).because(cause)
+        })?),
+        None => None,
+    };
+    let reader = Reader { field, given, zone, now, old };
+    let step = step(field);
+    let lower = match (options.get("gte"), options.get("gt")) {
+        (Some(from), _) => Some(reader.read(from, false)?),
+        (None, Some(after)) => Some(reader.read(after, true)?.div_euclid(step) * step + step),
+        (None, None) => None,
+    };
+    let upper = match (options.get("lte"), options.get("lt")) {
+        (Some(to), _) => Some(reader.read(to, true)?),
+        (None, Some(before)) => Some(reader.read(before, false)?.div_euclid(step) * step - step),
+        (None, None) => None,
+    };
+    // Beyond what a column can hold there is nothing to tell apart.
+    let held = |nanos: i128| nanos.clamp(i64::MIN.into(), i64::MAX.into()) as i64;
+    // What a field cuts off its values must not keep a bound from them.
+    let whole = |nanos: i128| nanos.div_euclid(step) * step;
+    Ok((
+        lower.map_or(Bound::Unbounded, |nanos| Bound::Included(held(whole(nanos)))),
+        upper.map_or(Bound::Unbounded, |nanos| Bound::Included(held(whole(nanos)))),
+    ))
+}
+
+/// The one moment `value` says, as the field holds it. `None` if no document
+/// can have it.
+pub(crate) fn moment(field: &MappedField, value: &Value, now: i128) -> Result<Option<i64>> {
+    let format = &field.reading().format;
+    let text = scalar_text(value)?;
+    let nanos = match field.reading().counted_date(&text) {
+        Some(nanos) => nanos,
+        None => format.date_math(&text, now, None, false).map_err(|why| no_date(&text, format, why))?,
+    };
+    Ok(field.reading().held_date(nanos).ok())
+}

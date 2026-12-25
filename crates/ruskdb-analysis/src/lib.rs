@@ -219,6 +219,16 @@ impl Analyzer {
         let (words, _) = self.all_words(text, false);
         words.into_iter().next().map(|t| t.text).unwrap_or_default()
     }
+
+    /// A part of a word the way it is written in the index: in the same
+    /// case and with the same letters, but neither split nor stemmed.
+    pub fn fold(&self, part: &str) -> String {
+        let (text, _) = chars::apply(&self.0.char_filters, part, false);
+        let whole = Token { start: 0, end: text.len(), position: 0, text: text.into() };
+        let folds = |f: &&Filter| matches!(f, Filter::Lowercase | Filter::Uppercase | Filter::AsciiFolding);
+        let folded = self.0.filters.iter().filter(folds).fold(vec![whole], |words, f| f.apply(words));
+        folded.into_iter().next().map(|token| token.text).unwrap_or_default()
+    }
 }
 
 /// The analyzers and normalizers of one index.

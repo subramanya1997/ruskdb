@@ -14,6 +14,14 @@
 //! versions of RuskDB from before there were any cannot read. They would
 //! otherwise search those documents and, on their next write, bring them
 //! back for good.
+//!
+//! What belongs to no single index is in the [`registry`], such as their
+//! [`aliases`]. [`names`] finds out which indexes a request means.
+
+pub mod aliases;
+mod blocks;
+pub mod names;
+pub mod registry;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -22,9 +30,14 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use futures::StreamExt;
 use parking_lot::RwLock;
-use ruskdb_common::{Error, IndexConfig, Result, validate_index_name};
+use ruskdb_common::{Error, IndexConfig, Result, index_folder, index_in_folder, validate_index_name};
 use ruskdb_storage::{ObjectInfo, Storage};
 use serde::{Deserialize, Serialize};
+
+pub use aliases::{Alias, Aliases};
+pub use blocks::Access;
+pub use names::{Expand, Target};
+pub use registry::{Registry, Section};
 
 pub const MAX_COMMIT_ATTEMPTS: usize = 32;
 
@@ -298,11 +311,11 @@ pub fn now_ms() -> u64 {
 }
 
 pub fn split_key(index: &str, split_id: &str) -> String {
-    format!("indexes/{index}/splits/{split_id}.split")
+    format!("indexes/{}/splits/{split_id}.split", index_folder(index))
 }
 
 pub fn deletes_key(index: &str, deletes_id: &str) -> String {
-    format!("indexes/{index}/deletes/{deletes_id}.del")
+    format!("indexes/{}/deletes/{deletes_id}.del", index_folder(index))
 }
 
 /// The error for losing to other writers every time.
@@ -322,11 +335,11 @@ fn known_name(index: &str) -> Result<()> {
 }
 
 fn manifest_prefix(index: &str) -> String {
-    format!("indexes/{index}/manifest")
+    format!("indexes/{}/manifest", index_folder(index))
 }
 
 fn manifest_key(index: &str, version: u64) -> String {
-    format!("indexes/{index}/manifest/{version:020}.json")
+    format!("indexes/{}/manifest/{version:020}.json", index_folder(index))
 }
 
 struct Cached {
@@ -340,6 +353,8 @@ pub struct Metastore {
     cache: Arc<RwLock<HashMap<String, Cached>>>,
     /// Lists of deleted documents, by id.
     deletes: moka::sync::Cache<String, Bytes>,
+    registry: Registry,
+    listing: Arc<names::Listing>,
 }
 
 /// Memory for lists of deleted documents.
@@ -351,11 +366,18 @@ impl Metastore {
             .weigher(|_, list: &Bytes| (list.len() + 64).min(u32::MAX as usize) as u32)
             .max_capacity(DELETES_CACHE_BYTES)
             .build();
-        Self { storage, cache: Arc::default(), deletes }
+        let registry = Registry::new(storage.clone());
+        Self { storage, cache: Arc::default(), deletes, registry, listing: Arc::default() }
+    }
+
+    /// What belongs to the whole cluster.
+    pub fn registry(&self) -> &Registry {
+        &self.registry
     }
 
     pub async fn create_index(&self, mut config: IndexConfig) -> Result<Arc<Manifest>> {
         config.validate()?;
+        config.check_names(&config.mapping)?;
         config.settle();
         config.created_at_ms = now_ms();
         let name = config.name.clone();
@@ -403,7 +425,9 @@ impl Metastore {
             cache.remove(&name);
         }
         drop(cache);
-        Ok(self.remember(manifest))
+        let manifest = self.remember(manifest);
+        self.names_changed();
+        Ok(manifest)
     }
 
     /// The manifest, at most `max_staleness` old. A node always sees its own
@@ -557,7 +581,7 @@ impl Metastore {
     async fn data_objects(&self, index: &str) -> Result<Vec<String>> {
         let mut keys = Vec::new();
         for kind in ["splits", "deletes"] {
-            let objects = self.storage.list(&format!("indexes/{index}/{kind}"), None).await?;
+            let objects = self.storage.list(&format!("indexes/{}/{kind}", index_folder(index)), None).await?;
             keys.extend(objects.into_iter().map(|object| object.path));
         }
         Ok(keys)
@@ -590,6 +614,7 @@ impl Metastore {
             Err(Error::Internal(reason)) => self.delete_unreadable(index, reason).await?,
             Err(e) => return Err(e),
         }
+        self.names_changed();
         // Written since the listing.
         if let Some(last) = last {
             let splits = last.splits.iter().map(|s| &s.id).chain(last.retired.iter().map(|r| &r.id));
@@ -644,7 +669,7 @@ impl Metastore {
         known_name(index)?;
         // Listed before looking at the manifest: if the index is still
         // deleted after the listing, nothing in it can belong to a new one.
-        let objects = self.storage.list(&format!("indexes/{index}"), None).await?;
+        let objects = self.storage.list(&format!("indexes/{}", index_folder(index)), None).await?;
         let Some(newest) = self.newest(index, None).await? else { return Ok(0) };
         let deleted_for = Duration::from_millis(now_ms().saturating_sub(newest.deleted_at_ms));
         if !newest.deleted || deleted_for < grace {
@@ -665,8 +690,8 @@ impl Metastore {
 
     /// Names that have, or have had, an index.
     pub async fn list_names(&self) -> Result<Vec<String>> {
-        let mut names = self.storage.list_dirs("indexes").await?;
-        names.retain(|name| known_name(name).is_ok());
+        let folders = self.storage.list_dirs("indexes").await?;
+        let mut names: Vec<String> = folders.iter().filter_map(|folder| index_in_folder(folder)).collect();
         names.sort();
         Ok(names)
     }
@@ -1066,6 +1091,12 @@ mod tests {
         }
         assert_eq!(store.refresh("logs").await.unwrap().version, 1);
         assert_eq!(storage.list("indexes", None).await.unwrap().len(), 1);
+
+        // Any other name is found again under itself.
+        store.create_index(config("log-中=2f")).await.unwrap();
+        assert_eq!(store.list_indexes().await.unwrap(), ["log-中=2f", "logs"]);
+        store.delete_index("log-中=2f").await.unwrap();
+        assert_eq!(store.list_indexes().await.unwrap(), ["logs"]);
     }
 
     #[test]

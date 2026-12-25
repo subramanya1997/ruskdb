@@ -174,14 +174,19 @@ impl SearchService {
         }
     }
 
-    /// Keeps manifests fresh and splits open (and preloaded) for every
-    /// index, so searches can use cached state without checking the bucket.
+    /// Keeps the registry and manifests fresh and splits open (and preloaded)
+    /// for every index, so searches can use cached state without checking the
+    /// bucket.
     pub fn spawn_maintenance(&self, interval: Duration) -> tokio::task::JoinHandle<()> {
         let service = self.clone();
         tokio::spawn(async move {
             let mut indexes: Vec<String> = Vec::new();
             let mut round = 0u64;
             loop {
+                // First, as every search needs it.
+                if let Err(error) = service.inner.metastore.registry().refresh().await {
+                    tracing::warn!(%error, "looking for changes of the registry failed");
+                }
                 // Listing is the expensive request; indexes appear rarely.
                 if round.is_multiple_of(15) {
                     match service.inner.metastore.list_indexes().await {

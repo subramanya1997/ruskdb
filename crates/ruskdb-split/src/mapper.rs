@@ -4,7 +4,8 @@
 use std::collections::HashMap;
 
 use ruskdb_analysis::{Analyzer, Expansion, Registry, TantivyAnalyzer};
-use ruskdb_common::{Error, FieldMapping, FieldType, IndexConfig, Kind, Leaf, Result};
+use ruskdb_common::{Error, FieldMapping, FieldType, IndexConfig, Kind, Leaf, Result, Routing};
+use ruskdb_dates::{DateError, DateFormat};
 use serde_json::Value;
 use tantivy::schema::{
     DateOptions, DateTimePrecision, FAST, Field, INDEXED, IndexRecordOption, IpAddrOptions, NumericOptions,
@@ -14,10 +15,9 @@ use tantivy::store::{Compressor, ZstdCompressor};
 use tantivy::tokenizer::TokenizerManager;
 use tantivy::{IndexSettings, TantivyDocument};
 
-use crate::dates::DateFormat;
 use crate::document::Tree;
 use crate::numbers::{IGNORED_FIELD, PLACE_FIELD, ROUTING_FIELD};
-use crate::values::{Reading, Scalar};
+use crate::values::{DATE_FORMAT, Reading, Scalar};
 
 pub const ID_FIELD: &str = "_id";
 pub const SOURCE_FIELD: &str = "_source";
@@ -82,6 +82,11 @@ impl MappedField {
         })))
     }
 
+    /// How the values are read.
+    pub fn reading(&self) -> &Reading {
+        &self.reading
+    }
+
     /// See [`Reading::whole_bound`].
     pub fn whole_bound(&self, value: &Value, inclusive: bool, upper: bool) -> Result<Option<Scalar>, String> {
         self.reading.whole_bound(value, inclusive, upper)
@@ -109,6 +114,8 @@ pub struct DocMapper {
     names: HashMap<String, usize>,
     pub(crate) timestamp: Option<Field>,
     tokenizers: TokenizerManager,
+    registry: Registry,
+    routing: Routing,
     format: u32,
     pub(crate) tree: Tree,
 }
@@ -219,9 +226,11 @@ impl Fields<'_> {
             let given = mapping.options.get(option).cloned().or_else(|| self.setting(option));
             given.and_then(|v| v.as_bool()).unwrap_or(default)
         };
-        let format = match mapping.text("format") {
-            Some(pattern) => DateFormat::parse(pattern).map_err(|e| in_field(Error::invalid(e)))?,
-            None => DateFormat::default(),
+        let invalid = |e: DateError| in_field(Error::invalid(e.to_string()));
+        let format = match DateFormat::parse_pattern(mapping.text("format").unwrap_or(DATE_FORMAT)) {
+            // Older indexes were made without a look at their formats.
+            Err(_) if !grows => DateFormat::parse_pattern(DATE_FORMAT).map_err(invalid)?,
+            format => format.map_err(invalid)?,
         };
         let scaling_factor = match (mapping.kind, number("scaling_factor")) {
             (Kind::ScaledFloat, Some(factor)) if factor > 0.0 => factor,
@@ -251,6 +260,10 @@ impl Fields<'_> {
                 field_type,
                 coerce: flag("coerce", true),
                 scaling_factor,
+                date_unit: (!grows).then(|| {
+                    let seconds = format.pattern().split("||").any(|one| one == "epoch_second");
+                    if seconds { 1_000_000_000 } else { 1_000_000 }
+                }),
                 format,
             },
             null_value: mapping.options.get("null_value").cloned(),
@@ -383,7 +396,7 @@ impl DocMapper {
         for leaf in &leaves {
             fields.add(leaf)?;
         }
-        let Fields { tokenizers, builder, fields, .. } = fields;
+        let Fields { tokenizers, registry, builder, fields, .. } = fields;
         let names: HashMap<String, usize> =
             fields.iter().enumerate().map(|(n, field)| (field.name.clone(), n)).collect();
         let timestamp =
@@ -398,7 +411,9 @@ impl DocMapper {
             names,
             timestamp,
             tokenizers,
+            registry,
             format: config.format,
+            routing: Routing::of(config),
         })
     }
 
@@ -430,6 +445,12 @@ impl DocMapper {
     /// default one.
     pub fn search_analyzer(&self, name: &str) -> Option<&Analyzer> {
         self.mapped(name).and_then(|f| f.search_analyzer.as_ref().or(f.index_analyzer.as_ref()))
+    }
+
+    /// An analyzer of this index, or a built-in one, for a query that names
+    /// it.
+    pub fn analyzer(&self, name: &str) -> Result<Analyzer> {
+        self.registry.analyzer(name)
     }
 
     /// What the field's analyzer adds to each indexed word, which the index
@@ -480,6 +501,11 @@ impl DocMapper {
         if let Some(system) = &self.system {
             doc.add_u64(system.place, place);
         }
+    }
+
+    /// What the index makes of the routing values of documents.
+    pub fn routing(&self) -> &Routing {
+        &self.routing
     }
 
     /// Records what a document is to be routed by.

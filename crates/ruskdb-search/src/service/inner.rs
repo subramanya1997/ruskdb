@@ -1,14 +1,12 @@
 //! `inner_hits` of `collapse`: more hits of the group each hit stands for.
 
-use std::sync::Arc;
 use std::time::Instant;
 
 use futures::{StreamExt, TryStreamExt};
 use ruskdb_common::Result;
-use ruskdb_metastore::Manifest;
 use serde_json::{Value, json};
 
-use super::SearchService;
+use super::{Moment, Part, SearchService};
 use crate::request::{Collapse, SearchRequest};
 use crate::response::{Hit, InnerResult};
 
@@ -18,9 +16,10 @@ const CONCURRENCY: usize = 8;
 impl SearchService {
     pub(super) async fn fill_groups(
         &self,
-        manifests: &[Arc<Manifest>],
+        parts: &[Part],
         request: &SearchRequest,
         collapse: &Collapse,
+        moment: Moment,
         hits: &mut [Hit],
     ) -> Result<()> {
         let sections = hits.iter().enumerate().flat_map(|(at, hit)| {
@@ -34,7 +33,8 @@ impl SearchService {
                 ..section.request.clone()
             };
             // Boxed, as this is a search within a search.
-            let found = Box::pin(self.search_in(manifests, &inner, Instant::now())).await?;
+            let moment = Moment { started: Instant::now(), ..moment };
+            let found = Box::pin(self.search_in(parts, &inner, moment)).await?;
             let result = InnerResult {
                 total: found.total,
                 total_as_int: request.total_as_int,

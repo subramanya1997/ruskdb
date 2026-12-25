@@ -39,7 +39,11 @@ impl Params {
 
     /// Everything given, in a fixed order, to tell requests apart.
     pub fn key(&self) -> String {
-        self.0.iter().map(|(name, value)| format!("{name}={value}\n")).collect()
+        // With lengths, so that no value can pass for another option.
+        self.0
+            .iter()
+            .map(|(name, value)| format!("{}:{name}={}:{value}\n", name.len(), value.len()))
+            .collect()
     }
 
     /// Refuses options this route does not have. `path` is for the message.

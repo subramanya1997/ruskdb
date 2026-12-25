@@ -1,51 +1,52 @@
 //! Putting together what the indexes of a search have found.
 
 use std::sync::Arc;
-use std::time::Instant;
 
-use ruskdb_common::{Error, Result};
-use ruskdb_metastore::Manifest;
+use ruskdb_common::{Error, FailedShard, Result};
 use ruskdb_split::SplitNumbers;
 use serde_json::{Value, json};
 use tantivy::aggregation::intermediate_agg_result::IntermediateAggregationResults;
 
 use super::failures::{self, Stop};
 use super::gather::{Gathered, Outcome, max_of, place_of};
-use super::{OpenSplit, SearchService, join_err};
+use super::{Moment, OpenSplit, Part, SearchService, join_err};
 use crate::fetch::{Fetcher, Opened};
 use crate::leaf;
 use crate::ranking::{Ranking, SortValue};
 use crate::request::{SearchRequest, TrackTotal};
-use crate::response::{Failure, Hit, SearchResponse, SearchStats};
+use crate::response::{Hit, SearchResponse, SearchStats};
 use crate::top::{self, Candidate};
 
 /// A hit of the page: the index it is in, its split there, and the rest.
 type Placed = (usize, (usize, Candidate));
 
 impl SearchService {
-    /// Searches indexes as these manifests have them.
+    /// Searches indexes in the state given.
     pub(super) async fn search_in(
         &self,
-        manifests: &[Arc<Manifest>],
+        parts: &[Part],
         request: &SearchRequest,
-        started: Instant,
+        moment: Moment,
     ) -> Result<SearchResponse> {
-        let single = manifests.len() == 1;
-        let searches = manifests.iter().map(|manifest| self.gather(manifest, request, single, started));
-        let mut found = Vec::with_capacity(manifests.len());
+        let single = parts.len() == 1;
+        let searches = parts.iter().map(|part| self.gather(part, request, single, moment));
+        let mut found = Vec::with_capacity(parts.len());
         let mut failures = Vec::new();
-        for (outcome, manifest) in futures::future::join_all(searches).await.into_iter().zip(manifests) {
+        for (outcome, part) in futures::future::join_all(searches).await.into_iter().zip(parts) {
             match outcome {
                 Ok(Outcome::Done(response)) => return Ok(*response),
                 Ok(Outcome::Gathered(gathered)) => found.push(*gathered),
                 Err(Stop::Request(error)) => return Err(error),
-                Err(Stop::Index(problem)) => failures.push(Failure::new(manifest, problem)),
+                Err(Stop::Index(problem)) => {
+                    let index = &part.manifest.config.name;
+                    failures.push(FailedShard::new(problem, index, &part.manifest.uuid));
+                }
             }
         }
-        failures::check(&failures, manifests.len(), request.all_or_nothing)?;
-        let mut response = self.finish(manifests, found, request).await?;
+        failures::check(&failures, parts.len(), request.all_or_nothing)?;
+        let mut response = self.finish(parts, found, request, moment).await?;
         response.failures = failures;
-        response.took = started.elapsed();
+        response.took = moment.started.elapsed();
         Ok(response)
     }
 
@@ -53,12 +54,13 @@ impl SearchService {
     /// finishes the aggregations.
     async fn finish(
         &self,
-        manifests: &[Arc<Manifest>],
+        parts: &[Part],
         mut gathered: Vec<Gathered>,
         request: &SearchRequest,
+        moment: Moment,
     ) -> Result<SearchResponse> {
         let mut response = SearchResponse {
-            indexes: manifests.len(),
+            indexes: parts.len(),
             total_untracked: request.track_total == TrackTotal::No,
             total_as_int: request.total_as_int,
             terminated_early: request.terminate_after.map(|_| false),
@@ -118,7 +120,7 @@ impl SearchService {
                 }
             }
             if !asked.inner_hits.is_empty() {
-                self.fill_groups(manifests, request, asked, &mut response.hits).await?;
+                self.fill_groups(parts, request, asked, moment, &mut response.hits).await?;
             }
         }
 
@@ -166,8 +168,7 @@ impl SearchService {
         if page.is_empty() {
             return Ok(Vec::new());
         }
-        let mut targets: Vec<Target> = Vec::with_capacity(page.len());
-        for (at, (split, hit)) in page {
+        let targets = page.iter().map(|(at, (split, hit))| async move {
             let found = &gathered[*at];
             let open = found.splits[split].clone();
             // Read once for each split, and kept.
@@ -175,8 +176,9 @@ impl SearchService {
                 true => Some(self.numbers(found.fetcher.index(), &open).await?),
                 false => None,
             };
-            targets.push(Target { fetcher: found.fetcher.clone(), open, numbers, hit: hit.clone() });
-        }
+            Ok::<_, Error>(Target { fetcher: found.fetcher.clone(), open, numbers, hit: hit.clone() })
+        });
+        let targets = futures::future::try_join_all(targets).await?;
         if targets.iter().all(|target| target.open.directory.is_local()) {
             // Everything is in local memory: one hop, no waiting on anything.
             let _turn = self.inner.cores.acquire().await.map_err(Error::internal)?;
@@ -191,9 +193,13 @@ impl SearchService {
         // split, so on a cold cache they wait on the bucket concurrently
         // instead of one after another.
         let fetches = targets.into_iter().map(|target| async move {
-            tokio::task::spawn_blocking(move || target.load(&mut Opened::default()))
-                .await
-                .map_err(join_err)?
+            let turn = self.remote_turn().await?;
+            tokio::task::spawn_blocking(move || {
+                let _turn = turn;
+                target.load(&mut Opened::default())
+            })
+            .await
+            .map_err(join_err)?
         });
         futures::future::try_join_all(fetches).await
     }

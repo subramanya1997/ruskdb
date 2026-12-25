@@ -15,7 +15,7 @@ use bytes::Bytes;
 use futures::StreamExt;
 use ruskdb_common::{Error, Problem, Result};
 use ruskdb_metastore::{
-    DeletesMeta, MAX_COMMIT_ATTEMPTS, Manifest, Metastore, RetiredSplit, SplitMeta, VersionsMeta,
+    Access, DeletesMeta, MAX_COMMIT_ATTEMPTS, Manifest, Metastore, RetiredSplit, SplitMeta, VersionsMeta,
     deletes_key, now_ms, outrun, split_key,
 };
 use ruskdb_split::{DeletedDocs, Versions};
@@ -188,6 +188,7 @@ impl Publisher<'_> {
                 *uncertain = false;
                 return Err(recreated(self.index));
             }
+            base.check(Access::Write)?;
             // A write can go through and still be reported as lost, when the
             // reply is and the request is repeated. Then what it brought is
             // there: the split, or the lists of what was deleted.

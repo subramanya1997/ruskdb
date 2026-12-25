@@ -6,7 +6,7 @@ use axum::extract::{Path, State};
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
 use ruskdb_common::{Error, Problem, Result};
-use ruskdb_search::{Params, SearchRequest, SearchResponse, TrackTotal, View};
+use ruskdb_search::{Params, SearchRequest, SearchResponse, TrackTotal, View, changes_with_time};
 use serde_json::{Value, json};
 
 use super::ApiResult;
@@ -32,12 +32,15 @@ pub(super) async fn search(
     asked: Asked,
 ) -> ApiResult<Response> {
     asked.allow(&[Params::INDICES, Params::URI_QUERY, Params::SEARCH])?;
+    let scope = asked.scope(&index)?;
     // The same request against the same versions of the same indexes has
     // the same answer.
-    let key = match &node.results {
-        Some(_) if repeats(&asked)? => {
-            let versions = node.search.versions(&index).await?;
-            Some((format!("{index}\n{}", asked.params.key()), versions, asked.body.clone()))
+    let options = asked.params.key();
+    let unwanted = asked.params.flag("request_cache")? == Some(false);
+    let mut key = match &node.results {
+        Some(_) if !unwanted => {
+            let versions = node.search.versions(scope).await?;
+            versions.map(|versions| (format!("{index}\n{options}"), versions, asked.body.clone()))
         }
         _ => None,
     };
@@ -46,12 +49,16 @@ pub(super) async fn search(
     {
         return Ok(json_bytes(found, "hit"));
     }
-    let mut request = SearchRequest::from_json(&asked.json()?)?;
+    let body = asked.json()?;
+    if changes_with_time(&body) || changes_with_time(&Value::String(options)) {
+        key = None;
+    }
+    let mut request = SearchRequest::from_json(&body)?;
     if !asked.params.is_empty() {
         request.apply(&asked.params)?;
     }
     let before = node.storage.stats();
-    let response = node.search.search(&index, &request).await?;
+    let response = node.search.search(scope, &request).await?;
     let after = node.storage.stats();
     let (gets, get_bytes) = (after.gets - before.gets, after.get_bytes - before.get_bytes);
     log(&node, &index, &asked.body, &response, (gets, get_bytes));
@@ -66,26 +73,6 @@ pub(super) async fn search(
         results.insert(key, serialized.clone());
     }
     Ok(json_bytes(serialized, if node.results.is_some() { "miss" } else { "off" }))
-}
-
-/// Whether asking again would give the same answer, for as long as the
-/// indexes stay the same.
-fn repeats(asked: &Asked) -> Result<bool> {
-    if asked.params.is_empty() {
-        return Ok(!tells_time(&asked.body));
-    }
-    let unwanted = asked.params.flag("request_cache")? == Some(false);
-    Ok(!unwanted && !tells_time(&asked.body) && !tells_time(asked.params.key().as_bytes()))
-}
-
-/// Whether a request may have to do with the current time: it has a date
-/// like `now-1d/d`. Better to run some searches for the word "now" again
-/// than to answer with yesterday's documents.
-fn tells_time(text: &[u8]) -> bool {
-    let is_letter = |at: Option<usize>| at.and_then(|at| text.get(at)).is_some_and(u8::is_ascii_alphanumeric);
-    text.windows(3)
-        .enumerate()
-        .any(|(at, word)| word == b"now" && !is_letter(at.checked_sub(1)) && !is_letter(Some(at + 3)))
 }
 
 fn log(node: &Node, index: &str, body: &Bytes, response: &SearchResponse, (gets, get_bytes): (u64, u64)) {
@@ -134,7 +121,7 @@ pub(super) async fn count(State(node): State<Node>, Path(index): Path<String>, a
         }
     }
     request.track_total = TrackTotal::Exact;
-    let response = node.search.search(&index, &request).await?;
+    let response = node.search.search(asked.scope(&index)?, &request).await?;
     let mut out = json!({ "count": response.total, "_shards": response.shards() });
     if let Some(early) = response.terminated_early {
         out["terminated_early"] = json!(early);
@@ -151,20 +138,5 @@ pub(super) fn only_query(body: &Value) -> Result<Option<Value>> {
             Err(Problem::bad("parsing_exception", reason).into())
         }
         None => Ok(body.get("query").cloned()),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn requests_about_the_time() {
-        for text in [r#"{"gte":"now"}"#, r#"{"gte":"now-1d/d"}"#, "q=date:>now\n", "[now TO *]"] {
-            assert!(tells_time(text.as_bytes()), "{text}");
-        }
-        for text in [r#"{"query":"snow"}"#, r#"{"query":"know nowhere"}"#, ""] {
-            assert!(!tells_time(text.as_bytes()), "{text}");
-        }
     }
 }

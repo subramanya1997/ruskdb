@@ -4,10 +4,11 @@ use axum::body::Bytes;
 use axum::extract::{FromRequest, Query, Request};
 use axum::response::{IntoResponse, Response};
 use ruskdb_common::{Error, Result};
-use ruskdb_search::Params;
+use ruskdb_metastore::Expand;
+use ruskdb_search::{Params, Scope};
 use serde_json::Value;
 
-use super::{ApiError, json_body};
+use super::{ApiError, json_body, options};
 
 /// A request to an endpoint that searches.
 pub(super) struct Asked {
@@ -52,8 +53,20 @@ impl Asked {
         self.params.allow(&self.path, known)
     }
 
+    /// The indexes meant by an expression in the path.
+    pub fn scope<'a>(&self, expression: &'a str) -> Result<Scope<'a>> {
+        Ok(Scope { expression, expand: expand(&self.params, Expand::DOCUMENTS)? })
+    }
+
     /// The body, which may be empty.
     pub fn json(&self) -> Result<Value> {
         json_body(&self.body)
     }
+}
+
+/// What patterns match and what may be missing, see [`options::expand`].
+pub(super) fn expand(params: &Params, usual: Expand) -> Result<Expand> {
+    let asked =
+        Params::INDICES.iter().filter_map(|name| Some((name.to_string(), params.get(name)?.to_string())));
+    options::expand(&asked.collect(), usual)
 }

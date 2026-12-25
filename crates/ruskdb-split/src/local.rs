@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use parking_lot::Mutex;
-use ruskdb_common::{Error, Result};
+use ruskdb_common::{Error, Result, index_folder, index_in_folder};
 use stable_deref_trait::StableDeref;
 use tantivy::directory::OwnedBytes;
 
@@ -96,7 +96,8 @@ impl SplitCache {
         std::fs::create_dir_all(&dir).map_err(io_err)?;
         let mut state = State::default();
         for index_dir in std::fs::read_dir(&dir).map_err(io_err)?.flatten() {
-            let Ok(index) = index_dir.file_name().into_string() else { continue };
+            let folder = index_dir.file_name();
+            let Some(index) = folder.to_str().and_then(index_in_folder) else { continue };
             let Ok(files) = std::fs::read_dir(index_dir.path()) else { continue };
             for file in files.flatten() {
                 let path = file.path();
@@ -122,7 +123,7 @@ impl SplitCache {
     /// where joining `/` would mean the root of the machine.
     fn folder(&self, index: &str) -> Result<PathBuf> {
         ruskdb_common::validate_index_name(index)?;
-        Ok(self.dir.join(index))
+        Ok(self.dir.join(&*index_folder(index)))
     }
 
     fn path(&self, index: &str, id: &str, extension: &str) -> Result<PathBuf> {

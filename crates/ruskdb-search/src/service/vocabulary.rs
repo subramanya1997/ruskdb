@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use futures::{StreamExt, TryStreamExt};
 use ruskdb_common::{Error, FieldType, Result};
-use ruskdb_metastore::Manifest;
+use ruskdb_metastore::{Access, Expand, Manifest};
 use ruskdb_split::DocMapper;
 use serde_json::{Value, json};
 
@@ -80,7 +80,7 @@ impl SearchService {
         text: &str,
         size: usize,
     ) -> Result<SuggestResponse> {
-        self.settled(index, || self.suggest_once(index, field, text, size)).await
+        self.settled(index.into(), || self.suggest_once(index, field, text, size)).await
     }
 
     async fn suggest_once(
@@ -91,7 +91,19 @@ impl SearchService {
         size: usize,
     ) -> Result<SuggestResponse> {
         let started = Instant::now();
-        let manifest = self.inner.metastore.manifest(index, self.inner.config.manifest_staleness).await?;
+        let targets = self.resolve(index).await?;
+        let [target] = targets.as_slice() else {
+            return Err(Error::invalid(format!("suggestions come from one index, and [{index}] is several")));
+        };
+        if target.filter.is_some() {
+            // They come from all documents, also those it hides.
+            return Err(Error::invalid(format!("[{index}] has a filter, which suggestions cannot respect")));
+        }
+        let (metastore, staleness) = (&self.inner.metastore, self.inner.config.manifest_staleness);
+        let manifest = metastore.manifest_of(target, &Expand::DOCUMENTS, staleness).await?;
+        let manifest = manifest.ok_or_else(|| Error::NotFound(format!("index [{index}]")))?;
+        manifest.check(Access::Read)?;
+        let index = target.index.as_str();
         let vocabulary = self.vocabulary(index, &manifest, field).await?;
         let ctx = self.context(&manifest)?;
         let is_text = matches!(ctx.builder.mapper().field(field), Some((_, FieldType::Text)));
