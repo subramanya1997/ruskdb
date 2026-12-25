@@ -4,6 +4,7 @@
 mod fuzzy;
 mod highlight;
 mod leaf;
+mod limits;
 mod phrase;
 mod query;
 mod request;

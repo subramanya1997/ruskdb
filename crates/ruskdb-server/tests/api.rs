@@ -391,6 +391,13 @@ async fn malformed_bulk_bodies_are_rejected_whole() {
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         assert!(response["error"]["reason"].as_str().unwrap().contains(needle), "{response}");
     }
+    // An empty document is one that is refused, and does not make the next
+    // action the document.
+    let body = "\n{\"index\":{\"_id\":\"1\"}}\n\n{\"index\":{\"_id\":\"2\"}}\n\n\n";
+    let (status, response, _) = api.call(Method::POST, "/logs/_bulk", body).await;
+    assert_eq!((status, &response["errors"]), (StatusCode::OK, &json!(true)), "{response}");
+    let statuses: Vec<_> = (0..2).map(|i| response["items"][i]["index"]["status"].clone()).collect();
+    assert_eq!(statuses, [400, 400], "{response}");
     // Without an index in the path, every action must name one.
     let (status, response, _) = api.call(Method::POST, "/_bulk", "{\"index\":{}}\n{}\n").await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -755,6 +762,32 @@ async fn api_keys_enforce_roles() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn no_path_reaches_data_without_a_key() {
+    let api = secured();
+    let (status, _) = api.with_key(Some(ADMIN_KEY), Method::PUT, "/orders", logs_mapping()).await;
+    assert_eq!(status, StatusCode::OK);
+    // Bodies that name the index themselves, sent below every open path.
+    let search = "{\"index\":\"orders\"}\n{}\n";
+    let write = "{\"index\":{\"_index\":\"orders\",\"_id\":\"intruder\"}}\n{\"level\":\"info\"}\n";
+    for prefix in ["", "/_ui", "/_cluster", "/orders", "/_all"] {
+        for (method, path, body) in [
+            (Method::POST, "_msearch", search),
+            (Method::GET, "_msearch", search),
+            (Method::POST, "_bulk", write),
+            (Method::PUT, "_bulk", write),
+            (Method::POST, "_search", "{}"),
+            (Method::POST, "_count", "{}"),
+        ] {
+            let path = format!("{prefix}/{path}");
+            let (status, _, _) = api.call(method.clone(), &path, body).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {path}");
+        }
+    }
+    let (_, body) = api.with_key(Some(ADMIN_KEY), Method::GET, "/orders/_count", Value::Null).await;
+    assert_eq!(body["count"], 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn api_keys_are_listed_revoked_and_stored_hashed() {
     let api = secured();
     let admin = Some(ADMIN_KEY);
@@ -853,4 +886,363 @@ async fn suggest_endpoint() {
         api.post("/missing/_suggest", json!({ "field": "f", "text": "a" })).await.0,
         StatusCode::NOT_FOUND
     );
+}
+
+/// Runs without a disk cache, so that a mistake here touches no files.
+#[tokio::test]
+async fn names_with_separators_reach_no_index() {
+    let api = Api::new();
+    api.create_logs().await;
+    api.post("/logs/_doc", json!({ "message": "hello" })).await;
+    let objects = api.node.storage.list("indexes", None).await.unwrap().len();
+    for name in [
+        "%2F",
+        "logs%2F",
+        "%2Flogs",
+        "logs%2Fmanifest",
+        "..",
+        "%2E%2E",
+        "logs%2F..",
+        "%2E%2E%2Findexes%2Flogs",
+    ] {
+        for method in [Method::DELETE, Method::PUT, Method::GET] {
+            let (status, body, _) = api.call(method.clone(), &format!("/{name}"), "").await;
+            assert!(status.is_client_error(), "{method} {name}: {status} {body}");
+        }
+        for path in ["_search", "_count", "_stats", "_disk_usage"] {
+            let (status, body) = api.get(&format!("/{name}/{path}")).await;
+            assert!(status.is_client_error(), "{name}/{path}: {status} {body}");
+        }
+        let (status, _) = api.post(&format!("/{name}/_doc"), json!({ "message": "x" })).await;
+        assert!(status.is_client_error(), "{name}/_doc: {status}");
+        let (status, _) = api.post(&format!("/{name}/_forcemerge"), json!({})).await;
+        assert!(status.is_client_error(), "{name}/_forcemerge: {status}");
+    }
+    for name in ["/", "/tmp/x", "logs/", "../logs"] {
+        let action = json!({ "index": { "_index": name } }).to_string();
+        let (status, body) = api.bulk("/_bulk", &[action, json!({ "message": "x" }).to_string()]).await;
+        assert_eq!((status, &body["errors"]), (StatusCode::OK, &json!(true)), "{name}");
+        assert_eq!(body["items"][0]["index"]["status"], 404, "{name}: {body}");
+    }
+    assert_eq!(api.node.storage.list("indexes", None).await.unwrap().len(), objects);
+    assert_eq!(api.get("/logs/_count").await.1["count"], 1);
+}
+
+#[tokio::test]
+async fn writing_an_id_again_replaces_the_document() {
+    let api = Api::new();
+    api.create_logs().await;
+    let write = async |method: Method, path: &str, status: i64| {
+        let (code, body, _) = api.call(method, path, json!({ "status": status }).to_string()).await;
+        (
+            code.as_u16(),
+            body["result"].as_str().map(str::to_owned),
+            body["error"]["type"].as_str().map(str::to_owned),
+        )
+    };
+    let (created, updated) = (Some("created".to_string()), Some("updated".to_string()));
+    let conflict = Some("version_conflict_engine_exception".to_string());
+    assert_eq!(write(Method::PUT, "/logs/_doc/1", 1).await, (201, created.clone(), None));
+    assert_eq!(write(Method::PUT, "/logs/_doc/1", 2).await, (200, updated.clone(), None));
+    assert_eq!(write(Method::POST, "/logs/_doc/1", 3).await, (200, updated, None));
+    // Only if it is new.
+    assert_eq!(write(Method::PUT, "/logs/_create/1", 4).await, (409, None, conflict.clone()));
+    assert_eq!(write(Method::PUT, "/logs/_doc/1?op_type=create", 5).await, (409, None, conflict));
+    assert_eq!(write(Method::PUT, "/logs/_create/2", 6).await, (201, created.clone(), None));
+    assert_eq!(write(Method::PUT, "/logs/_doc/3?op_type=create", 7).await, (201, created, None));
+    // What cannot be honoured is refused, not ignored.
+    for option in ["if_seq_no=1&if_primary_term=1", "version=3", "version_type=external", "op_type=delete"] {
+        let (code, _, kind) = write(Method::PUT, &format!("/logs/_doc/1?{option}"), 8).await;
+        assert_eq!((code, kind.as_deref()), (400, Some("illegal_argument_exception")), "{option}");
+    }
+    let (_, found) = api.post("/logs/_search", json!({ "sort": [{ "status": "asc" }] })).await;
+    let statuses: Vec<&Value> =
+        found["hits"]["hits"].as_array().unwrap().iter().map(|hit| &hit["_source"]["status"]).collect();
+    assert_eq!(statuses, [3, 6, 7]);
+
+    let lines = [
+        r#"{"index":{"_id":"1"}}"#,
+        r#"{"status":10}"#,
+        r#"{"create":{"_id":"1"}}"#,
+        r#"{"status":11}"#,
+        r#"{"index":{"_id":"9"}}"#,
+        r#"{"status":12}"#,
+        r#"{"index":{"_id":"2","if_seq_no":0,"if_primary_term":1}}"#,
+        r#"{"status":13}"#,
+        r#"{"index":{"_id":"4"}}"#,
+        r#"{"status":"not a number"}"#,
+        r#"{"index":{"_id":""}}"#,
+        r#"{"status":14}"#,
+        r#"{"index":{"_id":"3","op_type":"create"}}"#,
+        r#"{"status":15}"#,
+    ];
+    let (status, body) = api.bulk("/logs/_bulk", &lines.map(String::from)).await;
+    assert_eq!((status, &body["errors"]), (StatusCode::OK, &json!(true)));
+    let items: Vec<(String, u64)> = body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| {
+            let item = item.as_object().unwrap().values().next().unwrap();
+            let what = item["result"].as_str().or(item["error"]["type"].as_str()).unwrap();
+            (what.to_string(), item["status"].as_u64().unwrap())
+        })
+        .collect();
+    let expected = [
+        ("updated", 200),
+        ("version_conflict_engine_exception", 409),
+        ("created", 201),
+        ("illegal_argument_exception", 400),
+        ("mapper_parsing_exception", 400),
+        ("illegal_argument_exception", 400),
+        ("version_conflict_engine_exception", 409),
+    ];
+    assert_eq!(items, expected.map(|(what, status)| (what.to_string(), status)));
+    assert_eq!(body["items"][1]["create"]["_id"], "1", "failed items still say which document it was");
+    assert_eq!(api.get("/logs/_count").await.1["count"], 4);
+}
+
+#[tokio::test]
+async fn an_index_recreated_under_its_name_starts_from_nothing() {
+    let scratch = tempfile::tempdir().unwrap();
+    let mut config = NodeConfig::in_memory(scratch.path());
+    config.ingest.commit_interval = Duration::from_millis(20);
+    config.result_cache_bytes = 1 << 20;
+    let node = Node::open(config).unwrap();
+    let api = Api { router: api::router(node.clone()), node, _scratch: scratch };
+    for round in 0..3 {
+        // Another mapping every time, and the same number of writes.
+        let field = format!("field{round}");
+        let mapping = json!({ "mappings": { "properties": { &field: { "type": "keyword" } } } });
+        assert_eq!(api.put("/things", mapping).await.0, StatusCode::OK);
+        let (status, body) = api.put("/things/_doc/1", json!({ &field: format!("value{round}") })).await;
+        assert_eq!(status, StatusCode::CREATED, "round {round}: {body}");
+        // Nothing cached for an earlier index of this name may answer.
+        for path in ["/things/_search", "/_all/_search", "/thing*/_search"] {
+            let (_, found) = api.post(path, json!({ "query": { "match_all": {} } })).await;
+            assert_eq!(
+                found["hits"]["hits"][0]["_source"],
+                json!({ &field: format!("value{round}") }),
+                "{path}"
+            );
+        }
+        let (status, _) = api.post("/things/_search", json!({ "query": { "term": { &field: "x" } } })).await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, suggestions) = api.post("/things/_suggest", json!({ "field": field, "text": "val" })).await;
+        assert_eq!(suggestions["completions"][0]["text"], format!("value{round}"), "{suggestions}");
+        assert_eq!(api.call(Method::DELETE, "/things", "").await.0, StatusCode::OK);
+        assert_eq!(api.get("/things/_count").await.0, StatusCode::NOT_FOUND);
+        assert_eq!(api.post("/_all/_search", json!({})).await.1["hits"]["total"]["value"], 0);
+        assert_eq!(api.get("/_cat/indices").await.1, json!([]));
+    }
+}
+
+/// One thread runs everything here, so whatever holds it up shows.
+#[tokio::test(flavor = "current_thread")]
+async fn hostile_queries_are_refused_without_holding_up_others() {
+    let api = Api::new();
+    api.create_logs().await;
+    api.post("/logs/_doc", json!({ "message": "hello", "service": "api" })).await;
+    let deep = |n: usize| format!("{}a{}", "(b ".repeat(n), ")".repeat(n));
+    for query in [
+        json!({ "regexp": { "service": "((a{1,50}){1,50}){1,50}" } }),
+        json!({ "regexp": { "service": "a".repeat(1001) } }),
+        json!({ "query_string": { "query": deep(900) } }),
+        json!({ "query_string": { "query": deep(100_000) } }),
+        json!({ "query_string": { "query": "NOT ".repeat(1000) + "a" } }),
+    ] {
+        let started = std::time::Instant::now();
+        let (status, body) = api.post("/logs/_search", json!({ "query": query })).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+    }
+    // Parentheses around a single word mean nothing, however many.
+    let redundant = format!("{}hello{}", "(".repeat(900), ")".repeat(900));
+    let (status, body) =
+        api.post("/logs/_search", json!({ "query": { "query_string": { "query": redundant } } })).await;
+    assert_eq!((status, &body["hits"]["total"]["value"]), (StatusCode::OK, &json!(1)), "{body}");
+    // The slowest pattern still allowed, with a health check meanwhile.
+    let slow = api.post("/logs/_search", json!({ "query": { "regexp": { "service": "(a?){900}" } } }));
+    let quick = async {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let started = std::time::Instant::now();
+        assert_eq!(api.get("/_cluster/health").await.0, StatusCode::OK);
+        started.elapsed()
+    };
+    let (_, waited) = tokio::join!(slow, quick);
+    assert!(waited < Duration::from_millis(200), "{waited:?}");
+}
+
+#[tokio::test]
+async fn number_ids_are_kept_digit_by_digit() {
+    let api = Api::new();
+    api.create_logs().await;
+    let ids = ["18446744073709551616", "18446744073709551617", "7", "1.5", "1.50", "1e2", "-3"];
+    let lines: Vec<String> = ids
+        .iter()
+        .flat_map(|id| [format!(r#"{{"index":{{"_index":"logs","_id": {id} }}}}"#), r#"{"status":1}"#.into()])
+        .collect();
+    let (_, body) = api.bulk("/_bulk", &lines).await;
+    let items = body["items"].as_array().unwrap();
+    for (item, id) in items.iter().zip(ids) {
+        assert_eq!((&item["index"]["_id"], &item["index"]["result"]), (&json!(id), &json!("created")));
+    }
+    assert_eq!(api.get("/logs/_count").await.1["count"], ids.len());
+    // A number and the text of it are the same id.
+    assert_eq!(api.put("/logs/_doc/7", json!({ "status": 2 })).await.1["result"], "updated");
+}
+
+#[tokio::test]
+async fn names_are_taken_as_they_are() {
+    let api = Api::new();
+    api.create_logs().await;
+    for name in ["logs%20", "%20logs", "missing%20", "%20"] {
+        for path in ["_search", "_count"] {
+            let (status, body) = api.get(&format!("/{name}/{path}")).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{name}/{path}: {body}");
+        }
+    }
+    // The web console lives there.
+    assert_eq!(api.put("/console", json!({})).await.0, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn keys_promise_no_more_than_they_do() {
+    let api = secured();
+    let admin = Some(ADMIN_KEY);
+    let create = async |body: Value| api.with_key(admin, Method::POST, "/_ruskdb/keys", body).await;
+    let (status, body) = create(json!({ "name": "shop", "role": "read", "indexes": ["shop"] })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body["error"]["reason"].as_str().unwrap().contains("[indexes] is not supported"), "{body}");
+
+    let (_, body) = create(json!({ "name": "reader", "role": "read" })).await;
+    let reader = body["key"].as_str().unwrap().to_string();
+    let (_, body) = create(json!({ "name": "writer", "role": "write" })).await;
+    let writer = body["key"].as_str().unwrap().to_string();
+    assert_eq!(api.with_key(admin, Method::PUT, "/logs", logs_mapping()).await.0, StatusCode::OK);
+    // Clients ask whether an index exists with HEAD.
+    assert_eq!(api.with_key(Some(&reader), Method::HEAD, "/logs", Value::Null).await.0, StatusCode::OK);
+    assert_eq!(api.with_key(Some(&reader), Method::HEAD, "/no", Value::Null).await.0, StatusCode::NOT_FOUND);
+    // An id may look like an endpoint, for good or ill.
+    let doc = json!({ "message": "x" });
+    for path in ["/logs/_doc/_forcemerge", "/logs/_create/_search", "/logs/_doc/_count"] {
+        assert_eq!(
+            api.with_key(Some(&writer), Method::PUT, path, doc.clone()).await.0,
+            StatusCode::CREATED,
+            "{path}"
+        );
+        assert_eq!(
+            api.with_key(Some(&reader), Method::PUT, path, doc.clone()).await.0,
+            StatusCode::FORBIDDEN,
+            "{path}"
+        );
+    }
+    let merge = api.with_key(Some(&writer), Method::POST, "/logs/_forcemerge", Value::Null).await;
+    assert_eq!(merge.0, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn requests_that_could_be_read_two_ways_are_refused() {
+    let api = Api::new();
+    api.create_logs().await;
+    assert_eq!(api.put("/orders", logs_mapping()).await.0, StatusCode::OK);
+    for header in [
+        r#"{"index":{"_id":1},"create":{"_id":2}}"#,
+        r#"{"index":{"_index":5}}"#,
+        r#"{"index":{"_index":["orders"]}}"#,
+        r#"{"index":"orders"}"#,
+        r#"{"index":["orders"]}"#,
+        r#"{"index":null}"#,
+        r#"{"index":{"index":"orders"}}"#,
+        r#"{"index":{"id":"1"}}"#,
+        "{}",
+        "5",
+    ] {
+        let (status, body) = api.bulk("/logs/_bulk", &[header.into(), r#"{"status":1}"#.into()]).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{header}: {body}");
+    }
+    assert_eq!(api.get("/_count").await.1["count"], 0);
+
+    // What clients may add, although it means nothing here.
+    let extra = r#"{"index":{"_type":"_doc","routing":"a","pipeline":null,"require_alias":false}}"#;
+    let (_, body) = api.bulk("/orders/_bulk", &[extra.into(), r#"{"status":1}"#.into()]).await;
+    assert_eq!(body["errors"], false, "{body}");
+    for (header, expected) in [
+        (r#"{"index":"orders"}"#, Ok(1)),
+        (r#"{"indices":["orders"]}"#, Ok(1)),
+        (r#"{"indices":"logs","ignore_unavailable":true}"#, Ok(0)),
+        (r#"{"index":"orders","allow_partial_search_results":true,"ignoreThrottled":true}"#, Ok(1)),
+        ("", Ok(1)),
+        ("{}", Ok(1)),
+        (r#"{"Index":"logs"}"#, Err(400)),
+        (r#"{"indexes":"logs"}"#, Err(400)),
+        ("5", Err(400)),
+        (r#"["logs"]"#, Err(400)),
+    ] {
+        let (_, body) = api.bulk("/_msearch", &[header.into(), r#"{"size":0}"#.into()]).await;
+        let answer = &body["responses"][0];
+        match expected {
+            Ok(total) => assert_eq!(answer["hits"]["total"]["value"], total, "{header}: {answer}"),
+            Err(status) => assert_eq!(answer["status"], status, "{header}: {answer}"),
+        }
+    }
+}
+
+/// Clients give up on what takes long. That must not leave it half done.
+#[tokio::test]
+async fn a_deletion_goes_on_without_its_caller() {
+    let api = Api::new();
+    api.create_logs().await;
+    api.put("/logs/_doc/1", json!({ "status": 1 })).await;
+    tokio::select! {
+        biased;
+        _ = api.node.delete_index("logs") => panic!("nothing was interrupted"),
+        () = std::future::ready(()) => {}
+    }
+    let mut left = 1;
+    for _ in 0..200 {
+        left = api.node.storage.list("indexes/logs/splits", None).await.unwrap().len();
+        if left == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(left, 0);
+    assert_eq!(api.get("/logs").await.0, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn one_damaged_index_leaves_the_others_alone() {
+    let api = Api::new();
+    api.create_logs().await;
+    api.put("/logs/_doc/1", json!({ "status": 1 })).await;
+    let manifest = "indexes/broken/manifest/00000000000000000001.json";
+    api.node.storage.put(manifest, "{\"cut".into()).await.unwrap();
+    let (status, rows) = api.get("/_cat/indices").await;
+    assert_eq!(status, StatusCode::OK);
+    let health: Vec<_> = rows.as_array().unwrap().iter().map(|r| (&r["index"], &r["health"])).collect();
+    assert_eq!(health, [(&json!("broken"), &json!("red")), (&json!("logs"), &json!("green"))]);
+    for path in ["/logs/_count", "/lo*/_count", "/logs,lo*/_count"] {
+        assert_eq!(api.get(path).await.1["count"], 1, "{path}");
+    }
+    // What would leave out the damaged one says so.
+    assert_eq!(api.get("/_count").await.0, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(api.call(Method::DELETE, "/broken", "").await.0, StatusCode::OK);
+    assert_eq!(api.get("/_count").await.1["count"], 1);
+}
+
+#[tokio::test]
+async fn blank_headers_mean_the_index_in_the_path() {
+    let api = Api::new();
+    api.create_logs().await;
+    api.put("/logs/_doc/1", json!({ "status": 1 })).await;
+    let two = "\n{\"size\":0}\r\n\r\n{\"size\":1}\n\n";
+    let (status, body, _) = api.call(Method::POST, "/logs/_msearch", two).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let answers = body["responses"].as_array().unwrap();
+    let hits: Vec<_> = answers.iter().map(|a| a["hits"]["hits"].as_array().map(Vec::len)).collect();
+    assert_eq!(hits, [Some(0), Some(1)], "{body}");
+    let (_, body, _) = api.call(Method::POST, "/logs/_msearch", "{}\n\n{}\n{}\n").await;
+    assert_eq!(body["responses"][0]["status"], 400, "{body}");
+    assert_eq!(body["responses"][1]["status"], 200, "{body}");
 }

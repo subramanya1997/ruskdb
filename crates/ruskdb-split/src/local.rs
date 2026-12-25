@@ -117,8 +117,19 @@ impl SplitCache {
         Ok(Arc::new(Self { dir, max_bytes, state: Mutex::new(state), suspended: AtomicBool::new(false) }))
     }
 
-    fn path(&self, index: &str, id: &str, extension: &str) -> PathBuf {
-        self.dir.join(index).join(format!("{id}.{extension}"))
+    /// The folder of an index. Names are checked long before they get here;
+    /// this keeps a mistake there from reaching files outside the cache,
+    /// where joining `/` would mean the root of the machine.
+    fn folder(&self, index: &str) -> Result<PathBuf> {
+        ruskdb_common::validate_index_name(index)?;
+        Ok(self.dir.join(index))
+    }
+
+    fn path(&self, index: &str, id: &str, extension: &str) -> Result<PathBuf> {
+        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return Err(Error::Storage(format!("split cache: invalid split id [{id}]")));
+        }
+        Ok(self.folder(index)?.join(format!("{id}.{extension}")))
     }
 
     pub fn set_suspended(&self, suspended: bool) {
@@ -149,6 +160,15 @@ impl SplitCache {
             .collect()
     }
 
+    /// The indexes any split is held of.
+    pub fn indexes(&self) -> Vec<String> {
+        let mut names: Vec<String> =
+            self.state.lock().entries.keys().map(|(index, _)| index.clone()).collect();
+        names.sort_unstable();
+        names.dedup();
+        names
+    }
+
     pub fn contains(&self, index: &str, id: &str) -> bool {
         self.state.lock().entries.contains_key(&(index.to_string(), id.to_string()))
     }
@@ -156,7 +176,7 @@ impl SplitCache {
     /// The local file of a split, if it is held. For reading it as a file;
     /// it may be removed at any time, so open it promptly and handle absence.
     pub fn file(&self, index: &str, id: &str) -> Option<PathBuf> {
-        self.contains(index, id).then(|| self.path(index, id, EXTENSION))
+        if self.contains(index, id) { self.path(index, id, EXTENSION).ok() } else { None }
     }
 
     /// The split's bytes, mapped into memory, if it is held.
@@ -165,12 +185,13 @@ impl SplitCache {
             return None;
         }
         let key = (index.to_string(), id.to_string());
+        let path = self.path(index, id, EXTENSION).ok()?;
         let mut state = self.state.lock();
         let entry = state.entries.get_mut(&key)?;
         if let Some(bytes) = &entry.bytes {
             return Some(bytes.clone());
         }
-        match map(&self.path(index, id, EXTENSION)) {
+        match map(&path) {
             Ok(bytes) if bytes.len() as u64 == entry.size => {
                 entry.bytes = Some(bytes.clone());
                 Some(bytes)
@@ -180,7 +201,7 @@ impl SplitCache {
                 let size = entry.size;
                 state.entries.remove(&key);
                 state.bytes -= size;
-                let _ = std::fs::remove_file(self.path(index, id, EXTENSION));
+                let _ = std::fs::remove_file(&path);
                 None
             }
         }
@@ -188,13 +209,14 @@ impl SplitCache {
 
     /// Where to write a split before [`commit`](Self::commit) adds it.
     pub fn staging_path(&self, index: &str, id: &str) -> Result<PathBuf> {
-        std::fs::create_dir_all(self.dir.join(index)).map_err(io_err)?;
-        Ok(self.path(index, id, STAGING_EXTENSION))
+        let path = self.path(index, id, STAGING_EXTENSION)?;
+        std::fs::create_dir_all(self.folder(index)?).map_err(io_err)?;
+        Ok(path)
     }
 
     /// Adds the file written at [`staging_path`](Self::staging_path).
     pub fn commit(&self, index: &str, id: &str) -> Result<OwnedBytes> {
-        let (staged, target) = (self.path(index, id, STAGING_EXTENSION), self.path(index, id, EXTENSION));
+        let (staged, target) = (self.path(index, id, STAGING_EXTENSION)?, self.path(index, id, EXTENSION)?);
         match std::fs::rename(&staged, &target) {
             Ok(()) => {}
             // Two downloads of the same split raced and the other one won:
@@ -237,7 +259,9 @@ impl SplitCache {
         let mut state = self.state.lock();
         if let Some(entry) = state.entries.remove(&(index.to_string(), id.to_string())) {
             state.bytes -= entry.size;
-            let _ = std::fs::remove_file(self.path(index, id, EXTENSION));
+            if let Ok(path) = self.path(index, id, EXTENSION) {
+                let _ = std::fs::remove_file(path);
+            }
         }
     }
 
@@ -245,7 +269,9 @@ impl SplitCache {
         for (id, _) in self.held(index) {
             self.remove(index, &id);
         }
-        let _ = std::fs::remove_dir_all(self.dir.join(index));
+        if let Ok(folder) = self.folder(index) {
+            let _ = std::fs::remove_dir_all(folder);
+        }
     }
 
     /// Removes every split.
@@ -304,6 +330,23 @@ mod tests {
         drop(cache);
         let cache = SplitCache::open(dir.path(), 4).unwrap();
         assert!(cache.stats().bytes <= 4);
+    }
+
+    /// Only the step from a name to a path is tested, never a removal: with
+    /// a mistake here, removing one of these would delete real files.
+    #[test]
+    fn names_give_no_path_outside_the_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = SplitCache::open(dir.path(), 1 << 20).unwrap();
+        for name in ["/", "", ".", "..", "../logs", "logs/", "logs/..", "/etc", "a/b", "logs\0"] {
+            assert!(cache.folder(name).is_err(), "{name:?}");
+            assert!(cache.path(name, "a", EXTENSION).is_err(), "{name:?}");
+        }
+        for id in ["", "..", "../a", "a/b", "/a"] {
+            assert!(cache.path("logs", id, EXTENSION).is_err(), "{id:?}");
+        }
+        assert_eq!(cache.folder("logs").unwrap(), dir.path().join("logs"));
+        assert_eq!(cache.path("logs", "a", EXTENSION).unwrap(), dir.path().join("logs/a.split"));
     }
 
     #[test]

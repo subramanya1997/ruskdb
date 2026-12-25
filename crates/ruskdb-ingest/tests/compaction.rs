@@ -248,11 +248,67 @@ async fn a_quiet_index_is_consolidated_and_a_forced_merge_leaves_one_split() {
     assert!(cluster.ingest.force_merge("logs").await.unwrap().is_empty());
 }
 
+/// More splits than one merge reads at once still end as one.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_forced_merge_is_enough_for_many_splits() {
+    // Tiers so wide that nothing is merged before it is asked for.
+    let patient = MergePolicy { merge_factor: 1000, max_merge_factor: 1000, ..MergePolicy::default() };
+    let cluster = TestCluster::with(Default::default(), |c| c.compaction = Some(patient));
+    cluster.create_index(logs_config("logs")).await;
+    let mut generator = LogGenerator::with_vocabulary(5, 50);
+    for _ in 0..70 {
+        cluster.ingest_lines("logs", generator.docs(2)).await.unwrap();
+    }
+    assert_eq!(cluster.num_splits("logs").await, 70);
+    cluster.ingest.force_merge("logs").await.unwrap();
+    assert_eq!(cluster.num_splits("logs").await, 1);
+    assert_eq!(cluster.search.count("logs", None).await.unwrap(), 140);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn compaction_disabled_does_nothing() {
     let cluster = cluster_with_splits(12, 5).await;
     assert!(cluster.ingest.compact("logs").await.unwrap().is_empty());
     assert_eq!(cluster.num_splits("logs").await, 12);
+}
+
+/// The inputs of a merge are removed after it, so damage must not be carried on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_damaged_split_is_not_merged() {
+    let cluster = cluster_with_splits(2, 200).await;
+    let splits = cluster.metastore.refresh("logs").await.unwrap().splits.clone();
+    let key = ruskdb_metastore::split_key("logs", &splits[0].id);
+    let intact = cluster.storage.get(&key).await.unwrap().unwrap();
+    let merge = || {
+        merge_splits(
+            &cluster.storage,
+            &cluster.metastore,
+            "logs",
+            &splits,
+            cluster.scratch_dir(),
+            MergeOptions::new(1_000_000),
+        )
+    };
+    // All but `meta.json`, the one file without a checksum. It comes last.
+    let table = intact.len() - 8;
+    let length = u32::from_le_bytes(intact[table..table + 4].try_into().unwrap()) as usize;
+    let footer: serde_json::Value = serde_json::from_slice(&intact[table - length..table]).unwrap();
+    let meta = footer["files"].as_array().unwrap().last().unwrap();
+    assert_eq!(meta["name"], "meta.json");
+    let checked = meta["start"].as_u64().unwrap() as usize;
+    let mut merged = Vec::new();
+    for part in 0..60 {
+        let mut damaged = intact.to_vec();
+        let at = checked * part / 60;
+        damaged[at] ^= 1;
+        cluster.storage.put(&key, damaged.into()).await.unwrap();
+        if merge().await.is_ok() {
+            merged.push(at);
+        }
+    }
+    assert!(merged.is_empty(), "merged in spite of a damaged byte at {merged:?}");
+    cluster.storage.put(&key, intact).await.unwrap();
+    merge().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -269,7 +325,8 @@ async fn merging_a_missing_split_object_fails_cleanly() {
         MergeOptions::new(1_000_000),
     )
     .await;
-    assert!(matches!(result, Err(Error::NotFound(_))));
+    // Not `NotFound`, which would say that there is no such index.
+    assert!(matches!(result, Err(Error::Storage(_))));
     assert_eq!(cluster.num_splits("logs").await, 2, "manifest untouched");
 }
 

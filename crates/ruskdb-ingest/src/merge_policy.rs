@@ -74,7 +74,18 @@ impl MergePolicy {
                 plans.push(group);
             }
         }
+        let planned: Vec<String> = plans.iter().flatten().map(|s| s.id.clone()).collect();
+        plans.extend(self.plan_rewrites(splits).into_iter().filter(|plan| !planned.contains(&plan[0].id)));
         plans
+    }
+
+    /// Splits, of any size, most of whose documents have been deleted: they
+    /// are read and stored for the sake of a minority, so each is rewritten
+    /// without the rest. That happens at most once per halving, so the work
+    /// stays in proportion to what is written.
+    fn plan_rewrites(&self, splits: &[SplitMeta]) -> Vec<Vec<SplitMeta>> {
+        let mostly_deleted = |s: &&SplitMeta| s.deletes.as_ref().is_some_and(|d| d.count > s.num_docs);
+        splits.iter().filter(mostly_deleted).map(|s| vec![s.clone()]).collect()
     }
 }
 
@@ -103,15 +114,18 @@ impl MergePolicy {
         }
         // Keep creation order inside the merged split.
         group.sort_by(|a, b| a.id.cmp(&b.id));
-        if group.len() >= 2 { vec![group] } else { Vec::new() }
+        if group.len() >= 2 { vec![group] } else { self.plan_rewrites(splits) }
     }
 
     /// Merges for an explicit request to compact: every split that is not
     /// mature, oldest first, into as few splits as `target_docs` allows.
+    /// Splits with deleted documents are rewritten without them, whatever
+    /// their size.
     pub fn plan_all(&self, splits: &[SplitMeta]) -> Vec<Vec<SplitMeta>> {
-        let mut open: Vec<&SplitMeta> = splits.iter().filter(|s| s.num_docs < self.target_docs).collect();
+        let (mut open, mature): (Vec<&SplitMeta>, Vec<&SplitMeta>) =
+            splits.iter().partition(|s| s.num_docs < self.target_docs);
         open.sort_by(|a, b| a.id.cmp(&b.id));
-        let mut plans = Vec::new();
+        let mut plans: Vec<Vec<SplitMeta>> = mature.into_iter().map(|s| vec![s.clone()]).collect();
         let mut group: Vec<SplitMeta> = Vec::new();
         let mut docs = 0u64;
         for split in open {
@@ -125,7 +139,7 @@ impl MergePolicy {
             group.push(split.clone());
         }
         plans.push(group);
-        plans.retain(|group| group.len() >= 2);
+        plans.retain(|group| group.len() >= 2 || group.iter().any(|s| s.deletes.is_some()));
         plans
     }
 }
@@ -135,6 +149,8 @@ const MAX_SPLITS_PER_MERGE: usize = 32;
 
 #[cfg(test)]
 mod tests {
+    use ruskdb_metastore::DeletesMeta;
+
     use super::*;
 
     #[test]
@@ -176,6 +192,10 @@ mod tests {
         let sizes: Vec<Vec<u64>> = plans.iter().map(|g| g.iter().map(|s| s.num_docs).collect()).collect();
         assert_eq!(sizes, [vec![300, 10, 600], vec![200, 400]]);
         assert!(policy.plan_all(&splits(&[10])).is_empty());
+        // Deleted documents go whatever the size, one split at a time.
+        let mut held = splits(&[1_000, 5_000, 10]);
+        held[1].deletes = Some(DeletesMeta { id: "d".into(), count: 1 });
+        assert_eq!(policy.plan_all(&held), [vec![held[1].clone()]]);
     }
 
     fn split(id: usize, num_docs: u64) -> SplitMeta {
@@ -187,6 +207,7 @@ mod tests {
             time_range: None,
             multi_valued_fields: None,
             created_at_ms: 0,
+            deletes: None,
         }
     }
 

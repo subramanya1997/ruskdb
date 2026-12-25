@@ -78,7 +78,8 @@ impl TestCluster {
     /// Ingests raw JSON lines as one batch, producing one split.
     pub async fn ingest_lines(&self, index: &str, lines: Vec<String>) -> Result<Vec<ItemResult>> {
         let mapper = self.ingest.mapper(index).await?;
-        let inputs = lines.into_iter().map(|raw| DocInput { id: None, raw }).collect();
+        let inputs: Vec<DocInput> =
+            lines.into_iter().map(|raw| DocInput { raw, ..Default::default() }).collect();
         self.ingest.ingest(index, PreparedBatch::new(&mapper, inputs)).await
     }
 
@@ -86,7 +87,7 @@ impl TestCluster {
     /// becomes its id and is removed from the stored source.
     pub async fn ingest_docs(&self, index: &str, docs: &[Value]) -> Result<Vec<ItemResult>> {
         let mapper = self.ingest.mapper(index).await?;
-        let inputs = docs
+        let inputs: Vec<DocInput> = docs
             .iter()
             .map(|doc| {
                 let mut doc = doc.clone();
@@ -94,7 +95,7 @@ impl TestCluster {
                     .as_object_mut()
                     .and_then(|o| o.remove("_id"))
                     .and_then(|v| v.as_str().map(str::to_owned));
-                DocInput { id, raw: doc.to_string() }
+                DocInput { id, raw: doc.to_string(), create: false }
             })
             .collect();
         self.ingest.ingest(index, PreparedBatch::new(&mapper, inputs)).await

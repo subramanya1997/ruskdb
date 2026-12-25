@@ -2,7 +2,8 @@
 //! mappings, ranked, counted, sorted and aggregated together.
 
 use ruskdb_common::{Error, FieldType};
-use ruskdb_testkit::{TestCluster, index_config};
+use ruskdb_search::SearchRequest;
+use ruskdb_testkit::{TestCluster, index_config, logs_config};
 use serde_json::{Value, json};
 
 async fn shop() -> TestCluster {
@@ -193,4 +194,98 @@ async fn sorting_aggregating_and_highlighting_across_indexes() {
 
 fn ids_in_order(found: &[(String, String)]) -> Vec<&str> {
     found.iter().map(|(_, id)| id.as_str()).collect()
+}
+
+/// A node that trusts what it knows of an index for a while.
+fn trusting(cluster: &TestCluster) -> (ruskdb_metastore::Metastore, ruskdb_search::SearchService) {
+    let metastore = ruskdb_metastore::Metastore::new(cluster.storage.clone());
+    let config = ruskdb_search::SearchConfig {
+        manifest_staleness: std::time::Duration::from_secs(600),
+        ..Default::default()
+    };
+    let search = ruskdb_search::SearchService::new(cluster.storage.clone(), metastore.clone(), config);
+    (metastore, search)
+}
+
+/// Splits can vanish between learning of them and reading them.
+#[tokio::test(flavor = "multi_thread")]
+async fn searches_whose_splits_are_gone_look_again() {
+    let cluster = TestCluster::new();
+    for name in ["orders", "products"] {
+        cluster.create_index(logs_config(name)).await;
+        for i in 0..3 {
+            cluster.ingest_docs(name, &[json!({ "_id": format!("{i}"), "message": "hello" })]).await.unwrap();
+        }
+    }
+    let request = |body: Value| SearchRequest::from_json(&body).unwrap();
+    let query = request(json!({ "query": { "match": { "message": "hello" } } }));
+
+    // Merged away by another node.
+    let (metastore, search) = trusting(&cluster);
+    metastore.refresh("orders").await.unwrap();
+    metastore.refresh("products").await.unwrap();
+    let inputs = cluster.metastore.refresh("orders").await.unwrap().splits.clone();
+    let options = ruskdb_ingest::MergeOptions::new(1000);
+    ruskdb_ingest::merge_splits(
+        &cluster.storage,
+        &cluster.metastore,
+        "orders",
+        &inputs,
+        cluster.scratch_dir(),
+        options,
+    )
+    .await
+    .unwrap();
+    ruskdb_ingest::collect_garbage(&cluster.storage, &cluster.metastore, "orders", std::time::Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(search.search("orders", &query).await.unwrap().total, 3);
+
+    // Deleted by another node.
+    let (metastore, search) = trusting(&cluster);
+    metastore.refresh("orders").await.unwrap();
+    assert_eq!(search.resolve("*").await.unwrap(), ["orders", "products"]);
+    cluster.metastore.delete_index("orders").await.unwrap();
+    assert_eq!(search.search("*", &query).await.unwrap().total, 3, "what is left of the pattern");
+    let (metastore, search) = trusting(&cluster);
+    metastore.refresh("products").await.unwrap();
+    cluster.metastore.delete_index("products").await.unwrap();
+    let gone = search.search("products", &query).await;
+    assert!(matches!(gone, Err(ruskdb_common::Error::NotFound(_))), "{gone:?}");
+    let gone = search.suggest("products", "message", "hel", 5).await;
+    assert!(matches!(gone, Err(ruskdb_common::Error::NotFound(_))), "{gone:?}");
+}
+
+/// Listing the indexes takes a while to come round again; one that has been
+/// asked for is kept up to date until then.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_index_created_elsewhere_is_kept_fresh_once_asked_for() {
+    let cluster = TestCluster::new();
+    let (_, search) = trusting(&cluster);
+    let interval = std::time::Duration::from_millis(250);
+    let maintenance = search.spawn_maintenance(interval);
+    tokio::time::sleep(interval).await;
+    cluster.create_index(logs_config("logs")).await;
+    assert_eq!(search.count("logs", None).await.unwrap(), 0);
+    cluster.ingest_docs("logs", &[json!({ "_id": "1", "message": "hello" })]).await.unwrap();
+    tokio::time::sleep(interval * 4).await;
+    assert_eq!(search.count("logs", None).await.unwrap(), 1, "15 rounds have not passed");
+    maintenance.abort();
+}
+
+/// Patterns are answered from a listing some seconds old. A name in a list is
+/// asked for.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_list_finds_an_index_newer_than_the_listing() {
+    let cluster = TestCluster::new();
+    cluster.create_index(logs_config("orders")).await;
+    let (_, search) = trusting(&cluster);
+    assert_eq!(search.resolve("*").await.unwrap(), ["orders"]);
+    cluster.create_index(logs_config("products")).await;
+    cluster.ingest_docs("products", &[json!({ "_id": "1", "message": "hello" })]).await.unwrap();
+    assert_eq!(search.count("orders,products", None).await.unwrap(), 1);
+    assert_eq!(search.resolve("products,-orders").await.unwrap(), ["products"]);
+    for missing in ["orders,nothing", "orders,-nothing"] {
+        assert!(matches!(search.resolve(missing).await, Err(Error::NotFound(_))), "{missing}");
+    }
 }

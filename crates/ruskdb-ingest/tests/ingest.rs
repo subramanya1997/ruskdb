@@ -15,13 +15,13 @@ fn mapper() -> DocMapper {
 #[test]
 fn prepared_batch_keeps_input_order_and_reports_bad_documents() {
     let inputs = vec![
-        DocInput { id: Some("a".into()), raw: r#"{"message":"ok","ts":1000}"#.into() },
-        DocInput { id: Some("b".into()), raw: r#"{"status":"not a number"}"#.into() },
-        DocInput { id: None, raw: "{ not json".into() },
-        DocInput { id: None, raw: r#"{"message":"ok","ts":3000}"#.into() },
-        DocInput { id: Some("e".into()), raw: "[1,2]".into() },
+        DocInput { id: Some("a".into()), raw: r#"{"message":"ok","ts":1000}"#.into(), create: false },
+        DocInput { id: Some("b".into()), raw: r#"{"status":"not a number"}"#.into(), create: false },
+        DocInput { id: None, raw: "{ not json".into(), create: false },
+        DocInput { id: None, raw: r#"{"message":"ok","ts":3000}"#.into(), create: false },
+        DocInput { id: Some("e".into()), raw: "[1,2]".into(), create: false },
     ];
-    let batch = PreparedBatch::new(&mapper(), inputs);
+    let batch = PreparedBatch::new(&std::sync::Arc::new(mapper()), inputs);
     assert_eq!(batch.num_valid(), 2);
     assert_eq!(batch.items.len(), 5);
     assert_eq!(batch.items[0].id, "a");
@@ -160,7 +160,8 @@ async fn shutdown_flushes_pending_documents() {
     let pending = tokio::spawn({
         let ingest = ingest.clone();
         async move {
-            let inputs = lines.into_iter().map(|raw| DocInput { id: None, raw }).collect();
+            let inputs: Vec<_> =
+                lines.into_iter().map(|raw| DocInput { raw, ..Default::default() }).collect();
             ingest.ingest("logs", PreparedBatch::new(&mapper, inputs)).await
         }
     });

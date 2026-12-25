@@ -15,6 +15,8 @@ use tantivy::schema::{Field, IndexRecordOption};
 use tantivy::tokenizer::{TextAnalyzer, TokenizerManager};
 use tantivy::{DateTime, Term};
 
+use crate::limits::{Budget, check_regexp_length, parse_query_string};
+
 /// Builds queries for one index. Cheap to share; build once per mapping.
 pub struct QueryBuilder {
     mapper: DocMapper,
@@ -465,6 +467,10 @@ impl QueryBuilder {
     }
 
     pub fn build(&self, dsl: &Value) -> Result<Box<dyn Query>> {
+        self.clause(dsl, &Budget::new())
+    }
+
+    fn clause(&self, dsl: &Value, budget: &Budget) -> Result<Box<dyn Query>> {
         let (kind, body) = single_entry(dsl, "query")?;
         match kind {
             "match_all" => Ok(Box::new(AllQuery)),
@@ -486,7 +492,7 @@ impl QueryBuilder {
             "dis_max" => {
                 let queries = match body.get("queries") {
                     Some(Value::Array(items)) => {
-                        items.iter().map(|q| self.build(q)).collect::<Result<Vec<_>>>()?
+                        items.iter().map(|q| self.clause(q, budget)).collect::<Result<Vec<_>>>()?
                     }
                     _ => return Err(bad("[dis_max] requires a [queries] array")),
                 };
@@ -500,7 +506,7 @@ impl QueryBuilder {
             "constant_score" => {
                 let filter = body.get("filter").ok_or_else(|| bad("[constant_score] requires a [filter]"))?;
                 let boost = boost_of(body.as_object())?.unwrap_or(1.0);
-                Ok(Box::new(ConstScoreQuery::new(self.build(filter)?, boost)))
+                Ok(Box::new(ConstScoreQuery::new(self.clause(filter, budget)?, boost)))
             }
             "term" => {
                 let (field, value, options) = field_and_body(body, "term", "value")?;
@@ -511,7 +517,7 @@ impl QueryBuilder {
                 let mut pattern = String::new();
                 push_literal(&mut pattern, &self.automaton_text(name, value)?, case_insensitive(options));
                 pattern.push_str(".*");
-                Ok(boosted(self.regex(name, &pattern)?, boost_of(options)?))
+                Ok(boosted(self.regex(name, &pattern, budget)?, boost_of(options)?))
             }
             "wildcard" => {
                 let (name, body) = single_entry(body, "wildcard")?;
@@ -526,11 +532,13 @@ impl QueryBuilder {
                     other => (other, None),
                 };
                 let pattern = wildcard_pattern(&self.automaton_text(name, value)?, case_insensitive(options));
-                Ok(boosted(self.regex(name, &pattern)?, boost_of(options)?))
+                Ok(boosted(self.regex(name, &pattern, budget)?, boost_of(options)?))
             }
             "regexp" => {
                 let (name, value, options) = field_and_body(body, "regexp", "value")?;
-                Ok(boosted(self.regex(name, &scalar_text(value)?)?, boost_of(options)?))
+                let pattern = scalar_text(value)?;
+                check_regexp_length(&pattern)?;
+                Ok(boosted(self.regex(name, &pattern, budget)?, boost_of(options)?))
             }
             "fuzzy" => {
                 let (name, value, options) = field_and_body(body, "fuzzy", "value")?;
@@ -583,7 +591,7 @@ impl QueryBuilder {
                 }
                 Ok(Box::new(ExistsQuery::new(name.to_string(), false)))
             }
-            "bool" => self.bool_query(body),
+            "bool" => self.bool_query(body, budget),
             "query_string" | "simple_query_string" => self.query_string(body),
             other => Err(bad(format!("unsupported query type [{other}]"))),
         }
@@ -902,8 +910,9 @@ impl QueryBuilder {
         })
     }
 
-    fn regex(&self, name: &str, pattern: &str) -> Result<Box<dyn Query>> {
+    fn regex(&self, name: &str, pattern: &str, budget: &Budget) -> Result<Box<dyn Query>> {
         let (field, _) = self.field(name)?;
+        budget.spend_on(pattern)?;
         let query = RegexQuery::from_pattern(pattern, field)
             .map_err(|e| bad(format!("invalid pattern for field [{name}]: {e}")))?;
         Ok(Box::new(query))
@@ -933,13 +942,13 @@ impl QueryBuilder {
         Ok(Box::new(RangeQuery::new(lower, upper)))
     }
 
-    fn bool_query(&self, body: &Value) -> Result<Box<dyn Query>> {
+    fn bool_query(&self, body: &Value, budget: &Budget) -> Result<Box<dyn Query>> {
         let body = body.as_object().ok_or_else(|| bad("[bool] must be an object"))?;
         let clauses_of = |key: &str| -> Result<Vec<Box<dyn Query>>> {
             match body.get(key) {
                 None | Some(Value::Null) => Ok(Vec::new()),
-                Some(Value::Array(items)) => items.iter().map(|q| self.build(q)).collect(),
-                Some(single) => Ok(vec![self.build(single)?]),
+                Some(Value::Array(items)) => items.iter().map(|q| self.clause(q, budget)).collect(),
+                Some(single) => Ok(vec![self.clause(single, budget)?]),
             }
         };
         for key in body.keys() {
@@ -1005,7 +1014,9 @@ impl QueryBuilder {
         {
             parser.set_conjunction_by_default();
         }
-        parser.parse_query(text).map_err(|e| bad(format!("failed to parse query_string [{text}]: {e}")))
+        parser
+            .build_query_from_user_input_ast(parse_query_string(text)?)
+            .map_err(|e| bad(format!("failed to parse query_string: {e}")))
     }
 }
 

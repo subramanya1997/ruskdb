@@ -35,8 +35,8 @@ Where it will be worse, by design, and what we do about it:
   Our floor is one object-store PUT plus an indexing interval. Target: durable
   ack under 200 ms, searchable within 1-2 seconds.
 - **Frequent updates and deletes.** Immutable files in a bucket suit
-  append-heavy data. Updates by `_id` come later through tombstones and are
-  never going to be as cheap as appends.
+  append-heavy data. Replacing a document by `_id` marks the old copy in a
+  small file of its own, and never becomes as cheap as appending.
 
 "Much better" is a claim to earn with benchmarks, so the benchmark harness is
 part of milestone 1, not an afterthought.
@@ -59,6 +59,7 @@ part of milestone 1, not an afterthought.
 <prefix>/indexes/<index>/manifest/00000000000000000042.json   # one file per version
 <prefix>/indexes/<index>/wal/<epoch>-<seq>.wal                # raw batches, deleted once indexed
 <prefix>/indexes/<index>/splits/<ulid>.split                  # immutable index data
+<prefix>/indexes/<index>/deletes/<ulid>.del                   # which documents of one split were replaced
 ```
 
 ## Components
@@ -106,6 +107,25 @@ for version 43 cannot both win; the loser re-reads and retries. A reader that
 holds version N checks for N+1 with a single GET and only lists the prefix
 on a cold start, because LIST is billed at 12 times a GET on R2.
 
+Every creation of an index has an id of its own, kept in its manifests.
+Deleting an index publishes a last version that says so, then removes the
+objects; creating it again continues the version numbers under a new id. A
+writer, a merge or a cache that still holds the deleted index can therefore
+neither publish into the new one nor answer for it. Objects a crash left
+behind are removed when the index is created again, or by a sweep that runs
+after start and every hour. The version that records the last deletion stays
+for good, and the next index of the name counts on from it; it costs one small
+read whenever the indexes are listed. (What this does not cover is a node that
+stands still for more than five minutes just before it writes a manifest, while
+the index is deleted, created and deleted again. It can then write a version
+that was removed, and has to be restarted.) Files in the manifest folder that
+are not named like a version are ignored. The sweep leaves the folder of a live index
+alone: if the node stops in the seconds in which a deleted and recreated
+index is being cleared, what is left takes up space until the index is
+deleted again. A deletion, once begun, does not depend on the
+client waiting for it, and works on an index whose manifest is damaged; such an
+index is listed with health `red` and does not keep the others from working.
+
 Not built yet: garbage collection of old versions (which needs care, see the
 fencing hazard in [PRIOR_ART.md](PRIOR_ART.md)), a checkpoint-plus-delta
 layout for large manifests, and a single committer per index.
@@ -113,6 +133,42 @@ layout for large manifests, and a single committer per index.
 One indexer owns an index (later: a shard of an index) at a time. Ownership is
 an epoch number stored in the manifest; a stale indexer's publish fails the
 put-if-absent check, so a paused or partitioned node cannot corrupt anything.
+
+### Replacing documents
+
+An index holds one live document per `_id`. A commit that brings an `_id`
+already present publishes, in one manifest version, the split with the new
+copy and a deletion file for each split that held an old one. So a reader
+sees the old document or the new one, never both and never neither.
+
+- **Finding the old copy.** Every split has a Bloom filter over its ids, built
+  when first needed and kept in memory; only splits whose filter matches are
+  looked up. Loading new ids therefore costs next to nothing extra.
+- **Deletion files** hold the numbers of the deleted documents and are written
+  anew at each change, under a new name: the split itself stays immutable. The
+  manifest names the current one, and searches use the split and the file as a
+  pair, which is also what caches are keyed by.
+- **Merging** leaves the deleted documents out. A split more than half deleted
+  is rewritten on its own. If documents of the inputs are replaced while a
+  merge runs, their deletion is carried over to the output. For keywords and
+  other fields without recorded lengths the words that remain are counted
+  anew, since Tantivy only estimates them: so replacing the same documents over
+  and over does not shift their scores.
+- **Automatic ids** are unique by construction and skip the lookup.
+- **Recreated indexes.** Documents prepared for an index that was deleted and
+  created again meanwhile are prepared anew for the new mapping. If that keeps
+  happening, or too many commits are lost in a row, the answer is a 503, which
+  clients retry, not a 409, which they do not.
+- **Manifest format.** A manifest that names deletion files is marked format 2
+  and written so that builds from before they existed cannot read it, instead
+  of bringing replaced documents back. Before going back to such a build, run
+  `_forcemerge` on every index, which drops deleted documents and with them
+  the mark. Merges by such a build leave scores of rarely filled keyword fields
+  too high until a newer build next merges replaced documents of the index.
+  The formats can otherwise be mixed: an index moves to format 2 with
+  the first document replaced. Stop nodes of such a build before starting newer
+  ones on the same bucket: they know nothing of index identities either, so
+  deleting and recreating an index while both run breaks it.
 
 ### Split format
 
@@ -179,8 +235,11 @@ node and finds a warm cache.
 Fresh splits are small and numerous. A background compactor merges them in
 size tiers (similar to an LSM tree), restricted to splits in the same time
 window so time pruning stays sharp. A merge publishes one manifest version that
-removes the inputs and adds the output atomically. Retention is a manifest
-edit followed by deferred object deletion.
+removes the inputs and adds the output atomically. An explicit `_forcemerge`
+takes the splits there are when it is called, so it ends even while documents
+keep arriving. The checksums of the inputs are verified before anything is
+merged, since the inputs are removed after. Retention is a manifest edit
+followed by deferred object deletion.
 
 ### Text analysis and synonyms
 

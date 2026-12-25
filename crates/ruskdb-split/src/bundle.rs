@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use tantivy::directory::MmapDirectory;
 use tantivy::{Index, ReloadPolicy};
 
+use crate::deletes::DeletedDocs;
 use crate::directory::RecordingDirectory;
 use crate::index_err;
 
@@ -212,6 +213,21 @@ fn write_split(dir: &Path, out: &mut impl Write) -> Result<Layout> {
     out.flush().map_err(index_err)?;
 
     Ok(Layout { size_bytes: written, footer_offset, num_docs })
+}
+
+/// Marks `deleted` as deleted in the index files a split was unpacked to, so
+/// merging leaves those documents out. `meta` is what unpacking returned;
+/// the result takes its place.
+pub fn apply_deletes(meta: &[u8], deleted: &DeletedDocs, dir: &Path) -> Result<Vec<u8>> {
+    let mut changed = meta.to_vec();
+    for (path, data) in deleted.overlay(meta)? {
+        if path == Path::new("meta.json") {
+            changed = data;
+        } else {
+            std::fs::write(dir.join(path), data).map_err(index_err)?;
+        }
+    }
+    Ok(changed)
 }
 
 /// Writes a split's index files into `dir`, except `meta.json`, which is

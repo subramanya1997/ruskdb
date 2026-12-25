@@ -1,16 +1,19 @@
 //! Merges small splits into larger ones and deletes retired split objects.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use ruskdb_common::{Error, Result};
-use ruskdb_metastore::{Metastore, RetiredSplit, SplitMeta, now_ms, split_key};
-use ruskdb_split::{SplitCache, build_split_file, unpack_split_file};
+use ruskdb_metastore::{Metastore, RetiredSplit, SplitMeta, deletes_key, now_ms, split_key};
+use ruskdb_split::{SplitCache, TokenCounts, apply_deletes, build_split_file, unpack_split_file};
 use ruskdb_storage::Storage;
 use tantivy::merge_policy::NoMergePolicy;
-use tantivy::{Index, IndexWriter};
+use tantivy::{Index, IndexWriter, SegmentReader};
 
+use crate::ids::SplitLookup;
 use crate::indexer::merge_time_range;
+use crate::publish::Publisher;
 
 #[derive(Debug, Clone)]
 pub struct MergeReport {
@@ -35,11 +38,13 @@ pub struct MergeOptions<'a> {
     /// Local split copies: inputs held there are not downloaded, and the
     /// output is added to it.
     pub split_cache: Option<&'a SplitCache>,
+    /// Shared with ingest, so splits it has open are not opened again.
+    pub lookup: Option<&'a SplitLookup>,
 }
 
 impl MergeOptions<'_> {
     pub fn new(segment_target_docs: u64) -> Self {
-        Self { segment_target_docs, concurrent_merges: 2, split_cache: None }
+        Self { segment_target_docs, concurrent_merges: 2, split_cache: None, lookup: None }
     }
 }
 
@@ -52,7 +57,9 @@ pub async fn merge_splits(
     data_dir: &Path,
     options: MergeOptions<'_>,
 ) -> Result<MergeReport> {
-    let MergeOptions { segment_target_docs, concurrent_merges, split_cache } = options;
+    let MergeOptions { segment_target_docs, concurrent_merges, split_cache, lookup } = options;
+    let own_lookup = lookup.is_none().then(|| SplitLookup::new(storage.clone(), metastore.clone(), None));
+    let lookup = lookup.or(own_lookup.as_ref()).expect("one of the two");
     let started = Instant::now();
     // Oldest first, so segments that end up side by side (and get merged
     // together) cover adjacent stretches of time.
@@ -65,7 +72,9 @@ pub async fn merge_splits(
     // Splits go bucket -> local file -> unpacked index files, one at a
     // time, so memory use does not depend on how large the splits are.
     let mut metas = Vec::with_capacity(inputs.len());
+    let mut deleted = Vec::with_capacity(inputs.len());
     for split in inputs {
+        deleted.push(lookup.deleted(index, split).await?);
         let (target, footer_offset) = (dir.path().to_path_buf(), split.footer_offset);
         // A copy already on local disk saves the download.
         if let Some(held) = split_cache.and_then(|cache| cache.file(index, &split.id)) {
@@ -84,7 +93,7 @@ pub async fn merge_splits(
         storage
             .download(&key, &local)
             .await?
-            .ok_or_else(|| Error::NotFound(format!("split object {key}")))?;
+            .ok_or_else(|| Error::Storage(format!("split object {key} is missing")))?;
         let meta = tokio::task::spawn_blocking(move || {
             let meta = unpack_split_file(&local, footer_offset, &target);
             let _ = std::fs::remove_file(&local);
@@ -96,13 +105,17 @@ pub async fn merge_splits(
     }
 
     let path = dir.path().to_path_buf();
+    let dropped = deleted.clone();
     let built = tokio::task::spawn_blocking(move || {
         let err = |e: &dyn std::fmt::Display| Error::Index(e.to_string());
         // Every split's segment files now sit side by side (names are unique
         // UUIDs); write one meta.json that lists all of their segments.
         let mut combined: Option<serde_json::Value> = None;
-        for meta in &metas {
-            let mut meta: serde_json::Value = serde_json::from_slice(meta).map_err(|e| err(&e))?;
+        let mut counts = TokenCounts::default();
+        for (meta, dropped) in metas.iter().zip(&dropped) {
+            let meta = apply_deletes(meta, dropped, &path)?;
+            let mut meta: serde_json::Value = serde_json::from_slice(&meta).map_err(|e| err(&e))?;
+            counts.extend(TokenCounts::of_meta(&meta));
             match &mut combined {
                 None => combined = Some(meta),
                 Some(all) => {
@@ -123,15 +136,32 @@ pub async fn merge_splits(
             .map_err(|e| err(&e))?;
 
         let index = Index::open_in_dir(&path).map_err(|e| err(&e))?;
+        // Merging copies much of the data without looking at it, and the
+        // inputs are removed after. So damage has to be noticed now.
+        for file in index.load_metas().map_err(|e| err(&e))?.list_segment_files() {
+            let intact = !path.join(&file).is_file()
+                || index.directory().validate_checksum(&file).map_err(|e| err(&e))?;
+            if !intact {
+                return Err(Error::Index(format!(
+                    "a split to merge is damaged: checksum of {}",
+                    file.display()
+                )));
+            }
+        }
         let mut writer: IndexWriter = index.writer_with_num_threads(1, 64 << 20).map_err(|e| err(&e))?;
         writer.set_merge_policy(Box::new(NoMergePolicy));
         // Merge neighbouring segments into groups of about the target size.
         // Segments already that large are left as they are, so a document
-        // stops being rewritten once its segment is full.
+        // stops being rewritten once its segment is full, or once documents
+        // of it have been deleted, which only rewriting leaves out.
         let mut groups: Vec<Vec<tantivy::index::SegmentId>> = Vec::new();
         let (mut group, mut docs) = (Vec::new(), 0u64);
+        let mut shrunk = std::collections::HashSet::new();
         for segment in index.searchable_segment_metas().map_err(|e| err(&e))? {
             group.push(segment.id());
+            if segment.has_deletes() {
+                shrunk.insert(segment.id());
+            }
             docs += u64::from(segment.num_docs());
             if docs >= segment_target_docs.max(1) {
                 groups.push(std::mem::take(&mut group));
@@ -141,14 +171,25 @@ pub async fn merge_splits(
         if !group.is_empty() {
             groups.push(group);
         }
-        let pending: Vec<&Vec<_>> = groups.iter().filter(|g| g.len() > 1).collect();
+        let pending: Vec<&Vec<_>> =
+            groups.iter().filter(|g| g.len() > 1 || g.iter().any(|s| shrunk.contains(s))).collect();
+        let mut to_count = Vec::new();
         for pair in pending.chunks(concurrent_merges.max(1)) {
-            let merges: Vec<_> = pair.iter().map(|g| writer.merge(g)).collect();
-            for merge in merges {
-                merge.wait().map_err(|e| err(&e))?;
+            let merges: Vec<_> = pair.iter().map(|g| (g, writer.merge(g))).collect();
+            for (group, merge) in merges {
+                let merged = merge.wait().map_err(|e| err(&e))?;
+                if group.iter().any(|s| shrunk.contains(s) || counts.covers(*s)) {
+                    to_count.extend(merged.map(|segment| segment.id()));
+                }
             }
         }
         writer.wait_merging_threads().map_err(|e| err(&e))?;
+        for segment in index.searchable_segments().map_err(|e| err(&e))? {
+            if to_count.contains(&segment.id()) {
+                counts.count(&SegmentReader::open(&segment).map_err(|e| err(&e))?)?;
+            }
+        }
+        counts.write(&path)?;
         build_split_file(&path, &path.join("split.bundle"))
     })
     .await
@@ -173,6 +214,7 @@ pub async fn merge_splits(
                 all
             }),
         created_at_ms: now_ms(),
+        deletes: None,
     };
     let expected: u64 = inputs.iter().map(|s| s.num_docs).sum();
     if output.num_docs != expected {
@@ -185,20 +227,13 @@ pub async fn merge_splits(
     storage.put_file(&split_key(index, &split_id), &built.path).await?;
     let adopted = split_cache.is_some_and(|c| c.adopt(index, &split_id, &built.path, built.size_bytes));
 
-    let committed = metastore
-        .commit(index, |m| {
-            // Another compactor may have taken some inputs already. Merging
-            // them again would duplicate their documents, so give up.
-            if !inputs.iter().all(|i| m.splits.iter().any(|s| s.id == i.id)) {
-                return Err(Error::Conflict("merge inputs are no longer live".into()));
-            }
-            m.splits.retain(|s| !inputs.iter().any(|i| i.id == s.id));
-            m.splits.push(output.clone());
-            let retired_at_ms = now_ms();
-            m.retired.extend(inputs.iter().map(|i| RetiredSplit { id: i.id.clone(), retired_at_ms }));
-            Ok(())
-        })
-        .await;
+    let publisher = Publisher { index, uuid: "", storage, metastore, lookup };
+    let committed = publisher.replace(inputs, &deleted, &output).await;
+    match &committed {
+        Ok(()) => lookup.forget(inputs).await,
+        Err(failed) if !failed.uncertain => publisher.discard(&split_id).await,
+        Err(_) => {}
+    }
     if let Some(cache) = split_cache {
         match &committed {
             // The inputs are no longer searched; free their space now.
@@ -207,7 +242,7 @@ pub async fn merge_splits(
             Err(_) => {}
         }
     }
-    committed?;
+    committed.map_err(|failed| failed.error)?;
 
     Ok(MergeReport {
         index: index.to_string(),
@@ -220,8 +255,8 @@ pub async fn merge_splits(
     })
 }
 
-/// Deletes the objects of splits retired more than `grace` ago and drops
-/// them from the manifest. Returns how many were deleted.
+/// Deletes the objects of splits, and lists of deleted documents, retired
+/// more than `grace` ago and drops them from the manifest. Returns how many were deleted.
 pub async fn collect_garbage(
     storage: &Storage,
     metastore: &Metastore,
@@ -230,21 +265,24 @@ pub async fn collect_garbage(
 ) -> Result<usize> {
     let manifest = metastore.refresh(index).await?;
     let cutoff = now_ms().saturating_sub(grace.as_millis() as u64);
-    let expired: Vec<String> =
-        manifest.retired.iter().filter(|r| r.retired_at_ms <= cutoff).map(|r| r.id.clone()).collect();
-    if expired.is_empty() {
+    let expired = |retired: &[RetiredSplit]| -> HashSet<String> {
+        retired.iter().filter(|r| r.retired_at_ms <= cutoff).map(|r| r.id.clone()).collect()
+    };
+    let (splits, deletes) = (expired(&manifest.retired), expired(&manifest.retired_deletes));
+    if splits.is_empty() && deletes.is_empty() {
         return Ok(0);
     }
     // Objects first: if we crash in between, the manifest still lists them
     // as retired and the next run deletes them again (delete is idempotent).
-    for id in &expired {
-        storage.delete(&split_key(index, id)).await?;
-    }
+    let mut objects: Vec<String> = splits.iter().map(|id| split_key(index, id)).collect();
+    objects.extend(deletes.iter().map(|id| deletes_key(index, id)));
+    storage.delete_all(objects).await?;
     metastore
         .commit(index, |m| {
-            m.retired.retain(|r| !expired.contains(&r.id));
+            m.retired.retain(|r| !splits.contains(&r.id));
+            m.retired_deletes.retain(|r| !deletes.contains(&r.id));
             Ok(())
         })
         .await?;
-    Ok(expired.len())
+    Ok(splits.len() + deletes.len())
 }

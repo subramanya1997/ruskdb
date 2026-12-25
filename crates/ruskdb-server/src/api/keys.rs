@@ -23,6 +23,14 @@ pub(super) async fn list_keys(State(node): State<Node>) -> ApiResult {
 /// `POST /_ruskdb/keys` with `{"name": "...", "role": "read" | "write" | "admin"}`.
 pub(super) async fn create_key(State(node): State<Node>, body: Bytes) -> ApiResult {
     let body = json_body(&body)?;
+    // A restriction that is not understood must not look as if it held.
+    if let Some(other) =
+        body.as_object().and_then(|o| o.keys().find(|k| !matches!(k.as_str(), "name" | "role")))
+    {
+        return Err(
+            Error::invalid(format!("[{other}] is not supported: a key has a [name] and a [role]")).into()
+        );
+    }
     let name =
         body.get("name").and_then(Value::as_str).ok_or_else(|| Error::invalid("[name] is required"))?;
     let role: Role = match body.get("role") {

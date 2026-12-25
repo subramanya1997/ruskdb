@@ -5,16 +5,37 @@
 //! hotcache of the bytes needed to open it, and a footer locating both.
 
 mod bundle;
+mod deletes;
 mod directory;
 mod local;
 mod mapper;
+mod tokens;
 
 pub use bundle::{
-    BuiltSplit, BuiltSplitFile, build_split, build_split_file, unpack_split, unpack_split_file,
+    BuiltSplit, BuiltSplitFile, apply_deletes, build_split, build_split_file, unpack_split, unpack_split_file,
 };
+pub use deletes::DeletedDocs;
 pub use directory::SplitDirectory;
 pub use local::{SplitCache, SplitCacheStats};
 pub use mapper::{DocMapper, ID_FIELD, SOURCE_FIELD, parse_date_micros};
+pub use tokens::TokenCounts;
+
+/// The error for a failed read through tantivy. Trouble with the bucket,
+/// which may pass, is told apart from trouble with the data.
+pub fn read_error(e: impl Into<tantivy::TantivyError>) -> ruskdb_common::Error {
+    use tantivy::TantivyError;
+    use tantivy::directory::error::OpenReadError;
+    let e = e.into();
+    let io = match &e {
+        TantivyError::IoError(io) => Some(io),
+        TantivyError::OpenReadError(OpenReadError::IoError { io_error, .. }) => Some(io_error),
+        _ => None,
+    };
+    match io.and_then(|io| io.get_ref()).and_then(|inner| inner.downcast_ref()) {
+        Some(storage @ ruskdb_common::Error::Storage(_)) => storage.clone(),
+        _ => index_err(e),
+    }
+}
 
 pub(crate) fn index_err(e: impl std::fmt::Display) -> ruskdb_common::Error {
     ruskdb_common::Error::Index(e.to_string())

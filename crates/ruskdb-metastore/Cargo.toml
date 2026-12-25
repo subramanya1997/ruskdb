@@ -11,9 +11,15 @@ ruskdb-storage.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 bytes.workspace = true
+futures.workspace = true
+moka.workspace = true
 parking_lot.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+ulid.workspace = true
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

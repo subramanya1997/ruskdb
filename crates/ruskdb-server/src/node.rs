@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ruskdb_common::{IndexConfig, Result};
+use ruskdb_common::{Error, IndexConfig, Result};
 use ruskdb_ingest::{IngestConfig, IngestService};
 use ruskdb_metastore::{Manifest, Metastore};
 use ruskdb_search::{SearchConfig, SearchService};
@@ -74,8 +74,13 @@ pub struct Node {
 /// Serialized search responses. A split never changes and every write
 /// publishes a new manifest version, so a response is right for exactly as
 /// long as the versions of the indexes it searched stand; the versions are
-/// part of the key, and stale entries simply stop being asked for.
+/// part of the key, together with which index of that name it was, and stale
+/// entries simply stop being asked for.
 pub type ResultCache = moka::sync::Cache<(String, String, bytes::Bytes), bytes::Bytes>;
+
+/// How long the files of a deleted index stay for searches and merges that
+/// were running when it was deleted.
+const SWEEP_GRACE: Duration = Duration::from_secs(300);
 
 impl Node {
     pub fn open(mut config: NodeConfig) -> Result<Self> {
@@ -109,16 +114,49 @@ impl Node {
         // than when the first document arrives.
         ruskdb_split::DocMapper::new(&config)?;
         let manifest = self.metastore.create_index(config).await?;
+        self.search.names_changed();
         tracing::info!(index = %manifest.config.name, "index created");
         Ok(manifest)
     }
 
+    /// Deletes an index and its data. Once started this is seen through even
+    /// if the caller goes away, which with many files may well happen.
     pub async fn delete_index(&self, index: &str) -> Result<()> {
-        // Stop writers first so nothing publishes into a deleted index.
+        let (node, index) = (self.clone(), index.to_string());
+        let deletion = tokio::spawn(async move { node.delete_index_now(&index).await });
+        deletion.await.map_err(ruskdb_common::Error::internal)?
+    }
+
+    async fn delete_index_now(&self, index: &str) -> Result<()> {
+        // Nothing below should see a name that cannot be an index. One whose
+        // manifest is damaged can still be deleted.
+        match self.metastore.refresh(index).await {
+            Ok(_) | Err(Error::Internal(_)) => {}
+            Err(e) => return Err(e),
+        }
+        // Let writes that have arrived finish, so none of them fails.
         self.ingest.close_index(index).await;
         self.metastore.delete_index(index).await?;
         self.search.forget_index(index);
         tracing::info!(index, "index deleted");
+        Ok(())
+    }
+
+    /// Removes from the bucket what deleted indexes have left behind.
+    pub async fn sweep(&self) -> Result<()> {
+        for name in self.metastore.list_names().await? {
+            let removed = match self.metastore.manifest(&name, Duration::MAX).await {
+                Ok(_) => Ok(0),
+                Err(Error::NotFound(_)) => self.metastore.purge(&name, SWEEP_GRACE).await,
+                Err(e) => Err(e),
+            };
+            match removed {
+                Ok(0) => {}
+                Ok(removed) => tracing::info!(index = name, removed, "leftovers of a deleted index removed"),
+                // The next pass tries again; the other indexes need not wait.
+                Err(error) => tracing::warn!(index = name, %error, "could not look for leftovers"),
+            }
+        }
         Ok(())
     }
 

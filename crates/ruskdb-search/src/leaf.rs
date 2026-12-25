@@ -18,6 +18,7 @@ use std::collections::{BinaryHeap, HashMap};
 
 use rayon::prelude::*;
 use ruskdb_common::{Error, FieldType, Result};
+use ruskdb_split::{TokenCounts, read_error};
 use tantivy::aggregation::agg_req::Aggregations;
 use tantivy::aggregation::intermediate_agg_result::IntermediateAggregationResults;
 use tantivy::aggregation::{AggContextParams, AggregationLimitsGuard, DistributedAggregationCollector};
@@ -126,13 +127,15 @@ pub(crate) struct SplitStats {
     searcher: Searcher,
     doc_freqs: parking_lot::RwLock<HashMap<Term, u64>>,
     tokens: parking_lot::RwLock<HashMap<Field, u64>>,
+    counts: TokenCounts,
     has_deletes: bool,
 }
 
 impl SplitStats {
-    pub(crate) fn new(searcher: Searcher) -> Self {
+    pub(crate) fn new(searcher: Searcher) -> Result<Self> {
+        let counts = TokenCounts::of_index(searcher.index())?;
         let has_deletes = searcher.segment_readers().iter().any(SegmentReader::has_deletes);
-        Self { searcher, doc_freqs: Default::default(), tokens: Default::default(), has_deletes }
+        Ok(Self { searcher, doc_freqs: Default::default(), tokens: Default::default(), counts, has_deletes })
     }
 
     pub(crate) fn searcher(&self) -> &Searcher {
@@ -149,7 +152,14 @@ impl Bm25StatisticsProvider for SplitStats {
         if let Some(tokens) = self.tokens.read().get(&field) {
             return Ok(*tokens);
         }
-        let tokens = Bm25StatisticsProvider::total_num_tokens(&self.searcher, field)?;
+        let name = self.searcher.schema().get_field_name(field);
+        let mut tokens = 0;
+        for segment in self.searcher.segment_readers() {
+            tokens += match self.counts.get(segment.segment_id(), name) {
+                Some(counted) => counted,
+                None => segment.inverted_index(field)?.total_num_tokens(),
+            };
+        }
         self.tokens.write().insert(field, tokens);
         Ok(tokens)
     }
@@ -240,7 +250,7 @@ fn err(e: tantivy::TantivyError) -> Error {
             Error::InvalidRequest(msg)
         }
         tantivy::TantivyError::AggregationError(e) => Error::InvalidRequest(e.to_string()),
-        other => Error::Index(other.to_string()),
+        other => read_error(other),
     }
 }
 
@@ -484,7 +494,7 @@ fn term_sum(segment: &SegmentReader, terms: &[Term]) -> Result<Option<u64>> {
     let inverted = segment.inverted_index(first.field()).map_err(err)?;
     let mut sum = 0u64;
     for term in terms {
-        sum += u64::from(inverted.doc_freq(term).map_err(|e| Error::Index(e.to_string()))?);
+        sum += u64::from(inverted.doc_freq(term).map_err(read_error)?);
     }
     Ok(Some(sum))
 }
@@ -566,10 +576,14 @@ fn scan_segment(
     let mut heap: BinaryHeap<Reverse<(i64, Reverse<DocId>)>> = BinaryHeap::with_capacity(k + 1);
     let mut missing = Vec::new();
     let mut matched = 0u64;
+    let alive = segment.alive_bitset();
     weight
         .for_each_no_score(segment, &mut |docs: &[DocId]| {
-            matched += docs.len() as u64;
             for &doc in docs {
+                if alive.is_some_and(|alive| alive.is_deleted(doc)) {
+                    continue;
+                }
+                matched += 1;
                 let Some(key) = column.key(doc) else {
                     if want_missing && missing.len() < k {
                         missing.push(doc);
@@ -690,29 +704,84 @@ fn top_by_field(
     Ok((hits, total))
 }
 
-/// Document counts per term of a keyword field, read from the term
-/// dictionary without visiting any document.
+/// Document counts per term of a text or keyword field, read from the term
+/// dictionary. Only deleted documents are looked at, to take them back out.
 pub(crate) fn term_counts(
     searcher: &Searcher,
     field: tantivy::schema::Field,
     pool: &rayon::ThreadPool,
 ) -> Result<Vec<(String, u64)>> {
-    let io = |e: std::io::Error| Error::Index(e.to_string());
     let per_segment = for_all(pool, searcher.segment_readers(), |segment| {
         let inverted = segment.inverted_index(field).map_err(err)?;
-        let mut stream = inverted.terms().stream().map_err(io)?;
+        let entry = searcher.schema().get_field_entry(field);
+        // What each term's count is to be reduced by, or `None` if only its
+        // postings can tell.
+        let deleted = match segment.alive_bitset() {
+            None => Some(HashMap::new()),
+            Some(alive) if entry.is_fast() => match segment.fast_fields().str(entry.name()).map_err(err)? {
+                Some(values) => Some(terms_of_deleted(&values, alive, segment.max_doc())?),
+                None => None,
+            },
+            Some(_) => None,
+        };
+        let mut stream = inverted.terms().stream().map_err(read_error)?;
         let mut counts = Vec::new();
         while stream.advance() {
             let Ok(term) = std::str::from_utf8(stream.key()) else { continue };
-            counts.push((term.to_owned(), u64::from(stream.value().doc_freq)));
+            let gone = match (&deleted, segment.alive_bitset()) {
+                (Some(deleted), _) => deleted.get(term).copied().unwrap_or(0),
+                (None, None) => 0,
+                (None, Some(alive)) => {
+                    let mut docs = inverted
+                        .read_postings_from_terminfo(stream.value(), IndexRecordOption::Basic)
+                        .map_err(read_error)?;
+                    let mut gone = 0;
+                    while docs.doc() != TERMINATED {
+                        gone += u64::from(alive.is_deleted(docs.doc()));
+                        docs.advance();
+                    }
+                    gone
+                }
+            };
+            let count = u64::from(stream.value().doc_freq).saturating_sub(gone);
+            if count > 0 {
+                counts.push((term.to_owned(), count));
+            }
         }
         Ok(counts)
     })?;
-    let mut counts: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+    let mut counts: HashMap<String, u64> = HashMap::new();
     for (term, count) in per_segment.into_iter().flatten() {
         *counts.entry(term).or_default() += count;
     }
     Ok(counts.into_iter().collect())
+}
+
+/// How many deleted documents hold each term of a keyword field.
+fn terms_of_deleted(
+    values: &tantivy::columnar::StrColumn,
+    alive: &tantivy::fastfield::AliveBitSet,
+    max_doc: DocId,
+) -> Result<HashMap<String, u64>> {
+    let mut by_ordinal: HashMap<u64, u64> = HashMap::new();
+    let mut held = Vec::new();
+    for doc in (0..max_doc).filter(|&doc| alive.is_deleted(doc)) {
+        held.clear();
+        held.extend(values.term_ords(doc));
+        // A document counts once however often it repeats a value.
+        held.sort_unstable();
+        held.dedup();
+        for &ordinal in &held {
+            *by_ordinal.entry(ordinal).or_default() += 1;
+        }
+    }
+    let mut by_term = HashMap::with_capacity(by_ordinal.len());
+    for (ordinal, count) in by_ordinal {
+        let mut term = String::new();
+        values.ord_to_str(ordinal, &mut term).map_err(read_error)?;
+        by_term.insert(term, count);
+    }
+    Ok(by_term)
 }
 
 #[cfg(test)]

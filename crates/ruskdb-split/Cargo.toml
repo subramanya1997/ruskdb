@@ -10,6 +10,7 @@ ruskdb-common.workspace = true
 ruskdb-analysis.workspace = true
 ruskdb-storage.workspace = true
 tantivy.workspace = true
+tantivy-common.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 bytes.workspace = true

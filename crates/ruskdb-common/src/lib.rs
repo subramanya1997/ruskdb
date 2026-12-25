@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, thiserror::Error)]
 pub enum Error {
     #[error("{0} not found")]
     NotFound(String),
@@ -22,9 +22,13 @@ pub enum Error {
     /// The credentials are valid but do not allow the action.
     #[error("{0}")]
     Forbidden(String),
-    /// A concurrent writer kept winning the manifest commit race.
-    #[error("commit conflict: {0}")]
+    /// The state of the index does not allow it (any more): a document that
+    /// was to be created exists, or a concurrent writer got there first.
+    #[error("{0}")]
     Conflict(String),
+    /// Nothing is wrong with the request; it may succeed when repeated.
+    #[error("{0}")]
+    Unavailable(String),
     #[error("storage: {0}")]
     Storage(String),
     #[error("index: {0}")]

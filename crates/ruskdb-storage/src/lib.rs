@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt};
 use object_store::aws::AmazonS3Builder;
 use object_store::local::LocalFileSystem;
 use object_store::memory::InMemory;
@@ -495,7 +495,22 @@ impl Storage {
             Err(e) => Err(storage_err(e)),
         }
     }
+
+    /// Deletes objects, many at a time. One that cannot be deleted does not
+    /// keep the others; the first error is returned once all were tried.
+    pub async fn delete_all(&self, keys: Vec<String>) -> Result<()> {
+        let deletions = keys.into_iter().map(|key| async move { self.delete(&key).await });
+        let mut deletions = futures::stream::iter(deletions).buffer_unordered(DELETES_AT_ONCE);
+        let mut outcome = Ok(());
+        while let Some(result) = deletions.next().await {
+            outcome = outcome.and(result);
+        }
+        outcome
+    }
 }
+
+/// Objects deleted at once by [`Storage::delete_all`].
+const DELETES_AT_ONCE: usize = 32;
 
 fn storage_err(e: impl std::fmt::Display) -> Error {
     Error::Storage(e.to_string())

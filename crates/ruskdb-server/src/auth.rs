@@ -156,23 +156,30 @@ impl KeyStore {
 
 /// The least role a request needs, or `None` if it is open to anyone.
 pub fn required_role(method: &Method, path: &str) -> Option<Role> {
-    // The landing probe, health check and the UI's own files carry no data.
-    if matches!(path, "/" | "/_cluster/health") || path == "/_ui" || path.starts_with("/_ui/") {
+    // The landing probe, health check and the built-in page carry no data.
+    // Exact paths only: anything below them, such as `/_ui/_bulk`, is routed
+    // as an index name and must be checked like one.
+    if matches!(path, "/" | "/_cluster/health" | "/_ui") {
         return None;
     }
-    if path.starts_with("/_ruskdb/keys")
-        || path.starts_with("/_ruskdb/cache/")
-        || path.ends_with("/_forcemerge")
-    {
+    if path.starts_with("/_ruskdb/keys") || path.starts_with("/_ruskdb/cache/") {
         return Some(Role::Admin);
     }
+    // `/{index}/_doc/{id}`, where the id may look like anything.
+    if matches!(path.split('/').nth(2), Some("_doc" | "_create")) {
+        return Some(Role::Write);
+    }
     let last = path.rsplit('/').next().unwrap_or("");
-    let in_doc_path = path.split('/').any(|segment| segment == "_doc");
-    if last == "_bulk" || in_doc_path {
+    if last == "_forcemerge" {
+        return Some(Role::Admin);
+    }
+    if last == "_bulk" {
         return Some(Role::Write);
     }
     // Searching is a read even though clients send it as POST.
-    if matches!(last, "_search" | "_msearch" | "_count" | "_suggest") || method == Method::GET {
+    if matches!(last, "_search" | "_msearch" | "_count" | "_suggest")
+        || matches!(*method, Method::GET | Method::HEAD)
+    {
         return Some(Role::Read);
     }
     // What is left creates or deletes indexes.
@@ -193,7 +200,12 @@ pub async fn require_key(State(node): State<Node>, request: Request, next: Next)
     let granted = match presented_key(&request) {
         Some(key) => match keys.authenticate(key).await {
             Ok(role) => role,
-            Err(error) => return ApiError(error).into_response(),
+            Err(error) => {
+                // Whoever asks has not shown who they are, so gets no details.
+                tracing::error!(%error, "cannot read the API keys");
+                return ApiError(Error::Unavailable("cannot check API keys right now".into()))
+                    .into_response();
+            }
         },
         None => None,
     };
@@ -217,7 +229,7 @@ mod tests {
     #[test]
     fn roles_by_route() {
         let role = |method: Method, path: &str| required_role(&method, path);
-        for open in ["/", "/_cluster/health", "/_ui", "/_ui/app.js"] {
+        for open in ["/", "/_cluster/health", "/_ui"] {
             assert_eq!(role(Method::GET, open), None, "{open}");
         }
         for (method, path) in [
@@ -230,17 +242,25 @@ mod tests {
             (Method::POST, "/_search"),
             (Method::POST, "/a,b/_search"),
             (Method::GET, "/logs"),
+            (Method::HEAD, "/logs"),
             (Method::GET, "/logs/_stats"),
             (Method::GET, "/_cat/indices"),
             (Method::GET, "/_ruskdb/stats"),
+            (Method::POST, "/_ui/_msearch"),
+            (Method::GET, "/_ui/anything"),
         ] {
             assert_eq!(role(method.clone(), path), Some(Role::Read), "{method} {path}");
         }
         for (method, path) in [
             (Method::POST, "/_bulk"),
+            (Method::POST, "/_ui/_bulk"),
+            (Method::PUT, "/_ui/_doc/1"),
             (Method::POST, "/logs/_bulk"),
             (Method::POST, "/logs/_doc"),
             (Method::PUT, "/logs/_doc/7"),
+            (Method::PUT, "/logs/_doc/_forcemerge"),
+            (Method::PUT, "/logs/_create/_search"),
+            (Method::GET, "/logs/_doc/7"),
         ] {
             assert_eq!(role(method.clone(), path), Some(Role::Write), "{method} {path}");
         }
@@ -249,6 +269,8 @@ mod tests {
             (Method::DELETE, "/logs"),
             (Method::POST, "/logs/_forcemerge"),
             (Method::POST, "/_ruskdb/cache/clear"),
+            (Method::HEAD, "/_ruskdb/keys"),
+            (Method::GET, "/_ruskdb/keys/_doc"),
             (Method::GET, "/_ruskdb/keys"),
             (Method::POST, "/_ruskdb/keys"),
             (Method::DELETE, "/_ruskdb/keys/abc"),

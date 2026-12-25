@@ -169,6 +169,12 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
                 tracing::warn!(index, %error, "consolidation failed");
             }
         }
+        loop {
+            if let Err(error) = tidy.sweep().await {
+                tracing::warn!(%error, "removing leftovers of deleted indexes failed");
+            }
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+        }
     });
     if node.auth.is_none() {
         tracing::warn!("running without authentication; set RUSKDB_ADMIN_KEY before exposing this node");

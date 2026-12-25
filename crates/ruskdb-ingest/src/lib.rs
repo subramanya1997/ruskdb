@@ -1,10 +1,12 @@
 //! The write path: group commit, split building, publishing, compaction.
 
 mod compactor;
+mod ids;
 mod indexer;
 mod merge_policy;
+mod publish;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,11 +16,11 @@ use ruskdb_common::{Error, Result};
 use ruskdb_metastore::{Metastore, SplitMeta};
 use ruskdb_split::{DocMapper, SplitCache};
 use ruskdb_storage::Storage;
-use tantivy::TantivyDocument;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 pub use compactor::{MergeOptions, MergeReport, collect_garbage, merge_splits};
+pub use ids::SplitLookup;
 pub use indexer::CommitReport;
 pub use merge_policy::MergePolicy;
 
@@ -72,22 +74,42 @@ impl Default for IngestConfig {
 }
 
 /// One document as it arrived: optional id and its JSON text.
+#[derive(Debug, Clone, Default)]
 pub struct DocInput {
     pub id: Option<String>,
     pub raw: String,
+    /// Refuse the document if its id exists, instead of replacing it.
+    pub create: bool,
+}
+
+/// What became of a document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// Its id was new.
+    Created,
+    /// It replaced the document that had its id.
+    Updated,
+    /// It was to be created, but its id exists. Nothing was written.
+    Exists,
+    /// It does not fit the mapping. Nothing was written.
+    Invalid,
 }
 
 /// The outcome for one input document, in input order.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ItemResult {
     pub id: String,
+    pub outcome: Outcome,
+    /// Why nothing was written.
     pub error: Option<String>,
 }
 
 /// Parsed, validated documents. Building this is the CPU-heavy part of
 /// ingest and holds no locks, so callers should do it on a blocking thread.
 pub struct PreparedBatch {
-    docs: Vec<TantivyDocument>,
+    /// What the documents were built with. They mean nothing to another.
+    mapper: Arc<DocMapper>,
+    docs: Vec<indexer::NewDoc>,
     source_bytes: usize,
     time_range: Option<(i64, i64)>,
     multi_valued: BTreeSet<String>,
@@ -95,8 +117,10 @@ pub struct PreparedBatch {
 }
 
 impl PreparedBatch {
-    pub fn new(mapper: &DocMapper, inputs: Vec<DocInput>) -> Self {
+    pub fn new(mapper: &Arc<DocMapper>, inputs: impl AsRef<[DocInput]>) -> Self {
+        let inputs = inputs.as_ref();
         let mut batch = PreparedBatch {
+            mapper: mapper.clone(),
             docs: Vec::with_capacity(inputs.len()),
             source_bytes: 0,
             time_range: None,
@@ -104,18 +128,25 @@ impl PreparedBatch {
             items: Vec::with_capacity(inputs.len()),
         };
         for input in inputs {
-            let id = input.id.unwrap_or_else(|| ulid::Ulid::new().to_string().to_lowercase());
+            let write = match (&input.id, input.create) {
+                (None, _) => indexer::Write::New,
+                (Some(_), true) => indexer::Write::Create,
+                (Some(_), false) => indexer::Write::Replace,
+            };
+            let id = input.id.clone().unwrap_or_else(|| ulid::Ulid::new().to_string().to_lowercase());
             let built = serde_json::from_str::<serde_json::Value>(&input.raw)
                 .map_err(|e| Error::invalid(format!("malformed JSON: {e}")))
                 .and_then(|value| mapper.build_tracking(&id, &input.raw, &value, &mut batch.multi_valued));
             match built {
                 Ok((doc, timestamp)) => {
-                    batch.docs.push(doc);
+                    batch.docs.push(indexer::NewDoc { id: id.clone(), write, doc });
                     batch.source_bytes += input.raw.len();
                     batch.time_range = indexer::merge_time_range(batch.time_range, timestamp.map(|t| (t, t)));
-                    batch.items.push(ItemResult { id, error: None });
+                    batch.items.push(ItemResult { id, outcome: Outcome::Created, error: None });
                 }
-                Err(e) => batch.items.push(ItemResult { id, error: Some(e.to_string()) }),
+                Err(e) => {
+                    batch.items.push(ItemResult { id, outcome: Outcome::Invalid, error: Some(e.to_string()) })
+                }
             }
         }
         batch
@@ -126,7 +157,16 @@ impl PreparedBatch {
     }
 }
 
+/// Times documents are prepared for an index that is deleted and recreated
+/// under them before that is reported.
+const MAX_PREPARATIONS: usize = 4;
+
+/// Merges started over in one compaction before it gives up.
+const MAX_MERGE_CONFLICTS: usize = 5;
+
 struct IndexerHandle {
+    /// Which index of this name it writes to.
+    uuid: String,
     mapper: Arc<DocMapper>,
     tx: mpsc::Sender<indexer::Batch>,
     task: JoinHandle<()>,
@@ -137,6 +177,7 @@ struct Inner {
     metastore: Metastore,
     config: IngestConfig,
     indexers: Mutex<HashMap<String, Arc<IndexerHandle>>>,
+    lookup: Arc<SplitLookup>,
     commits: mpsc::UnboundedSender<CommitReport>,
     compacting: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// When a batch last arrived, on any index.
@@ -151,11 +192,14 @@ pub struct IngestService {
 impl IngestService {
     pub fn new(storage: Storage, metastore: Metastore, config: IngestConfig) -> Self {
         let (commits, mut commit_rx) = mpsc::unbounded_channel::<CommitReport>();
+        let lookup =
+            Arc::new(SplitLookup::new(storage.clone(), metastore.clone(), config.split_cache.clone()));
         let inner = Arc::new(Inner {
             storage,
             metastore,
             config,
             indexers: Mutex::default(),
+            lookup,
             commits,
             compacting: Mutex::default(),
             last_ingest: Mutex::new(std::time::Instant::now() - Duration::from_secs(3600)),
@@ -187,9 +231,37 @@ impl IngestService {
         Ok(self.indexer(index).await?.mapper.clone())
     }
 
+    /// Writes documents, given in any number, and returns what became of
+    /// each once they are durable and searchable.
+    pub async fn write(&self, index: &str, docs: Vec<DocInput>) -> Result<Vec<ItemResult>> {
+        let docs = Arc::new(docs);
+        for last in (0..MAX_PREPARATIONS).rev().map(|left| left == 0) {
+            let mapper = self.mapper(index).await?;
+            // Parsing and analysis are CPU-bound; keep them off the reactor.
+            let batch = {
+                let (mapper, docs) = (mapper.clone(), docs.clone());
+                let prepare = move || PreparedBatch::new(&mapper, docs.as_slice());
+                tokio::task::spawn_blocking(prepare).await.map_err(Error::internal)?
+            };
+            // Refused by the mapping, which may be that of an index deleted
+            // and recreated through another node a moment ago.
+            if !last && batch.num_valid() < docs.len() {
+                self.inner.metastore.refresh(index).await?;
+                if !Arc::ptr_eq(&self.mapper(index).await?, &mapper) {
+                    continue;
+                }
+            }
+            match self.ingest(index, batch).await {
+                Err(Error::Unavailable(_)) if !last && !Arc::ptr_eq(&self.mapper(index).await?, &mapper) => {}
+                result => return result,
+            }
+        }
+        Err(publish::recreated(index))
+    }
+
     /// Indexes a batch and returns once it is durable and searchable.
     pub async fn ingest(&self, index: &str, batch: PreparedBatch) -> Result<Vec<ItemResult>> {
-        let PreparedBatch { docs, source_bytes, time_range, multi_valued, items } = batch;
+        let PreparedBatch { mapper, docs, source_bytes, time_range, multi_valued, mut items } = batch;
         if docs.is_empty() {
             return Ok(items);
         }
@@ -198,30 +270,55 @@ impl IngestService {
         // Hold only a sender, and only while sending: a caller waiting for
         // its commit must not keep the indexer from being shut down, since
         // shutting down is what flushes it.
-        let tx = self.indexer(index).await?.tx.clone();
+        let handle = self.indexer(index).await?;
+        if !Arc::ptr_eq(&handle.mapper, &mapper) {
+            return Err(publish::recreated(index));
+        }
+        let tx = handle.tx.clone();
+        drop(handle);
         tx.send(indexer::Batch { docs, source_bytes, time_range, multi_valued, ack })
             .await
             .map_err(|_| Error::Internal(format!("indexer for [{index}] has stopped")))?;
         drop(tx);
-        done.await
+        let outcomes = done
+            .await
             .map_err(|_| Error::Internal(format!("indexer for [{index}] dropped the batch")))?
-            .map_err(Error::Index)?;
+            .map_err(|e| (*e).clone())?;
+        let written = items.iter_mut().filter(|item| item.error.is_none());
+        for (item, outcome) in written.zip(outcomes) {
+            item.outcome = outcome;
+            if outcome == Outcome::Exists {
+                item.error = Some(format!("[{}]: version conflict, document already exists", item.id));
+            }
+        }
         Ok(items)
     }
 
     async fn indexer(&self, index: &str) -> Result<Arc<IndexerHandle>> {
-        if let Some(handle) = self.inner.indexers.lock().get(index) {
+        // An indexer outlives its index when documents arrive while it is
+        // being deleted, here or on another node. It is only good for the
+        // index it was started for, not for a later one of the same name.
+        if let (Some(handle), Some(manifest)) =
+            (self.inner.indexers.lock().get(index), self.inner.metastore.cached(index))
+            && !manifest.deleted
+            && manifest.uuid == handle.uuid
+        {
             return Ok(handle.clone());
         }
         let manifest = self.inner.metastore.manifest(index, Duration::from_secs(1)).await?;
         let mapper = Arc::new(DocMapper::new(&manifest.config)?);
         let mut indexers = self.inner.indexers.lock();
-        if let Some(handle) = indexers.get(index) {
+        if let Some(handle) = indexers.get(index)
+            && handle.uuid == manifest.uuid
+        {
             return Ok(handle.clone());
         }
         let (tx, rx) = mpsc::channel(64);
         let ctx = indexer::IndexerContext {
             index: index.to_string(),
+            uuid: manifest.uuid.clone(),
+            id_field: mapper.id_field(),
+            lookup: self.inner.lookup.clone(),
             schema: mapper.schema().clone(),
             tokenizers: mapper.tokenizers().clone(),
             settings: mapper.index_settings(),
@@ -230,7 +327,8 @@ impl IngestService {
             config: self.inner.config.clone(),
             on_commit: self.inner.commits.clone(),
         };
-        let handle = Arc::new(IndexerHandle { mapper, tx, task: tokio::spawn(indexer::run(ctx, rx)) });
+        let task = tokio::spawn(indexer::run(ctx, rx));
+        let handle = Arc::new(IndexerHandle { uuid: manifest.uuid.clone(), mapper, tx, task });
         indexers.insert(index.to_string(), handle.clone());
         Ok(handle)
     }
@@ -242,6 +340,7 @@ impl IngestService {
         if let Some(handle) = handle {
             Self::stop(handle).await;
         }
+        self.inner.lookup.close_all().await;
     }
 
     /// Flushes and stops every indexer.
@@ -285,15 +384,18 @@ impl IngestService {
     }
 
     /// Merges every split of `index` that is not mature into as few as the
-    /// policy's target size allows, whatever the tiers say. For an explicit
-    /// request to compact.
+    /// policy's target size allows, whatever the tiers say, and drops deleted
+    /// documents. For an explicit request to compact. What is written after
+    /// the call is left alone, or it would not end while documents arrive.
     pub async fn force_merge(&self, index: &str) -> Result<Vec<MergeReport>> {
         let Some(policy) = self.inner.config.compaction.clone() else {
             return Ok(Vec::new());
         };
         let slot = self.compaction_slot(index);
         let _held = slot.lock().await;
-        self.compact_with(index, &policy, MergePolicy::plan_all).await
+        let manifest = self.inner.metastore.manifest(index, Duration::ZERO).await?;
+        let present = manifest.splits.iter().map(|s| s.id.clone()).collect();
+        self.compact_with(index, &policy, MergePolicy::plan_all, Some(present)).await
     }
 
     /// Merges the small splits of an index nothing is being written to, so
@@ -308,7 +410,7 @@ impl IngestService {
         }
         let slot = self.compaction_slot(index);
         let Ok(_held) = slot.try_lock() else { return Ok(()) };
-        self.compact_with(index, &policy, MergePolicy::plan_quiet).await.map(|_| ())
+        self.compact_with(index, &policy, MergePolicy::plan_quiet, None).await.map(|_| ())
     }
 
     /// Like [`compact`](Self::compact), but does nothing if a compaction is
@@ -339,26 +441,37 @@ impl IngestService {
     }
 
     async fn compact_locked(&self, index: &str, policy: &MergePolicy) -> Result<Vec<MergeReport>> {
-        self.compact_with(index, policy, MergePolicy::plan).await
+        self.compact_with(index, policy, MergePolicy::plan, None).await
     }
 
-    /// Runs the merges `plan` asks for until it asks for none.
+    /// Runs the merges `plan` asks for until it asks for none. With `only`,
+    /// just these splits and what they are merged into are considered, and
+    /// what was merged is not rewritten for the sake of later deletions: so
+    /// every merge leaves fewer to do.
     async fn compact_with(
         &self,
         index: &str,
         policy: &MergePolicy,
         plan: fn(&MergePolicy, &[SplitMeta]) -> Vec<Vec<SplitMeta>>,
+        mut only: Option<HashSet<String>>,
     ) -> Result<Vec<MergeReport>> {
         let inner = &self.inner;
         let mut reports = Vec::new();
-        loop {
+        let mut conflicts = 0;
+        let mut made: HashSet<String> = HashSet::new();
+        'planning: loop {
             let manifest = inner.metastore.manifest(index, Duration::ZERO).await?;
-            let plans = plan(policy, &manifest.splits);
+            let mut splits = manifest.splits.clone();
+            splits.retain(|s| only.as_ref().is_none_or(|only| only.contains(&s.id)));
+            let mut plans = plan(policy, &splits);
+            if only.is_some() {
+                plans.retain(|inputs| inputs.len() > 1 || inputs.iter().any(|s| !made.contains(&s.id)));
+            }
             if plans.is_empty() {
                 break;
             }
             for inputs in plans {
-                let report = merge_splits(
+                let merged = merge_splits(
                     &inner.storage,
                     &inner.metastore,
                     index,
@@ -368,9 +481,38 @@ impl IngestService {
                         segment_target_docs: policy.segment_target_docs,
                         concurrent_merges: self.concurrent_merges(),
                         split_cache: inner.config.split_cache.as_deref(),
+                        lookup: Some(&inner.lookup),
                     },
                 )
-                .await?;
+                .await;
+                let report = match merged {
+                    Ok(report) => report,
+                    // The index changed too much under the merge. Look at
+                    // what it is now.
+                    Err(Error::Conflict(_) | Error::Unavailable(_)) if conflicts < MAX_MERGE_CONFLICTS => {
+                        conflicts += 1;
+                        continue 'planning;
+                    }
+                    // Someone else is merging or replacing all of it. That is
+                    // nothing the caller could put right.
+                    Err(Error::Conflict(_) | Error::Unavailable(_)) => break 'planning,
+                    Err(e) => {
+                        // Its files may have been removed under it, by
+                        // deleting the index or by a merge on another node.
+                        let now = inner.metastore.refresh(index).await?;
+                        let is_there = |i: &SplitMeta| now.splits.iter().any(|s| s.view() == i.view());
+                        if conflicts < MAX_MERGE_CONFLICTS && !inputs.iter().all(is_there) {
+                            conflicts += 1;
+                            continue 'planning;
+                        }
+                        return Err(e);
+                    }
+                };
+                if let Some(only) = &mut only {
+                    inputs.iter().for_each(|input| _ = only.remove(&input.id));
+                    only.insert(report.split_id.clone());
+                    made.insert(report.split_id.clone());
+                }
                 tracing::info!(
                     index,
                     inputs = report.inputs,

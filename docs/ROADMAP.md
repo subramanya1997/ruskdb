@@ -115,6 +115,7 @@ Goal: relevance features a search product needs, all changeable without reindexi
 - [x] Index format 2 for new indexes: documents compressed with zstd, keywords without norms, keyword sub-fields without columns, whole-value text without positions
 - [x] `_disk_usage`: bytes per field and kind of data
 - [ ] Infix `ngram` filters are still indexed as written
+- [ ] Values over 255 bytes in a `keyword` with a normalizer are indexed as empty, so a search for one finds every document that has such a value
 - [ ] Share storage between analyzers that differ only by a filter that changes little (ASCII folding)
 - [ ] Index-time synonyms; an `_analyze` endpoint
 - [x] `fuzzy` and `fuzziness`, `match_phrase` with slop, `match_phrase_prefix`, `multi_match`, `dis_max`, `constant_score`
@@ -141,9 +142,15 @@ Goal: filtered approximate nearest-neighbour search with a cold query in single-
 
 ## M6: Updates and deletes
 
-- [ ] Primary-key lookup by `_id`
-- [ ] Delete by `_id` and by query through tombstones, applied at merge
-- [ ] Update by `_id` as delete plus insert
+- [x] Primary-key lookup by `_id` for writes (Bloom filter per split)
+- [x] Writing an existing `_id` replaces the document: per-split deletion files, applied at merge
+- [x] `create`, `op_type=create`, `/_create/{id}` with 409 on conflict
+- [ ] Remove old manifest versions; steady updates of small batches add one each
+- [ ] Clear scratch folders left by a killed process at start, splits whose manifest write failed without an answer, and files of a deleted and recreated index whose removal was cut short
+- [ ] Open splits are remembered by split id alone, so an index copied by copying its folder reads the original's files until a restart; a checksum for a split's `meta.json`
+- [ ] `GET /{index}/_doc/{id}`, `_mget`
+- [ ] Delete by `_id` and by query
+- [ ] `_update` with a partial document, `_seq_no` and conditional writes
 - [ ] WAL objects: one per node per interval shared by all indexes; ack after one PUT; crash recovery by replay
 - [ ] Queries read the unindexed WAL tail, so splits can be cut every 10-60 s
 - [ ] WAL keys fenced by epoch with put-if-absent
@@ -159,7 +166,9 @@ Goal: filtered approximate nearest-neighbour search with a cold query in single-
 - [x] `_msearch`; search and count across several indexes (lists, `*` patterns, `_all`, exclusions)
 - [x] Compressed responses (gzip, zstd)
 - [ ] Index templates, dynamic mapping, aliases
-- [ ] Compatibility test suite driven by the official ES clients
+- [x] Run Elasticsearch's own REST test suite (`scripts/es-conformance.py`)
+- [ ] Get, delete and update by id, which most of that suite's tests start with
+- [ ] `X-Elastic-Product` header, which the official clients insist on
 
 ## M8: Distribution
 

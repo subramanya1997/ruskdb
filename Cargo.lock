@@ -2094,6 +2094,7 @@ version = "0.0.1"
 dependencies = [
  "bytes",
  "futures",
+ "moka",
  "parking_lot",
  "ruskdb-common",
  "ruskdb-metastore",
@@ -2114,13 +2115,17 @@ name = "ruskdb-metastore"
 version = "0.0.1"
 dependencies = [
  "bytes",
+ "futures",
+ "moka",
  "parking_lot",
  "ruskdb-common",
  "ruskdb-storage",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
+ "ulid",
 ]
 
 [[package]]
@@ -2131,6 +2136,7 @@ dependencies = [
  "moka",
  "parking_lot",
  "rayon",
+ "regex-syntax",
  "ruskdb-analysis",
  "ruskdb-common",
  "ruskdb-ingest",
@@ -2193,6 +2199,7 @@ dependencies = [
  "serde_json",
  "stable_deref_trait",
  "tantivy",
+ "tantivy-common",
  "tempfile",
  "time",
  "tokio",

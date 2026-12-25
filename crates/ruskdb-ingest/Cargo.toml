@@ -18,12 +18,13 @@ tracing.workspace = true
 ulid.workspace = true
 tempfile.workspace = true
 parking_lot.workspace = true
+futures.workspace = true
+moka.workspace = true
 
 [dev-dependencies]
 ruskdb-testkit.workspace = true
 ruskdb-search.workspace = true
 serde_json.workspace = true
-futures.workspace = true
 
 [lints]
 workspace = true

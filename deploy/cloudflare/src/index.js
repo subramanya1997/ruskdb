@@ -132,8 +132,8 @@ export default {
     if (pathname === "/_ui" || pathname === "/console") {
       return Response.redirect(new URL("/console/", request.url), 302);
     }
-    // An unknown console path is a missing page, not an API call.
-    if (pathname.startsWith("/console/")) {
+    // An unknown page is a missing page, not an API call.
+    if (pathname.startsWith("/console/") || pathname.startsWith("/_ui/")) {
       return new Response("Not found", { status: 404 });
     }
     // The Content-Encoding header does not reach the container, so a gzip

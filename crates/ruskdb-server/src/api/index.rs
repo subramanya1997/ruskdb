@@ -15,6 +15,10 @@ pub(super) async fn create_index(
     Path(index): Path<String>,
     body: Bytes,
 ) -> ApiResult {
+    if index == "console" {
+        // Where the web console is served, which would hide the index.
+        return Err(Error::invalid("index name [console] is taken by the web console").into());
+    }
     let body = json_body(&body)?;
     let mapping: Mapping = match body.get("mappings") {
         Some(mappings) => serde_json::from_value(mappings.clone())
@@ -66,7 +70,8 @@ pub(super) async fn index_stats(State(node): State<Node>, Path(index): Path<Stri
     Ok(Json(json!({
         "index": index,
         "manifest_version": manifest.version,
-        "docs": { "count": manifest.num_docs() },
+        "uuid": manifest.uuid,
+        "docs": { "count": manifest.num_docs(), "deleted": manifest.num_deleted() },
         "store": { "size_in_bytes": manifest.size_bytes() },
         "splits": { "count": manifest.splits.len(), "retired": manifest.retired.len() },
     })))
@@ -76,13 +81,25 @@ pub(super) async fn index_stats(State(node): State<Node>, Path(index): Path<Stri
 pub(super) async fn cat_indices(State(node): State<Node>) -> ApiResult {
     let mut rows = Vec::new();
     for name in node.metastore.list_indexes().await? {
-        // An index can vanish between the listing and the read.
-        let Ok(manifest) = node.manifest(&name).await else { continue };
+        let manifest = match node.manifest(&name).await {
+            Ok(manifest) => manifest,
+            // An index can vanish between the listing and the read.
+            Err(Error::NotFound(_)) => continue,
+            Err(error) => {
+                rows.push(json!({
+                    "health": "red", "status": "open", "index": name, "uuid": null, "docs.count": null,
+                    "docs.deleted": null, "store.size": null, "splits": null, "error": error.to_string(),
+                }));
+                continue;
+            }
+        };
         rows.push(json!({
             "health": "green",
             "status": "open",
             "index": name,
+            "uuid": manifest.uuid,
             "docs.count": manifest.num_docs().to_string(),
+            "docs.deleted": manifest.num_deleted().to_string(),
             "store.size": manifest.size_bytes().to_string(),
             "splits": manifest.splits.len().to_string(),
         }));
@@ -94,8 +111,13 @@ pub(super) async fn cat_indices(State(node): State<Node>) -> ApiResult {
 /// means less work per search.
 pub(super) async fn force_merge(State(node): State<Node>, Path(index): Path<String>) -> ApiResult {
     node.manifest(&index).await?;
-    let mut merges = node.ingest.compact(&index).await?;
-    merges.extend(node.ingest.force_merge(&index).await?);
+    // Seen through even if the caller stops waiting, or a merge that takes
+    // longer than the client's patience would never get done.
+    let merging = tokio::spawn({
+        let (ingest, index) = (node.ingest.clone(), index.clone());
+        async move { ingest.force_merge(&index).await }
+    });
+    let merges = merging.await.map_err(Error::internal)??;
     let manifest = node.metastore.refresh(&index).await?;
     Ok(Json(json!({
         "acknowledged": true,

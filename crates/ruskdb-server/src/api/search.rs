@@ -96,6 +96,31 @@ pub(super) async fn msearch_all(state: State<Node>, body: Bytes) -> ApiResult {
     msearch(state, Path("_all".to_string()), body).await
 }
 
+/// What an `_msearch` header may hold besides the index.
+const MSEARCH_HINTS: &[&str] = &[
+    "allow_no_indices",
+    "allowNoIndices",
+    "allow_partial_search_results",
+    "ccs_minimize_roundtrips",
+    "ccsMinimizeRoundtrips",
+    "expand_wildcards",
+    "expandWildcards",
+    "ignore_throttled",
+    "ignoreThrottled",
+    "ignore_unavailable",
+    "ignoreUnavailable",
+    "max_concurrent_shard_requests",
+    "preference",
+    "project_routing",
+    "request_cache",
+    "requestCache",
+    "routing",
+    "search_type",
+    "searchType",
+    "type",
+    "types",
+];
+
 /// `POST /{index}/_msearch`. The body is pairs of lines: a header naming
 /// the index (`{"index": "a,b"}`, or `{}` for the one in the path) and a
 /// search body. The searches run at the same time; each gets its own
@@ -103,7 +128,8 @@ pub(super) async fn msearch_all(state: State<Node>, body: Bytes) -> ApiResult {
 pub(super) async fn msearch(State(node): State<Node>, Path(index): Path<String>, body: Bytes) -> ApiResult {
     let started = std::time::Instant::now();
     let text = std::str::from_utf8(&body).map_err(|_| Error::invalid("the body is not valid UTF-8"))?;
-    let lines: Vec<&str> = text.lines().filter(|line| !line.trim().is_empty()).collect();
+    // A header line may be empty, so blank lines count, except at the end.
+    let lines: Vec<&str> = text.trim_end().lines().collect();
     if !lines.len().is_multiple_of(2) {
         return Err(Error::invalid("[_msearch] needs a header line and a body line for each search").into());
     }
@@ -116,7 +142,25 @@ pub(super) async fn msearch(State(node): State<Node>, Path(index): Path<String>,
         let (header, search) = (header.to_string(), search.to_string());
         async move {
             let header = json_body(header.as_bytes())?;
-            let target = match header.get("index") {
+            let mut named = None;
+            let fields = match &header {
+                Value::Null => None,
+                Value::Object(fields) => Some(fields),
+                _ => return Err(Error::invalid("a header must be an object")),
+            };
+            for (key, value) in fields.into_iter().flatten() {
+                match key.as_str() {
+                    "index" | "indices" => named = Some(value),
+                    // Hints that change nothing here.
+                    key if MSEARCH_HINTS.contains(&key) => {}
+                    // A misspelt [index] would search something else.
+                    other => {
+                        let reason = format!("key [{other}] is not supported in the metadata section");
+                        return Err(Error::invalid(reason));
+                    }
+                }
+            }
+            let target = match named {
                 None | Some(Value::Null) => default_index,
                 Some(Value::String(name)) => name.clone(),
                 Some(Value::Array(names)) => {
@@ -127,6 +171,9 @@ pub(super) async fn msearch(State(node): State<Node>, Path(index): Path<String>,
                 }
                 Some(other) => return Err(Error::invalid(format!("[index] must be a name, got {other}"))),
             };
+            if search.trim().is_empty() {
+                return Err(Error::invalid("the line after a header must hold a search"));
+            }
             let request = SearchRequest::from_json(&json_body(search.as_bytes())?)?;
             let response = node.search.search(&target, &request).await?;
             Ok::<_, Error>(response.to_json(&target))

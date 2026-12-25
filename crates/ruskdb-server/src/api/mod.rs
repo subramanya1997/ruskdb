@@ -44,6 +44,7 @@ pub fn router(node: Node) -> Router {
         .route("/{index}/_bulk", post(bulk::bulk_into).put(bulk::bulk_into))
         .route("/{index}/_doc", post(bulk::index_doc))
         .route("/{index}/_doc/{id}", post(bulk::index_doc_with_id).put(bulk::index_doc_with_id))
+        .route("/{index}/_create/{id}", post(bulk::create_doc).put(bulk::create_doc))
         .route("/{index}/_search", get(search::search).post(search::search))
         .route("/{index}/_count", get(search::count).post(search::count))
         .route("/{index}/_stats", get(index::index_stats))

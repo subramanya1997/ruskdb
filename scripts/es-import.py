@@ -13,7 +13,7 @@ The mapping keeps what RuskDB has: text, keyword, long, double, boolean and
 date fields, with their analyzers, normalizers and sub-fields, and the
 index's analysis settings. Flattened objects, vectors and wildcard fields are
 not indexed; everything except vectors stays in `_source`. Loading an index
-twice duplicates its documents.
+twice replaces its documents.
 """
 
 import gzip

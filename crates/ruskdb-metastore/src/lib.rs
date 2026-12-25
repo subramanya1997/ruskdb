@@ -3,22 +3,59 @@
 //! Each version is a new object written with put-if-absent, so concurrent
 //! writers cannot both commit the same version. There is no other metadata
 //! store: the highest-numbered manifest object is the truth.
+//!
+//! Deleting an index is a version too: a manifest marked `deleted`. Creating
+//! an index of that name again continues from there under a new `uuid`. So a
+//! name and version always mean the same data, and a writer or another node
+//! still working with the old index loses the race for the next version
+//! instead of writing into the new one.
+//!
+//! A manifest whose splits have deleted documents is written in a form that
+//! versions of RuskDB from before there were any cannot read. They would
+//! otherwise search those documents and, on their next write, bring them
+//! back for good.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use futures::StreamExt;
 use parking_lot::RwLock;
-use ruskdb_common::{Error, IndexConfig, Result};
-use ruskdb_storage::Storage;
+use ruskdb_common::{Error, IndexConfig, Result, validate_index_name};
+use ruskdb_storage::{ObjectInfo, Storage};
 use serde::{Deserialize, Serialize};
 
-const MAX_COMMIT_ATTEMPTS: usize = 32;
+pub const MAX_COMMIT_ATTEMPTS: usize = 32;
+
+/// Refreshing normally asks only whether the next version exists, and
+/// committing builds on the version last seen. After this long without
+/// looking neither is safe: the index may have been deleted and the versions
+/// up to that point purged, so it is looked up afresh instead. Must be shorter
+/// than the grace period given to [`Metastore::purge`].
+const KNOWN_FOR: Duration = Duration::from_secs(120);
+
+/// The newest manifest format, see [`encode`].
+const FORMAT: u32 = 2;
+
+/// How long "there is no such index" is believed.
+const ABSENCE_TRUSTED_FOR: Duration = Duration::from_secs(1);
+
+/// Documents of a split that are no longer part of the index, because a
+/// newer document with the same `_id` replaced them. The split object itself
+/// never changes; the list is an object of its own.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeletesMeta {
+    /// Names the object: a split gets a new list whenever more is deleted.
+    pub id: String,
+    pub count: u64,
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SplitMeta {
     pub id: String,
+    /// Documents that are part of the index: those in the split less the
+    /// deleted ones.
     pub num_docs: u64,
     pub size_bytes: u64,
     /// Where the footer (file table and hotcache) starts, so a searcher can
@@ -33,6 +70,8 @@ pub struct SplitMeta {
     #[serde(default)]
     pub multi_valued_fields: Option<Vec<String>>,
     pub created_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deletes: Option<DeletesMeta>,
 }
 
 impl SplitMeta {
@@ -40,6 +79,15 @@ impl SplitMeta {
     /// value of `field`.
     pub fn is_single_valued(&self, field: &str) -> bool {
         self.multi_valued_fields.as_ref().is_some_and(|multi| !multi.iter().any(|f| f == field))
+    }
+
+    /// Identifies what a reader of this split sees: the split, and which of
+    /// its documents are deleted.
+    pub fn view(&self) -> String {
+        match &self.deletes {
+            None => self.id.clone(),
+            Some(deletes) => format!("{}@{}", self.id, deletes.id),
+        }
     }
 }
 
@@ -56,12 +104,95 @@ pub struct RetiredSplit {
 pub struct Manifest {
     pub version: u64,
     pub config: IndexConfig,
+    #[serde(alias = "live_splits")]
     pub splits: Vec<SplitMeta>,
     #[serde(default)]
     pub retired: Vec<RetiredSplit>,
+    /// Lists of deleted documents that have been superseded, kept for the
+    /// same reason. Ids are as in [`DeletesMeta`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retired_deletes: Vec<RetiredSplit>,
+    /// Different each time an index of this name is created. Empty for
+    /// indexes older than this field.
+    #[serde(default)]
+    pub uuid: String,
+    /// The index no longer exists as of this version.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deleted: bool,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub deleted_at_ms: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+/// Format 1 is what every version reads, and is used as long as it loses
+/// nothing. In format 2, needed once a split has deleted documents, the
+/// splits go by another name. That is what makes older versions, which do
+/// not look at `format`, refuse it.
+fn encode(manifest: &Manifest) -> Result<Vec<u8>> {
+    if manifest.splits.iter().all(|s| s.deletes.is_none()) {
+        return serde_json::to_vec(manifest).map_err(Error::internal);
+    }
+    let mut value = serde_json::to_value(manifest).map_err(Error::internal)?;
+    if let Some(fields) = value.as_object_mut()
+        && let Some(splits) = fields.remove("splits")
+    {
+        fields.insert("live_splits".into(), splits);
+        fields.insert("format".into(), FORMAT.into());
+    }
+    serde_json::to_vec(&value).map_err(Error::internal)
+}
+
+fn decode(index: &str, path: &str, bytes: &[u8]) -> Result<Manifest> {
+    #[derive(Deserialize)]
+    struct Header {
+        #[serde(default)]
+        format: u32,
+    }
+    let corrupt = |e: serde_json::Error| Error::Internal(format!("corrupt manifest {path}: {e}"));
+    let Header { format } = serde_json::from_slice(bytes).map_err(corrupt)?;
+    if format > FORMAT {
+        return Err(Error::Internal(format!(
+            "index [{index}] was written by a newer version of RuskDB (manifest format {format}; \
+             this version reads up to {FORMAT})"
+        )));
+    }
+    let mut manifest: Manifest = serde_json::from_slice(bytes).map_err(corrupt)?;
+    // Where a manifest lies decides what it is, not what it says: the two
+    // differ when an index is copied by copying its folder, or a damaged
+    // manifest is replaced with an earlier one.
+    manifest.config.name = index.to_string();
+    manifest.version = version_of(path).unwrap_or(manifest.version);
+    Ok(manifest)
+}
+
+/// The version in the name of a manifest. Anything else in the folder, such as
+/// a copy somebody put aside, is no manifest.
+fn version_of(path: &str) -> Option<u64> {
+    let version = path.rsplit('/').next()?.strip_suffix(".json")?;
+    (version.len() == 20 && version.bytes().all(|b| b.is_ascii_digit())).then(|| version.parse().ok())?
+}
+
+/// The newest manifest among the objects of a folder, sorted by name.
+fn newest_of(listed: &[ObjectInfo]) -> Option<(u64, &str)> {
+    listed.iter().rev().find_map(|object| Some((version_of(&object.path)?, object.path.as_str())))
 }
 
 impl Manifest {
+    /// Whether an object of this id, a split or a list of deleted documents,
+    /// is in use or waiting to be removed.
+    pub fn refers_to(&self, id: &str) -> bool {
+        self.splits.iter().any(|s| s.id == id || s.deletes.as_ref().is_some_and(|d| d.id == id))
+            || self.retired.iter().chain(&self.retired_deletes).any(|r| r.id == id)
+    }
+
+    /// Documents still stored in splits although they have been deleted.
+    pub fn num_deleted(&self) -> u64 {
+        self.splits.iter().filter_map(|s| s.deletes.as_ref()).map(|d| d.count).sum()
+    }
+
     pub fn num_docs(&self) -> u64 {
         self.splits.iter().map(|s| s.num_docs).sum()
     }
@@ -81,6 +212,26 @@ pub fn split_key(index: &str, split_id: &str) -> String {
     format!("indexes/{index}/splits/{split_id}.split")
 }
 
+pub fn deletes_key(index: &str, deletes_id: &str) -> String {
+    format!("indexes/{index}/deletes/{deletes_id}.del")
+}
+
+/// The error for losing to other writers every time.
+pub fn outrun(index: &str) -> Error {
+    Error::Unavailable(format!("index [{index}]: lost {MAX_COMMIT_ATTEMPTS} commit races in a row"))
+}
+
+fn missing(index: &str) -> Error {
+    Error::NotFound(format!("index [{index}]"))
+}
+
+/// A name that could not have been created names no index. Checked on every
+/// path that turns a name into object keys: `/` would otherwise address
+/// every index at once, and `a/manifest` a part of one.
+fn known_name(index: &str) -> Result<()> {
+    validate_index_name(index).map_err(|_| missing(index))
+}
+
 fn manifest_prefix(index: &str) -> String {
     format!("indexes/{index}/manifest")
 }
@@ -98,74 +249,151 @@ struct Cached {
 pub struct Metastore {
     storage: Storage,
     cache: Arc<RwLock<HashMap<String, Cached>>>,
+    /// Lists of deleted documents, by id.
+    deletes: moka::sync::Cache<String, Bytes>,
 }
+
+/// Memory for lists of deleted documents.
+const DELETES_CACHE_BYTES: u64 = 64 << 20;
 
 impl Metastore {
     pub fn new(storage: Storage) -> Self {
-        Self { storage, cache: Arc::default() }
+        let deletes = moka::sync::Cache::builder()
+            .weigher(|_, list: &Bytes| (list.len() + 64).min(u32::MAX as usize) as u32)
+            .max_capacity(DELETES_CACHE_BYTES)
+            .build();
+        Self { storage, cache: Arc::default(), deletes }
     }
 
     pub async fn create_index(&self, config: IndexConfig) -> Result<Arc<Manifest>> {
         config.validate()?;
         let name = config.name.clone();
-        // An index exists if it has any manifest version, not just version 1.
-        if !self.storage.list(&manifest_prefix(&name), None).await?.is_empty() {
-            return Err(Error::AlreadyExists(format!("index [{name}]")));
-        }
-        let manifest = Manifest { version: 1, config, splits: Vec::new(), retired: Vec::new() };
+        let exists = || Error::AlreadyExists(format!("index [{name}]"));
+        let mut leftovers = Vec::new();
+        let version = match self.newest(&name, None).await? {
+            Some(manifest) if !manifest.deleted => return Err(exists()),
+            Some(tombstone) => {
+                // What the deletion did not get to. Nothing can tell it from
+                // the new index's files later, but there are none of those
+                // before the new index exists.
+                leftovers = self.data_objects(&name).await?;
+                tombstone.version + 1
+            }
+            None => 1,
+        };
+        let manifest = Manifest {
+            version,
+            config,
+            splits: Vec::new(),
+            retired: Vec::new(),
+            retired_deletes: Vec::new(),
+            uuid: ulid::Ulid::new().to_string().to_lowercase(),
+            deleted: false,
+            deleted_at_ms: 0,
+        };
+        // Losing the race for this version means someone else created it.
         if !self.write(&manifest).await? {
-            return Err(Error::AlreadyExists(format!("index [{name}]")));
+            return Err(exists());
         }
+        if !leftovers.is_empty() {
+            let (storage, index) = (self.storage.clone(), name.clone());
+            tokio::spawn(async move {
+                if let Err(error) = storage.delete_all(leftovers).await {
+                    tracing::warn!(index, %error, "could not remove files of the index deleted before");
+                }
+            });
+        }
+        // What this node knew was an earlier index. Its versions may have
+        // reached higher if its folder was removed by other means.
+        let mut cache = self.cache.write();
+        if cache.get(&name).is_some_and(|c| c.manifest.uuid != manifest.uuid) {
+            cache.remove(&name);
+        }
+        drop(cache);
         Ok(self.remember(manifest))
     }
 
     /// The manifest, at most `max_staleness` old. A node always sees its own
     /// commits immediately because committing updates the cache.
     pub async fn manifest(&self, index: &str, max_staleness: Duration) -> Result<Arc<Manifest>> {
-        if let Some(c) = self.cache.read().get(index)
-            && c.checked_at.elapsed() <= max_staleness
-        {
-            return Ok(c.manifest.clone());
-        }
-        self.refresh(index).await
+        let cached = self.cache.read().get(index).and_then(|c| {
+            let trusted =
+                if c.manifest.deleted { max_staleness.min(ABSENCE_TRUSTED_FOR) } else { max_staleness };
+            (c.checked_at.elapsed() <= trusted).then(|| c.manifest.clone())
+        });
+        let manifest = match cached {
+            Some(manifest) => manifest,
+            None => self.latest(index).await?,
+        };
+        if manifest.deleted { Err(missing(index)) } else { Ok(manifest) }
     }
 
     /// Reads the latest manifest from the bucket.
     pub async fn refresh(&self, index: &str) -> Result<Arc<Manifest>> {
-        let known = self.cache.read().get(index).map(|c| c.manifest.clone());
-        // Fast path: probe for the next version with a GET. A miss means we
-        // are current. LIST costs 12x a GET on R2, so it is kept for cold
-        // starts and for catching up after falling behind.
-        if let Some(manifest) = &known
-            && self.storage.get(&manifest_key(index, manifest.version + 1)).await?.is_none()
-        {
+        self.manifest(index, Duration::ZERO).await
+    }
+
+    /// What this node last saw of an index, without asking the bucket. A
+    /// deleted index is returned with `deleted` set.
+    pub fn cached(&self, index: &str) -> Option<Arc<Manifest>> {
+        self.cache.read().get(index).map(|c| c.manifest.clone())
+    }
+
+    /// The newest manifest after version `after`, whatever it says.
+    async fn newest(&self, index: &str, after: Option<u64>) -> Result<Option<Manifest>> {
+        known_name(index)?;
+        let after = after.map(|version| manifest_key(index, version));
+        for _ in 0..MAX_COMMIT_ATTEMPTS {
+            let listed = self.storage.list(&manifest_prefix(index), after.as_deref()).await?;
+            let Some((_, newest)) = newest_of(&listed) else { return Ok(None) };
+            // Purged between the two requests: look again.
+            let Some(bytes) = self.storage.get(newest).await? else { continue };
+            return decode(index, newest, &bytes).map(Some);
+        }
+        Err(Error::Storage(format!("manifests of index [{index}] are listed but cannot be found")))
+    }
+
+    /// Asks the bucket for the latest manifest, which may be a deletion.
+    async fn latest(&self, index: &str) -> Result<Arc<Manifest>> {
+        known_name(index)?;
+        let known = self.cache.read().get(index).map(|c| (c.manifest.clone(), c.checked_at.elapsed()));
+        let checked = |manifest: Arc<Manifest>| {
             if let Some(c) = self.cache.write().get_mut(index) {
                 c.checked_at = Instant::now();
             }
-            return Ok(manifest.clone());
-        }
-        // Only ask for versions newer than the one we hold.
-        let after = known.as_ref().map(|m| manifest_key(index, m.version));
-        let listed = self.storage.list(&manifest_prefix(index), after.as_deref()).await?;
-        let Some(newest) = listed.last() else {
-            return match known {
-                Some(manifest) => {
-                    if let Some(c) = self.cache.write().get_mut(index) {
-                        c.checked_at = Instant::now();
-                    }
-                    Ok(manifest)
-                }
-                None => Err(Error::NotFound(format!("index [{index}]"))),
-            };
+            manifest
         };
-        let bytes = self
-            .storage
-            .get(&newest.path)
-            .await?
-            .ok_or_else(|| Error::NotFound(format!("index [{index}]")))?;
-        let manifest: Manifest = serde_json::from_slice(&bytes)
-            .map_err(|e| Error::Internal(format!("corrupt manifest {}: {e}", newest.path)))?;
-        Ok(self.remember(manifest))
+        // Fast path: probe for the next version with a GET. A miss means we
+        // are current. LIST costs 12x a GET on R2, so it is kept for cold
+        // starts and for catching up after falling behind.
+        if let Some((manifest, age)) = &known
+            && *age < KNOWN_FOR
+        {
+            if self.storage.get(&manifest_key(index, manifest.version + 1)).await?.is_none() {
+                return Ok(checked(manifest.clone()));
+            }
+            // Only ask for versions newer than the one we hold.
+            if let Some(newer) = self.newest(index, Some(manifest.version)).await? {
+                return Ok(self.remember(newer));
+            }
+        }
+        let newest = self.newest(index, None).await?;
+        // What was known may be an index long gone, with a higher version
+        // than the one there now. If it changed meanwhile, it is current.
+        if let Some((known, _)) = &known {
+            let mut cache = self.cache.write();
+            if cache.get(index).is_some_and(|c| Arc::ptr_eq(&c.manifest, known)) {
+                cache.remove(index);
+            }
+        }
+        newest.map(|manifest| self.remember(manifest)).ok_or_else(|| missing(index))
+    }
+
+    /// Publishes `next` as the version after `base`. `None` if another
+    /// writer took that version first: build on the latest and try again.
+    pub async fn try_commit(&self, base: &Manifest, mut next: Manifest) -> Result<Option<Arc<Manifest>>> {
+        next.version = base.version + 1;
+        Ok(self.write(&next).await?.then(|| self.remember(next)))
     }
 
     /// Applies `edit` to the latest manifest and publishes the result as the
@@ -174,45 +402,201 @@ impl Metastore {
     where
         F: FnMut(&mut Manifest) -> Result<()>,
     {
-        let mut base = self.manifest(index, Duration::MAX).await?;
+        let mut base = self.manifest(index, KNOWN_FOR).await?;
         for _ in 0..MAX_COMMIT_ATTEMPTS {
             let mut next = (*base).clone();
             edit(&mut next)?;
-            next.version = base.version + 1;
-            if self.write(&next).await? {
-                return Ok(self.remember(next));
+            if let Some(committed) = self.try_commit(&base, next).await? {
+                return Ok(committed);
             }
             base = self.refresh(index).await?;
         }
-        Err(Error::Conflict(format!("index [{index}]: lost {MAX_COMMIT_ATTEMPTS} commit races in a row")))
+        Err(outrun(index))
     }
 
+    /// Stores a list of deleted documents, for a split about to refer to it.
+    pub async fn write_deletes(&self, index: &str, count: u64, list: Bytes) -> Result<DeletesMeta> {
+        known_name(index)?;
+        let meta = DeletesMeta { id: ulid::Ulid::new().to_string().to_lowercase(), count };
+        self.storage.put(&deletes_key(index, &meta.id), list.clone()).await?;
+        self.deletes.insert(meta.id.clone(), list);
+        Ok(meta)
+    }
+
+    /// Reads a list of deleted documents. Ingest, search and compaction of a
+    /// node each need every list about once, so recent ones are kept, but not
+    /// one that `parse` refuses: it may be damaged, and repaired later.
+    pub async fn read_deletes<T>(
+        &self,
+        index: &str,
+        meta: &DeletesMeta,
+        parse: impl FnOnce(&[u8], u64) -> Result<T>,
+    ) -> Result<T> {
+        if let Some(list) = self.deletes.get(&meta.id) {
+            return parse(&list, meta.count);
+        }
+        let key = deletes_key(index, &meta.id);
+        // Not `NotFound`, which is for an index that does not exist.
+        let missing = || Error::Storage(format!("object {key} is missing"));
+        let list = self.storage.get(&key).await?.ok_or_else(missing)?;
+        let parsed = parse(&list, meta.count)?;
+        self.deletes.insert(meta.id.clone(), list);
+        Ok(parsed)
+    }
+
+    /// The splits and lists of deleted documents in an index's folder.
+    async fn data_objects(&self, index: &str) -> Result<Vec<String>> {
+        let mut keys = Vec::new();
+        for kind in ["splits", "deletes"] {
+            let objects = self.storage.list(&format!("indexes/{index}/{kind}"), None).await?;
+            keys.extend(objects.into_iter().map(|object| object.path));
+        }
+        Ok(keys)
+    }
+
+    /// Deletes an index. It is gone the moment the deletion is recorded,
+    /// for every node and in the face of a crash; its data is removed after,
+    /// here or, should that fail, by [`purge`](Self::purge).
     pub async fn delete_index(&self, index: &str) -> Result<()> {
-        let objects = self.storage.list(&format!("indexes/{index}"), None).await?;
-        if objects.is_empty() {
-            return Err(Error::NotFound(format!("index [{index}]")));
+        // Listed first, so nothing of an index created under the name later
+        // can be among them.
+        known_name(index)?;
+        let mut objects: std::collections::BTreeSet<String> =
+            self.data_objects(index).await?.into_iter().collect();
+        // What was live when the deletion took effect.
+        let mut last: Option<Manifest> = None;
+        let recorded = self.commit(index, |m| {
+            last = Some(m.clone());
+            m.splits.clear();
+            m.retired.clear();
+            m.retired_deletes.clear();
+            m.deleted = true;
+            m.deleted_at_ms = now_ms();
+            Ok(())
+        });
+        match recorded.await {
+            Ok(_) => {}
+            // Being unreadable must not keep an index from being deleted.
+            Err(Error::Internal(reason)) => self.delete_unreadable(index, reason).await?,
+            Err(e) => return Err(e),
         }
-        // Manifests go first, newest last, so a reader never finds a manifest
-        // pointing at splits that are already gone... then the splits.
-        let (manifests, rest): (Vec<_>, Vec<_>) = objects.iter().partition(|o| o.path.contains("/manifest/"));
-        for object in manifests.iter().rev().chain(rest.iter()) {
-            self.storage.delete(&object.path).await?;
+        // Written since the listing.
+        if let Some(last) = last {
+            let splits = last.splits.iter().map(|s| &s.id).chain(last.retired.iter().map(|r| &r.id));
+            objects.extend(splits.map(|id| split_key(index, id)));
+            let deletes = last.splits.iter().filter_map(|s| s.deletes.as_ref()).map(|d| &d.id);
+            let deletes = deletes.chain(last.retired_deletes.iter().map(|r| &r.id));
+            objects.extend(deletes.map(|id| deletes_key(index, id)));
         }
-        self.cache.write().remove(index);
+        if let Err(error) = self.storage.delete_all(objects.into_iter().collect()).await {
+            tracing::warn!(index, %error, "deleted, but not all of its files could be removed yet");
+        }
         Ok(())
     }
 
-    pub async fn list_indexes(&self) -> Result<Vec<String>> {
+    /// Records the deletion of an index whose latest manifest is damaged, or
+    /// from a newer version of RuskDB.
+    async fn delete_unreadable(&self, index: &str, reason: String) -> Result<()> {
+        let listed = self.storage.list(&manifest_prefix(index), None).await?;
+        let Some((newest, _)) = newest_of(&listed) else {
+            return Err(Error::Internal(reason));
+        };
+        let tombstone = Manifest {
+            version: newest + 1,
+            config: IndexConfig { name: index.to_string(), ..IndexConfig::default() },
+            splits: Vec::new(),
+            retired: Vec::new(),
+            retired_deletes: Vec::new(),
+            uuid: String::new(),
+            deleted: true,
+            deleted_at_ms: now_ms(),
+        };
+        if !self.write(&tombstone).await? {
+            return Err(outrun(index));
+        }
+        tracing::warn!(index, reason, "deleted an index that could not be read");
+        self.remember(tombstone);
+        Ok(())
+    }
+
+    /// Removes everything a deleted index has left in the bucket: older
+    /// manifests, and files of writes and merges the deletion interrupted.
+    /// Does nothing unless the index has been deleted for `grace`. Returns
+    /// how many objects were removed.
+    ///
+    /// The record of the deletion stays for good. It is small, and the versions
+    /// of the next index of this name continue from it. So neither a deletion
+    /// request that is repeated late nor a second creation at the same time can
+    /// hit a version that means something else by then.
+    pub async fn purge(&self, index: &str, grace: Duration) -> Result<usize> {
+        known_name(index)?;
+        // Listed before looking at the manifest: if the index is still
+        // deleted after the listing, nothing in it can belong to a new one.
+        let objects = self.storage.list(&format!("indexes/{index}"), None).await?;
+        let Some(newest) = self.newest(index, None).await? else { return Ok(0) };
+        let deleted_for = Duration::from_millis(now_ms().saturating_sub(newest.deleted_at_ms));
+        if !newest.deleted || deleted_for < grace {
+            return Ok(0);
+        }
+        let recorded = manifest_key(index, newest.version);
+        let others: Vec<String> = objects.into_iter().map(|o| o.path).filter(|p| *p != recorded).collect();
+        let removed = others.len();
+        self.storage.delete_all(others).await?;
+        Ok(removed)
+    }
+
+    /// Live indexes this node has looked at, as far as it knows.
+    pub fn known_live(&self) -> Vec<String> {
+        let cache = self.cache.read();
+        cache.iter().filter(|(_, c)| !c.manifest.deleted).map(|(name, _)| name.clone()).collect()
+    }
+
+    /// Names that have, or have had, an index.
+    pub async fn list_names(&self) -> Result<Vec<String>> {
         let mut names = self.storage.list_dirs("indexes").await?;
+        names.retain(|name| known_name(name).is_ok());
         names.sort();
         Ok(names)
     }
 
+    /// The indexes there are. One that cannot be read is among them: the
+    /// others are none the worse for it, and whoever asks for it by name or
+    /// pattern should hear about it.
+    pub async fn list_indexes(&self) -> Result<Vec<String>> {
+        let names = self.list_names().await?;
+        let looked_up = futures::stream::iter(names)
+            .map(|name| async move {
+                let found = self.manifest(&name, Duration::from_secs(30)).await;
+                (name, found)
+            })
+            .buffered(128);
+        let mut live = Vec::new();
+        let mut looked_up = std::pin::pin!(looked_up);
+        while let Some((name, found)) = looked_up.next().await {
+            match found {
+                Ok(_) => live.push(name),
+                // Deleted, or files without an index.
+                Err(Error::NotFound(_)) => {}
+                Err(Error::Internal(error)) => {
+                    tracing::warn!(index = name, error, "cannot read this index");
+                    live.push(name);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(live)
+    }
+
+    /// Whether `manifest` is now the one of its version.
     async fn write(&self, manifest: &Manifest) -> Result<bool> {
-        let body = serde_json::to_vec(manifest).map_err(Error::internal)?;
-        self.storage
-            .put_if_absent(&manifest_key(&manifest.config.name, manifest.version), Bytes::from(body))
-            .await
+        let key = manifest_key(&manifest.config.name, manifest.version);
+        let body = Bytes::from(encode(manifest)?);
+        if self.storage.put_if_absent(&key, body.clone()).await? {
+            return Ok(true);
+        }
+        // When the reply to a write is lost the request is repeated, and
+        // then finds the object there: its own.
+        Ok(self.storage.get(&key).await? == Some(body))
     }
 
     fn remember(&self, manifest: Manifest) -> Arc<Manifest> {
@@ -250,6 +634,7 @@ mod tests {
             time_range: None,
             multi_valued_fields: None,
             created_at_ms: 0,
+            deletes: None,
         }
     }
 
@@ -306,14 +691,277 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delete_index_removes_everything() {
+    async fn deleted_indexes_are_gone_and_come_back_as_new_ones() {
+        let storage = Storage::from_uri("memory://", StorageOptions::default()).unwrap();
+        let (a, b) = (Metastore::new(storage.clone()), Metastore::new(storage.clone()));
+        let first = a.create_index(config("logs")).await.unwrap();
+        a.commit("logs", |m| {
+            m.splits.push(split("s1"));
+            Ok(())
+        })
+        .await
+        .unwrap();
+        storage.put(&split_key("logs", "s1"), Bytes::from_static(b"split")).await.unwrap();
+        b.refresh("logs").await.unwrap();
+
+        a.delete_index("logs").await.unwrap();
+        assert!(storage.get(&split_key("logs", "s1")).await.unwrap().is_none());
+        for store in [&a, &b] {
+            assert!(matches!(store.manifest("logs", Duration::ZERO).await, Err(Error::NotFound(_))));
+            assert!(store.list_indexes().await.unwrap().is_empty());
+        }
+        assert!(matches!(a.delete_index("logs").await, Err(Error::NotFound(_))));
+
+        // Same name, different index: the version moves on, the uuid changes.
+        let second = b.create_index(config("logs")).await.unwrap();
+        assert_ne!(first.uuid, second.uuid);
+        assert_eq!((second.version, second.splits.len()), (4, 0));
+        assert_eq!(a.refresh("logs").await.unwrap().uuid, second.uuid);
+        assert_eq!(a.list_indexes().await.unwrap(), ["logs"]);
+    }
+
+    #[tokio::test]
+    async fn a_writer_that_missed_the_deletion_cannot_write_into_the_new_index() {
+        let storage = Storage::from_uri("memory://", StorageOptions::default()).unwrap();
+        let (a, late) = (Metastore::new(storage.clone()), Metastore::new(storage));
+        a.create_index(config("logs")).await.unwrap();
+        let base = late.refresh("logs").await.unwrap();
+        a.delete_index("logs").await.unwrap();
+        a.create_index(config("logs")).await.unwrap();
+        let mut next = (*base).clone();
+        next.splits.push(split("late"));
+        assert!(late.try_commit(&base, next).await.unwrap().is_none());
+        assert!(a.refresh("logs").await.unwrap().splits.is_empty());
+    }
+
+    #[tokio::test]
+    async fn purging_removes_what_a_deletion_left_and_nothing_else() {
+        let storage = Storage::from_uri("memory://", StorageOptions::default()).unwrap();
+        let store = Metastore::new(storage.clone());
+        for name in ["logs", "logs2"] {
+            store.create_index(config(name)).await.unwrap();
+            storage.put(&split_key(name, "stray"), Bytes::from_static(b"split")).await.unwrap();
+        }
+        assert_eq!(store.purge("logs", Duration::ZERO).await.unwrap(), 0, "a live index is left alone");
+        store.delete_index("logs").await.unwrap();
+        // A write the deletion overtook.
+        storage.put(&split_key("logs", "late"), Bytes::from_static(b"split")).await.unwrap();
+        assert_eq!(store.purge("logs", Duration::from_secs(60)).await.unwrap(), 0, "too soon");
+        assert_eq!(store.purge("logs", Duration::ZERO).await.unwrap(), 2);
+        let left = storage.list("indexes/logs", None).await.unwrap();
+        assert_eq!(left.iter().map(|o| o.path.as_str()).collect::<Vec<_>>(), [manifest_key("logs", 2)]);
+        assert_eq!(storage.list("indexes/logs2", None).await.unwrap().len(), 2);
+        // Still known to be deleted, and still counted on from there.
+        assert!(matches!(store.refresh("logs").await, Err(Error::NotFound(_))));
+        assert_eq!(store.create_index(config("logs")).await.unwrap().version, 3);
+        assert_eq!(store.purge("logs", Duration::ZERO).await.unwrap(), 0);
+    }
+
+    /// An index deleted and created again inherits no files, even if the
+    /// deletion was cut short.
+    #[tokio::test]
+    async fn creating_an_index_again_clears_what_the_last_one_left() {
         let storage = Storage::from_uri("memory://", StorageOptions::default()).unwrap();
         let store = Metastore::new(storage.clone());
         store.create_index(config("logs")).await.unwrap();
         store.delete_index("logs").await.unwrap();
-        assert!(storage.list("indexes", None).await.unwrap().is_empty());
-        assert!(matches!(store.manifest("logs", Duration::ZERO).await, Err(Error::NotFound(_))));
+        for key in [split_key("logs", "old"), deletes_key("logs", "old")] {
+            storage.put(&key, Bytes::from_static(b"x")).await.unwrap();
+        }
         store.create_index(config("logs")).await.unwrap();
+        storage.put(&split_key("logs", "new"), Bytes::from_static(b"x")).await.unwrap();
+        for _ in 0..200 {
+            if store.data_objects("logs").await.unwrap().len() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(store.data_objects("logs").await.unwrap(), [split_key("logs", "new")]);
+    }
+
+    /// Someone repairs an index by copying the last good manifest over the
+    /// damaged one.
+    #[tokio::test]
+    async fn a_manifest_restored_from_an_earlier_version_can_be_built_on() {
+        let storage = Storage::from_uri("memory://", StorageOptions::default()).unwrap();
+        let store = Metastore::new(storage.clone());
+        store.create_index(config("logs")).await.unwrap();
+        let good = storage.get(&manifest_key("logs", 1)).await.unwrap().unwrap();
+        storage.put(&manifest_key("logs", 2), good).await.unwrap();
+        assert_eq!(store.commit("logs", |_| Ok(())).await.unwrap().version, 3);
+        store.delete_index("logs").await.unwrap();
+        assert!(store.list_indexes().await.unwrap().is_empty());
+    }
+
+    /// Somebody who repairs an index by hand leaves copies beside the manifests.
+    #[tokio::test]
+    async fn other_files_among_the_manifests_are_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = format!("file://{}", dir.path().display());
+        let storage = Storage::from_uri(&uri, StorageOptions::default()).unwrap();
+        let store = Metastore::new(storage.clone());
+        store.create_index(config("logs")).await.unwrap();
+        store.commit("logs", |_| Ok(())).await.unwrap();
+        let folder = dir.path().join("indexes/logs/manifest");
+        let newest = "00000000000000000002.json";
+        for name in ["old.json", "3.json", "v.json.bak", &format!("{newest}~"), &format!("{newest}.broken")] {
+            std::fs::write(folder.join(name), b"{").unwrap();
+        }
+        let fresh = Metastore::new(storage.clone());
+        assert_eq!(fresh.refresh("logs").await.unwrap().version, 2);
+        assert_eq!(fresh.list_indexes().await.unwrap(), ["logs"]);
+        assert_eq!(fresh.commit("logs", |_| Ok(())).await.unwrap().version, 3);
+        fresh.delete_index("logs").await.unwrap();
+        fresh.create_index(config("logs")).await.unwrap();
+        // The newest one damaged, and a copy of it kept.
+        let newest = fresh.refresh("logs").await.unwrap().version;
+        std::fs::write(folder.join(format!("{newest:020}.json")), b"{").unwrap();
+        let fresh = Metastore::new(storage);
+        assert!(matches!(fresh.refresh("logs").await, Err(Error::Internal(_))));
+        fresh.delete_index("logs").await.unwrap();
+        assert!(fresh.list_indexes().await.unwrap().is_empty());
+    }
+
+    /// The bucket took the manifest, but its answer was lost and the request
+    /// was repeated: that is a success.
+    #[tokio::test]
+    async fn finding_the_own_manifest_in_place_is_success() {
+        let storage = Storage::from_uri("memory://", StorageOptions::default()).unwrap();
+        let store = Metastore::new(storage);
+        let created = store.create_index(config("logs")).await.unwrap();
+        assert!(store.write(&created).await.unwrap());
+        let mut other = (*created).clone();
+        other.uuid = "other".into();
+        assert!(!store.write(&other).await.unwrap());
+    }
+
+    /// Copying the folder of an index makes an index of its own.
+    #[tokio::test]
+    async fn a_copied_folder_is_an_index_of_its_own() {
+        let storage = Storage::from_uri("memory://", StorageOptions::default()).unwrap();
+        let store = Metastore::new(storage.clone());
+        store.create_index(config("logs")).await.unwrap();
+        store
+            .commit("logs", |m| {
+                m.splits.push(split("s1"));
+                Ok(())
+            })
+            .await
+            .unwrap();
+        storage.put(&split_key("logs", "s1"), Bytes::from_static(b"split")).await.unwrap();
+        for object in storage.list("indexes/logs", None).await.unwrap() {
+            let bytes = storage.get(&object.path).await.unwrap().unwrap();
+            storage.put(&object.path.replace("indexes/logs/", "indexes/copy/"), bytes).await.unwrap();
+        }
+        assert_eq!(store.refresh("copy").await.unwrap().config.name, "copy");
+        store.commit("copy", |_| Ok(())).await.unwrap();
+        assert_eq!(store.refresh("logs").await.unwrap().version, 2);
+        store.delete_index("copy").await.unwrap();
+        assert_eq!(store.list_indexes().await.unwrap(), ["logs"]);
+        assert_eq!(store.data_objects("logs").await.unwrap(), [split_key("logs", "s1")]);
+        assert!(store.data_objects("copy").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_index_can_be_deleted_and_does_not_hide_the_others() {
+        let storage = Storage::from_uri("memory://", StorageOptions::default()).unwrap();
+        let store = Metastore::new(storage.clone());
+        store.create_index(config("logs")).await.unwrap();
+        for (name, bytes) in [("cut", &b"{\"broken"[..]), ("newer", &b"{\"format\": 9}"[..])] {
+            storage.put(&manifest_key(name, 7), Bytes::from_static(bytes)).await.unwrap();
+            storage.put(&split_key(name, "s"), Bytes::from_static(b"x")).await.unwrap();
+        }
+        assert_eq!(store.list_indexes().await.unwrap(), ["cut", "logs", "newer"]);
+        for name in ["cut", "newer"] {
+            assert!(matches!(store.refresh(name).await, Err(Error::Internal(_))));
+            store.delete_index(name).await.unwrap();
+            assert!(matches!(store.refresh(name).await, Err(Error::NotFound(_))));
+            assert!(store.data_objects(name).await.unwrap().is_empty());
+            assert_eq!(store.create_index(config(name)).await.unwrap().version, 9);
+        }
+        assert_eq!(store.list_indexes().await.unwrap(), ["cut", "logs", "newer"]);
+    }
+
+    /// Deleted by other means, versions start over at 1.
+    #[tokio::test]
+    async fn an_index_whose_folder_was_removed_can_be_created_again() {
+        let storage = Storage::from_uri("memory://", StorageOptions::default()).unwrap();
+        let a = Metastore::new(storage.clone());
+        a.create_index(config("logs")).await.unwrap();
+        for i in 0..5 {
+            a.commit("logs", |m| {
+                m.splits.push(split(&format!("s{i}")));
+                Ok(())
+            })
+            .await
+            .unwrap();
+        }
+        for object in storage.list("indexes/logs", None).await.unwrap() {
+            storage.delete(&object.path).await.unwrap();
+        }
+        let created = a.create_index(config("logs")).await.unwrap();
+        assert_eq!((created.version, created.deleted), (1, false));
+        assert_eq!(a.refresh("logs").await.unwrap().uuid, created.uuid);
+    }
+
+    #[test]
+    fn older_versions_cannot_read_manifests_they_would_misread() {
+        /// What the first version requires of a manifest.
+        #[derive(Debug, Deserialize)]
+        struct First {
+            #[allow(dead_code)]
+            splits: Vec<serde_json::Value>,
+        }
+        let mut manifest = Manifest {
+            version: 3,
+            config: config("logs"),
+            splits: vec![split("s1"), split("s2")],
+            retired: Vec::new(),
+            retired_deletes: Vec::new(),
+            uuid: "u".into(),
+            deleted: false,
+            deleted_at_ms: 0,
+        };
+        let bytes = encode(&manifest).unwrap();
+        serde_json::from_slice::<First>(&bytes).unwrap();
+        assert_eq!(decode("logs", "m", &bytes).unwrap(), manifest);
+
+        manifest.splits[1].deletes = Some(DeletesMeta { id: "d".into(), count: 4 });
+        let bytes = encode(&manifest).unwrap();
+        assert!(serde_json::from_slice::<First>(&bytes).unwrap_err().to_string().contains("missing field"));
+        assert_eq!(decode("logs", "m", &bytes).unwrap(), manifest);
+
+        let newer = String::from_utf8(bytes).unwrap().replace("\"format\":2", "\"format\":3");
+        let error = decode("logs", "m", newer.as_bytes()).unwrap_err().to_string();
+        assert!(error.contains("newer version"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn names_that_are_not_index_names_reach_nothing() {
+        let storage = Storage::from_uri("memory://", StorageOptions::default()).unwrap();
+        let store = Metastore::new(storage.clone());
+        store.create_index(config("logs")).await.unwrap();
+        for name in ["/", "", ".", "..", "logs/", "/logs", "logs/manifest", "../indexes/logs", "logs/../logs"]
+        {
+            assert!(matches!(store.delete_index(name).await, Err(Error::NotFound(_))), "{name:?}");
+            assert!(matches!(store.refresh(name).await, Err(Error::NotFound(_))), "{name:?}");
+            assert!(store.purge(name, Duration::ZERO).await.is_err(), "{name:?}");
+            assert!(store.create_index(config(name)).await.is_err(), "{name:?}");
+        }
+        assert_eq!(store.refresh("logs").await.unwrap().version, 1);
+        assert_eq!(storage.list("indexes", None).await.unwrap().len(), 1);
+    }
+
+    #[test]
+    fn manifests_from_before_uuids_and_deletions_still_read() {
+        let old = serde_json::json!({
+            "version": 7, "config": config("logs"),
+            "splits": [{ "id": "a", "num_docs": 3, "size_bytes": 9, "footer_offset": 4, "time_range": null,
+                         "created_at_ms": 1 }],
+        });
+        let manifest: Manifest = serde_json::from_value(old).unwrap();
+        assert_eq!((manifest.uuid.as_str(), manifest.deleted), ("", false));
+        assert_eq!(manifest.splits[0].view(), "a");
     }
 
     #[tokio::test]

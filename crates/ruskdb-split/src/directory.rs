@@ -18,6 +18,7 @@ use tantivy::directory::error::{DeleteError, LockError, OpenReadError, OpenWrite
 use tantivy::directory::{DirectoryLock, FileHandle, Lock, OwnedBytes, WatchCallback, WatchHandle, WritePtr};
 
 use crate::bundle::Footer;
+use crate::deletes::DeletedDocs;
 
 /// `Bytes` as a tantivy `OwnedBytes` backing store, without copying.
 struct StableBytes(Bytes);
@@ -57,6 +58,8 @@ struct Inner {
     runtime: tokio::runtime::Handle,
     /// The whole split, memory-mapped from local disk, once it is there.
     local: OnceLock<OwnedBytes>,
+    /// Files that replace, or are missing from, those in the split.
+    overlay: HashMap<PathBuf, Bytes>,
 }
 
 /// A read-only tantivy directory over one split object.
@@ -123,8 +126,23 @@ impl SplitDirectory {
                 files,
                 runtime: tokio::runtime::Handle::current(),
                 local: local.map(OnceLock::from).unwrap_or_default(),
+                overlay: HashMap::new(),
             }),
         })
+    }
+
+    /// The same split with `deleted` left out of everything read from it.
+    /// Call before the directory is shared, from a blocking thread.
+    pub fn with_deletes(self, deleted: &DeletedDocs) -> Result<Self> {
+        if deleted.is_empty() {
+            return Ok(self);
+        }
+        let meta = self.atomic_read(Path::new("meta.json")).map_err(crate::index_err)?;
+        let files = deleted.overlay(&meta)?;
+        let mut inner =
+            Arc::try_unwrap(self.inner).map_err(|_| crate::index_err("split is already in use"))?;
+        inner.overlay = files.into_iter().map(|(path, data)| (path, Bytes::from(data))).collect();
+        Ok(Self { inner: Arc::new(inner) })
     }
 
     /// Switches reads to a local copy of the split. Readers already open
@@ -197,12 +215,15 @@ impl FileHandle for SplitFileHandle {
 
 impl Directory for SplitDirectory {
     fn get_file_handle(&self, path: &Path) -> Result<Arc<dyn FileHandle>, OpenReadError> {
+        if let Some(data) = self.inner.overlay.get(path) {
+            return Ok(Arc::new(owned(data.clone())));
+        }
         let file = self.file(path)?.clone();
         Ok(Arc::new(SplitFileHandle { dir: self.clone(), file }))
     }
 
     fn exists(&self, path: &Path) -> Result<bool, OpenReadError> {
-        Ok(self.inner.files.contains_key(path))
+        Ok(self.inner.overlay.contains_key(path) || self.inner.files.contains_key(path))
     }
 
     fn atomic_read(&self, path: &Path) -> Result<Vec<u8>, OpenReadError> {

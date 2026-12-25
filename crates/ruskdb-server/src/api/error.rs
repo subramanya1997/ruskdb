@@ -23,6 +23,7 @@ pub fn classify(error: &Error) -> (StatusCode, &'static str) {
         Error::Unauthorized(_) => (StatusCode::UNAUTHORIZED, "security_exception"),
         Error::Forbidden(_) => (StatusCode::FORBIDDEN, "security_exception"),
         Error::Conflict(_) => (StatusCode::CONFLICT, "version_conflict_engine_exception"),
+        Error::Unavailable(_) => (StatusCode::SERVICE_UNAVAILABLE, "unavailable_shards_exception"),
         Error::Storage(_) => (StatusCode::SERVICE_UNAVAILABLE, "storage_exception"),
         Error::Index(_) | Error::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal_exception"),
     }
