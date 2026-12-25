@@ -8,7 +8,7 @@ use std::fmt;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use ruskdb_common::{Error, Mapping};
+use ruskdb_common::{Error, FieldType, Mapping};
 use ruskdb_geo::Point;
 use ruskdb_script::{Column, FieldKind, Host, Refusal, Script, Values};
 use ruskdb_split::{
@@ -23,7 +23,7 @@ use tantivy::{DateTime, DocId, SegmentReader, TantivyDocument};
 
 use super::Splits;
 use super::computed::{Chain, MAX_CHAIN, Reader};
-use super::given::Given;
+use super::given::{As, Given, wordless};
 use super::numbers::{Numbers as DocsNumbers, SEQ_NO, VERSION};
 use crate::fetch::{Held as Stored, Values as Opened, stored_values};
 use crate::knn::{Read, VectorReader};
@@ -160,8 +160,9 @@ struct Named {
     /// Makes the values if they are in no column.
     computed: Option<RefCell<Reader>>,
     numbers: Option<SegmentNumbers>,
-    /// Its number among those that are read from the source.
-    given: Option<usize>,
+    /// Its number among those that are read from the source, and what is
+    /// wanted of them.
+    given: Option<(usize, As)>,
 }
 
 pub(super) struct Documents {
@@ -351,11 +352,46 @@ impl Documents {
     }
 }
 
+impl Documents {
+    fn given_as(&self, name: &str, kind: FieldKind, seen: As) -> Column {
+        let mut all = self.named.borrow_mut();
+        let is_same =
+            |named: &Rc<Named>| &*named.name == name && named.given.is_some_and(|(_, other)| other == seen);
+        let id = all.iter().position(is_same).unwrap_or_else(|| {
+            let given = Some((self.given.borrow_mut().add(name, seen), seen));
+            all.push(Rc::new(Named {
+                name: name.into(),
+                held: None,
+                kind,
+                same: None,
+                column: OnceCell::new(),
+                vectors: OnceCell::new(),
+                words: RefCell::default(),
+                computed: None,
+                numbers: None,
+                given,
+            }));
+            all.len() - 1
+        });
+        Column { id, kind }
+    }
+}
+
 impl Host for Documents {
     fn column(&self, name: &str) -> Result<Option<Column>, String> {
         let mut all = self.named.borrow_mut();
-        if let Some(id) = all.iter().position(|named| &*named.name == name && named.given.is_none()) {
+        let is_known =
+            |named: &Rc<Named>| &*named.name == name && named.given.is_none_or(|(_, seen)| seen == As::Words);
+        if let Some(id) = all.iter().position(is_known) {
             return Ok(Some(Column { id, kind: all[id].kind }));
+        }
+        let field = self.fields.mapper.mapped(name);
+        if field.is_some_and(|field| field.fielddata && field.field_type == FieldType::Text) {
+            drop(all);
+            return match wordless(name, &self.fields) {
+                Some(why) => Err(why),
+                None => Ok(Some(self.given_as(name, FieldKind::Keyword, As::Words))),
+            };
         }
         let Some((held, kind)) = self.fields.find(name)? else { return Ok(None) };
         let held = held.map(|(column, held)| (column.into(), held));
@@ -375,25 +411,7 @@ impl Host for Documents {
     fn given(&self, name: &str) -> Result<Option<Column>, String> {
         let field = self.fields.mapper.mapped(name);
         let Some(kind) = field.and_then(MappedField::given_to_scripts) else { return self.column(name) };
-        let mut all = self.named.borrow_mut();
-        let known = all.iter().position(|named| &*named.name == name && named.given.is_some());
-        let id = known.unwrap_or_else(|| {
-            let given = Some(self.given.borrow_mut().add(name));
-            all.push(Rc::new(Named {
-                name: name.into(),
-                held: None,
-                kind,
-                same: None,
-                column: OnceCell::new(),
-                vectors: OnceCell::new(),
-                words: RefCell::default(),
-                computed: None,
-                numbers: None,
-                given,
-            }));
-            all.len() - 1
-        });
-        Ok(Some(Column { id, kind }))
+        Ok(Some(self.given_as(name, kind, As::Values)))
     }
 
     fn read(&self, column: usize, doc: DocId, out: &mut Values) -> Result<(), Refusal> {
@@ -402,7 +420,7 @@ impl Host for Documents {
             out.push_str(same);
             return Ok(());
         }
-        if let Some(field) = named.given {
+        if let Some((field, _)) = named.given {
             self.read_given(field, doc)?.iter().for_each(|value| value.give(named.kind, out));
             return Ok(());
         }

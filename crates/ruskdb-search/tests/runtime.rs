@@ -682,5 +682,5 @@ async fn a_field_may_have_any_number_of_flags() {
     let shown = found.hits[0].fields["flag"].as_array().unwrap();
     assert_eq!((shown.len(), &shown[49], &shown[50]), (101, &json!(false), &json!(true)));
     let why = failure(&cluster, flags(100_000_000)).await;
-    assert!(why.contains("Data too large"), "{why}");
+    assert!(why.contains("more memory than one run may"), "{why}");
 }

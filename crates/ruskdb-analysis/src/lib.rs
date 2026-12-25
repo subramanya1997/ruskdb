@@ -236,6 +236,18 @@ impl Analyzer {
         self.run(text, false)
     }
 
+    /// The words that Lucene would have in an index: those of
+    /// [`words`](Self::words) and what the final filter makes of them.
+    pub fn every_word(&self, text: &str) -> Vec<Token> {
+        let (mut tokens, _) = self.all_words(text, false);
+        if let Some((_, filter)) = &self.0.expansion {
+            tokens = filter.apply(tokens);
+        }
+        let least = usize::from(self.0.drops_empty);
+        tokens.list.retain(|token| (least..=MAX_TOKEN_BYTES).contains(&token.text.len()));
+        tokens.list
+    }
+
     fn run(&self, text: &str, original_ranges: bool) -> Vec<Token> {
         let (tokens, origin) = self.all_words(text, original_ranges);
         let mut tokens = tokens.list;

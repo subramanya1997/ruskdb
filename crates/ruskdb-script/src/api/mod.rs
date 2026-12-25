@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
-use crate::error::Result;
+use crate::error::{Result, unsupported};
 use crate::time::Temporal;
 use crate::time::format::for_json;
 use crate::types::{self, Base, ClassId, EXCEPTION, OBJECT, Ty, ty};
@@ -351,6 +351,10 @@ pub(crate) fn is_interface(ty: Ty) -> bool {
 pub(crate) fn parts(vm: &mut Vm, of: &Value) -> Result<Option<Walk>> {
     if let Some(walk) = map::walk_view(of) {
         return Ok(Some(walk));
+    }
+    if field::is_vector(of) {
+        let why = "Cannot iterate over single valued dense_vector field, use get() instead";
+        return Err(unsupported(why));
     }
     match collections::as_list(of) {
         Some(items) => Ok(Some(Walk::items(items))),

@@ -184,7 +184,7 @@ Goal: filtered approximate nearest-neighbour search with a cold query in single-
 - [x] `_rollover`, `_clone`, `_shrink`, `_split`
 - [x] `ruskdb-script`: Painless, Lucene expressions and Mustache templates, compared with a real server
 - [x] Scripts in `_update`, `_update_by_query`, `_reindex` and `_bulk`, stored scripts
-- [x] Scripts in searches: `script` and `script_score` queries, `script_fields`, `_script` sorts, rescoring; `field('name')` also for texts and fields without doc values
+- [x] Scripts in searches: `script` and `script_score` queries, `script_fields`, `_script` sorts, rescoring; `field('name')` also for texts and fields without doc values, `doc['name']` for texts with `fielddata`
 - [x] Runtime fields, in mappings and in requests, for queries, sorting, `fields` and aggregations; `dynamic: runtime`; `lookup` fields that show documents of another index
 - [x] Fields with a `script`, calculated when a document is indexed
 - [x] Trying a script out on a document that is in no index (`_scripts/painless/_execute`), but not as a `geometry_field`

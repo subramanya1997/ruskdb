@@ -936,7 +936,9 @@ document by document.
   of a script ends the search and is what the request answers.
 - **Fields without a column**, texts above all, are there for `field('name')`,
   not for `doc['name']`. Their values come from the source, sorted and rounded
-  as a column would have them (`ruskdb-search/src/scripts/given.rs`). A source
+  as a column would have them (`ruskdb-search/src/scripts/given.rs`). Only of
+  a text with `fielddata` does `doc['name']` have the words, made of the source
+  of one document at a time rather than held in memory for all. A source
   is read once for each document, however many of its fields a script asks
   for, and that takes far longer than looking into columns. The time is looked
   at before each, as a single source may be long.
