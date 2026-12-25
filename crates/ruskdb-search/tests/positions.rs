@@ -73,6 +73,77 @@ async fn phrases_score_as_in_elasticsearch() {
     }
 }
 
+/// The scores are those of Elasticsearch 9.6 for the same texts.
+#[tokio::test(flavor = "multi_thread")]
+async fn phrases_find_synonyms() {
+    let config: IndexConfig = serde_json::from_value(json!({
+        "name": "p",
+        "format": 3,
+        "analysis": {
+            "filter": { "names": { "type": "synonym_graph", "synonyms": [
+                "big apple, new york", "loud, noisy", "tree => oak wood"
+            ] } },
+            "analyzer": { "asked": { "tokenizer": "standard", "filter": ["lowercase", "names"] } },
+        },
+        "mapping": { "properties": {
+            "t": { "type": "text", "search_analyzer": "asked" },
+            // Quotes ask for just these words.
+            "q": { "type": "text", "analyzer": "standard", "search_analyzer": "asked",
+                   "search_quote_analyzer": "standard" },
+            "f": { "type": "text", "search_analyzer": "asked", "index_options": "freqs" },
+        } },
+    }))
+    .unwrap();
+    let texts = [
+        "the big apple is loud",
+        "new york is loud",
+        "york is new",
+        "apple of the big tree",
+        "loud new big york",
+        "noisy oak wood",
+    ];
+    let cluster = TestCluster::new();
+    cluster.create_index(config).await;
+    let doc = |(n, text): (usize, &&str)| json!({ "_id": n.to_string(), "t": text, "q": text, "f": text });
+    let docs: Vec<Value> = texts.iter().enumerate().map(doc).collect();
+    cluster.ingest_docs("p", &docs).await.unwrap();
+
+    let phrase = |field: &str, text: &str| json!({ "match_phrase": { field: text } });
+    let begun = |field: &str, text: &str| json!({ "match_phrase_prefix": { field: text } });
+    for (query, wanted) in [
+        (phrase("t", "big apple is loud"), vec![(0, 5.475778), (1, 6.0358)]),
+        (phrase("t", "new york is noisy"), vec![(0, 5.475778), (1, 6.0358)]),
+        (
+            json!({ "match_phrase": { "t": { "query": "new york loud", "slop": 1 } } }),
+            vec![(0, 1.380522), (1, 1.345521)],
+        ),
+        (phrase("t", "noisy tree"), vec![(5, 5.91993)]),
+        (begun("t", "big apple is l"), vec![(0, 4.078261), (1, 4.495356)]),
+        (phrase("q", "big apple is loud"), vec![(0, 2.820591)]),
+        (phrase("q", "noisy"), vec![(5, 1.715939)]),
+        (begun("q", "big apple i"), vec![(0, 2.191757)]),
+    ] {
+        let found = scores(&cluster, &query).await;
+        assert!(same(&found, &wanted), "{query}: {found:?}");
+    }
+
+    // One word needs no places, and in several fields the mistake counts
+    // unless the search is lenient.
+    let several = |lenient: Value| {
+        let mut query = json!({ "query": "noisy oak", "type": "phrase", "fields": ["f", "t"] });
+        query["lenient"] = lenient;
+        json!({ "multi_match": query })
+    };
+    assert_eq!(scores(&cluster, &phrase("f", "oak")).await.len(), 1);
+    assert_eq!(scores(&cluster, &several(json!(true))).await.len(), 1);
+    for (query, kind) in [(phrase("f", "york is"), "PhraseQuery"), (several(Value::Null), "MultiPhraseQuery")]
+    {
+        let error = cluster.search("p", json!({ "query": query })).await.unwrap_err();
+        let wanted = format!("field:[f] was indexed without position data; cannot run {kind}");
+        assert!(format!("{error:?}").contains(&wanted), "{query}: {error:?}");
+    }
+}
+
 /// Values of an array follow one another without a gap in indexes written
 /// before there was one.
 #[tokio::test(flavor = "multi_thread")]
@@ -222,7 +293,7 @@ async fn intervals_are_the_smallest_there_are() {
 async fn intervals_are_read_strictly_and_bounded() {
     let builder = {
         let config: IndexConfig = serde_json::from_value(json!({
-            "name": "p", "mapping": { "properties": { "t": { "type": "text" }, "k": { "type": "keyword" } } }
+            "name": "p", "format": 3, "mapping": { "properties": { "t": { "type": "text" }, "k": { "type": "keyword" } } }
         }))
         .unwrap();
         ruskdb_search::QueryBuilder::new(ruskdb_split::DocMapper::new(&config).unwrap())

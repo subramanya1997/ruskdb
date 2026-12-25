@@ -643,7 +643,7 @@ impl Building<'_> {
 
     /// The words of a text, one source for each place.
     fn of_text(&self, field: Field, pieces: Vec<Piece>) -> Result<Vec<Source>> {
-        self.in_places(self.typed(field, pieces, None)?)
+        self.in_places(self.typed(field, pieces, None, false)?)
     }
 
     fn in_places(&self, typed: Vec<Typed>) -> Result<Vec<Source>> {
