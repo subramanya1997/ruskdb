@@ -109,10 +109,16 @@ impl TokenCounts {
 
     /// Records the counts of the segments the index in `scratch` has. All
     /// others have to be right as tantivy has them.
-    pub fn write(mut self, scratch: &ScratchDirectory) -> Result<()> {
+    pub fn write(self, scratch: &ScratchDirectory) -> Result<()> {
         let path = Path::new("meta.json");
         let mut meta: serde_json::Value =
             serde_json::from_slice(&scratch.atomic_read(path).map_err(index_err)?).map_err(index_err)?;
+        self.record(&mut meta)?;
+        scratch.put(path, serde_json::to_vec(&meta).map_err(index_err)?).map_err(index_err)
+    }
+
+    /// Records in a `meta.json` the counts of the segments it has.
+    pub(crate) fn record(mut self, meta: &mut serde_json::Value) -> Result<()> {
         let segments = meta["segments"].as_array().map(Vec::as_slice).unwrap_or_default();
         let present: Vec<String> = segments
             .iter()
@@ -121,7 +127,7 @@ impl TokenCounts {
         self.token_counts.retain(|segment, _| present.contains(segment));
         self.exact = true;
         meta["payload"] = serde_json::to_string(&self).map_err(index_err)?.into();
-        scratch.put(path, serde_json::to_vec(&meta).map_err(index_err)?).map_err(index_err)
+        Ok(())
     }
 }
 

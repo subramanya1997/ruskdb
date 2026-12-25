@@ -13,7 +13,7 @@ use ruskdb_script::Asked;
 use ruskdb_split::read_error;
 use serde_json::Value;
 use tantivy::schema::{Field, IndexRecordOption};
-use tantivy::{DocSet, SegmentReader, TERMINATED, Term};
+use tantivy::{DocId, DocSet, SegmentReader, TERMINATED, Term};
 
 use super::counter::Counter;
 use super::heuristic::{Counts, Heuristic};
@@ -22,8 +22,9 @@ use super::source_text::{Reading, SourceText};
 use super::tally::{Codes, Counted, Tally};
 use super::terms::{Sizes, kind_of, parse_hint, unify};
 use crate::aggs::answer::{Answer, Answers, Bucket, Finishing};
-use crate::aggs::block::{Block, Budget, Collector, Lease, Owners, Subs};
-use crate::aggs::column::Fetched;
+use crate::aggs::block::{BLOCK, Block, Budget, Collector, Lease, Owners, Subs};
+use crate::aggs::column::{Column, Fetched};
+use crate::aggs::made::Sight;
 use crate::aggs::metric::grow;
 use crate::aggs::options::{Options, not_yet, refused};
 use crate::aggs::partial::{Group, Keyed, Partial, join_keyed};
@@ -31,6 +32,7 @@ use crate::aggs::script::Scripted;
 use crate::aggs::source::{Accepts, Binding, Shape, Source, Values};
 use crate::aggs::tree::{Agg, Aggregation, Bound, Level, Segment};
 use crate::aggs::value::{Held, Key};
+use crate::nested::levels::Way;
 
 /// Values a segment tells of for each bucket of the parent: those that most
 /// documents have.
@@ -126,12 +128,16 @@ impl Aggregation for Significant {
             script.compile(&binding.occasion.scripts)?;
         }
         if let Some(query) = &self.background {
-            // Told now if it cannot be understood.
-            binding.ctx.builder.build_on(query, binding.occasion)?;
+            // Told now if it cannot be understood. It is about documents, also
+            // where nested objects are compared.
+            binding.root.builder.build_on(query, binding.occasion)?;
         }
         let name = self.source.field.as_deref().unwrap_or_default();
         let field_type = binding.ctx.builder.mapper().field(name).map(|(_, field_type)| field_type);
         let is_constant = binding.ctx.builder.mapper().constant(name).is_some();
+        if self.text.is_some() && binding.ctx.builder.level().is_some() {
+            return Err(not_yet(format!("[{}] of nested objects", agg.kind)));
+        }
         if let Some(text) = &self.text {
             let mapped =
                 binding.ctx.builder.mapper().mapped(self.source.field.as_deref().unwrap_or_default());
@@ -422,7 +428,7 @@ impl Wanted {
     }
 }
 
-/// Counts the documents that have these values.
+/// Counts the documents that have these values, be it in nested objects.
 pub(crate) struct Count(pub Arc<Wanted>);
 
 impl Aggregation for Count {
@@ -442,6 +448,12 @@ impl Aggregation for Count {
             if by_index {
                 return Ok(Box::new(BoundWords { field, wanted: self.0.clone() }));
             }
+        }
+        let holding = binding.ctx.builder.holding(name).level().filter(|_| mapper.mapped(name).is_none());
+        if let Some(level) = holding {
+            let inside = Binding { ctx: &binding.root.levels[level], ..*binding };
+            let values = self.0.source.bind(&inside, Accepts::Anything, &agg.kind)?;
+            return Ok(Box::new(BoundObjects { level, values, wanted: self.0.clone() }));
         }
         let values = self.0.source.bind(binding, Accepts::Anything, &agg.kind)?;
         Ok(Box::new(BoundCount { values, wanted: self.0.clone() }))
@@ -475,6 +487,120 @@ impl Bound for BoundCount {
     }
 }
 
+/// Where nested objects have the values.
+struct BoundObjects {
+    level: usize,
+    values: Values,
+    wanted: Arc<Wanted>,
+}
+
+impl Bound for BoundObjects {
+    fn collector(&self, segment: &Segment<'_>, _: Subs) -> Result<Box<dyn Collector>> {
+        let mut lease = Lease::new(segment.budget);
+        lease.hold(segment.reader.max_doc() as usize / 8)?;
+        let mut objects = None;
+        if let Some(levels) = segment.split.levels()
+            && let Some(way) = levels.way(None, self.level, segment.reader.segment_id())?
+            && let Some(level) = levels.level(self.level)?
+        {
+            let (reader, sight) = (level.segment(&way), &Sight::default());
+            let segment = Segment { reader, split: &level.stats, ordinal: way.segment, sight, ..*segment };
+            objects = Some((self.values.open(&segment)?, way));
+        }
+        Ok(Box::new(ObjectCounter {
+            objects,
+            wanted: self.wanted.clone(),
+            seen: Marked::new(segment.reader.max_doc()),
+            budget: segment.budget.clone(),
+            _lease: lease,
+        }))
+    }
+}
+
+/// A bit for each document.
+struct Marked {
+    bits: Vec<u64>,
+    count: u32,
+}
+
+impl Marked {
+    fn new(docs: u32) -> Self {
+        Self { bits: vec![0; docs.div_ceil(64) as usize], count: 0 }
+    }
+
+    /// Every document comes once at most.
+    fn add(&mut self, docs: &[DocId]) {
+        for doc in docs {
+            self.bits[(doc / 64) as usize] |= 1 << (doc % 64);
+        }
+        self.count += docs.len() as u32;
+    }
+
+    fn has(&self, doc: DocId) -> bool {
+        self.bits[(doc / 64) as usize] >> (doc % 64) & 1 == 1
+    }
+}
+
+/// Goes through the objects once it is clear which documents matter.
+struct ObjectCounter {
+    objects: Option<(Column, Way)>,
+    wanted: Arc<Wanted>,
+    seen: Marked,
+    budget: Arc<Budget>,
+    _lease: Lease,
+}
+
+impl Collector for ObjectCounter {
+    fn collect(&mut self, block: &Block<'_>) -> Result<()> {
+        self.seen.add(block.docs);
+        Ok(())
+    }
+
+    fn finish(&mut self, owners: &[u32]) -> Result<Vec<Partial>> {
+        let mut buckets = Vec::new();
+        if let Some((column, way)) = self.objects.as_ref().filter(|_| !self.wanted.keys.is_empty()) {
+            // For each value, how many documents have it, and one more than
+            // the last of them: objects are in the order of these.
+            let mut counts: HashMap<u64, (u64, DocId)> = HashMap::new();
+            for key in &self.wanted.keys {
+                counts.extend(column.raw_of(key)?.map(|raw| (raw, (0, 0))));
+            }
+            let mut fetched = Fetched::default();
+            let mut objects = Vec::with_capacity(BLOCK);
+            for start in (0..way.num_objects()).step_by(BLOCK) {
+                let end = way.num_objects().min(start + BLOCK as u32);
+                self.budget.work(BLOCK)?;
+                objects.clear();
+                objects.extend((start..end).filter(|&object| self.seen.has(way.parent(object))));
+                column.fetch(&objects, &mut fetched);
+                for (i, raw) in fetched.raws.iter().enumerate() {
+                    let Some((count, last)) = counts.get_mut(raw) else { continue };
+                    let doc = way.parent(objects[fetched.at(i)]) + 1;
+                    *count += u64::from(*last != doc);
+                    *last = doc;
+                }
+            }
+            for key in &self.wanted.keys {
+                let count =
+                    column.raw_of(key)?.and_then(|raw| counts.get(&raw)).map_or(0, |(count, _)| *count);
+                if count > 0 {
+                    buckets.push((key.clone(), Group { count, subs: Vec::new() }));
+                }
+            }
+        }
+        Ok(alone(Keyed { buckets, seen: u64::from(self.seen.count), ..Keyed::default() }, owners))
+    }
+}
+
+/// A part for the one bucket all documents are in.
+fn alone(part: Keyed, owners: &[u32]) -> Vec<Partial> {
+    let mut parts = vec![Partial::Nothing; owners.len()];
+    if let Some(first) = parts.first_mut() {
+        *first = Partial::Keyed(Box::new(part));
+    }
+    parts
+}
+
 struct BoundWords {
     field: Field,
     wanted: Arc<Wanted>,
@@ -488,8 +614,7 @@ impl Bound for BoundWords {
             reader: segment.reader.clone(),
             field: self.field,
             wanted: self.wanted.clone(),
-            seen: vec![0; segment.reader.max_doc().div_ceil(64) as usize],
-            count: 0,
+            seen: Marked::new(segment.reader.max_doc()),
             budget: segment.budget.clone(),
             _lease: lease,
         }))
@@ -501,25 +626,20 @@ struct WordCounter {
     reader: SegmentReader,
     field: Field,
     wanted: Arc<Wanted>,
-    /// A bit for each document.
-    seen: Vec<u64>,
-    count: u32,
+    seen: Marked,
     budget: Arc<Budget>,
     _lease: Lease,
 }
 
 impl Collector for WordCounter {
     fn collect(&mut self, block: &Block<'_>) -> Result<()> {
-        for doc in block.docs {
-            self.seen[(doc / 64) as usize] |= 1 << (doc % 64);
-        }
-        self.count += block.docs.len() as u32;
+        self.seen.add(block.docs);
         Ok(())
     }
 
     fn finish(&mut self, owners: &[u32]) -> Result<Vec<Partial>> {
         let inverted = self.reader.inverted_index(self.field).map_err(read_error)?;
-        let everything = self.count == self.reader.max_doc();
+        let everything = self.seen.count == self.reader.max_doc();
         let mut buckets = Vec::new();
         for key in &self.wanted.keys {
             let Key::Text(word) = key else { continue };
@@ -534,7 +654,7 @@ impl Collector for WordCounter {
                 let mut count = 0;
                 while postings.doc() != TERMINATED {
                     let doc = postings.doc();
-                    count += self.seen[(doc / 64) as usize] >> (doc % 64) & 1;
+                    count += u64::from(self.seen.has(doc));
                     postings.advance();
                 }
                 count
@@ -543,12 +663,6 @@ impl Collector for WordCounter {
                 buckets.push((key.clone(), Group { count, subs: Vec::new() }));
             }
         }
-        // There is but one bucket all are in.
-        let part = Keyed { buckets, seen: u64::from(self.count), ..Keyed::default() };
-        let mut parts = vec![Partial::Nothing; owners.len()];
-        if let Some(first) = parts.first_mut() {
-            *first = Partial::Keyed(Box::new(part));
-        }
-        Ok(parts)
+        Ok(alone(Keyed { buckets, seen: u64::from(self.seen.count), ..Keyed::default() }, owners))
     }
 }

@@ -10,18 +10,20 @@ use serde_json::{Map, Value};
 use tantivy::SegmentReader;
 
 use super::answer::{Answer, Answers, Finishing};
-use super::block::{Budget, Collector, Subs};
+use super::block::{Budget, Collector, Lease, Subs};
 use super::bucket::significant::Wanted;
 use super::doc_counts::DocCounts;
-use super::made::Sight;
+use super::made::{Seen, Sight};
 use super::meter::Meters;
 use super::options::{Options, closest, refused, token, unparsable};
 use super::partial::Partial;
 use super::pipeline::Pipeline;
 use super::source::{Binding, Shape};
 use crate::leaf::SplitStats;
+use crate::nested::levels::{OpenLevel, Way};
 use crate::request::SearchRequest;
 use crate::request::order::members;
+use crate::service::QueryContext;
 
 /// Levels of aggregations inside each other.
 const MAX_DEPTH: usize = 32;
@@ -59,8 +61,32 @@ pub(crate) struct Segment<'a> {
     pub budget: &'a Arc<Budget>,
     pub sight: &'a Sight<'a>,
     pub meters: Option<&'a Arc<Meters>>,
-    /// If some of its documents may stand for several.
+    /// If some of its documents may stand for several. Nested objects never
+    /// do.
     pub doc_counts: Option<&'a DocCounts>,
+    /// The one with the documents, if this has nested objects of theirs.
+    pub documents: Option<&'a Segment<'a>>,
+}
+
+impl<'a> Segment<'a> {
+    pub fn documents<'b>(&'b self) -> &'b Segment<'a>
+    where
+        'a: 'b,
+    {
+        self.documents.unwrap_or(self)
+    }
+}
+
+/// What the aggregations inside of one look at.
+pub(crate) enum Inside {
+    /// The same as this one.
+    Same,
+    Documents,
+    /// The nested objects of a level, and how to get there from the
+    /// documents.
+    Objects(Arc<OpenLevel>, Way),
+    /// There is nothing.
+    Nothing,
 }
 
 /// What numbers an answer has.
@@ -76,6 +102,12 @@ pub(crate) enum Numbers {
 pub(crate) trait Aggregation: Send + Sync {
     /// Looks up what it needs from an index.
     fn bind(&self, binding: &Binding<'_>, agg: &Agg) -> Result<Box<dyn Bound>>;
+
+    /// What the aggregations inside of it look their fields up in, if not in
+    /// the same.
+    fn context(&self, _binding: &Binding<'_>) -> Result<Option<Arc<QueryContext>>> {
+        Ok(None)
+    }
 
     /// Joins what several segments, splits or indexes have. None of the
     /// parts is [`Partial::Nothing`].
@@ -186,6 +218,10 @@ pub(crate) trait Bound: Send + Sync {
         true
     }
 
+    fn inside(&self, _segment: &Segment<'_>) -> Result<Inside> {
+        Ok(Inside::Same)
+    }
+
     /// Does once for a split what would otherwise be done for each of its
     /// segments.
     fn prepare(&self, _: &SplitStats) -> Result<()> {
@@ -199,13 +235,24 @@ pub(crate) trait Bound: Send + Sync {
 pub(crate) struct BoundAgg {
     pub number: usize,
     pub global: bool,
+    /// The number of the level whose nested objects it looks at.
+    pub level: Option<usize>,
     pub what: Box<dyn Bound>,
     pub subs: Vec<BoundAgg>,
 }
 
 impl BoundAgg {
     pub fn prepare(&self, split: &SplitStats) -> Result<()> {
-        self.what.prepare(split)?;
+        match self.level {
+            None => self.what.prepare(split)?,
+            Some(number) => {
+                if let Some(levels) = split.levels()
+                    && let Some(level) = levels.level(number)?
+                {
+                    self.what.prepare(&level.stats)?;
+                }
+            }
+        }
         self.subs.iter().try_for_each(|sub| sub.prepare(split))
     }
 }
@@ -344,15 +391,19 @@ impl Level {
     }
 
     pub fn bind(&self, binding: &Binding<'_>) -> Result<Vec<BoundAgg>> {
+        let level = binding.ctx.builder.level();
         self.aggs
             .iter()
             .map(|agg| {
                 let bind = || {
+                    let context = agg.what.context(binding)?;
+                    let inside = Binding { ctx: context.as_ref().unwrap_or(binding.ctx), ..*binding };
                     Ok(BoundAgg {
                         number: agg.number,
                         global: agg.what.is_global(),
+                        level,
                         what: agg.what.bind(binding, agg)?,
-                        subs: agg.subs.bind(binding)?,
+                        subs: agg.subs.bind(&inside)?,
                     })
                 };
                 match binding.meters {
@@ -444,7 +495,22 @@ pub(crate) fn collectors<'a>(
     for agg in aggs {
         let meters = segment.meters.map(|meters| (meters, Instant::now()));
         let alone = segment.alone && !agg.what.joins_buckets();
-        let subs = collectors_of(&agg.subs, &Segment { alone, ..*segment })?;
+        let here = Segment { alone, ..*segment };
+        let subs = match agg.what.inside(segment)? {
+            Inside::Same => collectors_of(&agg.subs, &here)?,
+            Inside::Documents => collectors_of(&agg.subs, &Segment { alone, ..*segment.documents() })?,
+            Inside::Objects(level, way) => {
+                let (split, documents) = (&*level.stats, segment.documents());
+                let (reader, ordinal) = (level.segment(&way), way.segment);
+                let mut lease = Lease::new(segment.budget);
+                let seen = documents.sight.inside(&way, &mut lease)?;
+                let sight = &seen.as_ref().map_or_else(Sight::default, Seen::sight);
+                let documents = Some(documents);
+                let objects = Segment { reader, split, ordinal, documents, sight, doc_counts: None, ..here };
+                collectors_of(&agg.subs, &objects)?
+            }
+            Inside::Nothing => Subs::new(Vec::new(), false),
+        };
         let collector = agg.what.collector(segment, subs)?;
         list.push(match meters {
             Some((meters, since)) => meters.on(agg.number, collector, since),

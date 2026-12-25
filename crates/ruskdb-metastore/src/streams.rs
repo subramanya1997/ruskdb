@@ -71,13 +71,27 @@ impl Own {
     }
 }
 
-/// How long documents are kept.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// How long documents are kept. Times are as they were given: `30d`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Lifecycle {
     pub enabled: bool,
-    /// As it was given: `30d`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_retention: Option<String>,
+    /// What time series are to be thinned out to as they get older.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub downsampling: Option<Vec<Round>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub downsampling_method: Option<String>,
+    /// From when on they are searched seldom.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frozen_after: Option<String>,
+}
+
+/// One document for each `fixed_interval` once they are older than that.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Round {
+    pub after: String,
+    pub fixed_interval: String,
 }
 
 /// What is asked of a failure store. What it leaves open the cluster decides.
@@ -125,6 +139,9 @@ pub struct Stream {
     pub rollover_on_write: bool,
     #[serde(default, skip_serializing_if = "Own::is_empty")]
     pub own: Own,
+    /// None if its documents are kept until somebody deletes them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifecycle: Option<Lifecycle>,
     #[serde(default, skip_serializing_if = "Failures::is_empty")]
     pub failures: Failures,
 }
@@ -208,6 +225,7 @@ pub struct Expired(pub BTreeMap<String, Expiry>);
 pub struct Expiry {
     pub uuid: String,
     pub stream: String,
+    /// From when on its age counted.
     pub ended_at_ms: u64,
     /// For how long the stream wanted to keep it.
     pub retention: String,
@@ -472,6 +490,7 @@ mod tests {
             allow_custom_routing: false,
             rollover_on_write: false,
             own: Own::default(),
+            lifecycle: None,
             failures: Failures::default(),
         }
     }

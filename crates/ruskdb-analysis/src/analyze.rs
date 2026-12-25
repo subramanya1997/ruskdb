@@ -7,7 +7,7 @@ use ruskdb_common::{Problem, Result};
 
 use crate::chars::{self, CharFilter, Offsets};
 use crate::tokenizers::Tokenizer;
-use crate::{Analyzer, Named, Tokens, bad, unicode};
+use crate::{Analyzer, Named, Token, Tokens, bad, unicode};
 
 /// The gap between the values of an array, unless an analyzer sets another.
 pub(crate) const VALUE_GAP: usize = 100;
@@ -207,15 +207,6 @@ fn check(tokens: &Tokens) -> Result<()> {
     })
 }
 
-/// See `Tokens::offsets`.
-pub(crate) fn original_offsets(filters: &[Named<CharFilter>], text: &str) -> Arc<Vec<usize>> {
-    let mut source = Source::of(text);
-    for filter in filters {
-        source.filter(&filter.part);
-    }
-    source.originals()
-}
-
 fn may_make(bytes: usize) -> Result<()> {
     match bytes > MAX_MADE {
         false => Ok(()),
@@ -224,7 +215,7 @@ fn may_make(bytes: usize) -> Result<()> {
 }
 
 /// A text after the character filters, and the way back to the one before.
-struct Source<'a> {
+pub(crate) struct Source<'a> {
     text: Cow<'a, str>,
     offsets: Vec<Offsets>,
     /// Length of the original, in UTF-16 units.
@@ -252,10 +243,21 @@ impl<'a> Source<'a> {
         Self { text: text.into(), offsets: Vec::new(), length: unicode::utf16_len(text) }
     }
 
+    pub(crate) fn filtered(filters: &[Named<CharFilter>], text: &'a str) -> Self {
+        let mut source = Self::of(text);
+        filters.iter().for_each(|filter| source.filter(&filter.part));
+        source
+    }
+
     fn filter(&mut self, filter: &CharFilter) {
-        let (filtered, offsets) = chars::apply_traced(filter, &self.text);
-        self.text = filtered.into();
-        self.offsets.push(offsets);
+        if let Some((filtered, offsets)) = chars::apply_traced(filter, &self.text) {
+            self.text = filtered.into();
+            self.offsets.push(offsets);
+        }
+    }
+
+    pub(crate) fn text(&self) -> &str {
+        &self.text
     }
 
     /// The place in the original of a place in the filtered text, both in
@@ -264,7 +266,20 @@ impl<'a> Source<'a> {
         self.offsets.iter().rev().fold(at, |at, offsets| offsets.original(at))
     }
 
-    fn originals(&self) -> Arc<Vec<usize>> {
+    /// Puts tokens where they are in `text`, the original.
+    pub(crate) fn take_back(&self, text: &str, tokens: &mut [Token]) {
+        if self.offsets.is_empty() {
+            return;
+        }
+        let (units, original) = (Units::new(&self.text), Units::new(text));
+        for token in tokens {
+            token.start = original.byte(self.original(units.at(token.start)));
+            token.end = original.byte(self.original(units.at(token.end)));
+        }
+    }
+
+    /// See `Tokens::offsets`.
+    pub(crate) fn originals(&self) -> Arc<Vec<usize>> {
         let mut at = 0;
         let mut all = Vec::with_capacity(self.text.len() + 1);
         for c in self.text.chars() {
@@ -331,5 +346,22 @@ impl<'a> Units<'a> {
                 count + unicode::utf16_len(self.text.get(from..byte).unwrap_or_default())
             }
         }
+    }
+
+    /// The byte that so many units are before, or the beginning of the
+    /// character they end in.
+    fn byte(&self, units: usize) -> usize {
+        let Some(mark) = self.marks.partition_point(|count| *count <= units).checked_sub(1) else {
+            return units.min(self.text.len());
+        };
+        let from = self.text.ceil_char_boundary(mark * Self::STEP);
+        let mut left = units - self.marks[mark];
+        for (at, c) in self.text[from..].char_indices() {
+            if left < c.len_utf16() {
+                return from + at;
+            }
+            left -= c.len_utf16();
+        }
+        self.text.len()
     }
 }

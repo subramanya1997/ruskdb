@@ -125,6 +125,36 @@ async fn fields_can_have_dots_in_their_names() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn no_field_has_a_blank_name() {
+    let api = Api::new();
+    let known = json!({ "a": { "type": "long" }, "o": { "properties": { "b": { "type": "long" } } } });
+    for dynamic in [json!(true), json!(false), json!("runtime")] {
+        let index = format!("/{}", dynamic.as_str().unwrap_or(if dynamic == true { "on" } else { "off" }));
+        api.ok("PUT", &index, json!({ "mappings": { "dynamic": dynamic, "properties": known } })).await;
+        for document in [
+            json!({ "": 1 }),
+            json!({ " ": 1, "a": 2 }),
+            json!({ "o": { " ": 1 } }),
+            json!({ "o": { "b": 1, "": { "c": 1 } } }),
+            json!({ "o. .b": 1 }),
+            json!({ "new": [{ "x": { " ": null } }] }),
+            json!({ "new": { "x..y": 1 } }),
+            json!({ "a": 1, "new": { "\t": 1 } }),
+        ] {
+            // Where nothing is added to the mapping, new objects are not looked into.
+            if document.get("new").is_some() && dynamic == false {
+                continue;
+            }
+            let (status, _, reason) = api.refused("PUT", &format!("{index}/_doc/1"), document.clone()).await;
+            assert!(status == 400 && reason.contains("field name cannot"), "{document}: {reason}");
+        }
+        // None of them has left anything behind.
+        assert_eq!(api.get(&format!("{index}/_mapping")).await[&index[1..]]["mappings"]["properties"], known);
+        api.ok("PUT", &format!("{index}/_doc/1"), json!({ "a": 1, "o.b": 2, "o": { " x": 3 } })).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn fields_go_by_other_names() {
     let api = Api::new();
     let alias = |path: &str| json!({ "type": "alias", "path": path });
