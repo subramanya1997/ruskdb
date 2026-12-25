@@ -76,14 +76,28 @@ pub(crate) trait Collector: Send {
     }
 }
 
+/// Combinations of values the documents of a request may have.
+const MAX_WORK: u64 = 1 << 32;
+
 /// What all collectors of a request may take together.
 pub(crate) struct Budget {
     bytes: AtomicU64,
+    work: AtomicU64,
 }
 
 impl Budget {
     pub fn new() -> Arc<Self> {
-        Arc::new(Self { bytes: AtomicU64::new(0) })
+        Arc::new(Self { bytes: AtomicU64::new(0), work: AtomicU64::new(0) })
+    }
+
+    /// Takes note of as many combinations of values, which a few documents
+    /// can have very many of.
+    pub fn work(&self, count: usize) -> Result<()> {
+        if self.work.fetch_add(count as u64, Relaxed) <= MAX_WORK {
+            return Ok(());
+        }
+        let reason = format!("The documents have more than [{MAX_WORK}] combinations of values");
+        Err(Problem::bad("illegal_argument_exception", reason).into())
     }
 }
 

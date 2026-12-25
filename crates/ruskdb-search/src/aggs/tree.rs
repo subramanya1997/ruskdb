@@ -29,6 +29,7 @@ pub(crate) struct Level {
 
 pub(crate) struct Agg {
     pub name: String,
+    pub kind: String,
     /// Its place among all aggregations of the request.
     pub number: usize,
     pub meta: Option<Value>,
@@ -90,6 +91,11 @@ pub(crate) trait Aggregation: Send + Sync {
         Numbers::None
     }
 
+    /// How many fields its buckets are made of.
+    fn fields(&self) -> usize {
+        1
+    }
+
     /// Whether documents outside of the query are wanted.
     fn is_global(&self) -> bool {
         false
@@ -106,8 +112,9 @@ pub(crate) trait Aggregation: Send + Sync {
         None
     }
 
-    /// Checks that depend on where it stands and what is in it.
-    fn check(&self, _agg: &Agg, _parent: Option<&Agg>) -> Result<()> {
+    /// Checks that depend on where it stands and what is in it. `above` are
+    /// the aggregations it is in, the innermost last.
+    fn check(&self, _agg: &Agg, _above: &[&Agg]) -> Result<()> {
         Ok(())
     }
 }
@@ -151,7 +158,7 @@ pub(crate) enum What {
 pub(crate) fn parse(value: &Value) -> Result<Level> {
     let mut numbers = 0;
     let level = parse_level(value, 0, &mut numbers)?;
-    level.check(None)?;
+    level.check(&mut Vec::new())?;
     Ok(level)
 }
 
@@ -237,7 +244,7 @@ fn parse_one(
     }
     match what {
         What::Agg(what) | What::Leaf(what) => {
-            level.aggs.push(Agg { name: name.to_string(), number, meta, what, subs });
+            level.aggs.push(Agg { name: name.to_string(), kind: kind.to_string(), number, meta, what, subs });
         }
         What::Pipeline(what) => {
             level.pipelines.push(Pipeline { name: name.to_string(), meta, kind: kind.to_string(), what });
@@ -262,12 +269,14 @@ impl Level {
         self.aggs.is_empty() && self.pipelines.is_empty()
     }
 
-    fn check(&self, parent: Option<&Agg>) -> Result<()> {
+    fn check<'a>(&'a self, above: &mut Vec<&'a Agg>) -> Result<()> {
         for agg in &self.aggs {
-            agg.what.check(agg, parent)?;
-            agg.subs.check(Some(agg))?;
+            agg.what.check(agg, above)?;
+            above.push(agg);
+            agg.subs.check(above)?;
+            above.pop();
         }
-        super::pipeline::check(self, parent)
+        super::pipeline::check(self, above.last().copied())
     }
 
     pub fn bind(&self, binding: &Binding<'_>) -> Result<Vec<BoundAgg>> {

@@ -2,8 +2,10 @@
 
 use ruskdb_common::Result;
 
+use super::bucket::composite::Composite;
 use super::bucket::filters::{Filters, Matrix};
 use super::bucket::histogram::Histogram;
+use super::bucket::multi::MultiTerms;
 use super::bucket::range::Ranges;
 use super::bucket::single::Single;
 use super::bucket::terms::Terms;
@@ -24,6 +26,7 @@ pub(crate) const KINDS: &[&str] = &[
     "avg",
     "boxplot",
     "cardinality",
+    "composite",
     "date_histogram",
     "date_range",
     "extended_stats",
@@ -37,6 +40,7 @@ pub(crate) const KINDS: &[&str] = &[
     "median_absolute_deviation",
     "min",
     "missing",
+    "multi_terms",
     "percentile_ranks",
     "percentiles",
     "range",
@@ -52,11 +56,13 @@ pub(crate) const KINDS: &[&str] = &[
 
 /// What Elasticsearch has besides those.
 const MISSING: &[&str] = &[
+    "auto_date_histogram",
     "bucket_correlation",
     "bucket_count_ks_test",
     "categorize_text",
     "change_point",
     "children",
+    "diversified_sampler",
     "frequent_item_sets",
     "geo_bounds",
     "geo_centroid",
@@ -70,12 +76,17 @@ const MISSING: &[&str] = &[
     "moving_percentiles",
     "nested",
     "parent",
+    "random_sampler",
+    "rare_terms",
     "rate",
     "reverse_nested",
+    "sampler",
     "scripted_metric",
+    "significant_terms",
     "significant_text",
     "t_test",
     "time_series",
+    "variable_width_histogram",
 ];
 
 /// Reads the options of an aggregation called `name`. `None` if there is no
@@ -114,6 +125,8 @@ pub(crate) fn parse(kind: &str, name: &str, options: &Options<'_>) -> Result<Opt
         "ip_range" => agg(Ranges::addresses(name, options)?),
         "histogram" => agg(Histogram::numbers(name, options)?),
         "date_histogram" => agg(Histogram::dates(name, options)?),
+        "multi_terms" => agg(MultiTerms::parse(name, options)?),
+        "composite" => agg(Composite::parse(name, options)?),
         "terms" => agg(Terms::parse(name, options)?),
         kind if MISSING.contains(&kind) => Err(not_yet(format!("Aggregation type [{kind}]"))),
         kind => Ok(pipeline::parse(kind, name, options)?.map(What::Pipeline)),

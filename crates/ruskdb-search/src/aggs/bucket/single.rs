@@ -85,8 +85,8 @@ impl Aggregation for Single {
         matches!(self, Single::Global)
     }
 
-    fn check(&self, agg: &Agg, parent: Option<&Agg>) -> Result<()> {
-        match parent {
+    fn check(&self, agg: &Agg, above: &[&Agg]) -> Result<()> {
+        match above.last() {
             Some(parent) if self.is_global() => Err(refused(format!(
                 "Aggregation [{}] cannot have a global sub-aggregation [{}]. Global aggregations can only be defined \
                  as top level aggregations",
