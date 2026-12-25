@@ -83,6 +83,11 @@ impl Node {
         })
     }
 
+    /// The numbers of the field that has the values, and of its sub-fields.
+    pub(crate) fn fields(&self) -> impl Iterator<Item = usize> {
+        self.fields.iter().copied()
+    }
+
     pub(crate) fn find(&self, path: &str) -> Option<&Node> {
         path.split('.').try_fold(self, |node, part| node.children.get(part))
     }
