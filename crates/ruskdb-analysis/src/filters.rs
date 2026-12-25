@@ -617,6 +617,17 @@ impl Filter {
         matches!(self.action, Change(_) | ChangeWith(_) | ChangeUnmarked(_) | Stem(_) | Keep(_))
     }
 
+    /// Whether it does no more than write the letters of each token in another
+    /// way, which cannot make it much longer.
+    pub(crate) fn only_respells(&self) -> bool {
+        matches!(self.action, Change(_))
+    }
+
+    /// Whether each token stays one.
+    pub(crate) fn keeps_each(&self) -> bool {
+        self.adds_none() && !matches!(self.action, Keep(_))
+    }
+
     /// Whether it is certain, without a closer look, that it leaves something
     /// of a word that begins with an ASCII letter or digit, and that this
     /// begins with one, too.

@@ -9,14 +9,18 @@ use tantivy::query::{BooleanQuery, EmptyQuery, Occur, Query, TermQuery};
 use tantivy::schema::{Field, IndexRecordOption};
 
 use super::Building;
+use super::beginnings::Lengths;
 use super::full_text::Matching;
 use super::same_word::SameWordQuery;
 use super::shingles::Made;
 use super::telling::{BegunQuery, BestOf};
-use crate::fuzzy::{MAX_EXPANSIONS, ScoredFuzzyQuery};
+use crate::fuzzy::{MAX_EXPANSIONS, Reach, ScoredFuzzyQuery};
 use crate::phrase::PrunedPhraseQuery;
 use crate::term::CachedTermQuery;
 use crate::together::Together;
+
+/// Words that stand for one, and how far into it each is.
+type Several<'a> = &'a [(usize, String)];
 
 /// Finds single words in a field of text.
 pub(super) struct Finder<'a, 'm> {
@@ -30,6 +34,8 @@ pub(super) struct Finder<'a, 'm> {
     pub searched: Option<Expansion>,
     /// The shingles that the field has beside its words.
     pub shingled: Option<Made>,
+    /// Whether all words of a value are in the same place.
+    pub placeless: bool,
     /// The word is the whole query, on an index of an older format.
     pub alone: bool,
 }
@@ -52,8 +58,11 @@ impl Finder<'_, '_> {
 
     /// Several words that stand for one, side by side or each found as
     /// `word` does.
-    fn phrase(&self, words: &[(usize, String)], word: impl Fn(&str) -> Box<dyn Query>) -> Box<dyn Query> {
+    fn phrase(&self, words: Several<'_>, word: impl Fn(&str) -> Box<dyn Query>) -> Box<dyn Query> {
         if self.matching.synonyms_as_phrases {
+            if self.placeless {
+                return Box::new(EmptyQuery);
+            }
             let terms = words.iter().map(|(at, word)| (*at, self.term(word)));
             return Box::new(PrunedPhraseQuery::new(terms.collect()));
         }
@@ -174,15 +183,16 @@ impl Building<'_> {
             return self.exact_shingle(finder.name, only);
         }
         self.count(words.len() + phrases.iter().map(|phrase| phrase.len()).sum::<usize>())?;
+        if let Some(lengths) = self.index.beginnings(finder.name) {
+            // A typed word that is cut into several has none near it.
+            let has_near = Lengths::of(finder.searched).is_none() || matches!(step[..], [Piece::Word { .. }]);
+            return self.step_of_beginnings(finder, lengths, (&words, &phrases), begun, has_near);
+        }
         if phrases.is_empty() && words.len() > 1 {
-            if matches!(finder.indexed, Some(Expansion::Prefix { .. })) {
-                let each = words.iter().map(|word| finder.word(word, 0, false));
-                return Ok(BestOf::boxed(each.collect(), 0.0));
-            }
             return Ok(SameWordQuery::boxed(words.iter().map(|word| finder.term(word)).collect()));
         }
         if begun && !phrases.is_empty() && matching.synonyms_as_phrases {
-            let typed = self.typed_step(finder.field, step, Some(MAX_EXPANSIONS), true)?;
+            let typed = self.typed_step(finder.name, finder.field, step, Some(MAX_EXPANSIONS), true)?;
             let ways = typed.ways.into_iter().map(|way| self.placed(finder.field, way, 0));
             return Ok(BestOf::boxed(ways.collect(), 0.0));
         }
@@ -191,6 +201,48 @@ impl Building<'_> {
         let word = |word: &str| finder.word(word, edits(word), begun);
         let phrases = phrases.into_iter().map(|words| finder.phrase(words, word));
         let mut each: Vec<_> = words.iter().copied().map(word).chain(phrases).collect();
+        Ok(match each.len() {
+            1 => each.remove(0),
+            _ => BestOf::boxed(each, 0.0),
+        })
+    }
+}
+
+impl Building<'_> {
+    /// The same in a field that has the beginnings of its words.
+    fn step_of_beginnings(
+        &self,
+        finder: &Finder<'_, '_>,
+        lengths: Lengths,
+        (words, phrases): (&[&str], &[Several<'_>]),
+        begun: bool,
+        has_near: bool,
+    ) -> Result<Box<dyn Query>> {
+        let Finder { field, matching, .. } = *finder;
+        let mut each = Vec::with_capacity(words.len() + phrases.len());
+        for word in words {
+            let edits = if has_near { matching.fuzziness.edits(word) } else { 0 };
+            each.push(match edits {
+                _ if begun => self.begun_beginning(field, lengths, word)?,
+                0 => self.beginning(field, lengths, word),
+                edits => self.near_beginning(field, lengths, word, Reach { edits, ..matching.reach })?,
+            });
+        }
+        for phrase in phrases {
+            let last = phrase.len().saturating_sub(1);
+            let placed = phrase.iter().enumerate().map(|(n, (at, word))| {
+                Ok((*at, self.with_beginnings(field, lengths, &[word.as_str()], begun && n == last)?))
+            });
+            let placed = placed.collect::<Result<Vec<_>>>()?;
+            each.push(match matching.synonyms_as_phrases {
+                true => self.placed(field, placed, 0),
+                false => {
+                    let all =
+                        placed.into_iter().map(|(_, word)| (Occur::Must, self.counted_as_one(field, word)));
+                    Box::new(BooleanQuery::new(all.collect()))
+                }
+            });
+        }
         Ok(match each.len() {
             1 => each.remove(0),
             _ => BestOf::boxed(each, 0.0),
@@ -217,8 +269,9 @@ pub(super) fn steps(pieces: Vec<Piece>) -> Vec<Vec<Piece>> {
 }
 
 /// The same steps with what a rule replaced in only one way written out,
-/// as if it had been typed like this.
-pub(super) fn written_out(steps: Vec<Vec<Piece>>) -> Vec<Vec<Piece>> {
+/// as if it had been typed like this. Words that are only `beginnings` of
+/// typed ones do not become typed ones.
+pub(super) fn written_out(steps: Vec<Vec<Piece>>, beginnings: bool) -> Vec<Vec<Piece>> {
     let mut out = Vec::with_capacity(steps.len());
     let (mut more, mut less) = (0, 0);
     for mut step in steps {
@@ -229,7 +282,11 @@ pub(super) fn written_out(steps: Vec<Vec<Piece>>) -> Vec<Vec<Piece>> {
         match &step[..] {
             [Piece::Any { position, length, alternatives }] if alternatives.len() == 1 => {
                 let word = |(at, text): &(usize, String)| {
-                    vec![Piece::Word { position: position + at, text: text.clone() }]
+                    let (position, text) = (position + at, text.clone());
+                    vec![match beginnings {
+                        true => Piece::Any { position, length: 1, alternatives: vec![vec![(0, text)]] },
+                        false => Piece::Word { position, text },
+                    }]
                 };
                 out.extend(alternatives[0].iter().map(word));
                 more += alternatives[0].last().map_or(0, |(at, _)| at + 1);

@@ -6,25 +6,25 @@
 //! how closely the words stand as asked. That is the frequency a document
 //! is scored by; where it is zero the document does not match.
 
-use std::cmp::Reverse;
-use std::collections::{BTreeSet, BinaryHeap};
+use std::collections::BTreeSet;
 use std::fmt::Debug;
 use std::ops::Bound;
 use std::sync::Arc;
 
 use tantivy::fieldnorm::FieldNormReader;
-use tantivy::postings::{Postings, SegmentPostings};
-use tantivy::query::{EmptyScorer, EnableScoring, Explanation, Query, Scorer, Weight};
-use tantivy::schema::{Field, IndexRecordOption, Schema};
+use tantivy::query::{
+    Bm25StatisticsProvider, EmptyScorer, EnableScoring, Explanation, Query, Scorer, Weight,
+};
+use tantivy::schema::{Field, Schema};
 use tantivy::{DocId, DocSet, Score, SegmentReader, TERMINATED, TantivyError, Term};
 
 use super::automaton::Matcher;
 use super::constant::no_match;
 use super::pattern::words;
 use super::similarity::{FieldStats, Similarity, lengths};
+use super::sums::most_common;
 use crate::describe::value_of;
 use crate::fuzzy::Near;
-use crate::phrase::catch_up;
 use crate::together::{Choice, Segments, Together};
 
 /// Words that may stand in one place.
@@ -37,6 +37,14 @@ pub(super) enum Wanted {
         matcher: Arc<Matcher>,
         most: usize,
         too_many: TooMany,
+    },
+    /// All words of the field that match, looked up as each segment is
+    /// opened. If they are beginnings of words, `typed` are the ones that
+    /// were asked for, each of which counts as one word.
+    Every {
+        field: Field,
+        matcher: Arc<Matcher>,
+        typed: Vec<Term>,
     },
     /// Those a few letters away from a word.
     Near(Near),
@@ -74,7 +82,7 @@ impl Wanted {
                 let words: Vec<String> = terms.iter().map(value_of).collect();
                 format!("({})", words.join(" "))
             }
-            Self::Like { matcher, .. } => matcher.text.clone(),
+            Self::Like { matcher, .. } | Self::Every { matcher, .. } => matcher.text.clone(),
             Self::Near(near) => value_of(&near.term) + if near.reach.prefix { "*" } else { "~" },
             Self::Between { lower, upper, .. } => {
                 let (from, open) = end(lower, ["[", "{"]);
@@ -94,7 +102,7 @@ impl Wanted {
     /// The words there are.
     pub fn resolve(&self, segments: &Segments<'_>) -> tantivy::Result<Self> {
         let (mut found, most, too_many): (Vec<Term>, usize, TooMany) = match self {
-            Self::These(_) => return Ok(self.clone()),
+            Self::These(_) | Self::Every { .. } => return Ok(self.clone()),
             Self::Near(near) => {
                 let (found, _) = near.expansions(segments)?;
                 return Ok(Self::These(found.into_iter().map(|(term, _)| term).collect()));
@@ -116,15 +124,60 @@ impl Wanted {
     }
 
     pub fn is_open(&self) -> bool {
-        !matches!(self, Self::These(_))
+        !matches!(self, Self::These(_) | Self::Every { .. })
+    }
+
+    pub fn field(&self) -> Option<Field> {
+        match self {
+            Self::These(terms) => terms.first().map(Term::field),
+            Self::Like { field, .. } | Self::Every { field, .. } | Self::Between { field, .. } => {
+                Some(*field)
+            }
+            Self::Near(near) => Some(near.term.field()),
+        }
     }
 
     pub fn terms(&self) -> &[Term] {
         match self {
-            Self::These(terms) => terms,
+            Self::These(terms) | Self::Every { typed: terms, .. } => terms,
             _ => &[],
         }
     }
+
+    /// How many documents each of the words is in.
+    fn held(&self, segments: &Segments<'_>, stats: &FieldStats<'_>) -> tantivy::Result<Vec<u64>> {
+        match self {
+            // The most common word with a beginning stands for all of them.
+            Self::Every { typed, .. } if !typed.is_empty() => {
+                let held = |term: &Term| Ok(Near::prefix(term.clone()).expansions(segments)?.1);
+                typed.iter().map(held).collect()
+            }
+            Self::Every { field, matcher, .. } => Ok(vec![most_common(segments, *field, matcher)?]),
+            words => words.terms().iter().map(|term| stats.doc_freq(term)).collect(),
+        }
+    }
+}
+
+/// What words are worth together, or nothing if their terms say that. Those
+/// for one place are the same word.
+pub(super) fn worth(
+    segments: &Segments<'_>,
+    field: Field,
+    places: &[&Wanted],
+) -> tantivy::Result<Option<Similarity>> {
+    if !places.iter().any(|words| matches!(words, Wanted::Every { .. })) {
+        return Ok(None);
+    }
+    let stats = FieldStats::new(segments.searcher(), segments.statistics(), field)?;
+    let mut worth = 0.0;
+    for words in places {
+        let held = words.held(segments, &stats)?.into_iter().filter(|held| *held > 0);
+        worth += match places.len() {
+            1 => held.max().map_or(0.0, |held| stats.idf(held)),
+            _ => held.map(|held| stats.idf(held)).sum(),
+        };
+    }
+    Ok(Some(Similarity::new(worth, stats.average())))
 }
 
 /// The first words of a field from `lower` to `upper`.
@@ -158,91 +211,6 @@ fn between(
         }
     }
     Ok(found.into_iter().take(limit).map(|word| Term::from_field_text(field, &word)).collect())
-}
-
-/// Where any of some words stand in the documents of a segment.
-pub(super) struct Words {
-    postings: Vec<SegmentPostings>,
-    /// Those that are at the current document.
-    here: Vec<usize>,
-    /// The others, by the document they are at.
-    ahead: BinaryHeap<Reverse<(DocId, usize)>>,
-    doc: DocId,
-}
-
-impl Words {
-    pub fn open(segment: &SegmentReader, terms: &[Term]) -> tantivy::Result<Self> {
-        let mut postings = Vec::with_capacity(terms.len());
-        for term in terms {
-            let inverted = segment.inverted_index(term.field())?;
-            postings.extend(inverted.read_postings(term, IndexRecordOption::WithFreqsAndPositions)?);
-        }
-        let ahead = postings.iter().enumerate().map(|(n, postings)| Reverse((postings.doc(), n)));
-        let mut words = Self { ahead: ahead.collect(), postings, here: Vec::new(), doc: 0 };
-        words.settle();
-        Ok(words)
-    }
-
-    /// How many documents hold any of the words, at most.
-    pub fn size(&self) -> u32 {
-        self.postings.iter().fold(0, |sum, postings| sum.saturating_add(postings.doc_freq()))
-    }
-
-    /// The first document at or after `target`, never one before the
-    /// current one.
-    pub fn seek_to(&mut self, target: DocId) -> DocId {
-        if self.doc >= target {
-            return self.doc;
-        }
-        if let [only] = &mut self.postings[..] {
-            self.doc = catch_up(only, target);
-            return self.doc;
-        }
-        while let Some(n) = self.here.pop() {
-            self.move_to(n, target);
-        }
-        while let Some(&Reverse((doc, n))) = self.ahead.peek()
-            && doc < target
-        {
-            self.ahead.pop();
-            self.move_to(n, target);
-        }
-        self.settle();
-        self.doc
-    }
-
-    fn move_to(&mut self, n: usize, target: DocId) {
-        let doc = catch_up(&mut self.postings[n], target);
-        if doc != TERMINATED {
-            self.ahead.push(Reverse((doc, n)));
-        }
-    }
-
-    fn settle(&mut self) {
-        self.doc = self.ahead.peek().map_or(TERMINATED, |Reverse((doc, _))| *doc);
-        while let Some(&Reverse((doc, n))) = self.ahead.peek()
-            && doc == self.doc
-        {
-            self.ahead.pop();
-            self.here.push(n);
-        }
-    }
-
-    /// How often the words occur in the current document.
-    pub fn frequency(&self) -> u32 {
-        self.here.iter().map(|n| self.postings[*n].term_freq()).sum()
-    }
-
-    /// Where, in order.
-    pub fn positions(&mut self, out: &mut Vec<u32>) {
-        out.clear();
-        for n in &self.here {
-            self.postings[*n].append_positions_with_offset(0, out);
-        }
-        if self.here.len() > 1 {
-            out.sort_unstable();
-        }
-    }
 }
 
 /// The first document at or after `target` that all have.
@@ -312,6 +280,11 @@ pub(super) trait Shape: Debug + Clone + Send + Sync + 'static {
     fn typed<'a>(&'a self, visitor: &mut dyn FnMut(&'a Term, bool));
 
     fn open(&self, segment: &SegmentReader) -> tantivy::Result<Box<dyn Pattern>>;
+
+    /// How long the documents are.
+    fn lengths(&self, segment: &SegmentReader, field: Field) -> tantivy::Result<FieldNormReader> {
+        lengths(segment, field)
+    }
 
     /// What a resolved shape is worth, if not as much as all its words.
     fn similarity(&self, _: &Segments<'_>) -> tantivy::Result<Option<Similarity>> {
@@ -386,7 +359,7 @@ impl<S: Shape> PositionalWeight<S> {
             None => Ranked::Same(boost),
             Some(Rank::Closeness) => Ranked::Closeness(boost),
             Some(Rank::Words(field, similarity)) => {
-                Ranked::Words(similarity.clone(), lengths(segment, *field)?, boost)
+                Ranked::Words(similarity.clone(), self.shape.lengths(segment, *field)?, boost)
             }
         };
         let mut pattern = self.shape.open(segment)?;

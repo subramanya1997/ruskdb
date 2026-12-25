@@ -23,6 +23,7 @@ use crate::nested::{Level, Objects};
 use crate::ranges::ip_at;
 use crate::scripted::{Made, Tally};
 use crate::series::{Dimensions, Identity};
+use crate::shingles::Shingled;
 use crate::synthetic::{Form, Keep, forms};
 use crate::values::Scalar;
 use crate::vectors::{self, DocVector, Taken};
@@ -191,6 +192,9 @@ pub(crate) struct Frame<'a> {
     words: HashSet<(Field, Box<str>)>,
     /// The fields with words among those that are [inspected](Inspected).
     pub(crate) worded: HashSet<Field>,
+    /// How many words each value has of fields that [count](Shingled) their
+    /// shingles, by the number of the field. Only where nothing else tells.
+    values: BTreeMap<usize, Vec<u64>>,
     /// By the number of the field.
     features: Vec<(usize, features::Found)>,
 }
@@ -205,6 +209,7 @@ impl<'a> Frame<'a> {
             counts,
             words: HashSet::new(),
             worded: HashSet::new(),
+            values: BTreeMap::new(),
             features: Vec::new(),
         }
     }
@@ -260,6 +265,30 @@ impl<'a> Frame<'a> {
         self.doc.add_pre_tokenized_text(field, PreTokenizedString { text: String::new(), tokens });
     }
 
+    /// Counts the words of a text that comes after those the field has.
+    fn count_words(&mut self, number: usize, field: Field, text: &str, shingled: &Shingled) {
+        let (doc, counted) = (&self.doc, self.values.entry(number));
+        let counted = counted.or_insert_with(|| words_of_each(doc, field, shingled));
+        counted.push(shingled.analyzer.count_words(text) as u64);
+    }
+
+    /// Counts the words of the texts that this is about to get from the field
+    /// `from` of another object.
+    pub(crate) fn carry_counts(&mut self, number: usize, other: &Frame<'_>, from: usize) {
+        let mapped = &self.mapper.fields[number];
+        let Some(shingled) = mapped.shingled.as_ref().filter(|_| other.counts[from] > 0) else { return };
+        if shingled.lengths && self.counts[number] == 0 && other.counts[from] == 1 {
+            return;
+        }
+        let more = match other.values.get(&from) {
+            Some(counted) => counted.clone(),
+            None => words_of_each(&other.doc, other.mapper.fields[from].field, shingled),
+        };
+        let doc = &self.doc;
+        let counted = self.values.entry(number);
+        counted.or_insert_with(|| words_of_each(doc, mapped.field, shingled)).extend(more);
+    }
+
     /// Adds what is known once all values have been read: the features, and
     /// which fields have a value.
     fn finish(&mut self) {
@@ -273,6 +302,12 @@ impl<'a> Frame<'a> {
                     }
                 }
             }
+            for (number, values) in &self.values {
+                let field = &self.mapper.fields[*number];
+                for told in field.shingled.iter().flat_map(|shingled| shingled.told(&field.name, values)) {
+                    self.doc.add_text(system.field_names, told);
+                }
+            }
             for (number, _) in features.iter().filter(|(_, found)| found.is_there()) {
                 self.doc.add_text(system.field_names, &self.mapper.features[*number].name);
             }
@@ -283,6 +318,12 @@ impl<'a> Frame<'a> {
             }
         }
     }
+}
+
+/// How many words each of the texts has that a field has so far.
+fn words_of_each(doc: &TantivyDocument, field: Field, shingled: &Shingled) -> Vec<u64> {
+    let texts = doc.get_all(field).filter_map(|value| value.as_str());
+    texts.map(|text| shingled.analyzer.count_words(text) as u64).collect()
 }
 
 /// What is known so far of the document being read.
@@ -1351,6 +1392,11 @@ impl DocMapper {
             {
                 let why = too_long(&mapped.name, word);
                 return Err(unreadable(&mapped.name, mapped.kind, draft.id, value, why));
+            }
+            if let Some(shingled) = &mapped.shingled
+                && (draft.here.counts[number] > 0 || !shingled.lengths)
+            {
+                draft.here.count_words(number, field, word, shingled);
             }
             if let Some(inspected) = &mapped.inspected {
                 draft.here.add_words(field, word, inspected);

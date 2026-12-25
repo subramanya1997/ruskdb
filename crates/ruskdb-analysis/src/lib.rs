@@ -246,6 +246,17 @@ impl Analyzer {
         words
     }
 
+    /// How many words an index stores of `text`.
+    pub fn count_words(&self, text: &str) -> usize {
+        let inner = &self.0;
+        let is_plain = inner.parts.char_filters.is_empty()
+            && !inner.drops_empty
+            && inner.indexed.iter().all(|filter| filter.only_respells());
+        // Whatever its letters become, such a word is not too long.
+        let counted = || inner.parts.tokenizer.part.count(text, MAX_TOKEN_BYTES / 4);
+        is_plain.then(counted).flatten().unwrap_or_else(|| self.words(text).len())
+    }
+
     /// Those that an index takes. An empty text may be a word: where a value
     /// is kept whole, or where a filter has taken every letter.
     fn kept(&self, tokens: Tokens) -> Vec<Token> {
@@ -286,6 +297,11 @@ impl Analyzer {
     /// True when every value becomes one token at most.
     pub fn single_word(&self) -> bool {
         self.single_position() && self.0.indexed.iter().all(|filter| filter.adds_none())
+    }
+
+    /// True when no word of a text is dropped or made into several.
+    pub fn keeps_each_word(&self) -> bool {
+        self.0.indexed.iter().all(|filter| filter.keeps_each())
     }
 
     /// What the final filter adds to the words, if it is one an index

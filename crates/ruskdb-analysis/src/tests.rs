@@ -419,6 +419,30 @@ fn several_values_and_every_step() {
 
 /// A short request must not be able to use up the memory of a node.
 #[test]
+fn words_are_counted_without_being_made() {
+    let r = registry(json!({
+        "filter": { "own_stop": { "type": "stop", "stopwords": ["the"] },
+                    "pairs": { "type": "shingle" } },
+        "char_filter": { "joins": { "type": "mapping", "mappings": ["- => "] } },
+        "analyzer": {
+            "pairs": { "tokenizer": "standard", "filter": ["lowercase", "asciifolding", "pairs"] },
+            "spaced": { "tokenizer": "whitespace", "filter": ["uppercase"] },
+            "stopped": { "tokenizer": "standard", "filter": ["lowercase", "own_stop"] },
+            "joined": { "tokenizer": "standard", "char_filter": ["joins"] },
+        },
+    }));
+    let long = format!("a {} b", "word".repeat(100));
+    let wide = format!("a {} b", "\u{0130}".repeat(120));
+    let texts = ["", " , ", "The 3/4-in. brass T-fitting", "\u{65e5}\u{672c} caf\u{e9}", &long, &wide];
+    for analyzer in ["standard", "pairs", "spaced", "stopped", "joined"] {
+        let analyzer = r.analyzer(analyzer).unwrap();
+        for text in texts {
+            assert_eq!(analyzer.count_words(text), analyzer.words(text).len(), "{text}");
+        }
+    }
+}
+
+#[test]
 fn a_flood_of_tokens_is_refused() {
     let r = Registry::for_requests(&AnalysisConfig::default(), GramLimits { ngram: 100_000, shingle: 3 })
         .unwrap();

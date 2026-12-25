@@ -52,6 +52,21 @@ async fn searches_through_aliases_find_what_they_let_through() {
     let hits = api.ok("POST", "/first/_search", search).await["hits"].clone();
     assert_eq!((&hits["total"]["value"], &hits["max_score"]), (&json!(1), &direct));
 
+    // A filter may call a script that is kept, also in a template.
+    let source = json!({ "lang": "painless", "source": "doc['n'].value == params.n" });
+    api.ok("PUT", "/_scripts/has", json!({ "script": source })).await;
+    let called =
+        |id: &str| json!({ "filter": { "script": { "script": { "id": id, "params": { "n": 2 } } } } });
+    api.ok("PUT", "/a/_alias/called", called("has")).await;
+    assert_eq!(api.found("/called/_search").await, ["a/2"]);
+    let template =
+        |id: &str| json!({ "index_patterns": ["t-*"], "template": { "aliases": { "ts": called(id) } } });
+    api.ok("PUT", "/_index_template/t", template("has")).await;
+    for (path, body) in [("/a/_alias/other", called("none")), ("/_index_template/u", template("none"))] {
+        let (status, _, reason) = api.refused("PUT", path, body).await;
+        assert!(status == 400 || status == 404, "{path}: {status} {reason}");
+    }
+
     // The answer to the same request changes with the alias.
     api.ok("PUT", "/a/_alias/one", json!({ "filter": { "term": { "n": 2 } } })).await;
     assert_eq!(api.found("/one/_search").await, ["a/2"]);

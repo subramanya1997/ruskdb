@@ -10,7 +10,7 @@ use std::collections::{BTreeSet, BinaryHeap, HashMap};
 use std::ops::Bound;
 use std::sync::Arc;
 
-use ruskdb_analysis::{Analyzer, Piece};
+use ruskdb_analysis::Analyzer;
 use ruskdb_common::{FieldType, Problem, Result};
 use ruskdb_script::{Asked, Context};
 use serde_json::{Map, Value};
@@ -18,15 +18,19 @@ use tantivy::query::{EmptyQuery, Query};
 use tantivy::schema::{Field, Schema};
 use tantivy::{Score, SegmentReader, TantivyError, Term};
 
-use super::automaton::{DEFAULT_STATES, prefix, states_of, wildcard};
+use super::automaton::{DEFAULT_STATES, between, prefix, states_of, wildcard};
 use super::constant::no_match;
 use super::full_text::{Typed, Way};
 use super::options::{Fuzziness, Options, failed_to_create, illegal, not_yet, one_field, token, unreadable};
-use super::positions::{Pattern, PositionalQuery, Shape, TooMany, Wanted, Words};
+use super::places::{Detail, Words};
+use super::positions::{Pattern, PositionalQuery, Shape, TooMany, Wanted, worth};
 use super::regexp::Flags;
+use super::shingles::Made;
+use super::similarity::Similarity;
 use super::stretches::{Finder, Found, Needs, Stretch};
 use super::term_level::outside_of_operators;
 use super::term_level::reach_options;
+use super::typed_shingles::{Run, Start, runs};
 use super::{Building, MAX_CLAUSES};
 use crate::fuzzy::{Near, Reach};
 use crate::scripts::Ready;
@@ -61,6 +65,8 @@ enum Source {
     Repeated(Box<Source>, usize),
     /// With so many places in front of it, where words were left out.
     After(Box<Source>, u32),
+    /// Words side by side that a field with shingles has as fewer words.
+    Joined(Box<Source>, Joined),
     /// With at most so many places between its parts.
     Close(Box<Source>, i32),
     /// Those for which there is, or is not, one of the others.
@@ -72,6 +78,16 @@ enum Source {
     },
     /// Those a script takes.
     Checked(Box<Source>, Ready),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct Joined {
+    /// How far into the first of them its own first word is.
+    lead: u32,
+    tokens: u32,
+    fewest: u32,
+    /// How far the last one goes on in the text.
+    beyond: u32,
 }
 
 impl Source {
@@ -90,6 +106,7 @@ impl Source {
             Self::Repeated(source, times) => format!("REPEAT({},{times})", source.text()),
             Self::After(source, places) => format!("EXTEND({},{places},0)", source.text()),
             Self::Close(source, gaps) => format!("MAXGAPS/{gaps}({})", source.text()),
+            Self::Joined(source, _) => source.text(),
             Self::Checked(source, script) => {
                 format!("FILTER({})({})", script.script().source(), source.text())
             }
@@ -116,13 +133,14 @@ impl Source {
 
     fn field(&self) -> Option<Field> {
         match self {
-            Self::Words(Wanted::These(terms)) => terms.first().map(Term::field),
-            Self::Words(Wanted::Like { field, .. } | Wanted::Between { field, .. }) => Some(*field),
-            Self::Words(Wanted::Near(near)) => Some(near.term.field()),
+            Self::Words(words) => words.field(),
             Self::Ordered(all) | Self::Adjacent(all) | Self::Unordered(all) | Self::Any(all) => {
                 all.iter().find_map(Self::field)
             }
-            Self::Repeated(source, _) | Self::After(source, _) | Self::Close(source, _) => source.field(),
+            Self::Repeated(source, _)
+            | Self::After(source, _)
+            | Self::Close(source, _)
+            | Self::Joined(source, _) => source.field(),
             Self::Filtered { source, .. } | Self::Checked(source, _) => source.field(),
         }
     }
@@ -148,15 +166,39 @@ impl Source {
 
     /// Any of these ways to write something.
     fn any_way(ways: Vec<Way>) -> Result<Self> {
-        let spelled = |way: Way| {
-            let mut next = 0;
-            let word = |(at, words)| {
-                let gap = at - std::mem::replace(&mut next, at + 1);
-                Self::Words(words).after(gap as u32)
-            };
-            Self::adjacent(way.into_iter().map(word).collect())
+        Ok(Self::any(ways.into_iter().map(Self::spelled).collect::<Result<_>>()?))
+    }
+
+    fn spelled(way: Way) -> Result<Self> {
+        let mut next = 0;
+        let word = |(at, words)| {
+            let gap = at - std::mem::replace(&mut next, at + 1);
+            Self::Words(words).after(gap as u32)
         };
-        Ok(Self::any(ways.into_iter().map(spelled).collect::<Result<_>>()?))
+        Self::adjacent(way.into_iter().map(word).collect())
+    }
+
+    /// Words side by side, as any number of words that a field with shingles
+    /// has for them.
+    fn run(run: Run) -> Result<Self> {
+        let (Some((first, _)), Some((last, _))) = (run.words.first(), run.words.last()) else {
+            return Ok(Self::nothing());
+        };
+        let (lead, length) = (*first, last + 1);
+        if (lead, run.fewest, &run.tokens[..]) == (0, length, &[length]) {
+            return Self::spelled(run.words);
+        }
+        let words = Self::spelled(run.words.into_iter().map(|(at, words)| (at - lead, words)).collect())?;
+        let each = run.tokens.into_iter().map(|tokens| {
+            let joined = Joined {
+                lead: lead as u32,
+                tokens: tokens as u32,
+                fewest: run.fewest as u32,
+                beyond: length.saturating_sub(tokens) as u32,
+            };
+            Self::Joined(Box::new(words.clone()), joined)
+        });
+        Ok(Self::any(each.collect()))
     }
 
     fn ordered(sources: Vec<Source>) -> Self {
@@ -240,12 +282,18 @@ impl Source {
     /// the one that also fulfils what else is asked of it. Ways that take up
     /// one place need no telling apart.
     fn ways(&self) -> Result<Vec<Source>> {
-        let (short, mut ways): (Vec<_>, Vec<_>) =
-            self.alternatives()?.into_iter().partition(|source| source.least() == 1);
+        let (short, mut ways): (Vec<_>, Vec<_>) = self.alternatives()?.into_iter().partition(Self::is_single);
         if !short.is_empty() {
             ways.insert(0, Self::any(short));
         }
         Ok(ways)
+    }
+
+    fn is_single(&self) -> bool {
+        match self {
+            Self::Joined(_, joined) => joined.tokens == 1,
+            source => source.least() == 1,
+        }
     }
 
     fn alternatives(&self) -> Result<Vec<Source>> {
@@ -275,6 +323,7 @@ impl Source {
             Self::Repeated(source, _)
             | Self::After(source, _)
             | Self::Close(source, _)
+            | Self::Joined(source, _)
             | Self::Checked(source, _) => source.size(),
             Self::Filtered { source, other, .. } => source.size() + other.size(),
         }
@@ -292,6 +341,7 @@ impl Source {
             | Self::Checked(source, _)
             | Self::Filtered { source, .. } => source.least(),
             Self::After(source, places) => source.least().saturating_add_unsigned(*places),
+            Self::Joined(_, joined) => joined.fewest as i32,
         }
     }
 
@@ -305,6 +355,7 @@ impl Source {
             Self::Repeated(source, _)
             | Self::After(source, _)
             | Self::Close(source, _)
+            | Self::Joined(source, _)
             | Self::Checked(source, _) => source.each_word(all, visit),
             Self::Filtered { source, other, .. } => {
                 source.each_word(all, visit);
@@ -328,6 +379,7 @@ impl Source {
             Self::Repeated(source, _)
             | Self::After(source, _)
             | Self::Close(source, _)
+            | Self::Joined(source, _)
             | Self::Checked(source, _) => source.each_mut(visit),
             Self::Filtered { source, other, .. } => {
                 source.each_mut(visit)?;
@@ -346,11 +398,29 @@ impl Source {
             Self::Repeated(source, _)
             | Self::After(source, _)
             | Self::Close(source, _)
+            | Self::Joined(source, _)
             | Self::Checked(source, _) => source.typed(visitor),
             Self::Filtered { source, other, .. } => {
                 source.typed(visitor);
                 other.typed(visitor);
             }
+        }
+    }
+
+    /// How far a stretch may go on in the text.
+    fn beyond(&self) -> u32 {
+        match self {
+            Self::Words(_) => 0,
+            Self::Joined(_, joined) => joined.beyond,
+            Self::Ordered(sources)
+            | Self::Adjacent(sources)
+            | Self::Unordered(sources)
+            | Self::Any(sources) => sources.iter().map(Self::beyond).max().unwrap_or(0),
+            Self::Repeated(source, _)
+            | Self::After(source, _)
+            | Self::Close(source, _)
+            | Self::Filtered { source, .. }
+            | Self::Checked(source, _) => source.beyond(),
         }
     }
 
@@ -367,8 +437,8 @@ impl Source {
         Ok(match self {
             Self::Words(wanted) => {
                 let words = open(wanted)?;
-                match wanted.terms().len() {
-                    0 | 1 => words,
+                match wanted {
+                    Wanted::These(terms) if terms.len() <= 1 => words,
                     _ => Finder::parts(Needs::All, vec![words], |mut found| {
                         let mut found = found.pop().unwrap_or_default();
                         found.dedup();
@@ -406,6 +476,14 @@ impl Source {
                         ..Stretch::new(one.start.saturating_sub(places), one.end)
                     };
                     found.into_iter().map(more).collect()
+                })
+            }
+            Self::Joined(source, joined) => {
+                let Joined { lead, tokens, .. } = *joined;
+                Finder::parts(Needs::All, vec![source.finder(segment, open)?], move |mut found| {
+                    let found = found.pop().unwrap_or_default().into_iter();
+                    let starts = found.filter_map(|one| one.start.checked_sub(lead));
+                    starts.map(|start| Stretch::new(start, start + tokens)).collect()
                 })
             }
             Self::Close(source, gaps) => {
@@ -573,6 +651,11 @@ impl Intervals {
         self.source.each_word(all, visit);
     }
 
+    /// How many words after a stretch may still belong to it.
+    pub fn beyond(&self) -> u32 {
+        self.source.beyond()
+    }
+
     /// Whether it stands for a phrase that can be written in several ways.
     pub fn is_phrase(&self) -> bool {
         self.field.is_some()
@@ -635,8 +718,19 @@ impl Shape for Intervals {
         self.source.typed(visitor);
     }
 
+    fn similarity(&self, segments: &Segments<'_>) -> tantivy::Result<Option<Similarity>> {
+        let Some(field) = self.field else { return Ok(None) };
+        let mut places = Vec::new();
+        self.each_word(true, &mut |words| {
+            if !places.contains(words) {
+                places.push(words.clone());
+            }
+        });
+        worth(segments, field, &places.iter().collect::<Vec<_>>())
+    }
+
     fn open(&self, segment: &SegmentReader) -> tantivy::Result<Box<dyn Pattern>> {
-        let mut open = |words: &Wanted| Ok(Finder::Words(Words::open(segment, words.terms())?));
+        let mut open = |words: &Wanted| Ok(Finder::Words(Words::open(segment, words, Detail::Places)?));
         let finder = self.source.finder(Some(segment), &mut open)?;
         if self.field.is_some() {
             return Ok(Found::boxed(finder, |_| 1.0));
@@ -729,7 +823,7 @@ impl Building<'_> {
             )));
         }
         self.no_part(&name, "intervals")?;
-        if !self.index.has_positions(field) {
+        if self.index.refuses_positions(&name, field) {
             let why = format!("Cannot create intervals over field [{name}] with no positions indexed");
             return Err(failed_to_create(why));
         }
@@ -748,8 +842,8 @@ impl Building<'_> {
                 let analyzer = self.named_analyzer(&options)?;
                 let found = match self.field_of(name, &options)? {
                     Some((name, field)) => {
-                        let pieces = self.pieces_of(&name, &text, analyzer.as_ref());
-                        Some(self.combined(self.of_text(field, pieces)?, gaps, ordered)?)
+                        let sources = self.of_text(&name, field, &text, analyzer.as_ref())?;
+                        Some(self.combined(sources, gaps, ordered)?)
                     }
                     None => None,
                 };
@@ -807,8 +901,39 @@ impl Building<'_> {
     }
 
     /// The words of a text, one source for each place.
-    fn of_text(&self, field: Field, pieces: Vec<Piece>) -> Result<Vec<Source>> {
-        self.in_places(self.typed(field, pieces, None, false)?)
+    fn of_text(
+        &self,
+        name: &str,
+        field: Field,
+        text: &str,
+        analyzer: Option<&Analyzer>,
+    ) -> Result<Vec<Source>> {
+        let steps = self.typed(name, field, self.pieces_of(name, text, analyzer), None, false)?;
+        let indexed = self.index.shingles(name);
+        let typed = match analyzer.filter(|_| !self.index.is_old()) {
+            Some(analyzer) => Made::of(analyzer.expansion()),
+            None => self.index.searched_shingles(name),
+        };
+        let single = |made: Option<Made>| made.is_none_or(|made| made.words);
+        if (typed.is_none() && single(indexed)) || !steps.iter().all(Typed::is_one_word) {
+            return self.in_places(steps);
+        }
+        let runs: Vec<Run> = match (typed, indexed) {
+            // An analyzer may leave several words as one.
+            (None, Some(made)) => steps.iter().map(|step| Start::of_step(field, step, made).into()).collect(),
+            (typed, indexed) => {
+                let end = self.end_of(name, text, analyzer, &steps);
+                runs(&steps, end, typed.unwrap_or(Made::WORDS), indexed.unwrap_or(Made::WORDS))
+            }
+        };
+        let mut out = Vec::with_capacity(runs.len());
+        let mut expected = runs.first().map_or(0, |first| first.at);
+        for run in runs {
+            let gap = run.at.saturating_sub(expected) as u32;
+            expected = run.at + run.tokens.first().unwrap_or(&1);
+            out.push(Source::run(run)?.after(gap));
+        }
+        Ok(out)
     }
 
     fn in_places(&self, typed: Vec<Typed>) -> Result<Vec<Source>> {
@@ -841,11 +966,17 @@ impl Building<'_> {
             Some(analyzer) => Ok(Analyzer::fold(analyzer, &text)),
             None => self.as_indexed(&name, text),
         };
-        let matcher = match kind {
-            "prefix" => {
-                let text = folded(text)?;
-                self.compile(states_of(&text), |effort| prefix(&text, false, effort))?
+        let beginnings = self.index.beginnings(&name);
+        let text = if kind == "prefix" { folded(text)? } else { text };
+        match self.index.shingles(&name) {
+            Some(made) if kind == "prefix" && text.contains(' ') => {
+                return self.begun_run(field, made, &text).map(Some);
             }
+            Some(_) if kind != "prefix" => self.whole_words(&name, kind, &text)?,
+            _ => {}
+        }
+        let matcher = match kind {
+            "prefix" => self.compile(states_of(&text), |effort| prefix(&text, false, effort))?,
             "wildcard" => {
                 let text = match &analyzer {
                     Some(_) => folded(text)?,
@@ -858,8 +989,11 @@ impl Building<'_> {
                 let text = folded(text)?;
                 let (same, _, swaps) = reach_options(&options.called("fuzzy"))?;
                 let reach = Reach { edits: fuzziness.edits(&text), same, swaps, ..Reach::edits(0) };
-                let near = Near { term: Term::from_field_text(field, &text), reach };
-                return Ok(Some(Source::Words(Wanted::Near(near))));
+                if beginnings.is_none() {
+                    let near = Near { term: Term::from_field_text(field, &text), reach };
+                    return Ok(Some(Source::Words(Wanted::Near(near))));
+                }
+                self.near_matcher(&text, reach)?
             }
             _ => {
                 let (lower, upper) = ends.expect("read above");
@@ -871,15 +1005,35 @@ impl Building<'_> {
                     })
                 };
                 let (lower, upper) = (fold(lower)?, fold(upper)?);
-                return Ok(Some(Source::Words(Wanted::Between { field, lower, upper, most: MAX_WORDS })));
+                if beginnings.is_none() {
+                    return Ok(Some(Source::Words(Wanted::Between { field, lower, upper, most: MAX_WORDS })));
+                }
+                let ends = (lower.as_ref().map(String::as_str), upper.as_ref().map(String::as_str));
+                self.compile(DEFAULT_STATES, |effort| between(ends.0, ends.1, effort))?
             }
         };
+        if let Some(beginnings) = beginnings {
+            let matcher = Arc::new(beginnings.among(matcher));
+            return Ok(Some(Source::Words(Wanted::Every { field, matcher, typed: Vec::new() })));
+        }
         Ok(Some(Source::Words(Wanted::Like {
             field,
             matcher: Arc::new(matcher),
             most: MAX_WORDS,
             too_many: TooMany::Refuse,
         })))
+    }
+
+    /// The shingles that begin with `text`, which has several words.
+    fn begun_run(&self, field: Field, made: Made, text: &str) -> Result<Source> {
+        let words: Vec<&str> = text.split(' ').take(made.sizes.max + 1).collect();
+        let Some((last, others)) = words.split_last().filter(|_| words.len() <= made.sizes.max) else {
+            return Ok(Source::nothing());
+        };
+        let word = |word: &&str| Wanted::These(vec![Term::from_field_text(field, word)]);
+        let mut words: Way = others.iter().map(word).enumerate().collect();
+        words.push((words.len(), self.beginning_of(field, &[last], MAX_WORDS)?));
+        Source::run(Run { at: 0, words, tokens: vec![1], fewest: 1 })
     }
 
     /// What is left of `source` after the filter of its rule.

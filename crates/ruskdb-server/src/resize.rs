@@ -105,7 +105,7 @@ impl Node {
         }
         check_not_console(target)?;
         ruskdb_split::DocMapper::new(&config)?;
-        self.check_aliases(&config, &aliases)?;
+        self.check_aliases(&config, &aliases).await?;
         // Seen through even if the caller goes away, so that nothing is left
         // lying about.
         let node = self.clone();

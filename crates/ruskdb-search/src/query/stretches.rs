@@ -3,7 +3,8 @@
 
 use tantivy::{DocId, Score, TERMINATED};
 
-use super::positions::{Pattern, Words, seek_all};
+use super::places::Words;
+use super::positions::{Pattern, seek_all};
 use crate::scripts::Run;
 
 /// A run of positions, up to but without `end`.

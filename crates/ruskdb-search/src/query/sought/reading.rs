@@ -492,7 +492,7 @@ impl<'a> Making<'a> {
                 [only] => Test::Is(self.number(only)),
                 terms => Test::AnyOf(terms.iter().map(|term| self.number(term)).collect()),
             },
-            Wanted::Like { matcher, .. } => Test::Like(matcher.clone()),
+            Wanted::Like { matcher, .. } | Wanted::Every { matcher, .. } => Test::Like(matcher.clone()),
             Wanted::Near(near) => Test::Near(near.clone()),
             Wanted::Between { lower, upper, .. } => Test::Between(lower.clone(), upper.clone()),
         }

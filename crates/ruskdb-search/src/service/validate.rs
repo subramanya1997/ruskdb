@@ -59,14 +59,14 @@ impl SearchService {
             looked_up => looked_up?,
         };
         let query = looked_up.as_ref().unwrap_or(query);
-        if parts.is_empty() {
-            // It has to make sense all the same.
-            let index = IndexConfig { name: "none".into(), ..IndexConfig::default() };
-            self.check_query(&index, query)?;
-        }
         let filters = parts.iter().filter_map(|part| part.filter.as_deref());
         let may_call = calls_stored_scripts(query) || filters.into_iter().any(calls_stored_scripts);
         let scripts = self.scripts_if(may_call).await?;
+        if parts.is_empty() {
+            // It has to make sense all the same.
+            let index = IndexConfig { name: "none".into(), ..IndexConfig::default() };
+            self.check_query(&index, query, &scripts)?;
+        }
         let mut validated = Vec::with_capacity(parts.len());
         for part in parts {
             let ctx = self.context(&part.manifest)?;

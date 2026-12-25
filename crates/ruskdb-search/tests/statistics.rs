@@ -397,6 +397,76 @@ async fn shingles_are_counted_in_all_splits() {
     }
 }
 
+/// No shingle begins in one value and ends in the next, and a field without
+/// lengths has shingles too. The scores are those of Elasticsearch 9.6.
+#[tokio::test(flavor = "multi_thread")]
+async fn shingles_end_with_the_value_they_are_in() {
+    let values = json!([
+        ["red apple", "green pear", "big"],
+        "red apple green pear",
+        ["red", "apple"],
+        ["big red apple tree", "", "red apple"],
+        ["pear"],
+        null,
+        "apple tree"
+    ]);
+    let doc = |(id, value): (usize, &Value)| json!({ "_id": id.to_string(), "title": value, "bare": value, "typed": value });
+    let docs: Vec<Value> = values.as_array().unwrap().iter().enumerate().map(doc).collect();
+    let field = |more: Value| {
+        let mut field = json!({ "type": "text", "analyzer": "pairs", "fields": {
+            "only": { "type": "text", "analyzer": "only" }
+        } });
+        for (option, value) in more.as_object().unwrap() {
+            field["fields"]["only"][option] = value.clone();
+            field[option] = value.clone();
+        }
+        field
+    };
+    let cluster = TestCluster::new();
+    for (name, size) in [("whole", 7), ("parts", 2)] {
+        let config = json!({ "name": name, "format": 3,
+            "analysis": {
+                "filter": {
+                    "pairs": { "type": "shingle", "max_shingle_size": 3 },
+                    "only": { "type": "shingle", "output_unigrams": false },
+                },
+                "analyzer": {
+                    "pairs": { "tokenizer": "standard", "filter": ["pairs"] },
+                    "only": { "tokenizer": "standard", "filter": ["only"] },
+                },
+            },
+            "mapping": { "properties": {
+                "title": field(json!({})),
+                "bare": field(json!({ "norms": false })),
+                "typed": { "type": "search_as_you_type" },
+            } },
+        });
+        cluster.create_index(serde_json::from_value::<IndexConfig>(config).unwrap()).await;
+        for docs in docs.chunks(size) {
+            cluster.ingest_docs(name, docs).await.unwrap();
+        }
+        let pairs = [("0", 0.388458), ("1", 0.3297), ("3", 0.419618)];
+        for (query, wanted) in [
+            (json!({ "match": { "title": "pear" } }), [("0", 0.728194), ("1", 0.787955), ("4", 1.045311)]),
+            (json!({ "match": { "title.only": "red apple" } }), pairs),
+            (json!({ "term": { "typed._2gram": "red apple" } }), pairs),
+            (json!({ "match": { "bare": "pear" } }), [("0", 1.045311), ("1", 1.045311), ("4", 1.045311)]),
+            (
+                json!({ "match": { "bare.only": "red apple" } }),
+                [("0", 0.472702), ("1", 0.472702), ("3", 0.589989)],
+            ),
+        ] {
+            let mut hits = found(&cluster.search(name, json!({ "query": query })).await.unwrap()).0;
+            hits.sort_by(|a, b| a.0.cmp(&b.0));
+            assert_eq!(hits.len(), wanted.len(), "{name} {query}");
+            for (hit, wanted) in hits.iter().zip(wanted) {
+                let same = hit.0 == wanted.0 && (hit.1 - wanted.1).abs() < 1e-5;
+                assert!(same, "{name} {query}: {hits:?} and not {wanted:?}");
+            }
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn aggregations_choose_words_among_all_splits() {
     let cluster = TestCluster::new();

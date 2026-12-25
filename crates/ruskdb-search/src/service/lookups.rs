@@ -16,6 +16,7 @@ use super::{Scope, SearchService};
 use crate::fetch::values_at;
 use crate::knn;
 use crate::query::lookups::{TermsLookup, asks_terms, terms_lookups};
+use crate::query::wrapper::has_wrapped;
 use crate::request::SourceFilter;
 use crate::response::Hit;
 
@@ -57,9 +58,10 @@ impl Taken {
     }
 }
 
-/// Whether there is anything to look up.
+/// Whether there is anything to look up, or a query that has to be taken out
+/// of its wrapper to know.
 pub(super) fn asks(dsl: &Value) -> bool {
-    knn::asks_lookup(dsl) || asks_terms(dsl)
+    has_wrapped(dsl) || knn::asks_lookup(dsl) || asks_terms(dsl)
 }
 
 impl SearchService {

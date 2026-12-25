@@ -157,6 +157,12 @@ async fn functions_change_scores() {
         body["query"] = json!({ "match": { "t": "red" } });
         check(&cluster, &json!({ "function_score": body }), &wanted).await;
     }
+    // What a function adds is worth nothing either.
+    let sum = json!({ "function_score": {
+        "query": { "match": { "t": "red" } }, "functions": few, "boost_mode": "sum", "min_score": 3,
+    } });
+    let nothing = json!({ "bool": { "must": sum, "boost": 0 } });
+    check(&cluster, &nothing, &[(0, 0.0)]).await;
 }
 
 async fn check(cluster: &TestCluster, query: &Value, wanted: &[(usize, f64)]) {
