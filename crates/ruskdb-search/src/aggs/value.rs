@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tantivy::columnar::MonotonicallyMappableToU64;
 
-use super::decimal::Decimal;
+use crate::decimal::Decimal;
 
 /// How a column holds its values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

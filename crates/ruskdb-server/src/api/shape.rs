@@ -107,8 +107,8 @@ impl Shape {
             false => None,
         };
         let mut node = tree::parse(traced.as_deref().unwrap_or(body))?;
-        // Errors are told in full.
-        if self.filters() && !failed {
+        // Errors are told in full, unless they are but a line of text.
+        if self.filters() && !(failed && tells_error(&node)) {
             if !self.includes.is_empty() {
                 node = Walk::along(&self.includes).keep(node, START).unwrap_or(Node::Object(Vec::new()));
             }
@@ -129,6 +129,12 @@ impl Shape {
         }
         Some(out)
     }
+}
+
+/// Whether a response is about an error, and not about what was not found.
+fn tells_error(node: &Node<'_>) -> bool {
+    let Node::Object(fields) = node else { return false };
+    fields.iter().any(|(key, value)| tree::name(key) == "error" && matches!(value, Node::Object(_)))
 }
 
 /// How far into which path.
@@ -377,6 +383,20 @@ mod tests {
             ("hits.**,-**.hits,-**.value,took", r#"{"took":1}"#),
         ] {
             assert_eq!(shaped(&format!("filter_path={paths}"), body), wanted, "{paths}");
+        }
+    }
+
+    #[test]
+    fn only_errors_are_told_in_full() {
+        let shape = Shape::of(Some("filter_path=status,found"), &HeaderMap::new()).unwrap().unwrap();
+        let error = r#"{"error":{"type":"a"},"status":404}"#;
+        assert_eq!(shape.apply(error, true).unwrap(), error);
+        for (body, wanted) in [
+            (r#"{"_index":"i","_id":"1","found":false}"#, r#"{"found":false}"#),
+            (r#"{"error":"alias [a] missing","status":404}"#, r#"{"status":404}"#),
+            ("{}", "{}"),
+        ] {
+            assert_eq!(shape.apply(body, true).unwrap(), wanted, "{body}");
         }
     }
 

@@ -820,6 +820,13 @@ impl SearchService {
         }
         let mut boosts: Vec<(String, f32)> = Vec::new();
         for (name, boost) in &request.indices_boost {
+            // `ignore_unavailable` does not excuse this.
+            if in_another_cluster(name) {
+                return Err(Error::invalid(format!(
+                    "Cross-cluster calls are not supported in this context but remote indices were \
+                     requested: [{name}]"
+                )));
+            }
             for target in self.resolve(Scope { expression: name, expand }).await? {
                 // Also tells of a name that nothing has.
                 let staleness = self.inner.config.manifest_staleness;
@@ -889,3 +896,10 @@ impl SearchService {
 
 /// Times the reader of a split is opened again because the mapping has grown.
 const MAX_REOPENINGS: usize = 8;
+
+/// Whether `name` is `cluster:index`. In `index::part` and in names with
+/// dates, colons mean something else.
+fn in_another_cluster(name: &str) -> bool {
+    let split = name.split_once(':').filter(|_| !name.contains('<'));
+    split.is_some_and(|(cluster, rest)| !cluster.is_empty() && !rest.starts_with(':'))
+}
