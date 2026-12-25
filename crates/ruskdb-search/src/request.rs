@@ -177,7 +177,12 @@ pub struct SearchRequest {
     pub highlight: Option<crate::highlight::HighlightSpec>,
     /// Whether to return what is known about a document besides its JSON.
     pub about: bool,
+    /// Groups the search is to be counted in.
+    pub groups: Vec<String>,
 }
+
+/// Groups one search can be counted in.
+const MAX_GROUPS: usize = 32;
 
 impl Default for SearchRequest {
     fn default() -> Self {
@@ -192,6 +197,7 @@ impl Default for SearchRequest {
             track_total: TrackTotal::Exact,
             highlight: None,
             about: false,
+            groups: Vec::new(),
         }
     }
 }
@@ -233,6 +239,15 @@ impl SearchRequest {
                     }
                 }
                 "highlight" => request.highlight = Some(crate::highlight::HighlightSpec::from_json(value)?),
+                "stats" => {
+                    let names = value.as_array().filter(|names| names.len() <= MAX_GROUPS);
+                    let names = names.and_then(|names| {
+                        names.iter().map(|name| name.as_str().map(str::to_string)).collect()
+                    });
+                    request.groups = names.ok_or_else(|| {
+                        bad(format!("[stats] must be a list of at most {MAX_GROUPS} names"))
+                    })?;
+                }
                 "timeout" | "version" | "explain" => {}
                 other => return Err(bad(format!("unsupported search option [{other}]"))),
             }

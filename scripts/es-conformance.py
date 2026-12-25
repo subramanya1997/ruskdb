@@ -659,8 +659,12 @@ class Run:
             for name in ask("GET", "/_template").parsed or {}:
                 if not name.startswith("."):
                     ask("DELETE", "/_template/" + urllib.parse.quote(name, safe=""))
-        if "put_settings" in used:
-            reset = json.dumps({"persistent": {"*": None}, "transient": {"*": None}})
+        if "put_settings" in used or not used:
+            persistent = {"*": None}
+            if self.options.plain_wipe:
+                # As the test clusters of Elasticsearch are started.
+                persistent["action.destructive_requires_name"] = False
+            reset = json.dumps({"persistent": persistent, "transient": {"*": None}})
             ask("PUT", "/_cluster/settings", reset, {"Content-Type": "application/json"})
         if "synonym" in used:
             for row in (ask("GET", "/_synonyms?size=1000").parsed or {}).get("results", []):

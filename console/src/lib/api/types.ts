@@ -14,24 +14,25 @@ export interface NodeInfo {
   version: { number: string };
 }
 
+/** Counts are missing, and there is an error, if the index is damaged. */
 export interface IndexSummary {
   index: string;
-  "docs.count": string;
-  "store.size": string;
-  splits: string;
+  health: "green" | "yellow" | "red";
+  "docs.count": string | null;
+  "store.size": string | null;
+  splits: string | null;
+  error: string | null;
 }
 
 export interface IndexDefinition {
   mappings: { properties: Properties };
-  settings: { timestamp_field: string | null };
+  settings: { index: { timestamp_field?: string } };
 }
 
 export interface IndexStats {
-  index: string;
-  manifest_version: number;
   docs: { count: number };
   store: { size_in_bytes: number };
-  splits: { count: number; retired: number };
+  segments: { count: number };
 }
 
 export interface StorageStats {

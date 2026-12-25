@@ -133,9 +133,9 @@ fn read_content(value: &Value) -> Result<Content> {
     Ok(content)
 }
 
-fn managed(name: &str, key: &str) -> Error {
-    let property = key.trim_end_matches("_millis");
-    invalid_template(name, format!("provided a template property which is managed by the system: {property}"))
+fn managed(key: &str) -> Error {
+    let reason = format!("Provided a template property which is managed by the system: {key}");
+    Problem::bad("action_request_validation_exception", failed_validation(&[reason])).into()
 }
 
 fn read_index_template(name: &str, body: &Map<String, Value>) -> Result<IndexTemplate> {
@@ -161,8 +161,16 @@ fn read_index_template(name: &str, body: &Map<String, Value>) -> Result<IndexTem
                 template.ignore_missing_component_templates = Some(read.names()?);
             }
             "deprecated" => template.deprecated = Some(read.boolean()?),
+            "registry_installed" => {
+                let reason = "[registry_installed] is a system-managed field and cannot be set by a user";
+                return Err(Error::invalid(reason));
+            }
             "data_stream" => return Err(Error::invalid("[data_stream] in a template is not supported yet")),
-            "created_date_millis" | "modified_date_millis" => return Err(managed(name, key)),
+            "created_date_millis" | "modified_date_millis" => {
+                let property = key.trim_end_matches("_millis");
+                let why = format!("provided a template property which is managed by the system: {property}");
+                return Err(invalid_template(name, why));
+            }
             _ => return Err(read.unknown(&["created_date_millis", "modified_date_millis"])),
         }
     }
@@ -173,7 +181,7 @@ fn read_index_template(name: &str, body: &Map<String, Value>) -> Result<IndexTem
     Ok(template)
 }
 
-fn read_component(name: &str, body: &Map<String, Value>) -> Result<ComponentTemplate> {
+fn read_component(body: &Map<String, Value>) -> Result<ComponentTemplate> {
     let mut template = ComponentTemplate::default();
     let mut content = None;
     for (key, value) in body {
@@ -183,7 +191,7 @@ fn read_component(name: &str, body: &Map<String, Value>) -> Result<ComponentTemp
             "version" => template.version = Some(read.integer()?),
             "_meta" => template.meta = Some(read.object()?),
             "deprecated" => template.deprecated = Some(read.boolean()?),
-            "created_date_millis" | "modified_date_millis" => return Err(managed(name, key)),
+            "created_date_millis" | "modified_date_millis" => return Err(managed(key)),
             _ => return Err(read.unknown(&["created_date_millis", "modified_date_millis"])),
         }
     }
@@ -317,7 +325,7 @@ pub(super) async fn put_component_template(
     Query(params): Query<Params>,
     body: Bytes,
 ) -> ApiResult {
-    let template = read_component(&name, &body_of(&body)?)?;
+    let template = read_component(&body_of(&body)?)?;
     node.put_component_template(&name, template, flag(&params, "create")).await?;
     acknowledged()
 }
