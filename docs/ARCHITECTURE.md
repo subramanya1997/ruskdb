@@ -596,6 +596,8 @@ are analyzed again. What to look for is read from the built query
   nothing here, but clients rely on being told. A fragment ends with its own
   value. In Elasticsearch it goes on into the next one if a better fragment
   of a later value was written before it.
+  It marks what a `script_score` around a phrase has found, which
+  Elasticsearch does not.
 
 The rules for sentences and words are those of Java, which Elasticsearch
 uses. A text is gone through once, from the front to the back, however many

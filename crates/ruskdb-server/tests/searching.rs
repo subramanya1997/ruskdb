@@ -1524,6 +1524,47 @@ async fn what_all_documents_have_is_shown_only_where_nothing_matches() {
     assert!(status == 400 && why.starts_with("the field [c] should be indexed with term vector"), "{answer}");
 }
 
+/// A clause that excludes documents counts for what is marked, unless it is
+/// about a field whose words are only looked for, not looked up.
+#[tokio::test]
+async fn nothing_is_marked_in_what_a_query_excludes() {
+    let api = Api::new();
+    let properties = json!({
+        "t": { "type": "text" }, "v": { "type": "text", "term_vector": "with_positions_offsets" },
+        "k": { "type": "keyword" }, "n": { "type": "integer" }
+    });
+    api.create("a", mapping(properties)).await;
+    let doc = |k: &str, n: i32| json!({ "t": "red fox", "v": "red fox", "k": k, "n": n });
+    api.fill("a", &[vec![doc("yes", 0), doc("no", 1)]]).await;
+    let marked = async |field: &str, excluded: Value| {
+        let fox = json!({ "match": { field: "fox" } });
+        let query = json!({ "bool": { "must": fox, "must_not": excluded } });
+        let highlight = json!({ "fields": { field: { "highlight_query": query } } });
+        let body = json!({ "highlight": highlight, "sort": "n" });
+        let answer = api.search("/a/_search", body).await;
+        hits(&answer).iter().map(|hit| hit.get("highlight").is_some()).collect::<Vec<_>>()
+    };
+    for field in ["t", "v"] {
+        for excluded in [
+            json!({ "term": { "k": "yes" } }),
+            json!({ "range": { "n": { "lt": 1 } } }),
+            json!({ "bool": { "must": [{ "prefix": { "k": "y" } }, { "exists": { "field": "t" } }] } }),
+        ] {
+            assert_eq!(marked(field, excluded.clone()).await, [false, true], "{field}: {excluded}");
+        }
+        assert_eq!(marked(field, json!({ "match_all": {} })).await, [false, false], "{field}");
+        let red = json!({ "match": { field: "red" } });
+        let either = json!({ "bool": { "should": [red, { "term": { "k": "yes" } }] } });
+        assert_eq!(marked(field, either).await, [false, field == "t"], "{field}");
+        let not = json!({ "bool": { "must_not": red } });
+        assert_eq!(marked(field, not).await, [field == "v"; 2], "{field}");
+        let own = [red, json!({ "prefix": { field: "re" } })];
+        for excluded in own {
+            assert_eq!(marked(field, excluded.clone()).await, [field == "t"; 2], "{field}: {excluded}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn an_index_that_cannot_be_highlighted_fails_alone() {
     let api = with_marks(60).await;
