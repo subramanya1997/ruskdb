@@ -475,6 +475,28 @@ In a cluster, the node receiving the request assigns each split to a searcher
 by rendezvous hashing on the split id, so the same split lands on the same
 node and finds a warm cache.
 
+### Highlighting
+
+Nothing is kept in the index for it: the values of the hits that are shown
+are analyzed again. What to look for is read from the built query
+(`query/sought.rs`), so every clause marks the words that it finds, and
+`highlight/` cuts the text around them.
+
+- `unified`, the default, cuts at the ends of sentences and shows the best
+  five fragments in the order of the text. It marks what made the document
+  match: a phrase as one, and nothing of a clause that does not match as a
+  whole.
+- `plain` marks every word by itself and cuts after so many characters.
+- `fvh` puts the matches in the middle of a fragment. It is refused for
+  fields without `term_vector: with_positions_offsets`. The option stores
+  nothing here, but clients rely on being told.
+
+The rules for sentences and words are those of Java, which Elasticsearch
+uses. A text is gone through once, from the front to the back, however many
+fragments it has. The work that all hits of an index may take together is
+limited, and so is the length of a value
+(`index.highlight.max_analyzed_offset`).
+
 ### Compaction
 
 Fresh splits are small and numerous. A background compactor merges them in
