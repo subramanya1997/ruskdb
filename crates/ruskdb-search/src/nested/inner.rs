@@ -1,6 +1,8 @@
 //! `inner_hits` of `nested`: which of the objects in a hit matched.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use ruskdb_common::{Error, Problem, Result};
@@ -278,38 +280,54 @@ impl Source {
 }
 
 /// What is left of `path` within `outer`: nothing if they are the same.
-fn rest_of<'a>(path: &'a str, outer: &str) -> Option<&'a str> {
+pub(crate) fn rest_of<'a>(path: &'a str, outer: &str) -> Option<&'a str> {
     let rest = path.strip_prefix(outer)?;
     if rest.is_empty() { Some(rest) } else { rest.strip_prefix('.') }
 }
 
-/// One of the objects that indexing makes of what is at `path`, by its
-/// number among them.
+/// One of the objects at `path`, by its number among them.
 fn nth_object(fields: &Map<String, Value>, path: &str, number: u32) -> Option<Map<String, Value>> {
-    fn within(value: &Value, path: &str, left: &mut u32) -> Option<Map<String, Value>> {
+    let (mut left, mut found) = (number, None);
+    let _ = each_object(fields, path, &mut |object| {
+        if left == 0 {
+            found = Some(object.into_owned());
+            return ControlFlow::Break(());
+        }
+        left -= 1;
+        ControlFlow::Continue(())
+    });
+    found
+}
+
+/// Goes through the objects that indexing makes of what is at `path`, until
+/// `with` has seen enough.
+pub(crate) fn each_object<'v>(
+    fields: impl IntoIterator<Item = (&'v String, &'v Value)>,
+    path: &str,
+    with: &mut dyn FnMut(Cow<'v, Map<String, Value>>) -> ControlFlow<()>,
+) -> ControlFlow<()> {
+    fn within<'v>(
+        value: &'v Value,
+        path: &str,
+        with: &mut dyn FnMut(Cow<'v, Map<String, Value>>) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
         match value {
-            Value::Array(items) => items.iter().find_map(|item| within(item, path, left)),
-            Value::Object(object) if path.is_empty() => next(left).then(|| object.clone()),
-            Value::Object(object) => search(object, path, left),
-            _ => None,
+            Value::Array(items) => items.iter().try_for_each(|item| within(item, path, with)),
+            Value::Object(object) if path.is_empty() => with(Cow::Borrowed(object)),
+            Value::Object(object) => each_object(object, path, with),
+            _ => ControlFlow::Continue(()),
         }
     }
-    fn next(left: &mut u32) -> bool {
-        let is_it = *left == 0;
-        *left = left.wrapping_sub(1);
-        is_it
-    }
-    fn search(fields: &Map<String, Value>, path: &str, left: &mut u32) -> Option<Map<String, Value>> {
-        fields.iter().find_map(|(key, value)| {
-            if let Some(rest) = rest_of(path, key) {
-                return within(value, rest, left);
-            }
-            // `a.b` where `a` is what has the objects.
-            let rest = rest_of(key, path)?;
-            next(left).then(|| Map::from_iter([(rest.to_string(), value.clone())]))
-        })
-    }
-    search(fields, path, &mut { number })
+    fields.into_iter().try_for_each(|(key, value)| {
+        if let Some(rest) = rest_of(path, key) {
+            return within(value, rest, with);
+        }
+        // `a.b` where `a` is what has the objects.
+        match rest_of(key, path) {
+            Some(rest) => with(Cow::Owned(Map::from_iter([(rest.to_string(), value.clone())]))),
+            None => ControlFlow::Continue(()),
+        }
+    })
 }
 
 /// The object alone in a document, at the place where it was.

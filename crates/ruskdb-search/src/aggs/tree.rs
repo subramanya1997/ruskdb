@@ -12,7 +12,7 @@ use super::answer::{Answer, Answers, Finishing};
 use super::block::{Budget, Collector, Subs};
 use super::bucket::significant::Wanted;
 use super::meter::Meters;
-use super::options::{Options, closest, not_yet, refused, token, unparsable};
+use super::options::{Options, closest, refused, token, unparsable};
 use super::partial::Partial;
 use super::pipeline::Pipeline;
 use super::script::Scripted;
@@ -360,10 +360,6 @@ impl Level {
         self.aggs
             .iter()
             .map(|agg| {
-                // What it compares with is counted among documents.
-                if level.is_some() && agg.what.wanted().is_some() {
-                    return Err(not_yet(format!("[{}] of nested objects", agg.kind)));
-                }
                 let context = agg.what.context(binding)?;
                 let inside = Binding { ctx: context.as_ref().unwrap_or(binding.ctx), ..*binding };
                 Ok(BoundAgg {

@@ -4,8 +4,10 @@ use std::cell::OnceCell;
 use std::collections::BTreeMap;
 
 use ruskdb_split::MappedField;
-use serde_json::Value;
 use serde_json::value::RawValue;
+use serde_json::{Map, Value};
+
+use crate::nested::inner::rest_of;
 
 /// What is stored of a document.
 pub(crate) struct Held<'a> {
@@ -59,6 +61,12 @@ impl<'a> Document<'a> {
         }
     }
 
+    /// The fields that hold what is at `path`.
+    pub fn holding(&self, path: &str) -> impl Iterator<Item = (&String, &Value)> {
+        let holds = move |key: &str| rest_of(path, key).is_some() || rest_of(key, path).is_some();
+        self.parsed().keys().filter(move |key| holds(key)).map(|key| (key, self.value(key)))
+    }
+
     /// Every value at `path`, those in lists one by one.
     pub fn values(&self, path: &str) -> Vec<&Value> {
         let mut out = Vec::new();
@@ -74,6 +82,29 @@ impl<'a> Document<'a> {
     }
 }
 
+/// What to take values from: a document, or an object in one that is at a
+/// path. Either way they go by their full names.
+#[derive(Clone, Copy)]
+pub(crate) enum Part<'v> {
+    Whole(&'v Document<'v>),
+    Object(&'v str, &'v Map<String, Value>),
+}
+
+impl<'v> Part<'v> {
+    pub fn values(self, path: &str) -> Vec<&'v Value> {
+        match self {
+            Self::Whole(document) => document.values(path),
+            Self::Object(at, object) => {
+                let mut out = Vec::new();
+                if let Some(rest) = rest_of(path, at) {
+                    collect_from(object, rest, &mut out);
+                }
+                out
+            }
+        }
+    }
+}
+
 fn leaves<'v>(value: &'v Value, out: &mut Vec<&'v Value>) {
     match value {
         Value::Array(items) => items.iter().for_each(|item| leaves(item, out)),
@@ -84,17 +115,19 @@ fn leaves<'v>(value: &'v Value, out: &mut Vec<&'v Value>) {
 fn collect<'v>(value: &'v Value, path: &str, out: &mut Vec<&'v Value>) {
     match value {
         Value::Array(items) => items.iter().for_each(|item| collect(item, path, out)),
-        Value::Object(object) => {
-            if let Some(value) = object.get(path) {
-                leaves(value, out);
-            }
-            for (at, _) in path.match_indices('.') {
-                if let Some(value) = object.get(&path[..at]) {
-                    collect(value, &path[at + 1..], out);
-                }
-            }
-        }
+        Value::Object(object) => collect_from(object, path, out),
         _ => {}
+    }
+}
+
+fn collect_from<'v>(object: &'v Map<String, Value>, path: &str, out: &mut Vec<&'v Value>) {
+    if let Some(value) = object.get(path) {
+        leaves(value, out);
+    }
+    for (at, _) in path.match_indices('.') {
+        if let Some(value) = object.get(&path[..at]) {
+            collect(value, &path[at + 1..], out);
+        }
     }
 }
 
