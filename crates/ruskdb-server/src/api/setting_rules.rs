@@ -55,6 +55,7 @@ pub const RULES: &[Rule] = &[
     rule("mapping.array_objects.limit", "50000", Number(1), Always),
     rule("mapping.coerce", "true", Flag, WhenClosed),
     rule("mapping.depth.limit", "20", Number(1), Always),
+    rule("mapping.exclude_source_vectors", "true", Flag, Never),
     rule("mapping.field_name_length.ignore_dynamic_beyond_limit", "false", Flag, Always),
     rule("mapping.field_name_length.limit", "9223372036854775807", Long(1), Always),
     rule("mapping.ignore_malformed", "false", Flag, WhenClosed),

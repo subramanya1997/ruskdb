@@ -26,6 +26,7 @@ pub(crate) mod similarity;
 mod steps;
 mod stretches;
 mod term_level;
+mod vectors;
 mod word_stats;
 
 use std::cell::{Cell, RefCell};
@@ -41,14 +42,18 @@ use tantivy::query::{EmptyQuery, Query};
 use tantivy::schema::{Field, Schema};
 use tantivy::tokenizer::{TextAnalyzer, TokenizerManager};
 
-pub(crate) use self::constant::narrowed;
+pub(crate) use self::constant::{everything_scored, narrowed, no_match};
 use self::kinds::is_searched_by_pattern;
 use self::mishap::Mishap;
-pub(crate) use self::options::{Fuzziness, ON_SHARDS, scalar_text};
-use self::options::{Options, illegal, not_yet, token, unfit, unreadable};
-use self::pattern::boosted;
+pub(crate) use self::options::{
+    Fuzziness, ON_SHARDS, Options, illegal, not_yet, on_shard, scalar_text, unreadable,
+};
+use self::options::{token, unfit};
+pub(crate) use self::pattern::boosted;
 use self::positions::{PositionalQuery, Shape};
-use crate::scripts::Fields;
+pub(crate) use self::vectors::{Clauses, in_filter};
+use crate::knn::refused;
+use crate::scripts::{Fields, Splits};
 use crate::together::Together;
 
 /// Clauses in all of a query, and words a pattern may stand for where each
@@ -78,6 +83,9 @@ struct Settings {
     max_regex_length: usize,
     /// Values of a `terms` clause.
     max_terms_count: usize,
+    /// Whether a field that is not mapped is one nobody has a value in,
+    /// rather than a mistake.
+    takes_unmapped: bool,
 }
 
 impl Settings {
@@ -90,6 +98,10 @@ impl Settings {
         Self {
             max_regex_length: number("max_regex_length", 1000).min(MAX_REGEX_LENGTH),
             max_terms_count: number("max_terms_count", 65_536),
+            takes_unmapped: config
+                .settings
+                .get("query.parse.allow_unmapped_fields")
+                .is_none_or(|value| value.as_bool() != Some(false) && value.as_str() != Some("false")),
         }
     }
 }
@@ -172,7 +184,8 @@ pub(crate) struct Span {
 
 impl QueryBuilder {
     pub fn new(mapper: DocMapper) -> Self {
-        Self::with_settings(mapper, "", Settings { max_regex_length: 1000, max_terms_count: 65_536 })
+        let settings = Settings { max_regex_length: 1000, max_terms_count: 65_536, takes_unmapped: true };
+        Self::with_settings(mapper, "", settings)
     }
 
     /// For an index as it is set up.
@@ -211,7 +224,13 @@ impl QueryBuilder {
         let keyed = || self.mapper.keyed(name).map(|keyed| (keyed.field.field, keyed.field.field_type));
         match self.mapper.field(name).or_else(keyed) {
             Some(field) => Ok(field),
+            None if self.mapper.vector(name).is_some() => {
+                Err(refused(format!("Field [{name}] of type [dense_vector] doesn't support term queries")))
+            }
             None if NOT_SEARCHED.contains(&name) => Err(not_yet(format!("searching the field [{name}]"))),
+            None if !self.settings.takes_unmapped => {
+                Err(unfit(format!("No field mapping can be found for the field with name [{name}]")))
+            }
             None => Err(Problem::bad(UNMAPPED, format!("no mapping found for field [{name}]")).into()),
         }
     }
@@ -655,6 +674,10 @@ pub(crate) struct Occasion {
     pub mishap: Mishap,
     /// The splits it is run on.
     pub together: Arc<Together>,
+    /// Where scripts find what is not in a column.
+    pub splits: Splits,
+    /// What is known about its `knn` clauses.
+    pub nearest: Clauses,
 }
 
 impl Occasion {
@@ -695,7 +718,6 @@ const NOT_YET: &[&str] = &[
     "geo_shape",
     "has_child",
     "has_parent",
-    "knn",
     "nested",
     "parent_id",
     "percolate",
@@ -712,11 +734,13 @@ const CLAUSES: &[&str] = &[
     "bool",
     "boosting",
     "constant_score",
+    "dense_vector",
     "dis_max",
     "exists",
     "fuzzy",
     "ids",
     "intervals",
+    "knn",
     "match",
     "match_all",
     "match_bool_prefix",
@@ -810,6 +834,8 @@ impl Building<'_> {
             "script" => self.script(body),
             "script_score" => self.script_score(body),
             "intervals" => self.intervals(body),
+            "knn" => self.knn(body),
+            "dense_vector" => self.dense_vector(body),
             "query_string" | "simple_query_string" => self.query_string(body),
             other if NOT_YET.contains(&other) => Err(not_yet(format!("query [{other}]"))),
             other => Err(unknown_clause(other)),
@@ -819,8 +845,12 @@ impl Building<'_> {
     /// Applies what every clause may have: a boost and a name.
     fn finish(&self, options: &Options<'_>, query: Box<dyn Query>) -> Result<Box<dyn Query>> {
         let query = boosted(query, options.boost()?);
-        if let Some(name) = options.name()? {
-            self.named.borrow_mut().push((name, query.box_clone()));
+        self.named_as(&options.name()?, query)
+    }
+
+    fn named_as(&self, name: &Option<String>, query: Box<dyn Query>) -> Result<Box<dyn Query>> {
+        if let Some(name) = name {
+            self.named.borrow_mut().push((name.clone(), query.box_clone()));
         }
         Ok(query)
     }

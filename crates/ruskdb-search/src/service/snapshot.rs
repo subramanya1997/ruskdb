@@ -68,6 +68,8 @@ impl SearchService {
         let slice = request.slice.take();
         request.validate()?;
         request.slice = slice;
+        // Whoever writes sources somewhere would lose what is left out.
+        request.source_filter.get_or_insert_default().exclude_vectors.get_or_insert(false);
         let moment = Moment { now: snapshot.now, ..Moment::begin() };
         let response = self.search_in(&snapshot.parts, &request, moment).await?;
         match response.failures.is_empty() {

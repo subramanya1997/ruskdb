@@ -8,6 +8,7 @@ mod finish;
 mod gather;
 mod inner;
 mod maintenance;
+mod nearest;
 mod possible;
 mod snapshot;
 mod suggestions;
@@ -104,6 +105,8 @@ pub(crate) struct QueryContext {
     pub builder: QueryBuilder,
     /// The fields whose values are copied to another, by that one.
     copies: BTreeMap<String, Vec<String>>,
+    /// Fields that sources are returned without unless they are asked for.
+    pub long_fields: Vec<String>,
 }
 
 impl QueryContext {
@@ -116,7 +119,12 @@ impl QueryContext {
             }
         }
         let builder = QueryBuilder::for_index(config)?;
-        Ok(Self { config: config.clone(), builder, copies })
+        let long = config.mapping.leaves().into_iter().filter(|leaf| crate::fetch::is_long(leaf.field.kind));
+        let long_fields = match builder.mapper().system_fields() {
+            Some(_) => long.map(|leaf| leaf.path).collect(),
+            None => Vec::new(),
+        };
+        Ok(Self { config: config.clone(), builder, copies, long_fields })
     }
 
     /// A setting of the index that is a number, which may be given as text.
@@ -660,6 +668,8 @@ impl SearchService {
         }
         let aggs = request.aggs.as_ref().map(aggs::Request::parse).transpose()?.map(Arc::new);
         let aggs = aggs.as_ref();
+        let looked_up = self.looked_up(request, scope.expand).await?;
+        let request = looked_up.as_ref().unwrap_or(request);
         self.settled(scope, || async {
             let moment = Moment::begin();
             let parts = self.parts(scope).await?;

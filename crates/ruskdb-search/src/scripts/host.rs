@@ -6,17 +6,21 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use ruskdb_common::{Error, FieldType, Kind, Problem};
+use ruskdb_common::{Error, FieldType, Kind};
 use ruskdb_script::{Column, FieldKind, Host, Values};
 use ruskdb_split::{
-    DocMapper, ID_FIELD, IGNORED_FIELD, MappedField, ROUTING_FIELD, ip_text, read_error, to_half,
+    DocMapper, ID_FIELD, IGNORED_FIELD, MappedField, ROUTING_FIELD, SegmentVectors, ip_text, read_error,
+    to_half,
 };
+use ruskdb_vector::{Element, Numbers};
 use serde_json::Value;
 use tantivy::schema::Value as _;
 use tantivy::store::StoreReader;
 use tantivy::{DateTime, DocId, SegmentReader, TantivyDocument};
 
+use super::Splits;
 use crate::fetch::{Held as Stored, Values as Opened, stored_values};
+use crate::knn::VectorReader;
 use crate::query::mishap::Mishap;
 use crate::ranking::Held;
 use crate::texts::Texts;
@@ -28,6 +32,9 @@ const STORE_BLOCKS: usize = 2;
 const MAX_WORDS: usize = 1024;
 const MAX_WORD_LEN: usize = 256;
 
+/// The name of a column and how it is held.
+type InColumn<'a> = (Cow<'a, str>, Held);
+
 /// What scripts can name in an index.
 pub(crate) struct Fields {
     pub mapper: Arc<DocMapper>,
@@ -35,11 +42,14 @@ pub(crate) struct Fields {
 }
 
 impl Fields {
-    /// The column of a field, how it is held and what scripts take it for, or
-    /// why its values cannot be read document by document.
-    fn find<'a>(&'a self, name: &'a str) -> Result<Option<(Cow<'a, str>, Held, FieldKind)>, String> {
+    /// The column of a field and how it is held, unless it is a vector, and
+    /// what scripts take it for, or why its values cannot be read document by
+    /// document.
+    fn find<'a>(&'a self, name: &'a str) -> Result<Option<(Option<InColumn<'a>>, FieldKind)>, String> {
         match name {
-            "_index" | IGNORED_FIELD => return Ok(Some((name.into(), Held::Text, FieldKind::Keyword))),
+            "_index" | IGNORED_FIELD => {
+                return Ok(Some((Some((name.into(), Held::Text)), FieldKind::Keyword)));
+            }
             ID_FIELD => {
                 return Err(
                     "Fielddata access on the _id field is disallowed, you can re-enable it by updating \
@@ -55,11 +65,19 @@ impl Fields {
             }
             _ => {}
         }
+        if let Some(field) = self.mapper.vector(name) {
+            let kind = match field.vector.element {
+                Element::Float | Element::Bfloat16 => FieldKind::DenseVector,
+                Element::Byte => FieldKind::ByteVector,
+                Element::Bit => FieldKind::BitVector,
+            };
+            return Ok(Some((None, kind)));
+        }
         let Some((field, column)) = self.mapper.holder(name) else { return Ok(None) };
         let name = field.name.as_str();
         match Held::of(field).filter(|_| field.fast) {
             Some(held) => match kind_of(field) {
-                Some(kind) => Ok(Some((column, held, kind))),
+                Some(kind) => Ok(Some((Some((column, held)), kind))),
                 None => Err(format!("the range field [{name}] cannot be read by scripts yet")),
             },
             None if field.field_type == FieldType::Text => Err(format!(
@@ -105,12 +123,13 @@ fn kind_of(field: &MappedField) -> Option<FieldKind> {
 /// A field a script has named.
 struct Named {
     name: Box<str>,
-    /// The name to open its column by.
-    column_name: Box<str>,
-    held: Held,
+    /// The name to open its column by and how that is held. None for vectors,
+    /// which are not in a column.
+    held: Option<(Box<str>, Held)>,
     kind: FieldKind,
     /// Opened once a value is asked for.
     column: OnceCell<Opened>,
+    vectors: OnceCell<Option<RefCell<VectorReader>>>,
     words: RefCell<HashMap<u64, Rc<str>>>,
 }
 
@@ -118,6 +137,7 @@ pub(super) struct Documents {
     fields: Arc<Fields>,
     /// None to find out only what the mapping says.
     segment: Option<SegmentReader>,
+    splits: Splits,
     /// Whether `params._source` is there.
     has_source: bool,
     mishap: Mishap,
@@ -157,20 +177,18 @@ impl Documents {
     pub fn new(
         fields: Arc<Fields>,
         segment: Option<SegmentReader>,
+        splits: Splits,
         has_source: bool,
         mishap: Mishap,
     ) -> Self {
         let (named, store) = (RefCell::default(), OnceCell::new());
-        Self { fields, segment, has_source, mishap, named, store }
+        Self { fields, segment, splits, has_source, mishap, named, store }
     }
 
     /// What cannot be read is not the fault of the script.
     fn unreadable(&self, error: Error) -> String {
         let why = error.to_string();
-        self.mishap.set(match error {
-            Error::Problem(problem) => *problem,
-            _ => Problem::new(500, "exception", why.clone()),
-        });
+        self.mishap.unreadable(error);
         why
     }
 
@@ -178,13 +196,32 @@ impl Documents {
         if let Some(column) = named.column.get() {
             return Ok(column);
         }
-        let column = match &self.segment {
-            Some(segment) => {
-                Opened::open(segment, &named.column_name, named.held).map_err(|e| self.unreadable(e))?
+        let column = match (&self.segment, &named.held) {
+            (Some(segment), Some((name, held))) => {
+                Opened::open(segment, name, *held).map_err(|e| self.unreadable(e))?
             }
-            None => Opened::None,
+            _ => Opened::None,
         };
         Ok(named.column.get_or_init(|| column))
+    }
+
+    fn vector(&self, named: &Named, doc: DocId) -> Result<Option<Numbers>, String> {
+        let Some(segment) = &self.segment else { return Ok(None) };
+        let vectors = match named.vectors.get() {
+            Some(vectors) => vectors,
+            None => {
+                let open = || {
+                    let id = segment.segment_id();
+                    let searcher = self.splits.with(id)?;
+                    let vectors = SegmentVectors::open(searcher.index().directory(), &id.uuid_string())?;
+                    vectors.field(&named.name).cloned().map(VectorReader::new).transpose()
+                };
+                let vectors = open().map_err(|error| self.unreadable(error))?;
+                named.vectors.get_or_init(|| vectors.map(RefCell::new))
+            }
+        };
+        let Some(vectors) = vectors else { return Ok(None) };
+        vectors.borrow_mut().of(doc).map_err(|error| self.unreadable(error))
     }
 
     fn document(&self, doc: DocId) -> Result<Option<TantivyDocument>, String> {
@@ -222,10 +259,10 @@ impl Host for Documents {
         if let Some(id) = all.iter().position(|named| &*named.name == name) {
             return Ok(Some(Column { id, kind: all[id].kind }));
         }
-        let Some((column_name, held, kind)) = self.fields.find(name)? else { return Ok(None) };
-        let column_name = column_name.into();
-        let (column, words) = (OnceCell::new(), RefCell::default());
-        all.push(Rc::new(Named { name: name.into(), column_name, held, kind, column, words }));
+        let Some((held, kind)) = self.fields.find(name)? else { return Ok(None) };
+        let held = held.map(|(column, held)| (column.into(), held));
+        let (column, vectors, words) = (OnceCell::new(), OnceCell::new(), RefCell::default());
+        all.push(Rc::new(Named { name: name.into(), held, kind, column, vectors, words }));
         Ok(Some(Column { id: all.len() - 1, kind }))
     }
 
@@ -233,6 +270,16 @@ impl Host for Documents {
         let named = self.named.borrow()[column].clone();
         if &*named.name == "_index" {
             out.push_str(&self.fields.index);
+            return Ok(());
+        }
+        if named.held.is_none() {
+            match self.vector(&named, doc)? {
+                Some(Numbers::Floats(floats)) => out.push_vector(&floats),
+                Some(Numbers::Bytes(bytes)) => {
+                    out.push_vector(&bytes.into_iter().map(f32::from).collect::<Vec<_>>());
+                }
+                None => {}
+            }
             return Ok(());
         }
         match self.opened(&named)? {
@@ -244,7 +291,8 @@ impl Host for Documents {
             Opened::Boolean(column) => each(column.values_for_doc(doc), |b| out.push_bool(b), Ord::cmp),
             Opened::Date(column, _) => {
                 let counts = column.values_for_doc(doc).map(DateTime::into_timestamp_nanos);
-                let unit = if named.held == Held::OldMillis { 1_000_000 } else { 1 };
+                let old = matches!(named.held, Some((_, Held::OldMillis)));
+                let unit = if old { 1_000_000 } else { 1 };
                 each(counts, |count| out.push_long(count.div_euclid(unit)), Ord::cmp);
             }
             Opened::Double(column) => {

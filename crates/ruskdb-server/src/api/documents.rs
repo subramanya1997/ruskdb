@@ -83,22 +83,26 @@ impl Source {
     }
 
     /// What the parameters of a URL ask for, if they say anything about it.
-    pub(super) fn from_params(params: &Params) -> Option<Self> {
+    pub(super) fn from_params(params: &Params) -> Result<Option<Self>, Error> {
         let names = |names: &String| names.split(',').map(|name| name.trim().to_string()).collect();
         let (all, includes, excludes) =
             (params.get("_source"), params.get("_source_includes"), params.get("_source_excludes"));
-        all.or(includes).or(excludes)?;
+        let exclude_vectors = params.get("_source_exclude_vectors");
+        if all.or(includes).or(excludes).or(exclude_vectors).is_none() {
+            return Ok(None);
+        }
+        let exclude_vectors = strict_flag(params, "_source_exclude_vectors")?;
         let named = match all.map(String::as_str) {
-            Some("false") => return Some(Self::Nothing),
+            Some("false") => return Ok(Some(Self::Nothing)),
             None | Some("true" | "") => None,
             Some(_) => all,
         };
         let filter = SourceFilter {
             includes: includes.or(named).map(names).unwrap_or_default(),
             excludes: excludes.map(names).unwrap_or_default(),
+            exclude_vectors,
         };
-        let filters = !filter.includes.is_empty() || !filter.excludes.is_empty();
-        Some(if filters { Self::Fields(filter) } else { Self::Whole })
+        Ok(Some(if filter == SourceFilter::default() { Self::Whole } else { Self::Fields(filter) }))
     }
 
     /// The same as the search service wants to have it.
@@ -156,7 +160,7 @@ impl Reading {
         let stored = stored.map(|names| names.split(',').map(|name| name.trim().to_string()).collect());
         let version = Versioning::read(|name| params.get(name).cloned())?.wanted();
         let routing = params.get("routing").filter(|routing| !routing.is_empty()).cloned();
-        Ok(Self { source: Source::from_params(params), stored, version, routing })
+        Ok(Self { source: Source::from_params(params)?, stored, version, routing })
     }
 
     /// The same with what is missing taken from `other`.
@@ -871,7 +875,7 @@ pub(super) async fn update(
     body: Bytes,
 ) -> ApiResult<Response> {
     let body = std::str::from_utf8(&body).map_err(|_| Error::invalid("update is not UTF-8"))?;
-    let update = parse_update(id, body, Source::from_params(&params))?;
+    let update = parse_update(id, body, Source::from_params(&params)?)?;
     params.extend(update.condition);
     write(&node, may_create, index, &params, update.input, update.problems, &update.source).await
 }

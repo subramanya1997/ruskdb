@@ -164,6 +164,11 @@ impl Held {
         matches!(self, Held::Millis | Held::OldMillis | Held::Nanos)
     }
 
+    /// How what is read from such a column is held.
+    pub(crate) fn as_read(self) -> Self {
+        if self == Held::OldMillis { Held::Millis } else { self }
+    }
+
     /// How many nanoseconds a date in the column counts for each one.
     pub(crate) fn nanos_per_count(self) -> i64 {
         if self == Held::Millis { 1_000_000 } else { 1 }
@@ -336,6 +341,12 @@ impl Key {
                     })?;
                     (By::Nothing, held, named)
                 }
+                _ if mapper.vector(&key.field).is_some() => {
+                    let name = &key.field;
+                    return Err(illegal(format!(
+                        "Field [{name}] of type [dense_vector] doesn't support sort"
+                    )));
+                }
                 _ => {
                     return Err(query_shard(format!(
                         "No mapping found for [{}] in order to sort on",
@@ -357,8 +368,7 @@ impl Key {
             }
         }
         let held = match key.numeric_type {
-            None if native == Held::OldMillis => Held::Millis,
-            None => native,
+            None => native.as_read(),
             Some(NumericType::Long) => Held::Long,
             Some(NumericType::Double) => Held::Double,
             Some(NumericType::Date) => Held::Millis,

@@ -13,6 +13,7 @@ ruskdb-storage.workspace = true
 ruskdb-metastore.workspace = true
 ruskdb-script.workspace = true
 ruskdb-split.workspace = true
+ruskdb-vector.workspace = true
 tantivy.workspace = true
 tantivy-common.workspace = true
 tantivy-fst.workspace = true

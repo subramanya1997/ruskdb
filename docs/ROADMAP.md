@@ -134,13 +134,15 @@ Goal: relevance features a search product needs, all changeable without reindexi
 
 Goal: filtered approximate nearest-neighbour search with a cold query in single-digit GETs, and hybrid ranking in one request.
 
-- [ ] `dense_vector` mapping; vectors stored full-precision in the split
-- [ ] Brute-force exact search with SIMD (baseline and fallback for small splits)
+- [x] `dense_vector` mapping; vectors stored full-precision in the split
+- [x] Brute-force exact search with SIMD (baseline and fallback for small splits)
 - [ ] `ruskdb-vector`: k-means training on mature splits only, clustered index files, centroids in the hotcache
 - [ ] 1-bit quantization with full-precision rerank
 - [ ] Filter bitmap shared with the text query; planner picks brute force for selective filters
 - [ ] Filter-aware cluster selection (probe the nearest clusters that contain matches)
-- [ ] `knn` search option; reciprocal rank fusion and weighted linear fusion
+- [x] `knn` search option and clause, with filters, thresholds and several sections
+- [ ] Reciprocal rank fusion and weighted linear fusion
+- [ ] `sparse_vector`
 - [ ] Rescore hook for external rerankers
 - [ ] Benchmarks: recall against latency and GETs per query, on standard ANN datasets, with and without filters
 
@@ -216,9 +218,9 @@ Goal: filtered approximate nearest-neighbour search with a cold query in single-
    read behaviour in M1 before tuning block sizes.
 3. **Put-if-absent semantics** on every target store (S3, R2, MinIO, local).
    Covered by a conformance test in M1.
-4. **Vector doc ids across merges.** Tantivy renumbers documents when
-   segments merge. Prove the rebuild-at-merge approach with a spike before
-   committing M5 to it.
+4. **Vector doc ids across merges.** Settled: vectors are joined in the order
+   in which tantivy joins documents, and a test follows them through updates,
+   deletions and merges.
 5. **Recall under filters.** Clustered indexes lose recall when a filter
    empties the probed clusters. The brute-force crossover point needs
    measuring, not guessing.

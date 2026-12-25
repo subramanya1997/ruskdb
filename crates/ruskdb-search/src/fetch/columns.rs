@@ -1,16 +1,19 @@
 //! Values of the documents of a page read from columns.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 
 use ruskdb_common::{Kind, Problem, Result};
 use ruskdb_dates::DateFormat;
 use ruskdb_split::{
-    DocNumbers, IGNORED_FIELD, Names, ROUTING_FIELD, Reading, Span, base64_text, ip_text, read_error,
+    DocNumbers, IGNORED_FIELD, Names, ROUTING_FIELD, Reading, SegmentVectors, Span, base64_text, ip_text,
+    read_error,
 };
+use ruskdb_vector::Numbers;
 use serde_json::Value;
 use tantivy::columnar::{BytesColumn, Column};
 use tantivy::index::SegmentId;
-use tantivy::{DateTime, DocId, SegmentReader};
+use tantivy::{DateTime, DocId, Searcher, SegmentReader};
 
 use crate::decimal::DecimalFormat;
 use crate::leaf::err;
@@ -258,17 +261,34 @@ pub(crate) fn show_date(nanos: i128, format: &Format) -> Value {
 #[derive(Default)]
 pub(crate) struct Opened {
     columns: HashMap<(SegmentId, String), Values>,
+    vectors: HashMap<SegmentId, SegmentVectors>,
     runs: Vec<(SegmentId, Ready, Run)>,
 }
 
 impl Opened {
     pub fn get(&mut self, segment: &SegmentReader, name: &str, held: Held) -> Result<&Values> {
         match self.columns.entry((segment.segment_id(), name.to_string())) {
-            std::collections::hash_map::Entry::Occupied(found) => Ok(found.into_mut()),
-            std::collections::hash_map::Entry::Vacant(free) => {
-                Ok(free.insert(Values::open(segment, name, held)?))
-            }
+            Entry::Occupied(found) => Ok(found.into_mut()),
+            Entry::Vacant(free) => Ok(free.insert(Values::open(segment, name, held)?)),
         }
+    }
+
+    /// The vector a document has in a field.
+    pub fn vector(
+        &mut self,
+        searcher: &Searcher,
+        segment: &SegmentReader,
+        field: &str,
+        doc: DocId,
+    ) -> Result<Option<Numbers>> {
+        let id = segment.segment_id();
+        let vectors = match self.vectors.entry(id) {
+            Entry::Occupied(found) => found.into_mut(),
+            Entry::Vacant(free) => {
+                free.insert(SegmentVectors::open(searcher.index().directory(), &id.uuid_string())?)
+            }
+        };
+        vectors.field(field).map_or(Ok(None), |field| field.of(doc))
     }
 
     pub fn run(&mut self, script: &Ready, segment: &SegmentReader) -> &mut Run {

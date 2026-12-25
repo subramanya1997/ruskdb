@@ -180,10 +180,8 @@ where
 fn one_number(ranking: &Ranking) -> Option<(&Key, Held)> {
     let [key] = ranking.keys.as_slice() else { return None };
     let By::Column(native) = key.by else { return None };
-    // Counted differently, but read in the same unit.
-    let read = if native == Held::OldMillis { Held::Millis } else { native };
     let simple = native.is_number()
-        && read == key.held
+        && native.as_read() == key.held
         && ranking.after.is_none()
         && key.absent == Absent::Last
         && matches!(key.mode, None | Some(Mode::Min | Mode::Max));
