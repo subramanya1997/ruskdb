@@ -4,12 +4,16 @@
 use std::fmt;
 
 use ruskdb_common::Result;
+use ruskdb_geo::{Origin, Point, metres_of};
 use serde_json::{Map, Value};
+use tantivy::columnar::Column;
 use tantivy::{DocId, SegmentReader};
 
 use super::numbers::{FieldColumn, Numbers};
 use crate::aggs::java_double;
-use crate::query::options::{Options, failed_to_create, illegal, not_yet, scalar_text, unreadable};
+use crate::fetch::Values;
+use crate::geo::{around, asked_point};
+use crate::query::options::{Options, failed_to_create, illegal, scalar_text, unreadable};
 use crate::query::{Building, dates};
 use crate::request::time_value;
 
@@ -62,11 +66,19 @@ impl Mode {
     }
 }
 
+/// Where distances are measured from.
+#[derive(Debug, Clone, Copy)]
+enum From {
+    Number(f64),
+    /// In metres.
+    Place(Origin),
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct Decay {
     curve: Curve,
     field: FieldColumn,
-    origin: f64,
+    origin: From,
     /// Up to here nothing is lost.
     offset: f64,
     /// What the curve goes by, from how much is left at which distance.
@@ -90,6 +102,12 @@ fn millis(key: &str, value: &Value) -> Result<f64> {
     Ok(time.map_or(-1.0, |time| time.as_nanos() as f64 / 1e6))
 }
 
+/// A length in metres, which is what a number without a unit means.
+fn metres(key: &str, value: &Value) -> Result<f64> {
+    let text = scalar_text(value).map_err(|_| failed_to_create(format!("[{key}] is not a length")))?;
+    metres_of(&text, 1.0).map_err(|text| failed_to_create(format!("For input string: \"{text}\"")))
+}
+
 impl Building<'_> {
     pub(super) fn decay(&self, curve: Curve, body: &Map<String, Value>) -> Result<Decay> {
         let (mut about, mut mode) = (None, Mode::Min);
@@ -105,10 +123,7 @@ impl Building<'_> {
             return Err(unreadable("malformed score function score parameters."));
         };
         let field = self.field_column(name)?.ok_or_else(|| unreadable(format!("unknown field [{name}]")))?;
-        if field.is_point() {
-            return Err(not_yet(format!("a decay function on the geo_point field [{name}]")));
-        }
-        if !field.is_number() {
+        if !field.is_number() && !field.is_point() {
             return Err(failed_to_create(format!(
                 "field [{name}] is of type [{}], but only numeric types are supported.",
                 self.type_name(name)
@@ -122,19 +137,27 @@ impl Building<'_> {
         }
         let options = Options::of("function_score", given);
         let missing = |why: &str| ruskdb_common::Problem::bad("parse_exception", why);
-        let (origin, scale, offset) = if field.is_date() {
+        let (origin, scale, offset) = if field.is_point() {
+            // Nothing in place of a point is not the same as no origin.
+            let scale = given
+                .get("scale")
+                .ok_or_else(|| missing("[origin] and [scale] must be set for geo fields."))?;
+            let origin = given.get("origin").map_or(Ok(Point::new(0.0, 0.0)), asked_point)?;
+            let offset = given.get("offset").map_or(Ok(0.0), |offset| metres("offset", offset))?;
+            (From::Place(Origin::new(around(origin)?)), metres("scale", scale)?, offset)
+        } else if field.is_date() {
             let scale =
                 options.get("scale").ok_or_else(|| missing("[scale] must be set for date fields."))?;
             let now = Value::from("now");
             let origin = options.get("origin").unwrap_or(&now);
             let offset = options.get("offset").map_or(Ok(0.0), |offset| millis("offset", offset))?;
-            (self.moment(name, origin)?, millis("scale", scale)?, offset)
+            (From::Number(self.moment(name, origin)?), millis("scale", scale)?, offset)
         } else {
             let both = options.get("scale").zip(options.get("origin"));
             let (scale, origin) =
                 both.ok_or_else(|| missing("both [scale] and [origin] must be set for numeric fields."))?;
             let offset = options.get("offset").map_or(Ok(0.0), |offset| number("offset", offset))?;
-            (number("origin", origin)?, number("scale", scale)?, offset)
+            (From::Number(number("origin", origin)?), number("scale", scale)?, offset)
         };
         let left = options.get("decay").map_or(Ok(0.5), |decay| number("decay", decay))?;
         let wrong = |why: &str| Err(failed_to_create(format!("function_score : {why}")));
@@ -180,41 +203,85 @@ impl Decay {
     }
 
     pub fn on(&self, segment: &SegmentReader) -> tantivy::Result<DecayHere> {
-        let numbers = Numbers::on(&self.field, segment)?;
-        Ok(DecayHere { decay: self.clone(), numbers, read: Vec::new() })
+        let held = match self.origin {
+            From::Number(origin) => Here::Numbers(Numbers::on(&self.field, segment)?, origin),
+            From::Place(origin) => match self.field.on(segment)? {
+                Values::Points(column) => Here::Points(column, origin),
+                _ => Here::Nothing,
+            },
+        };
+        Ok(DecayHere { decay: self.clone(), held, read: Vec::new() })
     }
+}
+
+/// The values of a segment, and what they are compared with.
+enum Here {
+    Numbers(Numbers, f64),
+    Points(Column<i64>, Origin),
+    /// No document of the segment has a point.
+    Nothing,
 }
 
 pub(super) struct DecayHere {
     decay: Decay,
-    numbers: Numbers,
+    held: Here,
     read: Vec<f64>,
 }
 
 impl DecayHere {
     /// A document without a value is as good as at the origin.
     pub fn value(&mut self, doc: DocId) -> f64 {
-        self.numbers.read(doc, &mut self.read);
-        let Decay { origin, offset, mode, .. } = self.decay;
-        self.read.iter_mut().for_each(|n| *n = f64::max(0.0, (*n - origin).abs() - offset));
+        match &self.held {
+            Here::Numbers(numbers, origin) => {
+                numbers.read(doc, &mut self.read);
+                self.read.iter_mut().for_each(|n| *n = (*n - origin).abs());
+            }
+            Here::Points(column, origin) => {
+                self.read.clear();
+                let points = column.values_for_doc(doc).map(Point::of_held);
+                self.read.extend(points.map(|point| origin.metres_to(point)));
+            }
+            Here::Nothing => self.read.clear(),
+        }
+        let Decay { offset, mode, .. } = self.decay;
+        self.read.iter_mut().for_each(|n| *n = f64::max(0.0, *n - offset));
         mode.of(&mut self.read).map_or(1.0, |distance| self.decay.at(distance))
     }
 
     /// How that comes about.
     pub fn formula(&mut self, doc: DocId) -> String {
-        self.numbers.read(doc, &mut self.read);
-        let Decay { curve, origin, offset, scale, mode, .. } = self.decay;
-        let distance = |n: &f64| {
-            format!(
-                "Math.max(Math.abs({}(=doc value) - {}(=origin))) - {}(=offset), 0)",
-                java_double(*n),
-                java_double(origin),
-                java_double(offset)
-            )
+        let Decay { curve, offset, scale, mode, .. } = self.decay;
+        let less = java_double(offset);
+        let each: Vec<String> = match &self.held {
+            Here::Numbers(numbers, origin) => {
+                numbers.read(doc, &mut self.read);
+                let origin = java_double(*origin);
+                let distance = |n: &f64| {
+                    let n = java_double(*n);
+                    format!("Math.max(Math.abs({n}(=doc value) - {origin}(=origin))) - {less}(=offset), 0)")
+                };
+                self.read.iter().map(distance).collect()
+            }
+            Here::Points(column, origin) => {
+                let place = |point: Point| format!("{}, {}", java_double(point.lat), java_double(point.lon));
+                let origin = place(origin.point());
+                let points = column.values_for_doc(doc).map(Point::of_held).map(place);
+                let distance = |point: String| {
+                    format!(
+                        "Math.max(arcDistance({point}(=doc value),{origin}(=origin)) - {less}(=offset), 0)"
+                    )
+                };
+                points.map(distance).collect()
+            }
+            Here::Nothing => Vec::new(),
         };
-        let each: Vec<String> = self.read.iter().map(distance).collect();
         let mode = format!("{mode:?}").to_uppercase();
-        let distance = if each.is_empty() { "0.0".into() } else { format!("{mode}[{}]", each.join(", ")) };
+        let distance = match (&self.decay.origin, each.is_empty()) {
+            (From::Number(_), true) => "0.0".into(),
+            (From::Number(_), false) => format!("{mode}[{}]", each.join(", ")),
+            (From::Place(_), true) => format!("{mode} of: [0.0]"),
+            (From::Place(_), false) => format!("{mode} of: [{}]", each.join(", ")),
+        };
         let scale = java_double(scale.abs());
         match curve {
             Curve::Gauss => format!("exp(-0.5*pow({distance},2.0)/{scale})"),

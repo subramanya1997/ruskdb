@@ -4,7 +4,7 @@ use tantivy::tokenizer::{Token as TantivyToken, TokenStream, Tokenizer};
 
 use crate::Analyzer;
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct TantivyAnalyzer {
     pub analyzer: Analyzer,
     /// How many places the last word of a value takes up. The values of an
@@ -18,12 +18,10 @@ pub struct Tokens {
     next: usize,
 }
 
-impl Tokenizer for TantivyAnalyzer {
-    type TokenStream<'a> = Tokens;
-
-    fn token_stream<'a>(&'a mut self, text: &'a str) -> Tokens {
-        // Words only: phrases and prefixes of them are answered at query
-        // time from the words and their positions.
+impl TantivyAnalyzer {
+    /// What is indexed of `text`: words only. Phrases and prefixes of them are
+    /// answered at query time from the words and their positions.
+    pub fn tokens(&self, text: &str) -> Vec<TantivyToken> {
         let mut tokens: Vec<TantivyToken> = self
             .analyzer
             .words_for_index(text)
@@ -39,7 +37,15 @@ impl Tokenizer for TantivyAnalyzer {
         if let Some(last) = tokens.last_mut() {
             last.position_length = self.last_word;
         }
-        Tokens { tokens, next: 0 }
+        tokens
+    }
+}
+
+impl Tokenizer for TantivyAnalyzer {
+    type TokenStream<'a> = Tokens;
+
+    fn token_stream<'a>(&'a mut self, text: &'a str) -> Tokens {
+        Tokens { tokens: self.tokens(text), next: 0 }
     }
 }
 

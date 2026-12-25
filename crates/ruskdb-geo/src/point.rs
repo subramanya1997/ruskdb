@@ -9,12 +9,12 @@ pub struct Point {
 
 /// Degrees between two latitudes and two longitudes that an index can tell
 /// apart: each has 32 bits.
-const LAT_STEP: f64 = 180.0 / (1u64 << 32) as f64;
-const LON_STEP: f64 = 360.0 / (1u64 << 32) as f64;
+pub(crate) const LAT_STEP: f64 = 180.0 / (1u64 << 32) as f64;
+pub(crate) const LON_STEP: f64 = 360.0 / (1u64 << 32) as f64;
 
 /// Bits of each half that make up a [`cell`](Point::cell). With more of them
 /// there are more cells to go through, with fewer more points in each.
-const CELL_BITS: u32 = 14;
+pub(crate) const CELL_BITS: u32 = 14;
 
 impl Point {
     pub fn new(lat: f64, lon: f64) -> Self {
@@ -68,10 +68,25 @@ fn spread(number: u32) -> u64 {
     bits
 }
 
+/// Every other bit of a number, from the last on.
+pub(crate) fn squeezed(bits: u64) -> u32 {
+    let mut bits = bits & 0x5555_5555_5555_5555;
+    for (by, mask) in [
+        (1, 0x3333_3333_3333_3333),
+        (2, 0x0F0F_0F0F_0F0F_0F0F),
+        (4, 0x00FF_00FF_00FF_00FF),
+        (8, 0x0000_FFFF_0000_FFFF),
+        (16, 0x0000_0000_FFFF_FFFF),
+    ] {
+        bits = (bits | bits >> by) & mask;
+    }
+    bits as u32
+}
+
 /// The point that is reached by going on around the earth from where the
 /// numbers end: over a pole, or across the date line. `None` for what is no
 /// number.
-pub(crate) fn wrapped(point: Point) -> Option<Point> {
+pub fn wrapped(point: Point) -> Option<Point> {
     if !point.lat.is_finite() || !point.lon.is_finite() {
         return None;
     }

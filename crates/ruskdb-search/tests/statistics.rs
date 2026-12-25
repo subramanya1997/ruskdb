@@ -243,6 +243,33 @@ async fn indexes_can_be_scored_as_one() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn flags_of_several_indexes_are_counted_together() {
+    let doc = |id: usize| json!({ "_id": id.to_string(), "z": 1, "flag": id.is_multiple_of(5) });
+    let docs: Vec<Value> = (0..30).map(doc).collect();
+    let flag = json!({ "flag": { "type": "boolean" } });
+    let cluster = TestCluster::new();
+    index(&cluster, "whole", &flag, &[&docs]).await;
+    index(
+        &cluster,
+        "some",
+        &json!({ "a": { "type": "text" }, "flag": { "type": "boolean" } }),
+        &[&docs[..7]],
+    )
+    .await;
+    index(&cluster, "others", &flag, &[&docs[7..20], &docs[20..]]).await;
+    for value in [true, false] {
+        let body = json!({ "query": { "term": { "flag": value } }, "size": 30 });
+        let mut request = SearchRequest::from_json(&body).unwrap();
+        let wanted = found(&cluster.search.search("whole", &request).await.unwrap()).0;
+        let across = ("search_type".to_string(), "dfs_query_then_fetch".to_string());
+        request.apply(&Params::new([across])).unwrap();
+        let hits = found(&cluster.search.search("some,others", &request).await.unwrap()).0;
+        assert_eq!(hits.len(), wanted.len());
+        assert!(hits.iter().all(|hit| (hit.1 - wanted[0].1).abs() < 1e-6), "{value}: {hits:?} {wanted:?}");
+    }
+}
+
 /// Blocks of postings are skipped by the best score in them, which must not
 /// lose hits.
 #[tokio::test(flavor = "multi_thread")]
@@ -484,6 +511,56 @@ async fn empty_texts_do_not_count() {
     }
     let there = json!({ "query": { "exists": { "field": "title" } }, "size": 0 });
     assert_eq!(found(&cluster.search("parts", there).await.unwrap()).1, 7);
+}
+
+/// How long a text is, however it is indexed: without lengths, as one word for
+/// each value, or without how often a word is there. The scores are those of
+/// Elasticsearch 9.6.
+#[tokio::test(flavor = "multi_thread")]
+async fn lengths_are_those_of_what_is_indexed() {
+    let fields = json!({
+        "bare": { "type": "text", "norms": false },
+        "stop": { "type": "text", "norms": false, "analyzer": "stop" },
+        "each": { "type": "text", "analyzer": "keyword" },
+        "once": { "type": "text", "index_options": "docs" },
+    });
+    let docs = [
+        json!({ "_id": "0", "bare": "x y", "stop": "the fox", "each": ["a", "a", "b c"], "once": "a a a a b" }),
+        json!({ "_id": "1", "bare": "", "stop": "the", "each": "a", "once": "a b c d e" }),
+        json!({ "_id": "2", "bare": "!!", "stop": "a the", "once": ["a b", "b a", "a"] }),
+        json!({ "_id": "3", "bare": ["", ""], "stop": "fox fox" }),
+        json!({ "_id": "4", "bare": ["", "x x"], "once": ["c", "c d"] }),
+        json!({ "_id": "5", "each": [] }),
+    ];
+    let cluster = TestCluster::new();
+    index(&cluster, "whole", &fields, &[&docs]).await;
+    let parts: Vec<&[Value]> = docs.chunks(2).collect();
+    index(&cluster, "parts", &fields, &parts).await;
+    for (field, text, wanted) in [
+        ("bare", "x", vec![("0", 0.2292), ("4", 0.2917)]),
+        ("stop", "fox", vec![("0", 0.2111), ("3", 0.2766)]),
+        ("each", "a", vec![("0", 0.2198), ("1", 0.2292)]),
+        ("each", "b c", vec![("0", 0.5754)]),
+        ("once", "a", vec![("0", 0.4015), ("1", 0.2672), ("2", 0.4015)]),
+        ("once", "c", vec![("1", 0.5193), ("4", 0.7802)]),
+    ] {
+        for index in ["whole", "parts"] {
+            let request = json!({ "query": { "match": { field: text } } });
+            let mut hits = found(&cluster.search(index, request).await.unwrap()).0;
+            hits.sort_by(|a, b| a.0.cmp(&b.0));
+            let ids = |hit: &(String, f32)| hit.0.clone();
+            assert_eq!(
+                hits.iter().map(ids).collect::<Vec<_>>(),
+                wanted.iter().map(|w| w.0).collect::<Vec<_>>()
+            );
+            for (hit, wanted) in hits.iter().zip(&wanted) {
+                assert!((hit.1 - wanted.1).abs() < 1e-4, "{index} {field}: {text}: {hits:?}");
+            }
+        }
+        // A text without words is a value all the same.
+        let there = json!({ "query": { "exists": { "field": "bare" } }, "size": 0 });
+        assert_eq!(found(&cluster.search("parts", there).await.unwrap()).1, 5);
+    }
 }
 
 /// A keyword with several values makes the field longer on average, a value

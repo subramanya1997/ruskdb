@@ -8,6 +8,7 @@ mod decimal;
 mod describe;
 mod fetch;
 mod fuzzy;
+mod geo;
 mod highlight;
 mod knn;
 mod leaf;

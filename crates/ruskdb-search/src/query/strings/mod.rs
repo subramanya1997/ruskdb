@@ -11,7 +11,7 @@ mod simple;
 use ruskdb_analysis::{Analyzer, Piece};
 use ruskdb_common::{Error, FieldType, Problem, Result};
 use serde_json::{Map, Value};
-use tantivy::query::{AllQuery, DisjunctionMaxQuery, EmptyQuery, Occur, Query};
+use tantivy::query::{AllQuery, EmptyQuery, Occur, Query};
 
 use super::automaton::DEFAULT_STATES;
 use super::compound::{combined, with_beside};
@@ -23,6 +23,7 @@ use super::options::{
 };
 use super::pattern::{Rewrite, boosted};
 use super::regexp::Flags;
+use super::telling::BestOf;
 use super::term_level::{Near, outside_of_operators, reach_options, union};
 use super::{Building, MAX_DEPTH, NOT_SEARCHED, dates};
 
@@ -90,6 +91,20 @@ impl Made {
             Self::Several { clauses, beside, boost, depth } => {
                 Self::Several { clauses, beside, boost: boost * by, depth }
             }
+        }
+    }
+
+    /// Notes of each clause that it is on field `name`.
+    fn on(self, building: &Building<'_>, name: &str) -> Self {
+        let note = |query| building.on(name, || None, query);
+        match self {
+            Self::One(query) => Self::One(note(query)),
+            Self::Several { clauses, beside, boost, depth } => Self::Several {
+                clauses: clauses.into_iter().map(|(occur, made)| (occur, made.on(building, name))).collect(),
+                beside: beside.into_iter().map(note).collect(),
+                boost,
+                depth,
+            },
         }
     }
 
@@ -199,7 +214,7 @@ impl Asked<'_> {
                 Err(Error::Problem(_)) if self.matching.lenient => Some(Made::nothing()),
                 made => made?,
             };
-            each.extend(made.map(|made| made.boosted(boost)));
+            each.extend(made.map(|made| made.on(self.building, &name).boosted(boost)));
         }
         if each.len() < 2 {
             return Ok(each.pop());
@@ -208,12 +223,14 @@ impl Asked<'_> {
         each.retain(|query| !query.is::<EmptyQuery>());
         Ok(Some(Made::One(match each.len() {
             0 | 1 => union(each),
-            _ => Box::new(DisjunctionMaxQuery::with_tie_breaker(each, tie_breaker)),
+            _ => BestOf::boxed(each, tie_breaker),
         })))
     }
 
     fn exists(&self, name: &str) -> Result<Option<Made>> {
-        Ok(Some(Made::One(everything_scored(self.building.index.exists(name)?))))
+        let query = everything_scored(self.building.index.exists(name)?);
+        // The word this looks for is the name of the field, not one in it.
+        Ok(Some(Made::One(self.building.on("_field_names", || None, query))))
     }
 
     /// Words, analyzed for each field.
