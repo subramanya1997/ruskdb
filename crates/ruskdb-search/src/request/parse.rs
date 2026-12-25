@@ -3,32 +3,12 @@
 
 use std::time::Duration;
 
-use ruskdb_common::{Error, Problem, Result, java_text};
+use ruskdb_common::{Error, Problem, Result};
+pub(crate) use ruskdb_common::{flag, flag_text, names, parsing, token, unknown_key};
 use serde_json::{Map, Value};
-
-/// What a JSON parser calls the start of a value.
-pub(crate) fn token(value: &Value) -> &'static str {
-    match value {
-        Value::Null => "VALUE_NULL",
-        Value::Bool(_) => "VALUE_BOOLEAN",
-        Value::Number(_) => "VALUE_NUMBER",
-        Value::String(_) => "VALUE_STRING",
-        Value::Array(_) => "START_ARRAY",
-        Value::Object(_) => "START_OBJECT",
-    }
-}
-
-pub(crate) fn parsing(reason: impl Into<String>) -> Error {
-    Problem::bad("parsing_exception", reason).into()
-}
 
 pub(crate) fn x_content(reason: impl Into<String>) -> Error {
     Problem::bad("x_content_parse_exception", reason).into()
-}
-
-/// An option nobody knows, or one that takes other kinds of values.
-pub(crate) fn unknown_key(key: &str, value: &Value) -> Error {
-    parsing(format!("Unknown key for a {} in [{key}].", token(value)))
 }
 
 fn not_a_number(text: &str) -> Problem {
@@ -39,27 +19,6 @@ pub(crate) fn object<'a>(what: &str, value: &'a Value) -> Result<&'a Map<String,
     value
         .as_object()
         .ok_or_else(|| x_content(format!("[{what}] Expected START_OBJECT but was: {}", token(value))))
-}
-
-pub(crate) fn flag_text(text: &str) -> Result<bool> {
-    match text {
-        "" | "true" => Ok(true),
-        "false" => Ok(false),
-        other => Err(Error::invalid(format!(
-            "Failed to parse value [{other}] as only [true] or [false] are allowed."
-        ))),
-    }
-}
-
-pub(crate) fn flag(key: &str, value: &Value) -> Result<bool> {
-    match value {
-        Value::Bool(flag) => Ok(*flag),
-        Value::String(text) if !text.is_empty() => flag_text(text),
-        Value::String(_) => {
-            Err(Error::invalid("Failed to parse value [] as only [true] or [false] are allowed."))
-        }
-        other => Err(unknown_key(key, other)),
-    }
 }
 
 /// A 32 bit number, which most options are.
@@ -146,22 +105,6 @@ pub fn time_value(setting: &str, text: &str) -> Result<Option<Duration>> {
     match u64::try_from(number) {
         Ok(number) => Ok(Some(Duration::from_nanos(number.saturating_mul(nanos)))),
         Err(_) => Err(fails("negative durations are not supported")),
-    }
-}
-
-/// A name or a list of names.
-pub(crate) fn names(key: &str, value: &Value) -> Result<Vec<String>> {
-    match value {
-        Value::Array(items) => items
-            .iter()
-            .map(|item| match item {
-                Value::String(name) => Ok(name.clone()),
-                Value::Number(_) | Value::Bool(_) => Ok(java_text(item)),
-                other => Err(unknown_key(key, other)),
-            })
-            .collect(),
-        Value::String(name) => Ok(vec![name.clone()]),
-        other => Err(unknown_key(key, other)),
     }
 }
 

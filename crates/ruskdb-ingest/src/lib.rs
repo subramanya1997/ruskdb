@@ -7,6 +7,7 @@ mod indexer;
 mod merge_policy;
 mod patch;
 mod publish;
+mod scripted;
 mod update;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -27,6 +28,7 @@ pub use ids::SplitLookup;
 pub use indexer::CommitReport;
 pub use merge_policy::MergePolicy;
 pub use publish::conflict;
+pub use scripted::{Found, Place, Rewriter, Rewrites, Rewritten, Scripted};
 
 #[derive(Debug, Clone)]
 pub struct IngestConfig {
@@ -87,6 +89,7 @@ pub struct DocInput {
     /// Made up if there is none, which only a new document can do without.
     pub id: Option<String>,
     /// The JSON of the document, or for an update of the fields to change.
+    /// Not used if a script changes them.
     pub raw: String,
     pub action: Action,
     /// What has to be so for it to be carried out.
@@ -128,6 +131,8 @@ pub enum Action {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Update {
+    /// Says what becomes of the document, in place of the fields to change.
+    pub script: Option<Scripted>,
     pub upsert: Upsert,
     /// Write nothing if the document says the same already.
     pub detect_noop: bool,
@@ -137,7 +142,7 @@ pub struct Update {
 
 impl Default for Update {
     fn default() -> Self {
-        Self { upsert: Upsert::No, detect_noop: true, return_source: false }
+        Self { script: None, upsert: Upsert::No, detect_noop: true, return_source: false }
     }
 }
 
@@ -159,8 +164,11 @@ pub enum Outcome {
     Created,
     /// It replaced or changed the document that had its id.
     Updated,
-    /// The document says already what the update asks for.
+    /// The document says already what the update asks for, or its script asks
+    /// for nothing.
     Unchanged,
+    /// There is no document, and the script of the update wants none.
+    Declined,
     Deleted,
     /// There is no document to delete or to update.
     Missing,
@@ -265,8 +273,10 @@ impl PreparedBatch {
             (Action::Index, Some(_)) => indexer::Write::Replace,
             (Action::Create, Some(_)) => indexer::Write::Create,
             (Action::Delete, Some(_)) => indexer::Write::Delete,
-            (Action::Update(_), Some(_)) => {
-                patch::check(&input.raw)?;
+            (Action::Update(update), Some(_)) => {
+                if update.script.is_none() {
+                    patch::check(&input.raw)?;
+                }
                 // Which fields that brings is seen when it is applied.
                 return Ok((indexer::Write::Update, None, NewFields::new()));
             }

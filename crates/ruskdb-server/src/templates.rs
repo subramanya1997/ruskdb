@@ -25,7 +25,7 @@ pub(crate) use self::merge::overlay_values;
 use crate::Node;
 use crate::api::settings;
 use crate::streams::only_creates;
-use crate::warnings::{DYNAMIC_TEMPLATES, about_dots, about_doubles};
+use crate::warnings::{DYNAMIC_TEMPLATES, about_dots, about_doubles, about_source_mode};
 
 /// Name patterns one template may have.
 const MAX_PATTERNS: usize = 256;
@@ -132,12 +132,13 @@ impl Design {
         Self { config, aliases: BTreeMap::new() }
     }
 
-    fn add(&mut self, content: &Content) -> Result<()> {
+    pub(crate) fn add(&mut self, content: &Content) -> Result<()> {
         if let Some(settings) = &content.settings {
             settings::apply(&mut self.config, settings)?;
         }
         if let Some(mappings) = &content.mappings {
             merge::overlay(&mut self.config.mapping, Mapping::from_request(mappings)?);
+            about_source_mode(mappings);
         }
         self.add_aliases(content)
     }
@@ -611,7 +612,7 @@ impl Node {
     }
 
     /// Refuses a design that no index could be made from.
-    fn check_design(&self, design: &Design) -> Result<()> {
+    pub(crate) fn check_design(&self, design: &Design) -> Result<()> {
         design.config.validate()?;
         settings::check_analysis(&design.config)?;
         ruskdb_split::DocMapper::check(&design.config)?;

@@ -16,6 +16,7 @@ use ruskdb_metastore::names::aliases_of;
 use ruskdb_metastore::{Expand, Manifest, now_ms};
 use serde_json::{Map, Value, json};
 
+use super::allocation::NotVoting;
 use super::options::{Params, expand, flag, strict_flag};
 use super::settings::{self, nest};
 use super::stats::{Wanted, routing};
@@ -364,7 +365,16 @@ async fn metadata(node: &Node, uuid: &str, found: &[std::sync::Arc<Manifest>]) -
         );
     }
     let templates = &node.templates().await?.legacy;
+    let not_voting: std::sync::Arc<NotVoting> =
+        node.metastore.registry().read(node.config.search.manifest_staleness).await?;
     Ok(json!({
+        // Nobody votes on who is master.
+        "cluster_coordination": {
+            "term": 0,
+            "last_committed_config": [],
+            "last_accepted_config": [],
+            "voting_config_exclusions": not_voting.nodes,
+        },
         "cluster_uuid": uuid,
         "cluster_uuid_committed": uuid != "_na_",
         "templates": templates,

@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
-use ruskdb_common::{Error, IndexConfig, Result};
+use ruskdb_common::{Error, IndexConfig, KeptSource, Result};
 use ruskdb_metastore::{Access, Expand, Manifest, Metastore, SplitMeta, Target, VersionsMeta, split_key};
 use ruskdb_split::{DeletedDocs, DocMapper, SplitCache, SplitDirectory, SplitNumbers, Versions, read_error};
 use ruskdb_storage::Storage;
@@ -33,7 +33,7 @@ use crate::aggs;
 use crate::leaf::SplitStats;
 use crate::query::{QueryBuilder, changes_with_time};
 use crate::ranking::SortValue;
-use crate::request::{SearchRequest, SourceFilter, TrackTotal};
+use crate::request::{SearchRequest, SourceFilter, StoredFields, TrackTotal};
 use crate::response::{Hit, SearchResponse};
 use crate::restrict::IdHashes;
 use crate::suggest::Vocabulary;
@@ -525,17 +525,36 @@ impl SearchService {
         source: Option<Option<SourceFilter>>,
         max_staleness: Duration,
     ) -> Result<HashMap<String, Hit>> {
+        self.documents_with(index, ids, source, Vec::new(), max_staleness).await
+    }
+
+    /// Like [`documents`](Self::documents), with the values of the `stored`
+    /// fields.
+    pub async fn documents_with(
+        &self,
+        index: &str,
+        ids: Vec<String>,
+        source: Option<Option<SourceFilter>>,
+        stored: Vec<String>,
+        max_staleness: Duration,
+    ) -> Result<HashMap<String, Hit>> {
         // This is what makes searching it see the latest. It also knows no
         // index of a name that searching would take for a pattern.
-        self.inner.metastore.manifest(index, max_staleness).await?;
+        let manifest = self.inner.metastore.manifest(index, max_staleness).await?;
         if ids.is_empty() {
             return Ok(HashMap::new());
         }
+        // A search is refused if it wants a part of what is not there. Here
+        // the document is just returned without it.
+        let source = source.filter(|_| KeptSource::of(&manifest.config) != KeptSource::Nothing);
         let mut request = SearchRequest {
             size: ids.len(),
             query: Some(serde_json::json!({ "ids": { "values": ids } })),
             include_source: source.is_some(),
+            source_asked: source.is_some(),
             source_filter: source.flatten(),
+            stored_fields: (!stored.is_empty())
+                .then_some(StoredFields::Named { source: false, names: stored }),
             about: true,
             ..Default::default()
         };

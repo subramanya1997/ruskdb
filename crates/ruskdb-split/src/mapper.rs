@@ -6,14 +6,14 @@ use std::ops::Bound;
 
 use ruskdb_analysis::{Analyzer, Expansion, Registry, TantivyAnalyzer};
 use ruskdb_common::{
-    Error, FieldMapping, FieldType, IndexConfig, Kind, Leaf, Part, Problem, Result, Routing, TIMESTAMP,
-    java_text, mapping_error,
+    Error, FieldMapping, FieldType, IndexConfig, KeptSource, Kind, Leaf, Part, Problem, Result, Routing,
+    TIMESTAMP, java_text, mapping_error,
 };
 use ruskdb_dates::{DateError, DateFormat};
 use serde_json::Value;
 use tantivy::schema::{
     BytesOptions, DateOptions, DateTimePrecision, FAST, Field, INDEXED, IndexRecordOption, IpAddrOptions,
-    NumericOptions, STORED, STRING, Schema, SchemaBuilder, TEXT, TextFieldIndexing, TextOptions,
+    NumericOptions, STORED, STRING, Schema, SchemaBuilder, TEXT, TextFieldIndexing, TextOptions, Value as _,
 };
 use tantivy::store::{Compressor, ZstdCompressor};
 use tantivy::tokenizer::TokenizerManager;
@@ -56,6 +56,10 @@ pub struct MappedField {
     pub fast: bool,
     /// Whether a document that has any value is to be known by it.
     pub kept: bool,
+    /// Whether its values are to be stored, to be returned by themselves.
+    pub stored: bool,
+    /// Whether they are held apart, as the source may not have them.
+    pub(crate) held_apart: bool,
     /// For what a `search_as_you_type` field brings along: what it finds of
     /// that field's words.
     pub part: Option<Part>,
@@ -154,6 +158,7 @@ pub struct DocMapper {
     tokenizers: TokenizerManager,
     registry: Registry,
     routing: Routing,
+    kept_source: KeptSource,
     format: u32,
     pub(crate) tree: Tree,
 }
@@ -362,6 +367,8 @@ impl Fields<'_> {
             indexed,
             fast,
             kept: !fast && (indexed || mapping.flag("store", false)),
+            stored: mapping.flag("store", false),
+            held_apart: false,
             part: None,
             splits_queries: mapping.flag("split_queries_on_whitespace", false),
             counts_gaps: mapping.flag("enable_position_increments", true),
@@ -380,6 +387,7 @@ impl Fields<'_> {
         let parts = mapping.parts().map(|(part, what)| MappedField {
             name: format!("{name}.{part}"),
             sub_field: true,
+            stored: false,
             part: Some(what),
             ..field.clone()
         });
@@ -498,7 +506,8 @@ impl DocMapper {
         let mut builder = Schema::builder();
         let grows = config.can_grow();
         let id = builder.add_text_field(ID_FIELD, if grows { whole() | STORED } else { STRING | STORED });
-        // The original JSON, returned verbatim in hits. Stored, not indexed.
+        // The JSON that hits return. Stored, not indexed. An index that does
+        // not keep it has the field all the same, without values.
         let source = builder.add_text_field(SOURCE_FIELD, TextOptions::default().set_stored());
         let system = grows.then(|| SystemFields {
             field_names: builder.add_text_field("_field_names", whole()),
@@ -530,9 +539,16 @@ impl DocMapper {
                 None => fields.add(leaf)?,
             }
         }
-        let Fields { tokenizers, registry, builder, fields, .. } = fields;
+        let Fields { tokenizers, registry, builder, mut fields, .. } = fields;
         let names: HashMap<String, usize> =
             fields.iter().enumerate().map(|(n, field)| (field.name.clone(), n)).collect();
+        let kept_source = KeptSource::of(config);
+        if kept_source != KeptSource::Whole {
+            let stored = fields.iter().filter(|field| field.stored);
+            let owners: Vec<usize> =
+                stored.filter_map(|field| names.get(&field.stored_as)).copied().collect();
+            owners.into_iter().for_each(|owner| fields[owner].held_apart = true);
+        }
         let timestamp =
             config.timestamp_field.as_ref().and_then(|ts| names.get(ts)).map(|n| fields[*n].field);
         let required_time = config.mapping.wants_timestamp().then(|| names.get(TIMESTAMP).copied()).flatten();
@@ -551,6 +567,7 @@ impl DocMapper {
             registry,
             format: config.format,
             routing: Routing::of(config),
+            kept_source,
         })
     }
 
@@ -661,6 +678,23 @@ impl DocMapper {
 
     pub fn source_field(&self) -> Field {
         self.source
+    }
+
+    /// What is stored of the JSON of a document, to be returned as
+    /// `_source`.
+    pub fn kept_source(&self) -> &KeptSource {
+        &self.kept_source
+    }
+
+    /// The source of a document, if it is kept.
+    pub fn source_of<'a>(&self, doc: &'a TantivyDocument) -> Option<&'a str> {
+        doc.get_first(self.source).and_then(|value| value.as_str()).filter(|source| !source.is_empty())
+    }
+
+    /// The values that are held apart from the source: an object with a list
+    /// for each field, by the name it is [stored as](MappedField::stored_as).
+    pub fn held_apart<'a>(&self, doc: &'a TantivyDocument) -> Option<&'a str> {
+        doc.get_all(self.source).nth(1).and_then(|value| value.as_str())
     }
 
     /// `None` for an index from before they were kept.
