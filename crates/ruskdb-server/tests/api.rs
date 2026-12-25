@@ -1854,6 +1854,19 @@ async fn bulk_deletes_and_updates_in_order() {
     let (_, body) = api.bulk("/logs/_bulk?_source=true", &lines.map(String::from)).await;
     assert_eq!(body["errors"], false, "{body}");
     assert_eq!(body["items"][1]["update"]["get"]["_source"], json!({ "level": "y" }));
+
+    // Documents stand where they were written last, not where it was tried.
+    let update = |id: &str, n: u8| {
+        [json!({ "update": { "_id": id } }), json!({ "doc": { "n": n }, "doc_as_upsert": true })]
+    };
+    for updates in [vec![("b", 0), ("a", 0)], vec![("a", 1), ("b", 1), ("a", 1)]] {
+        let lines: Vec<String> =
+            updates.into_iter().flat_map(|(id, n)| update(id, n)).map(|line| line.to_string()).collect();
+        assert_eq!(api.bulk("/ordered/_bulk", &lines).await.1["errors"], false);
+    }
+    let (_, found) = api.get("/ordered/_search").await;
+    let ids: Vec<&Value> = found["hits"]["hits"].as_array().unwrap().iter().map(|hit| &hit["_id"]).collect();
+    assert_eq!(ids, ["a", "b"]);
 }
 
 /// The version, the sequence number and the reason of an answer.

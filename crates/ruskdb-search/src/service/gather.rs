@@ -86,6 +86,11 @@ fn illegal(reason: String) -> Problem {
     Problem::bad("illegal_argument_exception", reason)
 }
 
+/// What a request multiplies the scores of an index with.
+fn boost_of(request: &SearchRequest, index: &str) -> Option<f32> {
+    request.indices_boost.iter().find(|(name, _)| name == index).map(|(_, boost)| *boost)
+}
+
 /// Refuses pages that would keep too much in memory.
 fn check_windows(ctx: &QueryContext, request: &SearchRequest) -> Result<(), Problem> {
     let limit = ctx.number_setting("max_result_window", MAX_RESULT_WINDOW);
@@ -350,8 +355,8 @@ impl Job<'_> {
         let index = ctx.config.name.as_str();
         let queries = Queries::build(ctx, request, self.nearest, self.occasion);
         let Queries { mut query, post_filter, passes, named } = queries.map_err(Stop::of_query)?;
-        if let Some((_, boost)) = request.indices_boost.iter().find(|(name, _)| name == index) {
-            query = Boosted::boxed(query, *boost);
+        if let Some(boost) = boost_of(request, index) {
+            query = Boosted::boxed(query, boost);
         }
         let hits_query = post_filter.map(|filter| narrowed(query.box_clone(), filter));
         // Documents asked for by id are as many as there are ids.
@@ -652,8 +657,10 @@ impl SearchService {
                     // Which words count may change with the other splits.
                     && !beside.together.is_needed() =>
             {
+                // Aggregations may look at scores.
+                let boost = boost_of(request, index).unwrap_or(1.0);
                 let others = others.iter().map(|ctx| ctx.number).collect::<Option<Vec<_>>>();
-                others.map(|others| format!("{json}{number}{}{others:?}", shortcuts && only_split))
+                others.map(|others| format!("{json}{number}{}{boost}{others:?}", shortcuts && only_split))
             }
             _ => None,
         };
