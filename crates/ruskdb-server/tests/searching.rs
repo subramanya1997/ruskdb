@@ -508,9 +508,10 @@ async fn scrolls_and_points_in_time() {
     assert_eq!(api.refusal("POST", "/_search", body).await.0, 404);
 
     // Indexes that can have nothing for a filter are left out.
-    api.index("b", json!({ "n": { "type": "long" } }), &[json!({ "n": 100 })]).await;
-    let filter = json!({ "index_filter": { "range": { "n": { "gte": 50 } } } });
-    let opened = api.ok("POST", "/a,b/_pit?keep_alive=1m", filter).await;
+    api.index("b", json!({ "at": { "type": "date" } }), &[json!({ "at": "2020" })]).await;
+    api.index("c", json!({ "at": { "type": "date" } }), &[json!({ "at": "2010" })]).await;
+    let filter = json!({ "index_filter": { "range": { "at": { "gte": "2015" } } } });
+    let opened = api.ok("POST", "/a,b,c/_pit?keep_alive=1m", filter).await;
     assert_eq!(opened["_shards"]["total"], 1);
 
     for (method, path, body, reason) in [
@@ -584,7 +585,9 @@ async fn fields_and_what_can_be_done_with_them() {
     let api = Api::new();
     let properties = json!({
         "t": { "type": "text", "fields": { "raw": { "type": "keyword", "ignore_above": 3 } } },
-        "o": { "properties": { "n": { "type": "long" }, "none": { "type": "date" } } }
+        "o": { "properties": { "n": { "type": "date" }, "none": { "type": "date" } } },
+        "s": { "type": "keyword", "index": false, "doc_values": false, "store": true },
+        "v": { "type": "dense_vector", "dims": 1 },
     });
     api.index("a", properties, &[json!({ "t": "quick" }), json!({ "o": { "n": 5 } })]).await;
     api.index("b", json!({ "t": { "type": "keyword" } }), &[json!({ "t": "x" })]).await;
@@ -596,9 +599,16 @@ async fn fields_and_what_can_be_done_with_them() {
     assert_eq!(answer["fields"]["t"]["text"]["aggregatable"], false);
     assert_eq!(answer["fields"]["t"]["keyword"]["indices"], json!(["b"]));
     let answer = api.ok("POST", "/a/_field_caps?filters=-metadata", json!({ "fields": "*" })).await;
-    assert_eq!(names(&answer), ["o", "o.n", "o.none", "t", "t.raw"]);
-    let filled = "/a/_field_caps?fields=*&filters=-metadata&include_empty_fields=false";
-    assert_eq!(names(&api.ok("GET", filled, Value::Null).await), ["o", "o.n", "t"]);
+    assert_eq!(names(&answer), ["o", "o.n", "o.none", "s", "t", "t.raw", "v"]);
+    let filled = async |filters: &str| {
+        let path = format!("/a/_field_caps?fields=*&include_empty_fields=false&filters={filters}");
+        names(&api.ok("GET", &path, Value::Null).await)
+    };
+    assert_eq!(filled("-metadata").await, ["o", "o.n", "t"]);
+    // The word that is too long for `t.raw` was left out of it.
+    let of_all = ["_id", "_ignored", "_index", "_index_mode", "_seq_no", "_source", "_version"];
+    assert_eq!(filled("%2Bmetadata").await, of_all);
+    assert!(filled("-metadata,%2Bmetadata").await.is_empty());
     let filter = |from: Value| json!({ "index_filter": { "range": { "o.n": { "gte": from } } } });
     let of = |from: Value| api.ok("POST", "/a,b/_field_caps?fields=t", filter(from));
     assert_eq!(of(json!(5)).await["indices"], json!(["a"]));
@@ -608,10 +618,15 @@ async fn fields_and_what_can_be_done_with_them() {
         ("/a/_field_caps?fields=t", json!({ "fields": ["t"] })),
         ("/a/_field_caps?fields=t&filters=other", Value::Null),
         ("/a/_field_caps?fields=t", json!({ "index_filter": { "none": {} } })),
+        ("/a/_field_caps?fields=t", json!({ "index_filter": "t" })),
         ("/a/_field_caps?fields=t", json!({ "runtime_mappings": { "r": { "type": "long" } } })),
     ] {
         assert_eq!(api.refusal("POST", path, body).await.0, 400, "{path}");
     }
+    let more = json!({ "s": "x", "v": [1.0], "t": "long", "_doc_count": 2 });
+    api.ok("PUT", "/a/_doc/more?refresh=true", more).await;
+    assert_eq!(filled("-metadata").await, ["o", "o.n", "s", "t", "v"]);
+    assert_eq!(filled("%2Bmetadata").await, [&["_doc_count"], &of_all[..]].concat());
 }
 
 /// What is suggested for each word or phrase of a section.

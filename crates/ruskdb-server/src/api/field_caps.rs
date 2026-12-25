@@ -9,10 +9,11 @@ use serde_json::Value;
 
 use super::ApiResult;
 use super::asked::Asked;
+use super::bulk::token;
 use crate::Node;
 
 fn list(text: Option<&str>) -> Vec<String> {
-    let names = text.unwrap_or_default().split(',').map(str::trim);
+    let names = text.unwrap_or_default().split(',');
     names.filter(|name| !name.is_empty()).map(str::to_string).collect()
 }
 
@@ -44,8 +45,13 @@ fn fields_asked(asked: &Asked) -> Result<FieldsAsked> {
                         fields.names = vec![java_text(&value)];
                         in_body = true;
                     }
-                    ("fields", _) => return Err(wrong("fields has to be a name or a list of names".into())),
-                    ("index_filter", filter) => fields.index_filter = Some(filter),
+                    ("index_filter", filter @ Value::Object(_)) => fields.index_filter = Some(filter),
+                    ("fields" | "index_filter", value) => {
+                        return Err(wrong(format!(
+                            "{key} doesn't support values of type: {}",
+                            token(&value)
+                        )));
+                    }
                     ("runtime_mappings", Value::Object(none)) if none.is_empty() => {}
                     ("runtime_mappings", _) => {
                         return Err(Error::invalid("[runtime_mappings] is not supported yet"));
@@ -54,7 +60,7 @@ fn fields_asked(asked: &Asked) -> Result<FieldsAsked> {
                 }
             }
         }
-        _ => return Err(wrong("Expected START_OBJECT".into())),
+        other => return Err(wrong(format!("Expected START_OBJECT but was: {}", token(&other)))),
     }
     if in_url && in_body {
         return Err(Error::invalid(
