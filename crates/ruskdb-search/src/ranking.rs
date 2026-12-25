@@ -532,12 +532,17 @@ impl Key {
             Held::Boolean if text == "true" => SortValue::Long(1),
             Held::Boolean if text == "false" => SortValue::Long(0),
             held if held.is_date() && value.is_string() => {
+                if text.starts_with("now") {
+                    let why = "could not read the current timestamp";
+                    return Err(Problem::bad("parse_exception", why).into());
+                }
                 // In the format it was written in, which is the field's own
                 // unless the sort has one.
                 let nanos = match (&self.format, mapper.mapped(&self.field).map(MappedField::reading)) {
-                    (Some(format), _) => format.parse(&text, None).ok(),
+                    (Some(format), _) => format.date_math(&text, 0, None, false).ok(),
                     (None, Some(reading)) => {
-                        reading.counted_date(&text).or_else(|| reading.format.parse(&text, None).ok())
+                        let read = || reading.format.date_math(&text, 0, None, false).ok();
+                        reading.counted_date(&text).or_else(read)
                     }
                     (None, None) => None,
                 };
