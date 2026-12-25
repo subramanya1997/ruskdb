@@ -177,6 +177,14 @@ pub fn required_role(method: &Method, path: &str) -> Option<Role> {
         // Continuing and ending searches, which are in the path or the body.
         (Some("_search"), Some("scroll")) | (Some("_pit"), None) => return Some(Role::Read),
         (Some("_validate"), Some("query")) => return Some(Role::Read),
+        // Copies are written, and whoever may write may read. The rest is
+        // about operations that a key for writing can begin.
+        (Some("_reindex" | "_delete_by_query" | "_update_by_query"), _) if *method == Method::POST => {
+            return Some(Role::Write);
+        }
+        (Some("_tasks"), Some(id)) if *method == Method::POST && id != "_cancel" => {
+            return Some(Role::Write);
+        }
         (Some("_index_template" | "_component_template" | "_template" | "_alias" | "_aliases"), _) => {
             return Some(reading_or(Role::Admin));
         }
@@ -197,7 +205,7 @@ pub fn required_role(method: &Method, path: &str) -> Option<Role> {
         return Some(Role::Admin);
     }
     // Refreshing changes nothing, but it is for those who write.
-    if matches!(last, "_bulk" | "_refresh" | "_flush") {
+    if matches!(last, "_bulk" | "_refresh" | "_flush" | "_delete_by_query" | "_update_by_query") {
         return Some(Role::Write);
     }
     // Searching is a read even though clients send it as POST.
@@ -332,6 +340,9 @@ mod tests {
             (Method::GET, "/_cluster/state/metadata"),
             (Method::GET, "/_nodes/stats"),
             (Method::GET, "/_tasks"),
+            (Method::GET, "/_tasks/a:1"),
+            (Method::GET, "/_reindex"),
+            (Method::GET, "/_reindex/a:1"),
             (Method::GET, "/_ruskdb/stats"),
             (Method::POST, "/_ui/_msearch"),
             (Method::GET, "/_ui/anything"),
@@ -375,6 +386,15 @@ mod tests {
             (Method::POST, "/logs/_update/_mget"),
             (Method::POST, "/logs/_doc/_analyze"),
             (Method::GET, "/logs/_update/7"),
+            (Method::POST, "/logs/_delete_by_query"),
+            (Method::POST, "/a,b/_update_by_query"),
+            (Method::POST, "/_reindex"),
+            (Method::POST, "/_reindex/a:1/_rethrottle"),
+            (Method::POST, "/_reindex/_search/_cancel"),
+            (Method::POST, "/_delete_by_query/_search/_rethrottle"),
+            (Method::POST, "/_update_by_query/_search"),
+            (Method::POST, "/_tasks/a:1/_cancel"),
+            (Method::POST, "/_tasks/_search"),
         ] {
             assert_eq!(role(method.clone(), path), Some(Role::Write), "{method} {path}");
         }

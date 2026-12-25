@@ -1,6 +1,7 @@
 //! Putting together what the indexes of a search have found.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use ruskdb_common::{Error, FailedShard, Result};
 use ruskdb_split::SplitNumbers;
@@ -151,10 +152,11 @@ impl SearchService {
         let depth = if request.size == 0 { 0 } else { request.from + request.size };
         let candidates =
             top::merge(&ranking, candidates, depth, |(_, (_, hit))| hit, |(at, hit)| place_of(*at, hit));
-        let page: Vec<Placed> = candidates.into_iter().skip(request.from).collect();
+        let mut page: Vec<Placed> = candidates.into_iter().skip(request.from).collect();
 
+        response.hits = self.fetch_page(&gathered, &page, request.page_bytes).await?;
+        page.truncate(response.hits.len());
         response.last = page.last().map(|(_, (_, hit))| hit.keys.clone());
-        response.hits = self.fetch_page(&gathered, &page).await?;
         show_sort_values(&gathered, &page, &mut response.hits);
         if let (Some(collapse), Some(asked)) = (&collapse, &request.collapse) {
             for (hit, (_, (_, candidate))) in response.hits.iter_mut().zip(&page) {
@@ -196,8 +198,13 @@ impl SearchService {
     }
 
     /// Loads the hits of the final page only, each with the mapping of its
-    /// own index.
-    async fn fetch_page(&self, gathered: &[Gathered], page: &[Placed]) -> Result<Vec<Hit>> {
+    /// own index. Once their sources have `most` bytes the rest is left out.
+    async fn fetch_page(
+        &self,
+        gathered: &[Gathered],
+        page: &[Placed],
+        most: Option<usize>,
+    ) -> Result<Vec<Hit>> {
         struct Target {
             fetcher: Arc<Fetcher>,
             open: OpenSplit,
@@ -208,7 +215,22 @@ impl SearchService {
             fn load(&self, opened: &mut Opened) -> Result<Hit> {
                 self.fetcher.load(&self.open.stats, self.numbers.as_deref(), &self.hit, opened)
             }
+
+            /// `None` if there is no room for it. There is for the first.
+            fn load_into(&self, room: &Room, first: bool, opened: &mut Opened) -> Result<Option<Hit>> {
+                if room.used.load(Relaxed) >= room.most && !first {
+                    return Ok(None);
+                }
+                let hit = self.load(opened)?;
+                room.used.fetch_add(hit.source.as_ref().map_or(0, |source| source.get().len()), Relaxed);
+                Ok(Some(hit))
+            }
         }
+        struct Room {
+            most: usize,
+            used: AtomicUsize,
+        }
+        let room = Room { most: most.unwrap_or(usize::MAX), used: AtomicUsize::new(0) };
         if page.is_empty() {
             return Ok(Vec::new());
         }
@@ -228,7 +250,14 @@ impl SearchService {
             let _turn = self.inner.cores.acquire().await.map_err(Error::internal)?;
             return tokio::task::spawn_blocking(move || {
                 let mut opened = Opened::default();
-                targets.iter().map(|target| target.load(&mut opened)).collect()
+                let mut hits = Vec::with_capacity(targets.len());
+                for (n, target) in targets.iter().enumerate() {
+                    match target.load_into(&room, n == 0, &mut opened)? {
+                        Some(hit) => hits.push(hit),
+                        None => break,
+                    }
+                }
+                Ok(hits)
             })
             .await
             .map_err(join_err)?;
@@ -236,16 +265,21 @@ impl SearchService {
         // One task per document: each load is an independent read from the
         // split, so on a cold cache they wait on the bucket concurrently
         // instead of one after another.
-        let fetches = targets.into_iter().map(|target| async move {
-            let turn = self.remote_turn().await?;
-            tokio::task::spawn_blocking(move || {
-                let _turn = turn;
-                target.load(&mut Opened::default())
-            })
-            .await
-            .map_err(join_err)?
+        let room = Arc::new(room);
+        let fetches = targets.into_iter().enumerate().map(|(n, target)| {
+            let room = room.clone();
+            async move {
+                let turn = self.remote_turn().await?;
+                tokio::task::spawn_blocking(move || {
+                    let _turn = turn;
+                    target.load_into(&room, n == 0, &mut Opened::default())
+                })
+                .await
+                .map_err(join_err)?
+            }
         });
-        futures::future::try_join_all(fetches).await
+        let hits = futures::future::try_join_all(fetches).await?;
+        Ok(hits.into_iter().map_while(|hit| hit).collect())
     }
 }
 

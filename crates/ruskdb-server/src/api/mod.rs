@@ -5,6 +5,7 @@ mod aliases;
 mod analyze;
 mod asked;
 mod bulk;
+mod by_query;
 mod cat;
 mod cluster;
 mod conditions;
@@ -35,7 +36,9 @@ use axum::{Json, Router};
 use ruskdb_common::{Error, Result};
 use serde_json::{Value, json};
 
+pub(crate) use error::describe;
 pub use error::{ApiError, classify};
+pub(crate) use settings::replicas;
 
 use crate::Node;
 
@@ -93,6 +96,8 @@ pub fn router(node: Node) -> Router {
         .route("/{index}/_validate/query", get(queries::validate).post(queries::validate))
         .route("/{index}/_explain/{id}", get(queries::explain).post(queries::explain))
         .route("/{index}/_count", get(search::count).post(search::count))
+        .route("/{index}/_delete_by_query", post(by_query::delete))
+        .route("/{index}/_update_by_query", post(by_query::update))
         .route("/_stats", get(stats::all))
         .route("/_stats/{metrics}", get(stats::all_metrics))
         .route("/{index}/_stats", get(stats::of_index))

@@ -352,7 +352,7 @@ fn number(config: &IndexConfig, name: &str) -> Option<u64> {
 }
 
 /// How many copies an index is said to have besides the first.
-pub(super) fn replicas(config: &IndexConfig) -> u64 {
+pub(crate) fn replicas(config: &IndexConfig) -> u64 {
     number(config, "number_of_replicas").unwrap_or(1)
 }
 

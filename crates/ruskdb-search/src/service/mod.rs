@@ -32,6 +32,7 @@ use crate::query::{QueryBuilder, changes_with_time};
 use crate::ranking::SortValue;
 use crate::request::{SearchRequest, SourceFilter, TrackTotal};
 use crate::response::{Hit, SearchResponse};
+use crate::restrict::IdHashes;
 use crate::suggest::Vocabulary;
 
 pub use snapshot::Snapshot;
@@ -180,6 +181,7 @@ struct Inner {
     preloaded: Mutex<std::collections::HashSet<String>>,
     /// Vocabularies by (index, field, state of the index).
     vocabularies: moka::future::Cache<(String, String, String), Arc<Vocabulary>>,
+    id_hashes: IdHashes,
     /// How far scrolls have come, and what has been closed, by the key of
     /// the context.
     contexts_seen: moka::sync::Cache<String, contexts::Remembered>,
@@ -270,6 +272,7 @@ impl SearchService {
                 warmed: moka::sync::Cache::builder().max_capacity(200_000).build(),
                 preloaded: Mutex::default(),
                 vocabularies: moka::future::Cache::builder().max_capacity(64).build(),
+                id_hashes: IdHashes::default(),
                 contexts_seen: contexts::Remembered::cache(),
             }),
         }
