@@ -9,7 +9,7 @@ use parking_lot::RwLock;
 use ruskdb_common::{Error, MetricScripts, Problem, Result, java_text};
 use ruskdb_metastore::names::matches;
 use ruskdb_metastore::{Metastore, Section};
-use ruskdb_search::MetricRules;
+use ruskdb_search::{MAX_BUCKETS, Rule};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -53,6 +53,10 @@ const ONLY_ALLOWED_METRICS: &str = "search.aggs.only_allowed_metric_scripts";
 const ALLOWED_INLINE_METRICS: &str = "search.aggs.allowed_inline_metric_scripts";
 const ALLOWED_STORED_METRICS: &str = "search.aggs.allowed_stored_metric_scripts";
 
+/// How many buckets an answer may have, which is never more than nodes have
+/// memory for.
+const MOST_BUCKETS: &str = "search.max_buckets";
+
 /// Settings whose values are lists, kept as JSON: there may be commas in
 /// scripts.
 const LISTS: &[&str] = &[ALLOWED_INLINE_METRICS, ALLOWED_STORED_METRICS, KEEPS_FAILURES];
@@ -69,6 +73,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     (ONLY_ALLOWED_METRICS, "false"),
     (ALLOWED_INLINE_METRICS, "[]"),
     (ALLOWED_STORED_METRICS, "[]"),
+    (MOST_BUCKETS, "65536"),
 ];
 
 /// Settings and groups of settings that are kept for clients that set them,
@@ -163,6 +168,16 @@ fn check(kind: &str, name: &str, value: &str) -> Result<()> {
             Ok(_) => Ok(()),
             Err(_) => Err(Error::invalid(format!("Failed to parse value [{value}] for setting [{name}]"))),
         },
+        MOST_BUCKETS => match value.parse::<i64>() {
+            Err(_) => Err(Error::invalid(format!("Failed to parse value [{value}] for setting [{name}]"))),
+            Ok(..0) => Err(Error::invalid(format!(
+                "Failed to parse value [{value}] for setting [{name}] must be >= 0"
+            ))),
+            Ok(most) if most > MAX_BUCKETS as i64 => Err(Error::invalid(format!(
+                "{kind} setting [{name}] with more than [{MAX_BUCKETS}] is not supported yet"
+            ))),
+            Ok(_) => Ok(()),
+        },
         _ if name.starts_with("logger.") && !LEVELS.contains(&value.to_ascii_lowercase().as_str()) => {
             Err(Error::invalid(format!("Unknown level constant [{}].", value.to_uppercase())))
         }
@@ -256,30 +271,53 @@ fn find(name: &str, transient: &Settings, persistent: &Settings) -> String {
     transient.get(name).or(persistent.get(name)).cloned().or_else(default).unwrap_or_default()
 }
 
-/// Which scripts scripted metrics may have, by the settings of the cluster.
-/// Those of other nodes count once they are `max_staleness` old.
-pub(crate) fn metric_rules(
+/// Finds the value of a setting by its name.
+type Settled<'a> = dyn Fn(&str) -> String + 'a;
+
+/// What `read` makes of the settings of the cluster, which it is given by
+/// name. Those of other nodes count once they are `max_staleness` old.
+fn rule<T: 'static>(
     metastore: &Metastore,
     transient: &Transient,
     max_staleness: Duration,
-) -> MetricRules {
+    read: fn(&Settled<'_>) -> T,
+) -> Rule<T> {
     let (metastore, transient) = (metastore.clone(), transient.clone());
     Box::new(move || {
         let (metastore, transient) = (metastore.clone(), transient.clone());
         Box::pin(async move {
             let persistent = metastore.registry().read::<Persistent>(max_staleness).await?;
             let transient = transient.read();
-            let find = |name: &str| find(name, &transient, &persistent.settings);
-            if find(ONLY_ALLOWED_METRICS) != "true" {
-                return Ok(MetricScripts::All);
-            }
-            let list = |name: &str| read_list(&find(name)).into_iter().collect();
-            Ok(MetricScripts::Only {
-                inline: list(ALLOWED_INLINE_METRICS),
-                stored: list(ALLOWED_STORED_METRICS),
-            })
+            Ok(read(&|name| find(name, &transient, &persistent.settings)))
         })
     })
+}
+
+/// Which scripts scripted metrics may have.
+pub(crate) fn metric_rules(
+    metastore: &Metastore,
+    transient: &Transient,
+    max_staleness: Duration,
+) -> Rule<MetricScripts> {
+    rule(metastore, transient, max_staleness, |find| {
+        let list = |name: &str| read_list(&find(name)).into_iter().collect();
+        match find(ONLY_ALLOWED_METRICS) == "true" {
+            true => MetricScripts::Only {
+                inline: list(ALLOWED_INLINE_METRICS),
+                stored: list(ALLOWED_STORED_METRICS),
+            },
+            false => MetricScripts::All,
+        }
+    })
+}
+
+/// How many buckets an answer may have.
+pub(crate) fn bucket_rule(
+    metastore: &Metastore,
+    transient: &Transient,
+    max_staleness: Duration,
+) -> Rule<usize> {
+    rule(metastore, transient, max_staleness, |find| find(MOST_BUCKETS).parse().unwrap_or(MAX_BUCKETS))
 }
 
 impl Node {
@@ -410,7 +448,8 @@ mod tests {
             (json!({ "cluster.name": "x" }), "not dynamically updateable"),
             (json!({ "colour": 1 }), "not recognized"),
             (json!({ "indices.breakers": 1 }), "not supported yet"),
-            (json!({ "search": { "max_buckets": 3 } }), "not supported yet"),
+            (json!({ "search": { "max_buckets": 65537 } }), "not supported yet"),
+            (json!({ "search": { "max_buckets": -1 } }), "must be >= 0"),
             (json!({ "search.default_allow_partial_results": false }), "not supported yet"),
             (json!({ "action.destructive_requires_name": 1 }), "Failed to parse"),
             (json!({ "search.aggs.only_allowed_metric_scripts": "yes" }), "Failed to parse"),

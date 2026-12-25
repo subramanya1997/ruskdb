@@ -2,6 +2,7 @@
 
 mod capabilities;
 mod contexts;
+mod disk_usage;
 mod everywhere;
 mod failures;
 mod finish;
@@ -40,7 +41,7 @@ use tantivy::{Executor, Index, ReloadPolicy, Searcher};
 use tokio::sync::OnceCell;
 
 use self::everywhere::Everywhere;
-use crate::aggs;
+use crate::aggs::{self, MAX_BUCKETS};
 use crate::leaf::SplitStats;
 use crate::query::constants::asks_index_name;
 use crate::query::mishap::Mishap;
@@ -53,8 +54,9 @@ use crate::suggest::Vocabulary;
 use crate::turn;
 
 pub use capabilities::FieldsAsked;
+pub use disk_usage::{DiskUsage, FieldUsage};
 pub use snapshot::Snapshot;
-pub use validate::Validated;
+pub use validate::{Validated, Validation};
 pub use vectors::{Given, VectorsAsked, WordFilter};
 pub use vocabulary::SuggestResponse;
 
@@ -258,11 +260,12 @@ struct Inner {
     /// How far scrolls have come, and what has been closed, by the key of
     /// the context.
     contexts_seen: moka::sync::Cache<String, contexts::Remembered>,
-    metric_rules: OnceLock<MetricRules>,
+    metric_rules: OnceLock<Rule<MetricScripts>>,
+    bucket_rule: OnceLock<Rule<usize>>,
 }
 
-/// Finds out which scripts scripted metrics may have at the moment.
-pub type MetricRules = Box<dyn Fn() -> BoxFuture<'static, Result<MetricScripts>> + Send + Sync>;
+/// Finds out what a setting of the cluster is at the moment.
+pub type Rule<T> = Box<dyn Fn() -> BoxFuture<'static, Result<T>> + Send + Sync>;
 
 /// Which indexes a search is about: an expression, and how it is taken.
 #[derive(Debug, Clone, Copy)]
@@ -314,11 +317,19 @@ struct Moment<'a> {
     after: Option<&'a [SortValue]>,
     /// The splits of all indexes, where scores go by them together.
     everywhere: Option<&'a Everywhere<'a>>,
+    /// How many the answer may have.
+    most_buckets: usize,
 }
 
 impl Moment<'_> {
     fn begin() -> Self {
-        Self { started: Instant::now(), now: crate::query::now(), after: None, everywhere: None }
+        Self {
+            started: Instant::now(),
+            now: crate::query::now(),
+            after: None,
+            everywhere: None,
+            most_buckets: MAX_BUCKETS,
+        }
     }
 }
 
@@ -367,14 +378,21 @@ impl SearchService {
                 id_hashes: IdHashes::default(),
                 contexts_seen: contexts::Remembered::cache(),
                 metric_rules: OnceLock::new(),
+                bucket_rule: OnceLock::new(),
             }),
         }
     }
 
     /// Restricts the scripts of scripted metrics, for good. Without rules any
     /// may run.
-    pub fn restrict_metrics(&self, rules: MetricRules) {
+    pub fn restrict_metrics(&self, rules: Rule<MetricScripts>) {
         let _ = self.inner.metric_rules.set(rules);
+    }
+
+    /// Limits how many buckets an answer may have, for good. It never has
+    /// more than [`MAX_BUCKETS`].
+    pub fn limit_buckets(&self, rule: Rule<usize>) {
+        let _ = self.inner.bucket_rule.set(rule);
     }
 
     /// Drops every open split reader and every local split copy, so the
@@ -633,6 +651,13 @@ impl SearchService {
         }))
     }
 
+    async fn most_buckets(&self, aggs: Option<&Arc<aggs::Request>>) -> Result<usize> {
+        match self.inner.bucket_rule.get() {
+            Some(rule) if aggs.is_some_and(|aggs| aggs.has_buckets) => Ok(rule().await?.min(MAX_BUCKETS)),
+            _ => Ok(MAX_BUCKETS),
+        }
+    }
+
     /// The versions and sequence numbers in an open split of an index.
     async fn numbers(&self, index: &str, split: &OpenSplit) -> Result<Arc<SplitNumbers>> {
         let Numbers { first_seq_no, versions, opened } = &*split.numbers;
@@ -779,8 +804,9 @@ impl SearchService {
         let aggs = aggs.as_ref();
         self.settled(scope, || async {
             let moment = Moment::begin();
-            let parts = self.parts(scope).await?;
-            self.search_with(&parts, request, aggs, moment).await
+            // Both may have to ask the bucket.
+            let (parts, most_buckets) = tokio::try_join!(self.parts(scope), self.most_buckets(aggs))?;
+            self.search_with(&parts, request, aggs, Moment { most_buckets, ..moment }).await
         })
         .await
     }

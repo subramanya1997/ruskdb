@@ -32,7 +32,7 @@ use crate::term::CachedTermQuery;
 const MAX_LEN: usize = 10_000;
 
 /// A query in words.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct Described {
     pub kind: &'static str,
     pub text: String,
@@ -41,6 +41,11 @@ pub(crate) struct Described {
 impl Described {
     pub fn new(kind: &'static str, text: impl Into<String>) -> Self {
         Self { kind, text: text.into() }
+    }
+
+    /// A search for the nearest to a vector.
+    pub fn of_nearest(field: &str) -> Self {
+        Self::new("KnnVectorQuery", format!("KnnVectorQuery [field={field}]"))
     }
 }
 
@@ -239,7 +244,7 @@ fn with_parts(query: &dyn Query, schema: &Schema) -> Described {
         return Described::new("PhraseQuery", text);
     }
     if let Some(VectorQuery { sought, .. }) = query.downcast_ref() {
-        return Described::new("KnnVectorQuery", format!("KnnVectorQuery [field={}]", sought.field));
+        return Described::of_nearest(&sought.field);
     }
     if let Some(query) = query.downcast_ref::<FeatureQuery>() {
         let (text, is_one_of_several) = query.text();

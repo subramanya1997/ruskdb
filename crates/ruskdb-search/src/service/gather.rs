@@ -313,13 +313,10 @@ impl Job<'_> {
         let aggs = match self.aggs {
             Some(aggs) => {
                 let (number, filter) = (self.number as u64, self.filter);
-                let (occasion, needs) = (self.beside, Default::default());
-                let binding = aggs::Binding { index, number, ctx, filter, occasion, needs };
-                let mut bound = aggs.bind(&binding, self.only_index)?;
-                if self.request.profile {
-                    bound.measure();
-                }
-                Some(Arc::new(bound))
+                let meters = self.request.profile.then(|| aggs.meters());
+                let (occasion, meters, needs) = (self.beside, meters.as_ref(), Default::default());
+                let binding = aggs::Binding { index, number, ctx, filter, occasion, meters, needs };
+                Some(Arc::new(aggs.bind(&binding, self.only_index)?))
             }
             None => None,
         };
@@ -442,7 +439,7 @@ impl SearchService {
             return Err(Stop::Index(gone.clone()));
         }
         let inner = &self.inner;
-        let Moment { started, now, after, everywhere } = moment;
+        let Moment { started, now, after, everywhere, .. } = moment;
         let manifest = &part.manifest;
         let filtered = part.filter.as_ref().map(|filter| filtered(asked, filter));
         let request = filtered.as_ref().unwrap_or(asked);
@@ -493,6 +490,7 @@ impl SearchService {
         let mut profile = request.profile.then(|| {
             let schema = ctx.builder.mapper().schema();
             Profile {
+                sections: nearest.efforts.clone(),
                 times: Times { planning: planning.elapsed(), ..Times::default() },
                 query: describe(plan.hits_query.as_ref().unwrap_or(&plan.query).as_ref(), schema),
                 passes: plan.passes.iter().map(|pass| pass.described(schema)).collect(),

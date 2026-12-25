@@ -40,6 +40,8 @@ pub(crate) enum Allowed {
     AllBut(NumberSet<u64>),
     /// Those of these that are not of those.
     Between(NumberSet<u64>, NumberSet<u64>),
+    /// Those less than this.
+    Below(u64),
     Part {
         held: Held,
         part: i64,
@@ -58,6 +60,7 @@ impl Allowed {
             Allowed::Only(set) => set.contains(&raw),
             Allowed::AllBut(set) => !set.contains(&raw),
             Allowed::Between(only, but) => only.contains(&raw) && !but.contains(&raw),
+            Allowed::Below(end) => raw < *end,
             Allowed::Part { held, part, parts } => {
                 let bits = match held {
                     Held::Double => f64::to_bits(held.number(raw)) as i64,

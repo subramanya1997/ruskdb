@@ -539,6 +539,7 @@ fn key_number(bucket: &Bucket, of: Of<'_>, at: &str) -> Result<Option<f64>> {
         ("date_histogram" | "auto_date_histogram", _) => "ZonedDateTime",
         ("composite", _) => "ArrayMap",
         ("ip_prefix", _) => "BytesRef",
+        ("geohash_grid" | "geotile_grid", _) => "GeoPoint",
         (_, Key::Many(_)) => "ArrayList",
         (_, Key::Missing | Key::Text(_) | Key::Address(_)) => "String",
         (_, key) => return Ok(key.number()),

@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use ruskdb_common::{Error, IndexConfig};
 use ruskdb_ingest::{Action, DocInput};
-use ruskdb_search::SearchResponse;
+use ruskdb_search::{SearchResponse, Validation};
 use ruskdb_testkit::TestCluster;
 use serde_json::{Value, json};
 
@@ -502,7 +502,10 @@ async fn documents_may_ask_for_matches_with_runtime_fields() {
     let marked = cluster.search("trips", json!({ "query": query, "highlight": highlight })).await.unwrap();
     assert_eq!(ids(&marked), ["2"]);
     assert_eq!(marked.hits[0].highlight, Some(json!({ "k": ["<em>b</em>"] })));
-    let told = cluster.search.validate("trips", Some(&query)).await.unwrap().remove(0).outcome.unwrap();
+    let Validation::By(told) = cluster.search.validate("trips", Some(&query)).await.unwrap() else {
+        panic!()
+    };
+    let told = told[0].outcome.as_ref().unwrap();
     assert!(told.contains(" -k:c -"), "{told}");
     let gone = DocInput { id: Some("5".into()), action: Action::Delete, ..DocInput::default() };
     cluster.ingest.write("trips", vec![gone]).await.unwrap();

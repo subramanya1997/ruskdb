@@ -5,11 +5,13 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
 use futures::{StreamExt, TryStreamExt};
-use ruskdb_common::{Error, Kind, MODE_FIELD, Mapping, Part as FieldPart, Result, glob, java_text};
-use ruskdb_split::{DocMapper, IGNORED_FIELD, MappedField, ROUTING_FIELD, ROUTING_HASH_FIELD, SERIES_FIELD};
+use ruskdb_common::{
+    DOC_COUNT, Error, Kind, MODE_FIELD, Mapping, Part as FieldPart, Result, glob, java_text,
+};
+use ruskdb_split::{DocMapper, MappedField, ROUTING_HASH_FIELD, SERIES_FIELD};
 use serde_json::{Map, Value, json};
-use tantivy::Searcher;
 use tantivy::schema::Field;
+use tantivy::{Searcher, Term};
 
 use super::{Part, Scope, SearchService, join_err};
 use crate::leaf::err;
@@ -42,7 +44,7 @@ struct Capability {
     metadata: bool,
     searchable: bool,
     aggregatable: bool,
-    /// Of objects: whether their fields go by their own names too.
+    /// Of what has fields of its own: whether they go by their own names too.
     passthrough: Option<bool>,
     meta: BTreeMap<String, String>,
     /// In an index of time series: whether it tells them apart, or what kind
@@ -54,6 +56,7 @@ struct Capability {
 /// Fields every document has, with their types and whether documents can be
 /// sorted by them.
 const METADATA: &[(&str, bool)] = &[
+    (DOC_COUNT, false),
     ("_id", false),
     ("_ignored", true),
     ("_index", true),
@@ -124,7 +127,9 @@ impl Capability {
         };
         let meta = field.options.get("meta").and_then(Value::as_object).into_iter().flatten();
         let mapped = mapper.mapped(path);
+        let passthrough = (field.kind == Kind::Flattened).then(|| field.flag("passthrough", false));
         Some(Self {
+            passthrough,
             dimension: mapped.is_some_and(|field| field.dimension),
             metric: mapped.and_then(|field| field.metric.clone()),
             kind: family(field.kind),
@@ -139,7 +144,8 @@ impl Capability {
 /// Filters, taken apart.
 #[derive(Debug, Default)]
 struct Filters {
-    metadata: Option<bool>,
+    only_metadata: bool,
+    no_metadata: bool,
     no_parents: bool,
     no_nested: bool,
     no_sub_fields: bool,
@@ -150,8 +156,8 @@ impl Filters {
         let mut filters = Self::default();
         for name in names {
             match name.as_str() {
-                "+metadata" => filters.metadata = Some(true),
-                "-metadata" => filters.metadata = Some(false),
+                "+metadata" => filters.only_metadata = true,
+                "-metadata" => filters.no_metadata = true,
                 "-parent" => filters.no_parents = true,
                 "-nested" => filters.no_nested = true,
                 "-multifield" => filters.no_sub_fields = true,
@@ -174,7 +180,7 @@ fn fields_of(mapping: &Mapping, mapper: &DocMapper, asked: &FieldsAsked, filters
     let named = |path: &str| asked.names.iter().any(|name| glob(name, path));
     let typed = |found: &Capability| asked.types.is_empty() || asked.types.iter().any(|t| t == found.kind);
     let mut fields = Fields::new();
-    if filters.metadata != Some(false) {
+    if !filters.no_metadata {
         let has_all = mapper.system_fields().is_some();
         for (name, aggregatable) in METADATA {
             let of_series = matches!(*name, ROUTING_HASH_FIELD | SERIES_FIELD);
@@ -184,15 +190,17 @@ fn fields_of(mapping: &Mapping, mapper: &DocMapper, asked: &FieldsAsked, filters
             {
                 continue;
             }
-            let searchable = *name != "_source" && !of_series && !NOT_SEARCHED.contains(name);
+            let searchable =
+                !matches!(*name, "_source" | DOC_COUNT) && !of_series && !NOT_SEARCHED.contains(name);
+            let kind = if *name == DOC_COUNT { Kind::Integer.name() } else { name };
             let (metadata, aggregatable) = (true, *aggregatable);
             fields.insert(
                 name.to_string(),
-                Capability { kind: name, metadata, searchable, aggregatable, ..Capability::default() },
+                Capability { kind, metadata, searchable, aggregatable, ..Capability::default() },
             );
         }
     }
-    if filters.metadata != Some(true) {
+    if !filters.only_metadata {
         // What fields bring along is not in the mapping.
         let parts = mapper.all().filter(|field| field.part.is_some() && !filters.no_sub_fields);
         for field in parts.filter(|field| named(&field.name)) {
@@ -241,7 +249,9 @@ fn runtime_fields(mapper: &DocMapper) -> Fields {
 
 fn add_parents(fields: &mut Fields, mapping: &Mapping) {
     let mut objects = Fields::new();
-    for path in fields.keys().flat_map(|path| parents(path)) {
+    // Of another name for a field, those that the field itself is in.
+    let own = |path| mapping.get(path).filter(|f| f.kind == Kind::Alias).and_then(|f| f.text("path"));
+    for path in fields.keys().flat_map(|path| parents(own(path).unwrap_or(path))) {
         if let Some(object) = mapping.get(path).filter(|field| field.kind.is_object())
             && !objects.contains_key(path)
         {
@@ -251,9 +261,50 @@ fn add_parents(fields: &mut Fields, mapping: &Mapping) {
     fields.extend(objects);
 }
 
+/// What shows that a document has a value for a field.
+#[derive(Debug, Clone)]
+enum Sign {
+    /// Anything in its index or column.
+    Of(Field),
+    /// Its name among those of the fields that have neither.
+    Listed(Term),
+}
+
+/// Where to look for values of a field, if it can be known.
+fn sign_of(path: &str, mapping: &Mapping, mapper: &DocMapper) -> Option<Sign> {
+    let listed = |path: &str| {
+        let names = mapper.system_fields()?.field_names;
+        Some(Sign::Listed(Term::from_field_text(names, path)))
+    };
+    match path {
+        DOC_COUNT => return mapper.doc_count().map(Sign::Of),
+        "_ignored" | "_routing" => return mapper.field(path).map(|(field, _)| Sign::Of(field)),
+        _ => {}
+    }
+    let target = mapping.get(path).filter(|field| field.kind == Kind::Alias);
+    let path = target.and_then(|field| field.text("path")).unwrap_or(path);
+    match mapper.mapped(path) {
+        Some(field) if field.runtime.is_some() => None,
+        Some(field) if field.kept && !field.indexed => listed(path),
+        Some(field) => Some(Sign::Of(field.field)),
+        None => mapper.vector(path).and_then(|_| listed(path)),
+    }
+}
+
 /// Whether a document of a split has a value for a field, or had one and is
 /// deleted now.
-fn is_filled(searcher: &Searcher, field: Field) -> tantivy::Result<bool> {
+fn is_filled(searcher: &Searcher, sign: &Sign) -> tantivy::Result<bool> {
+    let field = match sign {
+        Sign::Of(field) => *field,
+        Sign::Listed(name) => {
+            for segment in searcher.segment_readers() {
+                if segment.inverted_index(name.field())?.get_term_info(name)?.is_some() {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+    };
     let entry = searcher.schema().get_field_entry(field);
     for segment in searcher.segment_readers() {
         if entry.is_indexed() {
@@ -410,31 +461,21 @@ impl SearchService {
     /// Those of `fields` that documents have values for.
     async fn filled(&self, part: &Part, mapper: &DocMapper, fields: &Fields) -> Result<HashSet<String>> {
         let manifest = &part.manifest;
-        let mapping = &manifest.config.mapping;
-        let mut wanted: Vec<(String, Field)> = Vec::new();
+        let mut wanted: Vec<(String, Sign)> = Vec::new();
         let mut filled = HashSet::new();
-        let holds_any = manifest.splits.iter().any(|split| split.num_docs > 0);
+        let has_documents = manifest.splits.iter().any(|split| split.num_docs > 0);
         for (path, found) in fields {
-            if found.metadata {
-                match (path.as_str(), mapper.schema().get_field(path)) {
-                    // An index has these by itself.
-                    ("_index" | MODE_FIELD, _) => drop(filled.insert(path.clone())),
-                    (IGNORED_FIELD | ROUTING_FIELD, Ok(field)) => wanted.push((path.clone(), field)),
-                    // Every document has the others.
-                    _ if holds_any => drop(filled.insert(path.clone())),
-                    _ => {}
-                }
-                continue;
-            }
-            let target = mapping.get(path).filter(|field| field.kind == Kind::Alias);
-            match mapper.mapped(target.and_then(|field| field.text("path")).unwrap_or(path)) {
+            match sign_of(path, &manifest.config.mapping, mapper) {
+                Some(sign) => wanted.push((path.clone(), sign)),
+                None if path == DOC_COUNT => {}
+                // Every document has these, and every index those.
+                None if found.metadata
+                    && !has_documents
+                    && !matches!(path.as_str(), "_index" | MODE_FIELD) => {}
                 // Not known, so it is not left out.
-                Some(MappedField { kept: true, kind: Kind::Binary, .. })
-                | Some(MappedField { runtime: Some(_), .. })
-                | None => {
+                None => {
                     filled.insert(path.clone());
                 }
-                Some(MappedField { field, .. }) => wanted.push((path.clone(), *field)),
             }
         }
         // Most splits have values for most fields, so the largest settle
@@ -459,8 +500,8 @@ impl SearchService {
                         let index = manifest.config.name.as_str();
                         let searcher = self.reader(index, split, schema, opened).await?.searcher;
                         let look = move || {
-                            let has = |field: &Field| is_filled(&searcher, *field).map_err(err);
-                            asked.iter().map(|(_, field)| has(field)).collect::<Result<Vec<bool>>>()
+                            let has = |sign: &Sign| is_filled(&searcher, sign).map_err(err);
+                            asked.iter().map(|(_, sign)| has(sign)).collect::<Result<Vec<bool>>>()
                         };
                         tokio::task::spawn_blocking(look).await.map_err(join_err)?
                     }
@@ -527,6 +568,7 @@ mod tests {
             json!({
                 "a": { "type": "search_as_you_type", "max_shingle_size": 2, "meta": { "unit": "x" } },
                 "b": { "type": "binary" }, "d": { "type": "binary", "doc_values": true },
+                "f": { "type": "flattened" },
                 "u": { "type": "text", "doc_values": true, "index": false },
             }),
         );
@@ -542,6 +584,7 @@ mod tests {
             ("a._index_prefix", "prefix", true, false),
             ("b", "binary", false, false),
             ("d", "binary", true, false),
+            ("f", "flattened", true, true),
             ("u", "text", true, true),
         ] {
             let found = &all[path][kind];
@@ -549,8 +592,9 @@ mod tests {
             assert_eq!(found["aggregatable"], aggregatable, "{path}");
             assert_eq!(found.get("meta").is_some(), path == "a", "{path}");
         }
-        assert_eq!(all.as_object().unwrap().len(), 6);
-        assert_eq!(told(&[config], &names("-multifield")).as_object().unwrap().len(), 4);
+        assert_eq!(all["f"]["flattened"]["passthrough"], false);
+        assert_eq!(all.as_object().unwrap().len(), 7);
+        assert_eq!(told(&[config], &names("-multifield")).as_object().unwrap().len(), 5);
     }
 
     #[test]
@@ -572,7 +616,8 @@ mod tests {
         assert_eq!(fields(&["*"], &["-metadata"], &[]), "title title.raw user user.age user.name");
         assert_eq!(fields(&["*"], &["-metadata", "-parent", "-multifield"], &[]), "title user.age user.name");
         assert_eq!(fields(&["*"], &[], &["long"]), "user user.age");
-        assert!(fields(&["*"], &["+metadata"], &[]).starts_with("_id _ignored _index"));
+        assert!(fields(&["*"], &["+metadata"], &[]).starts_with("_doc_count _id _ignored _index"));
+        assert_eq!(fields(&["*"], &["+metadata", "-metadata"], &[]), "");
         assert!(Filters::parse(&["metadata".into()]).is_err());
     }
 

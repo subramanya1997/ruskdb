@@ -248,6 +248,7 @@ pub fn required_role(method: &Method, path: &str) -> Option<Role> {
         "_field_caps",
         "_mtermvectors",
         "_rank_eval",
+        "_disk_usage",
     ];
     if SEARCHES.contains(&last) || matches!(*method, Method::GET | Method::HEAD) {
         return Some(Role::Read);
@@ -394,6 +395,7 @@ mod tests {
             (Method::GET, "/logs"),
             (Method::HEAD, "/logs"),
             (Method::GET, "/logs/_stats"),
+            (Method::POST, "/logs/_disk_usage"),
             (Method::GET, "/_cat/indices"),
             (Method::GET, "/_cat/aliases/a"),
             (Method::GET, "/_stats/docs"),
