@@ -16,6 +16,8 @@ mod features;
 mod left_out;
 #[path = "vectors/lookups.rs"]
 mod lookups;
+#[path = "vectors/retrievers.rs"]
+mod retrievers;
 #[path = "vectors/values.rs"]
 mod values;
 

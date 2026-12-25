@@ -139,7 +139,7 @@ impl Fetcher {
         }
         let highlighter = match &request.highlight {
             Some(spec) => {
-                let query = request.query.as_ref();
+                let query = request.found_by.as_ref().or(request.query.as_ref());
                 Some(Highlighter::new(ctx, spec, query, !request.knn.is_empty(), occasion)?)
             }
             None => None,

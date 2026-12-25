@@ -393,9 +393,13 @@ async fn repeated_searches_are_answered_from_the_result_cache_until_the_index_ch
     let lookup = json!({ "lookup": { "index": "asked", "id": "it", "path": "v" } });
     let knn = json!({ "field": "v", "k": 1, "query_vector_builder": lookup });
     let terms = json!({ "terms": { "_id": { "index": "asked", "id": "it", "path": "id" } } });
+    let again = json!({ "window_size": 1, "query": { "rescore_query": { "match_all": {} } } });
+    let rescorer = json!({ "retriever": { "knn": knn }, "rescore": again });
     for body in [
         json!({ "knn": knn }),
         json!({ "query": { "bool": { "must": [{ "knn": knn }] } } }),
+        json!({ "retriever": { "knn": knn } }),
+        json!({ "retriever": { "rescorer": rescorer } }),
         json!({ "query": terms }),
         json!({ "post_filter": terms, "aggs": { "a": { "filter": terms } } }),
     ] {

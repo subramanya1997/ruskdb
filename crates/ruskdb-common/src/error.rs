@@ -107,6 +107,12 @@ impl Problem {
         self
     }
 
+    /// What went wrong in the parts of it, told along with it.
+    pub fn with_suppressed(mut self, problems: Vec<Problem>) -> Self {
+        self.details.push(("suppressed".into(), Detail::Problems(problems)));
+        self
+    }
+
     /// What caused it, unless that is told otherwise.
     fn told_cause(&self) -> Option<&Problem> {
         let cause = self.cause.as_deref()?;
@@ -245,6 +251,7 @@ pub enum Detail {
     Value(Value),
     /// The indexes that could not be searched.
     FailedShards(Vec<FailedShard>),
+    Problems(Vec<Problem>),
 }
 
 impl Serialize for Detail {
@@ -252,6 +259,7 @@ impl Serialize for Detail {
         match self {
             Self::Value(value) => value.serialize(serializer),
             Self::FailedShards(failed) => failed.serialize(serializer),
+            Self::Problems(problems) => problems.serialize(serializer),
         }
     }
 }

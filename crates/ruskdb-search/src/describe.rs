@@ -11,7 +11,7 @@ use tantivy::schema::{Field, Schema, Type};
 use crate::features::FeatureQuery;
 use crate::fuzzy::ScoredFuzzyQuery;
 use crate::geo::WithinQuery;
-use crate::knn::{NearestQuery, VectorQuery};
+use crate::knn::{NearestQuery, RankedQuery, VectorQuery};
 use crate::phrase::PrunedPhraseQuery;
 use crate::query::compound::as_asked;
 use crate::query::constant::ConstantQuery;
@@ -253,7 +253,7 @@ fn with_parts(query: &dyn Query, schema: &Schema) -> Described {
     if let Some(text) = distance_text(query) {
         return Described::new("DistanceFeatureQuery", text);
     }
-    if query.is::<NearestQuery>() {
+    if query.is::<NearestQuery>() || query.is::<RankedQuery>() {
         return Described::new("KnnScoreDocQuery", "KnnScoreDocQuery");
     }
     if let Some(query) = query.downcast_ref::<FieldQuery>() {
