@@ -442,11 +442,13 @@ impl SearchService {
         let work = Abandoned(mishap.clone());
         let may_call = Queries::sources(request).chain(&request.aggs).any(calls_stored_scripts)
             || request.scripts().any(Asked::is_stored);
+        let has_metrics = aggs.is_some_and(|aggs| aggs.has_scripted_metrics);
         let together = Arc::<Together>::default();
         let occasion = Occasion {
             now,
             scripts: self.scripts_if(may_call).await?,
             mishap: mishap.clone(),
+            metric_scripts: self.metric_scripts_if(has_metrics).await?,
             together: together.clone(),
             ..Occasion::default()
         };

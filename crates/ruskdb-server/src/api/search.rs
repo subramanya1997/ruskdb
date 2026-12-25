@@ -70,7 +70,7 @@ pub(super) async fn answer(
         doing.count(Count::CacheHits, 1);
         return Ok(json_bytes(found, "hit"));
     }
-    let body = asked.json()?;
+    let body = asked.search()?;
     if changes_with_time(&body) || changes_with_time(&Value::String(options)) {
         key = None;
     }

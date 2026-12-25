@@ -31,13 +31,17 @@ impl FieldMapping {
 impl Mapping {
     /// Every other name that fields go by, with the path of the field: those
     /// of `alias` fields, and what the fields of `passthrough` objects are
-    /// called without the object. The own name of a field comes first.
+    /// called without the object. The own name of a field comes first, and so
+    /// does what every document has, such as `_id`.
     pub fn other_names(&self) -> BTreeMap<String, String> {
         let (mut names, mut open) = self.aliases();
         open.sort_by_key(|object| std::cmp::Reverse(object.priority));
         for Open { path, fields, .. } in &open {
             for (name, _) in fields.iter().filter(|(_, field)| !field.kind.is_object() && !field.is_alias()) {
-                let is_taken = || self.get(name).is_some_and(|known| !known.kind.is_object());
+                let is_taken = || {
+                    METADATA.contains(&name.as_str())
+                        || self.get(name).is_some_and(|known| !known.kind.is_object())
+                };
                 if let Entry::Vacant(free) = names.entry(name.clone())
                     && !is_taken()
                 {
@@ -138,7 +142,7 @@ mod tests {
             "x": { "type": "alias", "path": "t.raw" }, "o.y": { "type": "alias", "path": "f.key" },
             "taken": { "properties": { "inner": long } },
             "low": { "type": "passthrough", "priority": 1, "properties": {
-                "a": long, "b.c": long, "own": long, "x": long, "taken": long, "z": { "type": "alias", "path": "own" },
+                "_id": long, "_doc_count": long, "a": long, "b.c": long, "own": long, "x": long, "taken": long, "z": { "type": "alias", "path": "own" },
             } },
             "o.high": { "type": "passthrough", "priority": "7", "properties": { "a": long, "s": {
                 "type": "text", "fields": { "raw": { "type": "keyword" } },

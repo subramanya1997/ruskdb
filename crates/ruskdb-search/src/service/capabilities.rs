@@ -468,7 +468,7 @@ mod tests {
             let mapper = DocMapper::new(config).unwrap();
             let mut fields = fields_of(&config.mapping, &mapper, asked, &filters);
             if !filters.no_parents {
-                add_parents(&mut fields, &config.mapping);
+                add_parents(&mut fields, &config.mapping, &mapper);
             }
             (config.name.clone(), fields)
         };
