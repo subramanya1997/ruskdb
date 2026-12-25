@@ -1,7 +1,10 @@
 //! What aggregations answer: over nothing, over dates, over gaps, and over
 //! documents that are spread in different ways.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use ruskdb_common::{Error, IndexConfig};
+use ruskdb_geo::{Point, geohash, haversine, tile_of};
 use ruskdb_search::request::read;
 use ruskdb_testkit::TestCluster;
 use serde_json::{Value, json};
@@ -927,5 +930,134 @@ async fn bounds_and_pages_heed_offsets_and_segments_without_dates() {
         assert_eq!(found.len(), 2, "{how}");
         assert!(found[0].0.as_i64() < Some(-9_000_000_000_000_000_000), "{how}");
         assert!(found[1].0.as_i64() > Some(9_000_000_000_000_000_000), "{how}");
+    }
+}
+
+/// Points of the documents of three splits, some of which have none and
+/// some several, against what is counted by hand.
+#[tokio::test(flavor = "multi_thread")]
+async fn points_are_in_cells_and_at_distances() {
+    let cluster = TestCluster::new();
+    let fields = json!({ "at": { "type": "geo_point" }, "n": { "type": "long" } });
+    let config = json!({ "name": "points", "format": 3, "mapping": { "properties": fields } });
+    cluster.create_index(serde_json::from_value(config).unwrap()).await;
+
+    let mut seed = 11u64;
+    let mut random = |below: u64| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 33) % below
+    };
+    let mut documents: Vec<Vec<Point>> = Vec::new();
+    for _ in 0..3 {
+        let mut batch = Vec::new();
+        for n in 0..100 {
+            let count = [0, 1, 1, 1, 3][random(5) as usize];
+            // Many are close to each other.
+            let point = |random: &mut dyn FnMut(u64) -> u64| {
+                let spread = [180, 20][random(2) as usize];
+                let (lat, lon) = (random(spread) as f64 - spread as f64 / 2.0, random(2 * spread) as f64);
+                Point::of_held(Point::new(lat, lon - spread as f64).held())
+            };
+            let points: Vec<Point> = (0..count).map(|_| point(&mut random)).collect();
+            let shown: Vec<Value> = points.iter().map(|point| json!([point.lon, point.lat])).collect();
+            batch.push(json!({ "at": shown, "n": n }));
+            documents.push(points);
+        }
+        cluster.ingest_docs("points", &batch).await.unwrap();
+    }
+    let all: Vec<Point> = documents.iter().flatten().copied().collect();
+
+    let origin = Point::new(3.0, 4.0);
+    let ranges = json!([{ "to": 900 }, { "from": 900, "to": 5000 }, { "from": 5000 }]);
+    let aggs = json!({
+        "tiles": {
+            "geotile_grid": { "field": "at", "precision": 4 },
+            "aggs": { "sum": { "sum": { "field": "n" } } },
+        },
+        "hashes": { "geohash_grid": { "field": "at", "precision": 2, "size": 5 } },
+        "far": { "geo_distance": { "field": "at", "origin": "3,4", "unit": "km", "ranges": ranges } },
+        "middle": { "geo_centroid": { "field": "at" } },
+        "box": { "geo_bounds": { "field": "at", "wrap_longitude": false } },
+    });
+    let answer = aggregate(&cluster, "points", json!({ "match_all": {} }), aggs).await;
+
+    // Documents by cell, with the sum of `n`.
+    let mut tiles: BTreeMap<(u32, u32), (u64, f64)> = BTreeMap::new();
+    let mut hashes: BTreeMap<String, u64> = BTreeMap::new();
+    for (i, points) in documents.iter().enumerate() {
+        for tile in points.iter().map(|point| tile_of(*point, 4)).collect::<BTreeSet<_>>() {
+            let tile = tiles.entry(tile).or_default();
+            *tile = (tile.0 + 1, tile.1 + (i % 100) as f64);
+        }
+        for hash in points.iter().map(|point| geohash(*point, 2)).collect::<BTreeSet<_>>() {
+            *hashes.entry(hash).or_default() += 1;
+        }
+    }
+    let buckets = |answer: &Value| answer["buckets"].as_array().unwrap().clone();
+    let mut wanted: Vec<_> = tiles.iter().map(|(tile, held)| (*tile, *held)).collect();
+    wanted.sort_by(|a, b| b.1.0.cmp(&a.1.0).then(b.0.cmp(&a.0)));
+    let wanted: Vec<Value> = wanted
+        .iter()
+        .map(|((x, y), (count, sum))| {
+            json!({ "key": format!("4/{x}/{y}"), "doc_count": count, "sum": { "value": sum } })
+        })
+        .collect();
+    assert_eq!(buckets(&answer["tiles"]), wanted);
+    let mut wanted: Vec<_> = hashes.into_iter().collect();
+    wanted.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+    let wanted: Vec<Value> =
+        wanted[..5].iter().map(|(key, count)| json!({ "key": key, "doc_count": count })).collect();
+    assert_eq!(buckets(&answer["hashes"]), wanted);
+
+    let ends = [(0.0, 900.0), (900.0, 5000.0), (5000.0, f64::INFINITY)];
+    for (bucket, (from, to)) in buckets(&answer["far"]).iter().zip(ends) {
+        let is_in = |point: &Point| {
+            let far = haversine(origin.lat, origin.lon, point.lat, point.lon) / 1000.0;
+            from <= far && far < to
+        };
+        let count = documents.iter().filter(|points| points.iter().any(is_in)).count();
+        assert_eq!(bucket["doc_count"], count, "{bucket}");
+    }
+
+    let middle = &answer["middle"];
+    assert_eq!(middle["count"], all.len());
+    let close = |shown: &Value, number: f64| assert!((shown.as_f64().unwrap() - number).abs() < 1e-9);
+    close(&middle["location"]["lat"], all.iter().map(|point| point.lat).sum::<f64>() / all.len() as f64);
+    close(&middle["location"]["lon"], all.iter().map(|point| point.lon).sum::<f64>() / all.len() as f64);
+    let (first, last) = (&answer["box"]["bounds"]["top_left"], &answer["box"]["bounds"]["bottom_right"]);
+    close(&first["lat"], all.iter().map(|point| point.lat).fold(f64::MIN, f64::max));
+    close(&first["lon"], all.iter().map(|point| point.lon).fold(f64::MAX, f64::min));
+    close(&last["lat"], all.iter().map(|point| point.lat).fold(f64::MAX, f64::min));
+    close(&last["lon"], all.iter().map(|point| point.lon).fold(f64::MIN, f64::max));
+
+    // Page by page, either way round, and the documents without a point.
+    for order in ["asc", "desc"] {
+        let mut wanted: Vec<Value> =
+            tiles.iter().map(|((x, y), (count, _))| json!([format!("4/{x}/{y}"), count])).collect();
+        if order == "desc" {
+            wanted.reverse();
+        }
+        let without = documents.iter().filter(|points| points.is_empty()).count();
+        wanted.insert(if order == "asc" { 0 } else { wanted.len() }, json!([null, without]));
+        let mut seen = Vec::new();
+        let mut after = None;
+        loop {
+            let options = json!({ "field": "at", "precision": 4, "order": order, "missing_bucket": true });
+            let mut page = json!({ "size": 7, "sources": [{ "tile": { "geotile_grid": options } }] });
+            if let Some(after) = after {
+                page["after"] = after;
+            }
+            let aggs = json!({ "pages": { "composite": page } });
+            let answer = aggregate(&cluster, "points", json!({ "match_all": {} }), aggs).await;
+            let page = &answer["pages"];
+            seen.extend(
+                buckets(page).iter().map(|bucket| json!([bucket["key"]["tile"], bucket["doc_count"]])),
+            );
+            match page.get("after_key") {
+                Some(key) => after = Some(key.clone()),
+                None => break,
+            }
+        }
+        assert_eq!(seen, wanted, "{order}");
     }
 }

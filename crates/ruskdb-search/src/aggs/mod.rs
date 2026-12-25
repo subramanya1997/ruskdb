@@ -41,6 +41,11 @@ pub(crate) use script::deadline;
 pub(crate) use source::Binding;
 pub(crate) use value::java_double;
 
+/// The aggregations there are, each with the kinds of fields it takes.
+pub fn kinds() -> impl Iterator<Item = (&'static str, &'static [&'static str])> {
+    registry::KINDS.iter().copied()
+}
+
 use answer::Finishing;
 use meter::Meters;
 use options::refused;

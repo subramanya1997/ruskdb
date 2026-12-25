@@ -995,6 +995,7 @@ async fn a_node_tells_about_itself() {
     let id = &api.node.identity.id;
     let info = api.get("/_nodes").await;
     assert_eq!(info["nodes"][id]["http"]["publish_address"], "10.0.0.7:9200");
+    assert_eq!(info["nodes"][id]["aggregations"]["ip_range"], json!({ "types": ["ip"] }));
     let http = api.get("/_nodes/http").await;
     assert!(http["nodes"][id].get("os").is_none() && http["nodes"][id].get("http").is_some());
     assert_eq!(api.get("/_nodes/elsewhere").await["nodes"], json!({}));

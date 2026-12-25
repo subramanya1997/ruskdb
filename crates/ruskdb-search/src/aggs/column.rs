@@ -99,6 +99,41 @@ impl ColumnValues<u64> for AsDouble {
     }
 }
 
+/// What is worked out of each value, instead of it.
+struct Mapped<F> {
+    values: Arc<dyn ColumnValues<u64>>,
+    by: F,
+    bounds: (u64, u64),
+}
+
+impl<F: Fn(u64) -> u64 + Send + Sync + 'static> ColumnValues<u64> for Mapped<F> {
+    fn get_val(&self, row: u32) -> u64 {
+        (self.by)(self.values.get_val(row))
+    }
+
+    fn get_vals(&self, rows: &[u32], out: &mut [u64]) {
+        self.values.get_vals(rows, out);
+        out.iter_mut().for_each(|value| *value = (self.by)(*value));
+    }
+
+    fn get_range(&self, start: u64, out: &mut [u64]) {
+        self.values.get_range(start, out);
+        out.iter_mut().for_each(|value| *value = (self.by)(*value));
+    }
+
+    fn min_value(&self) -> u64 {
+        self.bounds.0
+    }
+
+    fn max_value(&self) -> u64 {
+        self.bounds.1
+    }
+
+    fn num_vals(&self) -> u32 {
+        self.values.num_vals()
+    }
+}
+
 /// The raw value of a date without what is less than a millisecond.
 #[inline(always)]
 fn to_millis(raw: u64) -> u64 {
@@ -231,6 +266,23 @@ impl Column {
             self.codes += 1;
         }
         Ok(())
+    }
+
+    /// The same documents, each with what `by` makes of its numbers. These
+    /// are raw values of `held`, within `bounds`.
+    pub fn mapped(
+        self,
+        held: Held,
+        bounds: (u64, u64),
+        by: impl Fn(u64) -> u64 + Send + Sync + 'static,
+    ) -> Self {
+        let fill = self.fill.map(&by);
+        Self { values: Arc::new(Mapped { values: self.values, by, bounds }), held, fill, ..self }
+    }
+
+    /// Without the values that are not less than `end`.
+    pub fn only_below(self, end: u64) -> Self {
+        Self { counted: Some(0..end), ..self }
     }
 
     /// The code of an address, or of the next greater one here, and whether it

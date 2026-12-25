@@ -37,6 +37,15 @@ pub(crate) struct Terms {
 impl Sizes {
     /// `least` is the default of `min_doc_count`.
     pub fn parse(name: &str, options: &Options<'_>, least: u64) -> Result<Self> {
+        Ok(Self {
+            least: Self::least(name, options, "min_doc_count", "minDocCount")?.unwrap_or(least),
+            shard_least: Self::least(name, options, "shard_min_doc_count", "shardMinDocCount")?.unwrap_or(0),
+            ..Self::of_any(name, options, 10)?
+        })
+    }
+
+    /// For buckets that have any documents. `size` is the default.
+    pub fn of_any(name: &str, options: &Options<'_>, size: usize) -> Result<Self> {
         let positive = |key: &'static str, shown: &str| -> Result<Option<usize>> {
             match options.whole(key)? {
                 Some(n) if n < 1 => Err(options.failed(
@@ -46,14 +55,9 @@ impl Sizes {
                 _ => options.count(name, key, 1),
             }
         };
-        let size = positive("size", "size")?.unwrap_or(10);
+        let size = positive("size", "size")?.unwrap_or(size);
         let shard_size = positive("shard_size", "shardSize")?.unwrap_or(size.saturating_mul(3) / 2 + 10);
-        Ok(Self {
-            size,
-            shard_size: shard_size.max(size),
-            least: Self::least(name, options, "min_doc_count", "minDocCount")?.unwrap_or(least),
-            shard_least: Self::least(name, options, "shard_min_doc_count", "shardMinDocCount")?.unwrap_or(0),
-        })
+        Ok(Self { size, shard_size: shard_size.max(size), least: 1, shard_least: 0 })
     }
 
     /// A number of documents, which is called `shown` in errors.

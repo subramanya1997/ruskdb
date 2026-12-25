@@ -5,7 +5,6 @@ use std::sync::Arc;
 
 use ruskdb_common::{DOC_COUNT, FieldType, Kind, MODE_FIELD, Problem, Result, java_text};
 use ruskdb_dates::{DateFormat, TimeZone};
-use ruskdb_geo::{Rules, read_point};
 use ruskdb_split::{Reading, parse_ip};
 use serde_json::Value;
 use tantivy::SegmentReader;
@@ -18,6 +17,7 @@ use super::decimal::Decimal;
 use super::meter::Meters;
 use super::options::{Options, no_number, not_yet, refused};
 use super::value::{Format, Held};
+use crate::geo::{asked_point, invalid, off_the_earth};
 use crate::query::Occasion;
 use crate::ranking::Ranking;
 use crate::service::QueryContext;
@@ -45,6 +45,8 @@ pub(crate) enum Accepts {
     Dates,
     Words,
     Addresses,
+    /// Points on the earth.
+    Points,
     Anything,
     /// The same, where only counts whether there is a value. That is also
     /// known of ranges.
@@ -118,6 +120,27 @@ pub(crate) fn time_zone(zone: &str) -> Result<TimeZone> {
     TimeZone::parse(zone).map_err(|e| refused(e.to_string()))
 }
 
+/// Reads `missing`.
+fn stand_in(options: &Options<'_>) -> Result<Option<Value>> {
+    match options.get("missing") {
+        Some(value @ (Value::Array(_) | Value::Object(_))) => {
+            let kind = super::options::token(value);
+            let reason = format!("[{}] missing doesn't support values of type: {kind}", options.kind());
+            Err(Problem::bad("x_content_parse_exception", reason).into())
+        }
+        missing => Ok(missing.cloned()),
+    }
+}
+
+/// The raw value of the point that stands in for missing ones.
+fn point_of(missing: &Value) -> Result<Filler> {
+    let point = asked_point(missing)?;
+    match off_the_earth(point) {
+        Some(wrong) => Err(refused(invalid(wrong))),
+        None => Ok(Filler::Raw(point.held().to_u64())),
+    }
+}
+
 impl Source {
     /// Reads the options every aggregation over a field has.
     pub fn parse(options: &Options<'_>) -> Result<Self> {
@@ -132,14 +155,6 @@ impl Source {
     }
 
     pub fn parse_optional(options: &Options<'_>) -> Result<Self> {
-        let missing = match options.get("missing") {
-            Some(value @ (Value::Array(_) | Value::Object(_))) => {
-                let kind = super::options::token(value);
-                let reason = format!("[{}] missing doesn't support values of type: {kind}", options.kind());
-                return Err(Problem::bad("x_content_parse_exception", reason).into());
-            }
-            missing => missing.cloned(),
-        };
         let zone = match options.get("time_zone") {
             None => None,
             Some(Value::Number(hours)) => {
@@ -156,11 +171,24 @@ impl Source {
         }
         Ok(Self {
             field: options.text("field")?.map(str::to_owned),
-            missing,
+            missing: stand_in(options)?,
             format: options.text("format")?.map(str::to_owned),
             zone,
             kind: value_type(options)?,
         })
+    }
+
+    /// The options of aggregations that only take points. Errors say `shown`
+    /// is where they have them from.
+    pub fn of_points(options: &Options<'_>, shown: &str) -> Result<Self> {
+        let field = options.text("field")?.map(str::to_owned);
+        let source =
+            Self { field, missing: stand_in(options)?, kind: value_type(options)?, ..Self::default() };
+        if source.field.is_none() {
+            let reason = format!("Required one of fields [{shown}], but none were specified.");
+            return Err(refused(reason));
+        }
+        Ok(source)
     }
 
     pub fn of_field(field: &str) -> Self {
@@ -240,7 +268,8 @@ impl Source {
                 if kind == Some(Kind::IpRange) { Held::Address } else { Held::Long }
             }
             FieldType::Point
-                if accepts == Accepts::Presence || matches!(agg, "value_count" | "cardinality") =>
+                if matches!(accepts, Accepts::Presence | Accepts::Points)
+                    || matches!(agg, "value_count" | "cardinality") =>
             {
                 Held::Long
             }
@@ -266,6 +295,7 @@ impl Source {
             Accepts::Dates => held.is_number() || held.is_date() || held == Held::Boolean,
             Accepts::Words => held == Held::Word,
             Accepts::Addresses => held == Held::Address,
+            Accepts::Points => field_type == FieldType::Point,
             Accepts::Anything | Accepts::Presence => true,
         };
         let type_name = kind.map_or("keyword", Kind::name);
@@ -280,6 +310,7 @@ impl Source {
         }
         if let Some(shown) = self.kind.as_deref().and_then(shown_value_type) {
             let fits = match shown {
+                _ if field_type == FieldType::Point => false,
                 "string" => held == Held::Word,
                 "date" => held.is_date(),
                 "ip" => held == Held::Address,
@@ -312,10 +343,7 @@ impl Source {
             _ => Format::Plain,
         };
         let (filler, read) = match &self.missing {
-            Some(missing) if field_type == FieldType::Point => {
-                let point = read_point(missing, Rules::default()).map_err(refused)?;
-                (Some(Filler::Raw(point.held().to_u64())), held)
-            }
+            Some(missing) if field_type == FieldType::Point => (Some(point_of(missing)?), held),
             _ => self.filler(held, &format)?,
         };
         Ok(Values { column: Some(column), kind, stored: held, held: read, filler, format })
@@ -368,6 +396,11 @@ impl Source {
     }
 
     fn bind_unmapped(&self, accepts: Accepts, zone: Option<TimeZone>) -> Result<Values> {
+        if accepts == Accepts::Points {
+            let filler = self.missing.as_ref().map(point_of).transpose()?;
+            let (stored, held, format) = (Held::Long, Held::Long, Format::Plain);
+            return Ok(Values { column: None, kind: None, stored, held, filler, format });
+        }
         let held = match (self.kind.as_deref(), accepts) {
             (Some("date"), _) | (None, Accepts::Dates) => Held::Date,
             (Some("boolean"), _) => Held::Boolean,

@@ -316,7 +316,7 @@ fn parse_one(
 }
 
 fn unknown(kind: &str) -> ruskdb_common::Error {
-    let hint = match closest(kind, super::registry::KINDS.iter().copied()) {
+    let hint = match closest(kind, super::registry::KINDS.iter().map(|(known, _)| *known)) {
         Some(meant) => format!(" did you mean [{meant}]?"),
         None => String::new(),
     };
