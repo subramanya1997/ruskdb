@@ -15,13 +15,14 @@ use std::sync::Arc;
 use tantivy::fieldnorm::FieldNormReader;
 use tantivy::postings::{Postings, SegmentPostings};
 use tantivy::query::{EmptyScorer, EnableScoring, Explanation, Query, Scorer, Weight};
-use tantivy::schema::{Field, IndexRecordOption};
+use tantivy::schema::{Field, IndexRecordOption, Schema};
 use tantivy::{DocId, DocSet, Score, Searcher, SegmentReader, TERMINATED, TantivyError, Term};
 
 use super::automaton::Matcher;
 use super::constant::no_match;
 use super::pattern::words;
 use super::similarity::{FieldStats, Similarity, lengths};
+use crate::describe::value_of;
 use crate::fuzzy::ScoredFuzzyQuery;
 use crate::phrase::catch_up;
 
@@ -47,6 +48,15 @@ pub(super) enum Wanted {
     },
 }
 
+/// One end of a range, and the bracket it has.
+fn end<'a>(bound: &'a Bound<String>, brackets: [&'a str; 2]) -> (&'a str, &'a str) {
+    match bound {
+        Bound::Included(word) => (word, brackets[0]),
+        Bound::Excluded(word) => (word, brackets[1]),
+        Bound::Unbounded => ("*", brackets[0]),
+    }
+}
+
 /// What to do about more words than there may be.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum TooMany {
@@ -55,6 +65,24 @@ pub(super) enum TooMany {
 }
 
 impl Wanted {
+    /// The words or the pattern, as Lucene writes them.
+    pub fn text(&self) -> String {
+        match self {
+            Self::These(terms) if terms.len() == 1 => value_of(&terms[0]),
+            Self::These(terms) => {
+                let words: Vec<String> = terms.iter().map(value_of).collect();
+                format!("({})", words.join(" "))
+            }
+            Self::Like { matcher, .. } => matcher.text.clone(),
+            Self::Near(near) => value_of(near.term()) + if near.is_prefix() { "*" } else { "~" },
+            Self::Between { lower, upper, .. } => {
+                let (from, open) = end(lower, ["[", "{"]);
+                let (to, close) = end(upper, ["]", "}"]);
+                format!("{open}{from} TO {to}{close}")
+            }
+        }
+    }
+
     /// The words there are.
     pub fn resolve(&self, searcher: &Searcher) -> tantivy::Result<Self> {
         let (mut found, most, too_many): (Vec<Term>, usize, TooMany) = match self {
@@ -254,6 +282,9 @@ pub(super) trait Shape: Debug + Clone + Send + Sync + 'static {
 
     /// The same with every pattern replaced by the words it stands for.
     fn resolve(&self, searcher: &Searcher) -> tantivy::Result<Self>;
+
+    /// What it asks for, as Lucene writes it.
+    fn text(&self, schema: &Schema) -> String;
 
     /// The words of a resolved shape, each as often as it counts.
     fn terms(&self) -> Vec<Term>;

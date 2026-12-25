@@ -105,7 +105,8 @@ pub(crate) fn compile(
     };
     let mut nfa = Nfa::new();
     let built = build(&expression, &mut nfa, effort, any_case);
-    built.and_then(|part| nfa.finish(part, effort)).map_err(|TooComplex(why)| why)
+    let matcher = built.and_then(|part| nfa.finish(part, effort)).map_err(|TooComplex(why)| why)?;
+    Ok(matcher.called(format!("/{pattern}/")))
 }
 
 impl Parser {

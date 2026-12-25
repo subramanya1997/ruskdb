@@ -14,7 +14,7 @@ use ruskdb_analysis::{Analyzer, Piece};
 use ruskdb_common::{FieldType, Problem, Result};
 use serde_json::{Map, Value};
 use tantivy::query::{EmptyQuery, Query};
-use tantivy::schema::Field;
+use tantivy::schema::{Field, Schema};
 use tantivy::{Score, Searcher, SegmentReader, TantivyError, Term};
 
 use super::automaton::{DEFAULT_STATES, prefix, states_of, wildcard};
@@ -68,6 +68,42 @@ enum Source {
 }
 
 impl Source {
+    /// How Lucene writes it.
+    fn text(&self) -> String {
+        let several = |name: &str, sources: &[Source]| {
+            let each: Vec<String> = sources.iter().map(Source::text).collect();
+            format!("{name}({})", each.join(","))
+        };
+        match self {
+            Self::Words(words) => words.text(),
+            Self::Ordered(sources) => several("ORDERED", sources),
+            Self::Adjacent(sources) => several("BLOCK", sources),
+            Self::Unordered(sources) => several("UNORDERED", sources),
+            Self::Any(sources) => several("or", sources),
+            Self::Repeated(source, times) => format!("REPEAT({},{times})", source.text()),
+            Self::After(source, places) => format!("EXTEND({},{places},0)", source.text()),
+            Self::Close(source, gaps) => format!("MAXGAPS/{gaps}({})", source.text()),
+            Self::Filtered { source, relation, wanted, other } => {
+                let not = if *wanted { "" } else { "NOT_" };
+                let relation = format!("{relation:?}").to_uppercase();
+                format!("{not}{relation}({},{})", source.text(), other.text())
+            }
+        }
+    }
+
+    fn field(&self) -> Option<Field> {
+        match self {
+            Self::Words(Wanted::These(terms)) => terms.first().map(Term::field),
+            Self::Words(Wanted::Like { field, .. } | Wanted::Between { field, .. }) => Some(*field),
+            Self::Words(Wanted::Near(near)) => Some(near.term().field()),
+            Self::Ordered(all) | Self::Adjacent(all) | Self::Unordered(all) | Self::Any(all) => {
+                all.iter().find_map(Self::field)
+            }
+            Self::Repeated(source, _) | Self::After(source, _) | Self::Close(source, _) => source.field(),
+            Self::Filtered { source, .. } => source.field(),
+        }
+    }
+
     fn nothing() -> Self {
         Self::Words(Wanted::These(Vec::new()))
     }
@@ -441,13 +477,18 @@ fn related(relation: Relation, one: &Stretch, others: &[Stretch]) -> bool {
 }
 
 #[derive(Debug, Clone)]
-struct Intervals {
+pub(super) struct Intervals {
     source: Source,
     /// Where to score the stretches like a word of this field.
     field: Option<Field>,
 }
 
 impl Shape for Intervals {
+    fn text(&self, schema: &Schema) -> String {
+        let field = self.source.field().map_or("", |field| schema.get_field_name(field));
+        format!("{field}:{}", self.source.text())
+    }
+
     fn field(&self) -> Option<Field> {
         self.field
     }

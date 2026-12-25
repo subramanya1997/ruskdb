@@ -3,7 +3,7 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 
-use tantivy::schema::Field;
+use tantivy::schema::{Field, Schema};
 use tantivy::{DocId, Score, Searcher, SegmentReader, TantivyError, Term};
 
 use super::positions::{Pattern, Shape, Wanted, Words, seek_all};
@@ -36,6 +36,22 @@ pub(super) struct Phrase {
 }
 
 impl Shape for Phrase {
+    fn text(&self, schema: &Schema) -> String {
+        let mut text = String::new();
+        let mut next = self.places.iter().map(|place| place.offset).min().unwrap_or(0);
+        for place in &self.places {
+            // Places where a word was left out. What a description may have
+            // of them is limited, as its length is.
+            let left_out = place.offset.saturating_sub(next).min(100);
+            (0..left_out).for_each(|_| text.push_str("? "));
+            text.push_str(&place.words.text());
+            text.push(' ');
+            next = place.offset + 1;
+        }
+        let slop = if self.slop > 0 { format!("~{}", self.slop) } else { String::new() };
+        format!("{}:\"{}\"{slop}", schema.get_field_name(self.field), text.trim_end())
+    }
+
     fn field(&self) -> Option<Field> {
         Some(self.field)
     }
