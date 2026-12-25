@@ -5,7 +5,7 @@ use std::hint::black_box;
 use std::rc::Rc;
 use std::time::Instant;
 
-use ruskdb_script::{Column, Context, FieldKind, Host, Lang, Values, compile};
+use ruskdb_script::{Column, Context, FieldKind, Host, Lang, Refusal, Values, compile};
 use serde_json::json;
 
 const DOCS: u32 = 2_000_000;
@@ -23,7 +23,7 @@ impl Host for Segment {
         }))
     }
 
-    fn read(&self, column: usize, doc: u32, out: &mut Values) -> Result<(), String> {
+    fn read(&self, column: usize, doc: u32, out: &mut Values) -> Result<(), Refusal> {
         match column {
             0 => out.push_long(i64::from(doc % 1000)),
             1 => out.push_double(f64::from(doc % 100) + 0.5),

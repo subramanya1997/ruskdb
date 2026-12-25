@@ -199,8 +199,8 @@ pub fn write_map(map: &Map, out: &mut String) {
 }
 
 /// Writes `"a":1,"b":2`, after a comma if something else came before.
-pub fn write_members(map: &Map, out: &mut String) {
-    for (key, value) in map {
+pub fn write_members<'a>(members: impl IntoIterator<Item = (&'a String, &'a Value)>, out: &mut String) {
+    for (key, value) in members {
         if !out.ends_with('{') {
             out.push(',');
         }

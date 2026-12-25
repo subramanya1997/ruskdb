@@ -11,16 +11,16 @@ mod rehearsal;
 mod scripted;
 mod update;
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use parking_lot::Mutex;
-use ruskdb_common::{Error, Mapping, Problem, Result};
+use ruskdb_common::{Error, NewFields, Problem, Result};
 use ruskdb_metastore::{Access, Manifest, Metastore, SplitMeta};
-use ruskdb_split::{Built, DocMapper, Identity, NewFields, SplitCache};
+use ruskdb_split::{Built, DocMapper, Identity, SplitCache, Tally};
 use ruskdb_storage::Storage;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -143,29 +143,45 @@ pub struct Update {
     pub detect_noop: bool,
     /// Return the document as it then is, in [`ItemResult::source`].
     pub return_source: bool,
+    /// The condition for writing a document if there is none yet.
+    pub insert_if: Option<Condition>,
     /// What is done to the document it leaves before that is written.
     pub finish: Option<Finish>,
 }
 
-/// Changes a document that is about to be written. It is given the `_id`, the
-/// routing value and the JSON, and returns nothing if the document is not to
-/// be written.
+/// Changes a document that is about to be written.
 #[derive(Clone)]
 pub struct Finish(Arc<Finisher>);
 
-type Finisher = dyn Fn(&str, Option<&str>, String) -> Result<Option<Finished>> + Send + Sync;
+type Finisher = dyn Fn(Unfinished) -> Result<Finished> + Send + Sync;
+
+/// A document that an update is about to write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unfinished {
+    pub id: String,
+    pub routing: Option<String>,
+    pub raw: String,
+    /// Whether it is to replace one that is there.
+    pub replaces: bool,
+}
 
 /// What a [`Finish`] has made of a document.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Finished {
-    pub raw: String,
-    pub routing: Option<String>,
+pub enum Finished {
+    Write {
+        raw: String,
+        routing: Option<String>,
+        condition: Option<Condition>,
+    },
+    /// It is not to be written.
+    Nothing,
+    /// It is to be written under another name. An update cannot do that: if
+    /// there is a document that it replaces, it is not there.
+    Elsewhere,
 }
 
 impl Finish {
-    pub fn new(
-        change: impl Fn(&str, Option<&str>, String) -> Result<Option<Finished>> + Send + Sync + 'static,
-    ) -> Self {
+    pub fn new(change: impl Fn(Unfinished) -> Result<Finished> + Send + Sync + 'static) -> Self {
         Self(Arc::new(change))
     }
 }
@@ -186,7 +202,14 @@ impl Eq for Finish {}
 
 impl Default for Update {
     fn default() -> Self {
-        Self { script: None, upsert: Upsert::No, detect_noop: true, return_source: false, finish: None }
+        Self {
+            script: None,
+            upsert: Upsert::No,
+            detect_noop: true,
+            return_source: false,
+            insert_if: None,
+            finish: None,
+        }
     }
 }
 
@@ -282,7 +305,7 @@ pub struct PreparedBatch {
     operations: Vec<indexer::Operation>,
     source_bytes: usize,
     time_range: Option<(i64, i64)>,
-    multi_valued: BTreeSet<String>,
+    tally: Tally,
     /// What the mapping lacks, by the operation that brought it. To be added
     /// before the batch is carried out, which else ignores these fields.
     missing: Vec<(usize, NewFields)>,
@@ -307,14 +330,14 @@ impl PreparedBatch {
             operations: Vec::with_capacity(inputs.len()),
             source_bytes: 0,
             time_range: None,
-            multi_valued: BTreeSet::new(),
+            tally: Tally::default(),
             missing: Vec::new(),
             items: Vec::with_capacity(inputs.len()),
         };
         // Documents often bring the same new fields. It takes one of them to
         // have those added, unless there is no room for all: then each is
         // on its own.
-        let mut found = Mapping::default();
+        let mut found = NewFields::default();
         for (number, input) in inputs.iter().enumerate() {
             // Documents of time series have ids of their own.
             let made_up = || match mapper.series() {
@@ -370,19 +393,14 @@ impl PreparedBatch {
                 return Ok(indexer::Write::Update.into());
             }
         };
-        let external = matches!(input.condition, Some(Condition::External { .. }));
-        if external && self.mapper.system_fields().is_none() {
-            let reason = "an index created by an earlier version of RuskDB does not keep versions: it has to be \
-                          created again for them to be given";
-            return Err(Error::invalid(reason));
-        }
+        check_versions(&mapper, input.condition)?;
         if write == indexer::Write::Delete {
             // It may take a look at the document.
             let plain = input.condition.is_none() && !mapper.routing().matters();
             return Ok(if plain { write } else { indexer::Write::Update }.into());
         }
         let Built { mut doc, vectors, times, missing, identity } =
-            build(&self.mapper, id, &input.raw, &mut self.multi_valued)?;
+            build(&self.mapper, id, &input.raw, &mut self.tally)?;
         // What comes of it depends on the document there is.
         if input.condition.is_some() {
             return Ok(Prepared { missing, identity, ..indexer::Write::Update.into() });
@@ -398,6 +416,16 @@ impl PreparedBatch {
     pub fn num_valid(&self) -> usize {
         self.operations.len()
     }
+}
+
+/// Refuses to write a version of the caller's where none are kept.
+fn check_versions(mapper: &DocMapper, condition: Option<Condition>) -> Result<()> {
+    if !matches!(condition, Some(Condition::External { .. })) || mapper.system_fields().is_some() {
+        return Ok(());
+    }
+    let reason = "an index created by an earlier version of RuskDB does not keep versions: it has to be created \
+                  again for them to be given";
+    Err(Error::invalid(reason))
 }
 
 fn parse(raw: &str) -> Result<serde_json::Value> {
@@ -419,13 +447,13 @@ struct Prepared {
 
 impl From<indexer::Write> for Prepared {
     fn from(write: indexer::Write) -> Self {
-        Self { write, doc: None, missing: NewFields::new(), identity: None }
+        Self { write, doc: None, missing: NewFields::default(), identity: None }
     }
 }
 
 /// What is indexed for a JSON text.
-fn build(mapper: &DocMapper, id: &str, raw: &str, multi_valued: &mut BTreeSet<String>) -> Result<Built> {
-    mapper.build_tracking(id, raw, &parse(raw)?, multi_valued)
+fn build(mapper: &DocMapper, id: &str, raw: &str, tally: &mut Tally) -> Result<Built> {
+    mapper.build_tracking(id, raw, &parse(raw)?, tally)
 }
 
 /// Times documents are prepared for an index that is deleted and recreated
@@ -665,16 +693,8 @@ impl IngestService {
         batch: PreparedBatch,
         together: Option<&Together>,
     ) -> Result<Vec<ItemResult>> {
-        let PreparedBatch {
-            mapper,
-            inputs,
-            operations,
-            source_bytes,
-            time_range,
-            multi_valued,
-            mut items,
-            ..
-        } = batch;
+        let PreparedBatch { mapper, inputs, operations, source_bytes, time_range, tally, mut items, .. } =
+            batch;
         if operations.is_empty() {
             return Ok(items);
         }
@@ -696,7 +716,7 @@ impl IngestService {
             inputs,
             source_bytes,
             time_range,
-            multi_valued,
+            multi_valued: tally.multi_valued,
             together: together.cloned(),
             ack,
         };
@@ -725,7 +745,7 @@ impl IngestService {
                     let why = format!("document already exists (current version [{}])", done.version);
                     // Ids of time series say little to who reads the error.
                     let known_as = given.as_ref().and_then(|(mapper, inputs)| {
-                        let built = build(mapper, &item.id, &inputs[number].raw, &mut BTreeSet::new());
+                        let built = build(mapper, &item.id, &inputs[number].raw, &mut Tally::default());
                         Some(format!("{}][{}", item.id, built.ok()?.identity?.name()))
                     });
                     Some(publish::conflict(index, &uuid, known_as.as_deref().unwrap_or(&item.id), why))

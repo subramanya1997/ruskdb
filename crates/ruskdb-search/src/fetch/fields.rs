@@ -10,7 +10,9 @@ use serde_json::{Map, Value, json};
 
 use super::columns::{ColumnAsked, Format, date_format, parse_date_format, point_text, show_date};
 use super::document::Held;
+use super::features::FeaturePlan;
 use crate::aggs::java_double;
+use crate::query::Occasion;
 use crate::request::{FieldAsked, StoredFields};
 use crate::response::single;
 use crate::service::QueryContext;
@@ -19,12 +21,15 @@ use crate::service::QueryContext;
 #[derive(Debug, Default)]
 pub(crate) struct FieldPlan {
     mapped: BTreeMap<String, Format>,
+    /// Those that the source says nothing about.
+    pub computed: Vec<ColumnAsked>,
     /// Metadata, by name.
     pub system: Vec<String>,
     /// What says which series a document belongs to.
     pub series: Vec<ColumnAsked>,
     /// Patterns for what is not mapped.
     unmapped: Vec<String>,
+    features: FeaturePlan,
 }
 
 /// Metadata that can be asked for like a field.
@@ -32,8 +37,8 @@ const READABLE: &[&str] = &[DOC_COUNT, "_id", "_ignored", "_index", MODE_FIELD, 
 const INTERNAL: &[&str] = &["_feature", "_field_names", "_nested_path", "_seq_no", "_source"];
 
 impl FieldPlan {
-    pub fn resolve(asked: &[FieldAsked], ctx: &QueryContext) -> Result<Self> {
-        let mut plan = Self::default();
+    pub fn resolve(asked: &[FieldAsked], ctx: &QueryContext, occasion: &Occasion) -> Result<Self> {
+        let mut plan = Self { features: FeaturePlan::resolve(asked, ctx)?, ..Self::default() };
         let fails = |name: &str, why: String| {
             let cause = Problem::bad("illegal_argument_exception", why.clone());
             Problem::bad("illegal_argument_exception", format!("error fetching [{name}]: {why}"))
@@ -60,6 +65,12 @@ impl FieldPlan {
                 continue;
             }
             for (field, name, _) in ctx.builder.mapper().holders(name) {
+                if field.runtime.is_some() || field.script.is_some() {
+                    plan.computed.retain(|known| known.name != name);
+                    let format = asked.format.as_deref();
+                    plan.computed.push(ColumnAsked::made(field, format, ctx, occasion)?);
+                    continue;
+                }
                 let is_date = matches!(field.kind, Kind::Date | Kind::DateNanos | Kind::DateRange);
                 let is_point = field.kind == Kind::GeoPoint;
                 let format = match &asked.format {
@@ -100,7 +111,7 @@ impl FieldPlan {
 
     /// Whether the source has to be read.
     pub fn reads_source(&self) -> bool {
-        !self.mapped.is_empty() || !self.unmapped.is_empty()
+        !self.mapped.is_empty() || !self.unmapped.is_empty() || !self.features.is_empty()
     }
 
     /// The values of the fields, and those that were left out of the index.
@@ -152,6 +163,7 @@ impl FieldPlan {
                 ignored.insert(name.clone(), Value::Array(left_out));
             }
         }
+        self.features.read(held, ctx, &mut found);
         if !self.unmapped.is_empty() {
             for (key, value) in held.source.top() {
                 self.unmapped(key, value, ctx, &mut found);
@@ -163,7 +175,7 @@ impl FieldPlan {
     fn unmapped(&self, path: &str, value: &Value, ctx: &QueryContext, found: &mut Map<String, Value>) {
         match value {
             // It is there as a whole.
-            _ if self.shows(path) => {}
+            _ if self.shows(path) || ctx.builder.mapper().special(path).is_some() => {}
             Value::Object(object) => {
                 for (key, value) in object {
                     self.unmapped(&format!("{path}.{key}"), value, ctx, found);

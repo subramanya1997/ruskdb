@@ -637,12 +637,15 @@ async fn fields_and_what_can_be_done_with_them() {
     let of = |from: Value| api.ok("POST", "/a,b/_field_caps?fields=t", filter(from));
     assert_eq!(of(json!(5)).await["indices"], json!(["a"]));
     assert_eq!(of(json!(6)).await, json!({ "indices": [], "fields": {} }));
+    let made = json!({ "runtime_mappings": { "r": { "type": "long" } } });
+    let made = api.ok("POST", "/a/_field_caps?fields=r", made).await;
+    assert_eq!(made["fields"]["r"]["long"]["aggregatable"], true);
     for (path, body) in [
         ("/a/_field_caps", Value::Null),
         ("/a/_field_caps?fields=t", json!({ "fields": ["t"] })),
         ("/a/_field_caps?fields=t&filters=other", Value::Null),
         ("/a/_field_caps?fields=t", json!({ "index_filter": { "none": {} } })),
-        ("/a/_field_caps?fields=t", json!({ "runtime_mappings": { "r": { "type": "long" } } })),
+        ("/a/_field_caps?fields=t", json!({ "runtime_mappings": { "r": { "type": "text" } } })),
     ] {
         assert_eq!(api.refusal("POST", path, body).await.0, 400, "{path}");
     }

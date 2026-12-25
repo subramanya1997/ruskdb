@@ -209,8 +209,11 @@ impl DocMapper {
         if self.with_keys.is_empty() || self.mapped(name).is_some() || name.contains(KEY_END) {
             return None;
         }
-        name.match_indices('.')
-            .find_map(|(at, _)| Some(Keyed { field: self.with_keys.get(&name[..at])?, key: &name[at + 1..] }))
+        let (at, field) =
+            name.match_indices('.').find_map(|(at, _)| Some((at, self.with_keys.get(&name[..at])?)))?;
+        // A runtime field of the name has no keys.
+        let is_hidden = self.runtime.contains_key(&name[..at]);
+        (!is_hidden).then_some(Keyed { field, key: &name[at + 1..] })
     }
 
     /// What holds the values of `name`, be it a field or a key of a flattened

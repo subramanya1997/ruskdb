@@ -88,6 +88,7 @@ impl Template {
                     cause: None,
                 },
                 explained: None,
+                inner: None,
             })),
         }
     }
@@ -128,6 +129,7 @@ impl Template {
             position: None,
             cause,
             explained: None,
+            inner: None,
         }
     }
 }

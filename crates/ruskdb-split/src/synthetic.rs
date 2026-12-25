@@ -284,7 +284,7 @@ impl<'v> Source<'v> {
     /// one with a field ends, so these have to be there first.
     fn flat(&self, node: &'v Node, values: Vec<(Option<&'v str>, &'v Value)>) -> Option<Value> {
         let Form::Column { field, .. } = node.form else { return None };
-        let field = &self.mapper.all()[field];
+        let field = &self.mapper.fields[field];
         let mut words: BTreeMap<String, (Vec<String>, Vec<String>)> = BTreeMap::new();
         let mut own = Object::default();
         for (before, value) in values {
@@ -333,7 +333,7 @@ impl<'v> Source<'v> {
         };
         let (mut held, mut left_out) = (Vec::new(), Vec::new());
         let (Form::Column { field, .. } | Form::Stored { field }) = node.form else { return None };
-        let field = &self.mapper.all()[field];
+        let field = &self.mapper.fields[field];
         for value in values {
             let is_text = matches!(field.field_type, FieldType::Keyword | FieldType::Text);
             let taken = match (value, is_text) {

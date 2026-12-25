@@ -746,6 +746,9 @@ changes. Instead:
 - Where some of the ways to say a word take several words, a document counts by
   the best of them. Elasticsearch adds them up. On a real product catalogue
   that found fewer of the products searched for, so this difference stays.
+- A `minimum_should_match` is not applied to a single typed word, also if it
+  has synonyms of several words. Elasticsearch then takes it for one optional
+  clause, and finds nothing with a minimum of two.
 
 **How long a text is.** Scores weigh a word by the length of the text it is in,
 which is counted as Elasticsearch counts it, with one difference. Where an
@@ -763,6 +766,18 @@ Elasticsearch; only for shingles of very common words is it estimated how many
 documents hold them. `match` adds to that a fifth of the score of each typed
 shingle's phrase, which Elasticsearch does not: without it a query of nothing
 but `match` clauses found fewer products of the same catalogue.
+
+Some more is different where a field has shingles, and finds more:
+
+- `fuzziness` applies to every typed word. Elasticsearch only looks for words
+  near the last one, as all others share their place with a shingle.
+- Where a stop word was dropped before the shingles were made, the index does
+  not know what stood there. A typed shingle with such a gap finds documents
+  with any word in it, or none.
+- On a field that keeps its words, a pattern without a space goes by these
+  alone, and not by the shingles too.
+- `wildcard`, `regexp`, `fuzzy`, `range` and `term` without regard to case are
+  refused where only the shingles could answer them. `prefix` is not.
 
 The rest of what a search product expects, by milestone:
 
@@ -792,7 +807,8 @@ document by document.
   Elasticsearch has for them (`score`, `filter`, `update`, `ingest`, ...).
 - **Safety.** Whoever may call the API may send a script, and it runs inside
   the server. Loops end after 1,000,000 iterations, as in Elasticsearch, though
-  counted over the whole run rather than per function. Memory held by strings,
+  counted over the whole run rather than per function; a query, which can be
+  stopped, has a generous limit of steps instead. Memory held by strings,
   lists and maps, steps of work, and nesting of the source, of calls and of
   values are bounded as well. A script reaches no file, no network and no
   environment, only the clock and what the host hands it.
@@ -811,6 +827,18 @@ document by document.
   Scripted searches give their core back now and then, and end with the
   request's timeout, its cancellation or the client's leaving. The first error
   of a script ends the search and is what the request answers.
+- **Runtime fields** (`ruskdb-split/src/runtime.rs`) are part of a mapping or a
+  request and take no space in the index. Their values come from a script, or
+  from the document's source if they have none, and are made for one document
+  after the other: queries judge them last, sorting and `fields` read them as
+  if they were columns, and for aggregations a column is made in memory of the
+  documents that matched. Queries, sorting and aggregations see no difference
+  but the time it takes: there is no index to skip documents by.
+- **Fields with a script** (`ruskdb-split/src/scripted.rs`) are calculated when
+  a document is indexed, right after its other fields are known, and stored
+  like any other. A script may read a field that another one makes; then that
+  one runs first. The scripts of one batch may take 30 seconds and a little for
+  each document.
 - **Regular expressions** run on the `regex` crate, in linear time. Lookaround,
   back references, possessive quantifiers and atomic groups are refused when
   the script is compiled.
@@ -851,7 +879,8 @@ one by name. What takes texts apart (grok, dissect, user agents, URIs) is in
 - **Trying them out.** `_ingest/pipeline/_simulate` runs a pipeline alone.
   `_ingest/_simulate` does all that a write would do up to the commit, with
   other pipelines, templates and mappings than there are if the request brings
-  some, and writes nothing. As in Elasticsearch, it takes the last index of a
+  some, and writes nothing. What either keeps for its answer is limited to 100
+  MiB. As in Elasticsearch, it takes the last index of a
   stream, also for a measurement whose time would lead it to an earlier one.
 - **Compared.** The tests hold inputs with the answers of Elasticsearch 9.6, for
   processors and for every grok pattern of log formats that both read alike.
@@ -930,6 +959,33 @@ every merge. Retraining at every merge was the first plan and was dropped
 after reviewing turbopuffer's design; a single incrementally updated index per
 shard is the longer-term option. With a selective filter the exact search is
 both right and faster, and stays.
+
+### Features: tokens with weights
+
+`sparse_vector`, `rank_features` and `rank_feature` fields hold tokens with a
+weight each; the last has a single token without a name. No file is added for
+them: such a field is a text field of Tantivy whose words are the tokens, and
+the position of a word, of which there is just one, is its weight. So merges,
+deletes and checksums treat them like any text, and the weights of a token lie
+packed in blocks beside its documents. A query reads the tokens it names and
+nothing else.
+
+- **Weights** keep nine binary digits, the first of which is not stored, as in
+  Elasticsearch. The number that is stored counts from the weight 1 in both
+  directions, so that common weights take few bits.
+- **Scores** are sums over tokens. They are added up for 4,096 documents at a
+  time, one token after the other. If only the best hits are wanted, blocks
+  and tokens that cannot lift a document over the least score so far are left
+  out. What that takes, the best weight in each block of a token, is found out
+  the first time a segment is asked for the token and kept in memory (up to
+  64 MB for all). It is not stored, so an index is no larger for it.
+- **What is usual in the index**, namely how frequent tokens are (`prune` of
+  `sparse_vector`) and the middle weight (`rank_feature` without a pivot), is
+  counted over all splits before the query runs, in the same step in which the
+  nearest vectors are found. Elasticsearch counts within a shard, and an index
+  is one shard here.
+- `distance_feature` is no such field: it reads the column of a date and
+  scores every document that has one, as Elasticsearch does.
 
 ### Hybrid search
 
