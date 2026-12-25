@@ -494,13 +494,14 @@ node and finds a warm cache.
 
 Nothing is kept in the index for it: the values of the hits that are shown
 are analyzed again. What to look for is read from the built query
-(`query/sought.rs`), so every clause marks the words that it finds, and
+(`query/sought/`), so every clause marks the words that it finds, and
 `highlight/` cuts the text around them.
 
 - `unified`, the default, cuts at the ends of sentences and shows the best
   five fragments in the order of the text. It marks what made the document
   match: a phrase as one, and nothing of a clause that does not match as a
-  whole.
+  whole. In a search for vectors too, a hit need not match any words, so
+  every word is marked by itself.
 - `plain` marks every word by itself and cuts after so many characters.
 - `fvh` puts the matches in the middle of a fragment. It is refused for
   fields without `term_vector: with_positions_offsets`. The option stores

@@ -15,6 +15,7 @@ use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 
+use smallvec::{SmallVec, smallvec};
 use tantivy::index::SegmentId;
 use tantivy::query::{
     Bm25StatisticsProvider, BooleanQuery, BooleanWeight, BoostQuery, DisjunctionMaxCombiner,
@@ -391,25 +392,29 @@ pub(crate) fn edit_distance(a: &str, b: &str) -> usize {
 
 /// Whether `b` is at most so many edits from `a`, where such a swap counts
 /// as one only if `swaps` says so. Takes no longer than a comparison for
-/// each edit, however long they are.
+/// each edit and letter, and gives up on most words after a few letters.
 fn is_near(a: &str, b: &str, edits: usize, swaps: bool) -> bool {
-    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    type Letters = SmallVec<[char; 32]>;
+    type Row = SmallVec<[usize; 34]>;
+    let (a, b): (Letters, Letters) = (a.chars().collect(), b.chars().collect());
     if a.len().abs_diff(b.len()) > edits {
         return false;
     }
     let far = edits + 1;
     // Whatever is further from the diagonal is out of reach.
     let around = |i: usize| i.saturating_sub(edits)..=(i + edits).min(b.len());
-    let mut before = vec![far; b.len() + 2];
+    let mut before: Row = smallvec![far; b.len() + 2];
     let mut previous = before.clone();
     around(0).for_each(|j| previous[j] = j);
     let mut current = before.clone();
+    let mut is_lost = false;
     for i in 1..=a.len() {
         let columns = around(i);
         let first = *columns.start();
         if first > 0 {
             current[first - 1] = far;
         }
+        let mut least = far;
         for j in columns {
             current[j] = if j == 0 {
                 i
@@ -421,9 +426,15 @@ fn is_near(a: &str, b: &str, edits: usize, swaps: bool) -> bool {
                     false => one,
                 }
             };
+            least = least.min(current[j]);
             // The next row looks one further.
             current[j + 1] = far;
         }
+        // A swap may still go on from the row before.
+        if least >= far && is_lost {
+            return false;
+        }
+        is_lost = least >= far;
         std::mem::swap(&mut before, &mut previous);
         std::mem::swap(&mut previous, &mut current);
     }

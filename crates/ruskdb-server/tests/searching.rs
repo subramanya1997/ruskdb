@@ -1077,6 +1077,45 @@ async fn with_marks(limit: usize) -> Api {
 
 /// The answers are those of Elasticsearch 9.6.
 #[tokio::test]
+async fn next_to_vectors_every_word_is_marked_for_itself() {
+    let api = Api::new();
+    let vector = json!({ "type": "dense_vector", "dims": 2, "similarity": "l2_norm" });
+    api.create("a", mapping(json!({ "t": { "type": "text" }, "v": vector }))).await;
+    let texts = ["The quick brown fox is brown.", "A quick red cat."].iter().zip([[1, 2], [1, 1]]);
+    let docs: Vec<Value> = texts.map(|(text, vector)| json!({ "t": text, "v": vector })).collect();
+    api.fill("a", &[docs]).await;
+    let phrase = json!({ "match_phrase": { "t": "quick brown fox" } });
+    let near = json!({ "field": "v", "query_vector": [1, 2], "k": 2, "num_candidates": 10 });
+    let clause = json!({ "knn": near });
+    let mut filtered = near.clone();
+    filtered["filter"] = phrase.clone();
+    let single = json!("The <em>quick</em> <em>brown</em> <em>fox</em> is brown.");
+    let whole = json!("The <em>quick brown fox</em> is brown.");
+    let plain = json!({ "fields": { "t": {} } });
+    let own = |query: Value| json!({ "fields": { "t": { "highlight_query": query } } });
+    let either = json!({ "bool": { "should": [phrase, clause] } });
+    let without = json!({ "bool": { "must": [phrase], "must_not": [{ "knn": {
+        "field": "v", "query_vector": [1, 0], "k": 1, "num_candidates": 10,
+    } }] } });
+    let cases = [
+        (json!({ "query": phrase, "highlight": plain }), &whole),
+        (json!({ "query": phrase, "knn": near, "highlight": plain }), &single),
+        (json!({ "query": either, "highlight": plain }), &single),
+        (json!({ "query": without, "highlight": plain }), &single),
+        (json!({ "query": phrase, "highlight": own(either.clone()) }), &single),
+        // What is marked by its own query is not about vectors.
+        (json!({ "knn": near, "highlight": own(phrase.clone()) }), &whole),
+        // The filter of a clause is nothing to mark.
+        (json!({ "query": { "knn": filtered }, "highlight": plain }), &Value::Null),
+    ];
+    for (body, expected) in cases {
+        let found = api.search("/a/_search", body.clone()).await;
+        assert_eq!(found["hits"]["hits"][0]["highlight"]["t"][0], *expected, "{body}");
+    }
+}
+
+/// The answers are those of Elasticsearch 9.6.
+#[tokio::test]
 async fn what_matches_is_marked() {
     let api = with_marks(100).await;
     let body = |text: &str| json!({ "match": { "body": text } });
