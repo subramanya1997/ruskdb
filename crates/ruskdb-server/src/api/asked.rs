@@ -53,6 +53,12 @@ impl Asked {
         self.params.allow(&self.path, known)
     }
 
+    /// The options in the URL that make a query, which only those may have
+    /// that send none in the body.
+    pub fn uri_query(&self) -> &'static [&'static str] {
+        if self.body.is_empty() { Params::URI_QUERY } else { &[] }
+    }
+
     /// The indexes meant by an expression in the path.
     pub fn scope<'a>(&self, expression: &'a str) -> Result<Scope<'a>> {
         Ok(Scope { expression, expand: expand(&self.params, Expand::DOCUMENTS)? })

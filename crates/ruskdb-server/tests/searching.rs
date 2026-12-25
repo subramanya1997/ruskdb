@@ -599,6 +599,15 @@ async fn fields_and_what_can_be_done_with_them() {
     assert_eq!(names(&answer), ["o", "o.n", "o.none", "t", "t.raw"]);
     let filled = "/a/_field_caps?fields=*&filters=-metadata&include_empty_fields=false";
     assert_eq!(names(&api.ok("GET", filled, Value::Null).await), ["o", "o.n", "t"]);
+    // Of what an index has besides its fields, only what is there.
+    api.create("empty", json!({})).await;
+    let own = async |index: &str| {
+        let path = format!("/{index}/_field_caps?fields=_*&include_empty_fields=false");
+        names(&api.ok("GET", &path, Value::Null).await).join(" ")
+    };
+    assert_eq!(own("empty").await, "_index _index_mode");
+    assert_eq!(own("b").await, "_id _index _index_mode _seq_no _source _version");
+    assert_eq!(own("a").await, "_id _ignored _index _index_mode _seq_no _source _version");
     let filter = |from: Value| json!({ "index_filter": { "range": { "o.n": { "gte": from } } } });
     let of = |from: Value| api.ok("POST", "/a,b/_field_caps?fields=t", filter(from));
     assert_eq!(of(json!(5)).await["indices"], json!(["a"]));
@@ -611,6 +620,62 @@ async fn fields_and_what_can_be_done_with_them() {
         ("/a/_field_caps?fields=t", json!({ "runtime_mappings": { "r": { "type": "long" } } })),
     ] {
         assert_eq!(api.refusal("POST", path, body).await.0, 400, "{path}");
+    }
+}
+
+/// The answers are those of Elasticsearch 9.6.
+#[tokio::test]
+async fn a_query_in_the_url_is_for_requests_without_a_body() {
+    let api = Api::new();
+    api.index("a", json!({ "k": { "type": "keyword" } }), &[json!({ "k": "x" })]).await;
+    let all = || json!({ "query": { "match_all": {} } });
+    for path in ["/a/_count", "/a/_validate/query"] {
+        for body in [all(), json!({})] {
+            let (status, why) = api.refusal("POST", &format!("{path}?q=k:y&df=k"), body).await;
+            assert_eq!(status, 400);
+            assert_eq!(why, format!("request [{path}] contains unrecognized parameters: [df], [q]"));
+        }
+    }
+    assert_eq!(api.ok("GET", "/a/_count?q=k:y", Value::Null).await["count"], 0);
+    let path = "/a/_explain/0?q=k:y";
+    assert_eq!(api.ok("POST", path, all()).await["matched"], true);
+    assert_eq!(api.ok("GET", path, Value::Null).await["matched"], false);
+    assert!(api.refusal("POST", path, json!({})).await.1.contains("query is missing"));
+    // For a search it is the other way round.
+    assert_eq!(hits(&api.search("/a/_search?q=k:y", all()).await).len(), 0);
+}
+
+/// The answers are those of Elasticsearch 9.6.
+#[tokio::test]
+async fn numbers_from_columns_have_the_format_asked_for() {
+    let api = Api::new();
+    let properties = json!({
+        "n": { "type": "long" }, "u": { "type": "unsigned_long" }, "d": { "type": "double" },
+    });
+    let doc = json!({ "n": -9_007_199_254_740_993_i64, "u": u64::MAX, "d": -1234.5 });
+    api.index("a", properties, &[doc]).await;
+    let formatted = ["n", "u", "d"].map(|field| json!({ "field": field, "format": "$#,##0.00" }));
+    let found = api.search("/a/_search", json!({ "docvalue_fields": formatted })).await;
+    let expected = json!({ "n": ["-$9,007,199,254,740,993.00"], "u": [u64::MAX], "d": ["-$1,234.50"] });
+    assert_eq!(hits(&found)[0]["fields"], expected);
+}
+
+#[tokio::test]
+async fn text_that_asks_for_a_column_is_told_that_there_is_none() {
+    let api = Api::new();
+    api.index("a", json!({ "t": { "type": "text", "fielddata": true } }), &[json!({ "t": "x" })]).await;
+    let script = json!({ "s": { "script": { "source": "doc['t'].value" } } });
+    for body in [
+        json!({ "sort": ["t"] }),
+        json!({ "aggs": { "a": { "terms": { "field": "t" } } } }),
+        json!({ "script_fields": script }),
+    ] {
+        let (status, answer) = api.refused("/a/_search", body.clone()).await;
+        assert_eq!(status, 400, "{answer}");
+        assert!(
+            answer.to_string().contains("[fielddata] on the text field [t] is not supported yet"),
+            "{body}: {answer}"
+        );
     }
 }
 

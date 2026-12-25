@@ -146,7 +146,7 @@ pub(super) async fn count_all(state: State<Node>, asked: Asked) -> ApiResult {
 /// `POST /{index}/_count`.
 pub(super) async fn count(State(node): State<Node>, Path(index): Path<String>, asked: Asked) -> ApiResult {
     const OPTIONS: &[&str] = &["min_score", "preference", "routing", "source", "stats", "terminate_after"];
-    asked.allow(&[Params::INDICES, Params::URI_QUERY, OPTIONS])?;
+    asked.allow(&[Params::INDICES, asked.uri_query(), OPTIONS])?;
     let mut request = SearchRequest { query: only_query(&asked.json()?)?, size: 0, ..Default::default() };
     if !asked.params.is_empty() {
         request.apply(&asked.params)?;

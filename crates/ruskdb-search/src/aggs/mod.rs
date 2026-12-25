@@ -11,7 +11,6 @@ mod bucket;
 mod collect;
 mod column;
 mod compare;
-mod decimal;
 mod meter;
 mod metric;
 pub(crate) mod options;

@@ -23,7 +23,7 @@ use super::Splits;
 use crate::fetch::{Held as Stored, Values as Opened, stored_values};
 use crate::knn::VectorReader;
 use crate::query::mishap::Mishap;
-use crate::ranking::Held;
+use crate::ranking::{Held, no_fielddata};
 use crate::texts::Texts;
 
 /// Blocks of stored documents a script has at hand.
@@ -84,6 +84,7 @@ impl Fields {
                 Some(kind) => Ok(Some((Some((column, held)), kind))),
                 None => Err(format!("the range field [{name}] cannot be read document by document yet")),
             },
+            None if field.fielddata => Err(no_fielddata(name)),
             None if field.field_type == FieldType::Text => Err(format!(
                 "Fielddata is disabled on [{name}] in [{}]. Text fields are not optimised for operations that \
                  require per-document field data like aggregations and sorting, so these operations are disabled \

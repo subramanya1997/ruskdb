@@ -19,7 +19,7 @@ use tantivy::query::{EnableScoring, Query, Scorer};
 use tantivy::{DateTime, DocAddress, DocId, Searcher, SegmentReader};
 
 use crate::aggs::java_double;
-use crate::decimal::DecimalFormat;
+use crate::decimal::Decimal;
 use crate::leaf::err;
 use crate::query::ranges::SpanColumns;
 use crate::ranking::{Held, no_column};
@@ -34,7 +34,7 @@ pub(crate) enum Format {
     /// As JSON has them.
     Plain,
     Date(DateFormat),
-    Decimal(DecimalFormat),
+    Decimal(Decimal),
     /// With how the ends are read, and the form of those that are dates.
     Range(Box<Reading>, DateFormat),
     /// For points, instead of GeoJSON.
@@ -137,10 +137,12 @@ impl ColumnAsked {
             let format = match asked.format.as_deref().filter(|format| *format != "use_field_mapping") {
                 None if is_date => Format::Date(date_format(ctx, name, field.kind)?),
                 None => Format::Plain,
-                Some(_) if held == Held::Bytes => Format::Plain,
+                // Numbers that may be too large for others are returned as
+                // they are.
+                Some(_) if matches!(held, Held::Bytes | Held::Unsigned) => Format::Plain,
                 Some(pattern) if is_date => Format::Date(parse_date_format(pattern)?),
                 Some(pattern) if held.is_number() && held != Held::Boolean => {
-                    Format::Decimal(DecimalFormat::new(pattern).map_err(|why| illegal(why.to_string()))?)
+                    Format::Decimal(Decimal::parse(pattern).map_err(illegal)?)
                 }
                 Some(_) => {
                     return Err(illegal(format!(
@@ -212,19 +214,15 @@ impl Values {
 
     fn show(&self, doc: DocId, format: &Format) -> Result<Vec<Value>> {
         let whole = |n: i64| match format {
-            Format::Decimal(format) => format.write(n as f64).into(),
+            Format::Decimal(format) => format.write_whole(n.into()).into(),
             _ => Value::from(n),
         };
         Ok(match self {
             Self::None => Vec::new(),
             Self::Long(column) => sorted(column.values_for_doc(doc)).into_iter().map(whole).collect(),
-            Self::Unsigned(column) => sorted(column.values_for_doc(doc))
-                .into_iter()
-                .map(|n| match format {
-                    Format::Decimal(format) => format.write(n as f64).into(),
-                    _ => Value::from(n),
-                })
-                .collect(),
+            Self::Unsigned(column) => {
+                sorted(column.values_for_doc(doc)).into_iter().map(Value::from).collect()
+            }
             Self::Boolean(column) => {
                 sorted(column.values_for_doc(doc)).into_iter().map(Value::from).collect()
             }
