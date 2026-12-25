@@ -25,6 +25,12 @@ pub struct Disk {
     pub available: u64,
 }
 
+impl Disk {
+    pub fn used(&self) -> u64 {
+        self.total.saturating_sub(self.available)
+    }
+}
+
 /// The file system that a directory is on, or will be on once it exists.
 pub fn disk(dir: &Path) -> Option<Disk> {
     let dir = dir.ancestors().find(|dir| dir.is_dir())?;

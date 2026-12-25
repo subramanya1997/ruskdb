@@ -28,6 +28,11 @@ const MODES: &[&str] = &[
     "vectordb_columnar",
 ];
 
+/// `GET /_remote/info`. No other cluster can be registered.
+pub(super) async fn remote_clusters() -> Json<Value> {
+    Json(json!({}))
+}
+
 /// `GET /_resolve/cluster`: about the other clusters this one can search,
 /// which are none.
 pub(super) async fn no_cluster(Query(params): Query<Params>) -> ApiResult {

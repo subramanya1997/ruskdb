@@ -105,15 +105,14 @@ impl Asked {
 fn disk_of(node: &Node) -> Value {
     let dir = &node.config.ingest.data_dir;
     let Some(disk) = machine::disk(dir) else { return json!({}) };
-    let used = disk.total.saturating_sub(disk.available);
     let percent = |bytes: u64| (bytes as f64 * 1000.0 / disk.total.max(1) as f64).round() / 10.0;
     json!({
         "path": dir,
         "total_bytes": disk.total,
-        "used_bytes": used,
+        "used_bytes": disk.used(),
         "free_bytes": disk.available,
         "free_disk_percent": percent(disk.available),
-        "used_disk_percent": percent(used),
+        "used_disk_percent": percent(disk.used()),
     })
 }
 

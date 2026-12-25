@@ -350,6 +350,7 @@ mod tests {
             (Method::GET, "/_cluster/settings"),
             (Method::POST, "/_cluster/allocation/explain"),
             (Method::GET, "/_health_report"),
+            (Method::GET, "/_remote/info"),
             (Method::GET, "/_health_report/disk"),
             (Method::GET, "/_cluster/state/metadata"),
             (Method::GET, "/_nodes/stats"),

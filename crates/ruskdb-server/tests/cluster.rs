@@ -71,6 +71,12 @@ async fn shards_are_where_they_are() {
         assert_eq!(api.refused("POST", explain, asked.clone()).await.0, status, "{asked}");
     }
 
+    let table = api.get("/_cat/allocation/_master?format=json&bytes=b").await;
+    let number = |name: &str| table[0][name].as_str().unwrap().parse::<u64>().unwrap();
+    assert_eq!((number("shards"), number("shards.undesired")), (1, 0));
+    assert_eq!(number("disk.used") + number("disk.avail"), number("disk.total"));
+    assert_eq!(api.get("/_cat/allocation/other?format=json").await, json!([]));
+
     let cancel = json!({ "commands": [{ "cancel": { "index": "well", "shard": 0, "node": node } }] });
     assert_eq!(api.ok("POST", "/_cluster/reroute", Value::Null).await, json!({ "acknowledged": true }));
     assert_eq!(api.refused("POST", "/_cluster/reroute", cancel.clone()).await.0, 400);
@@ -111,6 +117,7 @@ async fn there_are_no_other_clusters() {
     let api = half_well().await;
     api.ok("PUT", "/shut", Value::Null).await;
     api.ok("POST", "/shut/_close", Value::Null).await;
+    assert_eq!(api.get("/_remote/info").await, json!({}));
     assert_eq!(api.get("/_resolve/cluster").await, json!({}));
     assert_eq!(api.get("/_resolve/cluster/*:well").await, json!({}));
     for (names, matching) in [
