@@ -1,18 +1,22 @@
 //! Data stream endpoints.
 
+use std::time::Duration;
+
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use ruskdb_common::{Error, Problem, Result, TIMESTAMP};
 use ruskdb_metastore::streams::no_such_stream;
-use ruskdb_metastore::{Backing, Expand, Stream};
+use ruskdb_metastore::{Backing, Expand, Own, Stream};
 use ruskdb_search::{Scope, SearchRequest};
 use serde_json::{Value, json};
 
-use super::options::{Params, expand, flag};
+use super::error::describe;
+use super::options::{Params, expand, flag, strict_flag};
+use super::settings::{describe_given, flatten_in_full, nest};
 use super::{ApiResult, json_body};
 use crate::Node;
-use crate::streams::StreamAction;
+use crate::streams::{Outlook, Reach, StreamAction, reach};
 use crate::templates::problem;
 use crate::units::size_text;
 
@@ -51,8 +55,17 @@ pub(super) async fn get_all(state: State<Node>, params: Query<Params>) -> ApiRes
 
 /// The streams that `names` means, as they were a moment ago.
 async fn chosen(node: &Node, names: &str, params: &Params) -> Result<Vec<(String, Stream)>> {
+    select(node, names, params, node.config.search.manifest_staleness).await
+}
+
+async fn select(
+    node: &Node,
+    names: &str,
+    params: &Params,
+    staleness: Duration,
+) -> Result<Vec<(String, Stream)>> {
     let hidden = sees_hidden(params)?;
-    let streams = node.metastore.streams(node.config.search.manifest_staleness).await?;
+    let streams = node.metastore.streams(staleness).await?;
     let (chosen, missing) = streams.select(names, hidden);
     match missing.first() {
         Some(missing) => Err(no_such_stream(missing)),
@@ -100,8 +113,8 @@ pub(super) async fn get(
             "replicated": false,
             "rollover_on_write": stream.rollover_on_write,
             "index_mode": "standard",
-            "settings": {},
-            "mappings": {},
+            "settings": own_settings(&stream.own),
+            "mappings": stream.own.mappings.unwrap_or_else(|| json!({})),
             "failure_store": { "enabled": false, "rollover_on_write": false, "indices": [] },
         });
         if let Some((template, about)) = templates.matching(&name, false) {
@@ -176,6 +189,141 @@ pub(super) async fn stats(
         "data_streams": out,
     });
     Ok(Json(sized(all, "total_store_size", total)))
+}
+
+fn own_settings(own: &Own) -> Value {
+    nest(own.settings.iter().map(|(name, value)| (name.clone(), value.clone().into())).collect())
+}
+
+fn settings_of(outlook: &Outlook) -> Value {
+    json!({
+        "settings": own_settings(&outlook.own),
+        "effective_settings": describe_given(&outlook.next, false, false),
+    })
+}
+
+fn mappings_of(outlook: &Outlook) -> Value {
+    let mut out = json!({ "effective_mappings": outlook.next.mapping });
+    if let Some(mappings) = &outlook.own.mappings {
+        out["mappings"] = mappings.clone();
+    }
+    out
+}
+
+/// `GET /_data_stream/{names}/_settings`.
+pub(super) async fn get_settings(
+    State(node): State<Node>,
+    Path(names): Path<String>,
+    Query(params): Query<Params>,
+) -> ApiResult {
+    let templates = node.templates().await?;
+    let mut out = Vec::new();
+    for (name, stream) in chosen(&node, &names, &params).await? {
+        let mut described = settings_of(&node.outlook(&templates, &name, &stream.own)?);
+        described["name"] = name.into();
+        out.push(described);
+    }
+    Ok(Json(json!({ "data_streams": out })))
+}
+
+/// `GET /_data_stream/{names}/_mappings`.
+pub(super) async fn get_mappings(
+    State(node): State<Node>,
+    Path(names): Path<String>,
+    Query(params): Query<Params>,
+) -> ApiResult {
+    let templates = node.templates().await?;
+    let mut out = Vec::new();
+    for (name, stream) in chosen(&node, &names, &params).await? {
+        let mut described = mappings_of(&node.outlook(&templates, &name, &stream.own)?);
+        if stream.own.mappings.is_none() {
+            described["mappings"] = json!({});
+        }
+        described["name"] = name.into();
+        out.push(described);
+    }
+    Ok(Json(json!({ "data_streams": out })))
+}
+
+fn read_object(body: &[u8]) -> Result<Value> {
+    match json_body(body)? {
+        Value::Null => Err(Problem::bad("parse_exception", "request body is required").into()),
+        body @ Value::Object(_) => Ok(body),
+        _ => Err(Problem::bad("parsing_exception", "request body must be an object").into()),
+    }
+}
+
+/// `PUT /_data_stream/{names}/_settings`. What goes wrong with one stream is
+/// said there, and does not keep the others from being changed.
+pub(super) async fn put_settings(
+    State(node): State<Node>,
+    Path(names): Path<String>,
+    Query(params): Query<Params>,
+    body: Bytes,
+) -> ApiResult {
+    let given = flatten_in_full(&read_object(&body)?);
+    let dry_run = strict_flag(&params, "dry_run")?.unwrap_or(false);
+    let that = |wanted: Reach| {
+        let mut names: Vec<&String> = given.keys().filter(|name| reach(name) == Some(wanted)).collect();
+        names.sort_unstable();
+        json!(names)
+    };
+    let mut out = Vec::new();
+    for (name, _) in select(&node, &names, &params, Duration::ZERO).await? {
+        let changed = node.change_stream_settings(&name, &given, dry_run).await;
+        let mut described = match &changed {
+            Ok((outlook, _)) => settings_of(outlook),
+            Err(error) => {
+                json!({ "settings": {}, "effective_settings": {}, "error": describe(error).reason })
+            }
+        };
+        described["name"] = name.into();
+        described["applied_to_data_stream"] = changed.is_ok().into();
+        let of = |reach| if changed.is_ok() { that(reach) } else { json!([]) };
+        described["index_settings_results"] = json!({
+            "applied_to_data_stream_only": of(Reach::None),
+            "applied_to_data_stream_and_write_indices": of(Reach::Last),
+            "applied_to_data_stream_and_backing_indices": of(Reach::All),
+        });
+        if let Ok((_, failed)) = &changed
+            && !failed.is_empty()
+        {
+            let failed = failed.iter().map(|(index, why)| json!({ "index": index, "error": why }));
+            described["index_settings_results"]["errors"] = failed.collect();
+        }
+        out.push(described);
+    }
+    Ok(Json(json!({ "data_streams": out })))
+}
+
+/// `PUT /_data_stream/{names}/_mappings`. An empty body leaves only what the
+/// template says.
+pub(super) async fn put_mappings(
+    State(node): State<Node>,
+    Path(names): Path<String>,
+    Query(params): Query<Params>,
+    body: Bytes,
+) -> ApiResult {
+    let mappings = read_object(&body)?;
+    if mappings.get("_doc").is_some() {
+        return Err(Error::invalid("the mappings of a data stream cannot be within [_doc]").into());
+    }
+    let mappings = Some(&mappings).filter(|mappings| mappings.as_object().is_some_and(|it| !it.is_empty()));
+    let dry_run = strict_flag(&params, "dry_run")?.unwrap_or(false);
+    let mut out = Vec::new();
+    for (name, _) in select(&node, &names, &params, Duration::ZERO).await? {
+        let changed = node.change_stream_mappings(&name, mappings, dry_run).await;
+        let mut described = match &changed {
+            Ok(outlook) => mappings_of(outlook),
+            Err(error) => {
+                json!({ "mappings": {}, "effective_mappings": {}, "error": describe(error).reason })
+            }
+        };
+        described["name"] = name.into();
+        described["applied_to_data_stream"] = changed.is_ok().into();
+        out.push(described);
+    }
+    Ok(Json(json!({ "data_streams": out })))
 }
 
 /// `POST /_data_stream/_migrate/{alias}`.
