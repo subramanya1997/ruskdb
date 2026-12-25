@@ -77,6 +77,11 @@ async fn scores_do_not_depend_on_splits() {
     index(&cluster, "parts", &fields(), &parts).await;
 
     let matching = json!({ "match": { "title": "copper pipe" } });
+    let least = json!({ "function_score": {
+        "query": matching,
+        "functions": [{ "weight": 2, "filter": { "term": { "brand": "acme" } } }],
+        "min_score": 2.5
+    } });
     let bodies = [
         json!({ "query": matching }),
         json!({ "query": { "match": { "title": { "query": "brass valve", "operator": "and" } } } }),
@@ -122,6 +127,13 @@ async fn scores_do_not_depend_on_splits() {
             "script": { "source": "_score * 2 + _termStats.docFreq().getMax()" },
             "min_score": 3
         } } }),
+        json!({ "query": least }),
+        // Nothing is scored in these, but for the least score.
+        json!({ "query": least, "size": 0 }),
+        json!({ "query": least, "sort": "_doc" }),
+        json!({ "query": { "bool": { "filter": [least] } }, "sort": "_doc" }),
+        json!({ "query": { "bool": { "must_not": [least] } }, "sort": "_doc" }),
+        json!({ "query": { "match_all": {} }, "post_filter": least, "sort": "_doc" }),
     ];
     let mut whole = Vec::new();
     for body in &bodies {
@@ -166,6 +178,30 @@ async fn scores_do_not_depend_on_splits() {
     // Nor does merging change any of it.
     cluster.ingest.force_merge("parts").await.unwrap();
     for (body, expected) in whole {
+        assert_eq!(found(&cluster.search("parts", body.clone()).await.unwrap()), expected, "{body}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn least_scores_of_nested_objects_do_not_depend_on_splits() {
+    let inner = |doc: Value| json!({ "_id": doc["_id"], "n": [{ "title": doc["title"] }, { "title": doc["about"] }] });
+    let docs: Vec<Value> = by_topic(240).into_iter().map(inner).collect();
+    let fields = json!({ "n": { "type": "nested", "properties": { "title": { "type": "text" } } } });
+    let cluster = TestCluster::new();
+    index(&cluster, "whole", &fields, &[&docs]).await;
+    let parts: Vec<&[Value]> = docs.chunks(40).collect();
+    index(&cluster, "parts", &fields, &parts).await;
+    let nested = json!({ "nested": { "path": "n", "query": { "function_score": {
+        "query": { "match": { "n.title": "copper pipe" } }, "functions": [{ "weight": 1 }], "min_score": 2
+    } } } });
+    for body in [
+        json!({ "query": nested, "size": 240 }),
+        json!({ "query": nested, "size": 0 }),
+        json!({ "query": { "constant_score": { "filter": nested } }, "size": 240, "sort": "_doc" }),
+        json!({ "query": { "bool": { "must_not": [nested] } }, "size": 240, "sort": "_doc" }),
+    ] {
+        let expected = found(&cluster.search("whole", body.clone()).await.unwrap());
+        assert!(expected.1 > 3 && expected.1 < 237, "{body}: {}", expected.1);
         assert_eq!(found(&cluster.search("parts", body.clone()).await.unwrap()), expected, "{body}");
     }
 }

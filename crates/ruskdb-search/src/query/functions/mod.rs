@@ -26,6 +26,7 @@ use super::pattern::boosted;
 use super::scripts::{ScoreRun, ScoreScript, asks_script};
 use crate::aggs::java_double;
 use crate::describe::describe;
+use crate::together::Together;
 
 /// What a document counts for, whatever its score.
 #[derive(Debug, Clone)]
@@ -96,6 +97,8 @@ pub(crate) struct FunctionScoreQuery {
     query: Arc<dyn Query>,
     parts: Vec<Part>,
     modes: Modes,
+    /// What scores go by where only this asks for them.
+    together: Arc<Together>,
     mishap: Mishap,
 }
 
@@ -145,7 +148,8 @@ impl Query for FunctionScoreQuery {
         }
         let scoring = match scoring {
             EnableScoring::Disabled { searcher_opt: Some(searcher), .. } => {
-                EnableScoring::enabled_from_searcher(searcher)
+                let statistics = self.together.statistics(searcher);
+                EnableScoring::enabled_from_statistics_provider(statistics, searcher)
             }
             scoring => scoring,
         };
