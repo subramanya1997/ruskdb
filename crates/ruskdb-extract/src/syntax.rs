@@ -378,13 +378,18 @@ impl Parser<'_> {
         class
     }
 
-    fn deeper(&mut self) -> Read<Node> {
+    fn nested(&mut self) -> Read<Node> {
         self.depth += 1;
         if self.depth > DEEP {
             return Err("the groups are nested too deeply".to_string());
         }
         let node = self.alternatives()?;
         self.depth -= 1;
+        Ok(node)
+    }
+
+    fn deeper(&mut self) -> Read<Node> {
+        let node = self.nested()?;
         if !self.take(")") {
             let in_ruby = "end pattern with unmatched parenthesis";
             return Err(self.wrong("Unclosed group", in_ruby, self.chars.len()));
@@ -443,6 +448,13 @@ impl Parser<'_> {
                 // Unicode's idea of cases and classes, and `\n` as the only
                 // line break, make a difference to no sensible pattern here.
                 Some('u' | 'U' | 'd') if self.flavour == Flavour::Java => {}
+                // In Ruby they hold for all that is left of the group around
+                // them, with its alternatives.
+                Some(')') if self.flavour == Flavour::Ruby => {
+                    let node = self.nested()?;
+                    self.flags = outer;
+                    return Ok(node);
+                }
                 Some(')') => return Ok(Node::Empty),
                 Some(':') => {
                     let node = self.deeper();

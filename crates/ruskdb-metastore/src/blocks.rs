@@ -58,7 +58,7 @@ const BLOCKS: &[Block] = &[
         setting: "blocks.read_only_allow_delete",
         described: "TOO_MANY_REQUESTS/12/index read-only / allow delete (api)",
         status: 429,
-        forbids: &[Access::Write, Access::ChangeMetadata],
+        forbids: &[Access::Write],
     },
 ];
 
@@ -166,7 +166,7 @@ mod tests {
             (&["read"], &[Write, ReadMetadata, ChangeMetadata, Delete]),
             (&["write"], &[Read, ReadMetadata, ChangeMetadata, Delete]),
             (&["read_only"], &[Read, ReadMetadata]),
-            (&["read_only_allow_delete"], &[Read, ReadMetadata, Delete]),
+            (&["read_only_allow_delete"], &[Read, ReadMetadata, ChangeMetadata, Delete]),
             (&["metadata"], &[Read, Write]),
             (&["read", "write", "metadata"], &[]),
         ] {

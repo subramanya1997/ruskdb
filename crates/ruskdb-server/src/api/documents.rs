@@ -30,7 +30,7 @@ use crate::Node;
 use crate::auth::MayCreate;
 use crate::counters::Count;
 use crate::pipelines::{Arrived, End, Failure, Plan, Sent};
-use crate::streams::{Goal, Kept, Refused, admit, is_blocked, may_be_logs, routed, with_suppressed};
+use crate::streams::{Goal, Kept, Refused, admit, may_be_logs, routed, with_suppressed};
 
 pub(super) type Params = HashMap<String, String>;
 
@@ -901,9 +901,6 @@ enum Left {
 /// Has a document that was not taken kept in the failure store of its data
 /// stream, or says why it is not.
 async fn refuse(node: &Node, may_create: MayCreate, refused: Refused) -> Result<Left, Error> {
-    if refused.malformed().is_some() {
-        return Err(refused.error);
-    }
     let kept = node.keep_failures(std::slice::from_ref(&refused), may_create.0).await.pop();
     let error = &refused.error;
     Err(match kept {
@@ -933,8 +930,8 @@ async fn carry_out(
     let Arrived { name, mut input, end, .. } =
         arrived.pop().ok_or_else(|| Error::internal("a document was lost between pipelines"))?;
     match end {
-        End::Fail(Failure { error, at, for_good }) => {
-            let refused = Refused { asked: asked_for, name, input, error, at, for_good };
+        End::Fail(Failure { error, at }) => {
+            let refused = Refused { asked: asked_for, name, input, error, at, own: true };
             return refuse(node, may_create, refused).await;
         }
         End::Drop => return Ok(Left::Dropped(Written::dropped(name, input.id, &input.action).into())),
@@ -944,8 +941,7 @@ async fn carry_out(
     let to = node.index_to_write(&name, goal, creates).await?;
     admit(&name, &to, &mut input)?;
     let of_stream = to.within.is_some();
-    let refused =
-        |input, error, for_good| Refused { asked: name.clone(), name, input, error, at: None, for_good };
+    let refused = |input, error, own| Refused { asked: name.clone(), name, input, error, at: None, own };
     let index = match node.times(&to).await? {
         Some(mut times) => match times.index_for(&input).await {
             Ok(index) => index,
@@ -955,26 +951,23 @@ async fn carry_out(
     };
     let input = Arc::new(vec![input]);
     let mut id = None;
-    let (error, for_good) = match node.write(&index, input.clone(), may_create.0).await {
+    let (error, own) = match node.write(&index, input.clone(), may_create.0).await {
         Ok(mut items) => {
             let mut item = items.pop().ok_or_else(|| Error::internal("ingest returned no result"))?;
             match item.error.take_if(|_| of_stream) {
                 Some(error) => {
                     id = Some(item.id);
-                    (error, item.outcome == Outcome::Invalid)
+                    (error, item.outcome != Outcome::Failed)
                 }
                 None => return Ok(Left::Written(index, item)),
             }
         }
-        Err(error) if of_stream => {
-            let for_good = is_blocked(&error);
-            (error, for_good)
-        }
+        Err(error) if of_stream => (error, false),
         Err(error) => return Err(error),
     };
     let mut input = input[0].clone();
     input.id = id.or(input.id);
-    refuse(node, may_create, refused(input, error, for_good)).await
+    refuse(node, may_create, refused(input, error, own)).await
 }
 
 /// Adds to an operation what the options of the request, looked up with
@@ -1024,6 +1017,9 @@ async fn index_one(
         let path = [Some(index.as_str()), Some(place), id.as_deref()];
         let path = path.into_iter().flatten().fold(String::new(), |path, part| path + "/" + part);
         return Err(unrecognized(&path, "parameter", &[TELLS], std::iter::empty()).into());
+    }
+    if body.is_empty() {
+        return Err(Error::from(Problem::bad("parse_exception", "request body is required")).into());
     }
     let raw = String::from_utf8(body.to_vec()).map_err(|_| Error::invalid("document is not UTF-8"))?;
     let action = if create { Action::Create } else { Action::Index };
