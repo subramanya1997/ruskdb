@@ -6,16 +6,17 @@ use std::collections::VecDeque;
 
 use ruskdb_common::{Problem, Result};
 use ruskdb_dates::Interval;
+use ruskdb_script::{Context, Env};
 use serde_json::{Map, Value};
 
-use super::answer::{Answer, Answers, Body, Bucket};
+use super::answer::{Answer, Answers, Body, Bucket, Finishing};
 use super::metric::sketch::Sketch;
 use super::metric::stats::Stats;
 use super::metric::{by_number, or_null};
-use super::moving::Formula;
-use super::options::{Options, not_yet, refused, token, unparsable};
+use super::options::{Options, refused, token, unparsable};
 use super::order::Path;
 use super::partial::Partial;
+use super::script::Scripted;
 use super::source::decimal;
 use super::tree::{Agg, Level};
 use super::value::{Format, Key, java_double};
@@ -70,8 +71,13 @@ enum Inside {
     Moving {
         window: i64,
         shift: i64,
-        formula: Formula,
+        script: Scripted,
     },
+    /// Computes from the numbers of a bucket, which the script has by these
+    /// names.
+    Compute(Vec<String>, Scripted),
+    /// Keeps the buckets for which it says so.
+    Select(Vec<String>, Scripted),
     Normalize(Method),
     /// Whether the greatest come first, for each path.
     Sort {
@@ -148,9 +154,6 @@ pub(crate) fn parse(kind: &str, name: &str, options: &Options<'_>) -> Result<Opt
     if !KINDS.contains(&kind) {
         return Ok(None);
     }
-    if matches!(kind, "bucket_script" | "bucket_selector") {
-        return Err(not_yet(format!("Aggregation [{name}] of type [{kind}], which takes a script,")));
-    }
     let gaps = match options.text("gap_policy")? {
         None | Some("skip") => Gaps::Skip,
         Some("keep_values") => Gaps::Keep,
@@ -163,6 +166,9 @@ pub(crate) fn parse(kind: &str, name: &str, options: &Options<'_>) -> Result<Opt
     };
     if kind == "bucket_sort" {
         return parse_sort(name, options, gaps).map(Some);
+    }
+    if matches!(kind, "bucket_script" | "bucket_selector") {
+        return parse_script(kind, options, gaps).map(Some);
     }
     let path = match options.get("buckets_path") {
         None => {
@@ -224,16 +230,9 @@ pub(crate) fn parse(kind: &str, name: &str, options: &Options<'_>) -> Result<Opt
             if window <= 0 {
                 return Err(late(kind, "[window] must be a positive, non-zero integer.".into()));
             }
-            let script = match options.get("script") {
-                Some(Value::String(script)) => script.as_str(),
-                Some(Value::Object(script)) => match (script.get("source"), script.get("params")) {
-                    (Some(Value::String(source)), None) => source,
-                    _ => return Err(not_yet("A [script] of [moving_fn] with more than its [source]")),
-                },
-                _ => return Err(options.lacks("script")),
-            };
+            let script = Scripted::parse(options, Context::MovingFunction)?;
             let shift = options.whole("shift")?.unwrap_or(0);
-            Does::Inside(Inside::Moving { window, shift, formula: Formula::parse(script)? })
+            Does::Inside(Inside::Moving { window, shift, script })
         }
         "normalize" => Does::Inside(Inside::Normalize(match options.required("method")? {
             "rescale_0_1" => Method::ToOne,
@@ -247,6 +246,42 @@ pub(crate) fn parse(kind: &str, name: &str, options: &Options<'_>) -> Result<Opt
         _ => return Ok(None),
     };
     Ok(Some(Kind { paths: vec![Path::parse(path)?], gaps, format, does }))
+}
+
+/// The numbers a script gets, by the names it has for them.
+fn parse_script(kind: &str, options: &Options<'_>, gaps: Gaps) -> Result<Kind> {
+    let script = match kind {
+        "bucket_script" => Scripted::parse(options, Context::BucketAggregation)?,
+        _ => Scripted::parse(options, Context::AggregationSelector)?,
+    };
+    let wrong = |value: &Value| {
+        let reason = format!("[{kind}] buckets_path doesn't support values of type: {}", token(value));
+        ruskdb_common::Error::from(Problem::bad("x_content_parse_exception", reason))
+    };
+    let path = |value: &Value| match value {
+        Value::String(path) => Path::parse(path),
+        Value::Number(_) | Value::Bool(_) => Path::parse(&value.to_string()),
+        other => Err(wrong(other)),
+    };
+    let (names, paths) = match options.get("buckets_path") {
+        None => return Err(options.lacks("buckets_path")),
+        Some(one @ Value::String(_)) => (vec!["_value".to_string()], vec![path(one)?]),
+        Some(Value::Array(list)) => (
+            (0..list.len()).map(|at| format!("_value{at}")).collect(),
+            list.iter().map(path).collect::<Result<_>>()?,
+        ),
+        Some(Value::Object(map)) => {
+            (map.keys().cloned().collect(), map.values().map(path).collect::<Result<_>>()?)
+        }
+        Some(other) => return Err(wrong(other)),
+    };
+    let (format, does) = match kind {
+        "bucket_script" => {
+            (options.text("format")?.map(decimal).transpose()?, Inside::Compute(names, script))
+        }
+        _ => (None, Inside::Select(names, script)),
+    };
+    Ok(Kind { paths, gaps, format: format.unwrap_or(Format::Plain), does: Does::Inside(does) })
 }
 
 fn parse_sort(name: &str, options: &Options<'_>, gaps: Gaps) -> Result<Kind> {
@@ -347,7 +382,9 @@ pub(crate) fn check(level: &Level, parent: Option<&Agg>) -> Result<()> {
                      bucket_sort"
                 )));
             }
-            Does::Inside(Inside::Sort { .. } | Inside::Normalize(_)) => {
+            Does::Inside(
+                Inside::Sort { .. } | Inside::Normalize(_) | Inside::Compute(..) | Inside::Select(..),
+            ) => {
                 if parent.is_none() {
                     return Err(invalid(format!(
                         "{kind} aggregation [{name}] must be declared inside of another aggregation"
@@ -571,6 +608,20 @@ fn resolve(
 }
 
 impl Kind {
+    pub fn script(&self) -> Option<&Scripted> {
+        match &self.does {
+            Does::Inside(
+                Inside::Moving { script, .. } | Inside::Compute(_, script) | Inside::Select(_, script),
+            ) => Some(script),
+            _ => None,
+        }
+    }
+
+    /// What all its paths find for a bucket.
+    fn numbers(&self, bucket: &Bucket, parent: &str) -> Result<Vec<Option<f64>>> {
+        self.paths.iter().map(|path| self.number(bucket, &path.steps, path, parent)).collect()
+    }
+
     /// The number for a bucket, with gaps treated as asked.
     fn number(
         &self,
@@ -676,7 +727,12 @@ fn summarize(does: &Beside, format: &Format, found: Vec<(String, f64)>) -> Answe
 
 /// Runs the aggregations of a level that change the buckets they are in.
 /// `name` is the name of the aggregation with the buckets.
-pub(crate) fn run_inside(level: &Level, name: &str, answer: &mut Answer) -> Result<()> {
+pub(crate) fn run_inside(
+    level: &Level,
+    name: &str,
+    answer: &mut Answer,
+    finishing: &Finishing<'_>,
+) -> Result<()> {
     for pipeline in ordered(level)? {
         let Does::Inside(does) = &pipeline.what.does else { continue };
         let class = class_name(answer);
@@ -686,15 +742,54 @@ pub(crate) fn run_inside(level: &Level, name: &str, answer: &mut Answer) -> Resu
                 pipeline.name
             )));
         };
-        change(pipeline, does, name, list)?;
+        change(pipeline, does, name, list, finishing)?;
     }
     Ok(())
 }
 
-fn change(pipeline: &Pipeline, does: &Inside, parent: &str, buckets: &mut Vec<Bucket>) -> Result<()> {
+/// Gives a script the numbers of a bucket.
+fn put(names: &[String], numbers: &[Option<f64>], env: &mut Env) {
+    names.iter().zip(numbers).for_each(|(name, number)| env.set_param(name, *number));
+}
+
+fn change(
+    pipeline: &Pipeline,
+    does: &Inside,
+    parent: &str,
+    buckets: &mut Vec<Bucket>,
+    finishing: &Finishing<'_>,
+) -> Result<()> {
     let what = &pipeline.what;
-    if let Inside::Sort { descending, from, size } = does {
-        return sort(what, parent, buckets, descending, *from, *size);
+    match does {
+        Inside::Sort { descending, from, size } => {
+            return sort(what, parent, buckets, descending, *from, *size);
+        }
+        Inside::Compute(names, script) => {
+            let mut script = script.start(finishing)?;
+            for bucket in buckets {
+                let numbers = what.numbers(bucket, parent)?;
+                let is_gap = numbers.iter().any(|number| number.is_none_or(f64::is_nan));
+                if is_gap && what.gaps != Gaps::Zeros {
+                    continue;
+                }
+                if let Some(number) = script.with(|env| put(names, &numbers, env), Env::run_number)? {
+                    let answer = Answer::number("simple_value", number, &what.format);
+                    bucket.subs.push(&pipeline.name, pipeline.meta.as_ref(), answer);
+                }
+            }
+            return Ok(());
+        }
+        Inside::Select(names, script) => {
+            let mut script = script.start(finishing)?;
+            for bucket in std::mem::take(buckets) {
+                let numbers = what.numbers(&bucket, parent)?;
+                if script.with(|env| put(names, &numbers, env), Env::run_bool)? {
+                    buckets.push(bucket);
+                }
+            }
+            return Ok(());
+        }
+        _ => {}
     }
     let path = &what.paths[0];
     let steps = &path.steps[..];
@@ -708,7 +803,7 @@ fn change(pipeline: &Pipeline, does: &Inside, parent: &str, buckets: &mut Vec<Bu
     };
     let simple = |number: f64| Answer::number("simple_value", number, &what.format);
     match does {
-        Inside::Sort { .. } | Inside::Cardinality => {}
+        Inside::Sort { .. } | Inside::Cardinality | Inside::Compute(..) | Inside::Select(..) => {}
         Inside::Derivative(unit) => {
             let keys: Vec<Option<f64>> = buckets.iter().map(|bucket| bucket.key.number()).collect();
             for at in 1..numbers.len() {
@@ -750,7 +845,8 @@ fn change(pipeline: &Pipeline, does: &Inside, parent: &str, buckets: &mut Vec<Bu
                 }
             }
         }
-        Inside::Moving { window, shift, formula } => {
+        Inside::Moving { window, shift, script } => {
+            let mut script = script.start(finishing)?;
             let known: Vec<f64> = numbers.iter().flatten().copied().filter(|n| !n.is_nan()).collect();
             let clamp = |place: i64| place.clamp(0, known.len() as i64) as usize;
             let mut place = 0i64;
@@ -769,7 +865,7 @@ fn change(pipeline: &Pipeline, does: &Inside, parent: &str, buckets: &mut Vec<Bu
                         pipeline.name
                     )));
                 }
-                put(at, simple(formula.compute(values)?));
+                put(at, simple(script.next(|env| env.set_window(values), Env::run_double)?));
                 place += 1;
             }
         }
