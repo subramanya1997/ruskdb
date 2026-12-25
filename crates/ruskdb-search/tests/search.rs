@@ -305,7 +305,7 @@ async fn aggregations_merge_across_splits() {
     assert_eq!(filtered.aggregations.unwrap()["g"]["buckets"][0]["doc_count"], 3);
 
     let bad = c.search("books", json!({ "aggs": { "x": { "nope": {} } } })).await;
-    assert!(matches!(bad, Err(Error::InvalidRequest(_))));
+    assert!(matches!(bad, Err(Error::Problem(problem)) if problem.kind == "parsing_exception"));
 }
 
 #[tokio::test(flavor = "multi_thread")]

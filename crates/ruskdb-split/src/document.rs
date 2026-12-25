@@ -4,7 +4,8 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use ruskdb_common::{
-    Dynamic, Error, FieldMapping, FieldType, IndexConfig, Kind, METADATA, Mapping, Problem, Result, java_text,
+    Dynamic, Error, FieldMapping, FieldType, IndexConfig, Kind, METADATA, Mapping, Problem, Result,
+    TIMESTAMP, java_text,
 };
 use serde_json::{Map, Value};
 use tantivy::{DateTime, TantivyDocument};
@@ -220,6 +221,14 @@ impl DocMapper {
         multi_valued: &mut BTreeSet<String>,
     ) -> Result<Built> {
         let mut draft = self.read(id, raw, value)?;
+        if let Some(number) = self.required_time {
+            let times = draft.counts[number];
+            if times != 1 {
+                let what = if times == 0 { "is missing" } else { "encountered multiple values" };
+                let why = format!("data stream timestamp field [{TIMESTAMP}] {what}");
+                return Err(refused(format!("failed to parse: {why}"), why));
+            }
+        }
         draft.doc.add_text(self.id_field(), id);
         draft.doc.add_text(self.source_field(), raw);
         for (field, count) in self.fields.iter().zip(&draft.counts) {

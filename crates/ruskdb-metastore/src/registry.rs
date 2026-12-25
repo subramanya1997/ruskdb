@@ -166,6 +166,31 @@ impl State {
     fn get<S: Section>(&self) -> Result<Arc<S>> {
         self.sections.get(S::NAME).map_or_else(|| Ok(Arc::default()), |held| held.get())
     }
+
+    fn to_edit<S: Section>(&self) -> Result<S> {
+        self.sections.get(S::NAME).map_or_else(|| Ok(S::default()), |held| held.parse())
+    }
+
+    /// The section as it is to be from now on, if that is something else.
+    fn edited<S: Section>(&self, section: &S) -> Result<Option<Edited>> {
+        let held = encode(section)?;
+        let same = match self.sections.get(S::NAME) {
+            Some(before) => before.json.get() == held.json.get(),
+            None => encode(&S::default())?.json.get() == held.json.get(),
+        };
+        Ok((!same).then_some((S::NAME, held)))
+    }
+}
+
+type Edited = (&'static str, Arc<Held>);
+
+fn encode<S: Section>(section: &S) -> Result<Arc<Held>> {
+    let held = Held::new(serde_json::value::to_raw_value(section).map_err(Error::internal)?);
+    // What cannot be read again is lost, and all else in here with it.
+    if held.parse::<S>().is_err() {
+        return Err(Error::invalid(format!("[{}] cannot be stored: nested too deeply", S::NAME)));
+    }
+    Ok(held)
 }
 
 struct Known {
@@ -201,43 +226,61 @@ impl Registry {
         self.state(max_staleness).await?.get()
     }
 
+    /// Two sections as they were at the same moment.
+    pub async fn read_both<A: Section, B: Section>(
+        &self,
+        max_staleness: Duration,
+    ) -> Result<(Arc<A>, Arc<B>)> {
+        let state = self.state(max_staleness).await?;
+        Ok((state.get()?, state.get()?))
+    }
+
     /// Changes a section, and returns what `edit` does once that is durable.
     /// An `edit` that fails changes nothing, and one that leaves the section
     /// as it was writes nothing. It is called again when another node was
     /// faster, with what that has left.
     pub async fn update<S: Section, T>(&self, mut edit: impl FnMut(&mut S) -> Result<T>) -> Result<T> {
+        self.change(|base| {
+            let mut section = base.to_edit::<S>()?;
+            let result = edit(&mut section)?;
+            Ok((result, base.edited(&section)?.into_iter().collect()))
+        })
+        .await
+    }
+
+    /// Changes two sections at once, for what holds between them.
+    pub async fn update_both<A: Section, B: Section, T>(
+        &self,
+        mut edit: impl FnMut(&mut A, &mut B) -> Result<T>,
+    ) -> Result<T> {
+        self.change(|base| {
+            let (mut a, mut b) = (base.to_edit::<A>()?, base.to_edit::<B>()?);
+            let result = edit(&mut a, &mut b)?;
+            Ok((result, base.edited(&a)?.into_iter().chain(base.edited(&b)?).collect()))
+        })
+        .await
+    }
+
+    async fn change<T>(&self, mut edit: impl FnMut(&State) -> Result<(T, Vec<Edited>)>) -> Result<T> {
         let _turn = self.inner.turn.lock().await;
         for _ in 0..MAX_COMMIT_ATTEMPTS {
             // Not what is merely known: whether something exists, say, must
             // not be decided by what another node has changed since.
             let base = self.state(Duration::ZERO).await?;
-            let mut section: S = match base.sections.get(S::NAME) {
-                Some(held) => held.parse()?,
-                None => S::default(),
-            };
-            let result = edit(&mut section)?;
-            let json = serde_json::value::to_raw_value(&section).map_err(Error::internal)?;
-            let before = base.sections.get(S::NAME).map(|held| held.json.get());
-            if before == Some(json.get()) {
-                return Ok(result);
-            }
-            let held = Held::new(json);
-            // What cannot be read again is lost, and all else in here with it.
-            if held.parse::<S>().is_err() {
-                return Err(Error::invalid(format!("[{}] cannot be stored: nested too deeply", S::NAME)));
-            }
-            if self.commit(&base, S::NAME, held).await? {
+            let (result, sections) = edit(&base)?;
+            if sections.is_empty() || self.commit(&base, sections).await? {
                 return Ok(result);
             }
         }
         Err(Error::Unavailable(format!("registry: lost {MAX_COMMIT_ATTEMPTS} commit races in a row")))
     }
 
-    /// Publishes `base` with this section changed. False if somebody else
+    /// Publishes `base` with these sections changed. False if somebody else
     /// took the version.
-    async fn commit(&self, base: &State, name: &str, held: Arc<Held>) -> Result<bool> {
+    async fn commit(&self, base: &State, changed: Vec<Edited>) -> Result<bool> {
+        let names = changed.iter().map(|(name, _)| *name).collect::<Vec<_>>().join(", ");
         let mut sections = base.sections.clone();
-        sections.insert(name.to_string(), held);
+        sections.extend(changed.into_iter().map(|(name, held)| (name.to_string(), held)));
         let cluster_uuid = match base.cluster_uuid.is_empty() {
             true => ulid::Ulid::new().to_string().to_lowercase(),
             false => base.cluster_uuid.clone(),
@@ -246,8 +289,8 @@ impl Registry {
         let (key, body) = (key(next.version), next.encode()?);
         if body.len() > MAX_BYTES {
             return Err(Error::invalid(format!(
-                "[{name}] is too large: aliases, templates and all else that belongs to the cluster may take {} \
-                 MiB together",
+                "[{names}] would be too large: aliases, templates and all else that belongs to the cluster may \
+                 take {} MiB together",
                 MAX_BYTES >> 20
             )));
         }
@@ -446,6 +489,21 @@ mod tests {
         assert!(refused.unwrap_err().to_string().contains("too large"));
         assert_eq!(storage.stats().puts, puts);
         assert_eq!(registry.read::<Words>(Duration::ZERO).await.unwrap().0.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn two_sections_change_together_or_not_at_all() {
+        let registry = Registry::new(storage());
+        let move_one = |words: &mut Words, limits: &mut Limits| {
+            words.0.insert("x".into(), 1);
+            limits.most = Some(limits.most.map_or(1, |most| most + 1));
+            if words.0.contains_key("full") { Err(Error::invalid("full")) } else { Ok(()) }
+        };
+        registry.update_both(move_one).await.unwrap();
+        put(&registry, "full", 1).await;
+        registry.update_both(move_one).await.unwrap_err();
+        let (words, limits) = registry.read_both::<Words, Limits>(LONG).await.unwrap();
+        assert_eq!((words.0.len(), limits.most, registry.version(LONG).await.unwrap()), (2, Some(1), 2));
     }
 
     #[tokio::test]

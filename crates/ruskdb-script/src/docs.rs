@@ -562,7 +562,8 @@ impl Docs {
         let field = match self.named.get(name) {
             Some(field) => field.clone(),
             None => {
-                let host = self.host.as_ref().ok_or_else(|| illegal_state("the script has no documents to read"))?;
+                let host =
+                    self.host.as_ref().ok_or_else(|| illegal_state("the script has no documents to read"))?;
                 let column = host.column(name).map_err(illegal_argument)?;
                 let field = Rc::new(DocField {
                     name: name.into(),
@@ -597,7 +598,13 @@ impl Docs {
         {
             return Ok(source.clone());
         }
-        let text = self.host.as_ref().map(|host| host.source(self.doc)).transpose().map_err(illegal_state)?.flatten();
+        let text = self
+            .host
+            .as_ref()
+            .map(|host| host.source(self.doc))
+            .transpose()
+            .map_err(illegal_state)?
+            .flatten();
         let source = match text {
             Some(text) => crate::json::read(&text, MapKind::Linked).map_err(illegal_argument)?,
             None => Value::Null,

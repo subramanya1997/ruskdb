@@ -1,6 +1,7 @@
 //! The read path: Elasticsearch query DSL parsing, split pruning, concurrent
 //! fan-out across splits, and merging of hits and aggregations.
 
+mod aggs;
 mod context;
 mod decimal;
 mod describe;
@@ -10,6 +11,7 @@ mod highlight;
 mod leaf;
 mod limits;
 mod phrase;
+mod profile;
 mod query;
 mod ranking;
 pub mod request;

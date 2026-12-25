@@ -21,13 +21,13 @@ use super::scripts;
 use super::update_body::{UpdateBody, parse_update};
 use crate::Node;
 use crate::auth::MayCreate;
+use crate::streams::{Goal, check_write};
 
 /// One parsed bulk action, or why it could not be accepted.
 struct Item {
     op: &'static str,
     index: String,
-    /// The name must be an alias.
-    require_alias: bool,
+    goal: Goal,
     /// How much to return of the document an update leaves.
     source: Source,
     /// Taken when the document is handed to its index.
@@ -139,7 +139,7 @@ fn parse_bulk(
     body: &str,
     default_index: Option<&str>,
     source: Option<Source>,
-    require_alias: bool,
+    goal: Goal,
 ) -> Result<Vec<Item>, Error> {
     let mut actions = Vec::new();
     let mut problems = Vec::new();
@@ -206,8 +206,12 @@ fn parse_bulk(
             Ok(()) => (Ok(input), source),
             Err(error) => (Err(Written::failed(index.clone(), id, &error)), Source::Nothing),
         };
-        let require_alias = meta.get("require_alias").and_then(Value::as_bool).unwrap_or(require_alias);
-        actions.push(Item { op, index, require_alias, source, input: Some(input) });
+        let flag = |name: &str, usual| meta.get(name).and_then(Value::as_bool).unwrap_or(usual);
+        let goal = Goal {
+            require_alias: flag("require_alias", goal.require_alias),
+            require_data_stream: flag("require_data_stream", goal.require_data_stream),
+        };
+        actions.push(Item { op, index, goal, source, input: Some(input) });
     }
     // Unless its options contradict each other: then nothing is done, before
     // something is done that was not meant.
@@ -238,16 +242,19 @@ async fn run_bulk(
         return Err(Error::from(Problem::bad("parse_exception", "request body is required")).into());
     }
     let body = std::str::from_utf8(&body).map_err(|_| Error::invalid("bulk body is not UTF-8"))?;
-    let require_alias = strict_flag(params, "require_alias")?.unwrap_or(false);
-    let mut actions = parse_bulk(body, default_index, Source::from_params(params), require_alias)?;
+    let goal = Goal {
+        require_alias: strict_flag(params, "require_alias")?.unwrap_or(false),
+        require_data_stream: strict_flag(params, "require_data_stream")?.unwrap_or(false),
+    };
+    let mut actions = parse_bulk(body, default_index, Source::from_params(params), goal)?;
     scripts::supply(node, actions.iter_mut().filter_map(|action| action.input.as_mut()?.as_mut().ok()))
         .await?;
 
     // Group documents by index, remembering where each came from.
     let mut outcomes: Vec<Option<Written>> = (0..actions.len()).map(|_| None).collect();
-    let mut by_name: HashMap<(String, bool), Vec<(usize, DocInput)>> = HashMap::new();
+    let mut by_name: HashMap<(String, Goal), Vec<(usize, DocInput)>> = HashMap::new();
     for (position, action) in actions.iter_mut().enumerate() {
-        let name = || (action.index.clone(), action.require_alias);
+        let name = || (action.index.clone(), action.goal);
         match action.input.take() {
             Some(Ok(input)) => by_name.entry(name()).or_default().push((position, input)),
             Some(Err(refused)) => outcomes[position] = Some(refused),
@@ -255,19 +262,34 @@ async fn run_bulk(
         }
     }
     let mut by_index: HashMap<String, Vec<(usize, DocInput)>> = HashMap::new();
-    for ((name, require_alias), mut docs) in by_name {
-        match node.index_to_write(&name, require_alias).await {
-            Ok(index) => match by_index.entry(index) {
-                Entry::Vacant(group) => {
-                    group.insert(docs);
+    for ((name, goal), mut docs) in by_name {
+        let creates = may_create.0 && docs.iter().any(|(_, doc)| doc.action == Action::Create);
+        match node.index_to_write(&name, goal, creates).await {
+            Ok(to) => {
+                if let Some(within) = &to.within {
+                    docs.retain(|(position, doc)| {
+                        let refused = check_write(within, doc).err();
+                        outcomes[*position] = refused
+                            .as_ref()
+                            .map(|error| Written::failed(name.clone(), doc.id.clone(), error));
+                        refused.is_none()
+                    });
                 }
-                // Known by several names. What is written to one document
-                // has to stay in order.
-                Entry::Occupied(mut group) => {
-                    group.get_mut().append(&mut docs);
-                    group.get_mut().sort_unstable_by_key(|(position, _)| *position);
+                if docs.is_empty() {
+                    continue;
                 }
-            },
+                match by_index.entry(to.index.into_owned()) {
+                    Entry::Vacant(group) => {
+                        group.insert(docs);
+                    }
+                    // Known by several names. What is written to one document
+                    // has to stay in order.
+                    Entry::Occupied(mut group) => {
+                        group.get_mut().append(&mut docs);
+                        group.get_mut().sort_unstable_by_key(|(position, _)| *position);
+                    }
+                }
+            }
             Err(error) => {
                 for (position, doc) in docs {
                     outcomes[position] = Some(Written::failed(name.clone(), doc.id, &error));

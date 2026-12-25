@@ -34,7 +34,7 @@ impl Block {
 impl Node {
     /// Changes the configuration of one index. Returns whether there was
     /// anything to change.
-    async fn reconfigure(
+    pub(crate) async fn reconfigure(
         &self,
         known: &Manifest,
         edit: impl Fn(&mut IndexConfig) -> Result<()>,
@@ -127,8 +127,22 @@ impl Node {
         block: Block,
         blocked: bool,
     ) -> Result<Vec<(String, bool)>> {
+        let indexes = self.to_change(expression, expand).await?;
+        if blocked {
+            let streams = self.metastore.streams(Duration::ZERO).await?;
+            let writes =
+                |index: &&str| streams.of(index).is_some_and(|(_, stream)| stream.last().index == *index);
+            let names = indexes.iter().map(|index| index.config.name.as_str());
+            let last: Vec<&str> = names.filter(writes).collect();
+            if !last.is_empty() {
+                let last = last.join(",");
+                return Err(Error::invalid(format!(
+                    "cannot add a block to the following data stream write indices [{last}]"
+                )));
+            }
+        }
         let mut out = Vec::new();
-        for index in self.to_change(expression, expand).await? {
+        for index in indexes {
             let edit = |config: &mut IndexConfig| {
                 match blocked {
                     true => config.settings.insert(block.setting().into(), "true".into()),
