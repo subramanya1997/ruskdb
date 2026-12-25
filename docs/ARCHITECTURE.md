@@ -729,6 +729,13 @@ changes. Instead:
   the best of them. Elasticsearch adds them up. On a real product catalogue
   that found fewer of the products searched for, so this difference stays.
 
+**How long a text is.** Scores weigh a word by the length of the text it is in,
+which is counted as Elasticsearch counts it, with one difference. Where an
+analyzer makes several words of one, all in its place (`AB-12` with `ab`, `12`
+and `ab12`), Elasticsearch counts one and Tantivy each. So a longer text with
+such words in it seems longer here. A value analyzed whole does not: whatever
+pieces there are of it, it is one word long.
+
 **Shingles are not stored either.** A final shingle filter leaves only words
 and positions in the index, which hold all it would add, at a fraction of the
 size. Queries count them as if they were there: a word occurs once more for

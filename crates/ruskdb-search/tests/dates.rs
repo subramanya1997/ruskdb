@@ -186,3 +186,89 @@ async fn older_formats_answer_alike() {
     assert_eq!(both["different"], new["different"]);
     assert_eq!(both["each"]["buckets"].as_array().unwrap().len(), dates.len());
 }
+
+/// Elasticsearch 9.6 answers the same to such requests.
+#[tokio::test(flavor = "multi_thread")]
+async fn dates_with_nanoseconds_have_an_end() {
+    let cluster = TestCluster::new();
+    let config = json!({ "name": "fine", "format": 3, "mapping": { "properties": {
+        "at": { "type": "date" }, "fine": { "type": "date_nanos" }, "n": { "type": "integer" },
+    } } });
+    cluster.create_index(serde_json::from_value::<IndexConfig>(config).unwrap()).await;
+    let docs = [
+        json!({ "_id": "0", "n": 0, "fine": "1970-01-01T00:00:00Z" }),
+        json!({ "_id": "1", "n": 1, "fine": "2024-02-29T10:11:12.345678901Z" }),
+        json!({ "_id": "2", "n": 2, "fine": "2024-02-29T10:11:12.345Z" }),
+        json!({ "_id": "3", "n": 3, "fine": "2262-04-11T23:47:16.854775807Z", "at": i64::MAX }),
+        json!({ "_id": "4", "n": 4 }),
+    ];
+    for docs in docs.chunks(2) {
+        cluster.ingest_docs("fine", docs).await.unwrap();
+    }
+
+    // A number of milliseconds says all of that millisecond.
+    let millis = 1_709_201_472_345_i64;
+    let last = "2262-04-11T23:47:16.854775807Z";
+    for (query, wanted) in [
+        (json!({ "term": { "fine": millis } }), vec![1, 2]),
+        (json!({ "terms": { "fine": [millis] } }), vec![1, 2]),
+        (json!({ "match": { "fine": millis } }), vec![1, 2]),
+        (json!({ "range": { "fine": { "gt": 0, "lte": millis } } }), vec![1, 2]),
+        (json!({ "range": { "fine": { "gt": millis } } }), vec![3]),
+        (json!({ "range": { "fine": { "gte": millis } } }), vec![1, 2, 3]),
+        (json!({ "range": { "fine": { "lt": millis } } }), vec![0]),
+        (json!({ "range": { "fine": { "gte": last } } }), vec![3]),
+        (json!({ "range": { "fine": { "gt": last } } }), vec![]),
+        (json!({ "range": { "fine": { "lt": 0 } } }), vec![]),
+        (json!({ "range": { "at": { "gte": i64::MAX } } }), vec![3]),
+        (json!({ "range": { "at": { "gt": i64::MAX } } }), vec![]),
+        (json!({ "range": { "at": { "gt": "9999-12-31" } } }), vec![3]),
+    ] {
+        assert_eq!(ids(&cluster, "fine", &query).await, wanted, "{query}");
+    }
+    for query in [
+        json!({ "range": { "fine": { "gt": "9999-12-31" } } }),
+        json!({ "range": { "fine": { "lt": "9999-12-31" } } }),
+        json!({ "range": { "fine": { "gte": "1960-01-01" } } }),
+        json!({ "term": { "fine": "2300-01-01" } }),
+    ] {
+        let why = cluster.search("fine", json!({ "query": query })).await.unwrap_err();
+        assert!(format!("{why:?}").contains("cannot be stored in nanosecond resolution"), "{query}: {why:?}");
+    }
+
+    // The first moment there is comes with its date, not as a missing one. The
+    // last one does, there and here.
+    let format = "strict_date_optional_time_nanos";
+    for (order, wanted) in [("asc", [0, 2, 1, 4]), ("desc", [1, 2, 0, 4])] {
+        let mut after = None;
+        let mut seen = Vec::new();
+        while seen.len() < 6 {
+            let mut body = json!({ "size": 1, "query": { "bool": { "must_not": { "term": { "n": 3 } } } }, "sort": [{ "fine": { "order": order, "format": format } }, "n"] });
+            if let Some(after) = after {
+                body["search_after"] = after;
+            }
+            let hits = cluster.search("fine", body).await.unwrap().hits;
+            let Some(hit) = hits.first().map(|hit| serde_json::to_value(hit).unwrap()) else { break };
+            if hit["_id"] == "0" {
+                assert_eq!(hit["sort"][0], "1970-01-01T00:00:00.000Z");
+            }
+            seen.push(hit["sort"][1].as_u64().unwrap());
+            after = Some(hit["sort"].clone());
+        }
+        assert_eq!(seen, wanted, "{order}");
+    }
+
+    // In milliseconds dates reach further than in nanoseconds.
+    let after = |numeric: Option<&str>, order: &str| {
+        let mut sort = json!({ "order": order });
+        if let Some(kind) = numeric {
+            sort["numeric_type"] = kind.into();
+        }
+        json!({ "sort": [{ "fine": sort }, "n"], "search_after": ["9999-12-31T23:59:59.999Z", 9] })
+    };
+    let all = |hits: Vec<(usize, Value)>| hits.into_iter().map(|(id, _)| id).collect::<Vec<_>>();
+    assert_eq!(all(found(&cluster, "fine", after(Some("date"), "asc")).await), [4]);
+    assert_eq!(all(found(&cluster, "fine", after(Some("date"), "desc")).await), [3, 1, 2, 0, 4]);
+    let why = cluster.search("fine", after(None, "asc")).await.unwrap_err();
+    assert!(format!("{why:?}").contains("is after 2262-04-11T23:47:16.854775807"), "{why:?}");
+}

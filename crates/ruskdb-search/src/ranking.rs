@@ -5,9 +5,9 @@ use std::cmp::Ordering;
 use std::net::Ipv6Addr;
 
 use ruskdb_common::{Error, FieldType, IndexMode, Kind, MODE_FIELD, Problem, Result, java_text};
-use ruskdb_dates::DateFormat;
+use ruskdb_dates::{DateFormat, to_nanos};
 use ruskdb_script::Context;
-use ruskdb_split::{DocMapper, MappedField, Scalar, ip_text, parse_ip};
+use ruskdb_split::{DocMapper, MappedField, ip_text, parse_ip};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -504,14 +504,16 @@ impl Key {
             held if held.is_date() && value.is_string() => {
                 // In the format it was written in, which is the field's own
                 // unless the sort has one.
-                let nanos = match (&self.format, mapper.mapped(&self.field)) {
+                let nanos = match (&self.format, mapper.mapped(&self.field).map(MappedField::reading)) {
                     (Some(format), _) => format.parse(&text, None).ok(),
-                    (None, Some(field)) => match field.wanted(value) {
-                        Ok(Some(Scalar::Date(nanos))) => Some(nanos),
-                        _ => None,
-                    },
+                    (None, Some(reading)) => {
+                        reading.counted_date(&text).or_else(|| reading.format.parse(&text, None).ok())
+                    }
                     (None, None) => None,
                 };
+                if let (Some(nanos), Held::Nanos) = (nanos, held) {
+                    to_nanos(nanos).map_err(|why| illegal(why.to_string()))?;
+                }
                 let count = |nanos: i128| i64::try_from(nanos.div_euclid(held.nanos_per_count().into())).ok();
                 SortValue::Long(nanos.and_then(count).ok_or_else(|| {
                     Error::from(Problem::bad(
@@ -534,9 +536,8 @@ impl Key {
             SortValue::Missing => Value::Null,
             SortValue::Score(score) => single(*score),
             SortValue::Long(n) => match &self.format {
-                Some(_) if *value == self.held.extreme(true) || *value == self.held.extreme(false) => {
-                    Value::Null
-                }
+                // Which no date is, but what stands for one that is missing.
+                Some(_) if matches!(*n, i64::MIN | i64::MAX) => Value::Null,
                 Some(format) => {
                     let nanos = i128::from(*n) * i128::from(self.held.nanos_per_count());
                     format.format(nanos, None).map_or(Value::Null, Value::from)
