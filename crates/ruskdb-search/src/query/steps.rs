@@ -19,6 +19,9 @@ use crate::phrase::PrunedPhraseQuery;
 use crate::term::CachedTermQuery;
 use crate::together::Together;
 
+/// Words that stand for one, and how far into it each is.
+type Several<'a> = &'a [(usize, String)];
+
 /// Finds single words in a field of text.
 pub(super) struct Finder<'a, 'm> {
     pub name: &'a str,
@@ -55,7 +58,7 @@ impl Finder<'_, '_> {
 
     /// Several words that stand for one, side by side or each found as
     /// `word` does.
-    fn phrase(&self, words: &[(usize, String)], word: impl Fn(&str) -> Box<dyn Query>) -> Box<dyn Query> {
+    fn phrase(&self, words: Several<'_>, word: impl Fn(&str) -> Box<dyn Query>) -> Box<dyn Query> {
         if self.matching.synonyms_as_phrases {
             if self.placeless {
                 return Box::new(EmptyQuery);
@@ -211,7 +214,7 @@ impl Building<'_> {
         &self,
         finder: &Finder<'_, '_>,
         lengths: Lengths,
-        (words, phrases): (&[&str], &[&[(usize, String)]]),
+        (words, phrases): (&[&str], &[Several<'_>]),
         begun: bool,
         has_near: bool,
     ) -> Result<Box<dyn Query>> {
