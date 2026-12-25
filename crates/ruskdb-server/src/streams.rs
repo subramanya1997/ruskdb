@@ -66,9 +66,28 @@ pub(crate) fn only_creates() -> Error {
     Error::invalid("only write ops with an op_type of create are allowed in data streams")
 }
 
+/// Refuses what must not be written to where a `name` has led, and routes
+/// the rest as the name says.
+pub(crate) fn admit(name: &str, to: &Destination, doc: &mut DocInput) -> Result<()> {
+    if let Some(within) = &to.within {
+        check_write(within, doc)?;
+    }
+    match (&to.routing, &doc.routing) {
+        (Some(own), Some(given)) if own != given => Err(Error::invalid(format!(
+            "Alias [{name}] has index routing associated with it [{own}], and was provided with routing value \
+             [{given}], rejecting operation"
+        ))),
+        (Some(own), None) => {
+            doc.routing = Some(own.clone());
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Refuses what must not be done to a data stream, or directly to one of its
 /// indexes.
-pub(crate) fn check_write(within: &Within, doc: &DocInput) -> Result<()> {
+fn check_write(within: &Within, doc: &DocInput) -> Result<()> {
     let stream = &within.stream;
     let refuse = |what: &str| {
         Err(Error::invalid(format!(

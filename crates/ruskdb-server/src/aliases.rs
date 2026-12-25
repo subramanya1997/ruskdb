@@ -88,6 +88,10 @@ impl Node {
     ) -> Result<()> {
         for (name, alias) in aliases {
             validate_alias_name(name)?;
+            if alias.index_routing.as_ref().is_some_and(|routing| routing.contains(',')) {
+                let reason = format!("alias [{name}] has several index routing values associated with it");
+                return Err(Error::invalid(reason));
+            }
             let Some(filter) = &alias.filter else { continue };
             if filter.to_string().len() > MAX_FILTER_BYTES {
                 let most = MAX_FILTER_BYTES >> 10;

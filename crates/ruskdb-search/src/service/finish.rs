@@ -295,24 +295,35 @@ impl SearchService {
             .await
             .map_err(join_err)?;
         }
-        // One task per document: each load is an independent read from the
-        // split, so on a cold cache they wait on the bucket concurrently
-        // instead of one after another.
+        // Each load is an independent read from the split, so on a cold cache
+        // they wait on the bucket concurrently instead of one after another,
+        // as many as may. Of a larger page, documents near each other share a
+        // task. They finish in any order, and a page has no gaps: it ends at
+        // the first that found no room, even if later ones did. After a very
+        // large source that may leave a single hit, which is enough to go on
+        // from.
+        let mut order: Vec<usize> = (0..targets.len()).collect();
+        order.sort_unstable_by_key(|at| (targets[*at].place, targets[*at].hit.doc));
+        let share = targets.len().div_ceil(self.inner.config.max_remote_fetches.max(1));
         let (targets, room) = (Arc::new(targets), Arc::new(room));
-        let fetches = (0..targets.len()).map(|at| {
-            let (targets, room) = (targets.clone(), room.clone());
+        let fetches = order.chunks(share).map(|some| {
+            let (targets, room, some) = (targets.clone(), room.clone(), some.to_vec());
             async move {
                 let turn = self.remote_turn().await?;
                 tokio::task::spawn_blocking(move || {
                     let _turn = turn;
-                    room.load(&targets[at], at == 0, &mut Opened::default())
+                    let mut opened = Opened::default();
+                    let load = |at: usize| Ok((at, room.load(&targets[at], at == 0, &mut opened)?));
+                    some.into_iter().map(load).collect::<Result<Vec<_>>>()
                 })
                 .await
                 .map_err(join_err)?
             }
         });
         let hits = futures::future::try_join_all(fetches).await?;
-        let hits = hits.into_iter().map_while(|hit| hit).collect();
+        let mut hits: Vec<_> = hits.into_iter().flatten().collect();
+        hits.sort_unstable_by_key(|(at, _)| *at);
+        let hits = hits.into_iter().map_while(|(_, hit)| hit).collect();
         if !accounts {
             return Ok(hits);
         }
