@@ -20,7 +20,8 @@ use futures::StreamExt;
 use parking_lot::Mutex;
 use ruskdb_common::{Error, NewFields, Problem, Result, Routing};
 use ruskdb_split::{
-    Built, DocMapper, DocNumbers, Names, ROUTING_FIELD, ScriptClock, SegmentVectors, Tally, read_error,
+    Built, ChosenTemplates, DocMapper, DocNumbers, Names, ROUTING_FIELD, ScriptClock, SegmentVectors, Tally,
+    read_error,
 };
 use tantivy::indexer::UserOperation;
 use tantivy::{DocAddress, Searcher, TantivyDocument};
@@ -828,8 +829,10 @@ fn work_out(
     let Context { index, uuid, mapper, limits, unmapped, places } = *context;
     // An index from before versions were kept has only first ones.
     let versioned = mapper.system_fields().is_some();
+    // Those of a document that chose templates are in the mapping by now.
+    let none = ChosenTemplates::new();
     let mut build = |raw: &str| {
-        let built = build(mapper, &chain.id, raw, tally)?;
+        let built = build(mapper, &chain.id, raw, &none, tally)?;
         match unmapped {
             Some(why) if !built.missing.is_empty() => Err(why.clone()),
             _ => {

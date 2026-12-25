@@ -20,6 +20,7 @@ use std::time::Duration;
 use parking_lot::Mutex;
 use ruskdb_common::{Error, NewFields, Problem, Result};
 use ruskdb_metastore::{Access, Manifest, Metastore, SplitMeta};
+pub use ruskdb_split::ChosenTemplates;
 use ruskdb_split::{Built, DocMapper, Identity, SplitCache, Tally};
 use ruskdb_storage::Storage;
 use tokio::sync::{mpsc, oneshot};
@@ -99,6 +100,8 @@ pub struct DocInput {
     pub condition: Option<Condition>,
     /// Kept with the document. It has no bearing on where that is.
     pub routing: Option<String>,
+    /// What new fields are to come from. Not for updates.
+    pub templates: ChosenTemplates,
 }
 
 /// What has to be so for an operation to be carried out.
@@ -416,7 +419,7 @@ impl PreparedBatch {
             return Ok(if plain { write } else { indexer::Write::Update }.into());
         }
         let Built { mut doc, vectors, times, missing, identity } =
-            build(&self.mapper, id, &input.raw, &mut self.tally)?;
+            build(&self.mapper, id, &input.raw, &input.templates, &mut self.tally)?;
         // What comes of it depends on the document there is.
         if input.condition.is_some() {
             return Ok(Prepared { missing, identity, ..indexer::Write::Update.into() });
@@ -468,8 +471,14 @@ impl From<indexer::Write> for Prepared {
 }
 
 /// What is indexed for a JSON text.
-fn build(mapper: &DocMapper, id: &str, raw: &str, tally: &mut Tally) -> Result<Built> {
-    mapper.build_tracking(id, raw, &parse(raw)?, tally)
+fn build(
+    mapper: &DocMapper,
+    id: &str,
+    raw: &str,
+    chosen: &ChosenTemplates,
+    tally: &mut Tally,
+) -> Result<Built> {
+    mapper.build_tracking(id, raw, &parse(raw)?, chosen, tally)
 }
 
 /// Times documents are prepared for an index that is deleted and recreated
@@ -761,7 +770,13 @@ impl IngestService {
                     let why = format!("document already exists (current version [{}])", done.version);
                     // Ids of time series say little to who reads the error.
                     let known_as = given.as_ref().and_then(|(mapper, inputs)| {
-                        let built = build(mapper, &item.id, &inputs[number].raw, &mut Tally::default());
+                        let built = build(
+                            mapper,
+                            &item.id,
+                            &inputs[number].raw,
+                            &ChosenTemplates::new(),
+                            &mut Tally::default(),
+                        );
                         Some(format!("{}][{}", item.id, built.ok()?.identity?.name()))
                     });
                     Some(publish::conflict(index, &uuid, known_as.as_deref().unwrap_or(&item.id), why))

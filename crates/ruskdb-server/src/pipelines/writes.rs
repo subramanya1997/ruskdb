@@ -361,10 +361,12 @@ impl Moving {
             }
             return Ok(());
         }
-        if document.meta().get("_dynamic_templates").is_some_and(|templates| !templates.is_null()) {
-            return Err(illegal("[_dynamic_templates] is not supported yet"));
-        }
         let input = &mut self.input;
+        // Pipelines are not told of those that the request has chosen.
+        if let Some(Value::Map(templates)) = document.meta().get("_dynamic_templates") {
+            let chosen = templates.iter().map(|(path, name)| (path.to_string(), name.show()));
+            input.templates.extend(chosen);
+        }
         input.id = document.meta_text("_id").map(str::to_string);
         input.routing =
             document.meta_text("_routing").filter(|routing| !routing.is_empty()).map(str::to_string);

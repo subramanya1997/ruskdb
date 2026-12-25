@@ -620,3 +620,110 @@ async fn runtime_fields_are_made_where_names_have_dots() {
         assert_eq!(api.call("POST", "/s/_doc", document).await.0, 400);
     }
 }
+
+#[tokio::test]
+async fn requests_choose_the_templates_of_new_fields() {
+    let api = Api::new();
+    let templates = json!([
+        { "word": { "mapping": { "type": "keyword" } } },
+        { "whole": { "match_mapping_type": "string", "match": "no", "mapping": { "type": "integer" } } },
+        { "place": { "mapping": { "type": "geo_point" } } },
+        { "flat": { "mapping": { "type": "flattened" } } },
+        { "shut": { "mapping": { "type": "object", "dynamic": false } } },
+        { "made": { "runtime": { "type": "keyword" } } },
+        { "open": { "runtime": {} } },
+    ]);
+    api.ok("PUT", "/d", json!({ "mappings": { "dynamic_templates": templates } })).await;
+    let bulk = async |action: &str, options: Value, document: Value| {
+        let lines = format!("{}\n{document}\n", json!({ (action): options }));
+        let (status, answer) = api.text("POST", "/d/_bulk", lines).await;
+        let answer: Value = serde_json::from_str(&answer).unwrap();
+        match status {
+            200 => answer["items"][0][action].clone(),
+            _ => answer,
+        }
+    };
+    for (chosen, document) in [
+        // None of them is for a field that it was not chosen for.
+        (json!(null), json!({ "text": "x", "o": { "a": "x" } })),
+        (json!({}), json!({ "number": 1 })),
+        (json!({ "o.b": "word", "c.d": "whole" }), json!({ "o": { "b": 5 }, "c.d": ["7", [8]] })),
+        (json!({ "at": "place" }), json!({ "at": { "lat": 1, "lon": 2 } })),
+        (json!({ "f": "flat", "s": "shut" }), json!({ "f.a": "x", "s.a": 1 })),
+        (json!({ "r": "made", "q": "open" }), json!({ "r": 3, "q": { "a": true } })),
+        // It makes no difference where there is nothing new.
+        (json!({ "text": "none", "other": "none", "null": "none" }), json!({ "text": "y", "null": null })),
+    ] {
+        let done = bulk("index", json!({ "dynamic_templates": chosen }), document).await;
+        assert_eq!(done["status"], 201, "{done}");
+    }
+    let mapping = api.get("/d/_mapping").await["d"]["mappings"].clone();
+    let long_text =
+        json!({ "type": "text", "fields": { "keyword": { "type": "keyword", "ignore_above": 256 } } });
+    let expected = json!({
+        "text": long_text, "number": { "type": "long" }, "at": { "type": "geo_point" },
+        "o": { "properties": { "a": long_text, "b": { "type": "keyword" } } },
+        "c": { "properties": { "d": { "type": "integer" } } }, "f": { "type": "flattened" },
+        "s": { "type": "object", "dynamic": "false" }, "q": { "properties": { "a": { "type": "boolean" } } },
+    });
+    assert_eq!(mapping["properties"], expected);
+    assert_eq!(mapping["runtime"], json!({ "r": { "type": "keyword" } }));
+
+    // A field that cannot hold the object that its name stands for.
+    for (chosen, document, preview) in [
+        (
+            json!({ "x": "word" }),
+            json!({ "x.a": "y" }),
+            "[x] of type [keyword] in document with id '1'. Preview of field's value: '{a=y}'",
+        ),
+        (json!({ "x": "word", "x.a": "word" }), json!({ "x": [{ "a": 1 }] }), "[x] of type [keyword]"),
+        (json!({ "x.a": "word" }), json!({ "x.a.b": 1 }), "[x.a] of type [keyword]"),
+        (json!({ "x": "made" }), json!({ "x": { "a": 1 } }), "[x] of type [keyword]"),
+        (
+            json!({ "x": "none" }),
+            json!({ "x.a": 1 }),
+            "Can't find dynamic template for dynamic template name [none] of field [x]",
+        ),
+        (json!({ "x": 5 }), json!({ "x": [] }), "template name [5] of field [x]"),
+    ] {
+        let done = bulk("create", json!({ "_id": "1", "dynamic_templates": chosen }), document).await;
+        assert_eq!(
+            (&done["status"], &done["error"]["type"]),
+            (&json!(400), &json!("document_parsing_exception"))
+        );
+        assert!(done["error"]["reason"].as_str().unwrap().contains(preview), "{done}");
+    }
+    assert_eq!(api.get("/d/_mapping").await["d"]["mappings"], mapping);
+    for (action, chosen, why) in [
+        ("update", json!({ "x": "word" }), "Update request in line [1] does not accept dynamic_templates"),
+        (
+            "index",
+            json!(["word"]),
+            "expected a simple value for field [dynamic_templates] but found [START_ARRAY]",
+        ),
+        ("index", json!("word"), "contains an unknown parameter [dynamic_templates]"),
+        ("index", json!({ "x": null }), "Expected text but found VALUE_NULL"),
+    ] {
+        let refused =
+            bulk(action, json!({ "_id": "1", "dynamic_templates": chosen }), json!({ "doc": {} })).await;
+        assert_eq!(refused["status"], 400, "{refused}");
+        assert!(refused["error"]["reason"].as_str().unwrap().contains(why), "{refused}");
+    }
+
+    // Pipelines can choose some as well.
+    let set = json!({ "set": { "field": "_dynamic_templates", "value": { "p": "word" } } });
+    api.ok("PUT", "/_ingest/pipeline/p", json!({ "processors": [set] })).await;
+    let options = json!({ "pipeline": "p", "dynamic_templates": { "p": "flat", "p2": "word" } });
+    assert_eq!(bulk("index", options, json!({ "p": 1, "p2": 2 })).await["status"], 201);
+    let set = json!({ "set": { "field": "_dynamic_templates.p3", "value": "place" } });
+    api.ok("PUT", "/_ingest/pipeline/q", json!({ "processors": [set] })).await;
+    let docs = json!({ "docs": [{ "_index": "d", "_source": { "p3": "nowhere" } }] });
+    let tried = api.ok("POST", "/_ingest/_simulate?pipeline=q", docs).await;
+    let why = tried["docs"][0]["doc"]["error"]["reason"].as_str().unwrap_or_default();
+    assert!(why.contains("[p3] of type [geo_point]"), "{tried}");
+    let mapping = api.get("/d/_mapping").await["d"]["mappings"]["properties"].clone();
+    assert_eq!(
+        (&mapping["p"], &mapping["p2"]),
+        (&json!({ "type": "keyword" }), &json!({ "type": "keyword" }))
+    );
+}

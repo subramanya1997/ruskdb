@@ -16,7 +16,7 @@ use tantivy::{DateTime, TantivyDocument};
 use crate::constant::{self, ConstantField};
 use crate::features::{self, FeatureField};
 use crate::flattened::{Found, Keyed, MOST_WITH_KEYS, each_value};
-use crate::infer::{Inference, full_name, not_allowed};
+use crate::infer::{ChosenTemplates, Inference, full_name, not_allowed};
 use crate::mapper::{DocMapper, Inspected, MappedField, without_words};
 use crate::ranges::ip_at;
 use crate::scripted::{Made, Tally};
@@ -153,6 +153,8 @@ impl Node {
 /// What is known so far of the document being read.
 struct Draft<'a> {
     id: &'a str,
+    /// The dynamic templates that were chosen for new fields.
+    chosen: &'a ChosenTemplates,
     written: Written<'a>,
     doc: TantivyDocument,
     times: Option<(i64, i64)>,
@@ -429,16 +431,24 @@ impl DocMapper {
     /// Builds a document. `raw` is the JSON text `value` was parsed from, of
     /// which is stored what the index keeps.
     pub fn build(&self, id: &str, raw: &str, value: &Value) -> Result<Built> {
-        self.build_tracking(id, raw, value, &mut Tally::default())
+        self.build_tracking(id, raw, value, &ChosenTemplates::new(), &mut Tally::default())
     }
 
     /// Like [`build`](Self::build), and also records in the `tally` of a
     /// batch the name of every field this document gives more than one value.
     /// A split that knows which fields are single-valued can count term
-    /// matches from the term dictionary alone.
-    pub fn build_tracking(&self, id: &str, raw: &str, value: &Value, tally: &mut Tally) -> Result<Built> {
+    /// matches from the term dictionary alone. New fields come from the
+    /// dynamic templates that were `chosen` for them, if any were.
+    pub fn build_tracking(
+        &self,
+        id: &str,
+        raw: &str,
+        value: &Value,
+        chosen: &ChosenTemplates,
+        tally: &mut Tally,
+    ) -> Result<Built> {
         let hash = self.series.as_ref().map(|series| series.hash(raw, value)).transpose()?;
-        let mut draft = self.read(if hash.is_some() { "" } else { id }, raw, value)?;
+        let mut draft = self.read((if hash.is_some() { "" } else { id }, chosen), raw, value)?;
         if let Some(calculated) = &self.calculated {
             for (number, made) in calculated.values(self, id, raw, &mut draft.doc, tally)? {
                 self.add_made(number, &made, &mut draft)?;
@@ -519,13 +529,19 @@ impl DocMapper {
         })
     }
 
-    fn read<'a>(&'a self, id: &'a str, raw: &'a str, value: &'a Value) -> Result<Draft<'a>> {
+    fn read<'a>(
+        &'a self,
+        (id, chosen): (&'a str, &'a ChosenTemplates),
+        raw: &'a str,
+        value: &'a Value,
+    ) -> Result<Draft<'a>> {
         let Value::Object(object) = value else {
             let reason = "Malformed content, must start with an object";
             return Err(Problem::bad("document_parsing_exception", reason).into());
         };
         let mut draft = Draft {
             id,
+            chosen,
             written: Written::new(raw, value),
             doc: TantivyDocument::new(),
             times: None,
@@ -884,8 +900,14 @@ impl DocMapper {
                 self.count_new(value, draft)?;
                 let NewFields { properties, runtime } = &mut draft.missing;
                 let (taken, brought) = (&self.others, &mut draft.brought);
-                let mut finder =
-                    inference.finder(draft.id, taken, node.dimensions, runtime, brought, &mut draft.ignored);
+                let mut finder = inference.finder(
+                    (draft.id, draft.chosen),
+                    taken,
+                    node.dimensions,
+                    runtime,
+                    brought,
+                    &mut draft.ignored,
+                );
                 within(properties, parent, |fields| finder.add_dotted(fields, dynamic, parent, &name, value))
             }
             _ => self.unmapped(node.dynamic, parent, &name, value, draft),
@@ -989,8 +1011,14 @@ impl DocMapper {
                 self.count_new(value, draft)?;
                 let NewFields { properties, runtime } = &mut draft.missing;
                 let (taken, brought) = (&self.others, &mut draft.brought);
-                let mut finder =
-                    inference.finder(draft.id, taken, false, runtime, brought, &mut draft.ignored);
+                let mut finder = inference.finder(
+                    (draft.id, draft.chosen),
+                    taken,
+                    false,
+                    runtime,
+                    brought,
+                    &mut draft.ignored,
+                );
                 within(properties, parent, |fields| finder.add(fields, dynamic, parent, key, value))
             }
             _ => match &self.series {
