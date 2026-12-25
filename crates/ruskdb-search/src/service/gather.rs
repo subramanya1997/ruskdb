@@ -24,6 +24,7 @@ use super::{Moment, OpenSplit, Part, QueryContext, SearchService, join_err};
 use crate::aggs;
 use crate::describe::describe;
 use crate::fetch::Fetcher;
+use crate::highlight::HighlightSpec;
 use crate::knn::NearestQuery;
 use crate::leaf::{self, CountPlan, Known, LeafRequest, LeafResponse, Limits, Separate};
 use crate::profile::{Profile, Times};
@@ -170,6 +171,13 @@ impl Queries {
         request.query.iter().chain(&request.post_filter).chain(rescoring)
     }
 
+    /// All parts of a request that have queries in them, also those that
+    /// have no say in what is found.
+    fn all_sources(request: &SearchRequest) -> impl Iterator<Item = &Value> {
+        let marking = request.highlight.iter().flat_map(HighlightSpec::queries);
+        Self::sources(request).chain(&request.aggs).chain(marking)
+    }
+
     fn build(
         ctx: &QueryContext,
         request: &SearchRequest,
@@ -268,8 +276,8 @@ impl Job<'_> {
     /// Whether to do it aside, as it may take longer than anything should
     /// that others wait for.
     fn takes_a_while(&self) -> bool {
-        let parts = Queries::sources(self.request).chain(&self.request.aggs);
-        self.request.scripts().next().is_some() || { parts }.any(crate::limits::takes_a_while)
+        self.request.scripts().next().is_some()
+            || Queries::all_sources(self.request).any(crate::limits::takes_a_while)
     }
 
     /// Checks a request against the mapping, before touching a split: a bad
@@ -441,7 +449,7 @@ impl SearchService {
         let deadline = request.timeout.map(|timeout| started + timeout);
         let mishap = Mishap::with_deadline(deadline);
         let work = Abandoned(mishap.clone());
-        let may_call = Queries::sources(request).chain(&request.aggs).any(calls_stored_scripts)
+        let may_call = Queries::all_sources(request).any(calls_stored_scripts)
             || request.scripts().any(Asked::is_stored);
         let has_metrics = aggs.is_some_and(|aggs| aggs.has_scripted_metrics);
         let together = Arc::<Together>::default();

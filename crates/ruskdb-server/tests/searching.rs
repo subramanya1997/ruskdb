@@ -679,6 +679,31 @@ async fn text_that_asks_for_a_column_is_told_that_there_is_none() {
     }
 }
 
+/// Wherever something is highlighted, and nothing else calls the script.
+#[tokio::test]
+async fn a_query_to_highlight_may_call_a_stored_script() {
+    let api = Api::new();
+    let script = json!({ "lang": "painless", "source": "doc['n'].value > params.n" });
+    api.ok("PUT", "/_scripts/more", json!({ "script": script })).await;
+    let docs = [json!({ "t": "a fox", "n": 1 }), json!({ "t": "the fox", "n": 2 })];
+    api.index("a", json!({ "t": { "type": "text" }, "n": { "type": "long" } }), &docs).await;
+    let more = json!({ "script": { "script": { "id": "more", "params": { "n": 1 } } } });
+    let own = json!({ "bool": { "must": { "match": { "t": "fox" } }, "filter": more } });
+    let marked = |hit: &Value| hit["highlight"]["t"][0].clone();
+    let highlight = json!({ "fields": { "t": { "highlight_query": own } } });
+    let sort = json!(["n"]);
+    let found = api.search("/a/_search", json!({ "sort": sort, "highlight": highlight })).await;
+    let all: Vec<Value> = hits(&found).iter().map(marked).collect();
+    assert_eq!(all, [Value::Null, json!("the <em>fox</em>")]);
+    let inner = json!({ "name": "i", "highlight": highlight });
+    let collapse = json!({ "field": "n", "inner_hits": inner });
+    let found = api.search("/a/_search", json!({ "sort": sort, "collapse": collapse })).await;
+    assert_eq!(marked(&hits(&hits(&found)[1]["inner_hits"]["i"])[0]), all[1]);
+    let top = json!({ "top_hits": { "sort": sort, "highlight": highlight } });
+    let found = api.search("/a/_search", json!({ "size": 0, "aggs": { "a": top } })).await;
+    assert_eq!(marked(&hits(&found["aggregations"]["a"])[1]), all[1]);
+}
+
 /// What is suggested for each word or phrase of a section.
 fn suggested(answer: &Value, section: &str) -> Vec<Vec<String>> {
     let entries = answer["suggest"][section].as_array().unwrap_or_else(|| panic!("{answer}"));
