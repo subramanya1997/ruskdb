@@ -408,12 +408,14 @@ impl Building<'_> {
             clauses.into_iter().map(|clause| self.index.scored(name, clause)).collect();
         let nothing = clauses.is_empty();
         let query = self.together(clauses, matching)?;
-        if let Some(sizes) = sizes {
-            return Ok(ShingledQuery::boxed(field, sizes, query));
-        }
+        let query = match sizes {
+            Some(sizes) => ShingledQuery::boxed(field, sizes, query),
+            None => query,
+        };
         // Indexed as words and phrases, and searched the same way: typed
-        // words that stand side by side in a document count for more, as
-        // their phrase tokens would have. They select nothing on their own.
+        // words that stand side by side in a document count for more still.
+        // Elasticsearch leaves it at their phrase tokens, but this finds more
+        // of what was meant. They select nothing on their own.
         let adjacent = match (index_expansion, search_expansion) {
             (
                 Some(Expansion::Shingle { min, max, unigrams: true }),

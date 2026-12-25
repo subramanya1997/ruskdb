@@ -92,11 +92,7 @@ impl Bm25StatisticsProvider for Longer<'_> {
             return Ok(tokens);
         }
         // They may be those of more documents than are searched here.
-        let (mut words, mut shingles) = (0, 0);
-        for segment in self.searcher.segment_readers() {
-            words += segment.inverted_index(field)?.total_num_tokens();
-            shingles += shingles_of(segment, field, self.sizes)?;
-        }
+        let Tokens { words, shingles } = tokens_in(self.searcher, field, self.sizes)?;
         Ok(tokens + (tokens as f64 * shingles as f64 / words.max(1) as f64).round() as u64)
     }
 
@@ -107,6 +103,22 @@ impl Bm25StatisticsProvider for Longer<'_> {
     fn doc_freq(&self, term: &Term) -> tantivy::Result<u64> {
         self.inner.doc_freq(term)
     }
+}
+
+/// How many tokens a field has.
+struct Tokens {
+    words: u64,
+    shingles: u64,
+}
+
+/// Counts what a searcher has. More of them add up.
+fn tokens_in(searcher: &Searcher, field: Field, sizes: Sizes) -> tantivy::Result<Tokens> {
+    let mut tokens = Tokens { words: 0, shingles: 0 };
+    for segment in searcher.segment_readers() {
+        tokens.words += segment.inverted_index(field)?.total_num_tokens();
+        tokens.shingles += shingles_of(segment, field, sizes)?;
+    }
+    Ok(tokens)
 }
 
 /// How many shingles all documents of a segment have in a field.
@@ -276,26 +288,12 @@ impl ShingledPhrase {
         for (_, word) in &self.words {
             words += stats.idf(stats.doc_freq(word)?);
         }
-        let runs = runs(&self.words);
-        let all: usize = runs.iter().map(|run| self.sizes.within(*run)).sum();
-        let (mut shingles, mut left, mut told) = (0.0, MOST_LOOKED_AT, 0);
-        let each = runs.iter().enumerate().flat_map(|(start, run)| {
-            (self.sizes.min..=self.sizes.max.min(*run)).map(move |size| start..start + size)
-        });
-        for shingle in each.take(MOST_ASKED) {
-            if left == 0 {
-                break;
-            }
-            let mut held = 0;
-            for segment in searcher.segment_readers() {
-                held += held_by(segment, &self.words[shingle.clone()], &mut left)?;
-            }
-            told += 1;
-            // What occurs nowhere counts nothing, as for words.
-            shingles += if held > 0 { stats.idf(held) } else { 0.0 };
-        }
-        // The rest of a very long phrase is taken to be like its beginning.
-        let shingles = shingles * all as Score / told.max(1) as Score;
+        let all: usize = runs(&self.words).into_iter().map(|run| self.sizes.within(run)).sum();
+        let held = doc_freqs_in(searcher, &self.words, self.sizes)?;
+        // What occurs nowhere counts nothing, as for words. The rest of a
+        // very long phrase is taken to be like its beginning.
+        let each = held.iter().filter(|held| **held > 0).map(|held| stats.idf(*held));
+        let shingles = each.sum::<Score>() * all as Score / held.len().max(1) as Score;
         let words_too = if self.single { 0.0 } else { 1.0 };
         Ok(if words > 0.0 { words_too + shingles / words } else { 1.0 })
     }
@@ -315,15 +313,44 @@ pub(super) fn runs(words: &[(usize, Term)]) -> Vec<usize> {
 /// Shingles of a phrase that are looked up.
 const MOST_ASKED: usize = 64;
 
-/// Documents that are looked at to tell how common the shingles of a phrase
-/// are: for one of them, and for all.
+/// Documents of a segment that are looked at to tell how common a shingle
+/// is, and those after which no other shingle of the phrase is looked up.
 const LOOKED_AT: u32 = 4096;
-const MOST_LOOKED_AT: u32 = 16 * LOOKED_AT;
+const ENOUGH_LOOKED_AT: u32 = 16 * LOOKED_AT;
+
+/// In how many documents of a searcher each shingle of a phrase is, for the
+/// first of them. With more searchers they add up, one by one.
+fn doc_freqs_in(searcher: &Searcher, words: &[(usize, Term)], sizes: Sizes) -> tantivy::Result<Vec<u64>> {
+    let runs = runs(words);
+    let each = runs.iter().enumerate().flat_map(|(start, run)| {
+        (sizes.min..=sizes.max.min(*run)).map(move |size| &words[start..start + size])
+    });
+    let (mut found, mut looked_at) = (Vec::new(), 0);
+    for shingle in each.take(MOST_ASKED) {
+        if looked_at >= ENOUGH_LOOKED_AT {
+            break;
+        }
+        let mut held = 0;
+        for segment in searcher.segment_readers() {
+            let here = held_by(segment, shingle)?;
+            held += u64::from(here.documents);
+            looked_at = here.looked_at.saturating_add(looked_at);
+        }
+        found.push(held);
+    }
+    Ok(found)
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Held {
+    documents: u32,
+    looked_at: u32,
+}
 
 /// How many documents of a segment hold some words side by side. Where many
 /// hold all the words it is an estimate from the first of these.
-fn held_by(segment: &SegmentReader, words: &[(usize, Term)], left: &mut u32) -> tantivy::Result<u64> {
-    static KNOWN: LazyLock<moka::sync::Cache<(SegmentId, Vec<Term>), u64>> =
+fn held_by(segment: &SegmentReader, words: &[(usize, Term)]) -> tantivy::Result<Held> {
+    static KNOWN: LazyLock<moka::sync::Cache<(SegmentId, Vec<Term>), Held>> =
         LazyLock::new(|| moka::sync::Cache::builder().max_capacity(200_000).build());
     let key = (segment.segment_id(), words.iter().map(|(_, term)| term.clone()).collect::<Vec<_>>());
     if let Some(known) = KNOWN.get(&key) {
@@ -333,24 +360,25 @@ fn held_by(segment: &SegmentReader, words: &[(usize, Term)], left: &mut u32) -> 
     for term in &key.1 {
         match postings(segment, term, IndexRecordOption::WithFreqsAndPositions)? {
             Some(postings) => all.push(postings),
-            None => return Ok(0),
+            None => return Ok(Held::default()),
         }
     }
     // The rarest first, which leaves out most documents.
     let mut by_rarity: Vec<(usize, SegmentPostings)> = all.into_iter().enumerate().collect();
     by_rarity.sort_by_key(|(_, postings)| postings.doc_freq());
     let mut at = vec![Vec::new(); by_rarity.len()];
-    let (mut looked_at, mut held, mut doc) = (0, 0, 0);
+    let (mut held, mut doc) = (Held::default(), 0);
     loop {
         doc = seek_all(&mut by_rarity, doc, |(_, postings), target| catch_up(postings, target));
         if doc == TERMINATED {
             break;
         }
-        if looked_at == LOOKED_AT.min(*left) {
-            held = (f64::from(held) * f64::from(segment.max_doc()) / f64::from(doc)) as u32;
+        if held.looked_at == LOOKED_AT {
+            let share = f64::from(segment.max_doc()) / f64::from(doc);
+            held.documents = (f64::from(held.documents) * share) as u32;
             break;
         }
-        looked_at += 1;
+        held.looked_at += 1;
         for (n, postings) in &mut by_rarity {
             postings.positions(&mut at[*n]);
         }
@@ -359,12 +387,11 @@ fn held_by(segment: &SegmentReader, words: &[(usize, Term)], left: &mut u32) -> 
             let mut rest = rest.iter().enumerate();
             rest.all(|(n, at)| at.binary_search(&(start + n as u32 + 1)).is_ok())
         };
-        held += u32::from(first.iter().any(side_by_side));
+        held.documents += u32::from(first.iter().any(side_by_side));
         doc += 1;
     }
-    *left -= looked_at;
-    KNOWN.insert(key, u64::from(held));
-    Ok(u64::from(held))
+    KNOWN.insert(key, held);
+    Ok(held)
 }
 
 impl Query for ShingledPhrase {

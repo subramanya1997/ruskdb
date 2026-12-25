@@ -530,9 +530,11 @@ changes. Instead:
 and positions in the index, which hold all it would add, at a fraction of the
 size. Queries count them as if they were there: a word occurs once more for
 each typed shingle it begins, a phrase is as rare as its words and shingles
-together, and the average field is longer by its shingles. The scores are
-those of Elasticsearch. Only for shingles of words that are common everywhere
-is it estimated how many documents hold them.
+together, and the average field is longer by its shingles. These are the scores of
+Elasticsearch; only for shingles of very common words is it estimated how many
+documents hold them. `match` adds to that a fifth of the score of each typed
+shingle's phrase, which Elasticsearch does not: without it a query of nothing
+but `match` clauses found fewer products of the same catalogue.
 
 The rest of what a search product expects, by milestone:
 
