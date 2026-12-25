@@ -60,6 +60,7 @@ pub const RULES: &[Rule] = &[
     rule("mapping.ignore_malformed", "false", Flag, WhenClosed),
     rule("mapping.nested_fields.limit", "100", Number(0), Always),
     rule("mapping.nested_objects.limit", "10000", Number(0), Always),
+    rule("mapping.total_fields.ignore_dynamic_beyond_limit", "false", Flag, Always),
     rule("mapping.total_fields.limit", "1000", Number(0), Always),
     rule("max_adjacency_matrix_filters", "100", Number(2), Always),
     rule("max_docvalue_fields_search", "100", Number(0), Always),

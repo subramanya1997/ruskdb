@@ -67,8 +67,8 @@ pub(crate) struct PatternQuery {
 }
 
 impl PatternQuery {
-    pub fn boxed(field: Field, matcher: Matcher, rewrite: Rewrite) -> Box<dyn Query> {
-        let query = Box::new(Self { field, matcher: Arc::new(matcher), rewrite });
+    pub fn boxed(field: Field, matcher: impl Into<Arc<Matcher>>, rewrite: Rewrite) -> Box<dyn Query> {
+        let query = Box::new(Self { field, matcher: matcher.into(), rewrite });
         if rewrite == Rewrite::Constant { ConstantQuery::boxed(query, 1.0) } else { query }
     }
 

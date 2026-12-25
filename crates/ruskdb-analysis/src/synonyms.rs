@@ -23,9 +23,9 @@ pub type Phrase = Vec<(usize, String)>;
 pub enum Piece {
     /// One word.
     Word { position: usize, text: String },
-    /// Any one of these. The first is what was typed, unless a rule
-    /// replaced it.
-    Any { position: usize, alternatives: Vec<Phrase> },
+    /// Any one of these, for something typed that takes up `length` places.
+    /// The first is what was typed, unless a rule replaced it.
+    Any { position: usize, length: usize, alternatives: Vec<Phrase> },
 }
 
 pub struct SynonymMap {
@@ -190,8 +190,9 @@ impl SynonymMap {
             let position = tokens[at].position;
             match found {
                 Some((length, alternatives)) => {
-                    pieces.push(Piece::Any { position, alternatives });
                     at += length;
+                    let length = tokens[at - 1].position + 1 - position;
+                    pieces.push(Piece::Any { position, length, alternatives });
                 }
                 None => {
                     pieces.push(Piece::Word { position, text: tokens[at].text.clone() });

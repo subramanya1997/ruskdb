@@ -20,6 +20,7 @@
 
 pub mod aliases;
 mod blocks;
+mod clone;
 pub mod names;
 mod pins;
 pub mod registry;
@@ -272,6 +273,22 @@ fn newest_of(listed: &[ObjectInfo]) -> Option<(u64, &str)> {
 }
 
 impl Manifest {
+    /// What records that there is no index of this name any more.
+    fn of_deleted(index: &str, version: u64) -> Self {
+        Self {
+            version,
+            config: IndexConfig { name: index.to_string(), ..IndexConfig::default() },
+            splits: Vec::new(),
+            retired: Vec::new(),
+            retired_deletes: Vec::new(),
+            uuid: String::new(),
+            deleted: true,
+            deleted_at_ms: now_ms(),
+            next_seq_no: 0,
+            tombstones: Vec::new(),
+        }
+    }
+
     /// Whether an object of this id, a split or a list of deleted documents,
     /// is in use or waiting to be removed.
     pub fn refers_to(&self, id: &str) -> bool {
@@ -456,14 +473,7 @@ impl Metastore {
         if !self.write(&manifest).await? {
             return Err(exists());
         }
-        if !leftovers.is_empty() {
-            let (storage, index) = (self.storage.clone(), name.clone());
-            tokio::spawn(async move {
-                if let Err(error) = storage.delete_all(leftovers).await {
-                    tracing::warn!(index, %error, "could not remove files of the index deleted before");
-                }
-            });
-        }
+        self.clear_away(&name, leftovers);
         // What this node knew was an earlier index. Its versions may have
         // reached higher if its folder was removed by other means.
         let mut cache = self.cache.write();
@@ -474,6 +484,19 @@ impl Metastore {
         let manifest = self.remember(manifest);
         self.names_changed();
         Ok(manifest)
+    }
+
+    /// Removes files nobody refers to, without anybody waiting for it.
+    fn clear_away(&self, index: &str, files: Vec<String>) {
+        if files.is_empty() {
+            return;
+        }
+        let (storage, index) = (self.storage.clone(), index.to_string());
+        tokio::spawn(async move {
+            if let Err(error) = storage.delete_all(files).await {
+                tracing::warn!(index, %error, "could not remove files that belong to no index");
+            }
+        });
     }
 
     /// The manifest, at most `max_staleness` old. A node always sees its own
@@ -685,18 +708,7 @@ impl Metastore {
         let Some((newest, _)) = newest_of(&listed) else {
             return Err(Error::Internal(reason));
         };
-        let tombstone = Manifest {
-            version: newest + 1,
-            config: IndexConfig { name: index.to_string(), ..IndexConfig::default() },
-            splits: Vec::new(),
-            retired: Vec::new(),
-            retired_deletes: Vec::new(),
-            uuid: String::new(),
-            deleted: true,
-            deleted_at_ms: now_ms(),
-            next_seq_no: 0,
-            tombstones: Vec::new(),
-        };
+        let tombstone = Manifest::of_deleted(index, newest + 1);
         if !self.write(&tombstone).await? {
             return Err(outrun(index));
         }

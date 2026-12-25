@@ -167,7 +167,7 @@ impl Weight for PrunedPhraseWeight {
 /// Words common enough to make a phrase query slow sit in neighbouring
 /// documents, so the target is usually a step or two ahead; a few steps
 /// without arriving means the gap is wide, and then a seek skips blocks.
-fn catch_up(postings: &mut SegmentPostings, target: DocId) -> DocId {
+pub(crate) fn catch_up(postings: &mut SegmentPostings, target: DocId) -> DocId {
     let mut at = postings.doc();
     for _ in 0..6 {
         if at >= target {

@@ -100,6 +100,8 @@ struct Draft<'a> {
     counts: Vec<u32>,
     ignored: BTreeSet<Cow<'a, str>>,
     missing: NewFields,
+    /// How many fields `missing` counts for.
+    brought: usize,
     /// Objects seen in lists.
     listed_objects: u64,
 }
@@ -251,6 +253,7 @@ impl DocMapper {
             counts: vec![0; self.fields.len()],
             ignored: BTreeSet::new(),
             missing: NewFields::new(),
+            brought: 0,
             listed_objects: 0,
         };
         if self.tree.exact
@@ -416,10 +419,8 @@ impl DocMapper {
                     let value = std::slice::from_ref(value);
                     self.count_listed(listed(value, true) - u64::from(value[0].is_object()), draft)?;
                 }
-                let mut finder = inference.finder(draft.id);
-                within(&mut draft.missing, parent, |fields| finder.add(fields, parent, key, value))?;
-                draft.ignored.extend(finder.ignored.into_iter().map(Cow::Owned));
-                Ok(())
+                let mut finder = inference.finder(draft.id, &mut draft.brought, &mut draft.ignored);
+                within(&mut draft.missing, parent, |fields| finder.add(fields, parent, key, value))
             }
             (Dynamic::Runtime, _) => Err(Error::invalid("[dynamic: runtime] is not supported yet")),
             _ => Ok(()),

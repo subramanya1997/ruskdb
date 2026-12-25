@@ -22,6 +22,7 @@ use serde_json::{Map, Value};
 pub(crate) use self::merge::overlay_values;
 use crate::Node;
 use crate::api::settings;
+use crate::warnings::{DYNAMIC_TEMPLATES, about_dots, about_doubles};
 
 /// Name patterns one template may have.
 const MAX_PATTERNS: usize = 256;
@@ -93,6 +94,12 @@ pub struct Templates {
     pub component: BTreeMap<String, ComponentTemplate>,
     #[serde(default)]
     pub legacy: BTreeMap<String, LegacyTemplate>,
+}
+
+impl Content {
+    fn dynamic_templates(&self) -> Option<&Value> {
+        self.mappings.as_ref()?.get(DYNAMIC_TEMPLATES)
+    }
 }
 
 impl Section for Templates {
@@ -522,8 +529,8 @@ impl Node {
         request: &Content,
         automatic: bool,
     ) -> Result<Arc<Manifest>> {
-        let templates = self.templates().await?;
         if automatic {
+            let templates = self.templates().await?;
             let template = templates.matching(index, false).map(|(_, template)| template);
             let allowed = template.and_then(|template| template.allow_auto_create);
             if let (Some(template), Some(false)) = (template, allowed) {
@@ -533,8 +540,22 @@ impl Node {
             }
             self.require_creation(index, allowed).await?;
         }
-        let design = templates.design(index, request)?;
-        self.create_index_with(design.config, design.aliases).await
+        let design = self.design(index, request).await?;
+        let created = self.create_index_with(design.config, design.aliases).await?;
+        let place = format!("index [{}]", created.config.name);
+        about_doubles(created.config.mapping.options.get(DYNAMIC_TEMPLATES), &place);
+        Ok(created)
+    }
+
+    /// What creating an index leads to. A name with a date in it is kept for
+    /// the names of those that follow.
+    pub(crate) async fn design(&self, name: &str, request: &Content) -> Result<Design> {
+        let index = date_name(name, now_ms())?;
+        let mut design = self.templates().await?.design(&index, request)?;
+        if index != name {
+            design.config.settings.insert("provided_name".into(), name.into());
+        }
+        Ok(design)
     }
 
     /// Refuses a design that no index could be made from.
@@ -578,7 +599,11 @@ impl Node {
             all.put_index(name, template.clone(), create)?;
             self.check_template(all, name, &all.index[name])
         };
-        self.metastore.registry().update(edit).await
+        self.metastore.registry().update(edit).await?;
+        template.index_patterns.iter().for_each(|pattern| about_dots(pattern));
+        let doubles = template.template.as_ref().and_then(Content::dynamic_templates);
+        about_doubles(doubles, &format!("template [{name}]"));
+        Ok(())
     }
 
     pub async fn put_component_template(
@@ -604,7 +629,9 @@ impl Node {
             }
             Ok(())
         };
-        self.metastore.registry().update(edit).await
+        self.metastore.registry().update(edit).await?;
+        about_doubles(template.template.dynamic_templates(), &format!("template [{name}]"));
+        Ok(())
     }
 
     pub async fn put_legacy_template(

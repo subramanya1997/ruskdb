@@ -135,13 +135,14 @@ fn synonyms_expand_queries_only() {
             Piece::Word { position: 0, text: "brass".into() },
             Piece::Any {
                 position: 1,
+                length: 2,
                 alternatives: vec![
                     phrase(&["push", "fit"]),
                     phrase(&["sharkbite"]),
                     phrase(&["push", "to", "connect"])
                 ]
             },
-            Piece::Any { position: 3, alternatives: vec![phrase(&["valve"])] },
+            Piece::Any { position: 3, length: 1, alternatives: vec![phrase(&["valve"])] },
         ]
     );
     // The longest rule wins.

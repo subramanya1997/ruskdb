@@ -3,6 +3,7 @@
 use ruskdb_common::Result;
 use serde_json::{Map, Value, json};
 
+use super::failures::Stop;
 use super::{Moment, Part, SearchService};
 use crate::request::{SearchRequest, TrackTotal};
 
@@ -56,8 +57,16 @@ impl SearchService {
         let ranges = ranges(filter);
         let mut possible = Vec::with_capacity(parts.len());
         for part in parts {
-            // The whole filter has to make sense.
-            self.context(&part.manifest)?.builder.build(filter)?;
+            // The whole filter has to make sense. If it does not for the
+            // fields of an index, searching that will tell.
+            match self.context(&part.manifest)?.builder.build(filter).map_err(Stop::of_query) {
+                Ok(_) => {}
+                Err(Stop::Request(error)) => return Err(error),
+                Err(Stop::Index(_)) => {
+                    possible.push(part);
+                    continue;
+                }
+            }
             let found = match &ranges {
                 Some(ranges) => {
                     let part = std::slice::from_ref(&part);

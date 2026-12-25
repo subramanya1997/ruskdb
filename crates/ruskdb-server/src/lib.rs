@@ -13,9 +13,12 @@ pub mod logging;
 mod machine;
 mod manage;
 mod node;
+mod resize;
+mod rollover;
 mod tasks;
 pub mod templates;
 mod units;
+mod warnings;
 
 pub use aliases::{AliasAction, AliasOutcome};
 pub use node::{Node, NodeConfig};

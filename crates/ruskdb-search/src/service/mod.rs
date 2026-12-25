@@ -1,5 +1,6 @@
 //! Runs a search across the splits of an index.
 
+mod capabilities;
 mod contexts;
 mod failures;
 mod finish;
@@ -35,6 +36,7 @@ use crate::response::{Hit, SearchResponse};
 use crate::restrict::IdHashes;
 use crate::suggest::Vocabulary;
 
+pub use capabilities::FieldsAsked;
 pub use snapshot::Snapshot;
 pub use validate::Validated;
 pub use vocabulary::SuggestResponse;
@@ -575,12 +577,34 @@ impl SearchService {
             return self.search_at(pit, request).await;
         }
         let scope = scope.into();
+        let boosted = match request.indices_boost.is_empty() {
+            true => None,
+            false => Some(self.boosted(scope.expand, request).await?),
+        };
+        let request = boosted.as_ref().unwrap_or(request);
         self.settled(scope, || async {
             let moment = Moment::begin();
             let parts = self.parts(scope).await?;
             self.search_in(&parts, request, moment).await
         })
         .await
+    }
+
+    /// The request with the boosts given to aliases and patterns given to
+    /// the indexes they stand for. The first one for an index counts.
+    async fn boosted(&self, expand: Expand, request: &SearchRequest) -> Result<SearchRequest> {
+        let mut boosts: Vec<(String, f32)> = Vec::new();
+        for (name, boost) in &request.indices_boost {
+            for target in self.resolve(Scope { expression: name, expand }).await? {
+                // Also tells of a name that nothing has.
+                let staleness = self.inner.config.manifest_staleness;
+                self.inner.metastore.manifest_of(&target, &expand, staleness).await?;
+                if !boosts.iter().any(|(known, _)| *known == target.index) {
+                    boosts.push((target.index.clone(), *boost));
+                }
+            }
+        }
+        Ok(SearchRequest { indices_boost: boosts, ..request.clone() })
     }
 
     /// The indexes a search is about, as they are now.

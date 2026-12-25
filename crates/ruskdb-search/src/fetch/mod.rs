@@ -10,9 +10,9 @@ use ruskdb_common::{Error, Problem, Result};
 use ruskdb_split::{DocNumbers, SplitNumbers, read_error};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
-use tantivy::query::{EnableScoring, Explanation, Query};
+use tantivy::query::{EnableScoring, Explanation, Query, Scorer};
 use tantivy::schema::{Schema, Value as _};
-use tantivy::{DocSet, TantivyDocument};
+use tantivy::{DocAddress, TantivyDocument};
 
 use crate::describe::with_names;
 use crate::highlight::Highlighter;
@@ -173,29 +173,50 @@ impl Fetcher {
                 hit.fields.insert(column.name.clone(), values.into());
             }
         }
+        Ok(hit)
+    }
+
+    /// Whether hits tell how they came about, see [`account`](Self::account).
+    pub fn accounts(&self) -> bool {
+        self.explain.is_some() || !self.named.is_empty()
+    }
+
+    /// Fills in which clauses hits match and what their scores are made of.
+    /// The hits are of one split, in the order it has them: what looks for
+    /// them only moves forward, and is set up once for all of them.
+    pub fn account(&self, split: &SplitStats, hits: &mut [(&Candidate, &mut Hit)]) -> Result<()> {
         let scoring = EnableScoring::enabled_from_statistics_provider(split, split.searcher());
-        if !self.named.is_empty() {
-            let mut matched = Map::new();
-            for (name, query) in &self.named {
-                let weight = query.weight(scoring).map_err(err)?;
-                let mut scorer = weight.scorer(segment, 1.0).map_err(err)?;
+        let mut matched: Vec<Map<String, Value>> = vec![Map::new(); hits.len()];
+        for (name, query) in &self.named {
+            let weight = query.weight(scoring).map_err(err)?;
+            let mut open: Option<(u32, Box<dyn Scorer>)> = None;
+            for ((candidate, _), matched) in hits.iter().zip(&mut matched) {
+                let DocAddress { segment_ord, doc_id: doc } = candidate.doc;
+                if open.as_ref().is_none_or(|(ord, _)| *ord != segment_ord) {
+                    let segment = split.searcher().segment_reader(segment_ord);
+                    open = Some((segment_ord, weight.scorer(segment, 1.0).map_err(err)?));
+                }
+                let Some((_, scorer)) = &mut open else { continue };
                 if scorer.doc() == doc || (scorer.doc() < doc && scorer.seek(doc) == doc) {
                     matched.insert(name.clone(), single(scorer.score()));
                 }
             }
-            if !matched.is_empty() {
-                hit.matched_queries = Some(match self.named_scores {
-                    true => Value::Object(matched),
-                    false => matched.into_iter().map(|(name, _)| Value::from(name)).collect(),
-                });
-            }
         }
-        if let Some(Scoring { query, passes }) = &self.explain {
-            let weight = query.weight(scoring).map_err(err)?;
-            let first = explained(&weight.explain(segment, doc).map_err(err)?, segment.schema())?;
-            hit.explanation = Some(rescore::explain(passes, first, split, segment, doc)?);
+        for ((_, hit), matched) in hits.iter_mut().zip(matched).filter(|(_, matched)| !matched.is_empty()) {
+            hit.matched_queries = Some(match self.named_scores {
+                true => Value::Object(matched),
+                false => matched.into_iter().map(|(name, _)| Value::from(name)).collect(),
+            });
         }
-        Ok(hit)
+        let Some(Scoring { query, passes }) = &self.explain else { return Ok(()) };
+        let weight = query.weight(scoring).map_err(err)?;
+        for (candidate, hit) in hits {
+            let segment = split.searcher().segment_reader(candidate.doc.segment_ord);
+            let first =
+                explained(&weight.explain(segment, candidate.doc.doc_id).map_err(err)?, segment.schema())?;
+            hit.explanation = Some(rescore::explain(passes, first, split, candidate)?);
+        }
+        Ok(())
     }
 
     /// Fills in everything that comes from the source.

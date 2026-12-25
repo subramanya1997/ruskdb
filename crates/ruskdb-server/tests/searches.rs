@@ -191,3 +191,38 @@ async fn queries_are_looked_at_without_running_them() {
     let (status, answer) = api.call("POST", "/a/_explain/0", wrong).await;
     assert_eq!((status, &answer["error"]["type"]), (400, &json!("query_shard_exception")));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fields_and_what_can_be_done_with_them() {
+    let api = Api::new();
+    let properties = json!({
+        "t": { "type": "text", "fields": { "raw": { "type": "keyword", "ignore_above": 3 } } },
+        "o": { "properties": { "n": { "type": "long" }, "none": { "type": "date" } } }
+    });
+    api.fill("a", properties, &[json!({ "t": "quick" }), json!({ "o": { "n": 5 } })]).await;
+    api.fill("b", json!({ "t": { "type": "keyword" } }), &[json!({ "t": "x" })]).await;
+    let names =
+        |answer: &Value| -> Vec<String> { answer["fields"].as_object().unwrap().keys().cloned().collect() };
+
+    let answer = api.ok("GET", "/_field_caps?fields=t", Value::Null).await;
+    assert_eq!(answer["indices"], json!(["a", "b"]));
+    assert_eq!(answer["fields"]["t"]["text"]["aggregatable"], false);
+    assert_eq!(answer["fields"]["t"]["keyword"]["indices"], json!(["b"]));
+    let answer = api.ok("POST", "/a/_field_caps?filters=-metadata", json!({ "fields": "*" })).await;
+    assert_eq!(names(&answer), ["o", "o.n", "o.none", "t", "t.raw"]);
+    let filled = "/a/_field_caps?fields=*&filters=-metadata&include_empty_fields=false";
+    assert_eq!(names(&api.ok("GET", filled, Value::Null).await), ["o", "o.n", "t"]);
+    let filter = |from: Value| json!({ "index_filter": { "range": { "o.n": { "gte": from } } } });
+    let of = |from: Value| api.ok("POST", "/a,b/_field_caps?fields=t", filter(from));
+    assert_eq!(of(json!(5)).await["indices"], json!(["a"]));
+    assert_eq!(of(json!(6)).await, json!({ "indices": [], "fields": {} }));
+    for (path, body) in [
+        ("/a/_field_caps", Value::Null),
+        ("/a/_field_caps?fields=t", json!({ "fields": ["t"] })),
+        ("/a/_field_caps?fields=t&filters=other", Value::Null),
+        ("/a/_field_caps?fields=t", json!({ "index_filter": { "none": {} } })),
+        ("/a/_field_caps?fields=t", json!({ "runtime_mappings": { "r": { "type": "long" } } })),
+    ] {
+        assert_eq!(api.refused("POST", path, body).await.0, 400, "{path}");
+    }
+}

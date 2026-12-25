@@ -3,7 +3,8 @@
 use std::time::Duration;
 
 use ruskdb_common::Error;
-use ruskdb_ingest::{MergeOptions, MergePolicy, collect_garbage, merge_splits};
+use ruskdb_ingest::{MergeOptions, MergePolicy, Merges, collect_garbage, merge_splits};
+use ruskdb_metastore::Manifest;
 use ruskdb_testkit::{LogGenerator, TestCluster, logs_config};
 use serde_json::json;
 
@@ -246,6 +247,17 @@ async fn a_quiet_index_is_consolidated_and_a_forced_merge_leaves_one_split() {
     assert_eq!(cluster.num_splits("logs").await, 1);
     assert_eq!(total(&cluster).await, 90);
     assert!(cluster.ingest.force_merge("logs").await.unwrap().is_empty());
+
+    // All of them are counted, for as long as the index is there.
+    let manifest = cluster.metastore.refresh("logs").await.unwrap();
+    let merges = cluster.ingest.merges(&manifest);
+    assert!(merges.done >= 2 && merges.docs >= 60 + 90 && merges.bytes > 0, "{merges:?}");
+    assert!(merges.elapsed > Duration::ZERO);
+    assert_eq!((merges.running, merges.running_docs, merges.running_bytes), (0, 0, 0));
+    let another = Manifest { uuid: "another".into(), ..(*manifest).clone() };
+    assert_eq!(cluster.ingest.merges(&another), Merges::default());
+    cluster.ingest.close_index("logs").await;
+    assert_eq!(cluster.ingest.merges(&manifest), Merges::default());
 }
 
 /// More splits than one merge reads at once still end as one.

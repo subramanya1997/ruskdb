@@ -70,7 +70,7 @@ impl SourceFilter {
         for (key, value) in fields {
             let path = if prefix.is_empty() { key.clone() } else { format!("{prefix}.{key}") };
             let kept = self.keeps(&path);
-            if kept == Kept::Not {
+            if kept == Kept::Not || (kept == Kept::Perhaps && !reaches_into(&self.includes, &path)) {
                 continue;
             }
             let before = out.len();
@@ -79,7 +79,7 @@ impl SourceFilter {
             }
             out.push_str(&serde_json::to_string(key).map_err(Error::internal)?);
             out.push(':');
-            let any = match kept == Kept::Wanted && !self.reaches_into(&path) {
+            let any = match kept == Kept::Wanted && !reaches_into(&self.excludes, &path) {
                 true => {
                     out.push_str(value.get());
                     true
@@ -152,17 +152,6 @@ impl SourceFilter {
         }
     }
 
-    /// Whether something in the object at `path` may be excluded.
-    fn reaches_into(&self, path: &str) -> bool {
-        self.excludes.iter().any(|pattern| {
-            let literal = pattern.split('*').next().unwrap_or_default();
-            let inside = |rest: &str| rest.starts_with('.');
-            literal.strip_prefix(path).is_some_and(inside)
-                || (literal.len() < pattern.len()
-                    && (path.starts_with(literal) || literal.strip_prefix(path) == Some(".")))
-        })
-    }
-
     fn object(&self, object: &Map<String, Value>, prefix: &str) -> Map<String, Value> {
         let mut out = Map::new();
         for (key, inner) in object {
@@ -193,6 +182,17 @@ impl SourceFilter {
             scalar => wanted.then(|| scalar.clone()),
         }
     }
+}
+
+/// Whether one of `patterns` may name something in the object at `path`.
+fn reaches_into(patterns: &[String], path: &str) -> bool {
+    patterns.iter().any(|pattern| {
+        let literal = pattern.split('*').next().unwrap_or_default();
+        let inside = |rest: &str| rest.starts_with('.');
+        literal.strip_prefix(path).is_some_and(inside)
+            || (literal.len() < pattern.len()
+                && (path.starts_with(literal) || literal.strip_prefix(path) == Some(".")))
+    })
 }
 
 /// What becomes of a field.
