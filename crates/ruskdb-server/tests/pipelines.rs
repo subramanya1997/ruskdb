@@ -422,3 +422,35 @@ async fn pipelines_decide_about_the_time_of_a_document() {
     let tried = api.ok("POST", "/_ingest/_simulate", tried).await["docs"][0]["doc"].take();
     assert_eq!((&tried["error"], &tried["_source"]["@timestamp"]), (&Value::Null, &json!(at(45))));
 }
+
+/// Updates write the routing value that the pipelines leave a document with,
+/// as other writes do.
+#[tokio::test(flavor = "multi_thread")]
+async fn pipelines_route_what_updates_write() {
+    let api = Api::new();
+    let by_customer = json!({ "set": { "field": "_routing", "copy_from": "customer" } });
+    put(&api, "route", json!([by_customer])).await;
+    let upsert = |customer: &str| json!({ "doc": { "customer": customer }, "doc_as_upsert": true });
+    for (index, shards, kind) in
+        [("a", 5, "default_pipeline"), ("b", 5, "final_pipeline"), ("c", 1, "final_pipeline")]
+    {
+        api.ok(
+            "PUT",
+            &format!("/{index}"),
+            json!({ "settings": { "number_of_shards": shards, kind: "route" } }),
+        )
+        .await;
+        let (doc, update) = (format!("/{index}/_doc/0"), format!("/{index}/_update/0"));
+        api.ok("POST", &update, upsert("kk")).await;
+        assert_eq!(api.ok("GET", &format!("{doc}?routing=kk"), Value::Null).await["_routing"], "kk");
+        assert_eq!(api.call("GET", &doc, Value::Null).await.0, if shards > 1 { 404 } else { 200 });
+
+        // On another shard there is nothing to update.
+        let (status, moved) = api.call("POST", &format!("{update}?routing=kk"), upsert("zz")).await;
+        let stays = if shards > 1 { "kk" } else { "zz" };
+        assert_eq!(status, if shards > 1 { 409 } else { 200 }, "{moved}");
+        let there = api.ok("GET", &format!("{doc}?routing={stays}"), Value::Null).await;
+        assert_eq!((&there["_routing"], &there["_source"]["customer"]), (&json!(stays), &json!(stays)));
+        api.ok("DELETE", &format!("{doc}?routing={stays}"), Value::Null).await;
+    }
+}

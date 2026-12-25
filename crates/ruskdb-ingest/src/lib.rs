@@ -148,16 +148,23 @@ pub struct Update {
 }
 
 /// Changes a document that is about to be written. It is given the `_id`, the
-/// routing value and the JSON, and returns other JSON, or nothing if the
-/// document is not to be written.
+/// routing value and the JSON, and returns nothing if the document is not to
+/// be written.
 #[derive(Clone)]
 pub struct Finish(Arc<Finisher>);
 
-type Finisher = dyn Fn(&str, Option<&str>, String) -> Result<Option<String>> + Send + Sync;
+type Finisher = dyn Fn(&str, Option<&str>, String) -> Result<Option<Finished>> + Send + Sync;
+
+/// What a [`Finish`] has made of a document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Finished {
+    pub raw: String,
+    pub routing: Option<String>,
+}
 
 impl Finish {
     pub fn new(
-        change: impl Fn(&str, Option<&str>, String) -> Result<Option<String>> + Send + Sync + 'static,
+        change: impl Fn(&str, Option<&str>, String) -> Result<Option<Finished>> + Send + Sync + 'static,
     ) -> Self {
         Self(Arc::new(change))
     }

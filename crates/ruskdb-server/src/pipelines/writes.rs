@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use ruskdb_common::{Error, IndexConfig, Problem, Result, java_text};
-use ruskdb_ingest::{Action, Condition, DocInput, Finish, Upsert};
+use ruskdb_ingest::{Action, Condition, DocInput, Finish, Finished, Upsert};
 use ruskdb_pipeline::{
     CIRCULAR, Document, Flow, MAX_TIME, Pipeline, PipelineCounters, Pipelines as _, Run, Value, read,
     write_map,
@@ -511,26 +511,24 @@ impl Node {
         let name = name.to_string();
         // An update may be worked out more than once, as when it brings new
         // fields. What has been done to the same document counts once.
-        let done: Mutex<Option<(String, Option<String>)>> = Mutex::default();
+        let done: Mutex<Option<(Finished, Option<Finished>)>> = Mutex::default();
         Ok(Some(Finish::new(move |id, routing, raw| {
-            if let Some((before, after)) = &*done.lock()
-                && *before == raw
+            let before = Finished { raw, routing: routing.map(str::to_string) };
+            if let Some((known, after)) = &*done.lock()
+                && *known == before
             {
                 return Ok(after.clone());
             }
-            let before = raw.clone();
-            let input = DocInput {
-                id: Some(id.to_string()),
-                routing: routing.map(str::to_string),
-                raw,
-                ..DocInput::default()
-            };
+            let Finished { raw, routing } = before.clone();
+            let input = DocInput { id: Some(id.to_string()), routing, raw, ..DocInput::default() };
             let moving = Moving::new(0, Sent { name: name.clone(), input, plan: plan.clone() });
             let (arrived, _) = run_all(vec![moving], &book, Instant::now() + MAX_TIME, Arc::default());
             let after = match arrived.into_iter().next().map(|(_, document)| document) {
                 Some(Arrived { end: End::Fail(error), .. }) => return Err(error),
                 Some(Arrived { end: End::Drop, .. }) => None,
-                Some(Arrived { input, .. }) if input.id.as_deref() == Some(id) => Some(input.raw),
+                Some(Arrived { input, .. }) if input.id.as_deref() == Some(id) => {
+                    Some(Finished { raw: input.raw, routing: input.routing })
+                }
                 // To another index, or under another id.
                 _ => {
                     let reason = format!(
