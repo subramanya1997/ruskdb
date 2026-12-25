@@ -152,7 +152,8 @@ impl IndexConfig {
                 }
             }
         }
-        Ok(())
+        // What templates say has only been looked at by itself.
+        self.mapping.check_names()
     }
 
     /// Whether fields can be added to the mapping.

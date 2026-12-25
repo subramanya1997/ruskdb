@@ -222,22 +222,17 @@ fn fields_of(mapping: &Mapping, mapper: &DocMapper, asked: &FieldsAsked, filters
                 fields.insert(name.to_owned(), Capability { passthrough: None, ..found });
             }
         }
+        fields.extend(runtime_fields(mapper).into_iter().filter(|(path, _)| named(path) && !left_out(path)));
     }
-    fields.extend(runtime_fields(mapper).into_iter().filter(|(path, _)| named(path) && !left_out(path)));
     fields.retain(|_, found| typed(found));
     fields
 }
 
-/// The runtime fields, with those that have others in them.
+/// The runtime fields, and those with values of another index.
 fn runtime_fields(mapper: &DocMapper) -> Fields {
     let mut fields = Fields::new();
     for field in mapper.runtime_fields() {
         let Some(runtime) = &field.runtime else { continue };
-        let member = runtime.script.as_ref().and_then(|script| script.member.as_ref());
-        if let Some(member) = member {
-            let whole = &field.name[..field.name.len() - member.len() - 1];
-            fields.insert(whole.to_string(), Capability::of_object(Kind::Object));
-        }
         let found = Capability {
             kind: family(field.kind),
             searchable: true,
@@ -261,6 +256,8 @@ fn add_parents(fields: &mut Fields, mapping: &Mapping, mapper: &DocMapper) {
         let holds = |field: &FieldMapping| field.kind.is_object() || field.kind == Kind::Flattened;
         let kind = match mapping.get(path) {
             Some(field) => field.kind,
+            // Those made when they are asked for need no object for it.
+            None if mapper.mapped(path).is_some() || mapper.lookup(path).is_some() => continue,
             // The beginning of a name with dots or of a key.
             None if parents(path).filter_map(|path| mapping.get(path)).any(holds) => continue,
             None => Kind::Object,
@@ -295,9 +292,13 @@ fn sign_of(path: &str, mapper: &DocMapper) -> Option<Sign> {
     }
     match mapper.mapped(path) {
         Some(field) if field.runtime.is_some() => None,
-        Some(field) if field.kept && !field.indexed => listed(path),
-        Some(field) => Some(Sign::Of(field.field)),
-        None => mapper.vector(path).and_then(|_| listed(path)),
+        // Texts may have no words, and do not all have an index.
+        Some(field) => match listed(&field.stored_as).filter(|_| field.kept) {
+            None => Some(Sign::Of(field.field)),
+            listed => listed,
+        },
+        None if mapper.lookup(path).is_some() => None,
+        None => mapper.special(path).and_then(|_| listed(path)),
     }
 }
 

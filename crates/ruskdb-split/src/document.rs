@@ -17,7 +17,7 @@ use tantivy::{DateTime, TantivyDocument};
 use crate::constant;
 use crate::features;
 use crate::flattened::{Found, Keyed, MOST_WITH_KEYS, each_value};
-use crate::infer::{Inference, full_name, not_allowed};
+use crate::infer::{ChosenTemplates, Inference, full_name, not_allowed};
 use crate::mapper::{DocMapper, Inspected, MappedField, without_words};
 use crate::nested::{Level, Objects};
 use crate::ranges::ip_at;
@@ -90,6 +90,9 @@ pub(crate) struct Node {
     /// Whether that field takes objects. Its `children` are the keys that
     /// have fields of their own.
     pub(crate) flat: bool,
+    /// Whether it is a key of such a field that has a field of its own, not
+    /// one beside it whose name begins with its name.
+    pub(crate) keyed: bool,
     /// Whether that field has points, one of which can be a list.
     pub(crate) point: bool,
     /// Whether that field takes no lists of several, as positions of a series.
@@ -177,6 +180,7 @@ impl Node {
         // Parents first, so that children inherit from them.
         for (name, field) in &mapping.properties {
             node.describe(name, field, keep, length, levels);
+            node.at(name).keyed = node.flat;
         }
     }
 }
@@ -329,6 +333,8 @@ fn words_of_each(doc: &TantivyDocument, field: Field, shingled: &Shingled) -> Ve
 /// What is known so far of the document being read.
 struct Draft<'a> {
     id: &'a str,
+    /// The dynamic templates that were chosen for new fields.
+    chosen: &'a ChosenTemplates,
     written: Written<'a>,
     /// What the values being read belong to.
     here: Frame<'a>,
@@ -597,16 +603,24 @@ impl DocMapper {
     /// Builds a document. `raw` is the JSON text `value` was parsed from, of
     /// which is stored what the index keeps.
     pub fn build(&self, id: &str, raw: &str, value: &Value) -> Result<Built> {
-        self.build_tracking(id, raw, value, &mut Tally::default())
+        self.build_tracking(id, raw, value, &ChosenTemplates::new(), &mut Tally::default())
     }
 
     /// Like [`build`](Self::build), and also records in the `tally` of a
     /// batch the name of every field this document gives more than one value.
     /// A split that knows which fields are single-valued can count term
-    /// matches from the term dictionary alone.
-    pub fn build_tracking(&self, id: &str, raw: &str, value: &Value, tally: &mut Tally) -> Result<Built> {
+    /// matches from the term dictionary alone. New fields come from the
+    /// dynamic templates that were `chosen` for them, if any were.
+    pub fn build_tracking(
+        &self,
+        id: &str,
+        raw: &str,
+        value: &Value,
+        chosen: &ChosenTemplates,
+        tally: &mut Tally,
+    ) -> Result<Built> {
         let hash = self.series.as_ref().map(|series| series.hash(raw, value)).transpose()?;
-        let mut draft = self.read(if hash.is_some() { "" } else { id }, raw, value)?;
+        let mut draft = self.read((if hash.is_some() { "" } else { id }, chosen), raw, value)?;
         if let Some(calculated) = &self.calculated {
             for (number, made) in calculated.values(self, id, raw, &mut draft.here.doc, tally)? {
                 self.add_made(number, &made, &mut draft)?;
@@ -672,13 +686,19 @@ impl DocMapper {
         Ok(Built { doc: frame.doc, vectors: draft.vectors, times, missing, objects, identity })
     }
 
-    fn read<'a>(&'a self, id: &'a str, raw: &'a str, value: &'a Value) -> Result<Draft<'a>> {
+    fn read<'a>(
+        &'a self,
+        (id, chosen): (&'a str, &'a ChosenTemplates),
+        raw: &'a str,
+        value: &'a Value,
+    ) -> Result<Draft<'a>> {
         let Value::Object(object) = value else {
             let reason = "Malformed content, must start with an object";
             return Err(Problem::bad("document_parsing_exception", reason).into());
         };
         let mut draft = Draft {
             id,
+            chosen,
             written: Written::new(raw, value),
             here: Frame::new(None, self),
             around: Vec::new(),
@@ -757,7 +777,9 @@ impl DocMapper {
         }
         path.push_str(name);
         let done = match rest {
-            _ if child.alias => Err(only_a_name("write", path)),
+            None if child.alias && value.as_array().is_some_and(Vec::is_empty) => Ok(()),
+            None if child.alias => Err(only_a_name("write", path)),
+            Some(_) if child.alias && child.dotted.is_none() => Err(only_a_name("write", path)),
             Some(rest) if child.nested => {
                 self.nested(child, draft, |draft| self.entry(child, path, rest, value, draft))
             }
@@ -1108,8 +1130,14 @@ impl DocMapper {
                 self.count_new(value, draft)?;
                 let NewFields { properties, runtime } = &mut draft.missing;
                 let (taken, brought) = (&self.others, &mut draft.brought);
-                let mut finder =
-                    inference.finder(draft.id, taken, node.dimensions, runtime, brought, &mut draft.ignored);
+                let mut finder = inference.finder(
+                    (draft.id, draft.chosen),
+                    taken,
+                    node.dimensions,
+                    runtime,
+                    brought,
+                    &mut draft.ignored,
+                );
                 within(properties, parent, |fields| finder.add_dotted(fields, dynamic, parent, &name, value))
             }
             _ => self.unmapped(node.dynamic, parent, &name, value, draft),
@@ -1213,8 +1241,14 @@ impl DocMapper {
                 self.count_new(value, draft)?;
                 let NewFields { properties, runtime } = &mut draft.missing;
                 let (taken, brought) = (&self.others, &mut draft.brought);
-                let mut finder =
-                    inference.finder(draft.id, taken, false, runtime, brought, &mut draft.ignored);
+                let mut finder = inference.finder(
+                    (draft.id, draft.chosen),
+                    taken,
+                    false,
+                    runtime,
+                    brought,
+                    &mut draft.ignored,
+                );
                 within(properties, parent, |fields| finder.add(fields, dynamic, parent, key, value))
             }
             _ => match &self.series {

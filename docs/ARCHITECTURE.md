@@ -768,10 +768,18 @@ is made, as fields that are there would change their names. A field in Tantivy
 is named by its whole path in either case, so such an index is searched,
 loaded and stored like any other.
 
+What is added to a mapping, by a request or by a template on top of others,
+need not say again that names have dots: it is read with the mapping in mind
+that it is added to (`Mapping::from_request_for`). So an index template can
+only be looked at together with its component templates.
+
 A few things follow from that. A value for the name of a sub-field (`t.raw`) is
 passed over, and a field whose name a sub-field has already is refused. Names
 with an empty part (`a..b`) are refused here though Elasticsearch takes them
 in such an index, as the fields that a type brings along are named that way.
+Beside a `flattened` field `l` there may be a field `l.e`. Documents reach it
+by its whole name only, and an object for `l` keeps its key `e`. A longer name
+that is no field, like `l.x`, is a key of `l`; Elasticsearch drops the value.
 
 ### Other names of a field
 
@@ -787,7 +795,9 @@ for the keys among its `properties`.
 of the names; it is turned into the own name where a column or a list of terms
 is opened (`own_name`, or `whole_name` if it may be a key), and the answer is
 labelled with the name that was asked for. In lists of fields to search, a
-pattern finds a field once, however many of its names fit.
+pattern finds a field once, however many of its names fit. Vectors come back by
+any name as well, which Elasticsearch has only for scripts and
+`docvalue_fields`.
 
 Documents cannot write to an alias. A value for a name that lies in a
 `passthrough` object is kept in the source and not indexed, as in

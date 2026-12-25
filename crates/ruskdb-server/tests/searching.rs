@@ -712,6 +712,31 @@ async fn fields_and_what_can_be_done_with_them() {
     let made = json!({ "runtime_mappings": { "r": { "type": "long" } } });
     let made = api.ok("POST", "/a/_field_caps?fields=r", made).await;
     assert_eq!(made["fields"]["r"]["long"]["aggregatable"], true);
+    let made = json!({ "runtime_mappings": { "r": { "type": "long" }, "r.x": { "type": "ip" }, "q.x": { "type": "ip" } } });
+    for (options, expected) in [
+        ("", vec!["q", "q.x", "r", "r.x"]),
+        ("&types=ip", vec!["q", "q.x", "r.x"]),
+        ("&filters=-parent", vec!["q.x", "r", "r.x"]),
+        ("&filters=%2Bmetadata", vec![]),
+    ] {
+        let path = format!("/a/_field_caps?fields=r*,q*{options}");
+        let answer = api.ok("POST", &path, made.clone()).await;
+        assert_eq!(names(&answer), expected, "{options}");
+        assert!(options.contains('=') || answer["fields"]["r"]["long"].is_object(), "{answer}");
+    }
+
+    // A text without words is a value, and a field of features is one that
+    // may have none.
+    let properties = json!({
+        "text": { "type": "text", "fields": { "again": { "type": "text" } } }, "typed": { "type": "search_as_you_type" },
+        "stop": { "type": "text", "analyzer": "stop" }, "none": { "type": "text" }, "sv": { "type": "sparse_vector" },
+        "rf": { "type": "rank_feature" }, "rs": { "type": "rank_features" },
+    });
+    api.index("w", properties, &[json!({ "text": "", "typed": "", "stop": "the", "rs": { "a": 1 } })]).await;
+    let path = "/w/_field_caps?fields=*&include_empty_fields=false&filters=-metadata";
+    let answer = api.ok("GET", path, Value::Null).await;
+    let typed = ["typed", "typed._2gram", "typed._3gram", "typed._index_prefix"];
+    assert_eq!(names(&answer), [&["rs", "stop", "text", "text.again"][..], &typed].concat());
     for (path, body) in [
         ("/a/_field_caps", Value::Null),
         ("/a/_field_caps?fields=t", json!({ "fields": ["t"] })),

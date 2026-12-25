@@ -111,7 +111,7 @@ impl FieldMapping {
     /// The field that `value` defines at `path`, checked.
     pub fn defined(path: &str, value: Value) -> Result<Self> {
         let mut field = Self::parse(value).map_err(|error| named(path, error))?;
-        field.settle(path, Dynamic::True)?;
+        field.settle(path, Dynamic::True, &Mapping::default())?;
         Ok(field)
     }
 
@@ -189,8 +189,9 @@ impl FieldMapping {
     }
 
     /// Checks the options, and drops those that say what holds anyway.
-    /// `dynamic` is what holds in the object it is in.
-    fn settle(&mut self, path: &str, dynamic: Dynamic) -> Result<()> {
+    /// `dynamic` is what holds in the object it is in, and `known` is what
+    /// it will be added to.
+    fn settle(&mut self, path: &str, dynamic: Dynamic, known: &Mapping) -> Result<()> {
         if self.kind == Kind::Flattened {
             self.settle_flattened(path)?;
         } else if !self.kind.is_object() && !self.properties.is_empty() {
@@ -294,11 +295,19 @@ impl FieldMapping {
                     "Encountered a multi-field within a multi-field which is not allowed",
                 ));
             }
-            field.settle(&format!("{path}.{name}"), dynamic)?;
+            field.settle(&format!("{path}.{name}"), dynamic, known)?;
         }
-        let dynamic = self.dynamic().unwrap_or(dynamic);
-        let dotted = self.kind == Kind::Flattened || self.is_dotted();
-        settle_fields(&mut self.properties, path, dynamic, dotted)?;
+        if self.properties.is_empty() {
+            return self.pass_on();
+        }
+        let there = known.get(path).filter(|field| field.kind.is_object());
+        let dynamic = self.dynamic().or_else(|| there?.dynamic()).unwrap_or(dynamic);
+        let says = matches!(self.kind, Kind::Flattened | Kind::Passthrough);
+        let dotted = match says || self.options.contains_key("subobjects") {
+            true => self.kind == Kind::Flattened || self.is_dotted(),
+            false => there.is_some_and(Self::is_dotted),
+        };
+        settle_fields(&mut self.properties, path, dynamic, dotted, known)?;
         self.pass_on()
     }
 
@@ -917,10 +926,11 @@ fn settle_fields(
     path: &str,
     dynamic: Dynamic,
     dotted: bool,
+    known: &Mapping,
 ) -> Result<()> {
     arrange(fields, path, dynamic, dotted)?;
     for (name, field) in fields {
-        field.settle(&full(path, name), dynamic)?;
+        field.settle(&full(path, name), dynamic, known)?;
     }
     Ok(())
 }
@@ -940,8 +950,8 @@ pub fn arrange(
         return Err(too_deep(DEEPEST as u64));
     }
     if dotted {
-        if fields.keys().any(|name| name.trim().is_empty()) {
-            return Err(mapping_error("field name cannot contain only whitespaces"));
+        if let Some(name) = fields.keys().find(|name| name.trim().is_empty()) {
+            return Err(blank_name(name, name));
         }
         if let Cow::Owned(joined) = joined(fields, path, dynamic, true)? {
             *fields = joined;
@@ -951,16 +961,25 @@ pub fn arrange(
         }
     } else {
         for (name, field) in std::mem::take(fields) {
-            if name.split('.').any(|part| part.trim().is_empty()) {
-                return Err(mapping_error(match name.is_empty() {
-                    true => "field name cannot be an empty string".to_string(),
-                    false => format!("field name cannot contain only whitespace or empty parts: [{name}]"),
-                }));
+            if let Some(blank) = name.split('.').find(|part| part.trim().is_empty()) {
+                return Err(blank_name(&name, blank));
             }
             insert(fields, &name, field, path, dynamic)?;
         }
     }
     Ok(())
+}
+
+/// The error of a name that is `blank` or has such a part.
+fn blank_name(name: &str, blank: &str) -> Error {
+    let mut why = match blank.is_empty() {
+        true => "field name cannot be an empty string".to_string(),
+        false => "field name cannot contain only whitespaces".to_string(),
+    };
+    if name != blank {
+        why.push_str(&format!(": [{name}]"));
+    }
+    Problem::bad("illegal_argument_exception", why).into()
 }
 
 fn insert(
@@ -1073,6 +1092,12 @@ impl Mapping {
     /// Reads what a request says. `{"_doc": {...}}` is how it used to be
     /// written.
     pub fn from_request(value: &Value) -> Result<Self> {
+        Self::from_request_for(value, &Self::default())
+    }
+
+    /// Reads what is to be added to `known`, which may have said already
+    /// whether names have dots.
+    pub fn from_request_for(value: &Value, known: &Self) -> Result<Self> {
         let mut mapping = match value {
             Value::Null => return Ok(Self::default()),
             Value::Object(map) if map.len() == 1 && map.get("_doc").is_some_and(Value::is_object) => {
@@ -1081,7 +1106,7 @@ impl Mapping {
             value => Self::try_from(value.clone()),
         }
         .map_err(in_mapping)?;
-        mapping.settle().and_then(|()| mapping.settle_runtime()).map_err(in_mapping)?;
+        mapping.settle(known).and_then(|()| mapping.settle_runtime()).map_err(in_mapping)?;
         Ok(mapping)
     }
 
@@ -1101,7 +1126,7 @@ impl Mapping {
         Ok(())
     }
 
-    fn settle(&mut self) -> Result<()> {
+    fn settle(&mut self, known: &Self) -> Result<()> {
         let unknown: Vec<String> = self
             .options
             .iter()
@@ -1139,9 +1164,12 @@ impl Mapping {
             }
         }
         settle_subobjects(&mut self.options)?;
-        let dynamic = self.dynamic().unwrap_or(Dynamic::True);
-        let dotted = self.is_dotted();
-        settle_fields(&mut self.properties, "", dynamic, dotted)?;
+        let dynamic = self.dynamic().or_else(|| known.dynamic()).unwrap_or(Dynamic::True);
+        let dotted = match self.options.contains_key("subobjects") {
+            true => self.is_dotted(),
+            false => known.is_dotted(),
+        };
+        settle_fields(&mut self.properties, "", dynamic, dotted, known)?;
         self.check_names()
     }
 
@@ -1151,15 +1179,18 @@ impl Mapping {
         is_dotted(&self.options)
     }
 
-    /// Refuses a field that has the name of another's sub-field, or of one in
-    /// nested objects. That can only be where names have dots.
+    /// Refuses a field that has the name of another's sub-field or key, or of
+    /// one in nested objects. That can only be where names have dots.
     pub(crate) fn check_names(&self) -> Result<()> {
         fn check(fields: &BTreeMap<String, FieldMapping>, path: &str, dotted: bool) -> Result<()> {
             for (name, field) in fields {
                 let full = full(path, name);
                 if dotted
-                    && let Some(sub) =
-                        field.fields.keys().find(|sub| fields.contains_key(&format!("{name}.{sub}")))
+                    && let Some(sub) = field
+                        .fields
+                        .keys()
+                        .chain(field.properties.keys())
+                        .find(|sub| fields.contains_key(&format!("{name}.{sub}")))
                 {
                     return Err(mapping_error(format!("Field [{full}.{sub}] is defined more than once")));
                 }
@@ -1648,6 +1679,14 @@ mod tests {
         ] {
             let error = Mapping::from_request(&flat(fields.clone())).unwrap_err().to_string();
             assert!(error.contains(why), "{fields}: {error}");
+        }
+        for (name, why) in [
+            ("", "field name cannot be an empty string"),
+            ("a..b", "field name cannot be an empty string: [a..b]"),
+            ("a. ", "field name cannot contain only whitespaces: [a. ]"),
+        ] {
+            let error = Mapping::from_request(&json!({ "properties": { name: long } })).unwrap_err();
+            assert_eq!(error.to_string(), format!("Failed to parse mapping: {why}"));
         }
         let error = Mapping::from_request(&json!({ "subobjects": "auto" })).unwrap_err().to_string();
         assert!(error.contains("unknown subobjects value: auto"), "{error}");

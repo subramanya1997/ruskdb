@@ -9,7 +9,7 @@ use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use ruskdb_common::{Error, Problem, flag as flag_value, java_text};
-use ruskdb_ingest::{Action, DocInput, NewRouting, Outcome};
+use ruskdb_ingest::{Action, ChosenTemplates, DocInput, NewRouting, Outcome};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
@@ -42,6 +42,9 @@ struct Item {
     input: Option<Result<DocInput, Written>>,
 }
 
+/// The option that chooses dynamic templates for new fields.
+const TEMPLATES: &str = "dynamic_templates";
+
 /// What the actions of a bulk request may say about a document. Some of it
 /// means nothing here.
 const BULK_OPTIONS: &[&str] = &[
@@ -54,7 +57,7 @@ const BULK_OPTIONS: &[&str] = &[
     "_type",
     "_version",
     "_version_type",
-    "dynamic_templates",
+    TEMPLATES,
     "if_primary_term",
     "if_seq_no",
     "list_executed_pipelines",
@@ -133,12 +136,39 @@ fn parse_action(line: &str, number: usize) -> Result<(&'static str, Map<String, 
             let reason = format!("Action/metadata line [{number}] contains an unknown parameter [{key}]");
             return Err(Error::invalid(reason));
         }
-        let is_simple = !matches!(value, Value::Array(_) | Value::Object(_));
-        if !is_simple && !matches!(key.as_str(), "_source" | "dynamic_templates") {
+        let is_simple = match value {
+            Value::Object(_) => key == TEMPLATES || key == "_source",
+            Value::Array(_) => key == "_source",
+            _ => true,
+        };
+        if !is_simple {
             return Err(malformed(&format!("a simple value for field [{key}]"), token(value)));
         }
     }
     Ok((op, meta))
+}
+
+/// The dynamic templates that a line chooses for new fields.
+fn chosen(op: &str, number: usize, templates: &Value) -> Result<ChosenTemplates, Error> {
+    let templates = match (templates, op) {
+        (Value::Null, _) => return Ok(ChosenTemplates::new()),
+        (Value::Object(_), "update") => Err(format!("Update request in line [{number}] does not accept")),
+        (Value::Object(_), "delete") => Err(format!("Delete request in line [{number}] does not accept")),
+        (Value::Object(templates), _) => Ok(templates),
+        _ => {
+            let reason =
+                format!("Action/metadata line [{number}] contains an unknown parameter [{TEMPLATES}]");
+            return Err(Error::invalid(reason));
+        }
+    };
+    let templates = templates.map_err(|why| Error::invalid(format!("{why} {TEMPLATES}")))?;
+    let text = |(path, name): (&String, &Value)| match name {
+        Value::Null | Value::Array(_) | Value::Object(_) => {
+            Err(Error::invalid(format!("Expected text but found {}", token(name))))
+        }
+        name => Ok((path.clone(), java_text(name))),
+    };
+    templates.iter().map(text).collect()
 }
 
 /// Parses an NDJSON bulk body into actions, in order. `source` is what the
@@ -162,6 +192,8 @@ fn parse_bulk(
             continue;
         }
         let (op, meta) = parse_action(line, number + 1)?;
+        let templates = meta.get(TEMPLATES).map(|templates| chosen(op, number + 1, templates));
+        let templates = templates.transpose()?.unwrap_or_default();
         let index = match meta.get("_index") {
             None | Some(Value::Null) => default_index.map(str::to_string),
             Some(name) => Some(java_text(name)),
@@ -217,6 +249,7 @@ fn parse_bulk(
             "create" => plain(Action::Create),
             _ => plain(Action::Index),
         };
+        input.templates = templates;
         let given = |name: &str| condition.iter().find(|(key, _)| key == name).map(|(_, v)| v.clone());
         let option = |name: &str| given(name).or_else(|| option(name));
         // What is wrong with one document does not concern the others.

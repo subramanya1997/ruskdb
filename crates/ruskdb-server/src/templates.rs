@@ -190,7 +190,8 @@ impl Design {
             settings::apply(&mut self.config, settings)?;
         }
         if let Some(mappings) = &content.mappings {
-            merge::overlay(&mut self.config.mapping, Mapping::from_request(mappings)?)?;
+            let known = &mut self.config.mapping;
+            merge::overlay(known, Mapping::from_request_for(mappings, known)?)?;
             about_source_mode(mappings);
         }
         if let Some(options) = &content.data_stream_options {
@@ -416,9 +417,11 @@ impl Templates {
 
     /// The index that a request asks for, with what templates add to it.
     pub fn design(&self, index: &str, request: &Content) -> Result<Design> {
-        let mut asked = Design::new(index);
-        asked.add(request)?;
-        let hidden = asked.config.is_hidden();
+        let mut design = Design::new(index);
+        if let Some(settings) = &request.settings {
+            settings::apply(&mut design.config, settings)?;
+        }
+        let hidden = design.config.is_hidden();
         if let Some((name, template)) = self.matching(index, hidden) {
             if template.data_stream.is_some() {
                 return Err(Error::invalid(format!(
@@ -430,11 +433,12 @@ impl Templates {
             design.add(request)?;
             return Ok(design);
         }
+        let mut design = Design::new(index);
         let legacy = self.legacy_matching(index, hidden);
         if legacy.is_empty() {
-            return Ok(asked);
+            design.add(request)?;
+            return Ok(design);
         }
-        let mut design = Design::new(index);
         let mut mappings = Map::new();
         for content in legacy.iter().map(|template| &template.content).chain([request]) {
             if let Some(settings) = &content.settings {
@@ -444,13 +448,16 @@ impl Templates {
             if let Some(content) = &content.mappings {
                 // Written one way, so that the same field is found at the
                 // same place.
-                let over = serde_json::to_value(Mapping::from_request(content)?).map_err(Error::internal)?;
-                let Value::Object(mut over) = over else { continue };
+                let known = &mut design.config.mapping;
+                let over = Mapping::from_request_for(content, known)?;
+                let Value::Object(mut over) = serde_json::to_value(over).map_err(Error::internal)? else {
+                    continue;
+                };
                 merge::fill_in(&mut over, &mappings);
                 mappings = over;
+                *known = Mapping::from_request(&Value::Object(mappings.clone()))?;
             }
         }
-        design.config.mapping = Mapping::from_request(&Value::Object(mappings))?;
         Ok(design)
     }
 
@@ -754,9 +761,15 @@ impl Node {
         design.aliases.keys().try_for_each(|alias| validate_alias_name(alias))
     }
 
+    /// The same for what goes with component templates. Its mappings may only
+    /// be right together with theirs.
+    fn check_part(&self, content: &Content) -> Result<()> {
+        self.check_content(&Content { mappings: None, ..content.clone() })
+    }
+
     pub async fn put_index_template(&self, name: &str, template: IndexTemplate, create: bool) -> Result<()> {
         if let Some(content) = &template.template {
-            self.check_content(content).map_err(|error| match error {
+            self.check_part(content).map_err(|error| match error {
                 // The name of the template helps more than what kind of
                 // mistake it was.
                 Error::InvalidRequest(reason) => invalid_template(name, failed_validation(&[reason])),
@@ -872,7 +885,7 @@ impl Node {
     ) -> Result<Templates> {
         let mut all = all.clone();
         if let Some(content) = &template.template {
-            self.check_content(content)?;
+            self.check_part(content)?;
         }
         all.put_index(name, template, false)?;
         self.check_template(&all, name, &all.index[name], &self.stored_scripts().await?)?;

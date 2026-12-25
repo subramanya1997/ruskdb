@@ -314,7 +314,7 @@ impl Documents {
         let id = segment.segment_id();
         let searcher = self.splits.with(id)?;
         let vectors = SegmentVectors::open(searcher.index().directory(), &id.uuid_string())?;
-        vectors.field(field).cloned().map(VectorReader::new).transpose()
+        vectors.field(self.fields.mapper.own_name(field)).cloned().map(VectorReader::new).transpose()
     }
 
     fn vector(&self, named: &Named, doc: DocId) -> ruskdb_common::Result<Option<Read>> {

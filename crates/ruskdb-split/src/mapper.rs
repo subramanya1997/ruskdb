@@ -1204,6 +1204,15 @@ impl DocMapper {
         self.vectors.iter().filter(|field| !self.is_hidden(&field.name))
     }
 
+    /// Those that a name with `*` in it stands for, by every name they have.
+    pub fn vectors_called<'a>(
+        &'a self,
+        pattern: &'a str,
+    ) -> impl Iterator<Item = (&'a str, &'a VectorField)> {
+        let own = self.vectors().map(|field| (&*field.name, field));
+        self.by_every_name(pattern, own, |name| self.vector(name))
+    }
+
     /// The fields of vectors in documents.
     pub fn given_vectors(&self) -> &[VectorField] {
         &self.vectors
@@ -1236,10 +1245,21 @@ impl DocMapper {
     ) -> impl Iterator<Item = (&'a str, &'a ConstantField)> {
         let own = self.constants.iter().map(|field| (field.name.as_str(), field));
         let own = own.filter(|(name, _)| !self.is_hidden(name));
-        let others = (!self.constants.is_empty()).then(|| self.other_names());
-        let others = others.into_iter().flatten();
-        let others = others.filter_map(|(name, _)| Some((name, self.constant(name)?)));
-        own.chain(others).filter(move |(name, _)| *name == pattern || glob(pattern, name))
+        self.by_every_name(pattern, own, |name| self.constant(name))
+    }
+
+    /// Those of some fields that a name with `*` in it stands for, by every
+    /// name they have. `own` are all of them by their own.
+    fn by_every_name<'a, F: 'a>(
+        &'a self,
+        pattern: &'a str,
+        own: impl Iterator<Item = (&'a str, &'a F)>,
+        find: impl Fn(&'a str) -> Option<&'a F>,
+    ) -> impl Iterator<Item = (&'a str, &'a F)> {
+        let fits = move |name: &str| name == pattern || glob(pattern, name);
+        let others = self.other_names().filter(move |(name, _)| fits(name));
+        let others = others.filter_map(move |(name, _)| Some((name, find(name)?)));
+        own.filter(move |(name, _)| fits(name)).chain(others)
     }
 
     /// A field of features.
@@ -1251,6 +1271,15 @@ impl DocMapper {
     /// The fields of features, without those that runtime fields hide.
     pub fn feature_fields(&self) -> impl Iterator<Item = &FeatureField> {
         self.features.iter().filter(|field| !self.is_hidden(&field.name))
+    }
+
+    /// Those that a name with `*` in it stands for, by every name they have.
+    pub fn features_called<'a>(
+        &'a self,
+        pattern: &'a str,
+    ) -> impl Iterator<Item = (&'a str, &'a FeatureField)> {
+        let own = self.feature_fields().map(|field| (&*field.name, field));
+        self.by_every_name(pattern, own, |name| self.feature_field(name))
     }
 
     /// The fields of features in documents.

@@ -911,13 +911,18 @@ impl Building<'_> {
             return Err(unreadable("[slop] not allowed for type [bool_prefix]"));
         }
         let (slop, expansions) = (slop(&options)?, expansions(&options)?);
-        let fields = self.asked_fields(options.get("fields"))?;
+        let given = options.get("fields");
+        let is_said = given.is_some_and(|names| names.as_array().is_none_or(|names| !names.is_empty()));
+        let (fields, everywhere) = match is_said || self.index.is_old() {
+            true => (self.asked_fields(given)?, true),
+            false => self.default_fields()?,
+        };
         let mut matching = Matching::parse(self, &options)?;
         matching.prefix_last = kind == "bool_prefix";
         // A word is no number, so a field of numbers cannot match. That is an
         // error in Elasticsearch unless all fields are searched, and here
-        // only for those who ask.
-        matching.lenient = options.flag("lenient", true)?;
+        // only for those who ask, or who name none in a clause.
+        matching.lenient = options.flag("lenient", everywhere)?;
         let asked = options.has("lenient");
         let tie_breaker = options.float("tie_breaker")?;
         let analyzer = matching.analyzer.as_ref();
@@ -952,7 +957,7 @@ impl Building<'_> {
         self.finish(&options, query)
     }
 
-    /// The fields a clause names, or those it means by naming none.
+    /// The fields a clause names, or all if it names none.
     pub(super) fn asked_fields(&self, spec: Option<&Value>) -> Result<Vec<(String, f32)>> {
         let all = match spec {
             None => true,

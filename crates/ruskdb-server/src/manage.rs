@@ -7,6 +7,7 @@ use std::time::Duration;
 use ruskdb_common::{Error, IndexConfig, Mapping, Result};
 use ruskdb_metastore::{Access, Expand, Manifest};
 use ruskdb_split::DocMapper;
+use serde_json::Value;
 
 use crate::Node;
 use crate::api::settings::Update;
@@ -77,18 +78,22 @@ impl Node {
         self.metastore.find(expression, expand, Duration::ZERO).await
     }
 
-    /// Adds to the mappings of indexes what `new` says. All of them are
+    /// Adds to the mappings of indexes what `request` says. All of them are
     /// looked at before the first one is changed.
-    pub async fn grow_mapping(&self, expression: &str, expand: &Expand, new: &Mapping) -> Result<()> {
+    pub async fn grow_mapping(&self, expression: &str, expand: &Expand, request: &Value) -> Result<()> {
+        let grow = |config: &mut IndexConfig| {
+            let new = Mapping::from_request_for(request, &config.mapping)?;
+            config.grow(&new).map(|_| new)
+        };
         let indexes = self.to_change(expression, expand).await?;
+        let mut templates = None;
         for index in &indexes {
             index.check(Access::ChangeMetadata)?;
-            index.config.clone().grow(new)?;
+            templates = grow(&mut index.config.clone())?.options.remove(DYNAMIC_TEMPLATES);
         }
         for index in &indexes {
-            self.reconfigure(index, |config| config.grow(new).map(|_| ())).await?;
-            let place = format!("index [{}]", index.config.name);
-            about_doubles(new.options.get(DYNAMIC_TEMPLATES), &place);
+            self.reconfigure(index, |config| grow(config).map(drop)).await?;
+            about_doubles(templates.as_ref(), &format!("index [{}]", index.config.name));
         }
         Ok(())
     }
