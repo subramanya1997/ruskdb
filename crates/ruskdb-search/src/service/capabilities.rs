@@ -459,7 +459,7 @@ impl SearchService {
         let scope = scope.into();
         let mut parts = self.parts(scope).await?;
         if let Some(filter) = &asked.index_filter {
-            let looked_up = self.body_looked_up(filter, scope.expand).await?;
+            let looked_up = self.body_looked_up(filter, scope).await?;
             let filter = looked_up.as_ref().unwrap_or(filter);
             parts = self.possible(parts, filter, asked.runtime_mappings.as_ref()).await?;
         }

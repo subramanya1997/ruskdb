@@ -94,6 +94,10 @@ async fn scores_do_not_depend_on_splits() {
             "query": "brass elbow", "fields": ["title", "about"], "type": "cross_fields"
         } } }),
         json!({ "query": { "combined_fields": { "query": "brass elbow", "fields": ["title^2", "about"] } } }),
+        json!({ "query": { "more_like_this": {
+            "fields": ["title", "about"], "like": ["brass valves for a blue elbow", { "doc": { "about": "copper set" } }],
+            "min_term_freq": 1, "min_doc_freq": 2, "max_query_terms": 3
+        } } }),
         json!({ "query": { "match": { "title": { "query": "valvs glov", "fuzziness": "AUTO" } } } }),
         json!({ "query": { "fuzzy": { "title": { "value": "valvs" } } } }),
         json!({ "query": { "prefix": { "title": { "value": "gl", "rewrite": "top_terms_10" } } } }),

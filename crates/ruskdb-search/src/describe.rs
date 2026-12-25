@@ -21,6 +21,7 @@ use crate::query::covering::CoveringQuery;
 use crate::query::distance_text;
 use crate::query::functions::FunctionScoreQuery;
 use crate::query::guarded::clauses_of;
+use crate::query::more_like_this::TellingWords;
 use crate::query::pattern::PatternQuery;
 use crate::query::positions_text;
 use crate::query::runtime::RuntimeQuery;
@@ -33,6 +34,8 @@ use crate::term::CachedTermQuery;
 
 /// Letters a description may have. A query may have a million words.
 const MAX_LEN: usize = 10_000;
+/// Words told of a query that chooses among them.
+const MOST_WORDS: usize = 1000;
 
 /// A query in words.
 #[derive(Debug, Clone, Default)]
@@ -241,6 +244,10 @@ fn with_parts(query: &dyn Query, schema: &Schema) -> Described {
         let word = |(word, boost): &(Term, f32)| term(word, schema) + &raised(*boost);
         let terms: Vec<String> = query.words().iter().map(word).collect();
         return Described::new("BlendedTermQuery", format!("blended(terms:[{}])", terms.join(", ")));
+    }
+    if let Some(query) = query.downcast_ref::<TellingWords>() {
+        let words: Vec<String> = query.terms().take(MOST_WORDS).map(|word| term(word, schema)).collect();
+        return Described::new("MoreLikeThisQuery", format!("like:[{}]", words.join(", ")));
     }
     if let Some(query) = query.downcast_ref::<OneTextQuery>() {
         let field = |(field, weight)| schema.get_field_name(field).to_string() + &raised(weight);

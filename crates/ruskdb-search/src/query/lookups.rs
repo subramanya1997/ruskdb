@@ -1,8 +1,14 @@
-//! `terms` clauses whose values are those of a document, and clauses about
-//! shapes whose shape is one's. It has to be read before the query can be
-//! made.
+//! Clauses about what is in a document, which has to be read before the query
+//! can be made: `terms` with its values, those about shapes with its shape,
+//! and `more_like_this`.
 
 use serde_json::{Map, Value};
+
+/// Where the sources are put of a document that `more_like_this` names, by
+/// the index it was found in. Nobody gives such a key by accident.
+pub(crate) const SOURCES: &str = "\u{1}sources";
+/// Stands for every index that is searched.
+pub(crate) const ANY_INDEX: &str = "*";
 
 /// Where the values are.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -157,6 +163,60 @@ fn collect<'a>(dsl: &'a mut Value, found: &mut Vec<(&'a mut Value, TermsLookup)>
     }
 }
 
+/// Whether [`liked`] would find any.
+pub(crate) fn asks_liked(dsl: &Value) -> bool {
+    match dsl {
+        Value::Object(object) => object.iter().any(|(key, body)| match key.as_str() {
+            "params" => false,
+            "more_like_this" => {
+                ["like", "unlike"].iter().filter_map(|key| body.get(key)).any(|items| match items {
+                    Value::Array(items) => items.iter().any(is_named),
+                    only => is_named(only),
+                })
+            }
+            _ => asks_liked(body),
+        }),
+        Value::Array(items) => items.iter().any(asks_liked),
+        _ => false,
+    }
+}
+
+fn is_named(item: &Value) -> bool {
+    item.as_object().is_some_and(|item| item.contains_key("_id") && !item.contains_key(SOURCES))
+}
+
+/// The documents that `more_like_this` clauses name and that nobody has
+/// looked up yet.
+pub(crate) fn liked(dsl: &mut Value) -> Vec<&mut Map<String, Value>> {
+    let mut found = Vec::new();
+    collect_liked(dsl, &mut found);
+    found
+}
+
+fn collect_liked<'a>(dsl: &'a mut Value, found: &mut Vec<&'a mut Map<String, Value>>) {
+    match dsl {
+        Value::Object(object) => {
+            for (key, body) in object {
+                match (key.as_str(), body) {
+                    ("params", _) => {}
+                    ("more_like_this", Value::Object(clause)) => {
+                        let items =
+                            clause.iter_mut().filter(|(key, _)| matches!(key.as_str(), "like" | "unlike"));
+                        let items = items.flat_map(|(_, items)| match items {
+                            Value::Array(items) => &mut items[..],
+                            only => std::slice::from_mut(only),
+                        });
+                        found.extend(items.filter(|item| is_named(item)).filter_map(Value::as_object_mut));
+                    }
+                    (_, body) => collect_liked(body, found),
+                }
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(|item| collect_liked(item, found)),
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -203,6 +263,23 @@ mod tests {
         }
         assert_eq!(lookups, ["shapes 1 shape", "i 2 a.b"]);
         assert!(!asks_shapes(&dsl));
+    }
+
+    #[test]
+    fn finds_documents_to_be_like() {
+        let clause = json!({ "more_like_this": {
+            "like": ["red", { "_id": "1" }, { "doc": { "t": "red" } }], "unlike": { "_id": 2 }
+        } });
+        let mut dsl =
+            json!({ "query": { "nested": { "path": "a", "query": clause } }, "post_filter": clause });
+        assert!(asks_liked(&dsl));
+        for item in liked(&mut dsl) {
+            item.insert(SOURCES.into(), json!({}));
+        }
+        assert_eq!(dsl["query"]["nested"]["query"]["more_like_this"]["like"][1][SOURCES], json!({}));
+        assert_eq!(dsl["post_filter"]["more_like_this"]["unlike"][SOURCES], json!({}));
+        assert!(!asks_liked(&dsl));
+        assert!(liked(&mut dsl).is_empty());
     }
 
     #[test]

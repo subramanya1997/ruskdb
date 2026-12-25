@@ -29,6 +29,7 @@ mod intervals;
 mod kinds;
 pub(crate) mod lookups;
 pub(crate) mod mishap;
+pub(crate) mod more_like_this;
 mod nested;
 mod options;
 pub(crate) mod pattern;
@@ -1075,6 +1076,7 @@ const CLAUSES: &[&str] = &[
     "match_none",
     "match_phrase",
     "match_phrase_prefix",
+    "more_like_this",
     "multi_match",
     "nested",
     "prefix",
@@ -1225,6 +1227,7 @@ impl Building<'_> {
             "range" => self.range(body),
             "exists" => self.exists_clause(body),
             "nested" => self.nested(body),
+            "more_like_this" => self.more_like_this(body),
             "prefix" => self.prefix(body),
             "wildcard" => self.wildcard(body),
             "regexp" => self.regexp(body),

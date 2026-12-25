@@ -1054,7 +1054,7 @@ pub(super) fn reach_options(options: &Options<'_>) -> Result<(usize, usize, bool
     Ok((same, (expansions as usize).min(MOST_EXPANSIONS), swaps))
 }
 
-fn set_of(terms: Vec<Term>) -> Box<dyn Query> {
+pub(super) fn set_of(terms: Vec<Term>) -> Box<dyn Query> {
     if terms.is_empty() { Box::new(EmptyQuery) } else { Box::new(TermSetQuery::new(terms)) }
 }
 

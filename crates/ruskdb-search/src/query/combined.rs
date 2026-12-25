@@ -289,7 +289,7 @@ impl Building<'_> {
             let why = "All fields in [combined_fields] query must have the same search analyzer";
             return Err(failed_to_create(why));
         }
-        let steps = written_out(steps(self.pieces_of(first, text, None)), false);
+        let steps = written_out(steps(self.pieces_of(first, text, None)?), false);
         self.count(steps.len() * fields.len())?;
         let each = steps.iter().map(|step| self.in_one_text(step, &named, &fields, &matching));
         let query = self.together(each.collect::<Result<_>>()?, &matching)?;
