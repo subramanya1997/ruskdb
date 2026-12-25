@@ -9,6 +9,7 @@ pub(crate) mod automaton;
 mod compound;
 pub(crate) mod constant;
 pub(crate) mod constants;
+pub(crate) mod covering;
 mod dates;
 mod flags;
 mod full_text;
@@ -37,6 +38,7 @@ mod term_level;
 mod typed_shingles;
 mod vectors;
 mod word_stats;
+mod wrapper;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -64,6 +66,7 @@ use self::positions::{PositionalQuery, Shape, Wanted};
 use self::telling::Named;
 use self::typed_shingles::Shingles;
 pub(crate) use self::vectors::{Clauses, in_filter};
+use self::wrapper::is_inside;
 use crate::knn::refused;
 use crate::scripts::{Fields, Splits};
 use crate::together::Together;
@@ -697,6 +700,7 @@ fn goes_by_time(request: &Value) -> bool {
                 // The cluster may allow their scripts no longer.
                 || key == "scripted_metric"
                 || (key.contains("script") && script_may_change(value))
+                || is_inside(key, value, goes_by_time)
                 || goes_by_time(value)
         }),
         _ => false,
@@ -733,6 +737,7 @@ pub(crate) fn calls_stored_scripts(request: &Value) -> bool {
         Value::Array(items) => items.iter().any(calls_stored_scripts),
         Value::Object(object) => object.iter().any(|(key, value)| {
             (key.contains("script") && value.as_object().is_some_and(is_stored))
+                || is_inside(key, value, calls_stored_scripts)
                 || calls_stored_scripts(value)
         }),
         _ => false,
@@ -848,7 +853,9 @@ const CLAUSES: &[&str] = &[
     "simple_query_string",
     "term",
     "terms",
+    "terms_set",
     "wildcard",
+    "wrapper",
 ];
 
 impl Building<'_> {
@@ -910,6 +917,8 @@ impl Building<'_> {
             "bool" => self.bool_clause(body),
             "term" => self.term_clause(body),
             "terms" => self.terms(body),
+            "terms_set" => self.terms_set(body),
+            "wrapper" => self.wrapper(body),
             "ids" => self.ids(body),
             "range" => self.range(body),
             "exists" => self.exists_clause(body),

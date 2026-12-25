@@ -7,6 +7,7 @@ use tantivy::query::{AllQuery, EmptyQuery, Query};
 
 use super::constant::ConstantQuery;
 use super::options::failed_to_create;
+use super::wrapper::is_inside;
 use super::{Building, QueryBuilder};
 
 pub(crate) const INDEX_FIELD: &str = "_index";
@@ -25,7 +26,7 @@ pub(crate) fn asks_index_name(dsl: &Value) -> bool {
             INDEX_FIELD => true,
             "query" | "default_field" if value.is_string() => says(value),
             "fields" => says(value) || value.as_array().is_some_and(|names| names.iter().any(says)),
-            _ => asks_index_name(value),
+            _ => is_inside(key, value, asks_index_name) || asks_index_name(value),
         }),
         Value::Array(items) => items.iter().any(asks_index_name),
         _ => false,

@@ -12,6 +12,7 @@ use tantivy::query::{BooleanQuery, ConstScorer, EnableScoring, Explanation, Quer
 use tantivy::{DocId, DocSet, Score, SeekDangerResult, SegmentReader, TERMINATED, Term};
 
 use super::constant::{ConstantQuery, no_match, unscored};
+use super::covering::CoveringQuery;
 use super::functions::FunctionScoreQuery;
 use super::options::{Options, illegal, on_shard, token, unreadable};
 use super::word_stats::{Words, WordsHere};
@@ -21,7 +22,7 @@ use crate::together::{Choice, Together};
 
 /// What running a script on a document costs, compared to finding the
 /// document in a list.
-const COST: u64 = 1000;
+pub(super) const COST: u64 = 1000;
 
 fn malformed(reason: String) -> Error {
     Problem::bad("x_content_parse_exception", reason).into()
@@ -33,7 +34,7 @@ fn uncreated(why: Problem) -> Error {
 }
 
 impl Building<'_> {
-    fn compiled(&self, asked: Asked, context: Context) -> Result<Ready> {
+    pub(super) fn compiled(&self, asked: Asked, context: Context) -> Result<Ready> {
         Ready::new(asked, context, &self.index.fields, self.occasion).map_err(uncreated)
     }
 
@@ -102,6 +103,8 @@ pub(super) fn asks_script(query: &dyn Query) -> bool {
     } else if let Some(query) = query.downcast_ref::<ScriptScoreQuery>() {
         query.min_score.is_some() || asks_script(query.inner())
     } else if let Some(query) = query.downcast_ref::<FunctionScoreQuery>() {
+        query.asks_script()
+    } else if let Some(query) = query.downcast_ref::<CoveringQuery>() {
         query.asks_script()
     } else {
         query.is::<ScriptQuery>()

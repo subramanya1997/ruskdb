@@ -13,6 +13,7 @@ use crate::geo::WithinQuery;
 use crate::knn::{NearestQuery, VectorQuery};
 use crate::phrase::PrunedPhraseQuery;
 use crate::query::constant::ConstantQuery;
+use crate::query::covering::CoveringQuery;
 use crate::query::functions::FunctionScoreQuery;
 use crate::query::pattern::PatternQuery;
 use crate::query::positions_text;
@@ -213,6 +214,11 @@ fn with_parts(query: &dyn Query, schema: &Schema) -> Described {
         let texts = joined(query.each().map(|clause| describe(clause, schema)), " | ");
         let share = if query.share() > 0.0 { format!("~{:?}", query.share()) } else { String::new() };
         return Described::new("DisjunctionMaxQuery", format!("({texts}){share}"));
+    }
+    if let Some(query) = query.downcast_ref::<CoveringQuery>() {
+        let texts = joined(query.each().map(|clause| describe(clause, schema)), ", ");
+        let text = format!("CoveringQuery(queries=[{texts}], minimumNumberMatch={})", query.least());
+        return Described::new("CoveringQuery", text);
     }
     if let Some(query) = query.downcast_ref::<SameWordQuery>() {
         let terms: Vec<String> = query.terms().iter().map(|word| term(word, schema)).collect();
