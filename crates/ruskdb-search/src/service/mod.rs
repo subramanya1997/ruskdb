@@ -164,6 +164,9 @@ struct Numbers {
 /// The state of an index and the views of its splits.
 type LiveSplits = (String, Arc<std::collections::HashSet<String>>);
 
+/// What queries on an index need, and the manifest it was last used for.
+type KnownContext = (Weak<Manifest>, Arc<QueryContext>);
+
 /// Identifies the state of an index of a given name: which index of that
 /// name it is, and its version.
 fn state_of(manifest: &Manifest) -> String {
@@ -180,8 +183,7 @@ struct Inner {
     /// Views of live splits per index as of the manifest version last seen, to
     /// close readers of splits that have been merged away.
     live: Mutex<HashMap<String, LiveSplits>>,
-    /// With the manifest each was last used for.
-    contexts: Mutex<HashMap<String, (Weak<Manifest>, Arc<QueryContext>)>>,
+    contexts: Mutex<HashMap<String, KnownContext>>,
     /// Aggregations over all of a split, by (view, aggregations).
     whole_aggs: moka::sync::Cache<(String, String), Arc<Vec<aggs::Partial>>>,
     /// Turns at the cores, see `SearchConfig::max_concurrent_searches`.

@@ -18,6 +18,7 @@ pub(crate) struct Counter {
 }
 
 /// Where values come from.
+#[allow(clippy::large_enum_variant)] // There is one for each collector.
 enum From {
     One {
         column: Column,
