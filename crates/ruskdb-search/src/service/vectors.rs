@@ -215,7 +215,7 @@ impl SearchService {
             Some(names) => {
                 // Copies that the documents have go before what is in objects.
                 let all = ctx.levels.iter().rev().chain([&ctx]);
-                let named = |of| names.iter().flat_map(|name| matching(of, name));
+                let named = |of| names.iter().flat_map(move |name| matching(of, name));
                 all.flat_map(named).collect()
             }
             None => {

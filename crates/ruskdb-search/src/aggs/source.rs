@@ -362,6 +362,7 @@ impl Source {
             held: read,
             filler,
             format,
+            belongs: Belongs::Here,
         })
     }
 
@@ -776,7 +777,7 @@ impl Values {
     fn same(text: &str) -> Self {
         let filler = Some(Filler::Text(text.to_owned()));
         let (stored, held, format) = (Held::Word, Held::Word, Format::Plain);
-        Self { column: None, maker: None, kind: None, stored, held, filler, format }
+        Self { column: None, maker: None, kind: None, stored, held, filler, format, belongs: Belongs::Here }
     }
 
     pub fn open(&self, segment: &Segment<'_>) -> Result<Column> {

@@ -625,11 +625,9 @@ impl Fetcher {
         pool: &rayon::ThreadPool,
     ) -> Result<()> {
         if let Some(number) = self.ctx.builder.level() {
-            let level = split.levels().map(|levels| levels.level(number)).transpose()?.flatten();
-            return match level {
-                Some(level) => self.account_for(&level.stats, hits, &[], pool),
-                None => Ok(()),
-            };
+            let Some(levels) = split.levels() else { return Ok(()) };
+            let Some(level) = levels.level(number)? else { return Ok(()) };
+            return self.account_for(&level.stats, hits, &[], pool);
         }
         if self.inner.is_empty() {
             return self.account_for(split, hits, &[], pool);
