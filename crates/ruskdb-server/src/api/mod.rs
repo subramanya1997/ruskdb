@@ -41,11 +41,13 @@ mod shards;
 mod simulate;
 mod stats;
 mod stream_options;
+mod synonyms;
 mod tasks;
 mod templates;
 mod tree;
 mod update_body;
 mod vectors;
+mod written;
 
 use axum::extract::{DefaultBodyLimit, Request};
 use axum::middleware::Next;
@@ -244,6 +246,7 @@ pub fn router(node: Node) -> Router {
         )
         .merge(about_scripts())
         .merge(about_pipelines())
+        .merge(about_synonyms())
         .route("/_refresh", get(maintain::refresh_all).post(maintain::refresh_all))
         .route("/{index}/_refresh", get(maintain::refresh).post(maintain::refresh))
         .route("/_flush", get(maintain::flush_all).post(maintain::flush_all))
@@ -336,6 +339,18 @@ fn about_pipelines() -> Router<Node> {
         .route("/_ingest/_simulate", get(simulate::simulate).post(simulate::simulate))
         .route("/_ingest/{index}/_simulate", get(simulate::simulate_into).post(simulate::simulate_into))
         .route("/_info/{targets}", get(nodes::totals))
+}
+
+fn about_synonyms() -> Router<Node> {
+    Router::new()
+        .route("/_synonyms", get(synonyms::list))
+        .route("/_synonyms/{set}", get(synonyms::get).put(synonyms::put).delete(synonyms::delete))
+        .route(
+            "/_synonyms/{set}/{rule}",
+            get(synonyms::get_rule).put(synonyms::put_rule).delete(synonyms::delete_rule),
+        )
+        .route("/{index}/_reload_search_analyzers", get(synonyms::reload).post(synonyms::reload))
+        .layer(DefaultBodyLimit::max(synonyms::MAX_BODY_BYTES))
 }
 
 fn tables() -> Router<Node> {

@@ -112,7 +112,7 @@ Goal: relevance features a search product needs, all changeable without reindexi
 - [x] Query-time synonym expansion from the analyzer's synonym filter, including multi-word synonyms as phrases
 - [x] Tokens at one position (a word and its shingles or prefixes) scored as one word
 - [x] A real catalogue's Elasticsearch mapping (61 fields, 90 sub-fields, 24 analyzers) imports unchanged
-- [ ] Synonym sets stored in the bucket with a `_synonyms` API, so they change without recreating the index
+- [x] Synonym sets stored in the bucket with a `_synonyms` API, so they change without recreating the index
 - [x] The English stemmers Elasticsearch has (`light_english`, `minimal_english`, `possessive_english`, `porter2`), word for word the same; an index with a stemmed field built before this has to be loaded again
 - [x] Light stemmers and stop words of the other languages (not `dutch_kp`, `kp` and `lovins`, which are refused)
 - [x] Sub-fields that index the same words share storage; shingle and edge n-gram filters answered from positions at query time (no extra tokens indexed, so field length is not inflated either)

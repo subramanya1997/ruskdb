@@ -250,7 +250,7 @@ impl Building<'_> {
         begun: Option<usize>,
     ) -> Result<Places> {
         let field = self.index.field(name)?.0;
-        let pieces = self.pieces_of(name, text, analyzer);
+        let pieces = self.pieces_of(name, text, analyzer)?;
         let analyzer = analyzer.or(self.index.mapper.search_analyzer(name));
         let dropped = analyzer.map_or(0, |analyzer| analyzer.dropped_at_end(text));
         let steps = self.typed(field, pieces.clone(), None, false)?;

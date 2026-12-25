@@ -75,7 +75,7 @@ impl FieldUsage {
 impl SearchService {
     /// Looks through all splits of an index, but not at what they hold.
     pub async fn disk_usage(&self, manifest: &Arc<Manifest>) -> Result<DiskUsage> {
-        let ctx = self.context(manifest)?;
+        let ctx = self.context(manifest).await?;
         let mapper = ctx.builder.mapper();
         let opened = AtomicUsize::new(0);
         let mut usage = DiskUsage::default();

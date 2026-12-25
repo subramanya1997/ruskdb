@@ -681,6 +681,7 @@ impl Node {
         config.validate()?;
         settings::check_analysis(&config)?;
         ruskdb_split::DocMapper::check(&config)?;
+        ruskdb_split::DocMapper::check_analyzers(&config)?;
         self.check_aliases(&config, &design.aliases)
     }
 

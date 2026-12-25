@@ -296,7 +296,7 @@ fn check_template(config: &IndexConfig, template: &Value) -> Result<(), Problem>
             mapping: Mapping { properties: [("field".to_string(), field)].into(), ..Mapping::default() },
             ..IndexConfig::default()
         };
-        DocMapper::new(&alone).map(|_| ()).map_err(as_problem)
+        DocMapper::new(&alone).and_then(|_| DocMapper::check_analyzers(&alone)).map_err(as_problem)
     };
     // It is enough if one of them works.
     let mut why = None;

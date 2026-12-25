@@ -211,7 +211,8 @@ pub fn required_role(method: &Method, path: &str) -> Option<Role> {
                 | "_aliases"
                 | "_data_stream"
                 | "_streams"
-                | "_scripts",
+                | "_scripts"
+                | "_synonyms",
             ),
             _,
         ) => return Some(reading_or(Role::Admin)),
@@ -225,7 +226,10 @@ pub fn required_role(method: &Method, path: &str) -> Option<Role> {
         Some("_alias" | "_aliases" | "_block" | "_mapping" | "_settings") => {
             return Some(reading_or(Role::Admin));
         }
-        Some("_clone" | "_shrink" | "_split" | "_rollover") => return Some(Role::Admin),
+        // Asked for with a GET as well, it changes what searches find.
+        Some("_clone" | "_shrink" | "_split" | "_rollover" | "_reload_search_analyzers") => {
+            return Some(Role::Admin);
+        }
         _ => {}
     }
     let last = path.rsplit('/').next().unwrap_or("");
@@ -449,6 +453,9 @@ mod tests {
             (Method::POST, "/_ingest/logs/_simulate"),
             (Method::GET, "/_ingest/processor/grok"),
             (Method::GET, "/_info/ingest"),
+            (Method::GET, "/_synonyms"),
+            (Method::GET, "/_synonyms/a"),
+            (Method::GET, "/_synonyms/_bulk/_forcemerge"),
             (Method::POST, "/_index_template/_simulate/a"),
             (Method::POST, "/_index_template/_simulate_index/a"),
         ] {
@@ -535,6 +542,12 @@ mod tests {
             (Method::PUT, "/logs/_split/a"),
             (Method::POST, "/logs/_rollover"),
             (Method::POST, "/logs/_rollover/_count"),
+            (Method::PUT, "/_synonyms/a"),
+            (Method::PUT, "/_synonyms/_search"),
+            (Method::PUT, "/_synonyms/a/_bulk"),
+            (Method::DELETE, "/_synonyms/_doc/1"),
+            (Method::GET, "/logs/_reload_search_analyzers"),
+            (Method::POST, "/logs/_reload_search_analyzers"),
         ] {
             assert_eq!(role(method.clone(), path), Some(Role::Admin), "{method} {path}");
         }

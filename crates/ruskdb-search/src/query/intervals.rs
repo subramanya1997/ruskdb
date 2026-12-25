@@ -748,7 +748,7 @@ impl Building<'_> {
                 let analyzer = self.named_analyzer(&options)?;
                 let found = match self.field_of(name, &options)? {
                     Some((name, field)) => {
-                        let pieces = self.pieces_of(&name, &text, analyzer.as_ref());
+                        let pieces = self.pieces_of(&name, &text, analyzer.as_ref())?;
                         Some(self.combined(self.of_text(field, pieces)?, gaps, ordered)?)
                     }
                     None => None,

@@ -179,20 +179,28 @@ impl Metastore {
     /// The ids of the splits and lists that pins keep. Removes pins that
     /// have ended.
     pub async fn pinned(&self, index: &str, uuid: &str) -> Result<HashSet<String>> {
-        let (ended, live): (Vec<Found>, Vec<Found>) =
-            self.pins(index).await?.into_iter().partition(Found::has_ended);
-        let versions: BTreeSet<u64> = live.iter().map(|pin| pin.version).collect();
         let mut kept = HashSet::new();
-        for version in versions {
-            // Of an index that had the name before, if there is none.
-            let Some(manifest) = self.manifest_at(index, uuid, version).await? else { continue };
+        for manifest in self.held(index, uuid).await? {
             for split in &manifest.splits {
                 kept.insert(split.id.clone());
                 kept.extend(split.lists().cloned());
             }
         }
-        self.remove(ended).await?;
         Ok(kept)
+    }
+
+    /// The versions of an index that pins keep. Removes pins that have ended.
+    pub(crate) async fn held(&self, index: &str, uuid: &str) -> Result<Vec<Arc<Manifest>>> {
+        let (ended, live): (Vec<Found>, Vec<Found>) =
+            self.pins(index).await?.into_iter().partition(Found::has_ended);
+        let versions: BTreeSet<u64> = live.iter().map(|pin| pin.version).collect();
+        let mut held = Vec::new();
+        for version in versions {
+            // None if it was of an index that had the name before.
+            held.extend(self.manifest_at(index, uuid, version).await?);
+        }
+        self.remove(ended).await?;
+        Ok(held)
     }
 }
 

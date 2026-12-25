@@ -1,9 +1,10 @@
 use ruskdb_common::AnalysisConfig;
 use serde_json::{Value, json};
 
-use crate::{Custom, GramLimits, Limits, Piece, Registry};
+use crate::{Custom, GramLimits, Limits, Piece, Registry, SynonymSets};
 
 mod reference;
+mod synonyms;
 
 fn registry(analysis: serde_json::Value) -> Registry {
     let config: AnalysisConfig = serde_json::from_value(analysis).unwrap();
@@ -130,7 +131,7 @@ fn synonyms_expand_queries_only() {
     let phrase =
         |words: &[&str]| words.iter().enumerate().map(|(i, w)| (i, w.to_string())).collect::<Vec<_>>();
     assert_eq!(
-        search.analyze_query("brass Push Fit vlv"),
+        search.analyze_query("brass Push Fit vlv", 100).unwrap(),
         [
             Piece::Word { position: 0, text: "brass".into() },
             Piece::Any {
@@ -146,7 +147,7 @@ fn synonyms_expand_queries_only() {
         ]
     );
     // The longest rule wins.
-    assert!(matches!(&search.analyze_query("push to connect")[..], [Piece::Any { .. }]));
+    assert!(matches!(&search.analyze_query("push to connect", 100).unwrap()[..], [Piece::Any { .. }]));
 }
 
 #[test]
@@ -275,7 +276,7 @@ fn custom(r: &Registry, tokenizer: &str, filters: Value) -> Result<crate::Analyz
 
 #[test]
 fn several_values_and_every_step() {
-    let r = Registry::global();
+    let r = Registry::global(SynonymSets::default());
     let analyzer =
         custom(&r, "whitespace", json!(["lowercase", { "type": "stop", "stopwords": ["b"] }])).unwrap();
     let texts = ["A b".to_string(), "C".to_string()];
@@ -310,8 +311,8 @@ fn several_values_and_every_step() {
 /// A short request must not be able to use up the memory of a node.
 #[test]
 fn a_flood_of_tokens_is_refused() {
-    let r = Registry::for_requests(&AnalysisConfig::default(), GramLimits { ngram: 100_000, shingle: 3 })
-        .unwrap();
+    let limits = GramLimits { ngram: 100_000, shingle: 3 };
+    let r = Registry::for_requests(&AnalysisConfig::default(), limits, SynonymSets::default());
     let grams = json!([{ "type": "ngram", "min_gram": 1, "max_gram": 100_000 }]);
     let analyzer = custom(&r, "keyword", grams).unwrap();
     let limits = Limits { tokens: usize::MAX, chars: usize::MAX };
@@ -321,7 +322,7 @@ fn a_flood_of_tokens_is_refused() {
 
 #[test]
 fn scripts() {
-    let r = Registry::global();
+    let r = Registry::global(SynonymSets::default());
     let kept = |script: &str, text: &str| -> Result<String, String> {
         let filter = json!([{ "type": "predicate_token_filter", "script": { "source": script } }]);
         let analyzer = custom(&r, "standard", filter).map_err(|e| e.to_string())?;
@@ -441,7 +442,7 @@ fn parts_of_words() {
 /// Markup that is not finished.
 #[test]
 fn broken_html() {
-    let r = Registry::global();
+    let r = Registry::global(SynonymSets::default());
     let filters = [json!("html_strip")];
     let definition = Custom { tokenizer: Some(&json!("keyword")), char_filters: &filters, filters: &[] };
     let analyzer = r.custom(&definition).unwrap();
@@ -462,7 +463,7 @@ fn broken_html() {
 /// do so again and again.
 #[test]
 fn long_texts_take_no_ages() {
-    let r = Registry::global();
+    let r = Registry::global(SynonymSets::default());
     let tokens = |tokenizer: &str, char_filters: &[Value], text: String| {
         let tokenizer = json!(tokenizer);
         let definition = Custom { tokenizer: Some(&tokenizer), char_filters, filters: &[] };

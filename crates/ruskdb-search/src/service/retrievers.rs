@@ -425,7 +425,7 @@ impl Course<'_> {
         let mut fields: HashMap<usize, Option<(Arc<str>, usize)>> = HashMap::new();
         for place in &best {
             if let Entry::Vacant(unknown) = fields.entry(place.part) {
-                unknown.insert(self.field(asked, &self.parts[place.part])?);
+                unknown.insert(self.field(asked, &self.parts[place.part]).await?);
             }
         }
         let field = |place: &Place| fields.get(&place.part)?.clone();
@@ -480,8 +480,8 @@ impl Course<'_> {
 
     /// The field of an index with the vectors to compare, and how many
     /// numbers they have. `None` if there are none.
-    fn field(&self, asked: &Diversify, part: &Part) -> Result<Option<(Arc<str>, usize)>> {
-        let ctx = self.service.context(&part.manifest)?;
+    async fn field(&self, asked: &Diversify, part: &Part) -> Result<Option<(Arc<str>, usize)>> {
+        let ctx = self.service.context(&part.manifest).await?;
         let mapper = ctx.builder.mapper();
         if let Some(field) = mapper.vector(&asked.field) {
             // Bits are taken as numbers of eight each.

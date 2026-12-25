@@ -36,7 +36,7 @@ impl SearchService {
         let Some(part) = parts.first() else { return Ok(()) };
         let looked_up = self.body_looked_up(query, scope.expand).await?;
         let query = looked_up.as_ref().unwrap_or(query);
-        let ctx = self.context(&part.manifest)?;
+        let ctx = self.context(&part.manifest).await?;
         let scripts = self.scripts_if(calls_stored_scripts(query)).await?;
         let occasion = Occasion { scripts, nearest: Clauses::Unasked, ..Occasion::now() };
         match ctx.builder.build_on(query, &occasion).map_err(Stop::of_query) {
@@ -69,7 +69,7 @@ impl SearchService {
         let scripts = self.scripts_if(may_call).await?;
         let mut validated = Vec::with_capacity(parts.len());
         for part in parts {
-            let ctx = self.context(&part.manifest)?;
+            let ctx = self.context(&part.manifest).await?;
             let whole = part
                 .filter
                 .as_ref()

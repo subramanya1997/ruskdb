@@ -3,7 +3,7 @@
 //! Nodes do not know each other, so what is told here about nodes is always
 //! about the one that answers.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use axum::Json;
@@ -11,6 +11,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
+use ruskdb_analysis::SynonymSources;
 use ruskdb_common::{DenseVector, Error, FieldMapping, Problem, Result};
 use ruskdb_metastore::names::aliases_of;
 use ruskdb_metastore::{Expand, Manifest, now_ms};
@@ -115,7 +116,7 @@ impl Waits {
 struct Health {
     /// The indexes that can be used, and how many replicas they say they have.
     active: Vec<(String, u64)>,
-    /// Those whose manifest is damaged.
+    /// Those that cannot, most likely because their manifest is damaged.
     broken: Vec<String>,
     /// Whether an index that was named does not exist.
     missing: bool,
@@ -123,11 +124,11 @@ struct Health {
 
 impl Health {
     async fn look(node: &Node, expression: &str, expand: &Expand) -> Result<Self> {
-        let (found, broken, missing) = match node.survey(expression, expand).await {
+        let (found, broken, missing) = match node.survey_shards(expression, expand).await {
             Ok((found, broken)) => (found, broken, false),
             Err(Error::NotFound(_)) => {
                 let there = Expand { ignore_unavailable: true, allow_no_indices: true, ..*expand };
-                let (found, broken) = node.survey(expression, &there).await?;
+                let (found, broken) = node.survey_shards(expression, &there).await?;
                 (found, broken, true)
             }
             Err(error) => return Err(error),
@@ -420,6 +421,9 @@ async fn state_of(node: &Node, metrics: &str, index: &str, params: &Params) -> A
     }
     let shard = |manifest: &Manifest| {
         let mut shard = routing(node);
+        if manifest.config.unusable.is_some() {
+            (shard["state"], shard["node"]) = ("UNASSIGNED".into(), Value::Null);
+        }
         shard["shard"] = 0.into();
         shard["index"] = manifest.config.name.as_str().into();
         shard
@@ -431,8 +435,9 @@ async fn state_of(node: &Node, metrics: &str, index: &str, params: &Params) -> A
         out["routing_table"] = json!({ "indices": tables.collect::<Map<_, _>>() });
     }
     if wants("routing_nodes") {
-        let shards: Vec<Value> = found.iter().map(|manifest| shard(manifest)).collect();
-        out["routing_nodes"] = json!({ "unassigned": [], "nodes": { id: shards } });
+        let shards = found.iter().map(|manifest| shard(manifest));
+        let (none, shards): (Vec<Value>, Vec<Value>) = shards.partition(|shard| shard["node"].is_null());
+        out["routing_nodes"] = json!({ "unassigned": none, "nodes": { id: shards } });
     }
     Ok(Json(out))
 }
@@ -500,6 +505,33 @@ fn describe_vectors(entry: &mut Value, fields: &[&FieldMapping]) {
         json!(count(&mut vectors.iter().map(|(_, vector)| vector.element.name().to_string())));
 }
 
+/// Where indexes have their synonyms from: how many filters or different
+/// places of each sort, and in how many indexes.
+fn describe_synonyms(all: &[SynonymSources]) -> Value {
+    let sort = |count: usize, has: &dyn Fn(&SynonymSources) -> bool| {
+        let indexes = all.iter().filter(|one| has(one)).count();
+        (indexes > 0).then(|| json!({ "count": count, "index_count": indexes }))
+    };
+    let distinct = |names: fn(&SynonymSources) -> &BTreeSet<String>| {
+        let count = all.iter().flat_map(names).collect::<BTreeSet<_>>().len();
+        sort(count, &|one| !names(one).is_empty())
+    };
+    let sorts = [
+        ("inline", sort(all.iter().map(|one| one.inline).sum(), &|one| one.inline > 0)),
+        ("paths", distinct(|one| &one.paths)),
+        ("sets", distinct(|one| &one.sets)),
+    ];
+    let sorts = sorts.into_iter().filter_map(|(name, counts)| Some((name.to_string(), counts?)));
+    let several = all.iter().map(|one| one.with_several_graphs);
+    json!({
+        "synonyms": sorts.collect::<Map<_, _>>(),
+        "multiple_synonym_graph_filters": {
+            "analyzer_count": several.clone().sum::<usize>(),
+            "index_count": several.filter(|analyzers| *analyzers > 0).count(),
+        },
+    })
+}
+
 /// `GET /_cluster/stats`.
 pub(super) async fn stats(State(node): State<Node>, Query(params): Query<Params>) -> ApiResult {
     let (found, damaged) = node.survey("*", &Expand::EVERYTHING).await?;
@@ -526,6 +558,9 @@ pub(super) async fn stats(State(node): State<Node>, Query(params): Query<Params>
     if let Some(entry) = types.iter_mut().find(|entry| entry["name"] == "dense_vector") {
         describe_vectors(entry, &leaves.iter().map(|(_, field)| *field).collect::<Vec<_>>());
     }
+    let synonyms: Vec<SynonymSources> =
+        found.iter().map(|manifest| SynonymSources::of(&manifest.config.analysis)).collect();
+    let is_well = damaged.is_empty() && found.iter().all(|manifest| manifest.config.unusable.is_none());
     let mut indices = json!({
         "count": count,
         "shards": shards,
@@ -533,6 +568,7 @@ pub(super) async fn stats(State(node): State<Node>, Query(params): Query<Params>
             "total_field_count": leaves.len(),
             "field_types": types,
         },
+        "analysis": describe_synonyms(&synonyms),
     });
     let every = Wanted::everything().describe(&all);
     for name in ["docs", "store", "fielddata", "query_cache", "completion", "segments"] {
@@ -544,7 +580,7 @@ pub(super) async fn stats(State(node): State<Node>, Query(params): Query<Params>
         "cluster_name": CLUSTER_NAME,
         "cluster_uuid": node.cluster_uuid().await,
         "timestamp": now_ms(),
-        "status": if damaged.is_empty() { "green" } else { "red" },
+        "status": if is_well { "green" } else { "red" },
         "indices": indices,
         "nodes": {
             "count": {

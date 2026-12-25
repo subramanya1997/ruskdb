@@ -116,6 +116,15 @@ impl Manifest {
         out
     }
 
+    /// Why nothing can be done with the documents of the index, if that is so.
+    pub fn unusable(&self) -> Problem {
+        let why = self.config.unusable.as_deref().unwrap_or_default();
+        let reason = format!("index [{}] cannot be used: {why}", self.config.name);
+        Problem::new(503, "no_shard_available_action_exception", reason)
+            .with("index", self.config.name.clone())
+            .with("index_uuid", self.uuid.clone())
+    }
+
     /// Refuses what cannot be done with the index: anything that has to do
     /// with documents if it is closed, and what its settings forbid.
     pub fn check(&self, access: Access) -> Result<()> {
@@ -124,6 +133,9 @@ impl Manifest {
                 .with("index_uuid", self.uuid.clone())
                 .with("index", self.config.name.clone())
                 .into());
+        }
+        if self.config.unusable.is_some() && matches!(access, Access::Read | Access::Write) {
+            return Err(self.unusable().into());
         }
         check(&self.config, access)
     }

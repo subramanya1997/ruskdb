@@ -37,7 +37,7 @@ impl SearchService {
         manifest: &Arc<Manifest>,
         field: &str,
     ) -> Result<Arc<Vocabulary>> {
-        let ctx = self.context(manifest)?;
+        let ctx = self.context(manifest).await?;
         let (tantivy_field, field_type) = ctx
             .builder
             .mapper()
@@ -106,7 +106,7 @@ impl SearchService {
         manifest.check(Access::Read)?;
         let index = target.index.as_str();
         let vocabulary = self.vocabulary(index, &manifest, field).await?;
-        let ctx = self.context(&manifest)?;
+        let ctx = self.context(&manifest).await?;
         let is_text = matches!(ctx.builder.mapper().field(field), Some((_, FieldType::Text)));
         let size = size.clamp(1, 100);
 
@@ -194,7 +194,7 @@ impl SearchService {
         started: Instant,
     ) -> Result<SearchResponse> {
         let opened = Arc::new(AtomicUsize::new(0));
-        let ctx = self.context(manifest)?;
+        let ctx = self.context(manifest).await?;
         let field = plan.field;
         let per_split: Vec<Vec<(String, u64)>> = futures::stream::iter(manifest.splits.iter().cloned())
             .map(|split| {

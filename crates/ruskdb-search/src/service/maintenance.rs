@@ -78,7 +78,7 @@ impl SearchService {
         let inner = &self.inner;
         let manifest = inner.metastore.refresh(index).await?;
         self.observe(&manifest).await;
-        let ctx = self.context(&manifest)?;
+        let ctx = self.context(&manifest).await?;
         let schema = ctx.builder.mapper().schema();
         let opened = AtomicUsize::new(0);
         let mut loaded = 0;

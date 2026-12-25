@@ -132,9 +132,11 @@ fn shards_availability(there: usize, damaged: Vec<String>) -> Indicator {
             impact: format!("Indexes that can be neither searched nor written to: [{named}]."),
             severity: 1,
             areas: &["ingest", "search"],
-            cause: "The newest manifest of these indexes, which says what they consist of, cannot be read.",
-            action: "See the log of this node for what is wrong with it. Put it back from a copy of the bucket, \
-                     or delete the index and create it anew.",
+            cause: "The newest manifest of these indexes, which says what they consist of, cannot be read, or \
+                    an analyzer cannot work with its synonyms sets.",
+            action: "Ask [/_cluster/allocation/explain] about an index for what is wrong with it. Correct the \
+                     synonyms sets and open the index again. Put a manifest back from a copy of the bucket, or \
+                     delete the index and create it anew.",
             affected: ("indices", damaged),
         }),
     }
@@ -175,7 +177,7 @@ fn disk(node: &str, disk: Option<machine::Disk>, read_only: usize) -> Indicator 
 }
 
 async fn look(node: &Node) -> Result<Vec<Indicator>> {
-    let (found, damaged) = node.survey("*", &Expand::EVERYTHING).await?;
+    let (found, damaged) = node.survey_shards("*", &Expand::EVERYTHING).await?;
     for (index, error) in &damaged {
         tracing::warn!(index, %error, "index cannot be used");
     }

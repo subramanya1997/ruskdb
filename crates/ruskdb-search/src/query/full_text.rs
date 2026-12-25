@@ -13,7 +13,6 @@ use tantivy::query::{
 };
 use tantivy::schema::{Field, IndexRecordOption};
 
-use super::Building;
 use super::automaton::{prefixes, states_of};
 use super::compound::with_beside;
 use super::constant::{ConstantQuery, everything_scored};
@@ -31,6 +30,7 @@ use super::similarity::FieldQuery;
 use super::steps::{Finder, side_by_side, steps, written_out};
 use super::telling::{BegunQuery, BestOf};
 use super::term_level::{reach_options, union};
+use super::{Building, pieces_by};
 use crate::describe::value_of;
 use crate::fuzzy::{Reach, ScoredFuzzyQuery};
 use crate::limits::{fields_named, parse_query_string};
@@ -248,9 +248,14 @@ impl Building<'_> {
     }
 
     /// The words of a text on a field, with what they may stand for.
-    pub(super) fn pieces_of(&self, name: &str, text: &str, analyzer: Option<&Analyzer>) -> Vec<Piece> {
+    pub(super) fn pieces_of(
+        &self,
+        name: &str,
+        text: &str,
+        analyzer: Option<&Analyzer>,
+    ) -> Result<Vec<Piece>> {
         match analyzer {
-            Some(analyzer) => analyzer.analyze_query(text),
+            Some(analyzer) => pieces_by(analyzer, text),
             None => self.index.pieces(name, text),
         }
     }
@@ -405,7 +410,7 @@ impl Building<'_> {
         matching: &Matching<'_>,
     ) -> Result<Found> {
         let text = scalar_text(value)?;
-        let steps = steps(self.pieces_of(name, &text, matching.analyzer.as_ref()));
+        let steps = steps(self.pieces_of(name, &text, matching.analyzer.as_ref())?);
         let index_expansion = self.index.mapper.index_expansion(name);
         let search_expansion = match &matching.analyzer {
             Some(analyzer) => analyzer.expansion(),
@@ -596,7 +601,7 @@ impl Building<'_> {
             let phrase = self.phrase_of_shingles(name, &text, (slop, begun), analyzer, how)?;
             return Ok(phrase.unwrap_or_else(|| self.nothing_typed(all_if_empty)));
         }
-        let pieces = self.pieces_of(name, &text, analyzer);
+        let pieces = self.pieces_of(name, &text, analyzer)?;
         let typed = self.typed(field, pieces.clone(), begun, false)?;
         let plain = typed.iter().all(|step| step.length == 1 && step.ways.len() == 1);
         if (typed.len() > 1 || !plain) && !self.index.has_positions(field) {
