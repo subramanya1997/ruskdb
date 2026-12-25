@@ -16,7 +16,7 @@ async fn create(cluster: &TestCluster, docs: &[Value]) -> Vec<ItemResult> {
     let inputs = docs.iter().map(|doc| {
         let mut doc = doc.clone();
         let id = doc.as_object_mut().unwrap().remove("_id").unwrap().as_str().unwrap().to_string();
-        DocInput { id: Some(id), raw: doc.to_string(), action: Action::Create }
+        DocInput { id: Some(id), raw: doc.to_string(), action: Action::Create, ..Default::default() }
     });
     cluster.ingest.ingest("logs", PreparedBatch::new(&mapper, inputs.collect::<Vec<_>>())).await.unwrap()
 }
@@ -106,7 +106,7 @@ async fn creating_and_replacing_one_id_in_one_batch() {
         let mut doc = doc(id, status);
         doc.as_object_mut().unwrap().remove("_id");
         let action = if create { Action::Create } else { Action::Index };
-        DocInput { id: Some(id.into()), raw: doc.to_string(), action }
+        DocInput { id: Some(id.into()), raw: doc.to_string(), action, ..Default::default() }
     };
     let inputs = vec![
         input("old", 2, true),
@@ -355,7 +355,9 @@ async fn documents_for_a_deleted_index_never_reach_the_next_one() {
 async fn documents_are_prepared_again_for_a_recreated_index() {
     let a = TestCluster::new();
     let b = TestCluster::on(a.storage.clone(), |_| {});
-    let input = |raw: &str| vec![DocInput { id: Some("x".into()), raw: raw.into(), action: Action::Create }];
+    let input = |raw: &str| {
+        vec![DocInput { id: Some("x".into()), raw: raw.into(), action: Action::Create, ..Default::default() }]
+    };
     a.create_index(logs_config("logs")).await;
     a.ingest.write("logs", input(r#"{"status": 1}"#)).await.unwrap();
     b.metastore.delete_index("logs").await.unwrap();

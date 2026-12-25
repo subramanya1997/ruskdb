@@ -13,16 +13,16 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use futures::StreamExt;
-use ruskdb_common::{Error, Result};
+use ruskdb_common::{Error, Problem, Result};
 use ruskdb_metastore::{
-    DeletesMeta, MAX_COMMIT_ATTEMPTS, Manifest, Metastore, RetiredSplit, SplitMeta, deletes_key, now_ms,
-    outrun, split_key,
+    DeletesMeta, MAX_COMMIT_ATTEMPTS, Manifest, Metastore, RetiredSplit, SplitMeta, VersionsMeta,
+    deletes_key, now_ms, outrun, split_key,
 };
-use ruskdb_split::DeletedDocs;
+use ruskdb_split::{DeletedDocs, Versions};
 use ruskdb_storage::Storage;
 use tantivy::DocId;
 
-use crate::ids::{Found, SplitLookup};
+use crate::ids::{At, Found, SplitLookup};
 
 /// Splits looked into, and lists of deleted documents written, at once.
 const REQUESTS_AT_ONCE: usize = 8;
@@ -38,6 +38,21 @@ pub(crate) fn recreated(index: &str) -> Error {
         "index [{index}] was deleted or recreated while the documents were on their way"
     ))
 }
+
+/// The error for an operation that was only to be carried out on another
+/// document, or version of it, than there is.
+pub fn conflict(index: &str, uuid: &str, id: &str, why: impl std::fmt::Display) -> Error {
+    let reason = format!("[{id}]: version conflict, {why}");
+    in_index(Problem::new(409, "version_conflict_engine_exception", reason), index, uuid)
+}
+
+/// Adds which index it is about.
+pub(crate) fn in_index(problem: Problem, index: &str, uuid: &str) -> Error {
+    problem.with("index_uuid", uuid).with("shard", "0").with("index", index).into()
+}
+
+/// Runs of versions up to this many are written into the manifest itself.
+const FEW_VERSIONS: usize = 16;
 
 /// Why a split did not become part of the index.
 #[derive(Debug)]
@@ -57,6 +72,41 @@ pub(crate) struct Place {
     pub doc: DocId,
 }
 
+/// What has to be so for anything to be done about an id.
+pub(crate) struct Expected {
+    /// The live documents are these, sorted. For an id that may only be
+    /// created that is none at all.
+    pub places: Vec<Place>,
+    /// This is the version of the deletion that is remembered, if that
+    /// matters.
+    pub deleted_version: Option<Option<u64>>,
+}
+
+/// What a commit leaves of an id.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Change {
+    /// Which operation of the commit wrote the document it leaves. `None` if
+    /// it leaves none.
+    pub place: Option<u64>,
+    pub version: NewVersion,
+    /// A deletion is remembered although there was no document before.
+    pub remember: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum NewVersion {
+    /// That of the document there was, or of its deletion, and this many
+    /// more: the first if there was no document, the second if there was.
+    Later([u64; 2]),
+    Exactly(u64),
+}
+
+impl Default for NewVersion {
+    fn default() -> Self {
+        Self::Later([0, 0])
+    }
+}
+
 /// What a commit does to the documents it names, other than those whose ids
 /// were generated. The documents that have one of these ids are deleted; the
 /// new ones are in the split, if there are any.
@@ -64,22 +114,25 @@ pub(crate) struct Place {
 pub(crate) struct WrittenIds {
     /// Sorted.
     pub ids: Arc<Vec<String>>,
-    /// Ids whose live documents have to be these, sorted. If they are not,
-    /// nothing is done about that id. For one that may only be created that is
-    /// none at all.
-    pub expected: HashMap<String, Vec<Place>>,
-    /// Ids whose documents are left alone, so that only what is expected of
-    /// them matters.
-    pub kept: HashSet<String>,
+    pub expected: HashMap<String, Expected>,
+    /// What is left of each id. Those that are missing here are left alone, so
+    /// that only what is expected of them matters.
+    pub changes: HashMap<String, Change>,
+    /// How many operations the commit carries out. Each has a sequence number.
+    pub operations: u64,
 }
 
 /// What came of a commit.
 #[derive(Default)]
 pub(crate) struct Published {
-    /// Those of the ids that had a live document before.
-    pub existed: HashSet<String>,
+    /// Those of the ids that had a live document before, with its version.
+    pub existed: HashMap<String, u64>,
+    /// Versions of the deletions that are remembered of the others.
+    pub deleted_versions: HashMap<String, u64>,
     /// Those that were not as expected.
     pub refused: HashSet<String>,
+    /// The sequence number of the first operation.
+    pub first_seq_no: u64,
     /// False if there was nothing to change. The index was then as described
     /// at some moment during the call.
     pub changed: bool,
@@ -117,12 +170,13 @@ impl Publisher<'_> {
         split: Option<&SplitMeta>,
         written: &WrittenIds,
         mut found: HashMap<String, Found>,
-        uploaded: &mut Vec<DeletesMeta>,
+        uploaded: &mut Vec<String>,
         uncertain: &mut bool,
     ) -> Result<(Arc<Manifest>, Published)> {
         // Lists by the state of the split they were made from, so that an
         // unrelated commit in between does not mean writing them again.
         let mut lists: HashMap<String, (Arc<DeletedDocs>, DeletesMeta)> = HashMap::new();
+        let mut listed: Option<(Versions, VersionsMeta)> = None;
         let mut published = Published::default();
         let mut base = self.metastore.manifest(self.index, KNOWN_FOR).await?;
         'attempts: for attempt in 0..MAX_COMMIT_ATTEMPTS {
@@ -137,7 +191,7 @@ impl Publisher<'_> {
             // A write can go through and still be reported as lost, when the
             // reply is and the request is repeated. Then what it brought is
             // there: the split, or the lists of what was deleted.
-            let mut brought = split.map(|s| &s.id).into_iter().chain(uploaded.iter().map(|list| &list.id));
+            let mut brought = split.map(|s| &s.id).into_iter().chain(uploaded.iter());
             if attempt > 0 && brought.any(|id| base.refers_to(id)) {
                 return Ok((base, published));
             }
@@ -145,21 +199,19 @@ impl Publisher<'_> {
             self.look_up(&base, &written.ids, &mut found).await?;
             let Some(deleted) = self.deleted_of(&base, &found).await? else { continue 'attempts };
             published = Published::default();
-            published.refused = written.refused(&found, &deleted);
+            published.refused = written.refused(&base, &found, &deleted);
             let mut next = (*base).clone();
             let mut changed = Vec::new();
             for (current, before) in &deleted {
                 let mut after = (**before).clone();
                 for (id, docs) in &found[&current.id] {
-                    let mut live =
-                        docs.iter().filter(|(segment, doc)| !before.contains(segment, *doc)).peekable();
-                    if live.peek().is_none() {
-                        continue;
-                    }
-                    published.existed.insert(id.clone());
-                    if !published.refused.contains(id) && !written.kept.contains(id) {
-                        live.for_each(|(segment, doc)| {
-                            after.insert(segment, *doc);
+                    let live = docs.iter().filter(|at| !before.contains(&at.segment, at.doc));
+                    let Some(version) = live.clone().map(|at| at.version).max() else { continue };
+                    let newest = published.existed.entry(id.clone()).or_insert(version);
+                    *newest = version.max(*newest);
+                    if !published.refused.contains(id) && written.changes.contains_key(id) {
+                        live.for_each(|at| {
+                            after.insert(&at.segment, at.doc);
                         });
                     }
                 }
@@ -167,12 +219,19 @@ impl Publisher<'_> {
                     changed.push((*current, Arc::new(after)));
                 }
             }
-            if split.is_none() && changed.is_empty() {
+            if !base.tombstones.is_empty() {
+                let others = written.ids.iter().filter(|id| !published.existed.contains_key(*id));
+                let versions = others.filter_map(|id| Some((id.clone(), base.deleted_version(id)?)));
+                published.deleted_versions = versions.collect();
+            }
+            let (versions, tombstones) = written.versions(&published);
+            if split.is_none() && changed.is_empty() && tombstones.is_empty() {
                 // Winning the race is what shows that the manifest was
                 // current. Without one, that has to be asked.
                 if self.is_outdated(&base).await? {
                     continue 'attempts;
                 }
+                published.first_seq_no = next.take_seq_nos(0);
                 return Ok((base, published));
             }
             let new = changed.iter().filter(|(split, deleted)| {
@@ -188,7 +247,7 @@ impl Publisher<'_> {
             while let Some((view, deleted, list)) = writing.next().await {
                 match list {
                     Ok(list) => {
-                        uploaded.push(list.clone());
+                        uploaded.push(list.id.clone());
                         lists.insert(view, (deleted, list));
                     }
                     Err(e) => failed = Some(e),
@@ -202,9 +261,38 @@ impl Publisher<'_> {
                     set_deletes(&mut next, &current.id, list.clone());
                 }
             }
-            if let Some(split) = split {
-                self.add(&mut next, split, &published.refused, uploaded).await?;
+            let own = match split {
+                Some(split) => self.less(split, &published.refused, uploaded).await?,
+                None => None,
+            };
+            // Operations that were all refused do not count.
+            let any = own.is_some() || !changed.is_empty() || !tombstones.is_empty();
+            published.first_seq_no = next.take_seq_nos(if any { written.operations } else { 0 });
+            match (own, split) {
+                (Some(mut own), _) => {
+                    own.first_seq_no = published.first_seq_no;
+                    if !versions.is_empty() {
+                        let known = listed.take().filter(|(before, _)| *before == versions);
+                        let meta = match known {
+                            Some((_, meta)) => meta,
+                            None => self.write_versions(&versions, uploaded).await?,
+                        };
+                        own.versions = Some(meta.clone());
+                        listed = Some((versions, meta));
+                    }
+                    next.splits.push(own);
+                }
+                // Every document was refused. Listing the split as retired
+                // gets its object removed.
+                (None, Some(split)) => {
+                    next.retired.push(RetiredSplit { id: split.id.clone(), retired_at_ms: now_ms() });
+                }
+                (None, None) => {}
             }
+            next.remember_deleted(tombstones, |id| {
+                let writes = written.changes.get(id).is_some_and(|change| change.place.is_some());
+                writes && !published.refused.contains(id)
+            });
             published.changed = true;
             *uncertain = true;
             if let Some(committed) = self.metastore.try_commit(&base, next).await? {
@@ -214,39 +302,43 @@ impl Publisher<'_> {
         Err(outrun(self.index))
     }
 
-    /// Lists a new split, less its documents with one of the `refused` ids.
-    async fn add(
+    /// Stores the versions of a new split's documents where there is room.
+    async fn write_versions(&self, versions: &Versions, uploaded: &mut Vec<String>) -> Result<VersionsMeta> {
+        if versions.runs().len() <= FEW_VERSIONS {
+            return Ok(VersionsMeta::Few(versions.runs().to_vec()));
+        }
+        let id = self.metastore.write_list(self.index, Bytes::from(versions.to_bytes())).await?;
+        uploaded.push(id.clone());
+        Ok(VersionsMeta::Listed(id))
+    }
+
+    /// A new split less its documents with one of the `refused` ids. `None`
+    /// if that leaves nothing.
+    async fn less(
         &self,
-        manifest: &mut Manifest,
         split: &SplitMeta,
         refused: &HashSet<String>,
-        uploaded: &mut Vec<DeletesMeta>,
-    ) -> Result<()> {
+        uploaded: &mut Vec<String>,
+    ) -> Result<Option<SplitMeta>> {
         let mut own = split.clone();
         if !refused.is_empty() {
             let mut refused: Vec<String> = refused.iter().cloned().collect();
             refused.sort_unstable();
             let mut dropped = DeletedDocs::default();
-            for (segment, doc) in
-                self.lookup.find(self.index, split, Arc::new(refused)).await?.into_values().flatten()
-            {
-                dropped.insert(&segment, doc);
+            for at in self.lookup.find(self.index, split, Arc::new(refused)).await?.into_values().flatten() {
+                dropped.insert(&at.segment, at.doc);
             }
+            // It was opened before it is known which numbers its documents
+            // come to have.
+            self.lookup.forget(std::slice::from_ref(split)).await;
             own.num_docs -= dropped.len();
             if own.num_docs > 0 && !dropped.is_empty() {
                 let list = self.upload(Arc::new(dropped)).await?;
-                uploaded.push(list.clone());
+                uploaded.push(list.id.clone());
                 own.deletes = Some(list);
             }
         }
-        if own.num_docs > 0 {
-            manifest.splits.push(own);
-        } else {
-            // Every document was refused. Listing the split as retired
-            // gets its object removed.
-            manifest.retired.push(RetiredSplit { id: split.id.clone(), retired_at_ms: now_ms() });
-        }
-        Ok(())
+        Ok((own.num_docs > 0).then_some(own))
     }
 
     /// The splits something was `found` in, with what is deleted of them
@@ -293,7 +385,7 @@ impl Publisher<'_> {
         inputs: &[SplitMeta],
         before: &[Arc<DeletedDocs>],
         output: &SplitMeta,
-        uploaded: &mut Vec<DeletesMeta>,
+        uploaded: &mut Vec<String>,
         uncertain: &mut bool,
     ) -> Result<Arc<Manifest>> {
         let mut base = self.metastore.manifest(self.index, KNOWN_FOR).await?;
@@ -332,8 +424,8 @@ impl Publisher<'_> {
                 ids.dedup();
                 let mut dropped = DeletedDocs::default();
                 let found = self.lookup.find(self.index, &output, Arc::new(ids)).await?;
-                for (segment, doc) in found.into_values().flatten() {
-                    dropped.insert(&segment, doc);
+                for at in found.into_values().flatten() {
+                    dropped.insert(&at.segment, at.doc);
                 }
                 // A replacement deletes every document of its id, so there
                 // must be as many here as were deleted from the inputs.
@@ -345,7 +437,7 @@ impl Publisher<'_> {
                 }
                 output.num_docs -= dropped.len();
                 let list = self.upload(Arc::new(dropped)).await?;
-                uploaded.push(list.clone());
+                uploaded.push(list.id.clone());
                 output.deletes = Some(list);
             }
             let mut next = (*base).clone();
@@ -375,12 +467,12 @@ impl Publisher<'_> {
 
     /// Removes lists written for attempts that lost the race, given the
     /// manifest that won, if one did.
-    async fn discard_unused(&self, uploaded: &[DeletesMeta], manifest: Option<&Manifest>, uncertain: bool) {
+    async fn discard_unused(&self, uploaded: &[String], manifest: Option<&Manifest>, uncertain: bool) {
         if manifest.is_none() && uncertain {
             return;
         }
-        for list in uploaded.iter().filter(|list| !manifest.is_some_and(|m| m.refers_to(&list.id))) {
-            let _ = self.storage.delete(&deletes_key(self.index, &list.id)).await;
+        for list in uploaded.iter().filter(|list| !manifest.is_some_and(|m| m.refers_to(list))) {
+            let _ = self.storage.delete(&deletes_key(self.index, list)).await;
         }
     }
 
@@ -448,7 +540,7 @@ pub(crate) fn live_places<'a>(
     let mut live: HashMap<&str, Vec<Place>> = HashMap::new();
     for (split, deleted) in deleted {
         for (id, docs) in found.get(&split.id).into_iter().flatten().filter(|(id, _)| wanted(id)) {
-            for (segment, doc) in docs.iter().filter(|(segment, doc)| !deleted.contains(segment, *doc)) {
+            for At { segment, doc, .. } in docs.iter().filter(|at| !deleted.contains(&at.segment, at.doc)) {
                 let place = Place { split: split.id.clone(), segment: segment.clone(), doc: *doc };
                 live.entry(id).or_default().push(place);
             }
@@ -459,9 +551,36 @@ pub(crate) fn live_places<'a>(
 }
 
 impl WrittenIds {
-    /// The ids whose live documents are not the expected ones.
+    /// Which versions the documents of the split come to have, by place, and
+    /// the deletions to remember, with theirs.
+    fn versions(&self, published: &Published) -> (Versions, Vec<(String, u64)>) {
+        let (mut others, mut tombstones) = (Vec::new(), Vec::new());
+        for (id, change) in &self.changes {
+            if published.refused.contains(id) {
+                continue;
+            }
+            let existed = published.existed.get(id);
+            let before = existed.or_else(|| published.deleted_versions.get(id)).copied().unwrap_or(0);
+            let version = match change.version {
+                NewVersion::Exactly(version) => version,
+                NewVersion::Later(more) => before.saturating_add(more[usize::from(existed.is_some())]),
+            };
+            match change.place {
+                Some(place) if version != 1 => others.push((place, version)),
+                None if existed.is_some() || change.remember => tombstones.push((id.clone(), version)),
+                _ => {}
+            }
+        }
+        others.sort_unstable();
+        let mut versions = Versions::default();
+        others.into_iter().for_each(|(place, version)| versions.push(place, version));
+        (versions, tombstones)
+    }
+
+    /// The ids of which something else is so than expected.
     fn refused(
         &self,
+        manifest: &Manifest,
         found: &HashMap<String, Found>,
         deleted: &[(&SplitMeta, Arc<DeletedDocs>)],
     ) -> HashSet<String> {
@@ -469,9 +588,11 @@ impl WrittenIds {
             return HashSet::new();
         }
         let live = live_places(found, deleted, |id| self.expected.contains_key(id));
-        let as_expected =
-            |id: &str, places: &Vec<Place>| live.get(id).map_or(places.is_empty(), |live| live == places);
-        let others = self.expected.iter().filter(|(id, places)| !as_expected(id, places));
+        let as_expected = |id: &str, expected: &Expected| {
+            live.get(id).map_or(expected.places.is_empty(), |live| *live == expected.places)
+                && expected.deleted_version.is_none_or(|version| version == manifest.deleted_version(id))
+        };
+        let others = self.expected.iter().filter(|(id, expected)| !as_expected(id, expected));
         others.map(|(id, _)| id.clone()).collect()
     }
 }
@@ -496,7 +617,6 @@ fn set_deletes(manifest: &mut Manifest, split_id: &str, list: DeletesMeta) {
 /// Lists the objects of a split no longer in use for removal.
 pub(crate) fn retire(manifest: &mut Manifest, split: &SplitMeta, retired_at_ms: u64) {
     manifest.retired.push(RetiredSplit { id: split.id.clone(), retired_at_ms });
-    if let Some(deletes) = &split.deletes {
-        manifest.retired_deletes.push(RetiredSplit { id: deletes.id.clone(), retired_at_ms });
-    }
+    let lists = split.lists().map(|id| RetiredSplit { id: id.clone(), retired_at_ms });
+    manifest.retired_deletes.extend(lists);
 }

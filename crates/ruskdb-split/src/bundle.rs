@@ -20,12 +20,13 @@ use std::path::{Path, PathBuf};
 use bytes::Bytes;
 use ruskdb_common::{Error, Result};
 use serde::{Deserialize, Serialize};
-use tantivy::directory::MmapDirectory;
+use tantivy::directory::{Directory, MmapDirectory};
 use tantivy::{Index, ReloadPolicy};
 
 use crate::deletes::DeletedDocs;
 use crate::directory::RecordingDirectory;
 use crate::index_err;
+use crate::numbers::{HOT_TABLE_BYTES, table_path};
 
 pub(crate) const MAGIC: &[u8; 4] = b"RSK1";
 const FORMAT_VERSION: u32 = 1;
@@ -136,6 +137,8 @@ fn write_split(dir: &Path, out: &mut impl Write) -> Result<Layout> {
         num_docs += u64::from(segment.num_docs());
     }
     names.extend(metas.list_segment_files());
+    let tables = metas.segments.iter().map(|segment| table_path(&segment.id().uuid_string()));
+    names.extend(tables);
     names.retain(|name| dir.join(name).is_file());
     names.sort();
 
@@ -149,6 +152,10 @@ fn write_split(dir: &Path, out: &mut impl Write) -> Result<Layout> {
             }
         }
         segment.get_store_reader(1).map_err(index_err)?;
+        let table = table_path(&segment.segment_id().uuid_string());
+        if std::fs::metadata(dir.join(&table)).is_ok_and(|table| table.len() <= HOT_TABLE_BYTES) {
+            recorder.atomic_read(&table).map_err(index_err)?;
+        }
     }
     let recorded = recorder.take();
     drop(searcher);
