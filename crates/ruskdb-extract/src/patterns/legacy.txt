@@ -12,3 +12,42 @@ SYSLOGBASE %{SYSLOGTIMESTAMP:timestamp} (?:%{SYSLOGFACILITY} )?%{SYSLOGHOST:logs
 # Web servers.
 COMMONAPACHELOG %{IPORHOST:clientip} %{HTTPDUSER:ident} %{HTTPDUSER:auth} \[%{HTTPDATE:timestamp}\] "(?:%{WORD:verb} %{NOTSPACE:request}(?: HTTP/%{NUMBER:httpversion})?|%{DATA:rawrequest})" (?:%{NUMBER:response}|-) (?:%{NUMBER:bytes}|-)
 COMBINEDAPACHELOG %{COMMONAPACHELOG} %{QS:referrer} %{QS:agent}
+_HAPROXYREQUEST <BADREQ>|%{WORD:http_verb} (?:%{URIPROTO:http_proto}://)?(?:%{USER:http_user}(?::[^@/\s]*)?@)?(?:%{URIHOST:http_host})?(?:%{URIPATHPARAM:http_request}|[^\s"]*)(?: HTTP/%{NUMBER:http_version})?
+HTTPD24_ERRORLOG %{_HTTPD24HEAD}(?: \(%{POSINT:proxy_errorcode}\)%{DATA:proxy_message}:)?(?: %{_HTTPD24CLIENT})?(?: %{DATA:errorcode}:)? %{GREEDYDATA:message}
+
+# Services of Amazon.
+_REFERRER %{QS:referrer}
+_AGENT %{QS:agent}
+S3_REQUEST_LINE %{WORD:verb} %{NOTSPACE:request}(?: HTTP/%{NUMBER:httpversion})?|%{DATA:rawrequest}
+ELB_REQUEST_LINE %{WORD:verb} %{ELB_URI:request}(?: HTTP/%{NUMBER:httpversion})?|%{DATA:rawrequest}
+ELB_URIPATHPARAM %{URIPATH:path}(?:%{URIPARAM:params})?
+ELB_URI %{URIPROTO:proto}://(?:%{USER}(?::[^@/\s]*)?@)?(?:%{URIHOST:urihost})?(?:%{ELB_URIPATHPARAM})?
+
+# Java.
+CATALINA_DATESTAMP %{MONTH} %{MONTHDAY}, %{YEAR} %{TIME} [AP]M
+TOMCAT_DATESTAMP %{_LOCALTIME}
+CATALINALOG %{CATALINA_DATESTAMP:timestamp} %{JAVACLASS:class}:?\s+%{JAVALOGMESSAGE:logmessage}
+TOMCATLOG %{TOMCAT_DATESTAMP:timestamp} \| %{LOGLEVEL:level} \| %{JAVACLASS:class} - %{JAVALOGMESSAGE:logmessage}
+
+# Other programs.
+EXIM_SUBJECT T=%{QS:exim_subject}
+BIND9_TIMESTAMP %{MONTHDAY}-%{MONTH}-%{YEAR} %{TIME}
+BIND9 %{BIND9_TIMESTAMP:timestamp}(?: [a-z][a-z-]*: %{LOGLEVEL:loglevel}:)? client(?: @0x[0-9A-Fa-f]+)? %{IP:clientip}#%{POSINT:clientport}(?: \(%{NOTSPACE:query}\))?:(?: view [^:]+:)? query: %{NOTSPACE:query} IN %{DATA:querytype} \(%{IP:dns}\)
+
+# Logs of Bro, whose columns stand between tabs.
+_BROBOOL [TF]
+_BRODATA %{_COLUMN}
+_BROHEAD %{NUMBER:ts}\t%{NOTSPACE:uid}\t%{IP:orig_h}\t%{INT:orig_p}\t%{IP:resp_h}\t%{INT:resp_p}
+BRO_CONN %{_BROHEAD}\t%{WORD:proto}\t%{_BRODATA:service}\t%{_BRODATA:duration}\t%{_BRODATA:orig_bytes}\t%{_BRODATA:resp_bytes}\t%{_BRODATA:conn_state}\t%{_BRODATA:local_orig}(?:\t(?:%{_BROBOOL:local_resp}|-))?\t%{INT:missed_bytes}\t%{_BRODATA:history}\t%{INT:orig_pkts}\t%{INT:orig_ip_bytes}\t%{INT:resp_pkts}\t%{INT:resp_ip_bytes}\t%{_BRODATA:tunnel_parents}
+BRO_DNS %{_BROHEAD}\t%{WORD:proto}\t%{_BRODATA:trans_id}(?:\t%{_BRONUMBER})?\t%{_BRODATA:query}\t%{_BROINT:qclass}\t%{_BRODATA:qclass_name}\t%{_BROINT:qtype}\t%{_BRODATA:qtype_name}\t%{_BROINT:rcode}\t%{_BRODATA:rcode_name}\t%{_BROBOOL:AA}\t%{_BROBOOL:TC}\t%{_BROBOOL:RD}\t%{_BROBOOL:RA}\t%{_BRODATA:Z}\t%{_BRODATA:answers}\t%{_BRODATA:TTLs}\t%{_BRODATA:rejected}
+_BRONUMBER %{NUMBER}|-
+_BROINT %{INT}|-
+BRO_FILES %{NUMBER:ts}\t%{NOTSPACE:fuid}\t%{_BROHOSTS:tx_hosts}\t%{_BROHOSTS:rx_hosts}\t%{_BRODATA:conn_uids}\t%{_BRODATA:source}\t%{_BRODATA:depth}\t%{_BRODATA:analyzers}\t%{_BRODATA:mime_type}\t%{_BRODATA:filename}\t%{_BRODATA:duration}\t%{_BRODATA:local_orig}\t%{_BRODATA:is_orig}\t%{_BRODATA:seen_bytes}\t%{_BRODATA:total_bytes}\t%{_BRODATA:missing_bytes}\t%{_BRODATA:overflow_bytes}\t%{_BRODATA:timedout}\t%{_BRODATA:parent_fuid}\t%{_BRODATA:md5}\t%{_BRODATA:sha1}\t%{_BRODATA:sha256}\t%{_BRODATA:extracted}
+_BROHOSTS -|%{IP}(?:,%{IP})*
+BRO_HTTP %{_BROHEAD}\t%{INT:trans_depth}\t%{_BRODATA:method}\t%{_BRODATA:domain}\t%{_BRODATA:uri}\t%{_BRODATA:referrer}\t%{_BRODATA:user_agent}\t%{_BROINT:request_body_len}\t%{_BROINT:response_body_len}\t%{_BROINT:status_code}\t%{_BRODATA:status_msg}\t%{_BRODATA:info_code}\t%{_BRODATA:info_msg}\t%{_BRODATA:filename}\t%{_BRODATA:bro_tags}\t%{_BRODATA:username}\t%{_BRODATA:password}\t%{_BRODATA:proxied}\t%{_BRODATA:orig_fuids}\t%{_BRODATA:orig_mime_types}\t%{_BRODATA:resp_fuids}\t%{_BRODATA:resp_mime_types}
+
+# Firewalls.
+_NETFILTER IN=(?:%{NOTSPACE:nf_in_interface})? OUT=(?:%{NOTSPACE:nf_out_interface})?(?: MAC=(?:%{COMMONMAC:nf_dst_mac}:%{COMMONMAC:nf_src_mac})?[0-9A-Fa-f:]*)?
+_NETFILTERPORTS PROTO=%{WORD:nf_protocol}(?: SPT=%{INT:nf_src_port} DPT=%{INT:nf_dst_port})?.*
+SHOREWALL %{_SHOREWALLHEAD}%{_NETFILTER} SRC=%{IP:nf_src_ip} DST=%{IP:nf_dst_ip} LEN=%{INT:nf_len} (?:TOS=%{NOTSPACE:nf_tos} PREC=%{NOTSPACE:nf_prec} TTL=%{INT:nf_ttl} ID=%{INT:nf_id})?%{DATA} %{_NETFILTERPORTS}
+SFW2 (?:%{SYSLOGTIMESTAMP:timestamp}|%{TIMESTAMP_ISO8601:timestamp}) %{IPORHOST} kernel:%{_KERNELTIME} SFW2-IN(?:ext|int|dmz)-%{NOTSPACE:nf_action} %{_NETFILTER} SRC=%{IP:nf_src_ip} DST=%{IP:nf_dst_ip} %{DATA} ?%{_NETFILTERPORTS}

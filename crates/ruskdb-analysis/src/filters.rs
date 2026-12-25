@@ -612,6 +612,11 @@ impl Filter {
         &self.kind
     }
 
+    /// Whether it makes no more than one token of each.
+    pub(crate) fn adds_none(&self) -> bool {
+        matches!(self.action, Change(_) | ChangeWith(_) | ChangeUnmarked(_) | Stem(_) | Keep(_))
+    }
+
     /// Whether the tokens this filter makes of one stay in its place.
     pub(crate) fn keeps_positions(&self) -> bool {
         self.keeps_positions

@@ -297,7 +297,11 @@ impl Bm25StatisticsProvider for Sum {
             (None, Some(word)) => self
                 .like(term.field(), other)
                 .map_or(Ok(0), |field| other.doc_freq(&Term::from_field_text(field, word))),
-            (None, None) => Ok(0),
+            // Of other values only these are weighed by how rare they are.
+            (None, None) => match (value.as_bool(), self.like(term.field(), other)) {
+                (Some(value), Some(field)) => other.doc_freq(&Term::from_field_bool(field, value)),
+                _ => Ok(0),
+            },
         };
         let doc_freq = self.add(|split| split.doc_freq(term), theirs)?;
         self.doc_freqs.write().insert(term.clone(), doc_freq);

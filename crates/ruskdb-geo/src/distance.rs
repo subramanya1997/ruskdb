@@ -7,6 +7,7 @@
 use std::f64::consts::PI;
 use std::sync::LazyLock;
 
+use crate::Point;
 use crate::math::{self, HALF_PI_HIGH, HALF_PI_LOW};
 
 /// The mean radius of the earth in metres.
@@ -75,18 +76,71 @@ fn asin(tables: &Tables, x: f64) -> f64 {
     arc + off * (a + off * (b + off * (c + off * d)))
 }
 
+/// A point that others are measured from.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Origin {
+    point: Point,
+    cos_lat: f64,
+}
+
+impl Origin {
+    pub fn new(point: Point) -> Self {
+        Self { point, cos_lat: cos(&TABLES, point.lat * (PI / 180.0)) }
+    }
+
+    pub fn point(&self) -> Point {
+        self.point
+    }
+
+    /// Metres along the surface to a point.
+    pub fn metres_to(&self, point: Point) -> f64 {
+        metres_of_gap(self.gap(point))
+    }
+
+    /// A number that is greater the farther away a point is, for which less
+    /// has to be worked out than for its distance.
+    pub(crate) fn gap(&self, point: Point) -> f64 {
+        let tables = &*TABLES;
+        let lat = point.lat * (PI / 180.0);
+        let lats = 1.0 - cos(tables, self.point.lat * (PI / 180.0) - lat);
+        let lons = 1.0 - cos(tables, (self.point.lon - point.lon) * (PI / 180.0));
+        let gap = lats + self.cos_lat * cos(tables, lat) * lons;
+        // The last bits are noise.
+        f64::from_bits(gap.to_bits() & !7)
+    }
+}
+
+fn metres_of_gap(gap: f64) -> f64 {
+    let half = (gap * 0.5).sqrt();
+    // Unlike `min`, this keeps what is not a number.
+    EARTH_RADIUS * 2.0 * asin(&TABLES, if half > 1.0 { 1.0 } else { half })
+}
+
+/// The greatest gap of points that are not more than so many metres away.
+/// Less than nothing if there can be none.
+pub(crate) fn gap_within(metres: f64) -> f64 {
+    if metres < 0.0 {
+        return -1.0;
+    }
+    if metres >= metres_of_gap(f64::MAX) {
+        return f64::MAX;
+    }
+    // The bits of numbers that are not negative have the order of the
+    // numbers.
+    let (mut within, mut beyond) = (0, f64::MAX.to_bits());
+    while beyond - within > 1 {
+        let middle = within + (beyond - within) / 2;
+        match metres_of_gap(f64::from_bits(middle)) <= metres {
+            true => within = middle,
+            false => beyond = middle,
+        }
+    }
+    f64::from_bits(within)
+}
+
 /// Metres along the surface between two points in degrees.
 pub fn haversine(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
-    let tables = &*TABLES;
-    let (x1, x2) = (lat1 * (PI / 180.0), lat2 * (PI / 180.0));
-    let lats = 1.0 - cos(tables, x1 - x2);
-    let lons = 1.0 - cos(tables, (lon1 - lon2) * (PI / 180.0));
-    let h = lats + cos(tables, x1) * cos(tables, x2) * lons;
-    // The last bits are noise.
-    let h = f64::from_bits(h.to_bits() & !7);
-    let half = (h * 0.5).sqrt();
-    // Unlike `min`, this keeps what is not a number.
-    EARTH_RADIUS * 2.0 * asin(tables, if half > 1.0 { 1.0 } else { half })
+    Origin::new(Point::new(lat1, lon1)).metres_to(Point::new(lat2, lon2))
 }
 
 /// The same as if the surface between them was flat.
@@ -120,5 +174,15 @@ mod tests {
         }
         assert_eq!(haversine(5.0, 6.0, 5.0, 6.0), 0.0);
         assert!(haversine(f64::NAN, 0.0, 0.0, 0.0).is_nan());
+    }
+
+    #[test]
+    fn a_distance_has_one_greatest_gap() {
+        for metres in [0.0, 1e-3, 0.5, 1_000.0, 123_456.789, 5e6, 2.001e7] {
+            let gap = gap_within(metres);
+            assert!(metres_of_gap(gap) <= metres, "{metres}");
+            assert!(metres_of_gap(f64::from_bits(gap.to_bits() + 1)) > metres, "{metres}");
+        }
+        assert_eq!((gap_within(-1.0), gap_within(3e7)), (-1.0, f64::MAX));
     }
 }

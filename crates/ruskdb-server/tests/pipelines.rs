@@ -263,3 +263,194 @@ async fn pipelines_decide_whether_and_where_a_document_is_written() {
     assert_eq!((&again["updated"], &again["failures"]), (&json!(2), &json!([])));
     assert_eq!(api.ok("GET", DOC, Value::Null).await["_source"]["copied"], true);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pipelines_can_send_documents_to_other_indexes() {
+    let api = Api::new();
+    const START: &str = "/logs-start-default/_doc/1";
+    let marks = |name: &str| json!({ "append": { "field": "ran", "value": name } });
+    let route = json!([
+        { "pipeline": { "name": "inner", "if": "ctx.how == 'inner'" } },
+        marks("route"),
+        { "terminate": { "if": "ctx.how == 'end'" } },
+        { "reroute": { "destination": "logs-start-default", "if": "ctx.how == 'back'" } },
+        { "reroute": { "dataset": ["{{app}}", "none"], "tag": "t" } },
+        marks("never"),
+    ]);
+    put(&api, "route", route).await;
+    // Ends itself, or everything if the document is for another index.
+    let inner = json!([
+        { "terminate": { "if": "ctx.stop != null" } },
+        { "reroute": { "destination": "there" } },
+        marks("never"),
+    ]);
+    put(&api, "inner", inner).await;
+    put(&api, "arrival", json!([marks("arrival")])).await;
+    let settings = |pipeline: &str| json!({ "settings": { "default_pipeline": pipeline } });
+    api.ok("PUT", "/logs-start-default", settings("route")).await;
+    for index in ["there", "logs-my_app-default", "logs-none-default"] {
+        api.ok("PUT", &format!("/{index}"), settings("arrival")).await;
+    }
+    for (doc, index, ran) in [
+        (json!({ "how": "end" }), "logs-start-default", json!(["route"])),
+        (json!({ "how": "inner" }), "there", json!(["arrival"])),
+        (json!({ "how": "inner", "stop": 1 }), "logs-none-default", json!(["route", "arrival"])),
+        (json!({ "how": "", "app": "My-App" }), "logs-my_app-default", json!(["route", "arrival"])),
+    ] {
+        let (_, written) = api.call("PUT", START, doc.clone()).await;
+        assert_eq!(written["_index"], index, "{doc} {written}");
+        let kept = api.ok("GET", &format!("/{index}/_doc/1"), Value::Null).await;
+        assert_eq!(kept["_source"]["ran"], ran, "{doc}");
+    }
+    let to_itself = api.ok("PUT", START, json!({ "how": "back" })).await;
+    assert_eq!(to_itself["_index"], "logs-start-default");
+    let source = api.ok("GET", "/logs-my_app-default/_doc/1", Value::Null).await["_source"].take();
+    let stream = json!({ "type": "logs", "dataset": "my_app", "namespace": "default" });
+    assert_eq!(source["data_stream"], stream);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn writes_can_be_rehearsed() {
+    let api = Api::new();
+    put(&api, "usual", json!([{ "set": { "field": "usual", "value": 1 } }])).await;
+    put(&api, "last", json!([{ "drop": { "if": "ctx.drop != null" } }])).await;
+    let settings = json!({ "default_pipeline": "usual", "final_pipeline": "last" });
+    let mapping = json!({ "properties": { "usual": { "type": "long" }, "word": { "type": "keyword", "ignore_above": 2 } } });
+    api.ok("PUT", "/logs", json!({ "settings": settings, "mappings": mapping })).await;
+    let strict = json!({ "settings": { "default_pipeline": "usual" }, "mappings": { "dynamic": "strict" } });
+    let template = json!({ "index_patterns": ["new-*"], "template": strict });
+    api.ok("PUT", "/_index_template/new", template).await;
+
+    let docs = json!([
+        { "_index": "logs", "_id": "1", "_source": { "word": "abc", "new": 1 } },
+        { "_id": "2", "_source": { "drop": 1 } },
+        { "_index": "new-1", "_id": "3", "_source": { "a": { "b": 1 } } },
+        { "_index": "other", "_source": {} },
+    ]);
+    let rehearse = async |mut body: Value| {
+        body["docs"] = docs.clone();
+        let answer = api.ok("POST", "/_ingest/logs/_simulate", body).await;
+        answer["docs"].as_array().unwrap().iter().map(|doc| doc["doc"].clone()).collect::<Vec<_>>()
+    };
+    let as_it_is = rehearse(json!({})).await;
+    let expected = json!({
+        "_id": "1", "_index": "logs", "_version": -3, "_source": { "word": "abc", "new": 1, "usual": 1 },
+        "executed_pipelines": ["usual", "last"], "ignored_fields": [{ "field": "word" }],
+        "effective_mapping": { "_doc": mapping },
+    });
+    assert_eq!(as_it_is[0], expected);
+    assert_eq!((&as_it_is[1]["_index"], &as_it_is[1]["result"]), (&json!("logs"), &json!("noop")));
+    let why = "[1:6] mapping set to strict, dynamic introduction of [a] within [_doc] is not allowed";
+    assert_eq!(as_it_is[2]["error"]["reason"], why);
+    assert_eq!(as_it_is[2]["executed_pipelines"], json!(["usual"]));
+    let expected = json!({
+        "_id": "<n/a>", "_index": "other", "_version": -3, "_source": {}, "executed_pipelines": [],
+        "effective_mapping": {},
+    });
+    assert_eq!(as_it_is[3], expected);
+
+    let other_pipeline =
+        json!({ "usual": { "processors": [{ "remove": { "field": "a", "ignore_missing": true } }] } });
+    let changed = rehearse(json!({ "pipeline_substitutions": other_pipeline })).await;
+    assert_eq!((&changed[2]["error"], &changed[2]["_source"]), (&Value::Null, &json!({})));
+    let words = json!({ "properties": { "new": { "type": "ip" } } });
+    let changed = rehearse(json!({ "mapping_addition": words })).await;
+    assert_eq!(changed[0]["error"]["type"], "document_parsing_exception");
+    let open = json!({ "new": { "index_patterns": ["new-*", "logs"], "template": {} } });
+    let changed = rehearse(json!({ "index_template_substitutions": open })).await;
+    // Now all of them are as if they were new.
+    for doc in &changed[..3] {
+        assert_eq!((&doc["error"], &doc["executed_pipelines"]), (&Value::Null, &json!([])), "{doc}");
+    }
+
+    // None of that has been written.
+    assert_eq!(api.ok("GET", "/logs/_count", Value::Null).await["count"], 0);
+    assert_eq!(api.call("GET", "/new-1", Value::Null).await.0, 404);
+    let (status, answer) =
+        api.call("POST", "/_ingest/_simulate", json!({ "docs": [{ "_source": {} }] })).await;
+    assert_eq!((status, reason(&answer)), (400, "Validation Failed: 1: index is missing;"));
+    let many: Vec<Value> =
+        (0..101).map(|n| json!({ "_index": format!("many-{n}"), "_source": {} })).collect();
+    let (status, answer) = api.call("POST", "/_ingest/_simulate", json!({ "docs": many })).await;
+    assert_eq!((status, reason(&answer)), (400, "the documents are for more than 100 indexes"));
+}
+
+/// Which index of a stream takes a measurement is decided by the time that
+/// its pipelines leave it with.
+#[tokio::test(flavor = "multi_thread")]
+async fn pipelines_decide_about_the_time_of_a_document() {
+    let api = Api::new();
+    let moved = json!({ "set": { "field": "@timestamp", "copy_from": "when", "if": "ctx.when != null" } });
+    put(&api, "time", json!([moved])).await;
+    let settings = json!({
+        "mode": "time_series", "routing_path": ["host"], "default_pipeline": "time",
+        "look_back_time": "2h", "look_ahead_time": "30m",
+    });
+    let properties = json!({ "host": { "type": "keyword", "time_series_dimension": true } });
+    let template = json!({
+        "index_patterns": ["m"], "data_stream": {},
+        "template": { "settings": settings, "mappings": { "properties": properties } },
+    });
+    api.ok("PUT", "/_index_template/m", template).await;
+    api.ok("PUT", "/_data_stream/m", Value::Null).await;
+    // The second one begins where the first ends, in half an hour.
+    api.ok("POST", "/m/_rollover", Value::Null).await;
+
+    let minutes = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() / 60;
+    let at = |minute: u64| (minutes + minute) * 60_000;
+    let docs = [
+        (json!({ "@timestamp": at(0) }), "000001"),
+        (json!({ "@timestamp": at(0), "when": at(45) }), "000002"),
+        (json!({ "@timestamp": at(45), "when": at(0) }), "000001"),
+        (json!({ "when": at(45) }), "000002"),
+    ];
+    let mut bulk = String::new();
+    for (number, (doc, end)) in docs.iter().enumerate() {
+        let mut doc = doc.clone();
+        doc["host"] = format!("a{number}").into();
+        let written = api.ok("POST", "/m/_doc", doc.clone()).await;
+        assert!(written["_index"].as_str().unwrap().ends_with(end), "{doc} {written}");
+        doc["host"] = format!("b{number}").into();
+        bulk += &format!("{{\"create\":{{}}}}\n{doc}\n");
+    }
+    let written: Value = serde_json::from_str(&api.text("POST", "/m/_bulk", bulk).await.1).unwrap();
+    for (item, (doc, end)) in written["items"].as_array().unwrap().iter().zip(&docs) {
+        assert!(item["create"]["_index"].as_str().unwrap().ends_with(end), "{doc} {item}");
+    }
+    let source = json!({ "@timestamp": at(0), "when": at(45), "host": "c" });
+    let tried = json!({ "docs": [{ "_index": "m", "_source": source }] });
+    let tried = api.ok("POST", "/_ingest/_simulate", tried).await["docs"][0]["doc"].take();
+    assert_eq!((&tried["error"], &tried["_source"]["@timestamp"]), (&Value::Null, &json!(at(45))));
+}
+
+/// Updates write the routing value that the pipelines leave a document with,
+/// as other writes do.
+#[tokio::test(flavor = "multi_thread")]
+async fn pipelines_route_what_updates_write() {
+    let api = Api::new();
+    let by_customer = json!({ "set": { "field": "_routing", "copy_from": "customer" } });
+    put(&api, "route", json!([by_customer])).await;
+    let upsert = |customer: &str| json!({ "doc": { "customer": customer }, "doc_as_upsert": true });
+    for (index, shards, kind) in
+        [("a", 5, "default_pipeline"), ("b", 5, "final_pipeline"), ("c", 1, "final_pipeline")]
+    {
+        api.ok(
+            "PUT",
+            &format!("/{index}"),
+            json!({ "settings": { "number_of_shards": shards, kind: "route" } }),
+        )
+        .await;
+        let (doc, update) = (format!("/{index}/_doc/0"), format!("/{index}/_update/0"));
+        api.ok("POST", &update, upsert("kk")).await;
+        assert_eq!(api.ok("GET", &format!("{doc}?routing=kk"), Value::Null).await["_routing"], "kk");
+        assert_eq!(api.call("GET", &doc, Value::Null).await.0, if shards > 1 { 404 } else { 200 });
+
+        // On another shard there is nothing to update.
+        let (status, moved) = api.call("POST", &format!("{update}?routing=kk"), upsert("zz")).await;
+        let stays = if shards > 1 { "kk" } else { "zz" };
+        assert_eq!(status, if shards > 1 { 409 } else { 200 }, "{moved}");
+        let there = api.ok("GET", &format!("{doc}?routing={stays}"), Value::Null).await;
+        assert_eq!((&there["_routing"], &there["_source"]["customer"]), (&json!(stays), &json!(stays)));
+        api.ok("DELETE", &format!("{doc}?routing={stays}"), Value::Null).await;
+    }
+}

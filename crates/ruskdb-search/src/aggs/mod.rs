@@ -15,7 +15,7 @@ mod decimal;
 mod doc_counts;
 mod meter;
 mod metric;
-mod options;
+pub(crate) mod options;
 mod order;
 mod partial;
 mod pipeline;
