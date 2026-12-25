@@ -136,6 +136,7 @@ impl Reading {
         if matches!(self.kind, Kind::Point | Kind::Shape) { Plane::Flat } else { Plane::Earth }
     }
 
+    /// A shape as it was given, which may not be one that a document can have.
     fn shape(&self, value: &Value) -> Result<Geometry, String> {
         let rules = ruskdb_geo::Reading { closes: self.coerce, turns_left: self.turns_left };
         let shape = rules.value(value)?;
@@ -144,7 +145,7 @@ impl Reading {
         {
             return Err(format!("found Z value [{height:?}] but [ignore_z_value] parameter is [false]"));
         }
-        shape.settled(self.plane(), self.turns_left)
+        Ok(shape)
     }
 
     fn date(&self, value: &Value) -> Result<i128, String> {

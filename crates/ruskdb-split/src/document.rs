@@ -1213,8 +1213,9 @@ impl DocMapper {
             (read, _) => read,
         };
         let read = match read {
-            Ok(Some(Scalar::Shape(shape))) => {
-                shapes::check(mapped.kind, &shape, &mut draft.checks).map(|()| Some(Scalar::Shape(shape)))
+            Ok(Some(Scalar::Shape(given))) => {
+                let shape = shapes::settled(&mapped.reading, *given, &mut draft.checks);
+                shape.map(|shape| Some(Scalar::Shape(Box::new(shape))))
             }
             read => read,
         };

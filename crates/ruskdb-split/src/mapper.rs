@@ -228,10 +228,14 @@ impl MappedField {
             }
             _ => self.reading.read(value)?,
         };
-        if let Some(Scalar::Shape(shape)) = &taken {
-            shapes::is_left_out(self.kind, shape)?;
-        }
-        let Some(Scalar::Text(text)) = taken else { return Ok(taken) };
+        let text = match taken {
+            Some(Scalar::Text(text)) => text,
+            Some(Scalar::Shape(given)) => {
+                return shapes::shown(&self.reading, *given)
+                    .map(|shape| Some(Scalar::Shape(Box::new(shape))));
+            }
+            taken => return Ok(taken),
+        };
         if self.is_too_long(&text) {
             return Err("longer than [ignore_above]".into());
         }

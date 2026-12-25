@@ -405,3 +405,30 @@ async fn shapes_are_shown_as_asked() {
     let stored = answer["fields"]["g"][0].as_str().unwrap();
     assert!(stored.starts_with("ARIAAAA"), "{answer}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn costly_shapes_are_stopped() {
+    let api = Api::new();
+    let properties = json!({ "g": { "type": "geo_shape" }, "s": { "type": "shape" } });
+    api.ok("PUT", "/g", json!({ "mappings": { "properties": properties } })).await;
+    api.ok("PUT", "/g/_doc/1?refresh", json!({ "g": "POINT (1 1)", "s": "POINT (1 1)" })).await;
+
+    // Ten times around the earth and back, so that each edge is cut into ten.
+    let around: Vec<_> = (0..100_000).map(|n| json!([3590 * (n % 2), 0])).collect();
+    let around = json!({ "type": "LineString", "coordinates": around });
+    let too_many = "a shape must not have more than 1048576 places";
+    let (status, answer) = api.call("PUT", "/g/_doc/2", json!({ "g": around })).await;
+    assert!(status == 400 && answer.to_string().contains(too_many), "{answer}");
+    // It is not cut on a flat map.
+    api.ok("PUT", "/g/_doc/2?refresh", json!({ "s": around })).await;
+
+    let search =
+        |shape: &Value| json!({ "timeout": "1nanos", "query": { "geo_shape": { "g": { "shape": shape } } } });
+    for shape in [&around, &json!("BBOX (0, 2, 2, 0)")] {
+        let answer = api.ok("POST", "/g/_search", search(shape)).await;
+        assert_eq!((&answer["timed_out"], ids(&answer)), (&json!(true), String::new()));
+    }
+    let query = json!({ "geo_shape": { "g": { "shape": around } } });
+    let (status, answer) = api.call("POST", "/g/_search", json!({ "query": query })).await;
+    assert!(status == 400 && answer.to_string().contains(too_many), "{answer}");
+}

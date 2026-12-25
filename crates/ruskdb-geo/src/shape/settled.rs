@@ -7,12 +7,40 @@ use super::geometry::{Geometry, Kind, Position, Rings};
 use super::path::Path;
 use super::place::{Meeting, Place, side};
 use super::plane::Plane;
-use super::tree::{Budget, Free, Stopped, Tree};
+use super::tree::{Budget, Stopped, Toll, Tree};
 use crate::point::wrapped;
 use crate::{Lies, Point};
 
 /// How often lines may go around the earth.
 const MOST_TURNS: f64 = 10.0;
+
+/// How many places a shape may have, also after it has been cut.
+const MOST_PLACES: usize = 1 << 20;
+
+/// Counts the places of a shape while it is cut, and the work.
+struct Cutter<'a, T> {
+    toll: &'a mut T,
+    places: usize,
+}
+
+impl<T: Toll> Cutter<'_, T> {
+    fn count(&mut self, places: usize) -> Result<(), String> {
+        self.places += places;
+        self.pay(places)?;
+        match self.places > MOST_PLACES {
+            true => Err(format!("a shape must not have more than {MOST_PLACES} places")),
+            false => Ok(()),
+        }
+    }
+
+    fn pay(&mut self, steps: usize) -> Result<(), String> {
+        self.toll.pay(steps as u32).map_err(too_much)
+    }
+}
+
+fn too_much(_: Stopped) -> String {
+    "a polygon has too many edges close to each other".into()
+}
 
 fn invalid(what: &str, value: f64, most: f64) -> String {
     format!("invalid {what} {value:?}; must be between -{most:?} and {most:?}")
@@ -27,14 +55,26 @@ impl Geometry {
     /// On the earth, outer rings that go around the other way than they
     /// should and are wider than half of it lie across the date line: they go
     /// around with the clock, or against it if that is how the others go.
-    pub fn settled(self, plane: Plane, turns_left: bool) -> Result<Self, String> {
+    pub fn settled(self, plane: Plane, turns_left: bool, toll: &mut impl Toll) -> Result<Self, String> {
+        self.settled_by(plane, turns_left, &mut Cutter { toll, places: 0 })
+    }
+
+    fn settled_by<T: Toll>(
+        self,
+        plane: Plane,
+        turns_left: bool,
+        cutter: &mut Cutter<'_, T>,
+    ) -> Result<Self, String> {
+        cutter.count(self.own_places())?;
         if plane == Plane::Flat {
-            self.check_numbers()?;
-            return Ok(self);
+            return match self {
+                Self::Collection(shapes) => {
+                    let shapes = shapes.into_iter().map(|shape| shape.settled_by(plane, turns_left, cutter));
+                    Ok(Self::Collection(shapes.collect::<Result<_, _>>()?))
+                }
+                shape => shape.check_numbers().map(|()| shape),
+            };
         }
-        let all = |lines: Vec<Vec<Position>>| {
-            lines.into_iter().map(cut_line).collect::<Result<Vec<_>, _>>().map(|pieces| pieces.concat())
-        };
         Ok(match self {
             Self::Nothing(kind) => Self::Nothing(kind),
             Self::Point(at) => Self::Point(on_earth(at)?),
@@ -42,12 +82,15 @@ impl Geometry {
                 Self::MultiPoint(places.into_iter().map(on_earth).collect::<Result<_, _>>()?)
             }
             Self::Line(line) => {
-                let mut lines = cut_line(line)?;
+                let mut lines = cut_line(line, cutter)?;
                 if lines.len() == 1 { Self::Line(lines.remove(0)) } else { Self::MultiLine(lines) }
             }
-            Self::MultiLine(lines) => Self::MultiLine(all(lines)?),
+            Self::MultiLine(lines) => {
+                let lines = lines.into_iter().map(|line| cut_line(line, cutter));
+                Self::MultiLine(lines.collect::<Result<Vec<_>, _>>()?.concat())
+            }
             Self::Polygon(rings) => {
-                let mut regions = cut_region(rings, turns_left)?;
+                let mut regions = cut_region(rings, turns_left, cutter)?;
                 if regions.len() == 1 {
                     Self::Polygon(regions.remove(0))
                 } else {
@@ -55,11 +98,11 @@ impl Geometry {
                 }
             }
             Self::MultiPolygon(regions) => {
-                let regions = regions.into_iter().map(|rings| cut_region(rings, turns_left));
+                let regions = regions.into_iter().map(|rings| cut_region(rings, turns_left, cutter));
                 Self::MultiPolygon(regions.collect::<Result<Vec<_>, _>>()?.concat())
             }
             Self::Collection(shapes) => {
-                let shapes = shapes.into_iter().map(|shape| shape.settled(plane, turns_left));
+                let shapes = shapes.into_iter().map(|shape| shape.settled_by(plane, turns_left, cutter));
                 Self::Collection(shapes.collect::<Result<_, _>>()?)
             }
             Self::Box { west, east, north, south } => {
@@ -79,6 +122,18 @@ impl Geometry {
         })
     }
 
+    /// How many it has besides those of the shapes in it.
+    fn own_places(&self) -> usize {
+        let of_lines = |lines: &[Vec<Position>]| lines.iter().map(Vec::len).sum();
+        match self {
+            Self::Nothing(_) | Self::Collection(_) => 0,
+            Self::Point(_) | Self::Circle { .. } | Self::Box { .. } => 1,
+            Self::MultiPoint(places) | Self::Line(places) => places.len(),
+            Self::MultiLine(lines) | Self::Polygon(lines) => of_lines(lines),
+            Self::MultiPolygon(regions) => regions.iter().map(|rings| of_lines(rings)).sum(),
+        }
+    }
+
     /// Whether an index can hold all of its numbers.
     fn check_numbers(&self) -> Result<(), String> {
         const MOST: f64 = f32::MAX as f64;
@@ -96,7 +151,8 @@ impl Geometry {
             Self::MultiPoint(places) | Self::Line(places) => line(places),
             Self::MultiLine(lines) | Self::Polygon(lines) => lines.iter().try_for_each(line),
             Self::MultiPolygon(regions) => regions.iter().flatten().try_for_each(line),
-            Self::Collection(shapes) => shapes.iter().try_for_each(Self::check_numbers),
+            // Each of them is looked at by itself.
+            Self::Collection(_) => Ok(()),
             Self::Box { west, east, north, south } => {
                 [west, east, north, south].into_iter().try_for_each(number)?;
                 match west > east {
@@ -124,7 +180,6 @@ impl Geometry {
 }
 
 fn check_region(rings: &Rings, budget: &mut Budget) -> Result<(), String> {
-    let too_much = |_: Stopped| "a polygon has too many edges close to each other".to_string();
     let paths: Vec<Path> = rings.iter().map(|ring| path(ring)).collect();
     let Some((outer, holes)) = paths.split_first() else { return Ok(()) };
     let is_flat = |path: &Path| {
@@ -234,7 +289,7 @@ fn between(from: Position, to: Position, x: f64) -> Position {
     Position { x, y: at(from.y, to.y), z: at(from.z, to.z) }
 }
 
-fn cut_line(line: Vec<Position>) -> Result<Vec<Vec<Position>>, String> {
+fn cut_line<T: Toll>(line: Vec<Position>, cutter: &mut Cutter<'_, T>) -> Result<Vec<Vec<Position>>, String> {
     let line = beside_poles(line)?;
     let mut pieces = Vec::new();
     let Some(first) = line.first() else { return Ok(pieces) };
@@ -261,6 +316,7 @@ fn cut_line(line: Vec<Position>) -> Result<Vec<Vec<Position>>, String> {
             if piece.last() != Some(&cut) {
                 piece.push(cut);
             }
+            cutter.count(2)?;
             end(&mut piece, turns, Some(cut));
             turns += by;
         }
@@ -270,7 +326,11 @@ fn cut_line(line: Vec<Position>) -> Result<Vec<Vec<Position>>, String> {
     Ok(pieces)
 }
 
-fn cut_region(rings: Rings, turns_left: bool) -> Result<Vec<Rings>, String> {
+fn cut_region<T: Toll>(
+    rings: Rings,
+    turns_left: bool,
+    cutter: &mut Cutter<'_, T>,
+) -> Result<Vec<Rings>, String> {
     let mut rings = rings.into_iter().map(beside_poles).collect::<Result<Rings, _>>()?;
     let Some((outer, holes)) = rings.split_first_mut() else { return Ok(Vec::new()) };
     let (west, east) = ends(outer);
@@ -293,7 +353,7 @@ fn cut_region(rings: Rings, turns_left: bool) -> Result<Vec<Rings>, String> {
     while !rest.is_empty() {
         let (mut left, mut right) = (Vec::new(), Vec::new());
         for region in rest {
-            cut_at(region, 360.0 * turns + 180.0, &mut left, &mut right)?;
+            cut_at(region, 360.0 * turns + 180.0, [&mut left, &mut right], cutter)?;
         }
         for region in &mut left {
             region.iter_mut().for_each(|ring| shift(ring, -360.0 * turns));
@@ -314,7 +374,12 @@ struct Chain {
 }
 
 /// Cuts a region along a meridian.
-fn cut_at(region: Rings, x: f64, left: &mut Vec<Rings>, right: &mut Vec<Rings>) -> Result<(), String> {
+fn cut_at<T: Toll>(
+    region: Rings,
+    x: f64,
+    [left, right]: [&mut Vec<Rings>; 2],
+    cutter: &mut Cutter<'_, T>,
+) -> Result<(), String> {
     // Places on the meridian count as being to its left.
     let is_right = |at: &Position| at.x > x;
     let Some(outer) = region.first() else { return Ok(()) };
@@ -326,6 +391,7 @@ fn cut_at(region: Rings, x: f64, left: &mut Vec<Rings>, right: &mut Vec<Rings>) 
         right.push(region);
         return Ok(());
     }
+    cutter.pay(region.iter().map(Vec::len).sum())?;
     let mut chains: [Vec<Chain>; 2] = [Vec::new(), Vec::new()];
     // Holes that are on one side only.
     let mut holes: [Rings; 2] = [Vec::new(), Vec::new()];
@@ -356,6 +422,7 @@ fn cut_at(region: Rings, x: f64, left: &mut Vec<Rings>, right: &mut Vec<Rings>) 
             begin = end;
         }
     }
+    cutter.count(2 * cuts.len())?;
     // Along the meridian, every other stretch from one cut to the next is in
     // the region.
     let mut order: Vec<usize> = (0..cuts.len()).collect();
@@ -373,13 +440,26 @@ fn cut_at(region: Rings, x: f64, left: &mut Vec<Rings>, right: &mut Vec<Rings>) 
             (0 | 1, _) | (_, true) => Vec::new(),
             _ => regions.iter().map(|region| path(&region[0])).collect(),
         };
+        let tree = Tree::new(paths.len(), 1, |at| paths[at].frame());
         for hole in holes {
-            let is_in = |path: &Path| {
-                let lies = hole.iter().map(|at| path.lies(Place::new(at.x, at.y), &mut Free));
-                lies.flatten().find(|lies| *lies != Lies::Across) == Some(Lies::Inside)
-            };
             // One that is in none is found to be wrong later.
-            let own = paths.iter().position(is_in).unwrap_or(0);
+            let mut own = 0;
+            let frame = path(&hole).frame();
+            let mut is_in = |at: usize, toll: &mut T| {
+                for place in &hole {
+                    match paths[at].lies(Place::new(place.x, place.y), toll)? {
+                        // The next one tells.
+                        Lies::Across => continue,
+                        lies => {
+                            own = at;
+                            return Ok(lies == Lies::Inside);
+                        }
+                    }
+                }
+                Ok(false)
+            };
+            let is_found = tree.any(cutter.toll, |of_region, _| of_region.meets(&frame), &mut is_in);
+            let own = if is_found.map_err(too_much)? { own } else { 0 };
             regions.get_mut(own).ok_or("a hole lies outside of its polygon")?.push(hole);
         }
         side.append(&mut regions);
@@ -426,6 +506,7 @@ fn joined(chains: Vec<Chain>, order: &[usize], partner: &[usize]) -> Vec<Vec<Pos
 
 #[cfg(test)]
 mod tests {
+    use super::super::tree::Free;
     use super::*;
     use crate::Reading;
 
@@ -434,7 +515,7 @@ mod tests {
     }
 
     fn settled(text: &str) -> Result<String, String> {
-        read(text).settled(Plane::Earth, false).map(|shape| shape.to_text())
+        read(text).settled(Plane::Earth, false, &mut Free).map(|shape| shape.to_text())
     }
 
     #[test]
@@ -518,7 +599,8 @@ mod tests {
             if whole.crossing(&mut Free).unwrap().is_some() {
                 continue;
             }
-            let halves = cut_region(vec![ring], whole.twice_area() < 0.0).unwrap();
+            let cutter = &mut Cutter { toll: &mut Free, places: 0 };
+            let halves = cut_region(vec![ring], whole.twice_area() < 0.0, cutter).unwrap();
             let halves: Vec<Path> = halves.iter().map(|region| path(&region[0])).collect();
             both += usize::from(halves.len() > 1);
             let area: f64 = halves.iter().map(|half| half.twice_area().abs()).sum();
@@ -531,6 +613,45 @@ mod tests {
             }
         }
         assert!(both > 200, "{both}");
+    }
+
+    /// A comb whose teeth lie across the date line, each with a hole there.
+    fn comb(teeth: usize) -> Geometry {
+        let height = 40.0 / teeth as f64;
+        let mut outer = vec![(170.0, 0.0)];
+        let mut holes = Vec::new();
+        for n in 0..teeth {
+            let y = 2.0 * n as f64 * height;
+            outer.extend([(175.0, y), (190.0, y), (190.0, y + height), (175.0, y + height)]);
+            let (low, high) = (y + height / 4.0, y + height / 2.0);
+            holes.push(vec![(182.0, low), (188.0, low), (188.0, high), (182.0, high), (182.0, low)]);
+        }
+        outer.extend([(170.0, 80.0), (170.0, 0.0)]);
+        let ring = |ring: Vec<(f64, f64)>| ring.into_iter().map(|(x, y)| Position { x, y, z: 0.0 }).collect();
+        Geometry::Polygon(std::iter::once(outer).chain(holes).map(ring).collect())
+    }
+
+    #[test]
+    fn work_is_counted_and_there_is_little() {
+        const TEETH: usize = 3000;
+        let mut budget = Budget(1 << 40);
+        let shape = comb(TEETH).settled(Plane::Earth, false, &mut budget).unwrap();
+        let used = (1 << 40) - budget.0;
+        assert!((10..100).contains(&(used / TEETH as u64)), "{used}");
+        let Geometry::MultiPolygon(regions) = shape else { panic!("it has not been cut") };
+        // The comb without the ends of its teeth, and those.
+        assert_eq!(regions.iter().filter(|rings| rings.len() == 2).count(), TEETH);
+        assert_eq!(regions.len(), TEETH + 1);
+        let too_much = comb(TEETH).settled(Plane::Earth, false, &mut Budget(1000)).unwrap_err();
+        assert_eq!(too_much, "a polygon has too many edges close to each other");
+
+        // Ten times around the earth and back, again and again.
+        let around = |turns: usize| {
+            let places = (0..=2 * turns).map(|n| Position { x: 3590.0 * (n % 2) as f64, y: 0.0, z: 0.0 });
+            Geometry::Line(places.collect()).settled(Plane::Earth, false, &mut Free)
+        };
+        assert!(around(1000).is_ok());
+        assert_eq!(around(100_000).unwrap_err(), "a shape must not have more than 1048576 places");
     }
 
     #[test]
@@ -559,7 +680,7 @@ mod tests {
         ] {
             assert_eq!(check(wrong).unwrap_err(), why, "{wrong}");
         }
-        let flat = |text| read(text).settled(Plane::Flat, false).unwrap_err();
+        let flat = |text| read(text).settled(Plane::Flat, false, &mut Free).unwrap_err();
         assert_eq!(flat("BBOX (2, 1, 1, 0)"), "minX must be lower than maxX, got 2.0 > 1.0");
         assert!(flat("POINT (1e39 0)").starts_with("invalid value 1e39; must be between"));
     }

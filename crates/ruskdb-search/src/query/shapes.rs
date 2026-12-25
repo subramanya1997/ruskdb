@@ -9,7 +9,7 @@ use tantivy::query::{BooleanQuery, EmptyQuery, Occur, Query};
 use super::Building;
 use super::constant::ConstantQuery;
 use super::options::{Options, failed_to_create, illegal, not_yet, on_shard, token, unfit, unreadable};
-use crate::geo::{LyingQuery, Wanted, WithinQuery};
+use crate::geo::{Effort, LyingQuery, Wanted, WithinQuery};
 
 /// Bytes of a shape that are shown where a query is described.
 const SHOWN: usize = 500;
@@ -138,10 +138,14 @@ impl Building<'_> {
         }
         let text = asked.text(name);
         let Asked { geometry, relation } = asked;
-        let geometry = geometry.settled(plane, false).map_err(|why| match plane {
-            Plane::Earth => uncreated_on(name, why),
-            Plane::Flat => failed_to_create(why),
-        })?;
+        let mishap = &self.occasion.mishap;
+        let geometry = match geometry.settled(plane, false, &mut Effort::new(mishap)) {
+            Ok(geometry) => geometry,
+            // The time is up, which the answer tells.
+            Err(_) if mishap.is_set() => return Ok(Box::new(EmptyQuery)),
+            Err(why) if plane == Plane::Earth => return Err(uncreated_on(name, why)),
+            Err(why) => return Err(failed_to_create(why)),
+        };
         let figure = geometry.figure(plane);
         // On a flat map that is an error, unless it is asked what contains it.
         if plane == Plane::Flat

@@ -84,12 +84,13 @@ pub fn shape_cells_around(held: i64) -> Vec<u64> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::tree::Free;
     use super::*;
     use crate::{Point, Reading};
 
     fn figure(text: &str, plane: Plane) -> Figure {
         let given = Reading::default().value(&text.into()).unwrap();
-        given.settled(plane, false).unwrap().figure(plane)
+        given.settled(plane, false, &mut Free).unwrap().figure(plane)
     }
 
     #[test]

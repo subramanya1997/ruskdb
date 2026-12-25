@@ -565,7 +565,7 @@ mod tests {
 
     fn figure(text: &str, plane: Plane) -> Figure {
         let given = Reading::default().value(&text.into()).unwrap();
-        given.settled(plane, false).unwrap().figure(plane)
+        given.settled(plane, false, &mut Budget(u64::MAX)).unwrap().figure(plane)
     }
 
     /// Two segments, of which one is large enough for cells to pay. Every
