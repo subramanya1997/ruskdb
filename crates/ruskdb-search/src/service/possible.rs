@@ -1,6 +1,7 @@
 //! Which indexes can have something for a filter.
 
 use ruskdb_common::{Kind, Result};
+use ruskdb_split::MappedField;
 use serde_json::{Map, Value, json};
 use tantivy::query::{AllQuery, EmptyQuery};
 
@@ -92,6 +93,17 @@ impl Chance {
     /// once somebody looks. Anything else may match, as in Elasticsearch.
     fn of_clause(kind: &str, dsl: &Value, builder: &QueryBuilder, occasion: &Occasion) -> Self {
         let field = || dsl[kind].as_object()?.keys().find(|key| !matches!(key.as_str(), "boost" | "_name"));
+        let is_date = |field: &MappedField| matches!(field.kind, Kind::Date | Kind::DateNanos);
+        let asked = if kind == "exists" { dsl[kind]["field"].as_str() } else { field().map(String::as_str) };
+        // Documents have nothing of what their nested objects have, but
+        // Elasticsearch does not tell the two apart here.
+        let around = |name| Some((name, builder.mapper().level_around(builder.mapper().own_name(name))?));
+        if let Some((name, level)) = asked.and_then(around)
+            && let Some(field) = level.mapper.mapped(name)
+        {
+            let within = || json!({ "nested": { "path": *level.path, "query": dsl } });
+            return Perhaps((kind == "range" && is_date(field)).then(within));
+        }
         let is_settled = match kind {
             "range" => {
                 let mapped = field().and_then(|name| builder.mapper().mapped(name));
@@ -99,7 +111,7 @@ impl Chance {
                 if mapped.is_some_and(|field| field.runtime.is_some()) {
                     return Perhaps(None);
                 }
-                if mapped.is_some_and(|field| matches!(field.kind, Kind::Date | Kind::DateNanos)) {
+                if mapped.is_some_and(is_date) {
                     return Perhaps(Some(dsl.clone()));
                 }
                 true
@@ -177,7 +189,7 @@ mod tests {
 
     #[test]
     fn a_filter_is_settled_by_what_is_the_same_for_all_documents() {
-        let mapping = json!({ "properties": { "k": { "type": "keyword" }, "n": { "type": "long" }, "t": { "type": "date" } }, "runtime": { "made": { "type": "date" } } });
+        let mapping = json!({ "properties": { "k": { "type": "keyword" }, "n": { "type": "long" }, "t": { "type": "date" }, "o": { "type": "nested", "properties": { "k": { "type": "keyword" }, "t": { "type": "date" } } } }, "runtime": { "made": { "type": "date" } } });
         let mapping = Mapping::from_request(&mapping).unwrap();
         let config =
             IndexConfig { format: CURRENT_FORMAT, name: "a".into(), mapping, ..IndexConfig::default() };
@@ -197,6 +209,7 @@ mod tests {
             json!({ "prefix": { "_index": "b" } }),
             json!({ "range": { "other": { "gte": 1 } } }),
             json!({ "exists": { "field": "other" } }),
+            json!({ "term": { "o.other": 1 } }),
             json!({ "bool": { "must": [time(), none()] } }),
             json!({ "bool": { "must_not": all(), "filter": word() } }),
             any(json!([none(), { "match_none": {} }])),
@@ -220,6 +233,8 @@ mod tests {
             json!({ "match": { "other": "x" } }),
             json!({ "range": { "made": { "gte": 1 } } }),
             json!({ "exists": { "field": "made" } }),
+            json!({ "exists": { "field": "o.k" } }),
+            json!({ "term": { "o.k": "x" } }),
             json!({ "bool": { "must_not": [word(), time()] } }),
             any(json!([time(), word()])),
             json!({ "function_score": { "query": all(), "min_score": 9 } }),
@@ -227,6 +242,9 @@ mod tests {
             assert_eq!(of(dsl.clone()), Perhaps(None), "{dsl}");
         }
         assert_eq!(of(time()), Perhaps(Some(time())));
+        let time_of_object = json!({ "range": { "o.t": { "gte": 1 } } });
+        let within = json!({ "nested": { "path": "o", "query": time_of_object } });
+        assert_eq!(of(time_of_object), Perhaps(Some(within)));
         let both = json!({ "bool": { "must": [word(), time()], "filter": all(), "should": [time()] } });
         assert_eq!(of(both), Perhaps(Some(json!({ "bool": { "filter": [time()] } }))));
         assert_eq!(of(any(json!([time(), none(), time()]))), Perhaps(Some(any(json!([time(), time()])))));

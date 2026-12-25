@@ -10,7 +10,7 @@ use crate::mapping::full;
 use crate::{Error, FieldMapping, Kind, METADATA, Mapping, Problem, Result};
 
 /// A `passthrough` object, or a flattened field that is one, too.
-struct Open<'a> {
+pub(crate) struct Open<'a> {
     path: String,
     priority: u64,
     fields: &'a BTreeMap<String, FieldMapping>,
@@ -52,7 +52,7 @@ impl Mapping {
         names
     }
 
-    fn aliases(&self) -> (BTreeMap<String, String>, Vec<Open<'_>>) {
+    pub(crate) fn aliases(&self) -> (BTreeMap<String, String>, Vec<Open<'_>>) {
         fn walk<'a>(
             fields: &'a BTreeMap<String, FieldMapping>,
             path: &str,

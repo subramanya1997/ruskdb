@@ -159,7 +159,7 @@ impl SearchService {
             }
             let mut kinds = HashSet::new();
             for ctx in self.contexts(parts, &request).await {
-                let kind = match ctx.builder.mapper().mapped(&key.field) {
+                let kind = match ctx.builder.holding(&key.field).mapper().mapped(&key.field) {
                     Some(field) => Some(field.kind),
                     None => key.unmapped_type.as_deref().and_then(Kind::parse),
                 };
@@ -407,6 +407,7 @@ impl SearchService {
         let accounts = targets.iter().any(|target| target.fetcher.accounts());
         if targets.iter().all(|target| target.open.directory.is_local()) {
             // Everything is in local memory: one hop, no waiting on anything.
+            let pool = self.inner.pool.clone();
             let load = move || {
                 let mut opened = Opened::default();
                 let mut hits = Vec::with_capacity(targets.len());
@@ -416,7 +417,7 @@ impl SearchService {
                         None => break,
                     }
                 }
-                if accounts { account(&targets, hits) } else { Ok(hits) }
+                if accounts { account(&targets, hits, &pool) } else { Ok(hits) }
             };
             return self.compute(load).await?;
         }
@@ -452,7 +453,8 @@ impl SearchService {
         if !accounts {
             return Ok(hits);
         }
-        self.compute(move || account(&targets, hits)).await?
+        let pool = self.inner.pool.clone();
+        self.compute(move || account(&targets, hits, &pool)).await?
     }
 
     /// Loads the documents that are part of aggregations, but for those that
@@ -637,14 +639,14 @@ impl Room {
 }
 
 /// Has every hit tell how it came about.
-fn account(targets: &[Target], mut hits: Vec<Hit>) -> Result<Vec<Hit>> {
+fn account(targets: &[Target], mut hits: Vec<Hit>, pool: &rayon::ThreadPool) -> Result<Vec<Hit>> {
     let mut each: Vec<(&Target, &mut Hit)> = targets.iter().zip(&mut hits).collect();
     each.sort_by_key(|(target, _)| (target.place, target.hit.doc));
     for of_split in each.chunk_by_mut(|(a, _), (b, _)| a.place == b.place) {
         let first = of_split[0].0;
         let mut of_split: Vec<_> =
             of_split.iter_mut().map(|(target, hit)| (&target.hit, &mut **hit)).collect();
-        first.fetcher.account(&first.open.stats, &mut of_split)?;
+        first.fetcher.account(&first.open.stats, first.numbers.as_deref(), &mut of_split, pool)?;
     }
     Ok(hits)
 }

@@ -233,7 +233,16 @@ impl SuggestRequest {
                 Kind::Term { spelling, analyzer } => (&spelling.field, analyzer),
                 Kind::Phrase(phrase) => (&phrase.field, &phrase.analyzer),
             };
-            let field = place(name).ok_or_else(|| refused(format!("no mapping found for field [{name}]")))?;
+            let field = place(name).ok_or_else(|| {
+                refused(match mapper.level_around(mapper.own_name(name)) {
+                    Some(level) if level.mapper.holder(name).is_some() => {
+                        format!(
+                            "suggesting words of nested objects, as [{name}] has them, is not supported yet"
+                        )
+                    }
+                    _ => format!("no mapping found for field [{name}]"),
+                })
+            })?;
             let named = |analyzer: &Option<String>, what: &str| {
                 let known = |name: &String| {
                     mapper.analyzer(name).map_err(|_| refused(format!("{what} [{name}] doesn't exists")))

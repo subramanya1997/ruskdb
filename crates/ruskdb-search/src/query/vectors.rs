@@ -91,10 +91,10 @@ pub(crate) fn in_filter(error: Error) -> Error {
 impl Building<'_> {
     pub(super) fn knn(&self, body: &Value) -> Result<Box<dyn Query>> {
         let knn = Knn::clause(body)?;
-        if self.is_to_mark {
+        if self.spent.is_to_mark {
             knn.filter.iter().try_for_each(|filter| self.clause(filter).map(drop).map_err(in_filter))?;
             self.index.sought(&knn)?;
-            self.has_vectors.set(true);
+            self.spent.by_words.set(true);
             return Ok(Box::new(AllQuery));
         }
         let nearest = &self.occasion.nearest;

@@ -313,8 +313,9 @@ impl Statistics {
             return Ok(nothing);
         }
         let opened = AtomicUsize::new(0);
-        let schema = ctx.builder.mapper().schema();
-        let open: Vec<_> = splits.iter().map(|split| service.reader(index, split, schema, &opened)).collect();
+        let mapper = ctx.builder.mapper();
+        let schema = mapper.schema();
+        let open: Vec<_> = splits.iter().map(|split| service.reader(index, split, mapper, &opened)).collect();
         let concurrency = service.inner.config.split_concurrency.max(1);
         let open: Vec<OpenSplit> = futures::stream::iter(open).buffered(concurrency).try_collect().await?;
         // Documents of fields that do not keep their lengths.

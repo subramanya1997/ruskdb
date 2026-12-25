@@ -1141,3 +1141,46 @@ async fn points_are_in_cells_and_at_distances() {
         assert_eq!(seen, wanted, "{order}");
     }
 }
+
+/// Tiles in bounds, where one part of the index has nothing in them and there
+/// are too many tiles for a number each.
+#[tokio::test(flavor = "multi_thread")]
+async fn pages_go_on_where_no_point_is_in_bounds() {
+    let cluster = TestCluster::new();
+    let fields = json!({ "p": { "type": "geo_point" }, "q": { "type": "geo_point" } });
+    let config = json!({ "name": "places", "format": 3, "mapping": { "properties": fields } });
+    cluster.create_index(serde_json::from_value(config).unwrap()).await;
+    for (p, q) in [([20, 20], [20, 20]), ([20, 20], [-20, 20]), ([29, 12], [11, 28])] {
+        cluster.ingest_docs("places", &[json!({ "p": p, "q": q })]).await.unwrap();
+    }
+    let bounds = json!({ "top": 30, "left": 10, "bottom": 10, "right": 30 });
+    let source = |field: &str, order: &str, missing: bool| {
+        let options = json!({
+            "field": field, "precision": 17, "bounds": bounds, "order": order, "missing_bucket": missing
+        });
+        json!({ field: { "geotile_grid": options } })
+    };
+    let (near, west, east) = ("17/72817/58101", "17/69540/54909", "17/76094/61134");
+    let both = |p: &str, q: Value| json!([p, q]);
+    for (order, missing, wanted) in [
+        ("asc", false, vec![both(near, json!(near)), both(east, json!(west))]),
+        ("desc", false, vec![both(east, json!(west)), both(near, json!(near))]),
+        ("asc", true, vec![both(near, json!(null)), both(near, json!(near)), both(east, json!(west))]),
+        ("desc", true, vec![both(east, json!(west)), both(near, json!(near)), both(near, json!(null))]),
+    ] {
+        let mut page =
+            json!({ "size": 1, "sources": [source("p", order, missing), source("q", order, missing)] });
+        let mut seen = Vec::new();
+        loop {
+            let aggs = json!({ "pages": { "composite": page } });
+            let answer = aggregate(&cluster, "places", json!({ "match_all": {} }), aggs).await;
+            let keys = answer["pages"]["buckets"].as_array().unwrap().iter().map(|bucket| &bucket["key"]);
+            seen.extend(keys.map(|key| json!([key["p"], key["q"]])));
+            match answer["pages"].get("after_key") {
+                Some(key) => page["after"] = key.clone(),
+                None => break,
+            }
+        }
+        assert_eq!(seen, wanted, "{order} {missing}");
+    }
+}

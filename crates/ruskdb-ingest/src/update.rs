@@ -539,26 +539,31 @@ impl Worker {
         Ok((out, held))
     }
 
-    fn write(&self, held: Held) -> Result<()> {
+    fn write(&self, mut held: Held) -> Result<()> {
         let (writer, spool) = {
             let mut draft = self.draft.lock();
             if draft.is_none() && held.documents.is_empty() {
                 return Ok(());
             }
             if draft.is_none() {
-                *draft = Some(indexer::open(&self.ctx, &self.mapper)?);
+                *draft = Some(indexer::open(&self.ctx, self.mapper.clone())?);
             }
             let draft = draft.as_mut().expect("opened above");
             draft.source_bytes += held.source_bytes;
             draft.time_range = merge_time_range(draft.time_range, held.time_range);
             draft.multi_valued.extend(held.multi_valued);
+            for (place, document) in &mut held.documents {
+                if let Some(place) = place.filter(|_| !document.objects.is_empty()) {
+                    draft.objects.insert(place, std::mem::take(&mut document.objects));
+                }
+            }
             (draft.writer.clone(), draft.vectors.clone())
         };
         let mut documents = held.documents;
         // The last step of a chain need not be one that writes.
         documents.sort_by_key(|(place, _)| *place);
         let mut together = Vec::with_capacity(documents.len());
-        for (place, Document { doc, vectors }) in documents {
+        for (place, Document { doc, vectors, .. }) in documents {
             if let (Some(place), false) = (place, vectors.is_empty()) {
                 spool.lock().add(place, vectors)?;
             }
@@ -979,14 +984,14 @@ fn work_out(
             End::Removed(Change { place: None, version, remember: true })
         }
         (true, Some(now)) => match built.map_or_else(|| build(now.raw.as_deref().unwrap_or_default()), Ok) {
-            Ok(Built { doc, vectors, times, .. }) => {
+            Ok(Built { doc, vectors, objects, times, .. }) => {
                 let place = match now.seq_no {
                     SeqNo::Place(place) => Some(place),
                     SeqNo::Known(_) => None,
                 };
                 let version = NewVersion::Exactly(now.version);
                 let change = Change { place, version, remember: false };
-                let document = Document { doc, vectors };
+                let document = Document { doc, vectors, objects };
                 let bytes = now.raw.map_or(0, |raw| raw.len());
                 End::Written { document, times, bytes, routing: now.routing, change }
             }

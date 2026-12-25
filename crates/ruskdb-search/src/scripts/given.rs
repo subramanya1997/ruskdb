@@ -4,7 +4,7 @@
 use std::rc::Rc;
 
 use ruskdb_split::{MappedField, Scalar};
-use tantivy::{DocId, TantivyDocument};
+use tantivy::DocId;
 
 use super::Fields;
 use crate::fetch::Held;
@@ -30,9 +30,8 @@ impl Given {
         self.values.get(field).filter(|_| self.doc == Some(doc)).cloned()
     }
 
-    pub fn read(&mut self, doc: DocId, stored: &TantivyDocument, fields: &Fields) {
-        let held = Held::new(fields.mapper.source_of(stored), fields.mapper.held_apart(stored));
-        let of = |name: &str| fields.mapper.mapped(name).map(|field| values(field, &held, fields));
+    pub fn read(&mut self, doc: DocId, held: &Held<'_>, fields: &Fields) {
+        let of = |name: &str| fields.mapped(name).map(|field| values(field, held, fields));
         self.values = self.names.iter().map(|name| of(name).unwrap_or_default().into()).collect();
         self.doc = Some(doc);
     }
@@ -40,7 +39,7 @@ impl Given {
 
 /// Values that are not in the index are left out here, too.
 fn values(field: &MappedField, held: &Held<'_>, fields: &Fields) -> Vec<Scalar> {
-    let sources = std::iter::once(field.source.as_str()).chain(fields.copied_to(&field.name));
+    let sources = std::iter::once(field.source.as_str()).chain(fields.copied_to(&field.source));
     let given = sources.flat_map(|source| held.source.given(field, source));
     let taken = given.filter_map(|value| match field.taken(value).ok()?? {
         Scalar::Point(point) => point.rounded().ok().map(Scalar::Point),

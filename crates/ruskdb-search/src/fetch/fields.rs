@@ -1,15 +1,18 @@
 //! `fields`: values as the source has them, in the form the mapping gives
 //! them.
 
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
+use std::ops::ControlFlow;
 
 use ruskdb_common::{DOC_COUNT, Kind, MODE_FIELD, Result, glob, java_text};
 use ruskdb_split::{MappedField, Scalar, base64_text, ip_text};
 use serde_json::{Map, Value};
 
 use super::columns::{ColumnAsked, Format, date_format, not_fetched, parse_date_format, show_date};
-use super::document::Held;
+use super::document::{Held, Part};
 use super::features::FeaturePlan;
+use crate::nested::inner::{each_object, rest_of};
 use crate::query::Occasion;
 use crate::request::{FieldAsked, StoredFields};
 use crate::response::single;
@@ -21,14 +24,31 @@ pub(crate) struct FieldPlan {
     mapped: BTreeMap<String, Format>,
     /// Those that the source says nothing about.
     pub computed: Vec<ColumnAsked>,
+    /// The same for those that are shown in nested objects, each of which
+    /// gets what they are for the hit.
+    pub placed: Vec<ColumnAsked>,
+    /// The names of those that are shown right in here.
+    here: Vec<String>,
     /// Metadata, by name.
     pub system: Vec<String>,
-    /// What says which series a document belongs to, and what is the same for
-    /// all documents.
+    /// What says which series a document belongs to.
     pub series: Vec<ColumnAsked>,
+    /// What the mapping has the values of, with these.
+    constants: BTreeMap<String, String>,
     /// Patterns for what is not mapped.
     unmapped: Vec<String>,
     features: FeaturePlan,
+    /// For the nested objects right in here.
+    inside: Vec<Inside>,
+}
+
+#[derive(Debug)]
+struct Inside {
+    /// Where they are, in full and from here.
+    path: String,
+    name: String,
+    level: usize,
+    plan: FieldPlan,
 }
 
 /// Metadata that can be asked for like a field.
@@ -36,8 +56,26 @@ const READABLE: &[&str] = &[DOC_COUNT, "_id", "_ignored", "_index", MODE_FIELD, 
 const INTERNAL: &[&str] = &["_feature", "_field_names", "_nested_path", "_seq_no", "_source"];
 
 impl FieldPlan {
-    pub fn resolve(asked: &[FieldAsked], ctx: &QueryContext, occasion: &Occasion) -> Result<Self> {
+    /// `root` is the context of the documents, and `hit` that of the hits.
+    pub fn resolve(
+        asked: &[FieldAsked],
+        root: &QueryContext,
+        hit: &QueryContext,
+        occasion: &Occasion,
+    ) -> Result<Self> {
+        Self::at(asked, root, root, hit, occasion)
+    }
+
+    /// For what `ctx` is about.
+    fn at(
+        asked: &[FieldAsked],
+        root: &QueryContext,
+        ctx: &QueryContext,
+        hit: &QueryContext,
+        occasion: &Occasion,
+    ) -> Result<Self> {
         let mut plan = Self { features: FeaturePlan::resolve(asked, ctx)?, ..Self::default() };
+        let (builder, mapper) = (&ctx.builder, ctx.builder.mapper());
         for asked in asked {
             let name = asked.name.as_str();
             if INTERNAL.contains(&name) {
@@ -49,24 +87,30 @@ impl FieldPlan {
                 continue;
             }
             // Not in the source, but in a column.
-            if ctx.builder.mapper().series_column(name).is_some() {
+            if mapper.series_column(name).is_some() {
                 plan.series.push(ColumnAsked::of_series(name));
                 continue;
             }
-            for (name, constant) in ctx.builder.mapper().constants_called(name) {
+            // Values of nested objects are shown with these, wherever else they
+            // are indexed.
+            let own = |name: &str| root.builder.holding(name).level() == builder.level();
+            // Constants are not of any object, so they are where their name is.
+            let around = |name: &str| root.builder.mapper().level_around(name).map(|level| &level.path);
+            let here = builder.level().map(|level| &root.builder.mapper().levels()[level].path);
+            for (name, constant) in mapper.constants_called(name).filter(|(name, _)| around(name) == here) {
                 if asked.format.is_some() {
                     let kind = Kind::ConstantKeyword.name();
                     let why = format!("Field [{name}] of type [{kind}] doesn't support formats.");
                     return Err(not_fetched(name, &asked.name, why).into());
                 }
-                if let Some(value) = constant.value().filter(|_| !plan.has_series(name)) {
-                    plan.series.push(ColumnAsked::of_same(name, value));
+                if let Some(value) = constant.value() {
+                    plan.constants.insert(name.to_owned(), value.to_owned());
                 }
             }
-            for (field, name, _) in ctx.builder.mapper().holders(name) {
+            for (field, name, _) in mapper.holders(name).filter(|(_, name, _)| own(name)) {
                 if field.runtime.is_some() || field.script.is_some() {
                     plan.computed.retain(|known| known.name != name);
-                    plan.computed.push(ColumnAsked::made(field, Some(asked), ctx, occasion)?);
+                    plan.computed.push(ColumnAsked::made(field, Some(asked), hit, occasion)?);
                     continue;
                 }
                 let is_date = matches!(field.kind, Kind::Date | Kind::DateNanos | Kind::DateRange);
@@ -92,11 +136,21 @@ impl FieldPlan {
                 plan.unmapped.push(asked.name.clone());
             }
         }
+        for (number, level) in root.builder.mapper().levels().iter().enumerate() {
+            if level.above != builder.level() {
+                continue;
+            }
+            let mut inner = Self::at(asked, root, &root.levels[number], hit, occasion)?;
+            inner.here = inner.computed.iter().map(|column| column.name.clone()).collect();
+            plan.placed.extend(inner.computed.drain(..).chain(inner.placed.drain(..)));
+            if inner.reads_source() || !inner.here.is_empty() || !inner.constants.is_empty() {
+                let above = level.above.map(|above| &root.builder.mapper().levels()[above].path);
+                let name = above.and_then(|above| rest_of(&level.path, above)).unwrap_or(&level.path);
+                let (path, name) = (level.path.to_string(), name.to_string());
+                plan.inside.push(Inside { path, name, level: number, plan: inner });
+            }
+        }
         Ok(plan)
-    }
-
-    fn has_series(&self, name: &str) -> bool {
-        self.series.iter().any(|asked| asked.name == name)
     }
 
     pub fn shows(&self, name: &str) -> bool {
@@ -105,11 +159,33 @@ impl FieldPlan {
 
     /// Whether the source has to be read.
     pub fn reads_source(&self) -> bool {
-        !self.mapped.is_empty() || !self.unmapped.is_empty() || !self.features.is_empty()
+        let has_fields = !self.mapped.is_empty() || !self.unmapped.is_empty();
+        has_fields || !self.features.is_empty() || !self.inside.is_empty()
+    }
+
+    /// The fields that have the same value whatever the source says.
+    pub fn constants(&self) -> impl Iterator<Item = (String, Value)> {
+        self.constants.iter().map(|(name, value)| (name.clone(), vec![value.as_str()].into()))
     }
 
     /// The values of the fields, and those that were left out of the index.
-    pub fn read(&self, held: &Held<'_>, ctx: &QueryContext) -> (Map<String, Value>, Map<String, Value>) {
+    /// `placed` has those of [`placed`](Self::placed) by their names.
+    pub fn read(
+        &self,
+        held: &Held<'_>,
+        placed: &HashMap<String, Vec<Value>>,
+        root: &QueryContext,
+    ) -> (Map<String, Value>, Map<String, Value>) {
+        self.read_part(Part::Whole(held), placed, root, root)
+    }
+
+    fn read_part(
+        &self,
+        part: Part<'_>,
+        placed: &HashMap<String, Vec<Value>>,
+        root: &QueryContext,
+        ctx: &QueryContext,
+    ) -> (Map<String, Value>, Map<String, Value>) {
         let mapper = ctx.builder.mapper();
         let (mut found, mut ignored) = (Map::new(), Map::new());
         for (name, format) in &self.mapped {
@@ -119,9 +195,9 @@ impl FieldPlan {
             let is_key = key.is_some();
             // Copies to a key are found there, but not shown.
             let own = key.as_deref().unwrap_or(&field.source);
-            let copied = ctx.copied_to(&field.name).filter(|_| !is_key);
+            let copied = ctx.copied_to(&field.source).filter(|_| !is_key);
             let sources = std::iter::once(own).chain(copied);
-            for value in sources.flat_map(|source| held.source.given(field, source)) {
+            for value in sources.flat_map(|source| part.given(field, source)) {
                 if field.kind == Kind::Flattened {
                     match value {
                         Value::Null => {}
@@ -165,10 +241,68 @@ impl FieldPlan {
                 ignored.insert(name.clone(), Value::Array(left_out));
             }
         }
-        self.features.read(held, ctx, &mut found);
+        for name in &self.here {
+            if let Some(values) = placed.get(name).filter(|values| !values.is_empty()) {
+                found.insert(name.clone(), values.clone().into());
+            }
+        }
+        if let Part::Object(..) = part {
+            found.extend(self.constants());
+        }
+        self.features.read(part, ctx, &mut found);
         if !self.unmapped.is_empty() {
-            for (key, value) in held.source.top() {
-                self.unmapped(key, value, ctx, &mut found);
+            match part {
+                Part::Whole(held) => {
+                    for (key, value) in held.source.top() {
+                        self.unmapped(key, value, ctx, &mut found);
+                    }
+                }
+                Part::Object(at, object) => {
+                    for (key, value) in object {
+                        self.unmapped(&format!("{at}.{key}"), value, ctx, &mut found);
+                    }
+                }
+            }
+        }
+        for inside in &self.inside {
+            let mut objects = Vec::new();
+            let mut read = |object: Cow<'_, Map<String, Value>>| {
+                let (fields, _) = inside.plan.read_part(
+                    Part::Object(&inside.path, &object),
+                    placed,
+                    root,
+                    &root.levels[inside.level],
+                );
+                // By their names from there on.
+                let mut named = Map::new();
+                for (name, value) in fields {
+                    if let Some(rest) = rest_of(&name, &inside.path) {
+                        named.insert(rest.to_owned(), value);
+                        continue;
+                    }
+                    // A shorter name that does not say in what objects it is.
+                    match (found.get_mut(&name), value) {
+                        (Some(Value::Array(known)), Value::Array(values)) => known.extend(values),
+                        (_, value) => _ = found.insert(name, value),
+                    }
+                }
+                if !named.is_empty() {
+                    objects.push(Value::Object(named));
+                }
+                ControlFlow::Continue(())
+            };
+            let _ = match part {
+                Part::Whole(held) => {
+                    each_object(held.source.holding(&inside.path), &inside.path, &mut |object| read(object))
+                }
+                Part::Object(_, object) => each_object(object, &inside.name, &mut |object| read(object)),
+            };
+            if !objects.is_empty() {
+                let name = match part {
+                    Part::Whole(_) => inside.name.clone(),
+                    Part::Object(at, _) => format!("{at}.{}", inside.name),
+                };
+                found.insert(name, objects.into());
             }
         }
         (found, ignored)
@@ -178,6 +312,8 @@ impl FieldPlan {
         match value {
             // It is there as a whole.
             _ if self.shows(path) || ctx.builder.mapper().special(path).is_some() => {}
+            // These have their own.
+            _ if self.inside.iter().any(|inside| rest_of(path, &inside.path).is_some()) => {}
             Value::Object(object) => {
                 for (key, value) in object {
                     self.unmapped(&format!("{path}.{key}"), value, ctx, found);
@@ -240,7 +376,7 @@ impl StoredPlan {
             let field = ctx.builder.mapper().mapped(name);
             let Some(field) = field.filter(|_| !found.contains_key(name)) else { continue };
             let given = held.stored(field).unwrap_or_else(|| {
-                let sources = std::iter::once(field.source.as_str()).chain(ctx.copied_to(&field.name));
+                let sources = std::iter::once(field.source.as_str()).chain(ctx.copied_to(&field.source));
                 sources.flat_map(|source| held.source.given(field, source)).collect()
             });
             if let Some(ends) = field.reading().ends.as_deref() {

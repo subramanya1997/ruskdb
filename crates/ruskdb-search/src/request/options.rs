@@ -236,11 +236,33 @@ pub struct InnerHits {
 }
 
 /// The most hits an `inner_hits` section may ask for, all pages included.
-const MAX_INNER_HITS: usize = 100;
+pub(crate) const MAX_INNER_HITS: usize = 100;
 
 impl InnerHits {
     /// `None` for the name leaves naming to whoever asked.
     pub fn from_json(value: &Value) -> Result<(Option<String>, SearchRequest)> {
+        let (name, request) = Self::read(value)?;
+        request.check_inner_window(name.as_deref(), MAX_INNER_HITS as u64)?;
+        Ok((name, request))
+    }
+
+    /// Those of nested objects, of which an index may allow more.
+    pub fn of_objects(value: &Value) -> Result<(Option<String>, SearchRequest)> {
+        let (name, request) = Self::read(value)?;
+        let refused = |what: &str| {
+            let why = format!("[{what}] in the [inner_hits] of [nested] is not supported yet");
+            Problem::bad("illegal_argument_exception", why).into()
+        };
+        if request.collapse.is_some() {
+            return Err(refused("collapse"));
+        }
+        if request.seq_no_primary_term {
+            return Err(Error::invalid("nested documents are not assigned sequence numbers"));
+        }
+        Ok((name, request))
+    }
+
+    fn read(value: &Value) -> Result<(Option<String>, SearchRequest)> {
         let mut name = None;
         let mut request = SearchRequest { size: 3, track_total: TrackTotal::Exact, ..Default::default() };
         for (option, value) in object("inner_hits", value)? {
@@ -266,19 +288,28 @@ impl InnerHits {
                     request.read(option, value)?;
                 }
                 "collapse" => request.collapse = Some(Collapse::nested(value)?),
+                // Whoever asks has found out whether it is mapped.
+                "ignore_unmapped" if value.is_boolean() => {}
                 _ => return Err(x_content(format!("[inner_hits] unknown field [{option}]"))),
             }
         }
-        if request.from + request.size > MAX_INNER_HITS {
-            return Err(Error::invalid(format!(
-                "Inner result window is too large, the inner hit definition's [{}]'s from + size must be less than \
-                 or equal to: [{MAX_INNER_HITS}] but was [{}]. This limit can be set by changing the \
-                 [index.max_inner_result_window] index level setting.",
-                name.unwrap_or_default(),
-                request.from + request.size
-            )));
-        }
         Ok((name, request))
+    }
+}
+
+impl SearchRequest {
+    /// Refuses more hits within a hit than an index allows.
+    pub(crate) fn check_inner_window(&self, name: Option<&str>, limit: u64) -> Result<()> {
+        let window = self.from.saturating_add(self.size);
+        if window as u64 <= limit {
+            return Ok(());
+        }
+        Err(Error::invalid(format!(
+            "Inner result window is too large, the inner hit definition's [{}]'s from + size must be less than or \
+             equal to: [{limit}] but was [{window}]. This limit can be set by changing the \
+             [index.max_inner_result_window] index level setting.",
+            name.unwrap_or_default(),
+        )))
     }
 }
 

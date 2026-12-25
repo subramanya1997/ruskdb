@@ -141,9 +141,9 @@ Goal: filtered approximate nearest-neighbour search with a cold query in single-
 - [ ] Filter bitmap shared with the text query; planner picks brute force for selective filters
 - [ ] Filter-aware cluster selection (probe the nearest clusters that contain matches)
 - [x] `knn` search option and clause, with filters, thresholds and several sections
-- [ ] Reciprocal rank fusion and weighted linear fusion
+- [x] Reciprocal rank fusion and weighted linear fusion
 - [x] `sparse_vector`, `rank_feature`, `rank_features` and the queries for them, without inference
-- [x] Retrievers: `standard`, `knn`, `rescorer`, `diversify`, `pinned`
+- [x] Retrievers: `standard`, `knn`, `rrf`, `linear`, `rescorer`, `diversify`, `pinned`
 - [ ] Rescore hook for external rerankers
 - [ ] Benchmarks: recall against latency and GETs per query, on standard ANN datasets, with and without filters
 
