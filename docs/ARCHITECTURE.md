@@ -896,6 +896,10 @@ An index without vectors has no such file, and nothing looks for one.
   document if the mapping does not say. `index_options` are checked, kept and
   returned as given. The kinds of `flat` that do not rescore match every
   document that has a vector, as in Elasticsearch; all others find `k`.
+- **Vectors of documents** can be what is looked for (`lookup`). They are read
+  from the file of vectors, whatever the source has, once for a request before
+  anything else is done. An alias with a filter gives those of the documents
+  that match it.
 - **Sources** leave vectors out unless a request asks for them
   (`index.mapping.exclude_source_vectors`). They are kept as they were
   written, so nothing is lost to rounding when a document is updated or

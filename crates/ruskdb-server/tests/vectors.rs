@@ -14,6 +14,8 @@ use tower::ServiceExt;
 mod features;
 #[path = "vectors/left_out.rs"]
 mod left_out;
+#[path = "vectors/lookups.rs"]
+mod lookups;
 #[path = "vectors/values.rs"]
 mod values;
 

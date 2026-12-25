@@ -23,7 +23,7 @@ use crate::knn::{self, Best, Findings, Found, Given, Knn, Lookup, Nearest, Needs
 use crate::limits;
 use crate::query::mishap::{Abandoned, Mishap};
 use crate::query::{Built, Clauses, Occasion, calls_stored_scripts, in_filter, narrowed};
-use crate::request::{Rescore, SearchRequest, SourceFilter};
+use crate::request::{FieldAsked, Rescore, SearchRequest};
 use crate::response::Hit;
 use crate::together::Together;
 use crate::turn;
@@ -38,6 +38,8 @@ const REMOTE_UNITS: usize = 8;
 const MAX_FOUND: usize = 1_000_000;
 /// Vectors a request may take from documents.
 const MAX_LOOKUPS: usize = 100;
+/// The type of the error if one is not there.
+pub(super) const LOOKUP_FAILED: &str = "status_exception";
 
 /// What the `knn` sections of a request have found in one index.
 #[derive(Clone, Default)]
@@ -484,31 +486,27 @@ impl SearchService {
         Ok(request)
     }
 
+    /// The vector a document has in a field, whether or not its source has
+    /// it.
     async fn look_up(&self, lookup: &Lookup, expand: Expand, left: &mut usize) -> Result<Value> {
         *left = left.checked_sub(1).ok_or_else(|| {
             Error::invalid(format!("more than {MAX_LOOKUPS} vectors are to be taken from documents"))
         })?;
         let Lookup { index, id, path, .. } = lookup;
-        let index = match &self.resolve(Scope { expression: index, expand }).await?[..] {
-            [only] => only.index.clone(),
-            _ => index.clone(),
-        };
         let missing = |what: String| {
             let reason = format!("{what} for lookup query vector builder.");
-            Error::from(Problem::new(404, "status_exception", reason))
+            Error::from(Problem::new(404, LOOKUP_FAILED, reason))
         };
-        let hit = self.document(index.clone(), id.clone(), path.clone()).await?;
+        // An alias may hide the document, so it is looked for by the name
+        // that was given, if that stands for one index only.
+        let targets = self.resolve(Scope { expression: index, expand }).await?;
+        let one = if let [only] = &targets[..] { &only.index } else { index };
+        let hit = self.with_column(one.clone(), Lookup::clone(lookup), expand).await?;
         let hit =
             hit.ok_or_else(|| missing(format!("Document with id [{id}] not found in index [{index}]")))?;
-        let source: Value = match &hit.source {
-            Some(source) => serde_json::from_str(source.get()).map_err(Error::internal)?,
-            None => Value::Null,
-        };
-        match value_at(&source, path) {
-            None | Some(Value::Null) => {
-                Err(missing(format!("Field [{path}] not found in document with id [{id}]")))
-            }
-            Some(vector @ (Value::Array(_) | Value::String(_))) => Ok(vector.clone()),
+        match hit.fields.get(path).and_then(|values| values.get(0)) {
+            None => Err(missing(format!("Field [{path}] not found in document with id [{id}]"))),
+            Some(vector @ Value::Array(_)) => Ok(vector.clone()),
             Some(other) => {
                 let reason = format!(
                     "Field [{path}] in document with id [{id}] is of unsupported type [{}] for lookup query \
@@ -520,26 +518,30 @@ impl SearchService {
         }
     }
 
-    /// One field of a document. Boxed, as this is a search within a search.
-    fn document(&self, index: String, id: String, field: String) -> BoxFuture<'static, Result<Option<Hit>>> {
+    /// A document with the values of the field it is looked up for, which is
+    /// in the index `one`. Boxed, as this is a search within a search.
+    fn with_column(
+        &self,
+        one: String,
+        Lookup { index, id, path, .. }: Lookup,
+        expand: Expand,
+    ) -> BoxFuture<'static, Result<Option<Hit>>> {
         let service = self.clone();
-        let filter = SourceFilter { includes: vec![field], ..SourceFilter::default() };
         async move {
-            let ids = vec![id.clone()];
-            let mut found = service.documents(&index, ids, Some(Some(filter)), Duration::ZERO).await?;
-            Ok(found.remove(&id))
+            // This is what makes the search see the latest.
+            service.inner.metastore.manifest(&one, Duration::ZERO).await?;
+            let request = SearchRequest {
+                size: 1,
+                query: Some(json!({ "ids": { "values": [id] } })),
+                include_source: false,
+                docvalue_fields: vec![FieldAsked { name: path, format: None, include_unmapped: false }],
+                ..SearchRequest::default()
+            };
+            let found = service.search(Scope { expression: &index, expand }, &request).await?;
+            Ok(found.hits.into_iter().next())
         }
         .boxed()
     }
-}
-
-/// The value at a path like `a.b`, whose names may have dots in them.
-fn value_at<'a>(value: &'a Value, path: &str) -> Option<&'a Value> {
-    let object = value.as_object()?;
-    if let Some(value) = object.get(path) {
-        return Some(value);
-    }
-    path.match_indices('.').find_map(|(dot, _)| value_at(object.get(&path[..dot])?, &path[dot + 1..]))
 }
 
 fn java_type(value: &Value) -> &'static str {
@@ -547,6 +549,7 @@ fn java_type(value: &Value) -> &'static str {
         Value::Bool(_) => "java.lang.Boolean",
         Value::Number(n) if n.is_f64() => "java.lang.Double",
         Value::Number(_) => "java.lang.Long",
+        Value::String(_) => "java.lang.String",
         _ => "java.util.Map",
     }
 }
