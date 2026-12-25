@@ -264,6 +264,10 @@ impl<C: TwoSteps> TwoSteps for DemotingSteps<C> {
         self.at
     }
 
+    fn follow(&mut self) {
+        self.positive.follow();
+    }
+
     fn confirm(&mut self) -> bool {
         self.positive.confirm()
     }

@@ -152,9 +152,14 @@ impl Stepping for GuardedWeight {
     }
 
     fn on<C: Clause>(&self, segment: &SegmentReader, boost: Score) -> tantivy::Result<GuardedSteps<C>> {
-        let (required, plain_required) = self.all(Occur::Must, segment, boost)?;
-        let (excluded, plain_excluded) = self.all(Occur::MustNot, segment, 1.0)?;
-        let (optional, plain_optional) = self.all(Occur::Should, segment, boost)?;
+        let (mut required, plain_required) = self.all::<C>(Occur::Must, segment, boost)?;
+        let (mut excluded, plain_excluded) = self.all::<C>(Occur::MustNot, segment, 1.0)?;
+        let (mut optional, plain_optional) = self.all::<C>(Occur::Should, segment, boost)?;
+        // The first one leads, or else those of which some have to match.
+        required.iter_mut().skip(1).chain(&mut excluded).for_each(C::follow);
+        if !required.is_empty() {
+            optional.iter_mut().for_each(C::follow);
+        }
         Ok(GuardedSteps {
             required,
             excluded,
@@ -198,6 +203,11 @@ impl<C: TwoSteps> TwoSteps for GuardedSteps<C> {
             }
             self.at = next;
         }
+    }
+
+    fn follow(&mut self) {
+        self.required.iter_mut().take(1).for_each(C::follow);
+        self.optional.follow();
     }
 
     fn confirm(&mut self) -> bool {

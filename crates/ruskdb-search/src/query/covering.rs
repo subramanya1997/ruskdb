@@ -230,6 +230,10 @@ impl<C: TwoSteps> TwoSteps for CoveringSteps<C> {
         self.several.propose(target)
     }
 
+    fn follow(&mut self) {
+        self.several.follow();
+    }
+
     fn confirm(&mut self) -> bool {
         let needed = self.least.of(self.several.at());
         self.needed = needed.unwrap_or(0);

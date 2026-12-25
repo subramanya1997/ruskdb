@@ -463,6 +463,10 @@ impl<C: TwoSteps> TwoSteps for FunctionScoreSteps<C> {
         self.at
     }
 
+    fn follow(&mut self) {
+        self.inner.follow();
+    }
+
     fn confirm(&mut self) -> bool {
         self.inner.confirm() && self.modes.min_score.is_none_or(|least| self.scored() >= least)
     }

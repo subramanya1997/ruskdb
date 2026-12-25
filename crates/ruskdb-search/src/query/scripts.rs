@@ -371,6 +371,10 @@ impl<C: TwoSteps> TwoSteps for ScriptScoreSteps<C> {
         self.at
     }
 
+    fn follow(&mut self) {
+        self.inner.follow();
+    }
+
     fn confirm(&mut self) -> bool {
         self.inner.confirm() && self.min_score.is_none_or(|least| self.scored().boosted >= least)
     }

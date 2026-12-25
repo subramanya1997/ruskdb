@@ -25,6 +25,9 @@ pub(crate) trait TwoSteps: Send + 'static {
     /// Goes to the first document from `target` on that may match, unless it
     /// is at one already. Targets do not decrease.
     fn propose(&mut self, target: DocId) -> DocId;
+    /// Told when others say from now on which documents to look at. To look
+    /// for the next match is of no use then.
+    fn follow(&mut self) {}
     /// Whether the document it is at matches. Asked once at most.
     fn confirm(&mut self) -> bool;
     /// The score of that document, once it is confirmed.
@@ -38,6 +41,10 @@ type Boxed = Box<dyn TwoSteps>;
 impl TwoSteps for Boxed {
     fn propose(&mut self, target: DocId) -> DocId {
         (**self).propose(target)
+    }
+
+    fn follow(&mut self) {
+        (**self).follow();
     }
 
     fn confirm(&mut self) -> bool {
@@ -79,12 +86,17 @@ pub(super) struct Plain {
     /// Whether that one is known to match. If not, the scorer may only be
     /// asked whether some document does.
     is_match: bool,
+    /// Whether others say which documents to look at. A scorer gets either
+    /// all its documents from it or questions about some, but no mixture:
+    /// that of a range reads many ahead for the first, and forgets them with
+    /// the second.
+    follows: bool,
 }
 
 impl Clause for Plain {
     fn of(scorer: Box<dyn Scorer>) -> Self {
         let at = scorer.doc();
-        Self { scorer, at, is_match: true }
+        Self { scorer, at, is_match: true, follows: false }
     }
 }
 
@@ -100,13 +112,19 @@ impl Plain {
 impl TwoSteps for Plain {
     fn propose(&mut self, target: DocId) -> DocId {
         if self.at < target {
-            if self.is_match && self.at + 1 == target {
+            if self.follows {
+                self.look_at(target);
+            } else if self.at + 1 == target {
                 self.at = self.scorer.advance();
             } else {
-                self.look_at(target);
+                self.at = self.scorer.seek(target);
             }
         }
         self.at
+    }
+
+    fn follow(&mut self) {
+        self.follows = true;
     }
 
     fn confirm(&mut self) -> bool {
@@ -140,12 +158,14 @@ pub(super) struct InSteps<S> {
     at: Cell<DocId>,
     /// Whether that one is known to match.
     is_match: Cell<bool>,
+    follows: bool,
 }
 
 impl<S: TwoSteps> InSteps<S> {
     fn new(steps: S, segment: &SegmentReader) -> Self {
         let alive = segment.alive_bitset().cloned();
-        Self { steps: RefCell::new(steps), alive, at: Cell::new(0), is_match: Cell::new(false) }
+        let (at, is_match) = (Cell::new(0), Cell::new(false));
+        Self { steps: RefCell::new(steps), alive, at, is_match, follows: false }
     }
 
     fn confirms(&self, steps: &mut S, doc: DocId) -> bool {
@@ -186,6 +206,10 @@ impl<S: TwoSteps> DocSet for InSteps<S> {
     }
 
     fn seek_danger(&mut self, target: DocId) -> SeekDangerResult {
+        if !self.follows {
+            self.follows = true;
+            self.steps.get_mut().follow();
+        }
         // It may have been asked about documents up to here, and said no.
         if self.at.get() < target || (self.at.get() == target && !self.is_match.get()) {
             let steps = &mut *self.steps.borrow_mut();
@@ -277,9 +301,9 @@ impl<W: Stepping> Weight for SteppingWeight<W> {
 pub(super) fn all_scored(scorer: Box<dyn Scorer>, score: Score) -> Box<dyn Scorer> {
     match scorer.downcast::<InSteps<Boxed>>() {
         Ok(scorer) => {
-            let InSteps { steps, alive, at, is_match } = *scorer;
+            let InSteps { steps, alive, at, is_match, follows } = *scorer;
             let steps: Boxed = Box::new(Constant { steps: steps.into_inner(), score });
-            Box::new(InSteps { steps: RefCell::new(steps), alive, at, is_match })
+            Box::new(InSteps { steps: RefCell::new(steps), alive, at, is_match, follows })
         }
         Err(scorer) => Box::new(ConstScorer::new(scorer, score)),
     }
@@ -293,6 +317,10 @@ struct Constant {
 impl TwoSteps for Constant {
     fn propose(&mut self, target: DocId) -> DocId {
         self.steps.propose(target)
+    }
+
+    fn follow(&mut self) {
+        self.steps.follow();
     }
 
     fn confirm(&mut self) -> bool {
@@ -323,7 +351,9 @@ pub(crate) struct Among {
 
 impl Among {
     pub fn new(scorer: Box<dyn Scorer>) -> Self {
-        Self { steps: Boxed::of(scorer), at: TERMINATED, is_match: false }
+        let mut steps = Boxed::of(scorer);
+        steps.follow();
+        Self { steps, at: TERMINATED, is_match: false }
     }
 
     /// Whether it can still be asked about a document, as it only goes
@@ -435,6 +465,10 @@ impl<C: TwoSteps> Several<C> {
         self.matched.iter().map(|&n| self.each[n].score())
     }
 
+    pub fn follow(&mut self) {
+        self.each.iter_mut().for_each(C::follow);
+    }
+
     pub fn at(&self) -> DocId {
         self.doc
     }
@@ -514,5 +548,99 @@ impl<J: Judge> TwoSteps for JudgedSteps<J> {
 
     fn cost(&self) -> u64 {
         u64::from(self.end) * COST
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Even documents. Once asked about some, it wants to hear nothing but
+    /// questions.
+    struct Even {
+        at: DocId,
+        is_asked: bool,
+    }
+
+    const END: DocId = 100;
+
+    fn even() -> Box<dyn Scorer> {
+        Box::new(Even { at: 0, is_asked: false })
+    }
+
+    impl DocSet for Even {
+        fn advance(&mut self) -> DocId {
+            self.seek(self.at + 1)
+        }
+
+        fn seek(&mut self, target: DocId) -> DocId {
+            assert!(!self.is_asked, "asked about {} and then told to go to {target}", self.at);
+            let next = target.next_multiple_of(2);
+            self.at = if next < END { next } else { TERMINATED };
+            self.at
+        }
+
+        fn seek_danger(&mut self, target: DocId) -> SeekDangerResult {
+            (self.is_asked, self.at) = (true, target);
+            match target {
+                END.. => SeekDangerResult::SeekLowerBound(TERMINATED),
+                _ if target % 2 == 0 => SeekDangerResult::Found,
+                _ => SeekDangerResult::SeekLowerBound(target + 1),
+            }
+        }
+
+        fn doc(&self) -> DocId {
+            self.at
+        }
+
+        fn size_hint(&self) -> u32 {
+            END / 2
+        }
+    }
+
+    impl Scorer for Even {
+        fn score(&mut self) -> Score {
+            1.0
+        }
+    }
+
+    fn in_steps() -> InSteps<Plain> {
+        let (at, is_match) = (Cell::new(0), Cell::new(false));
+        InSteps { steps: RefCell::new(Plain::of(even())), alive: None, at, is_match, follows: false }
+    }
+
+    #[test]
+    fn who_is_asked_about_documents_is_not_told_to_go_on() {
+        let mut among = Among::new(even());
+        let mut clause = in_steps();
+        for doc in (0..20).chain([41, 42, 43, 98, 99, 100, 101]) {
+            let is_even = doc < END && doc % 2 == 0;
+            assert_eq!(among.has(doc), is_even, "{doc}");
+            assert_eq!(clause.seek_danger(doc) == SeekDangerResult::Found, is_even, "{doc}");
+        }
+    }
+
+    #[test]
+    fn the_end_stays_the_end() {
+        for follows in [false, true] {
+            let mut clause = Plain::of(even());
+            if follows {
+                clause.follow();
+            }
+            assert_eq!(clause.propose(TERMINATED), TERMINATED);
+            assert_eq!(clause.propose(TERMINATED), TERMINATED);
+        }
+    }
+
+    #[test]
+    fn who_leads_goes_from_match_to_match() {
+        let mut clause = in_steps();
+        let mut found = vec![clause.doc()];
+        while clause.doc() != TERMINATED {
+            found.push(clause.advance());
+        }
+        assert_eq!(found, (0..END).step_by(2).chain([TERMINATED]).collect::<Vec<_>>());
+        let mut clause = in_steps();
+        assert_eq!([clause.seek(7), clause.advance(), clause.seek(99)], [8, 10, TERMINATED]);
     }
 }

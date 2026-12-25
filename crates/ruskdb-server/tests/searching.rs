@@ -707,12 +707,11 @@ async fn numbers_from_columns_have_the_format_asked_for() {
 async fn text_that_asks_for_a_column_is_told_that_there_is_none() {
     let api = Api::new();
     api.index("a", json!({ "t": { "type": "text", "fielddata": true } }), &[json!({ "t": "x" })]).await;
+    // Scripts get the words of the source.
     let script = json!({ "s": { "script": { "source": "doc['t'].value" } } });
-    for body in [
-        json!({ "sort": ["t"] }),
-        json!({ "aggs": { "a": { "terms": { "field": "t" } } } }),
-        json!({ "script_fields": script }),
-    ] {
+    let found = api.search("/a/_search", json!({ "script_fields": script })).await;
+    assert_eq!(hits(&found)[0]["fields"]["s"], json!(["x"]));
+    for body in [json!({ "sort": ["t"] }), json!({ "aggs": { "a": { "terms": { "field": "t" } } } })] {
         let (status, answer) = api.refused("/a/_search", body.clone()).await;
         assert_eq!(status, 400, "{answer}");
         assert!(
