@@ -210,10 +210,9 @@ the shape of Elasticsearch with what is true here:
 - A node knows of no other. `_nodes`, `_cat/nodes` and `_tasks` are about the
   node that answers, and so are counters: how many documents were written,
   searches run, splits merged or responses taken from the cache. They are kept
-  in memory,
-  begin at zero with the node and with every new index, and have to be added up
-  over all nodes by whoever wants the total. Sizes and numbers of documents
-  come from the manifest and are the same everywhere.
+  in memory, begin at zero with the node and with every new index, and have to
+  be added up over all nodes by whoever wants the total. Sizes and numbers of
+  documents come from the manifest and are the same everywhere.
 - What does not exist (heap, translog, shards on the move) is zero where
   clients expect a number, or left out, or refused by name if somebody asks for
   just that.
