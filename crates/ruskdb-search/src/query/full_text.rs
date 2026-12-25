@@ -635,6 +635,13 @@ impl Building<'_> {
             Some(sizes) => ShingledQuery::boxed(field, sizes, query, self.splits()),
             None => query,
         };
+        if let (true, Some(lengths), None, [step]) = (plain, self.index.beginnings(name), begun, &typed[..]) {
+            // It is no different from a word in `match`.
+            let words = step.ways.iter().flatten().flat_map(|(_, words)| words.terms());
+            let mut each: Vec<_> =
+                words.map(|word| self.beginning(field, lengths, &value_of(word))).collect();
+            return Ok(if each.len() == 1 { each.remove(0) } else { BestOf::boxed(each, 0.0) });
+        }
         if plain {
             let word = |step: Typed| step.ways.into_iter().flatten().map(move |(_, words)| (step.at, words));
             let words: Way = typed.into_iter().flat_map(word).collect();

@@ -9,7 +9,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, BinaryHeap};
 use std::fmt::Debug;
-use std::ops::Bound;
+use std::ops::{Bound, Range};
 use std::sync::Arc;
 
 use tantivy::fieldnorm::FieldNormReader;
@@ -215,9 +215,18 @@ fn between(
     Ok(found.into_iter().take(limit).map(|word| Term::from_field_text(field, &word)).collect())
 }
 
+/// Of all words that match, those in fewer documents are read at once. Tens of
+/// thousands may begin with the same letter, and a reader for each would take
+/// more memory than what it reads.
+const RARE: u32 = 512;
+
 /// Where any of some words stand in the documents of a segment.
 pub(super) struct Words {
     postings: Vec<SegmentPostings>,
+    /// The documents and places of rare words, in order.
+    rare: Vec<(DocId, u32)>,
+    /// Those of them in the current document, or where to go on.
+    rare_here: Range<usize>,
     /// Those that are at the current document.
     here: Vec<usize>,
     /// The others, by the document they are at.
@@ -230,16 +239,32 @@ pub(super) struct Words {
 impl Words {
     pub fn open(segment: &SegmentReader, words: &Wanted) -> tantivy::Result<Self> {
         let option = IndexRecordOption::WithFreqsAndPositions;
-        let mut postings = Vec::new();
+        let (mut postings, mut rare) = (Vec::new(), Vec::new());
         let field = words.field().map(|field| segment.schema().get_field_entry(field).field_type());
         let kept = field.and_then(FieldType::get_index_record_option);
         let placeless = kept.is_some_and(|kept| !kept.has_positions());
         if let Wanted::Every { field, matcher, .. } = words {
             let inverted = segment.inverted_index(*field)?;
             let mut stream = inverted.terms().search(&**matcher).into_stream()?;
+            let mut places = Vec::new();
             while stream.advance() {
-                postings.push(inverted.read_postings_from_terminfo(stream.value(), option)?);
+                let mut word = inverted.read_postings_from_terminfo(stream.value(), option)?;
+                if stream.value().doc_freq >= RARE {
+                    postings.push(word);
+                    continue;
+                }
+                while word.doc() != TERMINATED {
+                    match placeless {
+                        true => rare.extend((0..word.term_freq()).map(|_| (word.doc(), 0))),
+                        false => {
+                            word.positions(&mut places);
+                            rare.extend(places.iter().map(|place| (word.doc(), *place)));
+                        }
+                    }
+                    word.advance();
+                }
             }
+            rare.sort_unstable();
         } else {
             for term in words.terms() {
                 let inverted = segment.inverted_index(term.field())?;
@@ -247,14 +272,15 @@ impl Words {
             }
         }
         let ahead = postings.iter().enumerate().map(|(n, postings)| Reverse((postings.doc(), n)));
-        let mut words = Self { ahead: ahead.collect(), postings, here: Vec::new(), doc: 0, placeless };
+        let ahead = ahead.collect();
+        let mut words = Self { postings, rare, rare_here: 0..0, here: Vec::new(), ahead, doc: 0, placeless };
         words.settle();
         Ok(words)
     }
 
     /// How many documents hold any of the words, at most.
     pub fn size(&self) -> u32 {
-        self.postings.iter().fold(0, |sum, postings| sum.saturating_add(postings.doc_freq()))
+        self.postings.iter().fold(self.rare.len() as u32, |sum, word| sum.saturating_add(word.doc_freq()))
     }
 
     /// The first document at or after `target`, never one before the
@@ -263,7 +289,7 @@ impl Words {
         if self.doc >= target {
             return self.doc;
         }
-        if let [only] = &mut self.postings[..] {
+        if let ([only], []) = (&mut self.postings[..], &self.rare[..]) {
             self.doc = catch_up(only, target);
             return self.doc;
         }
@@ -276,6 +302,11 @@ impl Words {
             self.ahead.pop();
             self.move_to(n, target);
         }
+        let next = &self.rare[self.rare_here.end..];
+        // The next one is often near.
+        let near = next.iter().take(8).take_while(|(doc, _)| *doc < target).count();
+        let passed = if near < 8 { near } else { next.partition_point(|(doc, _)| *doc < target) };
+        self.rare_here = self.rare_here.end + passed..self.rare_here.end + passed;
         self.settle();
         self.doc
     }
@@ -288,7 +319,10 @@ impl Words {
     }
 
     fn settle(&mut self) {
-        self.doc = self.ahead.peek().map_or(TERMINATED, |Reverse((doc, _))| *doc);
+        let next = &self.rare[self.rare_here.end..];
+        let rare = next.first().map_or(TERMINATED, |(doc, _)| *doc);
+        self.doc = self.ahead.peek().map_or(rare, |Reverse((doc, _))| rare.min(*doc));
+        self.rare_here.end += next.iter().take_while(|(doc, _)| *doc == self.doc).count();
         while let Some(&Reverse((doc, n))) = self.ahead.peek()
             && doc == self.doc
         {
@@ -299,20 +333,22 @@ impl Words {
 
     /// How often the words occur in the current document.
     pub fn frequency(&self) -> u32 {
-        self.here.iter().map(|n| self.postings[*n].term_freq()).sum()
+        let rare = self.rare_here.len() as u32;
+        self.here.iter().fold(rare, |sum, n| sum.saturating_add(self.postings[*n].term_freq()))
     }
 
     /// Where, in order.
     pub fn positions(&mut self, out: &mut Vec<u32>) {
         out.clear();
         if self.placeless {
-            out.extend((!self.here.is_empty()).then_some(0));
+            out.extend((!self.here.is_empty() || !self.rare_here.is_empty()).then_some(0));
             return;
         }
+        out.extend(self.rare[self.rare_here.clone()].iter().map(|(_, place)| place));
         for n in &self.here {
             self.postings[*n].append_positions_with_offset(0, out);
         }
-        if self.here.len() > 1 {
+        if self.here.len() + usize::from(!self.rare_here.is_empty()) > 1 {
             out.sort_unstable();
         }
     }
@@ -591,5 +627,58 @@ impl DocSet for PositionalScorer {
 impl Scorer for PositionalScorer {
     fn score(&mut self) -> Score {
         self.ranked.score(self.doc, self.frequency)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tantivy::schema::TEXT;
+    use tantivy::{Index, TantivyDocument, doc};
+
+    use super::super::automaton::{DEFAULT_STATES, Effort, prefix};
+    use super::*;
+
+    /// Whichever of them are read at once.
+    #[test]
+    fn all_words_with_a_beginning_are_as_one() {
+        let mut schema = Schema::builder();
+        let field = schema.add_text_field("t", TEXT);
+        let index = Index::create_in_ram(schema.build());
+        let mut writer = index.writer_with_num_threads::<TantivyDocument>(1, 20_000_000).unwrap();
+        // None from 2,000 to 5,000. `common` is in more documents than words
+        // that are read at once are.
+        let words = |n: u32| match n {
+            2_000..5_000 => vec!["other".to_string()],
+            _ => {
+                let rare = [format!("c{n}"), "other".into(), format!("c{}", n / 3)];
+                let common = (n % 5 < 3).then(|| "common".to_string());
+                rare.into_iter().chain(common).collect()
+            }
+        };
+        for n in 0..8_000 {
+            writer.add_document(doc!(field => words(n).join(" "))).unwrap();
+        }
+        writer.commit().unwrap();
+        let searcher = index.reader().unwrap().searcher();
+        let [segment] = searcher.segment_readers() else { panic!("one segment") };
+        let wanted = |n: u32| {
+            let places = words(n).into_iter().zip(0..).filter(|(word, _)| word.starts_with('c'));
+            places.map(|(_, place)| place).collect::<Vec<u32>>()
+        };
+        let matcher = Arc::new(prefix("c", false, &mut Effort::new(DEFAULT_STATES)).unwrap());
+        for step in [1, 2, 9, 700, 3_100] {
+            let every = Wanted::Every { field, matcher: matcher.clone(), typed: Vec::new() };
+            let mut all = Words::open(segment, &every).unwrap();
+            let (mut target, mut places) = (0, Vec::new());
+            while target < 8_000 {
+                let next = (target..8_000).find(|n| !wanted(*n).is_empty());
+                assert_eq!(all.seek_to(target), next.unwrap_or(TERMINATED), "{step} {target}");
+                let Some(next) = next else { break };
+                all.positions(&mut places);
+                assert_eq!(places, wanted(next));
+                assert_eq!(all.frequency() as usize, places.len());
+                target = next + step;
+            }
+        }
     }
 }
