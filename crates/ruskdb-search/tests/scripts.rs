@@ -261,6 +261,106 @@ async fn scripts_sort_the_top_hits_of_buckets() {
 }
 
 /// Scripts are at work on several threads, each on segments of its own.
+/// The keys and counts of the buckets of an aggregation.
+fn buckets(answer: &Value) -> Vec<(Value, u64)> {
+    let list = answer["buckets"].as_array().unwrap_or_else(|| panic!("no buckets in {answer}"));
+    list.iter().map(|bucket| (bucket["key"].clone(), bucket["doc_count"].as_u64().unwrap())).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scripts_give_aggregations_their_values() {
+    let boats = boats().await;
+    let answer = async |agg: Value| {
+        let found = boats.search("boats", json!({ "size": 0, "aggs": { "a": agg } })).await;
+        serde_json::to_value(found.unwrap().aggregations.unwrap()).unwrap()["a"].clone()
+    };
+    for (agg, expected) in [
+        (json!({ "sum": { "script": "doc['crew'].size()" } }), 6.0),
+        // Every value of a list counts, and nothing if there is none.
+        (json!({ "max": { "script": "def all = []; for (n in doc['crew']) all.add(n * 2); all" } }), 24.0),
+        (json!({ "avg": { "script": "doc['length'].size() == 0 ? null : doc['length'].value" } }), 18.6875),
+        (
+            json!({ "sum": { "field": "crew", "script": { "source": "_value * params.f", "params": { "f": 3 } } } }),
+            69.0,
+        ),
+        (json!({ "sum": { "field": "length", "missing": 100, "script": "_value * 2" } }), 249.5),
+        (json!({ "value_count": { "script": "doc['crew']" } }), 6.0),
+        (json!({ "cardinality": { "field": "name", "script": "_value.length()" } }), 2.0),
+        (json!({ "max": { "script": { "lang": "expression", "source": "doc['crew'].value + 1" } } }), 13.0),
+    ] {
+        assert_eq!(answer(agg.clone()).await["value"].as_f64(), Some(expected), "{agg}");
+    }
+    let words = answer(json!({ "terms": { "script": "doc['name'].value.substring(0, 1)" } })).await;
+    assert_eq!(buckets(&words).len(), 5);
+    let words =
+        answer(json!({ "terms": { "field": "name", "script": "_value.length() > 4 ? 'long' : 'short'" } }));
+    assert_eq!(buckets(&words.await), [(json!("short"), 4), (json!("long"), 1)]);
+    let sizes = json!({ "terms": { "script": "doc['crew'].size()", "value_type": "long" } });
+    assert_eq!(buckets(&answer(sizes).await), [(json!(1), 4), (json!(2), 1)]);
+    let steps = json!({ "histogram": { "field": "length", "interval": 1, "min_doc_count": 1, "script": "_value / 10" } });
+    let expected = [(json!(0.0), 2), (json!(2.0), 1), (json!(4.0), 1)];
+    assert_eq!(buckets(&answer(steps).await), expected);
+    let years =
+        json!({ "date_histogram": { "field": "built", "script": "0L", "calendar_interval": "year" } });
+    assert_eq!(buckets(&answer(years).await), [(json!(0), 3)]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scripts_of_aggregations_know_the_score() {
+    let boats = boats().await;
+    let scored = json!({ "function_score": {
+        "query": { "match": { "about": "green" } }, "boost_mode": "replace",
+        "field_value_factor": { "field": "crew" }
+    } });
+    let body = json!({
+        "size": 0,
+        "query": scored,
+        "aggs": {
+            "best": { "max": { "script": "_score" } },
+            "each": { "terms": { "field": "name", "order": { "of": "desc" } },
+                      "aggs": { "of": { "sum": { "script": "_score.doubleValue() * 10" } } } },
+        }
+    });
+    let found = boats.search("boats", body).await.unwrap();
+    let answers = serde_json::to_value(found.aggregations.unwrap()).unwrap();
+    assert_eq!(answers["best"]["value"], json!(12.0));
+    let of: Vec<&Value> =
+        answers["each"]["buckets"].as_array().unwrap().iter().map(|b| &b["of"]["value"]).collect();
+    assert_eq!(of, [&json!(120.0), &json!(30.0), &json!(20.0)]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_scripts_of_aggregations_say_has_to_fit() {
+    let boats = boats().await;
+    for (agg, kind, reason) in [
+        (
+            json!({ "sum": { "script": "doc['name'].value" } }),
+            "illegal_argument_exception",
+            "Unsupported script value [Alma], expected a number, date, or boolean",
+        ),
+        (
+            json!({ "histogram": { "field": "name", "interval": 1, "script": "_value" } }),
+            "illegal_argument_exception",
+            "",
+        ),
+        (json!({ "sum": { "script": "doc['crew'].value / 0" } }), "arithmetic_exception", "/ by zero"),
+        (json!({ "terms": { "script": "def l = []; l.add(l); l" } }), "illegal_argument_exception", ""),
+        (json!({ "sum": { "script": "for (int i = 0; i < 9; i = 0) {} 1" } }), "", ""),
+        (json!({ "sum": { "script": { "id": "nobody" } } }), "resource_not_found_exception", ""),
+    ] {
+        let body = json!({ "size": 0, "timeout": "300ms", "aggs": { "a": agg } });
+        if kind.is_empty() {
+            let began = Instant::now();
+            assert!(boats.search("boats", body).await.unwrap().timed_out);
+            assert!(began.elapsed() < Duration::from_secs(20));
+            continue;
+        }
+        let (found, why) = failure(&boats, body).await;
+        assert_eq!(found, kind, "{agg}: {why}");
+        assert!(why.contains(reason), "{agg}: {why}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn scripts_read_what_is_kept_about_documents() {
     let boats = boats().await;
@@ -291,7 +391,7 @@ async fn versions_are_only_there_for_scripts_that_name_them() {
 #[tokio::test(flavor = "multi_thread")]
 async fn scripts_that_sort_are_told_what_every_match_scores() {
     let boats = boats().await;
-    let sort = json!({ "_script": { "type": "number", "script": "_score * 10" } });
+    let sort = json!({ "_script": { "type": "number", "script": "_score.doubleValue() * 10" } });
     let by_score = async |query: Value| {
         let found = boats.search("boats", json!({ "query": query, "sort": sort })).await.unwrap();
         sorted_by(&found)[0].clone()

@@ -304,7 +304,8 @@ impl Job<'_> {
         let aggs = match self.aggs {
             Some(aggs) => {
                 let (number, filter) = (self.number as u64, self.filter);
-                let binding = aggs::Binding { index, number, ctx, filter, occasion: self.beside };
+                let (occasion, needs) = (self.beside, Default::default());
+                let binding = aggs::Binding { index, number, ctx, filter, occasion, needs };
                 let mut bound = aggs.bind(&binding, self.only_index)?;
                 if self.request.profile {
                     bound.measure();
