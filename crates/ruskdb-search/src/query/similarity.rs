@@ -59,6 +59,11 @@ impl<'a> FieldStats<'a> {
         };
         Ok(Self { inner, field, docs, tokens })
     }
+
+    /// What a word is worth that so many documents hold.
+    pub fn idf(&self, doc_freq: u64) -> Score {
+        idf(doc_freq, self.docs)
+    }
 }
 
 fn with_value(segment: &SegmentReader, field: Field, name: &str) -> tantivy::Result<u64> {

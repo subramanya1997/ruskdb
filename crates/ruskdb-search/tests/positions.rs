@@ -218,6 +218,91 @@ async fn words_find_synonyms() {
     assert!(score(6) < 1.5 * score(5), "{found:?}");
 }
 
+/// A document that has several ways to say the same thing counts by the best
+/// of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn ways_of_several_words_are_not_added_up() {
+    let config: IndexConfig = serde_json::from_value(json!({
+        "name": "p",
+        "format": 3,
+        "analysis": {
+            "filter": { "names": { "type": "synonym_graph", "synonyms": ["big apple, new york"] } },
+            "analyzer": { "asked": { "tokenizer": "standard", "filter": ["lowercase", "names"] } },
+        },
+        "mapping": { "properties": { "t": { "type": "text", "search_analyzer": "asked" } } },
+    }))
+    .unwrap();
+    let cluster = TestCluster::new();
+    cluster.create_index(config).await;
+    let docs = [
+        json!({ "_id": "0", "t": "big apple new york in the rain" }),
+        json!({ "_id": "1", "t": "big apple bus tour in the rain" }),
+        json!({ "_id": "2", "t": "new york bus tour in the rain" }),
+    ];
+    cluster.ingest_docs("p", &docs).await.unwrap();
+    let found = scores(&cluster, &json!({ "match": { "t": "new york tour" } })).await;
+    assert_eq!(found.len(), 3);
+    assert!(found[0].1 < found[1].1 && found[0].1 < found[2].1, "{found:?}");
+}
+
+/// The index holds only words, and scores as if it held the shingles. The
+/// scores are those of Elasticsearch 9.6 for the same texts.
+#[tokio::test(flavor = "multi_thread")]
+async fn words_count_with_their_shingles() {
+    let config: IndexConfig = serde_json::from_value(json!({
+        "name": "p",
+        "format": 3,
+        "analysis": {
+            "filter": {
+                "pairs": { "type": "shingle", "min_shingle_size": 2, "max_shingle_size": 3 },
+                "only": { "type": "shingle", "output_unigrams": false },
+                "names": { "type": "synonym_graph", "synonyms": ["boat, ship"] },
+            },
+            "analyzer": {
+                "phrases": { "tokenizer": "standard", "filter": ["lowercase", "pairs"] },
+                "only": { "tokenizer": "standard", "filter": ["lowercase", "only"] },
+                "asked": { "tokenizer": "standard", "filter": ["lowercase", "names"] },
+            },
+        },
+        "mapping": { "properties": { "t": { "type": "text", "analyzer": "phrases", "fields": {
+            "words": { "type": "text", "analyzer": "phrases", "search_analyzer": "asked" },
+            "only": { "type": "text", "analyzer": "phrases", "search_analyzer": "only" },
+        } } } },
+    }))
+    .unwrap();
+    let mut texts = boats();
+    texts[5] = json!("ship");
+    let cluster = TestCluster::new();
+    cluster.create_index(config).await;
+    let doc = |(n, text): (usize, &Value)| json!({ "_id": n.to_string(), "t": text });
+    let docs: Vec<Value> = texts.iter().enumerate().map(doc).collect();
+    cluster.ingest_docs("p", &docs).await.unwrap();
+
+    let words = |field: &str, text: &str| json!({ "match": { field: text } });
+    let phrase = |field: &str, text: &str, slop: u32| json!({ "match_phrase": { field: { "query": text, "slop": slop } } });
+    for (query, wanted) in [
+        (
+            words("t", "red boat"),
+            vec![(0, 1.017803), (1, 0.841918), (2, 1.276990), (3, 1.196943), (6, 0.931363)],
+        ),
+        (json!({ "match": { "t": { "query": "quiet lake boat", "operator": "and" } } }), vec![(0, 2.908057)]),
+        (
+            words("t.words", "red boat"),
+            vec![(0, 0.884385), (1, 0.841918), (2, 1.159531), (3, 1.164520), (5, 0.591326), (6, 0.931363)],
+        ),
+        (words("t.only", "red boat red"), vec![(0, 0.975600), (2, 2.766989), (3, 2.611762)]),
+        // An exact phrase counts once more for each shingle it begins with.
+        (phrase("t", "red boat", 0), vec![(0, 2.421178), (2, 2.685688), (3, 2.591322)]),
+        (phrase("t", "red boat", 2), vec![(0, 1.859984), (1, 1.188905), (2, 2.191623), (3, 2.300689)]),
+        (phrase("t", "red boat red", 0), vec![(3, 8.596035)]),
+        (phrase("t", "on the quiet lake", 0), vec![(0, 21.238409)]),
+        (phrase("t.words", "red ship", 0), vec![(0, 2.859918), (2, 3.369846), (3, 3.180799)]),
+    ] {
+        let found = scores(&cluster, &query).await;
+        assert!(same(&found, &wanted), "{query}: {found:?}");
+    }
+}
+
 /// Values of an array follow one another without a gap in indexes written
 /// before there was one.
 #[tokio::test(flavor = "multi_thread")]

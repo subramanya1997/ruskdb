@@ -14,6 +14,7 @@ use crate::query::constant::ConstantQuery;
 use crate::query::pattern::PatternQuery;
 use crate::query::positions_text;
 use crate::query::same_word::SameWordQuery;
+use crate::query::shingles::{ShingledPhrase, ShingledQuery};
 use crate::query::similarity::FieldQuery;
 use crate::term::CachedTermQuery;
 
@@ -197,6 +198,12 @@ fn with_parts(query: &dyn Query, schema: &Schema) -> Described {
         return Described::new("PhraseQuery", text);
     }
     if let Some(query) = query.downcast_ref::<FieldQuery>() {
+        return describe(query.inner(), schema);
+    }
+    if let Some(query) = query.downcast_ref::<ShingledQuery>() {
+        return describe(query.inner(), schema);
+    }
+    if let Some(query) = query.downcast_ref::<ShingledPhrase>() {
         return describe(query.inner(), schema);
     }
     if let Some(query) = query.downcast_ref::<ConstantQuery>() {

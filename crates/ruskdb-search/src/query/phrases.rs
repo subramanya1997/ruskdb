@@ -33,6 +33,8 @@ pub(super) struct Phrase {
     pub field: Field,
     pub places: Vec<Place>,
     pub slop: u32,
+    /// How often it counts where it stands exactly so.
+    pub times: u32,
 }
 
 impl Shape for Phrase {
@@ -65,7 +67,7 @@ impl Shape for Phrase {
                 "a phrase with a [slop] can have the same word at most {MAX_REPEATS} times"
             )));
         }
-        Ok(Self { field: self.field, places, slop: self.slop })
+        Ok(Self { field: self.field, places, slop: self.slop, times: self.times })
     }
 
     fn terms(&self) -> Vec<Term> {
@@ -93,6 +95,7 @@ impl Shape for Phrase {
             positions: vec![Vec::new(); words.len()],
             words,
             loose: Loose::new(offsets, of, repeats(&sets), i64::from(self.slop)),
+            times: self.times,
         }))
     }
 }
@@ -137,6 +140,7 @@ struct PhrasePattern {
     /// Where they stand in the current document.
     positions: Vec<Vec<u32>>,
     loose: Loose,
+    times: u32,
 }
 
 impl PhrasePattern {
@@ -159,7 +163,7 @@ impl Pattern for PhrasePattern {
     fn at_most(&self) -> Score {
         let counts = self.words.iter().map(|one| (u64::from(one.words.frequency()), one.places as u64));
         match self.loose.slop {
-            0 => counts.map(|(count, _)| count).min().unwrap_or(0) as Score,
+            0 => (counts.map(|(count, _)| count).min().unwrap_or(0) * u64::from(self.times)) as Score,
             // Every match uses up one occurrence of a word at one place.
             _ => counts.map(|(count, places)| count * places).sum::<u64>() as Score,
         }
@@ -168,7 +172,10 @@ impl Pattern for PhrasePattern {
     fn frequency(&mut self) -> Score {
         self.read();
         match self.loose.slop {
-            0 => exact(&self.positions, &self.loose.of, &self.loose.offsets, usize::MAX) as Score,
+            0 => {
+                let found = exact(&self.positions, &self.loose.of, &self.loose.offsets, usize::MAX);
+                (found * self.times as usize) as Score
+            }
             _ => self.loose.frequency(&self.positions, Score::INFINITY),
         }
     }
