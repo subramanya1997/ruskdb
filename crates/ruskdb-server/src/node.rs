@@ -101,6 +101,14 @@ pub type ResultCache = moka::sync::Cache<(String, String, bytes::Bytes), bytes::
 /// were running when it was deleted.
 const SWEEP_GRACE: Duration = Duration::from_secs(300);
 
+/// Where the web console is served, which would hide an index.
+pub(crate) fn check_not_console(name: &str) -> Result<()> {
+    match name {
+        "console" => Err(Error::invalid("index name [console] is taken by the web console")),
+        _ => Ok(()),
+    }
+}
+
 impl Node {
     pub fn open(mut config: NodeConfig) -> Result<Self> {
         if config.split_cache_bytes > 0 {
@@ -150,10 +158,7 @@ impl Node {
         config: IndexConfig,
         aliases: BTreeMap<String, Alias>,
     ) -> Result<Arc<Manifest>> {
-        if config.name == "console" {
-            // Where the web console is served, which would hide the index.
-            return Err(Error::invalid("index name [console] is taken by the web console"));
-        }
+        check_not_console(&config.name)?;
         // A bad definition is refused now rather than when the first
         // document arrives.
         settings::check_analysis(&config)?;

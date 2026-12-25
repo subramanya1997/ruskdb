@@ -61,6 +61,15 @@ fn same_name(alias: &str) -> Error {
     invalid_alias(alias, "an index exists with the same name as the alias")
 }
 
+/// The error for a new index whose name is taken by an alias.
+pub(crate) fn is_an_alias(index: &str) -> Error {
+    let reason = format!("Invalid index name [{index}], already exists as alias");
+    Problem::bad("invalid_index_name_exception", reason)
+        .with("index_uuid", "_na_")
+        .with("index", index)
+        .into()
+}
+
 impl Node {
     /// Refuses aliases that could not be used.
     pub(crate) fn check_aliases(
@@ -90,7 +99,7 @@ impl Node {
     }
 
     /// Whether there is an index of this name right now.
-    async fn is_index(&self, name: &str) -> Result<bool> {
+    pub(crate) async fn is_index(&self, name: &str) -> Result<bool> {
         match self.metastore.refresh(name).await {
             Ok(_) | Err(Error::Internal(_)) => Ok(true),
             Err(Error::NotFound(_)) => Ok(false),
@@ -141,11 +150,7 @@ impl Node {
                 }
             }
             if self.is_alias(index).await? {
-                let reason = format!("Invalid index name [{index}], already exists as alias");
-                return Err(Problem::bad("invalid_index_name_exception", reason)
-                    .with("index_uuid", "_na_")
-                    .with("index", index.as_str())
-                    .into());
+                return Err(is_an_alias(index));
             }
             Ok(())
         };

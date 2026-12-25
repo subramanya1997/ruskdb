@@ -60,6 +60,26 @@ pub fn time_unit(name: &str) -> Option<u128> {
     TIMES.iter().find(|(unit, _)| *unit == name).map(|(_, size)| *size)
 }
 
+/// `5gb` in bytes, for the parameter or setting `name`.
+pub fn parse_size(name: &str, text: &str) -> Result<u64> {
+    let refuse = |why: &str| {
+        let what = format!("failed to parse setting [{name}] with value [{text}] as a size in bytes");
+        Err(Error::invalid(format!("{what}: {why}")))
+    };
+    let trimmed = text.trim();
+    if trimmed == "0" {
+        return Ok(0);
+    }
+    let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
+    let Some(unit) = size_unit(trimmed[digits..].trim()) else {
+        return refuse("unit is missing or unrecognized");
+    };
+    match trimmed[..digits].parse::<u64>().ok().and_then(|number| number.checked_mul(unit)) {
+        Some(bytes) => Ok(bytes),
+        None => refuse("failed to parse the number"),
+    }
+}
+
 /// `30s` in nanoseconds, for the parameter or setting `name`.
 pub fn parse_time(name: &str, text: &str) -> Result<u128> {
     let refuse = |why: &str| {
@@ -133,6 +153,11 @@ mod tests {
         assert_eq!(parse_time("timeout", "30s").unwrap(), 30_000_000_000);
         for bad in ["", "s", "30", "-1s", "1é", "99999999999999999999s"] {
             assert!(parse_time("timeout", bad).is_err(), "{bad}");
+        }
+        assert_eq!(parse_size("max_size", "5gb").unwrap(), 5 << 30);
+        assert_eq!(parse_size("max_size", " 10B ").unwrap(), 10);
+        for bad in ["", "5", "gb", "-1b", "1.5gb", "1é", "20000pb"] {
+            assert!(parse_size("max_size", bad).is_err(), "{bad}");
         }
         let units = ["kb", "K", "b", "x", ""].map(size_unit);
         assert_eq!(units, [Some(1024), Some(1024), Some(1), None, None]);

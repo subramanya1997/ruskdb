@@ -6,8 +6,8 @@ use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use ruskdb_common::{Error, Problem};
-use ruskdb_metastore::names::{aliases_of, date_name};
-use ruskdb_metastore::{Access, Expand, Manifest, now_ms};
+use ruskdb_metastore::names::aliases_of;
+use ruskdb_metastore::{Access, Expand, Manifest};
 use serde_json::{Map, Value, json};
 
 use super::aliases::read_aliases;
@@ -24,7 +24,6 @@ pub(super) async fn create_index(
     body: Bytes,
 ) -> ApiResult {
     let body = json_body(&body)?;
-    let index = date_name(&index, now_ms())?.into_owned();
     let mut request = Content::default();
     for (key, value) in body.as_object().into_iter().flatten() {
         match key.as_str() {
@@ -37,7 +36,8 @@ pub(super) async fn create_index(
             }
         }
     }
-    node.create_from(&index, &request, false).await?;
+    let created = node.create_from(&index, &request, false).await?;
+    let index = &created.config.name;
     Ok(Json(json!({ "acknowledged": true, "shards_acknowledged": true, "index": index })))
 }
 

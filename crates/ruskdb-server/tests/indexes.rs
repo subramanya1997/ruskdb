@@ -1063,3 +1063,172 @@ async fn small_print() {
     assert!(recovery["x"]["shards"][0]["start_time"].as_str().unwrap().starts_with("20"), "{recovery}");
     assert_eq!(api.get("/_recovery?active_only").await, json!({}));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn aliases_roll_over_to_new_indexes() {
+    let bucket = tempfile::tempdir().unwrap();
+    let on_disk = format!("file://{}", bucket.path().display());
+    let (api, other) = (node_on(&on_disk, |_| {}), node_on(&on_disk, |_| {}));
+    let template = json!({ "index_patterns": ["log-*"], "template": { "aliases": { "all": {} } } });
+    api.ok("PUT", "/_index_template/logs", template).await;
+    let filter = json!({ "term": { "level": "error" } });
+    api.ok("PUT", "/log-1", json!({ "aliases": { "now": { "filter": filter } } })).await;
+    api.ok("PUT", "/log-1/_doc/1?refresh=true", json!({ "level": "error" })).await;
+
+    // Not yet, or not really.
+    let answer =
+        api.ok("POST", "/now/_rollover", json!({ "conditions": { "max_docs": 2, "max_age": "1d" } })).await;
+    assert_eq!(answer["rolled_over"], false);
+    assert_eq!(answer["conditions"], json!({ "[max_docs: 2]": false, "[max_age: 1d]": false }));
+    let conditions = json!({ "conditions": { "max_docs": "1", "min_age": "7d", "max_size": "1kb" } });
+    assert_eq!(api.ok("POST", "/now/_rollover", conditions).await["rolled_over"], false);
+    let answer = api.ok("POST", "/now/_rollover?dry_run=true", Value::Null).await;
+    assert_eq!((&answer["new_index"], &answer["rolled_over"]), (&json!("log-000002"), &json!(false)));
+    assert_eq!(api.call("HEAD", "/log-000002", Value::Null).await.0, 404);
+
+    // Several nodes at once: one of them does it.
+    let conditions = json!({ "conditions": { "max_primary_shard_docs": 1, "min_docs": 1 } });
+    let roll = |api: &Api| {
+        let router = api.router.clone();
+        let body = conditions.to_string();
+        async move {
+            let request = Request::post("/now/_rollover").body(Body::from(body)).unwrap();
+            let response = router.oneshot(request).await.unwrap();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            serde_json::from_slice::<Value>(&bytes).unwrap()["rolled_over"] == true
+        }
+    };
+    let (a, b, c) = tokio::join!(roll(&api), roll(&other), roll(&api));
+    assert_eq!([a, b, c].iter().filter(|done| **done).count(), 1);
+    // The new index hides what the old one did, and has the aliases of its
+    // template, which stay with the old one too.
+    let expected = json!({ "log-000002": { "aliases": { "now": { "filter": filter } } } });
+    assert_eq!(other.get("/_alias/now").await, expected);
+    assert_eq!(other.get("/_alias/all").await.as_object().unwrap().len(), 2);
+    other.ok("PUT", "/now/_doc/2?refresh=true", json!({ "level": "error" })).await;
+    assert_eq!(other.found("/now/_search").await, ["log-000002/2"]);
+
+    // With a write index the old one goes on being searched.
+    let dated = "/%3Cw-%7Bnow%2Fy%7Byyyy%7D%7D-7%3E";
+    let first = api.ok("PUT", dated, json!({ "aliases": { "w": { "is_write_index": true } } })).await;
+    let first = first["index"].as_str().unwrap();
+    let second = format!("{}-000008", first.strip_suffix("-7").unwrap());
+    let answer = api.ok("POST", "/w/_rollover", json!({ "settings": { "refresh_interval": "9s" } })).await;
+    assert_eq!((&answer["old_index"], &answer["new_index"]), (&json!(first), &json!(second)));
+    let settings = api.get(&format!("/{second}/_settings?flat_settings")).await;
+    let settings = &settings[&second]["settings"];
+    assert_eq!(settings["index.provided_name"], "<w-{now/y{yyyy}}-000008>");
+    assert_eq!(settings["index.refresh_interval"], "9s");
+    let expected = json!({
+        first: { "aliases": { "w": { "is_write_index": false } } },
+        &second: { "aliases": { "w": { "is_write_index": true } } },
+    });
+    assert_eq!(api.get("/_alias/w").await, expected);
+
+    api.ok("PUT", "/plain", json!({ "aliases": { "p": {}, "none": { "is_write_index": false } } })).await;
+    let (max, min) = (json!({ "conditions": { "max": 1 } }), json!({ "conditions": { "min_docs": 1 } }));
+    let unit = json!({ "conditions": { "max_size": "5" } });
+    for (path, body, status, reason) in [
+        ("/nope/_rollover", Value::Null, 404, "rollover target [nope] does not exist"),
+        ("/plain/_rollover", Value::Null, 400, "[concrete index]"),
+        ("/none/_rollover", Value::Null, 400, "does not point to a write index"),
+        ("/p/_rollover", Value::Null, 400, "does not match pattern"),
+        ("/p/_rollover/log-1", Value::Null, 400, "already exists"),
+        ("/p/_rollover/all?dry_run=true", Value::Null, 400, "already exists as alias"),
+        ("/p/_rollover/Bad", Value::Null, 400, "must be lowercase"),
+        ("/p/_rollover/q?lazy=true", Value::Null, 400, "data stream"),
+        ("/p/_rollover/q", max, 400, "failed to parse field [conditions]"),
+        ("/p/_rollover/q", min, 400, "at least one max_* rollover condition"),
+        ("/p/_rollover/q", unit, 400, "failed to parse field [conditions]"),
+        ("/p/_rollover/q", json!({ "nope": 1 }), 400, "unknown field [nope]"),
+    ] {
+        let refused = api.refused("POST", path, body).await;
+        assert!(refused.0 == status && refused.2.contains(reason), "{path}: {refused:?}");
+    }
+    assert_eq!(api.get("/_alias/p").await["plain"]["aliases"]["p"], json!({}));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn copies_of_an_index_are_of_their_own() {
+    let bucket = tempfile::tempdir().unwrap();
+    let on_disk = format!("file://{}", bucket.path().display());
+    let (api, other) = (node_on(&on_disk, |_| {}), node_on(&on_disk, |_| {}));
+    let mappings = json!({ "properties": { "n": { "type": "long" }, "t": { "type": "text" } } });
+    let settings = json!({ "number_of_shards": 4, "max_result_window": 77 });
+    api.ok("PUT", "/from", json!({ "mappings": mappings, "settings": settings, "aliases": { "f": {} } }))
+        .await;
+    for round in 0..3 {
+        for id in 0..20 {
+            api.ok("PUT", &format!("/from/_doc/{id}"), json!({ "n": id + 100 * round, "t": "word" })).await;
+        }
+        api.ok("DELETE", &format!("/from/_doc/{round}"), Value::Null).await;
+    }
+    api.ok("POST", "/from/_refresh", Value::Null).await;
+    let (status, kind, _) = api.refused("PUT", "/from/_clone/to", Value::Null).await;
+    assert_eq!((status, kind.as_str()), (500, "illegal_state_exception"));
+    api.ok("PUT", "/from/_block/write", Value::Null).await;
+
+    // Everything about every document, and what a search finds.
+    let ids: Vec<String> = (0..20).map(|id| id.to_string()).chain(["new".into()]).collect();
+    let content = async |api: &Api, index: &str| -> (Vec<Value>, Vec<String>) {
+        let answer = api.ok("POST", &format!("/{index}/_mget"), json!({ "ids": ids })).await;
+        let part = |doc: &Value| json!([doc["_id"], doc["_version"], doc["_seq_no"], doc["_source"]]);
+        let docs = answer["docs"].as_array().unwrap().iter().map(part).collect();
+        let query = json!({ "query": { "match": { "t": "word" } }, "size": 77, "sort": "n" });
+        let hits = api.ok("POST", &format!("/{index}/_search"), query).await["hits"]["hits"].take();
+        let id = |hit: &Value| hit["_id"].as_str().unwrap().to_string();
+        (docs, hits.as_array().unwrap().iter().map(id).collect())
+    };
+    let before = content(&api, "from").await;
+    assert_eq!((before.0[7][1].as_u64(), before.1.len()), (Some(3), 19));
+    let body = json!({ "aliases": { "g": {} }, "settings": { "index.blocks.write": null } });
+    api.ok("PUT", "/from/_clone/to", body).await;
+    let half = json!({ "settings": { "number_of_shards": 2 } });
+    api.ok("POST", "/from/_shrink/half", half).await;
+    api.ok("POST", "/from/_split/more", json!({ "settings": { "number_of_shards": 8 } })).await;
+    let of = async |index: &str| api.get(&format!("/{index}?flat_settings")).await[index].clone();
+    let copy = of("to").await;
+    assert_eq!((&copy["mappings"], &copy["aliases"]), (&mappings, &json!({ "g": {} })));
+    assert_eq!(copy["settings"]["index.max_result_window"], "77");
+    assert_eq!(copy["settings"]["index.blocks.write"], Value::Null);
+    assert_ne!(copy["settings"]["index.uuid"], of("from").await["settings"]["index.uuid"]);
+    for (index, shards) in [("half", "2"), ("more", "8"), ("to", "4")] {
+        assert_eq!(of(index).await["settings"]["index.number_of_shards"], shards, "{index}");
+        assert_eq!(content(&other, index).await, before, "{index}");
+    }
+    assert_eq!(api.refused("PUT", "/half/_doc/1", json!({ "n": 1 })).await.0, 403);
+
+    // The copy lives on without the original, and changes on its own.
+    api.ok("DELETE", "/from", Value::Null).await;
+    let fresh = node_on(&on_disk, |_| {});
+    assert_eq!(content(&fresh, "to").await, before);
+    other.ok("PUT", "/to/_doc/new", json!({ "n": -1, "t": "word" })).await;
+    other.ok("DELETE", "/to/_doc/7", Value::Null).await;
+    other.ok("POST", "/to/_forcemerge?max_num_segments=1", Value::Null).await;
+    let after = content(&fresh, "to").await;
+    assert_eq!((after.1.len(), &after.1[0]), (19, &"new".to_string()));
+    assert_eq!((&after.0[7][1], &after.0[8]), (&Value::Null, &before.0[8]));
+    assert_eq!(content(&fresh, "half").await, before);
+
+    let (one, three) =
+        (json!({ "settings": { "number_of_shards": 1 } }), json!({ "settings": { "number_of_shards": 3 } }));
+    for (path, body, status, reason) in [
+        ("/half/_clone/to", Value::Null, 400, "already exists"),
+        ("/half/_clone/half", Value::Null, 400, "already exists"),
+        ("/half/_clone/g", Value::Null, 400, "already exists as alias"),
+        ("/half/_clone/Bad", Value::Null, 400, "must be lowercase"),
+        ("/g/_clone/x", Value::Null, 404, "no such index [g]"),
+        ("/half/_clone/x", one.clone(), 400, "must be the same as"),
+        ("/half/_shrink/x", three.clone(), 400, "must be less that"),
+        ("/half/_split/x", three, 400, "must be a factor of"),
+        ("/half/_split/x", Value::Null, 400, "number_of_shards is required"),
+        ("/half/_clone/x", json!({ "mappings": {} }), 400, "unknown field [mappings]"),
+        ("/half/_shrink/x", json!({ "max_primary_shard_size": "1gb" }), 400, "not supported"),
+        ("/half/_clone/x", json!({ "settings": { "timestamp_field": "n" } }), 400, "timestamp_field"),
+    ] {
+        let refused = api.refused("PUT", path, body).await;
+        assert!(refused.0 == status && refused.2.contains(reason), "{path}: {refused:?}");
+    }
+    assert_eq!(api.call("HEAD", "/x", Value::Null).await.0, 404);
+    assert_eq!(api.get("/_alias/g").await, json!({ "to": { "aliases": { "g": {} } } }));
+}

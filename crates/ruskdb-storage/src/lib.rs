@@ -22,6 +22,9 @@ use ruskdb_common::{Error, Result};
 use tokio::runtime::{Builder, Runtime};
 use tokio::task::JoinHandle;
 
+/// Objects larger than this cannot be copied with one request.
+const LARGEST_COPY: u64 = 5 << 30;
+
 /// Objects larger than this are uploaded in parts.
 const MULTIPART_THRESHOLD: usize = 32 << 20;
 const MULTIPART_CHUNK: usize = 16 << 20;
@@ -547,6 +550,20 @@ impl Storage {
         Ok(result.common_prefixes.iter().filter_map(|p| p.filename().map(str::to_string)).collect())
     }
 
+    /// Has the store copy an object of `size` bytes.
+    pub async fn copy(&self, from: &str, to: &str, size: u64) -> Result<()> {
+        self.simulate(1.6).await;
+        self.counters.puts.fetch_add(1, Relaxed);
+        let (store, from, to) = (self.store.clone(), self.full(from), self.full(to));
+        apart(async move {
+            match size {
+                0..=LARGEST_COPY => store.copy(&from, &to).await.map_err(storage_err),
+                _ => copy_in_parts(&*store, &from, &to).await,
+            }
+        })
+        .await
+    }
+
     pub async fn delete(&self, key: &str) -> Result<()> {
         self.counters.deletes.fetch_add(1, Relaxed);
         let (store, path) = (self.store.clone(), self.full(key));
@@ -570,6 +587,27 @@ impl Storage {
         }
         outcome
     }
+}
+
+/// Copies an object by reading and writing it.
+async fn copy_in_parts(store: &dyn ObjectStore, from: &Path, to: &Path) -> Result<()> {
+    let mut source = store.get(from).await.map_err(storage_err)?.into_stream();
+    let upload = store.put_multipart(to).await.map_err(storage_err)?;
+    let mut writer = WriteMultipart::new_with_chunk_size(upload, MULTIPART_CHUNK);
+    while let Some(chunk) = source.next().await {
+        let chunk = match chunk {
+            Ok(chunk) => chunk,
+            Err(error) => {
+                // What has been uploaded would be kept, and paid for.
+                let _ = writer.abort().await;
+                return Err(storage_err(error));
+            }
+        };
+        writer.wait_for_capacity(4).await.map_err(storage_err)?;
+        writer.write(&chunk);
+    }
+    writer.finish().await.map_err(storage_err)?;
+    Ok(())
 }
 
 /// Objects deleted at once by [`Storage::delete_all`].
@@ -660,6 +698,24 @@ mod tests {
         assert!(a.is_err() && b.is_err());
         s.put("late", Bytes::from(vec![7u8; 16])).await.unwrap();
         assert_eq!(&s.read_cached(&key, 16, 0..16).await.unwrap()[..], &[7u8; 16][..]);
+    }
+
+    #[tokio::test]
+    async fn copies_are_of_their_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = format!("file://{}", dir.path().display());
+        for s in [mem(8), Storage::from_uri(&uri, StorageOptions::default()).unwrap()] {
+            let data: Vec<u8> = (0..MULTIPART_CHUNK + 77).map(|i| (i % 251) as u8).collect();
+            s.put("a/x", Bytes::from(data.clone())).await.unwrap();
+            s.copy("a/x", "b/y", data.len() as u64).await.unwrap();
+            copy_in_parts(&*s.store, &s.full("a/x"), &s.full("c/z")).await.unwrap();
+            s.delete("a/x").await.unwrap();
+            for copy in ["b/y", "c/z"] {
+                assert!(s.get(copy).await.unwrap().unwrap() == data, "{copy}");
+            }
+            assert!(s.copy("a/x", "d", 5).await.is_err());
+            assert!(s.get("d").await.unwrap().is_none());
+        }
     }
 
     #[tokio::test]

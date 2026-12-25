@@ -12,6 +12,8 @@ pub mod logging;
 mod machine;
 mod manage;
 mod node;
+mod resize;
+mod rollover;
 pub mod templates;
 mod units;
 

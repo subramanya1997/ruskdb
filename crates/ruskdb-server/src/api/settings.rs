@@ -291,6 +291,25 @@ impl Update {
         Ok(Self { settings: settings.clone(), named })
     }
 
+    /// Settings that came along with something else, if there are any.
+    pub(crate) fn of(settings: &Value) -> Option<Self> {
+        let mut named = Map::new();
+        flatten(settings, "", &mut named);
+        let is_empty = settings.is_null() || named.is_empty();
+        (!is_empty).then(|| Self { settings: settings.clone(), named })
+    }
+
+    /// Refuses what has to be the same for an index and its copy.
+    pub(crate) fn check_for_copy(&self) -> Result<()> {
+        let mut fixed = self.that(Change::Never);
+        // Has rules of its own.
+        fixed.retain(|name| name != "[index.number_of_shards]");
+        if fixed.is_empty() {
+            return Ok(());
+        }
+        Err(Error::invalid(format!("can't change {} when copying an index", fixed.join(", "))))
+    }
+
     /// The names of the settings of which this holds.
     fn that(&self, change: Change) -> Vec<String> {
         let those = self.named.keys().filter(|name| setting_rules::change_of(name) == change);
@@ -422,13 +441,13 @@ fn all_of(manifest: &Manifest) -> Map<String, Value> {
     }
     for (name, value) in [
         ("uuid", manifest.uuid.clone()),
-        ("provided_name", config.name.clone()),
         ("creation_date", config.created_at_ms.to_string()),
         // The layout of its files; the closest there is to a version.
         ("version.created", config.format.to_string()),
     ] {
         settings.insert(format!("index.{name}"), value.into());
     }
+    settings.entry("index.provided_name").or_insert_with(|| config.name.as_str().into());
     settings
 }
 

@@ -15,7 +15,9 @@ mod maintain;
 mod manage;
 mod nodes;
 mod options;
+mod resize;
 mod resolve;
+mod rollover;
 mod search;
 mod setting_rules;
 pub(crate) mod settings;
@@ -99,6 +101,11 @@ pub fn router(node: Node) -> Router {
         .route("/{index}/_open", post(manage::open))
         .route("/{index}/_close", post(manage::close))
         .route("/{index}/_block/{block}", put(manage::add_block).delete(manage::remove_block))
+        .route("/{index}/_clone/{target}", post(resize::clone).put(resize::clone))
+        .route("/{index}/_shrink/{target}", post(resize::shrink).put(resize::shrink))
+        .route("/{index}/_split/{target}", post(resize::split).put(resize::split))
+        .route("/{index}/_rollover", post(rollover::roll_over))
+        .route("/{index}/_rollover/{target}", post(rollover::roll_over_to))
         .route("/_resolve/index/{name}", get(resolve::resolve_index).post(resolve::resolve_index))
         .route("/_aliases", post(aliases::update_aliases))
         .route("/_alias", get(aliases::get_all))

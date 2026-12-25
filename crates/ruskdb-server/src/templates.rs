@@ -522,8 +522,8 @@ impl Node {
         request: &Content,
         automatic: bool,
     ) -> Result<Arc<Manifest>> {
-        let templates = self.templates().await?;
         if automatic {
+            let templates = self.templates().await?;
             let template = templates.matching(index, false).map(|(_, template)| template);
             let allowed = template.and_then(|template| template.allow_auto_create);
             if let (Some(template), Some(false)) = (template, allowed) {
@@ -533,8 +533,19 @@ impl Node {
             }
             self.require_creation(index, allowed).await?;
         }
-        let design = templates.design(index, request)?;
+        let design = self.design(index, request).await?;
         self.create_index_with(design.config, design.aliases).await
+    }
+
+    /// What creating an index leads to. A name with a date in it is kept for
+    /// the names of those that follow.
+    pub(crate) async fn design(&self, name: &str, request: &Content) -> Result<Design> {
+        let index = date_name(name, now_ms())?;
+        let mut design = self.templates().await?.design(&index, request)?;
+        if index != name {
+            design.config.settings.insert("provided_name".into(), name.into());
+        }
+        Ok(design)
     }
 
     /// Refuses a design that no index could be made from.

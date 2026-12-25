@@ -179,6 +179,21 @@ all but `a-z`, digits, `-`, `_` and `.` is written as `=` and two hexadecimal
 digits, so that no two names share a folder, not even where the file system
 takes no notice of case.
 
+`_rollover` creates the next index first and then moves the alias, as one
+change of the registry that is only made if the alias still stands for the old
+index. Of several nodes that do it at once, one succeeds. A node that stops
+between the two steps leaves an index nobody uses; the next attempt says that
+the name is taken. Unless the request or a template says what the alias is to be
+for the new index, it keeps its filter and routing. (Elasticsearch drops them,
+which lets a filtered alias show everything from then on.)
+
+`_clone`, `_shrink` and `_split` all make a copy, since the number of shards is
+only a setting here. The bucket copies the files, which get new names, so
+the copy has nothing in common with the original. It appears complete or not at
+all: the name is first recorded as that of a deleted index, which has the sweep
+clear up if the node stops halfway, and the manifest is written last. An index
+whose files take more than 200 seconds to copy cannot be copied yet.
+
 ### What a node tells about itself
 
 `_stats`, `_segments`, `_recovery`, `_cat`, `_cluster` and `_nodes` answer in
@@ -504,7 +519,7 @@ Elasticsearch-compatible subset, grown in order of how much real client
 traffic it unlocks:
 
 - Index management: create, get, delete, open and close, mappings, settings,
-  blocks, aliases, templates.
+  blocks, aliases, templates, rollover, copies.
 - Ingest: `_bulk`, `_doc`, `_create`, `_update` (without scripts).
 - Single documents: `_doc`, `_source`, `_mget`.
 - Search: `match`, `match_phrase`, `term`, `terms`, `range`, `bool`,
