@@ -20,13 +20,14 @@ use std::path::{Path, PathBuf};
 use bytes::Bytes;
 use ruskdb_common::{Error, Result};
 use serde::{Deserialize, Serialize};
-use tantivy::directory::{Directory, MmapDirectory};
+use tantivy::directory::Directory;
 use tantivy::{Index, ReloadPolicy};
 
 use crate::deletes::DeletedDocs;
 use crate::directory::RecordingDirectory;
 use crate::index_err;
 use crate::numbers::{HOT_TABLE_BYTES, table_path};
+use crate::scratch::ScratchDirectory;
 use crate::vectors::{SegmentVectors, vectors_path};
 
 pub(crate) const MAGIC: &[u8; 4] = b"RSK1";
@@ -94,20 +95,20 @@ pub struct BuiltSplitFile {
     pub num_docs: u64,
 }
 
-/// Packs the committed tantivy index in `dir` into a split held in memory.
+/// Packs the committed tantivy index in `scratch` into a split held in memory.
 /// For large indexes use [`build_split_file`], which never holds the split
 /// in memory.
-pub fn build_split(dir: &Path) -> Result<BuiltSplit> {
+pub fn build_split(scratch: &ScratchDirectory) -> Result<BuiltSplit> {
     let mut data = Vec::new();
-    let layout = write_split(dir, &mut data)?;
+    let layout = write_split(scratch, &mut data)?;
     Ok(BuiltSplit { data: Bytes::from(data), footer_offset: layout.footer_offset, num_docs: layout.num_docs })
 }
 
-/// Packs the committed tantivy index in `dir` into a split at `out`,
+/// Packs the committed tantivy index in `scratch` into a split at `out`,
 /// streaming from the index files.
-pub fn build_split_file(dir: &Path, out: &Path) -> Result<BuiltSplitFile> {
+pub fn build_split_file(scratch: &ScratchDirectory, out: &Path) -> Result<BuiltSplitFile> {
     let mut writer = BufWriter::with_capacity(1 << 20, File::create(out).map_err(index_err)?);
-    let layout = write_split(dir, &mut writer)?;
+    let layout = write_split(scratch, &mut writer)?;
     // No fsync: this is a scratch file, read back once and deleted. The
     // bucket is what makes the split durable.
     writer.into_inner().map_err(index_err)?;
@@ -125,8 +126,8 @@ struct Layout {
     num_docs: u64,
 }
 
-fn write_split(dir: &Path, out: &mut impl Write) -> Result<Layout> {
-    let recorder = RecordingDirectory::new(MmapDirectory::open(dir).map_err(index_err)?);
+fn write_split(scratch: &ScratchDirectory, out: &mut impl Write) -> Result<Layout> {
+    let recorder = RecordingDirectory::new(scratch.clone());
     let index = Index::open(recorder.clone()).map_err(index_err)?;
 
     // Only files the committed segments reference; leftovers from in-flight
@@ -141,7 +142,7 @@ fn write_split(dir: &Path, out: &mut impl Write) -> Result<Layout> {
     let tables = metas.segments.iter().map(|segment| table_path(&segment.id().uuid_string()));
     names.extend(tables);
     names.extend(metas.segments.iter().map(|segment| vectors_path(&segment.id().uuid_string())));
-    names.retain(|name| dir.join(name).is_file());
+    names.retain(|name| scratch.has(name));
     names.sort();
 
     // Replay what a searcher does on open, recording every byte range read.
@@ -155,7 +156,7 @@ fn write_split(dir: &Path, out: &mut impl Write) -> Result<Layout> {
         }
         segment.get_store_reader(1).map_err(index_err)?;
         let table = table_path(&segment.segment_id().uuid_string());
-        if std::fs::metadata(dir.join(&table)).is_ok_and(|table| table.len() <= HOT_TABLE_BYTES) {
+        if scratch.get_file_handle(&table).is_ok_and(|table| table.len() as u64 <= HOT_TABLE_BYTES) {
             recorder.atomic_read(&table).map_err(index_err)?;
         }
         SegmentVectors::open(index.directory(), &segment.segment_id().uuid_string())?;
@@ -166,8 +167,7 @@ fn write_split(dir: &Path, out: &mut impl Write) -> Result<Layout> {
     let mut written = 0u64;
     let mut files = Vec::with_capacity(names.len());
     for name in &names {
-        let mut file = File::open(dir.join(name)).map_err(index_err)?;
-        let len = std::io::copy(&mut file, out).map_err(index_err)?;
+        let len = scratch.copy_to(name, out).map_err(index_err)?;
         files.push(FileEntry {
             name: name.to_string_lossy().into_owned(),
             start: written,
@@ -188,7 +188,6 @@ fn write_split(dir: &Path, out: &mut impl Write) -> Result<Layout> {
         }
     }
     let mut hot = Vec::new();
-    let mut buffer = Vec::new();
     for (i, mut ranges) in by_file {
         ranges.sort_by_key(|r| r.start);
         let mut merged: Vec<Range<usize>> = Vec::new();
@@ -198,12 +197,9 @@ fn write_split(dir: &Path, out: &mut impl Write) -> Result<Layout> {
                 _ => merged.push(r),
             }
         }
-        let mut file = File::open(dir.join(&names[i])).map_err(index_err)?;
+        let file = scratch.open_read(&names[i]).map_err(index_err)?;
         for r in merged {
-            buffer.resize(r.len(), 0);
-            file.seek(SeekFrom::Start(r.start as u64)).map_err(index_err)?;
-            file.read_exact(&mut buffer).map_err(index_err)?;
-            out.write_all(&buffer).map_err(index_err)?;
+            out.write_all(&file.slice(r.clone()).read_bytes().map_err(index_err)?).map_err(index_err)?;
             hot.push(HotEntry {
                 file: i as u32,
                 start: r.start as u64,
@@ -228,21 +224,21 @@ fn write_split(dir: &Path, out: &mut impl Write) -> Result<Layout> {
 /// Marks `deleted` as deleted in the index files a split was unpacked to, so
 /// merging leaves those documents out. `meta` is what unpacking returned;
 /// the result takes its place.
-pub fn apply_deletes(meta: &[u8], deleted: &DeletedDocs, dir: &Path) -> Result<Vec<u8>> {
+pub fn apply_deletes(meta: &[u8], deleted: &DeletedDocs, scratch: &ScratchDirectory) -> Result<Vec<u8>> {
     let mut changed = meta.to_vec();
     for (path, data) in deleted.overlay(meta)? {
         if path == Path::new("meta.json") {
             changed = data;
         } else {
-            std::fs::write(dir.join(path), data).map_err(index_err)?;
+            scratch.put(&path, data).map_err(index_err)?;
         }
     }
     Ok(changed)
 }
 
-/// Writes a split's index files into `dir`, except `meta.json`, which is
+/// Writes a split's index files into `scratch`, except `meta.json`, which is
 /// returned so the caller can combine several splits into one index.
-pub fn unpack_split(data: &[u8], footer_offset: u64, dir: &Path) -> Result<Vec<u8>> {
+pub fn unpack_split(data: &[u8], footer_offset: u64, scratch: &ScratchDirectory) -> Result<Vec<u8>> {
     let (footer, _) = Footer::parse(&data[footer_offset as usize..])?;
     let mut meta = None;
     for file in &footer.files {
@@ -250,7 +246,7 @@ pub fn unpack_split(data: &[u8], footer_offset: u64, dir: &Path) -> Result<Vec<u
         if file.name == "meta.json" {
             meta = Some(bytes.to_vec());
         } else {
-            std::fs::write(dir.join(&file.name), bytes).map_err(index_err)?;
+            scratch.put(Path::new(&file.name), bytes.to_vec()).map_err(index_err)?;
         }
     }
     meta.ok_or_else(|| Error::Index("split has no meta.json".into()))
@@ -258,7 +254,7 @@ pub fn unpack_split(data: &[u8], footer_offset: u64, dir: &Path) -> Result<Vec<u
 
 /// Like [`unpack_split`], reading the split from a local file without
 /// loading it into memory.
-pub fn unpack_split_file(split: &Path, footer_offset: u64, dir: &Path) -> Result<Vec<u8>> {
+pub fn unpack_split_file(split: &Path, footer_offset: u64, scratch: &ScratchDirectory) -> Result<Vec<u8>> {
     let mut source = File::open(split).map_err(index_err)?;
     let mut tail = Vec::new();
     source.seek(SeekFrom::Start(footer_offset)).map_err(index_err)?;
@@ -274,11 +270,7 @@ pub fn unpack_split_file(split: &Path, footer_offset: u64, dir: &Path) -> Result
             section.read_to_end(&mut bytes).map_err(index_err)?;
             meta = Some(bytes);
         } else {
-            let mut target = File::create(dir.join(&file.name)).map_err(index_err)?;
-            let copied = std::io::copy(&mut section, &mut target).map_err(index_err)?;
-            if copied != file.end - file.start {
-                return Err(Error::Index(format!("split file is truncated at {}", file.name)));
-            }
+            scratch.receive(Path::new(&file.name), file.end - file.start, &mut section)?;
         }
     }
     meta.ok_or_else(|| Error::Index("split has no meta.json".into()))

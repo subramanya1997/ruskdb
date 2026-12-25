@@ -1,0 +1,560 @@
+//! Data streams: creating them, having them go on with a new index, and what
+//! may be written to them.
+//!
+//! The registry says which indexes a stream has. An index is therefore
+//! created before it becomes part of a stream, and deleted after it has been
+//! taken out. A node that stops in between leaves an index that belongs to no
+//! stream; the next one then has a higher number.
+
+use std::time::Duration;
+
+use ruskdb_common::{Error, IndexConfig, Problem, Result, TIMESTAMP};
+use ruskdb_ingest::{Action, Condition, DocInput};
+use ruskdb_metastore::aliases::{Aliases, Change};
+use ruskdb_metastore::names::{Destination, Within, date_name};
+use ruskdb_metastore::streams::{index_name, no_such_stream, validate_stream_name};
+use ruskdb_metastore::{Alias, Backing, Manifest, Stream, Streams, now_ms};
+use serde_json::json;
+
+use crate::Node;
+use crate::api::settings;
+use crate::templates::{IndexTemplate, Templates};
+use crate::warnings::about_dots;
+
+/// Numbers to try for a new index, should those before be taken.
+const MAX_TRIES: u64 = 100;
+
+/// What a request says about where its documents go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct Goal {
+    /// The name must be an alias.
+    pub require_alias: bool,
+    /// The name must be a data stream, or one that is about to be created.
+    pub require_data_stream: bool,
+}
+
+/// A change of which indexes a stream has.
+#[derive(Debug, Clone)]
+pub enum StreamAction {
+    Add {
+        stream: String,
+        index: String,
+    },
+    Remove {
+        stream: String,
+        index: String,
+    },
+    /// Takes the index out and deletes it.
+    Delete {
+        stream: String,
+        index: String,
+    },
+}
+
+impl StreamAction {
+    fn names(&self) -> (&str, &str) {
+        let (Self::Add { stream, index } | Self::Remove { stream, index } | Self::Delete { stream, index }) =
+            self;
+        (stream, index)
+    }
+}
+
+pub(crate) fn only_creates() -> Error {
+    Error::invalid("only write ops with an op_type of create are allowed in data streams")
+}
+
+/// Refuses what must not be done to a data stream, or directly to one of its
+/// indexes.
+pub(crate) fn check_write(within: &Within, doc: &DocInput) -> Result<()> {
+    let stream = &within.stream;
+    let refuse = |what: &str| {
+        Err(Error::invalid(format!(
+            "index request with {what} targeting backing indices is disallowed, target corresponding data stream \
+             [{stream}] instead"
+        )))
+    };
+    match (&doc.action, within.direct) {
+        (Action::Create, true) => refuse("op_type=create"),
+        (Action::Index, true) if !matches!(doc.condition, Some(Condition::SeqNo { .. })) => {
+            refuse("op_type=index and no if_primary_term and if_seq_no set")
+        }
+        (_, true) => Ok(()),
+        (Action::Create, false) if doc.routing.is_some() && !within.allow_custom_routing => {
+            Err(Error::invalid(format!(
+                "index request targeting data stream [{stream}] specifies a custom routing but the \
+                 [allow_custom_routing] setting was not enabled in the data stream's template."
+            )))
+        }
+        (Action::Create, false) => Ok(()),
+        (_, false) => Err(only_creates()),
+    }
+}
+
+/// Refuses what aliases of indexes may have and those of streams may not.
+pub(crate) fn check_alias_of_stream(alias: &Alias) -> Result<()> {
+    let refuse =
+        |what: &str| Err(Error::invalid(format!("aliases that point to data streams don't support {what}")));
+    if alias.index_routing.is_some() || alias.search_routing.is_some() {
+        return refuse("routing");
+    }
+    if alias.is_hidden == Some(true) {
+        return refuse("is_hidden");
+    }
+    Ok(())
+}
+
+/// The template for a data stream of this name.
+fn template_of<'a>(templates: &'a Templates, name: &str) -> Result<&'a IndexTemplate> {
+    match templates.matching(name, false) {
+        None => Err(Error::invalid(format!("no matching index template found for data stream [{name}]"))),
+        Some((template, IndexTemplate { data_stream: None, .. })) => Err(Error::invalid(format!(
+            "matching index template [{template}] for data stream [{name}] has no data stream template"
+        ))),
+        Some((_, template)) => Ok(template),
+    }
+}
+
+/// The name of the index a stream has with this number, if created now.
+pub(crate) fn name_today(stream: &str, generation: u64) -> Result<String> {
+    Ok(index_name(stream, &date_name("<{now/d}>", now_ms())?, generation))
+}
+
+/// Makes an index fit to be part of a stream.
+fn adopt(config: &mut IndexConfig) -> Result<()> {
+    if config.mapping.get(TIMESTAMP).is_none() {
+        let name = &config.name;
+        return Err(Error::invalid(format!(
+            "backing index [{name}] must have mappings for a timestamp field"
+        )));
+    }
+    settings::apply(config, &json!({ "hidden": true }))?;
+    config.mapping.options.insert("_data_stream_timestamp".into(), json!({ "enabled": true }));
+    config.mapping.check_timestamp()
+}
+
+impl Node {
+    /// Where documents written under a name go to. A stream that is to have
+    /// the documents and does not exist is created, if `creates` says that
+    /// there are new ones and that this is allowed.
+    pub async fn index_to_write(
+        &self,
+        name: &str,
+        goal: Goal,
+        creates: bool,
+    ) -> Result<Destination<'static>> {
+        let look_up = async |staleness| {
+            let to = self.metastore.index_to_write(name, goal.require_alias, staleness).await?;
+            Ok::<_, Error>(to.into_owned())
+        };
+        let mut to = look_up(self.config.search.manifest_staleness).await?;
+        let mut known = self.is_known(&to.index);
+        if !known {
+            // About to be created, unless it has become an alias elsewhere.
+            to = look_up(Duration::ZERO).await?;
+            known = to.within.is_some() || self.is_index(&to.index).await?;
+        }
+        if !known && creates {
+            let templates = self.templates().await?;
+            let template = templates.matching(&to.index, false).map(|(_, template)| template);
+            if template.is_some_and(|template| template.data_stream.is_some()) {
+                self.check_automatic(&templates, &to.index).await?;
+                match self.create_stream(&to.index).await {
+                    // Someone else has just done it.
+                    Err(Error::Problem(problem)) if problem.kind == "resource_already_exists_exception" => {}
+                    result => result?,
+                }
+                to = look_up(Duration::ZERO).await?;
+            }
+        }
+        if goal.require_data_stream && to.within.as_ref().is_none_or(|within| within.direct) {
+            let index = &to.index;
+            if known {
+                let reason = format!(
+                    "[require_data_stream] request flag is [true] and [{index}] is not a data stream"
+                );
+                return Err(Problem::new(404, "resource_not_found_exception", reason).into());
+            }
+            let reason = format!(
+                "no such index [{index}] and the index creation request requires a data stream, but no matching \
+                 index template with data stream template was found for it"
+            );
+            let problem = Problem::new(404, "index_not_found_exception", reason);
+            return Err(problem.with("index_uuid", "_na_").with("index", index.as_ref()).into());
+        }
+        if let Some(within) = &to.within
+            && within.rollover_on_write
+            && !within.direct
+        {
+            let stream = self.stream(&within.stream).await?;
+            if stream.rollover_on_write {
+                match self.move_on(&within.stream, &stream).await {
+                    // Someone else has just done it.
+                    Ok(_) | Err(Error::Conflict(_)) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            to = look_up(Duration::ZERO).await?;
+        }
+        Ok(to)
+    }
+
+    /// A stream as it is right now.
+    pub(crate) async fn stream(&self, name: &str) -> Result<Stream> {
+        let streams = self.metastore.streams(Duration::ZERO).await?;
+        streams.get(name).cloned().ok_or_else(|| no_such_stream(name))
+    }
+
+    /// Creates a data stream as its template says, with its first index.
+    pub async fn create_stream(&self, name: &str) -> Result<()> {
+        validate_stream_name(name)?;
+        let name = &*date_name(name, now_ms())?;
+        let templates = self.templates().await?;
+        let template = template_of(&templates, name)?;
+        let about = template.data_stream.unwrap_or_default();
+        if self.metastore.streams(Duration::ZERO).await?.get(name).is_some() {
+            let reason = format!("data_stream [{name}] already exists");
+            return Err(Problem::bad("resource_already_exists_exception", reason).into());
+        }
+        self.check_not_taken(name).await?;
+        let aliases = templates.compose(name, template)?.aliases;
+        aliases.values().try_for_each(check_alias_of_stream)?;
+
+        let (first, generation) = self.create_backing(&templates, name, 1).await?;
+        let stream = Stream {
+            id: ulid::Ulid::new().to_string().to_lowercase(),
+            generation,
+            indexes: vec![first.clone()],
+            hidden: about.hidden,
+            allow_custom_routing: about.allow_custom_routing,
+            rollover_on_write: false,
+        };
+        let created = async {
+            let edit = |all: &mut Aliases, streams: &mut Streams| {
+                streams.create(name, stream.clone())?;
+                all.change(aliases.iter().map(|(alias, options)| Change::Add {
+                    index: name.to_string(),
+                    uuid: stream.id.clone(),
+                    name: alias.clone(),
+                    alias: options.clone(),
+                }))
+            };
+            self.metastore.change_names(edit).await?;
+            // An index or an alias of that name may have been created
+            // meanwhile. Whoever did looks here after that, so one of the two
+            // sees the other.
+            let Err(error) = self.check_not_taken(name).await else { return Ok(()) };
+            self.forget_streams(&[name.to_string()]).await?;
+            Err(error)
+        };
+        if let Err(error) = created.await {
+            self.discard(&first).await;
+            return Err(error);
+        }
+        about_dots(name);
+        tracing::info!(stream = name, index = first.index, "data stream created");
+        Ok(())
+    }
+
+    /// Refuses a name for a stream that an index or an alias has.
+    async fn check_not_taken(&self, name: &str) -> Result<()> {
+        if self.is_index(name).await? {
+            let reason = format!("data stream [{name}] conflicts with an index of that name");
+            return Err(Problem::new(500, "illegal_state_exception", reason).into());
+        }
+        if self.metastore.is_alias(name, Duration::ZERO).await? {
+            let reason = format!("data stream [{name}] conflicts with an alias of that name");
+            return Err(Problem::new(500, "illegal_state_exception", reason).into());
+        }
+        Ok(())
+    }
+
+    /// Creates an index for a stream, with the first number from `generation`
+    /// on that is free.
+    async fn create_backing(
+        &self,
+        templates: &Templates,
+        stream: &str,
+        generation: u64,
+    ) -> Result<(Backing, u64)> {
+        let template = template_of(templates, stream)?;
+        for generation in generation..generation.saturating_add(MAX_TRIES) {
+            let mut design = templates.compose(&name_today(stream, generation)?, template)?;
+            adopt(&mut design.config)?;
+            // Searches for a time then leave out what is of another.
+            design.config.timestamp_field.get_or_insert_with(|| TIMESTAMP.into());
+            match self.create_index_with(design.config, Default::default()).await {
+                Err(Error::AlreadyExists(_)) => {}
+                created => return Ok((Backing::of(&*created?), generation)),
+            }
+        }
+        Err(Error::Unavailable(format!("found no name for a new index of data stream [{stream}]")))
+    }
+
+    /// Deletes an index that did not become part of a stream after all.
+    async fn discard(&self, unused: &Backing) {
+        if let Err(error) = self.delete_index(&unused.index).await {
+            tracing::warn!(index = unused.index, %error, "could not delete an index that was not used");
+        }
+    }
+
+    /// Has a stream go on with a new index, whose name is returned. Fails
+    /// with a conflict if somebody else has done that since `seen`.
+    pub(crate) async fn move_on(&self, name: &str, seen: &Stream) -> Result<String> {
+        let templates = self.templates().await?;
+        let (next, generation) = self.create_backing(&templates, name, seen.generation + 1).await?;
+        let last = seen.last();
+        let edit = |streams: &mut Streams| {
+            if streams.get(name).is_some_and(|stream| stream.id != seen.id) {
+                return Err(Error::Conflict(format!("data stream [{name}] is another by now")));
+            }
+            streams.move_on(name, last, next.clone(), generation)
+        };
+        if let Err(error) = self.metastore.registry().update(edit).await {
+            self.discard(&next).await;
+            return Err(error);
+        }
+        tracing::info!(stream = name, old = last.index, new = next.index, "data stream rolled over");
+        Ok(next.index)
+    }
+
+    async fn forget_streams(&self, names: &[String]) -> Result<Vec<Stream>> {
+        let edit = |aliases: &mut Aliases, streams: &mut Streams| {
+            let gone = names.iter().filter_map(|name| streams.delete(name)).collect();
+            aliases.change(names.iter().map(|name| Change::Forget { index: name.clone() }))?;
+            Ok(gone)
+        };
+        self.metastore.change_names(edit).await
+    }
+
+    /// Deletes data streams with all their indexes. Once started this is seen
+    /// through even if the caller goes away.
+    pub async fn delete_streams(&self, expression: &str, hidden: bool) -> Result<()> {
+        let streams = self.metastore.streams(Duration::ZERO).await?;
+        let (chosen, missing) = streams.select(expression, hidden);
+        if let Some(missing) = missing.first() {
+            return Err(no_such_stream(missing));
+        }
+        let names: Vec<String> = chosen.into_iter().map(|(name, _)| name.to_string()).collect();
+        if names.is_empty() {
+            return Ok(());
+        }
+        let node = self.clone();
+        let deletion = tokio::spawn(async move {
+            let gone = node.forget_streams(&names).await?;
+            tracing::info!(streams = names.join(","), "data streams deleted");
+            for backing in gone.iter().flat_map(|stream| &stream.indexes) {
+                match node.metastore.refresh(&backing.index).await {
+                    // The name is that of another index by now.
+                    Ok(manifest) if manifest.uuid != backing.uuid => continue,
+                    _ => {}
+                }
+                match node.delete_index(&backing.index).await {
+                    Ok(()) | Err(Error::NotFound(_)) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(())
+        });
+        deletion.await.map_err(Error::internal)?
+    }
+
+    /// Takes an index that is about to be deleted out of its stream, if it
+    /// is part of one.
+    pub(crate) async fn take_out_of_stream(&self, index: &str) -> Result<()> {
+        let streams = self.metastore.streams(Duration::ZERO).await?;
+        let Some((name, stream)) = streams.of(index) else { return Ok(()) };
+        if stream.last().index == index {
+            return Err(Error::invalid(format!(
+                "index [{index}] is the write index for data stream [{name}] and cannot be deleted"
+            )));
+        }
+        self.metastore.registry().update(|streams: &mut Streams| streams.remove_index(name, index)).await
+    }
+
+    /// Adds indexes to streams and takes some out, all at once.
+    pub async fn modify_streams(&self, actions: &[StreamAction]) -> Result<()> {
+        let streams = self.metastore.streams(Duration::ZERO).await?;
+        let no_such = |what: &str, name: &str| Error::invalid(format!("{what} [{name}] not found"));
+        let mut indexes = Vec::with_capacity(actions.len());
+        for action in actions {
+            let (stream, index) = action.names();
+            if streams.get(stream).is_none() {
+                return Err(no_such("data stream", stream));
+            }
+            let manifest = match self.metastore.refresh(index).await {
+                Err(Error::NotFound(_)) => return Err(no_such("index", index)),
+                manifest => manifest?,
+            };
+            if matches!(action, StreamAction::Add { .. }) {
+                self.check_can_join(&streams, stream, &manifest).await?;
+            }
+            indexes.push(manifest);
+        }
+        for (action, manifest) in actions.iter().zip(&indexes) {
+            if matches!(action, StreamAction::Add { .. }) {
+                self.reconfigure(manifest, adopt).await?;
+            }
+        }
+        let edit = |streams: &mut Streams| {
+            actions.iter().zip(&indexes).try_for_each(|(action, manifest)| match action {
+                StreamAction::Add { stream, .. } => streams.add(stream, Backing::of(manifest)),
+                StreamAction::Remove { stream, index } | StreamAction::Delete { stream, index } => {
+                    streams.remove_index(stream, index)
+                }
+            })
+        };
+        self.metastore.registry().update(edit).await?;
+        for (action, manifest) in actions.iter().zip(&indexes) {
+            match action {
+                StreamAction::Add { .. } => {}
+                StreamAction::Remove { .. } => {
+                    let show =
+                        |config: &mut IndexConfig| settings::apply(config, &json!({ "hidden": false }));
+                    self.reconfigure(manifest, show).await?;
+                }
+                StreamAction::Delete { index, .. } => self.delete_index(index).await?,
+            }
+        }
+        Ok(())
+    }
+
+    async fn check_can_join(&self, streams: &Streams, stream: &str, manifest: &Manifest) -> Result<()> {
+        let index = &manifest.config.name;
+        if let Some((other, _)) = streams.of(index)
+            && other != stream
+        {
+            return Err(Error::invalid(format!(
+                "cannot add index [{index}] to data stream [{stream}] because it is already a backing index on \
+                 data stream [{other}]"
+            )));
+        }
+        let aliases = self.metastore.aliases(Duration::ZERO).await?;
+        let names: Vec<&str> = aliases.of(index, &manifest.uuid).map(|(name, _)| name).collect();
+        if !names.is_empty() {
+            let (what, verb) = if names.len() == 1 { ("alias", "is") } else { ("aliases", "are") };
+            return Err(Error::invalid(format!(
+                "cannot add index [{index}] to data stream [{stream}] until its {what} [{}] {verb} removed",
+                names.join(", ")
+            )));
+        }
+        adopt(&mut manifest.config.clone())
+    }
+
+    /// Makes an alias a data stream that has the indexes of the alias.
+    pub async fn migrate_to_stream(&self, alias: &str) -> Result<()> {
+        let missing = || Error::invalid(format!("alias [{alias}] does not exist"));
+        if !self.metastore.is_alias(alias, Duration::ZERO).await? {
+            return Err(missing());
+        }
+        let aliases = self.metastore.aliases(Duration::ZERO).await?;
+        let members = aliases.members(alias);
+        let mut indexes = Vec::with_capacity(members.len());
+        for member in members {
+            let manifest = self.metastore.refresh(&member.index).await.map_err(|_| missing())?;
+            if manifest.uuid != member.uuid {
+                return Err(missing());
+            }
+            let Alias { filter, index_routing, search_routing, .. } = &member.alias;
+            if filter.is_some() || index_routing.is_some() || search_routing.is_some() {
+                return Err(Error::invalid(format!(
+                    "alias [{alias}] may not have custom filtering or routing"
+                )));
+            }
+            indexes.push((manifest, member.alias.is_write_index == Some(true) || members.len() == 1));
+        }
+        let shared: Vec<&str> = members
+            .iter()
+            .filter(|member| aliases.of(&member.index, &member.uuid).any(|(name, _)| name != alias))
+            .map(|member| member.index.as_str())
+            .collect();
+        if !shared.is_empty() {
+            return Err(Error::invalid(format!(
+                "other aliases referencing indices [{}] must be removed before migrating to a data stream",
+                shared.join(", ")
+            )));
+        }
+        if !indexes.iter().any(|(_, writes)| *writes) {
+            return Err(Error::invalid(format!("alias [{alias}] must specify a write index")));
+        }
+        validate_stream_name(alias)?;
+        let templates = self.templates().await?;
+        let about = template_of(&templates, alias)?.data_stream.unwrap_or_default();
+        // The last one takes new documents.
+        indexes.sort_by_key(|(_, writes)| *writes);
+        for (manifest, _) in &indexes {
+            adopt(&mut manifest.config.clone())?;
+        }
+        for (manifest, _) in &indexes {
+            self.reconfigure(manifest, adopt).await?;
+        }
+        let stream = Stream {
+            id: ulid::Ulid::new().to_string().to_lowercase(),
+            generation: 1,
+            indexes: indexes.iter().map(|(manifest, _)| Backing::of(manifest)).collect(),
+            hidden: about.hidden,
+            allow_custom_routing: about.allow_custom_routing,
+            rollover_on_write: false,
+        };
+        let edit = |all: &mut Aliases, streams: &mut Streams| {
+            if all.members(alias) != members {
+                return Err(Error::Conflict(format!("alias [{alias}] has been changed meanwhile")));
+            }
+            all.change(
+                members
+                    .iter()
+                    .map(|member| Change::Remove { index: member.index.clone(), name: alias.to_string() }),
+            )?;
+            streams.create(alias, stream.clone())
+        };
+        self.metastore.change_names(edit).await
+    }
+
+    /// Refuses an index whose name a stream has.
+    pub(crate) async fn check_not_a_stream(&self, index: &str) -> Result<()> {
+        match self.metastore.streams(Duration::ZERO).await?.get(index) {
+            Some(_) => {
+                let reason = format!("Invalid index name [{index}], already exists as data stream");
+                let problem = Problem::bad("invalid_index_name_exception", reason);
+                Err(problem.with("index_uuid", "_na_").with("index", index).into())
+            }
+            None => Ok(()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// As in Elasticsearch 9.6.
+    #[test]
+    fn what_may_be_written() {
+        let allowed = |direct, allow_custom_routing, action, condition, routing: Option<&str>| {
+            let within =
+                Within { stream: "s".into(), direct, allow_custom_routing, rollover_on_write: false };
+            let routing = routing.map(str::to_string);
+            check_write(&within, &DocInput { action, condition, routing, ..Default::default() }).is_ok()
+        };
+        let seq_no = Some(Condition::SeqNo { seq_no: 1, primary_term: 1 });
+        let external = Some(Condition::External { version: 1, or_equal: false });
+        for (direct, action, condition, expected) in [
+            (false, Action::Create, None, true),
+            (false, Action::Index, None, false),
+            (false, Action::Index, seq_no, false),
+            (false, Action::Delete, None, false),
+            (true, Action::Create, None, false),
+            (true, Action::Index, None, false),
+            (true, Action::Index, external, false),
+            (true, Action::Index, seq_no, true),
+            (true, Action::Delete, None, true),
+        ] {
+            assert_eq!(
+                allowed(direct, false, action.clone(), condition, None),
+                expected,
+                "{direct} {action:?}"
+            );
+        }
+        assert!(!allowed(false, false, Action::Create, None, Some("r")));
+        assert!(allowed(false, true, Action::Create, None, Some("r")));
+    }
+}

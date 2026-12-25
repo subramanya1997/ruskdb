@@ -14,10 +14,9 @@
 //! go. A segment without vectors has no such file.
 
 use std::collections::BTreeMap;
-use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::Write;
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use ruskdb_common::{Error, Result};
@@ -25,9 +24,10 @@ use ruskdb_vector::{Element, Numbers, Similarity, Space};
 use serde::{Deserialize, Serialize};
 use tantivy::directory::error::OpenReadError;
 use tantivy::directory::footer::Footer;
-use tantivy::directory::{Directory, FileSlice, ManagedDirectory, OwnedBytes};
+use tantivy::directory::{Directory, FileSlice, ManagedDirectory, OwnedBytes, TerminatingWrite, WritePtr};
 use tantivy::{DocId, HasLen};
 
+use crate::scratch::ScratchDirectory;
 use crate::{index_err, read_error};
 
 const MAGIC: &[u8; 4] = b"RSV1";
@@ -258,9 +258,10 @@ impl DocIds {
 
 /// Writes the file of a segment, one field after the other.
 pub(crate) struct VectorsWriter {
+    files: ScratchDirectory,
     path: PathBuf,
     /// Not there before the first vector is.
-    out: Option<BufWriter<File>>,
+    out: Option<WritePtr>,
     written: u64,
     checksum: crc32fast::Hasher,
     max_doc: DocId,
@@ -268,10 +269,10 @@ pub(crate) struct VectorsWriter {
 }
 
 impl VectorsWriter {
-    pub fn new(dir: &Path, segment: &str, max_doc: DocId) -> Self {
-        let path = dir.join(vectors_path(segment));
+    pub fn new(files: &ScratchDirectory, segment: &str, max_doc: DocId) -> Self {
         Self {
-            path,
+            files: files.clone(),
+            path: vectors_path(segment),
             out: None,
             written: 0,
             checksum: crc32fast::Hasher::new(),
@@ -283,10 +284,7 @@ impl VectorsWriter {
     fn write(&mut self, bytes: &[u8]) -> Result<()> {
         let out = match &mut self.out {
             Some(out) => out,
-            none => {
-                let file = File::create(&self.path).map_err(index_err)?;
-                none.insert(BufWriter::with_capacity(1 << 20, file))
-            }
+            none => none.insert(self.files.open_write(&self.path).map_err(index_err)?),
         };
         self.written += bytes.len() as u64;
         self.checksum.update(bytes);
@@ -312,7 +310,7 @@ impl VectorsWriter {
         self.write(&footer)?;
         self.write(&(footer.len() as u32).to_le_bytes())?;
         self.write(&TANTIVY_MAGIC.to_le_bytes())?;
-        self.out.into_iter().try_for_each(|mut out| out.flush()).map_err(index_err)
+        self.out.into_iter().try_for_each(TerminatingWrite::terminate).map_err(index_err)
     }
 }
 
@@ -381,7 +379,12 @@ pub struct Part<'a> {
 
 /// Writes the vectors of a segment with `max_doc` documents, which are those
 /// of the `parts` one after the other, as far as they are kept.
-pub fn join_vectors(dir: &Path, segment: &str, max_doc: DocId, parts: &[Part<'_>]) -> Result<()> {
+pub fn join_vectors(
+    files: &ScratchDirectory,
+    segment: &str,
+    max_doc: DocId,
+    parts: &[Part<'_>],
+) -> Result<()> {
     /// How many vectors are read at once.
     const CHUNK: usize = 256;
     let mut spaces = BTreeMap::new();
@@ -391,7 +394,7 @@ pub fn join_vectors(dir: &Path, segment: &str, max_doc: DocId, parts: &[Part<'_>
             return Err(Error::Internal(format!("vectors of [{}] of two kinds", field.header.name)));
         }
     }
-    let mut writer = VectorsWriter::new(dir, segment, max_doc);
+    let mut writer = VectorsWriter::new(files, segment, max_doc);
     for (name, space) in spaces {
         let mut out = writer.field(name, space);
         // How many documents have been kept.
@@ -427,12 +430,14 @@ pub fn join_vectors(dir: &Path, segment: &str, max_doc: DocId, parts: &[Part<'_>
 
 #[cfg(test)]
 mod tests {
-    use tantivy::directory::MmapDirectory;
+    use std::path::Path;
 
     use super::*;
 
-    fn managed(dir: &Path) -> ManagedDirectory {
-        ManagedDirectory::wrap(Box::new(MmapDirectory::open(dir).unwrap())).unwrap()
+    /// A folder to write to, and the way tantivy reads it.
+    fn folder(dir: &Path) -> (ScratchDirectory, ManagedDirectory) {
+        let scratch = ScratchDirectory::open(dir).unwrap();
+        (scratch.clone(), ManagedDirectory::wrap(Box::new(scratch)).unwrap())
     }
 
     fn space(similarity: Similarity) -> Space {
@@ -441,8 +446,14 @@ mod tests {
 
     /// A segment whose document `n` has the vector `[n, first]` in each field
     /// that lists it.
-    fn segment(dir: &Path, name: &str, max_doc: DocId, first: f32, fields: &[(&str, Similarity, &[DocId])]) {
-        let mut writer = VectorsWriter::new(dir, name, max_doc);
+    fn segment(
+        files: &ScratchDirectory,
+        name: &str,
+        max_doc: DocId,
+        first: f32,
+        fields: &[(&str, Similarity, &[DocId])],
+    ) {
+        let mut writer = VectorsWriter::new(files, name, max_doc);
         for (field, similarity, docs) in fields {
             let mut out = writer.field(field, space(*similarity));
             for doc in *docs {
@@ -473,11 +484,11 @@ mod tests {
     fn merging_keeps_vectors_with_their_documents() {
         use Similarity::{Cosine, L2Norm};
         let dir = tempfile::tempdir().unwrap();
-        let files = managed(dir.path());
-        segment(dir.path(), "a", 4, 7.0, &[("v", Cosine, &[1, 3]), ("w", L2Norm, &[0, 1, 2, 3])]);
-        segment(dir.path(), "b", 2, 8.0, &[("v", Cosine, &[0, 1])]);
-        segment(dir.path(), "none", 3, 9.0, &[]);
-        assert!(!dir.path().join("none.vectors").exists());
+        let (scratch, files) = folder(dir.path());
+        segment(&scratch, "a", 4, 7.0, &[("v", Cosine, &[1, 3]), ("w", L2Norm, &[0, 1, 2, 3])]);
+        segment(&scratch, "b", 2, 8.0, &[("v", Cosine, &[0, 1])]);
+        segment(&scratch, "none", 3, 9.0, &[]);
+        assert!(!scratch.has(Path::new("none.vectors")));
 
         let part = |name: &str, max_doc, dead: &'static [DocId]| Part {
             vectors: SegmentVectors::open(&files, name).unwrap(),
@@ -485,7 +496,7 @@ mod tests {
             is_alive: Box::new(move |doc| !dead.contains(&doc)),
         };
         let parts = [part("a", 4, &[1, 2]), part("none", 3, &[0]), part("b", 2, &[])];
-        join_vectors(dir.path(), "c", 6, &parts).unwrap();
+        join_vectors(&scratch, "c", 6, &parts).unwrap();
         let joined = SegmentVectors::open(&files, "c").unwrap();
         assert!(files.validate_checksum(Path::new("c.vectors")).unwrap());
         let length = |a: f32, b: f32| (a * a + b * b).sqrt();
@@ -498,7 +509,7 @@ mod tests {
             ]
         );
         assert_eq!(contents(&joined, "w"), [(0, vec![0.0, 7.0], 1.0), (1, vec![3.0, 7.0], 1.0)]);
-        assert!(join_vectors(dir.path(), "d", 7, &parts).is_err());
+        assert!(join_vectors(&scratch, "d", 7, &parts).is_err());
 
         let docs = joined.field("v").unwrap().docs().unwrap();
         assert_eq!(
@@ -513,9 +524,9 @@ mod tests {
     #[test]
     fn damaged_files_are_noticed() {
         let dir = tempfile::tempdir().unwrap();
-        let files = managed(dir.path());
-        segment(dir.path(), "a", 2, 7.0, &[("v", Similarity::L2Norm, &[0, 1])]);
-        let bytes = std::fs::read(dir.path().join("a.vectors")).unwrap();
+        let (scratch, files) = folder(dir.path());
+        segment(&scratch, "a", 2, 7.0, &[("v", Similarity::L2Norm, &[0, 1])]);
+        let bytes = files.atomic_read(Path::new("a.vectors")).unwrap();
         let header = files.open_read(Path::new("a.vectors")).unwrap().len();
         for damaged in [
             &bytes[..3],
@@ -523,9 +534,8 @@ mod tests {
             &bytes[..bytes.len() - 1],
             &[&bytes[..header - 8], &[0xff; 4], &bytes[header - 4..]].concat(),
         ] {
-            std::fs::write(dir.path().join("b.vectors"), damaged).unwrap();
+            scratch.put(Path::new("b.vectors"), damaged.to_vec()).unwrap();
             assert!(SegmentVectors::open(&files, "b").is_err());
-            std::fs::remove_file(dir.path().join("b.vectors")).unwrap();
         }
     }
 }

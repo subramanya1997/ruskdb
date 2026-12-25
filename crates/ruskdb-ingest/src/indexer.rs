@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use parking_lot::{Mutex, RwLock};
 use ruskdb_common::{Error, IndexConfig, Result};
 use ruskdb_metastore::{Manifest, Metastore, SplitMeta, now_ms, split_key};
-use ruskdb_split::{DocMapper, DocVector, VectorSpool, build_split_file};
+use ruskdb_split::{DocMapper, DocVector, ScratchDirectory, VectorSpool, build_split_file};
 use ruskdb_storage::Storage;
 use tantivy::merge_policy::NoMergePolicy;
 use tantivy::{Index, IndexWriter, TantivyDocument, Term};
@@ -211,6 +211,7 @@ impl IndexerContext {
 /// A split being written.
 pub(crate) struct Draft {
     dir: tempfile::TempDir,
+    files: ScratchDirectory,
     /// Those of the schema it was opened with.
     num_fields: usize,
     pub writer: Arc<IndexWriter>,
@@ -461,10 +462,11 @@ pub(crate) fn open(ctx: &IndexerContext, mapper: &DocMapper) -> Result<Draft> {
     std::fs::create_dir_all(&ctx.config.data_dir).map_err(|e| err(&e))?;
     let dir =
         tempfile::Builder::new().prefix("indexing-").tempdir_in(&ctx.config.data_dir).map_err(|e| err(&e))?;
+    let files = ScratchDirectory::open(dir.path())?;
     let mut index = Index::builder()
         .schema(mapper.schema().clone())
         .settings(mapper.index_settings())
-        .create_in_dir(dir.path())
+        .open_or_create(files.clone())
         .map_err(|e| err(&e))?;
     index.set_tokenizers(mapper.tokenizers().clone());
     let writer: IndexWriter = index
@@ -474,8 +476,9 @@ pub(crate) fn open(ctx: &IndexerContext, mapper: &DocMapper) -> Result<Draft> {
     // inside it first would be wasted work. Compaction merges splits later.
     writer.set_merge_policy(Box::new(NoMergePolicy));
     Ok(Draft {
-        vectors: Arc::new(Mutex::new(VectorSpool::new(dir.path()))),
+        vectors: Arc::new(Mutex::new(VectorSpool::new(files.clone()))),
         dir,
+        files,
         num_fields: mapper.schema().num_fields(),
         writer: Arc::new(writer),
         source_bytes: 0,
@@ -655,9 +658,9 @@ async fn publish_split(
     mut found: HashMap<String, Found>,
     report: &mut CommitReport,
 ) -> Result<Published> {
-    let Draft { dir, writer, vectors, source_bytes, time_range, multi_valued, .. } = draft;
+    let Draft { dir, files, writer, vectors, source_bytes, time_range, multi_valued, .. } = draft;
     let started = Instant::now();
-    let path = dir.path().to_path_buf();
+    let bundle = dir.path().join("split.bundle");
     let single_segment = ctx.config.single_segment_splits;
     let built = tokio::task::spawn_blocking(move || {
         let mut writer = Arc::try_unwrap(writer)
@@ -679,9 +682,9 @@ async fn publish_split(
         drop(segments);
         let index = writer.index().clone();
         writer.wait_merging_threads().map_err(err)?;
-        let vectors = std::mem::replace(&mut *vectors.lock(), VectorSpool::new(&path));
+        let vectors = std::mem::replace(&mut *vectors.lock(), VectorSpool::new(files.clone()));
         vectors.finish(&index)?;
-        build_split_file(&path, &path.join("split.bundle"))
+        build_split_file(&files, &bundle)
     })
     .await
     .map_err(Error::internal)??;

@@ -9,14 +9,16 @@
 //! table that says where those of one commit begin.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use ruskdb_common::{Error, Result};
 use tantivy::columnar::{Column, StrColumn};
 use tantivy::directory::Directory;
+use tantivy::directory::error::OpenReadError;
 use tantivy::{DocId, SegmentReader};
 
 use crate::directory::SplitDirectory;
+use crate::scratch::ScratchDirectory;
 use crate::{index_err, read_error};
 
 /// The column with a document's place among the operations of its commit.
@@ -169,7 +171,7 @@ impl SegmentTable {
     }
 
     /// Puts the table where the other files of the segment are.
-    pub fn write(&self, dir: &Path, segment: &str) -> Result<()> {
+    pub fn write(&self, scratch: &ScratchDirectory, segment: &str) -> Result<()> {
         if self.is_trivial() {
             return Ok(());
         }
@@ -183,14 +185,14 @@ impl SegmentTable {
             before = (*start, *first);
         }
         self.versions.write(&mut out);
-        std::fs::write(dir.join(table_path(segment)), out).map_err(index_err)
+        scratch.put(&table_path(segment), out).map_err(index_err)
     }
 
     /// The table of a segment, if it has one.
-    pub fn read_from(dir: &Path, segment: &str) -> Result<Option<Self>> {
-        match std::fs::read(dir.join(table_path(segment))) {
+    pub fn read_from(scratch: &ScratchDirectory, segment: &str) -> Result<Option<Self>> {
+        match scratch.atomic_read(&table_path(segment)) {
             Ok(bytes) => Self::from_bytes(&bytes).map(Some),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(OpenReadError::FileDoesNotExist(_)) => Ok(None),
             Err(e) => Err(index_err(e)),
         }
     }
@@ -408,8 +410,9 @@ mod tests {
         let twice = SegmentTable::joined([(&once, without(Some(2))), (&c, without(None))]);
         let read = SegmentTable::from_bytes(&{
             let dir = tempfile::tempdir().unwrap();
-            twice.write(dir.path(), "a").unwrap();
-            std::fs::read(dir.path().join(table_path("a"))).unwrap()
+            let scratch = ScratchDirectory::open(dir.path()).unwrap();
+            twice.write(&scratch, "a").unwrap();
+            scratch.atomic_read(&table_path("a")).unwrap()
         });
         let read = read.unwrap();
         assert_eq!(read, twice);

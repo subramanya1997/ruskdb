@@ -7,10 +7,11 @@ use std::time::{Duration, Instant};
 use ruskdb_common::{Error, Result};
 use ruskdb_metastore::{Metastore, RetiredSplit, SplitMeta, deletes_key, now_ms, split_key};
 use ruskdb_split::{
-    Part, SegmentTable, SegmentVectors, SplitCache, TokenCounts, Versions, apply_deletes, build_split_file,
-    complete_lengths, join_vectors, unpack_split_file, widest_schema,
+    Part, ScratchDirectory, SegmentTable, SegmentVectors, SplitCache, TokenCounts, Versions, apply_deletes,
+    build_split_file, complete_lengths, join_vectors, unpack_split_file, widest_schema,
 };
 use ruskdb_storage::Storage;
+use tantivy::directory::Directory;
 use tantivy::index::SegmentId;
 use tantivy::merge_policy::NoMergePolicy;
 use tantivy::{Index, IndexWriter, SegmentReader};
@@ -72,6 +73,7 @@ pub async fn merge_splits(
     let inputs = &ordered[..];
     std::fs::create_dir_all(data_dir).map_err(Error::internal)?;
     let dir = tempfile::Builder::new().prefix("merge-").tempdir_in(data_dir).map_err(Error::internal)?;
+    let scratch = ScratchDirectory::open(dir.path())?;
 
     // Splits go bucket -> local file -> unpacked index files, one at a
     // time, so memory use does not depend on how large the splits are.
@@ -81,7 +83,7 @@ pub async fn merge_splits(
     for split in inputs {
         deleted.push(lookup.deleted(index, split).await?);
         numbers.push((split.first_seq_no, lookup.versions(index, split).await?));
-        let (target, footer_offset) = (dir.path().to_path_buf(), split.footer_offset);
+        let (target, footer_offset) = (scratch.clone(), split.footer_offset);
         // A copy already on local disk saves the download.
         if let Some(held) = split_cache.and_then(|cache| cache.file(index, &split.id)) {
             let target = target.clone();
@@ -110,7 +112,7 @@ pub async fn merge_splits(
         metas.push(meta);
     }
 
-    let path = dir.path().to_path_buf();
+    let bundle = dir.path().join("split.bundle");
     let dropped = deleted.clone();
     let built = tokio::task::spawn_blocking(move || {
         let err = |e: &dyn std::fmt::Display| Error::Index(e.to_string());
@@ -121,7 +123,7 @@ pub async fn merge_splits(
         // The commit that wrote each segment, unless it has been merged.
         let mut commits = HashMap::new();
         for ((meta, dropped), numbers) in metas.iter().zip(&dropped).zip(&numbers) {
-            let meta = apply_deletes(meta, dropped, &path)?;
+            let meta = apply_deletes(meta, dropped, &scratch)?;
             let meta: serde_json::Value = serde_json::from_slice(&meta).map_err(|e| err(&e))?;
             let segments = meta["segments"].as_array().into_iter().flatten();
             let ids = segments.filter_map(|segment| segment["segment_id"].as_str());
@@ -143,14 +145,14 @@ pub async fn merge_splits(
             let opstamp = combined["opstamp"].as_u64().max(meta["opstamp"].as_u64());
             combined["opstamp"] = opstamp.into();
         }
-        std::fs::write(path.join("meta.json"), serde_json::to_vec(&combined).map_err(|e| err(&e))?)
-            .map_err(|e| err(&e))?;
+        let combined = serde_json::to_vec(&combined).map_err(|e| err(&e))?;
+        scratch.atomic_write(Path::new("meta.json"), &combined).map_err(|e| err(&e))?;
 
-        let index = Index::open_in_dir(&path).map_err(|e| err(&e))?;
+        let index = Index::open(scratch.clone()).map_err(|e| err(&e))?;
         // Merging copies much of the data without looking at it, and the
         // inputs are removed after. So damage has to be noticed now.
         for file in index.load_metas().map_err(|e| err(&e))?.list_segment_files() {
-            let intact = !path.join(&file).is_file()
+            let intact = !scratch.exists(&file).map_err(|e| err(&e))?
                 || index.directory().validate_checksum(&file).map_err(|e| err(&e))?;
             if !intact {
                 return Err(Error::Index(format!(
@@ -186,7 +188,7 @@ pub async fn merge_splits(
         let pending: Vec<&Vec<_>> =
             groups.iter().filter(|g| g.len() > 1 || g.iter().any(|s| shrunk.contains(s))).collect();
         let mut to_count = Vec::new();
-        let tables = number_tables(&index, &path, &commits)?;
+        let tables = number_tables(&index, &scratch, &commits)?;
         for pair in pending.chunks(concurrent_merges.max(1)) {
             let merges: Vec<_> = pair.iter().map(|g| (g, writer.merge(g))).collect();
             for (group, merge) in merges {
@@ -202,7 +204,7 @@ pub async fn merge_splits(
                             "a merged segment has other documents than its parts".into(),
                         ));
                     }
-                    table.write(&path, &merged.id().uuid_string())?;
+                    table.write(&scratch, &merged.id().uuid_string())?;
                     let vectors = group.iter().zip(&parts).map(|(id, (_, segment))| {
                         let alive = segment.alive_bitset();
                         Ok(Part {
@@ -212,7 +214,7 @@ pub async fn merge_splits(
                         })
                     });
                     let vectors: Vec<Part<'_>> = vectors.collect::<Result<_>>()?;
-                    join_vectors(&path, &merged.id().uuid_string(), merged.max_doc(), &vectors)?;
+                    join_vectors(&scratch, &merged.id().uuid_string(), merged.max_doc(), &vectors)?;
                 }
                 if group.iter().any(|s| shrunk.contains(s) || counts.covers(*s)) {
                     to_count.extend(merged.map(|segment| segment.id()));
@@ -222,15 +224,15 @@ pub async fn merge_splits(
         writer.wait_merging_threads().map_err(|e| err(&e))?;
         let merged: HashSet<SegmentId> = pending.into_iter().flatten().copied().collect();
         for (id, (table, _)) in tables.iter().filter(|(id, _)| !merged.contains(id)) {
-            table.write(&path, &id.uuid_string())?;
+            table.write(&scratch, &id.uuid_string())?;
         }
         for segment in index.searchable_segments().map_err(|e| err(&e))? {
             if to_count.contains(&segment.id()) {
                 counts.count(&SegmentReader::open(&segment).map_err(|e| err(&e))?)?;
             }
         }
-        counts.write(&path)?;
-        build_split_file(&path, &path.join("split.bundle"))
+        counts.write(&scratch)?;
+        build_split_file(&scratch, &bundle)
     })
     .await
     .map_err(Error::internal)??;
@@ -302,14 +304,14 @@ pub async fn merge_splits(
 /// it, and the versions that brought.
 fn number_tables(
     index: &Index,
-    dir: &Path,
+    scratch: &ScratchDirectory,
     commits: &HashMap<String, &(u64, Versions)>,
 ) -> Result<HashMap<SegmentId, (SegmentTable, SegmentReader)>> {
     let mut tables = HashMap::new();
     for segment in index.searchable_segments().map_err(|e| Error::Index(e.to_string()))? {
         let id = segment.id();
         let reader = SegmentReader::open(&segment).map_err(|e| Error::Index(e.to_string()))?;
-        let table = match SegmentTable::read_from(dir, &id.uuid_string())? {
+        let table = match SegmentTable::read_from(scratch, &id.uuid_string())? {
             Some(table) => table,
             None => {
                 let commit = commits.get(&id.uuid_string());
