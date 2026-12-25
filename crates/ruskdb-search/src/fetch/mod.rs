@@ -4,6 +4,7 @@ mod columns;
 mod document;
 mod features;
 mod fields;
+mod lookups;
 mod vectors;
 
 use std::collections::HashMap;
@@ -39,6 +40,8 @@ pub(crate) use document::{Document, Held, values_at};
 pub(crate) use features::no_column;
 pub(crate) use fields::stored_values;
 use fields::{FieldPlan, StoredPlan};
+use lookups::LookupPlan;
+pub(crate) use lookups::Sought;
 use vectors::VectorPlan;
 pub(crate) use vectors::is_long;
 
@@ -78,6 +81,7 @@ pub(crate) struct Fetcher {
     reshapes: bool,
     columns: Vec<ColumnAsked>,
     vectors: VectorPlan,
+    lookups: Option<LookupPlan>,
     scripts: Vec<Scripted>,
     version: bool,
     seq_no: bool,
@@ -239,6 +243,7 @@ impl Fetcher {
                 && *builder.mapper().kept_source() != KeptSource::Synthetic,
             columns,
             vectors,
+            lookups: LookupPlan::resolve(&request.fields, ctx, index, occasion)?,
             scripts,
             version: request.version,
             seq_no: request.seq_no_primary_term,
@@ -274,6 +279,7 @@ impl Fetcher {
             || self.columns.iter().any(ColumnAsked::is_number)
             || self.fields.system.iter().any(|name| name == "_version")
             || self.inner.iter().any(Section::needs_numbers)
+            || self.lookups.as_ref().is_some_and(LookupPlan::needs_numbers)
     }
 
     /// Loads one hit. Call from a blocking thread.
@@ -290,6 +296,9 @@ impl Fetcher {
             }
             let mut hit = self.read(split, numbers, candidate, opened)?;
             self.run_scripts(split, candidate, opened, &mut hit);
+            if let Some(lookups) = &self.lookups {
+                hit.sought = lookups.read(split, numbers, candidate, opened)?;
+            }
             Ok(hit)
         })
     }
@@ -399,6 +408,7 @@ impl Fetcher {
 
     /// Fills in what `fields` asks for that every document has.
     fn show_system(&self, numbers: Option<DocNumbers>, hit: &mut Hit) {
+        hit.fields.extend(self.fields.constants());
         for name in &self.fields.system {
             let values: Vec<Value> = match name.as_str() {
                 "_id" => vec![hit.id.clone().into()],

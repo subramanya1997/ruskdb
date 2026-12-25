@@ -7,6 +7,7 @@ use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 
+use crate::fetch::Sought;
 use crate::ranking::SortValue;
 
 #[derive(Debug, Default)]
@@ -28,6 +29,8 @@ pub struct Hit {
     pub highlight: Option<Value>,
     /// The values of the fields that were asked for.
     pub fields: Map<String, Value>,
+    /// Those of them whose values are still to be found in other indexes.
+    pub(crate) sought: Vec<Sought>,
     /// Names of the fields with values that were left out of the index.
     pub ignored: Vec<String>,
     /// Those values, if their fields were asked for.

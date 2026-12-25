@@ -24,6 +24,7 @@ use super::shingles::{Made, ShingledQuery};
 use super::typed_shingles::{FILLER, Shingles, Start, starts};
 use super::{Building, QueryBuilder};
 use crate::knn::refused;
+use crate::texts::accepts;
 
 /// Words that may stand where one was only begun, among others whose places
 /// count.
@@ -98,6 +99,9 @@ impl QueryBuilder {
 
     /// The type of a field as its mapping has it.
     pub(super) fn kind_name(&self, name: &str) -> &'static str {
+        if let Some(kind) = self.kind_of_constant(name) {
+            return kind;
+        }
         let special = || self.mapper.special(name).map(Kind::name);
         let kind = self.mapped(name).map(|mapped| mapped.reading().kind.name());
         kind.or_else(special).unwrap_or("keyword")
@@ -132,7 +136,7 @@ impl Building<'_> {
     pub(super) fn searchable(&self, name: &str, clause: &str) -> Result<()> {
         let features = self.index.mapper().feature_field(name).map(|field| field.options.kind);
         let is_computed = self.index.mapped(name).is_some_and(|field| field.runtime.is_some());
-        match (self.index.field(name)?.1, clause) {
+        match (self.index.type_of(name)?, clause) {
             _ if features == Some(Kind::RankFeature) && clause == "term" => {
                 Err(refused("Queries on [rank_feature] fields are not supported"))
             }
@@ -141,6 +145,9 @@ impl Building<'_> {
                 Err(refused(format!("Field [{name}] of type [{kind}] does not support {clause} queries")))
             }
             _ if features.is_some() => Ok(()),
+            (FieldType::Binary, "term") if self.index.mapper.lookup(name).is_some() => {
+                Err(failed_to_create(format!("Cannot search on field [{name}] since it is a lookup field.")))
+            }
             (FieldType::Binary, "term") => Err(failed_to_create("Binary fields do not support searching")),
             (FieldType::Point, "range") if is_computed => Err(failed_to_create(format!(
                 "Runtime field [{name}] of type [geo_point] does not support range queries"
@@ -358,15 +365,21 @@ impl Building<'_> {
     pub(super) fn by_pattern(
         &self,
         name: &str,
-        field: Field,
         matcher: Matcher,
         rewrite: Rewrite,
     ) -> Result<Box<dyn Query>> {
+        if let Some(constant) = self.constant(name) {
+            return Ok(constant.that(|value| accepts(&matcher, value.as_bytes())));
+        }
+        let field = self.index.field(name)?.0;
         if self.index.is_old() || self.index.in_dictionary(name)? {
             return Ok(PatternQuery::boxed(field, matcher, rewrite, self.splits()));
         }
         // That of a key is in the column with all of them.
-        let name = self.index.mapper.keyed(name).map_or(name, |keyed| keyed.field.stored_as.as_str()).into();
+        let mapper = &self.index.mapper;
+        let holder = mapper.keyed(name).map(|keyed| &keyed.field.stored_as);
+        let holder = holder.or_else(|| Some(&mapper.mapped(name)?.name));
+        let name = holder.map_or(name, String::as_str).to_owned();
         Ok(ConstantQuery::boxed(Box::new(ColumnPattern { name, matcher: matcher.into() }), 1.0))
     }
 }

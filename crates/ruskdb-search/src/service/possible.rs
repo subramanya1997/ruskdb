@@ -8,7 +8,6 @@ use tantivy::query::{AllQuery, EmptyQuery};
 use super::failures::Stop;
 use super::{Moment, Part, SearchService};
 use crate::query::constant::ConstantQuery;
-use crate::query::constants::is_constant;
 use crate::query::{Occasion, QueryBuilder};
 use crate::request::{RuntimeMappings, SearchRequest, TrackTotal};
 
@@ -98,7 +97,8 @@ impl Chance {
         let asked = if kind == "exists" { dsl[kind]["field"].as_str() } else { field().map(String::as_str) };
         // Documents have nothing of what their nested objects have, but
         // Elasticsearch does not tell the two apart here.
-        if let Some((name, level)) = asked.and_then(|name| Some((name, builder.mapper().level_around(name)?)))
+        let around = |name| Some((name, builder.mapper().level_around(builder.mapper().own_name(name))?));
+        if let Some((name, level)) = asked.and_then(around)
             && let Some(field) = level.mapper.mapped(name)
         {
             let within = || json!({ "nested": { "path": *level.path, "query": dsl } });
@@ -116,7 +116,7 @@ impl Chance {
                 }
                 true
             }
-            "match" => field().is_some_and(|name| is_constant(name)),
+            "match" => field().is_some_and(|name| builder.is_constant(name)),
             "exists" | "fuzzy" | "ids" | "match_all" | "match_none" | "prefix" | "term" | "terms"
             | "wildcard" => true,
             _ => false,

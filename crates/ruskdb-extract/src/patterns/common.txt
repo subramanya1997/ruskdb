@@ -32,7 +32,7 @@ COMMONMAC (?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}
 _OCTET (?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])
 _HEXTET [0-9A-Fa-f]{1,4}
 IPV4 \b(?:%{_OCTET}\.){3}%{_OCTET}\b
-IPV6 (?:(?:%{_HEXTET}:){7}%{_HEXTET}|(?:%{_HEXTET}:){6}%{IPV4}|(?:%{_HEXTET}(?::%{_HEXTET}){0,6})?::(?:%{_HEXTET}:){0,5}(?:%{IPV4}|%{_HEXTET})?)(?:%[0-9A-Za-z]+)?
+IPV6 (?:(?:%{_HEXTET}:){7}%{_HEXTET}|(?:%{_HEXTET}:){6}%{IPV4}|(?:%{_HEXTET}(?::%{_HEXTET}){0,6})?::(?:(?:%{_HEXTET}:){0,6}(?:%{IPV4}|%{_HEXTET}))?)(?:%[0-9A-Za-z]+)?
 IP %{IPV6}|%{IPV4}
 HOSTNAME \b[0-9A-Za-z][0-9A-Za-z-]{0,62}(?:\.[0-9A-Za-z][0-9A-Za-z-]{0,62})*(?:\.|\b)
 IPORHOST %{IP}|%{HOSTNAME}

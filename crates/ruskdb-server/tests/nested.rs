@@ -2,6 +2,8 @@
 //! Elasticsearch 9.6.
 
 mod common;
+#[path = "nested/names.rs"]
+mod names;
 
 use std::collections::BTreeMap;
 

@@ -65,6 +65,8 @@ pub(crate) struct Parsed {
     pub groups: Vec<Option<String>>,
     /// How many ranges of characters its classes have.
     pub ranges: usize,
+    /// What works, but is probably not what was meant.
+    pub warnings: Vec<String>,
 }
 
 /// Groups inside each other. Both engines walk the tree recursively.
@@ -77,6 +79,12 @@ const LONGEST: usize = 256 << 10;
 const MOST_GROUPS: usize = 1000;
 /// Ranges in all classes together. A few letters can stand for hundreds.
 const MOST_RANGES: usize = 256 << 10;
+/// More of them tell nobody anything.
+const MOST_WARNINGS: usize = 10;
+
+const ENDS_AT_ESCAPE: &str = "end pattern at escape";
+/// For what only goes wrong in Java.
+const UNTOLD: &str = "the expression is wrong";
 
 #[derive(Clone, Copy, Default)]
 struct Flags {
@@ -95,6 +103,9 @@ struct Parser<'a> {
     flags: Flags,
     groups: Vec<Option<String>>,
     ranges: usize,
+    warnings: Vec<String>,
+    /// Whether it refers to groups by their numbers.
+    counts: bool,
     depth: u32,
 }
 
@@ -106,17 +117,35 @@ pub(crate) fn parse(source: &str, flavour: Flavour) -> Read<Parsed> {
         return Err(format!("the expression has more than {LONGEST} characters"));
     }
     let chars = source.chars().collect();
-    let mut parser = Parser { source, chars, at: 0, flavour, flags, groups: vec![None], ranges: 0, depth: 0 };
+    let mut parser = Parser {
+        source,
+        chars,
+        at: 0,
+        flavour,
+        flags,
+        groups: vec![None],
+        ranges: 0,
+        warnings: Vec::new(),
+        counts: false,
+        depth: 0,
+    };
     let node = parser.alternatives()?;
     if parser.at < parser.chars.len() {
         let at = parser.at.saturating_sub(1);
-        return Err(parser.wrong("Unmatched closing ')'", at));
+        return Err(parser.wrong("Unmatched closing ')'", "unmatched close parenthesis", at));
     }
     let groups = parser.groups.len();
     if let Some(missing) = highest_reference(&node).filter(|group| *group >= groups) {
         return Err(format!("there is no group {missing} to refer back to"));
     }
-    Ok(Parsed { node, groups: parser.groups, ranges: parser.ranges })
+    // In Ruby, groups have either names or numbers. One name is that of the
+    // group around a whole pattern.
+    let ruby = flavour == Flavour::Ruby;
+    if ruby && parser.counts && parser.groups.iter().flatten().count() > 1 {
+        return Err("numbered backref/call is not allowed. (use name)".to_string());
+    }
+    let Parser { groups, ranges, warnings, .. } = parser;
+    Ok(Parsed { node, groups, ranges, warnings })
 }
 
 fn highest_reference(node: &Node) -> Option<usize> {
@@ -131,8 +160,13 @@ fn highest_reference(node: &Node) -> Option<usize> {
 }
 
 impl Parser<'_> {
-    /// An error the way Java words it, pointing at the place.
-    fn wrong(&self, what: &str, at: usize) -> String {
+    /// An error the way Java words it, pointing at the place, or the way that
+    /// Ruby does. The latter's patterns are part of a longer one, so a place
+    /// in that would tell nothing.
+    fn wrong(&self, what: &str, in_ruby: &str, at: usize) -> String {
+        if self.flavour == Flavour::Ruby {
+            return in_ruby.to_string();
+        }
         let pointer = if at < self.chars.len() { format!("\n{}^", " ".repeat(at)) } else { String::new() };
         format!("{what} near index {at}\n{}{pointer}", self.source)
     }
@@ -212,17 +246,19 @@ impl Parser<'_> {
             // Ruby allows one after the other, which only makes sense twice.
             if rounds > 0 && self.flavour == Flavour::Java {
                 let sign = self.chars[begin];
-                return Err(self.wrong(&format!("Dangling meta character '{sign}'"), begin));
+                return Err(self.wrong(&format!("Dangling meta character '{sign}'"), UNTOLD, begin));
             }
             rounds += 1;
             if rounds > 3 {
-                return Err(self.wrong("Too many repetitions of repetitions", begin));
+                return Err("there are too many repetitions of repetitions".to_string());
             }
             if !counted {
                 self.at += 1;
             }
             let possessive = self.flavour == Flavour::Java || !counted;
-            let greed = if self.take("?") {
+            // What Ruby has a fixed number of is optional with a `?` behind.
+            let fixed = counted && !self.chars[begin..self.at].contains(&',');
+            let greed = if !(fixed && self.flavour == Flavour::Ruby) && self.take("?") {
                 Greed::Lazy
             } else if possessive && self.take("+") {
                 Greed::Possessive
@@ -251,7 +287,7 @@ impl Parser<'_> {
             }
             let at = if min.is_some() { self.at } else { begin + 1 };
             let what = if min.is_some() { "Unclosed counted closure" } else { "Illegal repetition" };
-            return Err(self.wrong(what, at));
+            return Err(self.wrong(what, UNTOLD, at));
         }
         let min = min.unwrap_or(0);
         let max = if one { Some(min) } else { max };
@@ -259,7 +295,8 @@ impl Parser<'_> {
             return Err(format!("no more than {MOST} repetitions can be asked for"));
         }
         if max.is_some_and(|max| max < min) {
-            return Err(self.wrong("Illegal repetition range", self.at - 1));
+            let in_ruby = "upper is smaller than lower in repeat range";
+            return Err(self.wrong("Illegal repetition range", in_ruby, self.at - 1));
         }
         Ok(Some((min, max)))
     }
@@ -288,10 +325,25 @@ impl Parser<'_> {
             '$' if self.flags.lines => Node::Assert(Assert::LineEnd),
             '$' => Node::Assert(Assert::LastLineEnd),
             '\\' => return self.escape(),
-            '*' | '+' | '?' => return Err(self.wrong(&format!("Dangling meta character '{c}'"), begin)),
-            '{' if self.flavour == Flavour::Java => return Err(self.wrong("Illegal repetition", begin)),
+            '*' | '+' | '?' => {
+                let what = format!("Dangling meta character '{c}'");
+                return Err(self.wrong(&what, "target of repeat operator is not specified", begin));
+            }
+            '{' if self.flavour == Flavour::Java => {
+                return Err(self.wrong("Illegal repetition", UNTOLD, begin));
+            }
+            ']' => {
+                self.warn("regular expression has ']' without escape");
+                self.literal(c)
+            }
             c => self.literal(c),
         })
+    }
+
+    fn warn(&mut self, what: &str) {
+        if self.flavour == Flavour::Ruby && self.warnings.len() < MOST_WARNINGS {
+            self.warnings.push(what.to_string());
+        }
     }
 
     fn count(&mut self, class: &ClassUnicode) -> Read<()> {
@@ -334,7 +386,8 @@ impl Parser<'_> {
         let node = self.alternatives()?;
         self.depth -= 1;
         if !self.take(")") {
-            return Err(self.wrong("Unclosed group", self.chars.len()));
+            let in_ruby = "end pattern with unmatched parenthesis";
+            return Err(self.wrong("Unclosed group", in_ruby, self.chars.len()));
         }
         Ok(node)
     }
@@ -368,7 +421,10 @@ impl Parser<'_> {
             let name = self.name('>')?;
             if self.groups.iter().flatten().any(|known| *known == name) && self.flavour == Flavour::Java {
                 let what = format!("Named capturing group <{name}> is already defined");
-                return Err(self.wrong(&what, self.at - 1));
+                return Err(self.wrong(&what, UNTOLD, self.at - 1));
+            }
+            if self.flavour == Flavour::Ruby && name.starts_with(|c: char| c.is_ascii_digit() || c == '-') {
+                return Err(format!("invalid group name <{name}>"));
             }
             let number = self.groups.len();
             self.groups.push(Some(name));
@@ -393,8 +449,11 @@ impl Parser<'_> {
                     self.flags = outer;
                     return node;
                 }
-                Some(_) => return Err(self.wrong("Unknown inline modifier", self.at - 1)),
-                None => return Err(self.wrong("Unclosed group", begin + 1)),
+                Some(_) => {
+                    let in_ruby = "undefined group option";
+                    return Err(self.wrong("Unknown inline modifier", in_ruby, self.at - 1));
+                }
+                None => return Err(self.wrong("Unclosed group", "end pattern in group", begin + 1)),
             }
         }
     }
@@ -405,11 +464,17 @@ impl Parser<'_> {
             match self.next() {
                 Some(c) if c == end => break,
                 Some(c) => name.push(c),
-                None => return Err(self.wrong("named capturing group is missing trailing '>'", self.at)),
+                None => {
+                    // The last one closes the group around the pattern.
+                    let in_ruby = format!("invalid group name <{}>", name.strip_suffix(')').unwrap_or(&name));
+                    let what = "named capturing group is missing trailing '>'";
+                    return Err(self.wrong(what, &in_ruby, self.at));
+                }
             }
         }
         if name.is_empty() {
-            return Err(self.wrong("named capturing group has 0 length name", self.at));
+            let what = "named capturing group has 0 length name";
+            return Err(self.wrong(what, "group name is empty", self.at));
         }
         Ok(name)
     }
@@ -418,7 +483,7 @@ impl Parser<'_> {
     fn escape(&mut self) -> Read<Node> {
         let ruby = self.flavour == Flavour::Ruby;
         let Some(c) = self.peek() else {
-            return Err(self.wrong("Unescaped trailing backslash", self.at));
+            return Err(self.wrong("Unescaped trailing backslash", ENDS_AT_ESCAPE, self.at));
         };
         let assert = match c {
             'A' => Some(Assert::TextStart),
@@ -439,25 +504,29 @@ impl Parser<'_> {
                 // More digits belong to it as long as there is such a group.
                 while let Some(digit) = self.peek().and_then(|c| c.to_digit(10)) {
                     let more = group * 10 + digit as usize;
-                    if more >= self.groups.len() {
+                    if self.numbered(more).is_none() {
                         break;
                     }
                     group = more;
                     self.at += 1;
                 }
-                Ok(Node::Back(group))
+                if ruby { self.back_to(group) } else { Ok(Node::Back(group)) }
             }
             'k' => {
                 self.at += 1;
                 if !self.take("<") {
-                    return Err(self.wrong("\\k is not followed by '<' for named capturing group", self.at));
+                    let what = "\\k is not followed by '<' for named capturing group";
+                    return Err(self.wrong(what, what, self.at));
                 }
                 let name = self.name('>')?;
+                if let Some(group) = name.parse().ok().filter(|_| ruby) {
+                    return self.back_to(group);
+                }
                 match self.groups.iter().rposition(|known| known.as_deref() == Some(&*name)) {
                     Some(group) => Ok(Node::Back(group)),
                     None => {
                         let what = format!("named capturing group <{name}> does not exist");
-                        Err(self.wrong(&what, self.at - 1))
+                        Err(self.wrong(&what, &format!("undefined name <{name}> reference"), self.at - 1))
                     }
                 }
             }
@@ -480,17 +549,32 @@ impl Parser<'_> {
                 Ok(Node::All(nodes))
             }
             'G' | 'X' => Err(format!("\\{c} is not supported")),
-            _ => match self.escaped()? {
+            'K' | 'g' if ruby => Err(format!("\\{c} is not supported")),
+            _ => match self.escaped(false)? {
                 Escaped::Char(c) => Ok(self.literal(c)),
                 Escaped::Class(class) => self.one_of(class),
             },
         }
     }
 
+    /// The group a number stands for, of those there are so far. Ruby counts
+    /// only those that have no names.
+    fn numbered(&self, number: usize) -> Option<usize> {
+        let mut groups = self.groups.iter().enumerate();
+        let ruby = self.flavour == Flavour::Ruby;
+        groups.by_ref().filter(|(_, name)| !ruby || name.is_none()).nth(number).map(|(group, _)| group)
+    }
+
+    fn back_to(&mut self, number: usize) -> Read<Node> {
+        self.counts = true;
+        let group = self.numbered(number).filter(|group| *group > 0);
+        group.map(Node::Back).ok_or_else(|| "invalid backref number/name".to_string())
+    }
+
     /// What stands for characters, in a class or outside.
-    fn escaped(&mut self) -> Read<Escaped> {
+    fn escaped(&mut self, in_class: bool) -> Read<Escaped> {
         let Some(c) = self.next() else {
-            return Err(self.wrong("Unescaped trailing backslash", self.at));
+            return Err(self.wrong("Unescaped trailing backslash", ENDS_AT_ESCAPE, self.at));
         };
         let ruby = self.flavour == Flavour::Ruby;
         let class = match c.to_ascii_lowercase() {
@@ -526,24 +610,31 @@ impl Parser<'_> {
             'f' => '\u{c}',
             'a' => '\u{7}',
             'e' => '\u{1b}',
-            '0' => self.code(8, 3)?,
+            '0' => self.code(8, if ruby { 2 } else { 3 })?,
             'x' if self.take("{") => {
                 let code = self.code(16, 8)?;
                 if !self.take("}") {
-                    return Err(self.wrong("Unclosed hexadecimal escape sequence", self.at));
+                    let in_ruby = "invalid code point value";
+                    return Err(self.wrong("Unclosed hexadecimal escape sequence", in_ruby, self.at));
                 }
                 code
             }
             'x' => self.code(16, 2)?,
-            'u' => self.unit()?,
+            'u' if !ruby => self.unit()?,
             'c' => {
-                let c = self.next().unwrap_or('@');
-                char::from((c as u32 as u8) ^ 64)
+                let c = self.next().unwrap_or('@') as u32 as u8;
+                char::from(if ruby { c & 31 } else { c ^ 64 })
             }
+            'C' | 'M' if ruby => return Err(format!("\\{c} is not supported")),
             c if c.is_ascii_alphabetic() && !ruby => {
-                return Err(self.wrong("Illegal/unsupported escape sequence", self.at - 1));
+                return Err(self.wrong("Illegal/unsupported escape sequence", UNTOLD, self.at - 1));
             }
-            c => c,
+            c => {
+                if c.is_ascii_alphabetic() && c != 'u' && (in_class || c != 'Q') {
+                    self.warn(&format!("Unknown escape \\{c} is ignored"));
+                }
+                c
+            }
         };
         Ok(Escaped::Char(one))
     }
@@ -555,7 +646,8 @@ impl Parser<'_> {
             code = code * radix + digit;
             self.at += 1;
         }
-        char::from_u32(code).ok_or_else(|| self.wrong("Illegal character code", self.at))
+        char::from_u32(code)
+            .ok_or_else(|| self.wrong("Illegal character code", "too big wide-char value", self.at))
     }
 
     /// `\u0041`, or two of them for one character.
@@ -565,7 +657,9 @@ impl Parser<'_> {
             self.at += digits.chars().count();
             if digits.len() == 4 { u16::from_str_radix(&digits, 16).ok() } else { None }
         };
-        let Some(first) = four() else { return Err(self.wrong("Illegal Unicode escape sequence", self.at)) };
+        let Some(first) = four() else {
+            return Err(self.wrong("Illegal Unicode escape sequence", UNTOLD, self.at));
+        };
         let mut units = vec![first];
         if (0xD800..0xDC00).contains(&first) && self.take("\\u") {
             let digits: String = self.chars.iter().skip(self.at).take(4).collect();
@@ -574,7 +668,7 @@ impl Parser<'_> {
         }
         match char::decode_utf16(units).next() {
             Some(Ok(c)) => Ok(c),
-            _ => Err(self.wrong("Illegal Unicode escape sequence", self.at)),
+            _ => Err(self.wrong("Illegal Unicode escape sequence", UNTOLD, self.at)),
         }
     }
 
@@ -615,6 +709,7 @@ impl Parser<'_> {
             }
             _ => Err(self.wrong(
                 &format!("Unknown character property name {{{name}}}"),
+                &format!("invalid character property name <{name}>"),
                 if begin < self.at { self.at - 1 } else { begin },
             )),
         }
@@ -627,6 +722,7 @@ impl Parser<'_> {
             return Err("the classes are nested too deeply".to_string());
         }
         let negated = self.take("^");
+        let opened = self.at;
         let mut class = ClassUnicode::empty();
         // Single characters and ranges, to be sorted once.
         let mut ones = Vec::new();
@@ -636,7 +732,9 @@ impl Parser<'_> {
         loop {
             let begin = self.at;
             let Some(c) = self.next() else {
-                return Err(self.wrong("Unclosed character class", self.chars.len() - 1));
+                let is_empty = self.chars[opened..].starts_with(&[']']);
+                let in_ruby = if is_empty { "empty char-class" } else { "premature end of char-class" };
+                return Err(self.wrong("Unclosed character class", in_ruby, self.chars.len() - 1));
             };
             let low = match c {
                 ']' if !first => break,
@@ -655,7 +753,7 @@ impl Parser<'_> {
                     };
                     let known = posix(&plain).filter(|_| self.take(":]"));
                     let Some(mut known) = known else {
-                        return Err(self.wrong("Unknown POSIX class", begin));
+                        return Err(self.wrong("Unknown POSIX class", "invalid POSIX bracket type", begin));
                     };
                     if not {
                         known.negate();
@@ -684,7 +782,7 @@ impl Parser<'_> {
                     None
                 }
                 '\\' if self.flavour == Flavour::Ruby && self.take("b") => Some('\u{8}'),
-                '\\' => match self.escaped()? {
+                '\\' => match self.escaped(true)? {
                     Escaped::Char(c) => Some(c),
                     Escaped::Class(known) => {
                         self.count(&known)?;
@@ -705,7 +803,7 @@ impl Parser<'_> {
             if ranged {
                 self.at += 1;
                 high = match self.next() {
-                    Some('\\') => match self.escaped()? {
+                    Some('\\') => match self.escaped(true)? {
                         Escaped::Char(c) => c,
                         Escaped::Class(known) => {
                             self.count(&known)?;
@@ -718,7 +816,8 @@ impl Parser<'_> {
                     None => low,
                 };
                 if high < low {
-                    return Err(self.wrong("Illegal character range", self.at - 1));
+                    let in_ruby = "empty range in char class";
+                    return Err(self.wrong("Illegal character range", in_ruby, self.at - 1));
                 }
             }
             ones.push(ClassUnicodeRange::new(low, high));

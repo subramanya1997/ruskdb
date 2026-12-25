@@ -17,11 +17,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::Node;
 use crate::cluster::{MAX_PIPELINE_SIZE, MAX_PIPELINES, MAX_PIPELINES_SIZE};
+use crate::streams::LogStreams;
 use crate::units::{parse_size, size_text};
 
 mod writes;
 
-pub(crate) use writes::{ANY_VERSION, Arrived, End, Instead, Own, Plan, Sent};
+pub(crate) use writes::{ANY_VERSION, Arrived, End, Failure, Instead, Own, Plan, Sent};
 
 /// Bytes that compiled pipelines may take which are kept for the next
 /// request, and one of them alone.
@@ -185,6 +186,8 @@ pub(crate) struct Book {
     /// Pipelines that take the place of others of their names.
     instead: Arc<HashMap<String, Arc<Pipeline>>>,
     workshop: Arc<Workshop>,
+    /// Which indexes only their pipelines may send documents to.
+    logs: Arc<LogStreams>,
     /// Those that have been asked for.
     seen: Mutex<HashMap<String, Option<Arc<Pipeline>>>>,
 }
@@ -262,7 +265,8 @@ impl Node {
             (kept, scripts) = registry.read_both(Duration::ZERO).await?;
         }
         let (instead, workshop) = (Arc::default(), self.workshop.clone());
-        Ok(Book { kept, scripts, instead, workshop, seen: Mutex::default() })
+        let logs = self.log_streams().await?;
+        Ok(Book { kept, scripts, instead, workshop, logs, seen: Mutex::default() })
     }
 
     /// Stores a pipeline that has been read from `size` bytes.

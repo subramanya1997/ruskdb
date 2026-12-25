@@ -206,7 +206,8 @@ mod tests {
     #[test]
     fn names_of_pins() {
         let read = |path: String| {
-            Found::read(ObjectInfo { path, size: 0 }).map(|found| (found.until, found.version))
+            Found::read(ObjectInfo { path, size: 0, modified_at_ms: 0 })
+                .map(|found| (found.until, found.version))
         };
         let pin = Pin { version: 7, until: 600_000, holder: "0a" };
         assert_eq!(pin.path("a"), format!("indexes/a/pins/{:020}-{:020}-0a", 600_000, 7));

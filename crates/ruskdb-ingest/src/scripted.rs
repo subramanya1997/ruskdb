@@ -33,13 +33,16 @@ pub(crate) struct Subject<'a> {
     /// The version and the routing value it has. `None` if there is no such
     /// document yet.
     pub known: Option<(u64, Option<&'a str>)>,
+    /// Whether to tell what is left of a document that goes.
+    pub returned: bool,
 }
 
 /// What a script wants done.
 pub(crate) enum Verdict {
     /// Write this.
     Write(String),
-    Delete,
+    /// What it has made of the document before, if that is wanted.
+    Delete(Option<String>),
     Nothing,
 }
 
@@ -87,7 +90,10 @@ impl Scripted {
             (Some(r#""index""#), Some(_)) | (Some(r#""create""#), None) => {
                 Verdict::Write(env.ctx_member("_source").map_err(unwritable)?.unwrap_or_default())
             }
-            (Some(r#""delete""#), Some(_)) => Verdict::Delete,
+            (Some(r#""delete""#), Some(_)) => Verdict::Delete(match subject.returned {
+                true => env.ctx_member("_source").map_err(unwritable)?,
+                false => None,
+            }),
             // Whatever else it says, as in Elasticsearch.
             _ => Verdict::Nothing,
         })

@@ -129,7 +129,7 @@ impl ScoreScript {
         Ok(Self::of(script.map_err(uncreated)?, &builder.among(occasion)))
     }
 
-    fn of(script: Ready, together: &Arc<Together>) -> Self {
+    pub fn of(script: Ready, together: &Arc<Together>) -> Self {
         let counted = script.script().uses().term_stats.then(|| together.choice());
         Self { script, together: together.clone(), counted, words: None }
     }

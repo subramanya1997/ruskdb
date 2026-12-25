@@ -2,14 +2,13 @@
 
 use std::collections::BTreeMap;
 
-use ruskdb_common::{FieldMapping, Kind, Mapping};
+use ruskdb_common::{Dynamic, FieldMapping, Kind, Mapping, Result, arrange};
 use serde_json::{Map, Value};
 
 /// Lays `new` over `old`. Unlike in an index that has documents, a field
 /// takes the place of one of the same name, whatever that was. Objects are
-/// combined.
-pub fn overlay(old: &mut Mapping, new: Mapping) {
-    overlay_fields(&mut old.properties, new.properties);
+/// combined. Whether names have dots is up to the last that says so.
+pub fn overlay(old: &mut Mapping, new: Mapping) -> Result<()> {
     for (option, value) in new.options {
         match (option.as_str(), old.options.get_mut(&option), value) {
             ("_meta", Some(old), value) => overlay_values(old, value),
@@ -34,9 +33,20 @@ pub fn overlay(old: &mut Mapping, new: Mapping) {
             }
         }
     }
+    let (dynamic, dotted) = (old.dynamic().unwrap_or(Dynamic::True), old.is_dotted());
+    overlay_fields(&mut old.properties, new.properties, "", dynamic, dotted)
 }
 
-fn overlay_fields(old: &mut BTreeMap<String, FieldMapping>, new: BTreeMap<String, FieldMapping>) {
+/// `dynamic` and `dotted` are what holds in the object at `path`.
+fn overlay_fields(
+    old: &mut BTreeMap<String, FieldMapping>,
+    mut new: BTreeMap<String, FieldMapping>,
+    path: &str,
+    dynamic: Dynamic,
+    dotted: bool,
+) -> Result<()> {
+    arrange(old, path, dynamic, dotted)?;
+    arrange(&mut new, path, dynamic, dotted)?;
     let is_object = |field: &FieldMapping| matches!(field.kind, Kind::Object | Kind::Nested);
     for (name, field) in new {
         match old.get_mut(&name) {
@@ -46,13 +56,16 @@ fn overlay_fields(old: &mut BTreeMap<String, FieldMapping>, new: BTreeMap<String
                     known.kind = Kind::Nested;
                 }
                 known.options.extend(field.options);
-                overlay_fields(&mut known.properties, field.properties);
+                let path = if path.is_empty() { name } else { format!("{path}.{name}") };
+                let (dynamic, dotted) = (known.dynamic().unwrap_or(dynamic), known.is_dotted());
+                overlay_fields(&mut known.properties, field.properties, &path, dynamic, dotted)?;
             }
             _ => {
                 old.insert(name, field);
             }
         }
     }
+    Ok(())
 }
 
 /// Adds the entries of `new` to `old`, in objects that both have too.
@@ -151,7 +164,8 @@ mod tests {
                     { "a": { "match": "a*", "mapping": { "type": "keyword" } } },
                 ],
             })),
-        );
+        )
+        .unwrap();
         let expected = read(json!({
             "dynamic": "strict",
             "_meta": { "a": { "x": 1, "y": 1 }, "b": 2 },
@@ -168,6 +182,30 @@ mod tests {
             ],
         }));
         assert_eq!(json!(mapping), json!(expected));
+    }
+
+    #[test]
+    fn the_last_says_whether_names_have_dots() {
+        let long = json!({ "type": "long" });
+        let read = |value: Value| Mapping::from_request(&value).unwrap();
+        let mut mapping = read(json!({ "properties": { "a.b": long, "p.a.b": long } }));
+        let next = [
+            json!({ "subobjects": false }),
+            json!({ "properties": { "a": { "type": "keyword" }, "o": { "properties": { "x": long } } } }),
+        ];
+        next.into_iter().for_each(|next| overlay(&mut mapping, read(next)).unwrap());
+        let names = json!({ "a": { "type": "keyword" }, "a.b": long, "o.x": long, "p.a.b": long });
+        assert_eq!(json!(mapping), json!({ "subobjects": false, "properties": names }));
+        let error = overlay(&mut mapping.clone(), read(json!({ "subobjects": true }))).unwrap_err();
+        assert!(error.to_string().contains("can't merge a non object mapping [a]"), "{error}");
+        let strict = json!({ "properties": { "o": { "type": "object", "dynamic": "strict" } } });
+        assert!(overlay(&mut mapping, read(strict)).is_err());
+
+        let mut inner = read(json!({ "properties": { "p": { "type": "object", "subobjects": false } } }));
+        let more =
+            json!({ "properties": { "p": { "properties": { "c": { "properties": { "g": long } } } } } });
+        overlay(&mut inner, read(more)).unwrap();
+        assert_eq!(json!(inner)["properties"]["p"]["properties"], json!({ "c.g": long }));
     }
 
     #[test]

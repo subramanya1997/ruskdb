@@ -2,18 +2,18 @@
 
 use std::borrow::Cow;
 use std::cell::{OnceCell, RefCell};
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use ruskdb_common::Error;
+use ruskdb_common::{Error, Mapping};
 use ruskdb_geo::Point;
 use ruskdb_script::{Column, FieldKind, Host, Refusal, Script, Values};
 use ruskdb_split::{
-    DocMapper, DocNumbers, ID_FIELD, ROUTING_FIELD, SegmentNumbers, SegmentVectors, as_precise, ip_text,
-    metadata, read_error,
+    ConstantField, DocMapper, DocNumbers, ID_FIELD, MappedField, ROUTING_FIELD, Scalar, SegmentNumbers,
+    SegmentVectors, as_precise, ip_text, metadata, read_error,
 };
 use ruskdb_vector::{Element, Numbers};
 use serde_json::Value;
@@ -23,13 +23,15 @@ use tantivy::{DateTime, DocId, SegmentReader, TantivyDocument};
 
 use super::Splits;
 use super::computed::{Chain, MAX_CHAIN, Reader};
+use super::given::Given;
 use super::numbers::{Numbers as DocsNumbers, SEQ_NO, VERSION};
 use crate::fetch::{Held as Stored, Values as Opened, stored_values};
 use crate::knn::{Read, VectorReader};
-use crate::nested::given::Given;
+use crate::nested::given::Given as Objects;
 use crate::query::mishap::Mishap;
 use crate::ranking::{Held, no_fielddata};
 use crate::texts::Texts;
+use crate::turn::Pace;
 
 /// Blocks of stored documents a script has at hand.
 const STORE_BLOCKS: usize = 2;
@@ -37,6 +39,8 @@ const STORE_BLOCKS: usize = 2;
 /// one in the dictionary takes far longer than looking at it.
 const MAX_WORDS: usize = 1024;
 const MAX_WORD_LEN: usize = 256;
+
+const OVER: &str = "the work on the request is over";
 
 /// The name of a column and how it is held.
 type InColumn<'a> = (Cow<'a, str>, Held);
@@ -50,6 +54,24 @@ pub(crate) struct Fields {
     /// What knows the fields of the documents and of all nested objects.
     whole: Arc<DocMapper>,
     pub numbers: DocsNumbers,
+    pub copies: Arc<Copies>,
+}
+
+/// The fields whose values are copied to another, by that one.
+#[derive(Default)]
+pub(crate) struct Copies(BTreeMap<String, Vec<String>>);
+
+impl Copies {
+    pub fn of(mapping: &Mapping) -> Self {
+        let mut copies: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for leaf in mapping.leaves() {
+            let targets = leaf.field.options.get("copy_to").and_then(Value::as_array);
+            for target in targets.into_iter().flatten().filter_map(Value::as_str) {
+                copies.entry(target.to_string()).or_default().push(leaf.path.clone());
+            }
+        }
+        Self(copies)
+    }
 }
 
 impl fmt::Debug for Fields {
@@ -59,8 +81,19 @@ impl fmt::Debug for Fields {
 }
 
 impl Fields {
-    pub fn new(mapper: Arc<DocMapper>, index: Arc<str>, level: Option<usize>, whole: Arc<DocMapper>) -> Self {
-        Self { mapper, index, level, whole, numbers: DocsNumbers::default() }
+    pub fn new(
+        mapper: Arc<DocMapper>,
+        index: Arc<str>,
+        level: Option<usize>,
+        whole: Arc<DocMapper>,
+        copies: Arc<Copies>,
+    ) -> Self {
+        Self { mapper, index, level, whole, numbers: DocsNumbers::default(), copies }
+    }
+
+    /// The fields whose values are copied to this one.
+    pub fn copied_to(&self, name: &str) -> impl Iterator<Item = &str> {
+        self.copies.0.get(name).into_iter().flatten().map(String::as_str)
     }
 
     /// Says what a script will need, by the names that are written in it.
@@ -90,6 +123,11 @@ impl Fields {
         std::iter::once(&*self.whole).chain(nested)
     }
 
+    /// A field of these, or one that only others have.
+    pub(super) fn mapped(&self, name: &str) -> Option<&MappedField> {
+        self.mapper.mapped(name).or_else(|| self.everywhere().find_map(|mapper| mapper.mapped(name)))
+    }
+
     /// The column of a field and how it is held, unless it is a vector, and
     /// what scripts take it for, or why its values cannot be read document by
     /// document.
@@ -111,11 +149,14 @@ impl Fields {
             };
             return Ok(Some((own.is_none().then(|| (name.into(), Held::Long)), kind)));
         }
-        if let Some(kind) = self.mapper.special(name) {
-            return Err(crate::fetch::no_column(kind));
+        if self.mapper.constant(name).is_some() {
+            // Without a value there is no such column, and nothing to read.
+            return Ok(Some((Some((name.into(), Held::Text)), FieldKind::Keyword)));
         }
-        let elsewhere = || self.everywhere().find_map(|mapper| mapper.mapped(name));
-        match self.mapper.holder(name).or_else(|| Some((elsewhere()?, name.into()))) {
+        if let Some(kind) = self.mapper.special(name) {
+            return Err(crate::fetch::no_column(name, kind));
+        }
+        match self.mapper.holder(name).or_else(|| Some((self.mapped(name)?, name.into()))) {
             Some((field, _)) if field.fielddata => Err(no_fielddata(name)),
             Some((field, column)) => {
                 let kind = field.seen_by_scripts(&self.index)?;
@@ -133,6 +174,8 @@ struct Named {
     /// which are not in a column.
     held: Option<(Box<str>, Held)>,
     kind: FieldKind,
+    /// What it is for every document, if that is known.
+    same: Option<Box<str>>,
     /// Opened once a value is asked for.
     column: OnceCell<Opened>,
     vectors: OnceCell<Option<RefCell<VectorReader>>>,
@@ -140,6 +183,8 @@ struct Named {
     /// Makes the values if they are in no column.
     computed: Option<RefCell<Reader>>,
     numbers: Option<SegmentNumbers>,
+    /// Its number among those that are read from the source.
+    given: Option<usize>,
 }
 
 pub(super) struct Documents {
@@ -156,7 +201,9 @@ pub(super) struct Documents {
     left_out: RefCell<HashMap<Box<str>, Option<VectorReader>>>,
     store: OnceCell<StoreReader>,
     /// Instead of that for nested objects.
-    given: OnceCell<RefCell<Given>>,
+    objects: OnceCell<RefCell<Objects>>,
+    given: RefCell<Given>,
+    pace: RefCell<Pace>,
 }
 
 /// `values` in ascending order. Most documents have one.
@@ -197,8 +244,22 @@ impl Documents {
         chain: Chain,
     ) -> Self {
         let (named, left_out) = (RefCell::default(), RefCell::default());
-        let (store, given) = (OnceCell::new(), OnceCell::new());
-        Self { fields, segment, splits, has_source, mishap, chain, named, left_out, store, given }
+        let (store, objects) = (OnceCell::new(), OnceCell::new());
+        let (given, pace) = (RefCell::default(), RefCell::new(Pace::new()));
+        Self {
+            fields,
+            segment,
+            splits,
+            has_source,
+            mishap,
+            chain,
+            named,
+            left_out,
+            store,
+            objects,
+            given,
+            pace,
+        }
     }
 
     /// What cannot be read is not the fault of the script.
@@ -294,16 +355,39 @@ impl Documents {
     /// A nested object as it was given.
     fn object(&self, level: usize, object: DocId) -> Result<Option<String>, String> {
         let Some(segment) = &self.segment else { return Ok(None) };
-        let given = match self.given.get() {
-            Some(given) => given,
+        let objects = match self.objects.get() {
+            Some(objects) => objects,
             None => {
-                let given = self.splits.given(level, segment.segment_id());
-                let given = given.map_err(|error| self.unreadable(error))?;
-                self.given.get_or_init(|| RefCell::new(given))
+                let objects = self.splits.given(level, segment.segment_id());
+                let objects = objects.map_err(|error| self.unreadable(error))?;
+                self.objects.get_or_init(|| RefCell::new(objects))
             }
         };
-        let object = given.borrow_mut().of(object).map_err(|error| self.unreadable(error))?;
+        let object = objects.borrow_mut().of(object).map_err(|error| self.unreadable(error))?;
         Ok(Some(object.to_string()))
+    }
+
+    /// The values of a field that are read from the source.
+    fn read_given(&self, field: usize, doc: DocId) -> Result<Rc<[Scalar]>, String> {
+        let mut given = self.given.borrow_mut();
+        if let Some(values) = given.of(doc, field) {
+            return Ok(values);
+        }
+        // Sources may be long, so this looks at the time.
+        self.pace.borrow_mut().step(&self.mishap);
+        if self.mishap.is_set() {
+            return Err(OVER.into());
+        }
+        if let Some(level) = self.fields.level {
+            let Some(object) = self.object(level, doc)? else { return Ok(Rc::default()) };
+            given.read(doc, &Stored::new(Some(&object), None), &self.fields);
+        } else {
+            let Some(stored) = self.document(doc)? else { return Ok(Rc::default()) };
+            let mapper = &self.fields.mapper;
+            let held = Stored::new(mapper.source_of(&stored), mapper.held_apart(&stored));
+            given.read(doc, &held, &self.fields);
+        }
+        Ok(given.of(doc, field).unwrap_or_default())
     }
 
     fn word(&self, named: &Named, column: &Texts, code: u64) -> Result<Rc<str>, String> {
@@ -325,27 +409,61 @@ impl Documents {
 impl Host for Documents {
     fn column(&self, name: &str) -> Result<Option<Column>, String> {
         let mut all = self.named.borrow_mut();
-        if let Some(id) = all.iter().position(|named| &*named.name == name) {
+        if let Some(id) = all.iter().position(|named| &*named.name == name && named.given.is_none()) {
             return Ok(Some(Column { id, kind: all[id].kind }));
         }
         let Some((held, kind)) = self.fields.find(name)? else { return Ok(None) };
         let held = held.map(|(column, held)| (column.into(), held));
+        let same = match name {
+            "_index" => Some(&*self.fields.index),
+            _ => self.fields.mapper.constant(name).and_then(ConstantField::value),
+        };
+        let same = same.map(Into::into);
         let (computed, numbers) = (self.computed(name)?, self.numbers(name)?);
         let (column, vectors, words) = (OnceCell::new(), OnceCell::new(), RefCell::default());
-        let named = Named { name: name.into(), held, kind, column, vectors, words, computed, numbers };
+        let name = name.into();
+        let named = Named { name, held, kind, same, column, vectors, words, computed, numbers, given: None };
         all.push(Rc::new(named));
         Ok(Some(Column { id: all.len() - 1, kind }))
     }
 
+    fn given(&self, name: &str) -> Result<Option<Column>, String> {
+        let field = self.fields.mapped(name);
+        let Some(kind) = field.and_then(MappedField::given_to_scripts) else { return self.column(name) };
+        let mut all = self.named.borrow_mut();
+        let known = all.iter().position(|named| &*named.name == name && named.given.is_some());
+        let id = known.unwrap_or_else(|| {
+            let given = Some(self.given.borrow_mut().add(name));
+            all.push(Rc::new(Named {
+                name: name.into(),
+                held: None,
+                kind,
+                same: None,
+                column: OnceCell::new(),
+                vectors: OnceCell::new(),
+                words: RefCell::default(),
+                computed: None,
+                numbers: None,
+                given,
+            }));
+            all.len() - 1
+        });
+        Ok(Some(Column { id, kind }))
+    }
+
     fn read(&self, column: usize, doc: DocId, out: &mut Values) -> Result<(), Refusal> {
         let named = self.named.borrow()[column].clone();
-        if &*named.name == "_index" {
-            out.push_str(&self.fields.index);
+        if let Some(same) = &named.same {
+            out.push_str(same);
+            return Ok(());
+        }
+        if let Some(field) = named.given {
+            self.read_given(field, doc)?.iter().for_each(|value| value.give(named.kind, out));
             return Ok(());
         }
         if let Some(computed) = &named.computed {
             let values = computed.borrow_mut().attempt(doc);
-            let over = || Err(Refusal::Because("the work on the request is over".into()));
+            let over = || Err(Refusal::Because(OVER.into()));
             values.unwrap_or_else(over)?.iter().for_each(|value| value.give(named.kind, out));
             return Ok(());
         }

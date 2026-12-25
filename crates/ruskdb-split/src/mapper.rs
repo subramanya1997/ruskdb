@@ -9,7 +9,7 @@ use std::sync::Arc;
 use ruskdb_analysis::{Analyzer, Expansion, Registry, TantivyAnalyzer};
 use ruskdb_common::{
     DOC_COUNT, Error, FieldMapping, FieldType, IndexConfig, IndexMode, KeptSource, Kind, Leaf, Part, Problem,
-    Result, Routing, SourceFilter, TIMESTAMP, java_text, mapping_error, settle_runtime,
+    Result, Routing, SourceFilter, TIMESTAMP, glob, java_text, mapping_error, settle_runtime,
 };
 use ruskdb_dates::{DateError, DateFormat};
 use ruskdb_geo::Rules;
@@ -22,6 +22,7 @@ use tantivy::store::{Compressor, ZstdCompressor};
 use tantivy::tokenizer::TokenizerManager;
 use tantivy::{IndexSettings, TantivyDocument};
 
+use crate::constant::ConstantField;
 use crate::document::{Node, Tree};
 use crate::features::FeatureField;
 use crate::flattened::{Flat, with_keys};
@@ -29,7 +30,7 @@ use crate::infer::{as_problem, check_templates};
 use crate::left_out::{LeftOut, left_out, with_vectors};
 use crate::nested::Level;
 use crate::numbers::{IGNORED_FIELD, PLACE_FIELD, ROUTING_FIELD};
-use crate::runtime::{Definition, FieldScript, RuntimeField, calculation, define};
+use crate::runtime::{Defined, Definition, FieldScript, Lookup, RuntimeField, calculation, define};
 use crate::scripted::Calculated;
 use crate::series::{self, Series, dimension_keys};
 use crate::values::{DATE_FORMAT, DATE_NANOS_FORMAT, Reading, Scalar};
@@ -289,12 +290,17 @@ pub struct DocMapper {
     names: Arc<HashMap<String, usize>>,
     pub(crate) vectors: Arc<Vec<VectorField>>,
     pub(crate) features: Arc<Vec<FeatureField>>,
+    pub(crate) constants: Arc<Vec<ConstantField>>,
     /// For each flattened field what holds its values with their keys.
     pub(crate) with_keys: Arc<HashMap<String, MappedField>>,
+    /// Names that fields go by besides their own, each with that.
+    pub(crate) others: Arc<HashMap<String, String>>,
     /// The fields that scripts make of the others, if there are any.
     pub(crate) calculated: Option<Arc<Calculated>>,
     /// Fields for searches alone, which hide others of the same name.
     pub(crate) runtime: Arc<BTreeMap<String, MappedField>>,
+    /// The runtime fields that have their values from other indexes.
+    lookups: Arc<BTreeMap<String, Arc<Lookup>>>,
     pub(crate) timestamp: Option<Field>,
     /// The number of the field that each document has to have one value for.
     pub(crate) required_time: Option<usize>,
@@ -783,14 +789,24 @@ fn value_gap(mapping: &FieldMapping) -> usize {
 impl DocMapper {
     pub fn new(config: &IndexConfig) -> Result<Self> {
         config.validate()?;
-        let registry = Arc::new(Registry::new(&config.analysis)?);
+        let registry = Arc::new(if config.can_grow() {
+            Registry::new(&config.analysis)
+        } else {
+            Registry::of_older(&config.analysis)
+        }?);
         let levels = Level::all(config, &registry)?;
         let mut mapper = match config.mapping.of_documents() {
             Cow::Borrowed(_) => Self::of_level(config, registry)?,
-            Cow::Owned(mapping) => Self::of_level(&IndexConfig { mapping, ..config.clone() }, registry)?,
+            Cow::Owned(mapping) => {
+                let documents = Self::of_level(&IndexConfig { mapping, ..config.clone() }, registry)?;
+                let leaves = config.mapping.leaves();
+                let constants = leaves.iter().filter_map(|leaf| ConstantField::new(leaf).transpose());
+                let others = Arc::new(config.mapping.other_names().into_iter().collect());
+                Self { constants: Arc::new(constants.collect::<Result<_>>()?), others, ..documents }
+            }
         };
         mapper.tree = Arc::new(Tree::new(config, &mapper, &levels)?);
-        mapper.levels = Arc::new(levels.into_iter().map(|level| level.known_to(&mapper)).collect());
+        mapper.levels = Arc::new(levels.iter().map(|level| level.known_to(&mapper)).collect());
         Ok(mapper)
     }
 
@@ -809,9 +825,10 @@ impl DocMapper {
             routing: builder.add_text_field(ROUTING_FIELD, whole() | FAST),
             place: builder.add_u64_field(PLACE_FIELD, FAST),
         });
-        let runtime = define(config.mapping.runtime())?.into_iter();
-        let runtime =
-            runtime.map(|(name, field)| (name.clone(), MappedField::computed(&name, field, source)));
+        let Defined { fields: runtime, lookups } = define(config.mapping.runtime())?;
+        let runtime = runtime
+            .into_iter()
+            .map(|(name, field)| (name.clone(), MappedField::computed(&name, field, source)));
         let series = match grows {
             true => Series::new(config, |name| builder.add_text_field(name, TextOptions::default() | FAST))?,
             false => None,
@@ -837,12 +854,14 @@ impl DocMapper {
             with_keys: HashMap::new(),
             shared: HashMap::new(),
         };
-        let (mut vectors, mut features) = (Vec::new(), Vec::new());
+        let (mut vectors, mut features, mut constants) = (Vec::new(), Vec::new(), Vec::new());
         let mut add = |fields: &mut Fields<'_>, leaf: &Leaf<'_>| {
-            if let Some(field) = VectorField::new(&leaf.path, leaf.field).filter(|_| grows) {
+            if grows && let Some(field) = VectorField::new(&leaf.path, leaf.field) {
                 vectors.push(field);
-            } else if leaf.field.kind.has_features() && grows {
+            } else if grows && leaf.field.kind.has_features() {
                 features.extend(FeatureField::new(leaf, &mut fields.builder));
+            } else if grows && let Some(field) = ConstantField::new(leaf)? {
+                constants.push(field);
             } else {
                 fields.add(leaf)?;
             }
@@ -882,8 +901,11 @@ impl DocMapper {
             names: Arc::new(names),
             vectors: Arc::new(vectors),
             features: Arc::new(features),
+            constants: Arc::new(constants),
             with_keys: Arc::new(with_keys),
+            others: Arc::new(config.mapping.other_names().into_iter().collect()),
             runtime: Arc::new(runtime.collect()),
+            lookups: Arc::new(lookups),
             timestamp,
             required_time,
             tokenizers,
@@ -910,7 +932,8 @@ impl DocMapper {
             return Err(mapping_error(format!("Failed to parse mapping: {reason}")));
         }
         config.mapping.check_timestamp()?;
-        config.mapping.check_copies()?;
+        config.mapping.check_other_names()?;
+        config.mapping.check_scopes()?;
         Self::new(config).and_then(|_| check_templates(config)).map_err(|cause| {
             let cause = as_problem(cause);
             let reason = format!("Failed to parse mapping: {}", cause.reason);
@@ -945,19 +968,36 @@ impl DocMapper {
     pub fn with_runtime(&self, definitions: &Map<String, Value>) -> Result<Self> {
         let settled = definitions.iter().map(|(name, one)| Ok((name, settle_runtime(name, one)?.into())));
         let settled = settled.collect::<Result<Vec<(&String, Value)>>>()?;
+        let defined = define(settled.iter().map(|(name, field)| (*name, field)))?;
         let mut runtime = BTreeMap::clone(&self.runtime);
-        for (name, field) in define(settled.iter().map(|(name, field)| (*name, field)))? {
+        let mut lookups = BTreeMap::clone(&self.lookups);
+        for (name, field) in defined.fields {
             self.check_shadow(&name)?;
+            lookups.remove(&name);
             runtime.insert(name.clone(), MappedField::computed(&name, field, self.source));
         }
-        let runtime = Arc::new(runtime);
-        let levels = self.levels.iter().map(|level| level.with_runtime(&runtime)).collect();
-        Ok(self.over(runtime, Arc::new(levels)))
+        for (name, lookup) in defined.lookups {
+            self.check_shadow(&name)?;
+            runtime.remove(&name);
+            lookups.insert(name, lookup);
+        }
+        let mut new = Self { runtime: Arc::new(runtime), lookups: Arc::new(lookups), ..self.clone() };
+        new.levels = Arc::new(self.levels.iter().map(|level| level.known_to(&new)).collect());
+        Ok(new)
     }
 
-    /// The same with other runtime fields and levels.
-    pub(crate) fn over(&self, runtime: Arc<BTreeMap<String, MappedField>>, levels: Arc<Vec<Level>>) -> Self {
-        Self { runtime, levels, ..self.clone() }
+    /// The same for nested objects of these documents. What documents are asked
+    /// by has no level: the names that fields go by, runtime fields, and values
+    /// that the mapping has.
+    pub(crate) fn known_to(&self, documents: &Self) -> Self {
+        Self {
+            runtime: documents.runtime.clone(),
+            lookups: documents.lookups.clone(),
+            others: documents.others.clone(),
+            constants: documents.constants.clone(),
+            levels: Arc::default(),
+            ..self.clone()
+        }
     }
 
     /// Refuses a mapping that documents have made grow if it cannot work.
@@ -990,9 +1030,56 @@ impl DocMapper {
         self.names.get(name).copied()
     }
 
+    /// Whether a runtime field has this name, also one with values of another
+    /// index, whatever else does.
+    pub(crate) fn is_hidden(&self, name: &str) -> bool {
+        self.runtime.contains_key(name) || self.lookups.contains_key(name)
+    }
+
+    /// What the field that goes by `name` is called in documents. If a
+    /// runtime field has that name for itself, this gives the wrong one to
+    /// searches: they need [`own_name`](Self::own_name).
+    pub(crate) fn given_name<'a>(&'a self, name: &'a str) -> &'a str {
+        if self.others.is_empty() { name } else { self.others.get(name).map_or(name, String::as_str) }
+    }
+
+    /// The name of its own of the field that goes by `name`, unless a runtime
+    /// field has taken it: then it is found by this one only.
+    pub fn own_name<'a>(&'a self, name: &'a str) -> &'a str {
+        let own = self.given_name(name);
+        if self.is_hidden(name) || self.is_hidden(own) { name } else { own }
+    }
+
+    /// The names that fields go by besides their own, each with that.
+    pub fn other_names(&self) -> impl Iterator<Item = (&str, &str)> {
+        let names = self.others.iter().map(|(name, own)| (name.as_str(), own.as_str()));
+        names.filter(|(name, _)| !self.is_hidden(name))
+    }
+
+    /// Whether `name` is not a field of documents itself, but goes for one.
+    pub(crate) fn is_other_name(&self, name: &str) -> bool {
+        !self.others.is_empty() && self.others.contains_key(name)
+    }
+
     /// All there is to know about a field.
     pub fn mapped(&self, name: &str) -> Option<&MappedField> {
-        self.runtime.get(name).or_else(|| self.names.get(name).map(|n| &self.fields[*n]))
+        let given = || self.indexed(name).filter(|_| !self.lookups.contains_key(name));
+        self.runtime.get(name).or_else(given)
+    }
+
+    /// The same without regard to runtime fields.
+    pub fn indexed(&self, name: &str) -> Option<&MappedField> {
+        self.names.get(self.given_name(name)).map(|n| &self.fields[*n])
+    }
+
+    /// A field that has its values from another index.
+    pub fn lookup(&self, name: &str) -> Option<&Arc<Lookup>> {
+        self.lookups.get(name)
+    }
+
+    /// All of those.
+    pub fn lookups(&self) -> impl Iterator<Item = (&String, &Arc<Lookup>)> {
+        self.lookups.iter()
     }
 
     /// The fields of the schema that the values of a field go to.
@@ -1003,12 +1090,13 @@ impl DocMapper {
 
     /// A field of vectors.
     pub fn vector(&self, name: &str) -> Option<&VectorField> {
-        self.vectors().find(|field| *field.name == *name)
+        let own = self.given_name(name);
+        self.vectors.iter().find(|field| *field.name == *own).filter(|_| !self.is_hidden(name))
     }
 
     /// The fields of vectors, without those that runtime fields hide.
     pub fn vectors(&self) -> impl Iterator<Item = &VectorField> {
-        self.vectors.iter().filter(|field| !self.runtime.contains_key(&*field.name))
+        self.vectors.iter().filter(|field| !self.is_hidden(&field.name))
     }
 
     /// The fields of vectors in documents.
@@ -1016,14 +1104,48 @@ impl DocMapper {
         &self.vectors
     }
 
+    /// A field with the same value in all documents.
+    pub fn constant(&self, name: &str) -> Option<&ConstantField> {
+        if self.constants.is_empty() || self.is_hidden(name) {
+            return None;
+        }
+        let name = self.given_name(name);
+        self.constants.iter().find(|field| field.name == name)
+    }
+
+    /// Those that `name` stands for when asking whether there is any value,
+    /// as in [`within`](Self::within).
+    pub fn constants_within<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a ConstantField> {
+        let field = self.constant(name);
+        let is_object = field.is_none() && !self.constants.is_empty() && self.mapped(name).is_none();
+        let is_inside = move |other: &str| other.strip_prefix(name).is_some_and(|rest| rest.starts_with('.'));
+        let all = is_object.then(|| self.constants_called("*")).into_iter().flatten();
+        let inside = all.filter(move |(other, field)| is_inside(other) && !field.is_sub_field());
+        field.into_iter().chain(inside.map(|(_, field)| field))
+    }
+
+    /// Those that a name with `*` in it stands for, by every name they have.
+    pub fn constants_called<'a>(
+        &'a self,
+        pattern: &'a str,
+    ) -> impl Iterator<Item = (&'a str, &'a ConstantField)> {
+        let own = self.constants.iter().map(|field| (field.name.as_str(), field));
+        let own = own.filter(|(name, _)| !self.is_hidden(name));
+        let others = (!self.constants.is_empty()).then(|| self.other_names());
+        let others = others.into_iter().flatten();
+        let others = others.filter_map(|(name, _)| Some((name, self.constant(name)?)));
+        own.chain(others).filter(move |(name, _)| *name == pattern || glob(pattern, name))
+    }
+
     /// A field of features.
     pub fn feature_field(&self, name: &str) -> Option<&FeatureField> {
-        self.feature_fields().find(|field| *field.name == *name)
+        let own = self.given_name(name);
+        self.features.iter().find(|field| *field.name == *own).filter(|_| !self.is_hidden(name))
     }
 
     /// The fields of features, without those that runtime fields hide.
     pub fn feature_fields(&self) -> impl Iterator<Item = &FeatureField> {
-        self.features.iter().filter(|field| !self.runtime.contains_key(&*field.name))
+        self.features.iter().filter(|field| !self.is_hidden(&field.name))
     }
 
     /// The fields of features in documents.
@@ -1034,8 +1156,9 @@ impl DocMapper {
     /// The type of a field that is held in a way of its own, and has neither
     /// a column nor values that can be looked up like those of others.
     pub fn special(&self, name: &str) -> Option<Kind> {
-        let vector = self.vector(name).map(|_| Kind::DenseVector);
-        vector.or_else(|| Some(self.feature_field(name)?.options.kind))
+        let vector = || self.vector(name).map(|_| Kind::DenseVector);
+        let feature = || Some(self.feature_field(name)?.options.kind);
+        self.lookup(name).map(|_| Kind::Lookup).or_else(vector).or_else(feature)
     }
 
     /// The analyzer for queries on a text field, if it does not use the
@@ -1164,7 +1287,7 @@ impl DocMapper {
     /// The tantivy field and type for a field name.
     pub fn field(&self, name: &str) -> Option<(Field, FieldType)> {
         let system = |field: fn(&SystemFields) -> Field| self.system.as_ref().map(field);
-        let field = match name {
+        let field = match self.own_name(name) {
             ID_FIELD => Some(self.id),
             "_routing" => system(|s| s.routing),
             "_ignored" => system(|s| s.ignored),
@@ -1176,24 +1299,48 @@ impl DocMapper {
     /// The fields that `name` stands for when asking whether there is any
     /// value: itself, or everything in the object of that name.
     pub fn within<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a MappedField> {
-        let inside = move |field: &&MappedField| {
-            !field.sub_field && field.name.strip_prefix(name).is_some_and(|rest| rest.starts_with('.'))
-        };
-        let object = self.mapped(name).is_none().then(|| self.all().filter(inside));
+        let is_inside = move |other: &str| other.strip_prefix(name).is_some_and(|rest| rest.starts_with('.'));
+        let others = self.other_names().filter(move |(other, _)| is_inside(other));
+        let others = others.filter_map(|(other, _)| self.indexed(other));
+        let object = self.mapped(name).is_none().then(|| self.inside(name).chain(others));
         self.mapped(name).into_iter().chain(object.into_iter().flatten())
     }
 
-    /// The mapped fields that a name with `*` in it stands for.
+    fn inside<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a MappedField> {
+        let inside = move |field: &&MappedField| {
+            !field.sub_field && field.name.strip_prefix(name).is_some_and(|rest| rest.starts_with('.'))
+        };
+        self.all().filter(inside)
+    }
+
+    /// Whether there are fields whose names go on after `name`.
+    pub fn has_within(&self, name: &str) -> bool {
+        self.inside(name).next().is_some()
+    }
+
+    /// The mapped fields that a name with `*` in it stands for. They are not
+    /// found by other names than their own.
     pub fn matching<'a>(&'a self, pattern: &'a str) -> impl Iterator<Item = &'a MappedField> {
-        let named = self.mapped(pattern);
+        let own = || self.names.get(pattern).map(|n| &self.fields[*n]);
+        let named = self.runtime.get(pattern).or_else(own);
         let matching = move |field: &&MappedField| ruskdb_common::glob(pattern, &field.name);
         let others = pattern.contains('*').then(|| self.all().filter(matching));
         named.into_iter().chain(others.into_iter().flatten())
     }
 
-    /// Every field there is, sub-fields included.
+    /// The same by any name, each field once, with the name it has as in
+    /// [`own_name`](Self::own_name).
+    pub fn called<'a>(&'a self, pattern: &'a str) -> impl Iterator<Item = (&'a MappedField, &'a str)> {
+        let is_there = |own: &str| glob(pattern, own) && !self.is_hidden(own);
+        let others = self.other_names().filter(|(name, own)| glob(pattern, name) && !is_there(own));
+        let others: BTreeMap<&str, &str> = others.map(|(name, own)| (own, self.own_name(name))).collect();
+        let others = others.into_iter().filter_map(|(own, name)| Some((self.indexed(own)?, name)));
+        self.matching(pattern).map(|field| (field, field.name.as_str())).chain(others)
+    }
+
+    /// Every field there is, sub-fields included, by its own name.
     pub fn all(&self) -> impl Iterator<Item = &MappedField> {
-        let hidden = |field: &&MappedField| self.runtime.contains_key(&field.name);
+        let hidden = |field: &&MappedField| self.is_hidden(&field.name);
         self.fields.iter().filter(move |field| !hidden(field)).chain(self.runtime.values())
     }
 

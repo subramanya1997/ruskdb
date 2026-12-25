@@ -42,14 +42,17 @@ pub enum Flow {
 #[derive(Debug)]
 pub struct Failed {
     pub problem: Problem,
-    at: Option<Box<At>>,
+    at: Option<Box<FailedAt>>,
 }
 
-#[derive(Debug)]
-struct At {
-    kind: &'static str,
-    tag: Option<String>,
-    pipeline: String,
+/// Where in the pipelines something went wrong.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailedAt {
+    /// None if it was no processor.
+    pub kind: Option<&'static str>,
+    pub tag: Option<String>,
+    /// The pipelines that were running, the innermost last.
+    pub trace: Vec<String>,
 }
 
 impl From<Problem> for Failed {
@@ -103,6 +106,9 @@ pub struct Run<'r> {
     /// Bytes left for what is kept, of so many.
     room: usize,
     most: usize,
+    /// There was not enough of that.
+    full: bool,
+    failed_at: Option<FailedAt>,
     seen: Option<Vec<Seen>>,
 }
 
@@ -121,6 +127,8 @@ impl<'r> Run<'r> {
             spoilt: false,
             room: MAX_ROOM,
             most: MAX_ROOM,
+            full: false,
+            failed_at: None,
             seen: None,
         }
     }
@@ -150,7 +158,11 @@ impl<'r> Run<'r> {
         self.shown = None;
         self.spoilt = false;
         (document.rerouted, document.terminated) = (false, false);
-        let flow = self.whole(pipeline, document).map_err(|failed| failed.problem);
+        self.failed_at = None;
+        let flow = self.whole(pipeline, document).map_err(|failed| {
+            self.failed_at = failed.at.map(|at| *at);
+            failed.problem
+        });
         document.ingest.shift_remove("pipeline");
         flow
     }
@@ -162,6 +174,17 @@ impl<'r> Run<'r> {
         (self.seen.take().unwrap_or_default(), flow)
     }
 
+    /// Where the last pipeline failed, if it did.
+    pub fn failed_at(&mut self) -> Option<FailedAt> {
+        self.failed_at.take()
+    }
+
+    /// Whether the request was too much. That says nothing about the document
+    /// at hand.
+    pub fn is_spent(&self) -> bool {
+        self.full || self.over.is_some()
+    }
+
     /// Fails once the documents that are kept take too much room.
     pub fn keep(&mut self, bytes: usize) -> Result<()> {
         match self.room.checked_sub(bytes) {
@@ -169,10 +192,13 @@ impl<'r> Run<'r> {
                 self.room = left;
                 Ok(())
             }
-            None => Err(illegal(format!(
-                "the documents of this request take more than {} MB; send fewer at once",
-                self.most >> 20
-            ))),
+            None => {
+                self.full = true;
+                Err(illegal(format!(
+                    "the documents of this request take more than {} MB; send fewer at once",
+                    self.most >> 20
+                )))
+            }
         }
     }
 
@@ -269,9 +295,9 @@ impl<'r> Run<'r> {
         let at = failed.at.as_ref();
         let known = [
             ("on_failure_message", Value::Str(first_reason(&failed.problem))),
-            ("on_failure_processor_type", text(at.map(|at| at.kind))),
+            ("on_failure_processor_type", text(at.and_then(|at| at.kind))),
             ("on_failure_processor_tag", text(at.and_then(|at| at.tag.as_deref()))),
-            ("on_failure_pipeline", text(at.map(|at| at.pipeline.as_str()))),
+            ("on_failure_pipeline", text(at.and_then(|at| at.trace.last()).map(String::as_str))),
         ];
         for (name, value) in known.clone() {
             document.ingest.insert(name.to_string(), value);
@@ -364,9 +390,8 @@ impl<'r> Run<'r> {
     }
 
     /// Where something goes wrong now.
-    fn at(&self, kind: &'static str, step: &Step) -> Box<At> {
-        let pipeline = self.stack.last().cloned().unwrap_or_default();
-        Box::new(At { kind, tag: step.tag.clone(), pipeline })
+    fn at(&self, kind: &'static str, step: &Step) -> Box<FailedAt> {
+        Box::new(FailedAt { kind: Some(kind), tag: step.tag.clone(), trace: self.stack.clone() })
     }
 
     fn saw(

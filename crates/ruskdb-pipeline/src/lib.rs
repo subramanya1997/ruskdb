@@ -56,6 +56,6 @@ pub use document::{Document, METADATA};
 pub use error::CIRCULAR;
 pub use pipeline::{Condition, MOST_ROOM, Pipeline, Step};
 pub use processors::names;
-pub use run::{Failed, Flow, MAX_ROOM, MAX_TIME, Pipelines, Run, Seen, Status};
+pub use run::{Failed, FailedAt, Flow, MAX_ROOM, MAX_TIME, Pipelines, Run, Seen, Status};
 pub use stats::{Counted, Counter, PipelineCounters, Stats, StepName};
 pub use value::{Map, Unreadable, Value, escape, read, read_first, write_map, write_members, write_text};

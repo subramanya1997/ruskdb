@@ -3,6 +3,7 @@
 mod capabilities;
 mod contexts;
 mod disk_usage;
+mod elsewhere;
 mod everywhere;
 mod failures;
 mod finish;
@@ -14,11 +15,12 @@ mod nearest;
 mod possible;
 mod snapshot;
 mod suggestions;
+mod trial;
 mod validate;
 mod vectors;
 mod vocabulary;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
@@ -45,7 +47,7 @@ use crate::leaf::SplitStats;
 use crate::nested::levels::Levels;
 use crate::query::constants::asks_index_name;
 use crate::query::mishap::Mishap;
-use crate::query::{QueryBuilder, changes_with_time};
+use crate::query::{QueryBuilder, changes_with_time, has_fleeting_fields};
 use crate::ranking::SortValue;
 use crate::request::{RuntimeMappings, SearchRequest, SourceFilter, StoredFields, TrackTotal};
 use crate::response::{Hit, SearchResponse};
@@ -57,6 +59,7 @@ use crate::turn;
 pub use capabilities::FieldsAsked;
 pub use disk_usage::{DiskUsage, FieldUsage};
 pub use snapshot::Snapshot;
+pub use trial::Trial;
 pub use validate::{Validated, Validation};
 pub use vectors::{Given, VectorsAsked, WordFilter};
 pub use vocabulary::SuggestResponse;
@@ -127,8 +130,6 @@ pub(crate) struct QueryContext {
     /// The same for nested objects, by their numbers, as if they were the
     /// documents. Only the context of documents has them.
     pub levels: Vec<Arc<QueryContext>>,
-    /// The fields whose values are copied to another, by that one.
-    copies: BTreeMap<String, Vec<String>>,
     /// Fields that sources are returned without unless they are asked for.
     pub long_fields: Vec<String>,
 }
@@ -147,19 +148,12 @@ impl QueryContext {
     }
 
     fn with(number: u64, config: IndexConfig, builder: Arc<QueryBuilder>, levels: Vec<Arc<Self>>) -> Self {
-        let mut copies: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for leaf in config.mapping.leaves() {
-            let targets = leaf.field.options.get("copy_to").and_then(Value::as_array);
-            for target in targets.into_iter().flatten().filter_map(Value::as_str) {
-                copies.entry(target.to_string()).or_default().push(leaf.path.clone());
-            }
-        }
         let long = config.mapping.leaves().into_iter().filter(|leaf| crate::fetch::is_long(leaf.field.kind));
         let long_fields = match builder.mapper().system_fields() {
             Some(_) => long.map(|leaf| leaf.path).collect(),
             None => Vec::new(),
         };
-        Self { number: Some(number), config: Arc::new(config), builder, levels, copies, long_fields }
+        Self { number: Some(number), config: Arc::new(config), builder, levels, long_fields }
     }
 
     fn with_runtime(&self, definitions: &Map<String, Value>) -> Result<Self> {
@@ -172,9 +166,8 @@ impl QueryContext {
     }
 
     fn over(&self, builder: Arc<QueryBuilder>, levels: Vec<Arc<Self>>) -> Self {
-        let (config, copies, long_fields) =
-            (self.config.clone(), self.copies.clone(), self.long_fields.clone());
-        Self { number: None, config, builder, levels, copies, long_fields }
+        let (config, long_fields) = (self.config.clone(), self.long_fields.clone());
+        Self { number: None, config, builder, levels, long_fields }
     }
 
     /// A setting of the index that is a number, which may be given as text.
@@ -201,7 +194,7 @@ impl QueryContext {
 
     /// The fields whose values are copied to this one.
     pub fn copied_to(&self, name: &str) -> impl Iterator<Item = &str> {
-        self.copies.get(name).into_iter().flatten().map(String::as_str)
+        self.builder.fields().copied_to(name)
     }
 }
 
@@ -341,6 +334,8 @@ struct Moment<'a> {
     after: Option<&'a [SortValue]>,
     /// The splits of all indexes, where scores go by them together.
     everywhere: Option<&'a Everywhere<'a>>,
+    /// The lookups it is made for, if it is for any.
+    behind: Option<elsewhere::Behind<'a>>,
     /// How many the answer may have.
     most_buckets: usize,
 }
@@ -352,6 +347,7 @@ impl Moment<'_> {
             now: crate::query::now(),
             after: None,
             everywhere: None,
+            behind: None,
             most_buckets: MAX_BUCKETS,
         }
     }
@@ -816,6 +812,10 @@ impl SearchService {
         for target in self.resolve(scope).await? {
             let found = self.inner.metastore.manifest_of(&target, &scope.expand, staleness).await?;
             let Some(manifest) = found else { continue };
+            // What lookups show changes with other indexes.
+            if has_fleeting_fields(&manifest.config.mapping) {
+                return Ok(None);
+            }
             out.push_str(&format!("{}@{};", target.index, state_of(&manifest)));
             if let Some(filter) = &target.filter {
                 if changes_with_time(filter) {
