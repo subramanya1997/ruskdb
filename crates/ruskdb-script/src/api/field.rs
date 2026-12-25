@@ -87,11 +87,6 @@ pub(super) fn install(b: &mut Builder) {
         .method("DenseVector get(DenseVector)", first);
 }
 
-/// Whether it is a field with a vector, which has no parts.
-pub(super) fn is_vector(on: &Value) -> bool {
-    on.as_obj::<NewField>().is_some_and(|NewField(field)| field.is_vector())
-}
-
 fn field(on: &Value) -> Result<&Rc<DocField>> {
     match on.as_obj::<NewField>() {
         Some(NewField(field)) => Ok(field),

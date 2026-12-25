@@ -5,15 +5,17 @@ use std::collections::{BTreeMap, HashMap};
 use std::ops::{Index, IndexMut};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
+use futures::StreamExt;
 use parking_lot::{Mutex, RwLock};
-use ruskdb_common::{Error, Result};
+use ruskdb_common::{DenseVector, Error, Result};
 use ruskdb_ingest::{Action, DocInput, ItemResult, Outcome, Terms};
 use ruskdb_metastore::{Expand, Manifest};
 use ruskdb_search::Scope;
 
 use crate::Node;
+use crate::node::CacheKey;
 
 macro_rules! counted {
     ($($(#[$about:meta])* $name:ident,)*) => {
@@ -31,6 +33,10 @@ counted! {
     DeletedDocs,
     Splits,
     Bytes,
+    /// Those that can be searched for.
+    DenseVectors,
+    DenseVectorBytes,
+    SparseVectors,
     // Operations of writes.
     Indexed,
     IndexMicros,
@@ -374,6 +380,45 @@ impl Drop for Doing {
     }
 }
 
+/// Indexes, and the names of those whose manifest is damaged.
+pub(crate) type Survey = (Vec<Arc<Manifest>>, Vec<(String, Error)>);
+
+/// How many times as old as elsewhere what statistics add up may be.
+const STATISTICS_LAG: u32 = 30;
+
+/// How many indexes the bucket is asked about at a time.
+const AT_ONCE: usize = 32;
+
+/// The bytes of documents that this node writes.
+#[derive(Debug, Default)]
+pub(crate) struct Volume {
+    now: AtomicU64,
+    ever: AtomicU64,
+}
+
+impl Volume {
+    /// How many there are at the moment, and how many there have been with
+    /// these.
+    pub fn read(&self) -> (u64, u64) {
+        (self.now.load(Relaxed), self.ever.load(Relaxed))
+    }
+
+    /// Counts `bytes` as being written until what this returns is dropped.
+    pub fn begin(&self, bytes: u64) -> impl Drop + '_ {
+        struct Writing<'a>(&'a Volume, u64);
+
+        impl Drop for Writing<'_> {
+            fn drop(&mut self) {
+                self.0.now.fetch_sub(self.1, Relaxed);
+            }
+        }
+
+        self.now.fetch_add(bytes, Relaxed);
+        self.ever.fetch_add(bytes, Relaxed);
+        Writing(self, bytes)
+    }
+}
+
 impl Node {
     /// The counters of an index, if this node has heard of it.
     fn counters_of(&self, index: &str) -> Option<Arc<Counters>> {
@@ -418,6 +463,7 @@ impl Node {
         let doing = self.doing(index, Some(Count::IndexingNow));
         let only_deletes = docs.iter().all(|doc| doc.action == Action::Delete);
         let bytes: usize = docs.iter().map(|doc| doc.raw.len()).sum();
+        let _writing = self.volume.begin(bytes as u64);
         let results = self.ingest.write_on(index, docs, terms).await;
         let Some(counters) = doing.counters.first() else { return results };
         let took = doing.micros();
@@ -477,49 +523,103 @@ impl Node {
         ] {
             tally[count] = n;
         }
+        let vectors = manifest.splits.iter().flat_map(|split| &split.vectors);
+        for (field, n) in vectors {
+            let Some(mapping) = manifest.config.mapping.get(field) else { continue };
+            match DenseVector::of(mapping) {
+                Some(vector) if vector.indexed => {
+                    tally[Count::DenseVectors] += n;
+                    let each = vector.space().map_or(0, |space| space.bytes() as u64);
+                    tally[Count::DenseVectorBytes] += n * each;
+                }
+                Some(_) => {}
+                None => tally[Count::SparseVectors] += n,
+            }
+        }
         tally
+    }
+
+    /// The responses that are kept, by their keys, and the bytes of each.
+    fn cached(&self) -> impl Iterator<Item = (Arc<CacheKey>, u64)> {
+        self.results.iter().flat_map(|results| results.iter()).map(|(key, response)| {
+            let (expression, versions, request) = &*key;
+            let bytes = expression.len() + versions.len() + request.len() + response.len();
+            (key, bytes as u64)
+        })
     }
 
     /// Bytes of cached responses by the index they are about, or by the first
     /// of several.
     pub(crate) fn cached_bytes(&self) -> HashMap<String, u64> {
         let mut out = HashMap::new();
-        for (key, response) in self.results.iter().flat_map(|results| results.iter()) {
-            let (expression, versions, request) = &*key;
+        for (key, bytes) in self.cached() {
+            let (expression, versions, _) = &*key;
             let index = versions.split('@').next().unwrap_or(expression);
-            let bytes = expression.len() + versions.len() + request.len() + response.len();
-            *out.entry(index.to_string()).or_default() += bytes as u64;
+            *out.entry(index.to_string()).or_default() += bytes;
         }
         out
     }
 
     /// The indexes an expression means, and the names of those among them
     /// whose manifest is damaged.
-    pub(crate) async fn survey(
-        &self,
-        expression: &str,
-        expand: &Expand,
-    ) -> Result<(Vec<Arc<Manifest>>, Vec<(String, Error)>)> {
-        let staleness = self.config.search.manifest_staleness;
+    pub(crate) async fn survey(&self, expression: &str, expand: &Expand) -> Result<Survey> {
+        self.survey_within(expression, expand, self.config.search.manifest_staleness).await
+    }
+
+    /// All indexes, for what is asked every few seconds and says something
+    /// about everything. What other nodes have done may be missing for longer
+    /// than elsewhere, so that not every time the bucket is asked about every
+    /// index.
+    pub(crate) async fn survey_all(&self) -> Result<Survey> {
+        let staleness = self.config.search.manifest_staleness.saturating_mul(STATISTICS_LAG);
+        self.survey_within("*", &Expand::EVERYTHING, staleness).await
+    }
+
+    async fn survey_within(&self, expression: &str, expand: &Expand, staleness: Duration) -> Result<Survey> {
+        let targets = self.metastore.resolve(expression, expand, staleness).await?;
+        let looked_up = futures::stream::iter(targets).map(|target| async move {
+            let found = self.metastore.manifest_of(&target, expand, staleness).await;
+            (target.index, found)
+        });
+        let mut looked_up = std::pin::pin!(looked_up.buffered(AT_ONCE));
         let (mut found, mut damaged) = (Vec::new(), Vec::new());
-        for target in self.metastore.resolve(expression, expand, staleness).await? {
-            match self.metastore.manifest_of(&target, expand, staleness).await {
+        while let Some((index, manifest)) = looked_up.next().await {
+            match manifest {
                 Ok(manifest) => found.extend(manifest),
-                Err(error @ Error::Internal(_)) => damaged.push((target.index, error)),
+                Err(error @ Error::Internal(_)) => damaged.push((index, error)),
                 Err(error) => return Err(error),
             }
         }
         Ok((found, damaged))
     }
 
+    /// The same, with those that cannot be used for another reason among the
+    /// damaged ones.
+    pub(crate) async fn survey_shards(
+        &self,
+        expression: &str,
+        expand: &Expand,
+    ) -> Result<(Vec<Arc<Manifest>>, Vec<(String, Error)>)> {
+        let (found, mut damaged) = self.survey(expression, expand).await?;
+        let is_usable =
+            |manifest: &Arc<Manifest>| manifest.config.closed || manifest.config.unusable.is_none();
+        let (found, unusable): (Vec<_>, Vec<_>) = found.into_iter().partition(is_usable);
+        let describe = |manifest: Arc<Manifest>| (manifest.config.name.clone(), manifest.unusable().into());
+        damaged.extend(unusable.into_iter().map(describe));
+        Ok((found, damaged))
+    }
+
     /// Everything about every index that can be read.
     pub(crate) async fn tally_all(&self) -> Result<Tally> {
+        Ok(self.tally_of(&self.survey_all().await?.0))
+    }
+
+    /// The same if they are at hand.
+    pub(crate) fn tally_of(&self, all_indexes: &[Arc<Manifest>]) -> Tally {
         let mut all = Tally::default();
-        for manifest in self.survey("*", &Expand::EVERYTHING).await?.0 {
-            all.add(&self.tally(&manifest));
-        }
-        all[Count::CacheBytes] = self.cached_bytes().values().sum();
-        Ok(all)
+        all_indexes.iter().for_each(|manifest| all.add(&self.tally(manifest)));
+        all[Count::CacheBytes] = self.cached().map(|(_, bytes)| bytes).sum();
+        all
     }
 }
 

@@ -33,8 +33,8 @@ use ruskdb_common::Result;
 use serde_json::Value;
 
 pub(crate) use answer::{Answers, Style};
-pub use block::MAX_BUCKETS;
 pub(crate) use block::check_buckets;
+pub use block::{AggregationRules, MAX_BUCKETS};
 pub(crate) use collect::{Bound, Collected, Place};
 pub(crate) use compare::{Comparison, Loaded, Lookup};
 pub(crate) use metric::top::{Found, hit_json};
@@ -77,6 +77,8 @@ pub(crate) struct Request {
     pub is_fleeting: bool,
     /// The fields whose values it reads, and maybe others.
     fields: Vec<String>,
+    /// Whether anything may go by scores.
+    pub may_score: bool,
     /// Whether anything stands in for missing values, so that it matters what
     /// type a field has in other indexes.
     pub fills_in: bool,
@@ -98,8 +100,13 @@ impl Request {
     pub fn parse(json: &Value) -> Result<Self> {
         let mut fields = Vec::new();
         named_fields(json, &mut fields);
-        let fills_in = fills_in(json);
-        Ok(Self { fields, fills_in, ..Self::of(tree::parse(json)?, crate::query::changes_with_time(json)) })
+        let (fills_in, may_score) = (fills_in(json), may_score(json));
+        Ok(Self {
+            fields,
+            fills_in,
+            may_score,
+            ..Self::of(tree::parse(json)?, crate::query::changes_with_time(json))
+        })
     }
 
     fn of(level: Level, mut is_fleeting: bool) -> Self {
@@ -134,6 +141,7 @@ impl Request {
             calls_scripts,
             fields,
             fills_in: false,
+            may_score: true,
             has_scripted_metrics,
             has_buckets,
             counts_once: false,
@@ -167,6 +175,7 @@ impl Request {
         let mapper = binding.ctx.builder.mapper();
         let is_runtime = |name: &String| mapper.mapped(name).is_some_and(|field| field.runtime.is_some());
         let needs = binding.needs.get();
+        debug_assert!(self.may_score || !(needs.scores || tree::any_needs_scores(&aggs)));
         Ok(Bound {
             request: self.clone(),
             aggs,
@@ -278,6 +287,20 @@ fn fills_in(json: &Value) -> bool {
         Value::Object(object) => {
             object.contains_key("missing") && object.contains_key("field") || object.values().any(fills_in)
         }
+        _ => false,
+    }
+}
+
+/// Whether anything may go by scores. It says so unless it is sure.
+fn may_score(json: &Value) -> bool {
+    const KINDS: &[&str] = &["top_hits", "top_metrics", "sampler", "diversified_sampler", "scripted_metric"];
+    match json {
+        Value::String(text) => text.contains("_score"),
+        Value::Array(items) => items.iter().any(may_score),
+        Value::Object(object) => object.iter().any(|(key, value)| {
+            let is_stored = key == "script" && value.get("id").is_some();
+            is_stored || KINDS.contains(&key.as_str()) || may_score(value)
+        }),
         _ => false,
     }
 }

@@ -37,8 +37,8 @@ pub(super) async fn create_index(
         }
     }
     let created = node.create_from(&index, &request, false).await?;
-    let index = &created.config.name;
-    Ok(Json(json!({ "acknowledged": true, "shards_acknowledged": true, "index": index })))
+    let (index, usable) = (&created.config.name, created.config.unusable.is_none());
+    Ok(Json(json!({ "acknowledged": true, "shards_acknowledged": usable, "index": index })))
 }
 
 /// What `describe` says about each index that `expression` names, if

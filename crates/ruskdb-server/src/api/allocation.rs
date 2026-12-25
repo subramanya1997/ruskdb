@@ -132,14 +132,14 @@ pub(super) async fn explain(
     }
     let shard = asked.shard()?;
     let (found, damaged) = match &shard {
-        None => node.survey("*", &Expand::EVERYTHING).await?,
+        None => node.survey_shards("*", &Expand::EVERYTHING).await?,
         Some((index, ..))
             if index.contains(['*', ',']) || index.starts_with(['-', '<']) || index == "_all" =>
         {
             return Err(Error::NotFound(format!("index [{index}]")).into());
         }
         Some((index, ..)) => {
-            node.survey(index, &Expand { closed: true, hidden: true, ..Expand::EXACTLY }).await?
+            node.survey_shards(index, &Expand { closed: true, hidden: true, ..Expand::EXACTLY }).await?
         }
     };
     let mut out = match (shard, found.first(), damaged.into_iter().next()) {
@@ -163,7 +163,11 @@ pub(super) async fn explain(
             "current_state": "unassigned",
             "unassigned_info": { "reason": "ALLOCATION_FAILED", "details": error.to_string() },
             "can_allocate": "no",
-            "allocate_explanation": "The newest manifest of the index cannot be read, so no node can use it.",
+            "allocate_explanation": match error {
+                Error::Internal(_) => "The newest manifest of the index cannot be read, so no node can use it.",
+                _ => "No node can use the index until that has changed, and it is opened again or \
+                      [/_cluster/reroute?retry_failed] is called.",
+            },
         }),
         (Some(_), Some(manifest), None) => started(&node, manifest, with_all),
         _ => {
@@ -261,11 +265,15 @@ fn read_command(command: &Value) -> Result<(&'static str, Value)> {
 }
 
 /// `POST /_cluster/reroute`. Without commands it asks to look again at what
-/// could be placed better, which is nothing.
-pub(super) async fn reroute(Query(params): Query<Params>, body: Bytes) -> ApiResult {
-    for name in ["dry_run", "retry_failed"] {
-        strict_flag(&params, name)?;
-    }
+/// could be placed better, which is nothing, and with `retry_failed` at the
+/// indexes that could not be used.
+pub(super) async fn reroute(
+    State(node): State<Node>,
+    Query(params): Query<Params>,
+    body: Bytes,
+) -> ApiResult {
+    let dry_run = strict_flag(&params, "dry_run")?.unwrap_or(false);
+    let retry_failed = strict_flag(&params, "retry_failed")?.unwrap_or(false);
     if params.contains_key("metric") {
         warn(
             "the [?metric] query parameter to the [POST /_cluster/reroute] API has no effect; its use will be \
@@ -294,6 +302,9 @@ pub(super) async fn reroute(Query(params): Query<Params>, body: Bytes) -> ApiRes
         out["explanations"] = commands.into_iter().map(explain).collect();
     } else if let Some((name, _)) = commands.first() {
         return Err(Error::invalid(format!("[{name}] cannot be done. {NO_MOVES}")).into());
+    }
+    if retry_failed && !dry_run {
+        node.retry_unusable().await?;
     }
     Ok(Json(out))
 }

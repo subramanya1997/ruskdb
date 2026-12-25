@@ -19,6 +19,7 @@ use super::positions::{TooMany, Wanted};
 use super::two_steps::{Judge, Judged, Judging, SteppingWeight};
 use super::{Building, dates};
 use crate::fuzzy::{Near, Reach};
+use crate::geo::{self, Effort};
 use crate::scripts::{Computed, Reader, number_text};
 
 #[derive(Debug, Clone)]
@@ -29,7 +30,8 @@ pub(crate) struct RuntimeQuery {
     words: Arc<str>,
 }
 
-/// What one of the values of a document has to be like.
+/// What one of the values of a document has to be like, unless it is said
+/// that all of them have to be.
 #[derive(Debug)]
 enum Test {
     Anything,
@@ -38,7 +40,9 @@ enum Test {
     OneOf(Vec<Scalar>),
     Like(Arc<Matcher>),
     Near(Near),
-    In(Box<Area>),
+    In(Box<Area>, geo::Wanted),
+    /// None is in the area, but there are some.
+    Outside(Box<Area>),
 }
 
 impl Test {
@@ -59,9 +63,32 @@ impl Test {
             }
             (Test::Like(matcher), Scalar::Text(text)) => matcher.matches(text),
             (Test::Near(near), Scalar::Text(text)) => near.takes(text),
-            (Test::In(area), Scalar::Point(point)) => area.has(point.held()),
             _ => false,
         }
+    }
+
+    fn accepts_points(&self, values: &[Scalar], effort: &mut Effort) -> Option<bool> {
+        let mut held = values.iter().filter_map(|value| match value {
+            Scalar::Point(point) => Some(point.held()),
+            _ => None,
+        });
+        let (area, wanted) = match self {
+            Test::In(area, wanted) => (area, wanted),
+            Test::Outside(area) => (area, &geo::Wanted::Any),
+            _ => return None,
+        };
+        Some(match wanted {
+            geo::Wanted::These(places) => {
+                let mut held: Vec<i64> = held.collect();
+                held.sort_unstable();
+                places.iter().all(|place| held.binary_search(place).is_ok())
+            }
+            geo::Wanted::Every => !values.is_empty() && held.all(|held| area.look(held, effort) == Ok(true)),
+            geo::Wanted::Any => {
+                let is_in = held.any(|held| area.look(held, effort) == Ok(true));
+                !values.is_empty() && is_in != matches!(self, Test::Outside(_))
+            }
+        })
     }
 }
 
@@ -86,7 +113,7 @@ impl RuntimeQuery {
             return None;
         }
         Some(match &*self.test {
-            Test::Anything | Test::In(_) => return None,
+            Test::Anything | Test::In(..) | Test::Outside(_) => return None,
             Test::OneOf(all) => {
                 Wanted::These(all.iter().map(|one| Term::from_field_text(field, &word(one))).collect())
             }
@@ -137,7 +164,8 @@ impl Judging for RuntimeQuery {
     type Judge = Asking;
 
     fn on(&self, segment: &SegmentReader) -> Self::Judge {
-        Asking { values: self.field.on(segment), test: self.test.clone() }
+        let effort = Effort::new(self.field.mishap());
+        Asking { values: self.field.on(segment), test: self.test.clone(), effort }
     }
 }
 
@@ -145,11 +173,14 @@ impl Judging for RuntimeQuery {
 pub(super) struct Asking {
     values: Reader,
     test: Arc<Test>,
+    effort: Effort,
 }
 
 impl Judge for Asking {
     fn accepts(&mut self, doc: DocId) -> bool {
-        self.values.values(doc).is_some_and(|values| values.iter().any(|value| self.test.accepts(value)))
+        let Some(values) = self.values.values(doc) else { return false };
+        let of_points = self.test.accepts_points(&values, &mut self.effort);
+        of_points.unwrap_or_else(|| values.iter().any(|value| self.test.accepts(value)))
     }
 
     fn is_over(&self) -> bool {
@@ -176,7 +207,9 @@ fn written(value: &Scalar) -> String {
         Scalar::Boolean(flag) => flag.to_string(),
         Scalar::Date(nanos) => nanos.div_euclid(1_000_000).to_string(),
         Scalar::Ip(ip) => ruskdb_split::ip_text(*ip),
-        Scalar::Binary(_) | Scalar::Point(_) | Scalar::Range(_) => String::new(),
+        Scalar::Binary(_) | Scalar::Point(_) | Scalar::Place(_) | Scalar::Shape(_) | Scalar::Range(_) => {
+            String::new()
+        }
     }
 }
 
@@ -310,9 +343,16 @@ impl Building<'_> {
         RuntimeQuery::boxed(field, Test::Like(matcher.into()), words)
     }
 
-    /// Documents with a point in an area.
-    pub(super) fn computed_in(&self, field: Computed, area: Area) -> Box<dyn Query> {
-        RuntimeQuery::boxed(field, Test::In(area.into()), "GeoPointScriptFieldGeoShapeQuery".into())
+    /// Documents with points in an area, all of them or only one.
+    pub(super) fn computed_in(&self, field: Computed, area: Area, wanted: geo::Wanted) -> Box<dyn Query> {
+        let test = Test::In(area.into(), wanted);
+        RuntimeQuery::boxed(field, test, "GeoPointScriptFieldGeoShapeQuery".into())
+    }
+
+    /// Documents with points, none of which is in an area.
+    pub(super) fn computed_outside(&self, field: Computed, area: Area) -> Box<dyn Query> {
+        let test = Test::Outside(area.into());
+        RuntimeQuery::boxed(field, test, "GeoPointScriptFieldGeoShapeQuery".into())
     }
 
     pub(super) fn computed_near(&self, field: Computed, word: String, reach: Reach) -> Box<dyn Query> {

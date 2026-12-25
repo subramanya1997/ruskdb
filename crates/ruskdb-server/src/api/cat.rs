@@ -115,7 +115,12 @@ const STATISTICS: &[(&str, &str, &str, &str)] = &[
     ("bulk.total_size_in_bytes", "btsi,bulkTotalSizeInBytes", "bulk", "total_size_in_bytes"),
     ("bulk.avg_time", "bati,bulkAvgTime", "bulk", "avg_time_in_millis"),
     ("bulk.avg_size_in_bytes", "basi,bulkAvgSizeInBytes", "bulk", "avg_size_in_bytes"),
+    ("dense_vector.value_count", "dvc,denseVectorCount", "dense_vector", "value_count"),
+    ("sparse_vector.value_count", "svc,sparseVectorCount", "sparse_vector", "value_count"),
 ];
+
+/// The last so many are told of indexes and shards, not of nodes.
+const NOT_OF_NODES: usize = 2;
 
 const STATISTIC: &str = "as in the statistics of the same name";
 
@@ -196,7 +201,7 @@ pub(super) async fn indices_of(
         let wanted = params.get("health").map(|status| health_status(status)).transpose()?;
         // Closed ones as well: to be seen here is all they can do.
         let usual = Expand { closed: true, ..Expand::INDEXES };
-        let (found, damaged) = node.survey(&index, &expand(&params, usual)?).await?;
+        let (found, damaged) = node.survey_shards(&index, &expand(&params, usual)?).await?;
         let cached = node.cached_bytes();
         let everything = Wanted::everything();
         let mut rows = Vec::new();
@@ -276,7 +281,7 @@ pub(super) async fn shards_of(
     let mut all = columns(SHARDS);
     all.extend(statistics_columns(false));
     let rows = async || {
-        let (found, _) = node.survey(&index, &expand(&params, Expand::EVERYTHING)?).await?;
+        let (found, _) = node.survey_shards(&index, &expand(&params, Expand::EVERYTHING)?).await?;
         let everything = Wanted::everything();
         let row = |manifest: &std::sync::Arc<Manifest>| {
             let size = Cell::Size(manifest.size_bytes());
@@ -344,7 +349,7 @@ pub(super) async fn segments_of(
             open_only: !strict_flag(&params, "allow_closed")?.unwrap_or(false),
             ..Expand::DOCUMENTS
         };
-        let (found, _) = node.survey(&index, &expand(&params, usual)?).await?;
+        let (found, _) = node.survey_shards(&index, &expand(&params, usual)?).await?;
         let mut rows = Vec::new();
         for manifest in &found {
             for (generation, split) in manifest.splits.iter().enumerate() {
@@ -447,7 +452,7 @@ pub(super) async fn health(
     headers: HeaderMap,
 ) -> ApiResult<Response> {
     let rows = async || {
-        let (found, damaged) = node.survey("*", &Expand::EVERYTHING).await?;
+        let (found, damaged) = node.survey_shards("*", &Expand::EVERYTHING).await?;
         let (active, broken) = (found.len(), damaged.len());
         let percent = 100.0 * active as f64 / (active + broken).max(1) as f64;
         let mut row: Vec<Cell> = now()?.into();
@@ -665,6 +670,7 @@ pub(super) async fn nodes(
 ) -> ApiResult<Response> {
     let mut all = columns(NODES);
     all.extend(statistics_columns(false));
+    all.truncate(all.len() - NOT_OF_NODES);
     let rows = async || {
         let who = &node.identity;
         let machine = machine::look();
@@ -697,6 +703,7 @@ pub(super) async fn nodes(
             who.name.clone().into(),
         ];
         row.extend(statistics(&Wanted::everything().describe(&node.tally_all().await?), false));
+        row.truncate(row.len() - NOT_OF_NODES);
         Ok(vec![row])
     };
     show(&params, &headers, all, rows).await

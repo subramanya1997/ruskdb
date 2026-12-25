@@ -1,9 +1,10 @@
 use ruskdb_common::AnalysisConfig;
 use serde_json::{Value, json};
 
-use crate::{Custom, GramLimits, Limits, Piece, Registry};
+use crate::{Custom, GramLimits, Limits, MAX_WORD, Piece, Registry, SynonymSets};
 
 mod reference;
+mod synonyms;
 
 fn registry(analysis: serde_json::Value) -> Registry {
     let config: AnalysisConfig = serde_json::from_value(analysis).unwrap();
@@ -121,8 +122,12 @@ fn words_are_there_or_not() {
         let digits = [n / 100, n / 10 % 10, n % 10];
         digits.iter().map(|digit| letters[*digit]).collect::<String>()
     });
-    let long =
-        ["a".repeat(255), "a".repeat(256), "\u{130}".repeat(100), format!("a{}", "\u{130}".repeat(125))];
+    let long = [
+        "a".repeat(MAX_WORD),
+        "a".repeat(MAX_WORD + 1),
+        "\u{130}".repeat(MAX_WORD / 3),
+        "\u{130}".repeat(MAX_WORD / 2),
+    ];
     let texts: Vec<String> = texts.chain(long).chain([String::new(), "a".into(), "-".into()]).collect();
     for name in analyzers.keys() {
         let analyzer = r.analyzer(name).unwrap();
@@ -234,7 +239,7 @@ fn synonyms_expand_queries_only() {
     let phrase =
         |words: &[&str]| words.iter().enumerate().map(|(i, w)| (i, w.to_string())).collect::<Vec<_>>();
     assert_eq!(
-        search.analyze_query("brass Push Fit vlv"),
+        search.analyze_query("brass Push Fit vlv", 100).unwrap(),
         [
             Piece::Word { position: 0, text: "brass".into() },
             Piece::Any {
@@ -250,7 +255,7 @@ fn synonyms_expand_queries_only() {
         ]
     );
     // The longest rule wins.
-    assert!(matches!(&search.analyze_query("push to connect")[..], [Piece::Any { .. }]));
+    assert!(matches!(&search.analyze_query("push to connect", 100).unwrap()[..], [Piece::Any { .. }]));
 }
 
 #[test]
@@ -373,7 +378,7 @@ fn an_index_keeps_parts_in_one_place() {
     let places: Vec<_> = words.iter().map(|t| (t.position, t.text.as_str(), t.start..t.end)).collect();
     assert_eq!(places, [(0, "ha-ha", 0..5), (0, "ha", 0..2), (0, "ha", 3..5)]);
     // Longer than a term may be.
-    assert!(r.analyzer("keyword").unwrap().words(&"x".repeat(256)).is_empty());
+    assert!(r.analyzer("keyword").unwrap().words(&"x".repeat(MAX_WORD + 1)).is_empty());
     // An empty value is one word nevertheless.
     assert_eq!(r.analyzer("keyword").unwrap().words("").len(), 1);
 }
@@ -385,7 +390,7 @@ fn custom(r: &Registry, tokenizer: &str, filters: Value) -> Result<crate::Analyz
 
 #[test]
 fn several_values_and_every_step() {
-    let r = Registry::global();
+    let r = Registry::global(SynonymSets::default());
     let analyzer =
         custom(&r, "whitespace", json!(["lowercase", { "type": "stop", "stopwords": ["b"] }])).unwrap();
     let texts = ["A b".to_string(), "C".to_string()];
@@ -417,11 +422,35 @@ fn several_values_and_every_step() {
     assert!(analyzer.analyze(&long, &few).unwrap_err().to_string().contains("maximum of [3]"));
 }
 
+#[test]
+fn words_are_counted_without_being_made() {
+    let r = registry(json!({
+        "filter": { "own_stop": { "type": "stop", "stopwords": ["the"] },
+                    "pairs": { "type": "shingle" } },
+        "char_filter": { "joins": { "type": "mapping", "mappings": ["- => "] } },
+        "analyzer": {
+            "pairs": { "tokenizer": "standard", "filter": ["lowercase", "asciifolding", "pairs"] },
+            "spaced": { "tokenizer": "whitespace", "filter": ["uppercase"] },
+            "stopped": { "tokenizer": "standard", "filter": ["lowercase", "own_stop"] },
+            "joined": { "tokenizer": "standard", "char_filter": ["joins"] },
+        },
+    }));
+    let long = format!("a {} b", "word".repeat(100));
+    let wide = format!("a {} b", "\u{0130}".repeat(120));
+    let texts = ["", " , ", "The 3/4-in. brass T-fitting", "\u{65e5}\u{672c} caf\u{e9}", &long, &wide];
+    for analyzer in ["standard", "pairs", "spaced", "stopped", "joined"] {
+        let analyzer = r.analyzer(analyzer).unwrap();
+        for text in texts {
+            assert_eq!(analyzer.count_words(text), analyzer.words(text).len(), "{text}");
+        }
+    }
+}
+
 /// A short request must not be able to use up the memory of a node.
 #[test]
 fn a_flood_of_tokens_is_refused() {
-    let r = Registry::for_requests(&AnalysisConfig::default(), GramLimits { ngram: 100_000, shingle: 3 })
-        .unwrap();
+    let limits = GramLimits { ngram: 100_000, shingle: 3 };
+    let r = Registry::for_requests(&AnalysisConfig::default(), limits, SynonymSets::default());
     let grams = json!([{ "type": "ngram", "min_gram": 1, "max_gram": 100_000 }]);
     let analyzer = custom(&r, "keyword", grams).unwrap();
     let limits = Limits { tokens: usize::MAX, chars: usize::MAX };
@@ -431,7 +460,7 @@ fn a_flood_of_tokens_is_refused() {
 
 #[test]
 fn scripts() {
-    let r = Registry::global();
+    let r = Registry::global(SynonymSets::default());
     let kept = |script: &str, text: &str| -> Result<String, String> {
         let filter = json!([{ "type": "predicate_token_filter", "script": { "source": script } }]);
         let analyzer = custom(&r, "standard", filter).map_err(|e| e.to_string())?;
@@ -551,7 +580,7 @@ fn parts_of_words() {
 /// Markup that is not finished.
 #[test]
 fn broken_html() {
-    let r = Registry::global();
+    let r = Registry::global(SynonymSets::default());
     let filters = [json!("html_strip")];
     let definition = Custom { tokenizer: Some(&json!("keyword")), char_filters: &filters, filters: &[] };
     let analyzer = r.custom(&definition).unwrap();
@@ -568,11 +597,45 @@ fn broken_html() {
     }
 }
 
+#[test]
+fn documents_with_words_too_long_for_an_index_are_known() {
+    let config = json!({
+        "filter": { "edges": { "type": "edge_ngram", "min_gram": 1, "max_gram": 4 } },
+        "tokenizer": { "wide": { "type": "whitespace", "max_token_length": 40_000 } },
+        "analyzer": {
+            "lower": { "tokenizer": "keyword", "filter": ["lowercase"] },
+            "typing": { "tokenizer": "keyword", "filter": ["edges"] },
+            "wide": { "tokenizer": "wide" },
+        },
+    });
+    let config: AnalysisConfig = serde_json::from_value(config).unwrap();
+    let (new, old) = (Registry::new(&config).unwrap(), Registry::for_index(&config, true, None).unwrap());
+    let lengths = |registry: &Registry, analyzer: &str, text: &str| -> (Vec<usize>, Option<usize>) {
+        let analyzer = registry.analyzer(analyzer).unwrap();
+        let words = analyzer.words(text).into_iter().map(|word| word.text.len());
+        (words.collect(), analyzer.too_long(text).map(|word| word.len()))
+    };
+    let (fits, over) = ("a".repeat(MAX_WORD), "a".repeat(MAX_WORD + 1));
+    assert_eq!(lengths(&new, "lower", &fits), (vec![MAX_WORD], None));
+    assert_eq!(lengths(&new, "lower", &over), (vec![], Some(MAX_WORD + 1)));
+    // Two bytes that become three.
+    assert_eq!(lengths(&new, "lower", &"\u{23a}".repeat(12_000)), (vec![], Some(36_000)));
+    assert_eq!(lengths(&new, "wide", &format!("b {over} c")), (vec![1, 1], Some(MAX_WORD + 1)));
+    assert_eq!(lengths(&new, "whitespace", &over).1, None);
+    assert_eq!(lengths(&new, "typing", &fits), (vec![MAX_WORD], None));
+    assert_eq!(lengths(&new, "typing", &over), (vec![4], None));
+    for analyzer in ["lower", "typing", "keyword"] {
+        assert_eq!(lengths(&old, analyzer, &"a".repeat(255)), (vec![255], None));
+        assert_eq!(lengths(&old, analyzer, &"a".repeat(256)), (vec![], None));
+        assert_eq!(lengths(&old, analyzer, &over), (vec![], None));
+    }
+}
+
 /// One value must not hold up a node: what looks far ahead in vain must not
 /// do so again and again.
 #[test]
 fn long_texts_take_no_ages() {
-    let r = Registry::global();
+    let r = Registry::global(SynonymSets::default());
     let tokens = |tokenizer: &str, char_filters: &[Value], text: String| {
         let tokenizer = json!(tokenizer);
         let definition = Custom { tokenizer: Some(&tokenizer), char_filters, filters: &[] };

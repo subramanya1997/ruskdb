@@ -1,6 +1,7 @@
 //! Reads out of a query what it looks for in a field.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use ruskdb_common::Kind;
 use tantivy::Term;
@@ -15,7 +16,7 @@ use crate::query::compound::DemotingQuery;
 use crate::query::constant::ConstantQuery;
 use crate::query::covering::CoveringQuery;
 use crate::query::functions::FunctionScoreQuery;
-use crate::query::guarded::clauses_of;
+use crate::query::guarded::{bool_of, clauses_of};
 use crate::query::intervals::Intervals;
 use crate::query::kinds::ColumnPattern;
 use crate::query::pattern::PatternQuery;
@@ -253,6 +254,30 @@ impl<'a> Making<'a> {
         Node::Elsewhere(query.box_clone().into())
     }
 
+    /// What a clause comes to if there is nothing in the field itself. `None`
+    /// if that is nothing.
+    fn beside(&mut self, clause: &dyn Query, named: Option<&Named>) -> Option<Box<dyn Query>> {
+        if let Some(constant) = clause.downcast_ref::<ConstantQuery>() {
+            return self.beside(constant.inner(), named);
+        }
+        if let Some((clauses, least)) = clauses_of(clause) {
+            let mut others = Vec::new();
+            for (occur, clause) in clauses {
+                match self.beside(&**clause, named) {
+                    Some(other) => others.push((*occur, other)),
+                    None if *occur == Occur::Must => return None,
+                    None => {}
+                }
+            }
+            return (!others.is_empty()).then(|| bool_of(others, least));
+        }
+        let mut trial = Self::new(self.on, self.levels, self.how, self.is_included);
+        trial.level = self.level;
+        let node = trial.node(clause, named, 1.0, false);
+        self.clauses += trial.clauses;
+        matches!(node, Node::Elsewhere(_) | Node::Always).then(|| clause.box_clone())
+    }
+
     /// Whether this is about words that were only begun, for which a field
     /// that is searched as one types has a field of its own.
     fn is_apart(&self, looks: &Looks) -> bool {
@@ -297,7 +322,10 @@ impl<'a> Making<'a> {
         for (occur, clause) in clauses {
             match occur {
                 Occur::Should if is_idle => {}
-                Occur::MustNot if known || self.is_included || self.level != self.levels.query => {}
+                Occur::MustNot if known || self.level != self.levels.query => {}
+                Occur::MustNot if self.is_included => {
+                    out.not.extend(self.beside(clause, named).map(Arc::from));
+                }
                 Occur::MustNot => out.not.push(clause.box_clone().into()),
                 Occur::Must => match self.node(clause, named, weight, known) {
                     Node::Always => {}
@@ -460,7 +488,7 @@ impl<'a> Making<'a> {
                 [only] => Test::Is(self.number(only)),
                 terms => Test::AnyOf(terms.iter().map(|term| self.number(term)).collect()),
             },
-            Wanted::Like { matcher, .. } => Test::Like(matcher.clone()),
+            Wanted::Like { matcher, .. } | Wanted::Every { matcher, .. } => Test::Like(matcher.clone()),
             Wanted::Near(near) => Test::Near(near.clone()),
             Wanted::Between { lower, upper, .. } => Test::Between(lower.clone(), upper.clone()),
         }

@@ -2,17 +2,17 @@
 //! indexed and queried.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Bound;
 use std::sync::Arc;
 
-use ruskdb_analysis::{Analyzer, Expansion, Registry, TantivyAnalyzer};
+use ruskdb_analysis::{Analyzer, Expansion, Registry, SynonymMap, SynonymSets, TantivyAnalyzer};
 use ruskdb_common::{
     DOC_COUNT, Error, FieldMapping, FieldType, IndexConfig, IndexMode, KeptSource, Kind, Leaf, Part, Problem,
     Result, Routing, SourceFilter, TIMESTAMP, glob, java_text, mapping_error, settle_runtime,
 };
 use ruskdb_dates::{DateError, DateFormat};
-use ruskdb_geo::Rules;
+use ruskdb_geo::{Rules, turns_left};
 use serde_json::{Map, Value};
 use tantivy::schema::{
     BytesOptions, DateOptions, DateTimePrecision, FAST, Field, INDEXED, IndexRecordOption, IpAddrOptions,
@@ -33,6 +33,8 @@ use crate::numbers::{IGNORED_FIELD, PLACE_FIELD, ROUTING_FIELD};
 use crate::runtime::{Defined, Definition, FieldScript, Lookup, RuntimeField, calculation, define};
 use crate::scripted::Calculated;
 use crate::series::{self, Series, dimension_keys};
+use crate::shapes;
+use crate::shingles::Shingled;
 use crate::values::{DATE_FORMAT, DATE_NANOS_FORMAT, Reading, Scalar};
 use crate::vectors::VectorField;
 
@@ -62,9 +64,14 @@ pub struct MappedField {
     /// The name of the field that adds the values: another's, if shared.
     pub stored_as: String,
     /// For ranges: the column of the upper ends. `field` has the lower ones.
+    /// For shapes, of which `field` has the south-western corners, that of
+    /// the north-eastern ones.
     pub(crate) upper: Option<Field>,
-    /// For points: the cells they lie in, by which they are looked up.
+    /// For points and shapes: the cells they lie in, by which they are looked
+    /// up.
     pub cells: Option<Field>,
+    /// The column of shapes.
+    pub(crate) shapes: Option<Field>,
     /// Whether its values can be looked up.
     pub indexed: bool,
     /// Whether each document's values can be read from a column.
@@ -85,15 +92,21 @@ pub struct MappedField {
     pub fielddata: bool,
     /// For counts of words: whether those taken out count as well.
     counts_gaps: bool,
+    /// For text: whether all words of a value are in the same place, and
+    /// places are left out of the index for that reason alone.
+    pub placeless: bool,
     pub(crate) flat: Option<Flat>,
     pub(crate) reading: Reading,
     pub(crate) null_value: Option<Value>,
     pub(crate) ignore_above: Option<usize>,
     pub(crate) ignore_malformed: bool,
     /// For text with an analyzer of its own.
-    index_analyzer: Option<Analyzer>,
+    pub(crate) index_analyzer: Option<Analyzer>,
     /// For text whose words are to be looked at before they are indexed.
     pub(crate) inspected: Option<Inspected>,
+    /// For text whose shingles are looked for, in this field or in others that
+    /// share its words.
+    pub(crate) shingled: Option<Shingled>,
     /// For text whose queries are analyzed differently from its documents.
     search_analyzer: Option<Analyzer>,
     search_quote_analyzer: Option<Analyzer>,
@@ -133,6 +146,7 @@ impl MappedField {
             field: nowhere,
             upper: None,
             cells: None,
+            shapes: None,
             stored_as: name.to_string(),
             indexed: false,
             fast: true,
@@ -143,6 +157,7 @@ impl MappedField {
             part: None,
             splits_queries: false,
             counts_gaps: false,
+            placeless: false,
             flat: None,
             reading,
             null_value: None,
@@ -150,6 +165,7 @@ impl MappedField {
             ignore_malformed: true,
             index_analyzer: None,
             inspected: None,
+            shingled: None,
             search_analyzer: None,
             search_quote_analyzer: None,
             normalizer: None,
@@ -175,6 +191,7 @@ impl MappedField {
             stored_as: name.to_owned(),
             upper: None,
             cells: None,
+            shapes: None,
             indexed: false,
             fast: true,
             kept: false,
@@ -184,6 +201,7 @@ impl MappedField {
             splits_queries: false,
             fielddata: false,
             counts_gaps: false,
+            placeless: false,
             flat: None,
             reading: reading(config, name, &FieldMapping::new(Kind::Keyword))?,
             null_value: None,
@@ -191,6 +209,7 @@ impl MappedField {
             ignore_malformed: false,
             index_analyzer: None,
             inspected: None,
+            shingled: None,
             search_analyzer: None,
             search_quote_analyzer: None,
             normalizer: None,
@@ -233,7 +252,14 @@ impl MappedField {
             }
             _ => self.reading.read(value)?,
         };
-        let Some(Scalar::Text(text)) = taken else { return Ok(taken) };
+        let text = match taken {
+            Some(Scalar::Text(text)) => text,
+            Some(Scalar::Shape(given)) => {
+                return shapes::shown(&self.reading, *given)
+                    .map(|shape| Some(Scalar::Shape(Box::new(shape))));
+            }
+            taken => return Ok(taken),
+        };
         if self.is_too_long(&text) {
             return Err("longer than [ignore_above]".into());
         }
@@ -260,6 +286,17 @@ impl MappedField {
         self.copy_to.iter().map(String::as_str)
     }
 
+    /// What the analyzer adds to each indexed word, which the index leaves out
+    /// and queries make up for.
+    fn index_expansion(&self) -> Option<Expansion> {
+        match self.part {
+            Some(Part::Shingles(words)) => {
+                Some(Expansion::Shingle { min: words, max: words, unigrams: false })
+            }
+            _ => self.index_analyzer.as_ref().and_then(Analyzer::expansion),
+        }
+    }
+
     /// How the values are read.
     pub fn reading(&self) -> &Reading {
         &self.reading
@@ -274,6 +311,18 @@ impl MappedField {
     ) -> Result<Option<Bound<Scalar>>, String> {
         self.reading.bound(value, inclusive, upper)
     }
+}
+
+/// Has the values of stored fields held apart if the source may lack them.
+/// Those of several that share a tantivy field are held once.
+pub(crate) fn hold_apart(fields: &mut [MappedField], kept: &KeptSource) {
+    if *kept == KeptSource::Whole {
+        return;
+    }
+    let owners: HashSet<String> =
+        fields.iter().filter(|field| field.stored).map(|field| field.stored_as.clone()).collect();
+    let owners = fields.iter_mut().filter(|field| owners.contains(&field.name));
+    owners.for_each(|field| field.held_apart = true);
 }
 
 /// Fields every document has besides its id and source.
@@ -403,7 +452,7 @@ pub(crate) fn reading(config: &IndexConfig, name: &str, mapping: &FieldMapping) 
         (Kind::ScaledFloat, None) => return Err(Error::invalid("Field [scaling_factor] is required")),
         _ => 1.0,
     };
-    let coerce = flag(config, mapping, "coerce", true);
+    let coerce = flag(config, mapping, "coerce", field_type != FieldType::Shape);
     let ends = mapping.kind.ends().and_then(|kind| {
         let (field_type, format) = (kind.field_type()?, format.clone());
         Some(Box::new(Reading {
@@ -417,6 +466,7 @@ pub(crate) fn reading(config: &IndexConfig, name: &str, mapping: &FieldMapping) 
             format,
             ends: None,
             points: Rules::default(),
+            turns_left: false,
         }))
     });
     let points = Rules {
@@ -430,6 +480,7 @@ pub(crate) fn reading(config: &IndexConfig, name: &str, mapping: &FieldMapping) 
         coerce,
         ends,
         points,
+        turns_left: mapping.text("orientation").is_some_and(|name| turns_left(name) == Ok(true)),
         scaling_factor,
         lenient: !grows,
         date_unit: (!grows).then(|| {
@@ -523,8 +574,8 @@ impl Fields<'_> {
         });
         let key = shared_as.map(|how| (leaf.source.clone(), how));
         // A column is known by the name of its field.
-        let existing = key.as_ref().filter(|_| !fast).and_then(|key| self.shared.get(key));
-        let existing = existing.map(|n| &self.fields[*n]);
+        let shared = key.as_ref().filter(|_| !fast).and_then(|key| self.shared.get(key)).copied();
+        let existing = shared.map(|n| &self.fields[n]);
         let (field, stored_as) = match existing {
             Some(other) => (other.field, other.name.clone()),
             None => {
@@ -537,8 +588,14 @@ impl Fields<'_> {
             self.shared.entry(key).or_insert(self.fields.len());
         }
         let is_series = self.config.mode() == IndexMode::TimeSeries;
-        let upper = (field_type == FieldType::Range).then(|| self.column_of_ends(&upper_ends(name), mapping));
-        let cells = (field_type == FieldType::Point && indexed)
+        let upper = match field_type {
+            FieldType::Range => Some(self.column_of_ends(&upper_ends(name), mapping)),
+            FieldType::Shape => Some(self.builder.add_i64_field(&upper_ends(name), places(indexed || fast))),
+            _ => None,
+        };
+        let shapes = (field_type == FieldType::Shape && (indexed || fast))
+            .then(|| self.builder.add_bytes_field(&shapes_of(name), BytesOptions::default().set_fast()));
+        let cells = (field_type.is_geometry() && indexed)
             .then(|| self.builder.add_u64_field(&cells(name), NumericOptions::default().set_indexed()));
         let above = || setting(self.config, "ignore_above");
         let limit = mapping.options.get("ignore_above").cloned().or_else(above);
@@ -563,6 +620,7 @@ impl Fields<'_> {
             stored_as,
             upper,
             cells,
+            shapes,
             indexed,
             fast,
             kept: !fast && (indexed || mapping.flag("store", false)),
@@ -572,6 +630,9 @@ impl Fields<'_> {
             splits_queries: mapping.flag("split_queries_on_whitespace", false),
             fielddata: mapping.flag("fielddata", false),
             counts_gaps: mapping.flag("enable_position_increments", true),
+            placeless: index_analyzer.as_ref().is_some_and(Analyzer::single_position)
+                && self.config.can_grow()
+                && !matches!(mapping.text("index_options"), Some("docs" | "freqs")),
             flat: Flat::of(mapping),
             reading: reading(self.config, name, mapping)?,
             null_value: mapping.options.get("null_value").cloned(),
@@ -582,6 +643,7 @@ impl Fields<'_> {
             ignore_malformed: ignores_malformed(self.config, mapping),
             index_analyzer,
             inspected,
+            shingled: None,
             search_analyzer,
             search_quote_analyzer,
             keeps_original: normalizer.as_ref().is_some_and(|normalizer| !skips_original(normalizer)),
@@ -614,9 +676,38 @@ impl Fields<'_> {
             ..field.clone()
         });
         let parts: Vec<MappedField> = parts.collect();
+        let own = self.fields.len();
         self.fields.push(field);
         self.fields.extend(parts);
+        self.count_shingles(own, shared.unwrap_or(own), mapping);
         Ok(())
+    }
+
+    /// Has the field that adds the words count the shingles which fields from
+    /// `new` on make of them.
+    fn count_shingles(&mut self, new: usize, adding: usize, mapping: &FieldMapping) {
+        let positions = !matches!(mapping.text("index_options"), Some("docs" | "freqs"));
+        let (older, newer) = self.fields.split_at_mut(new);
+        let sizes = newer.iter().filter_map(|field| match field.index_expansion() {
+            Some(Expansion::Shingle { min, max, .. }) => Some(min..=max),
+            _ => None,
+        });
+        let sizes: Vec<usize> = sizes.flatten().collect();
+        let adding = older.get_mut(adding).unwrap_or(&mut newer[0]);
+        let (Some(analyzer), true) = (&adding.index_analyzer, positions && self.config.can_grow()) else {
+            return;
+        };
+        if !adding.indexed || sizes.is_empty() {
+            return;
+        }
+        let shingled = adding.shingled.get_or_insert_with(|| Shingled {
+            analyzer: analyzer.clone(),
+            sizes: Vec::new(),
+            lengths: has_lengths(mapping, analyzer),
+        });
+        shingled.sizes.extend(sizes);
+        shingled.sizes.sort_unstable();
+        shingled.sizes.dedup();
     }
 
     /// Adds a field to the schema.
@@ -720,10 +811,9 @@ impl Fields<'_> {
                 self.builder.add_bytes_field(name, if fast { options.set_fast() } else { options })
             }
             FieldType::Range => self.column_of_ends(name, mapping),
-            // The cells only tell which points to look at.
-            FieldType::Point => {
-                let options = NumericOptions::default();
-                self.builder.add_i64_field(name, if indexed || fast { options | FAST } else { options })
+            // The cells only tell which of them to look at.
+            FieldType::Point | FieldType::Place | FieldType::Shape => {
+                self.builder.add_i64_field(name, places(indexed || fast))
             }
         })
     }
@@ -749,6 +839,18 @@ impl Fields<'_> {
 /// can be called so, as none has an empty part in its name.
 pub fn upper_ends(name: &str) -> String {
     format!("{name}..to")
+}
+
+/// The column of the shapes in the field `name`. Those that are no more than
+/// a place are not in it.
+pub fn shapes_of(name: &str) -> String {
+    format!("{name}..shape")
+}
+
+/// How places are held.
+fn places(in_column: bool) -> NumericOptions {
+    let options = NumericOptions::default();
+    if in_column { options | FAST } else { options }
 }
 
 /// The field with the cells that the points in the field `name` lie in.
@@ -786,7 +888,8 @@ impl Inspected {
 }
 
 /// What a document is listed by, next to the names of its fields, if it has a
-/// text in the field `name` but no word. No field has such a name.
+/// text in the field `name` but no word. Nobody gives a field such a name, or
+/// `exists` would find these documents by it.
 pub fn without_words(name: &str) -> String {
     format!("{name}\u{1}")
 }
@@ -798,13 +901,19 @@ fn value_gap(mapping: &FieldMapping) -> usize {
 }
 
 impl DocMapper {
+    /// For documents. Queries do without what is in sets of synonyms.
     pub fn new(config: &IndexConfig) -> Result<Self> {
+        Self::made(config, None)
+    }
+
+    /// For queries, with the sets of synonyms that the index uses.
+    pub fn with_synonyms(config: &IndexConfig, sets: SynonymSets) -> Result<Self> {
+        Self::made(config, Some(sets))
+    }
+
+    fn made(config: &IndexConfig, sets: Option<SynonymSets>) -> Result<Self> {
         config.validate()?;
-        let registry = Arc::new(if config.can_grow() {
-            Registry::new(&config.analysis)
-        } else {
-            Registry::of_older(&config.analysis)
-        }?);
+        let registry = Arc::new(Registry::for_index(&config.analysis, !config.can_grow(), sets)?);
         let levels = Level::all(config, &registry)?;
         let mut mapper = match config.mapping.of_documents() {
             Cow::Borrowed(_) => Self::of_level(config, registry)?,
@@ -886,12 +995,7 @@ impl DocMapper {
         let names: HashMap<String, usize> =
             fields.iter().enumerate().map(|(n, field)| (field.name.clone(), n)).collect();
         let kept_source = KeptSource::of(config);
-        if kept_source != KeptSource::Whole {
-            let stored = fields.iter().filter(|field| field.stored);
-            let owners: Vec<usize> =
-                stored.filter_map(|field| names.get(&field.stored_as)).copied().collect();
-            owners.into_iter().for_each(|owner| fields[owner].held_apart = true);
-        }
+        hold_apart(&mut fields, &kept_source);
         let left_out = left_out(config, &kept_source, &vectors, &features);
         // No source has them.
         let calculated = fields.iter_mut().filter(|field| field.script.is_some());
@@ -950,6 +1054,41 @@ impl DocMapper {
             let reason = format!("Failed to parse mapping: {}", cause.reason);
             Problem::bad("mapper_parsing_exception", reason).because(cause).into()
         })
+    }
+
+    /// Refuses a mapping in which documents are indexed by an analyzer that is
+    /// for searches only: what it does may change while there are documents.
+    pub fn check_analyzers(config: &IndexConfig) -> Result<()> {
+        let for_searches = ruskdb_analysis::for_searches_only(&config.analysis);
+        if for_searches.is_empty() {
+            return Ok(());
+        }
+        let refused = |name: &str, mode: &str| {
+            let filters = for_searches.get(name)?.join(", ");
+            Some(format!(
+                "analyzer [{name}] contains filters [{filters}] that are not allowed to run in {mode} mode."
+            ))
+        };
+        if let Some(reason) = refused("default", "all") {
+            return Err(Problem::bad("mapper_exception", reason).into());
+        }
+        // Of a count of words nothing is looked for in the words.
+        let is_text = |leaf: &Leaf<'_>| leaf.field.kind != Kind::TokenCount;
+        let leaves = config.mapping.leaves().into_iter().filter(is_text);
+        let mut named = leaves.filter_map(|leaf| leaf.field.text("analyzer"));
+        match named.find_map(|name| refused(name, "index time")) {
+            Some(reason) => {
+                let cause = Problem::bad("mapper_exception", reason);
+                let reason = format!("Failed to parse mapping: {}", cause.reason);
+                Err(Problem::bad("mapper_parsing_exception", reason).because(cause).into())
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// The synonyms that the analyzers of the index know.
+    pub fn synonyms(&self) -> impl Iterator<Item = &Arc<SynonymMap>> {
+        self.registry.defined().filter_map(|analyzer| analyzer.synonyms())
     }
 
     /// The nested objects, each level after the one around it.
@@ -1110,6 +1249,15 @@ impl DocMapper {
         self.vectors.iter().filter(|field| !self.is_hidden(&field.name))
     }
 
+    /// Those that a name with `*` in it stands for, by every name they have.
+    pub fn vectors_called<'a>(
+        &'a self,
+        pattern: &'a str,
+    ) -> impl Iterator<Item = (&'a str, &'a VectorField)> {
+        let own = self.vectors().map(|field| (&*field.name, field));
+        self.by_every_name(pattern, own, |name| self.vector(name))
+    }
+
     /// The fields of vectors in documents.
     pub fn given_vectors(&self) -> &[VectorField] {
         &self.vectors
@@ -1142,10 +1290,21 @@ impl DocMapper {
     ) -> impl Iterator<Item = (&'a str, &'a ConstantField)> {
         let own = self.constants.iter().map(|field| (field.name.as_str(), field));
         let own = own.filter(|(name, _)| !self.is_hidden(name));
-        let others = (!self.constants.is_empty()).then(|| self.other_names());
-        let others = others.into_iter().flatten();
-        let others = others.filter_map(|(name, _)| Some((name, self.constant(name)?)));
-        own.chain(others).filter(move |(name, _)| *name == pattern || glob(pattern, name))
+        self.by_every_name(pattern, own, |name| self.constant(name))
+    }
+
+    /// Those of some fields that a name with `*` in it stands for, by every
+    /// name they have. `own` are all of them by their own.
+    fn by_every_name<'a, F: 'a>(
+        &'a self,
+        pattern: &'a str,
+        own: impl Iterator<Item = (&'a str, &'a F)>,
+        find: impl Fn(&'a str) -> Option<&'a F>,
+    ) -> impl Iterator<Item = (&'a str, &'a F)> {
+        let fits = move |name: &str| name == pattern || glob(pattern, name);
+        let others = self.other_names().filter(move |(name, _)| fits(name));
+        let others = others.filter_map(move |(name, _)| Some((name, find(name)?)));
+        own.filter(move |(name, _)| fits(name)).chain(others)
     }
 
     /// A field of features.
@@ -1157,6 +1316,15 @@ impl DocMapper {
     /// The fields of features, without those that runtime fields hide.
     pub fn feature_fields(&self) -> impl Iterator<Item = &FeatureField> {
         self.features.iter().filter(|field| !self.is_hidden(&field.name))
+    }
+
+    /// Those that a name with `*` in it stands for, by every name they have.
+    pub fn features_called<'a>(
+        &'a self,
+        pattern: &'a str,
+    ) -> impl Iterator<Item = (&'a str, &'a FeatureField)> {
+        let own = self.feature_fields().map(|field| (&*field.name, field));
+        self.by_every_name(pattern, own, |name| self.feature_field(name))
     }
 
     /// The fields of features in documents.
@@ -1192,12 +1360,7 @@ impl DocMapper {
     /// What the field's analyzer adds to each indexed word, which the index
     /// leaves out and queries make up for.
     pub fn index_expansion(&self, name: &str) -> Option<Expansion> {
-        match self.mapped(name)?.part {
-            Some(Part::Shingles(words)) => {
-                Some(Expansion::Shingle { min: words, max: words, unigrams: false })
-            }
-            _ => self.index_analyzer(name).and_then(Analyzer::expansion),
-        }
+        self.mapped(name)?.index_expansion()
     }
 
     /// The same for the analyzer its queries go through.
@@ -1254,6 +1417,11 @@ impl DocMapper {
     /// for each field, by the name it is [stored as](MappedField::stored_as).
     pub fn held_apart<'a>(&self, doc: &'a TantivyDocument) -> Option<&'a str> {
         doc.get_all(self.source).nth(1).and_then(|value| value.as_str())
+    }
+
+    /// Whether there are fields whose values are [held apart](Self::held_apart).
+    pub fn holds_apart(&self) -> bool {
+        self.fields.iter().any(|field| field.held_apart)
     }
 
     /// The fields that a document has values for of which nothing is indexed.

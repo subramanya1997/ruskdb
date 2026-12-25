@@ -6,7 +6,7 @@ use serde_json::Value;
 
 use super::matcher::{Matcher, Matches};
 use crate::aggs::answer::{Answer, Bucket, Finishing};
-use crate::aggs::block::{Block, Collector, Lease, Subs, check_buckets};
+use crate::aggs::block::{Block, Collector, Lease, Subs, check_buckets, inside_of};
 use crate::aggs::options::{Options, refused};
 use crate::aggs::partial::{Group, Partial, join_groups};
 use crate::aggs::source::Binding;
@@ -275,8 +275,7 @@ impl Collector for FiltersCollector {
     }
 
     fn finish(&mut self, owners: &[u32]) -> Result<Vec<Partial>> {
-        let width = self.width as u32;
-        let numbers: Vec<u32> = owners.iter().flat_map(|owner| owner * width..(owner + 1) * width).collect();
+        let numbers = inside_of(owners, self.width);
         let mut subs = self.subs.finish(&numbers)?.into_iter();
         let mut groups = numbers.iter().map(|number| Group {
             count: self.counts.get(*number as usize).copied().unwrap_or(0),

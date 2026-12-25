@@ -7,7 +7,7 @@
 //! came from, for highlighting.
 //!
 //! Synonyms are expanded when a query is analyzed, never when a document is
-//! indexed, so editing a synonym list does not require rewriting splits.
+//! indexed, so another list of synonyms does not require rewriting splits.
 
 mod addresses;
 mod analyze;
@@ -43,13 +43,22 @@ pub use crate::analyze::{Analysis, Limits, Shown, Stage};
 use crate::filters::Filter;
 use crate::registry::Parts;
 pub use crate::registry::{Custom, GramLimits, Registry};
-pub use crate::synonyms::{Phrase, Piece, SynonymMap};
+pub use crate::synonyms::{
+    Phrase, Piece, Shelf, SynonymMap, SynonymSets, SynonymSources, for_searches_only, mistake_in_rule,
+    needs_all_of_sets, sets_in, sets_of_filters,
+};
 pub use crate::tantivy_adapter::TantivyAnalyzer;
 use crate::tokenizers::Tokenizer;
 
-/// Tokens longer than this are dropped: the index cannot hold them, and
-/// nobody searches for them.
-const MAX_TOKEN_BYTES: usize = 255;
+/// Bytes that a word may have to be indexed, as in Lucene.
+pub const MAX_WORD: usize = 32_766;
+/// The same for indexes of older formats, which leave out longer ones.
+const MAX_OLDER_WORD: usize = 255;
+/// Texts up to this many bytes are not looked through for words that are too
+/// long. A filter would have to make one eight times as long, and then an
+/// index is without that word: it only cuts up a text once the document is
+/// accepted.
+const SHORT_TEXT: usize = MAX_WORD / 8;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Token {
@@ -167,10 +176,10 @@ fn bad(msg: impl Into<String>) -> Error {
 }
 
 /// An error of a rule, given as the number of its line.
-fn bad_rule(filter: &str, line: usize, cause: impl std::fmt::Display) -> Error {
+fn bad_rule(place: &str, line: usize, cause: impl std::fmt::Display) -> Error {
     let cause = Problem::bad("illegal_argument_exception", cause.to_string());
     let rule = Problem::bad("parse_exception", format!("Invalid synonym rule at line {line}")).because(cause);
-    let reason = format!("failed to build synonyms from ['{filter}' analyzer settings]");
+    let reason = format!("failed to build synonyms from [{place}]");
     Problem::bad("illegal_argument_exception", reason).because(rule).into()
 }
 
@@ -203,7 +212,7 @@ struct Inner {
     /// or edge n-gram filter.
     indexed: Vec<Arc<Filter>>,
     expansion: Option<(Expansion, Arc<Filter>)>,
-    synonyms: Option<SynonymMap>,
+    synonyms: Option<Arc<SynonymMap>>,
     /// Two analyzers with the same identity give the same words.
     identity: String,
     /// Positions left between the values of an array.
@@ -212,8 +221,13 @@ struct Inner {
     reads_offsets: bool,
     /// Whether an index or a request put it together itself.
     custom: bool,
-    /// See [`Registry::of_older`].
+    /// See [`Registry::for_index`].
     drops_empty: bool,
+    /// Bytes that a word may have.
+    longest: usize,
+    /// Whether a text may be cut into words that are too long, for which it
+    /// is not to be indexed at all.
+    refuses_long: bool,
     /// Whether an index finds a word in every short ASCII text that begins
     /// with a letter or digit.
     keeps_words: bool,
@@ -257,13 +271,42 @@ impl Analyzer {
         self.kept(tokens)
     }
 
+    /// How many words an index stores of `text`.
+    pub fn count_words(&self, text: &str) -> usize {
+        let inner = &self.0;
+        let is_plain = inner.parts.char_filters.is_empty()
+            && !inner.drops_empty
+            && inner.indexed.iter().all(|filter| filter.only_respells());
+        // Whatever its letters become, such a word is not too long.
+        let counted = || inner.parts.tokenizer.part.count(text, inner.longest / 4);
+        is_plain.then(counted).flatten().unwrap_or_else(|| self.words(text).len())
+    }
+
     /// Those that an index takes. An empty text may be a word: where a value
     /// is kept whole, or where a filter has taken every letter.
     fn kept(&self, tokens: Tokens) -> Vec<Token> {
-        let least = usize::from(self.0.drops_empty);
+        let (least, longest) = (usize::from(self.0.drops_empty), self.0.longest);
         let mut words = tokens.list;
-        words.retain(|word| (least..=MAX_TOKEN_BYTES).contains(&word.text.len()));
+        if let (MAX_WORD, Some(Expansion::Prefix { max, .. })) = (longest, self.expansion()) {
+            // Nobody asks for more of it than its longest beginning.
+            for word in words.iter_mut().filter(|word| word.text.len() > longest) {
+                if let Some((end, _)) = word.text.char_indices().nth(max) {
+                    word.text.truncate(end);
+                }
+            }
+        }
+        words.retain(|word| (least..=longest).contains(&word.text.len()));
         words
+    }
+
+    /// The first word of `text` that is too long for an index, which is to
+    /// refuse the document.
+    pub fn too_long(&self, text: &str) -> Option<String> {
+        if text.len() <= SHORT_TEXT || !self.0.refuses_long {
+            return None;
+        }
+        let words = self.all_words(&chars::apply(&self.0.parts.char_filters, text), text, false).list;
+        words.into_iter().map(|word| word.text).find(|word| word.len() > self.0.longest)
     }
 
     /// The words of a text, however long, which was `original` before the
@@ -290,13 +333,18 @@ impl Analyzer {
     /// seen without looking for the words.
     pub fn has_words(&self, text: &str) -> bool {
         let begins_a_word = text.starts_with(|first: char| first.is_ascii_alphanumeric());
-        let short = text.is_ascii() && text.len() <= MAX_TOKEN_BYTES;
+        let short = text.is_ascii() && text.len() <= self.0.longest;
         (self.0.keeps_words && begins_a_word && short) || !self.words(text).is_empty()
     }
 
     /// True when every value becomes one token at most.
     pub fn single_word(&self) -> bool {
         self.single_position() && self.0.indexed.iter().all(|filter| filter.adds_none())
+    }
+
+    /// True when no word of a text is dropped or made into several.
+    pub fn keeps_each_word(&self) -> bool {
+        self.0.indexed.iter().all(|filter| filter.keeps_each())
     }
 
     /// What the final filter adds to the words, if it is one an index
@@ -324,12 +372,21 @@ impl Analyzer {
     }
 
     /// The words of a query, with the alternatives its synonyms allow.
-    pub fn analyze_query(&self, text: &str) -> Vec<Piece> {
+    /// Nothing if these have more than `most` words together.
+    pub fn analyze_query(&self, text: &str, most: usize) -> Option<Vec<Piece>> {
         let tokens = self.words(text);
         match &self.0.synonyms {
-            Some(synonyms) => synonyms.expand(tokens),
-            None => tokens.into_iter().map(|t| Piece::Word { position: t.position, text: t.text }).collect(),
+            Some(synonyms) => synonyms.expand(tokens, most),
+            None => {
+                let word = |token: Token| Piece::Word { position: token.position, text: token.text };
+                Some(tokens.into_iter().map(word).collect())
+            }
         }
+    }
+
+    /// The synonyms it knows, for those who want to know how large they are.
+    pub fn synonyms(&self) -> Option<&Arc<SynonymMap>> {
+        self.0.synonyms.as_ref()
     }
 
     /// How many words were dropped after the last one that is left.

@@ -58,7 +58,7 @@ const BLOCKS: &[Block] = &[
         setting: "blocks.read_only_allow_delete",
         described: "TOO_MANY_REQUESTS/12/index read-only / allow delete (api)",
         status: 429,
-        forbids: &[Access::Write, Access::ChangeMetadata],
+        forbids: &[Access::Write],
     },
 ];
 
@@ -116,6 +116,15 @@ impl Manifest {
         out
     }
 
+    /// Why nothing can be done with the documents of the index, if that is so.
+    pub fn unusable(&self) -> Problem {
+        let why = self.config.unusable.as_deref().unwrap_or_default();
+        let reason = format!("index [{}] cannot be used: {why}", self.config.name);
+        Problem::new(503, "no_shard_available_action_exception", reason)
+            .with("index", self.config.name.clone())
+            .with("index_uuid", self.uuid.clone())
+    }
+
     /// Refuses what cannot be done with the index: anything that has to do
     /// with documents if it is closed, and what its settings forbid.
     pub fn check(&self, access: Access) -> Result<()> {
@@ -124,6 +133,9 @@ impl Manifest {
                 .with("index_uuid", self.uuid.clone())
                 .with("index", self.config.name.clone())
                 .into());
+        }
+        if self.config.unusable.is_some() && matches!(access, Access::Read | Access::Write) {
+            return Err(self.unusable().into());
         }
         check(&self.config, access)
     }
@@ -154,7 +166,7 @@ mod tests {
             (&["read"], &[Write, ReadMetadata, ChangeMetadata, Delete]),
             (&["write"], &[Read, ReadMetadata, ChangeMetadata, Delete]),
             (&["read_only"], &[Read, ReadMetadata]),
-            (&["read_only_allow_delete"], &[Read, ReadMetadata, Delete]),
+            (&["read_only_allow_delete"], &[Read, ReadMetadata, ChangeMetadata, Delete]),
             (&["metadata"], &[Read, Write]),
             (&["read", "write", "metadata"], &[]),
         ] {

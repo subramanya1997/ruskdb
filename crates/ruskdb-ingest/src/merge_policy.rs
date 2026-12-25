@@ -210,6 +210,7 @@ mod tests {
             deletes: None,
             first_seq_no: 0,
             versions: None,
+            vectors: Default::default(),
         }
     }
 

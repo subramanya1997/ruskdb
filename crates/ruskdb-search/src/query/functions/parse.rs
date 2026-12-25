@@ -107,8 +107,12 @@ impl Building<'_> {
         };
         let query = self.inner(&options, "query")?.unwrap_or_else(|| Box::new(AllQuery));
         let query = everything_scored(query).into();
-        let mishap = self.occasion.mishap.clone();
-        self.finish(&options, Box::new(FunctionScoreQuery { query, parts, modes, mishap }))
+        if modes.min_score.is_some() {
+            // Counting goes by scores too, and has to come to the same ones.
+            self.splits().need();
+        }
+        let (together, mishap) = (self.splits().clone(), self.occasion.mishap.clone());
+        self.finish(&options, Box::new(FunctionScoreQuery { query, parts, modes, together, mishap }))
     }
 
     /// One entry of `functions`.

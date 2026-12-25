@@ -138,7 +138,7 @@ pub(crate) enum How {
 pub(crate) struct Granted {
     /// They match the query.
     pub matches: bool,
-    /// No clause excludes one of them.
+    /// No clause about the field itself excludes one of them.
     pub is_included: bool,
 }
 

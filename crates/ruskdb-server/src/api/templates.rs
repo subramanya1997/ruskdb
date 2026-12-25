@@ -100,11 +100,23 @@ fn body_of(body: &[u8]) -> Result<Map<String, Value>> {
     }
 }
 
+/// Whether what is read is all that a template says, or goes with what its
+/// component templates say. Then the mappings are looked at together.
+#[derive(Clone, Copy, PartialEq)]
+enum Part {
+    Whole,
+    OneOf,
+}
+
 /// `settings`, `mappings` and `aliases`. `None` if it is none of them.
-fn read_part(content: &mut Content, key: &str, value: &Value) -> Option<Result<()>> {
+fn read_part(content: &mut Content, key: &str, value: &Value, part: Part) -> Option<Result<()>> {
+    let checked = || match value {
+        Value::Object(_) if part == Part::OneOf => Ok(()),
+        value => Mapping::from_request(value).map(drop),
+    };
     let read = match key {
         "settings" => settings::tidy(value).map(|settings| content.settings = Some(settings)),
-        "mappings" => Mapping::from_request(value).map(|_| {
+        "mappings" => checked().map(|()| {
             let unwrapped = match value.get("_doc") {
                 Some(inner) if inner.is_object() => inner,
                 _ => value,
@@ -118,10 +130,10 @@ fn read_part(content: &mut Content, key: &str, value: &Value) -> Option<Result<(
     Some(read)
 }
 
-fn read_content(value: &Value) -> Result<Content> {
+fn read_content(value: &Value, part: Part) -> Result<Content> {
     let mut content = Content::default();
     for (key, value) in value.as_object().into_iter().flatten() {
-        match read_part(&mut content, key, value) {
+        match read_part(&mut content, key, value, part) {
             Some(read) => read?,
             None if key == "data_stream_options" => {
                 content.data_stream_options = Some(read_stream_options(value)?);
@@ -175,7 +187,7 @@ pub(super) fn read_index_template(name: &str, body: &Map<String, Value>) -> Resu
         let read = Reader { what: "index_template", key, value };
         match key.as_str() {
             "index_patterns" => patterns = Some(read.names()?),
-            "template" => template.template = Some(read_content(&read.object()?)?),
+            "template" => template.template = Some(read_content(&read.object()?, Part::OneOf)?),
             "composed_of" => template.composed_of = read.names()?,
             "priority" => {
                 let priority = u64::try_from(read.integer()?).map_err(|_| {
@@ -242,7 +254,7 @@ pub(super) fn read_component(body: &Map<String, Value>) -> Result<ComponentTempl
     for (key, value) in body {
         let read = Reader { what: "component_template", key, value };
         match key.as_str() {
-            "template" => content = Some(read_content(&read.object()?)?),
+            "template" => content = Some(read_content(&read.object()?, Part::Whole)?),
             "version" => template.version = Some(read.integer()?),
             "_meta" => template.meta = Some(read.object()?),
             "deprecated" => template.deprecated = Some(read.boolean()?),
@@ -265,7 +277,7 @@ fn read_legacy(body: &Map<String, Value>) -> Result<LegacyTemplate> {
             "mappings" if value.get("_doc").is_some_and(Value::is_object) => {
                 return Err(Error::invalid("The mapping definition cannot be nested under a type [_doc]."));
             }
-            key => read_part(&mut template.content, key, value).ok_or_else(|| {
+            key => read_part(&mut template.content, key, value, Part::Whole).ok_or_else(|| {
                 let reason = format!("unknown key [{key}] in the template ");
                 Error::from(Problem::bad("parse_exception", reason))
             })??,
@@ -530,7 +542,7 @@ pub(super) async fn simulate_index(
     let mut templates = node.templates().await?;
     if !json_body(&body)?.is_null() {
         let template = read_index_template(TRIED, &body_of(&body)?)?;
-        templates = node.with_template(&templates, TRIED, template)?.into();
+        templates = node.with_template(&templates, TRIED, template).await?.into();
     }
     let streams = node.metastore.streams(Duration::ZERO).await?;
     let own = streams.get(&index).map(|stream| &stream.own);
@@ -551,7 +563,7 @@ pub(super) async fn simulate_template(
     let mut templates = node.templates().await?;
     if !json_body(&body)?.is_null() {
         let template = read_index_template(&name, &body_of(&body)?)?;
-        templates = node.with_template(&templates, &name, template)?.into();
+        templates = node.with_template(&templates, &name, template).await?.into();
     } else if name == TRIED {
         let what = "either index name or index template body must be specified for simulation";
         let reason = failed_validation(&[what.into()]);

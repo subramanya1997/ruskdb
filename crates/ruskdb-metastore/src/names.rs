@@ -477,10 +477,7 @@ impl Metastore {
         names: &'a Names,
         max_staleness: Duration,
     ) -> Result<Vec<(String, Option<&'a Alias>)>> {
-        // A dot says that hidden ones are meant.
-        let shown = |name: &str, hidden: bool| {
-            !hidden || expand.hidden || (pattern.starts_with('.') && name.starts_with('.'))
-        };
+        let shown = |name: &str, hidden: bool| expand.hidden || may_match(pattern, name, hidden);
         let mut out = Vec::new();
         let indexes = if row == Row::Data { self.index_names().await? } else { Arc::default() };
         for name in indexes.iter().filter(|name| matches(pattern, name)) {
@@ -692,7 +689,12 @@ impl Names {
 
     fn add_member<'a>(&'a self, member: &'a Member, row: Row, expand: &Expand, reaches: &mut Vec<Reach<'a>>) {
         match self.stream_of(member) {
-            Some(stream) if expand.streams => reaches.extend(Reach::of(stream, row, Some(&member.alias))),
+            // What the alias asks of documents says nothing about failures:
+            // in those the document is only a part.
+            Some(stream) if expand.streams => {
+                let via = Some(&member.alias).filter(|_| row == Row::Data);
+                reaches.extend(Reach::of(stream, row, via));
+            }
             Some(_) => {}
             None if row == Row::Failures => {}
             None => {
@@ -769,6 +771,25 @@ fn is_a_stream(name: &str) -> Error {
 
 fn parse_error(reason: impl std::fmt::Display) -> Error {
     Problem::bad("parse_exception", reason.to_string()).into()
+}
+
+/// The name or the pattern that is meant where only one may be given: with
+/// the dates in it, and `*` for `_all`.
+pub fn single_name(name: &str, now: u64) -> Result<Cow<'_, str>> {
+    if name.is_empty() {
+        return Err(invalid_name(name, "expression cannot be empty"));
+    }
+    let name = if name == "_all" { Cow::Borrowed("*") } else { date_name(name, now)? };
+    if name.starts_with('_') {
+        return Err(invalid_name(&name, "must not start with '_'."));
+    }
+    Ok(name)
+}
+
+/// Whether a pattern may stand for a name. Those that are hidden it only
+/// finds if it begins with a dot as they do.
+pub fn may_match(pattern: &str, name: &str, is_hidden: bool) -> bool {
+    !is_hidden || (pattern.starts_with('.') && name.starts_with('.'))
 }
 
 /// `<logs-{now/d}>` as the name it stands for at `now`: braces hold date
@@ -1102,7 +1123,7 @@ mod tests {
             ("s::data", "s-1 s-2"),
             ("s::failures", "f-1"),
             ("s,s::failures", "f-1 s-1 s-2"),
-            ("both::failures", "f-1?"),
+            ("both::failures", "f-1"),
             ("*::failures", "f-1"),
             ("_all::failures", "f-1"),
             ("*,*::failures,-a", "f-1 s-1 s-2 t-1"),

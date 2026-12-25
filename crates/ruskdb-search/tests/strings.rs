@@ -152,6 +152,40 @@ async fn query_strings_are_read_as_in_elasticsearch() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn the_name_of_an_object_stands_for_what_is_in_it() {
+    let cluster = TestCluster::new();
+    let word = json!({ "type": "keyword" });
+    let constant = json!({ "properties": { "k": { "type": "constant_keyword", "value": "v" } } });
+    let inner =
+        json!({ "a": word, "b": { "type": "text" }, "in": { "properties": { "n": { "type": "long" } } } });
+    let fields = json!({ "id": word, "o": { "properties": inner }, "c": constant });
+    let config = json!({ "name": "p", "format": 3, "mapping": { "properties": fields } });
+    cluster.create_index(serde_json::from_value(config).unwrap()).await;
+    let docs = [
+        json!({ "_id": "0", "o": { "a": "x" } }),
+        json!({ "_id": "1", "o": { "b": "x y" } }),
+        json!({ "_id": "2", "o": { "in": { "n": 1 } } }),
+        json!({ "_id": "3", "id": "3" }),
+    ];
+    cluster.ingest_docs("p", &docs).await.unwrap();
+    for (text, options, wanted) in [
+        ("o:*", json!({}), vec![0, 1, 2]),
+        ("NOT o:*", json!({}), vec![3]),
+        ("o.in:*", json!({}), vec![2]),
+        ("c:*", json!({}), vec![0, 1, 2, 3]),
+        ("*", json!({ "default_field": "o" }), vec![0, 1, 2]),
+        ("o:(* OR y)", json!({}), vec![0, 1, 2]),
+        // Only an object by itself does.
+        ("*", json!({ "fields": ["o", "id"] }), vec![3]),
+        ("o:x", json!({}), vec![]),
+        ("none:*", json!({}), vec![]),
+    ] {
+        let found = scores(&cluster, &clause("query_string", text, options)).await;
+        assert_eq!(found.iter().map(|(id, _)| *id).collect::<Vec<_>>(), wanted, "{text}");
+    }
+}
+
 /// Likewise.
 #[tokio::test(flavor = "multi_thread")]
 async fn simple_query_strings_are_read_as_in_elasticsearch() {
@@ -207,6 +241,11 @@ async fn words_without_a_field_are_looked_for_everywhere() {
     check(&cluster, clause("simple_query_string", "red 2", json!({})), &wanted).await;
     let set_up = index(3, json!({ "query.default_field": "s" })).await;
     check(&set_up, clause("query_string", "red", json!({})), &[(5, 0.287682)]).await;
+    check(&set_up, clause("multi_match", "red", json!({})), &[(5, 0.287682)]).await;
+    let set_up = index(3, json!({ "query.default_field": ["s", "n"] })).await;
+    let refused = set_up.search("p", json!({ "query": clause("multi_match", "red", json!({})) })).await;
+    assert!(refused.is_err());
+    check(&set_up, clause("multi_match", "red", json!({ "lenient": true })), &[(5, 0.287682)]).await;
     let config =
         json!({ "name": "p", "format": 3, "mapping": { "properties": { "n": { "type": "integer" } } } });
     let numbers = TestCluster::new();

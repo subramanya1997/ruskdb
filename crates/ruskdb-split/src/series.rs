@@ -367,7 +367,12 @@ impl<'a> Dimensions<'a> {
             Scalar::Ip(ip) => return self.add_word(name, &ip_text(*ip)),
             Scalar::Text(text) => return self.add_word(name, text),
             // No other can be a dimension.
-            Scalar::Date(_) | Scalar::Binary(_) | Scalar::Range(_) | Scalar::Point(_) => return,
+            Scalar::Date(_)
+            | Scalar::Binary(_)
+            | Scalar::Range(_)
+            | Scalar::Point(_)
+            | Scalar::Place(_)
+            | Scalar::Shape(_) => return,
         };
         self.0.push((name, bytes));
     }
