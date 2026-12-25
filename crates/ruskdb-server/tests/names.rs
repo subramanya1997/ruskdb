@@ -604,8 +604,7 @@ async fn runtime_fields_are_made_where_names_have_dots() {
     let known = json!({ "r": word, "o.r": word, "d.e.f": word });
     let mapping = json!({ "dynamic": "strict", "runtime": known, "properties": { "d": inner, "o": { "properties": { "k": word } } } });
     api.ok("PUT", "/s", json!({ "mappings": mapping })).await;
-    for document in [json!({ "r": "x" }), json!({ "o": { "r": "x" } }), json!({ "d": { "e.f": "x" } })]
-    {
+    for document in [json!({ "r": "x" }), json!({ "o": { "r": "x" } }), json!({ "d": { "e.f": "x" } })] {
         api.ok("POST", "/s/_doc", document).await;
     }
     for document in [json!({ "d": { "g": "x" } }), json!({ "o": { "g": "x" } })] {
