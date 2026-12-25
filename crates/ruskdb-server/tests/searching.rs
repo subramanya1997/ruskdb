@@ -242,6 +242,33 @@ async fn a_small_window_does_not_concern_documents_by_id() {
 }
 
 #[tokio::test]
+async fn numbers_are_sorted_with_dates() {
+    let api = Api::new();
+    let fields = [
+        ("dates", "date", vec![json!(1_700_000_000_000u64), json!(4)]),
+        ("longs", "long", vec![json!(3), json!(7)]),
+        ("doubles", "double", vec![json!(1.5), json!(6.9)]),
+        ("large", "unsigned_long", vec![json!(u64::MAX), json!(5), json!(u64::MAX - 2)]),
+    ];
+    for (name, kind, values) in fields {
+        api.create(name, json!({ "mappings": { "properties": { "v": { "type": kind } } } })).await;
+        api.fill(name, &[values.into_iter().map(|v| json!({ "v": v })).collect()]).await;
+    }
+    let sorted = async |indexes: &str, numeric_type: &str| {
+        let sort = json!([{ "v": { "order": "asc", "numeric_type": numeric_type } }]);
+        let answer = api.search(&format!("/{indexes}/_search"), json!({ "sort": sort })).await;
+        json!(hits(&answer).iter().map(|hit| hit["sort"][0].clone()).collect::<Vec<_>>())
+    };
+    assert_eq!(sorted("longs,dates", "date").await, json!([3, 4, 7, 1_700_000_000_000u64]));
+    assert_eq!(sorted("doubles,longs,dates", "date").await, json!([1, 3, 4, 6, 7, 1_700_000_000_000u64]));
+    for numeric_type in ["long", "date"] {
+        assert_eq!(sorted("large", numeric_type).await, json!([5, u64::MAX - 2, u64::MAX]));
+    }
+    let nanos = json!({ "sort": [{ "v": { "numeric_type": "date_nanos" } }] });
+    assert_eq!(api.refused("/longs/_search", nanos).await.0, 400);
+}
+
+#[tokio::test]
 async fn aliases_and_patterns_can_be_boosted() {
     let api = Api::new();
     for name in ["one", "two", "three"] {
@@ -253,6 +280,14 @@ async fn aliases_and_patterns_can_be_boosted() {
     let found =
         |index: &str| hits(&answer).iter().find(|hit| hit["_index"] == index).unwrap()["_score"].clone();
     assert_eq!((found("one"), found("two"), found("three")), (json!(5.0), json!(2.0), json!(2.0)));
+    // What is kept of a split for aggregations goes by the scores, too.
+    for (boost, best) in [(1.0, "one"), (5.0, "two"), (1.0, "one"), (7.0, "two")] {
+        let aggs = json!({ "best": { "top_hits": { "size": 1 } } });
+        let body = json!({ "size": 0, "indices_boost": [{ "two": boost }], "aggs": aggs });
+        let answer = api.search("/one,two/_search", body).await;
+        let hit = &answer["aggregations"]["best"]["hits"]["hits"][0];
+        assert_eq!((&hit["_index"], &hit["_score"]), (&json!(best), &json!(boost)));
+    }
     let body = json!({ "indices_boost": [{ "nix": 5 }] });
     assert_eq!(api.refused("/one/_search", body.clone()).await.0, 404);
     api.search("/one/_search?ignore_unavailable=true", body).await;
