@@ -13,6 +13,7 @@ mod windows;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::sync::Arc;
 
 use ruskdb_common::{FieldType, Kind, Problem, Result};
 use ruskdb_split::{MappedField, Scalar};
@@ -22,8 +23,8 @@ use tantivy::query::AllQuery;
 use tantivy::schema::Field;
 
 use crate::fetch::Held;
-use crate::query::sought::{Budget, Few, Granted, Holds, How, Mark, On, Run, Sought};
-use crate::query::{Occasion, Span, ToMark};
+use crate::query::sought::{Budget, Few, Granted, Holds, How, Levels, Mark, On, Run, Sought};
+use crate::query::{Occasion, QueryBuilder, Span, ToMark};
 use crate::service::QueryContext;
 
 use passages::{Cut, forth, units};
@@ -72,6 +73,8 @@ struct Planned {
     /// What the field was asked for by, which may be another name than its own.
     name: String,
     field: MappedField,
+    /// Knows the field, which may be one of nested objects.
+    builder: Arc<QueryBuilder>,
     /// The fields of a document that have its values.
     sources: Vec<String>,
     /// The value of every document, if they all have the same.
@@ -142,9 +145,9 @@ impl Highlighter {
         let build = |dsl: &Value| ctx.builder.build_to_mark(dsl, occasion);
         let mut query = match query {
             Some(query) if !spec.fields.is_empty() => build(query)?,
-            _ => ToMark { query: Box::new(AllQuery), has_vectors: false },
+            _ => ToMark { query: Box::new(AllQuery), by_words: false },
         };
-        query.has_vectors |= beside_vectors;
+        query.by_words |= beside_vectors;
         let of_words: HashSet<Field> = mapper
             .all()
             .filter(|field| is_words(field) && field.runtime.is_none())
@@ -166,23 +169,29 @@ impl Highlighter {
             let own = asked.query.as_ref().map(build).transpose()?;
             let is_own = own.is_some();
             let query = own.as_ref().unwrap_or(&query);
-            let is_whole = |(field, called, _): &(&MappedField, &str, _)| {
-                mapper.mapped(called).is_some_and(|whole| whole.name == field.name)
-            };
-            let holders = mapper.holders(name).filter(is_whole);
-            let holders =
-                holders.filter(|(field, ..)| !name.contains('*') || fits_pattern(ctx, field, asked));
-            let mut wanted: Vec<(Cow<'_, MappedField>, &str, Option<Value>)> =
-                holders.map(|(field, called, _)| (Cow::Borrowed(field), called, None)).collect();
+            let known = ctx.builder.each().flat_map(|builder| {
+                let own = builder.mapper();
+                let is_new = move |called: &str| {
+                    builder.level() == ctx.builder.level() || mapper.mapped(called).is_none()
+                };
+                let is_whole = move |(field, called, _): &(&MappedField, &str, _)| {
+                    is_new(called) && own.mapped(called).is_some_and(|whole| whole.name == field.name)
+                };
+                let known = own.holders(name).filter(is_whole);
+                known.map(move |(field, called, _)| (builder, field, called))
+            });
+            let known = known.filter(|(_, field, _)| !name.contains('*') || fits_pattern(ctx, field, asked));
+            let mut wanted: Vec<(_, Cow<'_, MappedField>, &str, Option<Value>)> =
+                known.map(|(builder, field, called)| (builder, Cow::Borrowed(field), called, None)).collect();
             // No pattern finds these.
             if let Some(constant) = mapper.constant(name)
                 && let Some(value) = constant.value()
             {
                 let field = MappedField::of_constant(&ctx.config, constant, mapper.source_field())?;
-                wanted.push((Cow::Owned(field), name, Some(value.into())));
+                wanted.push((&ctx.builder, Cow::Owned(field), name, Some(value.into())));
             }
-            for (field, called, constant) in wanted {
-                let planned = Planned::new(ctx, &field, asked, query, is_own, &of_words, &budget)?;
+            for (builder, field, called, constant) in wanted {
+                let planned = Planned::new(ctx, (builder, &field), asked, query, is_own, &of_words, &budget)?;
                 let planned = Planned { name: called.to_owned(), constant, ..planned };
                 if planned.style.is_ok() && planned.sought.is_empty() && asked.no_match == 0 {
                     continue;
@@ -286,7 +295,7 @@ fn fits_pattern(ctx: &QueryContext, field: &MappedField, asked: &Asked) -> bool 
 impl Planned {
     fn new(
         ctx: &QueryContext,
-        field: &MappedField,
+        (builder, field): (&Arc<QueryBuilder>, &MappedField),
         asked: &Asked,
         query: &ToMark,
         is_own: bool,
@@ -294,7 +303,7 @@ impl Planned {
         budget: &Budget,
     ) -> Result<Self> {
         let style = style(ctx, field, asked);
-        let mapper = ctx.builder.mapper();
+        let mapper = builder.mapper();
         let others = || asked.matched_fields.iter().filter_map(|name| mapper.mapped(name));
         let looked_at: Vec<&MappedField> = match &style {
             Err(_) => Vec::new(),
@@ -307,13 +316,11 @@ impl Planned {
             || option(ctx, field, "term_vector").contains("offsets");
         // Elsewhere, Elasticsearch looks into an index of the words that it
         // is to find, in which there are none that exclude a document.
-        let granted = Granted { matches: !is_own && !query.has_vectors, is_included: !has_offsets };
+        let granted = Granted { matches: !is_own && !query.by_words, is_included: !has_offsets };
         let by_clause = ctx.config.settings.get("highlight.weight_matches_mode.enabled");
         let by_clause = by_clause.is_none_or(|value| *value != Value::Bool(false) && *value != "false");
         let how = match style {
-            Ok(Style::Unified(_)) if asked.require_field_match && by_clause && !query.has_vectors => {
-                How::Whole
-            }
+            Ok(Style::Unified(_)) if asked.require_field_match && by_clause && !query.by_words => How::Whole,
             Ok(Style::Unified(_)) => How::Parts,
             _ => How::Words,
         };
@@ -322,17 +329,23 @@ impl Planned {
             if sought.iter().any(|(known, _)| known.name == looked_at.name) {
                 continue;
             }
-            let on = if asked.require_field_match { On::Field(looked_at) } else { On::Any(of_words) };
-            if let Some(found) = Sought::new(&*query.query, on, how, granted, budget)? {
+            let level = ctx.builder.level();
+            let (on, fields) = match asked.require_field_match {
+                true => (On::Field(looked_at), builder.level()),
+                false => (On::Any(of_words), level),
+            };
+            let levels = Levels { query: level, fields };
+            if let Some(found) = Sought::new(&*query.query, on, levels, how, granted, budget)? {
                 sought.push((looked_at.clone(), found));
             }
         }
         Ok(Self {
             name: field.name.clone(),
             field: field.clone(),
+            builder: builder.clone(),
             counts_twice: asked.matched_fields.iter().any(|name| **name == *field.name),
             sources: std::iter::once(field.source.as_str())
-                .chain(ctx.copied_to(&field.name))
+                .chain(ctx.copied_to(&field.source))
                 .map(str::to_owned)
                 .collect(),
             constant: None,
@@ -444,7 +457,7 @@ impl Text<'_> {
         let ahead = last.saturating_add(LOOK_AHEAD);
         let space = |(at, c): (usize, char)| (at >= ahead && c.is_whitespace()).then_some(at);
         let end = if ahead < text.len() { text.char_indices().find_map(space) } else { None };
-        let mut words = self.ctx.builder.spans_of_index(field, None, &text[..end.unwrap_or(text.len())]);
+        let mut words = self.planned.builder.spans_of_index(field, None, &text[..end.unwrap_or(text.len())]);
         words.retain(|Span { range, .. }| {
             // An empty value may be a word.
             (range.start < range.end || text.is_empty())

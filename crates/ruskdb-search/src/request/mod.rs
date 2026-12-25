@@ -15,6 +15,7 @@ use ruskdb_common::{Error, Problem, Result};
 use ruskdb_script::Asked;
 use serde_json::{Map, Value};
 
+pub(crate) use options::MAX_INNER_HITS;
 pub(crate) use options::script;
 pub use options::{
     Collapse, FieldAsked, InnerHits, PointInTime, Rescore, Rescorer, ScoreMode, ScriptField, Slice,
@@ -26,7 +27,7 @@ pub use parse::time_value;
 pub use retriever::Retriever;
 pub(crate) use retriever::{Action, Diversify, Fusion, Pin, Source, Step, window};
 pub use ruskdb_common::SourceFilter;
-pub use sort::{Missing, Mode, NumericType, ScriptKind, SortDistance, SortKey, SortScript};
+pub use sort::{Missing, Mode, NestedSort, NumericType, ScriptKind, SortDistance, SortKey, SortScript};
 
 use crate::knn::Knn;
 use parse::{flag, float, int, parsing, token, unknown_key};
@@ -88,7 +89,8 @@ pub struct SearchRequest {
     /// those.
     pub retriever: Option<Arc<Retriever>>,
     /// The query by which another search has found what `knn` knows already:
-    /// its words are marked, and its scores explained.
+    /// its words are marked, its nested objects shown, and its scores
+    /// explained.
     pub found_by: Option<Value>,
     /// What a `knn` clause goes by that does not say how many documents it
     /// wants, if that is not `size`.
@@ -362,6 +364,21 @@ impl SearchRequest {
         if self.slice.is_some() && self.point_in_time.is_none() && self.scroll.is_none() {
             wrong.push("[slice] can only be used with [scroll] or [point-in-time] requests".into());
         }
+    }
+
+    /// The query that others have found the documents by, if there is more to
+    /// tell of it than what it marks.
+    pub(crate) fn told_by(&self) -> Option<&Value> {
+        fn shows_objects(dsl: &Value) -> bool {
+            match dsl {
+                Value::Object(clause) => {
+                    clause.iter().any(|(key, dsl)| key == "inner_hits" || shows_objects(dsl))
+                }
+                Value::Array(clauses) => clauses.iter().any(shows_objects),
+                _ => false,
+            }
+        }
+        self.found_by.as_ref().filter(|dsl| self.explain || shows_objects(dsl))
     }
 
     /// True when the query matches every document.

@@ -31,9 +31,9 @@ impl SearchService {
         }
         let planned = request.plan(&ctx.builder)?;
         let opened = AtomicUsize::new(0);
-        let schema = ctx.builder.mapper().schema();
+        let mapper = ctx.builder.mapper();
         let open: Vec<_> =
-            manifest.splits.iter().map(|split| self.reader(index, split, schema, &opened)).collect();
+            manifest.splits.iter().map(|split| self.reader(index, split, mapper, &opened)).collect();
         let concurrency = self.inner.config.split_concurrency.max(1);
         let open: Vec<OpenSplit> = futures::stream::iter(open).buffered(concurrency).try_collect().await?;
         let (_core, _fetch);

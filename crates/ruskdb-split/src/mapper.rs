@@ -1,6 +1,7 @@
 //! Turns an index mapping into a tantivy schema, and says how each field is
 //! indexed and queried.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Bound;
 use std::sync::Arc;
@@ -27,6 +28,7 @@ use crate::features::FeatureField;
 use crate::flattened::{Flat, with_keys};
 use crate::infer::{as_problem, check_templates};
 use crate::left_out::{LeftOut, left_out, with_vectors};
+use crate::nested::Level;
 use crate::numbers::{IGNORED_FIELD, PLACE_FIELD, ROUTING_FIELD};
 use crate::runtime::{Defined, Definition, FieldScript, Lookup, RuntimeField, calculation, define};
 use crate::scripted::Calculated;
@@ -323,6 +325,7 @@ pub struct DocMapper {
     format: u32,
     mode: IndexMode,
     pub(crate) tree: Arc<Tree>,
+    pub(crate) levels: Arc<Vec<Level>>,
     pub(crate) series: Option<Arc<Series>>,
 }
 
@@ -444,7 +447,7 @@ fn not_yet(name: &str, what: String) -> Error {
 /// Builds the fields of a schema.
 struct Fields<'a> {
     config: &'a IndexConfig,
-    registry: Registry,
+    registry: Arc<Registry>,
     tokenizers: TokenizerManager,
     builder: SchemaBuilder,
     fields: Vec<MappedField>,
@@ -797,6 +800,30 @@ fn value_gap(mapping: &FieldMapping) -> usize {
 impl DocMapper {
     pub fn new(config: &IndexConfig) -> Result<Self> {
         config.validate()?;
+        let registry = Arc::new(if config.can_grow() {
+            Registry::new(&config.analysis)
+        } else {
+            Registry::of_older(&config.analysis)
+        }?);
+        let levels = Level::all(config, &registry)?;
+        let mut mapper = match config.mapping.of_documents() {
+            Cow::Borrowed(_) => Self::of_level(config, registry)?,
+            Cow::Owned(mapping) => {
+                let documents = Self::of_level(&IndexConfig { mapping, ..config.clone() }, registry)?;
+                let leaves = config.mapping.leaves();
+                let constants = leaves.iter().filter_map(|leaf| ConstantField::new(leaf).transpose());
+                let others = Arc::new(config.mapping.other_names().into_iter().collect());
+                Self { constants: Arc::new(constants.collect::<Result<_>>()?), others, ..documents }
+            }
+        };
+        mapper.tree = Arc::new(Tree::new(config, &mapper, &levels)?);
+        mapper.levels = Arc::new(levels.iter().map(|level| level.known_to(&mapper)).collect());
+        Ok(mapper)
+    }
+
+    /// For the documents, or the objects of a nested field, that have just
+    /// what the mapping in `config` says.
+    pub(crate) fn of_level(config: &IndexConfig, registry: Arc<Registry>) -> Result<Self> {
         let mut builder = Schema::builder();
         let grows = config.can_grow();
         let id = builder.add_text_field(ID_FIELD, if grows { whole() | STORED } else { STRING | STORED });
@@ -831,11 +858,7 @@ impl DocMapper {
         }
         let mut fields = Fields {
             config,
-            registry: if grows {
-                Registry::new(&config.analysis)
-            } else {
-                Registry::of_older(&config.analysis)
-            }?,
+            registry,
             tokenizers: TokenizerManager::default(),
             builder,
             fields: Vec::with_capacity(leaves.len()),
@@ -882,7 +905,8 @@ impl DocMapper {
             source,
             system,
             doc_count,
-            tree: Arc::new(Tree::new(config, &fields, &vectors, &constants, &features)?),
+            tree: Arc::default(),
+            levels: Arc::default(),
             calculated: Calculated::new(&config.name, &fields).map(Arc::new),
             fields: Arc::new(fields),
             names: Arc::new(names),
@@ -896,7 +920,7 @@ impl DocMapper {
             timestamp,
             required_time,
             tokenizers,
-            registry: Arc::new(registry),
+            registry,
             format: config.format,
             mode: config.mode(),
             routing: Routing::of(config),
@@ -920,11 +944,35 @@ impl DocMapper {
         }
         config.mapping.check_timestamp()?;
         config.mapping.check_other_names()?;
+        config.mapping.check_scopes()?;
         Self::new(config).and_then(|_| check_templates(config)).map_err(|cause| {
             let cause = as_problem(cause);
             let reason = format!("Failed to parse mapping: {}", cause.reason);
             Problem::bad("mapper_parsing_exception", reason).because(cause).into()
         })
+    }
+
+    /// The nested objects, each level after the one around it.
+    pub fn levels(&self) -> &[Level] {
+        &self.levels
+    }
+
+    /// The objects at a nested path.
+    pub fn level(&self, path: &str) -> Option<&Level> {
+        self.levels.iter().find(|level| &*level.path == path)
+    }
+
+    /// The innermost nested objects that what is at `path` is in, or that are
+    /// there.
+    pub fn level_around(&self, path: &str) -> Option<&Level> {
+        self.levels.iter().filter(|level| level.has(path)).max_by_key(|level| level.path.len())
+    }
+
+    /// Fields of the schema and of those of nested objects. More of them tell
+    /// a later mapper of an index from an earlier one.
+    pub fn num_fields(&self) -> usize {
+        let nested = self.levels.iter().map(|level| level.mapper.schema.num_fields());
+        self.schema.num_fields() + nested.sum::<usize>() + self.levels.len()
     }
 
     /// The same with the runtime fields that a request brings along.
@@ -944,7 +992,23 @@ impl DocMapper {
             runtime.remove(&name);
             lookups.insert(name, lookup);
         }
-        Ok(Self { runtime: Arc::new(runtime), lookups: Arc::new(lookups), ..self.clone() })
+        let mut new = Self { runtime: Arc::new(runtime), lookups: Arc::new(lookups), ..self.clone() };
+        new.levels = Arc::new(self.levels.iter().map(|level| level.known_to(&new)).collect());
+        Ok(new)
+    }
+
+    /// The same for nested objects of these documents. What documents are asked
+    /// by has no level: the names that fields go by, runtime fields, and values
+    /// that the mapping has.
+    pub(crate) fn known_to(&self, documents: &Self) -> Self {
+        Self {
+            runtime: documents.runtime.clone(),
+            lookups: documents.lookups.clone(),
+            others: documents.others.clone(),
+            constants: documents.constants.clone(),
+            levels: Arc::default(),
+            ..self.clone()
+        }
     }
 
     /// Refuses a mapping that documents have made grow if it cannot work.
@@ -1027,6 +1091,12 @@ impl DocMapper {
     /// All of those.
     pub fn lookups(&self) -> impl Iterator<Item = (&String, &Arc<Lookup>)> {
         self.lookups.iter()
+    }
+
+    /// The fields of the schema that the values of a field go to.
+    pub(crate) fn columns_of(&self, field: &MappedField) -> impl Iterator<Item = Field> + use<> {
+        let with_keys = self.with_keys.get(&field.name).map(|holder| holder.field);
+        [Some(field.field), field.upper, with_keys].into_iter().flatten()
     }
 
     /// A field of vectors.

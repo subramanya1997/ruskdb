@@ -213,6 +213,14 @@ pub(crate) fn check(config: &IndexConfig) -> Result<()> {
     if leaves.iter().filter(|leaf| is_dimension(leaf.field)).count() as u64 > most {
         return Err(Error::invalid(format!("Limit of total dimension fields [{most}] has been exceeded")));
     }
+    let nested = config.mapping.nested();
+    let is_inside = |path: &str| {
+        nested.iter().any(|nested| path.strip_prefix(&*nested.path).is_some_and(|rest| rest.starts_with('.')))
+    };
+    if let Some(leaf) = leaves.iter().find(|leaf| is_dimension(leaf.field) && is_inside(&leaf.path)) {
+        let reason = format!("time_series_dimension can't be configured in nested field [{}]", leaf.path);
+        return Err(Error::invalid(reason));
+    }
     let Mapping { options, .. } = &config.mapping;
     let says = |name: &str, option: &str| options.get(name).and_then(|options| options.get(option));
     if config.mode() != IndexMode::Standard {
@@ -788,6 +796,21 @@ mod tests {
     }
 
     #[test]
+    fn nested_objects_do_not_say_what_a_document_is() {
+        let inner = json!({ "@timestamp": { "type": "date" }, "q": { "type": "long" } });
+        let mapper = mapper(
+            json!({ "routing_path": ["a"] }),
+            json!({ "n": { "type": "nested", "properties": inner }, "a": dimension("keyword") }),
+        );
+        let of = |n: &str| format!(r#"{{"@timestamp":"2021-04-28T01:00:00Z","a":"x","n":{n}}}"#);
+        let raw = of(r#"[{"@timestamp":"1999-01-01","q":1},{"@timestamp":"2099-01-01","q":2}]"#);
+        let built = build(&mapper, "", &raw).unwrap();
+        assert_eq!(built.objects[0].docs.len(), 2);
+        assert_eq!(built.identity, Some(identity(&mapper, &of("null"))));
+        assert_eq!(built.times, build(&mapper, "", &of("[]")).unwrap().times);
+    }
+
+    #[test]
     fn mappings_and_settings_have_to_fit() {
         let refused = |settings: Value, properties: Value| {
             DocMapper::check(&config(settings, properties)).err().map(|e| e.to_string()).unwrap_or_default()
@@ -820,6 +843,13 @@ mod tests {
                 json!({ "routing_path": "a", "mapping.dimension_fields.limit": 1 }),
                 json!({ "a": dimension("long"), "b": dimension("long") }),
                 "Limit of total dimension fields [1] has been exceeded",
+            ),
+            (
+                by_a(),
+                json!({ "a": dimension("ip"), "n": { "type": "nested", "properties": {
+                    "o": { "properties": { "k": dimension("long") } },
+                } } }),
+                "can't be configured in nested field [n.o.k]",
             ),
         ] {
             let found = refused(settings, properties);

@@ -696,6 +696,9 @@ async fn fields_and_what_can_be_done_with_them() {
     };
     assert_eq!(own("empty").await, "_index _index_mode");
     assert_eq!(own("b").await, "_id _index _index_mode _seq_no _source _version");
+    api.create("waits", json!({ "c": { "type": "constant_keyword" }, "k": { "type": "keyword" } })).await;
+    let path = "/waits/_field_caps?fields=*&include_empty_fields=false&filters=-metadata";
+    assert_eq!(names(&api.ok("GET", path, Value::Null).await), ["c"]);
     let filter = |from: Value| json!({ "index_filter": { "range": { "o.n": { "gte": from } } } });
     let of = |from: Value| api.ok("POST", "/a,b/_field_caps?fields=t", filter(from));
     assert_eq!(of(json!(5)).await["indices"], json!(["a"]));

@@ -112,6 +112,14 @@ pub(crate) enum On<'a> {
     Any(&'a HashSet<Field>),
 }
 
+/// The nested objects that a query and the fields to go by are about, by the
+/// number of their level. `None` for documents.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Levels {
+    pub query: Option<usize>,
+    pub fields: Option<usize>,
+}
+
 /// What counts as a match.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum How {
@@ -242,11 +250,12 @@ impl Sought {
     pub fn new(
         query: &dyn Query,
         on: On<'_>,
+        levels: Levels,
         how: How,
         granted: Granted,
         budget: &Budget,
     ) -> Result<Option<Self>> {
-        let mut making = Making::new(on, how, granted.is_included);
+        let mut making = Making::new(on, levels, how, granted.is_included);
         let root = making.node(query, None, 1.0, granted.matches);
         let Making { numbers, word_weights, leaf_weights, tests, clauses, .. } = making;
         budget.charge(clauses)?;

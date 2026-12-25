@@ -7,9 +7,10 @@ use tantivy::Term;
 use tantivy::query::{AllQuery, BooleanQuery, EmptyQuery, Occur, PhraseQuery, Query, TermQuery};
 use tantivy::schema::{Field, Type};
 
-use super::{How, Leaf, Looks, Node, Numbers, On, Several, Test};
+use super::{How, Leaf, Levels, Looks, Node, Numbers, On, Several, Test};
 use crate::fuzzy::{Blended, Near, ScoredFuzzyQuery};
 use crate::phrase::PrunedPhraseQuery;
+use crate::query::NestedQuery;
 use crate::query::compound::DemotingQuery;
 use crate::query::compound::as_asked;
 use crate::query::constant::ConstantQuery;
@@ -25,12 +26,16 @@ use crate::query::same_word::SameWordQuery;
 use crate::query::scripts::ScriptScoreQuery;
 use crate::query::shingles::{ShingledPhrase, ShingledQuery, ShingledWord};
 use crate::query::similarity::FieldQuery;
-use crate::query::telling::{BegunQuery, BestOf, Boosted, Named};
+use crate::query::telling::{Bare, BegunQuery, BestOf, Boosted, Named};
 use crate::query::typed_shingles::Shingles;
 use crate::term::CachedTermQuery;
 
 pub(super) struct Making<'a> {
     on: On<'a>,
+    levels: Levels,
+    /// The nested objects that the clause at hand is about. `None` for the
+    /// documents.
+    level: Option<usize>,
     how: How,
     /// Whether scores do not count here.
     filters: bool,
@@ -46,9 +51,11 @@ pub(super) struct Making<'a> {
 }
 
 impl<'a> Making<'a> {
-    pub fn new(on: On<'a>, how: How, is_included: bool) -> Self {
+    pub fn new(on: On<'a>, levels: Levels, how: How, is_included: bool) -> Self {
         Self {
             on,
+            levels,
+            level: levels.query,
             how,
             filters: false,
             is_scored: false,
@@ -66,7 +73,7 @@ impl<'a> Making<'a> {
         self.clauses += 1;
         if let Some(named) = query.downcast_ref::<Named>() {
             if matches!(self.on, On::Field(field) if *field.name != *named.name) {
-                return elsewhere(query, known);
+                return self.elsewhere(query, known);
             }
             if let Some(words) = &named.words {
                 let test = self.test(words);
@@ -106,29 +113,37 @@ impl<'a> Making<'a> {
             let clauses = query.clauses().iter().map(as_asked).collect();
             return match self.several(clauses, least, false, named, weight, known) {
                 Some(node) => node,
-                None => elsewhere(query, known),
+                None => self.elsewhere(query, known),
             };
         }
         if let Some(best) = query.downcast_ref::<BestOf>() {
             let clauses = best.each().map(|clause| (Occur::Should, clause)).collect();
             return match self.within(false, |making| making.several(clauses, 1, true, named, weight, known)) {
                 Some(node) => node,
-                None => elsewhere(query, known),
+                None => self.elsewhere(query, known),
             };
+        }
+        if let Some(nested) = query.downcast_ref::<NestedQuery>() {
+            return self
+                .inside(Some(nested.level), |making| making.node(&*nested.objects, None, weight, known));
+        }
+        if let Some(bare) = query.downcast_ref::<Bare>() {
+            return self.inside(bare.level, |making| making.node(&*bare.inner, None, weight, known));
         }
         if let Some(covering) = query.downcast_ref::<CoveringQuery>() {
             // How many it takes is up to the document, but what counts is each.
             let clauses = covering.each().map(|clause| (Occur::Should, clause)).collect();
-            return match self.several(clauses, 1, false, named, weight, known) {
+            return match self.within(false, |making| making.several(clauses, 1, false, named, weight, known))
+            {
                 Some(node) => node,
-                None => elsewhere(query, known),
+                None => self.elsewhere(query, known),
             };
         }
         if let Some(shingles) = query.downcast_ref::<PositionalQuery<Shingles>>().map(PositionalQuery::shape)
         {
             return match self.shingles(shingles, named.is_some(), weight, known) {
                 Some(node) => node,
-                None => elsewhere(query, known),
+                None => self.elsewhere(query, known),
             };
         }
         if query.is::<AllQuery>() {
@@ -139,7 +154,7 @@ impl<'a> Making<'a> {
         }
         match self.looks(query, named.is_some()).filter(|looks| !self.is_apart(looks)) {
             Some(looks) => self.marked(looks, weight),
-            None => elsewhere(query, known),
+            None => self.elsewhere(query, known),
         }
     }
 
@@ -218,6 +233,27 @@ impl<'a> Making<'a> {
         out
     }
 
+    /// Goes into a clause about nested objects.
+    fn inside<T>(&mut self, level: Option<usize>, work: impl FnOnce(&mut Self) -> T) -> T {
+        let before = std::mem::replace(&mut self.level, level);
+        let out = work(self);
+        self.level = before;
+        out
+    }
+
+    /// A clause with nothing to mark, which is only kept if somebody may want
+    /// to know whether it matches.
+    fn elsewhere(&self, query: &dyn Query, known: bool) -> Node {
+        if known || self.how != How::Whole {
+            return Node::Always;
+        }
+        // No document matches what is about the objects in it.
+        if self.level != self.levels.query {
+            return Node::Never;
+        }
+        Node::Elsewhere(query.box_clone().into())
+    }
+
     /// Whether this is about words that were only begun, for which a field
     /// that is searched as one types has a field of its own.
     fn is_apart(&self, looks: &Looks) -> bool {
@@ -262,7 +298,7 @@ impl<'a> Making<'a> {
         for (occur, clause) in clauses {
             match occur {
                 Occur::Should if is_idle => {}
-                Occur::MustNot if known || self.is_included => {}
+                Occur::MustNot if known || self.is_included || self.level != self.levels.query => {}
                 Occur::MustNot => out.not.push(clause.box_clone().into()),
                 Occur::Must => match self.node(clause, named, weight, known) {
                     Node::Always => {}
@@ -291,11 +327,15 @@ impl<'a> Making<'a> {
         Some(Node::Several(out))
     }
 
-    fn is_on(&self, asked: Field, named: bool) -> bool {
+    /// Whether a clause on `field` counts. Its number means another field for
+    /// other nested objects.
+    fn is_on(&self, field: Field, named: bool) -> bool {
+        let is_here = self.level == self.levels.fields;
         match self.on {
             // What is indexed says nothing about a runtime field of the name.
-            On::Field(field) => field.runtime.is_none() && (named || field.field == asked),
-            On::Any(fields) => fields.contains(&asked),
+            On::Field(on) => on.runtime.is_none() && (named || is_here && on.field == field),
+            On::Any(fields) if is_here => fields.contains(&field),
+            On::Any(_) => named,
         }
     }
 
@@ -431,10 +471,4 @@ impl<'a> Making<'a> {
 /// Whether it is about words with a beginning.
 fn is_begun(test: &Test) -> bool {
     matches!(test, Test::Near(near) if near.is_prefix())
-}
-
-/// A clause with nothing to mark, which is only kept if somebody may want to
-/// know whether it matches.
-fn elsewhere(query: &dyn Query, known: bool) -> Node {
-    if known { Node::Always } else { Node::Elsewhere(query.box_clone().into()) }
 }

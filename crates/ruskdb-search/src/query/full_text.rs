@@ -881,7 +881,7 @@ impl Building<'_> {
                 _ => self.match_field(name, value, &matching),
             };
             let lenient = matching.lenient && (asked || !lacks_positions(&query));
-            let query = or_nothing(lenient, query)?;
+            let query = self.of_documents(name, or_nothing(lenient, query)?);
             everything &= query.is::<AllQuery>();
             let query = if fields.len() > 1 { everything_scored(query) } else { query };
             let query = self.on(name, || None, query);

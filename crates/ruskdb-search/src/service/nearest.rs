@@ -143,9 +143,8 @@ impl Hunt<'_> {
             return Ok(Tally::default());
         }
         let (service, ctx) = (self.service, self.ctx.clone());
-        let schema = ctx.builder.mapper().schema();
         let index = &self.part.manifest.config.name;
-        let open = service.reader(index, &split, schema, &AtomicUsize::new(0)).await?;
+        let open = service.reader(index, &split, ctx.builder.mapper(), &AtomicUsize::new(0)).await?;
         if open.directory.is_local() {
             let work = move || Tally::of(open.stats.split(), ctx.builder.mapper(), &ask, None);
             return service.compute(work).await?;
@@ -238,9 +237,9 @@ impl Hunt<'_> {
         let mut splits: Vec<(u32, SplitMeta)> = (0..).zip(manifest.splits.iter().cloned()).collect();
         splits.retain(|(_, split)| overlaps(split.time_range, filter.bounds));
         if filter.together.is_needed() {
-            let schema = ctx.builder.mapper().schema();
+            let mapper = ctx.builder.mapper();
             let (index, opened) = (&manifest.config.name, AtomicUsize::new(0));
-            let opening = splits.iter().map(|(_, split)| service.reader(index, split, schema, &opened));
+            let opening = splits.iter().map(|(_, split)| service.reader(index, split, mapper, &opened));
             let open: Vec<OpenSplit> = futures::stream::iter(opening.collect::<Vec<_>>())
                 .buffered(concurrency)
                 .try_collect()
@@ -248,7 +247,7 @@ impl Hunt<'_> {
             let is_local = open.iter().all(|open| open.directory.is_local());
             let pool = if is_local { &service.inner.pool } else { &service.inner.io_pool };
             let open = open.iter().map(|open| open.stats.split().clone()).collect();
-            filter.together.open(open, Vec::new(), pool.clone(), mishap.clone());
+            service.open_together(&filter.together, open, Vec::new(), pool, mishap).await?;
         }
         let mut effort = Effort { planning: started.elapsed(), ..Effort::default() };
         let started = Instant::now();
@@ -320,9 +319,9 @@ impl Chase {
         if self.is_late() {
             return Ok(Opened::default());
         }
-        let schema = self.ctx.builder.mapper().schema();
+        let mapper = self.ctx.builder.mapper();
         let started = Instant::now();
-        let open: OpenSplit = self.service.reader(&self.index, split, schema, &AtomicUsize::new(0)).await?;
+        let open: OpenSplit = self.service.reader(&self.index, split, mapper, &AtomicUsize::new(0)).await?;
         let mut effort = Effort { opening: started.elapsed(), splits: 1, ..Effort::default() };
         let id = split.id.clone();
         let chase = self.clone();
@@ -337,7 +336,7 @@ impl Chase {
             let is_local = open.directory.is_local();
             let filter = chase.filter.as_deref();
             if let Some(filter) = filter {
-                chase.service.warm(&open, &id, filter);
+                chase.service.warm(&open, &open.searcher, &id, filter);
             }
             let size = if is_local { UNIT } else { REMOTE_UNIT };
             let started = Instant::now();
@@ -413,8 +412,9 @@ impl SearchService {
                 for (part, out) in out.iter_mut().enumerate() {
                     let Ok(sections) = out else { continue };
                     sections.found.push(known.nearest[part].clone());
-                    // The scores to explain go by all splits.
-                    sections.only = (alone && !request.explain).then(|| known.splits[part].clone());
+                    // The scores to tell of go by all splits.
+                    let alone = alone && request.told_by().is_none();
+                    sections.only = alone.then(|| known.splits[part].clone());
                     let named = known.named.iter().map(|(name, found)| (name.clone(), found[part].clone()));
                     sections.named.extend(named);
                 }

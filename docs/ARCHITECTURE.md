@@ -495,6 +495,7 @@ One object per split:
 ```
 [ tantivy segment files, concatenated ]
 [ files of vectors, if there are any ]
+[ files of nested objects, if there are any ]
 [ hotcache: the bytes tantivy reads on open (footers, term dictionary index, fast field headers) ]
 [ footer: file name -> byte range, hotcache range, format version ]
 [ footer length: u64 ]
@@ -832,6 +833,64 @@ as it was parsed for indexing.
 
 `_source.mode` in a mapping has no effect but a warning, as in Elasticsearch
 9.
+
+### Nested objects
+
+An order with line items has to be found by one item that costs less than 5
+and is red, not by a cheap item and a red one. That is what `nested` fields
+are for: their objects are indexed one by one. `nested/` in `ruskdb-split`
+writes and merges them, `nested/` in `ruskdb-search` searches them.
+
+The objects at one path make up a **level**: a tantivy index with a schema of
+its own, in the same split object as the documents. For each segment of the
+documents a level has one with their objects, in the order of the documents,
+and a small file that says where those of each document begin. Objects within
+objects are a level below that one, in the same way. The index of the
+documents stays what it is without such fields, and a split without such
+objects has no files for them. An index whose mapping has no `nested` field
+does nothing of all this.
+
+- **Searching.** A `nested` query runs in the index of its level and turns the
+  objects it finds into documents, moving forward through both. As a clause
+  of a `bool` with a filter it only looks at the objects of documents that
+  the filter leaves. `score_mode`, `ignore_unmapped` and `inner_hits` work as
+  in Elasticsearch, also for objects within objects. Scores go by the objects
+  of all splits that are searched, as those of documents go by all documents,
+  so how documents are spread over splits makes no difference.
+- **Aggregating and sorting.** `nested` and `reverse_nested` move between
+  documents and their objects in the same way, with other aggregations below
+  them. `sort` takes `nested` with `path`, `filter`, `max_children` and a
+  `nested` within.
+- **Changing.** Objects come and go with their document. A deleted document
+  only leaves a mark, as always, and its objects are dropped by the next
+  merge. A merge joins the segments of a level as those of the documents were
+  joined.
+- **Names.** An `alias` stands for a field of the same objects as itself,
+  never for one of other objects or of the document. What only the mapping
+  knows has no level: a `constant_keyword` field has its value in every
+  document and every object, wherever it is declared, and so do runtime
+  fields. In an object with `subobjects: false` nested objects keep a name
+  with dots, and the fields in them their own rules.
+- **Limits.** `index.mapping.nested_fields.limit` and
+  `index.mapping.nested_objects.limit` hold as in Elasticsearch.
+
+What is different from Elasticsearch:
+
+- For nested objects, `dense_vector`, `significant_text`, `collapse` in
+  `inner_hits` and `explain` in `top_hits` are refused. So is a
+  document whose objects have a new field with a list of 128 or more floats,
+  which would become a `dense_vector`.
+- Inner hits cannot be sorted by a field of the document around them, nor
+  documents by a `constant_keyword` field with `nested`.
+- In the hits themselves, words of objects are marked wherever they are in the
+  document, each by itself, whether or not the object matches. That is so in
+  Elasticsearch, too, but it marks nothing in fields with `term_vector`. In
+  `inner_hits` only what matches is marked.
+- Fields of features (`sparse_vector`, `rank_feature`, `rank_features`) cannot
+  be in objects with `include_in_parent` or `include_in_root`.
+- Objects do not count as documents in `_stats` and `_cat/indices`.
+- A split from before the mapping had the field has no such objects, until the
+  documents are written again.
 
 ### Time series
 
@@ -1351,15 +1410,17 @@ What is different from Elasticsearch:
   they score 0 and not 1, and over a `standard` without a query it works.
 - What is accepted there without an effect is refused: `min_score` of `knn`,
   `rescorer`, `diversify` and `pinned`.
+- With pinned documents the `inner_hits` of `nested` queries are shown as with
+  all others. There they are left out.
 - `rrf` and `linear` follow what is documented. They need a licence there, so
   they could not be held against each other. Not documented is that documents
   with the same score come in the order of their places in the index, that all
   get 1 from `minmax` if they have the same score, and how errors are worded.
   There are no `semantic_text` fields, so a `query` is only about words.
-- Not supported yet, and refused: `indices_boost` and `inner_hits` with
-  retrievers that work on lists, `query_vector_builder` of `diversify`,
-  `pinned` with the lowest score first, and retrievers in requests that change
-  documents by a query.
+- Not supported yet, and refused: `indices_boost` and the `inner_hits` of
+  `collapse` with retrievers that work on lists, `query_vector_builder` of
+  `diversify`, `pinned` with the lowest score first, and retrievers in requests
+  that change documents by a query.
 - Errors say the same with other words, without the line and the column.
 
 ## Performance levers

@@ -368,7 +368,7 @@ async fn merged_splits_keep_segments_near_the_target_size() {
     let object = cluster.storage.get(&key).await.unwrap().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let target = ruskdb_split::ScratchDirectory::open(dir.path()).unwrap();
-    let meta = ruskdb_split::unpack_split(&object, manifest.splits[0].footer_offset, &target).unwrap();
+    let meta = ruskdb_split::unpack_split(&object, manifest.splits[0].footer_offset, &target).unwrap().meta;
     let meta: serde_json::Value = serde_json::from_slice(&meta).unwrap();
     let sizes: Vec<u64> =
         meta["segments"].as_array().unwrap().iter().map(|s| s["max_doc"].as_u64().unwrap()).collect();

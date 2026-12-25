@@ -625,3 +625,117 @@ async fn keywords_count_each_value_once() {
         }
     }
 }
+
+/// Orders with some of the documents as their items, which are in groups
+/// of two where they are `packed`.
+fn orders(docs: &[Value]) -> Vec<Value> {
+    let item = |doc: &Value| {
+        let mut item = doc.clone();
+        item.as_object_mut().unwrap().remove("_id");
+        item
+    };
+    let packed = |docs: &[Value]| json!({ "in": docs.iter().map(item).collect::<Vec<_>>() });
+    let order = |(i, docs): (usize, &[Value])| {
+        let (items, packs) = docs.split_at(docs.len() / 2);
+        json!({
+            "_id": i.to_string(), "title": docs[0]["title"],
+            "items": items.iter().map(item).collect::<Vec<_>>(),
+            "packs": packs.chunks(2).map(packed).collect::<Vec<_>>(),
+        })
+    };
+    docs.chunks(6).enumerate().map(order).collect()
+}
+
+fn fields_of_orders() -> Value {
+    json!({
+        "title": { "type": "text" },
+        "items": { "type": "nested", "properties": fields() },
+        "packs": { "type": "nested", "properties": { "in": { "type": "nested", "properties": fields() } } },
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn objects_are_scored_and_chosen_among_those_of_all_splits() {
+    let docs = orders(&by_topic(360));
+    let cluster = TestCluster::new();
+    index(&cluster, "whole", &fields_of_orders(), &[&docs]).await;
+    let mut parts: Vec<&[Value]> = docs.chunks(9).collect();
+    // One that knows of no objects.
+    let without = [json!({ "_id": "none" })];
+    parts.insert(2, &without);
+    index(&cluster, "parts", &fields_of_orders(), &parts).await;
+
+    let nested = |path: &str, query: Value| {
+        json!({ "nested": {
+        "path": path, "query": query, "score_mode": "max", "inner_hits": { "size": 2 },
+    } })
+    };
+    let near = json!({ "value": "glov", "fuzziness": 2, "max_expansions": 1 });
+    let near = |field: &str| json!({ "fuzzy": { field: near } });
+    let mut queries = vec![
+        nested("items", json!({ "match": { "items.title": "copper pipe" } })),
+        nested("items", json!({ "match_phrase": { "items.title": "copper pipe" } })),
+        nested("items", json!({ "term": { "items.brand": "ajax" } })),
+        nested(
+            "items",
+            json!({ "match": { "items.title": { "query": "valvs glov", "fuzziness": "AUTO" } } }),
+        ),
+        nested("items", near("items.title")),
+        nested("packs.in", json!({ "match": { "packs.in.about": "nitrile glove" } })),
+        nested("packs", nested("packs.in", json!({ "match": { "packs.in.title": "copper pipe" } }))),
+        json!({ "bool": {
+            "must": [{ "match": { "title": "copper pipe" } }],
+            "should": [nested("items", json!({ "match": { "items.title": "copper pipe" } }))],
+        } }),
+    ];
+    for mode in ["avg", "sum", "min", "none"] {
+        let mut query = queries[0].clone();
+        query["nested"]["score_mode"] = json!(mode);
+        queries.push(query);
+    }
+    // The scores of the objects that are shown, in all of the sections.
+    fn inner(value: &Value, scores: &mut Vec<Value>) {
+        let Some(sections) = value["inner_hits"].as_object() else { return };
+        for hit in sections.values().flat_map(|section| section["hits"]["hits"].as_array().unwrap()) {
+            scores.push(json!([hit["_nested"], hit["_score"]]));
+            inner(hit, scores);
+        }
+    }
+    let shown = |response: &SearchResponse| {
+        let mut scores = Vec::new();
+        for hit in &response.hits {
+            inner(&serde_json::to_value(hit).unwrap(), &mut scores);
+        }
+        scores
+    };
+    for _ in 0..2 {
+        for query in &queries {
+            let body = json!({ "query": query, "size": 30 });
+            let expected = cluster.search("whole", body.clone()).await.unwrap();
+            let got = cluster.search("parts", body.clone()).await.unwrap();
+            assert!(expected.total > 3, "{body}");
+            assert_eq!(found(&got), found(&expected), "{body}");
+            assert_eq!(shown(&got), shown(&expected), "{body}");
+            assert!(shown(&got).len() > 3, "{body}");
+        }
+        let first = near("items.title");
+        let sort = json!({ "nested": { "path": "items", "filter": first }, "missing": "_last" });
+        let body = json!({ "size": 0, "aggs": { "items": { "nested": { "path": "items" }, "aggs": {
+            "near": { "filter": first }, "orders": { "reverse_nested": {}, "aggs": {
+                "near": { "filter": { "nested": { "path": "items", "query": first } } },
+            } },
+        } } } });
+        let expected = cluster.search("whole", body.clone()).await.unwrap().aggregations.unwrap();
+        assert!(expected["items"]["near"]["doc_count"].as_u64().unwrap() > 3, "{expected}");
+        assert_eq!(cluster.search("parts", body).await.unwrap().aggregations.unwrap(), expected);
+        let body = json!({ "size": 80, "sort": [{ "items.brand": sort }, { "_doc": "asc" }] });
+        let order = async |index| {
+            let response = cluster.search(index, body.clone()).await.unwrap();
+            let brand = |hit: &ruskdb_search::Hit| (hit.id.clone(), hit.sort[0].clone());
+            response.hits.iter().map(brand).filter(|(id, _)| id != "none").collect::<Vec<_>>()
+        };
+        assert_eq!(order("parts").await, order("whole").await);
+        // Merged into one split it is still the same.
+        cluster.ingest.force_merge("parts").await.unwrap();
+    }
+}

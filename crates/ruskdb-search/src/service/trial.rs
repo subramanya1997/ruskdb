@@ -134,6 +134,10 @@ fn score(
         Stop::Request(error) => error,
         Stop::Index(problem) => problem.into(),
     })?;
+    // There is only the document itself here.
+    if !built.nested.is_empty() {
+        return Err(Error::invalid("[nested] queries are not supported yet where a script is tried out"));
+    }
     let scoring = EnableScoring::enabled_from_searcher(searcher);
     let script = script.about(&*built.query, scoring).map_err(failed)?;
     let mut scorer =
