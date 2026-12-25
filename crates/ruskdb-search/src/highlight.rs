@@ -10,7 +10,7 @@ use ruskdb_common::{Error, FieldType, Kind, Result};
 use ruskdb_split::MappedField;
 use serde_json::{Map, Value};
 
-use crate::fetch::Document;
+use crate::fetch::Held;
 use crate::query::{Fuzziness, QueryBuilder, field_and_body, scalar_text, single_entry};
 
 const DEFAULT_FRAGMENT_SIZE: usize = 100;
@@ -144,15 +144,17 @@ impl Highlighter {
         Ok(Self { spec: spec.clone(), wanted })
     }
 
-    /// `{"field": ["fragment", ...]}` for the fields of `source` that matched.
-    pub(crate) fn highlight(&self, builder: &QueryBuilder, source: &Document<'_>) -> Result<Option<Value>> {
+    /// `{"field": ["fragment", ...]}` for the fields that matched.
+    pub(crate) fn highlight(&self, builder: &QueryBuilder, held: &Held<'_>) -> Result<Option<Value>> {
         let mut out = Map::new();
         for (name, options) in &self.spec.fields {
             // A sub-field shows its parent's value.
             let key = builder.mapper().source_key(name).unwrap_or(name);
             let Some(matchers) = self.wanted.get(name) else { continue };
             let is_text = builder.mapper().field(name).is_some_and(|(_, t)| t == FieldType::Text);
-            let values = source.values(key).into_iter().filter_map(Value::as_str);
+            let stored = builder.mapper().mapped(name).and_then(|field| held.stored(field));
+            let values = stored.unwrap_or_else(|| held.source.values(key));
+            let values = values.into_iter().filter_map(Value::as_str);
             let mut fragments: Vec<Value> = Vec::new();
             for text in values {
                 let limit = match options.fragments {

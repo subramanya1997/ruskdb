@@ -189,7 +189,7 @@ impl Wanted {
             (None, document) => {
                 let staleness = node.config.search.manifest_staleness;
                 let index = node.metastore.index_to_read(name, staleness).await?.into_owned();
-                (index, document.as_ref().map(|document| (0, document.to_string())))
+                (index, document.as_ref().map(|document| (0, Some(document.to_string()))))
             }
         };
         let mut out = json!({ "_index": index });
@@ -200,6 +200,11 @@ impl Wanted {
         out["found"] = json!(held.is_some());
         let vectors = match &held {
             Some((_, source)) => {
+                let source = source.as_deref().ok_or_else(|| {
+                    Error::invalid(format!(
+                        "term vectors are not supported yet for [{index}], which does not keep the [_source]"
+                    ))
+                })?;
                 let is_held = self.id.is_some();
                 let (vectors, words) =
                     node.search.vectors(&index, source, is_held, &self.asked, *left).await?;

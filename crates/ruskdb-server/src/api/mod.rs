@@ -2,6 +2,7 @@
 //! endpoints for operations and benchmarking.
 
 mod aliases;
+mod allocation;
 mod analyze;
 mod asked;
 mod bulk;
@@ -14,6 +15,7 @@ mod data_streams;
 mod documents;
 mod error;
 mod field_caps;
+mod health;
 mod index;
 mod keys;
 mod maintain;
@@ -26,6 +28,7 @@ mod rank_eval;
 mod resize;
 mod resolve;
 mod rollover;
+mod scripts;
 mod search;
 mod search_templates;
 mod setting_rules;
@@ -36,6 +39,7 @@ mod stats;
 mod tasks;
 mod templates;
 mod tree;
+mod update_body;
 mod vectors;
 
 use axum::extract::{DefaultBodyLimit, Request};
@@ -162,6 +166,9 @@ pub fn router(node: Node) -> Router {
         .route("/{index}/_split/{target}", post(resize::split).put(resize::split))
         .route("/{index}/_rollover", post(rollover::roll_over))
         .route("/{index}/_rollover/{target}", post(rollover::roll_over_to))
+        .route("/_remote/info", get(resolve::remote_clusters))
+        .route("/_resolve/cluster", get(resolve::no_cluster))
+        .route("/_resolve/cluster/{name}", get(resolve::resolve_cluster))
         .route("/_resolve/index/{name}", get(resolve::resolve_index).post(resolve::resolve_index))
         .route("/_aliases", post(aliases::update_aliases))
         .route("/_alias", get(aliases::get_all))
@@ -185,6 +192,14 @@ pub fn router(node: Node) -> Router {
         )
         .route("/_data_stream/_stats", get(data_streams::stats_all))
         .route("/_data_stream/{name}/_stats", get(data_streams::stats))
+        .route(
+            "/_data_stream/{name}/_settings",
+            get(data_streams::get_settings).put(data_streams::put_settings),
+        )
+        .route(
+            "/_data_stream/{name}/_mappings",
+            get(data_streams::get_mappings).put(data_streams::put_mappings),
+        )
         .route("/_data_stream/_migrate/{alias}", post(data_streams::migrate))
         .route("/_data_stream/_modify", post(data_streams::modify))
         .route("/_index_template", get(templates::get_index_templates))
@@ -214,6 +229,7 @@ pub fn router(node: Node) -> Router {
                 .post(templates::put_legacy_template)
                 .delete(templates::delete_legacy_template),
         )
+        .merge(about_scripts())
         .route("/_refresh", get(maintain::refresh_all).post(maintain::refresh_all))
         .route("/{index}/_refresh", get(maintain::refresh).post(maintain::refresh))
         .route("/_flush", get(maintain::flush_all).post(maintain::flush_all))
@@ -261,6 +277,14 @@ fn about_the_cluster() -> Router<Node> {
         .route("/_cluster/state/{metrics}/{index}", get(cluster::state_of_indexes))
         .route("/_cluster/stats", get(cluster::stats))
         .route("/_cluster/pending_tasks", get(cluster::pending_tasks))
+        .route("/_cluster/allocation/explain", get(allocation::explain).post(allocation::explain))
+        .route("/_cluster/reroute", post(allocation::reroute))
+        .route(
+            "/_cluster/voting_config_exclusions",
+            post(allocation::exclude_from_voting).delete(allocation::forget_exclusions),
+        )
+        .route("/_health_report", get(health::everything))
+        .route("/_health_report/{indicator}", get(health::one))
         .route("/_nodes", get(nodes::all))
         .route("/_nodes/{names}", get(nodes::some))
         .route("/_nodes/{names}/{parts}", get(nodes::some_parts))
@@ -276,12 +300,25 @@ fn about_the_cluster() -> Router<Node> {
         .route("/_tasks/{id}/_cancel", post(tasks::cancel))
 }
 
+fn about_scripts() -> Router<Node> {
+    Router::new()
+        .route("/_script_context", get(scripts::contexts))
+        .route("/_script_language", get(scripts::languages))
+        .route("/_scripts/painless/_execute", get(scripts::execute).post(scripts::execute))
+        .route(
+            "/_scripts/{id}",
+            get(scripts::get).put(scripts::put).post(scripts::put).delete(scripts::delete),
+        )
+        .route("/_scripts/{id}/{context}", put(scripts::put_for).post(scripts::put_for))
+}
+
 fn tables() -> Router<Node> {
     Router::new()
         .route("/_cat", get(cat::list))
         .route("/_cat/aliases", get(cat::aliases))
         .route("/_cat/aliases/{names}", get(cat::aliases_called))
         .route("/_cat/allocation", get(cat::allocation))
+        .route("/_cat/allocation/{nodes}", get(cat::allocation_of))
         .route("/_cat/component_templates", get(cat::component_templates))
         .route("/_cat/component_templates/{name}", get(cat::component_templates_called))
         .route("/_cat/count", get(cat::count))

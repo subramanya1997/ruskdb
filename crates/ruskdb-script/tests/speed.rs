@@ -2,6 +2,7 @@
 //! `cargo test --release -p ruskdb-script --test speed -- --ignored --nocapture`
 
 use std::hint::black_box;
+use std::rc::Rc;
 use std::time::Instant;
 
 use ruskdb_script::{Column, Context, FieldKind, Host, Lang, Values, compile};
@@ -54,7 +55,7 @@ fn nanoseconds_per_run() {
     ] {
         let script = compile(source, lang, context).unwrap();
         let mut env = script.env(&params);
-        env.bind(&Segment);
+        env.bind(Rc::new(Segment));
         let start = Instant::now();
         for doc in 0..DOCS {
             env.set_doc(doc);

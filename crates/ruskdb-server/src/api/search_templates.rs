@@ -1,48 +1,81 @@
 //! Searches written as Mustache templates, which are filled in with the
 //! parameters of a request.
 
+use std::borrow::Cow;
+use std::sync::Arc;
+
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::response::Response;
-use ruskdb_common::{Error, Problem, Result, java_text};
-use ruskdb_script::{Escape, ScriptError, Template};
+use ruskdb_common::{Error, Problem, Result, StoredScripts, java_text};
+use ruskdb_script::{Escape, TEMPLATES, Template};
 use ruskdb_search::Params;
 use ruskdb_search::request::failed;
 use serde_json::{Value, json};
 
-use super::ApiResult;
 use super::asked::Asked;
 use super::search::answer;
+use super::{ApiResult, scripts};
 use crate::Node;
 
-fn malformed(error: &ScriptError) -> Error {
-    const CAUSES: &[&str] = &["mustache_exception", "illegal_argument_exception"];
-    let mut problem = Problem::bad(error.kind, error.reason.clone());
-    if error.kind == "script_exception" {
-        problem = problem
-            .with("script_stack", json!(error.script_stack))
-            .with("script", error.script.clone())
-            .with("lang", error.lang);
+/// Templates as they have been stored, for a request that calls these. What
+/// another node has changed counts once this one asks again, which it does
+/// as often as it asks for changed indexes, and for any name that it does
+/// not know.
+pub(super) async fn library(node: &Node, called: &[&str]) -> Result<Arc<StoredScripts>> {
+    if called.is_empty() {
+        return Ok(Arc::default());
     }
-    let kind = CAUSES.iter().find(|kind| **kind == error.cause.kind).unwrap_or(&"runtime_exception");
-    let reason = error.cause.reason.clone().unwrap_or_else(|| error.reason.clone());
-    problem.because(Problem::bad(kind, reason)).into()
+    let staleness = node.config.search.manifest_staleness;
+    let known: Arc<StoredScripts> = node.metastore.registry().read(staleness).await?;
+    match called.iter().all(|id| known.scripts.contains_key(*id)) {
+        true => Ok(known),
+        false => scripts::stored(node).await,
+    }
 }
 
-/// Fills in a template: text, or JSON with text in it to be filled in.
-pub(super) fn fill(source: &Value, params: Option<&Value>) -> Result<String> {
-    let source = match source {
-        Value::String(source) => source.clone(),
-        Value::Object(_) => source.to_string(),
-        _ => return Err(Error::invalid("the [source] of a template must be a string or an object")),
-    };
-    match params {
-        None | Some(Value::Null | Value::Object(_)) => {}
-        Some(_) => return Err(Error::invalid("[params] must be an object")),
+/// Where a template is.
+#[derive(Clone)]
+pub(super) enum Place {
+    /// Text, or JSON with text in it to be filled in.
+    Here(Value),
+    /// Among the stored ones, by this name.
+    Stored(String),
+}
+
+impl Place {
+    pub(super) fn called(&self) -> Option<&str> {
+        match self {
+            Self::Here(_) => None,
+            Self::Stored(id) => Some(id),
+        }
     }
-    let template = Template::compile(&source, Escape::Json).map_err(|error| malformed(&error))?;
-    template.render(params.unwrap_or(&Value::Null)).map_err(|error| malformed(&error))
+
+    /// The template with these parameters in it.
+    pub(super) fn fill(&self, library: &StoredScripts, params: Option<&Value>) -> Result<String> {
+        let source = match self {
+            Self::Here(Value::String(source)) => Cow::Borrowed(source.as_str()),
+            Self::Here(source @ Value::Object(_)) => Cow::Owned(source.to_string()),
+            Self::Here(_) => {
+                return Err(Error::invalid("the [source] of a template must be a string or an object"));
+            }
+            Self::Stored(id) => match library.find(id)? {
+                script if script.lang == TEMPLATES => Cow::Borrowed(script.source.as_str()),
+                script => {
+                    let lang = &script.lang;
+                    return Err(Error::invalid(format!(
+                        "script [{id}] is written in [{lang}], and only one in [{TEMPLATES}] is a template"
+                    )));
+                }
+            },
+        };
+        match params {
+            None | Some(Value::Null | Value::Object(_)) => {}
+            Some(_) => return Err(Error::invalid("[params] must be an object")),
+        }
+        Ok(Template::compile(&source, Escape::Json)?.render(params.unwrap_or(&Value::Null))?)
+    }
 }
 
 /// The JSON that a template has become.
@@ -67,55 +100,53 @@ pub(super) fn parse(filled: &str) -> Result<Value> {
 
 /// A template as a request gives or names it.
 pub(super) struct Templated {
-    /// `None` if it is one that has been stored, by name.
-    source: Option<Value>,
-    id: Option<String>,
+    pub place: Place,
     params: Option<Value>,
     /// Options of the search that stand next to the template.
     options: Vec<(String, Value)>,
 }
 
 impl Templated {
-    /// `id` is the template that is meant if the body has none.
-    pub(super) fn from_json(body: &Value, id: Option<String>) -> Result<Self> {
+    /// `named` is the template that the URL names, whatever the body says.
+    pub(super) fn from_json(body: &Value, named: Option<String>) -> Result<Self> {
         let body = body.as_object().ok_or_else(|| Error::invalid("the body must be an object"))?;
-        let mut templated = Self { source: None, id, params: None, options: Vec::new() };
+        let (mut source, mut id, mut params, mut options) = (None, None, None, Vec::new());
         for (name, value) in body.iter().filter(|(_, value)| !value.is_null()) {
             match name.as_str() {
-                "source" => templated.source = Some(value.clone()),
-                "id" => templated.id = Some(java_text(value)),
-                "params" => templated.params = Some(value.clone()),
-                "explain" | "profile" => templated.options.push((name.clone(), value.clone())),
+                "source" => source = Some(value.clone()),
+                "id" => id = Some(java_text(value)),
+                "params" => params = Some(value.clone()),
+                "explain" | "profile" => options.push((name.clone(), value.clone())),
                 other => {
                     let reason = format!("[search_template] unknown field [{other}]");
                     return Err(Problem::bad("x_content_parse_exception", reason).into());
                 }
             }
         }
-        match (&templated.source, &templated.id) {
-            (Some(Value::String(source)), _) if source.is_empty() => Err(failed(&["template is missing"])),
-            (None, None) => Err(failed(&["template is missing", "template's script type is missing"])),
-            _ => Ok(templated),
-        }
+        let place = match (named, source, id) {
+            (Some(id), ..) => Place::Stored(id),
+            (None, Some(Value::String(source)), _) if source.is_empty() => {
+                return Err(failed(&["template is missing"]));
+            }
+            (None, Some(source), _) => Place::Here(source),
+            (None, None, Some(id)) => Place::Stored(id),
+            (None, None, None) => {
+                return Err(failed(&["template is missing", "template's script type is missing"]));
+            }
+        };
+        Ok(Self { place, params, options })
     }
 
     /// The JSON that it becomes, which is an object.
-    fn fill(&self) -> Result<(String, Value)> {
-        let Some(source) = &self.source else {
-            let reason = format!(
-                "unable to find script [{}] in cluster state",
-                self.id.as_deref().unwrap_or_default()
-            );
-            return Err(Problem::new(404, "resource_not_found_exception", reason).into());
-        };
-        let filled = fill(source, self.params.as_ref())?;
+    fn fill(&self, library: &StoredScripts) -> Result<(String, Value)> {
+        let filled = self.place.fill(library, self.params.as_ref())?;
         let parsed = parse(&filled)?;
         Ok((filled, parsed))
     }
 
     /// The body of the search that it becomes.
-    pub(super) fn search(self) -> Result<String> {
-        let (filled, mut body) = self.fill()?;
+    pub(super) fn search(self, library: &StoredScripts) -> Result<String> {
+        let (filled, mut body) = self.fill(library)?;
         if self.options.is_empty() {
             return Ok(filled);
         }
@@ -135,18 +166,23 @@ fn body_of(asked: &Asked) -> Result<Value> {
 }
 
 /// `POST /_render/template`: what a template becomes.
-pub(super) async fn render(asked: Asked) -> ApiResult {
-    rendered(&asked, None)
+pub(super) async fn render(State(node): State<Node>, asked: Asked) -> ApiResult {
+    rendered(&node, &asked, None).await
 }
 
 /// `POST /_render/template/{id}`.
-pub(super) async fn render_named(Path(id): Path<String>, asked: Asked) -> ApiResult {
-    rendered(&asked, Some(id))
+pub(super) async fn render_named(
+    State(node): State<Node>,
+    Path(id): Path<String>,
+    asked: Asked,
+) -> ApiResult {
+    rendered(&node, &asked, Some(id)).await
 }
 
-fn rendered(asked: &Asked, named: Option<String>) -> ApiResult {
+async fn rendered(node: &Node, asked: &Asked, named: Option<String>) -> ApiResult {
     asked.allow(&[&["source", "source_content_type"]])?;
-    let (_, filled) = Templated::from_json(&body_of(asked)?, named)?.fill()?;
+    let template = Templated::from_json(&body_of(asked)?, named)?;
+    let (_, filled) = template.fill(&*library(node, template.place.called().as_slice()).await?)?;
     Ok(Json(json!({ "template_output": filled })))
 }
 
@@ -178,6 +214,8 @@ async fn search_filled(state: State<Node>, named: Option<String>, mut asked: Ask
         "typed_keys",
     ];
     asked.allow(&[Params::INDICES, OPTIONS])?;
-    asked.body = Bytes::from(Templated::from_json(&body_of(&asked)?, None)?.search()?);
+    let template = Templated::from_json(&body_of(&asked)?, None)?;
+    let library = library(&state, template.place.called().as_slice()).await?;
+    asked.body = Bytes::from(template.search(&library)?);
     answer(state, named, asked).await
 }

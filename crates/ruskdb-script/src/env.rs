@@ -5,13 +5,14 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+use ruskdb_common::Cause;
 use serde_json::Value as Json;
 
 use crate::context::{Context, Global, Globals};
 use crate::cycles;
 use crate::docs::{Host, Lookup, Values};
 use crate::error::{
-    Cause, CompileError, Exception, Excerpts, NOWHERE, Result as Ran, ScriptError, exception_name, pointer,
+    CompileError, Exception, Excerpts, NOWHERE, Result as Ran, ScriptError, exception_name, pointer,
 };
 use crate::ir::{Program, Uses};
 use crate::json;
@@ -36,6 +37,16 @@ impl Lang {
             Lang::Painless => "painless",
             Lang::Expression => "expression",
         }
+    }
+
+    /// What scripts in it can be for.
+    pub fn contexts(self) -> impl Iterator<Item = Context> {
+        let fits = move |context: &Context| self == Lang::Painless || crate::expression::runs_in(*context);
+        Context::ALL.iter().copied().filter(fits)
+    }
+
+    pub fn named(name: &str) -> Option<Lang> {
+        [Lang::Painless, Lang::Expression].into_iter().find(|lang| lang.name() == name)
     }
 }
 
@@ -160,15 +171,15 @@ impl Script {
 
     /// Something to run the script in, with its parameters: a JSON object or
     /// null. Every thread needs its own.
-    pub fn env<'h>(&self, params: &Json) -> Env<'h> {
+    pub fn env(&self, params: &Json) -> Env {
         Env::new(self.clone(), params)
     }
 }
 
 /// Everything one thread needs to run a script again and again.
-pub struct Env<'h> {
+pub struct Env {
     script: Script,
-    vm: Vm<'h>,
+    vm: Vm,
     limits: Limits,
     owner: u32,
     /// Memory in use on this thread before anything of the script was.
@@ -244,8 +255,8 @@ pub struct TermStats {
     pub term_positions: Summary,
 }
 
-impl<'h> Env<'h> {
-    fn new(script: Script, params: &Json) -> Env<'h> {
+impl Env {
+    fn new(script: Script, params: &Json) -> Env {
         let baseline = meter::live();
         let owner = cycles::new_owner();
         let _owned = cycles::own(owner);
@@ -284,7 +295,7 @@ impl<'h> Env<'h> {
     // What the script sees.
 
     /// Gives access to the documents of a segment.
-    pub fn bind(&mut self, host: &'h dyn Host) {
+    pub fn bind(&mut self, host: Rc<dyn Host>) {
         self.vm.docs.bind(host);
     }
 
@@ -325,6 +336,14 @@ impl<'h> Env<'h> {
     /// What the script made of `ctx`, as the text of a JSON object.
     pub fn ctx(&mut self) -> Result<String, Box<ScriptError>> {
         self.guarded(|vm| json::write(&vm.globals.subject.clone()))
+    }
+
+    /// The same for one member of `ctx`. None if there is no such member.
+    pub fn ctx_member(&mut self, name: &str) -> Result<Option<String>, Box<ScriptError>> {
+        self.guarded(|vm| match &vm.globals.subject {
+            Value::Map(ctx) => ctx.get_str(name).map(|member| json::write(&member)).transpose(),
+            _ => Ok(None),
+        })
     }
 
     /// `state` of a scripted aggregation.
@@ -404,7 +423,7 @@ impl<'h> Env<'h> {
         self.vm.globals.subject = Record::value(types::TOKEN, values);
     }
 
-    fn set(&mut self, global: Global, make: impl FnOnce(&mut Vm<'h>) -> Value) {
+    fn set(&mut self, global: Global, make: impl FnOnce(&mut Vm) -> Value) {
         let _owned = cycles::own(self.owner);
         let value = make(&mut self.vm);
         self.vm.globals.set(global, value);
@@ -475,7 +494,7 @@ impl<'h> Env<'h> {
 
     /// Runs something within the limits, and turns what goes wrong into the
     /// error callers see.
-    fn guarded<T>(&mut self, run: impl FnOnce(&mut Vm<'h>) -> Ran<T>) -> Result<T, Box<ScriptError>> {
+    fn guarded<T>(&mut self, run: impl FnOnce(&mut Vm) -> Ran<T>) -> Result<T, Box<ScriptError>> {
         let _owned = cycles::own(self.owner);
         let since = cycles::tracked();
         let _limits = meter::enter(&self.limits, self.baseline);
@@ -519,7 +538,7 @@ impl<'h> Env<'h> {
     }
 }
 
-impl Drop for Env<'_> {
+impl Drop for Env {
     fn drop(&mut self) {
         self.vm.globals = Globals::default();
         self.state = None;

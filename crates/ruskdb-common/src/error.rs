@@ -54,6 +54,8 @@ pub struct Problem {
     pub kind: &'static str,
     pub reason: String,
     pub cause: Option<Box<Problem>>,
+    /// What caused it instead, if that was an exception in a script.
+    pub thrown: Option<Box<Cause>>,
     pub details: Vec<(String, Detail)>,
 }
 
@@ -82,7 +84,7 @@ const FOREIGN: &[&str] = &[
 
 impl Problem {
     pub fn new(status: u16, kind: &'static str, reason: impl Into<String>) -> Self {
-        Self { status, kind, reason: reason.into(), cause: None, details: Vec::new() }
+        Self { status, kind, reason: reason.into(), cause: None, thrown: None, details: Vec::new() }
     }
 
     /// A request that cannot be carried out as it is.
@@ -127,8 +129,10 @@ impl Problem {
     /// What it says under `root_cause`: itself, or what caused it, without
     /// what caused that.
     fn root(&self) -> &Problem {
+        let is_told_alone = self.kind == "illegal_argument_exception";
         match &self.cause {
-            Some(cause) if self.kind == ALL_SHARDS_FAILED || !FOREIGN.contains(&cause.kind) => cause.root(),
+            Some(cause) if self.kind == ALL_SHARDS_FAILED => cause.root(),
+            Some(cause) if !is_told_alone && !FOREIGN.contains(&cause.kind) => cause.root(),
             _ => self,
         }
     }
@@ -165,9 +169,7 @@ impl Problem {
                 let roots: Vec<Alone<'_>> = self.0.roots().into_iter().map(Alone).collect();
                 out.serialize_entry("root_cause", &roots)?;
                 self.0.describe(&mut out)?;
-                if let Some(cause) = self.0.told_cause() {
-                    out.serialize_entry("caused_by", cause)?;
-                }
+                self.0.describe_cause(&mut out)?;
                 out.end()
             }
         }
@@ -179,6 +181,14 @@ impl Problem {
         out.serialize_entry("reason", &self.reason)?;
         self.details.iter().try_for_each(|(name, detail)| out.serialize_entry(name, detail))
     }
+
+    fn describe_cause<M: SerializeMap>(&self, out: &mut M) -> Result<(), M::Error> {
+        match (&self.thrown, self.told_cause()) {
+            (Some(thrown), _) => out.serialize_entry("caused_by", thrown),
+            (None, Some(cause)) => out.serialize_entry("caused_by", cause),
+            (None, None) => Ok(()),
+        }
+    }
 }
 
 /// In the order of Elasticsearch: some clients look for a type followed by
@@ -187,11 +197,21 @@ impl Serialize for Problem {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut out = serializer.serialize_map(None)?;
         self.describe(&mut out)?;
-        if let Some(cause) = self.told_cause() {
-            out.serialize_entry("caused_by", cause)?;
-        }
+        self.describe_cause(&mut out)?;
         out.end()
     }
+}
+
+/// An exception that a script of a user ran into: of any type, and possibly
+/// without a reason.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct Cause {
+    /// For example `illegal_argument_exception`.
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub reason: Option<String>,
+    #[serde(rename = "caused_by", skip_serializing_if = "Option::is_none")]
+    pub cause: Option<Box<Cause>>,
 }
 
 /// More about an error than its reason.
@@ -251,6 +271,21 @@ mod tests {
             r#"{{"root_cause":[{told}],"type":"parse_exception","reason":"failed","caused_by":{told}}}"#
         );
         assert_eq!(serde_json::to_string(&outer.with_root()).unwrap(), expected);
+        // What a script threw is no root either, and neither is what made an
+        // argument illegal.
+        let thrown = Cause { kind: "arithmetic_exception".into(), reason: None, cause: None };
+        let mut script = Problem::bad("script_exception", "runtime error");
+        script.thrown = Some(Box::new(thrown));
+        let told = r#"{"type":"script_exception","reason":"runtime error"}"#;
+        let expected = format!(
+            r#"{{"root_cause":[{told}],{},"caused_by":{{"type":"arithmetic_exception","reason":null}}}}"#,
+            &told[1..told.len() - 1]
+        );
+        assert_eq!(serde_json::to_string(&script.clone().with_root()).unwrap(), expected);
+        let outer = Problem::bad("illegal_argument_exception", "failed").because(script);
+        let told = serde_json::to_value(outer.with_root()).unwrap();
+        assert_eq!(told["root_cause"][0]["type"], "illegal_argument_exception");
+        assert_eq!(told["caused_by"]["caused_by"]["type"], "arithmetic_exception");
         // What Java itself has to say is no root.
         let foreign = Problem::bad("number_format_exception", "x");
         let outer = Problem::bad("parse_exception", "failed").because(foreign);

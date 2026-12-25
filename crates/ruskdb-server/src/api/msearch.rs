@@ -7,7 +7,7 @@ use axum::extract::{Path, State};
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
 use futures::StreamExt;
-use ruskdb_common::{Error, Problem};
+use ruskdb_common::{Error, Problem, StoredScripts};
 use ruskdb_metastore::Expand;
 use ruskdb_search::{Params, Responses, Scope, SearchRequest, SearchResponse, View};
 use serde::Serialize;
@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use super::asked::{Asked, expand};
 use super::contexts::check_point_in_time;
 use super::error::{classify, error_body};
-use super::search_templates::Templated;
+use super::search_templates::{Templated, library};
 use super::{ApiResult, json_body};
 use crate::Node;
 
@@ -148,8 +148,14 @@ async fn answer<'a>(
         return Err(Error::invalid(format!("[_msearch] takes at most {MAX_MSEARCH} searches")).into());
     }
     let bodies = lines.chunks(2).map(|pair| read(pair[1])).collect::<Result<Vec<_>, Error>>()?;
+    let called = bodies.iter().filter_map(|body| match body {
+        Body::Search(_) => None,
+        Body::Template(template) => template.place.called(),
+    });
+    let library = &*library(node, &called.collect::<Vec<_>>()).await?;
+    let pairs = lines.chunks(2).zip(bodies);
     let searches: Vec<_> =
-        lines.chunks(2).zip(bodies).map(|(pair, body)| search(node, index, params, pair[0], body)).collect();
+        pairs.map(|(pair, body)| search(node, index, params, library, pair[0], body)).collect();
     let results: Vec<Result<SearchResponse, Error>> =
         futures::stream::iter(searches).buffered(at_once).collect().await;
     let view = View { more: vec![("status", json!(200))] };
@@ -170,6 +176,7 @@ async fn search(
     node: &Node,
     index: &str,
     params: &Params,
+    library: &StoredScripts,
     header: &str,
     body: Body<'_>,
 ) -> Result<SearchResponse, Error> {
@@ -204,7 +211,7 @@ async fn search(
     }
     let body = match body {
         Body::Search(body) => Cow::Borrowed(body),
-        Body::Template(template) => Cow::Owned(template.search()?),
+        Body::Template(template) => Cow::Owned(template.search(library)?),
     };
     if body.trim().is_empty() {
         return Err(Error::invalid("the line after a header must hold a search"));

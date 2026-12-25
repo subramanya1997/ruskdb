@@ -7,7 +7,7 @@ use std::sync::{Arc, LazyLock};
 
 use futures::{StreamExt, TryStreamExt};
 use ruskdb_analysis::Analyzer;
-use ruskdb_common::{Error, FieldType, Problem, Result};
+use ruskdb_common::{Error, FieldType, KeptSource, Problem, Result};
 use ruskdb_metastore::SplitMeta;
 use ruskdb_split::{MappedField, Scalar, read_error};
 use serde_json::{Map, Value, json};
@@ -127,6 +127,18 @@ fn of_segment(segment: &SegmentReader, field: Field, counted: bool) -> Result<Of
     Ok(known)
 }
 
+/// Whether the documents of an index still have a field.
+fn is_kept(kept: &KeptSource, path: &str) -> bool {
+    match kept {
+        KeptSource::Whole => true,
+        KeptSource::Nothing => false,
+        KeptSource::Part(filter) => {
+            let alone = path.rsplit('.').fold(Value::from(0), |inner, name| json!({ name: inner }));
+            filter.apply(&alone) == alone
+        }
+    }
+}
+
 /// The words of all values of a field.
 fn places(
     ctx: &QueryContext,
@@ -180,6 +192,10 @@ impl SearchService {
         let manifest = self.inner.metastore.manifest(index, self.inner.config.manifest_staleness).await?;
         let ctx = self.context(&manifest)?;
         let mapper = ctx.builder.mapper();
+        let kept = |name: &str| {
+            let option = ctx.config.mapping.get(name).and_then(|field| field.text("term_vector"));
+            option.is_some_and(|option| option != "no")
+        };
         let chosen: BTreeMap<&str, &MappedField> = match &asked.fields {
             Some(names) => names
                 .iter()
@@ -187,10 +203,6 @@ impl SearchService {
                 .map(|field| (field.name.as_str(), field))
                 .collect(),
             None => {
-                let kept = |name: &str| {
-                    let option = ctx.config.mapping.get(name).and_then(|field| field.text("term_vector"));
-                    option.is_some_and(|option| option != "no")
-                };
                 let all = mapper.matching("*").filter(|field| !is_held || kept(&field.name));
                 all.map(|field| (field.name.as_str(), field)).collect()
             }
@@ -206,6 +218,15 @@ impl SearchService {
                 Some(analyzer) => Some(mapper.analyzer(analyzer)?),
                 None => None,
             };
+            if is_held && !is_kept(mapper.kept_source(), &mapped.source) {
+                if !kept(name) {
+                    continue;
+                }
+                return Err(refused(format!(
+                    "term vectors of [{name}] are not supported yet, as the [_source] that the index keeps is \
+                     without it: leave it out of [fields]"
+                )));
+            }
             let expansion = analyzer.as_ref().map_or(mapper.index_expansion(name), Analyzer::expansion);
             if expansion.is_some() {
                 return Err(refused(format!(
