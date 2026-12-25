@@ -696,6 +696,9 @@ async fn fields_and_what_can_be_done_with_them() {
     };
     assert_eq!(own("empty").await, "_index _index_mode");
     assert_eq!(own("b").await, "_id _index _index_mode _seq_no _source _version");
+    api.create("waits", json!({ "c": { "type": "constant_keyword" }, "k": { "type": "keyword" } })).await;
+    let path = "/waits/_field_caps?fields=*&include_empty_fields=false&filters=-metadata";
+    assert_eq!(names(&api.ok("GET", path, Value::Null).await), ["c"]);
     let filter = |from: Value| json!({ "index_filter": { "range": { "o.n": { "gte": from } } } });
     let of = |from: Value| api.ok("POST", "/a,b/_field_caps?fields=t", filter(from));
     assert_eq!(of(json!(5)).await["indices"], json!(["a"]));
@@ -1481,6 +1484,43 @@ async fn what_matches_is_marked() {
         let answer = api.search("/a/_search", json!({ "query": query, "highlight": options })).await;
         assert_eq!(hits(&answer)[0]["highlight"], expected, "{query} {options}");
     }
+}
+
+/// Expected is what Elasticsearch 9.6 answers.
+#[tokio::test]
+async fn what_all_documents_have_is_shown_only_where_nothing_matches() {
+    let api = Api::new();
+    let constant = |value: &str| json!({ "type": "constant_keyword", "value": value });
+    let mapping = json!({ "mappings": { "properties": {
+        "c": constant("red fox. A dog & cat"), "other": { "type": "alias", "path": "c" },
+        "t": { "type": "text", "fields": { "c": constant("the same") } },
+        "k": { "type": "keyword" }, "later": { "type": "constant_keyword" }
+    } } });
+    api.create("a", mapping).await;
+    api.fill("a", &[vec![json!({ "k": "x" })]]).await;
+    let shown = async |query: Value, kind: &str, options: Value| {
+        let fields =
+            json!({ "c": options, "other": options, "t.c": options, "later": options, "o*": options });
+        let highlight = json!({ "type": kind, "fields": fields });
+        let answer = api.search("/a/_search", json!({ "query": query, "highlight": highlight })).await;
+        answer["hits"]["hits"][0].get("highlight").cloned().unwrap_or_default()
+    };
+    let all = json!({ "match_all": {} });
+    let least = json!({ "no_match_size": 7 });
+    let begun = json!({ "c": ["red fox."], "other": ["red fox."], "t.c": ["the same"] });
+    assert_eq!(shown(all.clone(), "unified", least.clone()).await, begun);
+    // This one shows whole words or nothing.
+    assert_eq!(shown(all.clone(), "plain", least).await, Value::Null);
+    let whole =
+        json!({ "c": ["red fox. A dog & cat"], "other": ["red fox. A dog & cat"], "t.c": ["the same"] });
+    assert_eq!(shown(all, "plain", json!({ "no_match_size": 20 })).await, whole);
+    // It is not looked for, so it is not marked.
+    let own = json!({ "match": { "c": "red fox. A dog & cat" } });
+    assert_eq!(shown(own, "unified", json!({})).await, Value::Null);
+    let body = json!({ "highlight": { "type": "fvh", "fields": { "other": {} } } });
+    let (status, answer) = api.refused("/a/_search", body).await;
+    let why = answer["error"]["root_cause"][0]["reason"].as_str().unwrap();
+    assert!(status == 400 && why.starts_with("the field [c] should be indexed with term vector"), "{answer}");
 }
 
 #[tokio::test]

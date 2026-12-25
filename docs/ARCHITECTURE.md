@@ -495,6 +495,7 @@ One object per split:
 ```
 [ tantivy segment files, concatenated ]
 [ files of vectors, if there are any ]
+[ files of nested objects, if there are any ]
 [ hotcache: the bytes tantivy reads on open (footers, term dictionary index, fast field headers) ]
 [ footer: file name -> byte range, hotcache range, format version ]
 [ footer length: u64 ]
@@ -592,7 +593,9 @@ are analyzed again. What to look for is read from the built query
 - `plain` marks every word by itself and cuts after so many characters.
 - `fvh` puts the matches in the middle of a fragment. It is refused for
   fields without `term_vector: with_positions_offsets`. The option stores
-  nothing here, but clients rely on being told.
+  nothing here, but clients rely on being told. A fragment ends with its own
+  value. In Elasticsearch it goes on into the next one if a better fragment
+  of a later value was written before it.
 
 The rules for sentences and words are those of Java, which Elasticsearch
 uses. A text is gone through once, from the front to the back, however many
@@ -830,6 +833,64 @@ as it was parsed for indexing.
 
 `_source.mode` in a mapping has no effect but a warning, as in Elasticsearch
 9.
+
+### Nested objects
+
+An order with line items has to be found by one item that costs less than 5
+and is red, not by a cheap item and a red one. That is what `nested` fields
+are for: their objects are indexed one by one. `nested/` in `ruskdb-split`
+writes and merges them, `nested/` in `ruskdb-search` searches them.
+
+The objects at one path make up a **level**: a tantivy index with a schema of
+its own, in the same split object as the documents. For each segment of the
+documents a level has one with their objects, in the order of the documents,
+and a small file that says where those of each document begin. Objects within
+objects are a level below that one, in the same way. The index of the
+documents stays what it is without such fields, and a split without such
+objects has no files for them. An index whose mapping has no `nested` field
+does nothing of all this.
+
+- **Searching.** A `nested` query runs in the index of its level and turns the
+  objects it finds into documents, moving forward through both. As a clause
+  of a `bool` with a filter it only looks at the objects of documents that
+  the filter leaves. `score_mode`, `ignore_unmapped` and `inner_hits` work as
+  in Elasticsearch, also for objects within objects. Scores go by the objects
+  of all splits that are searched, as those of documents go by all documents,
+  so how documents are spread over splits makes no difference.
+- **Aggregating and sorting.** `nested` and `reverse_nested` move between
+  documents and their objects in the same way, with other aggregations below
+  them. `sort` takes `nested` with `path`, `filter`, `max_children` and a
+  `nested` within.
+- **Changing.** Objects come and go with their document. A deleted document
+  only leaves a mark, as always, and its objects are dropped by the next
+  merge. A merge joins the segments of a level as those of the documents were
+  joined.
+- **Names.** An `alias` stands for a field of the same objects as itself,
+  never for one of other objects or of the document. What only the mapping
+  knows has no level: a `constant_keyword` field has its value in every
+  document and every object, wherever it is declared, and so do runtime
+  fields. In an object with `subobjects: false` nested objects keep a name
+  with dots, and the fields in them their own rules.
+- **Limits.** `index.mapping.nested_fields.limit` and
+  `index.mapping.nested_objects.limit` hold as in Elasticsearch.
+
+What is different from Elasticsearch:
+
+- For nested objects, `dense_vector`, `significant_text`, `collapse` in
+  `inner_hits` and `explain` in `top_hits` are refused. So is a
+  document whose objects have a new field with a list of 128 or more floats,
+  which would become a `dense_vector`.
+- Inner hits cannot be sorted by a field of the document around them, nor
+  documents by a `constant_keyword` field with `nested`.
+- In the hits themselves, words of objects are marked wherever they are in the
+  document, each by itself, whether or not the object matches. That is so in
+  Elasticsearch, too, but it marks nothing in fields with `term_vector`. In
+  `inner_hits` only what matches is marked.
+- Fields of features (`sparse_vector`, `rank_feature`, `rank_features`) cannot
+  be in objects with `include_in_parent` or `include_in_root`.
+- Objects do not count as documents in `_stats` and `_cat/indices`.
+- A split from before the mapping had the field has no such objects, until the
+  documents are written again.
 
 ### Time series
 
@@ -1226,19 +1287,18 @@ nothing else.
 
 Hybrid search improves result quality rather than latency: text search finds
 exact words and identifiers, vector search finds meaning, and combining them
-beats either alone. A single request carries both a `query` and a `knn`
-clause. Both run concurrently against the same splits and share one filter
-bitmap, then fuse:
+beats either alone. There are three ways to say it, in the words of
+Elasticsearch:
 
-- **Reciprocal rank fusion** (default): combines by rank, needs no tuning,
-  and is immune to BM25 and cosine scores living on different scales.
-- **Weighted linear combination** over normalised scores, when the caller
-  wants control.
-- **Rescore** hook: an optional second pass over the fused top-N, for a
-  cross-encoder or custom scoring served outside RuskDB.
+- **`query` and `knn` in one request.** A document has the sum of both scores.
+  That is only as good as the two scales are alike.
+- **An `rrf` retriever** combines two or more lists by rank (reciprocal rank
+  fusion). It needs no tuning, and scales do not matter.
+- **A `linear` retriever** adds up scores, normalized if wanted and with a
+  weight for each list, when the caller wants control.
 
-The request shape follows Elasticsearch's `knn` search option and `rrf`
-retriever so existing client code carries over.
+A `rescorer` retriever around any of them, or `rescore` beside the first,
+scores the best once more. How the retrievers work is told below.
 
 ### Points on the earth
 
@@ -1301,31 +1361,43 @@ A `geo_grid` query with `geohex` is refused.
 A `retriever` says what finds documents, and may be made of others. `standard`
 and `knn` find them; on their own they are another way to write the `query`,
 `knn`, `sort` and so on of a search, and that is what they are turned into
-before anything else happens. `rescorer`, `diversify` and `pinned` work on
-what one other retriever has found, so together they form a chain:
+before anything else happens. `rrf` and `linear` make one list of what several
+others find. `rescorer`, `diversify` and `pinned` work on what one other
+retriever has found. So together they form a tree, whose branches are chains:
 
-1. The search at its beginning runs in all indexes and returns the best
-   documents, as many as the next part wants to look at. Filters of later
-   parts are filters of this search.
+1. The search at the beginning of a branch runs in all indexes and returns the
+   best documents, as many as the next part wants to look at. Filters of later
+   parts are filters of these searches. Up to four branches run at once.
 2. Each part makes another list of the list before it. `rescorer` is a search
    with that list in the place of its query. `diversify` reads the vectors of
    the documents and picks one after the other, each as unlike those before it
    as `lambda` wants (maximal marginal relevance); it compares 128 MB of
    vectors at most. `pinned` looks its documents up by id and puts them first.
-3. The last list is what the search that was asked for then runs on: hits,
+3. Where branches meet, each document gets a share from every list it is in,
+   among the first `rank_window_size` of each. For `rrf` that is
+   `weight / (rank_constant + rank)`, for `linear` the weight times the score.
+   Scores can be normalized before that, for each list by itself: `minmax`
+   makes them go from 0 to 1, or gives all of them 1 if they are the same, and
+   `l2_norm` divides them by the root of the sum of their squares. The shares
+   are added up, those below `min_score` left out, and as many as before kept.
+   With a `query` in the place of `retrievers`, there is one list: that of a
+   `multi_match` of the type `most_fields`.
+4. The last list is what the search that was asked for then runs on: hits,
    pages, groups, `post_filter`, `highlight` and all that is fetched. Only the
    splits that the documents are in are looked at.
 
-The total and the aggregations are about everything the first search matches,
-and the pinned documents, not only about the list; of a `knn` retriever that
-is the documents it has found. A search that wants aggregations, or a total
-that `post_filter`, a slice or pinned documents change, therefore counts in a
-search of its own. With a `min_score` above zero, of the request or of the
-first search, only the list counts, or with pinned documents those and all
-that have the score.
+The total and the aggregations are about everything that any of the first
+searches matches, and the pinned documents, not only about the list; of a
+`knn` retriever that is the documents it has found. A search that wants
+aggregations, or a total that several branches, `post_filter`, a slice or
+pinned documents change, therefore counts in a search of its own. With a
+`min_score` above zero, of the request or of a merged list, only the list
+counts. So it does if the search before a `rescorer` or `diversify` has one.
+`pinned` right after such a search counts what has the score and what it puts
+first.
 
-`rrf`, `linear`, `rule`, `text_similarity_reranker` and `random_reranker` are
-not supported yet and are refused.
+A retriever may have 64 parts. `rule`, `text_similarity_reranker` and
+`random_reranker` are not supported yet and are refused.
 
 What is different from Elasticsearch:
 
@@ -1333,17 +1405,25 @@ What is different from Elasticsearch:
   of zero, once a `post_filter`, groups or a slice leave fewer than wanted.
 - With pinned documents, those that the `min_score` of the first search leaves
   out are not counted. There they are, though no page shows them.
-- `track_total_hits` with a number says `gte` whenever there is more than was
-  counted. There it may say `eq` with fewer than there are.
+- A total limited by `track_total_hits` never contradicts the exact one: it
+  says `gte` whenever there may be more than was counted. There it may say `eq`
+  with fewer than there are.
 - `pinned` over another part keeps as many documents as its own
   `rank_window_size`, not as many as that part. Over nothing but a `filter`
   they score 0 and not 1, and over a `standard` without a query it works.
 - What is accepted there without an effect is refused: `min_score` of `knn`,
   `rescorer`, `diversify` and `pinned`.
-- Not supported yet, and refused: `indices_boost` and `inner_hits` with the
-  three parts that work on a list, `query_vector_builder` of `diversify`,
-  `pinned` with the lowest score first, and retrievers in requests that change
-  documents by a query.
+- With pinned documents the `inner_hits` of `nested` queries are shown as with
+  all others. There they are left out.
+- `rrf` and `linear` follow what is documented. They need a licence there, so
+  they could not be held against each other. Not documented is that documents
+  with the same score come in the order of their places in the index, that all
+  get 1 from `minmax` if they have the same score, and how errors are worded.
+  There are no `semantic_text` fields, so a `query` is only about words.
+- Not supported yet, and refused: `indices_boost` and the `inner_hits` of
+  `collapse` with retrievers that work on lists, `query_vector_builder` of
+  `diversify`, `pinned` with the lowest score first, and retrievers in requests
+  that change documents by a query.
 - Errors say the same with other words, without the line and the column.
 
 ## Performance levers

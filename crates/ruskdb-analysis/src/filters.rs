@@ -852,7 +852,14 @@ fn multiplex(chains: &[Vec<Arc<Filter>>], tokens: Tokens) -> Tokens {
         for chain in chains {
             let (end, size) = (token.position + 1, token.end);
             let list = vec![token.clone()];
-            let one = Tokens { list, end, size, offsets: tokens.offsets.clone(), problem: None };
+            let one = Tokens {
+                list,
+                end,
+                size,
+                offsets: tokens.offsets.clone(),
+                problem: None,
+                repeats: tokens.repeats,
+            };
             let made = run_chain(chain, before, one);
             problem = problem.or(made.problem);
             out.list.extend(made.list);
@@ -885,7 +892,14 @@ fn on_condition(script: &Script, chain: &[Arc<Filter>], tokens: Tokens) -> Token
         let Some(last) = run.last() else { return };
         let (end, size) = (last.position + 1, last.end);
         let run = std::mem::take(run);
-        let some = Tokens { list: run, end, size, offsets: tokens.offsets.clone(), problem: problem.take() };
+        let some = Tokens {
+            list: run,
+            end,
+            size,
+            offsets: tokens.offsets.clone(),
+            problem: problem.take(),
+            repeats: tokens.repeats,
+        };
         let made = run_chain(chain, list.last().map_or(0, |last| last.position + 1), some);
         problem = made.problem;
         list.extend(made.list);
@@ -900,5 +914,5 @@ fn on_condition(script: &Script, chain: &[Arc<Filter>], tokens: Tokens) -> Token
         }
     }
     flush(&mut run, &mut list);
-    Tokens { list, end: tokens.end, size: tokens.size, offsets: tokens.offsets, problem }
+    Tokens { list, problem, ..tokens }
 }

@@ -55,3 +55,29 @@ async fn vectors_are_counted_by_document() {
     let node = of_nodes[0].as_object().unwrap();
     assert!(node.contains_key("bulk.avg_size_in_bytes") && !node.contains_key("dense_vector.value_count"));
 }
+
+/// Each object may have one, however deep it is.
+#[tokio::test(flavor = "multi_thread")]
+async fn vectors_in_nested_objects_are_counted_one_by_one() {
+    let api = Api::new();
+    let sparse = json!({ "type": "sparse_vector" });
+    let inner = json!({ "type": "nested", "properties": { "s": sparse } });
+    let outer = json!({ "type": "nested", "properties": { "s": sparse, "y": inner } });
+    let fields = json!({ "s": sparse, "x": outer, "xs": sparse });
+    api.ok("PUT", "/i", json!({ "mappings": { "properties": fields } })).await;
+    let count = async || counted(&api).await.2;
+    let has = json!({ "s": { "a": 1 } });
+    let deep = json!([{ "y": [has, has] }, { "y": [has, {}], "s": { "b": 1 } }]);
+    for (id, document, all) in [
+        (1, has.clone(), 1),
+        (2, json!({ "x": [has, has, {}], "xs": { "a": 1 } }), 4),
+        (3, json!({ "x": deep, "s": { "a": 2 } }), 9),
+        // What is replaced counts until it is gone.
+        (2, json!({ "x": has }), 10),
+    ] {
+        api.ok("PUT", &format!("/i/_doc/{id}?refresh=true"), document).await;
+        assert_eq!(count().await, all, "after document {id}");
+    }
+    api.ok("POST", "/i/_forcemerge?max_num_segments=1", Value::Null).await;
+    assert_eq!(count().await, 7);
+}

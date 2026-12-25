@@ -179,7 +179,7 @@ impl SplitDirectory {
 
 /// The `meta.json` of an index with `schema` for its own, unless that has as
 /// many fields already.
-fn widen(meta: &[u8], schema: &Schema) -> Result<Option<Vec<u8>>> {
+pub(crate) fn widen(meta: &[u8], schema: &Schema) -> Result<Option<Vec<u8>>> {
     let mut meta: serde_json::Value = serde_json::from_slice(meta).map_err(crate::index_err)?;
     let schema = serde_json::to_value(schema).map_err(crate::index_err)?;
     same_fields(&meta["schema"], &schema)?;

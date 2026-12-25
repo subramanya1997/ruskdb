@@ -250,7 +250,10 @@ fn unpack_restores_the_original_files() {
     let split = build_split(&files(&source)).unwrap();
 
     let target = tempfile::tempdir().unwrap();
-    let meta = unpack_split(&split.data, split.footer_offset, &files(&target)).unwrap();
+    let unpacked = unpack_split(&split.data, split.footer_offset, &files(&target)).unwrap();
+    // Nothing is added for nested objects if there are none.
+    assert!(unpacked.levels.is_none());
+    let meta = unpacked.meta;
     assert_eq!(meta, std::fs::read(source.path().join("meta.json")).unwrap());
     let mut restored = 0;
     for entry in std::fs::read_dir(target.path()).unwrap() {
@@ -292,8 +295,8 @@ fn file_and_memory_paths_produce_identical_splits() {
 
     // Unpacking from the file gives the same files as unpacking from memory.
     let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let meta_a = unpack_split(&memory.data, memory.footer_offset, &files(&a)).unwrap();
-    let meta_b = unpack_split_file(&file.path, file.footer_offset, &files(&b)).unwrap();
+    let meta_a = unpack_split(&memory.data, memory.footer_offset, &files(&a)).unwrap().meta;
+    let meta_b = unpack_split_file(&file.path, file.footer_offset, &files(&b)).unwrap().meta;
     assert_eq!(meta_a, meta_b);
     let mut compared = 0;
     for entry in std::fs::read_dir(a.path()).unwrap() {

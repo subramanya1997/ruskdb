@@ -415,7 +415,7 @@ impl PreparedBatch {
             let plain = input.condition.is_none() && !mapper.routing().matters();
             return Ok(if plain { write } else { indexer::Write::Update }.into());
         }
-        let Built { mut doc, vectors, times, missing, identity } =
+        let Built { mut doc, vectors, times, missing, objects, identity } =
             build(&self.mapper, id, &input.raw, &mut self.tally)?;
         // What comes of it depends on the document there is.
         if input.condition.is_some() {
@@ -425,7 +425,8 @@ impl PreparedBatch {
             self.mapper.set_routing(&mut doc, routing);
         }
         self.time_range = indexer::merge_time_range(self.time_range, times);
-        Ok(Prepared { write, doc: Some(indexer::Document { doc, vectors }), missing, identity })
+        let doc = Some(indexer::Document { doc, vectors, objects });
+        Ok(Prepared { write, doc, missing, identity })
     }
 
     /// Operations left after refusing those that cannot be carried out.
