@@ -2,18 +2,18 @@
 
 use std::borrow::Cow;
 use std::cell::{OnceCell, RefCell};
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use ruskdb_common::Error;
+use ruskdb_common::{Error, Mapping};
 use ruskdb_geo::Point;
 use ruskdb_script::{Column, FieldKind, Host, Refusal, Script, Values};
 use ruskdb_split::{
-    DocMapper, DocNumbers, ID_FIELD, ROUTING_FIELD, SegmentNumbers, SegmentVectors, as_precise, ip_text,
-    metadata, read_error,
+    DocMapper, DocNumbers, ID_FIELD, MappedField, ROUTING_FIELD, Scalar, SegmentNumbers, SegmentVectors,
+    as_precise, ip_text, metadata, read_error,
 };
 use ruskdb_vector::{Element, Numbers};
 use serde_json::Value;
@@ -23,12 +23,14 @@ use tantivy::{DateTime, DocId, SegmentReader, TantivyDocument};
 
 use super::Splits;
 use super::computed::{Chain, MAX_CHAIN, Reader};
+use super::given::Given;
 use super::numbers::{Numbers as DocsNumbers, SEQ_NO, VERSION};
 use crate::fetch::{Held as Stored, Values as Opened, stored_values};
 use crate::knn::VectorReader;
 use crate::query::mishap::Mishap;
 use crate::ranking::Held;
 use crate::texts::Texts;
+use crate::turn::Pace;
 
 /// Blocks of stored documents a script has at hand.
 const STORE_BLOCKS: usize = 2;
@@ -36,6 +38,8 @@ const STORE_BLOCKS: usize = 2;
 /// one in the dictionary takes far longer than looking at it.
 const MAX_WORDS: usize = 1024;
 const MAX_WORD_LEN: usize = 256;
+
+const OVER: &str = "the work on the request is over";
 
 /// The name of a column and how it is held.
 type InColumn<'a> = (Cow<'a, str>, Held);
@@ -45,7 +49,11 @@ pub(crate) struct Fields {
     pub mapper: Arc<DocMapper>,
     pub index: Arc<str>,
     pub numbers: DocsNumbers,
+    copies: Arc<Copies>,
 }
+
+/// The fields whose values are copied to another, by that one.
+type Copies = BTreeMap<String, Vec<String>>;
 
 impl fmt::Debug for Fields {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -55,7 +63,29 @@ impl fmt::Debug for Fields {
 
 impl Fields {
     pub fn new(mapper: Arc<DocMapper>, index: Arc<str>) -> Self {
-        Self { mapper, index, numbers: DocsNumbers::default() }
+        Self { mapper, index, numbers: DocsNumbers::default(), copies: Arc::default() }
+    }
+
+    /// The same with the copies that a mapping has made.
+    pub fn with_copies(self, mapping: &Mapping) -> Self {
+        let mut copies = Copies::new();
+        for leaf in mapping.leaves() {
+            let targets = leaf.field.options.get("copy_to").and_then(Value::as_array);
+            for target in targets.into_iter().flatten().filter_map(Value::as_str) {
+                copies.entry(target.to_string()).or_default().push(leaf.path.clone());
+            }
+        }
+        Self { copies: Arc::new(copies), ..self }
+    }
+
+    /// The same fields with others in front of them.
+    pub fn with_mapper(&self, mapper: Arc<DocMapper>) -> Self {
+        Self { copies: self.copies.clone(), ..Self::new(mapper, self.index.clone()) }
+    }
+
+    /// The fields whose values are copied to this one.
+    pub fn copied_to(&self, name: &str) -> impl Iterator<Item = &str> {
+        self.copies.get(name).into_iter().flatten().map(String::as_str)
     }
 
     /// Says what a script will need, by the names that are written in it.
@@ -124,6 +154,8 @@ struct Named {
     /// Makes the values if they are in no column.
     computed: Option<RefCell<Reader>>,
     numbers: Option<SegmentNumbers>,
+    /// Its number among those that are read from the source.
+    given: Option<usize>,
 }
 
 pub(super) struct Documents {
@@ -139,6 +171,8 @@ pub(super) struct Documents {
     named: RefCell<Vec<Rc<Named>>>,
     left_out: RefCell<HashMap<Box<str>, Option<VectorReader>>>,
     store: OnceCell<StoreReader>,
+    given: RefCell<Given>,
+    pace: RefCell<Pace>,
 }
 
 /// `values` in ascending order. Most documents have one.
@@ -179,7 +213,8 @@ impl Documents {
         chain: Chain,
     ) -> Self {
         let (named, left_out, store) = (RefCell::default(), RefCell::default(), OnceCell::new());
-        Self { fields, segment, splits, has_source, mishap, chain, named, left_out, store }
+        let (given, pace) = (RefCell::default(), RefCell::new(Pace::new()));
+        Self { fields, segment, splits, has_source, mishap, chain, named, left_out, store, given, pace }
     }
 
     /// What cannot be read is not the fault of the script.
@@ -268,6 +303,22 @@ impl Documents {
         store.get(doc).map(Some).map_err(|error| self.unreadable(read_error(error)))
     }
 
+    /// The values of a field that are read from the source.
+    fn read_given(&self, field: usize, doc: DocId) -> Result<Rc<[Scalar]>, String> {
+        let mut given = self.given.borrow_mut();
+        if let Some(values) = given.of(doc, field) {
+            return Ok(values);
+        }
+        // Sources may be long, so this looks at the time.
+        self.pace.borrow_mut().step(&self.mishap);
+        if self.mishap.is_set() {
+            return Err(OVER.into());
+        }
+        let Some(stored) = self.document(doc)? else { return Ok(Rc::default()) };
+        given.read(doc, &stored, &self.fields);
+        Ok(given.of(doc, field).unwrap_or_default())
+    }
+
     fn word(&self, named: &Named, column: &Texts, code: u64) -> Result<Rc<str>, String> {
         if let Some(word) = named.words.borrow().get(&code) {
             return Ok(word.clone());
@@ -287,16 +338,40 @@ impl Documents {
 impl Host for Documents {
     fn column(&self, name: &str) -> Result<Option<Column>, String> {
         let mut all = self.named.borrow_mut();
-        if let Some(id) = all.iter().position(|named| &*named.name == name) {
+        if let Some(id) = all.iter().position(|named| &*named.name == name && named.given.is_none()) {
             return Ok(Some(Column { id, kind: all[id].kind }));
         }
         let Some((held, kind)) = self.fields.find(name)? else { return Ok(None) };
         let held = held.map(|(column, held)| (column.into(), held));
         let (computed, numbers) = (self.computed(name)?, self.numbers(name)?);
         let (column, vectors, words) = (OnceCell::new(), OnceCell::new(), RefCell::default());
-        let named = Named { name: name.into(), held, kind, column, vectors, words, computed, numbers };
+        let named =
+            Named { name: name.into(), held, kind, column, vectors, words, computed, numbers, given: None };
         all.push(Rc::new(named));
         Ok(Some(Column { id: all.len() - 1, kind }))
+    }
+
+    fn given(&self, name: &str) -> Result<Option<Column>, String> {
+        let field = self.fields.mapper.mapped(name);
+        let Some(kind) = field.and_then(MappedField::given_to_scripts) else { return self.column(name) };
+        let mut all = self.named.borrow_mut();
+        let known = all.iter().position(|named| &*named.name == name && named.given.is_some());
+        let id = known.unwrap_or_else(|| {
+            let given = Some(self.given.borrow_mut().add(name));
+            all.push(Rc::new(Named {
+                name: name.into(),
+                held: None,
+                kind,
+                column: OnceCell::new(),
+                vectors: OnceCell::new(),
+                words: RefCell::default(),
+                computed: None,
+                numbers: None,
+                given,
+            }));
+            all.len() - 1
+        });
+        Ok(Some(Column { id, kind }))
     }
 
     fn read(&self, column: usize, doc: DocId, out: &mut Values) -> Result<(), Refusal> {
@@ -305,9 +380,13 @@ impl Host for Documents {
             out.push_str(&self.fields.index);
             return Ok(());
         }
+        if let Some(field) = named.given {
+            self.read_given(field, doc)?.iter().for_each(|value| value.give(named.kind, out));
+            return Ok(());
+        }
         if let Some(computed) = &named.computed {
             let values = computed.borrow_mut().attempt(doc);
-            let over = || Err(Refusal::Because("the work on the request is over".into()));
+            let over = || Err(Refusal::Because(OVER.into()));
             values.unwrap_or_else(over)?.iter().for_each(|value| value.give(named.kind, out));
             return Ok(());
         }

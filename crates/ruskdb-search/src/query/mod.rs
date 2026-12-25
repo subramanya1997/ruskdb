@@ -236,7 +236,9 @@ impl QueryBuilder {
 
     /// For an index as it is set up.
     pub fn for_index(config: &IndexConfig) -> Result<Self> {
-        Ok(Self::with_settings(DocMapper::new(config)?, &config.name, Settings::of(config)))
+        let builder = Self::with_settings(DocMapper::new(config)?, &config.name, Settings::of(config));
+        let fields = Fields::new(builder.mapper.clone(), config.name.as_str().into());
+        Ok(Self { fields: Arc::new(fields.with_copies(&config.mapping)), ..builder })
     }
 
     fn with_settings(mapper: DocMapper, index: &str, settings: Settings) -> Self {
@@ -249,7 +251,7 @@ impl QueryBuilder {
     /// The same with the runtime fields that a request brings along.
     pub(crate) fn with_runtime(&self, definitions: &Map<String, Value>) -> Result<Self> {
         let mapper = Arc::new(self.mapper.with_runtime(definitions)?);
-        let fields = Arc::new(Fields::new(mapper.clone(), self.fields.index.clone()));
+        let fields = Arc::new(self.fields.with_mapper(mapper.clone()));
         Ok(Self { mapper, fields, analyzer: self.analyzer.clone(), settings: self.settings.clone() })
     }
 

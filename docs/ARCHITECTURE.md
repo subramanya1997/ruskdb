@@ -810,6 +810,11 @@ document by document.
   Scripted searches give their core back now and then, and end with the
   request's timeout, its cancellation or the client's leaving. The first error
   of a script ends the search and is what the request answers.
+- **Fields without a column**, texts above all, are there for `field('name')`,
+  not for `doc['name']`. Their values come from the source, sorted and rounded
+  as a column would have them (`ruskdb-search/src/scripts/given.rs`). A source
+  is read once for each document, however many of its fields a script asks
+  for, and that takes far longer than looking into columns.
 - **Aggregations** take a script for their values, alone or to change those of
   a field. Its results for the documents that match are written into columns of
   a segment before the aggregations run (`ruskdb-search/src/aggs/made.rs`), so

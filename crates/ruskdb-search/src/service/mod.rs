@@ -18,7 +18,7 @@ mod validate;
 mod vectors;
 mod vocabulary;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
@@ -122,8 +122,6 @@ pub(crate) struct QueryContext {
     pub number: Option<u64>,
     pub config: Arc<IndexConfig>,
     pub builder: QueryBuilder,
-    /// The fields whose values are copied to another, by that one.
-    copies: BTreeMap<String, Vec<String>>,
     /// Fields that sources are returned without unless they are asked for.
     pub long_fields: Vec<String>,
 }
@@ -132,27 +130,19 @@ impl QueryContext {
     fn new(config: &IndexConfig) -> Result<Self> {
         static LAST: AtomicU64 = AtomicU64::new(0);
         let number = LAST.fetch_add(1, Relaxed);
-        let mut copies: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for leaf in config.mapping.leaves() {
-            let targets = leaf.field.options.get("copy_to").and_then(Value::as_array);
-            for target in targets.into_iter().flatten().filter_map(Value::as_str) {
-                copies.entry(target.to_string()).or_default().push(leaf.path.clone());
-            }
-        }
         let builder = QueryBuilder::for_index(config)?;
         let long = config.mapping.leaves().into_iter().filter(|leaf| crate::fetch::is_long(leaf.field.kind));
         let long_fields = match builder.mapper().system_fields() {
             Some(_) => long.map(|leaf| leaf.path).collect(),
             None => Vec::new(),
         };
-        Ok(Self { number: Some(number), config: Arc::new(config.clone()), builder, copies, long_fields })
+        Ok(Self { number: Some(number), config: Arc::new(config.clone()), builder, long_fields })
     }
 
     fn with_runtime(&self, definitions: &Map<String, Value>) -> Result<Self> {
         let builder = self.builder.with_runtime(definitions)?;
-        let (config, copies, long_fields) =
-            (self.config.clone(), self.copies.clone(), self.long_fields.clone());
-        Ok(Self { number: None, config, builder, copies, long_fields })
+        let (config, long_fields) = (self.config.clone(), self.long_fields.clone());
+        Ok(Self { number: None, config, builder, long_fields })
     }
 
     /// A setting of the index that is a number, which may be given as text.
@@ -179,7 +169,7 @@ impl QueryContext {
 
     /// The fields whose values are copied to this one.
     pub fn copied_to(&self, name: &str) -> impl Iterator<Item = &str> {
-        self.copies.get(name).into_iter().flatten().map(String::as_str)
+        self.builder.fields().copied_to(name)
     }
 }
 

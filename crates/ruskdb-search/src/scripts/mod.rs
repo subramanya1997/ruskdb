@@ -2,6 +2,7 @@
 //! an environment for each segment.
 
 mod computed;
+mod given;
 mod host;
 mod metric;
 mod numbers;
