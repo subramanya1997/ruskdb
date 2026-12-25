@@ -208,7 +208,7 @@ fn with_defaults(field: &FieldMapping, described: &mut Value) {
         described.entry(name).or_insert(value);
     };
     match field.kind {
-        Kind::Alias => return,
+        Kind::Alias | Kind::ConstantKeyword => return,
         Kind::Text => {
             set("analyzer", "default".into());
             set("norms", true.into());
@@ -228,7 +228,7 @@ fn each_field<'a>(
     for (name, field) in fields {
         let path = format!("{before}{name}");
         let inside = format!("{path}.");
-        if !matches!(field.kind, Kind::Object | Kind::Nested) {
+        if !field.kind.is_object() {
             visit(path, name, field);
         }
         each_field(&field.properties, &inside, visit);
@@ -248,8 +248,7 @@ fn describe_fields(mapping: &Mapping, names: &[&str], defaults: bool) -> Value {
             if defaults {
                 with_defaults(field, &mut described);
             }
-            let last = name.rsplit('.').next().unwrap_or(name);
-            let described = json!({ "full_name": path, "mapping": { last: described } });
+            let described = json!({ "full_name": path, "mapping": { name: described } });
             out.insert(path, described);
         }
     });

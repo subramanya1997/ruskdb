@@ -526,11 +526,14 @@ are therefore held in memory while they are small, together up to 8 MB, and
 only larger ones go to the scratch directory, without being synced: a disk
 that is busy or slow to sync does not hold up small batches.
 
-Hits that are equally good come in the order in which their documents are
-kept, which is that of the request, for documents that updates wrote as for
-others. With several indexing threads this holds for its first 128
-documents. Those after them are written in groups, each in order, and the
-groups follow each other in the order in which they arrived at a thread.
+Hits that are equally good come in the order in which their documents are kept,
+which is that of the request, for documents that updates wrote as for others.
+One that a request writes twice stands where it was written last. The updates
+of a request and its other operations are two commits side by side, each in
+order, and either may come first. With several indexing threads this holds for
+its first 128 documents. Those after them are written in groups, each in order,
+and the groups follow each other in the order in which they arrived at a
+thread.
 
 The write-ahead log (milestone 6) changes more than ack latency. Following
 turbopuffer and Elasticsearch serverless, queries will read the unindexed
@@ -678,6 +681,65 @@ they did not exist.
   `ignore_malformed`, a list that is broken as such is left out as a whole.
   Distances are calculated with the tables that Lucene has, and are the same
   to the last digit on every machine.
+
+### Names with dots
+
+A name with dots stands for a field in objects: `a.b` is `b` in `a`. With
+`subobjects: false`, for the whole mapping or for one object, there are no
+objects below: a field is called `a.b`, and there may be another one called
+`a`. Objects written in such a mapping are taken apart into names, and those
+of a document are followed by their names. The mapping can say so only when it
+is made, as fields that are there would change their names. A field in Tantivy
+is named by its whole path in either case, so such an index is searched,
+loaded and stored like any other.
+
+A few things follow from that. A value for the name of a sub-field (`t.raw`) is
+passed over, and a field whose name a sub-field has already is refused. Names
+with an empty part (`a..b`) are refused here though Elasticsearch takes them
+in such an index, as the fields that a type brings along are named that way.
+
+### Other names of a field
+
+A field has one name that is its own, by which the index holds it, and may have
+others. An `alias` field is another name for the field in its `path`. The
+fields of a `passthrough` object can be named without the object: `host` is
+`attributes.host`, unless the mapping has a `host` itself or an object with a
+higher `priority` has one. A `flattened` field with `passthrough` does the same
+for the keys among its `properties`.
+
+`Mapping::other_names` lists all of them with the field's own name, and
+`DocMapper` keeps that list. Nothing is indexed for them. A request may use any
+of the names; it is turned into the own name where a column or a list of terms
+is opened (`own_name`, or `whole_name` if it may be a key), and the answer is
+labelled with the name that was asked for. In lists of fields to search, a
+pattern finds a field once, however many of its names fit.
+
+Documents cannot write to an alias. A value for a name that lies in a
+`passthrough` object is kept in the source and not indexed, as in
+Elasticsearch. With `time_series_dimension: true` all fields in such an object
+are dimensions, and new texts in it become keywords.
+
+A runtime field hides whatever else goes by its name, be it a field, an alias,
+the short name of a field in a `passthrough` object or a value that all
+documents have. The other names of a hidden field still lead to what documents
+have, never to the runtime field. An alias may name a runtime field that no
+mapped field has the name of, but then finds nothing, as in Elasticsearch.
+
+### Values that all documents have
+
+A `constant_keyword` field has one value for a whole index, and the mapping is
+the only place that has it. Without a `value` the first document to bring one
+sets it, in the same way as a new field is added; from then on a document with
+another value is refused. There is nothing in the splits, not even for the
+documents that repeat it.
+
+So a query on such a field has its answer before any split is opened: all
+documents or none (`query/constants.rs`). Patterns, ranges and typos are tried
+on the one value. The same code answers for `_index`, which also goes by the
+aliases of the index, and `_index_mode`; these are no words, so expressions,
+ranges and typos are refused there. As in Elasticsearch, a `*` stands for
+anything in every clause on these fields, also in `term`. Sorting, aggregations, scripts and `fields` take it from the
+mapping, also for documents whose source does not have it.
 
 ### What is kept of a source
 
@@ -904,6 +966,11 @@ document by document.
   Scripted searches give their core back now and then, and end with the
   request's timeout, its cancellation or the client's leaving. The first error
   of a script ends the search and is what the request answers.
+- **Fields without a column**, texts above all, are there for `field('name')`,
+  not for `doc['name']`. Their values come from the source, sorted and rounded
+  as a column would have them (`ruskdb-search/src/scripts/given.rs`). A source
+  is read once for each document, however many of its fields a script asks
+  for, and that takes far longer than looking into columns.
 - **Aggregations** take a script for their values, alone or to change those of
   a field. Its results for the documents that match are written into columns of
   a segment before the aggregations run (`ruskdb-search/src/aggs/made.rs`), so
@@ -919,6 +986,12 @@ document by document.
   rounded as a column would, and only `fields` shows them as the script has
   them. What aggregations find in a split is not kept for later requests when
   runtime fields are involved.
+- **`lookup` fields** (`ruskdb-search/src/service/elsewhere.rs`) are runtime
+  fields that show what documents of another index have, once a page of hits
+  is complete. Each different value they are found by takes one small search,
+  eight at a time. A request may cause 65,536 of them, through no more than
+  five lookups behind each other, and get 128 MiB from them. Answers with such
+  fields are not kept, as the other index may change.
 - **Fields with a script** (`ruskdb-split/src/scripted.rs`) are calculated when
   a document is indexed, right after its other fields are known, and stored
   like any other. A script may read a field that another one makes; then that

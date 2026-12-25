@@ -2,6 +2,7 @@
 //! an environment for each segment.
 
 mod computed;
+mod given;
 mod host;
 mod metric;
 mod numbers;
@@ -106,10 +107,31 @@ impl Ready {
         fields: &Arc<Fields>,
         occasion: &Occasion,
     ) -> Result<Self, Problem> {
+        Self::make(asked, context, false, fields, occasion)
+    }
+
+    /// The same to be tried out, with all the limits there are.
+    pub fn to_try(
+        asked: Asked,
+        context: Context,
+        fields: &Arc<Fields>,
+        occasion: &Occasion,
+    ) -> Result<Self, Problem> {
+        Self::make(asked, context, true, fields, occasion)
+    }
+
+    fn make(
+        asked: Asked,
+        context: Context,
+        is_bounded: bool,
+        fields: &Arc<Fields>,
+        occasion: &Occasion,
+    ) -> Result<Self, Problem> {
         let script = asked.compile(&occasion.scripts, context)?;
         let (fields, splits, mishap) = (fields.clone(), occasion.splits.clone(), occasion.mishap.clone());
         fields.announce(&script, &mishap);
-        let inner = Inner { asked, script, field: None, is_bounded: false, fields, splits, mishap };
+        let field = context.name().ends_with("_field").then(|| context.name().into());
+        let inner = Inner { asked, script, field, is_bounded, fields, splits, mishap };
         let ready = Self(Arc::new(inner));
         if ready.script().lang() == Lang::Expression {
             // Names that mean nothing are found before any document is.

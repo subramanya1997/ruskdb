@@ -61,7 +61,15 @@ pub fn settle_runtime(name: &str, definition: &Value) -> Result<Map<String, Valu
             ("format" | "locale", "date") if value.is_null() => continue,
             ("format" | "locale", "date") => java_text(value).into(),
             ("fields", "composite") => members(name, value)?,
-            ("target_index" | "input_field" | "target_field" | "fetch_fields", "lookup") => value.clone(),
+            ("target_index" | "input_field" | "target_field" | "fetch_fields", "lookup")
+                if value.is_null() =>
+            {
+                return Err(mapping_error(format!(
+                    "[{option}] on runtime field [{name}] of type [lookup] must not have a [null] value"
+                )));
+            }
+            ("target_index" | "input_field" | "target_field", "lookup") => java_text(value).into(),
+            ("fetch_fields", "lookup") => fetched(value)?,
             _ => {
                 return Err(mapping_error(format!(
                     "unknown parameter [{option}] on runtime field [{name}] of type [{kind}]"
@@ -69,6 +77,9 @@ pub fn settle_runtime(name: &str, definition: &Value) -> Result<Map<String, Valu
             }
         };
         settled.insert(option.clone(), value);
+    }
+    if kind == "lookup" {
+        check_lookup(name, &settled)?;
     }
     let has = |option: &str| settled.contains_key(option);
     let missing = match kind.as_str() {
@@ -80,6 +91,57 @@ pub fn settle_runtime(name: &str, definition: &Value) -> Result<Map<String, Valu
         _ => return Ok(settled),
     };
     Err(illegal(missing))
+}
+
+/// The fields that a lookup shows of the documents it finds.
+fn fetched(value: &Value) -> Result<Value> {
+    let Value::Array(fields) = value else {
+        let reason = format!("[fetch_fields] must be a list, but was a {}", java_class(value));
+        return Err(mapping_error(reason));
+    };
+    let read = |field: &Value| match field {
+        Value::String(name) => Ok(json!({ "field": name })),
+        Value::Object(options) => {
+            let mut settled = Map::new();
+            for option in ["field", "format"] {
+                match options.get(option) {
+                    None | Some(Value::Null) => {}
+                    Some(Value::String(text)) => drop(settled.insert(option.into(), text.as_str().into())),
+                    Some(other) => {
+                        let class = java_class(other);
+                        let reason =
+                            format!("[{option}] of [fetch_fields] must be a text, but was a {class}");
+                        return Err(mapping_error(reason));
+                    }
+                }
+            }
+            match settled.contains_key("field") {
+                true => Ok(settled.into()),
+                false => Err(mapping_error("[field] parameter of [fetch_fields] must be provided")),
+            }
+        }
+        other => {
+            let other = java_text(other);
+            Err(mapping_error(format!("unexpected value [{other}] for [fetch_fields] parameter")))
+        }
+    };
+    fields.iter().map(read).collect()
+}
+
+/// Whether a lookup says everything that is needed to find documents.
+fn check_lookup(name: &str, settled: &Map<String, Value>) -> Result<()> {
+    for option in ["target_index", "input_field", "target_field"] {
+        if settled.get(option).and_then(Value::as_str).is_none_or(str::is_empty) {
+            return Err(illegal(format!("[{option}] parameter must be specified")));
+        }
+    }
+    if settled.get("fetch_fields").and_then(Value::as_array).is_none_or(Vec::is_empty) {
+        return Err(mapping_error("[fetch_fields] parameter must not be empty"));
+    }
+    if settled["input_field"] == name {
+        return Err(illegal(format!("lookup field [{name}] can't use input from itself")));
+    }
+    Ok(())
 }
 
 const NO_SCRIPT: &str = "Field [on_script_error] requires field [script] to be configured";
@@ -264,6 +326,14 @@ mod tests {
                 "on_script_error": "continue",
             })
         );
+        let lookup = |fields: Value| {
+            json!({ "type": "lookup", "target_index": "i", "input_field": "a", "target_field": "b",
+                    "fetch_fields": fields })
+        };
+        assert_eq!(
+            settled(lookup(json!(["x", { "field": "y", "format": "z", "include_unmapped": true }]))),
+            lookup(json!([{ "field": "x" }, { "field": "y", "format": "z" }]))
+        );
         let several =
             json!({ "type": "composite", "script": "emit(1)", "fields": { "a": { "type": "ip" } } });
         assert_eq!(settled(several.clone())["fields"], several["fields"]);
@@ -283,6 +353,20 @@ mod tests {
             (json!({ "type": "long", "on_script_error": "continue" }), "requires field [script]"),
             (json!({ "type": "long", "on_script_error": "x", "script": "1" }), "Unknown value [x]"),
             (json!({ "type": "long", "meta": { "x": 3 } }), "but got Integer[3] for field [f]"),
+            (json!({ "type": "lookup", "script": "1" }), "unknown parameter [script] on runtime field [f]"),
+            (json!({ "type": "lookup" }), "[target_index] parameter must be specified"),
+            (json!({ "type": "lookup", "target_index": null }), "must not have a [null] value"),
+            (
+                json!({ "type": "lookup", "target_index": "i", "input_field": "a", "target_field": "b" }),
+                "[fetch_fields] parameter must not be empty",
+            ),
+            (json!({ "type": "lookup", "fetch_fields": [{}] }), "[field] parameter of [fetch_fields]"),
+            (json!({ "type": "lookup", "fetch_fields": [5] }), "unexpected value [5] for [fetch_fields]"),
+            (
+                json!({ "type": "lookup", "target_index": "i", "input_field": "f", "target_field": "b",
+                        "fetch_fields": ["a"] }),
+                "lookup field [f] can't use input from itself",
+            ),
             (json!({ "type": "composite", "script": "1" }), "must declare its [fields]"),
             (json!({ "type": "composite", "fields": {} }), "must declare a [script]"),
             (

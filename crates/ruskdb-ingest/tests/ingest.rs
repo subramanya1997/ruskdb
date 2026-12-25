@@ -78,6 +78,16 @@ async fn updates_and_long_requests_keep_their_order() {
         };
         cluster.ingest.write(&name, sent.iter().map(upsert).collect()).await.unwrap();
         assert_eq!(cluster.search_ids(&name, all(100)).await, sent);
+        // One that is written again stands where it was written last.
+        let again = format!("again-{round}");
+        cluster.create_index(logs_config(&again)).await;
+        let status =
+            |(n, id): (usize, &String)| DocInput { raw: format!(r#"{{"status":{n}}}"#), ..upsert(id) };
+        let twice = sent.iter().chain(&sent[..50]).enumerate().map(status);
+        let items = cluster.ingest.write(&again, twice.collect()).await.unwrap();
+        let first = items[0].seq_no;
+        assert!(items.iter().zip(first..).all(|(item, seq_no)| item.seq_no == seq_no), "{items:?}");
+        assert_eq!(cluster.search_ids(&again, all(100)).await, [&sent[50..], &sent[..50]].concat());
 
         let name = format!("many-{round}");
         cluster.create_index(logs_config(&name)).await;

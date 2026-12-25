@@ -375,6 +375,46 @@ async fn a_word_may_be_empty() {
     }
 }
 
+/// Words that lose all their letters are looked for where an index has them.
+/// Those of older formats do not.
+#[tokio::test(flavor = "multi_thread")]
+async fn words_without_letters_are_nowhere_in_older_indexes() {
+    for format in [2, CURRENT_FORMAT] {
+        let config = json!({
+            "name": "k",
+            "format": format,
+            "mapping": { "properties": {
+                "t": { "type": "text", "analyzer": "plain" }, "f": { "type": "text", "analyzer": "sorted" },
+            } },
+            "analysis": {
+                "filter": { "letters": { "type": "pattern_replace", "pattern": "[^a-z]", "replacement": "" } },
+                "analyzer": {
+                    "plain": { "tokenizer": "whitespace", "filter": ["letters"] },
+                    "sorted": { "tokenizer": "whitespace", "filter": ["letters", "fingerprint"] },
+                },
+            },
+        });
+        let cluster = TestCluster::new();
+        cluster.create_index(serde_json::from_value(config).unwrap()).await;
+        let texts = ["rock & roll", "roll rock", "b a", "&"].into_iter().enumerate();
+        let docs: Vec<Value> = texts.map(|(n, t)| json!({ "_id": n.to_string(), "t": t, "f": t })).collect();
+        cluster.ingest_docs("k", &docs).await.unwrap();
+        let is_old = format != CURRENT_FORMAT;
+        let all = |query: &str| json!({ "match": { "t": { "query": query, "operator": "and" } } });
+        assert_eq!(ids(&cluster, all("rock & roll")).await, if is_old { vec![0, 1] } else { vec![0] });
+        let nothing = json!({ "match": { "t": { "query": "&", "zero_terms_query": "all" } } });
+        assert_eq!(ids(&cluster, nothing).await, if is_old { vec![0, 1, 2, 3] } else { vec![0, 3] });
+        // No word is near one without letters, but such a one is near others.
+        let near = |query: &str| json!({ "match": { "t": { "query": query, "fuzziness": 1 } } });
+        assert_eq!(ids(&cluster, near("&")).await, if is_old { vec![] } else { vec![0, 3] });
+        assert_eq!(ids(&cluster, near("a")).await, if is_old { vec![2] } else { vec![0, 2, 3] });
+        // They are not among the words that stand for a whole text.
+        for query in ["rock & roll", "& roll & rock"] {
+            assert_eq!(ids(&cluster, json!({ "match": { "f": query } })).await, [0, 1], "{format} {query}");
+        }
+    }
+}
+
 /// The empty values of an array are marked like others. The last one is not
 /// by the unified highlighter.
 #[tokio::test(flavor = "multi_thread")]

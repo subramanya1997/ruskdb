@@ -2,19 +2,20 @@
 
 use std::borrow::Cow;
 use std::collections::btree_map::Entry;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::RangeInclusive;
 
 use regex::Regex;
 use ruskdb_common::{
     Dynamic, Error, FieldMapping, FieldType, IndexConfig, Kind, Mapping, Problem, Result, is_runtime_type,
-    java_text, mapping_error, name_length, name_too_long, settle_runtime,
+    java_text, mapping_error, name_length, name_too_long, only_a_name, settle_runtime,
 };
 use ruskdb_dates::DateFormat;
 use ruskdb_geo::{NOT_NUMBERS, points_in};
 use serde_json::{Map, Value, json};
 
-use crate::document::{NOT_GIVEN, no_object, not_an_object, unreadable};
+use crate::constant;
+use crate::document::{NOT_GIVEN, check_key, no_object, not_an_object, unreadable};
 use crate::features::FeatureField;
 use crate::flattened::{Flat, each_value};
 use crate::mapper::{DocMapper, ignores_malformed, reading, takes_anything};
@@ -52,6 +53,10 @@ pub(crate) struct Inference {
 pub(crate) struct Finder<'a, 'd> {
     rules: &'a Inference,
     id: &'a str,
+    /// Names that other fields go by.
+    taken: &'a HashMap<String, String>,
+    /// Whether those that can are to tell time series apart.
+    dimensions: bool,
     /// The runtime fields it has brought so far.
     runtime: &'a mut Map<String, Value>,
     /// How many fields it has brought so far, of all kinds.
@@ -372,22 +377,31 @@ impl Inference {
     pub fn finder<'a, 'd>(
         &'a self,
         id: &'a str,
+        taken: &'a HashMap<String, String>,
+        dimensions: bool,
         runtime: &'a mut Map<String, Value>,
         brought: &'a mut usize,
         ignored: &'a mut BTreeSet<Cow<'d, str>>,
     ) -> Finder<'a, 'd> {
-        Finder { rules: self, id, runtime, brought, ignored }
+        Finder { rules: self, id, taken, dimensions, runtime, brought, ignored }
     }
 
-    /// Whether values of `key` in the object at `parent` are those of a
-    /// runtime field that is known.
-    pub fn is_runtime(&self, parent: &str, key: &str) -> bool {
-        !key.contains('.') && self.runtime.contains(&full_name(parent, key))
+    /// Whether values at `path` are those of a runtime field that is known.
+    pub fn is_runtime(&self, path: &str) -> bool {
+        self.runtime.contains(path)
     }
 
     /// What the field at `path` with this value is to be, in an object that
-    /// makes new ones runtime fields or not.
-    fn field(&self, path: &str, name: &str, value: &Value, as_runtime: bool) -> Result<Found> {
+    /// makes new ones runtime fields or not. `is_dimension` if it is to tell
+    /// time series apart, unless it is a runtime field.
+    fn field(
+        &self,
+        path: &str,
+        name: &str,
+        value: &Value,
+        as_runtime: bool,
+        is_dimension: bool,
+    ) -> Result<Found> {
         let (detected, default) = self.detect(value);
         let runtime = |definition: Value| match definition.get("type").map(java_text) {
             Some(kind) if !is_runtime_type(&kind) => {
@@ -395,23 +409,34 @@ impl Inference {
             }
             _ => settle_runtime(path, &definition).map(Found::Runtime),
         };
-        match self.template(path, name, detected) {
+        let field = match self.template(path, name, detected) {
             Some(template) if template.is_runtime => {
-                runtime(filled(&template.mapping, name, runtime_type(detected)))
+                return runtime(filled(&template.mapping, name, runtime_type(detected)));
             }
-            Some(template) => template.field(path, name, default.kind.name()).map(Found::Field),
-            None if as_runtime && detected == "object" => Ok(Found::Path),
-            None if as_runtime => runtime(match default.text("format") {
-                Some(format) if detected == "date" => json!({ "type": "date", "format": format }),
-                _ => json!({ "type": runtime_type(detected) }),
-            }),
-            None => Ok(Found::Field(default)),
-        }
+            Some(template) => template.field(path, name, default.kind.name())?,
+            None if as_runtime && detected == "object" => return Ok(Found::Path),
+            None if as_runtime => {
+                return runtime(match default.text("format") {
+                    Some(format) if detected == "date" => json!({ "type": "date", "format": format }),
+                    _ => json!({ "type": runtime_type(detected) }),
+                });
+            }
+            None if is_dimension && default.kind == Kind::Text => FieldMapping::new(Kind::Keyword),
+            None => default,
+        };
+        let field = if is_dimension && !field.is_alias() { field.as_dimension()? } else { field };
+        Ok(Found::Field(field))
     }
 
     /// The first template that is for a field with values of this type.
     fn template(&self, path: &str, name: &str, detected: &str) -> Option<&Template> {
         self.templates.iter().find(|template| template.matches(path, name, detected))
+    }
+
+    /// What a template makes of objects, if there is one for them.
+    fn kind_of_objects(&self, path: &str, name: &str) -> Result<Option<Kind>> {
+        let template = self.template(path, name, "object").filter(|template| !template.is_runtime);
+        template.map(|template| Ok(template.field(path, name, "object")?.kind)).transpose()
     }
 
     /// Whether a new list at `path` is to have points. What else the template
@@ -490,8 +515,14 @@ fn no_field(why: Error) -> Error {
     Problem::bad("document_parsing_exception", reason).because(why).into()
 }
 
-fn full_name(parent: &str, key: &str) -> String {
+pub(crate) fn full_name(parent: &str, key: &str) -> String {
     if parent.is_empty() { key.to_string() } else { format!("{parent}.{key}") }
+}
+
+/// Whether a value of a field of this type can be an object.
+fn takes_objects(kind: Kind) -> bool {
+    matches!(kind, Kind::Flattened | Kind::GeoPoint | Kind::RankFeatures | Kind::SparseVector)
+        || kind.ends().is_some()
 }
 
 impl Finder<'_, '_> {
@@ -506,6 +537,41 @@ impl Finder<'_, '_> {
         key: &str,
         value: &Value,
     ) -> Result<()> {
+        if let Some((first, rest)) = key.split_once('.') {
+            self.check_depth(parent, key, value)?;
+            let inner = Map::from_iter([(rest.to_string(), value.clone())]);
+            return self.add(fields, dynamic, parent, first, &Value::Object(inner));
+        }
+        self.add_named(fields, dynamic, parent, key, value, false)
+    }
+
+    /// The same for an object whose fields have names with dots.
+    pub fn add_dotted(
+        &mut self,
+        fields: &mut BTreeMap<String, FieldMapping>,
+        dynamic: Dynamic,
+        parent: &str,
+        key: &str,
+        value: &Value,
+    ) -> Result<()> {
+        let Value::Object(object) = value else {
+            return self.add_named(fields, dynamic, parent, key, value, true);
+        };
+        let kind = match fields.get(key) {
+            Some(known) => Some(known.kind),
+            None => self.rules.kind_of_objects(&full_name(parent, key), key).map_err(no_field)?,
+        };
+        if kind.is_some_and(takes_objects) {
+            return self.add_named(fields, dynamic, parent, key, value, true);
+        }
+        self.check_depth(parent, key, value)?;
+        object.iter().try_for_each(|(inner, value)| {
+            check_key(inner)?;
+            self.add_dotted(fields, dynamic, parent, &format!("{key}.{inner}"), value)
+        })
+    }
+
+    fn check_depth(&self, parent: &str, key: &str, value: &Value) -> Result<()> {
         // Before anything is done for each of the objects around it.
         let names = parent.split('.').filter(|name| !name.is_empty()).chain(key.split('.'));
         let depth = names.clone().count() + usize::from(value.is_object());
@@ -518,14 +584,28 @@ impl Finder<'_, '_> {
             let reason = format!("failed to parse: {why}");
             return Err(Problem::bad("document_parsing_exception", reason).because(cause).into());
         }
-        if let Some((first, rest)) = key.split_once('.') {
-            let inner = Map::from_iter([(rest.to_string(), value.clone())]);
-            return self.add(fields, dynamic, parent, first, &Value::Object(inner));
-        }
+        Ok(())
+    }
+
+    /// What `add` does for a key that is the name of a field, which only has
+    /// dots if the names are `dotted`.
+    fn add_named(
+        &mut self,
+        fields: &mut BTreeMap<String, FieldMapping>,
+        dynamic: Dynamic,
+        parent: &str,
+        key: &str,
+        value: &Value,
+        dotted: bool,
+    ) -> Result<()> {
+        self.check_depth(parent, key, value)?;
         if value.is_null() {
             return Ok(());
         }
         let path = full_name(parent, key);
+        if self.taken.contains_key(&path) {
+            return Ok(());
+        }
         if let Some(max) = self.rules.max_name.filter(|max| name_length(key) > *max) {
             if !self.rules.ignores_long_names {
                 return Err(name_too_long(key, max).into());
@@ -543,7 +623,10 @@ impl Finder<'_, '_> {
                 None => self.rules.makes_points(&path, key),
             };
             if vector.is_none() && (!has_points || items.is_empty()) {
-                return items.iter().try_for_each(|item| self.add(fields, dynamic, parent, key, item));
+                return items.iter().try_for_each(|item| match dotted {
+                    true => self.add_dotted(fields, dynamic, parent, key, item),
+                    false => self.add_named(fields, dynamic, parent, key, item, false),
+                });
             }
         }
         let field = match fields.entry(key.to_string()) {
@@ -563,7 +646,12 @@ impl Finder<'_, '_> {
                 let found = match room {
                     Some(0) if !takes_no_room => None,
                     _ if vector.is_some() => vector,
-                    _ => match self.rules.field(&path, key, value, as_runtime).map_err(no_field)? {
+                    _ => match self
+                        .rules
+                        .field(&path, key, value, as_runtime, self.dimensions)
+                        .map_err(no_field)?
+                    {
+                        Found::Field(field) if field.is_alias() => return Err(only_a_name("write", &path)),
                         Found::Field(field) => Some(field),
                         Found::Runtime(field) => {
                             // Of several values the last one counts.
@@ -596,14 +684,30 @@ impl Finder<'_, '_> {
             }
         };
         match value {
+            _ if field.kind == Kind::ConstantKeyword => {
+                if let Some(told) = constant::take(&path, field, self.id, value)? {
+                    *field = told;
+                }
+                Ok(())
+            }
             _ if !field.kind.is_object() => self.check(field, &path, value),
             _ if !field.flag("enabled", true) => Ok(()),
             // It is new, so it takes any field unless its template says
             // otherwise.
             Value::Object(object) => match (field.dynamic().unwrap_or(dynamic), object.keys().next()) {
-                (dynamic @ (Dynamic::True | Dynamic::Runtime), _) => object
-                    .iter()
-                    .try_for_each(|(key, value)| self.add(&mut field.properties, dynamic, &path, key, value)),
+                (dynamic @ (Dynamic::True | Dynamic::Runtime), _) => {
+                    let dotted = field.is_dotted();
+                    let around = std::mem::replace(&mut self.dimensions, field.has_dimensions());
+                    let done = object.iter().try_for_each(|(key, value)| match dotted {
+                        true => {
+                            check_key(key)?;
+                            self.add_dotted(&mut field.properties, dynamic, &path, key, value)
+                        }
+                        false => self.add(&mut field.properties, dynamic, &path, key, value),
+                    });
+                    self.dimensions = around;
+                    done
+                }
                 (Dynamic::Strict, Some(key)) => Err(not_allowed(&path, key).into()),
                 _ => Ok(()),
             },
@@ -622,6 +726,9 @@ impl Finder<'_, '_> {
         }
         if field.options.contains_key("script") {
             return Err(unreadable(path, field.kind, self.id, value, NOT_GIVEN.into()));
+        }
+        for (name, sub_field) in field.fields.iter().filter(|(_, field)| field.constant().is_some()) {
+            constant::take(&format!("{path}.{name}"), sub_field, self.id, value)?;
         }
         let sure = match (field.kind.field_type(), value) {
             // Refused, but not for the value.
@@ -685,7 +792,8 @@ mod tests {
         let (mut fields, mut runtime) = (BTreeMap::new(), Map::new());
         let (mut brought, mut ignored) = (0, BTreeSet::new());
         for (key, value) in document.as_object().unwrap() {
-            let mut finder = rules.finder("1", &mut runtime, &mut brought, &mut ignored);
+            let none = HashMap::new();
+            let mut finder = rules.finder("1", &none, false, &mut runtime, &mut brought, &mut ignored);
             finder.add(&mut fields, dynamic, "", key, value).unwrap();
         }
         let mut fields = serde_json::to_value(&fields).unwrap();

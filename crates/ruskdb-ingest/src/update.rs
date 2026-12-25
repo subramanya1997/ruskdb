@@ -181,6 +181,8 @@ async fn commit(ctx: &Arc<IndexerContext>, chains: Vec<Chain>) -> Results {
     }
     let mut results = Results::new();
     let mut chains: Vec<Arc<Chain>> = chains.into_iter().map(Arc::new).collect();
+    // A document stands where it was written last.
+    chains.sort_by_key(|chain| chain.steps.last().map(|step| (step.waiter, step.place)));
     let (mut growths, mut unmapped) = (0, Arc::new(HashMap::new()));
     let script_time = ScriptTime::new(chains.iter().flat_map(|chain| &chain.steps).map(|step| step.waiter));
     let script_time = Arc::new(script_time);
@@ -262,6 +264,25 @@ async fn map_fields(
     Ok(grown.refused)
 }
 
+/// The place of each step among all of them, which is that of the operation in
+/// its request, chain by chain. And where the steps of each chain begin.
+fn places_of_steps(chains: &[Arc<Chain>]) -> (Vec<u64>, Vec<usize>) {
+    let steps = || chains.iter().flat_map(|chain| &chain.steps).map(|step| (step.waiter, step.place));
+    let mut in_order: Vec<(usize, (usize, usize))> = steps().enumerate().collect();
+    in_order.sort_unstable_by_key(|(_, asked)| *asked);
+    let mut places = vec![0; in_order.len()];
+    for (place, (step, _)) in (0..).zip(in_order) {
+        places[step] = place;
+    }
+    let mut firsts = Vec::with_capacity(chains.len());
+    let mut next = 0;
+    for chain in chains {
+        firsts.push(next);
+        next += chain.steps.len();
+    }
+    (places, firsts)
+}
+
 /// Works out the chains and publishes what comes of them. The fields of those
 /// that are `unmapped` cannot be added.
 async fn run_round(
@@ -299,12 +320,8 @@ async fn run_round(
         .map(|(places, version)| Expected { places: places.clone(), deleted_version: Some(*version) });
     let expected: HashMap<String, Expected> =
         chains.iter().map(|chain| chain.id.clone()).zip(expected).collect();
-    let mut operations = 0;
-    let mut first_places = Vec::with_capacity(chains.len());
-    for chain in &chains {
-        first_places.push(operations);
-        operations += chain.steps.len() as u64;
-    }
+    let (step_places, first_steps) = places_of_steps(&chains);
+    let operations = step_places.len() as u64;
 
     let waiters: HashSet<usize> = chains.iter().flat_map(|c| &c.steps).map(|step| step.waiter).collect();
     let at_once = ctx.config.writer_threads.max(1);
@@ -324,7 +341,8 @@ async fn run_round(
             chains: chains.clone(),
             places,
             deleted_versions,
-            first_places,
+            step_places,
+            first_steps,
             splits,
             vectors: Mutex::default(),
             limits,
@@ -430,9 +448,10 @@ struct Worker {
     places: Vec<Vec<Place>>,
     /// The versions of the deletions that are remembered of each.
     deleted_versions: Vec<Option<u64>>,
-    /// The place of each chain's first step among the operations of the
-    /// commit.
-    first_places: Vec<u64>,
+    /// The places of all steps among the operations of the commit, chain by
+    /// chain, and where those of each chain begin.
+    step_places: Vec<u64>,
+    first_steps: Vec<usize>,
     splits: HashMap<String, Opened>,
     /// The vectors of those of their segments, by split and segment, that
     /// have been needed for documents whose source lacks them.
@@ -490,7 +509,7 @@ impl Worker {
                 mapper: &self.mapper,
                 limits: &self.limits,
                 unmapped: self.unmapped.get(&chain.id),
-                first_place: self.first_places[number],
+                places: &self.step_places[self.first_steps[number]..],
             };
             let mut missing = NewFields::default();
             let (done, end) = work_out(&context, chain, there, &mut tally, &mut missing);
@@ -614,7 +633,8 @@ struct Context<'a> {
     limits: &'a Allowances,
     /// Why the fields it brings cannot be added to the mapping.
     unmapped: Option<&'a Error>,
-    first_place: u64,
+    /// Those of its steps among the operations of the commit.
+    places: &'a [u64],
 }
 
 /// Why something may not be done under a `condition`, given the document
@@ -680,7 +700,8 @@ enum Next {
         condition: Option<Condition>,
         outcome: Outcome,
     },
-    Removed,
+    /// It goes. This is what was left of it, if that is wanted.
+    Removed(Option<String>),
     /// Why it cannot be written as it is to be.
     Conflict(String),
 }
@@ -711,10 +732,11 @@ fn what_next(
     match &update.script {
         Some(script) if now.is_some() || script.on_insert => {
             let known = now.map(|now| (now.version, routing));
-            let subject = Subject { index: context.index, id, source: &source, known };
+            let returned = update.return_source;
+            let subject = Subject { index: context.index, id, source: &source, known, returned };
             Ok(match context.limits.script_time.charge(step.waiter, || script.run(&subject))? {
                 Verdict::Write(raw) => written(raw),
-                Verdict::Delete => Next::Removed,
+                Verdict::Delete(left) => Next::Removed(left),
                 Verdict::Nothing if now.is_some() => Next::Kept,
                 Verdict::Nothing => Next::Declined,
             })
@@ -803,7 +825,7 @@ fn work_out(
     tally: &mut Tally,
     missing_fields: &mut NewFields,
 ) -> (Vec<Done>, End) {
-    let Context { index, uuid, mapper, limits, unmapped, first_place } = *context;
+    let Context { index, uuid, mapper, limits, unmapped, places } = *context;
     // An index from before versions were kept has only first ones.
     let versioned = mapper.system_fields().is_some();
     let mut build = |raw: &str| {
@@ -827,7 +849,7 @@ fn work_out(
         Done { error: Some(error), ..Outcome::Missing.into() }
     };
     let mut done = Vec::with_capacity(chain.steps.len());
-    for (place, step) in (first_place..).zip(&chain.steps) {
+    for (&place, step) in places.iter().zip(&chain.steps) {
         let input = &step.inputs[step.input];
         // A document routed elsewhere is not there for whoever wants to do
         // something to it. Written again, it is replaced all the same: there
@@ -886,7 +908,7 @@ fn work_out(
                 }
             }
             Action::Update(update) => {
-                let mut refusal = None;
+                let (mut refusal, mut removed) = (None, None);
                 let next = what_next(context, &chain.id, step, update, now.as_ref())
                     .and_then(|next| finished(context, &chain.id, step, update, now.as_ref(), next));
                 let next = next.map(|next| match next {
@@ -899,7 +921,8 @@ fn work_out(
                     let left = match &next {
                         Next::Kept => now.as_ref().and_then(|now| now.raw.as_deref()),
                         Next::Written { raw, .. } => Some(raw.as_str()),
-                        Next::Missing | Next::Declined | Next::Removed | Next::Conflict(_) => None,
+                        Next::Removed(left) => left.as_deref(),
+                        Next::Missing | Next::Declined | Next::Conflict(_) => None,
                     };
                     if let (Some(left), true) = (left, update.return_source) {
                         limits.returned.add(step.waiter, left.len())?;
@@ -917,8 +940,9 @@ fn work_out(
                         now = Some(Now { raw: Some(raw.into()), version, seq_no, routing });
                         Ok(outcome)
                     }
-                    Next::Removed => {
+                    Next::Removed(left) => {
                         (built, now, touched) = (None, None, true);
+                        removed = left;
                         deleted_version = Some(version);
                         Ok(Outcome::Deleted)
                     }
@@ -932,7 +956,7 @@ fn work_out(
                 });
                 match (next, &now) {
                     (Ok(Outcome::Conflict), _) => Done { error: refusal, ..Outcome::Conflict.into() },
-                    (Ok(Outcome::Deleted), _) => as_new(Outcome::Deleted),
+                    (Ok(Outcome::Deleted), _) => Done { source: removed, ..as_new(Outcome::Deleted) },
                     (Ok(Outcome::Declined), _) => Outcome::Declined.into(),
                     (Ok(outcome), Some(now)) if outcome != Outcome::Missing => {
                         let source =

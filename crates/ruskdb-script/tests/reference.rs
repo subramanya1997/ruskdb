@@ -233,3 +233,21 @@ fn ingest() {
         (key, run())
     });
 }
+
+#[test]
+fn knows_what_goes_by_the_clock_or_by_chance() {
+    for changing in [
+        "System.currentTimeMillis()",
+        "new Date ().getTime()",
+        "Supplier now = Date::new; now.get()",
+        "Math.random() < 0.5",
+        "UUID.randomUUID().toString()",
+        "Collections.shuffle(list)",
+        "TimeZone.getDefault().rawOffset",
+    ] {
+        assert!(ruskdb_script::may_change(changing), "{changing}");
+    }
+    for same in ["doc['Dates'].value", "new SimpleDateFormat('y')", "emit(params._source.at)", "nowhere"] {
+        assert!(!ruskdb_script::may_change(same), "{same}");
+    }
+}
