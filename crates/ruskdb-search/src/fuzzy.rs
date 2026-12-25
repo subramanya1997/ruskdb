@@ -11,6 +11,7 @@
 //! once, would outscore the word that was actually typed. Elasticsearch
 //! blends frequencies the same way.
 
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 
@@ -21,7 +22,7 @@ use tantivy::query::{
 };
 use tantivy::schema::Field;
 use tantivy::schema::IndexRecordOption;
-use tantivy::{Searcher, Term};
+use tantivy::{Searcher, SegmentReader, Term};
 
 /// At most this many indexed words stand in for one typed word, closest
 /// first and then most common first. Elasticsearch's default is the same.
@@ -36,11 +37,17 @@ const REST_OF_PREFIX_SCORE: f32 = 0.1;
 const MAX_CANDIDATES: usize = 200_000;
 
 type SegmentWord = (SegmentId, Field, String, u8, bool);
-/// Words with the number of documents holding each.
-type Words = Arc<Vec<(String, u64)>>;
+type Words = Vec<Word>;
+
+/// An indexed word near a typed one.
+struct Word {
+    text: String,
+    edits: usize,
+    doc_freq: u64,
+}
 
 /// The closest indexed words to a typed word, per segment.
-static SEGMENT_WORDS: LazyLock<moka::sync::Cache<SegmentWord, Words>> =
+static SEGMENT_WORDS: LazyLock<moka::sync::Cache<SegmentWord, Arc<Words>>> =
     LazyLock::new(|| moka::sync::Cache::builder().max_capacity(100_000).build());
 
 #[derive(Debug, Clone)]
@@ -68,13 +75,50 @@ impl ScoredFuzzyQuery {
         }
     }
 
+    /// The closest and most common words of one segment within reach, each
+    /// with its number of edits and of documents. The rest can never be
+    /// among the expansions.
+    fn closest(&self, segment: &SegmentReader, typed: &str) -> tantivy::Result<Words> {
+        let field = self.term.field();
+        if !self.prefix
+            && let Some(words) = crate::words::Words::of(segment, field)?
+        {
+            let mut near = words.near(typed, self.edits, MAX_CANDIDATES);
+            let rank =
+                |near: &crate::words::Near| (near.edits, Reverse(words.doc_freq(near.word)), near.word);
+            if near.len() > MAX_EXPANSIONS {
+                near.select_nth_unstable_by_key(MAX_EXPANSIONS, rank);
+                near.truncate(MAX_EXPANSIONS);
+            }
+            near.sort_unstable_by_key(rank);
+            let word = |near: crate::words::Near| Word {
+                text: words.text(near.word).to_string(),
+                edits: usize::from(near.edits),
+                doc_freq: words.doc_freq(near.word),
+            };
+            return Ok(near.into_iter().map(word).collect());
+        }
+        let inverted = segment.inverted_index(field)?;
+        let mut stream = inverted.terms().search(self.flat().automaton()?).into_stream()?;
+        let mut words: Vec<Word> = Vec::new();
+        while stream.advance() && words.len() < MAX_CANDIDATES {
+            if let Ok(text) = std::str::from_utf8(stream.key()) {
+                // A word that starts with the typed text is as good as the text.
+                let edits = if self.prefix { 0 } else { edit_distance(typed, text) };
+                let doc_freq = u64::from(stream.value().doc_freq);
+                words.push(Word { text: text.to_string(), edits, doc_freq });
+            }
+        }
+        words.sort_by_key(|word| (word.edits, Reverse(word.doc_freq)));
+        words.truncate(MAX_EXPANSIONS);
+        Ok(words)
+    }
+
     /// The indexed words within reach, with how many edits away each is,
     /// and the number of documents holding the most common of them.
     fn expansions(&self, searcher: &Searcher) -> tantivy::Result<(Vec<(Term, usize)>, u64)> {
         let field = self.term.field();
         let typed = self.term.value().as_str().unwrap_or_default().to_string();
-        // A word that starts with the typed text is as good as the text.
-        let distance = |word: &str| if self.prefix { 0 } else { edit_distance(&typed, word) };
         // Word to (edits, documents holding it).
         let mut found: HashMap<String, (usize, u64)> = HashMap::new();
         for segment in searcher.segment_readers() {
@@ -84,30 +128,16 @@ impl ScoredFuzzyQuery {
             let words = match SEGMENT_WORDS.get(&key) {
                 Some(words) => words,
                 None => {
-                    let inverted = segment.inverted_index(field)?;
-                    let mut stream = inverted.terms().search(self.flat().automaton()?).into_stream()?;
-                    let mut words: Vec<(String, u64)> = Vec::new();
-                    while stream.advance() && words.len() < MAX_CANDIDATES {
-                        if let Ok(word) = std::str::from_utf8(stream.key()) {
-                            words.push((word.to_string(), u64::from(stream.value().doc_freq)));
-                        }
-                    }
-                    // Keep the closest and most common; the rest can never
-                    // be among the expansions.
-                    words.sort_by_cached_key(|(word, doc_freq)| {
-                        (distance(word), std::cmp::Reverse(*doc_freq))
-                    });
-                    words.truncate(MAX_EXPANSIONS);
-                    let words = Arc::new(words);
+                    let words = Arc::new(self.closest(segment, &typed)?);
                     SEGMENT_WORDS.insert(key, words.clone());
                     words
                 }
             };
-            for (word, doc_freq) in words.iter() {
-                match found.get_mut(word) {
-                    Some(entry) => entry.1 += doc_freq,
+            for word in words.iter() {
+                match found.get_mut(&word.text) {
+                    Some(entry) => entry.1 += word.doc_freq,
                     None => {
-                        found.insert(word.clone(), (distance(word), *doc_freq));
+                        found.insert(word.text.clone(), (word.edits, word.doc_freq));
                     }
                 }
             }

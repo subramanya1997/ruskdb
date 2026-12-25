@@ -32,6 +32,8 @@ bytes = "1"
 futures = "0.3"
 # The version tantivy itself is built with.
 tantivy-common = "0.27"
+# The version tantivy finds misspelled words with.
+levenshtein_automata = "0.2.1"
 # The version tantivy compiles patterns with.
 regex-syntax = "0.8"
 ulid = "1"

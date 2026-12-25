@@ -12,6 +12,7 @@ ruskdb-storage.workspace = true
 ruskdb-metastore.workspace = true
 ruskdb-split.workspace = true
 tantivy.workspace = true
+levenshtein_automata.workspace = true
 regex-syntax.workspace = true
 serde.workspace = true
 serde_json.workspace = true

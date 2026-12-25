@@ -83,7 +83,11 @@ impl CachedTermWeight {
         if let Some(known) = POSTINGS.get(&key) {
             return Ok(known);
         }
-        let found = reader.inverted_index(self.term.field())?.get_term_info(&self.term)?;
+        let field = self.term.field();
+        let found = match crate::words::Words::at_hand(reader.segment_id(), field) {
+            Some(words) => words.term_info(self.term.serialized_value_bytes()),
+            None => reader.inverted_index(field)?.get_term_info(&self.term)?,
+        };
         POSTINGS.insert(key, found.clone());
         Ok(found)
     }
