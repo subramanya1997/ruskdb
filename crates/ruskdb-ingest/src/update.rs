@@ -610,8 +610,7 @@ fn what_next(
 /// What a search would return of a document, also if it has only just been
 /// written.
 fn source_now<'a>(context: &Context<'_>, id: &str, now: &'a Now<'_>) -> Result<Cow<'a, str>> {
-    let kept = context.mapper.kept_source();
-    let source = now.raw.as_deref().map(|raw| kept.apply(raw.into())).transpose()?;
+    let source = now.raw.as_deref().map(|raw| context.mapper.keep(raw.into(), None)).transpose()?;
     source.flatten().ok_or_else(|| {
         let reason = format!("[{id}]: document source missing");
         in_index(Problem::bad("document_source_missing_exception", reason), context.index, context.uuid)

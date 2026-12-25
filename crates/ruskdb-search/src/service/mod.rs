@@ -131,6 +131,17 @@ impl QueryContext {
     }
 }
 
+/// What to return of documents that are looked up by their ids.
+#[derive(Debug, Clone, Default)]
+pub struct Returned {
+    /// The source, all or some of it.
+    pub source: Option<Option<SourceFilter>>,
+    /// The names of stored fields.
+    pub stored: Vec<String>,
+    /// See [`SearchRequest::force_synthetic_source`].
+    pub force_synthetic_source: bool,
+}
+
 /// An open split: its reader, the directory under it (to switch it to a
 /// local copy later), and statistics gathered from it so far.
 #[derive(Clone)]
@@ -519,17 +530,17 @@ impl SearchService {
         source: Option<Option<SourceFilter>>,
         max_staleness: Duration,
     ) -> Result<HashMap<String, Hit>> {
-        self.documents_with(index, ids, source, Vec::new(), max_staleness).await
+        let returned = Returned { source, ..Returned::default() };
+        self.documents_with(index, ids, returned, max_staleness).await
     }
 
-    /// Like [`documents`](Self::documents), with the values of the `stored`
-    /// fields.
+    /// Like [`documents`](Self::documents), with more to say about what to
+    /// return.
     pub async fn documents_with(
         &self,
         index: &str,
         ids: Vec<String>,
-        source: Option<Option<SourceFilter>>,
-        stored: Vec<String>,
+        Returned { source, stored, force_synthetic_source }: Returned,
         max_staleness: Duration,
     ) -> Result<HashMap<String, Hit>> {
         // This is what makes searching it see the latest. It also knows no
@@ -549,6 +560,7 @@ impl SearchService {
             source_filter: source.flatten(),
             stored_fields: (!stored.is_empty())
                 .then_some(StoredFields::Named { source: false, names: stored }),
+            force_synthetic_source,
             about: true,
             ..Default::default()
         };

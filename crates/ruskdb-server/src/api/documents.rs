@@ -12,7 +12,7 @@ use axum::response::{IntoResponse, Response};
 use futures::StreamExt;
 use ruskdb_common::{Error, Problem, Routing, java_text};
 use ruskdb_ingest::{Action, DocInput, ItemResult, MAX_RETURNED_BYTES, Outcome, PRIMARY_TERM, Upsert};
-use ruskdb_search::{Hit, SourceFilter};
+use ruskdb_search::{Hit, Returned, SourceFilter};
 use serde::{Serialize, Serializer};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
@@ -311,7 +311,9 @@ async fn read(
     let index = node.metastore.index_to_read(index, node.config.search.manifest_staleness).await?;
     let ids = vec![id.to_string()];
     let doing = node.doing(&index, None);
-    let found = node.search.documents_with(&index, ids, source.filter(), stored, max_staleness).await;
+    let force_synthetic_source = strict_flag(params, "force_synthetic_source")?.unwrap_or(false);
+    let returned = Returned { source: source.filter(), stored, force_synthetic_source };
+    let found = node.search.documents_with(&index, ids, returned, max_staleness).await;
     let hit = found?.remove(id);
     match &hit {
         Some(_) => doing.done(Count::Found, Count::FoundMicros, 1),
@@ -462,6 +464,7 @@ struct Lookup {
 
 async fn get_many(node: &Node, index: Option<&str>, params: &Params, body: &[u8]) -> ApiResult<Response> {
     let max_staleness = max_staleness(node, params)?;
+    let force_synthetic_source = strict_flag(params, "force_synthetic_source")?.unwrap_or(false);
     let all = Reading::from_params(params)?;
     let mut problems = Vec::new();
     let mut lookups: Vec<Lookup> = Vec::new();
@@ -504,7 +507,8 @@ async fn get_many(node: &Node, index: Option<&str>, params: &Params, body: &[u8]
         let index = node.metastore.index_to_read(&index, node.config.search.manifest_staleness).await?;
         let (doing, asked) = (node.doing(&index, None), ids.len());
         let stored = stored.into_iter().collect();
-        let hits = node.search.documents_with(&index, ids, source.filter(), stored, max_staleness).await?;
+        let returned = Returned { source: source.filter(), stored, force_synthetic_source };
+        let hits = node.search.documents_with(&index, ids, returned, max_staleness).await?;
         doing.done(Count::Found, Count::FoundMicros, hits.len() as u64);
         // Looked for in the same time.
         doing.count(Count::Missing, asked.saturating_sub(hits.len()) as u64);
