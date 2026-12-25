@@ -637,8 +637,11 @@ another value is refused. There is nothing in the splits, not even for the
 documents that repeat it.
 
 So a query on such a field has its answer before any split is opened: all
-documents or none (`query/settled.rs`). Patterns, ranges and typos are tried on
-the one value. Sorting, aggregations, scripts and `fields` take it from the
+documents or none (`query/constants.rs`). Patterns, ranges and typos are tried
+on the one value. The same code answers for `_index`, which also goes by the
+aliases of the index, and `_index_mode`; these are no words, so expressions,
+ranges and typos are refused there. As in Elasticsearch, a `*` stands for
+anything in every clause on these fields, also in `term`. Sorting, aggregations, scripts and `fields` take it from the
 mapping, also for documents whose source does not have it.
 
 ### What is kept of a source
@@ -866,13 +869,21 @@ document by document.
   Scripted searches give their core back now and then, and end with the
   request's timeout, its cancellation or the client's leaving. The first error
   of a script ends the search and is what the request answers.
+- **Aggregations** take a script for their values, alone or to change those of
+  a field. Its results for the documents that match are written into columns of
+  a segment before the aggregations run (`ruskdb-search/src/aggs/made.rs`), so
+  that these need not know where values come from. Runtime fields go the same
+  way.
 - **Runtime fields** (`ruskdb-split/src/runtime.rs`) are part of a mapping or a
   request and take no space in the index. Their values come from a script, or
   from the document's source if they have none, and are made for one document
   after the other: queries judge them last, sorting and `fields` read them as
   if they were columns, and for aggregations a column is made in memory of the
   documents that matched. Queries, sorting and aggregations see no difference
-  but the time it takes: there is no index to skip documents by.
+  but the time it takes: there is no index to skip documents by. Points are
+  rounded as a column would, and only `fields` shows them as the script has
+  them. What aggregations find in a split is not kept for later requests when
+  runtime fields are involved.
 - **Fields with a script** (`ruskdb-split/src/scripted.rs`) are calculated when
   a document is indexed, right after its other fields are known, and stored
   like any other. A script may read a field that another one makes; then that
@@ -955,6 +966,13 @@ An index without vectors has no such file, and nothing looks for one.
   (`index.mapping.exclude_source_vectors`). They are kept as they were
   written, so nothing is lost to rounding when a document is updated or
   copied. `fields` and `docvalue_fields` read the file of vectors.
+  A mapping whose `_source` is to be kept without its vectors (`includes`,
+  `excludes`) saves the space, and loses none: they are read from the file of
+  vectors and put back into the source when a document is updated or copied,
+  or when they are asked for. The index has a `sparse_vector` by token and not
+  by document, so that one is held apart from the source, with the weights as
+  the index has them. With `exclude_source_vectors: false` a mapping means
+  what it says, and what it leaves out is gone with the next update.
 - **Scripts** read the same file, a window of documents at a time, and compare
   vectors with functions of their own (`cosineSimilarity`, `dotProduct`,
   `l1norm`, `l2norm`, `hamming`).

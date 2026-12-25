@@ -26,7 +26,6 @@ use super::pattern::{PatternQuery, Rewrite, boosted};
 use super::phrases::{Phrase, Place};
 use super::positions::{PositionalQuery, TooMany, Wanted};
 use super::same_word::SameWordQuery;
-use super::settled::{all_if, is_near};
 use super::shingles::{ADJACENT_WORDS_BOOST, Made, ShingledPhrase, ShingledQuery, ShingledWord, Sizes, runs};
 use super::similarity::FieldQuery;
 use super::steps::{Finder, side_by_side, steps, written_out};
@@ -294,18 +293,27 @@ impl Building<'_> {
             None if splits => scalar_text(value)?.split_whitespace().map(str::to_string).collect(),
             None => Vec::new(),
         };
+        let constant = self.constant(name);
         let one = |value: &Value, is_last: bool| -> Result<Box<dyn Query>> {
             let text = scalar_text(value)?;
             let edits = matching.fuzziness.edits(&text);
+            if let Some(constant) = &constant {
+                return match matching.fuzziness {
+                    Fuzziness::Exact => self.exact(name, value),
+                    _ if matching.prefix_last && is_last => self.exact(name, value),
+                    _ if constant.is_mapped() => {
+                        let reach = matching.reach_of(edits);
+                        Ok(constant.that(|value| reach.takes(&text, value)))
+                    }
+                    _ => Err(self.only_for_words(name)),
+                };
+            }
             match field_type {
                 FieldType::Keyword if begins && is_last && self.computed(name).is_none() => {
                     self.starting(name, text, false, Rewrite::Constant)
                 }
                 FieldType::Keyword if edits > 0 => {
                     let reach = matching.reach_of(edits);
-                    if let Some(constant) = self.index.mapper.constant(name) {
-                        return all_if(constant, |value| Ok(is_near(&text, value, reach)));
-                    }
                     if let Some(field) = self.computed(name) {
                         return Ok(self.computed_near(field, text, reach));
                     }
@@ -316,10 +324,7 @@ impl Building<'_> {
                 }
                 FieldType::Keyword => self.exact(name, value),
                 _ if matching.fuzziness != Fuzziness::Exact && !self.index.is_old() => {
-                    Err(failed_to_create(format!(
-                        "Can only use fuzzy queries on keyword and text fields - not on [{name}] which is {}",
-                        self.told_type(name)
-                    )))
+                    Err(self.only_for_words(name))
                 }
                 _ => self.exact(name, value),
             }
@@ -332,6 +337,14 @@ impl Building<'_> {
         let each = words.into_iter().enumerate();
         let each: Result<Vec<_>> = each.map(|(n, word)| one(&Value::String(word), n == last)).collect();
         self.together(each?, matching)
+    }
+
+    /// What is typed with mistakes is a word.
+    fn only_for_words(&self, name: &str) -> Error {
+        failed_to_create(format!(
+            "Can only use fuzzy queries on keyword and text fields - not on [{name}] which is {}",
+            self.told_type(name)
+        ))
     }
 
     /// One query for the words of a text.

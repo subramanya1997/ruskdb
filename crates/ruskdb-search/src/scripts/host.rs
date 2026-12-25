@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::fmt;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -142,6 +143,7 @@ pub(super) struct Documents {
     /// Whom the script runs for.
     chain: Chain,
     named: RefCell<Vec<Rc<Named>>>,
+    left_out: RefCell<HashMap<Box<str>, Option<VectorReader>>>,
     store: OnceCell<StoreReader>,
 }
 
@@ -182,8 +184,8 @@ impl Documents {
         mishap: Mishap,
         chain: Chain,
     ) -> Self {
-        let (named, store) = (RefCell::default(), OnceCell::new());
-        Self { fields, segment, splits, has_source, mishap, chain, named, store }
+        let (named, left_out, store) = (RefCell::default(), RefCell::default(), OnceCell::new());
+        Self { fields, segment, splits, has_source, mishap, chain, named, left_out, store }
     }
 
     /// What cannot be read is not the fault of the script.
@@ -230,23 +232,33 @@ impl Documents {
         numbers.of(segment).map(Some).map_err(|error| self.unreadable(error))
     }
 
-    fn vector(&self, named: &Named, doc: DocId) -> Result<Option<Numbers>, String> {
+    fn vectors(&self, field: &str) -> ruskdb_common::Result<Option<VectorReader>> {
         let Some(segment) = &self.segment else { return Ok(None) };
+        let id = segment.segment_id();
+        let searcher = self.splits.with(id)?;
+        let vectors = SegmentVectors::open(searcher.index().directory(), &id.uuid_string())?;
+        vectors.field(field).cloned().map(VectorReader::new).transpose()
+    }
+
+    fn vector(&self, named: &Named, doc: DocId) -> ruskdb_common::Result<Option<Numbers>> {
         let vectors = match named.vectors.get() {
             Some(vectors) => vectors,
             None => {
-                let open = || {
-                    let id = segment.segment_id();
-                    let searcher = self.splits.with(id)?;
-                    let vectors = SegmentVectors::open(searcher.index().directory(), &id.uuid_string())?;
-                    vectors.field(&named.name).cloned().map(VectorReader::new).transpose()
-                };
-                let vectors = open().map_err(|error| self.unreadable(error))?;
-                named.vectors.get_or_init(|| vectors.map(RefCell::new))
+                let vectors = self.vectors(&named.name)?.map(RefCell::new);
+                named.vectors.get_or_init(|| vectors)
             }
         };
-        let Some(vectors) = vectors else { return Ok(None) };
-        vectors.borrow_mut().of(doc).map_err(|error| self.unreadable(error))
+        vectors.as_ref().map_or(Ok(None), |vectors| vectors.borrow_mut().of(doc))
+    }
+
+    /// The vector a document has in a field that the source leaves out.
+    fn left_out(&self, field: &str, doc: DocId) -> ruskdb_common::Result<Option<Numbers>> {
+        let mut readers = self.left_out.borrow_mut();
+        let reader = match readers.entry(field.into()) {
+            Entry::Occupied(known) => known.into_mut(),
+            Entry::Vacant(free) => free.insert(self.vectors(field)?),
+        };
+        reader.as_mut().map_or(Ok(None), |vectors| vectors.of(doc))
     }
 
     fn document(&self, doc: DocId) -> Result<Option<TantivyDocument>, String> {
@@ -316,7 +328,7 @@ impl Host for Documents {
             return Ok(());
         }
         if named.held.is_none() {
-            match self.vector(&named, doc)? {
+            match self.vector(&named, doc).map_err(|error| self.unreadable(error))? {
                 Some(Numbers::Floats(floats)) => out.push_vector(&floats),
                 Some(Numbers::Bytes(bytes)) => {
                     out.push_vector(&bytes.into_iter().map(f32::from).collect::<Vec<_>>());
@@ -402,8 +414,12 @@ impl Host for Documents {
         }
         let Some(stored) = self.document(doc)? else { return Ok(None) };
         // Where it is not kept there is an empty one.
-        let source = self.fields.mapper.source_of(&stored).unwrap_or("{}");
-        Ok(Some(Cow::Owned(source.to_owned())))
+        let mapper = &self.fields.mapper;
+        let source = mapper.source_of(&stored).unwrap_or("{}");
+        let vector = |name: &str| self.left_out(name, doc);
+        let source = mapper.put_back(source, mapper.held_apart(&stored), mapper.left_out(), vector);
+        let source = source.map_err(|error| self.unreadable(error))?;
+        Ok(Some(Cow::Owned(source.into_owned())))
     }
 
     /// By the format of the field that the script runs for.

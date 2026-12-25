@@ -246,9 +246,8 @@ impl Asked<'_> {
     }
 
     /// Nothing, if there were no words to look for.
-    fn some(&self, name: &str, query: Box<dyn Query>) -> Option<Made> {
-        let has_words = !query.is::<AllQuery>() || self.building.index.mapper.constant(name).is_some();
-        has_words.then_some(Made::One(query))
+    fn some(query: Box<dyn Query>) -> Option<Made> {
+        (!query.is::<AllQuery>()).then_some(Made::One(query))
     }
 
     /// Words, analyzed for each field.
@@ -275,20 +274,17 @@ impl Asked<'_> {
         self.in_each(fields, self.tie_breaker, |name| {
             let matching = &self.matching;
             let slop = || slop(self.slop);
-            Ok(self.some(
-                name,
-                match self.kind {
-                    Kind::Phrase => {
-                        self.building.phrase_field(name, &value, slop()?, matching.analyzer.as_ref(), true)?
-                    }
-                    Kind::PhrasePrefix => {
-                        let most = crate::fuzzy::MAX_EXPANSIONS as u32;
-                        let analyzer = matching.analyzer.as_ref();
-                        self.building.phrase_prefix_field(name, &value, slop()?, most, analyzer, true)?
-                    }
-                    _ => return self.words(name, &value),
-                },
-            ))
+            Ok(Self::some(match self.kind {
+                Kind::Phrase => {
+                    self.building.phrase_field(name, &value, slop()?, matching.analyzer.as_ref(), true)?
+                }
+                Kind::PhrasePrefix => {
+                    let most = crate::fuzzy::MAX_EXPANSIONS as u32;
+                    let analyzer = matching.analyzer.as_ref();
+                    self.building.phrase_prefix_field(name, &value, slop()?, most, analyzer, true)?
+                }
+                _ => return self.words(name, &value),
+            }))
         })
     }
 
@@ -296,7 +292,7 @@ impl Asked<'_> {
     fn words(&self, name: &str, value: &Value) -> Result<Option<Made>> {
         let field_type = self.building.index.type_of(name)?;
         if field_type != FieldType::Text {
-            return Ok(self.some(name, self.building.match_words(name, value, &self.matching)?));
+            return Ok(Self::some(self.building.match_words(name, value, &self.matching)?));
         }
         let field = self.building.index.field(name)?.0;
         let found = self.building.words_of(name, field, value, &self.matching)?;
@@ -331,7 +327,7 @@ impl Asked<'_> {
         let value = Value::from(text);
         let analyzer = self.quote_analyzer.as_ref().or(self.matching.analyzer.as_ref());
         self.in_each(fields, self.phrase_tie_breaker, |name| {
-            Ok(self.some(name, self.building.phrase_field(name, &value, slop(loose)?, analyzer, true)?))
+            Ok(Self::some(self.building.phrase_field(name, &value, slop(loose)?, analyzer, true)?))
         })
     }
 

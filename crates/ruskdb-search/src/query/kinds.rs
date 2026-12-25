@@ -20,7 +20,6 @@ use super::options::{failed_to_create, not_yet};
 use super::pattern::{PatternQuery, Rewrite};
 use super::positions::{PositionalQuery, Wanted};
 use super::same_word::SameWordQuery;
-use super::settled::all_if;
 use super::shingles::{Made, ShingledQuery};
 use super::typed_shingles::{FILLER, Shingles, Start, starts};
 use super::{Building, QueryBuilder};
@@ -100,8 +99,8 @@ impl QueryBuilder {
 
     /// The type of a field as its mapping has it.
     pub(super) fn kind_name(&self, name: &str) -> &'static str {
-        if self.mapper.constant(name).is_some() {
-            return Kind::ConstantKeyword.name();
+        if let Some(kind) = self.kind_of_constant(name) {
+            return kind;
         }
         let special = || self.mapper.special(name).map(Kind::name);
         let kind = self.mapped(name).map(|mapped| mapped.reading().kind.name());
@@ -136,6 +135,7 @@ impl Building<'_> {
     /// Refuses a clause on a field that nothing can be looked up in.
     pub(super) fn searchable(&self, name: &str, clause: &str) -> Result<()> {
         let features = self.index.mapper().feature_field(name).map(|field| field.options.kind);
+        let is_computed = self.index.mapped(name).is_some_and(|field| field.runtime.is_some());
         match (self.index.type_of(name)?, clause) {
             _ if features == Some(Kind::RankFeature) && clause == "term" => {
                 Err(refused("Queries on [rank_feature] fields are not supported"))
@@ -146,7 +146,10 @@ impl Building<'_> {
             }
             _ if features.is_some() => Ok(()),
             (FieldType::Binary, "term") => Err(failed_to_create("Binary fields do not support searching")),
-            (FieldType::Point, "term") => Err(failed_to_create(format!(
+            (FieldType::Point, "range") if is_computed => Err(failed_to_create(format!(
+                "Runtime field [{name}] of type [geo_point] does not support range queries"
+            ))),
+            (FieldType::Point, clause) if is_computed || clause == "term" => Err(failed_to_create(format!(
                 "Geometry fields do not support exact searching, use dedicated geometry queries instead: \
                  [{name}]"
             ))),
@@ -362,8 +365,8 @@ impl Building<'_> {
         matcher: Matcher,
         rewrite: Rewrite,
     ) -> Result<Box<dyn Query>> {
-        if let Some(constant) = self.index.mapper.constant(name) {
-            return all_if(constant, |value| Ok(accepts(&matcher, value.as_bytes())));
+        if let Some(constant) = self.constant(name) {
+            return Ok(constant.that(|value| accepts(&matcher, value.as_bytes())));
         }
         let field = self.index.field(name)?.0;
         if self.index.is_old() || self.index.in_dictionary(name)? {

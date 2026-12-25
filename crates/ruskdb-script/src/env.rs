@@ -15,6 +15,7 @@ use crate::error::{
 };
 use crate::ir::{Program, Uses};
 use crate::json;
+use crate::made;
 use crate::map::{Map, MapKind};
 use crate::meter::{self, Limits};
 use crate::record::Record;
@@ -399,6 +400,16 @@ impl Env {
         self.set(Global::Value, |_| json::from_json(value, MapKind::Hash));
     }
 
+    /// The same for a number.
+    pub fn set_number(&mut self, value: f64) {
+        self.vm.globals.set(Global::Value, Value::Double(value));
+    }
+
+    /// The same for text.
+    pub fn set_text(&mut self, value: &str) {
+        self.set(Global::Value, |_| Value::str(value));
+    }
+
     /// `ctx`, from the text of a JSON object.
     pub fn set_ctx(&mut self, ctx: &str) -> Result<(), Box<ScriptError>> {
         let _owned = cycles::own(self.owner);
@@ -548,7 +559,7 @@ impl Env {
 
     /// Runs the script for its result as JSON.
     pub fn run(&mut self) -> Result<Json, Box<ScriptError>> {
-        self.converted(json::to_json)
+        self.converted(|_, result| json::to_json(result))
     }
 
     /// Runs a script that returns nothing.
@@ -590,7 +601,7 @@ impl Env {
     /// Runs the script of a script field. A list or a set gives several
     /// values, an array is one.
     pub fn run_values(&mut self) -> Result<Vec<Json>, Box<ScriptError>> {
-        self.converted(|result| {
+        self.converted(|_, result| {
             let is_one = match result {
                 Value::List(list) => list.is_array(),
                 Value::Map(map) => !map.set,
@@ -603,12 +614,34 @@ impl Env {
         })
     }
 
-    fn converted<T>(&mut self, convert: impl FnOnce(&Value) -> Ran<T>) -> Result<T, Box<ScriptError>> {
+    /// Runs the script of an aggregation for all numbers a document has:
+    /// doubles, or longs if it is `whole` ones that are wanted.
+    pub fn run_numbers(&mut self, whole: bool, out: &mut Values) -> Result<(), Box<ScriptError>> {
+        out.clear();
+        self.converted(|vm, result| made::numbers(vm, result, whole, out))
+    }
+
+    /// The same for texts.
+    pub fn run_texts(&mut self, out: &mut Values) -> Result<(), Box<ScriptError>> {
+        out.clear();
+        self.converted(|vm, result| made::texts(vm, result, out))
+    }
+
+    /// Runs the script of an aggregation for what it makes of the number that
+    /// is `_value`. If that is text, [`run_text`](Self::run_text) does.
+    pub fn run_changed(&mut self) -> Result<f64, Box<ScriptError>> {
+        self.converted(|_, result| made::changed(result))
+    }
+
+    fn converted<T>(
+        &mut self,
+        convert: impl FnOnce(&mut Vm, &Value) -> Ran<T>,
+    ) -> Result<T, Box<ScriptError>> {
         let mut has_run = false;
         let result = self.guarded(|vm| {
             let result = vm.main()?;
             has_run = true;
-            convert(&result)
+            convert(vm, &result)
         });
         result.map_err(|error| if has_run { error.of_result() } else { error })
     }

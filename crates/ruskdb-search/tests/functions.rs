@@ -1,4 +1,4 @@
-//! `function_score`.
+//! Queries that go by numbers in documents: `function_score` and `terms_set`.
 
 use ruskdb_common::IndexConfig;
 use ruskdb_ingest::{Action, DocInput};
@@ -155,22 +155,25 @@ async fn functions_change_scores() {
         ),
     ] {
         body["query"] = json!({ "match": { "t": "red" } });
-        let query = json!({ "function_score": body });
-        let found = scores(&cluster, &query).await;
-        let near =
-            |(a, b): (&(usize, f64), &(usize, f64))| a.0 == b.0 && (a.1 - b.1).abs() <= 1e-4 * b.1.max(1e-9);
-        let same = found.len() == wanted.len() && found.iter().zip(&wanted).all(near);
-        assert!(same, "{query}: {found:?} instead of {wanted:?}");
+        check(&cluster, &json!({ "function_score": body }), &wanted).await;
+    }
+}
 
-        // A filter finds the same, and an explanation comes to the same.
-        let filtered = scores(&cluster, &json!({ "bool": { "filter": query } })).await;
-        assert!(filtered.iter().map(|(id, _)| id).eq(found.iter().map(|(id, _)| id)), "{query}");
-        let explained = cluster.search("p", json!({ "query": query, "explain": true })).await.unwrap();
-        for hit in explained.hits {
-            let explained = serde_json::to_value(&hit).unwrap()["_explanation"]["value"].as_f64().unwrap();
-            let score = f64::from(hit.score.unwrap());
-            assert!((explained - score).abs() <= 1e-5 * score, "{query}: {explained} for {score}");
-        }
+async fn check(cluster: &TestCluster, query: &Value, wanted: &[(usize, f64)]) {
+    let found = scores(cluster, query).await;
+    let near =
+        |(a, b): (&(usize, f64), &(usize, f64))| a.0 == b.0 && (a.1 - b.1).abs() <= 1e-4 * b.1.max(1e-9);
+    let same = found.len() == wanted.len() && found.iter().zip(wanted).all(near);
+    assert!(same, "{query}: {found:?} instead of {wanted:?}");
+
+    // A filter finds the same, and an explanation comes to the same.
+    let filtered = scores(cluster, &json!({ "bool": { "filter": query } })).await;
+    assert!(filtered.iter().map(|(id, _)| id).eq(found.iter().map(|(id, _)| id)), "{query}");
+    let explained = cluster.search("p", json!({ "query": query, "explain": true })).await.unwrap();
+    for hit in explained.hits {
+        let explained = serde_json::to_value(&hit).unwrap()["_explanation"]["value"].as_f64().unwrap();
+        let score = f64::from(hit.score.unwrap());
+        assert!((explained - score).abs() <= 1e-5 * score, "{query}: {explained} for {score}");
     }
 }
 
@@ -267,4 +270,72 @@ async fn chance_can_be_repeated() {
     // Without a seed it is another number each time.
     let anything = random(json!({}));
     assert_ne!(scores(&cluster, &anything).await, scores(&cluster, &anything).await);
+}
+
+/// Every document says how many of the terms it wants. The scores are those of
+/// Elasticsearch 9.6.
+#[tokio::test(flavor = "multi_thread")]
+async fn documents_say_how_many_terms_they_need() {
+    let cluster = index(&[
+        json!({ "_id": "0", "k": ["a", "b"], "n": 2, "x": 2.9, "d": 2 }),
+        json!({ "_id": "1", "k": ["a"], "n": [5, 1], "x": 1.0, "d": 1 }),
+    ])
+    .await;
+    let more = [
+        json!({ "_id": "2", "k": ["a", "b", "c"], "n": -3, "x": 0.0, "d": 0 }),
+        json!({ "_id": "3", "k": ["a", "b"] }),
+    ];
+    cluster.ingest_docs("p", &more).await.unwrap();
+    let set = |mut options: Value| {
+        options["terms"] = json!(["a", "b", "c"]);
+        json!({ "terms_set": { "k": options } })
+    };
+    let script = |source: &str| set(json!({ "minimum_should_match_script": { "source": source } }));
+    let field = |name: &str| set(json!({ "minimum_should_match_field": name }));
+    let by_length = script("doc['n'].size() == 0 ? 3 : doc['n'].value");
+    for (query, wanted) in [
+        (field("n"), vec![0, 1, 2]),
+        (field("x"), vec![0, 1, 2]),
+        (field("d"), vec![0, 1, 2]),
+        (by_length.clone(), vec![0, 1, 2]),
+        (script("params.num_terms - 1"), vec![0, 2, 3]),
+        (script("params.nothing"), vec![]),
+        (set(json!({ "minimum_should_match": 2 })), vec![0, 2, 3]),
+        (set(json!({ "minimum_should_match": "50%" })), vec![0, 1, 2, 3]),
+        (set(json!({ "minimum_should_match": 4 })), vec![]),
+        // Only those that have a length are shown to the script.
+        (
+            json!({ "bool": { "must": script("doc['n'].value"), "filter": { "exists": { "field": "n" } } } }),
+            vec![0, 1, 2],
+        ),
+        (json!({ "bool": { "must": { "match_all": {} }, "must_not": field("n") } }), vec![3]),
+    ] {
+        let found: Vec<usize> = scores(&cluster, &query).await.into_iter().map(|(id, _)| id).collect();
+        assert_eq!(found, wanted, "{query}");
+        let counted = cluster.search("p", json!({ "size": 0, "query": query })).await.unwrap();
+        assert_eq!(counted.total, wanted.len() as u64, "{query}");
+    }
+    check(&cluster, &by_length, &[(0, 0.580845), (1, 0.132453), (2, 2.094411)]).await;
+    check(&cluster, &field("n"), &[(0, 0.580845), (1, 0.132453), (2, 2.094411)]).await;
+    // One that is named twice counts twice.
+    let twice = json!({ "terms": ["a", "a"], "minimum_should_match_field": "n", "boost": 2 });
+    let twice = json!({ "terms_set": { "k": twice } });
+    check(&cluster, &twice, &[(0, 0.529812), (1, 0.529812), (2, 0.529812)]).await;
+
+    let without = script("doc['n'].value");
+    for (query, why) in [
+        (without.clone(), "A document doesn't have a value for a field"),
+        (field("k"), "holds no numbers"),
+        (field("nope"), "failed to find minimum_should_match field [nope]"),
+        (set(json!({})), "No minimum should match has been specified"),
+        (set(json!({ "minimum_should_match": 1, "minimum_should_match_field": "n" })), "more than one of"),
+        (json!({ "terms_set": { "k": ["a"] } }), "unknown token [START_ARRAY]"),
+    ] {
+        let error = cluster.search("p", json!({ "query": query })).await.unwrap_err();
+        assert!(format!("{error:?}").contains(why), "{query}: {error:?}");
+    }
+    // Nobody misses the number of a document that has gone.
+    let gone = DocInput { id: Some("3".into()), action: Action::Delete, ..DocInput::default() };
+    cluster.ingest.write("p", vec![gone]).await.unwrap();
+    assert_eq!(scores(&cluster, &without).await.len(), 3);
 }

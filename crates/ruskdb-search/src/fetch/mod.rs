@@ -34,7 +34,7 @@ use crate::top::Candidate;
 
 use columns::ColumnAsked;
 pub(crate) use columns::{Opened, SystemColumns, Values};
-pub(crate) use document::{Document, Held};
+pub(crate) use document::{Document, Held, values_at};
 pub(crate) use features::no_column;
 pub(crate) use fields::stored_values;
 use fields::{FieldPlan, StoredPlan};
@@ -233,14 +233,16 @@ impl Fetcher {
             score: candidate.score,
             ..Hit::default()
         };
+        let vector = |name: &str| opened.vector(split.searcher(), segment, name, doc);
+        let source = self.vectors.put_back(mapper, &stored, vector)?;
         let made = self.marked.iter().map(|field| {
             let values = self.timed(Step::Highlight, || opened.show(segment, field, doc, None))?;
             Ok((field.name.clone(), values))
         });
         let made = made.collect::<Result<HashMap<_, _>>>()?;
         let mut holds = |query: &Arc<dyn Query>| opened.holds(query, split.searcher(), address);
-        let (raw, apart) = (mapper.source_of(&stored), mapper.held_apart(&stored));
-        self.read_source(raw, apart, made, doc, &mut holds, &mut hit)?;
+        let apart = mapper.held_apart(&stored);
+        self.read_source(source.as_deref(), apart, made, doc, &mut holds, &mut hit)?;
         for field in &self.fields.computed {
             let values = self.timed(Step::Fields, || opened.show(segment, field, doc, None))?;
             if !values.is_empty() {

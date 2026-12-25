@@ -429,7 +429,8 @@ impl Text<'_> {
         let end = if ahead < text.len() { text.char_indices().find_map(space) } else { None };
         let mut words = self.ctx.builder.spans_of_index(field, None, &text[..end.unwrap_or(text.len())]);
         words.retain(|Span { range, .. }| {
-            range.start < range.end
+            // An empty value may be a word.
+            (range.start < range.end || text.is_empty())
                 && range.start <= last
                 && text.is_char_boundary(range.start)
                 && text.is_char_boundary(range.end)
@@ -508,10 +509,12 @@ impl Text<'_> {
         }
         let mut cuts: SmallVec<[Cuts<'_>; 1]> = SmallVec::new();
         let (mut rest, mut base, mut before) = (&mut marks[..], 0, 0);
-        for given in self.values {
+        for (number, given) in self.values.iter().enumerate() {
             let text = &*given.shown;
             let end = base + text.len();
-            let (own, others) = rest.split_at_mut(rest.partition_point(|mark| mark.start < end));
+            // Empty values are marked too, except for the last one.
+            let next = if number + 1 < self.values.len() { end + 1 } else { end };
+            let (own, others) = rest.split_at_mut(rest.partition_point(|mark| mark.start < next));
             rest = others;
             for mark in &mut *own {
                 mark.start -= base;

@@ -8,6 +8,7 @@ use ruskdb_split::{Scalar, SegmentNumbers, as_precise};
 use tantivy::{DateTime, DocId, SegmentReader, TantivyError};
 
 use crate::fetch::Values;
+use crate::geo::Points;
 use crate::query::Building;
 use crate::query::options::failed_to_create;
 use crate::ranking::Held;
@@ -15,7 +16,7 @@ use crate::scripts::{Computed, Fields, Reader, SEQ_NO, VERSION};
 
 /// A field and where its values are.
 #[derive(Debug, Clone)]
-pub(super) struct FieldColumn {
+pub(in crate::query) struct FieldColumn {
     pub name: String,
     place: Place,
     held: Held,
@@ -31,7 +32,7 @@ enum Place {
 }
 
 /// The values of the documents of a segment.
-pub(super) enum From {
+pub(in crate::query) enum From {
     Column(Values),
     Made(Box<Reader>),
     Kept(SegmentNumbers, bool),
@@ -51,12 +52,26 @@ impl FieldColumn {
         })
     }
 
+    /// The same for points. `None` if no document of the segment has any.
+    pub fn points(&self, segment: &SegmentReader) -> tantivy::Result<Option<Points>> {
+        match &self.place {
+            Place::Column(name) => Points::open(segment, name, None),
+            Place::Runtime(field) => Points::open(segment, &self.name, Some(field)),
+            Place::Apart(_) => Ok(None),
+        }
+    }
+
     pub fn is_date(&self) -> bool {
         self.held.is_date()
     }
 
     pub fn is_point(&self) -> bool {
         self.held == Held::Point
+    }
+
+    /// Whether a script makes its values.
+    pub fn is_made(&self) -> bool {
+        matches!(self.place, Place::Runtime(_))
     }
 
     pub fn is_number(&self) -> bool {
@@ -66,7 +81,7 @@ impl FieldColumn {
 
 impl Building<'_> {
     /// None if the field is not mapped.
-    pub(super) fn field_column(&self, name: &str) -> Result<Option<FieldColumn>> {
+    pub(in crate::query) fn field_column(&self, name: &str) -> Result<Option<FieldColumn>> {
         let fields = &self.index.fields;
         let Some((found, kind)) = fields.find(name).map_err(failed_to_create)? else { return Ok(None) };
         let no_column = || failed_to_create(format!("the field [{name}] holds vectors and not numbers"));
@@ -85,7 +100,7 @@ impl Building<'_> {
 
 /// The numbers of a segment's documents. Those of dates are milliseconds,
 /// and those of what is true are one.
-pub(super) struct Numbers {
+pub(in crate::query) struct Numbers {
     values: From,
     kind: FieldKind,
 }
@@ -93,6 +108,11 @@ pub(super) struct Numbers {
 impl Numbers {
     pub fn on(field: &FieldColumn, segment: &SegmentReader) -> tantivy::Result<Self> {
         Ok(Self { values: field.on(segment)?, kind: field.kind })
+    }
+
+    /// Whether a script makes them.
+    pub fn are_made(&self) -> bool {
+        matches!(self.values, From::Made(_))
     }
 
     /// Those of a document, in no order.

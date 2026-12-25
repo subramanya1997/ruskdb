@@ -248,7 +248,7 @@ impl Run {
 
     /// The same for somebody who does something about an error.
     #[inline]
-    fn attempt<T>(
+    pub fn attempt<T>(
         &mut self,
         doc: DocId,
         run: impl FnOnce(&mut Env) -> Result<T, Box<ScriptError>>,
@@ -271,6 +271,10 @@ impl Run {
     /// Whether the work on the request has come to an end.
     pub fn is_over(&self) -> bool {
         self.ready.mishap().is_set()
+    }
+
+    pub fn mishap(&self) -> &Mishap {
+        self.ready.mishap()
     }
 
     /// Gives back what this thread holds for it. For a run that is used on

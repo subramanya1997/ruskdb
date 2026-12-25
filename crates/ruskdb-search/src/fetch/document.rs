@@ -25,6 +25,11 @@ impl<'a> Held<'a> {
         Self { source: read(source), apart: read(apart), made: HashMap::new() }
     }
 
+    /// What is held apart under this name.
+    pub fn apart(&self, name: &str) -> Vec<&Value> {
+        self.apart.values(name)
+    }
+
     /// With the values of some fields by their names.
     pub fn with(self, made: HashMap<String, Vec<Value>>) -> Self {
         Self { made, ..self }
@@ -97,6 +102,13 @@ impl<'a> Document<'a> {
         }
         out
     }
+}
+
+/// All that stands at a path like `a.b` of a source, in whatever arrays it is.
+pub(crate) fn values_at<'v>(source: &'v Value, path: &str) -> Vec<&'v Value> {
+    let mut found = Vec::new();
+    collect(source, path, &mut found);
+    found.into_iter().flat_map(leaves).collect()
 }
 
 fn leaves(value: &Value) -> Vec<&Value> {

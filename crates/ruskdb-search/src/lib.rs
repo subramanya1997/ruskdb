@@ -35,6 +35,7 @@ mod turn;
 mod words;
 
 pub use highlight::HighlightSpec;
+pub use knn::asks_lookup;
 pub use query::{Built, QueryBuilder, changes_with_time};
 pub use request::{Params, SearchRequest, SourceFilter, TrackTotal};
 pub use response::{About, Hit, Responses, SearchResponse, SearchStats, View};
