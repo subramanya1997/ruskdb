@@ -10,6 +10,7 @@ use ruskdb_script::{Refusal, Values, java_double};
 use ruskdb_split::{FieldScript, MappedField, Reading, Scalar, read_error};
 use serde_json::Value;
 use serde_json::value::RawValue;
+use tantivy::index::SegmentId;
 use tantivy::store::StoreReader;
 use tantivy::{DocId, SegmentReader, TantivyDocument};
 
@@ -138,6 +139,7 @@ pub(crate) struct Reader {
     is_exact: bool,
     reading: Reading,
     mishap: Mishap,
+    segment: SegmentId,
 }
 
 enum From {
@@ -195,14 +197,20 @@ impl Reader {
             is_exact: false,
             reading: field.reading().clone(),
             mishap: mishap.clone(),
+            segment: segment.segment_id(),
         }
     }
 
-    /// The values of a document. None once the work on
-    /// the request is over, be it because they could not be found out.
+    /// The values of a document. None once the work on the request is over,
+    /// be it because they could not be found out.
     pub fn values(&mut self, doc: DocId) -> Option<Vec<Scalar>> {
-        let values = self.attempt(doc)?;
-        values.map_err(|refusal| self.mishap.set(Problem::from(refusal))).ok()
+        let values = self.attempt(doc);
+        let values =
+            values.and_then(|made| made.map_err(|refusal| self.mishap.set(Problem::from(refusal))).ok());
+        if values.is_none() && self.is_over() {
+            self.mishap.miss(self.segment, doc);
+        }
+        values
     }
 
     /// The same for somebody who does something about an error.

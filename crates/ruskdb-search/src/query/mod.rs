@@ -20,6 +20,7 @@ pub(crate) mod functions;
 mod geo;
 pub(crate) mod guarded;
 mod handed_down;
+pub(crate) mod in_time;
 mod intervals;
 mod kinds;
 pub(crate) mod lookups;

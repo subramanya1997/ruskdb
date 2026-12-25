@@ -280,9 +280,10 @@ impl Run {
         run: impl FnOnce(&mut Env) -> Result<T, Box<ScriptError>>,
     ) -> Option<T> {
         let result = self.attempt(doc, run);
-        let result = result?.map_err(|error| self.ready.mishap().set(Problem::from(error))).ok();
-        if let (None, Some(segment)) = (&result, &self.segment) {
-            self.ready.mishap().miss(segment.segment_id(), doc);
+        let result = result.and_then(|ran| ran.map_err(|error| self.mishap().set(Problem::from(error))).ok());
+        // The time may as well have been up before it began.
+        if let (None, true, Some(segment)) = (&result, self.is_over(), &self.segment) {
+            self.mishap().miss(segment.segment_id(), doc);
         }
         result
     }

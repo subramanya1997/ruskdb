@@ -459,6 +459,94 @@ async fn endless_scripts_come_to_an_end() {
     assert!(started.elapsed() < Duration::from_secs(60), "{:?}", started.elapsed());
 }
 
+/// Each script is too short to be stopped, so the time runs out between two
+/// of them. Nothing may be said about documents that no script has seen.
+#[tokio::test(flavor = "multi_thread")]
+async fn documents_that_no_script_has_seen_are_not_found() {
+    let cluster = TestCluster::new();
+    let config = json!({ "name": "many", "format": 3, "mapping": { "properties": {
+        "o": { "type": "nested", "properties": { "n": { "type": "long" } } },
+    } } });
+    cluster.create_index(serde_json::from_value::<IndexConfig>(config).unwrap()).await;
+    let docs = (0..2000).map(|n| json!({ "_id": n.to_string(), "o": [{ "n": 3 }, { "n": 4 }] }));
+    cluster.ingest_docs("many", &docs.collect::<Vec<_>>()).await.unwrap();
+    let slow = |end: &str| format!("int s = 0; for (int i = 0; i < 5000; i++) {{ s += i }} {end}");
+    let all = json!({ "match_all": {} });
+    let is_any = json!({ "script": { "script": slow("true") } });
+    let runtime = |kind: &str, end: &str| json!({ "made": { "type": kind, "script": slow(end) } });
+    let sort = json!({ "_script": { "type": "number", "script": slow("7") } });
+    let score = json!({ "script_score": { "query": all, "script": { "source": slow("doc['o.n'].value") } } });
+    let nested = json!({ "nested": { "path": "o", "query": score, "score_mode": "sum" } });
+    let within = json!({ "path": "o", "filter": is_any });
+    for mut body in [
+        json!({ "query": all, "sort": sort }),
+        json!({ "query": all, "sort": "made", "runtime_mappings": runtime("long", "emit(7)") }),
+        json!({ "query": all, "sort": { "o.n": { "mode": "sum", "nested": within } } }),
+        json!({ "query": nested, "sort": ["_score", "_doc"] }),
+    ] {
+        (body["timeout"], body["size"]) = (json!("20ms"), json!(2000));
+        let found = cluster.search("many", body.clone()).await.unwrap();
+        assert!(found.timed_out && found.hits.len() < 2000, "{body}: {}", found.hits.len());
+        let made_up = found.hits.iter().filter(|hit| hit.sort[0].as_f64() != Some(7.0)).count();
+        assert_eq!(made_up, 0, "{body}");
+    }
+    let runs = json!({ "term": { "made": true } });
+    let deep = json!({ "bool": { "filter": [all, { "constant_score": { "filter": is_any } }] } });
+    for excluded in [&is_any, &runs, &deep] {
+        for size in [0, 10] {
+            let body = json!({
+                "query": { "bool": { "filter": all, "must_not": excluded } }, "timeout": "20ms", "size": size,
+                "track_total_hits": true, "runtime_mappings": runtime("boolean", "emit(true)"),
+            });
+            let found = cluster.search("many", body.clone()).await.unwrap();
+            assert!(found.timed_out && found.hits.is_empty(), "{body}");
+            assert_eq!(found.total, 0, "{body}");
+        }
+    }
+}
+
+/// Aggregations that say something about the documents in which nothing was
+/// found must not take those for such that no script has seen.
+#[tokio::test(flavor = "multi_thread")]
+async fn documents_that_no_script_has_seen_are_in_no_bucket() {
+    let cluster = TestCluster::new();
+    let config = json!({ "name": "many", "format": 3, "mapping": { "properties": {
+        "n": { "type": "long" },
+        "o": { "type": "nested", "properties": { "n": { "type": "long" } } },
+    } } });
+    cluster.create_index(serde_json::from_value::<IndexConfig>(config).unwrap()).await;
+    let docs = (0..5000).map(|n| json!({ "_id": n.to_string(), "n": n, "o": [{ "n": 3 }, { "n": 4 }] }));
+    cluster.ingest_docs("many", &docs.collect::<Vec<_>>()).await.unwrap();
+    let slow = |end: &str| format!("int s = 0; for (int i = 0; i < 5000; i++) {{ s += i }} {end}");
+    let is_any = json!({ "script": { "script": slow("true") } });
+    let others = json!({ "filters": { "other_bucket": true, "filters": { "all": is_any } } });
+    let missing = json!({ "missing": { "field": "made" } });
+    let words = json!({ "terms": { "script": slow("'made'"), "missing": "none" } });
+    let sort = json!({ "_script": { "type": "number", "script": slow("7") } });
+    let top = json!({ "top_hits": { "size": 100, "sort": sort, "_source": false } });
+    let within = |agg: &Value| json!({ "nested": { "path": "o" }, "aggs": { "a": agg } });
+    for query in [json!({ "match_all": {} }), json!({ "range": { "n": { "gte": 1 } } })] {
+        let search = async |agg: Value| {
+            let body = json!({
+                "size": 0, "query": query, "timeout": "20ms", "aggs": { "a": agg },
+                "runtime_mappings": { "made": { "type": "long", "script": slow("emit(7)") } },
+            });
+            let found = cluster.search("many", body).await.unwrap();
+            assert!(found.timed_out, "{agg}");
+            found.aggregations.unwrap()["a"].clone()
+        };
+        assert_eq!(search(others.clone()).await["buckets"]["_other_"]["doc_count"], 0);
+        assert_eq!(search(within(&others)).await["a"]["buckets"]["_other_"]["doc_count"], 0);
+        assert_eq!(search(missing.clone()).await["doc_count"], 0);
+        for made in [search(words.clone()).await, search(within(&words)).await["a"].clone()] {
+            let names: Vec<&Value> = made["buckets"].as_array().unwrap().iter().map(|b| &b["key"]).collect();
+            assert!(names.iter().all(|name| *name == "made"), "{names:?}");
+        }
+        let hits = search(top.clone()).await["hits"]["hits"].as_array().unwrap().clone();
+        assert!(hits.iter().all(|hit| hit["sort"][0] == 7.0), "{hits:?}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn what_is_wrong_with_a_script_is_told() {
     let boats = boats().await;

@@ -509,12 +509,15 @@ impl DocSet for Docs {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use ruskdb_geo::{Point, Polygon};
     use tantivy::query::{AllQuery, BooleanQuery, Occur, TermQuery};
     use tantivy::schema::{FAST, INDEXED, NumericOptions, Schema};
     use tantivy::{Index, IndexWriter, ReloadPolicy, Searcher, TantivyDocument};
 
     use super::*;
+    use crate::query::in_time::InTime;
 
     /// The same numbers each time.
     struct Dice(u64);
@@ -595,6 +598,50 @@ mod tests {
                 .unwrap();
         }
         found
+    }
+
+    /// The time is up as soon as it looks at the clock. By itself it finds
+    /// nothing then, so what it is to leave out must not be found either.
+    #[test]
+    fn nothing_gets_past_a_query_that_is_late() {
+        let (searcher, cells, _) = searcher(&mut Dice(0x9E37_79B9_7F4A_7C15));
+        let world = || Area::rectangle(Point::new(-90.0, -180.0), Point::new(90.0, 180.0));
+        let within = |cells, mishap: &Mishap| -> Box<dyn Query> {
+            Box::new(WithinQuery::new("p", cells, world(), String::new(), mishap.clone()))
+        };
+        let but = |query| {
+            let all = Box::new(AllQuery) as Box<dyn Query>;
+            Box::new(BooleanQuery::new(vec![(Occur::Must, all), (Occur::MustNot, query)]))
+        };
+        let without_points = searcher.num_docs() as usize / 10;
+        for cells in [Some(cells), None] {
+            let in_time = but(within(cells, &Mishap::default()));
+            assert_eq!(found(&searcher, &*in_time).len(), without_points);
+            let late = || Mishap::with_deadline(Some(Instant::now()));
+            let alone = but(within(cells, &late()));
+            assert!(found(&searcher, &*alone).len() > without_points, "it does not end early");
+            for way in 0..4 {
+                let mishap = late();
+                let query = InTime::around(but(within(cells, &mishap)), &mishap);
+                let scoring = EnableScoring::disabled_from_searcher(&searcher);
+                let weight = query.weight(scoring).unwrap();
+                let segment = searcher.segment_reader(0);
+                let mut found = 0;
+                match way {
+                    0 => weight.for_each_no_score(segment, &mut |docs| found += docs.len()).unwrap(),
+                    1 => weight.for_each(segment, &mut |_, _| found += 1).unwrap(),
+                    2 => found = weight.count(segment).unwrap() as usize,
+                    _ => {
+                        let mut scorer = weight.scorer(segment, 1.0).unwrap();
+                        while scorer.doc() != TERMINATED {
+                            found += 1;
+                            scorer.advance();
+                        }
+                    }
+                }
+                assert_eq!(found, 0, "{cells:?}, way {way}");
+            }
+        }
     }
 
     /// By cells, without them, and beside a clause that leaves few

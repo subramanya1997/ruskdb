@@ -217,7 +217,7 @@ fn made(
     held: Held,
     segment: &Segment<'_>,
 ) -> Result<Column> {
-    let (segment, budget) = (segment.reader, segment.budget);
+    let (reader, budget) = (segment.reader, segment.budget);
     let mut lease = Lease::new(budget);
     let (mut writer, mut words) = (ColumnarWriter::default(), Words::default());
     // Of words it holds the places.
@@ -226,7 +226,10 @@ fn made(
     let (mut failing, mut why, mut count) = (Vec::new(), None, 0);
     for (at, (doc, score)) in docs.enumerate() {
         // The time is up, or something else has failed.
-        let Some(values) = making.attempt(doc, score) else { break };
+        let Some(values) = making.attempt(doc, score) else {
+            segment.miss(doc);
+            break;
+        };
         match values {
             Ok(values) => {
                 count += values.len();
@@ -249,13 +252,13 @@ fn made(
     let words = words.record(&mut writer);
     let mut bytes = Vec::new();
     if count > 0 {
-        writer.serialize(segment.max_doc(), None, &mut bytes).map_err(ruskdb_common::Error::internal)?;
+        writer.serialize(reader.max_doc(), None, &mut bytes).map_err(ruskdb_common::Error::internal)?;
     }
     drop((writer, lease));
     let mut lease = Lease::new(budget);
     lease.hold(bytes.len() + size + size_of_val(&failing[..]))?;
     let origin = Origin { failing, why, mishap: making.mishap().clone(), _lease: lease };
-    let mut column = Column::empty(segment.max_doc(), held);
+    let mut column = Column::empty(reader.max_doc(), held);
     if count > 0 {
         let columns = ColumnarReader::open(bytes).map_err(read_error)?;
         let handle = columns.read_columns(NAME).map_err(read_error)?.into_iter().next();

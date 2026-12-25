@@ -29,6 +29,8 @@ use crate::aggs;
 use crate::best::{Floor, best};
 use crate::fetch::SystemColumns;
 use crate::nested::levels::Levels;
+use crate::query::in_time::InTime;
+use crate::query::mishap::Mishap;
 use crate::ranking::{Key, Ranking};
 use crate::restrict::{Ranges, Restricted, Share};
 use crate::together::{Split, Together};
@@ -154,6 +156,7 @@ pub(crate) struct LeafRequest {
     pub counted: std::sync::atomic::AtomicU64,
     /// The score below which no hit of any split is among the best.
     pub floor: Floor,
+    pub mishap: Mishap,
 }
 
 /// Which matches do not count.
@@ -353,6 +356,9 @@ pub(crate) fn search(
         Some(limited) => (&*limited.query, limited.hits_query.as_deref()),
         None => (&*request.query, request.hits_query.as_deref()),
     };
+    let in_time = |query: &dyn Query| InTime::around(query.box_clone(), &request.mishap);
+    let (query, hits_query) = (in_time(query), hits_query.map(in_time));
+    let (query, hits_query) = (&*query, hits_query.as_deref());
     let work = Work { split, request, query: hits_query.unwrap_or(query), pool, known };
     let single_pass = match request.count {
         CountPlan::Query { separate: Separate::Never } => true,

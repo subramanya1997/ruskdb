@@ -1085,6 +1085,13 @@ document by document.
   Scripted searches give their core back now and then, and end with the
   request's timeout, its cancellation or the client's leaving. The first error
   of a script ends the search and is what the request answers.
+- **When the time is up**, clauses that take long say that nothing more
+  matches: scripts, and those on places and vectors. What they were to leave
+  out or to score would then be found or score too little. So a query with a
+  timeout is watched as a whole (`ruskdb-search/src/query/in_time.rs`), and
+  nothing counts that any clause has said afterwards. Values that scripts had
+  no time to make are not taken for missing ones, neither in sorting nor in
+  aggregations.
 - **Fields without a column**, texts above all, are there for `field('name')`,
   not for `doc['name']`. Their values come from the source, sorted and rounded
   as a column would have them (`ruskdb-search/src/scripts/given.rs`). Only of

@@ -4,11 +4,13 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 use ruskdb_common::Result;
+use tantivy::index::SegmentId;
 use tantivy::query::{EnableScoring, Query};
 use tantivy::{DocId, SegmentReader};
 
 use super::levels::Way;
 use crate::leaf::{SplitStats, err};
+use crate::query::mishap::Mishap;
 use crate::query::two_steps::{TwoSteps, steps_of};
 
 /// Whose values to sort by.
@@ -22,6 +24,7 @@ pub(crate) struct Within {
     pub filter: Option<Arc<dyn Query>>,
     /// How many of these at most, from the first one on.
     pub most: usize,
+    pub mishap: Mishap,
 }
 
 /// The objects that count in a segment.
@@ -30,6 +33,9 @@ pub(crate) struct Counted {
     /// Used by one thread at a time, for documents in ascending order.
     filter: Option<Mutex<Box<dyn TwoSteps>>>,
     most: usize,
+    mishap: Mishap,
+    /// Of what is sorted.
+    segment: SegmentId,
 }
 
 impl Within {
@@ -51,7 +57,8 @@ impl Within {
                 Some(Mutex::new(steps_of(scorer.map_err(err)?)))
             }
         };
-        Ok(Some((Counted { way, filter, most: self.most }, reader)))
+        let (most, mishap, segment) = (self.most, self.mishap.clone(), segment.segment_id());
+        Ok(Some((Counted { way, filter, most, mishap, segment }, reader)))
     }
 }
 
@@ -73,5 +80,6 @@ impl Counted {
             with(object);
             from = object + 1;
         }
+        self.mishap.done_with(self.segment, parent);
     }
 }

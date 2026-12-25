@@ -7,7 +7,7 @@ use std::time::Instant;
 use ruskdb_common::{Problem, Result};
 use ruskdb_script::Asked;
 use serde_json::{Map, Value};
-use tantivy::SegmentReader;
+use tantivy::{DocId, SegmentReader};
 
 use super::answer::{Answer, Answers, Finishing};
 use super::block::{Budget, Collector, Lease, Subs};
@@ -21,6 +21,7 @@ use super::pipeline::Pipeline;
 use super::source::{Binding, Shape};
 use crate::leaf::SplitStats;
 use crate::nested::levels::{OpenLevel, Way};
+use crate::query::mishap::Mishap;
 use crate::request::SearchRequest;
 use crate::request::order::members;
 use crate::service::QueryContext;
@@ -64,8 +65,10 @@ pub(crate) struct Segment<'a> {
     /// If some of its documents may stand for several. Nested objects never
     /// do.
     pub doc_counts: Option<&'a DocCounts>,
-    /// The one with the documents, if this has nested objects of theirs.
-    pub documents: Option<&'a Segment<'a>>,
+    /// The one with the documents, if this has nested objects of theirs, and
+    /// how to get from there to these.
+    pub documents: Option<(&'a Segment<'a>, &'a Way)>,
+    pub mishap: &'a Mishap,
 }
 
 impl<'a> Segment<'a> {
@@ -73,7 +76,13 @@ impl<'a> Segment<'a> {
     where
         'a: 'b,
     {
-        self.documents.unwrap_or(self)
+        self.documents.map_or(self, |(documents, _)| documents)
+    }
+
+    /// To be told of the document or object before which the work ended.
+    pub fn miss(&self, doc: DocId) {
+        let doc = self.documents.map_or(doc, |(_, way)| way.parent(doc));
+        self.mishap.miss(self.documents().reader.segment_id(), doc);
     }
 }
 
@@ -505,7 +514,7 @@ pub(crate) fn collectors<'a>(
                 let mut lease = Lease::new(segment.budget);
                 let seen = documents.sight.inside(&way, &mut lease)?;
                 let sight = &seen.as_ref().map_or_else(Sight::default, Seen::sight);
-                let documents = Some(documents);
+                let documents = Some((documents, &way));
                 let objects = Segment { reader, split, ordinal, documents, sight, doc_counts: None, ..here };
                 collectors_of(&agg.subs, &objects)?
             }

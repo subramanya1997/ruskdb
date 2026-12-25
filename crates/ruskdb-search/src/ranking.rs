@@ -766,7 +766,8 @@ impl Within {
             (from, found) = (Some(level), Some(level));
         }
         let most = nested.max_children.map_or(usize::MAX, |most| usize::try_from(most).unwrap_or(0));
-        Ok(found.map(|level| Self { around: builder.level(), level, filter, most }))
+        let mishap = occasion.mishap.clone();
+        Ok(found.map(|level| Self { around: builder.level(), level, filter, most, mishap }))
     }
 }
 

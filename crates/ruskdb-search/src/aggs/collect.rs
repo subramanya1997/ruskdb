@@ -5,7 +5,7 @@ use std::sync::Arc;
 use ruskdb_common::Result;
 use ruskdb_split::read_error;
 use tantivy::query::{AllQuery, EnableScoring, Query, Weight};
-use tantivy::{DocId, SegmentReader};
+use tantivy::{DocId, SegmentReader, TERMINATED};
 
 use super::block::{BLOCK, Block, Budget, Lease, Owners, Subs};
 use super::doc_counts::DocCounts;
@@ -16,6 +16,7 @@ use super::source::Shape;
 use super::tree::{BoundAgg, Segment, collectors};
 use crate::aggs::Request;
 use crate::leaf::{SplitStats, for_all};
+use crate::query::mishap::Mishap;
 
 /// The aggregations of a request on one index.
 pub(crate) struct Bound {
@@ -37,6 +38,7 @@ pub(crate) struct Bound {
     pub meters: Option<Arc<Meters>>,
     /// Whether documents may stand for several.
     pub has_doc_counts: bool,
+    pub mishap: Mishap,
 }
 
 /// What a split has to say.
@@ -106,6 +108,7 @@ impl Bound {
                 meters,
                 doc_counts: doc_counts.as_ref(),
                 documents: None,
+                mishap: &self.mishap,
             };
             self.segment(&segment, weight.as_deref(), scored, beyond.as_deref())
         })?;
@@ -147,7 +150,8 @@ impl Bound {
         let aggs = &self.aggs;
         let always = global || self.request.needs_all_splits;
         let (Some(weight), true) = (weight, self.makes_values) else {
-            let mut pass = Pass { aggs, global, segment, subs: None, count: 0, weights: Vec::new() };
+            let mut pass =
+                Pass { aggs, global, segment, subs: None, end: TERMINATED, count: 0, weights: Vec::new() };
             match weight {
                 None => everything(segment.reader, &mut |docs| pass.hand_on(docs, None))?,
                 Some(weight) => {
@@ -165,7 +169,8 @@ impl Bound {
         })?;
         let sight = &Sight::of(&all, scored.then_some(&all_scores));
         let segment = &Segment { sight, ..*segment };
-        let mut pass = Pass { aggs, global, segment, subs: None, count: 0, weights: Vec::new() };
+        let mut pass =
+            Pass { aggs, global, segment, subs: None, end: TERMINATED, count: 0, weights: Vec::new() };
         for (at, docs) in (0..).step_by(BLOCK).zip(all.chunks(BLOCK)) {
             pass.hand_on(docs, scored.then(|| &all_scores[at..at + docs.len()]))?;
         }
@@ -246,6 +251,8 @@ struct Pass<'a> {
     segment: &'a Segment<'a>,
     /// Made when the first document is seen, as that opens columns.
     subs: Option<Subs>,
+    /// The first document for which there was no time to make values.
+    end: DocId,
     count: u64,
     /// Of the documents of a block.
     weights: Vec<u32>,
@@ -256,11 +263,18 @@ impl Pass<'_> {
         if self.subs.is_none() {
             let aggs = self.aggs.iter().filter(|agg| agg.global == self.global);
             self.subs = Some(collectors(aggs, self.segment)?);
+            self.end = self.segment.mishap.first_missed(self.segment.reader.segment_id());
         }
         Ok(self.subs.get_or_insert_with(|| Subs::new(Vec::new(), false)))
     }
 
     fn hand_on(&mut self, docs: &[DocId], scores: Option<&[f32]>) -> Result<()> {
+        if docs.is_empty() {
+            return Ok(());
+        }
+        self.subs()?;
+        let docs = &docs[..docs.partition_point(|doc| *doc < self.end)];
+        let scores = scores.map(|scores| &scores[..docs.len()]);
         if docs.is_empty() {
             return Ok(());
         }

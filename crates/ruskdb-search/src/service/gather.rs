@@ -733,6 +733,7 @@ impl SearchService {
                 // Where there is a limit, splits may be searched in vain.
                 count_limit: request.track_total.limit().filter(|_| request.terminate_after.is_none()),
                 floor: Default::default(),
+                mishap: mishap.clone(),
             },
         });
         let opening = Instant::now();
@@ -1044,8 +1045,10 @@ impl SplitSearch {
             let segments = open.searcher.segment_readers();
             let id = |hit: &Candidate| segments[hit.doc.segment_ord as usize].segment_id();
             let before = found.hits.len();
-            found.hits.retain(|hit| !mishap.is_missed(id(hit), hit.doc.doc_id));
+            found.hits.retain(|hit| hit.doc.doc_id < mishap.first_missed(id(hit)));
             found.total -= (before - found.hits.len()).min(found.total as usize) as u64;
+            // Counting may have begun when the time was up.
+            found.total = found.total.max(found.hits.len() as u64);
         }
         times.opening += reading;
         times.aggregating = found.aggregating;
