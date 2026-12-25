@@ -2,6 +2,7 @@
 //! but a score.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
@@ -120,6 +121,12 @@ impl Mishap {
     pub fn is_due(&self) -> bool {
         self.look_at(Instant::now());
         self.is_set()
+    }
+
+    /// The same for scripts that work together.
+    pub fn as_stop(&self) -> Rc<dyn Fn() -> bool> {
+        let mishap = self.clone();
+        Rc::new(move || mishap.is_due())
     }
 }
 

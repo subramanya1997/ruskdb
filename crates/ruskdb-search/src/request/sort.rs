@@ -1,15 +1,23 @@
 //! The `sort` section and `search_after`.
 
-use ruskdb_common::{Error, Problem, Result};
+use ruskdb_common::{Error, Problem, Result, java_text};
+use ruskdb_geo::{is_point_list, points_in};
 use ruskdb_script::Asked;
 use serde_json::{Map, Value};
 
 use super::SearchRequest;
 use super::options::script;
+use super::order::members;
 use super::parse::{parsing, token, unknown_key, x_content};
+use crate::geo::{Beyond, Distance, around, asked_point, invalid, is_plane, no_point, off_the_earth, unit};
+use crate::query::on_shard;
 
 /// Keys one search may sort by.
 const MAX_KEYS: usize = 64;
+
+/// Places that a sort by distance may measure from. Each document is
+/// measured from all of them.
+const MAX_ORIGINS: usize = 100;
 
 /// Which of several values of a document counts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,6 +63,14 @@ pub struct SortScript {
     pub script: Asked,
 }
 
+/// Sorts by how far away the points of the field are.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SortDistance {
+    pub distance: Distance,
+    /// Whether all documents are equally far if there is no such field.
+    pub ignores_unmapped: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct SortKey {
     /// A field, `_score`, or `_doc` and `_shard_doc` for the order in which
@@ -70,6 +86,7 @@ pub struct SortKey {
     pub format: Option<String>,
     /// Makes the values, instead of a field.
     pub script: Option<SortScript>,
+    pub distance: Option<SortDistance>,
 }
 
 impl SortKey {
@@ -83,6 +100,7 @@ impl SortKey {
             numeric_type: None,
             format: None,
             script: None,
+            distance: None,
         }
     }
 
@@ -99,8 +117,8 @@ impl SortKey {
         if let ("_script", Value::Object(options)) = (field, spec) {
             return Self::by_script(options);
         }
-        if matches!(field, "_geo_distance" | "_geoDistance") {
-            return Err(Error::invalid(format!("sorting by [{field}] is not supported yet")));
+        if let ("_geo_distance" | "_geoDistance", Value::Object(options)) = (field, spec) {
+            return Self::by_distance(options);
         }
         let mut key = Self::plain(field);
         match spec {
@@ -171,6 +189,88 @@ impl SortKey {
         Ok(key)
     }
 
+    fn by_distance(options: &Map<String, Value>) -> Result<Self> {
+        const PARSER: &str = "_geo_distance";
+        let illegal = |reason: String| Problem::bad("illegal_argument_exception", reason);
+        let mut key = Self::plain("");
+        let mut distance = Distance { origins: Vec::new(), is_plane: false, unit: 1.0 };
+        let (mut beyond, mut ignores_unmapped, mut given) = (Beyond::IsRefused, false, None);
+        for (option, value) in options {
+            let text = || match value {
+                Value::Array(_) | Value::Object(_) | Value::Null => Err(parsing(format!(
+                    "[{PARSER}] {option} doesn't support values of type: {}",
+                    token(value)
+                ))),
+                value => Ok(java_text(value)),
+            };
+            match option.as_str() {
+                "order" => {
+                    let order = text()?;
+                    key.descending = descending(&order).map_err(|_| {
+                        let name = order.to_ascii_uppercase();
+                        illegal(format!("No enum constant org.elasticsearch.search.sort.SortOrder.{name}"))
+                    })?;
+                }
+                "unit" => distance.unit = unit(&text()?)?,
+                "distance_type" => distance.is_plane = is_plane(&text()?)?,
+                "validation_method" => beyond = Beyond::parse(&text()?)?,
+                "ignore_unmapped" => {
+                    ignores_unmapped = match text()?.as_str() {
+                        "true" => true,
+                        "false" => false,
+                        other => {
+                            return Err(Error::from(illegal(format!(
+                                "Failed to parse value [{other}] as only [true] or [false] are allowed."
+                            ))));
+                        }
+                    };
+                }
+                "mode" | "sort_mode" => {
+                    key.mode = Some(match mode(&text()?)? {
+                        Mode::Sum => {
+                            let reason = "sort_mode [sum] isn't supported for sorting by geo distance";
+                            return Err(illegal(reason.into()).into());
+                        }
+                        mode => mode,
+                    });
+                }
+                "nested" | "nested_path" | "nested_filter" => {
+                    return Err(Error::invalid(format!("[{option}] in a sort is not supported yet")));
+                }
+                field if !key.field.is_empty() => {
+                    let fields = format!("found [{}] and [{field}]", key.field);
+                    return Err(parsing(format!("[{PARSER}] takes one field, {fields}")));
+                }
+                field if matches!(value, Value::Number(_) | Value::Bool(_)) => {
+                    return Err(parsing(format!("[{PARSER}] does not support [{field}]")));
+                }
+                field => {
+                    key.field = field.to_string();
+                    given = Some(value);
+                }
+            }
+        }
+        distance.origins = given.map(origins).transpose()?.unwrap_or_default();
+        if distance.origins.is_empty() {
+            return Err(illegal("Geo distance sorting needs at least one point.".into()).into());
+        }
+        for origin in &mut distance.origins {
+            match (beyond, off_the_earth(*origin)) {
+                (Beyond::GoesAround, _) => *origin = around(*origin)?,
+                (_, None) => {}
+                (Beyond::IsTaken, Some(wrong)) => return Err(on_shard(illegal(invalid(wrong)))),
+                (Beyond::IsRefused, Some((what, value))) => {
+                    return Err(on_shard(no_point(format!(
+                        "illegal {what} value [{value:?}] for [GeoDistanceSort] for field [{}].",
+                        key.field
+                    ))));
+                }
+            }
+        }
+        key.distance = Some(SortDistance { distance, ignores_unmapped });
+        Ok(key)
+    }
+
     fn read(&mut self, options: &Map<String, Value>) -> Result<()> {
         let parser = if self.is_score() { "_score" } else { "field_sort" };
         for (option, value) in options {
@@ -225,6 +325,28 @@ impl SortKey {
     }
 }
 
+/// One place or a list of them.
+fn origins(value: &Value) -> Result<Vec<ruskdb_geo::Point>> {
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
+    if let Value::Array(items) = value
+        && is_point_list(items)
+        && items.len() != 2
+    {
+        let reason = "geo point parsing: expected second number but got [END_ARRAY] instead";
+        return Err(no_point(reason.into()).into());
+    }
+    let points = points_in(value);
+    if points.len() > MAX_ORIGINS {
+        return Err(Error::invalid(format!(
+            "[_geo_distance] takes at most {MAX_ORIGINS} points, got {}",
+            points.len()
+        )));
+    }
+    Ok(points.into_iter().map(asked_point).collect::<Result<_, _>>()?)
+}
+
 fn mode(text: &str) -> Result<Mode, Problem> {
     Ok(match text.to_ascii_lowercase().as_str() {
         "min" => Mode::Min,
@@ -266,7 +388,7 @@ pub(crate) fn parse_sort(value: &Value) -> Result<Vec<SortKey>> {
         match item {
             Value::String(field) => keys.push(SortKey::plain(field)),
             Value::Object(fields) => {
-                for (field, spec) in fields {
+                for (field, spec) in members(fields) {
                     keys.push(SortKey::from_json(field, spec)?);
                 }
             }

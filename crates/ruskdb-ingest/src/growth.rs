@@ -95,7 +95,7 @@ pub(crate) async fn grow(
 }
 
 /// The error of a document whose fields cannot be added, if it is about them.
-fn not_added(why: Error) -> Result<Error> {
+pub(crate) fn not_added(why: Error) -> Result<Error> {
     let why = match why {
         Error::Problem(why) => *why,
         Error::InvalidRequest(why) => Problem::bad("illegal_argument_exception", why),

@@ -60,6 +60,7 @@ pub struct Problem {
 }
 
 const ALL_SHARDS_FAILED: &str = "search_phase_execution_exception";
+const UNREADABLE: &str = "x_content_parse_exception";
 
 /// Types that are Java's own or of a library. Elasticsearch does not take
 /// them for the root of an error of its own.
@@ -78,6 +79,7 @@ const FOREIGN: &[&str] = &[
     "named_object_not_found_exception",
     "null_pointer_exception",
     "number_format_exception",
+    "query_validation_exception",
     "pattern_parse",
     "runtime_exception",
     "unsupported_operation_exception",
@@ -147,6 +149,8 @@ impl Problem {
         let is_told_alone = self.kind == "illegal_argument_exception";
         match &self.cause {
             Some(cause) if self.kind == ALL_SHARDS_FAILED => cause.root(),
+            // The innermost of these tells the most.
+            Some(cause) if self.kind == UNREADABLE && cause.kind == UNREADABLE => cause.root(),
             Some(cause) if !is_told_alone && !cause.is_foreign() => cause.root(),
             _ => self,
         }
@@ -313,6 +317,12 @@ mod tests {
         let told = serde_json::to_value(outer.with_root()).unwrap();
         assert_eq!(told["root_cause"][0]["type"], "parse_exception");
         assert_eq!(told["caused_by"]["type"], "number_format_exception");
+        // Of what could not be read, the innermost part is.
+        let inner = Problem::bad("x_content_parse_exception", "inner")
+            .because(Problem::bad("number_format_exception", "x"));
+        let outer = Problem::bad("x_content_parse_exception", "outer").because(inner);
+        let told = serde_json::to_value(outer.with_root()).unwrap();
+        assert_eq!((&told["root_cause"][0]["reason"], &told["reason"]), (&"inner".into(), &"outer".into()));
         let failed = Problem::bad("query_shard_exception", "no").in_search("logs", "u").with_root();
         let told = serde_json::to_value(failed).unwrap();
         assert_eq!(told["failed_shards"][0]["reason"]["index"], "logs");

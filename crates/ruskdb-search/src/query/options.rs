@@ -43,7 +43,7 @@ pub(crate) fn uncreated(why: Problem) -> Error {
     on_shard(Problem::bad("query_shard_exception", reason).because(why))
 }
 
-fn not_a_number(text: &str) -> Error {
+pub(crate) fn not_a_number(text: &str) -> Error {
     Problem::bad("number_format_exception", format!("For input string: \"{text}\"")).into()
 }
 

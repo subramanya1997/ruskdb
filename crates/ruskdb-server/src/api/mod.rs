@@ -36,6 +36,7 @@ pub(crate) mod setting_rules;
 pub(crate) mod settings;
 mod shape;
 mod shards;
+mod simulate;
 mod stats;
 mod tasks;
 mod templates;
@@ -322,6 +323,8 @@ fn about_pipelines() -> Router<Node> {
         .route("/_ingest/pipeline/_simulate", get(ingest::simulate).post(ingest::simulate))
         .route("/_ingest/pipeline/{id}/_simulate", get(ingest::simulate_known).post(ingest::simulate_known))
         .route("/_ingest/processor/grok", get(ingest::grok))
+        .route("/_ingest/_simulate", get(simulate::simulate).post(simulate::simulate))
+        .route("/_ingest/{index}/_simulate", get(simulate::simulate_into).post(simulate::simulate_into))
         .route("/_info/{targets}", get(nodes::totals))
 }
 
@@ -358,10 +361,25 @@ fn tables() -> Router<Node> {
 
 /// Parses a request body that may legitimately be empty.
 pub(crate) fn json_body(body: &[u8]) -> Result<Value> {
+    read_body(body, |body| serde_json::from_slice(body))
+}
+
+/// The same for a body that is a search or has one in it, in some parts of
+/// which the order counts.
+pub(crate) fn search_body(body: &[u8]) -> Result<Value> {
+    read_body(body, ruskdb_search::request::read)
+}
+
+fn read_body(body: &[u8], read: impl FnOnce(&[u8]) -> serde_json::Result<Value>) -> Result<Value> {
     if body.iter().all(u8::is_ascii_whitespace) {
         return Ok(Value::Null);
     }
-    serde_json::from_slice(body).map_err(|e| Error::invalid(format!("malformed JSON body: {e}")))
+    read(body).map_err(|e| Error::invalid(format!("malformed JSON body: {e}")))
+}
+
+/// The same for a request with a search template in it.
+pub(crate) fn template_body(body: &[u8]) -> Result<Value> {
+    read_body(body, ruskdb_search::request::read_template)
 }
 
 /// Clients of Elasticsearch look for its name in every response.

@@ -269,11 +269,15 @@ impl Analyzer {
     }
 
     /// True when every value becomes tokens at one position: the whole
-    /// value, or pieces of it. Such a field has no phrases to find and no
-    /// length worth recording.
+    /// value, or pieces of it. Such a field has no phrases to find.
     pub fn single_position(&self) -> bool {
         matches!(self.0.parts.tokenizer.part, Tokenizer::Keyword)
             && self.0.indexed.iter().all(|filter| filter.keeps_positions())
+    }
+
+    /// True when every value becomes one token at most.
+    pub fn single_word(&self) -> bool {
+        self.single_position() && self.0.indexed.iter().all(|filter| filter.adds_none())
     }
 
     /// What the final filter adds to the words, if it is one an index

@@ -9,14 +9,15 @@ use ruskdb_common::{Error, FieldType, Problem, Result};
 use ruskdb_split::Scalar;
 use serde_json::Value;
 use tantivy::query::{EmptyQuery, EnableScoring, Explanation, Query, Weight};
-use tantivy::{DocId, Score, SegmentReader};
+use tantivy::{DocId, Score, SegmentReader, Term};
 
 use super::automaton::Matcher;
 use super::constant::ConstantQuery;
 use super::judged::{Judge, JudgedWeight, Judging};
 use super::options::{scalar_text, uncreated};
+use super::positions::{TooMany, Wanted};
 use super::{Building, dates};
-use crate::fuzzy::{Reach, edit_distance};
+use crate::fuzzy::{Near, Reach};
 use crate::scripts::{Computed, Reader};
 
 #[derive(Debug, Clone)]
@@ -34,8 +35,8 @@ enum Test {
     Within(Bound<Scalar>, Bound<Scalar>),
     /// In ascending order.
     OneOf(Vec<Scalar>),
-    Like(Matcher),
-    Near(String, Reach),
+    Like(Arc<Matcher>),
+    Near(Near),
 }
 
 impl Test {
@@ -55,45 +56,51 @@ impl Test {
                 }
             }
             (Test::Like(matcher), Scalar::Text(text)) => matcher.matches(text),
-            (Test::Near(word, reach), Scalar::Text(text)) => is_near(word, text, reach),
+            (Test::Near(near), Scalar::Text(text)) => near.takes(text),
             _ => false,
         }
     }
-}
-
-/// Whether so few edits lead from one word to the other.
-fn is_near(word: &str, text: &str, reach: &Reach) -> bool {
-    let edits = usize::from(reach.edits);
-    // The beginning has to be the same, letter by letter.
-    let start = |text: &str| text.char_indices().nth(reach.same).map_or(text.len(), |(at, _)| at);
-    let ((same, word), (start, text)) = (word.split_at(start(word)), text.split_at(start(text)));
-    // Texts that are much longer are not worth a look at their letters.
-    let most = word.chars().count() + edits;
-    if same != start || text.chars().take(most + 1).count() > most {
-        return false;
-    }
-    if reach.swaps { edit_distance(word, text) <= edits } else { distance(word, text) <= edits }
-}
-
-/// Edits from one word to the other, where a swap is two of them.
-fn distance(a: &str, b: &str) -> usize {
-    let b: Vec<char> = b.chars().collect();
-    let mut line: Vec<usize> = (0..=b.len()).collect();
-    for (i, letter) in a.chars().enumerate() {
-        let mut diagonal = std::mem::replace(&mut line[0], i + 1);
-        for (j, other) in b.iter().enumerate() {
-            let changed = diagonal + usize::from(letter != *other);
-            diagonal = line[j + 1];
-            line[j + 1] = changed.min(line[j] + 1).min(diagonal + 1);
-        }
-    }
-    line[b.len()]
 }
 
 impl RuntimeQuery {
     fn boxed(field: Computed, test: Test, words: String) -> Box<dyn Query> {
         let words = format!("{}:{words}", field.name()).into();
         ConstantQuery::boxed(Box::new(Self { field, test: test.into(), words }), 1.0)
+    }
+
+    pub fn field(&self) -> &str {
+        self.field.name()
+    }
+
+    /// The words that are looked for, if it is that.
+    pub(super) fn wanted(&self) -> Option<Wanted> {
+        let field = self.field.field().field;
+        let word = |value: &Scalar| match value {
+            Scalar::Text(text) => text.clone(),
+            _ => String::new(),
+        };
+        if self.field.field().field_type != FieldType::Keyword {
+            return None;
+        }
+        Some(match &*self.test {
+            Test::Anything => return None,
+            Test::OneOf(all) => {
+                Wanted::These(all.iter().map(|one| Term::from_field_text(field, &word(one))).collect())
+            }
+            Test::Within(lower, upper) => Wanted::Between {
+                field,
+                lower: lower.as_ref().map(word),
+                upper: upper.as_ref().map(word),
+                most: usize::MAX,
+            },
+            Test::Like(matcher) => Wanted::Like {
+                field,
+                matcher: matcher.clone(),
+                most: usize::MAX,
+                too_many: TooMany::KeepFirst,
+            },
+            Test::Near(near) => Wanted::Near(near.clone()),
+        })
     }
 
     /// Why a document has the score it has.
@@ -282,32 +289,12 @@ impl Building<'_> {
     }
 
     pub(super) fn computed_like(&self, field: Computed, matcher: Matcher, words: String) -> Box<dyn Query> {
-        RuntimeQuery::boxed(field, Test::Like(matcher), words)
+        RuntimeQuery::boxed(field, Test::Like(matcher.into()), words)
     }
 
     pub(super) fn computed_near(&self, field: Computed, word: String, reach: Reach) -> Box<dyn Query> {
         let words = format!("{word}~{}", reach.edits);
-        RuntimeQuery::boxed(field, Test::Near(word, reach), words)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn words_are_near_each_other() {
-        let near = |word: &str, text: &str, edits: u8, same: usize, swaps: bool| {
-            is_near(word, text, &Reach { same, swaps, ..Reach::edits(edits) })
-        };
-        assert!(near("valve", "vlave", 1, 0, true));
-        assert!(!near("valve", "vlave", 1, 0, false));
-        assert!(near("valve", "vlave", 2, 0, false));
-        assert!(near("valve", "valves", 1, 5, true));
-        assert!(!near("valve", "halve", 1, 1, true));
-        assert!(!near("a", &"b".repeat(100_000), 2, 0, true));
-        assert!(near("né", "ne", 1, 1, false));
-        assert_eq!(distance("pipe", "pump"), 3);
-        assert_eq!(distance("", "abc"), 3);
+        let term = Term::from_field_text(field.field().field, &word);
+        RuntimeQuery::boxed(field, Test::Near(Near { term, reach }), words)
     }
 }

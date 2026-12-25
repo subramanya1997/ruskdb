@@ -8,20 +8,22 @@ mod vectors;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use ruskdb_common::{Error, KeptSource, MODE_FIELD, Problem, Result};
+use ruskdb_common::{DOC_COUNT, Error, KeptSource, MODE_FIELD, Problem, Result};
 use ruskdb_script::Context;
 use ruskdb_split::{DocNumbers, SplitNumbers, read_error};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 use tantivy::query::{EnableScoring, Explanation, Query, Scorer};
 use tantivy::schema::{Schema, Value as _};
-use tantivy::{DocAddress, TantivyDocument};
+use tantivy::{DocAddress, DocId, TantivyDocument};
 
 use crate::describe::with_names;
-use crate::highlight::Highlighter;
+use crate::highlight::{Highlighter, Place};
 use crate::leaf::{SplitStats, err};
 use crate::profile::{Clock, Step};
 use crate::query::Occasion;
+use crate::query::mishap::Mishap;
+use crate::query::sought::Holds;
 use crate::request::{SearchRequest, SourceFilter, StoredFields};
 use crate::rescore::{self, Scoring};
 use crate::response::{About, Hit, single};
@@ -72,6 +74,8 @@ pub(crate) struct Fetcher {
     highlighter: Option<Highlighter>,
     /// The fields to highlight whose values a script makes.
     marked: Vec<ColumnAsked>,
+    /// Told what goes wrong with a hit, which fails its index only.
+    mishap: Mishap,
     /// Measures the steps, if somebody wants to know.
     pub clock: Option<Clock>,
 }
@@ -127,11 +131,13 @@ impl Fetcher {
             )));
         }
         let highlighter = match &request.highlight {
-            Some(spec) => Some(Highlighter::new(builder, spec, request.query.as_ref())?),
+            Some(spec) => {
+                let query = request.query.as_ref();
+                Some(Highlighter::new(ctx, spec, query, !request.knn.is_empty(), occasion)?)
+            }
             None => None,
         };
         let marked = highlighter.iter().flat_map(Highlighter::fields);
-        let marked = marked.filter_map(|name| builder.mapper().mapped(name));
         let marked = marked.filter(|field| field.runtime.is_some() || field.script.is_some());
         let marked =
             marked.map(|field| ColumnAsked::made(field, None, ctx, occasion)).collect::<Result<_>>()?;
@@ -162,6 +168,7 @@ impl Fetcher {
             named_scores: request.named_scores,
             highlighter,
             marked,
+            mishap: occasion.mishap.clone(),
             clock: request.profile.then(Clock::default),
         })
     }
@@ -229,7 +236,9 @@ impl Fetcher {
             Ok((field.name.clone(), values))
         });
         let made = made.collect::<Result<HashMap<_, _>>>()?;
-        self.read_source(mapper.source_of(&stored), mapper.held_apart(&stored), &made, &mut hit)?;
+        let mut holds = |query: &Arc<dyn Query>| opened.holds(query, split.searcher(), address);
+        let (raw, apart) = (mapper.source_of(&stored), mapper.held_apart(&stored));
+        self.read_source(raw, apart, made, doc, &mut holds, &mut hit)?;
         for field in &self.fields.computed {
             let values = self.timed(Step::Fields, || opened.show(segment, field, doc, None))?;
             if !values.is_empty() {
@@ -260,6 +269,10 @@ impl Fetcher {
         for name in &self.fields.system {
             let values: Vec<Value> = match name.as_str() {
                 "_id" => vec![hit.id.clone().into()],
+                DOC_COUNT => {
+                    let column = segment.fast_fields().column_opt::<u64>(DOC_COUNT).map_err(read_error)?;
+                    column.and_then(|column| column.first(doc)).map(Value::from).into_iter().collect()
+                }
                 "_index" => vec![self.index.clone().into()],
                 MODE_FIELD => vec![mapper.mode().name().into()],
                 "_ignored" => hit.ignored.iter().cloned().map(Value::from).collect(),
@@ -375,13 +388,14 @@ impl Fetcher {
     }
 
     /// Fills in everything that comes from the source, or from the values
-    /// that are held `apart` from it. Those that are `made` are for
-    /// highlighting.
+    /// that are held `apart` from it or `made` for highlighting.
     fn read_source(
         &self,
         raw: Option<&str>,
         apart: Option<&str>,
-        made: &HashMap<String, Vec<Value>>,
+        made: HashMap<String, Vec<Value>>,
+        doc: DocId,
+        holds: &mut Holds<'_>,
         hit: &mut Hit,
     ) -> Result<()> {
         let reshaped = match raw.filter(|_| self.reshapes) {
@@ -400,10 +414,17 @@ impl Fetcher {
         if !looks_into && filter.is_none() {
             return Ok(());
         }
-        let held = self.timed(Step::Source, || Held::new(raw, apart));
+        let held = self.timed(Step::Source, || Held::new(raw, apart).with(made));
         if let Some(highlighter) = &self.highlighter {
-            hit.highlight =
-                self.timed(Step::Highlight, || highlighter.highlight(&self.ctx.builder, &held, made))?;
+            let place = Place { index: &self.index, doc };
+            let found = self.timed(Step::Highlight, || highlighter.highlight(&self.ctx, &held, place, holds));
+            hit.highlight = match found {
+                Err(Error::Problem(problem)) => {
+                    self.mishap.set(*problem);
+                    return Ok(());
+                }
+                found => found?,
+            };
         }
         if self.fields.reads_source() {
             (hit.fields, hit.ignored_values) =

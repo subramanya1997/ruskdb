@@ -533,7 +533,7 @@ impl<R: Rank> Collector for TopCollector<R> {
         for at in 0..block.docs.len() {
             let kept = &mut self.all[block.owners.of(at) as usize];
             let (doc, score) = (block.docs[at], block.scores.map_or(0.0, |scores| scores[at]));
-            kept.total += block.weight(at);
+            kept.total += 1;
             kept.max_score = kept.max_score.max(score);
             let rank = R::read(first, doc, score);
             let is_full = kept.best.len() >= self.keep;

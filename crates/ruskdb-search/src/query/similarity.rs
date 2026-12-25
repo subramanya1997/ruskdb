@@ -8,7 +8,7 @@
 
 use std::sync::{Arc, LazyLock};
 
-use ruskdb_split::without_keys;
+use ruskdb_split::{without_keys, without_words};
 use tantivy::columnar::ColumnIndex;
 use tantivy::columnar::column_index::MultiValueIndex;
 use tantivy::fieldnorm::FieldNormReader;
@@ -94,8 +94,8 @@ pub(crate) fn name_of_words(word: &str) -> Option<&str> {
     word.strip_suffix(WITH_WORDS)
 }
 
-/// How many documents have words in a field. Without lengths all count that
-/// have a value.
+/// How many documents have words in a field. Without lengths those count that
+/// have a value, unless they are listed as having no words.
 pub(crate) fn documents_with_words(searcher: &Searcher, field: Field) -> tantivy::Result<u64> {
     let schema = searcher.schema();
     let entry = schema.get_field_entry(field);
@@ -105,7 +105,9 @@ pub(crate) fn documents_with_words(searcher: &Searcher, field: Field) -> tantivy
     match schema.get_field("_field_names") {
         Ok(names) if !entry.is_fast() => {
             let name = without_keys(entry.name());
-            searcher.doc_freq(&Term::from_field_text(names, name))
+            let listed = searcher.doc_freq(&Term::from_field_text(names, name))?;
+            let wordless = searcher.doc_freq(&Term::from_field_text(names, &without_words(name)))?;
+            Ok(listed.saturating_sub(wordless))
         }
         _ => documents_with(searcher, field),
     }

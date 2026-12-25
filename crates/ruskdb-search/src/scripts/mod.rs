@@ -3,6 +3,7 @@
 
 mod computed;
 mod host;
+mod metric;
 mod numbers;
 
 use std::cell::RefCell;
@@ -24,6 +25,7 @@ use self::computed::Chain;
 pub(crate) use self::computed::{Computed, Reader};
 use self::host::Documents;
 pub(crate) use self::host::Fields;
+pub(crate) use self::metric::MetricReady;
 pub(crate) use self::numbers::{SEQ_NO, VERSION};
 use crate::query::Occasion;
 use crate::query::mishap::Mishap;
@@ -159,12 +161,18 @@ impl Ready {
 
     /// The script on the documents of a segment.
     pub fn on(&self, segment: &SegmentReader) -> Run {
-        self.run(segment, Chain::default())
+        self.run(Some(segment), Chain::default())
     }
 
-    fn run(&self, segment: &SegmentReader, chain: Chain) -> Run {
-        let (ready, segment) = (self.clone(), segment.clone());
-        let only = OF_INTEREST.with_borrow(|docs| docs.as_ref()?.get(&segment.segment_id()).cloned());
+    /// The script for what is in no document.
+    pub fn apart(&self) -> Run {
+        self.run(None, Chain::default())
+    }
+
+    fn run(&self, segment: Option<&SegmentReader>, chain: Chain) -> Run {
+        let (ready, segment) = (self.clone(), segment.cloned());
+        let of_interest = |id| OF_INTEREST.with_borrow(|docs| docs.as_ref()?.get(&id).cloned());
+        let only = segment.as_ref().and_then(|segment| of_interest(segment.segment_id()));
         Run { ready, segment, chain, only, pace: Pace::new(), id: Arc::new(()), place: 0 }
     }
 }
@@ -212,7 +220,7 @@ thread_local! {
 /// A script that runs on one document of a segment after the other.
 pub(crate) struct Run {
     ready: Ready,
-    segment: SegmentReader,
+    segment: Option<SegmentReader>,
     chain: Chain,
     /// The documents somebody wants to know about, if not all of them.
     only: Option<Arc<Vec<DocId>>>,
@@ -232,8 +240,8 @@ impl Run {
     ) -> Option<T> {
         let result = self.attempt(doc, run);
         let result = result?.map_err(|error| self.ready.mishap().set(Problem::from(error))).ok();
-        if result.is_none() {
-            self.ready.mishap().miss(self.segment.segment_id(), doc);
+        if let (None, Some(segment)) = (&result, &self.segment) {
+            self.ready.mishap().miss(segment.segment_id(), doc);
         }
         result
     }
@@ -252,7 +260,7 @@ impl Run {
         // Taken out while it runs: a script may lead to another one.
         let mut env = match self.take() {
             Some(env) => env,
-            None => Box::new(self.ready.env(Some(self.segment.clone()), self.chain.clone())),
+            None => Box::new(self.ready.env(self.segment.clone(), self.chain.clone())),
         };
         env.set_doc(doc);
         let result = run(&mut env);

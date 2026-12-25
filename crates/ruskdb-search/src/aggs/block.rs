@@ -61,7 +61,7 @@ impl Block<'_> {
 
 /// Gathers what one aggregation needs from the documents of a segment,
 /// apart for each bucket of the aggregation above it.
-pub(crate) trait Collector: Send {
+pub(crate) trait Collector {
     fn collect(&mut self, block: &Block<'_>) -> Result<()>;
 
     /// What was gathered for each of these buckets of the parent, some of

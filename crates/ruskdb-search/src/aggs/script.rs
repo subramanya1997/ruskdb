@@ -1,11 +1,12 @@
 //! Scripts that compute with the numbers of answers.
 
 use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use ruskdb_common::{Problem, Result, StoredScripts};
-use ruskdb_script::{Asked, Context, Env, Script, ScriptError};
+use ruskdb_script::{Asked, Context, Env, Script};
 
 use super::answer::Finishing;
 use super::options::{Options, refused};
@@ -26,15 +27,17 @@ pub(crate) struct Scripted {
 }
 
 impl Scripted {
-    pub fn parse(options: &Options<'_>, context: Context) -> Result<Self> {
-        let script = options.get("script").ok_or_else(|| options.lacks("script"))?;
-        let asked = Asked::read_field(options.kind(), "script", script)?;
-        Ok(Self { asked, context, compiled: OnceLock::new() })
+    pub fn new(asked: Asked, context: Context) -> Self {
+        Self { asked, context, compiled: OnceLock::new() }
     }
 
-    /// Whether it takes the scripts of the cluster.
-    pub fn is_stored(&self) -> bool {
-        self.asked.is_stored()
+    pub fn parse(options: &Options<'_>, context: Context) -> Result<Self> {
+        let asked = options.script("script")?.ok_or_else(|| options.lacks("script"))?;
+        Ok(Self::new(asked, context))
+    }
+
+    pub fn asked(&self) -> &Asked {
+        &self.asked
     }
 
     pub fn compile(&self, stored: &StoredScripts) -> Result<&Script> {
@@ -45,18 +48,29 @@ impl Scripted {
         Ok(self.compiled.get_or_init(|| script))
     }
 
-    /// The script, ready to be run again and again.
-    pub fn start<'a>(&'a self, finishing: &'a Finishing<'_>) -> Result<Runs<'a>> {
+    /// The script, ready to be run again and again. What it has changed inside
+    /// of its parameters stays so for as long as answers are put together,
+    /// which is how scripts add things up.
+    pub fn start<'a>(&self, finishing: &'a Finishing<'_>) -> Result<Runs<'a>> {
         let Occasion { scripts, mishap, .. } = finishing.occasion;
-        let stop = mishap.clone();
-        let env = self.compile(scripts)?.env(&self.asked.params).stopped_when(move || stop.is_due());
-        Ok(Runs { env, asked: &self.asked, mishap, pace: &finishing.pace })
+        let known = finishing.scripts.borrow().get(&std::ptr::from_ref(self)).cloned();
+        let env = match known {
+            Some(env) => env,
+            None => {
+                let stop = mishap.clone();
+                let env = self.compile(scripts)?.env(&self.asked.params).stopped_when(move || stop.is_due());
+                let env = Rc::new(RefCell::new(env));
+                finishing.scripts.borrow_mut().insert(self, env.clone());
+                env
+            }
+        };
+        env.borrow_mut().renew_params();
+        Ok(Runs { env, mishap, pace: &finishing.pace })
     }
 }
 
 pub(crate) struct Runs<'a> {
-    env: Env,
-    asked: &'a Asked,
+    env: Rc<RefCell<Env>>,
     mishap: &'a Mishap,
     pace: &'a RefCell<Pace>,
 }
@@ -64,22 +78,28 @@ pub(crate) struct Runs<'a> {
 impl Runs<'_> {
     /// Runs the script once, with the parameters it came with and those that
     /// `set` adds.
-    pub fn with<T>(
+    pub fn with<T, E>(
         &mut self,
         set: impl FnOnce(&mut Env),
-        run: impl FnOnce(&mut Env) -> std::result::Result<T, Box<ScriptError>>,
-    ) -> Result<T> {
+        run: impl FnOnce(&mut Env) -> std::result::Result<T, E>,
+    ) -> Result<T>
+    where
+        Problem: From<E>,
+    {
         // One run may have changed them for the next.
-        self.env.set_params(&self.asked.params);
+        self.env.borrow_mut().renew_params();
         self.next(set, run)
     }
 
     /// The same with the parameters as the last run left them.
-    pub fn next<T>(
+    pub fn next<T, E>(
         &mut self,
         set: impl FnOnce(&mut Env),
-        run: impl FnOnce(&mut Env) -> std::result::Result<T, Box<ScriptError>>,
-    ) -> Result<T> {
+        run: impl FnOnce(&mut Env) -> std::result::Result<T, E>,
+    ) -> Result<T>
+    where
+        Problem: From<E>,
+    {
         self.pace.borrow_mut().step(self.mishap);
         if self.mishap.is_set() {
             return Err(refused(format!(
@@ -87,8 +107,9 @@ impl Runs<'_> {
                 MOST.as_secs()
             )));
         }
-        set(&mut self.env);
-        run(&mut self.env).map_err(|error| Problem::from(error).into())
+        let env = &mut *self.env.borrow_mut();
+        set(env);
+        run(env).map_err(|error| Problem::from(error).into())
     }
 }
 

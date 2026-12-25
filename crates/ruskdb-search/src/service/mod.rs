@@ -18,13 +18,18 @@ mod vocabulary;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
+use futures::future::BoxFuture;
 use parking_lot::Mutex;
-use ruskdb_common::{Error, FailedShard, IndexConfig, KeptSource, Problem, Result, StoredScripts};
+use ruskdb_common::{
+    Error, FailedShard, FieldType, IndexConfig, KeptSource, MetricScripts, Problem, Result, StoredScripts,
+};
 use ruskdb_metastore::{Access, Expand, Manifest, Metastore, SplitMeta, Target, VersionsMeta, split_key};
-use ruskdb_split::{DeletedDocs, DocMapper, SplitCache, SplitDirectory, SplitNumbers, Versions, read_error};
+use ruskdb_split::{
+    DeletedDocs, DocMapper, MappedField, SplitCache, SplitDirectory, SplitNumbers, Versions, read_error,
+};
 use ruskdb_storage::Storage;
 use serde_json::{Map, Value};
 use tantivy::schema::Schema;
@@ -48,6 +53,10 @@ pub use snapshot::Snapshot;
 pub use validate::Validated;
 pub use vectors::{Given, VectorsAsked, WordFilter};
 pub use vocabulary::SuggestResponse;
+
+/// The places between two values of a text field, unless its mapping says
+/// otherwise.
+const VALUE_GAP: usize = 100;
 
 #[derive(Debug, Clone)]
 pub struct SearchConfig {
@@ -148,6 +157,19 @@ impl QueryContext {
         }
     }
 
+    /// The places between two values of a field.
+    pub fn value_gap(&self, field: &MappedField) -> usize {
+        if field.field_type != FieldType::Text {
+            return 0;
+        }
+        if !self.config.can_grow() {
+            return 1;
+        }
+        let mapping = self.config.mapping.get(&field.stored_as);
+        let given = mapping.and_then(|mapping| mapping.options.get("position_increment_gap"));
+        given.and_then(Value::as_u64).map_or(VALUE_GAP, |gap| gap as usize)
+    }
+
     /// The fields whose values are copied to this one.
     pub fn copied_to(&self, name: &str) -> impl Iterator<Item = &str> {
         self.copies.get(name).into_iter().flatten().map(String::as_str)
@@ -230,7 +252,11 @@ struct Inner {
     /// How far scrolls have come, and what has been closed, by the key of
     /// the context.
     contexts_seen: moka::sync::Cache<String, contexts::Remembered>,
+    metric_rules: OnceLock<MetricRules>,
 }
+
+/// Finds out which scripts scripted metrics may have at the moment.
+pub type MetricRules = Box<dyn Fn() -> BoxFuture<'static, Result<MetricScripts>> + Send + Sync>;
 
 /// Which indexes a search is about: an expression, and how it is taken.
 #[derive(Debug, Clone, Copy)]
@@ -334,8 +360,15 @@ impl SearchService {
                 vocabularies: moka::future::Cache::builder().max_capacity(64).build(),
                 id_hashes: IdHashes::default(),
                 contexts_seen: contexts::Remembered::cache(),
+                metric_rules: OnceLock::new(),
             }),
         }
+    }
+
+    /// Restricts the scripts of scripted metrics, for good. Without rules any
+    /// may run.
+    pub fn restrict_metrics(&self, rules: MetricRules) {
+        let _ = self.inner.metric_rules.set(rules);
     }
 
     /// Drops every open split reader and every local split copy, so the
@@ -561,6 +594,16 @@ impl SearchService {
             true => self.inner.metastore.registry().read(self.inner.config.manifest_staleness).await,
             false => Ok(Arc::default()),
         }
+    }
+
+    /// Which scripts the scripted metrics of a request may have, if it has
+    /// any of these.
+    async fn metric_scripts_if(&self, has_metrics: bool) -> Result<Arc<MetricScripts>> {
+        Ok(Arc::new(match self.inner.metric_rules.get() {
+            _ if !has_metrics => return Ok(Arc::default()),
+            Some(rules) => rules().await?,
+            None => MetricScripts::All,
+        }))
     }
 
     /// The versions and sequence numbers in an open split of an index.

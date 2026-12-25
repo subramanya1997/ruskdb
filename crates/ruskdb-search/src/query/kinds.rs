@@ -204,9 +204,9 @@ impl Building<'_> {
 /// Documents with a value in a column of texts that `matcher` accepts.
 /// Every document is looked at.
 #[derive(Debug, Clone)]
-struct ColumnPattern {
+pub(super) struct ColumnPattern {
     name: String,
-    matcher: Arc<Matcher>,
+    pub matcher: Arc<Matcher>,
 }
 
 impl Query for ColumnPattern {

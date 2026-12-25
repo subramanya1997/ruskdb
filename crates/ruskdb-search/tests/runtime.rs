@@ -215,6 +215,26 @@ async fn runtime_fields_are_shown() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn runtime_fields_are_highlighted() {
+    let trips = trips().await;
+    let queries = [
+        json!({ "term": { "season": "spring" } }),
+        json!({ "terms": { "season": ["spring", "winter"] } }),
+        json!({ "wildcard": { "season": "*ring" } }),
+        json!({ "fuzzy": { "season": "sprint" } }),
+        json!({ "range": { "season": { "gt": "b" } } }),
+        json!({ "query_string": { "query": "season:spr*" } }),
+    ];
+    for query in queries {
+        let only = json!({ "bool": { "filter": [query, { "ids": { "values": ["a"] } }] } });
+        let body = json!({ "query": only, "highlight": { "fields": { "sea*": {}, "text": {} } } });
+        let found = trips.search("trips", body).await.unwrap();
+        let marked = json!({ "season": ["<em>spring</em>"] });
+        assert_eq!(found.hits[0].highlight, Some(marked), "{query}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn runtime_fields_are_aggregated() {
     let trips = trips().await;
     let aggregated = async |query: Value, aggs: Value| {

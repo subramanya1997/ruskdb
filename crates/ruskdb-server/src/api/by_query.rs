@@ -27,7 +27,7 @@ async fn run(node: &Node, request: Request, headers: &HeaderMap) -> ApiResult<Re
 
 fn read(kind: Kind, index: &str, asked: &Asked) -> Result<Request> {
     let expand = expand(&asked.params, Expand::DOCUMENTS)?;
-    Request::read(kind, &asked.path, index, expand, &asked.params, asked.json()?)
+    Request::read(kind, &asked.path, index, expand, &asked.params, asked.search()?)
 }
 
 /// `POST /{index}/_delete_by_query`.
@@ -57,6 +57,6 @@ pub(super) async fn copy(
     headers: HeaderMap,
     asked: Asked,
 ) -> ApiResult<Response> {
-    let body = if asked.body.is_empty() { Value::Null } else { asked.json()? };
+    let body = if asked.body.is_empty() { Value::Null } else { asked.search()? };
     run(&node, Request::read_copy(&asked.path, &asked.params, body, may_create)?, &headers).await
 }

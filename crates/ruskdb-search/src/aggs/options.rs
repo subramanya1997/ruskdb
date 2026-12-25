@@ -4,6 +4,7 @@
 use std::cell::{Cell, RefCell};
 
 use ruskdb_common::{Error, Problem, Result, java_text};
+use ruskdb_script::Asked;
 use serde_json::{Map, Value};
 
 /// The options of one aggregation, or of a part of it. Remembers what it was
@@ -242,6 +243,20 @@ impl<'a> Options<'a> {
             None => Ok(None),
             Some(Value::Object(map)) => Ok(Some(Options::new(key, map))),
             Some(other) => Err(self.wrong_type(key, other)),
+        }
+    }
+
+    pub fn script(&self, key: &'static str) -> Result<Option<Asked>> {
+        self.known.borrow_mut().push(key);
+        let script = self.map.get(key).map(|script| Asked::read_field(self.kind, key, script));
+        Ok(script.transpose()?)
+    }
+
+    /// The parameters of scripts.
+    pub fn params(&self) -> Result<Option<&'a Value>> {
+        match self.get("params") {
+            Some(other) if !other.is_object() => Err(self.wrong_type("params", other)),
+            params => Ok(params),
         }
     }
 

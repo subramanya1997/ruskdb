@@ -18,7 +18,7 @@ mod collectors;
 pub(crate) mod doc;
 mod elastic;
 mod field;
-mod formats;
+pub(crate) mod formats;
 mod functions;
 mod iteration;
 mod list;
@@ -32,7 +32,7 @@ mod queue;
 mod random;
 mod regex;
 mod score;
-mod spans;
+pub(crate) mod spans;
 mod stream;
 mod string;
 mod string_builder;
@@ -42,6 +42,7 @@ mod write;
 mod zones;
 
 pub(crate) use collections::may_resize;
+pub(crate) use iteration::number;
 
 /// The receiver comes first, unless the method is static.
 pub(crate) type Native = fn(&mut Vm, &[Value]) -> Result;

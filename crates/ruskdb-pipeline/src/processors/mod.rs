@@ -10,15 +10,20 @@ use crate::error::Result;
 use crate::pipeline::Making;
 use crate::run::{Failed, Flow, Run};
 
+mod circle;
 mod convert;
 mod date;
 mod extract;
+mod failure;
 mod fields;
 mod flow;
 mod hash;
 mod lists;
+mod network;
 mod normalize;
+mod reroute;
 mod text;
+mod user_agent;
 
 pub trait Processor: Debug + Send + Sync {
     fn run(&self, document: &mut Document, run: &mut Run) -> Result<Flow, Failed>;
@@ -36,6 +41,7 @@ type Make = fn(&mut Options, &mut Making) -> Made;
 const KNOWN: &[(&str, Make)] = &[
     ("append", lists::append),
     ("bytes", text::bytes),
+    ("circle", circle::circle),
     ("community_id", hash::community_id),
     ("convert", convert::convert),
     ("csv", extract::csv),
@@ -54,10 +60,14 @@ const KNOWN: &[(&str, Make)] = &[
     ("json", extract::json),
     ("kv", extract::kv),
     ("lowercase", text::lowercase),
+    ("network_direction", network::network_direction),
     ("normalize_for_stream", normalize::normalize),
     ("pipeline", flow::pipeline),
+    ("recover_failure_document", failure::recover),
+    ("registered_domain", network::registered_domain),
     ("remove", fields::remove),
     ("rename", fields::rename),
+    ("reroute", reroute::reroute),
     ("script", flow::script),
     ("set", fields::set),
     ("sort", lists::sort),
@@ -67,6 +77,7 @@ const KNOWN: &[(&str, Make)] = &[
     ("uppercase", text::uppercase),
     ("uri_parts", extract::uri_parts),
     ("urldecode", text::urldecode),
+    ("user_agent", user_agent::user_agent),
 ];
 
 /// Processors of Elasticsearch that are missing here, and what for.

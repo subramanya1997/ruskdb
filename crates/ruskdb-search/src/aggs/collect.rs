@@ -8,6 +8,7 @@ use tantivy::query::{AllQuery, EnableScoring, Query, Weight};
 use tantivy::{DocId, SegmentReader};
 
 use super::block::{BLOCK, Block, Budget, Lease, Owners, Subs};
+use super::doc_counts::DocCounts;
 use super::made::Sight;
 use super::meter::Meters;
 use super::partial::Partial;
@@ -31,6 +32,8 @@ pub(crate) struct Bound {
     pub makes_values: bool,
     /// What they spend their time on, if anybody wants to know.
     pub meters: Option<Arc<Meters>>,
+    /// Whether documents may stand for several.
+    pub has_doc_counts: bool,
 }
 
 /// What a split has to say.
@@ -88,7 +91,9 @@ impl Bound {
         let per_segment = for_all(pool, &segments, |(ordinal, base, reader)| {
             let (ordinal, base, budget) = (*ordinal, *base, &budget);
             let (sight, meters) = (&Sight::default(), self.meters.as_ref());
-            let segment = Segment { reader, split, ordinal, base, alone, budget, sight, meters };
+            let doc_counts = if self.has_doc_counts { DocCounts::open(reader)? } else { None };
+            let doc_counts = doc_counts.as_ref();
+            let segment = Segment { reader, split, ordinal, base, alone, budget, sight, meters, doc_counts };
             self.segment(&segment, weight.as_deref(), scored, beyond.as_deref())
         })?;
         let count = per_segment.iter().map(|(count, _)| count).sum();
@@ -129,7 +134,7 @@ impl Bound {
         let aggs = &self.aggs;
         let always = global || self.request.needs_all_splits;
         let (Some(weight), true) = (weight, self.makes_values) else {
-            let mut pass = Pass { aggs, global, segment, subs: None, count: 0 };
+            let mut pass = Pass { aggs, global, segment, subs: None, count: 0, weights: Vec::new() };
             match weight {
                 None => everything(segment.reader, &mut |docs| pass.hand_on(docs, None))?,
                 Some(weight) => {
@@ -146,7 +151,7 @@ impl Bound {
             lease.hold(size_of_val(&all[..]) + size_of_val(&all_scores[..]))
         })?;
         let segment = &Segment { sight: &Sight::of(&all), ..*segment };
-        let mut pass = Pass { aggs, global, segment, subs: None, count: 0 };
+        let mut pass = Pass { aggs, global, segment, subs: None, count: 0, weights: Vec::new() };
         for (at, docs) in (0..).step_by(BLOCK).zip(all.chunks(BLOCK)) {
             pass.hand_on(docs, scored.then(|| &all_scores[at..at + docs.len()]))?;
         }
@@ -228,6 +233,8 @@ struct Pass<'a> {
     /// Made when the first document is seen, as that opens columns.
     subs: Option<Subs>,
     count: u64,
+    /// Of the documents of a block.
+    weights: Vec<u32>,
 }
 
 impl Pass<'_> {
@@ -244,7 +251,12 @@ impl Pass<'_> {
             return Ok(());
         }
         self.count += docs.len() as u64;
-        self.subs()?.collect(&Block { docs, owners: Owners::All(0), buckets: 1, scores, weights: None })
+        let mut weights = std::mem::take(&mut self.weights);
+        let counts = self.segment.doc_counts.map(|counts| counts.of(docs, &mut weights));
+        let given = counts.map(|()| &weights[..]);
+        self.subs()?.collect(&Block { docs, owners: Owners::All(0), buckets: 1, scores, weights: given })?;
+        self.weights = weights;
+        Ok(())
     }
 
     /// With `always`, collectors have their say even if no document came.

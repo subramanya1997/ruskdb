@@ -5,21 +5,23 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use ruskdb_common::{Problem, Result};
+use ruskdb_script::Asked;
 use serde_json::{Map, Value};
 use tantivy::SegmentReader;
 
 use super::answer::{Answer, Answers, Finishing};
 use super::block::{Budget, Collector, Subs};
 use super::bucket::significant::Wanted;
+use super::doc_counts::DocCounts;
 use super::made::Sight;
 use super::meter::Meters;
 use super::options::{Options, closest, refused, token, unparsable};
 use super::partial::Partial;
 use super::pipeline::Pipeline;
-use super::script::Scripted;
 use super::source::{Binding, Shape};
 use crate::leaf::SplitStats;
 use crate::request::SearchRequest;
+use crate::request::order::members;
 
 /// Levels of aggregations inside each other.
 const MAX_DEPTH: usize = 32;
@@ -57,6 +59,8 @@ pub(crate) struct Segment<'a> {
     pub budget: &'a Arc<Budget>,
     pub sight: &'a Sight<'a>,
     pub meters: Option<&'a Arc<Meters>>,
+    /// If some of its documents may stand for several.
+    pub doc_counts: Option<&'a DocCounts>,
 }
 
 /// What numbers an answer has.
@@ -133,9 +137,14 @@ pub(crate) trait Aggregation: Send + Sync {
         false
     }
 
-    /// The script that finishes its answers.
-    fn script(&self) -> Option<&Scripted> {
-        None
+    /// The scripts without which its answers cannot be finished.
+    fn scripts(&self) -> Vec<&Asked> {
+        Vec::new()
+    }
+
+    /// Whether the cluster may restrict which scripts it has.
+    fn is_scripted_metric(&self) -> bool {
+        false
     }
 
     /// What has to be counted among other documents than those the query
@@ -225,7 +234,7 @@ fn parse_level(value: &Value, depth: usize, numbers: &mut usize) -> Result<Level
         return Err(refused(format!("Aggregations are nested more than [{MAX_DEPTH}] levels deep")));
     }
     let mut level = Level::default();
-    for (name, body) in aggs {
+    for (name, body) in members(aggs) {
         if name.is_empty() || name.contains(['[', ']', '>']) {
             return Err(unparsable(format!(
                 "Invalid aggregation name [{name}]. Aggregation names can contain any character except '[', ']', \

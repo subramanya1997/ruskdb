@@ -11,6 +11,7 @@ use super::single::{OneBucket, finish_group};
 use crate::aggs::answer::{Answer, Answers, Finishing};
 use crate::aggs::block::{BLOCK, Block, Collector, Lease, NOWHERE, Owners, Subs};
 use crate::aggs::column::{Column, Fetched};
+use crate::aggs::doc_counts::DocCounts;
 use crate::aggs::metric::grow;
 use crate::aggs::options::{Options, refused};
 use crate::aggs::partial::{Group, Partial, join_group};
@@ -122,6 +123,7 @@ impl Bound for BoundSampler {
             samples: Vec::new(),
             held: 0,
             subs,
+            doc_counts: segment.doc_counts.cloned(),
             fetched: Fetched::default(),
             lease: Lease::new(segment.budget),
         }))
@@ -184,6 +186,7 @@ struct SampleCollector {
     samples: Vec<Sample>,
     held: usize,
     subs: Subs,
+    doc_counts: Option<DocCounts>,
     fetched: Fetched,
     lease: Lease,
 }
@@ -233,16 +236,20 @@ impl Collector for SampleCollector {
             all.extend(sample.picked.drain(..).map(|picked| (picked.doc, place, picked.score)));
         }
         all.sort_unstable_by_key(|(doc, place, _)| (*doc, *place));
+        let mut weights = Vec::new();
         for some in all.chunks(BLOCK) {
             let docs: Vec<DocId> = some.iter().map(|(doc, ..)| *doc).collect();
             let places: Vec<u32> = some.iter().map(|(_, place, _)| *place).collect();
             let scores: Vec<f32> = some.iter().map(|(.., score)| *score).collect();
+            if let Some(counts) = &self.doc_counts {
+                counts.of(&docs, &mut weights);
+            }
             self.subs.collect(&Block {
                 docs: &docs,
                 owners: Owners::Each(&places),
                 buckets: owners.len() as u32,
                 scores: Some(&scores),
-                weights: None,
+                weights: self.doc_counts.is_some().then_some(&weights[..]),
             })?;
         }
         let places: Vec<u32> = (0..owners.len() as u32).collect();
@@ -283,6 +290,7 @@ const SAMPLED: &[&str] = &[
     "percentiles",
     "range",
     "rare_terms",
+    "scripted_metric",
     "significant_terms",
     "significant_text",
     "stats",

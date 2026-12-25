@@ -2,6 +2,8 @@
 
 use std::cmp::Ordering;
 
+use serde::{Deserialize, Serialize};
+
 use super::Builder;
 use super::string::chars;
 use super::time::{day, instant, moved, own, unit};
@@ -15,6 +17,33 @@ use crate::types::{self, ClassId, ty};
 use crate::value::{Object, Value, hash_long};
 
 const SECOND: i128 = 1_000_000_000;
+
+/// A `Duration` or a `Period` that does not belong to a thread.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum Length {
+    /// Seconds and nanoseconds.
+    Time(i64, i64),
+    /// Years, months and days.
+    Days([i32; 3]),
+}
+
+pub(crate) fn length_of(value: &Value) -> Option<Length> {
+    if let Some(time) = value.as_obj::<Duration>() {
+        return Some(Length::Time(time.seconds(), time.nano()));
+    }
+    value.as_obj().map(|Period(days)| Length::Days(*days))
+}
+
+impl Length {
+    pub(crate) fn value(&self) -> Value {
+        match self {
+            Length::Time(seconds, nanos) => {
+                Value::obj(Duration(i128::from(*seconds) * SECOND + i128::from(*nanos)))
+            }
+            Length::Days(days) => Value::obj(Period(*days)),
+        }
+    }
+}
 
 /// In nanoseconds, with seconds that fit a `long`.
 #[derive(Clone, Copy, PartialEq)]

@@ -1,6 +1,6 @@
 //! Document mapping: JSON values to typed tantivy fields.
 
-use ruskdb_common::{CURRENT_FORMAT, Error, FieldType, IndexConfig, Mapping};
+use ruskdb_common::{CURRENT_FORMAT, Error, FieldType, IndexConfig, Mapping, NewFields};
 use ruskdb_split::{DocMapper, ID_FIELD, SOURCE_FIELD};
 use ruskdb_testkit::{index_config, logs_config};
 use serde_json::{Value, json};
@@ -188,6 +188,52 @@ fn options_of_fields_are_followed() {
     assert_eq!(texts(&doc, system.field_names), ["all"]);
     for bad in [json!({ "_id": "x" }), json!({ "": 1 }), json!({ "a..b": 1 }), json!({ "ip": "10" })] {
         assert!(build(&mapper, bad.clone()).is_err(), "{bad}");
+    }
+}
+
+/// The first document that stands for several brings a column that the
+/// mapping does not show, after the fields there are.
+#[test]
+fn documents_say_how_many_they_stand_for() {
+    let mut config = config(json!({ "dynamic": "strict", "properties": { "z": { "type": "long" } } }));
+    let before = DocMapper::new(&config).unwrap();
+    let missing = before.build("1", "{}", &json!({ "z": 1, "_doc_count": 2 })).unwrap().missing;
+    let mapping = config.mapping.clone();
+    assert!(config.discover(&missing).unwrap() && !config.discover(&missing).unwrap());
+    assert_eq!(config.mapping, mapping);
+    let more = Mapping::from_request(&json!({ "properties": { "a": { "type": "long" } } })).unwrap();
+    assert!(config.discover(&NewFields { properties: more.properties, ..NewFields::default() }).unwrap());
+
+    let mapper = DocMapper::new(&config).unwrap();
+    let names = |mapper: &DocMapper| {
+        mapper.schema().fields().map(|(_, field)| field.name().to_string()).collect::<Vec<_>>()
+    };
+    let old = names(&before);
+    assert_eq!(names(&mapper), [&old[..], &["_doc_count".to_string(), "a".to_string()]].concat());
+
+    let field = mapper.doc_count().unwrap();
+    let count = |value: Value| {
+        let built = mapper.build("1", "{}", &json!({ "_doc_count": value })).map_err(|e| match e {
+            Error::Problem(problem) => problem.cause.unwrap().reason,
+            other => panic!("{other}"),
+        })?;
+        Ok::<_, String>(built.doc.get_first(field).and_then(|count| count.as_u64()))
+    };
+    for (value, expected) in
+        [(json!(7), Some(7)), (json!([3]), Some(3)), (json!(1e3), Some(1000)), (json!([]), None)]
+    {
+        assert_eq!(count(value), Ok(expected));
+    }
+    for (value, why) in [
+        (json!(0), "must be a positive integer. Value [0]"),
+        (json!(1.5), "cannot be converted to Integer"),
+        (json!([1, 2]), "Arrays are not allowed"),
+        (json!("3"), "but found [VALUE_STRING]"),
+        (json!(1u64 << 31), "out of range of int"),
+        (json!(1e300), "out of range of int"),
+    ] {
+        let error = count(value).unwrap_err();
+        assert!(error.contains(why), "{error}");
     }
 }
 

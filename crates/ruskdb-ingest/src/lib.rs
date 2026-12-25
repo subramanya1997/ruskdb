@@ -7,6 +7,7 @@ mod indexer;
 mod merge_policy;
 mod patch;
 mod publish;
+mod rehearsal;
 mod scripted;
 mod update;
 
@@ -29,6 +30,7 @@ pub use ids::SplitLookup;
 pub use indexer::CommitReport;
 pub use merge_policy::MergePolicy;
 pub use publish::conflict;
+pub use rehearsal::Rehearsal;
 pub use scripted::{Found, Place, Rewriter, Rewrites, Rewritten, Scripted};
 
 #[derive(Debug, Clone)]
@@ -146,16 +148,23 @@ pub struct Update {
 }
 
 /// Changes a document that is about to be written. It is given the `_id`, the
-/// routing value and the JSON, and returns other JSON, or nothing if the
-/// document is not to be written.
+/// routing value and the JSON, and returns nothing if the document is not to
+/// be written.
 #[derive(Clone)]
 pub struct Finish(Arc<Finisher>);
 
-type Finisher = dyn Fn(&str, Option<&str>, String) -> Result<Option<String>> + Send + Sync;
+type Finisher = dyn Fn(&str, Option<&str>, String) -> Result<Option<Finished>> + Send + Sync;
+
+/// What a [`Finish`] has made of a document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Finished {
+    pub raw: String,
+    pub routing: Option<String>,
+}
 
 impl Finish {
     pub fn new(
-        change: impl Fn(&str, Option<&str>, String) -> Result<Option<String>> + Send + Sync + 'static,
+        change: impl Fn(&str, Option<&str>, String) -> Result<Option<Finished>> + Send + Sync + 'static,
     ) -> Self {
         Self(Arc::new(change))
     }
@@ -391,6 +400,14 @@ impl PreparedBatch {
     }
 }
 
+fn parse(raw: &str) -> Result<serde_json::Value> {
+    serde_json::from_str(raw).map_err(|e| {
+        let cause = Problem::bad("x_content_parse_exception", format!("malformed JSON: {e}"));
+        let reason = format!("failed to parse: malformed JSON: {e}");
+        Problem::bad("document_parsing_exception", reason).because(cause).into()
+    })
+}
+
 /// What is to be done for an operation.
 struct Prepared {
     write: indexer::Write,
@@ -408,12 +425,7 @@ impl From<indexer::Write> for Prepared {
 
 /// What is indexed for a JSON text.
 fn build(mapper: &DocMapper, id: &str, raw: &str, tally: &mut Tally) -> Result<Built> {
-    let value = serde_json::from_str(raw).map_err(|e| {
-        let cause = Problem::bad("x_content_parse_exception", format!("malformed JSON: {e}"));
-        Problem::bad("document_parsing_exception", format!("failed to parse: malformed JSON: {e}"))
-            .because(cause)
-    })?;
-    mapper.build_tracking(id, raw, &value, tally)
+    mapper.build_tracking(id, raw, &parse(raw)?, tally)
 }
 
 /// Times documents are prepared for an index that is deleted and recreated

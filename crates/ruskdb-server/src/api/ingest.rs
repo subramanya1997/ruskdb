@@ -36,7 +36,7 @@ pub(super) fn object(body: &Bytes) -> Result<Option<Map>> {
     }
 }
 
-fn no_body() -> Error {
+pub(super) fn no_body() -> Error {
     Problem::bad("parse_exception", "request body or source parameter is required").into()
 }
 
@@ -48,11 +48,11 @@ pub(super) fn required(property: &str) -> Error {
     parse_exception(property, "required property is missing".into())
 }
 
-fn not_a(what: &str, property: &str, value: &Value) -> Error {
+pub(super) fn not_a(what: &str, property: &str, value: &Value) -> Error {
     parse_exception(property, format!("property isn't a {what}, but of type [{}]", value.class()))
 }
 
-fn answer(text: String) -> Response {
+pub(super) fn answer(text: String) -> Response {
     ([(header::CONTENT_TYPE, "application/json")], text).into_response()
 }
 

@@ -8,6 +8,7 @@ mod decimal;
 mod describe;
 mod fetch;
 mod fuzzy;
+mod geo;
 mod highlight;
 mod knn;
 mod leaf;
@@ -37,6 +38,6 @@ pub use query::{Built, QueryBuilder, changes_with_time};
 pub use request::{Params, SearchRequest, SourceFilter, TrackTotal};
 pub use response::{About, Hit, Responses, SearchResponse, SearchStats, View};
 pub use service::{
-    FieldsAsked, Given, Returned, Scope, SearchConfig, SearchService, Snapshot, SuggestResponse, Validated,
-    VectorsAsked, WordFilter,
+    FieldsAsked, Given, MetricRules, Returned, Scope, SearchConfig, SearchService, Snapshot, SuggestResponse,
+    Validated, VectorsAsked, WordFilter,
 };

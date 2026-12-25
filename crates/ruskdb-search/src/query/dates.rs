@@ -5,7 +5,7 @@
 use std::ops::Bound;
 
 use ruskdb_common::{Error, Kind, Problem, Result};
-use ruskdb_dates::{DateFormat, Locale, TimeZone};
+use ruskdb_dates::{DateFormat, Locale, TimeZone, to_nanos};
 use ruskdb_split::{End, MappedField};
 use serde_json::{Map, Value};
 
@@ -43,7 +43,10 @@ impl Reader<'_> {
             }
             // A number says when, whatever dates look like in this field.
             Value::Number(number) if self.given.is_none() && !self.old => match number.as_i64() {
-                Some(millis) => return Ok(i128::from(millis) * 1_000_000),
+                Some(millis) => {
+                    let rest = if round_up { 999_999 } else { 0 };
+                    return Ok(i128::from(millis) * 1_000_000 + rest);
+                }
                 None => number.to_string(),
             },
             other => scalar_text(other)?,
@@ -98,6 +101,13 @@ pub(crate) fn ends(field: &MappedField, options: &Options<'_>, now: i128) -> Res
     given(field, options, now, false).map(|(lower, upper)| (millis(lower), millis(upper)))
 }
 
+/// A moment that no document can have in the field, and why.
+fn out_of_reach(field: &MappedField, (lower, upper): &(End, End)) -> Option<Problem> {
+    let ends = [lower, upper].into_iter().flatten();
+    let why = ends.filter(|_| step(field) == 1).find_map(|(nanos, _)| to_nanos(*nanos).err())?;
+    Some(Problem::bad("illegal_argument_exception", why.to_string()))
+}
+
 /// The moments from the first to the last one that a range contains, as the
 /// column holds them. Neither end is left out.
 pub(crate) fn range(
@@ -106,24 +116,40 @@ pub(crate) fn range(
     now: i128,
     old: bool,
 ) -> Result<(Bound<i64>, Bound<i64>)> {
-    let (lower, upper) = given(field, options, now, old)?;
+    let ends = given(field, options, now, old)?;
+    match out_of_reach(field, &ends) {
+        Some(why) if !old => Err(on_shard(why)),
+        _ => Ok(held(field, ends)),
+    }
+}
+
+fn held(field: &MappedField, (lower, upper): (End, End)) -> (Bound<i64>, Bound<i64>) {
     let step = step(field);
     // What a field cuts off its values must not keep a bound from them.
     let whole = |(nanos, included): (i128, bool), next: i128| {
-        let nanos = nanos.div_euclid(step) * step + if included { 0 } else { next };
-        Bound::Included(field.reading().date_count(nanos))
+        nanos.div_euclid(step) * step + if included { 0 } else { next }
     };
-    Ok((
-        lower.map_or(Bound::Unbounded, |end| whole(end, step)),
-        upper.map_or(Bound::Unbounded, |end| whole(end, -step)),
-    ))
+    let (lower, upper) = (lower.map(|end| whole(end, step)), upper.map(|end| whole(end, -step)));
+    let reading = field.reading();
+    let (first, last) = (reading.date_of_count(i64::MIN), reading.date_of_count(i64::MAX));
+    if lower.is_some_and(|lower| lower > last) || upper.is_some_and(|upper| upper < first) {
+        // Beyond everything there is, so nothing is in it.
+        return (Bound::Included(i64::MAX), Bound::Included(i64::MIN));
+    }
+    let count = |nanos| Bound::Included(reading.date_count(nanos));
+    (lower.map_or(Bound::Unbounded, count), upper.map_or(Bound::Unbounded, count))
 }
 
 /// The first and the last moment of what `value` says, which is a whole day
 /// if it names one and no time, as the column holds them.
 pub(crate) fn period(field: &MappedField, value: &Value, now: i128) -> Result<(i64, i64)> {
     let both = Map::from_iter([("gte".to_string(), value.clone()), ("lte".to_string(), value.clone())]);
-    match range(field, &Options::of("term", &both), now, false)? {
+    let ends = given(field, &Options::of("term", &both), now, false)?;
+    if let Some(why) = out_of_reach(field, &ends) {
+        let reason = format!("failed to create query: {}", why.reason);
+        return Err(on_shard(Problem::bad("query_shard_exception", reason).because(why)));
+    }
+    match held(field, ends) {
         (Bound::Included(first), Bound::Included(last)) => Ok((first, last)),
         _ => Err(illegal("value cannot be null")),
     }

@@ -25,11 +25,13 @@ use serde_json::{Map, Value};
 pub use error::{Cause, Detail, Error, FailedShard, Problem, Result};
 pub use glob::glob;
 pub use kind::{FieldType, Kind, mapping_error};
-pub use mapping::{Dynamic, FieldMapping, Leaf, METADATA, Mapping, NewFields, Part, TIMESTAMP, java_text};
+pub use mapping::{
+    DOC_COUNT, Dynamic, FieldMapping, Leaf, METADATA, Mapping, NewFields, Part, TIMESTAMP, java_text,
+};
 pub use mode::{IndexMode, MODE_FIELD};
 pub use routing::Routing;
 pub use runtime::{is_runtime_type, settle_runtime};
-pub use script::{ScriptSource, StoredScripts};
+pub use script::{MetricScripts, ScriptSource, StoredScripts};
 pub use shape::{flag, flag_text, names, parsing, token, unknown_key};
 pub use source::{KeptSource, SourceFilter, check_mode};
 pub use vectors::DenseVector;
@@ -245,6 +247,17 @@ impl IndexConfig {
     /// meantime. Returns whether that changed anything. It is a conflict if
     /// there is less room for them than when they were found.
     pub fn discover(&mut self, fields: &NewFields) -> Result<bool> {
+        if fields.properties.contains_key(DOC_COUNT) {
+            // A column that no mapping shows.
+            let mut others = fields.clone();
+            others.properties.remove(DOC_COUNT);
+            let grown = self.discover(&others)?;
+            let is_new = !self.field_order.iter().any(|name| name == DOC_COUNT);
+            if is_new {
+                self.field_order.push(DOC_COUNT.to_string());
+            }
+            return Ok(grown || is_new);
+        }
         if !self.mapping.lacks(fields) {
             return Ok(false);
         }

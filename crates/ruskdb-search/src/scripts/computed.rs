@@ -153,7 +153,7 @@ impl Reader {
                 let own = script.member.as_ref().map_or(0, |member| member.len() + 1);
                 let name = &field.name[..field.name.len() - own];
                 let run = Ready::of_field(&script, name, is_bounded, fields, splits, mishap);
-                let run = run.run(segment, chain);
+                let run = run.run(Some(segment), chain);
                 From::Script { run, script, emitted: Values::default() }
             }
             None => From::Source(Source {

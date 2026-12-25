@@ -23,7 +23,7 @@ use super::stats::{Wanted, routing};
 use super::{ApiResult, json_body, nodes};
 use crate::Node;
 use crate::auth::Known;
-use crate::cluster::{DEFAULTS, Settings};
+use crate::cluster::{self, DEFAULTS, Settings};
 use crate::counters::{Count, Tally};
 use crate::units::{add_readable, parse_time};
 
@@ -283,7 +283,7 @@ pub(super) async fn health_of_indexes(
 }
 
 fn show_settings(settings: &Settings, flat: bool) -> Value {
-    let settings = settings.iter().map(|(name, value)| (name.clone(), value.clone().into())).collect();
+    let settings = settings.iter().map(|(name, value)| (name.clone(), cluster::shown(name, value))).collect();
     if flat { Value::Object(settings) } else { nest(settings) }
 }
 

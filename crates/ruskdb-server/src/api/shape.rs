@@ -258,68 +258,57 @@ impl<'p> Walk<'p> {
     }
 }
 
-/// A response with what is known of how its error came about: the causes.
+/// An error with what is known of how it came about: its causes. Clients
+/// look for the type and the reason next to each other, so the order stays.
 fn with_traces(body: &str) -> Option<String> {
-    let Node::Object(fields) = tree::parse(body)? else { return None };
-    fields.iter().find(|(key, value)| *key == ERROR && matches!(value, Node::Object(_)))?;
-    let mut out = String::with_capacity(2 * body.len());
-    for (key, value) in &fields {
-        out.push(if out.is_empty() { '{' } else { ',' });
-        out.push_str(key);
-        out.push(':');
-        match value {
-            Node::Object(error) if *key == ERROR => traced(error, &mut out),
-            _ => value.compact(&mut out),
-        }
+    fn part<'n, 'a>(error: &'n Node<'a>, key: &str) -> Option<&'n Node<'a>> {
+        let Node::Object(fields) = error else { return None };
+        fields.iter().find(|(name, _)| tree::name(name) == key).map(|(_, value)| value)
     }
-    out.push('}');
-    Some(out)
-}
-
-/// Keys as they are written in a response.
-const ERROR: &str = "\"error\"";
-const CAUSED_BY: &str = "\"caused_by\"";
-const ROOT_CAUSE: &str = "\"root_cause\"";
-
-/// Writes an error and what caused it, each with its trace.
-fn traced(error: &[(&str, Node<'_>)], out: &mut String) {
-    out.push('{');
-    for (key, value) in error {
-        out.push_str(key);
-        out.push(':');
-        match value {
-            Node::Object(cause) if *key == CAUSED_BY => traced(cause, out),
-            Node::Array(causes) if *key == ROOT_CAUSE => {
-                out.push('[');
-                for (number, cause) in causes.iter().enumerate() {
-                    if number > 0 {
-                        out.push(',');
+    fn trace(error: &Node<'_>) -> String {
+        let text = |cause: &Node<'_>, key: &str| match part(cause, key) {
+            Some(Node::Scalar(text)) => serde_json::from_str::<String>(text).unwrap_or_default(),
+            _ => String::new(),
+        };
+        let causes = std::iter::successors(Some(error), |cause| part(cause, "caused_by"));
+        let causes = causes.filter(|cause| matches!(cause, Node::Object(_)));
+        let told: Vec<String> =
+            causes.map(|cause| format!("{}: {}", text(cause, "type"), text(cause, "reason"))).collect();
+        told.join("\nCaused by: ")
+    }
+    fn write(error: &Node<'_>, out: &mut String) {
+        let Node::Object(fields) = error else { return error.compact(out) };
+        out.push('{');
+        for (key, value) in fields {
+            out.push_str(key);
+            out.push(':');
+            match (&*tree::name(key), value) {
+                ("caused_by", cause) => write(cause, out),
+                ("root_cause", Node::Array(causes)) => {
+                    out.push('[');
+                    for (at, cause) in causes.iter().enumerate() {
+                        out.push_str(if at > 0 { "," } else { "" });
+                        write(cause, out);
                     }
-                    match cause {
-                        Node::Object(cause) => traced(cause, out),
-                        other => other.compact(out),
-                    }
+                    out.push(']');
                 }
-                out.push(']');
+                _ => value.compact(out),
             }
-            _ => value.compact(out),
+            out.push(',');
         }
-        out.push(',');
+        out.push_str(&format!("\"stack_trace\":{}}}", Value::from(trace(error))));
     }
-    out.push_str(&format!("\"stack_trace\":{}}}", Value::from(trace(error))));
-}
-
-fn trace(error: &[(&str, Node<'_>)]) -> String {
-    let part = |wanted: &str| match error.iter().find(|(key, _)| tree::name(key) == wanted) {
-        Some((_, Node::Scalar(text))) => serde_json::from_str::<String>(text).unwrap_or_default(),
-        _ => String::new(),
-    };
-    let mut trace = format!("{}: {}", part("type"), part("reason"));
-    if let Some((_, Node::Object(cause))) = error.iter().find(|(key, _)| *key == CAUSED_BY) {
-        trace.push_str("\nCaused by: ");
-        trace.push_str(&self::trace(cause));
+    let Node::Object(mut fields) = tree::parse(body)? else { return None };
+    let (_, error) = fields.iter_mut().find(|(key, _)| tree::name(key) == "error")?;
+    if !matches!(error, Node::Object(_)) {
+        return None;
     }
-    trace
+    let mut told = String::new();
+    write(error, &mut told);
+    *error = Node::Scalar(&told);
+    let mut out = String::with_capacity(body.len() + told.len());
+    Node::Object(fields).compact(&mut out);
+    Some(out)
 }
 
 pub(super) async fn shape(request: Request, next: Next) -> Response {
@@ -408,8 +397,12 @@ mod tests {
     fn traces_name_every_cause() {
         let shape = Shape::of(Some("error_trace"), &HeaderMap::new()).unwrap().unwrap();
         let body = r#"{"error":{"type":"a","reason":"b","caused_by":{"type":"c","reason":"d"},"root_cause":[{"type":"c","reason":"d"}]},"status":400}"#;
-        // What it says already stays in its order.
-        let told = r#"{"error":{"type":"a","reason":"b","caused_by":{"type":"c","reason":"d","stack_trace":"c: d"},"root_cause":[{"type":"c","reason":"d","stack_trace":"c: d"}],"stack_trace":"a: b\nCaused by: c: d"},"status":400}"#;
-        assert_eq!(shape.apply(body, true).unwrap(), told);
+        let told = shape.apply(body, true).unwrap();
+        let cause = r#"{"type":"c","reason":"d","stack_trace":"c: d"}"#;
+        let whole = format!(
+            r#"{{"error":{{"type":"a","reason":"b","caused_by":{cause},"root_cause":[{cause}],"stack_trace":"a: b\nCaused by: c: d"}},"status":400}}"#
+        );
+        assert_eq!(told, whole);
+        assert_eq!(shape.apply(r#"{"error":"a"}"#, true).unwrap(), r#"{"error":"a"}"#);
     }
 }

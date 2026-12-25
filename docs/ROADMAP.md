@@ -159,7 +159,7 @@ Goal: filtered approximate nearest-neighbour search with a cold query in single-
 - [x] `_update` with a partial document and upserts, alone and in `_bulk`, safe against concurrent writers
 - [x] `_delete_by_query`, `_update_by_query` and `_reindex`, with scripts, slices and throttling
 - [x] `_tasks`: list, wait for and cancel what runs in the background, through any node
-- [ ] Pipelines in `_update_by_query` and `_reindex`
+- [x] Pipelines in `_update_by_query` and `_reindex`
 - [ ] `_version`, `_seq_no` and conditional writes
 - [ ] WAL objects: one per node per interval shared by all indexes; ack after one PUT; crash recovery by replay
 - [ ] Queries read the unindexed WAL tail, so splits can be cut every 10-60 s
@@ -187,13 +187,16 @@ Goal: filtered approximate nearest-neighbour search with a cold query in single-
 - [x] Fields with a `script`, calculated when a document is indexed
 - [ ] Scripts in aggregations
 - [ ] Runtime fields of the types `geo_point` and `lookup`
+- [x] Ingest pipelines: 39 processors, `default_pipeline` and `final_pipeline`, `reroute`, `_simulate` for pipelines and for whole writes
+- [ ] Refused so far: the processors `attachment`, `enrich`, `geoip`, `ip_location`, `inference`, `redact` and `set_security_user`, kinds of devices in `user_agent`, full names of time zones when dates are written
 - [x] Data streams, their aliases, settings and mappings, `_rollover`, `_modify`, `_migrate`, `_stats`
 - [x] `geo_point` fields
-- [ ] Geo queries, sorting by distance, grids and other geo aggregations; `geo_shape`, `point` and `shape` fields
+- [x] Geo queries on points: `geo_distance`, `geo_bounding_box`, `geo_polygon`, `geo_grid`; sorting by `_geo_distance`
+- [ ] Grids and other geo aggregations; `geo_shape`, `point` and `shape` fields
 - [ ] Lifecycles and failure stores of data streams, time series
 - [x] Run Elasticsearch's own REST test suite (`scripts/es-conformance.py`)
 - [x] Get, delete and update by id
-- [ ] What stops most of that suite's tests now: field types and mapping options that are not supported (about 1,500 of 4,751), creating an index on the first write to it (350), `_refresh` (230), ingest pipelines (190), index templates (180)
+- [ ] What stops most of that suite's tests now: field types and mapping options that are not supported (about 1,500 of 4,751), creating an index on the first write to it (350), `_refresh` (230), index templates (180)
 - [x] `X-Elastic-Product` header, which the official clients insist on, with `--es-compatible-info`
 
 ## M8: Distribution
