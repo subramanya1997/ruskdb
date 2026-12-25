@@ -273,6 +273,31 @@ impl<'a> Document<'a> {
     }
 }
 
+/// The index a name stands for, and the JSON of the document in it with its
+/// version.
+pub(super) async fn look_up(
+    node: &Node,
+    index: &str,
+    id: &str,
+    realtime: Option<&str>,
+    routing: Option<String>,
+    version: Option<i64>,
+) -> Result<(String, Option<(u64, String)>), Error> {
+    let params = realtime.map(|realtime| ("realtime".to_string(), realtime.to_string()));
+    let (index, hit) =
+        read(node, index, id, &params.into_iter().collect(), Source::Whole, Vec::new()).await?;
+    let reading = Reading { version, routing, ..Reading::default() };
+    let document = Document::new(node, &index, id, hit.as_ref(), &reading)?;
+    let Some(version) = document.version else { return Ok((index, None)) };
+    let source = document.source.ok_or_else(|| {
+        Error::invalid(format!(
+            "the words of [{id}] are not known: index [{index}] does not keep the source of documents"
+        ))
+    })?;
+    let found = (version, source.get().to_string());
+    Ok((index, Some(found)))
+}
+
 /// The index a name stands for, and the document in it.
 async fn read(
     node: &Node,
@@ -281,7 +306,7 @@ async fn read(
     params: &Params,
     source: Source,
     stored: Vec<String>,
-) -> ApiResult<(String, Option<Hit>)> {
+) -> Result<(String, Option<Hit>), Error> {
     let max_staleness = max_staleness(node, params)?;
     let index = node.metastore.index_to_read(index, node.config.search.manifest_staleness).await?;
     let ids = vec![id.to_string()];

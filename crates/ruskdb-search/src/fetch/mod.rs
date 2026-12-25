@@ -26,7 +26,7 @@ use crate::top::Candidate;
 
 use columns::ColumnAsked;
 pub(crate) use columns::{Opened, SystemColumns};
-pub(crate) use document::Held;
+pub(crate) use document::{Document, Held};
 use fields::{FieldPlan, StoredPlan};
 
 /// Fields that may be read from columns, unless the index says otherwise.

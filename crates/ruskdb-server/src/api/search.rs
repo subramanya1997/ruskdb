@@ -42,7 +42,12 @@ fn goes_on(asked: &Asked) -> bool {
     asked.params.get("scroll").is_some() || asked.body.windows(5).any(|word| word == b"\"pit\"")
 }
 
-async fn answer(State(node): State<Node>, named: Option<String>, asked: Asked) -> ApiResult<Response> {
+/// Runs the search in the body of a request.
+pub(super) async fn answer(
+    State(node): State<Node>,
+    named: Option<String>,
+    asked: Asked,
+) -> ApiResult<Response> {
     asked.allow(&[Params::INDICES, Params::URI_QUERY, Params::SEARCH])?;
     let index = named.as_deref().unwrap_or("_all");
     let scope = asked.scope(index)?;
