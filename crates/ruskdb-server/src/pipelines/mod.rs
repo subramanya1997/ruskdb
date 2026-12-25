@@ -1,13 +1,14 @@
 //! Ingest pipelines: where they are kept, and what this node knows about
 //! those it has run.
 
-use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use futures::StreamExt;
 use moka::sync::Cache;
+use parking_lot::Mutex;
 use ruskdb_common::{Error, Problem, Result, StoredScripts};
 use ruskdb_metastore::names::matches;
 use ruskdb_metastore::{Section, now_ms};
@@ -18,10 +19,16 @@ use crate::Node;
 use crate::cluster::{MAX_PIPELINE_SIZE, MAX_PIPELINES, MAX_PIPELINES_SIZE};
 use crate::units::{parse_size, size_text};
 
+mod writes;
+
+pub(crate) use writes::{Arrived, End, Own, Plan, Sent};
+
 /// Bytes that compiled pipelines may take which are kept for the next
 /// request, and one of them alone.
 const KEPT_READY: u64 = 256 << 20;
 const LARGEST_READY: usize = 64 << 20;
+/// Indexes looked at at once for the pipelines they have.
+const MANIFESTS_AT_ONCE: usize = 32;
 
 /// The pipelines of the cluster.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -152,14 +159,15 @@ impl Pipelines {
 /// What a node keeps of pipelines for as long as it runs.
 #[derive(Debug)]
 pub(crate) struct Workshop {
-    /// Compiled pipelines, by their names and what they are made of.
-    ready: Cache<(String, String), Arc<Pipeline>>,
+    /// Compiled pipelines, by their names, what they are made of and when they
+    /// were made first.
+    ready: Cache<(String, String, u64), Arc<Pipeline>>,
     pub stats: Stats,
 }
 
 impl Default for Workshop {
     fn default() -> Self {
-        let weigh = |(id, config): &(String, String), pipeline: &Arc<Pipeline>| {
+        let weigh = |(id, config, _): &(String, String, u64), pipeline: &Arc<Pipeline>| {
             let room = pipeline.room.min(LARGEST_READY) + id.len() + 10 * config.len();
             room.min(u32::MAX as usize) as u32
         };
@@ -176,16 +184,17 @@ pub(crate) struct Book {
     pub scripts: Arc<StoredScripts>,
     workshop: Arc<Workshop>,
     /// Those that have been asked for.
-    seen: RefCell<HashMap<String, Option<Arc<Pipeline>>>>,
+    seen: Mutex<HashMap<String, Option<Arc<Pipeline>>>>,
 }
 
 impl Book {
     fn look_up(&self, id: &str) -> Result<Option<Arc<Pipeline>>, Problem> {
         let Some(kept) = self.kept.get(id) else { return Ok(None) };
-        let key = (id.to_string(), kept.config.clone());
+        let key = (id.to_string(), kept.config.clone(), kept.created);
         let compile = || {
             let config = kept.read().map_err(|error| crate::api::describe(&error))?;
-            Pipeline::again(id, &config).map(|pipeline| Arc::new(pipeline.counted(&self.workshop.stats)))
+            let pipeline = Pipeline::again(id, &config)?;
+            Ok(Arc::new(pipeline.counted(kept.created, &self.workshop.stats)))
         };
         let ready = self.workshop.ready.try_get_with(key, compile);
         ready.map(Some).map_err(|why| Problem::clone(&why))
@@ -194,11 +203,11 @@ impl Book {
 
 impl ruskdb_pipeline::Pipelines for Book {
     fn find(&self, id: &str) -> Result<Option<Arc<Pipeline>>, Problem> {
-        if let Some(known) = self.seen.borrow().get(id) {
+        if let Some(known) = self.seen.lock().get(id) {
             return Ok(known.clone());
         }
         let found = self.look_up(id)?;
-        self.seen.borrow_mut().insert(id.to_string(), found.clone());
+        self.seen.lock().insert(id.to_string(), found.clone());
         Ok(found)
     }
 }
@@ -247,7 +256,7 @@ impl Node {
         if { names }.any(|name| kept.get(name).is_none()) {
             (kept, scripts) = registry.read_both(Duration::ZERO).await?;
         }
-        Ok(Book { kept, scripts, workshop: self.workshop.clone(), seen: RefCell::default() })
+        Ok(Book { kept, scripts, workshop: self.workshop.clone(), seen: Mutex::default() })
     }
 
     /// Stores a pipeline that has been read from `size` bytes.
@@ -280,7 +289,44 @@ impl Node {
     }
 
     pub(crate) async fn delete_pipelines(&self, expression: &str) -> Result<()> {
+        let doomed = self.pipelines(Duration::ZERO).await?;
+        self.check_unused(doomed.select(expression).map(|(id, _)| id).collect()).await?;
         self.metastore.registry().update(|all: &mut Pipelines| all.delete(expression)).await
+    }
+}
+
+impl Node {
+    /// Fails if one of these pipelines is one that an index has.
+    async fn check_unused(&self, ids: Vec<&str>) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let staleness = Duration::from_secs(60);
+        let own = async |index: String| {
+            let manifest = self.metastore.manifest(&index, staleness).await;
+            // One that cannot be read is no reason to keep a pipeline.
+            manifest.ok().map(|manifest| (index, Own::of(&manifest.config)))
+        };
+        let indexes = futures::stream::iter(self.metastore.list_indexes().await?);
+        let indexes: Vec<(String, Own)> =
+            indexes.map(own).buffered(MANIFESTS_AT_ONCE).filter_map(async |found| found).collect().await;
+        for id in ids {
+            let of = |what: &str, pipeline: fn(&Own) -> &Option<String>| {
+                let has = |(_, own): &&(String, Own)| pipeline(own).as_deref() == Some(id);
+                let having: Vec<&str> = indexes.iter().filter(has).map(|(index, _)| index.as_str()).collect();
+                let some = having[..having.len().min(3)].join(",");
+                let count = having.len();
+                (count > 0).then(|| format!("the {what} pipeline for {count} index(es) including [{some}]"))
+            };
+            let uses = [of("default", |own| &own.usual), of("final", |own| &own.last)];
+            let uses: Vec<String> = uses.into_iter().flatten().collect();
+            if !uses.is_empty() {
+                let reason =
+                    format!("pipeline [{id}] cannot be deleted because it is {}", uses.join(" and "));
+                return Err(Error::invalid(reason));
+            }
+        }
+        Ok(())
     }
 }
 

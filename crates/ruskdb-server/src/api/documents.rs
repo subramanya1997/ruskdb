@@ -18,15 +18,16 @@ use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 
 use super::bulk::token;
-use super::conditions::{Operation, Versioning, check_id, validation_failed};
+use super::conditions::{Operation, Versioning, check_id, check_pipeline, validation_failed};
 use super::error::{classify, describe, error_body};
 use super::msearch::MAX_MSEARCH;
-use super::options::strict_flag;
+use super::options::{strict_flag, unrecognized};
 use super::update_body::parse_update;
 use super::{ApiError, ApiResult, scripts, settings};
 use crate::Node;
 use crate::auth::MayCreate;
 use crate::counters::Count;
+use crate::pipelines::{Arrived, End, Plan, Sent};
 use crate::streams::{Goal, admit};
 
 pub(super) type Params = HashMap<String, String>;
@@ -597,6 +598,9 @@ pub(super) struct Written {
     seq_no: Option<i64>,
     #[serde(rename = "_primary_term", skip_serializing_if = "Option::is_none")]
     primary_term: Option<u64>,
+    /// Those that ran over it, if a `_bulk` asks for them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub executed_pipelines: Option<Vec<String>>,
     /// Said here only among others in the response to a `_bulk`.
     #[serde(skip_serializing_if = "Option::is_none")]
     status: Option<u16>,
@@ -691,11 +695,36 @@ impl Written {
             shards: Some(Shards { total: telling.copies * done, successful: done, failed: 0 }),
             seq_no: Some(seq_no),
             primary_term: Some(primary_term),
+            executed_pipelines: None,
             status: None,
             error: None,
             get,
         };
         Ok((status, written))
+    }
+
+    /// A document that a pipeline has dropped. The numbers say that there is
+    /// none, and tell whether it was to be a new one.
+    pub(super) fn dropped(index: String, id: Option<String>, action: &Action) -> Self {
+        Self {
+            index,
+            id: Some(id.unwrap_or_else(no_id)),
+            version: Some(if *action == Action::Create { -4 } else { -3 }),
+            result: Some("noop"),
+            forced_refresh: false,
+            shards: Some(Shards { total: 0, successful: 0, failed: 0 }),
+            seq_no: Some(-2),
+            primary_term: Some(0),
+            executed_pipelines: None,
+            status: None,
+            error: None,
+            get: None,
+        }
+    }
+
+    /// The same as one of the items of a `_bulk`.
+    pub(super) fn dropped_item(index: String, id: Option<String>, action: &Action) -> Self {
+        Self { status: Some(StatusCode::OK.as_u16()), ..Self::dropped(index, id, action) }
     }
 
     /// As one of the items of a `_bulk`.
@@ -718,11 +747,17 @@ impl Written {
             shards: None,
             seq_no: None,
             primary_term: None,
+            executed_pipelines: None,
             status: Some(classify(error).0.as_u16()),
             error: Some(describe(error)),
             get: None,
         }
     }
+}
+
+/// What stands for the `_id` of a document that would have got one.
+pub(super) fn no_id() -> String {
+    "auto-generated".into()
 }
 
 /// Carries out one operation and describes the result. `params` says under
@@ -738,6 +773,8 @@ async fn write(
 ) -> ApiResult<Response> {
     let forced_refresh = forces_refresh(params)?;
     let mut problems = Vec::new();
+    let pipeline = params.get("pipeline").map(String::as_str);
+    check_pipeline(pipeline, &mut problems);
     add_options(&mut input, |name| params.get(name).cloned(), more_problems, &mut problems)?;
     if !problems.is_empty() {
         return Err(validation_failed(&problems).into());
@@ -746,6 +783,14 @@ async fn write(
     let goal = Goal {
         require_alias: strict_flag(params, "require_alias")?.unwrap_or(false),
         require_data_stream: strict_flag(params, "require_data_stream")?.unwrap_or(false),
+    };
+    let (index, mut input) = match through_pipelines(node, index, pipeline, input).await? {
+        Arrived { end: End::Fail(error), .. } => return Err(error.into()),
+        Arrived { end: End::Drop, name, input, .. } => {
+            let dropped = Written::dropped(name, input.id, &input.action);
+            return Ok((StatusCode::OK, Json(dropped)).into_response());
+        }
+        Arrived { name, input, .. } => (name, input),
     };
     let creates = may_create.0 && matches!(input.action, Action::Create | Action::Index);
     let to = node.index_to_write(&index, goal, creates).await?;
@@ -756,6 +801,27 @@ async fn write(
     let telling = Telling::of(node, &index, forced_refresh);
     let (status, written) = Written::new(index, item, source, telling)?;
     Ok((status, Json(written)).into_response())
+}
+
+/// Runs the pipelines that the request names, or that the index has. Those
+/// for an update have to wait until it is known what that makes of the
+/// document.
+async fn through_pipelines(
+    node: &Node,
+    name: String,
+    asked: Option<&str>,
+    mut input: DocInput,
+) -> Result<Arrived, Error> {
+    let plan = match &mut input.action {
+        Action::Delete => Plan::default(),
+        Action::Update(update) => {
+            update.finish = node.finish_updates(&name).await?;
+            Plan::default()
+        }
+        Action::Index | Action::Create => node.own_pipelines(&name).await?.plan(asked, &input),
+    };
+    let mut arrived = node.through_pipelines(vec![Sent { name, input, plan }]).await?;
+    arrived.pop().ok_or_else(|| Error::internal("a document was lost between pipelines"))
 }
 
 /// Adds to an operation what the options of the request, looked up with
@@ -790,15 +856,22 @@ pub(super) fn add_options(
     Ok(())
 }
 
+/// `place` is the part of the URL behind the index.
 async fn index_one(
     node: &Node,
     may_create: MayCreate,
-    index: String,
-    id: Option<String>,
+    (index, place, id): (String, &str, Option<String>),
     create: bool,
     params: &Params,
     body: Bytes,
 ) -> ApiResult<Response> {
+    // Only many at once are told that way what ran.
+    const TELLS: &str = "list_executed_pipelines";
+    if params.contains_key(TELLS) {
+        let path = [Some(index.as_str()), Some(place), id.as_deref()];
+        let path = path.into_iter().flatten().fold(String::new(), |path, part| path + "/" + part);
+        return Err(unrecognized(&path, "parameter", &[TELLS], std::iter::empty()).into());
+    }
     let raw = String::from_utf8(body.to_vec()).map_err(|_| Error::invalid("document is not UTF-8"))?;
     let action = if create { Action::Create } else { Action::Index };
     let input = DocInput { id, raw, action, ..Default::default() };
@@ -814,7 +887,7 @@ pub(super) async fn index(
 ) -> ApiResult<Response> {
     // Without an id every document is new.
     let create = wants_create(&params)?.unwrap_or(true);
-    index_one(&node, may_create, index, None, create, &params, body).await
+    index_one(&node, may_create, (index, "_doc", None), create, &params, body).await
 }
 
 pub(super) async fn index_with_id(
@@ -825,7 +898,7 @@ pub(super) async fn index_with_id(
     body: Bytes,
 ) -> ApiResult<Response> {
     let create = wants_create(&params)?.unwrap_or(false);
-    index_one(&node, may_create, index, Some(id), create, &params, body).await
+    index_one(&node, may_create, (index, "_doc", Some(id)), create, &params, body).await
 }
 
 /// `PUT /{index}/_create/{id}`: only if there is no document with this id.
@@ -836,7 +909,7 @@ pub(super) async fn create(
     Query(params): Query<Params>,
     body: Bytes,
 ) -> ApiResult<Response> {
-    index_one(&node, may_create, index, Some(id), true, &params, body).await
+    index_one(&node, may_create, (index, "_create", Some(id)), true, &params, body).await
 }
 
 /// `DELETE /{index}/_doc/{id}`.
@@ -858,6 +931,11 @@ pub(super) async fn update(
     Query(mut params): Query<Params>,
     body: Bytes,
 ) -> ApiResult<Response> {
+    if params.contains_key("pipeline") {
+        // An update gets the pipelines of its index.
+        let path = format!("/{index}/_update/{id}");
+        return Err(unrecognized(&path, "parameter", &["pipeline"], std::iter::empty()).into());
+    }
     let body = std::str::from_utf8(&body).map_err(|_| Error::invalid("update is not UTF-8"))?;
     let update = parse_update(id, body, Source::from_params(&params))?;
     params.extend(update.condition);

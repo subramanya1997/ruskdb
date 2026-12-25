@@ -276,10 +276,10 @@ impl Run {
             under_way.docs += hits.len() as u64;
             part.tally.lock().batches += hits.len().div_ceil(page_size) as u64;
             let run = self.clone();
-            under_way.writes.spawn(async move {
+            under_way.writes.spawn(crate::warnings::along(async move {
                 let _turns = turns;
                 run.write(hits, promptly).await
-            });
+            }));
         }
     }
 

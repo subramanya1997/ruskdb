@@ -48,6 +48,8 @@ pub const RULES: &[Rule] = &[
     rule("blocks.read_only_allow_delete", "false", Flag, Always),
     rule("blocks.write", "false", Flag, Always),
     rule("codec", "default", Text, WhenClosed),
+    rule("default_pipeline", "_none", Text, Always),
+    rule("final_pipeline", "_none", Text, Always),
     rule("gc_deletes", "60s", Time, Always),
     rule("hidden", "false", Flag, Always),
     rule("highlight.max_analyzed_offset", "1000000", Number(1), Always),

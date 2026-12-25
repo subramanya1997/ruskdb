@@ -111,6 +111,8 @@ pub enum Condition {
         /// The same version is fine as well.
         or_equal: bool,
     },
+    /// The document there is has this version.
+    Current(u64),
 }
 
 /// The primary term of every document. It would go up with each change of
@@ -139,11 +141,43 @@ pub struct Update {
     pub detect_noop: bool,
     /// Return the document as it then is, in [`ItemResult::source`].
     pub return_source: bool,
+    /// What is done to the document it leaves before that is written.
+    pub finish: Option<Finish>,
 }
+
+/// Changes a document that is about to be written. It is given the `_id`, the
+/// routing value and the JSON, and returns other JSON, or nothing if the
+/// document is not to be written.
+#[derive(Clone)]
+pub struct Finish(Arc<Finisher>);
+
+type Finisher = dyn Fn(&str, Option<&str>, String) -> Result<Option<String>> + Send + Sync;
+
+impl Finish {
+    pub fn new(
+        change: impl Fn(&str, Option<&str>, String) -> Result<Option<String>> + Send + Sync + 'static,
+    ) -> Self {
+        Self(Arc::new(change))
+    }
+}
+
+impl std::fmt::Debug for Finish {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Finish")
+    }
+}
+
+impl PartialEq for Finish {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for Finish {}
 
 impl Default for Update {
     fn default() -> Self {
-        Self { script: None, upsert: Upsert::No, detect_noop: true, return_source: false }
+        Self { script: None, upsert: Upsert::No, detect_noop: true, return_source: false, finish: None }
     }
 }
 
