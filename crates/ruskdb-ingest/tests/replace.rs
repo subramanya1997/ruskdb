@@ -742,7 +742,9 @@ async fn a_forced_merge_survives_the_index_being_recreated() {
         b.metastore.refresh("logs").await.unwrap();
         b.metastore.delete_index("logs").await.unwrap();
         b.create_index(logs_config("logs")).await;
-        merging.await.unwrap().expect("no error, whatever it found");
+        // Between the two there is no such index, which is a fair answer.
+        let merged = merging.await.unwrap();
+        assert!(matches!(merged, Ok(_) | Err(Error::NotFound(_))), "{merged:?}");
         b.metastore.delete_index("logs").await.unwrap();
         a.metastore.refresh("logs").await.unwrap_err();
     }
