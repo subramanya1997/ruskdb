@@ -557,6 +557,10 @@ impl Building<'_> {
                 values.len()
             )));
         }
+        if values.is_empty() {
+            self.index.field(name)?;
+            return Ok(Box::new(EmptyQuery));
+        }
         self.searchable(name, "term")?;
         if let Some(field) = self.computed(name).filter(|_| !values.iter().any(is_network)) {
             return self.computed_terms(field, values);

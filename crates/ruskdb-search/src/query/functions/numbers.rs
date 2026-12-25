@@ -8,6 +8,7 @@ use ruskdb_split::{Scalar, SegmentNumbers, as_precise};
 use tantivy::{DateTime, DocId, SegmentReader, TantivyError};
 
 use crate::fetch::Values;
+use crate::geo::Points;
 use crate::query::Building;
 use crate::query::options::failed_to_create;
 use crate::ranking::Held;
@@ -49,6 +50,15 @@ impl FieldColumn {
                 From::Kept(numbers.of(segment).map_err(unread)?, self.name == VERSION)
             }
         })
+    }
+
+    /// The same for points. `None` if no document of the segment has any.
+    pub fn points(&self, segment: &SegmentReader) -> tantivy::Result<Option<Points>> {
+        match &self.place {
+            Place::Column(name) => Points::open(segment, name, None),
+            Place::Runtime(field) => Points::open(segment, &self.name, Some(field)),
+            Place::Apart(_) => Ok(None),
+        }
     }
 
     pub fn is_date(&self) -> bool {

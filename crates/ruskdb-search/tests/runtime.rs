@@ -65,7 +65,11 @@ async fn found(cluster: &TestCluster, query: Value) -> Vec<String> {
 
 /// The reason at the bottom of an error.
 async fn failure(cluster: &TestCluster, body: Value) -> String {
-    let problem = match cluster.search("trips", body.clone()).await {
+    failure_in("trips", cluster, body).await
+}
+
+async fn failure_in(index: &str, cluster: &TestCluster, body: Value) -> String {
+    let problem = match cluster.search(index, body.clone()).await {
         Ok(_) => panic!("no problem with {body}"),
         Err(Error::Problem(problem)) => problem,
         Err(error) => return error.to_string(),
@@ -441,4 +445,115 @@ async fn runtime_fields_hide_vectors_and_features() {
         let body = json!({ "query": query, "runtime_mappings": hiding });
         assert!(cluster.search("trips", body).await.is_err(), "{query}");
     }
+}
+
+/// Three towns, one with a second harbour, and one that lies nowhere.
+async fn harbours() -> TestCluster {
+    let cluster = TestCluster::new();
+    let mapping = json!({
+        "runtime": {
+            "at": { "type": "geo_point", "script": "for (i in doc['i']) emit(doc['lat'].value + i, 10.0 * i)" },
+            "given": { "type": "geo_point" },
+        },
+        "properties": { "i": { "type": "long" }, "lat": { "type": "double" }, "given": { "enabled": false } }
+    });
+    let config = json!({ "name": "harbours", "format": 3, "mapping": mapping });
+    cluster.create_index(serde_json::from_value::<IndexConfig>(config).unwrap()).await;
+    let docs = [
+        json!({ "_id": "a", "i": 1, "lat": 50, "given": "50.5,3" }),
+        json!({ "_id": "b", "i": [2, 1], "lat": 60, "given": [{ "lat": 1, "lon": 2 }, [3, 4]] }),
+        json!({ "_id": "c", "i": 3, "lat": 40 }),
+        json!({ "_id": "d", "lat": 0, "given": "nowhere" }),
+    ];
+    for docs in docs.chunks(2) {
+        cluster.ingest_docs("harbours", docs).await.unwrap();
+    }
+    cluster
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn points_are_made_and_found() {
+    let harbours = harbours().await;
+    let corners = |top: f64, left: f64, bottom: f64, right: f64| json!({ "top_left": { "lat": top, "lon": left }, "bottom_right": { "lat": bottom, "lon": right } });
+    for (query, expected) in [
+        (json!({ "geo_distance": { "distance": "10km", "at": "51,10" } }), "a"),
+        (json!({ "geo_distance": { "distance": "1200km", "at": [10, 51] } }), "ab"),
+        (json!({ "geo_bounding_box": { "at": corners(62.5, 15.0, 42.0, 31.0) } }), "bc"),
+        (json!({ "geo_bounding_box": { "at": corners(90.0, 29.0, -90.0, 11.0) } }), "abc"),
+        (json!({ "geo_distance": { "distance": "1km", "given": { "lat": 4, "lon": 3 } } }), "b"),
+        (json!({ "exists": { "field": "at" } }), "abc"),
+        (json!({ "exists": { "field": "given" } }), "ab"),
+        (json!({ "script": { "script": "doc['at'].size() == 2 && doc['at'].lat < 61.5" } }), "b"),
+        (json!({ "terms": { "at": [] } }), ""),
+    ] {
+        let mut ids = harbours.search_ids("harbours", json!({ "query": query })).await;
+        ids.sort();
+        assert_eq!(ids.concat(), expected, "{query}");
+    }
+    for (query, why) in [
+        (json!({ "term": { "at": "51,10" } }), "Geometry fields do not support exact searching"),
+        (json!({ "match": { "at": "51,10" } }), "Geometry fields do not support exact searching"),
+        (
+            json!({ "range": { "at": { "gt": 1 } } }),
+            "Runtime field [at] of type [geo_point] does not support",
+        ),
+    ] {
+        let error = failure_in("harbours", &harbours, json!({ "query": query })).await;
+        assert!(error.contains(why), "{error}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn points_that_are_made_sort_score_and_show() {
+    let harbours = harbours().await;
+    let near = |mode: &str| json!([{ "_geo_distance": { "at": "57,10", "unit": "km", "mode": mode } }]);
+    for (mode, nearest, order) in [("min", 445.0, "bacd"), ("max", 667.0, "abcd")] {
+        let found = harbours.search("harbours", json!({ "sort": near(mode) })).await.unwrap();
+        assert_eq!(ids(&found).concat(), order, "{mode}");
+        assert_eq!(found.hits[0].sort[0].as_f64().unwrap().round(), nearest);
+    }
+    let error = failure_in("harbours", &harbours, json!({ "sort": ["at"] })).await;
+    assert!(error.contains("can't sort on geo_point field"), "{error}");
+
+    let decay = json!({ "gauss": { "at": { "origin": "51,10", "scale": "500km" } } });
+    let body = json!({ "query": { "function_score": { "query": { "exists": { "field": "at" } }, "functions": [decay] } } });
+    let found = harbours.search("harbours", body).await.unwrap();
+    assert_eq!((ids(&found).concat().as_str(), found.hits[0].score), ("abc", Some(1.0)));
+
+    // As the script says it, while columns have rounded points in order.
+    let body = json!({
+        "query": { "ids": { "values": ["b"] } },
+        "fields": ["at", { "field": "given", "format": "wkt" }],
+        "docvalue_fields": ["at"],
+    });
+    let hit = &harbours.search("harbours", body.clone()).await.unwrap().hits[0];
+    let point = |lon: f64, lat: f64| json!({ "type": "Point", "coordinates": [lon, lat] });
+    assert_eq!(hit.fields["given"], json!(["POINT (2.0 1.0)", "POINT (3.0 4.0)"]));
+    let shown = hit.fields["at"].as_array().unwrap();
+    assert!(shown.contains(&point(20.0, 62.0)), "{shown:?}");
+
+    let aggs =
+        json!({ "with": { "value_count": { "field": "at" } }, "without": { "missing": { "field": "at" } } });
+    let found = harbours.search("harbours", json!({ "size": 0, "aggs": aggs })).await.unwrap();
+    assert_eq!(found.aggregations, Some(json!({ "with": { "value": 4 }, "without": { "doc_count": 1 } })));
+}
+
+/// A script can say where no point can be. That it is there, and what it said,
+/// can still be told.
+#[tokio::test(flavor = "multi_thread")]
+async fn points_have_to_be_on_the_earth() {
+    let harbours = harbours().await;
+    let runtime = json!({ "off": { "type": "geo_point", "script": "emit(91.0, 0.0)" } });
+    let with = |mut body: Value| {
+        body["runtime_mappings"] = runtime.clone();
+        body
+    };
+    let body = with(json!({ "query": { "exists": { "field": "off" } }, "fields": ["off"] }));
+    let found = harbours.search("harbours", body).await.unwrap();
+    assert_eq!(found.total, 4);
+    let shown = json!([{ "type": "Point", "coordinates": [0.0, 91.0] }]);
+    assert_eq!(found.hits[0].fields["off"], shown);
+    let near = json!({ "geo_distance": { "distance": "1km", "off": "0,0" } });
+    let error = failure_in("harbours", &harbours, with(json!({ "query": near }))).await;
+    assert!(error.contains("invalid latitude 91.0; must be between -90.0 and 90.0"), "{error}");
 }

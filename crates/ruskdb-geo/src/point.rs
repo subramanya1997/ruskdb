@@ -37,6 +37,18 @@ impl Point {
         Self { lat: f64::from(lat) * LAT_STEP, lon: f64::from(lon) * LON_STEP }
     }
 
+    /// The point that a column would hold for this one, or why it can hold
+    /// none.
+    pub fn rounded(self) -> Result<Self, String> {
+        for (what, value, most) in [("latitude", self.lat, 90.0), ("longitude", self.lon, 180.0)] {
+            // Written so that it holds for what is not a number.
+            if !(-most..=most).contains(&value) {
+                return Err(format!("invalid {what} {value:?}; must be between -{most:?} and {most:?}"));
+            }
+        }
+        Ok(Self::of_held(self.held()))
+    }
+
     /// The number of the cell that a point lies in, by which it is looked
     /// up. A cell is some 1.2 kilometres high and at most twice as wide; the
     /// numbers of those next to each other mostly are, too, as the bits of

@@ -4,6 +4,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use ruskdb_common::{Error, FieldType, Problem, java_text};
+use ruskdb_geo::points_in;
 use ruskdb_script::{Refusal, Values};
 use ruskdb_split::{FieldScript, MappedField, Reading, Scalar, read_error};
 use serde_json::Value;
@@ -46,6 +47,8 @@ impl Chain {
 pub(crate) struct Computed {
     name: Arc<str>,
     is_bounded: bool,
+    /// Whether points are wanted as the script has them, and in its order.
+    is_exact: bool,
     fields: Arc<Fields>,
     splits: Splits,
     mishap: Mishap,
@@ -53,7 +56,8 @@ pub(crate) struct Computed {
 
 impl PartialEq for Computed {
     fn eq(&self, other: &Self) -> bool {
-        self.name == other.name && Arc::ptr_eq(&self.fields, &other.fields)
+        (&self.name, self.is_exact) == (&other.name, other.is_exact)
+            && Arc::ptr_eq(&self.fields, &other.fields)
     }
 }
 
@@ -67,7 +71,7 @@ impl Computed {
     /// None if that is no runtime field.
     pub fn of(name: &str, fields: &Arc<Fields>, occasion: &Occasion) -> Option<Self> {
         fields.mapper.mapped(name)?.runtime.as_ref()?;
-        Self::made(name, fields, occasion)
+        Some(Self { is_exact: false, ..Self::made(name, fields, occasion)? })
     }
 
     /// The same for a field that had its values made when documents were
@@ -79,7 +83,12 @@ impl Computed {
             None => drop(field.runtime.as_ref()?),
         }
         let (fields, splits, mishap) = (fields.clone(), occasion.splits.clone(), occasion.mishap.clone());
-        Some(Self { name: name.into(), is_bounded: true, fields, splits, mishap })
+        Some(Self { name: name.into(), is_bounded: true, is_exact: true, fields, splits, mishap })
+    }
+
+    /// The same with its points as they were made.
+    pub fn unrounded(self) -> Self {
+        Self { is_exact: true, ..self }
     }
 
     /// The same for a query, in which scripts may take their time.
@@ -99,7 +108,8 @@ impl Computed {
     pub fn on(&self, segment: &SegmentReader) -> Reader {
         let chain = Chain::default().to(&self.name).expect("one is not too many");
         let (fields, splits) = (&self.fields, &self.splits);
-        Reader::new(fields, self.field(), segment, splits, &self.mishap, chain, self.is_bounded)
+        let reader = Reader::new(fields, self.field(), segment, splits, &self.mishap, chain, self.is_bounded);
+        Reader { is_exact: self.is_exact, ..reader }
     }
 }
 
@@ -116,6 +126,7 @@ pub(crate) struct Reader {
     /// Whether they are only made in searches. Then they are in ascending
     /// order, and not in that of the script.
     is_runtime: bool,
+    is_exact: bool,
     reading: Reading,
     mishap: Mishap,
 }
@@ -167,6 +178,7 @@ impl Reader {
         Self {
             from,
             is_runtime: field.runtime.is_some(),
+            is_exact: false,
             reading: field.reading().clone(),
             mishap: mishap.clone(),
         }
@@ -199,6 +211,14 @@ impl Reader {
                 found.map_err(|error| self.mishap.set(unreadable(error))).ok()?
             }
         };
+        if self.reading.field_type == FieldType::Point {
+            if self.is_exact {
+                return Some(Ok(values));
+            }
+            if let Err(why) = round(&mut values) {
+                return Some(Err(Refusal::Because(why)));
+            }
+        }
         if self.is_runtime || self.reading.field_type == FieldType::Boolean {
             values.sort_unstable_by(Scalar::order);
         }
@@ -219,6 +239,16 @@ impl Reader {
             run.rest();
         }
     }
+}
+
+/// Makes of points what an index would have.
+fn round(values: &mut [Scalar]) -> Result<(), String> {
+    for value in values {
+        if let Scalar::Point(point) = value {
+            *point = point.rounded()?;
+        }
+    }
+    Ok(())
 }
 
 fn unreadable(error: Error) -> Problem {
@@ -290,6 +320,10 @@ impl Source {
 /// The values that are at `path`, which may lead through lists.
 fn collect(source: &Value, path: &str, reading: &Reading, out: &mut Vec<Scalar>) {
     match source {
+        // A list may be a point, and so may be an object.
+        value if path.is_empty() && reading.field_type == FieldType::Point => {
+            out.extend(points_in(value).into_iter().filter_map(|point| fitting(reading, point)));
+        }
         Value::Array(items) => items.iter().for_each(|item| collect(item, path, reading, out)),
         Value::Object(_) if path.is_empty() => {}
         // Any number of the parts may be one name with dots in it.
