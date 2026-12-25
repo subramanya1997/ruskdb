@@ -1,5 +1,6 @@
-//! What fields are called: names with dots, and other names for a field. The
-//! answers are those of Elasticsearch 9.6.
+//! What the mapping alone knows of fields: names with dots, other names for a
+//! field, and values that all documents have. The answers are those of
+//! Elasticsearch 9.6.
 
 mod common;
 
@@ -338,4 +339,149 @@ async fn objects_can_be_left_out_of_names() {
     let answer = api.ok("POST", "/m/_search", json!({ "size": 0, "aggs": aggs })).await;
     assert_eq!(answer["aggregations"]["series"]["value"], 3);
     assert_eq!(answer["aggregations"]["hosts"]["buckets"][0], json!({ "key": "a", "doc_count": 2 }));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_field_can_have_one_value_for_all_documents() {
+    let api = Api::new();
+    let constant = json!({ "type": "constant_keyword" });
+    let fixed = |value: &str| json!({ "type": "constant_keyword", "value": value });
+    let properties = json!({
+        "c": fixed("Foo Bar"), "e": constant, "none": constant, "x": { "type": "alias", "path": "c" },
+        "o": { "properties": { "i": constant } }, "s": { "type": "keyword", "copy_to": "to" }, "to": constant,
+        "t": { "type": "text", "fields": { "k": fixed("q") } }, "n": { "type": "long" },
+    });
+    let templates = json!([{ "t": { "match": "k_*", "mapping": constant } }]);
+    api.ok("PUT", "/c", json!({ "mappings": { "dynamic_templates": templates, "properties": properties } }))
+        .await;
+    api.ok("PUT", "/c/_doc/1?refresh", json!({ "n": 1 })).await;
+    // What was there before has the value as well.
+    api.ok(
+        "PUT",
+        "/c/_doc/2?refresh",
+        json!({ "e": ["one"], "o": { "i": 5 }, "s": "copied", "k_a": "v", "n": 2 }),
+    )
+    .await;
+    let known = api.get("/c/_mapping").await["c"]["mappings"]["properties"].clone();
+    let told = json!([known["e"], known["o"]["properties"]["i"], known["to"], known["k_a"], known["none"]]);
+    assert_eq!(told, json!([fixed("one"), fixed("5"), fixed("copied"), fixed("v"), constant]));
+    for (document, why) in [
+        (json!({ "e": "two" }), "values that are equal to the value defined in the mappings, but got [two]"),
+        (json!({ "none": ["a", "b"] }), "but got [b]"),
+        (json!({ "k_b": ["a", "b"] }), "but got [b]"),
+        (json!({ "s": "else" }), "failed to parse field [to] of type [constant_keyword]"),
+        (json!({ "t": "p" }), "failed to parse field [t.k] of type [constant_keyword]"),
+        (json!({ "c": null }), "field [c] doesn't accept [null] values"),
+        (json!({ "c": { "a": 1 } }), "failed to parse field [c] of type [constant_keyword]"),
+    ] {
+        let (status, answer) = api.call("PUT", "/c/_doc/3", document).await;
+        assert!(status == 400 && answer.to_string().contains(why), "{answer}");
+    }
+    assert_eq!(api.get("/c/_mapping").await["c"]["mappings"]["properties"], known);
+
+    let nothing = json!({ "match_none": {} });
+    for (query, score) in [
+        (json!({ "term": { "c": "Foo Bar" } }), Some(1.0)),
+        (json!({ "term": { "x": { "value": "foo bar", "case_insensitive": true } } }), Some(1.0)),
+        (json!({ "terms": { "c": ["a", "Foo"] } }), None),
+        (json!({ "terms": { "c": ["a", "Foo Bar"] } }), Some(1.0)),
+        (json!({ "match": { "c": { "query": "Fox Bar", "fuzziness": 1 } } }), Some(1.0)),
+        (json!({ "match_phrase": { "c": "Foo" } }), None),
+        (json!({ "fuzzy": { "c": { "value": "xoo Bar", "prefix_length": 1 } } }), None),
+        (json!({ "prefix": { "c": "Foo" } }), Some(1.0)),
+        (json!({ "wildcard": { "c": "foo*" } }), None),
+        (json!({ "regexp": { "c": "F.+r" } }), Some(1.0)),
+        (json!({ "range": { "c": { "gt": "Foo", "lt": "G" } } }), Some(1.0)),
+        (json!({ "range": { "c": { "gt": "Foo Bar" } } }), None),
+        (json!({ "multi_match": { "query": "Foo Bar", "fields": ["c*"] } }), Some(1.0)),
+        (
+            json!({ "query_string": { "query": "c:/F.*/ AND c:[A TO Z] AND e:one AND _exists_:c" } }),
+            Some(4.0),
+        ),
+        (json!({ "query_string": { "query": "NOT e:one" } }), None),
+        (json!({ "simple_query_string": { "query": "\"Foo Bar\"" } }), Some(1.0)),
+        (json!({ "exists": { "field": "o" } }), Some(1.0)),
+        (json!({ "exists": { "field": "none" } }), None),
+        (json!({ "wildcard": { "none": "*" } }), None),
+        (json!({ "bool": { "must_not": { "term": { "none": "a" } } } }), Some(0.0)),
+        (json!({ "bool": { "must": { "term": { "c": "Foo Bar" } }, "must_not": nothing } }), Some(1.0)),
+    ] {
+        let answer = api.ok("POST", "/c/_search", json!({ "query": query })).await;
+        let (total, best) = (&answer["hits"]["total"]["value"], &answer["hits"]["max_score"]);
+        let expected = (&json!(score.map_or(0, |_| 2)), &json!(score));
+        assert_eq!((total, best), expected, "{query}");
+    }
+
+    let terms = |field: &str| json!({ "terms": { "field": field, "missing": "nil" } });
+    let answer = api
+        .ok(
+            "POST",
+            "/c/_search",
+            json!({
+                "_source": false, "fields": ["*"], "docvalue_fields": ["c", "none"], "sort": ["c", "none", "_doc"],
+                "aggs": { "c": terms("x"), "none": terms("none"), "n": { "cardinality": { "field": "c" } } },
+                "script_fields": { "s": { "script": "doc['e'].value + doc['none'].size()" } },
+            }),
+        )
+        .await;
+    let first = &answer["hits"]["hits"][0];
+    let shown = json!({
+        "c": ["Foo Bar"], "x": ["Foo Bar"], "e": ["one"], "o.i": ["5"], "to": ["copied"], "k_a": ["v"],
+        "t.k": ["q"], "n": [1], "s": ["one0"],
+    });
+    assert_eq!((&first["fields"], &first["sort"]), (&shown, &json!(["Foo Bar", null, 0])));
+    let found = &answer["aggregations"];
+    let bucket = |key: &str| json!([{ "key": key, "doc_count": 2 }]);
+    assert_eq!((&found["c"]["buckets"], &found["none"]["buckets"]), (&bucket("Foo Bar"), &bucket("nil")));
+    assert_eq!(found["n"]["value"], 1);
+    let caps = &api.get("/c/_field_caps?fields=none").await["fields"]["none"]["keyword"];
+    assert_eq!((&caps["searchable"], &caps["aggregatable"]), (&json!(true), &json!(true)));
+
+    for (method, path, body, why) in [
+        ("PUT", "/c/_mapping", json!({ "properties": { "c": fixed("a") } }), "[value] from [Foo Bar] to [a]"),
+        (
+            "PUT",
+            "/d",
+            json!({ "mappings": { "properties": { "c": fixed("a"), "t": { "type": "text", "fields": { "k": constant } } } } }),
+            "without a [value] is not supported yet",
+        ),
+        (
+            "POST",
+            "/c/_search",
+            json!({ "query": { "match_phrase_prefix": { "c": "F" } } }),
+            "is of type [constant_keyword]",
+        ),
+        (
+            "POST",
+            "/c/_search",
+            json!({ "query": { "intervals": { "c": { "match": { "query": "F" } } } } }),
+            "is of type [constant_keyword]",
+        ),
+        (
+            "POST",
+            "/c/_search",
+            json!({ "aggs": { "a": { "sum": { "field": "c" } } } }),
+            "not supported for aggregation [sum]",
+        ),
+        ("POST", "/c/_search", json!({ "collapse": { "field": "c" } }), "collapse is not supported"),
+        (
+            "POST",
+            "/c/_search",
+            json!({ "fields": [{ "field": "c", "format": "yyyy" }] }),
+            "doesn't support formats",
+        ),
+    ] {
+        let (status, answer) = api.call(method, path, body).await;
+        assert!(status == 400 && answer.to_string().contains(why), "{answer}");
+    }
+
+    // A mapping may tell the value, too, and names with dots are no obstacle.
+    api.ok("PUT", "/c/_mapping", json!({ "properties": { "none": fixed("now") } })).await;
+    let answer = api.ok("POST", "/c/_count", json!({ "query": { "term": { "none": "now" } } })).await;
+    assert_eq!(answer["count"], 2);
+    let flat = json!({ "subobjects": false, "properties": { "a.b": constant } });
+    api.ok("PUT", "/f", json!({ "mappings": flat })).await;
+    api.ok("PUT", "/f/_doc/1?refresh", json!({ "a": { "b": "x" } })).await;
+    let flat = json!({ "subobjects": false, "properties": { "a.b": fixed("x") } });
+    assert_eq!(api.get("/f/_mapping").await["f"]["mappings"], flat);
 }

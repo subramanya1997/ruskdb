@@ -333,6 +333,7 @@ impl Kind {
             Kind::Date | Kind::DateNanos => DATE,
             Kind::Boolean | Kind::Ip => SIMPLE,
             Kind::Binary => &["copy_to", "doc_values", "fields", "meta", "store", "synthetic_source_keep"],
+            Kind::ConstantKeyword => &["copy_to", "fields", "meta", "synthetic_source_keep", "value"],
             Kind::DenseVector => &[
                 "copy_to",
                 "dims",
@@ -376,7 +377,7 @@ impl Kind {
     pub(crate) fn check_option(self, field: &str, option: &str) -> Result<()> {
         let is_done = self.field_type().is_some()
             || self.is_object()
-            || matches!(self, Kind::Alias | Kind::DenseVector);
+            || matches!(self, Kind::Alias | Kind::ConstantKeyword | Kind::DenseVector);
         if !is_done {
             return Ok(());
         }

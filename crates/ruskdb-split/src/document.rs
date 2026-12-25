@@ -12,6 +12,7 @@ use serde_json::{Map, Value};
 use tantivy::schema::{Field, Value as _};
 use tantivy::{DateTime, TantivyDocument};
 
+use crate::constant::{self, ConstantField};
 use crate::flattened::{Found, Keyed, MOST_WITH_KEYS, each_value};
 use crate::infer::{Inference, not_allowed};
 use crate::mapper::{DocMapper, MappedField};
@@ -58,6 +59,9 @@ pub(crate) struct Node {
     fields: Vec<usize>,
     /// The field of vectors it is.
     vector: Option<usize>,
+    /// The fields of one value for all documents that the values found here
+    /// are for.
+    constants: Vec<usize>,
     /// Paths of the fields that get a copy of the values.
     copy_to: Vec<String>,
     /// Whether it is a field, though maybe one nothing is indexed of.
@@ -232,7 +236,12 @@ fn within(fields: &mut NewFields, path: &str, add: impl FnOnce(&mut NewFields) -
 }
 
 impl Tree {
-    pub fn new(config: &IndexConfig, fields: &[MappedField], vectors: &[VectorField]) -> Result<Self> {
+    pub fn new(
+        config: &IndexConfig,
+        fields: &[MappedField],
+        vectors: &[VectorField],
+        constants: &[ConstantField],
+    ) -> Result<Self> {
         let Mapping { properties, .. } = &config.mapping;
         let said = |keep: Option<&Value>| Keep::parse(&keep?.as_str()?.to_ascii_lowercase());
         let mut root = Node {
@@ -256,6 +265,9 @@ impl Tree {
         }
         for (number, field) in vectors.iter().enumerate() {
             root.at(&field.name).vector = Some(number);
+        }
+        for (number, field) in constants.iter().enumerate() {
+            root.at(&field.source).constants.push(number);
         }
         let exact = config.can_grow();
         let inference = exact.then(|| Inference::new(config)).transpose()?;
@@ -579,6 +591,7 @@ impl DocMapper {
     /// Adds one value to the field that has it and to its sub-fields. Of a
     /// point, those that are no points themselves get the geohash.
     fn give<'a>(&'a self, node: &'a Node, value: &Value, draft: &mut Draft<'a>) -> Result<()> {
+        self.compare(node, value, draft)?;
         if !node.point || node.fields.len() < 2 {
             return node.fields.iter().try_for_each(|number| self.add(*number, value, draft));
         }
@@ -593,6 +606,27 @@ impl DocMapper {
                 (_, Some(hash)) => self.add(*number, hash, draft)?,
                 _ => {}
             }
+        }
+        Ok(())
+    }
+
+    /// Compares a value with that of the constant fields it is for. The first
+    /// value there is becomes the one of the index.
+    fn compare(&self, node: &Node, value: &Value, draft: &mut Draft<'_>) -> Result<()> {
+        for number in &node.constants {
+            let field = &self.constants[*number];
+            if field.is_sub_field() && value.is_null() {
+                continue;
+            }
+            let Some(told) = field.take(draft.id, value)? else { continue };
+            let (parent, key) = field.name.rsplit_once('.').unwrap_or(("", &field.name));
+            within(&mut draft.missing, parent, |fields| {
+                if let Some(first) = fields.get(key) {
+                    return constant::take(&field.name, first, draft.id, value).map(drop);
+                }
+                fields.insert(key.to_string(), told);
+                Ok(())
+            })?;
         }
         Ok(())
     }
@@ -698,6 +732,7 @@ impl DocMapper {
             return Ok(());
         }
         let object = Value::Object(Map::from_iter([(rest.to_string(), value.clone())]));
+        self.compare(node, &object, draft)?;
         node.fields.iter().try_for_each(|number| self.add(*number, &object, draft))
     }
 

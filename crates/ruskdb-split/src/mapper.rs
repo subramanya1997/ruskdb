@@ -20,6 +20,7 @@ use tantivy::store::{Compressor, ZstdCompressor};
 use tantivy::tokenizer::TokenizerManager;
 use tantivy::{IndexSettings, TantivyDocument};
 
+use crate::constant::ConstantField;
 use crate::document::{Node, Tree};
 use crate::flattened::{Flat, with_keys};
 use crate::infer::{as_problem, check_templates};
@@ -213,6 +214,7 @@ pub struct DocMapper {
     pub(crate) fields: Vec<MappedField>,
     names: HashMap<String, usize>,
     pub(crate) vectors: Vec<VectorField>,
+    pub(crate) constants: Vec<ConstantField>,
     /// For each flattened field what holds its values with their keys.
     pub(crate) with_keys: HashMap<String, MappedField>,
     /// Names that fields go by besides their own, each with that.
@@ -703,11 +705,14 @@ impl DocMapper {
             with_keys: HashMap::new(),
             shared: HashMap::new(),
         };
-        let mut vectors = Vec::new();
+        let (mut vectors, mut constants) = (Vec::new(), Vec::new());
         let mut add = |fields: &mut Fields<'_>, leaf: &Leaf<'_>| {
-            match VectorField::new(&leaf.path, leaf.field).filter(|_| grows) {
-                Some(field) => vectors.push(field),
-                None => fields.add(leaf)?,
+            if grows && let Some(field) = VectorField::new(&leaf.path, leaf.field) {
+                vectors.push(field);
+            } else if grows && let Some(field) = ConstantField::new(leaf)? {
+                constants.push(field);
+            } else {
+                fields.add(leaf)?;
             }
             Ok::<_, Error>(())
         };
@@ -734,10 +739,11 @@ impl DocMapper {
             source,
             system,
             doc_count,
-            tree: Tree::new(config, &fields, &vectors)?,
+            tree: Tree::new(config, &fields, &vectors, &constants)?,
             fields,
             names,
             vectors,
+            constants,
             with_keys,
             others: config.mapping.other_names().into_iter().collect(),
             timestamp,
@@ -826,6 +832,42 @@ impl DocMapper {
     /// All fields of vectors.
     pub fn vectors(&self) -> &[VectorField] {
         &self.vectors
+    }
+
+    /// A field with the same value in all documents.
+    pub fn constant(&self, name: &str) -> Option<&ConstantField> {
+        if self.constants.is_empty() {
+            return None;
+        }
+        let name = self.own_name(name);
+        self.constants.iter().find(|field| field.name == name)
+    }
+
+    pub fn constants(&self) -> &[ConstantField] {
+        &self.constants
+    }
+
+    /// Those that `name` stands for when asking whether there is any value,
+    /// as in [`within`](Self::within).
+    pub fn constants_within<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a ConstantField> {
+        let field = self.constant(name);
+        let is_object = field.is_none() && !self.constants.is_empty() && self.mapped(name).is_none();
+        let is_inside = move |other: &str| other.strip_prefix(name).is_some_and(|rest| rest.starts_with('.'));
+        let all = is_object.then(|| self.constants_called("*")).into_iter().flatten();
+        let inside = all.filter(move |(other, field)| is_inside(other) && !field.is_sub_field());
+        field.into_iter().chain(inside.map(|(_, field)| field))
+    }
+
+    /// Those that a name with `*` in it stands for, by every name they have.
+    pub fn constants_called<'a>(
+        &'a self,
+        pattern: &'a str,
+    ) -> impl Iterator<Item = (&'a str, &'a ConstantField)> {
+        let own = self.constants.iter().map(|field| (field.name.as_str(), field));
+        let others = (!self.constants.is_empty()).then(|| self.other_names());
+        let others = others.into_iter().flatten();
+        let others = others.filter_map(|(name, own)| Some((name, self.constant(own)?)));
+        own.chain(others).filter(move |(name, _)| *name == pattern || glob(pattern, name))
     }
 
     /// The analyzer for queries on a text field, if it does not use the

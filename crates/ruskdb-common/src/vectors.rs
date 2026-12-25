@@ -70,10 +70,14 @@ impl FieldMapping {
         Ok(field)
     }
 
-    /// Whether `new` is this field with its dimensions told.
+    /// Whether `new` is this field with what a first document told: its
+    /// dimensions, or the value that all documents have.
     pub(crate) fn is_completed_by(&self, new: &FieldMapping) -> bool {
-        let told = |field: &FieldMapping| DenseVector::of(field).map(|vector| vector.dims.is_some());
-        told(self) == Some(false) && told(new) == Some(true)
+        let told = |field: &FieldMapping| match field.kind {
+            Kind::ConstantKeyword => Some(field.constant().is_some()),
+            _ => DenseVector::of(field).map(|vector| vector.dims.is_some()),
+        };
+        self.kind == new.kind && told(self) == Some(false) && told(new) == Some(true)
     }
 }
 

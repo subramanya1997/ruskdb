@@ -7,7 +7,7 @@ use std::net::Ipv6Addr;
 use ruskdb_common::{Error, FieldType, IndexMode, Kind, MODE_FIELD, Problem, Result, java_text};
 use ruskdb_dates::DateFormat;
 use ruskdb_script::Context;
-use ruskdb_split::{DocMapper, MappedField, Scalar, ip_text, parse_ip};
+use ruskdb_split::{ConstantField, DocMapper, MappedField, Scalar, ip_text, parse_ip};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -312,6 +312,7 @@ impl Key {
             "_id" => return Err(illegal(no_id_column(mapper))),
             _ => {}
         }
+        let constant = mapper.constant(field);
         let (by, native, kind) = match mapper.holder(field) {
             Some((mapped, column)) => {
                 let held = Held::of(mapped).filter(|_| mapped.fast);
@@ -333,6 +334,11 @@ impl Key {
                 }
                 let is_key = column != field;
                 (if is_key { By::Key(column.into_owned()) } else { By::Column(held) }, held, mapped.kind)
+            }
+            None if constant.is_some() => {
+                let value = constant.and_then(ConstantField::value);
+                let by = value.map_or(By::Nothing, |value| By::Index(value.to_owned()));
+                (by, Held::Text, Kind::ConstantKeyword)
             }
             None => match (key.field.as_str(), mapper.system_fields(), &key.unmapped_type) {
                 // Kept beside the splits, not in a column.
@@ -422,6 +428,13 @@ impl Key {
 
     /// What documents are grouped by, one of each group being shown.
     pub(crate) fn of_groups(field: &str, mapper: &DocMapper) -> Result<Self> {
+        let refused = |field: &str, kind: Kind| {
+            let kind = kind.name();
+            illegal(format!("collapse is not supported for the field [{field}] of the type [{kind}]"))
+        };
+        if let Some(constant) = mapper.constant(field) {
+            return Err(refused(&constant.name, Kind::ConstantKeyword));
+        }
         let Some((mapped, _)) = mapper.holder(field) else {
             return Err(illegal(format!("no mapping found for `{field}` in order to collapse on")));
         };
@@ -434,10 +447,7 @@ impl Key {
                 && mapped.kind != Kind::Flattened
         });
         match held {
-            None => Err(illegal(format!(
-                "collapse is not supported for the field [{field}] of the type [{}]",
-                mapped.kind.name()
-            ))),
+            None => Err(refused(field, mapped.kind)),
             Some(_) if !mapped.fast => {
                 Err(illegal(format!("cannot collapse on field `{field}` without `doc_values`")))
             }

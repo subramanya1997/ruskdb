@@ -227,6 +227,9 @@ impl FieldMapping {
         if self.is_alias() && self.text("path").is_none() {
             return Err(mapping_error(format!("The [path] property must be specified for field [{path}].")));
         }
+        if self.kind == Kind::ConstantKeyword {
+            self.settle_constant(path)?;
+        }
         if self.kind == Kind::Passthrough {
             let Some(Ok(priority)) = priority(self.options.get("priority")) else {
                 return Err(mapping_error(format!(
@@ -399,6 +402,10 @@ impl FieldMapping {
             if key.split('.').any(|part| part.trim().is_empty()) {
                 return refuse(format!("flattened field [{path}] cannot have a field for the key [{key}]"));
             }
+            if field.kind == Kind::ConstantKeyword {
+                let kind = field.kind.name();
+                return refuse(format!("type [{kind}] for the key [{key}] of [{path}] is not supported yet"));
+            }
             if !field.kind.fits_key() {
                 return refuse(format!(
                     "Type [{}] is not supported as a mapped sub-field of flattened field [{path}]",
@@ -567,10 +574,12 @@ impl FieldMapping {
             vectors::merge(self, new, path)?;
             return merge_fields(&mut self.fields, &new.fields, path, dynamic);
         }
+        let is_completed = self.is_completed_by(new);
         let mut fixed = self.options.keys().chain(new.options.keys());
         let changeable = |option: &str| match (self.kind, option) {
             (Kind::Flattened | Kind::GeoPoint, "null_value") => false,
             (Kind::Flattened, "depth_limit" | "passthrough") | (Kind::Alias, "path") => true,
+            (Kind::ConstantKeyword, "value") => is_completed,
             _ => CHANGEABLE.contains(&option),
         };
         let changed =
@@ -579,7 +588,7 @@ impl FieldMapping {
             let is_point = (self.kind, option.as_str()) == (Kind::GeoPoint, "null_value");
             let unsaid = match option.as_str() {
                 "time_series_dimension" => "false",
-                "time_series_metric" => "null",
+                "time_series_metric" | "value" => "null",
                 _ if is_point => "null",
                 _ => "default",
             };

@@ -14,6 +14,7 @@ use ruskdb_dates::DateFormat;
 use ruskdb_geo::points_in;
 use serde_json::{Map, Value, json};
 
+use crate::constant;
 use crate::document::{check_key, no_object, not_an_object, unreadable};
 use crate::flattened::{Flat, each_value};
 use crate::mapper::{DocMapper, ignores_malformed, reading, takes_anything};
@@ -520,6 +521,12 @@ impl Finder<'_, '_> {
             }
         };
         match value {
+            _ if field.kind == Kind::ConstantKeyword => {
+                if let Some(told) = constant::take(&path, field, self.id, value)? {
+                    *field = told;
+                }
+                Ok(())
+            }
             _ if !field.kind.is_object() => self.check(field, &path, value),
             _ if !field.flag("enabled", true) => Ok(()),
             // It is new, so it takes any field unless its template says
@@ -550,6 +557,9 @@ impl Finder<'_, '_> {
     fn check(&self, field: &FieldMapping, path: &str, value: &Value) -> Result<()> {
         if let Some(field) = VectorField::new(path, field) {
             return vectors::take(&field, self.id, value).map(|_| ());
+        }
+        for (name, sub_field) in field.fields.iter().filter(|(_, field)| field.constant().is_some()) {
+            constant::take(&format!("{path}.{name}"), sub_field, self.id, value)?;
         }
         let sure = match (field.kind.field_type(), value) {
             // Refused, but not for the value.

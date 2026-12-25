@@ -201,7 +201,7 @@ fn with_defaults(field: &FieldMapping, described: &mut Value) {
         described.entry(name).or_insert(value);
     };
     match field.kind {
-        Kind::Alias => return,
+        Kind::Alias | Kind::ConstantKeyword => return,
         Kind::Text => {
             set("analyzer", "default".into());
             set("norms", true.into());

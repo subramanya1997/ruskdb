@@ -6,7 +6,7 @@ use std::sync::Arc;
 use ruskdb_common::{DOC_COUNT, FieldType, Kind, MODE_FIELD, Problem, Result, java_text};
 use ruskdb_dates::{DateFormat, TimeZone};
 use ruskdb_geo::{Rules, read_point};
-use ruskdb_split::{Reading, parse_ip};
+use ruskdb_split::{ConstantField, Reading, parse_ip};
 use serde_json::Value;
 use tantivy::SegmentReader;
 use tantivy::columnar::MonotonicallyMappableToU64;
@@ -174,10 +174,11 @@ impl Source {
             "_index" | MODE_FIELD
                 if matches!(accepts, Accepts::Anything | Accepts::Presence | Accepts::Words) =>
             {
-                let same = if name == MODE_FIELD { mapper.mode().name() } else { binding.index };
-                let filler = Some(Filler::Text(same.to_owned()));
-                let (stored, held, format) = (Held::Word, Held::Word, Format::Plain);
-                return Ok(Values { column: None, kind: None, stored, held, filler, format });
+                return Ok(Values::same(if name == MODE_FIELD {
+                    mapper.mode().name()
+                } else {
+                    binding.index
+                }));
             }
             "_id" => return Err(refused(crate::ranking::no_id_column(mapper))),
             DOC_COUNT | "_routing" | "_source" => {
@@ -187,6 +188,9 @@ impl Source {
             }
             "_seq_no" | "_version" => return Err(not_yet(format!("[{name}] in an aggregation"))),
             _ => {}
+        }
+        if let Some(constant) = mapper.constant(name) {
+            return self.bind_constant(constant, accepts, agg, zone);
         }
         let holder = mapper.holder(name);
         let mapped = holder.as_ref().map(|(field, _)| *field);
@@ -301,6 +305,35 @@ impl Source {
             _ => self.filler(held, &format)?,
         };
         Ok(Values { column: Some(column), kind, stored: held, held: read, filler, format })
+    }
+
+    fn bind_constant(
+        &self,
+        constant: &ConstantField,
+        accepts: Accepts,
+        agg: &str,
+        zone: Option<TimeZone>,
+    ) -> Result<Values> {
+        let field = format!("[{}] of type [{}]", constant.name, Kind::ConstantKeyword.name());
+        if !matches!(accepts, Accepts::Anything | Accepts::Presence | Accepts::Words) {
+            return Err(refused(format!("Field {field} is not supported for aggregation [{agg}]")));
+        }
+        for (given, what) in [(self.format.is_some(), "formats"), (zone.is_some(), "time zones")] {
+            if given {
+                return Err(refused(format!("Field {field} does not support custom {what}")));
+            }
+        }
+        if let Some(shown) = self.kind.as_deref().and_then(shown_value_type).filter(|kind| *kind != "string")
+        {
+            return Err(refused(format!(
+                "Field type [{}] is incompatible with specified value_type [{shown}]",
+                Kind::ConstantKeyword.name()
+            )));
+        }
+        match constant.value() {
+            Some(value) => Ok(Values::same(value)),
+            None => self.bind_unmapped(accepts, zone),
+        }
     }
 
     /// The same for histograms of a field whose values are ranges, with how
@@ -448,6 +481,13 @@ pub(crate) fn parse_number(value: &Value, format: &Format) -> Result<f64> {
 }
 
 impl Values {
+    /// The same text for every document.
+    fn same(text: &str) -> Self {
+        let filler = Some(Filler::Text(text.to_owned()));
+        let (stored, held, format) = (Held::Word, Held::Word, Format::Plain);
+        Self { column: None, kind: None, stored, held, filler, format }
+    }
+
     pub fn open(&self, segment: &SegmentReader) -> Result<Column> {
         Column::open(segment, self.column.as_deref(), self.stored, self.held, self.filler.as_ref())
     }

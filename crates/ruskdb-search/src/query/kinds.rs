@@ -7,7 +7,6 @@ use ruskdb_analysis::Piece;
 use ruskdb_common::{FieldType, Kind, Part, Result};
 use ruskdb_split::MappedField;
 use tantivy::query::{EmptyQuery, EnableScoring, Query, Scorer, Weight};
-use tantivy::schema::Field;
 use tantivy::{DocId, DocSet, Score, SegmentReader, TERMINATED};
 use tantivy_common::BitSet;
 
@@ -16,10 +15,12 @@ use super::constant::{ConstantQuery, no_match};
 use super::full_text::Typed;
 use super::options::{failed_to_create, not_yet};
 use super::pattern::{PatternQuery, Rewrite};
+use super::settled::all_if;
 use super::shingles::ShingledPhrase;
 use super::steps::side_by_side;
 use super::{Building, QueryBuilder};
 use crate::phrase::PrunedPhraseQuery;
+use crate::texts::accepts;
 
 /// Words that may stand where one was only begun, among others whose places
 /// count.
@@ -78,7 +79,7 @@ impl QueryBuilder {
 impl Building<'_> {
     /// Refuses a clause on a field that nothing can be looked up in.
     pub(super) fn searchable(&self, name: &str, clause: &str) -> Result<()> {
-        match (self.index.field(name)?.1, clause) {
+        match (self.index.type_of(name)?, clause) {
             (FieldType::Binary, "term") => Err(failed_to_create("Binary fields do not support searching")),
             (FieldType::Point, "term") => Err(failed_to_create(format!(
                 "Geometry fields do not support exact searching, use dedicated geometry queries instead: \
@@ -188,10 +189,13 @@ impl Building<'_> {
     pub(super) fn by_pattern(
         &self,
         name: &str,
-        field: Field,
         matcher: Matcher,
         rewrite: Rewrite,
     ) -> Result<Box<dyn Query>> {
+        if let Some(constant) = self.index.mapper.constant(name) {
+            return all_if(constant, |value| Ok(accepts(&matcher, value.as_bytes())));
+        }
+        let field = self.index.field(name)?.0;
         if self.index.is_old() || self.index.in_dictionary(name)? {
             return Ok(PatternQuery::boxed(field, matcher, rewrite, self.splits()));
         }

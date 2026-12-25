@@ -598,6 +598,19 @@ Documents cannot write to an alias. A value for a name that lies in a
 Elasticsearch. With `time_series_dimension: true` all fields in such an object
 are dimensions, and new texts in it become keywords.
 
+### Values that all documents have
+
+A `constant_keyword` field has one value for a whole index, and the mapping is
+the only place that has it. Without a `value` the first document to bring one
+sets it, in the same way as a new field is added; from then on a document with
+another value is refused. There is nothing in the splits, not even for the
+documents that repeat it.
+
+So a query on such a field has its answer before any split is opened: all
+documents or none (`query/settled.rs`). Patterns, ranges and typos are tried on
+the one value. Sorting, aggregations, scripts and `fields` take it from the
+mapping, also for documents whose source does not have it.
+
 ### What is kept of a source
 
 A split stores the JSON of each document as it was sent, compressed. An index

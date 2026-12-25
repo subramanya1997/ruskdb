@@ -127,9 +127,10 @@ impl Aggregation for Significant {
         }
         let name = self.source.field.as_deref().unwrap_or_default();
         let field_type = binding.ctx.builder.mapper().field(name).map(|(_, field_type)| field_type);
+        let is_constant = binding.ctx.builder.mapper().constant(name).is_some();
         if let Some(text) = &self.text {
             match field_type {
-                None | Some(FieldType::Keyword) if text.sources.is_none() => {}
+                None | Some(FieldType::Keyword) if text.sources.is_none() && !is_constant => {}
                 Some(FieldType::Text) => {
                     let reading = Reading::new(binding, name, text.sources.as_deref(), text.without_copies)?;
                     return Ok(Box::new(BoundText { reading, filter: self.filter.clone() }));

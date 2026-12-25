@@ -21,7 +21,8 @@ pub(crate) struct FieldPlan {
     mapped: BTreeMap<String, Format>,
     /// Metadata, by name.
     pub system: Vec<String>,
-    /// What says which series a document belongs to.
+    /// What says which series a document belongs to, and what is the same for
+    /// all documents.
     pub series: Vec<ColumnAsked>,
     /// Patterns for what is not mapped.
     unmapped: Vec<String>,
@@ -53,6 +54,16 @@ impl FieldPlan {
             if ctx.builder.mapper().series_column(name).is_some() {
                 plan.series.push(ColumnAsked::of_series(name));
                 continue;
+            }
+            for (name, constant) in ctx.builder.mapper().constants_called(name) {
+                if asked.format.is_some() {
+                    let kind = Kind::ConstantKeyword.name();
+                    let why = format!("Field [{name}] of type [{kind}] doesn't support formats.");
+                    return Err(fails(&asked.name, why).into());
+                }
+                if let Some(value) = constant.value().filter(|_| !plan.has_series(name)) {
+                    plan.series.push(ColumnAsked::of_same(name, value));
+                }
             }
             for (field, name, _) in ctx.builder.mapper().holders(name) {
                 let is_date = matches!(field.kind, Kind::Date | Kind::DateNanos | Kind::DateRange);
@@ -87,6 +98,10 @@ impl FieldPlan {
             }
         }
         Ok(plan)
+    }
+
+    fn has_series(&self, name: &str) -> bool {
+        self.series.iter().any(|asked| asked.name == name)
     }
 
     pub fn shows(&self, name: &str) -> bool {
@@ -169,7 +184,10 @@ impl FieldPlan {
             }
             Value::Array(items) => items.iter().for_each(|item| self.unmapped(path, item, ctx, found)),
             Value::Null => {}
-            value if ctx.builder.mapper().mapped(path).is_none() => {
+            value
+                if ctx.builder.mapper().mapped(path).is_none()
+                    && ctx.builder.mapper().constant(path).is_none() =>
+            {
                 if self.unmapped.iter().any(|pattern| glob(pattern, path))
                     && let Value::Array(values) =
                         found.entry(path).or_insert_with(|| Value::Array(Vec::new()))

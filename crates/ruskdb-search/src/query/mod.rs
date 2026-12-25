@@ -22,6 +22,7 @@ pub(crate) mod ranges;
 pub(crate) mod regexp;
 pub(crate) mod same_word;
 pub(crate) mod scripts;
+pub(crate) mod settled;
 pub(crate) mod shingles;
 pub(crate) mod similarity;
 mod steps;
@@ -240,6 +241,10 @@ impl QueryBuilder {
                 Err(refused(format!("Field [{name}] of type [dense_vector] doesn't support term queries")))
             }
             None if NOT_SEARCHED.contains(&name) => Err(not_yet(format!("searching the field [{name}]"))),
+            // Clauses that know of such fields do not come here.
+            None if self.mapper.constant(name).is_some() => {
+                Err(not_yet(format!("this query on the field [{name}] of type [constant_keyword]")))
+            }
             None if self.mapper.series_column(name).is_some() => {
                 let why = Problem::bad("illegal_argument_exception", format!("[{name}] is not searchable"));
                 let reason = format!("failed to create query: {}", why.reason);
@@ -252,9 +257,19 @@ impl QueryBuilder {
         }
     }
 
+    /// What a field is searched as.
+    fn type_of(&self, name: &str) -> Result<FieldType> {
+        match self.mapper.constant(name) {
+            Some(_) => Ok(FieldType::Keyword),
+            None => self.field(name).map(|(_, field_type)| field_type),
+        }
+    }
+
     /// Whether there is anything to search under a name.
     fn is_known(&self, name: &str) -> bool {
-        self.mapper.field(name).is_some() || self.mapper.keyed(name).is_some()
+        self.mapper.field(name).is_some()
+            || self.mapper.keyed(name).is_some()
+            || self.mapper.constant(name).is_some()
     }
 
     /// What holds the values of a field, or of a key of a flattened one.
@@ -344,6 +359,15 @@ impl QueryBuilder {
                 match places.get(field.name.as_str()) {
                     // Older formats go by the first that names a field.
                     Some(_) if self.is_old() => {}
+                    Some(place) => out[*place].1 *= boost,
+                    None => {
+                        places.insert(&field.name, out.len());
+                        out.push((field.name.clone(), boost));
+                    }
+                }
+            }
+            for (_, field) in self.mapper.constants_called(pattern) {
+                match places.get(field.name.as_str()) {
                     Some(place) => out[*place].1 *= boost,
                     None => {
                         places.insert(&field.name, out.len());

@@ -2,6 +2,7 @@
 //!
 //! Everything other crates need to agree on lives here, and nothing else.
 
+mod constant;
 mod error;
 mod glob;
 mod kind;
@@ -22,6 +23,7 @@ use std::fmt::Write;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+pub use constant::MOST_CONSTANT_BYTES;
 pub use error::{Cause, Detail, Error, FailedShard, Problem, Result};
 pub use glob::glob;
 pub use kind::{FieldType, Kind, mapping_error};

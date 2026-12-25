@@ -24,6 +24,7 @@ use super::pattern::{PatternQuery, Rewrite, boosted};
 use super::phrases::{Phrase, Place};
 use super::positions::{PositionalQuery, TooMany, Wanted};
 use super::same_word::SameWordQuery;
+use super::settled::{all_if, is_near};
 use super::shingles::{ADJACENT_WORDS_BOOST, ShingledPhrase, ShingledQuery, ShingledWord, Sizes, runs};
 use super::similarity::FieldQuery;
 use super::steps::{Finder, side_by_side, steps, written_out};
@@ -178,9 +179,12 @@ impl<'a> Matching<'a> {
         }
     }
 
+    fn reach_of(&self, edits: u8) -> Reach {
+        Reach { edits, ..self.reach }
+    }
+
     pub fn near(&self, term: Term, edits: u8, splits: &Arc<Together>) -> Box<dyn Query> {
-        let reach = Reach { edits, ..self.reach };
-        let near = Box::new(ScoredFuzzyQuery::new(term, reach, splits));
+        let near = Box::new(ScoredFuzzyQuery::new(term, self.reach_of(edits), splits));
         if self.flat { ConstantQuery::boxed(near, 1.0) } else { near }
     }
 }
@@ -270,10 +274,10 @@ impl Building<'_> {
         value: &Value,
         matching: &Matching<'_>,
     ) -> Result<Box<dyn Query>> {
-        let (field, field_type) = self.index.field(name)?;
+        let field_type = self.index.type_of(name)?;
         self.searchable(name, if matching.prefix_last { "match_bool_prefix" } else { "match" })?;
         if field_type == FieldType::Text {
-            return self.match_text(name, field, value, matching);
+            return self.match_text(name, self.index.field(name)?.0, value, matching);
         }
         // Everything else is one value, unless the clause brings its own
         // idea of what a word is.
@@ -292,6 +296,10 @@ impl Building<'_> {
                 }
                 FieldType::Keyword if edits > 0 => {
                     self.whole_words(name, "fuzzy")?;
+                    if let Some(constant) = self.index.mapper.constant(name) {
+                        return all_if(constant, |value| Ok(is_near(&text, value, matching.reach_of(edits))));
+                    }
+                    let field = self.index.field(name)?.0;
                     let text = self.index.keyword(name, text);
                     Ok(matching.near(Term::from_field_text(field, &text), edits, self.splits()))
                 }
@@ -496,7 +504,7 @@ impl Building<'_> {
         analyzer: Option<&Analyzer>,
         all_if_empty: bool,
     ) -> Result<Box<dyn Query>> {
-        let (field, field_type) = self.index.field(name)?;
+        let field_type = self.index.type_of(name)?;
         self.searchable(name, "match_phrase")?;
         if field_type != FieldType::Text {
             let Some(analyzer) = analyzer.filter(|_| !self.index.is_old()) else {
@@ -512,7 +520,7 @@ impl Building<'_> {
                 ))),
             };
         }
-        let text = scalar_text(value)?;
+        let (field, text) = (self.index.field(name)?.0, scalar_text(value)?);
         if !self.index.is_old() {
             return self.phrase_of(name, field, value, (slop, None), analyzer, all_if_empty);
         }
@@ -778,14 +786,14 @@ impl Building<'_> {
         analyzer: Option<&Analyzer>,
         all_if_empty: bool,
     ) -> Result<Box<dyn Query>> {
-        let (field, field_type) = self.index.field(name)?;
-        if field_type != FieldType::Text {
+        if self.index.type_of(name)? != FieldType::Text {
             let holder = self.index.mapped(name).map_or(name, |field| &field.name);
             return Err(failed_to_create(format!(
                 "Can only use phrase prefix queries on text fields - not on [{holder}] which is of type [{}]",
                 self.type_name(name)
             )));
         }
+        let field = self.index.field(name)?.0;
         if !self.index.is_old() {
             let how = (slop, Some(expansions as usize));
             return self.phrase_of(name, field, value, how, analyzer, all_if_empty);

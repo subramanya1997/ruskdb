@@ -84,6 +84,13 @@ impl Made {
         }
     }
 
+    fn scored(self) -> Self {
+        match self {
+            Self::One(query) => Self::One(everything_scored(query)),
+            several => several,
+        }
+    }
+
     fn boosted(self, by: f32) -> Self {
         match self {
             Self::One(query) => Self::One(boosted(query, by)),
@@ -199,7 +206,7 @@ impl Asked<'_> {
                 Err(Error::Problem(_)) if self.matching.lenient => Some(Made::nothing()),
                 made => made?,
             };
-            each.extend(made.map(|made| made.boosted(boost)));
+            each.extend(made.map(|made| made.scored().boosted(boost)));
         }
         if each.len() < 2 {
             return Ok(each.pop());
@@ -213,7 +220,13 @@ impl Asked<'_> {
     }
 
     fn exists(&self, name: &str) -> Result<Option<Made>> {
-        Ok(Some(Made::One(everything_scored(self.building.index.exists(name)?))))
+        Ok(Some(Made::One(self.building.index.exists(name)?).scored()))
+    }
+
+    /// Nothing, if there were no words to look for.
+    fn some(&self, name: &str, query: Box<dyn Query>) -> Option<Made> {
+        let has_words = !query.is::<AllQuery>() || self.building.index.mapper.constant(name).is_some();
+        has_words.then_some(Made::One(query))
     }
 
     /// Words, analyzed for each field.
@@ -240,26 +253,30 @@ impl Asked<'_> {
         self.in_each(fields, self.tie_breaker, |name| {
             let matching = &self.matching;
             let slop = || slop(self.slop);
-            Ok(some(match self.kind {
-                Kind::Phrase => {
-                    self.building.phrase_field(name, &value, slop()?, matching.analyzer.as_ref(), true)?
-                }
-                Kind::PhrasePrefix => {
-                    let most = crate::fuzzy::MAX_EXPANSIONS as u32;
-                    let analyzer = matching.analyzer.as_ref();
-                    self.building.phrase_prefix_field(name, &value, slop()?, most, analyzer, true)?
-                }
-                _ => return self.words(name, &value),
-            }))
+            Ok(self.some(
+                name,
+                match self.kind {
+                    Kind::Phrase => {
+                        self.building.phrase_field(name, &value, slop()?, matching.analyzer.as_ref(), true)?
+                    }
+                    Kind::PhrasePrefix => {
+                        let most = crate::fuzzy::MAX_EXPANSIONS as u32;
+                        let analyzer = matching.analyzer.as_ref();
+                        self.building.phrase_prefix_field(name, &value, slop()?, most, analyzer, true)?
+                    }
+                    _ => return self.words(name, &value),
+                },
+            ))
         })
     }
 
     /// Each word of a text as a clause.
     fn words(&self, name: &str, value: &Value) -> Result<Option<Made>> {
-        let (field, field_type) = self.building.index.field(name)?;
+        let field_type = self.building.index.type_of(name)?;
         if field_type != FieldType::Text {
-            return Ok(some(self.building.match_words(name, value, &self.matching)?));
+            return Ok(self.some(name, self.building.match_words(name, value, &self.matching)?));
         }
+        let field = self.building.index.field(name)?.0;
         let found = self.building.words_of(name, field, value, &self.matching)?;
         self.building.count(found.each.len())?;
         let mut each = found.each;
@@ -292,7 +309,7 @@ impl Asked<'_> {
         let value = Value::from(text);
         let analyzer = self.quote_analyzer.as_ref().or(self.matching.analyzer.as_ref());
         self.in_each(fields, self.phrase_tie_breaker, |name| {
-            Ok(some(self.building.phrase_field(name, &value, slop(loose)?, analyzer, true)?))
+            Ok(self.some(name, self.building.phrase_field(name, &value, slop(loose)?, analyzer, true)?))
         })
     }
 
@@ -307,7 +324,7 @@ impl Asked<'_> {
 
     /// A part of a word as it is indexed.
     fn folded(&self, name: &str, text: &str) -> Result<String> {
-        match (&self.matching.analyzer, self.building.index.field(name)?.1) {
+        match (&self.matching.analyzer, self.building.index.type_of(name)?) {
             (Some(analyzer), FieldType::Text) => Ok(analyzer.fold(text)),
             _ => self.building.as_indexed(name, text.to_string()),
         }
@@ -317,7 +334,7 @@ impl Asked<'_> {
     fn beginning(&self, field: Option<&str>, text: &str) -> Result<Option<Made>> {
         self.in_each(self.fields_of(field)?, self.tie_breaker, |name| {
             let starting = |text: String| self.building.starting_with(name, &text, false, self.rewrite);
-            let is_text = self.building.index.field(name)?.1 == FieldType::Text;
+            let is_text = self.building.index.type_of(name)? == FieldType::Text;
             if !self.analyzed_wildcards || !is_text {
                 return Ok(Some(Made::One(starting(self.folded(name, text)?)?)));
             }
@@ -366,7 +383,7 @@ impl Asked<'_> {
         }
         self.in_each(self.fields_of(field)?, self.tie_breaker, |name| {
             let folded = match &self.matching.analyzer {
-                Some(analyzer) if self.building.index.field(name)?.1 == FieldType::Text => {
+                Some(analyzer) if self.building.index.type_of(name)? == FieldType::Text => {
                     outside_of_operators(pattern, |part| Ok(analyzer.fold(&part)))?
                 }
                 _ => outside_of_operators(pattern, |part| self.building.as_indexed(name, part))?,
@@ -393,7 +410,7 @@ impl Asked<'_> {
 
     fn range(&self, field: Option<&str>, lower: Bound, upper: Bound) -> Result<Option<Made>> {
         self.in_each(self.fields_of(field)?, self.tie_breaker, |name| {
-            let folds = match self.building.index.field(name)?.1 {
+            let folds = match self.building.index.type_of(name)? {
                 FieldType::Text => true,
                 kind => kind == FieldType::Keyword && self.matching.analyzer.is_some(),
             };
@@ -419,11 +436,6 @@ impl Asked<'_> {
 
 /// The name of the field that stands for having a field.
 const EXISTS: &str = "_exists_";
-
-/// Nothing, if there were no words to look for.
-fn some(query: Box<dyn Query>) -> Option<Made> {
-    (!query.is::<AllQuery>()).then_some(Made::One(query))
-}
 
 fn slop(slop: i32) -> Result<u32> {
     u32::try_from(slop).map_err(|_| failed_to_create(format!("Slop must be >= 0, got {slop}")))

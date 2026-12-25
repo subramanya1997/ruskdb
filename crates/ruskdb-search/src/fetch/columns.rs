@@ -89,6 +89,11 @@ impl ColumnAsked {
         Self { name, column, held: Held::Text, format: Format::Plain, same: None }
     }
 
+    /// What is `value` for every document.
+    pub fn of_same(name: &str, value: &str) -> Self {
+        Self { same: Some(value.to_owned()), ..Self::of_series(name) }
+    }
+
     /// Whether the values are among the numbers that are kept beside a
     /// split.
     pub fn is_number(&self) -> bool {
@@ -99,7 +104,10 @@ impl ColumnAsked {
     pub fn count(asked: &FieldAsked, ctx: &QueryContext) -> usize {
         match asked.name.starts_with('_') {
             true => 1,
-            false => ctx.builder.mapper().holders(&asked.name).count(),
+            false => {
+                let mapper = ctx.builder.mapper();
+                mapper.holders(&asked.name).count() + mapper.constants_called(&asked.name).count()
+            }
         }
     }
 
@@ -124,11 +132,21 @@ impl ColumnAsked {
             }
             (name @ ("_index" | MODE_FIELD), _) => {
                 let same = if name == MODE_FIELD { mapper.mode().name() } else { index };
-                return Ok(vec![Self { same: Some(same.to_owned()), ..Self::of_series(name) }]);
+                return Ok(vec![Self::of_same(name, same)]);
             }
             _ => {}
         }
         let mut columns = Vec::new();
+        for (name, constant) in mapper.constants_called(&asked.name) {
+            if asked.format.as_deref().is_some_and(|format| format != "use_field_mapping") {
+                return Err(illegal(format!(
+                    "Field [{name}] of type [{}] does not support custom formats",
+                    Kind::ConstantKeyword.name()
+                ))
+                .into());
+            }
+            columns.extend(constant.value().map(|value| Self::of_same(name, value)));
+        }
         for (field, name, column) in mapper.holders(&asked.name) {
             let held = Held::of(field).filter(|_| field.fast);
             let held = held.ok_or_else(|| no_column(mapper, index, name))?;
