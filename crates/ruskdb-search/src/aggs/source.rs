@@ -1,11 +1,13 @@
 //! Where an aggregation gets its values from: a field, with what stands in
 //! for it where there is none, and how the values are written.
 
+use std::cell::Cell;
 use std::sync::Arc;
 
-use ruskdb_common::{DOC_COUNT, FieldType, Kind, MODE_FIELD, Problem, Result, java_text};
+use ruskdb_common::{DOC_COUNT, Error, FieldType, Kind, MODE_FIELD, Problem, Result, java_text};
 use ruskdb_dates::{DateFormat, TimeZone};
 use ruskdb_geo::{Rules, read_point};
+use ruskdb_script::{Asked, Context};
 use ruskdb_split::{Reading, parse_ip};
 use serde_json::Value;
 use tantivy::columnar::MonotonicallyMappableToU64;
@@ -13,13 +15,15 @@ use tantivy::columnar::MonotonicallyMappableToU64;
 use super::bucket::histogram::Limits;
 use super::bucket::range::Range;
 use super::column::{Column, Filler};
+use super::made::Maker;
 use super::options::{Options, no_number, not_yet, refused};
 use super::tree::Segment;
 use super::value::{Format, Held};
+use super::valued::Valued;
 use crate::decimal::Decimal;
 use crate::query::Occasion;
 use crate::ranking::Ranking;
-use crate::scripts::Computed;
+use crate::scripts::{Computed, Ready};
 use crate::service::QueryContext;
 
 /// The index an aggregation is about to run on.
@@ -31,6 +35,25 @@ pub(crate) struct Binding<'a> {
     /// What documents have to match to be there at all.
     pub filter: Option<&'a Value>,
     pub occasion: &'a Occasion,
+    pub needs: Cell<Needs>,
+}
+
+/// What has to be known before the values that scripts make can be.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Needs {
+    /// For which documents.
+    pub docs: bool,
+    pub scores: bool,
+}
+
+impl Binding<'_> {
+    /// A script that makes values.
+    fn script(&self, asked: &Asked) -> Result<Ready> {
+        let ready = Ready::new(asked.clone(), Context::Aggs, self.ctx.builder.fields(), self.occasion)?;
+        let scores = self.needs.get().scores || ready.script().uses().score;
+        self.needs.set(Needs { docs: true, scores });
+        Ok(ready)
+    }
 }
 
 /// The kinds of fields an aggregation takes.
@@ -49,10 +72,24 @@ pub(crate) enum Accepts {
     Presence,
 }
 
+impl Accepts {
+    fn takes(self, held: Held) -> bool {
+        match self {
+            Accepts::Quantities => held.is_number(),
+            Accepts::Numbers | Accepts::Dates => held.is_number() || held.is_date() || held == Held::Boolean,
+            Accepts::Words => held == Held::Word,
+            Accepts::Addresses => held == Held::Address,
+            Accepts::Anything | Accepts::Presence => true,
+        }
+    }
+}
+
 /// What is asked for.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Source {
     pub field: Option<String>,
+    /// Makes the values, out of those of the field if there is one.
+    pub script: Option<Asked>,
     pub missing: Option<Value>,
     pub format: Option<String>,
     pub zone: Option<String>,
@@ -65,8 +102,8 @@ pub(crate) struct Source {
 pub(crate) struct Values {
     /// None if the index has no such field.
     pub column: Option<String>,
-    /// If it is a runtime field.
-    pub computed: Option<Computed>,
+    /// If they are not in the index.
+    pub maker: Option<Maker>,
     pub kind: Option<Kind>,
     /// As the column holds them, and as they are to be read.
     pub stored: Held,
@@ -119,19 +156,36 @@ pub(crate) fn time_zone(zone: &str) -> Result<TimeZone> {
 }
 
 impl Source {
-    /// Reads the options every aggregation over a field has.
+    /// Reads the options every aggregation over a field or a script has.
     pub fn parse(options: &Options<'_>) -> Result<Self> {
-        if options.has("script") {
-            return Err(not_yet("[script] in an aggregation"));
-        }
-        let source = Self::parse_optional(options)?;
-        if source.field.is_none() {
-            return Err(refused("Required one of fields [field, script], but none were specified."));
-        }
-        Ok(source)
+        Self::parse_field(options)?.with_script(options)?.given()
     }
 
-    pub fn parse_optional(options: &Options<'_>) -> Result<Self> {
+    /// The same for one of several sources, which may not be both.
+    pub fn parse_either(options: &Options<'_>) -> Result<Self> {
+        let source = Self::parse_field(options)?.with_script(options)?;
+        let how = match (&source.field, &source.script) {
+            (None, None) => "null",
+            (Some(_), Some(_)) => "configured",
+            _ => return Ok(source),
+        };
+        Err(refused(format!("[field] and [script] cannot both be {how}.  Please specify one or the other.")))
+    }
+
+    pub fn with_script(self, options: &Options<'_>) -> Result<Self> {
+        Ok(Self { script: options.script("script")?, ..self })
+    }
+
+    /// Fails if it says neither.
+    pub fn given(self) -> Result<Self> {
+        match self.field.is_some() || self.script.is_some() {
+            true => Ok(self),
+            false => Err(refused("Required one of fields [field, script], but none were specified.")),
+        }
+    }
+
+    /// The same without a script. There may be no field either.
+    pub fn parse_field(options: &Options<'_>) -> Result<Self> {
         let missing = match options.get("missing") {
             Some(value @ (Value::Array(_) | Value::Object(_))) => {
                 let kind = super::options::token(value);
@@ -156,6 +210,7 @@ impl Source {
         }
         Ok(Self {
             field: options.text("field")?.map(str::to_owned),
+            script: None,
             missing,
             format: options.text("format")?.map(str::to_owned),
             zone,
@@ -167,8 +222,79 @@ impl Source {
         Self { field: Some(field.to_owned()), ..Self::default() }
     }
 
-    /// Looks the field up. `agg` is the type of the aggregation asking.
+    /// Looks up the field and the script. `agg` is the type of the
+    /// aggregation asking.
     pub fn bind(&self, binding: &Binding<'_>, accepts: Accepts, agg: &str) -> Result<Values> {
+        let Some(asked) = &self.script else { return self.bind_field(binding, accepts, agg) };
+        let ready = binding.script(asked)?;
+        let maker =
+            |field, held| Ok::<_, Error>(Some(Maker::Script(Valued::new(ready, field, held)?.into())));
+        let zone = self.zone.as_deref().map(time_zone).transpose()?;
+        let refuse = |what: &str| {
+            Err(refused(format!("Script yielding [{what}] is not supported for aggregation [{agg}]")))
+        };
+        if self.field.is_none() {
+            let values = self.bind_unmapped(accepts, zone)?;
+            let what = match values.stored {
+                Held::Word => "string",
+                Held::Double => "double",
+                Held::Date => "date",
+                Held::Boolean => "boolean",
+                Held::Address => return Err(not_yet("a script with [value_type] ip in an aggregation")),
+                _ => "long",
+            };
+            return match accepts.takes(values.stored) {
+                true => Ok(Values { maker: maker(None, values.stored)?, ..values }),
+                false => refuse(what),
+            };
+        }
+        // What stands in for a value is not given to the script.
+        let given = Self { script: None, missing: None, kind: None, ..self.clone() };
+        let given = given.bind_field(binding, Accepts::Anything, agg)?;
+        if given.is_unmapped() {
+            return self.bind_unmapped(accepts, zone);
+        }
+        let name = self.field.as_deref().unwrap_or_default();
+        if given.held == Held::Address || given.kind == Some(Kind::GeoPoint) {
+            let kind = given.kind.map_or("ip", Kind::name);
+            return Err(not_yet(format!(
+                "[script] over the field [{name}] of type [{kind}] in an aggregation"
+            )));
+        }
+        let wants_words = matches!(self.kind.as_deref(), Some("string" | "ip"));
+        if given.held == Held::Word && self.kind.is_some() && !wants_words {
+            let kind = given.kind.map_or("keyword", Kind::name);
+            return Err(refused(format!("Expected numeric type on field [{name}], but got [{kind}]")));
+        }
+        let held = match given.held {
+            _ if wants_words => Held::Word,
+            Held::Word => Held::Word,
+            _ if accepts == Accepts::Dates => Held::Date,
+            _ => Held::Double,
+        };
+        if !accepts.takes(if wants_words { Held::Word } else { given.held }) {
+            return refuse("unknown type");
+        }
+        let format = match &given.format {
+            // The results are no whole numbers any more.
+            _ if held == Held::Word => Format::Plain,
+            Format::Unsigned => Format::Plain,
+            format => format.clone(),
+        };
+        let (filler, read) = self.filler(held, &format)?;
+        let kind = given.kind;
+        Ok(Values {
+            column: None,
+            maker: maker(Some(given), held)?,
+            kind,
+            stored: held,
+            held: read,
+            filler,
+            format,
+        })
+    }
+
+    fn bind_field(&self, binding: &Binding<'_>, accepts: Accepts, agg: &str) -> Result<Values> {
         let zone = self.zone.as_deref().map(time_zone).transpose()?;
         let name = self.field.as_deref().unwrap_or_default();
         let mapper = binding.ctx.builder.mapper();
@@ -180,7 +306,7 @@ impl Source {
                 let same = if name == MODE_FIELD { mapper.mode().name() } else { binding.index };
                 let filler = Some(Filler::Text(same.to_owned()));
                 let (stored, held, format) = (Held::Word, Held::Word, Format::Plain);
-                return Ok(Values { column: None, computed: None, kind: None, stored, held, filler, format });
+                return Ok(Values { column: None, maker: None, kind: None, stored, held, filler, format });
             }
             "_id" => return Err(refused(crate::ranking::no_id_column(mapper))),
             DOC_COUNT | "_routing" | "_source" => {
@@ -260,20 +386,12 @@ impl Source {
                 )));
             }
         };
-        let taken = match accepts {
-            Accepts::Quantities => held.is_number(),
-            Accepts::Numbers => held.is_number() || held.is_date() || held == Held::Boolean,
-            Accepts::Dates => held.is_number() || held.is_date() || held == Held::Boolean,
-            Accepts::Words => held == Held::Word,
-            Accepts::Addresses => held == Held::Address,
-            Accepts::Anything | Accepts::Presence => true,
-        };
         let type_name = kind.map_or("keyword", Kind::name);
         let (column, name) = match &holder {
             Some((field, column)) => (column.to_string(), field.name.as_str()),
             None => (name.to_owned(), name),
         };
-        if !taken {
+        if !accepts.takes(held) {
             return Err(refused(format!(
                 "Field [{name}] of type [{type_name}] is not supported for aggregation [{agg}]"
             )));
@@ -322,13 +440,14 @@ impl Source {
             }
             _ => self.filler(held, &format)?,
         };
-        Ok(Values { column: Some(column), computed, kind, stored: held, held: read, filler, format })
+        let (column, maker) = (Some(column), computed.map(Maker::Field));
+        Ok(Values { column, maker, kind, stored: held, held: read, filler, format })
     }
 
     /// The same for histograms of a field whose values are ranges, with how
     /// their ends are read. `None` if the field is of another kind.
     pub fn bind_spans(&self, binding: &Binding<'_>, accepts: Accepts) -> Result<Option<(Values, Reading)>> {
-        let name = self.field.as_deref().unwrap_or_default();
+        let name = self.field.as_deref().filter(|_| self.script.is_none()).unwrap_or_default();
         let mapper = binding.ctx.builder.mapper();
         let Some(field) = mapper.mapped(name) else { return Ok(None) };
         let Some(ends) = field.reading().ends.as_deref() else { return Ok(None) };
@@ -367,8 +486,8 @@ impl Source {
             Format::Plain
         };
         let column = Some(name.to_owned());
-        let (computed, kind) = (None, Some(field.kind));
-        let values = Values { column, computed, kind, stored: held, held, filler: None, format };
+        let (maker, kind) = (None, Some(field.kind));
+        let values = Values { column, maker, kind, stored: held, held, filler: None, format };
         Ok(Some((values, ends.clone())))
     }
 
@@ -390,7 +509,7 @@ impl Source {
             _ => Format::Plain,
         };
         let (filler, read) = self.filler(held, &format)?;
-        Ok(Values { column: None, computed: None, kind: None, stored: held, held: read, filler, format })
+        Ok(Values { column: None, maker: None, kind: None, stored: held, held: read, filler, format })
     }
 
     /// What stands in for missing values, and how the column has to be read
@@ -472,8 +591,8 @@ pub(crate) fn parse_number(value: &Value, format: &Format) -> Result<f64> {
 
 impl Values {
     pub fn open(&self, segment: &Segment<'_>) -> Result<Column> {
-        let column = match (&self.computed, &self.column) {
-            (Some(field), _) => segment.sight.column(field, self.stored, segment.reader, segment.budget)?,
+        let column = match (&self.maker, &self.column) {
+            (Some(maker), _) => segment.sight.column(maker, self.stored, segment)?,
             (None, Some(name)) => Column::stored(segment.reader, name, self.stored)?,
             (None, None) => Column::empty(segment.reader.max_doc(), self.stored),
         };
@@ -482,7 +601,7 @@ impl Values {
 
     /// Whether there may be anything to see.
     pub fn is_unmapped(&self) -> bool {
-        self.column.is_none() && self.filler.is_none()
+        self.column.is_none() && self.maker.is_none() && self.filler.is_none()
     }
 
     /// Whether its values are numbers of words or addresses.

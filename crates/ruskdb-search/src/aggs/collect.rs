@@ -13,7 +13,7 @@ use super::made::Sight;
 use super::meter::Meters;
 use super::partial::Partial;
 use super::source::Shape;
-use super::tree::{BoundAgg, Segment, any_needs_scores, collectors};
+use super::tree::{BoundAgg, Segment, collectors};
 use crate::aggs::Request;
 use crate::leaf::{SplitStats, for_all};
 
@@ -30,6 +30,8 @@ pub(crate) struct Bound {
     /// Whether values may have to be made, which takes knowing for which
     /// documents.
     pub makes_values: bool,
+    /// Whether scripts make them that look at scores.
+    pub scores_values: bool,
     /// What they spend their time on, if anybody wants to know.
     pub meters: Option<Arc<Meters>>,
     /// Whether documents may stand for several.
@@ -66,7 +68,7 @@ impl Bound {
             segments.push((ordinal, next, reader));
             next += u64::from(reader.max_doc());
         }
-        let scored = any_needs_scores(&self.aggs);
+        let scored = self.needs_scores();
         let everything = !scored && query.downcast_ref::<AllQuery>().is_some();
         let weight = match (everything, scored) {
             (true, _) => None,
@@ -150,7 +152,8 @@ impl Bound {
             all_scores.extend_from_slice(scores.unwrap_or_default());
             lease.hold(size_of_val(&all[..]) + size_of_val(&all_scores[..]))
         })?;
-        let segment = &Segment { sight: &Sight::of(&all), ..*segment };
+        let sight = &Sight::of(&all, scored.then_some(&all_scores));
+        let segment = &Segment { sight, ..*segment };
         let mut pass = Pass { aggs, global, segment, subs: None, count: 0, weights: Vec::new() };
         for (at, docs) in (0..).step_by(BLOCK).zip(all.chunks(BLOCK)) {
             pass.hand_on(docs, scored.then(|| &all_scores[at..at + docs.len()]))?;

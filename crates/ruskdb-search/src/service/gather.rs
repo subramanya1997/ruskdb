@@ -313,7 +313,8 @@ impl Job<'_> {
         let aggs = match self.aggs {
             Some(aggs) => {
                 let (number, filter) = (self.number as u64, self.filter);
-                let binding = aggs::Binding { index, number, ctx, filter, occasion: self.beside };
+                let (occasion, needs) = (self.beside, Default::default());
+                let binding = aggs::Binding { index, number, ctx, filter, occasion, needs };
                 let mut bound = aggs.bind(&binding, self.only_index)?;
                 if self.request.profile {
                     bound.measure();
@@ -456,12 +457,15 @@ impl SearchService {
             || request.scripts().any(Asked::is_stored);
         let has_metrics = aggs.is_some_and(|aggs| aggs.has_scripted_metrics);
         let together = Arc::<Together>::default();
+        let queries = Queries::sources(request).chain(part.filter.as_deref());
         let occasion = Occasion {
             now,
             scripts: self.scripts_if(may_call).await?,
             mishap: mishap.clone(),
             metric_scripts: self.metric_scripts_if(has_metrics).await?,
             together: together.clone(),
+            other_names: self.other_names(manifest, queries.chain(&request.aggs)).await?,
+            reads_by_id: request.about && request.page_bytes.is_none(),
             ..Occasion::default()
         };
         let hunt = Hunt { service: self, part, ctx: &ctx, occasion: &occasion, size: request.nearest_size() };
@@ -610,8 +614,8 @@ impl SearchService {
         // but the split, what is deleted from it, and how fields are read
         // and queries understood: computed once, kept.
         let only_split = splits.len() == 1;
-        let whole_aggs: Option<String> = match (&request.aggs, &aggs) {
-            (Some(json), Some(aggs))
+        let whole_aggs: Option<String> = match (&request.aggs, &aggs, ctx.number) {
+            (Some(json), Some(aggs), Some(number))
                 if everything
                     && top_k == 0
                     && limits.is_none()
@@ -620,7 +624,7 @@ impl SearchService {
                     // Which words count may change with the other splits.
                     && !beside.together.is_needed() =>
             {
-                Some(format!("{json}{}{}", ctx.number, shortcuts && only_split))
+                Some(format!("{json}{number}{}", shortcuts && only_split))
             }
             _ => None,
         };

@@ -13,7 +13,9 @@ use super::{How, Leaf, Looks, Node, Numbers, On, Several, Test};
 use crate::fuzzy::{Blended, Near, ScoredFuzzyQuery};
 use crate::phrase::PrunedPhraseQuery;
 use crate::query::compound::DemotingQuery;
+use crate::query::compound::as_asked;
 use crate::query::constant::ConstantQuery;
+use crate::query::covering::CoveringQuery;
 use crate::query::functions::FunctionScoreQuery;
 use crate::query::intervals::Intervals;
 use crate::query::kinds::ColumnPattern;
@@ -103,7 +105,7 @@ impl<'a> Making<'a> {
         }
         if let Some(query) = query.downcast_ref::<BooleanQuery>() {
             let least = query.get_minimum_number_should_match();
-            let clauses = query.clauses().iter().map(|(occur, clause)| (*occur, &**clause)).collect();
+            let clauses = query.clauses().iter().map(as_asked).collect();
             return match self.several(clauses, least, named, weight, known) {
                 Some(node) => node,
                 None => elsewhere(query, known),
@@ -112,6 +114,14 @@ impl<'a> Making<'a> {
         if let Some(best) = query.downcast_ref::<BestOf>() {
             let clauses = best.each().map(|clause| (Occur::Should, clause)).collect();
             return match self.within(false, |making| making.several(clauses, 1, named, weight, known)) {
+                Some(node) => node,
+                None => elsewhere(query, known),
+            };
+        }
+        if let Some(covering) = query.downcast_ref::<CoveringQuery>() {
+            // How many it takes is up to the document, but what counts is each.
+            let clauses = covering.each().map(|clause| (Occur::Should, clause)).collect();
+            return match self.several(clauses, 1, named, weight, known) {
                 Some(node) => node,
                 None => elsewhere(query, known),
             };

@@ -263,3 +263,42 @@ fn every_word_of_a_query_is_known_beforehand() {
         assert_eq!(seen.into_iter().collect::<Vec<_>>(), ["boat", "red"], "{dsl}");
     }
 }
+
+/// A query may come as text in base64, and is as if it stood there.
+#[test]
+fn queries_may_be_wrapped() {
+    use base64::Engine;
+    let wrap = |text: &str| {
+        let text = base64::engine::general_purpose::STANDARD.encode(text);
+        json!({ "wrapper": { "query": text } })
+    };
+    let b = builder();
+    let inner =
+        json!({ "bool": { "must": [{ "term": { "status": 500 } }, { "match": { "message": "a b" } }] } });
+    let plain = format!("{:?}", b.build(&inner).unwrap());
+    // What follows it is of no interest.
+    for text in [inner.to_string(), format!("{inner} x"), wrap(&inner.to_string()).to_string()] {
+        assert_eq!(format!("{:?}", b.build(&wrap(&text)).unwrap()), plain, "{text}");
+    }
+    let mut deep = json!({ "match_all": {} });
+    for _ in 0..30 {
+        deep = wrap(&deep.to_string());
+    }
+    rejects_with(&deep, "nested depth");
+    rejects_with(&wrap("{\"foo\": {}}"), "unknown field [foo]");
+    rejects_with(&wrap("{\"term\":"), "cannot read [query]");
+    for (body, why) in [
+        (json!({}), "[wrapper] query malformed"),
+        (json!({ "query": "" }), "query source text cannot be null or empty"),
+        (json!({ "query": "zz" }), "cannot read [query]"),
+        (json!({ "query": 1 }), "cannot read [query]"),
+        (json!({ "q": "" }), "expected `query` but was q"),
+        (json!({ "query": "e30=", "boost": 2 }), "expected [END_OBJECT] but found [FIELD_NAME]"),
+    ] {
+        rejects_with(&json!({ "wrapper": body }), why);
+    }
+    // What is said inside counts for how long an answer may be kept.
+    let recent = json!({ "range": { "@timestamp": { "gte": "now-1d" } } }).to_string();
+    assert!(ruskdb_search::changes_with_time(&json!({ "query": wrap(&recent) })));
+    assert!(!ruskdb_search::changes_with_time(&json!({ "query": wrap(&inner.to_string()) })));
+}

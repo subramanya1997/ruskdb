@@ -31,7 +31,7 @@ impl WeightedAvg {
             let inner = options
                 .object(key)?
                 .ok_or_else(|| refused(format!("Could not find field name [{key}] in multiValuesSource")))?;
-            let source = Source::parse(&inner)?;
+            let source = Source::parse_either(&inner)?;
             inner.done()?;
             Ok(source)
         };
