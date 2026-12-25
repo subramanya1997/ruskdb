@@ -214,12 +214,17 @@ impl Draft<'_> {
         !self.words.insert((field, word.into()))
     }
 
-    /// Adds a text by its words.
+    /// Adds a text that is [inspected](Inspected).
     fn add_words(&mut self, field: Field, text: &str, inspected: &Inspected) {
-        let mut tokens = inspected.analyzer.tokens(text);
-        if inspected.once {
-            tokens.retain(|token| self.words.insert((field, token.text.as_str().into())));
+        if !inspected.once {
+            if !self.worded.contains(&field) && inspected.analyzer.analyzer.has_words(text) {
+                self.worded.insert(field);
+            }
+            return self.doc.add_text(field, text);
         }
+        // Tantivy writes these tokens down as JSON, which takes a while.
+        let mut tokens = inspected.analyzer.tokens(text);
+        tokens.retain(|token| self.words.insert((field, token.text.as_str().into())));
         if !tokens.is_empty() {
             self.worded.insert(field);
         }
@@ -586,9 +591,6 @@ impl DocMapper {
         draft: &mut Draft<'a>,
     ) -> Result<()> {
         for (key, value) in object {
-            if self.tree.exact {
-                check_key(key)?;
-            }
             self.entry(node, path, key, value, draft)?;
         }
         Ok(())
@@ -604,7 +606,12 @@ impl DocMapper {
         draft: &mut Draft<'a>,
     ) -> Result<()> {
         let (name, rest) = key.split_once('.').map_or((key, None), |(name, rest)| (name, Some(rest)));
-        let Some(child) = node.children.get(name) else {
+        let child = node.children.get(name);
+        // The names of the mapping have been looked at.
+        if self.tree.exact && (rest.is_some() || child.is_none()) {
+            check_key(key)?;
+        }
+        let Some(child) = child else {
             return self.unknown(node, path, key, value, draft);
         };
         if child.disabled {

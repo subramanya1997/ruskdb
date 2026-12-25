@@ -597,6 +597,74 @@ async fn scripts_compute_with_the_answers_of_others() {
     assert_eq!(scores, [0.25, 0.25]);
 }
 
+/// The answers are those of Elasticsearch 9.6, but for names with capitals:
+/// it finds nothing under those.
+#[tokio::test(flavor = "multi_thread")]
+async fn pipelines_compute_with_the_only_document_of_top_hits() {
+    let cluster = TestCluster::new();
+    cluster.create_index(config("best")).await;
+    // In two splits.
+    for docs in [
+        [json!({ "tag": "a", "count": 5, "Kept": 1.5 }), json!({ "tag": "b", "count": 6, "Kept": 4.5 })],
+        [json!({ "tag": "a", "count": 7, "Kept": 2.5 }), json!({ "tag": "b", "count": 4, "note": "x" })],
+    ] {
+        cluster.ingest_docs("best", &docs).await.unwrap();
+    }
+    let search = async |top: Value, pipeline: Value, beside: Value| {
+        let mut hits = json!({ "size": 1, "sort": [{ "count": "desc" }] });
+        hits.as_object_mut().unwrap().extend(top.as_object().unwrap().clone());
+        let mut inside = json!({ "h": { "top_hits": hits } });
+        inside.as_object_mut().unwrap().extend(pipeline.as_object().unwrap().clone());
+        let mut aggs = json!({ "g": { "terms": { "field": "tag" }, "aggs": inside } });
+        aggs.as_object_mut().unwrap().extend(beside.as_object().unwrap().clone());
+        let found = cluster.search("best", json!({ "size": 0, "aggs": aggs })).await?;
+        Ok::<_, Error>(found.aggregations.unwrap())
+    };
+    let values = async |top: Value, path: &str| {
+        let script = json!({ "bucket_script": { "buckets_path": { "n": path }, "script": "params.n" } });
+        let found = search(top, json!({ "p": script }), json!({})).await?;
+        let buckets = found["g"]["buckets"].as_array().unwrap();
+        // The document is in the answer all the same.
+        assert!(buckets.iter().all(|bucket| bucket["h"]["hits"]["hits"][0]["_id"].is_string()));
+        Ok::<_, Error>(buckets.iter().map(|bucket| bucket["p"]["value"].clone()).collect::<Value>())
+    };
+    for (path, expected) in [
+        ("h[_source.count]", json!([7.0, 6.0])),
+        ("h[_source.Kept]", json!([2.5, 4.5])),
+        ("h[_sort.count]", json!([7.0, 6.0])),
+        ("h[_sort]", json!([7.0, 6.0])),
+        ("h[_score]", json!([null, null])),
+    ] {
+        assert_eq!(values(json!({}), path).await.unwrap(), expected, "{path}");
+    }
+    assert_eq!(values(json!({ "track_scores": true }), "h[_score]").await.unwrap(), json!([1.0, 1.0]));
+    let two = json!([{ "count": "asc" }, "tag"]);
+    for (top, path, why) in [
+        (json!({ "size": 2 }), "h[_source.count]", "size to 1"),
+        (json!({ "_source": false }), "h[_source.count]", "path not supported for [h]: [_source.count]"),
+        (json!({ "sort": two }), "h[_sort.count]", "requires a single sort value, got 2"),
+        (json!({}), "h[_source.tag]", "got: [String] at aggregation [h]"),
+        (json!({}), "h[_source.nothing]", "path not supported for [h]: [_source.nothing]"),
+        (json!({}), "h", "got: [InternalTopHits] at aggregation [h]"),
+        // It is in one of the two buckets only.
+        (json!({ "sort": ["count"] }), "h[_source.note]", "path not supported for [h]: [_source.note]"),
+    ] {
+        let error = format!("{:?}", values(top, path).await.unwrap_err());
+        assert!(error.contains(why), "{path}: {error}");
+    }
+
+    let path = json!({ "n": "h[_source.count]" });
+    let select = json!({ "p": { "bucket_selector": { "buckets_path": path, "script": "params.n > 6" } } });
+    let most = json!({ "m": { "max_bucket": { "buckets_path": "g>h[_source.Kept]" } } });
+    let found = search(json!({}), select, most.clone()).await.unwrap();
+    assert_eq!(found["g"]["buckets"].as_array().unwrap().len(), 1);
+    assert_eq!(found["m"], json!({ "value": 2.5, "keys": ["a"] }));
+    let sort = json!({ "p": { "bucket_sort": { "sort": [{ "h[_source.count]": "asc" }] } } });
+    let found = search(json!({}), sort, most).await.unwrap();
+    assert_eq!(found["g"]["buckets"][0]["key"], "b");
+    assert_eq!(found["m"], json!({ "value": 4.5, "keys": ["b"] }));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn pipelines_run_in_the_order_of_the_request() {
     let cluster = TestCluster::new();

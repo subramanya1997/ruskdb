@@ -10,6 +10,7 @@ use tantivy_fst::Automaton;
 use crate::aggs::column::Column;
 use crate::aggs::options::{Options, no_number, refused, token};
 use crate::aggs::source::parse_number;
+use crate::aggs::tree::Segment;
 use crate::aggs::value::{Format, Held, Key, NumberSet};
 use crate::query::automaton::{Effort, Matcher};
 use crate::query::regexp::{self, Flags};
@@ -209,6 +210,15 @@ impl Filter {
     ) -> Result<NumberSet<u64>> {
         let mut raws = NumberSet::default();
         for value in values {
+            let text;
+            let value = match format {
+                // Here 1 does not stand for `true`.
+                Format::Boolean => {
+                    text = Value::String(java_text(value));
+                    &text
+                }
+                _ => value,
+            };
             let raw = match held {
                 Held::Address => {
                     let text = java_text(value);
@@ -227,7 +237,7 @@ impl Filter {
     }
 
     /// Finds out what it lets through in a segment.
-    pub fn allowed(&self, column: &Column, format: &Format) -> Result<Allowed> {
+    pub fn allowed(&self, column: &Column, format: &Format, segment: &Segment<'_>) -> Result<Allowed> {
         if self.is_none() {
             return Ok(Allowed::All);
         }
@@ -236,16 +246,16 @@ impl Filter {
         }
         if let Some((part, parts)) = self.part {
             if column.held() == Held::Address {
-                let codes: Vec<u64> = (0..column.codes().unwrap_or(0)).collect();
-                let mut bits = Bits::none(codes.len() as u64);
-                for (code, key) in codes.iter().zip(column.keys(&codes)?) {
-                    if let Key::Address(ip) = key
-                        && i64::from(murmur(&ip.to_be_bytes())).rem_euclid(parts) == part
-                    {
-                        bits.set(*code, true);
-                    }
-                }
-                return Ok(Allowed::Codes(bits.0));
+                let docs = segment.reader.max_doc();
+                let (codes, _lease) = column.occurring(docs, segment.budget, |code| code)?;
+                let is_in = |key: &Key| match key {
+                    Key::Address(ip) => i64::from(murmur(&ip.to_be_bytes())).rem_euclid(parts) == part,
+                    _ => false,
+                };
+                let with_keys = codes.iter().zip(column.keys(&codes)?);
+                return Ok(Allowed::Only(
+                    with_keys.filter(|(_, key)| is_in(key)).map(|(code, _)| *code).collect(),
+                ));
             }
             return Ok(Allowed::Part { held: column.held(), part, parts });
         }

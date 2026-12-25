@@ -361,6 +361,8 @@ impl Range {
             Some(from) => first(from)?,
         };
         let last = match self.to.map(first) {
+            // A range without an end is one up to infinity.
+            None if column.held() == Held::Double => f64::INFINITY.to_u64() - 1,
             None | Some(None) => u64::MAX,
             Some(Some(end)) => end.checked_sub(1)?,
         };

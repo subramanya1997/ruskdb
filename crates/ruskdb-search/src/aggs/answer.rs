@@ -3,12 +3,13 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use ruskdb_common::Result;
 use ruskdb_script::Env;
 use serde_json::{Map, Value, json};
 
-use super::block::check_buckets_of;
+use super::block::{MAX_BUCKETS, check_buckets_of};
 use super::bucket::significant::Known;
 use super::compare::Comparison;
 use super::metric::top::Found;
@@ -74,7 +75,7 @@ pub(crate) struct Hits {
     pub number: usize,
     pub total: u64,
     pub max_score: Option<f32>,
-    pub list: Vec<(Found, Option<Value>)>,
+    pub list: Vec<(Found, Option<Arc<Value>>)>,
 }
 
 #[derive(Debug, Clone)]
@@ -99,8 +100,14 @@ pub(crate) struct Finishing<'a> {
     /// Those that have run, by where they are asked for.
     pub scripts: RefCell<HashMap<*const Scripted, Rc<RefCell<Env>>>>,
     buckets: Cell<usize>,
-    most_buckets: usize,
+    /// Also those that were left out in the end.
+    made: Cell<usize>,
+    pub most_buckets: usize,
 }
+
+/// How many times the buckets of an answer may be made to find out which of
+/// them are the first.
+const MAX_MADE: usize = 1000;
 
 impl<'a> Finishing<'a> {
     pub fn new(
@@ -110,13 +117,18 @@ impl<'a> Finishing<'a> {
         most_buckets: usize,
     ) -> Self {
         let pace = RefCell::new(Pace::new());
-        let (scripts, buckets) = Default::default();
-        Self { shapes, comparison, occasion, pace, scripts, buckets, most_buckets }
+        let (scripts, buckets, made) = Default::default();
+        Self { shapes, comparison, occasion, pace, scripts, buckets, made, most_buckets }
     }
 
     /// What an aggregation wanted to know of other documents.
     pub fn known(&self, agg: &Agg) -> Option<&'a Known> {
-        self.comparison.0.get(&agg.number)
+        self.comparison.known.get(&agg.number)
+    }
+
+    /// A document that an aggregation returns, if it was needed already.
+    pub fn loaded(&self, agg: &Agg, found: &Found) -> Option<Arc<Value>> {
+        self.comparison.loaded.hits.get(&(agg.number, found.address)).map(|(hit, _)| hit.clone())
     }
 
     pub fn shape(&self, agg: &Agg) -> &'a Shape {
@@ -135,6 +147,10 @@ impl<'a> Finishing<'a> {
     /// Takes note of buckets that will be in the answer.
     pub fn add_buckets(&self, count: usize) -> Result<()> {
         self.buckets.set(self.buckets.get().saturating_add(count));
+        self.made.set(self.made.get().saturating_add(count));
+        if self.made.get() > MAX_MADE * MAX_BUCKETS {
+            return check_buckets_of(self.made.get(), self.most_buckets);
+        }
         check_buckets_of(self.buckets.get(), self.most_buckets)
     }
 }
@@ -167,17 +183,19 @@ impl Bucket {
 }
 
 impl Answer {
-    /// The answer of an aggregation with a single number.
+    /// The answer of an aggregation with a single number, which there is
+    /// unless it is infinite or none.
     pub fn number(kind: &'static str, number: f64, format: &Format) -> Self {
+        Self::number_if(number.is_finite(), kind, number, format)
+    }
+
+    /// The same where something else tells whether there is one.
+    pub fn number_if(is_any: bool, kind: &'static str, number: f64, format: &Format) -> Self {
         let mut json = Map::new();
-        // Infinite is what the least and greatest of nothing are.
-        if number.is_finite() {
-            json.insert("value".into(), number_json(number));
-            if let Some(text) = format.number(number) {
-                json.insert("value_as_string".into(), text.into());
-            }
-        } else {
-            json.insert("value".into(), Value::Null);
+        json.insert("value".into(), if is_any { number_json(number) } else { Value::Null });
+        let has_text = is_any && (number.is_finite() || !matches!(format, Format::Date(_)));
+        if let Some(text) = format.number(number).filter(|_| has_text) {
+            json.insert("value_as_string".into(), text.into());
         }
         Self::metric(kind, json, vec![("value".into(), number)])
     }
@@ -207,7 +225,8 @@ impl Answer {
         match self.body {
             Body::Metric(_) => {}
             Body::Hits(hits) => {
-                let list = hits.list.into_iter().filter_map(|(_, hit)| hit).collect();
+                let list =
+                    hits.list.into_iter().filter_map(|(_, hit)| hit).map(Arc::unwrap_or_clone).collect();
                 let total = match style.total_as_int {
                     true => json!(hits.total),
                     false => json!({ "value": hits.total, "relation": "eq" }),

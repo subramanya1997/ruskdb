@@ -166,14 +166,18 @@ impl Aggregation for TopHits {
         Ok(merge(&self.order, self.section.from + self.section.size, parts))
     }
 
-    fn finish(&self, part: Partial, agg: &Agg, _: &Finishing<'_>) -> Result<Answer> {
+    fn finish(&self, part: Partial, agg: &Agg, finishing: &Finishing<'_>) -> Result<Answer> {
         let top = if let Partial::Top(top) = part { *top } else { Top::default() };
+        let with_hit = |found: Found| {
+            let hit = finishing.loaded(agg, &found);
+            (found, hit)
+        };
         let list = top.found.into_iter().skip(self.section.from).take(self.section.size);
         let hits = Hits {
             number: agg.number,
             total: top.total,
             max_score: top.max_score,
-            list: list.map(|found| (found, None)).collect(),
+            list: list.map(with_hit).collect(),
         };
         Ok(Answer { kind: "top_hits", json: Map::new(), body: Body::Hits(Box::new(hits)), kept: None })
     }
