@@ -179,7 +179,9 @@ impl Node {
         self.settle_aliases(&manifest, &aliases).await?;
         let config = &manifest.config;
         tracing::info!(index = %config.name, "index created");
-        warnings::about_dots(settings::provided_name(config));
+        if !config.name.starts_with(ruskdb_metastore::streams::PREFIX) {
+            warnings::about_dots(settings::provided_name(config));
+        }
         if config.name.starts_with('.') && !config.is_hidden() {
             warnings::warn(format!(
                 "index name [{}] starts with a dot '.', in the next major version, index names starting with a \
@@ -190,16 +192,9 @@ impl Node {
         Ok(manifest)
     }
 
-    /// The index that documents written under a name go to: the name may be
-    /// an alias, and with `require_alias` has to be.
-    pub async fn index_to_write(&self, name: &str, require_alias: bool) -> Result<String> {
-        let staleness = self.config.search.manifest_staleness;
-        let index = self.metastore.index_to_write(name, require_alias, staleness).await?;
-        if self.metastore.cached(&index).is_some_and(|manifest| !manifest.deleted) {
-            return Ok(index.into_owned());
-        }
-        // About to be created, unless it has become an alias elsewhere.
-        Ok(self.metastore.index_to_write(name, require_alias, Duration::ZERO).await?.into_owned())
+    /// Whether this node has heard of the index, and not of its deletion.
+    pub(crate) fn is_known(&self, index: &str) -> bool {
+        self.metastore.cached(index).is_some_and(|manifest| !manifest.deleted)
     }
 
     /// Writes documents. An index that does not exist is created, if there is
@@ -210,8 +205,7 @@ impl Node {
             Action::Update(update) => update.upsert != Upsert::No,
             Action::Delete => false,
         };
-        let known = self.metastore.cached(index).is_some_and(|manifest| !manifest.deleted);
-        if !known && may_create && docs.iter().any(brings_document) {
+        if !self.is_known(index) && may_create && docs.iter().any(brings_document) {
             self.ensure_index(index).await?;
         }
         self.write_counted(index, docs).await
@@ -221,6 +215,10 @@ impl Node {
         match self.manifest(index).await {
             Err(Error::NotFound(_)) => {}
             result => return result.map(|_| ()),
+        }
+        // Not in place of one that a data stream has lost.
+        if self.metastore.streams(Duration::ZERO).await?.of(index).is_some() {
+            return Err(Error::NotFound(format!("index [{index}]")));
         }
         match self.create_from(index, &Content::default(), true).await {
             // Someone else has just done it.
@@ -245,6 +243,7 @@ impl Node {
             Err(Error::Internal(_)) => {}
             Err(e) => return Err(e),
         }
+        self.take_out_of_stream(index).await?;
         // Let writes that have arrived finish, so none of them fails.
         self.ingest.close_index(index).await;
         self.metastore.delete_index(index).await?;
@@ -265,8 +264,7 @@ impl Node {
         if let Err(error) = self.sweep_tasks().await {
             tracing::warn!(%error, "could not look through the records of tasks");
         }
-        let is_there = |name: &str| self.metastore.cached(name).is_some_and(|manifest| !manifest.deleted);
-        self.counters.retain(is_there);
+        self.counters.retain(|name| self.is_known(name));
         for name in self.metastore.list_names().await? {
             let removed = match self.metastore.manifest(&name, Duration::MAX).await {
                 Ok(_) => Ok(0),

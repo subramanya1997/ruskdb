@@ -7,12 +7,13 @@ use std::time::Duration;
 use ruskdb_common::{Error, Problem, Result};
 use ruskdb_metastore::aliases::{Aliases, Change};
 use ruskdb_metastore::names::date_name;
-use ruskdb_metastore::{Access, Manifest, now_ms};
+use ruskdb_metastore::{Access, Manifest, Streams, now_ms};
 
 use crate::Node;
 use crate::aliases::is_an_alias;
 use crate::api::settings::provided_name;
 use crate::node::check_not_console;
+use crate::streams::name_today;
 use crate::templates::Content;
 use crate::units::{size_text, time_text};
 
@@ -79,8 +80,21 @@ pub struct RolledOver {
     pub old: String,
     pub new: String,
     pub done: bool,
+    /// It will be done when the next document is written.
+    pub postponed: bool,
     /// Whether each condition was met.
     pub conditions: BTreeMap<String, bool>,
+}
+
+/// Whether the conditions together say that it is time, and which are met.
+fn judge(conditions: &[Condition], old: &Manifest) -> (bool, BTreeMap<String, bool>) {
+    let now = now_ms();
+    let met = |condition: &Condition| condition.is_met(old, now);
+    let (required, sufficient): (Vec<&Condition>, Vec<&Condition>) =
+        conditions.iter().partition(|condition| condition.required);
+    let is_time = required.iter().all(|condition| met(condition))
+        && (conditions.is_empty() || sufficient.iter().any(|condition| met(condition)));
+    (is_time, conditions.iter().map(|condition| (condition.describe(), met(condition))).collect())
 }
 
 /// The name after `logs-000007`, which may be one with a date in it.
@@ -99,6 +113,36 @@ fn next_name(name: &str, resolved: &str) -> Result<String> {
 }
 
 impl Node {
+    /// Has a data stream go on with a new index if the conditions are met, or
+    /// there are none, or with `lazy` when the next document arrives.
+    pub async fn roll_over_stream(
+        &self,
+        name: &str,
+        conditions: &[Condition],
+        lazy: bool,
+        dry_run: bool,
+    ) -> Result<RolledOver> {
+        let stream = self.stream(name).await?;
+        let old = self.metastore.refresh(&stream.last().index).await?;
+        old.check(Access::ReadMetadata)?;
+        let (is_time, conditions) = judge(conditions, &old);
+        let mut outcome = RolledOver {
+            old: old.config.name.clone(),
+            new: name_today(name, stream.generation + 1)?,
+            done: is_time && !lazy && !dry_run,
+            postponed: lazy && !dry_run,
+            conditions,
+        };
+        if outcome.postponed {
+            let edit = |streams: &mut Streams| streams.change(name, |stream| stream.rollover_on_write = true);
+            self.metastore.registry().update(edit).await?;
+        }
+        if outcome.done {
+            outcome.new = self.move_on(name, &stream).await?;
+        }
+        Ok(outcome)
+    }
+
     /// Creates the next index of an alias if the conditions are met, or there
     /// are none, and has the alias stand for that one: alone, or for writing
     /// if its write index has been named explicitly.
@@ -119,17 +163,13 @@ impl Node {
         let new = date_name(&given, now_ms())?.into_owned();
         self.check_name_is_free(&new).await?;
 
-        let now = now_ms();
-        let met = |condition: &Condition| condition.is_met(&old, now);
-        let (required, sufficient): (Vec<&Condition>, Vec<&Condition>) =
-            conditions.iter().partition(|condition| condition.required);
-        let is_time = required.iter().all(|condition| met(condition))
-            && (conditions.is_empty() || sufficient.iter().any(|condition| met(condition)));
+        let (is_time, conditions) = judge(conditions, &old);
         let outcome = RolledOver {
             old: old.config.name.clone(),
             new,
             done: is_time && !dry_run,
-            conditions: conditions.iter().map(|condition| (condition.describe(), met(condition))).collect(),
+            postponed: false,
+            conditions,
         };
         if outcome.done {
             self.go_on_with(alias, &old, explicit, &given, request).await?;
@@ -151,9 +191,13 @@ impl Node {
             let reason = format!("rollover target [{name}] does not exist");
             return Err(Problem::new(404, "resource_not_found_exception", reason).into());
         }
-        let index = self.metastore.index_to_write(&name, true, Duration::ZERO).await.map_err(|_| {
-            Error::invalid(format!("rollover target [{name}] does not point to a write index"))
-        })?;
+        let no_target =
+            || Error::invalid(format!("rollover target [{name}] does not point to a write index"));
+        let to = self.metastore.index_to_write(&name, true, Duration::ZERO).await.map_err(|_| no_target())?;
+        if to.within.is_some() {
+            return Err(no_target());
+        }
+        let index = to.index;
         let old = self.metastore.refresh(&index).await?;
         let aliases = self.metastore.aliases(Duration::ZERO).await?;
         let explicit = aliases
@@ -171,7 +215,7 @@ impl Node {
         if self.is_alias(name).await? {
             return Err(is_an_alias(name));
         }
-        Ok(())
+        self.check_not_a_stream(name).await
     }
 
     async fn go_on_with(
@@ -187,7 +231,7 @@ impl Node {
         // Not before the old index has given it up.
         let wanted = design.aliases.remove(&*alias);
         let new = self.create_index_with(design.config, design.aliases).await?;
-        let pass_on = |all: &mut Aliases| {
+        let pass_on = |all: &mut Aliases, _: &mut Streams| {
             let known = all.of(&old.config.name, &old.uuid).find(|(name, _)| *name == alias);
             let is_same = |now: &Option<bool>| (*now == Some(true)) == explicit;
             let Some(before) = known.map(|(_, known)| known).filter(|known| is_same(&known.is_write_index))
@@ -219,7 +263,7 @@ impl Node {
             };
             all.change([release, take])
         };
-        let Err(error) = self.metastore.registry().update(pass_on).await else { return Ok(()) };
+        let Err(error) = self.metastore.change_names(pass_on).await else { return Ok(()) };
         if let Err(undo) = self.delete_index(&new.config.name).await {
             tracing::warn!(index = new.config.name, error = %undo, "could not delete an index that was not used");
         }
