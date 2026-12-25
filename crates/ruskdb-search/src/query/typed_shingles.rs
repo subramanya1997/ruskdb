@@ -16,7 +16,8 @@ use tantivy::{DocId, Score, SegmentReader, TERMINATED, Term};
 
 use super::full_text::Typed;
 use super::phrases::{Loose, few_repeats};
-use super::positions::{Pattern, Shape, Wanted, Words, seek_all};
+use super::places::{Detail, Words};
+use super::positions::{Pattern, Shape, Wanted, seek_all};
 use super::shingles::{ENOUGH_LOOKED_AT, MOST_ASKED, Made, held_in, lengths_by_shingles, tokens_in};
 use super::similarity::{FieldStats, Similarity, idf, lengths};
 use crate::describe::value_of;
@@ -383,7 +384,8 @@ impl Shape for Shingles {
         let mut from = shortest;
         for size in only.each.iter().skip(1) {
             let words = only.words[from..size.words].iter();
-            let words = words.map(|(at, words)| Ok((*at as u32, Words::open(segment, words)?)));
+            let words =
+                words.map(|(at, words)| Ok((*at as u32, Words::open(segment, words, Detail::Places)?)));
             longer.push(words.collect::<tantivy::Result<Vec<_>>>()?);
             from = size.words;
         }
@@ -439,7 +441,8 @@ struct SideBySide {
 
 impl SideBySide {
     fn open(segment: &SegmentReader, words: &[(usize, Wanted)]) -> tantivy::Result<Self> {
-        let words = words.iter().map(|(at, words)| Ok((*at as u32, Words::open(segment, words)?)));
+        let words =
+            words.iter().map(|(at, words)| Ok((*at as u32, Words::open(segment, words, Detail::Places)?)));
         let mut words = words.collect::<tantivy::Result<Vec<_>>>()?;
         words.sort_by_key(|(_, words)| words.size());
         Ok(Self { words, read: Vec::new() })

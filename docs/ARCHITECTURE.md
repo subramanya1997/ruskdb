@@ -795,6 +795,16 @@ Some more is different where a field has shingles, and finds more:
   word that no other follows, if the document has a shingle at all: the index
   does not say where a value ends.
 
+**Nor are the beginnings of words.** A final edge n-gram filter leaves the whole
+words in the index, and a typed beginning stands for all that begin so. For a
+single letter these are tens of thousands, where Elasticsearch reads one list.
+What such words hold together in a segment is therefore worked out once and
+kept, up to 24 MB for each of three kinds: which documents have any of them, how
+often a document has the one it has most often, and where they stand. Other
+patterns that score every match the same are kept the same way. To read all of
+them into memory for a phrase would take too much of it, so words in many
+documents are read as the search goes on once there are more than 262,144 places.
+
 The rest of what a search product expects, by milestone:
 
 - Typo tolerance: `fuzzy` and `match` with `fuzziness`, using Tantivy's

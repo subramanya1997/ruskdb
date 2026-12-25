@@ -22,7 +22,8 @@ use super::automaton::{DEFAULT_STATES, between, prefix, states_of, wildcard};
 use super::constant::no_match;
 use super::full_text::{Typed, Way};
 use super::options::{Fuzziness, Options, failed_to_create, illegal, not_yet, one_field, token, unreadable};
-use super::positions::{Pattern, PositionalQuery, Shape, TooMany, Wanted, Words, worth};
+use super::places::{Detail, Words};
+use super::positions::{Pattern, PositionalQuery, Shape, TooMany, Wanted, worth};
 use super::regexp::Flags;
 use super::shingles::Made;
 use super::similarity::Similarity;
@@ -729,7 +730,7 @@ impl Shape for Intervals {
     }
 
     fn open(&self, segment: &SegmentReader) -> tantivy::Result<Box<dyn Pattern>> {
-        let mut open = |words: &Wanted| Ok(Finder::Words(Words::open(segment, words)?));
+        let mut open = |words: &Wanted| Ok(Finder::Words(Words::open(segment, words, Detail::Places)?));
         let finder = self.source.finder(Some(segment), &mut open)?;
         if self.field.is_some() {
             return Ok(Found::boxed(finder, |_| 1.0));

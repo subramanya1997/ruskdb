@@ -18,12 +18,15 @@ use std::sync::{Arc, LazyLock};
 use smallvec::{SmallVec, smallvec};
 use tantivy::index::SegmentId;
 use tantivy::query::{
-    Bm25StatisticsProvider, BooleanQuery, BooleanWeight, BoostQuery, DisjunctionMaxCombiner,
-    DisjunctionMaxQuery, EmptyQuery, EnableScoring, FuzzyTermQuery, Occur, Query, Weight,
+    Bm25StatisticsProvider, Bm25Weight, BooleanQuery, BoostQuery, DisjunctionMaxQuery, EmptyQuery,
+    EnableScoring, FuzzyTermQuery, Query, Weight,
 };
 use tantivy::schema::{Field, IndexRecordOption};
 use tantivy::{Searcher, SegmentReader, TantivyError, Term};
 
+use crate::query::automaton::{Effort, prefix, states_of};
+use crate::query::similarity::FieldStats;
+use crate::query::sums::{OftenWeight, PatternWeight};
 use crate::together::{Choice, Segments, Together};
 
 /// At most this many indexed words stand in for one typed word, closest
@@ -236,6 +239,33 @@ impl ScoredFuzzyQuery {
     fn expansions(&self, searcher: &Searcher) -> tantivy::Result<Arc<Expansions>> {
         self.chosen.of(searcher, |segments| self.near.expansions(segments))
     }
+
+    /// If more words start this way than are scored one by one: documents
+    /// with any of them, by the one of those they have most often. The rest
+    /// still match, below any of them.
+    fn all_that_begin_so(
+        &self,
+        (expansions, doc_freq): &Expansions,
+        scoring: EnableScoring<'_>,
+    ) -> tantivy::Result<Option<Box<dyn Weight>>> {
+        if !self.near.reach.prefix || expansions.len() < MAX_EXPANSIONS {
+            return Ok(None);
+        }
+        let (field, typed) = (self.near.term.field(), self.near.term.value());
+        let typed = typed.as_str().unwrap_or_default();
+        let matcher = prefix(typed, false, &mut Effort::new(states_of(typed)))
+            .map_err(|too_complex| TantivyError::InvalidArgument(too_complex.0))?;
+        let EnableScoring::Enabled { searcher, statistics_provider } = scoring else {
+            return Ok(Some(Box::new(PatternWeight { field, matcher: Arc::new(matcher) })));
+        };
+        let same = SameFrequency { inner: statistics_provider, field, doc_freq: *doc_freq };
+        let stats = FieldStats::new(searcher, &same, field)?;
+        let similarity = Bm25Weight::for_terms(&stats, std::slice::from_ref(&self.near.term))?;
+        let word = |(term, _): &(Term, usize)| term.serialized_value_bytes().to_vec();
+        let mut counted: Vec<Vec<u8>> = expansions.iter().map(word).collect();
+        counted.sort_unstable();
+        Ok(Some(Box::new(OftenWeight { field, matcher, counted, similarity, rest: REST_OF_PREFIX_SCORE })))
+    }
 }
 
 impl Query for ScoredFuzzyQuery {
@@ -246,11 +276,11 @@ impl Query for ScoredFuzzyQuery {
             // same documents as ranking does: the same expansions, which
             // are remembered, where walking the dictionary again is not.
             EnableScoring::Disabled { searcher_opt: Some(searcher), .. } => {
-                let (expansions, _) = &*self.expansions(searcher)?;
-                if self.near.reach.prefix && expansions.len() == MAX_EXPANSIONS {
-                    // Ranking also matches the words beyond these.
-                    return self.near.flat().weight(enable_scoring);
+                let expansions = self.expansions(searcher)?;
+                if let Some(all) = self.all_that_begin_so(&expansions, enable_scoring)? {
+                    return Ok(all);
                 }
+                let (expansions, _) = &*expansions;
                 let any: Vec<Box<dyn Query>> = expansions
                     .iter()
                     .map(|(term, _)| {
@@ -272,7 +302,11 @@ impl Query for ScoredFuzzyQuery {
         let length = self.near.term.value().as_str().unwrap_or_default().chars().count().max(1);
         // Older indexes keep the scores they have always given.
         let old = searcher.schema().get_field("_field_names").is_err();
-        let (expansions, doc_freq) = &*self.expansions(searcher)?;
+        let expansions = self.expansions(searcher)?;
+        if let Some(all) = self.all_that_begin_so(&expansions, enable_scoring)? {
+            return Ok(all);
+        }
+        let (expansions, doc_freq) = &*expansions;
         let blended = SameFrequency { inner: statistics, field: self.near.term.field(), doc_freq: *doc_freq };
         let enable_scoring = EnableScoring::Enabled { searcher, statistics_provider: &blended };
         let expanded: Vec<Box<dyn Query>> = expansions
@@ -291,19 +325,6 @@ impl Query for ScoredFuzzyQuery {
                 }
             })
             .collect();
-        if self.near.reach.prefix && expanded.len() == MAX_EXPANSIONS {
-            // More words start this way than are scored one by one; the
-            // rest still match, below any of those.
-            let rest = BoostQuery::new(Box::new(self.near.flat()), REST_OF_PREFIX_SCORE);
-            let scored = DisjunctionMaxQuery::new(expanded).weight(enable_scoring)?;
-            let rest = rest.weight(enable_scoring)?;
-            return Ok(Box::new(BooleanWeight::with_minimum_number_should_match(
-                vec![(Occur::Should, scored), (Occur::Should, rest)],
-                1,
-                true,
-                Box::new(|| DisjunctionMaxCombiner::with_tie_breaker(0.0)),
-            )));
-        }
         match expanded.len() {
             0 => EmptyQuery.weight(enable_scoring),
             _ => DisjunctionMaxQuery::new(expanded).weight(enable_scoring),

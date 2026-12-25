@@ -6,9 +6,13 @@
 //! pattern can keep a core busy or fill the memory.
 
 use std::collections::{BTreeMap, HashMap};
+use std::hash::{Hash, Hasher};
 use std::ops::Bound;
+use std::sync::OnceLock;
 
 use tantivy_fst::Automaton;
+
+use super::sums::{Mark, mark};
 
 /// Work allowed for each state that a request allows, as in Lucene.
 const EFFORT_PER_STATE: u64 = 10;
@@ -516,6 +520,23 @@ pub(crate) struct Matcher {
     always: Vec<bool>,
     /// The pattern is for the beginnings of words that have so many letters.
     beginnings: Option<(u16, u16)>,
+    mark: Memo,
+}
+
+/// Worked out when it is asked for, and no part of what a matcher is.
+#[derive(Debug, Default)]
+struct Memo(OnceLock<Mark>);
+
+impl PartialEq for Memo {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for Memo {}
+
+impl Hash for Memo {
+    fn hash<H: Hasher>(&self, _: &mut H) {}
 }
 
 impl Matcher {
@@ -523,7 +544,19 @@ impl Matcher {
     /// matches.
     pub fn of_beginnings(self, min: usize, max: usize) -> Self {
         let most = |letters: usize| u16::try_from(letters).unwrap_or(u16::MAX);
-        Self { beginnings: Some((most(min.max(1)), most(max))), ..self }
+        Self { beginnings: Some((most(min.max(1)), most(max))), mark: Memo::default(), ..self }
+    }
+
+    /// Stands for what it matches.
+    pub fn mark(&self) -> Mark {
+        let Self { ascii, others, accepts, always, beginnings, .. } = self;
+        *self.mark.0.get_or_init(|| mark(&(ascii, others, accepts, always, beginnings)))
+    }
+
+    /// Whether words that match may begin with nearly any letter, so that a
+    /// dictionary has to be read from one end to the other.
+    pub fn begins_with_any(&self) -> bool {
+        self.ascii.iter().take(128).filter(|to| **to != DEAD).count() > 16
     }
 
     pub fn called(self, text: impl Into<String>) -> Self {
@@ -567,6 +600,7 @@ impl Matcher {
             accepts: dfa.states.iter().map(|s| s.accepts).collect(),
             always: dfa.states.iter().enumerate().map(everything).collect(),
             beginnings: None,
+            mark: Memo::default(),
         }
     }
 
