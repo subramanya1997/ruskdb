@@ -14,6 +14,7 @@ mod nearest;
 mod possible;
 mod snapshot;
 mod suggestions;
+mod trial;
 mod validate;
 mod vectors;
 mod vocabulary;
@@ -55,6 +56,7 @@ use crate::turn;
 
 pub use capabilities::FieldsAsked;
 pub use snapshot::Snapshot;
+pub use trial::Trial;
 pub use validate::Validated;
 pub use vectors::{Given, VectorsAsked, WordFilter};
 pub use vocabulary::SuggestResponse;

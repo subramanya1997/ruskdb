@@ -32,13 +32,13 @@ hmac.workspace = true
 sha2.workspace = true
 zstd.workspace = true
 rand.workspace = true
+tempfile.workspace = true
 icu_properties = "2.4"
 smallvec = "1.15"
 
 [dev-dependencies]
 ruskdb-testkit.workspace = true
 ruskdb-ingest.workspace = true
-tempfile.workspace = true
 serde_json.workspace = true
 
 [lints]

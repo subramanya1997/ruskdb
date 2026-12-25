@@ -185,6 +185,7 @@ Goal: filtered approximate nearest-neighbour search with a cold query in single-
 - [x] Scripts in searches: `script` and `script_score` queries, `script_fields`, `_script` sorts, rescoring; `field('name')` also for texts and fields without doc values
 - [x] Runtime fields, in mappings and in requests, for queries, sorting, `fields` and aggregations; `dynamic: runtime`; `lookup` fields that show documents of another index
 - [x] Fields with a `script`, calculated when a document is indexed
+- [x] Trying a script out on a document that is in no index (`_scripts/painless/_execute`), but not as a `geometry_field`
 - [x] Scripts in aggregations: for their values (`script`, alone or over a `field`), `scripted_metric`, `bucket_script`, `bucket_selector`
 - [ ] Refused so far: scripts in `significant_terms`, and over fields of the types `ip` and `geo_point`
 - [x] Ingest pipelines: 39 processors, `default_pipeline` and `final_pipeline`, `reroute`, `_simulate` for pipelines and for whole writes
