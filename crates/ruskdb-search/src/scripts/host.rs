@@ -57,7 +57,7 @@ impl Fields {
         }
         let Some((field, column)) = self.mapper.holder(name) else { return Ok(None) };
         let name = field.name.as_str();
-        match Held::of(field.kind).filter(|_| field.fast) {
+        match Held::of(field).filter(|_| field.fast) {
             Some(held) => match kind_of(field) {
                 Some(kind) => Ok(Some((column, held, kind))),
                 None => Err(format!("the range field [{name}] cannot be read by scripts yet")),
@@ -242,10 +242,10 @@ impl Host for Documents {
                 each(column.values_for_doc(doc), |n| out.push_long(n as i64), Ord::cmp)
             }
             Opened::Boolean(column) => each(column.values_for_doc(doc), |b| out.push_bool(b), Ord::cmp),
-            Opened::Date(column) => {
-                let nanos = column.values_for_doc(doc).map(DateTime::into_timestamp_nanos);
-                let unit = if named.kind == FieldKind::DateNanos { 1 } else { 1_000_000 };
-                each(nanos, |nanos| out.push_long(nanos.div_euclid(unit)), Ord::cmp);
+            Opened::Date(column, _) => {
+                let counts = column.values_for_doc(doc).map(DateTime::into_timestamp_nanos);
+                let unit = if named.held == Held::OldMillis { 1_000_000 } else { 1 };
+                each(counts, |count| out.push_long(count.div_euclid(unit)), Ord::cmp);
             }
             Opened::Double(column) => {
                 // As precise as the field is, whatever the column holds.

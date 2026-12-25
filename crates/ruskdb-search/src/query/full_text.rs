@@ -15,6 +15,7 @@ use tantivy::schema::{Field, IndexRecordOption};
 use super::Building;
 use super::automaton::{prefixes, states_of};
 use super::constant::ConstantQuery;
+use super::dates;
 use super::kinds::is_searched_by_default;
 use super::options::{
     Fuzziness, Minimum, Options, conjunction, failed_to_create, field_clause, illegal, not_yet, scalar_text,
@@ -879,6 +880,10 @@ impl Building<'_> {
         if let Some(name) = named.iter().find(|name| mapper.keyed(name).is_some()) {
             return Err(not_yet(format!("[query_string] on [{name}], a key of a flattened field")));
         }
+        let parsed = match self.index.is_old() {
+            true => parsed,
+            false => dates::as_held(parsed, mapper, self.now)?,
+        };
         let mut parser = QueryParser::new(mapper.schema().clone(), defaults, mapper.tokenizers().clone());
         if conjunction(&options, "default_operator")? {
             parser.set_conjunction_by_default();

@@ -674,9 +674,10 @@ impl DocMapper {
                 }
             }
             Scalar::Date(nanos) => {
-                draft.doc.add_date(field, DateTime::from_timestamp_nanos(nanos));
+                let count = mapped.reading.date_count(nanos);
+                draft.doc.add_date(field, DateTime::from_timestamp_nanos(count));
                 if Some(field) == self.timestamp {
-                    let time = nanos.div_euclid(1000);
+                    let time = nanos.div_euclid(1000).clamp(i64::MIN.into(), i64::MAX.into()) as i64;
                     let (first, last) = draft.times.unwrap_or((time, time));
                     draft.times = Some((first.min(time), last.max(time)));
                 }

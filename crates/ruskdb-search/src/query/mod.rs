@@ -577,7 +577,10 @@ impl QueryBuilder {
         let range = body.as_object().map(|map| Options::of("range", map));
         let range = range.and_then(|options| dates::range(field, &options, now, self.is_old()).ok());
         let micros = |bound: Bound<i64>| match bound {
-            Bound::Included(nanos) | Bound::Excluded(nanos) => Some(nanos.div_euclid(1000)),
+            Bound::Included(count) | Bound::Excluded(count) => {
+                let micros = field.reading().date_of_count(count).div_euclid(1000);
+                Some(micros.clamp(i64::MIN.into(), i64::MAX.into()) as i64)
+            }
             Bound::Unbounded => None,
         };
         range.map_or((None, None), |(lower, upper)| (micros(lower), micros(upper)))

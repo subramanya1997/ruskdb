@@ -137,7 +137,7 @@ fn share(slice: &Slice, mapper: &DocMapper, hashes: &IdHashes) -> Result<Option<
     };
     match mapper.holder(field).map(|(field, _)| field) {
         None => Err(illegal(format!("field {field} not found"))),
-        Some(mapped) if mapped.fast && Held::of(mapped.kind).is_some_and(Held::is_number) => {
+        Some(mapped) if mapped.fast && Held::of(mapped).is_some_and(Held::is_number) => {
             Ok(Some(share(ShareBy::Column(field.to_string()))))
         }
         Some(_) => Err(illegal(format!("cannot load numeric doc values on {field}"))),
