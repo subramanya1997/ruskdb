@@ -219,7 +219,9 @@ impl SearchService {
                 all.flat_map(named).collect()
             }
             None => {
-                let all = matching(&ctx, "*");
+                // Those of nested objects are never kept.
+                let of_objects = ctx.levels.iter().rev().filter(|_| given.stored.is_none());
+                let all = of_objects.chain([&ctx]).flat_map(|of| matching(of, "*"));
                 all.filter(|(name, _)| given.stored.is_none() || kept(name)).collect()
             }
         };
