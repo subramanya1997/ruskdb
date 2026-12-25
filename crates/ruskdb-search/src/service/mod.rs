@@ -45,7 +45,7 @@ use crate::aggs::{self, MAX_BUCKETS};
 use crate::leaf::SplitStats;
 use crate::query::constants::asks_index_name;
 use crate::query::mishap::Mishap;
-use crate::query::{QueryBuilder, changes_with_time};
+use crate::query::{QueryBuilder, changes_with_time, has_fleeting_fields};
 use crate::ranking::SortValue;
 use crate::request::{RuntimeMappings, SearchRequest, SourceFilter, StoredFields, TrackTotal};
 use crate::response::{Hit, SearchResponse};
@@ -772,6 +772,9 @@ impl SearchService {
         for target in self.resolve(scope).await? {
             let found = self.inner.metastore.manifest_of(&target, &scope.expand, staleness).await?;
             let Some(manifest) = found else { continue };
+            if has_fleeting_fields(&manifest.config.mapping) {
+                return Ok(None);
+            }
             out.push_str(&format!("{}@{};", target.index, state_of(&manifest)));
             if let Some(filter) = &target.filter {
                 if changes_with_time(filter) {

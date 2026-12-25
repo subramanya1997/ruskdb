@@ -30,7 +30,9 @@ use crate::leaf::{self, CountPlan, Known, LeafRequest, LeafResponse, Limits, Sep
 use crate::profile::{Profile, Times};
 use crate::query::mishap::{Abandoned, Mishap};
 use crate::query::telling::Boosted;
-use crate::query::{Built, Occasion, boosted, calls_stored_scripts, everything_scored, narrowed};
+use crate::query::{
+    Built, Occasion, boosted, calls_stored_scripts, everything_scored, has_fleeting_fields, narrowed,
+};
 use crate::ranking::{Absent, By, Held, Key, Ranking, SortValue};
 use crate::request::{Rescore, SearchRequest, Slice, TrackTotal};
 use crate::rescore::{self, Pass, Scoring};
@@ -618,6 +620,7 @@ impl SearchService {
                     && top_k == 0
                     && limits.is_none()
                     && !aggs.is_fleeting()
+                    && !has_fleeting_fields(&ctx.config.mapping)
                     && !request.profile
                     // Which words count may change with the other splits.
                     && !beside.together.is_needed() =>

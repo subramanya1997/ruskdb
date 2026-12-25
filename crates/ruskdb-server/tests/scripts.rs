@@ -150,6 +150,21 @@ async fn scripts_update_documents() {
     assert_eq!((status, answer), (200, expected));
     let (_, answer) = api.post("/stock/_update/3", json!({ "script": "ctx.op = 'delete'" })).await;
     assert_eq!((&answer["result"], api.source("3").await), (&json!("deleted"), Value::Null));
+    // Of one that goes, only what is picked of it is told.
+    for (wanted, source) in [
+        (json!(false), Value::Null),
+        (json!(true), Value::Null),
+        (json!("left"), json!({ "left": 9 })),
+        (json!(["none"]), json!({})),
+        (json!({ "excludes": ["left"] }), json!({ "sold": 1 })),
+    ] {
+        api.put("/stock/_doc/3", json!({ "left": 10, "sold": 1 })).await;
+        let gone = json!({ "script": "ctx._source.left--; ctx.op = 'delete'", "_source": wanted });
+        let (_, answer) = api.post("/stock/_update/3", gone).await;
+        let found = if wanted == json!(false) { Value::Null } else { json!(true) };
+        assert_eq!((&answer["result"], &answer["get"]["found"]), (&json!("deleted"), &found), "{wanted}");
+        assert_eq!(answer["get"]["_source"], source, "{wanted}");
+    }
 
     // What a script threw is told, and nothing has been changed.
     for (script, reason, line) in [

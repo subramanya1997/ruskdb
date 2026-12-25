@@ -313,9 +313,10 @@ impl Fuzziness {
         }
     }
 
-    /// Edits allowed for one word.
+    /// Edits allowed for one word. Nothing is near one without letters.
     pub fn edits(self, word: &str) -> u8 {
         match self {
+            _ if word.is_empty() => 0,
             Self::Exact => 0,
             Self::Fixed(edits) => edits,
             Self::Auto(low, high) => match word.chars().count() {

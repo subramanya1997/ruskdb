@@ -705,8 +705,11 @@ impl Written {
             |source| Updated { seq_no: Some(seq_no), primary_term: Some(primary_term), found: true, source };
         let get = match item.outcome {
             Outcome::Declined => Some(Updated::default()),
-            // Only an update asks for something in return.
-            Outcome::Deleted if source.is_wanted() => Some(updated(None)),
+            // Only an update asks for something in return. All of the document
+            // is not told once it is gone, but what is picked of it is.
+            Outcome::Deleted if source.is_wanted() => {
+                Some(updated(left.filter(|_| matches!(source, Source::Fields(_)))))
+            }
             _ => left.map(|left| updated(Some(left))),
         };
         let written = Self {

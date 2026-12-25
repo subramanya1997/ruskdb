@@ -25,6 +25,8 @@ pub struct Registry {
     limits: GramLimits,
     /// Set when there is no index.
     global: bool,
+    /// See [`of_older`](Self::of_older).
+    drops_empty: bool,
 }
 
 /// An analyzer put together for one request: names or definitions.
@@ -105,7 +107,18 @@ fn named_or_inline(def: &Value, key: &str) -> Vec<Value> {
 impl Registry {
     /// Builds every analyzer and normalizer the settings define.
     pub fn new(config: &AnalysisConfig) -> Result<Self> {
-        let mut registry = Self { config: config.clone(), ..Self::empty(false, false) };
+        Self::building(config, false)
+    }
+
+    /// The same for an index of an older format. Those do not have the words
+    /// that a filter has taken every letter from, so they are not to be looked
+    /// for either.
+    pub fn of_older(config: &AnalysisConfig) -> Result<Self> {
+        Self::building(config, true)
+    }
+
+    fn building(config: &AnalysisConfig, drops_empty: bool) -> Result<Self> {
+        let mut registry = Self { config: config.clone(), drops_empty, ..Self::empty(false, false) };
         registry.define_all()?;
         Ok(registry)
     }
@@ -149,7 +162,8 @@ impl Registry {
     fn empty(strict: bool, global: bool) -> Self {
         let config = AnalysisConfig::default();
         let limits = GramLimits::default();
-        Self { config, built: BTreeMap::new(), normalizers: BTreeMap::new(), strict, limits, global }
+        let (built, normalizers) = (BTreeMap::new(), BTreeMap::new());
+        Self { config, built, normalizers, strict, limits, global, drops_empty: false }
     }
 
     fn define_all(&mut self) -> Result<()> {
@@ -304,7 +318,7 @@ impl Registry {
             true => 0,
             false => Options::new(Some(def)).number("position_increment_gap", VALUE_GAP)?,
         };
-        Ok(finish(parts, steps, &synonym_rules, gap))
+        Ok(finish(parts, steps, &synonym_rules, gap, self.drops_empty))
     }
 
     /// Puts an analyzer together from the parts a request names or defines.
@@ -332,7 +346,7 @@ impl Registry {
             }
             parts.filters.push(Named { name, part: Arc::new(part) });
         }
-        Ok(finish(parts, Vec::new(), &[], VALUE_GAP))
+        Ok(finish(parts, Vec::new(), &[], VALUE_GAP, self.drops_empty))
     }
 
     /// The name and the definition of a part of a request.
@@ -412,6 +426,7 @@ fn finish(
     mut steps: Vec<Value>,
     synonym_rules: &[synonyms::Rule],
     value_gap: usize,
+    drops_empty: bool,
 ) -> Analyzer {
     let mut indexed: Vec<Arc<Filter>> = parts
         .filters
@@ -439,6 +454,7 @@ fn finish(
         identity,
         value_gap,
         custom: true,
+        drops_empty,
     };
     if !synonym_rules.is_empty() {
         let plain = Analyzer(Arc::new(inner));
