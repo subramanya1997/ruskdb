@@ -11,7 +11,8 @@ use ruskdb_split::{DocMapper, MappedField, Scalar, ip_text, parse_ip};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::geo::Distance;
+use crate::geo::Measure;
+use crate::query::mishap::Mishap;
 use crate::query::{Occasion, QueryBuilder, on_shard};
 use crate::request::{Missing, Mode, NumericType, ScriptKind, SortDistance, SortKey, SortScript};
 use crate::response::single;
@@ -227,7 +228,7 @@ pub(crate) enum By {
     /// What a script says.
     Script(Ready),
     /// How far away the points of a column are.
-    Distance(Distance),
+    Distance(Measure),
     /// A field this index does not have.
     Nothing,
 }
@@ -306,7 +307,7 @@ impl Key {
             return Ok(plain(By::Script(ready), held));
         }
         if let Some(asked) = &key.distance {
-            let by = distance(asked, mapper, index, &key.field)?;
+            let by = distance(asked, mapper, index, &key.field, &occasion.mishap)?;
             // A document without a point is infinitely far away.
             let absent = match key.descending {
                 true => Absent::As(SortValue::Double(f64::INFINITY)),
@@ -579,7 +580,13 @@ impl Key {
     }
 }
 
-fn distance(asked: &SortDistance, mapper: &DocMapper, index: &str, name: &str) -> Result<By> {
+fn distance(
+    asked: &SortDistance,
+    mapper: &DocMapper,
+    index: &str,
+    name: &str,
+    mishap: &Mishap,
+) -> Result<By> {
     let illegal = |reason: String| on_shard(Problem::bad("illegal_argument_exception", reason));
     match mapper.mapped(name) {
         None if asked.ignores_unmapped => Ok(By::Nothing),
@@ -589,7 +596,7 @@ fn distance(asked: &SortDistance, mapper: &DocMapper, index: &str, name: &str) -
             field.kind.name()
         ))),
         Some(field) if !field.fast => Err(no_column(mapper, index, name)),
-        Some(_) => Ok(By::Distance(asked.distance.clone())),
+        Some(_) => Ok(By::Distance(Measure { distance: asked.distance.clone(), mishap: mishap.clone() })),
     }
 }
 

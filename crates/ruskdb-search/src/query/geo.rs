@@ -130,7 +130,10 @@ impl Building<'_> {
         text: String,
     ) -> Result<Box<dyn Query>> {
         let query: Box<dyn Query> = match field {
-            Some(field) => Box::new(WithinQuery::new(&field.name, field.cells, area, text)),
+            Some(field) => {
+                let mishap = self.occasion.mishap.clone();
+                Box::new(WithinQuery::new(&field.name, field.cells, area, text, mishap))
+            }
             None => Box::new(EmptyQuery),
         };
         self.finish(options, query)

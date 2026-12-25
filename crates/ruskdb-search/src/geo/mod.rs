@@ -5,7 +5,7 @@ mod distances;
 mod options;
 mod within;
 
-pub(crate) use self::distances::{Distance, Distances, Nearest};
+pub(crate) use self::distances::{Distance, Distances, Measure, Nearest};
 pub(crate) use self::options::{
     Beyond, around, asked_point, invalid, is_plane, no_point, off_the_earth, unit,
 };

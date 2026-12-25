@@ -24,6 +24,8 @@ use tantivy::{DocId, DocSet, InvertedIndexReader, Score, SeekDangerResult, Segme
 use tantivy_common::{BitSet, HasLen};
 
 use crate::query::constant::no_match;
+use crate::query::mishap::Mishap;
+use crate::turn::Pace;
 
 /// What things cost, in nanoseconds. Only how they compare matters.
 mod cost {
@@ -48,11 +50,12 @@ pub(crate) struct WithinQuery {
     area: Arc<Area>,
     /// In words.
     text: Arc<str>,
+    mishap: Mishap,
 }
 
 impl WithinQuery {
-    pub fn new(column: &str, cells: Option<Field>, area: Area, text: String) -> Self {
-        Self { column: column.into(), cells, area: Arc::new(area), text: text.into() }
+    pub fn new(column: &str, cells: Option<Field>, area: Area, text: String, mishap: Mishap) -> Self {
+        Self { column: column.into(), cells, area: Arc::new(area), text: text.into(), mishap }
     }
 
     pub fn text(&self) -> &str {
@@ -82,7 +85,18 @@ impl WithinQuery {
             Some(plan) => (plan.docs.min(end), (plan.cost / cost::CHECK) as u32),
             None => (end, 0),
         };
-        Ok(Some(Docs { area: self.area.clone(), points, end, plan, docs, patience, doc: 0, found: None }))
+        Ok(Some(Docs {
+            area: self.area.clone(),
+            points,
+            end,
+            plan,
+            docs,
+            patience,
+            doc: 0,
+            found: None,
+            mishap: self.mishap.clone(),
+            pace: Pace::new(),
+        }))
     }
 }
 
@@ -181,7 +195,13 @@ impl Plan {
     }
 
     /// `None` if this turns out to be more work than looking at every point.
-    fn docs(&self, area: &Area, points: &Points, end: DocId) -> std::io::Result<Option<Found>> {
+    fn docs(
+        &self,
+        area: &Area,
+        points: &Points,
+        end: DocId,
+        mut is_over: impl FnMut() -> bool,
+    ) -> std::io::Result<Option<Found>> {
         let limit = u64::from(end) * cost::NEXT;
         let key = |cell: u64| Term::from_field_u64(self.field, cell);
         let mut cells: Vec<(TermInfo, bool)> = Vec::new();
@@ -201,7 +221,7 @@ impl Plan {
                     spent += docs * if lies == Lies::Inside { cost::DOC } else { cost::CHECK };
                     cells.push((words.value().clone(), lies == Lies::Inside));
                 }
-                if spent > limit {
+                if spent > limit || is_over() {
                     return Ok(None);
                 }
             }
@@ -212,7 +232,7 @@ impl Plan {
         let mut few = Vec::new();
         for (cell, is_inside) in cells {
             let mut docs = self.index.read_block_postings_from_terminfo(&cell, IndexRecordOption::Basic)?;
-            while !docs.docs().is_empty() {
+            while !docs.docs().is_empty() && !is_over() {
                 let mut block = docs.docs();
                 if !is_inside {
                     few.clear();
@@ -278,6 +298,8 @@ struct Docs {
     patience: u32,
     doc: DocId,
     found: Option<Found>,
+    mishap: Mishap,
+    pace: Pace,
 }
 
 impl Docs {
@@ -287,10 +309,16 @@ impl Docs {
             self.doc = TERMINATED;
             return TERMINATED;
         }
-        let Self { area, points, end, plan, found, .. } = self;
+        let Self { area, points, end, plan, found, mishap, pace, .. } = self;
+        // A look at a point may take long if a polygon has many corners.
+        let mut is_over = || {
+            pace.step(mishap);
+            mishap.is_set()
+        };
         let found = found.get_or_insert_with(|| {
             // Without the index there still are the points.
-            let by_cells = plan.take().and_then(|plan| plan.docs(area, points, *end).ok().flatten());
+            let by_cells =
+                plan.take().and_then(|plan| plan.docs(area, points, *end, &mut is_over).ok().flatten());
             by_cells.unwrap_or(Found::Next { docs: Vec::new(), at: 0, next: 0, stretch: FIRST_STRETCH })
         });
         self.doc = match found {
@@ -316,12 +344,15 @@ impl Docs {
                     break *doc;
                 }
                 let from = first.max(*next);
-                if from >= *end {
+                if from >= *end || is_over() {
                     break TERMINATED;
                 }
+                if first > *next {
+                    // They are not asked for one after another.
+                    *stretch = FIRST_STRETCH;
+                }
                 *next = from.saturating_add(*stretch).min(*end);
-                // Far ahead, they are not asked for one after another.
-                *stretch = if first > from { FIRST_STRETCH } else { (*stretch * 2).min(LONGEST_STRETCH) };
+                *stretch = (*stretch * 2).min(LONGEST_STRETCH);
                 (*at, _) = (0, docs.clear());
                 points.column.get_docids_for_value_range(area.latitudes(), from..*next, docs);
                 docs.dedup();
@@ -345,7 +376,8 @@ impl DocSet for Docs {
     }
 
     fn seek_danger(&mut self, target: DocId) -> SeekDangerResult {
-        if target >= self.end {
+        self.pace.step(&self.mishap);
+        if target >= self.end || self.mishap.is_set() {
             self.doc = TERMINATED;
             return SeekDangerResult::SeekLowerBound(TERMINATED);
         }
@@ -498,7 +530,7 @@ mod tests {
             }
             some += usize::from(!wanted.is_empty());
             for cells in [Some(cells), None] {
-                let query = WithinQuery::new("p", cells, area.clone(), String::new());
+                let query = WithinQuery::new("p", cells, area.clone(), String::new(), Mishap::default());
                 assert_eq!(found(&searcher, &query), wanted, "{area:?} {cells:?}");
                 let count = Query::count(&query, &searcher).unwrap();
                 assert_eq!(count, wanted.len());

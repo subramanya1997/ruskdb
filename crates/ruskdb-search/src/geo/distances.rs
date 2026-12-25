@@ -1,10 +1,14 @@
 //! How far documents are from somewhere.
 
+use std::sync::Mutex;
+
 use ruskdb_geo::{Area, Origin, Point, plane_distance};
 use tantivy::columnar::{Cardinality, Column};
 use tantivy::{DocId, SegmentReader};
 
+use crate::query::mishap::Mishap;
 use crate::request::Mode;
+use crate::turn::Pace;
 
 /// Places to measure the points of a field from.
 #[derive(Debug, Clone, PartialEq)]
@@ -23,6 +27,19 @@ impl Distance {
     }
 }
 
+/// The same, for a search that may be over before all are measured.
+#[derive(Debug, Clone)]
+pub(crate) struct Measure {
+    pub distance: Distance,
+    pub mishap: Mishap,
+}
+
+impl PartialEq for Measure {
+    fn eq(&self, other: &Self) -> bool {
+        self.distance == other.distance
+    }
+}
+
 /// The distances of the documents of a segment.
 pub(crate) struct Distances {
     column: Column<i64>,
@@ -32,6 +49,9 @@ pub(crate) struct Distances {
     unit: f64,
     /// Which of several distances counts.
     mode: Mode,
+    mishap: Mishap,
+    /// Used by one thread at a time.
+    pace: Mutex<Pace>,
 }
 
 impl Distances {
@@ -41,10 +61,11 @@ impl Distances {
     pub fn open(
         segment: &SegmentReader,
         column: &str,
-        asked: &Distance,
+        asked: &Measure,
         mode: Mode,
     ) -> tantivy::Result<Option<Self>> {
         let Some(column) = segment.fast_fields().column_opt::<i64>(column)? else { return Ok(None) };
+        let Measure { distance: asked, mishap } = asked;
         Ok(Some(Self {
             is_multi: column.get_cardinality() == Cardinality::Multivalued,
             column,
@@ -52,6 +73,8 @@ impl Distances {
             is_plane: asked.is_plane,
             unit: asked.unit,
             mode,
+            mishap: mishap.clone(),
+            pace: Mutex::new(Pace::new()),
         }))
     }
 
@@ -77,6 +100,13 @@ impl Distances {
     }
 
     fn of_several(&self, doc: DocId) -> Option<f64> {
+        // A hundred places and as many points are ten thousand distances.
+        if let Ok(mut pace) = self.pace.lock() {
+            pace.step(&self.mishap);
+        }
+        if self.mishap.is_set() {
+            return None;
+        }
         let points = self.column.values_for_doc(doc);
         let each = points.flat_map(|held| self.origins.iter().map(move |origin| self.between(origin, held)));
         match self.mode {
