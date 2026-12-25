@@ -30,7 +30,6 @@ use crate::knn::{Read, VectorReader};
 use crate::query::mishap::Mishap;
 use crate::ranking::{Held, no_fielddata};
 use crate::texts::Texts;
-use crate::turn::Pace;
 
 /// Blocks of stored documents a script has at hand.
 const STORE_BLOCKS: usize = 2;
@@ -173,7 +172,6 @@ pub(super) struct Documents {
     left_out: RefCell<HashMap<Box<str>, Option<VectorReader>>>,
     store: OnceCell<StoreReader>,
     given: RefCell<Given>,
-    pace: RefCell<Pace>,
 }
 
 /// `values` in ascending order. Most documents have one.
@@ -214,8 +212,18 @@ impl Documents {
         chain: Chain,
     ) -> Self {
         let (named, left_out, store) = (RefCell::default(), RefCell::default(), OnceCell::new());
-        let (given, pace) = (RefCell::default(), RefCell::new(Pace::new()));
-        Self { fields, segment, splits, has_source, mishap, chain, named, left_out, store, given, pace }
+        Self {
+            fields,
+            segment,
+            splits,
+            has_source,
+            mishap,
+            chain,
+            named,
+            left_out,
+            store,
+            given: RefCell::default(),
+        }
     }
 
     /// What cannot be read is not the fault of the script.
@@ -292,8 +300,13 @@ impl Documents {
         Ok(vector.map(|vector| vector.numbers))
     }
 
+    /// None if there are no documents. One may take as long to read as
+    /// thousands of others, so this looks at the time before each.
     fn document(&self, doc: DocId) -> Result<Option<TantivyDocument>, String> {
         let Some(segment) = &self.segment else { return Ok(None) };
+        if self.mishap.is_due() {
+            return Err(OVER.into());
+        }
         let store = match self.store.get() {
             Some(store) => store,
             None => {
@@ -310,11 +323,6 @@ impl Documents {
         let mut given = self.given.borrow_mut();
         if let Some(values) = given.of(doc, field) {
             return Ok(values);
-        }
-        // Sources may be long, so this looks at the time.
-        self.pace.borrow_mut().step(&self.mishap);
-        if self.mishap.is_set() {
-            return Err(OVER.into());
         }
         let Some(stored) = self.document(doc)? else { return Ok(Rc::default()) };
         given.read(doc, &stored, &self.fields);

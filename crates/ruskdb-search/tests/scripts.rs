@@ -572,3 +572,38 @@ async fn reading_sources_ends_with_the_time_for_a_search() {
     assert!(cluster.search("long", body).await.unwrap().timed_out);
     assert!(began.elapsed() < all, "{:?} of {all:?}", began.elapsed());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sources_that_become_long_do_not_hide_the_time() {
+    let cluster = TestCluster::new();
+    let fields = json!({ "n": { "type": "long", "doc_values": false } });
+    let config =
+        json!({ "name": "uneven", "format": 3, "mapping": { "dynamic": false, "properties": fields } });
+    cluster.create_index(serde_json::from_value::<IndexConfig>(config).unwrap()).await;
+    let numbers: Vec<u32> = (0..40_000).collect();
+    let short = (0..6_000).map(|n| json!({ "n": n }));
+    let long = (0..40).map(|n| json!({ "n": n, "more": numbers }));
+    cluster.ingest_docs("uneven", &short.chain(long).collect::<Vec<_>>()).await.unwrap();
+
+    let ends_after = async |timeout: Option<Duration>| {
+        let mut body = json!({ "size": 0, "query": { "script": { "script": "field('n').get(0) < 0" } } });
+        if let Some(timeout) = timeout {
+            body["timeout"] = format!("{}ms", timeout.as_millis()).into();
+        }
+        let began = Instant::now();
+        let found = cluster.search("uneven", body).await.unwrap();
+        assert_eq!(found.timed_out, timeout.is_some());
+        began.elapsed()
+    };
+    // Other programs may take the machine for a while.
+    let mut took = Vec::new();
+    for _ in 0..5 {
+        let all = ends_after(None).await;
+        let half = ends_after(Some(all / 2)).await;
+        if half < all * 3 / 4 {
+            return;
+        }
+        took.push((half, all));
+    }
+    panic!("{took:?}");
+}

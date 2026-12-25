@@ -204,7 +204,8 @@ impl Reader {
             }
             From::Source(source) => {
                 source.pace.step(&self.mishap);
-                if self.mishap.is_set() {
+                // Any source may take longer than all before it.
+                if self.mishap.is_due() {
                     return None;
                 }
                 let found = source.values(doc, &self.reading);
