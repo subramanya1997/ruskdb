@@ -17,7 +17,7 @@ mod vectors;
 mod vocabulary;
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -101,6 +101,8 @@ impl Default for SearchConfig {
 }
 
 pub(crate) struct QueryContext {
+    /// Another one each time a mapping or a setting has changed.
+    pub number: u64,
     pub config: IndexConfig,
     pub builder: QueryBuilder,
     /// The fields whose values are copied to another, by that one.
@@ -111,6 +113,8 @@ pub(crate) struct QueryContext {
 
 impl QueryContext {
     fn new(config: &IndexConfig) -> Result<Self> {
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        let number = LAST.fetch_add(1, Relaxed);
         let mut copies: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for leaf in config.mapping.leaves() {
             let targets = leaf.field.options.get("copy_to").and_then(Value::as_array);
@@ -124,7 +128,7 @@ impl QueryContext {
             Some(_) => long.map(|leaf| leaf.path).collect(),
             None => Vec::new(),
         };
-        Ok(Self { config: config.clone(), builder, copies, long_fields })
+        Ok(Self { number, config: config.clone(), builder, copies, long_fields })
     }
 
     /// A setting of the index that is a number, which may be given as text.

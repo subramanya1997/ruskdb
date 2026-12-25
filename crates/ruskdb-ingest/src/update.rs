@@ -542,6 +542,14 @@ fn violated(condition: Condition, now: Option<&Now<'_>>, deleted_version: Option
             let too_high = current > version || current == version && !or_equal;
             too_high.then(|| format!("current version [{current}] is {how} the one provided [{version}]"))
         }
+        Condition::Current(version) => match now {
+            None => Some(format!("document does not exist (expected version [{version}])")),
+            Some(now) if now.version == version => None,
+            Some(now) => Some(format!(
+                "current version [{}] is different than the one provided [{version}]",
+                now.version
+            )),
+        },
     }
 }
 
@@ -610,6 +618,28 @@ fn what_next(
         },
         _ => Ok(Next::Written(source.to_string(), outcome)),
     }
+}
+
+/// The same once the document has been given its finish.
+fn finished(
+    context: &Context<'_>,
+    id: &str,
+    step: &Step,
+    update: &Update,
+    now: Option<&Now<'_>>,
+    next: Next,
+) -> Result<Next> {
+    let (raw, outcome, finish) = match (next, &update.finish) {
+        (Next::Written(raw, outcome), Some(finish)) => (raw, outcome, finish),
+        (next, _) => return Ok(next),
+    };
+    let routing = routing_after(update, &step.inputs[step.input], now);
+    let finished = context.limits.script_time.charge(step.waiter, || finish.0(id, routing, raw))?;
+    Ok(match finished {
+        Some(raw) => Next::Written(raw, outcome),
+        None if now.is_some() => Next::Kept,
+        None => Next::Declined,
+    })
 }
 
 /// What a search would return of a document, also if it has only just been
@@ -724,7 +754,8 @@ fn work_out(
                 }
             }
             Action::Update(update) => {
-                let next = what_next(context, &chain.id, step, update, now.as_ref());
+                let next = what_next(context, &chain.id, step, update, now.as_ref())
+                    .and_then(|next| finished(context, &chain.id, step, update, now.as_ref(), next));
                 let next = next.and_then(|next| {
                     let left = match &next {
                         Next::Kept => now.as_ref().and_then(|now| now.raw.as_deref()),

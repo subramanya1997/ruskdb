@@ -1,7 +1,7 @@
 //! JSON documents to what is indexed of them.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use ruskdb_common::{
     Dynamic, Error, FieldMapping, FieldType, IndexConfig, KeptSource, Kind, METADATA, Mapping, Problem,
@@ -9,6 +9,7 @@ use ruskdb_common::{
 };
 use ruskdb_geo::{Point, geohash, is_point_list};
 use serde_json::{Map, Value};
+use tantivy::schema::{Field, Value as _};
 use tantivy::{DateTime, TantivyDocument};
 
 use crate::flattened::{Found, Keyed, MOST_WITH_KEYS, each_value};
@@ -120,6 +121,8 @@ struct Draft<'a> {
     times: Option<(i64, i64)>,
     /// How many values each field has got.
     counts: Vec<u32>,
+    /// The words of keyword fields with several, so that each comes once.
+    words: HashSet<(Field, Box<str>)>,
     vectors: Vec<DocVector>,
     ignored: BTreeSet<Cow<'a, str>>,
     missing: NewFields,
@@ -132,6 +135,24 @@ struct Draft<'a> {
     apart_bytes: usize,
     /// Bytes of the values of flattened fields with their keys.
     keyed_bytes: usize,
+}
+
+impl Draft<'_> {
+    /// Whether the document has this word in a keyword field already, which
+    /// has got so many so far. A second time it would not say anything new,
+    /// but make the field seem longer.
+    fn repeats(&mut self, field: Field, word: &str, had: u32) -> bool {
+        if had == 0 {
+            return false;
+        }
+        if had == 1
+            && let Some(first) = self.doc.get_first(field).and_then(|value| value.as_str())
+        {
+            let first = first.into();
+            self.words.insert((field, first));
+        }
+        !self.words.insert((field, word.into()))
+    }
 }
 
 /// Bytes of the values of a document that are held apart. A long text can be
@@ -358,6 +379,7 @@ impl DocMapper {
             doc: TantivyDocument::new(),
             times: None,
             counts: vec![0; self.fields.len()],
+            words: HashSet::new(),
             vectors: Vec::new(),
             ignored: BTreeSet::new(),
             missing: NewFields::new(),
@@ -560,7 +582,12 @@ impl DocMapper {
             if keyed.len() > MAX_WORD {
                 return refuse(too_long(&with_keys.name, &keyed));
             }
-            draft.doc.add_text(field.field, &word);
+            if draft.repeats(with_keys.field, &keyed, draft.counts[number]) {
+                return Ok(());
+            }
+            if !draft.repeats(field.field, &word, draft.counts[number]) {
+                draft.doc.add_text(field.field, &word);
+            }
             draft.doc.add_text(with_keys.field, &keyed);
             draft.counts[number] += 1;
             draft.keyed_bytes += keyed.len();
@@ -740,6 +767,13 @@ impl DocMapper {
             {
                 let why = too_long(&mapped.name, word);
                 return Err(unreadable(&mapped.name, mapped.kind, draft.id, value, why));
+            }
+            if self.tree.exact
+                && mapped.field_type == FieldType::Keyword
+                && !mapped.kept
+                && draft.repeats(field, word, draft.counts[number])
+            {
+                return Ok(());
             }
             draft.doc.add_text(field, word);
             draft.counts[number] += 1;

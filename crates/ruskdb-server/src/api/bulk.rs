@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::body::Bytes;
@@ -14,13 +14,14 @@ use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 
 use super::ApiResult;
-use super::conditions::validation_failed;
-use super::documents::{Params, Source, Telling, Written, add_options, forces_refresh};
+use super::conditions::{check_pipeline, validation_failed};
+use super::documents::{Params, Source, Telling, Written, add_options, forces_refresh, no_id};
 use super::options::strict_flag;
 use super::scripts;
 use super::update_body::{UpdateBody, parse_update};
 use crate::Node;
 use crate::auth::MayCreate;
+use crate::pipelines::{Arrived, End, Own, Plan, Sent};
 use crate::streams::{Goal, admit};
 
 /// One parsed bulk action, or why it could not be accepted.
@@ -30,6 +31,12 @@ struct Item {
     goal: Goal,
     /// How much to return of the document an update leaves.
     source: Source,
+    /// The one to run over the document, in place of that of its index.
+    pipeline: Option<String>,
+    /// Whether to say which pipelines ran.
+    tells_pipelines: bool,
+    /// Those that ran.
+    executed: Vec<String>,
     /// Taken when the document is handed to its index.
     input: Option<Result<DocInput, Written>>,
 }
@@ -140,8 +147,10 @@ fn parse_bulk(
     default_index: Option<&str>,
     source: Option<Source>,
     goal: Goal,
-    routing: Option<&String>,
+    params: &Params,
 ) -> Result<Vec<Item>, Error> {
+    let routing = params.get("routing");
+    let tells_pipelines = strict_flag(params, "list_executed_pipelines")?.unwrap_or(false);
     let mut actions = Vec::new();
     let mut problems = Vec::new();
     let mut lines = body.lines().enumerate();
@@ -210,12 +219,26 @@ fn parse_bulk(
             Ok(()) => (Ok(input), source),
             Err(error) => (Err(Written::failed(index.clone(), id, &error)), Source::Nothing),
         };
+        let pipeline = option("pipeline").or_else(|| params.get("pipeline").cloned());
+        if op != "delete" {
+            check_pipeline(pipeline.as_deref(), &mut problems);
+        }
         let flag = |name: &str, usual| meta.get(name).and_then(Value::as_bool).unwrap_or(usual);
         let goal = Goal {
             require_alias: flag("require_alias", goal.require_alias),
             require_data_stream: flag("require_data_stream", goal.require_data_stream),
         };
-        actions.push(Item { op, index, goal, source, input: Some(input) });
+        let tells_pipelines = flag("list_executed_pipelines", tells_pipelines);
+        actions.push(Item {
+            op,
+            index,
+            goal,
+            source,
+            pipeline,
+            tells_pipelines,
+            executed: Vec::new(),
+            input: Some(input),
+        });
     }
     // Unless its options contradict each other: then nothing is done, before
     // something is done that was not meant.
@@ -228,9 +251,71 @@ fn parse_bulk(
 #[derive(Serialize)]
 pub(super) struct BulkResponse {
     took: u64,
+    /// The part of it that went into pipelines, if there were any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ingest_took: Option<u64>,
     errors: bool,
     /// Each under the name of its action.
     items: Vec<HashMap<&'static str, Written>>,
+}
+
+/// Documents by the names they are to be written to, with their places in the
+/// request.
+type ByName = HashMap<(String, Goal), Vec<(usize, DocInput)>>;
+
+/// Runs the pipelines that the request names, or that the indexes have. Also
+/// says how long that took, if there were any.
+async fn through_pipelines(
+    node: &Node,
+    by_name: ByName,
+    actions: &mut [Item],
+    outcomes: &mut [Option<Written>],
+) -> Result<(ByName, Option<Duration>), Error> {
+    let mut own = HashMap::new();
+    for ((name, _), docs) in &by_name {
+        if !own.contains_key(name) && docs.iter().any(|(_, doc)| doc.action != Action::Delete) {
+            own.insert(name.clone(), node.own_pipelines(name).await);
+        }
+    }
+    let has_none = |own: &Result<Own, Error>| own.as_ref().is_ok_and(|own| *own == Own::default());
+    if own.values().all(has_none) && actions.iter().all(|action| action.pipeline.is_none()) {
+        return Ok((by_name, None));
+    }
+    let started = Instant::now();
+    let docs = by_name.into_iter().flat_map(|((name, goal), docs)| {
+        docs.into_iter().map(move |(position, doc)| (position, goal, name.clone(), doc))
+    });
+    let mut docs: Vec<_> = docs.collect();
+    docs.sort_unstable_by_key(|(position, ..)| *position);
+    let (mut places, mut sent) = (Vec::with_capacity(docs.len()), Vec::with_capacity(docs.len()));
+    for (position, goal, name, input) in docs {
+        let plan = match own.get(&name) {
+            None => Plan::default(),
+            Some(Ok(own)) => own.plan(actions[position].pipeline.as_deref(), &input),
+            Some(Err(error)) => {
+                outcomes[position] = Some(Written::failed(name, input.id, error));
+                continue;
+            }
+        };
+        places.push((position, goal));
+        sent.push(Sent { name, input, plan });
+    }
+    let mut by_name = ByName::new();
+    for ((position, goal), document) in places.into_iter().zip(node.through_pipelines(sent).await?) {
+        let Arrived { name, input, executed, end } = document;
+        let id = input.id.clone();
+        match end {
+            End::Write => {
+                actions[position].executed = executed;
+                by_name.entry((name, goal)).or_default().push((position, input));
+            }
+            End::Drop => outcomes[position] = Some(Written::dropped_item(name, id, &input.action)),
+            End::Fail(error) => {
+                outcomes[position] = Some(Written::failed(name, id.or_else(|| Some(no_id())), &error));
+            }
+        }
+    }
+    Ok((by_name, Some(started.elapsed())))
 }
 
 async fn run_bulk(
@@ -250,14 +335,13 @@ async fn run_bulk(
         require_alias: strict_flag(params, "require_alias")?.unwrap_or(false),
         require_data_stream: strict_flag(params, "require_data_stream")?.unwrap_or(false),
     };
-    let mut actions =
-        parse_bulk(body, default_index, Source::from_params(params)?, goal, params.get("routing"))?;
+    let mut actions = parse_bulk(body, default_index, Source::from_params(params)?, goal, params)?;
     scripts::supply(node, actions.iter_mut().filter_map(|action| action.input.as_mut()?.as_mut().ok()))
         .await?;
 
     // Group documents by index, remembering where each came from.
     let mut outcomes: Vec<Option<Written>> = (0..actions.len()).map(|_| None).collect();
-    let mut by_name: HashMap<(String, Goal), Vec<(usize, DocInput)>> = HashMap::new();
+    let mut by_name = ByName::new();
     for (position, action) in actions.iter_mut().enumerate() {
         let name = || (action.index.clone(), action.goal);
         match action.input.take() {
@@ -266,6 +350,7 @@ async fn run_bulk(
             None => {}
         }
     }
+    let (by_name, in_pipelines) = through_pipelines(node, by_name, &mut actions, &mut outcomes).await?;
     let mut by_index: HashMap<String, Vec<(usize, DocInput)>> = HashMap::new();
     for ((name, goal), mut docs) in by_name {
         let creates = may_create.0 && docs.iter().any(|(_, doc)| doc.action != Action::Delete);
@@ -312,7 +397,15 @@ async fn run_bulk(
                 let telling = Telling::of(node, &index, forced_refresh);
                 for (position, item) in positions.into_iter().zip(items) {
                     let source = &actions[position].source;
-                    outcomes[position] = Some(Written::item(index.clone(), item, source, telling));
+                    let mut written = Written::item(index.clone(), item, source, telling);
+                    let action = &mut actions[position];
+                    if action.tells_pipelines
+                        && matches!(action.op, "index" | "create")
+                        && written.error.is_none()
+                    {
+                        written.executed_pipelines = Some(std::mem::take(&mut action.executed));
+                    }
+                    outcomes[position] = Some(written);
                 }
             }
             Err(error) => {
@@ -332,6 +425,7 @@ async fn run_bulk(
         .collect();
     Ok(Json(BulkResponse {
         took: started.elapsed().as_millis() as u64,
+        ingest_took: in_pipelines.map(|time| time.as_millis() as u64),
         errors: items.iter().any(|(_, item)| item.error.is_some()),
         items: items.into_iter().map(|item| HashMap::from([item])).collect(),
     }))

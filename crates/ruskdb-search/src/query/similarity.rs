@@ -8,6 +8,7 @@
 
 use std::sync::{Arc, LazyLock};
 
+use ruskdb_split::without_keys;
 use tantivy::columnar::ColumnIndex;
 use tantivy::columnar::column_index::MultiValueIndex;
 use tantivy::fieldnorm::FieldNormReader;
@@ -52,8 +53,8 @@ impl<'a> FieldStats<'a> {
             }),
         };
         let tokens = match docs {
-            // Without lengths every document is of average length.
-            Some(docs) if !entry.has_fieldnorms() => docs,
+            // Numbers count each document once.
+            Some(docs) if !entry.field_type().is_str() => docs,
             _ => inner.total_num_tokens(field)?,
         };
         let docs = match docs {
@@ -68,9 +69,11 @@ impl<'a> FieldStats<'a> {
         idf(doc_freq, self.docs)
     }
 
-    /// The average length of the field.
+    /// The average length of the field. Where no lengths are recorded each
+    /// document counts as one word long, however many values it has, but they
+    /// do count here.
     pub fn average(&self) -> Score {
-        self.tokens as Score / self.docs.max(1) as Score
+        self.tokens.max(1) as Score / self.docs.max(1) as Score
     }
 }
 
@@ -97,7 +100,10 @@ pub(crate) fn documents_with_words(searcher: &Searcher, field: Field) -> tantivy
         return searcher.segment_readers().iter().map(|segment| with_length(segment, field)).sum();
     }
     match schema.get_field("_field_names") {
-        Ok(names) if !entry.is_fast() => searcher.doc_freq(&Term::from_field_text(names, entry.name())),
+        Ok(names) if !entry.is_fast() => {
+            let name = without_keys(entry.name());
+            searcher.doc_freq(&Term::from_field_text(names, name))
+        }
         _ => documents_with(searcher, field),
     }
 }
@@ -107,8 +113,10 @@ fn with_length(segment: &SegmentReader, field: Field) -> tantivy::Result<u64> {
     if let Some(known) = WITH_LENGTH.get(&key) {
         return Ok(known);
     }
-    let lengths = segment.get_fieldnorms_reader(field)?;
-    let count = (0..segment.max_doc()).filter(|doc| lengths.fieldnorm_id(*doc) > 0).count() as u64;
+    // Splits from before there was such a field have no lengths.
+    let count = segment.fieldnorms_readers().get_field(field)?.map_or(0, |lengths| {
+        (0..segment.max_doc()).filter(|doc| lengths.fieldnorm_id(*doc) > 0).count() as u64
+    });
     WITH_LENGTH.insert(key, count);
     Ok(count)
 }

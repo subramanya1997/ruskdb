@@ -105,8 +105,9 @@ impl Pipeline {
         Ok(Pipeline { id: id.to_string(), access, steps, on_failure, counters: None, room: making.room })
     }
 
-    /// Has the runs of this pipeline counted from now on.
-    pub fn counted(mut self, stats: &Stats) -> Pipeline {
+    /// Has the runs of this pipeline counted from now on. `born` tells it from
+    /// others that had its name before.
+    pub fn counted(mut self, born: u64, stats: &Stats) -> Pipeline {
         let name = |step: &Step| {
             let mut label = step.kind.to_string();
             for part in [&step.what.calls(), &step.tag].into_iter().flatten() {
@@ -114,7 +115,7 @@ impl Pipeline {
             }
             StepName { kind: step.kind, label }
         };
-        let counters = stats.counters(&self.id, self.steps.iter().map(name).collect());
+        let counters = stats.counters(&self.id, born, self.steps.iter().map(name).collect());
         for (step, (_, counter)) in self.steps.iter_mut().zip(&counters.steps) {
             step.counter = Some(counter.clone());
         }

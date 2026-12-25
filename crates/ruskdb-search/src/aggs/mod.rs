@@ -205,9 +205,4 @@ impl Bound {
     pub fn ranking(&self, number: usize) -> Option<&Ranking> {
         self.shapes.get(number)?.ranking.as_deref()
     }
-
-    /// Tells apart what decides how a split is read, besides the request.
-    pub fn reading(&self) -> String {
-        self.shapes.iter().map(|shape| format!("{:?},", shape.held)).collect()
-    }
 }

@@ -17,6 +17,7 @@ mod fields;
 mod flow;
 mod hash;
 mod lists;
+mod normalize;
 mod text;
 
 pub trait Processor: Debug + Send + Sync {
@@ -53,6 +54,7 @@ const KNOWN: &[(&str, Make)] = &[
     ("json", extract::json),
     ("kv", extract::kv),
     ("lowercase", text::lowercase),
+    ("normalize_for_stream", normalize::normalize),
     ("pipeline", flow::pipeline),
     ("remove", fields::remove),
     ("rename", fields::rename),

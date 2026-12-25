@@ -593,7 +593,8 @@ impl SearchService {
         let known_total =
             matches!(count, CountPlan::Skip).then(|| splits.iter().map(|s| s.split.num_docs).sum::<u64>());
         // Aggregations over every document of a split depend on nothing
-        // but the split and what is deleted from it: computed once, kept.
+        // but the split, what is deleted from it, and how fields are read
+        // and queries understood: computed once, kept.
         let only_split = splits.len() == 1;
         let whole_aggs: Option<String> = match (&request.aggs, &aggs) {
             (Some(json), Some(aggs))
@@ -605,7 +606,7 @@ impl SearchService {
                     // Which words count may change with the other splits.
                     && !beside.together.is_needed() =>
             {
-                Some(format!("{json}{}{}", aggs.reading(), shortcuts && only_split))
+                Some(format!("{json}{}{}", ctx.number, shortcuts && only_split))
             }
             _ => None,
         };

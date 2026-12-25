@@ -2,6 +2,9 @@
 
 use ruskdb_common::Problem;
 
+/// What a script leaves behind that has itself inside.
+pub const CIRCULAR: &str = "Iterable object is self-referencing itself (source document)";
+
 pub type Result<T, E = Problem> = std::result::Result<T, E>;
 
 #[cold]
