@@ -2,6 +2,7 @@
 
 mod columns;
 mod document;
+mod features;
 mod fields;
 mod vectors;
 
@@ -33,6 +34,7 @@ use crate::top::Candidate;
 use columns::ColumnAsked;
 pub(crate) use columns::{Opened, SystemColumns, Values};
 pub(crate) use document::{Document, Held, values_at};
+pub(crate) use features::no_column;
 pub(crate) use fields::stored_values;
 use fields::{FieldPlan, StoredPlan};
 use vectors::VectorPlan;

@@ -368,6 +368,10 @@ impl Key {
                         "Field [{name}] of type [dense_vector] doesn't support sort"
                     )));
                 }
+                _ if mapper.special(&key.field).is_some() => {
+                    let kind = mapper.special(&key.field).unwrap_or(Kind::SparseVector);
+                    return Err(illegal(crate::fetch::no_column(kind)));
+                }
                 _ => {
                     return Err(query_shard(format!(
                         "No mapping found for [{}] in order to sort on",
@@ -435,6 +439,12 @@ impl Key {
 
     /// What documents are grouped by, one of each group being shown.
     pub(crate) fn of_groups(field: &str, mapper: &DocMapper) -> Result<Self> {
+        if let Some(kind) = mapper.special(field) {
+            return Err(illegal(format!(
+                "collapse is not supported for the field [{field}] of the type [{}]",
+                kind.name()
+            )));
+        }
         let Some((mapped, _)) = mapper.holder(field) else {
             return Err(illegal(format!("no mapping found for `{field}` in order to collapse on")));
         };

@@ -11,6 +11,8 @@ pub(crate) mod constant;
 pub(crate) mod constants;
 pub(crate) mod covering;
 mod dates;
+mod distance;
+mod features;
 mod flags;
 mod full_text;
 pub(crate) mod functions;
@@ -46,7 +48,9 @@ use std::ops::Bound;
 use std::sync::Arc;
 
 use ruskdb_analysis::{Analyzer, Piece};
-use ruskdb_common::{Error, FieldType, IndexConfig, MetricScripts, Part, Problem, Result, StoredScripts};
+use ruskdb_common::{
+    Error, FieldType, IndexConfig, Kind, MetricScripts, Part, Problem, Result, StoredScripts, glob,
+};
 use ruskdb_split::{DocMapper, MappedField};
 use serde_json::{Map, Value};
 use tantivy::Term;
@@ -56,10 +60,13 @@ use tantivy::tokenizer::{TextAnalyzer, TokenizerManager};
 
 pub(crate) use self::constant::{everything_scored, narrowed, no_match};
 use self::constants::{INDEX_FIELD, asks_index_name, is_constant};
+pub(crate) use self::distance::text as distance_text;
 use self::functions::Numbering;
 use self::kinds::{Shingling, is_searched_by_pattern};
 use self::mishap::Mishap;
-pub(crate) use self::options::{ON_SHARDS, Options, illegal, not_yet, on_shard, scalar_text, unreadable};
+pub(crate) use self::options::{
+    ON_SHARDS, Options, illegal, not_created, not_yet, on_shard, scalar_text, unreadable,
+};
 use self::options::{token, unfit};
 pub(crate) use self::pattern::boosted;
 use self::positions::{PositionalQuery, Shape, Wanted};
@@ -257,7 +264,9 @@ impl QueryBuilder {
 
     fn field(&self, name: &str) -> Result<(Field, FieldType)> {
         let keyed = || self.mapper.keyed(name).map(|keyed| (keyed.field.field, keyed.field.field_type));
-        match self.mapper.field(name).or_else(keyed) {
+        // Neither words nor numbers, so clauses for these do not go for it.
+        let features = || self.mapper.feature_field(name).map(|field| (field.field, FieldType::Binary));
+        match self.mapper.field(name).or_else(keyed).or_else(features) {
             Some(field) => Ok(field),
             // What looks for a word in it knows better, see `constants`.
             None if is_constant(name) => Ok((self.mapper.id_field(), FieldType::Keyword)),
@@ -279,7 +288,8 @@ impl QueryBuilder {
 
     /// Whether there is anything to search under a name.
     fn is_known(&self, name: &str) -> bool {
-        is_constant(name) || self.mapper.field(name).is_some() || self.mapper.keyed(name).is_some()
+        let own = || self.mapper.keyed(name).is_some() || self.mapper.special(name).is_some();
+        is_constant(name) || self.mapper.field(name).is_some() || own()
     }
 
     /// What holds the values of a field, or of a key of a flattened one.
@@ -336,8 +346,8 @@ impl QueryBuilder {
         for (pattern, boost) in asked {
             let by_name = !pattern.contains('*');
             if self.mapper.mapped(pattern).is_none() && self.is_known(pattern) {
-                // Fields every document has, such as `_id`, or a key of a
-                // flattened one.
+                // Fields every document has, such as `_id`, a key of a
+                // flattened one, or what is held in a way of its own.
                 out.push((pattern.to_string(), boost));
                 continue;
             }
@@ -353,6 +363,11 @@ impl QueryBuilder {
                         places.insert(&field.name, out.len());
                         out.push((field.name.clone(), boost));
                     }
+                }
+            }
+            for field in self.mapper.feature_fields().iter().filter(|_| !by_name) {
+                if field.options.kind != Kind::RankFeature && glob(pattern, &field.name) {
+                    out.push((field.name.to_string(), boost));
                 }
             }
         }
@@ -513,7 +528,9 @@ impl QueryBuilder {
                 CountPlan::Query { separate }
             }
             // Unions of terms, like `match` with several words.
-            "match_bool_prefix" => CountPlan::Query { separate: Separate::Always },
+            "match_bool_prefix" | "rank_feature" | "sparse_vector" | "weighted_tokens" => {
+                CountPlan::Query { separate: Separate::Always }
+            }
             "match_phrase" => {
                 let slop = field_and_body(body, "match_phrase", "query")
                     .ok()
@@ -759,7 +776,7 @@ pub(crate) struct Occasion {
     pub together: Arc<Together>,
     /// Where scripts find what is not in a column.
     pub splits: Splits,
-    /// What is known about its `knn` clauses.
+    /// What is known for clauses that are about all of the index.
     pub nearest: Clauses,
     /// The numbers of documents, if anything goes by them.
     pub numbering: Numbering,
@@ -815,9 +832,7 @@ const NOT_YET: &[&str] = &[
     "rule",
     "semantic",
     "shape",
-    "sparse_vector",
     "text_expansion",
-    "weighted_tokens",
 ];
 
 /// For telling what a clause that is misspelt may have meant.
@@ -827,6 +842,7 @@ const CLAUSES: &[&str] = &[
     "constant_score",
     "dense_vector",
     "dis_max",
+    "distance_feature",
     "exists",
     "function_score",
     "fuzzy",
@@ -847,13 +863,16 @@ const CLAUSES: &[&str] = &[
     "prefix",
     "query_string",
     "range",
+    "rank_feature",
     "regexp",
     "script",
     "script_score",
     "simple_query_string",
+    "sparse_vector",
     "term",
     "terms",
     "terms_set",
+    "weighted_tokens",
     "wildcard",
     "wrapper",
 ];
@@ -935,6 +954,10 @@ impl Building<'_> {
             "geo_polygon" => self.geo_polygon(body),
             "knn" => self.knn(body),
             "dense_vector" => self.dense_vector(body),
+            "sparse_vector" => self.sparse_vector(body),
+            "weighted_tokens" => self.weighted_tokens(body),
+            "rank_feature" => self.rank_feature(body),
+            "distance_feature" => self.distance_feature(body),
             "query_string" => self.query_string(body),
             "simple_query_string" => self.simple_query_string(body),
             other if NOT_YET.contains(&other) => Err(not_yet(format!("query [{other}]"))),

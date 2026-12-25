@@ -23,6 +23,7 @@ use super::same_word::SameWordQuery;
 use super::shingles::{Made, ShingledQuery};
 use super::typed_shingles::{FILLER, Shingles, Start, starts};
 use super::{Building, QueryBuilder};
+use crate::knn::refused;
 
 /// Words that may stand where one was only begun, among others whose places
 /// count.
@@ -95,6 +96,13 @@ impl QueryBuilder {
         self.shingles(name).is_some_and(|made| !made.words || several())
     }
 
+    /// The type of a field as its mapping has it.
+    pub(super) fn kind_name(&self, name: &str) -> &'static str {
+        let special = || self.mapper.special(name).map(Kind::name);
+        let kind = self.mapped(name).map(|mapped| mapped.reading().kind.name());
+        kind.or_else(special).unwrap_or("keyword")
+    }
+
     pub(super) fn part(&self, name: &str) -> Option<Part> {
         self.mapper.mapped(name).and_then(|field| field.part)
     }
@@ -122,7 +130,16 @@ impl QueryBuilder {
 impl Building<'_> {
     /// Refuses a clause on a field that nothing can be looked up in.
     pub(super) fn searchable(&self, name: &str, clause: &str) -> Result<()> {
+        let features = self.index.mapper().feature_field(name).map(|field| field.options.kind);
         match (self.index.field(name)?.1, clause) {
+            _ if features == Some(Kind::RankFeature) && clause == "term" => {
+                Err(refused("Queries on [rank_feature] fields are not supported"))
+            }
+            _ if features == Some(Kind::RankFeature) || (features.is_some() && clause == "range") => {
+                let kind = self.type_name(name);
+                Err(refused(format!("Field [{name}] of type [{kind}] does not support {clause} queries")))
+            }
+            _ if features.is_some() => Ok(()),
             (FieldType::Binary, "term") => Err(failed_to_create("Binary fields do not support searching")),
             (FieldType::Point, "term") => Err(failed_to_create(format!(
                 "Geometry fields do not support exact searching, use dedicated geometry queries instead: \

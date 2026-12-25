@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::ops::{Bound, RangeBounds};
 
-use ruskdb_common::{Error, FieldType, Kind, Part, Problem, Result};
+use ruskdb_common::{Error, FieldType, Kind, Part, Problem, Result, glob};
 use ruskdb_split::{ID_FIELD, MappedField, Scalar, ip_text, parse_ip, value_range};
 use serde_json::{Map, Value};
 use tantivy::query::{
@@ -29,6 +29,7 @@ use super::ranges::Relation;
 use super::regexp::{self, Flags};
 use super::{Building, Clauses, QueryBuilder, dates};
 use crate::fuzzy::{MAX_EXPANSIONS, Reach, ScoredFuzzyQuery};
+use crate::knn::refused;
 use crate::term::CachedTermQuery;
 
 /// More words near a typed one than anybody would want to look at.
@@ -96,7 +97,9 @@ impl QueryBuilder {
             }
             _ => {}
         }
-        let mapped = self.mapper.mapped(name).expect("others than keywords are mapped");
+        let Some(mapped) = self.mapper.mapped(name) else {
+            return Ok(Some(Term::from_field_text(field, &scalar_text(value)?)));
+        };
         let wanted = mapped.wanted(value).map_err(|why| cannot_have(name, why))?;
         Ok(wanted.map(|scalar| scalar_term(field, mapped, scalar)))
     }
@@ -170,8 +173,13 @@ impl QueryBuilder {
             let inside = |field: &str| {
                 field.strip_prefix(name).is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
             };
-            for field in self.mapper.vectors().iter().filter(|field| inside(&field.name)) {
-                let listed = Term::from_field_text(system.field_names, &field.name);
+            let vectors = self.mapper.vectors().iter().map(|field| (&field.name, Kind::DenseVector));
+            let features = self.mapper.feature_fields().iter().map(|field| (&field.name, field.options.kind));
+            for (field, kind) in vectors.chain(features).filter(|(field, _)| inside(field)) {
+                if kind == Kind::RankFeatures {
+                    return Err(refused("[rank_features] fields do not support [exists] queries"));
+                }
+                let listed = Term::from_field_text(system.field_names, field);
                 each.push(CachedTermQuery::boxed(listed, IndexRecordOption::Basic));
             }
         }
@@ -231,6 +239,9 @@ impl Building<'_> {
         }
         let (field, field_type) = self.index.field(name)?;
         self.searchable(name, "term")?;
+        if let Some(query) = self.token(name, scalar_text(value)?)? {
+            return Ok(query);
+        }
         if let Some(part) = self.index.part(name) {
             return self.exact_part(name, part, &scalar_text(value)?);
         }
@@ -297,10 +308,7 @@ impl Building<'_> {
 
     /// The type of a field as its mapping has it.
     pub(super) fn type_name<'n>(&self, name: &'n str) -> &'n str {
-        if is_constant(name) {
-            return name;
-        }
-        self.index.mapped(name).map_or("keyword", |mapped| mapped.reading().kind.name())
+        if is_constant(name) { name } else { self.index.kind_name(name) }
     }
 
     /// Values from `lower` to `upper`, on a field that holds no dates.
@@ -447,9 +455,17 @@ impl Building<'_> {
         }
         let query = if name.contains('*') {
             let mut each = Vec::new();
-            for (field, boost) in self.index.expand_fields(Some(&Value::String(name)))? {
-                let _ = boost;
+            for (field, _) in self.index.expand_fields(Some(&Value::from(&*name)))? {
                 each.push(self.index.exists(&field)?);
+            }
+            // Nothing else can be looked up in these.
+            let mapper = &self.index.mapper;
+            let vectors = mapper.vectors().iter().map(|field| &field.name[..]);
+            let single =
+                mapper.feature_fields().iter().filter(|field| field.options.kind == Kind::RankFeature);
+            for field in vectors.chain(single.map(|field| &field.name[..])).filter(|field| glob(&name, field))
+            {
+                each.push(self.index.exists(field)?);
             }
             self.index.unweighed(union(each))
         } else {
