@@ -25,7 +25,7 @@ use crate::features::{Ask, Tally};
 pub use parse::asks_lookup;
 pub(crate) use parse::{ExactClause, Lookup, lookups};
 pub(crate) use query::{NearestQuery, VectorQuery};
-pub(crate) use scan::{Best, Found, Unit, VectorReader};
+pub(crate) use scan::{Best, Found, Read, Unit, VectorReader};
 pub(crate) use sought::{Sought, refused};
 
 /// What a `knn` section or clause asks for.

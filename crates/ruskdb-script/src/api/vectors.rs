@@ -46,6 +46,21 @@ impl Elements {
     }
 }
 
+/// The vector of a document.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Own<'a> {
+    pub numbers: &'a [f32],
+    pub elements: Elements,
+    /// How long it is, if its numbers are rounded and do not say it exactly.
+    pub length: Option<f32>,
+}
+
+impl Own<'_> {
+    pub fn magnitude(&self) -> f32 {
+        self.length.unwrap_or_else(|| self.elements.magnitude(self.numbers))
+    }
+}
+
 /// What is asked about two vectors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Measure {
@@ -144,8 +159,9 @@ impl Measure {
         unsupported(format!("{} is not supported for bit vectors.", self.name()))
     }
 
-    pub fn of(self, query: &Query, own: &[f32], elements: Elements) -> Result<f64> {
-        let given = query.numbers.as_slice();
+    pub fn of(self, query: &Query, own: Own<'_>) -> Result<f64> {
+        let magnitude = || own.magnitude();
+        let (given, Own { numbers: own, elements, .. }) = (query.numbers.as_slice(), own);
         if !self.fits(given.len(), own.len(), elements) {
             return Err(wrong_length(elements.dims(given.len()), elements.dims(own.len())));
         }
@@ -164,7 +180,7 @@ impl Measure {
             (Self::L2, Elements::Bytes) => exact(given, own, |x, y| (x - y) * (x - y)).sqrt(),
             (Self::L2, Elements::Floats) => (sum(given, own, |x, y| (x - y) * (x - y)) as f64).sqrt(),
             (Self::Cosine, _) => {
-                let (length, other) = (query.magnitude, elements.magnitude(own));
+                let (length, other) = (query.magnitude, magnitude());
                 if elements == Elements::Bytes && given.iter().all(|x| is_byte(*x)) {
                     exact(given, own, |x, y| x * y) / (length * other) as f64
                 } else {
@@ -372,7 +388,7 @@ pub(super) fn compared(vm: &mut Vm, a: &[Value], measure: Measure) -> Result<Rc<
     let Ok(name) = a[1].as_str() else { return Err(super::score::no_name()) };
     let field = vector_field(vm, name)?;
     // How long the vectors are is known from the first document with one.
-    let own = field.with_vector(<[f32]>::len).ok();
+    let own = field.with_vector(|own| own.numbers.len()).ok();
     let query = of_function(measure, &a[0], own, Elements::of(field.kind))?;
     Ok(Rc::new(Compared { query, name: name.into(), measure }))
 }
@@ -381,7 +397,7 @@ impl Bound for Compared {
     fn call(&self, vm: &mut Vm, _: &[Value]) -> Result<f64> {
         let field = vector_field(vm, &self.name)?;
         crate::meter::work(self.query.numbers.len() / 16);
-        field.with_vector(|own| self.measure.of(&self.query, own, Elements::of(field.kind)))?
+        field.with_vector(|own| self.measure.of(&self.query, own))?
     }
 }
 
@@ -389,11 +405,16 @@ impl Bound for Compared {
 mod tests {
     use super::*;
 
+    fn own(numbers: &[f32], elements: Elements) -> Own<'_> {
+        Own { numbers, elements, length: None }
+    }
+
     #[test]
     fn vectors_are_compared_by_what_they_are_made_of() {
         use {Elements::*, Measure::*};
         let query = || Query::from(vec![1.0, 2.0, 3.0]);
-        let own = [1.0, -2.0, 3.0];
+        let numbers = [1.0, -2.0, 3.0];
+        let of = |elements| own(&numbers, elements);
         for (measure, elements, wanted) in [
             (Dot, Floats, 6.0),
             (Dot, Bytes, 6.0),
@@ -406,19 +427,25 @@ mod tests {
             (Hamming, Bytes, 6.0),
             (Hamming, Bits, 6.0),
         ] {
-            assert_eq!(measure.of(&query(), &own, elements).unwrap(), wanted, "{measure:?} {elements:?}");
+            assert_eq!(measure.of(&query(), of(elements)).unwrap(), wanted, "{measure:?} {elements:?}");
         }
-        assert!((Cosine.of(&query(), &own, Bytes).unwrap() - 0.428_571).abs() < 1e-5);
-        assert!(Cosine.of(&query(), &own, Bits).is_err() && Hamming.of(&query(), &own, Floats).is_err());
-        assert!(Dot.of(&query(), &own[1..], Floats).is_err());
-        assert_eq!(Bits.magnitude(&own), 10f32.sqrt());
+        assert!((Cosine.of(&query(), of(Bytes)).unwrap() - 0.428_571).abs() < 1e-5);
+        assert!(Cosine.of(&query(), of(Bits)).is_err() && Hamming.of(&query(), of(Floats)).is_err());
+        assert!(Dot.of(&query(), own(&numbers[1..], Floats)).is_err());
+        assert_eq!(of(Bits).magnitude(), 10f32.sqrt());
+
+        // One that is known to be twice as long as its numbers say.
+        let longer = Own { length: Some(56f32.sqrt()), ..of(Floats) };
+        assert_eq!(longer.magnitude(), 2.0 * of(Floats).magnitude());
+        let (cosine, half) = (Cosine.of(&query(), of(Floats)), Cosine.of(&query(), longer));
+        assert!((cosine.unwrap() - 2.0 * half.unwrap()).abs() < 1e-6);
     }
 
     #[test]
     fn lists_for_bytes_lose_their_decimals() {
         let list = Value::list([1.5, 2.5, 200.0].map(Value::Double).into());
         let query = of_method(Measure::Dot, &list, 3, Elements::Bytes).unwrap();
-        assert_eq!(Measure::Dot.of(&query, &[1.0, 1.0, 1.0], Elements::Bytes).unwrap(), 203.0);
+        assert_eq!(Measure::Dot.of(&query, own(&[1.0, 1.0, 1.0], Elements::Bytes)).unwrap(), 203.0);
         let refused = of_method(Measure::Dot, &list, 3, Elements::Bits).unwrap_err();
         assert!(format!("{refused:?}").contains("not supported for bit vectors"));
     }
@@ -427,8 +454,8 @@ mod tests {
     fn numbers_count_where_a_bit_is_set() {
         let query = Query::from((1..=16).map(|n| n as f32 + 0.5).collect::<Vec<_>>());
         // The first two bits, and the last.
-        let own = [0xc0u8 as i8 as f32, 1.0];
-        assert_eq!(Measure::Dot.of(&query, &own, Elements::Bits).unwrap(), 1.5 + 2.5 + 16.5);
-        assert!(Measure::Dot.of(&query, &own, Elements::Bytes).is_err());
+        let two = [0xc0u8 as i8 as f32, 1.0];
+        assert_eq!(Measure::Dot.of(&query, own(&two, Elements::Bits)).unwrap(), 1.5 + 2.5 + 16.5);
+        assert!(Measure::Dot.of(&query, own(&two, Elements::Bytes)).is_err());
     }
 }

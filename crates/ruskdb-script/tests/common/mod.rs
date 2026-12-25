@@ -142,7 +142,7 @@ impl Host for Segment {
                 FieldKind::DenseVector | FieldKind::ByteVector | FieldKind::BitVector => {
                     let numbers: Vec<f32> =
                         value.as_array().unwrap().iter().map(|v| v.as_f64().unwrap() as f32).collect();
-                    out.push_vector(&numbers);
+                    out.push_vector(&numbers, None);
                 }
                 _ => longs.push(value.as_i64().unwrap()),
             }

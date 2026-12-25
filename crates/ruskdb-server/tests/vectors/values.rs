@@ -69,3 +69,57 @@ async fn what_is_no_vector_is_refused() {
         api.ok("PUT", "/a/_doc/1", document).await;
     }
 }
+
+/// Vectors of 16 bits are taken as they come out of a model that rounds
+/// them, and scripts know how long those were that are rounded here.
+#[tokio::test(flavor = "multi_thread")]
+async fn rounding_changes_no_length() {
+    let api = Api::new();
+    let field = |similarity: Value| {
+        let mut field = json!({ "type": "dense_vector", "dims": 2, "element_type": "bfloat16" });
+        match similarity {
+            Value::Null => field["index"] = json!(false),
+            named => field["similarity"] = named,
+        }
+        field
+    };
+    let properties = json!({ "unit": field(json!("dot_product")), "cosine": field(json!("cosine")),
+        "plain": field(Value::Null), "l2": field(json!("l2_norm")) });
+    api.ok("PUT", "/a", json!({ "mappings": { "properties": properties } })).await;
+    let given = json!([0.1, 0.2]);
+    for id in 0..3 {
+        // The first shares its segment with one that has no vector.
+        let document =
+            json!({ "unit": [0.6015625, 0.80078125], "cosine": given, "plain": given, "l2": given });
+        let lines = format!("{{\"index\":{{\"_id\":\"{id}\"}}}}\n{document}\n{{\"index\":{{}}}}\n{{}}\n");
+        api.ok("POST", "/a/_bulk", Value::String(lines)).await;
+    }
+    let near = json!({ "knn": { "field": "unit", "query_vector": [0.6015625, 0.80078125], "k": 1 } });
+    assert_eq!(api.found("/a", &near).await.len(), 1);
+    assert_eq!(reason(&api, "/a/_doc/x", json!({ "unit": [1.01, 0.0] })).await.0, 400);
+
+    for step in ["written", "merged"] {
+        for (field, source, wanted) in [
+            ("cosine", "doc['cosine'].magnitude", 0.223_606_81),
+            ("plain", "doc['plain'].magnitude", 0.223_606_81),
+            ("plain", "field('plain').get().magnitude", 0.223_606_81),
+            ("l2", "doc['l2'].magnitude", 0.223_825_16),
+            ("cosine", "cosineSimilarity(params.to, 'cosine') + 1", 2.000_116_3),
+            ("plain", "cosineSimilarity(params.to, 'plain') + 1", 2.000_976_6),
+            ("plain", "field('plain').get().cosineSimilarity(params.to) + 1", 2.000_976_6),
+            ("l2", "cosineSimilarity(params.to, 'l2') + 1", 2.0),
+            ("plain", "dotProduct(params.to, 'plain')", 0.050_048_828),
+        ] {
+            let script = json!({ "source": source, "params": { "to": given } });
+            let query =
+                json!({ "script_score": { "query": { "exists": { "field": field } }, "script": script } });
+            let found = api.found("/a", &json!({ "query": query })).await;
+            assert_eq!(found.len(), 3, "{step}: {source}");
+            assert!(
+                found.iter().all(|(_, score)| (score - wanted).abs() < 1e-6),
+                "{step}: {source}: {found:?}"
+            );
+        }
+        api.ok("POST", "/a/_forcemerge?max_num_segments=1", Value::Null).await;
+    }
+}

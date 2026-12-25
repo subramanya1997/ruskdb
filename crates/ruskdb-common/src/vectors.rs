@@ -54,6 +54,13 @@ impl DenseVector {
         })
     }
 
+    /// Whether the lengths that its vectors had before they were rounded are
+    /// kept for scripts. Those that are found by their direction have theirs
+    /// anyway.
+    pub fn keeps_lengths(&self) -> bool {
+        self.element == Element::Bfloat16 && !self.indexed
+    }
+
     /// What its vectors have in common as they are stored. Those that are
     /// only read may be anything that a similarity could refuse.
     pub fn space(&self) -> Option<Space> {

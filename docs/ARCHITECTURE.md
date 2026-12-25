@@ -880,7 +880,8 @@ beside tantivy's and named after the segment: `{segment}.vectors`.
 for each field:
   [ the vectors, one after the other, in the order of their documents ]
   [ which documents have one, unless all do ]
-  [ the lengths of the vectors, where the similarity is the cosine ]
+  [ the lengths of the vectors, where the similarity is the cosine or a script
+    could not tell them from numbers rounded to 16 bits ]
 [ header: what is where; read when the split is opened ]
 ```
 

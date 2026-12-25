@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use ruskdb_common::{Error, Result};
 use ruskdb_split::{DocIds, FieldVectors, Magnitudes, SegmentVectors};
-use ruskdb_vector::Numbers;
+use ruskdb_vector::{Element, Numbers};
 use tantivy::directory::{ManagedDirectory, OwnedBytes};
 use tantivy::query::{EnableScoring, Query};
 use tantivy::{BitSet, DocId, Score, Searcher, SegmentReader};
@@ -201,6 +201,13 @@ struct Window {
     magnitudes: Magnitudes,
 }
 
+/// The vector of a document.
+pub(crate) struct Read {
+    pub numbers: Numbers,
+    /// How long it was before it was rounded, if that is known.
+    pub length: Option<f32>,
+}
+
 /// Reads the vectors of a segment as they are asked for, more and more at
 /// once if it is one after another.
 pub(crate) struct VectorReader {
@@ -245,11 +252,14 @@ impl VectorReader {
     }
 
     /// The vector of a document, if it has one.
-    pub fn of(&mut self, doc: DocId) -> Result<Option<Numbers>> {
+    pub fn of(&mut self, doc: DocId) -> Result<Option<Read>> {
         let Some(number) = self.docs.number_of(doc) else { return Ok(None) };
         let space = self.field.space();
         let (vector, magnitude) = self.get(number)?;
-        Ok(Some(space.decode(vector, magnitude)))
+        let numbers = space.decode(vector, magnitude);
+        let is_kept = self.window.as_ref().is_some_and(|window| window.magnitudes.are_kept());
+        let length = (is_kept && space.element == Element::Bfloat16).then_some(magnitude);
+        Ok(Some(Read { numbers, length }))
     }
 }
 
