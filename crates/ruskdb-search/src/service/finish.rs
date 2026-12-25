@@ -29,7 +29,10 @@ impl SearchService {
         moment: Moment,
     ) -> Result<SearchResponse> {
         let single = parts.len() == 1;
-        let searches = parts.iter().map(|part| self.gather(part, request, single, moment));
+        let sections = self.sections(parts, request, moment).await;
+        let searches = parts.iter().zip(sections).map(|(part, sections)| async move {
+            self.gather(part, request, sections?, single, moment).await
+        });
         let mut found = Vec::with_capacity(parts.len());
         let mut failures = Vec::new();
         for (outcome, part) in futures::future::join_all(searches).await.into_iter().zip(parts) {

@@ -11,6 +11,7 @@ ruskdb-analysis.workspace = true
 ruskdb-dates.workspace = true
 ruskdb-storage.workspace = true
 ruskdb-vector.workspace = true
+crc32fast.workspace = true
 tantivy.workspace = true
 tantivy-common.workspace = true
 serde.workspace = true

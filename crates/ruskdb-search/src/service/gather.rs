@@ -13,15 +13,17 @@ use serde_json::{Value, json};
 use tantivy::DocAddress;
 use tantivy::aggregation::agg_req::Aggregations;
 use tantivy::aggregation::intermediate_agg_result::IntermediateAggregationResults;
-use tantivy::query::{BoostQuery, Query};
+use tantivy::query::{BooleanQuery, BoostQuery, Query};
 
 use super::failures::Stop;
 use super::finish::limit_total;
+use super::nearest::{Hunt, Sections};
 use super::vocabulary::TermsFromDictionary;
 use super::{Moment, OpenSplit, Part, QueryContext, SearchService, join_err};
 use crate::fetch::Fetcher;
+use crate::knn::{Findings, NearestQuery, Trouble};
 use crate::leaf::{self, CountPlan, Known, LeafRequest, LeafResponse, Limits, Separate};
-use crate::query::{Built, narrowed};
+use crate::query::{Built, boosted, everything_scored, narrowed};
 use crate::ranking::{Absent, By, Held, Key, Ranking, SortValue};
 use crate::request::{SearchRequest, Slice};
 use crate::rescore::{self, Pass, Scoring};
@@ -111,38 +113,109 @@ struct Plan {
     passes: Arc<Vec<Pass>>,
     /// The clauses that have a name, in all of the queries.
     named: Vec<(String, Box<dyn Query>)>,
+    trouble: Trouble,
+    /// There was no time to find all that is nearest.
+    timed_out: bool,
 }
 
 /// A search that finds only what an alias lets through. Scores stay the
 /// same.
 fn filtered(request: &SearchRequest, filter: &Value) -> SearchRequest {
+    if request.query.is_none() && !request.knn.is_empty() {
+        // What its sections find has been let through already.
+        return request.clone();
+    }
     let query = request.query.clone().unwrap_or_else(|| json!({ "match_all": {} }));
     let query = json!({ "bool": { "must": [query], "filter": [filter] } });
     SearchRequest { query: Some(query), ..request.clone() }
 }
 
+/// What the query of a request finds, if it has one, and what its `knn`
+/// sections have found, each with the sum of its scores.
+fn joined(
+    query: Option<Box<dyn Query>>,
+    request: &SearchRequest,
+    sections: &Sections,
+    named: &mut Vec<(String, Box<dyn Query>)>,
+) -> Box<dyn Query> {
+    let mut any: Vec<Box<dyn Query>> = query.map(everything_scored).into_iter().collect();
+    for (knn, found) in request.knn.iter().zip(&sections.found) {
+        let query = boosted(Box::new(NearestQuery(found.clone())), knn.boost);
+        named.extend(knn.name.clone().map(|name| (name, query.box_clone())));
+        any.push(query);
+    }
+    match any.len() {
+        1 => any.remove(0),
+        _ => Box::new(BooleanQuery::union(any)),
+    }
+}
+
 impl SearchService {
+    /// Builds a query whose `knn` clauses have been looked into.
+    pub(super) async fn built(
+        &self,
+        ctx: &Arc<QueryContext>,
+        dsl: &Value,
+        now: i128,
+        known: Arc<Findings>,
+    ) -> Result<Built, Stop> {
+        if !crate::limits::takes_a_while(dsl) {
+            return ctx.builder.build_knowing(dsl, now, &known).map_err(Stop::of_query);
+        }
+        // Among themselves they queue; other searches go ahead.
+        let _turn = self.inner.slow_builds.acquire().await.map_err(Error::internal)?;
+        let (ctx, dsl) = (ctx.clone(), dsl.clone());
+        let built = tokio::task::spawn_blocking(move || ctx.builder.build_knowing(&dsl, now, &known));
+        built.await.map_err(join_err)?.map_err(Stop::of_query)
+    }
+
+    /// Reads from the bucket what a query needs of a split. One on this
+    /// machine has nothing to fetch ahead of the query.
+    pub(super) fn warm(&self, open: &OpenSplit, id: &str, query: &dyn Query) {
+        if open.directory.is_local() {
+            return;
+        }
+        leaf::warm_up(&open.searcher, query, &self.inner.io_pool, &|term, positions| {
+            let key = (id.to_string(), term.clone(), positions);
+            if self.inner.warmed.contains_key(&key) {
+                return false;
+            }
+            self.inner.warmed.insert(key, ());
+            true
+        });
+    }
+
     /// Checks a request against the mapping, before touching a split: a bad
     /// request fails the same way on an empty index as on a full one.
     async fn plan(
         &self,
         ctx: &Arc<QueryContext>,
-        index: &str,
+        part: &Part,
         request: &SearchRequest,
-        now: i128,
+        sections: &Sections,
+        Moment { started, now }: Moment,
     ) -> Result<Plan, Stop> {
-        let build = |dsl: &Value| ctx.builder.build_at(dsl, now).map_err(Stop::of_query);
-        let Built { mut query, mut named } = match &request.query {
-            Some(dsl) if crate::limits::takes_a_while(dsl) => {
-                // Among themselves they queue; other searches go ahead.
-                let _turn = self.inner.slow_builds.acquire().await.map_err(Error::internal)?;
-                let (ctx, dsl) = (ctx.clone(), dsl.clone());
-                let built = tokio::task::spawn_blocking(move || ctx.builder.build_at(&dsl, now));
-                built.await.map_err(join_err)?.map_err(Stop::of_query)?
+        let index = part.manifest.config.name.as_str();
+        let deadline = request.timeout.map(|timeout| started + timeout);
+        let passes = request.rescore.iter().map(|pass| &pass.query);
+        let queries: Vec<&Value> = request.query.iter().chain(&request.post_filter).chain(passes).collect();
+        let hunt = Hunt { service: self, part, ctx, now, size: request.size, deadline };
+        let known = Arc::new(hunt.known(&queries).await?);
+        let build = |dsl: &Value| ctx.builder.build_knowing(dsl, now, &known).map_err(Stop::of_query);
+        let mut named = Vec::new();
+        let mut query = match &request.query {
+            Some(dsl) => {
+                let built = self.built(ctx, dsl, now, known.clone()).await?;
+                named = built.named;
+                Some(built.query)
             }
-            Some(dsl) => build(dsl)?,
-            None => Built::everything(),
+            None if request.knn.is_empty() => Some(Built::everything().query),
+            None => None,
         };
+        if !request.knn.is_empty() {
+            query = Some(joined(query, request, sections, &mut named));
+        }
+        let mut query = query.unwrap_or_else(|| Built::everything().query);
         if let Some((_, boost)) = request.indices_boost.iter().find(|(name, _)| name == index) {
             query = Box::new(BoostQuery::new(query, *boost));
         }
@@ -181,9 +254,17 @@ impl SearchService {
             let reason = "Cannot use [sort] option in conjunction with [rescore].";
             return Err(Stop::Index(illegal(reason.into())));
         }
-        let passes =
-            rescore::passes(&request.rescore, &ctx.builder, now, &mut named).map_err(Stop::of_query)?;
-        Ok(Plan { query, hits_query, ranking, collapse, passes: Arc::new(passes), named })
+        let passes = rescore::passes(&request.rescore, &build, &mut named)?;
+        Ok(Plan {
+            query,
+            hits_query,
+            ranking,
+            collapse,
+            passes: Arc::new(passes),
+            named,
+            trouble: known.trouble.clone(),
+            timed_out: known.timed_out || sections.timed_out,
+        })
     }
 
     /// Searches the splits of one index and returns its candidates for the
@@ -193,9 +274,11 @@ impl SearchService {
         &self,
         part: &Part,
         asked: &SearchRequest,
+        sections: Sections,
         shortcuts: bool,
-        Moment { started, now }: Moment,
+        moment: Moment,
     ) -> Result<Outcome, Stop> {
+        let Moment { started, now } = moment;
         let inner = &self.inner;
         let manifest = &part.manifest;
         let filtered = part.filter.as_ref().map(|filter| filtered(asked, filter));
@@ -203,8 +286,8 @@ impl SearchService {
         let index = manifest.config.name.as_str();
         let ctx = self.context(manifest)?;
         let mut stats = SearchStats { splits_total: manifest.splits.len(), ..Default::default() };
-        let plan = self.plan(&ctx, index, request, now).await?;
-        let Plan { query, hits_query, ranking, collapse, passes, named } = plan;
+        let plan = self.plan(&ctx, part, request, &sections, moment).await?;
+        let Plan { query, hits_query, ranking, collapse, passes, named, trouble, timed_out } = plan;
         let explain = request.explain.then(|| Scoring { query: query.box_clone(), passes: passes.clone() });
         // What an alias hides is no reason to highlight anything.
         let fetcher = Arc::new(Fetcher::new(&ctx, index, asked, explain, named)?);
@@ -228,7 +311,7 @@ impl SearchService {
             capped: false,
             max_score: None,
             cut_short: false,
-            timed_out: false,
+            timed_out,
             stats,
         };
 
@@ -263,7 +346,8 @@ impl SearchService {
         }
 
         let bounds = match (&request.query, &ctx.config.timestamp_field) {
-            (Some(dsl), Some(field)) => ctx.builder.time_bounds(dsl, field, now),
+            // Of other times there may be something near.
+            (Some(dsl), Some(field)) if request.knn.is_empty() => ctx.builder.time_bounds(dsl, field, now),
             _ => (None, None),
         };
         // Where the documents of each split begin, in the order the index
@@ -287,7 +371,9 @@ impl SearchService {
         let count = match &request.query {
             // Every document matches, so the manifest has the total.
             _ if everything && aggs.is_none() => CountPlan::Skip,
-            Some(dsl) if hits_query.is_none() && limits.is_none() => ctx.builder.count_plan(dsl),
+            Some(dsl) if hits_query.is_none() && limits.is_none() && request.knn.is_empty() => {
+                ctx.builder.count_plan(dsl)
+            }
             _ => CountPlan::Query { separate: Separate::Never },
         };
         let known_total =
@@ -323,6 +409,7 @@ impl SearchService {
             ctx: ctx.clone(),
             deadline: request.timeout.map(|timeout| started + timeout),
             whole_aggs,
+            trouble,
             opened: AtomicUsize::new(0),
             request: LeafRequest {
                 query,
@@ -429,6 +516,7 @@ struct SplitSearch {
     ctx: Arc<QueryContext>,
     deadline: Option<Instant>,
     whole_aggs: Option<String>,
+    trouble: Trouble,
     opened: AtomicUsize,
     request: LeafRequest,
 }
@@ -465,20 +553,9 @@ impl SplitSearch {
         }
         let (blocking, search) = (open.clone(), self.clone());
         let found = tokio::task::spawn_blocking(move || {
-            let inner = &search.service.inner;
-            // A local split has nothing to fetch ahead of the query.
-            if !blocking.directory.is_local() {
-                let searcher = &blocking.searcher;
-                leaf::warm_up(searcher, &*search.request.query, &inner.io_pool, &|term, positions| {
-                    let key = (split.id.clone(), term.clone(), positions);
-                    if inner.warmed.contains_key(&key) {
-                        return false;
-                    }
-                    inner.warmed.insert(key, ());
-                    true
-                });
-            }
-            leaf::search(&blocking.stats, &search.request, &inner.pool, known)
+            search.service.warm(&blocking, &split.id, &*search.request.query);
+            let found = leaf::search(&blocking.stats, &search.request, &search.service.inner.pool, known)?;
+            search.trouble.check().map(|()| found)
         })
         .await
         .map_err(join_err)??;
@@ -573,7 +650,7 @@ impl TimeOrder {
 
 /// Whether a split with `range` could hold documents within `bounds`. A split
 /// with no recorded range is never pruned.
-fn overlaps(range: Option<(i64, i64)>, bounds: (Option<i64>, Option<i64>)) -> bool {
+pub(super) fn overlaps(range: Option<(i64, i64)>, bounds: (Option<i64>, Option<i64>)) -> bool {
     let Some((min, max)) = range else { return true };
     bounds.0.is_none_or(|lo| max >= lo) && bounds.1.is_none_or(|hi| min <= hi)
 }

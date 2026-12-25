@@ -7,6 +7,7 @@
 //!   [ the lengths of the vectors: f32 LE each, if the field keeps them ]
 //! [ header: JSON, says what is where ]
 //! [ length of the header: u32 LE ][ magic "RSV1" ]
+//! [ what tantivy has at the end of each of its files ]
 //! ```
 //!
 //! What is read to open it comes last, so that the file can be written in one
@@ -20,17 +21,21 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ruskdb_common::{Error, Result};
-use ruskdb_vector::{Element, Similarity, Space};
+use ruskdb_vector::{Element, Numbers, Similarity, Space};
 use serde::{Deserialize, Serialize};
-use tantivy::DocId;
 use tantivy::directory::error::OpenReadError;
-use tantivy::directory::{Directory, FileHandle, OwnedBytes};
+use tantivy::directory::footer::Footer;
+use tantivy::directory::{Directory, FileSlice, ManagedDirectory, OwnedBytes};
+use tantivy::{DocId, HasLen};
 
 use crate::{index_err, read_error};
 
 const MAGIC: &[u8; 4] = b"RSV1";
 /// The length of the header and the magic.
 const TAIL: usize = 8;
+
+/// What the files of tantivy end with.
+const TANTIVY_MAGIC: u32 = 1337;
 
 /// The file with the vectors of a segment.
 pub(crate) fn vectors_path(segment: &str) -> PathBuf {
@@ -104,12 +109,12 @@ pub struct SegmentVectors {
 impl SegmentVectors {
     /// Reads what there is in the segment with this uuid, and no vector yet.
     /// Call from a blocking thread.
-    pub fn open(directory: &dyn Directory, segment: &str) -> Result<Self> {
+    pub fn open(directory: &ManagedDirectory, segment: &str) -> Result<Self> {
         let path = vectors_path(segment);
         if !directory.exists(&path).map_err(read_error)? {
             return Ok(Self::default());
         }
-        let file = directory.get_file_handle(&path).map_err(read_error)?;
+        let file = directory.open_read(&path).map_err(read_error)?;
         let read = |range| read(&file, range);
         let len = file.len();
         let tail = read(len.checked_sub(TAIL).ok_or_else(corrupt)?..len)?;
@@ -128,15 +133,15 @@ impl SegmentVectors {
     }
 }
 
-fn read(file: &Arc<dyn FileHandle>, range: Range<usize>) -> Result<OwnedBytes> {
-    file.read_bytes(range).map_err(|e| read_error(OpenReadError::wrap_io_error(e, PathBuf::new())))
+fn read(file: &FileSlice, range: Range<usize>) -> Result<OwnedBytes> {
+    file.read_bytes_slice(range).map_err(|e| read_error(OpenReadError::wrap_io_error(e, PathBuf::new())))
 }
 
 /// The vectors that the documents of a segment have in one field. They are
 /// numbered in the order of the documents.
 #[derive(Debug, Clone)]
 pub struct FieldVectors {
-    file: Arc<dyn FileHandle>,
+    file: FileSlice,
     space: Space,
     header: Arc<FieldHeader>,
 }
@@ -167,6 +172,14 @@ impl FieldVectors {
         let Some(section) = self.header.magnitudes else { return Ok(Magnitudes(None)) };
         let start = section.0 as usize;
         read(&self.file, start + range.start * 4..start + range.end * 4).map(|bytes| Magnitudes(Some(bytes)))
+    }
+
+    /// The vector of a document.
+    pub fn of(&self, doc: DocId) -> Result<Option<Numbers>> {
+        let Some(number) = self.docs()?.number_of(doc) else { return Ok(None) };
+        let one = number..number + 1;
+        let (vector, magnitude) = (self.vectors(one.clone())?, self.magnitudes(one)?.get(0));
+        Ok(Some(self.space.decode(&vector, magnitude)))
     }
 
     /// The vectors of these numbers, one after the other.
@@ -249,6 +262,7 @@ pub(crate) struct VectorsWriter {
     /// Not there before the first vector is.
     out: Option<BufWriter<File>>,
     written: u64,
+    checksum: crc32fast::Hasher,
     max_doc: DocId,
     header: Header,
 }
@@ -256,7 +270,14 @@ pub(crate) struct VectorsWriter {
 impl VectorsWriter {
     pub fn new(dir: &Path, segment: &str, max_doc: DocId) -> Self {
         let path = dir.join(vectors_path(segment));
-        Self { path, out: None, written: 0, max_doc, header: Header::default() }
+        Self {
+            path,
+            out: None,
+            written: 0,
+            checksum: crc32fast::Hasher::new(),
+            max_doc,
+            header: Header::default(),
+        }
     }
 
     fn write(&mut self, bytes: &[u8]) -> Result<()> {
@@ -268,6 +289,7 @@ impl VectorsWriter {
             }
         };
         self.written += bytes.len() as u64;
+        self.checksum.update(bytes);
         out.write_all(bytes).map_err(index_err)
     }
 
@@ -285,6 +307,11 @@ impl VectorsWriter {
         self.write(&header)?;
         self.write(&(header.len() as u32).to_le_bytes())?;
         self.write(MAGIC)?;
+        let footer = Footer { version: tantivy::version().clone(), crc: self.checksum.clone().finalize() };
+        let footer = serde_json::to_vec(&footer).map_err(Error::internal)?;
+        self.write(&footer)?;
+        self.write(&(footer.len() as u32).to_le_bytes())?;
+        self.write(&TANTIVY_MAGIC.to_le_bytes())?;
         self.out.into_iter().try_for_each(|mut out| out.flush()).map_err(index_err)
     }
 }
@@ -400,10 +427,13 @@ pub fn join_vectors(dir: &Path, segment: &str, max_doc: DocId, parts: &[Part<'_>
 
 #[cfg(test)]
 mod tests {
-    use ruskdb_vector::Numbers;
     use tantivy::directory::MmapDirectory;
 
     use super::*;
+
+    fn managed(dir: &Path) -> ManagedDirectory {
+        ManagedDirectory::wrap(Box::new(MmapDirectory::open(dir).unwrap())).unwrap()
+    }
 
     fn space(similarity: Similarity) -> Space {
         Space { element: Element::Float, similarity, dims: 2 }
@@ -428,9 +458,12 @@ mod tests {
     fn contents(vectors: &SegmentVectors, field: &str) -> Vec<(DocId, Vec<f32>, f32)> {
         let field = vectors.field(field).unwrap();
         let (docs, all) = (field.docs().unwrap(), 0..field.len());
-        let (bytes, magnitudes) = (field.vectors(all.clone()).unwrap(), field.magnitudes(all.clone()).unwrap());
+        let (bytes, magnitudes) =
+            (field.vectors(all.clone()).unwrap(), field.magnitudes(all.clone()).unwrap());
         all.map(|at| {
-            let Numbers::Floats(floats) = field.space().decode(&bytes[at * 8..at * 8 + 8], 1.0) else { panic!() };
+            let Numbers::Floats(floats) = field.space().decode(&bytes[at * 8..at * 8 + 8], 1.0) else {
+                panic!()
+            };
             (docs.get(at), floats, magnitudes.get(at))
         })
         .collect()
@@ -440,7 +473,7 @@ mod tests {
     fn merging_keeps_vectors_with_their_documents() {
         use Similarity::{Cosine, L2Norm};
         let dir = tempfile::tempdir().unwrap();
-        let files = MmapDirectory::open(dir.path()).unwrap();
+        let files = managed(dir.path());
         segment(dir.path(), "a", 4, 7.0, &[("v", Cosine, &[1, 3]), ("w", L2Norm, &[0, 1, 2, 3])]);
         segment(dir.path(), "b", 2, 8.0, &[("v", Cosine, &[0, 1])]);
         segment(dir.path(), "none", 3, 9.0, &[]);
@@ -454,6 +487,7 @@ mod tests {
         let parts = [part("a", 4, &[1, 2]), part("none", 3, &[0]), part("b", 2, &[])];
         join_vectors(dir.path(), "c", 6, &parts).unwrap();
         let joined = SegmentVectors::open(&files, "c").unwrap();
+        assert!(files.validate_checksum(Path::new("c.vectors")).unwrap());
         let length = |a: f32, b: f32| (a * a + b * b).sqrt();
         assert_eq!(
             contents(&joined, "v"),
@@ -467,7 +501,10 @@ mod tests {
         assert!(join_vectors(dir.path(), "d", 7, &parts).is_err());
 
         let docs = joined.field("v").unwrap().docs().unwrap();
-        assert_eq!([0, 1, 2, 4, 5, 6].map(|doc| docs.number_of(doc)), [None, Some(0), None, Some(1), Some(2), None]);
+        assert_eq!(
+            [0, 1, 2, 4, 5, 6].map(|doc| docs.number_of(doc)),
+            [None, Some(0), None, Some(1), Some(2), None]
+        );
         let all = SegmentVectors::open(&files, "b").unwrap().field("v").unwrap().docs().unwrap();
         assert!(matches!(all, DocIds::All(2)));
         assert_eq!([0, 1, 2].map(|doc| all.number_of(doc)), [Some(0), Some(1), None]);
@@ -476,14 +513,15 @@ mod tests {
     #[test]
     fn damaged_files_are_noticed() {
         let dir = tempfile::tempdir().unwrap();
-        let files = MmapDirectory::open(dir.path()).unwrap();
+        let files = managed(dir.path());
         segment(dir.path(), "a", 2, 7.0, &[("v", Similarity::L2Norm, &[0, 1])]);
         let bytes = std::fs::read(dir.path().join("a.vectors")).unwrap();
+        let header = files.open_read(Path::new("a.vectors")).unwrap().len();
         for damaged in [
             &bytes[..3],
             &bytes[1..],
             &bytes[..bytes.len() - 1],
-            &[&bytes[4..bytes.len() - 8], &[0xff; 4], MAGIC].concat(),
+            &[&bytes[..header - 8], &[0xff; 4], &bytes[header - 4..]].concat(),
         ] {
             std::fs::write(dir.path().join("b.vectors"), damaged).unwrap();
             assert!(SegmentVectors::open(&files, "b").is_err());

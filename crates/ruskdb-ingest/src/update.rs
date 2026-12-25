@@ -426,7 +426,8 @@ impl Worker {
                 End::Kept => None,
                 End::Removed(change) | End::Written { change, .. } => Some(*change),
             };
-            if let End::Written { document: Document { mut doc, vectors }, times, bytes, routing, change } = end
+            if let End::Written { document: Document { mut doc, vectors }, times, bytes, routing, change } =
+                end
                 && missing.is_empty()
             {
                 if let Some(place) = change.place {

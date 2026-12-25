@@ -348,7 +348,9 @@ mod tests {
             "element_type [float] vectors do not support NaN values but found [NaN] at dim [1]; Preview of \
              invalid vector: [1.0, NaN]"
         );
-        assert!(check(Similarity::MaxInnerProduct, &[f32::NEG_INFINITY]).unwrap_err().contains("[-Infinity]"));
+        assert!(
+            check(Similarity::MaxInnerProduct, &[f32::NEG_INFINITY]).unwrap_err().contains("[-Infinity]")
+        );
         assert_eq!(
             check(Similarity::Cosine, &[0.0; 7]).unwrap_err(),
             "The [cosine] similarity does not support vectors with zero magnitude. Preview of invalid vector: \

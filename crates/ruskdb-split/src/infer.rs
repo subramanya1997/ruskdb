@@ -336,8 +336,7 @@ impl Inference {
         if let Some(field) = self.templated(path, name, detected, detected)? {
             return Ok(Some(field).filter(|field| field.kind == Kind::DenseVector));
         }
-        let looks_like_one =
-            VECTOR_LENGTHS.contains(&items.len()) && items.iter().all(|item| item.is_f64());
+        let looks_like_one = VECTOR_LENGTHS.contains(&items.len()) && items.iter().all(|item| item.is_f64());
         looks_like_one.then(|| FieldMapping::new(Kind::DenseVector).with_dims(items.len(), path)).transpose()
     }
 

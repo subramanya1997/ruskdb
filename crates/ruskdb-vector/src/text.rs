@@ -67,7 +67,10 @@ fn hexadecimal(text: &str) -> Option<Vec<i8>> {
     if text.len() % 2 != 0 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
-    (0..text.len()).step_by(2).map(|at| u8::from_str_radix(&text[at..at + 2], 16).ok().map(|b| b as i8)).collect()
+    (0..text.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(&text[at..at + 2], 16).ok().map(|b| b as i8))
+        .collect()
 }
 
 /// The base64 text of a vector, as [`decode`] reads it.

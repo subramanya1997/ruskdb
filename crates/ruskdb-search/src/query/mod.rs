@@ -19,6 +19,7 @@ mod regexp;
 pub(crate) mod similarity;
 mod stretches;
 mod term_level;
+mod vectors;
 
 use std::cell::{Cell, RefCell};
 use std::ops::Bound;
@@ -32,10 +33,15 @@ use tantivy::query::{EmptyQuery, Query};
 use tantivy::schema::Field;
 use tantivy::tokenizer::{TextAnalyzer, TokenizerManager};
 
-pub(crate) use self::constant::narrowed;
-pub(crate) use self::options::{Fuzziness, ON_SHARDS, scalar_text};
-use self::options::{Options, illegal, not_yet, token, unfit, unreadable};
-use self::pattern::boosted;
+pub(crate) use self::constant::{everything_scored, narrowed, no_match};
+pub(crate) use self::options::{
+    Fuzziness, ON_SHARDS, Options, illegal, not_yet, on_shard, scalar_text, unreadable,
+};
+use self::options::{token, unfit};
+pub(crate) use self::pattern::boosted;
+use self::vectors::Clauses;
+pub(crate) use self::vectors::in_filter;
+use crate::knn::{Findings, refused};
 
 /// Clauses in all of a query, and words a pattern may stand for where each
 /// is looked up on its own. Elasticsearch's limit depends on its memory.
@@ -175,6 +181,9 @@ impl QueryBuilder {
     fn field(&self, name: &str) -> Result<(Field, FieldType)> {
         match self.mapper.field(name) {
             Some(field) => Ok(field),
+            None if self.mapper.vector(name).is_some() => {
+                Err(refused(format!("Field [{name}] of type [dense_vector] doesn't support term queries")))
+            }
             None if NOT_SEARCHED.contains(&name) => Err(not_yet(format!("searching the field [{name}]"))),
             None => Err(Problem::bad(UNMAPPED, format!("no mapping found for field [{name}]")).into()),
         }
@@ -387,16 +396,12 @@ impl QueryBuilder {
 
     /// The same if it is `now`, in nanoseconds since the epoch.
     pub fn build_at(&self, dsl: &Value, now: i128) -> Result<Built> {
-        let building = Building {
-            index: self,
-            now,
-            patterns: Cell::new(MAX_PATTERN_EFFORT),
-            clauses: Cell::new(0),
-            depth: Cell::new(0),
-            named: RefCell::new(Vec::new()),
-        };
-        let query = building.clause(dsl)?;
-        Ok(Built { query, named: building.named.into_inner() })
+        Building::new(self, now, Clauses::Refused).finished(dsl)
+    }
+
+    /// The same for a query whose `knn` clauses have been looked into.
+    pub(crate) fn build_knowing(&self, dsl: &Value, now: i128, known: &Findings) -> Result<Built> {
+        Building::new(self, now, Clauses::Known(known)).finished(dsl)
     }
 
     /// The inclusive range of timestamps (microseconds) a query can match
@@ -489,6 +494,7 @@ struct Building<'a> {
     clauses: Cell<usize>,
     depth: Cell<usize>,
     named: RefCell<Vec<(String, Box<dyn Query>)>>,
+    nearest: Clauses<'a>,
 }
 
 /// Fields every document has in Elasticsearch and that are not kept in a
@@ -504,7 +510,6 @@ const NOT_YET: &[&str] = &[
     "geo_shape",
     "has_child",
     "has_parent",
-    "knn",
     "nested",
     "parent_id",
     "percolate",
@@ -523,11 +528,13 @@ const CLAUSES: &[&str] = &[
     "bool",
     "boosting",
     "constant_score",
+    "dense_vector",
     "dis_max",
     "exists",
     "fuzzy",
     "ids",
     "intervals",
+    "knn",
     "match",
     "match_all",
     "match_bool_prefix",
@@ -545,7 +552,24 @@ const CLAUSES: &[&str] = &[
     "wildcard",
 ];
 
-impl Building<'_> {
+impl<'a> Building<'a> {
+    fn new(index: &'a QueryBuilder, now: i128, nearest: Clauses<'a>) -> Self {
+        Self {
+            index,
+            now,
+            patterns: Cell::new(MAX_PATTERN_EFFORT),
+            clauses: Cell::new(0),
+            depth: Cell::new(0),
+            named: RefCell::new(Vec::new()),
+            nearest,
+        }
+    }
+
+    fn finished(self, dsl: &Value) -> Result<Built> {
+        let query = self.clause(dsl)?;
+        Ok(Built { query, named: self.named.into_inner() })
+    }
+
     fn clause(&self, dsl: &Value) -> Result<Box<dyn Query>> {
         let Value::Object(object) = dsl else {
             return Err(unreadable("[_na] query malformed, must start with start_object"));
@@ -617,6 +641,8 @@ impl Building<'_> {
             "regexp" => self.regexp(body),
             "fuzzy" => self.fuzzy(body),
             "intervals" => self.intervals(body),
+            "knn" => self.knn(body),
+            "dense_vector" => self.dense_vector(body),
             "query_string" | "simple_query_string" => self.query_string(body),
             other if NOT_YET.contains(&other) => Err(not_yet(format!("query [{other}]"))),
             other => Err(unknown_clause(other)),
@@ -626,8 +652,12 @@ impl Building<'_> {
     /// Applies what every clause may have: a boost and a name.
     fn finish(&self, options: &Options<'_>, query: Box<dyn Query>) -> Result<Box<dyn Query>> {
         let query = boosted(query, options.boost()?);
-        if let Some(name) = options.name()? {
-            self.named.borrow_mut().push((name, query.box_clone()));
+        self.named_as(&options.name()?, query)
+    }
+
+    fn named_as(&self, name: &Option<String>, query: Box<dyn Query>) -> Result<Box<dyn Query>> {
+        if let Some(name) = name {
+            self.named.borrow_mut().push((name.clone(), query.box_clone()));
         }
         Ok(query)
     }

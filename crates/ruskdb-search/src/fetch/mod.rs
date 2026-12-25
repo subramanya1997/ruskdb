@@ -3,6 +3,7 @@
 mod columns;
 mod document;
 mod fields;
+mod vectors;
 
 use std::sync::Arc;
 
@@ -26,6 +27,8 @@ use columns::ColumnAsked;
 pub(crate) use columns::{Opened, SystemColumns};
 pub(crate) use document::Document;
 use fields::FieldPlan;
+use vectors::VectorPlan;
+pub(crate) use vectors::is_long;
 
 /// Fields that may be read from columns, unless the index says otherwise.
 const MAX_COLUMNS: u64 = 100;
@@ -39,6 +42,7 @@ pub(crate) struct Fetcher {
     filter: Option<SourceFilter>,
     fields: FieldPlan,
     columns: Vec<ColumnAsked>,
+    vectors: VectorPlan,
     version: bool,
     seq_no: bool,
     about: bool,
@@ -80,14 +84,16 @@ impl Fetcher {
         named.reverse();
         named.sort_by(|a, b| a.0.cmp(&b.0));
         named.dedup_by(|a, b| a.0 == b.0);
+        let (vectors, filter) = VectorPlan::resolve(request, ctx)?;
         Ok(Self {
             ctx: ctx.clone(),
             index: index.to_string(),
             with_id: request.stored_fields != Some(StoredFields::None),
             with_source: request.returns_source(),
-            filter: request.source_filter.clone(),
+            filter,
             fields: FieldPlan::resolve(&request.fields, ctx)?,
             columns,
+            vectors,
             version: request.version,
             seq_no: request.seq_no_primary_term,
             about: request.about,
@@ -171,6 +177,10 @@ impl Fetcher {
             if !values.is_empty() {
                 hit.fields.insert(column.name.clone(), values.into());
             }
+        }
+        self.vectors.read(split.searcher(), segment, doc, opened, &mut hit.fields)?;
+        if let Some(source) = hit.source.take() {
+            hit.source = Some(self.vectors.spell_out(source)?);
         }
         Ok(hit)
     }

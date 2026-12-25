@@ -2254,6 +2254,7 @@ dependencies = [
  "ruskdb-split",
  "ruskdb-storage",
  "ruskdb-testkit",
+ "ruskdb-vector",
  "serde",
  "serde_json",
  "tantivy",
@@ -2303,6 +2304,7 @@ name = "ruskdb-split"
 version = "0.0.1"
 dependencies = [
  "bytes",
+ "crc32fast",
  "memmap2",
  "parking_lot",
  "regex",

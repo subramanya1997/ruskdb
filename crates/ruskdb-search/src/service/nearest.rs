@@ -1,0 +1,426 @@
+//! Finding the documents nearest to a vector, ahead of the search that is
+//! about them.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::time::{Duration, Instant};
+
+use futures::future::BoxFuture;
+use futures::{FutureExt, StreamExt, TryStreamExt};
+use ruskdb_common::{Error, Problem, Result};
+use ruskdb_metastore::{Expand, SplitMeta};
+use serde_json::{Value, json};
+use tantivy::index::SegmentId;
+use tantivy::query::Query;
+
+use super::failures::Stop;
+use super::gather::overlaps;
+use super::{Moment, OpenSplit, Part, QueryContext, Scope, SearchService, join_err};
+use crate::knn::{self, Best, Findings, Found, Given, Knn, Lookup, Nearest, Sought, Unit};
+use crate::query::{Built, in_filter, narrowed};
+use crate::request::{SearchRequest, SourceFilter};
+use crate::response::Hit;
+
+/// Bytes of vectors compared in one turn at a core, or read from the bucket
+/// at once.
+const UNIT: usize = 32 << 20;
+const REMOTE_UNIT: usize = 4 << 20;
+/// Units read from the bucket at once for one search.
+const REMOTE_UNITS: usize = 8;
+/// Documents one search may ask to be found, however many there are.
+const MAX_FOUND: usize = 1_000_000;
+/// Vectors a request may take from documents.
+const MAX_LOOKUPS: usize = 100;
+
+/// What the `knn` sections of a request have found in one index.
+#[derive(Default)]
+pub(super) struct Sections {
+    pub found: Vec<Arc<Nearest>>,
+    pub timed_out: bool,
+}
+
+/// A search for the nearest in one index.
+pub(super) struct Hunt<'a> {
+    pub service: &'a SearchService,
+    pub part: &'a Part,
+    pub ctx: &'a Arc<QueryContext>,
+    pub now: i128,
+    /// How many hits the request wants.
+    pub size: usize,
+    pub deadline: Option<Instant>,
+}
+
+/// The nearest of an index, and the segments their numbers stand for.
+#[derive(Default)]
+struct Hits {
+    found: Vec<Found>,
+    segments: HashMap<(u32, u32), SegmentId>,
+    timed_out: bool,
+}
+
+impl Hits {
+    fn nearest(&self, found: impl IntoIterator<Item = Found>) -> Nearest {
+        let segment = |found: &Found| self.segments.get(&(found.split, found.segment)).copied();
+        Nearest::of(found.into_iter().filter_map(|found| Some((segment(&found)?, found.doc, found.score))))
+    }
+}
+
+/// What a filter comes to: the query, and the times it is about.
+struct Filter {
+    query: Option<Box<dyn Query>>,
+    bounds: (Option<i64>, Option<i64>),
+}
+
+impl Hunt<'_> {
+    /// Finds what the `knn` clauses in these queries are about. There may be
+    /// more of them in the filter of each.
+    pub fn known<'a>(&'a self, queries: &'a [&'a Value]) -> BoxFuture<'a, Result<Findings, Stop>> {
+        async move {
+            let mut known = Findings { size: self.size, ..Findings::default() };
+            for dsl in queries.iter().filter(|dsl| knn::mentions(dsl)) {
+                let needed = self.ctx.builder.nearest_needed(dsl, self.now).map_err(Stop::of_query)?;
+                for knn in needed {
+                    if known.nearest(&knn).is_some() {
+                        continue;
+                    }
+                    let wanted = known.wanted(&knn).map_err(Stop::of_query)?;
+                    let hits = self.nearest(&knn, wanted).await?;
+                    known.timed_out |= hits.timed_out;
+                    let nearest = hits.nearest(hits.found.iter().copied());
+                    known.found.push((knn, Arc::new(nearest)));
+                }
+            }
+            Ok(known)
+        }
+        .boxed()
+    }
+
+    /// The documents that count: those that match the filters of a clause
+    /// and that an alias lets through.
+    async fn filter(&self, knn: &Knn) -> Result<Filter, Stop> {
+        let mut query: Option<Box<dyn Query>> = None;
+        let mut both: Vec<Value> = Vec::new();
+        for (filters, own) in [
+            (&knn.filter[..], true),
+            (self.part.filter.as_deref().map_or(&[][..], std::slice::from_ref), false),
+        ] {
+            if filters.is_empty() {
+                continue;
+            }
+            let dsl = json!({ "bool": { "filter": filters } });
+            let known = match own {
+                true => self.known(&filters.iter().collect::<Vec<_>>()).await?,
+                false => Findings::default(),
+            };
+            let built = self.service.built(self.ctx, &dsl, self.now, Arc::new(known)).await;
+            let Built { query: built, .. } = built.map_err(|stop| match stop {
+                Stop::Request(error) if own => Stop::Request(in_filter(error)),
+                stop => stop,
+            })?;
+            query = Some(match query {
+                Some(query) => narrowed(query, built),
+                None => built,
+            });
+            both.push(dsl);
+        }
+        let bounds = match &self.ctx.config.timestamp_field {
+            Some(field) if !both.is_empty() => {
+                self.ctx.builder.time_bounds(&json!({ "bool": { "filter": both } }), field, self.now)
+            }
+            _ => (None, None),
+        };
+        Ok(Filter { query, bounds })
+    }
+
+    /// The `wanted` documents of the index that are nearest, the best first.
+    async fn nearest(&self, knn: &Knn, wanted: usize) -> Result<Hits, Stop> {
+        let Self { service, part, ctx, .. } = self;
+        let manifest = &part.manifest;
+        let sought = ctx.builder.sought(knn).map_err(Stop::of_query)?;
+        let filter = self.filter(knn).await?;
+        let wanted = wanted.min(manifest.num_docs() as usize);
+        let Some(sought) = sought.filter(|_| wanted > 0) else { return Ok(Hits::default()) };
+        if wanted > MAX_FOUND {
+            let why = format!("[k] of more than {MAX_FOUND} is not supported yet");
+            return Err(Stop::Index(Problem::bad("illegal_argument_exception", why)));
+        }
+        let chase = Arc::new(Chase {
+            service: (*service).clone(),
+            index: manifest.config.name.clone(),
+            ctx: (*ctx).clone(),
+            sought,
+            filter: filter.query,
+            wanted,
+            deadline: self.deadline,
+            timed_out: AtomicBool::new(false),
+        });
+        let concurrency = service.inner.config.split_concurrency.max(1);
+        let mut splits: Vec<(u32, SplitMeta)> = (0..).zip(manifest.splits.iter().cloned()).collect();
+        splits.retain(|(_, split)| overlaps(split.time_range, filter.bounds));
+        let mut best = Best::new(wanted);
+        let mut segments = HashMap::new();
+        let mut units = Vec::new();
+        let mut opened = futures::stream::iter(splits)
+            .map(|(number, split)| {
+                let chase = chase.clone();
+                async move { chase.open(number, &split).await }
+            })
+            .buffer_unordered(concurrency);
+        while let Some(Opened { segments: of_split, found, rest }) = opened.try_next().await? {
+            segments.extend(of_split);
+            found.into_iter().for_each(|found| best.push(found));
+            units.extend(rest);
+        }
+        let (local, remote): (Vec<_>, Vec<_>) = units.into_iter().partition(|(is_local, _)| *is_local);
+        for (units, concurrency) in [(local, concurrency), (remote, REMOTE_UNITS)] {
+            let mut compared = futures::stream::iter(units)
+                .map(|(is_local, unit)| chase.clone().compare(is_local, unit))
+                .buffer_unordered(concurrency);
+            while let Some(found) = compared.try_next().await? {
+                found.into_iter().for_each(|found| best.push(found));
+            }
+        }
+        Ok(Hits { found: best.into_sorted(), segments, timed_out: chase.timed_out.load(Relaxed) })
+    }
+}
+
+/// One vector being looked for in one index.
+struct Chase {
+    service: SearchService,
+    index: String,
+    ctx: Arc<QueryContext>,
+    sought: Sought,
+    filter: Option<Box<dyn Query>>,
+    wanted: usize,
+    deadline: Option<Instant>,
+    timed_out: AtomicBool,
+}
+
+/// What there is to do about a split.
+#[derive(Default)]
+struct Opened {
+    segments: Vec<((u32, u32), SegmentId)>,
+    found: Vec<Found>,
+    /// What is too much to be done at once, and whether it is on this
+    /// machine.
+    rest: Vec<(bool, Unit)>,
+}
+
+impl Chase {
+    fn is_late(&self) -> bool {
+        let late = self.deadline.is_some_and(|deadline| Instant::now() >= deadline);
+        self.timed_out.fetch_or(late, Relaxed);
+        late
+    }
+
+    /// Finds out what there is to compare in a split, and does it if that is
+    /// little.
+    async fn open(self: Arc<Self>, number: u32, split: &SplitMeta) -> Result<Opened> {
+        if self.is_late() {
+            return Ok(Opened::default());
+        }
+        let schema = self.ctx.builder.mapper().schema();
+        let open: OpenSplit = self.service.reader(&self.index, split, schema, &AtomicUsize::new(0)).await?;
+        let id = split.id.clone();
+        let _turn = self.service.inner.cores.acquire().await.map_err(Error::internal)?;
+        let chase = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let is_local = open.directory.is_local();
+            let filter = chase.filter.as_deref();
+            if let Some(filter) = filter {
+                chase.service.warm(&open, &id, filter);
+            }
+            let size = if is_local { UNIT } else { REMOTE_UNIT };
+            let units = Unit::divide(number, &open.searcher, &chase.sought, filter, size)?;
+            let segments = open.searcher.segment_readers().iter().enumerate();
+            let segments =
+                segments.map(|(at, segment)| ((number, at as u32), segment.segment_id())).collect();
+            if units.iter().map(Unit::size).sum::<usize>() > size {
+                let rest = units.into_iter().map(|unit| (is_local, unit)).collect();
+                return Ok(Opened { segments, found: Vec::new(), rest });
+            }
+            let mut best = Best::new(chase.wanted);
+            units.iter().try_for_each(|unit| unit.compare(&chase.sought, &mut best))?;
+            Ok(Opened { segments, found: best.into_sorted(), rest: Vec::new() })
+        })
+        .await
+        .map_err(join_err)?
+    }
+
+    async fn compare(self: Arc<Self>, is_local: bool, unit: Unit) -> Result<Vec<Found>> {
+        // What has to be read first waits for the bucket, not for a core.
+        let inner = &self.service.inner;
+        let (core, remote) = match is_local {
+            true => (Some(inner.cores.acquire().await.map_err(Error::internal)?), None),
+            false => (None, Some(self.service.remote_turn().await?)),
+        };
+        if self.is_late() {
+            return Ok(Vec::new());
+        }
+        let chase = self.clone();
+        let found = tokio::task::spawn_blocking(move || {
+            let _turn = remote;
+            let mut best = Best::new(chase.wanted);
+            unit.compare(&chase.sought, &mut best).map(|()| best.into_sorted())
+        });
+        let found = found.await.map_err(join_err)?;
+        drop(core);
+        found
+    }
+}
+
+impl SearchService {
+    /// What the `knn` sections of a request find in each index. The nearest
+    /// count that are so in all of them together.
+    pub(super) async fn sections(
+        &self,
+        parts: &[Part],
+        request: &SearchRequest,
+        Moment { started, now }: Moment,
+    ) -> Vec<Result<Sections, Stop>> {
+        let mut out: Vec<Result<Sections, Stop>> = parts.iter().map(|_| Ok(Sections::default())).collect();
+        let deadline = request.timeout.map(|timeout| started + timeout);
+        for knn in &request.knn {
+            let k = knn.k.unwrap_or(request.size);
+            let searches = parts.iter().map(|part| async move {
+                let ctx = &self.context(&part.manifest)?;
+                Hunt { service: self, part, ctx, now, size: request.size, deadline }.nearest(knn, k).await
+            });
+            let hits: Vec<Option<Hits>> = futures::future::join_all(searches)
+                .await
+                .into_iter()
+                .zip(&mut out)
+                .map(|(hits, out)| match (hits, &out) {
+                    (Ok(hits), Ok(_)) => Some(hits),
+                    (Err(stop), Ok(_)) => {
+                        *out = Err(stop);
+                        None
+                    }
+                    _ => None,
+                })
+                .collect();
+            let mut all: Vec<(usize, Found)> = Vec::new();
+            for (part, hits) in hits.iter().enumerate() {
+                all.extend(hits.iter().flat_map(|hits| &hits.found).map(|found| (part, *found)));
+            }
+            all.sort_by(|(part, a), (other, b)| {
+                b.score.total_cmp(&a.score).then(part.cmp(other)).then_with(|| a.order(b))
+            });
+            all.truncate(k);
+            for (part, (hits, out)) in hits.iter().zip(&mut out).enumerate() {
+                if let (Some(hits), Ok(sections)) = (hits, out) {
+                    let own = all.iter().filter(|(of, _)| *of == part).map(|(_, found)| *found);
+                    sections.found.push(Arc::new(hits.nearest(own)));
+                    sections.timed_out |= hits.timed_out;
+                }
+            }
+        }
+        out
+    }
+
+    /// The request with the vectors in place that it wants to be taken from
+    /// documents, if there are any such.
+    pub(super) async fn looked_up(
+        &self,
+        request: &SearchRequest,
+        expand: Expand,
+    ) -> Result<Option<SearchRequest>> {
+        let asks = |dsl: &Option<Value>| dsl.as_ref().is_some_and(knn::asks_lookup);
+        let in_sections = request
+            .knn
+            .iter()
+            .any(|knn| matches!(knn.vector, Given::Lookup(_)) || knn.filter.iter().any(knn::asks_lookup));
+        let in_rescore = request.rescore.iter().any(|pass| knn::asks_lookup(&pass.query));
+        if !in_sections && !in_rescore && !asks(&request.query) && !asks(&request.post_filter) {
+            return Ok(None);
+        }
+        let mut request = request.clone();
+        let mut left = MAX_LOOKUPS;
+        for knn in &mut request.knn {
+            if let Given::Lookup(lookup) = &knn.vector {
+                knn.vector = Given::Vector(self.look_up(lookup, expand, &mut left).await?);
+            }
+        }
+        let filters = request.knn.iter_mut().flat_map(|knn| &mut knn.filter);
+        let queries = request.query.iter_mut().chain(&mut request.post_filter);
+        let passes = request.rescore.iter_mut().map(|pass| &mut pass.query);
+        for dsl in filters.chain(queries).chain(passes) {
+            // One may be in the filter of another.
+            while knn::asks_lookup(dsl) {
+                for (clause, lookup) in knn::lookups(dsl)? {
+                    let vector = self.look_up(&lookup, expand, &mut left).await?;
+                    clause.remove("query_vector_builder");
+                    clause.insert("query_vector".into(), vector);
+                }
+            }
+        }
+        Ok(Some(request))
+    }
+
+    async fn look_up(&self, lookup: &Lookup, expand: Expand, left: &mut usize) -> Result<Value> {
+        *left = left.checked_sub(1).ok_or_else(|| {
+            Error::invalid(format!("more than {MAX_LOOKUPS} vectors are to be taken from documents"))
+        })?;
+        let Lookup { index, id, path, .. } = lookup;
+        let index = match &self.resolve(Scope { expression: index, expand }).await?[..] {
+            [only] => only.index.clone(),
+            _ => index.clone(),
+        };
+        let missing = |what: String| {
+            let reason = format!("{what} for lookup query vector builder.");
+            Error::from(Problem::new(404, "status_exception", reason))
+        };
+        let hit = self.document(index.clone(), id.clone(), path.clone()).await?;
+        let hit =
+            hit.ok_or_else(|| missing(format!("Document with id [{id}] not found in index [{index}]")))?;
+        let source: Value = match &hit.source {
+            Some(source) => serde_json::from_str(source.get()).map_err(Error::internal)?,
+            None => Value::Null,
+        };
+        match value_at(&source, path) {
+            None | Some(Value::Null) => {
+                Err(missing(format!("Field [{path}] not found in document with id [{id}]")))
+            }
+            Some(vector @ (Value::Array(_) | Value::String(_))) => Ok(vector.clone()),
+            Some(other) => {
+                let reason = format!(
+                    "Field [{path}] in document with id [{id}] is of unsupported type [{}] for lookup query \
+                     vector builder.",
+                    java_type(other)
+                );
+                Err(Problem::bad("illegal_argument_exception", reason).into())
+            }
+        }
+    }
+
+    /// One field of a document. Boxed, as this is a search within a search.
+    fn document(&self, index: String, id: String, field: String) -> BoxFuture<'static, Result<Option<Hit>>> {
+        let service = self.clone();
+        let filter = SourceFilter { includes: vec![field], ..SourceFilter::default() };
+        async move {
+            let ids = vec![id.clone()];
+            let mut found = service.documents(&index, ids, Some(Some(filter)), Duration::ZERO).await?;
+            Ok(found.remove(&id))
+        }
+        .boxed()
+    }
+}
+
+/// The value at a path like `a.b`, whose names may have dots in them.
+fn value_at<'a>(value: &'a Value, path: &str) -> Option<&'a Value> {
+    let object = value.as_object()?;
+    if let Some(value) = object.get(path) {
+        return Some(value);
+    }
+    path.match_indices('.').find_map(|(dot, _)| value_at(object.get(&path[..dot])?, &path[dot + 1..]))
+}
+
+fn java_type(value: &Value) -> &'static str {
+    match value {
+        Value::Bool(_) => "java.lang.Boolean",
+        Value::Number(n) if n.is_f64() => "java.lang.Double",
+        Value::Number(_) => "java.lang.Long",
+        _ => "java.util.Map",
+    }
+}

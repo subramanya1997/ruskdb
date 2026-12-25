@@ -234,6 +234,9 @@ impl SearchRequest {
             (self.include_source, self.source_filter) = (include, filter);
             self.source_asked = true;
         }
+        if let Some(exclude) = params.flag("_source_exclude_vectors")? {
+            self.source_filter.get_or_insert_default().exclude_vectors = Some(exclude);
+        }
         if let Some(names) = params.list("stored_fields") {
             self.stored_fields = Some(StoredFields::of(&names)?);
         }
@@ -281,6 +284,11 @@ impl SearchRequest {
         if params.flag("force_synthetic_source")? == Some(true) {
             return Err(Error::invalid("[force_synthetic_source] is not supported yet"));
         }
+        if params.get("search_type").is_some() && !self.knn.is_empty() {
+            return Err(Error::invalid(
+                "cannot set [search_type] when using [knn] search, since the search type is determined automatically",
+            ));
+        }
         if let Some(kind) = params.text("search_type")
             && !matches!(kind, "query_then_fetch" | "dfs_query_then_fetch")
         {
@@ -296,9 +304,6 @@ impl SearchRequest {
         at_least("batched_reduce_size", 2, "batchedReduceSize must be >= 2")?;
         at_least("pre_filter_shard_size", 1, "preFilterShardSize must be >= 1")?;
         at_least("max_concurrent_shard_requests", 1, "maxConcurrentShardRequests must be >= 1")?;
-        if params.get("_source_exclude_vectors").is_some() {
-            return Err(Error::invalid("[_source_exclude_vectors] is not supported yet"));
-        }
         Ok(())
     }
 }

@@ -158,7 +158,7 @@ fn write_split(dir: &Path, out: &mut impl Write) -> Result<Layout> {
         if std::fs::metadata(dir.join(&table)).is_ok_and(|table| table.len() <= HOT_TABLE_BYTES) {
             recorder.atomic_read(&table).map_err(index_err)?;
         }
-        SegmentVectors::open(&recorder, &segment.segment_id().uuid_string())?;
+        SegmentVectors::open(index.directory(), &segment.segment_id().uuid_string())?;
     }
     let recorded = recorder.take();
     drop(searcher);

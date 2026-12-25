@@ -239,7 +239,7 @@ async fn run_bulk(
     }
     let body = std::str::from_utf8(&body).map_err(|_| Error::invalid("bulk body is not UTF-8"))?;
     let require_alias = strict_flag(params, "require_alias")?.unwrap_or(false);
-    let mut actions = parse_bulk(body, default_index, Source::from_params(params), require_alias)?;
+    let mut actions = parse_bulk(body, default_index, Source::from_params(params)?, require_alias)?;
 
     // Group documents by index, remembering where each came from.
     let mut outcomes: Vec<Option<Written>> = (0..actions.len()).map(|_| None).collect();

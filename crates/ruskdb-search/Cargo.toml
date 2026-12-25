@@ -12,6 +12,7 @@ ruskdb-analysis.workspace = true
 ruskdb-storage.workspace = true
 ruskdb-metastore.workspace = true
 ruskdb-split.workspace = true
+ruskdb-vector.workspace = true
 tantivy.workspace = true
 tantivy-fst.workspace = true
 levenshtein_automata.workspace = true

@@ -86,7 +86,10 @@ pub(crate) fn settle(field: &mut FieldMapping, path: &str) -> Result<()> {
         Some(name) => name.as_str().and_then(Element::parse).ok_or_else(|| {
             let known: Vec<&str> = Element::ALL.iter().map(|element| element.name()).collect();
             let name = java_text(name);
-            mapping_error(format!("invalid element_type [{name}]; available types are [{}]", known.join(", ")))
+            mapping_error(format!(
+                "invalid element_type [{name}]; available types are [{}]",
+                known.join(", ")
+            ))
         })?,
     };
     if element == Element::Float {
@@ -203,8 +206,14 @@ const WAYS: &[Way] = &[
     },
 ];
 
-const QUANTIZED_GRAPH: &[&str] =
-    &["m", "ef_construction", "confidence_interval", "rescore_vector", "on_disk_rescore", "flat_index_threshold"];
+const QUANTIZED_GRAPH: &[&str] = &[
+    "m",
+    "ef_construction",
+    "confidence_interval",
+    "rescore_vector",
+    "on_disk_rescore",
+    "flat_index_threshold",
+];
 
 /// Whether a field indexed one way may from now on be indexed another.
 fn may_become(old: &str, new: &str) -> bool {
@@ -224,7 +233,10 @@ fn may_become(old: &str, new: &str) -> bool {
 
 fn read_index(value: Value, element: Element, dims: Option<usize>, path: &str) -> Result<Value> {
     let Value::Object(mut given) = value else {
-        return Err(caused("class_cast_exception", format!("[index_options] of [{path}] has to be an object")));
+        return Err(caused(
+            "class_cast_exception",
+            format!("[index_options] of [{path}] has to be an object"),
+        ));
     };
     let Some(kind) = given.remove("type").filter(|kind| !kind.is_null()) else {
         return Err(mapping_error("[index_options] requires field [type] to be configured"));
@@ -519,9 +531,12 @@ mod tests {
         let indexed = |index: Value| field(json!({"dims": 64, "index_options": index})).unwrap();
         let change = |old: &FieldMapping, new: &FieldMapping| merge(&mut old.clone(), new, "v");
         let names: Vec<&str> = WAYS.iter().map(|way| way.name).collect();
-        let allowed = ["YYYY·····", "·YYY·····", "··YY·····", "···Y·····", "YYYYYYYYY"]
-            .into_iter()
-            .chain(["YYYY·YYY·", "YYYY··YY·", "···Y···Y·", "········Y"]);
+        let allowed = ["YYYY·····", "·YYY·····", "··YY·····", "···Y·····", "YYYYYYYYY"].into_iter().chain([
+            "YYYY·YYY·",
+            "YYYY··YY·",
+            "···Y···Y·",
+            "········Y",
+        ]);
         for (old, allowed) in names.iter().zip(allowed) {
             for (new, allowed) in names.iter().zip(allowed.chars()) {
                 let result = change(&indexed(json!({"type": old})), &indexed(json!({"type": new})));
@@ -538,7 +553,9 @@ mod tests {
         assert!(unknown.is_completed_by(&known) && !known.is_completed_by(&known));
         assert!(change(&unknown, &known).is_ok());
         assert_eq!(
-            change(&known, &field(json!({"dims": 6, "similarity": "l2_norm"})).unwrap()).unwrap_err().to_string(),
+            change(&known, &field(json!({"dims": 6, "similarity": "l2_norm"})).unwrap())
+                .unwrap_err()
+                .to_string(),
             "Mapper for [v] conflicts with existing mapper:\n\tCannot update parameter [dims] from [5] to \
              [6]\n\tCannot update parameter [similarity] from [cosine] to [l2_norm]"
         );

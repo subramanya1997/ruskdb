@@ -132,6 +132,15 @@ impl QueryBuilder {
                 }
             });
         }
+        if let Some(system) = self.mapper.system_fields() {
+            let inside = |field: &str| {
+                field.strip_prefix(name).is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+            };
+            for field in self.mapper.vectors().iter().filter(|field| inside(&field.name)) {
+                let listed = Term::from_field_text(system.field_names, &field.name);
+                each.push(CachedTermQuery::boxed(listed, IndexRecordOption::Basic));
+            }
+        }
         Ok(match each.len() {
             0 => Box::new(EmptyQuery),
             1 => self.unweighed(each.pop().expect("length checked")),

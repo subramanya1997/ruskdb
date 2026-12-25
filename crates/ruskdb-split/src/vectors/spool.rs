@@ -73,21 +73,25 @@ impl VectorSpool {
         let mut stored = Vec::with_capacity(self.fields.len());
         for field in self.fields.values_mut() {
             field.out.flush().map_err(index_err)?;
-            let mut by_place: Vec<_> = field.places.iter().zip(0usize..).map(|(place, at)| (*place, at)).collect();
+            let mut by_place: Vec<_> =
+                field.places.iter().zip(0usize..).map(|(place, at)| (*place, at)).collect();
             by_place.sort_unstable();
             stored.push((dir.get_file_handle(&field.file).map_err(read_error)?, by_place));
         }
         for segment in index.searchable_segments().map_err(index_err)? {
             let id = segment.id().uuid_string();
             let segment = tantivy::SegmentReader::open(&segment).map_err(index_err)?;
-            let places = places(&segment)?.ok_or_else(|| Error::Internal("documents without places".into()))?;
+            let places =
+                places(&segment)?.ok_or_else(|| Error::Internal("documents without places".into()))?;
             let mut writer = VectorsWriter::new(&self.dir, &id, segment.max_doc());
             for ((name, field), (stored, by_place)) in self.fields.iter().zip(&stored) {
                 let size = field.space.bytes();
                 let mut out = writer.field(name, field.space);
                 for doc in 0..segment.max_doc() {
                     let Some(place) = places.first(doc) else { continue };
-                    let Ok(found) = by_place.binary_search_by_key(&place, |(place, _)| *place) else { continue };
+                    let Ok(found) = by_place.binary_search_by_key(&place, |(place, _)| *place) else {
+                        continue;
+                    };
                     let at = by_place[found].1;
                     let vector = stored.read_bytes(at * size..(at + 1) * size).map_err(index_err)?;
                     out.push(doc, &vector, field.magnitudes[at])?;

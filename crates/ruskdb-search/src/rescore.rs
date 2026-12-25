@@ -9,7 +9,7 @@ use tantivy::query::{EnableScoring, Query};
 use tantivy::{DocSet, SegmentReader};
 
 use crate::leaf::{SplitStats, err};
-use crate::query::QueryBuilder;
+use crate::query::Built;
 use crate::request::{Rescore, ScoreMode};
 use crate::response::single;
 use crate::top::Candidate;
@@ -31,14 +31,13 @@ pub(crate) struct Scoring {
 
 /// Makes the passes ready, and adds clauses in them that have a name to
 /// `named`.
-pub(crate) fn passes(
+pub(crate) fn passes<E>(
     asked: &[Rescore],
-    builder: &QueryBuilder,
-    now: i128,
+    build: impl Fn(&Value) -> Result<Built, E>,
     named: &mut Vec<(String, Box<dyn Query>)>,
-) -> Result<Vec<Pass>> {
+) -> Result<Vec<Pass>, E> {
     let pass = |asked: &Rescore| {
-        let built = builder.build_at(&asked.query, now)?;
+        let built = build(&asked.query)?;
         named.extend(built.named);
         Ok(Pass {
             window: asked.window,

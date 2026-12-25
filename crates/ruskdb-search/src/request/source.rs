@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use ruskdb_common::{Error, Result, glob};
 use serde_json::{Map, Value, value::RawValue};
 
-use super::parse::{names, parsing, token, unknown_key};
+use super::parse::{flag, names, parsing, token, unknown_key};
 
 /// The fields of a document to return. Names are paths (`price.amount`)
 /// and may use `*`; naming an object keeps everything inside it.
@@ -14,6 +14,9 @@ pub struct SourceFilter {
     /// Empty keeps every field that is not excluded.
     pub includes: Vec<String>,
     pub excludes: Vec<String>,
+    /// Whether to leave out vectors that are not named; if nothing is said it
+    /// depends on the index.
+    pub exclude_vectors: Option<bool>,
 }
 
 impl SourceFilter {
@@ -29,19 +32,27 @@ impl SourceFilter {
                         ("excludes" | "exclude", Value::Array(_) | Value::String(_)) => {
                             filter.excludes = names(key, value)?;
                         }
+                        ("exclude_vectors", Value::Bool(_) | Value::String(_)) => {
+                            filter.exclude_vectors = Some(flag(key, value)?);
+                        }
                         _ => return Err(unknown_key(key, value)),
                     }
                 }
                 Ok(filter)
             }
             Value::Array(_) | Value::String(_) => {
-                Ok(Self { includes: names("_source", value)?, excludes: Vec::new() })
+                Ok(Self { includes: names("_source", value)?, ..Self::default() })
             }
             other => Err(parsing(format!(
                 "Expected one of [VALUE_BOOLEAN, VALUE_STRING, START_ARRAY, START_OBJECT] but found [{}]",
                 token(other)
             ))),
         }
+    }
+
+    /// Whether it names any fields.
+    pub(crate) fn chooses(&self) -> bool {
+        !self.includes.is_empty() || !self.excludes.is_empty()
     }
 
     /// The wanted fields of a document given as JSON text.

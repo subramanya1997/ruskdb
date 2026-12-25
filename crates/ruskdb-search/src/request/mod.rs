@@ -17,6 +17,7 @@ pub use parse::time_value;
 pub use sort::{Missing, Mode, NumericType, SortKey};
 pub use source::SourceFilter;
 
+use crate::knn::Knn;
 use parse::{flag, float, int, parsing, token, unknown_key};
 
 pub const DEFAULT_SIZE: usize = 10;
@@ -65,8 +66,10 @@ impl TrackTotal {
 
 #[derive(Debug, Clone)]
 pub struct SearchRequest {
-    /// Query DSL. `None` means match everything.
+    /// Query DSL. `None` means match everything, or what `knn` finds.
     pub query: Option<Value>,
+    /// What is nearest to vectors, added to what the query finds.
+    pub knn: Vec<Knn>,
     pub from: usize,
     pub size: usize,
     /// Empty sorts by relevance score, descending.
@@ -126,6 +129,7 @@ impl Default for SearchRequest {
     fn default() -> Self {
         Self {
             query: None,
+            knn: Vec::new(),
             from: 0,
             size: DEFAULT_SIZE,
             sort: Vec::new(),
@@ -174,6 +178,8 @@ impl SearchRequest {
                 for (key, value) in body {
                     request.read(key, value)?;
                 }
+                let size = request.size;
+                request.knn.iter_mut().try_for_each(|knn| knn.settle(size))?;
             }
             other => {
                 return Err(parsing(format!("Expected [START_OBJECT] but found [{}]", token(other))));
@@ -187,6 +193,7 @@ impl SearchRequest {
         match (key, value) {
             (_, Value::Null) => return Err(unknown_key(key, value)),
             ("query", Value::Object(_)) => self.query = Some(value.clone()),
+            ("knn", Value::Object(_) | Value::Array(_)) => self.knn = Knn::sections(value)?,
             ("post_filter", Value::Object(_)) => self.post_filter = Some(value.clone()),
             ("from", _) => self.from = parse::from(int(key, value)?)?,
             ("size", _) => self.size = parse::size(int(key, value)?)?,
@@ -230,11 +237,7 @@ impl SearchRequest {
             ("stats", Value::Array(_)) => self.count_in(parse::names(key, value)?)?,
             ("ext" | "runtime_mappings", Value::Object(options)) if options.is_empty() => {}
             ("script_fields", Value::Object(fields)) if fields.is_empty() => {}
-            (
-                "ext" | "runtime_mappings" | "script_fields" | "knn" | "retriever" | "rank",
-                Value::Object(_),
-            )
-            | ("knn", Value::Array(_)) => {
+            ("ext" | "runtime_mappings" | "script_fields" | "retriever" | "rank", Value::Object(_)) => {
                 return Err(Error::invalid(format!("[{key}] is not supported yet")));
             }
             _ => return Err(unknown_key(key, value)),
@@ -299,6 +302,7 @@ impl SearchRequest {
     /// True when the query matches every document.
     pub fn is_match_all(&self) -> bool {
         match &self.query {
+            _ if !self.knn.is_empty() => false,
             None => true,
             Some(q) => q.as_object().is_some_and(|o| {
                 o.len() == 1
@@ -320,7 +324,7 @@ impl SearchRequest {
 
     /// Whether nothing but suggestions is wanted.
     pub(crate) fn only_suggests(&self) -> bool {
-        self.suggest.is_some() && self.query.is_none() && self.aggs.is_none()
+        self.suggest.is_some() && self.query.is_none() && self.knn.is_empty() && self.aggs.is_none()
     }
 }
 

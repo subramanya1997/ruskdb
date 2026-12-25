@@ -11,7 +11,7 @@ mod spool;
 use std::sync::Arc;
 
 use ruskdb_common::{DenseVector, Error, FieldMapping, Problem, Result, java_text};
-use ruskdb_vector::{Element, Encoded, Numbers, Space};
+use ruskdb_vector::{Encoded, Numbers, Space};
 use serde_json::Value;
 
 use crate::document::refused;
@@ -87,7 +87,9 @@ pub(crate) fn take(field: &VectorField, id: &str, value: &Value) -> Result<Taken
     let Some(space) = vector.space() else {
         let completed = mapping.with_dims(dims, name).map_err(|error| match error {
             // Not wrapped, as it is no trouble with a mapping somebody gave.
-            Error::Problem(problem) => problem.cause.map_or(Problem { cause: None, ..*problem }, |c| *c).into(),
+            Error::Problem(problem) => {
+                problem.cause.map_or(Problem { cause: None, ..*problem }, |c| *c).into()
+            }
             other => other,
         })?;
         // The dimensions are there to stay, so the vector has to be as well.

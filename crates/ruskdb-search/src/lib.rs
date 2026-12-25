@@ -5,6 +5,7 @@ mod decimal;
 mod fetch;
 mod fuzzy;
 mod highlight;
+mod knn;
 mod leaf;
 mod limits;
 mod phrase;
