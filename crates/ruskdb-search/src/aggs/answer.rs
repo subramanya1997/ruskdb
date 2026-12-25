@@ -3,6 +3,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use ruskdb_common::Result;
 use ruskdb_script::Env;
@@ -74,7 +75,7 @@ pub(crate) struct Hits {
     pub number: usize,
     pub total: u64,
     pub max_score: Option<f32>,
-    pub list: Vec<(Found, Option<Value>)>,
+    pub list: Vec<(Found, Option<Arc<Value>>)>,
 }
 
 #[derive(Debug, Clone)]
@@ -116,7 +117,12 @@ impl<'a> Finishing<'a> {
 
     /// What an aggregation wanted to know of other documents.
     pub fn known(&self, agg: &Agg) -> Option<&'a Known> {
-        self.comparison.0.get(&agg.number)
+        self.comparison.known.get(&agg.number)
+    }
+
+    /// A document that an aggregation returns, if it was needed already.
+    pub fn loaded(&self, agg: &Agg, found: &Found) -> Option<Arc<Value>> {
+        self.comparison.loaded.hits.get(&(agg.number, found.address)).map(|(hit, _)| hit.clone())
     }
 
     pub fn shape(&self, agg: &Agg) -> &'a Shape {
@@ -207,7 +213,8 @@ impl Answer {
         match self.body {
             Body::Metric(_) => {}
             Body::Hits(hits) => {
-                let list = hits.list.into_iter().filter_map(|(_, hit)| hit).collect();
+                let list =
+                    hits.list.into_iter().filter_map(|(_, hit)| hit).map(Arc::unwrap_or_clone).collect();
                 let total = match style.total_as_int {
                     true => json!(hits.total),
                     false => json!({ "value": hits.total, "relation": "eq" }),
