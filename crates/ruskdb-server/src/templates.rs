@@ -12,15 +12,14 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ruskdb_common::{
-    CURRENT_FORMAT, Error, FieldMapping, IndexConfig, Kind, Mapping, Problem, Result, TIMESTAMP,
-};
+use ruskdb_common::{CURRENT_FORMAT, Error, IndexConfig, Problem, Result, TIMESTAMP};
 use ruskdb_metastore::aliases::validate_alias_name;
 use ruskdb_metastore::names::{date_name, matches};
 use ruskdb_metastore::{Alias, FailureOptions, Lifecycle, Manifest, Section, Streams, now_ms};
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
+use self::merge::Layers;
 pub(crate) use self::merge::overlay_values;
 use crate::Node;
 use crate::api::settings;
@@ -135,6 +134,8 @@ impl Section for Templates {
 #[derive(Debug, Clone, Default)]
 pub struct Design {
     pub config: IndexConfig,
+    /// What its mapping is made of.
+    layers: Layers,
     pub aliases: BTreeMap<String, Alias>,
     /// Those of a data stream, if anything is said about them.
     pub options: Option<Value>,
@@ -184,25 +185,32 @@ impl Design {
         self.lifecycle.as_ref().map(Lifecycle::deserialize).transpose().map_err(Error::internal)
     }
 
-    pub(crate) fn add(&mut self, content: &Content) -> Result<()> {
-        if let Some(settings) = &content.settings {
-            settings::apply(&mut self.config, settings)?;
-        }
-        if let Some(mappings) = &content.mappings {
-            let known = &mut self.config.mapping;
-            merge::overlay(known, Mapping::from_request_for(mappings, known)?)?;
-            about_source_mode(mappings);
-        }
-        if let Some(options) = &content.data_stream_options {
-            put_over(&mut self.options, options);
-        }
-        if let Some(lifecycle) = &content.lifecycle {
-            put_over(&mut self.lifecycle, lifecycle);
-            if let Some(Value::Object(lifecycle)) = &mut self.lifecycle {
-                lifecycle.retain(|_, value| !value.is_null());
+    /// Adds what is said one after the other.
+    fn add(&mut self, contents: &[&Content]) -> Result<()> {
+        self.add_settings(contents)?;
+        for content in contents {
+            if let Some(mappings) = &content.mappings {
+                self.layers.add(mappings)?;
+                about_source_mode(mappings);
             }
+            if let Some(options) = &content.data_stream_options {
+                put_over(&mut self.options, options);
+            }
+            if let Some(lifecycle) = &content.lifecycle {
+                put_over(&mut self.lifecycle, lifecycle);
+                if let Some(Value::Object(lifecycle)) = &mut self.lifecycle {
+                    lifecycle.retain(|_, value| !value.is_null());
+                }
+            }
+            self.add_aliases(content)?;
         }
-        self.add_aliases(content)
+        self.config.mapping = self.layers.mapping()?;
+        Ok(())
+    }
+
+    fn add_settings(&mut self, contents: &[&Content]) -> Result<()> {
+        let mut settings = contents.iter().filter_map(|content| content.settings.as_ref());
+        settings.try_for_each(|settings| settings::apply(&mut self.config, settings))
     }
 
     fn add_aliases(&mut self, content: &Content) -> Result<()> {
@@ -376,31 +384,23 @@ impl Templates {
         found
     }
 
-    /// What an index template gives on its own.
-    pub fn compose(&self, index: &str, template: &IndexTemplate) -> Result<Design> {
+    /// What an index template gives together with what is said on top of it.
+    pub fn compose(&self, index: &str, template: &IndexTemplate, more: &[&Content]) -> Result<Design> {
+        let components = template.composed_of.iter().filter_map(|name| self.component.get(name));
+        let contents = components.map(|component| &component.template).chain(&template.template);
+        let contents: Vec<&Content> = contents.chain(more.iter().copied()).collect();
         let mut design = Design::new(index);
         if template.data_stream.is_some() {
-            let time = FieldMapping::new(Kind::Date);
-            design.config.mapping.properties.insert(TIMESTAMP.into(), time);
-        }
-        for component in template.composed_of.iter().filter_map(|name| self.component.get(name)) {
-            design.add(&component.template)?;
-        }
-        if let Some(content) = &template.template {
-            design.add(content)?;
-        }
-        if template.data_stream.is_some() {
-            let options = &mut design.config.mapping.options;
-            options.insert("_data_stream_timestamp".into(), json!({ "enabled": true }));
+            design.layers.add(&json!({ "properties": { TIMESTAMP: { "type": "date" } } }))?;
         }
         // Then no document can be found without its routing.
         if template.data_stream.is_some_and(|stream| stream.allow_custom_routing) {
+            design.layers.add(&json!({ "_routing": { "required": true } }))?;
+        }
+        design.add(&contents)?;
+        if template.data_stream.is_some() {
             let options = &mut design.config.mapping.options;
-            if options.get("_routing").is_some_and(|routing| routing["required"] == json!(false)) {
-                let reason = "contradicting `_routing.required` settings";
-                return Err(Problem::bad("mapper_parsing_exception", reason).into());
-            }
-            options.insert("_routing".into(), json!({ "required": true }));
+            options.insert("_data_stream_timestamp".into(), json!({ "enabled": true }));
         }
         Ok(design)
     }
@@ -408,7 +408,7 @@ impl Templates {
     /// What an index of this name will be like if a write creates it.
     pub(crate) fn planned(&self, index: &str) -> Result<IndexConfig> {
         let design = match self.matching(index, false) {
-            Some((_, template)) => self.compose(index, template)?,
+            Some((_, template)) => self.compose(index, template, &[])?,
             None => self.design(index, &Content::default())?,
         };
         Ok(design.config)
@@ -416,11 +416,9 @@ impl Templates {
 
     /// The index that a request asks for, with what templates add to it.
     pub fn design(&self, index: &str, request: &Content) -> Result<Design> {
-        let mut design = Design::new(index);
-        if let Some(settings) = &request.settings {
-            settings::apply(&mut design.config, settings)?;
-        }
-        let hidden = design.config.is_hidden();
+        let mut asked = Design::new(index);
+        asked.add_settings(&[request])?;
+        let hidden = asked.config.is_hidden();
         if let Some((name, template)) = self.matching(index, hidden) {
             if template.data_stream.is_some() {
                 return Err(Error::invalid(format!(
@@ -428,35 +426,24 @@ impl Templates {
                      creates data streams only, use create data stream api instead"
                 )));
             }
-            let mut design = self.compose(index, template)?;
-            design.add(request)?;
-            return Ok(design);
+            return self.compose(index, template, &[request]);
         }
-        let mut design = Design::new(index);
         let legacy = self.legacy_matching(index, hidden);
         if legacy.is_empty() {
-            design.add(request)?;
-            return Ok(design);
+            asked.add(&[request])?;
+            return Ok(asked);
         }
-        let mut mappings = Map::new();
-        for content in legacy.iter().map(|template| &template.content).chain([request]) {
-            if let Some(settings) = &content.settings {
-                settings::apply(&mut design.config, settings)?;
-            }
+        let contents: Vec<&Content> =
+            legacy.iter().map(|template| &template.content).chain([request]).collect();
+        let mut design = Design::new(index);
+        design.add_settings(&contents)?;
+        for content in contents {
             design.add_aliases(content)?;
-            if let Some(content) = &content.mappings {
-                // Written one way, so that the same field is found at the
-                // same place.
-                let known = &mut design.config.mapping;
-                let over = Mapping::from_request_for(content, known)?;
-                let Value::Object(mut over) = serde_json::to_value(over).map_err(Error::internal)? else {
-                    continue;
-                };
-                merge::fill_in(&mut over, &mappings);
-                mappings = over;
-                *known = Mapping::from_request(&Value::Object(mappings.clone()))?;
+            if let Some(mappings) = &content.mappings {
+                design.layers.fill_in(mappings)?;
             }
         }
+        design.config.mapping = design.layers.mapping()?;
         Ok(design)
     }
 
@@ -708,7 +695,7 @@ impl Node {
     }
 
     fn check_template(&self, all: &Templates, name: &str, template: &IndexTemplate) -> Result<()> {
-        let design = all.compose("template-check", template);
+        let design = all.compose("template-check", template, &[]);
         if template.data_stream.is_none()
             && design.as_ref().is_ok_and(|design| !matches!(design.failure_options(), Ok(None)))
         {
@@ -749,7 +736,7 @@ impl Node {
     /// may be about fields of other parts and have to wait.
     fn check_content(&self, content: &Content) -> Result<()> {
         let mut design = Design::new("template-check");
-        design.add(content)?;
+        design.add(&[content])?;
         design.aliases.keys().try_for_each(|alias| validate_alias_name(alias))
     }
 

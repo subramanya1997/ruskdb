@@ -21,7 +21,7 @@ use super::options::{Params, flag};
 use super::stream_options::IN_TEMPLATE;
 use super::{ApiResult, json_body, settings};
 use crate::Node;
-use crate::streams::{add_own, prepare};
+use crate::streams::{content_of, prepare};
 use crate::templates::{
     ComponentTemplate, Content, IndexTemplate, LegacyTemplate, StreamTemplate, Templates, failed_validation,
     invalid_template, problem,
@@ -494,10 +494,8 @@ fn simulated(all: &Templates, name: &str, index: &str, own: Option<&Own>, params
     let style = Style::of(params);
     // Names of aliases that depend on the index are shown as they are in
     // the template.
-    let mut design = all.compose(index, template)?;
-    if let Some(own) = own {
-        add_own(&mut design, own)?;
-    }
+    let own = own.map(content_of);
+    let mut design = all.compose(index, template, &own.iter().collect::<Vec<_>>())?;
     if template.data_stream.is_some() {
         prepare(&mut design.config, None)?;
     }

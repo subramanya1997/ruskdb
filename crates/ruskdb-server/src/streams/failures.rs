@@ -295,7 +295,7 @@ impl Node {
         let Some(template) = template.filter(|template| template.data_stream.is_some()) else {
             return Ok(Store::None);
         };
-        let own = templates.compose(&to.index, template)?.failure_options()?;
+        let own = templates.compose(&to.index, template, &[])?.failure_options()?;
         if !self.keeps_failures(&to.index, own.as_ref()).await? {
             return Ok(Store::NotEnabled);
         }
