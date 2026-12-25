@@ -182,7 +182,8 @@ pub fn required_role(method: &Method, path: &str) -> Option<Role> {
         }
         // Continuing and ending searches, which are in the path or the body.
         (Some("_search"), Some("scroll")) | (Some("_pit"), None) => return Some(Role::Read),
-        (Some("_validate"), Some("query")) => return Some(Role::Read),
+        (Some("_validate"), Some("query")) | (Some("_render"), Some("template")) => return Some(Role::Read),
+        (Some("_search" | "_msearch"), Some("template")) => return Some(Role::Read),
         // Copies are written, and whoever may write may read. The rest is
         // about operations that a key for writing can begin.
         (Some("_reindex" | "_delete_by_query" | "_update_by_query"), _) if *method == Method::POST => {
@@ -209,7 +210,7 @@ pub fn required_role(method: &Method, path: &str) -> Option<Role> {
     match path.split('/').nth(2) {
         Some("_doc" | "_source") => return Some(reading_or(Role::Write)),
         Some("_create" | "_update") => return Some(Role::Write),
-        Some("_explain" | "_validate") => return Some(Role::Read),
+        Some("_explain" | "_validate" | "_termvectors" | "_search" | "_msearch") => return Some(Role::Read),
         Some("_alias" | "_aliases" | "_block" | "_mapping" | "_settings") => {
             return Some(reading_or(Role::Admin));
         }
@@ -225,8 +226,18 @@ pub fn required_role(method: &Method, path: &str) -> Option<Role> {
         return Some(Role::Write);
     }
     // Searching is a read even though clients send it as POST.
-    const SEARCHES: &[&str] =
-        &["_search", "_msearch", "_mget", "_count", "_suggest", "_pit", "_analyze", "_field_caps"];
+    const SEARCHES: &[&str] = &[
+        "_search",
+        "_msearch",
+        "_mget",
+        "_count",
+        "_suggest",
+        "_pit",
+        "_analyze",
+        "_field_caps",
+        "_mtermvectors",
+        "_rank_eval",
+    ];
     if SEARCHES.contains(&last) || matches!(*method, Method::GET | Method::HEAD) {
         return Some(Role::Read);
     }
@@ -343,6 +354,18 @@ mod tests {
             (Method::POST, "/logs/_explain/_bulk"),
             (Method::POST, "/_field_caps"),
             (Method::POST, "/logs/_field_caps"),
+            (Method::POST, "/logs/_termvectors"),
+            (Method::POST, "/logs/_termvectors/1"),
+            (Method::POST, "/_mtermvectors"),
+            (Method::POST, "/logs/_mtermvectors"),
+            (Method::POST, "/_rank_eval"),
+            (Method::POST, "/logs/_rank_eval"),
+            (Method::POST, "/_render/template"),
+            (Method::POST, "/_render/template/_bulk"),
+            (Method::POST, "/_search/template"),
+            (Method::POST, "/logs/_search/template"),
+            (Method::POST, "/_msearch/template"),
+            (Method::POST, "/logs/_msearch/template"),
             (Method::GET, "/logs"),
             (Method::HEAD, "/logs"),
             (Method::GET, "/logs/_stats"),

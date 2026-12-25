@@ -27,7 +27,7 @@ use crate::top::Candidate;
 
 use columns::ColumnAsked;
 pub(crate) use columns::{Opened, SystemColumns};
-pub(crate) use document::Held;
+pub(crate) use document::{Document, Held};
 use fields::{FieldPlan, StoredPlan};
 use vectors::VectorPlan;
 pub(crate) use vectors::is_long;
