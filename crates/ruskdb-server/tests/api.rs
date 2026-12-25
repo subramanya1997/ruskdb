@@ -839,6 +839,10 @@ async fn api_keys_enforce_roles() {
         ("read", Method::POST, "/logs/_bulk", Value::Null, false),
         ("read", Method::PUT, "/other", json!({}), false),
         ("read", Method::GET, "/_ruskdb/keys", Value::Null, false),
+        // Whoever was given an id may close it, but not what others have open.
+        ("read", Method::DELETE, "/_search/scroll", json!({ "scroll_id": "_all" }), false),
+        ("read", Method::DELETE, "/_search/scroll/_all", Value::Null, false),
+        ("write", Method::DELETE, "/_search/scroll?scroll_id=_all", Value::Null, false),
         ("write", Method::POST, "/logs/_doc", doc.clone(), true),
         ("write", Method::POST, "/logs/_search", search.clone(), true),
         ("write", Method::POST, "/logs/_update/mine", json!({ "doc": doc, "doc_as_upsert": true }), true),
@@ -860,6 +864,15 @@ async fn api_keys_enforce_roles() {
             assert_eq!(status, StatusCode::FORBIDDEN, "{role} {method} {path}");
             assert_eq!(error_type(&response), "security_exception");
         }
+    }
+    let read = Some(keys["read"].as_str());
+    for key in [read, admin] {
+        let path = "/logs/_search?scroll=1m";
+        let (_, page) = api.with_key(read, Method::POST, path, search.clone()).await;
+        let id = if key == read { &page["_scroll_id"] } else { &json!("_all") };
+        let body = json!({ "scroll_id": id });
+        let (status, closed) = api.with_key(key, Method::DELETE, "/_search/scroll", body).await;
+        assert_eq!((status, &closed["num_freed"]), (StatusCode::OK, &json!(1)));
     }
     // Elasticsearch clients send "ApiKey"; that scheme works too.
     let request = Request::builder()

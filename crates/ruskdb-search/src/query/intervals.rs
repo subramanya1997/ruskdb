@@ -281,6 +281,23 @@ impl Source {
         }
     }
 
+    fn typed<'a>(&'a self, visitor: &mut dyn FnMut(&'a Term, bool)) {
+        match self {
+            Self::Words(words) => words.typed(visitor),
+            Self::Ordered(sources)
+            | Self::Adjacent(sources)
+            | Self::Unordered(sources)
+            | Self::Any(sources) => sources.iter().for_each(|source| source.typed(visitor)),
+            Self::Repeated(source, _) | Self::After(source, _) | Self::Close(source, _) => {
+                source.typed(visitor)
+            }
+            Self::Filtered { source, other, .. } => {
+                source.typed(visitor);
+                other.typed(visitor);
+            }
+        }
+    }
+
     fn finder(&self, segment: &SegmentReader) -> tantivy::Result<Finder> {
         let each = |sources: &[Source]| {
             sources.iter().map(|source| source.finder(segment)).collect::<tantivy::Result<Vec<_>>>()
@@ -517,6 +534,10 @@ impl Shape for Intervals {
         };
         self.source.clone().each_mut(&mut add).expect("adding a word cannot fail");
         terms.into_iter().collect()
+    }
+
+    fn typed<'a>(&'a self, visitor: &mut dyn FnMut(&'a Term, bool)) {
+        self.source.typed(visitor);
     }
 
     fn open(&self, segment: &SegmentReader) -> tantivy::Result<Box<dyn Pattern>> {

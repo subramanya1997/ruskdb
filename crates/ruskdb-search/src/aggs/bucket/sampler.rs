@@ -283,6 +283,8 @@ const SAMPLED: &[&str] = &[
     "percentiles",
     "range",
     "rare_terms",
+    "significant_terms",
+    "significant_text",
     "stats",
     "sum",
     "terms",
@@ -315,12 +317,6 @@ impl RandomSampler {
 
     fn check_inside(name: &str, level: &Level) -> Result<()> {
         for agg in &level.aggs {
-            if agg.kind.starts_with("significant_") {
-                return Err(crate::aggs::options::not_yet(format!(
-                    "[{}] inside of [random_sampler]",
-                    agg.kind
-                )));
-            }
             if !SAMPLED.contains(&agg.kind.as_str()) {
                 return Err(refused(format!(
                     "[random_sampler] aggregation [{name}] does not support sampling [{}] aggregation [{}]",

@@ -12,6 +12,7 @@ use serde_json::{Map, Value, json};
 use super::ApiResult;
 use super::asked::Asked;
 use crate::Node;
+use crate::auth::Role;
 
 /// Ids one request may close.
 const MAX_IDS: usize = 1000;
@@ -88,20 +89,26 @@ async fn next_page(State(node): State<Node>, asked: Asked, id: Option<String>) -
 }
 
 /// `DELETE /_search/scroll`.
-pub(super) async fn clear_scroll(node: State<Node>, asked: Asked) -> ApiResult<Response> {
-    clear(node, asked, None).await
+pub(super) async fn clear_scroll(node: State<Node>, role: Role, asked: Asked) -> ApiResult<Response> {
+    clear(node, role, asked, None).await
 }
 
 /// `DELETE /_search/scroll/{ids}`.
 pub(super) async fn clear_scroll_by_path(
     node: State<Node>,
     Path(id): Path<String>,
+    role: Role,
     asked: Asked,
 ) -> ApiResult<Response> {
-    clear(node, asked, Some(id)).await
+    clear(node, role, asked, Some(id)).await
 }
 
-async fn clear(State(node): State<Node>, asked: Asked, id: Option<String>) -> ApiResult<Response> {
+async fn clear(
+    State(node): State<Node>,
+    role: Role,
+    asked: Asked,
+    id: Option<String>,
+) -> ApiResult<Response> {
     asked.allow(&[&["scroll_id", "source", "source_content_type"]])?;
     let in_url = id.or_else(|| asked.params.text("scroll_id").map(str::to_owned)).unwrap_or_default();
     let mut found: Vec<String> = in_url.split(',').filter(|id| !id.is_empty()).map(str::to_owned).collect();
@@ -121,12 +128,15 @@ async fn clear(State(node): State<Node>, asked: Asked, id: Option<String>) -> Ap
     if found.len() > MAX_IDS {
         return Err(Error::invalid(format!("at most {MAX_IDS} scrolls can be cleared at once")).into());
     }
-    let mut freed = 0;
-    for id in &found {
-        freed += match id.as_str() {
-            "_all" => node.search.close_scrolls(),
-            id => node.search.close_scroll(id).await?,
-        };
+    let all = found.iter().any(|id| id == "_all");
+    // An id is known to whoever was given it. This is about everybody's.
+    if all && role < Role::Admin {
+        return Err(Error::Forbidden("ending all scrolls needs the Admin role".into()).into());
+    }
+    let ids: Vec<&str> = found.iter().map(String::as_str).filter(|id| *id != "_all").collect();
+    let mut freed = node.search.close_scrolls(&ids).await?;
+    if all {
+        freed += node.search.close_every_scroll().await;
     }
     Ok(closed(true, freed))
 }

@@ -189,6 +189,11 @@ impl Shape for ShingledWord {
         vec![self.word.clone()]
     }
 
+    fn typed<'a>(&'a self, visitor: &mut dyn FnMut(&'a Term, bool)) {
+        visitor(&self.word, true);
+        self.next.iter().for_each(|term| visitor(term, true));
+    }
+
     fn open(&self, segment: &SegmentReader) -> tantivy::Result<Box<dyn Pattern>> {
         let read = |term: &Term| postings(segment, term, IndexRecordOption::WithFreqsAndPositions);
         let mut next = Vec::with_capacity(self.next.len());

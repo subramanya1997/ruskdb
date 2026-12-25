@@ -74,6 +74,12 @@ impl Shape for Phrase {
         self.places.iter().flat_map(|place| place.words.terms()).cloned().collect()
     }
 
+    fn typed<'a>(&'a self, visitor: &mut dyn FnMut(&'a Term, bool)) {
+        for place in &self.places {
+            place.words.typed(visitor);
+        }
+    }
+
     fn open(&self, segment: &SegmentReader) -> tantivy::Result<Box<dyn Pattern>> {
         let sets: Vec<&[Term]> = self.places.iter().map(|place| place.words.terms()).collect();
         // The same words are read once, however many places they have.

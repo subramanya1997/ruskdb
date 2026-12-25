@@ -83,6 +83,13 @@ impl Wanted {
         }
     }
 
+    /// Shows the words, if no pattern stands for them.
+    pub fn typed<'a>(&'a self, visitor: &mut dyn FnMut(&'a Term, bool)) {
+        if let Self::These(terms) = self {
+            terms.iter().for_each(|term| visitor(term, true));
+        }
+    }
+
     /// The words there are.
     pub fn resolve(&self, searcher: &Searcher) -> tantivy::Result<Self> {
         let (mut found, most, too_many): (Vec<Term>, usize, TooMany) = match self {
@@ -289,6 +296,9 @@ pub(super) trait Shape: Debug + Clone + Send + Sync + 'static {
     /// The words of a resolved shape, each as often as it counts.
     fn terms(&self) -> Vec<Term>;
 
+    /// Shows the words that were asked for as they are.
+    fn typed<'a>(&'a self, visitor: &mut dyn FnMut(&'a Term, bool));
+
     fn open(&self, segment: &SegmentReader) -> tantivy::Result<Box<dyn Pattern>>;
 }
 
@@ -322,6 +332,10 @@ impl<S: Shape> Query for PositionalQuery<S> {
             }
         };
         Ok(Box::new(PositionalWeight { shape, rank }))
+    }
+
+    fn query_terms<'a>(&'a self, visitor: &mut dyn FnMut(&'a Term, bool)) {
+        self.0.typed(visitor);
     }
 }
 

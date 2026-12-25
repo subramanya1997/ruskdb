@@ -55,7 +55,7 @@ impl Formula {
     }
 
     pub fn compute(&self, values: &[f64]) -> Result<f64> {
-        let sum = || values.iter().sum::<f64>();
+        let sum = || values.iter().fold(0.0, |sum, value| sum + value);
         Ok(match self {
             Formula::Number(number) => *number,
             Formula::Max => values.iter().copied().reduce(f64::max).unwrap_or(f64::NAN),

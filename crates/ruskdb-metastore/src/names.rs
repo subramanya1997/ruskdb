@@ -564,7 +564,11 @@ impl Metastore {
             [only] if only.alias.is_write_index != Some(false) => Some(only),
             several => several.iter().find(|member| member.alias.is_write_index == Some(true)),
         };
-        chosen.map(|member| names.destination(Cow::Owned(member.index.clone()))).ok_or_else(|| {
+        let to = |member: &Member| Destination {
+            routing: member.alias.index_routing.clone().filter(|routing| !routing.is_empty()),
+            ..names.destination(Cow::Owned(member.index.clone()))
+        };
+        chosen.map(|member| to(member)).ok_or_else(|| {
             Error::invalid(format!(
                 "no write index is defined for alias [{name}]. The write index may be explicitly disabled using \
                  is_write_index=false or the alias points to multiple indices without one being designated as a \
@@ -637,16 +641,16 @@ impl Names {
         };
         if let Some(stream) = self.streams.get(&name) {
             let index = Cow::Owned(stream.last().index.clone());
-            return Destination { index, within: Some(within(&name, stream, false)) };
+            return Destination { index, within: Some(within(&name, stream, false)), routing: None };
         }
         let within = self.streams.of(&name).map(|(stream, about)| within(stream, about, true));
-        Destination { index: name, within }
+        Destination { index: name, within, routing: None }
     }
 }
 
 impl Destination<'_> {
     pub fn into_owned(self) -> Destination<'static> {
-        Destination { index: Cow::Owned(self.index.into_owned()), within: self.within }
+        Destination { index: Cow::Owned(self.index.into_owned()), within: self.within, routing: self.routing }
     }
 }
 
@@ -656,6 +660,8 @@ pub struct Destination<'a> {
     pub index: Cow<'a, str>,
     /// The data stream that index is part of.
     pub within: Option<Within>,
+    /// What the alias they were sent to has all of them routed by.
+    pub routing: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

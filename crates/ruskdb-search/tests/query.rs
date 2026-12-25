@@ -28,6 +28,9 @@ fn unmapped_fields_match_nothing() {
         let query = b.build(&dsl).unwrap_or_else(|e| panic!("{dsl}: {e}"));
         assert!(query.is::<tantivy::query::EmptyQuery>(), "{dsl}: {query:?}");
     }
+    // That says nothing about a field that the text names itself.
+    let named = json!({ "query_string": { "query": "status:500", "fields": ["nope"] } });
+    assert!(!b.build(&named).unwrap().is::<tantivy::query::EmptyQuery>());
 }
 
 #[test]
@@ -224,4 +227,39 @@ fn time_bounds_never_narrow_on_optional_or_negated_clauses() {
         builder().time_bounds(&json!({ "range": { "ts": { "gte": "soon" } } }), "ts", 0),
         (None, None)
     );
+}
+
+/// A search reads all postings of a query at once, before it goes through
+/// them. For that it has to know the words, however they have to stand.
+#[test]
+fn every_word_of_a_query_is_known_beforehand() {
+    let config = serde_json::from_value(json!({
+        "name": "p",
+        "format": 3,
+        "analysis": {
+            "filter": { "pairs": { "type": "shingle" } },
+            "analyzer": { "phrases": { "tokenizer": "standard", "filter": ["lowercase", "pairs"] } },
+        },
+        "mapping": { "properties": { "t": { "type": "text" }, "s": { "type": "text", "analyzer": "phrases" } } },
+    }));
+    let b = QueryBuilder::new(DocMapper::new(&config.unwrap()).unwrap());
+    let words = |rule: Value| json!({ "intervals": { "t": rule } });
+    for dsl in [
+        json!({ "match": { "t": "red boat" } }),
+        json!({ "match": { "s": "red boat" } }),
+        json!({ "match_phrase": { "t": "red boat" } }),
+        json!({ "match_phrase": { "s": "red boat" } }),
+        json!({ "match_phrase": { "t": { "query": "red boat", "slop": 2 } } }),
+        words(json!({ "match": { "query": "red boat" } })),
+        words(
+            json!({ "match": { "query": "red", "filter": { "before": { "match": { "query": "boat" } } } } }),
+        ),
+    ] {
+        let query = b.build(&dsl).unwrap();
+        let mut seen = std::collections::BTreeSet::new();
+        query.query_terms(&mut |term, _| {
+            seen.insert(term.value().as_str().unwrap().to_string());
+        });
+        assert_eq!(seen.into_iter().collect::<Vec<_>>(), ["boat", "red"], "{dsl}");
+    }
 }

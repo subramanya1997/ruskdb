@@ -1,5 +1,5 @@
-//! What aggregations answer: over nothing, over dates, and over documents
-//! that are spread in different ways.
+//! What aggregations answer: over nothing, over dates, over gaps, and over
+//! documents that are spread in different ways.
 
 use ruskdb_common::{Error, IndexConfig};
 use ruskdb_testkit::TestCluster;
@@ -15,6 +15,7 @@ fn config(name: &str) -> IndexConfig {
         "short": { "type": "date", "format": "yyyy-MM-dd" },
         "exact": { "type": "date_nanos" },
         "ip": { "type": "ip" },
+        "note": { "type": "text" },
     });
     let config = json!({
         "name": name, "format": 3, "timestamp_field": "day", "mapping": { "properties": fields },
@@ -79,6 +80,8 @@ async fn nothing_has_an_answer_for_every_aggregation() {
         "outer".into(),
         json!({ "filter": { "match_all": {} }, "aggs": { "inner": { "max": inner } } }),
     );
+    aggs.insert("notable".into(), json!({ "significant_terms": { "field": "tag" } }));
+    aggs.insert("words".into(), json!({ "significant_text": { "field": "note" } }));
     let ways = [
         // Without splits, with one that no document is found in, and with
         // one that need not be looked at.
@@ -93,6 +96,11 @@ async fn nothing_has_an_answer_for_every_aggregation() {
             assert_eq!(&answers[n.to_string()], wanted, "{kind} {options} on {index}, {query}");
         }
         assert_eq!(answers["outer"], json!({ "doc_count": 0, "inner": { "value": null } }));
+        // These know of the others all the same.
+        let others = u64::from(index == "full");
+        for name in ["notable", "words"] {
+            assert_eq!(answers[name], json!({ "doc_count": 0, "bg_count": others, "buckets": [] }));
+        }
     }
 }
 
@@ -200,6 +208,7 @@ async fn answers_do_not_depend_on_how_documents_are_spread() {
             if below(2) > 0 {
                 doc["flag"] = json!(below(3) == 0);
                 doc["ip"] = json!(format!("10.0.{}.{}", below(4), below(3)));
+                doc["note"] = json!(format!("Word{} and word{}", below(9), below(30)));
             }
             doc
         })
@@ -248,6 +257,10 @@ async fn answers_do_not_depend_on_how_documents_are_spread() {
         "auto": { "auto_date_histogram": { "field": "day", "buckets": 12 }, "aggs": metrics },
         "tag_auto": { "terms": tags, "aggs": {
             "auto": { "auto_date_histogram": { "field": "day", "buckets": 3 }, "aggs": { "tags": { "terms": tags } } } } },
+        "notable": { "significant_terms": { "field": "tag", "size": 50, "min_doc_count": 2 }, "aggs": metrics },
+        "flags": { "terms": { "field": "flag" }, "aggs": {
+            "tags": { "significant_terms": { "field": "tag", "background_filter": { "range": { "count": { "gt": 5 } } } } },
+            "words": { "significant_text": { "field": "note", "chi_square": {} } } } },
         "close": { "variable_width_histogram": { "field": "count", "buckets": 8 }, "aggs": metrics },
     });
     for query in [
@@ -290,6 +303,10 @@ async fn answers_do_not_depend_on_how_documents_are_spread() {
         assert!((1..=12).contains(&dated.len()), "{}", dated.len());
         let counts = dated.iter().map(|bucket| bucket["doc_count"].as_u64().unwrap());
         assert_eq!(counts.sum::<u64>(), found.len() as u64);
+        for bucket in one["notable"]["buckets"].as_array().unwrap() {
+            let all = docs.iter().filter(|doc| has(doc, bucket["key"].as_str().unwrap())).count();
+            assert_eq!(bucket["bg_count"], all, "{bucket}");
+        }
     }
 }
 
@@ -357,5 +374,65 @@ async fn pages_of_a_composite_are_all_there_is() {
             }
         }
         assert_eq!(found, wanted.clone().into_iter().collect::<Vec<_>>(), "pages of {size}");
+    }
+}
+
+/// A bucket without documents counts as a gap even where its metrics have a
+/// value, such as a sum of 0.
+#[tokio::test(flavor = "multi_thread")]
+async fn pipelines_treat_empty_buckets_as_asked() {
+    let cluster = TestCluster::new();
+    cluster.create_index(config("gaps")).await;
+    let docs = [(0, 1.0), (0, 2.0), (2, 5.0)].map(|(count, price)| json!({ "count": count, "price": price }));
+    cluster.ingest_docs("gaps", &docs).await.unwrap();
+
+    let (none, null) = (Value::Null, json!({ "value": null }));
+    let number = |number: f64| json!({ "value": number });
+    let cases = [
+        ("skip", 4.0, [none.clone(), null.clone(), null], [number(3.0), none.clone(), number(8.0)], 2),
+        (
+            "insert_zeros",
+            8.0 / 3.0,
+            [none.clone(), number(-3.0), number(5.0)],
+            [3.0, 3.0, 5.0].map(number),
+            3,
+        ),
+        ("keep_values", 8.0 / 3.0, [none, number(-3.0), number(5.0)], [3.0, 3.0, 5.0].map(number), 3),
+    ];
+    for (gaps, mean, slopes, moved, sorted) in cases {
+        let histogram = json!({ "field": "count", "interval": 1 });
+        let sum = json!({ "sum": { "field": "price" } });
+        let answers = aggregate(
+            &cluster,
+            "gaps",
+            json!({ "match_all": {} }),
+            json!({
+                "steps": { "histogram": histogram, "aggs": {
+                    "sum": sum,
+                    "running": { "cumulative_sum": { "buckets_path": "sum" } },
+                    "slope": { "derivative": { "buckets_path": "sum", "gap_policy": gaps } },
+                    "moved": { "moving_fn": {
+                        "buckets_path": "sum", "window": 2, "shift": 1, "gap_policy": gaps,
+                        "script": "MovingFunctions.sum(values)",
+                    } },
+                } },
+                "mean": { "avg_bucket": { "buckets_path": "steps>sum", "gap_policy": gaps } },
+                "least": { "min_bucket": { "buckets_path": "steps>_count", "gap_policy": gaps } },
+                "sorted": { "histogram": histogram, "aggs": {
+                    "sum": sum, "order": { "bucket_sort": { "sort": [{ "sum": "desc" }], "gap_policy": gaps } },
+                } },
+            }),
+        )
+        .await;
+        let steps = &answers["steps"]["buckets"];
+        for (at, running) in [3.0, 3.0, 8.0].into_iter().enumerate() {
+            assert_eq!(steps[at]["running"], number(running), "{gaps} {at}");
+            assert_eq!(steps[at]["slope"], slopes[at], "{gaps} {at}");
+            assert_eq!(steps[at]["moved"], moved[at], "{gaps} {at}");
+        }
+        assert_eq!(answers["mean"], number(mean), "{gaps}");
+        // A count is never missing.
+        assert_eq!(answers["least"], json!({ "value": 0.0, "keys": ["1.0"] }), "{gaps}");
+        assert_eq!(answers["sorted"]["buckets"].as_array().unwrap().len(), sorted, "{gaps}");
     }
 }

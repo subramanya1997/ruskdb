@@ -1,0 +1,170 @@
+//! The words of a text field, taken from the sources of documents.
+
+use std::sync::Arc;
+
+use ruskdb_common::Result;
+use ruskdb_split::read_error;
+use serde_json::Value;
+use tantivy::schema::FieldType;
+use tantivy::store::StoreReader;
+use tantivy::tokenizer::TextAnalyzer;
+use tantivy::{DocId, TantivyDocument};
+
+use crate::aggs::block::{Budget, Lease};
+use crate::aggs::options::refused;
+use crate::aggs::source::Binding;
+use crate::aggs::tree::Segment;
+use crate::aggs::value::{NumberSet, mix};
+use crate::fetch::Held;
+use crate::service::QueryContext;
+
+/// Words in a row from which on a text counts as copied.
+const COPIED: usize = 6;
+
+/// What to read on one index.
+pub(super) struct Reading {
+    ctx: Arc<QueryContext>,
+    /// Makes the words the index has.
+    analyzer: TextAnalyzer,
+    /// The fields the text is in.
+    names: Vec<String>,
+    without_copies: bool,
+}
+
+impl Reading {
+    pub fn new(
+        binding: &Binding<'_>,
+        name: &str,
+        sources: Option<&[String]>,
+        without_copies: bool,
+    ) -> Result<Self> {
+        let mapper = binding.ctx.builder.mapper();
+        let analyzer = mapper.field(name).and_then(|(field, _)| {
+            let FieldType::Str(options) = mapper.schema().get_field_entry(field).field_type() else {
+                return None;
+            };
+            mapper.tokenizers().get(options.get_indexing_options()?.tokenizer())
+        });
+        let analyzer =
+            analyzer.ok_or_else(|| refused(format!("The text of field [{name}] is not indexed")))?;
+        let names = sources.map_or_else(|| vec![name.to_owned()], <[String]>::to_vec);
+        Ok(Self { ctx: binding.ctx.clone(), analyzer, names, without_copies })
+    }
+
+    pub fn open(&self, segment: &Segment<'_>) -> Result<SourceText> {
+        Ok(SourceText {
+            ctx: self.ctx.clone(),
+            names: self.names.clone(),
+            // Documents come in the order they are stored.
+            store: segment.reader.get_store_reader(1).map_err(read_error)?,
+            analyzer: self.analyzer.clone(),
+            copies: self.without_copies.then(|| Copies::new(segment.budget)),
+            budget: segment.budget.clone(),
+        })
+    }
+}
+
+pub(super) struct SourceText {
+    ctx: Arc<QueryContext>,
+    names: Vec<String>,
+    store: StoreReader,
+    analyzer: TextAnalyzer,
+    copies: Option<Copies>,
+    budget: Arc<Budget>,
+}
+
+impl SourceText {
+    /// Calls `with` for each word of a document.
+    pub fn words(&mut self, doc: DocId, with: &mut dyn FnMut(&str) -> Result<()>) -> Result<()> {
+        let stored: TantivyDocument = self.store.get(doc).map_err(read_error)?;
+        let mapper = self.ctx.builder.mapper();
+        let source = mapper.source_of(&stored);
+        self.budget.read(source.map_or(0, str::len))?;
+        let held = Held::new(source, mapper.held_apart(&stored));
+        for name in &self.names {
+            let field = mapper.mapped(name);
+            let apart = field.and_then(|field| held.stored(field));
+            let values = apart.unwrap_or_else(|| held.source.values(mapper.source_key(name).unwrap_or(name)));
+            for value in values {
+                let text = match value {
+                    Value::Null | Value::Object(_) => continue,
+                    Value::String(text) => std::borrow::Cow::Borrowed(text.as_str()),
+                    other => other.to_string().into(),
+                };
+                let mut stream = self.analyzer.token_stream(&text);
+                match &mut self.copies {
+                    None => {
+                        while let Some(word) = stream.next() {
+                            with(&word.text)?;
+                        }
+                    }
+                    Some(copies) => {
+                        let mut words = Vec::new();
+                        while let Some(word) = stream.next() {
+                            words.push(word.text.clone());
+                        }
+                        for (word, copied) in words.iter().zip(copies.mark(&words)?) {
+                            if !copied {
+                                with(word)?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Finds texts that were there before.
+struct Copies {
+    /// Hashes of all words in a row so far.
+    seen: NumberSet<u64>,
+    lease: Lease,
+}
+
+impl Copies {
+    fn new(budget: &Arc<Budget>) -> Self {
+        Self { seen: NumberSet::default(), lease: Lease::new(budget) }
+    }
+
+    /// Which of these words are part of a row that came up before.
+    fn mark(&mut self, words: &[String]) -> Result<Vec<bool>> {
+        let mut copied = vec![false; words.len()];
+        let hashes: Vec<u64> =
+            words.iter().map(|word| crate::aggs::value::hash_bytes(word.as_bytes())).collect();
+        let rows: Vec<u64> = hashes
+            .windows(COPIED)
+            .map(|row| row.iter().fold(0, |all: u64, hash| mix(all.rotate_left(5) ^ hash)))
+            .collect();
+        for (at, row) in rows.iter().enumerate() {
+            if self.seen.contains(row) {
+                copied[at..at + COPIED].fill(true);
+            }
+        }
+        self.seen.extend(rows);
+        self.lease.hold(self.seen.capacity() * 9)?;
+        Ok(copied)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_text_counts_once_however_often_it_is_copied() {
+        let mut copies = Copies::new(&Budget::new());
+        let mut kept = |text: &str| {
+            let words: Vec<String> = text.split(' ').map(str::to_owned).collect();
+            let marks = copies.mark(&words).unwrap();
+            let kept = words.into_iter().zip(marks).filter(|(_, copied)| !copied).map(|(word, _)| word);
+            kept.collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(kept("one a b c d e f two"), "one a b c d e f two");
+        assert_eq!(kept("three a b c d e f four"), "three four");
+        assert_eq!(kept("six a b c d e five"), "six a b c d e five");
+        assert_eq!(kept("a b c"), "a b c");
+        assert_eq!(kept("a b c"), "a b c");
+    }
+}

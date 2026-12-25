@@ -1916,15 +1916,15 @@
 {"source": "do { break } while (true); return 6", "error": {"reason": "compile error", "position": [0, 0, 25], "cause": [["illegal_argument_exception", "extraneous do-while loop"]], "stack": ["do { break } while (true) ...", "^---- HERE"]}}
 {"source": "int i = 0; for (i = 1; i < 3; i += 1) { } return i", "result": "3"}
 {"source": "int i = 0; for (;i < 3;) { i++ } return i", "result": "3"}
-{"source": "params.doc['n'].value", "context": "score", "result": 5.0, "differs": "to do"}
-{"source": "params._doc.n.value", "context": "score", "result": 5.0, "differs": "to do"}
-{"source": "params._doc['n'].value", "context": "score", "result": 5.0, "differs": "to do"}
-{"source": "params._fields.n.value", "context": "score", "error": {"reason": "runtime error", "position": [16, 0, 22], "cause": [["null_pointer_exception", "Cannot invoke \"Object.getClass()\" because \"value\" is null"]], "stack": ["params._fields.n.value", "                ^---- HERE"]}, "differs": "to do"}
-{"source": "params._fields['k'].value", "context": "score", "error": {"reason": "runtime error", "position": [19, 0, 25], "cause": [["null_pointer_exception", "Cannot invoke \"Object.getClass()\" because \"value\" is null"]], "stack": ["params._fields['k'].value", "                   ^---- HERE"]}, "differs": "to do"}
-{"source": "params._fields['sf'].value", "context": "score", "error": {"reason": "runtime error", "position": [20, 0, 26], "cause": [["null_pointer_exception", "Cannot invoke \"Object.getClass()\" because \"value\" is null"]], "stack": ["params._fields['sf'].value", "                    ^---- HERE"]}, "differs": "to do"}
-{"source": "params._fields.sf.values.size()", "context": "score", "result": 0.0, "differs": "to do"}
+{"source": "params.doc['n'].value", "context": "score", "result": 5.0}
+{"source": "params._doc.n.value", "context": "score", "result": 5.0}
+{"source": "params._doc['n'].value", "context": "score", "result": 5.0}
+{"source": "params._fields.n.value", "context": "score", "error": {"reason": "runtime error", "position": [16, 0, 22], "cause": [["null_pointer_exception", "Cannot invoke \"Object.getClass()\" because \"value\" is null"]], "stack": ["params._fields.n.value", "                ^---- HERE"]}}
+{"source": "params._fields['k'].value", "context": "score", "error": {"reason": "runtime error", "position": [19, 0, 25], "cause": [["null_pointer_exception", "Cannot invoke \"Object.getClass()\" because \"value\" is null"]], "stack": ["params._fields['k'].value", "                   ^---- HERE"]}}
+{"source": "params._fields['sf'].value", "context": "score", "error": {"reason": "runtime error", "position": [20, 0, 26], "cause": [["null_pointer_exception", "Cannot invoke \"Object.getClass()\" because \"value\" is null"]], "stack": ["params._fields['sf'].value", "                    ^---- HERE"]}}
+{"source": "params._fields.sf.values.size()", "context": "score", "result": 0.0}
 {"source": "params.containsKey('_source') ? 1 : 0", "context": "score", "result": 1.0}
-{"source": "params.size()", "context": "score", "result": 12.0, "differs": "to do"}
+{"source": "params.size()", "context": "score", "result": 12.0}
 {"source": "params._source.n = 6; return params._source.n", "context": "score", "result": 6.0}
 {"source": "params['_source'].n", "context": "score", "result": 5.0}
 {"source": "params.get('_source').n", "context": "score", "result": 5.0}
@@ -1934,17 +1934,17 @@
 {"source": "params._source.remove('n'); return params._source.size()", "context": "score", "result": 26.0}
 {"source": "params.x = 5; return params.x", "context": "score", "result": 5.0}
 {"source": "Debug.explain(params)", "context": "filter", "error": {"reason": "runtime error", "position": [14, 0, 21], "java_class": "java.util.Collections$UnmodifiableMap", "to_string": "{big=12345678901, s=abc, d=1.5, t=true, z=null, l=[1, 2, 3], m={a=1, b={c=x}}, n=5}", "cause": [["painless_explain_error", null]], "stack": ["Debug.explain(params)", "              ^---- HERE"]}, "differs": "to do"}
-{"source": "Debug.explain(params._source)", "context": "filter", "error": {"reason": "runtime error", "position": [20, 0, 29], "to_string": "null", "cause": [["painless_explain_error", null]], "stack": ["Debug.explain(params._source)", "                    ^---- HERE"]}, "differs": "to do"}
-{"source": "Debug.explain(params._source.obj)", "context": "filter", "error": {"reason": "runtime error", "position": [28, 0, 33], "cause": [["null_pointer_exception", "cannot access method/field [obj] from a null def reference"]], "stack": ["Debug.explain(params._source.obj)", "                            ^---- HERE"]}, "differs": "to do"}
-{"source": "Debug.explain(params._source.keySet())", "context": "filter", "error": {"reason": "runtime error", "position": [28, 0, 38], "cause": [["null_pointer_exception", "cannot access method/field [keySet] from a null def reference"]], "stack": ["Debug.explain(params._source.keySet())", "                            ^---- HERE"]}, "differs": "to do"}
+{"source": "Debug.explain(params._source)", "context": "filter", "error": {"reason": "runtime error", "position": [20, 0, 29], "to_string": "null", "cause": [["painless_explain_error", null]], "stack": ["Debug.explain(params._source)", "                    ^---- HERE"]}}
+{"source": "Debug.explain(params._source.obj)", "context": "filter", "error": {"reason": "runtime error", "position": [28, 0, 33], "cause": [["null_pointer_exception", "cannot access method/field [obj] from a null def reference"]], "stack": ["Debug.explain(params._source.obj)", "                            ^---- HERE"]}}
+{"source": "Debug.explain(params._source.keySet())", "context": "filter", "error": {"reason": "runtime error", "position": [28, 0, 38], "cause": [["null_pointer_exception", "cannot access method/field [keySet] from a null def reference"]], "stack": ["Debug.explain(params._source.keySet())", "                            ^---- HERE"]}}
 {"source": "Debug.explain(params._doc)", "context": "filter", "error": {"reason": "runtime error", "position": [20, 0, 26], "to_string": "null", "cause": [["painless_explain_error", null]], "stack": ["Debug.explain(params._doc)", "                    ^---- HERE"]}}
 {"source": "Debug.explain(params._fields)", "context": "filter", "error": {"reason": "runtime error", "position": [20, 0, 29], "to_string": "null", "cause": [["painless_explain_error", null]], "stack": ["Debug.explain(params._fields)", "                    ^---- HERE"]}}
 {"source": "Debug.explain(params.doc)", "context": "filter", "error": {"reason": "runtime error", "position": [20, 0, 25], "to_string": "null", "cause": [["painless_explain_error", null]], "stack": ["Debug.explain(params.doc)", "                    ^---- HERE"]}}
 {"source": "Debug.explain(doc)", "context": "filter", "error": {"reason": "runtime error", "position": [14, 0, 18], "java_class": "org.elasticsearch.search.lookup.LeafDocLookup", "to_string": "org.elasticsearch.search.lookup.LeafDocLookup@15b9e33b", "cause": [["painless_explain_error", null]], "stack": ["Debug.explain(doc)", "              ^---- HERE"]}}
 {"source": "Debug.explain(params._fields.n)", "context": "filter", "error": {"reason": "runtime error", "position": [28, 0, 31], "cause": [["null_pointer_exception", "cannot access method/field [n] from a null def reference"]], "stack": ["Debug.explain(params._fields.n)", "                            ^---- HERE"]}}
-{"source": "return params._source.containsKey('nope')", "context": "filter", "error": {"reason": "runtime error", "position": [21, 0, 41], "cause": [["null_pointer_exception", "cannot access method/field [containsKey] from a null def reference"]], "stack": ["return params._source.containsKey('nope')", "                     ^---- HERE"]}, "differs": "to do"}
-{"source": "return params._source.nope == null", "context": "filter", "error": {"reason": "runtime error", "position": [21, 0, 34], "cause": [["null_pointer_exception", "cannot access method/field [nope] from a null def reference"]], "stack": ["return params._source.nope == null", "                     ^---- HERE"]}, "differs": "to do"}
-{"source": "return params._source.nope.x == null", "context": "filter", "error": {"reason": "runtime error", "position": [21, 0, 36], "cause": [["null_pointer_exception", "cannot access method/field [nope] from a null def reference"]], "stack": ["return params._source.nope.x == null", "                     ^---- HERE"]}, "differs": "to do"}
+{"source": "return params._source.containsKey('nope')", "context": "filter", "error": {"reason": "runtime error", "position": [21, 0, 41], "cause": [["null_pointer_exception", "cannot access method/field [containsKey] from a null def reference"]], "stack": ["return params._source.containsKey('nope')", "                     ^---- HERE"]}}
+{"source": "return params._source.nope == null", "context": "filter", "error": {"reason": "runtime error", "position": [21, 0, 34], "cause": [["null_pointer_exception", "cannot access method/field [nope] from a null def reference"]], "stack": ["return params._source.nope == null", "                     ^---- HERE"]}}
+{"source": "return params._source.nope.x == null", "context": "filter", "error": {"reason": "runtime error", "position": [21, 0, 36], "cause": [["null_pointer_exception", "cannot access method/field [nope] from a null def reference"]], "stack": ["return params._source.nope.x == null", "                     ^---- HERE"]}}
 {"source": "return field('t').get('') == params._source.t", "context": "filter", "error": {"reason": "runtime error", "position": [43, 0, 45], "cause": [["null_pointer_exception", "cannot access method/field [t] from a null def reference"]], "stack": ["return field('t').get('') == params._source.t", "                                           ^---- HERE"]}, "differs": "to do"}
 {"source": "return field('t').size() == 1", "context": "filter", "result": true, "differs": "to do"}
 {"source": "return field('nodv').get(5) == 5", "context": "filter", "result": true, "differs": "to do"}
@@ -1984,7 +1984,7 @@
 {"source": "params.n == 5 ? 1L : 2", "result": "1"}
 {"source": "params.nul ?: 5", "result": "5"}
 {"source": "null", "result": "null"}
-{"source": "params.n == 5 ? null : 5", "error": {"reason": "compile error", "position": [23, 0, 24], "cause": [["class_cast_exception", "Cannot cast from [int] to [java.lang.Object]."]], "stack": ["params.n == 5 ? null : 5", "                       ^---- HERE"]}, "differs": "to do"}
+{"source": "params.n == 5 ? null : 5", "error": {"reason": "compile error", "position": [23, 0, 24], "cause": [["class_cast_exception", "Cannot cast from [int] to [java.lang.Object]."]], "stack": ["params.n == 5 ? null : 5", "                       ^---- HERE"]}}
 {"source": "def l = [1, 2]; l.stream().map(x -> x == 1 ? x : 0.0).collect(Collectors.toList())", "result": "[1, 0.0]"}
 {"source": "[1, 2].stream().map(x -> x == 1 ? 'a' : 5).collect(Collectors.toList())", "result": "[a, 5]"}
 {"source": "[1, 2].stream().map(x -> x == 1 ? 'a' : 'b').collect(Collectors.toList())", "result": "[a, b]"}

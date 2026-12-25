@@ -64,7 +64,7 @@ impl Aggregation for Single {
             Single::Filter(dsl) => Box::new(BoundFilter(Matcher::bind(dsl, binding)?)),
             Single::Global => Box::new(BoundGlobal),
             Single::Missing(source) => {
-                Box::new(BoundMissing(source.bind(binding, Accepts::Anything, "missing")?))
+                Box::new(BoundMissing(source.bind(binding, Accepts::Presence, "missing")?))
             }
         })
     }

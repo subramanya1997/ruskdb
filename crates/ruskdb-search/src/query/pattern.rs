@@ -11,6 +11,7 @@ use super::MAX_CLAUSES;
 use super::automaton::Matcher;
 use super::constant::ConstantQuery;
 use super::options::failed_to_create;
+use super::scripts::ScriptScoreQuery;
 use crate::fuzzy::Blended;
 use crate::term::CachedTermQuery;
 
@@ -150,8 +151,11 @@ pub(crate) fn boosted(query: Box<dyn Query>, boost: f32) -> Box<dyn Query> {
     if boost == 1.0 || query.is::<EmptyQuery>() {
         return query;
     }
-    match query.downcast_ref::<ConstantQuery>() {
-        Some(constant) => constant.boosted(boost),
+    if let Some(constant) = query.downcast_ref::<ConstantQuery>() {
+        return constant.boosted(boost);
+    }
+    match query.downcast_ref::<ScriptScoreQuery>() {
+        Some(scored) => scored.boosted(boost),
         None => Box::new(BoostQuery::new(query, boost)),
     }
 }

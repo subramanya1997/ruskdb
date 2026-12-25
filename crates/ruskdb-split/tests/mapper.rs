@@ -316,6 +316,10 @@ fn only_what_is_asked_for_is_in_the_schema() {
         "name": "f", "type": "i64",
         "options": { "indexed": true, "fieldnorms": true, "fast": true, "stored": false },
     });
+    let ends = |kind: &str| {
+        let options = json!({ "indexed": false, "fieldnorms": false, "fast": true, "stored": false });
+        ["f", "f..to"].map(|name| json!({ "name": name, "type": kind, "options": options }))
+    };
     for (field, wanted) in [
         // What there was before any of the other types.
         (json!({ "type": "text" }), text("f", words("ruskdb:f", "position", true), false)),
@@ -337,6 +341,10 @@ fn only_what_is_asked_for_is_in_the_schema() {
     ] {
         let found = schema_of(json!({ "properties": { "f": field } }));
         assert_eq!(found, json!([wanted]), "{field}");
+    }
+    for (kind, held) in [("integer_range", "i64"), ("date_range", "i64"), ("ip_range", "ip_addr")] {
+        let found = schema_of(json!({ "properties": { "f": { "type": kind } } }));
+        assert_eq!(found, json!(ends(held)), "{kind}");
     }
 }
 
