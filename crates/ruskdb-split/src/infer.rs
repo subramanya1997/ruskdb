@@ -146,7 +146,7 @@ impl Template {
         let says = |key: &&str| rule.get(*key).is_some_and(|value| !value.is_null());
         Ok(Self {
             name: name.to_string(),
-            is_selective: SELECTING.iter().any(|key| says(key)),
+            is_selective: SELECTING.iter().any(says),
             names: Patterns::new(rule, "match", "unmatch", as_regex)?,
             paths: Patterns::new(rule, "path_match", "path_unmatch", as_regex)?,
             types: types("match_mapping_type"),
