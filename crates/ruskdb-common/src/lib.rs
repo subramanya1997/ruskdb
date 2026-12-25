@@ -5,6 +5,7 @@
 mod error;
 mod kind;
 mod mapping;
+mod routing;
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -14,6 +15,7 @@ use serde_json::{Map, Value};
 pub use error::{Error, Problem, Result};
 pub use kind::{FieldType, Kind, mapping_error};
 pub use mapping::{Dynamic, FieldMapping, Leaf, METADATA, Mapping, java_text};
+pub use routing::Routing;
 
 /// The `analysis` section of index settings, in Elasticsearch's shape. The
 /// definitions are kept as written and built by `ruskdb-analysis`.
@@ -128,14 +130,55 @@ impl IndexConfig {
         self.field_order.extend(new);
     }
 
+    /// A setting that is a number, however it was written.
+    fn number(&self, name: &str) -> Option<u64> {
+        let value = self.settings.get(name)?;
+        value.as_u64().or_else(|| value.as_str().and_then(|text| text.parse().ok()))
+    }
+
     pub fn max_fields(&self) -> u64 {
-        let limit = self.settings.get("mapping.total_fields.limit");
-        let parse = |v: &Value| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok()));
-        limit.and_then(parse).unwrap_or(MAX_FIELDS)
+        self.number("mapping.total_fields.limit").unwrap_or(MAX_FIELDS)
+    }
+
+    /// Objects that may be in the lists of one document.
+    pub fn max_listed_objects(&self) -> u64 {
+        self.number("mapping.array_objects.limit").unwrap_or(u64::MAX)
+    }
+
+    /// Characters that the name of a field may have, if that is limited.
+    pub fn max_name(&self) -> Option<u64> {
+        self.number("mapping.field_name_length.limit")
+    }
+
+    /// Refuses a mapping with names that are too long. To be called for those
+    /// that are given, not for what there is already: the limit may have been
+    /// lower then.
+    pub fn check_names(&self, mapping: &Mapping) -> Result<()> {
+        fn check(fields: &BTreeMap<String, FieldMapping>, max: u64) -> Result<()> {
+            for (name, field) in fields {
+                if name_length(name) > max {
+                    let problem = name_too_long(name, max);
+                    let reason = format!("Failed to parse mapping: {}", problem.reason);
+                    return Err(Problem::bad("mapper_parsing_exception", reason).because(problem).into());
+                }
+                check(&field.properties, max)?;
+                check(&field.fields, max)?;
+            }
+            Ok(())
+        }
+        self.max_name().map_or(Ok(()), |max| check(&mapping.properties, max))
+    }
+
+    /// Whether fields with longer names are left out where they are not
+    /// mapped, rather than refused.
+    pub fn ignores_long_names(&self) -> bool {
+        let setting = self.settings.get("mapping.field_name_length.ignore_dynamic_beyond_limit");
+        setting.is_some_and(|value| value == true || value == "true")
     }
 
     /// Adds `new` to the mapping. Returns whether that changed anything.
     pub fn grow(&mut self, new: &Mapping) -> Result<bool> {
+        self.check_names(new)?;
         let mut mapping = self.mapping.clone();
         mapping.merge(new)?;
         if mapping == self.mapping {
@@ -171,6 +214,16 @@ impl IndexConfig {
         self.settle();
         Ok(())
     }
+}
+
+/// The length of a name, counted the way Java does.
+pub fn name_length(name: &str) -> u64 {
+    name.encode_utf16().count() as u64
+}
+
+pub fn name_too_long(name: &str, max: u64) -> Problem {
+    let reason = format!("Field name [{name}] is longer than the limit of [{max}] characters");
+    Problem::bad("mapper_parsing_exception", reason)
 }
 
 pub fn validate_index_name(name: &str) -> Result<()> {

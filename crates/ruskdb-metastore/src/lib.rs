@@ -356,6 +356,7 @@ impl Metastore {
 
     pub async fn create_index(&self, mut config: IndexConfig) -> Result<Arc<Manifest>> {
         config.validate()?;
+        config.check_names(&config.mapping)?;
         config.settle();
         config.created_at_ms = now_ms();
         let name = config.name.clone();

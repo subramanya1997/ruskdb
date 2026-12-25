@@ -3,7 +3,9 @@
 use std::collections::BTreeMap;
 
 use regex::Regex;
-use ruskdb_common::{Dynamic, FieldMapping, Kind, Mapping, Problem, Result, mapping_error};
+use ruskdb_common::{
+    Dynamic, FieldMapping, IndexConfig, Kind, Problem, Result, mapping_error, name_length, name_too_long,
+};
 use serde_json::{Map, Value, json};
 
 use crate::dates::DateFormat;
@@ -18,6 +20,10 @@ pub(crate) struct Inference {
     date_detection: bool,
     numeric_detection: bool,
     dates: Vec<DateFormat>,
+    /// Characters a name may have, and whether fields with longer ones are
+    /// left out rather than refused.
+    max_name: Option<u64>,
+    ignores_long_names: bool,
 }
 
 /// One of the `dynamic_templates`.
@@ -104,7 +110,8 @@ fn fill_in(value: &Value, name: &str, kind: &str) -> Value {
 }
 
 impl Inference {
-    pub fn new(mapping: &Mapping) -> Result<Self> {
+    pub fn new(config: &IndexConfig) -> Result<Self> {
+        let mapping = &config.mapping;
         let formats = |value: &Value| {
             let formats = strings(value).into_iter().map(|f| DateFormat::parse(&f).map_err(mapping_error));
             formats.collect::<Result<Vec<_>>>()
@@ -122,11 +129,14 @@ impl Inference {
                 Some(value) => formats(value)?,
                 None => formats(&json!(DATES))?,
             },
+            max_name: config.max_name(),
+            ignores_long_names: config.ignores_long_names(),
         })
     }
 
     /// Adds to `fields`, which are those of the object at `parent`, what the
-    /// value of `key` calls for.
+    /// value of `key` calls for. Paths of fields that are left out go to
+    /// `ignored`.
     pub fn add(
         &self,
         fields: &mut BTreeMap<String, FieldMapping>,
@@ -134,18 +144,26 @@ impl Inference {
         key: &str,
         value: &Value,
         dynamic: Dynamic,
+        ignored: &mut dyn FnMut(String),
     ) -> Result<()> {
         if let Some((first, rest)) = key.split_once('.') {
             let mut inner = Map::new();
             inner.insert(rest.to_string(), value.clone());
-            return self.add(fields, parent, first, &Value::Object(inner), dynamic);
+            return self.add(fields, parent, first, &Value::Object(inner), dynamic, ignored);
         }
         let path = if parent.is_empty() { key.to_string() } else { format!("{parent}.{key}") };
+        if let Some(max) = self.max_name.filter(|max| !value.is_null() && name_length(key) > *max) {
+            if !self.ignores_long_names {
+                return Err(name_too_long(key, max).into());
+            }
+            ignored(path);
+            return Ok(());
+        }
         match value {
             Value::Null => {}
             Value::Array(items) => {
                 for item in items {
-                    self.add(fields, parent, key, item, dynamic)?;
+                    self.add(fields, parent, key, item, dynamic, ignored)?;
                 }
             }
             Value::Object(object) => {
@@ -160,7 +178,7 @@ impl Inference {
                 let dynamic = new.dynamic().unwrap_or(dynamic);
                 if new.kind.is_object() && dynamic == Dynamic::True && new.flag("enabled", true) {
                     for (key, value) in object {
-                        self.add(&mut new.properties, &path, key, value, dynamic)?;
+                        self.add(&mut new.properties, &path, key, value, dynamic, ignored)?;
                     }
                 }
             }
@@ -237,14 +255,16 @@ pub(crate) fn not_allowed(parent: &str, name: &str) -> Problem {
 
 #[cfg(test)]
 mod tests {
+    use ruskdb_common::Mapping;
+
     use super::*;
 
     fn inferred(mapping: Value, document: Value) -> Value {
         let mapping = Mapping::from_request(&mapping).unwrap();
-        let rules = Inference::new(&mapping).unwrap();
+        let rules = Inference::new(&IndexConfig { mapping, ..Default::default() }).unwrap();
         let mut fields = BTreeMap::new();
         for (key, value) in document.as_object().unwrap() {
-            rules.add(&mut fields, "", key, value, Dynamic::True).unwrap();
+            rules.add(&mut fields, "", key, value, Dynamic::True, &mut |_| ()).unwrap();
         }
         serde_json::to_value(&fields).unwrap()
     }

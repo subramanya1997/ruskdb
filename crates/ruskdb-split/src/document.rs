@@ -1,5 +1,6 @@
 //! JSON documents to what is indexed of them.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use ruskdb_common::{
@@ -33,6 +34,8 @@ pub(crate) struct Tree {
     /// Whether fields of documents are held against the mapping the way
     /// Elasticsearch does. An older index takes what it always took.
     exact: bool,
+    /// Objects that the lists of a document may hold.
+    max_listed_objects: u64,
 }
 
 #[derive(Default)]
@@ -93,8 +96,28 @@ struct Draft<'a> {
     timestamp: Option<i64>,
     /// How many values each field has got.
     counts: Vec<u32>,
-    ignored: BTreeSet<&'a str>,
+    ignored: BTreeSet<Cow<'a, str>>,
     missing: NewFields,
+    /// Objects seen in lists.
+    listed_objects: u64,
+}
+
+/// The objects in a list and in lists within it, and `everywhere` in what
+/// those hold.
+fn listed(items: &[Value], everywhere: bool) -> u64 {
+    fn inside(value: &Value) -> u64 {
+        match value {
+            Value::Array(items) => listed(items, true),
+            Value::Object(object) => object.values().map(inside).sum(),
+            _ => 0,
+        }
+    }
+    let count = |item: &Value| match item {
+        Value::Object(_) => 1 + if everywhere { inside(item) } else { 0 },
+        Value::Array(items) => listed(items, everywhere),
+        _ => 0,
+    };
+    items.iter().map(count).sum()
 }
 
 impl Tree {
@@ -116,7 +139,8 @@ impl Tree {
             root.at(&field.source).fields.push(number);
         }
         let exact = config.can_grow();
-        Ok(Self { root, inference: exact.then(|| Inference::new(&config.mapping)).transpose()?, exact })
+        let inference = exact.then(|| Inference::new(config)).transpose()?;
+        Ok(Self { root, inference, exact, max_listed_objects: config.max_listed_objects() })
     }
 }
 
@@ -159,7 +183,7 @@ impl DocMapper {
         }
         if let Some(system) = self.system_fields() {
             for name in &draft.ignored {
-                draft.doc.add_text(system.ignored, name);
+                draft.doc.add_text(system.ignored, name.as_ref());
             }
         }
         Ok(Built { doc: draft.doc, timestamp: draft.timestamp, missing: draft.missing })
@@ -184,6 +208,7 @@ impl DocMapper {
             counts: vec![0; self.fields.len()],
             ignored: BTreeSet::new(),
             missing: NewFields::new(),
+            listed_objects: 0,
         };
         if self.tree.exact
             && let Some(name) = object.keys().find(|key| METADATA.contains(&key.as_str()))
@@ -234,7 +259,10 @@ impl DocMapper {
             return self.unmapped(node.dynamic, path, key, value, draft);
         };
         if child.disabled {
-            return Ok(());
+            return match value {
+                Value::Array(items) => self.count_listed(listed(items, false), draft),
+                _ => Ok(()),
+            };
         }
         let outer = path.len();
         if !path.is_empty() {
@@ -263,6 +291,7 @@ impl DocMapper {
         match value {
             Value::Array(items) => {
                 for item in items {
+                    self.count_listed(item.is_object().into(), draft)?;
                     self.found(node, path, item, draft)?;
                 }
                 Ok(())
@@ -291,6 +320,22 @@ impl DocMapper {
             }
             _ => Ok(()),
         }
+    }
+
+    /// Adds to the number of objects in lists, of which a document may only
+    /// have so many.
+    fn count_listed(&self, more: u64, draft: &mut Draft<'_>) -> Result<()> {
+        draft.listed_objects += more;
+        let limit = self.tree.max_listed_objects;
+        if draft.listed_objects <= limit {
+            return Ok(());
+        }
+        let reason = format!(
+            "The total number of objects across all arrays in the document has exceeded the allowed limit of \
+             [{limit}]. This limit can be set by changing the [index.mapping.array_objects.limit] index level \
+             setting."
+        );
+        Err(Problem::bad("document_parsing_exception", reason).into())
     }
 
     /// `a.b` where `a` is a field that holds values.
@@ -330,13 +375,20 @@ impl DocMapper {
                 Err(not_allowed(parent, name).into())
             }
             (Dynamic::True, Some(inference)) => {
+                if self.tree.max_listed_objects != u64::MAX {
+                    let value = std::slice::from_ref(value);
+                    self.count_listed(listed(value, true) - u64::from(value[0].is_object()), draft)?;
+                }
                 let mut fields = &mut draft.missing;
                 for part in parent.split('.').filter(|part| !part.is_empty()) {
                     let object =
                         fields.entry(part.to_string()).or_insert_with(|| FieldMapping::new(Kind::Object));
                     fields = &mut object.properties;
                 }
-                inference.add(fields, parent, key, value, dynamic)
+                let ignored = &mut draft.ignored;
+                inference.add(fields, parent, key, value, dynamic, &mut |path| {
+                    ignored.insert(path.into());
+                })
             }
             (Dynamic::Runtime, _) => Err(Error::invalid("[dynamic: runtime] is not supported yet")),
             _ => Ok(()),
@@ -364,7 +416,7 @@ impl DocMapper {
         if let Some(text) = text {
             // Counted the way Java does.
             if mapped.ignore_above.is_some_and(|max| text.len() > max && text.encode_utf16().count() > max) {
-                draft.ignored.insert(&mapped.name);
+                draft.ignored.insert(Cow::Borrowed(&mapped.name));
                 return Ok(());
             }
             match &mapped.normalizer {
@@ -378,7 +430,7 @@ impl DocMapper {
             Ok(Some(scalar)) => scalar,
             Ok(None) => return Ok(()),
             Err(_) if mapped.ignore_malformed => {
-                draft.ignored.insert(&mapped.name);
+                draft.ignored.insert(Cow::Borrowed(&mapped.name));
                 return Ok(());
             }
             Err(why) => {

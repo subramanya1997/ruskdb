@@ -6,11 +6,11 @@ use std::time::Instant;
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
-use ruskdb_common::Error;
+use ruskdb_common::{Error, Problem, java_text};
 use ruskdb_ingest::{Action, DocInput};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use serde_json::value::RawValue;
+use serde_json::{Map, Value};
 
 use super::ApiResult;
 use super::conditions::validation_failed;
@@ -72,6 +72,63 @@ fn id_as_written(line: &str) -> Option<String> {
     action.into_values().next()?.id.map(|id| id.get().to_string())
 }
 
+/// What a JSON value starts with, by the name Elasticsearch has for it.
+pub(super) fn token(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "VALUE_NULL",
+        Value::Bool(_) => "VALUE_BOOLEAN",
+        Value::Number(_) => "VALUE_NUMBER",
+        Value::String(_) => "VALUE_STRING",
+        Value::Array(_) => "START_ARRAY",
+        Value::Object(_) => "START_OBJECT",
+    }
+}
+
+/// The action that a line asks for and what it says about the document.
+fn parse_action(line: &str, number: usize) -> Result<(&'static str, Map<String, Value>), Error> {
+    let malformed = |what: &str, found: &str| {
+        let reason =
+            format!("Malformed action/metadata line [{number}], expected {what} but found [{found}]");
+        Error::invalid(reason)
+    };
+    let header: Value = serde_json::from_str(line).map_err(|e| {
+        let reason = format!("[{number}:{}] malformed action: {e}", e.column());
+        Error::from(Problem::bad("x_content_parse_exception", reason))
+    })?;
+    let Value::Object(header) = header else {
+        return Err(malformed("START_OBJECT", token(&header)));
+    };
+    let mut fields = header.into_iter();
+    let Some((op, meta)) = fields.next() else { return Err(malformed("FIELD_NAME", "END_OBJECT")) };
+    if fields.next().is_some() {
+        return Err(malformed("END_OBJECT", "FIELD_NAME"));
+    }
+    let op = match op.as_str() {
+        "index" => "index",
+        "create" => "create",
+        "delete" => "delete",
+        "update" => "update",
+        other => return Err(malformed("field [create], [delete], [index] or [update]", other)),
+    };
+    let Value::Object(meta) = meta else {
+        return Err(malformed("START_OBJECT or END_OBJECT", token(&meta)));
+    };
+    for (key, value) in &meta {
+        // A misspelt [_index] or [_id] would write something else, or
+        // elsewhere, than was meant.
+        let is_former = matches!(op, "delete" | "update") && FORMER_OPTIONS.contains(&key.as_str());
+        if is_former || !BULK_OPTIONS.contains(&key.as_str()) {
+            let reason = format!("Action/metadata line [{number}] contains an unknown parameter [{key}]");
+            return Err(Error::invalid(reason));
+        }
+        let is_simple = !matches!(value, Value::Array(_) | Value::Object(_));
+        if !is_simple && !matches!(key.as_str(), "_source" | "dynamic_templates") {
+            return Err(malformed(&format!("a simple value for field [{key}]"), token(value)));
+        }
+    }
+    Ok((op, meta))
+}
+
 /// Parses an NDJSON bulk body into actions, in order. `source` is what the
 /// request as a whole wants to see of the documents its updates leave.
 fn parse_bulk(body: &str, default_index: Option<&str>, source: Option<Source>) -> Result<Vec<Item>, Error> {
@@ -84,58 +141,19 @@ fn parse_bulk(body: &str, default_index: Option<&str>, source: Option<Source>) -
         if line.trim().is_empty() {
             continue;
         }
-        let header: Value = serde_json::from_str(line)
-            .map_err(|e| Error::invalid(format!("malformed action on line {}: {e}", number + 1)))?;
-        let mut fields = header.as_object().into_iter().flatten();
-        let (Some((op, meta)), None) = (fields.next(), fields.next()) else {
-            return Err(Error::invalid(format!(
-                "malformed action on line {}: expected one action",
-                number + 1
-            )));
-        };
-        let Some(meta) = meta.as_object() else {
-            return Err(Error::invalid(format!(
-                "malformed action on line {}: expected an object",
-                number + 1
-            )));
-        };
-        let op = match op.as_str() {
-            "index" => "index",
-            "create" => "create",
-            "delete" => "delete",
-            "update" => "update",
-            other => {
-                return Err(Error::invalid(format!(
-                    "bulk action [{other}] on line {} is none of index, create, delete and update",
-                    number + 1
-                )));
-            }
-        };
-        // A misspelt [_index] or [_id] would write something else, or
-        // elsewhere, than was meant.
-        let unknown = |key: &&String| {
-            !BULK_OPTIONS.contains(&key.as_str())
-                || matches!(op, "delete" | "update") && FORMER_OPTIONS.contains(&key.as_str())
-        };
-        if let Some(other) = meta.keys().find(unknown) {
-            let reason = format!("action on line {} contains an unknown parameter [{other}]", number + 1);
-            return Err(Error::invalid(reason));
-        }
+        let (op, meta) = parse_action(line, number + 1)?;
         let index = match meta.get("_index") {
-            None | Some(Value::Null) => default_index,
-            Some(Value::String(name)) => Some(name.as_str()),
-            Some(other) => {
-                return Err(Error::invalid(format!("invalid _index {other} on line {}", number + 1)));
-            }
+            None | Some(Value::Null) => default_index.map(str::to_string),
+            Some(name) => Some(java_text(name)),
         };
-        let index = index
-            .ok_or_else(|| Error::invalid(format!("action on line {} has no _index", number + 1)))?
-            .to_string();
+        if index.is_none() {
+            problems.push("index is missing".to_string());
+        }
+        let index = index.unwrap_or_default();
         let id = match meta.get("_id") {
             None | Some(Value::Null) => None,
-            Some(Value::String(id)) => Some(id.clone()),
             Some(Value::Number(id)) => Some(id_as_written(line).unwrap_or_else(|| id.to_string())),
-            Some(other) => return Err(Error::invalid(format!("invalid _id {other}"))),
+            Some(id) => Some(java_text(id)),
         };
         let line = match op {
             "delete" => "",
@@ -148,6 +166,10 @@ fn parse_bulk(body: &str, default_index: Option<&str>, source: Option<Source>) -
             None | Some(Value::Null) => None,
             Some(Value::String(value)) => Some(value.clone()),
             Some(value) => Some(value.to_string()),
+        };
+        let op = match option("op_type").as_deref() {
+            Some("create") if op == "index" => "create",
+            _ => op,
         };
         let mut parse = || {
             let input =
@@ -163,9 +185,7 @@ fn parse_bulk(body: &str, default_index: Option<&str>, source: Option<Source>) -
                     let UpdateBody { input, source, condition } = parse_update(id, line, source)?;
                     (input, source, condition)
                 }
-                _ if op == "create" || option("op_type").as_deref() == Some("create") => {
-                    (input(Action::Create), Source::Nothing, Vec::new())
-                }
+                "create" => (input(Action::Create), Source::Nothing, Vec::new()),
                 _ => (input(Action::Index), Source::Nothing, Vec::new()),
             };
             let of_body = |name: &str| condition.iter().find(|(key, _)| key == name).map(|(_, v)| v.clone());
@@ -181,6 +201,9 @@ fn parse_bulk(body: &str, default_index: Option<&str>, source: Option<Source>) -
     }
     // Unless its options contradict each other: then nothing is done, before
     // something is done that was not meant.
+    if actions.is_empty() {
+        problems.push("no requests added".into());
+    }
     if problems.is_empty() { Ok(actions) } else { Err(validation_failed(&problems)) }
 }
 
@@ -201,6 +224,9 @@ async fn run_bulk(
 ) -> ApiResult<Json<BulkResponse>> {
     let started = Instant::now();
     let forced_refresh = forces_refresh(params)?;
+    if body.is_empty() {
+        return Err(Error::from(Problem::bad("parse_exception", "request body is required")).into());
+    }
     let body = std::str::from_utf8(&body).map_err(|_| Error::invalid("bulk body is not UTF-8"))?;
     let mut actions = parse_bulk(body, default_index, Source::from_params(params))?;
 

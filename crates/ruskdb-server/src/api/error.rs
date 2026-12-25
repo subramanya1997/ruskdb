@@ -4,7 +4,7 @@ use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use ruskdb_common::{Error, Problem};
-use serde_json::{Value, json};
+use serde::Serialize;
 
 pub struct ApiError(pub Error);
 
@@ -61,11 +61,8 @@ pub(super) fn describe(error: &Error) -> Problem {
 
 /// An error as Elasticsearch describes it, for itself or for one of several
 /// things that were asked for.
-pub(super) fn error_body(error: &Error) -> Value {
-    let problem = describe(error);
-    let mut body = problem.to_json();
-    body["root_cause"] = json!([problem.root()]);
-    body
+pub(super) fn error_body(error: &Error) -> impl Serialize + use<> {
+    describe(error).with_root()
 }
 
 impl IntoResponse for ApiError {
@@ -74,6 +71,11 @@ impl IntoResponse for ApiError {
         if status.is_server_error() {
             tracing::error!(error = %self.0, "request error");
         }
-        (status, Json(json!({ "error": error_body(&self.0), "status": status.as_u16() }))).into_response()
+        #[derive(Serialize)]
+        struct Body<E> {
+            error: E,
+            status: u16,
+        }
+        (status, Json(Body { error: error_body(&self.0), status: status.as_u16() })).into_response()
     }
 }

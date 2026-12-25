@@ -23,10 +23,12 @@ const KNOWN: &[&str] = &[
     "indexing.",
     "lifecycle.",
     "load_fixed_bitset_filters_eagerly",
+    "mapping.array_objects.limit",
     "mapping.coerce",
     "mapping.depth.limit",
     "mapping.dimension_fields.limit",
     "mapping.exclude_source_vectors",
+    "mapping.field_name_length.ignore_dynamic_beyond_limit",
     "mapping.field_name_length.limit",
     "mapping.ignore_above",
     "mapping.ignore_malformed",
@@ -177,6 +179,19 @@ pub(super) fn apply(config: &mut IndexConfig, settings: &Value) -> Result<()> {
             }
             name if is_among(NOT_YET, name) && text != "false" => {
                 return Err(Error::invalid(format!("setting [index.{name}] is not supported yet")));
+            }
+            "mapping.array_objects.limit" | "mapping.field_name_length.limit" => {
+                let limit: Result<i64, _> = text.parse();
+                let reason = format!("Failed to parse value [{text}] for setting [index.{name}]");
+                match limit {
+                    Ok(1..) => {}
+                    Ok(_) => return Err(Error::invalid(format!("{reason} must be >= 1"))),
+                    Err(_) => {
+                        let why = format!("For input string: \"{text}\"");
+                        let cause = Problem::bad("number_format_exception", why);
+                        return Err(Problem::bad("illegal_argument_exception", reason).because(cause).into());
+                    }
+                }
             }
             "number_of_shards" if !text.parse::<u32>().is_ok_and(|n| (1..=1024).contains(&n)) => {
                 return Err(Error::invalid(format!(

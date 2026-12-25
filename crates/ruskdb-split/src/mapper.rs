@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use ruskdb_analysis::{Analyzer, Expansion, Registry, TantivyAnalyzer};
-use ruskdb_common::{Error, FieldMapping, FieldType, IndexConfig, Kind, Leaf, Result};
+use ruskdb_common::{Error, FieldMapping, FieldType, IndexConfig, Kind, Leaf, Result, Routing};
 use serde_json::Value;
 use tantivy::schema::{
     DateOptions, DateTimePrecision, FAST, Field, INDEXED, IndexRecordOption, IpAddrOptions, NumericOptions,
@@ -90,6 +90,7 @@ pub struct DocMapper {
     names: HashMap<String, usize>,
     pub(crate) timestamp: Option<Field>,
     tokenizers: TokenizerManager,
+    routing: Routing,
     format: u32,
     pub(crate) tree: Tree,
 }
@@ -380,6 +381,7 @@ impl DocMapper {
             timestamp,
             tokenizers,
             format: config.format,
+            routing: Routing::of(config),
         })
     }
 
@@ -461,6 +463,11 @@ impl DocMapper {
         if let Some(system) = &self.system {
             doc.add_u64(system.place, place);
         }
+    }
+
+    /// What the index makes of the routing values of documents.
+    pub fn routing(&self) -> &Routing {
+        &self.routing
     }
 
     /// Records what a document is to be routed by.

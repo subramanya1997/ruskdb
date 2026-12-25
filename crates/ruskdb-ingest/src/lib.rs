@@ -257,6 +257,8 @@ impl PreparedBatch {
         id: &str,
         input: &DocInput,
     ) -> Result<(indexer::Write, Option<tantivy::TantivyDocument>, NewFields)> {
+        let mapper = self.mapper.clone();
+        mapper.routing().check(id, input.routing.as_deref())?;
         let write = match (&input.action, &input.id) {
             (Action::Index | Action::Create, None) => indexer::Write::New,
             (Action::Index, Some(_)) => indexer::Write::Replace,
@@ -287,11 +289,10 @@ impl PreparedBatch {
                           created again for them to be given";
             return Err(Error::invalid(reason));
         }
-        if input.condition.is_some() && write == indexer::Write::Delete {
-            return Ok((indexer::Write::Update, None, NewFields::new()));
-        }
         if write == indexer::Write::Delete {
-            return Ok((write, None, NewFields::new()));
+            // It may take a look at the document.
+            let plain = input.condition.is_none() && !mapper.routing().matters();
+            return Ok((if plain { write } else { indexer::Write::Update }, None, NewFields::new()));
         }
         let Built { mut doc, timestamp, missing } =
             build(&self.mapper, id, &input.raw, &mut self.multi_valued)?;
