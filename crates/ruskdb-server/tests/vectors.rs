@@ -252,6 +252,18 @@ async fn sections_and_clauses_find_so_many() {
     assert_eq!(deleted["deleted"], 3);
     assert_eq!(api.ok("GET", "/b/_count", Value::Null).await["count"], 7);
 
+    // Neither more nor less is copied than a section finds.
+    api.ok("PUT", "/copies", mapping("hnsw")).await;
+    let copy = json!({ "source": { "index": "b", "size": 1, "knn": knn }, "dest": { "index": "copies" } });
+    let copied = api.ok("POST", "/_reindex?refresh=true", copy).await;
+    assert_eq!((&copied["total"], &copied["created"]), (&json!(3), &json!(3)));
+    let mut copies = ids(api.found("/copies", &json!({})).await);
+    copies.sort_unstable();
+    assert_eq!(copies, ["b4", "b5", "b6"]);
+    let deleted = json!({ "query": { "term": { "n": 0 } }, "knn": knn });
+    let deleted = api.ok("POST", "/copies/_delete_by_query?refresh=true", deleted).await;
+    assert_eq!(deleted["deleted"], 3);
+
     // An index that goes while its nearest are paged through fails alone.
     let first = api.ok("POST", "/b,a/_search?scroll=1m", json!({ "size": 1, "knn": knn })).await;
     assert_eq!(ids(hits(&first)), ["a8"]);
