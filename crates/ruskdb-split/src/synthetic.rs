@@ -569,6 +569,37 @@ mod tests {
     }
 
     #[test]
+    fn points_have_the_precision_of_their_column() {
+        let near = |lat: f64, lon: f64| {
+            let point = Point::of_held(Point { lat, lon }.held());
+            json!({ "lat": point.lat, "lon": point.lon })
+        };
+        let list = "[\"5,6\",[1,2],{\"lat\":-41.12,\"lon\":-71.34},\"5,6\"]";
+        let sorted = json!([near(-41.12, -71.34), near(2.0, 1.0), near(5.0, 6.0), near(5.0, 6.0)]);
+        for (options, given, expected) in [
+            (json!({}), "[1,2]", near(2.0, 1.0)),
+            (json!({}), "\"POINT (1 2)\"", near(2.0, 1.0)),
+            (json!({}), list, sorted.clone()),
+            (json!({ "index": false }), list, sorted),
+            (json!({ "null_value": "3,4" }), "[null,\"1,2\"]", json!([near(1.0, 2.0), near(3.0, 4.0)])),
+            (json!({ "doc_values": false }), "[\"5,6\",\"1,2\"]", json!(["5,6", "1,2"])),
+            (json!({ "synthetic_source_keep": "all" }), "[1,2]", json!([1, 2])),
+        ] {
+            let mut field = json!({ "type": "geo_point" });
+            field.as_object_mut().unwrap().extend(options.as_object().unwrap().clone());
+            let mapping = json!({ "properties": { "f": field } });
+            let once = rewrite(&mapping, None, &format!(r#"{{"f":{given}}}"#));
+            assert_eq!(once, json!({ "f": expected }), "{mapping} {given}");
+            assert_eq!(rewrite(&mapping, None, &once.to_string()), once, "{mapping} {given}");
+        }
+        let mapping = json!({ "properties": { "o": { "properties": { "p": { "type": "geo_point" } } } } });
+        assert_eq!(
+            rewrite(&mapping, None, r#"{"o":[{"p":[3,4]},{"p":"1,2"}]}"#),
+            json!({ "o": { "p": [near(1.0, 2.0), near(4.0, 3.0)] } })
+        );
+    }
+
+    #[test]
     fn objects_are_put_together_and_nothing_else_is_lost() {
         let mapping = json!({ "dynamic": false, "properties": {
             "o": { "properties": { "a": { "type": "keyword" }, "p": { "properties": { "n": { "type": "long" } } } } },

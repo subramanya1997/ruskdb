@@ -1069,4 +1069,29 @@ mod tests {
         let paths: Vec<String> = known.leaves().into_iter().map(|leaf| leaf.path).collect();
         assert_eq!(paths, ["a", "a.t", "b", "o.x", "o.y"]);
     }
+
+    #[test]
+    fn points_have_options_of_their_own() {
+        let of = |options: Value| {
+            let mut field = json!({ "type": "geo_point" });
+            field.as_object_mut().unwrap().extend(options.as_object().unwrap().clone());
+            Mapping::from_request(&json!({ "properties": { "p": field } }))
+        };
+        for form in [json!("4,3"), json!([3, 4]), json!("POINT (3 4)"), json!({ "lat": 4, "lon": 3 })] {
+            let shown = serde_json::to_value(of(json!({ "null_value": form })).unwrap()).unwrap();
+            assert_eq!(shown["properties"]["p"]["null_value"], json!({ "lat": 4.0, "lon": 3.0 }), "{form}");
+        }
+        assert!(of(json!({ "null_value": "91,0" })).is_err());
+        assert!(reason(of(json!({ "analyzer": "standard" }))).contains("unknown parameter [analyzer]"));
+        assert!(reason(of(json!({ "time_series_dimension": true }))).contains("cannot be set to geo_point"));
+
+        let mut known = of(json!({ "null_value": "4,3" })).unwrap();
+        known.merge(&of(json!({ "null_value": [3, 4], "ignore_z_value": false })).unwrap()).unwrap();
+        let told = reason(known.merge(&of(json!({ "null_value": "4,4" })).unwrap()));
+        assert!(told.contains("Cannot update parameter [null_value]"), "{told}");
+        assert!(
+            reason(known.merge(&of(json!({ "null_value": "4,3", "index": false })).unwrap()))
+                .contains("[index]")
+        );
+    }
 }

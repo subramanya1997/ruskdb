@@ -49,14 +49,12 @@ mod compile;
 mod context;
 mod ctx;
 mod cycles;
-mod dissect;
 mod docs;
 mod elastic;
 mod env;
 mod error;
 mod expression;
 mod function;
-mod grok;
 mod ir;
 mod json;
 mod lexer;
@@ -87,3 +85,4 @@ pub use request::{
     Asked, CONTENT_TYPE, FOR_TEMPLATES, JSON_CONTENT, TEMPLATES, Which, check_options, check_stored,
     compile_once,
 };
+pub use text::{java_double, java_float};

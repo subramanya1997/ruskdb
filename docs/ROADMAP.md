@@ -183,6 +183,8 @@ Goal: filtered approximate nearest-neighbour search with a cold query in single-
 - [x] Scripts in searches: `script` and `script_score` queries, `script_fields`, `_script` sorts, rescoring
 - [ ] Scripts where else Elasticsearch takes them: runtime fields, aggregations, ingest pipelines
 - [x] Data streams, their aliases, settings and mappings, `_rollover`, `_modify`, `_migrate`, `_stats`
+- [x] `geo_point` fields
+- [ ] Geo queries, sorting by distance, grids and other geo aggregations; `geo_shape`, `point` and `shape` fields
 - [ ] Lifecycles and failure stores of data streams, time series
 - [x] Run Elasticsearch's own REST test suite (`scripts/es-conformance.py`)
 - [x] Get, delete and update by id

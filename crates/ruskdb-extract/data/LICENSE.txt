@@ -1,0 +1,4 @@
+html-entities.txt
+    A table taken from the compiled classes of Apache Lucene's
+    analysis-common module: HTMLStripCharFilter.
+    Copyright The Apache Software Foundation, Apache License 2.0.

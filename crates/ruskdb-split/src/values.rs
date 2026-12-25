@@ -480,6 +480,7 @@ mod tests {
             date_unit: None,
             lenient: false,
             ends: None,
+            points: Rules::default(),
         }
     }
 

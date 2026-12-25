@@ -8,11 +8,14 @@ use tantivy::query::{
 };
 use tantivy::schema::{Field, Schema, Type};
 
-use crate::fuzzy::{SameWordQuery, ScoredFuzzyQuery};
+use crate::fuzzy::ScoredFuzzyQuery;
 use crate::phrase::PrunedPhraseQuery;
 use crate::query::constant::ConstantQuery;
 use crate::query::pattern::PatternQuery;
+use crate::query::positions_text;
+use crate::query::same_word::SameWordQuery;
 use crate::query::scripts::{ScriptQuery, ScriptScoreQuery};
+use crate::query::shingles::{ShingledPhrase, ShingledQuery};
 use crate::query::similarity::FieldQuery;
 use crate::term::CachedTermQuery;
 
@@ -40,7 +43,7 @@ fn part(query: &Described) -> String {
     }
 }
 
-fn value_of(term: &Term) -> String {
+pub(crate) fn value_of(term: &Term) -> String {
     let value = term.value();
     match value.typ() {
         Type::Str => value.as_str().unwrap_or_default().to_string(),
@@ -190,9 +193,18 @@ fn with_parts(query: &dyn Query, schema: &Schema) -> Described {
     }
     if let Some(query) = query.downcast_ref::<PatternQuery>() {
         let name = schema.get_field_name(query.field());
-        return Described::new("PatternQuery", format!("PatternQuery [field={name}]"));
+        return Described::new("MultiTermQuery", format!("{name}:{}", query.text()));
+    }
+    if let Some(text) = positions_text(query, schema) {
+        return Described::new("PhraseQuery", text);
     }
     if let Some(query) = query.downcast_ref::<FieldQuery>() {
+        return describe(query.inner(), schema);
+    }
+    if let Some(query) = query.downcast_ref::<ShingledQuery>() {
+        return describe(query.inner(), schema);
+    }
+    if let Some(query) = query.downcast_ref::<ShingledPhrase>() {
         return describe(query.inner(), schema);
     }
     if let Some(query) = query.downcast_ref::<ConstantQuery>() {
@@ -252,6 +264,7 @@ mod tests {
     use tantivy::schema::{FAST, INDEXED, STRING, TEXT};
 
     use super::*;
+    use crate::query::QueryBuilder;
 
     #[test]
     fn queries_read_like_lucene_queries() {
@@ -268,6 +281,7 @@ mod tests {
 
         assert_eq!(text(&AllQuery), "*:*");
         assert_eq!(text(&PrunedPhraseQuery::new(vec![(0, word("a")), (1, word("b"))])), "title:\"a b\"");
+        assert_eq!(text(&*SameWordQuery::boxed(vec![word("a"), word("b")])), "Synonym(title:a title:b)");
         assert_eq!(text(&*sizes(Bound::Included(four()), Bound::Unbounded)), "size:[4 TO *]");
         assert_eq!(text(&*sizes(Bound::Unbounded, Bound::Excluded(four()))), "size:[* TO 4}");
         assert_eq!(text(&ExistsQuery::new("tag".into(), false)), "FieldExistsQuery [field=tag]");
@@ -289,5 +303,29 @@ mod tests {
         assert_eq!(text(&BoostQuery::new(term("a"), 2.0)), "(title:a)^2");
         let many = (0..100_000).map(|n| term(&n.to_string())).collect();
         assert!(text(&BooleanQuery::union(many)).len() < MAX_LEN + 10);
+    }
+
+    #[test]
+    fn phrases_and_patterns_read_as_they_were_asked_for() {
+        let config = serde_json::from_value(serde_json::json!({
+            "name": "x", "format": 3,
+            "mapping": { "properties": { "t": { "type": "text" }, "k": { "type": "keyword" } } },
+        }));
+        let builder = QueryBuilder::new(ruskdb_split::DocMapper::new(&config.unwrap()).unwrap());
+        for (dsl, expected) in [
+            (r#"{ "match_phrase_prefix": { "t": "red bo" } }"#, "t:\"red bo*\""),
+            (r#"{ "match_phrase": { "t": { "query": "red boat", "slop": 3 } } }"#, "t:\"red boat\"~3"),
+            (
+                r#"{ "constant_score": { "filter": { "wildcard": { "k": "b?t*" } } } }"#,
+                "ConstantScore(k:b?t*)",
+            ),
+            (
+                r#"{ "intervals": { "t": { "match": { "query": "red boat", "ordered": true, "max_gaps": 2 } } } }"#,
+                "t:MAXGAPS/2(ORDERED(red,boat))",
+            ),
+        ] {
+            let query = builder.build(&serde_json::from_str(dsl).unwrap()).unwrap();
+            assert_eq!(describe(&*query, builder.mapper().schema()).text, expected, "{dsl}");
+        }
     }
 }

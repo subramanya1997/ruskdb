@@ -558,4 +558,21 @@ mod tests {
         });
         assert_eq!(inferred(mapping, document), expected);
     }
+
+    #[test]
+    fn templates_can_make_points() {
+        let mapping = json!({ "dynamic_templates": [
+            { "points": { "match": "at*", "mapping": { "type": "geo_point" } } },
+        ]});
+        let document = json!({
+            "at_object": { "lat": 1, "lon": 2 }, "at_text": "1,2", "at_pair": [2, 1],
+            "at_list": [[2, 1], [3, 4]], "at_objects": [{ "lat": 1, "lon": 2 }], "far": { "lat": 1 },
+        });
+        let point = json!({ "type": "geo_point" });
+        let expected = json!({
+            "at_object": point, "at_text": point, "at_pair": point, "at_list": point, "at_objects": point,
+            "far": { "properties": { "lat": { "type": "long" } } },
+        });
+        assert_eq!(inferred(mapping, document), expected);
+    }
 }

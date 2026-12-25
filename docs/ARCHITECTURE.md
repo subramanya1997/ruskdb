@@ -528,6 +528,17 @@ they did not exist.
   of the documents, so a key that is used a lot is better off with a field of
   its own, which `properties` gives it. The keys and values of a document may
   have 64 MiB, and objects go 20 deep unless `depth_limit` says otherwise.
+- `geo_point`: 64 bits per point in a column, the upper half for the latitude
+  and the lower for the longitude, in the same steps as Lucene, so what comes
+  back has the same digits as in Elasticsearch: a point is at most a
+  centimetre off. With `index`, a hidden field named like the field with
+  `..cells` behind it has the cell of a grid that each point is in, 1.2 km
+  high and up to 2.4 km wide. Cells close to each other are mostly close in the
+  dictionary, for queries to go through the few that they touch instead of
+  through all points. Both together take 10 to 13 bytes per point. With
+  `ignore_malformed`, a list that is broken as such is left out as a whole.
+  Distances are calculated with the tables that Lucene has, and are the same
+  to the last digit on every machine.
 
 ### What is kept of a source
 
@@ -606,6 +617,19 @@ changes. Instead:
   (`iphone => iphone, apple phone`) are supported, in Solr and WordNet format.
 - Expanded terms are scored as one term (as Lucene's `SynonymQuery` does), so
   a rare synonym does not outrank the word the user typed.
+- Where some of the ways to say a word take several words, a document counts by
+  the best of them. Elasticsearch adds them up. On a real product catalogue
+  that found fewer of the products searched for, so this difference stays.
+
+**Shingles are not stored either.** A final shingle filter leaves only words
+and positions in the index, which hold all it would add, at a fraction of the
+size. Queries count them as if they were there: a word occurs once more for
+each typed shingle it begins, a phrase is as rare as its words and shingles
+together, and the average field is longer by its shingles. These are the scores of
+Elasticsearch; only for shingles of very common words is it estimated how many
+documents hold them. `match` adds to that a fifth of the score of each typed
+shingle's phrase, which Elasticsearch does not: without it a query of nothing
+but `match` clauses found fewer products of the same catalogue.
 
 The rest of what a search product expects, by milestone:
 
@@ -784,6 +808,7 @@ stays out: moving shards between nodes, and searches across clusters.
 | `ruskdb-metastore` | Manifest versions, put-if-absent commits, epochs |
 | `ruskdb-split` | Split file format, hotcache, tantivy `Directory` |
 | `ruskdb-analysis` | Analyzers, tokenizer filters, synonym sets |
+| `ruskdb-geo` | Points: the forms they are written in, how they are held, distances |
 | `ruskdb-script` | Painless, Lucene expressions and Mustache templates |
 | `ruskdb-vector` | Clustered vector index: training, quantization, scan, rerank |
 | `ruskdb-ingest` | Group commit, split building, compaction |

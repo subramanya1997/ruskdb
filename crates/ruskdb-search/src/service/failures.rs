@@ -59,5 +59,14 @@ pub(super) fn check(failures: &[FailedShard], indexes: usize, all_or_nothing: bo
 
 /// The way Elasticsearch puts it when results do not fit together.
 pub(super) fn in_fetch(cause: Problem) -> Error {
-    Problem::of_shards(Vec::new(), "fetch", "").because(cause).into()
+    let status = cause.status;
+    Problem { status, ..Problem::of_shards(Vec::new(), "fetch", "") }.because(cause).into()
+}
+
+/// The same for an error of putting the results of all indexes together.
+pub(super) fn in_reduction(error: Error) -> Error {
+    match error {
+        Error::Problem(problem) => in_fetch(*problem),
+        error => error,
+    }
 }

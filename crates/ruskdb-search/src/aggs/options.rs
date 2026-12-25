@@ -217,6 +217,15 @@ impl<'a> Options<'a> {
         }
     }
 
+    /// The same where a single one of what the list takes stands for a list
+    /// of one.
+    pub fn array_or_one(&self, key: &'static str, is_one: fn(&Value) -> bool) -> Result<Option<&'a [Value]>> {
+        match self.get(key) {
+            Some(one) if is_one(one) => Ok(Some(std::slice::from_ref(one))),
+            _ => Ok(self.array(key)?.map(Vec::as_slice)),
+        }
+    }
+
     pub fn numbers(&self, key: &'static str) -> Result<Option<Vec<f64>>> {
         let Some(list) = self.array(key)? else { return Ok(None) };
         let numbers = list.iter().map(|value| match value {
