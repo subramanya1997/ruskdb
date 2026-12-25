@@ -471,3 +471,74 @@ async fn profiles_tell_what_each_aggregation_did() {
     let walked = profile(json!({ "range": { "count": { "gt": 5 } } }), tags).await;
     assert_eq!(walked[0]["breakdown"]["collect_count"], 2);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scripts_compute_with_the_answers_of_others() {
+    let cluster = TestCluster::new();
+    cluster.create_index(config("scripted")).await;
+    let docs = [(0, 1.0, "a"), (0, 2.0, "a"), (2, 5.0, "a"), (3, 4.0, "b")]
+        .map(|(count, price, tag)| json!({ "count": count, "price": price, "tag": tag, "flag": count > 1 }));
+    cluster.ingest_docs("scripted", &docs).await.unwrap();
+    let steps = async |name: &str, pipeline: Value| {
+        let mut aggs =
+            json!({ "sum": { "sum": { "field": "price" } }, "avg": { "avg": { "field": "price" } } });
+        aggs[name] = pipeline;
+        let steps = json!({ "histogram": { "field": "count", "interval": 1 }, "aggs": aggs });
+        let body = json!({ "size": 0, "aggs": { "steps": steps } });
+        cluster.search("scripted", body).await
+    };
+    let answers = async |pipeline: Value| {
+        let found = steps("it", pipeline).await.unwrap().aggregations.unwrap();
+        let of_bucket =
+            |bucket: &Value| (bucket["key"].as_f64().unwrap() as i64, bucket["it"]["value"].clone());
+        found["steps"]["buckets"].as_array().unwrap().iter().map(of_bucket).collect::<Vec<_>>()
+    };
+    let compute = |script: Value, gaps: &str| {
+        let paths = json!({ "sum": "sum", "count": "_count" });
+        json!({ "bucket_script": { "buckets_path": paths, "script": script, "gap_policy": gaps } })
+    };
+
+    // A script may count on its parameters, whatever the last run did to them.
+    let script = json!({
+        "source": "params.more += 1; params.sum / params.count + params.more", "params": { "more": 1 },
+    });
+    let expected = [(0, json!(3.5)), (1, Value::Null), (2, json!(7.0)), (3, json!(6.0))];
+    assert_eq!(answers(compute(script, "skip")).await, expected);
+    // Zeros take the place of what is not there, and null says nothing.
+    let script = json!("params.count == 0 ? -1 : params.sum > 4 ? null : params.sum");
+    let expected = [(0, json!(3.0)), (1, json!(-1.0)), (2, Value::Null), (3, json!(4.0))];
+    assert_eq!(answers(compute(script, "insert_zeros")).await, expected);
+    // Buckets are chosen with the gaps in them.
+    let select =
+        |script: &str| json!({ "bucket_selector": { "buckets_path": { "avg": "avg" }, "script": script } });
+    let keys = async |script: &str| {
+        answers(select(script)).await.into_iter().map(|(key, _)| key).collect::<Vec<_>>()
+    };
+    assert_eq!(keys("params.avg >= 4").await, [2, 3]);
+    assert_eq!(keys("Double.isNaN(params.avg)").await, [1]);
+    // Windows are of any length, down to none.
+    let script = json!({ "source": "values.length * params.by", "params": { "by": 10 } });
+    let moving = json!({ "moving_fn": { "buckets_path": "sum", "window": 2, "script": script } });
+    let expected = [(0, json!(0.0)), (1, Value::Null), (2, json!(10.0)), (3, json!(20.0))];
+    assert_eq!(answers(moving).await, expected);
+
+    for script in ["params.sum +", "params.nothing.length()"] {
+        let error = steps("it", compute(json!(script), "skip")).await.unwrap_err();
+        let Error::Problem(problem) = error else { panic!("{error}") };
+        assert_eq!((problem.status, problem.kind), (400, "search_phase_execution_exception"));
+        assert_eq!(problem.cause.unwrap().kind, "script_exception", "{script}");
+    }
+
+    let script = "params._subset_freq * 1.0 / params._superset_size";
+    let answer = aggregate(
+        &cluster,
+        "scripted",
+        json!({ "term": { "flag": true } }),
+        json!({ "tags": { "significant_terms": {
+            "field": "tag", "min_doc_count": 1, "script_heuristic": { "script": script },
+        } } }),
+    )
+    .await;
+    let scores: Vec<_> = answer["tags"]["buckets"].as_array().unwrap().iter().map(|b| &b["score"]).collect();
+    assert_eq!(scores, [0.25, 0.25]);
+}

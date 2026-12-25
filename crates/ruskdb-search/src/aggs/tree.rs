@@ -15,6 +15,7 @@ use super::meter::Meters;
 use super::options::{Options, closest, refused, token, unparsable};
 use super::partial::Partial;
 use super::pipeline::Pipeline;
+use super::script::Scripted;
 use super::source::{Binding, Shape};
 use crate::leaf::SplitStats;
 use crate::request::SearchRequest;
@@ -128,6 +129,11 @@ pub(crate) trait Aggregation: Send + Sync {
     /// Whether what a split has to say depends on where it is in the index.
     fn is_tied_to_place(&self) -> bool {
         false
+    }
+
+    /// The script that finishes its answers.
+    fn script(&self) -> Option<&Scripted> {
+        None
     }
 
     /// What has to be counted among other documents than those the query
@@ -364,7 +370,7 @@ impl Level {
         for (agg, part) in self.aggs.iter().zip(parts) {
             let mut answer = agg.what.finish(part, agg, finishing)?;
             if !agg.subs.pipelines.is_empty() {
-                super::pipeline::run_inside(&agg.subs, &agg.name, &mut answer)?;
+                super::pipeline::run_inside(&agg.subs, &agg.name, &mut answer, finishing)?;
             }
             answers.push(&agg.name, agg.meta.as_ref(), answer);
         }

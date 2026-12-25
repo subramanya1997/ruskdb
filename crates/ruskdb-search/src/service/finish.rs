@@ -16,6 +16,8 @@ use super::{Moment, OpenSplit, Part, SearchService, join_err};
 use crate::aggs;
 use crate::fetch::{Fetcher, Opened};
 use crate::profile::Step;
+use crate::query::Occasion;
+use crate::query::mishap::{Abandoned, Mishap};
 use crate::ranking::{PLACE_BITS, Ranking, SortValue, is_fraction};
 use crate::request::{NumericType, SearchRequest, TrackTotal};
 use crate::response::{Hit, SearchResponse, SearchStats};
@@ -291,11 +293,15 @@ impl SearchService {
         }
 
         if let Some(aggs) = aggs {
-            let bound: Vec<&aggs::Bound> =
-                gathered.iter().filter_map(|found| found.aggs.as_deref()).collect();
-            let merged = aggs.merge(contributed)?;
+            let bound: Vec<Arc<aggs::Bound>> =
+                gathered.iter().filter_map(|found| found.aggs.clone()).collect();
+            let merged = aggs.merge(contributed).map_err(failures::in_reduction)?;
             let comparison = self.compare(parts, request, aggs.lookups(&merged)?, moment).await?;
-            let mut answers = aggs.finish(merged, &bound, &comparison)?;
+            let mut answers = match aggs.has_scripts {
+                true => self.finish_with_scripts(aggs, merged, bound, comparison).await,
+                false => aggs.finish(merged, &bound, &comparison, &Occasion::default()),
+            }
+            .map_err(failures::in_reduction)?;
             self.fetch_for(&mut answers, &gathered).await?;
             if let Some((_, failure)) = failed_since(&gathered, parts).into_iter().next() {
                 failures::check(&[failure], 1, true)?;
@@ -306,6 +312,21 @@ impl SearchService {
 
         limit_total(&mut response, request, capped);
         Ok(response)
+    }
+
+    /// Finishes aggregations with scripts, which may take a while.
+    async fn finish_with_scripts(
+        &self,
+        aggs: &Arc<aggs::Request>,
+        parts: Vec<aggs::Partial>,
+        bound: Vec<Arc<aggs::Bound>>,
+        comparison: aggs::Comparison,
+    ) -> Result<aggs::Answers> {
+        let mishap = Mishap::with_deadline(Some(aggs::deadline()));
+        let _work = Abandoned(mishap.clone());
+        let scripts = self.scripts_if(aggs.calls_scripts).await?;
+        let (aggs, occasion) = (aggs.clone(), Occasion { scripts, mishap, ..Occasion::default() });
+        self.compute(move || aggs.finish(parts, &bound, &comparison, &occasion)).await?
     }
 
     /// Loads the hits of the final page only, each with the mapping of its
