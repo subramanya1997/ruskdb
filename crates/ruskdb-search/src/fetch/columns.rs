@@ -377,7 +377,7 @@ pub(super) fn not_fetched(name: &str, asked: &str, why: String) -> Problem {
 /// A value of a runtime field.
 fn show_scalar(value: Scalar, format: &Format) -> Value {
     match (value, format) {
-        (Scalar::Long(n), Format::Decimal(format)) => format.write(n as f64).into(),
+        (Scalar::Long(n), Format::Decimal(format)) => format.write_whole(n.into()).into(),
         (Scalar::Double(n), Format::Decimal(format)) => format.write(n).into(),
         (Scalar::Long(n), _) => n.into(),
         (Scalar::Double(n), _) if n.is_finite() => n.into(),

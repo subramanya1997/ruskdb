@@ -1,13 +1,15 @@
 //! The values of runtime fields, made when they are asked for.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
 use ruskdb_common::{Error, FieldType, Problem, java_text};
 use ruskdb_geo::points_in;
-use ruskdb_script::{Refusal, Values};
+use ruskdb_script::{Refusal, Values, java_double};
 use ruskdb_split::{FieldScript, MappedField, Reading, Scalar, read_error};
 use serde_json::Value;
+use serde_json::value::RawValue;
 use tantivy::store::StoreReader;
 use tantivy::{DocId, SegmentReader, TantivyDocument};
 
@@ -296,6 +298,7 @@ fn made(
 fn fitting(reading: &Reading, value: &Value) -> Option<Scalar> {
     match (reading.field_type, value) {
         (_, Value::Null) => None,
+        (FieldType::Keyword, Value::Number(n)) => Some(Scalar::Text(number_text(&n.to_string()))),
         (FieldType::Keyword, value) => Some(Scalar::Text(java_text(value))),
         (FieldType::Boolean, Value::String(text)) if text.is_empty() => None,
         _ => reading.read(value).ok().flatten(),
@@ -311,39 +314,78 @@ impl Source {
         let stored: TantivyDocument = store.get(doc).map_err(read_error)?;
         let mut values = Vec::new();
         if let Some(source) = self.fields.mapper.source_of(&stored) {
-            let source: Value = serde_json::from_str(source).map_err(Error::internal)?;
-            collect(&source, &self.path, reading, &mut values);
+            collect(source, &self.path, reading, &mut values).map_err(Error::internal)?;
         }
         Ok(values)
     }
 }
 
-/// The values that are at `path`, which may lead through lists.
-fn collect(source: &Value, path: &str, reading: &Reading, out: &mut Vec<Scalar>) {
-    match source {
+/// A number the way Java writes it: a whole one with all its digits, however
+/// many, others as a double.
+pub(crate) fn number_text(number: &str) -> String {
+    match number.parse() {
+        Ok(double) if number.contains(['.', 'e', 'E']) => java_double(double),
+        _ if number == "-0" => "0".into(),
+        _ => number.into(),
+    }
+}
+
+/// The values that are at `path`, which may lead through lists. Of what lies
+/// beside it nothing is made, and numbers are taken as they are written.
+fn collect(source: &str, path: &str, reading: &Reading, out: &mut Vec<Scalar>) -> serde_json::Result<()> {
+    let first = source.trim_start().as_bytes().first();
+    match first {
         // A list may be a point, and so may be an object.
-        value if path.is_empty() && reading.field_type == FieldType::Point => {
-            out.extend(points_in(value).flatten().filter_map(|point| fitting(reading, point)));
+        _ if path.is_empty() && reading.field_type == FieldType::Point => {
+            let value: Value = serde_json::from_str(source)?;
+            out.extend(points_in(&value).flatten().filter_map(|point| fitting(reading, point)));
         }
-        Value::Array(items) => items.iter().for_each(|item| collect(item, path, reading, out)),
-        Value::Object(_) if path.is_empty() => {}
+        Some(b'[') => {
+            let items: Vec<&RawValue> = serde_json::from_str(source)?;
+            for item in items {
+                collect(item.get(), path, reading, out)?;
+            }
+        }
+        Some(b'{') if path.is_empty() => {}
         // Any number of the parts may be one name with dots in it.
-        Value::Object(object) => {
+        Some(b'{') => {
+            let object: BTreeMap<String, &RawValue> = serde_json::from_str(source)?;
             let ends = path.match_indices('.').map(|(at, _)| at).chain([path.len()]);
             for end in ends {
                 if let Some(inner) = object.get(&path[..end]) {
-                    collect(inner, path.get(end + 1..).unwrap_or_default(), reading, out);
+                    collect(inner.get(), path.get(end + 1..).unwrap_or_default(), reading, out)?;
                 }
             }
         }
-        value if path.is_empty() => out.extend(fitting(reading, value)),
+        Some(b'-' | b'0'..=b'9') if path.is_empty() && reading.field_type == FieldType::Keyword => {
+            out.push(Scalar::Text(number_text(source.trim())));
+        }
+        _ if path.is_empty() => out.extend(fitting(reading, &serde_json::from_str(source)?)),
         _ => {}
     }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numbers_as_java_writes_them() {
+        let texts = [
+            ("7", "7"),
+            ("-0", "0"),
+            ("-0.0", "-0.0"),
+            ("1.10", "1.1"),
+            ("1e7", "1.0E7"),
+            ("0.0001", "1.0E-4"),
+            ("12345678.9", "1.23456789E7"),
+            ("-123456789012345678901234567890", "-123456789012345678901234567890"),
+        ];
+        for (number, text) in texts {
+            assert_eq!(number_text(number), text);
+        }
+    }
 
     #[test]
     fn fields_may_not_go_round_in_circles() {

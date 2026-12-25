@@ -150,6 +150,9 @@ impl Node {
     }
 }
 
+/// How often words are in the fields of a document.
+pub(crate) type Words = HashMap<(Field, Box<str>), u32>;
+
 /// What is known so far of the document being read.
 struct Draft<'a> {
     id: &'a str,
@@ -159,7 +162,7 @@ struct Draft<'a> {
     /// How many values each field has got.
     counts: Vec<u32>,
     /// The words of keyword fields with several, so that each comes once.
-    words: HashSet<(Field, Box<str>)>,
+    words: Words,
     /// The fields with words among those that are [inspected](Inspected).
     worded: HashSet<Field>,
     vectors: Vec<DocVector>,
@@ -207,16 +210,22 @@ impl Draft<'_> {
             && let Some(first) = self.doc.get_first(field).and_then(|value| value.as_str())
         {
             let first = first.into();
-            self.words.insert((field, first));
+            self.words.insert((field, first), 1);
         }
-        !self.words.insert((field, word.into()))
+        !self.is_first(field, word)
+    }
+
+    fn is_first(&mut self, field: Field, word: &str) -> bool {
+        let times = self.words.entry((field, word.into())).or_default();
+        *times += 1;
+        *times == 1
     }
 
     /// Adds a text by its words.
     fn add_words(&mut self, field: Field, text: &str, inspected: &Inspected) {
         let mut tokens = inspected.analyzer.tokens(text);
         if inspected.once {
-            tokens.retain(|token| self.words.insert((field, token.text.as_str().into())));
+            tokens.retain(|token| self.is_first(field, &token.text));
         }
         if !tokens.is_empty() {
             self.worded.insert(field);
@@ -440,7 +449,9 @@ impl DocMapper {
         let hash = self.series.as_ref().map(|series| series.hash(raw, value)).transpose()?;
         let mut draft = self.read(if hash.is_some() { "" } else { id }, raw, value)?;
         if let Some(calculated) = &self.calculated {
-            for (number, made) in calculated.values(self, id, raw, &mut draft.doc, tally)? {
+            for (number, made) in
+                calculated.values(self, id, raw, (&mut draft.doc, &mut draft.words), tally)?
+            {
                 self.add_made(number, &made, &mut draft)?;
             }
         }
@@ -530,7 +541,7 @@ impl DocMapper {
             doc: TantivyDocument::new(),
             times: None,
             counts: vec![0; self.fields.len()],
-            words: HashSet::new(),
+            words: HashMap::new(),
             worded: HashSet::new(),
             vectors: Vec::new(),
             features: Vec::new(),

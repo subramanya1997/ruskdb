@@ -627,3 +627,60 @@ async fn points_have_to_be_on_the_earth() {
     let error = failure_in("harbours", &harbours, with(json!({ "query": near }))).await;
     assert!(error.contains("invalid latitude 91.0; must be between -90.0 and 90.0"), "{error}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn values_are_written_the_way_java_writes_them() {
+    let cluster = TestCluster::new();
+    let mapping = json!({ "dynamic": "false", "runtime": {
+        "word": { "type": "keyword" },
+        "of": { "type": "composite", "script": "emit('a', params._source.word)",
+                "fields": { "a": { "type": "keyword" } } },
+        "whole": { "type": "long", "script": "emit(9007199254740993L)" },
+        "zero": { "type": "double", "script": "emit(params._source.word == 100 ? 0.0 : -0.0)" },
+    }, "properties": {} });
+    let config = json!({ "name": "numbers", "format": 3, "mapping": mapping });
+    cluster.create_index(serde_json::from_value::<IndexConfig>(config).unwrap()).await;
+    let big = "123456789012345678901234567890";
+    let raw = format!(r#"{{ "x": [{{}}], "word": [{big}, 1e7, 0.0001, 12345678.90, 7, -0, true, "1e7"] }}"#);
+    let doc = DocInput { id: Some("a".into()), raw, ..DocInput::default() };
+    cluster.ingest.write("numbers", vec![doc]).await.unwrap();
+    cluster.ingest_docs("numbers", &[json!({ "_id": "b", "word": 100 })]).await.unwrap();
+
+    let body = json!({ "fields": ["word"], "query": { "ids": { "values": ["a"] } } });
+    let found = cluster.search("numbers", body).await.unwrap();
+    let words = json!(["0", "1.0E-4", "1.0E7", "1.23456789E7", big, "1e7", "7", "true"]);
+    assert_eq!(found.hits[0].fields["word"], words);
+    for (query, expected) in [
+        (json!({ "term": { "word": big } }), "a"),
+        (json!({ "term": { "word": 1e7 } }), "a"),
+        (json!({ "range": { "word": { "gte": 1.0e-4, "lte": 0.0001 } } }), "a"),
+        (json!({ "term": { "of.a": 100 } }), "b"),
+        // Zero has a sign only among several.
+        (json!({ "term": { "zero": 0 } }), "ab"),
+        (json!({ "term": { "zero": -0.0 } }), "ab"),
+        (json!({ "terms": { "zero": [0] } }), "b"),
+        (json!({ "terms": { "zero": [0.0, -0.0] } }), "ab"),
+    ] {
+        let mut ids = cluster.search_ids("numbers", json!({ "query": query })).await;
+        ids.sort();
+        assert_eq!(ids.concat(), expected, "{query}");
+    }
+    let body = json!({ "docvalue_fields": [{ "field": "whole", "format": "#,##0.0" }] });
+    let found = cluster.search("numbers", body).await.unwrap();
+    assert_eq!(found.hits[0].fields["whole"], json!(["9,007,199,254,740,993.0"]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_field_may_have_any_number_of_flags() {
+    let cluster = trips().await;
+    let flags = |count: u32| {
+        let script = format!("for (int i = 0; i < {count}; i++) emit(i % 2 == 0)");
+        json!({ "size": 1, "fields": ["flag"], "query": { "term": { "flag": true } },
+                "runtime_mappings": { "flag": { "type": "boolean", "script": script } } })
+    };
+    let found = cluster.search("trips", flags(101)).await.unwrap();
+    let shown = found.hits[0].fields["flag"].as_array().unwrap();
+    assert_eq!((shown.len(), &shown[49], &shown[50]), (101, &json!(false), &json!(true)));
+    let why = failure(&cluster, flags(100_000_000)).await;
+    assert!(why.contains("Data too large"), "{why}");
+}

@@ -23,7 +23,7 @@ use tantivy::index::SegmentId;
 use tantivy::{DocId, Searcher, SegmentReader};
 
 use self::computed::Chain;
-pub(crate) use self::computed::{Computed, Reader};
+pub(crate) use self::computed::{Computed, Reader, number_text};
 use self::host::Documents;
 pub(crate) use self::host::Fields;
 pub(crate) use self::metric::MetricReady;
