@@ -2229,6 +2229,7 @@ dependencies = [
  "parking_lot",
  "rand 0.9.5",
  "ruskdb-common",
+ "ruskdb-dates",
  "ruskdb-ingest",
  "ruskdb-metastore",
  "ruskdb-search",

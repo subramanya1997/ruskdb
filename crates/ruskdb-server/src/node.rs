@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ruskdb_common::{CURRENT_FORMAT, Error, IndexConfig, Mapping, Result};
+use ruskdb_common::{Error, IndexConfig, Mapping, Result};
 use ruskdb_ingest::{Action, DocInput, IngestConfig, IngestService, ItemResult, Upsert};
 use ruskdb_metastore::{Access, Alias, Manifest, Metastore};
 use ruskdb_search::{SearchConfig, SearchService};
@@ -13,6 +13,7 @@ use ruskdb_split::SplitCache;
 use ruskdb_storage::{Storage, StorageOptions};
 
 use crate::auth::KeyStore;
+use crate::templates::Content;
 
 #[derive(Debug, Clone)]
 pub struct NodeConfig {
@@ -166,8 +167,7 @@ impl Node {
             Err(Error::NotFound(_)) => {}
             result => return result.map(|_| ()),
         }
-        let config = IndexConfig { name: index.into(), format: CURRENT_FORMAT, ..Default::default() };
-        match self.create_index(config).await {
+        match self.create_from(index, &Content::default(), true).await {
             // Someone else has just done it.
             Err(Error::AlreadyExists(_)) => Ok(()),
             result => result.map(|_| ()),

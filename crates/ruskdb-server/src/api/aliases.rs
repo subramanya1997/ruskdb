@@ -8,8 +8,8 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use ruskdb_common::{Error, Problem, Result};
-use ruskdb_metastore::names::{aliases_of, date_name, matches};
-use ruskdb_metastore::{Alias, Expand, now_ms};
+use ruskdb_metastore::names::{aliases_of, matches};
+use ruskdb_metastore::{Alias, Expand};
 use serde_json::{Map, Value, json};
 
 use super::options::{Params, expand};
@@ -39,7 +39,7 @@ pub(super) fn read_aliases(value: &Value) -> Result<BTreeMap<String, Alias>> {
             let read = read_property(&mut alias, key, value);
             read.ok_or_else(|| Error::invalid(format!("unknown field [{key}] in alias [{name}]")))??;
         }
-        out.insert(date_name(name, now_ms())?.into_owned(), alias);
+        out.insert(name.clone(), alias);
     }
     Ok(out)
 }

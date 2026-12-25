@@ -4,6 +4,8 @@ use ruskdb_common::{AnalysisConfig, Error, IndexConfig, Problem, Result};
 use ruskdb_metastore::Manifest;
 use serde_json::{Map, Value, json};
 
+use crate::templates::overlay_values;
+
 /// Settings by their full name without `index.`. One that ends with a dot
 /// stands for all that begin with it.
 const KNOWN: &[&str] = &[
@@ -112,7 +114,6 @@ fn flatten(value: &Value, path: &str, out: &mut Map<String, Value>) {
                 flatten(value, &path, out);
             }
         }
-        Value::Null => {}
         value => {
             out.insert(path.strip_prefix("index.").unwrap_or(path).to_string(), value.clone());
         }
@@ -120,41 +121,75 @@ fn flatten(value: &Value, path: &str, out: &mut Map<String, Value>) {
 }
 
 /// The `analysis` section wherever it stands. It is taken as it was nested,
-/// not flattened: the names in it are the user's.
+/// not flattened: the names in it are the user's. Written out in full, as in
+/// `index.analysis.analyzer.name.type`, a name has no dots.
 fn analysis(settings: &Value) -> Result<AnalysisConfig> {
-    let found = settings.get("analysis").or_else(|| settings.pointer("/index/analysis"));
-    match found.or_else(|| settings.get("index.analysis")) {
-        None | Some(Value::Null) => Ok(AnalysisConfig::default()),
-        Some(analysis) => serde_json::from_value(analysis.clone())
-            .map_err(|e| Error::invalid(format!("invalid settings.analysis: {e}"))),
+    let mut found = json!({});
+    for place in [Some(settings), settings.get("index")].into_iter().flatten().filter_map(Value::as_object) {
+        for (name, value) in place {
+            let name = name.strip_prefix("index.").unwrap_or(name);
+            let Some(rest) = name.strip_prefix("analysis") else { continue };
+            if value.is_null() || !(rest.is_empty() || rest.starts_with('.')) {
+                continue;
+            }
+            let path = rest.split('.').skip(1).collect::<Vec<_>>();
+            let nested = path.iter().rev().fold(value.clone(), |inner, name| json!({ *name: inner }));
+            overlay_values(&mut found, nested);
+        }
+    }
+    serde_json::from_value(found).map_err(|e| Error::invalid(format!("invalid settings.analysis: {e}")))
+}
+
+/// Lays the definitions of `new` over those of the same name.
+fn merge_analysis(old: &mut AnalysisConfig, new: AnalysisConfig) {
+    for (old, new) in [
+        (&mut old.analyzer, new.analyzer),
+        (&mut old.normalizer, new.normalizer),
+        (&mut old.tokenizer, new.tokenizer),
+        (&mut old.filter, new.filter),
+        (&mut old.char_filter, new.char_filter),
+    ] {
+        for (name, definition) in new {
+            match (old.get_mut(&name), definition) {
+                (Some(Value::Object(old)), Value::Object(new)) => old.extend(new),
+                (_, definition) => {
+                    old.insert(name, definition);
+                }
+            }
+        }
     }
 }
 
-/// Puts what a request says about settings into the config.
-pub(super) fn apply(config: &mut IndexConfig, settings: &Value) -> Result<()> {
+/// Puts what a request says about settings into the config, over what is
+/// there. `null` takes a setting back.
+pub(crate) fn apply(config: &mut IndexConfig, settings: &Value) -> Result<()> {
     if settings.is_null() {
         return Ok(());
     }
     if !settings.is_object() {
         return Err(Problem::bad("parse_exception", "key [settings] must be an object").into());
     }
-    config.analysis = analysis(settings)?;
+    merge_analysis(&mut config.analysis, analysis(settings)?);
     let mut flat = Map::new();
     flatten(settings, "", &mut flat);
     for (name, value) in flat {
-        if name.starts_with("analysis.") {
-            // Spelled out in full, it would go unnoticed.
-            let nested = |key: &str| settings.get("analysis").or_else(|| settings.pointer(key)).is_some();
-            if nested("/index/analysis") {
-                continue;
-            }
-            return Err(Error::invalid(format!("write [index.{name}] nested, as [analysis]")));
+        if name == "analysis" || name.starts_with("analysis.") {
+            continue;
         }
         if !is_among(KNOWN, &name) {
             return Err(Error::invalid(format!(
                 "unknown setting [index.{name}] please check that any required plugins are installed, or check \
                  the breaking changes documentation for removed settings"
             )));
+        }
+        if value.is_null() {
+            match name.as_str() {
+                "timestamp_field" => config.timestamp_field = None,
+                name => {
+                    config.settings.remove(name);
+                }
+            }
+            continue;
         }
         let text = ruskdb_common::java_text(&value);
         match name.as_str() {
@@ -192,18 +227,13 @@ pub(super) fn apply(config: &mut IndexConfig, settings: &Value) -> Result<()> {
     Ok(())
 }
 
-/// All settings of an index by their full names.
-fn full(manifest: &Manifest, defaults: bool) -> Map<String, Value> {
-    let config = &manifest.config;
+/// What is shown even of an index that nothing has been said about.
+const USUAL: &[(&str, &str)] = &[("number_of_shards", "1"), ("number_of_replicas", "1")];
+
+/// The settings that a request or a template has made, by their full names.
+fn given(config: &IndexConfig) -> Map<String, Value> {
     let mut out = Map::new();
     let mut add = |name: &str, value: Value| out.insert(format!("index.{name}"), value);
-    if defaults {
-        add("number_of_shards", "1".into());
-        add("number_of_replicas", "1".into());
-    }
-    add("uuid", manifest.uuid.clone().into());
-    add("provided_name", config.name.clone().into());
-    add("creation_date", config.created_at_ms.to_string().into());
     if let Some(field) = &config.timestamp_field {
         add("timestamp_field", field.clone().into());
     }
@@ -232,8 +262,54 @@ fn nest(flat: Map<String, Value>) -> Value {
 
 /// The settings of an index as they are returned.
 pub(super) fn describe(manifest: &Manifest, flat: bool) -> Value {
-    let settings = full(manifest, true);
-    let analysis = &manifest.config.analysis;
+    let config = &manifest.config;
+    let mut settings = given(config);
+    for (name, default) in USUAL {
+        settings.entry(format!("index.{name}")).or_insert_with(|| (*default).into());
+    }
+    for (name, value) in [
+        ("uuid", manifest.uuid.clone()),
+        ("provided_name", config.name.clone()),
+        ("creation_date", config.created_at_ms.to_string()),
+    ] {
+        settings.insert(format!("index.{name}"), value.into());
+    }
+    shape(settings, &config.analysis, flat)
+}
+
+/// The settings of an index that is yet to be created.
+pub(super) fn describe_given(config: &IndexConfig, flat: bool, defaults: bool) -> Value {
+    let mut settings = given(config);
+    if defaults {
+        for (name, default) in USUAL {
+            settings.entry(format!("index.{name}")).or_insert_with(|| (*default).into());
+        }
+    }
+    shape(settings, &config.analysis, flat)
+}
+
+/// Settings of a template in the form they are kept and returned in, checked.
+pub(super) fn tidy(settings: &Value) -> Result<Value> {
+    let mut config = IndexConfig::default();
+    apply(&mut config, settings)?;
+    let mut named = given(&config);
+    let mut flat = Map::new();
+    flatten(settings, "", &mut flat);
+    // `null` still has to take back what another template says.
+    let taken_back =
+        flat.into_iter().filter(|(name, value)| value.is_null() && !name.starts_with("analysis"));
+    named.extend(taken_back.map(|(name, value)| (format!("index.{name}"), value)));
+    Ok(shape(named, &config.analysis, false))
+}
+
+/// The same with every setting by its full name.
+pub(super) fn by_full_name(settings: &Value) -> Value {
+    let mut flat = Map::new();
+    flatten(settings, "", &mut flat);
+    Value::Object(flat.into_iter().map(|(name, value)| (format!("index.{name}"), value)).collect())
+}
+
+fn shape(settings: Map<String, Value>, analysis: &AnalysisConfig, flat: bool) -> Value {
     if flat {
         let mut settings = settings;
         if !analysis.is_empty() {
@@ -273,7 +349,11 @@ mod tests {
             assert_eq!(config.max_fields(), 9);
         }
         let analyzer = json!({ "analyzer": { "a": { "type": "standard" } } });
-        for same in [json!({ "analysis": analyzer }), json!({ "index": { "analysis": analyzer } })] {
+        for same in [
+            json!({ "analysis": analyzer }),
+            json!({ "index": { "analysis": analyzer } }),
+            json!({ "index.analysis.analyzer.a.type": "standard" }),
+        ] {
             assert_eq!(json!(read(same).unwrap().analysis), analyzer);
         }
         assert_eq!(read(json!({ "timestamp_field": "ts" })).unwrap().timestamp_field.as_deref(), Some("ts"));
@@ -283,9 +363,22 @@ mod tests {
             json!({ "number_of_shards": 0 }),
             json!({ "timestamp_field": 1 }),
             json!({ "uuid": "x" }),
+            json!({ "colour": null }),
             json!([]),
         ] {
             assert!(read(bad.clone()).is_err(), "{bad}");
         }
+
+        // Later ones over earlier ones, as from several templates.
+        let mut config = IndexConfig::default();
+        for settings in [
+            json!({ "priority": 1, "codec": "x", "analysis.analyzer.a": null, "analysis": { "analyzer": { "a": { "type": "standard" } } } }),
+            json!({ "index": { "priority": null, "codec": "y", "analysis": { "analyzer": { "a": { "stopwords": [] } } } } }),
+        ] {
+            apply(&mut config, &tidy(&settings).unwrap()).unwrap();
+        }
+        assert_eq!(json!(config.settings), json!({ "codec": "y" }));
+        let analyzer = json!({ "analyzer": { "a": { "type": "standard", "stopwords": [] } } });
+        assert_eq!(json!(config.analysis), analyzer);
     }
 }

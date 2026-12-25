@@ -394,3 +394,156 @@ async fn index_expressions_on_every_endpoint() {
     let written = api.ok("PUT", "/%3Cday-%7Bnow%2Fd%7D%3E/_doc/1", json!({ "n": 1 })).await;
     assert!(written["_index"].as_str().unwrap().starts_with("day-20"));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn index_templates_shape_new_indexes() {
+    let api = Api::new();
+    let component = |template: Value| json!({ "template": template });
+    let base = component(json!({
+        "settings": { "number_of_replicas": 0, "index.priority": "1", "analysis": { "analyzer": { "x": { "type": "simple" } } } },
+        "mappings": { "dynamic": "strict", "properties": { "a": { "type": "keyword", "ignore_above": 5 } } },
+        "aliases": { "all": {}, "{index}-x": {} },
+    }));
+    api.ok("PUT", "/_component_template/base", base).await;
+    let more = component(json!({
+        "settings": { "index": { "priority": 2 } },
+        "mappings": { "properties": { "a": { "type": "keyword" }, "n.x": { "type": "long" } } },
+    }));
+    api.ok("PUT", "/_component_template/more", more).await;
+    let template = json!({
+        "index_patterns": "logs-*", "composed_of": ["base", "more"], "priority": 5,
+        "template": {
+            "mappings": { "properties": { "t": { "type": "text", "analyzer": "x" }, "n.y": { "type": "long" } } },
+            "aliases": { "ones": { "filter": { "term": { "n.x": 1 } } } },
+        },
+    });
+    api.ok("PUT", "/_index_template/logs", template).await;
+    api.ok("PUT", "/_index_template/any", json!({ "index_patterns": ["*"] })).await;
+    api.ok("PUT", "/_template/old", json!({ "index_patterns": ["*"], "mappings": { "dynamic": false } }))
+        .await;
+
+    let request = json!({
+        "settings": { "index.priority": 3 },
+        "mappings": { "properties": { "n.x": { "type": "integer" } } },
+        "aliases": { "all": { "is_write_index": true } },
+    });
+    api.ok("PUT", "/logs-1", request).await;
+    let index = api.get("/logs-1").await["logs-1"].clone();
+    let mappings = json!({
+        "dynamic": "strict",
+        "properties": {
+            "a": { "type": "keyword" },
+            "n": { "properties": { "x": { "type": "integer" }, "y": { "type": "long" } } },
+            "t": { "type": "text", "analyzer": "x" },
+        },
+    });
+    assert_eq!(index["mappings"], mappings);
+    let settings = &index["settings"]["index"];
+    assert_eq!((&settings["priority"], &settings["number_of_replicas"]), (&json!("3"), &json!("0")));
+    let aliases = json!({
+        "all": { "is_write_index": true }, "logs-1-x": {}, "ones": { "filter": { "term": { "n.x": 1 } } },
+    });
+    assert_eq!(index["aliases"], aliases);
+
+    // The first document creates an index the same way.
+    api.ok("PUT", "/logs-2/_doc/1", json!({ "n": { "x": 1 } })).await;
+    assert_eq!(api.found("/ones/_search").await, ["logs-2/1"]);
+    let refused = api.refused("PUT", "/logs-2/_doc/2", json!({ "new": 1 })).await;
+    assert_eq!(refused.1, "strict_dynamic_mapping_exception");
+
+    // What would come of it can be asked beforehand.
+    let simulated = api.ok("POST", "/_index_template/_simulate_index/logs-9", Value::Null).await;
+    assert_eq!(simulated["template"]["settings"]["index"]["priority"], "2");
+    assert_eq!(
+        simulated["template"]["mappings"]["properties"]["n"],
+        json!({
+            "properties": { "x": { "type": "long" }, "y": { "type": "long" } },
+        })
+    );
+    let others: Vec<&Value> =
+        simulated["overlapping"].as_array().unwrap().iter().map(|o| &o["name"]).collect();
+    assert_eq!(others, ["old", "any"]);
+
+    // Nothing that is still needed or would not go together.
+    let refused = api.refused("DELETE", "/_component_template/base", Value::Null).await;
+    assert!(refused.2.contains("still in use by index templates [logs]"), "{refused:?}");
+    for (path, body, reason) in [
+        ("_index_template/other", json!({ "index_patterns": ["l*-1"], "priority": 5 }), "same priority [5]"),
+        (
+            "_index_template/other",
+            json!({ "index_patterns": ["x"], "composed_of": ["gone"] }),
+            "do not exist",
+        ),
+        ("_index_template/other", json!({ "index_patterns": ["x"], "data_stream": {} }), "[data_stream]"),
+        ("_index_template/other", json!({}), "Required [index_patterns]"),
+        ("_index_template/Other", json!({ "index_patterns": ["x"] }), "lower cased"),
+        (
+            "_component_template/base",
+            json!({ "template": { "mappings": { "dynamic": "strict" } } }),
+            "[logs]",
+        ),
+        (
+            "_component_template/base",
+            json!({ "template": { "settings": { "colour": 1 } } }),
+            "unknown setting",
+        ),
+        (
+            "_component_template/x",
+            json!({ "template": { "colour": {} } }),
+            "failed to parse field [template]",
+        ),
+        ("_template/logs", json!({ "index_patterns": ["logs-1"] }), "use composable templates"),
+        ("_template/logs", json!({ "index_patterns": [] }), "index patterns are missing"),
+    ] {
+        let refused = api.refused("PUT", &format!("/{path}"), body.clone()).await;
+        assert!(refused.0 == 400 && refused.2.contains(reason), "{path} {body}: {refused:?}");
+    }
+    for path in ["_index_template/gone", "_component_template/gone", "_template/gone"] {
+        for method in ["GET", "HEAD", "DELETE"] {
+            assert_eq!(api.call(method, &format!("/{path}"), Value::Null).await.0, 404, "{method} {path}");
+        }
+    }
+    let no_creation = json!({ "index_patterns": ["no-*"], "priority": 9, "allow_auto_create": false });
+    api.ok("PUT", "/_index_template/no", no_creation).await;
+    assert_eq!(api.refused("PUT", "/no-1/_doc/1", json!({})).await.0, 404);
+    api.ok("PUT", "/no-1", Value::Null).await;
+    api.ok("DELETE", "/_index_template/logs,any", Value::Null).await;
+    api.ok("DELETE", "/_component_template/*", Value::Null).await;
+
+    // Hidden indexes are not meant by templates for everything.
+    api.ok("PUT", "/shown", Value::Null).await;
+    api.ok("PUT", "/hidden", json!({ "settings": { "hidden": true } })).await;
+    assert_eq!(api.get("/shown/_mapping").await["shown"]["mappings"]["dynamic"], "false");
+    assert_eq!(api.get("/hidden/_mapping").await["hidden"]["mappings"], json!({}));
+}
+
+/// Legacy templates apply together, in order.
+#[tokio::test(flavor = "multi_thread")]
+async fn legacy_templates_fill_in_what_others_leave_open() {
+    let api = Api::new();
+    let first = json!({
+        "index_patterns": ["a*"], "order": 1,
+        "settings": { "priority": 1, "codec": "best_compression" },
+        "mappings": { "properties": { "k": { "type": "keyword", "ignore_above": 4 }, "n": { "type": "long" } } },
+        "aliases": { "x": {}, "{index}-y": {} },
+    });
+    let second = json!({
+        "index_patterns": ["ab"], "order": 2, "settings": { "index": { "priority": 2 } },
+        "mappings": { "properties": { "k": { "type": "keyword" } } },
+        "aliases": { "x": { "filter": { "term": { "n": 1 } } } },
+    });
+    api.ok("PUT", "/_template/second", second).await;
+    api.ok("PUT", "/_template/first", first).await;
+    api.ok("PUT", "/ab", json!({ "mappings": { "properties": { "d": { "type": "date" } } } })).await;
+    let index = api.get("/ab").await["ab"].clone();
+    let fields = json!({
+        "k": { "type": "keyword", "ignore_above": 4 }, "n": { "type": "long" }, "d": { "type": "date" },
+    });
+    assert_eq!(index["mappings"]["properties"], fields);
+    assert_eq!(index["aliases"], json!({ "ab-y": {}, "x": { "filter": { "term": { "n": 1 } } } }));
+    let settings = &index["settings"]["index"];
+    assert_eq!((&settings["priority"], &settings["codec"]), (&json!("2"), &json!("best_compression")));
+    let shown = api.get("/_template/f*,second?flat_settings=true").await;
+    assert_eq!(shown["second"]["settings"], json!({ "index.priority": "2" }));
+    assert_eq!(shown.as_object().unwrap().len(), 2);
+}

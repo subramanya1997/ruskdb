@@ -1,0 +1,699 @@
+//! Templates: what indexes get when they are created, by their names. They
+//! are kept in the registry.
+//!
+//! An index template says all that the indexes it matches get, partly
+//! through component templates that several of them share; the one with the
+//! highest priority applies. Legacy templates apply all at once, and only if
+//! no index template does.
+
+mod merge;
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use ruskdb_common::{CURRENT_FORMAT, Error, IndexConfig, Mapping, Problem, Result};
+use ruskdb_metastore::aliases::validate_alias_name;
+use ruskdb_metastore::names::{date_name, matches};
+use ruskdb_metastore::{Alias, Manifest, Section, now_ms};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+pub(crate) use self::merge::overlay_values;
+use crate::Node;
+use crate::api::settings;
+
+/// Name patterns one template may have.
+const MAX_PATTERNS: usize = 256;
+
+/// What a template gives to an index, or a request to create one asks for.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Content {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mappings: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aliases: Option<BTreeMap<String, Alias>>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ComponentTemplate {
+    pub template: Content,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<i64>,
+    #[serde(default, rename = "_meta", skip_serializing_if = "Option::is_none")]
+    pub meta: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deprecated: Option<bool>,
+    pub created_date_millis: u64,
+    pub modified_date_millis: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct IndexTemplate {
+    pub index_patterns: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template: Option<Content>,
+    /// Component templates, later ones over earlier ones.
+    #[serde(default)]
+    pub composed_of: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<i64>,
+    #[serde(default, rename = "_meta", skip_serializing_if = "Option::is_none")]
+    pub meta: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_auto_create: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ignore_missing_component_templates: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deprecated: Option<bool>,
+    pub created_date_millis: u64,
+    pub modified_date_millis: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LegacyTemplate {
+    pub order: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<i64>,
+    pub index_patterns: Vec<String>,
+    #[serde(flatten)]
+    pub content: Content,
+}
+
+/// All templates there are.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Templates {
+    #[serde(default)]
+    pub index: BTreeMap<String, IndexTemplate>,
+    #[serde(default)]
+    pub component: BTreeMap<String, ComponentTemplate>,
+    #[serde(default)]
+    pub legacy: BTreeMap<String, LegacyTemplate>,
+}
+
+impl Section for Templates {
+    const NAME: &'static str = "templates";
+}
+
+/// An index as it is about to be created.
+#[derive(Debug, Clone, Default)]
+pub struct Design {
+    pub config: IndexConfig,
+    pub aliases: BTreeMap<String, Alias>,
+}
+
+impl Design {
+    fn new(index: &str) -> Self {
+        let config = IndexConfig { format: CURRENT_FORMAT, name: index.to_string(), ..Default::default() };
+        Self { config, aliases: BTreeMap::new() }
+    }
+
+    fn add(&mut self, content: &Content) -> Result<()> {
+        if let Some(settings) = &content.settings {
+            settings::apply(&mut self.config, settings)?;
+        }
+        if let Some(mappings) = &content.mappings {
+            merge::overlay(&mut self.config.mapping, Mapping::from_request(mappings)?);
+        }
+        self.add_aliases(content)
+    }
+
+    fn add_aliases(&mut self, content: &Content) -> Result<()> {
+        for (name, alias) in content.aliases.iter().flatten() {
+            self.aliases.insert(alias_name(name, &self.config.name)?, alias.clone());
+        }
+        Ok(())
+    }
+}
+
+/// The name of an alias in a template, for one index.
+fn alias_name(name: &str, index: &str) -> Result<String> {
+    Ok(date_name(&name.replace("{index}", index), now_ms())?.into_owned())
+}
+
+fn matches_any(patterns: &[String], index: &str) -> bool {
+    patterns.iter().any(|pattern| matches(pattern, index))
+}
+
+fn matches_all(patterns: &[String]) -> bool {
+    patterns.iter().any(|pattern| !pattern.is_empty() && pattern.bytes().all(|b| b == b'*'))
+}
+
+/// Whether some name matches both patterns.
+fn overlap(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    // `row[j]`: what is before `i` in `a` and before `j` in `b` can be the
+    // same.
+    let mut row = vec![false; b.len() + 1];
+    row[0] = true;
+    for i in 0..=a.len() {
+        let mut next = vec![false; b.len() + 1];
+        for j in 0..=b.len() {
+            if j > 0 && row[j - 1] && b[j - 1] == b'*' {
+                row[j] = true;
+            }
+            if !row[j] || i == a.len() {
+                continue;
+            }
+            if a[i] == b'*' {
+                next[j] = true;
+                // Takes any further character of the other.
+                if j < b.len() {
+                    row[j + 1] = true;
+                }
+            }
+            if j < b.len() && a[i] == b[j] {
+                next[j + 1] = true;
+            }
+            if j < b.len() && b[j] == b'*' {
+                next[j] = true;
+            }
+        }
+        if i == a.len() {
+            return row[b.len()];
+        }
+        row = next;
+    }
+    false
+}
+
+fn overlap_any(a: &[String], b: &[String]) -> bool {
+    a.iter().any(|a| b.iter().any(|b| overlap(a, b)))
+}
+
+pub fn invalid_template(name: &str, why: impl std::fmt::Display) -> Error {
+    Problem::bad(
+        "invalid_index_template_exception",
+        format!("index_template [{name}] invalid, cause [{why}]"),
+    )
+    .into()
+}
+
+/// `Validation Failed: 1: ...;2: ...;`
+pub fn failed_validation(reasons: &[String]) -> String {
+    let reasons: String = reasons.iter().zip(1..).map(|(reason, n)| format!("{n}: {reason};")).collect();
+    format!("Validation Failed: {reasons}")
+}
+
+fn check_name(name: &str) -> Result<()> {
+    let mut wrong = Vec::new();
+    for (found, what) in [(' ', "a space"), (',', "a ','"), ('#', "a '#'"), ('*', "a '*'")] {
+        if name.contains(found) {
+            wrong.push(format!("name must not contain {what}"));
+        }
+    }
+    if name.starts_with('_') {
+        wrong.push("name must not start with '_'".into());
+    }
+    if name.to_lowercase() != name {
+        wrong.push("name must be lower cased".into());
+    }
+    if name.is_empty() || name.len() > 255 {
+        wrong.push("name must have 1 to 255 bytes".into());
+    }
+    match wrong.is_empty() {
+        true => Ok(()),
+        false => Err(invalid_template(name, failed_validation(&wrong))),
+    }
+}
+
+fn check_patterns(name: &str, patterns: &[String]) -> Result<()> {
+    if patterns.len() > MAX_PATTERNS {
+        return Err(invalid_template(name, format!("more than {MAX_PATTERNS} index patterns")));
+    }
+    let mut wrong = Vec::new();
+    for pattern in patterns {
+        for (found, what) in [(' ', "a space"), (',', "a ','"), ('#', "a '#'"), (':', "a ':'")] {
+            if pattern.contains(found) {
+                wrong.push(format!("index_patterns [{pattern}] must not contain {what}"));
+            }
+        }
+        if pattern.starts_with('_') {
+            wrong.push(format!("index_pattern [{pattern}] must not start with '_'"));
+        }
+        if let Some(c) = pattern.chars().find(|c| matches!(c, '"' | '/' | '<' | '>' | '?' | '\\' | '|')) {
+            wrong.push(format!("index_pattern [{pattern}] must not contain [{c}]"));
+        }
+        if pattern.is_empty() || pattern.len() > 255 {
+            wrong.push(format!("index_pattern [{pattern}] must have 1 to 255 bytes"));
+        }
+    }
+    match wrong.is_empty() {
+        true => Ok(()),
+        false => Err(invalid_template(name, failed_validation(&wrong))),
+    }
+}
+
+/// Which templates there are whose patterns share a name with these, and
+/// what theirs are.
+fn list_patterns(found: &[(&String, &Vec<String>)]) -> (String, String) {
+    let names: Vec<&str> = found.iter().map(|(name, _)| name.as_str()).collect();
+    let patterns: Vec<String> =
+        found.iter().map(|(name, patterns)| format!("{name} => [{}]", patterns.join(", "))).collect();
+    (names.join(", "), patterns.join("; "))
+}
+
+impl Templates {
+    /// The index template for an index of this name. One whose pattern is
+    /// just `*` leaves hidden indexes alone.
+    pub fn matching(&self, index: &str, hidden: bool) -> Option<(&String, &IndexTemplate)> {
+        let applies =
+            |patterns: &[String]| matches_any(patterns, index) && !(hidden && matches_all(patterns));
+        self.index
+            .iter()
+            .filter(|(_, template)| applies(&template.index_patterns))
+            .max_by_key(|(_, template)| template.priority.unwrap_or(0))
+    }
+
+    fn legacy_matching(&self, index: &str, hidden: bool) -> Vec<&LegacyTemplate> {
+        let applies =
+            |patterns: &[String]| matches_any(patterns, index) && !(hidden && matches_all(patterns));
+        let mut found: Vec<&LegacyTemplate> =
+            self.legacy.values().filter(|template| applies(&template.index_patterns)).collect();
+        found.sort_by_key(|template| template.order);
+        found
+    }
+
+    /// What an index template gives on its own.
+    pub fn compose(&self, index: &str, template: &IndexTemplate) -> Result<Design> {
+        let mut design = Design::new(index);
+        for component in template.composed_of.iter().filter_map(|name| self.component.get(name)) {
+            design.add(&component.template)?;
+        }
+        if let Some(content) = &template.template {
+            design.add(content)?;
+        }
+        Ok(design)
+    }
+
+    /// The index that a request asks for, with what templates add to it.
+    pub fn design(&self, index: &str, request: &Content) -> Result<Design> {
+        let mut asked = Design::new(index);
+        asked.add(request)?;
+        let hidden = asked.config.is_hidden();
+        if let Some((_, template)) = self.matching(index, hidden) {
+            let mut design = self.compose(index, template)?;
+            design.add(request)?;
+            return Ok(design);
+        }
+        let legacy = self.legacy_matching(index, hidden);
+        if legacy.is_empty() {
+            return Ok(asked);
+        }
+        let mut design = Design::new(index);
+        let mut mappings = Map::new();
+        for content in legacy.iter().map(|template| &template.content).chain([request]) {
+            if let Some(settings) = &content.settings {
+                settings::apply(&mut design.config, settings)?;
+            }
+            design.add_aliases(content)?;
+            if let Some(content) = &content.mappings {
+                // Written one way, so that the same field is found at the
+                // same place.
+                let over = serde_json::to_value(Mapping::from_request(content)?).map_err(Error::internal)?;
+                let Value::Object(mut over) = over else { continue };
+                merge::fill_in(&mut over, &mappings);
+                mappings = over;
+            }
+        }
+        design.config.mapping = Mapping::from_request(&Value::Object(mappings))?;
+        Ok(design)
+    }
+
+    /// The other templates that match some of the names that these patterns
+    /// match, legacy ones first.
+    pub fn overlapping(&self, name: Option<&str>, patterns: &[String]) -> Vec<(&String, &Vec<String>)> {
+        let legacy = self.legacy.iter().map(|(name, template)| (name, &template.index_patterns));
+        let others = self.index.iter().filter(|(other, _)| Some(other.as_str()) != name);
+        legacy
+            .chain(others.map(|(name, template)| (name, &template.index_patterns)))
+            .filter(|(_, theirs)| overlap_any(patterns, theirs))
+            .collect()
+    }
+
+    /// Adds an index template or replaces one, if it goes with the others.
+    fn put_index(&mut self, name: &str, mut template: IndexTemplate, create: bool) -> Result<()> {
+        check_name(name)?;
+        check_patterns(name, &template.index_patterns)?;
+        let known = self.index.get(name);
+        if create && known.is_some() {
+            return Err(Error::invalid(format!("index template [{name}] already exists")));
+        }
+        let hides = |content: &Content| {
+            let mut design = Design::default();
+            content.settings.as_ref().is_some_and(|settings| {
+                settings::apply(&mut design.config, settings).is_ok()
+                    && design.config.settings.contains_key("hidden")
+            })
+        };
+        if matches_all(&template.index_patterns) && template.template.as_ref().is_some_and(hides) {
+            let reason = "global composable templates may not specify the setting index.hidden".to_string();
+            let reason = failed_validation(&[reason]);
+            return Err(Problem::bad("action_request_validation_exception", reason).into());
+        }
+        let may_miss = template.ignore_missing_component_templates.as_deref().unwrap_or_default();
+        let missing: Vec<&str> = template
+            .composed_of
+            .iter()
+            .filter(|component| !self.component.contains_key(*component))
+            .map(String::as_str)
+            .collect();
+        if missing.iter().any(|component| !may_miss.iter().any(|name| name == component)) {
+            let what = match may_miss.is_empty() {
+                true => format!("specifies component templates [{}] that do not exist", missing.join(", ")),
+                false => {
+                    let those: Vec<&str> = missing
+                        .into_iter()
+                        .filter(|name| !may_miss.iter().any(|other| other == name))
+                        .collect();
+                    format!(
+                        "specifies a missing component templates [{}] that does not exist",
+                        those.join(", ")
+                    )
+                }
+            };
+            return Err(invalid_template(name, format!("index template [{name}] {what}")));
+        }
+        let priority = template.priority.unwrap_or(0);
+        let rivals: Vec<(&String, &Vec<String>)> = self
+            .index
+            .iter()
+            .filter(|(other, theirs)| *other != name && theirs.priority.unwrap_or(0) == priority)
+            .map(|(other, theirs)| (other, &theirs.index_patterns))
+            .filter(|(_, theirs)| overlap_any(&template.index_patterns, theirs))
+            .collect();
+        if !rivals.is_empty() {
+            let (names, patterns) = list_patterns(&rivals);
+            return Err(Error::invalid(format!(
+                "index template [{name}] has index patterns [{}] matching patterns from existing templates \
+                 [{names}] with patterns ({patterns}) that have the same priority [{priority}], multiple index \
+                 templates may not match during index creation, please use a different priority",
+                template.index_patterns.join(", ")
+            )));
+        }
+        template.modified_date_millis = now_ms();
+        template.created_date_millis =
+            known.map_or(template.modified_date_millis, |known| known.created_date_millis);
+        self.index.insert(name.to_string(), template);
+        Ok(())
+    }
+
+    fn put_component(&mut self, name: &str, mut template: ComponentTemplate, create: bool) -> Result<()> {
+        check_name(name)?;
+        let known = self.component.get(name);
+        if create && known.is_some() {
+            return Err(Error::invalid(format!("component template [{name}] already exists")));
+        }
+        template.modified_date_millis = now_ms();
+        template.created_date_millis =
+            known.map_or(template.modified_date_millis, |known| known.created_date_millis);
+        self.component.insert(name.to_string(), template);
+        Ok(())
+    }
+
+    fn put_legacy(&mut self, name: &str, template: LegacyTemplate, create: bool) -> Result<()> {
+        check_name(name)?;
+        check_patterns(name, &template.index_patterns)?;
+        let known = self.legacy.get(name);
+        if create && known.is_some() {
+            return Err(Error::invalid(format!("index_template [{name}] already exists")));
+        }
+        let same = known.is_some_and(|known| known.index_patterns == template.index_patterns);
+        let hidden_by: Vec<(&String, &Vec<String>)> = self
+            .index
+            .iter()
+            .map(|(other, theirs)| (other, &theirs.index_patterns))
+            .filter(|(_, theirs)| overlap_any(&template.index_patterns, theirs))
+            .collect();
+        if !hidden_by.is_empty() && !same && !matches_all(&template.index_patterns) {
+            let (names, patterns) = list_patterns(&hidden_by);
+            return Err(Error::invalid(format!(
+                "legacy template [{name}] has index patterns [{}] matching patterns from existing composable \
+                 templates [{names}] with patterns ({patterns}), use composable templates (/_index_template) \
+                 instead",
+                template.index_patterns.join(", ")
+            )));
+        }
+        self.legacy.insert(name.to_string(), template);
+        Ok(())
+    }
+
+    /// Takes away the component templates that `names` matches, unless one
+    /// is in use.
+    fn delete_components(&mut self, names: &str) -> Result<()> {
+        let missing = |name| Problem::new(404, "resource_not_found_exception", name).into();
+        let doomed = named(self.component.keys(), names, missing)?;
+        let used: Vec<&str> = doomed
+            .iter()
+            .filter(|name| self.index.values().any(|template| template.needs(name)))
+            .map(String::as_str)
+            .collect();
+        if !used.is_empty() {
+            let users: Vec<&str> = self
+                .index
+                .iter()
+                .filter(|(_, template)| used.iter().any(|name| template.needs(name)))
+                .map(|(name, _)| name.as_str())
+                .collect();
+            return Err(Error::invalid(format!(
+                "component templates [{}] cannot be removed as they are still in use by index templates [{}]",
+                used.join(", "),
+                users.join(", ")
+            )));
+        }
+        self.component.retain(|name, _| !doomed.contains(name));
+        Ok(())
+    }
+}
+
+impl IndexTemplate {
+    fn needs(&self, component: &str) -> bool {
+        let is = |name: &String| name == component;
+        self.composed_of.iter().any(is) && !self.ignore_missing_component_templates.iter().flatten().any(is)
+    }
+}
+
+/// What the parts of a comma-separated list match. Each has to match
+/// something, except for `*`.
+fn named<'a>(
+    known: impl Iterator<Item = &'a String> + Clone,
+    names: &str,
+    missing: impl Fn(String) -> Error,
+) -> Result<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    for name in names.split(',') {
+        let before = out.len();
+        out.extend(known.clone().filter(|known| matches(name, known)).cloned());
+        if out.len() == before && name != "*" {
+            return Err(missing(name.to_string()));
+        }
+    }
+    Ok(out)
+}
+
+fn no_such_template(name: String) -> Error {
+    let reason = format!("index_template [{name}] missing");
+    Problem::new(404, "index_template_missing_exception", reason).into()
+}
+
+fn problem(error: Error) -> Problem {
+    match error {
+        Error::Problem(problem) => *problem,
+        error => Problem::bad("illegal_argument_exception", error.to_string()),
+    }
+}
+
+impl Node {
+    /// The templates as they are right now.
+    pub async fn templates(&self) -> Result<Arc<Templates>> {
+        self.metastore.registry().read(Duration::ZERO).await
+    }
+
+    /// Creates an index as asked for, with what the templates for its name
+    /// add. If nobody has asked and documents are to be written to it,
+    /// `automatic` says so.
+    pub async fn create_from(
+        &self,
+        index: &str,
+        request: &Content,
+        automatic: bool,
+    ) -> Result<Arc<Manifest>> {
+        let templates = self.templates().await?;
+        if automatic
+            && let Some((_, template)) = templates.matching(index, false)
+            && template.allow_auto_create == Some(false)
+        {
+            let patterns = template.index_patterns.join(", ");
+            let what = format!("composable template [{patterns}] forbids index auto creation");
+            return Err(Error::NotFound(format!("index [{what}]")));
+        }
+        let design = templates.design(index, request)?;
+        self.create_index_with(design.config, design.aliases).await
+    }
+
+    /// Refuses a design that no index could be made from.
+    fn check_design(&self, design: &Design) -> Result<()> {
+        design.config.validate()?;
+        ruskdb_split::DocMapper::new(&design.config)?;
+        self.check_aliases(&design.config, &design.aliases)
+    }
+
+    fn check_template(&self, all: &Templates, name: &str, template: &IndexTemplate) -> Result<()> {
+        let checked = all.compose("template-check", template).and_then(|design| self.check_design(&design));
+        checked.map_err(|cause| {
+            let with = match template.composed_of.is_empty() {
+                true => String::new(),
+                false => format!(" with component templates [{}]", template.composed_of.join(", ")),
+            };
+            let reason = format!("composable template [{name}] template after composition{with} is invalid");
+            Problem::bad("illegal_argument_exception", reason).because(problem(cause)).into()
+        })
+    }
+
+    /// Refuses contents that are wrong on their own. The filters of aliases
+    /// may be about fields of other parts and have to wait.
+    fn check_content(&self, content: &Content) -> Result<()> {
+        let mut design = Design::new("template-check");
+        design.add(content)?;
+        design.aliases.keys().try_for_each(|alias| validate_alias_name(alias))
+    }
+
+    pub async fn put_index_template(&self, name: &str, template: IndexTemplate, create: bool) -> Result<()> {
+        if let Some(content) = &template.template {
+            self.check_content(content).map_err(|error| match error {
+                // The name of the template helps more than what kind of
+                // mistake it was.
+                Error::InvalidRequest(reason) => invalid_template(name, failed_validation(&[reason])),
+                error => error,
+            })?;
+        }
+        let edit = |all: &mut Templates| {
+            all.put_index(name, template.clone(), create)?;
+            self.check_template(all, name, &all.index[name])
+        };
+        self.metastore.registry().update(edit).await
+    }
+
+    pub async fn put_component_template(
+        &self,
+        name: &str,
+        template: ComponentTemplate,
+        create: bool,
+    ) -> Result<()> {
+        self.check_content(&template.template)?;
+        let edit = |all: &mut Templates| {
+            all.put_component(name, template.clone(), create)?;
+            // Whoever uses it still has to make sense.
+            for (user, template) in
+                all.index.iter().filter(|(_, user)| user.composed_of.iter().any(|c| c == name))
+            {
+                self.check_template(all, user, template).map_err(|cause| {
+                    let reason = format!(
+                        "updating component template [{name}] results in invalid composable template [{user}] \
+                         after templates are merged"
+                    );
+                    Error::from(Problem::bad("illegal_argument_exception", reason).because(problem(cause)))
+                })?;
+            }
+            Ok(())
+        };
+        self.metastore.registry().update(edit).await
+    }
+
+    pub async fn put_legacy_template(
+        &self,
+        name: &str,
+        template: LegacyTemplate,
+        create: bool,
+    ) -> Result<()> {
+        self.check_content(&template.content)?;
+        let edit = |all: &mut Templates| all.put_legacy(name, template.clone(), create);
+        self.metastore.registry().update(edit).await
+    }
+
+    pub async fn delete_index_templates(&self, names: &str) -> Result<()> {
+        let edit = |all: &mut Templates| {
+            let doomed = named(all.index.keys(), names, no_such_template)?;
+            all.index.retain(|name, _| !doomed.contains(name));
+            Ok(())
+        };
+        self.metastore.registry().update(edit).await
+    }
+
+    pub async fn delete_component_templates(&self, names: &str) -> Result<()> {
+        self.metastore.registry().update(|all: &mut Templates| all.delete_components(names)).await
+    }
+
+    pub async fn delete_legacy_templates(&self, names: &str) -> Result<()> {
+        let edit = |all: &mut Templates| {
+            let doomed = named(all.legacy.keys(), names, no_such_template)?;
+            all.legacy.retain(|name, _| !doomed.contains(name));
+            Ok(())
+        };
+        self.metastore.registry().update(edit).await
+    }
+
+    /// What `all` would hold with one more index template, checked as if it
+    /// were to stay.
+    pub fn with_template(&self, all: &Templates, name: &str, template: IndexTemplate) -> Result<Templates> {
+        let mut all = all.clone();
+        if let Some(content) = &template.template {
+            self.check_content(content)?;
+        }
+        all.put_index(name, template, false)?;
+        self.check_template(&all, name, &all.index[name])?;
+        Ok(all)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overlapping_patterns() {
+        for (a, b, expected) in [
+            ("a*", "ab*", true),
+            ("a*", "b*", false),
+            ("a*", "*b", true),
+            ("a*b", "a*c", false),
+            ("ab", "ab", true),
+            ("ab", "a", false),
+            ("*", "", true),
+            ("a*c", "abc", true),
+            ("a*c", "ac", true),
+            ("*x*", "a*b", true),
+            ("a*b*c", "a*cd", false),
+            ("**", "q", true),
+        ] {
+            assert_eq!(overlap(a, b), expected, "{a} {b}");
+            assert_eq!(overlap(b, a), expected, "{b} {a}");
+        }
+    }
+
+    /// Against trying every short name.
+    #[test]
+    fn overlapping_patterns_share_a_name() {
+        let words = |letters: &[char], longest: usize| {
+            let mut all = vec![String::new()];
+            let mut last = all.clone();
+            for _ in 0..longest {
+                last = last.iter().flat_map(|w| letters.iter().map(move |c| format!("{w}{c}"))).collect();
+                all.extend(last.clone());
+            }
+            all
+        };
+        let names = words(&['a', 'b'], 6);
+        let patterns = words(&['a', 'b', '*'], 3);
+        for a in &patterns {
+            for b in &patterns {
+                let shared = names.iter().any(|name| matches(a, name) && matches(b, name));
+                assert_eq!(overlap(a, b), shared, "[{a}] [{b}]");
+            }
+        }
+    }
+}

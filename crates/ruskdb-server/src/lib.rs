@@ -7,6 +7,7 @@ pub mod api;
 pub mod auth;
 pub mod logging;
 mod node;
+pub mod templates;
 
 pub use aliases::{AliasAction, AliasOutcome};
 pub use node::{Node, NodeConfig};

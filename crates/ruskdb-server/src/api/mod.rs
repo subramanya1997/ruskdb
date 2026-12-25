@@ -9,7 +9,8 @@ mod index;
 mod keys;
 mod options;
 mod search;
-mod settings;
+pub(crate) mod settings;
+mod templates;
 
 use axum::extract::DefaultBodyLimit;
 use axum::routing::{get, post, put};
@@ -80,6 +81,33 @@ pub fn router(node: Node) -> Router {
         .route(
             "/{index}/_aliases/{name}",
             put(aliases::put_alias).post(aliases::put_alias).delete(aliases::delete_alias),
+        )
+        .route("/_index_template", get(templates::get_index_templates))
+        .route(
+            "/_index_template/{name}",
+            get(templates::get_index_template)
+                .put(templates::put_index_template)
+                .post(templates::put_index_template)
+                .delete(templates::delete_index_template),
+        )
+        .route("/_index_template/_simulate", post(templates::simulate_new_template))
+        .route("/_index_template/_simulate/{name}", post(templates::simulate_template))
+        .route("/_index_template/_simulate_index/{index}", post(templates::simulate_index))
+        .route("/_component_template", get(templates::get_component_templates))
+        .route(
+            "/_component_template/{name}",
+            get(templates::get_component_template)
+                .put(templates::put_component_template)
+                .post(templates::put_component_template)
+                .delete(templates::delete_component_template),
+        )
+        .route("/_template", get(templates::get_legacy_templates))
+        .route(
+            "/_template/{name}",
+            get(templates::get_legacy_template)
+                .put(templates::put_legacy_template)
+                .post(templates::put_legacy_template)
+                .delete(templates::delete_legacy_template),
         )
         .route("/_refresh", get(index::refresh_all).post(index::refresh_all))
         .route("/{index}/_refresh", get(index::refresh).post(index::refresh))

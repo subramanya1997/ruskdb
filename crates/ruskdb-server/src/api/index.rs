@@ -1,12 +1,11 @@
 //! Index management endpoints.
 
-use std::collections::BTreeMap;
 use std::time::Duration;
 
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
-use ruskdb_common::{CURRENT_FORMAT, Error, IndexConfig, Mapping, Problem};
+use ruskdb_common::{Error, Mapping, Problem};
 use ruskdb_metastore::names::{aliases_of, date_name};
 use ruskdb_metastore::{Access, Expand, Manifest, now_ms};
 use serde_json::{Map, Value, json};
@@ -15,6 +14,7 @@ use super::aliases::read_aliases;
 use super::options::{Params, expand, flag, refuse_patterns};
 use super::{ApiResult, json_body, settings};
 use crate::Node;
+use crate::templates::Content;
 
 /// `PUT /{index}` with `{"mappings": ..., "settings": ...}`.
 pub(super) async fn create_index(
@@ -24,20 +24,19 @@ pub(super) async fn create_index(
 ) -> ApiResult {
     let body = json_body(&body)?;
     let index = date_name(&index, now_ms())?.into_owned();
-    let mut config = IndexConfig { format: CURRENT_FORMAT, name: index.clone(), ..Default::default() };
-    let mut aliases = BTreeMap::new();
+    let mut request = Content::default();
     for (key, value) in body.as_object().into_iter().flatten() {
         match key.as_str() {
-            "mappings" => config.mapping = Mapping::from_request(value)?,
-            "settings" => settings::apply(&mut config, value)?,
-            "aliases" => aliases = read_aliases(value)?,
+            "mappings" => request.mappings = Some(value.clone()),
+            "settings" => request.settings = Some(value.clone()),
+            "aliases" => request.aliases = Some(read_aliases(value)?),
             other => {
                 let reason = format!("unknown key [{other}] for create index");
                 return Err(Error::from(Problem::bad("parse_exception", reason)).into());
             }
         }
     }
-    node.create_index_with(config, aliases).await?;
+    node.create_from(&index, &request, false).await?;
     Ok(Json(json!({ "acknowledged": true, "shards_acknowledged": true, "index": index })))
 }
 
