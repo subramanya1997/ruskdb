@@ -63,7 +63,7 @@ impl Significant {
     }
 
     pub fn parse_text(name: &str, options: &Options<'_>) -> Result<Self> {
-        let sources = options.array("source_fields")?.map(|names| {
+        let sources = options.array_or_one("source_fields", Value::is_string)?.map(|names| {
             let names = names.iter().map(|name| name.as_str().map(str::to_owned));
             names.collect::<Option<Vec<_>>>().ok_or_else(|| refused("[source_fields] takes names of fields"))
         });

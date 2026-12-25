@@ -62,6 +62,10 @@ async fn nothing_has_an_answer_for_every_aggregation() {
         ("range", json!({ "field": "count", "ranges": [{ "to": 5 }] }), {
             json!({ "buckets": [{ "key": "*-5.0", "to": 5.0, "doc_count": 0 }] })
         }),
+        // One range need not be in a list.
+        ("ip_range", json!({ "field": "ip", "ranges": { "to": "10.0.0.1" } }), {
+            json!({ "buckets": [{ "key": "*-10.0.0.1", "to": "10.0.0.1", "doc_count": 0 }] })
+        }),
         ("filter", json!({ "term": { "tag": "a" } }), json!({ "doc_count": 0 })),
         ("filters", json!({ "filters": { "a": { "term": { "tag": "a" } } } }), {
             json!({ "buckets": { "a": { "doc_count": 0 } } })
