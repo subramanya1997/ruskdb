@@ -245,3 +245,54 @@ async fn pins_go_when_they_are_no_longer_needed() {
     node.metastore.delete_index("whole").await.unwrap();
     assert_eq!(pins().await, 0);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_snapshot_is_gone_through_without_missing_anything() {
+    let [node, other] = nodes().await;
+    let snapshot = node.search.snapshot("whole,parts", Duration::from_secs(60)).await.unwrap();
+    assert_eq!(snapshot.indexes().collect::<Vec<_>>(), ["whole", "parts"]);
+    let pages = |slice: Option<usize>| {
+        let snapshot = &snapshot;
+        let node = &node;
+        async move {
+            let mut body = json!({
+                "query": { "match": { "t": "fox" } }, "sort": "_shard_doc", "size": 5, "track_total_hits": false
+            });
+            if let Some(id) = slice {
+                body["slice"] = json!({ "id": id, "max": 3 });
+            }
+            let (mut found, mut splits) = (Vec::new(), Vec::new());
+            loop {
+                let request = SearchRequest::from_json(&body).unwrap();
+                let page = node.search.search_snapshot(snapshot, &request).await.unwrap();
+                splits.push(page.stats.splits_searched);
+                let Some(last) = page.hits.last() else { return (found, splits) };
+                body["search_after"] = json!(last.sort);
+                found.extend(page.hits.iter().map(|hit| hit.id.clone()));
+            }
+        }
+    };
+    let (before, searched) = pages(None).await;
+    assert_eq!(before.len(), 48);
+    // Of eight splits only those are searched that a page needs.
+    assert!(searched.iter().all(|splits| *splits <= 3) && searched.last() == Some(&0), "{searched:?}");
+    change_everything(&other).await;
+    assert_eq!(pages(None).await.0, before);
+    let mut sliced = Vec::new();
+    for slice in 0..3 {
+        sliced.extend(pages(Some(slice)).await.0);
+    }
+    sliced.sort();
+    let mut all = before.clone();
+    all.sort();
+    assert_eq!(sliced, all);
+
+    // What is no longer there is an error.
+    let splits = node.storage.list("indexes/whole/splits", None).await.unwrap();
+    node.storage.delete_all(splits.into_iter().map(|split| split.path).collect()).await.unwrap();
+    let fresh = TestCluster::on(node.storage.clone(), |_| {});
+    let snapshot = fresh.search.snapshot("whole,parts", Duration::from_secs(60)).await.unwrap();
+    let body = json!({ "sort": "_shard_doc", "size": 100, "track_total_hits": false });
+    let request = SearchRequest::from_json(&body).unwrap();
+    assert!(fresh.search.search_snapshot(&snapshot, &request).await.is_err());
+}

@@ -7,6 +7,7 @@ mod gather;
 mod inner;
 mod maintenance;
 mod possible;
+mod snapshot;
 mod validate;
 mod vocabulary;
 
@@ -33,6 +34,7 @@ use crate::request::{SearchRequest, SourceFilter, TrackTotal};
 use crate::response::{Hit, SearchResponse};
 use crate::suggest::Vocabulary;
 
+pub use snapshot::Snapshot;
 pub use validate::Validated;
 pub use vocabulary::SuggestResponse;
 
