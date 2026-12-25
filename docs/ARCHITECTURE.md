@@ -746,6 +746,33 @@ after reviewing turbopuffer's design; a single incrementally updated index per
 shard is the longer-term option. With a selective filter the exact search is
 both right and faster, and stays.
 
+### Features: tokens with weights
+
+`sparse_vector`, `rank_features` and `rank_feature` fields hold tokens with a
+weight each; the last has a single token without a name. No file is added for
+them: such a field is a text field of Tantivy whose words are the tokens, and
+the position of a word, of which there is just one, is its weight. So merges,
+deletes and checksums treat them like any text, and the weights of a token lie
+packed in blocks beside its documents. A query reads the tokens it names and
+nothing else.
+
+- **Weights** keep nine binary digits, the first of which is not stored, as in
+  Elasticsearch. The number that is stored counts from the weight 1 in both
+  directions, so that common weights take few bits.
+- **Scores** are sums over tokens. They are added up for 4,096 documents at a
+  time, one token after the other. If only the best hits are wanted, blocks
+  and tokens that cannot lift a document over the least score so far are left
+  out. What that takes, the best weight in each block of a token, is found out
+  the first time a segment is asked for the token and kept in memory (up to
+  64 MB for all). It is not stored, so an index is no larger for it.
+- **What is usual in the index**, namely how frequent tokens are (`prune` of
+  `sparse_vector`) and the middle weight (`rank_feature` without a pivot), is
+  counted over all splits before the query runs, in the same step in which the
+  nearest vectors are found. Elasticsearch counts within a shard, and an index
+  is one shard here.
+- `distance_feature` is no such field: it reads the column of a date and
+  scores every document that has one, as Elasticsearch does.
+
 ### Hybrid search
 
 Hybrid search improves result quality rather than latency: text search finds
