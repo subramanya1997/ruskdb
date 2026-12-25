@@ -21,6 +21,7 @@ use super::{OpenSplit, QueryContext, SearchService, join_err};
 use crate::fetch::Document;
 use crate::leaf::{err, for_all};
 use crate::response::single;
+use crate::together::Split;
 
 /// Postings read to count how often the words of a document occur.
 const MOST_POSTINGS: u64 = 100_000_000;
@@ -109,7 +110,7 @@ fn refused(reason: impl Into<String>) -> Error {
 /// What a segment has of a field, deleted documents included. It takes going
 /// through the dictionary and all documents, and never changes. Documents are
 /// counted by their lengths, if the field keeps them.
-fn of_segment(segment: &SegmentReader, field: Field, counted: bool) -> Result<OfField> {
+fn of_segment(split: &Split, segment: &SegmentReader, field: Field, counted: bool) -> Result<OfField> {
     static KNOWN: LazyLock<moka::sync::Cache<(SegmentId, Field), OfField>> =
         LazyLock::new(|| moka::sync::Cache::new(100_000));
     let key = (segment.segment_id(), field);
@@ -122,7 +123,7 @@ fn of_segment(segment: &SegmentReader, field: Field, counted: bool) -> Result<Of
     while terms.advance() {
         sum_doc_freq += u64::from(terms.value().doc_freq);
     }
-    let sum_ttf = if counted { inverted.total_num_tokens() } else { sum_doc_freq };
+    let sum_ttf = if counted { split.tokens_in(segment, field).map_err(err)? } else { sum_doc_freq };
     let mut doc_count = 0;
     if let Some(lengths) = segment.fieldnorms_readers().get_field(field).map_err(read_error)? {
         doc_count = segment.doc_ids_alive().filter(|doc| lengths.fieldnorm_id(*doc) > 0).count() as u64;
@@ -342,13 +343,16 @@ impl Statistics {
                     all.fields[*at].doc_count += split.stats.run(&**exists, &Count)? as u64;
                 }
             }
-            let segments: Vec<&SegmentReader> =
-                open.iter().flat_map(|split| split.stats.searcher().segment_readers()).collect();
+            let segments = open.iter().flat_map(|split| {
+                let split: &Split = split.stats.split();
+                split.searcher.segment_readers().iter().map(move |segment| (split, segment))
+            });
+            let segments: Vec<(&Split, &SegmentReader)> = segments.collect();
             let left = AtomicU64::new(MOST_POSTINGS);
             for (at, (field, counted, words)) in wanted.iter().enumerate() {
-                let each = |segment: &&SegmentReader| {
+                let each = |(split, segment): &(&Split, &SegmentReader)| {
                     let held = held_words(segment, *field, *counted, words, &left)?;
-                    Ok((of_segment(segment, *field, *counted)?, held))
+                    Ok((of_segment(split, segment, *field, *counted)?, held))
                 };
                 for (part, held) in for_all(&pool, &segments, each)? {
                     let field = &mut all.fields[at];

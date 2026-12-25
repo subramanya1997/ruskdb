@@ -1,4 +1,4 @@
-//! Exact word counts for fields whose documents' lengths are not recorded.
+//! Exact word counts of segments that a merge has left documents out of.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -13,16 +13,18 @@ use tantivy::{Index, SegmentReader};
 use crate::index_err;
 use crate::scratch::ScratchDirectory;
 
-/// How many words segments hold of each field without length norms (keywords,
-/// and values analyzed whole).
+/// How many words segments hold of each field.
 ///
 /// BM25 weighs a match by the average length of the field, which tantivy
 /// derives from a count kept with every segment. A merge that leaves deleted
-/// documents out cannot know how many words they had, so it takes their share
-/// of the total. Where few documents have a field and those are the ones that
-/// get replaced, that is wrong by nearly all of them, each time, and the field
-/// comes to weigh more and more. So such a merge counts what it has written.
-/// A value given twice by one document counts once here.
+/// documents out cannot know how many words they had, so it goes by what the
+/// others are said to have, which is rounded down by up to an eighth above 40
+/// words, or without length norms by their share of the total. Where few
+/// documents have a field and those are the ones that get replaced, that is
+/// wrong by nearly all of them, each time, and the field comes to weigh more
+/// and more. So such a merge counts what it has written. A value given twice
+/// by one document counts once here if the field does not keep how often its
+/// words occur.
 ///
 /// The counts travel in `meta.json`, in the member tantivy leaves to its users.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
@@ -80,11 +82,12 @@ impl TokenCounts {
     pub fn count(&mut self, segment: &SegmentReader) -> Result<()> {
         let mut counts = HashMap::new();
         for (field, entry) in segment.schema().fields() {
-            if !entry.is_indexed() || entry.has_fieldnorms() {
+            let has_freqs = entry.field_type().index_record_option().is_some_and(|option| option.has_freq());
+            // Lengths come closer than words whose repetitions are not known.
+            if !entry.is_indexed() || (entry.has_fieldnorms() && !has_freqs) {
                 continue;
             }
             let index = segment.inverted_index(field).map_err(index_err)?;
-            let has_freqs = entry.field_type().index_record_option().is_some_and(|option| option.has_freq());
             let mut words = 0;
             let mut terms = index.terms().stream().map_err(index_err)?;
             while terms.advance() {

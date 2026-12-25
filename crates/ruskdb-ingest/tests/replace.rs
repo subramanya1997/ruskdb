@@ -557,7 +557,8 @@ async fn catalogue(policy: MergePolicy) -> TestCluster {
             "message": { "type": "text" },
             "status": { "type": "long" },
             "service": { "type": "keyword" },
-            "part": { "type": "keyword", "fields": { "pieces": { "type": "text", "analyzer": "part" } } }
+            "part": { "type": "keyword", "fields": { "pieces": { "type": "text", "analyzer": "part" } } },
+            "about": { "type": "text" }
         } }
     });
     cluster.create_index(serde_json::from_value(config).unwrap()).await;
@@ -571,6 +572,10 @@ fn item(i: usize) -> Value {
         doc["service"] = if i == 1 { json!(["summer", "sale"]) } else { json!("summer") };
         doc["part"] = json!(format!("AB-{i}-01"));
     }
+    if i % 25 == 1 {
+        // Of a length that is only known roughly.
+        doc["about"] = json!(["made", "of", "brass", "and"].repeat(10 + i % 30).join(" "));
+    }
     doc
 }
 
@@ -580,6 +585,7 @@ async fn scores(cluster: &TestCluster) -> Vec<Vec<(String, f32)>> {
     let queries = [
         summer.clone(),
         json!({ "match": { "part.pieces": "ab 51" } }),
+        json!({ "match": { "about": "brass" } }),
         json!({ "bool": { "should": [
             summer, { "match": { "message": "valve" } }, { "match": { "part.pieces": "01" } }
         ] } }),
