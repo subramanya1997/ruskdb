@@ -16,6 +16,7 @@ use super::automaton::{
     self, DEFAULT_STATES, Effort, MOST_STATES, Matcher, TooComplex, any_case, prefix, states_of, wildcard,
 };
 use super::constant::ConstantQuery;
+use super::constants::all_if;
 use super::flags::FlagQuery;
 use super::kinds::InColumn;
 use super::lookups::TermsLookup;
@@ -51,6 +52,8 @@ pub(super) fn scalar_term(field: Field, mapped: &MappedField, scalar: Scalar) ->
         Scalar::Range(span) => Term::from_field_i64(field, span.from as i64),
         // As are points, see `searchable`.
         Scalar::Point(point) => Term::from_field_i64(field, point.held()),
+        Scalar::Place(place) => Term::from_field_i64(field, mapped.reading().plane().hold(place)),
+        Scalar::Shape(_) => Term::from_field_i64(field, 0),
     }
 }
 
@@ -193,7 +196,7 @@ impl Building<'_> {
     /// A query matching documents whose field equals `value` exactly.
     pub(super) fn exact(&self, name: &str, value: &Value) -> Result<Box<dyn Query>> {
         if let Some(constant) = self.constant(name) {
-            return Ok(constant.like(&scalar_text(value)?, false));
+            return constant.like(&scalar_text(value)?, false);
         }
         if name == SEQ_NO {
             return self.numbered(std::slice::from_ref(value));
@@ -217,6 +220,10 @@ impl Building<'_> {
         if let Some((field, ends)) = self.ends(name) {
             return Ok(self.index.unweighed(self.spans_with(field, ends, value)?));
         }
+        if let Some(lengths) = self.index.beginnings(name) {
+            let found = self.beginning(field, lengths, &scalar_text(value)?);
+            return Ok(self.index.scored(name, found));
+        }
         if self.index.is_shingle(name, value) {
             let found = self.exact_shingle(name, &scalar_text(value)?)?;
             return Ok(self.index.scored(name, found));
@@ -239,7 +246,9 @@ impl Building<'_> {
             None => return Ok(Box::new(EmptyQuery)),
             Some(term) if by_word => CachedTermQuery::boxed(term, IndexRecordOption::WithFreqs),
             Some(term) => match term.value().as_bool() {
-                Some(flag) => Box::new(FlagQuery { name: name.to_string(), flag }),
+                Some(flag) => {
+                    Box::new(FlagQuery { name: self.index.mapper.own_name(name).to_string(), flag })
+                }
                 None => Box::new(RangeQuery::new(Bound::Included(term.clone()), Bound::Included(term))),
             },
         };
@@ -253,7 +262,7 @@ impl Building<'_> {
 
     fn any_case(&self, name: &str, value: &Value) -> Result<Box<dyn Query>> {
         if let Some(constant) = self.constant(name) {
-            return Ok(constant.like(&scalar_text(value)?, true));
+            return constant.like(&scalar_text(value)?, true);
         }
         if !matches!(self.index.type_of(name)?, FieldType::Text | FieldType::Keyword) {
             return Err(unfit(format!(
@@ -276,13 +285,15 @@ impl Building<'_> {
     pub(super) fn exists(&self, name: &str) -> Result<Box<dyn Query>> {
         let mapper = &self.index.mapper;
         let name = &*mapper.whole_name(name);
-        let is_same = || self.constant(name).is_some_and(|constant| constant.is_there());
         if name == SEQ_NO && mapper.hides_numbers() {
             return Ok(Box::new(EmptyQuery));
         }
         let numbered = matches!(name, SEQ_NO | VERSION);
-        if name == ID_FIELD || numbered || mapper.series_column(name).is_some() || is_same() {
+        if name == ID_FIELD || numbered || mapper.series_column(name).is_some() {
             return Ok(Box::new(AllQuery));
+        }
+        if let Some(constant) = self.constant(name) {
+            return Ok(if constant.is_there() { Box::new(AllQuery) } else { Box::new(EmptyQuery) });
         }
         if matches!(name, SOURCE | DOC_COUNT) {
             self.index.type_of(name)?;
@@ -414,6 +425,20 @@ impl Building<'_> {
         }
         if let Some(field) = self.computed(name) {
             return self.computed_between(field, lower, upper);
+        }
+        if self.index.beginnings(name).is_some() {
+            let text = |bound: Bound<&Value>| -> Result<Bound<String>> {
+                Ok(match bound {
+                    Bound::Included(value) => Bound::Included(scalar_text(value)?),
+                    Bound::Excluded(value) => Bound::Excluded(scalar_text(value)?),
+                    Bound::Unbounded => Bound::Unbounded,
+                })
+            };
+            let (lower, upper) = (text(lower)?, text(upper)?);
+            let ends = (lower.as_ref().map(String::as_str), upper.as_ref().map(String::as_str));
+            let matcher =
+                self.compile(automaton::DEFAULT_STATES, |effort| automaton::between(ends.0, ends.1, effort))?;
+            return self.by_pattern(name, matcher, Rewrite::Constant);
         }
         let ends = self.index.mapper.keyed(name).map(|keyed| value_range(keyed.key));
         let bound = |bound: Bound<&Value>, is_upper: bool| -> Result<Option<Bound<Term>>> {
@@ -620,8 +645,9 @@ impl Building<'_> {
             )));
         }
         if let Some(constant) = self.constant(name) {
-            let texts = values.iter().map(scalar_text).collect::<Result<Vec<_>>>()?;
-            return Ok(constant.that(|value| texts.iter().any(|text| glob(text, value))));
+            let like = |value| constant.is_like(&scalar_text(value)?, false);
+            let each = values.iter().map(like).collect::<Result<Vec<_>>>()?;
+            return Ok(all_if(each.contains(&true)));
         }
         if name == SEQ_NO {
             return self.numbered(values);
@@ -641,6 +667,13 @@ impl Building<'_> {
         {
             let each = values.iter().map(|value| self.exact(name, value)).collect::<Result<Vec<_>>>()?;
             return Ok(self.index.unweighed(union(each)));
+        }
+        if self.index.beginnings(name).is_some() {
+            let texts = values.iter().map(scalar_text).collect::<Result<Vec<_>>>()?;
+            let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+            let states = texts.iter().map(|text| states_of(text)).fold(0, u32::saturating_add);
+            let matcher = self.compile(states, |effort| automaton::exactly(&texts, effort))?;
+            return self.by_pattern(name, matcher, Rewrite::Constant);
         }
         let terms = values.iter().filter_map(|value| self.index.term(name, value).transpose());
         Ok(set_of(terms.collect::<Result<Vec<_>>>()?))
@@ -732,7 +765,7 @@ impl Building<'_> {
         rewrite: Rewrite,
     ) -> Result<Box<dyn Query>> {
         if let Some(constant) = self.constant(name) {
-            return Ok(constant.like(&format!("{text}*"), any_case));
+            return constant.starting(text, any_case);
         }
         self.of_words(name, "prefix", "keyword, text and wildcard")?;
         match self.index.mapper.mapped(name).map(|field| (field.part, field.kind)) {
@@ -808,7 +841,7 @@ impl Building<'_> {
     ) -> Result<Box<dyn Query>> {
         // A `?` says nothing about the others.
         if let Some(constant) = self.constant(name).filter(|constant| !constant.is_mapped()) {
-            return Ok(constant.like(pattern, any_case));
+            return constant.like(pattern, any_case);
         }
         self.of_words(name, "wildcard", "keyword, text and wildcard")?;
         self.whole_words(name, "wildcard", pattern)?;
@@ -936,6 +969,14 @@ impl Building<'_> {
         let term = Term::from_field_text(field, text);
         if self.is_only_in_column(name)? {
             return Ok(self.near_in_column(name, term, reach));
+        }
+        if let Some(lengths) = self.index.beginnings(name) {
+            return match near.rewrite {
+                None | Some(Rewrite::TopBlended(_)) => {
+                    Ok(self.index.scored(name, self.near_beginning(field, lengths, text, reach)?))
+                }
+                _ => self.by_pattern(name, self.near_matcher(text, reach)?, Rewrite::Constant),
+            };
         }
         let query = Box::new(ScoredFuzzyQuery::new(term, reach, self.splits()));
         match near.rewrite {

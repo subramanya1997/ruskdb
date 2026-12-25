@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use ruskdb_common::{Error, Kind, Problem, Result, glob};
+use ruskdb_common::{Error, Kind, Problem, Result};
 use ruskdb_split::{DocMapper, LeftOut, VectorField, returns_as_written};
 use ruskdb_vector::Numbers;
 use serde_json::value::RawValue;
@@ -67,7 +67,9 @@ impl Spelled {
 
 #[derive(Debug)]
 struct Asked {
-    name: Arc<str>,
+    /// What it was asked for by.
+    name: String,
+    field: Arc<str>,
     /// As the one value of a field, or its numbers as the values.
     whole: bool,
     binary: bool,
@@ -81,10 +83,10 @@ impl VectorPlan {
         let mapper = ctx.builder.mapper();
         for (list, whole) in [(&request.fields, false), (&request.docvalue_fields, true)] {
             for asked in list {
-                let named = mapper.vectors().filter(|field| glob(&asked.name, &field.name));
-                for field in named {
+                for (name, field) in mapper.vectors_called(&asked.name) {
                     plan.asked.push(Asked {
-                        name: field.name.clone(),
+                        name: name.to_string(),
+                        field: field.name.clone(),
                         whole,
                         binary: is_binary(asked, field)?,
                     });
@@ -122,14 +124,14 @@ impl VectorPlan {
         opened: &mut Opened,
         fields: &mut Map<String, Value>,
     ) -> Result<()> {
-        for Asked { name, whole, binary } in &self.asked {
-            let Some(numbers) = opened.vector(searcher, segment, name, doc)? else { continue };
+        for Asked { name, field, whole, binary } in &self.asked {
+            let Some(numbers) = opened.vector(searcher, segment, field, doc)? else { continue };
             let values = match (binary, whole) {
                 (true, _) => vec![ruskdb_vector::encode(&numbers).into()],
                 (false, true) => vec![shown(&numbers).into()],
                 (false, false) => shown(&numbers),
             };
-            fields.insert(name.to_string(), values.into());
+            fields.insert(name.clone(), values.into());
         }
         Ok(())
     }

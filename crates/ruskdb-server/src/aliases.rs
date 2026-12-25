@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use ruskdb_common::{Error, IndexConfig, IndexMode, Problem, Result};
+use ruskdb_common::{Error, IndexConfig, IndexMode, Problem, Result, StoredScripts};
 use ruskdb_metastore::aliases::{Change, invalid_alias, validate_alias_name};
 use ruskdb_metastore::names::{date_name, matches};
 use ruskdb_metastore::{Alias, Aliases, Expand, Manifest, Streams, now_ms};
@@ -80,10 +80,29 @@ pub(crate) fn is_an_alias(index: &str) -> Error {
 
 impl Node {
     /// Refuses aliases that could not be used.
-    pub(crate) fn check_aliases(
+    pub(crate) async fn check_aliases(
         &self,
         config: &IndexConfig,
         aliases: &BTreeMap<String, Alias>,
+    ) -> Result<()> {
+        let scripts = match aliases.values().any(|alias| alias.filter.is_some()) {
+            true => self.stored_scripts().await?,
+            false => Arc::default(),
+        };
+        self.check_aliases_with(config, aliases, &scripts)
+    }
+
+    /// The scripts of the cluster as they are right now.
+    pub(crate) async fn stored_scripts(&self) -> Result<Arc<StoredScripts>> {
+        self.metastore.registry().read(Duration::ZERO).await
+    }
+
+    /// The same where the scripts that filters may call are known.
+    pub(crate) fn check_aliases_with(
+        &self,
+        config: &IndexConfig,
+        aliases: &BTreeMap<String, Alias>,
+        scripts: &Arc<StoredScripts>,
     ) -> Result<()> {
         for (name, alias) in aliases {
             validate_alias_name(name)?;
@@ -102,7 +121,7 @@ impl Node {
                     "the filter of alias [{name}] is larger than {most} KiB"
                 )));
             }
-            self.search.check_query(config, filter).map_err(|cause| {
+            self.search.check_query(config, filter, scripts).map_err(|cause| {
                 let reason = format!("failed to parse filter for alias [{name}]");
                 let problem = Problem::bad("illegal_argument_exception", reason);
                 match cause {
@@ -198,7 +217,7 @@ impl Node {
                 AliasAction::Add { names, alias, .. } => {
                     let new = names.iter().map(|name| (name.clone(), alias.clone())).collect();
                     for manifest in &configs {
-                        self.check_aliases(&manifest.config, &new)?;
+                        self.check_aliases(&manifest.config, &new).await?;
                     }
                 }
                 AliasAction::Remove { .. } => {}

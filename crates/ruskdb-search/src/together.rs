@@ -125,6 +125,15 @@ impl Split {
         terms.into_iter().try_for_each(|term| self.doc_freq(term).map(|_| ()))
     }
 
+    /// How many words one of its segments has in a field.
+    pub fn tokens_in(&self, segment: &SegmentReader, field: Field) -> tantivy::Result<u64> {
+        let name = self.searcher.schema().get_field_name(field);
+        match self.counts.get(segment.segment_id(), name) {
+            Some(counted) => Ok(counted),
+            None => Ok(segment.inverted_index(field)?.total_num_tokens()),
+        }
+    }
+
     /// The field whose documents with words `term` asks for.
     fn asked_for(&self, term: &Term) -> Option<Field> {
         if self.names != Some(term.field()) {
@@ -139,13 +148,9 @@ impl Bm25StatisticsProvider for Split {
         if let Some(tokens) = self.tokens.read().get(&field) {
             return Ok(*tokens);
         }
-        let name = self.searcher.schema().get_field_name(field);
         let mut tokens = 0;
         for segment in self.searcher.segment_readers() {
-            tokens += match self.counts.get(segment.segment_id(), name) {
-                Some(counted) => counted,
-                None => segment.inverted_index(field)?.total_num_tokens(),
-            };
+            tokens += self.tokens_in(segment, field)?;
         }
         self.tokens.write().insert(field, tokens);
         Ok(tokens)

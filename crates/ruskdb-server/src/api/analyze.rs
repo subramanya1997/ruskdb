@@ -1,17 +1,19 @@
 //! `_analyze`: what an analyzer makes of a text.
 
+use std::collections::BTreeMap;
+
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
-use ruskdb_analysis::{Analyzer, Custom, Registry, Shown, Stage};
-use ruskdb_common::{Error, FieldType, IndexConfig, Problem, Result};
+use ruskdb_analysis::{Analyzer, Custom, Registry, Shown, Stage, SynonymSets, sets_of_filters};
+use ruskdb_common::{AnalysisConfig, Error, FieldType, IndexConfig, Problem, Result, SynonymVersion};
 use ruskdb_metastore::Access;
-use serde::de::{Deserializer, MapAccess, Visitor};
 use serde::ser::{Serialize, SerializeMap, Serializer};
 use serde_json::Value;
 use serde_json::value::RawValue;
 
 use super::options::{Params, only_known};
+use super::written::{Body, PARSE_EXCEPTION, sort_of};
 use super::{ApiError, settings};
 use crate::Node;
 use crate::warnings::about_filters;
@@ -47,98 +49,27 @@ async fn run(
     only_known(&path, &params, &["index"])?;
     let request = Request::parse(&body)?;
     request.validate(index.is_some())?;
-    let config = match index {
+    let index = match index {
         Some(name) => {
             let index = node.metastore.index_to_read(&name, node.config.search.manifest_staleness).await?;
             let manifest = node.manifest(&index).await?;
             manifest.check(Access::Read)?;
-            Some(manifest.config.clone())
+            Some(manifest)
         }
         None => None,
     };
+    let config = index.as_ref().map(|manifest| &manifest.config);
+    let versions = request.synonyms(&node, config).await?;
+    let sets = node.search.synonyms(&versions).await?;
+    let turn = node.turn_at_showing(&versions).await?;
     // A long text takes a while, during which this thread could not answer
     // anyone else.
-    let work = tokio::task::spawn_blocking(move || request.answer(config.as_ref()));
+    let work = tokio::task::spawn_blocking(move || {
+        let _turn = turn;
+        request.answer(index.as_ref().map(|manifest| &manifest.config), sets)
+    });
     let answer = work.await.map_err(Error::internal)??;
     Ok(([("content-type", "application/json")], answer).into_response())
-}
-
-const PARSE_EXCEPTION: &str = "x_content_parse_exception";
-
-/// The body of a request, which must say where in it a mistake is.
-struct Body<'a>(&'a [u8]);
-
-impl Body<'_> {
-    /// Line and column of a part of the body, both from one.
-    fn place(&self, part: &RawValue) -> String {
-        let at = (part.get().as_ptr() as usize).saturating_sub(self.0.as_ptr() as usize);
-        let before = &self.0[..at.min(self.0.len())];
-        let line = before.iter().filter(|b| **b == b'\n').count() + 1;
-        let start = before.iter().rposition(|b| *b == b'\n').map_or(0, |at| at + 1);
-        // Characters, not bytes.
-        let column = before[start..].iter().filter(|b| **b & 0xc0 != 0x80).count() + 1;
-        format!("{line}:{column}")
-    }
-
-    fn mistake(&self, part: &RawValue, what: impl std::fmt::Display) -> Error {
-        let reason = format!("[{}] [analyze_request] {what}", self.place(part));
-        Problem::bad(PARSE_EXCEPTION, reason).into()
-    }
-
-    /// A value of the wrong sort inside a field that takes a list.
-    fn mistake_in(&self, part: &RawValue, field: &str, kind: &'static str, reason: String) -> Error {
-        let what = format!("[{}] [analyze_request] failed to parse field [{field}]", self.place(part));
-        Problem::bad(PARSE_EXCEPTION, what).because(Problem::bad(kind, reason)).into()
-    }
-
-    fn malformed(&self, error: serde_json::Error) -> Error {
-        let (line, column) = (error.line(), error.column());
-        if error.is_eof() {
-            let reason = format!("[{line}:{column}] Unexpected end of file");
-            return Problem::bad("x_content_e_o_f_exception", reason).into();
-        }
-        let text = error.to_string();
-        let text = text.split(" at line ").next().unwrap_or_default();
-        Problem::bad(PARSE_EXCEPTION, format!("[{line}:{column}] {text}")).into()
-    }
-}
-
-/// What a value is, in the words of Elasticsearch's parser.
-fn sort_of(value: &RawValue) -> &'static str {
-    match value.get().as_bytes().first() {
-        Some(b'"') => "VALUE_STRING",
-        Some(b'{') => "START_OBJECT",
-        Some(b'[') => "START_ARRAY",
-        Some(b't' | b'f') => "VALUE_BOOLEAN",
-        Some(b'n') => "VALUE_NULL",
-        _ => "VALUE_NUMBER",
-    }
-}
-
-/// The members of an object in the order they were written, as parts of the
-/// text they were read from.
-struct Members<'a>(Vec<(&'a RawValue, &'a RawValue)>);
-
-impl<'de> serde::Deserialize<'de> for Members<'de> {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Reader;
-        impl<'de> Visitor<'de> for Reader {
-            type Value = Members<'de>;
-
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("an object")
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Members<'de>, A::Error> {
-                let mut members = Vec::new();
-                while let Some(member) = map.next_entry()? {
-                    members.push(member);
-                }
-                Ok(Members(members))
-            }
-        }
-        deserializer.deserialize_map(Reader)
-    }
 }
 
 /// What a request asks for.
@@ -162,32 +93,17 @@ impl Request {
             let reason = "request body or source parameter is required";
             return Err(Problem::bad("parse_exception", reason).into());
         }
-        let body = Body(bytes);
-        let whole: &RawValue = serde_json::from_slice(bytes).map_err(|e| body.malformed(e))?;
-        if sort_of(whole) != "START_OBJECT" {
-            let what = format!("Expected START_OBJECT but was: {}", sort_of(whole));
-            return Err(body.mistake(whole, what));
-        }
-        let Members(members) = serde_json::from_str(whole.get()).map_err(|e| body.malformed(e))?;
+        let body = Body { text: bytes, name: "analyze_request" };
         let mut request = Self::default();
-        let mut seen: Vec<String> = Vec::new();
-        for (key, value) in members {
-            let name: String = serde_json::from_str(key.get()).map_err(|e| body.malformed(e))?;
-            if seen.contains(&name) {
-                let reason = format!("[{}] Duplicate field '{name}'", body.place(key));
-                return Err(Problem::bad(PARSE_EXCEPTION, reason).into());
-            }
-            request.set(&body, &name, key, value)?;
-            seen.push(name);
-        }
+        body.members(body.whole()?, |name, key, value| request.set(&body, name, key, value))?;
         Ok(request)
     }
 
-    fn set(&mut self, body: &Body<'_>, name: &str, key: &RawValue, value: &RawValue) -> Result<()> {
+    fn set<'a>(&mut self, body: &Body<'a>, name: &str, key: &'a RawValue, value: &'a RawValue) -> Result<()> {
         let sort = sort_of(value);
         let wrong = || body.mistake(value, format!("{name} doesn't support values of type: {sort}"));
         let text = || match sort {
-            "VALUE_STRING" => string(body, value),
+            "VALUE_STRING" => body.string(value),
             _ => Err(wrong()),
         };
         match name {
@@ -197,7 +113,7 @@ impl Request {
             "normalizer" => self.normalizer = Some(text()?),
             "field" => self.field = Some(text()?),
             "tokenizer" => match sort {
-                "VALUE_STRING" | "START_OBJECT" => self.tokenizer = Some(parsed(body, value)?),
+                "VALUE_STRING" | "START_OBJECT" => self.tokenizer = Some(body.parsed(value)?),
                 _ => return Err(wrong()),
             },
             "filter" => self.filters = components(body, name, value)?,
@@ -207,7 +123,7 @@ impl Request {
                     "true" | "\"true\"" => true,
                     "false" | "\"false\"" => false,
                     _ if sort == "VALUE_STRING" => {
-                        let given = string(body, value)?;
+                        let given = body.string(value)?;
                         let reason =
                             format!("Failed to parse value [{given}] as only [true] or [false] are allowed.");
                         return Err(body.mistake_in(value, name, "illegal_argument_exception", reason));
@@ -243,10 +159,25 @@ impl Request {
         Err(Problem::bad("action_request_validation_exception", reason).into())
     }
 
-    fn answer(&self, index: Option<&IndexConfig>) -> Result<String> {
+    /// The sets of synonyms it takes to answer: those the index searches
+    /// with, or for filters the request puts together the newest ones.
+    async fn synonyms(
+        &self,
+        node: &Node,
+        index: Option<&IndexConfig>,
+    ) -> Result<BTreeMap<String, SynonymVersion>> {
+        if self.filters.is_empty() {
+            return Ok(index.map(|index| index.synonym_sets.clone()).unwrap_or_default());
+        }
+        let none = AnalysisConfig::default();
+        let named = sets_of_filters(index.map_or(&none, |index| &index.analysis), &self.filters);
+        node.newest_synonyms(named).await
+    }
+
+    fn answer(&self, index: Option<&IndexConfig>, sets: SynonymSets) -> Result<String> {
         let registry = match index {
-            Some(index) => Registry::for_requests(&index.analysis, settings::gram_limits(index))?,
-            None => Registry::global(),
+            Some(index) => Registry::for_requests(&index.analysis, settings::gram_limits(index), sets),
+            None => Registry::global(sets),
         };
         let limits = index.map(settings::analyze_limits).unwrap_or_default();
         let (name, analyzer) = self.choose(index, &registry)?;
@@ -325,62 +256,47 @@ impl Request {
     }
 }
 
-fn parsed(body: &Body<'_>, value: &RawValue) -> Result<Value> {
-    // The whole body has been read once, so only what stands for a
-    // character can still be wrong, such as half of a surrogate pair.
-    serde_json::from_str(value.get()).map_err(|e| {
-        let text = e.to_string();
-        body.mistake(value, text.split(" at line ").next().unwrap_or_default())
-    })
-}
-
-fn string(body: &Body<'_>, value: &RawValue) -> Result<String> {
-    Ok(match parsed(body, value)? {
-        Value::String(text) => text,
-        // As it was written.
-        _ => value.get().to_string(),
-    })
-}
-
-/// The entries of a list, or the one there is without a list.
-fn items<'a>(body: &Body<'_>, value: &'a RawValue) -> Result<Vec<&'a RawValue>> {
-    match sort_of(value) {
-        "START_ARRAY" => serde_json::from_str(value.get()).map_err(|e| body.malformed(e)),
-        _ => Ok(vec![value]),
-    }
-}
-
 /// A string or a list of them.
-fn strings(body: &Body<'_>, name: &str, value: &RawValue) -> Result<Vec<String>> {
+fn strings<'a>(body: &Body<'a>, name: &str, value: &'a RawValue) -> Result<Vec<String>> {
     let sort = sort_of(value);
     if !matches!(sort, "VALUE_STRING" | "START_ARRAY") {
         return Err(body.mistake(value, format!("{name} doesn't support values of type: {sort}")));
     }
-    let one = |item: &&RawValue| match sort_of(item) {
+    let one = |item: &RawValue| match sort_of(item) {
         sort @ ("START_ARRAY" | "START_OBJECT" | "VALUE_NULL") => {
             let reason = format!("Expected text at {} but found {sort}", body.place(item));
             Err(body.mistake_in(item, name, "illegal_argument_exception", reason))
         }
-        _ => string(body, item),
+        _ => body.string(item),
     };
-    items(body, value)?.iter().map(one).collect()
+    let mut out = Vec::new();
+    body.entries(value, |item| {
+        out.push(one(item)?);
+        Ok(())
+    })?;
+    Ok(out)
 }
 
 /// Filters: names and definitions.
-fn components(body: &Body<'_>, name: &str, value: &RawValue) -> Result<Vec<Value>> {
+fn components<'a>(body: &Body<'a>, name: &str, value: &'a RawValue) -> Result<Vec<Value>> {
     let sort = sort_of(value);
     if !matches!(sort, "START_OBJECT" | "START_ARRAY") {
         return Err(body.mistake(value, format!("{name} doesn't support values of type: {sort}")));
     }
-    let one = |item: &&RawValue| match sort_of(item) {
-        "VALUE_STRING" | "START_OBJECT" => parsed(body, item),
+    let one = |item: &RawValue| match sort_of(item) {
+        "VALUE_STRING" | "START_OBJECT" => body.parsed(item),
         sort => {
             let reason =
                 format!("[{}] Expected [VALUE_STRING] or [START_OBJECT], got {sort}", body.place(item));
             Err(body.mistake_in(item, name, PARSE_EXCEPTION, reason))
         }
     };
-    items(body, value)?.iter().map(one).collect()
+    let mut out = Vec::new();
+    body.entries(value, |item| {
+        out.push(one(item)?);
+        Ok(())
+    })?;
+    Ok(out)
 }
 
 #[derive(serde::Serialize)]

@@ -323,6 +323,111 @@ async fn a_keyword_may_take_every_word_of_a_query_for_a_value() {
     }
 }
 
+/// The documents are those that Elasticsearch 9.6 finds.
+#[tokio::test(flavor = "multi_thread")]
+async fn words_that_a_text_ends_after_are_whole() {
+    let mapping = json!({
+        "t": { "type": "text" },
+        "en": { "type": "text", "analyzer": "english" },
+        "typed": { "type": "search_as_you_type" },
+    });
+    let docs = ["boat", "boats", "red boat", "boatsman red"];
+    let docs = docs.map(|text| json!({ "t": text, "en": text, "typed": text }));
+    let cluster = index(mapping, &docs).await;
+    for (field, text, wanted) in [
+        ("t", "boat", &[0, 1, 2, 3][..]),
+        ("t", "boat ", &[0, 2]),
+        ("t", "boat!", &[0, 2]),
+        ("en", "boat", &[0, 1, 2, 3]),
+        ("en", "boat the", &[0, 1, 2]),
+        ("typed", "boat ", &[0, 2]),
+        ("typed._2gram", "red boat ", &[2]),
+        ("typed._2gram", "red bo ", &[]),
+    ] {
+        let query = json!({ "match_bool_prefix": { field: text } });
+        assert_eq!(ids(&cluster, query.clone()).await, wanted, "{query}");
+        let query = json!({ "multi_match": { "query": text, "fields": [field], "type": "bool_prefix" } });
+        assert_eq!(ids(&cluster, query.clone()).await, wanted, "{query}");
+    }
+    let whole = json!({ "match_phrase_prefix": { "t": "boat " } });
+    assert_eq!(ids(&cluster, whole).await, [0, 1, 2, 3]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phrase_without_words_adds_nothing() {
+    let mapping = json!({ "log": { "type": "match_only_text" }, "t": { "type": "text" } });
+    let docs = ["red boat", "red", "boat"].map(|text| json!({ "log": text, "t": text }));
+    let cluster = index(mapping, &docs).await;
+    for kind in ["query_string", "simple_query_string"] {
+        for fields in [json!(["log"]), json!(["t"]), json!(["log", "t"])] {
+            let asked = |text: &str| json!({ kind: { "query": text, "fields": fields } });
+            assert_eq!(ids(&cluster, asked("red \"\"")).await, [0, 1], "{kind} {fields}");
+            assert_eq!(ids(&cluster, asked("\"!!\" red")).await, [0, 1], "{kind} {fields}");
+            assert_eq!(ids(&cluster, asked("\"!!\"")).await, [0; 0], "{kind} {fields}");
+        }
+    }
+    let all = json!({ "match_phrase": { "log": { "query": "!!", "zero_terms_query": "all" } } });
+    assert_eq!(ids(&cluster, all).await, [0, 1, 2]);
+}
+
+/// All that is indexed of a value is in one place, so no word of it follows
+/// another. That is nothing to refuse a phrase for.
+#[tokio::test(flavor = "multi_thread")]
+async fn phrases_in_fields_analyzed_whole_find_nothing() {
+    let analysis = json!({
+        "filter": {
+            "begin": { "type": "edge_ngram", "min_gram": 1, "max_gram": 10 },
+            "same": { "type": "synonym_graph", "synonyms": ["boat, sea horse"] },
+        },
+        "analyzer": {
+            "whole": { "tokenizer": "keyword", "filter": ["lowercase"] },
+            "begun": { "tokenizer": "keyword", "filter": ["lowercase", "begin"] },
+            "same": { "tokenizer": "standard", "filter": ["lowercase", "same"] },
+        },
+    });
+    let field =
+        |name: &str, typed: &str| json!({ "type": "text", "analyzer": name, "search_analyzer": typed });
+    let config: IndexConfig = serde_json::from_value(json!({
+        "name": "k",
+        "format": CURRENT_FORMAT,
+        "analysis": analysis,
+        "mapping": { "properties": {
+            "t": { "type": "text" },
+            "whole": field("whole", "standard"),
+            "begun": field("begun", "standard"),
+            "same": field("whole", "same"),
+            "often": { "type": "text", "index_options": "freqs" },
+        } },
+    }))
+    .unwrap();
+    let cluster = TestCluster::new();
+    cluster.create_index(config).await;
+    let doc = |(n, text): (usize, &str)| json!({ "_id": n.to_string(), "t": text, "whole": text, "begun": text, "same": text, "often": text });
+    let docs: Vec<Value> = ["boat", "red boat", "big red boat"].into_iter().enumerate().map(doc).collect();
+    cluster.ingest_docs("k", &docs).await.unwrap();
+    for field in ["whole", "begun", "same"] {
+        for (query, wanted) in [
+            (json!({ "match_phrase": { field: "red boat" } }), &[][..]),
+            (json!({ "match_phrase": { field: { "query": "red boat", "slop": 2 } } }), &[]),
+            (json!({ "match_phrase": { field: "boat" } }), &[0]),
+            (json!({ "intervals": { field: { "match": { "query": "red boat", "ordered": true } } } }), &[]),
+            (json!({ "intervals": { field: { "match": { "query": "boat" } } } }), &[0]),
+            (json!({ "query_string": { "query": "\"red boat\" big", "fields": ["t", field] } }), &[1, 2]),
+            (
+                json!({ "multi_match": { "query": "red boat", "fields": ["t", field], "type": "phrase" } }),
+                &[1, 2],
+            ),
+        ] {
+            assert_eq!(ids(&cluster, query.clone()).await, wanted, "{query}");
+        }
+    }
+    let refused = refusal(&cluster, json!({ "query": { "match_phrase": { "often": "red boat" } } })).await;
+    assert_eq!(
+        refused,
+        "failed to create query: field:[often] was indexed without position data; cannot run PhraseQuery"
+    );
+}
+
 /// Where a text is kept whole it may be empty, and a filter may leave
 /// nothing of a word. Both are words like others.
 #[tokio::test(flavor = "multi_thread")]
@@ -372,6 +477,43 @@ async fn a_word_may_be_empty() {
         let found = found(&cluster, query.clone()).await;
         let near = |(a, b): (&(usize, f32), &(usize, f32))| a.0 == b.0 && (a.1 - b.1).abs() < 1e-4;
         assert!(found.len() == wanted.len() && found.iter().zip(&wanted).all(near), "{query}: {found:?}");
+    }
+}
+
+/// The words of a text may have as many bytes as an index takes. Those of
+/// older formats leave out longer ones than 255.
+#[tokio::test(flavor = "multi_thread")]
+async fn long_words_are_found_whole() {
+    for format in [2, CURRENT_FORMAT] {
+        let text = |analyzer: &str| json!({ "type": "text", "analyzer": analyzer });
+        let config = json!({
+            "name": "k",
+            "format": format,
+            "mapping": { "properties": { "whole": text("keyword"), "words": text("whitespace") } },
+        });
+        let cluster = TestCluster::new();
+        cluster.create_index(serde_json::from_value(config).unwrap()).await;
+        let texts = ["a".repeat(255), "a".repeat(256), "a".repeat(32_766), "\u{436}".repeat(200)];
+        let doc =
+            |(n, t): (usize, &String)| json!({ "_id": n.to_string(), "whole": t, "words": format!("{t} b") });
+        cluster.ingest_docs("k", &texts.iter().enumerate().map(doc).collect::<Vec<_>>()).await.unwrap();
+        let known = |all: &[usize]| -> Vec<usize> {
+            all.iter().copied().filter(|n| format == CURRENT_FORMAT || *n == 0).collect()
+        };
+        for (n, text) in texts.iter().enumerate() {
+            for kind in ["term", "match", "prefix"] {
+                let query = json!({ kind: { "whole": text } });
+                let longer: &[usize] = if n < 3 { &[0, 1, 2][n..] } else { &[3] };
+                let wanted = if kind == "prefix" { longer } else { &[n] };
+                assert_eq!(ids(&cluster, query).await, known(wanted), "{format} {kind} {n}");
+            }
+        }
+        let beginning = "a".repeat(200);
+        let like = json!({ "wildcard": { "whole": format!("{beginning}*") } });
+        assert_eq!(ids(&cluster, like).await, known(&[0, 1, 2]), "{format}");
+        let phrase = json!({ "match_phrase": { "words": format!("{} b", texts[3]) } });
+        // Without the word, only the other one is asked for.
+        assert_eq!(ids(&cluster, phrase).await, if format == 2 { vec![0, 1, 2, 3] } else { vec![3] });
     }
 }
 

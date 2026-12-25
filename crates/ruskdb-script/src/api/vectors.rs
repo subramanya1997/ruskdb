@@ -3,7 +3,7 @@
 use std::rc::Rc;
 
 use super::Bound;
-use crate::docs::{DocField, FieldKind, NewField};
+use crate::docs::{DocField, DocValues, FieldKind, NewField};
 use crate::error::{Result, Thrown, class_cast, illegal_argument, null_pointer, throw};
 use crate::ops::wrong_class;
 use crate::text::java_float;
@@ -366,6 +366,22 @@ struct Compared {
     query: Query,
     name: Box<str>,
     measure: Measure,
+}
+
+/// Refuses to go through a field of vectors: the one vector there is has to
+/// be asked for.
+pub(super) fn may_walk(of: &Value) -> Result<()> {
+    let refused = match (of.as_obj::<NewField>(), of.as_obj::<DocValues>()) {
+        (Some(NewField(field)), _) if field.is_vector() => {
+            "Cannot iterate over single valued dense_vector field, use get() instead"
+        }
+        (_, Some(DocValues(field))) if field.is_vector() && field.len() > 0 => {
+            "accessing a vector field's value through 'get' or 'value' is not supported, use 'vectorValue' or \
+             'magnitude' instead."
+        }
+        _ => return Ok(()),
+    };
+    Err(throw(types::UNSUPPORTED, refused))
 }
 
 fn vector_field(vm: &mut Vm, name: &str) -> Result<Rc<DocField>> {

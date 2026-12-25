@@ -125,7 +125,7 @@ impl Fields {
     }
 
     /// A field of these, or one that only others have.
-    pub(super) fn mapped(&self, name: &str) -> Option<&MappedField> {
+    pub(crate) fn mapped(&self, name: &str) -> Option<&MappedField> {
         self.mapper.mapped(name).or_else(|| self.everywhere().find_map(|mapper| mapper.mapped(name)))
     }
 
@@ -318,7 +318,7 @@ impl Documents {
         let id = segment.segment_id();
         let searcher = self.splits.with(id)?;
         let vectors = SegmentVectors::open(searcher.index().directory(), &id.uuid_string())?;
-        vectors.field(field).cloned().map(VectorReader::new).transpose()
+        vectors.field(self.fields.mapper.own_name(field)).cloned().map(VectorReader::new).transpose()
     }
 
     fn vector(&self, named: &Named, doc: DocId) -> ruskdb_common::Result<Option<Read>> {

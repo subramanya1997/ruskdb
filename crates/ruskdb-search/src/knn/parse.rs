@@ -154,6 +154,14 @@ impl Knn {
     }
 
     /// What has been found already, as a section.
+    /// What is known already, if there is nothing left to look for.
+    pub(crate) fn known(&self) -> Option<&Known> {
+        match &self.vector {
+            Given::Known(known) => Some(known),
+            _ => None,
+        }
+    }
+
     pub(crate) fn of_known(known: Known) -> Self {
         Self {
             field: String::new(),

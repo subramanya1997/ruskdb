@@ -4,7 +4,7 @@
 
 use serde_json::{Value, json};
 
-use crate::{Custom, Limits, Registry, Stage};
+use crate::{Custom, Limits, Registry, Stage, SynonymSets};
 
 fn show(stage: &Stage) -> String {
     let show = |token: &crate::Shown| {
@@ -20,7 +20,7 @@ fn analyze(definition: &Value, text: &str) -> String {
     let (char_filters, filters) = (list("char_filter"), list("filter"));
     let custom =
         Custom { tokenizer: definition.get("tokenizer"), char_filters: &char_filters, filters: &filters };
-    let analyzer = Registry::global().custom(&custom).unwrap();
+    let analyzer = Registry::global(SynonymSets::default()).custom(&custom).unwrap();
     show(&analyzer.analyze(&[text.to_string()], &Limits::default()).unwrap())
 }
 
@@ -420,7 +420,7 @@ fn filters() {
 /// The analyzer of each language on a few words with an ending.
 #[test]
 fn languages() {
-    let registry = Registry::global();
+    let registry = Registry::global(SynonymSets::default());
     for (language, text, expected) in [
         ("arabic", "الكتب الجديدة في المكتبة", "كتب جديد مكتب"),
         ("armenian", "գրքերը և տները", "գրքերը տները"),

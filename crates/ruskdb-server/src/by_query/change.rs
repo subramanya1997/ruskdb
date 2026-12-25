@@ -147,7 +147,8 @@ fn change(
         // Only if it is still the one that was found.
         let condition = Some(Condition::Unchanged { seq_no: about.seq_no });
         let action = if deletes { Action::Delete } else { Action::Index };
-        let doc = DocInput { id: place.id, raw, action, condition, routing: place.routing, templates: None };
+        let doc =
+            DocInput { id: place.id, raw, action, condition, routing: place.routing, ..Default::default() };
         return Ok(Some((hit.index, doc)));
     };
     let index = place.index.take().unwrap_or_else(|| target.index.clone());
@@ -189,5 +190,5 @@ fn copy(
         Routing::Discard => None,
         Routing::Set(routing) => Some(routing.clone()),
     };
-    Ok(DocInput { id: place.id, raw, action, condition, routing, templates: None })
+    Ok(DocInput { id: place.id, raw, action, condition, routing, ..Default::default() })
 }

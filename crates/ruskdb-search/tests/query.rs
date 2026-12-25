@@ -129,6 +129,7 @@ fn rejects_malformed_clauses_with_useful_messages() {
         (json!({ "bool": { "musts": [] } }), "[bool] unknown field [musts]"),
         (json!({ "bool": { "must": [{ "nope": {} }] } }), "[bool] failed to parse field [must]"),
         (json!({ "bool": { "should": [{ "match_all": {} }], "minimum_should_match": "most" } }), "\"most\""),
+        (json!({ "bool": { "must_not": { "match_all": {} }, "minimum_should_match": "most" } }), "\"most\""),
         (json!({ "query_string": {} }), "must be provided with a [query]"),
         (json!({ "query_string": { "query": "message:(unclosed" } }), "Failed to parse"),
     ] {

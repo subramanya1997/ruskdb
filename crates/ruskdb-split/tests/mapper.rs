@@ -424,6 +424,68 @@ fn only_what_is_asked_for_is_in_the_schema() {
 }
 
 #[test]
+fn shapes_have_columns_and_cells() {
+    let names = |kind: &str, options: Value| {
+        let mut field = json!({ "type": kind });
+        field.as_object_mut().unwrap().extend(options.as_object().unwrap().clone());
+        let fields = schema_of(json!({ "properties": { "f": field } }));
+        let used = fields.as_array().unwrap().iter().filter(|field| {
+            let options = &field["options"];
+            options["fast"] == true || options["indexed"] == true
+        });
+        used.map(|field| field["name"].as_str().unwrap().to_owned()).collect::<Vec<_>>().join(" ")
+    };
+    let all = "f f..to f..shape f..cells";
+    for (kind, options, wanted) in [
+        ("shape", json!({}), all),
+        ("geo_shape", json!({}), all),
+        // Those that are found by their cells are compared with the columns.
+        ("geo_shape", json!({ "doc_values": false }), all),
+        ("geo_shape", json!({ "index": false }), "f f..to f..shape"),
+        ("geo_shape", json!({ "index": false, "doc_values": false }), ""),
+        ("point", json!({}), "f f..cells"),
+    ] {
+        assert_eq!(names(kind, options.clone()), wanted, "{kind} {options}");
+    }
+}
+
+#[test]
+fn all_shapes_of_a_document_are_held_together() {
+    let mapper = DocMapper::new(&config(json!({ "properties": {
+        "g": { "type": "geo_shape" }, "s": { "type": "shape" },
+    }})))
+    .unwrap();
+    let count = |document: Value| {
+        let (doc, _) = build(&mapper, document).unwrap();
+        ["g", "g..to", "g..shape", "s..shape"].map(|name| {
+            let field = mapper.schema().get_field(name).unwrap();
+            doc.get_all(field).count()
+        })
+    };
+    let line = "LINESTRING (1 2, 3 4)";
+    assert_eq!(count(json!({ "g": line })), [1, 1, 1, 0]);
+    assert_eq!(count(json!({ "g": [line, [line, "POINT (1 2)"]], "s": line })), [1, 1, 1, 1]);
+    // A place is no more than its corner.
+    assert_eq!(count(json!({ "g": { "type": "Point", "coordinates": [1, 2] } })), [1, 1, 0, 0]);
+    assert_eq!(count(json!({ "g": "GEOMETRYCOLLECTION EMPTY", "s": [] })), [0, 0, 0, 0]);
+    // One value of a column cannot have all of it.
+    let long: Vec<String> = (0..20_000).map(|n| format!("{} {}", n % 170, n % 80)).collect();
+    let [_, _, pieces, _] = count(json!({ "g": format!("LINESTRING ({})", long.join(", ")) }));
+    assert!(pieces > 1);
+    for (shape, why) in [
+        (json!("CIRCLE (1 2 3)"), "CIRCLE geometry is not supported"),
+        (json!("POLYGON ((0 0, 9 9, 9 0, 0 9, 0 0))"), "self-intersection"),
+        (json!("POLYGON EMPTY"), "at least 4 polygon points required"),
+        (json!("BBOX (1, 2, 91, 0)"), "invalid latitude 91.0"),
+        (json!(5), "shape must be an object"),
+    ] {
+        let Err(Error::Problem(problem)) = build(&mapper, json!({ "g": shape })) else { panic!("{shape}") };
+        let cause = problem.cause.as_ref().map(|cause| cause.reason.clone()).unwrap_or_default();
+        assert!(cause.contains(why), "{shape}: {problem:?}");
+    }
+}
+
+#[test]
 fn stored_values_are_held_apart_if_the_source_may_lack_them() {
     let raw = r#"{"a":["x",null,7],"b":"y","n":1.50}"#;
     let fields = json!({

@@ -17,6 +17,7 @@ mod runtime;
 mod script;
 mod shape;
 mod source;
+mod synonyms;
 mod vectors;
 
 use std::borrow::Cow;
@@ -42,6 +43,7 @@ pub use runtime::{is_runtime_type, settle_runtime};
 pub use script::{MetricScripts, ScriptSource, StoredScripts};
 pub use shape::{flag, flag_text, names, parsing, token, unknown_key};
 pub use source::{KeptSource, SourceFilter, check_mode};
+pub use synonyms::{SynonymRules, SynonymVersion};
 pub use vectors::DenseVector;
 
 /// The `analysis` section of index settings, in Elasticsearch's shape. The
@@ -100,6 +102,14 @@ pub struct IndexConfig {
     /// Neither read nor written until it is opened again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub closed: bool,
+    /// The sets of synonyms that its analyzers name, in the version that
+    /// searches use. One that is not here did not exist when it was looked
+    /// for.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub synonym_sets: BTreeMap<String, SynonymVersion>,
+    /// Why the index cannot be used, although it is open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unusable: Option<String>,
 }
 
 /// The format given to new indexes.
@@ -142,7 +152,8 @@ impl IndexConfig {
                 }
             }
         }
-        Ok(())
+        // What templates say has only been looked at by itself.
+        self.mapping.check_names()
     }
 
     /// Whether fields can be added to the mapping.

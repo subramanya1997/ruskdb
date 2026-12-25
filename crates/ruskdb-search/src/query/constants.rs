@@ -1,7 +1,8 @@
 //! Fields that have the same value in every document of an index. A clause
 //! about one of them finds all documents or none.
 
-use ruskdb_common::{Kind, MODE_FIELD, glob};
+use ruskdb_common::{Kind, MODE_FIELD, Result, glob};
+use ruskdb_metastore::names::{may_match, single_name};
 use ruskdb_split::ConstantField;
 use serde_json::Value;
 use tantivy::query::{AllQuery, EmptyQuery, Query};
@@ -30,9 +31,12 @@ pub(crate) fn asks_index_name(dsl: &Value) -> bool {
 
 /// What a field has in every document.
 pub(super) enum Constant<'a> {
-    /// A field that every index has, with all it goes by. There are no words
-    /// in it, so only patterns can be held against it.
-    Known(Vec<&'a str>),
+    /// All the names of the index, and whether patterns pass over them. What
+    /// is looked for may be anything that stands for an index in a request.
+    Index { names: Vec<(&'a str, bool)>, now: u64 },
+    /// Another that every index has. There are no words in it, so only
+    /// patterns can be held against it.
+    Known(&'a str),
     /// One of the mapping. It has no value until a document tells it.
     Mapped(Option<&'a str>),
 }
@@ -43,35 +47,54 @@ impl Constant<'_> {
     }
 
     pub fn is_there(&self) -> bool {
-        !self.values().is_empty()
-    }
-
-    fn values(&self) -> &[&str] {
-        match self {
-            Self::Known(values) => values,
-            Self::Mapped(value) => value.as_slice(),
-        }
+        !matches!(self, Self::Mapped(None))
     }
 
     /// All documents if a value passes the `test`, each as good as the other.
     pub fn that(&self, mut test: impl FnMut(&str) -> bool) -> Box<dyn Query> {
-        match self.values().iter().any(|value| test(value)) {
-            true => ConstantQuery::boxed(Box::new(AllQuery), 1.0),
-            false => Box::new(EmptyQuery),
-        }
+        all_if(match self {
+            Self::Index { names, .. } => names.iter().any(|(name, _)| test(name)),
+            Self::Known(value) => test(value),
+            Self::Mapped(value) => value.is_some_and(test),
+        })
     }
 
-    /// The same if a value is like `pattern`, in which `*` stands for
-    /// anything whatever the clause.
-    pub fn like(&self, pattern: &str, any_case: bool) -> Box<dyn Query> {
-        match any_case {
-            true => {
-                let pattern = pattern.to_ascii_lowercase();
-                self.that(|value| glob(&pattern, &value.to_ascii_lowercase()))
+    /// Whether a value is like `pattern`, in which `*` stands for anything
+    /// whatever the clause.
+    pub fn is_like(&self, pattern: &str, any_case: bool) -> Result<bool> {
+        let lower = any_case.then(|| pattern.to_ascii_lowercase());
+        let pattern = lower.as_deref().unwrap_or(pattern);
+        let (names, now) = match self {
+            // Those that every index has are in lower case.
+            Self::Index { names, now } => (names, *now),
+            Self::Known(value) => return Ok(glob(pattern, value)),
+            Self::Mapped(value) => {
+                return Ok(value.is_some_and(|value| match any_case {
+                    true => glob(pattern, &value.to_ascii_lowercase()),
+                    false => glob(pattern, value),
+                }));
             }
-            false => self.that(|value| glob(pattern, value)),
-        }
+        };
+        let pattern = single_name(pattern, now)?;
+        let is_exact = !pattern.contains('*');
+        Ok(pattern == "*"
+            || names.iter().any(|(name, is_hidden)| {
+                glob(&pattern, name) && (is_exact || may_match(&pattern, name, *is_hidden))
+            }))
     }
+
+    pub fn like(&self, pattern: &str, any_case: bool) -> Result<Box<dyn Query>> {
+        self.is_like(pattern, any_case).map(all_if)
+    }
+
+    pub fn starting(&self, text: &str, any_case: bool) -> Result<Box<dyn Query>> {
+        self.like(&format!("{text}*"), any_case)
+    }
+}
+
+/// All documents, or none.
+pub(super) fn all_if(all: bool) -> Box<dyn Query> {
+    if all { ConstantQuery::boxed(Box::new(AllQuery), 1.0) } else { Box::new(EmptyQuery) }
 }
 
 impl QueryBuilder {
@@ -99,13 +122,16 @@ impl Building<'_> {
         if let Some(field) = mapper.constant(name) {
             return Some(Constant::Mapped(ConstantField::value(field)));
         }
-        match self.index.kind_of_constant(name)? {
+        Some(match self.index.kind_of_constant(name)? {
             INDEX_FIELD => {
-                let others = self.occasion.other_names.iter().map(String::as_str);
-                Some(Constant::Known(others.chain([self.index.index_name()]).collect()))
+                let others = self.occasion.other_names.iter();
+                let others = others.map(|(name, is_hidden)| (name.as_str(), *is_hidden));
+                let own = (self.index.index_name(), self.index.settings.is_hidden);
+                let now = u64::try_from(self.now / 1_000_000).unwrap_or(0);
+                Constant::Index { names: others.chain([own]).collect(), now }
             }
-            _ => Some(Constant::Known(vec![mapper.mode().name()])),
-        }
+            _ => Constant::Known(mapper.mode().name()),
+        })
     }
 }
 

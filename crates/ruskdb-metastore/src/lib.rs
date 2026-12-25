@@ -25,8 +25,9 @@ pub mod names;
 mod pins;
 pub mod registry;
 pub mod streams;
+pub mod synonyms;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -47,6 +48,7 @@ pub use registry::{Registry, Section};
 pub use streams::{
     Backing, Expired, Expiry, FailureOptions, Failures, Lifecycle, Own, Round, Row, Stream, Streams,
 };
+pub use synonyms::{SynonymSet, SynonymSets};
 
 pub const MAX_COMMIT_ATTEMPTS: usize = 32;
 
@@ -100,6 +102,10 @@ pub struct SplitMeta {
     pub first_seq_no: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub versions: Option<VersionsMeta>,
+    /// How many of its documents, deleted ones included, have a vector in
+    /// each field that is for vectors.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vectors: BTreeMap<String, u64>,
 }
 
 /// Which documents of a split have another version than 1, by their place
@@ -414,6 +420,7 @@ pub struct Metastore {
     secret: Arc<tokio::sync::OnceCell<[u8; 32]>>,
     registry: Registry,
     listing: Arc<names::Listing>,
+    synonyms: Arc<synonyms::Shared>,
 }
 
 /// Memory for lists of deleted documents.
@@ -441,6 +448,7 @@ impl Metastore {
             secret: Arc::default(),
             registry,
             listing: Arc::default(),
+            synonyms: Arc::default(),
         }
     }
 
@@ -881,6 +889,7 @@ mod tests {
             deletes: None,
             first_seq_no: 0,
             versions: None,
+            vectors: BTreeMap::new(),
         }
     }
 

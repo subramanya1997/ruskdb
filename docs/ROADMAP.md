@@ -112,7 +112,7 @@ Goal: relevance features a search product needs, all changeable without reindexi
 - [x] Query-time synonym expansion from the analyzer's synonym filter, including multi-word synonyms as phrases
 - [x] Tokens at one position (a word and its shingles or prefixes) scored as one word
 - [x] A real catalogue's Elasticsearch mapping (61 fields, 90 sub-fields, 24 analyzers) imports unchanged
-- [ ] Synonym sets stored in the bucket with a `_synonyms` API, so they change without recreating the index
+- [x] Synonym sets stored in the bucket with a `_synonyms` API, so they change without recreating the index
 - [x] The English stemmers Elasticsearch has (`light_english`, `minimal_english`, `possessive_english`, `porter2`), word for word the same; an index with a stemmed field built before this has to be loaded again
 - [x] Light stemmers and stop words of the other languages (not `dutch_kp`, `kp` and `lovins`, which are refused)
 - [x] Sub-fields that index the same words share storage; shingle and edge n-gram filters answered from positions at query time (no extra tokens indexed, so field length is not inflated either)
@@ -196,7 +196,9 @@ Goal: filtered approximate nearest-neighbour search with a cold query in single-
 - [x] Data streams, their aliases, settings and mappings, `_rollover`, `_modify`, `_migrate`, `_stats`
 - [x] `geo_point` fields
 - [x] Geo queries on points: `geo_distance`, `geo_bounding_box`, `geo_polygon`, `geo_grid`; `distance_feature`; sorting by `_geo_distance`
-- [ ] Grids and other geo aggregations; `geo_shape`, `point` and `shape` fields
+- [x] `geo_shape`, `point` and `shape` fields, `geo_shape` and `shape` queries, on points as well
+- [x] Aggregations over points: `geohash_grid`, `geotile_grid`, `geo_distance`, `geo_bounds`, `geo_centroid`
+- [ ] Refused so far: aggregations over shapes, `geohex` cells, vector tiles, runtime fields of the type `geo_shape`
 - [x] Failure stores of data streams, with `::failures`, `_options` and their retention; streams for logs (`_streams`)
 - [x] Lifecycles of data streams: `data_retention`, by stream, template and cluster; rollover by age and size
 - [ ] Downsampling of time series

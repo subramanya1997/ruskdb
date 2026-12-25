@@ -2,9 +2,9 @@
 
 use serde_json::{Map, Value};
 
-use crate::Point;
 use crate::geohash::point_of_geohash;
 use crate::point::wrapped;
+use crate::{Place, Point};
 
 /// What is taken for a point.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -21,6 +21,35 @@ impl Default for Rules {
         Self { takes_height: true, wraps: false }
     }
 }
+
+/// How points of one kind are written.
+struct Words {
+    kind: &'static str,
+    /// What an object calls the way to the right and the way up.
+    keys: [&'static str; 2],
+    /// What errors call them.
+    names: [&'static str; 2],
+    /// Whether a text has the way up first.
+    up_first: bool,
+    /// What an object has to have.
+    forms: &'static str,
+}
+
+const EARTH: Words = Words {
+    kind: "geo_point",
+    keys: ["lon", "lat"],
+    names: ["longitude", "latitude"],
+    up_first: true,
+    forms: "lat/lon, geohash string or type/coordinates",
+};
+
+const FLAT: Words = Words {
+    kind: "point",
+    keys: ["x", "y"],
+    names: ["x", "y"],
+    up_first: false,
+    forms: "x/y or type/coordinates",
+};
 
 /// Whether a list is one point rather than several.
 pub fn is_point_list(items: &[Value]) -> bool {
@@ -59,14 +88,43 @@ pub fn read_point(value: &Value, rules: Rules) -> Result<Point, String> {
 /// The same for a point that need not be on the earth.
 pub fn read_unchecked(value: &Value, takes_height: bool) -> Result<Point, String> {
     let rules = Rules { takes_height, wraps: false };
-    match value {
-        Value::Object(object) => of_object(object, rules),
-        Value::Array(items) => of_list(items, rules),
-        Value::String(text) if text.to_ascii_lowercase().contains("point") => of_wkt(text, rules),
-        Value::String(text) if text.contains(',') => of_text(text, rules),
-        Value::String(text) => point_of_geohash(text),
-        _ => Err("geo_point expected".into()),
+    if let Value::String(text) = value
+        && !is_wkt(text)
+        && !text.contains(',')
+    {
+        return point_of_geohash(text);
     }
+    EARTH.read(value, rules).map(point)
+}
+
+/// The place on a flat map that `value` stands for, or why it stands for
+/// none: `{"x": 1, "y": 2}`, `"1,2"`, `[1, 2]`, `"POINT (1 2)"` or
+/// `{"type": "Point", "coordinates": [1, 2]}`.
+pub fn read_place(value: &Value, takes_height: bool) -> Result<Place, String> {
+    if let Value::String(text) = value
+        && !is_wkt(text)
+        && !text.contains(',')
+    {
+        let symbol = text.chars().next().map_or("no symbol".into(), |c| format!("unsupported symbol [{c}]"));
+        return Err(format!("{symbol} in point [{text}]"));
+    }
+    let place = FLAT.read(value, Rules { takes_height, wraps: false })?;
+    for number in [place.x, place.y] {
+        // An index holds them as short floating point numbers.
+        if !(number as f32).is_finite() {
+            let most = f64::from(f32::MAX);
+            return Err(format!("invalid value {number:?}; must be between {:?} and {most:?}", -most));
+        }
+    }
+    Ok(place)
+}
+
+fn is_wkt(text: &str) -> bool {
+    text.to_ascii_lowercase().contains("point")
+}
+
+fn point(place: Place) -> Point {
+    Point::new(place.y, place.x)
 }
 
 fn within(point: Point) -> Result<Point, String> {
@@ -87,7 +145,7 @@ fn check_height(height: f64, rules: Rules) -> Result<(), String> {
     }
 }
 
-fn parse_number(text: &str) -> Option<f64> {
+pub(crate) fn parse_number(text: &str) -> Option<f64> {
     let text = text.trim();
     // Java takes the letter of a type at the end.
     let text = text.strip_suffix(['d', 'D', 'f', 'F']).unwrap_or(text);
@@ -107,97 +165,126 @@ fn number(value: &Value, name: &str) -> Result<f64, String> {
     }
 }
 
-fn of_text(text: &str, rules: Rules) -> Result<Point, String> {
-    // Commas at the end are taken for nothing.
-    let parts: Vec<&str> = text.trim_end_matches(',').split(',').take(4).collect();
-    let part = |at: usize, name: &str| {
-        let number = parts.get(at).and_then(|part| parse_number(part));
-        number.ok_or_else(|| format!("{name} must be a number"))
-    };
-    if parts.len() > 3 {
-        return Err(format!("failed to parse [{text}], expected 2 or 3 coordinates"));
+impl Words {
+    fn read(&self, value: &Value, rules: Rules) -> Result<Place, String> {
+        match value {
+            Value::Object(object) => self.of_object(object, rules),
+            Value::Array(items) => self.of_list(items, rules),
+            Value::String(text) if is_wkt(text) => self.of_wkt(text, rules),
+            Value::String(text) => self.of_text(text, rules),
+            _ => Err(format!("{} expected", self.kind)),
+        }
     }
-    let point = Point::new(part(0, "latitude")?, part(1, "longitude")?);
-    if parts.len() == 3 {
-        check_height(part(2, "z")?, rules)?;
-    }
-    Ok(point)
-}
 
-/// Here the longitude comes first.
-fn of_list(items: &[Value], rules: Rules) -> Result<Point, String> {
-    match items {
-        [lon, lat, height @ ..] if height.len() < 2 => {
-            let point = Point::new(number(lat, "latitude")?, number(lon, "longitude")?);
-            if let [height] = height {
-                check_height(number(height, "z")?, rules)?;
-            }
-            Ok(point)
+    fn of_text(&self, text: &str, rules: Rules) -> Result<Place, String> {
+        // Commas at the end are taken for nothing.
+        let parts: Vec<&str> = text.trim_end_matches(',').split(',').take(4).collect();
+        let part = |at: usize, name: &str| {
+            let number = parts.get(at).and_then(|part| parse_number(part));
+            number.ok_or_else(|| format!("{name} must be a number"))
+        };
+        if parts.len() > 3 {
+            return Err(format!("failed to parse [{text}], expected 2 or 3 coordinates"));
         }
-        [_, _, ..] => Err("[geo_point] field type does not accept > 3 dimensions".into()),
-        _ => Err("[coordinates] must contain at least two values".into()),
+        let [right, up] = self.names;
+        let place = match self.up_first {
+            true => {
+                let y = part(0, up)?;
+                Place::new(part(1, right)?, y)
+            }
+            false => Place::new(part(0, right)?, part(1, up)?),
+        };
+        if parts.len() == 3 {
+            check_height(part(2, "z")?, rules)?;
+        }
+        Ok(place)
     }
-}
 
-fn of_object(object: &Map<String, Value>, rules: Rules) -> Result<Point, String> {
-    const KNOWN: [&str; 5] = ["lon", "lat", "z", "type", "coordinates"];
-    if let Some(unknown) = object.keys().find(|key| !KNOWN.contains(&key.as_str())) {
-        let known = KNOWN.join(", ");
-        return Err(format!("field [{unknown}] not supported - must be one of: {known}"));
-    }
-    let [lon, lat, height, kind, coordinates] = KNOWN.map(|key| object.get(key));
-    if kind.is_some_and(|kind| !kind.is_string()) {
-        return Err("[type] must be a string".into());
-    }
-    match (lat, lon, coordinates) {
-        (Some(_), Some(_), Some(_)) => Err("fields matching more than one point format".into()),
-        (Some(lat), Some(lon), None) => {
-            if let Some(height) = height {
-                check_height(number(height, "z")?, rules)?;
+    /// Here the way to the right always comes first.
+    fn of_list(&self, items: &[Value], rules: Rules) -> Result<Place, String> {
+        let [right, up] = self.names;
+        match items {
+            [x, y, height @ ..] if height.len() < 2 => {
+                let place = Place::new(number(x, right)?, number(y, up)?);
+                if let [height] = height {
+                    check_height(number(height, "z")?, rules)?;
+                }
+                Ok(place)
             }
-            Ok(Point::new(number(lat, "latitude")?, number(lon, "longitude")?))
+            [_, _, ..] => Err(format!("[{}] field type does not accept > 3 dimensions", self.kind)),
+            _ => Err("[coordinates] must contain at least two values".into()),
         }
-        (_, _, Some(coordinates)) => {
-            match kind {
-                Some(Value::String(kind)) if kind.eq_ignore_ascii_case("point") => {}
-                Some(_) => return Err("[type] for geo_point can only be 'Point'".into()),
-                None => return Err("Required [type]".into()),
-            }
-            of_list(coordinates.as_array().ok_or("[coordinates] must be an array")?, rules)
-        }
-        (Some(_), None, None) => Err("Required [lon]".into()),
-        (None, Some(_), None) => Err("Required [lat]".into()),
-        (None, None, None) if kind.is_some() => Err("Required [coordinates]".into()),
-        (None, None, None) => Err("field must be either lat/lon, geohash string or type/coordinates".into()),
     }
-}
 
-/// `POINT (lon lat)`, which goes around nothing.
-fn of_wkt(text: &str, rules: Rules) -> Result<Point, String> {
-    let invalid = |why: &str| format!("Invalid WKT format: {why}");
-    let text = text.trim();
-    let end = text.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(text.len());
-    let (name, rest) = text.split_at(end);
-    if !name.eq_ignore_ascii_case("point") {
-        let name = name.to_ascii_uppercase();
-        return Err(format!("[geo_point] supports only POINT among WKT primitives, but found {name}"));
-    }
-    let rest = rest.trim_start();
-    let rest = rest.strip_prefix(['Z', 'z']).map_or(rest, str::trim_start);
-    if rest.eq_ignore_ascii_case("empty") {
-        return Ok(Point::new(0.0, 0.0));
-    }
-    let inside = rest.strip_prefix('(').ok_or_else(|| invalid("expected EMPTY or ("))?;
-    let (inside, _) = inside.split_once(')').ok_or_else(|| invalid("expected )"))?;
-    let numbers: Vec<&str> = inside.split_whitespace().take(4).collect();
-    let numbers: Option<Vec<f64>> = numbers.into_iter().map(parse_number).collect();
-    match numbers.ok_or_else(|| invalid("expected number"))?[..] {
-        [lon, lat] => within(Point::new(lat, lon)),
-        [lon, lat, height] => {
-            check_height(height, rules)?;
-            within(Point::new(lat, lon))
+    fn of_object(&self, object: &Map<String, Value>, rules: Rules) -> Result<Place, String> {
+        let [right, up] = self.keys;
+        let known = [right, up, "z", "type", "coordinates"];
+        if let Some(unknown) = object.keys().find(|key| !known.contains(&key.as_str())) {
+            let known = known.join(", ");
+            return Err(format!("field [{unknown}] not supported - must be one of: {known}"));
         }
-        _ => Err(invalid("expected two or three numbers")),
+        let [x, y, height, kind, coordinates] = known.map(|key| object.get(key));
+        if kind.is_some_and(|kind| !kind.is_string()) {
+            return Err("[type] must be a string".into());
+        }
+        match (x, y, coordinates) {
+            (Some(_), Some(_), Some(_)) => Err("fields matching more than one point format".into()),
+            (Some(x), Some(y), None) => {
+                if let Some(height) = height {
+                    check_height(number(height, "z")?, rules)?;
+                }
+                Ok(Place::new(number(x, self.names[0])?, number(y, self.names[1])?))
+            }
+            (_, _, Some(coordinates)) => {
+                match kind {
+                    Some(Value::String(kind)) if kind.eq_ignore_ascii_case("point") => {}
+                    Some(_) => return Err(format!("[type] for {} can only be 'Point'", self.kind)),
+                    None => return Err("Required [type]".into()),
+                }
+                // They say nothing here, but have to be right.
+                for (alone, name) in [(x, right), (y, up), (height, "z")] {
+                    alone.map(|value| number(value, name)).transpose()?;
+                }
+                self.of_list(coordinates.as_array().ok_or("[coordinates] must be an array")?, rules)
+            }
+            (None, Some(_), None) => Err(format!("Required [{right}]")),
+            (Some(_), None, None) => Err(format!("Required [{up}]")),
+            (None, None, None) if kind.is_some() => Err("Required [coordinates]".into()),
+            (None, None, None) => Err(format!("field must be either {}", self.forms)),
+        }
+    }
+
+    /// `POINT (1 2)`, which goes around nothing.
+    fn of_wkt(&self, text: &str, rules: Rules) -> Result<Place, String> {
+        let invalid = |why: &str| format!("Invalid WKT format: {why}");
+        let text = text.trim();
+        let end = text.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(text.len());
+        let (name, rest) = text.split_at(end);
+        if !name.eq_ignore_ascii_case("point") {
+            let (kind, name) = (self.kind, name.to_ascii_uppercase());
+            return Err(format!("[{kind}] supports only POINT among WKT primitives, but found {name}"));
+        }
+        let rest = rest.trim_start();
+        let rest = rest.strip_prefix(['Z', 'z']).map_or(rest, str::trim_start);
+        if rest.eq_ignore_ascii_case("empty") {
+            return Ok(Place::new(0.0, 0.0));
+        }
+        let inside = rest.strip_prefix('(').ok_or_else(|| invalid("expected EMPTY or ("))?;
+        let (inside, _) = inside.split_once(')').ok_or_else(|| invalid("expected )"))?;
+        let numbers: Vec<&str> = inside.split_whitespace().take(4).collect();
+        let numbers: Option<Vec<f64>> = numbers.into_iter().map(parse_number).collect();
+        let place = match numbers.ok_or_else(|| invalid("expected number"))?[..] {
+            [x, y] => Place::new(x, y),
+            [x, y, height] => {
+                check_height(height, rules)?;
+                Place::new(x, y)
+            }
+            _ => return Err(invalid("expected two or three numbers")),
+        };
+        if self.kind == EARTH.kind {
+            within(point(place))?;
+        }
+        Ok(place)
     }
 }
 
@@ -319,6 +406,47 @@ mod tests {
         ] {
             assert!(read_point(&value, STRICT).is_err(), "{value}");
             assert_eq!(read_point(&value, wraps).ok(), wrapped, "{value}");
+        }
+    }
+
+    #[test]
+    fn places_on_a_flat_map_are_read_in_every_form() {
+        for value in [
+            json!({ "x": 200.5, "y": -1e30 }),
+            json!({ "x": "200.5", "y": "-1e30", "z": 5 }),
+            json!("200.5,-1e30"),
+            json!(" 200.5 , -1e30,10 "),
+            json!([200.5, "-1e30", 7]),
+            json!("point(200.5 -1e30)"),
+            json!("POINT Z (200.5 -1e30 5)"),
+            json!({ "type": "Point", "coordinates": ["200.5", -1e30] }),
+        ] {
+            assert_eq!(read_place(&value, true), Ok(Place::new(200.5, -1e30)), "{value}");
+        }
+        assert_eq!(read_place(&json!("POINT EMPTY"), false), Ok(Place::new(0.0, 0.0)));
+        for (value, why) in [
+            (json!(5), "point expected"),
+            (json!(""), "no symbol in point []"),
+            (json!("u33d"), "unsupported symbol [u] in point [u33d]"),
+            (json!({}), "field must be either x/y or type/coordinates"),
+            (json!({ "x": 1 }), "Required [y]"),
+            (json!({ "y": 1 }), "Required [x]"),
+            (
+                json!({ "lat": 1, "lon": 2 }),
+                "field [lat] not supported - must be one of: x, y, z, type, coordinates",
+            ),
+            (json!({ "type": "Line", "coordinates": [1, 2] }), "[type] for point can only be 'Point'"),
+            (
+                json!("MULTIPOINT(1 2)"),
+                "[point] supports only POINT among WKT primitives, but found MULTIPOINT",
+            ),
+            (
+                json!([1e39, 2]),
+                "invalid value 1e39; must be between -3.4028234663852886e38 and 3.4028234663852886e38",
+            ),
+            (json!([1, 2, 3]), "found Z value [3.0] but [ignore_z_value] parameter is [false]"),
+        ] {
+            assert_eq!(read_place(&value, false).unwrap_err(), why, "{value}");
         }
     }
 }

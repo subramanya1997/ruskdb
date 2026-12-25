@@ -194,7 +194,7 @@ mod tests {
         let config =
             IndexConfig { format: CURRENT_FORMAT, name: "a".into(), mapping, ..IndexConfig::default() };
         let builder = QueryBuilder::for_index(&config).unwrap();
-        let occasion = Occasion { other_names: ["of-a".to_string()].into(), ..Occasion::now() };
+        let occasion = Occasion { other_names: [("of-a".to_string(), false)].into(), ..Occasion::now() };
         let of =
             |dsl: Value| Chance::of(&dsl, &|kind, dsl| Chance::of_clause(kind, dsl, &builder, &occasion));
         let any = |clauses: Value| json!({ "bool": { "should": clauses } });

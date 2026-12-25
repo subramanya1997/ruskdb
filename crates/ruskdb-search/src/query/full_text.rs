@@ -10,8 +10,8 @@ use tantivy::Term;
 use tantivy::query::{AllQuery, BooleanQuery, EmptyQuery, Occur, Query, QueryParser, QueryParserError};
 use tantivy::schema::{Field, IndexRecordOption};
 
-use super::Building;
 use super::automaton::{prefixes, states_of};
+use super::beginnings::Lengths;
 use super::compound::with_beside;
 use super::constant::{ConstantQuery, everything_scored};
 use super::kinds::Shingling;
@@ -28,6 +28,7 @@ use super::similarity::FieldQuery;
 use super::steps::{Finder, side_by_side, steps, written_out};
 use super::telling::{BegunQuery, BestOf};
 use super::term_level::{reach_options, union};
+use super::{Building, pieces_by};
 use crate::describe::value_of;
 use crate::fuzzy::{Reach, ScoredFuzzyQuery};
 use crate::limits::{fields_named, parse_query_string};
@@ -245,11 +246,30 @@ impl Building<'_> {
     }
 
     /// The words of a text on a field, with what they may stand for.
-    pub(super) fn pieces_of(&self, name: &str, text: &str, analyzer: Option<&Analyzer>) -> Vec<Piece> {
-        match analyzer {
-            Some(analyzer) => analyzer.analyze_query(text),
+    pub(super) fn pieces_of(
+        &self,
+        name: &str,
+        text: &str,
+        analyzer: Option<&Analyzer>,
+    ) -> Result<Vec<Piece>> {
+        let pieces = match analyzer {
+            Some(analyzer) => pieces_by(analyzer, text),
             None => self.index.pieces(name, text),
+        }?;
+        if self.index.is_old() || self.index.part(name).is_some() {
+            return Ok(pieces);
         }
+        let analyzer = analyzer.or(self.index.mapper.search_analyzer(name));
+        Ok(match Lengths::of(analyzer.and_then(Analyzer::expansion)) {
+            Some(typed) => typed.cut_all(pieces, self.index.beginnings(name)),
+            None => pieces,
+        })
+    }
+
+    /// Whether the last word of a text goes up to its end, and may go on.
+    fn ends_in_word(&self, name: &str, text: &str, analyzer: Option<&Analyzer>) -> bool {
+        let words = self.index.spans(name, analyzer, text);
+        words.iter().map(|word| word.range.end).max() == Some(text.len())
     }
 
     fn nothing_typed(&self, all: bool) -> Box<dyn Query> {
@@ -406,13 +426,28 @@ impl Building<'_> {
         matching: &Matching<'_>,
     ) -> Result<Found> {
         let text = scalar_text(value)?;
-        let steps = steps(self.pieces_of(name, &text, matching.analyzer.as_ref()));
+        let steps = steps(self.pieces_of(name, &text, matching.analyzer.as_ref())?);
+        // Ways to say it in several words are taken as begun in any case.
+        let several = |piece: &Piece| match piece {
+            Piece::Word { .. } => false,
+            Piece::Any { length, alternatives, .. } => {
+                *length > 1 || alternatives.iter().any(|way| way.len() > 1)
+            }
+        };
+        let goes_on = || {
+            self.index.is_old()
+                || steps.iter().flatten().any(several)
+                || self.ends_in_word(name, &text, matching.analyzer.as_ref())
+        };
+        let ended = matching.prefix_last && !goes_on();
+        let ended = ended.then(|| Matching { prefix_last: false, ..matching.clone() });
+        let matching = ended.as_ref().unwrap_or(matching);
         let index_expansion = self.index.mapper.index_expansion(name);
         let search_expansion = match &matching.analyzer {
             Some(analyzer) => analyzer.expansion(),
             None => self.index.mapper.search_expansion(name),
         };
-        let shingled = self.index.shingles(name);
+        let shingled = self.shingles(name);
         let typed_shingles = Made::of(search_expansion).filter(|_| !self.index.is_old());
         // Words have to be the whole value where only that is known.
         if !self.index.is_old() && !self.index.in_dictionary(name)? {
@@ -464,13 +499,14 @@ impl Building<'_> {
             indexed: index_expansion,
             searched: search_expansion,
             shingled,
+            placeless: self.index.mapped(name).is_some_and(|field| field.placeless),
             alone: steps.len() == 1 && self.index.is_old(),
         };
         let each = if self.index.is_old() {
             let each = steps.iter().enumerate();
             each.map(|(n, step)| finder.best_of(step, n + 1 == steps.len())).collect()
         } else {
-            let steps = written_out(steps.clone());
+            let steps = written_out(steps.clone(), Lengths::of(search_expansion).is_some());
             let last = steps.len().saturating_sub(1);
             let shingled =
                 |n: usize| shingled_word(field, &steps[n..], sizes?.shared(typed?), sizes?, self.splits());
@@ -592,15 +628,15 @@ impl Building<'_> {
             _ => self.index.mapper.search_expansion(name),
         };
         let text = scalar_text(value)?;
-        let shingled = self.index.shingles(name);
+        let shingled = self.shingles(name);
         if let Some(how) = Shingling::between(shingled, Made::of(expansion)) {
             let phrase = self.phrase_of_shingles(name, &text, (slop, begun), analyzer, how)?;
             return Ok(phrase.unwrap_or_else(|| self.nothing_typed(all_if_empty)));
         }
-        let pieces = self.pieces_of(name, &text, analyzer);
-        let typed = self.typed(field, pieces.clone(), begun, false)?;
+        let pieces = self.pieces_of(name, &text, analyzer)?;
+        let typed = self.typed(name, field, pieces.clone(), begun, false)?;
         let plain = typed.iter().all(|step| step.length == 1 && step.ways.len() == 1);
-        if (typed.len() > 1 || !plain) && !self.index.has_positions(field) {
+        if (typed.len() > 1 || !plain) && self.index.refuses_positions(name, field) {
             let several = |step: &Typed| {
                 let mut words = step.ways.iter().flatten();
                 words.any(|(_, words)| words.terms().len() > 1)
@@ -611,12 +647,26 @@ impl Building<'_> {
         if typed.is_empty() {
             return Ok(self.nothing_typed(all_if_empty));
         }
+        // A phrase in a `search_as_you_type` field is weighed as the shingles
+        // of as many words, which are a part of the field.
+        let most = self.index.most_side_by_side(name).min(typed.len());
+        if most > 1 && !self.index.is_old() && (slop, begun) == (0, None) && has_no_gap(&typed) {
+            let part = format!("{name}._{most}gram");
+            return self.words_in_order(&part, field, value, (slop, begun), analyzer, all_if_empty);
+        }
         let index_expansion = self.index.mapper.index_expansion(name);
         let sizes = shingles_beside_words(index_expansion).filter(|_| !self.index.is_old());
         let long = |query| match sizes {
             Some(sizes) => ShingledQuery::boxed(field, sizes, query, self.splits()),
             None => query,
         };
+        if let (true, Some(lengths), None, [step]) = (plain, self.index.beginnings(name), begun, &typed[..]) {
+            // It is no different from a word in `match`.
+            let words = step.ways.iter().flatten().flat_map(|(_, words)| words.terms());
+            let mut each: Vec<_> =
+                words.map(|word| self.beginning(field, lengths, &value_of(word))).collect();
+            return Ok(if each.len() == 1 { each.remove(0) } else { BestOf::boxed(each, 0.0) });
+        }
         if plain {
             let word = |step: Typed| step.ways.into_iter().flatten().map(move |(_, words)| (step.at, words));
             let words: Way = typed.into_iter().flat_map(word).collect();
@@ -639,7 +689,7 @@ impl Building<'_> {
             return Ok(long(self.any_spelling(field, typed)?));
         }
         // Every way to write all of it is a loose phrase of its own.
-        let typed = self.typed(field, pieces, begun, true)?;
+        let typed = self.typed(name, field, pieces, begun, true)?;
         let paths = typed.iter().fold(1, |paths: usize, step| paths.saturating_mul(step.ways.len()));
         self.count(paths.saturating_mul(typed.len()))?;
         let first = typed[0].at;
@@ -672,6 +722,7 @@ impl Building<'_> {
                 Wanted::Like { matcher, most, .. } => {
                     PatternQuery::boxed(field, matcher, Rewrite::Top(most), self.splits())
                 }
+                every @ Wanted::Every { .. } => self.counted_as_one(field, every),
                 _ => unreachable!("no other words are typed"),
             };
         }
@@ -679,6 +730,10 @@ impl Building<'_> {
             Wanted::These(terms) if terms.len() == 1 => Some((*at, terms[0].clone())),
             _ => None,
         };
+        // Where all words of a value are in one place none follows another.
+        if !self.index.has_positions(field) {
+            return Box::new(EmptyQuery);
+        }
         if slop == 0
             && let Some(terms) = words.iter().map(term).collect::<Option<Vec<_>>>()
         {
@@ -694,14 +749,15 @@ impl Building<'_> {
     /// many. Words that can stand in one place are together, or `apart`.
     pub(super) fn typed(
         &self,
+        name: &str,
         field: Field,
         pieces: Vec<Piece>,
         begun: Option<usize>,
         apart: bool,
     ) -> Result<Vec<Typed>> {
-        let steps = written_out(steps(pieces));
+        let steps = written_out(steps(pieces), false);
         let last = steps.len().saturating_sub(1);
-        let typed = |(n, step)| self.typed_step(field, step, begun.filter(|_| n == last), apart);
+        let typed = |(n, step)| self.typed_step(name, field, step, begun.filter(|_| n == last), apart);
         steps.into_iter().enumerate().map(typed).collect()
     }
 
@@ -714,13 +770,20 @@ impl Building<'_> {
 
     pub(super) fn typed_step(
         &self,
+        name: &str,
         field: Field,
         step: Vec<Piece>,
         begun: Option<usize>,
         apart: bool,
     ) -> Result<Typed> {
-        let word = |text: &str| Wanted::These(vec![Term::from_field_text(field, text)]);
-        let beginning = |texts: &[&str], most: usize| self.beginning_of(field, texts, most);
+        let beginnings = self.index.beginnings(name);
+        let words = |texts: &[&str], begun: Option<usize>| match (beginnings, begun) {
+            (Some(lengths), begun) => self.with_beginnings(field, lengths, texts, begun.is_some()),
+            (None, Some(most)) => self.beginning_of(field, texts, most),
+            (None, None) => {
+                Ok(Wanted::These(texts.iter().map(|text| Term::from_field_text(field, text)).collect()))
+            }
+        };
         let (mut at, mut length) = (0, 1);
         let mut short: Vec<String> = Vec::new();
         let mut ways: Vec<Way> = Vec::new();
@@ -740,16 +803,10 @@ impl Building<'_> {
                             continue;
                         }
                         let last = way.len().saturating_sub(1);
-                        let words = way.iter().enumerate().map(|(n, (at, text))| {
-                            Ok((
-                                *at,
-                                match begun {
-                                    Some(most) if n == last => beginning(&[text], most)?,
-                                    _ => word(text),
-                                },
-                            ))
-                        });
-                        ways.push(words.collect::<Result<_>>()?);
+                        let each = way.iter().enumerate();
+                        let each = each
+                            .map(|(n, (at, text))| Ok((*at, words(&[text], begun.filter(|_| n == last))?)));
+                        ways.push(each.collect::<Result<_>>()?);
                     }
                 }
             }
@@ -761,13 +818,7 @@ impl Building<'_> {
             let together = if apart { 1 } else { short.len() };
             let each = short.chunks(together).map(|texts| {
                 let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
-                let words = match begun {
-                    Some(most) => beginning(&texts, most)?,
-                    None => {
-                        Wanted::These(texts.iter().map(|text| Term::from_field_text(field, text)).collect())
-                    }
-                };
-                Ok(vec![(0, words)])
+                Ok(vec![(0, words(&texts, begun)?)])
             });
             ways.splice(0..0, each.collect::<Result<Vec<Way>>>()?);
         }
@@ -864,13 +915,18 @@ impl Building<'_> {
             return Err(unreadable("[slop] not allowed for type [bool_prefix]"));
         }
         let (slop, expansions) = (slop(&options)?, expansions(&options)?);
-        let fields = self.asked_fields(options.get("fields"))?;
+        let given = options.get("fields");
+        let is_said = given.is_some_and(|names| names.as_array().is_none_or(|names| !names.is_empty()));
+        let (fields, everywhere) = match is_said || self.index.is_old() {
+            true => (self.asked_fields(given)?, true),
+            false => self.default_fields()?,
+        };
         let mut matching = Matching::parse(self, &options)?;
         matching.prefix_last = kind == "bool_prefix";
         // A word is no number, so a field of numbers cannot match. That is an
         // error in Elasticsearch unless all fields are searched, and here
-        // only for those who ask.
-        matching.lenient = options.flag("lenient", true)?;
+        // only for those who ask, or who name none in a clause.
+        matching.lenient = options.flag("lenient", everywhere)?;
         let asked = options.has("lenient");
         let tie_breaker = options.float("tie_breaker")?;
         let analyzer = matching.analyzer.as_ref();
@@ -905,7 +961,7 @@ impl Building<'_> {
         self.finish(&options, query)
     }
 
-    /// The fields a clause names, or those it means by naming none.
+    /// The fields a clause names, or all if it names none.
     pub(super) fn asked_fields(&self, spec: Option<&Value>) -> Result<Vec<(String, f32)>> {
         let all = match spec {
             None => true,
@@ -941,9 +997,10 @@ impl Building<'_> {
         if let Some(name) = named.iter().find(|name| self.ends(name).is_some()) {
             return Err(not_yet(format!("[query_string] on the range field [{name}]")));
         }
-        let is_point = |name: &&&str| matches!(mapper.field(name), Some((_, FieldType::Point)));
-        if let Some(name) = named.iter().find(is_point) {
-            return Err(not_yet(format!("[query_string] on the geo_point field [{name}]")));
+        let is_shape = |name: &&&str| mapper.field(name).is_some_and(|(_, kind)| kind.is_geometry());
+        if let Some(name) = named.iter().find(is_shape) {
+            let kind = self.type_name(name);
+            return Err(not_yet(format!("[query_string] on the {kind} field [{name}]")));
         }
         fields_named(&parsed, true, &mut named);
         if let Some(name) = named.iter().find(|name| mapper.keyed(name).is_some()) {
@@ -1002,4 +1059,10 @@ pub(super) struct Typed {
     /// The places it takes up there.
     pub length: usize,
     pub ways: Vec<Way>,
+}
+
+/// Whether a single word follows on the other, however it may be written.
+fn has_no_gap(typed: &[Typed]) -> bool {
+    let single = |step: &Typed| step.length == 1 && step.ways.iter().all(|words| words.len() == 1);
+    typed.iter().all(single) && typed.windows(2).all(|pair| pair[0].at + 1 == pair[1].at)
 }

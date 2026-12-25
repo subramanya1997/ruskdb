@@ -29,7 +29,7 @@ fn input(id: &str, n: u64, action: Action, condition: Option<Condition>) -> DocI
         raw: json!({ "n": n }).to_string(),
         action,
         condition,
-        ..Default::default()
+        ..DocInput::default()
     }
 }
 

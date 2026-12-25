@@ -223,22 +223,17 @@ fn fields_of(mapping: &Mapping, mapper: &DocMapper, asked: &FieldsAsked, filters
                 fields.insert(name.to_owned(), Capability { passthrough: None, ..found });
             }
         }
+        fields.extend(runtime_fields(mapper).into_iter().filter(|(path, _)| named(path) && !left_out(path)));
     }
-    fields.extend(runtime_fields(mapper).into_iter().filter(|(path, _)| named(path) && !left_out(path)));
     fields.retain(|_, found| typed(found));
     fields
 }
 
-/// The runtime fields, with those that have others in them.
+/// The runtime fields, and those with values of another index.
 fn runtime_fields(mapper: &DocMapper) -> Fields {
     let mut fields = Fields::new();
     for field in mapper.runtime_fields() {
         let Some(runtime) = &field.runtime else { continue };
-        let member = runtime.script.as_ref().and_then(|script| script.member.as_ref());
-        if let Some(member) = member {
-            let whole = &field.name[..field.name.len() - member.len() - 1];
-            fields.insert(whole.to_string(), Capability::of_object(Kind::Object));
-        }
         let found = Capability {
             kind: family(field.kind),
             searchable: true,
@@ -262,6 +257,8 @@ fn add_parents(fields: &mut Fields, mapping: &Mapping, mapper: &DocMapper) {
         let holds = |field: &FieldMapping| field.kind.is_object() || field.kind == Kind::Flattened;
         let kind = match mapping.get(path) {
             Some(field) => field.kind,
+            // Those made when they are asked for need no object for it.
+            None if mapper.mapped(path).is_some() || mapper.lookup(path).is_some() => continue,
             // The beginning of a name with dots or of a key.
             None if parents(path).filter_map(|path| mapping.get(path)).any(holds) => continue,
             None => Kind::Object,
@@ -278,7 +275,7 @@ fn add_parents(fields: &mut Fields, mapping: &Mapping, mapper: &DocMapper) {
 enum Sign {
     /// Anything in its index or column.
     Of(Field),
-    /// Its name among those of the fields that have neither.
+    /// Its name among those of the fields without a column.
     Listed(Term),
 }
 
@@ -294,11 +291,17 @@ fn sign_of(path: &str, mapper: &DocMapper) -> Option<Sign> {
         "_ignored" | "_routing" => return mapper.field(path).map(|(field, _)| Sign::Of(field)),
         _ => {}
     }
+    // Whichever field has the words has the column.
+    let in_column = |name: &str| mapper.indexed(name).is_some_and(|holder| holder.fast);
     match mapper.mapped(path) {
         Some(field) if field.runtime.is_some() => None,
-        Some(field) if field.kept && !field.indexed => listed(path),
+        // Texts may have no words, and do not all have an index.
+        Some(field) if field.kept && !in_column(&field.stored_as) => {
+            listed(&field.stored_as).or(field.indexed.then_some(Sign::Of(field.field)))
+        }
         Some(field) => Some(Sign::Of(field.field)),
-        None => mapper.vector(path).and_then(|_| listed(path)),
+        None if mapper.lookup(path).is_some() => None,
+        None => mapper.special(path).and_then(|_| listed(path)),
     }
 }
 
@@ -448,8 +451,11 @@ impl SearchService {
         asked: &FieldsAsked,
     ) -> Result<Value> {
         let filters = Filters::parse(&asked.filters)?;
-        let mut parts = self.parts(scope.into()).await?;
+        let scope = scope.into();
+        let mut parts = self.parts(scope).await?;
         if let Some(filter) = &asked.index_filter {
+            let looked_up = self.body_looked_up(filter, scope.expand).await?;
+            let filter = looked_up.as_ref().unwrap_or(filter);
             parts = self.possible(parts, filter, asked.runtime_mappings.as_ref()).await?;
         }
         let mut indexes = BTreeMap::new();

@@ -194,16 +194,15 @@ pub(super) async fn get(
     Ok(Json(json!({ "data_streams": out })))
 }
 
-/// The latest time of all documents in a stream, zero if there is none.
-async fn last_time(node: &Node, stream: &str) -> Result<i64> {
+/// The latest time of all documents of an expression, zero if there is none.
+async fn last_time(node: &Node, expression: &str) -> Result<i64> {
     let body = json!({
         "size": 1,
         "sort": [{ TIMESTAMP: "desc" }],
         "_source": false,
         "docvalue_fields": [{ "field": TIMESTAMP, "format": "epoch_millis" }],
     });
-    let scope =
-        Scope { expression: stream, expand: Expand { ignore_unavailable: true, ..Expand::DOCUMENTS } };
+    let scope = Scope { expression, expand: Expand { ignore_unavailable: true, ..Expand::DOCUMENTS } };
     let found = node.search.search(scope, &SearchRequest::from_json(&body)?).await?;
     let last = found.hits.first().and_then(|hit| hit.fields.get(TIMESTAMP)?.get(0)?.as_str());
     Ok(last.and_then(|last| last.parse().ok()).unwrap_or(0))
@@ -239,7 +238,8 @@ pub(super) async fn stats(
         let described = json!({
             "data_stream": name,
             "backing_indices": stream.all().count(),
-            "maximum_timestamp": last_time(&node, &name).await?,
+            // Of what it could not take as well, as with the sizes.
+            "maximum_timestamp": last_time(&node, &format!("{name},{name}::failures")).await?,
         });
         out.push(sized(described, "store_size", bytes));
         total += bytes;
@@ -279,10 +279,10 @@ pub(super) async fn get_settings(
     Path(names): Path<String>,
     Query(params): Query<Params>,
 ) -> ApiResult {
-    let templates = node.templates().await?;
+    let (templates, scripts) = tokio::try_join!(node.templates(), node.stored_scripts())?;
     let mut out = Vec::new();
     for (name, stream) in chosen(&node, &names, &params).await? {
-        let mut described = settings_of(&node.outlook(&templates, &name, &stream.own)?);
+        let mut described = settings_of(&node.outlook(&templates, &name, &stream.own, &scripts)?);
         described["name"] = name.into();
         out.push(described);
     }
@@ -295,10 +295,10 @@ pub(super) async fn get_mappings(
     Path(names): Path<String>,
     Query(params): Query<Params>,
 ) -> ApiResult {
-    let templates = node.templates().await?;
+    let (templates, scripts) = tokio::try_join!(node.templates(), node.stored_scripts())?;
     let mut out = Vec::new();
     for (name, stream) in chosen(&node, &names, &params).await? {
-        let mut described = mappings_of(&node.outlook(&templates, &name, &stream.own)?);
+        let mut described = mappings_of(&node.outlook(&templates, &name, &stream.own, &scripts)?);
         if stream.own.mappings.is_none() {
             described["mappings"] = json!({});
         }

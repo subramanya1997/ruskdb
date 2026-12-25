@@ -237,6 +237,22 @@ async fn indexes_join_and_leave() {
     assert_eq!(api.get("/old*/_count").await["count"], 1, "no longer hidden");
     api.ok("POST", "/_data_stream/_modify", modify("add_backing_index", "logs", "old-2")).await;
     assert_eq!(indexes(&api, "logs").await[0], "old-2");
+
+    // Two streams at once: one gets it, and it is what an index of a stream
+    // has to be, whatever the other has done.
+    api.ok("PUT", "/_data_stream/logs-2", Value::Null).await;
+    for round in 0..10 {
+        let index = format!("late-{round}");
+        api.ok("PUT", &format!("/{index}"), json!({ "mappings": mapping })).await;
+        let join = async |stream: &str| {
+            let body = modify("add_backing_index", stream, &index);
+            api.call("POST", "/_data_stream/_modify", body).await.0 == 200
+        };
+        let (one, other) = tokio::join!(join("logs"), join("logs-2"));
+        assert!(one != other, "{one} {other}");
+        let settings = api.get(&format!("/{index}/_settings")).await;
+        assert_eq!(settings[&index]["settings"]["index"]["hidden"], "true", "{settings}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

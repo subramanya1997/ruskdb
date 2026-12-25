@@ -2,8 +2,10 @@
 //! them over what the template says. Some settings are also given to indexes
 //! that are there already, mappings never.
 
+use std::sync::Arc;
+
 use futures::StreamExt;
-use ruskdb_common::{Error, IndexConfig, Result, java_text};
+use ruskdb_common::{Error, IndexConfig, Result, StoredScripts, java_text};
 use ruskdb_metastore::streams::no_such_stream;
 use ruskdb_metastore::{Backing, Own, Stream, Streams};
 use serde_json::{Map, Value, json};
@@ -65,13 +67,19 @@ pub(crate) fn next_config(templates: &Templates, stream: &str, own: &Own) -> Opt
 
 impl Node {
     /// Fails if no index could be made like that.
-    pub(crate) fn outlook(&self, templates: &Templates, stream: &str, own: &Own) -> Result<Outlook> {
+    pub(crate) fn outlook(
+        &self,
+        templates: &Templates,
+        stream: &str,
+        own: &Own,
+        scripts: &Arc<StoredScripts>,
+    ) -> Result<Outlook> {
         let mut design = design(templates, stream, stream, own)?;
         // That it is hidden goes without saying.
         let settings = design.config.settings.clone();
         adopt(&mut design.config)?;
         prepare(&mut design.config, None)?;
-        self.check_design(&design)?;
+        self.check_design(&design, scripts)?;
         Ok(Outlook { own: own.clone(), next: IndexConfig { settings, ..design.config } })
     }
 
@@ -89,11 +97,11 @@ impl Node {
         change: impl Fn(&mut Own),
         dry_run: bool,
     ) -> Result<(Stream, Outlook)> {
-        let templates = self.templates().await?;
+        let (templates, scripts) = tokio::try_join!(self.templates(), self.stored_scripts())?;
         let edit = |streams: &mut Streams| {
             let mut stream = streams.get(name).cloned().ok_or_else(|| no_such_stream(name))?;
             change(&mut stream.own);
-            let outlook = self.outlook(&templates, name, &stream.own)?;
+            let outlook = self.outlook(&templates, name, &stream.own, &scripts)?;
             streams.change(name, |known| known.own = stream.own.clone())?;
             Ok((stream, outlook))
         };

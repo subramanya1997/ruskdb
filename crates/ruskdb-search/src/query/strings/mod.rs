@@ -358,7 +358,7 @@ impl Asked<'_> {
                 return Ok(Some(Made::One(starting(self.folded(name, text)?)?)));
             }
             // All words but the last are whole.
-            let pieces = self.building.pieces_of(name, text, self.matching.analyzer.as_ref());
+            let pieces = self.building.pieces_of(name, text, self.matching.analyzer.as_ref())?;
             let mut places: Vec<(usize, Vec<String>)> = Vec::new();
             for piece in pieces {
                 let (position, words) = match piece {
@@ -398,7 +398,13 @@ impl Asked<'_> {
             if field == Some("*") || (field.is_none() && self.everywhere) {
                 return Ok(Some(Made::One(ConstantQuery::boxed(Box::new(AllQuery), 1.0))));
             }
-            return self.in_each(self.fields_of(field)?, 0.0, |name| self.exists(name));
+            let mut fields = self.fields_of(field)?;
+            let one = field.or(self.default_field.as_deref()).filter(|name| !name.contains('*'));
+            if let (true, Some(name)) = (fields.is_empty() && !self.building.index.is_old(), one) {
+                // An object is no field, but there may be something in it.
+                fields.push((name.to_owned(), 1.0));
+            }
+            return self.in_each(fields, 0.0, |name| self.exists(name));
         }
         self.in_each(self.fields_of(field)?, self.tie_breaker, |name| {
             let folded = match &self.matching.analyzer {
@@ -474,6 +480,11 @@ fn compared(text: &str) -> Option<(Bound, Bound)> {
     Some(if sign == '>' { (bound, None) } else { (None, bound) })
 }
 
+/// Whether one of these names of fields stands for all.
+fn is_everything(names: &[Value]) -> bool {
+    names.iter().any(|name| name.as_str().is_some_and(|name| name.split('^').next() == Some("*")))
+}
+
 impl Building<'_> {
     /// The fields a name with or without `*` in it stands for.
     fn fields_called(&self, name: &str) -> Result<Vec<(String, f32)>> {
@@ -489,24 +500,24 @@ impl Building<'_> {
     /// The fields a clause searches where its text does not say, and whether
     /// these are all there are.
     fn searched(&self, options: &Options<'_>, one: Option<&str>) -> Result<(Vec<(String, f32)>, bool)> {
-        let everything = |mut names: std::slice::Iter<'_, Value>| {
-            names.any(|name| name.as_str().is_some_and(|name| name.split('^').next() == Some("*")))
-        };
         match (options.get("fields"), one) {
             (Some(names @ Value::Array(each)), _) if !each.is_empty() => {
-                Ok((self.asked_fields(Some(names))?, everything(each.iter())))
+                Ok((self.asked_fields(Some(names))?, is_everything(each)))
             }
             (Some(names), _) if !names.is_array() => {
                 Err(unreadable(format!("[{}] query does not support [fields]", options.clause)))
             }
             (_, Some(name)) => Ok((self.fields_called(name)?, name == "*")),
-            _ => {
-                let names = self.index.settings.default_fields.iter().map(|name| name.as_str().into());
-                let names: Vec<Value> = names.collect();
-                let everywhere = everything(names.iter());
-                Ok((self.asked_fields(Some(&Value::Array(names)))?, everywhere))
-            }
+            _ => self.default_fields(),
         }
+    }
+
+    /// The same where the clause does not say either.
+    pub(super) fn default_fields(&self) -> Result<(Vec<(String, f32)>, bool)> {
+        let names = self.index.settings.default_fields.iter().map(|name| name.as_str().into());
+        let names: Vec<Value> = names.collect();
+        let everywhere = is_everything(&names);
+        Ok((self.asked_fields(Some(&Value::Array(names)))?, everywhere))
     }
 
     /// What both clauses have, taken from the options they share.

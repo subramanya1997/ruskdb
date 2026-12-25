@@ -6,12 +6,13 @@
 //! which clauses have names.
 
 pub(crate) mod automaton;
+mod beginnings;
 pub(crate) mod compound;
 pub(crate) mod constant;
 pub(crate) mod constants;
 pub(crate) mod covering;
 mod dates;
-mod distance;
+pub(crate) mod distance;
 mod features;
 mod flags;
 mod flat;
@@ -27,6 +28,7 @@ mod nested;
 mod options;
 pub(crate) mod pattern;
 mod phrases;
+mod places;
 mod positions;
 pub(crate) mod ranges;
 pub(crate) mod regexp;
@@ -34,29 +36,33 @@ pub(crate) mod runtime;
 pub(crate) mod same_word;
 pub(crate) mod scripts;
 mod sequence;
+mod shapes;
 pub(crate) mod shingles;
 pub(crate) mod similarity;
 pub(crate) mod sought;
 mod steps;
 mod stretches;
 mod strings;
+pub(crate) mod sums;
 pub(crate) mod telling;
 mod term_level;
 mod typed_shingles;
 mod vectors;
+mod with_shingles;
 mod word_stats;
-mod wrapper;
+pub(crate) mod wrapper;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Bound;
 use std::sync::Arc;
 
-use ruskdb_analysis::{Analyzer, Piece};
+use ruskdb_analysis::{Analyzer, Piece, SynonymSets};
 use ruskdb_common::{
     DOC_COUNT, Error, FieldType, IndexConfig, Kind, Mapping, MetricScripts, Part, Problem, Result,
     StoredScripts, glob,
 };
+use ruskdb_geo::Plane;
 use ruskdb_split::{DocMapper, MappedField};
 use serde_json::{Map, Value};
 use tantivy::Term;
@@ -64,6 +70,7 @@ use tantivy::query::{EmptyQuery, Query};
 use tantivy::schema::{Field, Schema};
 use tantivy::tokenizer::{TextAnalyzer, TokenizerManager};
 
+use self::beginnings::Lengths;
 pub(crate) use self::constant::{everything_scored, narrowed, no_match};
 use self::constants::{INDEX_FIELD, asks_index_name};
 pub(crate) use self::distance::text as distance_text;
@@ -132,6 +139,8 @@ struct Settings {
     /// Whether a field that is not mapped is one nobody has a value in,
     /// rather than a mistake.
     takes_unmapped: bool,
+    /// Whether patterns pass over the name of the index.
+    is_hidden: bool,
 }
 
 impl Default for Settings {
@@ -144,6 +153,7 @@ impl Default for Settings {
             default_fields: vec!["*".to_string()],
             lenient: false,
             takes_unmapped: true,
+            is_hidden: false,
         }
     }
 }
@@ -176,6 +186,7 @@ impl Settings {
                 .settings
                 .get("query.parse.allow_unmapped_fields")
                 .is_none_or(|value| value.as_bool() != Some(false) && value.as_str() != Some("false")),
+            is_hidden: config.is_hidden(),
         }
     }
 }
@@ -260,6 +271,12 @@ impl QueryBuilder {
     /// For an index as it is set up.
     pub fn for_index(config: &IndexConfig) -> Result<Self> {
         let (mapper, copies) = (DocMapper::new(config)?, Copies::of(&config.mapping));
+        Ok(Self::with_settings(mapper, &config.name, Settings::of(config), copies))
+    }
+
+    /// The same with the sets of synonyms that the index uses.
+    pub(crate) fn with_synonyms(config: &IndexConfig, sets: SynonymSets) -> Result<Self> {
+        let (mapper, copies) = (DocMapper::with_synonyms(config, sets)?, Copies::of(&config.mapping));
         Ok(Self::with_settings(mapper, &config.name, Settings::of(config), copies))
     }
 
@@ -414,6 +431,11 @@ impl QueryBuilder {
         entry.field_type().get_index_record_option().is_some_and(|option| option.has_positions())
     }
 
+    /// Whether nobody is to ask for that, as the mapping has it.
+    fn refuses_positions(&self, name: &str, field: Field) -> bool {
+        !self.has_positions(field) && !self.mapped(name).is_some_and(|field| field.placeless)
+    }
+
     /// The fields a `fields` list names, with their boosts. `name^2` sets a
     /// boost and `*` matches any characters; with no list, every text field.
     /// Names that are not mapped are ignored, as in Elasticsearch.
@@ -558,12 +580,12 @@ impl QueryBuilder {
 
     /// The words of a query on field `name`, with the alternatives the
     /// field's synonyms allow.
-    pub(crate) fn pieces(&self, name: &str, text: &str) -> Vec<Piece> {
+    pub(crate) fn pieces(&self, name: &str, text: &str) -> Result<Vec<Piece>> {
         match self.mapper.search_analyzer(name) {
-            Some(analyzer) => analyzer.analyze_query(text),
+            Some(analyzer) => pieces_by(analyzer, text),
             None => {
                 let tokens = self.tokens(name, text).into_iter();
-                tokens.map(|(position, text)| Piece::Word { position, text }).collect()
+                Ok(tokens.map(|(position, text)| Piece::Word { position, text }).collect())
             }
         }
     }
@@ -618,8 +640,10 @@ impl QueryBuilder {
                     Ok((_, FieldType::Text)) if own_words => 2,
                     Ok((_, FieldType::Text)) if !matches!(self.in_dictionary(name), Ok(true)) => 2,
                     Ok((field, FieldType::Text)) => {
-                        let pieces = scalar_text(value).map(|t| self.pieces(name, &t)).unwrap_or_default();
+                        let pieces =
+                            scalar_text(value).and_then(|t| self.pieces(name, &t)).unwrap_or_default();
                         let as_indexed = self.mapper.index_expansion(name).is_none()
+                            && Lengths::of(self.mapper.search_expansion(name)).is_none()
                             && Shingling::between(self.shingles(name), self.searched_shingles(name))
                                 .is_none();
                         if let ([Piece::Word { text, .. }], true, true) = (&pieces[..], plain, as_indexed) {
@@ -669,7 +693,7 @@ impl QueryBuilder {
                 // Frequencies of the same term must not be added twice.
                 terms.sort();
                 terms.dedup();
-                CountPlan::TermSum { field: name.to_string(), terms }
+                CountPlan::TermSum { field: self.mapper.own_name(name).to_string(), terms }
             }
             _ => single_pass,
         }
@@ -677,7 +701,8 @@ impl QueryBuilder {
 
     /// The one term that finds `value`, if there is one.
     fn only_term(&self, name: &str, value: &Value) -> Option<Term> {
-        if self.part(name).is_some() || self.is_shingle(name, value) {
+        let several = || self.is_shingle(name, value) || self.beginnings(name).is_some();
+        if self.part(name).is_some() || several() {
             return None;
         }
         match (self.in_dictionary(name), self.term(name, value)) {
@@ -898,8 +923,8 @@ pub(crate) struct Occasion {
     /// What is known for clauses that are about all of the index.
     pub nearest: Clauses,
     /// What the index may be called besides its name, if a query asks for
-    /// that.
-    pub other_names: Arc<[String]>,
+    /// that, and whether patterns pass over it.
+    pub other_names: Arc<[(String, bool)]>,
     /// Documents are read by their ids, however many these are.
     pub reads_by_id: bool,
 }
@@ -958,17 +983,8 @@ pub(crate) const NOT_SEARCHED: &[&str] = &["_tier"];
 pub(crate) const SOURCE: &str = "_source";
 
 /// Clauses Elasticsearch has and this does not, yet.
-const NOT_YET: &[&str] = &[
-    "geo_shape",
-    "has_child",
-    "has_parent",
-    "parent_id",
-    "percolate",
-    "rule",
-    "semantic",
-    "shape",
-    "text_expansion",
-];
+const NOT_YET: &[&str] =
+    &["has_child", "has_parent", "parent_id", "percolate", "rule", "semantic", "text_expansion"];
 
 /// For telling what a clause that is misspelt may have meant.
 const CLAUSES: &[&str] = &[
@@ -985,6 +1001,7 @@ const CLAUSES: &[&str] = &[
     "geo_distance",
     "geo_grid",
     "geo_polygon",
+    "geo_shape",
     "ids",
     "intervals",
     "knn",
@@ -1003,6 +1020,7 @@ const CLAUSES: &[&str] = &[
     "regexp",
     "script",
     "script_score",
+    "shape",
     "simple_query_string",
     "sparse_vector",
     "term",
@@ -1120,6 +1138,8 @@ impl Building<'_> {
             "geo_distance" => self.geo_distance(body),
             "geo_grid" => self.geo_grid(body),
             "geo_polygon" => self.geo_polygon(body),
+            "geo_shape" => self.shape_clause("geo_shape", Plane::Earth, body),
+            "shape" => self.shape_clause("shape", Plane::Flat, body),
             "knn" => self.knn(body),
             "dense_vector" => self.dense_vector(body),
             "sparse_vector" => self.sparse_vector(body),
@@ -1186,6 +1206,12 @@ pub(crate) fn positions_text(query: &dyn Query, schema: &Schema) -> Option<Strin
     text::<phrases::Phrase>(query, schema)
         .or_else(|| text::<intervals::Intervals>(query, schema))
         .or_else(|| text::<Shingles>(query, schema))
+}
+
+/// The words of a query as an analyzer gives them, unless its synonyms make
+/// too many of them.
+fn pieces_by(analyzer: &Analyzer, text: &str) -> Result<Vec<Piece>> {
+    analyzer.analyze_query(text, MAX_CLAUSES).ok_or_else(too_many_clauses)
 }
 
 fn too_many_clauses() -> Error {

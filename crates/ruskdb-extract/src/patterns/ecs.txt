@@ -15,6 +15,7 @@ COMBINEDAPACHELOG %{COMMONAPACHELOG} "(?:-|%{DATA:http.request.referrer})" "(?:-
 # A target is read to its end if a version follows, whether or not all of it is
 # understood. Long requests are cut off, and have none.
 _HAPROXYREQUEST <BADREQ>|%{WORD:http.request.method} (?:(?:%{_HAPROXYURI:url.original}|%{_HAPROXYTARGET:url.original}) HTTP/%{NUMBER:http.version}|%{_HAPROXYURI:url.original}|%{_HAPROXYTARGET:url.original})
+_HAPROXYASKED (?: "%{_HAPROXYREQUEST}"?)?
 _HAPROXYTARGET [^\s"]*
 HAPROXYHTTPREQUESTLINE %{_HAPROXYREQUEST}
 _HAPROXYHOST %{IPORHOST:url.domain}(?::%{POSINT:url.port:int})?

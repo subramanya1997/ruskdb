@@ -93,10 +93,12 @@ impl Dissect {
 
     /// The keys with their values, or none if the text is made otherwise.
     pub fn extract(&self, text: &str) -> Option<Vec<(String, String)>> {
-        if text.is_empty() {
+        let mut rest = text.strip_prefix(self.start.as_str())?;
+        // Later keys may be empty, but a text that ends before the first
+        // was made otherwise.
+        if rest.is_empty() {
             return None;
         }
-        let mut rest = text.strip_prefix(self.start.as_str())?;
         let mut found: Vec<(&Key, &str)> = Vec::new();
         let mut keys = self.keys.iter();
         while let Some(key) = keys.next() {
@@ -214,6 +216,10 @@ mod tests {
         assert_eq!(show("%{a},%{b},", "", "1,,"), "a=1;b=");
         assert_eq!(show("%{?a} %{} %{b}", "", "1 2 3"), "b=3");
         assert_eq!(show("%{a}, %{b};", "", "1, 2"), "-");
+        assert_eq!(show("%{a}", "", ""), "-");
+        assert_eq!(show("k=%{a}", "", "k="), "-");
+        assert_eq!(show(",%{a->}", "", ","), "-");
+        assert_eq!(show("%{a} k=%{b}", "", "x k="), "a=x;b=");
     }
 
     #[test]

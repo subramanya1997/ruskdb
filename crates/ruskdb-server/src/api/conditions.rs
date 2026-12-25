@@ -175,6 +175,8 @@ impl Versioning {
     }
 }
 
+pub(crate) const EMPTY_ID: &str = "if _id is specified it must not be empty";
+
 /// Adds to `problems` if there cannot be a document with this `_id`.
 pub(crate) fn check_id(
     id: Option<&str>,
@@ -183,7 +185,7 @@ pub(crate) fn check_id(
 ) -> Result<(), Error> {
     let writes = matches!(operation, Operation::Index | Operation::Create);
     match id {
-        Some("") if writes => return Err(Error::invalid("if _id is specified it must not be empty")),
+        Some("") if writes => return Err(Error::invalid(EMPTY_ID)),
         None if writes => {}
         None | Some("") => problems.push("id is missing".into()),
         Some(id) if id.len() > MAX_ID_BYTES => problems.push(format!(

@@ -10,6 +10,7 @@ mod bulk;
 mod by_query;
 mod cat;
 mod cluster;
+mod cluster_stats;
 mod conditions;
 mod contexts;
 mod data_streams;
@@ -21,11 +22,13 @@ mod health;
 mod index;
 mod ingest;
 mod keys;
+mod knn_search;
 mod lifecycle;
 mod log_streams;
 mod maintain;
 mod manage;
 mod msearch;
+mod node_stats;
 mod nodes;
 mod options;
 mod queries;
@@ -43,11 +46,13 @@ mod shards;
 mod simulate;
 mod stats;
 mod stream_options;
+mod synonyms;
 mod tasks;
 mod templates;
 mod tree;
 mod update_body;
 mod vectors;
+mod written;
 
 use axum::extract::{DefaultBodyLimit, Request};
 use axum::middleware::Next;
@@ -58,7 +63,7 @@ use futures::FutureExt;
 use ruskdb_common::{Error, Result};
 use serde_json::{Value, json};
 
-pub(crate) use conditions::{Operation, Versioning, check_id, check_pipeline, validation_failed};
+pub(crate) use conditions::{EMPTY_ID, Operation, Versioning, check_id, check_pipeline, validation_failed};
 pub(crate) use error::describe;
 pub use error::{ApiError, classify};
 pub(crate) use settings::replicas;
@@ -116,6 +121,7 @@ pub fn router(node: Node) -> Router {
         .route("/{index}/_source/{id}", get(documents::get_source))
         .route("/{index}/_mget", get(documents::mget).post(documents::mget))
         .route("/{index}/_search", get(search::search).post(search::search))
+        .route("/{index}/_knn_search", get(knn_search::knn_search).post(knn_search::knn_search))
         .route("/_field_caps", get(field_caps::of_all).post(field_caps::of_all))
         .route("/{index}/_field_caps", get(field_caps::of).post(field_caps::of))
         .route("/_validate/query", get(queries::validate_all).post(queries::validate_all))
@@ -253,6 +259,7 @@ pub fn router(node: Node) -> Router {
         )
         .merge(about_scripts())
         .merge(about_pipelines())
+        .merge(about_synonyms())
         .route("/_refresh", get(maintain::refresh_all).post(maintain::refresh_all))
         .route("/{index}/_refresh", get(maintain::refresh).post(maintain::refresh))
         .route("/_flush", get(maintain::flush_all).post(maintain::flush_all))
@@ -298,7 +305,7 @@ fn about_the_cluster() -> Router<Node> {
         .route("/_cluster/state", get(cluster::state))
         .route("/_cluster/state/{metrics}", get(cluster::state_metrics))
         .route("/_cluster/state/{metrics}/{index}", get(cluster::state_of_indexes))
-        .route("/_cluster/stats", get(cluster::stats))
+        .route("/_cluster/stats", get(cluster_stats::stats))
         .route("/_cluster/pending_tasks", get(cluster::pending_tasks))
         .route("/_cluster/allocation/explain", get(allocation::explain).post(allocation::explain))
         .route("/_cluster/reroute", post(allocation::reroute))
@@ -311,12 +318,12 @@ fn about_the_cluster() -> Router<Node> {
         .route("/_nodes", get(nodes::all))
         .route("/_nodes/{names}", get(nodes::some))
         .route("/_nodes/{names}/{parts}", get(nodes::some_parts))
-        .route("/_nodes/stats", get(nodes::stats))
-        .route("/_nodes/stats/{metrics}", get(nodes::stats_metrics))
-        .route("/_nodes/stats/{metrics}/{of_indexes}", get(nodes::stats_index_metrics))
-        .route("/_nodes/{names}/stats", get(nodes::stats_of))
-        .route("/_nodes/{names}/stats/{metrics}", get(nodes::stats_of_metrics))
-        .route("/_nodes/{names}/stats/{metrics}/{of_indexes}", get(nodes::stats_of_index_metrics))
+        .route("/_nodes/stats", get(node_stats::all))
+        .route("/_nodes/stats/{metrics}", get(node_stats::metrics))
+        .route("/_nodes/stats/{metrics}/{of_indexes}", get(node_stats::index_metrics))
+        .route("/_nodes/{names}/stats", get(node_stats::of))
+        .route("/_nodes/{names}/stats/{metrics}", get(node_stats::metrics_of))
+        .route("/_nodes/{names}/stats/{metrics}/{of_indexes}", get(node_stats::index_metrics_of))
         .route("/_tasks", get(tasks::list))
         .route("/_tasks/_cancel", post(tasks::cancel_all))
         .route("/_tasks/{id}", get(tasks::get))
@@ -344,7 +351,19 @@ fn about_pipelines() -> Router<Node> {
         .route("/_ingest/processor/grok", get(ingest::grok))
         .route("/_ingest/_simulate", get(simulate::simulate).post(simulate::simulate))
         .route("/_ingest/{index}/_simulate", get(simulate::simulate_into).post(simulate::simulate_into))
-        .route("/_info/{targets}", get(nodes::totals))
+        .route("/_info/{targets}", get(node_stats::totals))
+}
+
+fn about_synonyms() -> Router<Node> {
+    Router::new()
+        .route("/_synonyms", get(synonyms::list))
+        .route("/_synonyms/{set}", get(synonyms::get).put(synonyms::put).delete(synonyms::delete))
+        .route(
+            "/_synonyms/{set}/{rule}",
+            get(synonyms::get_rule).put(synonyms::put_rule).delete(synonyms::delete_rule),
+        )
+        .route("/{index}/_reload_search_analyzers", get(synonyms::reload).post(synonyms::reload))
+        .layer(DefaultBodyLimit::max(synonyms::MAX_BODY_BYTES))
 }
 
 fn tables() -> Router<Node> {

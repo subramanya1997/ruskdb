@@ -11,7 +11,7 @@ use serde_json::{Map, Value};
 /// else holds. A name like `a.b` says nothing about `a`. Whether names have
 /// dots is up to the last that says so.
 pub fn overlay(old: &mut Mapping, asked: &Value) -> Result<()> {
-    let new = Mapping::from_request(asked)?;
+    let new = Mapping::from_request_for(asked, old)?;
     for (option, value) in new.options {
         match (option.as_str(), old.options.get_mut(&option), value) {
             ("_meta", Some(old), value) => overlay_values(old, value),
