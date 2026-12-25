@@ -11,6 +11,7 @@ use super::bucket::prefix::Prefixes;
 use super::bucket::range::Ranges;
 use super::bucket::rare::RareTerms;
 use super::bucket::sampler::{RandomSampler, Sampler};
+use super::bucket::series::TimeSeries;
 use super::bucket::significant::Significant;
 use super::bucket::single::Single;
 use super::bucket::terms::Terms;
@@ -62,6 +63,7 @@ pub(crate) const KINDS: &[&str] = &[
     "string_stats",
     "sum",
     "terms",
+    "time_series",
     "top_hits",
     "top_metrics",
     "value_count",
@@ -93,7 +95,6 @@ const MISSING: &[&str] = &[
     "roaring_bitmap",
     "scripted_metric",
     "t_test",
-    "time_series",
 ];
 
 /// Reads the options of an aggregation called `name`. `None` if there is no
@@ -140,6 +141,7 @@ pub(crate) fn parse(kind: &str, name: &str, options: &Options<'_>) -> Result<Opt
         "composite" => agg(Composite::parse(name, options)?),
         "terms" => agg(Terms::parse(name, options)?),
         "rare_terms" => agg(RareTerms::parse(name, options)?),
+        "time_series" => agg(TimeSeries::parse(name, options)?),
         "ip_prefix" => agg(Prefixes::parse(options)?),
         "sampler" => agg(Sampler::parse(name, options, false)?),
         "diversified_sampler" => agg(Sampler::parse(name, options, true)?),

@@ -279,8 +279,9 @@ impl<'v> Source<'v> {
         (!written.is_empty()).then_some(Value::Object(written))
     }
 
-    /// The values of a flattened field: an object made of their keys, and
-    /// after them those of the keys with fields of their own.
+    /// The values of a flattened field: those of the keys with fields of
+    /// their own, and an object made of the other keys. A key may go on where
+    /// one with a field ends, so these have to be there first.
     fn flat(&self, node: &'v Node, values: Vec<(Option<&'v str>, &'v Value)>) -> Option<Value> {
         let Form::Column { field, .. } = node.form else { return None };
         let field = &self.mapper.all()[field];
@@ -307,7 +308,10 @@ impl<'v> Source<'v> {
             });
             read.ok()?;
         }
-        let mut out = Map::new();
+        let mut out = match self.write(own) {
+            Some(Value::Object(own)) => own,
+            _ => Map::new(),
+        };
         for (key, (mut held, mut left_out)) in words {
             if !field.flat.is_some_and(|flat| flat.keeps_order) {
                 held.sort_unstable();
@@ -319,15 +323,12 @@ impl<'v> Source<'v> {
             let value = if held.len() == 1 { held.pop().into() } else { held.into() };
             put(&mut out, &key, value, NESTED);
         }
-        if let Some(Value::Object(own)) = self.write(own) {
-            out.extend(own);
-        }
         (!out.is_empty()).then_some(Value::Object(out))
     }
 
     fn values(&self, node: &Node, values: Vec<&Value>) -> Option<Value> {
         let text = |value: &Value| match value.as_f64().filter(|_| value.is_f64()) {
-            Some(number) => self.written.number(number).map_or_else(|| java_text(value), str::to_owned),
+            Some(_) => self.written.number(value).map_or_else(|| java_text(value), str::to_owned),
             None => java_text(value),
         };
         let (mut held, mut left_out) = (Vec::new(), Vec::new());
@@ -433,7 +434,7 @@ impl DocMapper {
         if root.disabled || root.keep == Keep::All {
             return value.clone();
         }
-        let source = Source { mapper: self, written: Written::new(raw) };
+        let source = Source { mapper: self, written: Written::new(raw, value) };
         let mut out = Object::default();
         source.object(root, object, false, &mut out);
         source.write(out).unwrap_or_else(|| Value::Object(Map::new()))
@@ -552,6 +553,19 @@ mod tests {
                 json!({ "a": ["c", "1", "c"] }),
             ),
             (json!({ "doc_values": false }), r#"{"f":{"a":["c",1,"c"]}}"#, json!({ "a": ["c", 1, "c"] })),
+            (
+                json!({ "properties": { "a": { "type": "long" }, "b.c": { "type": "keyword" } } }),
+                r#"{"f":{"a":"1","a.b":2,"a.b.c":3,"a.":4,"b":5,"b.c":["v","u"],"b.c.d":6,"b.d":7}}"#,
+                json!({
+                    "a": 1, "a.": "4", "a.b": "2", "a.b.c": "3",
+                    "b": "5", "b.c": ["u", "v"], "b.c.d": "6", "b.d": "7",
+                }),
+            ),
+            (
+                json!({ "properties": { "a": { "type": "keyword" } } }),
+                r#"{"f":{"a":["y",{"b":1},["x",{"b":[2.50]}]]}}"#,
+                json!({ "a": ["x", "y"], "a.b": ["1", "2.50"] }),
+            ),
             (
                 json!({ "properties": { "h.n": { "type": "long" }, "i": { "type": "ip" } } }),
                 r#"{"f":{"h":{"n":[2,"1"],"m":3},"i":"::1","j":4}}"#,

@@ -212,6 +212,7 @@ impl SearchRequest {
         if let Some(partial) = params.flag("allow_partial_search_results")? {
             self.all_or_nothing = !partial;
         }
+        self.routing = params.text("routing").map(str::to_owned);
         if let Some(timeout) = params.text("timeout") {
             self.timeout = time_value("timeout", timeout)?;
         }

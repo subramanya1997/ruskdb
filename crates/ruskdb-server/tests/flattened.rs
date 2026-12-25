@@ -249,3 +249,72 @@ async fn a_key_is_like_a_keyword() {
         assert_eq!(answers[0], answers[1], "{body}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn values_are_copied_to_keys() {
+    let api = Api::new();
+    for dynamic in ["true", "false", "strict"] {
+        let properties = json!({
+            "f": { "type": "flattened" }, "k": { "type": "keyword", "copy_to": ["f.a", "f.b.c"] },
+        });
+        let index = format!("/c-{dynamic}");
+        api.ok("PUT", &index, json!({ "mappings": { "dynamic": dynamic, "properties": properties } })).await;
+        api.ok("PUT", &format!("{index}/_doc/1?refresh"), json!({ "k": "x" })).await;
+        api.ok("PUT", &format!("{index}/_doc/2?refresh"), json!({ "k": ["y", "z"], "f": { "a": "o" } }))
+            .await;
+    }
+    for (query, ids) in [
+        (json!({ "term": { "f.a": "x" } }), &["1"][..]),
+        (json!({ "term": { "f.b.c": "z" } }), &["2"]),
+        (json!({ "term": { "f": "y" } }), &["2"]),
+        (json!({ "exists": { "field": "f.a" } }), &["1", "2"]),
+    ] {
+        for index in ["c-true", "c-false", "c-strict"] {
+            assert_eq!(found(&api, index, query.clone()).await, ids, "{index}: {query}");
+        }
+    }
+    // As in the source, which has no copies.
+    let body = json!({ "fields": ["f.a", "f.b.c"], "sort": ["k"] });
+    let answer = api.ok("POST", "/c-true/_search", body).await;
+    let hits = &answer["hits"]["hits"];
+    assert_eq!((&hits[0]["fields"], &hits[1]["fields"]), (&Value::Null, &json!({ "f.a": ["o"] })));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn keys_go_on_where_one_with_a_field_ends() {
+    let api = Api::new();
+    let properties = json!({ "k": { "type": "long" }, "w": { "type": "keyword" } });
+    let fields = json!({ "f": { "type": "flattened", "properties": properties }, "n": { "type": "long" } });
+    let settings = json!({ "mapping.source.mode": "synthetic" });
+    api.ok("PUT", "/g", json!({ "settings": settings, "mappings": { "properties": fields } })).await;
+    let documents = [
+        r#"{"f":{"k":{"z":1}}}"#,
+        r#"{"f":{"w":["a",{"z":"u"},["b",{"z":["v"]}]]}}"#,
+        r#"{"f.k":{"z":3},"f":{"k":7}}"#,
+        r#"{"f":{"w":"web","w.app/name":"web","w.app/version":1.50,"k":[1,{"z":1.5}]}}"#,
+    ];
+    for (id, document) in documents.iter().enumerate() {
+        let (status, answer) = api.text("PUT", &format!("/g/_doc/{}?refresh", id + 1), *document).await;
+        assert_eq!(status, 201, "{answer}");
+    }
+    // What is written again from its source is still all there.
+    api.ok("POST", "/g/_update/4?refresh", json!({ "doc": { "n": 1 } })).await;
+    for _ in 0..2 {
+        for (query, ids) in [
+            (json!({ "term": { "f.k.z": 1 } }), &["1"][..]),
+            (json!({ "term": { "f.k.z": "1.5" } }), &["4"]),
+            (json!({ "range": { "f.k": { "gte": 1 } } }), &["3", "4"]),
+            (json!({ "terms": { "f.w": ["a", "b"] } }), &["2"]),
+            (json!({ "exists": { "field": "f.w.z" } }), &["2"]),
+            (json!({ "term": { "f.w.app/name": "web" } }), &["4"]),
+            (json!({ "term": { "f.w.app/version": "1.50" } }), &["4"]),
+        ] {
+            assert_eq!(found(&api, "g", query.clone()).await, ids, "{query}");
+        }
+        let expected = json!({
+            "f": { "k": 1, "k.z": "1.5", "w": "web", "w.app/name": "web", "w.app/version": "1.50" }, "n": 1,
+        });
+        assert_eq!(api.get("/g/_doc/4").await["_source"], expected);
+        api.ok("POST", "/g/_update_by_query?refresh", Value::Null).await;
+    }
+}

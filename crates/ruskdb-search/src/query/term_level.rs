@@ -2,7 +2,7 @@
 
 use std::ops::{Bound, RangeBounds};
 
-use ruskdb_common::{Error, FieldType, Kind, Part, Problem, Result};
+use ruskdb_common::{Error, FieldType, Kind, MODE_FIELD, Part, Problem, Result};
 use ruskdb_split::{ID_FIELD, MappedField, Scalar, ip_text, parse_ip, value_range};
 use serde_json::{Map, Value};
 use tantivy::query::{
@@ -125,7 +125,7 @@ impl QueryBuilder {
 
     /// Documents with any value in a field, or in any field of an object.
     pub(super) fn exists(&self, name: &str) -> Result<Box<dyn Query>> {
-        if name == ID_FIELD {
+        if name == ID_FIELD || name == MODE_FIELD || self.mapper.series_column(name).is_some() {
             return Ok(Box::new(AllQuery));
         }
         if let Some(keyed) = self.mapper.keyed(name) {
@@ -197,10 +197,19 @@ impl Building<'_> {
         };
         let (name, value, options) = field_clause("term", body, key, &["case_insensitive"])?;
         let any_case = options.flag("case_insensitive", false)?;
+        if name == MODE_FIELD {
+            return self.finish(&options, self.of_mode(std::slice::from_ref(value)));
+        }
         let query = self.lenient_field(name, || {
             if any_case { self.any_case(name, value) } else { self.exact(name, value) }
         })?;
         self.finish(&options, query)
+    }
+
+    /// All documents if the mode of the index is one of these, or none.
+    fn of_mode(&self, names: &[Value]) -> Box<dyn Query> {
+        let mode = self.index.mapper.mode().name();
+        if names.iter().any(|name| name == mode) { Box::new(AllQuery) } else { Box::new(EmptyQuery) }
     }
 
     /// `make`, or nothing if the field is not mapped. Unlike leaving that to
@@ -450,6 +459,9 @@ impl Building<'_> {
         };
         if values.iter().any(Value::is_null) {
             return Err(unreadable("No value specified for terms query"));
+        }
+        if name == MODE_FIELD {
+            return self.finish(&options, self.of_mode(values));
         }
         let query = self.lenient_field(name, || self.any_of(name, values))?;
         self.finish(&options, query)
