@@ -1,0 +1,85 @@
+//! Deleting, updating and copying all documents that a query finds.
+//!
+//! An operation goes through a snapshot of its indexes page by page, so it
+//! comes to each document once and to none that is written meanwhile. What it
+//! writes goes the way of all writes, on the condition that the document is
+//! still the one that was found: another that has changed it meanwhile is
+//! never overwritten, which is a version conflict.
+//!
+//! The first page is written alone. If all goes well with it, several are
+//! under way at once from then on, because a write is only answered with the
+//! next commit of its index. So an operation that stops at a conflict or a
+//! failure still finishes the pages that are under way.
+//!
+//! It runs as a task of the node, whether or not the client waits for it.
+
+mod copy;
+mod request;
+mod response;
+mod run;
+mod throttle;
+mod write;
+
+use std::sync::Arc;
+
+use ruskdb_common::{Error, Result};
+use tokio::task::JoinHandle;
+
+pub(crate) use request::{Kind, Request, per_second};
+pub(crate) use response::{Response, speed};
+use run::Operation;
+
+use crate::Node;
+use crate::tasks::About;
+
+/// Pages that all operations of a node may hold in memory at once.
+pub(crate) const PAGES: usize = 32;
+
+/// What an operation is called as a task.
+pub(crate) const DELETE: &str = "indices:data/write/delete/byquery";
+pub(crate) const UPDATE: &str = "indices:data/write/update/byquery";
+pub(crate) const COPY: &str = "indices:data/write/reindex";
+
+fn about(request: &Request, opaque_id: Option<String>) -> About {
+    let indexes = request.indexes.split(',').collect::<Vec<_>>().join(", ");
+    let (action, description) = match &request.kind {
+        Kind::Delete => (DELETE, format!("delete-by-query [{indexes}]")),
+        Kind::Update => (UPDATE, format!("update-by-query [{indexes}]")),
+        Kind::Copy(target) => (COPY, format!("reindex from [{indexes}] to [{}]", target.index)),
+    };
+    About { action, description, cancellable: true, opaque_id }
+}
+
+/// An operation that has begun.
+pub(crate) enum Begun {
+    /// It is seen through even if nobody waits for it to the end.
+    Awaited(JoinHandle<Result<Response>>),
+    /// The id of its task, by which its result can be asked for.
+    InBackground(String),
+}
+
+pub(crate) async fn start(node: &Node, request: Request, opaque_id: Option<String>) -> Result<Begun> {
+    let (about, waits) = (about(&request, opaque_id), request.options.wait);
+    let operation = Arc::new(Operation::new(request));
+    let registered = node.tasks.begin(&node.identity.id, about, operation.clone())?;
+    let (task, own) = (registered.clone(), node.clone());
+    let work = async move {
+        let result = operation.run(own, task.clone()).await;
+        let status = task.progress.status().unwrap_or_default();
+        match &result {
+            Ok(_) => tracing::info!(task = task.id, what = task.about.description, %status, "done"),
+            Err(error) => {
+                tracing::warn!(task = task.id, what = task.about.description, %error, %status, "failed");
+            }
+        }
+        result
+    };
+    if waits {
+        return Ok(Begun::Awaited(tokio::spawn(async move {
+            let _registered = registered;
+            work.await
+        })));
+    }
+    let work = async move { serde_json::to_value(work.await?.describe(None)).map_err(Error::internal) };
+    Ok(Begun::InBackground(node.in_background(registered, work).await?))
+}
