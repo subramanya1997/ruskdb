@@ -138,10 +138,12 @@ impl Building<'_> {
         let options = Options::of("function_score", given);
         let missing = |why: &str| ruskdb_common::Problem::bad("parse_exception", why);
         let (origin, scale, offset) = if field.is_point() {
-            let scale = options.get("scale");
-            let scale = scale.ok_or_else(|| missing("[origin] and [scale] must be set for geo fields."))?;
-            let origin = options.get("origin").map_or(Ok(Point::new(0.0, 0.0)), asked_point)?;
-            let offset = options.get("offset").map_or(Ok(0.0), |offset| metres("offset", offset))?;
+            // Nothing in place of a point is not the same as no origin.
+            let scale = given
+                .get("scale")
+                .ok_or_else(|| missing("[origin] and [scale] must be set for geo fields."))?;
+            let origin = given.get("origin").map_or(Ok(Point::new(0.0, 0.0)), asked_point)?;
+            let offset = given.get("offset").map_or(Ok(0.0), |offset| metres("offset", offset))?;
             (From::Place(Origin::new(around(origin)?)), metres("scale", scale)?, offset)
         } else if field.is_date() {
             let scale =

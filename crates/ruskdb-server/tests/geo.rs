@@ -387,6 +387,8 @@ async fn what_is_far_away_counts_for_less() {
     for (about, reason) in [
         (json!({ "origin": [0, 0] }), "[origin] and [scale] must be set for geo fields."),
         (json!({ "origin": "x y", "scale": 1 }), "unsupported symbol [ ] in geohash [x y]"),
+        (json!({ "origin": null, "scale": 1 }), "geo_point expected"),
+        (json!({ "origin": [0, 0], "scale": 1, "offset": null }), "[offset] is not a length"),
         (json!({ "origin": [0, 0], "scale": "0km" }), "scale must be > 0.0."),
         (json!({ "origin": [0, 0], "scale": "far" }), "For input string"),
         (json!({ "origin": [0, 0], "scale": 1, "offset": "-1km" }), "offset must be > 0.0"),
