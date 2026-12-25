@@ -92,7 +92,8 @@ impl Delimiter {
     /// The same for an index: a query that finds the whole word in one
     /// place finds its parts there too.
     pub(crate) fn in_one_place(&self) -> Self {
-        Self { graph: true, one_place: true, adjust_offsets: false, ..self.clone() }
+        let adjust_offsets = self.adjust_offsets || !self.graph;
+        Self { graph: true, one_place: true, adjust_offsets, ..self.clone() }
     }
 
     pub(crate) fn apply(&self, tokens: Tokens) -> Tokens {
@@ -115,7 +116,7 @@ impl Delimiter {
             } else if runs.is_empty() {
                 self.only_delimiters(token, step, &mut out);
             } else if self.one_place {
-                self.in_place(token, &runs, &mut out);
+                self.in_place(token, &runs, tokens.repeats, &mut out);
             } else if self.graph {
                 self.as_graph(token, &runs, &mut out);
             } else {
@@ -136,25 +137,41 @@ impl Delimiter {
         }
     }
 
-    /// Every token at the place of the word, each text once.
-    fn in_place(&self, token: Token, runs: &[Run], out: &mut Writer) {
+    /// Every token at the place of the word, each text once unless they may
+    /// be `repeated`.
+    fn in_place(&self, token: Token, runs: &[Run], repeated: bool, out: &mut Writer) {
         let mut parts = self.graph_parts(&token, runs);
-        parts.sort_by_key(|part| part.joined);
+        match repeated {
+            // Those of the text are in its order.
+            true => parts.sort_by_key(|part| (part.start, std::cmp::Reverse(part.end))),
+            false => parts.sort_by_key(|part| part.joined),
+        }
+        let adjust = self.adjusts(&token);
         let mut step = std::mem::take(&mut out.pending);
         let from = out.list.len();
         for part in parts {
-            if !out.list[from..].iter().any(|token| token.text == part.text) {
-                out.push(token.with_text(part.text), std::mem::take(&mut step));
+            if repeated || !out.list[from..].iter().any(|token| token.text == part.text) {
+                let mut new = token.with_text(part.text);
+                if adjust {
+                    (new.start, new.end) = (token.start + part.start, token.start + part.end);
+                }
+                out.push(new, std::mem::take(&mut step));
             }
         }
         out.pending = step;
+    }
+
+    /// Whether the parts of a token have places of their own in the text,
+    /// which is not known if a filter has changed its length.
+    fn adjusts(&self, token: &Token) -> bool {
+        self.adjust_offsets && token.end - token.start == token.text.len()
     }
 
     fn as_graph(&self, token: Token, runs: &[Run], out: &mut Writer) {
         let mut parts = self.graph_parts(&token, runs);
         let sorted = usize::from(self.preserve_original);
         parts[sorted..].sort_by(|a, b| a.start.cmp(&b.start).then(b.end.cmp(&a.end)));
-        let adjust = self.adjust_offsets && token.end - token.start == token.text.len();
+        let adjust = self.adjusts(&token);
         let mut from = 0;
         for part in parts {
             let mut new = token.with_text(part.text);

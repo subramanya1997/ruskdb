@@ -4,9 +4,7 @@ use std::collections::HashSet;
 
 use ruskdb_common::Kind;
 use tantivy::Term;
-use tantivy::query::{
-    AllQuery, BooleanQuery, EmptyQuery, Occur, PhrasePrefixQuery, PhraseQuery, Query, TermQuery,
-};
+use tantivy::query::{AllQuery, BooleanQuery, EmptyQuery, Occur, PhraseQuery, Query, TermQuery};
 use tantivy::schema::{Field, Type};
 
 use super::{How, Leaf, Looks, Node, Numbers, On, Several, Test};
@@ -36,6 +34,8 @@ pub(super) struct Making<'a> {
     how: How,
     /// Whether scores do not count here.
     filters: bool,
+    /// Whether this is about what a function or a script scores.
+    is_scored: bool,
     is_included: bool,
     pub numbers: Numbers,
     pub word_weights: Vec<f32>,
@@ -51,6 +51,7 @@ impl<'a> Making<'a> {
             on,
             how,
             filters: false,
+            is_scored: false,
             is_included,
             numbers: Numbers::default(),
             word_weights: Vec::new(),
@@ -81,9 +82,6 @@ impl<'a> Making<'a> {
             let score = Some(constant.score()).filter(|score| *score > 0.0).unwrap_or(1.0);
             return self.within(true, |making| making.node(constant.inner(), named, weight * score, known));
         }
-        if let Some(inner) = query.downcast_ref::<FieldQuery>() {
-            return self.node(inner.inner(), named, weight, known);
-        }
         // Shingles are made of words that are marked anyway.
         if let Some(shingled) = query.downcast_ref::<ShingledQuery>() {
             return self.node(shingled.inner(), named, weight, known);
@@ -98,22 +96,22 @@ impl<'a> Making<'a> {
             return self.node(&*demoting.positive, named, weight, known);
         }
         if let Some(scripted) = query.downcast_ref::<ScriptScoreQuery>() {
-            return self.node(scripted.inner(), named, weight, known);
+            return self.scored(|making| making.node(scripted.inner(), named, weight, known));
         }
         if let Some(scored) = query.downcast_ref::<FunctionScoreQuery>() {
-            return self.node(scored.inner(), named, weight, known);
+            return self.scored(|making| making.node(scored.inner(), named, weight, known));
         }
         if let Some(query) = query.downcast_ref::<BooleanQuery>() {
             let least = query.get_minimum_number_should_match();
             let clauses = query.clauses().iter().map(as_asked).collect();
-            return match self.several(clauses, least, named, weight, known) {
+            return match self.several(clauses, least, false, named, weight, known) {
                 Some(node) => node,
                 None => elsewhere(query, known),
             };
         }
         if let Some(best) = query.downcast_ref::<BestOf>() {
             let clauses = best.each().map(|clause| (Occur::Should, clause)).collect();
-            return match self.within(false, |making| making.several(clauses, 1, named, weight, known)) {
+            return match self.within(false, |making| making.several(clauses, 1, true, named, weight, known)) {
                 Some(node) => node,
                 None => elsewhere(query, known),
             };
@@ -121,7 +119,7 @@ impl<'a> Making<'a> {
         if let Some(covering) = query.downcast_ref::<CoveringQuery>() {
             // How many it takes is up to the document, but what counts is each.
             let clauses = covering.each().map(|clause| (Occur::Should, clause)).collect();
-            return match self.several(clauses, 1, named, weight, known) {
+            return match self.several(clauses, 1, false, named, weight, known) {
                 Some(node) => node,
                 None => elsewhere(query, known),
             };
@@ -140,9 +138,50 @@ impl<'a> Making<'a> {
             return Node::Never;
         }
         match self.looks(query, named.is_some()).filter(|looks| !self.is_apart(looks)) {
-            Some(looks) => self.leaf(looks, weight),
+            Some(looks) => self.marked(looks, weight),
             None => elsewhere(query, known),
         }
+    }
+
+    /// Goes into a clause that a function or a script scores.
+    fn scored<T>(&mut self, work: impl FnOnce(&mut Self) -> T) -> T {
+        let before = std::mem::replace(&mut self.is_scored, true);
+        let out = work(self);
+        self.is_scored = before;
+        out
+    }
+
+    /// What to mark for a clause. If phrases are marked in parts, the words of
+    /// one that is scored otherwise count wherever they are, and so does the
+    /// begun word of any.
+    fn marked(&mut self, looks: Looks, weight: f32) -> Node {
+        if self.how != How::Parts {
+            return self.leaf(looks, weight);
+        }
+        let mut alone: Vec<Test> = Vec::new();
+        match &looks {
+            Looks::Phrase(places, _) if self.is_scored => {
+                alone.extend(places.iter().map(|(_, test)| test.clone()));
+            }
+            Looks::Phrase(places, _) => {
+                let last = places.last().map(|(_, test)| test);
+                alone.extend(last.filter(|test| is_begun(test) || matches!(test, Test::Like(_))).cloned());
+            }
+            Looks::Intervals(intervals) if self.is_scored => {
+                let intervals = intervals.clone();
+                intervals.each_word(false, &mut |words| alone.push(self.test(words)));
+            }
+            _ => {}
+        }
+        if alone.is_empty() {
+            return self.leaf(looks, weight);
+        }
+        let mut any = Vec::with_capacity(alone.len() + 1);
+        if !self.is_scored {
+            any.push(self.leaf(looks, weight));
+        }
+        any.extend(alone.into_iter().map(|test| self.leaf(Looks::Word(test), weight)));
+        Node::Several(Several { any, least: 1, ..Several::default() })
     }
 
     /// Every run of words that a query for shingles finds.
@@ -161,7 +200,7 @@ impl<'a> Making<'a> {
                 }
             };
             if !self.is_apart(&looks) {
-                out.any.push(self.leaf(looks, weight));
+                out.any.push(self.marked(looks, weight));
             }
         }
         match out.any.len() {
@@ -182,7 +221,6 @@ impl<'a> Making<'a> {
     /// Whether this is about words that were only begun, for which a field
     /// that is searched as one types has a field of its own.
     fn is_apart(&self, looks: &Looks) -> bool {
-        let is_begun = |test: &Test| matches!(test, Test::Near(near) if near.is_prefix());
         let has_own = matches!(self.on, On::Field(field) if field.kind == Kind::SearchAsYouType);
         has_own
             && match looks {
@@ -204,11 +242,13 @@ impl<'a> Making<'a> {
         Node::Leaf(Leaf { number, looks })
     }
 
-    /// Clauses that go together, or `None` if there is nothing to mark.
+    /// Clauses that go together, or `None` if there is nothing to mark. Of
+    /// some only the best counts, and what each finds is counted `apart`.
     fn several(
         &mut self,
         clauses: Vec<(Occur, &dyn Query)>,
         least: usize,
+        apart: bool,
         named: Option<&Named>,
         weight: f32,
         known: bool,
@@ -216,7 +256,7 @@ impl<'a> Making<'a> {
         let required = clauses.iter().filter(|(occur, _)| *occur == Occur::Must).count();
         let optional = clauses.iter().filter(|(occur, _)| *occur == Occur::Should).count();
         let least = if required == 0 { least.max(1) } else { least };
-        let mut out = Several { known, least, ..Several::default() };
+        let mut out = Several { known, least, apart, ..Several::default() };
         // A filter does not look at what may match or not.
         let is_idle = self.how == How::Whole && self.filters && least == 0;
         for (occur, clause) in clauses {
@@ -247,6 +287,7 @@ impl<'a> Making<'a> {
         if alone && out.all.len() + out.any.len() == 1 && (out.any.is_empty() || out.least <= 1) {
             return out.all.pop().or(out.any.pop());
         }
+        out.is_mixed = self.how == How::Whole && out.may_repeat();
         Some(Node::Several(out))
     }
 
@@ -297,12 +338,17 @@ impl<'a> Making<'a> {
             let terms: Vec<(usize, Term)> = query.phrase_terms().into_iter().enumerate().collect();
             return self.phrase(&terms, 0, named);
         }
-        if let Some(query) = query.downcast_ref::<PhrasePrefixQuery>() {
-            let mut terms: Vec<(usize, Term)> = query.phrase_terms().into_iter().enumerate().collect();
-            let (at, last) = terms.pop()?;
-            let Looks::Phrase(mut places, slop) = self.phrase(&terms, 0, named)? else { return None };
-            places.push((at as i64, Test::Near(Near::prefix(last))));
-            self.tests += 1;
+        if let Some(query) = query.downcast_ref::<FieldQuery>() {
+            let whole = query.words.len() - usize::from(query.is_begun);
+            let Looks::Phrase(mut places, slop) =
+                self.phrase(&query.words[..whole], i64::from(query.slop), named)?
+            else {
+                return None;
+            };
+            for (at, begun) in &query.words[whole..] {
+                places.push((*at as i64, Test::Near(Near::prefix(begun.clone()))));
+                self.tests += 1;
+            }
             return Some(Looks::Phrase(places, slop));
         }
         if let Some(shingled) = query.downcast_ref::<ShingledWord>() {
@@ -380,6 +426,11 @@ impl<'a> Making<'a> {
             Wanted::Between { lower, upper, .. } => Test::Between(lower.clone(), upper.clone()),
         }
     }
+}
+
+/// Whether it is about words with a beginning.
+fn is_begun(test: &Test) -> bool {
+    matches!(test, Test::Near(near) if near.is_prefix())
 }
 
 /// A clause with nothing to mark, which is only kept if somebody may want to

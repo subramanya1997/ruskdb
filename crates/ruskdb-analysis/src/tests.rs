@@ -107,9 +107,65 @@ fn char_filters_keep_original_offsets() {
 
     // Highlighting needs the place in the text as it was written.
     let text = "a 1-1/2\" valve";
-    let tokens = r.analyzer("sizes").unwrap().words(text);
+    let tokens = r.analyzer("sizes").unwrap().words_in_place(text);
     let slices: Vec<&str> = tokens.iter().map(|t| &text[t.start..t.end]).collect();
     assert_eq!(slices, ["a", "1-1/2\"", "valve"]);
+}
+
+/// Where words are is told the same way as by `_analyze`, which counts in
+/// UTF-16 units.
+#[test]
+fn words_are_in_the_same_place_for_all() {
+    let r = registry(json!({
+        "char_filter": {
+            "letters": { "type": "mapping", "mappings": ["ph => f", "x =>", "ß => ss", "& => and", "😀 => smile"] },
+            "ends": { "type": "pattern_replace", "pattern": "ies\\b", "replacement": "y" }
+        },
+        "filter": { "parts": { "type": "word_delimiter_graph" } },
+        "analyzer": {
+            "marked_up": { "tokenizer": "standard", "char_filter": ["html_strip", "letters", "ends"] },
+            "parts": { "tokenizer": "whitespace", "char_filter": ["ends"], "filter": ["parts"] }
+        }
+    }));
+    let pieces = [
+        "Caf&eacute; ",
+        "r&eacute;sum&eacute; ",
+        "<b>bold</b> ",
+        "graph ",
+        "boxx ",
+        "part",
+        "ies ",
+        "straße ",
+        "😀 ",
+        "&#x1F600;b ",
+        "Fish &amp; Chips ",
+        "é",
+        "x",
+        " ",
+        "wi-fi ",
+        "PowerShot ",
+        "ha-ha ",
+        "parties-x2 ",
+    ];
+    let mut seed = 7u64;
+    for length in (0..60).chain([400, 401]) {
+        let text: String = (0..length)
+            .map(|_| {
+                seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                pieces[(seed >> 33) as usize % pieces.len()]
+            })
+            .collect();
+        for name in ["marked_up", "parts"] {
+            let analyzer = r.analyzer(name).unwrap();
+            let units = |at: usize| text[..at].encode_utf16().count();
+            let words = analyzer.words_in_place(&text).into_iter();
+            let words: Vec<_> = words.map(|word| (word.text, units(word.start), units(word.end))).collect();
+            let shown =
+                analyzer.analyze(std::slice::from_ref(&text), &Limits::default()).unwrap().tokens.into_iter();
+            let shown: Vec<_> = shown.map(|token| (token.text, token.start, token.end)).collect();
+            assert_eq!(words, shown, "{name}: {text}");
+        }
+    }
 }
 
 #[test]
@@ -262,6 +318,12 @@ fn an_index_keeps_parts_in_one_place() {
     let words = r.analyzer("a").unwrap().words("AB-12 end");
     let placed: Vec<(usize, &str)> = words.iter().map(|t| (t.position, t.text.as_str())).collect();
     assert_eq!(placed, [(0, "AB-12"), (0, "AB"), (0, "12"), (1, "end")]);
+    // Only who wants to know where they are is told of all of them.
+    let analyzer = r.analyzer("a").unwrap();
+    assert_eq!(analyzer.words("ha-ha").len(), 2);
+    let words = analyzer.words_in_place("ha-ha");
+    let places: Vec<_> = words.iter().map(|t| (t.position, t.text.as_str(), t.start..t.end)).collect();
+    assert_eq!(places, [(0, "ha-ha", 0..5), (0, "ha", 0..2), (0, "ha", 3..5)]);
     // Longer than a term may be.
     assert!(r.analyzer("keyword").unwrap().words(&"x".repeat(256)).is_empty());
     // An empty value is one word nevertheless.

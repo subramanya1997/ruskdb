@@ -41,12 +41,23 @@ pub(crate) type Few<T> = SmallVec<[T; 8]>;
 
 /// Matches in the order of the text.
 #[derive(Debug, Default)]
-pub(crate) struct Marks {
+pub(crate) struct Marks<'a> {
     pub list: Few<Mark>,
     /// How much more or less than others a match counts, by its key.
     pub weights: Few<f32>,
+    /// The words that the first keys stand for, and others by their keys.
+    pub words: &'a [String],
+    pub names: HashMap<&'a str, u32>,
     /// Where phrases are, if every word counts as itself.
     pub phrases: Vec<Together>,
+}
+
+impl Marks<'_> {
+    /// Every key that stands for one word.
+    pub fn each_word(&self, mut on: impl FnMut(&str, u32)) {
+        self.words.iter().zip(0..).for_each(|(word, key)| on(word, key));
+        self.names.iter().for_each(|(word, key)| on(word, *key));
+    }
 }
 
 /// Words that were found as a phrase.
@@ -126,6 +137,7 @@ pub(crate) struct Granted {
 /// Says of a query whether the document matches it.
 pub(crate) type Holds<'a> = dyn FnMut(&Arc<dyn Query>) -> Result<bool> + 'a;
 
+#[derive(Clone)]
 enum Test {
     /// The word with this number.
     Is(u32),
@@ -171,6 +183,11 @@ struct Several {
     not: Vec<Arc<dyn Query>>,
     /// Whether the document is known to match.
     known: bool,
+    /// Whether what one of `any` finds counts beside what others do.
+    apart: bool,
+    /// Whether several of `any` may look for the same words, which count once
+    /// if one of these clauses is enough.
+    is_mixed: bool,
 }
 
 /// Every word that is looked for as it is, with its number.
@@ -239,25 +256,25 @@ impl Sought {
     }
 
     /// The matches in the words of a field, which are in order.
-    pub fn find<'a>(
+    pub fn find<'a, 'h>(
         &'a self,
         words: &'a [Span],
-        budget: &'a Budget,
-        holds: &'a mut Holds<'a>,
-    ) -> Result<Marks> {
+        budget: &'h Budget,
+        holds: &'h mut Holds<'h>,
+    ) -> Result<Marks<'a>> {
         budget.charge(self.tests as u64 * words.len() as u64)?;
         let mut finding = Finding::new(self, words, budget, holds);
         match self.how {
             How::Whole => drop(finding.look(&self.root, false)?),
             How::Parts | How::Words => finding.look_everywhere(&self.root)?,
         }
-        let Finding { mut marks, weights, phrases, .. } = finding;
+        let Finding { mut marks, weights, names, phrases, .. } = finding;
         marks.sort_unstable();
         // What several clauses find counts for each of them.
         if self.how != How::Whole {
             marks.dedup();
         }
-        Ok(Marks { list: marks, weights, phrases })
+        Ok(Marks { list: marks, weights, words: &self.numbers.list, names, phrases })
     }
 
     /// The longest runs of words that match, none of which overlap. Words
@@ -336,7 +353,40 @@ impl Sought {
     }
 }
 
+impl Several {
+    /// Whether it is nothing but clauses of which one has to match, which are
+    /// then as good as clauses of what this is one of.
+    fn is_choice(&self) -> bool {
+        self.least <= 1
+            && !self.apart
+            && self.all.is_empty()
+            && self.also.is_empty()
+            && self.or.is_empty()
+            && self.not.is_empty()
+    }
+
+    fn may_repeat(&self) -> bool {
+        let of_words = || self.any.iter().filter(|node| node.is_of_words());
+        let is_exact = |node: &Node| matches!(node, Node::Leaf(Leaf { looks: Looks::Word(Test::Is(_)), .. }));
+        self.least <= 1 && !self.apart && of_words().count() > 1 && !of_words().all(is_exact)
+    }
+}
+
 impl Node {
+    /// Whether it looks for single words, each of which counts once for all
+    /// that look for it.
+    fn is_of_words(&self) -> bool {
+        match self {
+            Self::Leaf(Leaf { looks: Looks::Word(test), .. }) => match test {
+                Test::Is(_) => true,
+                Test::Near(near) => !near.is_prefix(),
+                _ => false,
+            },
+            Self::Several(several) => several.is_choice() && several.any.iter().all(Self::is_of_words),
+            _ => false,
+        }
+    }
+
     /// Whether one of these looks for the same word.
     fn is_among(&self, others: &[Node]) -> bool {
         let word = |node: &Node| match node {

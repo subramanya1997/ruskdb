@@ -550,7 +550,9 @@ are analyzed again. What to look for is read from the built query
 - `plain` marks every word by itself and cuts after so many characters.
 - `fvh` puts the matches in the middle of a fragment. It is refused for
   fields without `term_vector: with_positions_offsets`. The option stores
-  nothing here, but clients rely on being told.
+  nothing here, but clients rely on being told. A fragment ends with its own
+  value. In Elasticsearch it goes on into the next one if a better fragment
+  of a later value was written before it.
 
 The rules for sentences and words are those of Java, which Elasticsearch
 uses. A text is gone through once, from the front to the back, however many

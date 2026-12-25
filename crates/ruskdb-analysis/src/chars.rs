@@ -160,22 +160,16 @@ pub(crate) fn unescape(text: &str) -> Result<String> {
     Ok(out)
 }
 
-/// Runs the filters in order. With the result comes, when asked for and
-/// when anything was replaced, the byte of the original text each byte of
-/// the result came from.
+/// Runs the filters in order.
 pub(crate) fn apply<'a, 'f>(
     filters: impl IntoIterator<Item = &'f Named<CharFilter>>,
     text: &'a str,
-    want_origin: bool,
-) -> (Cow<'a, str>, Option<Vec<usize>>) {
+) -> Cow<'a, str> {
     let mut current = Cow::Borrowed(text);
-    let mut origin: Option<Vec<usize>> = None;
     for filter in filters {
         let mut out = String::new();
-        let mut map: Vec<usize> = Vec::new();
         let mut copied = 0;
         let mut changed = false;
-        let source = |i: usize| origin.as_ref().map_or(i, |o| o[i]);
         filter.part.replacements(&current, &mut |range, replacement| {
             if range.start < copied {
                 return;
@@ -186,23 +180,14 @@ pub(crate) fn apply<'a, 'f>(
             }
             out.push_str(&current[copied..range.start]);
             out.push_str(replacement);
-            if want_origin {
-                map.extend((copied..range.start).map(source));
-                // Every byte of the replacement points at where the match began.
-                map.extend(std::iter::repeat_n(source(range.start), replacement.len()));
-            }
             copied = range.end;
         });
         if changed {
             out.push_str(&current[copied..]);
-            if want_origin {
-                map.extend((copied..current.len()).map(source));
-                origin = Some(map);
-            }
             current = Cow::Owned(out);
         }
     }
-    (current, origin)
+    current
 }
 
 /// How places in a filtered text relate to the text before, as Lucene
@@ -223,9 +208,11 @@ impl Offsets {
     }
 }
 
-/// Runs one filter and keeps track of the offsets.
-pub(crate) fn apply_traced(filter: &CharFilter, text: &str) -> (String, Offsets) {
-    let mut out = String::with_capacity(text.len());
+/// Runs one filter and keeps track of the offsets. `None` if it changes
+/// nothing.
+pub(crate) fn apply_traced(filter: &CharFilter, text: &str) -> Option<(String, Offsets)> {
+    let mut out = String::new();
+    let mut changed = false;
     let mut shifts: Vec<(usize, isize)> = Vec::new();
     // Length of the output so far, in UTF-16 units.
     let mut length = 0;
@@ -234,6 +221,10 @@ pub(crate) fn apply_traced(filter: &CharFilter, text: &str) -> (String, Offsets)
     filter.replacements(text, &mut |range, replacement| {
         if range.start < copied {
             return;
+        }
+        if !changed {
+            out.reserve(text.len());
+            changed = true;
         }
         let kept = &text[copied..range.start];
         out.push_str(kept);
@@ -252,5 +243,5 @@ pub(crate) fn apply_traced(filter: &CharFilter, text: &str) -> (String, Offsets)
         copied = range.end;
     });
     out.push_str(&text[copied..]);
-    (out, Offsets { shifts })
+    changed.then_some((out, Offsets { shifts }))
 }
