@@ -478,9 +478,7 @@ pub(super) fn source(value: &Value) -> Result<(bool, Option<SourceFilter>)> {
         Value::Bool(include) => Ok((*include, None)),
         Value::Null => Err(unknown_key("_source", value)),
         other => {
-            // Where fields are named, a flag may be given as text.
-            let mut filter = SourceFilter::from_json(other)?;
-            filter.includes.retain(|name| !name.is_empty());
+            let filter = SourceFilter::from_json(other)?;
             Ok((true, Some(filter).filter(|f| f.chooses() || f.exclude_vectors.is_some())))
         }
     }

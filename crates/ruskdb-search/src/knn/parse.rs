@@ -315,7 +315,8 @@ fn looks_up(clause: &str, body: &Value) -> bool {
         && body.get("query_vector").is_none()
 }
 
-/// Whether [`lookups`] would find any.
+/// Whether a query, or the body of a search, takes a vector from a document.
+/// That may be one of an index the search is not about.
 pub(crate) fn asks_lookup(dsl: &Value) -> bool {
     match dsl {
         Value::Object(object) => object.iter().any(|(key, body)| match body {

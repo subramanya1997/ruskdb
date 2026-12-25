@@ -139,8 +139,11 @@ impl Highlighter {
             _ => ToMark { query: Box::new(AllQuery), has_vectors: false },
         };
         query.has_vectors |= beside_vectors;
-        let of_words: HashSet<Field> =
-            mapper.all().iter().filter(|field| is_words(field)).map(|field| field.field).collect();
+        let of_words: HashSet<Field> = mapper
+            .all()
+            .filter(|field| is_words(field) && field.runtime.is_none())
+            .map(|field| field.field)
+            .collect();
         let most = ctx.number_setting("highlight.max_number_of_fragments", MAX_FRAGMENTS);
         let mut fields: Vec<Planned> = Vec::new();
         let mut places: HashMap<&str, usize> = HashMap::new();
@@ -177,6 +180,11 @@ impl Highlighter {
         }
         let limit = ctx.number_setting("highlight.max_analyzed_offset", MAX_ANALYZED);
         Ok(Self { fields, limit: usize::try_from(limit).unwrap_or(usize::MAX), budget })
+    }
+
+    /// The fields that may be shown.
+    pub fn fields(&self) -> impl Iterator<Item = &MappedField> {
+        self.fields.iter().filter(|planned| planned.style.is_ok()).map(|planned| &planned.field)
     }
 
     /// `{"field": ["fragment", ...]}` for the fields that matched. `holds`
@@ -414,7 +422,8 @@ impl Text<'_> {
         let end = if ahead < text.len() { text.char_indices().find_map(space) } else { None };
         let mut words = self.ctx.builder.spans_of_index(field, None, &text[..end.unwrap_or(text.len())]);
         words.retain(|Span { range, .. }| {
-            range.start < range.end
+            // An empty value may be a word.
+            (range.start < range.end || text.is_empty())
                 && range.start <= last
                 && text.is_char_boundary(range.start)
                 && text.is_char_boundary(range.end)
@@ -493,10 +502,12 @@ impl Text<'_> {
         }
         let mut cuts: SmallVec<[Cuts<'_>; 1]> = SmallVec::new();
         let (mut rest, mut base, mut before) = (&mut marks[..], 0, 0);
-        for given in self.values {
+        for (number, given) in self.values.iter().enumerate() {
             let text = &*given.shown;
             let end = base + text.len();
-            let (own, others) = rest.split_at_mut(rest.partition_point(|mark| mark.start < end));
+            // Empty values are marked too, except for the last one.
+            let next = if number + 1 < self.values.len() { end + 1 } else { end };
+            let (own, others) = rest.split_at_mut(rest.partition_point(|mark| mark.start < next));
             rest = others;
             for mark in &mut *own {
                 mark.start -= base;

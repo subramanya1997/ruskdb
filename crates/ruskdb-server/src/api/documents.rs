@@ -11,7 +11,9 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use futures::StreamExt;
 use ruskdb_common::{Error, Problem, Routing, java_text};
-use ruskdb_ingest::{Action, DocInput, ItemResult, MAX_RETURNED_BYTES, Outcome, PRIMARY_TERM, Upsert};
+use ruskdb_ingest::{
+    Action, DocInput, Finished, ItemResult, MAX_RETURNED_BYTES, Outcome, PRIMARY_TERM, Unfinished, Upsert,
+};
 use ruskdb_search::{Hit, Returned, SourceFilter};
 use serde::{Serialize, Serializer};
 use serde_json::value::RawValue;
@@ -85,7 +87,10 @@ impl Source {
 
     /// What the parameters of a URL ask for, if they say anything about it.
     pub(super) fn from_params(params: &Params) -> Result<Option<Self>, Error> {
-        let names = |names: &String| names.split(',').map(|name| name.trim().to_string()).collect();
+        let names = |names: &String| {
+            let names = names.split(',').map(str::trim).filter(|name| !name.is_empty());
+            names.map(str::to_owned).collect()
+        };
         let (all, includes, excludes) =
             (params.get("_source"), params.get("_source_includes"), params.get("_source_excludes"));
         let exclude_vectors = params.get("_source_exclude_vectors");
@@ -102,6 +107,7 @@ impl Source {
             includes: includes.or(named).map(names).unwrap_or_default(),
             excludes: excludes.map(names).unwrap_or_default(),
             exclude_vectors,
+            ..SourceFilter::default()
         };
         Ok(Some(if filter == SourceFilter::default() { Self::Whole } else { Self::Fields(filter) }))
     }
@@ -802,47 +808,90 @@ async fn write(
         require_alias: strict_flag(params, "require_alias")?.unwrap_or(false),
         require_data_stream: strict_flag(params, "require_data_stream")?.unwrap_or(false),
     };
-    let (index, mut input) = match through_pipelines(node, index, pipeline, input).await? {
-        Arrived { end: End::Fail(error), .. } => return Err(error.into()),
-        Arrived { end: End::Drop, name, input, .. } => {
-            let dropped = Written::dropped(name, input.id, &input.action);
-            return Ok((StatusCode::OK, Json(dropped)).into_response());
-        }
-        Arrived { name, input, .. } => (name, input),
+    let telling = |index: &str| Telling::of(node, index, forced_refresh);
+    // What an update leaves goes through pipelines once that is known.
+    let mut finishing = None;
+    if let Action::Update(update) = &mut input.action {
+        finishing = node.finish_updates(&index).await?;
+        update.finish = finishing.as_ref().map(|finishing| finishing.finish.clone());
+    }
+    let mut left = match carry_out(node, may_create, index.clone(), pipeline, goal, input).await? {
+        Left::Dropped(dropped) => return Ok((StatusCode::OK, Json(dropped)).into_response()),
+        Left::Written(index, item) => (index, item),
     };
+    // The answer has what the update has made of the document, and not what
+    // the pipelines have made of that.
+    let finished = finishing.and_then(|finishing| finishing.last());
+    if let Some((Unfinished { id, routing, raw, replaces }, finished)) = finished {
+        match (finished, left.1.outcome) {
+            (Finished::Nothing, Outcome::Unchanged | Outcome::Declined) => {
+                let action = if replaces { Action::Index } else { Action::Create };
+                let mut dropped = Written::dropped(left.0, Some(id), &action);
+                dropped.get = source.of(raw)?.map(|source| Updated {
+                    found: true,
+                    source: Some(source),
+                    ..Updated::default()
+                });
+                return Ok((StatusCode::OK, Json(dropped)).into_response());
+            }
+            (Finished::Elsewhere, Outcome::Declined) => {
+                let source = source.is_wanted().then(|| raw.clone());
+                let input =
+                    DocInput { id: Some(id), routing, raw, action: Action::Create, ..DocInput::default() };
+                match carry_out(node, may_create, index, None, goal, input).await? {
+                    Left::Dropped(dropped) => return Ok((StatusCode::OK, Json(dropped)).into_response()),
+                    Left::Written(index, item) => left = (index, ItemResult { source, ..item }),
+                }
+            }
+            (_, _) => left.1.source = left.1.source.map(|_| raw),
+        }
+    }
+    let (index, item) = left;
+    let telling = telling(&index);
+    let (status, written) = Written::new(index, item, source, telling)?;
+    Ok((status, Json(written)).into_response())
+}
+
+/// What a single operation leaves.
+enum Left {
+    /// Nothing, as a pipeline has dropped it.
+    Dropped(Written),
+    /// In which index, and what.
+    Written(String, ItemResult),
+}
+
+/// Takes an operation through the pipelines that the request names, or that
+/// the index has, and to the index that it is for then.
+async fn carry_out(
+    node: &Node,
+    may_create: MayCreate,
+    name: String,
+    asked: Option<&str>,
+    goal: Goal,
+    input: DocInput,
+) -> Result<Left, Error> {
+    let plan = match &input.action {
+        Action::Delete | Action::Update(_) => Plan::default(),
+        Action::Index | Action::Create => node.own_pipelines(&name).await?.plan(asked, &input),
+    };
+    let mut arrived = node.through_pipelines(vec![Sent { name, input, plan }]).await?;
+    let Arrived { name, mut input, end, .. } =
+        arrived.pop().ok_or_else(|| Error::internal("a document was lost between pipelines"))?;
+    match end {
+        End::Fail(error) => return Err(error),
+        End::Drop => return Ok(Left::Dropped(Written::dropped(name, input.id, &input.action))),
+        End::Write => {}
+    }
     let creates = may_create.0 && matches!(input.action, Action::Create | Action::Index);
-    let to = node.index_to_write(&index, goal, creates).await?;
-    admit(&index, &to, &mut input)?;
+    let to = node.index_to_write(&name, goal, creates).await?;
+    admit(&name, &to, &mut input)?;
     let index = match node.times(&to).await? {
         Some(mut times) => times.index_for(&input).await?,
         None => to.index.into_owned(),
     };
     let mut items = node.write(&index, vec![input], may_create.0).await?;
     let item = items.pop().ok_or_else(|| Error::internal("ingest returned no result"))?;
-    let telling = Telling::of(node, &index, forced_refresh);
-    let (status, written) = Written::new(index, item, source, telling)?;
-    Ok((status, Json(written)).into_response())
-}
-
-/// Runs the pipelines that the request names, or that the index has. Those
-/// for an update have to wait until it is known what that makes of the
-/// document.
-async fn through_pipelines(
-    node: &Node,
-    name: String,
-    asked: Option<&str>,
-    mut input: DocInput,
-) -> Result<Arrived, Error> {
-    let plan = match &mut input.action {
-        Action::Delete => Plan::default(),
-        Action::Update(update) => {
-            update.finish = node.finish_updates(&name).await?;
-            Plan::default()
-        }
-        Action::Index | Action::Create => node.own_pipelines(&name).await?.plan(asked, &input),
-    };
-    let mut arrived = node.through_pipelines(vec![Sent { name, input, plan }]).await?;
-    arrived.pop().ok_or_else(|| Error::internal("a document was lost between pipelines"))
+    Ok(Left::Written(index, item))
 }
 
 /// Adds to an operation what the options of the request, looked up with

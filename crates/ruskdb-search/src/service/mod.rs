@@ -2,6 +2,7 @@
 
 mod capabilities;
 mod contexts;
+mod disk_usage;
 mod everywhere;
 mod failures;
 mod finish;
@@ -34,26 +35,28 @@ use ruskdb_split::{
     DeletedDocs, DocMapper, MappedField, SplitCache, SplitDirectory, SplitNumbers, Versions, read_error,
 };
 use ruskdb_storage::Storage;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use tantivy::schema::Schema;
 use tantivy::{Executor, Index, ReloadPolicy, Searcher};
 use tokio::sync::OnceCell;
 
 use self::everywhere::Everywhere;
-use crate::aggs;
+use crate::aggs::{self, MAX_BUCKETS};
 use crate::leaf::SplitStats;
 use crate::query::constants::asks_index_name;
+use crate::query::mishap::Mishap;
 use crate::query::{QueryBuilder, changes_with_time};
 use crate::ranking::SortValue;
-use crate::request::{SearchRequest, SourceFilter, StoredFields, TrackTotal};
+use crate::request::{RuntimeMappings, SearchRequest, SourceFilter, StoredFields, TrackTotal};
 use crate::response::{Hit, SearchResponse};
 use crate::restrict::IdHashes;
 use crate::suggest::Vocabulary;
 use crate::turn;
 
 pub use capabilities::FieldsAsked;
+pub use disk_usage::{DiskUsage, FieldUsage};
 pub use snapshot::Snapshot;
-pub use validate::Validated;
+pub use validate::{Validated, Validation};
 pub use vectors::{Given, VectorsAsked, WordFilter};
 pub use vocabulary::SuggestResponse;
 
@@ -114,9 +117,11 @@ impl Default for SearchConfig {
 }
 
 pub(crate) struct QueryContext {
-    /// Another one each time a mapping or a setting has changed.
-    pub number: u64,
-    pub config: IndexConfig,
+    /// Another one each time a mapping or a setting has changed. `None` if a
+    /// request brings fields of its own: what is found with them is not to be
+    /// kept for others.
+    pub number: Option<u64>,
+    pub config: Arc<IndexConfig>,
     pub builder: QueryBuilder,
     /// The fields whose values are copied to another, by that one.
     copies: BTreeMap<String, Vec<String>>,
@@ -141,7 +146,14 @@ impl QueryContext {
             Some(_) => long.map(|leaf| leaf.path).collect(),
             None => Vec::new(),
         };
-        Ok(Self { number, config: config.clone(), builder, copies, long_fields })
+        Ok(Self { number: Some(number), config: Arc::new(config.clone()), builder, copies, long_fields })
+    }
+
+    fn with_runtime(&self, definitions: &Map<String, Value>) -> Result<Self> {
+        let builder = self.builder.with_runtime(definitions)?;
+        let (config, copies, long_fields) =
+            (self.config.clone(), self.copies.clone(), self.long_fields.clone());
+        Ok(Self { number: None, config, builder, copies, long_fields })
     }
 
     /// A setting of the index that is a number, which may be given as text.
@@ -248,11 +260,12 @@ struct Inner {
     /// How far scrolls have come, and what has been closed, by the key of
     /// the context.
     contexts_seen: moka::sync::Cache<String, contexts::Remembered>,
-    metric_rules: OnceLock<MetricRules>,
+    metric_rules: OnceLock<Rule<MetricScripts>>,
+    bucket_rule: OnceLock<Rule<usize>>,
 }
 
-/// Finds out which scripts scripted metrics may have at the moment.
-pub type MetricRules = Box<dyn Fn() -> BoxFuture<'static, Result<MetricScripts>> + Send + Sync>;
+/// Finds out what a setting of the cluster is at the moment.
+pub type Rule<T> = Box<dyn Fn() -> BoxFuture<'static, Result<T>> + Send + Sync>;
 
 /// Which indexes a search is about: an expression, and how it is taken.
 #[derive(Debug, Clone, Copy)]
@@ -304,11 +317,19 @@ struct Moment<'a> {
     after: Option<&'a [SortValue]>,
     /// The splits of all indexes, where scores go by them together.
     everywhere: Option<&'a Everywhere<'a>>,
+    /// How many the answer may have.
+    most_buckets: usize,
 }
 
 impl Moment<'_> {
     fn begin() -> Self {
-        Self { started: Instant::now(), now: crate::query::now(), after: None, everywhere: None }
+        Self {
+            started: Instant::now(),
+            now: crate::query::now(),
+            after: None,
+            everywhere: None,
+            most_buckets: MAX_BUCKETS,
+        }
     }
 }
 
@@ -357,14 +378,21 @@ impl SearchService {
                 id_hashes: IdHashes::default(),
                 contexts_seen: contexts::Remembered::cache(),
                 metric_rules: OnceLock::new(),
+                bucket_rule: OnceLock::new(),
             }),
         }
     }
 
     /// Restricts the scripts of scripted metrics, for good. Without rules any
     /// may run.
-    pub fn restrict_metrics(&self, rules: MetricRules) {
+    pub fn restrict_metrics(&self, rules: Rule<MetricScripts>) {
         let _ = self.inner.metric_rules.set(rules);
+    }
+
+    /// Limits how many buckets an answer may have, for good. It never has
+    /// more than [`MAX_BUCKETS`].
+    pub fn limit_buckets(&self, rule: Rule<usize>) {
+        let _ = self.inner.bucket_rule.set(rule);
     }
 
     /// Drops every open split reader and every local split copy, so the
@@ -461,7 +489,7 @@ impl SearchService {
             if std::ptr::eq(seen.as_ptr(), Arc::as_ptr(manifest)) {
                 return Ok(ctx.clone());
             }
-            if ctx.config == manifest.config {
+            if *ctx.config == manifest.config {
                 *seen = Arc::downgrade(manifest);
                 return Ok(ctx.clone());
             }
@@ -469,6 +497,20 @@ impl SearchService {
         let ctx = Arc::new(QueryContext::new(&manifest.config)?);
         self.inner.contexts.lock().insert(name.clone(), (Arc::downgrade(manifest), ctx.clone()));
         Ok(ctx)
+    }
+
+    /// The same with the runtime fields that a request brings along.
+    async fn context_with(
+        &self,
+        manifest: &Arc<Manifest>,
+        runtime: Option<&RuntimeMappings>,
+    ) -> Result<Arc<QueryContext>> {
+        let ctx = self.context(manifest)?;
+        let Some(definitions) = runtime.cloned() else { return Ok(ctx) };
+        // Scripts take a while to compile.
+        let _turn = self.inner.slow_builds.acquire().await.map_err(Error::internal)?;
+        let made = tokio::task::spawn_blocking(move || ctx.with_runtime(&definitions));
+        made.await.map_err(join_err)?.map(Arc::new)
     }
 
     /// The open reader of a split, with every field of `schema`: one that was
@@ -609,6 +651,13 @@ impl SearchService {
         }))
     }
 
+    async fn most_buckets(&self, aggs: Option<&Arc<aggs::Request>>) -> Result<usize> {
+        match self.inner.bucket_rule.get() {
+            Some(rule) if aggs.is_some_and(|aggs| aggs.has_buckets) => Ok(rule().await?.min(MAX_BUCKETS)),
+            _ => Ok(MAX_BUCKETS),
+        }
+    }
+
     /// The versions and sequence numbers in an open split of an index.
     async fn numbers(&self, index: &str, split: &OpenSplit) -> Result<Arc<SplitNumbers>> {
         let Numbers { first_seq_no, versions, opened } = &*split.numbers;
@@ -634,6 +683,17 @@ impl SearchService {
             .map_err(join_err)?
         };
         opened.get_or_try_init(open).await.cloned()
+    }
+
+    /// Lets scripts read the versions and sequence numbers in a split, if any
+    /// is going to.
+    async fn number_scripts(&self, ctx: &QueryContext, mishap: &Mishap, split: &OpenSplit) -> Result<()> {
+        if mishap.asks_numbers() {
+            let fields = ctx.builder.fields();
+            let numbers = self.numbers(&fields.index, split).await?;
+            fields.numbers.learn(split.searcher.segment_readers(), &numbers);
+        }
+        Ok(())
     }
 
     pub async fn count(&self, scope: impl Into<Scope<'_>>, query: Option<serde_json::Value>) -> Result<u64> {
@@ -744,8 +804,9 @@ impl SearchService {
         let aggs = aggs.as_ref();
         self.settled(scope, || async {
             let moment = Moment::begin();
-            let parts = self.parts(scope).await?;
-            self.search_with(&parts, request, aggs, moment).await
+            // Both may have to ask the bucket.
+            let (parts, most_buckets) = tokio::try_join!(self.parts(scope), self.most_buckets(aggs))?;
+            self.search_with(&parts, request, aggs, Moment { most_buckets, ..moment }).await
         })
         .await
     }
@@ -759,6 +820,13 @@ impl SearchService {
         }
         let mut boosts: Vec<(String, f32)> = Vec::new();
         for (name, boost) in &request.indices_boost {
+            // `ignore_unavailable` does not excuse this.
+            if in_another_cluster(name) {
+                return Err(Error::invalid(format!(
+                    "Cross-cluster calls are not supported in this context but remote indices were \
+                     requested: [{name}]"
+                )));
+            }
             for target in self.resolve(Scope { expression: name, expand }).await? {
                 // Also tells of a name that nothing has.
                 let staleness = self.inner.config.manifest_staleness;
@@ -828,3 +896,10 @@ impl SearchService {
 
 /// Times the reader of a split is opened again because the mapping has grown.
 const MAX_REOPENINGS: usize = 8;
+
+/// Whether `name` is `cluster:index`. In `index::part` and in names with
+/// dates, colons mean something else.
+fn in_another_cluster(name: &str) -> bool {
+    let split = name.split_once(':').filter(|_| !name.contains('<'));
+    split.is_some_and(|(cluster, rest)| !cluster.is_empty() && !rest.starts_with(':'))
+}

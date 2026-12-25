@@ -119,7 +119,7 @@ fn source_filters() {
     assert_eq!(keep(json!(["a.b"])), r#"{"a":[{"b":1.10}]}"#);
     let spec = json!({ "includes": ["include"], "excludes": ["*.field2"] });
     assert_eq!(keep(spec), r#"{"include":{"field1":1}}"#);
-    assert_eq!(keep(json!({ "excludes": ["a.c", "include"] })), r#"{"a":[{"b":1.10},{}],"z":[1]}"#);
+    assert_eq!(keep(json!({ "excludes": ["a.c", "include"] })), r#"{"a":[{"b":1.10}],"z":[1]}"#);
     assert_eq!(keep(json!({ "excludes": ["zz"] })), doc, "as it was written");
 
     // A star stands for one name, but for any part of a path if something

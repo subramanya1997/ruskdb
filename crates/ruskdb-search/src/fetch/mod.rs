@@ -6,13 +6,14 @@ mod features;
 mod fields;
 mod vectors;
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use ruskdb_common::{DOC_COUNT, Error, KeptSource, MODE_FIELD, Problem, Result};
 use ruskdb_script::Context;
 use ruskdb_split::{DocNumbers, SplitNumbers, read_error};
 use serde_json::value::RawValue;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use tantivy::query::{EnableScoring, Explanation, Query, Scorer};
 use tantivy::schema::{Schema, Value as _};
 use tantivy::{DocAddress, DocId, TantivyDocument};
@@ -73,6 +74,8 @@ pub(crate) struct Fetcher {
     named: Vec<(String, Box<dyn Query>)>,
     named_scores: bool,
     highlighter: Option<Highlighter>,
+    /// The fields to highlight whose values a script makes.
+    marked: Vec<ColumnAsked>,
     /// Told what goes wrong with a hit, which fails its index only.
     mishap: Mishap,
     /// Measures the steps, if somebody wants to know.
@@ -120,7 +123,7 @@ impl Fetcher {
         let scripts = scripts.collect::<Result<_>>()?;
         let mut columns: Vec<ColumnAsked> = Vec::new();
         for asked in &request.docvalue_fields {
-            columns.extend(ColumnAsked::resolve(asked, ctx, index)?);
+            columns.extend(ColumnAsked::resolve(asked, ctx, index, occasion)?);
         }
         let builder = &ctx.builder;
         let chooses = request.source_filter.as_ref().is_some_and(SourceFilter::chooses);
@@ -129,10 +132,23 @@ impl Fetcher {
                 "unable to fetch fields from _source field: _source is disabled in the mappings for index [{index}]"
             )));
         }
+        let highlighter = match &request.highlight {
+            Some(spec) => {
+                let query = request.query.as_ref();
+                Some(Highlighter::new(ctx, spec, query, !request.knn.is_empty(), occasion)?)
+            }
+            None => None,
+        };
+        let marked = highlighter.iter().flat_map(Highlighter::fields);
+        let marked = marked.filter(|field| field.runtime.is_some() || field.script.is_some());
+        let marked =
+            marked.map(|field| ColumnAsked::made(field, None, ctx, occasion)).collect::<Result<_>>()?;
         // Of clauses with the same name the last one counts.
         named.reverse();
         named.sort_by(|a, b| a.0.cmp(&b.0));
         named.dedup_by(|a, b| a.0 == b.0);
+        let count = named.len();
+        named.sort_by_key(|(name, _)| place_of_name(name, count));
         let (vectors, filter) = VectorPlan::resolve(request, ctx)?;
         Ok(Self {
             ctx: ctx.clone(),
@@ -141,7 +157,7 @@ impl Fetcher {
             with_id: request.stored_fields != Some(StoredFields::None) || !request.script_fields.is_empty(),
             with_source: request.returns_source(),
             filter,
-            fields: FieldPlan::resolve(&request.fields, ctx)?,
+            fields: FieldPlan::resolve(&request.fields, ctx, occasion)?,
             stored: StoredPlan::resolve(request.stored_fields.as_ref(), ctx)?,
             reshapes: request.force_synthetic_source
                 && *builder.mapper().kept_source() != KeptSource::Synthetic,
@@ -154,13 +170,8 @@ impl Fetcher {
             explain,
             named,
             named_scores: request.named_scores,
-            highlighter: match &request.highlight {
-                Some(spec) => {
-                    let query = request.query.as_ref();
-                    Some(Highlighter::new(ctx, spec, query, !request.knn.is_empty(), occasion)?)
-                }
-                None => None,
-            },
+            highlighter,
+            marked,
             mishap: occasion.mishap.clone(),
             clock: request.profile.then(Clock::default),
         })
@@ -172,6 +183,10 @@ impl Fetcher {
 
     pub fn index(&self) -> &str {
         &self.index
+    }
+
+    pub fn ctx(&self) -> &QueryContext {
+        &self.ctx
     }
 
     /// Whether versions or sequence numbers are wanted, which are read apart
@@ -220,8 +235,22 @@ impl Fetcher {
             score: candidate.score,
             ..Hit::default()
         };
+        let vector = |name: &str| opened.vector(split.searcher(), segment, name, doc);
+        let source = self.vectors.put_back(mapper, &stored, vector)?;
+        let made = self.marked.iter().map(|field| {
+            let values = self.timed(Step::Highlight, || opened.show(segment, field, doc, None))?;
+            Ok((field.name.clone(), values))
+        });
+        let made = made.collect::<Result<HashMap<_, _>>>()?;
         let mut holds = |query: &Arc<dyn Query>| opened.holds(query, split.searcher(), address);
-        self.read_source(mapper.source_of(&stored), mapper.held_apart(&stored), doc, &mut holds, &mut hit)?;
+        let apart = mapper.held_apart(&stored);
+        self.read_source(source.as_deref(), apart, made, doc, &mut holds, &mut hit)?;
+        for field in &self.fields.computed {
+            let values = self.timed(Step::Fields, || opened.show(segment, field, doc, None))?;
+            if !values.is_empty() {
+                hit.fields.insert(field.name.clone(), values.into());
+            }
+        }
         // What `fields` shows is not shown again as `docvalue_fields` would,
         // but values that are stored are followed by those.
         let from_source: Vec<String> = match self.columns.is_empty() {
@@ -339,7 +368,7 @@ impl Fetcher {
 
     fn name_clauses(&self, split: &SplitStats, hits: &mut [(&Candidate, &mut Hit)]) -> Result<()> {
         let scoring = EnableScoring::enabled_from_statistics_provider(split, split.searcher());
-        let mut matched: Vec<Map<String, Value>> = vec![Map::new(); hits.len()];
+        let mut matched: Vec<Vec<(String, Value)>> = vec![Vec::new(); hits.len()];
         for (name, query) in &self.named {
             let weight = query.weight(scoring).map_err(err)?;
             let mut open: Option<(u32, Box<dyn Scorer>)> = None;
@@ -351,13 +380,13 @@ impl Fetcher {
                 }
                 let Some((_, scorer)) = &mut open else { continue };
                 if scorer.doc() == doc || (scorer.doc() < doc && scorer.seek(doc) == doc) {
-                    matched.insert(name.clone(), single(scorer.score()));
+                    matched.push((name.clone(), single(scorer.score())));
                 }
             }
         }
         for ((_, hit), matched) in hits.iter_mut().zip(matched).filter(|(_, matched)| !matched.is_empty()) {
             hit.matched_queries = Some(match self.named_scores {
-                true => Value::Object(matched),
+                true => Value::Object(matched.into_iter().collect()),
                 false => matched.into_iter().map(|(name, _)| Value::from(name)).collect(),
             });
         }
@@ -365,11 +394,12 @@ impl Fetcher {
     }
 
     /// Fills in everything that comes from the source, or from the values
-    /// that are held `apart` from it.
+    /// that are held `apart` from it or `made` for highlighting.
     fn read_source(
         &self,
         raw: Option<&str>,
         apart: Option<&str>,
+        made: HashMap<String, Vec<Value>>,
         doc: DocId,
         holds: &mut Holds<'_>,
         hit: &mut Hit,
@@ -390,7 +420,7 @@ impl Fetcher {
         if !looks_into && filter.is_none() {
             return Ok(());
         }
-        let held = self.timed(Step::Source, || Held::new(raw, apart));
+        let held = self.timed(Step::Source, || Held::new(raw, apart).with(made));
         if let Some(highlighter) = &self.highlighter {
             let place = Place { index: &self.index, doc };
             let found = self.timed(Step::Highlight, || highlighter.highlight(&self.ctx, &held, place, holds));
@@ -412,6 +442,14 @@ impl Fetcher {
         }
         Ok(())
     }
+}
+
+/// Where the reference has a name among `count` others: the order of a hash
+/// table of Java, which clients see in the list of the clauses that match.
+fn place_of_name(name: &str, count: usize) -> u32 {
+    let places = (count * 4).div_ceil(3).next_power_of_two().max(16) as u32;
+    let hash = name.encode_utf16().fold(0u32, |hash, unit| hash.wrapping_mul(31).wrapping_add(unit.into()));
+    (hash ^ hash >> 16) & (places - 1)
 }
 
 /// Fills in what the scores of hits are made of.
@@ -436,6 +474,7 @@ pub(crate) fn explained(explanation: &Explanation, schema: &Schema) -> Result<Va
     fn shape(node: &Value, schema: &Schema) -> Value {
         let mut description = match node["description"].as_str().unwrap_or_default() {
             "AllQuery" => "*:*".to_string(),
+            "BooleanClause. sum of ..." => "sum of:".to_string(),
             description => with_names(description, schema),
         };
         for context in node["context"].as_array().into_iter().flatten().filter_map(Value::as_str) {

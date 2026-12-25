@@ -256,6 +256,9 @@ async fn aliases_and_patterns_can_be_boosted() {
     let body = json!({ "indices_boost": [{ "nix": 5 }] });
     assert_eq!(api.refused("/one/_search", body.clone()).await.0, 404);
     api.search("/one/_search?ignore_unavailable=true", body).await;
+    let body = json!({ "indices_boost": [{ "nix": 5 }, { "far:one": 2 }] });
+    let (status, reason) = api.refusal("POST", "/one/_search?ignore_unavailable=true", body).await;
+    assert!(status == 400 && reason.contains("remote indices were requested: [far:one]"), "{reason}");
 }
 
 #[tokio::test]
@@ -304,8 +307,9 @@ async fn hits_tell_how_they_came_about() {
     assert_eq!(hits(&answer).len(), 10);
     for hit in hits(&answer) {
         let n: usize = hit["_id"].as_str().unwrap().parse().unwrap();
-        let mut names = Vec::from_iter((n < 4).then_some("small"));
-        names.extend(["word", "x"].into_iter().take(if n > 0 { 2 } else { 1 }));
+        // As a hash table of Java has them.
+        let names = [("small", n < 4), ("x", n > 0), ("word", true)];
+        let names: Vec<&str> = names.into_iter().filter(|(_, fits)| *fits).map(|(name, _)| name).collect();
         assert_eq!(hit["matched_queries"], json!(names), "{n}");
         let (score, told) = (hit["_score"].as_f64().unwrap(), hit["_explanation"]["value"].as_f64().unwrap());
         assert!((score - told).abs() < 1e-5, "{n}: {score} {told}");
@@ -508,9 +512,10 @@ async fn scrolls_and_points_in_time() {
     assert_eq!(api.refusal("POST", "/_search", body).await.0, 404);
 
     // Indexes that can have nothing for a filter are left out.
-    api.index("b", json!({ "n": { "type": "long" } }), &[json!({ "n": 100 })]).await;
-    let filter = json!({ "index_filter": { "range": { "n": { "gte": 50 } } } });
-    let opened = api.ok("POST", "/a,b/_pit?keep_alive=1m", filter).await;
+    api.index("b", json!({ "at": { "type": "date" } }), &[json!({ "at": "2020" })]).await;
+    api.index("c", json!({ "at": { "type": "date" } }), &[json!({ "at": "2010" })]).await;
+    let filter = json!({ "index_filter": { "range": { "at": { "gte": "2015" } } } });
+    let opened = api.ok("POST", "/a,b,c/_pit?keep_alive=1m", filter).await;
     assert_eq!(opened["_shards"]["total"], 1);
 
     for (method, path, body, reason) in [
@@ -580,11 +585,35 @@ async fn queries_are_looked_at_without_running_them() {
 }
 
 #[tokio::test]
+async fn fields_found_by_a_pattern_and_those_without_a_mapping() {
+    let api = Api::new();
+    let properties = json!({ "word": { "type": "keyword" }, "off": { "type": "object", "enabled": false } });
+    api.create("a", mapping(properties)).await;
+    api.fill("a", &[vec![json!({ "word": "x", "off": ["one", { "in": "two" }, [3, 4]] })]]).await;
+    // Of a list without a mapping, what is in lists within it comes first.
+    let every = json!({ "fields": [{ "field": "*", "include_unmapped": true }] });
+    let answer = api.search("/a/_search", every).await;
+    let expected = json!({ "word": ["x"], "off": [3, 4, "one"], "off.in": ["two"] });
+    assert_eq!(answer["hits"]["hits"][0]["fields"], expected);
+    for (field, reason) in [
+        (json!({ "field": "wo*", "format": "yyyy" }), "error fetching [word] which matched [wo*]: "),
+        (json!({ "field": "word", "format": "yyyy" }), "error fetching [word]: "),
+        (json!("_nested_path"), "error fetching [_nested_path]: Cannot fetch values for internal field"),
+    ] {
+        let (status, answer) = api.refused("/a/_search", json!({ "fields": [field] })).await;
+        let cause = answer["error"]["root_cause"][0]["reason"].as_str().unwrap();
+        assert!(status == 400 && cause.starts_with(reason), "{answer}");
+    }
+}
+
+#[tokio::test]
 async fn fields_and_what_can_be_done_with_them() {
     let api = Api::new();
     let properties = json!({
         "t": { "type": "text", "fields": { "raw": { "type": "keyword", "ignore_above": 3 } } },
-        "o": { "properties": { "n": { "type": "long" }, "none": { "type": "date" } } }
+        "o": { "properties": { "n": { "type": "date" }, "none": { "type": "date" } } },
+        "s": { "type": "keyword", "index": false, "doc_values": false, "store": true },
+        "v": { "type": "dense_vector", "dims": 1 },
     });
     api.index("a", properties, &[json!({ "t": "quick" }), json!({ "o": { "n": 5 } })]).await;
     api.index("b", json!({ "t": { "type": "keyword" } }), &[json!({ "t": "x" })]).await;
@@ -596,22 +625,126 @@ async fn fields_and_what_can_be_done_with_them() {
     assert_eq!(answer["fields"]["t"]["text"]["aggregatable"], false);
     assert_eq!(answer["fields"]["t"]["keyword"]["indices"], json!(["b"]));
     let answer = api.ok("POST", "/a/_field_caps?filters=-metadata", json!({ "fields": "*" })).await;
-    assert_eq!(names(&answer), ["o", "o.n", "o.none", "t", "t.raw"]);
-    let filled = "/a/_field_caps?fields=*&filters=-metadata&include_empty_fields=false";
-    assert_eq!(names(&api.ok("GET", filled, Value::Null).await), ["o", "o.n", "t"]);
+    assert_eq!(names(&answer), ["o", "o.n", "o.none", "s", "t", "t.raw", "v"]);
+    let filled = async |filters: &str| {
+        let path = format!("/a/_field_caps?fields=*&include_empty_fields=false&filters={filters}");
+        names(&api.ok("GET", &path, Value::Null).await)
+    };
+    assert_eq!(filled("-metadata").await, ["o", "o.n", "t"]);
+    // The word that is too long for `t.raw` was left out of it.
+    let of_all = ["_id", "_ignored", "_index", "_index_mode", "_seq_no", "_source", "_version"];
+    assert_eq!(filled("%2Bmetadata").await, of_all);
+    assert!(filled("-metadata,%2Bmetadata").await.is_empty());
+    // Of what an index has besides its fields, only what is there.
+    api.create("empty", json!({})).await;
+    let own = async |index: &str| {
+        let path = format!("/{index}/_field_caps?fields=_*&include_empty_fields=false");
+        names(&api.ok("GET", &path, Value::Null).await).join(" ")
+    };
+    assert_eq!(own("empty").await, "_index _index_mode");
+    assert_eq!(own("b").await, "_id _index _index_mode _seq_no _source _version");
     let filter = |from: Value| json!({ "index_filter": { "range": { "o.n": { "gte": from } } } });
     let of = |from: Value| api.ok("POST", "/a,b/_field_caps?fields=t", filter(from));
     assert_eq!(of(json!(5)).await["indices"], json!(["a"]));
     assert_eq!(of(json!(6)).await, json!({ "indices": [], "fields": {} }));
+    let made = json!({ "runtime_mappings": { "r": { "type": "long" } } });
+    let made = api.ok("POST", "/a/_field_caps?fields=r", made).await;
+    assert_eq!(made["fields"]["r"]["long"]["aggregatable"], true);
     for (path, body) in [
         ("/a/_field_caps", Value::Null),
         ("/a/_field_caps?fields=t", json!({ "fields": ["t"] })),
         ("/a/_field_caps?fields=t&filters=other", Value::Null),
         ("/a/_field_caps?fields=t", json!({ "index_filter": { "none": {} } })),
-        ("/a/_field_caps?fields=t", json!({ "runtime_mappings": { "r": { "type": "long" } } })),
+        ("/a/_field_caps?fields=t", json!({ "index_filter": "t" })),
+        ("/a/_field_caps?fields=t", json!({ "runtime_mappings": { "r": { "type": "text" } } })),
     ] {
         assert_eq!(api.refusal("POST", path, body).await.0, 400, "{path}");
     }
+    let more = json!({ "s": "x", "v": [1.0], "t": "long", "_doc_count": 2 });
+    api.ok("PUT", "/a/_doc/more?refresh=true", more).await;
+    assert_eq!(filled("-metadata").await, ["o", "o.n", "s", "t", "v"]);
+    assert_eq!(filled("%2Bmetadata").await, [&["_doc_count"], &of_all[..]].concat());
+}
+
+/// The answers are those of Elasticsearch 9.6.
+#[tokio::test]
+async fn a_query_in_the_url_is_for_requests_without_a_body() {
+    let api = Api::new();
+    api.index("a", json!({ "k": { "type": "keyword" } }), &[json!({ "k": "x" })]).await;
+    let all = || json!({ "query": { "match_all": {} } });
+    for path in ["/a/_count", "/a/_validate/query"] {
+        for body in [all(), json!({})] {
+            let (status, why) = api.refusal("POST", &format!("{path}?q=k:y&df=k"), body).await;
+            assert_eq!(status, 400);
+            assert_eq!(why, format!("request [{path}] contains unrecognized parameters: [df], [q]"));
+        }
+    }
+    assert_eq!(api.ok("GET", "/a/_count?q=k:y", Value::Null).await["count"], 0);
+    let path = "/a/_explain/0?q=k:y";
+    assert_eq!(api.ok("POST", path, all()).await["matched"], true);
+    assert_eq!(api.ok("GET", path, Value::Null).await["matched"], false);
+    assert!(api.refusal("POST", path, json!({})).await.1.contains("query is missing"));
+    // For a search it is the other way round.
+    assert_eq!(hits(&api.search("/a/_search?q=k:y", all()).await).len(), 0);
+}
+
+/// The answers are those of Elasticsearch 9.6.
+#[tokio::test]
+async fn numbers_from_columns_have_the_format_asked_for() {
+    let api = Api::new();
+    let properties = json!({
+        "n": { "type": "long" }, "u": { "type": "unsigned_long" }, "d": { "type": "double" },
+    });
+    let doc = json!({ "n": -9_007_199_254_740_993_i64, "u": u64::MAX, "d": -1234.5 });
+    api.index("a", properties, &[doc]).await;
+    let formatted = ["n", "u", "d"].map(|field| json!({ "field": field, "format": "$#,##0.00" }));
+    let found = api.search("/a/_search", json!({ "docvalue_fields": formatted })).await;
+    let expected = json!({ "n": ["-$9,007,199,254,740,993.00"], "u": [u64::MAX], "d": ["-$1,234.50"] });
+    assert_eq!(hits(&found)[0]["fields"], expected);
+}
+
+#[tokio::test]
+async fn text_that_asks_for_a_column_is_told_that_there_is_none() {
+    let api = Api::new();
+    api.index("a", json!({ "t": { "type": "text", "fielddata": true } }), &[json!({ "t": "x" })]).await;
+    let script = json!({ "s": { "script": { "source": "doc['t'].value" } } });
+    for body in [
+        json!({ "sort": ["t"] }),
+        json!({ "aggs": { "a": { "terms": { "field": "t" } } } }),
+        json!({ "script_fields": script }),
+    ] {
+        let (status, answer) = api.refused("/a/_search", body.clone()).await;
+        assert_eq!(status, 400, "{answer}");
+        assert!(
+            answer.to_string().contains("[fielddata] on the text field [t] is not supported yet"),
+            "{body}: {answer}"
+        );
+    }
+}
+
+/// Wherever something is highlighted, and nothing else calls the script.
+#[tokio::test]
+async fn a_query_to_highlight_may_call_a_stored_script() {
+    let api = Api::new();
+    let script = json!({ "lang": "painless", "source": "doc['n'].value > params.n" });
+    api.ok("PUT", "/_scripts/more", json!({ "script": script })).await;
+    let docs = [json!({ "t": "a fox", "n": 1 }), json!({ "t": "the fox", "n": 2 })];
+    api.index("a", json!({ "t": { "type": "text" }, "n": { "type": "long" } }), &docs).await;
+    let more = json!({ "script": { "script": { "id": "more", "params": { "n": 1 } } } });
+    let own = json!({ "bool": { "must": { "match": { "t": "fox" } }, "filter": more } });
+    let marked = |hit: &Value| hit["highlight"]["t"][0].clone();
+    let highlight = json!({ "fields": { "t": { "highlight_query": own } } });
+    let sort = json!(["n"]);
+    let found = api.search("/a/_search", json!({ "sort": sort, "highlight": highlight })).await;
+    let all: Vec<Value> = hits(&found).iter().map(marked).collect();
+    assert_eq!(all, [Value::Null, json!("the <em>fox</em>")]);
+    let inner = json!({ "name": "i", "highlight": highlight });
+    let collapse = json!({ "field": "n", "inner_hits": inner });
+    let found = api.search("/a/_search", json!({ "sort": sort, "collapse": collapse })).await;
+    assert_eq!(marked(&hits(&hits(&found)[1]["inner_hits"]["i"])[0]), all[1]);
+    let top = json!({ "top_hits": { "sort": sort, "highlight": highlight } });
+    let found = api.search("/a/_search", json!({ "size": 0, "aggs": { "a": top } })).await;
+    assert_eq!(marked(&hits(&found["aggregations"]["a"])[1]), all[1]);
 }
 
 /// What is suggested for each word or phrase of a section.
@@ -627,11 +760,18 @@ fn suggested(answer: &Value, section: &str) -> Vec<Vec<String>> {
 async fn with_phrases() -> Api {
     let api = Api::new();
     let analysis = json!({
-        "analyzer": { "pairs": { "tokenizer": "standard", "filter": ["lowercase", "pairs"] } },
-        "filter": { "pairs": { "type": "shingle", "min_shingle_size": 2, "max_shingle_size": 2 } },
+        "analyzer": {
+            "pairs": { "tokenizer": "standard", "filter": ["lowercase", "pairs"] },
+            "only_pairs": { "tokenizer": "standard", "filter": ["lowercase", "only_pairs"] },
+        },
+        "filter": {
+            "pairs": { "type": "shingle", "min_shingle_size": 2, "max_shingle_size": 2 },
+            "only_pairs": { "type": "shingle", "output_unigrams": false },
+        },
     });
-    let pairs = json!({ "type": "text", "analyzer": "pairs" });
-    let body = json!({ "type": "text", "fields": { "pairs": pairs } });
+    let joined = |analyzer: &str| json!({ "type": "text", "analyzer": analyzer });
+    let fields = json!({ "pairs": joined("pairs"), "only_pairs": joined("only_pairs") });
+    let body = json!({ "type": "text", "fields": fields });
     let settings = json!({
         "settings": { "analysis": analysis },
         "mappings": { "properties": { "body": body, "kind": { "type": "keyword" } } },
@@ -682,16 +822,27 @@ async fn phrases_are_corrected_by_what_words_stand_together() {
         options.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
         json!({ "suggest": { "text": "the brav knigth", "s": { "phrase": options } } })
     };
-    let answer = api.search("/castle/_search", phrase(json!({ "max_errors": 2 }))).await;
-    let best = &answer["suggest"]["s"][0]["options"][0];
-    assert_eq!(
-        (&best["text"], &best["highlighted"]),
-        (&json!("the brave knight"), &json!("the <brave knight>"))
-    );
+    // Half of the words may be wrong, unless told otherwise.
+    for more in [json!({}), json!({ "max_errors": 2 })] {
+        let answer = api.search("/castle/_search", phrase(more)).await;
+        let best = &answer["suggest"]["s"][0]["options"][0];
+        assert_eq!(
+            (&best["text"], &best["highlighted"]),
+            (&json!("the brave knight"), &json!("the <brave knight>"))
+        );
+    }
     // With one error at most, one of the words stays wrong.
-    let answer = api.search("/castle/_search", phrase(json!({}))).await;
+    let answer = api.search("/castle/_search", phrase(json!({ "max_errors": 1 }))).await;
     let found = suggested(&answer, "s").remove(0);
     assert!(found.iter().all(|text| text.contains("brav ") || text.contains("knigth")), "{found:?}");
+    // A field without single words takes them from where the similar ones
+    // come from.
+    let from = json!([{ "field": "body", "suggest_mode": "always", "min_word_length": 3 }]);
+    let only = json!({
+        "field": "body.only_pairs", "analyzer": "standard", "gram_size": 2, "direct_generator": from,
+    });
+    let answer = api.search("/castle/_search", phrase(only)).await;
+    assert_eq!(suggested(&answer, "s"), [["the brave knight", "the brave knigth"]]);
     let refused = api.refusal("POST", "/castle/_search", phrase(json!({ "collate": {} }))).await;
     assert_eq!(refused, (400, "[collate] of phrase suggestions is not supported yet".to_string()));
 }

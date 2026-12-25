@@ -8,6 +8,7 @@ use ruskdb_script::{Asked, Context, Given, Host, Metric};
 use serde_json::Value;
 use tantivy::SegmentReader;
 
+use super::computed::Chain;
 use super::host::Documents;
 use super::{Fields, Inner, Ready};
 use crate::query::Occasion;
@@ -54,8 +55,8 @@ impl MetricReady {
     /// The scripts on the documents of a segment, all on one thread.
     pub fn on(&self, segment: &SegmentReader) -> Metric {
         let Inner { fields, splits, mishap, .. } = &*self.map.0;
-        let host =
-            Documents::new(fields.clone(), Some(segment.clone()), splits.clone(), true, mishap.clone());
+        let (fields, segment, splits) = (fields.clone(), Some(segment.clone()), splits.clone());
+        let host = Documents::new(fields, segment, splits, true, mishap.clone(), Chain::default());
         let host: Rc<dyn Host> = Rc::new(host);
         Metric::new(
             self.init.as_ref().map(given),
@@ -63,7 +64,7 @@ impl MetricReady {
             given(&self.combine),
             &self.params,
             &host,
-            &self.mishap().flag(),
+            &self.mishap().as_stop(),
         )
     }
 }

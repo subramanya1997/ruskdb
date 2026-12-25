@@ -225,6 +225,12 @@ impl Aggregation for StatsAgg {
             _ => Stats::default(),
         };
         let format = &finishing.shape(agg).format;
+        if let (Want::Stats | Want::Extended, Format::Date(date), true) = (self.want, format, stats.count > 0)
+        {
+            for name in ["min", "max", "avg", "sum"] {
+                date.check(name, stats.number(name, self.sigma).unwrap_or(f64::NAN))?;
+            }
+        }
         let kind = self.want.name();
         Ok(match self.want {
             Want::Count => {
@@ -271,7 +277,7 @@ impl Bound for BoundStats {
     }
 
     fn collector(&self, segment: &Segment<'_>, _: Subs) -> Result<Box<dyn Collector>> {
-        let column = self.values.open(segment.reader)?;
+        let column = self.values.open(segment)?;
         let held = column.held();
         fn boxed<T: Tally + 'static>(
             column: Column,
@@ -535,7 +541,7 @@ impl<T: Tally> Collector for StatsCollector<T> {
         self.fetched.only_values = matches!(block.owners, Owners::All(_));
         // A set of strings has each once; numbers are a list.
         match held {
-            Held::Word | Held::Address => self.column.fetch_distinct(block.docs, &mut self.fetched),
+            Held::Word | Held::Address => self.column.fetch_kept(block.docs, &mut self.fetched),
             _ => self.column.fetch(block.docs, &mut self.fetched),
         }
         let fetched = &self.fetched;

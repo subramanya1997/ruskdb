@@ -19,8 +19,9 @@ use super::Building;
 use super::compound::combined;
 use super::constant::no_match;
 use super::functions::{FieldColumn, Numbers};
+use super::judged::COST;
 use super::options::{Minimum, Options, failed_to_create, illegal, on_shard, token, unreadable};
-use super::scripts::COST;
+use super::scripts::asks_script;
 use crate::scripts::{Ready, Run};
 
 /// Where it is said how many matches a document needs.
@@ -138,7 +139,11 @@ impl CoveringQuery {
     }
 
     pub fn asks_script(&self) -> bool {
-        matches!(self.least, Least::Script(_))
+        let is_asked = match &self.least {
+            Least::Field(field) => field.is_made(),
+            Least::Script(_) => true,
+        };
+        is_asked || self.each().any(asks_script)
     }
 }
 
@@ -168,11 +173,13 @@ impl CoveringWeight {
         let each = each.collect::<tantivy::Result<Vec<_>>>()?;
         let docs = each.iter().enumerate().map(|(n, scorer)| Reverse((scorer.doc(), n)));
         let queue = docs.filter(|Reverse((doc, _))| *doc != TERMINATED).collect();
+        let alive = || segment.alive_bitset().cloned();
         let least = match &self.least {
-            Least::Field(field) => LeastHere::Field(Numbers::on(field, segment)?, Vec::new()),
-            Least::Script(script) => {
-                LeastHere::Script(Box::new(script.on(segment)), segment.alive_bitset().cloned())
+            Least::Field(field) => {
+                let alive = if field.is_made() { alive() } else { None };
+                LeastHere::Field(Box::new(Numbers::on(field, segment)?), Vec::new(), alive)
             }
+            Least::Script(script) => LeastHere::Script(Box::new(script.on(segment)), alive()),
         };
         let (size, cost) = (
             each.iter().map(|scorer| scorer.size_hint()).max().unwrap_or(0),
@@ -218,7 +225,7 @@ impl Weight for CoveringWeight {
 }
 
 enum LeastHere {
-    Field(Numbers, Vec<f64>),
+    Field(Box<Numbers>, Vec<f64>, Option<AliveBitSet>),
     Script(Box<Run>, Option<AliveBitSet>),
 }
 
@@ -227,12 +234,14 @@ impl LeastHere {
     /// whatever it has.
     fn of(&mut self, doc: DocId) -> Option<usize> {
         let number = match self {
-            Self::Field(numbers, values) => {
+            // Nobody wants to hear what is wrong with deleted ones.
+            Self::Field(.., Some(alive)) | Self::Script(_, Some(alive)) if alive.is_deleted(doc) => {
+                return None;
+            }
+            Self::Field(numbers, values, _) => {
                 numbers.read(doc, values);
                 values.iter().copied().reduce(f64::min)?
             }
-            // Nobody wants to hear what is wrong with deleted ones.
-            Self::Script(_, Some(alive)) if alive.is_deleted(doc) => return None,
             Self::Script(run, _) => run.on(doc, |env| env.run_number()).flatten()?,
         };
         Some((number as usize).max(1))
@@ -371,10 +380,11 @@ impl DocSet for CoveringScorer {
     }
 
     fn cost(&self) -> u64 {
-        match self.inner.borrow().least {
-            LeastHere::Script(..) => self.cost.saturating_mul(COST),
-            LeastHere::Field(..) => self.cost,
-        }
+        let is_made = match &self.inner.borrow().least {
+            LeastHere::Field(numbers, ..) => numbers.are_made(),
+            LeastHere::Script(..) => true,
+        };
+        if is_made { self.cost.saturating_mul(COST) } else { self.cost }
     }
 }
 

@@ -7,7 +7,7 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use ruskdb_common::{FieldType, Kind, java_text};
-use ruskdb_geo::{Point, is_point_list, points_in};
+use ruskdb_geo::{Point, points_in};
 use serde_json::{Map, Number, Value, json};
 
 use crate::document::{Node, is_longer};
@@ -126,8 +126,9 @@ enum Slot<'v> {
     Given(Vec<&'v Value>),
     /// The values of a field that is mapped, one by one.
     Values(&'v Node, Vec<&'v Value>),
-    /// Points as they were given, each of which may be a list.
-    Points(Vec<&'v Value>),
+    /// What was given for the points of a field at each place, and whether it
+    /// is to stay as it was.
+    Points(&'v Node, Vec<&'v Value>, bool),
     /// The objects of a flattened field, or what is at a key of one.
     Flat(&'v Node, Vec<(Option<&'v str>, &'v Value)>),
 }
@@ -139,18 +140,21 @@ impl<'v> Object<'v> {
             Entry::Occupied(mut found) => match found.get_mut() {
                 Slot::Given(values)
                 | Slot::Values(_, values)
-                | Slot::Points(values)
+                | Slot::Points(_, values, _)
                 | Slot::Object(_, values) => values.push(value),
                 Slot::Flat(_, values) => values.push((None, value)),
             },
         }
     }
 
-    /// One of several points in the objects of a list.
-    fn give_point(&mut self, name: &str, point: &'v Value) {
-        match self.0.entry(name.to_string()) {
-            Entry::Vacant(free) => drop(free.insert(Slot::Points(vec![point]))),
-            Entry::Occupied(_) => self.give(name, point),
+    /// Something for the points of the field `name`.
+    fn give_points(&mut self, node: &'v Node, name: &str, value: &'v Value, kept: bool) {
+        match self.0.entry(name.to_string()).or_insert_with(|| Slot::Points(node, Vec::new(), false)) {
+            Slot::Points(_, values, is_kept) => {
+                values.push(value);
+                *is_kept |= kept;
+            }
+            _ => self.give(name, value),
         }
     }
 
@@ -160,7 +164,7 @@ impl<'v> Object<'v> {
             Slot::Flat(_, values) => values.push((key, value)),
             Slot::Given(values)
             | Slot::Values(_, values)
-            | Slot::Points(values)
+            | Slot::Points(_, values, _)
             | Slot::Object(_, values) => values.push(value),
         }
     }
@@ -221,30 +225,24 @@ impl<'v> Source<'v> {
 
     /// The value of a field or an object that is mapped.
     fn found(&self, node: &'v Node, name: &str, value: &'v Value, listed: bool, out: &mut Object<'v>) {
-        let among_others = listed;
         let listed = listed || value.is_array();
         let kept = node.keep == Keep::All || (node.keep == Keep::Arrays && listed);
         match value {
-            _ if node.point && among_others && !node.disabled && (kept || node.form == Form::Given) => {
-                let points = points_in(value).into_iter().filter(|point| !point.is_null());
-                points.for_each(|point| out.give_point(name, point));
-            }
+            _ if node.point && !node.disabled => out.give_points(node, name, value, kept),
             _ if node.disabled || kept => out.give(name, value),
             _ if node.leaf && node.form == Form::Given => {
                 if !value.is_null() {
                     out.give(name, value);
                 }
             }
-            Value::Array(items) if !(node.point && is_point_list(items)) => {
-                items.iter().for_each(|item| self.found(node, name, item, true, out))
-            }
+            Value::Array(items) => items.iter().for_each(|item| self.found(node, name, item, true, out)),
             value if node.flat => out.give_flat(node, name, None, value),
             value if node.leaf => match out.0.entry(name.to_string()) {
                 Entry::Vacant(free) => drop(free.insert(Slot::Values(node, vec![value]))),
                 Entry::Occupied(mut found) => match found.get_mut() {
                     Slot::Values(_, values)
                     | Slot::Given(values)
-                    | Slot::Points(values)
+                    | Slot::Points(_, values, _)
                     | Slot::Object(_, values) => {
                         values.push(value);
                     }
@@ -268,8 +266,7 @@ impl<'v> Source<'v> {
                     (object, false) => object.into_iter().chain(others.into_iter().cloned()).collect(),
                 },
                 Slot::Given(values) => as_given(values)?,
-                Slot::Points(mut values) if values.len() == 1 => values.pop()?.clone(),
-                Slot::Points(values) => values.into_iter().cloned().collect(),
+                Slot::Points(node, values, kept) => self.points(node, &values, kept)?,
                 Slot::Values(node, values) => self.values(node, values)?,
                 Slot::Flat(node, values) => self.flat(node, values)?,
             };
@@ -284,7 +281,7 @@ impl<'v> Source<'v> {
     /// one with a field ends, so these have to be there first.
     fn flat(&self, node: &'v Node, values: Vec<(Option<&'v str>, &'v Value)>) -> Option<Value> {
         let Form::Column { field, .. } = node.form else { return None };
-        let field = &self.mapper.all()[field];
+        let field = &self.mapper.fields[field];
         let mut words: BTreeMap<String, (Vec<String>, Vec<String>)> = BTreeMap::new();
         let mut own = Object::default();
         for (before, value) in values {
@@ -326,6 +323,47 @@ impl<'v> Source<'v> {
         (!out.is_empty()).then_some(Value::Object(out))
     }
 
+    /// What was given for points, so that it is read as the same points again,
+    /// and as nothing where it was none.
+    fn points(&self, node: &Node, given: &[&Value], kept: bool) -> Option<Value> {
+        let is_given = kept || node.form == Form::Given;
+        if let (true, [value]) = (is_given, given) {
+            return (kept || !value.is_null()).then(|| (*value).clone());
+        }
+        let mut fields = node.fields().map(|number| &self.mapper.fields[number]);
+        let field = fields.find(|field| !field.sub_field)?;
+        let (mut held, mut all) = (Vec::new(), Vec::new());
+        for value in given.iter().flat_map(|value| points_in(value)) {
+            match value.map(|value| (value, field.taken(value))) {
+                Ok((_, Ok(None))) => {}
+                Ok((_, Ok(Some(scalar)))) if !is_given => held.push(scalar),
+                Ok((value, Ok(Some(_)))) => all.push(among_others(value)),
+                Ok((value, Err(_))) | Err(value) => all.push(value.clone()),
+            }
+        }
+        if !is_given {
+            held.sort_by(|a, b| order(a).cmp(&order(b)));
+            all.sort_by_key(|value| (value.is_string(), value.is_string().then(|| java_text(value))));
+            all.splice(0..0, held.into_iter().filter_map(|scalar| shown(field, scalar)));
+        }
+        // A list that begins with a number would be one point.
+        if all.len() > 1 && all[0].is_number() {
+            match all.iter().position(|value| !value.is_number()) {
+                Some(other) => all[..=other].rotate_right(1),
+                None => all[0] = Value::Array(vec![all[0].take()]),
+            }
+        }
+        // As would a list that is on its own, or its items.
+        let is_open = |value: &Value| {
+            value.as_array().is_some_and(|items| items.is_empty() || !items.iter().all(Value::is_number))
+        };
+        match &all[..] {
+            [] => None,
+            [value] if !is_open(value) => all.pop(),
+            _ => Some(all.into()),
+        }
+    }
+
     fn values(&self, node: &Node, values: Vec<&Value>) -> Option<Value> {
         let text = |value: &Value| match value.as_f64().filter(|_| value.is_f64()) {
             Some(_) => self.written.number(value).map_or_else(|| java_text(value), str::to_owned),
@@ -333,7 +371,7 @@ impl<'v> Source<'v> {
         };
         let (mut held, mut left_out) = (Vec::new(), Vec::new());
         let (Form::Column { field, .. } | Form::Stored { field }) = node.form else { return None };
-        let field = &self.mapper.all()[field];
+        let field = &self.mapper.fields[field];
         for value in values {
             let is_text = matches!(field.field_type, FieldType::Keyword | FieldType::Text);
             let taken = match (value, is_text) {
@@ -369,6 +407,23 @@ impl<'v> Source<'v> {
             0 | 1 => all.pop(),
             _ => Some(all.into()),
         }
+    }
+}
+
+/// A point as it can be in a list with others, where one that is a list itself
+/// has to have numbers only.
+fn among_others(point: &Value) -> Value {
+    match point.as_array().map(Vec::as_slice) {
+        Some([lon, lat, height @ ..])
+            if point.as_array().is_some_and(|all| !all.iter().all(Value::is_number)) =>
+        {
+            let mut point = json!({ "lat": lat, "lon": lon });
+            if let [height] = height {
+                point["z"] = height.clone();
+            }
+            point
+        }
+        _ => point.clone(),
     }
 }
 
@@ -444,6 +499,7 @@ impl DocMapper {
 #[cfg(test)]
 mod tests {
     use ruskdb_common::{IndexConfig, Mapping};
+    use ruskdb_geo::{Rules, read_point};
     use serde_json::json;
 
     use super::*;
@@ -612,6 +668,113 @@ mod tests {
             rewrite(&mapping, None, r#"{"o":[{"p":[3,4]},{"p":"1,2"}]}"#),
             json!({ "o": { "p": [near(1.0, 2.0), near(4.0, 3.0)] } })
         );
+    }
+
+    /// The points in what is at `o.p`, and what is none, in no order.
+    fn points_of(document: &Value) -> (Vec<i64>, Vec<String>) {
+        let objects = match &document["o"] {
+            Value::Array(items) => items.iter().collect(),
+            object => vec![object],
+        };
+        let (mut points, mut others) = (Vec::new(), Vec::new());
+        for value in objects.into_iter().filter_map(|object| object.get("p")).flat_map(points_in) {
+            match value.map(|value| (value, read_point(value, Rules::default()))) {
+                Ok((Value::Null, _)) => {}
+                Ok((_, Ok(point))) => points.push(point.held()),
+                // A number that is no point may have got a list of its own.
+                Ok((value, Err(_))) | Err(value) => others.push(match value.as_array().map(Vec::as_slice) {
+                    Some([number @ Value::Number(_)]) => number.to_string(),
+                    _ => value.to_string(),
+                }),
+            }
+        }
+        points.sort_unstable();
+        others.sort_unstable();
+        (points, others)
+    }
+
+    /// A mapping with the points `o.p`.
+    fn with_points(options: &Value) -> Value {
+        let mut field = json!({ "type": "geo_point", "ignore_malformed": true });
+        field.as_object_mut().unwrap().extend(options.as_object().unwrap().clone());
+        json!({ "properties": { "o": { "properties": { "p": field } } } })
+    }
+
+    #[test]
+    fn what_is_written_for_points_is_read_as_the_same_points() {
+        let values = [
+            json!(5),
+            json!(-7.5),
+            json!("9,9"),
+            json!("no point"),
+            json!(null),
+            json!([]),
+            json!([[]]),
+            json!([5]),
+            json!([1, 2]),
+            json!([1, "2"]),
+            json!([1, "2", 3]),
+            json!(["-71.34", 41.12]),
+            json!([[1, "2"]]),
+            json!([[1, 2], [3, 4]]),
+            json!([["1", "2"], [3, 4]]),
+            json!([null, "x", 5]),
+            json!([true, 1, 2]),
+            json!({ "lat": 1 }),
+            json!({ "lat": 2, "lon": "1" }),
+        ];
+        let single = values.iter().map(|value| json!({ "p": value }));
+        let pairs = values.iter().flat_map(|a| values.iter().map(move |b| json!([{ "p": a }, { "p": b }])));
+        let documents: Vec<Value> = single.chain(pairs).map(|objects| json!({ "o": objects })).collect();
+        for options in [
+            json!({}),
+            json!({ "doc_values": false }),
+            json!({ "synthetic_source_keep": "all" }),
+            json!({ "synthetic_source_keep": "arrays" }),
+        ] {
+            let mapping = with_points(&options);
+            for document in &documents {
+                let once = rewrite(&mapping, None, &document.to_string());
+                assert_eq!(points_of(&once), points_of(document), "{options} {document} {once}");
+                let twice = rewrite(&mapping, None, &once.to_string());
+                assert_eq!(points_of(&twice), points_of(document), "{options} {document} {twice}");
+                // What was in a list may be on its own now, and is not kept then.
+                if options["synthetic_source_keep"] != "arrays" {
+                    assert_eq!(twice, once, "{options} {document}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn values_for_points_from_several_places_are_put_together() {
+        let point = |lat: f64, lon: f64| {
+            let point = Point::of_held(Point { lat, lon }.held());
+            json!({ "lat": point.lat, "lon": point.lon })
+        };
+        let given = json!({ "doc_values": false });
+        for (options, document, expected) in [
+            // Together these would be a point, which none of them is.
+            (&json!({}), json!({ "o": { "p": ["no point", 41.12] } }), json!(["no point", 41.12])),
+            (&json!({}), json!({ "o": [{ "p": 5 }, { "p": 6 }] }), json!([[5], 6])),
+            (&json!({}), json!({ "o": [{ "p": 5 }, { "p": "9,9" }] }), json!([point(9.0, 9.0), 5])),
+            (&given, json!({ "o": [{ "p": 5 }, { "p": "9,9" }] }), json!(["9,9", 5])),
+            // Each of these is one.
+            (&json!({}), json!({ "o.p": [1, 2], "o": { "p": 5 } }), json!([point(2.0, 1.0), 5])),
+            (
+                &given,
+                json!({ "o": [{ "p": [1, "2"] }, { "p": [[3, 4], "5,6"] }] }),
+                json!([{ "lat": "2", "lon": 1 }, [3, 4], "5,6"]),
+            ),
+        ] {
+            let once = rewrite(&with_points(options), None, &document.to_string());
+            assert_eq!(once, json!({ "o": { "p": expected } }), "{options} {document}");
+        }
+        for options in [given, json!({ "synthetic_source_keep": "all" })] {
+            let once = rewrite(&with_points(&options), None, r#"{"o.p":[1,2],"o":{"p":[3,4]}}"#);
+            let both = json!({ "o": { "p": [[1, 2], [3, 4]] } });
+            assert_eq!(points_of(&once), points_of(&both), "{options} {once}");
+        }
     }
 
     #[test]

@@ -13,6 +13,7 @@ use super::answer::{Answer, Answers, Finishing};
 use super::block::{Budget, Collector, Subs};
 use super::bucket::significant::Wanted;
 use super::doc_counts::DocCounts;
+use super::made::Sight;
 use super::meter::Meters;
 use super::options::{Options, closest, refused, token, unparsable};
 use super::partial::Partial;
@@ -56,6 +57,7 @@ pub(crate) struct Segment<'a> {
     /// Whether no other segment takes part in the request.
     pub alone: bool,
     pub budget: &'a Arc<Budget>,
+    pub sight: &'a Sight<'a>,
     pub meters: Option<&'a Arc<Meters>>,
     /// If some of its documents may stand for several.
     pub doc_counts: Option<&'a DocCounts>,
@@ -316,7 +318,7 @@ fn parse_one(
 }
 
 fn unknown(kind: &str) -> ruskdb_common::Error {
-    let hint = match closest(kind, super::registry::KINDS.iter().copied()) {
+    let hint = match closest(kind, super::registry::KINDS.iter().map(|(known, _)| *known)) {
         Some(meant) => format!(" did you mean [{meant}]?"),
         None => String::new(),
     };
@@ -345,12 +347,18 @@ impl Level {
         self.aggs
             .iter()
             .map(|agg| {
-                Ok(BoundAgg {
-                    number: agg.number,
-                    global: agg.what.is_global(),
-                    what: agg.what.bind(binding, agg)?,
-                    subs: agg.subs.bind(binding)?,
-                })
+                let bind = || {
+                    Ok(BoundAgg {
+                        number: agg.number,
+                        global: agg.what.is_global(),
+                        what: agg.what.bind(binding, agg)?,
+                        subs: agg.subs.bind(binding)?,
+                    })
+                };
+                match binding.meters {
+                    Some(meters) => meters.binding(agg.number, bind),
+                    None => bind(),
+                }
             })
             .collect()
     }

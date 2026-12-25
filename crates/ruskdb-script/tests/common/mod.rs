@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::path::PathBuf;
 
 use base64::Engine;
-use ruskdb_script::{Column, FieldKind, Host, Values};
+use ruskdb_script::{Column, FieldKind, Host, Refusal, Values};
 use serde_json::Value as Json;
 
 /// The test data is in the repository, but another directory can be named to
@@ -112,7 +112,7 @@ impl Host for Segment {
         Ok(place.map(|id| Column { id, kind: self.columns[id].1 }))
     }
 
-    fn read(&self, column: usize, _doc: u32, out: &mut Values) -> Result<(), String> {
+    fn read(&self, column: usize, _doc: u32, out: &mut Values) -> Result<(), Refusal> {
         let (_, kind, values) = &self.columns[column];
         let date = |value: &Json| {
             let text = value.as_str().unwrap();
@@ -142,7 +142,7 @@ impl Host for Segment {
                 FieldKind::DenseVector | FieldKind::ByteVector | FieldKind::BitVector => {
                     let numbers: Vec<f32> =
                         value.as_array().unwrap().iter().map(|v| v.as_f64().unwrap() as f32).collect();
-                    out.push_vector(&numbers);
+                    out.push_vector(&numbers, None);
                 }
                 _ => longs.push(value.as_i64().unwrap()),
             }

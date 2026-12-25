@@ -145,7 +145,7 @@ fn about(node: &Node, list: &str, describe: impl FnOnce() -> Result<Value>) -> R
 /// Parts of what there is to know about a node. For those with `false` there
 /// is nothing here to tell.
 const PARTS: &[(&str, bool)] = &[
-    ("aggregations", false),
+    ("aggregations", true),
     ("http", true),
     ("indices", false),
     ("ingest", true),
@@ -157,6 +157,11 @@ const PARTS: &[(&str, bool)] = &[
     ("thread_pool", true),
     ("transport", false),
 ];
+
+/// Those of Elasticsearch's modules whose work is done here too. Clients look
+/// for some of them.
+const MODULES: &[&str] =
+    &["aggregations", "analysis-common", "lang-expression", "lang-mustache", "lang-painless", "reindex"];
 
 fn describe(node: &Node, parts: &str, params: &Params) -> Value {
     let who = &node.identity;
@@ -207,9 +212,14 @@ fn describe(node: &Node, parts: &str, params: &Params) -> Value {
         let processors: Vec<Value> = ruskdb_pipeline::names().map(|name| json!({ "type": name })).collect();
         out["ingest"] = json!({ "processors": processors });
     }
+    if wants("aggregations") {
+        let kinds = ruskdb_search::aggregations();
+        out["aggregations"] = kinds.map(|(kind, types)| (kind, json!({ "types": types }))).collect();
+    }
     if wants("plugins") {
         out["plugins"] = json!([]);
-        out["modules"] = json!([]);
+        let module = |name: &&str| json!({ "name": name, "version": node.version() });
+        out["modules"] = MODULES.iter().map(module).collect();
     }
     if wants("_all") {
         out["total_indexing_buffer_in_bytes"] = node.config.ingest.writer_memory_bytes.into();

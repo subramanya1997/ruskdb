@@ -11,8 +11,8 @@ mod bucket;
 mod collect;
 mod column;
 mod compare;
-mod decimal;
 mod doc_counts;
+mod made;
 mod meter;
 mod metric;
 pub(crate) mod options;
@@ -25,6 +25,7 @@ mod slots;
 mod source;
 mod tree;
 mod value;
+mod valued;
 
 use std::sync::Arc;
 
@@ -32,6 +33,7 @@ use ruskdb_common::Result;
 use serde_json::Value;
 
 pub(crate) use answer::{Answers, Style};
+pub use block::MAX_BUCKETS;
 pub(crate) use block::check_buckets;
 pub(crate) use collect::{Bound, Collected, Place};
 pub(crate) use compare::{Comparison, Lookup};
@@ -40,6 +42,11 @@ pub(crate) use partial::Partial;
 pub(crate) use script::deadline;
 pub(crate) use source::Binding;
 pub(crate) use value::java_double;
+
+/// The aggregations there are, each with the kinds of fields it takes.
+pub fn kinds() -> impl Iterator<Item = (&'static str, &'static [&'static str])> {
+    registry::KINDS.iter().copied()
+}
 
 use answer::Finishing;
 use meter::Meters;
@@ -67,26 +74,32 @@ pub(crate) struct Request {
     /// Whether the answer for a split can change although its documents do
     /// not: with time, or with the splits before it.
     pub is_fleeting: bool,
+    /// The fields whose values it reads, and maybe others.
+    fields: Vec<String>,
     /// Whether scripts finish the answers, and whether any of them is one of
     /// the cluster's.
     pub has_scripts: bool,
     pub calls_scripts: bool,
     /// Whether the cluster may restrict which scripts these are.
     pub has_scripted_metrics: bool,
+    /// Whether the answer may have more buckets than were asked for.
+    pub has_buckets: bool,
     /// Whether each document counts once, whatever it stands for.
     counts_once: bool,
 }
 
 impl Request {
     pub fn parse(json: &Value) -> Result<Self> {
-        Ok(Self::of(tree::parse(json)?, crate::query::changes_with_time(json)))
+        let mut fields = Vec::new();
+        named_fields(json, &mut fields);
+        Ok(Self { fields, ..Self::of(tree::parse(json)?, crate::query::changes_with_time(json)) })
     }
 
     fn of(level: Level, mut is_fleeting: bool) -> Self {
         let (mut count, mut has_hits) = (0, false);
         let (mut needs_all_splits, mut wants_sketches) = (false, false);
         let (mut has_scripts, mut calls_scripts) = (false, false);
-        let mut has_scripted_metrics = false;
+        let (mut has_scripted_metrics, mut has_buckets) = (false, false);
         level.each(&mut |agg| {
             count = count.max(agg.number + 1);
             has_hits |= agg.what.section().is_some();
@@ -94,12 +107,14 @@ impl Request {
             needs_all_splits |= agg.what.needs_all_splits();
             wants_sketches |= agg.subs.pipelines.iter().any(|sub| sub.kind == "cumulative_cardinality");
             has_scripted_metrics |= agg.what.is_scripted_metric();
+            has_buckets |= agg.what.has_buckets();
             let of_pipelines = agg.subs.pipelines.iter().filter_map(|sub| sub.what.script());
             for script in of_pipelines.map(Scripted::asked).chain(agg.what.scripts()) {
                 has_scripts = true;
                 calls_scripts |= script.is_stored();
             }
         });
+        let fields = Vec::new();
         Self {
             level,
             count,
@@ -109,9 +124,16 @@ impl Request {
             is_fleeting,
             has_scripts,
             calls_scripts,
+            fields,
             has_scripted_metrics,
+            has_buckets,
             counts_once: false,
         }
+    }
+
+    /// To have every aggregation measured in an index.
+    pub fn meters(&self) -> Arc<Meters> {
+        Meters::new(self.count)
     }
 
     /// Looks up the fields in an index, `only_index` if it is the only one.
@@ -129,15 +151,19 @@ impl Request {
             Some(filter) => Some(binding.ctx.builder.build_on(filter, binding.occasion)?.query),
             None => None,
         };
-        let has_doc_counts = !self.counts_once && binding.ctx.builder.mapper().doc_count().is_some();
+        let mapper = binding.ctx.builder.mapper();
+        let is_runtime = |name: &String| mapper.mapped(name).is_some_and(|field| field.runtime.is_some());
+        let needs = binding.needs.get();
         Ok(Bound {
             request: self.clone(),
             aggs,
             everything,
             shapes,
             only_index,
-            meters: None,
-            has_doc_counts,
+            makes_values: needs.docs || self.fields.iter().any(is_runtime),
+            scores_values: needs.scores,
+            meters: binding.meters.cloned(),
+            has_doc_counts: !self.counts_once && mapper.doc_count().is_some(),
         })
     }
 
@@ -153,14 +179,16 @@ impl Request {
         }
     }
 
-    /// The answers. `bound` are all indexes that were searched, and
-    /// `comparison` is what [`lookups`](Self::lookups) found.
+    /// The answers, with at most so many buckets. `bound` are all indexes
+    /// that were searched, and `comparison` is what
+    /// [`lookups`](Self::lookups) found.
     pub fn finish(
         &self,
         parts: Vec<Partial>,
         bound: &[Arc<Bound>],
         comparison: &Comparison,
         occasion: &Occasion,
+        most_buckets: usize,
     ) -> Result<Answers> {
         // Words, addresses and numbers cannot be told in one answer.
         let mut mixed = None;
@@ -197,7 +225,7 @@ impl Request {
             mapped.next().or(known.clone().next()).cloned().unwrap_or_default()
         };
         let shapes: Vec<Shape> = (0..self.count).map(shape).collect();
-        self.level.finish(parts, &Finishing::new(&shapes, comparison, occasion))
+        self.level.finish(parts, &Finishing::new(&shapes, comparison, occasion, most_buckets))
     }
 
     /// What to show of documents, by number of the aggregation that returns
@@ -209,14 +237,34 @@ impl Request {
     }
 }
 
+/// What `field` and `fields` say, anywhere in the aggregations.
+fn named_fields(json: &Value, out: &mut Vec<String>) {
+    match json {
+        Value::Array(items) => items.iter().for_each(|item| named_fields(item, out)),
+        Value::Object(object) => {
+            for (key, value) in object {
+                match (key.as_str(), value) {
+                    ("field", Value::String(name)) => out.push(name.clone()),
+                    ("fields", Value::Array(names)) => {
+                        out.extend(names.iter().filter_map(Value::as_str).map(String::from));
+                    }
+                    _ => named_fields(value, out),
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 impl Bound {
-    pub fn needs_scores(&self) -> bool {
-        tree::any_needs_scores(&self.aggs)
+    /// Whether the answer for a split can change although its documents do
+    /// not. Scripts may look at the clock, and at other fields.
+    pub fn is_fleeting(&self) -> bool {
+        self.request.is_fleeting || self.makes_values
     }
 
-    /// Has every aggregation measured from here on.
-    pub fn measure(&mut self) {
-        self.meters = Some(Meters::new(self.request.count));
+    pub fn needs_scores(&self) -> bool {
+        self.scores_values || tree::any_needs_scores(&self.aggs)
     }
 
     /// The order of the documents an aggregation returns.

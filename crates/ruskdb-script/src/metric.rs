@@ -7,8 +7,6 @@
 //! itself only that script sees again.
 
 use std::rc::Rc;
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
 use ruskdb_common::Problem;
 use serde_json::Value as Json;
@@ -93,20 +91,21 @@ impl One {
 
 impl Metric {
     /// None of the scripts can have a parameter of the same name as the
-    /// aggregation.
+    /// aggregation. Runs stop soon after `is_due` says so.
     pub fn new(
         init: Option<Given<'_>>,
         map: Given<'_>,
         combine: Given<'_>,
         params: &Json,
         host: &Rc<dyn Host>,
-        cancel: &Arc<AtomicBool>,
+        is_due: &Rc<dyn Fn() -> bool>,
     ) -> Self {
         let (baseline, owner) = (meter::live(), cycles::new_owner());
         let env = |given: Given<'_>| {
             let mut env = Env::owned_by(given.script.clone(), given.params, owner);
             env.bind(host.clone());
-            One { own: env.params(), env: env.cancelled_by(cancel.clone()) }
+            let is_due = is_due.clone();
+            One { own: env.params(), env: env.stopped_when(move || is_due()) }
         };
         let (init, map, combine) = (init.map(env), env(map), env(combine));
         let _owned = cycles::own(owner);

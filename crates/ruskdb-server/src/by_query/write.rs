@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use ruskdb_common::{Error, Problem, Result};
-use ruskdb_ingest::{DocInput, ItemResult, Outcome, Terms, Together};
+use ruskdb_ingest::{DocInput, ItemResult, Outcome, Terms, Together, conflict};
 use ruskdb_metastore::names::Destination;
 use ruskdb_search::Hit;
 
@@ -15,6 +15,10 @@ use super::run::{LARGE, Run};
 use crate::api::{describe, replicas};
 use crate::pipelines::{Arrived, End, Sent};
 use crate::streams::admit;
+
+/// Documents that go through pipelines together. They have a limited time for
+/// that, however many more there are.
+const IN_PIPELINES: usize = 100;
 
 /// What has become of a page.
 pub(super) struct Written {
@@ -91,11 +95,20 @@ impl Run {
             }
         }
         let mut docs: BTreeMap<String, Vec<DocInput>> = BTreeMap::new();
-        for Arrived { name, input, end, .. } in self.node.through_pipelines(sent).await? {
-            match end {
-                End::Write => docs.entry(name).or_default().push(input),
-                End::Drop => written.tally.noops += 1,
-                End::Fail(error) => written.fail_all(&name, [input.id], &error, request.options.proceed),
+        let mut sent = sent.into_iter();
+        while sent.len() > 0 {
+            if let Some(why) = self.task.cancelled() {
+                *self.operation.cancelled.lock() = Some(why);
+                return Err(Problem::bad("task_cancelled_exception", why).into());
+            }
+            let some = sent.by_ref().take(IN_PIPELINES).collect();
+            for Arrived { name, input, end, .. } in self.node.through_pipelines(some).await? {
+                match end {
+                    End::Write => docs.entry(name).or_default().push(input),
+                    // Done with, and one of those that were asked for.
+                    End::Drop => written.tally.updated += 1,
+                    End::Fail(error) => written.fail_all(&name, [input.id], &error, request.options.proceed),
+                }
             }
         }
         Ok(Changes { docs, noops: 0 })
@@ -189,10 +202,19 @@ impl Run {
             let terms = Terms { uuid: None, together, copies: true };
             return self.node.write_on(index, docs, self.operation.request.may_create, terms).await;
         }
-        // Not to an index that has got the name since, nor to create one.
-        let missing = || Error::NotFound(format!("index [{index}]"));
-        let uuid = Some(self.snapshot.uuid_of(index).ok_or_else(missing)?);
-        self.node.write_on(index, docs, false, Terms { uuid, together, copies: false }).await
+        // Not to an index that has got the name since, nor to create one. A
+        // pipeline may have sent them to one that was not searched, where they
+        // are not.
+        let Some(uuid) = self.snapshot.uuid_of(index) else {
+            let conflicts = docs.into_iter().map(|doc| {
+                let id = doc.id.unwrap_or_default();
+                let why = "its pipelines send it elsewhere, where there is no such document";
+                let error = Some(conflict(index, "_na_", &id, why));
+                ItemResult { id, outcome: Outcome::Conflict, error, source: None, version: 0, seq_no: 0 }
+            });
+            return Ok(conflicts.collect());
+        };
+        self.node.write_on(index, docs, false, Terms { uuid: Some(uuid), together, copies: false }).await
     }
 
     /// There is one copy of the data that anybody here knows of.

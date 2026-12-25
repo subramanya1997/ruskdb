@@ -1,24 +1,21 @@
 //! The vectors of the documents of a page.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use ruskdb_common::{Error, Kind, Problem, Result, glob};
-use ruskdb_split::VectorField;
+use ruskdb_split::{DocMapper, LeftOut, VectorField, returns_as_written};
 use ruskdb_vector::Numbers;
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
-use tantivy::{DocId, Searcher, SegmentReader};
+use tantivy::{DocId, Searcher, SegmentReader, TantivyDocument};
 
 use super::columns::Opened;
 use super::features::as_kept;
 use crate::request::{FieldAsked, SearchRequest, SourceFilter};
 use crate::response::single;
 use crate::service::QueryContext;
-
-/// Indexes leave vectors out of what they return as the source, unless they
-/// are set up not to or a request says otherwise.
-const LEAVES_OUT: &str = "mapping.exclude_source_vectors";
 
 /// Whether a field holds what is too long to be returned without having been
 /// asked for.
@@ -32,6 +29,8 @@ pub(crate) struct VectorPlan {
     asked: Vec<Asked>,
     /// Those that a source may have as text and that are shown as numbers.
     spelled_out: Vec<Spelled>,
+    /// Those to be shown as part of the source although it lacks them.
+    put_back: Vec<LeftOut>,
 }
 
 #[derive(Debug)]
@@ -82,7 +81,7 @@ impl VectorPlan {
         let mapper = ctx.builder.mapper();
         for (list, whole) in [(&request.fields, false), (&request.docvalue_fields, true)] {
             for asked in list {
-                let named = mapper.vectors().iter().filter(|field| glob(&asked.name, &field.name));
+                let named = mapper.vectors().filter(|field| glob(&asked.name, &field.name));
                 for field in named {
                     plan.asked.push(Asked {
                         name: field.name.clone(),
@@ -96,16 +95,20 @@ impl VectorPlan {
             return Ok((plan, filter.filter(SourceFilter::chooses)));
         }
         let mut filter = filter.unwrap_or_default();
-        let as_written = ctx.config.settings.contains_key(LEAVES_OUT) && !ctx.config.is_set(LEAVES_OUT);
+        let as_written = returns_as_written(&ctx.config);
         // Naming a field, by a pattern too, is asking for it.
         let named = !filter.includes.is_empty();
         if !named && filter.exclude_vectors.unwrap_or(!as_written) {
             filter.excludes.extend(ctx.long_fields.iter().cloned());
         } else if !as_written {
-            let sparse = mapper.feature_fields().iter().filter(|field| is_long(field.options.kind));
+            let sparse = mapper.given_features().iter().filter(|field| is_long(field.options.kind));
             let sparse = sparse.map(|field| Spelled::Sparse(field.name.clone()));
-            let dense = mapper.vectors().iter().cloned().map(Spelled::Dense);
+            let dense = mapper.given_vectors().iter().cloned().map(Spelled::Dense);
             plan.spelled_out = dense.chain(sparse).collect();
+            if request.returns_source() {
+                let shown = mapper.left_out().iter().filter(|field| !filter.drops(&field.name));
+                plan.put_back = shown.cloned().collect();
+            }
         }
         Ok((plan, Some(filter).filter(SourceFilter::chooses)))
     }
@@ -129,6 +132,19 @@ impl VectorPlan {
             fields.insert(name.to_string(), values.into());
         }
         Ok(())
+    }
+
+    /// The source of a document with those of its vectors that it lacks and
+    /// that are to be shown.
+    pub fn put_back<'a>(
+        &self,
+        mapper: &DocMapper,
+        stored: &'a TantivyDocument,
+        vector: impl FnMut(&str) -> Result<Option<Numbers>>,
+    ) -> Result<Option<Cow<'a, str>>> {
+        let source = mapper.source_of(stored);
+        let whole = |source| mapper.put_back(source, mapper.held_apart(stored), &self.put_back, vector);
+        source.map(whole).transpose()
     }
 
     /// The source with its vectors shown as the numbers they are: those that

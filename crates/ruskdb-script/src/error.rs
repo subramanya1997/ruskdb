@@ -23,6 +23,8 @@ pub(crate) struct Exception {
     /// The exception this one was made from.
     pub cause: Option<Thrown>,
     pub explained: Option<Explained>,
+    /// What went wrong in the script of a field that this one reads.
+    pub inner: Option<Box<ScriptError>>,
 }
 
 /// The value `Debug.explain` was called with.
@@ -51,13 +53,64 @@ impl Exception {
 /// An exception of a class with a message.
 #[cold]
 pub(crate) fn throw(class: ClassId, message: impl Into<String>) -> Thrown {
-    Box::new(Exception { class, message: Some(message.into()), pos: None, cause: None, explained: None })
+    Box::new(Exception {
+        class,
+        message: Some(message.into()),
+        pos: None,
+        cause: None,
+        explained: None,
+        inner: None,
+    })
 }
 
 /// An exception without a message.
 #[cold]
 pub(crate) fn throw_bare(class: ClassId) -> Thrown {
-    Box::new(Exception { class, message: None, pos: None, cause: None, explained: None })
+    Box::new(Exception { class, message: None, pos: None, cause: None, explained: None, inner: None })
+}
+
+/// What a host says when it cannot give a script what it asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    Because(String),
+    /// The values come from another script, and that failed.
+    Script(Box<ScriptError>),
+}
+
+impl From<String> for Refusal {
+    fn from(why: String) -> Self {
+        Refusal::Because(why)
+    }
+}
+
+impl From<Box<ScriptError>> for Refusal {
+    fn from(error: Box<ScriptError>) -> Self {
+        Refusal::Script(error)
+    }
+}
+
+/// For whoever asked for the values.
+impl From<Refusal> for Problem {
+    fn from(refusal: Refusal) -> Problem {
+        match refusal {
+            Refusal::Because(why) => Problem::bad("illegal_argument_exception", why),
+            Refusal::Script(error) => Problem::from(error),
+        }
+    }
+}
+
+impl From<Refusal> for Thrown {
+    #[cold]
+    fn from(refusal: Refusal) -> Thrown {
+        match refusal {
+            Refusal::Because(why) => illegal_argument(why),
+            Refusal::Script(error) => {
+                let mut thrown = throw(crate::types::SCRIPT_EXCEPTION, error.reason.clone());
+                thrown.inner = Some(error);
+                thrown
+            }
+        }
+    }
 }
 
 macro_rules! throws {
@@ -148,6 +201,8 @@ pub struct ScriptError {
     pub position: Option<Position>,
     pub cause: Cause,
     pub explained: Option<Explained>,
+    /// The error of another script, if that is the cause.
+    pub inner: Option<Box<ScriptError>>,
 }
 
 impl ScriptError {
@@ -155,12 +210,41 @@ impl ScriptError {
     pub fn is_compile_error(&self) -> bool {
         self.reason != "runtime error"
     }
+
+    /// The script did fine, but its result cannot be put down as JSON.
+    pub(crate) fn of_result(mut self: Box<Self>) -> Box<Self> {
+        self.kind = match self.cause.kind.as_str() {
+            "illegal_argument_exception" => "illegal_argument_exception",
+            "unsupported_operation_exception" => "unsupported_operation_exception",
+            "class_cast_exception" => "class_cast_exception",
+            "null_pointer_exception" => "null_pointer_exception",
+            _ => return self,
+        };
+        self.reason = self.cause.reason.clone().unwrap_or_default();
+        self.position = None;
+        self
+    }
+
+    /// Whether the cause has nothing to add.
+    fn is_all_there_is(&self) -> bool {
+        self.cause.kind == self.kind && self.cause.reason.as_deref().unwrap_or_default() == self.reason
+    }
+
+    /// The HTTP status Elasticsearch gives it: only some of Java's
+    /// exceptions are taken to be the fault of who sent the request.
+    fn status(&self) -> u16 {
+        match self.kind {
+            "unsupported_operation_exception" | "class_cast_exception" | "null_pointer_exception" => 500,
+            _ => 400,
+        }
+    }
 }
 
 /// As the server reports it.
 impl From<Box<ScriptError>> for Problem {
     fn from(error: Box<ScriptError>) -> Problem {
-        let mut problem = Problem::bad(error.kind, error.reason);
+        let (status, is_all) = (error.status(), error.is_all_there_is());
+        let mut problem = Problem::new(status, error.kind, error.reason);
         if error.kind == "script_exception" {
             problem = problem
                 .with("script_stack", error.script_stack)
@@ -181,8 +265,13 @@ impl From<Box<ScriptError>> for Problem {
                 }
             }
         }
-        problem.thrown = Some(Box::new(error.cause));
-        problem
+        match error.inner {
+            Some(inner) => problem.because(inner.into()),
+            None => {
+                problem.thrown = if is_all { None } else { Some(Box::new(error.cause)) };
+                problem
+            }
+        }
     }
 }
 

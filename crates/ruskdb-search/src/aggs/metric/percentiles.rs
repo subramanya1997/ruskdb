@@ -260,7 +260,7 @@ impl Bound for BoundPercentiles {
     }
 
     fn collector(&self, segment: &Segment<'_>, _: Subs) -> Result<Box<dyn Collector>> {
-        let column = self.values.open(segment.reader)?;
+        let column = self.values.open(segment)?;
         let (held, lease, asked) = (column.held(), Lease::new(segment.budget), self.asked.clone());
         let fetched = Fetched::default();
         Ok(match self.method {

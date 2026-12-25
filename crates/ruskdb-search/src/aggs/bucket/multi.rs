@@ -8,7 +8,7 @@ use super::terms::{Sizes, TermsCollector, error_json, parse_mode, pick};
 use super::tuple::{Part, Tuples, key_json, unify_parts};
 use crate::aggs::answer::{Answer, Bucket, Finishing, object};
 use crate::aggs::block::{Collector, Subs};
-use crate::aggs::options::{Options, not_yet, refused};
+use crate::aggs::options::{Options, refused};
 use crate::aggs::order::{self, Order};
 use crate::aggs::partial::{Keyed, Partial, join_keyed};
 use crate::aggs::source::{Accepts, Binding, Shape, Source, Values};
@@ -44,17 +44,9 @@ impl MultiTerms {
         }
         let source = |value| -> Result<Source> {
             let options = Options::of("field_config", value)?;
-            if options.has("script") {
-                return Err(not_yet("[script] in an aggregation"));
-            }
-            let source = Source::parse_optional(&options)?;
+            let source = Source::parse_either(&options)?;
             options.done()?;
-            match source.field {
-                Some(_) => Ok(source),
-                None => Err(refused(
-                    "[field] and [script] cannot both be null.  Please specify one or the other.",
-                )),
-            }
+            Ok(source)
         };
         let sources = fields.iter().map(source).collect::<Result<_>>();
         let sizes = Sizes::parse(name, options, 1)?;
@@ -138,7 +130,7 @@ impl Bound for BoundMulti {
     }
 
     fn collector(&self, segment: &Segment<'_>, subs: Subs) -> Result<Box<dyn Collector>> {
-        let open = |field: &Values| Ok(Part::values(field.open(segment.reader)?));
+        let open = |field: &Values| Ok(Part::values(field.open(segment)?));
         let parts = self.fields.iter().map(open).collect::<Result<_>>()?;
         let tuples = Tuples::new(parts, segment.reader.max_doc(), segment.budget)?;
         let codes = tuples.width;

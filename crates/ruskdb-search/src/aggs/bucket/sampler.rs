@@ -113,7 +113,7 @@ impl Bound for BoundSampler {
         let diverse = match &self.diverse {
             // Without the field there is no telling documents apart.
             Some((values, _)) if values.is_unmapped() => return Ok(OneBucket::boxed(subs, nothing)),
-            Some((values, most)) => Some((values.open(segment.reader)?, *most)),
+            Some((values, most)) => Some((values.open(segment)?, *most)),
             None => None,
         };
         Ok(Box::new(SampleCollector {
@@ -279,6 +279,11 @@ const SAMPLED: &[&str] = &[
     "extended_stats",
     "filter",
     "filters",
+    "geo_bounds",
+    "geo_centroid",
+    "geo_distance",
+    "geohash_grid",
+    "geotile_grid",
     "histogram",
     "ip_range",
     "matrix_stats",

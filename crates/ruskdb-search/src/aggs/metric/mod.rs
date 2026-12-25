@@ -2,6 +2,7 @@
 
 pub(crate) mod cardinality;
 pub(crate) mod digest;
+pub(crate) mod geo;
 pub(crate) mod hdr;
 pub(crate) mod matrix;
 pub(crate) mod percentiles;

@@ -100,8 +100,9 @@ pub struct Run<'r> {
     over: Option<Problem>,
     /// The same for the document at hand.
     spoilt: bool,
-    /// Bytes left for what is kept.
+    /// Bytes left for what is kept, of so many.
     room: usize,
+    most: usize,
     seen: Option<Vec<Seen>>,
 }
 
@@ -119,6 +120,7 @@ impl<'r> Run<'r> {
             over: None,
             spoilt: false,
             room: MAX_ROOM,
+            most: MAX_ROOM,
             seen: None,
         }
     }
@@ -126,6 +128,12 @@ impl<'r> Run<'r> {
     /// Takes away from the time that is left what others have used.
     pub fn until(mut self, until: Instant) -> Self {
         self.until = until;
+        self
+    }
+
+    /// Keeps less than [`MAX_ROOM`].
+    pub fn within(mut self, room: usize) -> Self {
+        (self.room, self.most) = (room, room);
         self
     }
 
@@ -163,7 +171,7 @@ impl<'r> Run<'r> {
             }
             None => Err(illegal(format!(
                 "the documents of this request take more than {} MB; send fewer at once",
-                MAX_ROOM >> 20
+                self.most >> 20
             ))),
         }
     }

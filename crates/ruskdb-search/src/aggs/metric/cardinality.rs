@@ -92,14 +92,15 @@ impl Bound for BoundCardinality {
     }
 
     fn collector(&self, segment: &Segment<'_>, _: Subs) -> Result<Box<dyn Collector>> {
-        let column = self.values.open(segment.reader)?;
+        let column = self.values.open(segment)?;
         let (fetched, lease, precision) = (Fetched::default(), Lease::new(segment.budget), self.precision);
         let (held, codes) = (column.held(), column.codes());
         Ok(match codes {
             Some(codes) => {
                 let words = codes.div_ceil(64) as usize;
                 let (alone, seen) = (segment.alone, Seen::Bits(Vec::new()));
-                Box::new(Codes { column, words, seen, counts: None, alone, precision, fetched, lease })
+                let (counts, hashed) = (None, None);
+                Box::new(Codes { column, words, seen, counts, hashed, alone, precision, fetched, lease })
             }
             None => Box::new(Numeric { column, held, distinct: Vec::new(), precision, fetched, lease }),
         })
@@ -114,11 +115,21 @@ struct Codes {
     seen: Seen,
     /// For ordering by them.
     counts: Option<Vec<u32>>,
+    hashed: Option<Hashed>,
     /// Whether a code is as good as what it stands for.
     alone: bool,
     precision: u32,
     fetched: Fetched,
     lease: Lease,
+}
+
+/// What the codes seen stand for.
+struct Hashed {
+    /// Those of each bucket asked for, in ascending order.
+    by_owner: Vec<Vec<u64>>,
+    /// Each of them once, with its hash.
+    all: Vec<u64>,
+    hashes: Vec<u64>,
 }
 
 enum Seen {
@@ -186,6 +197,21 @@ impl Codes {
             }
         }
     }
+
+    /// Looks up each word once, however many buckets have it.
+    fn hashed(&self, owners: &[u32]) -> Result<Hashed> {
+        let by_owner = self.codes(owners);
+        let mut all: Vec<u64> = match by_owner.as_slice() {
+            [only] => only.clone(),
+            many => many.iter().flatten().copied().collect(),
+        };
+        if by_owner.len() > 1 {
+            all.sort_unstable();
+            all.dedup();
+        }
+        let hashes = self.column.hashes(&all)?;
+        Ok(Hashed { by_owner, all, hashes })
+    }
 }
 
 fn each_bit(words: &[u64], mut with: impl FnMut(u64)) {
@@ -243,6 +269,15 @@ impl Collector for Codes {
         }
     }
 
+    fn settle(&mut self, owners: &[u32]) -> Result<()> {
+        if self.alone {
+            self.counts();
+        } else {
+            self.hashed = Some(self.hashed(owners)?);
+        }
+        Ok(())
+    }
+
     fn finish(&mut self, owners: &[u32]) -> Result<Vec<Partial>> {
         if self.alone {
             let counts = self.counts();
@@ -255,17 +290,10 @@ impl Collector for Codes {
                 })
                 .collect());
         }
-        let by_owner = self.codes(owners);
-        // Each word is looked up once, however many buckets have it.
-        let mut all: Vec<u64> = match by_owner.as_slice() {
-            [only] => only.clone(),
-            many => many.iter().flatten().copied().collect(),
+        let Hashed { by_owner, all, hashes } = match self.hashed.take() {
+            Some(hashed) => hashed,
+            None => self.hashed(owners)?,
         };
-        if by_owner.len() > 1 {
-            all.sort_unstable();
-            all.dedup();
-        }
-        let hashes = self.column.hashes(&all)?;
         let part = |codes: Vec<u64>| {
             if codes.is_empty() {
                 return Partial::Nothing;

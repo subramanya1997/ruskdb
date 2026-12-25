@@ -427,3 +427,111 @@ async fn phrases_in_fields_analyzed_whole_find_nothing() {
         "failed to create query: field:[often] was indexed without position data; cannot run PhraseQuery"
     );
 }
+
+/// Where a text is kept whole it may be empty, and a filter may leave
+/// nothing of a word. Both are words like others.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_word_may_be_empty() {
+    let (whole, numbers) = (
+        ["red", "", "sea red", "sea", "", "red", "big"],
+        ["a1 b c3", "x y", "12 34", "12 z 34", "", "z", "1"],
+    );
+    let config = json!({
+        "name": "k",
+        "format": CURRENT_FORMAT,
+        "mapping": { "properties": {
+            "w": { "type": "text", "analyzer": "whole" },
+            "n": { "type": "text", "analyzer": "numbers" },
+        } },
+        "analysis": {
+            "filter": { "digits": { "type": "pattern_replace", "pattern": "[^0-9]", "replacement": "" } },
+            "analyzer": {
+                "whole": { "tokenizer": "keyword", "filter": ["lowercase"] },
+                "numbers": { "tokenizer": "whitespace", "filter": ["digits"] },
+            },
+        },
+    });
+    let cluster = TestCluster::new();
+    cluster.create_index(serde_json::from_value(config).unwrap()).await;
+    let docs: Vec<Value> = whole
+        .iter()
+        .zip(numbers)
+        .enumerate()
+        .map(|(n, (w, d))| json!({ "_id": n.to_string(), "w": w, "n": d }))
+        .collect();
+    cluster.ingest_docs("k", &docs).await.unwrap();
+    for (query, wanted) in [
+        (json!({ "term": { "w": "" } }), vec![(1, 1.1632), (4, 1.1632)]),
+        (json!({ "match": { "w": "" } }), vec![(1, 1.1632), (4, 1.1632)]),
+        (json!({ "terms": { "w": ["", "sea"] } }), vec![(1, 1.0), (3, 1.0), (4, 1.0)]),
+        (json!({ "term": { "w": "red" } }), vec![(0, 1.1632), (5, 1.1632)]),
+        (json!({ "match": { "n": "x" } }), vec![(0, 0.3668), (1, 0.6075), (3, 0.3668), (5, 0.5554)]),
+        (json!({ "match": { "n": { "query": "12 z", "operator": "and" } } }), vec![(3, 1.2216)]),
+        (json!({ "match_phrase": { "n": "12 34" } }), vec![(2, 2.0592)]),
+        (json!({ "match_phrase": { "n": "12 z 34" } }), vec![(3, 2.0764)]),
+        (
+            json!({ "query_string": { "query": "n:q" } }),
+            vec![(0, 0.3668), (1, 0.6075), (3, 0.3668), (5, 0.5554)],
+        ),
+    ] {
+        let found = found(&cluster, query.clone()).await;
+        let near = |(a, b): (&(usize, f32), &(usize, f32))| a.0 == b.0 && (a.1 - b.1).abs() < 1e-4;
+        assert!(found.len() == wanted.len() && found.iter().zip(&wanted).all(near), "{query}: {found:?}");
+    }
+}
+
+/// The empty values of an array are marked like others. The last one is not
+/// by the unified highlighter.
+#[tokio::test(flavor = "multi_thread")]
+async fn empty_values_are_marked() {
+    let whole = json!({ "type": "text", "analyzer": "keyword" });
+    let kept = json!({ "type": "text", "analyzer": "keyword", "term_vector": "with_positions_offsets" });
+    let values = [
+        json!(["", "quick fox"]),
+        json!(["a", "", "b"]),
+        json!(["a", ""]),
+        json!([""]),
+        json!(["", "", "c"]),
+    ];
+    let docs = values.map(|values| json!({ "k": values, "w": values, "v": values }));
+    let cluster = index(json!({ "k": { "type": "keyword" }, "w": whole, "v": kept }), &docs).await;
+    let (none, end) = ("<em></em>", |word: &str| format!("<em>{word}</em>"));
+    for field in ["k", "w", "v"] {
+        for highlighter in ["unified", "plain", "fvh"] {
+            if highlighter == "fvh" && field != "v" {
+                continue;
+            }
+            for fragments in [0, 5] {
+                let highlight =
+                    json!({ "type": highlighter, "number_of_fragments": fragments, "fields": { field: {} } });
+                let request =
+                    |query: Value| json!({ "query": query, "highlight": highlight, "sort": ["_doc"] });
+                let marked = |answer: ruskdb_search::SearchResponse| -> Vec<Value> {
+                    answer
+                        .hits
+                        .into_iter()
+                        .map(|hit| hit.highlight.map_or(json!([]), |all| all[field].clone()))
+                        .collect()
+                };
+                let all = request(json!({ "wildcard": { field: "*" } }));
+                let empty = request(json!({ "term": { field: "" } }));
+                let all = marked(cluster.search("k", all).await.unwrap());
+                let empty = marked(cluster.search("k", empty).await.unwrap());
+                // Elasticsearch fails with this one, which is no aim.
+                if highlighter == "fvh" {
+                    continue;
+                }
+                let last: &[&str] = if highlighter == "plain" { &[none] } else { &[] };
+                assert_eq!(all[0], json!([none, end("quick fox")]), "{highlighter}");
+                assert_eq!(all[1], json!([end("a"), none, end("b")]), "{highlighter}");
+                assert_eq!(all[2], json!([&[&*end("a")], last].concat()), "{highlighter}");
+                assert_eq!(all[3], json!(last), "{highlighter}");
+                assert_eq!(all[4], json!([none, none, end("c")]), "{highlighter}");
+                assert_eq!(
+                    empty,
+                    [json!([none]), json!([none]), json!(last), json!(last), json!([none, none])]
+                );
+            }
+        }
+    }
+}

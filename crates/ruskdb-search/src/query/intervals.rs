@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use ruskdb_analysis::Analyzer;
 use ruskdb_common::{FieldType, Problem, Result};
+use ruskdb_script::{Asked, Context};
 use serde_json::{Map, Value};
 use tantivy::query::{EmptyQuery, Query};
 use tantivy::schema::{Field, Schema};
@@ -20,7 +21,7 @@ use tantivy::{Score, SegmentReader, TantivyError, Term};
 use super::automaton::{DEFAULT_STATES, between, prefix, states_of, wildcard};
 use super::constant::no_match;
 use super::full_text::{Typed, Way};
-use super::options::{Fuzziness, Options, failed_to_create, illegal, not_yet, one_field, unreadable};
+use super::options::{Fuzziness, Options, failed_to_create, illegal, not_yet, one_field, token, unreadable};
 use super::positions::{Pattern, PositionalQuery, Shape, TooMany, Wanted, Words, worth};
 use super::regexp::Flags;
 use super::shingles::Made;
@@ -31,6 +32,7 @@ use super::term_level::reach_options;
 use super::typed_shingles::{Run, Start, runs};
 use super::{Building, MAX_CLAUSES};
 use crate::fuzzy::{Near, Reach};
+use crate::scripts::Ready;
 use crate::together::Segments;
 
 /// Words a pattern may stand for.
@@ -73,6 +75,8 @@ enum Source {
         wanted: bool,
         other: Box<Source>,
     },
+    /// Those a script takes.
+    Checked(Box<Source>, Ready),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -102,6 +106,9 @@ impl Source {
             Self::After(source, places) => format!("EXTEND({},{places},0)", source.text()),
             Self::Close(source, gaps) => format!("MAXGAPS/{gaps}({})", source.text()),
             Self::Joined(source, _) => source.text(),
+            Self::Checked(source, script) => {
+                format!("FILTER({})({})", script.script().source(), source.text())
+            }
             Self::Filtered { source, relation, wanted, other } => {
                 let (source, other) = (source.text(), other.text());
                 let far = i32::MAX;
@@ -133,7 +140,7 @@ impl Source {
             | Self::After(source, _)
             | Self::Close(source, _)
             | Self::Joined(source, _) => source.field(),
-            Self::Filtered { source, .. } => source.field(),
+            Self::Filtered { source, .. } | Self::Checked(source, _) => source.field(),
         }
     }
 
@@ -205,6 +212,8 @@ impl Source {
     }
 
     fn unordered(sources: Vec<Source>) -> Self {
+        // What a script keeps to itself has no part in whether two are equal.
+        #[allow(clippy::mutable_key_type)]
         let mut times: HashMap<&Source, usize> = HashMap::with_capacity(sources.len());
         sources.iter().for_each(|source| *times.entry(source).or_default() += 1);
         let first = |source: &Source| times.remove(source).map(|times| (source.clone(), times));
@@ -231,6 +240,11 @@ impl Source {
     fn close(self, gaps: i32) -> Result<Self> {
         let close = |source| Self::Close(Box::new(source), gaps);
         Ok(Self::any(self.ways()?.into_iter().map(close).collect()))
+    }
+
+    fn checked(self, script: &Ready) -> Result<Self> {
+        let checked = |source| Self::Checked(Box::new(source), script.clone());
+        Ok(Self::any(self.ways()?.into_iter().map(checked).collect()))
     }
 
     fn after(self, places: u32) -> Self {
@@ -308,7 +322,8 @@ impl Source {
             Self::Repeated(source, _)
             | Self::After(source, _)
             | Self::Close(source, _)
-            | Self::Joined(source, _) => source.size(),
+            | Self::Joined(source, _)
+            | Self::Checked(source, _) => source.size(),
             Self::Filtered { source, other, .. } => source.size() + other.size(),
         }
     }
@@ -320,9 +335,10 @@ impl Source {
             Self::Words(_) => 1,
             Self::Ordered(sources) | Self::Adjacent(sources) | Self::Unordered(sources) => sum(sources),
             Self::Any(sources) => sources.iter().map(Self::least).min().unwrap_or(0),
-            Self::Repeated(source, _) | Self::Close(source, _) | Self::Filtered { source, .. } => {
-                source.least()
-            }
+            Self::Repeated(source, _)
+            | Self::Close(source, _)
+            | Self::Checked(source, _)
+            | Self::Filtered { source, .. } => source.least(),
             Self::After(source, places) => source.least().saturating_add_unsigned(*places),
             Self::Joined(_, joined) => joined.fewest as i32,
         }
@@ -338,7 +354,8 @@ impl Source {
             Self::Repeated(source, _)
             | Self::After(source, _)
             | Self::Close(source, _)
-            | Self::Joined(source, _) => source.each_word(all, visit),
+            | Self::Joined(source, _)
+            | Self::Checked(source, _) => source.each_word(all, visit),
             Self::Filtered { source, other, .. } => {
                 source.each_word(all, visit);
                 if all {
@@ -361,7 +378,8 @@ impl Source {
             Self::Repeated(source, _)
             | Self::After(source, _)
             | Self::Close(source, _)
-            | Self::Joined(source, _) => source.each_mut(visit),
+            | Self::Joined(source, _)
+            | Self::Checked(source, _) => source.each_mut(visit),
             Self::Filtered { source, other, .. } => {
                 source.each_mut(visit)?;
                 other.each_mut(visit)
@@ -379,7 +397,8 @@ impl Source {
             Self::Repeated(source, _)
             | Self::After(source, _)
             | Self::Close(source, _)
-            | Self::Joined(source, _) => source.typed(visitor),
+            | Self::Joined(source, _)
+            | Self::Checked(source, _) => source.typed(visitor),
             Self::Filtered { source, other, .. } => {
                 source.typed(visitor);
                 other.typed(visitor);
@@ -399,14 +418,20 @@ impl Source {
             Self::Repeated(source, _)
             | Self::After(source, _)
             | Self::Close(source, _)
-            | Self::Filtered { source, .. } => source.beyond(),
+            | Self::Filtered { source, .. }
+            | Self::Checked(source, _) => source.beyond(),
         }
     }
 
-    /// Finds this wherever `open` finds the words.
-    fn finder(&self, open: &mut dyn FnMut(&Wanted) -> tantivy::Result<Finder>) -> tantivy::Result<Finder> {
+    /// Finds this wherever `open` finds the words. Scripts run apart from
+    /// any document without a segment.
+    fn finder(
+        &self,
+        segment: Option<&SegmentReader>,
+        open: &mut dyn FnMut(&Wanted) -> tantivy::Result<Finder>,
+    ) -> tantivy::Result<Finder> {
         let mut each = |sources: &[Source]| {
-            sources.iter().map(|source| source.finder(open)).collect::<tantivy::Result<Vec<_>>>()
+            sources.iter().map(|source| source.finder(segment, open)).collect::<tantivy::Result<Vec<_>>>()
         };
         Ok(match self {
             Self::Words(wanted) => {
@@ -432,7 +457,7 @@ impl Source {
             Self::Any(sources) => Finder::parts(Needs::Any, each(sources)?, smallest),
             Self::Repeated(source, times) => {
                 let times = *times;
-                Finder::parts(Needs::All, vec![source.finder(open)?], move |found| {
+                Finder::parts(Needs::All, vec![source.finder(segment, open)?], move |found| {
                     let run = |run: &[Stretch]| {
                         let width = run.iter().map(|one| one.width).sum();
                         let whole = Stretch::around(run[0].start, run[times - 1].end, width);
@@ -443,7 +468,7 @@ impl Source {
             }
             Self::After(source, places) => {
                 let places = *places;
-                Finder::parts(Needs::All, vec![source.finder(open)?], move |mut found| {
+                Finder::parts(Needs::All, vec![source.finder(segment, open)?], move |mut found| {
                     let found = found.pop().unwrap_or_default();
                     let more = |one: Stretch| Stretch {
                         loose: one.loose,
@@ -454,7 +479,7 @@ impl Source {
             }
             Self::Joined(source, joined) => {
                 let Joined { lead, tokens, .. } = *joined;
-                Finder::parts(Needs::All, vec![source.finder(open)?], move |mut found| {
+                Finder::parts(Needs::All, vec![source.finder(segment, open)?], move |mut found| {
                     let found = found.pop().unwrap_or_default().into_iter();
                     let starts = found.filter_map(|one| one.start.checked_sub(lead));
                     starts.map(|start| Stretch::new(start, start + tokens)).collect()
@@ -462,17 +487,21 @@ impl Source {
             }
             Self::Close(source, gaps) => {
                 let gaps = *gaps;
-                Finder::parts(Needs::All, vec![source.finder(open)?], move |mut found| {
+                Finder::parts(Needs::All, vec![source.finder(segment, open)?], move |mut found| {
                     let mut found = found.pop().unwrap_or_default();
                     found.retain(|one| one.loose <= gaps);
                     found.iter_mut().for_each(Stretch::count_in_full);
                     found
                 })
             }
+            Self::Checked(source, script) => {
+                let inner = Box::new(source.finder(segment, open)?);
+                Finder::Checked(inner, Box::new(segment.map_or_else(|| script.apart(), |it| script.on(it))))
+            }
             Self::Filtered { source, relation, wanted, other } => {
                 let (relation, wanted) = (*relation, *wanted);
                 let needs = if wanted { Needs::All } else { Needs::First };
-                let parts = vec![source.finder(open)?, other.finder(open)?];
+                let parts = vec![source.finder(segment, open)?, other.finder(segment, open)?];
                 Finder::parts(needs, parts, move |mut found| {
                     let others = found.pop().unwrap_or_default();
                     let mut found = found.pop().unwrap_or_default();
@@ -636,7 +665,7 @@ impl Intervals {
         &self,
         places: &mut dyn FnMut(&Wanted) -> Vec<Stretch>,
     ) -> tantivy::Result<Vec<Stretch>> {
-        Ok(self.source.finder(&mut |words| Ok(Finder::Here(places(words))))?.stretches(0))
+        Ok(self.source.finder(None, &mut |words| Ok(Finder::Here(places(words))))?.stretches(0))
     }
 }
 
@@ -701,7 +730,7 @@ impl Shape for Intervals {
 
     fn open(&self, segment: &SegmentReader) -> tantivy::Result<Box<dyn Pattern>> {
         let mut open = |words: &Wanted| Ok(Finder::Words(Words::open(segment, words)?));
-        let finder = self.source.finder(&mut open)?;
+        let finder = self.source.finder(Some(segment), &mut open)?;
         if self.field.is_some() {
             return Ok(Found::boxed(finder, |_| 1.0));
         }
@@ -1010,7 +1039,14 @@ impl Building<'_> {
         let broken = || malformed(format!("[{}] failed to parse field [filter]", options.clause));
         let (kind, body) = only(filter).ok_or_else(broken)?;
         if kind == "script" {
-            return Err(not_yet("a [script] as filter of [intervals]"));
+            if !body.is_object() {
+                let cause = format!("[script] Expected START_OBJECT but was: {}", token(&body));
+                let cause = Problem::bad("x_content_parse_exception", cause);
+                let reason = format!("[{}] failed to parse field [filter]", options.clause);
+                return Err(Problem::bad("x_content_parse_exception", reason).because(cause).into());
+            }
+            let script = self.compiled(Asked::read(&body)?, Context::Interval)?;
+            return source.map(|source| source.checked(&script)).transpose();
         }
         let (rule, body) = only(&body).ok_or_else(broken)?;
         let other = self.source(name, &rule, &body)?.unwrap_or_else(Source::nothing);

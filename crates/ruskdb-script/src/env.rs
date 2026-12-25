@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use ruskdb_common::{Cause, Problem};
 use serde_json::Value as Json;
@@ -15,6 +15,7 @@ use crate::error::{
 };
 use crate::ir::{Program, Uses};
 use crate::json;
+use crate::made;
 use crate::map::{Map, MapKind};
 use crate::meter::{self, Limits};
 use crate::record::Record;
@@ -126,6 +127,7 @@ fn plain_error(
         position: None,
         cause: Cause { kind: exception_name(class.name()), reason: message, cause: None },
         explained: None,
+        inner: None,
     })
 }
 
@@ -302,10 +304,17 @@ impl Env {
         self
     }
 
-    /// Stops runs soon after the flag is set.
-    pub fn cancelled_by(mut self, flag: Arc<AtomicBool>) -> Self {
-        self.vm.cancel = Some(flag);
+    /// Stops runs soon after `is_due` says so. It is asked every fraction of
+    /// a millisecond, and loops may go on for as long as they like.
+    pub fn stopped_when(mut self, is_due: impl Fn() -> bool + 'static) -> Self {
+        self.vm.stop = Some(Rc::new(is_due));
+        self.limits = std::mem::take(&mut self.limits).stoppable();
         self
+    }
+
+    /// Stops runs soon after the flag is set.
+    pub fn cancelled_by(self, flag: Arc<AtomicBool>) -> Self {
+        self.stopped_when(move || flag.load(Ordering::Relaxed))
     }
 
     pub fn script(&self) -> &Script {
@@ -389,6 +398,16 @@ impl Env {
     /// `_value` of an aggregation.
     pub fn set_value(&mut self, value: &Json) {
         self.set(Global::Value, |_| json::from_json(value, MapKind::Hash));
+    }
+
+    /// The same for a number.
+    pub fn set_number(&mut self, value: f64) {
+        self.vm.globals.set(Global::Value, Value::Double(value));
+    }
+
+    /// The same for text.
+    pub fn set_text(&mut self, value: &str) {
+        self.set(Global::Value, |_| Value::str(value));
     }
 
     /// `ctx`, from the text of a JSON object.
@@ -540,10 +559,7 @@ impl Env {
 
     /// Runs the script for its result as JSON.
     pub fn run(&mut self) -> Result<Json, Box<ScriptError>> {
-        self.guarded(|vm| {
-            let result = vm.main()?;
-            json::to_json(&result)
-        })
+        self.converted(|_, result| json::to_json(result))
     }
 
     /// Runs a script that returns nothing.
@@ -585,18 +601,49 @@ impl Env {
     /// Runs the script of a script field. A list or a set gives several
     /// values, an array is one.
     pub fn run_values(&mut self) -> Result<Vec<Json>, Box<ScriptError>> {
-        self.guarded(|vm| {
-            let result = vm.main()?;
-            let is_one = match &result {
+        self.converted(|_, result| {
+            let is_one = match result {
                 Value::List(list) => list.is_array(),
                 Value::Map(map) => !map.set,
                 _ => false,
             };
-            Ok(match json::to_json_or_say_so(&result)? {
+            Ok(match json::to_json_or_say_so(result)? {
                 Json::Array(values) if !is_one => values,
                 value => vec![value],
             })
         })
+    }
+
+    /// Runs the script of an aggregation for all numbers a document has:
+    /// doubles, or longs if it is `whole` ones that are wanted.
+    pub fn run_numbers(&mut self, whole: bool, out: &mut Values) -> Result<(), Box<ScriptError>> {
+        out.clear();
+        self.converted(|vm, result| made::numbers(vm, result, whole, out))
+    }
+
+    /// The same for texts.
+    pub fn run_texts(&mut self, out: &mut Values) -> Result<(), Box<ScriptError>> {
+        out.clear();
+        self.converted(|vm, result| made::texts(vm, result, out))
+    }
+
+    /// Runs the script of an aggregation for what it makes of the number that
+    /// is `_value`. If that is text, [`run_text`](Self::run_text) does.
+    pub fn run_changed(&mut self) -> Result<f64, Box<ScriptError>> {
+        self.converted(|_, result| made::changed(result))
+    }
+
+    fn converted<T>(
+        &mut self,
+        convert: impl FnOnce(&mut Vm, &Value) -> Ran<T>,
+    ) -> Result<T, Box<ScriptError>> {
+        let mut has_run = false;
+        let result = self.guarded(|vm| {
+            let result = vm.main()?;
+            has_run = true;
+            convert(vm, &result)
+        });
+        result.map_err(|error| if has_run { error.of_result() } else { error })
     }
 
     /// Runs the script for its result as text, as `Objects.toString` gives it.
@@ -608,27 +655,30 @@ impl Env {
     }
 
     /// Runs the script of a runtime field and collects what it emits. Numbers
-    /// and strings are in the order they came in, not yet sorted.
+    /// and strings are in the order they came in, not yet sorted. If it fails
+    /// there is what it said before.
     pub fn run_field(&mut self, out: &mut Values) -> Result<(), Box<ScriptError>> {
         out.clear();
         let context = self.script.context();
         self.guarded(|vm| {
-            vm.main()?;
+            let ran = vm.main();
             std::mem::take(&mut vm.globals.emitted)
                 .iter()
                 .for_each(|value| crate::api::doc::collect(value, out));
             if context == Context::BooleanField {
                 out.sort_longs();
             }
-            Ok(())
+            ran.map(drop)
         })
     }
 
-    /// Runs the script of a composite runtime field: each name with its values.
-    pub fn run_composite(&mut self) -> Result<Vec<(String, Vec<Json>)>, Box<ScriptError>> {
+    /// Runs the script of a composite runtime field, and passes on each value
+    /// with the name it has it for. If it fails, that is what it said before.
+    pub fn run_composite(&mut self, mut out: impl FnMut(&str, Json)) -> Result<(), Box<ScriptError>> {
         self.guarded(|vm| {
-            vm.main()?;
-            crate::api::doc::composite(std::mem::take(&mut vm.globals.emitted))
+            let ran = vm.main();
+            crate::api::doc::composite(&std::mem::take(&mut vm.globals.emitted), &mut out)?;
+            ran.map(drop)
         })
     }
 
@@ -663,6 +713,7 @@ impl Env {
         let mut error = plain_error(source, lang, "runtime error", thrown.class, None);
         error.cause = thrown.into();
         error.explained = thrown.explained.clone();
+        error.inner = thrown.inner.clone();
         if lang == Lang::Expression {
             error.reason = "link error".to_string();
             if let Some(name) = error.explained.take() {

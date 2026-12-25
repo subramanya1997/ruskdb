@@ -4,7 +4,8 @@
 use std::fmt::Debug;
 
 use ruskdb_common::{Error, Kind, Problem, Result};
-use ruskdb_split::MappedField;
+use ruskdb_geo::{NOT_NUMBERS, Point, metres_of};
+use ruskdb_split::{MappedField, Scalar};
 use serde_json::Value;
 use tantivy::columnar::Column;
 use tantivy::query::{EmptyScorer, EnableScoring, Explanation, Query, Scorer, Weight};
@@ -14,8 +15,12 @@ use super::constant::no_match;
 use super::mishap::Mishap;
 use super::options::{Options, illegal, not_created, not_yet};
 use super::{Building, dates};
+use crate::aggs::java_double;
+use crate::geo::{self, Distance, Measure, Nearest, asked_point, invalid, no_point, off_the_earth};
 use crate::knn::refused;
+use crate::request::Mode;
 use crate::request::parse::{token, x_content};
+use crate::scripts::{Computed, Reader};
 use crate::turn::Pace;
 
 /// Something documents have a distance to.
@@ -40,6 +45,12 @@ pub(crate) trait Distances: Send {
     /// That of the nearest value, if the document has any. Documents are
     /// asked for in their order.
     fn of(&mut self, doc: DocId) -> Option<f64>;
+
+    /// The same for those who have no use for documents that are farther away
+    /// than `most`. The distance of these may be any that is.
+    fn of_near(&mut self, doc: DocId, _most: f64) -> Option<f64> {
+        self.of(doc)
+    }
 }
 
 /// Finds documents that have a value, and scores those half the weight that
@@ -63,8 +74,21 @@ impl<O: Origin> DistanceQuery<O> {
         if self.boost == 1.0 { text } else { format!("({text})^{:?}", self.boost) }
     }
 
-    /// Calls `each` for every document that has a value.
-    fn each(&self, segment: &SegmentReader, mut each: impl FnMut(DocId, f64) -> bool) -> tantivy::Result<()> {
+    /// Documents that are farther away have no better score than `least`.
+    fn farthest(&self, least: Score) -> f64 {
+        if least < Score::MIN_POSITIVE {
+            return f64::INFINITY;
+        }
+        // A little more than it is, as scores are rounded.
+        self.pivot * f64::from(self.boost) / f64::from(least) * (1.0 + 1e-6) - self.pivot
+    }
+
+    /// Calls `each` for all documents until it returns `false`.
+    fn each(
+        &self,
+        segment: &SegmentReader,
+        mut each: impl FnMut(&mut O::Distances, DocId) -> bool,
+    ) -> tantivy::Result<()> {
         let Some(mut distances) = self.origin.distances(segment)? else { return Ok(()) };
         let mut pace = Pace::new();
         for start in (0..segment.max_doc()).step_by(1024) {
@@ -73,9 +97,7 @@ impl<O: Origin> DistanceQuery<O> {
                 break;
             }
             for doc in start..(start + 1024).min(segment.max_doc()) {
-                if let Some(distance) = distances.of(doc)
-                    && !each(doc, distance)
-                {
+                if !each(&mut distances, doc) {
                     return Ok(());
                 }
             }
@@ -90,12 +112,13 @@ pub(crate) fn boosted(query: &dyn Query, boost: Score) -> Option<Box<dyn Query>>
         let query = query.downcast_ref::<DistanceQuery<O>>()?;
         Some(Box::new(DistanceQuery { boost: query.boost * boost, ..query.clone() }))
     }
-    of::<Moment>(query, boost)
+    of::<Moment>(query, boost).or_else(|| of::<Place>(query, boost))
 }
 
 /// The query in words, if it is about a distance.
 pub(crate) fn text(query: &dyn Query) -> Option<String> {
-    query.downcast_ref::<DistanceQuery<Moment>>().map(DistanceQuery::text)
+    let moment = query.downcast_ref::<DistanceQuery<Moment>>().map(DistanceQuery::text);
+    moment.or_else(|| query.downcast_ref::<DistanceQuery<Place>>().map(DistanceQuery::text))
 }
 
 impl<O: Origin> Query for DistanceQuery<O> {
@@ -136,8 +159,10 @@ impl<O: Origin> Weight for DistanceQuery<O> {
         segment: &SegmentReader,
         callback: &mut dyn FnMut(DocId, Score),
     ) -> tantivy::Result<()> {
-        self.each(segment, |doc, distance| {
-            callback(doc, self.score(distance, 1.0));
+        self.each(segment, |distances, doc| {
+            if let Some(distance) = distances.of(doc) {
+                callback(doc, self.score(distance, 1.0));
+            }
             true
         })
     }
@@ -148,10 +173,12 @@ impl<O: Origin> Weight for DistanceQuery<O> {
         segment: &SegmentReader,
         callback: &mut dyn FnMut(DocId, Score) -> Score,
     ) -> tantivy::Result<()> {
-        self.each(segment, |doc, distance| {
-            let score = self.score(distance, 1.0);
-            if score > least {
+        let mut most = self.farthest(least);
+        self.each(segment, |distances, doc| {
+            let score = distances.of_near(doc, most).map(|distance| self.score(distance, 1.0));
+            if let Some(score) = score.filter(|score| *score > least) {
                 least = callback(doc, score);
+                most = self.farthest(least);
             }
             // Nothing is better than to be there.
             least < self.boost
@@ -216,22 +243,43 @@ impl<O: Origin> Scorer for DistanceScorer<O> {
 #[derive(Debug, Clone)]
 pub(crate) struct Moment {
     field: String,
+    /// The runtime field that has the dates, instead of a column.
+    computed: Option<Computed>,
     at: i64,
     /// How far apart two numbers of the column are that differ by one unit.
     unit: i64,
 }
 
 pub(crate) struct Times {
-    column: Column<DateTime>,
+    dates: Dates,
     at: i64,
     unit: i64,
 }
 
+enum Dates {
+    Column(Column<DateTime>),
+    Made(Box<Reader>),
+}
+
 impl Distances for Times {
     fn of(&mut self, doc: DocId) -> Option<f64> {
-        let away = |time: DateTime| time.into_timestamp_nanos().div_euclid(self.unit).abs_diff(self.at);
+        let (at, unit) = (self.at, self.unit);
+        let nearest = match &mut self.dates {
+            Dates::Column(column) => {
+                let away = |time: DateTime| time.into_timestamp_nanos().div_euclid(unit).abs_diff(at);
+                column.values_for_doc(doc).map(away).min()
+            }
+            Dates::Made(reader) => {
+                let away = |value| match value {
+                    Scalar::Date(nanos) => i64::try_from(nanos.div_euclid(unit.into())).ok(),
+                    _ => None,
+                };
+                let counts = reader.values(doc)?.into_iter().filter_map(away);
+                counts.map(|count| count.abs_diff(at)).min()
+            }
+        };
         // To add up floating point numbers is all that is done with them.
-        self.column.values_for_doc(doc).map(away).min().map(|distance| distance as f64)
+        nearest.map(|distance| distance as f64)
     }
 }
 
@@ -241,8 +289,11 @@ impl Origin for Moment {
     const NAME: &'static str = "LongDistanceFeatureQuery";
 
     fn distances(&self, segment: &SegmentReader) -> tantivy::Result<Option<Times>> {
-        let column = segment.fast_fields().column_opt::<DateTime>(&self.field)?;
-        Ok(column.map(|column| Times { column, at: self.at, unit: self.unit }))
+        let dates = match &self.computed {
+            Some(field) => Some(Dates::Made(Box::new(field.on(segment)))),
+            None => segment.fast_fields().column_opt(&self.field)?.map(Dates::Column),
+        };
+        Ok(dates.map(|dates| Times { dates, at: self.at, unit: self.unit }))
     }
 
     fn text(&self) -> String {
@@ -252,6 +303,82 @@ impl Origin for Moment {
     fn pivot_text(pivot: f64) -> String {
         format!("{pivot:.0}")
     }
+}
+
+/// A place on the earth, from which points are metres away.
+#[derive(Debug, Clone)]
+pub(crate) struct Place {
+    field: String,
+    at: Measure,
+}
+
+pub(crate) struct Metres {
+    all: geo::Distances,
+    nearest: Nearest,
+}
+
+impl Distances for Metres {
+    fn of(&mut self, doc: DocId) -> Option<f64> {
+        self.all.of(doc)
+    }
+
+    fn of_near(&mut self, doc: DocId, most: f64) -> Option<f64> {
+        self.nearest.of(&self.all, doc, most.is_finite().then_some(most))
+    }
+}
+
+impl Origin for Place {
+    type Distances = Metres;
+
+    const NAME: &'static str = "LatLonPointDistanceFeatureQuery";
+
+    fn distances(&self, segment: &SegmentReader) -> tantivy::Result<Option<Metres>> {
+        let all = geo::Distances::open(segment, &self.field, &self.at, Mode::Min)?;
+        Ok(all.map(|all| Metres { all, nearest: Nearest::default() }))
+    }
+
+    fn text(&self) -> String {
+        let of = |point: &Point| {
+            format!("originLat={},originLon={}", java_double(point.lat), java_double(point.lon))
+        };
+        self.at.distance.origins.iter().map(of).collect()
+    }
+
+    fn pivot_text(pivot: f64) -> String {
+        java_double(pivot)
+    }
+}
+
+/// The place that `origin` stands for, and the metres in `pivot`.
+fn place(origin: &Value, pivot: &str) -> Result<(Point, f64)> {
+    let point = match origin {
+        Value::Number(_) => {
+            let why =
+                "Illegal type for [origin]! Must be of type [geo_point] or [string] for geo_point fields!";
+            return Err(refused(why));
+        }
+        // Texts are only looked at once it is known what the field is.
+        Value::String(_) => asked_point(origin).map_err(not_created)?,
+        _ => {
+            let has_others = origin.as_array().is_some_and(|items| !items.iter().all(Value::is_number));
+            let point = if has_others { Err(no_point(NOT_NUMBERS.into())) } else { asked_point(origin) };
+            point.map_err(|why| {
+                let what = "[distance_feature] failed to parse field [origin]";
+                Problem::bad("x_content_parse_exception", what).because(why)
+            })?
+        }
+    };
+    if let Some(wrong) = off_the_earth(point) {
+        return Err(refused(invalid(wrong)));
+    }
+    let metres = metres_of(pivot, 1.0).map_err(|text| {
+        let why = format!("For input string: \"{text}\"");
+        not_created(Problem::bad("number_format_exception", why))
+    })?;
+    if !(metres > 0.0 && metres.is_finite()) {
+        return Err(refused(format!("pivotDistance must be > 0, got {}", java_double(metres))));
+    }
+    Ok((point, metres))
 }
 
 impl Building<'_> {
@@ -292,11 +419,19 @@ impl Building<'_> {
             let unit: i128 = match field.reading().kind {
                 Kind::Date => 1_000_000,
                 Kind::DateNanos => 1,
-                Kind::GeoPoint => return Err(not_yet(format!("[{CLAUSE}] on [geo_point] fields"))),
+                Kind::GeoPoint => 0,
                 other => return Err(unfit(other.name())),
             };
-            if !field.fast {
+            let computed = self.computed(&name);
+            if computed.is_none() && !field.fast {
                 return Err(not_yet(format!("[{CLAUSE}] on the field [{name}], which has no [doc_values],")));
+            }
+            let mishap = self.occasion.mishap.clone();
+            if field.reading().kind == Kind::GeoPoint {
+                let (point, pivot) = place(origin, &pivot)?;
+                let at = Measure { distance: Distance::from(point), computed, mishap: mishap.clone() };
+                let origin = Place { field: field.stored_as.clone(), at };
+                return Ok(Box::new(DistanceQuery { origin, pivot, boost: 1.0, mishap }));
             }
             let pivot = ruskdb_dates::duration(&pivot, PIVOT).map_err(|why| refused(why.to_string()))?;
             let pivot = pivot / unit;
@@ -305,13 +440,15 @@ impl Building<'_> {
             }
             let at = self.origin_of(field, origin)?.div_euclid(unit);
             let at = at.clamp(i64::MIN.into(), i64::MAX.into()) as i64;
-            // A column of an older index counts nanoseconds in any case.
-            let unit = (unit / field.reading().date_of_count(1)).max(1) as i64;
+            // A column of an older index counts nanoseconds in any case, as do
+            // dates that are made.
+            let counted = if computed.is_some() { 1 } else { field.reading().date_of_count(1) };
+            let unit = (unit / counted).max(1) as i64;
             Ok(Box::new(DistanceQuery {
-                origin: Moment { field: field.stored_as.clone(), at, unit },
+                origin: Moment { field: field.stored_as.clone(), computed, at, unit },
                 pivot: pivot as f64,
                 boost: 1.0,
-                mishap: self.occasion.mishap.clone(),
+                mishap,
             }))
         })?;
         self.finish(&options, query)

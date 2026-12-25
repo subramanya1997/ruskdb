@@ -13,11 +13,10 @@ use ruskdb_common::Result;
 use ruskdb_split::read_error;
 use tantivy::columnar::column_index::{MultiValueIndex, OptionalIndex, Set};
 use tantivy::columnar::column_values::{CompactHit, CompactSpaceU64Accessor};
-use tantivy::columnar::{
-    ColumnIndex, ColumnType, ColumnValues, EmptyColumnValues, MonotonicallyMappableToU64,
-};
+use tantivy::columnar::{ColumnIndex, ColumnValues, EmptyColumnValues, MonotonicallyMappableToU64};
 use tantivy::{DocId, SegmentReader};
 
+use super::made::{Origin, column_type};
 use super::value::{Held, Key, hash_bytes, hash_key};
 use crate::texts::Texts;
 
@@ -30,12 +29,14 @@ pub(crate) enum Filler {
 }
 
 /// What raw values stand for.
+#[derive(Clone)]
 enum Names {
     Numbers,
     Words(Texts),
     Addresses(Arc<CompactSpaceU64Accessor>),
 }
 
+#[derive(Clone)]
 pub(crate) struct Column {
     index: ColumnIndex,
     values: Arc<dyn ColumnValues<u64>>,
@@ -52,6 +53,8 @@ pub(crate) struct Column {
     foreign: Option<(u64, Key)>,
     /// Raw values are smaller than this. Only for dictionaries.
     codes: u64,
+    /// Where it is from if it is not stored.
+    origin: Option<Arc<Origin>>,
 }
 
 /// The values of a block of documents.
@@ -99,6 +102,41 @@ impl ColumnValues<u64> for AsDouble {
     }
 }
 
+/// What is worked out of each value, instead of it.
+struct Mapped<F> {
+    values: Arc<dyn ColumnValues<u64>>,
+    by: F,
+    bounds: (u64, u64),
+}
+
+impl<F: Fn(u64) -> u64 + Send + Sync + 'static> ColumnValues<u64> for Mapped<F> {
+    fn get_val(&self, row: u32) -> u64 {
+        (self.by)(self.values.get_val(row))
+    }
+
+    fn get_vals(&self, rows: &[u32], out: &mut [u64]) {
+        self.values.get_vals(rows, out);
+        out.iter_mut().for_each(|value| *value = (self.by)(*value));
+    }
+
+    fn get_range(&self, start: u64, out: &mut [u64]) {
+        self.values.get_range(start, out);
+        out.iter_mut().for_each(|value| *value = (self.by)(*value));
+    }
+
+    fn min_value(&self) -> u64 {
+        self.bounds.0
+    }
+
+    fn max_value(&self) -> u64 {
+        self.bounds.1
+    }
+
+    fn num_vals(&self) -> u32 {
+        self.values.num_vals()
+    }
+}
+
 /// The raw value of a date without what is less than a millisecond.
 #[inline(always)]
 fn to_millis(raw: u64) -> u64 {
@@ -119,7 +157,7 @@ fn run(numbers: &[u32]) -> Option<u32> {
 
 impl Column {
     /// A column without any value.
-    fn empty(docs: u32, held: Held) -> Self {
+    pub fn empty(docs: u32, held: Held) -> Self {
         Self {
             index: ColumnIndex::Empty { num_docs: docs },
             values: Arc::new(EmptyColumnValues),
@@ -129,65 +167,43 @@ impl Column {
             fill: None,
             foreign: None,
             codes: 0,
+            origin: None,
         }
     }
 
-    /// Opens the column of `name`, whose values the mapping has as `held`.
-    /// `wanted` differs from that if they are to be read as fractions.
-    pub fn open(
-        segment: &SegmentReader,
-        name: Option<&str>,
-        held: Held,
-        wanted: Held,
-        filler: Option<&Filler>,
-    ) -> Result<Self> {
-        let mut column = match name {
-            Some(name) => Self::stored(segment, name, held)?,
-            None => Self::empty(segment.max_doc(), held),
-        };
-        if wanted != held && wanted == Held::Double {
-            column.values = Arc::new(AsDouble { values: column.values, held });
-            column.held = Held::Double;
+    /// The same column read as `wanted`, which is what it holds or
+    /// fractions, with something for documents that have no value.
+    pub fn read_as(mut self, wanted: Held, filler: Option<&Filler>) -> Result<Self> {
+        if wanted != self.held && wanted == Held::Double {
+            self.values = Arc::new(AsDouble { values: self.values, held: self.held });
+            self.held = Held::Double;
         }
         if let Some(filler) = filler {
-            column.fill_with(filler)?;
+            self.fill_with(filler)?;
         }
-        Ok(column)
+        Ok(self)
     }
 
-    fn stored(segment: &SegmentReader, name: &str, held: Held) -> Result<Self> {
-        let fields = segment.fast_fields();
-        let docs = segment.max_doc();
-        if held == Held::Word {
-            let Some(words) = Texts::open(segment, name)? else {
-                return Ok(Self::empty(docs, held));
-            };
-            let ords = words.ords().clone();
-            let (codes, counted) = (words.len(), words.counted());
-            let names = Names::Words(words);
-            return Ok(Self {
-                index: ords.index,
-                values: ords.values,
-                held,
-                names,
-                counted,
-                fill: None,
-                foreign: None,
-                codes,
-            });
+    pub fn made_by(self, origin: Origin) -> Self {
+        Self { origin: Some(Arc::new(origin)), ..self }
+    }
+
+    pub fn of_words(words: Texts) -> Self {
+        let ords = words.ords().clone();
+        Self {
+            index: ords.index,
+            values: ords.values,
+            held: Held::Word,
+            codes: words.len(),
+            counted: words.counted(),
+            names: Names::Words(words),
+            fill: None,
+            foreign: None,
+            origin: None,
         }
-        let kind = match held {
-            Held::Long => ColumnType::I64,
-            Held::Unsigned => ColumnType::U64,
-            Held::Double => ColumnType::F64,
-            Held::Boolean => ColumnType::Bool,
-            Held::Date | Held::OldDate | Held::DateNanos => ColumnType::DateTime,
-            Held::Address => ColumnType::IpAddr,
-            Held::Word => unreachable!("handled above"),
-        };
-        let Some((column, _)) = fields.u64_lenient_for_type(Some(&[kind]), name).map_err(read_error)? else {
-            return Ok(Self::empty(docs, held));
-        };
+    }
+
+    pub fn of_numbers(column: tantivy::columnar::Column<u64>, held: Held, name: &str) -> Result<Self> {
         let (mut names, mut codes) = (Names::Numbers, 0);
         if held == Held::Address {
             let Ok(addresses) = column.values.clone().downcast_arc::<CompactSpaceU64Accessor>() else {
@@ -198,16 +214,24 @@ impl Column {
             codes = addresses.max_value() + 1;
             names = Names::Addresses(addresses);
         }
-        Ok(Self {
-            index: column.index,
-            values: column.values,
-            held,
-            names,
-            counted: None,
-            fill: None,
-            foreign: None,
-            codes,
-        })
+        let (index, values) = (column.index, column.values);
+        let (counted, fill, foreign, origin) = (None, None, None, None);
+        Ok(Self { index, values, held, names, counted, fill, foreign, codes, origin })
+    }
+
+    /// Opens the column of `name`, whose values the mapping has as `held`.
+    pub fn stored(segment: &SegmentReader, name: &str, held: Held) -> Result<Self> {
+        let fields = segment.fast_fields();
+        let docs = segment.max_doc();
+        if held == Held::Word {
+            let words = Texts::open(segment, name)?;
+            return Ok(words.map_or_else(|| Self::empty(docs, held), Self::of_words));
+        }
+        let kind = [column_type(held)];
+        match fields.u64_lenient_for_type(Some(&kind), name).map_err(read_error)? {
+            Some((column, _)) => Self::of_numbers(column, held, name),
+            None => Ok(Self::empty(docs, held)),
+        }
     }
 
     fn fill_with(&mut self, filler: &Filler) -> Result<()> {
@@ -231,6 +255,23 @@ impl Column {
             self.codes += 1;
         }
         Ok(())
+    }
+
+    /// The same documents, each with what `by` makes of its numbers. These
+    /// are raw values of `held`, within `bounds`.
+    pub fn mapped(
+        self,
+        held: Held,
+        bounds: (u64, u64),
+        by: impl Fn(u64) -> u64 + Send + Sync + 'static,
+    ) -> Self {
+        let fill = self.fill.map(&by);
+        Self { values: Arc::new(Mapped { values: self.values, by, bounds }), held, fill, ..self }
+    }
+
+    /// Without the values that are not less than `end`.
+    pub fn only_below(self, end: u64) -> Self {
+        Self { counted: Some(0..end), ..self }
     }
 
     /// The code of an address, or of the next greater one here, and whether it
@@ -310,9 +351,19 @@ impl Column {
         }
     }
 
-    /// Whether no document here has a value, not even a stand-in.
+    /// Whether it is known that no document here has a value, not even a
+    /// stand-in.
     pub fn is_empty(&self) -> bool {
-        matches!(self.index, ColumnIndex::Empty { .. }) && self.fill.is_none()
+        let fails = || self.origin.as_ref().is_some_and(|origin| origin.fails());
+        matches!(self.index, ColumnIndex::Empty { .. }) && self.fill.is_none() && !fails()
+    }
+
+    /// To be called before [`has`](Self::has). Has the request fail if it is
+    /// not known what one of the documents has.
+    pub fn check(&self, docs: &[DocId]) {
+        if let Some(origin) = &self.origin {
+            origin.check(docs);
+        }
     }
 
     /// Whether a document has a value, or a stand-in.
@@ -370,6 +421,7 @@ impl Column {
     /// Reads the values of `docs`, which never decrease. Dates with
     /// nanoseconds lose them.
     pub fn fetch(&self, docs: &[DocId], out: &mut Fetched) {
+        self.check(docs);
         self.read(docs, out);
         if self.held == Held::DateNanos {
             out.raws.iter_mut().for_each(|raw| *raw = to_millis(*raw));
@@ -446,6 +498,15 @@ impl Column {
         self.fetch(docs, out);
         if self.is_multivalued() {
             out.sort_each(true);
+        }
+    }
+
+    /// Every value a document has. Only runtime fields can have the same word
+    /// or address several times.
+    pub fn fetch_kept(&self, docs: &[DocId], out: &mut Fetched) {
+        match self.origin {
+            Some(_) => self.fetch(docs, out),
+            None => self.fetch_distinct(docs, out),
         }
     }
 

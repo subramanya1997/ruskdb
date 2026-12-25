@@ -13,6 +13,7 @@ use super::{How, Leaf, Looks, Node, Numbers, On, Several, Test};
 use crate::fuzzy::{Blended, Near, ScoredFuzzyQuery};
 use crate::phrase::PrunedPhraseQuery;
 use crate::query::compound::DemotingQuery;
+use crate::query::compound::as_asked;
 use crate::query::constant::ConstantQuery;
 use crate::query::covering::CoveringQuery;
 use crate::query::functions::FunctionScoreQuery;
@@ -21,6 +22,7 @@ use crate::query::kinds::ColumnPattern;
 use crate::query::pattern::PatternQuery;
 use crate::query::phrases::{Phrase, Place};
 use crate::query::positions::{PositionalQuery, Shape, Wanted};
+use crate::query::runtime::RuntimeQuery;
 use crate::query::same_word::SameWordQuery;
 use crate::query::scripts::ScriptScoreQuery;
 use crate::query::shingles::{ShingledPhrase, ShingledQuery, ShingledWord};
@@ -103,7 +105,7 @@ impl<'a> Making<'a> {
         }
         if let Some(query) = query.downcast_ref::<BooleanQuery>() {
             let least = query.get_minimum_number_should_match();
-            let clauses = query.clauses().iter().map(|(occur, clause)| (*occur, &**clause)).collect();
+            let clauses = query.clauses().iter().map(as_asked).collect();
             return match self.several(clauses, least, named, weight, known) {
                 Some(node) => node,
                 None => elsewhere(query, known),
@@ -320,6 +322,12 @@ impl<'a> Making<'a> {
             }
             intervals.each_word(true, &mut |words| drop(self.test(words)));
             return Some(Looks::Intervals(intervals.clone()));
+        }
+        if let Some(query) = query.downcast_ref::<RuntimeQuery>() {
+            if matches!(self.on, On::Field(field) if field.name != query.field()) {
+                return None;
+            }
+            return query.wanted().map(|words| Looks::Word(self.test(&words)));
         }
         if let Some(query) = query.downcast_ref::<SameWordQuery>() {
             return self.any_of(query.terms().iter(), named);

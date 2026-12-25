@@ -1,9 +1,11 @@
-//! `range`, `date_range` and `ip_range`: a bucket for each range of values.
+//! `range`, `date_range`, `ip_range` and `geo_distance`: a bucket for each
+//! range of values.
 
 use std::net::Ipv6Addr;
 use std::sync::Arc;
 
 use ruskdb_common::{Kind, Problem, Result};
+use ruskdb_geo::Origin;
 use ruskdb_split::{ip_text, parse_ip, to_half};
 use serde_json::{Map, Value};
 use tantivy::columnar::MonotonicallyMappableToU64;
@@ -11,11 +13,12 @@ use tantivy::columnar::MonotonicallyMappableToU64;
 use crate::aggs::answer::{Answer, Bucket, Finishing};
 use crate::aggs::block::{Block, Collector, Lease, Owners, Subs, check_buckets};
 use crate::aggs::column::{Column, Fetched};
-use crate::aggs::options::{Options, refused, token, unparsable};
+use crate::aggs::options::{Options, not_yet, refused, token, unparsable};
 use crate::aggs::partial::{Group, Partial, join_groups};
 use crate::aggs::source::{Accepts, Binding, Shape, Source, Values, parse_number};
 use crate::aggs::tree::{Agg, Aggregation, Bound, Level, Segment};
 use crate::aggs::value::{Format, Held, Key, java_double};
+use crate::geo::{asked_point, distance, is_plane, unit};
 
 /// Ranges one aggregation can have.
 const MAX_RANGES: usize = 1024;
@@ -23,11 +26,21 @@ const MAX_RANGES: usize = 1024;
 /// What there is to say about a range.
 const OPTIONS: [&str; 4] = ["from", "key", "mask", "to"];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum Of {
     Numbers,
     Dates,
     Addresses,
+    Distances(Distances),
+}
+
+/// How far points are from one.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Distances {
+    origin: Origin,
+    is_plane: bool,
+    /// The metres in one of the unit of the ranges.
+    unit: f64,
 }
 
 pub(crate) struct Ranges {
@@ -68,6 +81,7 @@ impl Of {
             Of::Numbers => "range",
             Of::Dates => "date_range",
             Of::Addresses => "ip_range",
+            Of::Distances(_) => "geo_distance",
         }
     }
 }
@@ -102,6 +116,21 @@ impl Ranges {
 
     pub fn addresses(name: &str, options: &Options<'_>) -> Result<Self> {
         Self::parse(Of::Addresses, name, options)
+    }
+
+    pub fn distances(name: &str, options: &Options<'_>) -> Result<Self> {
+        let Some(origin) = options.get("origin") else {
+            return Err(refused(format!("Aggregation [{name}] must define an [origin].")));
+        };
+        let origin = asked_point(origin).map_err(|e| options.failed("origin", e.into()))?;
+        let metres = options.text("unit")?.map(unit).transpose();
+        let plane = options.text("distance_type")?.map(is_plane).transpose();
+        let distances = Distances {
+            origin: Origin::new(origin),
+            is_plane: plane.map_err(|e| options.failed("distance_type", e))?.unwrap_or(false),
+            unit: metres.map_err(|e| options.failed("unit", e))?.unwrap_or(1.0),
+        };
+        Self::parse(Of::Distances(distances), name, options)
     }
 
     fn parse(of: Of, name: &str, options: &Options<'_>) -> Result<Self> {
@@ -149,12 +178,20 @@ impl Ranges {
             range.done()?;
             Ok(asked)
         };
+        let one = |value| if let Of::Distances(_) = of { Asked::of_distances(value) } else { one(value) };
         let asked = ranges.iter().map(|value| one(value).map_err(|e| options.failed("ranges", e)));
         Ok(Self {
             of,
             asked: asked.collect::<Result<_>>()?,
             keyed: options.flag("keyed")?.unwrap_or(false),
-            source: Source::parse(options)?,
+            source: match of {
+                Of::Distances(_) if options.get("script").is_some() => {
+                    return Err(not_yet("[script] in [geo_distance]"));
+                }
+                Of::Distances(_) => Source::of_points(options, "field, script")?,
+                Of::Addresses => Source::parse_field(options)?.given()?,
+                _ => Source::parse(options)?,
+            },
         })
     }
 
@@ -196,6 +233,9 @@ impl Ranges {
             })
         };
         let mut ranges = self.asked.iter().map(one).collect::<Result<Vec<_>>>()?;
+        if let Of::Distances(_) = self.of {
+            ranges.iter_mut().for_each(Range::begin_at_zero);
+        }
         let open = |end: &Option<End>, least: bool| match (end, least) {
             (Some(end), _) => (1, Some(*end)),
             (None, true) => (0, None),
@@ -208,6 +248,38 @@ impl Ranges {
             from.unwrap_or(equal).then(to.unwrap_or(equal))
         });
         Ok(ranges)
+    }
+}
+
+impl Distances {
+    #[inline]
+    fn raw(&self, point: u64) -> u64 {
+        (distance(&self.origin, i64::from_u64(point), self.is_plane) / self.unit).to_u64()
+    }
+}
+
+impl Asked {
+    /// These are read by other rules than the ranges of other values.
+    fn of_distances(value: &Value) -> Result<Self> {
+        let mut asked = Self::default();
+        for (name, value) in Options::of("range", value)?.all() {
+            match (name.as_str(), value) {
+                ("from" | "to", Value::Null) => {}
+                ("from", Value::Number(_) | Value::String(_)) => asked.from = Some(value.clone()),
+                ("to", Value::Number(_) | Value::String(_)) => asked.to = Some(value.clone()),
+                ("key", Value::String(key)) => asked.key = Some(key.clone()),
+                (_, Value::Number(_) | Value::String(_)) => {
+                    return Err(unparsable(format!("Failed to parse object: unknown field [{name}] found")));
+                }
+                (_, value) => {
+                    return Err(unparsable(format!(
+                        "Failed to parse object: unexpected token [{}] found",
+                        token(value)
+                    )));
+                }
+            }
+        }
+        Ok(asked)
     }
 }
 
@@ -234,6 +306,15 @@ impl End {
 }
 
 impl Range {
+    /// Without another beginning it begins at zero, which keys do not show.
+    fn begin_at_zero(&mut self) {
+        const ZERO: End = End::Number(0.0);
+        let from = *self.from.get_or_insert(ZERO);
+        let text = |end: Option<End>| end.map_or_else(|| "*".to_string(), |end| end.text(&Format::Plain));
+        let to = text(self.to);
+        self.key.get_or_insert_with(|| format!("{}-{to}", text(Some(from).filter(|from| *from != ZERO))));
+    }
+
     fn bucket(&self, format: &Format, count: u64, subs: crate::aggs::answer::Answers) -> Bucket {
         let text = |end: &Option<End>| end.map_or_else(|| "*".to_string(), |end| end.text(format));
         let key = self.key.clone().unwrap_or_else(|| format!("{}-{}", text(&self.from), text(&self.to)));
@@ -293,10 +374,12 @@ impl Aggregation for Ranges {
             Of::Numbers => Accepts::Numbers,
             Of::Dates => Accepts::Dates,
             Of::Addresses => Accepts::Addresses,
+            Of::Distances(_) => Accepts::Points,
         };
         let values = self.source.bind(binding, accepts, self.of.kind())?;
         let ranges = Arc::new(self.resolve(&values, binding.occasion.now)?);
-        Ok(Box::new(BoundRanges { values, ranges }))
+        let distances = if let Of::Distances(distances) = self.of { Some(distances) } else { None };
+        Ok(Box::new(BoundRanges { values, ranges, distances }))
     }
 
     fn merge(&self, parts: Vec<Partial>, subs: &Level) -> Result<Partial> {
@@ -338,6 +421,8 @@ fn as_held(number: f64, kind: Option<Kind>) -> f64 {
 struct BoundRanges {
     values: Values,
     ranges: Arc<Vec<Range>>,
+    /// If the ranges are of these, and the values are points.
+    distances: Option<Distances>,
 }
 
 impl Bound for BoundRanges {
@@ -346,7 +431,10 @@ impl Bound for BoundRanges {
     }
 
     fn collector(&self, segment: &Segment<'_>, subs: Subs) -> Result<Box<dyn Collector>> {
-        let column = self.values.open(segment.reader)?;
+        let mut column = self.values.open(segment)?;
+        if let Some(distances) = self.distances {
+            column = column.mapped(Held::Double, (0, u64::MAX), move |point| distances.raw(point));
+        }
         let mut found = Vec::new();
         for (place, range) in self.ranges.iter().enumerate() {
             let interval = |(from, last)| Interval { from, last, place: place as u32 };

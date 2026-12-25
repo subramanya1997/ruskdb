@@ -13,12 +13,14 @@ use crate::fuzzy::ScoredFuzzyQuery;
 use crate::geo::WithinQuery;
 use crate::knn::{NearestQuery, VectorQuery};
 use crate::phrase::PrunedPhraseQuery;
+use crate::query::compound::as_asked;
 use crate::query::constant::ConstantQuery;
 use crate::query::covering::CoveringQuery;
 use crate::query::distance_text;
 use crate::query::functions::FunctionScoreQuery;
 use crate::query::pattern::PatternQuery;
 use crate::query::positions_text;
+use crate::query::runtime::RuntimeQuery;
 use crate::query::same_word::SameWordQuery;
 use crate::query::scripts::{ScriptQuery, ScriptScoreQuery};
 use crate::query::shingles::{ShingledPhrase, ShingledQuery, ShingledWord};
@@ -30,7 +32,7 @@ use crate::term::CachedTermQuery;
 const MAX_LEN: usize = 10_000;
 
 /// A query in words.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct Described {
     pub kind: &'static str,
     pub text: String,
@@ -39,6 +41,11 @@ pub(crate) struct Described {
 impl Described {
     pub fn new(kind: &'static str, text: impl Into<String>) -> Self {
         Self { kind, text: text.into() }
+    }
+
+    /// A search for the nearest to a vector.
+    pub fn of_nearest(field: &str) -> Self {
+        Self::new("KnnVectorQuery", format!("KnnVectorQuery [field={field}]"))
     }
 }
 
@@ -237,7 +244,7 @@ fn with_parts(query: &dyn Query, schema: &Schema) -> Described {
         return Described::new("PhraseQuery", text);
     }
     if let Some(VectorQuery { sought, .. }) = query.downcast_ref() {
-        return Described::new("KnnVectorQuery", format!("KnnVectorQuery [field={}]", sought.field));
+        return Described::of_nearest(&sought.field);
     }
     if let Some(query) = query.downcast_ref::<FeatureQuery>() {
         let (text, is_one_of_several) = query.text();
@@ -263,7 +270,7 @@ fn with_parts(query: &dyn Query, schema: &Schema) -> Described {
     }
     if let Some(query) = query.downcast_ref::<ConstantQuery>() {
         let inner = describe(query.inner(), schema);
-        let as_it_is = matches!(inner.kind, "MatchAllDocsQuery" | "ScriptQuery");
+        let as_it_is = matches!(inner.kind, "MatchAllDocsQuery" | "ScriptQuery" | "RuntimeQuery");
         let text = if as_it_is { inner.text.clone() } else { format!("ConstantScore({})", inner.text) };
         let text = match query.score() {
             1.0 | 0.0 => text,
@@ -273,6 +280,9 @@ fn with_parts(query: &dyn Query, schema: &Schema) -> Described {
     }
     if let Some(query) = query.downcast_ref::<ScriptQuery>() {
         return Described::new("ScriptQuery", query.to_string());
+    }
+    if let Some(query) = query.downcast_ref::<RuntimeQuery>() {
+        return Described::new("RuntimeQuery", query.to_string());
     }
     if let Some(query) = query.downcast_ref::<ScriptScoreQuery>() {
         let inner = describe(query.inner(), schema);
@@ -292,14 +302,14 @@ fn with_parts(query: &dyn Query, schema: &Schema) -> Described {
         return in_its_words(query, schema);
     };
     let mut texts = Vec::new();
-    for (occur, clause) in query.clauses() {
+    for (occur, clause) in query.clauses().iter().map(as_asked) {
         // What only has to match counts nothing.
         let filter = clause.downcast_ref::<ConstantQuery>().filter(|filter| filter.score() == 0.0);
         let (sign, clause) = match (occur, filter) {
             (Occur::Must, Some(filter)) => ("#", describe(filter.inner(), schema)),
-            (Occur::Must, None) => ("+", describe(&**clause, schema)),
-            (Occur::MustNot, _) => ("-", describe(&**clause, schema)),
-            (Occur::Should, _) => ("", describe(&**clause, schema)),
+            (Occur::Must, None) => ("+", describe(clause, schema)),
+            (Occur::MustNot, _) => ("-", describe(clause, schema)),
+            (Occur::Should, _) => ("", describe(clause, schema)),
         };
         texts.push(format!("{sign}{}", part(&clause)));
         if texts.iter().map(String::len).sum::<usize>() > MAX_LEN {

@@ -455,6 +455,12 @@ are therefore held in memory while they are small, together up to 8 MB, and
 only larger ones go to the scratch directory, without being synced: a disk
 that is busy or slow to sync does not hold up small batches.
 
+Hits that are equally good come in the order in which their documents are
+kept, which is that of the request, for documents that updates wrote as for
+others. With several indexing threads this holds for its first 128
+documents. Those after them are written in groups, each in order, and the
+groups follow each other in the order in which they arrived at a thread.
+
 The write-ahead log (milestone 6) changes more than ack latency. Following
 turbopuffer and Elasticsearch serverless, queries will read the unindexed
 log tail directly, so freshness no longer depends on how often splits are
@@ -514,6 +520,23 @@ uses. A text is gone through once, from the front to the back, however many
 fragments it has. The work that all hits of an index may take together is
 limited, and so is the length of a value
 (`index.highlight.max_analyzed_offset`).
+
+### Scrolls and points in time
+
+Both are searches of a manifest version that may have been replaced since. The
+id says all there is to know: the indexes, their versions, and for a scroll the
+search and how far it has come. It is signed with a secret from the bucket, so
+any node can go on with it, and one that was changed is refused. A node
+remembers how far the scrolls it has served have come, for clients that keep
+sending the first id instead of the last. They have to stay with one node.
+
+Splits that were replaced stay in the bucket for a while, which is enough for
+most. A context that is to stay longer pins its versions: a pin is an empty
+object whose name says until when, and whoever removes old splits lists the
+pins first. It ends by itself, so a node that dies leaves nothing behind for
+good. A context stays for a day at most without being used and for seven days
+in all, and an index can be held at some 500 versions at a time. Clocks of
+nodes may differ by a minute.
 
 ### Compaction
 
@@ -800,7 +823,8 @@ document by document.
   Elasticsearch has for them (`score`, `filter`, `update`, `ingest`, ...).
 - **Safety.** Whoever may call the API may send a script, and it runs inside
   the server. Loops end after 1,000,000 iterations, as in Elasticsearch, though
-  counted over the whole run rather than per function. Memory held by strings,
+  counted over the whole run rather than per function; a query, which can be
+  stopped, has a generous limit of steps instead. Memory held by strings,
   lists and maps, steps of work, and nesting of the source, of calls and of
   values are bounded as well. A script reaches no file, no network and no
   environment, only the clock and what the host hands it.
@@ -819,6 +843,26 @@ document by document.
   Scripted searches give their core back now and then, and end with the
   request's timeout, its cancellation or the client's leaving. The first error
   of a script ends the search and is what the request answers.
+- **Aggregations** take a script for their values, alone or to change those of
+  a field. Its results for the documents that match are written into columns of
+  a segment before the aggregations run (`ruskdb-search/src/aggs/made.rs`), so
+  that these need not know where values come from. Runtime fields go the same
+  way.
+- **Runtime fields** (`ruskdb-split/src/runtime.rs`) are part of a mapping or a
+  request and take no space in the index. Their values come from a script, or
+  from the document's source if they have none, and are made for one document
+  after the other: queries judge them last, sorting and `fields` read them as
+  if they were columns, and for aggregations a column is made in memory of the
+  documents that matched. Queries, sorting and aggregations see no difference
+  but the time it takes: there is no index to skip documents by. Points are
+  rounded as a column would, and only `fields` shows them as the script has
+  them. What aggregations find in a split is not kept for later requests when
+  runtime fields are involved.
+- **Fields with a script** (`ruskdb-split/src/scripted.rs`) are calculated when
+  a document is indexed, right after its other fields are known, and stored
+  like any other. A script may read a field that another one makes; then that
+  one runs first. The scripts of one batch may take 30 seconds and a little for
+  each document.
 - **Regular expressions** run on the `regex` crate, in linear time. Lookaround,
   back references, possessive quantifiers and atomic groups are refused when
   the script is compiled.
@@ -859,7 +903,8 @@ one by name. What takes texts apart (grok, dissect, user agents, URIs) is in
 - **Trying them out.** `_ingest/pipeline/_simulate` runs a pipeline alone.
   `_ingest/_simulate` does all that a write would do up to the commit, with
   other pipelines, templates and mappings than there are if the request brings
-  some, and writes nothing. As in Elasticsearch, it takes the last index of a
+  some, and writes nothing. What either keeps for its answer is limited to 100
+  MiB. As in Elasticsearch, it takes the last index of a
   stream, also for a measurement whose time would lead it to an earlier one.
 - **Compared.** The tests hold inputs with the answers of Elasticsearch 9.6, for
   processors and for every grok pattern of log formats that both read alike.
@@ -876,7 +921,8 @@ beside tantivy's and named after the segment: `{segment}.vectors`.
 for each field:
   [ the vectors, one after the other, in the order of their documents ]
   [ which documents have one, unless all do ]
-  [ the lengths of the vectors, where the similarity is the cosine ]
+  [ the lengths of the vectors, where the similarity is the cosine or a script
+    could not tell them from numbers rounded to 16 bits ]
 [ header: what is where; read when the split is opened ]
 ```
 
@@ -891,10 +937,21 @@ An index without vectors has no such file, and nothing looks for one.
   document if the mapping does not say. `index_options` are checked, kept and
   returned as given. The kinds of `flat` that do not rescore match every
   document that has a vector, as in Elasticsearch; all others find `k`.
+- **Vectors of documents** can be what is looked for (`lookup`). They are read
+  from the file of vectors, whatever the source has, once for a request before
+  anything else is done. An alias with a filter gives those of the documents
+  that match it.
 - **Sources** leave vectors out unless a request asks for them
   (`index.mapping.exclude_source_vectors`). They are kept as they were
   written, so nothing is lost to rounding when a document is updated or
   copied. `fields` and `docvalue_fields` read the file of vectors.
+  A mapping whose `_source` is to be kept without its vectors (`includes`,
+  `excludes`) saves the space, and loses none: they are read from the file of
+  vectors and put back into the source when a document is updated or copied,
+  or when they are asked for. The index has a `sparse_vector` by token and not
+  by document, so that one is held apart from the source, with the weights as
+  the index has them. With `exclude_source_vectors: false` a mapping means
+  what it says, and what it leaves out is gone with the next update.
 - **Scripts** read the same file, a window of documents at a time, and compare
   vectors with functions of their own (`cosineSimilarity`, `dotProduct`,
   `l1norm`, `l2norm`, `hamming`).
@@ -963,8 +1020,10 @@ nothing else.
   counted over all splits before the query runs, in the same step in which the
   nearest vectors are found. Elasticsearch counts within a shard, and an index
   is one shard here.
-- `distance_feature` is no such field: it reads the column of a date and
-  scores every document that has one, as Elasticsearch does.
+- `distance_feature` is no such field: it reads the column of a date or of
+  points and scores every document that has one, as Elasticsearch does. If
+  only the best hits are wanted, the distances of points that are farther away
+  than the worst of these are not worked out.
 
 ### Hybrid search
 
@@ -995,9 +1054,10 @@ finds the documents of an area in the cheapest of three ways:
    read from the dictionary. The documents of cells inside of it are taken as
    they are; only the points of those across its edge are looked at.
 2. **All points.** Where the dictionary shows that there are too many cells, the
-   column is read from one end to the other, at 1 to 10 ns per document. A map
+   column is read from one end to the other, at 1 to 7 ns per document. A map
    of the area with 64 times 64 fields decides about most points without a
-   distance being worked out. If a lookup by cells turns out dearer than was
+   distance being worked out, and without a branch the processor would have to
+   guess at. If a lookup by cells turns out dearer than was
    thought, it is given up for this, so a bad guess at most doubles the time.
 3. **One by one.** If another clause leaves few documents, only their points are
    looked at, until that would have cost as much as asking the index.
@@ -1085,8 +1145,13 @@ traffic it unlocks:
   pipeline aggregations over their results. It is bound to the mapping of each
   index, reads columns a block at a time, and joins what segments, splits and
   indexes find before anything is cut off or computed from it.
-- `suggest` with `term` and `phrase`; `profile`.
-- `_count`, `_msearch`.
+- `suggest` with `term` and `phrase`; `highlight`; `collapse`; `rescore`;
+  `profile`.
+- Page after page: `_search/scroll`, `_pit`, `search_after`, `slice`.
+- `_count`, `_msearch`, `_search/template`, `_msearch/template`,
+  `_render/template`.
+- About queries and fields: `_validate/query`, `_explain`, `_field_caps`,
+  `_termvectors`, `_mtermvectors`, `_rank_eval`.
 - `_stats`, `_segments`, `_cat`, `_cluster`, `_nodes`.
 - Analysis: custom analyzers in index settings, `_analyze`, `_synonyms`.
 - Vectors: `dense_vector` mapping, `knn` search, `rrf` and linear fusion.

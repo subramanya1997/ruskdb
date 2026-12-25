@@ -23,7 +23,7 @@ impl FeaturePlan {
     pub fn resolve(asked: &[FieldAsked], ctx: &QueryContext) -> Result<Self> {
         let mut plan: Vec<FeatureField> = Vec::new();
         for asked in asked {
-            let fields = ctx.builder.mapper().feature_fields().iter();
+            let fields = ctx.builder.mapper().feature_fields();
             for field in fields.filter(|field| glob(&asked.name, &field.name)) {
                 if asked.format.is_some() {
                     let of_type = match field.options.kind {
@@ -49,8 +49,14 @@ impl FeaturePlan {
 
     pub fn read(&self, held: &Held<'_>, ctx: &QueryContext, found: &mut Map<String, Value>) {
         for field in &self.0 {
-            let sources = std::iter::once(field.source.as_str()).chain(ctx.copied_to(&field.name));
-            let given = sources.flat_map(|source| held.source.values(source)).collect();
+            let mut given = match field.options.kind {
+                Kind::SparseVector => held.apart(&field.name),
+                _ => Vec::new(),
+            };
+            if given.is_empty() {
+                let sources = std::iter::once(field.source.as_str()).chain(ctx.copied_to(&field.name));
+                given = sources.flat_map(|source| held.source.values(source)).collect();
+            }
             let values = shown(field, given);
             if !values.is_empty() {
                 found.insert(field.name.to_string(), values.into());

@@ -7,8 +7,7 @@
 //! dropped and compare themselves where no interpreter is at hand.
 
 use std::cell::Cell;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::rc::Rc;
 
 use crate::error::{Result, Thrown, painless_error, throw, throw_bare};
 use crate::types;
@@ -17,7 +16,7 @@ use crate::types;
 #[derive(Debug, Clone)]
 pub struct Limits {
     /// Iterations of all loops together, as many as Elasticsearch allows.
-    pub loop_iterations: u32,
+    pub loop_iterations: u64,
     /// Bytes in strings, lists and maps alive at any moment.
     pub memory: usize,
     /// Steps of work: statements, calls, and elements or characters that
@@ -31,12 +30,23 @@ impl Default for Limits {
     }
 }
 
+impl Limits {
+    /// For runs that somebody can stop. As in Elasticsearch their loops may go
+    /// on until that happens, though not for minutes.
+    pub(crate) fn stoppable(self) -> Self {
+        Self { loop_iterations: u64::MAX, work: self.work.max(2_000_000_000), ..self }
+    }
+}
+
+/// Tells whether a run is to stop.
+pub(crate) type Stop = Rc<dyn Fn() -> bool>;
+
 /// Levels of nested evaluation, across function calls. Each takes up to about
 /// 200 bytes of stack when optimised and several times that when not, and
 /// threads of the server have 2 MiB.
 pub(crate) const MAX_DEPTH: u32 = if cfg!(debug_assertions) { 700 } else { 4_000 };
 
-/// How often the host is asked whether the run was cancelled.
+/// After how many steps the host is asked whether to stop.
 const SLICE: i64 = 100_000;
 
 struct Meter {
@@ -45,7 +55,7 @@ struct Meter {
     /// Counts down; the rest of the budget is in `reserve`.
     slice: Cell<i64>,
     reserve: Cell<u64>,
-    loops: Cell<u32>,
+    loops: Cell<u64>,
     depth: Cell<u32>,
     /// Set once the run went too deep, which ends it. Comparing two values
     /// cannot fail, and would otherwise go down the next branch as far.
@@ -72,7 +82,7 @@ pub(crate) struct Saved {
     live_limit: usize,
     slice: i64,
     reserve: u64,
-    loops: u32,
+    loops: u64,
     depth: u32,
     overflown: bool,
 }
@@ -216,15 +226,17 @@ pub(crate) fn exhausted() -> bool {
 
 /// Fails if the run has used too much, or was cancelled.
 #[inline]
-pub(crate) fn check(cancel: Option<&Arc<AtomicBool>>) -> Result<()> {
-    METER.with(|m| {
-        if m.slice.get() >= 0 && m.live.get() <= m.live_limit.get() { Ok(()) } else { m.refill(cancel) }
-    })
+pub(crate) fn check(stop: Option<&Stop>) -> Result<()> {
+    METER.with(
+        |m| {
+            if m.slice.get() >= 0 && m.live.get() <= m.live_limit.get() { Ok(()) } else { m.refill(stop) }
+        },
+    )
 }
 
 /// Counts an iteration of a loop.
 #[inline]
-pub(crate) fn iteration(cancel: Option<&Arc<AtomicBool>>) -> Result<()> {
+pub(crate) fn iteration(stop: Option<&Stop>) -> Result<()> {
     METER.with(|m| {
         let left = m.loops.get();
         if left == 0 {
@@ -234,17 +246,17 @@ pub(crate) fn iteration(cancel: Option<&Arc<AtomicBool>>) -> Result<()> {
         }
         m.loops.set(left - 1);
         m.slice.set(m.slice.get() - 1);
-        if m.slice.get() >= 0 && m.live.get() <= m.live_limit.get() { Ok(()) } else { m.refill(cancel) }
+        if m.slice.get() >= 0 && m.live.get() <= m.live_limit.get() { Ok(()) } else { m.refill(stop) }
     })
 }
 
 impl Meter {
     #[cold]
-    fn refill(&self, cancel: Option<&Arc<AtomicBool>>) -> Result<()> {
+    fn refill(&self, stop: Option<&Stop>) -> Result<()> {
         if self.live.get() > self.live_limit.get() {
             return Err(out_of_memory());
         }
-        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        if stop.is_some_and(|is_due| is_due()) {
             return Err(throw(types::TASK_CANCELLED, "the script was cancelled"));
         }
         if self.overflown.get() {

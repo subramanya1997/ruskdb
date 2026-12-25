@@ -130,7 +130,7 @@ impl Aggregation for Histogram {
             Some((values, ends)) => (values, Some(ends)),
             None => (self.source.bind(binding, accepts, self.kind())?, None),
         };
-        let extended = self.extended.resolve(&values, binding.occasion.now)?;
+        let mut extended = self.extended.resolve(&values, binding.occasion.now)?;
         let mut hard = self.hard.resolve(&values, binding.occasion.now)?;
         for (limits, key) in [(&extended, "extended_bounds"), (&hard, "hard_bounds")] {
             if let (Some(min), Some(max)) = (limits.min, limits.max)
@@ -155,10 +155,17 @@ impl Aggregation for Histogram {
             )));
         }
         if let Steps::Dates(rounding) = &self.how {
-            let round =
-                |limit: &mut Option<f64>| *limit = limit.map(|limit| rounding.round(limit as i64) as f64);
-            round(&mut hard.min);
-            round(&mut hard.max);
+            // Limits name buckets as they would be without the offset. It then
+            // moves those that are to be there at least, but not the limits
+            // outside of which there are none.
+            let (plain, offset) = rounding.split_offset();
+            let round = |limit: f64| plain.round(limit as i64);
+            for limit in [&mut hard.min, &mut hard.max] {
+                *limit = limit.map(|limit| round(limit) as f64);
+            }
+            for limit in [&mut extended.min, &mut extended.max] {
+                *limit = limit.map(|limit| round(limit).saturating_add(offset) as f64);
+            }
         }
         let how = self.how.clone();
         Ok(match ends {
@@ -336,7 +343,7 @@ impl Bound for BoundHistogram {
     }
 
     fn collector(&self, segment: &Segment<'_>, subs: Subs) -> Result<Box<dyn Collector>> {
-        let column = self.values.open(segment.reader)?;
+        let column = self.values.open(segment)?;
         let coder = Coder::new(&self.how, &column);
         Ok(Box::new(HistogramCollector {
             tally: Tally::new(coder.width, subs, segment.budget),
@@ -374,7 +381,14 @@ const LISTED: usize = 4096;
 impl Coder {
     pub fn new(how: &Steps, column: &Column) -> Self {
         let held = column.held();
-        let (least, most) = column.bounds().unwrap_or((0, 0));
+        let Some((least, most)) = column.bounds() else {
+            // One that no document is in.
+            let how = match how {
+                &Steps::Numbers { interval, offset } => How::Numbers { interval, offset, first: 0.0, held },
+                Steps::Dates(_) => How::Listed(vec![(0, 0)]),
+            };
+            return Self { how, width: 1 };
+        };
         let rounding = match how {
             Steps::Numbers { interval, offset } => {
                 let (interval, offset) = (*interval, *offset);
@@ -392,7 +406,9 @@ impl Coder {
         };
         let (least, most) = (held.whole(least), held.whole(most));
         let first = rounding.round(least);
-        if let (true, Some(millis)) = (held.is_date(), rounding.even())
+        // From one end of time to the other is more than an `i64` holds.
+        let apart = first <= least && most.checked_sub(first).is_some();
+        if let (true, Some(millis)) = (held.is_date() && apart, rounding.even())
             && let (Some(raw), Some(length)) =
                 (held.raw_of_millis(first), millis.checked_mul(held.per_milli()))
         {
@@ -416,7 +432,7 @@ impl Coder {
                 return Self { how: How::Listed(starts), width };
             }
         }
-        let width = (rounding.round(most) - first) as u64 + 1;
+        let width = rounding.round(most).wrapping_sub(first) as u64 + 1;
         Self { how: How::Each { rounding: rounding.clone(), first, held }, width }
     }
 
@@ -430,7 +446,9 @@ impl Coder {
             How::FarNumbers { interval, offset, held } => Real::new(step(*held, *interval, *offset)).0,
             How::Even { first, length, .. } => (raw - first) / length,
             How::Listed(starts) => starts.partition_point(|start| start.0 <= raw).saturating_sub(1) as u64,
-            How::Each { rounding, first, held } => (rounding.round(held.whole(raw)) - first) as u64,
+            How::Each { rounding, first, held } => {
+                rounding.round(held.whole(raw)).wrapping_sub(*first) as u64
+            }
         }
     }
 
@@ -450,7 +468,7 @@ impl Coder {
             How::FarNumbers { .. } => Key::Double(Real(code)),
             How::Even { start, millis, .. } => Key::Long(start + millis * code as i64),
             How::Listed(starts) => Key::Long(starts[code as usize].1),
-            How::Each { first, .. } => Key::Long(first + code as i64),
+            How::Each { first, .. } => Key::Long(first.wrapping_add(code as i64)),
         }
     }
 }
@@ -504,25 +522,24 @@ impl Collector for HistogramCollector {
                     Some(at as u64)
                 })
             }
-            How::Each { rounding, first, held } => tally
-                .collect(block, fetched, codes, |raw| Some((rounding.round(held.whole(raw)) - first) as u64)),
+            How::Each { rounding, first, held } => tally.collect(block, fetched, codes, |raw| {
+                Some(rounding.round(held.whole(raw)).wrapping_sub(*first) as u64)
+            }),
         }
     }
 
     fn finish(&mut self, owners: &[u32]) -> Result<Vec<Partial>> {
         let mut wanted = self.tally.counted(owners);
         let hard = self.hard;
-        for buckets in &mut wanted {
-            if hard != Limits::default() {
+        if hard != Limits::default() {
+            for buckets in &mut wanted {
                 buckets.retain(|bucket| {
-                    let begins = match (&self.coder.how, self.coder.key(bucket.code)) {
-                        (
-                            How::Numbers { interval, .. } | How::FarNumbers { interval, .. },
-                            Key::Double(step),
-                        ) => step.get() * interval,
-                        (_, key) => key.number().unwrap_or(0.0),
-                    };
-                    hard.min.is_none_or(|min| begins >= min) && hard.max.is_none_or(|max| begins < max)
+                    let begins = self.coder.start(bucket.code);
+                    let number = begins.number().unwrap_or(0.0);
+                    // Of numbers, the one that begins at the greatest is let in.
+                    let inclusive = matches!(begins, Key::Double(_));
+                    hard.min.is_none_or(|min| number >= min)
+                        && hard.max.is_none_or(|max| number < max || inclusive && number == max)
                 });
             }
         }
