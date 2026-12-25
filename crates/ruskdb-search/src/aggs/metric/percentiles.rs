@@ -263,6 +263,8 @@ impl Bound for BoundPercentiles {
         let column = self.values.open(segment)?;
         let (held, lease, asked) = (column.held(), Lease::new(segment.budget), self.asked.clone());
         let fetched = Fetched::default();
+        let finite = |raw: u64| held.number(raw).is_finite();
+        let all_finite = column.bounds().is_none_or(|(least, most)| finite(least) && finite(most));
         Ok(match self.method {
             Method::Digest(compression) => Box::new(Digests {
                 column,
@@ -271,15 +273,24 @@ impl Bound for BoundPercentiles {
                 asked,
                 digests: Vec::new(),
                 added: 0,
+                all_finite,
                 fetched,
                 lease,
             }),
             Method::Hdr(digits) => {
                 let (zeros, steps) = Default::default();
                 let bits = hdr::bits_of(digits);
-                Box::new(Hdrs { column, held, bits, asked, zeros, steps, fetched, lease })
+                Box::new(Hdrs { column, held, bits, asked, zeros, steps, all_finite, fetched, lease })
             }
         })
+    }
+}
+
+/// Refuses what has no place among other numbers.
+fn check(raws: &[u64], held: Held) -> Result<()> {
+    match raws.iter().map(|raw| held.number(*raw)).find(|number| !number.is_finite()) {
+        Some(number) => Err(refused(format!("Invalid value: {}", java_double(number)))),
+        None => Ok(()),
     }
 }
 
@@ -291,6 +302,7 @@ struct Digests {
     digests: Vec<Digest>,
     /// How many numbers there were.
     added: usize,
+    all_finite: bool,
     fetched: Fetched,
     lease: Lease,
 }
@@ -327,6 +339,9 @@ impl Collector for Digests {
         }
         self.column.fetch(block.docs, &mut self.fetched);
         let (fetched, held) = (&self.fetched, self.held);
+        if !self.all_finite {
+            check(&fetched.raws, held)?;
+        }
         match block.owners {
             Owners::All(owner) => {
                 self.digests[owner as usize].add_all(fetched.raws.iter().map(|&raw| held.number(raw)));
@@ -361,6 +376,7 @@ struct Hdrs {
     zeros: Vec<u64>,
     /// Numbers by bucket and step.
     steps: NumberMap<(u32, u32), u64>,
+    all_finite: bool,
     fetched: Fetched,
     lease: Lease,
 }
@@ -390,6 +406,9 @@ impl Collector for Hdrs {
         }
         grow(&mut self.zeros, block.buckets);
         self.column.fetch(block.docs, &mut self.fetched);
+        if !self.all_finite {
+            check(&self.fetched.raws, self.held)?;
+        }
         for (i, &raw) in self.fetched.raws.iter().enumerate() {
             let (number, owner) = (self.held.number(raw), block.owners.of(self.fetched.at(i)));
             if number < 0.0 {

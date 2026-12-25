@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::ops::{Index, IndexMut};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use parking_lot::{Mutex, RwLock};
 use ruskdb_common::{DenseVector, Error, Result};
@@ -103,32 +103,58 @@ impl Group {
 /// Seconds after which what was done counts for half in the recent load.
 const HALF_LIFE: f64 = 300.0;
 
-/// How long something was done lately. What is longer ago counts for less.
+/// How long something was done lately, worked out from a counter of
+/// microseconds. What is longer ago counts for less, second by second.
+#[derive(Default)]
 struct Lately {
-    seconds: f64,
-    at: Instant,
+    /// Up to which second since the counting began.
+    second: AtomicU64,
+    known: Mutex<Known>,
+}
+
+#[derive(Default)]
+struct Known {
+    /// What counts of all before that second, in microseconds.
+    micros: f64,
+    /// Where the counter was then.
+    counter: u64,
 }
 
 impl Lately {
-    /// What is left at a later moment of what counted at an earlier one.
-    fn left(from: Instant, to: Instant) -> f64 {
-        (-to.duration_since(from).as_secs_f64() / HALF_LIFE).exp2()
+    /// What is left of something after so many seconds.
+    fn left(seconds: f64) -> f64 {
+        (-seconds / HALF_LIFE).exp2()
     }
 
-    fn add(&mut self, took: Duration, now: Instant) {
-        self.seconds = self.seconds * Self::left(self.at, now) + took.as_secs_f64();
-        self.at = now;
-    }
-
-    /// How many were at it at a time, on average, if counting began at
-    /// `since`.
-    fn load(&self, since: Instant, now: Instant) -> f64 {
-        if self.seconds == 0.0 {
-            return 0.0;
+    /// To be called before something is added to the counter. The first one
+    /// in a second has some work, and nobody waits for it.
+    fn turn(&self, counter: &AtomicU64, second: u64) {
+        let before = self.second.load(Relaxed);
+        if before >= second {
+            return;
         }
+        let Some(mut known) = self.known.try_lock() else { return };
+        // Another one may have been here in between.
+        let before = self.second.load(Relaxed);
+        if before >= second {
+            return;
+        }
+        let counter = counter.load(Relaxed);
+        let more = counter.saturating_sub(known.counter) as f64;
+        *known = Known { micros: (known.micros + more) * Self::left((second - before) as f64), counter };
+        self.second.store(second, Relaxed);
+    }
+
+    /// How many were at it at a time, on average, if counting began so many
+    /// seconds ago.
+    fn load(&self, counter: &AtomicU64, counted: f64) -> f64 {
+        let known = self.known.lock();
+        let more = counter.load(Relaxed).saturating_sub(known.counter) as f64;
+        let since = (counted - self.second.load(Relaxed) as f64).max(0.0);
+        let seconds = (known.micros + more) / 1e6 * Self::left(since);
         // Were one always at it, this many seconds would count.
-        let all = (1.0 - Self::left(since, now)) * HALF_LIFE / std::f64::consts::LN_2;
-        self.seconds * Self::left(self.at, now) / all.max(1e-6)
+        let all = (1.0 - Self::left(counted)) * HALF_LIFE / std::f64::consts::LN_2;
+        if seconds == 0.0 { 0.0 } else { seconds / all.max(1e-6) }
     }
 }
 
@@ -136,20 +162,18 @@ pub struct Counters {
     counts: [AtomicU64; COUNTS],
     groups: Mutex<BTreeMap<String, Group>>,
     since: Instant,
-    searches: Mutex<Lately>,
-    writes: Mutex<Lately>,
+    searches: Lately,
+    writes: Lately,
 }
 
 impl Default for Counters {
     fn default() -> Self {
-        let since = Instant::now();
-        let nothing = || Mutex::new(Lately { seconds: 0.0, at: since });
         Self {
             counts: std::array::from_fn(|_| AtomicU64::new(0)),
             groups: Mutex::default(),
-            since,
-            searches: nothing(),
-            writes: nothing(),
+            since: Instant::now(),
+            searches: Lately::default(),
+            writes: Lately::default(),
         }
     }
 }
@@ -159,12 +183,24 @@ impl Counters {
         self.counts[count as usize].fetch_add(n, Relaxed);
     }
 
+    /// Adds the time that a search or a write took until `now`.
+    fn took(&self, count: Count, micros: u64, now: Instant) {
+        let (counter, second) = (&self.counts[count as usize], now.duration_since(self.since).as_secs());
+        match count {
+            Count::QueryMicros => self.searches.turn(counter, second),
+            Count::IndexMicros => self.writes.turn(counter, second),
+            _ => {}
+        }
+        counter.fetch_add(micros, Relaxed);
+    }
+
     fn loads(&self) -> Loads {
-        let now = Instant::now();
+        let counted = self.since.elapsed().as_secs_f64();
+        let load = |lately: &Lately, count: Count| lately.load(&self.counts[count as usize], counted);
         Loads {
-            counted: now.duration_since(self.since).as_secs_f64(),
-            searches: self.searches.lock().load(self.since, now),
-            writes: self.writes.lock().load(self.since, now),
+            counted,
+            searches: load(&self.searches, Count::QueryMicros),
+            writes: load(&self.writes, Count::IndexMicros),
         }
     }
 }
@@ -317,10 +353,9 @@ impl Doing {
         };
         for counters in &self.counters {
             counters.add(Count::Queries, one.queries);
-            counters.add(Count::QueryMicros, one.micros);
+            counters.took(Count::QueryMicros, one.micros, now);
             counters.add(Count::QueryFailures, one.failures);
             counters.add(Count::Fetches, one.fetches);
-            counters.searches.lock().add(took, now);
             if groups.is_empty() {
                 continue;
             }
@@ -406,7 +441,6 @@ impl Node {
             (Count::Bulks, 1),
             (Count::BulkMicros, took),
             (Count::BulkBytes, bytes as u64),
-            (if only_deletes { Count::DeleteMicros } else { Count::IndexMicros }, took),
             (Count::Indexed, indexed),
             (Count::Deleted, deleted),
             (Count::Noops, noops),
@@ -415,9 +449,8 @@ impl Node {
         ] {
             counters.add(count, n);
         }
-        if !only_deletes {
-            counters.writes.lock().add(Duration::from_micros(took), Instant::now());
-        }
+        let count = if only_deletes { Count::DeleteMicros } else { Count::IndexMicros };
+        counters.took(count, took, Instant::now());
         results
     }
 
@@ -513,18 +546,28 @@ mod tests {
 
     #[test]
     fn what_is_long_ago_counts_for_less() {
-        let since = Instant::now();
-        let at = |seconds: u64| since + Duration::from_secs(seconds);
-        let mut lately = Lately { seconds: 0.0, at: since };
-        assert_eq!(lately.load(since, since), 0.0);
+        let (lately, counter) = (Lately::default(), AtomicU64::new(0));
+        let add = |micros: u64, second: u64| {
+            lately.turn(&counter, second);
+            counter.fetch_add(micros, Relaxed);
+        };
+        let load = |counted: f64| lately.load(&counter, counted);
+        assert_eq!(load(0.0), 0.0);
         // Two at a time, all the time.
-        for second in 1..=600 {
-            lately.add(Duration::from_secs(2), at(second));
+        for quarter in 0..2400 {
+            add(500_000, quarter / 4);
         }
-        assert!((lately.load(since, at(600)) - 2.0).abs() < 0.01);
-        let later = lately.load(since, at(900));
+        assert!((load(600.0) - 2.0).abs() < 0.01);
+        let later = load(900.0);
         assert!((later - 2.0 * 0.5 * (1.0 - 0.25) / (1.0 - 0.125)).abs() < 0.01, "{later}");
-        assert!(lately.load(since, at(1_000_000)) < 1e-9);
+        assert!(load(1_000_000.0) < 1e-9);
+        // What comes after a long time counts in full, and only that.
+        add(3_000_000, 1_000_000);
+        let one = 3.0 * std::f64::consts::LN_2 / HALF_LIFE;
+        assert!((load(1_000_000.0) - one).abs() < 1e-6);
+        // One that began in an earlier second changes nothing before it.
+        add(3_000_000, 999_999);
+        assert!((load(1_000_000.0) - 2.0 * one).abs() < 1e-6);
     }
 
     #[test]

@@ -9,7 +9,7 @@ use super::counter::Counter;
 use super::include::Filter;
 use super::tally::{Counted, Tally};
 use crate::aggs::answer::{Answer, Bucket, Finishing, object};
-use crate::aggs::block::{Block, Collector, NOWHERE, Subs};
+use crate::aggs::block::{Block, Collector, NOWHERE, Subs, check_buckets_of};
 use crate::aggs::options::{Options, refused};
 use crate::aggs::order::{self, Order, sort_by};
 use crate::aggs::partial::{Group, Keyed, Partial, UNKNOWN, join_keyed};
@@ -201,17 +201,33 @@ pub(crate) fn pick(
         waiting.sort_unstable_by(compare);
     }
     let mut list = Vec::with_capacity(waiting.len());
-    for (key, group, error) in waiting {
-        let (subs, noted) = finishing.aside(|| agg.subs.finish(group.subs, finishing))?;
-        list.push(One { key, count: group.count, error, subs, noted });
-    }
     if order.needs_subs() {
-        sort_by(&mut list, order, |one| one.count, |one| &one.subs, |one| &one.key);
-        if list.len() > sizes.size {
-            other += list.drain(sizes.size..).map(|one| one.count).sum::<u64>();
+        let mut cut = |list: &mut Vec<One>| {
+            sort_by(list, order, |one| one.count, |one| &one.subs, |one| &one.key);
+            if list.len() > sizes.size {
+                other += list.drain(sizes.size..).map(|one| one.count).sum::<u64>();
+            }
+            let held = list.len() + list.iter().map(|one| one.noted).sum::<usize>();
+            check_buckets_of(held, finishing.most_buckets).map(|()| held)
+        };
+        // Those that are not among the first go before they take much room.
+        let mut held = 0;
+        for (key, group, error) in waiting {
+            let (subs, noted) = finishing.aside(|| agg.subs.finish(group.subs, finishing))?;
+            list.push(One { key, count: group.count, error, subs, noted });
+            held += 1 + noted;
+            if held > 2 * finishing.most_buckets {
+                held = cut(&mut list)?;
+            }
+        }
+        finishing.add_buckets(cut(&mut list)?)?;
+    } else {
+        finishing.add_buckets(waiting.len())?;
+        for (key, group, error) in waiting {
+            let subs = agg.subs.finish(group.subs, finishing)?;
+            list.push(One { key, count: group.count, error, subs, noted: 0 });
         }
     }
-    finishing.add_buckets(list.len() + list.iter().map(|one| one.noted).sum::<usize>())?;
     let shown = list.into_iter().map(|one| {
         let mut bucket = bucket(one.key, one.count, one.subs);
         if show_errors {
@@ -289,8 +305,11 @@ impl Bound for BoundTerms {
     }
 
     fn collector(&self, segment: &Segment<'_>, subs: Subs) -> Result<Box<dyn Collector>> {
+        // A runtime field has values for all documents then.
+        let sight = (self.zeros && self.values.maker.is_some()).then(|| segment.sight.of_all());
+        let segment = &Segment { sight: sight.as_ref().unwrap_or(segment.sight), ..*segment };
         let column = self.values.open(segment)?;
-        let allowed = self.filter.allowed(&column, &self.values.format)?;
+        let allowed = self.filter.allowed(&column, &self.values.format, segment)?;
         let zeros = self.zeros.then(|| segment.reader.max_doc());
         TermsCollector::boxed(column.possible(), &self.order, &self.sizes, segment, subs, zeros, |subs| {
             Counter::new(column, allowed, subs, segment.budget)
@@ -456,7 +475,7 @@ impl Collector for TermsCollector {
         }
         let mut wanted = self.counter.tally.counted(owners);
         if let Some(docs) = self.zeros {
-            let all = self.counter.everything(docs);
+            let all = self.counter.everything(docs)?;
             let backwards = matches!(self.order.0.first(), Some((order::By::Key, true)));
             for buckets in &mut wanted {
                 buckets.sort_unstable_by_key(|bucket| bucket.code);

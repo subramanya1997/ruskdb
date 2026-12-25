@@ -245,26 +245,63 @@ name that must be an alias, a single document that is no JSON. A document that
 cannot be kept either is answered with the error it was refused for, and the
 other one as `suppressed`.
 
-The indexes of a failure store are deleted when all in them is older than the
-retention, 30 days if none is given. Every node looks for them every five
-minutes, unless it was started with `--no-lifecycles`. As this deletes data
-without being asked, these rules hold:
+A data stream can have a lifecycle (`_data_stream/{name}/_lifecycle`, at first
+from its template): its indexes are deleted when all in them is older than
+`data_retention`. A failure store has one unless it is turned off, with 30 days.
+Settings of the cluster say for how long documents are kept if a stream has a
+lifecycle that does not say it, and at most
+(`data_streams.lifecycle.retention.default`, `.max` and `.failures_default`).
+They do not give a lifecycle to a stream without one, and are not for streams
+whose names begin with a dot.
+The last index of a stream that has a lifecycle is followed by the next when it
+is too old, by how long documents are kept, or has 200 million documents or
+50 GB. Every node sees to all that every five minutes, unless it was started
+with `--no-lifecycles`. As this deletes data without being asked, these rules
+hold:
 
-- Only an index that the registry has in the failure store of a stream is
-  deleted, never the last one of the row, which takes the next failure.
+- Only an index that the registry has in the row of a stream with a lifecycle is
+  deleted, never the last one of the row, which takes the next document. A
+  stream that has not been given a lifecycle, like all those from before there
+  were any, keeps its documents for ever.
 - Its age counts from its rollover, which is recorded in the registry by the
   clock of the bucket: the time the bucket gives to the empty object `clock`
   when that is written. If an index has no such record, the time of its last
-  change is noted, and only the next pass may act on it.
+  change is noted, and only the next pass may act on it. If the index says
+  itself from when on its age counts (`index.lifecycle.origination_date`), that
+  is taken instead, be it earlier or later. Other nodes may notice an earlier
+  one up to an hour late.
+- What is to be deleted is announced in the log one pass before, with its age,
+  the retention and who has set that. So whoever has shortened a retention by
+  mistake has five minutes at least to take it back. A node only deletes what it
+  has announced itself in the pass directly before.
 - A time in the future is never old. If the clock of the bucket has not gone on
   like that of the process since the last pass, the pass is left out; so is the
   first one of a node.
 - The index is taken out of the stream in one conditional change of the
-  registry, by the retention the stream has at that moment. The change also
-  notes its name and uuid as to be deleted. Only then it is deleted, if it still
-  has that uuid; a node that stops in between leaves the note to the others.
-- An index with a block that forbids to delete it stays, with a warning in the
-  log. Every deletion is logged with the index, its age and the retention.
+  registry, by what the stream and the settings of the cluster say at that
+  moment. The change also notes its name and uuid as to be deleted. Only then it
+  is deleted, if it still has that uuid; a node that stops in between leaves the
+  note to the others. Every deletion is logged with the index, its age and the
+  retention.
+- An index that somebody has blocked, in whatever way, or closed stays, with a
+  warning in the log and in `_health_report`. Elasticsearch deletes some of them.
+  This is looked at once more in the very change that deletes the index. Nothing
+  can be cloned, shrunk or split that is not blocked for writes, so what is
+  being copied that way stays as well.
+- An index with a pin stays: a scroll or a point in time that lasts for some
+  minutes, or an operation by query. `_reindex` pins the indexes of data streams
+  that it reads from the beginning. Shorter searches leave no trace that other
+  nodes could see, so they do not keep an index. A pin that is made in the very
+  moment in which an index is given up comes too late, and what needs it fails.
+  Snapshots, once there are any, will have to pin what they are made of.
+- An index that names a policy (`index.lifecycle.name`) is left alone, unless it
+  does not prefer that (`index.lifecycle.prefer_ilm`): there are no such policies
+  here, but whoever named one did not ask for this. An index of time series stays
+  until its time is over.
+
+`downsampling` is kept for streams that are not time series, for which it means
+nothing, and refused for those that are. `frozen_after` changes nothing: old
+documents are in the bucket like all others.
 
 `_clone`, `_shrink` and `_split` all make a copy, since the number of shards is
 only a setting here. The bucket copies the files, which get new names, so
@@ -288,6 +325,8 @@ the shape of Elasticsearch with what is true here:
   in memory, begin at zero with the node and with every new index, and have to
   be added up over all nodes by whoever wants the total. Sizes and numbers of
   documents come from the manifest and are the same everywhere.
+- The load averages in `_stats` are how many writes and searches a node had at
+  a time. For the recent ones, what is five minutes ago counts for half.
 - What does not exist (heap, translog, shards on the move) is zero where
   clients expect a number, or left out, or refused by name if somebody asks for
   just that.
@@ -298,8 +337,8 @@ the shape of Elasticsearch with what is true here:
 
 Settings of the cluster are accepted if they do something here
 (`action.auto_create_index`, `action.destructive_requires_name`,
-`search.aggs.*metric_scripts`) or are about
-moving shards, which changes nothing. `persistent` ones are in the registry.
+`search.aggs.*metric_scripts`, `search.max_buckets`) or are about moving
+shards, which changes nothing. `persistent` ones are in the registry.
 `transient` ones hold for the node that was asked, until it stops.
 
 Clients of Elasticsearch that insist on talking to it are told so with
@@ -560,6 +599,50 @@ uses. A text is gone through once, from the front to the back, however many
 fragments it has. The work that all hits of an index may take together is
 limited, and so is the length of a value
 (`index.highlight.max_analyzed_offset`).
+
+### Aggregations
+
+`ruskdb-search/src/aggs` reads a request into a tree, binds it to the mapping
+of each index, and runs one collector per segment. Collectors take blocks of
+matching documents with the bucket each is in, and read whole columns of them;
+words stay ordinals until a segment is done. What segments, splits and indexes
+find is joined first. Only then are lists cut, other aggregations computed
+from the results, and documents fetched, those of the final answer alone.
+
+Memory is counted per request, an answer has at most 65,536 buckets (the
+cluster setting `search.max_buckets` can lower that), and scripts over results
+have ten seconds together. A few things are not as in Elasticsearch, where a
+search goes to shards that know nothing of each other:
+
+- `significant_terms` and `significant_text` count over all splits, and
+  without deleted documents. `rare_terms` is exact.
+- `sampler` and `diversified_sampler` take their best documents from each
+  segment. `random_sampler` takes the same documents for the same seed as long
+  as a segment exists.
+- `variable_width_histogram` joins the closest means exactly, for up to 50,000
+  numbers of a segment.
+- A `scripted_metric` has one state per segment that has matches, and its
+  answer is never kept.
+- `geo_distance` refuses a `script` beside its `field`. Elasticsearch takes it
+  and leaves it out without a word.
+- A composite source `geotile_grid` with `bounds` and `missing_bucket` counts
+  every document without a point inside the bounds as missing. Elasticsearch
+  counts only some of them.
+- In a histogram source of `composite`, zeros of both signs are one bucket.
+- What stands in for a `missing` value has the type that the field has in the
+  first of the searched indexes that knows it. Elasticsearch goes by the first
+  index alone, and refuses the request or leaves documents out.
+- A value that is not a number is in no range, and percentiles refuse those
+  and infinite ones, with `hdr` as well.
+- An order by another aggregation may take more buckets than an answer can
+  have. A request gets a thousand times that limit for them.
+- `geohex_grid` and `geo_line` are not supported yet.
+
+Gaps between buckets are only filled once it is known that their number stays
+within the limit, so two dates at both ends of time cost as much as any two.
+
+A profile tells only what was measured, so details of Lucene that have no
+equal are missing from it.
 
 ### Scrolls and points in time
 
