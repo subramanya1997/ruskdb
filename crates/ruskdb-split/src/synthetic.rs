@@ -9,7 +9,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use ruskdb_common::{FieldType, Kind, java_text};
 use serde_json::{Map, Number, Value};
 
-use crate::document::Node;
+use crate::document::{Node, is_longer};
+use crate::flattened::{Found, each_value};
 use crate::mapper::{DocMapper, MappedField};
 use crate::ranges::{float_value, place_of, place_of_ip};
 use crate::values::{Scalar, base64_text, ip_text};
@@ -77,7 +78,13 @@ pub(crate) fn forms(fields: &[MappedField]) -> Vec<(usize, Form)> {
             },
             Kind::MatchOnlyText | Kind::SearchAsYouType => stored,
             Kind::TokenCount => Form::Given,
-            Kind::Keyword | Kind::Boolean | Kind::Date | Kind::DateNanos | Kind::Ip | Kind::Binary
+            Kind::Keyword
+            | Kind::Boolean
+            | Kind::Date
+            | Kind::DateNanos
+            | Kind::Ip
+            | Kind::Binary
+            | Kind::Flattened
                 if column(field) =>
             {
                 own
@@ -88,6 +95,22 @@ pub(crate) fn forms(fields: &[MappedField]) -> Vec<(usize, Form)> {
         (number, form)
     };
     fields.iter().enumerate().filter(|(_, field)| !field.sub_field).map(form).collect()
+}
+
+/// Objects within objects that a synthetic source makes of the dots in a key
+/// of a flattened field. JSON that is deeper than some hundred cannot be read
+/// again.
+const NESTED: usize = 50;
+
+/// Puts a value where the dots in its key lead. They stay in it if there is
+/// something else on the way.
+fn put(out: &mut Map<String, Value>, key: &str, value: Value, room: usize) {
+    if let Some((first, rest)) = key.split_once('.').filter(|_| room > 0)
+        && let Value::Object(inner) = out.entry(first).or_insert_with(|| Map::new().into())
+    {
+        return put(inner, rest, value, room - 1);
+    }
+    out.insert(key.to_string(), value);
 }
 
 /// What has been found of an object.
@@ -101,6 +124,8 @@ enum Slot<'v> {
     Given(Vec<&'v Value>),
     /// The values of a field that is mapped, one by one.
     Values(&'v Node, Vec<&'v Value>),
+    /// The objects of a flattened field, or what is at a key of one.
+    Flat(&'v Node, Vec<(Option<&'v str>, &'v Value)>),
 }
 
 impl<'v> Object<'v> {
@@ -109,7 +134,16 @@ impl<'v> Object<'v> {
             Entry::Vacant(free) => drop(free.insert(Slot::Given(vec![value]))),
             Entry::Occupied(mut found) => match found.get_mut() {
                 Slot::Given(values) | Slot::Values(_, values) | Slot::Object(_, values) => values.push(value),
+                Slot::Flat(_, values) => values.push((None, value)),
             },
+        }
+    }
+
+    /// Something of the flattened field `name`.
+    fn give_flat(&mut self, node: &'v Node, name: &str, key: Option<&'v str>, value: &'v Value) {
+        match self.0.entry(name.to_string()).or_insert_with(|| Slot::Flat(node, Vec::new())) {
+            Slot::Flat(_, values) => values.push((key, value)),
+            Slot::Given(values) | Slot::Values(_, values) | Slot::Object(_, values) => values.push(value),
         }
     }
 
@@ -147,7 +181,7 @@ impl<'v> Source<'v> {
         }
     }
 
-    fn entry(&self, node: &'v Node, key: &str, value: &'v Value, listed: bool, out: &mut Object<'v>) {
+    fn entry(&self, node: &'v Node, key: &'v str, value: &'v Value, listed: bool, out: &mut Object<'v>) {
         let (name, rest) = key.split_once('.').map_or((key, None), |(name, rest)| (name, Some(rest)));
         match (node.children.get(name), rest) {
             (None, None) => out.give(name, value),
@@ -157,6 +191,11 @@ impl<'v> Source<'v> {
                     Some(object) => self.entry(child, rest, value, listed, object),
                     None => out.give(key, value),
                 }
+            }
+            (Some(child), Some(rest))
+                if child.flat && child.form != Form::Given && child.keep == Keep::None =>
+            {
+                out.give_flat(child, name, Some(rest), value);
             }
             (_, Some(rest)) => out.give_dotted(name, rest, value),
         }
@@ -174,12 +213,14 @@ impl<'v> Source<'v> {
                 }
             }
             Value::Array(items) => items.iter().for_each(|item| self.found(node, name, item, true, out)),
+            value if node.flat => out.give_flat(node, name, None, value),
             value if node.leaf => match out.0.entry(name.to_string()) {
                 Entry::Vacant(free) => drop(free.insert(Slot::Values(node, vec![value]))),
                 Entry::Occupied(mut found) => match found.get_mut() {
                     Slot::Values(_, values) | Slot::Given(values) | Slot::Object(_, values) => {
                         values.push(value);
                     }
+                    Slot::Flat(_, values) => values.push((None, value)),
                 },
             },
             Value::Object(fields) => match out.object(name) {
@@ -200,11 +241,58 @@ impl<'v> Source<'v> {
                 },
                 Slot::Given(values) => as_given(values)?,
                 Slot::Values(node, values) => self.values(node, values)?,
+                Slot::Flat(node, values) => self.flat(node, values)?,
             };
             Some((name, value))
         });
         let written: Map<String, Value> = written.collect();
         (!written.is_empty()).then_some(Value::Object(written))
+    }
+
+    /// The values of a flattened field: an object made of their keys, and
+    /// after them those of the keys with fields of their own.
+    fn flat(&self, node: &'v Node, values: Vec<(Option<&'v str>, &'v Value)>) -> Option<Value> {
+        let Form::Column { field, .. } = node.form else { return None };
+        let field = &self.mapper.all()[field];
+        let mut words: BTreeMap<String, (Vec<String>, Vec<String>)> = BTreeMap::new();
+        let mut own = Object::default();
+        for (before, value) in values {
+            let read = each_value(Some(node), before, value, usize::MAX, &mut |key, found, value| {
+                if let Found::Mapped(inner) = found {
+                    self.found(inner, key, value, false, &mut own);
+                    return Ok(());
+                }
+                let value = if value.is_null() { field.null_value.as_ref() } else { Some(value) };
+                let Some(word) = value.and_then(|value| self.written.word(value, true)) else {
+                    return Ok(());
+                };
+                if !words.contains_key(key) {
+                    words.insert(key.to_string(), Default::default());
+                }
+                if let Some((held, left_out)) = words.get_mut(key) {
+                    let fits = field.ignore_above.is_none_or(|most| !is_longer(&word, most));
+                    if fits { held } else { left_out }.push(word.into_owned());
+                }
+                Ok(())
+            });
+            read.ok()?;
+        }
+        let mut out = Map::new();
+        for (key, (mut held, mut left_out)) in words {
+            if !field.flat.is_some_and(|flat| flat.keeps_order) {
+                held.sort_unstable();
+                held.dedup();
+            }
+            left_out.sort_unstable();
+            left_out.dedup();
+            held.append(&mut left_out);
+            let value = if held.len() == 1 { held.pop().into() } else { held.into() };
+            put(&mut out, &key, value, NESTED);
+        }
+        if let Some(Value::Object(own)) = self.write(own) {
+            out.extend(own);
+        }
+        (!out.is_empty()).then_some(Value::Object(out))
     }
 
     fn values(&self, node: &Node, values: Vec<&Value>) -> Option<Value> {
@@ -402,6 +490,47 @@ mod tests {
                 "{mapping}"
             );
         }
+    }
+
+    #[test]
+    fn flattened_values_are_put_where_their_keys_lead() {
+        let flattened = |options: Value| {
+            let mut field = json!({ "type": "flattened" });
+            field.as_object_mut().unwrap().extend(options.as_object().unwrap().clone());
+            field
+        };
+        let deep = vec!["k"; 300].join(".");
+        for (options, given, expected) in [
+            (
+                json!({}),
+                r#"{"f":{"b":["y",2.50,"y",true],"a":{"c":[{"d":3},{"d":1}]},"a.c.d":2,"e":{},"n":null}}"#,
+                json!({ "a": { "c": { "d": ["1", "2", "3"] } }, "b": ["2.50", "true", "y"] }),
+            ),
+            (json!({}), r#"{"f.a":"x","f":[{"a.b":"y"},{"a":"w"}]}"#, json!({ "a": ["w", "x"], "a.b": "y" })),
+            (json!({}), r#"{"f":{"":{"":"x"}}}"#, json!({ "": { "": "x" } })),
+            (json!({ "null_value": "N" }), r#"{"f":{"a":[null,"b"]}}"#, json!({ "a": ["N", "b"] })),
+            (json!({ "ignore_above": 1 }), r#"{"f":{"a":["cc","b"]}}"#, json!({ "a": ["b", "cc"] })),
+            (
+                json!({ "preserve_leaf_arrays": "exact" }),
+                r#"{"f":{"a":["c",1,"c"]}}"#,
+                json!({ "a": ["c", "1", "c"] }),
+            ),
+            (json!({ "doc_values": false }), r#"{"f":{"a":["c",1,"c"]}}"#, json!({ "a": ["c", 1, "c"] })),
+            (
+                json!({ "properties": { "h.n": { "type": "long" }, "i": { "type": "ip" } } }),
+                r#"{"f":{"h":{"n":[2,"1"],"m":3},"i":"::1","j":4}}"#,
+                json!({ "h": { "m": "3" }, "h.n": [1, 2], "i": "::1", "j": "4" }),
+            ),
+        ] {
+            let mapping = json!({ "properties": { "f": flattened(options) } });
+            let once = rewrite(&mapping, None, given);
+            assert_eq!(once, json!({ "f": expected }), "{mapping}");
+            assert_eq!(rewrite(&mapping, None, &once.to_string()), once, "{mapping}");
+        }
+        let mapping = json!({ "properties": { "f": flattened(json!({})) } });
+        assert_eq!(rewrite(&mapping, None, r#"{"f":{"e":[{}],"n":null}}"#), json!({}));
+        let text = rewrite(&mapping, None, &json!({ "f": { deep: 1 } }).to_string()).to_string();
+        assert!(serde_json::from_str::<Value>(&text).is_ok());
     }
 
     #[test]

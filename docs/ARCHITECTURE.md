@@ -517,6 +517,17 @@ they did not exist.
   without an end unless there are `hard_bounds`. A range cannot have both `gt`
   and `gte`: which of them came last, and would win in Elasticsearch, is not
   known here.
+- `flattened`: all texts, numbers and flags in an object, held as texts. Two
+  columns and two sets of words, however many keys there are: one has the
+  values alone, for `field`, and the other, named like the field with
+  `..keyed` behind it, has each with its key before it, for `field.key`. So
+  the values of a key lie side by side in the dictionary, and what is asked of
+  a key is asked of that stretch. Queries, sorting, aggregations, scripts and
+  fetched values take a key like a keyword, but patterns and typos are refused
+  as they are in Elasticsearch. Counting per key reads the values of all keys
+  of the documents, so a key that is used a lot is better off with a field of
+  its own, which `properties` gives it. The keys and values of a document may
+  have 64 MiB, and objects go 20 deep unless `depth_limit` says otherwise.
 
 ### What is kept of a source
 

@@ -346,6 +346,17 @@ fn only_what_is_asked_for_is_in_the_schema() {
         let found = schema_of(json!({ "properties": { "f": { "type": kind } } }));
         assert_eq!(found, json!(ends(held)), "{kind}");
     }
+    let whole = words("raw", "basic", false);
+    for (options, indexing, fast) in [
+        (json!({}), whole.clone(), true),
+        (json!({ "index": false }), Value::Null, true),
+        (json!({ "doc_values": false }), whole, false),
+    ] {
+        let mut field = json!({ "type": "flattened" });
+        field.as_object_mut().unwrap().extend(options.as_object().unwrap().clone());
+        let wanted = json!([text("f", indexing.clone(), fast), text("f..keyed", indexing, fast)]);
+        assert_eq!(schema_of(json!({ "properties": { "f": field } })), wanted, "{options}");
+    }
 }
 
 #[test]
