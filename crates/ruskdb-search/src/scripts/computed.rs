@@ -209,6 +209,10 @@ impl Reader {
         self.mishap.is_set()
     }
 
+    pub fn mishap(&self) -> &Mishap {
+        &self.mishap
+    }
+
     /// Gives back what this thread holds for it.
     pub fn rest(&self) {
         if let From::Script { run, .. } = &self.from {

@@ -283,6 +283,29 @@ async fn runtime_fields_are_aggregated() {
     assert_eq!(found["more"]["buckets"][0]["bg_count"], 2);
 }
 
+/// What has been counted for whole splits is kept, but not for a request that
+/// understands a field in another way.
+#[tokio::test(flavor = "multi_thread")]
+async fn requests_do_not_get_each_others_counts() {
+    let trips = trips().await;
+    let far = [
+        json!({ "range": { "km": { "gte": 20 } } }),
+        json!({ "query_string": { "query": "km:>=20" } }),
+        json!({ "script": { "script": "doc['km'].size() > 0 && doc['km'].value >= 20" } }),
+    ];
+    for query in far {
+        let body = json!({ "size": 0, "aggs": { "far": { "filter": query } } });
+        for (km, count) in [("", 2), ("emit(1)", 0), ("emit(100)", 4), ("", 2), ("emit(1)", 0)] {
+            let mut body = body.clone();
+            if !km.is_empty() {
+                body["runtime_mappings"] = json!({ "km": { "type": "long", "script": km } });
+            }
+            let found = trips.search("trips", body).await.unwrap().aggregations.unwrap();
+            assert_eq!(found["far"]["doc_count"], count, "{query} with [{km}]");
+        }
+    }
+}
+
 /// A script may well fail for documents that nobody asks about.
 #[tokio::test(flavor = "multi_thread")]
 async fn aggregations_fail_with_the_values_they_need() {

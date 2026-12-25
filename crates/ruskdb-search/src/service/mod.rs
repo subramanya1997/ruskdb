@@ -115,8 +115,10 @@ impl Default for SearchConfig {
 }
 
 pub(crate) struct QueryContext {
-    /// Another one each time a mapping or a setting has changed.
-    pub number: u64,
+    /// Another one each time a mapping or a setting has changed. `None` if a
+    /// request brings fields of its own: what is found with them is not to be
+    /// kept for others.
+    pub number: Option<u64>,
     pub config: Arc<IndexConfig>,
     pub builder: QueryBuilder,
     /// The fields whose values are copied to another, by that one.
@@ -142,14 +144,14 @@ impl QueryContext {
             Some(_) => long.map(|leaf| leaf.path).collect(),
             None => Vec::new(),
         };
-        Ok(Self { number, config: Arc::new(config.clone()), builder, copies, long_fields })
+        Ok(Self { number: Some(number), config: Arc::new(config.clone()), builder, copies, long_fields })
     }
 
     fn with_runtime(&self, definitions: &Map<String, Value>) -> Result<Self> {
         let builder = self.builder.with_runtime(definitions)?;
         let (config, copies, long_fields) =
             (self.config.clone(), self.copies.clone(), self.long_fields.clone());
-        Ok(Self { number: self.number, config, builder, copies, long_fields })
+        Ok(Self { number: None, config, builder, copies, long_fields })
     }
 
     /// A setting of the index that is a number, which may be given as text.
