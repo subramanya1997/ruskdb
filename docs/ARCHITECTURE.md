@@ -744,6 +744,7 @@ they did not exist.
   hidden field `..cells` has the few cells that have all of the shapes: not
   more than 16, and one for most. A `point` is held like a `geo_point`. A
   document's shapes may have 16 MiB as held, and a single one a million places.
+  One that crosses the date line several times with each edge is refused.
   A polygon whose edges cross each other is refused, and looking for that ends
   with an error if the edges are so close to each other that it would take
   long. Circles can be asked for, but not held.

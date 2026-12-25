@@ -14,21 +14,44 @@ use crate::{Lies, Point};
 /// How often lines may go around the earth.
 const MOST_TURNS: f64 = 10.0;
 
-/// How many places a shape may have, also after it has been cut.
+/// How many places a shape may have.
 const MOST_PLACES: usize = 1 << 20;
+
+/// How many places cutting may add to a shape for each that it has. If all of
+/// its edges cross the date line, there are two.
+const MOST_ADDED: usize = 4;
+
+/// How many it may add to any shape: enough for some edges that go all the
+/// way around the earth as often as they may.
+const ALWAYS_ADDED: usize = 128;
 
 /// Counts the places of a shape while it is cut, and the work.
 struct Cutter<'a, T> {
     toll: &'a mut T,
-    places: usize,
+    given: usize,
+    added: usize,
 }
 
-impl<T: Toll> Cutter<'_, T> {
-    fn count(&mut self, places: usize) -> Result<(), String> {
-        self.places += places;
+impl<'a, T: Toll> Cutter<'a, T> {
+    fn new(toll: &'a mut T) -> Self {
+        Self { toll, given: 0, added: 0 }
+    }
+
+    fn count_given(&mut self, places: usize) -> Result<(), String> {
+        self.given += places;
         self.pay(places)?;
-        match self.places > MOST_PLACES {
+        match self.given > MOST_PLACES {
             true => Err(format!("a shape must not have more than {MOST_PLACES} places")),
+            false => Ok(()),
+        }
+    }
+
+    /// A short text would become a large shape otherwise.
+    fn count_added(&mut self, places: usize) -> Result<(), String> {
+        self.added += places;
+        self.pay(places)?;
+        match self.added > ALWAYS_ADDED + MOST_ADDED * self.given {
+            true => Err("a shape must not cross the date line that often".into()),
             false => Ok(()),
         }
     }
@@ -56,7 +79,7 @@ impl Geometry {
     /// should and are wider than half of it lie across the date line: they go
     /// around with the clock, or against it if that is how the others go.
     pub fn settled(self, plane: Plane, turns_left: bool, toll: &mut impl Toll) -> Result<Self, String> {
-        self.settled_by(plane, turns_left, &mut Cutter { toll, places: 0 })
+        self.settled_by(plane, turns_left, &mut Cutter::new(toll))
     }
 
     fn settled_by<T: Toll>(
@@ -65,7 +88,7 @@ impl Geometry {
         turns_left: bool,
         cutter: &mut Cutter<'_, T>,
     ) -> Result<Self, String> {
-        cutter.count(self.own_places())?;
+        cutter.count_given(self.own_places())?;
         if plane == Plane::Flat {
             return match self {
                 Self::Collection(shapes) => {
@@ -316,7 +339,7 @@ fn cut_line<T: Toll>(line: Vec<Position>, cutter: &mut Cutter<'_, T>) -> Result<
             if piece.last() != Some(&cut) {
                 piece.push(cut);
             }
-            cutter.count(2)?;
+            cutter.count_added(2)?;
             end(&mut piece, turns, Some(cut));
             turns += by;
         }
@@ -422,7 +445,7 @@ fn cut_at<T: Toll>(
             begin = end;
         }
     }
-    cutter.count(2 * cuts.len())?;
+    cutter.count_added(2 * cuts.len())?;
     // Along the meridian, every other stretch from one cut to the next is in
     // the region.
     let mut order: Vec<usize> = (0..cuts.len()).collect();
@@ -599,8 +622,8 @@ mod tests {
             if whole.crossing(&mut Free).unwrap().is_some() {
                 continue;
             }
-            let cutter = &mut Cutter { toll: &mut Free, places: 0 };
-            let halves = cut_region(vec![ring], whole.twice_area() < 0.0, cutter).unwrap();
+            let (turns_left, mut free) = (whole.twice_area() < 0.0, Free);
+            let halves = cut_region(vec![ring], turns_left, &mut Cutter::new(&mut free)).unwrap();
             let halves: Vec<Path> = halves.iter().map(|region| path(&region[0])).collect();
             both += usize::from(halves.len() > 1);
             let area: f64 = halves.iter().map(|half| half.twice_area().abs()).sum();
@@ -650,8 +673,11 @@ mod tests {
             let places = (0..=2 * turns).map(|n| Position { x: 3590.0 * (n % 2) as f64, y: 0.0, z: 0.0 });
             Geometry::Line(places.collect()).settled(Plane::Earth, false, &mut Free)
         };
-        assert!(around(1000).is_ok());
-        assert_eq!(around(100_000).unwrap_err(), "a shape must not have more than 1048576 places");
+        assert!(around(4).is_ok());
+        assert_eq!(around(100).unwrap_err(), "a shape must not cross the date line that often");
+        let many = Geometry::MultiPoint(vec![Position { x: 0.0, y: 0.0, z: 0.0 }; MOST_PLACES + 1]);
+        let too_many = many.settled(Plane::Flat, false, &mut Free).unwrap_err();
+        assert_eq!(too_many, "a shape must not have more than 1048576 places");
     }
 
     #[test]

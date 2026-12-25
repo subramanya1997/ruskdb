@@ -416,9 +416,9 @@ async fn costly_shapes_are_stopped() {
     // Ten times around the earth and back, so that each edge is cut into ten.
     let around: Vec<_> = (0..100_000).map(|n| json!([3590 * (n % 2), 0])).collect();
     let around = json!({ "type": "LineString", "coordinates": around });
-    let too_many = "a shape must not have more than 1048576 places";
+    let too_often = "a shape must not cross the date line that often";
     let (status, answer) = api.call("PUT", "/g/_doc/2", json!({ "g": around })).await;
-    assert!(status == 400 && answer.to_string().contains(too_many), "{answer}");
+    assert!(status == 400 && answer.to_string().contains(too_often), "{answer}");
     // It is not cut on a flat map.
     api.ok("PUT", "/g/_doc/2?refresh", json!({ "s": around })).await;
 
@@ -430,7 +430,7 @@ async fn costly_shapes_are_stopped() {
     }
     let query = json!({ "geo_shape": { "g": { "shape": around } } });
     let (status, answer) = api.call("POST", "/g/_search", json!({ "query": query })).await;
-    assert!(status == 400 && answer.to_string().contains(too_many), "{answer}");
+    assert!(status == 400 && answer.to_string().contains(too_often), "{answer}");
 }
 
 /// Each object has shapes of its own, and what includes them has all of them.
