@@ -4,6 +4,7 @@ use ruskdb_common::{Error, Problem, Result};
 use ruskdb_script::Asked;
 use serde_json::{Map, Value};
 
+use super::SearchRequest;
 use super::options::script;
 use super::parse::{parsing, token, unknown_key, x_content};
 
@@ -243,18 +244,22 @@ fn descending(order: &str) -> Result<bool> {
     }
 }
 
-/// Sorting by relevance alone is what happens anyway.
-fn settle(keys: Vec<SortKey>) -> Result<Vec<SortKey>> {
-    if keys.len() > MAX_KEYS {
-        return Err(Error::invalid(format!("[sort] takes at most {MAX_KEYS} keys, got {}", keys.len())));
-    }
-    match keys.as_slice() {
-        [only] if only.is_score() && only.descending => Ok(Vec::new()),
-        _ => Ok(keys),
+fn limited(keys: Vec<SortKey>) -> Result<Vec<SortKey>> {
+    match keys.len() > MAX_KEYS {
+        true => Err(Error::invalid(format!("[sort] takes at most {MAX_KEYS} keys, got {}", keys.len()))),
+        false => Ok(keys),
     }
 }
 
-/// The keys to sort by; none sorts by relevance.
+impl SearchRequest {
+    /// Sorting by relevance alone is what happens anyway.
+    pub(super) fn sort_by(&mut self, keys: Vec<SortKey>) {
+        self.sorts_by_score = matches!(&keys[..], [only] if only.is_score() && only.descending);
+        self.sort = if self.sorts_by_score { Vec::new() } else { keys };
+    }
+}
+
+/// The keys to sort by.
 pub(crate) fn parse_sort(value: &Value) -> Result<Vec<SortKey>> {
     let mut keys = Vec::new();
     let mut add = |item: &Value| -> Result<()> {
@@ -279,7 +284,7 @@ pub(crate) fn parse_sort(value: &Value) -> Result<Vec<SortKey>> {
         Value::Null => return Err(unknown_key("sort", value)),
         single => add(single)?,
     }
-    settle(keys)
+    limited(keys)
 }
 
 /// `sort` in the URL: `field,other:desc`.
@@ -294,7 +299,7 @@ pub(crate) fn parse_sort_text(text: &str) -> Result<Vec<SortKey>> {
             },
             None => SortKey::plain(key),
         });
-    settle(keys.collect())
+    limited(keys.collect())
 }
 
 pub(crate) fn parse_search_after(value: &Value) -> Result<Vec<Value>> {

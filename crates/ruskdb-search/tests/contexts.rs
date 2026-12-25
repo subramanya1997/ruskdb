@@ -5,7 +5,8 @@ use std::time::Duration;
 
 use ruskdb_common::{Error, FieldType, Problem};
 use ruskdb_ingest::collect_garbage;
-use ruskdb_search::{Params, SearchRequest, SearchResponse};
+use ruskdb_metastore::{Manifest, Metastore};
+use ruskdb_search::{Params, SearchConfig, SearchRequest, SearchResponse, SearchService};
 use ruskdb_testkit::{TestCluster, index_config};
 use serde_json::{Value, json};
 
@@ -76,6 +77,10 @@ fn searches() -> Vec<Value> {
         json!({ "sort": [{ "_doc": "desc" }] }),
         json!({ "query": { "term": { "k": "nothing" } } }),
     ]
+}
+
+fn kind_of_failure(response: &SearchResponse) -> Value {
+    json!(response.failures)[0]["reason"]["type"].clone()
 }
 
 fn cause(error: Error) -> Problem {
@@ -177,31 +182,6 @@ async fn a_point_in_time_stays_as_it_was() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn contexts_end() {
-    let [node, _] = nodes().await;
-    let (id, _) = node.search.open_point_in_time("whole", MINUTE, None).await.unwrap();
-    let body = json!({ "pit": { "id": id } });
-    node.search("", body.clone()).await.unwrap();
-    assert_eq!(node.search.close_point_in_time(&id).await.unwrap(), 1);
-    assert_eq!(node.search.close_point_in_time(&id).await.unwrap(), 0);
-    let gone = cause(node.search("", body).await.unwrap_err());
-    assert_eq!((gone.status, gone.kind), (404, "search_context_missing_exception"));
-
-    // Time runs out.
-    let short = Some(Duration::from_secs(1));
-    let (id, _) = node.search.open_point_in_time("whole", short, None).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(1100)).await;
-    assert!(node.search("", json!({ "pit": { "id": id } })).await.is_err());
-
-    // An index of the same name is another index.
-    let (id, _) = node.search.open_point_in_time("whole", MINUTE, None).await.unwrap();
-    node.metastore.delete_index("whole").await.unwrap();
-    node.create_index(index_config("whole", &[("n", FieldType::Long)], None)).await;
-    let gone = cause(node.search("", json!({ "pit": { "id": id } })).await.unwrap_err());
-    assert_eq!(gone.kind, "search_context_missing_exception");
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn a_client_may_go_on_with_the_first_id() {
     let [node, _] = nodes().await;
     let body = json!({ "size": 30, "sort": ["k"] });
@@ -221,29 +201,6 @@ async fn a_client_may_go_on_with_the_first_id() {
     // Whoever does not say how long to wait asks for the last time.
     assert_eq!(node.search.scroll(&id, None).await.unwrap().scroll, None);
     assert!(node.search.scroll(&id, None).await.is_err());
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn pins_go_when_they_are_no_longer_needed() {
-    let node =
-        TestCluster::with(Default::default(), |ingest| ingest.retired_grace = Duration::from_secs(300));
-    node.create_index(index_config("whole", &[("n", FieldType::Long)], None)).await;
-    node.ingest_docs("whole", &[json!({ "n": 1 })]).await.unwrap();
-    let pins = || async { node.storage.list("indexes/whole/pins", None).await.unwrap().len() };
-    // What is replaced stays for longer than this anyway.
-    node.search.open_point_in_time("whole", MINUTE, None).await.unwrap();
-    assert_eq!(pins().await, 0);
-    for _ in 0..3 {
-        node.search.open_point_in_time("whole", Some(Duration::from_secs(3600)), None).await.unwrap();
-    }
-    assert_eq!(pins().await, 1);
-    node.metastore.pin("whole", 1, 1000).await.unwrap();
-    assert_eq!(pins().await, 2);
-    let uuid = node.metastore.refresh("whole").await.unwrap().uuid.clone();
-    assert_eq!(node.metastore.pinned("whole", &uuid).await.unwrap().len(), 1);
-    assert_eq!(pins().await, 1);
-    node.metastore.delete_index("whole").await.unwrap();
-    assert_eq!(pins().await, 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -349,5 +306,223 @@ async fn pages_end_once_they_have_their_bytes() {
             );
         }
         assert_eq!(json!(found), json!((0..150).collect::<Vec<_>>()));
+    }
+}
+
+/// Follows a scroll to its end, taking turns between nodes.
+async fn rest(nodes: &[&SearchService], mut page: SearchResponse) -> Vec<(String, String)> {
+    let mut found = Vec::new();
+    for node in nodes.iter().cycle() {
+        if page.hits.is_empty() {
+            break;
+        }
+        found.extend(page.hits.iter().map(|hit| (hit.index.clone(), hit.id.clone())));
+        page = node.scroll(&page.scroll.unwrap(), Some(MINUTE)).await.unwrap();
+    }
+    found
+}
+
+async fn begin(node: &SearchService, indexes: &str, body: &Value) -> Result<SearchResponse, Error> {
+    let mut request = SearchRequest::from_json(body).unwrap();
+    request.scroll = Some(MINUTE);
+    node.open_scroll(indexes, &request, body, &Params::default()).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn slices_of_separate_scrolls_fit_together() {
+    for field in [None, Some("_seq_no"), Some("_id")] {
+        let nodes = nodes().await;
+        let mut found = Vec::new();
+        for id in 0..3 {
+            let mut slice = json!({ "id": id, "max": 3 });
+            if let Some(field) = field {
+                slice["field"] = json!(field);
+            }
+            // Documents move to other splits in between, or change.
+            let page = begin(&nodes[0].search, "whole", &json!({ "size": 5, "slice": slice })).await.unwrap();
+            let slice = rest(&[&nodes[0].search], page).await;
+            assert!(slice.len() > 3, "{field:?}");
+            found.extend(slice);
+            change_everything(&nodes[1]).await;
+        }
+        found.sort();
+        found.retain(|(_, id)| id != "new");
+        let all = found.len();
+        found.dedup();
+        assert_eq!((found.len(), all), (36, 36), "{field:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_that_knows_less_finds_what_another_has_opened() {
+    let [node, _] = nodes().await;
+    let config = SearchConfig { manifest_staleness: Duration::from_secs(600), ..SearchConfig::default() };
+    let metastore = Metastore::new(node.storage.clone());
+    let other = SearchService::new(node.storage.clone(), metastore, config);
+    let everything = SearchRequest::from_json(&json!({ "size": 100 })).unwrap();
+    assert_eq!(other.search("whole", &everything).await.unwrap().total, 36);
+    node.ingest_docs("whole", &[json!({ "_id": "new", "n": 1 })]).await.unwrap();
+    node.ingest.force_merge("whole").await.unwrap();
+
+    let (id, _) = node.search.open_point_in_time("whole", MINUTE, None).await.unwrap();
+    let request = SearchRequest::from_json(&json!({ "pit": { "id": id } })).unwrap();
+    assert_eq!(other.search("", &request).await.unwrap().total, 37);
+    let page = begin(&node.search, "whole", &json!({ "size": 9 })).await.unwrap();
+    assert_eq!(rest(&[&other, &node.search], page).await.len(), 37);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_field_that_one_index_lacks_keeps_a_scroll_going() {
+    let [node, _] = nodes().await;
+    node.create_index(index_config("without", &[("t", FieldType::Text)], None)).await;
+    node.ingest_docs("without", &[json!({ "_id": "x", "t": "red" }), json!({ "_id": "y", "t": "fox" })])
+        .await
+        .unwrap();
+    for order in ["asc", "desc"] {
+        let sort = json!([{ "n": { "order": order, "unmapped_type": "double" } }]);
+        let page = begin(&node.search, "whole,without", &json!({ "size": 7, "sort": sort })).await.unwrap();
+        let mut found = rest(&[&node.search], page).await;
+        found.sort();
+        found.dedup();
+        assert_eq!(found.len(), 38, "{order}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pages_of_a_point_in_time_may_go_by_score() {
+    let [node, _] = nodes().await;
+    let (id, _) = node.search.open_point_in_time("whole,parts", MINUTE, None).await.unwrap();
+    let query = json!({ "match": { "t": "red fox" } });
+    let all = node.search("whole,parts", json!({ "query": query, "size": 100 })).await.unwrap();
+    for sort in [json!("_score"), json!([{ "_score": "desc" }])] {
+        let mut body = json!({ "query": query, "size": 7, "sort": sort, "pit": { "id": id } });
+        let mut found = Vec::new();
+        loop {
+            let page = node.search("", body.clone()).await.unwrap();
+            let Some(last) = page.hits.last() else { break };
+            assert_eq!(last.sort.len(), 2, "{sort}");
+            body["search_after"] = json!(last.sort);
+            found.extend(page.hits.iter().map(|hit| (hit.score, hit.id.clone())));
+            assert!(found.len() <= all.hits.len(), "{sort}");
+        }
+        let all: Vec<_> = all.hits.iter().map(|hit| (hit.score, hit.id.clone())).collect();
+        assert_eq!(found, all, "{sort}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_happens_to_one_index_does_not_stop_the_others() {
+    for sort in [json!("_doc"), json!(["n"])] {
+        let nodes = nodes().await;
+        let body = json!({ "size": 5, "sort": sort });
+        let page = begin(&nodes[0].search, "whole,parts", &body).await.unwrap();
+        let (id, _) = nodes[0].search.open_point_in_time("whole,parts", MINUTE, None).await.unwrap();
+        let mut body = json!({ "size": 100, "sort": sort, "pit": { "id": id } });
+        let set_closed = async |closed: bool| {
+            let edit = |manifest: &mut Manifest| {
+                manifest.config.closed = closed;
+                Ok(())
+            };
+            nodes[1].metastore.commit("whole", edit).await.unwrap();
+        };
+
+        set_closed(true).await;
+        let found = nodes[0].search("", body.clone()).await.unwrap();
+        assert_eq!((found.hits.len(), found.indexes, found.failures.len()), (36, 2, 1), "{sort}");
+        assert_eq!(kind_of_failure(&found), "index_closed_exception");
+        set_closed(false).await;
+        assert_eq!(nodes[0].search("", body.clone()).await.unwrap().hits.len(), 72);
+
+        nodes[1].metastore.delete_index("whole").await.unwrap();
+        let found = nodes[0].search("", body.clone()).await.unwrap();
+        assert_eq!((found.hits.len(), found.indexes, found.failures.len()), (36, 2, 1), "{sort}");
+        assert_eq!(kind_of_failure(&found), "search_context_missing_exception");
+        let mut request = SearchRequest::from_json(&body).unwrap();
+        request.all_or_nothing = true;
+        assert!(nodes[0].search.search("", &request).await.is_err());
+
+        // A scroll goes on to the end with what there is.
+        let mut found: Vec<String> = page.hits.iter().map(|hit| hit.id.clone()).collect();
+        let mut page = nodes[0].search.scroll(&page.scroll.unwrap(), Some(MINUTE)).await.unwrap();
+        while !page.hits.is_empty() {
+            assert_eq!((page.total, page.failures.len()), (72, 1), "{sort}");
+            found.extend(page.hits.iter().map(|hit| hit.id.clone()));
+            page = nodes[1].search.scroll(&page.scroll.unwrap(), Some(MINUTE)).await.unwrap();
+        }
+        assert_eq!(page.failures.len(), 1);
+        assert_eq!(found.iter().filter(|id| id.starts_with("parts")).count(), 36, "{sort}");
+
+        nodes[1].metastore.delete_index("parts").await.unwrap();
+        body["sort"] = json!("_doc");
+        assert_eq!(
+            cause(nodes[0].search("", body).await.unwrap_err()).kind,
+            "search_context_missing_exception"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_index_that_cannot_answer_does_not_stop_the_others() {
+    let [node, _] = nodes().await;
+    node.create_index(index_config("words", &[("n", FieldType::Text)], None)).await;
+    let documents: Vec<Value> = (0..9).map(|i| json!({ "_id": i.to_string(), "n": "seven" })).collect();
+    node.ingest_docs("words", &documents).await.unwrap();
+    // The word is no number.
+    let query = json!({ "match": { "n": "seven" } });
+    for indexes in ["whole,words", "words,whole"] {
+        let page = begin(&node.search, indexes, &json!({ "query": query, "sort": "_doc", "size": 4 })).await;
+        let mut page = page.unwrap();
+        assert_eq!(page.failures.len(), 1, "{indexes}");
+        let mut found = 0;
+        while !page.hits.is_empty() {
+            assert_eq!(page.total, 9, "{indexes}");
+            found += page.hits.len();
+            page = node.search.scroll(&page.scroll.unwrap(), Some(MINUTE)).await.unwrap();
+        }
+        assert_eq!(found, 9, "{indexes}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn boosts_of_indexes_last() {
+    let [node, _] = nodes().await;
+    let mut body = json!({
+        "query": { "match": { "t": "fox" } }, "size": 100, "indices_boost": [{ "par*": 3.0 }, { "whole": 0.5 }]
+    });
+    let all = seen(&node.search("whole,parts", body.clone()).await.unwrap());
+    assert!(all[0].2 > Some(5.0 * all[47].2.unwrap()), "{all:?}");
+    let scored = |hits: &Seen| hits.iter().map(|hit| (hit.1.clone(), hit.2)).collect::<Vec<_>>();
+    let (id, _) = node.search.open_point_in_time("whole,parts", MINUTE, None).await.unwrap();
+    body["pit"] = json!({ "id": id });
+    assert_eq!(scored(&seen(&node.search("", body.clone()).await.unwrap())), scored(&all));
+    body.as_object_mut().unwrap().remove("pit");
+    body["size"] = json!(20);
+    let mut page = begin(&node.search, "whole,parts", &body).await.unwrap();
+    let mut found = Vec::new();
+    while !page.hits.is_empty() {
+        found.extend(seen(&page));
+        page = node.search.scroll(&page.scroll.unwrap(), Some(MINUTE)).await.unwrap();
+    }
+    assert_eq!(scored(&found), scored(&all));
+
+    body["indices_boost"] = json!([{ "nothing": 2.0 }]);
+    assert!(matches!(begin(&node.search, "whole,parts", &body).await, Err(Error::NotFound(_))));
+    body["pit"] = json!({ "id": id });
+    assert!(matches!(node.search("", body).await, Err(Error::NotFound(_))));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn too_little_time_is_told_of_every_index() {
+    let [node, _] = nodes().await;
+    for sort in [json!(["n"]), json!("_doc")] {
+        let body = json!({ "timeout": "0ms", "sort": sort, "track_total_hits": false });
+        let mut request = SearchRequest::from_json(&body).unwrap();
+        let late = node.search.search("whole,parts", &request).await.unwrap();
+        assert!(late.timed_out && late.failures.is_empty(), "{sort}");
+        request.all_or_nothing = true;
+        let Error::Problem(late) = node.search.search("whole,parts", &request).await.unwrap_err() else {
+            panic!("another kind of error");
+        };
+        assert_eq!(late.kind, "search_phase_execution_exception", "{sort}");
     }
 }

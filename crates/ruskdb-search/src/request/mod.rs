@@ -75,6 +75,9 @@ pub struct SearchRequest {
     pub size: usize,
     /// Empty sorts by relevance score, descending.
     pub sort: Vec<SortKey>,
+    /// `sort` is empty because it was to be by score, and not because nothing
+    /// was said.
+    pub sorts_by_score: bool,
     /// Return only what comes after a hit with these sort values.
     pub search_after: Option<Vec<Value>>,
     /// Report scores even if hits are not ranked by them.
@@ -143,6 +146,7 @@ impl Default for SearchRequest {
             from: 0,
             size: DEFAULT_SIZE,
             sort: Vec::new(),
+            sorts_by_score: false,
             search_after: None,
             track_scores: false,
             aggs: None,
@@ -208,7 +212,7 @@ impl SearchRequest {
             ("post_filter", Value::Object(_)) => self.post_filter = Some(value.clone()),
             ("from", _) => self.from = parse::from(int(key, value)?)?,
             ("size", _) => self.size = parse::size(int(key, value)?)?,
-            ("sort", _) => self.sort = sort::parse_sort(value)?,
+            ("sort", _) => self.sort_by(sort::parse_sort(value)?),
             ("search_after", _) => self.search_after = Some(sort::parse_search_after(value)?),
             ("track_scores", _) => self.track_scores = flag(key, value)?,
             ("aggs" | "aggregations", Value::Object(_)) => self.aggs = Some(value.clone()),

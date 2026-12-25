@@ -178,7 +178,11 @@ pub(crate) fn rescore<'a>(
             hit.score = Some(pass.combine(hit.score.unwrap_or(0.0), None));
             hit.rescored.push(false);
         }
-        hits.sort_by(|(_, a), (_, b)| b.score.unwrap_or(0.0).total_cmp(&a.score.unwrap_or(0.0)));
+        // Those that score the same go by place, for the next pass as well.
+        hits.sort_by(|(at_a, a), (at_b, b)| {
+            let scores = b.score.unwrap_or(0.0).total_cmp(&a.score.unwrap_or(0.0));
+            scores.then_with(|| (at_a, a.doc).cmp(&(at_b, b.doc)))
+        });
         times.push((scoring, started.elapsed()));
     }
     Ok(times)

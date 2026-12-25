@@ -347,6 +347,9 @@ impl SearchService {
         shortcuts: bool,
         moment: Moment<'_>,
     ) -> Result<Outcome, Stop> {
+        if let Some(gone) = &part.gone {
+            return Err(Stop::Index(gone.clone()));
+        }
         let inner = &self.inner;
         let Moment { started, now, after } = moment;
         let manifest = &part.manifest;

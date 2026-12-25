@@ -141,12 +141,15 @@ fn key_u64(key: i64) -> u64 {
     key as u64 ^ (1 << 63)
 }
 
-fn ip_key(ip: Ipv6Addr) -> i128 {
-    (u128::from(ip) ^ (1 << 127)) as i128
+/// Addresses take up every number there is, and a missing one needs its own
+/// at one end: the lowest if `above` it are addresses. The greatest address,
+/// which nobody has, counts as the one before it.
+fn ip_key(ip: Ipv6Addr, above: bool) -> i128 {
+    ((u128::from(ip) ^ (1 << 127)) as i128).min(i128::MAX - 1) + i128::from(above)
 }
 
-fn key_ip(key: i128) -> Ipv6Addr {
-    Ipv6Addr::from(key as u128 ^ (1 << 127))
+fn key_ip(key: i128, above: bool) -> Ipv6Addr {
+    Ipv6Addr::from((key - i128::from(above)) as u128 ^ (1 << 127))
 }
 
 fn millis(date: DateTime) -> i64 {
@@ -506,6 +509,10 @@ enum Source {
     Script(Box<Mutex<Run>>),
 }
 
+/// How far apart the ranks of two words of a segment that follow each other
+/// are. What is in between is for words that it does not have.
+const ORD_STEP: i128 = 4;
+
 impl Lane {
     /// `place` is how many documents the index has before the segment.
     pub(crate) fn open(segment: &SegmentReader, key: &Key, place: u64) -> Result<Self> {
@@ -545,6 +552,11 @@ impl Lane {
         if self.key.descending { ascending } else { !ascending }
     }
 
+    /// Whether a missing value is below all others, and not above them.
+    fn missing_is_lowest(&self) -> bool {
+        (self.key.absent == Absent::First) != self.key.descending
+    }
+
     /// The rank a document with this value has.
     fn rank_of(&self, value: &SortValue) -> Result<i128> {
         if let Source::Same(own) = &self.source {
@@ -562,15 +574,21 @@ impl Lane {
             SortValue::Long(n) => i128::from(*n),
             SortValue::Unsigned(n) => i128::from(*n),
             SortValue::Double(n) => f64_key(*n).into(),
-            SortValue::Ip(ip) => ip_key(*ip),
+            SortValue::Ip(ip) => ip_key(*ip, self.missing_is_lowest()),
             SortValue::Version(_) => return Err(Error::internal("versions compared with numbers")),
             SortValue::Text(text) => match &self.source {
-                // Between two ordinals, if the segment does not have it.
+                // Between two ordinals, if the segment does not have it. So is
+                // the word that stands in for a missing value, which may be
+                // between the same two, before this one or after it.
                 Source::Text(column) => {
                     use tantivy::columnar::TermOrdHit;
+                    let side = match &self.key.absent {
+                        Absent::As(SortValue::Text(absent)) => text.cmp(absent) as i128,
+                        _ => 0,
+                    };
                     match column.dictionary().term_ord_or_next(text).map_err(read_error)? {
-                        TermOrdHit::Exact(ord) => 2 * i128::from(ord),
-                        TermOrdHit::Next(ord) => 2 * i128::from(ord) - 1,
+                        TermOrdHit::Exact(ord) => ORD_STEP * i128::from(ord),
+                        TermOrdHit::Next(ord) => ORD_STEP * i128::from(ord) - 2 + side,
                     }
                 }
                 _ => return Err(Error::internal("text compared with numbers")),
@@ -587,7 +605,9 @@ impl Lane {
         };
         let ord_of = |rank: i128| match rank {
             i128::MIN | i128::MAX => None,
-            rank => Some(self.direct(rank)).filter(|ascending| ascending & 1 == 0).map(|n| (n / 2) as u64),
+            rank => Some(self.direct(rank))
+                .filter(|ascending| ascending % ORD_STEP == 0)
+                .map(|ascending| (ascending / ORD_STEP) as u64),
         };
         let mut ords: Vec<u64> = ranks.iter().filter_map(|rank| ord_of(*rank)).collect();
         ords.sort_unstable();
@@ -609,15 +629,16 @@ impl Lane {
         let ascending = self.direct(rank);
         Ok(match (&self.source, self.key.held) {
             (Source::Score, _) => SortValue::Score(key_f64(ascending as i64) as f32),
-            (Source::Text(_) | Source::Ip(_), _) if matches!(rank, i128::MIN | i128::MAX) => {
+            (Source::Text(_), _) if matches!(rank, i128::MIN | i128::MAX) => SortValue::Missing,
+            (Source::Ip(_), _) if rank == self.absent && self.key.absent_value() == SortValue::Missing => {
                 SortValue::Missing
             }
-            (Source::Ip(_), _) => SortValue::Ip(key_ip(ascending)),
+            (Source::Ip(_), _) => SortValue::Ip(key_ip(ascending, self.missing_is_lowest())),
             // What stands in for a missing value need not be in the segment.
-            (Source::Text(_), _) if ascending & 1 == 1 => self.key.absent_value(),
+            (Source::Text(_), _) if ascending % ORD_STEP != 0 => self.key.absent_value(),
             (Source::Text(column), _) => {
                 let mut text = String::new();
-                column.ord_to_str((ascending / 2) as u64, &mut text).map_err(read_error)?;
+                column.ord_to_str((ascending / ORD_STEP) as u64, &mut text).map_err(read_error)?;
                 SortValue::Text(text)
             }
             (_, Held::Unsigned) => SortValue::Unsigned(ascending as u64),
@@ -654,8 +675,11 @@ impl Lane {
                 Held::Double | Held::Float => f64_key(n).into(),
                 _ => (n as i64).into(),
             }),
-            Source::Ip(column) => self.pick(column, doc, ip_key),
-            Source::Text(column) => self.pick(column.ords(), doc, |ord| 2 * i128::from(ord)),
+            Source::Ip(column) => {
+                let above = self.missing_is_lowest();
+                self.pick(column, doc, |ip| ip_key(ip, above))
+            }
+            Source::Text(column) => self.pick(column.ords(), doc, |ord| ORD_STEP * i128::from(ord)),
             Source::Script(run) => {
                 let number = run.lock().on(doc, |env| {
                     env.set_score(score.into());
@@ -697,6 +721,7 @@ impl Lane {
     fn date(&self, date: DateTime) -> i128 {
         match (self.key.held, &self.key.by) {
             (Held::Millis, _) => millis(date).into(),
+            (Held::Double, _) => self.whole(millis(date)),
             (Held::Nanos, _) | (_, By::Column(Held::Nanos)) => self.whole(date.into_timestamp_nanos()),
             _ => self.whole(millis(date)),
         }
@@ -768,7 +793,11 @@ fn combined(mode: Mode, mut values: Vec<i128>, held: Held) -> Option<i128> {
         return Some(f64_key(if held == Held::Float { f64::from(one as f32) } else { one }).into());
     }
     let sum: i128 = values.iter().sum();
-    let round = |n: f64| (n + 0.5).floor() as i128;
+    let (least, most) = match held {
+        Held::Unsigned => (0, u64::MAX.into()),
+        _ => (i64::MIN.into(), i64::MAX.into()),
+    };
+    let round = |n: f64| ((n + 0.5).floor() as i128).clamp(least, most);
     Some(match mode {
         Mode::Sum => sum.clamp(i64::MIN.into(), u64::MAX.into()),
         Mode::Avg if n > 1 => round(sum as f64 / n as f64),
