@@ -114,7 +114,8 @@ impl Area {
             return Self::nothing();
         }
         let block = |west, east| Block { south, north, west, east };
-        let blocks = match south_west.lon > north_east.lon {
+        // What is less than a step apart is the same meridian.
+        let blocks = match west > east {
             true => vec![block(0, east), block(west, u32::MAX)],
             false => vec![block(west, east)],
         };
@@ -449,6 +450,11 @@ mod tests {
             assert_eq!((has(&front, lon), has(&back, lon)), (in_front, in_back), "{lon}");
         }
         assert!(Area::rectangle(Point::new(2.0, 0.0), Point::new(1.0, 1.0)).is_nothing());
+        // What was worked out may be off by less than an index can tell.
+        for (west, east) in [(1e-9, 0.0), (13.4 + 1e-8, 13.4), (180.0, 180.0 - 1e-8)] {
+            assert_eq!(area(west, east).blocks(), area(east, east).blocks(), "{west} {east}");
+        }
+        assert_eq!((area(180.0, -180.0).blocks().len(), area(1e-7, 0.0).blocks().len()), (2, 2));
         assert!(Area::nothing().spans().is_empty() && !Area::nothing().has(0));
     }
 

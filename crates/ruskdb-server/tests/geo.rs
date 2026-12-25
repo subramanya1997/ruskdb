@@ -212,6 +212,7 @@ async fn points_are_found_by_where_they_are() {
         (sides(2.0, 179.0, -2.0, -179.0), "e e1 w w1"),
         (sides(1.0, 180.0, -1.0, 180.0), "e"),
         (sides(1.0, 1.0, 1.0, 1.0), "b"),
+        (sides(1.0, 1.0 + 1e-9, 1.0, 1.0), "b"),
         (sides(90.0, 0.0, 90.0, 0.0), "np"),
         (sides(2.0, 0.0, -2.0, 360.0), "a b c e e1 w w1"),
         (sides(91.0, -2.0, -2.0, 2.0), "a b c e e1 w w1"),
