@@ -54,6 +54,35 @@ pub fn tile_of(point: Point, zoom: u32) -> (u32, u32) {
     (tiles_to_lon(point.lon, tiles), tiles_to_lat(point.lat, tiles))
 }
 
+/// The columns and the rows of the tiles that have more in common with a box
+/// than an edge, from the first to the last. There are none if the last comes
+/// before the first, but for the columns of a box across the date line.
+///
+/// Edges of tiles are nowhere exact, so that a box may end a trace behind the
+/// one it is meant to end at. They are the same if points on them are held
+/// alike.
+pub fn tiles_in(north_west: Point, south_east: Point, zoom: u32) -> [(i64, i64); 2] {
+    let tiles = 1 << zoom.min(MAX_ZOOM);
+    if south_east.lat > LAST_LATITUDE || north_west.lat < -LAST_LATITUDE {
+        return [(0, -1); 2];
+    }
+    let lon = |x: u32| Point::new(0.0, f64::from(x) / f64::from(tiles) * 360.0 - 180.0).held();
+    let lat = |y: u32| {
+        let from_north = f64::from(y) / f64::from(tiles);
+        Point::new((PI * (1.0 - 2.0 * from_north)).sinh().atan().to_degrees(), 0.0).held()
+    };
+    let [north, south] = [north_west, south_east].map(|corner| Point::new(corner.lat, 0.0).held());
+    let [west, east] = [north_west, south_east].map(|corner| Point::new(0.0, corner.lon).held());
+    let (left, top) = tile_of(north_west, zoom);
+    let (right, bottom) = tile_of(south_east, zoom);
+    let after = |tile: u32, is_at_its_end: bool| i64::from(tile) + i64::from(is_at_its_end);
+    let before = |tile: u32, is_at_its_start: bool| i64::from(tile) - i64::from(is_at_its_start);
+    [
+        (after(left, lon(left + 1) == west), before(right, lon(right) == east)),
+        (after(top, lat(top + 1) == north), before(bottom, lat(bottom) == south)),
+    ]
+}
+
 /// The points on a tile, `zoom/x/y`.
 pub fn tile_block(text: &str) -> Result<Area, GridError> {
     let parts: Vec<Option<i32>> = text.split('/').take(4).map(|part| part.parse().ok()).collect();
@@ -183,5 +212,56 @@ mod tests {
         let column: Vec<Block> =
             (0..8).map(|y| *tile_block(&format!("3/1/{y}")).unwrap().blocks().first().unwrap()).collect();
         assert!(column.windows(2).all(|two| two[1].north + 1 == two[0].south));
+    }
+
+    /// Worked out by hand where the edges of tiles are known, and as
+    /// Elasticsearch 9.6 has them.
+    #[test]
+    fn boxes_have_tiles() {
+        // Zoom 5 has tiles of 11.25 degrees.
+        let (north, south) = (66.513_260_443_111_86, 61.606_396_371_386_27);
+        let step = 360.0 / 2f64.powi(32);
+        for (zoom, [top, left, bottom, right], tiles) in [
+            // Exactly tile 5/28/8, and a step more to each side.
+            (5, [north, 135.0, south, 146.25], [(28, 28), (8, 8)]),
+            (5, [north + step, 135.0 - step, south - step, 146.25 + step], [(27, 29), (7, 9)]),
+            // Too little more to matter.
+            (5, [north, 135.0, south, 146.25 + step / 2.0], [(28, 28), (8, 8)]),
+            // The same box has four tiles of the next zoom, and is in one of
+            // the zoom before.
+            (6, [north, 135.0, south, 146.25], [(56, 57), (16, 17)]),
+            (4, [north, 135.0, south, 146.25], [(14, 14), (4, 4)]),
+            // Nothing but an edge, and a line within a tile.
+            (5, [north, 135.0, south, 135.0], [(28, 27), (8, 8)]),
+            (5, [north, 136.0, south, 136.0], [(28, 28), (8, 8)]),
+            // All there is, and across the date line.
+            (0, [90.0, -180.0, -90.0, 180.0], [(0, 0), (0, 0)]),
+            (1, [90.0, 180.0, 0.0, -180.0], [(2, -1), (0, 0)]),
+            (1, [90.0, 170.0, 0.0, -170.0], [(1, 0), (0, 0)]),
+            (29, [1e-9, -1e-9, -1e-9, 1e-9], [(268_435_455, 268_435_455), (268_435_456, 268_435_456)]),
+        ] {
+            let found = tiles_in(Point::new(top, left), Point::new(bottom, right), zoom);
+            assert_eq!(found, tiles, "{zoom} {top} {left} {bottom} {right}");
+        }
+        for (top, bottom) in [(90.0, 85.06), (-85.06, -90.0)] {
+            assert_eq!(tiles_in(Point::new(top, 1.0), Point::new(bottom, 2.0), 3)[1], (0, -1));
+        }
+    }
+
+    /// A box around a tile has that one only, whatever the zoom.
+    #[test]
+    fn boxes_of_tiles_have_one() {
+        for zoom in 0..=MAX_ZOOM {
+            let tiles = 1u32 << zoom;
+            let lon = |x: u32| f64::from(x) / f64::from(tiles) * 360.0 - 180.0;
+            let lat =
+                |y: u32| (PI * (1.0 - 2.0 * f64::from(y) / f64::from(tiles))).sinh().atan().to_degrees();
+            for (x, y) in [(0, 0), (tiles / 2, tiles / 3), (tiles / 7, tiles / 2), (tiles - 1, tiles - 1)] {
+                let north_west = Point::new(lat(y), lon(x));
+                let south_east = Point::new(lat(y + 1), lon(x + 1));
+                let (x, y) = (i64::from(x), i64::from(y));
+                assert_eq!(tiles_in(north_west, south_east, zoom), [(x, x), (y, y)], "{zoom}/{x}/{y}");
+            }
+        }
     }
 }
