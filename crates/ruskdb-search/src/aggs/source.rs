@@ -185,6 +185,16 @@ impl Source {
             FieldType::Binary if matches!(accepts, Accepts::Anything | Accepts::Words) => {
                 return Err(not_yet(format!("[{agg}] of the field [{name}] of type [binary]")));
             }
+            FieldType::Range if matches!(accepts, Accepts::Anything) => {
+                let kind = kind.map_or("range", Kind::name);
+                return Err(not_yet(format!("[{agg}] of the field [{name}] of type [{kind}]")));
+            }
+            FieldType::Range => {
+                let kind = kind.map_or("range", Kind::name);
+                return Err(refused(format!(
+                    "Field [{name}] of type [{kind}] is not supported for aggregation [{agg}]"
+                )));
+            }
             FieldType::Binary => {
                 return Err(refused(format!(
                     "Field [{name}] of type [binary] is not supported for aggregation [{agg}]"

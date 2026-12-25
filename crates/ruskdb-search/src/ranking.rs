@@ -116,6 +116,8 @@ pub(crate) enum Held {
     Text,
     Ip,
     Bytes,
+    /// Ranges, which have two columns.
+    Span,
 }
 
 impl Held {
@@ -134,12 +136,13 @@ impl Held {
                 FieldType::Date => Held::Millis,
                 FieldType::Ip => Held::Ip,
                 FieldType::Binary => Held::Bytes,
+                FieldType::Range => Held::Span,
             },
         })
     }
 
     pub(crate) fn is_number(self) -> bool {
-        !matches!(self, Held::Text | Held::Ip | Held::Bytes)
+        !matches!(self, Held::Text | Held::Ip | Held::Bytes | Held::Span)
     }
 
     /// The name for it in errors about fields that do not go together.
@@ -148,7 +151,7 @@ impl Held {
             Held::Int => "INT",
             Held::Double => "DOUBLE",
             Held::Float => "FLOAT",
-            Held::Text | Held::Ip | Held::Bytes => "STRING",
+            Held::Text | Held::Ip | Held::Bytes | Held::Span => "STRING",
             _ => "LONG",
         }
     }
@@ -162,7 +165,7 @@ impl Held {
             (Held::Unsigned, false) => SortValue::Unsigned(0),
             (Held::Double | Held::Float, true) => SortValue::Double(f64::INFINITY),
             (Held::Double | Held::Float, false) => SortValue::Double(f64::NEG_INFINITY),
-            (Held::Text | Held::Ip | Held::Bytes, _) => SortValue::Missing,
+            (Held::Text | Held::Ip | Held::Bytes | Held::Span, _) => SortValue::Missing,
             // Dates counted in nanoseconds begin in 1970.
             (Held::Nanos, false) => SortValue::Long(0),
             (_, true) => SortValue::Long(i64::MAX),
@@ -261,6 +264,10 @@ impl Key {
             Some(field) => {
                 let held = Held::of(field.kind).filter(|_| field.fast);
                 let held = held.ok_or_else(|| no_column(mapper, index, &key.field))?;
+                if held == Held::Span {
+                    let reason = format!("Sorting by range field [{}] is not supported", key.field);
+                    return Err(illegal(reason));
+                }
                 if held == Held::Bytes {
                     let kind = field.kind.name();
                     return Err(illegal(format!(
@@ -356,7 +363,8 @@ impl Key {
             return Err(illegal(format!("no mapping found for `{field}` in order to collapse on")));
         };
         let held = Held::of(mapped.kind).filter(|held| {
-            !matches!(held, Held::Boolean | Held::Millis | Held::Nanos | Held::Ip | Held::Bytes)
+            (held.is_number() || *held == Held::Text)
+                && !matches!(held, Held::Boolean | Held::Millis | Held::Nanos)
                 && mapped.field_type != FieldType::Text
         });
         match held {

@@ -26,7 +26,7 @@ use super::positions::{PositionalQuery, TooMany, Wanted};
 use super::similarity::FieldQuery;
 use super::term_level::{reach_options, union};
 use crate::fuzzy::{Reach, SameWordQuery, ScoredFuzzyQuery};
-use crate::limits::parse_query_string;
+use crate::limits::{fields_named, parse_query_string};
 use crate::phrase::PrunedPhraseQuery;
 use crate::term::CachedTermQuery;
 
@@ -822,7 +822,14 @@ impl Building<'_> {
         if conjunction(&options, "default_operator")? {
             parser.set_conjunction_by_default();
         }
-        let query = parser.build_query_from_user_input_ast(parse_query_string(&text)?);
+        let parsed = parse_query_string(&text)?;
+        let mut named = names;
+        fields_named(&parsed, &mut named);
+        // The parser would only see the lower ends of ranges.
+        if let Some(name) = named.into_iter().find(|name| self.ends(name).is_some()) {
+            return Err(not_yet(format!("[query_string] on the range field [{name}]")));
+        }
+        let query = parser.build_query_from_user_input_ast(parsed);
         let query = query.map_err(|why| unfit(format!("Failed to parse query [{text}]: {why}")))?;
         self.finish(&options, query)
     }

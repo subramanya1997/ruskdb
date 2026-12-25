@@ -5,7 +5,7 @@
 
 use ruskdb_common::{Error, Result};
 use serde_json::Value;
-use tantivy::query_grammar::{UserInputAst, parse_query};
+use tantivy::query_grammar::{UserInputAst, UserInputLeaf, parse_query};
 
 /// Groups within groups in a query string.
 const MAX_GROUP_DEPTH: usize = 64;
@@ -54,6 +54,21 @@ fn depth(ast: &UserInputAst) -> usize {
         UserInputAst::Clause(clauses) => 1 + clauses.iter().map(|(_, ast)| depth(ast)).max().unwrap_or(0),
         UserInputAst::Boost(ast, _) => 1 + depth(ast),
         UserInputAst::Leaf(_) => 1,
+    }
+}
+
+/// The fields whose values a query string compares with something.
+pub(crate) fn fields_named<'a>(ast: &'a UserInputAst, out: &mut Vec<&'a str>) {
+    match ast {
+        UserInputAst::Clause(clauses) => clauses.iter().for_each(|(_, ast)| fields_named(ast, out)),
+        UserInputAst::Boost(ast, _) => fields_named(ast, out),
+        UserInputAst::Leaf(leaf) => match &**leaf {
+            UserInputLeaf::Literal(literal) => out.extend(literal.field_name.as_deref()),
+            UserInputLeaf::Range { field, .. }
+            | UserInputLeaf::Set { field, .. }
+            | UserInputLeaf::Regex { field, .. } => out.extend(field.as_deref()),
+            UserInputLeaf::All | UserInputLeaf::Exists { .. } => {}
+        },
     }
 }
 
