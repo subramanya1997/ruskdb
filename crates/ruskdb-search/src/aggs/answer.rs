@@ -1,8 +1,11 @@
 //! Finished aggregations, before they are written as JSON.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::rc::Rc;
 
 use ruskdb_common::Result;
+use ruskdb_script::Env;
 use serde_json::{Map, Value, json};
 
 use super::block::check_buckets;
@@ -10,6 +13,7 @@ use super::bucket::significant::Known;
 use super::compare::Comparison;
 use super::metric::top::Found;
 use super::partial::Partial;
+use super::script::Scripted;
 use super::source::Shape;
 use super::tree::Agg;
 use super::value::{Format, Key, number_json};
@@ -92,13 +96,15 @@ pub(crate) struct Finishing<'a> {
     /// For scripts.
     pub occasion: &'a Occasion,
     pub pace: RefCell<Pace>,
+    /// Those that have run, by where they are asked for.
+    pub scripts: RefCell<HashMap<*const Scripted, Rc<RefCell<Env>>>>,
     buckets: Cell<usize>,
 }
 
 impl<'a> Finishing<'a> {
     pub fn new(shapes: &'a [Shape], comparison: &'a Comparison, occasion: &'a Occasion) -> Self {
         let pace = RefCell::new(Pace::new());
-        Self { shapes, comparison, occasion, pace, buckets: Cell::new(0) }
+        Self { shapes, comparison, occasion, pace, scripts: RefCell::default(), buckets: Cell::new(0) }
     }
 
     /// What an aggregation wanted to know of other documents.

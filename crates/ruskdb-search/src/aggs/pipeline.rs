@@ -2,7 +2,7 @@
 //! or over those of the aggregation they are in.
 
 use std::cmp::Ordering;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 use ruskdb_common::{Problem, Result};
 use ruskdb_dates::Interval;
@@ -20,6 +20,7 @@ use super::script::Scripted;
 use super::source::decimal;
 use super::tree::{Agg, Level};
 use super::value::{Format, Key, java_double};
+use crate::request::order::members;
 
 pub(crate) struct Pipeline {
     pub name: String,
@@ -154,14 +155,19 @@ pub(crate) fn parse(kind: &str, name: &str, options: &Options<'_>) -> Result<Opt
     if !KINDS.contains(&kind) {
         return Ok(None);
     }
-    let gaps = match options.text("gap_policy")? {
+    // Only some of them take it in capitals.
+    let in_capitals = matches!(kind, "bucket_script" | "bucket_sort" | "moving_fn");
+    let gaps = options.text("gap_policy")?;
+    let gaps = gaps.map(|gaps| if in_capitals { gaps.to_lowercase() } else { gaps.to_owned() });
+    let gaps = match gaps.as_deref() {
         None | Some("skip") => Gaps::Skip,
         Some("keep_values") => Gaps::Keep,
         Some("insert_zeros") => Gaps::Zeros,
         Some(other) => {
-            return Err(unparsable(format!(
+            let wrong = unparsable(format!(
                 "Invalid gap policy: [{other}], accepted values: [insert_zeros, skip, keep_values]"
-            )));
+            ));
+            return Err(if in_capitals { options.failed("gap_policy", wrong) } else { wrong });
         }
     };
     if kind == "bucket_sort" {
@@ -304,7 +310,7 @@ fn parse_sort(name: &str, options: &Options<'_>, gaps: Gaps) -> Result<Kind> {
                 descending.push(path == "_score");
             }
             Value::Object(sorts) => {
-                for (path, order) in sorts {
+                for (path, order) in members(sorts) {
                     paths.push(Path::parse(path)?);
                     descending.push(match order {
                         Value::Object(inner) => {
@@ -447,22 +453,51 @@ fn check_path(level: &Level, path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The pipeline aggregations of a level, each after those it needs.
+/// The pipeline aggregations of a level in the order they run in: that of the
+/// request, but for those that another one needs, which run just before it.
 fn ordered(level: &Level) -> Result<Vec<&Pipeline>> {
-    let mut left: Vec<&Pipeline> = level.pipelines.iter().collect();
-    let mut order: Vec<&Pipeline> = Vec::with_capacity(left.len());
-    while !left.is_empty() {
-        let waits = |pipeline: &&Pipeline| {
-            let needs = |path: &Path| left.iter().any(|other| other.name == path.steps[0].0);
-            pipeline.what.paths.iter().any(needs)
-        };
-        let (later, now): (Vec<&Pipeline>, Vec<&Pipeline>) = left.iter().partition(|p| waits(p));
-        if now.is_empty() {
-            let name = &later[0].name;
-            return Err(invalid(format!("Cyclical dependency found with pipeline aggregator [{name}]")));
+    #[derive(Clone, Copy, PartialEq)]
+    enum Is {
+        New,
+        Waiting,
+        Placed,
+    }
+    let all = &level.pipelines;
+    let known: HashMap<&str, usize> = all.iter().zip(0..).map(|(one, at)| (one.name.as_str(), at)).collect();
+    let mut order = Vec::with_capacity(all.len());
+    let mut states = vec![Is::New; all.len()];
+    // Those that wait for others, with how many of their paths are seen to.
+    let mut waiting: Vec<(usize, usize)> = Vec::new();
+    for first in 0..all.len() {
+        if states[first] == Is::New {
+            states[first] = Is::Waiting;
+            waiting.push((first, 0));
         }
-        order.extend(now);
-        left = later;
+        while let Some((at, seen)) = waiting.last_mut() {
+            let Some(path) = all[*at].what.paths.get(*seen) else {
+                states[*at] = Is::Placed;
+                order.push(&all[*at]);
+                waiting.pop();
+                continue;
+            };
+            *seen += 1;
+            let Some(&needed) = known.get(path.steps[0].0.as_str()).filter(|_| !path.is_own()) else {
+                continue;
+            };
+            match states[needed] {
+                Is::Placed => {}
+                Is::New => {
+                    states[needed] = Is::Waiting;
+                    waiting.push((needed, 0));
+                }
+                Is::Waiting => {
+                    let name = &all[needed].name;
+                    return Err(invalid(format!(
+                        "Cyclical dependency found with pipeline aggregator [{name}]"
+                    )));
+                }
+            }
+        }
     }
     Ok(order)
 }
@@ -491,6 +526,26 @@ fn no_number(what: &str, name: &str) -> ruskdb_common::Error {
     ))
 }
 
+/// The aggregation that a bucket belongs to.
+#[derive(Clone, Copy)]
+struct Of<'a> {
+    name: &'a str,
+    kind: &'static str,
+}
+
+/// The key of a bucket as a number, for a path that ends in `at`.
+fn key_number(bucket: &Bucket, of: Of<'_>, at: &str) -> Result<Option<f64>> {
+    let class = match (of.kind, &bucket.key) {
+        ("date_histogram" | "auto_date_histogram", _) => "ZonedDateTime",
+        ("composite", _) => "ArrayMap",
+        ("ip_prefix", _) => "BytesRef",
+        (_, Key::Many(_)) => "ArrayList",
+        (_, Key::Missing | Key::Text(_) | Key::Address(_)) => "String",
+        (_, key) => return Ok(key.number()),
+    };
+    Err(no_number(class, at))
+}
+
 /// The name of a bucket, by which paths and `keys` have it.
 fn key_text(bucket: &Bucket) -> String {
     if let Some(name) = &bucket.name {
@@ -509,11 +564,11 @@ fn key_text(bucket: &Bucket) -> String {
 }
 
 /// What a path that ends in `property` finds in the last bucket it leads to.
-fn inside(bucket: &Bucket, property: Option<&str>, path: &Path, parent: &str) -> Result<Option<f64>> {
+fn inside(bucket: &Bucket, property: Option<&str>, path: &Path, parent: Of<'_>) -> Result<Option<f64>> {
     match property {
-        None => Err(no_number("Bucket", parent)),
+        None => Err(no_number("Bucket", parent.name)),
         Some("_count" | "doc_count") => Ok(Some(bucket.count as f64)),
-        Some("_key") => Ok(bucket.key.number()),
+        Some("_key") => key_number(bucket, parent, parent.name),
         // `sales.price` is another way to write `sales>price`.
         Some(name) => {
             let path = Path { property: None, ..path.clone() };
@@ -528,10 +583,10 @@ fn resolve(
     bucket: &Bucket,
     steps: &[(String, Option<String>)],
     path: &Path,
-    parent: &str,
+    parent: Of<'_>,
 ) -> Result<Option<f64>> {
     let property = path.property.as_deref();
-    let (mut count, mut subs, mut within) = (bucket.count, &bucket.subs, bucket);
+    let (mut count, mut subs, mut within) = (bucket.count, &bucket.subs, (bucket, parent));
     if steps.is_empty() {
         return inside(bucket, property, path, parent);
     }
@@ -539,10 +594,14 @@ fn resolve(
         let last = at + 1 == steps.len();
         match name.as_str() {
             "_count" if last => return Ok(Some(count as f64)),
-            "_key" if last => return Ok(within.key.number()),
+            "_key" if last => {
+                let (bucket, of) = within;
+                return key_number(bucket, of, if at == 0 { "_key" } else { of.name });
+            }
             _ => {}
         }
         let Some(answer) = subs.get(name) else { return Ok(None) };
+        let of = Of { name, kind: answer.kind };
         let next = match (&answer.body, key) {
             (Body::Metric(numbers), _) if last => {
                 return match answer.numeric(property) {
@@ -573,7 +632,7 @@ fn resolve(
                     return Ok(None);
                 };
                 if last {
-                    return inside(found, property, path, name);
+                    return inside(found, property, path, of);
                 }
                 found
             }
@@ -603,7 +662,7 @@ fn resolve(
             }
             _ => return Err(no_number(&class_name(answer), name)),
         };
-        (count, subs, within) = (next.count, &next.subs, next);
+        (count, subs, within) = (next.count, &next.subs, (next, of));
     }
     Ok(None)
 }
@@ -619,7 +678,7 @@ impl Kind {
     }
 
     /// What all its paths find for a bucket.
-    fn numbers(&self, bucket: &Bucket, parent: &str) -> Result<Vec<Option<f64>>> {
+    fn numbers(&self, bucket: &Bucket, parent: Of<'_>) -> Result<Vec<Option<f64>>> {
         self.paths.iter().map(|path| self.number(bucket, &path.steps, path, parent)).collect()
     }
 
@@ -629,7 +688,7 @@ impl Kind {
         bucket: &Bucket,
         steps: &[(String, Option<String>)],
         path: &Path,
-        parent: &str,
+        parent: Of<'_>,
     ) -> Result<Option<f64>> {
         let Some(number) = resolve(bucket, steps, path, parent)? else { return Ok(None) };
         // A bucket without documents is a gap, whatever its metrics say. Its
@@ -666,15 +725,17 @@ fn gather(
     found: &mut Vec<(String, f64)>,
 ) -> Result<()> {
     let Some(((name, key), rest)) = steps.split_first() else { return Ok(()) };
-    match answers.get(name).map(|answer| &answer.body) {
-        Some(Body::Single(bucket)) => gather(pipeline, &bucket.subs, rest, found),
-        Some(Body::Buckets { list, .. }) => {
+    let Some(answer) = answers.get(name) else { return Ok(()) };
+    let of = Of { name, kind: answer.kind };
+    match &answer.body {
+        Body::Single(bucket) => gather(pipeline, &bucket.subs, rest, found),
+        Body::Buckets { list, .. } => {
             for bucket in list {
                 let text = key_text(bucket);
                 if key.as_ref().is_some_and(|key| *key != text) {
                     continue;
                 }
-                match pipeline.what.number(bucket, rest, &pipeline.what.paths[0], name)? {
+                match pipeline.what.number(bucket, rest, &pipeline.what.paths[0], of)? {
                     Some(number) if !number.is_nan() => found.push((text, number)),
                     _ => {}
                 }
@@ -737,13 +798,14 @@ pub(crate) fn run_inside(
     for pipeline in ordered(level)? {
         let Does::Inside(does) = &pipeline.what.does else { continue };
         let class = class_name(answer);
+        let of = Of { name, kind: answer.kind };
         let Body::Buckets { list, .. } = &mut answer.body else {
             return Err(refused(format!(
                 "Expected a multi bucket aggregation but got [{class}] for aggregation [{}]",
                 pipeline.name
             )));
         };
-        change(pipeline, does, name, list, finishing)?;
+        change(pipeline, does, of, list, finishing)?;
     }
     Ok(())
 }
@@ -756,7 +818,7 @@ fn put(names: &[String], numbers: &[Option<f64>], env: &mut Env) {
 fn change(
     pipeline: &Pipeline,
     does: &Inside,
-    parent: &str,
+    parent: Of<'_>,
     buckets: &mut Vec<Bucket>,
     finishing: &Finishing<'_>,
 ) -> Result<()> {
@@ -941,7 +1003,7 @@ fn add_sketches(pipeline: &Pipeline, path: &Path, buckets: &mut [Bucket]) -> Res
 
 fn sort(
     what: &Kind,
-    parent: &str,
+    parent: Of<'_>,
     buckets: &mut Vec<Bucket>,
     descending: &[bool],
     from: usize,

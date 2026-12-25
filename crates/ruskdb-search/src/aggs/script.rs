@@ -1,6 +1,7 @@
 //! Scripts that compute with the numbers of answers.
 
 use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -47,17 +48,28 @@ impl Scripted {
         Ok(self.compiled.get_or_init(|| script))
     }
 
-    /// The script, ready to be run again and again.
-    pub fn start<'a>(&'a self, finishing: &'a Finishing<'_>) -> Result<Runs<'a>> {
+    /// The script, ready to be run again and again. What it has changed inside
+    /// of its parameters stays so for as long as answers are put together,
+    /// which is how scripts add things up.
+    pub fn start<'a>(&self, finishing: &'a Finishing<'_>) -> Result<Runs<'a>> {
         let Occasion { scripts, mishap, .. } = finishing.occasion;
-        let env = self.compile(scripts)?.env(&self.asked.params).cancelled_by(mishap.flag());
-        Ok(Runs { env, asked: &self.asked, mishap, pace: &finishing.pace })
+        let known = finishing.scripts.borrow().get(&std::ptr::from_ref(self)).cloned();
+        let env = match known {
+            Some(env) => env,
+            None => {
+                let env = self.compile(scripts)?.env(&self.asked.params).cancelled_by(mishap.flag());
+                let env = Rc::new(RefCell::new(env));
+                finishing.scripts.borrow_mut().insert(self, env.clone());
+                env
+            }
+        };
+        env.borrow_mut().renew_params();
+        Ok(Runs { env, mishap, pace: &finishing.pace })
     }
 }
 
 pub(crate) struct Runs<'a> {
-    env: Env,
-    asked: &'a Asked,
+    env: Rc<RefCell<Env>>,
     mishap: &'a Mishap,
     pace: &'a RefCell<Pace>,
 }
@@ -74,7 +86,7 @@ impl Runs<'_> {
         Problem: From<E>,
     {
         // One run may have changed them for the next.
-        self.env.set_params(&self.asked.params);
+        self.env.borrow_mut().renew_params();
         self.next(set, run)
     }
 
@@ -94,8 +106,9 @@ impl Runs<'_> {
                 MOST.as_secs()
             )));
         }
-        set(&mut self.env);
-        run(&mut self.env).map_err(|error| Problem::from(error).into())
+        let env = &mut *self.env.borrow_mut();
+        set(env);
+        run(env).map_err(|error| Problem::from(error).into())
     }
 }
 

@@ -2,6 +2,7 @@
 //! documents that are spread in different ways.
 
 use ruskdb_common::{Error, IndexConfig};
+use ruskdb_search::request::read;
 use ruskdb_testkit::TestCluster;
 use serde_json::{Value, json};
 
@@ -508,6 +509,12 @@ async fn scripts_compute_with_the_answers_of_others() {
     });
     let expected = [(0, json!(3.5)), (1, Value::Null), (2, json!(7.0)), (3, json!(6.0))];
     assert_eq!(answers(compute(script, "skip")).await, expected);
+    // What is inside of these it keeps, for all buckets there are.
+    let script = json!({
+        "source": "params.seen.all += params.count; params.seen.all", "params": { "seen": { "all": 0 } },
+    });
+    let expected = [(0, json!(2.0)), (1, Value::Null), (2, json!(3.0)), (3, json!(4.0))];
+    assert_eq!(answers(compute(script, "skip")).await, expected);
     // Zeros take the place of what is not there, and null says nothing.
     let script = json!("params.count == 0 ? -1 : params.sum > 4 ? null : params.sum");
     let expected = [(0, json!(3.0)), (1, json!(-1.0)), (2, Value::Null), (3, json!(4.0))];
@@ -545,6 +552,119 @@ async fn scripts_compute_with_the_answers_of_others() {
     .await;
     let scores: Vec<_> = answer["tags"]["buckets"].as_array().unwrap().iter().map(|b| &b["score"]).collect();
     assert_eq!(scores, [0.25, 0.25]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pipelines_run_in_the_order_of_the_request() {
+    let cluster = TestCluster::new();
+    cluster.create_index(config("ordered")).await;
+    let docs: Vec<Value> = [("d", 5), ("e", 4), ("a", 3), ("b", 2), ("c", 1)]
+        .iter()
+        .flat_map(|(tag, count)| (0..*count).map(move |n| json!({ "tag": tag, "count": n })))
+        .collect();
+    cluster.ingest_docs("ordered", &docs).await.unwrap();
+    // The order is lost in a [`Value`], so these are written as text.
+    let search = async |inside: &str| {
+        let body =
+            format!(r#"{{"size":0,"aggs":{{"g":{{"terms":{{"field":"tag"}},"aggs":{{{inside}}}}}}}}}"#);
+        cluster.search("ordered", read(body.as_bytes()).unwrap()).await
+    };
+    let keys = async |inside: &str| -> String {
+        let found = search(inside).await.unwrap().aggregations.unwrap();
+        found["g"]["buckets"].as_array().unwrap().iter().map(|b| b["key"].as_str().unwrap()).collect()
+    };
+    let select = |name: &str, path: &str, test: &str| {
+        format!(
+            r#""{name}":{{"bucket_selector":{{"buckets_path":{{"n":"{path}"}},"script":"params.n {test}"}}}}"#
+        )
+    };
+    let compute = |name: &str, path: &str| {
+        format!(r#""{name}":{{"bucket_script":{{"buckets_path":{{"n":"{path}"}},"script":"params.n * 2"}}}}"#)
+    };
+    let first = |name: &str| format!(r#""{name}":{{"bucket_sort":{{"size":2}}}}"#);
+
+    let small = |name: &str| select(name, "_count", "< 5");
+    assert_eq!(keys(&format!("{},{}", small("z"), first("a"))).await, "ea");
+    assert_eq!(keys(&format!("{},{}", first("z"), small("a"))).await, "e");
+    // What another one needs comes just before that, and not any sooner.
+    let (twice, chosen) = (compute("x", "_count"), select("s", "x", "< 10"));
+    assert_eq!(keys(&format!("{chosen},{},{twice}", first("l"))).await, "ea");
+    assert_eq!(keys(&format!("{},{chosen},{twice}", first("l"))).await, "e");
+    // What is written first is sorted by first.
+    let sum = r#""sum":{"sum":{"field":"count"}},"least":{"min":{"field":"count"}}"#;
+    let sort = |by: &str| format!(r#"{sum},"p":{{"bucket_sort":{{"sort":{{{by}}}}}}}"#);
+    assert_eq!(keys(&sort(r#""sum":"asc","least":"asc""#)).await, "cbaed");
+    assert_eq!(keys(&sort(r#""least":"asc","_count":"desc""#)).await, "deabc");
+
+    for (inside, met) in [
+        (format!("{},{},{}", compute("p", "q"), compute("q", "r"), compute("r", "q")), "q"),
+        (compute("p", "p"), "p"),
+    ] {
+        let error = search(&inside).await.unwrap_err().to_string();
+        let expected = format!("Cyclical dependency found with pipeline aggregator [{met}]");
+        assert!(error.contains(&expected), "{error}");
+    }
+    let error = search(r#""[order]":{"max":{"field":"count"}}"#).await.unwrap_err().to_string();
+    assert!(error.contains("Invalid aggregation name [[order]]"), "{error}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pipelines_compute_with_keys_that_are_numbers() {
+    let cluster = TestCluster::new();
+    cluster.create_index(config("keyed")).await;
+    let docs = [(0, "a"), (1, "b"), (1, "c")]
+        .map(|(count, tag)| json!({ "count": count, "tag": tag, "flag": count == 0, "day": "2024-05-01" }));
+    cluster.ingest_docs("keyed", &docs).await.unwrap();
+    let search = async |buckets: Value, pipeline: Value| {
+        let mut buckets = buckets;
+        buckets["aggs"] = json!({ "p": pipeline });
+        let body = json!({ "size": 0, "aggs": { "g": buckets } });
+        cluster.search("keyed", body).await.map(|found| found.aggregations.unwrap()["g"]["buckets"].clone())
+    };
+    let total = || json!({ "cumulative_sum": { "buckets_path": "_key" } });
+    let numbers = json!({ "histogram": { "field": "count", "interval": 1 } });
+    let answer = search(numbers.clone(), total()).await.unwrap();
+    assert_eq!(answer[1]["p"]["value"], 1.0, "{answer}");
+
+    let select = json!({ "bucket_selector": { "buckets_path": { "k": "_key" }, "script": "params.k > 0" } });
+    let terms = |field: &str| json!({ "terms": { "field": field } });
+    let days = json!({ "date_histogram": { "field": "day", "calendar_interval": "day" } });
+    let pair = json!({ "multi_terms": { "terms": [{ "field": "tag" }, { "field": "count" }] } });
+    let ranges = json!({ "range": { "field": "count", "ranges": [{ "to": 1 }] } });
+    assert_eq!(search(terms("flag"), select.clone()).await.unwrap().as_array().unwrap().len(), 1);
+    for (buckets, class) in
+        [(terms("tag"), "String"), (ranges, "String"), (days, "ZonedDateTime"), (pair, "ArrayList")]
+    {
+        let Err(Error::Problem(problem)) = search(buckets, select.clone()).await else { panic!("{class}") };
+        let cause = problem.cause.unwrap();
+        assert_eq!((problem.status, cause.kind), (400, "illegal_argument_exception"));
+        assert!(cause.reason.ends_with(&format!("got: [{class}] at aggregation [_key]")), "{}", cause.reason);
+    }
+    // Sorting takes any key.
+    let last = json!({ "bucket_sort": { "sort": [{ "_key": "desc" }], "size": 1 } });
+    assert_eq!(search(terms("tag"), last).await.unwrap()[0]["key"], "c");
+
+    // Some take the policy in any case, others only as it is written.
+    let gaps = |kind: &str, more: Value| {
+        let mut pipeline = json!({ "gap_policy": "SKIP" });
+        pipeline.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        json!({ kind: pipeline })
+    };
+    let script = |script: &str| json!({ "buckets_path": { "n": "_count" }, "script": script });
+    let moving = json!({ "buckets_path": "_count", "window": 2, "script": "1" });
+    for pipeline in [
+        gaps("bucket_script", script("1")),
+        gaps("bucket_sort", json!({ "size": 3 })),
+        gaps("moving_fn", moving),
+    ] {
+        search(numbers.clone(), pipeline).await.unwrap();
+    }
+    for pipeline in
+        [gaps("bucket_selector", script("true")), gaps("derivative", json!({ "buckets_path": "_count" }))]
+    {
+        let error = search(numbers.clone(), pipeline).await.unwrap_err().to_string();
+        assert!(error.contains("Invalid gap policy: [SKIP]"), "{error}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

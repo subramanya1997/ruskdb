@@ -187,6 +187,8 @@ pub struct Env {
     /// For one of several scripts that share what they make: how many lists
     /// and maps it has made since somebody looked which are still in use.
     pub(crate) loose: Option<usize>,
+    /// The parameters as they were before the first run.
+    first: Option<Params>,
 }
 
 /// `params` as a script sees them, and those of them it names by constants.
@@ -245,7 +247,8 @@ impl Env {
         let program = &script.inner.program;
         let (doc, stored) = (Value::obj(Lookup), Value::obj(StoredLookup));
         let vm = Vm::new(program.clone(), Globals { doc, stored, ..Globals::default() });
-        let mut env = Env { vm, limits: Limits::default(), owner, baseline, loose: Some(0), script };
+        let mut env =
+            Env { vm, limits: Limits::default(), owner, baseline, loose: Some(0), first: None, script };
         env.put_params(params);
         env
     }
@@ -320,7 +323,31 @@ impl Env {
     /// JSON object or null.
     pub fn set_params(&mut self, params: &Json) {
         let _owned = cycles::own(self.owner);
+        self.first = None;
         self.put_params(params);
+    }
+
+    /// Gives it the parameters it had when this was first called. What is
+    /// inside of lists and maps among them stays the way it has been changed.
+    pub fn renew_params(&mut self) {
+        let _owned = cycles::own(self.owner);
+        let first = self.first.get_or_insert_with(|| Params {
+            map: self.vm.globals.params.clone(),
+            constants: self.vm.globals.constants.clone(),
+        });
+        // Nobody sees that it is the same map unless the script has kept it.
+        let map = match std::mem::take(&mut self.vm.globals.params) {
+            Value::Map(map) if Rc::strong_count(&map) == 1 => {
+                map.clear();
+                map
+            }
+            _ => Map::new(MapKind::Hash),
+        };
+        if let Value::Map(first) = &first.map {
+            first.each(|name, value| drop(map.put(name.clone(), value.clone())));
+        }
+        let params = Params { map: Value::Map(map), constants: first.constants.clone() };
+        self.put(params);
     }
 
     /// Sets one parameter to a number, or to null.
@@ -494,15 +521,17 @@ impl Env {
     pub fn run_number(&mut self) -> Result<Option<f64>, Box<ScriptError>> {
         self.guarded(|vm| match vm.main()? {
             Value::Null => Ok(None),
-            result => Ok(Some(result.to_f64())),
+            result => crate::api::number(&result).map(Some),
         })
     }
 
     /// Runs the script for a yes or no.
     pub fn run_bool(&mut self) -> Result<bool, Box<ScriptError>> {
+        let chooses_buckets = self.script.context() == Context::AggregationSelector;
         self.guarded(|vm| {
             Ok(match vm.main()? {
                 // Expressions know numbers only.
+                Value::Double(number) if chooses_buckets => number == 1.0,
                 Value::Double(number) => number != 0.0,
                 result => result.truth(),
             })
@@ -618,7 +647,8 @@ impl Env {
         match &mut self.loose {
             Some(loose) => *loose += made,
             None if made > 0 => {
-                let roots: Vec<&Value> = self.vm.globals.roots().collect();
+                let first = self.first.iter().map(|first| &first.map);
+                let roots: Vec<&Value> = self.vm.globals.roots().chain(first).collect();
                 cycles::collect(since, &roots);
             }
             None => {}

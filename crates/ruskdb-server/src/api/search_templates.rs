@@ -11,12 +11,12 @@ use axum::response::Response;
 use ruskdb_common::{Error, Problem, Result, StoredScripts, java_text};
 use ruskdb_script::{Escape, TEMPLATES, Template};
 use ruskdb_search::Params;
-use ruskdb_search::request::failed;
+use ruskdb_search::request::{failed, read};
 use serde_json::{Value, json};
 
 use super::asked::Asked;
 use super::search::answer;
-use super::{ApiResult, scripts};
+use super::{ApiResult, scripts, template_body};
 use crate::Node;
 
 /// Templates as they have been stored, for a request that calls these. What
@@ -86,7 +86,7 @@ pub(super) fn parse(filled: &str) -> Result<Value> {
         let place = format!("{}:{}", filled.lines().count().max(1), last.chars().count() + 1);
         Problem::bad("x_content_e_o_f_exception", format!("[{place}] Unexpected end of file")).into()
     };
-    match serde_json::from_str(filled) {
+    match read(filled.as_bytes()) {
         Ok(value @ Value::Object(_)) => Ok(value),
         Ok(_) => Err(not_an_object()),
         Err(_) if filled.trim().is_empty() => Err(not_an_object()),
@@ -162,7 +162,7 @@ fn body_of(asked: &Asked) -> Result<Value> {
         let reason = "request body or source parameter is required";
         return Err(Problem::bad("parse_exception", reason).into());
     }
-    asked.json()
+    template_body(&asked.body)
 }
 
 /// `POST /_render/template`: what a template becomes.

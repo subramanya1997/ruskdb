@@ -999,6 +999,37 @@ async fn searches_are_filled_in_from_templates() {
 }
 
 #[tokio::test]
+async fn searches_keep_the_order_they_are_written_in() {
+    let api = Api::new();
+    let documents = [("b", 1), ("a", 1), ("b", 2), ("a", 2)].map(|(t, n)| json!({ "t": t, "n": n }));
+    api.index("o", json!({ "t": { "type": "keyword" }, "n": { "type": "long" } }), &documents).await;
+    let by = |sort: &str| format!(r#"{{"sort":{sort},"size":4}}"#);
+    let (tag_first, number_first) = (by(r#"{"t":"asc","n":"desc"}"#), by(r#"{"n":"desc","t":"asc"}"#));
+    for (body, expected) in [(&tag_first, ["3", "1", "2", "0"]), (&number_first, ["3", "2", "1", "0"])] {
+        let read = async |path: &str, body: String| {
+            let (status, answer) = api.call(Method::POST, path, body).await;
+            assert_eq!(status, 200, "{path}: {answer}");
+            answer
+        };
+        assert_eq!(ids(&read("/o/_search", body.clone()).await), expected);
+        let answer = read("/o/_msearch", format!("{{}}\n{body}\n")).await;
+        assert_eq!(ids(&answer["responses"][0]), expected);
+        // Templates are text, or objects that become the text of these.
+        for source in [body.clone(), Value::from(body.as_str()).to_string()] {
+            let request = format!(r#"{{"source":{source},"explain":false}}"#);
+            assert_eq!(ids(&read("/o/_search/template", request.clone()).await), expected);
+            let answer = read("/o/_msearch/template", format!("{{}}\n{request}\n")).await;
+            assert_eq!(ids(&answer["responses"][0]), expected);
+        }
+        // The next pages go on in the same order.
+        let page = read("/o/_search?scroll=1m", body.replace(r#""size":4"#, r#""size":2"#)).await;
+        assert_eq!(ids(&page), expected[..2]);
+        let next = json!({ "scroll": "1m", "scroll_id": page["_scroll_id"] });
+        assert_eq!(ids(&read("/_search/scroll", next.to_string()).await), expected[2..]);
+    }
+}
+
+#[tokio::test]
 async fn templates_are_called_by_name() {
     let api = Api::new();
     let documents: Vec<Value> = ["one", "two"].map(|t| json!({ "t": t })).to_vec();

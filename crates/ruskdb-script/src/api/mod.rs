@@ -40,6 +40,7 @@ mod write;
 mod zones;
 
 pub(crate) use collections::may_resize;
+pub(crate) use iteration::number;
 
 /// The receiver comes first, unless the method is static.
 pub(crate) type Native = fn(&mut Vm, &[Value]) -> Result;

@@ -220,7 +220,7 @@ pub(super) async fn evaluate(State(node): State<Node>, Path(index): Path<String>
         let reason = "request body or source parameter is required";
         return Err(Error::from(Problem::bad("parse_exception", reason)).into());
     }
-    let body = asked.json()?;
+    let body = asked.search()?;
     let (mut metric, mut requests, mut templates, mut at_once) = (None, None, HashMap::new(), AT_ONCE);
     for (name, value) in object("the body", &body)? {
         match name.as_str() {

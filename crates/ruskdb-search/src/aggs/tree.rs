@@ -20,6 +20,7 @@ use super::pipeline::Pipeline;
 use super::source::{Binding, Shape};
 use crate::leaf::SplitStats;
 use crate::request::SearchRequest;
+use crate::request::order::members;
 
 /// Levels of aggregations inside each other.
 const MAX_DEPTH: usize = 32;
@@ -218,7 +219,7 @@ fn parse_level(value: &Value, depth: usize, numbers: &mut usize) -> Result<Level
         return Err(refused(format!("Aggregations are nested more than [{MAX_DEPTH}] levels deep")));
     }
     let mut level = Level::default();
-    for (name, body) in aggs {
+    for (name, body) in members(aggs) {
         if name.is_empty() || name.contains(['[', ']', '>']) {
             return Err(unparsable(format!(
                 "Invalid aggregation name [{name}]. Aggregation names can contain any character except '[', ']', \
