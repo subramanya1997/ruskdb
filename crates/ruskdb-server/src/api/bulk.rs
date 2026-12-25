@@ -9,7 +9,7 @@ use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use ruskdb_common::{Error, Problem, java_text};
-use ruskdb_ingest::{Action, DocInput, Outcome};
+use ruskdb_ingest::{Action, DocInput, NewRouting, Outcome};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
@@ -208,7 +208,11 @@ fn parse_bulk(
                     None | Some(Value::Null) => source.clone(),
                     Some(wanted) => Some(Source::from_json(wanted)?),
                 };
-                parse_update(id.clone().unwrap_or_default(), line, source)?
+                let mut body = parse_update(id.clone().unwrap_or_default(), line, source)?;
+                if let Action::Update(update) = &mut body.input.action {
+                    update.routing = NewRouting::Held;
+                }
+                body
             }
             "create" => plain(Action::Create),
             _ => plain(Action::Index),

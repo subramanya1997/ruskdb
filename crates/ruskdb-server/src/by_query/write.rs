@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use ruskdb_common::{Error, Problem, Result};
+use ruskdb_common::{Error, Problem, Result, Routing};
 use ruskdb_ingest::{DocInput, ItemResult, Outcome, Terms, Together, conflict};
 use ruskdb_metastore::names::Destination;
 use ruskdb_search::Hit;
@@ -110,9 +110,20 @@ impl Run {
                 *self.operation.cancelled.lock() = Some(why);
                 return Err(Problem::bad("task_cancelled_exception", why).into());
             }
-            let some = sent.by_ref().take(IN_PIPELINES).collect();
-            for Arrived { name, input, end, .. } in self.node.through_pipelines(some).await? {
+            let some: Vec<Sent> = sent.by_ref().take(IN_PIPELINES).collect();
+            let found_by: Vec<Option<String>> = match request.kind {
+                Kind::Update => some.iter().map(|sent| sent.input.routing.clone()).collect(),
+                _ => vec![None; some.len()],
+            };
+            for (found_by, arrived) in found_by.into_iter().zip(self.node.through_pipelines(some).await?) {
+                let Arrived { name, input, end, .. } = arrived;
                 match end {
+                    End::Write if self.leads_elsewhere(&name, &input, found_by.as_deref()).await? => {
+                        let id = input.id.unwrap_or_default();
+                        let why = "its pipelines route it to where there is no such document";
+                        let conflict = conflict(&name, "_na_", &id, why);
+                        written.fail_all(&name, [Some(id)], &conflict, request.options.proceed);
+                    }
                     End::Write => docs.entry(name).or_default().push(input),
                     // Done with, and one of those that were asked for.
                     End::Drop => written.tally.updated += 1,
@@ -123,6 +134,24 @@ impl Run {
             }
         }
         Ok(Changes { docs, noops: 0 })
+    }
+
+    /// Whether a document that is to be updated could not be found any more by
+    /// what led to it, as pipelines have given it another routing value.
+    async fn leads_elsewhere(&self, index: &str, input: &DocInput, found_by: Option<&str>) -> Result<bool> {
+        let routing = input.routing.as_deref();
+        if !matches!(self.operation.request.kind, Kind::Update) || routing == found_by {
+            return Ok(false);
+        }
+        match self.node.manifest(index).await {
+            Ok(manifest) => {
+                let id = input.id.as_deref().unwrap_or_default();
+                Ok(!Routing::of(&manifest.config).leads_to(id, found_by, routing))
+            }
+            // Which is dealt with when it is written.
+            Err(Error::NotFound(_)) => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     async fn write_changes(&self, changes: Changes, promptly: bool, written: &mut Written) {

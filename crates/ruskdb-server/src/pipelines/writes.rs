@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use ruskdb_common::{Error, IndexConfig, Problem, Result, java_text};
-use ruskdb_ingest::{Action, Condition, DocInput, Finish, Finished, Unfinished, Upsert};
+use ruskdb_ingest::{Action, Condition, DocInput, Finish, Finished, NewRouting, Unfinished, Upsert};
 use ruskdb_pipeline::{
     CIRCULAR, Document, FailedAt, Flow, MAX_TIME, Pipeline, PipelineCounters, Pipelines as _, Run, Value,
     read, write_map,
@@ -241,7 +241,10 @@ impl Moving {
         };
         document.set_meta("_version", Value::Long(version))?;
         document.set_meta("_version_type", kind.into())?;
-        if let Some(routing) = &self.input.routing {
+        // For an update that says where the document is, not what it is to be
+        // kept with.
+        let is_update = matches!(self.input.action, Action::Update(_));
+        if let Some(routing) = self.input.routing.as_ref().filter(|_| !is_update) {
             document.set_meta("_routing", routing.as_str().into())?;
         }
         document.ingest.insert("timestamp".into(), now.into());
@@ -350,6 +353,12 @@ impl Moving {
         if let Action::Update(update) = &mut self.input.action {
             self.name.clone_from(&self.names[0]);
             update.insert_if = condition(&document, None)?;
+            // One that is there is changed by them only if they are changes.
+            if update.upsert == Upsert::Changes
+                && let Some(routing) = document.meta_text("_routing").filter(|routing| !routing.is_empty())
+            {
+                update.routing = NewRouting::Given(routing.to_string());
+            }
             return Ok(());
         }
         if document.meta().get("_dynamic_templates").is_some_and(|templates| !templates.is_null()) {
@@ -473,10 +482,14 @@ impl Node {
         templates: Option<&Templates>,
         read: impl Fn(&IndexConfig) -> T,
     ) -> Result<T> {
-        if let Some(templates) = templates {
+        let staleness = self.config.search.manifest_staleness;
+        // An index is taken for one that these templates are to make. An
+        // alias stands for the index it has.
+        if let Some(templates) = templates
+            && !self.metastore.is_alias(name, staleness).await?
+        {
             return Ok(read(&templates.planned(name)?));
         }
-        let staleness = self.config.search.manifest_staleness;
         let mut to = self.metastore.index_to_write(name, false, staleness).await?.into_owned();
         let goes_on = |within: &ruskdb_metastore::names::Within| within.rollover_on_write && !within.direct;
         if !to.within.as_ref().is_some_and(goes_on) {

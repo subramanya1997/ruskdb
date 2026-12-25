@@ -147,6 +147,21 @@ pub struct Update {
     pub insert_if: Option<Condition>,
     /// What is done to the document it leaves before that is written.
     pub finish: Option<Finish>,
+    /// The routing value of the document once its fields are changed.
+    pub routing: NewRouting,
+}
+
+/// Which routing value a document has after an update without a script.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum NewRouting {
+    /// That of the request, or else the one it had.
+    #[default]
+    Asked,
+    /// The one it had, or else that of the request.
+    Held,
+    /// This one, which came with the changes, as far as the document can
+    /// still be found by the one it had. Otherwise as with `Held`.
+    Given(String),
 }
 
 /// Changes a document that is about to be written.
@@ -209,6 +224,7 @@ impl Default for Update {
             return_source: false,
             insert_if: None,
             finish: None,
+            routing: NewRouting::Asked,
         }
     }
 }

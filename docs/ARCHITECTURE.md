@@ -909,6 +909,17 @@ one by name. What takes texts apart (grok, dissect, user agents, URIs) is in
   The expressions of those patterns were written for this project after the
   formats of the programs; the regular expressions for user agents are those of
   the uap-core project.
+- **Known differences.** Some lines are understood here that Elasticsearch
+  refuses or cuts off, and stay that way: `HAPROXYHTTP` keeps targets that are
+  no URLs (`*`, `[::1]:443`) whole and reads the version after them,
+  `HTTPD_ERRORLOG` finds a client without a port in the old naming as well, and
+  there `SYSLOGLINE` also reads a host that is followed by a colon. IPv6
+  addresses are read with the IPv4 address they may end in.
+  When a pipeline gives a document that `_bulk` updates another `_routing`,
+  the document is kept with that value only if it leads to the same shard.
+  Elasticsearch stores the value in any case, and the document is then not
+  where its own routing leads. Here that is where a document is, so the update
+  would have hidden it from those who use the routing they wrote it with.
 
 ### Vector search
 

@@ -365,6 +365,22 @@ mod tests {
     }
 
     #[test]
+    fn messages_are_kept_to_their_end() {
+        for text in
+            ["web", "web by ann(uid=0)", "web(uid=33) by ann(uid=0)", "web, twice", "EX\\web by (uid=0)"]
+        {
+            let message = format!("pam_unix(sudo:session): session opened for user {text}");
+            let line = format!("Feb 11 23:17:45 gw-2 sudo[901]: {message}");
+            for naming in [Naming::Legacy, Naming::Ecs] {
+                let grok = Grok::new(&["%{SYSLOGPAMSESSION}"], &BTreeMap::new(), naming).unwrap();
+                let (_, found) = grok.extract(&line).unwrap().unwrap();
+                let kept = found.iter().find(|found| found.name == "message").unwrap();
+                assert_eq!(kept.text, message);
+            }
+        }
+    }
+
+    #[test]
     fn a_line_of_a_web_server() {
         let line =
             r#"192.0.2.7 - ann [05/Feb/2024:08:09:10 +0100] "PUT /b?c=1 HTTP/1.1" 201 77 "-" "tool 1""#;
