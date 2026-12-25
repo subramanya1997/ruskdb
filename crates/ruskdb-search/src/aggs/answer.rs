@@ -1,6 +1,6 @@
 //! Finished aggregations, before they are written as JSON.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 use ruskdb_common::Result;
 use serde_json::{Map, Value, json};
@@ -13,7 +13,9 @@ use super::partial::Partial;
 use super::source::Shape;
 use super::tree::Agg;
 use super::value::{Format, Key, number_json};
+use crate::query::Occasion;
 use crate::response::single;
+use crate::turn::Pace;
 
 /// How answers are written.
 pub(crate) struct Style {
@@ -87,12 +89,16 @@ pub(crate) struct Finishing<'a> {
     /// By number of the aggregation.
     pub shapes: &'a [Shape],
     comparison: &'a Comparison,
+    /// For scripts.
+    pub occasion: &'a Occasion,
+    pub pace: RefCell<Pace>,
     buckets: Cell<usize>,
 }
 
 impl<'a> Finishing<'a> {
-    pub fn new(shapes: &'a [Shape], comparison: &'a Comparison) -> Self {
-        Self { shapes, comparison, buckets: Cell::new(0) }
+    pub fn new(shapes: &'a [Shape], comparison: &'a Comparison, occasion: &'a Occasion) -> Self {
+        let pace = RefCell::new(Pace::new());
+        Self { shapes, comparison, occasion, pace, buckets: Cell::new(0) }
     }
 
     /// What an aggregation wanted to know of other documents.

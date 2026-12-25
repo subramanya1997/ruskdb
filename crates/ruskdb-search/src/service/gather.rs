@@ -266,7 +266,11 @@ impl Job<'_> {
             Some(aggs) => {
                 let (number, filter) = (self.number as u64, self.filter);
                 let binding = aggs::Binding { index, number, ctx, filter, occasion: self.beside };
-                Some(Arc::new(aggs.bind(&binding, self.only_index)?))
+                let mut bound = aggs.bind(&binding, self.only_index)?;
+                if self.request.profile {
+                    bound.measure();
+                }
+                Some(Arc::new(bound))
             }
             None => None,
         };
@@ -465,7 +469,10 @@ impl SearchService {
             limit_total(&mut response, request, false);
             if let Some(profile) = &mut profile {
                 profile.times.aggregating = started.elapsed().saturating_sub(profile.times.planning);
-                let shard = profile.show(&inner.config.node, index, None);
+                let mut shard = profile.show(&inner.config.node, index, None);
+                if let Some(aggs) = &aggs {
+                    shard["aggregations"] = aggs.counted_in(profile.times.aggregating);
+                }
                 response.profile = Some(json!({ "shards": [shard] }));
             }
             return Ok(Outcome::Done(Box::new(response)));
@@ -516,6 +523,7 @@ impl SearchService {
                     && top_k == 0
                     && limits.is_none()
                     && !aggs.request.is_fleeting
+                    && !request.profile
                     // Which words count may change with the other splits.
                     && !beside.together.is_needed() =>
             {

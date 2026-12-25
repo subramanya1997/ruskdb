@@ -16,8 +16,8 @@ mod vectors;
 mod vocabulary;
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
@@ -166,6 +166,9 @@ struct Numbers {
 /// The state of an index and the views of its splits.
 type LiveSplits = (String, Arc<std::collections::HashSet<String>>);
 
+/// What queries on an index need, and the manifest it was last used for.
+type KnownContext = (Weak<Manifest>, Arc<QueryContext>);
+
 /// Identifies the state of an index of a given name: which index of that
 /// name it is, and its version.
 fn state_of(manifest: &Manifest) -> String {
@@ -182,7 +185,7 @@ struct Inner {
     /// Views of live splits per index as of the manifest version last seen, to
     /// close readers of splits that have been merged away.
     live: Mutex<HashMap<String, LiveSplits>>,
-    contexts: Mutex<HashMap<String, Arc<QueryContext>>>,
+    contexts: Mutex<HashMap<String, KnownContext>>,
     /// Aggregations over all of a split, by (view, aggregations).
     whole_aggs: moka::sync::Cache<(String, String), Arc<Vec<aggs::Partial>>>,
     /// Turns at the cores, see `SearchConfig::max_concurrent_searches`.
@@ -402,15 +405,20 @@ impl SearchService {
         }
     }
 
-    fn context(&self, manifest: &Manifest) -> Result<Arc<QueryContext>> {
+    fn context(&self, manifest: &Arc<Manifest>) -> Result<Arc<QueryContext>> {
         let name = &manifest.config.name;
-        if let Some(ctx) = self.inner.contexts.lock().get(name)
-            && ctx.config == manifest.config
-        {
-            return Ok(ctx.clone());
+        if let Some((seen, ctx)) = self.inner.contexts.lock().get_mut(name) {
+            // Mappings may be large, and are rarely another one.
+            if std::ptr::eq(seen.as_ptr(), Arc::as_ptr(manifest)) {
+                return Ok(ctx.clone());
+            }
+            if ctx.config == manifest.config {
+                *seen = Arc::downgrade(manifest);
+                return Ok(ctx.clone());
+            }
         }
         let ctx = Arc::new(QueryContext::new(&manifest.config)?);
-        self.inner.contexts.lock().insert(name.clone(), ctx.clone());
+        self.inner.contexts.lock().insert(name.clone(), (Arc::downgrade(manifest), ctx.clone()));
         Ok(ctx)
     }
 
