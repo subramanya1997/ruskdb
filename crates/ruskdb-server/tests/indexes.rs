@@ -736,13 +736,7 @@ async fn statistics_count_what_was_done() {
     assert!(all(&stats).get("docs").is_none());
     assert_eq!(api.get("/_stats?level=cluster").await.get("indices"), None);
     assert!(api.get("/_stats/docs?human").await["_all"]["total"]["docs"]["total_size"].is_string());
-    for bad in [
-        "/_stats/colour",
-        "/_stats/_all,docs",
-        "/_stats/sparse_vector",
-        "/_stats?level=x",
-        "/_stats/docs?groups=x",
-    ] {
+    for bad in ["/_stats/colour", "/_stats/_all,docs", "/_stats?level=x", "/_stats/docs?groups=x"] {
         assert_eq!(api.refused("GET", bad, Value::Null).await.1, "illegal_argument_exception", "{bad}");
     }
 

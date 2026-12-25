@@ -431,6 +431,9 @@ pub(super) async fn stats(State(node): State<Node>, Query(params): Query<Params>
     for name in ["docs", "store", "fielddata", "query_cache", "completion", "segments"] {
         indices[name] = every[name].clone();
     }
+    for name in ["dense_vector", "sparse_vector"] {
+        indices[name] = json!({ "value_count": every[name]["value_count"] });
+    }
     let mut out = json!({
         "_nodes": { "total": 1, "successful": 1, "failed": 0 },
         "cluster_name": CLUSTER_NAME,

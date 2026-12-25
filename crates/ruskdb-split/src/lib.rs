@@ -61,7 +61,8 @@ pub use shingles::ToldShingles;
 pub use tokens::TokenCounts;
 pub use values::{Reading, Scalar, base64_text, ip_text, parse_ip, to_half};
 pub use vectors::{
-    DocIds, DocVector, FieldVectors, Magnitudes, Part, SegmentVectors, VectorField, VectorSpool, join_vectors,
+    DocIds, DocVector, FieldVectors, Magnitudes, Part, SegmentVectors, VectorField, VectorSpool,
+    count_vectors, join_vectors,
 };
 
 /// The error for a failed read through tantivy. Trouble with the bucket,

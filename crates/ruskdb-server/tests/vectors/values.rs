@@ -123,3 +123,34 @@ async fn rounding_changes_no_length() {
         api.ok("POST", "/a/_forcemerge?max_num_segments=1", Value::Null).await;
     }
 }
+
+/// A field has one vector, which is asked for and not gone through.
+#[tokio::test(flavor = "multi_thread")]
+async fn scripts_do_not_go_through_fields_of_vectors() {
+    let api = Api::new();
+    let vector = json!({ "type": "dense_vector", "dims": 3 });
+    api.ok("PUT", "/i", json!({ "mappings": { "properties": { "v": vector, "none": vector } } })).await;
+    api.ok("PUT", "/i/_doc/1?refresh=true", json!({ "v": [1, 1, 2] })).await;
+    let sum = |values: &str| format!("double sum = 0; for (def v : {values}) {{ sum += v; }} return sum;");
+    let ask = async |values: &str| {
+        let script =
+            json!({ "script_score": { "query": { "match_all": {} }, "script": { "source": sum(values) } } });
+        api.call("POST", "/i/_search", json!({ "query": script })).await
+    };
+    for (values, reason) in [
+        ("field('v')", "Cannot iterate over single valued dense_vector field, use get() instead"),
+        ("field('none')", "Cannot iterate over single valued dense_vector field, use get() instead"),
+        ("doc['v']", "accessing a vector field's value through 'get' or 'value' is not supported"),
+    ] {
+        let (status, answer) = ask(values).await;
+        let cause = &answer["error"]["failed_shards"][0]["reason"]["caused_by"];
+        assert_eq!((status, &cause["type"]), (400, &json!("unsupported_operation_exception")), "{answer}");
+        assert!(cause["reason"].as_str().unwrap().starts_with(reason), "{answer}");
+    }
+    for (values, total) in
+        [("doc['v'].vectorValue", 4.0), ("field('v').get().vector", 4.0), ("doc['none']", 0.0)]
+    {
+        let (_, answer) = ask(values).await;
+        assert_eq!(answer["hits"]["max_score"], total, "{values}: {answer}");
+    }
+}

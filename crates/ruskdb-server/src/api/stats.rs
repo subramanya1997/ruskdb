@@ -19,6 +19,7 @@ use crate::units::add_readable;
 const METRICS: &[(&str, &str)] = &[
     ("bulk", "bulk"),
     ("completion", "completion"),
+    ("dense_vector", "dense_vector"),
     ("docs", "docs"),
     ("fielddata", "fielddata"),
     ("flush", "flush"),
@@ -33,6 +34,7 @@ const METRICS: &[(&str, &str)] = &[
     ("search", "search"),
     ("segments", "segments"),
     ("shard_stats", "shard_stats"),
+    ("sparse_vector", "sparse_vector"),
     ("store", "store"),
     ("translog", "translog"),
     ("warmer", "warmer"),
@@ -40,9 +42,6 @@ const METRICS: &[(&str, &str)] = &[
 
 /// Can be asked for, and is only told of nodes.
 const MAPPINGS: &str = "mappings";
-
-/// Known elsewhere, and nothing that is counted here.
-const NOT_COUNTED: &[&str] = &["dense_vector", "sparse_vector"];
 
 /// Parameters of every request about statistics.
 const PARAMS: &[&str] = &[
@@ -94,9 +93,6 @@ impl Wanted {
         for name in names {
             match METRICS.iter().find(|(known, _)| *known == name) {
                 Some((known, _)) => wanted.metrics.push(known),
-                None if NOT_COUNTED.contains(&name) => {
-                    return Err(Error::invalid(format!("the metric [{name}] is not supported yet")));
-                }
                 None => unknown.push(name),
             }
         }
@@ -178,6 +174,20 @@ impl Wanted {
                     out["fields"] = json!({});
                 }
                 out
+            }
+            // Vectors are compared as they are stored, and all of them: there
+            // is nothing else that should be in memory.
+            "dense_vector" => {
+                let bytes = n(Count::DenseVectorBytes);
+                json!({ "value_count": n(Count::DenseVectors), "off_heap": {
+                    "total_size_bytes": bytes,
+                    "total_veb_size_bytes": 0,
+                    "total_vec_size_bytes": bytes,
+                    "total_veq_size_bytes": 0,
+                    "total_vex_size_bytes": 0,
+                    "total_cenivf_size_bytes": 0,
+                    "total_clivf_size_bytes": 0,
+                } })
             }
             "flush" => json!({
                 "total": n(Count::Flushes),
@@ -276,6 +286,7 @@ impl Wanted {
                 "file_sizes": self.split_files(tally),
             }),
             "shard_stats" => json!({ "total_count": n(Count::Shards) }),
+            "sparse_vector" => json!({ "value_count": n(Count::SparseVectors) }),
             "store" => json!({
                 "size_in_bytes": n(Count::Bytes),
                 "total_data_set_size_in_bytes": n(Count::Bytes),
