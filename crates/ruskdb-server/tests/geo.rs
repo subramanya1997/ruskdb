@@ -460,6 +460,34 @@ async fn a_list_is_one_point_or_has_several() {
 }
 
 #[tokio::test]
+async fn sub_fields_show_what_was_given() {
+    let api = Api::new();
+    let subs = json!({
+        "k": { "type": "keyword" }, "t": { "type": "text" }, "i": { "type": "keyword", "ignore_above": 10 },
+    });
+    let fields = json!({ "s": { "type": "geo_point", "fields": subs } });
+    api.ok("PUT", "/f", json!({ "mappings": { "properties": fields } })).await;
+    for (value, shown) in [
+        (json!({ "lat": 41.12, "lon": -71.34 }), json!(["{lat=41.12, lon=-71.34}"])),
+        (
+            json!({ "type": "Point", "coordinates": [-71.34, 41.12] }),
+            // Elasticsearch has the names in the order in which they were sent.
+            json!(["{coordinates=[-71.34, 41.12], type=Point}"]),
+        ),
+        (json!("1,2"), json!(["1,2"])),
+        (json!([[1, 2], [3, 4]]), json!(["1", "2", "3", "4"])),
+    ] {
+        api.ok("PUT", "/f/_doc/1?refresh", json!({ "s": value })).await;
+        let answer = api.ok("POST", "/f/_search", json!({ "fields": ["s.*"] })).await;
+        let hit = &answer["hits"]["hits"][0];
+        assert_eq!((&hit["fields"]["s.k"], &hit["fields"]["s.t"]), (&shown, &shown), "{hit}");
+        // This one is too long for the field, and is not in the index either.
+        let left_out = if value.is_object() { json!({ "s.i": [value] }) } else { Value::Null };
+        assert_eq!(hit["ignored_field_values"], left_out, "{hit}");
+    }
+}
+
+#[tokio::test]
 async fn sub_fields_get_what_the_point_was_read_as() {
     let api = Api::new();
     let subs = json!({
