@@ -18,6 +18,7 @@ use crate::cluster::Transient;
 use crate::counters::AllCounters;
 use crate::identity::Identity;
 use crate::templates::Content;
+use crate::warnings;
 
 #[derive(Debug, Clone)]
 pub struct NodeConfig {
@@ -101,6 +102,14 @@ pub type ResultCache = moka::sync::Cache<(String, String, bytes::Bytes), bytes::
 /// were running when it was deleted.
 const SWEEP_GRACE: Duration = Duration::from_secs(300);
 
+/// Where the web console is served, which would hide an index.
+pub(crate) fn check_not_console(name: &str) -> Result<()> {
+    match name {
+        "console" => Err(Error::invalid("index name [console] is taken by the web console")),
+        _ => Ok(()),
+    }
+}
+
 impl Node {
     pub fn open(mut config: NodeConfig) -> Result<Self> {
         if config.split_cache_bytes > 0 {
@@ -150,10 +159,7 @@ impl Node {
         config: IndexConfig,
         aliases: BTreeMap<String, Alias>,
     ) -> Result<Arc<Manifest>> {
-        if config.name == "console" {
-            // Where the web console is served, which would hide the index.
-            return Err(Error::invalid("index name [console] is taken by the web console"));
-        }
+        check_not_console(&config.name)?;
         // A bad definition is refused now rather than when the first
         // document arrives.
         settings::check_analysis(&config)?;
@@ -161,7 +167,16 @@ impl Node {
         self.check_aliases(&config, &aliases)?;
         let manifest = self.metastore.create_index(config).await?;
         self.settle_aliases(&manifest, &aliases).await?;
-        tracing::info!(index = %manifest.config.name, "index created");
+        let config = &manifest.config;
+        tracing::info!(index = %config.name, "index created");
+        warnings::about_dots(settings::provided_name(config));
+        if config.name.starts_with('.') && !config.is_hidden() {
+            warnings::warn(format!(
+                "index name [{}] starts with a dot '.', in the next major version, index names starting with a \
+                 dot are reserved for hidden indices and system indices",
+                config.name
+            ));
+        }
         Ok(manifest)
     }
 

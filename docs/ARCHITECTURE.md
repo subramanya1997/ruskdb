@@ -177,7 +177,26 @@ amounts to is checked when it is stored.
 The files of an index are in a folder of its name. Names may be in any script;
 all but `a-z`, digits, `-`, `_` and `.` is written as `=` and two hexadecimal
 digits, so that no two names share a folder, not even where the file system
-takes no notice of case.
+takes no notice of case. So is a dot at the start. Names that begin with one
+are like others, except that patterns with a dot find them when they are
+hidden, and that whoever creates such an index is warned: Elasticsearch
+means to keep these names for itself. Warnings are `Warning` headers. They tell
+of what the API has deprecated, never of something that was left out.
+
+`_rollover` creates the next index first and then moves the alias, as one
+change of the registry that is only made if the alias still stands for the old
+index. Of several nodes that do it at once, one succeeds. A node that stops
+between the two steps leaves an index nobody uses; the next attempt says that
+the name is taken. Unless the request or a template says what the alias is to be
+for the new index, it keeps its filter and routing. (Elasticsearch drops them,
+which lets a filtered alias show everything from then on.)
+
+`_clone`, `_shrink` and `_split` all make a copy, since the number of shards is
+only a setting here. The bucket copies the files, which get new names, so
+the copy has nothing in common with the original. It appears complete or not at
+all: the name is first recorded as that of a deleted index, which has the sweep
+clear up if the node stops halfway, and the manifest is written last. An index
+whose files take more than 200 seconds to copy cannot be copied yet.
 
 ### What a node tells about itself
 
@@ -190,7 +209,8 @@ the shape of Elasticsearch with what is true here:
   be read.
 - A node knows of no other. `_nodes`, `_cat/nodes` and `_tasks` are about the
   node that answers, and so are counters: how many documents were written,
-  searches run or responses taken from the cache. They are kept in memory,
+  searches run, splits merged or responses taken from the cache. They are kept
+  in memory,
   begin at zero with the node and with every new index, and have to be added up
   over all nodes by whoever wants the total. Sizes and numbers of documents
   come from the manifest and are the same everywhere.
@@ -504,7 +524,7 @@ Elasticsearch-compatible subset, grown in order of how much real client
 traffic it unlocks:
 
 - Index management: create, get, delete, open and close, mappings, settings,
-  blocks, aliases, templates.
+  blocks, aliases, templates, rollover, copies.
 - Ingest: `_bulk`, `_doc`, `_create`, `_update` (without scripts).
 - Single documents: `_doc`, `_source`, `_mget`.
 - Search: `match`, `match_phrase`, `term`, `terms`, `range`, `bool`,

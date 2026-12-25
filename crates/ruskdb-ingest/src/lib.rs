@@ -336,8 +336,79 @@ struct Inner {
     lookup: Arc<SplitLookup>,
     commits: mpsc::UnboundedSender<CommitReport>,
     compacting: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Per index, with the uuid of the one they are of.
+    merges: Mutex<HashMap<String, (String, Merges)>>,
     /// When a batch last arrived, on any index.
     last_ingest: Mutex<std::time::Instant>,
+}
+
+/// The merges of splits this node has carried out for an index since it
+/// started, and those it is at. Documents and bytes are those of the splits
+/// that went in.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Merges {
+    pub done: u64,
+    pub docs: u64,
+    pub bytes: u64,
+    pub elapsed: Duration,
+    pub running: u64,
+    pub running_docs: u64,
+    pub running_bytes: u64,
+}
+
+/// A merge that is counted as running until this is dropped.
+struct Running<'a> {
+    inner: &'a Inner,
+    index: &'a str,
+    uuid: String,
+    docs: u64,
+    bytes: u64,
+}
+
+impl<'a> Running<'a> {
+    fn new(inner: &'a Inner, index: &'a str, uuid: &str, inputs: &[SplitMeta]) -> Self {
+        let docs = inputs.iter().map(|split| split.num_docs).sum();
+        let bytes = inputs.iter().map(|split| split.size_bytes).sum();
+        let mut all = inner.merges.lock();
+        let entry = all.entry(index.to_string()).or_default();
+        if entry.0 != uuid {
+            *entry = (uuid.to_string(), Merges::default());
+        }
+        let merges = &mut entry.1;
+        merges.running += 1;
+        merges.running_docs += docs;
+        merges.running_bytes += bytes;
+        Self { inner, index, uuid: uuid.to_string(), docs, bytes }
+    }
+
+    fn change(&self, change: impl FnOnce(&mut Merges)) {
+        let mut all = self.inner.merges.lock();
+        // The index may have been deleted, and even created again.
+        if let Some((uuid, merges)) = all.get_mut(self.index)
+            && *uuid == self.uuid
+        {
+            change(merges);
+        }
+    }
+
+    fn done(self, elapsed: Duration) {
+        self.change(|merges| {
+            merges.done += 1;
+            merges.docs += self.docs;
+            merges.bytes += self.bytes;
+            merges.elapsed += elapsed;
+        });
+    }
+}
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        self.change(|merges| {
+            merges.running -= 1;
+            merges.running_docs -= self.docs;
+            merges.running_bytes -= self.bytes;
+        });
+    }
 }
 
 #[derive(Clone)]
@@ -358,6 +429,7 @@ impl IngestService {
             lookup,
             commits,
             compacting: Mutex::default(),
+            merges: Mutex::default(),
             last_ingest: Mutex::new(std::time::Instant::now() - Duration::from_secs(3600)),
         });
         // Compaction is triggered by commits and runs off the ingest path.
@@ -560,7 +632,15 @@ impl IngestService {
         if let Some(handle) = handle {
             Self::stop(handle).await;
         }
+        self.inner.merges.lock().remove(index);
         self.inner.lookup.close_all().await;
+    }
+
+    /// What this node has merged of an index.
+    pub fn merges(&self, manifest: &Manifest) -> Merges {
+        let all = self.inner.merges.lock();
+        let of_index = all.get(&manifest.config.name).filter(|(uuid, _)| *uuid == manifest.uuid);
+        of_index.map(|(_, merges)| *merges).unwrap_or_default()
     }
 
     /// Flushes and stops every indexer.
@@ -691,6 +771,7 @@ impl IngestService {
                 break;
             }
             for inputs in plans {
+                let running = Running::new(inner, index, &manifest.uuid, &inputs);
                 let merged = merge_splits(
                     &inner.storage,
                     &inner.metastore,
@@ -728,6 +809,7 @@ impl IngestService {
                         return Err(e);
                     }
                 };
+                running.done(report.elapsed);
                 if let Some(only) = &mut only {
                     inputs.iter().for_each(|input| _ = only.remove(&input.id));
                     only.insert(report.split_id.clone());

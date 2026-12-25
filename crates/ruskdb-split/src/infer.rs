@@ -1,7 +1,8 @@
 //! What a field that the mapping does not know should be, going by its value.
 
-use std::collections::BTreeMap;
+use std::borrow::Cow;
 use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
 
 use regex::Regex;
 use ruskdb_common::{
@@ -31,16 +32,20 @@ pub(crate) struct Inference {
     ignores_long_names: bool,
     /// Names a path may have, or one less if it is that of an object.
     max_depth: usize,
+    /// How many fields there can still be, if others are to be left out.
+    room: Option<usize>,
     /// The index without its mapping, for what fields leave to it.
     index: IndexConfig,
 }
 
 /// Finds the fields one document brings.
-pub(crate) struct Finder<'a> {
+pub(crate) struct Finder<'a, 'd> {
     rules: &'a Inference,
     id: &'a str,
+    /// How many fields it has brought so far.
+    brought: &'a mut usize,
     /// Paths of fields that are left out.
-    pub ignored: Vec<String>,
+    ignored: &'a mut BTreeSet<Cow<'d, str>>,
 }
 
 /// One of the `dynamic_templates`.
@@ -282,6 +287,7 @@ impl Inference {
                 None => formats(&json!(DATES))?,
             },
             max_depth: config.max_depth() as usize,
+            room: config.room(),
             max_name: config.max_name(),
             ignores_long_names: config.ignores_long_names(),
             index: IndexConfig {
@@ -292,9 +298,15 @@ impl Inference {
         })
     }
 
-    /// Looks for the new fields of the document `id`.
-    pub fn finder<'a>(&'a self, id: &'a str) -> Finder<'a> {
-        Finder { rules: self, id, ignored: Vec::new() }
+    /// Looks for new fields of the document `id`, which has already `brought`
+    /// some and had others `ignored`.
+    pub fn finder<'a, 'd>(
+        &'a self,
+        id: &'a str,
+        brought: &'a mut usize,
+        ignored: &'a mut BTreeSet<Cow<'d, str>>,
+    ) -> Finder<'a, 'd> {
+        Finder { rules: self, id, brought, ignored }
     }
 
     fn templated(&self, path: &str, name: &str, detected: &str, kind: &str) -> Result<Option<FieldMapping>> {
@@ -346,7 +358,7 @@ impl Inference {
     }
 }
 
-impl Finder<'_> {
+impl Finder<'_, '_> {
     /// Adds to `fields`, which are those of the object at `parent`, what the
     /// value of `key` calls for.
     pub fn add(
@@ -380,7 +392,7 @@ impl Finder<'_> {
             if !self.rules.ignores_long_names {
                 return Err(name_too_long(key, max).into());
             }
-            self.ignored.push(path);
+            self.ignored.insert(path.into());
             return Ok(());
         }
         if let Value::Array(items) = value {
@@ -388,7 +400,25 @@ impl Finder<'_> {
         }
         let field = match fields.entry(key.to_string()) {
             Entry::Occupied(known) => known.into_mut(),
-            Entry::Vacant(new) => new.insert(self.rules.field(&path, key, value)?),
+            Entry::Vacant(new) => {
+                let room = self.rules.room.map(|room| room.saturating_sub(*self.brought));
+                // Once left out it stays out, even if another of its values
+                // would make a smaller field.
+                if room.is_some() && self.ignored.contains(path.as_str()) {
+                    return Ok(());
+                }
+                let found = match room {
+                    Some(0) => None,
+                    _ => Some(self.rules.field(&path, key, value)?),
+                };
+                let fits = |field: &FieldMapping| room.is_none_or(|room| field.num_fields() <= room);
+                let Some(field) = found.filter(fits) else {
+                    self.ignored.insert(path.into());
+                    return Ok(());
+                };
+                *self.brought += field.num_fields();
+                new.insert(field)
+            }
         };
         match value {
             _ if !field.kind.is_object() => self.check(field, &path, value),
@@ -445,9 +475,9 @@ mod tests {
     fn inferred(mapping: Value, document: Value) -> Value {
         let mapping = Mapping::from_request(&mapping).unwrap();
         let rules = Inference::new(&IndexConfig { mapping, ..Default::default() }).unwrap();
-        let mut fields = BTreeMap::new();
+        let (mut fields, mut brought, mut ignored) = (BTreeMap::new(), 0, BTreeSet::new());
         for (key, value) in document.as_object().unwrap() {
-            rules.finder("1").add(&mut fields, "", key, value).unwrap();
+            rules.finder("1", &mut brought, &mut ignored).add(&mut fields, "", key, value).unwrap();
         }
         serde_json::to_value(&fields).unwrap()
     }
