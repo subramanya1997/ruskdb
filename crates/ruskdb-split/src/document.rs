@@ -71,6 +71,8 @@ pub(crate) struct Node {
     pub(crate) flat: bool,
     /// Whether that field has points, one of which can be a list.
     pub(crate) point: bool,
+    /// Whether that field takes no lists of several, as positions of a series.
+    single: bool,
     /// What becomes of keys that are not among `children`.
     dynamic: Dynamic,
     pub(crate) disabled: bool,
@@ -110,6 +112,7 @@ impl Node {
         node.leaf = !mapping.kind.is_object();
         node.flat = mapping.kind == Kind::Flattened;
         node.point = mapping.kind == Kind::GeoPoint;
+        node.single = node.point && mapping.text("time_series_metric").is_some();
         node.disabled = !mapping.flag("enabled", true);
         if let Some(dynamic) = mapping.dynamic() {
             node.dynamic = dynamic;
@@ -573,12 +576,18 @@ impl DocMapper {
             return self.found_features(node, value, draft);
         }
         match value {
-            Value::Array(_) if node.point => points_in(value).try_for_each(|point| match point {
-                Ok(point) => {
-                    self.count_listed(point.is_object().into(), draft)?;
-                    self.give_and_copy(node, path, point, draft)
+            Value::Array(_) if node.point => points_in(value).enumerate().try_for_each(|(at, point)| {
+                if node.single && at > 0 {
+                    let why = format!("field type for [{path}] does not accept more than single value");
+                    return Err(refused(format!("failed to parse: {why}"), why));
                 }
-                Err(list) => self.refuse_list(node, list, draft),
+                match point {
+                    Ok(point) => {
+                        self.count_listed(point.is_object().into(), draft)?;
+                        self.give_and_copy(node, path, point, draft)
+                    }
+                    Err(list) => self.refuse_list(node, list, draft),
+                }
             }),
             Value::Array(items) => {
                 for item in items {

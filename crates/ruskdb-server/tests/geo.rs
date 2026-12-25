@@ -460,6 +460,29 @@ async fn a_list_is_one_point_or_has_several() {
 }
 
 #[tokio::test]
+async fn a_position_is_one_point() {
+    let api = Api::new();
+    let position = json!({ "type": "geo_point", "time_series_metric": "position", "ignore_malformed": true });
+    let fields = json!({ "p": position, "o": { "properties": { "p": position } } });
+    api.ok("PUT", "/f", json!({ "mappings": { "properties": fields } })).await;
+    for document in [
+        json!({ "p": [1, 2] }),
+        json!({ "p": [[1, 2]] }),
+        json!({ "p": [] }),
+        json!({ "o": [{ "p": [1, 2] }, { "p": [3, 4] }] }),
+    ] {
+        api.ok("PUT", "/f/_doc/1", document).await;
+    }
+    for value in
+        [json!([[1, 2], [3, 4]]), json!(["1,2", null]), json!(["1,2", "x y"]), json!([[["x"]], "1,2"])]
+    {
+        let (status, _, reason) = api.refused("PUT", "/f/_doc/1", json!({ "p": value })).await;
+        let expected = "failed to parse: field type for [p] does not accept more than single value";
+        assert_eq!((status, reason.as_str()), (400, expected), "{value}");
+    }
+}
+
+#[tokio::test]
 async fn sub_fields_show_what_was_given() {
     let api = Api::new();
     let subs = json!({
