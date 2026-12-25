@@ -137,7 +137,8 @@ async fn no_field_has_a_blank_name() {
             json!({ "o": { " ": 1 } }),
             json!({ "o": { "b": 1, "": { "c": 1 } } }),
             json!({ "o. .b": 1 }),
-            json!({ "o.b.": 1 }),
+            json!({ "new": [{ "x": { " ": null } }] }),
+            json!({ "new": { "x..y": 1 } }),
             json!({ "a": 1, "new": { "\t": 1 } }),
         ] {
             // Where nothing is added to the mapping, new objects are not looked into.
@@ -147,6 +148,8 @@ async fn no_field_has_a_blank_name() {
             let (status, _, reason) = api.refused("PUT", &format!("{index}/_doc/1"), document.clone()).await;
             assert!(status == 400 && reason.contains("field name cannot"), "{document}: {reason}");
         }
+        // None of them has left anything behind.
+        assert_eq!(api.get(&format!("{index}/_mapping")).await[&index[1..]]["mappings"]["properties"], known);
         api.ok("PUT", &format!("{index}/_doc/1"), json!({ "a": 1, "o.b": 2, "o": { " x": 3 } })).await;
     }
 }

@@ -17,14 +17,14 @@ use ruskdb_common::{
 };
 use ruskdb_metastore::aliases::validate_alias_name;
 use ruskdb_metastore::names::{date_name, matches};
-use ruskdb_metastore::{Alias, FailureOptions, Manifest, Section, Streams, now_ms};
+use ruskdb_metastore::{Alias, FailureOptions, Lifecycle, Manifest, Section, Streams, now_ms};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, json};
 
 pub(crate) use self::merge::overlay_values;
 use crate::Node;
 use crate::api::settings;
-use crate::streams::{only_creates, prepare};
+use crate::streams::{check, only_creates, prepare, thins_out};
 use crate::warnings::{DYNAMIC_TEMPLATES, about_dots, about_doubles, about_source_mode};
 
 /// Name patterns one template may have.
@@ -43,6 +43,10 @@ pub struct Content {
     /// templates before it say.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "even_null")]
     pub data_stream_options: Option<Value>,
+    /// For how long the data streams it makes keep documents. Here, too, a
+    /// part that is `null` takes back what was said before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifecycle: Option<Value>,
 }
 
 fn even_null<'de, D: Deserializer<'de>>(from: D) -> std::result::Result<Option<Value>, D::Error> {
@@ -134,6 +138,7 @@ pub struct Design {
     pub aliases: BTreeMap<String, Alias>,
     /// Those of a data stream, if anything is said about them.
     pub options: Option<Value>,
+    pub lifecycle: Option<Value>,
 }
 
 /// Puts what one template says about data streams over what those before it
@@ -174,6 +179,11 @@ impl Design {
         options.map(FailureOptions::deserialize).transpose().map_err(Error::internal)
     }
 
+    /// How long a data stream is to keep its documents.
+    pub(crate) fn lifecycle(&self) -> Result<Option<Lifecycle>> {
+        self.lifecycle.as_ref().map(Lifecycle::deserialize).transpose().map_err(Error::internal)
+    }
+
     pub(crate) fn add(&mut self, content: &Content) -> Result<()> {
         if let Some(settings) = &content.settings {
             settings::apply(&mut self.config, settings)?;
@@ -185,6 +195,12 @@ impl Design {
         }
         if let Some(options) = &content.data_stream_options {
             put_over(&mut self.options, options);
+        }
+        if let Some(lifecycle) = &content.lifecycle {
+            put_over(&mut self.lifecycle, lifecycle);
+            if let Some(Value::Object(lifecycle)) = &mut self.lifecycle {
+                lifecycle.retain(|_, value| !value.is_null());
+            }
         }
         self.add_aliases(content)
     }
@@ -701,7 +717,19 @@ impl Node {
                  a data stream"
             )));
         }
+        if template.data_stream.is_none() && design.as_ref().is_ok_and(|design| design.lifecycle.is_some()) {
+            return Err(Error::invalid(format!(
+                "index template [{name}] specifies lifecycle configuration that can only be used in combination \
+                 with a data stream"
+            )));
+        }
         let checked = design.and_then(|mut design| {
+            if let Some(lifecycle) = design.lifecycle()? {
+                check(&lifecycle).map_err(Error::invalid)?;
+                if thins_out(Some(&lifecycle), design.config.mode()) {
+                    return Err(Error::invalid("[downsampling] of time series is not supported yet"));
+                }
+            }
             if template.data_stream.is_some() {
                 prepare(&mut design.config, None)?;
             }

@@ -579,6 +579,7 @@ impl<'a> Finder<'a, '_> {
         key: &str,
         value: &Value,
     ) -> Result<()> {
+        // Names of the mapping are not looked at again.
         check_key(key)?;
         if let Some((first, rest)) = key.split_once('.') {
             self.check_depth(parent, key, value)?;
