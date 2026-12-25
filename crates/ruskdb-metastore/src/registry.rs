@@ -180,6 +180,15 @@ impl State {
         };
         Ok((!same).then_some((S::NAME, held)))
     }
+
+    fn edit_both<A: Section, B: Section, T>(
+        &self,
+        edit: impl FnOnce(&mut A, &mut B) -> Result<T>,
+    ) -> Result<(T, Vec<Edited>)> {
+        let (mut a, mut b) = (self.to_edit::<A>()?, self.to_edit::<B>()?);
+        let result = edit(&mut a, &mut b)?;
+        Ok((result, self.edited(&a)?.into_iter().chain(self.edited(&b)?).collect()))
+    }
 }
 
 type Edited = (&'static str, Arc<Held>);
@@ -253,10 +262,17 @@ impl Registry {
         &self,
         mut edit: impl FnMut(&mut A, &mut B) -> Result<T>,
     ) -> Result<T> {
+        self.change(|base| base.edit_both(&mut edit)).await
+    }
+
+    /// Changes two sections at once by what a third one says at that moment.
+    pub async fn update_both_by<A: Section, B: Section, C: Section, T>(
+        &self,
+        mut edit: impl FnMut(&mut A, &mut B, &C) -> Result<T>,
+    ) -> Result<T> {
         self.change(|base| {
-            let (mut a, mut b) = (base.to_edit::<A>()?, base.to_edit::<B>()?);
-            let result = edit(&mut a, &mut b)?;
-            Ok((result, base.edited(&a)?.into_iter().chain(base.edited(&b)?).collect()))
+            let by = base.get::<C>()?;
+            base.edit_both(|a, b| edit(a, b, &by))
         })
         .await
     }

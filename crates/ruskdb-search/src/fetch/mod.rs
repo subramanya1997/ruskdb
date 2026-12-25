@@ -2,6 +2,7 @@
 
 mod columns;
 mod document;
+mod explained;
 mod features;
 mod fields;
 mod lookups;
@@ -13,13 +14,12 @@ use std::sync::Arc;
 use ruskdb_common::{DOC_COUNT, Error, KeptSource, MODE_FIELD, Problem, Result};
 use ruskdb_script::Context;
 use ruskdb_split::{DocNumbers, SplitNumbers, read_error};
+use serde_json::Value;
 use serde_json::value::RawValue;
-use serde_json::{Value, json};
-use tantivy::query::{EnableScoring, Explanation, Query};
-use tantivy::schema::{Schema, Value as _};
+use tantivy::query::{EnableScoring, Query};
+use tantivy::schema::Value as _;
 use tantivy::{DocAddress, DocId, TantivyDocument};
 
-use crate::describe::with_names;
 use crate::highlight::{Highlighter, Place};
 use crate::leaf::{SplitStats, err};
 use crate::profile::{Clock, Step};
@@ -37,6 +37,7 @@ use crate::top::Candidate;
 use columns::ColumnAsked;
 pub(crate) use columns::{Opened, SystemColumns, Values};
 pub(crate) use document::{Document, Held, values_at};
+use explained::explained;
 pub(crate) use features::no_column;
 pub(crate) use fields::stored_values;
 use fields::{FieldPlan, StoredPlan};
@@ -139,7 +140,7 @@ impl Fetcher {
         }
         let highlighter = match &request.highlight {
             Some(spec) => {
-                let query = request.query.as_ref();
+                let query = request.found_by.as_ref().or(request.query.as_ref());
                 Some(Highlighter::new(ctx, spec, query, !request.knn.is_empty(), occasion)?)
             }
             None => None,
@@ -472,33 +473,9 @@ fn explain(
     let weight = query.weight(scoring).map_err(err)?;
     for (candidate, hit) in hits {
         let segment = split.searcher().segment_reader(candidate.doc.segment_ord);
-        let first =
-            explained(&weight.explain(segment, candidate.doc.doc_id).map_err(err)?, segment.schema())?;
+        let doc = candidate.doc.doc_id;
+        let first = explained(&weight.explain(segment, doc).map_err(err)?, segment.schema(), doc)?;
         hit.explanation = Some(rescore::explain(passes, first, split, candidate)?);
     }
     Ok(())
-}
-
-/// How a score came about, in Elasticsearch's shape.
-pub(crate) fn explained(explanation: &Explanation, schema: &Schema) -> Result<Value> {
-    fn shape(node: &Value, schema: &Schema) -> Value {
-        let mut description = match node["description"].as_str().unwrap_or_default() {
-            "AllQuery" => "*:*".to_string(),
-            "BooleanClause. sum of ..." => "sum of:".to_string(),
-            description => with_names(description, schema),
-        };
-        for context in node["context"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-            let context = with_names(context, schema);
-            match context.strip_prefix("Term=") {
-                Some(term) => description = format!("weight({term}), product of:"),
-                None => description.push_str(&format!(" [{context}]")),
-            }
-        }
-        let details = node["details"].as_array().into_iter().flatten();
-        let details: Vec<Value> = details.map(|node| shape(node, schema)).collect();
-        json!({ "value": node["value"], "description": description, "details": details })
-    }
-    // Its parts cannot be reached but by writing it.
-    let text = serde_json::to_string(explanation).map_err(Error::internal)?;
-    Ok(shape(&serde_json::from_str(&text).map_err(Error::internal)?, schema))
 }

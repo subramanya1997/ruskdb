@@ -584,7 +584,7 @@ mod tests {
             (self.is_asked, self.at) = (true, target);
             match target {
                 END.. => SeekDangerResult::SeekLowerBound(TERMINATED),
-                _ if target % 2 == 0 => SeekDangerResult::Found,
+                _ if target.is_multiple_of(2) => SeekDangerResult::Found,
                 _ => SeekDangerResult::SeekLowerBound(target + 1),
             }
         }

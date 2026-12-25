@@ -16,8 +16,9 @@ use tantivy::columnar::column_values::{CompactHit, CompactSpaceU64Accessor};
 use tantivy::columnar::{ColumnIndex, ColumnValues, EmptyColumnValues, MonotonicallyMappableToU64};
 use tantivy::{DocId, SegmentReader};
 
+use super::block::{BLOCK, Budget, Lease};
 use super::made::{Origin, column_type};
-use super::value::{Held, Key, hash_bytes, hash_key};
+use super::value::{Held, Key, NumberSet, hash_bytes, hash_key};
 use crate::texts::Texts;
 
 /// What stands in for the value of a document that has none.
@@ -366,6 +367,13 @@ impl Column {
         }
     }
 
+    /// The same for all documents that values were asked of.
+    pub fn check_all(&self) {
+        if let Some(origin) = &self.origin {
+            origin.check_all();
+        }
+    }
+
     /// Whether a document has a value, or a stand-in.
     #[inline]
     pub fn has(&self, doc: DocId) -> bool {
@@ -490,6 +498,30 @@ impl Column {
                 self.read_filled(&out.rows, fill.unwrap_or_default(), &mut out.raws);
             }
         }
+    }
+
+    /// What `by` makes of the values that documents have, of which the segment
+    /// has `docs`: each once, in ascending order, with a lease for the list.
+    pub fn occurring(
+        &self,
+        docs: DocId,
+        budget: &Arc<Budget>,
+        by: impl Fn(u64) -> u64,
+    ) -> Result<(Vec<u64>, Lease)> {
+        let (mut seen, mut lease) = (NumberSet::default(), Lease::new(budget));
+        let mut fetched = Fetched { only_values: true, ..Fetched::default() };
+        let mut block = Vec::with_capacity(BLOCK);
+        for from in (0..docs).step_by(BLOCK) {
+            block.clear();
+            block.extend(from..docs.min(from + BLOCK as u32));
+            self.fetch(&block, &mut fetched);
+            seen.extend(fetched.raws.iter().map(|raw| by(*raw)));
+            lease.hold(16 * seen.capacity())?;
+        }
+        let mut list: Vec<u64> = seen.into_iter().collect();
+        list.sort_unstable();
+        lease.hold(8 * list.capacity())?;
+        Ok((list, lease))
     }
 
     /// Like [`fetch`](Self::fetch), with each value once per document and in

@@ -79,7 +79,7 @@ From the side-by-side benchmark. The first round took broad queries from 4-20x b
 - [x] Atomic replace of merged splits in the manifest
 - [x] Deferred deletion of merged-away split objects after a grace period
 - [ ] Merges restricted to time windows
-- [ ] Retention policies
+- [x] Retention of data streams
 - [ ] Manifest garbage collection, fenced against stalled writers
 - [ ] Manifest as checkpoint plus delta log; metastore behind a trait
 - [x] Quiet indexes consolidate beyond the tiers; `_forcemerge` merges everything that is not mature
@@ -143,6 +143,7 @@ Goal: filtered approximate nearest-neighbour search with a cold query in single-
 - [x] `knn` search option and clause, with filters, thresholds and several sections
 - [ ] Reciprocal rank fusion and weighted linear fusion
 - [x] `sparse_vector`, `rank_feature`, `rank_features` and the queries for them, without inference
+- [x] Retrievers: `standard`, `knn`, `rescorer`, `diversify`, `pinned`
 - [ ] Rescore hook for external rerankers
 - [ ] Benchmarks: recall against latency and GETs per query, on standard ANN datasets, with and without filters
 
@@ -197,7 +198,8 @@ Goal: filtered approximate nearest-neighbour search with a cold query in single-
 - [x] Geo queries on points: `geo_distance`, `geo_bounding_box`, `geo_polygon`, `geo_grid`; `distance_feature`; sorting by `_geo_distance`
 - [ ] Grids and other geo aggregations; `geo_shape`, `point` and `shape` fields
 - [x] Failure stores of data streams, with `::failures`, `_options` and their retention; streams for logs (`_streams`)
-- [ ] Lifecycles of data streams, time series
+- [x] Lifecycles of data streams: `data_retention`, by stream, template and cluster; rollover by age and size
+- [ ] Downsampling of time series
 - [x] Run Elasticsearch's own REST test suite (`scripts/es-conformance.py`)
 - [x] Get, delete and update by id
 - [ ] What stops most of that suite's tests now: field types and mapping options that are not supported (about 1,500 of 4,751), creating an index on the first write to it (350), `_refresh` (230), index templates (180)

@@ -99,6 +99,29 @@ fn square(a: f32, b: f32) -> f32 {
     (a - b) * (a - b)
 }
 
+/// The same for numbers that are all in memory.
+#[inline(always)]
+fn sum_plain(a: &[f32], b: &[f32], term: impl Fn(f32, f32) -> f32) -> f32 {
+    let mut sums = [0.0f32; LANES];
+    let (mut left, mut right) = (a.chunks_exact(LANES), b.chunks_exact(LANES));
+    for (a, b) in (&mut left).zip(&mut right) {
+        for lane in 0..LANES {
+            sums[lane] += term(a[lane], b[lane]);
+        }
+    }
+    for (lane, (a, b)) in left.remainder().iter().zip(right.remainder()).enumerate() {
+        sums[lane] += term(*a, *b);
+    }
+    together(sums)
+}
+
+dispatched! {
+    /// The dot product of two vectors of the same length.
+    pub fn dot(a: &[f32], b: &[f32]) -> f32 {
+        sum_plain(a, b, product)
+    }
+}
+
 dispatched! {
     /// The dot product with a stored vector of 32-bit numbers.
     pub fn dot_floats(query: &[f32], stored: &[u8]) -> f32 {
@@ -210,6 +233,7 @@ mod tests {
             let dot = |a: f64, b: f64| a * b;
             let apart = |a: f64, b: f64| (a - b) * (a - b);
             for (found, wanted) in [
+                (super::dot(&a, &b), plain(b.clone(), dot)),
                 (dot_floats(&a, &wide), plain(b.clone(), dot)),
                 (distance_floats(&a, &wide), plain(b.clone(), apart)),
                 (dot_bfloats(&a, &narrow), plain(bfloats(&narrow).collect(), dot)),

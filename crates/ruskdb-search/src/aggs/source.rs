@@ -39,6 +39,8 @@ pub(crate) struct Binding<'a> {
     /// If the time is to be measured.
     pub meters: Option<&'a Arc<Meters>>,
     pub needs: Cell<Needs>,
+    /// The indexes of the search, if they are of use to each other.
+    pub others: &'a [Arc<QueryContext>],
 }
 
 /// What has to be known before the values that scripts make can be.
@@ -78,9 +80,11 @@ pub(crate) enum Accepts {
 }
 
 impl Accepts {
-    fn takes(self, held: Held) -> bool {
+    /// Whether `agg` takes such values.
+    fn takes(self, held: Held, agg: &str) -> bool {
         match self {
             Accepts::Quantities => held.is_number(),
+            Accepts::Dates if agg == "date_histogram" => held.is_number() || held.is_date(),
             Accepts::Numbers | Accepts::Dates => held.is_number() || held.is_date() || held == Held::Boolean,
             Accepts::Words => held == Held::Word,
             Accepts::Addresses => held == Held::Address,
@@ -263,29 +267,40 @@ impl Source {
         let maker =
             |field, held| Ok::<_, Error>(Some(Maker::Script(Valued::new(ready, field, held)?.into())));
         let zone = self.zone.as_deref().map(time_zone).transpose()?;
-        let refuse = |what: &str| {
+        let asked_for = self.kind.as_deref().map(held_as);
+        let refuse = |what: Option<Held>| {
+            let what = match what {
+                None => "unknown type",
+                Some(Held::Word) => "string",
+                Some(Held::Double) => "double",
+                Some(Held::Date) => "date",
+                Some(Held::Boolean) => "boolean",
+                Some(Held::Address) => "ip",
+                Some(_) => "long",
+            };
             Err(refused(format!("Script yielding [{what}] is not supported for aggregation [{agg}]")))
         };
         if self.field.is_none() {
-            let values = self.bind_unmapped(accepts, zone)?;
-            let what = match values.stored {
-                Held::Word => "string",
-                Held::Double => "double",
-                Held::Date => "date",
-                Held::Boolean => "boolean",
+            let meant = self.held_unmapped(accepts);
+            if !accepts.takes(meant, agg) {
+                return refuse(Some(meant));
+            }
+            // The type says how results are written. They are not made to be
+            // of that type if that is not needed to tell them apart.
+            let held = match meant {
                 Held::Address => return Err(not_yet("a script with [value_type] ip in an aggregation")),
-                _ => "long",
+                _ if matches!(accepts, Accepts::Numbers | Accepts::Quantities) => Held::Double,
+                Held::Boolean => Held::Long,
+                meant => meant,
             };
-            return match accepts.takes(values.stored) {
-                true => Ok(Values { maker: maker(None, values.stored)?, ..values }),
-                false => refuse(what),
-            };
+            let values = self.without_column(held, self.format_unmapped(meant, zone)?)?;
+            return Ok(Values { maker: maker(None, held)?, ..values });
         }
         // What stands in for a value is not given to the script.
         let given = Self { script: None, missing: None, kind: None, ..self.clone() };
         let given = given.bind_field(binding, Accepts::Anything, agg)?;
         if given.is_unmapped() {
-            return self.bind_unmapped(accepts, zone);
+            return self.bind_unmapped(binding, accepts, agg, zone);
         }
         let name = self.field.as_deref().unwrap_or_default();
         if given.held == Held::Address || given.kind == Some(Kind::GeoPoint) {
@@ -294,7 +309,7 @@ impl Source {
                 "[script] over the field [{name}] of type [{kind}] in an aggregation"
             )));
         }
-        let wants_words = matches!(self.kind.as_deref(), Some("string" | "ip"));
+        let wants_words = matches!(asked_for, Some(Held::Word | Held::Address));
         if given.held == Held::Word && self.kind.is_some() && !wants_words {
             let kind = given.kind.map_or("keyword", Kind::name);
             return Err(refused(format!("Expected numeric type on field [{name}], but got [{kind}]")));
@@ -305,8 +320,8 @@ impl Source {
             _ if accepts == Accepts::Dates => Held::Date,
             _ => Held::Double,
         };
-        if !accepts.takes(if wants_words { Held::Word } else { given.held }) {
-            return refuse("unknown type");
+        if !accepts.takes(asked_for.unwrap_or(given.held), agg) {
+            return refuse(asked_for);
         }
         let format = match &given.format {
             // The results are no whole numbers any more.
@@ -370,7 +385,7 @@ impl Source {
         let mapped = holder.as_ref().map(|(field, _)| *field);
         let field_type = mapped.map(|field| field.field_type);
         let Some(field_type) = field_type.or_else(|| Some(mapper.field(name)?.1)) else {
-            return self.bind_unmapped(accepts, zone);
+            return self.bind_unmapped(binding, accepts, agg, zone);
         };
         if mapped.map_or(field_type == FieldType::Text, |field| !field.fast) {
             return Err(crate::ranking::no_column(mapper, binding.index, name));
@@ -429,7 +444,7 @@ impl Source {
         };
         let taken = match accepts {
             Accepts::Points => field_type == FieldType::Point,
-            accepts => accepts.takes(held),
+            accepts => accepts.takes(held, agg),
         };
         if !taken {
             return Err(refused(format!(
@@ -506,7 +521,7 @@ impl Source {
         }
         match constant.value() {
             Some(value) => Ok(Values::same(value)),
-            None => self.bind_unmapped(accepts, zone),
+            None => self.without_column(Held::Word, Format::Plain),
         }
     }
 
@@ -557,28 +572,60 @@ impl Source {
         Ok(Some((values, ends.clone())))
     }
 
-    fn bind_unmapped(&self, accepts: Accepts, zone: Option<TimeZone>) -> Result<Values> {
+    /// The same for a field that the index does not have.
+    fn bind_unmapped(
+        &self,
+        binding: &Binding<'_>,
+        accepts: Accepts,
+        agg: &str,
+        zone: Option<TimeZone>,
+    ) -> Result<Values> {
+        let name = self.field.as_deref().unwrap_or_default();
+        if self.missing.is_some() && self.kind.is_none() {
+            // What stands in for its values is of the type that the field has
+            // where there is one.
+            for ctx in binding.others.iter().filter(|ctx| ctx.builder.mapper().mapped(name).is_some()) {
+                let index = ctx.config.name.as_str();
+                let there = Binding { index, ctx, others: &[], needs: Cell::default(), ..*binding };
+                let field = Self { script: None, ..self.clone() };
+                // One that cannot be made sense of is reported by that index.
+                if let Ok(values) = field.bind_field(&there, accepts, agg) {
+                    return Ok(Values { column: None, maker: None, ..values });
+                }
+            }
+        }
         if accepts == Accepts::Points {
             let filler = self.missing.as_ref().map(point_of).transpose()?;
             let (stored, held, format) = (Held::Long, Held::Long, Format::Plain);
             return Ok(Values { column: None, maker: None, kind: None, stored, held, filler, format });
         }
-        let held = match (self.kind.as_deref(), accepts) {
-            (Some("date"), _) | (None, Accepts::Dates) => Held::Date,
-            (Some("boolean"), _) => Held::Boolean,
-            (Some("ip"), _) | (None, Accepts::Addresses) => Held::Address,
-            (Some("double" | "float"), _) | (None, Accepts::Numbers | Accepts::Quantities) => Held::Double,
-            (Some("string"), _) | (None, _) => Held::Word,
-            (Some(_), _) => Held::Long,
-        };
-        let format = match (held, &self.format) {
+        let held = self.held_unmapped(accepts);
+        self.without_column(held, self.format_unmapped(held, zone)?)
+    }
+
+    /// What values are if no field tells.
+    fn held_unmapped(&self, accepts: Accepts) -> Held {
+        match (self.kind.as_deref(), accepts) {
+            (Some(kind), _) => held_as(kind),
+            (None, Accepts::Dates) => Held::Date,
+            (None, Accepts::Addresses) => Held::Address,
+            (None, Accepts::Numbers | Accepts::Quantities) => Held::Double,
+            (None, _) => Held::Word,
+        }
+    }
+
+    fn format_unmapped(&self, held: Held, zone: Option<TimeZone>) -> Result<Format> {
+        Ok(match (held, &self.format) {
             (Held::Date, pattern) => {
                 Format::date(date_format(pattern.as_deref().unwrap_or(default_date_format(None)))?, zone)
             }
             (Held::Boolean, _) => Format::Boolean,
             (Held::Long | Held::Double, Some(pattern)) => decimal(pattern)?,
             _ => Format::Plain,
-        };
+        })
+    }
+
+    fn without_column(&self, held: Held, format: Format) -> Result<Values> {
         let (filler, read) = self.filler(held, &format)?;
         Ok(Values { column: None, maker: None, kind: None, stored: held, held: read, filler, format })
     }
@@ -616,6 +663,18 @@ const VALUE_TYPES: &[(&[&str], &str)] = &[
 
 fn shown_value_type(name: &str) -> Option<&'static str> {
     VALUE_TYPES.iter().find(|(names, _)| names.contains(&name)).map(|(_, shown)| *shown)
+}
+
+/// How values of such a type are held.
+fn held_as(name: &str) -> Held {
+    match name {
+        "date" => Held::Date,
+        "boolean" => Held::Boolean,
+        "ip" => Held::Address,
+        "double" | "float" => Held::Double,
+        "string" => Held::Word,
+        _ => Held::Long,
+    }
 }
 
 pub(crate) fn value_type(options: &Options<'_>) -> Result<Option<String>> {
