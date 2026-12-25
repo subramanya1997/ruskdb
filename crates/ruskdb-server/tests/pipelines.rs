@@ -374,3 +374,47 @@ async fn writes_can_be_rehearsed() {
     let (status, answer) = api.call("POST", "/_ingest/_simulate", json!({ "docs": many })).await;
     assert_eq!((status, reason(&answer)), (400, "the documents are for more than 100 indexes"));
 }
+
+/// Which index of a stream takes a measurement is decided by the time that
+/// its pipelines leave it with.
+#[tokio::test(flavor = "multi_thread")]
+async fn pipelines_decide_about_the_time_of_a_document() {
+    let api = Api::new();
+    let moved = json!({ "set": { "field": "@timestamp", "copy_from": "when", "if": "ctx.when != null" } });
+    put(&api, "time", json!([moved])).await;
+    let settings = json!({
+        "mode": "time_series", "routing_path": ["host"], "default_pipeline": "time",
+        "look_back_time": "2h", "look_ahead_time": "30m",
+    });
+    let properties = json!({ "host": { "type": "keyword", "time_series_dimension": true } });
+    let template = json!({
+        "index_patterns": ["m"], "data_stream": {},
+        "template": { "settings": settings, "mappings": { "properties": properties } },
+    });
+    api.ok("PUT", "/_index_template/m", template).await;
+    api.ok("PUT", "/_data_stream/m", Value::Null).await;
+    // The second one begins where the first ends, in half an hour.
+    api.ok("POST", "/m/_rollover", Value::Null).await;
+
+    let minutes = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() / 60;
+    let at = |minute: u64| (minutes + minute) * 60_000;
+    let docs = [
+        (json!({ "@timestamp": at(0) }), "000001"),
+        (json!({ "@timestamp": at(0), "when": at(45) }), "000002"),
+        (json!({ "@timestamp": at(45), "when": at(0) }), "000001"),
+        (json!({ "when": at(45) }), "000002"),
+    ];
+    let mut bulk = String::new();
+    for (number, (doc, end)) in docs.iter().enumerate() {
+        let mut doc = doc.clone();
+        doc["host"] = format!("a{number}").into();
+        let written = api.ok("POST", "/m/_doc", doc.clone()).await;
+        assert!(written["_index"].as_str().unwrap().ends_with(end), "{doc} {written}");
+        doc["host"] = format!("b{number}").into();
+        bulk += &format!("{{\"create\":{{}}}}\n{doc}\n");
+    }
+    let written: Value = serde_json::from_str(&api.text("POST", "/m/_bulk", bulk).await.1).unwrap();
+    for (item, (doc, end)) in written["items"].as_array().unwrap().iter().zip(&docs) {
+        assert!(item["create"]["_index"].as_str().unwrap().ends_with(end), "{doc} {item}");
+    }
+}

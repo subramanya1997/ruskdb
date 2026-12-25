@@ -5,10 +5,11 @@ use std::time::Duration;
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
-use ruskdb_common::{Error, Problem, Result, TIMESTAMP};
+use ruskdb_common::{Error, IndexMode, Problem, Result, TIMESTAMP};
 use ruskdb_metastore::streams::no_such_stream;
 use ruskdb_metastore::{Backing, Expand, Own, Stream};
 use ruskdb_search::{Scope, SearchRequest};
+use ruskdb_split::{Period, instant};
 use serde_json::{Value, json};
 
 use super::error::describe;
@@ -16,7 +17,7 @@ use super::options::{Params, expand, flag, strict_flag};
 use super::settings::{describe_given, flatten_in_full, nest};
 use super::{ApiResult, json_body};
 use crate::Node;
-use crate::streams::{Outlook, Reach, StreamAction, reach};
+use crate::streams::{Outlook, Reach, StreamAction, joined, next_mode, reach};
 use crate::templates::problem;
 use crate::units::size_text;
 
@@ -85,18 +86,27 @@ pub(super) async fn get(
     let mut out = Vec::new();
     for (name, stream) in chosen(&node, &names, &params).await? {
         let mut status = "GREEN";
+        let mut modes = Vec::with_capacity(stream.indexes.len());
+        let mut periods = Vec::new();
         for Backing { index, .. } in &stream.indexes {
-            if matches!(node.metastore.manifest(index, staleness).await, Err(Error::Internal(_))) {
+            let manifest = node.metastore.manifest(index, staleness).await;
+            if matches!(manifest, Err(Error::Internal(_))) {
                 status = "RED";
             }
+            modes.push(manifest.as_ref().map_or(IndexMode::Standard, |manifest| manifest.config.mode()));
+            if let Ok(manifest) = manifest {
+                periods.extend(Period::of(&manifest.config)?);
+            }
         }
-        let indexes = stream.indexes.iter().map(|Backing { index, uuid }| {
+        let next = next_mode(&templates, &name, &stream.own);
+        let mode = next.or(modes.last().copied()).unwrap_or(IndexMode::Standard);
+        let indexes = stream.indexes.iter().zip(&modes).map(|(Backing { index, uuid }, mode)| {
             json!({
                 "index_name": index,
                 "index_uuid": uuid,
                 "prefer_ilm": true,
                 "managed_by": "Unmanaged",
-                "index_mode": "standard",
+                "index_mode": mode.name(),
             })
         });
         let mut described = json!({
@@ -112,7 +122,7 @@ pub(super) async fn get(
             "allow_custom_routing": stream.allow_custom_routing,
             "replicated": false,
             "rollover_on_write": stream.rollover_on_write,
-            "index_mode": "standard",
+            "index_mode": mode.name(),
             "settings": own_settings(&stream.own),
             "mappings": stream.own.mappings.unwrap_or_else(|| json!({})),
             "failure_store": { "enabled": false, "rollover_on_write": false, "indices": [] },
@@ -122,6 +132,12 @@ pub(super) async fn get(
             if let Some(meta) = &about.meta {
                 described["_meta"] = meta.clone();
             }
+        }
+        if !periods.is_empty() {
+            let periods = joined(periods).into_iter();
+            let periods = periods
+                .map(|period| json!({ "start": instant(period.from, 3), "end": instant(period.until, 3) }));
+            described["time_series"] = json!({ "temporal_ranges": periods.collect::<Vec<_>>() });
         }
         if flag(&params, "verbose") {
             described["maximum_timestamp"] = last_time(&node, &name).await?.into();

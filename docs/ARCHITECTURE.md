@@ -600,6 +600,70 @@ as it was parsed for indexing.
 `_source.mode` in a mapping has no effect but a warning, as in Elasticsearch
 9.
 
+### Time series
+
+With `index.mode: time_series`, a document is a measurement: it is known by
+its dimensions, the fields with `time_series_dimension`, and its
+`@timestamp`. `series.rs` in `ruskdb-split` works out its id from these, as
+Elasticsearch does, down to the last bit: sent twice it is stored once, and
+ids stay valid when data moves from one to the other. Such an index has two
+more columns, `_tsid` with a hash of the dimensions and `_ts_routing_hash`
+with one of the fields in `routing_path`. No other index has them. They can be
+sorted by, counted and fetched, not searched. The aggregation `time_series`
+makes a bucket of each series and names it by the values of its dimensions,
+which it reads from one of its documents.
+
+The index takes only times from `time_series.start_time` up to `end_time`,
+which can be moved to later but not back. Without them it takes all.
+`_update` and any `routing` are refused as in
+Elasticsearch, `_split` too. `_reindex` gives copies the ids they have in the
+index they go to.
+
+In a data stream every index has such a period, whose bounds are in its
+settings unless the template sets them: the first begins `look_back_time` ago,
+each later one where the one before ends. A document goes to the index whose
+period its `@timestamp` is in, be that the last one or not, and is refused if
+there is none. The last period ends `look_ahead_time` from now. There is no
+clockwork behind this: a write that comes later than the end but not later
+than `look_ahead_time` from now moves the end, in the manifest and with some
+minutes to spare. If the template has no `routing_path`, the index gets one
+from the dimensions of its mapping and of its dynamic templates.
+
+What is different from Elasticsearch:
+
+- **Documents are not sorted by series.** They stay in the order of arrival,
+  so `index.sort.*` tells of no order, results without a `sort` come in
+  another one, and the columns of measurements are not as small as they could
+  be.
+- `index.mapping.synthetic_id`, which is on by default, only decides which of
+  two forms ids have. They are stored and can be searched like all others.
+- The source is stored as it was sent. `index.mapping.source.mode:
+  synthetic` gives documents that form, see above.
+- `_tsid` is sorted as the text that is shown, where Elasticsearch goes by the
+  bytes it stands for. Documents of a series are next to each other either
+  way.
+- In a stream whose template has no `routing_path`, Elasticsearch gives
+  documents ids of a third form, and new dimensions count for routing at once.
+  Here ids have the form they have with a `routing_path`, and dimensions that
+  are added to a mapping count for it from the next index on.
+- There is no downsampling, and no `time_series_metric: position` as long as
+  there are no `geo_point` fields.
+
+### Logs
+
+`index.mode: logsdb` is for lines of logs, where a document with a field that
+is wrong is better than none. Every document needs one `@timestamp`. Other
+values that cannot be read, words of more than 8191 characters and new fields
+beyond the limit are left out of the index and noted in `_ignored`. The mode
+only has other defaults for the settings that say so (`IndexMode::usual`), and
+each can be given to an index of any mode.
+
+Documents stay in the order of arrival, as in all indexes here. In
+Elasticsearch they are sorted by `host.name` and `@timestamp`: there results
+without a `sort` come in that order, and the columns get smaller.
+`index.sort.*` and `index.logsdb.route_on_sort_fields` are refused. The source
+is stored as it was sent unless `index.mapping.source.mode` says otherwise.
+
 ### Text analysis and synonyms
 
 Each text field has an analyzer: a tokenizer followed by filters. Analyzers
@@ -732,10 +796,13 @@ one by name. What takes texts apart (grok, dissect, user agents, URIs) is in
   may take 30 seconds together. A document may grow to 100 MiB and 128 levels,
   and all documents of a request together to 512 MiB. Pipelines call each other
   at most 100 deep, and a circle is an error.
+  Compiling is bounded as well, by 256 MiB and 30 seconds for all expressions
+  of a pipeline.
 - **Trying them out.** `_ingest/pipeline/_simulate` runs a pipeline alone.
   `_ingest/_simulate` does all that a write would do up to the commit, with
   other pipelines, templates and mappings than there are if the request brings
-  some, and writes nothing.
+  some, and writes nothing. As in Elasticsearch, it takes the last index of a
+  stream, also for a measurement whose time would lead it to an earlier one.
 - **Compared.** The tests hold inputs with the answers of Elasticsearch 9.6, for
   processors and for every grok pattern of log formats that both read alike.
   The expressions of those patterns were written for this project after the
