@@ -1,0 +1,255 @@
+//! Runtime fields in searches: finding, sorting and showing documents by
+//! values that are made while searching.
+
+use std::time::{Duration, Instant};
+
+use ruskdb_common::{Error, IndexConfig};
+use ruskdb_search::SearchResponse;
+use ruskdb_testkit::TestCluster;
+use serde_json::{Value, json};
+
+/// Four trips in two splits. The mapping knows how to make `pace` and
+/// `season`, and where to find `note`.
+async fn trips() -> TestCluster {
+    let cluster = TestCluster::new();
+    let mapping = json!({
+        "dynamic": "false",
+        "runtime": {
+            "pace": { "type": "double", "script": "if (doc['km'].size() > 0) emit(doc['km'].value / 2.0)" },
+            "season": { "type": "keyword", "script": {
+                "source": "emit(doc['at'].value.getMonthValue() < params.june ? 'spring' : 'autumn'); emit('any')",
+                "params": { "june": 6 }
+            } },
+            "note": { "type": "long" },
+        },
+        "properties": {
+            "to": { "type": "keyword" },
+            "km": { "type": "long" },
+            "at": { "type": "date" },
+            "text": { "type": "text" },
+        }
+    });
+    let config = json!({ "name": "trips", "format": 3, "mapping": mapping });
+    cluster.create_index(serde_json::from_value::<IndexConfig>(config).unwrap()).await;
+    let splits = [
+        [
+            json!({ "_id": "a", "to": "Lund", "km": 10, "at": "2024-03-01", "text": "along the coast",
+                    "note": [7, "3", "x"] }),
+            json!({ "_id": "b", "to": "Oslo", "km": 40, "at": "2024-09-01", "text": "by night" }),
+        ],
+        [
+            json!({ "_id": "c", "to": "Bergen", "km": 25, "at": "2023-10-05", "text": "through the hills",
+                    "note": 5 }),
+            json!({ "_id": "d", "to": "Lund", "at": "2024-04-09", "text": "the coast again" }),
+        ],
+    ];
+    for docs in splits {
+        cluster.ingest_docs("trips", &docs).await.unwrap();
+    }
+    assert_eq!(cluster.num_splits("trips").await, 2);
+    cluster
+}
+
+fn ids(found: &SearchResponse) -> Vec<&str> {
+    found.hits.iter().map(|hit| hit.id.as_str()).collect()
+}
+
+/// Whom a query finds, in the order of their names.
+async fn found(cluster: &TestCluster, query: Value) -> Vec<String> {
+    let body = json!({ "query": query });
+    let result = cluster.search("trips", body).await.unwrap_or_else(|error| panic!("{query}: {error}"));
+    let mut found: Vec<String> = ids(&result).into_iter().map(String::from).collect();
+    found.sort();
+    found
+}
+
+/// The reason at the bottom of an error.
+async fn failure(cluster: &TestCluster, body: Value) -> String {
+    let problem = match cluster.search("trips", body.clone()).await {
+        Ok(_) => panic!("no problem with {body}"),
+        Err(Error::Problem(problem)) => problem,
+        Err(error) => return error.to_string(),
+    };
+    let told = serde_json::to_value(problem).unwrap();
+    let mut at = &told["failed_shards"][0]["reason"];
+    if at.is_null() {
+        at = &told;
+    }
+    while at["caused_by"].is_object() {
+        at = &at["caused_by"];
+    }
+    at["reason"].as_str().unwrap_or_default().to_string()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn queries_go_by_values_that_are_made() {
+    let trips = trips().await;
+    for (query, expected) in [
+        (json!({ "term": { "season": "autumn" } }), "bc"),
+        (json!({ "term": { "season": { "value": "AUTUMN", "case_insensitive": true } } }), "bc"),
+        (json!({ "terms": { "pace": [5, 20.0] } }), "ab"),
+        (json!({ "match": { "season": "spring" } }), "ad"),
+        (json!({ "range": { "pace": { "gt": 5, "lte": 20 } } }), "bc"),
+        (json!({ "range": { "season": { "lt": "b" } } }), "abcd"),
+        (json!({ "exists": { "field": "pace" } }), "abc"),
+        (json!({ "prefix": { "season": "sp" } }), "ad"),
+        (json!({ "wildcard": { "season": "*u?u*" } }), "bc"),
+        (json!({ "regexp": { "season": "s.*g" } }), "ad"),
+        (json!({ "fuzzy": { "season": "sprint" } }), "ad"),
+        // Found in the source, where some of it is no number.
+        (json!({ "term": { "note": 3 } }), "a"),
+        (json!({ "range": { "note": { "gte": 5 } } }), "ac"),
+        (json!({ "bool": { "must_not": { "exists": { "field": "note" } } } }), "bd"),
+        (
+            json!({ "bool": { "filter": [{ "term": { "season": "any" } }, { "match": { "text": "coast" } }] } }),
+            "ad",
+        ),
+    ] {
+        assert_eq!(found(&trips, query.clone()).await.concat(), expected, "{query}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn query_strings_know_runtime_fields() {
+    let trips = trips().await;
+    for (text, expected) in [
+        ("season:autumn", "bc"),
+        ("season:sp*", "ad"),
+        ("season:s*g", "ad"),
+        ("pace:[5 TO 13]", "ac"),
+        ("pace:{5 TO 13]", "c"),
+        ("season:spring AND coast", "ad"),
+        ("season:autumn AND NOT to:Oslo", "c"),
+        ("night autumn", "bc"),
+        ("season: IN [spring any]", "abcd"),
+    ] {
+        let query = json!({ "query_string": { "query": text } });
+        assert_eq!(found(&trips, query).await.concat(), expected, "{text}");
+    }
+    let one = json!({ "query_string": { "query": "spring", "fields": ["season", "text"] } });
+    assert_eq!(found(&trips, one).await.concat(), "ad");
+    let pattern = json!({ "query_string": { "query": "spring", "fields": ["sea*"] } });
+    assert_eq!(found(&trips, pattern).await.concat(), "ad");
+    let other = json!({ "query_string": { "query": "spring", "fields": ["text"] } });
+    assert_eq!(found(&trips, other).await.concat(), "");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_match_of_a_runtime_field_scores_the_same() {
+    let trips = trips().await;
+    let query = json!({ "term": { "season": { "value": "autumn", "boost": 2.5 } } });
+    let result = trips.search("trips", json!({ "query": query })).await.unwrap();
+    assert_eq!(result.hits.iter().map(|hit| hit.score).collect::<Vec<_>>(), [Some(2.5), Some(2.5)]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn documents_are_sorted_by_runtime_fields() {
+    let trips = trips().await;
+    let sorted = async |sort: Value| {
+        let result = trips.search("trips", json!({ "sort": sort })).await.unwrap();
+        let ids = ids(&result).concat();
+        (ids, result.hits.iter().map(|hit| hit.sort[0].clone()).collect::<Vec<_>>())
+    };
+    let (order, keys) = sorted(json!([{ "pace": "desc" }])).await;
+    assert_eq!(
+        (order.as_str(), keys),
+        ("bcad", vec![json!(20.0), json!(12.5), json!(5.0), json!("-Infinity")])
+    );
+    let (order, _) = sorted(json!([{ "pace": { "order": "desc", "missing": 13 } }])).await;
+    assert_eq!(order, "bdca");
+    let (order, keys) = sorted(json!([{ "season": { "order": "desc", "mode": "max" } }, "to"])).await;
+    assert_eq!(order, "adcb");
+    assert_eq!(keys, ["spring", "spring", "autumn", "autumn"]);
+    let (order, _) = sorted(json!([{ "note": { "order": "asc", "mode": "max" } }, "to"])).await;
+    assert_eq!(order, "cadb");
+    // Going on after what was seen last.
+    let body = json!({ "sort": ["pace", "to"], "search_after": [5.0, "Lund"], "size": 1 });
+    assert_eq!(ids(&trips.search("trips", body).await.unwrap()), ["c"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn runtime_fields_are_shown() {
+    let trips = trips().await;
+    let body = json!({
+        "query": { "ids": { "values": ["a"] } },
+        "runtime_mappings": { "day": { "type": "date", "format": "yyyy/MM/dd",
+            "script": "emit(doc['at'].value.toInstant().toEpochMilli())" } },
+        "fields": ["sea*", "note", "day", { "field": "at", "format": "yyyy" }],
+        "docvalue_fields": [{ "field": "pace", "format": "0.00" }],
+        "script_fields": { "twice": { "script": "doc['pace'].value * 2" } },
+        "_source": false,
+    });
+    let result = trips.search("trips", body).await.unwrap();
+    let hit = serde_json::to_value(&result.hits[0].fields).unwrap();
+    assert_eq!(hit["season"], json!(["any", "spring"]));
+    assert_eq!(hit["note"], json!([3, 7]));
+    assert_eq!(hit["day"], json!(["2024/03/01"]));
+    assert_eq!(hit["at"], json!(["2024"]));
+    assert_eq!(hit["twice"], json!([10.0]));
+    assert_eq!(hit["pace"], json!(["5.00"]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn requests_replace_fields_of_the_mapping() {
+    let trips = trips().await;
+    let runtime =
+        json!({ "to": { "type": "keyword", "script": "emit(doc['km'].size() == 0 ? 'none' : 'some')" } });
+    let body =
+        json!({ "runtime_mappings": runtime, "query": { "term": { "to": "none" } }, "fields": ["to"] });
+    let result = trips.search("trips", body).await.unwrap();
+    assert_eq!(ids(&result), ["d"]);
+    assert_eq!(serde_json::to_value(&result.hits[0].fields).unwrap(), json!({ "to": ["none"] }));
+    // Without a trace in the next request.
+    assert_eq!(found(&trips, json!({ "term": { "to": "Lund" } })).await.concat(), "ad");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failing_fields_fail_the_search_unless_told_otherwise() {
+    let trips = trips().await;
+    let with = |script: &str, more: Value| {
+        let mut field = json!({ "type": "long", "script": script });
+        field.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        json!({ "runtime_mappings": { "odd": field }, "query": { "exists": { "field": "odd" } } })
+    };
+    let script = "emit(1); if (doc['km'].size() == 0) throw new Exception('how far?')";
+    assert_eq!(failure(&trips, with(script, json!({}))).await, "how far?");
+    let kept = trips.search("trips", with(script, json!({ "on_script_error": "continue" }))).await.unwrap();
+    assert_eq!(kept.total, 4);
+    let many = with("for (int i = 0; i < 101; i++) emit(i)", json!({}));
+    assert_eq!(
+        failure(&trips, many).await,
+        "Runtime field [odd] is emitting [101] values while the maximum number of values allowed is [100]"
+    );
+    assert_eq!(failure(&trips, with("emit(nothing)", json!({}))).await, "cannot resolve symbol [nothing]");
+    let circle = json!({
+        "runtime_mappings": {
+            "one": { "type": "long", "script": "emit(doc['two'].value)" },
+            "two": { "type": "long", "script": "emit(doc['one'].value)" },
+        },
+        "sort": "one",
+    });
+    assert_eq!(
+        failure(&trips, circle).await,
+        "Cyclic dependency detected while resolving runtime fields: one -> two -> one"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn endless_fields_come_to_an_end() {
+    let trips = trips().await;
+    let runtime = json!({ "odd": { "type": "long", "script": "int i = 0; while (true) { i++ }" } });
+    let started = Instant::now();
+    // Where loops may only go on for so long, and where the time is up.
+    for part in [json!({ "sort": "odd" }), json!({ "fields": ["odd"] })] {
+        let mut body = part;
+        body["runtime_mappings"] = runtime.clone();
+        assert_eq!(
+            failure(&trips, body).await,
+            "The maximum number of statements that can be executed in a loop has been reached."
+        );
+    }
+    let query = json!({ "term": { "odd": 1 } });
+    let body = json!({ "runtime_mappings": runtime, "query": query, "timeout": "20ms" });
+    assert!(trips.search("trips", body).await.unwrap().timed_out);
+    assert!(started.elapsed() < Duration::from_secs(20), "took {:?}", started.elapsed());
+}

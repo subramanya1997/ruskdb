@@ -7,8 +7,9 @@ use ruskdb_common::{Kind, Problem, Result, glob};
 use ruskdb_split::{MappedField, Scalar, base64_text, ip_text};
 use serde_json::{Map, Value};
 
-use super::columns::{Format, date_format, parse_date_format, show_date};
+use super::columns::{ColumnAsked, Format, date_format, parse_date_format, show_date};
 use super::document::Held;
+use crate::query::Occasion;
 use crate::request::{FieldAsked, StoredFields};
 use crate::response::single;
 use crate::service::QueryContext;
@@ -17,6 +18,8 @@ use crate::service::QueryContext;
 #[derive(Debug, Default)]
 pub(crate) struct FieldPlan {
     mapped: BTreeMap<String, Format>,
+    /// Those that the source says nothing about.
+    pub computed: Vec<ColumnAsked>,
     /// Metadata, by name.
     pub system: Vec<String>,
     /// Patterns for what is not mapped.
@@ -28,7 +31,12 @@ const READABLE: &[&str] = &["_id", "_ignored", "_index", "_routing", "_version"]
 const INTERNAL: &[&str] = &["_field_names", "_primary_term", "_seq_no", "_source"];
 
 impl FieldPlan {
-    pub fn resolve(asked: &[FieldAsked], ctx: &QueryContext) -> Result<Self> {
+    pub fn resolve(
+        asked: &[FieldAsked],
+        ctx: &QueryContext,
+        index: &str,
+        occasion: &Occasion,
+    ) -> Result<Self> {
         let mut plan = Self::default();
         let fails = |name: &str, why: String| {
             let cause = Problem::bad("illegal_argument_exception", why.clone());
@@ -47,7 +55,13 @@ impl FieldPlan {
             }
             for field in ctx.builder.mapper().matching(name) {
                 let name = &field.name;
-                let is_date = matches!(field.kind, Kind::Date | Kind::DateNanos);
+                if field.runtime.is_some() {
+                    plan.computed.retain(|known| known.name != *name);
+                    let format = asked.format.as_deref();
+                    plan.computed.push(ColumnAsked::of(field, format, ctx, index, occasion)?);
+                    continue;
+                }
+                let is_date = matches!(field.kind, Kind::Date | Kind::DateNanos | Kind::DateRange);
                 let format = match &asked.format {
                     None if is_date => Format::Date(date_format(ctx, name, field.kind)?),
                     None => Format::Plain,
@@ -86,6 +100,14 @@ impl FieldPlan {
             let (mut values, mut left_out) = (Vec::new(), Vec::new());
             let sources = std::iter::once(field.source.as_str()).chain(ctx.copied_to(name));
             for value in sources.flat_map(|source| held.source.values(source)) {
+                // Which of its ends a range leaves out is shown, too.
+                if let Some(ends) = field.reading().ends.as_deref().filter(|_| !value.is_null()) {
+                    match ends.show_given(value, format.date().unwrap_or(&ends.format)) {
+                        Ok(range) => values.push(range),
+                        Err(_) => left_out.push(value.clone()),
+                    }
+                    continue;
+                }
                 match field.taken(value) {
                     Ok(Some(scalar)) => values.push(shown(field, scalar, format)),
                     Ok(None) => {}
@@ -166,6 +188,14 @@ impl StoredPlan {
                 let sources = std::iter::once(field.source.as_str()).chain(ctx.copied_to(name));
                 sources.flat_map(|source| held.source.values(source)).collect()
             });
+            if let Some(ends) = field.reading().ends.as_deref() {
+                let shown = given.into_iter().filter_map(|value| ends.show_stored(value).ok());
+                let shown: Vec<Value> = shown.map(Value::from).collect();
+                if !shown.is_empty() {
+                    found.insert(name.clone(), shown.into());
+                }
+                continue;
+            }
             let values: Vec<Value> = as_stored(field, given, format);
             if !values.is_empty() {
                 found.insert(name.clone(), values.into());
@@ -209,5 +239,6 @@ fn shown(field: &MappedField, scalar: Scalar, format: &Format) -> Value {
         Scalar::Date(nanos) => show_date(nanos, format),
         Scalar::Ip(ip) => ip_text(ip).into(),
         Scalar::Binary(bytes) => base64_text(&bytes).into(),
+        Scalar::Range(span) => format.show_span(span),
     }
 }

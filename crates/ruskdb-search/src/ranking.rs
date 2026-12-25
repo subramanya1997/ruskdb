@@ -14,7 +14,7 @@ use serde_json::Value;
 use crate::query::{Occasion, QueryBuilder};
 use crate::request::{Missing, Mode, NumericType, ScriptKind, SortKey, SortScript};
 use crate::response::single;
-use crate::scripts::Ready;
+use crate::scripts::{Computed, Ready};
 use crate::software_version::SoftwareVersion;
 
 /// What a hit is ranked by, for one key. Numbers of documents without a
@@ -124,6 +124,8 @@ pub(crate) enum Held {
     Bytes,
     /// Made by scripts only.
     Version,
+    /// Ranges, which have two columns.
+    Span,
 }
 
 impl Held {
@@ -142,12 +144,13 @@ impl Held {
                 FieldType::Date => Held::Millis,
                 FieldType::Ip => Held::Ip,
                 FieldType::Binary => Held::Bytes,
+                FieldType::Range => Held::Span,
             },
         })
     }
 
     pub(crate) fn is_number(self) -> bool {
-        !matches!(self, Held::Text | Held::Ip | Held::Bytes | Held::Version)
+        !matches!(self, Held::Text | Held::Ip | Held::Bytes | Held::Span | Held::Version)
     }
 
     /// The name for it in errors about fields that do not go together.
@@ -156,7 +159,7 @@ impl Held {
             Held::Int => "INT",
             Held::Double => "DOUBLE",
             Held::Float => "FLOAT",
-            Held::Text | Held::Ip | Held::Bytes | Held::Version => "STRING",
+            Held::Text | Held::Ip | Held::Bytes | Held::Span | Held::Version => "STRING",
             _ => "LONG",
         }
     }
@@ -170,7 +173,7 @@ impl Held {
             (Held::Unsigned, false) => SortValue::Unsigned(0),
             (Held::Double | Held::Float, true) => SortValue::Double(f64::INFINITY),
             (Held::Double | Held::Float, false) => SortValue::Double(f64::NEG_INFINITY),
-            (Held::Text | Held::Ip | Held::Bytes | Held::Version, _) => SortValue::Missing,
+            (Held::Text | Held::Ip | Held::Bytes | Held::Span | Held::Version, _) => SortValue::Missing,
             // Dates counted in nanoseconds begin in 1970.
             (Held::Nanos, false) => SortValue::Long(0),
             (_, true) => SortValue::Long(i64::MAX),
@@ -190,6 +193,8 @@ pub(crate) enum By {
     Index(String),
     /// What a script says.
     Script(Ready),
+    /// A runtime field and how its values are held.
+    Computed(Computed, Held),
     /// A field this index does not have.
     Nothing,
 }
@@ -281,6 +286,10 @@ impl Key {
             Some(field) => {
                 let held = Held::of(field.kind).filter(|_| field.fast);
                 let held = held.ok_or_else(|| no_column(mapper, index, &key.field))?;
+                if held == Held::Span {
+                    let reason = format!("Sorting by range field [{}] is not supported", key.field);
+                    return Err(illegal(reason));
+                }
                 if held == Held::Bytes {
                     let kind = field.kind.name();
                     return Err(illegal(format!(
@@ -288,7 +297,9 @@ impl Key {
                         key.field
                     )));
                 }
-                (By::Column(held), held, field.kind)
+                let computed = Computed::of(&key.field, builder.fields(), &occasion.mishap);
+                let by = computed.map_or(By::Column(held), |field| By::Computed(field, held));
+                (by, held, field.kind)
             }
             None => match (key.field.as_str(), mapper.system_fields(), &key.unmapped_type) {
                 // Kept beside the splits, not in a column.
@@ -376,8 +387,10 @@ impl Key {
             return Err(illegal(format!("no mapping found for `{field}` in order to collapse on")));
         };
         let held = Held::of(mapped.kind).filter(|held| {
-            !matches!(held, Held::Boolean | Held::Millis | Held::Nanos | Held::Ip | Held::Bytes)
+            (held.is_number() || *held == Held::Text)
+                && !matches!(held, Held::Boolean | Held::Millis | Held::Nanos)
                 && mapped.field_type != FieldType::Text
+                && mapped.runtime.is_none()
         });
         match held {
             None => Err(illegal(format!(
@@ -510,7 +523,11 @@ impl Key {
 
     /// Whether a script makes words to order by, which no column has.
     pub(crate) fn is_worded(&self) -> bool {
-        matches!(self.by, By::Script(_)) && !self.held.is_number()
+        match self.by {
+            By::Script(_) => !self.held.is_number(),
+            By::Computed(_, held) => held == Held::Text,
+            _ => false,
+        }
     }
 }
 
@@ -570,6 +587,12 @@ impl Ranking {
             }
         };
         Ok(Self { keys, after, track_scores })
+    }
+
+    /// Whether a script it goes by looks at the score.
+    pub(crate) fn asks_score(&self) -> bool {
+        let asks = |key: &Key| matches!(&key.by, By::Script(ready) if ready.script().uses().score);
+        self.keys.iter().any(asks)
     }
 
     /// Whether hits carry a score.

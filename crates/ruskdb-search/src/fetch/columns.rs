@@ -4,7 +4,10 @@ use std::collections::HashMap;
 
 use ruskdb_common::{Kind, Problem, Result};
 use ruskdb_dates::DateFormat;
-use ruskdb_split::{DocNumbers, IGNORED_FIELD, Names, ROUTING_FIELD, base64_text, ip_text, read_error};
+use ruskdb_split::{
+    DocNumbers, IGNORED_FIELD, MappedField, Names, ROUTING_FIELD, Reading, Scalar, Span, base64_text,
+    ip_text, read_error,
+};
 use serde_json::Value;
 use tantivy::columnar::{BytesColumn, Column, StrColumn};
 use tantivy::index::SegmentId;
@@ -12,9 +15,11 @@ use tantivy::{DateTime, DocId, SegmentReader};
 
 use crate::decimal::DecimalFormat;
 use crate::leaf::err;
+use crate::query::Occasion;
+use crate::query::ranges::SpanColumns;
 use crate::ranking::{Held, no_column};
 use crate::request::FieldAsked;
-use crate::scripts::{Ready, Run};
+use crate::scripts::{Computed, Reader, Ready, Run};
 use crate::service::QueryContext;
 
 /// How the values of a field are written.
@@ -24,10 +29,31 @@ pub(crate) enum Format {
     Plain,
     Date(DateFormat),
     Decimal(DecimalFormat),
+    /// With how the ends are read, and the form of those that are dates.
+    Range(Box<Reading>, DateFormat),
+}
+
+impl Format {
+    pub fn date(&self) -> Option<&DateFormat> {
+        match self {
+            Self::Date(format) => Some(format),
+            _ => None,
+        }
+    }
+
+    pub fn show_span(&self, span: Span) -> Value {
+        match self {
+            Self::Range(ends, format) => ends.show_span(span, format),
+            _ => Value::Null,
+        }
+    }
 }
 
 /// The format dates of a field are written in if nobody asks for another.
 pub(crate) fn date_format(ctx: &QueryContext, name: &str, kind: Kind) -> Result<DateFormat> {
+    if let Some(field) = ctx.builder.mapper().mapped(name).filter(|field| field.runtime.is_some()) {
+        return Ok(field.reading().format.clone());
+    }
     let own = ctx.config.mapping.get(name).and_then(|field| field.text("format"));
     parse_date_format(own.unwrap_or(match kind {
         Kind::DateNanos => "strict_date_optional_time_nanos",
@@ -46,6 +72,8 @@ pub(crate) struct ColumnAsked {
     pub name: String,
     held: Held,
     format: Format,
+    /// The runtime field that has the values, instead of a column.
+    computed: Option<Computed>,
 }
 
 impl ColumnAsked {
@@ -65,10 +93,16 @@ impl ColumnAsked {
 
     /// The fields that a name or pattern stands for. Those that are not
     /// mapped are left out.
-    pub fn resolve(asked: &FieldAsked, ctx: &QueryContext, index: &str) -> Result<Vec<Self>> {
+    pub fn resolve(
+        asked: &FieldAsked,
+        ctx: &QueryContext,
+        index: &str,
+        occasion: &Occasion,
+    ) -> Result<Vec<Self>> {
         let mapper = ctx.builder.mapper();
         let illegal = |reason: String| Problem::bad("illegal_argument_exception", reason);
-        let system = |held| vec![Self { name: asked.name.clone(), held, format: Format::Plain }];
+        let system =
+            |held| vec![Self { name: asked.name.clone(), held, format: Format::Plain, computed: None }];
         match (asked.name.as_str(), mapper.system_fields()) {
             ("_seq_no" | "_version", Some(_)) => return Ok(system(Held::Long)),
             ("_ignored", Some(_)) => return Ok(system(Held::Text)),
@@ -81,31 +115,45 @@ impl ColumnAsked {
             }
             _ => {}
         }
-        let mut columns = Vec::new();
-        for field in mapper.matching(&asked.name) {
-            let name = &field.name;
-            let held = Held::of(field.kind).filter(|_| field.fast);
-            let held = held.ok_or_else(|| no_column(mapper, index, name))?;
-            let is_date = matches!(held, Held::Millis | Held::Nanos);
-            let format = match asked.format.as_deref().filter(|format| *format != "use_field_mapping") {
-                None if is_date => Format::Date(date_format(ctx, name, field.kind)?),
-                None => Format::Plain,
-                Some(_) if held == Held::Bytes => Format::Plain,
-                Some(pattern) if is_date => Format::Date(parse_date_format(pattern)?),
-                Some(pattern) if held.is_number() && held != Held::Boolean => {
-                    Format::Decimal(DecimalFormat::new(pattern).map_err(|why| illegal(why.to_string()))?)
-                }
-                Some(_) => {
-                    return Err(illegal(format!(
-                        "Field [{name}] of type [{}] does not support custom formats",
-                        field.kind.name()
-                    ))
-                    .into());
-                }
-            };
-            columns.push(Self { name: name.clone(), held, format });
-        }
-        Ok(columns)
+        let fields = mapper.matching(&asked.name);
+        fields.map(|field| Self::of(field, asked.format.as_deref(), ctx, index, occasion)).collect()
+    }
+
+    pub fn of(
+        field: &MappedField,
+        format: Option<&str>,
+        ctx: &QueryContext,
+        index: &str,
+        occasion: &Occasion,
+    ) -> Result<Self> {
+        let illegal = |reason: String| Problem::bad("illegal_argument_exception", reason);
+        let name = &field.name;
+        let held = Held::of(field.kind).filter(|_| field.fast);
+        let held = held.ok_or_else(|| no_column(ctx.builder.mapper(), index, name))?;
+        let is_date = matches!(held, Held::Millis | Held::Nanos) || field.kind == Kind::DateRange;
+        let format = match format.filter(|format| *format != "use_field_mapping") {
+            None if is_date => Format::Date(date_format(ctx, name, field.kind)?),
+            None => Format::Plain,
+            Some(_) if held == Held::Bytes => Format::Plain,
+            Some(pattern) if is_date => Format::Date(parse_date_format(pattern)?),
+            Some(pattern) if held.is_number() && held != Held::Boolean => {
+                Format::Decimal(DecimalFormat::new(pattern).map_err(|why| illegal(why.to_string()))?)
+            }
+            Some(_) => {
+                return Err(illegal(format!(
+                    "Field [{name}] of type [{}] does not support custom formats",
+                    field.kind.name()
+                ))
+                .into());
+            }
+        };
+        let format = match (&field.reading().ends, format) {
+            (Some(ends), Format::Date(format)) => Format::Range(ends.clone(), format),
+            (Some(ends), _) => Format::Range(ends.clone(), ends.format.clone()),
+            (None, format) => format,
+        };
+        let computed = Computed::of(name, ctx.builder.fields(), &occasion.mishap);
+        Ok(Self { name: name.clone(), held, format, computed })
     }
 }
 
@@ -119,6 +167,7 @@ pub(crate) enum Values {
     Ip(Column<std::net::Ipv6Addr>),
     Text(StrColumn),
     Bytes(BytesColumn),
+    Spans(SpanColumns),
 }
 
 impl Values {
@@ -135,6 +184,7 @@ impl Values {
             Held::Bytes => columns.bytes(name).map_err(err)?.map(Self::Bytes),
             // No column has any.
             Held::Version => None,
+            Held::Span => SpanColumns::open(segment, name).map_err(err)?.map(Self::Spans),
         }
         .unwrap_or(Self::None))
     }
@@ -200,7 +250,25 @@ impl Values {
                 };
                 ords.into_iter().map(bytes).collect::<Result<_>>()?
             }
+            Self::Spans(columns) => {
+                columns.spans(doc).into_iter().map(|span| format.show_span(span)).collect()
+            }
         })
+    }
+}
+
+/// A value of a runtime field.
+fn show_scalar(value: Scalar, format: &Format) -> Value {
+    match (value, format) {
+        (Scalar::Long(n), Format::Decimal(format)) => format.write(n as f64).into(),
+        (Scalar::Double(n), Format::Decimal(format)) => format.write(n).into(),
+        (Scalar::Long(n), _) => n.into(),
+        (Scalar::Double(n), _) => n.into(),
+        (Scalar::Boolean(flag), _) => flag.into(),
+        (Scalar::Date(nanos), format) => show_date(nanos, format),
+        (Scalar::Ip(ip), _) => ip_text(ip).into(),
+        (Scalar::Text(text), _) => text.into(),
+        _ => Value::Null,
     }
 }
 
@@ -222,6 +290,7 @@ pub(crate) fn show_date(nanos: i64, format: &Format) -> Value {
 pub(crate) struct Opened {
     columns: HashMap<(SegmentId, String), Values>,
     runs: Vec<(SegmentId, Ready, Run)>,
+    readers: Vec<(SegmentId, Computed, Reader)>,
 }
 
 impl Opened {
@@ -244,6 +313,16 @@ impl Opened {
         &mut self.runs[at].2
     }
 
+    fn reader(&mut self, field: &Computed, segment: &SegmentReader) -> &mut Reader {
+        let id = segment.segment_id();
+        let found = self.readers.iter().position(|(of, known, _)| *of == id && known == field);
+        let at = found.unwrap_or_else(|| {
+            self.readers.push((id, field.clone(), field.on(segment)));
+            self.readers.len() - 1
+        });
+        &mut self.readers[at].2
+    }
+
     pub fn show(
         &mut self,
         segment: &SegmentReader,
@@ -255,6 +334,11 @@ impl Opened {
             ("_seq_no", Some(numbers)) => return Ok(vec![numbers.seq_no.into()]),
             ("_version", Some(numbers)) => return Ok(vec![numbers.version.into()]),
             _ => {}
+        }
+        if let Some(field) = &asked.computed {
+            // Without them the search has failed, and nobody sees this hit.
+            let values = self.reader(field, segment).values(doc).unwrap_or_default();
+            return Ok(values.into_iter().map(|value| show_scalar(value, &asked.format)).collect());
         }
         self.get(segment, &asked.name, asked.held)?.show(doc, &asked.format)
     }

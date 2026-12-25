@@ -347,6 +347,7 @@ fn collect(builder: &QueryBuilder, dsl: &Value, wanted: &mut HashMap<String, Vec
         }
         "dis_max" => each(body.get("queries"), wanted),
         "constant_score" => each(body.get("filter"), wanted),
+        "script_score" => each(body.get("query"), wanted),
         _ => {}
     }
 }

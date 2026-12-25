@@ -4,6 +4,7 @@
 use tantivy::{DocId, Score, TERMINATED};
 
 use super::positions::{Pattern, Words, seek_all};
+use crate::scripts::Run;
 
 /// A run of positions, up to but without `end`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,6 +57,8 @@ pub(super) enum Needs {
 pub(super) enum Finder {
     Words(Words),
     Parts(Needs, Vec<Finder>, Combine),
+    /// Those a script takes.
+    Checked(Box<Finder>, Box<Run>),
 }
 
 impl Finder {
@@ -78,6 +81,8 @@ impl Finder {
             Self::Parts(Needs::First, parts, _) => {
                 parts.first_mut().map_or(TERMINATED, |part| part.seek_to(target))
             }
+            Self::Checked(_, run) if run.is_over() => TERMINATED,
+            Self::Checked(source, _) => source.seek_to(target),
         }
     }
 
@@ -89,6 +94,7 @@ impl Finder {
                 parts.iter().fold(0, |sum, part| sum.saturating_add(part.size()))
             }
             Self::Parts(Needs::First, parts, _) => parts.first().map_or(0, Self::size),
+            Self::Checked(source, _) => source.size(),
         }
     }
 
@@ -103,6 +109,18 @@ impl Finder {
                 }
                 let stretch = |start| Stretch::new(start, start + 1);
                 return positions.into_iter().map(stretch).collect();
+            }
+            Self::Checked(source, run) => {
+                let mut found = source.stretches(doc);
+                found.retain(|one| {
+                    let takes = run.on(doc, |env| {
+                        env.set_interval(one.start as i32, one.end as i32 - 1, one.loose);
+                        env.run_bool()
+                    });
+                    takes == Some(true)
+                });
+                found.iter_mut().for_each(Stretch::count_in_full);
+                return found;
             }
             Self::Parts(needs, parts, combine) => (*needs, parts, combine),
         };

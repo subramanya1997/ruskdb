@@ -7,6 +7,7 @@ use tantivy::query::{
 };
 use tantivy::{DocId, DocSet, Score, SeekDangerResult, SegmentReader, TERMINATED, Term};
 
+use super::runtime::RuntimeQuery;
 use super::scripts::{ScriptQuery, asks_script};
 
 /// Finds what `inner` finds and scores it `score`. The scores of `inner`
@@ -73,8 +74,17 @@ impl Query for ConstantQuery {
         if !scored {
             return Ok(inner);
         }
-        let words = self.inner.downcast_ref::<ScriptQuery>().map(ScriptQuery::to_string);
-        Ok(Box::new(ConstantWeight { inner, score: self.score, words }))
+        let explained = match (self.inner.downcast_ref::<ScriptQuery>(), self.inner.downcast_ref()) {
+            (Some(script), _) if self.score == 1.0 => {
+                Some(Explanation::new_with_string(script.to_string(), 1.0))
+            }
+            (Some(script), _) => {
+                Some(Explanation::new_with_string(format!("{script}^{:?}", self.score), self.score))
+            }
+            (_, Some(runtime)) => Some(RuntimeQuery::explain(runtime, self.score)),
+            _ => None,
+        };
+        Ok(Box::new(ConstantWeight { inner, score: self.score, explained }))
     }
 
     fn query_terms<'a>(&'a self, visitor: &mut dyn FnMut(&'a Term, bool)) {
@@ -85,8 +95,8 @@ impl Query for ConstantQuery {
 struct ConstantWeight {
     inner: Box<dyn Weight>,
     score: Score,
-    /// What it is called in an explanation, if it has a name of its own.
-    words: Option<String>,
+    /// Why a match has this score, if there is more to say about it.
+    explained: Option<Explanation>,
 }
 
 impl Weight for ConstantWeight {
@@ -106,9 +116,8 @@ impl Weight for ConstantWeight {
 
     fn explain(&self, reader: &SegmentReader, doc: DocId) -> tantivy::Result<Explanation> {
         match self.inner.scorer_danger(reader, doc, 1.0)?.0 {
-            SeekDangerResult::Found => Ok(match &self.words {
-                Some(words) if self.score == 1.0 => Explanation::new_with_string(words.clone(), 1.0),
-                Some(words) => Explanation::new_with_string(format!("{words}^{:?}", self.score), self.score),
+            SeekDangerResult::Found => Ok(match &self.explained {
+                Some(explained) => explained.clone(),
                 None => Explanation::new("the same score for every match", self.score),
             }),
             SeekDangerResult::SeekLowerBound(_) => Err(no_match(doc)),

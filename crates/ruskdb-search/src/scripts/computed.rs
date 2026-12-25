@@ -16,7 +16,7 @@ use crate::query::mishap::Mishap;
 use crate::turn::Pace;
 
 /// Fields that may lead to each other, each reading the next.
-const MAX_CHAIN: usize = 5;
+pub(super) const MAX_CHAIN: usize = 5;
 
 /// The runtime fields that a script runs for, one because of the other.
 #[derive(Debug, Clone, Default)]
@@ -41,6 +41,7 @@ impl Chain {
 #[derive(Clone)]
 pub(crate) struct Computed {
     name: Arc<str>,
+    is_bounded: bool,
     fields: Arc<Fields>,
     mishap: Mishap,
 }
@@ -60,9 +61,17 @@ impl fmt::Debug for Computed {
 impl Computed {
     /// None if that is no runtime field.
     pub fn of(name: &str, fields: &Arc<Fields>, mishap: &Mishap) -> Option<Self> {
-        fields.mapper.mapped(name)?.runtime.as_ref()?;
-        mishap.expect_scripts();
-        Some(Self { name: name.into(), fields: fields.clone(), mishap: mishap.clone() })
+        let runtime = fields.mapper.mapped(name)?.runtime.as_ref()?;
+        if let Some(script) = &runtime.script {
+            fields.announce(&script.script, mishap);
+        }
+        let (fields, mishap) = (fields.clone(), mishap.clone());
+        Some(Self { name: name.into(), is_bounded: true, fields, mishap })
+    }
+
+    /// The same for a query, in which scripts may take their time.
+    pub fn unbounded(self) -> Self {
+        Self { is_bounded: false, ..self }
     }
 
     pub fn name(&self) -> &str {
@@ -76,7 +85,7 @@ impl Computed {
     /// The field in the documents of a segment.
     pub fn on(&self, segment: &SegmentReader) -> Reader {
         let chain = Chain::default().to(&self.name).expect("one is not too many");
-        Reader::new(&self.fields, self.field(), segment, &self.mishap, chain)
+        Reader::new(&self.fields, self.field(), segment, &self.mishap, chain, self.is_bounded)
     }
 }
 
@@ -111,13 +120,14 @@ impl Reader {
         segment: &SegmentReader,
         mishap: &Mishap,
         chain: Chain,
+        is_bounded: bool,
     ) -> Self {
         let from = match field.runtime.as_ref().and_then(|runtime| runtime.script.clone()) {
             Some(script) => {
                 // One that makes several fields goes by their common name.
                 let own = script.member.as_ref().map_or(0, |member| member.len() + 1);
                 let name = &field.name[..field.name.len() - own];
-                let run = Ready::of_field(&script, name, fields, mishap).run(segment, chain);
+                let run = Ready::of_field(&script, name, is_bounded, fields, mishap).run(segment, chain);
                 From::Script { run, script, emitted: Values::default() }
             }
             None => From::Source(Source {

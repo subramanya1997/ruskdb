@@ -110,7 +110,7 @@ impl Fetcher {
         let scripts = scripts.collect::<Result<_>>()?;
         let mut columns: Vec<ColumnAsked> = Vec::new();
         for asked in &request.docvalue_fields {
-            columns.extend(ColumnAsked::resolve(asked, ctx, index)?);
+            columns.extend(ColumnAsked::resolve(asked, ctx, index, occasion)?);
         }
         let builder = &ctx.builder;
         if request.source_filter.is_some() && *builder.mapper().kept_source() == KeptSource::Nothing {
@@ -129,7 +129,7 @@ impl Fetcher {
             with_id: request.stored_fields != Some(StoredFields::None) || !request.script_fields.is_empty(),
             with_source: request.returns_source(),
             filter: request.source_filter.clone(),
-            fields: FieldPlan::resolve(&request.fields, ctx)?,
+            fields: FieldPlan::resolve(&request.fields, ctx, index, occasion)?,
             stored: StoredPlan::resolve(request.stored_fields.as_ref(), ctx)?,
             reshapes: request.force_synthetic_source
                 && *builder.mapper().kept_source() != KeptSource::Synthetic,
@@ -155,6 +155,10 @@ impl Fetcher {
 
     pub fn index(&self) -> &str {
         &self.index
+    }
+
+    pub fn ctx(&self) -> &QueryContext {
+        &self.ctx
     }
 
     /// Whether versions or sequence numbers are wanted, which are read apart
@@ -204,6 +208,12 @@ impl Fetcher {
             ..Hit::default()
         };
         self.read_source(mapper.source_of(&stored), mapper.held_apart(&stored), &mut hit)?;
+        for field in &self.fields.computed {
+            let values = self.timed(Step::Fields, || opened.show(segment, field, doc, None))?;
+            if !values.is_empty() {
+                hit.fields.insert(field.name.clone(), values.into());
+            }
+        }
         // What `fields` shows is not shown again as `docvalue_fields` would,
         // but values that are stored are followed by those.
         let from_source: Vec<String> = match self.columns.is_empty() {
@@ -391,6 +401,7 @@ pub(crate) fn explained(explanation: &Explanation, schema: &Schema) -> Result<Va
     fn shape(node: &Value, schema: &Schema) -> Value {
         let mut description = match node["description"].as_str().unwrap_or_default() {
             "AllQuery" => "*:*".to_string(),
+            "BooleanClause. sum of ..." => "sum of:".to_string(),
             description => with_names(description, schema),
         };
         for context in node["context"].as_array().into_iter().flatten().filter_map(Value::as_str) {

@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use ruskdb_common::Cause;
 use serde_json::Value as Json;
@@ -292,10 +292,17 @@ impl Env {
         self
     }
 
-    /// Stops runs soon after the flag is set.
-    pub fn cancelled_by(mut self, flag: Arc<AtomicBool>) -> Self {
-        self.vm.cancel = Some(flag);
+    /// Stops runs soon after `is_due` says so. It is asked every fraction of
+    /// a millisecond, and loops may go on for as long as they like.
+    pub fn stopped_when(mut self, is_due: impl Fn() -> bool + 'static) -> Self {
+        self.vm.stop = Some(Rc::new(is_due));
+        self.limits = std::mem::take(&mut self.limits).stoppable();
         self
+    }
+
+    /// Stops runs soon after the flag is set.
+    pub fn cancelled_by(self, flag: Arc<AtomicBool>) -> Self {
+        self.stopped_when(move || flag.load(Ordering::Relaxed))
     }
 
     pub fn script(&self) -> &Script {
@@ -495,27 +502,33 @@ impl Env {
 
     /// Runs the script for its result as JSON.
     pub fn run(&mut self) -> Result<Json, Box<ScriptError>> {
-        self.guarded(|vm| {
-            let result = vm.main()?;
-            json::to_json(&result)
-        })
+        self.converted(json::to_json)
     }
 
     /// Runs the script of a script field. A list or a set gives several
     /// values, an array is one.
     pub fn run_values(&mut self) -> Result<Vec<Json>, Box<ScriptError>> {
-        self.guarded(|vm| {
-            let result = vm.main()?;
-            let is_one = match &result {
+        self.converted(|result| {
+            let is_one = match result {
                 Value::List(list) => list.is_array(),
                 Value::Map(map) => !map.set,
                 _ => false,
             };
-            Ok(match json::to_json_or_say_so(&result)? {
+            Ok(match json::to_json_or_say_so(result)? {
                 Json::Array(values) if !is_one => values,
                 value => vec![value],
             })
         })
+    }
+
+    fn converted<T>(&mut self, convert: impl FnOnce(&Value) -> Ran<T>) -> Result<T, Box<ScriptError>> {
+        let mut has_run = false;
+        let result = self.guarded(|vm| {
+            let result = vm.main()?;
+            has_run = true;
+            convert(&result)
+        });
+        result.map_err(|error| if has_run { error.of_result() } else { error })
     }
 
     /// Runs the script for its result as text, as `Objects.toString` gives it.

@@ -7,6 +7,7 @@ use tantivy::SegmentReader;
 
 use super::answer::{Answer, Answers, Finishing};
 use super::block::{Budget, Collector, Subs};
+use super::bucket::significant::Wanted;
 use super::options::{Options, closest, refused, token, unparsable};
 use super::partial::Partial;
 use super::pipeline::Pipeline;
@@ -122,6 +123,16 @@ pub(crate) trait Aggregation: Send + Sync {
     /// Whether what a split has to say depends on where it is in the index.
     fn is_tied_to_place(&self) -> bool {
         false
+    }
+
+    /// What has to be counted among other documents than those the query
+    /// matches, if there is anything. [`want`](Self::want) adds the values.
+    fn wanted(&self) -> Option<Wanted> {
+        None
+    }
+
+    fn want(&self, _part: &Partial, _wanted: &mut Wanted) -> Result<()> {
+        Ok(())
     }
 
     /// Checks that depend on where it stands and what is in it. `above` are
@@ -356,6 +367,22 @@ impl Level {
             super::pipeline::run_beside(self, &mut answers)?;
         }
         Ok(answers)
+    }
+
+    /// Calls `with` for every partial result of these aggregations and of
+    /// those in their buckets.
+    pub fn each_part(
+        &self,
+        parts: &[Partial],
+        with: &mut dyn FnMut(&Agg, &Partial) -> Result<()>,
+    ) -> Result<()> {
+        for (agg, part) in self.aggs.iter().zip(parts) {
+            with(agg, part)?;
+            if !agg.subs.aggs.is_empty() {
+                part.each_group(&mut |group| agg.subs.each_part(&group.subs, with))?;
+            }
+        }
+        Ok(())
     }
 
     /// Calls `with` for every aggregation, outer ones first.

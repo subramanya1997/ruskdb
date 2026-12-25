@@ -24,6 +24,7 @@ mod iteration;
 mod list;
 pub(crate) mod map;
 mod misc;
+pub(crate) use self::misc::buffer;
 mod numbers;
 pub(crate) mod printf;
 mod process;

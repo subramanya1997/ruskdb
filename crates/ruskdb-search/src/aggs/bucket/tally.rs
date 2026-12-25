@@ -6,8 +6,9 @@ use ruskdb_common::Result;
 
 use crate::aggs::block::{Block, Budget, Lease, NOWHERE, Owners, Subs};
 use crate::aggs::column::Fetched;
-use crate::aggs::partial::{Group, Partial};
+use crate::aggs::partial::{Group, Keyed, Partial};
 use crate::aggs::slots::{Slots, visit};
+use crate::aggs::value::Key;
 
 pub(crate) struct Tally {
     pub subs: Subs,
@@ -187,6 +188,20 @@ impl Tally {
         let mut group =
             |bucket: &Counted| Group { count: bucket.count, subs: subs.next().unwrap_or_default() };
         Ok(wanted.iter().map(|buckets| buckets.iter().map(&mut group).collect()).collect())
+    }
+
+    /// The same in the order of their codes, with the keys of these.
+    pub fn keyed(&mut self, mut wanted: Vec<Vec<Counted>>, key: impl Fn(u64) -> Key) -> Result<Vec<Partial>> {
+        wanted.iter_mut().for_each(|buckets| buckets.sort_unstable_by_key(|bucket| bucket.code));
+        let groups = self.groups(&wanted)?;
+        let part = |(buckets, groups): (Vec<Counted>, Vec<Group>)| {
+            if buckets.is_empty() {
+                return Partial::Nothing;
+            }
+            let keys = buckets.iter().map(|bucket| key(bucket.code));
+            Partial::Keyed(Box::new(Keyed { buckets: keys.zip(groups).collect(), ..Keyed::default() }))
+        };
+        Ok(wanted.into_iter().zip(groups).map(part).collect())
     }
 }
 

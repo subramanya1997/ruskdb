@@ -200,12 +200,40 @@ impl ScriptError {
     pub fn is_compile_error(&self) -> bool {
         self.reason != "runtime error"
     }
+
+    /// The script did fine, but its result cannot be put down as JSON.
+    pub(crate) fn of_result(mut self: Box<Self>) -> Box<Self> {
+        self.kind = match self.cause.kind.as_str() {
+            "illegal_argument_exception" => "illegal_argument_exception",
+            "unsupported_operation_exception" => "unsupported_operation_exception",
+            "class_cast_exception" => "class_cast_exception",
+            _ => return self,
+        };
+        self.reason = self.cause.reason.clone().unwrap_or_default();
+        self.position = None;
+        self
+    }
+
+    /// Whether the cause has nothing to add.
+    fn is_all_there_is(&self) -> bool {
+        self.cause.kind == self.kind && self.cause.reason.as_deref().unwrap_or_default() == self.reason
+    }
+
+    /// The HTTP status Elasticsearch gives it: only some of Java's
+    /// exceptions are taken to be the fault of who sent the request.
+    fn status(&self) -> u16 {
+        match self.kind {
+            "unsupported_operation_exception" | "class_cast_exception" => 500,
+            _ => 400,
+        }
+    }
 }
 
 /// As the server reports it.
 impl From<Box<ScriptError>> for Problem {
     fn from(error: Box<ScriptError>) -> Problem {
-        let mut problem = Problem::bad(error.kind, error.reason);
+        let (status, is_all) = (error.status(), error.is_all_there_is());
+        let mut problem = Problem::new(status, error.kind, error.reason);
         if error.kind == "script_exception" {
             problem = problem
                 .with("script_stack", error.script_stack)
@@ -229,7 +257,7 @@ impl From<Box<ScriptError>> for Problem {
         match error.inner {
             Some(inner) => problem.because(inner.into()),
             None => {
-                problem.thrown = Some(Box::new(error.cause));
+                problem.thrown = if is_all { None } else { Some(Box::new(error.cause)) };
                 problem
             }
         }

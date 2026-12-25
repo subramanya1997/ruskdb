@@ -246,9 +246,12 @@ impl Job<'_> {
         let explain = asked.explain.then(|| scoring(plan.passes.clone()));
         let mut sections = HashMap::new();
         for (number, section) in self.aggs.into_iter().flat_map(|aggs| aggs.sections()) {
+            // `fields` is the one option that these take over from the search.
+            let fields = if section.fields.is_empty() { &asked.fields } else { &section.fields };
             let section = SearchRequest {
                 query: asked.query.clone(),
                 named_scores: asked.named_scores,
+                fields: fields.clone(),
                 ..section.clone()
             };
             let named = plan.named.iter().map(|(name, query)| (name.clone(), query.box_clone())).collect();
@@ -261,9 +264,8 @@ impl Job<'_> {
         let fetcher = Arc::new(Fetcher::new(ctx, index, asked, explain, named, occasion)?);
         let aggs = match self.aggs {
             Some(aggs) => {
-                let (config, builder, filter) = (&ctx.config, &ctx.builder, self.filter);
-                let number = self.number as u64;
-                let binding = aggs::Binding { index, number, config, builder, filter, occasion };
+                let (number, filter) = (self.number as u64, self.filter);
+                let binding = aggs::Binding { index, number, ctx, filter, occasion };
                 Some(Arc::new(aggs.bind(&binding, self.only_index)?))
             }
             None => None,
@@ -691,6 +693,7 @@ impl SplitSearch {
             };
             return Ok(Leaf { number, found: Some((open, found)), times });
         }
+        self.service.number_scripts(&self.ctx, &self.mishap, &open).await?;
         let (blocking, search) = (open.clone(), self.clone());
         let found = self.service.compute(move || {
             if search.is_late() {
@@ -717,9 +720,16 @@ impl SplitSearch {
             let found = leaf::search(&blocking.stats, &search.request, &inner.pool, known)?;
             Ok::<_, Error>(Some((found, reading, started.elapsed() - reading)))
         });
-        let Some((found, reading, searching)) = found.await?? else {
+        let Some((mut found, reading, searching)) = found.await?? else {
             return Ok(Leaf { number, found: None, times });
         };
+        if self.mishap.is_set() {
+            let segments = open.searcher.segment_readers();
+            let id = |hit: &Candidate| segments[hit.doc.segment_ord as usize].segment_id();
+            let before = found.hits.len();
+            found.hits.retain(|hit| !self.mishap.is_missed(id(hit), hit.doc.doc_id));
+            found.total -= (before - found.hits.len()).min(found.total as usize) as u64;
+        }
         times.opening += reading;
         times.aggregating = found.aggregating;
         times.matching = searching.saturating_sub(found.aggregating);

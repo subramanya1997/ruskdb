@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use ruskdb_analysis::{Analyzer, Piece};
 use ruskdb_common::{FieldType, Problem, Result};
+use ruskdb_script::{Asked, Context};
 use serde_json::{Map, Value};
 use tantivy::query::{EmptyQuery, Query};
 use tantivy::schema::Field;
@@ -19,13 +20,14 @@ use tantivy::{Score, Searcher, SegmentReader, TantivyError, Term};
 
 use super::automaton::{DEFAULT_STATES, prefix, states_of, wildcard};
 use super::full_text::{Typed, Way};
-use super::options::{Fuzziness, Options, failed_to_create, illegal, not_yet, one_field, unreadable};
+use super::options::{Fuzziness, Options, failed_to_create, illegal, not_yet, one_field, token, unreadable};
 use super::positions::{Pattern, PositionalQuery, Shape, TooMany, Wanted, Words};
 use super::regexp::Flags;
 use super::stretches::{Finder, Found, Needs, Stretch};
 use super::term_level::reach_options;
 use super::{Building, MAX_CLAUSES};
 use crate::fuzzy::{Reach, ScoredFuzzyQuery};
+use crate::scripts::Ready;
 
 /// Words a pattern may stand for.
 const MAX_WORDS: usize = 1024;
@@ -65,6 +67,8 @@ enum Source {
         wanted: bool,
         other: Box<Source>,
     },
+    /// Those a script takes.
+    Checked(Box<Source>, Ready),
 }
 
 impl Source {
@@ -112,6 +116,8 @@ impl Source {
     }
 
     fn unordered(sources: Vec<Source>) -> Self {
+        // What a script keeps to itself has no part in whether two are equal.
+        #[allow(clippy::mutable_key_type)]
         let mut times: HashMap<&Source, usize> = HashMap::with_capacity(sources.len());
         sources.iter().for_each(|source| *times.entry(source).or_default() += 1);
         let first = |source: &Source| times.remove(source).map(|times| (source.clone(), times));
@@ -138,6 +144,11 @@ impl Source {
     fn close(self, gaps: i32) -> Result<Self> {
         let close = |source| Self::Close(Box::new(source), gaps);
         Ok(Self::any(self.ways()?.into_iter().map(close).collect()))
+    }
+
+    fn checked(self, script: &Ready) -> Result<Self> {
+        let checked = |source| Self::Checked(Box::new(source), script.clone());
+        Ok(Self::any(self.ways()?.into_iter().map(checked).collect()))
     }
 
     fn after(self, places: u32) -> Self {
@@ -206,7 +217,10 @@ impl Source {
             | Self::Adjacent(sources)
             | Self::Unordered(sources)
             | Self::Any(sources) => sources.iter().map(Self::size).sum(),
-            Self::Repeated(source, _) | Self::After(source, _) | Self::Close(source, _) => source.size(),
+            Self::Repeated(source, _)
+            | Self::After(source, _)
+            | Self::Close(source, _)
+            | Self::Checked(source, _) => source.size(),
             Self::Filtered { source, other, .. } => source.size() + other.size(),
         }
     }
@@ -218,9 +232,10 @@ impl Source {
             Self::Words(_) => 1,
             Self::Ordered(sources) | Self::Adjacent(sources) | Self::Unordered(sources) => sum(sources),
             Self::Any(sources) => sources.iter().map(Self::least).min().unwrap_or(0),
-            Self::Repeated(source, _) | Self::Close(source, _) | Self::Filtered { source, .. } => {
-                source.least()
-            }
+            Self::Repeated(source, _)
+            | Self::Close(source, _)
+            | Self::Checked(source, _)
+            | Self::Filtered { source, .. } => source.least(),
             Self::After(source, places) => source.least().saturating_add_unsigned(*places),
         }
     }
@@ -235,9 +250,10 @@ impl Source {
             | Self::Adjacent(sources)
             | Self::Unordered(sources)
             | Self::Any(sources) => sources.iter_mut().try_for_each(|source| source.each_mut(visit)),
-            Self::Repeated(source, _) | Self::After(source, _) | Self::Close(source, _) => {
-                source.each_mut(visit)
-            }
+            Self::Repeated(source, _)
+            | Self::After(source, _)
+            | Self::Close(source, _)
+            | Self::Checked(source, _) => source.each_mut(visit),
             Self::Filtered { source, other, .. } => {
                 source.each_mut(visit)?;
                 other.each_mut(visit)
@@ -301,6 +317,9 @@ impl Source {
                     found.iter_mut().for_each(Stretch::count_in_full);
                     found
                 })
+            }
+            Self::Checked(source, script) => {
+                Finder::Checked(Box::new(source.finder(segment)?), Box::new(script.on(segment)))
             }
             Self::Filtered { source, relation, wanted, other } => {
                 let (relation, wanted) = (*relation, *wanted);
@@ -728,7 +747,14 @@ impl Building<'_> {
         let broken = || malformed(format!("[{}] failed to parse field [filter]", options.clause));
         let (kind, body) = only(filter).ok_or_else(broken)?;
         if kind == "script" {
-            return Err(not_yet("a [script] as filter of [intervals]"));
+            if !body.is_object() {
+                let cause = format!("[script] Expected START_OBJECT but was: {}", token(&body));
+                let cause = Problem::bad("x_content_parse_exception", cause);
+                let reason = format!("[{}] failed to parse field [filter]", options.clause);
+                return Err(Problem::bad("x_content_parse_exception", reason).because(cause).into());
+            }
+            let script = self.compiled(Asked::read(&body)?, Context::Interval)?;
+            return source.map(|source| source.checked(&script)).transpose();
         }
         let (rule, body) = only(&body).ok_or_else(broken)?;
         let other = self.source(name, &rule, &body)?.unwrap_or_else(Source::nothing);

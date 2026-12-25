@@ -4,11 +4,12 @@ use std::sync::Arc;
 
 use ruskdb_analysis::{Analyzer, Expansion, Piece};
 use ruskdb_common::{Error, FieldType, Part, Problem, Result};
+use ruskdb_split::{DocMapper, MappedField};
 use serde_json::Value;
 use tantivy::Term;
 use tantivy::query::{
     AllQuery, BooleanQuery, BoostQuery, DisjunctionMaxQuery, EmptyQuery, FuzzyTermQuery, Occur,
-    PhrasePrefixQuery, PhraseQuery, Query, QueryParser, TermQuery,
+    PhrasePrefixQuery, PhraseQuery, Query, QueryParser, QueryParserError, TermQuery,
 };
 use tantivy::schema::{Field, IndexRecordOption};
 
@@ -25,8 +26,9 @@ use super::phrases::{Phrase, Place};
 use super::positions::{PositionalQuery, TooMany, Wanted};
 use super::similarity::FieldQuery;
 use super::term_level::{reach_options, union};
+use super::written::Unsaid;
 use crate::fuzzy::{Reach, SameWordQuery, ScoredFuzzyQuery};
-use crate::limits::parse_query_string;
+use crate::limits::{fields_named, parse_query_string};
 use crate::phrase::PrunedPhraseQuery;
 use crate::term::CachedTermQuery;
 
@@ -200,19 +202,22 @@ impl Building<'_> {
             let text = scalar_text(value)?;
             let edits = matching.fuzziness.edits(&text);
             match field_type {
-                FieldType::Keyword if matching.prefix_last => {
+                FieldType::Keyword if matching.prefix_last && self.computed(name).is_none() => {
                     self.starting(name, text, false, Rewrite::Constant)
                 }
                 FieldType::Keyword if edits > 0 => {
+                    if let Some(field) = self.computed(name) {
+                        let reach = Reach { edits, ..matching.reach };
+                        return Ok(self.computed_near(field, text, reach));
+                    }
                     let text = self.index.keyword(name, text);
                     Ok(matching.near(Term::from_field_text(field, &text), edits))
                 }
                 FieldType::Keyword => self.exact(name, value),
                 _ if matching.fuzziness != Fuzziness::Exact && !self.index.is_old() => {
                     Err(failed_to_create(format!(
-                        "Can only use fuzzy queries on keyword and text fields - not on [{name}] which is of \
-                         type [{}]",
-                        self.type_name(name)
+                        "Can only use fuzzy queries on keyword and text fields - not on [{name}] which is {}",
+                        self.told_type(name)
                     )))
                 }
                 _ => self.exact(name, value),
@@ -693,8 +698,8 @@ impl Building<'_> {
         let (field, field_type) = self.index.field(name)?;
         if field_type != FieldType::Text {
             return Err(failed_to_create(format!(
-                "Can only use phrase prefix queries on text fields - not on [{name}] which is of type [{}]",
-                self.type_name(name)
+                "Can only use phrase prefix queries on text fields - not on [{name}] which is {}",
+                self.told_type(name)
             )));
         }
         if !self.index.is_old() {
@@ -811,21 +816,55 @@ impl Building<'_> {
             names.extend(fields.iter().filter_map(Value::as_str));
         }
         let mapper = &self.index.mapper;
+        let (computed, stored): (Vec<_>, Vec<_>) = match names.is_empty() {
+            true => (mapper.runtime_fields().filter(|field| is_searched(field)).collect(), Vec::new()),
+            false => names
+                .iter()
+                .flat_map(|name| searched(mapper, name))
+                .partition(|field| field.runtime.is_some()),
+        };
         let defaults = match names.is_empty() {
             true => mapper.text_fields(),
-            false => names.iter().filter_map(|name| Some(mapper.field(name)?.0)).collect(),
+            false => stored.into_iter().map(|field| field.field).collect(),
         };
-        if defaults.is_empty() {
-            return self.finish(&options, Box::new(EmptyQuery));
+        let is_lenient = names.is_empty();
+        let parsed = parse_query_string(&text)?;
+        let mut named = names;
+        fields_named(&parsed, &mut named);
+        // The parser would only see the lower ends of ranges.
+        if let Some(name) = named.into_iter().find(|name| self.ends(name).is_some()) {
+            return Err(not_yet(format!("[query_string] on the range field [{name}]")));
         }
         let mut parser = QueryParser::new(mapper.schema().clone(), defaults, mapper.tokenizers().clone());
-        if conjunction(&options, "default_operator")? {
+        let conjunction = conjunction(&options, "default_operator")?;
+        if conjunction {
             parser.set_conjunction_by_default();
         }
-        let query = parser.build_query_from_user_input_ast(parse_query_string(&text)?);
-        let query = query.map_err(|why| unfit(format!("Failed to parse query [{text}]: {why}")))?;
+        if !computed.is_empty() || self.names_computed(&parsed) {
+            let occur = if conjunction { Occur::Must } else { Occur::Should };
+            let computed = computed.into_iter().map(|field| field.name.as_str()).collect();
+            let query = self.written(parsed, &Unsaid { parser: &parser, occur, computed, is_lenient })?;
+            return self.finish(&options, query);
+        }
+        let query = match parser.build_query_from_user_input_ast(parsed) {
+            // There is nowhere to look for what names no field.
+            Err(QueryParserError::NoDefaultFieldDeclared) => Box::new(EmptyQuery),
+            Err(why) => return Err(unfit(format!("Failed to parse query [{text}]: {why}"))),
+            Ok(query) => query,
+        };
         self.finish(&options, query)
     }
+}
+
+/// Whether a field is among those that a pattern stands for in a query
+/// string.
+fn is_searched(field: &MappedField) -> bool {
+    matches!(field.field_type, FieldType::Text | FieldType::Keyword)
+}
+
+/// The fields that a name in a query string stands for.
+fn searched<'a>(mapper: &'a DocMapper, name: &'a str) -> impl Iterator<Item = &'a MappedField> {
+    mapper.matching(name).filter(|field| !name.contains('*') || is_searched(field))
 }
 
 fn slop(options: &Options<'_>) -> Result<u32> {

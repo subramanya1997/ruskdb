@@ -18,6 +18,20 @@ pub struct Validated {
 }
 
 impl SearchService {
+    /// Refuses a query that is wrong whatever the index. Says nothing if
+    /// there is no index to try it on.
+    pub async fn check_form(&self, scope: impl Into<Scope<'_>>, query: &Value) -> Result<()> {
+        let parts = self.parts(scope.into()).await.unwrap_or_default();
+        let Some(part) = parts.first() else { return Ok(()) };
+        let ctx = self.context(&part.manifest)?;
+        let scripts = self.scripts_if(calls_stored_scripts(query)).await?;
+        let occasion = Occasion { scripts, ..Occasion::now() };
+        match ctx.builder.build_on(query, &occasion).map_err(Stop::of_query) {
+            Err(Stop::Request(error)) => Err(error),
+            Err(Stop::Index(_)) | Ok(_) => Ok(()),
+        }
+    }
+
     /// Tells for each index whether a query could be run. It is an error if
     /// it could not be run in any.
     pub async fn validate(

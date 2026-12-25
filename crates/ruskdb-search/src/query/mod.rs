@@ -9,20 +9,25 @@ pub(crate) mod automaton;
 mod compound;
 pub(crate) mod constant;
 mod dates;
+mod flat;
 mod full_text;
 mod intervals;
+mod judged;
 mod kinds;
 pub(crate) mod mishap;
 mod options;
 pub(crate) mod pattern;
 mod phrases;
 mod positions;
+pub(crate) mod ranges;
 pub(crate) mod regexp;
+pub(crate) mod runtime;
 pub(crate) mod scripts;
 pub(crate) mod similarity;
 mod stretches;
 mod term_level;
 mod word_stats;
+mod written;
 
 use std::cell::{Cell, RefCell};
 use std::ops::Bound;
@@ -38,6 +43,7 @@ use tantivy::schema::Field;
 use tantivy::tokenizer::{TextAnalyzer, TokenizerManager};
 
 pub(crate) use self::constant::narrowed;
+pub(crate) use self::flat::flat_score;
 use self::kinds::is_searched_by_pattern;
 use self::mishap::Mishap;
 pub(crate) use self::options::{Fuzziness, ON_SHARDS, scalar_text};
@@ -178,14 +184,14 @@ impl QueryBuilder {
     fn with_settings(mapper: DocMapper, index: &str, settings: Settings) -> Self {
         let analyzer = mapper.tokenizers().get("default").expect("tantivy registers a default tokenizer");
         let mapper = Arc::new(mapper);
-        let fields = Arc::new(Fields { mapper: mapper.clone(), index: index.into() });
+        let fields = Arc::new(Fields::new(mapper.clone(), index.into()));
         Self { mapper, fields, analyzer, settings }
     }
 
     /// The same with the runtime fields that a request brings along.
     pub(crate) fn with_runtime(&self, definitions: &Map<String, Value>) -> Result<Self> {
         let mapper = Arc::new(self.mapper.with_runtime(definitions)?);
-        let fields = Arc::new(Fields { mapper: mapper.clone(), index: self.fields.index.clone() });
+        let fields = Arc::new(Fields::new(mapper.clone(), self.fields.index.clone()));
         Ok(Self { mapper, fields, analyzer: self.analyzer.clone(), settings: self.settings })
     }
 

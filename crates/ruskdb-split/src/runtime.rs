@@ -86,9 +86,10 @@ fn reading(name: &str, options: &Map<String, Value>) -> Result<Reading> {
     let field_type = known.field_type().ok_or_else(not_yet)?;
     let pattern = text("format").unwrap_or(DATE_FORMAT);
     let format = DateFormat::parse_pattern(pattern).map_err(|why| {
-        let cause = Problem::bad("illegal_argument_exception", why.to_string());
-        Problem::bad("illegal_argument_exception", format!("Invalid format: [{pattern}]: {why}"))
-            .because(cause)
+        let why = why.to_string();
+        let cause = why.strip_prefix(&format!("Invalid format: [{pattern}]: ")).unwrap_or(&why).to_string();
+        let cause = Problem::bad("illegal_argument_exception", cause);
+        Problem::bad("illegal_argument_exception", why).because(cause)
     })?;
     if let Some(locale) = text("locale") {
         let parts: Vec<&str> = locale.split(['-', '_']).collect();
@@ -108,5 +109,6 @@ fn reading(name: &str, options: &Map<String, Value>) -> Result<Reading> {
         format,
         date_unit: None,
         lenient: false,
+        ends: None,
     })
 }

@@ -20,7 +20,7 @@ use crate::ranking::{self, By, Ranking, SortValue};
 use crate::request::parse::{int, unknown_key};
 use crate::request::{SearchRequest, SortKey};
 use crate::response::{Hit, single};
-use crate::top::{Candidate, Lane};
+use crate::top::{AnyRank, Candidate, Lane, Rank};
 
 /// The most documents of a bucket, as `index.max_inner_result_window` has it.
 const MAX_HITS: usize = 100;
@@ -153,11 +153,8 @@ impl Aggregation for TopHits {
             )));
         }
         let SearchRequest { sort, track_scores, .. } = &self.section;
-        let Binding { builder, occasion, number, .. } = *binding;
-        let mut ranking = Ranking::resolve(sort, None, *track_scores, builder, occasion, number)?;
-        if ranking.keys.iter().any(ranking::Key::is_worded) {
-            return Err(refused("sorting by the text of a script is not supported in aggregations yet"));
-        }
+        let Binding { ctx, occasion, number, .. } = *binding;
+        let mut ranking = Ranking::resolve(sort, None, *track_scores, &ctx.builder, occasion, number)?;
         // Sort values are shown as they are in here.
         ranking.keys.iter_mut().for_each(|key| key.format = None);
         let shows_scores = sort.is_empty() || *track_scores;
@@ -241,7 +238,7 @@ impl Aggregation for TopMetrics {
                 self.size
             )));
         }
-        let mapper = binding.builder.mapper();
+        let mapper = binding.ctx.builder.mapper();
         let name = &self.sort.field;
         let failed = |why: Error| {
             let cause = match why {
@@ -261,7 +258,8 @@ impl Aggregation for TopMetrics {
             )
         };
         let keys = std::slice::from_ref(&self.sort);
-        let ranking = Ranking::resolve(keys, None, false, binding.builder, binding.occasion, binding.number)?;
+        let ranking =
+            Ranking::resolve(keys, None, false, &binding.ctx.builder, binding.occasion, binding.number)?;
         if ranking.keys.iter().any(|key| !key.held.is_number()) {
             return Err(failed(refused("only supported on numeric fields")));
         }
@@ -360,7 +358,7 @@ impl Bound for BoundTop {
     }
 
     fn needs_scores(&self) -> bool {
-        self.ranking.scores()
+        self.ranking.scores() || self.ranking.asks_score()
     }
 
     fn collector(&self, segment: &Segment<'_>, _: Subs) -> Result<Box<dyn Collector>> {
@@ -376,31 +374,54 @@ impl Bound for BoundTop {
                 format: values.format.clone(),
             })
         });
-        Ok(Box::new(TopCollector {
+        let metrics = metrics.collect::<Result<_>>()?;
+        Ok(match self.ranking.keys.iter().any(ranking::Key::is_worded) {
+            true => Box::new(self.collecting::<AnyRank>(lanes, metrics, segment)),
+            false => Box::new(self.collecting::<i128>(lanes, metrics, segment)),
+        })
+    }
+}
+
+impl BoundTop {
+    fn collecting<R: Rank>(
+        &self,
+        lanes: Vec<Lane>,
+        metrics: Vec<Metric>,
+        segment: &Segment<'_>,
+    ) -> TopCollector<R> {
+        TopCollector {
             rest: Vec::with_capacity(lanes.len()),
             lanes,
             shows_sort: !self.ranking.keys.is_empty(),
             shows_scores: self.shows_scores,
-            metrics: metrics.collect::<Result<_>>()?,
+            metrics,
             keep: self.keep,
             segment: segment.ordinal,
             all: Vec::new(),
             lease: Lease::new(segment.budget),
-        }))
+            words: 0,
+            word_lease: Lease::new(segment.budget),
+        }
     }
 }
 
 /// A document with its ranks, of which the greatest are the best.
 #[derive(Debug, PartialEq, Eq)]
-struct Entry {
-    first: i128,
-    rest: Vec<i128>,
+struct Entry<R> {
+    first: R,
+    rest: Vec<R>,
     doc: u32,
     /// Bits of the score.
     score: u32,
 }
 
-impl Ord for Entry {
+impl<R: Rank> Entry<R> {
+    fn weight(&self) -> usize {
+        self.first.weight() + self.rest.iter().map(R::weight).sum::<usize>()
+    }
+}
+
+impl<R: Rank> Ord for Entry<R> {
     /// The best is the least.
     fn cmp(&self, other: &Self) -> Ordering {
         let ranks = other.first.cmp(&self.first).then_with(|| other.rest.cmp(&self.rest));
@@ -408,18 +429,17 @@ impl Ord for Entry {
     }
 }
 
-impl PartialOrd for Entry {
+impl<R: Rank> PartialOrd for Entry<R> {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
 
-#[derive(Default)]
-struct Kept {
+struct Kept<R> {
     total: u64,
     max_score: f32,
     /// The worst on top.
-    best: BinaryHeap<Entry>,
+    best: BinaryHeap<Entry<R>>,
 }
 
 struct Metric {
@@ -479,24 +499,28 @@ fn mean(first: Key, others: impl FnMut() -> Option<Key>, count: usize) -> Key {
     }
 }
 
-struct TopCollector {
+struct TopCollector<R> {
     lanes: Vec<Lane>,
     /// The ranks of a document but for the first.
-    rest: Vec<i128>,
+    rest: Vec<R>,
     metrics: Vec<Metric>,
     keep: usize,
     shows_sort: bool,
     shows_scores: bool,
     segment: u32,
-    all: Vec<Kept>,
+    all: Vec<Kept<R>>,
     lease: Lease,
+    /// The bytes of the words that are kept, which come and go.
+    words: usize,
+    word_lease: Lease,
 }
 
-impl Collector for TopCollector {
+impl<R: Rank> Collector for TopCollector<R> {
     fn collect(&mut self, block: &Block<'_>) -> Result<()> {
         if self.all.len() < block.buckets as usize {
-            self.lease.more((block.buckets as usize - self.all.len()) * size_of::<Kept>())?;
-            self.all.resize_with(block.buckets as usize, Kept::default);
+            self.lease.more((block.buckets as usize - self.all.len()) * size_of::<Kept<R>>())?;
+            let kept = || Kept { total: 0, max_score: 0.0, best: BinaryHeap::new() };
+            self.all.resize_with(block.buckets as usize, kept);
         }
         let Some((first, others)) = self.lanes.split_first() else { return Ok(()) };
         let mut more = 0;
@@ -505,35 +529,39 @@ impl Collector for TopCollector {
             let (doc, score) = (block.docs[at], block.scores.map_or(0.0, |scores| scores[at]));
             kept.total += block.weight(at);
             kept.max_score = kept.max_score.max(score);
-            let rank = first.rank(doc, score);
+            let rank = R::read(first, doc, score);
             let is_full = kept.best.len() >= self.keep;
             if is_full && kept.best.peek().is_none_or(|worst| rank < worst.first) {
                 continue;
             }
             self.rest.clear();
-            self.rest.extend(others.iter().map(|lane| lane.rank(doc, score)));
+            self.rest.extend(others.iter().map(|lane| R::read(lane, doc, score)));
             let mut entry = Entry { first: rank, rest: Vec::new(), doc, score: score.to_bits() };
             if is_full {
                 let Some(mut worst) = kept.best.peek_mut() else { continue };
                 // Of two alike the first stays.
-                if (rank, &self.rest) <= (worst.first, &worst.rest) {
+                if (&entry.first, &self.rest) <= (&worst.first, &worst.rest) {
                     continue;
                 }
+                self.words -= worst.weight();
                 entry.rest = std::mem::take(&mut worst.rest);
-                entry.rest.copy_from_slice(&self.rest);
+                entry.rest.clone_from_slice(&self.rest);
+                self.words += entry.weight();
                 *worst = entry;
             } else {
-                more += size_of::<Entry>() + size_of_val(&self.rest[..]);
+                more += size_of::<Entry<R>>() + size_of_val(&self.rest[..]);
                 entry.rest = self.rest.clone();
+                self.words += entry.weight();
                 kept.best.push(entry);
             }
         }
-        self.lease.more(more)
+        self.lease.more(more)?;
+        self.word_lease.hold(self.words)
     }
 
     fn finish(&mut self, owners: &[u32]) -> Result<Vec<Partial>> {
         let mut out: Vec<Top> = Vec::with_capacity(owners.len());
-        let mut entries: Vec<Entry> = Vec::new();
+        let mut entries: Vec<Entry<R>> = Vec::new();
         for owner in owners {
             let Some(kept) = self.all.get_mut(*owner as usize) else {
                 out.push(Top::default());
@@ -555,10 +583,11 @@ impl Collector for TopCollector {
         // All at once, column by column.
         self.lanes.iter().for_each(Lane::rest);
         for (at, lane) in self.lanes.iter().enumerate().filter(|_| self.shows_sort) {
-            let rank = |entry: &Entry| if at == 0 { entry.first } else { entry.rest[at - 1] };
-            let ranks: Vec<i128> = entries.iter().map(rank).collect();
+            let rank =
+                |entry: &Entry<R>| if at == 0 { entry.first.clone() } else { entry.rest[at - 1].clone() };
+            let ranks: Vec<R> = entries.iter().map(rank).collect();
             let found = out.iter_mut().flat_map(|top| &mut top.found);
-            found.zip(lane.values_of(&ranks)?).for_each(|(found, value)| found.sort.push(value));
+            found.zip(R::values(lane, &ranks)?).for_each(|(found, value)| found.sort.push(value));
         }
         let docs: Vec<u32> = entries.iter().map(|entry| entry.doc).collect();
         for metric in &self.metrics {

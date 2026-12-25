@@ -371,6 +371,16 @@ impl Node {
                 _ => {}
             }
         }
+        // What was left for a task that ended at that moment. It was running
+        // when that was written, so if it is not now it never will be.
+        for place in [CANCEL, SPEED] {
+            for object in self.storage.list(place.trim_end_matches('/'), None).await? {
+                let Some(name) = object.path.strip_prefix(place) else { continue };
+                if self.look::<Record>(RUNNING, name).await?.is_none() {
+                    self.storage.delete(&object.path).await?;
+                }
+            }
+        }
         // Their names begin with the time, so the oldest come first.
         let ended = self.storage.list(ENDED.trim_end_matches('/'), None).await?;
         let too_many = ended.len().saturating_sub(most);
@@ -430,7 +440,15 @@ mod tests {
             let found = futures::future::join_all(ids.iter().map(|id| node.find_task(id))).await;
             found.into_iter().filter(|found| found.as_ref().unwrap().is_some()).count()
         };
+        // The first ended just when others wanted something of it.
+        for place in [CANCEL, SPEED] {
+            let key = format!("{place}{}", ids[0].name().unwrap());
+            node.storage.put(&key, "{}".into()).await.unwrap();
+        }
         node.sweep_tasks_at(now_ms(), 2).await.unwrap();
+        for place in [CANCEL, SPEED] {
+            assert!(node.storage.list(place.trim_end_matches('/'), None).await.unwrap().is_empty());
+        }
         assert_eq!((kept().await, node.find_task(&ids[0]).await.unwrap().is_none()), (2, true));
         node.sweep_tasks_at(now_ms() + 8 * 86_400_000, 2).await.unwrap();
         assert_eq!((kept().await, node.storage.list("system/tasks", None).await.unwrap().len()), (0, 0));

@@ -7,9 +7,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use ruskdb_common::{Error, FieldType, Kind, Problem};
-use ruskdb_script::{Column, FieldKind, Host, Refusal, Values};
+use ruskdb_script::{Column, FieldKind, Host, Refusal, Script, Values};
 use ruskdb_split::{
-    DocMapper, ID_FIELD, IGNORED_FIELD, MappedField, ROUTING_FIELD, Scalar, ip_text, read_error, to_half,
+    DocMapper, DocNumbers, ID_FIELD, IGNORED_FIELD, MappedField, ROUTING_FIELD, Scalar, SegmentNumbers,
+    ip_text, read_error, to_half,
 };
 use serde_json::Value;
 use tantivy::columnar::StrColumn;
@@ -17,7 +18,8 @@ use tantivy::schema::Value as _;
 use tantivy::store::StoreReader;
 use tantivy::{DateTime, DocId, SegmentReader, TantivyDocument};
 
-use super::computed::{Chain, Reader};
+use super::computed::{Chain, MAX_CHAIN, Reader};
+use super::numbers::{Numbers, SEQ_NO, VERSION};
 use crate::fetch::{Held as Stored, Values as Opened, stored_values};
 use crate::query::mishap::Mishap;
 use crate::ranking::Held;
@@ -33,9 +35,35 @@ const MAX_WORD_LEN: usize = 256;
 pub(crate) struct Fields {
     pub mapper: Arc<DocMapper>,
     pub index: Arc<str>,
+    pub numbers: Numbers,
 }
 
 impl Fields {
+    pub fn new(mapper: Arc<DocMapper>, index: Arc<str>) -> Self {
+        Self { mapper, index, numbers: Numbers::default() }
+    }
+
+    /// Says what a script will need, by the names that are written in it.
+    pub(super) fn announce(&self, script: &Script, mishap: &Mishap) {
+        mishap.expect_scripts();
+        if self.leads_to_numbers(script, MAX_CHAIN) {
+            mishap.expect_numbers();
+        }
+    }
+
+    fn leads_to_numbers(&self, script: &Script, depth: usize) -> bool {
+        // Not only names of fields count: `randomScore(1, '_seq_no')`.
+        if [VERSION, SEQ_NO].iter().any(|name| script.source().contains(name)) {
+            return true;
+        }
+        depth > 0
+            && script.fields().any(|name| {
+                let runtime = self.mapper.mapped(name).and_then(|field| field.runtime.as_ref());
+                let inner = runtime.and_then(|runtime| runtime.script.as_ref());
+                inner.is_some_and(|inner| self.leads_to_numbers(&inner.script, depth - 1))
+            })
+    }
+
     /// How a field is held and what scripts take it for, or why its values
     /// cannot be read document by document.
     fn find(&self, name: &str) -> Result<Option<(Held, FieldKind)>, String> {
@@ -51,14 +79,15 @@ impl Fields {
             ROUTING_FIELD | "_source" | "_field_names" => {
                 return Err(format!("Fielddata is not supported on field [{name}] of type [{name}]"));
             }
-            "_seq_no" | "_version" | "_primary_term" => {
-                return Err(format!("the field [{name}] cannot be read by scripts yet"));
-            }
+            VERSION | SEQ_NO => return Ok(Some((Held::Long, FieldKind::Long))),
             _ => {}
         }
         let Some(field) = self.mapper.mapped(name) else { return Ok(None) };
         match Held::of(field.kind).filter(|_| field.fast) {
-            Some(held) => Ok(Some((held, kind_of(field)))),
+            Some(held) => match kind_of(field) {
+                Some(kind) => Ok(Some((held, kind))),
+                None => Err(format!("the range field [{name}] cannot be read by scripts yet")),
+            },
             None if field.field_type == FieldType::Text => Err(format!(
                 "Fielddata is disabled on [{name}] in [{}]. Text fields are not optimised for operations that \
                  require per-document field data like aggregations and sorting, so these operations are disabled \
@@ -76,8 +105,8 @@ impl Fields {
     }
 }
 
-fn kind_of(field: &MappedField) -> FieldKind {
-    match field.kind {
+fn kind_of(field: &MappedField) -> Option<FieldKind> {
+    Some(match field.kind {
         Kind::Integer | Kind::TokenCount => FieldKind::Integer,
         Kind::Short => FieldKind::Short,
         Kind::Byte => FieldKind::Byte,
@@ -94,8 +123,9 @@ fn kind_of(field: &MappedField) -> FieldKind {
             FieldType::Ip => FieldKind::Ip,
             FieldType::Binary => FieldKind::Binary,
             FieldType::Text | FieldType::Keyword => FieldKind::Keyword,
+            FieldType::Range => return None,
         },
-    }
+    })
 }
 
 /// A field a script has named.
@@ -108,6 +138,7 @@ struct Named {
     words: RefCell<HashMap<u64, Rc<str>>>,
     /// Makes the values if they are in no column.
     computed: Option<RefCell<Reader>>,
+    numbers: Option<SegmentNumbers>,
 }
 
 pub(super) struct Documents {
@@ -162,6 +193,8 @@ fn push(value: &Scalar, out: &mut Values) {
         Scalar::Date(nanos) => out.push_long(nanos.div_euclid(1_000_000)),
         Scalar::Ip(ip) => out.push_str(&ip_text(*ip)),
         Scalar::Binary(bytes) => out.push_bytes(bytes),
+        // No runtime field has them.
+        Scalar::Range(_) => {}
     }
 }
 
@@ -209,7 +242,18 @@ impl Documents {
             return Ok(None);
         }
         let chain = self.chain.to(name)?;
-        Ok(Some(RefCell::new(Reader::new(&self.fields, field, segment, &self.mishap, chain))))
+        Ok(Some(RefCell::new(Reader::new(&self.fields, field, segment, &self.mishap, chain, true))))
+    }
+
+    /// Where the version or the sequence number of a document is found.
+    fn numbers(&self, name: &str) -> Result<Option<SegmentNumbers>, String> {
+        let Some(segment) = self.segment.as_ref().filter(|_| [VERSION, SEQ_NO].contains(&name)) else {
+            return Ok(None);
+        };
+        let numbers = self.fields.numbers.of(segment).ok_or_else(|| {
+            format!("the field [{name}] can only be read by scripts that have its name written in them")
+        })?;
+        numbers.of(segment).map(Some).map_err(|error| self.unreadable(error))
     }
 
     fn document(&self, doc: DocId) -> Result<Option<TantivyDocument>, String> {
@@ -250,9 +294,9 @@ impl Host for Documents {
             return Ok(Some(Column { id, kind: all[id].kind }));
         }
         let Some((held, kind)) = self.fields.find(name)? else { return Ok(None) };
-        let computed = self.computed(name)?;
+        let (computed, numbers) = (self.computed(name)?, self.numbers(name)?);
         let (column, words) = (OnceCell::new(), RefCell::default());
-        all.push(Rc::new(Named { name: name.into(), held, kind, column, words, computed }));
+        all.push(Rc::new(Named { name: name.into(), held, kind, column, words, computed, numbers }));
         Ok(Some(Column { id: all.len() - 1, kind }))
     }
 
@@ -268,8 +312,13 @@ impl Host for Documents {
             values.unwrap_or_else(over)?.iter().for_each(|value| push(value, out));
             return Ok(());
         }
+        if let Some(numbers) = &named.numbers {
+            let DocNumbers { version, seq_no } = numbers.get(doc);
+            out.push_long(if &*named.name == VERSION { version } else { seq_no } as i64);
+            return Ok(());
+        }
         match self.opened(&named)? {
-            Opened::None => {}
+            Opened::None | Opened::Spans(_) => {}
             Opened::Long(column) => each(column.values_for_doc(doc), |n| out.push_long(n), Ord::cmp),
             Opened::Unsigned(column) => {
                 each(column.values_for_doc(doc), |n| out.push_long(n as i64), Ord::cmp)
@@ -343,11 +392,12 @@ impl Host for Documents {
         Ok(Some(Cow::Owned(source.to_owned())))
     }
 
-    /// As Java hashes the name of an index and the number of a shard.
+    /// As Java hashes the name of an index, with room for the number of a
+    /// shard, which is always 0.
     fn salt(&self) -> i32 {
         let units = self.fields.index.encode_utf16();
         let name = units.fold(0i32, |hash, unit| hash.wrapping_mul(31).wrapping_add(i32::from(unit)));
-        name.wrapping_add(31).wrapping_mul(31)
+        name << 10
     }
 
     /// Only for telling documents of different segments apart, so any number

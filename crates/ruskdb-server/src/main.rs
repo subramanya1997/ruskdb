@@ -197,11 +197,31 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
         "ruskdb listening"
     );
     axum::serve(listener, api::router(node.clone()))
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
+        .with_graceful_shutdown({
+            let node = node.clone();
+            async move {
+                told_to_stop().await;
+                // Requests that wait for a task would hold up everything.
+                node.stop_tasks();
+            }
         })
         .await?;
     tracing::info!("shutting down, flushing pending writes");
     node.shutdown().await;
     Ok(())
+}
+
+/// Returns when somebody at the keyboard, or whatever supervises the process,
+/// wants it to end.
+async fn told_to_stop() {
+    let interrupted = tokio::signal::ctrl_c();
+    #[cfg(unix)]
+    if let Ok(mut terminated) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        tokio::select! {
+            _ = interrupted => {}
+            _ = terminated.recv() => {}
+        }
+        return;
+    }
+    let _ = interrupted.await;
 }

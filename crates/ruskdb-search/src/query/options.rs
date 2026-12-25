@@ -34,7 +34,13 @@ pub(crate) fn unfit(reason: impl Into<String>) -> Error {
 
 /// The query cannot be made for this index.
 pub(crate) fn failed_to_create(why: impl std::fmt::Display) -> Error {
-    unfit(format!("failed to create query: {why}"))
+    uncreated(Problem::bad("illegal_argument_exception", why.to_string()))
+}
+
+/// The same because of an error that has a kind of its own.
+pub(crate) fn uncreated(why: Problem) -> Error {
+    let reason = format!("failed to create query: {}", why.reason);
+    on_shard(Problem::bad("query_shard_exception", reason).because(why))
 }
 
 fn not_a_number(text: &str) -> Error {

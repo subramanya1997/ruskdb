@@ -102,6 +102,7 @@ classes! {
     ITERATOR "java.util.Iterator":;
     LIST_ITERATOR "java.util.ListIterator": ITERATOR;
     PRIMITIVE_ITERATOR "java.util.PrimitiveIterator": ITERATOR;
+    SPLITERATOR "java.util.Spliterator":;
     COLLECTION "java.util.Collection": ITERABLE;
     LIST "java.util.List": COLLECTION;
     QUEUE "java.util.Queue": COLLECTION;
@@ -383,6 +384,7 @@ const INTERFACES: &[ClassId] = &[
     ITERATOR,
     LIST_ITERATOR,
     PRIMITIVE_ITERATOR,
+    SPLITERATOR,
     COLLECTION,
     LIST,
     QUEUE,

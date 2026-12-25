@@ -155,7 +155,9 @@ Goal: filtered approximate nearest-neighbour search with a cold query in single-
 - [x] `GET /{index}/_doc/{id}`, `/{index}/_source/{id}`, `_mget`
 - [x] Delete by `_id`, alone and in `_bulk`
 - [x] `_update` with a partial document and upserts, alone and in `_bulk`, safe against concurrent writers
-- [ ] `_delete_by_query`
+- [x] `_delete_by_query`, `_update_by_query` and `_reindex`, with scripts, slices and throttling
+- [x] `_tasks`: list, wait for and cancel what runs in the background, through any node
+- [ ] Pipelines in `_update_by_query` and `_reindex`
 - [ ] `_version`, `_seq_no` and conditional writes
 - [ ] WAL objects: one per node per interval shared by all indexes; ack after one PUT; crash recovery by replay
 - [ ] Queries read the unindexed WAL tail, so splits can be cut every 10-60 s
@@ -177,7 +179,7 @@ Goal: filtered approximate nearest-neighbour search with a cold query in single-
 - [x] `_health_report`, `_cluster/allocation/explain`, `_resolve/cluster`
 - [x] `_rollover`, `_clone`, `_shrink`, `_split`
 - [x] `ruskdb-script`: Painless, Lucene expressions and Mustache templates, compared with a real server
-- [x] Scripts in `_update` and `_bulk`, stored scripts
+- [x] Scripts in `_update`, `_update_by_query`, `_reindex` and `_bulk`, stored scripts
 - [x] Scripts in searches: `script` and `script_score` queries, `script_fields`, `_script` sorts, rescoring
 - [ ] Scripts where else Elasticsearch takes them: runtime fields, aggregations, ingest pipelines
 - [x] Data streams, their aliases, settings and mappings, `_rollover`, `_modify`, `_migrate`, `_stats`

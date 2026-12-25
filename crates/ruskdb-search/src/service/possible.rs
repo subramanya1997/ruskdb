@@ -1,7 +1,6 @@
 //! Which indexes can have something for a filter.
 
 use ruskdb_common::Result;
-use ruskdb_split::DocMapper;
 use serde_json::{Map, Value, json};
 
 use super::failures::Stop;
@@ -11,13 +10,12 @@ use crate::request::{RuntimeMappings, SearchRequest, TrackTotal};
 /// The ranges in a filter and how they are combined, with everything else
 /// taken to match: finding out about runtime fields would take a script.
 /// `None` if that leaves nothing to look for.
-fn ranges(dsl: &Value, mapper: &DocMapper) -> Option<Value> {
-    let ranges = |dsl: &Value| ranges(dsl, mapper);
+fn ranges(dsl: &Value, is_made: &dyn Fn(&str) -> bool) -> Option<Value> {
+    let ranges = |dsl: &Value| ranges(dsl, is_made);
     let (kind, body) = dsl.as_object().filter(|dsl| dsl.len() == 1)?.iter().next()?;
     match kind.as_str() {
         "range" => {
-            let is_made = |name: &String| mapper.mapped(name).is_some_and(|field| field.runtime.is_some());
-            let made = body.as_object().is_some_and(|fields| fields.keys().any(is_made));
+            let made = body.as_object().is_some_and(|fields| fields.keys().any(|name| is_made(name)));
             (!made).then(|| dsl.clone())
         }
         "match_none" => Some(dsl.clone()),
@@ -28,11 +26,8 @@ fn ranges(dsl: &Value, mapper: &DocMapper) -> Option<Value> {
                 Some(clause) => vec![clause],
                 None => Vec::new(),
             };
-            let all: Vec<Value> = [clauses("must"), clauses("filter")]
-                .concat()
-                .into_iter()
-                .filter_map(|clause| ranges(clause))
-                .collect();
+            let all: Vec<Value> =
+                [clauses("must"), clauses("filter")].concat().into_iter().filter_map(ranges).collect();
             let should = clauses("should");
             let any: Vec<Value> = should.iter().filter_map(|clause| ranges(clause)).collect();
             // One of them has to match only if nothing else does.
@@ -84,7 +79,9 @@ impl SearchService {
                     continue;
                 }
             }
-            let found = match &ranges(filter, ctx.builder.mapper()) {
+            let mapper = ctx.builder.mapper();
+            let is_made = |name: &str| mapper.mapped(name).is_some_and(|field| field.runtime.is_some());
+            let found = match &ranges(filter, &is_made) {
                 Some(ranges) => {
                     let part = std::slice::from_ref(&part);
                     self.search_in(part, &request(ranges), Moment::begin()).await?.total > 0
@@ -105,6 +102,7 @@ mod tests {
 
     #[test]
     fn only_ranges_count() {
+        let ranges = |dsl: &Value| ranges(dsl, &|name| name == "made");
         let range = json!({ "range": { "t": { "gte": 1 } } });
         let term = json!({ "term": { "a": 1 } });
         assert_eq!(ranges(&range), Some(range.clone()));
@@ -115,6 +113,7 @@ mod tests {
         let either = json!({ "bool": { "should": [range, range] } });
         assert_eq!(ranges(&either), Some(either.clone()));
         assert_eq!(ranges(&json!({ "bool": { "should": [range, term] } })), None);
+        assert_eq!(ranges(&json!({ "range": { "made": { "gte": 1 } } })), None);
         for odd in [json!(null), json!([]), json!({}), json!({ "bool": 1 }), json!({ "constant_score": 7 })] {
             assert_eq!(ranges(&odd), None);
         }

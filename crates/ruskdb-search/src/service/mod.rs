@@ -31,6 +31,7 @@ use tokio::sync::OnceCell;
 
 use crate::aggs;
 use crate::leaf::SplitStats;
+use crate::query::mishap::Mishap;
 use crate::query::{QueryBuilder, changes_with_time};
 use crate::ranking::SortValue;
 use crate::request::{RuntimeMappings, SearchRequest, SourceFilter, StoredFields, TrackTotal};
@@ -561,6 +562,17 @@ impl SearchService {
             .map_err(join_err)?
         };
         opened.get_or_try_init(open).await.cloned()
+    }
+
+    /// Lets scripts read the versions and sequence numbers in a split, if any
+    /// is going to.
+    async fn number_scripts(&self, ctx: &QueryContext, mishap: &Mishap, split: &OpenSplit) -> Result<()> {
+        if mishap.asks_numbers() {
+            let fields = ctx.builder.fields();
+            let numbers = self.numbers(&fields.index, split).await?;
+            fields.numbers.learn(split.searcher.segment_readers(), &numbers);
+        }
+        Ok(())
     }
 
     pub async fn count(&self, scope: impl Into<Scope<'_>>, query: Option<serde_json::Value>) -> Result<u64> {

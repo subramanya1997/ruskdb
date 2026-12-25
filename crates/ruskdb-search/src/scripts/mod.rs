@@ -3,16 +3,18 @@
 
 mod computed;
 mod host;
+mod numbers;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::mem::ManuallyDrop;
 use std::rc::Rc;
 use std::sync::{Arc, Weak};
 
 use ruskdb_common::Problem;
-use ruskdb_script::{Asked, Context, Env, Lang, Script, ScriptError};
+use ruskdb_script::{Asked, Context, Env, Lang, Limits, Script, ScriptError};
 use ruskdb_split::FieldScript;
 use tantivy::index::SegmentId;
 use tantivy::{DocId, SegmentReader};
@@ -35,6 +37,8 @@ struct Inner {
     script: Script,
     /// The runtime field it is for.
     field: Option<Box<str>>,
+    /// Whether its loops may only go on for so long.
+    is_bounded: bool,
     fields: Arc<Fields>,
     mishap: Mishap,
 }
@@ -43,6 +47,14 @@ impl PartialEq for Ready {
     /// Whether they are one and the same.
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for Ready {}
+
+impl Hash for Ready {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        Arc::as_ptr(&self.0).hash(state);
     }
 }
 
@@ -68,8 +80,8 @@ impl Ready {
     ) -> Result<Self, Problem> {
         let script = asked.compile(&occasion.scripts, context)?;
         let (fields, mishap) = (fields.clone(), occasion.mishap.clone());
-        mishap.expect_scripts();
-        let ready = Self(Arc::new(Inner { asked, script, field: None, fields, mishap }));
+        fields.announce(&script, &mishap);
+        let ready = Self(Arc::new(Inner { asked, script, field: None, is_bounded: false, fields, mishap }));
         if ready.script().lang() == Lang::Expression {
             // Names that mean nothing are found before any document is.
             ready.env(None, Chain::default()).link()?;
@@ -77,10 +89,18 @@ impl Ready {
         Ok(ready)
     }
 
-    /// The script of a runtime field, which has been compiled.
-    fn of_field(script: &FieldScript, name: &str, fields: &Arc<Fields>, mishap: &Mishap) -> Self {
+    /// The script of a runtime field, which has been compiled. As in
+    /// Elasticsearch its loops may go on forever only in queries.
+    fn of_field(
+        script: &FieldScript,
+        name: &str,
+        is_bounded: bool,
+        fields: &Arc<Fields>,
+        mishap: &Mishap,
+    ) -> Self {
         let (asked, script, fields) = (script.asked.clone(), script.script.clone(), fields.clone());
-        Self(Arc::new(Inner { asked, script, field: Some(name.into()), fields, mishap: mishap.clone() }))
+        let (field, mishap) = (Some(name.into()), mishap.clone());
+        Self(Arc::new(Inner { asked, script, field, is_bounded, fields, mishap }))
     }
 
     pub fn script(&self) -> &Script {
@@ -92,11 +112,15 @@ impl Ready {
     }
 
     fn env(&self, segment: Option<SegmentReader>, chain: Chain) -> Env {
-        let Inner { asked, script, field, fields, mishap } = &*self.0;
+        let Inner { asked, script, field, is_bounded, fields, mishap } = &*self.0;
         // Filters are the only ones that are not given it.
         let has_source = script.context() != Context::Filter;
         let host = Documents::new(fields.clone(), segment, has_source, mishap.clone(), chain);
-        let mut env = script.env(&asked.params).cancelled_by(mishap.flag());
+        let stop = mishap.clone();
+        let mut env = script.env(&asked.params).stopped_when(move || stop.is_due());
+        if *is_bounded {
+            env = env.with_limits(Limits::default());
+        }
         env.bind(Rc::new(host));
         if let Some(name) = field {
             env.name_field(name);
@@ -177,8 +201,12 @@ impl Run {
         doc: DocId,
         run: impl FnOnce(&mut Env) -> Result<T, Box<ScriptError>>,
     ) -> Option<T> {
-        let result = self.attempt(doc, run)?;
-        result.map_err(|error| self.ready.mishap().set(Problem::from(error))).ok()
+        let result = self.attempt(doc, run);
+        let result = result?.map_err(|error| self.ready.mishap().set(Problem::from(error))).ok();
+        if result.is_none() {
+            self.ready.mishap().miss(self.segment.segment_id(), doc);
+        }
+        result
     }
 
     /// The same for somebody who does something about an error.

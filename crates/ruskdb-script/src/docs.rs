@@ -303,6 +303,10 @@ impl DocField {
                 Ok(address) => Value::obj(IpAddress(address)),
                 Err(_) => value,
             },
+            FieldKind::Binary => match value.as_obj::<Bytes>() {
+                Some(bytes) => crate::api::buffer(&bytes.0),
+                None => value,
+            },
             _ => value,
         })
     }

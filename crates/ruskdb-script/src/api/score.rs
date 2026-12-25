@@ -470,26 +470,25 @@ fn random(vm: &mut Vm, a: &[Value]) -> Result<Rc<dyn Bound>> {
         Some(host) => host.salt(),
         None => return Err(illegal_argument("index name can not be looked up!")),
     };
-    let seed = mix(a[0].to_i32() as u32 ^ mix(salt as u32));
+    let seed = mix(a[0].to_i32() as u32 ^ salt as u32);
     let field = a.get(1).map(|name| name.as_str().map(Box::from)).transpose()?;
     Ok(Rc::new(Random { seed, field }))
 }
 
 impl Bound for Random {
     fn call(&self, vm: &mut Vm, _: &[Value]) -> Result<f64> {
-        let hash = match &self.field {
+        let text = match &self.field {
             None => {
-                let doc = vm.docs.doc + vm.docs.host().map_or(0, |host| host.first_doc());
-                mix(doc ^ self.seed)
+                let first = vm.docs.host().map_or(0, |host| host.first_doc());
+                first.wrapping_add(vm.docs.doc).to_string()
             }
             Some(name) => {
                 let field = vm.docs.mapped(name)?;
-                let value = field.get(0).ok_or_else(crate::docs::missing)?;
-                murmur(value.to_text()?.as_bytes(), self.seed)
+                field.get(0).ok_or_else(crate::docs::missing)?.to_text()?
             }
         };
         // What a float can hold, below one.
-        Ok((hash >> 8) as f64 / (1 << 24) as f64)
+        Ok((murmur(text.as_bytes(), self.seed) & 0xff_ffff) as f64 / (1 << 24) as f64)
     }
 }
 

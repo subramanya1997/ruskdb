@@ -20,6 +20,7 @@ use super::options::{
     unreadable,
 };
 use super::pattern::Rewrite;
+use super::ranges::Relation;
 use super::regexp::{self, Flags};
 use super::{Building, QueryBuilder, dates};
 use crate::fuzzy::{MAX_EXPANSIONS, Reach, ScoredFuzzyQuery};
@@ -38,6 +39,8 @@ pub(super) fn scalar_term(field: Field, scalar: Scalar) -> Term {
         Scalar::Date(nanos) => Term::from_field_date(field, DateTime::from_timestamp_nanos(nanos)),
         Scalar::Ip(ip) => Term::from_field_ip_addr(field, ip),
         Scalar::Binary(bytes) => Term::from_field_bytes(field, &bytes),
+        // Ranges are looked up in their columns, see `ranges`.
+        Scalar::Range(span) => Term::from_field_i64(field, span.from as i64),
     }
 }
 
@@ -57,7 +60,7 @@ pub(super) fn is_network(value: &Value) -> bool {
 }
 
 /// The error for a value that a field of this type cannot have.
-fn cannot_have(name: &str, why: String) -> Error {
+pub(super) fn cannot_have(name: &str, why: String) -> Error {
     let cause = Problem::bad("illegal_argument_exception", why.clone());
     let problem = Problem::bad("query_shard_exception", format!("failed to create query: {why}"));
     super::options::on_shard(problem.because(cause).with("field", name))
@@ -107,42 +110,6 @@ impl QueryBuilder {
     pub(super) fn unweighed(&self, query: Box<dyn Query>) -> Box<dyn Query> {
         if self.is_old() || query.is::<EmptyQuery>() { query } else { ConstantQuery::boxed(query, 1.0) }
     }
-
-    /// Documents with any value in a field, or in any field of an object.
-    pub(super) fn exists(&self, name: &str) -> Result<Box<dyn Query>> {
-        if name == ID_FIELD {
-            return Ok(Box::new(AllQuery));
-        }
-        let mut each: Vec<Box<dyn Query>> = Vec::new();
-        if super::NOT_SEARCHED.contains(&name) {
-            self.field(name)?;
-        }
-        if self.mapper.mapped(name).is_none() && self.mapper.field(name).is_some() {
-            each.push(Box::new(ExistsQuery::new(name.to_string(), false)));
-        }
-        for field in self.mapper.within(name) {
-            // Whichever field has the words has the column.
-            let fast = self.mapper.mapped(&field.stored_as).is_some_and(|holder| holder.fast);
-            each.push(match (fast, self.mapper.system_fields()) {
-                (true, _) => Box::new(ExistsQuery::new(field.stored_as.clone(), false)),
-                (false, Some(system)) => {
-                    let listed = Term::from_field_text(system.field_names, &field.stored_as);
-                    CachedTermQuery::boxed(listed, IndexRecordOption::Basic)
-                }
-                (false, None) => {
-                    return Err(Error::invalid(format!(
-                        "[exists] on field [{}] needs an index created by a later version; use a keyword field",
-                        field.name
-                    )));
-                }
-            });
-        }
-        Ok(match each.len() {
-            0 => Box::new(EmptyQuery),
-            1 => self.unweighed(each.pop().expect("length checked")),
-            _ => self.unweighed(Box::new(BooleanQuery::union(each))),
-        })
-    }
 }
 
 impl Building<'_> {
@@ -185,13 +152,19 @@ impl Building<'_> {
     pub(super) fn exact(&self, name: &str, value: &Value) -> Result<Box<dyn Query>> {
         let (field, field_type) = self.index.field(name)?;
         self.searchable(name, "term")?;
-        if let Some(part) = self.index.part(name) {
-            return self.exact_part(name, part, &scalar_text(value)?);
-        }
         if let (FieldType::Ip, Some(text)) = (field_type, value.as_str())
             && let Some((first, last)) = network(text)
         {
             return self.between(name, Bound::Included(&first.into()), Bound::Included(&last.into()));
+        }
+        if let Some(field) = self.computed(name) {
+            return self.computed_term(field, value);
+        }
+        if let Some(part) = self.index.part(name) {
+            return self.exact_part(name, part, &scalar_text(value)?);
+        }
+        if let Some((field, ends)) = self.ends(name) {
+            return Ok(self.index.unweighed(self.spans_with(field, ends, value)?));
         }
         let by_word = self.index.in_dictionary(name)?;
         let term = match (field_type, self.index.mapper.mapped(name)) {
@@ -226,12 +199,65 @@ impl Building<'_> {
         let text = scalar_text(value)?;
         self.whole_words(name, "term")?;
         let matcher = self.compile(states_of(&text), |effort| any_case(&text, effort))?;
+        if let Some(field) = self.computed(name) {
+            return Ok(self.computed_like(field, matcher, text));
+        }
         self.by_pattern(name, field, matcher, Rewrite::Constant)
+    }
+
+    /// Documents with any value in a field, or in any field of an object.
+    pub(super) fn exists(&self, name: &str) -> Result<Box<dyn Query>> {
+        if name == ID_FIELD {
+            return Ok(Box::new(AllQuery));
+        }
+        let mut each: Vec<Box<dyn Query>> = Vec::new();
+        if super::NOT_SEARCHED.contains(&name) {
+            self.index.field(name)?;
+        }
+        if self.index.mapper.mapped(name).is_none() && self.index.mapper.field(name).is_some() {
+            each.push(Box::new(ExistsQuery::new(name.to_string(), false)));
+        }
+        for field in self.index.mapper.within(name) {
+            if let Some(field) = self.computed(&field.name) {
+                each.push(self.computed_anything(field));
+                continue;
+            }
+            // Whichever field has the words has the column.
+            let fast = self.index.mapper.mapped(&field.stored_as).is_some_and(|holder| holder.fast);
+            each.push(match (fast, self.index.mapper.system_fields()) {
+                (true, _) => Box::new(ExistsQuery::new(field.stored_as.clone(), false)),
+                (false, Some(system)) => {
+                    let listed = Term::from_field_text(system.field_names, &field.stored_as);
+                    CachedTermQuery::boxed(listed, IndexRecordOption::Basic)
+                }
+                (false, None) => {
+                    return Err(Error::invalid(format!(
+                        "[exists] on field [{}] needs an index created by a later version; use a keyword field",
+                        field.name
+                    )));
+                }
+            });
+        }
+        Ok(match each.len() {
+            0 => Box::new(EmptyQuery),
+            1 => self.index.unweighed(each.pop().expect("length checked")),
+            _ => self.index.unweighed(Box::new(BooleanQuery::union(each))),
+        })
     }
 
     /// The type of a field as its mapping has it.
     pub(super) fn type_name(&self, name: &str) -> &'static str {
         self.index.mapper.mapped(name).map_or("keyword", |mapped| mapped.reading().kind.name())
+    }
+
+    fn is_computed(&self, name: &str) -> bool {
+        self.index.mapper.mapped(name).is_some_and(|field| field.runtime.is_some())
+    }
+
+    /// The same for an error that says what sort of field it is as well.
+    pub(super) fn told_type(&self, name: &str) -> String {
+        let sort = if self.is_computed(name) { "a runtime field of type" } else { "of type" };
+        format!("{sort} [{}]", self.type_name(name))
     }
 
     /// Values from `lower` to `upper`, on a field that holds no dates.
@@ -257,6 +283,12 @@ impl Building<'_> {
                 [false, true].into_iter().filter(|flag| within.contains(flag)).map(Value::Bool).collect();
             return self.any_of(name, &values);
         }
+        if (lower, upper) == (Bound::Unbounded, Bound::Unbounded) {
+            return self.exists(name);
+        }
+        if let Some(field) = self.computed(name) {
+            return self.computed_between(field, lower, upper);
+        }
         let bound = |bound: Bound<&Value>, is_upper: bool| -> Result<Option<Bound<Term>>> {
             let (value, inclusive) = match bound {
                 Bound::Unbounded => return Ok(Some(Bound::Unbounded)),
@@ -280,7 +312,6 @@ impl Building<'_> {
             Ok(term.map(|term| if inclusive { Bound::Included(term) } else { Bound::Excluded(term) }))
         };
         Ok(match (bound(lower, false)?, bound(upper, true)?) {
-            (Some(Bound::Unbounded), Some(Bound::Unbounded)) => self.index.exists(name)?,
             // The column has whole texts, and words are asked for.
             (Some(lower), Some(upper))
                 if field_type == FieldType::Text && self.index.in_dictionary(name)? =>
@@ -299,14 +330,10 @@ impl Building<'_> {
         };
         let options = Options::of("range", map);
         options.only(&["gte", "gt", "lte", "lt", "format", "time_zone", "relation"])?;
-        match options.text("relation")?.map(|text| text.to_ascii_lowercase()).as_deref() {
-            // A value that is one point lies within what it intersects.
-            None | Some("within" | "intersects") => {}
-            Some("contains" | "disjoint") => {
-                let given = options.text("relation")?.unwrap_or_default();
-                return Err(illegal(format!("[range] query does not support relation [{given}]")));
-            }
-            Some(other) => return Err(illegal(format!("{other} is not a valid relation"))),
+        // A value that is one point lies within what it intersects.
+        if Relation::parse(&options)? == Relation::Contains && self.ends(name).is_none() {
+            let given = options.text("relation")?.unwrap_or_default();
+            return Err(illegal(format!("[range] query does not support relation [{given}]")));
         }
         let query = self.lenient_field(name, || self.range_of(name, &options))?;
         self.finish(&options, query)
@@ -314,6 +341,9 @@ impl Building<'_> {
 
     pub(super) fn range_of(&self, name: &str, options: &Options<'_>) -> Result<Box<dyn Query>> {
         let (field, field_type) = self.index.field(name)?;
+        if let Some((field, ends)) = self.ends(name) {
+            return Ok(self.index.unweighed(self.spans(field, ends, options, Relation::parse(options)?)?));
+        }
         self.searchable(name, "range")?;
         self.whole_words(name, "range")?;
         let mapped = self.index.mapper.mapped(name);
@@ -321,7 +351,10 @@ impl Building<'_> {
             self.index.in_dictionary(name)?;
             let (lower, upper) = dates::range(mapped, options, self.now, self.index.is_old())?;
             if (&lower, &upper) == (&Bound::Unbounded, &Bound::Unbounded) {
-                return self.index.exists(name);
+                return self.exists(name);
+            }
+            if let Some(field) = self.computed(name) {
+                return Ok(self.computed_within(field, lower.map(Scalar::Date), upper.map(Scalar::Date)));
             }
             let term = |nanos| Term::from_field_date(field, DateTime::from_timestamp_nanos(nanos));
             return Ok(self.index.unweighed(Box::new(RangeQuery::new(lower.map(term), upper.map(term)))));
@@ -351,11 +384,11 @@ impl Building<'_> {
             let mut each = Vec::new();
             for (field, boost) in self.index.expand_fields(Some(&Value::String(name)))? {
                 let _ = boost;
-                each.push(self.index.exists(&field)?);
+                each.push(self.exists(&field)?);
             }
             self.index.unweighed(union(each))
         } else {
-            self.index.exists(&name)?
+            self.exists(&name)?
         };
         self.finish(&options, query)
     }
@@ -416,7 +449,11 @@ impl Building<'_> {
             )));
         }
         self.searchable(name, "term")?;
+        if let Some(field) = self.computed(name).filter(|_| !values.iter().any(is_network)) {
+            return self.computed_terms(field, values);
+        }
         if self.index.part(name).is_some()
+            || self.ends(name).is_some()
             || !self.index.in_dictionary(name)?
             || values.iter().any(is_network)
         {
@@ -431,10 +468,13 @@ impl Building<'_> {
     fn of_words(&self, name: &str, clause: &str, kinds: &str) -> Result<Field> {
         match self.index.field(name)? {
             (field, FieldType::Text | FieldType::Keyword) => Ok(field),
-            _ => Err(unfit(format!(
-                "Can only use {clause} queries on {kinds} fields - not on [{name}] which is of type [{}]",
-                self.type_name(name)
-            ))),
+            _ => {
+                let why = format!(
+                    "Can only use {clause} queries on {kinds} fields - not on [{name}] which is {}",
+                    self.told_type(name)
+                );
+                Err(if self.is_computed(name) { failed_to_create(why) } else { unfit(why) })
+            }
         }
     }
 
@@ -508,6 +548,9 @@ impl Building<'_> {
     ) -> Result<Box<dyn Query>> {
         let field = self.index.field(name)?.0;
         let matcher = self.compile(states_of(text), |effort| prefix(text, any_case, effort))?;
+        if let Some(field) = self.computed(name) {
+            return Ok(self.computed_like(field, matcher, format!("{text}*")));
+        }
         self.by_pattern(name, field, matcher, rewrite)
     }
 
@@ -538,6 +581,9 @@ impl Building<'_> {
         // it can be told which are part of it.
         let pattern = self.outside_of_operators(name, &pattern)?;
         let matcher = self.compile(DEFAULT_STATES, |effort| wildcard(&pattern, any_case, effort))?;
+        if let Some(field) = self.computed(name) {
+            return Ok(self.computed_like(field, matcher, pattern));
+        }
         self.by_pattern(name, field, matcher, rewrite)
     }
 
@@ -617,6 +663,9 @@ impl Building<'_> {
         let field = self.of_words(name, "regexp", "keyword and text")?;
         self.whole_words(name, "regexp")?;
         let matcher = self.expression(pattern, flags, any_case, states)?;
+        if let Some(field) = self.computed(name) {
+            return Ok(self.computed_like(field, matcher, format!("/{pattern}/")));
+        }
         self.by_pattern(name, field, matcher, rewrite)
     }
 
@@ -631,7 +680,7 @@ impl Building<'_> {
         let rewrite = Rewrite::parse(options.text("rewrite")?)?;
         let query = self.lenient_field(name, || {
             let field = match self.of_words(name, "fuzzy", "keyword and text") {
-                Err(Error::Problem(problem)) if problem.cause.is_some() => {
+                Err(Error::Problem(problem)) if problem.cause.is_some() && !self.is_computed(name) => {
                     let why = problem.cause.expect("just checked").reason;
                     return Err(failed_to_create(why));
                 }
@@ -640,6 +689,9 @@ impl Building<'_> {
             self.whole_words(name, "fuzzy")?;
             let text = self.as_indexed(name, scalar_text(value)?)?;
             let reach = Reach { same, expansions, swaps, ..Reach::edits(fuzziness.edits(&text)) };
+            if let Some(field) = self.computed(name) {
+                return Ok(self.computed_near(field, text, reach));
+            }
             let near = ScoredFuzzyQuery::new(Term::from_field_text(field, &text), reach);
             Ok(match rewrite {
                 Some(Rewrite::Constant | Rewrite::ConstantFew | Rewrite::TopConstant(_)) => {

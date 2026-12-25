@@ -24,6 +24,13 @@ use crate::top::{self, Candidate};
 /// A hit of the page: the index it is in, its split there, and the rest.
 type Placed = (usize, (usize, Candidate));
 
+/// What the indexes have found, and which of them failed. Or the response,
+/// if one could give it at once.
+enum All {
+    Done(Box<SearchResponse>),
+    Gathered(Vec<Gathered>, Vec<FailedShard>),
+}
+
 impl SearchService {
     /// Searches indexes in the state given.
     pub(super) async fn search_in(
@@ -48,6 +55,24 @@ impl SearchService {
             return self.search_in_turn(parts, request, moment).await;
         }
         let request = &*self.comparable(parts, request, moment).await?;
+        let (found, failures) = match self.gather_all(parts, request, aggs, moment).await? {
+            All::Done(response) => return Ok(*response),
+            All::Gathered(found, failures) => (found, failures),
+        };
+        let mut response = self.finish(parts, found, request, aggs, moment).await?;
+        response.failures.extend(failures);
+        response.took = moment.started.elapsed();
+        Ok(response)
+    }
+
+    /// Has each index search on its own, and tells which could not.
+    async fn gather_all(
+        &self,
+        parts: &[Part],
+        request: &SearchRequest,
+        aggs: Option<&Arc<aggs::Request>>,
+        moment: Moment<'_>,
+    ) -> Result<All> {
         let single = parts.len() == 1;
         let numbered = parts.iter().enumerate();
         let searches =
@@ -55,14 +80,38 @@ impl SearchService {
         let (mut found, mut failures) = (Vec::with_capacity(parts.len()), Vec::new());
         for (outcome, part) in futures::future::join_all(searches).await.into_iter().zip(parts) {
             if let Some(response) = sort_out(outcome, part, request, &mut found, &mut failures)? {
-                return Ok(response);
+                return Ok(All::Done(response));
             }
         }
         failures::check(&failures, parts.len(), request.all_or_nothing)?;
-        let mut response = self.finish(parts, found, request, aggs, moment).await?;
-        response.failures.extend(failures);
-        response.took = moment.started.elapsed();
-        Ok(response)
+        Ok(All::Gathered(found, failures))
+    }
+
+    /// Makes the searches that aggregations need before they can be
+    /// finished.
+    async fn compare(
+        &self,
+        parts: &[Part],
+        request: &SearchRequest,
+        lookups: Vec<aggs::Lookup>,
+        moment: Moment<'_>,
+    ) -> Result<aggs::Comparison> {
+        let mut comparison = aggs::Comparison::default();
+        for lookup in lookups {
+            let search = SearchRequest {
+                size: 0,
+                query: lookup.query.clone(),
+                timeout: request.timeout,
+                all_or_nothing: request.all_or_nothing,
+                ..SearchRequest::default()
+            };
+            let searching =
+                self.gather_all(parts, &search, Some(&lookup.request), Moment { after: None, ..moment });
+            if let All::Gathered(found, _) = Box::pin(searching).await? {
+                comparison.add(&lookup, found.into_iter().map(|found| found.parts).collect())?;
+            }
+        }
+        Ok(comparison)
     }
 
     /// The request with whole numbers of one index and fractions of another
@@ -134,7 +183,7 @@ impl SearchService {
             }
             let outcome = self.gather((number, part), request, None, false, moment).await;
             if let Some(response) = sort_out(outcome, part, request, &mut found, &mut failures)? {
-                return Ok(response);
+                return Ok(*response);
             }
         }
         failures::check(&failures, parts.len(), request.all_or_nothing)?;
@@ -242,7 +291,9 @@ impl SearchService {
         if let Some(aggs) = aggs {
             let bound: Vec<&aggs::Bound> =
                 gathered.iter().filter_map(|found| found.aggs.as_deref()).collect();
-            let mut answers = aggs.finish(aggs.merge(contributed)?, &bound)?;
+            let merged = aggs.merge(contributed)?;
+            let comparison = self.compare(parts, request, aggs.lookups(&merged)?, moment).await?;
+            let mut answers = aggs.finish(merged, &bound, &comparison)?;
             self.fetch_for(&mut answers, &gathered).await?;
             if let Some((_, failure)) = failed_since(&gathered, parts).into_iter().next() {
                 failures::check(&[failure], 1, true)?;
@@ -274,6 +325,7 @@ impl SearchService {
             let place = (*at, *split);
             async move {
                 let open = found.splits[split].clone();
+                self.number_scripts(fetcher.ctx(), &found.work.0, &open).await?;
                 // Read once for each split, and kept.
                 let numbers = match fetcher.needs_numbers() {
                     true => {
@@ -307,24 +359,35 @@ impl SearchService {
             };
             return self.compute(load).await?;
         }
-        // One task per document: each load is an independent read from the
-        // split, so on a cold cache they wait on the bucket concurrently
-        // instead of one after another.
+        // Each load is an independent read from the split, so on a cold cache
+        // they wait on the bucket concurrently instead of one after another,
+        // as many as may. Of a larger page, documents near each other share a
+        // task. They finish in any order, and a page has no gaps: it ends at
+        // the first that found no room, even if later ones did. After a very
+        // large source that may leave a single hit, which is enough to go on
+        // from.
+        let mut order: Vec<usize> = (0..targets.len()).collect();
+        order.sort_unstable_by_key(|at| (targets[*at].place, targets[*at].hit.doc));
+        let share = targets.len().div_ceil(self.inner.config.max_remote_fetches.max(1));
         let (targets, room) = (Arc::new(targets), Arc::new(room));
-        let fetches = (0..targets.len()).map(|at| {
-            let (targets, room) = (targets.clone(), room.clone());
+        let fetches = order.chunks(share).map(|some| {
+            let (targets, room, some) = (targets.clone(), room.clone(), some.to_vec());
             async move {
                 let turn = self.remote_turn().await?;
                 tokio::task::spawn_blocking(move || {
                     let _turn = turn;
-                    room.load(&targets[at], at == 0, &mut Opened::default())
+                    let mut opened = Opened::default();
+                    let load = |at: usize| Ok((at, room.load(&targets[at], at == 0, &mut opened)?));
+                    some.into_iter().map(load).collect::<Result<Vec<_>>>()
                 })
                 .await
                 .map_err(join_err)?
             }
         });
         let hits = futures::future::try_join_all(fetches).await?;
-        let hits = hits.into_iter().map_while(|hit| hit).collect();
+        let mut hits: Vec<_> = hits.into_iter().flatten().collect();
+        hits.sort_unstable_by_key(|(at, _)| *at);
+        let hits = hits.into_iter().map_while(|(_, hit)| hit).collect();
         if !accounts {
             return Ok(hits);
         }
@@ -402,9 +465,9 @@ fn sort_out(
     request: &SearchRequest,
     found: &mut Vec<Gathered>,
     failures: &mut Vec<FailedShard>,
-) -> Result<Option<SearchResponse>> {
+) -> Result<Option<Box<SearchResponse>>> {
     match outcome {
-        Ok(Outcome::Done(response)) => return Ok(Some(*response)),
+        Ok(Outcome::Done(response)) => return Ok(Some(response)),
         Ok(Outcome::Gathered(gathered)) => {
             if gathered.timed_out && request.all_or_nothing {
                 let late = Problem::new(429, "search_timeout_exception", "Time exceeded");
