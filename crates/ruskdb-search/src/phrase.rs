@@ -33,6 +33,11 @@ impl PrunedPhraseQuery {
         Self { terms, inner }
     }
 
+    /// The words and how far into the phrase they stand.
+    pub(crate) fn terms(&self) -> &[(usize, Term)] {
+        &self.terms
+    }
+
     pub(crate) fn phrase(&self) -> &PhraseQuery {
         &self.inner
     }

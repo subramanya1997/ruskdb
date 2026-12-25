@@ -5,7 +5,7 @@ use std::sync::Arc;
 use ruskdb_common::{Error, Problem, Result};
 use serde_json::Value;
 use tantivy::query::{
-    AllQuery, BooleanQuery, DisjunctionMaxQuery, EmptyQuery, EnableScoring, Explanation, Occur, Query,
+    AllQuery, BooleanQuery, EmptyQuery, EnableScoring, Explanation, Occur, Query,
     Scorer, Weight,
 };
 use tantivy::{DocId, DocSet, Score, SegmentReader, Term};
@@ -13,6 +13,7 @@ use tantivy::{DocId, DocSet, Score, SegmentReader, Term};
 use super::Building;
 use super::constant::{ConstantQuery, everything_scored, unscored};
 use super::options::{Minimum, ON_SHARDS, Options, token, unreadable};
+use super::telling::BestOf;
 
 impl Building<'_> {
     /// The clause in `body` under `key`, if there is one.
@@ -46,7 +47,7 @@ impl Building<'_> {
             return Err(unreadable("[dis_max] requires 'queries' field with at least one clause"));
         }
         let tie_breaker = options.float("tie_breaker")?.unwrap_or(0.0);
-        self.finish(&options, Box::new(DisjunctionMaxQuery::with_tie_breaker(queries, tie_breaker)))
+        self.finish(&options, BestOf::boxed(queries, tie_breaker))
     }
 
     pub(super) fn boosting(&self, body: &Value) -> Result<Box<dyn Query>> {
@@ -163,8 +164,8 @@ fn in_field(key: &str, error: Error) -> Error {
 /// `positive`, with the scores of documents that match `negative` as well
 /// multiplied by `factor`.
 #[derive(Debug, Clone)]
-struct DemotingQuery {
-    positive: Arc<dyn Query>,
+pub(super) struct DemotingQuery {
+    pub positive: Arc<dyn Query>,
     negative: Arc<dyn Query>,
     factor: Score,
 }

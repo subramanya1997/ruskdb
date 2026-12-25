@@ -7,7 +7,7 @@ use ruskdb_common::{Error, FieldType, Part, Problem, Result};
 use serde_json::Value;
 use tantivy::Term;
 use tantivy::query::{
-    AllQuery, BooleanQuery, BoostQuery, DisjunctionMaxQuery, EmptyQuery, FuzzyTermQuery, Occur,
+    AllQuery, BooleanQuery, EmptyQuery, Occur,
     PhrasePrefixQuery, PhraseQuery, Query, QueryParser,
 };
 use tantivy::schema::{Field, IndexRecordOption};
@@ -26,6 +26,7 @@ use super::positions::{PositionalQuery, TooMany, Wanted};
 use super::same_word::SameWordQuery;
 use super::similarity::FieldQuery;
 use super::steps::{Finder, side_by_side, steps, written_out};
+use super::telling::{BegunQuery, BestOf, Boosted};
 use super::term_level::{reach_options, union};
 use crate::fuzzy::{Reach, ScoredFuzzyQuery};
 use crate::limits::parse_query_string;
@@ -341,7 +342,7 @@ impl Building<'_> {
         }
         let mut all: Vec<(Occur, Box<dyn Query>)> = vec![(Occur::Must, query)];
         all.extend(adjacent.into_iter().map(|phrase| {
-            (Occur::Should, Box::new(BoostQuery::new(phrase, ADJACENT_WORDS_BOOST)) as Box<dyn Query>)
+            (Occur::Should, Boosted::boxed(phrase, ADJACENT_WORDS_BOOST))
         }));
         Ok(Box::new(BooleanQuery::new(all)))
     }
@@ -635,7 +636,7 @@ impl Building<'_> {
         }
         Ok(match terms.len() {
             0 => self.nothing_typed(all_if_empty),
-            1 => Box::new(FuzzyTermQuery::new_prefix(terms.pop().expect("length checked").1, 0, true)),
+            1 => BegunQuery::boxed(terms.pop().expect("length checked").1, 0),
             _ => {
                 let mut query = PhrasePrefixQuery::new_with_offset(terms);
                 query.set_max_expansions(expansions);
@@ -693,16 +694,15 @@ impl Building<'_> {
                 _ => self.match_field(name, value, &matching),
             };
             let lenient = matching.lenient && (asked || !lacks_positions(&query));
-            queries.push(boosted(or_nothing(lenient, query)?, *boost));
+            let query = self.on(name, || None, or_nothing(lenient, query)?);
+            queries.push(boosted(query, *boost));
         }
         queries.retain(|query| !query.is::<EmptyQuery>());
         let summed = matches!(kind.as_str(), "most_fields" | "cross_fields" | "bool_prefix");
         let query = match (queries.len(), tie_breaker) {
             (0 | 1, _) => union(queries),
             (_, None) if summed => union(queries),
-            (_, tie_breaker) => {
-                Box::new(DisjunctionMaxQuery::with_tie_breaker(queries, tie_breaker.unwrap_or(0.0)))
-            }
+            (_, tie_breaker) => BestOf::boxed(queries, tie_breaker.unwrap_or(0.0)),
         };
         self.finish(&options, query)
     }

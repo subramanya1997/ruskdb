@@ -19,8 +19,10 @@ mod positions;
 pub(crate) mod regexp;
 pub(crate) mod same_word;
 pub(crate) mod similarity;
+pub(crate) mod sought;
 mod steps;
 mod stretches;
+pub(crate) mod telling;
 mod term_level;
 
 use std::cell::{Cell, RefCell};
@@ -40,6 +42,8 @@ use self::kinds::is_searched_by_pattern;
 pub(crate) use self::options::{Fuzziness, ON_SHARDS, scalar_text};
 use self::options::{Options, illegal, not_yet, token, unfit, unreadable};
 use self::pattern::boosted;
+use self::positions::Wanted;
+use self::telling::Named;
 
 /// Clauses in all of a query, and words a pattern may stand for where each
 /// is looked up on its own. Elasticsearch's limit depends on its memory.
@@ -472,9 +476,19 @@ impl QueryBuilder {
 
     /// The same if it is `now`, in nanoseconds since the epoch.
     pub fn build_at(&self, dsl: &Value, now: i128) -> Result<Built> {
+        self.build_for(dsl, now, false)
+    }
+
+    /// The same query in a form that [`Sought`] can be made of.
+    pub(crate) fn build_to_mark(&self, dsl: &Value, now: i128) -> Result<Box<dyn Query>> {
+        self.build_for(dsl, now, true).map(|built| built.query)
+    }
+
+    fn build_for(&self, dsl: &Value, now: i128, tells_fields: bool) -> Result<Built> {
         let building = Building {
             index: self,
             now,
+            tells_fields,
             patterns: Cell::new(MAX_PATTERN_EFFORT),
             clauses: Cell::new(0),
             depth: Cell::new(0),
@@ -569,6 +583,8 @@ pub fn changes_with_time(request: &Value) -> bool {
 struct Building<'a> {
     index: &'a QueryBuilder,
     now: i128,
+    /// Whether clauses are to tell which field they are on.
+    tells_fields: bool,
     /// What all patterns together may still cost.
     patterns: Cell<u64>,
     clauses: Cell<usize>,
@@ -706,6 +722,12 @@ impl Building<'_> {
             other if NOT_YET.contains(&other) => Err(not_yet(format!("query [{other}]"))),
             other => Err(unknown_clause(other)),
         }
+    }
+
+    /// Notes, for those who want to know, that a clause is on field `name`,
+    /// and which words it finds if the query does not tell.
+    fn on(&self, name: &str, words: impl FnOnce() -> Option<Wanted>, query: Box<dyn Query>) -> Box<dyn Query> {
+        if self.tells_fields { Named::boxed(name, words(), query) } else { query }
     }
 
     /// Applies what every clause may have: a boost and a name.

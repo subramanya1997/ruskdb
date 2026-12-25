@@ -92,6 +92,19 @@ impl ScoredFuzzyQuery {
         self.reach.prefix
     }
 
+    /// Whether a word is within reach.
+    pub(crate) fn takes(&self, word: &str) -> bool {
+        let typed = self.term.value().as_str().unwrap_or_default().to_string();
+        if self.reach.prefix {
+            return word.starts_with(&typed);
+        }
+        let (letters, edits) = (typed.chars().count(), usize::from(self.reach.edits));
+        typed == word
+            || (letters.abs_diff(word.chars().count()) <= edits
+                && self.starts_alike(&typed, word)
+                && distance(&typed, word, self.reach.swaps) <= edits)
+    }
+
     /// Words that start with `term`, scored like the words they are.
     pub(crate) fn prefix(term: Term) -> Self {
         Self { term, reach: Reach { prefix: true, ..Reach::edits(0) } }
@@ -301,6 +314,10 @@ impl Blended {
     pub(crate) fn boxed(field: Field, inner: Box<dyn Query>, doc_freq: u64) -> Box<dyn Query> {
         Box::new(Self { inner: inner.into(), field, doc_freq })
     }
+
+    pub(crate) fn inner(&self) -> &dyn Query {
+        &*self.inner
+    }
 }
 
 impl Query for Blended {
@@ -320,6 +337,11 @@ impl Query for Blended {
 
 /// Edits from `a` to `b`, where swapping two neighbouring letters is one.
 pub(crate) fn edit_distance(a: &str, b: &str) -> usize {
+    distance(a, b, true)
+}
+
+/// The same, if such `swaps` are one, and not two.
+fn distance(a: &str, b: &str, swaps: bool) -> usize {
     let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
     let mut before: Vec<usize> = Vec::new();
     let mut previous: Vec<usize> = (0..=b.len()).collect();
@@ -328,7 +350,7 @@ pub(crate) fn edit_distance(a: &str, b: &str) -> usize {
         for j in 1..=b.len() {
             let cost = usize::from(a[i - 1] != b[j - 1]);
             current[j] = (previous[j] + 1).min(current[j - 1] + 1).min(previous[j - 1] + cost);
-            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+            if swaps && i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
                 current[j] = current[j].min(before[j - 2] + 1);
             }
         }

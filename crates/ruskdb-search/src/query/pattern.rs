@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use ruskdb_common::Result;
-use tantivy::query::{AutomatonWeight, BooleanQuery, BoostQuery, EmptyQuery, EnableScoring, Query, Weight};
+use tantivy::query::{AutomatonWeight, BooleanQuery, EmptyQuery, EnableScoring, Query, Weight};
 use tantivy::schema::{Field, IndexRecordOption};
 use tantivy::{Searcher, TantivyError, Term};
 
@@ -11,6 +11,7 @@ use super::MAX_CLAUSES;
 use super::automaton::Matcher;
 use super::constant::ConstantQuery;
 use super::options::failed_to_create;
+use super::telling::Boosted;
 use crate::fuzzy::Blended;
 use crate::term::CachedTermQuery;
 
@@ -74,6 +75,10 @@ impl PatternQuery {
 
     pub fn field(&self) -> Field {
         self.field
+    }
+
+    pub fn matcher(&self) -> &Arc<Matcher> {
+        &self.matcher
     }
 
     fn some(&self, searcher: &Searcher) -> tantivy::Result<Box<dyn Query>> {
@@ -147,6 +152,6 @@ pub(crate) fn boosted(query: Box<dyn Query>, boost: f32) -> Box<dyn Query> {
     }
     match query.downcast_ref::<ConstantQuery>() {
         Some(constant) => constant.boosted(boost),
-        None => Box::new(BoostQuery::new(query, boost)),
+        None => Boosted::boxed(query, boost),
     }
 }
