@@ -603,8 +603,8 @@ impl SearchService {
         // but the split, what is deleted from it, and how fields are read
         // and queries understood: computed once, kept.
         let only_split = splits.len() == 1;
-        let whole_aggs: Option<String> = match (&request.aggs, &aggs) {
-            (Some(json), Some(aggs))
+        let whole_aggs: Option<String> = match (&request.aggs, &aggs, ctx.number) {
+            (Some(json), Some(aggs), Some(number))
                 if everything
                     && top_k == 0
                     && limits.is_none()
@@ -613,7 +613,7 @@ impl SearchService {
                     // Which words count may change with the other splits.
                     && !beside.together.is_needed() =>
             {
-                Some(format!("{json}{}{}", ctx.number, shortcuts && only_split))
+                Some(format!("{json}{number}{}", shortcuts && only_split))
             }
             _ => None,
         };
