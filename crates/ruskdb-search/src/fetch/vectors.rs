@@ -95,8 +95,9 @@ impl VectorPlan {
         Ok(())
     }
 
-    /// The source with vectors in it that are written as text shown as the
-    /// numbers they are.
+    /// The source with its vectors shown as the numbers they are: those that
+    /// are written as text, and those that only happen to be whole. Whoever
+    /// writes them somewhere else would get another kind of field.
     pub fn spell_out(&self, source: Box<RawValue>) -> Result<Box<RawValue>> {
         if self.spelled_out.is_empty() {
             return Ok(source);
@@ -112,22 +113,17 @@ impl VectorPlan {
                     .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
             };
             let here: Vec<&VectorField> = self.spelled_out.iter().filter(inside).collect();
-            if here.is_empty() || !raw.get().contains('"') {
+            if here.is_empty() {
                 continue;
             }
             let mut value: Value = serde_json::from_str(raw.get()).map_err(Error::internal)?;
             let spelled = here.iter().filter(|field| {
                 let path = field.name[key.len()..].trim_start_matches('.');
-                let Some(Value::String(text)) = at(&mut value, path) else { return false };
-                let numbers = ruskdb_vector::decode(text, field.vector.element, field.vector.dims);
-                let Ok(numbers) = numbers else { return false };
-                let Some(place) = at(&mut value, path) else { return false };
-                *place = shown(&numbers).into();
-                true
+                at(&mut value, path).is_some_and(|vector| in_numbers(vector, field))
             });
             if spelled.count() > 0 {
-                changed
-                    .push((key.clone(), serde_json::value::to_raw_value(&value).map_err(Error::internal)?));
+                let value = serde_json::value::to_raw_value(&value).map_err(Error::internal)?;
+                changed.push((key.clone(), value));
             }
         }
         if changed.is_empty() {
@@ -137,6 +133,27 @@ impl VectorPlan {
             fields.insert(key.clone(), value);
         }
         serde_json::value::to_raw_value(&fields).map_err(Error::internal)
+    }
+}
+
+/// Writes a vector as numbers of the kind its field has. Tells whether it was
+/// written another way.
+fn in_numbers(vector: &mut Value, field: &VectorField) -> bool {
+    let element = field.vector.element;
+    match vector {
+        Value::String(text) => match ruskdb_vector::decode(text, element, field.vector.dims) {
+            Ok(numbers) => {
+                *vector = shown(&numbers).into();
+                true
+            }
+            Err(_) => false,
+        },
+        Value::Array(items) if element.is_float() => {
+            let whole = items.iter_mut().filter(|item| item.is_i64() || item.is_u64());
+            let changed = whole.map(|item| *item = item.as_f64().into()).count();
+            changed > 0
+        }
+        _ => false,
     }
 }
 

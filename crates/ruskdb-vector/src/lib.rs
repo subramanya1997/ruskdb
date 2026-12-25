@@ -177,7 +177,8 @@ impl Space {
     pub fn check(&self, numbers: &Numbers) -> Result<f32, String> {
         let squares = match numbers {
             Numbers::Floats(floats) => {
-                for (at, number) in floats.iter().enumerate().filter(|(_, number)| !number.is_finite()) {
+                if let Some((at, number)) = floats.iter().enumerate().find(|(_, number)| !number.is_finite())
+                {
                     let what = if number.is_nan() { "NaN" } else { "infinite" };
                     return Err(format!(
                         "element_type [{}] vectors do not support {what} values but found [{}] at dim [{at}];{}",

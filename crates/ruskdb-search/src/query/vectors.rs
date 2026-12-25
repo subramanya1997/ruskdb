@@ -17,6 +17,8 @@ use crate::query::{ON_SHARDS, UNMAPPED};
 pub(super) enum Clauses<'a> {
     /// Nothing: there is no search that could find the nearest first.
     Refused,
+    /// What they stand for. The query is looked at, and never run.
+    Unasked,
     /// They are only listed, to be looked into before the query is built.
     Listed(RefCell<Vec<Knn>>),
     Known(&'a Findings),
@@ -99,10 +101,11 @@ impl Building<'_> {
         let knn = Knn::clause(body)?;
         let trouble = match &self.nearest {
             Clauses::Refused => return Err(not_yet("query [knn] here")),
-            Clauses::Listed(_) => Trouble::default(),
+            Clauses::Unasked | Clauses::Listed(_) => Trouble::default(),
             Clauses::Known(known) => known.trouble.clone(),
         };
-        let query: Box<dyn Query> = if self.index.finds_all(&knn) {
+        let all = matches!(self.nearest, Clauses::Unasked) || self.index.finds_all(&knn);
+        let query: Box<dyn Query> = if all {
             let filters = knn.filter.iter().map(|filter| self.clause(filter).map_err(in_filter));
             let filters = filters.collect::<Result<Vec<_>>>()?;
             match self.index.sought(&knn)? {
@@ -123,7 +126,7 @@ impl Building<'_> {
                     listed.borrow_mut().push(knn.clone());
                     Box::new(EmptyQuery)
                 }
-                Clauses::Refused => Box::new(EmptyQuery),
+                Clauses::Refused | Clauses::Unasked => Box::new(EmptyQuery),
             }
         };
         self.named_as(&knn.name, boosted(query, knn.boost))

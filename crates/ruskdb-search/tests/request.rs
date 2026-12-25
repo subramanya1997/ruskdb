@@ -122,6 +122,26 @@ fn source_filters() {
     assert_eq!(keep(json!({ "excludes": ["a.c", "include"] })), r#"{"a":[{"b":1.10},{}],"z":[1]}"#);
     assert_eq!(keep(json!({ "excludes": ["zz"] })), doc, "as it was written");
 
+    // A star stands for one name, but for any part of a path if something
+    // with a star is left out.
+    let doc = r#"{"a":{"b":{"c":{"e":3},"e":2},"e":1,"l":[{"e":4,"f":1}]},"e":0,"x":{"y.e":7}}"#;
+    let keep =
+        |spec: Value| SourceFilter::from_json(&spec).unwrap().apply_to_text(doc).unwrap().get().to_string();
+    for (pattern, kept) in [
+        ("*.e", r#"{"a":{"e":1}}"#),
+        ("*e", r#"{"e":0}"#),
+        ("a.*.e", r#"{"a":{"b":{"e":2},"l":[{"e":4}]}}"#),
+        ("*.*.e", r#"{"a":{"b":{"e":2},"l":[{"e":4}]},"x":{"y.e":7}}"#),
+        ("*.b.*", r#"{"a":{"b":{"c":{"e":3},"e":2}}}"#),
+        ("**.e", r#"{"a":{"b":{"c":{"e":3},"e":2},"e":1,"l":[{"e":4}]},"x":{"y.e":7}}"#),
+        ("a.**.e", r#"{"a":{"b":{"c":{"e":3},"e":2},"l":[{"e":4}]}}"#),
+    ] {
+        assert_eq!(keep(json!(pattern)), kept, "{pattern}");
+    }
+    let spec = json!({ "includes": ["*.e"], "excludes": ["a.b*"] });
+    assert_eq!(keep(spec), r#"{"a":{"e":1,"l":[{"e":4}]},"x":{"y.e":7}}"#);
+    assert_eq!(keep(json!(vec!["**"; 200].join("."))), "{}");
+
     let request = SearchRequest::from_json(&json!({ "_source": ["name"] })).unwrap();
     assert!(request.include_source && request.source_filter.is_some());
     let request = SearchRequest::from_json(&json!({ "_source": false })).unwrap();

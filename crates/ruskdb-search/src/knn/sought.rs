@@ -40,6 +40,9 @@ impl Sought {
         least: Option<f32>,
     ) -> Result<Option<Self>, Error> {
         let Some(space) = vector.space() else { return Ok(None) };
+        if space.element == Element::Bit && by.is_some_and(|by| by != Similarity::L2Norm) {
+            return Err(refused("[l2_norm] is the only supported similarity for bit vectors"));
+        }
         let numbers = read(given, space).map_err(refused)?;
         let asked = Space { similarity: by.unwrap_or(space.similarity), ..space };
         let scorer = space.scorer_by(asked.similarity, &numbers).map_err(refused)?;

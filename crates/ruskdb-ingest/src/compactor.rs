@@ -129,10 +129,10 @@ pub async fn merge_splits(
             counts.extend(TokenCounts::of_meta(&meta));
             parsed.push(meta);
         }
-        let schema = widest_schema(&parsed);
+        let schema = widest_schema(&parsed)?;
         let mut parsed = parsed.into_iter();
         let mut combined = parsed.next().ok_or_else(|| Error::invalid("nothing to merge"))?;
-        combined["schema"] = schema.unwrap_or_default();
+        combined["schema"] = schema;
         for mut meta in parsed {
             let segments = meta["segments"].take();
             let (Some(dst), serde_json::Value::Array(src)) = (combined["segments"].as_array_mut(), segments)
@@ -324,7 +324,8 @@ fn number_tables(
 }
 
 /// Deletes the objects of splits, and lists of deleted documents, retired
-/// more than `grace` ago and drops them from the manifest. Returns how many were deleted.
+/// more than `grace` ago and drops them from the manifest. What a pinned
+/// version refers to stays for another time. Returns how many were deleted.
 pub async fn collect_garbage(
     storage: &Storage,
     metastore: &Metastore,
@@ -336,7 +337,12 @@ pub async fn collect_garbage(
     let expired = |retired: &[RetiredSplit]| -> HashSet<String> {
         retired.iter().filter(|r| r.retired_at_ms <= cutoff).map(|r| r.id.clone()).collect()
     };
-    let (splits, deletes) = (expired(&manifest.retired), expired(&manifest.retired_deletes));
+    let (mut splits, mut deletes) = (expired(&manifest.retired), expired(&manifest.retired_deletes));
+    if !splits.is_empty() || !deletes.is_empty() {
+        let pinned = metastore.pinned(index, &manifest.uuid).await?;
+        splits.retain(|id| !pinned.contains(id));
+        deletes.retain(|id| !pinned.contains(id));
+    }
     if splits.is_empty() && deletes.is_empty() {
         return Ok(0);
     }

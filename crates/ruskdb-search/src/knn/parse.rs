@@ -318,34 +318,44 @@ fn looks_up(clause: &str, body: &Value) -> bool {
 /// Whether [`lookups`] would find any.
 pub(crate) fn asks_lookup(dsl: &Value) -> bool {
     match dsl {
-        Value::Object(object) => object.iter().any(|(key, body)| looks_up(key, body) || asks_lookup(body)),
+        Value::Object(object) => object.iter().any(|(key, body)| match body {
+            // There may be several sections.
+            Value::Array(items) => items.iter().any(|item| looks_up(key, item) || asks_lookup(item)),
+            body => looks_up(key, body) || asks_lookup(body),
+        }),
         Value::Array(items) => items.iter().any(asks_lookup),
         _ => false,
     }
 }
 
-/// The places in a query where a vector is to be taken from a document, and
-/// which document that is.
-pub(crate) fn lookups(dsl: &mut Value) -> Result<Vec<(&mut Map<String, Value>, Lookup)>> {
+type Lookups<'a> = Vec<(&'a mut Map<String, Value>, Lookup)>;
+
+/// The places in a query, or the body of a search, where a vector is to be
+/// taken from a document, and which document that is.
+pub(crate) fn lookups(dsl: &mut Value) -> Result<Lookups<'_>> {
     let mut found = Vec::new();
     collect(dsl, &mut found)?;
     Ok(found)
 }
 
-fn collect<'a>(dsl: &'a mut Value, found: &mut Vec<(&'a mut Map<String, Value>, Lookup)>) -> Result<()> {
+fn collect<'a>(dsl: &'a mut Value, found: &mut Lookups<'a>) -> Result<()> {
     match dsl {
-        Value::Object(object) => {
-            for (key, value) in object {
-                if !looks_up(key, value) {
-                    collect(value, found)?;
-                } else if let Value::Object(body) = value {
-                    let lookup = read_builder(key, &body["query_vector_builder"])?;
-                    found.push((body, lookup));
-                }
-            }
-        }
-        Value::Array(items) => items.iter_mut().try_for_each(|item| collect(item, found))?,
-        _ => {}
+        Value::Object(object) => object.iter_mut().try_for_each(|(key, body)| match body {
+            Value::Array(items) => items.iter_mut().try_for_each(|item| collect_at(key, item, found)),
+            body => collect_at(key, body, found),
+        }),
+        Value::Array(items) => items.iter_mut().try_for_each(|item| collect(item, found)),
+        _ => Ok(()),
+    }
+}
+
+fn collect_at<'a>(key: &str, body: &'a mut Value, found: &mut Lookups<'a>) -> Result<()> {
+    if !looks_up(key, body) {
+        return collect(body, found);
+    }
+    if let Value::Object(body) = body {
+        let lookup = read_builder(key, &body["query_vector_builder"])?;
+        found.push((body, lookup));
     }
     Ok(())
 }

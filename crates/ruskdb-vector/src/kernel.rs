@@ -207,8 +207,8 @@ mod tests {
             let plain = |stored: Vec<f32>, term: fn(f64, f64) -> f64| -> f64 {
                 a.iter().zip(stored).map(|(a, b)| term(f64::from(*a), f64::from(b))).sum()
             };
-            let (dot, apart): (fn(f64, f64) -> f64, fn(f64, f64) -> f64) =
-                (|a, b| a * b, |a, b| (a - b) * (a - b));
+            let dot = |a: f64, b: f64| a * b;
+            let apart = |a: f64, b: f64| (a - b) * (a - b);
             for (found, wanted) in [
                 (dot_floats(&a, &wide), plain(b.clone(), dot)),
                 (distance_floats(&a, &wide), plain(b.clone(), apart)),

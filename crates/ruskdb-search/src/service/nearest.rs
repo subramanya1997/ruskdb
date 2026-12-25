@@ -17,7 +17,7 @@ use tantivy::query::Query;
 use super::failures::Stop;
 use super::gather::overlaps;
 use super::{Moment, OpenSplit, Part, QueryContext, Scope, SearchService, join_err};
-use crate::knn::{self, Best, Findings, Found, Given, Knn, Lookup, Nearest, Sought, Unit};
+use crate::knn::{self, Best, Findings, Found, Given, Knn, Lookup, Nearest, Sought, Trouble, Unit};
 use crate::query::{Built, in_filter, narrowed};
 use crate::request::{SearchRequest, SourceFilter};
 use crate::response::Hit;
@@ -70,6 +70,8 @@ impl Hits {
 struct Filter {
     query: Option<Box<dyn Query>>,
     bounds: (Option<i64>, Option<i64>),
+    /// Where its clauses tell what they could not read.
+    troubles: Vec<Trouble>,
 }
 
 impl Hunt<'_> {
@@ -101,6 +103,7 @@ impl Hunt<'_> {
     async fn filter(&self, knn: &Knn) -> Result<Filter, Stop> {
         let mut query: Option<Box<dyn Query>> = None;
         let mut both: Vec<Value> = Vec::new();
+        let mut troubles = Vec::new();
         for (filters, own) in [
             (&knn.filter[..], true),
             (self.part.filter.as_deref().map_or(&[][..], std::slice::from_ref), false),
@@ -113,6 +116,7 @@ impl Hunt<'_> {
                 true => self.known(&filters.iter().collect::<Vec<_>>()).await?,
                 false => Findings::default(),
             };
+            troubles.push(known.trouble.clone());
             let built = self.service.built(self.ctx, &dsl, self.now, Arc::new(known)).await;
             let Built { query: built, .. } = built.map_err(|stop| match stop {
                 Stop::Request(error) if own => Stop::Request(in_filter(error)),
@@ -130,7 +134,7 @@ impl Hunt<'_> {
             }
             _ => (None, None),
         };
-        Ok(Filter { query, bounds })
+        Ok(Filter { query, bounds, troubles })
     }
 
     /// The `wanted` documents of the index that are nearest, the best first.
@@ -172,6 +176,7 @@ impl Hunt<'_> {
             found.into_iter().for_each(|found| best.push(found));
             units.extend(rest);
         }
+        filter.troubles.iter().try_for_each(Trouble::check)?;
         let (local, remote): (Vec<_>, Vec<_>) = units.into_iter().partition(|(is_local, _)| *is_local);
         for (units, concurrency) in [(local, concurrency), (remote, REMOTE_UNITS)] {
             let mut compared = futures::stream::iter(units)
@@ -277,7 +282,7 @@ impl SearchService {
         &self,
         parts: &[Part],
         request: &SearchRequest,
-        Moment { started, now }: Moment,
+        Moment { started, now, .. }: Moment<'_>,
     ) -> Vec<Result<Sections, Stop>> {
         let mut out: Vec<Result<Sections, Stop>> = parts.iter().map(|_| Ok(Sections::default())).collect();
         let deadline = request.timeout.map(|timeout| started + timeout);
@@ -285,7 +290,9 @@ impl SearchService {
             let k = knn.k.unwrap_or(request.size);
             let searches = parts.iter().map(|part| async move {
                 let ctx = &self.context(&part.manifest)?;
-                Hunt { service: self, part, ctx, now, size: request.size, deadline }.nearest(knn, k).await
+                Hunt { service: self, part, ctx, now, size: request.nearest_size(), deadline }
+                    .nearest(knn, k)
+                    .await
             });
             let hits: Vec<Option<Hits>> = futures::future::join_all(searches)
                 .await
@@ -346,16 +353,42 @@ impl SearchService {
         let queries = request.query.iter_mut().chain(&mut request.post_filter);
         let passes = request.rescore.iter_mut().map(|pass| &mut pass.query);
         for dsl in filters.chain(queries).chain(passes) {
-            // One may be in the filter of another.
-            while knn::asks_lookup(dsl) {
-                for (clause, lookup) in knn::lookups(dsl)? {
-                    let vector = self.look_up(&lookup, expand, &mut left).await?;
-                    clause.remove("query_vector_builder");
-                    clause.insert("query_vector".into(), vector);
-                }
-            }
+            self.fill_in(dsl, expand, &mut left).await?;
         }
         Ok(Some(request))
+    }
+
+    /// The same for the body a request was read from.
+    pub(super) async fn body_looked_up(&self, body: &Value, expand: Expand) -> Result<Option<Value>> {
+        if !knn::asks_lookup(body) {
+            return Ok(None);
+        }
+        let mut body = body.clone();
+        self.fill_in(&mut body, expand, &mut MAX_LOOKUPS.clone()).await?;
+        Ok(Some(body))
+    }
+
+    async fn fill_in(&self, dsl: &mut Value, expand: Expand, left: &mut usize) -> Result<()> {
+        // One may be in the filter of another.
+        while knn::asks_lookup(dsl) {
+            for (clause, lookup) in knn::lookups(dsl)? {
+                let vector = self.look_up(&lookup, expand, left).await?;
+                clause.remove("query_vector_builder");
+                clause.insert("query_vector".into(), vector);
+            }
+        }
+        Ok(())
+    }
+
+    /// The request for something that goes through all it finds, page by page
+    /// in a [`Snapshot`](super::Snapshot). Every page is of the same: what
+    /// has to be looked up is looked up now, and the size of a page may
+    /// change.
+    pub async fn for_all_pages(&self, request: &SearchRequest, expand: Expand) -> Result<SearchRequest> {
+        let looked_up = self.looked_up(request, expand).await?;
+        let mut request = looked_up.unwrap_or_else(|| request.clone());
+        request.nearest = Some(request.nearest_size());
+        Ok(request)
     }
 
     async fn look_up(&self, lookup: &Lookup, expand: Expand, left: &mut usize) -> Result<Value> {

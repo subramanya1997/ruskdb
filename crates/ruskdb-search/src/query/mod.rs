@@ -7,12 +7,12 @@
 
 mod automaton;
 mod compound;
-mod constant;
+pub(crate) mod constant;
 mod dates;
 mod full_text;
 mod intervals;
 mod options;
-mod pattern;
+pub(crate) mod pattern;
 mod phrases;
 mod positions;
 mod regexp;
@@ -399,6 +399,11 @@ impl QueryBuilder {
         Building::new(self, now, Clauses::Refused).finished(dsl)
     }
 
+    /// The same for a query that is only to be looked at.
+    pub(crate) fn build_to_describe(&self, dsl: &Value, now: i128) -> Result<Built> {
+        Building::new(self, now, Clauses::Unasked).finished(dsl)
+    }
+
     /// The same for a query whose `knn` clauses have been looked into.
     pub(crate) fn build_knowing(&self, dsl: &Value, now: i128, known: &Findings) -> Result<Built> {
         Building::new(self, now, Clauses::Known(known)).finished(dsl)
@@ -499,7 +504,7 @@ struct Building<'a> {
 
 /// Fields every document has in Elasticsearch and that are not kept in a
 /// form that can be searched here.
-const NOT_SEARCHED: &[&str] = &["_index", "_primary_term", "_seq_no", "_tier", "_version"];
+pub(crate) const NOT_SEARCHED: &[&str] = &["_index", "_primary_term", "_seq_no", "_tier", "_version"];
 
 /// Clauses Elasticsearch has and this does not, yet.
 const NOT_YET: &[&str] = &[

@@ -9,6 +9,10 @@ use super::parse::{flag, names, parsing, token, unknown_key};
 
 /// The fields of a document to return. Names are paths (`price.amount`)
 /// and may use `*`; naming an object keeps everything inside it.
+///
+/// In `includes`, a `*` stands for one name or a part of it, and `**` for
+/// one or more names. If one of `excludes` has a `*`, it stands for any
+/// part of a path in all of them. That is how Elasticsearch reads them.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SourceFilter {
     /// Empty keeps every field that is not excluded.
@@ -81,7 +85,7 @@ impl SourceFilter {
         for (key, value) in fields {
             let path = if prefix.is_empty() { key.clone() } else { format!("{prefix}.{key}") };
             let kept = self.keeps(&path);
-            if kept == Kept::Not || (kept == Kept::Perhaps && !reaches_into(&self.includes, &path)) {
+            if kept == Kept::Not {
                 continue;
             }
             let before = out.len();
@@ -157,10 +161,17 @@ impl SourceFilter {
         if self.excludes.iter().any(names) {
             return Kept::Not;
         }
-        match self.includes.is_empty() || self.includes.iter().any(names) {
-            true => Kept::Wanted,
-            false => Kept::Perhaps,
+        if self.includes.is_empty() {
+            return Kept::Wanted;
         }
+        let across = self.excludes.iter().any(|pattern| pattern.contains('*'));
+        let keeps = |pattern: &String| match pattern.contains('*') && !across {
+            true => name_by_name(pattern, path),
+            false if names(pattern) => Kept::Wanted,
+            false if reaches_into(std::slice::from_ref(pattern), path) => Kept::Perhaps,
+            false => Kept::Not,
+        };
+        self.includes.iter().map(keeps).max().unwrap_or(Kept::Not)
     }
 
     fn object(&self, object: &Map<String, Value>, prefix: &str) -> Map<String, Value> {
@@ -206,8 +217,37 @@ fn reaches_into(patterns: &[String], path: &str) -> bool {
     })
 }
 
+/// What a pattern that is read name by name makes of the field at `path`.
+fn name_by_name(pattern: &str, path: &str) -> Kept {
+    let length = pattern.split('.').count();
+    if length >= u128::BITS as usize {
+        // No document is as deep.
+        return Kept::Not;
+    }
+    // A bit for each name of the pattern that may be the next one.
+    let mut places: u128 = 1;
+    for name in path.split('.') {
+        if places >> length & 1 == 1 {
+            break;
+        }
+        let next = pattern.split('.').enumerate().filter(|(at, _)| places >> at & 1 == 1);
+        let next = next.map(|(at, wanted)| match wanted {
+            // One name or more.
+            "**" => 0b11 << at,
+            _ if glob(wanted, name) => 1 << (at + 1),
+            _ => 0,
+        });
+        places = next.fold(0, |places, place| places | place);
+    }
+    match places {
+        0 => Kept::Not,
+        places if places >> length & 1 == 1 => Kept::Wanted,
+        _ => Kept::Perhaps,
+    }
+}
+
 /// What becomes of a field.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Kept {
     Not,
     /// It is not named, but something inside it may be.

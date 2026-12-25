@@ -9,6 +9,7 @@ use std::time::Instant;
 use futures::{StreamExt, TryStreamExt};
 use ruskdb_common::{Error, Problem, Result};
 use ruskdb_metastore::SplitMeta;
+use ruskdb_split::DocMapper;
 use serde_json::{Value, json};
 use tantivy::DocAddress;
 use tantivy::aggregation::agg_req::Aggregations;
@@ -25,13 +26,17 @@ use crate::knn::{Findings, NearestQuery, Trouble};
 use crate::leaf::{self, CountPlan, Known, LeafRequest, LeafResponse, Limits, Separate};
 use crate::query::{Built, boosted, everything_scored, narrowed};
 use crate::ranking::{Absent, By, Held, Key, Ranking, SortValue};
-use crate::request::{SearchRequest, Slice};
+use crate::request::{SearchRequest, Slice, TrackTotal};
 use crate::rescore::{self, Pass, Scoring};
 use crate::response::{SearchResponse, SearchStats};
+use crate::restrict::{IdHashes, Share, ShareBy};
 use crate::top::{self, Candidate};
 
 /// Hits a page may reach down to, unless the index says otherwise.
 const MAX_RESULT_WINDOW: u64 = 10_000;
+
+/// Slices of a scroll, unless the index says otherwise.
+const MAX_SLICES: u64 = 1024;
 
 /// What one index contributes to a search before hits are fetched.
 pub(super) struct Gathered {
@@ -65,8 +70,9 @@ fn illegal(reason: String) -> Problem {
 fn check_windows(ctx: &QueryContext, request: &SearchRequest) -> Result<(), Problem> {
     let limit = ctx.number_setting("max_result_window", MAX_RESULT_WINDOW);
     let window = (request.from + request.size) as u64;
-    if window > limit {
-        return Err(illegal(match request.scrolls {
+    let bounded = request.page_bytes.is_some() && request.scroll.is_none();
+    if window > limit && !bounded {
+        return Err(illegal(match request.scroll.is_some() {
             true => format!(
                 "Batch size is too large, size must be less than or equal to: [{limit}] but was [{window}]. The \
                  limit is the [index.max_result_window] index level setting."
@@ -77,6 +83,16 @@ fn check_windows(ctx: &QueryContext, request: &SearchRequest) -> Result<(), Prob
                  can be set by changing the [index.max_result_window] index level setting."
             ),
         }));
+    }
+    if let (Some(slice), Some(_)) = (&request.slice, &request.scroll) {
+        let limit = ctx.number_setting("max_slices_per_scroll", MAX_SLICES);
+        if u64::from(slice.max) > limit {
+            return Err(illegal(format!(
+                "The number of slices [{}] is too large. It must be less than [{limit}]. This limit can be set by \
+                 changing the [index.max_slices_per_scroll] index level setting.",
+                slice.max
+            )));
+        }
     }
     let limit = ctx.number_setting("max_rescore_window", limit);
     match request.rescore.iter().find(|pass| pass.window as u64 > limit) {
@@ -93,6 +109,25 @@ fn check_windows(ctx: &QueryContext, request: &SearchRequest) -> Result<(), Prob
 fn places(slice: &Slice, all: u64) -> Range<u64> {
     let at = |n: u32| (u128::from(all) * u128::from(n) / u128::from(slice.max)) as u64;
     at(slice.id)..at(slice.id + 1)
+}
+
+/// The share of a slice by a field. Without one, or by the place in the order
+/// of writes, slices are of places, which go together only if they are of the
+/// same state of the index.
+fn share(slice: &Slice, mapper: &DocMapper, hashes: &IdHashes) -> Result<Option<Share>, Problem> {
+    let share = |by| Share { by, id: slice.id, max: slice.max };
+    let field = match slice.field.as_deref() {
+        None | Some("_seq_no") => return Ok(None),
+        Some("_id") => return Ok(Some(share(ShareBy::Id(hashes.clone())))),
+        Some(field) => field,
+    };
+    match mapper.mapped(field) {
+        None => Err(illegal(format!("field {field} not found"))),
+        Some(mapped) if mapped.fast && Held::of(mapped.kind).is_some_and(Held::is_number) => {
+            Ok(Some(share(ShareBy::Column(field.to_string()))))
+        }
+        Some(_) => Err(illegal(format!("cannot load numeric doc values on {field}"))),
+    }
 }
 
 /// The first and last value a split may have in its timestamp column.
@@ -190,16 +225,16 @@ impl SearchService {
     async fn plan(
         &self,
         ctx: &Arc<QueryContext>,
-        part: &Part,
+        (number, part): (usize, &Part),
         request: &SearchRequest,
         sections: &Sections,
-        Moment { started, now }: Moment,
+        Moment { started, now, .. }: Moment<'_>,
     ) -> Result<Plan, Stop> {
         let index = part.manifest.config.name.as_str();
         let deadline = request.timeout.map(|timeout| started + timeout);
         let passes = request.rescore.iter().map(|pass| &pass.query);
         let queries: Vec<&Value> = request.query.iter().chain(&request.post_filter).chain(passes).collect();
-        let hunt = Hunt { service: self, part, ctx, now, size: request.size, deadline };
+        let hunt = Hunt { service: self, part, ctx, now, size: request.nearest_size(), deadline };
         let known = Arc::new(hunt.known(&queries).await?);
         let build = |dsl: &Value| ctx.builder.build_knowing(dsl, now, &known).map_err(Stop::of_query);
         let mut named = Vec::new();
@@ -228,12 +263,13 @@ impl SearchService {
             None => None,
         };
         // Documents asked for by id are as many as there are ids.
-        if !request.about {
+        if !request.about || request.page_bytes.is_some() {
             check_windows(ctx, request).map_err(Stop::Index)?;
         }
         let mapper = ctx.builder.mapper();
         let after = request.search_after.as_deref();
-        let ranking = Ranking::resolve(&request.sort, after, request.track_scores, mapper, index)?;
+        let ranking =
+            Ranking::resolve(&request.sort, after, request.track_scores, mapper, index, number as u64)?;
         let collapse = match &request.collapse {
             Some(collapse) if collapse.field.is_empty() => {
                 return Err(Stop::Index(illegal("no collapse field specified".into())));
@@ -254,7 +290,7 @@ impl SearchService {
             let reason = "Cannot use [sort] option in conjunction with [rescore].";
             return Err(Stop::Index(illegal(reason.into())));
         }
-        let passes = rescore::passes(&request.rescore, &build, &mut named)?;
+        let passes = rescore::passes(&request.rescore, build, &mut named)?;
         Ok(Plan {
             query,
             hits_query,
@@ -272,22 +308,25 @@ impl SearchService {
     /// other indexes are returned finished.
     pub(super) async fn gather(
         &self,
-        part: &Part,
+        (number, part): (usize, &Part),
         asked: &SearchRequest,
         sections: Sections,
         shortcuts: bool,
-        moment: Moment,
+        moment: Moment<'_>,
     ) -> Result<Outcome, Stop> {
-        let Moment { started, now } = moment;
         let inner = &self.inner;
+        let Moment { started, now, after } = moment;
         let manifest = &part.manifest;
         let filtered = part.filter.as_ref().map(|filter| filtered(asked, filter));
         let request = filtered.as_ref().unwrap_or(asked);
         let index = manifest.config.name.as_str();
         let ctx = self.context(manifest)?;
         let mut stats = SearchStats { splits_total: manifest.splits.len(), ..Default::default() };
-        let plan = self.plan(&ctx, part, request, &sections, moment).await?;
-        let Plan { query, hits_query, ranking, collapse, passes, named, trouble, timed_out } = plan;
+        let plan = self.plan(&ctx, (number, part), request, &sections, moment).await?;
+        let Plan { query, hits_query, mut ranking, collapse, passes, named, trouble, timed_out } = plan;
+        if let Some(after) = after {
+            ranking.after = Some(after.to_vec());
+        }
         let explain = request.explain.then(|| Scoring { query: query.box_clone(), passes: passes.clone() });
         // What an alias hides is no reason to highlight anything.
         let fetcher = Arc::new(Fetcher::new(&ctx, index, asked, explain, named)?);
@@ -298,7 +337,12 @@ impl SearchService {
             ),
             None => None,
         };
-        let limits = Limits { places: None, min_score: request.min_score, first: request.terminate_after };
+        let share = match &request.slice {
+            Some(slice) => share(slice, ctx.builder.mapper(), &inner.id_hashes).map_err(Stop::Index)?,
+            None => None,
+        };
+        let limits =
+            Limits { places: None, share, min_score: request.min_score, first: request.terminate_after };
         let mut found = Gathered {
             fetcher,
             ranking: ranking.clone(),
@@ -327,7 +371,6 @@ impl SearchService {
         if everything && request.size == 0 && aggs.is_none() {
             found.stats.splits_pruned = stats.splits_total;
             found.total = manifest.num_docs();
-            found.cut_short = limits.first.is_some_and(|first| first < found.total);
             return Ok(Outcome::Gathered(Box::new(found)));
         }
         // Per-term counts over everything come from the term dictionaries.
@@ -359,7 +402,8 @@ impl SearchService {
             end += split.num_docs + split.deletes.as_ref().map_or(0, |deletes| deletes.count);
             splits.push(Placed { number, split: split.clone(), places: base..end });
         }
-        let limits = Limits { places: request.slice.as_ref().map(|slice| places(slice, end)), ..limits };
+        let by_place = request.slice.as_ref().filter(|_| limits.share.is_none());
+        let limits = Limits { places: by_place.map(|slice| places(slice, end)), ..limits };
         splits.retain(|Placed { split, places, .. }| {
             let inside = |slice: &Range<u64>| slice.start < places.end && places.start < slice.end;
             limits.places.as_ref().is_none_or(inside) && overlaps(split.time_range, bounds)
@@ -371,6 +415,8 @@ impl SearchService {
         let count = match &request.query {
             // Every document matches, so the manifest has the total.
             _ if everything && aggs.is_none() => CountPlan::Skip,
+            // Nobody wants to know.
+            _ if request.track_total == TrackTotal::No && aggs.is_none() => CountPlan::Skip,
             Some(dsl) if hits_query.is_none() && limits.is_none() && request.knn.is_empty() => {
                 ctx.builder.count_plan(dsl)
             }
@@ -422,11 +468,15 @@ impl SearchService {
                 tokenizers: ctx.builder.tokenizers().clone(),
                 count,
                 counted: Default::default(),
-                count_limit: request.track_total.limit(),
+                // Where there is a limit, splits may be searched in vain.
+                count_limit: request.track_total.limit().filter(|_| request.terminate_after.is_none()),
             },
         });
+        let first_come = known_total.is_some() && whole_order(&ranking) && search.request.collapse.is_none();
         let leaves: Vec<Leaf> = match time_sorted {
             Some(order) => order.search(&search, splits, top_k).await?,
+            None if request.terminate_after.is_some() => search_first(&search, splits).await?,
+            None if first_come => search_in_place(&search, splits, top_k).await?,
             None => {
                 futures::stream::iter(splits)
                     .map(|split| search.clone().run(split))
@@ -523,6 +573,11 @@ struct SplitSearch {
 
 impl SplitSearch {
     async fn run(self: Arc<Self>, placed: Placed) -> Result<Leaf> {
+        self.run_first(placed, None).await
+    }
+
+    /// Searches a split of which only so many matches count, the first ones.
+    async fn run_first(self: Arc<Self>, placed: Placed, first: Option<u64>) -> Result<Leaf> {
         let Placed { number, split, places } = placed;
         let is_late = || self.deadline.is_some_and(|deadline| Instant::now() >= deadline);
         if is_late() {
@@ -535,7 +590,7 @@ impl SplitSearch {
             CountPlan::TermSum { field, .. } => split.is_single_valued(field),
             _ => false,
         };
-        let known = Known { base: places.start, single_valued };
+        let known = Known { base: places.start, single_valued, first };
         let kept = self.whole_aggs.as_ref().map(|aggs| (split.view(), aggs.clone()));
         if let Some(key) = &kept
             && let Some(aggs) = inner.whole_aggs.get(key)
@@ -645,6 +700,72 @@ impl TimeOrder {
             leaves.extend(futures::future::try_join_all(run).await?);
         }
         Ok(leaves)
+    }
+}
+
+/// Whether hits are wanted in the order in which documents are held.
+fn whole_order(ranking: &Ranking) -> bool {
+    matches!(&ranking.keys[..], [Key { by: By::Place(_), descending: false, .. }]) && !ranking.scores()
+}
+
+/// Searches one split after the other until as many matches have been found
+/// as count, and one more.
+async fn search_first(search: &Arc<SplitSearch>, splits: Vec<Placed>) -> Result<Vec<Leaf>> {
+    let mut left = search.request.limits.first.unwrap_or(u64::MAX);
+    let mut leaves: Vec<Leaf> = Vec::new();
+    let mut wave = 1;
+    let mut splits = splits.into_iter();
+    loop {
+        let batch: Vec<Placed> = splits.by_ref().take(wave).collect();
+        if batch.is_empty() {
+            return Ok(leaves);
+        }
+        wave = (wave * 2).min(search.service.inner.config.split_concurrency.max(1));
+        let run = batch.iter().map(|placed| search.clone().run_first(placed.clone(), Some(left)));
+        for (placed, leaf) in batch.iter().zip(futures::future::try_join_all(run).await?) {
+            let taken = leaf.found.as_ref().map_or(0, |(_, found)| found.taken);
+            // Those before it have left it fewer than it was told.
+            let leaf = match taken > left {
+                true => search.clone().run_first(placed.clone(), Some(left)).await?,
+                false => leaf,
+            };
+            left = left.saturating_sub(taken);
+            let cut_short = leaf.found.as_ref().is_some_and(|(_, found)| found.cut_short);
+            leaves.push(leaf);
+            if cut_short {
+                return Ok(leaves);
+            }
+        }
+    }
+}
+
+/// Searches one split after the other until there are enough hits.
+async fn search_in_place(
+    search: &Arc<SplitSearch>,
+    mut splits: Vec<Placed>,
+    top_k: usize,
+) -> Result<Vec<Leaf>> {
+    let ranking = &search.request.ranking;
+    if let ([Key { by: By::Place(before), .. }], Some([SortValue::Long(after)])) =
+        (&ranking.keys[..], ranking.after.as_deref())
+    {
+        splits.retain(|placed| i128::from(before + placed.places.end) > i128::from(*after) + 1);
+    }
+    let mut leaves: Vec<Leaf> = Vec::new();
+    let mut found = 0;
+    let mut wave = 1;
+    let mut splits = splits.into_iter();
+    loop {
+        let batch: Vec<Placed> = splits.by_ref().take(wave).collect();
+        if batch.is_empty() || (found >= top_k && !leaves.is_empty()) {
+            return Ok(leaves);
+        }
+        wave = (wave * 2).min(search.service.inner.config.split_concurrency.max(1));
+        let run = batch.into_iter().map(|placed| search.clone().run(placed));
+        for leaf in futures::future::try_join_all(run).await? {
+            found += leaf.found.as_ref().map_or(0, |(_, leaf)| leaf.hits.len());
+            leaves.push(leaf);
+        }
     }
 }
 

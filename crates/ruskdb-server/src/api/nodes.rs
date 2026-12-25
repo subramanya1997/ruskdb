@@ -1,13 +1,9 @@
-//! `/`, `_nodes` and `_tasks`: about the node that answers. It knows of no
-//! others.
-
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+//! `/` and `_nodes`: about the node that answers. It knows of no others.
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, Uri};
-use ruskdb_common::{Error, Problem, Result};
+use axum::http::Uri;
+use ruskdb_common::{Error, Result};
 use ruskdb_metastore::names::matches;
 use ruskdb_metastore::{Expand, now_ms};
 use serde_json::{Map, Value, json};
@@ -102,10 +98,15 @@ fn in_memory(memory: &machine::Memory) -> Value {
     })
 }
 
-/// Whether a list of nodes has this one in it. Later entries have the last
-/// word, as in `_all,master:false`.
-fn is_selected(node: &Node, list: &str) -> bool {
+/// Whether a list of nodes has this one in it.
+pub(super) fn is_selected(node: &Node, list: &str) -> bool {
     let who = &node.identity;
+    has_node(list, &[&who.id, &who.name, &who.host, who.ip(), "_local"])
+}
+
+/// Whether a list of nodes has one in it that goes by any of these names.
+/// Later entries have the last word, as in `_all,master:false`.
+pub(super) fn has_node(list: &str, names: &[&str]) -> bool {
     let mut selected = false;
     for entry in list.split(',').map(str::trim) {
         if let Some((what, value)) = entry.split_once(':') {
@@ -122,9 +123,7 @@ fn is_selected(node: &Node, list: &str) -> bool {
             }
             continue;
         }
-        let names = [who.id.as_str(), who.name.as_str(), who.host.as_str(), who.ip()];
-        selected |= matches!(entry, "" | "_all" | "_local" | "_master")
-            || names.iter().any(|name| matches(entry, name));
+        selected |= matches!(entry, "" | "_all" | "_master") || names.iter().any(|name| matches(entry, name));
     }
     selected
 }
@@ -395,107 +394,6 @@ pub(super) async fn stats_of_index_metrics(
     show_stats(&node, &uri, &list, Some(&metrics), Some(&of_indexes), &params).await
 }
 
-const LISTING: &str = "cluster:monitor/tasks/lists";
-
-/// Requests are not registered as they run. The one that is known to be
-/// running is the one that asks.
-struct Task {
-    id: u64,
-    started: Instant,
-    started_ms: u64,
-}
-
-impl Task {
-    fn new() -> Self {
-        static LAST: AtomicU64 = AtomicU64::new(0);
-        let id = LAST.fetch_add(1, Ordering::Relaxed) + 1;
-        Self { id, started: Instant::now(), started_ms: now_ms() }
-    }
-
-    fn describe(&self, node: &Node, detailed: bool, headers: &HeaderMap) -> Value {
-        let mut out = json!({
-            "node": node.identity.id,
-            "id": self.id,
-            "type": "transport",
-            "action": LISTING,
-            "start_time_in_millis": self.started_ms,
-            "running_time_in_nanos": self.started.elapsed().as_nanos() as u64,
-            "cancellable": false,
-            "headers": {},
-        });
-        if detailed {
-            out["description"] = "".into();
-        }
-        if let Some(id) = headers.get("x-opaque-id").and_then(|id| id.to_str().ok()) {
-            out["headers"]["X-Opaque-Id"] = id.into();
-        }
-        out
-    }
-}
-
-fn is_listed(node: &Node, params: &Params) -> bool {
-    let actions = params.get("actions").map_or("*", String::as_str);
-    let nodes = params.get("nodes").or_else(|| params.get("node_id")).map_or("_all", String::as_str);
-    actions.split(',').any(|action| action.is_empty() || matches(action, LISTING))
-        && is_selected(node, nodes)
-        && params.get("parent_task_id").is_none_or(String::is_empty)
-}
-
-/// `GET /_tasks`.
-pub(super) async fn tasks(
-    State(node): State<Node>,
-    Query(params): Query<Params>,
-    headers: HeaderMap,
-) -> ApiResult {
-    let task = Task::new();
-    let listed = is_listed(&node, &params);
-    let described = task.describe(&node, flag(&params, "detailed"), &headers);
-    let id = format!("{}:{}", node.identity.id, task.id);
-    let tasks: Map<String, Value> = listed.then(|| (id, described.clone())).into_iter().collect();
-    Ok(Json(match params.get("group_by").map(String::as_str) {
-        None | Some("nodes") if listed => {
-            let mut who = outline(&node);
-            who["host"] = node.identity.host.as_str().into();
-            who["ip"] = node.identity.address().into();
-            who["tasks"] = tasks.into();
-            json!({ "nodes": { &node.identity.id: who } })
-        }
-        None | Some("nodes") => json!({ "nodes": {} }),
-        Some("parents") => json!({ "tasks": tasks }),
-        Some("none") => json!({ "tasks": tasks.into_values().collect::<Vec<_>>() }),
-        Some(other) => {
-            return Err(Error::invalid(format!(
-                "[group_by] must be one of [nodes], [parents] or [none] but was [{other}]"
-            ))
-            .into());
-        }
-    }))
-}
-
-fn no_task(id: &str) -> Error {
-    if id.rsplit_once(':').is_none_or(|(node, number)| node.is_empty() || number.parse::<u64>().is_err()) {
-        return Error::invalid(format!("malformed task id {id}"));
-    }
-    let reason = format!("task [{id}] isn't running and hasn't stored its results");
-    Problem::new(404, "resource_not_found_exception", reason).into()
-}
-
-/// `GET /_tasks/{id}`, `POST /_tasks/{id}/_cancel`: whichever it is has ended
-/// by now.
-pub(super) async fn task(Path(id): Path<String>) -> ApiResult {
-    Err(no_task(&id).into())
-}
-
-/// `POST /_tasks/_cancel`: none of them can be.
-pub(super) async fn cancel_tasks() -> ApiResult {
-    Ok(Json(json!({ "nodes": {} })))
-}
-
-/// The same as `tasks`, as one row of a table.
-pub(super) fn listing(node: &Node, params: &Params, headers: &HeaderMap) -> Option<Value> {
-    is_listed(node, params).then(|| Task::new().describe(node, true, headers))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -513,13 +411,5 @@ mod tests {
         for none in ["x", "_all,master:false", "ingest:false", "coordinating_only:true", "rack:1"] {
             assert!(!is_selected(&node, none), "{none}");
         }
-    }
-
-    #[test]
-    fn ids_of_tasks() {
-        assert!(no_task("foo").to_string().contains("malformed"));
-        assert!(no_task(":1").to_string().contains("malformed"));
-        assert!(no_task("a:x").to_string().contains("malformed"));
-        assert!(no_task("a:1").to_string().contains("isn't running"));
     }
 }

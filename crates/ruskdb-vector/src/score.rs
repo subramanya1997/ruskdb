@@ -23,7 +23,6 @@ enum Stored {
 }
 
 #[derive(Debug)]
-
 enum Query {
     /// With a length of 1 where only the angle counts.
     Floats(Vec<f32>),
@@ -38,7 +37,8 @@ impl Scorer {
         let mut space = Space { similarity, ..own };
         let stored = if own.keeps_units() && !space.keeps_units() {
             Stored::Shortened
-        } else if space.keeps_magnitudes() && !own.keeps_magnitudes() {
+        } else if space.element.is_float() && similarity == Similarity::Cosine && own.similarity != similarity
+        {
             Stored::Unmeasured
         } else {
             Stored::Fit
@@ -98,7 +98,9 @@ impl Scorer {
                     if wide { kernel::dot_floats(query, stored) } else { kernel::dot_bfloats(query, stored) };
                 match similarity {
                     Similarity::MaxInnerProduct => of_product(product),
-                    Similarity::Cosine if wide => of_cosine(product / magnitude),
+                    Similarity::Cosine if wide || self.stored == Stored::Unmeasured => {
+                        of_cosine(product / magnitude)
+                    }
                     _ => of_cosine(product),
                 }
             }

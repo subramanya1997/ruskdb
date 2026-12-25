@@ -362,7 +362,7 @@ fn read_oversample(value: &Value) -> Result<f64> {
         }
         Some(oversample) => decimal(oversample)?,
     };
-    if oversample != 0.0 && !(oversample >= 1.0) {
+    if oversample != 0.0 && (oversample.is_nan() || oversample < 1.0) {
         return Err(refused("oversample must be greater than 1 or exactly 0"));
     }
     if oversample > 10.0 {

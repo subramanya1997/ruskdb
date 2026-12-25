@@ -6,15 +6,18 @@ use std::time::{Duration, Instant};
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
+use axum::http::HeaderMap;
 use ruskdb_common::{Error, Problem};
 use ruskdb_metastore::{Expand, Manifest};
 use serde_json::{Map, Value, json};
 
 use super::conditions::validation_failed;
 use super::options::{Params, expand, flag, strict_flag};
+use super::tasks::opaque_id;
 use super::{ApiResult, json_body, settings};
 use crate::Node;
 use crate::counters::Count;
+use crate::tasks::{About, Silent};
 
 /// On how many copies something was done. How many copies the bucket keeps is
 /// not known here, so only one is said to have been reached.
@@ -92,6 +95,7 @@ pub(super) async fn force_merge(
     State(node): State<Node>,
     Path(index): Path<String>,
     Query(params): Query<Params>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult {
     // Our own tools have always sent an empty object.
@@ -112,14 +116,21 @@ pub(super) async fn force_merge(
             return Err(validation_failed(&[reason.into()]).into());
         }
     }
-    if !strict_flag(&params, "wait_for_completion")?.unwrap_or(true) {
-        return Err(Error::invalid("[wait_for_completion=false] is not supported yet").into());
-    }
+    let waits = strict_flag(&params, "wait_for_completion")?.unwrap_or(true);
     let found = node.metastore.find(&index, &expand(&params, Expand::DOCUMENTS)?, Duration::ZERO).await?;
     // Seen through even if the caller stops waiting, or a merge that takes
     // longer than the client's patience would never get done.
-    let merging = tokio::spawn({
-        let (node, found) = (node.clone(), found.clone());
+    let names = found.iter().map(|known| known.config.name.as_str()).collect::<Vec<_>>().join(", ");
+    let about = About {
+        action: "indices:admin/forcemerge",
+        description: format!("force-merge [{names}]"),
+        cancellable: false,
+        opaque_id: opaque_id(&headers),
+    };
+    let task = node.tasks.begin(&node.identity.id, about, Arc::new(Silent))?;
+    let shards = shards(&found);
+    let merging = {
+        let node = node.clone();
         async move {
             let (mut merges, mut splits) = (0, 0);
             for known in found {
@@ -129,14 +140,24 @@ pub(super) async fn force_merge(
                 }
                 splits += node.metastore.refresh(name).await?.splits.len();
             }
-            Ok::<_, Error>((merges, splits))
+            Ok(json!({ "acknowledged": true, "_shards": shards, "merges": merges, "splits": splits }))
         }
+    };
+    if !waits {
+        return Ok(Json(json!({ "task": node.in_background(task, merging).await? })));
+    }
+    let merging = tokio::spawn(async move {
+        let _task = task;
+        merging.await
     });
-    let (merges, splits) = merging.await.map_err(Error::internal)??;
-    let shards = shards(&found);
-    Ok(Json(json!({ "acknowledged": true, "_shards": shards, "merges": merges, "splits": splits })))
+    Ok(Json(merging.await.map_err(Error::internal)??))
 }
 
-pub(super) async fn force_merge_all(state: State<Node>, params: Query<Params>, body: Bytes) -> ApiResult {
-    force_merge(state, Path("_all".into()), params, body).await
+pub(super) async fn force_merge_all(
+    state: State<Node>,
+    params: Query<Params>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult {
+    force_merge(state, Path("_all".into()), params, headers, body).await
 }
