@@ -67,6 +67,7 @@ pub struct QueryBuilder {
 }
 
 /// The settings of an index that queries heed.
+#[derive(Clone, Copy)]
 struct Settings {
     /// Letters in a regular expression.
     max_regex_length: usize,
@@ -179,6 +180,13 @@ impl QueryBuilder {
         let mapper = Arc::new(mapper);
         let fields = Arc::new(Fields { mapper: mapper.clone(), index: index.into() });
         Self { mapper, fields, analyzer, settings }
+    }
+
+    /// The same with the runtime fields that a request brings along.
+    pub(crate) fn with_runtime(&self, definitions: &Map<String, Value>) -> Result<Self> {
+        let mapper = Arc::new(self.mapper.with_runtime(definitions)?);
+        let fields = Arc::new(Fields { mapper: mapper.clone(), index: self.fields.index.clone() });
+        Ok(Self { mapper, fields, analyzer: self.analyzer.clone(), settings: self.settings })
     }
 
     /// What scripts can name in the index.
@@ -506,7 +514,7 @@ impl QueryBuilder {
             return (None, None);
         };
         match kind {
-            "range" => match self.mapper.mapped(timestamp_field) {
+            "range" => match self.mapper.mapped(timestamp_field).filter(|field| field.runtime.is_none()) {
                 Some(field) if body.get(timestamp_field).is_some_and(Value::is_object) => {
                     self.moments(field, &body[timestamp_field], now)
                 }

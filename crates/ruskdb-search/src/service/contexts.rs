@@ -147,7 +147,7 @@ impl SearchService {
         let begun = now_ms();
         let mut parts = self.parts(scope.into()).await?;
         if let Some(filter) = filter {
-            parts = self.possible(parts, filter).await?;
+            parts = self.possible(parts, filter, None).await?;
         }
         let context = self.hold(&parts, begun, keep_alive, Holder::Client).await?;
         Ok((context.to_id(&self.secret().await?)?, parts.len()))

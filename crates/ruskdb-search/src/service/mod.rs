@@ -24,7 +24,7 @@ use ruskdb_common::{Error, FailedShard, IndexConfig, KeptSource, Problem, Result
 use ruskdb_metastore::{Access, Expand, Manifest, Metastore, SplitMeta, Target, VersionsMeta, split_key};
 use ruskdb_split::{DeletedDocs, DocMapper, SplitCache, SplitDirectory, SplitNumbers, Versions, read_error};
 use ruskdb_storage::Storage;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use tantivy::schema::Schema;
 use tantivy::{Executor, Index, ReloadPolicy, Searcher};
 use tokio::sync::OnceCell;
@@ -33,7 +33,7 @@ use crate::aggs;
 use crate::leaf::SplitStats;
 use crate::query::{QueryBuilder, changes_with_time};
 use crate::ranking::SortValue;
-use crate::request::{SearchRequest, SourceFilter, StoredFields, TrackTotal};
+use crate::request::{RuntimeMappings, SearchRequest, SourceFilter, StoredFields, TrackTotal};
 use crate::response::{Hit, SearchResponse};
 use crate::restrict::IdHashes;
 use crate::suggest::Vocabulary;
@@ -98,7 +98,7 @@ impl Default for SearchConfig {
 }
 
 pub(crate) struct QueryContext {
-    pub config: IndexConfig,
+    pub config: Arc<IndexConfig>,
     pub builder: QueryBuilder,
     /// The fields whose values are copied to another, by that one.
     copies: BTreeMap<String, Vec<String>>,
@@ -114,7 +114,12 @@ impl QueryContext {
             }
         }
         let builder = QueryBuilder::for_index(config)?;
-        Ok(Self { config: config.clone(), builder, copies })
+        Ok(Self { config: Arc::new(config.clone()), builder, copies })
+    }
+
+    fn with_runtime(&self, definitions: &Map<String, Value>) -> Result<Self> {
+        let builder = self.builder.with_runtime(definitions)?;
+        Ok(Self { config: self.config.clone(), builder, copies: self.copies.clone() })
     }
 
     /// A setting of the index that is a number, which may be given as text.
@@ -401,13 +406,27 @@ impl SearchService {
     fn context(&self, manifest: &Manifest) -> Result<Arc<QueryContext>> {
         let name = &manifest.config.name;
         if let Some(ctx) = self.inner.contexts.lock().get(name)
-            && ctx.config == manifest.config
+            && *ctx.config == manifest.config
         {
             return Ok(ctx.clone());
         }
         let ctx = Arc::new(QueryContext::new(&manifest.config)?);
         self.inner.contexts.lock().insert(name.clone(), ctx.clone());
         Ok(ctx)
+    }
+
+    /// The same with the runtime fields that a request brings along.
+    async fn context_with(
+        &self,
+        manifest: &Manifest,
+        runtime: Option<&RuntimeMappings>,
+    ) -> Result<Arc<QueryContext>> {
+        let ctx = self.context(manifest)?;
+        let Some(definitions) = runtime.cloned() else { return Ok(ctx) };
+        // Scripts take a while to compile.
+        let _turn = self.inner.slow_builds.acquire().await.map_err(Error::internal)?;
+        let made = tokio::task::spawn_blocking(move || ctx.with_runtime(&definitions));
+        made.await.map_err(join_err)?.map(Arc::new)
     }
 
     /// The open reader of a split, with every field of `schema`: one that was

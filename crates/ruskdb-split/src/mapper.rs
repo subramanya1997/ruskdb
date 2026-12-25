@@ -820,6 +820,11 @@ impl DocMapper {
         self.fields.iter().filter(move |field| !hidden(field)).chain(self.runtime.values())
     }
 
+    /// Those that are made when they are asked for.
+    pub fn runtime_fields(&self) -> impl Iterator<Item = &MappedField> {
+        self.runtime.values()
+    }
+
     /// Every `text` field that is not a sub-field, the default targets of a
     /// `query_string`.
     pub fn text_fields(&self) -> Vec<Field> {

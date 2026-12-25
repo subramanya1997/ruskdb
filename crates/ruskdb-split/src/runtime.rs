@@ -15,6 +15,7 @@ use crate::values::{DATE_FORMAT, Reading};
 pub struct RuntimeField {
     /// None if they are what the source has under the name of the field.
     pub script: Option<FieldScript>,
+    pub meta: BTreeMap<String, String>,
 }
 
 /// A script that says what values a field has.
@@ -45,15 +46,24 @@ pub(crate) fn define<'a>(
         let Value::Object(options) = definition else { continue };
         let script = script(options)?;
         let Some(Value::Object(members)) = options.get("fields") else {
-            fields.insert(name.clone(), (reading(name, options)?, RuntimeField { script }));
+            fields.insert(
+                name.clone(),
+                (reading(name, options)?, RuntimeField { script, meta: meta(options) }),
+            );
             continue;
         };
         for (member, options) in members.iter().filter_map(|(name, own)| Some((name, own.as_object()?))) {
             let script = script.clone().map(|script| FieldScript { member: Some(member.clone()), ..script });
-            fields.insert(format!("{name}.{member}"), (reading(member, options)?, RuntimeField { script }));
+            let field = (reading(member, options)?, RuntimeField { script, meta: meta(options) });
+            fields.insert(format!("{name}.{member}"), field);
         }
     }
     Ok(fields)
+}
+
+fn meta(options: &Map<String, Value>) -> BTreeMap<String, String> {
+    let meta = options.get("meta").and_then(Value::as_object).into_iter().flatten();
+    meta.filter_map(|(key, value)| Some((key.clone(), value.as_str()?.to_string()))).collect()
 }
 
 fn script(options: &Map<String, Value>) -> Result<Option<FieldScript>> {

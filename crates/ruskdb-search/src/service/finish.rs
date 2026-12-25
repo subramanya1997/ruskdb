@@ -47,7 +47,7 @@ impl SearchService {
         if parts.len() > 1 && in_order(request, moment) {
             return self.search_in_turn(parts, request, moment).await;
         }
-        let request = &*self.comparable(parts, request, moment)?;
+        let request = &*self.comparable(parts, request, moment).await?;
         let single = parts.len() == 1;
         let numbered = parts.iter().enumerate();
         let searches =
@@ -68,7 +68,7 @@ impl SearchService {
     /// The request with whole numbers of one index and fractions of another
     /// both sorted by as fractions, so that the last value of a page means the
     /// same to each.
-    fn comparable<'a>(
+    async fn comparable<'a>(
         &self,
         parts: &[Part],
         request: &'a SearchRequest,
@@ -85,7 +85,9 @@ impl SearchService {
             }
             let mut kinds = HashSet::new();
             for part in parts.iter().filter(|part| part.gone.is_none()) {
-                let ctx = self.context(&part.manifest)?;
+                // One that cannot be made sense of is reported by the search.
+                let ctx = self.context_with(&part.manifest, request.runtime_mappings.as_ref()).await;
+                let Ok(ctx) = ctx else { continue };
                 let kind = match ctx.builder.mapper().mapped(&key.field) {
                     Some(field) => Some(field.kind),
                     None => key.unmapped_type.as_deref().and_then(Kind::parse),

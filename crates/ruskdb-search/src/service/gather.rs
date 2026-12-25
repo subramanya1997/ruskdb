@@ -135,7 +135,11 @@ fn share(slice: &Slice, mapper: &DocMapper, hashes: &IdHashes) -> Result<Option<
     };
     match mapper.mapped(field) {
         None => Err(illegal(format!("field {field} not found"))),
-        Some(mapped) if mapped.fast && Held::of(mapped.kind).is_some_and(Held::is_number) => {
+        Some(mapped)
+            if mapped.fast
+                && mapped.runtime.is_none()
+                && Held::of(mapped.kind).is_some_and(Held::is_number) =>
+        {
             Ok(Some(share(ShareBy::Column(field.to_string()))))
         }
         Some(_) => Err(illegal(format!("cannot load numeric doc values on {field}"))),
@@ -356,7 +360,7 @@ impl SearchService {
         let filtered = part.filter.as_ref().map(|filter| filtered(asked, filter));
         let request = filtered.as_ref().unwrap_or(asked);
         let index = manifest.config.name.as_str();
-        let ctx = self.context(manifest)?;
+        let ctx = self.context_with(manifest, request.runtime_mappings.as_ref()).await?;
         let mut stats = SearchStats { splits_total: manifest.splits.len(), ..Default::default() };
         let planning = Instant::now();
         let deadline = request.timeout.map(|timeout| started + timeout);

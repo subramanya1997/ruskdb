@@ -1,18 +1,26 @@
 //! Which indexes can have something for a filter.
 
 use ruskdb_common::Result;
+use ruskdb_split::DocMapper;
 use serde_json::{Map, Value, json};
 
 use super::failures::Stop;
 use super::{Moment, Part, SearchService};
-use crate::request::{SearchRequest, TrackTotal};
+use crate::request::{RuntimeMappings, SearchRequest, TrackTotal};
 
 /// The ranges in a filter and how they are combined, with everything else
-/// taken to match. `None` if that leaves nothing to look for.
-fn ranges(dsl: &Value) -> Option<Value> {
+/// taken to match: finding out about runtime fields would take a script.
+/// `None` if that leaves nothing to look for.
+fn ranges(dsl: &Value, mapper: &DocMapper) -> Option<Value> {
+    let ranges = |dsl: &Value| ranges(dsl, mapper);
     let (kind, body) = dsl.as_object().filter(|dsl| dsl.len() == 1)?.iter().next()?;
     match kind.as_str() {
-        "range" | "match_none" => Some(dsl.clone()),
+        "range" => {
+            let is_made = |name: &String| mapper.mapped(name).is_some_and(|field| field.runtime.is_some());
+            let made = body.as_object().is_some_and(|fields| fields.keys().any(is_made));
+            (!made).then(|| dsl.clone())
+        }
+        "match_none" => Some(dsl.clone()),
         "constant_score" => ranges(body.get("filter")?),
         "bool" => {
             let clauses = |kind: &str| match body.get(kind) {
@@ -20,8 +28,11 @@ fn ranges(dsl: &Value) -> Option<Value> {
                 Some(clause) => vec![clause],
                 None => Vec::new(),
             };
-            let all: Vec<Value> =
-                [clauses("must"), clauses("filter")].concat().into_iter().filter_map(ranges).collect();
+            let all: Vec<Value> = [clauses("must"), clauses("filter")]
+                .concat()
+                .into_iter()
+                .filter_map(|clause| ranges(clause))
+                .collect();
             let should = clauses("should");
             let any: Vec<Value> = should.iter().filter_map(|clause| ranges(clause)).collect();
             // One of them has to match only if nothing else does.
@@ -46,20 +57,26 @@ fn ranges(dsl: &Value) -> Option<Value> {
 impl SearchService {
     /// Leaves out the indexes that have nothing within the ranges of a
     /// filter. Its other clauses are not looked at, as in Elasticsearch.
-    pub(super) async fn possible(&self, parts: Vec<Part>, filter: &Value) -> Result<Vec<Part>> {
+    pub(super) async fn possible(
+        &self,
+        parts: Vec<Part>,
+        filter: &Value,
+        runtime: Option<&RuntimeMappings>,
+    ) -> Result<Vec<Part>> {
         let request = |query: &Value| SearchRequest {
             query: Some(query.clone()),
             size: 0,
             terminate_after: Some(1),
+            runtime_mappings: runtime.cloned(),
             track_total: TrackTotal::Exact,
             ..SearchRequest::default()
         };
-        let ranges = ranges(filter);
         let mut possible = Vec::with_capacity(parts.len());
         for part in parts {
             // The whole filter has to make sense. If it does not for the
             // fields of an index, searching that will tell.
-            match self.context(&part.manifest)?.builder.build(filter).map_err(Stop::of_query) {
+            let ctx = self.context_with(&part.manifest, runtime).await?;
+            match ctx.builder.build(filter).map_err(Stop::of_query) {
                 Ok(_) => {}
                 Err(Stop::Request(error)) => return Err(error),
                 Err(Stop::Index(_)) => {
@@ -67,7 +84,7 @@ impl SearchService {
                     continue;
                 }
             }
-            let found = match &ranges {
+            let found = match &ranges(filter, ctx.builder.mapper()) {
                 Some(ranges) => {
                     let part = std::slice::from_ref(&part);
                     self.search_in(part, &request(ranges), Moment::begin()).await?.total > 0
