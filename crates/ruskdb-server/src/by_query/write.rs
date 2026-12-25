@@ -122,10 +122,7 @@ impl Run {
     async fn place_of(&self, name: &str) -> Result<Destination<'static>> {
         let request = &self.operation.request;
         match &request.kind {
-            Kind::Copy(target) => {
-                let creates = target.create && request.may_create;
-                self.node.index_to_write(name, target.goal(), creates).await
-            }
+            Kind::Copy(target) => self.node.index_to_write(name, target.goal(), request.may_create).await,
             // Documents that stay where they are.
             _ => Ok(Destination { index: Cow::Owned(name.to_string()), within: None }),
         }

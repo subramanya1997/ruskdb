@@ -152,6 +152,19 @@ superseded for five minutes are removed by the hourly sweep. The object is
 limited to 16 MiB, because every node reads all of it after a change: what is
 larger should be an object of its own that a section refers to.
 
+`PUT /_cluster/settings` takes three kinds of settings. `action.*` for
+automatic creation and for deleting by pattern do what they say. Those about
+moving shards, electing a master, recovery, log levels and memory limits
+(`indices.breaker.*`, `cluster.max_shards_per_node`) are kept and returned for
+clients that set them, **and have no effect**. All others are refused. Voting
+exclusions are likewise only remembered, `_cluster/reroute` declines every
+command, and `_cluster/allocation/explain` says where the one shard of an index
+is: on any node that is asked.
+
+`_health_report` is about the bucket and the node that answers. An index whose
+manifest cannot be read makes it red, and so does a node with less than 512 MiB
+of disk left; below 5 GiB it is yellow.
+
 One indexer owns an index (later: a shard of an index) at a time. Ownership is
 an epoch number stored in the manifest; a stale indexer's publish fails the
 put-if-absent check, so a paused or partitioned node cannot corrupt anything.
@@ -197,18 +210,26 @@ A data stream is an entry in the registry: its indexes in order, of which the
 last one takes new documents, and the highest number one of them has had. A
 name of a stream is resolved like an alias, into its indexes; aliases of a
 stream belong to the stream and so need no change when it goes on. The first
-`create` for a name that a template with `data_stream` matches creates the
-stream, any other kind of write to it is refused. An index is created before it
-joins a stream and deleted after it has left, so that a stream never refers to
-an index that does not exist. A node that stops in between leaves a hidden
-index that belongs to nothing (`.ds-<stream>-<date>-<number>`); the next one
-takes the next number that is free. Of several nodes that roll a stream over at
-once, one succeeds and the others delete the index they made; those that only
-wanted to write then write to the new one. Another node may add documents to
-the previous index until it asks for the registry again (`--refresh-interval-ms`),
-which is harmless: they are part of the stream all the same. Indexes of a
-stream take one `@timestamp` per document, and use it to leave out segments a
-search for a time cannot find anything in.
+document for a name that a template with `data_stream` matches creates the
+stream, even if it is then refused: only `create` may write to one. An index is
+created before it joins a stream and deleted after it has left, so that a
+stream never refers to an index that does not exist. A node that stops in
+between leaves a hidden index that belongs to nothing
+(`.ds-<stream>-<date>-<number>`); the next one takes the next number that is
+free. Of several nodes that roll a stream over at once, one succeeds and the
+others delete the index they made; those that only wanted to write then write
+to the new one. Another node may add documents to the previous index until it
+asks for the registry again (`--refresh-interval-ms`), which is harmless: they
+are part of the stream all the same. Indexes of a stream take one `@timestamp`
+per document, and use it to leave out segments a search for a time cannot find
+anything in.
+
+The entry also holds settings and mappings the stream has itself
+(`_data_stream/{name}/_settings`, `_mappings`), which its next indexes get over
+what the template says. A refresh interval is also given to the indexes it has,
+and a number of replicas to the last one, after the entry has been changed, so
+that an index created meanwhile has them too. An index that does not let its
+settings be changed is reported, and the others are changed all the same.
 
 `_clone`, `_shrink` and `_split` all make a copy, since the number of shards is
 only a setting here. The bucket copies the files, which get new names, so
@@ -482,6 +503,27 @@ they did not exist.
 - `text` with `doc_values`: the words in the index and the whole text in a
   column, to sort and to group by. Without `index`, terms and patterns are
   compared with the whole text.
+
+### What is kept of a source
+
+A split stores the JSON of each document as it was sent, compressed. An index
+can ask for less: nothing (`index.mapping.source.mode: disabled`, or
+`_source.enabled: false`), or a part (`_source.includes` and `excludes`). All
+of a document is indexed either way, and the schema stays the same; the field
+of the source just has no value. This is fixed when the index is created.
+
+Without a source `_update` is refused, and so is a search that wants a part of
+the source, because an answer without it would look as if the document lacked
+those fields. `fields` and `highlight`, which read the source, find nothing.
+Where a part was left out, an update starts from the part that is there.
+
+Fields with `store: true` do not depend on it. Usually their values are taken
+from the source, so that asking for `store` costs nothing. Only an index that
+leaves out some of the source holds them a second time, as JSON next to it,
+which `stored_fields` and `highlight` then read.
+
+`synthetic` is refused until it is done. `_source.mode` in a mapping has no
+effect but a warning, as in Elasticsearch 9.
 
 ### Text analysis and synonyms
 

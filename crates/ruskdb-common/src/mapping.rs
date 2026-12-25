@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::kind::mapping_error;
+use crate::source::{merge_source, settle_source};
 use crate::{Error, Kind, Problem, Result};
 
 /// What happens to a field of a document that the mapping does not know.
@@ -625,6 +626,14 @@ impl Mapping {
         if let Some(value) = self.options.get_mut("dynamic") {
             *value = Dynamic::parse(value)?.name().into();
         }
+        if let Some(source) = self.options.get_mut("_source") {
+            let says = |options: &Map<String, Value>| options.keys().any(|option| option != "mode");
+            let says_nothing = source.as_object().is_some_and(|options| !says(options));
+            settle_source(source)?;
+            if says_nothing {
+                self.options.remove("_source");
+            }
+        }
         for name in self.properties.keys().filter(|name| name.starts_with('_')) {
             if METADATA.contains(&name.as_str()) {
                 return Err(mapping_error(format!(
@@ -706,6 +715,7 @@ impl Mapping {
                     }
                     self.options.insert(option.clone(), Value::Object(fields));
                 }
+                ("_source", known, new) => merge_source(known.as_deref(), new)?,
                 _ => {
                     self.options.insert(option.clone(), value.clone());
                 }
@@ -791,6 +801,10 @@ impl Mapping {
 
     fn to_json(&self) -> Value {
         let mut out = self.options.clone();
+        // Said, but only what holds anyway.
+        if out.get("_source").and_then(Value::as_object).is_some_and(Map::is_empty) {
+            out.remove("_source");
+        }
         if !self.properties.is_empty() {
             let fields = self.properties.iter().map(|(name, field)| (name.clone(), field.to_json()));
             out.insert("properties".into(), Value::Object(fields.collect()));

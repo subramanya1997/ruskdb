@@ -931,6 +931,7 @@ mod tests {
                 hidden,
                 allow_custom_routing: false,
                 rollover_on_write: false,
+                own: Default::default(),
             };
             let create = |streams: &mut Streams| streams.create(name, stream.clone());
             store.registry().update(create).await.unwrap();

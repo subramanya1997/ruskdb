@@ -248,7 +248,7 @@ pub(super) fn all_found(asked: SearchRequest, wrong: &mut Vec<String>) -> Result
     } else if wrong.is_empty() {
         scrolled.validate()?;
     }
-    if !matches!(asked.stored_fields, None | Some(StoredFields::Named { source: true })) {
+    if !matches!(asked.stored_fields, None | Some(StoredFields::Named { source: true, .. })) {
         wrong.push("stored_fields is not supported in this context".into());
     }
     Ok(SearchRequest {

@@ -6,6 +6,8 @@
 //! taken out. A node that stops in between leaves an index that belongs to no
 //! stream; the next one then has a higher number.
 
+mod own;
+
 use std::time::Duration;
 
 use ruskdb_common::{Error, IndexConfig, Problem, Result, TIMESTAMP};
@@ -13,12 +15,13 @@ use ruskdb_ingest::{Action, Condition, DocInput};
 use ruskdb_metastore::aliases::{Aliases, Change};
 use ruskdb_metastore::names::{Destination, Within, date_name};
 use ruskdb_metastore::streams::{index_name, no_such_stream, validate_stream_name};
-use ruskdb_metastore::{Alias, Backing, Manifest, Stream, Streams, now_ms};
+use ruskdb_metastore::{Alias, Backing, Manifest, Own, Stream, Streams, now_ms};
 use serde_json::json;
 
+pub(crate) use self::own::{Outlook, Reach, reach};
 use crate::Node;
 use crate::api::settings;
-use crate::templates::{IndexTemplate, Templates};
+use crate::templates::{IndexTemplate, StreamTemplate, Templates};
 use crate::warnings::about_dots;
 
 /// Numbers to try for a new index, should those before be taken.
@@ -114,6 +117,19 @@ fn template_of<'a>(templates: &'a Templates, name: &str) -> Result<&'a IndexTemp
     }
 }
 
+/// A stream that is about to be created with these indexes.
+fn begin(about: StreamTemplate, generation: u64, indexes: Vec<Backing>) -> Stream {
+    Stream {
+        id: ulid::Ulid::new().to_string().to_lowercase(),
+        generation,
+        indexes,
+        hidden: about.hidden,
+        allow_custom_routing: about.allow_custom_routing,
+        rollover_on_write: false,
+        own: Own::default(),
+    }
+}
+
 /// The name of the index a stream has with this number, if created now.
 pub(crate) fn name_today(stream: &str, generation: u64) -> Result<String> {
     Ok(index_name(stream, &date_name("<{now/d}>", now_ms())?, generation))
@@ -135,7 +151,8 @@ fn adopt(config: &mut IndexConfig) -> Result<()> {
 impl Node {
     /// Where documents written under a name go to. A stream that is to have
     /// the documents and does not exist is created, if `creates` says that
-    /// there are new ones and that this is allowed.
+    /// there are some and that this is allowed. As in Elasticsearch it is
+    /// there even if none of them can be taken.
     pub async fn index_to_write(
         &self,
         name: &str,
@@ -219,15 +236,8 @@ impl Node {
         let aliases = templates.compose(name, template)?.aliases;
         aliases.values().try_for_each(check_alias_of_stream)?;
 
-        let (first, generation) = self.create_backing(&templates, name, 1).await?;
-        let stream = Stream {
-            id: ulid::Ulid::new().to_string().to_lowercase(),
-            generation,
-            indexes: vec![first.clone()],
-            hidden: about.hidden,
-            allow_custom_routing: about.allow_custom_routing,
-            rollover_on_write: false,
-        };
+        let (first, generation) = self.create_backing(&templates, name, 1, &Own::default()).await?;
+        let stream = begin(about, generation, vec![first.clone()]);
         let created = async {
             let edit = |all: &mut Aliases, streams: &mut Streams| {
                 streams.create(name, stream.clone())?;
@@ -275,10 +285,10 @@ impl Node {
         templates: &Templates,
         stream: &str,
         generation: u64,
+        own: &Own,
     ) -> Result<(Backing, u64)> {
-        let template = template_of(templates, stream)?;
         for generation in generation..generation.saturating_add(MAX_TRIES) {
-            let mut design = templates.compose(&name_today(stream, generation)?, template)?;
+            let mut design = own::design(templates, stream, &name_today(stream, generation)?, own)?;
             adopt(&mut design.config)?;
             // Searches for a time then leave out what is of another.
             design.config.timestamp_field.get_or_insert_with(|| TIMESTAMP.into());
@@ -301,11 +311,16 @@ impl Node {
     /// with a conflict if somebody else has done that since `seen`.
     pub(crate) async fn move_on(&self, name: &str, seen: &Stream) -> Result<String> {
         let templates = self.templates().await?;
-        let (next, generation) = self.create_backing(&templates, name, seen.generation + 1).await?;
+        let (next, generation) =
+            self.create_backing(&templates, name, seen.generation + 1, &seen.own).await?;
         let last = seen.last();
         let edit = |streams: &mut Streams| {
             if streams.get(name).is_some_and(|stream| stream.id != seen.id) {
                 return Err(Error::Conflict(format!("data stream [{name}] is another by now")));
+            }
+            if streams.get(name).is_some_and(|stream| stream.own != seen.own) {
+                let what = "settings or mappings";
+                return Err(Error::Conflict(format!("{what} of data stream [{name}] have just changed")));
             }
             streams.move_on(name, last, next.clone(), generation)
         };
@@ -487,14 +502,7 @@ impl Node {
         for (manifest, _) in &indexes {
             self.reconfigure(manifest, adopt).await?;
         }
-        let stream = Stream {
-            id: ulid::Ulid::new().to_string().to_lowercase(),
-            generation: 1,
-            indexes: indexes.iter().map(|(manifest, _)| Backing::of(manifest)).collect(),
-            hidden: about.hidden,
-            allow_custom_routing: about.allow_custom_routing,
-            rollover_on_write: false,
-        };
+        let stream = begin(about, 1, indexes.iter().map(|(manifest, _)| Backing::of(manifest)).collect());
         let edit = |all: &mut Aliases, streams: &mut Streams| {
             if all.members(alias) != members {
                 return Err(Error::Conflict(format!("alias [{alias}] has been changed meanwhile")));

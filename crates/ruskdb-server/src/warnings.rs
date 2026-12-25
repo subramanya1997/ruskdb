@@ -107,6 +107,19 @@ pub(crate) fn about_doubles(templates: Option<&Value>, place: &str) {
     }
 }
 
+/// A mapping that says how the source is kept, as was once the way to do it.
+/// Elasticsearch takes no notice of it any more.
+pub(crate) fn about_source_mode(mapping: &Value) {
+    let mapping = mapping.get("_doc").filter(|inner| inner.is_object()).unwrap_or(mapping);
+    if mapping.get("_source").is_some_and(|source| source.get("mode").is_some()) {
+        warn(
+            "Configuring source mode in mappings is deprecated and will be removed in future versions. Use \
+             [index.mapping.source.mode] index setting instead."
+                .into(),
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
