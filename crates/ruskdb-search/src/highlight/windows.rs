@@ -78,14 +78,22 @@ impl<'a> Seeker<'a> {
 /// Windows of `size` units over the marks of a text, at most so many. One
 /// that reaches the space after the last value ends beyond that value. The
 /// marks are in order and do not overlap. While looking for more marks that
-/// fit into a window, a `margin` is left before the first.
-pub(super) fn windows(text: &str, marks: &[Mark], size: usize, margin: usize, most: usize) -> Vec<Fragment> {
+/// fit into a window, a `margin` is left before the first. There is none for
+/// a longer mark if it `has_gaps`.
+pub(super) fn windows(
+    text: &str,
+    marks: &[Mark],
+    has_gaps: impl Fn(&Mark) -> bool,
+    size: usize,
+    margin: usize,
+    most: usize,
+) -> Vec<Fragment> {
     let mut out: Vec<Fragment> = Vec::new();
     // Where the last window ends.
     let mut floor = 0;
     let mut next = 0;
     while let Some(mark) = marks.get(next).filter(|_| out.len() < most) {
-        if mark.start < floor {
+        if mark.start < floor || (has_gaps(mark) && units(&text[mark.start..mark.end]) > size) {
             next += 1;
             continue;
         }
@@ -152,7 +160,7 @@ pub(super) fn beginning(text: &str, size: usize, edges: &Edges, several: bool) -
         return None;
     }
     let end = Seeker::new(text, edges).end_within(text, forth(text, size), value);
-    (end > 0).then_some(0..end)
+    (end > 0 || (value == 0 && !several)).then_some(0..end)
 }
 
 #[cfg(test)]
@@ -170,7 +178,8 @@ mod tests {
             .collect();
         marks.sort_unstable();
         let spaced = format!("{text} ");
-        let found = windows(&spaced, &marks, size, 6, usize::MAX);
+        let found =
+            windows(&spaced, &marks, |mark| spaced[mark.start..mark.end].contains('-'), size, 6, usize::MAX);
         // Two values with a bar for the space between them.
         let values = match text.find('|') {
             Some(bar) => vec![(0, bar), (bar + 1, text.len())],
@@ -191,6 +200,12 @@ mod tests {
         // The end of the text is as good as a space.
         assert_eq!(shown("one two three four fiveandmore", &["two"], 18, &chars), ["one two three four"]);
         assert_eq!(shown("one two three fourandmore", &["two"], 18, &chars), ["one two three fourandmore"]);
+        // What is longer than a window is shown if it has no gaps.
+        let text = "one two three - four five six";
+        assert_eq!(shown(text, &["three - four", "five"], 18, &chars), ["two three - four five"]);
+        assert_eq!(shown(text, &["three - four"], 11, &chars), [""; 0]);
+        assert_eq!(shown(text, &["three - four", "five"], 11, &chars), ["four five six"]);
+        assert_eq!(shown(text, &["one two three"], 11, &chars), ["one two three"]);
     }
 
     #[test]
@@ -208,7 +223,7 @@ mod tests {
         let found = |size, several| beginning("one two ", size, &chars, several);
         assert_eq!((found(5, false), found(5, true)), (Some(0..7), Some(0..7)));
         assert_eq!((found(7, true), found(8, true), found(8, false)), (Some(0..7), None, Some(0..7)));
-        assert_eq!(beginning(" ", 5, &chars, false), None);
+        assert_eq!((beginning(" ", 5, &chars, false), beginning(" ", 5, &chars, true)), (Some(0..0), None));
     }
 
     #[test]

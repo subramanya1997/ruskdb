@@ -55,7 +55,7 @@ impl Matcher {
         }
         let scorer = self.weight(segment.split)?.scorer(segment.reader, 1.0).map_err(read_error)?;
         Ok(match asks_script(&*self.query) {
-            true => Matches::Asked(Among::new(scorer)),
+            true => Matches::Asked(Among::most(scorer)),
             false => Matches::Some(scorer),
         })
     }

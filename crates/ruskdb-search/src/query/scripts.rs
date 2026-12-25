@@ -22,6 +22,8 @@ use super::telling::{BestOf, Boosted};
 use super::two_steps::{COST, Clause, Judge, Judged, Judging, Stepping, SteppingWeight, TwoSteps};
 use super::word_stats::{Words, WordsHere};
 use super::{Building, Occasion, QueryBuilder};
+use crate::nested::inside::InsideQuery;
+use crate::nested::query::NestedQuery;
 use crate::scripts::{Ready, Run};
 use crate::together::{Choice, Together};
 
@@ -105,6 +107,10 @@ pub(crate) fn asks_script(query: &dyn Query) -> bool {
         asks_script(query.inner())
     } else if let Some(query) = query.downcast_ref::<ScriptScoreQuery>() {
         query.min_score.is_some() || asks_script(query.inner())
+    } else if let Some(query) = query.downcast_ref::<NestedQuery>() {
+        asks_script(&*query.objects)
+    } else if let Some(query) = query.downcast_ref::<InsideQuery>() {
+        asks_script(&*query.around)
     } else if let Some(query) = query.downcast_ref::<FunctionScoreQuery>() {
         query.asks_script()
     } else if let Some(query) = query.downcast_ref::<CoveringQuery>() {
@@ -134,7 +140,7 @@ impl ScoreScript {
     /// For use outside of a query.
     pub fn new(asked: &Asked, builder: &QueryBuilder, occasion: &Occasion) -> Result<Self> {
         let script = Ready::new(asked.clone(), Context::Score, builder.fields(), occasion);
-        Ok(Self::of(script.map_err(uncreated)?, &occasion.together))
+        Ok(Self::of(script.map_err(uncreated)?, &builder.among(occasion)))
     }
 
     pub fn of(script: Ready, together: &Arc<Together>) -> Self {

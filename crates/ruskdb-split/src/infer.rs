@@ -563,6 +563,13 @@ impl Finder<'_, '_> {
             Some(known) => Some(known.kind),
             None => self.rules.kind_of_objects(&full_name(parent, key), key).map_err(no_field)?,
         };
+        if kind == Some(Kind::Nested) {
+            let around = if parent.is_empty() { "_doc" } else { parent };
+            let reason = format!(
+                "Tried to add nested object [{key}] to object [{around}] which does not support subobjects"
+            );
+            return Err(Problem::bad("document_parsing_exception", reason).into());
+        }
         if kind.is_some_and(takes_objects) {
             return self.add_named(fields, dynamic, parent, key, value, true);
         }

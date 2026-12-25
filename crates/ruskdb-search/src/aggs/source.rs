@@ -32,13 +32,16 @@ pub(crate) struct Binding<'a> {
     pub index: &'a str,
     /// Which of the indexes of the search it is.
     pub number: u64,
+    /// Of the documents, and of what is aggregated: these, or the nested
+    /// objects at one path in them.
+    pub root: &'a Arc<QueryContext>,
     pub ctx: &'a Arc<QueryContext>,
     /// What documents have to match to be there at all.
     pub filter: Option<&'a Value>,
     pub occasion: &'a Occasion,
     /// If the time is to be measured.
     pub meters: Option<&'a Arc<Meters>>,
-    pub needs: Cell<Needs>,
+    pub needs: &'a Cell<Needs>,
     /// The indexes of the search, if they are of use to each other.
     pub others: &'a [Arc<QueryContext>],
 }
@@ -584,9 +587,13 @@ impl Source {
         if self.missing.is_some() && self.kind.is_none() {
             // What stands in for its values is of the type that the field has
             // where there is one.
-            for ctx in binding.others.iter().filter(|ctx| ctx.builder.mapper().mapped(name).is_some()) {
-                let index = ctx.config.name.as_str();
-                let there = Binding { index, ctx, others: &[], needs: Cell::default(), ..*binding };
+            for root in binding.others {
+                let ctx = root.builder.holding(name).level().map_or(root, |level| &root.levels[level]);
+                if ctx.builder.mapper().mapped(name).is_none() {
+                    continue;
+                }
+                let (index, needs) = (root.config.name.as_str(), &Cell::default());
+                let there = Binding { index, root, ctx, others: &[], needs, ..*binding };
                 let field = Self { script: None, ..self.clone() };
                 // One that cannot be made sense of is reported by that index.
                 if let Ok(values) = field.bind_field(&there, accepts, agg) {

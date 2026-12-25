@@ -21,7 +21,7 @@ pub(crate) struct GuardedQuery {
 }
 
 /// The clauses as a `bool`, of whose optional ones so many are needed.
-pub(super) fn bool_of(clauses: Vec<(Occur, Box<dyn Query>)>, needed: usize) -> Box<dyn Query> {
+pub(crate) fn bool_of(clauses: Vec<(Occur, Box<dyn Query>)>, needed: usize) -> Box<dyn Query> {
     match clauses.iter().any(|(_, clause)| asks_script(&**clause)) {
         true => Box::new(GuardedQuery { clauses, needed }),
         false => Box::new(BooleanQuery::with_minimum_required_clauses(clauses, needed)),

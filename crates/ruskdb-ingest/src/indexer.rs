@@ -19,7 +19,8 @@ use parking_lot::{Mutex, RwLock};
 use ruskdb_common::{Error, IndexConfig, Result};
 use ruskdb_metastore::{Manifest, Metastore, SplitMeta, now_ms, split_key};
 use ruskdb_split::{
-    DocMapper, DocVector, PLACE_FIELD, ScratchDirectory, TokenCounts, VectorSpool, build_split_file,
+    DocMapper, DocVector, Objects, PLACE_FIELD, ScratchDirectory, TokenCounts, VectorSpool, build_split_file,
+    write_objects,
 };
 use ruskdb_storage::Storage;
 use tantivy::index::SegmentId;
@@ -65,6 +66,8 @@ pub(crate) struct Operation {
 pub(crate) struct Document {
     pub doc: TantivyDocument,
     pub vectors: Vec<DocVector>,
+    /// The nested objects in it.
+    pub objects: Vec<Objects>,
 }
 
 /// What came of one operation.
@@ -222,9 +225,11 @@ impl IndexerContext {
 pub(crate) struct Draft {
     dir: tempfile::TempDir,
     files: ScratchDirectory,
-    /// Those of the schema it was opened with.
-    num_fields: usize,
+    mapper: Arc<DocMapper>,
     pub writer: Arc<IndexWriter>,
+    /// The nested objects, by the place of their document. Which segment that
+    /// ends up in is known last, and they go where it goes.
+    pub objects: HashMap<u64, Vec<Objects>>,
     pub vectors: Arc<Mutex<VectorSpool>>,
     pub source_bytes: usize,
     pub time_range: Option<(i64, i64)>,
@@ -328,9 +333,9 @@ pub(crate) async fn run(ctx: IndexerContext, mut rx: mpsc::Receiver<Batch>) {
         match message {
             Some(Some(batch)) => {
                 // Documents with fields that the split being written has not.
-                let wanted = batch.mapper.schema().num_fields();
+                let wanted = batch.mapper.num_fields();
                 let draft = pending.as_ref().and_then(|p| p.draft.as_ref());
-                if draft.is_some_and(|draft| draft.num_fields < wanted)
+                if draft.is_some_and(|draft| draft.mapper.num_fields() < wanted)
                     && let Some(p) = pending.take()
                 {
                     start_commit(&ctx, &permits, &updates, &mut inflight, p).await;
@@ -440,13 +445,20 @@ async fn add(ctx: &IndexerContext, pending: &mut Option<Pending>, batch: Batch) 
     if p.draft.is_none() {
         // A slow disk must not leave less time for others to join.
         let started = Instant::now();
-        p.draft = Some(open(ctx, &ctx.mappers.now())?);
+        p.draft = Some(open(ctx, ctx.mappers.now())?);
         p.deadline += started.elapsed();
     }
     let draft = p.draft.as_mut().expect("opened above");
     draft.source_bytes += batch.source_bytes;
     draft.time_range = merge_time_range(draft.time_range, batch.time_range);
     draft.multi_valued.extend(batch.multi_valued);
+    if !batch.mapper.levels().is_empty() {
+        for (place, document) in changes.iter_mut().filter_map(|(_, doc)| doc.as_mut()) {
+            if !document.objects.is_empty() {
+                draft.objects.insert(*place, std::mem::take(&mut document.objects));
+            }
+        }
+    }
     // `add_document` blocks when tantivy's indexing threads fall behind,
     // which is the backpressure we want, but not on an async worker.
     let (writer, spool) = (draft.writer.clone(), draft.vectors.clone());
@@ -456,7 +468,7 @@ async fn add(ctx: &IndexerContext, pending: &mut Option<Pending>, batch: Batch) 
         for (before, doc) in changes {
             left -= 1;
             together.extend(before.map(UserOperation::Delete));
-            if let Some((place, Document { doc, vectors })) = doc {
+            if let Some((place, Document { doc, vectors, .. })) = doc {
                 if !vectors.is_empty() {
                     spool.lock().add(place, vectors)?;
                 }
@@ -472,7 +484,7 @@ async fn add(ctx: &IndexerContext, pending: &mut Option<Pending>, batch: Batch) 
     .map_err(Error::internal)?
 }
 
-pub(crate) fn open(ctx: &IndexerContext, mapper: &DocMapper) -> Result<Draft> {
+pub(crate) fn open(ctx: &IndexerContext, mapper: Arc<DocMapper>) -> Result<Draft> {
     let err = |e: &dyn std::fmt::Display| Error::Index(e.to_string());
     std::fs::create_dir_all(&ctx.config.data_dir).map_err(|e| err(&e))?;
     let dir =
@@ -494,8 +506,9 @@ pub(crate) fn open(ctx: &IndexerContext, mapper: &DocMapper) -> Result<Draft> {
         vectors: Arc::new(Mutex::new(VectorSpool::new(files.clone()))),
         dir,
         files,
-        num_fields: mapper.schema().num_fields(),
+        mapper,
         writer: Arc::new(writer),
+        objects: HashMap::new(),
         source_bytes: 0,
         time_range: None,
         multi_valued: BTreeSet::new(),
@@ -688,10 +701,12 @@ async fn publish_split(
     mut found: HashMap<String, Found>,
     report: &mut CommitReport,
 ) -> Result<Published> {
-    let Draft { dir, files, writer, vectors, source_bytes, time_range, multi_valued, .. } = draft;
+    let Draft { dir, files, mapper, writer, objects, vectors, source_bytes, time_range, multi_valued } =
+        draft;
     let started = Instant::now();
     let bundle = dir.path().join("split.bundle");
     let single_segment = ctx.config.single_segment_splits;
+    let threads = ctx.config.writer_threads;
     let built = tokio::task::spawn_blocking(move || {
         let mut writer = Arc::try_unwrap(writer)
             .map_err(|_| Error::Internal("index writer still shared at commit".into()))?;
@@ -718,6 +733,7 @@ async fn publish_split(
         writer.wait_merging_threads().map_err(err)?;
         let vectors = std::mem::replace(&mut *vectors.lock(), VectorSpool::new(files.clone()));
         vectors.finish(&index)?;
+        write_objects(&files, &mapper, objects, threads)?;
         if !shrunk.is_empty() {
             let mut counts = TokenCounts::default();
             for segment in index.searchable_segments().map_err(err)? {

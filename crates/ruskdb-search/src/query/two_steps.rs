@@ -10,6 +10,7 @@ use std::cell::{Cell, RefCell};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::collections::binary_heap::PeekMut;
+use std::ops::Range;
 
 use tantivy::fastfield::AliveBitSet;
 use tantivy::query::{ConstScorer, Explanation, Scorer, Weight};
@@ -34,6 +35,19 @@ pub(crate) trait TwoSteps: Send + 'static {
     fn score(&mut self) -> Score;
     fn size_hint(&self) -> u32;
     fn cost(&self) -> u64;
+
+    /// The first match among these documents, which come after all that it
+    /// was asked about before. No script sees any others.
+    fn first_within(&mut self, docs: Range<DocId>) -> Option<DocId> {
+        let mut doc = self.propose(docs.start);
+        while doc < docs.end {
+            if self.confirm() {
+                return Some(doc);
+            }
+            doc = self.propose(doc + 1);
+        }
+        None
+    }
 }
 
 type Boxed = Box<dyn TwoSteps>;
@@ -72,7 +86,7 @@ pub(super) trait Clause: TwoSteps + Sized {
 /// Of one that may run a script.
 impl Clause for Boxed {
     fn of(scorer: Box<dyn Scorer>) -> Self {
-        match scorer.downcast::<InSteps<Boxed>>() {
+        match scorer.downcast::<InSteps>() {
             Ok(scorer) => scorer.steps.into_inner(),
             Err(scorer) => Box::new(Plain::of(scorer)),
         }
@@ -148,10 +162,20 @@ impl TwoSteps for Plain {
     }
 }
 
-/// A scorer that takes both steps. Being asked where it is, it may have to
-/// run a script, so it does no more than it has to.
-pub(super) struct InSteps<S> {
-    steps: RefCell<S>,
+/// The steps of any scorer.
+pub(crate) fn steps_of(scorer: Box<dyn Scorer>) -> Box<dyn TwoSteps> {
+    Boxed::of(scorer)
+}
+
+/// A scorer that takes both steps, for whoever runs scripts.
+pub(crate) fn in_steps(steps: impl TwoSteps, segment: &SegmentReader) -> Box<dyn Scorer> {
+    Box::new(InSteps::new(Box::new(steps), segment))
+}
+
+/// Being asked where it is, it may have to run a script, so it does no more
+/// than it has to.
+struct InSteps {
+    steps: RefCell<Boxed>,
     /// Nobody wants to hear what a script has to say about deleted ones.
     alive: Option<AliveBitSet>,
     /// Documents before this one are of no interest any more.
@@ -161,14 +185,14 @@ pub(super) struct InSteps<S> {
     follows: bool,
 }
 
-impl<S: TwoSteps> InSteps<S> {
-    fn new(steps: S, segment: &SegmentReader) -> Self {
+impl InSteps {
+    fn new(steps: Boxed, segment: &SegmentReader) -> Self {
         let alive = segment.alive_bitset().cloned();
         let (at, is_match) = (Cell::new(0), Cell::new(false));
         Self { steps: RefCell::new(steps), alive, at, is_match, follows: false }
     }
 
-    fn confirms(&self, steps: &mut S, doc: DocId) -> bool {
+    fn confirms(&self, steps: &mut Boxed, doc: DocId) -> bool {
         self.alive.as_ref().is_none_or(|alive| alive.is_alive(doc)) && steps.confirm()
     }
 
@@ -189,7 +213,7 @@ impl<S: TwoSteps> InSteps<S> {
     }
 }
 
-impl<S: TwoSteps> DocSet for InSteps<S> {
+impl DocSet for InSteps {
     fn advance(&mut self) -> DocId {
         let doc = self.settle();
         if doc != TERMINATED {
@@ -236,10 +260,92 @@ impl<S: TwoSteps> DocSet for InSteps<S> {
     }
 }
 
-impl<S: TwoSteps> Scorer for InSteps<S> {
+impl Scorer for InSteps {
     fn score(&mut self) -> Score {
         self.settle();
         self.steps.get_mut().score()
+    }
+}
+
+/// A scorer for steps that run no script. It is always at a match, which
+/// takes less looking after.
+struct Straight<S> {
+    steps: S,
+    alive: Option<AliveBitSet>,
+    doc: DocId,
+    /// Whether that one matches. If not, it is after a question about
+    /// another.
+    is_match: bool,
+    follows: bool,
+}
+
+impl<S: TwoSteps> Straight<S> {
+    fn new(steps: S, alive: Option<AliveBitSet>) -> Self {
+        let mut straight = Self { steps, alive, doc: 0, is_match: true, follows: false };
+        straight.go_to(0);
+        straight
+    }
+
+    /// What is wrong with a deleted document is of no interest.
+    fn confirms(&mut self) -> bool {
+        self.alive.as_ref().is_none_or(|alive| alive.is_alive(self.doc)) && self.steps.confirm()
+    }
+
+    fn go_to(&mut self, mut target: DocId) -> DocId {
+        loop {
+            self.doc = self.steps.propose(target);
+            if self.doc == TERMINATED || self.confirms() {
+                self.is_match = true;
+                return self.doc;
+            }
+            target = self.doc + 1;
+        }
+    }
+}
+
+impl<S: TwoSteps> DocSet for Straight<S> {
+    fn advance(&mut self) -> DocId {
+        if self.doc == TERMINATED { TERMINATED } else { self.go_to(self.doc + 1) }
+    }
+
+    fn seek(&mut self, target: DocId) -> DocId {
+        if self.doc < target || !self.is_match { self.go_to(target.max(self.doc)) } else { self.doc }
+    }
+
+    fn seek_danger(&mut self, target: DocId) -> SeekDangerResult {
+        if !self.follows {
+            self.follows = true;
+            self.steps.follow();
+        }
+        if self.doc < target || !self.is_match {
+            self.doc = self.steps.propose(target);
+            self.is_match = self.doc == TERMINATED || (self.doc == target && self.confirms());
+            if !self.is_match {
+                self.doc = self.doc.max(target + 1);
+            }
+        }
+        match self.doc {
+            doc if doc == target && target != TERMINATED => SeekDangerResult::Found,
+            doc => SeekDangerResult::SeekLowerBound(doc),
+        }
+    }
+
+    fn doc(&self) -> DocId {
+        self.doc
+    }
+
+    fn size_hint(&self) -> u32 {
+        self.steps.size_hint()
+    }
+
+    fn cost(&self) -> u64 {
+        self.steps.cost()
+    }
+}
+
+impl<S: TwoSteps> Scorer for Straight<S> {
+    fn score(&mut self) -> Score {
+        self.steps.score()
     }
 }
 
@@ -264,17 +370,14 @@ pub(super) trait Stepping: Send + Sync + 'static {
 
 pub(super) struct SteppingWeight<W>(pub W);
 
-impl<W: Stepping> SteppingWeight<W> {
-    fn asking(&self, segment: &SegmentReader, boost: Score) -> tantivy::Result<InSteps<Boxed>> {
-        Ok(InSteps::new(Box::new(self.0.on::<Boxed>(segment, boost)?), segment))
-    }
-}
-
 impl<W: Stepping> Weight for SteppingWeight<W> {
     fn scorer(&self, segment: &SegmentReader, boost: Score) -> tantivy::Result<Box<dyn Scorer>> {
         Ok(match self.0.asks_script() {
-            true => Box::new(self.asking(segment, boost)?),
-            false => Box::new(InSteps::new(self.0.on::<Plain>(segment, boost)?, segment)),
+            true => in_steps(self.0.on::<Boxed>(segment, boost)?, segment),
+            false => {
+                let alive = segment.alive_bitset().cloned();
+                Box::new(Straight::new(self.0.on::<Plain>(segment, boost)?, alive))
+            }
         })
     }
 
@@ -284,8 +387,8 @@ impl<W: Stepping> Weight for SteppingWeight<W> {
         target: DocId,
         boost: Score,
     ) -> tantivy::Result<(SeekDangerResult, Box<dyn Scorer>)> {
-        let mut scorer = self.asking(segment, boost)?;
-        Ok((scorer.seek_danger(target), Box::new(scorer)))
+        let mut scorer = self.scorer(segment, boost)?;
+        Ok((scorer.seek_danger(target), scorer))
     }
 
     fn explain(&self, segment: &SegmentReader, doc: DocId) -> tantivy::Result<Explanation> {
@@ -299,7 +402,7 @@ impl<W: Stepping> Weight for SteppingWeight<W> {
 
 /// The same documents, all with one score.
 pub(super) fn all_scored(scorer: Box<dyn Scorer>, score: Score) -> Box<dyn Scorer> {
-    match scorer.downcast::<InSteps<Boxed>>() {
+    match scorer.downcast::<InSteps>() {
         Ok(scorer) => {
             let InSteps { steps, alive, at, is_match, follows } = *scorer;
             let steps: Boxed = Box::new(Constant { steps: steps.into_inner(), score });
@@ -351,9 +454,15 @@ pub(crate) struct Among {
 
 impl Among {
     pub fn new(scorer: Box<dyn Scorer>) -> Self {
-        let mut steps = Boxed::of(scorer);
-        steps.follow();
-        Self { steps, at: TERMINATED, is_match: false }
+        let mut among = Self::most(scorer);
+        among.steps.follow();
+        among
+    }
+
+    /// For who asks about most documents, one after the other. It is worth
+    /// reading them ahead then.
+    pub fn most(scorer: Box<dyn Scorer>) -> Self {
+        Self { steps: Boxed::of(scorer), at: TERMINATED, is_match: false }
     }
 
     /// Whether it can still be asked about a document, as it only goes
@@ -384,7 +493,7 @@ pub(super) struct Several<C> {
     plain: usize,
     /// How many have to propose a document.
     least: usize,
-    /// The next document of every clause that has one and is not `here`.
+    /// The next document of every clause that has one.
     queue: BinaryHeap<Reverse<(DocId, usize)>>,
     doc: DocId,
     /// The clauses that propose this document.
@@ -396,10 +505,12 @@ pub(super) struct Several<C> {
 
 impl<C: TwoSteps> Several<C> {
     pub fn new(each: Vec<C>, plain: usize, least: usize) -> Self {
-        let here = (0..each.len()).collect();
-        let (queue, matched) = (BinaryHeap::with_capacity(each.len()), Vec::new());
+        let next = |(n, clause): (usize, &mut C)| Reverse((clause.propose(0), n));
+        let mut each = each;
+        let queue = each.iter_mut().enumerate().map(next).filter(|next| next.0.0 != TERMINATED).collect();
+        let (here, matched) = (Vec::new(), Vec::new());
         let mut several = Self { each, plain, least, queue, doc: 0, here, asked: 0, matched };
-        several.go_to(0);
+        several.settle();
         several
     }
 
@@ -415,14 +526,6 @@ impl<C: TwoSteps> Several<C> {
     }
 
     fn go_to(&mut self, target: DocId) {
-        self.matched.clear();
-        self.asked = 0;
-        for n in self.here.drain(..) {
-            let next = self.each[n].propose(target);
-            if next != TERMINATED {
-                self.queue.push(Reverse((next, n)));
-            }
-        }
         while let Some(mut first) = self.queue.peek_mut() {
             let Reverse((doc, n)) = *first;
             if doc >= target {
@@ -433,10 +536,27 @@ impl<C: TwoSteps> Several<C> {
                 next => first.0.0 = next,
             }
         }
-        self.doc = self.queue.peek().map_or(TERMINATED, |Reverse((doc, _))| *doc);
-        while let Some(first) = self.queue.peek_mut().filter(|first| first.0.0 == self.doc) {
-            self.here.push(PeekMut::pop(first).0.1);
+        self.settle();
+    }
+
+    /// Finds the first document in the queue and all clauses that have it.
+    /// These stay where they are: whatever is not after another in the queue
+    /// has a parent there that is not either.
+    fn settle(&mut self) {
+        (self.asked, self.doc) = (0, self.queue.peek().map_or(TERMINATED, |first| first.0.0));
+        self.matched.clear();
+        self.here.clear();
+        let queue = self.queue.as_slice();
+        let clause_at = |at: usize| queue.get(at).filter(|next| next.0.0 == self.doc).map(|next| next.0.1);
+        // First where they are in the queue, then which they are.
+        self.here.extend(clause_at(0).map(|_| 0));
+        let mut seen = 0;
+        while let Some(at) = self.here.get(seen).copied() {
+            self.here.extend([2 * at + 1, 2 * at + 2].into_iter().filter(|at| clause_at(*at).is_some()));
+            seen += 1;
         }
+        self.here.iter_mut().for_each(|at| *at = queue[*at].0.1);
+        self.here.sort_unstable();
     }
 
     /// Whether so many match the document. As long as no script is to be
@@ -604,19 +724,23 @@ mod tests {
         }
     }
 
-    fn in_steps() -> InSteps<Plain> {
+    fn scorers() -> [Box<dyn Scorer>; 2] {
         let (at, is_match) = (Cell::new(0), Cell::new(false));
-        InSteps { steps: RefCell::new(Plain::of(even())), alive: None, at, is_match, follows: false }
+        let steps = RefCell::new(Boxed::of(even()));
+        let asking = InSteps { steps, alive: None, at, is_match, follows: false };
+        [Box::new(asking), Box::new(Straight::new(Plain::of(even()), None))]
     }
 
     #[test]
     fn who_is_asked_about_documents_is_not_told_to_go_on() {
         let mut among = Among::new(even());
-        let mut clause = in_steps();
+        let mut scorers = scorers();
         for doc in (0..20).chain([41, 42, 43, 98, 99, 100, 101]) {
             let is_even = doc < END && doc % 2 == 0;
             assert_eq!(among.has(doc), is_even, "{doc}");
-            assert_eq!(clause.seek_danger(doc) == SeekDangerResult::Found, is_even, "{doc}");
+            for scorer in &mut scorers {
+                assert_eq!(scorer.seek_danger(doc) == SeekDangerResult::Found, is_even, "{doc}");
+            }
         }
     }
 
@@ -634,13 +758,25 @@ mod tests {
 
     #[test]
     fn who_leads_goes_from_match_to_match() {
-        let mut clause = in_steps();
-        let mut found = vec![clause.doc()];
-        while clause.doc() != TERMINATED {
-            found.push(clause.advance());
+        for mut scorer in scorers() {
+            let mut found = vec![scorer.doc()];
+            while scorer.doc() != TERMINATED {
+                found.push(scorer.advance());
+            }
+            assert_eq!(found, (0..END).step_by(2).chain([TERMINATED]).collect::<Vec<_>>());
         }
-        assert_eq!(found, (0..END).step_by(2).chain([TERMINATED]).collect::<Vec<_>>());
-        let mut clause = in_steps();
-        assert_eq!([clause.seek(7), clause.advance(), clause.seek(99)], [8, 10, TERMINATED]);
+        for mut scorer in scorers() {
+            assert_eq!([scorer.seek(7), scorer.advance(), scorer.seek(99)], [8, 10, TERMINATED]);
+        }
+    }
+
+    #[test]
+    fn several_clauses_meet() {
+        let mut several = Several::new(vec![Plain::of(even()), Plain::of(even()), Plain::of(even())], 3, 2);
+        assert_eq!([several.propose(0), several.propose(3), several.propose(4)], [0, 4, 4]);
+        assert!(several.have(3, false) && !several.have(4, false));
+        assert_eq!((several.scores().sum::<Score>(), several.matched()), (3.0, 3));
+        assert_eq!([several.propose(99), several.propose(TERMINATED)], [TERMINATED; 2]);
+        assert!(several.here.is_empty());
     }
 }

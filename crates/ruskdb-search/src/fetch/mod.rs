@@ -14,14 +14,15 @@ use std::sync::Arc;
 use ruskdb_common::{DOC_COUNT, Error, KeptSource, MODE_FIELD, Problem, Result};
 use ruskdb_script::Context;
 use ruskdb_split::{DocNumbers, SplitNumbers, read_error};
-use serde_json::Value;
 use serde_json::value::RawValue;
+use serde_json::{Map, Value};
 use tantivy::query::{EnableScoring, Query};
 use tantivy::schema::Value as _;
-use tantivy::{DocAddress, DocId, TantivyDocument};
+use tantivy::{DocAddress, DocId, SegmentReader, TantivyDocument};
 
 use crate::highlight::{Highlighter, Place};
 use crate::leaf::{SplitStats, err};
+use crate::nested::inner::{Section, Shown, Source, unwrapped, wrapped};
 use crate::profile::{Clock, Step};
 use crate::query::Occasion;
 use crate::query::mishap::Mishap;
@@ -58,9 +59,20 @@ struct Scripted {
     ignore_failure: bool,
 }
 
+/// Values of a hit that scripts have made, by the names of the fields.
+struct Made {
+    /// To be highlighted.
+    marked: HashMap<String, Vec<Value>>,
+    /// To be shown in nested objects.
+    placed: HashMap<String, Vec<Value>>,
+}
+
 /// What to load of each hit from one index.
 pub(crate) struct Fetcher {
     ctx: Arc<QueryContext>,
+    /// The context of the documents, for what loads nested objects, and the
+    /// path of these with the steps to it.
+    objects: Option<(Arc<QueryContext>, String, Vec<String>)>,
     index: String,
     with_id: bool,
     with_source: bool,
@@ -80,6 +92,8 @@ pub(crate) struct Fetcher {
     named: Vec<(String, Box<dyn Query>)>,
     named_scores: bool,
     highlighter: Option<Highlighter>,
+    /// What to show of the objects in a hit.
+    inner: Vec<Section>,
     /// The fields to highlight whose values a script makes.
     marked: Vec<ColumnAsked>,
     /// Told what goes wrong with a hit, which fails its index only.
@@ -96,9 +110,69 @@ impl Fetcher {
         index: &str,
         request: &SearchRequest,
         explain: Option<Scoring>,
-        mut named: Vec<(String, Box<dyn Query>)>,
+        named: Vec<(String, Box<dyn Query>)>,
+        shown: Vec<Shown>,
         occasion: &Occasion,
     ) -> Result<Self> {
+        Self::make(ctx, None, index, request, explain, named, shown, occasion)
+    }
+
+    /// For the nested objects of a level, by its number. `root` is about the
+    /// documents they are in.
+    #[allow(clippy::too_many_arguments)]
+    pub fn of_objects(
+        root: &Arc<QueryContext>,
+        level: usize,
+        index: &str,
+        request: &SearchRequest,
+        explain: Option<Scoring>,
+        named: Vec<(String, Box<dyn Query>)>,
+        shown: Vec<Shown>,
+        occasion: &Occasion,
+    ) -> Result<Self> {
+        Self::make(root, Some(level), index, request, explain, named, shown, occasion)
+    }
+
+    /// The same for objects that no query has picked, so that there is nothing
+    /// to tell of one.
+    pub fn of_objects_alone(
+        root: &Arc<QueryContext>,
+        level: usize,
+        index: &str,
+        request: &SearchRequest,
+        occasion: &Occasion,
+    ) -> Result<Self> {
+        if request.explain {
+            return Err(Error::invalid("[explain] of nested objects is not supported yet"));
+        }
+        Self::make(root, Some(level), index, request, None, Vec::new(), Vec::new(), occasion)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make(
+        root: &Arc<QueryContext>,
+        level: Option<usize>,
+        index: &str,
+        request: &SearchRequest,
+        explain: Option<Scoring>,
+        mut named: Vec<(String, Box<dyn Query>)>,
+        shown: Vec<Shown>,
+        occasion: &Occasion,
+    ) -> Result<Self> {
+        let ctx = level.map_or(root, |level| &root.levels[level]);
+        let objects = level.map(|level| {
+            let levels = root.builder.mapper().levels();
+            let (mut steps, mut next) = (Vec::new(), Some(level));
+            while let Some(number) = next {
+                next = levels[number].above;
+                let outer = next.map_or(0, |above| levels[above].path.len() + 1);
+                steps.push(levels[number].path[outer..].to_string());
+            }
+            steps.reverse();
+            (root.clone(), levels[level].path.to_string(), steps)
+        });
+        let inner = shown.into_iter().map(|shown| Section::new(root, index, shown, occasion));
+        let inner = inner.collect::<Result<_>>()?;
         let limit = ctx.number_setting("max_docvalue_fields_search", MAX_COLUMNS);
         let wanted: usize = request.docvalue_fields.iter().map(|asked| ColumnAsked::count(asked, ctx)).sum();
         if wanted as u64 > limit {
@@ -158,12 +232,14 @@ impl Fetcher {
         let (vectors, filter) = VectorPlan::resolve(request, ctx)?;
         Ok(Self {
             ctx: ctx.clone(),
+            objects,
+            inner,
             index: index.to_string(),
             // Elasticsearch has it at hand once it runs a script.
             with_id: request.stored_fields != Some(StoredFields::None) || !request.script_fields.is_empty(),
             with_source: request.returns_source(),
             filter,
-            fields: FieldPlan::resolve(&request.fields, ctx, occasion)?,
+            fields: FieldPlan::resolve(&request.fields, root, ctx, occasion)?,
             stored: StoredPlan::resolve(request.stored_fields.as_ref(), ctx)?,
             reshapes: request.force_synthetic_source
                 && *builder.mapper().kept_source() != KeptSource::Synthetic,
@@ -204,6 +280,7 @@ impl Fetcher {
             || self.about
             || self.columns.iter().any(ColumnAsked::is_number)
             || self.fields.system.iter().any(|name| name == "_version")
+            || self.inner.iter().any(Section::needs_numbers)
             || self.lookups.as_ref().is_some_and(LookupPlan::needs_numbers)
     }
 
@@ -216,6 +293,9 @@ impl Fetcher {
         opened: &mut Opened,
     ) -> Result<Hit> {
         self.timed(Step::Whole, || {
+            if let Some((root, ..)) = &self.objects {
+                return self.read_nested(root, split, numbers, candidate, opened);
+            }
             let mut hit = self.read(split, numbers, candidate, opened)?;
             self.run_scripts(split, candidate, opened, &mut hit);
             if let Some(lookups) = &self.lookups {
@@ -248,20 +328,11 @@ impl Fetcher {
         };
         let vector = |name: &str| opened.vector(split.searcher(), segment, name, doc);
         let source = self.vectors.put_back(mapper, &stored, vector)?;
-        let made = self.marked.iter().map(|field| {
-            let values = self.timed(Step::Highlight, || opened.show(segment, field, doc, None))?;
-            Ok((field.name.clone(), values))
-        });
-        let made = made.collect::<Result<HashMap<_, _>>>()?;
+        let made = self.made(segment, doc, opened)?;
         let mut holds = |query: &Arc<dyn Query>| opened.holds(query, split.searcher(), address);
         let apart = mapper.held_apart(&stored);
         self.read_source(source.as_deref(), apart, made, doc, &mut holds, &mut hit)?;
-        for field in &self.fields.computed {
-            let values = self.timed(Step::Fields, || opened.show(segment, field, doc, None))?;
-            if !values.is_empty() {
-                hit.fields.insert(field.name.clone(), values.into());
-            }
-        }
+        self.show_computed(segment, doc, opened, &mut hit)?;
         // What `fields` shows is not shown again as `docvalue_fields` would,
         // but values that are stored are followed by those.
         let from_source: Vec<String> = match self.columns.is_empty() {
@@ -274,7 +345,7 @@ impl Fetcher {
             hit.ignored = system.ignored[at].of(doc)?;
             hit.routing = system.routing[at].of(doc)?.pop();
         }
-        let numbers = numbers.map(|numbers| Ok::<_, Error>(numbers.of(segment)?.get(doc))).transpose()?;
+        let numbers = numbers_of(split, numbers, address)?;
         if let Some(DocNumbers { version, seq_no }) = numbers {
             hit.version = self.version.then_some(version);
             hit.seq_no = self.seq_no.then_some(seq_no);
@@ -283,21 +354,11 @@ impl Fetcher {
                 hit.about = Some(About { version, seq_no, routing, ignored });
             }
         }
-        for name in &self.fields.system {
-            let values: Vec<Value> = match name.as_str() {
-                "_id" => vec![hit.id.clone().into()],
-                DOC_COUNT => {
-                    let column = segment.fast_fields().column_opt::<u64>(DOC_COUNT).map_err(read_error)?;
-                    column.and_then(|column| column.first(doc)).map(Value::from).into_iter().collect()
-                }
-                "_index" => vec![self.index.clone().into()],
-                MODE_FIELD => vec![mapper.mode().name().into()],
-                "_ignored" => hit.ignored.iter().cloned().map(Value::from).collect(),
-                "_routing" => hit.routing.iter().cloned().map(Value::from).collect(),
-                _ => numbers.iter().map(|numbers| numbers.version.into()).collect(),
-            };
-            if !values.is_empty() {
-                hit.fields.insert(name.clone(), values.into());
+        self.show_system(numbers, &mut hit);
+        if self.fields.system.iter().any(|name| name == DOC_COUNT) {
+            let column = segment.fast_fields().column_opt::<u64>(DOC_COUNT).map_err(read_error)?;
+            if let Some(count) = column.and_then(|column| column.first(doc)) {
+                hit.fields.insert(DOC_COUNT.to_string(), vec![count].into());
             }
         }
         for column in &self.fields.series {
@@ -308,22 +369,193 @@ impl Fetcher {
         if let Some(source) = hit.source.take() {
             hit.source = Some(self.vectors.spell_out(source)?);
         }
-        if self.columns.is_empty() {
-            return Ok(hit);
+        if !self.columns.is_empty() {
+            self.timed(Step::Columns, || {
+                self.read_columns(segment, doc, numbers, &from_source, opened, &mut hit)
+            })?;
         }
-        self.timed(Step::Columns, || {
-            for column in self.columns.iter().filter(|column| !from_source.contains(&column.name)) {
-                let values = opened.show(segment, column, doc, numbers)?;
-                if values.is_empty() {
-                    continue;
-                }
-                match hit.fields.get_mut(&column.name) {
-                    Some(Value::Array(found)) if self.only_stored(&column.name) => found.extend(values),
-                    _ => drop(hit.fields.insert(column.name.clone(), values.into())),
-                }
-            }
-            Ok(hit)
+        Ok(hit)
+    }
+
+    fn made(&self, segment: &SegmentReader, doc: DocId, opened: &mut Opened) -> Result<Made> {
+        let mut all = |step, fields: &[ColumnAsked]| {
+            let one = |field: &ColumnAsked| {
+                let values = self.timed(step, || opened.show(segment, field, doc, None))?;
+                Ok((field.name.clone(), values))
+            };
+            fields.iter().map(one).collect::<Result<_>>()
+        };
+        Ok(Made {
+            marked: all(Step::Highlight, &self.marked)?,
+            placed: all(Step::Fields, &self.fields.placed)?,
         })
+    }
+
+    /// Fills in what `fields` asks for that is in no source.
+    fn show_computed(
+        &self,
+        segment: &SegmentReader,
+        doc: DocId,
+        opened: &mut Opened,
+        hit: &mut Hit,
+    ) -> Result<()> {
+        for field in &self.fields.computed {
+            let values = self.timed(Step::Fields, || opened.show(segment, field, doc, None))?;
+            if !values.is_empty() {
+                hit.fields.insert(field.name.clone(), values.into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Fills in what `fields` asks for that every document has.
+    fn show_system(&self, numbers: Option<DocNumbers>, hit: &mut Hit) {
+        hit.fields.extend(self.fields.constants());
+        for name in &self.fields.system {
+            let values: Vec<Value> = match name.as_str() {
+                "_id" => vec![hit.id.clone().into()],
+                // Only documents may have one.
+                DOC_COUNT => Vec::new(),
+                "_index" => vec![self.index.clone().into()],
+                MODE_FIELD => vec![self.ctx.builder.mapper().mode().name().into()],
+                "_ignored" => hit.ignored.iter().cloned().map(Value::from).collect(),
+                "_routing" => hit.routing.iter().cloned().map(Value::from).collect(),
+                _ => numbers.iter().map(|numbers| numbers.version.into()).collect(),
+            };
+            if !values.is_empty() {
+                hit.fields.insert(name.clone(), values.into());
+            }
+        }
+    }
+
+    fn read_columns(
+        &self,
+        segment: &SegmentReader,
+        doc: DocId,
+        numbers: Option<DocNumbers>,
+        from_source: &[String],
+        opened: &mut Opened,
+        hit: &mut Hit,
+    ) -> Result<()> {
+        for column in self.columns.iter().filter(|column| !from_source.contains(&column.name)) {
+            let values = opened.show(segment, column, doc, numbers)?;
+            if values.is_empty() {
+                continue;
+            }
+            match hit.fields.get_mut(&column.name) {
+                Some(Value::Array(found)) if self.only_stored(&column.name) => found.extend(values),
+                _ => drop(hit.fields.insert(column.name.clone(), values.into())),
+            }
+        }
+        Ok(())
+    }
+
+    /// Loads a nested object by its place in its level.
+    fn read_nested(
+        &self,
+        root: &QueryContext,
+        split: &SplitStats,
+        numbers: Option<&SplitNumbers>,
+        candidate: &Candidate,
+        opened: &mut Opened,
+    ) -> Result<Hit> {
+        let missing = || Error::Index("a nested object is in no document".into());
+        let number = self.ctx.builder.level().ok_or_else(missing)?;
+        let levels = split.levels().ok_or_else(missing)?;
+        let level = levels.level(number)?.ok_or_else(missing)?;
+        let (segment, way) = levels.home(number, candidate.doc.segment_ord)?.ok_or_else(missing)?;
+        let object = candidate.doc.doc_id;
+        let around = DocAddress::new(segment, way.parent(object));
+        let stored: TantivyDocument =
+            self.timed(Step::Stored, || split.searcher().doc(around)).map_err(read_error)?;
+        let mapper = root.builder.mapper();
+        let source = match mapper.source_of(&stored) {
+            Some(raw) => Source::read(raw, &[&*self.steps()[0]])?,
+            None => Source::default(),
+        };
+        let source = source.with(numbers_of(split, numbers, around)?);
+        let mut hit = Hit {
+            index: self.index.clone(),
+            id: stored.get_first(mapper.id_field()).and_then(|id| id.as_str()).unwrap_or_default().to_owned(),
+            nested: self.steps().iter().cloned().zip(way.offsets(object)).collect(),
+            hide_id: !self.with_id,
+            score: candidate.score,
+            ..Hit::default()
+        };
+        let object = source.at(&hit.nested);
+        self.load_object(&level.stats, candidate, &source, object.as_ref(), opened, &mut hit)?;
+        Ok(hit)
+    }
+
+    /// The paths to the nested objects this loads, each from the one before.
+    pub fn steps(&self) -> &[String] {
+        self.objects.as_ref().map_or(&[], |(_, _, steps)| steps)
+    }
+
+    /// Fills in what is asked for of a nested object, which `split` has as a
+    /// document. `object` is what it is in the source, if that is known and
+    /// has it.
+    pub fn load_object(
+        &self,
+        split: &SplitStats,
+        candidate: &Candidate,
+        source: &Source,
+        object: Option<&Map<String, Value>>,
+        opened: &mut Opened,
+        hit: &mut Hit,
+    ) -> Result<()> {
+        let (doc, segment) =
+            (candidate.doc.doc_id, split.searcher().segment_reader(candidate.doc.segment_ord));
+        if let Some(object) = object {
+            let made = self.made(segment, doc, opened)?;
+            let mut holds = |query: &Arc<dyn Query>| opened.holds(query, split.searcher(), candidate.doc);
+            self.read_object(object, made, doc, &mut holds, hit)?;
+        } else if self.with_source && source.is_known() {
+            hit.source = Some(RawValue::from_string("{}".into()).map_err(Error::internal)?);
+        }
+        // Objects have the version of the document. A sequence number is
+        // only shown as the value of a field.
+        hit.version = source.numbers.filter(|_| self.version).map(|numbers| numbers.version);
+        self.show_computed(segment, doc, opened, hit)?;
+        self.show_system(source.numbers, hit);
+        let from_source: Vec<String> =
+            hit.fields.keys().filter(|name| !self.only_stored(name)).cloned().collect();
+        self.read_columns(segment, doc, source.numbers, &from_source, opened, hit)?;
+        self.run_scripts(split, candidate, opened, hit);
+        Ok(())
+    }
+
+    fn read_object(
+        &self,
+        object: &Map<String, Value>,
+        made: Made,
+        doc: DocId,
+        holds: &mut Holds<'_>,
+        hit: &mut Hit,
+    ) -> Result<()> {
+        let Some((root, path, _)) = &self.objects else { return Ok(()) };
+        // Fields have their full names, in filters as well.
+        let raw = wrapped(path, object).to_string();
+        let held = Held::new(Some(&raw), None).with(made.marked);
+        if self.with_source {
+            let shown = match &self.filter {
+                None => serde_json::to_string(object).map_err(Error::internal)?,
+                Some(filter) => {
+                    let picked = filter.pick(&held.source.fields)?;
+                    let picked: Value = serde_json::from_str(picked.get()).map_err(Error::internal)?;
+                    unwrapped(path, &picked).map_or_else(|| "{}".into(), Value::to_string)
+                }
+            };
+            hit.source = Some(RawValue::from_string(shown).map_err(Error::internal)?);
+        }
+        if !self.highlight(&held, doc, holds, hit)? {
+            return Ok(());
+        }
+        if self.fields.reads_source() {
+            (hit.fields, hit.ignored_values) = self.fields.read(&held, &made.placed, root);
+        }
+        self.stored.read(&held, &self.ctx, &mut hit.fields);
+        Ok(())
     }
 
     /// Fields of scripts give way to others of the same name.
@@ -349,13 +581,58 @@ impl Fetcher {
 
     /// Whether hits tell how they came about, see [`account`](Self::account).
     pub fn accounts(&self) -> bool {
-        self.explain.is_some() || !self.named.is_empty()
+        self.explain.is_some() || !self.named.is_empty() || !self.inner.is_empty()
+    }
+
+    /// Whether hits tell what their scores are made of.
+    pub fn explains(&self) -> bool {
+        self.explain.is_some()
+    }
+
+    /// Whether scores of nested objects in the hits are shown.
+    pub fn scores_objects(&self) -> bool {
+        self.inner.iter().any(Section::is_scored)
     }
 
     /// Fills in which clauses hits match and what their scores are made of.
     /// The hits are of one split, in the order it has them: what looks for
     /// them only moves forward, and is set up once for all of them.
-    pub fn account(&self, split: &SplitStats, hits: &mut [(&Candidate, &mut Hit)]) -> Result<()> {
+    pub fn account(
+        &self,
+        split: &SplitStats,
+        numbers: Option<&SplitNumbers>,
+        hits: &mut [(&Candidate, &mut Hit)],
+        pool: &rayon::ThreadPool,
+    ) -> Result<()> {
+        if self.inner.is_empty() {
+            return self.account_for(split, hits, &[], pool);
+        }
+        let mapper = self.ctx.builder.mapper();
+        let paths: Vec<&str> = self.inner.iter().map(|section| section.outermost(&self.ctx)).collect();
+        let source = |(Candidate { doc, .. }, _): &(&Candidate, &mut Hit)| {
+            let stored: TantivyDocument = split.searcher().doc(*doc).map_err(read_error)?;
+            let source = match mapper.source_of(&stored) {
+                Some(raw) => Source::read(raw, &paths)?,
+                None => Source::default(),
+            };
+            Ok(source.with(numbers_of(split, numbers, *doc)?))
+        };
+        let sources: Vec<Source> = hits.iter().map(source).collect::<Result<_>>()?;
+        self.account_for(split, hits, &sources, pool)
+    }
+
+    /// The same where the `sources` have been read. There is one for each
+    /// hit if there is anything to show of what is in them.
+    pub fn account_for(
+        &self,
+        split: &SplitStats,
+        hits: &mut [(&Candidate, &mut Hit)],
+        sources: &[Source],
+        pool: &rayon::ThreadPool,
+    ) -> Result<()> {
+        for section in &self.inner {
+            section.fill(split, hits, sources, pool)?;
+        }
         let (clock, times) = (self.clock.as_ref(), hits.len());
         let segments = split.searcher().segment_readers();
         let docs: Vec<_> = hits
@@ -404,13 +681,27 @@ impl Fetcher {
         Ok(())
     }
 
+    /// Returns whether to go on with the hit.
+    fn highlight(&self, held: &Held<'_>, doc: DocId, holds: &mut Holds<'_>, hit: &mut Hit) -> Result<bool> {
+        let Some(highlighter) = &self.highlighter else { return Ok(true) };
+        let place = Place { index: &self.index, doc };
+        match self.timed(Step::Highlight, || highlighter.highlight(&self.ctx, held, place, holds)) {
+            Err(Error::Problem(problem)) => {
+                self.mishap.set(*problem);
+                return Ok(false);
+            }
+            found => hit.highlight = found?,
+        }
+        Ok(true)
+    }
+
     /// Fills in everything that comes from the source, or from the values
     /// that are held `apart` from it or `made` for highlighting.
     fn read_source(
         &self,
         raw: Option<&str>,
         apart: Option<&str>,
-        made: HashMap<String, Vec<Value>>,
+        made: Made,
         doc: DocId,
         holds: &mut Holds<'_>,
         hit: &mut Hit,
@@ -431,21 +722,13 @@ impl Fetcher {
         if !looks_into && filter.is_none() {
             return Ok(());
         }
-        let held = self.timed(Step::Source, || Held::new(raw, apart).with(made));
-        if let Some(highlighter) = &self.highlighter {
-            let place = Place { index: &self.index, doc };
-            let found = self.timed(Step::Highlight, || highlighter.highlight(&self.ctx, &held, place, holds));
-            hit.highlight = match found {
-                Err(Error::Problem(problem)) => {
-                    self.mishap.set(*problem);
-                    return Ok(());
-                }
-                found => found?,
-            };
+        let held = self.timed(Step::Source, || Held::new(raw, apart).with(made.marked));
+        if !self.highlight(&held, doc, holds, hit)? {
+            return Ok(());
         }
         if self.fields.reads_source() {
             (hit.fields, hit.ignored_values) =
-                self.timed(Step::Fields, || self.fields.read(&held, &self.ctx));
+                self.timed(Step::Fields, || self.fields.read(&held, &made.placed, &self.ctx));
         }
         self.stored.read(&held, &self.ctx, &mut hit.fields);
         if let (Some(filter), Some(_)) = (filter, raw) {
@@ -453,6 +736,15 @@ impl Fetcher {
         }
         Ok(())
     }
+}
+
+fn numbers_of(
+    split: &SplitStats,
+    numbers: Option<&SplitNumbers>,
+    DocAddress { segment_ord, doc_id }: DocAddress,
+) -> Result<Option<DocNumbers>> {
+    let Some(numbers) = numbers else { return Ok(None) };
+    Ok(Some(numbers.of(split.searcher().segment_reader(segment_ord))?.get(doc_id)))
 }
 
 /// Where the reference has a name among `count` others: the order of a hash

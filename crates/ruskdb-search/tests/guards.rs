@@ -174,3 +174,100 @@ async fn a_script_without_a_guard_fails() {
         assert!(cluster.search("guarded", json!({ "query": script })).await.is_err(), "{script}");
     }
 }
+
+/// Documents with objects. Every fourth has none with a number.
+async fn with_objects() -> TestCluster {
+    let cluster = TestCluster::new();
+    let config = json!({ "name": "guarded", "format": 3, "mapping": { "properties": {
+        "whole": { "type": "boolean" },
+        "o": { "type": "nested", "properties": {
+            "n": { "type": "long" }, "k": { "type": "keyword" },
+            "p": { "type": "nested", "properties": { "m": { "type": "long" } } },
+        } },
+    } } });
+    cluster.create_index(serde_json::from_value::<IndexConfig>(config).unwrap()).await;
+    let docs = (0..60).map(|i| {
+        let object = |j: u32| match i % 4 {
+            1 => json!({ "k": "a", "p": [{}, {}] }),
+            _ => json!({ "n": (i + j) % 4, "k": "b", "p": [{ "m": (i + j) % 5 }, { "m": (i + j + 1) % 5 }] }),
+        };
+        let objects: Vec<Value> = (0..1 + i % 3).map(object).collect();
+        json!({ "_id": i.to_string(), "whole": i % 4 != 1, "o": objects })
+    });
+    cluster.ingest_docs("guarded", &docs.collect::<Vec<_>>()).await.unwrap();
+    cluster
+}
+
+/// What a script is asked about objects, with a query that finds the same.
+fn about_objects() -> Vec<(Value, Value)> {
+    let nested = |path: &str, mode: &str, query: &Value| {
+        let query = json!({ "constant_score": { "filter": query } });
+        json!({ "nested": { "path": path, "score_mode": mode, "query": query } })
+    };
+    let script = |source: &str| json!({ "script": { "script": source } });
+    let (two, is_two) = (json!({ "term": { "o.n": 2 } }), script("doc['o.n'].value == 2"));
+    let (one, is_one) = (json!({ "term": { "o.p.m": 1 } }), script("doc['o.p.m'].value == 1"));
+    let more = json!({ "range": { "o.n": { "gte": 2 } } });
+    let source = json!({ "source": "doc['o.n'].value" });
+    let scored = json!({ "function_score": { "script_score": { "script": source }, "min_score": 2 } });
+    let mut pairs = vec![(nested("o", "max", &scored), nested("o", "max", &more))];
+    for mode in ["none", "sum", "avg"] {
+        pairs.push((nested("o", mode, &is_two), nested("o", mode, &two)));
+        pairs.push((nested("o.p", mode, &is_one), nested("o.p", mode, &one)));
+        let deep = |query: &Value| nested("o", mode, &nested("o.p", mode, query));
+        pairs.push((deep(&is_one), deep(&one)));
+    }
+    pairs
+}
+
+#[tokio::test]
+async fn scripts_see_no_objects_of_documents_that_are_left_out() {
+    let cluster = with_objects().await;
+    let whole = json!({ "term": { "whole": true } });
+    for (asking, plain) in about_objects() {
+        let ways = |clause: &Value| {
+            [
+                json!({ "filter": [whole, clause] }),
+                json!({ "must": [clause, whole] }),
+                json!({ "filter": whole, "must_not": clause }),
+                json!({ "filter": whole, "should": clause }),
+            ]
+        };
+        for (asking, plain) in ways(&asking).into_iter().zip(ways(&plain)) {
+            let hits = async |query: Value| {
+                let body = json!({ "query": { "bool": query }, "size": 60, "sort": ["_score", "_doc"] });
+                let found = search(&cluster, body).await;
+                found.hits.iter().map(|hit| (hit.id.clone(), hit.score)).collect::<Vec<_>>()
+            };
+            let what = asking.to_string();
+            let found = hits(asking).await;
+            assert!(!found.is_empty() && found == hits(plain).await, "{what}: {found:?}");
+        }
+        // Without the guard they are seen, and the script says so.
+        let body = json!({ "query": asking });
+        assert!(cluster.search("guarded", body).await.is_err(), "{asking}");
+    }
+}
+
+#[tokio::test]
+async fn shown_objects_are_those_of_hits() {
+    let cluster = with_objects().await;
+    let whole = json!({ "term": { "whole": true } });
+    for sort in [json!(["_score"]), json!([{ "o.n": "asc" }])] {
+        let shown = |query: Value| {
+            let inner = json!({ "sort": sort, "size": 9 });
+            let nested = json!({ "nested": { "path": "o", "query": query, "inner_hits": inner } });
+            let query = json!({ "bool": { "filter": [whole, nested] } });
+            let body = json!({ "query": query, "size": 60, "sort": ["_doc"] });
+            let cluster = &cluster;
+            async move {
+                let found = search(cluster, body).await;
+                found.hits.iter().map(|hit| format!("{:?}", hit.inner)).collect::<Vec<_>>()
+            }
+        };
+        let asked = shown(json!({ "script": { "script": "doc['o.n'].value == 2" } })).await;
+        let plain = shown(json!({ "constant_score": { "filter": { "term": { "o.n": 2 } } } })).await;
+        assert!(!asked.is_empty());
+        assert_eq!(asked, plain);
+    }
+}

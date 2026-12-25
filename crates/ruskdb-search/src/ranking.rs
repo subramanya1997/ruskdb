@@ -3,6 +3,7 @@
 
 use std::cmp::Ordering;
 use std::net::Ipv6Addr;
+use std::sync::Arc;
 
 use ruskdb_common::{Error, FieldType, IndexMode, Kind, MODE_FIELD, Problem, Result, java_text};
 use ruskdb_dates::{DateFormat, to_nanos};
@@ -10,10 +11,14 @@ use ruskdb_script::Context;
 use ruskdb_split::{ConstantField, DocMapper, MappedField, ip_text, parse_ip};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tantivy::query::{Occur, Query};
 
 use crate::geo::Measure;
+use crate::nested::inside::InsideQuery;
+use crate::nested::sort::Within;
+use crate::query::guarded::bool_of;
 use crate::query::{Occasion, QueryBuilder, on_shard};
-use crate::request::{Missing, Mode, NumericType, ScriptKind, SortDistance, SortKey, SortScript};
+use crate::request::{Missing, Mode, NestedSort, NumericType, ScriptKind, SortDistance, SortKey, SortScript};
 use crate::response::single;
 use crate::scripts::{Computed, Ready};
 use crate::software_version::SoftwareVersion;
@@ -257,6 +262,8 @@ pub(crate) struct Key {
     dated: Option<Held>,
     /// How dates are written.
     pub format: Option<DateFormat>,
+    /// The nested objects that have the values.
+    pub within: Option<Within>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -284,7 +291,8 @@ fn not_a_number(text: &str) -> Error {
 impl Key {
     fn new(field: &str, by: By, held: Held, descending: bool) -> Self {
         let (field, dated) = (field.into(), Some(held).filter(|held| held.is_date()));
-        Self { field, by, descending, absent: Absent::Last, mode: None, held, dated, format: None }
+        let (absent, mode, format, within) = (Absent::Last, None, None, None);
+        Self { field, by, descending, absent, mode, held, dated, format, within }
     }
 
     /// Says which of two values comes first, which takes no mapping, and
@@ -299,7 +307,63 @@ impl Key {
         Self::new("_score", By::Score, Held::Float, true)
     }
 
+    /// `builder` is the one for what is sorted, documents or nested objects.
     fn resolve(key: &SortKey, builder: &QueryBuilder, occasion: &Occasion, number: u64) -> Result<Self> {
+        let holding = builder.holding(&key.field);
+        let constant = builder.mapper().constant(&key.field);
+        let is_mapped =
+            |builder: &QueryBuilder| constant.is_some() || builder.mapper().holder(&key.field).is_some();
+        let Some(nested) = &key.nested else {
+            if holding.level() != builder.level() && is_mapped(holding) {
+                return Err(query_shard(format!(
+                    "it is mandatory to set the [nested] context on the nested sort field: [{}].",
+                    key.field
+                )));
+            }
+            return Self::resolve_own(key, builder, occasion, number);
+        };
+        if key.script.is_none() && !is_mapped(holding) {
+            // Then it does not matter where it would be.
+            return Self::resolve_own(key, builder, occasion, number);
+        }
+        if key.script.is_none() && constant.is_some_and(|field| field.value().is_some()) {
+            return Err(illegal(format!(
+                "sorting by the field [{}] of type [{}] of nested objects is not supported yet",
+                key.field,
+                Kind::ConstantKeyword.name()
+            )));
+        }
+        let last = nested.each().last().map_or("", |last| &last.path);
+        let inner = match (nested.each().all(|nested| nested.path.is_empty()), builder.inside(last)) {
+            (true, _) => builder,
+            (_, Some(inner)) => inner,
+            _ => return Err(no_objects(last)),
+        };
+        let within = Within::resolve(nested, builder, occasion)?;
+        let key = match &key.script {
+            Some(_) => {
+                let own = Self::resolve_own(key, inner, occasion, number)?;
+                Self { absent: Absent::As(SortValue::Double(f64::MAX)), mode: key.mode, ..own }
+            }
+            None => {
+                let made = holding.mapper().mapped(&key.field).is_some_and(|field| field.runtime.is_some());
+                let holding = if made { inner } else { holding };
+                let own = Self::resolve_own(key, holding, occasion, number)?;
+                // No object at the path has a field that is somewhere else.
+                let by = if holding.level() == inner.level() { own.by } else { By::Nothing };
+                Self { by, ..own }
+            }
+        };
+        if key.mode == Some(Mode::Median) {
+            return Err(illegal("Unsupported sort mode: MEDIAN"));
+        }
+        Ok(match within {
+            Some(_) => Self { within, ..key },
+            None => Self { by: By::Nothing, ..key },
+        })
+    }
+
+    fn resolve_own(key: &SortKey, builder: &QueryBuilder, occasion: &Occasion, number: u64) -> Result<Self> {
         let (mapper, index) = (builder.mapper(), &*builder.fields().index);
         let whole = mapper.whole_name(&key.field);
         // The columns of splits are not hidden by runtime fields.
@@ -474,7 +538,11 @@ impl Key {
             return Err(refused(field, kind));
         }
         let Some((mapped, _)) = mapper.holder(field) else {
-            return Err(illegal(format!("no mapping found for `{field}` in order to collapse on")));
+            let inside = mapper.level_around(mapper.own_name(field));
+            let unknown = || illegal(format!("no mapping found for `{field}` in order to collapse on"));
+            let groups = Self::of_groups(field, &inside.ok_or_else(unknown)?.mapper)?;
+            // Its values are those of nested objects, so documents have none.
+            return Ok(Self { by: By::Nothing, held: Held::Text, ..groups });
         };
         let field = mapped.name.as_str();
         let held = Held::of(mapped).filter(|held| {
@@ -676,6 +744,36 @@ fn stand_in(value: &Value, held: Held) -> Result<SortValue> {
 /// documents of a search apart.
 pub(crate) const PLACE_BITS: u32 = 40;
 
+impl Within {
+    /// `builder` is the one for what is sorted. `None` if no path is given.
+    fn resolve(nested: &NestedSort, builder: &QueryBuilder, occasion: &Occasion) -> Result<Option<Self>> {
+        let (mut from, mut found) = (builder.level(), None);
+        let mut filter: Option<Arc<dyn Query>> = None;
+        for one in nested.each().filter(|one| !one.path.is_empty()) {
+            let inner = builder.inside(&one.path).ok_or_else(|| no_objects(&one.path))?;
+            let Some(level) = inner.level() else { return Err(no_objects(&one.path)) };
+            // What is in objects that do not count does not count.
+            let outer = filter.take().map(|around| InsideQuery { around, from, level });
+            let own = one.filter.as_ref().map(|filter| inner.build_on(filter, occasion)).transpose()?;
+            filter = match (outer, own.map(|own| own.query)) {
+                (None, own) => own.map(Arc::from),
+                (Some(outer), None) => Some(Arc::new(outer)),
+                (Some(outer), Some(own)) => {
+                    let both = vec![(Occur::Must, own), (Occur::Must, Box::new(outer) as Box<dyn Query>)];
+                    Some(bool_of(both, 0).into())
+                }
+            };
+            (from, found) = (Some(level), Some(level));
+        }
+        let most = nested.max_children.map_or(usize::MAX, |most| usize::try_from(most).unwrap_or(0));
+        Ok(found.map(|level| Self { around: builder.level(), level, filter, most }))
+    }
+}
+
+fn no_objects(path: &str) -> Error {
+    query_shard(format!("[nested] failed to find nested object under path [{path}]"))
+}
+
 impl Ranking {
     /// `number` says which of the indexes of the search this one is.
     pub(crate) fn resolve(
@@ -686,7 +784,6 @@ impl Ranking {
         occasion: &Occasion,
         number: u64,
     ) -> Result<Self> {
-        let mapper = builder.mapper();
         let keys: Vec<Key> =
             keys.iter().map(|key| Key::resolve(key, builder, occasion, number)).collect::<Result<_>>()?;
         let after = match after {
@@ -701,7 +798,10 @@ impl Ranking {
             }
             Some(values) => {
                 let read = keys.iter().zip(values).enumerate();
-                Some(read.map(|(at, (key, value))| key.after(value, at, mapper)).collect::<Result<_>>()?)
+                let after = |(at, (key, value)): (usize, (&Key, &Value))| {
+                    key.after(value, at, builder.holding(&key.field).mapper())
+                };
+                Some(read.map(after).collect::<Result<_>>()?)
             }
         };
         Ok(Self { keys, after, track_scores })

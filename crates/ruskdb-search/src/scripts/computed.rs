@@ -14,6 +14,7 @@ use tantivy::store::StoreReader;
 use tantivy::{DocId, SegmentReader, TantivyDocument};
 
 use super::{Fields, Ready, Run, Splits};
+use crate::nested::given::Given;
 use crate::query::Occasion;
 use crate::query::mishap::Mishap;
 use crate::turn::Pace;
@@ -82,7 +83,13 @@ impl Computed {
         let field = fields.mapper.mapped(name)?;
         match script_of(field) {
             Some(script) => fields.announce(&script.script, &occasion.mishap),
-            None => drop(field.runtime.as_ref()?),
+            None => {
+                field.runtime.as_ref()?;
+                if fields.level.is_some() {
+                    // The source is in the documents around.
+                    occasion.mishap.expect_scripts();
+                }
+            }
         }
         let (fields, splits, mishap) = (fields.clone(), occasion.splits.clone(), occasion.mishap.clone());
         Some(Self { name: name.into(), is_bounded: true, is_exact: true, fields, splits, mishap })
@@ -144,6 +151,9 @@ struct Source {
     path: String,
     segment: SegmentReader,
     store: Option<StoreReader>,
+    /// Instead of that for nested objects.
+    given: Option<Given>,
+    splits: Splits,
     pace: Pace,
 }
 
@@ -174,6 +184,8 @@ impl Reader {
                 path: field.name.clone(),
                 segment: segment.clone(),
                 store: None,
+                given: None,
+                splits: splits.clone(),
                 pace: Pace::new(),
             }),
         };
@@ -307,12 +319,21 @@ fn fitting(reading: &Reading, value: &Value) -> Option<Scalar> {
 
 impl Source {
     fn values(&mut self, doc: DocId, reading: &Reading) -> Result<Vec<Scalar>, Error> {
+        let mut values = Vec::new();
+        if let Some(level) = self.fields.level {
+            let given = match &mut self.given {
+                Some(given) => given,
+                None => self.given.insert(self.splits.given(level, self.segment.segment_id())?),
+            };
+            let object = given.of(doc)?.to_string();
+            collect(&object, &self.path, reading, &mut values).map_err(Error::internal)?;
+            return Ok(values);
+        }
         let store = match &self.store {
             Some(store) => store,
             None => self.store.insert(self.segment.get_store_reader(STORE_BLOCKS).map_err(read_error)?),
         };
         let stored: TantivyDocument = store.get(doc).map_err(read_error)?;
-        let mut values = Vec::new();
         if let Some(source) = self.fields.mapper.source_of(&stored) {
             collect(source, &self.path, reading, &mut values).map_err(Error::internal)?;
         }

@@ -117,23 +117,29 @@ impl Distances {
         distance(origin, held, self.is_plane) / self.unit
     }
 
-    fn of_several(&self, doc: DocId) -> Option<f64> {
+    /// The distances between any two of the points of a document and the
+    /// places.
+    pub fn each(&self, doc: DocId, mut see: impl FnMut(f64)) {
         // A hundred places and as many points are ten thousand distances.
         if let Ok(mut pace) = self.pace.lock() {
             pace.step(&self.mishap);
         }
-        if self.mishap.is_set() {
-            return None;
+        if !self.mishap.is_set() {
+            self.points.each(doc, |held| {
+                self.origins.iter().for_each(|origin| see(self.between(origin, held)));
+            });
         }
-        let each = |held| self.origins.iter().map(move |origin| self.between(origin, held));
+    }
+
+    fn of_several(&self, doc: DocId) -> Option<f64> {
         if let Mode::Min | Mode::Max = self.mode {
             let mut best: Option<f64> = None;
             let better = if self.mode == Mode::Min { f64::min } else { f64::max };
-            self.points.each(doc, |held| best = best.into_iter().chain(each(held)).reduce(better));
+            self.each(doc, |distance| best = Some(best.map_or(distance, |best| better(best, distance))));
             return best;
         }
         let mut all = Vec::new();
-        self.points.each(doc, |held| all.extend(each(held)));
+        self.each(doc, |distance| all.push(distance));
         all.sort_by(f64::total_cmp);
         let middle = all.len() / 2;
         Some(match self.mode {

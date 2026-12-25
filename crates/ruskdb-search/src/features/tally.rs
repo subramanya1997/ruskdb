@@ -14,6 +14,7 @@ use tantivy::{Searcher, Term};
 
 use super::bests::Bests;
 use crate::leaf::err;
+use crate::nested::levels::{OpenLevel, levels_of};
 use crate::term::term_info;
 use crate::together::Split;
 
@@ -46,6 +47,13 @@ impl Tally {
     /// What is still in the bucket is read by the threads of `pool`.
     pub fn of(split: &Split, mapper: &DocMapper, ask: &Ask, pool: Option<&ThreadPool>) -> Result<Self> {
         let (Ask::Frequencies { field: name, .. } | Ask::Weights { field: name, .. }) = ask;
+        if let Some(level) = mapper.level_around(name) {
+            // The documents are nested objects, then.
+            let levels = levels_of(&split.searcher).map_err(err)?;
+            let objects = levels.as_ref().map(|levels| levels.at(&level.path)).transpose()?.flatten();
+            let of = |objects: &Arc<OpenLevel>| Self::of(objects.stats.split(), &level.mapper, ask, pool);
+            return objects.map_or_else(|| Ok(Self::default()), of);
+        }
         let Some(field) = mapper.feature_field(name).map(|field| field.field) else {
             return Ok(Self::default());
         };

@@ -18,16 +18,18 @@ use std::sync::{Arc, Weak};
 use parking_lot::Mutex;
 use ruskdb_common::{Error, Problem, Result as OrError};
 use ruskdb_script::{Asked, Context, Env, Lang, Limits, Script, ScriptError};
-use ruskdb_split::FieldScript;
+use ruskdb_split::{FieldScript, read_error};
 use tantivy::index::SegmentId;
 use tantivy::{DocId, Searcher, SegmentReader};
 
 use self::computed::Chain;
 pub(crate) use self::computed::{Computed, Reader, number_text};
 use self::host::Documents;
-pub(crate) use self::host::Fields;
+pub(crate) use self::host::{Copies, Fields};
 pub(crate) use self::metric::MetricReady;
 pub(crate) use self::numbers::{SEQ_NO, VERSION};
+use crate::nested::given::Given;
+use crate::nested::levels::levels_of;
 use crate::query::Occasion;
 use crate::query::mishap::Mishap;
 use crate::turn::Pace;
@@ -45,7 +47,24 @@ impl Splits {
 
     fn with(&self, segment: SegmentId) -> OrError<Searcher> {
         let found = self.0.lock().get(&segment).cloned();
-        found.ok_or_else(|| Error::internal("a script runs on a split that has not been opened for it"))
+        found.ok_or_else(Self::unknown)
+    }
+
+    /// The nested objects in a segment of a level.
+    fn given(&self, level: usize, segment: SegmentId) -> OrError<Given> {
+        let mut found = None;
+        for searcher in self.0.lock().values() {
+            let levels = levels_of(searcher).map_err(read_error)?;
+            found = levels.filter(|levels| levels.ordinal(level, segment).is_some());
+            if found.is_some() {
+                break;
+            }
+        }
+        Given::open(found.ok_or_else(Self::unknown)?, level, segment)
+    }
+
+    fn unknown() -> Error {
+        Error::internal("a script runs on a split that has not been opened for it")
     }
 }
 

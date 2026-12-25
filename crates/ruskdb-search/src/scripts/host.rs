@@ -27,6 +27,7 @@ use super::given::{As, Given, wordless};
 use super::numbers::{Numbers as DocsNumbers, SEQ_NO, VERSION};
 use crate::fetch::{Held as Stored, Values as Opened, stored_values};
 use crate::knn::{Read, VectorReader};
+use crate::nested::given::Given as Objects;
 use crate::query::mishap::Mishap;
 use crate::ranking::{Held, no_fielddata};
 use crate::texts::Texts;
@@ -47,12 +48,30 @@ type InColumn<'a> = (Cow<'a, str>, Held);
 pub(crate) struct Fields {
     pub mapper: Arc<DocMapper>,
     pub index: Arc<str>,
+    /// The number of the nested objects these are of. `None` for documents.
+    pub level: Option<usize>,
+    /// What knows the fields of the documents and of all nested objects.
+    whole: Arc<DocMapper>,
     pub numbers: DocsNumbers,
-    copies: Arc<Copies>,
+    pub copies: Arc<Copies>,
 }
 
 /// The fields whose values are copied to another, by that one.
-type Copies = BTreeMap<String, Vec<String>>;
+#[derive(Default)]
+pub(crate) struct Copies(BTreeMap<String, Vec<String>>);
+
+impl Copies {
+    pub fn of(mapping: &Mapping) -> Self {
+        let mut copies: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for leaf in mapping.leaves() {
+            let targets = leaf.field.options.get("copy_to").and_then(Value::as_array);
+            for target in targets.into_iter().flatten().filter_map(Value::as_str) {
+                copies.entry(target.to_string()).or_default().push(leaf.path.clone());
+            }
+        }
+        Self(copies)
+    }
+}
 
 impl fmt::Debug for Fields {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -61,30 +80,19 @@ impl fmt::Debug for Fields {
 }
 
 impl Fields {
-    pub fn new(mapper: Arc<DocMapper>, index: Arc<str>) -> Self {
-        Self { mapper, index, numbers: DocsNumbers::default(), copies: Arc::default() }
-    }
-
-    /// The same with the copies that a mapping has made.
-    pub fn with_copies(self, mapping: &Mapping) -> Self {
-        let mut copies = Copies::new();
-        for leaf in mapping.leaves() {
-            let targets = leaf.field.options.get("copy_to").and_then(Value::as_array);
-            for target in targets.into_iter().flatten().filter_map(Value::as_str) {
-                copies.entry(target.to_string()).or_default().push(leaf.path.clone());
-            }
-        }
-        Self { copies: Arc::new(copies), ..self }
-    }
-
-    /// The same fields with others in front of them.
-    pub fn with_mapper(&self, mapper: Arc<DocMapper>) -> Self {
-        Self { copies: self.copies.clone(), ..Self::new(mapper, self.index.clone()) }
+    pub fn new(
+        mapper: Arc<DocMapper>,
+        index: Arc<str>,
+        level: Option<usize>,
+        whole: Arc<DocMapper>,
+        copies: Arc<Copies>,
+    ) -> Self {
+        Self { mapper, index, level, whole, numbers: DocsNumbers::default(), copies }
     }
 
     /// The fields whose values are copied to this one.
     pub fn copied_to(&self, name: &str) -> impl Iterator<Item = &str> {
-        self.copies.get(name).into_iter().flatten().map(String::as_str)
+        self.copies.0.get(name).into_iter().flatten().map(String::as_str)
     }
 
     /// Says what a script will need, by the names that are written in it.
@@ -108,6 +116,17 @@ impl Fields {
             })
     }
 
+    /// The documents and all nested objects.
+    fn everywhere(&self) -> impl Iterator<Item = &DocMapper> {
+        let nested = self.whole.levels().iter().map(|level| &*level.mapper);
+        std::iter::once(&*self.whole).chain(nested)
+    }
+
+    /// A field of these, or one that only others have.
+    pub(super) fn mapped(&self, name: &str) -> Option<&MappedField> {
+        self.mapper.mapped(name).or_else(|| self.everywhere().find_map(|mapper| mapper.mapped(name)))
+    }
+
     /// The column of a field and how it is held, unless it is a vector, and
     /// what scripts take it for, or why its values cannot be read document by
     /// document.
@@ -118,13 +137,16 @@ impl Fields {
         if matches!(name, VERSION | SEQ_NO) {
             return Ok(Some((Some((name.into(), Held::Long)), FieldKind::Long)));
         }
-        if let Some(field) = self.mapper.vector(name) {
+        // There is no column of a field that only others have, and so there
+        // are no values.
+        let own = self.mapper.vector(name);
+        if let Some(field) = own.or_else(|| self.everywhere().find_map(|mapper| mapper.vector(name))) {
             let kind = match field.vector.element {
                 Element::Float | Element::Bfloat16 => FieldKind::DenseVector,
                 Element::Byte => FieldKind::ByteVector,
                 Element::Bit => FieldKind::BitVector,
             };
-            return Ok(Some((None, kind)));
+            return Ok(Some((own.is_none().then(|| (name.into(), Held::Long)), kind)));
         }
         if self.mapper.constant(name).is_some() {
             // Without a value there is no such column, and nothing to read.
@@ -133,7 +155,7 @@ impl Fields {
         if let Some(kind) = self.mapper.special(name) {
             return Err(crate::fetch::no_column(name, kind));
         }
-        match self.mapper.holder(name) {
+        match self.mapper.holder(name).or_else(|| Some((self.mapped(name)?, name.into()))) {
             Some((field, _)) if field.fielddata => Err(no_fielddata(name)),
             Some((field, column)) => {
                 let kind = field.seen_by_scripts(&self.index)?;
@@ -178,6 +200,8 @@ pub(super) struct Documents {
     named: RefCell<Vec<Rc<Named>>>,
     left_out: RefCell<HashMap<Box<str>, Option<VectorReader>>>,
     store: OnceCell<StoreReader>,
+    /// Instead of that for nested objects.
+    objects: OnceCell<RefCell<Objects>>,
     given: RefCell<Given>,
 }
 
@@ -218,7 +242,8 @@ impl Documents {
         mishap: Mishap,
         chain: Chain,
     ) -> Self {
-        let (named, left_out, store) = (RefCell::default(), RefCell::default(), OnceCell::new());
+        let (named, left_out) = (RefCell::default(), RefCell::default());
+        let (store, objects) = (OnceCell::new(), OnceCell::new());
         Self {
             fields,
             segment,
@@ -229,6 +254,7 @@ impl Documents {
             named,
             left_out,
             store,
+            objects,
             given: RefCell::default(),
         }
     }
@@ -271,6 +297,9 @@ impl Documents {
         let Some(segment) = self.segment.as_ref().filter(|_| [VERSION, SEQ_NO].contains(&name)) else {
             return Ok(None);
         };
+        if self.fields.level.is_some() {
+            return Err(format!("the field [{name}] cannot be read for nested objects yet"));
+        }
         let numbers = self.fields.numbers.of(segment).ok_or_else(|| {
             format!("the field [{name}] can only be read by scripts that have its name written in them")
         })?;
@@ -325,14 +354,39 @@ impl Documents {
         store.get(doc).map(Some).map_err(|error| self.unreadable(read_error(error)))
     }
 
+    /// A nested object as it was given. This looks at the time, too.
+    fn object(&self, level: usize, object: DocId) -> Result<Option<String>, String> {
+        let Some(segment) = &self.segment else { return Ok(None) };
+        if self.mishap.is_due() {
+            return Err(OVER.into());
+        }
+        let objects = match self.objects.get() {
+            Some(objects) => objects,
+            None => {
+                let objects = self.splits.given(level, segment.segment_id());
+                let objects = objects.map_err(|error| self.unreadable(error))?;
+                self.objects.get_or_init(|| RefCell::new(objects))
+            }
+        };
+        let object = objects.borrow_mut().of(object).map_err(|error| self.unreadable(error))?;
+        Ok(Some(object.to_string()))
+    }
+
     /// The values of a field that are read from the source.
     fn read_given(&self, field: usize, doc: DocId) -> Result<Rc<[Scalar]>, String> {
         let mut given = self.given.borrow_mut();
         if let Some(values) = given.of(doc, field) {
             return Ok(values);
         }
-        let Some(stored) = self.document(doc)? else { return Ok(Rc::default()) };
-        given.read(doc, &stored, &self.fields);
+        if let Some(level) = self.fields.level {
+            let Some(object) = self.object(level, doc)? else { return Ok(Rc::default()) };
+            given.read(doc, &Stored::new(Some(&object), None), &self.fields);
+        } else {
+            let Some(stored) = self.document(doc)? else { return Ok(Rc::default()) };
+            let mapper = &self.fields.mapper;
+            let held = Stored::new(mapper.source_of(&stored), mapper.held_apart(&stored));
+            given.read(doc, &held, &self.fields);
+        }
         Ok(given.of(doc, field).unwrap_or_default())
     }
 
@@ -409,7 +463,7 @@ impl Host for Documents {
     }
 
     fn given(&self, name: &str) -> Result<Option<Column>, String> {
-        let field = self.fields.mapper.mapped(name);
+        let field = self.fields.mapped(name);
         let Some(kind) = field.and_then(MappedField::given_to_scripts) else { return self.column(name) };
         Ok(Some(self.given_as(name, kind, As::Values)))
     }
@@ -520,6 +574,9 @@ impl Host for Documents {
     fn source(&self, doc: DocId) -> Result<Option<Cow<'_, str>>, String> {
         if !self.has_source {
             return Ok(None);
+        }
+        if let Some(level) = self.fields.level {
+            return Ok(self.object(level, doc)?.map(Cow::Owned));
         }
         let Some(stored) = self.document(doc)? else { return Ok(None) };
         // Where it is not kept there is an empty one.

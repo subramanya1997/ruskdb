@@ -11,6 +11,7 @@ use crate::features::FeatureQuery;
 use crate::fuzzy::ScoredFuzzyQuery;
 use crate::geo::WithinQuery;
 use crate::knn::{NearestQuery, RankedQuery, VectorQuery};
+use crate::nested::query::NestedQuery;
 use crate::phrase::PrunedPhraseQuery;
 use crate::query::constant::ConstantQuery;
 use crate::query::covering::CoveringQuery;
@@ -276,6 +277,13 @@ fn with_parts(query: &dyn Query, schema: &Schema) -> Described {
             boost => format!("({text})^{boost:?}"),
         };
         return Described { kind: "ConstantScoreQuery", text };
+    }
+    if let Some(query) = query.downcast_ref::<NestedQuery>() {
+        let objects = describe(&*query.objects, &query.schema);
+        return Described::new(
+            "ToParentBlockJoinQuery",
+            format!("ToParentBlockJoinQuery ({})", objects.text),
+        );
     }
     if let Some(query) = query.downcast_ref::<ScriptQuery>() {
         return Described::new("ScriptQuery", query.to_string());
