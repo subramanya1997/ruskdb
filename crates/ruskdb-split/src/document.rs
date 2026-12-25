@@ -4,17 +4,18 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use ruskdb_common::{
-    Dynamic, Error, FieldMapping, FieldType, IndexConfig, KeptSource, Kind, METADATA, Mapping, Problem,
-    Result, TIMESTAMP, java_text,
+    DOC_COUNT, Dynamic, Error, FieldMapping, FieldType, IndexConfig, KeptSource, Kind, METADATA, Mapping,
+    Problem, Result, TIMESTAMP, java_text, token,
 };
 use ruskdb_geo::{Point, geohash, is_point_list};
 use serde_json::{Map, Value};
 use tantivy::schema::{Field, Value as _};
+use tantivy::tokenizer::PreTokenizedString;
 use tantivy::{DateTime, TantivyDocument};
 
 use crate::flattened::{Found, Keyed, MOST_WITH_KEYS, each_value};
 use crate::infer::{Inference, not_allowed};
-use crate::mapper::{DocMapper, MappedField};
+use crate::mapper::{DocMapper, Inspected, MappedField, without_words};
 use crate::ranges::ip_at;
 use crate::series::{Dimensions, Identity};
 use crate::synthetic::{Form, Keep, forms};
@@ -126,6 +127,8 @@ struct Draft<'a> {
     counts: Vec<u32>,
     /// The words of keyword fields with several, so that each comes once.
     words: HashSet<(Field, Box<str>)>,
+    /// The fields with words among those that are [inspected](Inspected).
+    worded: HashSet<Field>,
     vectors: Vec<DocVector>,
     ignored: BTreeSet<Cow<'a, str>>,
     missing: NewFields,
@@ -159,6 +162,18 @@ impl Draft<'_> {
             self.words.insert((field, first));
         }
         !self.words.insert((field, word.into()))
+    }
+
+    /// Adds a text by its words.
+    fn add_words(&mut self, field: Field, text: &str, inspected: &Inspected) {
+        let mut tokens = inspected.analyzer.tokens(text);
+        if inspected.once {
+            tokens.retain(|token| self.words.insert((field, token.text.as_str().into())));
+        }
+        if !tokens.is_empty() {
+            self.worded.insert(field);
+        }
+        self.doc.add_pre_tokenized_text(field, PreTokenizedString { text: String::new(), tokens });
     }
 }
 
@@ -391,6 +406,9 @@ impl DocMapper {
             }
             if let (Some(system), true, true) = (self.system_fields(), field.kept, *count > 0) {
                 draft.doc.add_text(system.field_names, &field.name);
+                if field.inspected.is_some() && !draft.worded.contains(&field.field) {
+                    draft.doc.add_text(system.field_names, without_words(&field.name));
+                }
             }
         }
         if let Some(system) = self.system_fields() {
@@ -422,6 +440,7 @@ impl DocMapper {
             times: None,
             counts: vec![0; self.fields.len()],
             words: HashSet::new(),
+            worded: HashSet::new(),
             vectors: Vec::new(),
             ignored: BTreeSet::new(),
             missing: NewFields::new(),
@@ -434,7 +453,10 @@ impl DocMapper {
             time: None,
         };
         if self.tree.exact
-            && let Some(name) = object.keys().find(|key| METADATA.contains(&String::as_str(key)))
+            && let Some(name) = object.keys().find(|key| {
+                let key = String::as_str(key);
+                key != DOC_COUNT && METADATA.contains(&key)
+            })
         {
             let reason = format!(
                 "Field [{name}] is a metadata field and cannot be added inside a document. Use the index API \
@@ -686,6 +708,56 @@ impl DocMapper {
         self.unmapped(root.dynamic, "", target, value, draft)
     }
 
+    /// How many documents this one stands for.
+    fn stands_for(&self, value: &Value, draft: &mut Draft<'_>) -> Result<()> {
+        let refuse = |value: &Value, kind: &'static str, why: String| {
+            let reason = format!(
+                "failed to parse field [{DOC_COUNT}] of type [{DOC_COUNT}] in document with id '{}'. Preview of \
+                 field's value: '{}'",
+                draft.id,
+                java_text(value)
+            );
+            Err(Problem::bad("document_parsing_exception", reason).because(Problem::bad(kind, why)).into())
+        };
+        let illegal = "illegal_argument_exception";
+        let value = match value.as_array().map(Vec::as_slice) {
+            None => value,
+            Some([]) => return Ok(()),
+            Some([value]) => value,
+            Some([_, second, ..]) => {
+                return refuse(second, illegal, format!("Arrays are not allowed for field [{DOC_COUNT}]."));
+            }
+        };
+        let Value::Number(number) = value else {
+            let found = token(value);
+            let why =
+                format!("Failed to parse object: expecting token of type [VALUE_NUMBER] but found [{found}]");
+            return refuse(value, "parsing_exception", why);
+        };
+        let whole = |number: f64| (number.fract() == 0.0).then_some(number as i64);
+        let Some(count) = number.as_i64().or_else(|| number.as_f64().and_then(whole)) else {
+            return refuse(
+                value,
+                illegal,
+                format!("{number} cannot be converted to Integer without data loss"),
+            );
+        };
+        if i32::try_from(count).is_err() {
+            let why = format!("Numeric value ({number}) out of range of int ({} - {})", i32::MIN, i32::MAX);
+            return refuse(value, "x_content_parse_exception", why);
+        }
+        if count < 1 {
+            let why =
+                format!("Field [{DOC_COUNT}] must be a positive integer. Value [{count}] is not allowed.");
+            return refuse(value, illegal, why);
+        }
+        match self.doc_count() {
+            Some(field) => draft.doc.add_u64(field, count as u64),
+            None => drop(draft.missing.insert(DOC_COUNT.to_string(), FieldMapping::new(Kind::Integer))),
+        }
+        Ok(())
+    }
+
     /// A key the mapping does not have, in the object at `parent`.
     fn unmapped(
         &self,
@@ -695,10 +767,16 @@ impl DocMapper {
         value: &Value,
         draft: &mut Draft<'_>,
     ) -> Result<()> {
+        if self.tree.exact && parent.is_empty() && key == DOC_COUNT {
+            return self.stands_for(value, draft);
+        }
         match (dynamic, &self.tree.inference) {
             (Dynamic::Strict, _) => {
                 let name = key.split('.').next().unwrap_or(key);
-                Err(not_allowed(parent, name).into())
+                let path = if parent.is_empty() { key.to_string() } else { format!("{parent}.{key}") };
+                let mut why = not_allowed(parent, name);
+                why.reason.insert_str(0, &draft.written.place(&path));
+                Err(why.into())
             }
             (Dynamic::True, Some(inference)) => {
                 if self.tree.max_listed_objects != u64::MAX {
@@ -834,7 +912,9 @@ impl DocMapper {
                 return Err(unreadable(&mapped.name, mapped.kind, draft.id, value, why));
             }
             let is_word = self.tree.exact && mapped.field_type == FieldType::Keyword;
-            if !(is_word && draft.repeats(field, word, draft.counts[number])) {
+            if let Some(inspected) = &mapped.inspected {
+                draft.add_words(field, word, inspected);
+            } else if !(is_word && draft.repeats(field, word, draft.counts[number])) {
                 draft.doc.add_text(field, word);
             }
             draft.counts[number] += 1;

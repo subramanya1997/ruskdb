@@ -12,8 +12,8 @@ use tantivy::{DocId, DocSet, Score, SegmentReader, Term};
 use super::Building;
 use super::constant::{ConstantQuery, everything_scored, unscored};
 use super::options::{Minimum, ON_SHARDS, Options, token, unreadable};
-use super::parts::BestOf;
 use super::scripts::asks_script;
+use super::telling::BestOf;
 
 impl Building<'_> {
     /// The clause in `body` under `key`, if there is one.
@@ -192,8 +192,8 @@ fn in_field(key: &str, error: Error) -> Error {
 /// `positive`, with the scores of documents that match `negative` as well
 /// multiplied by `factor`.
 #[derive(Debug, Clone)]
-struct DemotingQuery {
-    positive: Arc<dyn Query>,
+pub(super) struct DemotingQuery {
+    pub positive: Arc<dyn Query>,
     negative: Arc<dyn Query>,
     factor: Score,
 }

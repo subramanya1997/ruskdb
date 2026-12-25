@@ -8,6 +8,7 @@ use tantivy::query::{AllQuery, EnableScoring, Query, Weight};
 use tantivy::{DocId, SegmentReader};
 
 use super::block::{BLOCK, Block, Budget, Owners, Subs};
+use super::doc_counts::DocCounts;
 use super::meter::Meters;
 use super::partial::Partial;
 use super::source::Shape;
@@ -27,6 +28,8 @@ pub(crate) struct Bound {
     pub only_index: bool,
     /// What they spend their time on, if anybody wants to know.
     pub meters: Option<Arc<Meters>>,
+    /// Whether documents may stand for several.
+    pub has_doc_counts: bool,
 }
 
 /// What a split has to say.
@@ -83,8 +86,10 @@ impl Bound {
         let budget = Budget::new();
         let per_segment = for_all(pool, &segments, |(ordinal, base, reader)| {
             let meters = self.meters.as_ref();
+            let doc_counts = if self.has_doc_counts { DocCounts::open(reader)? } else { None };
+            let (ordinal, base, doc_counts) = (*ordinal, *base, doc_counts.as_ref());
             let segment =
-                Segment { reader, split, ordinal: *ordinal, base: *base, alone, budget: &budget, meters };
+                Segment { reader, split, ordinal, base, alone, budget: &budget, meters, doc_counts };
             self.segment(&segment, weight.as_deref(), scored, beyond.as_deref())
         })?;
         let count = per_segment.iter().map(|(count, _)| count).sum();
@@ -100,7 +105,8 @@ impl Bound {
         scored: bool,
         beyond: Option<&dyn Weight>,
     ) -> Result<(u64, Vec<Partial>)> {
-        let mut pass = Pass { aggs: &self.aggs, global: false, segment, subs: None, count: 0 };
+        let mut pass =
+            Pass { aggs: &self.aggs, global: false, segment, subs: None, count: 0, weights: Vec::new() };
         match weight {
             None => pass.everything()?,
             Some(weight) => pass.matches(weight, scored)?,
@@ -110,7 +116,8 @@ impl Bound {
         if !self.aggs.iter().any(|agg| agg.global) {
             return Ok((count, own));
         }
-        let mut pass = Pass { aggs: &self.aggs, global: true, segment, subs: None, count: 0 };
+        let mut pass =
+            Pass { aggs: &self.aggs, global: true, segment, subs: None, count: 0, weights: Vec::new() };
         match beyond {
             None => pass.everything()?,
             Some(weight) => pass.matches(weight, false)?,
@@ -135,6 +142,8 @@ struct Pass<'a> {
     /// Made when the first document is seen, as that opens columns.
     subs: Option<Subs>,
     count: u64,
+    /// Of the documents of a block.
+    weights: Vec<u32>,
 }
 
 impl Pass<'_> {
@@ -151,7 +160,12 @@ impl Pass<'_> {
             return Ok(());
         }
         self.count += docs.len() as u64;
-        self.subs()?.collect(&Block { docs, owners: Owners::All(0), buckets: 1, scores, weights: None })
+        let mut weights = std::mem::take(&mut self.weights);
+        let counts = self.segment.doc_counts.map(|counts| counts.of(docs, &mut weights));
+        let given = counts.map(|()| &weights[..]);
+        self.subs()?.collect(&Block { docs, owners: Owners::All(0), buckets: 1, scores, weights: given })?;
+        self.weights = weights;
+        Ok(())
     }
 
     fn everything(&mut self) -> Result<()> {

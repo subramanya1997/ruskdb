@@ -2,8 +2,9 @@
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::sync::Arc;
 
-use ruskdb_common::{Kind, MODE_FIELD, Problem, Result};
+use ruskdb_common::{DOC_COUNT, Kind, MODE_FIELD, Problem, Result};
 use ruskdb_dates::DateFormat;
 use ruskdb_geo::Point;
 use ruskdb_split::{
@@ -14,7 +15,8 @@ use ruskdb_vector::Numbers;
 use serde_json::Value;
 use tantivy::columnar::{BytesColumn, Column};
 use tantivy::index::SegmentId;
-use tantivy::{DateTime, DocId, Searcher, SegmentReader};
+use tantivy::query::{EnableScoring, Query, Scorer};
+use tantivy::{DateTime, DocAddress, DocId, Searcher, SegmentReader};
 
 use crate::aggs::java_double;
 use crate::decimal::DecimalFormat;
@@ -117,7 +119,7 @@ impl ColumnAsked {
             ("_id", _) => {
                 return Err(illegal(crate::ranking::no_id_column(mapper).into()).into());
             }
-            (name @ ("_routing" | "_source" | "_field_names"), _) => {
+            (name @ (DOC_COUNT | "_routing" | "_source" | "_field_names"), _) => {
                 let reason = format!("Fielddata is not supported on field [{name}] of type [{name}]");
                 return Err(illegal(reason).into());
             }
@@ -285,13 +287,19 @@ pub(crate) fn show_date(nanos: i128, format: &Format) -> Value {
     }
 }
 
-/// Columns opened for one page, each once, and what runs its scripts.
+/// What is opened for one page, each once: columns, what runs its scripts,
+/// and queries that are asked whether they match a hit.
 #[derive(Default)]
 pub(crate) struct Opened {
     columns: HashMap<(SegmentId, String), Values>,
     vectors: HashMap<SegmentId, SegmentVectors>,
     runs: Vec<(SegmentId, Ready, Run)>,
+    /// By where the query is, which stays there for as long as it is here.
+    queries: HashMap<(SegmentId, usize), Asking>,
 }
+
+/// A query, and what goes through the documents that match it.
+type Asking = (Arc<dyn Query>, Box<dyn Scorer>);
 
 impl Opened {
     pub fn get(&mut self, segment: &SegmentReader, name: &str, held: Held) -> Result<&Values> {
@@ -299,6 +307,29 @@ impl Opened {
             Entry::Occupied(found) => Ok(found.into_mut()),
             Entry::Vacant(free) => Ok(free.insert(Values::open(segment, name, held)?)),
         }
+    }
+
+    /// Whether a document matches a query.
+    pub fn holds(
+        &mut self,
+        query: &Arc<dyn Query>,
+        searcher: &Searcher,
+        DocAddress { segment_ord, doc_id: doc }: DocAddress,
+    ) -> Result<bool> {
+        let segment = searcher.segment_reader(segment_ord);
+        let key = (segment.segment_id(), Arc::as_ptr(query).cast::<()>() as usize);
+        // What looks for documents only goes forward.
+        let open = self.queries.remove(&key).filter(|(_, scorer)| scorer.doc() <= doc);
+        let (query, mut scorer) = match open {
+            Some(open) => open,
+            None => {
+                let weight = query.weight(EnableScoring::disabled_from_searcher(searcher)).map_err(err)?;
+                (query.clone(), weight.scorer(segment, 1.0).map_err(err)?)
+            }
+        };
+        let holds = scorer.doc() == doc || (scorer.doc() < doc && scorer.seek(doc) == doc);
+        self.queries.insert(key, (query, scorer));
+        Ok(holds)
     }
 
     /// The vector a document has in a field.

@@ -12,9 +12,10 @@ mod collect;
 mod column;
 mod compare;
 mod decimal;
+mod doc_counts;
 mod meter;
 mod metric;
-mod options;
+pub(crate) mod options;
 mod order;
 mod partial;
 mod pipeline;
@@ -43,6 +44,7 @@ pub(crate) use value::java_double;
 use answer::Finishing;
 use meter::Meters;
 use options::refused;
+use script::Scripted;
 use source::Shape;
 use tree::Level;
 use value::Held;
@@ -69,6 +71,10 @@ pub(crate) struct Request {
     /// the cluster's.
     pub has_scripts: bool,
     pub calls_scripts: bool,
+    /// Whether the cluster may restrict which scripts these are.
+    pub has_scripted_metrics: bool,
+    /// Whether each document counts once, whatever it stands for.
+    counts_once: bool,
 }
 
 impl Request {
@@ -80,15 +86,16 @@ impl Request {
         let (mut count, mut has_hits) = (0, false);
         let (mut needs_all_splits, mut wants_sketches) = (false, false);
         let (mut has_scripts, mut calls_scripts) = (false, false);
+        let mut has_scripted_metrics = false;
         level.each(&mut |agg| {
             count = count.max(agg.number + 1);
             has_hits |= agg.what.section().is_some();
             is_fleeting |= agg.what.is_tied_to_place();
             needs_all_splits |= agg.what.needs_all_splits();
             wants_sketches |= agg.subs.pipelines.iter().any(|sub| sub.kind == "cumulative_cardinality");
-            for script in
-                agg.subs.pipelines.iter().filter_map(|sub| sub.what.script()).chain(agg.what.script())
-            {
+            has_scripted_metrics |= agg.what.is_scripted_metric();
+            let of_pipelines = agg.subs.pipelines.iter().filter_map(|sub| sub.what.script());
+            for script in of_pipelines.map(Scripted::asked).chain(agg.what.scripts()) {
                 has_scripts = true;
                 calls_scripts |= script.is_stored();
             }
@@ -102,6 +109,8 @@ impl Request {
             is_fleeting,
             has_scripts,
             calls_scripts,
+            has_scripted_metrics,
+            counts_once: false,
         }
     }
 
@@ -120,7 +129,16 @@ impl Request {
             Some(filter) => Some(binding.ctx.builder.build_on(filter, binding.occasion)?.query),
             None => None,
         };
-        Ok(Bound { request: self.clone(), aggs, everything, shapes, only_index, meters: None })
+        let has_doc_counts = !self.counts_once && binding.ctx.builder.mapper().doc_count().is_some();
+        Ok(Bound {
+            request: self.clone(),
+            aggs,
+            everything,
+            shapes,
+            only_index,
+            meters: None,
+            has_doc_counts,
+        })
     }
 
     /// Joins what splits or indexes have found.

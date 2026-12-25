@@ -28,7 +28,7 @@ use crate::knn::NearestQuery;
 use crate::leaf::{self, CountPlan, Known, LeafRequest, LeafResponse, Limits, Separate};
 use crate::profile::{Profile, Times};
 use crate::query::mishap::{Abandoned, Mishap};
-use crate::query::parts::Boosted;
+use crate::query::telling::Boosted;
 use crate::query::{Built, Occasion, boosted, calls_stored_scripts, everything_scored, narrowed};
 use crate::ranking::{Absent, By, Held, Key, Ranking, SortValue};
 use crate::request::{Rescore, SearchRequest, Slice, TrackTotal};
@@ -287,6 +287,7 @@ impl Job<'_> {
             let fields = if section.fields.is_empty() { &asked.fields } else { &section.fields };
             let section = SearchRequest {
                 query: asked.query.clone(),
+                knn: asked.knn.clone(),
                 named_scores: asked.named_scores,
                 fields: fields.clone(),
                 ..section.clone()
@@ -443,12 +444,14 @@ impl SearchService {
         let work = Abandoned(mishap.clone());
         let may_call = Queries::sources(request).chain(&request.aggs).any(calls_stored_scripts)
             || request.scripts().any(Asked::is_stored);
+        let has_metrics = aggs.is_some_and(|aggs| aggs.has_scripted_metrics);
         let together = Arc::<Together>::default();
         let queries = Queries::sources(request).chain(part.filter.as_deref());
         let occasion = Occasion {
             now,
             scripts: self.scripts_if(may_call).await?,
             mishap: mishap.clone(),
+            metric_scripts: self.metric_scripts_if(has_metrics).await?,
             together: together.clone(),
             other_names: self.other_names(manifest, queries.chain(&request.aggs)).await?,
             reads_by_id: request.about && request.page_bytes.is_none(),

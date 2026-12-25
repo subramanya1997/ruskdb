@@ -239,6 +239,10 @@ impl ShingledWord {
         Box::new(Self { of: Shingled::new(words[0].field(), sizes, splits), words: words.into(), min })
     }
 
+    pub fn word(&self) -> &Term {
+        &self.words[0]
+    }
+
     /// The typed shingles that begin with the word.
     fn shingles(&self) -> impl Iterator<Item = &[Term]> {
         (self.min..=self.words.len()).map(|size| &self.words[..size])

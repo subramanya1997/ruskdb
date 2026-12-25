@@ -8,8 +8,8 @@ use ruskdb_split::MappedField;
 use serde_json::Value;
 use tantivy::Term;
 use tantivy::query::{
-    AllQuery, BooleanQuery, EmptyQuery, FuzzyTermQuery, Occur, PhrasePrefixQuery, PhraseQuery, Query,
-    QueryParser, QueryParserError,
+    AllQuery, BooleanQuery, EmptyQuery, Occur, PhrasePrefixQuery, PhraseQuery, Query, QueryParser,
+    QueryParserError,
 };
 use tantivy::schema::{Field, IndexRecordOption};
 
@@ -23,7 +23,6 @@ use super::options::{
     Fuzziness, Minimum, Options, conjunction, failed_to_create, field_clause, illegal, not_yet, scalar_text,
     token, unfit, unreadable,
 };
-use super::parts::BestOf;
 use super::pattern::{PatternQuery, Rewrite, boosted};
 use super::phrases::{Phrase, Place};
 use super::positions::{PositionalQuery, TooMany, Wanted};
@@ -31,6 +30,7 @@ use super::same_word::SameWordQuery;
 use super::shingles::{ADJACENT_WORDS_BOOST, Made, ShingledPhrase, ShingledQuery, ShingledWord, Sizes, runs};
 use super::similarity::FieldQuery;
 use super::steps::{Finder, side_by_side, steps, written_out};
+use super::telling::{BegunQuery, BestOf};
 use super::term_level::{reach_options, union};
 use crate::describe::value_of;
 use crate::fuzzy::{Reach, ScoredFuzzyQuery};
@@ -810,7 +810,7 @@ impl Building<'_> {
         }
         Ok(match terms.len() {
             0 => self.nothing_typed(all_if_empty),
-            1 => Box::new(FuzzyTermQuery::new_prefix(terms.pop().expect("length checked").1, 0, true)),
+            1 => BegunQuery::boxed(terms.pop().expect("length checked").1, 0),
             _ => {
                 let mut query = PhrasePrefixQuery::new_with_offset(terms);
                 query.set_max_expansions(expansions);
@@ -872,6 +872,7 @@ impl Building<'_> {
             let query = or_nothing(lenient, query)?;
             everything &= query.is::<AllQuery>();
             let query = if fields.len() > 1 { everything_scored(query) } else { query };
+            let query = self.on(name, || None, query);
             queries.push(boosted(query, *boost));
         }
         queries.retain(|query| !query.is::<EmptyQuery>());

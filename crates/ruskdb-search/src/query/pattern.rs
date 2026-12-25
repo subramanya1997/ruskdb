@@ -12,8 +12,8 @@ use super::automaton::Matcher;
 use super::constant::ConstantQuery;
 use super::functions::FunctionScoreQuery;
 use super::options::failed_to_create;
-use super::parts::Boosted;
 use super::scripts::ScriptScoreQuery;
+use super::telling::Boosted;
 use crate::fuzzy::Blended;
 use crate::term::CachedTermQuery;
 use crate::together::{Choice, Segments, Together};
@@ -92,6 +92,10 @@ impl PatternQuery {
 
     pub fn field(&self) -> Field {
         self.field
+    }
+
+    pub fn matcher(&self) -> &Arc<Matcher> {
+        &self.matcher
     }
 
     /// The pattern as it was written.

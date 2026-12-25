@@ -34,6 +34,7 @@ const KNOWN: &[&str] = &[
     "gc_deletes",
     "hidden",
     "highlight.max_analyzed_offset",
+    "highlight.max_number_of_fragments",
     "highlight.weight_matches_mode.enabled",
     "indexing.",
     "lifecycle.",

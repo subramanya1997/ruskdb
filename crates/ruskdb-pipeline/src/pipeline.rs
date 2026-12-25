@@ -1,6 +1,7 @@
 //! Pipelines as they are written down, made ready to run.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use ruskdb_common::{Problem, StoredScripts};
 use ruskdb_extract::{Expression, Flavour};
@@ -10,13 +11,14 @@ use crate::config::{Options, about, not_a, wrapped_illegal, wrong};
 use crate::error::Result;
 use crate::path::Access;
 use crate::processors::{self, Processor};
+use crate::run::MAX_TIME;
 use crate::stats::{Counter, PipelineCounters, Stats, StepName};
 use crate::value::{Map, Value};
 
 /// Processors of one pipeline, with those that others hold.
 const MOST_STEPS: usize = 10_000;
 /// Bytes that the expressions of one pipeline may take when compiled.
-const MOST_ROOM: usize = 256 << 20;
+pub const MOST_ROOM: usize = 256 << 20;
 
 #[derive(Debug)]
 pub struct Pipeline {
@@ -58,6 +60,9 @@ pub struct Making<'a> {
     steps: usize,
     /// Bytes that compiled expressions take so far.
     room: usize,
+    /// Compiling many large expressions takes long, also if all of them are
+    /// refused in the end.
+    until: Instant,
 }
 
 impl Pipeline {
@@ -88,7 +93,7 @@ impl Pipeline {
         options.map("_meta")?;
         options.flag("deprecated", false)?;
         let steps = options.list("processors")?.ok_or_else(|| wrong("processors", REQUIRED))?;
-        let mut making = Making { scripts, steps: 0, room: 0 };
+        let mut making = Making { scripts, steps: 0, room: 0, until: Instant::now() + MAX_TIME };
         let steps = making.steps(steps)?;
         let on_failure = options.list("on_failure")?;
         let has_handler = on_failure.is_some();
@@ -151,13 +156,15 @@ impl Making<'_> {
     /// Makes sure that the expressions do not take too much room.
     pub fn takes(&mut self, room: usize) -> Result<()> {
         self.room += room;
-        match self.room > MOST_ROOM {
-            true => Err(Problem::bad(
-                "parse_exception",
-                "the expressions of this pipeline are too large when taken together",
-            )),
-            false => Ok(()),
+        if self.room > MOST_ROOM {
+            let reason = "the expressions of this pipeline are too large when taken together";
+            return Err(Problem::bad("parse_exception", reason));
         }
+        if Instant::now() > self.until {
+            let reason = format!("compiling this pipeline takes more than {} seconds", MAX_TIME.as_secs());
+            return Err(Problem::bad("parse_exception", reason));
+        }
+        Ok(())
     }
 
     /// Compiles an expression of Java.
@@ -173,6 +180,8 @@ impl Making<'_> {
             let reason = format!("a pipeline cannot have more than {MOST_STEPS} processors");
             return Err(Problem::bad("parse_exception", reason));
         }
+        // Those after the one that was too much are not compiled either.
+        self.takes(0)?;
         let mut options = match config {
             Value::Map(options) => Options::new(options),
             Value::Null => {

@@ -7,20 +7,22 @@ mod vectors;
 
 use std::sync::Arc;
 
-use ruskdb_common::{Error, KeptSource, MODE_FIELD, Problem, Result};
+use ruskdb_common::{DOC_COUNT, Error, KeptSource, MODE_FIELD, Problem, Result};
 use ruskdb_script::Context;
 use ruskdb_split::{DocNumbers, SplitNumbers, read_error};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 use tantivy::query::{EnableScoring, Explanation, Query, Scorer};
 use tantivy::schema::{Schema, Value as _};
-use tantivy::{DocAddress, TantivyDocument};
+use tantivy::{DocAddress, DocId, TantivyDocument};
 
 use crate::describe::with_names;
-use crate::highlight::Highlighter;
+use crate::highlight::{Highlighter, Place};
 use crate::leaf::{SplitStats, err};
 use crate::profile::{Clock, Step};
 use crate::query::Occasion;
+use crate::query::mishap::Mishap;
+use crate::query::sought::Holds;
 use crate::request::{SearchRequest, SourceFilter, StoredFields};
 use crate::rescore::{self, Scoring};
 use crate::response::{About, Hit, single};
@@ -69,6 +71,8 @@ pub(crate) struct Fetcher {
     named: Vec<(String, Box<dyn Query>)>,
     named_scores: bool,
     highlighter: Option<Highlighter>,
+    /// Told what goes wrong with a hit, which fails its index only.
+    mishap: Mishap,
     /// Measures the steps, if somebody wants to know.
     pub clock: Option<Clock>,
 }
@@ -149,9 +153,13 @@ impl Fetcher {
             named,
             named_scores: request.named_scores,
             highlighter: match &request.highlight {
-                Some(spec) => Some(Highlighter::new(builder, spec, request.query.as_ref())?),
+                Some(spec) => {
+                    let query = request.query.as_ref();
+                    Some(Highlighter::new(ctx, spec, query, !request.knn.is_empty(), occasion)?)
+                }
                 None => None,
             },
+            mishap: occasion.mishap.clone(),
             clock: request.profile.then(Clock::default),
         })
     }
@@ -210,7 +218,8 @@ impl Fetcher {
             score: candidate.score,
             ..Hit::default()
         };
-        self.read_source(mapper.source_of(&stored), mapper.held_apart(&stored), &mut hit)?;
+        let mut holds = |query: &Arc<dyn Query>| opened.holds(query, split.searcher(), address);
+        self.read_source(mapper.source_of(&stored), mapper.held_apart(&stored), doc, &mut holds, &mut hit)?;
         // What `fields` shows is not shown again as `docvalue_fields` would,
         // but values that are stored are followed by those.
         let from_source: Vec<String> = match self.columns.is_empty() {
@@ -235,6 +244,10 @@ impl Fetcher {
         for name in &self.fields.system {
             let values: Vec<Value> = match name.as_str() {
                 "_id" => vec![hit.id.clone().into()],
+                DOC_COUNT => {
+                    let column = segment.fast_fields().column_opt::<u64>(DOC_COUNT).map_err(read_error)?;
+                    column.and_then(|column| column.first(doc)).map(Value::from).into_iter().collect()
+                }
                 "_index" => vec![self.index.clone().into()],
                 MODE_FIELD => vec![mapper.mode().name().into()],
                 "_ignored" => hit.ignored.iter().cloned().map(Value::from).collect(),
@@ -351,7 +364,14 @@ impl Fetcher {
 
     /// Fills in everything that comes from the source, or from the values
     /// that are held `apart` from it.
-    fn read_source(&self, raw: Option<&str>, apart: Option<&str>, hit: &mut Hit) -> Result<()> {
+    fn read_source(
+        &self,
+        raw: Option<&str>,
+        apart: Option<&str>,
+        doc: DocId,
+        holds: &mut Holds<'_>,
+        hit: &mut Hit,
+    ) -> Result<()> {
         let reshaped = match raw.filter(|_| self.reshapes) {
             Some(raw) => {
                 let document = serde_json::from_str(raw).map_err(Error::internal)?;
@@ -370,8 +390,15 @@ impl Fetcher {
         }
         let held = self.timed(Step::Source, || Held::new(raw, apart));
         if let Some(highlighter) = &self.highlighter {
-            hit.highlight =
-                self.timed(Step::Highlight, || highlighter.highlight(&self.ctx.builder, &held))?;
+            let place = Place { index: &self.index, doc };
+            let found = self.timed(Step::Highlight, || highlighter.highlight(&self.ctx, &held, place, holds));
+            hit.highlight = match found {
+                Err(Error::Problem(problem)) => {
+                    self.mishap.set(*problem);
+                    return Ok(());
+                }
+                found => found?,
+            };
         }
         if self.fields.reads_source() {
             (hit.fields, hit.ignored_values) =

@@ -1,6 +1,7 @@
 //! The search request, in Elasticsearch's JSON shape.
 
 mod options;
+pub(crate) mod order;
 mod params;
 pub(crate) mod parse;
 mod sort;
@@ -16,10 +17,11 @@ pub use options::{
     Collapse, FieldAsked, InnerHits, PointInTime, Rescore, Rescorer, ScoreMode, ScriptField, Slice,
     StoredFields,
 };
+pub use order::{read, read_template};
 pub use params::Params;
 pub use parse::time_value;
 pub use ruskdb_common::SourceFilter;
-pub use sort::{Missing, Mode, NumericType, ScriptKind, SortKey, SortScript};
+pub use sort::{Missing, Mode, NumericType, ScriptKind, SortDistance, SortKey, SortScript};
 
 use crate::knn::Knn;
 use parse::{flag, float, int, parsing, token, unknown_key};

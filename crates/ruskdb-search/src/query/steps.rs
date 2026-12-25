@@ -5,14 +5,14 @@ use std::sync::Arc;
 use ruskdb_analysis::{Expansion, Piece};
 use ruskdb_common::Result;
 use tantivy::Term;
-use tantivy::query::{BooleanQuery, EmptyQuery, FuzzyTermQuery, Occur, Query, TermQuery};
+use tantivy::query::{BooleanQuery, EmptyQuery, Occur, Query, TermQuery};
 use tantivy::schema::{Field, IndexRecordOption};
 
 use super::Building;
 use super::full_text::Matching;
-use super::parts::BestOf;
 use super::same_word::SameWordQuery;
 use super::shingles::Made;
+use super::telling::{BegunQuery, BestOf};
 use crate::fuzzy::{MAX_EXPANSIONS, ScoredFuzzyQuery};
 use crate::phrase::PrunedPhraseQuery;
 use crate::term::CachedTermQuery;
@@ -84,7 +84,7 @@ impl Finder<'_, '_> {
             };
         }
         match edits {
-            _ if begun => Box::new(FuzzyTermQuery::new_prefix(self.term(text), edits, true)),
+            _ if begun => BegunQuery::boxed(self.term(text), edits),
             0 => self.exactly(text),
             // Near misses score like the words they turn out to be, a
             // little lower per edit, so exact matches rank first.

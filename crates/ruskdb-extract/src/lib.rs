@@ -5,6 +5,7 @@
 //! Patterns come from whoever may call the API, so nothing here takes long:
 //! expressions run in linear time, or for a bounded number of steps.
 
+pub mod agent;
 mod community_id;
 mod dissect;
 mod expression;

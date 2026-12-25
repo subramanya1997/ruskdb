@@ -9,17 +9,18 @@ use tantivy::query::{
 use tantivy::schema::{Field, Schema, Type};
 
 use crate::fuzzy::ScoredFuzzyQuery;
+use crate::geo::WithinQuery;
 use crate::knn::{NearestQuery, VectorQuery};
 use crate::phrase::PrunedPhraseQuery;
 use crate::query::constant::ConstantQuery;
 use crate::query::functions::FunctionScoreQuery;
-use crate::query::parts::{BestOf, Boosted};
 use crate::query::pattern::PatternQuery;
 use crate::query::positions_text;
 use crate::query::same_word::SameWordQuery;
 use crate::query::scripts::{ScriptQuery, ScriptScoreQuery};
 use crate::query::shingles::{ShingledPhrase, ShingledQuery, ShingledWord};
 use crate::query::similarity::FieldQuery;
+use crate::query::telling::{BegunQuery, BestOf, Boosted};
 use crate::term::CachedTermQuery;
 
 /// Letters a description may have. A query may have a million words.
@@ -198,8 +199,20 @@ fn with_parts(query: &dyn Query, schema: &Schema) -> Described {
         return Described::new("PhrasePrefixQuery", phrase(&query.phrase_terms(), "*", schema));
     }
     if let Some(query) = query.downcast_ref::<ScoredFuzzyQuery>() {
-        let end = if query.is_prefix() { "*" } else { "~" };
+        let end = if query.near().is_prefix() { "*" } else { "~" };
         return Described::new("FuzzyQuery", term(query.term(), schema) + end);
+    }
+    if let Some(query) = query.downcast_ref::<BegunQuery>() {
+        return Described::new("PrefixQuery", term(query.term(), schema) + "*");
+    }
+    if let Some(query) = query.downcast_ref::<Boosted>() {
+        let inner = describe(query.inner(), schema).text;
+        return Described::new("BoostQuery", format!("({inner})^{:?}", query.boost()));
+    }
+    if let Some(query) = query.downcast_ref::<BestOf>() {
+        let texts = joined(query.each().map(|clause| describe(clause, schema)), " | ");
+        let share = if query.share() > 0.0 { format!("~{:?}", query.share()) } else { String::new() };
+        return Described::new("DisjunctionMaxQuery", format!("({texts}){share}"));
     }
     if let Some(query) = query.downcast_ref::<SameWordQuery>() {
         let terms: Vec<String> = query.terms().iter().map(|word| term(word, schema)).collect();
@@ -208,6 +221,9 @@ fn with_parts(query: &dyn Query, schema: &Schema) -> Described {
     if let Some(query) = query.downcast_ref::<PatternQuery>() {
         let name = schema.get_field_name(query.field());
         return Described::new("MultiTermQuery", format!("{name}:{}", query.text()));
+    }
+    if let Some(query) = query.downcast_ref::<WithinQuery>() {
+        return Described::new("IndexOrDocValuesQuery", query.text());
     }
     if let Some(text) = positions_text(query, schema) {
         return Described::new("PhraseQuery", text);
@@ -256,18 +272,6 @@ fn with_parts(query: &dyn Query, schema: &Schema) -> Described {
         let inner = describe(query.inner(), schema);
         let text = format!("function score ({}, functions: [{query}])", inner.text);
         return Described::new("FunctionScoreQuery", text);
-    }
-    if let Some(query) = query.downcast_ref::<Boosted>() {
-        let inner = describe(query.inner(), schema);
-        return Described::new("BoostQuery", format!("({})^{:?}", inner.text, query.boost()));
-    }
-    if let Some(query) = query.downcast_ref::<BestOf>() {
-        let texts = joined(query.parts().iter().map(|part| describe(&**part, schema)), " | ");
-        let share = match query.tie_breaker() {
-            0.0 => String::new(),
-            share => format!("~{share:?}"),
-        };
-        return Described::new("DisjunctionMaxQuery", format!("({texts}){share}"));
     }
     let Some(query) = query.downcast_ref::<BooleanQuery>() else {
         return in_its_words(query, schema);
@@ -341,6 +345,10 @@ mod tests {
         let expected = "+title:a #title:b -title:c (title:d title:e) (ConstantScore(title:f))^2.0";
         assert_eq!((described.kind, described.text.as_str()), ("BooleanQuery", expected));
         assert_eq!(text(&*Boosted::boxed(term("a"), 2.0)), "(title:a)^2.0");
+        let best = |share| BestOf::boxed(vec![term("a"), term("b")], share);
+        assert_eq!(text(&*best(0.0)), "(title:a | title:b)");
+        assert_eq!(text(&*best(0.3)), "(title:a | title:b)~0.3");
+        assert_eq!(text(&*BegunQuery::boxed(word("a"), 0)), "title:a*");
         let both = || Box::new(BooleanQuery::union(vec![term("a"), term("b")])) as Box<dyn Query>;
         let best = BestOf::boxed(vec![both(), Boosted::boxed(both(), 0.5)], 0.25);
         assert_eq!(text(&*best), "((title:a title:b) | (title:a title:b)^0.5)~0.25");

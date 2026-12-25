@@ -14,7 +14,7 @@ use tantivy::schema::{Field, Schema};
 use tantivy::{DocId, Score, SegmentReader, TERMINATED, Term};
 
 use super::full_text::Typed;
-use super::phrases::{Loose, MAX_REPEATS, repeats, too_many_repeats};
+use super::phrases::{Loose, few_repeats};
 use super::positions::{Pattern, Shape, Wanted, Words, seek_all};
 use super::shingles::{ENOUGH_LOOKED_AT, MOST_ASKED, Made, held_in, tokens_in};
 use super::similarity::{FieldStats, Similarity, idf};
@@ -321,10 +321,7 @@ impl Shingles {
         }
         let shingles: Vec<Vec<_>> = self.places.iter().map(|place| place.shingles().collect()).collect();
         let shingles: Vec<&[_]> = shingles.iter().map(Vec::as_slice).collect();
-        let groups = repeats(&shingles);
-        if groups.iter().any(|group| group.len() > MAX_REPEATS) {
-            return Err(too_many_repeats());
-        }
+        let groups = few_repeats(&shingles)?;
         let first = self.places.first().map_or(0, |place| place.at);
         let offsets = self.places.iter().map(|place| (place.at - first) as i64).collect();
         let each = self.places.iter().map(|place| SideBySide::open(segment, place.shortest()));
