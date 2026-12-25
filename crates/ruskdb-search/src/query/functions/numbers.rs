@@ -15,7 +15,7 @@ use crate::scripts::{Computed, Fields, Reader, SEQ_NO, VERSION};
 
 /// A field and where its values are.
 #[derive(Debug, Clone)]
-pub(super) struct FieldColumn {
+pub(in crate::query) struct FieldColumn {
     pub name: String,
     place: Place,
     held: Held,
@@ -31,7 +31,7 @@ enum Place {
 }
 
 /// The values of the documents of a segment.
-pub(super) enum From {
+pub(in crate::query) enum From {
     Column(Values),
     Made(Box<Reader>),
     Kept(SegmentNumbers, bool),
@@ -59,6 +59,11 @@ impl FieldColumn {
         self.held == Held::Point
     }
 
+    /// Whether a script makes its values.
+    pub fn is_made(&self) -> bool {
+        matches!(self.place, Place::Runtime(_))
+    }
+
     pub fn is_number(&self) -> bool {
         self.held.is_number()
     }
@@ -66,7 +71,7 @@ impl FieldColumn {
 
 impl Building<'_> {
     /// None if the field is not mapped.
-    pub(super) fn field_column(&self, name: &str) -> Result<Option<FieldColumn>> {
+    pub(in crate::query) fn field_column(&self, name: &str) -> Result<Option<FieldColumn>> {
         let fields = &self.index.fields;
         let Some((found, kind)) = fields.find(name).map_err(failed_to_create)? else { return Ok(None) };
         let no_column = || failed_to_create(format!("the field [{name}] holds vectors and not numbers"));
@@ -85,7 +90,7 @@ impl Building<'_> {
 
 /// The numbers of a segment's documents. Those of dates are milliseconds,
 /// and those of what is true are one.
-pub(super) struct Numbers {
+pub(in crate::query) struct Numbers {
     values: From,
     kind: FieldKind,
 }
@@ -93,6 +98,11 @@ pub(super) struct Numbers {
 impl Numbers {
     pub fn on(field: &FieldColumn, segment: &SegmentReader) -> tantivy::Result<Self> {
         Ok(Self { values: field.on(segment)?, kind: field.kind })
+    }
+
+    /// Whether a script makes them.
+    pub fn are_made(&self) -> bool {
+        matches!(self.values, From::Made(_))
     }
 
     /// Those of a document, in no order.

@@ -11,6 +11,7 @@ use tantivy::query::{BooleanQuery, EnableScoring, Explanation, Query, Scorer, We
 use tantivy::{DocId, DocSet, Score, SegmentReader, TERMINATED, Term};
 
 use super::constant::{ConstantQuery, no_match, unscored};
+use super::covering::CoveringQuery;
 use super::functions::FunctionScoreQuery;
 use super::judged::{COST, Judge, JudgedWeight, Judging};
 use super::options::{Options, illegal, token, uncreated, unreadable};
@@ -94,6 +95,8 @@ pub(super) fn asks_script(query: &dyn Query) -> bool {
     } else if let Some(query) = query.downcast_ref::<ScriptScoreQuery>() {
         query.min_score.is_some() || asks_script(query.inner())
     } else if let Some(query) = query.downcast_ref::<FunctionScoreQuery>() {
+        query.asks_script()
+    } else if let Some(query) = query.downcast_ref::<CoveringQuery>() {
         query.asks_script()
     } else {
         query.is::<ScriptQuery>() || query.is::<RuntimeQuery>()

@@ -844,6 +844,11 @@ document by document.
   Scripted searches give their core back now and then, and end with the
   request's timeout, its cancellation or the client's leaving. The first error
   of a script ends the search and is what the request answers.
+- **Aggregations** take a script for their values, alone or to change those of
+  a field. Its results for the documents that match are written into columns of
+  a segment before the aggregations run (`ruskdb-search/src/aggs/made.rs`), so
+  that these need not know where values come from. Runtime fields go the same
+  way.
 - **Runtime fields** (`ruskdb-split/src/runtime.rs`) are part of a mapping or a
   request and take no space in the index. Their values come from a script, or
   from the document's source if they have none, and are made for one document

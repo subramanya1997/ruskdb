@@ -1,8 +1,9 @@
 //! Clauses that look for values as they are, without analyzing them.
 
+use std::collections::HashSet;
 use std::ops::{Bound, RangeBounds};
 
-use ruskdb_common::{Error, FieldType, Kind, MODE_FIELD, Part, Problem, Result, glob};
+use ruskdb_common::{Error, FieldType, Kind, Part, Problem, Result, glob};
 use ruskdb_split::{ID_FIELD, MappedField, Scalar, ip_text, parse_ip, value_range};
 use serde_json::{Map, Value};
 use tantivy::query::{
@@ -15,7 +16,9 @@ use super::automaton::{
     self, DEFAULT_STATES, Effort, MOST_STATES, Matcher, TooComplex, any_case, prefix, states_of, wildcard,
 };
 use super::constant::ConstantQuery;
+use super::constants::{all_if, is_constant};
 use super::flags::FlagQuery;
+use super::lookups::TermsLookup;
 use super::options::{
     Fuzziness, Options, failed_to_create, field_clause, illegal, one_field, scalar_text, token, unfit,
     unreadable,
@@ -24,7 +27,7 @@ use super::pattern::Rewrite;
 use super::positions::Wanted;
 use super::ranges::Relation;
 use super::regexp::{self, Flags};
-use super::{Building, QueryBuilder, dates};
+use super::{Building, Clauses, QueryBuilder, dates};
 use crate::fuzzy::{MAX_EXPANSIONS, Reach, ScoredFuzzyQuery};
 use crate::knn::refused;
 use crate::term::CachedTermQuery;
@@ -150,19 +153,10 @@ impl Building<'_> {
         };
         let (name, value, options) = field_clause("term", body, key, &["case_insensitive"])?;
         let any_case = options.flag("case_insensitive", false)?;
-        if name == MODE_FIELD {
-            return self.finish(&options, self.of_mode(std::slice::from_ref(value)));
-        }
         let query = self.lenient_field(name, || {
             if any_case { self.any_case(name, value) } else { self.exact(name, value) }
         })?;
         self.finish(&options, query)
-    }
-
-    /// All documents if the mode of the index is one of these, or none.
-    fn of_mode(&self, names: &[Value]) -> Box<dyn Query> {
-        let mode = self.index.mapper.mode().name();
-        if names.iter().any(|name| name == mode) { Box::new(AllQuery) } else { Box::new(EmptyQuery) }
     }
 
     /// `make`, or nothing if the field is not mapped. Unlike leaving that to
@@ -181,6 +175,9 @@ impl Building<'_> {
 
     /// A query matching documents whose field equals `value` exactly.
     pub(super) fn exact(&self, name: &str, value: &Value) -> Result<Box<dyn Query>> {
+        if let Some(constant) = self.constant(name) {
+            return Ok(constant.like(&scalar_text(value)?, false));
+        }
         let (field, field_type) = self.index.field(name)?;
         self.searchable(name, "term")?;
         if let (FieldType::Ip, Some(text)) = (field_type, value.as_str())
@@ -235,6 +232,9 @@ impl Building<'_> {
     }
 
     fn any_case(&self, name: &str, value: &Value) -> Result<Box<dyn Query>> {
+        if let Some(constant) = self.constant(name) {
+            return Ok(constant.like(&scalar_text(value)?, true));
+        }
         let (field, field_type) = self.index.field(name)?;
         if !matches!(field_type, FieldType::Text | FieldType::Keyword) {
             return Err(unfit(format!(
@@ -255,7 +255,7 @@ impl Building<'_> {
 
     /// Documents with any value in a field, or in any field of an object.
     pub(super) fn exists(&self, name: &str) -> Result<Box<dyn Query>> {
-        if name == ID_FIELD || name == MODE_FIELD || self.index.mapper.series_column(name).is_some() {
+        if name == ID_FIELD || is_constant(name) || self.index.mapper.series_column(name).is_some() {
             return Ok(Box::new(AllQuery));
         }
         if let Some(keyed) = self.index.mapper.keyed(name) {
@@ -318,8 +318,8 @@ impl Building<'_> {
     }
 
     /// The type of a field as its mapping has it.
-    pub(super) fn type_name(&self, name: &str) -> &'static str {
-        self.index.kind_name(name)
+    pub(super) fn type_name<'n>(&self, name: &'n str) -> &'n str {
+        if is_constant(name) { name } else { self.index.kind_name(name) }
     }
 
     fn is_computed(&self, name: &str) -> bool {
@@ -437,6 +437,10 @@ impl Building<'_> {
     }
 
     pub(super) fn range_of(&self, name: &str, options: &Options<'_>) -> Result<Box<dyn Query>> {
+        if is_constant(name) {
+            let why = format!("Field [{name}] of type [{name}] does not support range queries");
+            return Err(failed_to_create(why));
+        }
         let (field, field_type) = self.index.field(name)?;
         if let Some((field, ends)) = self.ends(name) {
             return Ok(self.index.unweighed(self.spans(field, ends, options, Relation::parse(options)?)?));
@@ -514,8 +518,13 @@ impl Building<'_> {
         let id = self.index.mapper.id_field();
         let terms =
             values.iter().map(|value| scalar_text(value).map(|text| Term::from_field_text(id, &text)));
-        let terms = terms.collect::<Result<Vec<_>>>()?;
-        self.finish(&options, set_of(terms))
+        let terms = terms.collect::<Result<HashSet<_>>>()?;
+        let most = self.index.settings.max_result_window;
+        if terms.len() > most && !self.occasion.reads_by_id {
+            let why = format!("Too many ids specified, allowed max result window is [{most}]");
+            return Err(failed_to_create(why));
+        }
+        self.finish(&options, set_of(terms.into_iter().collect()))
     }
 
     pub(super) fn terms(&self, body: &Value) -> Result<Box<dyn Query>> {
@@ -533,15 +542,16 @@ impl Building<'_> {
         };
         let values = match values {
             Value::Array(values) => values,
-            // Taken care of before the query is built, if it is right.
+            // Taken care of before the query is built, if it is run.
+            Value::Object(_) if TermsLookup::read(values).is_some() => match self.occasion.nearest {
+                Clauses::Unasked => &Vec::new(),
+                _ => return Err(super::not_yet("[terms] with a lookup in this place")),
+            },
             Value::Object(lookup) => return Err(wrong_lookup(lookup)),
             _ => return Err(unreadable(format!("[terms] query does not support [{name}]"))),
         };
         if values.iter().any(Value::is_null) {
             return Err(unreadable("No value specified for terms query"));
-        }
-        if name == MODE_FIELD {
-            return self.finish(&options, self.of_mode(values));
         }
         let query = self.lenient_field(name, || self.any_of(name, values))?;
         self.finish(&options, query)
@@ -556,6 +566,10 @@ impl Building<'_> {
                  [{most}]. This maximum can be set by changing the [index.max_terms_count] index level setting.",
                 values.len()
             )));
+        }
+        if let Some(constant) = self.constant(name) {
+            let texts = values.iter().map(scalar_text).collect::<Result<Vec<_>>>()?;
+            return Ok(all_if(texts.iter().any(|text| constant.is_like(text, false))));
         }
         self.searchable(name, "term")?;
         if let Some(field) = self.computed(name).filter(|_| !values.iter().any(is_network)) {
@@ -576,7 +590,7 @@ impl Building<'_> {
     /// The text field or keyword a clause about parts of words is for.
     fn of_words(&self, name: &str, clause: &str, kinds: &str) -> Result<Field> {
         match self.index.field(name)? {
-            (field, FieldType::Text | FieldType::Keyword) => Ok(field),
+            (field, FieldType::Text | FieldType::Keyword) if !is_constant(name) => Ok(field),
             _ => {
                 let why = format!(
                     "Can only use {clause} queries on {kinds} fields - not on [{name}] which is {}",
@@ -644,6 +658,9 @@ impl Building<'_> {
         any_case: bool,
         rewrite: Rewrite,
     ) -> Result<Box<dyn Query>> {
+        if let Some(constant) = self.constant(name) {
+            return Ok(constant.starting(text, any_case));
+        }
         self.of_words(name, "prefix", "keyword, text and wildcard")?;
         match self.index.mapper.mapped(name).map(|field| (field.part, field.kind)) {
             Some((Some(part), _)) if !any_case => self.beginning_part(name, part, text),
@@ -717,6 +734,9 @@ impl Building<'_> {
         any_case: bool,
         rewrite: Rewrite,
     ) -> Result<Box<dyn Query>> {
+        if let Some(constant) = self.constant(name) {
+            return Ok(constant.like(pattern, any_case));
+        }
         let field = self.of_words(name, "wildcard", "keyword, text and wildcard")?;
         self.whole_words(name, "wildcard", pattern)?;
         let matcher = self.compile(DEFAULT_STATES, |effort| wildcard(pattern, any_case, effort))?;
@@ -911,20 +931,17 @@ pub(super) fn union(mut each: Vec<Box<dyn Query>>) -> Box<dyn Query> {
 
 /// What is wrong with a `terms` lookup nobody took care of.
 fn wrong_lookup(lookup: &Map<String, Value>) -> Error {
+    let cannot_read =
+        |why: String| Problem::bad("x_content_parse_exception", format!("[terms_lookup] {why}")).into();
     let known = ["index", "id", "path", "routing"];
     if let Some((key, _)) = lookup.iter().find(|(key, _)| !known.contains(&key.as_str())) {
-        return unreadable(format!("[terms_lookup] unknown field [{key}]"));
+        return cannot_read(format!("unknown field [{key}]"));
     }
-    let missing: Vec<&str> =
-        ["id", "path"].into_iter().filter(|key| lookup.get(*key).is_none_or(Value::is_null)).collect();
-    if !missing.is_empty() {
-        return illegal(format!("Required [{}]", missing.join(", ")));
+    let is_wrong = |(_, value): &(&String, &Value)| !value.is_string() && !value.is_null();
+    if let Some((key, value)) = lookup.iter().find(is_wrong) {
+        return cannot_read(format!("{key} doesn't support values of type: {}", token(value)));
     }
-    match lookup.get("index") {
-        None | Some(Value::Null) => illegal("Required [index]"),
-        Some(Value::String(_)) => super::not_yet("[terms] with a lookup in this place"),
-        Some(other) => {
-            unreadable(format!("[terms_lookup] index doesn't support values of type: {}", token(other)))
-        }
-    }
+    let is_missing = |key: &&str| lookup.get(*key).is_none_or(Value::is_null);
+    let missing: Vec<&str> = ["index", "id", "path"].into_iter().filter(is_missing).collect();
+    illegal(format!("Required [{}]", missing.join(", ")))
 }

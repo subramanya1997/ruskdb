@@ -154,7 +154,10 @@ impl Ranges {
             of,
             asked: asked.collect::<Result<_>>()?,
             keyed: options.flag("keyed")?.unwrap_or(false),
-            source: Source::parse(options)?,
+            source: match of {
+                Of::Addresses => Source::parse_field(options)?.given()?,
+                _ => Source::parse(options)?,
+            },
         })
     }
 
