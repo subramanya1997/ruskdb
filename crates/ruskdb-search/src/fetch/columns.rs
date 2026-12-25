@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use ruskdb_common::{Kind, Problem, Result};
+use ruskdb_common::{DOC_COUNT, Kind, Problem, Result};
 use ruskdb_dates::DateFormat;
 use ruskdb_split::{
     DocNumbers, IGNORED_FIELD, Names, ROUTING_FIELD, Reading, Span, base64_text, ip_text, read_error,
@@ -102,7 +102,7 @@ impl ColumnAsked {
             ("_id", _) => {
                 return Err(illegal("Fielddata access on the _id field is disallowed".into()).into());
             }
-            (name @ ("_routing" | "_source" | "_field_names"), _) => {
+            (name @ (DOC_COUNT | "_routing" | "_source" | "_field_names"), _) => {
                 let reason = format!("Fielddata is not supported on field [{name}] of type [{name}]");
                 return Err(illegal(reason).into());
             }

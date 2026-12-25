@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use ruskdb_common::{Kind, Problem, Result, glob};
+use ruskdb_common::{DOC_COUNT, Kind, Problem, Result, glob};
 use ruskdb_split::{MappedField, Scalar, base64_text, ip_text};
 use serde_json::{Map, Value};
 
@@ -24,7 +24,7 @@ pub(crate) struct FieldPlan {
 }
 
 /// Metadata that can be asked for like a field.
-const READABLE: &[&str] = &["_id", "_ignored", "_index", "_routing", "_version"];
+const READABLE: &[&str] = &[DOC_COUNT, "_id", "_ignored", "_index", "_routing", "_version"];
 const INTERNAL: &[&str] = &["_field_names", "_primary_term", "_seq_no", "_source"];
 
 impl FieldPlan {

@@ -12,6 +12,7 @@ mod collect;
 mod column;
 mod compare;
 mod decimal;
+mod doc_counts;
 mod meter;
 mod metric;
 mod options;
@@ -68,6 +69,8 @@ pub(crate) struct Request {
     /// the cluster's.
     pub has_scripts: bool,
     pub calls_scripts: bool,
+    /// Whether each document counts once, whatever it stands for.
+    counts_once: bool,
 }
 
 impl Request {
@@ -101,6 +104,7 @@ impl Request {
             is_fleeting,
             has_scripts,
             calls_scripts,
+            counts_once: false,
         }
     }
 
@@ -119,7 +123,16 @@ impl Request {
             Some(filter) => Some(binding.ctx.builder.build_on(filter, binding.occasion)?.query),
             None => None,
         };
-        Ok(Bound { request: self.clone(), aggs, everything, shapes, only_index, meters: None })
+        let has_doc_counts = !self.counts_once && binding.ctx.builder.mapper().doc_count().is_some();
+        Ok(Bound {
+            request: self.clone(),
+            aggs,
+            everything,
+            shapes,
+            only_index,
+            meters: None,
+            has_doc_counts,
+        })
     }
 
     /// Joins what splits or indexes have found.

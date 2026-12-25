@@ -546,3 +546,90 @@ async fn scripts_compute_with_the_answers_of_others() {
     let scores: Vec<_> = answer["tags"]["buckets"].as_array().unwrap().iter().map(|b| &b["score"]).collect();
     assert_eq!(scores, [0.25, 0.25]);
 }
+
+/// A document that says it stands for three is in buckets as if it were
+/// there three times. Hits and numbers have it once.
+#[tokio::test(flavor = "multi_thread")]
+async fn documents_can_stand_for_several() {
+    let docs: Vec<(Value, usize)> = (0..600usize)
+        .map(|n| {
+            let mut doc = json!({
+                "tag": format!("t{}", n % 7), "count": n % 23, "flag": n % 3 == 0, "ip": format!("10.0.{}.1", n % 5),
+                "day": 1_600_000_000_000u64 + n as u64 * 7_000_000,
+            });
+            if n % 11 == 0 {
+                doc["tag"] = json!(["t1", "t8"]);
+            } else if n % 13 == 0 {
+                doc.as_object_mut().unwrap().remove("tag");
+            }
+            // Only later documents say anything.
+            (doc, if n < 200 { 1 } else { n % 4 + 1 })
+        })
+        .collect();
+    let cluster = TestCluster::new();
+    for name in ["counted", "repeated"] {
+        cluster.create_index(config(name)).await;
+        for some in docs.chunks(150) {
+            let docs: Vec<Value> = some
+                .iter()
+                .flat_map(|(doc, times)| {
+                    let mut counted = doc.clone();
+                    match (name, times) {
+                        (_, 1) => {}
+                        ("counted", times) => counted["_doc_count"] = json!(times),
+                        _ => return vec![doc.clone(); *times],
+                    }
+                    vec![counted]
+                })
+                .collect();
+            cluster.ingest_docs(name, &docs).await.unwrap();
+        }
+    }
+    let tags = json!({ "field": "tag", "size": 100 });
+    let inner = json!({
+        "tags": { "terms": tags }, "flags": { "filter": { "term": { "flag": true } } },
+        "double": { "bucket_script": { "buckets_path": { "n": "_count" }, "script": "params.n * 2" } },
+    });
+    let aggs = json!({
+        "tags": { "terms": { "field": "tag", "size": 3 } },
+        "counts": { "terms": { "field": "count", "size": 50, "missing": 5, "order": { "flags": "asc" } }, "aggs": inner },
+        "steps": { "histogram": { "field": "count", "interval": 4 }, "aggs": inner },
+        "days": { "date_histogram": { "field": "day", "calendar_interval": "day" }, "aggs": inner },
+        "ranges": { "range": { "field": "count", "ranges": [{ "to": 9 }, { "from": 3 }] }, "aggs": inner },
+        "nets": { "ip_prefix": { "field": "ip", "prefix_length": 23 }, "aggs": inner },
+        "filters": { "filters": { "filters": [{ "term": { "tag": "t3" } }], "other_bucket": true }, "aggs": inner },
+        "cells": { "adjacency_matrix": { "filters": { "a": { "term": { "tag": "t1" } }, "b": { "term": { "tag": "t8" } } } } },
+        "without": { "missing": { "field": "tag" }, "aggs": { "tags": { "terms": tags } } },
+        "all": { "global": {}, "aggs": { "tags": { "terms": tags } } },
+        "pairs": { "multi_terms": { "terms": [{ "field": "tag" }, { "field": "flag" }], "size": 100 }, "aggs": inner },
+        "page": { "composite": { "size": 5, "sources": [{ "tag": { "terms": { "field": "tag" } } }] }, "aggs": inner },
+        "rare": { "rare_terms": { "field": "tag", "max_doc_count": 90 }, "aggs": { "tags": { "terms": tags } } },
+        "auto": { "auto_date_histogram": { "field": "day", "buckets": 9 }, "aggs": { "tags": { "terms": tags } } },
+        "close": { "variable_width_histogram": { "field": "count", "buckets": 4 }, "aggs": inner },
+    });
+    for query in [json!({ "match_all": {} }), json!({ "range": { "count": { "gte": 7 } } })] {
+        let counted = aggregate(&cluster, "counted", query.clone(), aggs.clone()).await;
+        let repeated = aggregate(&cluster, "repeated", query.clone(), aggs.clone()).await;
+        assert_same(&counted, &repeated, &query.to_string());
+    }
+    // The dictionary would have the answer to this, had each document one say.
+    let alone = json!({ "tags": { "terms": { "field": "tag" } } });
+    let all = json!({ "match_all": {} });
+    let counted = aggregate(&cluster, "counted", all.clone(), alone.clone()).await;
+    assert_same(&counted, &aggregate(&cluster, "repeated", all, alone).await, "alone");
+
+    let body = json!({ "size": 1, "sort": { "day": "desc" }, "fields": ["_doc_count"], "aggs": {
+        "days": { "value_count": { "field": "day" } }, "top": { "top_hits": { "size": 1 } },
+        "some": { "sampler": { "shard_size": 1000 }, "aggs": { "all": { "filter": { "match_all": {} } } } },
+        "notable": { "significant_terms": { "field": "tag", "percentage": {} } },
+    } });
+    let found = cluster.search("counted", body).await.unwrap();
+    let (stood_for, aggs) = (docs.iter().map(|(_, times)| times).sum::<usize>(), found.aggregations.unwrap());
+    assert_eq!((found.total, &found.hits[0].fields["_doc_count"]), (600, &json!([4])));
+    assert_eq!((&aggs["days"]["value"], &aggs["top"]["hits"]["total"]["value"]), (&json!(600), &json!(600)));
+    assert_eq!(
+        (&aggs["some"]["doc_count"], &aggs["some"]["all"]["doc_count"]),
+        (&json!(600), &json!(stood_for))
+    );
+    assert_eq!((&aggs["notable"]["doc_count"], &aggs["notable"]["bg_count"]), (&json!(600), &json!(600)));
+}

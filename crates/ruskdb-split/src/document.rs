@@ -4,8 +4,8 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use ruskdb_common::{
-    Dynamic, Error, FieldMapping, FieldType, IndexConfig, KeptSource, Kind, METADATA, Mapping, Problem,
-    Result, TIMESTAMP, java_text,
+    DOC_COUNT, Dynamic, Error, FieldMapping, FieldType, IndexConfig, KeptSource, Kind, METADATA, Mapping,
+    Problem, Result, TIMESTAMP, java_text, token,
 };
 use serde_json::{Map, Value};
 use tantivy::{DateTime, TantivyDocument};
@@ -341,7 +341,8 @@ impl DocMapper {
             keyed_bytes: 0,
         };
         if self.tree.exact
-            && let Some(name) = object.keys().find(|key| METADATA.contains(&key.as_str()))
+            && let Some(name) =
+                object.keys().find(|key| METADATA.contains(&key.as_str()) && *key != DOC_COUNT)
         {
             let reason = format!(
                 "Field [{name}] is a metadata field and cannot be added inside a document. Use the index API \
@@ -544,6 +545,56 @@ impl DocMapper {
         }
     }
 
+    /// How many documents this one stands for.
+    fn stands_for(&self, value: &Value, draft: &mut Draft<'_>) -> Result<()> {
+        let refuse = |value: &Value, kind: &'static str, why: String| {
+            let reason = format!(
+                "failed to parse field [{DOC_COUNT}] of type [{DOC_COUNT}] in document with id '{}'. Preview of \
+                 field's value: '{}'",
+                draft.id,
+                java_text(value)
+            );
+            Err(Problem::bad("document_parsing_exception", reason).because(Problem::bad(kind, why)).into())
+        };
+        let illegal = "illegal_argument_exception";
+        let value = match value.as_array().map(Vec::as_slice) {
+            None => value,
+            Some([]) => return Ok(()),
+            Some([value]) => value,
+            Some([_, second, ..]) => {
+                return refuse(second, illegal, format!("Arrays are not allowed for field [{DOC_COUNT}]."));
+            }
+        };
+        let Value::Number(number) = value else {
+            let found = token(value);
+            let why =
+                format!("Failed to parse object: expecting token of type [VALUE_NUMBER] but found [{found}]");
+            return refuse(value, "parsing_exception", why);
+        };
+        let whole = |number: f64| (number.fract() == 0.0).then_some(number as i64);
+        let Some(count) = number.as_i64().or_else(|| number.as_f64().and_then(whole)) else {
+            return refuse(
+                value,
+                illegal,
+                format!("{number} cannot be converted to Integer without data loss"),
+            );
+        };
+        if i32::try_from(count).is_err() {
+            let why = format!("Numeric value ({number}) out of range of int ({} - {})", i32::MIN, i32::MAX);
+            return refuse(value, "x_content_parse_exception", why);
+        }
+        if count < 1 {
+            let why =
+                format!("Field [{DOC_COUNT}] must be a positive integer. Value [{count}] is not allowed.");
+            return refuse(value, illegal, why);
+        }
+        match self.doc_count() {
+            Some(field) => draft.doc.add_u64(field, count as u64),
+            None => drop(draft.missing.insert(DOC_COUNT.to_string(), FieldMapping::new(Kind::Integer))),
+        }
+        Ok(())
+    }
+
     /// A key the mapping does not have, in the object at `parent`.
     fn unmapped(
         &self,
@@ -553,6 +604,9 @@ impl DocMapper {
         value: &Value,
         draft: &mut Draft<'_>,
     ) -> Result<()> {
+        if self.tree.exact && parent.is_empty() && key == DOC_COUNT {
+            return self.stands_for(value, draft);
+        }
         match (dynamic, &self.tree.inference) {
             (Dynamic::Strict, _) => {
                 let name = key.split('.').next().unwrap_or(key);
