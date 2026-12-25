@@ -36,6 +36,11 @@ impl Block {
         self.has(other.south, other.west) && self.has(other.north, other.east)
     }
 
+    fn centre(&self) -> Point {
+        let middle = |from: u32, to: u32| from + (to - from) / 2;
+        Point::of_held(held(middle(self.south, self.north), middle(self.west, self.east)))
+    }
+
     /// The south-western corner and the north-eastern one, in degrees.
     pub fn corners(&self) -> (Point, Point) {
         let point = |lat: u32, lon: u32| Point::of_held(held(lat, lon));
@@ -157,18 +162,33 @@ impl Area {
         held(south, 0) & !0xFFFF_FFFF..=held(north, 0) | 0xFFFF_FFFF
     }
 
+    /// Whether it has no other shape than that of its blocks.
+    pub(crate) fn is_blocks(&self) -> bool {
+        matches!(self.shape, Shape::Blocks)
+    }
+
     pub fn lies(&self, cell: u64) -> Lies {
         let cell = block_of(cell, ALL_CELL_BITS);
-        if !self.blocks.iter().any(|block| block.meets(&cell)) {
+        match &self.shape {
+            Shape::Circle(circle) if self.meets(&cell) => circle.lies(&cell),
+            _ => self.lies_to(&cell),
+        }
+    }
+
+    fn meets(&self, other: &Block) -> bool {
+        self.blocks.iter().any(|block| block.meets(other))
+    }
+
+    /// The same for a block of any size.
+    pub(crate) fn lies_to(&self, block: &Block) -> Lies {
+        if !self.meets(block) {
             return Lies::Outside;
         }
         match &self.shape {
-            Shape::Blocks => match self.blocks.iter().any(|block| block.has_all_of(&cell)) {
-                true => Lies::Inside,
-                false => Lies::Across,
-            },
-            Shape::Circle(circle) => circle.lies(&cell),
-            Shape::Polygon(polygon) => polygon.lies(cell.corners()),
+            Shape::Blocks if self.blocks.iter().any(|own| own.has_all_of(block)) => Lies::Inside,
+            Shape::Blocks => Lies::Across,
+            Shape::Circle(circle) => circle.lies_to(block),
+            Shape::Polygon(polygon) => polygon.lies(block.corners()),
         }
     }
 
@@ -235,6 +255,7 @@ const HALF_CELL: f64 = {
 #[derive(Debug, Clone)]
 struct Circle {
     centre: Origin,
+    metres: f64,
     /// The gap of points on its edge, of the centre of the farthest cells
     /// that are all inside, and of the nearest ones that are all outside.
     edge: f64,
@@ -246,6 +267,7 @@ impl Circle {
     fn new(centre: Point, metres: f64) -> Self {
         Self {
             centre: Origin::new(centre),
+            metres,
             edge: gap_within(metres),
             inside: gap_within(metres - HALF_CELL),
             outside: gap_within(metres + HALF_CELL),
@@ -259,11 +281,26 @@ impl Circle {
     /// By the distance of the centre of the cell: none of its points is more
     /// than half of a cell nearer or farther away.
     fn lies(&self, cell: &Block) -> Lies {
-        let middle = |from: u32, to: u32| from + (to - from) / 2;
-        let centre = held(middle(cell.south, cell.north), middle(cell.west, cell.east));
-        match self.centre.gap(Point::of_held(centre)) {
+        match self.centre.gap(cell.centre()) {
             gap if gap <= self.inside => Lies::Inside,
             gap if gap > self.outside => Lies::Outside,
+            _ => Lies::Across,
+        }
+    }
+
+    /// The same for a block of any size: every point of it can be reached
+    /// from its centre by going up or down first, and then along a parallel.
+    fn lies_to(&self, block: &Block) -> Lies {
+        let (centre, (low, high)) = (block.centre(), block.corners());
+        let height = (high.lat - low.lat) / 2.0;
+        // Parallels are longest close to the equator.
+        let nearest = if low.lat <= 0.0 && high.lat >= 0.0 { 0.0 } else { low.lat.abs().min(high.lat.abs()) };
+        let width = (high.lon - low.lon) / 2.0 * nearest.to_radians().cos();
+        // Neither the distance nor the centre is exact.
+        let reach = (height + width).to_radians() * EARTH_RADIUS + 1.0;
+        match self.centre.metres_to(centre) {
+            metres if metres + reach <= self.metres => Lies::Inside,
+            metres if metres - reach > self.metres => Lies::Outside,
             _ => Lies::Across,
         }
     }
@@ -296,6 +333,7 @@ impl Circle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Sieve;
     use crate::point::{LAT_STEP, LON_STEP, interleaved};
 
     /// The same numbers each time.
@@ -344,8 +382,10 @@ mod tests {
     fn cells_and_points_agree() {
         let mut dice = Dice(0x9E37_79B9_7F4A_7C15);
         let (mut inside, mut outside) = (0, 0);
-        for _ in 0..3000 {
+        for n in 0..3000 {
             let area = dice.area();
+            // It takes long to make.
+            let sieve = (n % 10 == 0).then(|| Sieve::new(area.clone().into()));
             let spans = area.spans();
             assert!(spans.len() <= MAX_SPANS && spans.is_sorted_by(|a, b| a.end() < b.start()));
             let corners: Vec<(Point, Point)> = area.blocks.iter().map(Block::corners).collect();
@@ -359,6 +399,7 @@ mod tests {
                 let (cell, has) = (Point::cell(held), area.has(held));
                 let is_spanned = spans.iter().any(|span| span.contains(&cell));
                 assert!(!has || is_spanned && area.latitudes().contains(&held), "{area:?} {lat} {lon}");
+                assert!(sieve.as_ref().is_none_or(|sieve| sieve.has(held) == has), "{area:?} {lat} {lon}");
                 match area.lies(cell) {
                     Lies::Outside => assert!(!has, "{area:?} {lat} {lon}"),
                     Lies::Inside => assert!(has, "{area:?} {lat} {lon}"),

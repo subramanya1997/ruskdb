@@ -13,14 +13,17 @@
 use std::ops::{Bound, RangeInclusive};
 use std::sync::Arc;
 
-use ruskdb_geo::{Area, Lies};
+use ruskdb_geo::{Area, Lies, Sieve};
 use tantivy::columnar::{Cardinality, Column};
 use tantivy::postings::TermInfo;
 use tantivy::query::{
     BitSetDocSet, ConstScorer, EmptyScorer, EnableScoring, Explanation, Query, Scorer, Weight,
 };
 use tantivy::schema::{Field, IndexRecordOption};
-use tantivy::{DocId, DocSet, InvertedIndexReader, Score, SeekDangerResult, SegmentReader, TERMINATED, Term};
+use tantivy::{
+    COLLECT_BLOCK_BUFFER_LEN, DocId, DocSet, InvertedIndexReader, Score, SeekDangerResult, SegmentReader,
+    TERMINATED, Term,
+};
 use tantivy_common::{BitSet, HasLen};
 
 use crate::query::constant::no_match;
@@ -32,7 +35,7 @@ mod cost {
     /// To begin a run of words in the dictionary.
     pub const SPAN: u64 = 40_000;
     /// To read a word and begin its documents.
-    pub const CELL: u64 = 200;
+    pub const CELL: u64 = 120;
     /// To take a document from a list.
     pub const DOC: u64 = 5;
     /// To find a document's point and look at it.
@@ -269,14 +272,81 @@ enum Found {
         at: usize,
     },
     Set(BitSetDocSet),
-    /// They are found as they are asked for, a stretch at a time. This is
-    /// the first document after the one at hand.
-    Next {
-        docs: Vec<DocId>,
-        at: usize,
-        next: DocId,
-        stretch: u32,
-    },
+    /// They are found as they are asked for, a stretch at a time.
+    Next(Next),
+}
+
+/// Goes through all points.
+struct Next {
+    docs: Vec<DocId>,
+    at: usize,
+    /// The first document after the stretch at hand.
+    next: DocId,
+    stretch: u32,
+    /// Once there have been many.
+    sieve: Option<Sieve>,
+    /// Points looked at until then, and those of them that were on the
+    /// latitudes of the area.
+    seen: usize,
+    level: usize,
+    /// Points of the stretch.
+    held: Vec<i64>,
+}
+
+impl Next {
+    fn new() -> Self {
+        Self {
+            docs: Vec::new(),
+            at: 0,
+            next: 0,
+            stretch: FIRST_STRETCH,
+            sieve: None,
+            seen: 0,
+            level: 0,
+            held: Vec::new(),
+        }
+    }
+
+    /// Looks at the points of the documents from `first` on, and tells
+    /// whether there are any left.
+    fn go_on(&mut self, first: DocId, area: &Arc<Area>, column: &Column<i64>, end: DocId) -> bool {
+        let from = first.max(self.next);
+        if from >= end {
+            return false;
+        }
+        if first > self.next {
+            // They are not asked for one after another.
+            self.stretch = FIRST_STRETCH;
+        }
+        self.next = from.saturating_add(self.stretch).min(end);
+        if self.stretch < LONGEST_STRETCH {
+            self.stretch *= 2;
+        } else if self.sieve.is_none() {
+            self.sieve = Some(Sieve::new(area.clone()));
+        }
+        let rows = column.index.docid_range_to_rowids(from..self.next);
+        let Self { docs, held, sieve, .. } = self;
+        let has = |held: i64| sieve.as_ref().map_or_else(|| area.has(held), |sieve| sieve.has(held));
+        self.at = 0;
+        docs.clear();
+        if sieve.is_some() && self.level * 3 > self.seen {
+            held.resize(rows.len(), 0);
+            column.values.get_range(rows.start.into(), held);
+            docs.extend(rows.zip(&*held).filter(|(_, held)| has(**held)).map(|(row, _)| row));
+        } else {
+            // To compare all with two numbers is faster than to read them.
+            self.seen += rows.len();
+            column.values.get_row_ids_for_value_range(area.latitudes(), rows, docs);
+            self.level += docs.len();
+            held.resize(docs.len(), 0);
+            column.values.get_vals(docs, held);
+            let mut points = held.iter();
+            docs.retain(|_| points.next().is_some_and(|held| has(*held)));
+        }
+        column.index.select_batch_in_place(from, &mut self.docs);
+        self.docs.dedup();
+        true
+    }
 }
 
 /// Documents that are looked at together.
@@ -319,7 +389,7 @@ impl Docs {
             // Without the index there still are the points.
             let by_cells =
                 plan.take().and_then(|plan| plan.docs(area, points, *end, &mut is_over).ok().flatten());
-            by_cells.unwrap_or(Found::Next { docs: Vec::new(), at: 0, next: 0, stretch: FIRST_STRETCH })
+            by_cells.unwrap_or_else(|| Found::Next(Next::new()))
         });
         self.doc = match found {
             Found::Set(docs) => match docs.doc() {
@@ -336,27 +406,17 @@ impl Docs {
                 }
                 docs.get(*at).copied().unwrap_or(TERMINATED)
             }
-            Found::Next { docs, at, next, stretch } => loop {
+            Found::Next(stretch) => loop {
+                let Next { docs, at, .. } = stretch;
                 while docs.get(*at).is_some_and(|doc| *doc < first) {
                     *at += 1;
                 }
                 if let Some(doc) = docs.get(*at) {
                     break *doc;
                 }
-                let from = first.max(*next);
-                if from >= *end || is_over() {
+                if is_over() || !stretch.go_on(first, area, &points.column, *end) {
                     break TERMINATED;
                 }
-                if first > *next {
-                    // They are not asked for one after another.
-                    *stretch = FIRST_STRETCH;
-                }
-                *next = from.saturating_add(*stretch).min(*end);
-                *stretch = (*stretch * 2).min(LONGEST_STRETCH);
-                (*at, _) = (0, docs.clear());
-                points.column.get_docids_for_value_range(area.latitudes(), from..*next, docs);
-                docs.dedup();
-                docs.retain(|doc| points.any(*doc, area));
             },
         };
         self.doc
@@ -384,7 +444,7 @@ impl DocSet for Docs {
         // Where every point is looked at anyway, it is just this one.
         let is_asked = match self.found {
             None => self.plan.is_none() || self.patience > 0,
-            Some(Found::Next { .. }) => true,
+            Some(Found::Next(_)) => true,
             Some(_) => false,
         };
         if is_asked {
@@ -399,6 +459,27 @@ impl DocSet for Docs {
             doc if doc == target => SeekDangerResult::Found,
             doc => SeekDangerResult::SeekLowerBound(doc),
         }
+    }
+
+    fn fill_buffer(&mut self, buffer: &mut [DocId; COLLECT_BLOCK_BUFFER_LEN]) -> usize {
+        let mut filled = 0;
+        while filled < buffer.len() && self.doc != TERMINATED {
+            buffer[filled] = self.doc;
+            filled += 1;
+            // Those behind it that are known already.
+            if let Some(Found::List { docs, at } | Found::Next(Next { docs, at, .. })) = &mut self.found
+                && docs.get(*at) == Some(&self.doc)
+            {
+                let more = &docs[*at + 1..];
+                let more = &more[..more.len().min(buffer.len() - filled)];
+                buffer[filled..][..more.len()].copy_from_slice(more);
+                filled += more.len();
+                *at += more.len();
+                self.doc = docs[*at];
+            }
+            self.advance();
+        }
+        filled
     }
 
     fn doc(&self) -> DocId {

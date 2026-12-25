@@ -9,6 +9,7 @@ mod math;
 mod point;
 mod polygon;
 mod read;
+mod sieve;
 mod units;
 
 pub use area::{Area, Block, Lies};
@@ -18,4 +19,5 @@ pub use grid::{GridError, geohash_block, tile_block, tile_of};
 pub use point::{Point, wrapped};
 pub use polygon::Polygon;
 pub use read::{Rules, is_point_list, points_in, read_point, read_unchecked};
+pub use sieve::Sieve;
 pub use units::{metres_in, metres_of};
