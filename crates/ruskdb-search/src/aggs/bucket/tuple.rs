@@ -226,7 +226,10 @@ impl Part {
             key => {
                 // Whichever way codes are made, those of greater values are
                 // greater. There may be none at all.
-                let known = if let By::Listed(raws, _) = &self.by { raws.len() as u64 } else { self.values };
+                let known = match &self.by {
+                    By::Listed(listed) => listed.codes.len() as u64,
+                    _ => self.values,
+                };
                 let (mut from, mut to) = (0, known);
                 while from < to {
                     let middle = from + (to - from) / 2;
