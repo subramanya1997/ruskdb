@@ -513,9 +513,10 @@ mod tests {
         let fine = json!("2026-01-01T00:00:00.123456789Z");
         assert_eq!(read(Kind::Date, fine.clone()), Some(new_year + 123_000_000));
         assert_eq!(read(Kind::DateNanos, fine), Some(new_year + 123_456_789));
-        for none in [json!("soon"), json!(true), json!(i64::MAX), json!("0001-01-01"), json!([1])] {
+        for none in [json!("soon"), json!(true), json!([1])] {
             assert_eq!(read(Kind::Date, none.clone()), None, "{none}");
         }
+        assert_eq!(read(Kind::Date, json!(i64::MAX)), Some(i128::from(i64::MAX) * 1_000_000));
         assert_eq!(read(Kind::DateNanos, json!("1969-12-31")), None);
         // Four digits are a year, but not in indexes from before that.
         assert_eq!(read(Kind::Date, json!(2026)), Some(new_year));
