@@ -10,7 +10,7 @@ use tantivy::schema::{Field, Schema, Type};
 
 use crate::features::FeatureQuery;
 use crate::fuzzy::ScoredFuzzyQuery;
-use crate::geo::WithinQuery;
+use crate::geo::{LyingQuery, WithinQuery};
 use crate::knn::{NearestQuery, VectorQuery};
 use crate::phrase::PrunedPhraseQuery;
 use crate::query::compound::as_asked;
@@ -238,6 +238,9 @@ fn with_parts(query: &dyn Query, schema: &Schema) -> Described {
         return Described::new("MultiTermQuery", format!("{name}:{}", query.text()));
     }
     if let Some(query) = query.downcast_ref::<WithinQuery>() {
+        return Described::new("IndexOrDocValuesQuery", query.text());
+    }
+    if let Some(query) = query.downcast_ref::<LyingQuery>() {
         return Described::new("IndexOrDocValuesQuery", query.text());
     }
     if let Some(text) = positions_text(query, schema) {

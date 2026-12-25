@@ -5,9 +5,9 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
-use ruskdb_common::{DOC_COUNT, Kind, MODE_FIELD, Problem, Result, glob};
+use ruskdb_common::{DOC_COUNT, FieldType, Kind, MODE_FIELD, Problem, Result, glob};
 use ruskdb_dates::DateFormat;
-use ruskdb_geo::Point;
+use ruskdb_geo::{Geometry, Place, Point};
 use ruskdb_split::{
     DocNumbers, IGNORED_FIELD, MappedField, Names, ROUTING_FIELD, Reading, Scalar, SegmentVectors, Span,
     base64_text, ip_text, read_error,
@@ -39,7 +39,8 @@ pub(crate) enum Format {
     Decimal(Decimal),
     /// With how the ends are read, and the form of those that are dates.
     Range(Box<Reading>, DateFormat),
-    /// These are for points, which otherwise are written as in columns.
+    /// These are for points and shapes, which otherwise are written as in
+    /// columns.
     GeoJson,
     Wkt,
     /// The same in bytes.
@@ -54,8 +55,9 @@ impl Format {
         }
     }
 
-    /// What `fields` shows of points, or why there is no such format.
-    pub fn of_points(name: Option<&str>, field: &str) -> std::result::Result<Self, String> {
+    /// What `fields` shows of points and shapes, or why there is no such
+    /// format.
+    pub fn of_shapes(name: Option<&str>, field: &str) -> std::result::Result<Self, String> {
         Ok(match name {
             None | Some("geojson") => Self::GeoJson,
             Some("wkt") => Self::Wkt,
@@ -78,6 +80,22 @@ impl Format {
                 base64_text(&[&head[..], &lon.to_le_bytes(), &lat.to_le_bytes()].concat()).into()
             }
             _ => point_text(point).into(),
+        }
+    }
+
+    /// A place on a flat map.
+    pub fn show_place(&self, place: Place) -> Value {
+        match self {
+            Self::GeoJson | Self::Wkt | Self::Wkb => self.show_shape(&Geometry::from(place)),
+            _ => format!("{}, {}", java_double(place.x), java_double(place.y)).into(),
+        }
+    }
+
+    pub fn show_shape(&self, shape: &Geometry) -> Value {
+        match self {
+            Self::GeoJson => shape.to_json(),
+            Self::Wkt => shape.to_text().into(),
+            _ => base64_text(&shape.to_wkb()).into(),
         }
     }
 
@@ -177,6 +195,14 @@ impl ColumnAsked {
         }
         let format = asked.format.as_deref();
         let one = |(field, name, column): (&MappedField, &str, Cow<'_, str>)| {
+            let is_shape = matches!(field.field_type, FieldType::Place | FieldType::Shape);
+            if is_shape && field.fast && format.is_some() {
+                let kind = field.kind.name();
+                return Err(illegal(format!(
+                    "Field [{name}] of type [{kind}] does not support custom formats"
+                ))
+                .into());
+            }
             let held = Held::of(field).filter(|_| field.fast);
             let held = held.ok_or_else(|| no_column(mapper, index, name))?;
             let format = Self::format(field, name, held, format, ctx)?;
@@ -198,7 +224,7 @@ impl ColumnAsked {
         let (name, column) = (field.name.clone(), field.name.clone());
         let held = Held::of(field).unwrap_or(Held::Text);
         let format = match held {
-            Held::Point => Format::of_points(format, &name)
+            Held::Point => Format::of_shapes(format, &name)
                 .map_err(|why| not_fetched(&name, asked.map_or(&name, |asked| &asked.name), why))?,
             _ => Self::format(field, &name, held, format, ctx)?,
         };

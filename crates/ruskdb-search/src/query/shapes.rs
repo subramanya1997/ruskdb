@@ -9,7 +9,7 @@ use tantivy::query::{BooleanQuery, EmptyQuery, Occur, Query};
 use super::Building;
 use super::constant::ConstantQuery;
 use super::options::{Options, failed_to_create, illegal, not_yet, on_shard, token, unfit, unreadable};
-use crate::geo::{Wanted, WithinQuery};
+use crate::geo::{LyingQuery, Wanted, WithinQuery};
 
 /// Bytes of a shape that are shown where a query is described.
 const SHOWN: usize = 500;
@@ -128,11 +128,7 @@ impl Building<'_> {
         field: &MappedField,
         asked: Asked,
     ) -> Result<Box<dyn Query>> {
-        let is_known = match plane {
-            Plane::Earth => field.field_type == FieldType::Point,
-            Plane::Flat => false,
-        };
-        if !is_known {
+        if !field.field_type.is_geometry() || field.reading().plane() != plane {
             return Err(self.unsupported(clause, name));
         }
         if !field.indexed && !field.fast && field.runtime.is_none() {
@@ -146,7 +142,51 @@ impl Building<'_> {
             Plane::Earth => uncreated_on(name, why),
             Plane::Flat => failed_to_create(why),
         })?;
-        self.points_lying(field, plane, geometry.figure(plane), relation, text)
+        let figure = geometry.figure(plane);
+        // On a flat map that is an error, unless it is asked what contains it.
+        if plane == Plane::Flat
+            && relation != Relation::Contains
+            && figure.is_nothing()
+            && (field.field_type == FieldType::Place || matches!(geometry, Geometry::Collection(_)))
+        {
+            return Err(failed_to_create("geometries must not be empty"));
+        }
+        if relation == Relation::Within && plane == Plane::Earth && figure.has_lines() {
+            return Err(uncreated_on(&field.name, "found an unsupported shape Line".into()));
+        }
+        if field.field_type == FieldType::Shape {
+            let area = Area::figure(figure.clone(), plane);
+            return self.shapes_lying(field, (figure, area), relation, text);
+        }
+        self.points_lying(field, plane, figure, relation, text)
+    }
+
+    /// Documents whose shapes lie like this to a figure. The area is where
+    /// it is.
+    fn shapes_lying(
+        &self,
+        field: &MappedField,
+        figure: (Figure, Area),
+        relation: Relation,
+        text: String,
+    ) -> Result<Box<dyn Query>> {
+        let (plane, mishap) = (field.reading().plane(), self.occasion.mishap.clone());
+        let asked = if relation == Relation::Disjoint { Relation::Intersects } else { relation };
+        let columns = (&*field.name, field.cells);
+        let Some(query) = LyingQuery::new(columns, figure, plane, asked, text, mishap) else {
+            return Ok(Box::new(EmptyQuery));
+        };
+        match relation {
+            Relation::Disjoint => self.none_of(&field.name, Box::new(query)),
+            _ => Ok(Box::new(query)),
+        }
+    }
+
+    /// Documents with a shape on the earth that has a place in an area.
+    pub(super) fn shapes_in(&self, field: &MappedField, area: Area, text: String) -> Result<Box<dyn Query>> {
+        // There are no polygons that go around the earth where shapes are.
+        let figure = area.as_figure().ok_or_else(|| not_yet("a polygon on shapes"))?;
+        self.shapes_lying(field, (figure, area), Relation::Intersects, text)
     }
 
     /// Documents whose points lie like this to a figure.
@@ -173,9 +213,6 @@ impl Building<'_> {
             }
             let query = WithinQuery::of_places(column, cells, places, text, mishap.clone());
             return Ok(query.map_or_else(|| Box::new(EmptyQuery) as Box<dyn Query>, |query| Box::new(query)));
-        }
-        if relation == Relation::Within && plane == Plane::Earth && figure.has_lines() {
-            return Err(uncreated_on(&field.name, "found an unsupported shape Line".into()));
         }
         let wanted = if relation == Relation::Within { Wanted::Every } else { Wanted::Any };
         let area = Area::figure(figure, plane);

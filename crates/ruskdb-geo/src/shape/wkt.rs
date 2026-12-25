@@ -128,9 +128,7 @@ impl<'a> Tokens<'a> {
         }
         if self.is_empty()? {
             return match kind {
-                Kind::Polygon => Err("at least 4 polygon points required".into()),
-                Kind::Line => Err("at least 2 line points required".into()),
-                Kind::Box | Kind::Circle => Err("expected ( but found: 'EMPTY'".into()),
+                Kind::Circle => Err("expected ( but found: 'EMPTY'".into()),
                 kind => Ok(Geometry::Nothing(*kind)),
             };
         }
@@ -270,6 +268,8 @@ mod tests {
             "POINT (1.5 -2.0)",
             "POINT (1.0 2.0 3.0)",
             "POINT EMPTY",
+            "BBOX EMPTY",
+            "GEOMETRYCOLLECTION (LINESTRING EMPTY,POLYGON EMPTY)",
             "MULTIPOINT (1.0 2.0, 3.0 4.0)",
             "LINESTRING (1.0 2.0, 3.0 1.0E-5)",
             "MULTILINESTRING ((1.0 2.0, 3.0 4.0),(5.0 6.0, 7.0 8.0))",

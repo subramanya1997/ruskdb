@@ -65,8 +65,19 @@ impl Reading {
         let Some((kind, _)) = kind else {
             return Err(format!("unknown shape type [{}]", name.chars().take(50).collect::<String>()));
         };
+        let has_regions = matches!(kind, Kind::Polygon | Kind::MultiPolygon);
+        for (name, is_its_own) in [
+            ("coordinates", *kind != Kind::Collection),
+            ("geometries", *kind == Kind::Collection),
+            ("radius", *kind == Kind::Circle),
+            ("orientation", has_regions),
+        ] {
+            if !is_its_own && given.contains_key(name) {
+                return Err(format!("parameter {name} is not supported for type {}", kind.name()));
+            }
+        }
         let rules = match given.get("orientation") {
-            None | Some(Value::Null) => self,
+            None => self,
             Some(Value::String(name)) => Self { turns_left: turns_left(name)?, ..self },
             Some(_) => return Err("[orientation] must be a string".into()),
         };
@@ -156,6 +167,9 @@ impl Geometry {
                 let all: Vec<Value> = all.iter().map(Self::to_json).collect();
                 return json!({ "type": "GeometryCollection", "geometries": all });
             }
+            // That is where an index has them.
+            Self::Nothing(Kind::Point) => json!([0.0, 0.0]),
+            Self::Nothing(Kind::Box) => json!([[0.0, 0.0], [0.0, 0.0]]),
             Self::Nothing(_) => json!([]),
             Self::Point(at) => place(at),
             Self::MultiPoint(all) | Self::Line(all) => places(all),
@@ -164,7 +178,7 @@ impl Geometry {
             Self::MultiPolygon(all) => all.iter().map(|rings: &Rings| lines(rings)).collect(),
             Self::Box { west, east, north, south } => json!([[west, north], [east, south]]),
             Self::Circle { centre, radius } => {
-                return json!({ "type": "Circle", "coordinates": place(centre), "radius": radius });
+                return json!({ "type": "Circle", "coordinates": place(centre), "radius": format!("{radius:?}m") });
             }
         };
         json!({ "type": self.kind().name(), "coordinates": coordinates })
@@ -224,8 +238,16 @@ mod tests {
             (json!({ "type": "Circle", "coordinates": [1, 2] }), "radius is not specified"),
             (json!({ "type": "GeometryCollection" }), "geometries not included"),
             (
-                json!({ "type": "Point", "orientation": "up", "coordinates": [1, 2] }),
+                json!({ "type": "Polygon", "orientation": "up", "coordinates": [] }),
                 "Unknown orientation [up]",
+            ),
+            (
+                json!({ "type": "Point", "orientation": "left", "coordinates": [1, 2] }),
+                "parameter orientation is not supported for type Point",
+            ),
+            (
+                json!({ "type": "Envelope", "radius": "1m", "coordinates": [[1, 2], [2, 1]] }),
+                "parameter radius is not supported for type Envelope",
             ),
         ] {
             assert_eq!(read(value.clone()).unwrap_err(), why, "{value}");

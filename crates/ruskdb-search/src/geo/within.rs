@@ -10,39 +10,19 @@
 //! area or the cells in between are many, every point is looked at. And if
 //! another clause leaves few documents, only theirs are.
 
-use std::ops::{Bound, RangeInclusive};
 use std::sync::Arc;
 
 use ruskdb_geo::{Area, Lies, Sieve, Stopped, Toll};
 use tantivy::columnar::{Cardinality, Column};
 use tantivy::postings::TermInfo;
-use tantivy::query::{
-    BitSetDocSet, ConstScorer, EmptyScorer, EnableScoring, Explanation, Query, Scorer, Weight,
-};
-use tantivy::schema::{Field, IndexRecordOption};
-use tantivy::{
-    COLLECT_BLOCK_BUFFER_LEN, DocId, DocSet, InvertedIndexReader, Score, SeekDangerResult, SegmentReader,
-    TERMINATED, Term,
-};
-use tantivy_common::{BitSet, HasLen};
+use tantivy::query::{ConstScorer, EmptyScorer, EnableScoring, Explanation, Query, Scorer, Weight};
+use tantivy::schema::Field;
+use tantivy::{COLLECT_BLOCK_BUFFER_LEN, DocId, DocSet, Score, SeekDangerResult, SegmentReader, TERMINATED};
 
+use super::cells::{Cells, Gathered, Sorted, cost};
 use super::effort::Effort;
 use crate::query::constant::no_match;
 use crate::query::mishap::Mishap;
-
-/// What things cost, in nanoseconds. Only how they compare matters.
-mod cost {
-    /// To begin a run of words in the dictionary.
-    pub const SPAN: u64 = 40_000;
-    /// To read a word and begin its documents.
-    pub const CELL: u64 = 120;
-    /// To take a document from a list.
-    pub const DOC: u64 = 5;
-    /// To find a document's point and look at it.
-    pub const CHECK: u64 = 20;
-    /// The same where all of them are looked at, one after another.
-    pub const NEXT: u64 = 5;
-}
 
 /// Which points of a document have to be in the area.
 #[derive(Debug, Clone)]
@@ -118,7 +98,7 @@ impl WithinQuery {
         let plan = match self.cells {
             // For so little it is not even worth to ask.
             Some(field) if every > cost::SPAN => {
-                Plan::of(segment.inverted_index(field)?, field, &self.area, end)
+                Cells::of(segment.inverted_index(field)?, field, self.area.spans(), end)
                     .filter(|plan| plan.cost < every)
             }
             _ => None,
@@ -214,129 +194,54 @@ impl Points {
     }
 }
 
-/// How to find the documents by cells, and what it may cost.
-struct Plan {
-    index: Arc<InvertedIndexReader>,
-    field: Field,
-    spans: Vec<RangeInclusive<u64>>,
-    /// Documents there may be. A guess, as many as there are on average.
-    docs: u32,
-    cost: u64,
-}
-
-impl Plan {
-    fn of(index: Arc<InvertedIndexReader>, field: Field, area: &Area, end: DocId) -> Option<Self> {
-        let words = index.terms();
-        let count = words.num_terms() as u64;
-        let whole = words.file_slice_for_range(.., None).len() as u64;
-        // How many words are read for the cells from one to another. It is
-        // read in parts, of some hundred words or more.
-        let read = |first: u64, last: u64| {
-            let key = |cell: u64| Term::from_field_u64(field, cell).serialized_value_bytes().to_vec();
-            let (first, last) = (key(first), key(last));
-            let ends = (Bound::Included(&first[..]), Bound::Included(&last[..]));
-            (words.file_slice_for_range(ends, None).len() as u64 * count).div_ceil(whole.max(1))
-        };
-        let mut spans: Vec<RangeInclusive<u64>> = Vec::new();
-        for span in area.spans() {
-            match spans.last_mut() {
-                // It is in the part that is read already.
-                Some(last) if read(*last.end(), *span.start()) == read(*last.end(), *last.end()) => {
-                    *last = *last.start()..=*span.end();
-                }
-                _ => spans.push(span),
-            }
+/// The documents with points in those cells that are in the area. `None` if
+/// this turns out to be more work than looking at every point.
+fn by_cells(
+    cells: &Cells,
+    area: &Area,
+    points: &Points,
+    end: DocId,
+    effort: &mut Effort,
+) -> std::io::Result<Option<Sorted>> {
+    let limit = u64::from(end) * cost::NEXT;
+    let mut taken: Vec<(TermInfo, bool)> = Vec::new();
+    let (mut spent, mut most) = (cells.cost_to_begin(), 0u64);
+    let is_done = cells.each(|cell, docs| {
+        spent += cost::CELL;
+        let Ok(lies) = area.lies(cell, effort) else { return false };
+        if lies != Lies::Outside {
+            let is_inside = lies == Lies::Inside && points.is_one_enough();
+            most += u64::from(docs.doc_freq);
+            spent += u64::from(docs.doc_freq) * if is_inside { cost::DOC } else { cost::CHECK };
+            taken.push((docs.clone(), is_inside));
         }
-        let (mut cost, mut cells) = (0, 0);
-        for span in &spans {
-            let (first, last) = (*span.start(), *span.end());
-            let (all, possible) = (read(first, last), last - first + 1);
-            cells += all.min(possible);
-            // To begin includes the first part.
-            cost += cost::SPAN + (all - read(first, first)).min(possible) * cost::CELL;
-        }
-        let docs = (cells.min(count) * u64::from(end)).div_ceil(count.max(1));
-        let docs = docs.min(end.into());
-        (count > 0).then(|| Self { index, field, spans, docs: docs as u32, cost: cost + docs * cost::DOC })
+        spent <= limit && !effort.is_over()
+    })?;
+    if !is_done {
+        return Ok(None);
     }
-
-    /// `None` if this turns out to be more work than looking at every point.
-    fn docs(
-        &self,
-        area: &Area,
-        points: &Points,
-        end: DocId,
-        effort: &mut Effort,
-    ) -> std::io::Result<Option<Found>> {
-        let limit = u64::from(end) * cost::NEXT;
-        let key = |cell: u64| Term::from_field_u64(self.field, cell);
-        let mut cells: Vec<(TermInfo, bool)> = Vec::new();
-        let (mut spent, mut most) = (0, 0u64);
-        for span in &self.spans {
-            spent += cost::SPAN;
-            let words = self.index.terms().range();
-            let words = words.ge(key(*span.start()).serialized_value_bytes());
-            let mut words = words.le(key(*span.end()).serialized_value_bytes()).into_stream()?;
-            while words.advance() {
-                let Ok(cell) = words.key().try_into().map(u64::from_be_bytes) else { continue };
-                spent += cost::CELL;
-                let Ok(lies) = area.lies(cell, effort) else { return Ok(None) };
-                if lies != Lies::Outside {
-                    let is_inside = lies == Lies::Inside && points.is_one_enough();
-                    let docs = u64::from(words.value().doc_freq);
-                    most += docs;
-                    spent += docs * if is_inside { cost::DOC } else { cost::CHECK };
-                    cells.push((words.value().clone(), is_inside));
-                }
-                if spent > limit || effort.is_over() {
-                    return Ok(None);
-                }
+    let mut found = Gathered::with_room(most, end);
+    let mut few = Vec::new();
+    for (cell, is_inside) in taken {
+        let mut docs = cells.docs(&cell)?;
+        while !docs.docs().is_empty() && !effort.is_over() {
+            if is_inside {
+                found.add(docs.docs());
+            } else {
+                few.clear();
+                let is_found = |doc: &DocId| points.are_wanted(*doc, area, effort) == Ok(true);
+                few.extend(docs.docs().iter().copied().filter(is_found));
+                found.add(&few);
             }
+            docs.advance();
         }
-        // One bit for each document, or a list of a few.
-        let mut set = (most > u64::from(end) / 64).then(|| BitSet::with_max_value(end));
-        let mut list = Vec::with_capacity(if set.is_some() { 0 } else { most as usize });
-        let mut few = Vec::new();
-        for (cell, is_inside) in cells {
-            let mut docs = self.index.read_block_postings_from_terminfo(&cell, IndexRecordOption::Basic)?;
-            while !docs.docs().is_empty() && !effort.is_over() {
-                let mut block = docs.docs();
-                if !is_inside {
-                    few.clear();
-                    let is_found = |doc: &DocId| points.are_wanted(*doc, area, effort) == Ok(true);
-                    few.extend(block.iter().copied().filter(is_found));
-                    block = &few;
-                }
-                match &mut set {
-                    Some(set) => {
-                        for doc in block {
-                            set.insert(*doc);
-                        }
-                    }
-                    None => list.extend_from_slice(block),
-                }
-                docs.advance();
-            }
-        }
-        Ok(Some(match set {
-            Some(set) => Found::Set(BitSetDocSet::from(set)),
-            None => {
-                list.sort_unstable();
-                // One document may have points in several cells.
-                list.dedup();
-                Found::List { docs: list, at: 0 }
-            }
-        }))
     }
+    Ok(Some(found.sorted()))
 }
 
 /// The documents, once it is known which they are.
 enum Found {
-    List {
-        docs: Vec<DocId>,
-        at: usize,
-    },
-    Set(BitSetDocSet),
+    Known(Sorted),
     /// They are found as they are asked for, a stretch at a time.
     Next(Next),
 }
@@ -451,7 +356,7 @@ struct Docs {
     points: Points,
     /// After the last document.
     end: DocId,
-    plan: Option<Plan>,
+    plan: Option<Cells>,
     /// How many there may be.
     docs: u32,
     /// Documents to look at one by one before the index is asked.
@@ -471,24 +376,12 @@ impl Docs {
         let Self { area, points, end, plan, found, effort, .. } = self;
         let found = found.get_or_insert_with(|| {
             // Without the index there still are the points.
-            let by_cells = plan.take().and_then(|plan| plan.docs(area, points, *end, effort).ok().flatten());
-            by_cells.unwrap_or_else(|| Found::Next(Next::new()))
+            let known =
+                plan.take().and_then(|plan| by_cells(&plan, area, points, *end, effort).ok().flatten());
+            known.map_or_else(|| Found::Next(Next::new()), Found::Known)
         });
         self.doc = match found {
-            Found::Set(docs) => match docs.doc() {
-                doc if doc >= first => doc,
-                _ => docs.seek(first),
-            },
-            Found::List { docs, at } => {
-                // Most often it is the next one.
-                while docs.get(*at).is_some_and(|doc| *doc < first) {
-                    *at += 1;
-                    if docs.get(*at + 8).is_some_and(|doc| *doc < first) {
-                        *at += docs[*at..].partition_point(|doc| *doc < first);
-                    }
-                }
-                docs.get(*at).copied().unwrap_or(TERMINATED)
-            }
+            Found::Known(docs) => docs.go_on_from(first),
             Found::Next(stretch) => loop {
                 let Next { docs, at, .. } = stretch;
                 while docs.get(*at).is_some_and(|doc| *doc < first) {
@@ -549,7 +442,8 @@ impl DocSet for Docs {
             buffer[filled] = self.doc;
             filled += 1;
             // Those behind it that are known already.
-            if let Some(Found::List { docs, at } | Found::Next(Next { docs, at, .. })) = &mut self.found
+            if let Some(Found::Known(Sorted::List { docs, at }) | Found::Next(Next { docs, at, .. })) =
+                &mut self.found
                 && docs.get(*at) == Some(&self.doc)
             {
                 let more = &docs[*at + 1..];
@@ -572,8 +466,7 @@ impl DocSet for Docs {
     /// first.
     fn size_hint(&self) -> u32 {
         match &self.found {
-            Some(Found::List { docs, .. }) => docs.len() as u32,
-            Some(Found::Set(docs)) => docs.size_hint(),
+            Some(Found::Known(docs)) => docs.count(),
             _ => self.docs,
         }
     }
@@ -583,8 +476,8 @@ impl DocSet for Docs {
 mod tests {
     use ruskdb_geo::{Point, Polygon};
     use tantivy::query::{AllQuery, BooleanQuery, Occur, TermQuery};
-    use tantivy::schema::{FAST, INDEXED, NumericOptions, Schema};
-    use tantivy::{Index, IndexWriter, ReloadPolicy, Searcher, TantivyDocument};
+    use tantivy::schema::{FAST, INDEXED, IndexRecordOption, NumericOptions, Schema};
+    use tantivy::{Index, IndexWriter, ReloadPolicy, Searcher, TantivyDocument, Term};
 
     use super::*;
 

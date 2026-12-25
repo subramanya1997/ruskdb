@@ -1,5 +1,6 @@
 //! Shapes on the earth and on flat maps.
 
+mod cells;
 mod figure;
 mod geojson;
 mod geometry;
@@ -11,8 +12,10 @@ mod round;
 mod settled;
 mod stored;
 mod tree;
+mod wkb;
 mod wkt;
 
+pub use cells::shape_cells_around;
 pub use figure::{Figure, Relation};
 pub use geometry::{Geometry, Kind, Position};
 pub(crate) use path::Path;

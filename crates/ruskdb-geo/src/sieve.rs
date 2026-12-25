@@ -40,6 +40,16 @@ impl Sieve {
         Ok(Self { area, maps })
     }
 
+    /// How all places between two corners lie to the area, each of them given
+    /// as an index holds it.
+    pub fn lies<T: Toll>(&self, low: i64, high: i64, toll: &mut T) -> Result<Lies, Stopped> {
+        let block = Block::between(low, high);
+        match self.maps.iter().find_map(|map| map.lies(&block)) {
+            None | Some(Lies::Across) => self.area.lies_to(&block, toll),
+            Some(lies) => Ok(lies),
+        }
+    }
+
     /// Adds those of the `rows` whose points, which are `held`, are in the
     /// area.
     pub fn sift<T: Toll>(
@@ -108,6 +118,19 @@ impl Map {
         let fields = (0..=rows).flat_map(|row| (0..=columns).map(move |column| (row, column)));
         let fields = fields.map(|(row, column)| field(row, column)).collect::<Result<_, _>>()?;
         Ok(Self { high, wide, south, west, rows, columns, fields })
+    }
+
+    /// `None` for what is not in a single field: that two of them are inside
+    /// does not mean that both together are.
+    fn lies(&self, block: &Block) -> Option<Lies> {
+        let field = |lat: u32, lon: u32| {
+            let row = (lat >> self.high).wrapping_sub(self.south);
+            let column = (lon >> self.wide).wrapping_sub(self.west);
+            (row < self.rows && column < self.columns).then_some((row, column))
+        };
+        let (row, column) = field(block.south, block.west)?;
+        (field(block.north, block.east)? == (row, column))
+            .then(|| self.fields[(row * (self.columns + 1) + column) as usize])
     }
 
     #[inline]

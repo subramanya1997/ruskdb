@@ -337,7 +337,7 @@ impl<'v> Source<'v> {
             match value.map(|value| (value, field.taken(value))) {
                 Ok((_, Ok(None))) => {}
                 Ok((_, Ok(Some(scalar)))) if !is_given => held.push(scalar),
-                Ok((value, Ok(Some(_)))) => all.push(among_others(value)),
+                Ok((value, Ok(Some(_)))) => all.push(among_others(value, field.kind)),
                 Ok((value, Err(_))) | Err(value) => all.push(value.clone()),
             }
         }
@@ -412,12 +412,15 @@ impl<'v> Source<'v> {
 
 /// A point as it can be in a list with others, where one that is a list itself
 /// has to have numbers only.
-fn among_others(point: &Value) -> Value {
+fn among_others(point: &Value, kind: Kind) -> Value {
     match point.as_array().map(Vec::as_slice) {
-        Some([lon, lat, height @ ..])
+        Some([x, y, height @ ..])
             if point.as_array().is_some_and(|all| !all.iter().all(Value::is_number)) =>
         {
-            let mut point = json!({ "lat": lat, "lon": lon });
+            let mut point = match kind {
+                Kind::Point => json!({ "x": x, "y": y }),
+                _ => json!({ "lat": y, "lon": x }),
+            };
             if let [height] = height {
                 point["z"] = height.clone();
             }
@@ -459,6 +462,8 @@ fn order(scalar: &Scalar) -> (i128, i128, &[u8]) {
         Scalar::Ip(ip) => (place_of_ip(*ip), 0, &[]),
         Scalar::Range(span) => (span.from, span.to, &[]),
         Scalar::Point(point) => (point.held().into(), 0, &[]),
+        // These stay as they were given.
+        Scalar::Place(_) | Scalar::Shape(_) => (0, 0, &[]),
     }
 }
 
@@ -478,6 +483,8 @@ fn shown(field: &MappedField, scalar: Scalar) -> Option<Value> {
             let Point { lat, lon } = Point::of_held(point.held());
             json!({ "lat": lat, "lon": lon })
         }
+        Scalar::Place(place) => json!({ "x": place.x, "y": place.y }),
+        Scalar::Shape(shape) => shape.to_json(),
     })
 }
 
@@ -668,6 +675,25 @@ mod tests {
             rewrite(&mapping, None, r#"{"o":[{"p":[3,4]},{"p":"1,2"}]}"#),
             json!({ "o": { "p": [near(1.0, 2.0), near(4.0, 3.0)] } })
         );
+    }
+
+    #[test]
+    fn shapes_stay_as_they_were_given() {
+        let line = json!({ "type": "LineString", "coordinates": [[1, 2], [3, 4]] });
+        for (kind, given) in [
+            ("geo_shape", json!("POINT (1 2)")),
+            ("shape", json!([line, "BBOX (1, 2, 4, 3)"])),
+            ("point", json!({ "y": 2, "x": 1.1 })),
+            ("point", json!([[1.1, 2], "3,4"])),
+        ] {
+            for options in [json!({}), json!({ "index": false }), json!({ "doc_values": false })] {
+                let mut field = json!({ "type": kind });
+                field.as_object_mut().unwrap().extend(options.as_object().unwrap().clone());
+                let mapping = json!({ "properties": { "o": { "properties": { "g": field } } } });
+                let document = json!({ "o": { "g": given } });
+                assert_eq!(rewrite(&mapping, None, &document.to_string()), document, "{mapping}");
+            }
+        }
     }
 
     /// The points in what is at `o.p`, and what is none, in no order.

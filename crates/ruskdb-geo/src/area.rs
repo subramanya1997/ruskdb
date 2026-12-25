@@ -5,7 +5,7 @@ use std::ops::RangeInclusive;
 
 use crate::distance::gap_within;
 use crate::point::{CELL_BITS, squeezed};
-use crate::shape::{Figure, Free, Plane, Stopped, Toll};
+use crate::shape::{Figure, Free, Geometry, Plane, Position, Stopped, Toll};
 use crate::{EARTH_RADIUS, Origin, Point, Polygon};
 
 /// All places between two latitudes and two longitudes, in the steps that an
@@ -22,6 +22,13 @@ pub struct Block {
 impl Block {
     pub const WORLD: Self = Self { south: 0, north: u32::MAX, west: 0, east: u32::MAX };
 
+    /// From a south-western corner to a north-eastern one, each given as an
+    /// index holds it.
+    pub fn between(low: i64, high: i64) -> Self {
+        let ((south, west), (north, east)) = (steps(low), steps(high));
+        Self { south, north, west, east }
+    }
+
     /// Without a branch to guess at.
     #[inline]
     pub(crate) fn has(&self, lat: u32, lon: u32) -> bool {
@@ -36,7 +43,7 @@ impl Block {
             && other.west <= self.east
     }
 
-    fn has_all_of(&self, other: &Self) -> bool {
+    pub fn has_all_of(&self, other: &Self) -> bool {
         self.has(other.south, other.west) && self.has(other.north, other.east)
     }
 
@@ -152,6 +159,21 @@ impl Area {
         Self { blocks, shape: Shape::Figure(figure, plane) }
     }
 
+    /// The same as a figure, unless it is a polygon that goes around the
+    /// earth.
+    pub fn as_figure(&self) -> Option<Figure> {
+        match &self.shape {
+            Shape::Blocks => Some(Figure::of_blocks(&self.blocks)),
+            Shape::Circle(circle) => {
+                let centre = circle.centre.point();
+                let centre = Position { x: centre.lon, y: centre.lat, z: f64::NAN };
+                Some(Geometry::Circle { centre, radius: circle.metres }.figure(Plane::Earth))
+            }
+            Shape::Polygon(_) => None,
+            Shape::Figure(figure, _) => Some(figure.clone()),
+        }
+    }
+
     /// What it lies in: one block, or a few.
     pub fn blocks(&self) -> &[Block] {
         &self.blocks
@@ -201,6 +223,12 @@ impl Area {
             Shape::Circle(circle) if self.meets(&cell) => Ok(circle.lies(&cell)),
             _ => self.lies_to(&cell, toll),
         }
+    }
+
+    /// How all places between two corners lie to it, each of them given as an
+    /// index holds it.
+    pub fn lies_between<T: Toll>(&self, low: i64, high: i64, toll: &mut T) -> Result<Lies, Stopped> {
+        self.lies_to(&Block::between(low, high), toll)
     }
 
     fn meets(&self, other: &Block) -> bool {

@@ -1,6 +1,6 @@
 //! Clauses about points on the earth.
 
-use ruskdb_common::{FieldType, Problem, Result};
+use ruskdb_common::{FieldType, Kind, Problem, Result};
 use ruskdb_geo::{
     Area, Block, GridError, Point, Polygon, geohash_block, metres_of, point_of_geohash, tile_block,
 };
@@ -114,9 +114,9 @@ fn beyond(options: &Options<'_>) -> Result<Beyond> {
 }
 
 impl Building<'_> {
-    /// The field a clause looks for points in. `None` if there is none and
-    /// that does not matter.
-    fn field_of_points<'a>(
+    /// The field a clause looks for points or shapes in. `None` if there is
+    /// none and that does not matter.
+    fn field_to_look_in<'a>(
         &'a self,
         options: &Options<'_>,
         name: &'a str,
@@ -132,8 +132,11 @@ impl Building<'_> {
                 Err(unfit(format!("failed to find {kind} field [{name}]")))
             };
         };
-        let is_refused = is_polygon && field.runtime.is_some();
-        if field.field_type != FieldType::Point || is_refused {
+        let is_known = match field.kind {
+            Kind::GeoPoint => !is_polygon || field.runtime.is_none(),
+            kind => kind == Kind::GeoShape && !is_polygon,
+        };
+        if !is_known {
             return Err(unfit(match is_polygon {
                 true => format!("field [{name}] is not a geo_point field"),
                 false => format!(
@@ -158,6 +161,7 @@ impl Building<'_> {
         text: String,
     ) -> Result<Box<dyn Query>> {
         let query: Box<dyn Query> = match field {
+            Some(field) if field.field_type == FieldType::Shape => self.shapes_in(field, area, text)?,
             Some(field) => match self.computed(&field.name) {
                 Some(computed) => self.computed_in(computed, area, Wanted::Any),
                 None => {
@@ -204,7 +208,7 @@ impl Building<'_> {
         } else if let Some((what, value)) = off_the_earth(centre) {
             return Err(not_validated("geo_distance", &[(format!("center point {what}"), value)]));
         }
-        let field = self.field_of_points(&options, name)?;
+        let field = self.field_to_look_in(&options, name)?;
         let text = format!("{name}:{:?},{:?} +/- {metres:?} meters", centre.lat, centre.lon);
         self.within(&options, field, Area::circle(centre, metres), text)
     }
@@ -249,7 +253,7 @@ impl Building<'_> {
                 (Point::new(bottom, left), Point::new(top, right))
             }
         };
-        let field = self.field_of_points(&options, name)?;
+        let field = self.field_to_look_in(&options, name)?;
         let area = Area::rectangle(south_west, north_east);
         let text = blocks_text(name, &area);
         self.within(&options, field, area, text)
@@ -296,7 +300,7 @@ impl Building<'_> {
                 }
             }
         }
-        let field = self.field_of_points(&options, name)?;
+        let field = self.field_to_look_in(&options, name)?;
         // A query may have a hundred thousand of them.
         let shown = points.iter().take(100).map(|point| format!("[{:?}, {:?}] ", point.lat, point.lon));
         let text = format!("{name}:Polygon{}", shown.collect::<String>().trim_end());
@@ -334,7 +338,7 @@ impl Building<'_> {
             GridError::Unreadable(why) => illegal(why),
             GridError::Unknown(why) => failed_to_create(why),
         })?;
-        let field = self.field_of_points(&options, name)?;
+        let field = self.field_to_look_in(&options, name)?;
         let text = blocks_text(name, &area);
         self.within(&options, field, area, text)
     }

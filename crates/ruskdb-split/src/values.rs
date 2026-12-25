@@ -7,7 +7,7 @@ use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
 use ruskdb_common::{FieldType, Kind, java_text};
 use ruskdb_dates::{DateFormat, to_millis, to_nanos};
-use ruskdb_geo::{Point, Rules, read_point};
+use ruskdb_geo::{Geometry, Place, Plane, Point, Rules, read_place, read_point};
 use serde_json::Value;
 
 use crate::ranges::Span;
@@ -54,6 +54,8 @@ pub enum Scalar {
     Binary(Vec<u8>),
     Range(Span),
     Point(Point),
+    Place(Place),
+    Shape(Box<Geometry>),
 }
 
 /// How the values of a field are read.
@@ -78,6 +80,8 @@ pub struct Reading {
     pub ends: Option<Box<Reading>>,
     /// What is taken for a point.
     pub points: Rules,
+    /// For shapes: whether outer rings go around with the clock.
+    pub turns_left: bool,
 }
 
 fn end(scalar: Scalar, inclusive: bool) -> Bound<Scalar> {
@@ -121,8 +125,26 @@ impl Reading {
                 Scalar::Range(ends.span(value)?)
             }
             FieldType::Point => Scalar::Point(read_point(value, self.points)?),
+            FieldType::Place => Scalar::Place(read_place(value, self.points.takes_height)?),
+            FieldType::Shape => Scalar::Shape(Box::new(self.shape(value)?)),
         };
         Ok(Some(scalar))
+    }
+
+    /// The map that points and shapes are on.
+    pub fn plane(&self) -> Plane {
+        if matches!(self.kind, Kind::Point | Kind::Shape) { Plane::Flat } else { Plane::Earth }
+    }
+
+    fn shape(&self, value: &Value) -> Result<Geometry, String> {
+        let rules = ruskdb_geo::Reading { closes: self.coerce, turns_left: self.turns_left };
+        let shape = rules.value(value)?;
+        if !self.points.takes_height
+            && let Some(height) = shape.height()
+        {
+            return Err(format!("found Z value [{height:?}] but [ignore_z_value] parameter is [false]"));
+        }
+        shape.settled(self.plane(), self.turns_left)
     }
 
     fn date(&self, value: &Value) -> Result<i128, String> {
@@ -498,6 +520,7 @@ mod tests {
             lenient: false,
             ends: None,
             points: Rules::default(),
+            turns_left: false,
         }
     }
 

@@ -1,5 +1,8 @@
 //! Work on shapes, which may have very many edges close to each other.
 
+use std::fmt::Display;
+
+use ruskdb_common::Problem;
 use ruskdb_geo::{Stopped, Toll};
 
 use crate::query::mishap::Mishap;
@@ -16,6 +19,12 @@ pub(crate) struct Effort {
 impl Effort {
     pub fn new(mishap: &Mishap) -> Self {
         Self { pace: Pace::new(), mishap: mishap.clone() }
+    }
+
+    /// Ends the work, as something could not be read.
+    #[cold]
+    pub fn fail(&self, why: impl Display) {
+        self.mishap.set(Problem::new(500, "exception", why.to_string()));
     }
 
     /// Whether the work is to end. To be called before each step.

@@ -7,9 +7,11 @@
 
 use super::path::{Edge, Path};
 use super::place::{Frame, Meeting, Place};
+use super::plane::Plane;
 use super::round::Round;
 use super::tree::{Stopped, Toll, Tree};
 use crate::Lies;
+use crate::area::Block;
 
 type Maybe = Result<bool, Stopped>;
 
@@ -329,6 +331,20 @@ impl Figure {
         self.tree.frame()
     }
 
+    /// Boxes on the earth.
+    pub(crate) fn of_blocks(blocks: &[Block]) -> Self {
+        let part = |block: &Block| {
+            let Frame { low, high } = Plane::Earth.frame(block);
+            let corners = [low, Place::new(high.x, low.y), high, Place::new(low.x, high.y), low];
+            match (low.x == high.x, low.y == high.y) {
+                (true, true) => Part::Place(low),
+                (false, false) => Part::Region(Region::new(Path::new(corners.to_vec()), Vec::new())),
+                _ => Part::Line(Path::new(vec![low, high])),
+            }
+        };
+        Self::new(blocks.iter().map(part).collect())
+    }
+
     /// What it lies in: one frame, or a few where there is much between them.
     pub(crate) fn frames(&self) -> Vec<Frame> {
         const MOST: usize = 4;
@@ -359,6 +375,11 @@ impl Figure {
             each = apart;
         }
         frames
+    }
+
+    /// One of its places.
+    pub fn first(&self) -> Option<Place> {
+        self.parts.first().and_then(Part::first)
     }
 
     pub fn is_nothing(&self) -> bool {

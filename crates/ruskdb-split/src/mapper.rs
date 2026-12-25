@@ -11,7 +11,7 @@ use ruskdb_common::{
     Result, Routing, SourceFilter, TIMESTAMP, java_text, mapping_error, settle_runtime,
 };
 use ruskdb_dates::{DateError, DateFormat};
-use ruskdb_geo::Rules;
+use ruskdb_geo::{Rules, turns_left};
 use serde_json::{Map, Value};
 use tantivy::schema::{
     BytesOptions, DateOptions, DateTimePrecision, FAST, Field, INDEXED, IndexRecordOption, IpAddrOptions,
@@ -30,6 +30,7 @@ use crate::numbers::{IGNORED_FIELD, PLACE_FIELD, ROUTING_FIELD};
 use crate::runtime::{Definition, FieldScript, RuntimeField, calculation, define};
 use crate::scripted::Calculated;
 use crate::series::{self, Series, dimension_keys};
+use crate::shapes;
 use crate::values::{DATE_FORMAT, DATE_NANOS_FORMAT, Reading, Scalar};
 use crate::vectors::VectorField;
 
@@ -59,9 +60,14 @@ pub struct MappedField {
     /// The name of the field that adds the values: another's, if shared.
     pub stored_as: String,
     /// For ranges: the column of the upper ends. `field` has the lower ones.
+    /// For shapes, of which `field` has the south-western corners, that of
+    /// the north-eastern ones.
     pub(crate) upper: Option<Field>,
-    /// For points: the cells they lie in, by which they are looked up.
+    /// For points and shapes: the cells they lie in, by which they are looked
+    /// up.
     pub cells: Option<Field>,
+    /// The column of shapes.
+    pub(crate) shapes: Option<Field>,
     /// Whether its values can be looked up.
     pub indexed: bool,
     /// Whether each document's values can be read from a column.
@@ -130,6 +136,7 @@ impl MappedField {
             field: nowhere,
             upper: None,
             cells: None,
+            shapes: None,
             stored_as: name.to_string(),
             indexed: false,
             fast: true,
@@ -172,6 +179,7 @@ impl MappedField {
             stored_as: name.to_owned(),
             upper: None,
             cells: None,
+            shapes: None,
             indexed: false,
             fast: true,
             kept: false,
@@ -219,6 +227,9 @@ impl MappedField {
             }
             _ => self.reading.read(value)?,
         };
+        if let Some(Scalar::Shape(shape)) = &taken {
+            shapes::is_left_out(self.kind, shape)?;
+        }
         let Some(Scalar::Text(text)) = taken else { return Ok(taken) };
         if self.is_too_long(&text) {
             return Err("longer than [ignore_above]".into());
@@ -383,7 +394,7 @@ pub(crate) fn reading(config: &IndexConfig, name: &str, mapping: &FieldMapping) 
         (Kind::ScaledFloat, None) => return Err(Error::invalid("Field [scaling_factor] is required")),
         _ => 1.0,
     };
-    let coerce = flag(config, mapping, "coerce", true);
+    let coerce = flag(config, mapping, "coerce", field_type != FieldType::Shape);
     let ends = mapping.kind.ends().and_then(|kind| {
         let (field_type, format) = (kind.field_type()?, format.clone());
         Some(Box::new(Reading {
@@ -397,6 +408,7 @@ pub(crate) fn reading(config: &IndexConfig, name: &str, mapping: &FieldMapping) 
             format,
             ends: None,
             points: Rules::default(),
+            turns_left: false,
         }))
     });
     let points = Rules {
@@ -410,6 +422,7 @@ pub(crate) fn reading(config: &IndexConfig, name: &str, mapping: &FieldMapping) 
         coerce,
         ends,
         points,
+        turns_left: mapping.text("orientation").is_some_and(|name| turns_left(name) == Ok(true)),
         scaling_factor,
         lenient: !grows,
         date_unit: (!grows).then(|| {
@@ -517,8 +530,14 @@ impl Fields<'_> {
             self.shared.entry(key).or_insert(self.fields.len());
         }
         let is_series = self.config.mode() == IndexMode::TimeSeries;
-        let upper = (field_type == FieldType::Range).then(|| self.column_of_ends(&upper_ends(name), mapping));
-        let cells = (field_type == FieldType::Point && indexed)
+        let upper = match field_type {
+            FieldType::Range => Some(self.column_of_ends(&upper_ends(name), mapping)),
+            FieldType::Shape => Some(self.builder.add_i64_field(&upper_ends(name), places(indexed || fast))),
+            _ => None,
+        };
+        let shapes = (field_type == FieldType::Shape && (indexed || fast))
+            .then(|| self.builder.add_bytes_field(&shapes_of(name), BytesOptions::default().set_fast()));
+        let cells = (field_type.is_geometry() && indexed)
             .then(|| self.builder.add_u64_field(&cells(name), NumericOptions::default().set_indexed()));
         let above = || setting(self.config, "ignore_above");
         let limit = mapping.options.get("ignore_above").cloned().or_else(above);
@@ -543,6 +562,7 @@ impl Fields<'_> {
             stored_as,
             upper,
             cells,
+            shapes,
             indexed,
             fast,
             kept: !fast && (indexed || mapping.flag("store", false)),
@@ -700,10 +720,9 @@ impl Fields<'_> {
                 self.builder.add_bytes_field(name, if fast { options.set_fast() } else { options })
             }
             FieldType::Range => self.column_of_ends(name, mapping),
-            // The cells only tell which points to look at.
-            FieldType::Point => {
-                let options = NumericOptions::default();
-                self.builder.add_i64_field(name, if indexed || fast { options | FAST } else { options })
+            // The cells only tell which of them to look at.
+            FieldType::Point | FieldType::Place | FieldType::Shape => {
+                self.builder.add_i64_field(name, places(indexed || fast))
             }
         })
     }
@@ -729,6 +748,18 @@ impl Fields<'_> {
 /// can be called so, as none has an empty part in its name.
 pub fn upper_ends(name: &str) -> String {
     format!("{name}..to")
+}
+
+/// The column of the shapes in the field `name`. Those that are no more than
+/// a place are not in it.
+pub fn shapes_of(name: &str) -> String {
+    format!("{name}..shape")
+}
+
+/// How places are held.
+fn places(in_column: bool) -> NumericOptions {
+    let options = NumericOptions::default();
+    if in_column { options | FAST } else { options }
 }
 
 /// The field with the cells that the points in the field `name` lie in.

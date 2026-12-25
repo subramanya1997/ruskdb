@@ -21,6 +21,7 @@ mod runtime;
 mod scratch;
 mod scripted;
 mod series;
+mod shapes;
 mod synthetic;
 mod tokens;
 mod values;
@@ -38,7 +39,9 @@ pub use flattened::{Keyed, column_and_key, value_range, without_keys};
 pub use grow::{complete_lengths, widest_schema};
 pub use left_out::{LeftOut, returns_as_written};
 pub use local::{SplitCache, SplitCacheStats};
-pub use mapper::{DocMapper, ID_FIELD, MappedField, SOURCE_FIELD, SystemFields, upper_ends, without_words};
+pub use mapper::{
+    DocMapper, ID_FIELD, MappedField, SOURCE_FIELD, SystemFields, shapes_of, upper_ends, without_words,
+};
 pub use numbers::{
     DocNumbers, IGNORED_FIELD, Names, PLACE_FIELD, ROUTING_FIELD, SegmentNumbers, SegmentTable, SplitNumbers,
     Versions,

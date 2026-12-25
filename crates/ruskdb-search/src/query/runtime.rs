@@ -207,7 +207,9 @@ fn written(value: &Scalar) -> String {
         Scalar::Boolean(flag) => flag.to_string(),
         Scalar::Date(nanos) => nanos.div_euclid(1_000_000).to_string(),
         Scalar::Ip(ip) => ruskdb_split::ip_text(*ip),
-        Scalar::Binary(_) | Scalar::Point(_) | Scalar::Range(_) => String::new(),
+        Scalar::Binary(_) | Scalar::Point(_) | Scalar::Place(_) | Scalar::Shape(_) | Scalar::Range(_) => {
+            String::new()
+        }
     }
 }
 

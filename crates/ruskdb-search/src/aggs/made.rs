@@ -210,7 +210,7 @@ fn record(writer: &mut ColumnarWriter, doc: DocId, value: &Scalar, making: &Maki
         Scalar::Ip(address) => writer.record_ip_addr(doc, NAME, *address),
         Scalar::Point(point) => writer.record_numerical(doc, NAME, point.held()),
         // Nothing that is made is any of these.
-        Scalar::Binary(_) | Scalar::Range(_) => {}
+        Scalar::Binary(_) | Scalar::Range(_) | Scalar::Place(_) | Scalar::Shape(_) => {}
     }
 }
 

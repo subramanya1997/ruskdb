@@ -3,7 +3,7 @@
 //! Longitudes may go on beyond the date line. What lies across it is cut in
 //! two there, so that all else can take the earth for a flat map.
 
-use super::geometry::{Geometry, Position, Rings};
+use super::geometry::{Geometry, Kind, Position, Rings};
 use super::path::Path;
 use super::place::{Meeting, Place, side};
 use super::plane::Plane;
@@ -13,9 +13,6 @@ use crate::{Lies, Point};
 
 /// How often lines may go around the earth.
 const MOST_TURNS: f64 = 10.0;
-
-/// Steps that looking for edges that cross each other may take.
-const MOST_WORK: u64 = 100_000_000;
 
 fn invalid(what: &str, value: f64, most: f64) -> String {
     format!("invalid {what} {value:?}; must be between -{most:?} and {most:?}")
@@ -112,17 +109,15 @@ impl Geometry {
     }
 
     /// Why a document cannot have it, if it has polygons whose edges cross
-    /// each other, or none that are around anything.
-    pub fn check(&self) -> Result<(), String> {
-        let mut budget = Budget(MOST_WORK);
-        self.check_regions(&mut budget)
-    }
-
-    fn check_regions(&self, budget: &mut Budget) -> Result<(), String> {
+    /// each other, or none that are around anything. Nothing is left of the
+    /// budget if it was too small to find out.
+    pub fn check(&self, budget: &mut Budget) -> Result<(), String> {
         match self {
+            Self::Nothing(Kind::Line) => Err("at least 2 line points required".into()),
+            Self::Nothing(Kind::Polygon) => Err("at least 4 polygon points required".into()),
             Self::Polygon(rings) => check_region(rings, budget),
             Self::MultiPolygon(regions) => regions.iter().try_for_each(|rings| check_region(rings, budget)),
-            Self::Collection(shapes) => shapes.iter().try_for_each(|shape| shape.check_regions(budget)),
+            Self::Collection(shapes) => shapes.iter().try_for_each(|shape| shape.check(budget)),
             _ => Ok(()),
         }
     }
@@ -540,7 +535,7 @@ mod tests {
 
     #[test]
     fn documents_have_no_edges_that_cross() {
-        let check = |text: &str| read(text).check();
+        let check = |text: &str| read(text).check(&mut Budget(1_000_000));
         for fine in [
             "POLYGON ((0 0, 9 0, 9 9, 0 9, 0 0), (1 1, 1 3, 3 3, 3 1, 1 1))",
             // Holes may touch the ring around them, and each other.

@@ -29,8 +29,9 @@ pub struct Budget(pub u64);
 
 impl Toll for Budget {
     fn pay(&mut self, steps: u32) -> Result<(), Stopped> {
-        self.0 = self.0.checked_sub(steps.into()).ok_or(Stopped)?;
-        Ok(())
+        let left = self.0.checked_sub(steps.into());
+        self.0 = left.unwrap_or(0);
+        left.map(|_| ()).ok_or(Stopped)
     }
 }
 

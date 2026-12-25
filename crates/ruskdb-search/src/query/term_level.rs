@@ -49,6 +49,8 @@ pub(super) fn scalar_term(field: Field, mapped: &MappedField, scalar: Scalar) ->
         Scalar::Range(span) => Term::from_field_i64(field, span.from as i64),
         // As are points, see `searchable`.
         Scalar::Point(point) => Term::from_field_i64(field, point.held()),
+        Scalar::Place(place) => Term::from_field_i64(field, mapped.reading().plane().hold(place)),
+        Scalar::Shape(_) => Term::from_field_i64(field, 0),
     }
 }
 

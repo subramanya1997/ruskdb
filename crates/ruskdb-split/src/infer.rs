@@ -419,7 +419,10 @@ impl Inference {
     fn makes_points(&self, path: &str, name: &str) -> bool {
         let template = self.template(path, name, "object").filter(|template| !template.is_runtime);
         let kind = template.and_then(|template| template.mapping.get("type"));
-        kind.is_some_and(|kind| fill_in(kind, name, "object") == Kind::GeoPoint.name())
+        let points = [Kind::GeoPoint, Kind::Point].map(Kind::name);
+        kind.is_some_and(|kind| {
+            fill_in(kind, name, "object").as_str().is_some_and(|kind| points.contains(&kind))
+        })
     }
 
     /// The field of vectors that a list is a value of, if it is one: because a
@@ -539,7 +542,7 @@ impl Finder<'_, '_> {
             vector = self.rules.vector(&path, key, items, as_runtime).map_err(no_field)?;
             // Otherwise only for points it matters what a list is as a whole.
             let has_points = match fields.get(key) {
-                Some(known) => known.kind == Kind::GeoPoint,
+                Some(known) => matches!(known.kind, Kind::GeoPoint | Kind::Point),
                 None => self.rules.makes_points(&path, key),
             };
             if vector.is_none() && (!has_points || items.is_empty()) {
@@ -634,7 +637,7 @@ impl Finder<'_, '_> {
         if sure || ignores_malformed(&self.rules.index, field) {
             return Ok(());
         }
-        if field.kind == Kind::GeoPoint {
+        if matches!(field.kind, Kind::GeoPoint | Kind::Point) {
             let reading = reading(&self.rules.index, path, field)?;
             return points_in(value).try_for_each(|point| {
                 let (value, read) = match point {

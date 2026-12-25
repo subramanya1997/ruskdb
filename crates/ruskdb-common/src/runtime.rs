@@ -108,6 +108,11 @@ pub(crate) fn settle_calculated(field: &mut FieldMapping, path: &str) -> Result<
     let Some(given) = options.get_mut("script") else {
         return if options.contains_key("on_script_error") { Err(illegal(NO_SCRIPT)) } else { Ok(()) };
     };
+    if field.kind == Kind::GeoShape {
+        return Err(illegal(format!(
+            "[script] of the field [{path}] of type [geo_shape] is not supported yet"
+        )));
+    }
     use Kind::{Boolean, Date, DateNanos, Double, GeoPoint, Ip, Keyword, Long};
     if !matches!(field.kind, Boolean | Date | DateNanos | Double | GeoPoint | Ip | Keyword | Long) {
         return Err(illegal(format!("Unknown parameter [script] for mapper [{path}]")));

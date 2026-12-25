@@ -50,7 +50,7 @@ pub(super) fn shingled<T>(
 /// this one: what comes with another field says nothing that field does not.
 pub(super) fn is_searched_by_pattern(field: &MappedField) -> bool {
     field.part.is_none()
-        && !matches!(field.field_type, FieldType::Binary | FieldType::Point)
+        && !(field.field_type == FieldType::Binary || field.field_type.is_geometry())
         && (field.indexed || field.fast)
 }
 
@@ -145,14 +145,18 @@ impl Building<'_> {
             (FieldType::Point, "range") if is_computed => Err(failed_to_create(format!(
                 "Runtime field [{name}] of type [geo_point] does not support range queries"
             ))),
-            (FieldType::Point, clause) if is_computed || clause == "term" => Err(failed_to_create(format!(
-                "Geometry fields do not support exact searching, use dedicated geometry queries instead: \
+            (kind, clause) if kind.is_geometry() && (is_computed || clause == "term") => {
+                Err(failed_to_create(format!(
+                    "Geometry fields do not support exact searching, use dedicated geometry queries instead: \
                  [{name}]"
-            ))),
-            (FieldType::Binary | FieldType::Point, clause) => Err(failed_to_create(format!(
-                "Field [{name}] of type [{}] does not support {clause} queries",
-                self.type_name(name)
-            ))),
+                )))
+            }
+            (kind, clause) if kind == FieldType::Binary || kind.is_geometry() => {
+                Err(failed_to_create(format!(
+                    "Field [{name}] of type [{}] does not support {clause} queries",
+                    self.type_name(name)
+                )))
+            }
             _ => Ok(()),
         }
     }

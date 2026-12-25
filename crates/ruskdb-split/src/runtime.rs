@@ -90,7 +90,7 @@ fn reading(name: &str, options: &Map<String, Value>) -> Result<Reading> {
     let kind = text("type").unwrap_or_default();
     let not_yet = || Error::invalid(format!("runtime field [{name}]: type [{kind}] is not supported yet"));
     let known = Kind::parse(kind).ok_or_else(not_yet)?;
-    let field_type = known.field_type().ok_or_else(not_yet)?;
+    let field_type = known.field_type().filter(|_| known != Kind::GeoShape).ok_or_else(not_yet)?;
     let pattern = text("format").unwrap_or(DATE_FORMAT);
     let format = DateFormat::parse_pattern(pattern).map_err(|why| {
         let why = why.to_string();
@@ -119,5 +119,6 @@ fn reading(name: &str, options: &Map<String, Value>) -> Result<Reading> {
         lenient: false,
         ends: None,
         points: Rules::default(),
+        turns_left: false,
     })
 }

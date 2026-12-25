@@ -159,6 +159,7 @@ impl Held {
                 FieldType::Binary => Held::Bytes,
                 FieldType::Range => Held::Span,
                 FieldType::Point => Held::Point,
+                FieldType::Place | FieldType::Shape => return None,
             },
         })
     }
@@ -327,17 +328,14 @@ impl Key {
         }
         let (by, native, kind) = match mapper.holder(&key.field) {
             Some((field, column)) => {
+                if let Some(reason) = unsorted(field).filter(|_| field.fast) {
+                    return Err(illegal(reason));
+                }
                 let held = Held::of(field).filter(|_| field.fast);
                 let held = held.ok_or_else(|| no_column(mapper, index, &key.field))?;
                 if held == Held::Span {
                     let reason = format!("Sorting by range field [{}] is not supported", key.field);
                     return Err(illegal(reason));
-                }
-                if held == Held::Point {
-                    let kinds = if field.runtime.is_some() { "geo_point" } else { "geo_point or point" };
-                    return Err(illegal(format!(
-                        "can't sort on {kinds} field without using specific sorting feature, like geo_distance"
-                    )));
                 }
                 if held == Held::Bytes {
                     let kind = field.kind.name();
@@ -751,6 +749,18 @@ pub(crate) fn no_fielddata(name: &str) -> String {
     format!("[fielddata] on the text field [{name}] is not supported yet; use a keyword field instead")
 }
 
+/// Why nobody sorts by where something is.
+fn unsorted(field: &MappedField) -> Option<String> {
+    let (kinds, how) = match field.kind {
+        Kind::GeoPoint if field.runtime.is_some() => ("geo_point", "geo_distance"),
+        Kind::GeoPoint | Kind::Point => ("geo_point or point", "geo_distance"),
+        Kind::GeoShape => ("geo_shape", "geo_distance"),
+        Kind::Shape => ("shape", "cartesian_distance"),
+        _ => return None,
+    };
+    Some(format!("can't sort on {kinds} field without using specific sorting feature, like {how}"))
+}
+
 /// The error for a field whose values cannot be read document by document.
 pub(crate) fn no_column(mapper: &DocMapper, index: &str, name: &str) -> Error {
     let holder = mapper.holder(name).map(|(field, _)| field);
@@ -760,6 +770,12 @@ pub(crate) fn no_column(mapper: &DocMapper, index: &str, name: &str) -> Error {
         _ if kind == "match_only_text" => format!("{kind} fields do not support sorting and aggregations"),
         _ if kind == "search_as_you_type" => {
             format!("Fielddata is not supported on field [{name}] of type [{kind}]")
+        }
+        Some((_, FieldType::Place)) if holder.is_some_and(|field| field.fast) => {
+            "scripts and term aggs are not supported by point doc values".into()
+        }
+        Some((_, FieldType::Shape)) if holder.is_some_and(|field| field.fast) => {
+            "scripts and term aggs are not supported by geo_shape or shape doc values".into()
         }
         Some((_, FieldType::Text)) => format!(
             "Fielddata is disabled on [{name}] in [{index}]. Text fields cannot be sorted or aggregated on; use a \

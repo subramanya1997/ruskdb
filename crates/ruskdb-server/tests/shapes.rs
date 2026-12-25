@@ -179,3 +179,229 @@ async fn shapes_are_taken_from_documents() {
         assert!(status == wanted && answer.to_string().contains(reason), "{from}: {answer}");
     }
 }
+
+/// The same shapes on the earth and on a flat map, each held in all ways there
+/// are.
+async fn shapes() -> Api {
+    let api = Api::new();
+    let ways = |kind: &str| {
+        json!({
+            "type": "object", "properties": {
+                "all": { "type": kind },
+                "bare": { "type": kind, "doc_values": false },
+                "col": { "type": kind, "index": false }
+            }
+        })
+    };
+    let properties = json!({ "geo": ways("geo_shape"), "flat": ways("shape") });
+    api.ok("PUT", "/s", json!({ "mappings": { "properties": properties } })).await;
+    let square = "(0 0, 10 0, 10 10, 0 10, 0 0)";
+    for (id, shape) in [
+        ("box", json!(format!("POLYGON ({square})"))),
+        ("hole", json!(format!("POLYGON ({square}, (2 2, 2 8, 8 8, 8 2, 2 2))"))),
+        ("next", json!("BBOX (10, 20, 10, 0)")),
+        ("line", json!("LINESTRING (1 1, 9 9)")),
+        ("pin", json!("POINT (5 5)")),
+        ("edge", json!("POINT (0 5)")),
+        ("two", json!(["POINT (5 5)", "POLYGON ((40 40, 41 40, 41 41, 40 40))"])),
+        ("far", json!({ "type": "MultiPoint", "coordinates": [[60, 60], [61, 61]] })),
+        ("none", json!([])),
+    ] {
+        let ways = json!({ "all": shape, "bare": shape, "col": shape });
+        api.ok("PUT", &format!("/s/_doc/{id}?refresh"), json!({ "geo": ways, "flat": ways })).await;
+    }
+    api
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shapes_lie_to_shapes() {
+    let api = shapes().await;
+    let circle = |radius: &str| json!({ "type": "circle", "coordinates": [5, 5], "radius": radius });
+    for (shape, found) in [
+        (
+            json!("BBOX (0, 10, 10, 0)"),
+            ["box edge hole line next pin two", "far", "box edge hole line pin", ""],
+        ),
+        (
+            json!("POLYGON ((-1 -1, 11 -1, 11 11, -1 11, -1 -1), (3 3, 3 7, 7 7, 7 3, 3 3))"),
+            ["box edge hole line next", "far pin two", "edge hole", ""],
+        ),
+        (json!("BBOX (3, 4, 4, 3)"), ["box line", "edge far hole next pin two", "", "box"]),
+        (json!("POINT (0 5)"), ["box edge hole", "far line next pin two", "edge", "box edge hole"]),
+        (json!("MULTIPOINT (1 5, 9 9)"), ["box hole line", "edge far next pin two", "", "box hole"]),
+        (json!("LINESTRING (0 1, 0 2)"), ["box hole", "edge far line next pin two", "", ""]),
+        (
+            json!("GEOMETRYCOLLECTION (POINT (60 60), BBOX (4, 6, 6, 4))"),
+            ["box far line pin two", "edge hole next", "pin", ""],
+        ),
+        (circle("0.5"), ["box line pin two", "edge far hole next", "pin", "box"]),
+        (json!("POINT EMPTY"), ["", "", "", ""]),
+    ] {
+        for (kind, clause) in [("geo", "geo_shape"), ("flat", "shape")] {
+            for (way, (relation, wanted)) in ["all", "bare", "col"]
+                .iter()
+                .flat_map(|way| RELATIONS.iter().zip(found).map(move |r| (way, r)))
+            {
+                let mut shape = shape.clone();
+                if kind == "geo" && shape.is_object() {
+                    shape = circle("60km");
+                }
+                let name = format!("{kind}.{way}");
+                let query = json!({ clause: { &name: { "shape": shape, "relation": relation } } });
+                let (status, answer) = api.call("POST", "/s/_search", json!({ "query": query })).await;
+                // On the earth nothing is asked to be within a line.
+                if kind == "geo" && *relation == "within" && shape.to_string().contains("LINE") {
+                    assert!(answer.to_string().contains("found an unsupported shape Line"), "{answer}");
+                } else {
+                    assert!(status == 200 && ids(&answer) == wanted, "{query}: {answer}");
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn other_clauses_find_shapes_on_the_earth() {
+    let api = shapes().await;
+    let distance =
+        |distance: &str, name: &str, at: Value| json!({ "geo_distance": { "distance": distance, name: at } });
+    let sides = |name: &str, top: i32, left: i32, bottom: i32, right: i32| {
+        let sides = json!({ "top": top, "left": left, "bottom": bottom, "right": right });
+        json!({ "geo_bounding_box": { name: sides } })
+    };
+    for way in ["all", "bare", "col"] {
+        let name = &format!("geo.{way}");
+        for (query, wanted) in [
+            (distance("600km", name, json!([14, 5])), "box hole next"),
+            (distance("100km", name, json!([5, 5])), "box line pin two"),
+            (sides(name, 61, 59, 40, 60), "far"),
+            // Across the date line.
+            (sides(name, 6, 175, 4, 1), "box edge hole"),
+            (json!({ "geo_grid": { name: { "geotile": "3/4/3" } } }), "box edge hole line next pin two"),
+            (json!({ "exists": { "field": name } }), "box edge far hole line next pin two"),
+            (json!({ "bool": { "must_not": { "exists": { "field": name } } } }), "none"),
+        ] {
+            let answer = api.ok("POST", "/s/_search", json!({ "query": query })).await;
+            assert_eq!(ids(&answer), wanted, "{query}");
+        }
+    }
+    let triangle = json!([[0, 0], [1, 0], [1, 1]]);
+    let point = json!({ "shape": "POINT (1 2)" });
+    for (query, reason) in [
+        (json!({ "geo_polygon": { "geo.all": { "points": triangle } } }), "is not a geo_point field"),
+        (
+            distance("1km", "flat.all", json!([1, 2])),
+            "Field [flat.all] is of unsupported type [shape] for [geo_distance] query",
+        ),
+        (json!({ "geo_shape": { "flat.all": point } }), "unsupported type [shape] for [geo_shape] query"),
+        (json!({ "shape": { "geo.all": point } }), "unsupported type [geo_shape] for [shape] query"),
+        (json!({ "term": { "geo.all": "POINT (1 2)" } }), "Geometry fields do not support exact searching"),
+        (json!({ "range": { "flat.all": { "gte": 1 } } }), "of type [shape] does not support range queries"),
+        (json!({ "match": { "geo.all": "a" } }), "of type [geo_shape] does not support match queries"),
+    ] {
+        let (status, answer) = api.call("POST", "/s/_search", json!({ "query": query.clone() })).await;
+        assert!(status == 400 && answer.to_string().contains(reason), "{query}: {answer}");
+    }
+    for (more, reason) in [
+        (json!({ "sort": ["geo.all"] }), "geo_shape"),
+        (
+            json!({ "aggs": { "a": { "terms": { "field": "geo.all" } } } }),
+            "not supported for aggregation [terms]",
+        ),
+        (json!({ "docvalue_fields": ["flat.all"] }), "not supported by geo_shape or shape doc values"),
+        (json!({ "script_fields": { "a": { "script": "doc['geo.all'].size()" } } }), "cannot be read"),
+    ] {
+        let (status, answer) = api.call("POST", "/s/_search", more.clone()).await;
+        assert!(status == 400 && answer.to_string().contains(reason), "{more}: {answer}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn places_on_a_flat_map_lie_to_shapes() {
+    let api = Api::new();
+    let properties = json!({
+        "all": { "type": "point" }, "bare": { "type": "point", "doc_values": false },
+        "col": { "type": "point", "index": false }, "or": { "type": "point", "null_value": "1000,1000" }
+    });
+    api.ok("PUT", "/f", json!({ "mappings": { "properties": properties } })).await;
+    for (id, places) in [
+        ("a", json!({ "x": 500, "y": 5 })),
+        ("b", json!("POINT (500 5)")),
+        ("c", json!([[500, 5], "-2e9, 7"])),
+        ("d", json!([0.5, -300])),
+    ] {
+        let document = json!({ "all": places, "bare": places, "col": places, "or": null });
+        api.ok("PUT", &format!("/f/_doc/{id}?refresh"), document).await;
+    }
+    for (shape, found) in [
+        (json!("BBOX (400, 600, 10, 0)"), ["a b c", "d", "a b", ""]),
+        (json!("POINT (500 5)"), ["a b c", "d", "a b", "a b c"]),
+        (json!("LINESTRING (0 0, 1000 10)"), ["a b c", "d", "a b", ""]),
+        (json!("CIRCLE (0 -300 0.5)"), ["d", "a b c", "d", ""]),
+        (json!("MULTIPOINT (500 5, -2000000000 7)"), ["a b c", "d", "a b c", "c"]),
+    ] {
+        for name in ["all", "bare", "col"] {
+            for (relation, wanted) in RELATIONS.iter().zip(found) {
+                let query = json!({ "shape": { name: { "shape": shape, "relation": relation } } });
+                let answer = api.ok("POST", "/f/_search", json!({ "query": query })).await;
+                assert_eq!(ids(&answer), wanted, "{query}");
+            }
+        }
+    }
+    let query = json!({ "shape": { "or": { "shape": "POINT (1000 1000)" } } });
+    assert_eq!(ids(&api.ok("POST", "/f/_search", json!({ "query": query })).await), "a b c d");
+    for (shape, reason) in [
+        ("POINT EMPTY", "geometries must not be empty"),
+        ("BBOX (179, -179, 1, 0)", "minX must be lower than maxX, got 179.0 > -179.0"),
+    ] {
+        let query = json!({ "shape": { "all": { "shape": shape } } });
+        let (status, answer) = api.call("POST", "/f/_search", json!({ "query": query })).await;
+        assert!(status == 400 && answer.to_string().contains(reason), "{shape}: {answer}");
+    }
+    let bad = json!({ "all": { "x": 1e39, "y": 0 } });
+    let (status, answer) = api.call("PUT", "/f/_doc/e", bad).await;
+    assert!(status == 400 && answer.to_string().contains("invalid value 1e39"), "{answer}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shapes_are_shown_as_asked() {
+    let api = Api::new();
+    let properties = json!({
+        "g": { "type": "geo_shape", "store": true, "ignore_malformed": true },
+        "s": { "type": "shape", "ignore_malformed": true }, "x": { "type": "point" }
+    });
+    api.ok("PUT", "/w", json!({ "mappings": { "properties": properties } })).await;
+    let across = "LINESTRING (170 0, 190 10)";
+    let crossed = "POLYGON ((0 0, 9 9, 9 0, 0 9, 0 0))";
+    let documents = [
+        json!({ "g": across, "s": across, "x": "1,2" }),
+        json!({ "g": crossed, "s": crossed, "x": [3, 4, 5] }),
+        json!({ "g": "BBOX (1, 2, 4, 3)", "s": "POINT EMPTY" }),
+    ];
+    for (id, document) in documents.iter().enumerate() {
+        api.ok("PUT", &format!("/w/_doc/{id}?refresh"), document.clone()).await;
+    }
+    let shown = async |id: usize, format: &str| {
+        let fields = ["g", "s", "x"].map(|field| json!({ "field": field, "format": format }));
+        let query = json!({ "ids": { "values": [id.to_string()] } });
+        let answer = api.ok("POST", "/w/_search", json!({ "query": query, "fields": fields })).await;
+        let hit = &answer["hits"]["hits"][0];
+        (hit["fields"].clone(), hit["_ignored"].clone())
+    };
+    // On the earth it is cut in two, and what is left out is not shown.
+    let halves = "MULTILINESTRING ((170.0 0.0, 180.0 5.0),(-180.0 5.0, -170.0 10.0))";
+    let given = "LINESTRING (170.0 0.0, 190.0 10.0)";
+    let wanted = json!({ "g": [halves], "s": [given], "x": ["POINT (1.0 2.0)"] });
+    assert_eq!(shown(0, "wkt").await, (wanted, Value::Null));
+    let crossed = "POLYGON ((0.0 0.0, 9.0 9.0, 9.0 0.0, 0.0 9.0, 0.0 0.0))";
+    let wanted = json!({ "s": [crossed], "x": ["POINT (3.0 4.0)"] });
+    assert_eq!(shown(1, "wkt").await, (wanted, json!(["g", "s"])));
+    let wanted = json!({
+        "g": [{ "type": "Envelope", "coordinates": [[1.0, 4.0], [2.0, 3.0]] }],
+        "s": [{ "type": "Point", "coordinates": [0.0, 0.0] }]
+    });
+    assert_eq!(shown(2, "geojson").await, (wanted, Value::Null));
+    let answer = api.ok("GET", "/w/_doc/2?stored_fields=g", json!(null)).await;
+    let stored = answer["fields"]["g"][0].as_str().unwrap();
+    assert!(stored.starts_with("ARIAAAA"), "{answer}");
+}

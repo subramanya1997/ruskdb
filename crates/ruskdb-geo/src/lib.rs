@@ -19,10 +19,10 @@ pub use geohash::{geohash, geohash_corners, geohash_number, letters_for, name_of
 pub use grid::{GridError, geohash_block, tile_block, tile_of};
 pub use point::{Point, wrapped};
 pub use polygon::Polygon;
-pub use read::{NOT_NUMBERS, Rules, is_point_list, points_in, read_point, read_unchecked};
+pub use read::{NOT_NUMBERS, Rules, is_point_list, points_in, read_place, read_point, read_unchecked};
 pub use shape::{
     Budget, Figure, Frame, Geometry, Kind as ShapeKind, Place, Plane, Position, Reading, Relation, Stopped,
-    Toll, turns_left,
+    Toll, shape_cells_around, turns_left,
 };
 pub use sieve::Sieve;
 pub use units::{metres_in, metres_of};

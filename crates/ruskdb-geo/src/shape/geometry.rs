@@ -81,6 +81,12 @@ impl Kind {
     }
 }
 
+impl From<Place> for Geometry {
+    fn from(Place { x, y }: Place) -> Self {
+        Self::Point(Position { x, y, z: f64::NAN })
+    }
+}
+
 impl Geometry {
     pub fn kind(&self) -> Kind {
         match self {
@@ -100,6 +106,31 @@ impl Geometry {
     /// Whether `is` is true of it, or of something in it.
     pub fn any(&self, is: &impl Fn(&Self) -> bool) -> bool {
         is(self) || matches!(self, Self::Collection(all) if all.iter().any(|one| one.any(is)))
+    }
+
+    /// The height of one of its places, if any has one.
+    pub fn height(&self) -> Option<f64> {
+        let place = |at: &Position| (!at.z.is_nan()).then_some(at.z);
+        let line = |line: &Vec<Position>| line.iter().find_map(place);
+        match self {
+            Self::Nothing(_) | Self::Box { .. } => None,
+            Self::Point(at) | Self::Circle { centre: at, .. } => place(at),
+            Self::MultiPoint(places) | Self::Line(places) => line(places),
+            Self::MultiLine(lines) | Self::Polygon(lines) => lines.iter().find_map(line),
+            Self::MultiPolygon(all) => all.iter().flatten().find_map(line),
+            Self::Collection(all) => all.iter().find_map(Self::height),
+        }
+    }
+
+    /// The same with a place at 0, 0 for every point and box that has none.
+    /// Elasticsearch has them there in its indexes.
+    pub fn grounded(self) -> Self {
+        let zero = Position { x: 0.0, y: 0.0, z: f64::NAN };
+        match self {
+            Self::Nothing(Kind::Point | Kind::Box) => Self::Point(zero),
+            Self::Collection(all) => Self::Collection(all.into_iter().map(Self::grounded).collect()),
+            other => other,
+        }
     }
 
     /// As a query looks for it, or as an index holds it.

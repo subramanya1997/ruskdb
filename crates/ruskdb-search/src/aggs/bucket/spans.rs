@@ -232,6 +232,7 @@ mod tests {
             lenient: false,
             ends: None,
             points: Default::default(),
+            turns_left: false,
         };
         Buckets { how, ends, limits, listed: None, places: 0 }
     }

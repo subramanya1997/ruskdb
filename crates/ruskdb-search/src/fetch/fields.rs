@@ -59,10 +59,9 @@ impl FieldPlan {
                     continue;
                 }
                 let is_date = matches!(field.kind, Kind::Date | Kind::DateNanos | Kind::DateRange);
-                let is_point = field.kind == Kind::GeoPoint;
                 let format = match &asked.format {
-                    form if is_point => {
-                        let format = Format::of_points(form.as_deref(), name);
+                    form if field.field_type.is_geometry() => {
+                        let format = Format::of_shapes(form.as_deref(), name);
                         format.map_err(|why| not_fetched(name, &asked.name, why))?
                     }
                     None if is_date => Format::Date(date_format(ctx, name, field.kind)?),
@@ -125,16 +124,17 @@ impl FieldPlan {
                     }
                     continue;
                 }
-                let is_point = field.kind == Kind::GeoPoint;
-                // Sub-fields of a point have its geohash, but show what was given.
-                let of_point =
-                    || mapper.mapped(&field.source).is_some_and(|from| from.kind == Kind::GeoPoint);
-                let text = (field.sub_field && !is_point && value.is_object() && of_point())
+                let is_shape = field.field_type.is_geometry();
+                // Sub-fields of a point have its geohash, but show what was
+                // given, as do those of other shapes, which have nothing.
+                let of_shape =
+                    || mapper.mapped(&field.source).is_some_and(|from| from.field_type.is_geometry());
+                let text = (field.sub_field && !is_shape && value.is_object() && of_shape())
                     .then(|| Value::String(java_text(value)));
                 match field.taken(text.as_ref().unwrap_or(value)) {
-                    // Of points nothing is told but what was given and read.
-                    _ if is_point && value.is_null() => {}
-                    Err(_) if is_point => {}
+                    // Of shapes nothing is told but what was given and read.
+                    _ if is_shape && value.is_null() => {}
+                    Err(_) if is_shape => {}
                     Ok(Some(scalar)) => values.push(shown(field, scalar, format)),
                     Ok(None) => {}
                     Err(_) => left_out.push(value.clone()),
@@ -296,5 +296,7 @@ fn shown(field: &MappedField, scalar: Scalar, format: &Format) -> Value {
         Scalar::Binary(bytes) => base64_text(&bytes).into(),
         Scalar::Range(span) => format.show_span(span),
         Scalar::Point(point) => format.show_point(point),
+        Scalar::Place(place) => format.show_place(place),
+        Scalar::Shape(shape) => format.show_shape(&shape),
     }
 }
