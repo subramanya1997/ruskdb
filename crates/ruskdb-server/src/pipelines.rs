@@ -132,7 +132,7 @@ impl Pipelines {
                 size_text(limits.all as u64)
             )));
         }
-        let now = now_ms() as u64;
+        let now = now_ms();
         let kept = Kept { config: text, created: known.map_or(now, |known| known.created), modified: now };
         self.pipelines.insert(id.to_string(), kept);
         Ok(())
