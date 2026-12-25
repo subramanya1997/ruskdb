@@ -1,6 +1,7 @@
 //! JSON values to the values a field holds.
 
 use std::net::Ipv6Addr;
+use std::ops::Bound;
 
 use ruskdb_common::{FieldType, Kind, java_text};
 use ruskdb_dates::{DateFormat, to_millis, to_nanos};
@@ -8,6 +9,9 @@ use serde_json::Value;
 
 /// What dates are read with if a field does not say.
 pub(crate) const DATE_FORMAT: &str = "strict_date_optional_time||epoch_millis";
+
+/// The same for those that hold nanoseconds: here a time has to be whole.
+pub(crate) const DATE_NANOS_FORMAT: &str = "strict_date_optional_time_nanos||epoch_millis";
 
 /// A value as it is indexed.
 #[derive(Debug, Clone, PartialEq)]
@@ -35,6 +39,13 @@ pub struct Reading {
     /// nanoseconds, if that does not depend on the format. So it was in
     /// older indexes.
     pub date_unit: Option<i64>,
+    /// Whether a range may end beyond the whole numbers of the type. So it
+    /// was in older indexes.
+    pub any_bound: bool,
+}
+
+fn end(scalar: Scalar, inclusive: bool) -> Bound<Scalar> {
+    if inclusive { Bound::Included(scalar) } else { Bound::Excluded(scalar) }
 }
 
 impl Reading {
@@ -165,9 +176,14 @@ impl Reading {
 
     /// The value as something to look for. `None` if no document can have it.
     pub fn wanted(&self, value: &Value) -> Result<Option<Scalar>, String> {
-        let whole = matches!(self.field_type, FieldType::Long | FieldType::UnsignedLong);
-        if !whole {
-            return self.read(value);
+        match self.field_type {
+            FieldType::Long | FieldType::UnsignedLong => {}
+            // Only documents are held to `coerce`.
+            FieldType::Double => {
+                let held = self.round(self.given(value)?.as_f64());
+                return Ok(held.is_finite().then_some(Scalar::Double(held)));
+            }
+            _ => return self.read(value),
         }
         Ok(match self.nearest(value, false)? {
             Some((n, true)) if self.limits().contains(&n) => Some(self.whole(n)),
@@ -175,15 +191,20 @@ impl Reading {
         })
     }
 
+    /// A number of a query.
+    fn given(&self, value: &Value) -> Result<Given, String> {
+        match value {
+            Value::Number(n) => Some(Given::of(n)),
+            Value::String(s) => Given::parse(s.trim()),
+            _ => None,
+        }
+        .ok_or_else(|| format!("For input string: \"{}\"", java_text(value)))
+    }
+
     /// The closest whole number that is not beyond `value`, coming from
     /// above or from below, and whether it is that very number.
     fn nearest(&self, value: &Value, from_above: bool) -> Result<Option<(i128, bool)>, String> {
-        let given = match value {
-            Value::Number(n) => Given::of(n),
-            Value::String(s) => Given::parse(s.trim()).ok_or_else(|| format!("For input string: \"{s}\""))?,
-            other => return Err(format!("For input string: \"{}\"", java_text(other))),
-        };
-        Ok(match given {
+        Ok(match self.given(value)? {
             Given::Signed(n) => Some((n.into(), true)),
             Given::Unsigned(n) => Some((n.into(), true)),
             Given::Float(f) if f.is_nan() => None,
@@ -194,21 +215,60 @@ impl Reading {
         })
     }
 
-    /// The least whole number a range from `value` on contains, or with
-    /// `upper` the greatest that one up to it does. `None` if this type has
-    /// no such number.
-    pub fn whole_bound(&self, value: &Value, inclusive: bool, upper: bool) -> Result<Option<Scalar>, String> {
+    /// The end of a range at `value` as something to compare the values this
+    /// type holds with, the upper end with `upper`. `None` if none of them
+    /// can lie in the range.
+    pub fn bound(
+        &self,
+        value: &Value,
+        inclusive: bool,
+        upper: bool,
+    ) -> Result<Option<Bound<Scalar>>, String> {
+        match self.field_type {
+            FieldType::Long | FieldType::UnsignedLong => self.whole_bound(value, inclusive, upper),
+            // What is held has been rounded, what is asked for is not: from
+            // 1.234 on, a type of two decimals has 1.24 but not 1.23.
+            FieldType::Double => Ok(match (self.given(value)?.as_f64(), self.kind) {
+                // As in Java, where it is above everything else.
+                (n, _) if n.is_nan() => upper.then_some(Bound::Unbounded),
+                (n, Kind::Float | Kind::HalfFloat) => {
+                    Some(end(Scalar::Double(f64::from(n as f32)), inclusive))
+                }
+                (n, Kind::ScaledFloat) => Some(end(Scalar::Double(n + 0.0), inclusive)),
+                (n, _) => Some(end(Scalar::Double(n), inclusive)),
+            }),
+            _ => Ok(self.read(value)?.and_then(|scalar| match scalar {
+                Scalar::Ip(ip) if !inclusive && ip.to_bits() == if upper { 0 } else { u128::MAX } => None,
+                scalar => Some(end(scalar, inclusive)),
+            })),
+        }
+    }
+
+    fn whole_bound(
+        &self,
+        value: &Value,
+        inclusive: bool,
+        upper: bool,
+    ) -> Result<Option<Bound<Scalar>>, String> {
+        let limits = self.limits();
         let Some((n, exact)) = self.nearest(value, !upper)? else { return Ok(None) };
+        // The small types are asked for with a number of 32 bits.
+        let (asked, name) = match self.kind {
+            Kind::Byte | Kind::Short => (i32::MIN.into()..=i32::MAX.into(), "an integer"),
+            _ => (limits.clone(), self.article_name()),
+        };
+        if !asked.contains(&n) && !self.any_bound && self.field_type != FieldType::UnsignedLong {
+            return Err(format!("Value [{}] is out of range for {name}", java_text(value)));
+        }
         let n = match (exact && !inclusive, upper) {
-            (true, true) => n - 1,
-            (true, false) => n + 1,
+            (true, true) => n.saturating_sub(1),
+            (true, false) => n.saturating_add(1),
             (false, _) => n,
         };
-        let limits = self.limits();
         Ok(match upper {
             true if n < *limits.start() => None,
             false if n > *limits.end() => None,
-            _ => Some(self.whole(n.clamp(*limits.start(), *limits.end()))),
+            _ => Some(Bound::Included(self.whole(n.clamp(*limits.start(), *limits.end())))),
         })
     }
 
@@ -234,7 +294,9 @@ impl Reading {
         match self.kind {
             Kind::Float => f64::from(number as f32),
             Kind::HalfFloat => to_half(number as f32),
-            Kind::ScaledFloat => (number * self.scaling_factor).round() / self.scaling_factor,
+            // Held as a whole number by those that scale, which has no
+            // zero below zero.
+            Kind::ScaledFloat => (number * self.scaling_factor).round() / self.scaling_factor + 0.0,
             _ => number,
         }
     }
@@ -350,6 +412,7 @@ mod tests {
             scaling_factor: 100.0,
             format: DateFormat::parse_pattern(DATE_FORMAT).unwrap(),
             date_unit: None,
+            any_bound: false,
         }
     }
 
@@ -412,18 +475,95 @@ mod tests {
         assert_eq!(byte.wanted(&json!(5.5)), Ok(None));
         assert_eq!(byte.wanted(&json!(500)), Ok(None));
         assert!(byte.wanted(&json!("five")).is_err());
-        let bound = |value: Value, inclusive, upper| match byte.whole_bound(&value, inclusive, upper) {
-            Ok(Some(Scalar::Long(n))) => Some(n),
-            _ => None,
+        // Only documents are held to `coerce`, and nothing holds this much.
+        let strict = Reading { coerce: false, ..reading(Kind::Float) };
+        assert_eq!(strict.wanted(&json!("5")), Ok(Some(Scalar::Double(5.0))));
+        assert_eq!(strict.wanted(&json!(1e39)), Ok(None));
+    }
+
+    /// Which of `held` lie in the range with one end at `value`.
+    fn within(kind: Kind, end: &str, value: Value, held: &[f64]) -> Result<Vec<f64>, String> {
+        let (inclusive, upper) = (end.ends_with('e'), end.starts_with('l'));
+        let bound = reading(kind).bound(&value, inclusive, upper)?;
+        let number = |scalar: Scalar| match scalar {
+            Scalar::Long(n) => n as f64,
+            Scalar::UnsignedLong(n) => n as f64,
+            Scalar::Double(n) => n,
+            other => panic!("{other:?}"),
         };
-        assert_eq!(bound(json!(5), true, false), Some(5));
-        assert_eq!(bound(json!(5), false, false), Some(6));
-        assert_eq!(bound(json!(5.5), false, false), Some(6));
-        assert_eq!(bound(json!(5.5), true, true), Some(5));
-        assert_eq!(bound(json!(5), false, true), Some(4));
-        assert_eq!(bound(json!(1e300), true, true), Some(127));
-        assert_eq!(bound(json!(1e300), true, false), None);
-        assert_eq!(bound(json!(127), false, false), None);
+        let Some(bound) = bound.map(|bound| bound.map(number)) else { return Ok(Vec::new()) };
+        let range = if upper { (Bound::Unbounded, bound) } else { (bound, Bound::Unbounded) };
+        Ok(held.iter().copied().filter(|n| std::ops::RangeBounds::contains(&range, n)).collect())
+    }
+
+    #[test]
+    fn ends_of_ranges() {
+        let all = [-128.0, 5.0, 127.0];
+        for (end, value, wanted) in [
+            ("gte", json!(5), &all[1..]),
+            ("gt", json!(5), &all[2..]),
+            ("gt", json!(4.5), &all[1..]),
+            ("lte", json!(5.5), &all[..2]),
+            ("lt", json!("5"), &all[..1]),
+            ("gt", json!(127), &[]),
+            ("lt", json!(-128), &[]),
+            ("lt", json!(128), &all[..]),
+            ("gte", json!(i32::MAX), &[]),
+        ] {
+            assert_eq!(within(Kind::Byte, end, value.clone(), &all).unwrap(), wanted, "{end} {value}");
+        }
+        assert!(within(Kind::Byte, "lt", json!(1i64 << 31), &all).is_err());
+        for value in [json!(1e39), json!(-1e39), json!(u64::MAX)] {
+            for end in ["gt", "gte", "lt", "lte"] {
+                assert!(within(Kind::Long, end, value.clone(), &all).is_err(), "{end} {value}");
+            }
+        }
+        let long = Reading { any_bound: true, ..reading(Kind::Long) };
+        assert_eq!(long.bound(&json!(1e39), false, false), Ok(None));
+        assert_eq!(long.bound(&json!(1e39), true, true), Ok(Some(Bound::Included(Scalar::Long(i64::MAX)))));
+        // Numbers without a sign are not held to their limits.
+        for (end, value, found) in
+            [("gt", 1e39, false), ("lt", 1e39, true), ("lt", -1e39, false), ("gt", -1e39, true)]
+        {
+            let some = within(Kind::UnsignedLong, end, json!(value), &[5.0]).unwrap();
+            assert_eq!(!some.is_empty(), found, "{end} {value}");
+        }
+    }
+
+    #[test]
+    fn ends_of_ranges_are_not_rounded() {
+        let cents = [0.07, 0.29, 1.23, 1.24];
+        for (end, value, wanted) in [
+            ("gte", 0.07, &cents[..]),
+            ("gt", 0.07, &cents[1..]),
+            ("lt", 0.29, &cents[..1]),
+            ("gte", 1.234, &cents[3..]),
+            ("lte", 1.226, &cents[..2]),
+            ("lte", 1e300, &cents[..]),
+        ] {
+            let found = within(Kind::ScaledFloat, end, json!(value), &cents).unwrap();
+            assert_eq!(found, wanted, "{end} {value}");
+        }
+        let zero = reading(Kind::ScaledFloat).wanted(&json!(-0.0)).unwrap();
+        assert!(matches!(zero, Some(Scalar::Double(n)) if n.is_sign_positive()));
+        let half = [to_half(1.1)];
+        assert!(within(Kind::HalfFloat, "gte", json!(1.1), &half).unwrap().is_empty());
+        assert_eq!(within(Kind::HalfFloat, "lte", json!(70000), &half).unwrap(), half);
+        let float = [f64::from(1.1f32)];
+        assert_eq!(within(Kind::Float, "gte", json!(1.1), &float).unwrap(), float);
+        assert!(within(Kind::Float, "gt", json!(1.1), &float).unwrap().is_empty());
+        assert_eq!(within(Kind::Float, "lte", json!(1e39), &float).unwrap(), float);
+        assert!(within(Kind::Float, "gt", json!(1e39), &float).unwrap().is_empty());
+    }
+
+    #[test]
+    fn nothing_is_beyond_the_last_address() {
+        let ip = reading(Kind::Ip);
+        let last = json!("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff");
+        assert_eq!(ip.bound(&json!("::"), false, true), Ok(None));
+        assert_eq!(ip.bound(&last, false, false), Ok(None));
+        assert!(matches!(ip.bound(&last, true, false), Ok(Some(Bound::Included(_)))));
+        assert!(matches!(ip.bound(&json!("::"), false, false), Ok(Some(Bound::Excluded(_)))));
     }
 
     #[test]
