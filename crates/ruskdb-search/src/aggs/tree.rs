@@ -6,19 +6,21 @@ use std::time::Instant;
 
 use ruskdb_common::{Problem, Result};
 use serde_json::{Map, Value};
-use tantivy::SegmentReader;
+use tantivy::{SegmentOrdinal, SegmentReader};
 
 use super::answer::{Answer, Answers, Finishing};
 use super::block::{Budget, Collector, Subs};
 use super::bucket::significant::Wanted;
 use super::meter::Meters;
-use super::options::{Options, closest, refused, token, unparsable};
+use super::options::{Options, closest, not_yet, refused, token, unparsable};
 use super::partial::Partial;
 use super::pipeline::Pipeline;
 use super::script::Scripted;
 use super::source::{Binding, Shape};
 use crate::leaf::SplitStats;
+use crate::nested::levels::OpenLevel;
 use crate::request::SearchRequest;
+use crate::service::QueryContext;
 
 /// Levels of aggregations inside each other.
 const MAX_DEPTH: usize = 32;
@@ -55,6 +57,28 @@ pub(crate) struct Segment<'a> {
     pub alone: bool,
     pub budget: &'a Arc<Budget>,
     pub meters: Option<&'a Arc<Meters>>,
+    /// The one with the documents, if this has nested objects of theirs.
+    pub documents: Option<&'a Segment<'a>>,
+}
+
+impl<'a> Segment<'a> {
+    pub fn documents<'b>(&'b self) -> &'b Segment<'a>
+    where
+        'a: 'b,
+    {
+        self.documents.unwrap_or(self)
+    }
+}
+
+/// What the aggregations inside of one look at.
+pub(crate) enum Inside {
+    /// The same as this one.
+    Same,
+    Documents,
+    /// The nested objects in a segment of their level.
+    Objects(Arc<OpenLevel>, SegmentOrdinal),
+    /// There is nothing.
+    Nothing,
 }
 
 /// What numbers an answer has.
@@ -70,6 +94,12 @@ pub(crate) enum Numbers {
 pub(crate) trait Aggregation: Send + Sync {
     /// Looks up what it needs from an index.
     fn bind(&self, binding: &Binding<'_>, agg: &Agg) -> Result<Box<dyn Bound>>;
+
+    /// What the aggregations inside of it look their fields up in, if not in
+    /// the same.
+    fn context(&self, _binding: &Binding<'_>) -> Result<Option<Arc<QueryContext>>> {
+        Ok(None)
+    }
 
     /// Joins what several segments, splits or indexes have. None of the
     /// parts is [`Partial::Nothing`].
@@ -175,6 +205,10 @@ pub(crate) trait Bound: Send + Sync {
         true
     }
 
+    fn inside(&self, _segment: &Segment<'_>) -> Result<Inside> {
+        Ok(Inside::Same)
+    }
+
     fn collector(&self, segment: &Segment<'_>, subs: Subs) -> Result<Box<dyn Collector>>;
 }
 
@@ -182,6 +216,8 @@ pub(crate) trait Bound: Send + Sync {
 pub(crate) struct BoundAgg {
     pub number: usize,
     pub global: bool,
+    /// The number of the level whose nested objects it looks at.
+    pub level: Option<usize>,
     pub what: Box<dyn Bound>,
     pub subs: Vec<BoundAgg>,
 }
@@ -320,14 +356,22 @@ impl Level {
     }
 
     pub fn bind(&self, binding: &Binding<'_>) -> Result<Vec<BoundAgg>> {
+        let level = binding.ctx.builder.level();
         self.aggs
             .iter()
             .map(|agg| {
+                // What it compares with is counted among documents.
+                if level.is_some() && agg.what.wanted().is_some() {
+                    return Err(not_yet(format!("[{}] of nested objects", agg.kind)));
+                }
+                let context = agg.what.context(binding)?;
+                let inside = Binding { ctx: context.as_ref().unwrap_or(binding.ctx), ..*binding };
                 Ok(BoundAgg {
                     number: agg.number,
                     global: agg.what.is_global(),
+                    level,
                     what: agg.what.bind(binding, agg)?,
-                    subs: agg.subs.bind(binding)?,
+                    subs: agg.subs.bind(&inside)?,
                 })
             })
             .collect()
@@ -414,7 +458,17 @@ pub(crate) fn collectors<'a>(
     for agg in aggs {
         let meters = segment.meters.map(|meters| (meters, Instant::now()));
         let alone = segment.alone && !agg.what.joins_buckets();
-        let subs = collectors_of(&agg.subs, &Segment { alone, ..*segment })?;
+        let here = Segment { alone, ..*segment };
+        let subs = match agg.what.inside(segment)? {
+            Inside::Same => collectors_of(&agg.subs, &here)?,
+            Inside::Documents => collectors_of(&agg.subs, &Segment { alone, ..*segment.documents() })?,
+            Inside::Objects(level, ordinal) => {
+                let (split, documents) = (&*level.stats, Some(segment.documents()));
+                let reader = split.searcher().segment_reader(ordinal);
+                collectors_of(&agg.subs, &Segment { reader, split, ordinal, documents, ..here })?
+            }
+            Inside::Nothing => Subs::new(Vec::new(), false),
+        };
         let collector = agg.what.collector(segment, subs)?;
         list.push(match meters {
             Some((meters, since)) => meters.on(agg.number, collector, since),

@@ -137,7 +137,7 @@ impl SearchService {
             let mut kinds = HashSet::new();
             for part in parts.iter().filter(|part| part.gone.is_none()) {
                 let ctx = self.context(&part.manifest)?;
-                let kind = match ctx.builder.mapper().mapped(&key.field) {
+                let kind = match ctx.builder.holding(&key.field).mapper().mapped(&key.field) {
                     Some(field) => Some(field.kind),
                     None => key.unmapped_type.as_deref().and_then(Kind::parse),
                 };

@@ -298,7 +298,7 @@ impl Aggregation for Composite {
 
     fn check(&self, _: &Agg, above: &[&Agg]) -> Result<()> {
         // It goes through all documents just once.
-        match above.iter().rev().find(|agg| agg.kind != "filter") {
+        match above.iter().rev().find(|agg| !matches!(agg.kind.as_str(), "filter" | "nested")) {
             None => Ok(()),
             Some(agg) => Err(refused(format!(
                 "[composite] aggregation cannot be used with a parent aggregation of type: [{}]",

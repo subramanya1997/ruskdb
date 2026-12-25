@@ -107,19 +107,19 @@ impl Request {
     /// Looks up the fields in an index, `only_index` if it is the only one.
     pub fn bind(self: &Arc<Self>, binding: &Binding<'_>, only_index: bool) -> Result<Bound> {
         let aggs = self.level.bind(binding)?;
-        let mut shapes = vec![Shape::default(); self.count];
-        fn collect(aggs: &[tree::BoundAgg], shapes: &mut [Shape]) {
+        let (mut shapes, mut levels) = (vec![Shape::default(); self.count], vec![None; self.count]);
+        fn collect(aggs: &[tree::BoundAgg], shapes: &mut [Shape], levels: &mut [Option<usize>]) {
             for agg in aggs {
-                shapes[agg.number] = agg.what.shape();
-                collect(&agg.subs, shapes);
+                (shapes[agg.number], levels[agg.number]) = (agg.what.shape(), agg.level);
+                collect(&agg.subs, shapes, levels);
             }
         }
-        collect(&aggs, &mut shapes);
+        collect(&aggs, &mut shapes, &mut levels);
         let everything = match binding.filter {
             Some(filter) => Some(binding.ctx.builder.build_on(filter, binding.occasion)?.query),
             None => None,
         };
-        Ok(Bound { request: self.clone(), aggs, everything, shapes, only_index, meters: None })
+        Ok(Bound { request: self.clone(), aggs, everything, shapes, levels, only_index, meters: None })
     }
 
     /// Joins what splits or indexes have found.
@@ -199,6 +199,12 @@ impl Bound {
     /// The order of the documents an aggregation returns.
     pub fn ranking(&self, number: usize) -> Option<&Ranking> {
         self.shapes.get(number)?.ranking.as_deref()
+    }
+
+    /// The level whose nested objects an aggregation looks at, `None` for
+    /// documents.
+    pub fn level(&self, number: usize) -> Option<usize> {
+        self.levels.get(number).copied().flatten()
     }
 
     /// Tells apart what decides how a split is read, besides the request.

@@ -23,6 +23,7 @@ pub(crate) struct Bound {
     pub everything: Option<Box<dyn Query>>,
     /// By number of the aggregation.
     pub shapes: Vec<Shape>,
+    pub levels: Vec<Option<usize>>,
     /// Whether no other index takes part.
     pub only_index: bool,
     /// What they spend their time on, if anybody wants to know.
@@ -75,8 +76,16 @@ impl Bound {
         let budget = Budget::new();
         let per_segment = for_all(pool, &segments, |(ordinal, base, reader)| {
             let meters = self.meters.as_ref();
-            let segment =
-                Segment { reader, split, ordinal: *ordinal, base: *base, alone, budget: &budget, meters };
+            let segment = Segment {
+                reader,
+                split,
+                ordinal: *ordinal,
+                base: *base,
+                alone,
+                budget: &budget,
+                meters,
+                documents: None,
+            };
             self.segment(&segment, weight.as_deref(), scored)
         })?;
         let count = per_segment.iter().map(|(count, _)| count).sum();

@@ -7,6 +7,7 @@ use super::bucket::composite::Composite;
 use super::bucket::filters::{Filters, Matrix};
 use super::bucket::histogram::Histogram;
 use super::bucket::multi::MultiTerms;
+use super::bucket::nested::Nested;
 use super::bucket::prefix::Prefixes;
 use super::bucket::range::Ranges;
 use super::bucket::rare::RareTerms;
@@ -50,11 +51,13 @@ pub(crate) const KINDS: &[&str] = &[
     "min",
     "missing",
     "multi_terms",
+    "nested",
     "percentile_ranks",
     "percentiles",
     "random_sampler",
     "range",
     "rare_terms",
+    "reverse_nested",
     "sampler",
     "significant_terms",
     "significant_text",
@@ -86,10 +89,8 @@ const MISSING: &[&str] = &[
     "geotile_grid",
     "inference",
     "moving_percentiles",
-    "nested",
     "parent",
     "rate",
-    "reverse_nested",
     "roaring_bitmap",
     "scripted_metric",
     "t_test",
@@ -127,6 +128,8 @@ pub(crate) fn parse(kind: &str, name: &str, options: &Options<'_>) -> Result<Opt
         "adjacency_matrix" => agg(Matrix::parse(name, options)?),
         "global" => agg(Single::global(name, options)?),
         "missing" => agg(Single::missing(options)?),
+        "nested" => agg(Nested::down(name, options)?),
+        "reverse_nested" => agg(Nested::up(name, options)?),
         "range" => agg(Ranges::numbers(name, options)?),
         "date_range" => agg(Ranges::dates(name, options)?),
         "ip_range" => agg(Ranges::addresses(name, options)?),

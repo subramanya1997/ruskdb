@@ -266,7 +266,7 @@ impl Source {
     }
 
     /// The object at a place, given from the outside in.
-    fn at(&self, place: &[(String, u32)]) -> Option<Map<String, Value>> {
+    pub fn at(&self, place: &[(String, u32)]) -> Option<Map<String, Value>> {
         let fields = self.0.as_deref()?;
         let ((path, offset), further) = place.split_first()?;
         let mut object = nth_object(fields, path, *offset)?;

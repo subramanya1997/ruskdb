@@ -20,7 +20,7 @@ pub use options::{
 pub use params::Params;
 pub use parse::time_value;
 pub use ruskdb_common::SourceFilter;
-pub use sort::{Missing, Mode, NumericType, ScriptKind, SortKey, SortScript};
+pub use sort::{Missing, Mode, NestedSort, NumericType, ScriptKind, SortKey, SortScript};
 
 use parse::{flag, float, int, parsing, token, unknown_key};
 

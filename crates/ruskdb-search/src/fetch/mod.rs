@@ -106,6 +106,26 @@ impl Fetcher {
         Self::make(root, Some(level), index, request, explain, named, shown, occasion)
     }
 
+    /// The same for objects that no query has picked, so that there is nothing
+    /// to tell of one.
+    pub fn of_objects_alone(
+        root: &Arc<QueryContext>,
+        level: usize,
+        index: &str,
+        request: &SearchRequest,
+        occasion: &Occasion,
+    ) -> Result<Self> {
+        let refused = [
+            (request.explain, "explain"),
+            (request.version, "version"),
+            (request.seq_no_primary_term, "seq_no_primary_term"),
+        ];
+        if let Some((_, option)) = refused.iter().find(|(asked, _)| *asked) {
+            return Err(Error::invalid(format!("[{option}] of nested objects is not supported yet")));
+        }
+        Self::make(root, Some(level), index, request, None, Vec::new(), Vec::new(), occasion)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn make(
         root: &Arc<QueryContext>,
@@ -229,6 +249,9 @@ impl Fetcher {
         opened: &mut Opened,
     ) -> Result<Hit> {
         self.timed(Step::Whole, || {
+            if let Some((root, ..)) = &self.objects {
+                return self.read_nested(root, split, candidate, opened);
+            }
             let mut hit = self.read(split, numbers, candidate, opened)?;
             self.run_scripts(split, candidate, opened, &mut hit);
             Ok(hit)
@@ -318,6 +341,41 @@ impl Fetcher {
             }
         }
         Ok(())
+    }
+
+    /// Loads a nested object by its place in its level.
+    fn read_nested(
+        &self,
+        root: &QueryContext,
+        split: &SplitStats,
+        candidate: &Candidate,
+        opened: &mut Opened,
+    ) -> Result<Hit> {
+        let missing = || Error::Index("a nested object is in no document".into());
+        let number = self.ctx.builder.level().ok_or_else(missing)?;
+        let levels = split.levels().ok_or_else(missing)?;
+        let level = levels.level(number)?.ok_or_else(missing)?;
+        let (segment, way) = levels.home(number, candidate.doc.segment_ord)?.ok_or_else(missing)?;
+        let object = candidate.doc.doc_id;
+        let around = DocAddress::new(segment, way.parent(object));
+        let stored: TantivyDocument =
+            self.timed(Step::Stored, || split.searcher().doc(around)).map_err(read_error)?;
+        let mapper = root.builder.mapper();
+        let source = match mapper.source_of(&stored) {
+            Some(raw) => Source::read(raw, &[&*self.steps()[0]])?,
+            None => Source::default(),
+        };
+        let mut hit = Hit {
+            index: self.index.clone(),
+            id: stored.get_first(mapper.id_field()).and_then(|id| id.as_str()).unwrap_or_default().to_owned(),
+            nested: self.steps().iter().cloned().zip(way.offsets(object)).collect(),
+            hide_id: !self.with_id,
+            score: candidate.score,
+            ..Hit::default()
+        };
+        let object = source.at(&hit.nested);
+        self.load_object(&level.stats, candidate, &source, object.as_ref(), opened, &mut hit)?;
+        Ok(hit)
     }
 
     /// The paths to the nested objects this loads, each from the one before.

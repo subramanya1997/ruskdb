@@ -250,6 +250,18 @@ impl Job<'_> {
         let index = ctx.config.name.as_str();
         let scoring = |passes| Scoring { query: plan.query.box_clone(), passes };
         let explain = asked.explain.then(|| scoring(plan.passes.clone()));
+        let bound = match self.aggs {
+            Some(aggs) => {
+                let (number, filter) = (self.number as u64, self.filter);
+                let binding = aggs::Binding { index, number, root: ctx, ctx, filter, occasion };
+                let mut bound = aggs.bind(&binding, self.only_index)?;
+                if self.request.profile {
+                    bound.measure();
+                }
+                Some(Arc::new(bound))
+            }
+            None => None,
+        };
         let mut sections = HashMap::new();
         for (number, section) in self.aggs.into_iter().flat_map(|aggs| aggs.sections()) {
             // `fields` is the one option that these take over from the search.
@@ -260,6 +272,11 @@ impl Job<'_> {
                 fields: fields.clone(),
                 ..section.clone()
             };
+            if let Some(level) = bound.as_ref().and_then(|bound| bound.level(number)) {
+                let fetcher = Fetcher::of_objects_alone(ctx, level, index, &section, occasion)?;
+                sections.insert(number, Arc::new(fetcher));
+                continue;
+            }
             let named = plan.named.iter().map(|(name, query)| (name.clone(), query.box_clone())).collect();
             let explain = section.explain.then(|| scoring(Arc::default()));
             let fetcher = Fetcher::new(ctx, index, &section, explain, named, Vec::new(), occasion)?;
@@ -268,19 +285,7 @@ impl Job<'_> {
         // What an alias hides is no reason to highlight anything.
         let (named, shown) = (std::mem::take(&mut plan.named), std::mem::take(&mut plan.shown));
         let fetcher = Arc::new(Fetcher::new(ctx, index, asked, explain, named, shown, occasion)?);
-        let aggs = match self.aggs {
-            Some(aggs) => {
-                let (number, filter) = (self.number as u64, self.filter);
-                let binding = aggs::Binding { index, number, ctx, filter, occasion };
-                let mut bound = aggs.bind(&binding, self.only_index)?;
-                if self.request.profile {
-                    bound.measure();
-                }
-                Some(Arc::new(bound))
-            }
-            None => None,
-        };
-        Ok(Prepared { plan, fetcher, sections, aggs })
+        Ok(Prepared { plan, fetcher, sections, aggs: bound })
     }
 
     fn plan(self) -> Result<Plan, Stop> {

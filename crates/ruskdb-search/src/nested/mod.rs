@@ -3,5 +3,7 @@
 //! each other.
 
 pub(crate) mod inner;
+pub(crate) mod inside;
 pub(crate) mod levels;
 pub(crate) mod query;
+pub(crate) mod sort;

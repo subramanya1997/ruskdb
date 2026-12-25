@@ -169,6 +169,138 @@ fn score(query: &Value, path: &str, object: &Value) -> Option<f64> {
     }
 }
 
+/// Where an object is: the number of its document, then its place in each
+/// list on the way to it.
+type Place = Vec<usize>;
+
+/// The objects at `path` in all documents, with where they are.
+fn located<'a>(documents: &[&'a Value], path: &str) -> Vec<(Place, &'a Value)> {
+    let mut found: Vec<(Place, &Value)> =
+        documents.iter().enumerate().map(|(at, document)| (vec![at], *document)).collect();
+    for name in path.split('.').filter(|name| !name.is_empty()) {
+        let inside = |(place, object): (Place, &'a Value)| {
+            let objects = objects(object, name).into_iter().enumerate();
+            objects.map(|(at, object)| ([&place[..], &[at]].concat(), object)).collect::<Vec<_>>()
+        };
+        found = found.into_iter().flat_map(inside).collect();
+    }
+    found
+}
+
+fn depth_of(path: &str) -> usize {
+    path.split('.').filter(|name| !name.is_empty()).count() + 1
+}
+
+/// Aggregations for what is at `path`, up to `depth` of them in each other.
+fn aggregation(random: &mut Random, path: &str, depth: u32) -> Value {
+    let field = |name: &str| if path.is_empty() { name.to_string() } else { format!("{path}.{name}") };
+    let below = BELOW.iter().find(|(of, _)| *of == path).unwrap().1;
+    let mut aggs = json!({ "sum": { "sum": { "field": field("n") } } });
+    if depth == 0 {
+        return aggs;
+    }
+    let (body, path) = match random.below(6) {
+        0 | 1 if !below.is_empty() => {
+            let path = random.pick(below);
+            (json!({ "nested": { "path": path } }), path)
+        }
+        2 | 3 if !path.is_empty() => match (path, random.below(2)) {
+            ("items.parts", 0) => (json!({ "reverse_nested": { "path": "items" } }), "items"),
+            _ => (json!({ "reverse_nested": {} }), ""),
+        },
+        4 => (json!({ "filter": { "range": { field("n"): { "gte": random.below(8) } } } }), path),
+        _ => (json!({ "terms": { "field": field("k"), "order": { "_key": "asc" } } }), path),
+    };
+    aggs["down"] = body;
+    aggs["down"]["aggs"] = aggregation(random, path, depth - 1);
+    aggs
+}
+
+/// What `aggs` have to say about the objects at `path` in `places`.
+fn aggregated(aggs: &Value, documents: &[&Value], path: &str, places: &[Place]) -> Value {
+    let own = |field: &str| field.rsplit('.').next().unwrap().to_string();
+    let all = located(documents, path);
+    let here: Vec<&(Place, &Value)> = all.iter().filter(|(place, _)| places.contains(place)).collect();
+    let sum: f64 = here.iter().filter_map(|(_, object)| object["n"].as_f64()).sum();
+    let mut answer = json!({ "sum": { "value": sum } });
+    let down = &aggs["down"];
+    if down.is_null() {
+        return answer;
+    }
+    let bucket = |path: &str, places: &[Place]| {
+        let mut bucket = aggregated(&down["aggs"], documents, path, places);
+        bucket["doc_count"] = places.len().into();
+        bucket
+    };
+    answer["down"] = if let Some(inner) = down["nested"]["path"].as_str() {
+        let depth = depth_of(path);
+        let inside = located(documents, inner).into_iter().map(|(place, _)| place);
+        bucket(inner, &inside.filter(|place| places.contains(&place[..depth].to_vec())).collect::<Vec<_>>())
+    } else if down["reverse_nested"].is_object() {
+        let outer = down["reverse_nested"]["path"].as_str().unwrap_or("");
+        let mut around: Vec<Place> = places.iter().map(|place| place[..depth_of(outer)].to_vec()).collect();
+        around.sort();
+        around.dedup();
+        bucket(outer, &around)
+    } else if let Some(range) = down["filter"]["range"].as_object() {
+        let least = range.values().next().unwrap()["gte"].as_u64().unwrap();
+        let count = |(_, object): &&&(Place, &Value)| object["n"].as_u64().is_some_and(|n| n >= least);
+        bucket(path, &here.iter().filter(count).map(|(place, _)| place.clone()).collect::<Vec<_>>())
+    } else {
+        assert_eq!(own(down["terms"]["field"].as_str().unwrap()), "k");
+        let mut words: BTreeMap<&str, Vec<Place>> = BTreeMap::new();
+        for (place, object) in here.iter().filter_map(|(place, object)| Some((place, object["k"].as_str()?)))
+        {
+            words.entry(object).or_default().push(place.clone());
+        }
+        let buckets = words.iter().map(|(word, places)| {
+            let mut bucket = bucket(path, places);
+            bucket["key"] = (*word).into();
+            bucket
+        });
+        json!({ "doc_count_error_upper_bound": 0, "sum_other_doc_count": 0, "buckets": buckets.collect::<Vec<_>>() })
+    };
+    answer
+}
+
+/// By a number of the objects at some path.
+fn order(random: &mut Random) -> Value {
+    let path = random.pick(&["items", "paid", "items.parts"]);
+    let mut nested = json!({ "path": path });
+    if random.below(2) == 0 {
+        nested["filter"] = json!({ "range": { format!("{path}.n"): { "gte": random.below(8) } } });
+    }
+    if random.below(3) == 0 {
+        nested["max_children"] = random.below(4).into();
+    }
+    let mode = random.pick(&["min", "max", "sum", "avg"]);
+    json!({ format!("{path}.n"): {
+        "order": random.pick(&["asc", "desc"]), "mode": mode, "nested": nested, "numeric_type": "double",
+        "missing": -1,
+    } })
+}
+
+/// What a document is sorted by.
+fn sorted_by(order: &Value, document: &Value) -> f64 {
+    let options = order.as_object().unwrap().values().next().unwrap();
+    let nested = &options["nested"];
+    let filter = nested["filter"]["range"].as_object();
+    let least = filter.map(|range| range.values().next().unwrap()["gte"].as_u64().unwrap());
+    let most = nested["max_children"].as_u64().map_or(usize::MAX, |most| most as usize);
+    let counted = objects(document, nested["path"].as_str().unwrap())
+        .into_iter()
+        .filter(|object| least.is_none_or(|least| object["n"].as_u64().is_some_and(|n| n >= least)));
+    let values: Vec<f64> = counted.take(most).filter_map(|object| object["n"].as_f64()).collect();
+    let sum: f64 = values.iter().sum();
+    match options["mode"].as_str().unwrap() {
+        _ if values.is_empty() => -1.0,
+        "min" => values.iter().copied().fold(f64::MAX, f64::min),
+        "max" => values.iter().copied().fold(f64::MIN, f64::max),
+        "sum" => sum,
+        _ => sum / values.len() as f64,
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn queries_find_what_trying_each_object_finds() {
     for seed in [3, 2026] {
@@ -210,6 +342,19 @@ async fn queries_find_what_trying_each_object_finds() {
                 // As a filter as well, which goes another way.
                 let count = api.ok("POST", "/o/_count", json!({ "query": query })).await;
                 assert_eq!(count["count"], wanted.len(), "{query}");
+
+                let (order, aggs) = (order(&mut random), aggregation(&mut random, "", 5));
+                let body = json!({ "query": query, "size": 100, "sort": order, "aggs": aggs });
+                let answer = api.ok("POST", "/o/_search", body).await;
+                let hits = answer["hits"]["hits"].as_array().unwrap();
+                let sorted: Vec<f64> = hits.iter().map(|hit| hit["sort"][0].as_f64().unwrap()).collect();
+                let by_hand = |hit: &Value| sorted_by(&order, &documents[hit["_id"].as_str().unwrap()]);
+                assert_eq!(sorted, hits.iter().map(by_hand).collect::<Vec<_>>(), "{order}");
+                let descending = order.to_string().contains("desc");
+                assert!(sorted.is_sorted_by(|a, b| if descending { a >= b } else { a <= b }), "{order}");
+                let matching: Vec<&Value> = wanted.keys().map(|id| &documents[*id]).collect();
+                let places: Vec<Place> = (0..matching.len()).map(|at| vec![at]).collect();
+                assert_eq!(answer["aggregations"], aggregated(&aggs, &matching, "", &places), "{aggs}");
             }
         }
     }
@@ -358,4 +503,66 @@ async fn what_cannot_be_asked_is_refused() {
     let unmapped = json!({ "nested": { "path": "none", "query": all(), "ignore_unmapped": true } });
     let answer = api.ok("POST", "/s/_search", json!({ "query": unmapped })).await;
     assert_eq!(answer["hits"]["total"]["value"], 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn aggregations_and_sorting_by_objects() {
+    let api = shop().await;
+    let ask = async |body: Value| api.call("POST", "/s/_search", body).await;
+    let items =
+        |aggs: Value| json!({ "size": 0, "aggs": { "i": { "nested": { "path": "items" }, "aggs": aggs } } });
+
+    // Objects as hits, with their place, and what is around them.
+    let hits = json!({ "top_hits": { "size": 1, "sort": [{ "items.q": "desc" }], "_source": ["items.q"] } });
+    let words = json!({ "terms": { "field": "items.kw" }, "aggs": {
+        "h": hits, "back": { "reverse_nested": {}, "aggs": { "n": { "max": { "field": "n" } } } },
+    } });
+    let (_, answer) = ask(items(json!({ "w": words }))).await;
+    let inside = &answer["aggregations"]["i"];
+    assert_eq!(inside["doc_count"], 4);
+    let last = &inside["w"]["buckets"][4];
+    assert_eq!((&last["key"], &last["back"]["n"]["value"]), (&json!("e"), &json!(2.0)), "{answer}");
+    let hit = &last["h"]["hits"]["hits"][0];
+    assert_eq!((&hit["_id"], &hit["_nested"]), (&json!("1"), &json!({ "field": "items", "offset": 0 })));
+    assert_eq!((&hit["_source"], &hit["sort"]), (&json!({ "q": 5 }), &json!([5])));
+
+    let page = json!({ "composite": {
+        "size": 2, "sources": [{ "q": { "terms": { "field": "items.q" } } }], "after": { "q": 1 },
+    } });
+    let (_, answer) = ask(items(json!({ "c": page }))).await;
+    let page = &answer["aggregations"]["i"]["c"];
+    assert_eq!(page["after_key"], json!({ "q": 3 }), "{answer}");
+    assert_eq!(page["buckets"][0], json!({ "key": { "q": 2 }, "doc_count": 1 }));
+
+    // What is in objects that do not count does not count either.
+    let nested = json!({
+        "path": "items", "filter": { "range": { "items.q": { "gte": 2 } } }, "nested": { "path": "items.parts" },
+    });
+    let (_, answer) = ask(json!({ "sort": [{ "items.parts.w": { "nested": nested } }] })).await;
+    let sorted: Vec<&Value> =
+        answer["hits"]["hits"].as_array().unwrap().iter().map(|hit| &hit["sort"][0]).collect();
+    assert_eq!(sorted, [&json!(3), &json!(i64::MAX), &json!(i64::MAX)], "{answer}");
+
+    let back = |path: &str| items(json!({ "r": { "reverse_nested": { "path": path } } }));
+    let sort = |by: Value| json!({ "sort": [{ "items.q": by }] });
+    for (body, reason) in [
+        (back("items.parts"), "is not a parent of the current nested scope [items]"),
+        (
+            json!({ "aggs": { "r": { "reverse_nested": {} } } }),
+            "can only be used inside a [nested] aggregation",
+        ),
+        (json!({ "aggs": { "i": { "nested": {} } } }), "Missing [path] field for nested aggregation [i]"),
+        (items(json!({ "s": { "significant_terms": { "field": "items.kw" } } })), "is not supported yet"),
+        (
+            sort(json!("asc")),
+            "it is mandatory to set the [nested] context on the nested sort field: [items.q].",
+        ),
+        (sort(json!({ "nested": { "path": "none" } })), "failed to find nested object under path [none]"),
+        (sort(json!({ "nested": { "path": "items", "wrong": 1 } })), "unknown field name [wrong]"),
+        (sort(json!({ "nested": { "path": "items" }, "mode": "median" })), "Unsupported sort mode: MEDIAN"),
+    ] {
+        let (status, answer) = ask(body.clone()).await;
+        assert_eq!(status, 400, "{body}: {answer}");
+        assert!(answer.to_string().contains(reason), "{body}: {answer}");
+    }
 }

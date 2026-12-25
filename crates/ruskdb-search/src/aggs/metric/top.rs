@@ -365,7 +365,7 @@ impl Bound for BoundTop {
     }
 
     fn collector(&self, segment: &Segment<'_>, _: Subs) -> Result<Box<dyn Collector>> {
-        let open = |key: &ranking::Key| Lane::open(segment.reader, key, segment.base);
+        let open = |key: &ranking::Key| Lane::open(segment.split, segment.reader, key, segment.base);
         let lanes = match self.ranking.keys.as_slice() {
             [] => vec![open(&ranking::Key::score())?],
             keys => keys.iter().map(open).collect::<Result<_>>()?,

@@ -503,7 +503,7 @@ impl SearchService {
                         index.reader_builder().reload_policy(ReloadPolicy::Manual).try_into().map_err(err)?;
                     let searcher = reader.searcher();
                     let mut stats = SplitStats::new(searcher.clone())?;
-                    if let Some(levels) = Levels::open(&directory, &mapper, Some(pool))? {
+                    if let Some(levels) = Levels::open(&directory, &searcher, &mapper, Some(pool))? {
                         stats = stats.with(levels);
                     }
                     Ok::<_, Error>((searcher, Arc::new(stats), directory))

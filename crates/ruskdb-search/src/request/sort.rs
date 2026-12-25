@@ -1,6 +1,6 @@
 //! The `sort` section and `search_after`.
 
-use ruskdb_common::{Error, Problem, Result};
+use ruskdb_common::{Error, Problem, Result, java_text};
 use ruskdb_script::Asked;
 use serde_json::{Map, Value};
 
@@ -70,6 +70,53 @@ pub struct SortKey {
     pub format: Option<String>,
     /// Makes the values, instead of a field.
     pub script: Option<SortScript>,
+    /// Which nested objects the values are of.
+    pub nested: Option<Box<NestedSort>>,
+}
+
+/// Nested objects to sort by. Those at the innermost path count.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NestedSort {
+    pub path: String,
+    pub filter: Option<Value>,
+    /// How many objects of a document count at most.
+    pub max_children: Option<i64>,
+    pub nested: Option<Box<NestedSort>>,
+}
+
+impl NestedSort {
+    /// Without a path there is nothing to sort by, which is no error.
+    fn from_json(value: &Value) -> Result<Self> {
+        let malformed = |why: String| Error::from(Problem::bad("illegal_argument_exception", why));
+        let Value::Object(options) = value else {
+            return Err(malformed("malformed nested sort format, must start with an object".into()));
+        };
+        let mut sort = Self { path: String::new(), filter: None, max_children: None, nested: None };
+        for (option, value) in options {
+            match (option.as_str(), value) {
+                ("path", Value::String(_) | Value::Number(_) | Value::Bool(_)) => {
+                    sort.path = java_text(value);
+                }
+                ("filter", Value::Object(_)) => sort.filter = Some(value.clone()),
+                ("max_children", value) if whole(value).is_some() => sort.max_children = whole(value),
+                ("nested", Value::Object(_)) => sort.nested = Some(Box::new(Self::from_json(value)?)),
+                _ => {
+                    let reason = format!("malformed nested sort format, unknown field name [{option}]");
+                    return Err(malformed(reason));
+                }
+            }
+        }
+        Ok(sort)
+    }
+
+    /// This one and those in it.
+    pub fn each(&self) -> impl Iterator<Item = &Self> {
+        std::iter::successors(Some(self), |sort| sort.nested.as_deref())
+    }
+}
+
+fn whole(value: &Value) -> Option<i64> {
+    value.as_i64().or_else(|| value.as_str()?.parse().ok())
 }
 
 impl SortKey {
@@ -83,6 +130,7 @@ impl SortKey {
             numeric_type: None,
             format: None,
             script: None,
+            nested: None,
         }
     }
 
@@ -145,7 +193,8 @@ impl SortKey {
                 }
                 "mode" => key.mode = Some(mode(text()?).map_err(|why| failed(option, why))?),
                 "nested" => {
-                    return Err(Error::invalid(format!("[{option}] in a sort is not supported yet")));
+                    key.nested =
+                        Some(Box::new(NestedSort::from_json(value).map_err(|why| in_field(option, why))?));
                 }
                 _ => return Err(x_content(format!("[_script] unknown field [{option}]"))),
             }
@@ -165,8 +214,15 @@ impl SortKey {
             let reason = format!("script sort of type [{kind}] doesn't support mode [{mode}]");
             return Err(failed("mode", Problem::bad("illegal_argument_exception", reason)));
         }
+        if key.nested.is_some() && kind != ScriptKind::Number {
+            return Err(Error::invalid(
+                "sorting by texts of nested objects from a script is not supported yet",
+            ));
+        }
         // There is one value, whichever is to count.
-        key.mode = None;
+        if key.nested.is_none() {
+            key.mode = None;
+        }
         key.script = Some(SortScript { kind, script: asked });
         Ok(key)
     }
@@ -215,13 +271,27 @@ impl SortKey {
                     });
                 }
                 "format" => self.format = Some(text()?.to_string()),
-                "nested" | "nested_path" | "nested_filter" => {
-                    return Err(Error::invalid(format!("[{option}] in a sort is not supported yet")));
+                "nested" => {
+                    let nested = NestedSort::from_json(value).map_err(|why| in_field(option, why))?;
+                    self.nested = Some(Box::new(nested));
+                }
+                "nested_path" | "nested_filter" => {
+                    return Err(x_content(format!(
+                        "[{parser}] unknown field [{option}] did you mean [nested]?"
+                    )));
                 }
                 _ => return Err(x_content(format!("[{parser}] unknown field [{option}]"))),
             }
         }
         Ok(())
+    }
+}
+
+fn in_field(option: &str, why: Error) -> Error {
+    let reason = format!("[field_sort] failed to parse field [{option}]");
+    match why {
+        Error::Problem(why) => Problem::bad("x_content_parse_exception", reason).because(*why).into(),
+        why => why,
     }
 }
 

@@ -226,6 +226,14 @@ impl QueryBuilder {
         self.inside.get(path)
     }
 
+    /// The one that knows the field `name`: for nested objects further in, if
+    /// it is in some.
+    pub(crate) fn holding(&self, name: &str) -> &Self {
+        let around = |path: &str| name.strip_prefix(path).is_some_and(|rest| rest.starts_with('.'));
+        let inside = self.inside.iter().filter(|(path, _)| around(path));
+        inside.max_by_key(|(path, _)| path.len()).map_or(self, |(_, builder)| builder)
+    }
+
     /// Whether there are nested objects at `path`, further in or not.
     pub(crate) fn is_nested(&self, path: &str) -> bool {
         self.paths.iter().any(|known| **known == *path)

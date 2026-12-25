@@ -67,6 +67,7 @@ pub(crate) fn levels_of(searcher: &Searcher) -> tantivy::Result<Option<Arc<Level
 /// mapping. A level is opened once somebody asks for it.
 pub(crate) struct Levels {
     mapper: Arc<DocMapper>,
+    documents: Searcher,
     pool: Option<Arc<rayon::ThreadPool>>,
     /// `None` where the split has no such objects.
     levels: Vec<Option<(SplitLevel, OnceLock<Arc<OpenLevel>>)>>,
@@ -83,6 +84,7 @@ pub(crate) struct OpenLevel {
 impl Levels {
     pub fn open(
         directory: &SplitDirectory,
+        documents: &Searcher,
         mapper: &Arc<DocMapper>,
         pool: Option<Arc<rayon::ThreadPool>>,
     ) -> Result<Option<Arc<Self>>> {
@@ -98,12 +100,18 @@ impl Levels {
             let held = held.iter().find(|held| held.path == level.path);
             levels.push(held.map(|held| (held.clone(), OnceLock::new())));
         }
-        Ok(Some(Arc::new_cyclic(|this| Self { mapper: mapper.clone(), pool, levels, this: this.clone() })))
+        let (mapper, documents) = (mapper.clone(), documents.clone());
+        Ok(Some(Arc::new_cyclic(|this| Self { mapper, documents, pool, levels, this: this.clone() })))
     }
 
     /// Lets queries on `searcher` find them.
     pub fn attach(&self, searcher: &Searcher) -> Attached {
         Attached::new(searcher, self.this.clone())
+    }
+
+    /// What the objects are in.
+    pub fn documents(&self) -> &Searcher {
+        &self.documents
     }
 
     /// The objects of a level, if there are any. Call from a blocking thread.
@@ -161,6 +169,21 @@ impl Levels {
             id = level.stats.searcher().segment_reader(last).segment_id();
         }
         Ok(Some(Way { steps, segment: last }))
+    }
+}
+
+impl Levels {
+    /// The segment of the documents that have the objects in one of a level,
+    /// and the way from there.
+    pub fn home(&self, level: usize, segment: SegmentOrdinal) -> Result<Option<(SegmentOrdinal, Way)>> {
+        for (reader, ordinal) in self.documents.segment_readers().iter().zip(0..) {
+            if let Some(way) = self.way(None, level, reader.segment_id())?
+                && way.segment == segment
+            {
+                return Ok(Some((ordinal, way)));
+            }
+        }
+        Ok(None)
     }
 }
 

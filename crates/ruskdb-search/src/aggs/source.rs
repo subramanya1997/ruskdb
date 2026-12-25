@@ -24,6 +24,9 @@ pub(crate) struct Binding<'a> {
     pub index: &'a str,
     /// Which of the indexes of the search it is.
     pub number: u64,
+    /// Of the documents, and of what is aggregated: these, or the nested
+    /// objects at one path in them.
+    pub root: &'a Arc<QueryContext>,
     pub ctx: &'a Arc<QueryContext>,
     /// What documents have to match to be there at all.
     pub filter: Option<&'a Value>,
