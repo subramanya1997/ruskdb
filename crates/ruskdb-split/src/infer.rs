@@ -1,13 +1,18 @@
 //! What a field that the mapping does not know should be, going by its value.
 
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 
 use regex::Regex;
 use ruskdb_common::{
-    Dynamic, FieldMapping, IndexConfig, Kind, Problem, Result, mapping_error, name_length, name_too_long,
+    Dynamic, Error, FieldMapping, FieldType, IndexConfig, Kind, Mapping, Problem, Result, java_text,
+    mapping_error, name_length, name_too_long,
 };
 use ruskdb_dates::DateFormat;
 use serde_json::{Map, Value, json};
+
+use crate::document::{not_an_object, unreadable};
+use crate::mapper::{DocMapper, ignores_malformed, reading};
 
 /// Strings in one of these formats are dates, unless the mapping says
 /// otherwise.
@@ -23,6 +28,18 @@ pub(crate) struct Inference {
     /// left out rather than refused.
     max_name: Option<u64>,
     ignores_long_names: bool,
+    /// Names a path may have, or one less if it is that of an object.
+    max_depth: usize,
+    /// The index without its mapping, for what fields leave to it.
+    index: IndexConfig,
+}
+
+/// Finds the fields one document brings.
+pub(crate) struct Finder<'a> {
+    rules: &'a Inference,
+    id: &'a str,
+    /// Paths of fields that are left out.
+    pub ignored: Vec<String>,
 }
 
 /// One of the `dynamic_templates`.
@@ -108,6 +125,137 @@ fn fill_in(value: &Value, name: &str, kind: &str) -> Value {
     }
 }
 
+/// What values are to dynamic templates, and the type that fits each.
+const DETECTED: &[(&str, &str)] = &[
+    ("object", "object"),
+    ("string", "text"),
+    ("long", "long"),
+    ("double", "float"),
+    ("boolean", "boolean"),
+    ("date", "date"),
+    ("binary", "binary"),
+];
+
+/// Everything a dynamic template can say.
+const RULES: &[&str] = &[
+    "match",
+    "unmatch",
+    "path_match",
+    "path_unmatch",
+    "match_mapping_type",
+    "unmatch_mapping_type",
+    "match_pattern",
+    "mapping",
+    "runtime",
+];
+
+/// Refuses dynamic templates that make no sense, or that no field could come
+/// from: else that shows when the first document has one.
+pub(crate) fn check_templates(config: &IndexConfig) -> Result<()> {
+    let templates = config.mapping.options.get("dynamic_templates").and_then(Value::as_array);
+    for template in templates.into_iter().flatten() {
+        check_template(config, template).map_err(|cause| {
+            let reason = format!("Failed to parse mapping: {}", cause.reason);
+            Problem::bad("mapper_parsing_exception", reason).because(cause)
+        })?;
+    }
+    Ok(())
+}
+
+fn check_template(config: &IndexConfig, template: &Value) -> Result<(), Problem> {
+    let malformed = |why: String| Problem::bad("mapper_parsing_exception", why);
+    let illegal = |why: String| Problem::bad("illegal_argument_exception", why);
+    let (name, rule) = match template.as_object().map(|named| (named.len(), named.iter().next())) {
+        Some((1, Some((name, Value::Object(rule))))) => (name, rule),
+        _ => return Err(malformed("A dynamic template must be defined with a name".into())),
+    };
+    if let Some(unknown) = rule.keys().find(|key| !RULES.contains(&key.as_str())) {
+        return Err(illegal(format!("Illegal dynamic template parameter: [{unknown}]")));
+    }
+    let Some(mapping) = rule.get("mapping") else {
+        return Err(malformed(match rule.contains_key("runtime") {
+            true => format!("template [{name}]: [runtime] is not supported yet"),
+            false => format!("template [{name}] must have either mapping or runtime set"),
+        }));
+    };
+    let all: Vec<&str> = DETECTED.iter().map(|(detected, _)| *detected).collect();
+    let mut types = all.clone();
+    for key in ["match_mapping_type", "unmatch_mapping_type"] {
+        let Some(given) = rule.get(key).map(strings).filter(|given| !given.iter().any(|one| one == "*"))
+        else {
+            continue;
+        };
+        if let Some(unknown) = given.iter().find(|one| !all.contains(&one.as_str())) {
+            let possible = all.join(", ");
+            return Err(illegal(format!(
+                "No field type matched on [{unknown}], possible values are [{possible}]"
+            )));
+        }
+        let given = |one: &&str| given.iter().any(|given| given == one);
+        types.retain(|one| given(one) == (key == "match_mapping_type"));
+    }
+    if let Some(pattern) = rule.get("match_pattern").map(java_text)
+        && !matches!(pattern.as_str(), "simple" | "regex")
+    {
+        return Err(illegal(format!("No matching pattern matched on [{pattern}]")));
+    }
+    Template::new(rule).map_err(as_problem)?;
+    // What it comes to depends on the field.
+    if mapping.to_string().contains("{name}") {
+        return Ok(());
+    }
+    let attempt = |detected: &&str| -> Result<(), Problem> {
+        let kind = DETECTED.iter().find(|(one, _)| one == detected).map_or("object", |(_, kind)| kind);
+        let mapping = filled(mapping, "", kind);
+        let known = mapping.get("type").and_then(Value::as_str).map(|kind| (kind, Kind::parse(kind)));
+        if let Some((kind, None)) = known {
+            return Err(illegal(format!("No mapper found for type [{kind}]")));
+        }
+        let field = FieldMapping::defined(&format!("__dynamic__{name}"), mapping).map_err(as_problem)?;
+        let alone = IndexConfig {
+            format: config.format,
+            settings: config.settings.clone(),
+            analysis: config.analysis.clone(),
+            mapping: Mapping { properties: [("field".to_string(), field)].into(), ..Mapping::default() },
+            ..IndexConfig::default()
+        };
+        DocMapper::new(&alone).map(|_| ()).map_err(as_problem)
+    };
+    // It is enough if one of them works.
+    let mut why = None;
+    for detected in &types {
+        match attempt(detected) {
+            Ok(()) => return Ok(()),
+            Err(error) => why = why.or(Some(error)),
+        }
+    }
+    let Some(why) = why else { return Ok(()) };
+    let reason = format!(
+        "dynamic template [{name}] has invalid content [{}], attempted to validate it with the following \
+         match_mapping_type: [{}]",
+        Value::Object(rule.clone()),
+        types.join(", ")
+    );
+    Err(illegal(reason).because(why))
+}
+
+fn as_problem(error: Error) -> Problem {
+    match error {
+        Error::Problem(problem) => *problem,
+        error => Problem::bad("illegal_argument_exception", error.to_string()),
+    }
+}
+
+/// The mapping of a template for the field `name`, which would be of the
+/// type `kind` without it.
+fn filled(mapping: &Value, name: &str, kind: &str) -> Value {
+    let mut mapping = fill_in(mapping, name, kind);
+    if let Some(mapping) = mapping.as_object_mut() {
+        mapping.entry("type").or_insert_with(|| kind.into());
+    }
+    mapping
+}
+
 impl Inference {
     pub fn new(config: &IndexConfig) -> Result<Self> {
         let mapping = &config.mapping;
@@ -128,82 +276,31 @@ impl Inference {
                 Some(value) => formats(value)?,
                 None => formats(&json!(DATES))?,
             },
+            max_depth: config.max_depth() as usize,
             max_name: config.max_name(),
             ignores_long_names: config.ignores_long_names(),
+            index: IndexConfig {
+                format: config.format,
+                settings: config.settings.clone(),
+                ..IndexConfig::default()
+            },
         })
     }
 
-    /// Adds to `fields`, which are those of the object at `parent`, what the
-    /// value of `key` calls for. Paths of fields that are left out go to
-    /// `ignored`.
-    pub fn add(
-        &self,
-        fields: &mut BTreeMap<String, FieldMapping>,
-        parent: &str,
-        key: &str,
-        value: &Value,
-        dynamic: Dynamic,
-        ignored: &mut dyn FnMut(String),
-    ) -> Result<()> {
-        if let Some((first, rest)) = key.split_once('.') {
-            let mut inner = Map::new();
-            inner.insert(rest.to_string(), value.clone());
-            return self.add(fields, parent, first, &Value::Object(inner), dynamic, ignored);
-        }
-        let path = if parent.is_empty() { key.to_string() } else { format!("{parent}.{key}") };
-        if let Some(max) = self.max_name.filter(|max| !value.is_null() && name_length(key) > *max) {
-            if !self.ignores_long_names {
-                return Err(name_too_long(key, max).into());
-            }
-            ignored(path);
-            return Ok(());
-        }
-        match value {
-            Value::Null => {}
-            Value::Array(items) => {
-                for item in items {
-                    self.add(fields, parent, key, item, dynamic, ignored)?;
-                }
-            }
-            Value::Object(object) => {
-                if !fields.contains_key(key) {
-                    let new = match self.templated(&path, key, "object", "object")? {
-                        Some(new) => new,
-                        None => FieldMapping::new(Kind::Object),
-                    };
-                    fields.insert(key.to_string(), new);
-                }
-                let new = fields.get_mut(key).expect("inserted above");
-                let dynamic = new.dynamic().unwrap_or(dynamic);
-                if new.kind.is_object() && dynamic == Dynamic::True && new.flag("enabled", true) {
-                    for (key, value) in object {
-                        self.add(&mut new.properties, &path, key, value, dynamic, ignored)?;
-                    }
-                }
-            }
-            // The first value decides. What does not fit it is an error of
-            // the document, noticed when that is indexed.
-            _ if fields.contains_key(key) => {}
-            scalar => {
-                let new = self.scalar(&path, key, scalar)?;
-                fields.insert(key.to_string(), new);
-            }
-        }
-        Ok(())
+    /// Looks for the new fields of the document `id`.
+    pub fn finder<'a>(&'a self, id: &'a str) -> Finder<'a> {
+        Finder { rules: self, id, ignored: Vec::new() }
     }
 
     fn templated(&self, path: &str, name: &str, detected: &str, kind: &str) -> Result<Option<FieldMapping>> {
         let Some(template) = self.templates.iter().find(|t| t.matches(path, name, detected)) else {
             return Ok(None);
         };
-        let mut mapping = fill_in(&template.mapping, name, kind);
-        if let Some(mapping) = mapping.as_object_mut() {
-            mapping.entry("type").or_insert_with(|| kind.into());
-        }
-        FieldMapping::defined(path, mapping).map(Some)
+        FieldMapping::defined(path, filled(&template.mapping, name, kind)).map(Some)
     }
 
-    fn scalar(&self, path: &str, name: &str, value: &Value) -> Result<FieldMapping> {
+    /// What the field at `path` with this value is to be.
+    fn field(&self, path: &str, name: &str, value: &Value) -> Result<FieldMapping> {
         let (detected, default) = self.detect(value);
         let templated = self.templated(path, name, detected, default.kind.name())?;
         Ok(templated.unwrap_or(default))
@@ -220,7 +317,10 @@ impl Inference {
             _ => return ("object", FieldMapping::new(Kind::Object)),
         };
         // Numbers are not taken for dates, although many formats would.
-        let (long, double) = (text.parse::<i64>().is_ok(), text.parse::<f64>().is_ok());
+        // `NaN` is a number in Java, but `nan` is a word.
+        let double =
+            text.parse::<f64>().is_ok_and(|n| n.is_finite() || matches!(text.as_str(), "NaN" | "Infinity"));
+        let long = text.parse::<i64>().is_ok();
         if self.numeric_detection && long {
             return ("long", FieldMapping::new(Kind::Long));
         }
@@ -240,6 +340,87 @@ impl Inference {
         let mut field = FieldMapping::new(Kind::Text);
         field.fields.insert("keyword".into(), FieldMapping::new(Kind::Keyword).with("ignore_above", 256));
         ("string", field)
+    }
+}
+
+impl Finder<'_> {
+    /// Adds to `fields`, which are those of the object at `parent`, what the
+    /// value of `key` calls for.
+    pub fn add(
+        &mut self,
+        fields: &mut BTreeMap<String, FieldMapping>,
+        parent: &str,
+        key: &str,
+        value: &Value,
+    ) -> Result<()> {
+        // Before anything is done for each of the objects around it.
+        let names = parent.split('.').filter(|name| !name.is_empty()).chain(key.split('.'));
+        let depth = names.clone().count() + usize::from(value.is_object());
+        let max = self.rules.max_depth;
+        if depth > max {
+            let object = names.take(max).collect::<Vec<_>>().join(".");
+            let why =
+                format!("Limit of mapping depth [{max}] has been exceeded due to object field [{object}]");
+            let cause = Problem::bad("mapper_parsing_exception", why.clone());
+            let reason = format!("failed to parse: {why}");
+            return Err(Problem::bad("document_parsing_exception", reason).because(cause).into());
+        }
+        if let Some((first, rest)) = key.split_once('.') {
+            let inner = Map::from_iter([(rest.to_string(), value.clone())]);
+            return self.add(fields, parent, first, &Value::Object(inner));
+        }
+        if value.is_null() {
+            return Ok(());
+        }
+        let path = if parent.is_empty() { key.to_string() } else { format!("{parent}.{key}") };
+        if let Some(max) = self.rules.max_name.filter(|max| name_length(key) > *max) {
+            if !self.rules.ignores_long_names {
+                return Err(name_too_long(key, max).into());
+            }
+            self.ignored.push(path);
+            return Ok(());
+        }
+        if let Value::Array(items) = value {
+            return items.iter().try_for_each(|item| self.add(fields, parent, key, item));
+        }
+        let field = match fields.entry(key.to_string()) {
+            Entry::Occupied(known) => known.into_mut(),
+            Entry::Vacant(new) => new.insert(self.rules.field(&path, key, value)?),
+        };
+        match value {
+            _ if !field.kind.is_object() => self.check(field, &path, value),
+            _ if !field.flag("enabled", true) => Ok(()),
+            // It is new, so it takes any field unless its template says
+            // otherwise.
+            Value::Object(object) => match (field.dynamic(), object.keys().next()) {
+                (None | Some(Dynamic::True), _) => object
+                    .iter()
+                    .try_for_each(|(key, value)| self.add(&mut field.properties, &path, key, value)),
+                (Some(Dynamic::Strict), Some(key)) => Err(not_allowed(&path, key).into()),
+                _ => Ok(()),
+            },
+            _ => Err(not_an_object(&path)),
+        }
+    }
+
+    /// Refuses the document if the new field could not take this value. The
+    /// field would be there to stay without a document that has it.
+    fn check(&self, field: &FieldMapping, path: &str, value: &Value) -> Result<()> {
+        let sure = match (field.kind.field_type(), value) {
+            // Refused, but not for the value.
+            (None, _) => true,
+            (Some(FieldType::Text | FieldType::Keyword), value) => !value.is_object(),
+            (Some(FieldType::Long), Value::Number(n)) => field.kind == Kind::Long && n.is_i64(),
+            (Some(FieldType::Boolean), Value::Bool(_)) => true,
+            _ => false,
+        };
+        if sure || ignores_malformed(&self.rules.index, field) {
+            return Ok(());
+        }
+        match reading(&self.rules.index, path, field)?.read(value) {
+            Ok(_) => Ok(()),
+            Err(why) => Err(unreadable(path, field.kind, self.id, value, why)),
+        }
     }
 }
 
@@ -263,7 +444,7 @@ mod tests {
         let rules = Inference::new(&IndexConfig { mapping, ..Default::default() }).unwrap();
         let mut fields = BTreeMap::new();
         for (key, value) in document.as_object().unwrap() {
-            rules.add(&mut fields, "", key, value, Dynamic::True, &mut |_| ()).unwrap();
+            rules.finder("1").add(&mut fields, "", key, value).unwrap();
         }
         serde_json::to_value(&fields).unwrap()
     }

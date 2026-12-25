@@ -540,7 +540,8 @@ impl Node {
     /// Refuses a design that no index could be made from.
     fn check_design(&self, design: &Design) -> Result<()> {
         design.config.validate()?;
-        ruskdb_split::DocMapper::new(&design.config)?;
+        settings::check_analysis(&design.config)?;
+        ruskdb_split::DocMapper::check(&design.config)?;
         self.check_aliases(&design.config, &design.aliases)
     }
 

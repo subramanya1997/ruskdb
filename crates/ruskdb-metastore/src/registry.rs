@@ -73,6 +73,10 @@ struct Stored {
     /// Made up once, when something is first registered.
     cluster_uuid: String,
     changed_at_ms: u64,
+    /// Tells this from what another node would have written, had it been
+    /// faster: that may be the same otherwise.
+    #[serde(default)]
+    written: String,
     /// Those this version knows nothing about are kept as they are.
     sections: BTreeMap<String, Box<RawValue>>,
 }
@@ -149,6 +153,7 @@ impl State {
             format: FORMAT,
             cluster_uuid: self.cluster_uuid.clone(),
             changed_at_ms: self.changed_at_ms,
+            written: ulid::Ulid::new().to_string().to_lowercase(),
             sections: sections.collect(),
         };
         serde_json::to_vec(&stored).map(Bytes::from).map_err(Error::internal)
@@ -212,7 +217,12 @@ impl Registry {
             if before == Some(json.get()) {
                 return Ok(result);
             }
-            if self.commit(&base, S::NAME, Held::new(json)).await? {
+            let held = Held::new(json);
+            // What cannot be read again is lost, and all else in here with it.
+            if held.parse::<S>().is_err() {
+                return Err(Error::invalid(format!("[{}] cannot be stored: nested too deeply", S::NAME)));
+            }
+            if self.commit(&base, S::NAME, held).await? {
                 return Ok(result);
             }
         }

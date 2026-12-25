@@ -15,6 +15,7 @@ mod mapper;
 mod numbers;
 mod tokens;
 mod values;
+mod written;
 
 pub use bundle::{
     BuiltSplit, BuiltSplitFile, apply_deletes, build_split, build_split_file, unpack_split, unpack_split_file,

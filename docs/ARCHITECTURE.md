@@ -365,14 +365,22 @@ followed by deferred object deletion.
 ### Text analysis and synonyms
 
 Each text field has an analyzer: a tokenizer followed by filters. Analyzers
-are declared in the index settings using Elasticsearch's JSON shape and built
-on Tantivy's tokenizer pipeline.
+are declared in the index settings using Elasticsearch's JSON shape and give
+the same tokens as there; the tables and rules are those of Apache Lucene.
 
 - Tokenizers: standard (Unicode word boundaries), whitespace, keyword, ngram,
-  edge-ngram (for search-as-you-type), path hierarchy.
+  edge-ngram (for search-as-you-type), path hierarchy, patterns and more.
 - Filters: lowercase, ASCII folding, stop words, stemming (KStem and
-  Porter for English, Snowball for 16 other languages), length,
-  word-delimiter splitting, synonyms.
+  Porter for English, Snowball and light stemmers for other languages),
+  length, word-delimiter splitting, synonyms and more.
+- Patterns are written for Java. They are translated to Rust's syntax where
+  the two differ, and refused where that is not possible.
+- `_analyze` runs the same code as indexing, but every filter: indexing leaves
+  out synonyms and a final shingle or edge n-gram filter, and keeps the parts
+  that a word-delimiter filter makes of a word at one position. What only
+  `_analyze` shows, such as offsets in UTF-16 units, is worked out there.
+- A new index is checked in full, also the parts nothing uses. One that
+  exists is opened with whatever it was created with.
 - A field can have a separate `search_analyzer`, and sub-fields
   (`title`, `title.raw`, `title.autocomplete`) indexed differently.
 

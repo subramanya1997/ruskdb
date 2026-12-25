@@ -7,7 +7,7 @@ use std::ops::Bound;
 use ruskdb_common::{Error, Kind, Problem, Result};
 use ruskdb_dates::{DateFormat, Locale, TimeZone};
 use ruskdb_split::MappedField;
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use super::options::{Options, illegal, on_shard, scalar_text, token, unreadable};
 
@@ -103,8 +103,18 @@ pub(crate) fn range(
     ))
 }
 
-/// The one moment `value` says, as the field holds it. `None` if no document
-/// can have it.
+/// The first and the last moment of what `value` says, which is a whole day
+/// if it names one and no time.
+pub(crate) fn period(field: &MappedField, value: &Value, now: i128) -> Result<(i64, i64)> {
+    let both = Map::from_iter([("gte".to_string(), value.clone()), ("lte".to_string(), value.clone())]);
+    match range(field, &Options::of("term", &both), now, false)? {
+        (Bound::Included(first), Bound::Included(last)) => Ok((first, last)),
+        _ => Err(illegal("value cannot be null")),
+    }
+}
+
+/// The one moment `value` says, as an index of the older formats holds it.
+/// `None` if no document can have it.
 pub(crate) fn moment(field: &MappedField, value: &Value, now: i128) -> Result<Option<i64>> {
     let format = &field.reading().format;
     let text = scalar_text(value)?;
