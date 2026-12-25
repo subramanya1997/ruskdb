@@ -20,7 +20,7 @@ pub(crate) struct Counter {
 /// Where values come from.
 enum From {
     One {
-        column: Column,
+        column: Box<Column>,
         allowed: Allowed,
         /// Raw values less than this do not occur. Codes count from here.
         base: u64,
@@ -36,7 +36,7 @@ impl Counter {
             None => column.bounds().unwrap_or((0, 0)),
         };
         let tally = Tally::new((last - base).saturating_add(1), subs, budget);
-        Self { tally, from: From::One { column, allowed, base, fetched: Fetched::default() } }
+        Self { tally, from: From::One { column: column.into(), allowed, base, fetched: Fetched::default() } }
     }
 
     /// For values of several fields together.
