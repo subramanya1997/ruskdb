@@ -468,6 +468,100 @@ async fn pipelines_route_what_updates_write() {
     }
 }
 
+/// Versions that pipelines give hold for updates, and for what these insert.
+#[tokio::test(flavor = "multi_thread")]
+async fn pipelines_give_updated_documents_versions() {
+    let api = Api::new();
+    let version = json!({ "set": { "field": "_version", "copy_from": "v" } });
+    put(&api, "version", json!([version, { "set": { "field": "_version_type", "value": "external" } }]))
+        .await;
+    api.ok("PUT", "/i", json!({ "settings": { "default_pipeline": "version" } })).await;
+    let update = async |id: &str, v: u32| {
+        let body = json!({ "doc": { "v": v }, "doc_as_upsert": true });
+        let (status, answer) = api.call("POST", &format!("/i/_update/{id}"), body).await;
+        (status, answer["_version"].clone())
+    };
+    assert_eq!(update("1", 5).await, (201, json!(5)));
+    assert_eq!(update("1", 9).await, (200, json!(9)));
+    assert_eq!(update("1", 7).await.0, 409);
+    assert_eq!(api.ok("GET", "/i/_doc/1", Value::Null).await["_source"], json!({ "v": 9 }));
+    let bulk = r#"
+        {"update":{"_id":"2"}}
+        {"doc":{"a":1},"upsert":{"v":9}}
+        {"update":{"_id":"2"}}
+        {"doc":{"a":1},"upsert":{"v":3}}
+        {"index":{"_id":"2"}}
+        {"v":7}
+    "#;
+    let answer: Value = serde_json::from_str(&api.text("POST", "/i/_bulk", bulk).await.1).unwrap();
+    let items = &answer["items"];
+    assert_eq!((&items[0]["update"]["_version"], &items[1]["update"]["_version"]), (&json!(9), &json!(10)));
+    assert_eq!(items[2]["index"]["status"], 409);
+}
+
+/// An update cannot take a document away from where it is, but a new one goes
+/// where it is sent. The answer has it as it was before all that.
+#[tokio::test(flavor = "multi_thread")]
+async fn updates_go_where_pipelines_send_them() {
+    let api = Api::new();
+    let to = |field: &str, from: &str| json!({ "set": { "field": field, "copy_from": from, "if": format!("ctx.{from} != null") } });
+    let drop = json!({ "drop": { "if": "ctx.drop == true" } });
+    put(
+        &api,
+        "to",
+        json!([to("_index", "index"), to("_id", "id"), drop, { "set": { "field": "seen", "value": 1 } }]),
+    )
+    .await;
+    api.ok("PUT", "/a", json!({ "settings": { "default_pipeline": "to" }, "aliases": { "also-a": {} } }))
+        .await;
+    let update = async |path: &str, doc: Value| {
+        let body = json!({ "doc": doc, "doc_as_upsert": true });
+        let (status, answer) = api.call("POST", &format!("/{path}?_source=true"), body).await;
+        (status, [&answer["_index"], &answer["_id"], &answer["get"]["_source"]].map(Clone::clone))
+    };
+    let elsewhere = json!({ "index": "b" });
+    assert_eq!(
+        update("a/_update/1", elsewhere.clone()).await,
+        (201, [json!("b"), json!("1"), elsewhere.clone()])
+    );
+    assert_eq!(update("a/_update/1", elsewhere).await.0, 409);
+    let renamed = json!({ "id": "2x" });
+    assert_eq!(update("a/_update/2", renamed.clone()).await, (201, [json!("a"), json!("2x"), renamed]));
+    // Behind the alias it is where it is said to be.
+    let same = json!({ "index": "a" });
+    assert_eq!(update("also-a/_update/3", same.clone()).await, (201, [json!("a"), json!("3"), same]));
+    let more = json!({ "index": "a", "n": 1, "seen": 1 });
+    assert_eq!(update("also-a/_update/3", json!({ "n": 1 })).await, (200, [json!("a"), json!("3"), more]));
+    assert_eq!(update("a/_update/3", json!({ "id": "4" })).await.0, 409);
+    assert_eq!(api.call("GET", "/a/_doc/4", Value::Null).await.0, 404);
+
+    for (id, version, source) in [
+        ("3", -3, json!({ "index": "a", "seen": 1, "n": 1, "drop": true })),
+        ("5", -4, json!({ "drop": true })),
+    ] {
+        let body = json!({ "doc": { "drop": true }, "doc_as_upsert": true });
+        let dropped = api.ok("POST", &format!("/a/_update/{id}?_source=true"), body).await;
+        assert_eq!((&dropped["result"], &dropped["_version"]), (&json!("noop"), &json!(version)));
+        assert_eq!(dropped["get"], json!({ "found": true, "_source": source }));
+    }
+
+    // Where a name leads that no document can be written to matters only for
+    // those that are still for it in the end.
+    api.ok("PUT", "/c", Value::Null).await;
+    let actions = json!([{ "add": { "indices": ["b", "c"], "alias": "both" } }]);
+    api.ok("POST", "/_aliases", json!({ "actions": actions })).await;
+    let sent = api.ok("PUT", "/both/_doc/7?pipeline=to", json!({ "index": "c" })).await;
+    assert_eq!(sent["_index"], "c");
+    assert_eq!(api.call("PUT", "/both/_doc/7?pipeline=to", json!({})).await.0, 400);
+    let bulk = "{\"index\":{}}\n{\"index\":\"c\"}\n{\"index\":{}}\n{}\n";
+    let answer = api.text("POST", "/both/_bulk?pipeline=to", bulk).await.1;
+    let answer: Value = serde_json::from_str(&answer).unwrap();
+    assert_eq!(
+        ["0", "1"].map(|n| &answer["items"][n.parse::<usize>().unwrap()]["index"]["status"]),
+        [201, 400]
+    );
+}
+
 /// Copies and changes of many documents at once.
 #[tokio::test(flavor = "multi_thread")]
 async fn queries_send_what_they_find_through_pipelines() {
