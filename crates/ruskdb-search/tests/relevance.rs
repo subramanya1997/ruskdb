@@ -322,6 +322,34 @@ async fn analyzed_catalogue() -> TestCluster {
     cluster
 }
 
+/// A long value is found by itself, not together with every other long one.
+#[tokio::test(flavor = "multi_thread")]
+async fn long_normalized_keywords_stay_apart() {
+    let c = analyzed_catalogue().await;
+    let brand = |letter: &str, length: usize| format!("É{}", letter.repeat(length));
+    let mut docs = vec![json!({ "_id": "empty", "brand": "" })];
+    for length in [250, 253, 254, 255, 1000, 30_000] {
+        for letter in ["A", "B"] {
+            docs.push(json!({ "_id": format!("{letter}{length}"), "brand": brand(letter, length) }));
+        }
+    }
+    c.ingest_docs("parts", &docs).await.unwrap();
+    for length in [250, 253, 254, 255, 1000, 30_000] {
+        let id = format!("A{length}");
+        for value in [brand("A", length), brand("a", length)] {
+            for query in [json!({ "term": { "brand": value } }), json!({ "match": { "brand": value } })] {
+                assert_eq!(c.search_ids("parts", json!({ "query": query })).await, [id.as_str()]);
+            }
+        }
+    }
+    let empty = json!({ "query": { "term": { "brand": "" } } });
+    assert_eq!(c.search_ids("parts", empty).await, ["empty"]);
+    let mut longer =
+        c.search_ids("parts", json!({ "query": { "prefix": { "brand": brand("a", 255) } } })).await;
+    longer.sort();
+    assert_eq!(longer, ["A1000", "A255", "A30000"]);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn analyzers_decide_what_matches() {
     let c = analyzed_catalogue().await;

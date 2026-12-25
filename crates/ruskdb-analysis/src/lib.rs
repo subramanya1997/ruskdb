@@ -140,13 +140,7 @@ impl Analyzer {
     }
 
     fn run(&self, text: &str, original_ranges: bool) -> Vec<Token> {
-        let inner = &self.0;
-        // `origin[i]` is the byte of `text` that byte `i` of `filtered` came from.
-        let (filtered, origin) = chars::apply(&inner.char_filters, text, original_ranges);
-        let mut tokens = inner.tokenizer.tokenize(&filtered);
-        for filter in &inner.filters {
-            tokens = filter.apply(tokens);
-        }
+        let (mut tokens, origin) = self.all_words(text, original_ranges);
         tokens.retain(|t| !t.text.is_empty() && t.text.len() <= MAX_TOKEN_BYTES);
         if let Some(origin) = origin {
             for token in &mut tokens {
@@ -161,6 +155,18 @@ impl Analyzer {
             }
         }
         tokens
+    }
+
+    /// The words of `text`, however long. `origin[i]` is the byte of `text`
+    /// that byte `i` came from after the character filters.
+    fn all_words(&self, text: &str, original_ranges: bool) -> (Vec<Token>, Option<Vec<usize>>) {
+        let inner = &self.0;
+        let (filtered, origin) = chars::apply(&inner.char_filters, text, original_ranges);
+        let mut tokens = inner.tokenizer.tokenize(&filtered);
+        for filter in &inner.filters {
+            tokens = filter.apply(tokens);
+        }
+        (tokens, origin)
     }
 
     /// True when every value becomes tokens at one position: the whole
@@ -190,9 +196,12 @@ impl Analyzer {
         }
     }
 
-    /// For a keyword field: the whole value as one normalized string.
+    /// For a keyword field: the whole value as one normalized string. The
+    /// limit on the length of a word is not for these, as nothing would be
+    /// left of a longer value.
     pub fn normalize(&self, text: &str) -> String {
-        self.words(text).into_iter().next().map(|t| t.text).unwrap_or_default()
+        let (words, _) = self.all_words(text, false);
+        words.into_iter().next().map(|t| t.text).unwrap_or_default()
     }
 }
 

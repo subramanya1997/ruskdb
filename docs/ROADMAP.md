@@ -115,7 +115,6 @@ Goal: relevance features a search product needs, all changeable without reindexi
 - [x] Index format 2 for new indexes: documents compressed with zstd, keywords without norms, keyword sub-fields without columns, whole-value text without positions
 - [x] `_disk_usage`: bytes per field and kind of data
 - [ ] Infix `ngram` filters are still indexed as written
-- [ ] Values over 255 bytes in a `keyword` with a normalizer are indexed as empty, so a search for one finds every document that has such a value
 - [ ] Share storage between analyzers that differ only by a filter that changes little (ASCII folding)
 - [ ] Index-time synonyms; an `_analyze` endpoint
 - [x] `fuzzy` and `fuzziness`, `match_phrase` with slop, `match_phrase_prefix`, `multi_match`, `dis_max`, `constant_score`

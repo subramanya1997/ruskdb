@@ -151,6 +151,9 @@ fn normalizers_and_errors() {
     );
     assert_eq!(r.normalizer("plain").unwrap().normalize("Café Société"), "cafe societe");
     assert_eq!(r.normalizer("lowercase").unwrap().normalize("ABC"), "abc");
+    // A keyword is one value of any length, not a word that is too long.
+    let long = "É ".repeat(5000);
+    assert_eq!(r.normalizer("plain").unwrap().normalize(&long), "e ".repeat(5000));
     assert!(r.normalizer("nope").is_err());
 
     let broken = |analysis: serde_json::Value| {
