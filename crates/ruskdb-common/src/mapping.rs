@@ -950,8 +950,8 @@ pub fn arrange(
         return Err(too_deep(DEEPEST as u64));
     }
     if dotted {
-        if fields.keys().any(|name| name.trim().is_empty()) {
-            return Err(mapping_error("field name cannot contain only whitespaces"));
+        if let Some(name) = fields.keys().find(|name| name.trim().is_empty()) {
+            return Err(blank_name(name, name));
         }
         if let Cow::Owned(joined) = joined(fields, path, dynamic, true)? {
             *fields = joined;
@@ -961,16 +961,25 @@ pub fn arrange(
         }
     } else {
         for (name, field) in std::mem::take(fields) {
-            if name.split('.').any(|part| part.trim().is_empty()) {
-                return Err(mapping_error(match name.is_empty() {
-                    true => "field name cannot be an empty string".to_string(),
-                    false => format!("field name cannot contain only whitespace or empty parts: [{name}]"),
-                }));
+            if let Some(blank) = name.split('.').find(|part| part.trim().is_empty()) {
+                return Err(blank_name(&name, blank));
             }
             insert(fields, &name, field, path, dynamic)?;
         }
     }
     Ok(())
+}
+
+/// The error of a name that is `blank` or has such a part.
+fn blank_name(name: &str, blank: &str) -> Error {
+    let mut why = match blank.is_empty() {
+        true => "field name cannot be an empty string".to_string(),
+        false => "field name cannot contain only whitespaces".to_string(),
+    };
+    if name != blank {
+        why.push_str(&format!(": [{name}]"));
+    }
+    Problem::bad("illegal_argument_exception", why).into()
 }
 
 fn insert(
@@ -1670,6 +1679,14 @@ mod tests {
         ] {
             let error = Mapping::from_request(&flat(fields.clone())).unwrap_err().to_string();
             assert!(error.contains(why), "{fields}: {error}");
+        }
+        for (name, why) in [
+            ("", "field name cannot be an empty string"),
+            ("a..b", "field name cannot be an empty string: [a..b]"),
+            ("a. ", "field name cannot contain only whitespaces: [a. ]"),
+        ] {
+            let error = Mapping::from_request(&json!({ "properties": { name: long } })).unwrap_err();
+            assert_eq!(error.to_string(), format!("Failed to parse mapping: {why}"));
         }
         let error = Mapping::from_request(&json!({ "subobjects": "auto" })).unwrap_err().to_string();
         assert!(error.contains("unknown subobjects value: auto"), "{error}");
