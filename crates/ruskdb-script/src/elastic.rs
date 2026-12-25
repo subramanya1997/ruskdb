@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use ruskdb_geo::{haversine, plane_distance};
 
-use crate::api::vectors::Elements;
+use crate::api::vectors::{Elements, Own};
 use crate::error::{Result, illegal_argument};
 use crate::text::{Out, java_double};
 use crate::types::{self, ClassId};
@@ -148,6 +148,14 @@ impl Object for Bytes {
 pub(crate) struct Vector {
     pub numbers: Box<[f32]>,
     pub elements: Elements,
+    /// See [`Own`].
+    pub length: Option<f32>,
+}
+
+impl Vector {
+    pub fn as_own(&self) -> Own<'_> {
+        Own { numbers: &self.numbers, elements: self.elements, length: self.length }
+    }
 }
 
 impl Object for Vector {

@@ -493,6 +493,7 @@ impl SearchService {
         let mut profile = request.profile.then(|| {
             let schema = ctx.builder.mapper().schema();
             Profile {
+                sections: nearest.efforts.clone(),
                 times: Times { planning: planning.elapsed(), ..Times::default() },
                 query: describe(plan.hits_query.as_ref().unwrap_or(&plan.query).as_ref(), schema),
                 passes: plan.passes.iter().map(|pass| pass.described(schema)).collect(),
