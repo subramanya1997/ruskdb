@@ -19,7 +19,7 @@ use crate::{Element, Numbers, bfloats};
 /// of bytes as hexadecimal digits, two to a byte. Numbers of more than a byte
 /// have their most significant one first. Of such vectors `dims` tells apart
 /// those of 32 and of 16 bits; if it is not known they are taken to have 32,
-/// and what may be base64 is taken to be that.
+/// and digits that make whole groups of base64 are taken to be that.
 pub fn decode(text: &str, element: Element, dims: Option<usize>) -> Result<Numbers, String> {
     read(text, element, dims, !element.is_float())
 }
@@ -40,6 +40,8 @@ fn read(text: &str, element: Element, dims: Option<usize>, takes_digits: bool) -
     };
     let Some(dims) = dims else {
         return match (bytes, digits) {
+            // Only base64 that was not padded has a length like this.
+            (_, Some(digits)) if !text.len().is_multiple_of(4) => Ok(of_digits(digits)),
             (Some(bytes), _) if !element.is_float() => Ok(signed(bytes)),
             (Some(bytes), _) if bytes.len() % 4 == 0 => Ok(floats(&bytes)),
             (Some(bytes), _) => Err(format!(
@@ -141,6 +143,7 @@ mod tests {
         // Four hexadecimal digits are three bytes of base64.
         assert_eq!(bytes("0102", Some(3)), Ok(Numbers::Bytes(vec![-45, 93, 54])));
         assert_eq!(bytes("0102", None), Ok(Numbers::Bytes(vec![-45, 93, 54])));
+        assert_eq!(bytes("0102ff", None), Ok(Numbers::Bytes(vec![1, 2, -1])));
         assert_eq!(bytes("ff", Some(1)), Ok(Numbers::Bytes(vec![-1])));
         assert!(bytes("0102030a", Some(3)).unwrap_err().contains("dimensions [4] than the expected [3]"));
         assert!(bytes("01020z", Some(3)).unwrap_err().contains("byte length [4] does not match"));

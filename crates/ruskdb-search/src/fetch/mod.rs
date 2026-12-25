@@ -85,7 +85,8 @@ impl Fetcher {
             columns.extend(ColumnAsked::resolve(asked, ctx, index)?);
         }
         let builder = &ctx.builder;
-        if request.source_filter.is_some() && *builder.mapper().kept_source() == KeptSource::Nothing {
+        let chooses = request.source_filter.as_ref().is_some_and(SourceFilter::chooses);
+        if chooses && *builder.mapper().kept_source() == KeptSource::Nothing {
             return Err(Error::invalid(format!(
                 "unable to fetch fields from _source field: _source is disabled in the mappings for index [{index}]"
             )));

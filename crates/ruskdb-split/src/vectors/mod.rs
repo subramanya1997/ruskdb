@@ -10,7 +10,7 @@ mod spool;
 
 use std::sync::Arc;
 
-use ruskdb_common::{DenseVector, Error, FieldMapping, Problem, Result, java_text};
+use ruskdb_common::{DenseVector, Error, FieldMapping, Problem, Result, java_text, token};
 use ruskdb_vector::{Encoded, Numbers, Space};
 use serde_json::Value;
 
@@ -50,18 +50,6 @@ enum Unreadable {
     Malformed(String),
     /// It is one the field cannot have.
     Unfit(String),
-}
-
-/// How Elasticsearch's parser calls what a value begins with.
-pub fn token(value: &Value) -> &'static str {
-    match value {
-        Value::Null => "VALUE_NULL",
-        Value::Bool(_) => "VALUE_BOOLEAN",
-        Value::Number(_) => "VALUE_NUMBER",
-        Value::String(_) => "VALUE_STRING",
-        Value::Array(_) => "START_ARRAY",
-        Value::Object(_) => "START_OBJECT",
-    }
 }
 
 /// What a value in a document comes to.
