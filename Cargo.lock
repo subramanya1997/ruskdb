@@ -2164,6 +2164,7 @@ dependencies = [
 name = "ruskdb-common"
 version = "0.0.1"
 dependencies = [
+ "ruskdb-vector",
  "serde",
  "serde_json",
  "thiserror",
@@ -2310,6 +2311,7 @@ dependencies = [
  "ruskdb-dates",
  "ruskdb-storage",
  "ruskdb-testkit",
+ "ruskdb-vector",
  "serde",
  "serde_json",
  "stable_deref_trait",
@@ -2352,7 +2354,8 @@ dependencies = [
 name = "ruskdb-vector"
 version = "0.0.1"
 dependencies = [
- "ruskdb-common",
+ "base64 0.22.1",
+ "rand 0.9.5",
 ]
 
 [[package]]

@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use parking_lot::{Mutex, RwLock};
 use ruskdb_common::{Error, IndexConfig, Result};
 use ruskdb_metastore::{Manifest, Metastore, SplitMeta, now_ms, split_key};
-use ruskdb_split::{DocMapper, build_split_file};
+use ruskdb_split::{DocMapper, DocVector, VectorSpool, build_split_file};
 use ruskdb_storage::Storage;
 use tantivy::merge_policy::NoMergePolicy;
 use tantivy::{Index, IndexWriter, TantivyDocument, Term};
@@ -49,7 +49,13 @@ pub(crate) struct Operation {
     pub input: usize,
     /// The document to write. Deletions have none, and neither does what
     /// depends on the document there is.
-    pub doc: Option<TantivyDocument>,
+    pub doc: Option<Document>,
+}
+
+/// A document to be added to a split.
+pub(crate) struct Document {
+    pub doc: TantivyDocument,
+    pub vectors: Vec<DocVector>,
 }
 
 /// What came of one operation.
@@ -208,6 +214,7 @@ pub(crate) struct Draft {
     /// Those of the schema it was opened with.
     num_fields: usize,
     pub writer: Arc<IndexWriter>,
+    pub vectors: Arc<Mutex<VectorSpool>>,
     pub source_bytes: usize,
     pub time_range: Option<(i64, i64)>,
     pub multi_valued: BTreeSet<String>,
@@ -369,9 +376,10 @@ async fn add(ctx: &IndexerContext, pending: &mut Option<Pending>, batch: Batch) 
     let mut changes = Vec::with_capacity(batch.operations.len());
     for Operation { id, write, input, mut doc } in batch.operations {
         let place = p.operations;
-        if let Some(doc) = &mut doc {
-            batch.mapper.set_place(doc, place);
+        if let Some(document) = &mut doc {
+            batch.mapper.set_place(&mut document.doc, place);
         }
+        let doc = doc.map(|document| (place, document));
         if write == Write::New {
             p.new += 1;
             p.operations += 1;
@@ -429,21 +437,23 @@ async fn add(ctx: &IndexerContext, pending: &mut Option<Pending>, batch: Batch) 
     draft.multi_valued.extend(batch.multi_valued);
     // `add_document` blocks when tantivy's indexing threads fall behind,
     // which is the backpressure we want, but not on an async worker.
-    let writer = draft.writer.clone();
+    let (writer, spool) = (draft.writer.clone(), draft.vectors.clone());
     tokio::task::spawn_blocking(move || {
         for (before, doc) in changes {
             if let Some(term) = before {
                 writer.delete_term(term);
             }
-            if let Some(doc) = doc {
-                writer.add_document(doc)?;
+            if let Some((place, Document { doc, vectors })) = doc {
+                if !vectors.is_empty() {
+                    spool.lock().add(place, vectors)?;
+                }
+                writer.add_document(doc).map_err(|e| Error::Index(e.to_string()))?;
             }
         }
-        Ok::<_, tantivy::TantivyError>(())
+        Ok(())
     })
     .await
     .map_err(Error::internal)?
-    .map_err(|e| Error::Index(e.to_string()))
 }
 
 pub(crate) fn open(ctx: &IndexerContext, mapper: &DocMapper) -> Result<Draft> {
@@ -464,6 +474,7 @@ pub(crate) fn open(ctx: &IndexerContext, mapper: &DocMapper) -> Result<Draft> {
     // inside it first would be wasted work. Compaction merges splits later.
     writer.set_merge_policy(Box::new(NoMergePolicy));
     Ok(Draft {
+        vectors: Arc::new(Mutex::new(VectorSpool::new(dir.path()))),
         dir,
         num_fields: mapper.schema().num_fields(),
         writer: Arc::new(writer),
@@ -644,7 +655,7 @@ async fn publish_split(
     mut found: HashMap<String, Found>,
     report: &mut CommitReport,
 ) -> Result<Published> {
-    let Draft { dir, writer, source_bytes, time_range, multi_valued, .. } = draft;
+    let Draft { dir, writer, vectors, source_bytes, time_range, multi_valued, .. } = draft;
     let started = Instant::now();
     let path = dir.path().to_path_buf();
     let single_segment = ctx.config.single_segment_splits;
@@ -666,7 +677,10 @@ async fn publish_split(
             }
         }
         drop(segments);
+        let index = writer.index().clone();
         writer.wait_merging_threads().map_err(err)?;
+        let vectors = std::mem::replace(&mut *vectors.lock(), VectorSpool::new(&path));
+        vectors.finish(&index)?;
         build_split_file(&path, &path.join("split.bundle"))
     })
     .await

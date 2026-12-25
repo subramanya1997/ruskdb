@@ -15,6 +15,7 @@ mod mapper;
 mod numbers;
 mod tokens;
 mod values;
+mod vectors;
 mod written;
 
 pub use bundle::{
@@ -31,6 +32,10 @@ pub use numbers::{
 };
 pub use tokens::TokenCounts;
 pub use values::{Reading, Scalar, ip_text, parse_ip};
+pub use vectors::{
+    DocIds, DocVector, FieldVectors, Magnitudes, Part, SegmentVectors, VectorField, VectorSpool, join_vectors,
+    token,
+};
 
 /// The error for a failed read through tantivy. Trouble with the bucket,
 /// which may pass, is told apart from trouble with the data.

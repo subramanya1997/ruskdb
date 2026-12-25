@@ -7,6 +7,7 @@ mod glob;
 mod kind;
 mod mapping;
 mod routing;
+mod vectors;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
@@ -20,6 +21,7 @@ pub use glob::glob;
 pub use kind::{FieldType, Kind, mapping_error};
 pub use mapping::{Dynamic, FieldMapping, Leaf, METADATA, Mapping, java_text};
 pub use routing::Routing;
+pub use vectors::DenseVector;
 
 /// The `analysis` section of index settings, in Elasticsearch's shape. The
 /// definitions are kept as written and built by `ruskdb-analysis`.

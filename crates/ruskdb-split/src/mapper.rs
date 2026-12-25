@@ -22,6 +22,7 @@ use crate::document::Tree;
 use crate::infer::{as_problem, check_templates};
 use crate::numbers::{IGNORED_FIELD, PLACE_FIELD, ROUTING_FIELD};
 use crate::values::{DATE_FORMAT, DATE_NANOS_FORMAT, Reading, Scalar};
+use crate::vectors::VectorField;
 
 /// The places between two values of an array.
 const VALUE_GAP: usize = 100;
@@ -125,6 +126,7 @@ pub struct DocMapper {
     system: Option<SystemFields>,
     pub(crate) fields: Vec<MappedField>,
     names: HashMap<String, usize>,
+    pub(crate) vectors: Vec<VectorField>,
     pub(crate) timestamp: Option<Field>,
     tokenizers: TokenizerManager,
     registry: Registry,
@@ -456,8 +458,12 @@ impl DocMapper {
             fields: Vec::with_capacity(leaves.len()),
             shared: HashMap::new(),
         };
+        let mut vectors = Vec::new();
         for leaf in &leaves {
-            fields.add(leaf)?;
+            match VectorField::new(&leaf.path, leaf.field).filter(|_| grows) {
+                Some(field) => vectors.push(field),
+                None => fields.add(leaf)?,
+            }
         }
         let Fields { tokenizers, registry, builder, fields, .. } = fields;
         let names: HashMap<String, usize> =
@@ -469,9 +475,10 @@ impl DocMapper {
             id,
             source,
             system,
-            tree: Tree::new(config, &fields)?,
+            tree: Tree::new(config, &fields, &vectors)?,
             fields,
             names,
+            vectors,
             timestamp,
             tokenizers,
             registry,
@@ -513,6 +520,16 @@ impl DocMapper {
     /// All there is to know about a field.
     pub fn mapped(&self, name: &str) -> Option<&MappedField> {
         self.names.get(name).map(|n| &self.fields[*n])
+    }
+
+    /// A field of vectors.
+    pub fn vector(&self, name: &str) -> Option<&VectorField> {
+        self.vectors.iter().find(|field| *field.name == *name)
+    }
+
+    /// All fields of vectors.
+    pub fn vectors(&self) -> &[VectorField] {
+        &self.vectors
     }
 
     /// The analyzer for queries on a text field, if it does not use the

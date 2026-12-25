@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use ruskdb_common::{Error, Result};
 use ruskdb_metastore::{Metastore, RetiredSplit, SplitMeta, deletes_key, now_ms, split_key};
 use ruskdb_split::{
-    SegmentTable, SplitCache, TokenCounts, Versions, apply_deletes, build_split_file, complete_lengths,
-    unpack_split_file, widest_schema,
+    Part, SegmentTable, SegmentVectors, SplitCache, TokenCounts, Versions, apply_deletes, build_split_file,
+    complete_lengths, join_vectors, unpack_split_file, widest_schema,
 };
 use ruskdb_storage::Storage;
 use tantivy::index::SegmentId;
@@ -203,6 +203,16 @@ pub async fn merge_splits(
                         ));
                     }
                     table.write(&path, &merged.id().uuid_string())?;
+                    let vectors = group.iter().zip(&parts).map(|(id, (_, segment))| {
+                        let alive = segment.alive_bitset();
+                        Ok(Part {
+                            vectors: SegmentVectors::open(index.directory(), &id.uuid_string())?,
+                            max_doc: segment.max_doc(),
+                            is_alive: Box::new(move |doc| alive.is_none_or(|alive| alive.is_alive(doc))),
+                        })
+                    });
+                    let vectors: Vec<Part<'_>> = vectors.collect::<Result<_>>()?;
+                    join_vectors(&path, &merged.id().uuid_string(), merged.max_doc(), &vectors)?;
                 }
                 if group.iter().any(|s| shrunk.contains(s) || counts.covers(*s)) {
                     to_count.extend(merged.map(|segment| segment.id()));

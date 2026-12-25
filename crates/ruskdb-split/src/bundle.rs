@@ -27,6 +27,7 @@ use crate::deletes::DeletedDocs;
 use crate::directory::RecordingDirectory;
 use crate::index_err;
 use crate::numbers::{HOT_TABLE_BYTES, table_path};
+use crate::vectors::{SegmentVectors, vectors_path};
 
 pub(crate) const MAGIC: &[u8; 4] = b"RSK1";
 const FORMAT_VERSION: u32 = 1;
@@ -139,6 +140,7 @@ fn write_split(dir: &Path, out: &mut impl Write) -> Result<Layout> {
     names.extend(metas.list_segment_files());
     let tables = metas.segments.iter().map(|segment| table_path(&segment.id().uuid_string()));
     names.extend(tables);
+    names.extend(metas.segments.iter().map(|segment| vectors_path(&segment.id().uuid_string())));
     names.retain(|name| dir.join(name).is_file());
     names.sort();
 
@@ -156,6 +158,7 @@ fn write_split(dir: &Path, out: &mut impl Write) -> Result<Layout> {
         if std::fs::metadata(dir.join(&table)).is_ok_and(|table| table.len() <= HOT_TABLE_BYTES) {
             recorder.atomic_read(&table).map_err(index_err)?;
         }
+        SegmentVectors::open(&recorder, &segment.segment_id().uuid_string())?;
     }
     let recorded = recorder.take();
     drop(searcher);
