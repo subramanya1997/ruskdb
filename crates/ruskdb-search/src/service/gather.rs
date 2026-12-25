@@ -12,14 +12,13 @@ use ruskdb_metastore::SplitMeta;
 use ruskdb_split::DocMapper;
 use serde_json::{Value, json};
 use tantivy::DocAddress;
-use tantivy::aggregation::agg_req::Aggregations;
-use tantivy::aggregation::intermediate_agg_result::IntermediateAggregationResults;
 use tantivy::query::{BoostQuery, Query};
 
 use super::failures::Stop;
 use super::finish::limit_total;
 use super::vocabulary::TermsFromDictionary;
 use super::{Moment, OpenSplit, Part, QueryContext, SearchService, join_err};
+use crate::aggs;
 use crate::describe::describe;
 use crate::fetch::Fetcher;
 use crate::leaf::{self, CountPlan, Known, LeafRequest, LeafResponse, Limits, Separate};
@@ -44,11 +43,15 @@ pub(super) struct Gathered {
     pub fetcher: Arc<Fetcher>,
     pub ranking: Ranking,
     pub collapse: Option<Key>,
-    pub aggs: Option<Aggregations>,
+    pub aggs: Option<Arc<aggs::Bound>>,
+    /// What loads the documents that aggregations return, by number of the
+    /// aggregation.
+    pub sections: HashMap<usize, Arc<Fetcher>>,
     /// Its best candidates, the best first, with the split they are in.
     pub candidates: Vec<(usize, Candidate)>,
     pub splits: HashMap<usize, OpenSplit>,
-    pub merged_aggs: Option<IntermediateAggregationResults>,
+    /// What its splits contribute to the aggregations.
+    pub parts: Vec<aggs::Partial>,
     pub total: u64,
     pub capped: bool,
     pub max_score: Option<f32>,
@@ -235,6 +238,7 @@ impl SearchService {
         &self,
         (number, part): (usize, &Part),
         asked: &SearchRequest,
+        aggs: Option<&Arc<aggs::Request>>,
         shortcuts: bool,
         moment: Moment<'_>,
     ) -> Result<Outcome, Stop> {
@@ -265,13 +269,26 @@ impl SearchService {
             ranking.after = Some(after.to_vec());
         }
         let explain = request.explain.then(|| Scoring { query: query.box_clone(), passes: passes.clone() });
+        let mut sections = HashMap::new();
+        for (number, section) in aggs.into_iter().flat_map(|aggs| aggs.sections()) {
+            let section = SearchRequest {
+                query: asked.query.clone(),
+                named_scores: asked.named_scores,
+                ..section.clone()
+            };
+            let named = named.iter().map(|(name, query)| (name.clone(), query.box_clone())).collect();
+            let explain =
+                section.explain.then(|| Scoring { query: query.box_clone(), passes: Arc::default() });
+            sections.insert(number, Arc::new(Fetcher::new(&ctx, index, &section, explain, named)?));
+        }
         // What an alias hides is no reason to highlight anything.
         let fetcher = Arc::new(Fetcher::new(&ctx, index, asked, explain, named)?);
-        let aggs: Option<Aggregations> = match &request.aggs {
-            Some(aggs) => Some(
-                serde_json::from_value(aggs.clone())
-                    .map_err(|e| Error::InvalidRequest(format!("invalid aggregations: {e}")))?,
-            ),
+        let aggs = match aggs {
+            Some(aggs) => {
+                let (config, builder, filter) = (&ctx.config, &ctx.builder, part.filter.as_deref());
+                let binding = aggs::Binding { index, number: number as u64, config, builder, filter, now };
+                Some(Arc::new(aggs.bind(&binding, shortcuts)?))
+            }
             None => None,
         };
         let share = match &request.slice {
@@ -285,9 +302,10 @@ impl SearchService {
             ranking: ranking.clone(),
             collapse: collapse.clone(),
             aggs: aggs.clone(),
+            sections,
             candidates: Vec::new(),
             splits: HashMap::new(),
-            merged_aggs: None,
+            parts: Vec::new(),
             total: 0,
             capped: false,
             max_score: None,
@@ -322,11 +340,12 @@ impl SearchService {
             && request.size == 0
             && limits.first.is_none()
             && request.suggest.is_none()
-            && !request.typed_keys
             && let Some(aggs_json) = &request.aggs
             && let Some(plan) = TermsFromDictionary::detect(aggs_json, ctx.builder.mapper())
         {
-            let mut response = self.terms_from_dictionary(index, manifest, plan, stats, started).await?;
+            let typed = request.typed_keys;
+            let mut response =
+                self.terms_from_dictionary(index, manifest, plan, typed, stats, started).await?;
             limit_total(&mut response, request, false);
             if let Some(profile) = &mut profile {
                 profile.times.aggregating = started.elapsed().saturating_sub(profile.times.planning);
@@ -349,11 +368,12 @@ impl SearchService {
             end += split.num_docs + split.deletes.as_ref().map_or(0, |deletes| deletes.count);
             splits.push(Placed { number, split: split.clone(), places: base..end });
         }
+        let needs_all = aggs.as_ref().is_some_and(|aggs| aggs.request.needs_all_splits);
         let by_place = request.slice.as_ref().filter(|_| limits.share.is_none());
         let limits = Limits { places: by_place.map(|slice| places(slice, end)), ..limits };
         splits.retain(|Placed { split, places, .. }| {
             let inside = |slice: &Range<u64>| slice.start < places.end && places.start < slice.end;
-            limits.places.as_ref().is_none_or(inside) && overlaps(split.time_range, bounds)
+            limits.places.as_ref().is_none_or(inside) && (needs_all || overlaps(split.time_range, bounds))
         });
 
         // A rescorer may look further down than the page does.
@@ -371,8 +391,13 @@ impl SearchService {
             matches!(count, CountPlan::Skip).then(|| splits.iter().map(|s| s.split.num_docs).sum::<u64>());
         // Aggregations over every document of a split depend on nothing
         // but the split and what is deleted from it: computed once, kept.
-        let whole_aggs: Option<String> = match &request.aggs {
-            Some(aggs) if everything && top_k == 0 && limits.is_none() => Some(aggs.to_string()),
+        let only_split = splits.len() == 1;
+        let whole_aggs: Option<String> = match (&request.aggs, &aggs) {
+            (Some(json), Some(aggs))
+                if everything && top_k == 0 && limits.is_none() && !aggs.request.is_fleeting =>
+            {
+                Some(format!("{json}{}{}", aggs.reading(), shortcuts && only_split))
+            }
             _ => None,
         };
         // "Newest N" (or oldest) over everything: the total is known and the
@@ -408,8 +433,8 @@ impl SearchService {
                 top_k,
                 ranking: ranking.clone(),
                 collapse,
-                aggs,
-                tokenizers: ctx.builder.tokenizers().clone(),
+                aggs: aggs.clone(),
+                only_split,
                 count,
                 counted: Default::default(),
                 // Where there is a limit, splits may be searched in vain.
@@ -437,6 +462,7 @@ impl SearchService {
         // Merge: totals add, aggregations merge, hits are re-ranked globally.
         let merging = Instant::now();
         found.total = known_total.unwrap_or(0);
+        let mut parts = Vec::new();
         for Leaf { number, found: leaf, times } in leaves {
             if let Some(profile) = &mut profile {
                 profile.times.opening += times.opening;
@@ -453,14 +479,15 @@ impl SearchService {
             found.capped |= leaf.total_capped;
             found.cut_short |= leaf.cut_short;
             found.max_score = max_of(found.max_score, leaf.max_score);
-            if let Some(leaf_aggs) = leaf.aggs {
-                match &mut found.merged_aggs {
-                    None => found.merged_aggs = Some(leaf_aggs),
-                    Some(all) => all.merge_fruits(leaf_aggs).map_err(|e| Error::Index(e.to_string()))?,
-                }
+            if let (Some(aggs), Some(mut own)) = (&aggs, leaf.aggs) {
+                aggs.request.stamp(&mut own, |found| found.address.split = number as u32);
+                parts.push(own);
             }
             found.candidates.extend(leaf.hits.into_iter().map(|hit| (number, hit)));
             found.splits.insert(number, open);
+        }
+        if let Some(aggs) = &aggs {
+            found.parts = aggs.request.merge(parts)?;
         }
         // Ties break on split and document order, so paging is stable.
         let place = |(split, hit): &(usize, Candidate)| (0, *split, hit.doc);

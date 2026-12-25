@@ -5,7 +5,7 @@
 //! [`Building`] one request: what time it is, what has been spent on it and
 //! which clauses have names.
 
-mod automaton;
+pub(crate) mod automaton;
 mod compound;
 pub(crate) mod constant;
 mod dates;
@@ -15,7 +15,7 @@ mod options;
 pub(crate) mod pattern;
 mod phrases;
 mod positions;
-mod regexp;
+pub(crate) mod regexp;
 pub(crate) mod similarity;
 mod stretches;
 mod term_level;

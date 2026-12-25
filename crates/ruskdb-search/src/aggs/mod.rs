@@ -1,0 +1,157 @@
+//! Aggregations: numbers and buckets over the documents a query matches.
+//!
+//! A [`Request`] is read once, looked up in the mapping of each index
+//! ([`Request::bind`]) and run on each split. What the segments of a split
+//! find is joined, and so is what splits and indexes find; only the end of
+//! it, [`Request::finish`], picks what is shown and computes from it.
+
+mod answer;
+mod block;
+mod bucket;
+mod collect;
+mod column;
+mod decimal;
+mod metric;
+mod moving;
+mod options;
+mod order;
+mod partial;
+mod pipeline;
+mod registry;
+mod slots;
+mod source;
+mod tree;
+mod value;
+
+use std::sync::Arc;
+
+use ruskdb_common::Result;
+use serde_json::Value;
+
+pub(crate) use answer::{Answers, Style};
+pub(crate) use block::check_buckets;
+pub(crate) use collect::{Bound, Collected, Place};
+pub(crate) use metric::top::{Address, Found, hit_json};
+pub(crate) use partial::Partial;
+pub(crate) use source::Binding;
+
+use answer::Finishing;
+use options::refused;
+use source::Shape;
+use tree::Level;
+use value::Held;
+
+use crate::ranking::Ranking;
+use crate::request::SearchRequest;
+
+/// The aggregations of a search.
+pub(crate) struct Request {
+    level: Level,
+    /// How many there are.
+    count: usize,
+    /// Whether any returns documents.
+    has_hits: bool,
+    /// Whether documents and splits the query does not match matter.
+    pub needs_all_splits: bool,
+    /// Whether sketches have to be joined after they are finished.
+    wants_sketches: bool,
+    /// Whether the answer for a split can change although its documents do
+    /// not: with time, or with the splits before it.
+    pub is_fleeting: bool,
+}
+
+impl Request {
+    pub fn parse(json: &Value) -> Result<Self> {
+        let level = tree::parse(json)?;
+        let (mut count, mut has_hits) = (0, false);
+        let (mut needs_all_splits, mut wants_sketches) = (false, false);
+        let mut is_fleeting = crate::query::changes_with_time(json);
+        level.each(&mut |agg| {
+            count = count.max(agg.number + 1);
+            has_hits |= agg.what.section().is_some();
+            is_fleeting |= agg.what.is_tied_to_place();
+            needs_all_splits |= agg.what.needs_all_splits();
+            wants_sketches |= agg.subs.pipelines.iter().any(|sub| sub.kind == "cumulative_cardinality");
+        });
+        Ok(Self { level, count, has_hits, needs_all_splits, wants_sketches, is_fleeting })
+    }
+
+    /// Looks up the fields in an index, `only_index` if it is the only one.
+    pub fn bind(self: &Arc<Self>, binding: &Binding<'_>, only_index: bool) -> Result<Bound> {
+        let aggs = self.level.bind(binding)?;
+        let mut shapes = vec![Shape::default(); self.count];
+        fn collect(aggs: &[tree::BoundAgg], shapes: &mut [Shape]) {
+            for agg in aggs {
+                shapes[agg.number] = agg.what.shape();
+                collect(&agg.subs, shapes);
+            }
+        }
+        collect(&aggs, &mut shapes);
+        let everything = match binding.filter {
+            Some(filter) => Some(binding.builder.build_at(filter, binding.now)?.query),
+            None => None,
+        };
+        Ok(Bound { request: self.clone(), aggs, everything, shapes, only_index })
+    }
+
+    /// Joins what splits or indexes have found.
+    pub fn merge(&self, sets: Vec<Vec<Partial>>) -> Result<Vec<Partial>> {
+        self.level.merge(sets)
+    }
+
+    /// Tells of the documents in partial results where they are from.
+    pub fn stamp(&self, parts: &mut [Partial], mut with: impl FnMut(&mut Found)) {
+        if self.has_hits {
+            parts.iter_mut().for_each(|part| part.each_found(&mut with));
+        }
+    }
+
+    /// The answers. `bound` are all indexes that were searched.
+    pub fn finish(&self, parts: Vec<Partial>, bound: &[&Bound]) -> Result<Answers> {
+        // Words, addresses and numbers cannot be told in one answer.
+        let mut mixed = None;
+        self.level.each(&mut |agg| {
+            let held = bound.iter().filter_map(|bound| bound.shapes[agg.number].held);
+            let mut sorts = held.map(|held| match held {
+                Held::Word => 0,
+                Held::Address => 1,
+                _ => 2,
+            });
+            if sorts.next().is_some_and(|first| sorts.any(|other| other != first)) {
+                mixed = Some(&agg.name);
+            }
+        });
+        if let Some(name) = mixed {
+            return Err(refused(format!(
+                "The field of aggregation [{name}] has types in the indexes that do not go together"
+            )));
+        }
+        let shape = |number: usize| {
+            let known = bound.iter().map(|bound| &bound.shapes[number]);
+            let mut mapped = known.clone().filter(|shape| shape.held.is_some());
+            mapped.next().or(known.clone().next()).cloned().unwrap_or_default()
+        };
+        let shapes: Vec<Shape> = (0..self.count).map(shape).collect();
+        self.level.finish(parts, &Finishing::new(&shapes))
+    }
+
+    /// What to show of documents, by number of the aggregation that returns
+    /// them.
+    pub fn sections(&self) -> Vec<(usize, &SearchRequest)> {
+        let mut sections = Vec::new();
+        self.level.each(&mut |agg| sections.extend(agg.what.section().map(|section| (agg.number, section))));
+        sections
+    }
+}
+
+impl Bound {
+    /// The order of the documents an aggregation returns.
+    pub fn ranking(&self, number: usize) -> Option<&Ranking> {
+        self.shapes.get(number)?.ranking.as_deref()
+    }
+
+    /// Tells apart what decides how a split is read, besides the request.
+    pub fn reading(&self) -> String {
+        self.shapes.iter().map(|shape| format!("{:?},", shape.held)).collect()
+    }
+}
