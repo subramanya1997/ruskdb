@@ -102,7 +102,7 @@ impl DeletedDocs {
             let segment = std::str::from_utf8(take(&mut rest, length)?).map_err(|_| corrupt())?.to_string();
             let count = number(take(&mut rest, 4)?) as usize;
             let docs = take(&mut rest, count.checked_mul(4).ok_or_else(corrupt)?)?;
-            segments.insert(segment, docs.chunks_exact(4).map(number).collect());
+            segments.insert(segment, docs.as_chunks().0.iter().map(|b| u32::from_le_bytes(*b)).collect());
         }
         Ok(Self { segments })
     }
