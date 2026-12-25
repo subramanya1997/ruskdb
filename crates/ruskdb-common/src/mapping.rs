@@ -9,7 +9,7 @@ use serde_json::{Map, Value};
 use crate::kind::mapping_error;
 use crate::runtime::{script_text, settle_calculated};
 use crate::source::{merge_source, settle_source};
-use crate::{Error, Kind, Problem, Result};
+use crate::{Error, FieldType, Kind, Problem, Result};
 
 /// What happens to a field of a document that the mapping does not know.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -65,7 +65,8 @@ const MOST_GAP: u64 = 1 << 20;
 #[serde(try_from = "Value")]
 pub struct FieldMapping {
     pub kind: Kind,
-    /// Of an object.
+    /// Of an object, or of the keys of a flattened field that have fields of
+    /// their own.
     pub properties: BTreeMap<String, FieldMapping>,
     /// The same value indexed in other ways, queried as `field.name`.
     pub fields: BTreeMap<String, FieldMapping>,
@@ -149,7 +150,9 @@ impl FieldMapping {
 
     /// Checks the options, and drops those that say what holds anyway.
     fn settle(&mut self, path: &str) -> Result<()> {
-        if !self.kind.is_object() && !self.properties.is_empty() {
+        if self.kind == Kind::Flattened {
+            self.settle_flattened(path)?;
+        } else if !self.kind.is_object() && !self.properties.is_empty() {
             return Err(mapping_error(format!(
                 "unknown parameter [properties] on mapper [{path}] of type [{}]",
                 self.kind.name()
@@ -223,8 +226,63 @@ impl FieldMapping {
             }
             field.settle(&format!("{path}.{name}"))?;
         }
-        let objects = self.flag("subobjects", true);
+        let objects = self.kind != Kind::Flattened && self.flag("subobjects", true);
         settle_fields(&mut self.properties, path, objects)
+    }
+
+    /// What only makes sense for flattened fields, or not for them.
+    fn settle_flattened(&mut self, path: &str) -> Result<()> {
+        let refuse = |why: String| Err(mapping_error(why));
+        for (option, given) in
+            [("fields", !self.fields.is_empty()), ("copy_to", self.options.contains_key("copy_to"))]
+        {
+            if given {
+                return refuse(format!("flattened field [{path}] does not support [{option}]"));
+            }
+        }
+        for option in ["depth_limit", "ignore_above"] {
+            let Some(given) = self.options.get_mut(option) else { continue };
+            let number = given.as_i64().or_else(|| given.as_str()?.trim().parse().ok());
+            match number {
+                Some(number @ 0..) => *given = number.into(),
+                Some(number) => return refuse(format!("[{option}] must be positive, got [{number}]")),
+                None => {
+                    let given = java_text(given);
+                    return refuse(format!("[{option}] must be a whole number, got [{given}]"));
+                }
+            }
+        }
+        for (option, accepted) in
+            [("index_options", ["docs", "freqs"]), ("preserve_leaf_arrays", ["lossy", "exact"])]
+        {
+            let given = self.options.get(option).map(java_text);
+            if let Some(given) = given.filter(|given| !accepted.contains(&given.as_str())) {
+                let accepted = accepted.join(", ");
+                return refuse(format!(
+                    "Unknown value [{given}] for field [{option}] - accepted values are [{accepted}]"
+                ));
+            }
+        }
+        if self.text("index_options") == Some("freqs") {
+            return refuse(format!("field [{path}]: [index_options] [freqs] is not supported yet"));
+        }
+        for (key, field) in &self.properties {
+            if key.split('.').any(|part| part.trim().is_empty()) {
+                return refuse(format!("flattened field [{path}] cannot have a field for the key [{key}]"));
+            }
+            if !field.kind.fits_key() {
+                return refuse(format!(
+                    "Type [{}] is not supported as a mapped sub-field of flattened field [{path}]",
+                    field.kind.name()
+                ));
+            }
+            if field.options.contains_key("copy_to") {
+                return refuse(format!(
+                    "[copy_to] is not supported on properties of flattened field [{path}]"
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// What only makes sense for types that are made of words.
@@ -323,9 +381,13 @@ impl FieldMapping {
             return merge_fields(&mut self.properties, &new.properties, path);
         }
         let mut fixed = self.options.keys().chain(new.options.keys());
-        let changed = fixed.find(|option| {
-            !CHANGEABLE.contains(&option.as_str()) && self.options.get(*option) != new.options.get(*option)
-        });
+        let changeable = |option: &str| match (self.kind, option) {
+            (Kind::Flattened, "null_value") => false,
+            (Kind::Flattened, "depth_limit") => true,
+            _ => CHANGEABLE.contains(&option),
+        };
+        let changed =
+            fixed.find(|option| !changeable(option) && self.options.get(*option) != new.options.get(*option));
         if let Some(option) = changed {
             let said = |options: &Map<String, Value>| match option.as_str() {
                 "script" => script_text(options.get(option)),
@@ -339,7 +401,8 @@ impl FieldMapping {
             )));
         }
         self.options = new.options.clone();
-        merge_fields(&mut self.fields, &new.fields, path)
+        merge_fields(&mut self.fields, &new.fields, path)?;
+        merge_fields(&mut self.properties, &new.properties, path)
     }
 }
 
@@ -412,8 +475,9 @@ fn is_default(kind: Kind, option: &str, value: &Value) -> bool {
         ("similarity", Value::String(name)) => name == "BM25",
         ("term_vector", Value::String(name)) => name == "no",
         ("index_options", Value::String(name)) => {
-            name == if kind == Kind::Keyword { "docs" } else { "positions" }
+            name == if kind.field_type() == Some(FieldType::Keyword) { "docs" } else { "positions" }
         }
+        ("preserve_leaf_arrays", Value::String(name)) => name == "lossy",
         ("position_increment_gap", Value::Number(gap)) => gap.as_u64() == Some(100),
         ("copy_to", Value::Array(names)) => names.is_empty(),
         _ => false,
@@ -863,6 +927,7 @@ impl Mapping {
                     let full = format!("{path}.{sub}");
                     out.push(Leaf { path: full, source: path.clone(), field: sub_field, sub_field: true });
                 }
+                walk(&field.properties, &path, out);
             }
         }
         let mut out = Vec::new();

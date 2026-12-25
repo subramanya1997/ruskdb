@@ -437,6 +437,8 @@ struct Settled {
 /// passes over all words that begin in a way that cannot match.
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Matcher {
+    /// The pattern as it was written, to tell what it is.
+    pub text: String,
     /// Where to go for each of the 128 letters of a single byte, by state.
     ascii: Vec<u32>,
     others: Vec<Vec<(u32, u32, u32)>>,
@@ -446,6 +448,10 @@ pub(crate) struct Matcher {
 }
 
 impl Matcher {
+    pub fn called(self, text: impl Into<String>) -> Self {
+        Self { text: text.into(), ..self }
+    }
+
     fn new(dfa: &Dfa) -> Self {
         // States from which no match can be reached are as good as none.
         let mut sources: Vec<Vec<u32>> = vec![Vec::new(); dfa.states.len()];
@@ -477,6 +483,7 @@ impl Matcher {
         let everything =
             |(n, state): (usize, &Settled)| state.accepts && state.edges[..] == [(0, LAST, n as u32)];
         Self {
+            text: String::new(),
             ascii,
             others,
             accepts: dfa.states.iter().map(|s| s.accepts).collect(),
@@ -562,14 +569,28 @@ pub(crate) fn prefixes(texts: &[&str], any_case: bool, effort: &mut Effort) -> R
     let start = nfa.either(&each)?;
     let rest = nfa.any_text()?;
     let whole = nfa.then(start, rest);
-    nfa.finish(whole, effort)
+    let each: Vec<String> = texts.iter().map(|text| format!("{text}*")).collect();
+    let text = if each.len() == 1 { each.concat() } else { format!("({})", each.join(" ")) };
+    Ok(nfa.finish(whole, effort)?.called(text))
 }
 
-/// `text` itself, in any case.
-pub(crate) fn any_case(text: &str, effort: &mut Effort) -> Result<Matcher, TooComplex> {
+/// `text` in any case, after `before` just as it is. It may go on if
+/// `is_beginning`.
+pub(crate) fn any_case(
+    before: &str,
+    text: &str,
+    is_beginning: bool,
+    effort: &mut Effort,
+) -> Result<Matcher, TooComplex> {
     let mut nfa = Nfa::new();
-    let whole = nfa.text(text, true)?;
-    nfa.finish(whole, effort)
+    let called = if is_beginning { format!("{before}{text}*") } else { format!("{before}{text}") };
+    let (before, text) = (nfa.text(before, false)?, nfa.text(text, true)?);
+    let mut whole = nfa.then(before, text);
+    if is_beginning {
+        let rest = nfa.any_text()?;
+        whole = nfa.then(whole, rest);
+    }
+    Ok(nfa.finish(whole, effort)?.called(called))
 }
 
 /// `*` is any text, `?` any letter, and `\` makes the next letter literal.
@@ -589,7 +610,7 @@ pub(crate) fn wildcard(pattern: &str, any_case: bool, effort: &mut Effort) -> Re
         };
         whole = nfa.then(whole, next);
     }
-    nfa.finish(whole, effort)
+    Ok(nfa.finish(whole, effort)?.called(pattern))
 }
 
 /// Enough states for a text without any choices, however long.
@@ -638,7 +659,11 @@ mod tests {
             assert!(!matches(pattern, word), "{pattern} {word}");
         }
         assert!(wildcard("QU?ck*", true).unwrap().matches("quICKly"));
-        assert!(any_case("É", &mut Effort::new(100)).unwrap().matches("é"));
+        assert!(any_case("", "É", false, &mut Effort::new(100)).unwrap().matches("é"));
+        let begun = any_case("K\0", "ab", true, &mut Effort::new(100)).unwrap();
+        for (word, fits) in [("K\0Abc", true), ("k\0abc", false), ("K\0a", false), ("K\0", false)] {
+            assert_eq!(begun.matches(word), fits, "{word:?}");
+        }
         assert!(prefix("QU", true).unwrap().matches("quick"));
         assert!(!prefix("QU", false).unwrap().matches("quick"));
     }

@@ -26,6 +26,7 @@ use crate::aggs::column::Fetched;
 use crate::aggs::metric::grow;
 use crate::aggs::options::{Options, refused};
 use crate::aggs::partial::{Group, Keyed, Partial, join_keyed};
+use crate::aggs::script::Scripted;
 use crate::aggs::source::{Accepts, Binding, Shape, Source, Values};
 use crate::aggs::tree::{Agg, Aggregation, Bound, Level, Segment};
 use crate::aggs::value::{Held, Key};
@@ -62,7 +63,7 @@ impl Significant {
     }
 
     pub fn parse_text(name: &str, options: &Options<'_>) -> Result<Self> {
-        let sources = options.array("source_fields")?.map(|names| {
+        let sources = options.array_or_one("source_fields", Value::is_string)?.map(|names| {
             let names = names.iter().map(|name| name.as_str().map(str::to_owned));
             names.collect::<Option<Vec<_>>>().ok_or_else(|| refused("[source_fields] takes names of fields"))
         });
@@ -116,6 +117,9 @@ impl Aggregation for Significant {
     }
 
     fn bind(&self, binding: &Binding<'_>, agg: &Agg) -> Result<Box<dyn Bound>> {
+        if let Some(script) = self.heuristic.script() {
+            script.compile(&binding.occasion.scripts)?;
+        }
         if let Some(query) = &self.background {
             // Told now if it cannot be understood.
             binding.ctx.builder.build_on(query, binding.occasion)?;
@@ -160,6 +164,10 @@ impl Aggregation for Significant {
         Ok(Partial::Keyed(Box::new(join_keyed(parts, subs)?)))
     }
 
+    fn script(&self) -> Option<&Scripted> {
+        self.heuristic.script()
+    }
+
     fn wanted(&self) -> Option<Wanted> {
         Some(Wanted {
             source: self.source.clone(),
@@ -194,13 +202,15 @@ impl Aggregation for Significant {
         let keyed = if let Partial::Keyed(keyed) = part { *keyed } else { Keyed::default() };
         let known = finishing.known(agg);
         let (all_found, all_known) = (keyed.seen, known.map_or(0, |known| known.all));
+        let mut scores = self.heuristic.scores(finishing)?;
         let score = |(key, group): (Key, Group)| {
             let known = known.and_then(|known| known.counts.get(&key)).copied().unwrap_or(0);
-            let score = self.heuristic.score(Counts { found: group.count, all_found, known, all_known });
-            (key, group, known, score)
+            let score = scores(Counts { found: group.count, all_found, known, all_known })?;
+            Ok((key, group, known, score))
         };
         let enough = keyed.buckets.into_iter().filter(|(_, group)| group.count >= self.sizes.floor());
-        let mut list: Vec<(Key, Group, u64, f64)> = enough.map(score).filter(|one| one.3 > 0.0).collect();
+        let mut list: Vec<(Key, Group, u64, f64)> = enough.map(score).collect::<Result<_>>()?;
+        list.retain(|one| one.3 > 0.0);
         // The keys only decide so that the order is always the same.
         list.sort_unstable_by(|a, b| b.3.total_cmp(&a.3).then_with(|| b.0.cmp(&a.0)));
         list.truncate(self.sizes.size);
@@ -214,7 +224,8 @@ impl Aggregation for Significant {
                 // Not a text here.
                 bucket.json.insert("key_as_string".into(), flag.into());
             }
-            bucket.json.insert("score".into(), score.into());
+            let score = if score.is_finite() { score.into() } else { "Infinity".into() };
+            bucket.json.insert("score".into(), score);
             bucket.json.insert("bg_count".into(), known.into());
             buckets.push(bucket);
         }

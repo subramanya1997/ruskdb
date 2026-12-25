@@ -2146,6 +2146,7 @@ dependencies = [
  "regex",
  "regex-automata",
  "ruskdb-common",
+ "ruskdb-extract",
  "rust-stemmers",
  "serde_json",
  "tantivy",
@@ -2186,6 +2187,17 @@ dependencies = [
  "jiff",
  "serde_json",
  "time",
+]
+
+[[package]]
+name = "ruskdb-extract"
+version = "0.0.1"
+dependencies = [
+ "base64 0.22.1",
+ "regex",
+ "regex-syntax",
+ "ruskdb-common",
+ "sha1",
 ]
 
 [[package]]
@@ -2233,6 +2245,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "ruskdb-pipeline"
+version = "0.0.1"
+dependencies = [
+ "base64 0.22.1",
+ "indexmap",
+ "md-5",
+ "moka",
+ "parking_lot",
+ "ruskdb-common",
+ "ruskdb-dates",
+ "ruskdb-extract",
+ "ruskdb-script",
+ "serde_json",
+ "sha1",
+ "sha2",
+]
+
+[[package]]
 name = "ruskdb-script"
 version = "0.0.1"
 dependencies = [
@@ -2244,6 +2274,7 @@ dependencies = [
  "num-traits",
  "regex",
  "ruskdb-common",
+ "ruskdb-extract",
  "serde",
  "serde_json",
  "sha1",
@@ -2300,8 +2331,10 @@ dependencies = [
  "ruskdb-analysis",
  "ruskdb-common",
  "ruskdb-dates",
+ "ruskdb-extract",
  "ruskdb-ingest",
  "ruskdb-metastore",
+ "ruskdb-pipeline",
  "ruskdb-script",
  "ruskdb-search",
  "ruskdb-split",

@@ -9,6 +9,7 @@ use ruskdb_metastore::{Expand, now_ms};
 use serde_json::{Map, Value, json};
 
 use super::cluster::{CLUSTER_NAME, ROLES};
+use super::ingest;
 use super::options::{Params, flag, unrecognized};
 use super::settings::nest;
 use super::stats::Wanted;
@@ -147,7 +148,7 @@ const PARTS: &[(&str, bool)] = &[
     ("aggregations", false),
     ("http", true),
     ("indices", false),
-    ("ingest", false),
+    ("ingest", true),
     ("jvm", false),
     ("os", true),
     ("plugins", true),
@@ -207,6 +208,10 @@ fn describe(node: &Node, parts: &str, params: &Params) -> Value {
             out["http"]["publish_address"] = address.as_str().into();
         }
     }
+    if wants("ingest") {
+        let processors: Vec<Value> = ruskdb_pipeline::names().map(|name| json!({ "type": name })).collect();
+        out["ingest"] = json!({ "processors": processors });
+    }
     if wants("plugins") {
         out["plugins"] = json!([]);
         let module = |name: &&str| json!({ "name": name, "version": node.version() });
@@ -262,7 +267,6 @@ const NOT_COUNTED: &[&str] = &[
     "discovery",
     "http",
     "indexing_pressure",
-    "ingest",
     "jvm",
     "process",
     "repositories",
@@ -288,12 +292,14 @@ async fn show_stats(
         let reason = format!("request [{path}] contains _all and individual metrics [{names}]");
         return Err(Error::invalid(reason).into());
     }
-    if let Some(name) = names.iter().find(|name| !matches!(**name, "_all" | "fs" | "indices" | "os")) {
+    if let Some(name) =
+        names.iter().find(|name| !matches!(**name, "_all" | "fs" | "indices" | "ingest" | "os"))
+    {
         if NOT_COUNTED.contains(name) {
             let reason = format!("the metric [{name}] is not supported: nodes have nothing to tell about it");
             return Err(Error::invalid(reason).into());
         }
-        let known = ["fs", "indices", "os"].into_iter().chain(NOT_COUNTED.iter().copied());
+        let known = ["fs", "indices", "ingest", "os"].into_iter().chain(NOT_COUNTED.iter().copied());
         return Err(unrecognized(path, "metric", &[name], known).into());
     }
     let indices = all || names.contains(&"indices");
@@ -333,6 +339,9 @@ async fn show_stats(
         }
         out["indices"] = described;
     }
+    if all || names.contains(&"ingest") {
+        out["ingest"] = ingest::statistics(node).await?;
+    }
     if all || names.contains(&"os") {
         let machine = machine::look();
         out["os"] = json!({ "timestamp": now_ms() });
@@ -359,6 +368,38 @@ async fn show_stats(
     }
     let mut out = about(node, list, || Ok(out))?;
     if flag(params, "human") {
+        add_readable(&mut out);
+    }
+    Ok(Json(out))
+}
+
+/// `GET /_info/{targets}`: some of the statistics, added up over all nodes.
+/// Each node only knows what it has done itself.
+pub(super) async fn totals(
+    State(node): State<Node>,
+    uri: Uri,
+    Path(targets): Path<String>,
+    Query(params): Query<Params>,
+) -> ApiResult {
+    let path = uri.path();
+    let names: Vec<&str> = targets.split(',').collect();
+    if names.len() > 1 && names.contains(&"_all") {
+        return Err(Error::invalid(format!(
+            "request [{path}] contains _all and individual target [{targets}]"
+        ))
+        .into());
+    }
+    if let Some(name) = names.iter().find(|name| !matches!(**name, "_all" | "ingest")) {
+        let uncounted = ["http", "script", "thread_pool"];
+        if uncounted.contains(name) {
+            let reason = format!("the target [{name}] is not supported: nodes have nothing to tell about it");
+            return Err(Error::invalid(reason).into());
+        }
+        let known = ["_all", "ingest"].into_iter().chain(uncounted);
+        return Err(unrecognized(path, "target", &[name], known).into());
+    }
+    let mut out = json!({ "cluster_name": CLUSTER_NAME, "ingest": ingest::statistics(&node).await? });
+    if flag(&params, "human") {
         add_readable(&mut out);
     }
     Ok(Json(out))

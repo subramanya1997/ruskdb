@@ -16,8 +16,8 @@ use std::net::Ipv6Addr;
 use parking_lot::Mutex;
 use rayon::prelude::*;
 use ruskdb_common::{Error, Problem, Result};
-use ruskdb_split::{Scalar, read_error};
-use tantivy::columnar::{Cardinality, Column, DynamicColumn, HasAssociatedColumnType, StrColumn};
+use ruskdb_split::Scalar;
+use tantivy::columnar::{Cardinality, Column, DynamicColumn, HasAssociatedColumnType};
 use tantivy::query::{EnableScoring, Query, Weight};
 use tantivy::{DateTime, DocAddress, DocId, DocSet, SegmentReader, TERMINATED};
 
@@ -27,6 +27,7 @@ use crate::ranking::{Absent, By, Held, Key, Ranking, SortValue};
 use crate::request::Mode;
 use crate::scripts::{Reader, Run};
 use crate::software_version::SoftwareVersion;
+use crate::texts::Texts;
 use crate::turn;
 
 /// A document that may make it onto the page.
@@ -505,7 +506,9 @@ enum Source {
     Date(Column<DateTime>),
     Double(Column<f64>),
     Ip(Column<Ipv6Addr>),
-    Text(StrColumn),
+    Text(Texts),
+    /// Of which only some of the values in the column count.
+    SomeText(Texts),
     /// Used by one thread at a time, though not always by the same.
     Script(Box<Mutex<Run>>),
     Computed(Box<Mutex<Reader>>),
@@ -539,10 +542,14 @@ impl Lane {
                 Held::Bytes | Held::Span | Held::Version => {
                     return Err(Error::internal("no order to sort these by"));
                 }
-                Held::Text => match segment.fast_fields().str(name).map_err(err)? {
-                    Some(column) => Source::Text(column),
+                Held::Text => match Texts::open(segment, name)? {
+                    Some(texts) => Source::Text(texts),
                     None => Source::Same(key.absent_value()),
                 },
+            },
+            By::Key(name) => match Texts::open(segment, name)? {
+                Some(texts) => Source::SomeText(texts),
+                None => Source::Same(key.absent_value()),
             },
         };
         let mut lane = Self { key: key.clone(), source, absent: 0 };
@@ -582,18 +589,17 @@ impl Lane {
             SortValue::Ip(ip) => ip_key(*ip, self.missing_is_lowest()),
             SortValue::Version(_) => return Err(Error::internal("versions compared with numbers")),
             SortValue::Text(text) => match &self.source {
-                // Between two ordinals, if the segment does not have it. So is
+                // Between two codes, if the segment does not have it. So is
                 // the word that stands in for a missing value, which may be
                 // between the same two, before this one or after it.
-                Source::Text(column) => {
-                    use tantivy::columnar::TermOrdHit;
+                Source::Text(texts) | Source::SomeText(texts) => {
                     let side = match &self.key.absent {
                         Absent::As(SortValue::Text(absent)) => text.cmp(absent) as i128,
                         _ => 0,
                     };
-                    match column.dictionary().term_ord_or_next(text).map_err(read_error)? {
-                        TermOrdHit::Exact(ord) => ORD_STEP * i128::from(ord),
-                        TermOrdHit::Next(ord) => ORD_STEP * i128::from(ord) - 2 + side,
+                    match texts.find(text)? {
+                        (code, true) => ORD_STEP * i128::from(code),
+                        (code, false) => ORD_STEP * i128::from(code) - 2 + side,
                     }
                 }
                 _ => return Err(Error::internal("text compared with numbers")),
@@ -605,7 +611,7 @@ impl Lane {
     /// The same as [`value_of`](Self::value_of) for many at once, which for
     /// words is much less work.
     pub(crate) fn values_of(&self, ranks: &[i128]) -> Result<Vec<SortValue>> {
-        let Source::Text(column) = &self.source else {
+        let (Source::Text(texts) | Source::SomeText(texts)) = &self.source else {
             return ranks.iter().map(|rank| self.value_of(*rank)).collect();
         };
         let ord_of = |rank: i128| match rank {
@@ -618,8 +624,7 @@ impl Lane {
         ords.sort_unstable();
         ords.dedup();
         let mut words = Vec::with_capacity(ords.len());
-        let mut push = |word: &[u8]| words.push(String::from_utf8_lossy(word).into_owned());
-        column.dictionary().sorted_ords_to_term_cb(&ords, &mut push).map_err(read_error)?;
+        texts.read(&ords, |word| words.push(String::from_utf8_lossy(word).into_owned()))?;
         let value = |rank: &i128| match ord_of(*rank).map(|ord| ords.binary_search(&ord)) {
             Some(Ok(at)) if at < words.len() => Ok(SortValue::Text(words[at].clone())),
             _ => self.value_of(*rank),
@@ -634,17 +639,19 @@ impl Lane {
         let ascending = self.direct(rank);
         Ok(match (&self.source, self.key.held) {
             (Source::Score, _) => SortValue::Score(key_f64(ascending as i64) as f32),
-            (Source::Text(_), _) if matches!(rank, i128::MIN | i128::MAX) => SortValue::Missing,
+            (Source::Text(_) | Source::SomeText(_), _) if matches!(rank, i128::MIN | i128::MAX) => {
+                SortValue::Missing
+            }
             (_, Held::Ip) if rank == self.absent && self.key.absent_value() == SortValue::Missing => {
                 SortValue::Missing
             }
             (_, Held::Ip) => SortValue::Ip(key_ip(ascending, self.missing_is_lowest())),
             // What stands in for a missing value need not be in the segment.
-            (Source::Text(_), _) if ascending % ORD_STEP != 0 => self.key.absent_value(),
-            (Source::Text(column), _) => {
-                let mut text = String::new();
-                column.ord_to_str((ascending / ORD_STEP) as u64, &mut text).map_err(read_error)?;
-                SortValue::Text(text)
+            (Source::Text(_) | Source::SomeText(_), _) if ascending % ORD_STEP != 0 => {
+                self.key.absent_value()
+            }
+            (Source::Text(texts) | Source::SomeText(texts), _) => {
+                SortValue::Text(texts.text((ascending / ORD_STEP) as u64)?)
             }
             (_, Held::Unsigned) => SortValue::Unsigned(ascending as u64),
             (_, Held::Double | Held::Float) => SortValue::Double(key_f64(ascending as i64)),
@@ -684,7 +691,14 @@ impl Lane {
                 let above = self.missing_is_lowest();
                 self.pick(column, doc, |ip| ip_key(ip, above))
             }
-            Source::Text(column) => self.pick(column.ords(), doc, |ord| ORD_STEP * i128::from(ord)),
+            Source::Text(texts) => self.pick(texts.ords(), doc, |ord| ORD_STEP * i128::from(ord)),
+            Source::SomeText(texts) => {
+                let codes = texts.codes(doc).map(|code| ORD_STEP * i128::from(code));
+                match (self.key.mode, self.key.descending) {
+                    (Some(Mode::Max), _) | (None, true) => codes.max(),
+                    _ => codes.min(),
+                }
+            }
             Source::Script(run) => {
                 let number = run.lock().on(doc, |env| {
                     env.set_score(score.into());
@@ -1230,8 +1244,9 @@ fn by_any<R: Rank>(
     segments.sort_by_key(|segment| (Reverse(segment.best), segment.ord));
 
     // Ranks of text mean nothing outside their segment.
-    let comparable = !matches!(keys[0].by, By::Column(Held::Text | Held::Ip) | By::Nothing | By::Index(_))
-        && !keys[0].is_worded();
+    let comparable =
+        !matches!(keys[0].by, By::Column(Held::Text | Held::Ip) | By::Key(_) | By::Nothing | By::Index(_))
+            && !keys[0].is_worded();
     let wave = match segments.first() {
         Some(segment) if comparable && segment.best != i128::MAX => pool.current_num_threads().max(1),
         _ => segments.len().max(1),

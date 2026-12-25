@@ -109,31 +109,20 @@ fn install_records(b: &mut Builder) {
     }
 }
 
-/// The numbers of a window that are there: gaps are NaN.
-fn window(value: &Value) -> Result<Vec<f64>> {
-    let Value::List(list) = value else { return Err(null_pointer("values")) };
-    Ok(List::with(list, |items| items.iter().map(Value::to_f64).collect()))
-}
-
 fn install_moving(b: &mut Builder) {
+    /// The numbers of a window that are there: gaps are NaN.
     fn present(value: &Value) -> Result<Vec<f64>> {
-        Ok(window(value)?.into_iter().filter(|v| !v.is_nan()).collect())
+        let Value::List(list) = value else { return Err(null_pointer("values")) };
+        Ok(List::with(list, |items| items.iter().map(Value::to_f64).filter(|v| !v.is_nan()).collect()))
     }
     /// The best number, or NaN if there is none.
     fn best(value: &Value, pick: fn(f64, f64) -> f64) -> Result {
         Ok(Value::Double(present(value)?.into_iter().reduce(pick).unwrap_or(f64::NAN)))
     }
-    /// The mean with weights that grow or fade over the window.
-    fn weighted(value: &Value) -> Result {
-        let (mut total, mut weights) = (0.0, 1.0);
-        let mut weight = 1.0;
-        for number in present(value)? {
-            total += number * weight;
-            weight += 1.0;
-            weights += weight - 1.0;
-        }
-        // The sum of the weights starts at one, as in Elasticsearch.
-        Ok(Value::Double(if weight == 1.0 { f64::NAN } else { total / weights }))
+    /// The mean with weights that grow over the window.
+    fn weighted(values: &[f64]) -> f64 {
+        let total: f64 = values.iter().zip(1..).map(|(value, weight)| value * f64::from(weight)).sum();
+        total / (1..=values.len()).sum::<usize>() as f64
     }
     fn ewma(values: &[f64], alpha: f64) -> f64 {
         let mut average = f64::NAN;
@@ -145,7 +134,10 @@ fn install_moving(b: &mut Builder) {
     b.class(types::MOVING_FUNCTIONS)
         .fixed("double max(double[])", |_, a| best(&a[0], f64::max))
         .fixed("double min(double[])", |_, a| best(&a[0], f64::min))
-        .fixed("double sum(double[])", |_, a| Ok(Value::Double(present(&a[0])?.iter().sum())))
+        .fixed("double sum(double[])", |_, a| {
+            // Not the negative zero that nothing adds up to.
+            Ok(Value::Double(present(&a[0])?.iter().fold(0.0, |sum, v| sum + v)))
+        })
         .fixed("double unweightedAvg(double[])", |_, a| {
             let numbers = present(&a[0])?;
             Ok(Value::Double(numbers.iter().sum::<f64>() / numbers.len() as f64))
@@ -158,7 +150,7 @@ fn install_moving(b: &mut Builder) {
             let squares: f64 = numbers.iter().map(|v| (v - average).powi(2)).sum();
             Ok(Value::Double((squares / numbers.len() as f64).sqrt()))
         })
-        .fixed("double linearWeightedAvg(double[])", |_, a| weighted(&a[0]))
+        .fixed("double linearWeightedAvg(double[])", |_, a| Ok(Value::Double(weighted(&present(&a[0])?))))
         .fixed("double ewma(double[], double)", |_, a| {
             Ok(Value::Double(ewma(&present(&a[0])?, a[1].to_f64())))
         })
@@ -166,37 +158,43 @@ fn install_moving(b: &mut Builder) {
             Ok(Value::Double(holt(&present(&a[0])?, a[1].to_f64(), a[2].to_f64())))
         })
         .fixed("double holtWinters(double[], double, double, double, int, boolean)", |_, a| {
-            let numbers = window(&a[0])?;
+            let numbers = present(&a[0])?;
             let (period, multiply) = (a[4].to_i32(), a[5].truth());
             if period < 1 {
                 return Err(illegal_argument("[period] must be a positive integer."));
             }
-            let factors = [a[1].to_f64(), a[2].to_f64(), a[3].to_f64()];
-            Ok(Value::Double(holt_winters(&numbers, factors, period as usize, multiply)))
+            let (factors, period) = ([a[1].to_f64(), a[2].to_f64(), a[3].to_f64()], period as usize);
+            if numbers.is_empty() {
+                return Ok(Value::Double(f64::NAN));
+            }
+            if numbers.len() / 2 < period {
+                return Err(illegal_argument(format!(
+                    "Holt-Winters aggregation requires at least (2 * period == 2 * {period} == {}) data-points to \
+                     function.  Only [{}] were provided.",
+                    2 * period,
+                    numbers.len()
+                )));
+            }
+            Ok(Value::Double(holt_winters(&numbers, factors, period, multiply)))
         });
 }
 
-/// Smooths the level and the trend, and foretells the next value.
+/// Smooths the level and the trend. Tells the level.
 fn holt(values: &[f64], alpha: f64, beta: f64) -> f64 {
-    let Some(first) = values.first() else { return f64::NAN };
+    let Some((first, rest)) = values.split_first() else { return f64::NAN };
     let (mut level, mut trend) = (*first, 0.0);
-    for (at, pair) in values.windows(2).enumerate() {
-        if at == 0 {
-            trend = pair[1] - pair[0];
-        }
-        let before = level;
-        level = alpha * pair[1] + (1.0 - alpha) * (level + trend);
-        trend = beta * (level - before) + (1.0 - beta) * trend;
+    for value in rest {
+        let next = alpha * value + (1.0 - alpha) * (level + trend);
+        trend = beta * (next - level) + (1.0 - beta) * trend;
+        level = next;
     }
     level
 }
 
-/// The same with a season of so many values, added or multiplied.
+/// The next value, with a season of so many values that is added or
+/// multiplied. The first two seasons say what level and trend to start with.
+/// All of it is as Elasticsearch computes it, which is not what the books say.
 fn holt_winters(values: &[f64], factors: [f64; 3], period: usize, multiply: bool) -> f64 {
-    // Two seasons are needed to begin with.
-    if values.len() < period * 2 {
-        return f64::NAN;
-    }
     let [alpha, beta, gamma] = factors;
     // Multiplying by zero would lose everything after it.
     let padding = if multiply { 1e-10 } else { 0.0 };
@@ -205,18 +203,16 @@ fn holt_winters(values: &[f64], factors: [f64; 3], period: usize, multiply: bool
     let (first, second) = (&values[..period], &values[period..period * 2]);
     let mut level = first.iter().sum::<f64>() / length;
     let mut trend = first.iter().zip(second).map(|(a, b)| (b - a) / length).sum::<f64>() / length;
-    let mut season: Vec<f64> = first
-        .iter()
-        .map(|v| if multiply { if level == 0.0 { 0.0 } else { v / level } } else { v - level })
-        .collect();
+    let mut before = 0.0;
+    let mut season: Vec<f64> = first.iter().map(|v| if level == 0.0 { 0.0 } else { v / level }).collect();
     for (at, value) in values.iter().enumerate().skip(period) {
         let past = season[at - period];
-        let before = level;
         let without = if multiply { value / past } else { value - past };
-        level = alpha * without + (1.0 - alpha) * (level + trend);
-        trend = beta * (level - before) + (1.0 - beta) * trend;
-        let now = if multiply { value / (before + trend) } else { value - before - trend };
+        let next = alpha * without + (1.0 - alpha) * (level + before);
+        trend = beta * (next - level) + (1.0 - beta) * before;
+        let now = if multiply { value / (level + before) } else { value - (level - before) };
         season.push(gamma * now + (1.0 - gamma) * past);
+        (level, before) = (next, trend);
     }
     let season = season[values.len() - period];
     if multiply { (level + trend) * season } else { level + trend + season }
@@ -226,12 +222,16 @@ fn holt_winters(values: &[f64], factors: [f64; 3], period: usize, multiply: bool
 mod tests {
     use super::*;
 
+    /// Numbers of Elasticsearch 9.6.
     #[test]
-    fn a_straight_line_goes_on() {
-        let line: Vec<f64> = (1..=8).map(f64::from).collect();
-        assert!((holt(&line, 0.5, 0.5) - 8.0).abs() < 1e-9);
-        let waves = [1.0, 3.0, 1.0, 3.0, 1.0, 3.0];
-        assert!((holt_winters(&waves, [0.3, 0.1, 0.3], 2, false) - 1.0).abs() < 1e-9);
-        assert!(holt_winters(&waves, [0.3, 0.1, 0.3], 4, false).is_nan());
+    fn values_are_smoothed_as_elasticsearch_does() {
+        let values = [1.5, 6.0, 10.0, 14.0];
+        let season = |multiply| holt_winters(&values, [0.3, 0.1, 0.2], 2, multiply);
+        for (computed, expected) in
+            [(holt(&values, 0.3, 0.1), 8.004465), (season(false), 9.643435), (season(true), 9.16127999995927)]
+        {
+            assert!((computed - expected).abs() < 1e-12, "{computed}, not {expected}");
+        }
+        assert!(holt(&[], 0.3, 0.1).is_nan());
     }
 }

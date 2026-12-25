@@ -21,6 +21,7 @@ use tantivy::tokenizer::TokenizerManager;
 use tantivy::{IndexSettings, TantivyDocument};
 
 use crate::document::{Node, Tree};
+use crate::flattened::{Flat, with_keys};
 use crate::infer::{as_problem, check_templates};
 use crate::numbers::{IGNORED_FIELD, PLACE_FIELD, ROUTING_FIELD};
 use crate::runtime::{Definition, FieldScript, RuntimeField, calculation, define};
@@ -71,6 +72,7 @@ pub struct MappedField {
     pub splits_queries: bool,
     /// For counts of words: whether those taken out count as well.
     counts_gaps: bool,
+    pub(crate) flat: Option<Flat>,
     pub(crate) reading: Reading,
     pub(crate) null_value: Option<Value>,
     pub(crate) ignore_above: Option<usize>,
@@ -113,6 +115,7 @@ impl MappedField {
             part: None,
             splits_queries: false,
             counts_gaps: false,
+            flat: None,
             reading,
             null_value: None,
             ignore_above: None,
@@ -211,10 +214,12 @@ pub struct DocMapper {
     /// What documents are indexed as.
     pub(crate) fields: Arc<Vec<MappedField>>,
     names: Arc<HashMap<String, usize>>,
+    /// For each flattened field what holds its values with their keys.
+    pub(crate) with_keys: Arc<HashMap<String, MappedField>>,
     /// The fields that scripts make of the others, if there are any.
     pub(crate) calculated: Option<Arc<Calculated>>,
     /// Fields for searches alone, which hide others of the same name.
-    runtime: Arc<BTreeMap<String, MappedField>>,
+    pub(crate) runtime: Arc<BTreeMap<String, MappedField>>,
     pub(crate) timestamp: Option<Field>,
     /// The number of the field that each document has to have one value for.
     pub(crate) required_time: Option<usize>,
@@ -242,7 +247,7 @@ fn whole() -> TextOptions {
 
 /// Options that change what is found or returned in ways not built yet.
 /// Better no index than one that quietly behaves differently.
-const NOT_YET: &[&str] = &["time_series_dimension", "time_series_metric"];
+const NOT_YET: &[&str] = &["time_series_dimension", "time_series_dimensions", "time_series_metric"];
 
 /// A setting of the index that fields may override.
 fn setting(config: &IndexConfig, name: &str) -> Option<Value> {
@@ -271,6 +276,7 @@ pub(crate) fn ignores_malformed(config: &IndexConfig, mapping: &FieldMapping) ->
 pub(crate) fn takes_anything(mapping: &FieldMapping) -> bool {
     match mapping.kind {
         Kind::Binary => !mapping.flag("doc_values", false) && !mapping.flag("store", false),
+        Kind::Flattened => false,
         kind => {
             matches!(kind.field_type(), Some(FieldType::Text | FieldType::Keyword))
                 || kind == Kind::TokenCount
@@ -345,6 +351,7 @@ struct Fields<'a> {
     tokenizers: TokenizerManager,
     builder: SchemaBuilder,
     fields: Vec<MappedField>,
+    with_keys: HashMap<String, MappedField>,
     /// (source, how it is indexed) to the field that holds it.
     shared: HashMap<(String, String), usize>,
 }
@@ -457,6 +464,7 @@ impl Fields<'_> {
             part: None,
             splits_queries: mapping.flag("split_queries_on_whitespace", false),
             counts_gaps: mapping.flag("enable_position_increments", true),
+            flat: Flat::of(mapping),
             reading: reading(self.config, name, mapping)?,
             null_value: mapping.options.get("null_value").cloned(),
             ignore_above: limit
@@ -473,6 +481,16 @@ impl Fields<'_> {
             runtime: None,
             script: calculation(mapping)?.map(Arc::new),
         };
+        if field.flat.is_some() {
+            let hidden = with_keys(name);
+            let holder = MappedField {
+                field: self.declare(&hidden, mapping, field_type, None, indexed, fast)?,
+                name: format!("{name}._keyed"),
+                stored_as: hidden,
+                ..field.clone()
+            };
+            self.with_keys.insert(name.clone(), holder);
+        }
         let parts = mapping.parts().map(|(part, what)| MappedField {
             name: format!("{name}.{part}"),
             sub_field: true,
@@ -642,12 +660,13 @@ impl DocMapper {
             tokenizers: TokenizerManager::default(),
             builder,
             fields: Vec::with_capacity(leaves.len()),
+            with_keys: HashMap::new(),
             shared: HashMap::new(),
         };
         for leaf in &leaves {
             fields.add(leaf)?;
         }
-        let Fields { tokenizers, registry, builder, mut fields, .. } = fields;
+        let Fields { tokenizers, registry, builder, mut fields, with_keys, .. } = fields;
         let names: HashMap<String, usize> =
             fields.iter().enumerate().map(|(n, field)| (field.name.clone(), n)).collect();
         let kept_source = KeptSource::of(config);
@@ -672,6 +691,7 @@ impl DocMapper {
             calculated: Calculated::new(&config.name, &fields).map(Arc::new),
             fields: Arc::new(fields),
             names: Arc::new(names),
+            with_keys: Arc::new(with_keys),
             runtime: Arc::new(runtime.collect()),
             timestamp,
             required_time,

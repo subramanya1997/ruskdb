@@ -1,5 +1,6 @@
 //! Values of the documents of a page read from columns.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use ruskdb_common::{Kind, Problem, Result};
@@ -9,7 +10,7 @@ use ruskdb_split::{
     ip_text, read_error,
 };
 use serde_json::Value;
-use tantivy::columnar::{BytesColumn, Column, StrColumn};
+use tantivy::columnar::{BytesColumn, Column};
 use tantivy::index::SegmentId;
 use tantivy::{DateTime, DocId, SegmentReader};
 
@@ -21,6 +22,7 @@ use crate::ranking::{Held, no_column};
 use crate::request::FieldAsked;
 use crate::scripts::{Computed, Reader, Ready, Run};
 use crate::service::QueryContext;
+use crate::texts::Texts;
 
 /// How the values of a field are written.
 #[derive(Debug, Clone)]
@@ -70,6 +72,8 @@ pub(crate) fn parse_date_format(pattern: &str) -> Result<DateFormat> {
 #[derive(Debug, Clone)]
 pub(crate) struct ColumnAsked {
     pub name: String,
+    /// The name to open its column by.
+    column: String,
     held: Held,
     format: Format,
     /// The runtime field that has the values, instead of a column.
@@ -87,7 +91,7 @@ impl ColumnAsked {
     pub fn count(asked: &FieldAsked, ctx: &QueryContext) -> usize {
         match asked.name.starts_with('_') {
             true => 1,
-            false => ctx.builder.mapper().matching(&asked.name).count(),
+            false => ctx.builder.mapper().holders(&asked.name).count(),
         }
     }
 
@@ -101,8 +105,10 @@ impl ColumnAsked {
     ) -> Result<Vec<Self>> {
         let mapper = ctx.builder.mapper();
         let illegal = |reason: String| Problem::bad("illegal_argument_exception", reason);
-        let system =
-            |held| vec![Self { name: asked.name.clone(), held, format: Format::Plain, computed: None }];
+        let system = |held| {
+            let (name, column) = (asked.name.clone(), asked.name.clone());
+            vec![Self { name, column, held, format: Format::Plain, computed: None }]
+        };
         match (asked.name.as_str(), mapper.system_fields()) {
             ("_seq_no" | "_version", Some(_)) => return Ok(system(Held::Long)),
             ("_ignored", Some(_)) => return Ok(system(Held::Text)),
@@ -115,23 +121,15 @@ impl ColumnAsked {
             }
             _ => {}
         }
-        let fields = mapper.matching(&asked.name);
-        fields.map(|field| Self::of(field, asked.format.as_deref(), ctx, index, occasion)).collect()
-    }
-
-    pub fn of(
-        field: &MappedField,
-        format: Option<&str>,
-        ctx: &QueryContext,
-        index: &str,
-        occasion: &Occasion,
-    ) -> Result<Self> {
-        let name = &field.name;
-        let held = Held::of(field.kind).filter(|_| field.fast);
-        let held = held.ok_or_else(|| no_column(ctx.builder.mapper(), index, name))?;
-        let format = Self::format(field, held, format, ctx)?;
-        let computed = Computed::of(name, ctx.builder.fields(), &occasion.mishap);
-        Ok(Self { name: name.clone(), held, format, computed })
+        let format = asked.format.as_deref();
+        let one = |(field, name, column): (&MappedField, &str, Cow<'_, str>)| {
+            let held = Held::of(field.kind).filter(|_| field.fast);
+            let held = held.ok_or_else(|| no_column(mapper, index, name))?;
+            let format = Self::format(field, name, held, format, ctx)?;
+            let computed = Computed::of(name, ctx.builder.fields(), &occasion.mishap);
+            Ok(Self { name: name.to_owned(), column: column.into_owned(), held, format, computed })
+        };
+        mapper.holders(&asked.name).map(one).collect()
     }
 
     /// A field whose values its script makes, or makes again.
@@ -141,15 +139,21 @@ impl ColumnAsked {
         ctx: &QueryContext,
         occasion: &Occasion,
     ) -> Result<Self> {
+        let (name, column) = (field.name.clone(), field.name.clone());
         let held = Held::of(field.kind).unwrap_or(Held::Text);
-        let format = Self::format(field, held, format, ctx)?;
-        let computed = Computed::made(&field.name, ctx.builder.fields(), &occasion.mishap);
-        Ok(Self { name: field.name.clone(), held, format, computed })
+        let format = Self::format(field, &name, held, format, ctx)?;
+        let computed = Computed::made(&name, ctx.builder.fields(), &occasion.mishap);
+        Ok(Self { name, column, held, format, computed })
     }
 
-    fn format(field: &MappedField, held: Held, format: Option<&str>, ctx: &QueryContext) -> Result<Format> {
+    fn format(
+        field: &MappedField,
+        name: &str,
+        held: Held,
+        format: Option<&str>,
+        ctx: &QueryContext,
+    ) -> Result<Format> {
         let illegal = |reason: String| Problem::bad("illegal_argument_exception", reason);
-        let name = &field.name;
         let is_date = matches!(held, Held::Millis | Held::Nanos) || field.kind == Kind::DateRange;
         let format = match format.filter(|format| *format != "use_field_mapping") {
             None if is_date => Format::Date(date_format(ctx, name, field.kind)?),
@@ -183,7 +187,7 @@ pub(crate) enum Values {
     Date(Column<DateTime>),
     Double(Column<f64>),
     Ip(Column<std::net::Ipv6Addr>),
-    Text(StrColumn),
+    Text(Texts),
     Bytes(BytesColumn),
     Spans(SpanColumns),
 }
@@ -198,7 +202,7 @@ impl Values {
             Held::Millis | Held::Nanos => columns.column_opt(name).map_err(err)?.map(Self::Date),
             Held::Double | Held::Float => columns.column_opt(name).map_err(err)?.map(Self::Double),
             Held::Ip => columns.column_opt(name).map_err(err)?.map(Self::Ip),
-            Held::Text => columns.str(name).map_err(err)?.map(Self::Text),
+            Held::Text => Texts::open(segment, name)?.map(Self::Text),
             Held::Bytes => columns.bytes(name).map_err(err)?.map(Self::Bytes),
             // No column has any.
             Held::Version => None,
@@ -210,15 +214,11 @@ impl Values {
     /// In ascending order, and texts only once.
     pub fn texts(&self, doc: DocId) -> Result<Vec<String>> {
         let Self::Text(column) = self else { return Ok(Vec::new()) };
-        let mut ords: Vec<u64> = column.term_ords(doc).collect();
-        ords.sort_unstable();
-        ords.dedup();
-        let text = |ord| {
-            let mut text = String::new();
-            column.ord_to_str(ord, &mut text).map_err(read_error)?;
-            Ok(text)
-        };
-        ords.into_iter().map(text).collect()
+        let mut codes = sorted(column.codes(doc));
+        codes.dedup();
+        let mut texts = Vec::with_capacity(codes.len());
+        column.read(&codes, |text| texts.push(String::from_utf8_lossy(text).into_owned()))?;
+        Ok(texts)
     }
 
     fn show(&self, doc: DocId, format: &Format) -> Result<Vec<Value>> {
@@ -364,7 +364,7 @@ impl Opened {
             let values = self.reader(field, segment).values(doc).unwrap_or_default();
             return Ok(values.into_iter().map(|value| show_scalar(value, &asked.format)).collect());
         }
-        self.get(segment, &asked.name, asked.held)?.show(doc, &asked.format)
+        self.get(segment, &asked.column, asked.held)?.show(doc, &asked.format)
     }
 }
 

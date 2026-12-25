@@ -12,7 +12,8 @@ use ruskdb_common::{
 use ruskdb_dates::DateFormat;
 use serde_json::{Map, Value, json};
 
-use crate::document::{NOT_GIVEN, not_an_object, unreadable};
+use crate::document::{NOT_GIVEN, no_object, not_an_object, unreadable};
+use crate::flattened::{Flat, each_value};
 use crate::mapper::{DocMapper, ignores_malformed, reading, takes_anything};
 use crate::values::parse_double;
 
@@ -560,6 +561,17 @@ impl Finder<'_, '_> {
         };
         if sure || ignores_malformed(&self.rules.index, field) {
             return Ok(());
+        }
+        if let Some(flat) = Flat::of(field) {
+            if !value.is_object() {
+                return Err(no_object(path, self.id, value));
+            }
+            return each_value(None, None, value, flat.depth_limit, &mut |key, found, value| match found
+                .refused(path, flat, key)
+            {
+                Some(why) => Err(unreadable(path, field.kind, self.id, value, why)),
+                None => Ok(()),
+            });
         }
         match reading(&self.rules.index, path, field)?.read(value) {
             Ok(_) => Ok(()),

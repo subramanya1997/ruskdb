@@ -114,7 +114,7 @@ fn opened(handle: &DynamicColumnHandle, held: Held) -> Result<Option<Column>> {
     use tantivy::columnar::DynamicColumn::Str;
     if held == Held::Word {
         let words = if let Str(words) = handle.open().map_err(read_error)? { Some(words) } else { None };
-        return Ok(words.map(Column::of_words));
+        return Ok(words.map(|words| Column::of_words(words.into())));
     }
     let numbers = handle.open_u64_lenient().map_err(read_error)?;
     numbers.map(|numbers| Column::of_numbers(numbers, held, NAME)).transpose()

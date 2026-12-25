@@ -325,7 +325,17 @@ impl Env {
 
     /// Sets one parameter to a number, or to null.
     pub fn set_param(&mut self, name: &str, number: Option<f64>) {
-        let value = number.map_or(Value::Null, Value::Double);
+        self.put_param(name, number.map_or(Value::Null, Value::Double));
+    }
+
+    /// Sets one parameter to a number of things, with which scripts compute
+    /// in whole numbers.
+    pub fn set_count(&mut self, name: &str, count: u64) {
+        let count = i64::try_from(count).unwrap_or(i64::MAX);
+        self.put_param(name, i32::try_from(count).map_or(Value::Long(count), Value::Int));
+    }
+
+    fn put_param(&mut self, name: &str, value: Value) {
         let named = self.script.inner.program.params.iter().position(|known| **known == *name);
         if let Some(constant) = named.and_then(|at| self.vm.globals.constants.get_mut(at)) {
             *constant = value.clone();
@@ -497,7 +507,13 @@ impl Env {
 
     /// Runs the script for a yes or no.
     pub fn run_bool(&mut self) -> Result<bool, Box<ScriptError>> {
-        self.guarded(|vm| vm.main().map(|v| v.truth()))
+        self.guarded(|vm| {
+            Ok(match vm.main()? {
+                // Expressions know numbers only.
+                Value::Double(number) => number != 0.0,
+                result => result.truth(),
+            })
+        })
     }
 
     /// Runs the script for its result as JSON.

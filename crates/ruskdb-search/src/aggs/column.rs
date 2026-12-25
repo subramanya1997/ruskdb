@@ -6,19 +6,19 @@
 //! what makes it into an answer is ever turned into a string.
 
 use std::net::Ipv6Addr;
+use std::ops::Range;
 use std::sync::Arc;
 
 use ruskdb_common::Result;
 use ruskdb_split::read_error;
 use tantivy::columnar::column_index::{MultiValueIndex, OptionalIndex, Set};
 use tantivy::columnar::column_values::{CompactHit, CompactSpaceU64Accessor};
-use tantivy::columnar::{
-    ColumnIndex, ColumnValues, EmptyColumnValues, MonotonicallyMappableToU64, StrColumn, TermOrdHit,
-};
+use tantivy::columnar::{ColumnIndex, ColumnValues, EmptyColumnValues, MonotonicallyMappableToU64};
 use tantivy::{DocId, SegmentReader};
 
 use super::made::{Origin, column_type};
 use super::value::{Held, Key, hash_bytes, hash_key};
+use crate::texts::Texts;
 
 /// What stands in for the value of a document that has none.
 #[derive(Debug, Clone, PartialEq)]
@@ -32,7 +32,7 @@ pub(crate) enum Filler {
 #[derive(Clone)]
 enum Names {
     Numbers,
-    Words(StrColumn),
+    Words(Texts),
     Addresses(Arc<CompactSpaceU64Accessor>),
 }
 
@@ -42,6 +42,9 @@ pub(crate) struct Column {
     values: Arc<dyn ColumnValues<u64>>,
     held: Held,
     names: Names,
+    /// What the column holds of the raw values, if it has others besides. The
+    /// first of them is the raw value zero.
+    counted: Option<Range<u64>>,
     /// The raw value of documents without one.
     fill: Option<u64>,
     /// What `fill` stands for, if the segment's dictionary lacks it. Its code
@@ -125,6 +128,7 @@ impl Column {
             values: Arc::new(EmptyColumnValues),
             held,
             names: Names::Numbers,
+            counted: None,
             fill: None,
             foreign: None,
             codes: 0,
@@ -149,13 +153,14 @@ impl Column {
         Self { origin: Some(Arc::new(origin)), ..self }
     }
 
-    pub fn of_words(words: StrColumn) -> Self {
+    pub fn of_words(words: Texts) -> Self {
         let ords = words.ords().clone();
         Self {
             index: ords.index,
             values: ords.values,
             held: Held::Word,
-            codes: words.num_terms() as u64,
+            codes: words.len(),
+            counted: words.counted(),
             names: Names::Words(words),
             fill: None,
             foreign: None,
@@ -175,7 +180,8 @@ impl Column {
             names = Names::Addresses(addresses);
         }
         let (index, values) = (column.index, column.values);
-        Ok(Self { index, values, held, names, fill: None, foreign: None, codes, origin: None })
+        let (counted, fill, foreign, origin) = (None, None, None, None);
+        Ok(Self { index, values, held, names, counted, fill, foreign, codes, origin })
     }
 
     /// Opens the column of `name`, whose values the mapping has as `held`.
@@ -183,10 +189,8 @@ impl Column {
         let fields = segment.fast_fields();
         let docs = segment.max_doc();
         if held == Held::Word {
-            let Some(words) = fields.str(name).map_err(read_error)? else {
-                return Ok(Self::empty(docs, held));
-            };
-            return Ok(Self::of_words(words));
+            let words = Texts::open(segment, name)?;
+            return Ok(words.map_or_else(|| Self::empty(docs, held), Self::of_words));
         }
         let kind = [column_type(held)];
         match fields.u64_lenient_for_type(Some(&kind), name).map_err(read_error)? {
@@ -235,12 +239,7 @@ impl Column {
     /// The same for a word.
     pub fn code_of_word(&self, word: &str) -> Result<(u64, bool)> {
         let own = match &self.names {
-            Names::Words(words) => {
-                match words.dictionary().term_ord_or_next(word.as_bytes()).map_err(read_error)? {
-                    TermOrdHit::Exact(ord) => (ord, true),
-                    TermOrdHit::Next(ord) => (ord.min(words.num_terms() as u64), false),
-                }
-            }
+            Names::Words(words) => words.find(word)?,
             _ => (0, false),
         };
         Ok(self.beside_foreign(own, &Key::Text(word.into())))
@@ -293,7 +292,7 @@ impl Column {
         self.held
     }
 
-    pub fn words(&self) -> Option<&StrColumn> {
+    pub fn words(&self) -> Option<&Texts> {
         match &self.names {
             Names::Words(words) => Some(words),
             _ => None,
@@ -318,6 +317,9 @@ impl Column {
     /// Whether a document has a value, or a stand-in.
     #[inline]
     pub fn has(&self, doc: DocId) -> bool {
+        if let (Some(counted), None) = (&self.counted, self.fill) {
+            return self.index.value_row_ids(doc).any(|row| counted.contains(&self.values.get_val(row)));
+        }
         self.fill.is_some()
             || match &self.index {
                 ColumnIndex::Full => true,
@@ -329,7 +331,7 @@ impl Column {
 
     /// Whether every document has exactly one value, as stored.
     pub fn is_full(&self) -> bool {
-        matches!(self.index, ColumnIndex::Full)
+        matches!(self.index, ColumnIndex::Full) && self.counted.is_none()
     }
 
     pub fn is_multivalued(&self) -> bool {
@@ -340,8 +342,11 @@ impl Column {
     /// included. `None` if there is none.
     pub fn bounds(&self) -> Option<(u64, u64)> {
         let read = |raw: u64| if self.held == Held::DateNanos { to_millis(raw) } else { raw };
-        let stored = (self.values.num_vals() > 0)
-            .then(|| (read(self.values.min_value()), read(self.values.max_value())));
+        let stored = match &self.counted {
+            Some(counted) => Some((0, counted.end - counted.start - 1)),
+            None if self.values.num_vals() == 0 => None,
+            None => Some((read(self.values.min_value()), read(self.values.max_value()))),
+        };
         let fill = self.fill.map(|fill| (fill, fill));
         match (stored, fill) {
             (Some(a), Some(b)) => Some((a.0.min(b.0), a.1.max(b.1))),
@@ -352,7 +357,7 @@ impl Column {
     /// How many different raw values there can be, counted from zero. Only
     /// for strings and addresses.
     pub fn codes(&self) -> Option<u64> {
-        matches!(self.names, Names::Words(_) | Names::Addresses(_)).then_some(self.codes)
+        matches!(self.held, Held::Word | Held::Address).then_some(self.codes)
     }
 
     /// How many different raw values there can be.
@@ -372,6 +377,20 @@ impl Column {
     }
 
     fn read(&self, docs: &[DocId], out: &mut Fetched) {
+        let Some(counted) = &self.counted else { return self.read_stored(docs, self.fill, out) };
+        let only_values = std::mem::replace(&mut out.only_values, false);
+        self.read_stored(docs, None, out);
+        out.only_values = only_values;
+        out.keep(counted);
+        if let Some(fill) = self.fill {
+            if let Some((foreign, _)) = &self.foreign {
+                out.raws.iter_mut().for_each(|raw| *raw += u64::from(*raw >= *foreign));
+            }
+            out.fill(docs.len(), fill);
+        }
+    }
+
+    fn read_stored(&self, docs: &[DocId], fill: Option<u64>, out: &mut Fetched) {
         out.aligned = false;
         match &self.index {
             ColumnIndex::Full => {
@@ -380,7 +399,7 @@ impl Column {
             }
             ColumnIndex::Empty { .. } => {
                 out.raws.clear();
-                if let Some(fill) = self.fill {
+                if let Some(fill) = fill {
                     out.raws.resize(docs.len(), fill);
                     out.aligned = true;
                 }
@@ -389,7 +408,7 @@ impl Column {
             ColumnIndex::Optional(present) => {
                 out.rows.clear();
                 out.at.clear();
-                if let Some(fill) = self.fill {
+                if let Some(fill) = fill {
                     out.rows.extend(docs.iter().map(|&doc| present.rank_if_exists(doc).unwrap_or(NO_ROW)));
                     self.read_filled(&out.rows, fill, &mut out.raws);
                     out.aligned = true;
@@ -398,7 +417,7 @@ impl Column {
                 out.find(present, docs, !out.only_values);
                 self.read_rows(&out.rows, &mut out.raws);
             }
-            ColumnIndex::Multivalued(index) if self.fill.is_none() => {
+            ColumnIndex::Multivalued(index) if fill.is_none() => {
                 out.find_all(index, docs);
                 self.read_rows(&out.rows, &mut out.raws);
             }
@@ -416,7 +435,7 @@ impl Column {
                         out.at.push(at as u32);
                     }
                 }
-                self.read_filled(&out.rows, self.fill.unwrap_or_default(), &mut out.raws);
+                self.read_filled(&out.rows, fill.unwrap_or_default(), &mut out.raws);
             }
         }
     }
@@ -475,8 +494,7 @@ impl Column {
     pub fn hashes(&self, raws: &[u64]) -> Result<Vec<u64>> {
         if let (Names::Words(words), None) = (&self.names, &self.foreign) {
             let mut hashes = Vec::with_capacity(raws.len());
-            let mut push = |word: &[u8]| hashes.push(hash_bytes(word));
-            words.dictionary().sorted_ords_to_term_cb(raws, &mut push).map_err(read_error)?;
+            words.read(raws, |word| hashes.push(hash_bytes(word)))?;
             return Ok(hashes);
         }
         Ok(self.keys(raws)?.iter().map(hash_key).collect())
@@ -502,8 +520,7 @@ impl Column {
                 keys.extend(raws.iter().map(|&raw| Key::Address(addresses.compact_to_u128(raw as u32))));
             }
             Names::Words(words) => {
-                let mut push = |word: &[u8]| keys.push(Key::Text(String::from_utf8_lossy(word).into()));
-                words.dictionary().sorted_ords_to_term_cb(raws, &mut push).map_err(read_error)?;
+                words.read(raws, |word| keys.push(Key::Text(String::from_utf8_lossy(word).into())))?;
             }
         }
         if keys.len() != raws.len() {
@@ -639,6 +656,24 @@ impl Fetched {
                 kept += 1;
             }
             from = to;
+        }
+        self.at.truncate(kept);
+        self.raws.truncate(kept);
+    }
+
+    /// Drops the values that are not among `counted`, and counts the others
+    /// from its first.
+    fn keep(&mut self, counted: &Range<u64>) {
+        if std::mem::replace(&mut self.aligned, false) {
+            self.at.clear();
+            self.at.extend(0..self.raws.len() as u32);
+        }
+        let mut kept = 0;
+        for read in 0..self.raws.len() {
+            if counted.contains(&self.raws[read]) {
+                (self.at[kept], self.raws[kept]) = (self.at[read], self.raws[read] - counted.start);
+                kept += 1;
+            }
         }
         self.at.truncate(kept);
         self.raws.truncate(kept);

@@ -25,7 +25,9 @@ pub(crate) struct MultiTerms {
 impl MultiTerms {
     pub fn parse(name: &str, options: &Options<'_>) -> Result<Self> {
         parse_mode(options)?;
-        let fields = options.array("terms")?.ok_or_else(|| options.lacks("terms"))?;
+        let fields = options
+            .array_or_one("terms", serde_json::Value::is_object)?
+            .ok_or_else(|| options.lacks("terms"))?;
         let too_few = |hint: &str| {
             options.failed(
                 "terms",

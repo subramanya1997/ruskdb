@@ -48,10 +48,9 @@ impl FieldPlan {
                 plan.system.push(name.to_string());
                 continue;
             }
-            for field in ctx.builder.mapper().matching(name) {
-                let name = &field.name;
+            for (field, name, _) in ctx.builder.mapper().holders(name) {
                 if field.runtime.is_some() || field.script.is_some() {
-                    plan.computed.retain(|known| known.name != *name);
+                    plan.computed.retain(|known| known.name != name);
                     let format = asked.format.as_deref();
                     plan.computed.push(ColumnAsked::made(field, format, ctx, occasion)?);
                     continue;
@@ -68,7 +67,7 @@ impl FieldPlan {
                     }
                 };
                 // Of several requests for a field, the last one counts.
-                plan.mapped.insert(name.clone(), format);
+                plan.mapped.insert(name.to_string(), format);
             }
             if asked.include_unmapped {
                 plan.unmapped.push(asked.name.clone());
@@ -91,10 +90,23 @@ impl FieldPlan {
         let mapper = ctx.builder.mapper();
         let (mut found, mut ignored) = (Map::new(), Map::new());
         for (name, format) in &self.mapped {
-            let Some(field) = mapper.mapped(name) else { continue };
+            let Some((field, _)) = mapper.holder(name) else { continue };
             let (mut values, mut left_out) = (Vec::new(), Vec::new());
+            let is_key = field.name != *name;
             let sources = std::iter::once(field.source.as_str()).chain(ctx.copied_to(name));
+            let sources = sources.map(|source| if is_key { name.as_str() } else { source });
             for value in sources.flat_map(|source| held.source.values(source)) {
+                if field.kind == Kind::Flattened {
+                    match value {
+                        Value::Null => {}
+                        Value::Object(object) if !is_key => match indexed(field, object) {
+                            Some(object) => values.push(object),
+                            None => left_out.push(value.clone()),
+                        },
+                        value => values.push(value.clone()),
+                    }
+                    continue;
+                }
                 // Which of its ends a range leaves out is shown, too.
                 if let Some(ends) = field.reading().ends.as_deref().filter(|_| !value.is_null()) {
                     match ends.show_given(value, format.date().unwrap_or(&ends.format)) {
@@ -126,6 +138,8 @@ impl FieldPlan {
 
     fn unmapped(&self, path: &str, value: &Value, ctx: &QueryContext, found: &mut Map<String, Value>) {
         match value {
+            // It is there as a whole.
+            _ if self.shows(path) => {}
             Value::Object(object) => {
                 for (key, value) in object {
                     self.unmapped(&format!("{path}.{key}"), value, ctx, found);
@@ -197,6 +211,27 @@ impl StoredPlan {
             }
         }
     }
+}
+
+/// The object of a flattened field without what was left out of the index
+/// right under its keys. `None` if nothing else is there.
+fn indexed(field: &MappedField, object: &Map<String, Value>) -> Option<Value> {
+    let is_kept = |value: &Value| !value.is_string() || field.taken(value).is_ok();
+    let mut found = Map::new();
+    for (key, value) in object {
+        let value = match value {
+            Value::Array(items) => {
+                let mut items: Vec<Value> = items.iter().filter(|item| is_kept(item)).cloned().collect();
+                if items.len() > 1 { Value::Array(items) } else { items.pop().unwrap_or_default() }
+            }
+            value if is_kept(value) => value.clone(),
+            _ => Value::Null,
+        };
+        if !value.is_null() {
+            found.insert(key.clone(), value);
+        }
+    }
+    (!found.is_empty()).then(|| found.into())
 }
 
 fn as_stored(field: &MappedField, given: Vec<&Value>, format: &Format) -> Vec<Value> {
