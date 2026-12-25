@@ -131,6 +131,15 @@ impl SegmentVectors {
     pub fn field(&self, name: &str) -> Option<&FieldVectors> {
         self.fields.iter().find(|field| field.header.name == name)
     }
+
+    /// The bytes that each field takes up.
+    pub fn sizes(&self) -> impl Iterator<Item = (&str, u64)> {
+        self.fields.iter().map(|field| {
+            let header = &field.header;
+            let sections = [Some(header.vectors), header.docs, header.magnitudes];
+            (header.name.as_str(), sections.into_iter().flatten().map(Section::len).sum())
+        })
+    }
 }
 
 fn read(file: &FileSlice, range: Range<usize>) -> Result<OwnedBytes> {

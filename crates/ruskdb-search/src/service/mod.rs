@@ -2,6 +2,7 @@
 
 mod capabilities;
 mod contexts;
+mod disk_usage;
 mod everywhere;
 mod failures;
 mod finish;
@@ -48,6 +49,7 @@ use crate::suggest::Vocabulary;
 use crate::turn;
 
 pub use capabilities::FieldsAsked;
+pub use disk_usage::{DiskUsage, FieldUsage};
 pub use snapshot::Snapshot;
 pub use validate::Validated;
 pub use vectors::{Given, VectorsAsked, WordFilter};

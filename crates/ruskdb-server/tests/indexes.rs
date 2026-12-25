@@ -707,6 +707,11 @@ async fn statistics_count_what_was_done() {
         ["/search/query_total", "/search/query_current", "/request_cache/hit_count", "/refresh/total"];
     assert_eq!(numbers(&stats, &paths), [3, 0, 1, 1]);
     assert!(stats["indices"]["a"]["total"]["search"].get("groups").is_none(), "only for those who ask");
+    let loads = ["/indexing/write_load", "/indexing/recent_write_load", "/search/recent_search_load"];
+    let of = |index: &str, path: &str| stats["indices"][index]["total"].pointer(path).and_then(Value::as_f64);
+    for path in loads {
+        assert!(of("a", path) > Some(0.0), "{path}: {stats}");
+    }
 
     // Groups, metrics and levels.
     let stats = api.get("/_stats/search?groups=g*&level=shards").await;
@@ -729,7 +734,69 @@ async fn statistics_count_what_was_done() {
     // Another index of the same name is another index.
     api.ok("DELETE", "/a", Value::Null).await;
     api.ok("PUT", "/a", json!({})).await;
-    assert_eq!(numbers(&api.get("/a/_stats").await, &["/indexing/index_total", "/get/total"]), [0, 0]);
+    let stats = api.get("/a/_stats").await;
+    assert_eq!(numbers(&stats, &["/indexing/index_total", "/get/total"]), [0, 0]);
+    assert_eq!(loads.map(|path| all(&stats).pointer(path).unwrap().to_string()), ["0.0"; 3]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn disk_usage_tells_what_takes_up_the_space() {
+    let api = Api::new();
+    let fields = json!({
+        "name": { "type": "text" },
+        "genre": { "type": "keyword" },
+        "price": { "type": "long", "doc_values": false },
+        "place": { "type": "geo_point" },
+        "vector": { "type": "dense_vector", "dims": 3, "similarity": "l2_norm" },
+    });
+    api.ok("PUT", "/a", json!({ "mappings": { "properties": fields } })).await;
+    api.ok("PUT", "/b", json!({})).await;
+    let doc =
+        json!({ "name": "foo bar", "genre": "rock", "price": 1, "place": [1, 2], "vector": [0.1, 0.2, 0.3] });
+    for id in 1..=3 {
+        api.ok("PUT", &format!("/a/_doc/{id}"), doc.clone()).await;
+    }
+
+    let usage = api.ok("POST", "/*/_disk_usage?run_expensive_tasks=true", Value::Null).await;
+    assert_eq!(usage["_shards"], json!({ "total": 2, "successful": 2, "failed": 0 }));
+    assert_eq!((&usage["b"]["all_fields"]["total_in_bytes"], &usage["b"]["fields"]), (&json!(0), &json!({})));
+    let of = |sizes: &Value| {
+        let kinds = ["inverted_index/total", "points", "doc_values", "norms", "stored_fields", "knn_vectors"];
+        let bytes = |kind| sizes.pointer(&format!("/{kind}_in_bytes")).and_then(Value::as_u64).unwrap();
+        let bytes = kinds.map(bytes);
+        assert_eq!(sizes["total_in_bytes"], bytes.iter().sum::<u64>());
+        bytes
+    };
+    let (fields, all) = (&usage["a"]["fields"], of(&usage["a"]["all_fields"]));
+    for (name, kinds) in [
+        ("name", [1, 0, 0, 1, 0, 0]),
+        ("genre", [1, 0, 1, 0, 0, 0]),
+        ("price", [0, 1, 0, 0, 0, 0]),
+        ("place", [0, 1, 1, 0, 0, 0]),
+        ("vector", [0, 0, 0, 0, 0, 1]),
+        ("_id", [1, 0, 0, 0, 0, 0]),
+        ("_source", [0, 0, 0, 0, 1, 0]),
+    ] {
+        assert_eq!(of(&fields[name]).map(|bytes| bytes.min(1)), kinds, "{name}: {}", fields[name]);
+    }
+    let mut sums = [0; 6];
+    for sizes in fields.as_object().unwrap().values() {
+        sums.iter_mut().zip(of(sizes)).for_each(|(sum, bytes)| *sum += bytes);
+    }
+    assert_eq!(sums, all);
+    assert!(usage["a"]["store_size_in_bytes"].as_u64() > Some(all.iter().sum()));
+    assert!(usage["a"]["store_size"].is_string());
+
+    let brief = api.get("/a/_disk_usage").await;
+    assert_eq!(brief["total"], all.iter().sum::<u64>());
+    assert_eq!((&brief["vectors"], &brief["store"]), (&json!(all[5]), &json!(all[4])));
+
+    for bad in ["", "?run_expensive_tasks=false", "?run_expensive_tasks=true&deep=1"] {
+        let path = format!("/a/_disk_usage{bad}");
+        assert_eq!(api.refused("POST", &path, Value::Null).await.1, "illegal_argument_exception", "{bad}");
+    }
+    let missing = api.refused("POST", "/x*/_disk_usage?run_expensive_tasks=true", Value::Null).await;
+    assert_eq!(missing.1, "index_not_found_exception");
 }
 
 #[tokio::test(flavor = "multi_thread")]
