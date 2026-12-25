@@ -39,14 +39,18 @@ pub(super) struct Source {
     pub after: Option<String>,
 }
 
+/// Phrases found in an index, unless more are asked for.
+const KEPT: usize = 5;
+
 #[derive(Debug, Clone)]
 pub(super) struct Phrase {
     pub field: String,
     pub analyzer: Option<String>,
     pub sources: Vec<Source>,
     pub size: usize,
-    /// How many phrases to find in an index, and words like each.
-    pub kept: usize,
+    /// How many phrases to find in an index, and words like each. If not
+    /// given, at least [`KEPT`].
+    kept: Option<usize>,
     /// How many words that follow each other are looked at together. If not
     /// given, as many as the analyzer of the field joins.
     pub together: Option<usize>,
@@ -72,13 +76,13 @@ impl Default for Phrase {
             analyzer: None,
             sources: Vec::new(),
             size: 5,
-            kept: 5,
+            kept: None,
             together: None,
             only_words: true,
             limit: 10,
             likelihood: 0.95,
             confidence: 1.0,
-            errors: 1.0,
+            errors: 0.5,
             separator: " ".into(),
             marks: None,
             smoothing: Smoothing::Backoff(0.4),
@@ -236,7 +240,7 @@ impl Phrase {
             ("separator", _) => self.separator = java_text(value),
             ("size", _) => self.size = count("size must be positive")?,
             ("shard_size", _) => {
-                self.kept = count(&format!("ShardSize must be positive but was: {value}"))?;
+                self.kept = Some(count(&format!("ShardSize must be positive but was: {value}"))?);
             }
             ("gram_size", _) => self.together = Some(count("gramSize must be >= 1")?),
             ("token_limit", _) => self.limit = count("token_limit must be >= 1")?,
@@ -252,6 +256,10 @@ impl Phrase {
             _ => return Ok(false),
         }
         Ok(true)
+    }
+
+    fn kept(&self) -> usize {
+        self.kept.unwrap_or(self.size.max(KEPT))
     }
 
     /// The phrases that `words` may have been meant as, best first, and the
@@ -275,7 +283,8 @@ impl Phrase {
         let wrong = wrong.clamp(1, words.len());
         let together = together.min(3);
         let most = choices.iter().map(Vec::len).max().unwrap_or(1);
-        let weighed = (words.len() * wrong * self.kept).saturating_mul(most.saturating_pow(together as u32));
+        let weighed =
+            (words.len() * wrong * self.kept()).saturating_mul(most.saturating_pow(together as u32));
         if weighed > MOST_WEIGHED {
             return Err(Error::invalid(
                 "[phrase] would have to weigh too many phrases: lower [max_errors], [shard_size], [gram_size], \
@@ -292,7 +301,7 @@ impl Phrase {
             }
             least = score.exp() * self.confidence;
         }
-        let found = best(&choices, wrong, self.kept, together, &model)?;
+        let found = best(&choices, wrong, self.kept(), together, &model)?;
         let meant = found.into_iter().map(|(score, path)| (score.exp(), path));
         let meant = meant.filter(|(score, _)| *score > least).map(|(score, path)| {
             let chosen: Vec<(&str, bool)> = path
@@ -309,8 +318,10 @@ impl Phrase {
 
     /// The word itself, and then those like it.
     fn choices(&self, word: &str, field: &Dictionary<'_>, sources: &[Origin<'_>]) -> Result<Vec<Choice>> {
+        // The field may have no single words.
+        let words = sources.first().map_or(field, |origin| origin.dictionary);
         let given =
-            Choice { text: word.to_string(), channel: self.likelihood, frequency: field.frequency(&[word])? };
+            Choice { text: word.to_string(), channel: self.likelihood, frequency: words.frequency(&[word])? };
         // Those from several sources are weighed by how common and alike they are.
         let mut others: Vec<(f64, Choice)> = Vec::new();
         for origin in sources {
@@ -333,7 +344,7 @@ impl Phrase {
             }
         }
         others.sort_by(|(a, _), (b, _)| b.total_cmp(a));
-        others.truncate(self.kept);
+        others.truncate(self.kept());
         let mut others: Vec<Choice> = others.into_iter().map(|(_, choice)| choice).collect();
         others.insert(0, given);
         Ok(others)
@@ -355,8 +366,8 @@ struct Model<'a> {
     dictionary: &'a Dictionary<'a>,
     smoothing: Smoothing,
     separator: &'a str,
-    /// Words of the field in all documents, plus the different ones.
-    size: f64,
+    /// Words of the field in all documents, and how many different ones.
+    all: f64,
     different: f64,
 }
 
@@ -367,8 +378,7 @@ const HARDLY: f64 = 1e-11;
 impl<'a> Model<'a> {
     fn new(dictionary: &'a Dictionary<'a>, smoothing: Smoothing, separator: &'a str) -> Self {
         let (all, different) = dictionary.size();
-        let size = ((all + different) as f64).max(1.0);
-        Self { dictionary, smoothing, separator, size, different: (different as f64).max(1.0) }
+        Self { dictionary, smoothing, separator, all: all as f64, different: (different as f64).max(1.0) }
     }
 
     /// How often words follow each other.
@@ -382,7 +392,12 @@ impl<'a> Model<'a> {
     }
 
     fn alone(&self, word: &str) -> Result<f64> {
-        Ok((1.0 + self.dictionary.frequency(&[word])? as f64) / self.size)
+        let more = match self.smoothing {
+            Smoothing::Added(more) => more,
+            _ => 1.0,
+        };
+        let frequency = self.dictionary.frequency(&[word])? as f64;
+        Ok((more + frequency) / (self.all + more * self.different).max(HARDLY))
     }
 
     /// How much the last word of a path adds to its score.

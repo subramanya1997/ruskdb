@@ -580,6 +580,28 @@ async fn queries_are_looked_at_without_running_them() {
 }
 
 #[tokio::test]
+async fn fields_found_by_a_pattern_and_those_without_a_mapping() {
+    let api = Api::new();
+    let properties = json!({ "word": { "type": "keyword" }, "off": { "type": "object", "enabled": false } });
+    api.create("a", mapping(properties)).await;
+    api.fill("a", &[vec![json!({ "word": "x", "off": ["one", { "in": "two" }, [3, 4]] })]]).await;
+    // Of a list without a mapping, what is in lists within it comes first.
+    let every = json!({ "fields": [{ "field": "*", "include_unmapped": true }] });
+    let answer = api.search("/a/_search", every).await;
+    let expected = json!({ "word": ["x"], "off": [3, 4, "one"], "off.in": ["two"] });
+    assert_eq!(answer["hits"]["hits"][0]["fields"], expected);
+    for (field, reason) in [
+        (json!({ "field": "wo*", "format": "yyyy" }), "error fetching [word] which matched [wo*]: "),
+        (json!({ "field": "word", "format": "yyyy" }), "error fetching [word]: "),
+        (json!("_nested_path"), "error fetching [_nested_path]: Cannot fetch values for internal field"),
+    ] {
+        let (status, answer) = api.refused("/a/_search", json!({ "fields": [field] })).await;
+        let cause = answer["error"]["root_cause"][0]["reason"].as_str().unwrap();
+        assert!(status == 400 && cause.starts_with(reason), "{answer}");
+    }
+}
+
+#[tokio::test]
 async fn fields_and_what_can_be_done_with_them() {
     let api = Api::new();
     let properties = json!({
@@ -717,11 +739,18 @@ fn suggested(answer: &Value, section: &str) -> Vec<Vec<String>> {
 async fn with_phrases() -> Api {
     let api = Api::new();
     let analysis = json!({
-        "analyzer": { "pairs": { "tokenizer": "standard", "filter": ["lowercase", "pairs"] } },
-        "filter": { "pairs": { "type": "shingle", "min_shingle_size": 2, "max_shingle_size": 2 } },
+        "analyzer": {
+            "pairs": { "tokenizer": "standard", "filter": ["lowercase", "pairs"] },
+            "only_pairs": { "tokenizer": "standard", "filter": ["lowercase", "only_pairs"] },
+        },
+        "filter": {
+            "pairs": { "type": "shingle", "min_shingle_size": 2, "max_shingle_size": 2 },
+            "only_pairs": { "type": "shingle", "output_unigrams": false },
+        },
     });
-    let pairs = json!({ "type": "text", "analyzer": "pairs" });
-    let body = json!({ "type": "text", "fields": { "pairs": pairs } });
+    let joined = |analyzer: &str| json!({ "type": "text", "analyzer": analyzer });
+    let fields = json!({ "pairs": joined("pairs"), "only_pairs": joined("only_pairs") });
+    let body = json!({ "type": "text", "fields": fields });
     let settings = json!({
         "settings": { "analysis": analysis },
         "mappings": { "properties": { "body": body, "kind": { "type": "keyword" } } },
@@ -772,16 +801,27 @@ async fn phrases_are_corrected_by_what_words_stand_together() {
         options.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
         json!({ "suggest": { "text": "the brav knigth", "s": { "phrase": options } } })
     };
-    let answer = api.search("/castle/_search", phrase(json!({ "max_errors": 2 }))).await;
-    let best = &answer["suggest"]["s"][0]["options"][0];
-    assert_eq!(
-        (&best["text"], &best["highlighted"]),
-        (&json!("the brave knight"), &json!("the <brave knight>"))
-    );
+    // Half of the words may be wrong, unless told otherwise.
+    for more in [json!({}), json!({ "max_errors": 2 })] {
+        let answer = api.search("/castle/_search", phrase(more)).await;
+        let best = &answer["suggest"]["s"][0]["options"][0];
+        assert_eq!(
+            (&best["text"], &best["highlighted"]),
+            (&json!("the brave knight"), &json!("the <brave knight>"))
+        );
+    }
     // With one error at most, one of the words stays wrong.
-    let answer = api.search("/castle/_search", phrase(json!({}))).await;
+    let answer = api.search("/castle/_search", phrase(json!({ "max_errors": 1 }))).await;
     let found = suggested(&answer, "s").remove(0);
     assert!(found.iter().all(|text| text.contains("brav ") || text.contains("knigth")), "{found:?}");
+    // A field without single words takes them from where the similar ones
+    // come from.
+    let from = json!([{ "field": "body", "suggest_mode": "always", "min_word_length": 3 }]);
+    let only = json!({
+        "field": "body.only_pairs", "analyzer": "standard", "gram_size": 2, "direct_generator": from,
+    });
+    let answer = api.search("/castle/_search", phrase(only)).await;
+    assert_eq!(suggested(&answer, "s"), [["the brave knight", "the brave knigth"]]);
     let refused = api.refusal("POST", "/castle/_search", phrase(json!({ "collate": {} }))).await;
     assert_eq!(refused, (400, "[collate] of phrase suggestions is not supported yet".to_string()));
 }
