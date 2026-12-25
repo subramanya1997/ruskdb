@@ -19,8 +19,11 @@ mod phrases;
 mod positions;
 pub(crate) mod ranges;
 pub(crate) mod regexp;
+pub(crate) mod same_word;
 pub(crate) mod scripts;
+pub(crate) mod shingles;
 pub(crate) mod similarity;
+mod steps;
 mod stretches;
 mod term_level;
 mod word_stats;
@@ -35,7 +38,7 @@ use ruskdb_split::{DocMapper, MappedField};
 use serde_json::{Map, Value};
 use tantivy::Term;
 use tantivy::query::{EmptyQuery, Query};
-use tantivy::schema::Field;
+use tantivy::schema::{Field, Schema};
 use tantivy::tokenizer::{TextAnalyzer, TokenizerManager};
 
 pub(crate) use self::constant::narrowed;
@@ -44,6 +47,7 @@ use self::mishap::Mishap;
 pub(crate) use self::options::{Fuzziness, ON_SHARDS, scalar_text};
 use self::options::{Options, illegal, not_yet, token, unfit, unreadable};
 use self::pattern::boosted;
+use self::positions::{PositionalQuery, Shape};
 use crate::scripts::Fields;
 
 /// Clauses in all of a query, and words a pattern may stand for where each
@@ -797,6 +801,16 @@ impl Building<'_> {
         let found = self.index.mapper.analyzer(&name);
         found.map(Some).map_err(|_| unfit(format!("[{}] analyzer [{name}] not found", options.clause)))
     }
+}
+
+/// What a query on where words stand asks for, as Lucene writes it.
+pub(crate) fn positions_text(query: &dyn Query, schema: &Schema) -> Option<String> {
+    fn text<S: Shape>(query: &dyn Query, schema: &Schema) -> Option<String> {
+        query.downcast_ref::<PositionalQuery<S>>().map(|query| query.0.text(schema))
+    }
+    text::<phrases::Phrase>(query, schema)
+        .or_else(|| text::<intervals::Intervals>(query, schema))
+        .or_else(|| text::<shingles::ShingledWord>(query, schema))
 }
 
 fn unknown_clause(name: &str) -> Error {

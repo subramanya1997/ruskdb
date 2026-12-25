@@ -11,7 +11,7 @@ use tantivy::columnar::MonotonicallyMappableToU64;
 use crate::aggs::answer::{Answer, Bucket, Finishing};
 use crate::aggs::block::{Block, Collector, Lease, Owners, Subs, check_buckets};
 use crate::aggs::column::{Column, Fetched};
-use crate::aggs::options::{Options, refused, token};
+use crate::aggs::options::{Options, refused, token, unparsable};
 use crate::aggs::partial::{Group, Partial, join_groups};
 use crate::aggs::source::{Accepts, Binding, Shape, Source, Values, parse_number};
 use crate::aggs::tree::{Agg, Aggregation, Bound, Level, Segment};
@@ -19,6 +19,9 @@ use crate::aggs::value::{Format, Held, Key, java_double};
 
 /// Ranges one aggregation can have.
 const MAX_RANGES: usize = 1024;
+
+/// What there is to say about a range.
+const OPTIONS: [&str; 4] = ["from", "key", "mask", "to"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Of {
@@ -102,15 +105,22 @@ impl Ranges {
     }
 
     fn parse(of: Of, name: &str, options: &Options<'_>) -> Result<Self> {
-        let ranges = options.array("ranges")?.map_or(&[][..], |ranges| ranges);
+        let ranges = options.array_or_one("ranges", Value::is_object)?.unwrap_or_default();
         if ranges.is_empty() {
             return Err(refused(format!("No [ranges] specified for the [{name}] aggregation")));
         }
         if ranges.len() > MAX_RANGES {
             return Err(refused(format!("[{name}] can have up to [{MAX_RANGES}] ranges")));
         }
+        let unknown = |key: &&String| !OPTIONS.contains(&key.as_str());
         let one = |value: &Value| -> Result<Asked> {
-            let range = Options::of(of.kind(), value)?;
+            // Whatever the kind, the errors are those of a `range`.
+            let range = Options::of("range", value)?;
+            if of == Of::Addresses
+                && let Some(unknown) = value.as_object().and_then(|range| range.keys().find(unknown))
+            {
+                return Err(unparsable(format!("Unexpected ip range parameter: [{unknown}]")));
+            }
             let end = |key: &'static str| -> Result<Option<Value>> {
                 match range.get_nullable(key) {
                     Some(value @ (Value::Array(_) | Value::Object(_) | Value::Bool(_))) => {
