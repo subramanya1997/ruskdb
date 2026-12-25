@@ -4,7 +4,8 @@ use std::path::Path;
 
 use bytes::Bytes;
 use ruskdb_split::{
-    BuiltSplit, DocMapper, SplitDirectory, build_split, build_split_file, unpack_split, unpack_split_file,
+    BuiltSplit, DocMapper, ScratchDirectory, SplitDirectory, build_split, build_split_file, unpack_split,
+    unpack_split_file,
 };
 use ruskdb_storage::{Storage, StorageOptions};
 use ruskdb_testkit::{LogGenerator, logs_config, memory_storage_with};
@@ -32,11 +33,16 @@ fn write_index(dir: &Path, mapper: &DocMapper, docs: usize, commits: usize) {
     }
 }
 
+/// Index files in a folder of the test.
+fn files(dir: &tempfile::TempDir) -> ScratchDirectory {
+    ScratchDirectory::on_disk(dir.path()).unwrap()
+}
+
 fn built(docs: usize, commits: usize) -> (DocMapper, BuiltSplit) {
     let mapper = DocMapper::new(&logs_config("logs")).unwrap();
     let dir = tempfile::tempdir().unwrap();
     write_index(dir.path(), &mapper, docs, commits);
-    let split = build_split(dir.path()).unwrap();
+    let split = build_split(&files(&dir)).unwrap();
     (mapper, split)
 }
 
@@ -241,10 +247,10 @@ fn unpack_restores_the_original_files() {
     let mapper = DocMapper::new(&logs_config("logs")).unwrap();
     let source = tempfile::tempdir().unwrap();
     write_index(source.path(), &mapper, 100, 2);
-    let split = build_split(source.path()).unwrap();
+    let split = build_split(&files(&source)).unwrap();
 
     let target = tempfile::tempdir().unwrap();
-    let meta = unpack_split(&split.data, split.footer_offset, target.path()).unwrap();
+    let meta = unpack_split(&split.data, split.footer_offset, &files(&target)).unwrap();
     assert_eq!(meta, std::fs::read(source.path().join("meta.json")).unwrap());
     let mut restored = 0;
     for entry in std::fs::read_dir(target.path()).unwrap() {
@@ -274,10 +280,10 @@ fn file_and_memory_paths_produce_identical_splits() {
     let mapper = DocMapper::new(&logs_config("logs")).unwrap();
     let source = tempfile::tempdir().unwrap();
     write_index(source.path(), &mapper, 600, 3);
-    let memory = build_split(source.path()).unwrap();
+    let memory = build_split(&files(&source)).unwrap();
 
     let out = tempfile::tempdir().unwrap();
-    let file = build_split_file(source.path(), &out.path().join("s.split")).unwrap();
+    let file = build_split_file(&files(&source), &out.path().join("s.split")).unwrap();
     assert_eq!(std::fs::read(&file.path).unwrap(), memory.data.to_vec());
     assert_eq!(
         (file.size_bytes, file.footer_offset, file.num_docs),
@@ -286,8 +292,8 @@ fn file_and_memory_paths_produce_identical_splits() {
 
     // Unpacking from the file gives the same files as unpacking from memory.
     let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let meta_a = unpack_split(&memory.data, memory.footer_offset, a.path()).unwrap();
-    let meta_b = unpack_split_file(&file.path, file.footer_offset, b.path()).unwrap();
+    let meta_a = unpack_split(&memory.data, memory.footer_offset, &files(&a)).unwrap();
+    let meta_b = unpack_split_file(&file.path, file.footer_offset, &files(&b)).unwrap();
     assert_eq!(meta_a, meta_b);
     let mut compared = 0;
     for entry in std::fs::read_dir(a.path()).unwrap() {
@@ -303,5 +309,6 @@ fn file_and_memory_paths_produce_identical_splits() {
     // A truncated split file is an error, not a short index.
     let truncated = out.path().join("truncated");
     std::fs::write(&truncated, &memory.data[..memory.data.len() / 2]).unwrap();
-    assert!(unpack_split_file(&truncated, file.footer_offset, tempfile::tempdir().unwrap().path()).is_err());
+    let target = tempfile::tempdir().unwrap();
+    assert!(unpack_split_file(&truncated, file.footer_offset, &files(&target)).is_err());
 }
