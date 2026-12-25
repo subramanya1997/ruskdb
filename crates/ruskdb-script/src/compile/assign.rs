@@ -37,7 +37,13 @@ impl<'a> Compiler<'a> {
         let (place, ty) = self.place(target, pos)?;
         let at = self.line;
         let Some(op) = op else {
-            let value = self.value(value, ty, How::Implicit)?;
+            let value = self.expr(value, Some(ty))?;
+            // A conversion that has nothing to do leaves its own place behind
+            // where the call that stores the value follows at once.
+            let idle = value.ty != ty && !value.ty.is_def() && !value.ty.is_primitive();
+            let called = matches!(place, Place::Element(..) | Place::MapEntry(..) | Place::Setter(..));
+            let at = if idle && called { value.pos } else { at };
+            let value = self.convert(value, ty, How::Implicit)?;
             self.mark(at);
             return self.store(place, value, ty, pos);
         };

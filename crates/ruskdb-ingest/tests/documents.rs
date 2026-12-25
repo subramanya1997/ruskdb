@@ -9,7 +9,8 @@ use std::time::Duration;
 
 use common::{assert_holds, doc, merge, model, write};
 use ruskdb_common::Error;
-use ruskdb_ingest::{Action, DocInput, ItemResult, MergePolicy, Outcome, Update, Upsert};
+use ruskdb_ingest::{Action, DocInput, ItemResult, MergePolicy, Outcome, Scripted, Update, Upsert};
+use ruskdb_script::Asked;
 use ruskdb_storage::{Storage, StorageOptions};
 use ruskdb_testkit::{TestCluster, logs_config};
 use serde_json::{Value, json};
@@ -190,6 +191,59 @@ async fn updates_change_only_what_they_name() {
     assert_eq!(sources, expected);
     assert_eq!(read(&cluster, "b").await, Some(json!({ "status": 7, "level": "new" })));
     assert_eq!(read(&cluster, "d").await, None);
+}
+
+/// An update by a script, run also on `upsert` if there is any.
+fn by_script(id: &str, source: &str, upsert: Upsert) -> DocInput {
+    let script = json!({ "source": source, "params": { "by": 5 } });
+    let script = Scripted { script: Asked::read(&script).unwrap(), stored: Arc::default(), on_insert: true };
+    let update = Update { script: Some(script), upsert, return_source: true, ..Default::default() };
+    input(id, "", Action::Update(update))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scripts_decide_what_becomes_of_a_document() {
+    use Outcome::{Created, Declined, Deleted, Invalid, Missing, Unchanged, Updated};
+    let cluster = TestCluster::new();
+    cluster.create_index(logs_config("logs")).await;
+    run(&cluster, vec![input("a", r#"{"status":1,"level":"x"}"#, Action::Index)]).await;
+    let fresh = || Upsert::Document(r#"{"status":0}"#.into());
+    let add = "ctx._source.status += params.by";
+    let items = run(
+        &cluster,
+        vec![
+            by_script("a", add, Upsert::No),
+            by_script("a", "ctx._source.level = ctx._version + ctx._id + ctx._index + ctx.op", Upsert::No),
+            by_script("a", "ctx._source.status = 100; ctx.op = 'noop'", Upsert::No),
+            by_script("a", "ctx._source.status = 'many'", Upsert::No),
+            by_script("a", "ctx._source.status.nothing()", Upsert::No),
+            by_script("b", add, Upsert::No),
+            by_script("b", add, fresh()),
+            by_script("b", "ctx._source.status = 7; ctx.op = 'create'", fresh()),
+            by_script("b", "ctx.op = 'delete'", fresh()),
+            by_script("b", "ctx.op = 'noop'", fresh()),
+        ],
+    )
+    .await;
+    // Creating what is there already comes to nothing.
+    let expected =
+        [Updated, Updated, Unchanged, Invalid, Invalid, Missing, Created, Unchanged, Deleted, Declined];
+    assert_eq!(outcomes(&items), expected);
+    let sources: Vec<Option<&str>> = items.iter().map(|item| item.source.as_deref()).collect();
+    let left = Some(r#"{"status":6,"level":"2alogsindex"}"#);
+    let expected =
+        [Some(r#"{"status":6,"level":"x"}"#), left, left, None, None, None, Some(r#"{"status":5}"#)];
+    assert_eq!(sources[..7], expected);
+    assert!(error_of(&items[4]).starts_with("failed to execute script"), "{items:?}");
+    assert_eq!(read(&cluster, "a").await, Some(json!({ "status": 6, "level": "2alogsindex" })));
+    assert_eq!(read(&cluster, "b").await, None);
+
+    // One after the other, whoever asks for them.
+    let updates =
+        (0..20).map(|_| run(&cluster, vec![by_script("c", add, fresh()), by_script("a", add, fresh())]));
+    futures::future::join_all(updates).await;
+    let status = async |id| read(&cluster, id).await.unwrap()["status"].clone();
+    assert_eq!((status("a").await, status("c").await), (json!(106), json!(100)));
 }
 
 /// The kinds of operations, in the state of a map before and after.

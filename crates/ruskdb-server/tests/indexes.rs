@@ -918,6 +918,9 @@ async fn a_node_tells_about_itself() {
         (&json!(1), &json!(1))
     );
     assert!(indices.get("search").is_none());
+    let disk = &api.get("/_nodes/stats/fs").await["nodes"][id]["fs"];
+    assert_eq!(disk["data"][0]["available_in_bytes"].is_u64(), disk["total"]["free_in_bytes"].is_u64());
+    assert!(disk["total"]["total_in_bytes"].as_u64() >= disk["total"]["free_in_bytes"].as_u64(), "{disk}");
     for bad in ["colour", "jvm", "os/docs", "indices/colour", "_all,os", "indices?level=x"] {
         let path = format!("/_nodes/stats/{bad}");
         assert_eq!(api.refused("GET", &path, Value::Null).await.1, "illegal_argument_exception", "{bad}");

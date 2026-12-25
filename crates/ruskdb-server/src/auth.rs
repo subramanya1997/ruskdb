@@ -174,9 +174,16 @@ pub fn required_role(method: &Method, path: &str) -> Option<Role> {
     match (parts.next(), parts.next()) {
         (Some("_index_template"), Some("_simulate" | "_simulate_index")) => return Some(Role::Read),
         (Some("_resolve"), _) => return Some(Role::Read),
+        // Asked with a body, but only asked.
+        (Some("_cluster"), Some("allocation")) => return Some(Role::Read),
+        // Trying a script out leaves nothing behind.
+        (Some("_scripts"), Some("painless")) if path == "/_scripts/painless/_execute" => {
+            return Some(Role::Read);
+        }
         // Continuing and ending searches, which are in the path or the body.
         (Some("_search"), Some("scroll")) | (Some("_pit"), None) => return Some(Role::Read),
-        (Some("_validate"), Some("query")) => return Some(Role::Read),
+        (Some("_validate"), Some("query")) | (Some("_render"), Some("template")) => return Some(Role::Read),
+        (Some("_search" | "_msearch"), Some("template")) => return Some(Role::Read),
         // Copies are written, and whoever may write may read. The rest is
         // about operations that a key for writing can begin.
         (Some("_reindex" | "_delete_by_query" | "_update_by_query"), _) if *method == Method::POST => {
@@ -192,7 +199,8 @@ pub fn required_role(method: &Method, path: &str) -> Option<Role> {
                 | "_template"
                 | "_alias"
                 | "_aliases"
-                | "_data_stream",
+                | "_data_stream"
+                | "_scripts",
             ),
             _,
         ) => return Some(reading_or(Role::Admin)),
@@ -202,7 +210,7 @@ pub fn required_role(method: &Method, path: &str) -> Option<Role> {
     match path.split('/').nth(2) {
         Some("_doc" | "_source") => return Some(reading_or(Role::Write)),
         Some("_create" | "_update") => return Some(Role::Write),
-        Some("_explain" | "_validate") => return Some(Role::Read),
+        Some("_explain" | "_validate" | "_termvectors" | "_search" | "_msearch") => return Some(Role::Read),
         Some("_alias" | "_aliases" | "_block" | "_mapping" | "_settings") => {
             return Some(reading_or(Role::Admin));
         }
@@ -218,8 +226,18 @@ pub fn required_role(method: &Method, path: &str) -> Option<Role> {
         return Some(Role::Write);
     }
     // Searching is a read even though clients send it as POST.
-    const SEARCHES: &[&str] =
-        &["_search", "_msearch", "_mget", "_count", "_suggest", "_pit", "_analyze", "_field_caps"];
+    const SEARCHES: &[&str] = &[
+        "_search",
+        "_msearch",
+        "_mget",
+        "_count",
+        "_suggest",
+        "_pit",
+        "_analyze",
+        "_field_caps",
+        "_mtermvectors",
+        "_rank_eval",
+    ];
     if SEARCHES.contains(&last) || matches!(*method, Method::GET | Method::HEAD) {
         return Some(Role::Read);
     }
@@ -336,6 +354,18 @@ mod tests {
             (Method::POST, "/logs/_explain/_bulk"),
             (Method::POST, "/_field_caps"),
             (Method::POST, "/logs/_field_caps"),
+            (Method::POST, "/logs/_termvectors"),
+            (Method::POST, "/logs/_termvectors/1"),
+            (Method::POST, "/_mtermvectors"),
+            (Method::POST, "/logs/_mtermvectors"),
+            (Method::POST, "/_rank_eval"),
+            (Method::POST, "/logs/_rank_eval"),
+            (Method::POST, "/_render/template"),
+            (Method::POST, "/_render/template/_bulk"),
+            (Method::POST, "/_search/template"),
+            (Method::POST, "/logs/_search/template"),
+            (Method::POST, "/_msearch/template"),
+            (Method::POST, "/logs/_msearch/template"),
             (Method::GET, "/logs"),
             (Method::HEAD, "/logs"),
             (Method::GET, "/logs/_stats"),
@@ -346,6 +376,11 @@ mod tests {
             (Method::GET, "/logs/_segments"),
             (Method::GET, "/_cluster/health/logs"),
             (Method::GET, "/_cluster/settings"),
+            (Method::POST, "/_cluster/allocation/explain"),
+            (Method::GET, "/_health_report"),
+            (Method::GET, "/_data_stream/logs/_settings"),
+            (Method::GET, "/_remote/info"),
+            (Method::GET, "/_health_report/disk"),
             (Method::GET, "/_cluster/state/metadata"),
             (Method::GET, "/_nodes/stats"),
             (Method::GET, "/_tasks"),
@@ -375,6 +410,8 @@ mod tests {
             (Method::GET, "/_data_stream/logs/_stats"),
             (Method::GET, "/logs/_mapping/field/a"),
             (Method::POST, "/_resolve/index/logs"),
+            (Method::GET, "/_scripts/a"),
+            (Method::POST, "/_scripts/painless/_execute"),
             (Method::POST, "/_index_template/_simulate/a"),
             (Method::POST, "/_index_template/_simulate_index/a"),
         ] {
@@ -412,6 +449,11 @@ mod tests {
         for (method, path) in [
             (Method::PUT, "/logs"),
             (Method::PUT, "/_cluster/settings"),
+            (Method::POST, "/_cluster/reroute"),
+            (Method::PUT, "/_data_stream/logs/_settings"),
+            (Method::PUT, "/_data_stream/logs/_mappings"),
+            (Method::POST, "/_cluster/voting_config_exclusions"),
+            (Method::DELETE, "/_cluster/voting_config_exclusions"),
             (Method::POST, "/_tasks/_cancel"),
             (Method::DELETE, "/logs"),
             (Method::POST, "/logs/_forcemerge"),
@@ -429,6 +471,9 @@ mod tests {
             (Method::POST, "/logs/_close"),
             (Method::POST, "/_cache/clear"),
             (Method::PUT, "/_index_template/a"),
+            (Method::PUT, "/_scripts/_search"),
+            (Method::POST, "/_scripts/a/_execute"),
+            (Method::DELETE, "/_scripts/painless"),
             (Method::PUT, "/_data_stream/logs"),
             (Method::PUT, "/_data_stream/_search"),
             (Method::DELETE, "/_data_stream/_bulk"),

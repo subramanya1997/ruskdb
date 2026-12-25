@@ -212,7 +212,7 @@ impl WriteField {
     fn docs(&self, vm: &mut Vm) -> Result<Rc<List>> {
         let list = match self.value(vm)? {
             Some(Value::List(list)) => return Ok(list),
-            None | Some(Value::Null) => List::new(ListKind::ArrayList, Vec::new()),
+            None => List::new(ListKind::ArrayList, Vec::new()),
             Some(one @ Value::Map(_)) => List::new(ListKind::ArrayList, vec![one]),
             Some(other) => {
                 return Err(illegal_state(format!(
@@ -227,8 +227,14 @@ impl WriteField {
         Ok(list)
     }
 
-    /// The object at a position, with new ones up to there.
+    /// The object at a position, with new ones up to there. The first one of
+    /// a field that is not there yet stands without a list.
     fn doc(&self, vm: &mut Vm, at: Option<i32>) -> Result {
+        if at.unwrap_or(0) == 0 && self.value(vm)?.is_none() {
+            let doc = Value::Map(Map::new(MapKind::Hash));
+            self.set(vm, doc.clone())?;
+            return Ok(doc);
+        }
         let list = self.docs(vm)?;
         let at = at.unwrap_or(list.len() as i32);
         let Ok(place) = usize::try_from(at) else {
@@ -439,9 +445,6 @@ fn install_nested(b: &mut Builder) {
                 return field.remove(vm).map(|_| Value::Null);
             };
             filter(vm, &list, |_, item| Ok(!item.same(doc)))?;
-            if list.len() == 0 {
-                field.remove(vm)?;
-            }
             Ok(Value::Null)
         });
 }
@@ -471,6 +474,20 @@ fn part(on: &Value, key: &str) -> Result {
     Ok(as_map(ctx).and_then(|ctx| ctx.get_str(key)).unwrap_or_default())
 }
 
+/// What a document that is about to be made does not have yet.
+fn later(on: &Value, key: &str) -> Result {
+    let Some(Metadata { ctx, class }) = on.as_obj() else {
+        return Err(wrong_class(on, ty::class(types::METADATA)));
+    };
+    match as_map(ctx).and_then(|ctx| ctx.get_str(key)) {
+        Some(value) => Ok(value),
+        None if *class == types::METADATA => {
+            Err(unsupported(format!("{} is unavailable for insert", &key[1..])))
+        }
+        None => Ok(Value::Null),
+    }
+}
+
 fn set_part(vm: &mut Vm, a: &[Value], key: &str) -> Result {
     let Some(Metadata { ctx, .. }) = a[0].as_obj() else {
         return Err(wrong_class(&a[0], ty::class(types::METADATA)));
@@ -480,7 +497,7 @@ fn set_part(vm: &mut Vm, a: &[Value], key: &str) -> Result {
 }
 
 fn whole(on: &Value, key: &str) -> Result {
-    match part(on, key)? {
+    match later(on, key)? {
         value if value.is_number() => Ok(Value::Long(value.to_i64())),
         Value::Null => Err(throw_bare(types::NULL_POINTER)),
         other => Err(class_cast(format!("Cannot cast {} to java.lang.Number", other.class_name()))),
@@ -492,13 +509,14 @@ fn common(members: Members<'_>) -> Members<'_> {
     members
         .method("String getIndex()", |_, a| part(&a[0], "_index"))
         .method("String getId()", |_, a| part(&a[0], "_id"))
-        .method("String getRouting()", |_, a| part(&a[0], "_routing"))
+        .method("String getRouting()", |_, a| later(&a[0], "_routing"))
         .method("long getVersion()", |_, a| whole(&a[0], "_version"))
 }
 
 fn with_operation(members: Members<'_>) -> Members<'_> {
     members.method("String getOp()", |_, a| part(&a[0], "op")).method("void setOp(String)", |vm, a| {
-        crate::ctx::check_operation(&a[1])?;
+        let new = part(&a[0], "_version")?.is_null();
+        crate::ctx::check_operation(vm.program.context, new, &a[1])?;
         set_part(vm, a, "op")
     })
 }

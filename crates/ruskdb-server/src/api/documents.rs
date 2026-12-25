@@ -1,7 +1,6 @@
 //! Single documents by `_id`: reading, writing, deleting and updating them.
 
-use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,10 +10,8 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use futures::StreamExt;
-use ruskdb_common::{Error, FieldMapping, Kind, Problem, Routing, java_text};
-use ruskdb_ingest::{
-    Action, DocInput, ItemResult, MAX_RETURNED_BYTES, Outcome, PRIMARY_TERM, Update, Upsert,
-};
+use ruskdb_common::{Error, Problem, Routing, java_text};
+use ruskdb_ingest::{Action, DocInput, ItemResult, MAX_RETURNED_BYTES, Outcome, PRIMARY_TERM, Upsert};
 use ruskdb_search::{Hit, SourceFilter};
 use serde::{Serialize, Serializer};
 use serde_json::value::RawValue;
@@ -25,7 +22,8 @@ use super::conditions::{Operation, Versioning, check_id, validation_failed};
 use super::error::{classify, describe, error_body};
 use super::msearch::MAX_MSEARCH;
 use super::options::strict_flag;
-use super::{ApiError, ApiResult, settings};
+use super::update_body::parse_update;
+use super::{ApiError, ApiResult, scripts, settings};
 use crate::Node;
 use crate::auth::MayCreate;
 use crate::counters::Count;
@@ -181,8 +179,9 @@ impl Reading {
         self.stored.iter().flatten().any(|name| name == metadata)
     }
 
-    fn stored(&self) -> impl Iterator<Item = &str> {
-        self.stored.iter().flatten().map(String::as_str).filter(|name| !name.starts_with('_'))
+    /// The fields that are named. Patterns are none here.
+    fn stored(&self) -> impl Iterator<Item = &String> {
+        self.stored.iter().flatten().filter(|name| !name.starts_with('_') && !name.contains('*'))
     }
 
     /// How much of the document to return.
@@ -193,11 +192,6 @@ impl Reading {
             (None, Some(false)) => Source::Nothing,
             (None, _) => Source::Whole,
         }
-    }
-
-    /// How much of the document is needed for that.
-    fn needs(&self) -> Source {
-        if self.stored().next().is_some() { Source::Whole } else { self.source() }
     }
 }
 
@@ -221,7 +215,7 @@ struct Document<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     found: Option<bool>,
     #[serde(rename = "_source", skip_serializing_if = "Option::is_none")]
-    source: Option<Cow<'a, RawValue>>,
+    source: Option<&'a RawValue>,
     #[serde(skip_serializing_if = "Map::is_empty")]
     fields: Map<String, Value>,
     #[serde(skip_serializing_if = "Option::is_none", serialize_with = "with_root")]
@@ -260,21 +254,9 @@ impl<'a> Document<'a> {
             let uuid = manifest.map(|manifest| manifest.uuid.clone()).unwrap_or_default();
             return Err(ruskdb_ingest::conflict(index, &uuid, id, why));
         }
-        let mut fields = Map::new();
-        let mut source = hit.source.as_deref().map(Cow::Borrowed);
-        if let (Some(raw), true) = (&hit.source, reading.stored().next().is_some()) {
-            let parsed: Value = serde_json::from_str(raw.get()).map_err(Error::internal)?;
-            for name in reading.stored() {
-                let field = manifest.as_ref().and_then(|manifest| manifest.config.mapping.get(name));
-                let Some(field) = field.filter(|field| field.flag("store", false)) else { continue };
-                let mut values = Vec::new();
-                stored_values(&parsed, name, field, &mut values);
-                if !values.is_empty() {
-                    fields.insert(name.to_string(), values.into());
-                }
-            }
-            source = reading.source().of(raw.get().to_string())?.map(Cow::Owned);
-        }
+        // Other readers of the same document may have wanted other fields.
+        let wanted = reading.stored().filter_map(|name| hit.fields.get_key_value(name));
+        let fields = wanted.map(|(name, values)| (name.clone(), values.clone())).collect();
         Ok(Self {
             index: &hit.index,
             id,
@@ -284,30 +266,36 @@ impl<'a> Document<'a> {
             ignored: if reading.names("_ignored") { &about.ignored } else { &[] },
             routing: about.routing.as_deref(),
             found: Some(true),
-            source,
+            source: hit.source.as_deref(),
             fields,
             error: None,
         })
     }
 }
 
-/// Collects the values a document has for a field, the way they are stored.
-fn stored_values(value: &Value, path: &str, field: &FieldMapping, out: &mut Vec<Value>) {
-    match value {
-        Value::Array(items) => items.iter().for_each(|item| stored_values(item, path, field, out)),
-        Value::Object(object) if !path.is_empty() => {
-            for (key, value) in object {
-                let Some(rest) = path.strip_prefix(key.as_str()) else { continue };
-                if let Some(rest) = rest.strip_prefix('.').or(rest.is_empty().then_some("")) {
-                    stored_values(value, rest, field, out);
-                }
-            }
-        }
-        Value::Null | Value::Object(_) => {}
-        _ if !path.is_empty() => {}
-        value if matches!(field.kind, Kind::Text | Kind::Keyword) => out.push(java_text(value).into()),
-        value => out.push(value.clone()),
-    }
+/// The index a name stands for, and the JSON of the document in it with its
+/// version.
+pub(super) async fn look_up(
+    node: &Node,
+    index: &str,
+    id: &str,
+    realtime: Option<&str>,
+    routing: Option<String>,
+    version: Option<i64>,
+) -> Result<(String, Option<(u64, String)>), Error> {
+    let params = realtime.map(|realtime| ("realtime".to_string(), realtime.to_string()));
+    let (index, hit) =
+        read(node, index, id, &params.into_iter().collect(), Source::Whole, Vec::new()).await?;
+    let reading = Reading { version, routing, ..Reading::default() };
+    let document = Document::new(node, &index, id, hit.as_ref(), &reading)?;
+    let Some(version) = document.version else { return Ok((index, None)) };
+    let source = document.source.ok_or_else(|| {
+        Error::invalid(format!(
+            "the words of [{id}] are not known: index [{index}] does not keep the source of documents"
+        ))
+    })?;
+    let found = (version, source.get().to_string());
+    Ok((index, Some(found)))
 }
 
 /// The index a name stands for, and the document in it.
@@ -317,12 +305,14 @@ async fn read(
     id: &str,
     params: &Params,
     source: Source,
-) -> ApiResult<(String, Option<Hit>)> {
+    stored: Vec<String>,
+) -> Result<(String, Option<Hit>), Error> {
     let max_staleness = max_staleness(node, params)?;
     let index = node.metastore.index_to_read(index, node.config.search.manifest_staleness).await?;
     let ids = vec![id.to_string()];
     let doing = node.doing(&index, None);
-    let hit = node.search.documents(&index, ids, source.filter(), max_staleness).await?.remove(id);
+    let found = node.search.documents_with(&index, ids, source.filter(), stored, max_staleness).await;
+    let hit = found?.remove(id);
     match &hit {
         Some(_) => doing.done(Count::Found, Count::FoundMicros, 1),
         None => doing.done(Count::Missing, Count::MissingMicros, 1),
@@ -337,7 +327,8 @@ pub(super) async fn get(
     Query(params): Query<Params>,
 ) -> ApiResult<Response> {
     let reading = Reading::from_params(&params)?;
-    let (index, hit) = read(&node, &index, &id, &params, reading.needs()).await?;
+    let (index, hit) =
+        read(&node, &index, &id, &params, reading.source(), reading.stored().cloned().collect()).await?;
     let document = Document::new(&node, &index, &id, hit.as_ref(), &reading)?;
     let status = if document.found == Some(true) { StatusCode::OK } else { StatusCode::NOT_FOUND };
     Ok((status, Json(document)).into_response())
@@ -353,13 +344,14 @@ pub(super) async fn get_source(
     if !reading.source().is_wanted() {
         return Err(ApiError(validation_failed(&["fetching source can not be disabled".into()])));
     }
-    let (index, hit) = read(&node, &index, &id, &params, reading.source()).await?;
+    let (index, hit) = read(&node, &index, &id, &params, reading.source(), Vec::new()).await?;
     // Not of another version than the caller asked for.
     let document = Document::new(&node, &index, &id, hit.as_ref(), &reading)?;
     match document.source {
         Some(source) => Ok(Json(source).into_response()),
         None => {
-            let reason = format!("Document not found [{index}]/[{id}]");
+            let what = if document.found == Some(true) { "Source" } else { "Document" };
+            let reason = format!("{what} not found [{index}]/[{id}]");
             Err(Error::from(Problem::new(404, "resource_not_found_exception", reason)).into())
         }
     }
@@ -464,6 +456,8 @@ struct Lookup {
     index: Arc<str>,
     source: Source,
     ids: Vec<String>,
+    /// What any of them is asked for.
+    stored: BTreeSet<String>,
 }
 
 async fn get_many(node: &Node, index: Option<&str>, params: &Params, body: &[u8]) -> ApiResult<Response> {
@@ -481,12 +475,13 @@ async fn get_many(node: &Node, index: Option<&str>, params: &Params, body: &[u8]
         }
         let (Some(index), Some(id)) = (index, id) else { continue };
         let reading = reading.or(&all);
-        let source = reading.needs();
+        let source = reading.source();
         let lookup = *known.entry((index.clone(), format!("{source:?}"))).or_insert_with(|| {
-            lookups.push(Lookup { index, source, ids: Vec::new() });
+            lookups.push(Lookup { index, source, ids: Vec::new(), stored: BTreeSet::new() });
             lookups.len() - 1
         });
         lookups[lookup].ids.push(id.clone());
+        lookups[lookup].stored.extend(reading.stored().cloned());
         wanted.push((lookup, id, reading));
     }
     if !problems.is_empty() {
@@ -503,12 +498,13 @@ async fn get_many(node: &Node, index: Option<&str>, params: &Params, body: &[u8]
         ))));
     }
     let indexes: Vec<Arc<str>> = lookups.iter().map(|lookup| lookup.index.clone()).collect();
-    let searches = lookups.into_iter().map(|Lookup { index, source, mut ids }| async move {
+    let searches = lookups.into_iter().map(|Lookup { index, source, mut ids, stored }| async move {
         ids.sort_unstable();
         ids.dedup();
         let index = node.metastore.index_to_read(&index, node.config.search.manifest_staleness).await?;
         let (doing, asked) = (node.doing(&index, None), ids.len());
-        let hits = node.search.documents(&index, ids, source.filter(), max_staleness).await?;
+        let stored = stored.into_iter().collect();
+        let hits = node.search.documents_with(&index, ids, source.filter(), stored, max_staleness).await?;
         doing.done(Count::Found, Count::FoundMicros, hits.len() as u64);
         // Looked for in the same time.
         doing.count(Count::Missing, asked.saturating_sub(hits.len()) as u64);
@@ -582,7 +578,7 @@ pub(super) struct Written {
     #[serde(rename = "_id")]
     pub id: Option<String>,
     #[serde(rename = "_version", skip_serializing_if = "Option::is_none")]
-    version: Option<u64>,
+    version: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     result: Option<&'static str>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -590,7 +586,7 @@ pub(super) struct Written {
     #[serde(rename = "_shards", skip_serializing_if = "Option::is_none")]
     shards: Option<Shards>,
     #[serde(rename = "_seq_no", skip_serializing_if = "Option::is_none")]
-    seq_no: Option<u64>,
+    seq_no: Option<i64>,
     #[serde(rename = "_primary_term", skip_serializing_if = "Option::is_none")]
     primary_term: Option<u64>,
     /// Said here only among others in the response to a `_bulk`.
@@ -611,15 +607,15 @@ struct Shards {
 }
 
 /// The document an update left.
-#[derive(Serialize)]
+#[derive(Default, Serialize)]
 struct Updated {
-    #[serde(rename = "_seq_no")]
-    seq_no: u64,
-    #[serde(rename = "_primary_term")]
-    primary_term: u64,
+    #[serde(rename = "_seq_no", skip_serializing_if = "Option::is_none")]
+    seq_no: Option<i64>,
+    #[serde(rename = "_primary_term", skip_serializing_if = "Option::is_none")]
+    primary_term: Option<u64>,
     found: bool,
-    #[serde(rename = "_source")]
-    source: Box<RawValue>,
+    #[serde(rename = "_source", skip_serializing_if = "Option::is_none")]
+    source: Option<Box<RawValue>>,
 }
 
 /// What the description of a result depends on besides the result.
@@ -653,7 +649,7 @@ impl Written {
         let (status, result) = match item.outcome {
             Outcome::Created => (StatusCode::CREATED, "created"),
             Outcome::Updated => (StatusCode::OK, "updated"),
-            Outcome::Unchanged => (StatusCode::OK, "noop"),
+            Outcome::Unchanged | Outcome::Declined => (StatusCode::OK, "noop"),
             Outcome::Deleted => (StatusCode::OK, "deleted"),
             Outcome::Missing if item.error.is_none() => (StatusCode::NOT_FOUND, "not_found"),
             Outcome::Failed => {
@@ -662,22 +658,34 @@ impl Written {
             }
             _ => return Err(item.error.unwrap_or_else(|| Error::internal("no reason given"))),
         };
-        let source = item.source.map(|raw| source.of(raw)).transpose()?.flatten();
+        let left = item.source.map(|raw| source.of(raw)).transpose()?.flatten();
         // Nothing has been done anywhere if there was nothing to change.
-        let done = u64::from(item.outcome != Outcome::Unchanged);
-        let seq_no = item.seq_no;
+        let done = u64::from(!matches!(item.outcome, Outcome::Unchanged | Outcome::Declined));
+        // These say that there is no document and has not been one.
+        let (version, seq_no, primary_term) = match item.outcome {
+            Outcome::Declined => (-1, -2, 0),
+            _ => (signed(item.version), signed(item.seq_no), PRIMARY_TERM),
+        };
+        let updated =
+            |source| Updated { seq_no: Some(seq_no), primary_term: Some(primary_term), found: true, source };
+        let get = match item.outcome {
+            Outcome::Declined => Some(Updated::default()),
+            // Only an update asks for something in return.
+            Outcome::Deleted if source.is_wanted() => Some(updated(None)),
+            _ => left.map(|left| updated(Some(left))),
+        };
         let written = Self {
             index,
             id: Some(item.id),
-            version: Some(item.version),
+            version: Some(version),
             result: Some(result),
             forced_refresh: telling.forced_refresh && done == 1,
             shards: Some(Shards { total: telling.copies * done, successful: done, failed: 0 }),
             seq_no: Some(seq_no),
-            primary_term: Some(PRIMARY_TERM),
+            primary_term: Some(primary_term),
             status: None,
             error: None,
-            get: source.map(|source| Updated { seq_no, primary_term: PRIMARY_TERM, found: true, source }),
+            get,
         };
         Ok((status, written))
     }
@@ -710,26 +718,28 @@ impl Written {
 }
 
 /// Carries out one operation and describes the result. `params` says under
-/// which condition.
+/// which condition. `more_problems` is what is wrong with its body.
 async fn write(
     node: &Node,
     may_create: MayCreate,
     index: String,
     params: &Params,
     mut input: DocInput,
+    more_problems: Vec<String>,
     source: &Source,
 ) -> ApiResult<Response> {
     let forced_refresh = forces_refresh(params)?;
     let mut problems = Vec::new();
-    add_options(&mut input, |name| params.get(name).cloned(), &mut problems)?;
+    add_options(&mut input, |name| params.get(name).cloned(), more_problems, &mut problems)?;
     if !problems.is_empty() {
         return Err(validation_failed(&problems).into());
     }
+    scripts::supply(node, std::iter::once(&mut input)).await?;
     let goal = Goal {
         require_alias: strict_flag(params, "require_alias")?.unwrap_or(false),
         require_data_stream: strict_flag(params, "require_data_stream")?.unwrap_or(false),
     };
-    let creates = may_create.0 && input.action == Action::Create;
+    let creates = may_create.0 && matches!(input.action, Action::Create | Action::Index);
     let to = node.index_to_write(&index, goal, creates).await?;
     if let Some(within) = &to.within {
         check_write(within, &input)?;
@@ -744,10 +754,11 @@ async fn write(
 
 /// Adds to an operation what the options of the request, looked up with
 /// `option`, say about its condition and its routing. What is wrong with
-/// them is added to `problems`.
+/// them is added to `problems`, and then what is wrong with the body.
 pub(super) fn add_options(
     input: &mut DocInput,
     option: impl Fn(&str) -> Option<String>,
+    of_body: Vec<String>,
     problems: &mut Vec<String>,
 ) -> Result<(), Error> {
     let retries = option("retry_on_conflict").is_some_and(|times| times != "0");
@@ -755,12 +766,20 @@ pub(super) fn add_options(
         Action::Index => Operation::Index,
         Action::Create => Operation::Create,
         Action::Delete => Operation::Delete,
-        Action::Update(update) => Operation::Update { upsert: update.upsert != Upsert::No, retries },
+        Action::Update(update) => Operation::Update {
+            changes_as_upsert: update.upsert == Upsert::Changes,
+            upsert: matches!(update.upsert, Upsert::Document(_)),
+            retries,
+        },
     };
     let id = input.id.as_deref();
     let versioning = Versioning::read(&option)?;
     check_id(id, operation, problems)?;
     input.condition = versioning.condition(operation, id.is_some(), problems);
+    // An update that names a version is refused for that alone.
+    if !(matches!(operation, Operation::Update { .. }) && versioning.is_versioned()) {
+        problems.extend(of_body);
+    }
     input.routing = option("routing").or_else(|| option("_routing")).filter(|routing| !routing.is_empty());
     Ok(())
 }
@@ -777,7 +796,7 @@ async fn index_one(
     let raw = String::from_utf8(body.to_vec()).map_err(|_| Error::invalid("document is not UTF-8"))?;
     let action = if create { Action::Create } else { Action::Index };
     let input = DocInput { id, raw, action, ..Default::default() };
-    write(node, may_create, index, params, input, &Source::Nothing).await
+    write(node, may_create, index, params, input, Vec::new(), &Source::Nothing).await
 }
 
 pub(super) async fn index(
@@ -822,7 +841,7 @@ pub(super) async fn delete(
     Query(params): Query<Params>,
 ) -> ApiResult<Response> {
     let input = DocInput { id: Some(id), action: Action::Delete, ..Default::default() };
-    write(&node, may_create, index, &params, input, &Source::Nothing).await
+    write(&node, may_create, index, &params, input, Vec::new(), &Source::Nothing).await
 }
 
 /// `POST /{index}/_update/{id}`.
@@ -834,73 +853,12 @@ pub(super) async fn update(
     body: Bytes,
 ) -> ApiResult<Response> {
     let body = std::str::from_utf8(&body).map_err(|_| Error::invalid("update is not UTF-8"))?;
-    let UpdateBody { input, source, condition } = parse_update(id, body, Source::from_params(&params))?;
-    params.extend(condition);
-    write(&node, may_create, index, &params, input, &source).await
+    let update = parse_update(id, body, Source::from_params(&params))?;
+    params.extend(update.condition);
+    write(&node, may_create, index, &params, update.input, update.problems, &update.source).await
 }
 
-/// The body of an update.
-pub(super) struct UpdateBody {
-    pub input: DocInput,
-    /// How much to return of the document it leaves.
-    pub source: Source,
-    /// Options about the condition, which may be given here too.
-    pub condition: Vec<(String, String)>,
-}
-
-const UPDATE_OPTIONS: &[&str] = &["doc", "upsert", "doc_as_upsert", "detect_noop", "_source"];
-
-/// Parses the body of an update. It has the last word on how much of the
-/// document to return; what was said elsewhere is `source`.
-pub(super) fn parse_update(id: String, body: &str, source: Option<Source>) -> Result<UpdateBody, Error> {
-    let body: HashMap<String, &RawValue> =
-        serde_json::from_str(body).map_err(|e| Error::invalid(format!("malformed update: {e}")))?;
-    let mut source = source.unwrap_or(Source::Nothing);
-    let (mut doc, mut upsert) = (None, None);
-    let (mut doc_as_upsert, mut detect_noop) = (false, true);
-    let mut condition = Vec::new();
-    for (key, value) in body {
-        let flag = || {
-            serde_json::from_str::<bool>(value.get())
-                .map_err(|_| Error::invalid(format!("[{key}] must be true or false")))
-        };
-        let object = || match value.get() {
-            "null" => Ok(None),
-            object if object.starts_with('{') => Ok(Some(object.to_string())),
-            _ => Err(Error::invalid(format!("[{key}] must be a JSON object"))),
-        };
-        match key.as_str() {
-            "doc" => doc = object()?,
-            "upsert" => upsert = object()?,
-            "doc_as_upsert" => doc_as_upsert = flag()?,
-            "detect_noop" => detect_noop = flag()?,
-            "_source" => {
-                source = Source::from_json(&serde_json::from_str(value.get()).map_err(Error::internal)?)?;
-            }
-            "script" | "scripted_upsert" => {
-                return Err(Error::invalid(format!(
-                    "[{key}] is not supported; send changed fields as [doc]"
-                )));
-            }
-            "if_seq_no" | "if_primary_term" => {
-                condition.push((key, value.get().trim_matches('"').to_string()));
-            }
-            other => {
-                let differs = |known: &str| known.chars().zip(other.chars()).filter(|(a, b)| a != b).count();
-                let close = |known: &&&str| known.len() == other.len() && differs(known) == 1;
-                let hint = UPDATE_OPTIONS.iter().find(close).map(|known| format!(" did you mean [{known}]?"));
-                let hint = hint.unwrap_or_default();
-                return Err(Error::invalid(format!("[UpdateRequest] unknown field [{other}]{hint}")));
-            }
-        }
-    }
-    let raw = doc.ok_or_else(|| Error::invalid("an update needs the changed fields as [doc]"))?;
-    let upsert = match upsert {
-        _ if doc_as_upsert => Upsert::Changes,
-        Some(document) => Upsert::Document(document),
-        None => Upsert::No,
-    };
-    let update = Update { upsert, detect_noop, return_source: source.is_wanted() };
-    let input = DocInput { id: Some(id), raw, action: Action::Update(update), ..Default::default() };
-    Ok(UpdateBody { input, source, condition })
+/// As Elasticsearch counts, where some numbers below zero have a meaning.
+fn signed(number: u64) -> i64 {
+    i64::try_from(number).unwrap_or(i64::MAX)
 }
