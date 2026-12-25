@@ -1,7 +1,7 @@
 //! `include` and `exclude`: which values get a bucket.
 
 use ruskdb_common::{Result, java_text};
-use ruskdb_split::{parse_ip, read_error};
+use ruskdb_split::parse_ip;
 use serde_json::Value;
 use tantivy_fst::Automaton;
 
@@ -265,12 +265,11 @@ impl Filter {
         if let Some((part, parts)) = self.part {
             bits = Bits::none(codes);
             if let Some(words) = column.words() {
-                let mut stream = words.dictionary().stream().map_err(read_error)?;
-                while stream.advance() {
-                    if i64::from(murmur(stream.key())).rem_euclid(parts) == part {
-                        bits.set(column.code_of_ord(stream.term_ord()), true);
+                words.all(|code, word| {
+                    if i64::from(murmur(word)).rem_euclid(parts) == part {
+                        bits.set(column.code_of_ord(code), true);
                     }
-                }
+                })?;
             }
         }
         for (rule, on) in [(&self.include, true), (&self.exclude, false)] {
@@ -286,10 +285,7 @@ impl Filter {
                 }
                 Some(Rule::Pattern(pattern)) => {
                     let pattern = compile(pattern)?;
-                    let mut stream = words.dictionary().search(&pattern).into_stream().map_err(read_error)?;
-                    while stream.advance() {
-                        bits.set(column.code_of_ord(stream.term_ord()), on);
-                    }
+                    words.fitting(&pattern, |code| bits.set(column.code_of_ord(code), on))?;
                 }
             }
         }

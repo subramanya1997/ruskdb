@@ -22,6 +22,7 @@ mod service;
 pub mod suggest;
 mod suggesters;
 mod term;
+mod texts;
 mod top;
 mod words;
 

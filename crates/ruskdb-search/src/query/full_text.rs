@@ -190,7 +190,7 @@ impl Building<'_> {
         }
         // Everything else is one value, unless the clause brings its own
         // idea of what a word is.
-        let splits = self.index.mapper.mapped(name).is_some_and(|field| field.splits_queries);
+        let splits = self.index.mapped(name).is_some_and(|field| field.splits_queries);
         let words = match &matching.analyzer {
             Some(analyzer) => analyzer.words(&scalar_text(value)?).into_iter().map(|t| t.text).collect(),
             None if splits => scalar_text(value)?.split_whitespace().map(str::to_string).collect(),
@@ -204,6 +204,7 @@ impl Building<'_> {
                     self.starting(name, text, false, Rewrite::Constant)
                 }
                 FieldType::Keyword if edits > 0 => {
+                    self.whole_words(name, "fuzzy")?;
                     let text = self.index.keyword(name, text);
                     Ok(matching.near(Term::from_field_text(field, &text), edits))
                 }
@@ -692,8 +693,9 @@ impl Building<'_> {
     ) -> Result<Box<dyn Query>> {
         let (field, field_type) = self.index.field(name)?;
         if field_type != FieldType::Text {
+            let holder = self.index.mapped(name).map_or(name, |field| &field.name);
             return Err(failed_to_create(format!(
-                "Can only use phrase prefix queries on text fields - not on [{name}] which is of type [{}]",
+                "Can only use phrase prefix queries on text fields - not on [{holder}] which is of type [{}]",
                 self.type_name(name)
             )));
         }
@@ -819,8 +821,11 @@ impl Building<'_> {
         let mut named = names;
         fields_named(&parsed, &mut named);
         // The parser would only see the lower ends of ranges.
-        if let Some(name) = named.into_iter().find(|name| self.ends(name).is_some()) {
+        if let Some(name) = named.iter().find(|name| self.ends(name).is_some()) {
             return Err(not_yet(format!("[query_string] on the range field [{name}]")));
+        }
+        if let Some(name) = named.iter().find(|name| mapper.keyed(name).is_some()) {
+            return Err(not_yet(format!("[query_string] on [{name}], a key of a flattened field")));
         }
         if defaults.is_empty() {
             return self.finish(&options, Box::new(EmptyQuery));

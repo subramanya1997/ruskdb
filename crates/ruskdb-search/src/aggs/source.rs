@@ -182,10 +182,12 @@ impl Source {
             "_seq_no" | "_version" => return Err(not_yet(format!("[{name}] in an aggregation"))),
             _ => {}
         }
-        let Some((_, field_type)) = mapper.field(name) else {
+        let holder = mapper.holder(name);
+        let mapped = holder.as_ref().map(|(field, _)| *field);
+        let field_type = mapped.map(|field| field.field_type);
+        let Some(field_type) = field_type.or_else(|| Some(mapper.field(name)?.1)) else {
             return self.bind_unmapped(accepts, zone);
         };
-        let mapped = mapper.mapped(name);
         if mapped.map_or(field_type == FieldType::Text, |field| !field.fast) {
             return Err(crate::ranking::no_column(mapper, binding.index, name));
         }
@@ -235,6 +237,10 @@ impl Source {
             Accepts::Anything | Accepts::Presence => true,
         };
         let type_name = kind.map_or("keyword", Kind::name);
+        let (column, name) = match &holder {
+            Some((field, column)) => (column.to_string(), field.name.as_str()),
+            None => (name.to_owned(), name),
+        };
         if !taken {
             return Err(refused(format!(
                 "Field [{name}] of type [{type_name}] is not supported for aggregation [{agg}]"
@@ -273,7 +279,7 @@ impl Source {
             _ => Format::Plain,
         };
         let (filler, read) = self.filler(held, &format)?;
-        Ok(Values { column: Some(name.to_owned()), kind, stored: held, held: read, filler, format })
+        Ok(Values { column: Some(column), kind, stored: held, held: read, filler, format })
     }
 
     /// The same for histograms of a field whose values are ranges, with how

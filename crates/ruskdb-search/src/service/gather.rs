@@ -128,7 +128,7 @@ fn share(slice: &Slice, mapper: &DocMapper, hashes: &IdHashes) -> Result<Option<
         Some("_id") => return Ok(Some(share(ShareBy::Id(hashes.clone())))),
         Some(field) => field,
     };
-    match mapper.mapped(field) {
+    match mapper.holder(field).map(|(field, _)| field) {
         None => Err(illegal(format!("field {field} not found"))),
         Some(mapped) if mapped.fast && Held::of(mapped.kind).is_some_and(Held::is_number) => {
             Ok(Some(share(ShareBy::Column(field.to_string()))))

@@ -188,11 +188,17 @@ impl QueryBuilder {
     }
 
     fn field(&self, name: &str) -> Result<(Field, FieldType)> {
-        match self.mapper.field(name) {
+        let keyed = || self.mapper.keyed(name).map(|keyed| (keyed.field.field, keyed.field.field_type));
+        match self.mapper.field(name).or_else(keyed) {
             Some(field) => Ok(field),
             None if NOT_SEARCHED.contains(&name) => Err(not_yet(format!("searching the field [{name}]"))),
             None => Err(Problem::bad(UNMAPPED, format!("no mapping found for field [{name}]")).into()),
         }
+    }
+
+    /// What holds the values of a field, or of a key of a flattened one.
+    fn mapped<'a>(&'a self, name: &'a str) -> Option<&'a MappedField> {
+        self.mapper.mapped(name).or_else(|| self.mapper.keyed(name).map(|keyed| keyed.field))
     }
 
     /// Whether the index knows where in a text field a word stands.
@@ -263,7 +269,7 @@ impl QueryBuilder {
             if pattern.contains('*') {
                 let fields = self.mapper.all().iter().filter(|field| glob_matches(pattern, &field.name));
                 fields.filter(|field| is_searched_by_pattern(field)).for_each(|field| add(&field.name));
-            } else if self.mapper.field(pattern).is_some() {
+            } else if self.mapper.field(pattern).is_some() || self.mapper.keyed(pattern).is_some() {
                 add(pattern);
             }
         }
@@ -354,9 +360,10 @@ impl QueryBuilder {
 
     /// A keyword value as it is indexed.
     fn keyword(&self, name: &str, text: String) -> String {
-        match self.mapper.normalizer(name) {
-            Some(normalizer) => normalizer.normalize(&text),
-            None => text,
+        match (self.mapper.normalizer(name), self.mapper.keyed(name)) {
+            (Some(normalizer), _) => normalizer.normalize(&text),
+            (None, Some(keyed)) => keyed.word(&text),
+            (None, None) => text,
         }
     }
 
@@ -409,7 +416,7 @@ impl QueryBuilder {
                         pieces.len()
                     }
                     Err(_) => 1,
-                    Ok(_) if self.mapper.mapped(name).is_some_and(|field| field.splits_queries) => 2,
+                    Ok(_) if self.mapped(name).is_some_and(|field| field.splits_queries) => 2,
                     Ok(_) => match self.only_term(name, value) {
                         Some(term) if plain => return CountPlan::Term(term),
                         _ => 1,
@@ -439,7 +446,8 @@ impl QueryBuilder {
                     Ok(_) if matches!(self.in_dictionary(name), Ok(true)) => {}
                     Ok(_) => return single_pass,
                 }
-                if values.iter().any(term_level::is_network) {
+                // Which documents have several values is not known of keys.
+                if values.iter().any(term_level::is_network) || self.mapper.keyed(name).is_some() {
                     return single_pass;
                 }
                 let terms = values.iter().filter_map(|v| self.term(name, v).transpose());
