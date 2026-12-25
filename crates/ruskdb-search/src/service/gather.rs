@@ -20,14 +20,17 @@ use super::failures::Stop;
 use super::finish::limit_total;
 use super::vocabulary::TermsFromDictionary;
 use super::{Moment, OpenSplit, Part, QueryContext, SearchService, join_err};
+use crate::describe::describe;
 use crate::fetch::Fetcher;
 use crate::leaf::{self, CountPlan, Known, LeafRequest, LeafResponse, Limits, Separate};
+use crate::profile::{Profile, Times};
 use crate::query::{Built, narrowed};
 use crate::ranking::{Absent, By, Held, Key, Ranking, SortValue};
 use crate::request::{SearchRequest, Slice, TrackTotal};
 use crate::rescore::{self, Pass, Scoring};
 use crate::response::{SearchResponse, SearchStats};
 use crate::restrict::{IdHashes, Share, ShareBy};
+use crate::suggesters::Suggested;
 use crate::top::{self, Candidate};
 
 /// Hits a page may reach down to, unless the index says otherwise.
@@ -50,6 +53,9 @@ pub(super) struct Gathered {
     pub capped: bool,
     pub max_score: Option<f32>,
     pub cut_short: bool,
+    pub suggested: Option<Suggested>,
+    /// What it spent its time on, if the request wants to know.
+    pub profile: Option<Profile>,
     pub timed_out: bool,
     pub stats: SearchStats,
 }
@@ -240,7 +246,20 @@ impl SearchService {
         let index = manifest.config.name.as_str();
         let ctx = self.context(manifest)?;
         let mut stats = SearchStats { splits_total: manifest.splits.len(), ..Default::default() };
+        let planning = Instant::now();
         let plan = self.plan(&ctx, (number, index), request, now).await?;
+        let mut profile = request.profile.then(|| {
+            let schema = ctx.builder.mapper().schema();
+            Profile {
+                times: Times { planning: planning.elapsed(), ..Times::default() },
+                query: describe(plan.hits_query.as_ref().unwrap_or(&plan.query).as_ref(), schema),
+                passes: plan.passes.iter().map(|pass| pass.described(schema)).collect(),
+                splits: 0,
+                matches: 0,
+                wants_hits: request.size > 0,
+                aggregates: request.aggs.is_some(),
+            }
+        });
         let Plan { query, hits_query, mut ranking, collapse, passes, named } = plan;
         if let Some(after) = after {
             ranking.after = Some(after.to_vec());
@@ -273,6 +292,8 @@ impl SearchService {
             capped: false,
             max_score: None,
             cut_short: false,
+            suggested: None,
+            profile: None,
             timed_out: false,
             stats,
         };
@@ -281,6 +302,9 @@ impl SearchService {
         let match_all = request.is_match_all();
         let everything =
             match_all && hits_query.is_none() && limits.min_score.is_none() && request.slice.is_none();
+        if let Some(asked) = request.suggest.as_ref().filter(|asked| !asked.is_empty()) {
+            found.suggested = Some(self.suggested(part, &ctx, asked).await?);
+        }
         if request.only_suggests() {
             found.stats.splits_pruned = stats.splits_total;
             return Ok(Outcome::Gathered(Box::new(found)));
@@ -289,6 +313,7 @@ impl SearchService {
         if everything && request.size == 0 && aggs.is_none() {
             found.stats.splits_pruned = stats.splits_total;
             found.total = manifest.num_docs();
+            found.profile = profile;
             return Ok(Outcome::Gathered(Box::new(found)));
         }
         // Per-term counts over everything come from the term dictionaries.
@@ -303,6 +328,11 @@ impl SearchService {
         {
             let mut response = self.terms_from_dictionary(index, manifest, plan, stats, started).await?;
             limit_total(&mut response, request, false);
+            if let Some(profile) = &mut profile {
+                profile.times.aggregating = started.elapsed().saturating_sub(profile.times.planning);
+                let shard = profile.show(&inner.config.node, index, None);
+                response.profile = Some(json!({ "shards": [shard] }));
+            }
             return Ok(Outcome::Done(Box::new(response)));
         }
 
@@ -405,8 +435,14 @@ impl SearchService {
         found.stats = stats;
 
         // Merge: totals add, aggregations merge, hits are re-ranked globally.
+        let merging = Instant::now();
         found.total = known_total.unwrap_or(0);
-        for Leaf { number, found: leaf } in leaves {
+        for Leaf { number, found: leaf, times } in leaves {
+            if let Some(profile) = &mut profile {
+                profile.times.opening += times.opening;
+                profile.times.matching += times.matching;
+                profile.times.aggregating += times.aggregating;
+            }
             let Some((open, leaf)) = leaf else {
                 found.timed_out = true;
                 continue;
@@ -430,20 +466,28 @@ impl SearchService {
         let place = |(split, hit): &(usize, Candidate)| (0, *split, hit.doc);
         found.candidates =
             top::merge(&ranking, std::mem::take(&mut found.candidates), top_k, |hit| &hit.1, place);
+        if let Some(profile) = &mut profile {
+            profile.times.merging = merging.elapsed();
+            (profile.splits, profile.matches) = (stats.splits_searched, found.total);
+        }
         if !passes.is_empty() && !found.candidates.is_empty() {
             let mut candidates = std::mem::take(&mut found.candidates);
             let open = found.splits.clone();
             let _turn = inner.cores.acquire().await.map_err(Error::internal)?;
-            found.candidates = tokio::task::spawn_blocking(move || {
-                rescore::rescore(&passes, &mut candidates, |split| &*open[&split].stats)?;
-                Ok::<_, Error>(candidates)
-            })
-            .await
-            .map_err(join_err)??;
+            let rescored = tokio::task::spawn_blocking(move || {
+                let times = rescore::rescore(&passes, &mut candidates, |split| &*open[&split].stats)?;
+                Ok::<_, Error>((candidates, times))
+            });
+            let (candidates, times) = rescored.await.map_err(join_err)??;
+            found.candidates = candidates;
+            if let Some(profile) = &mut profile {
+                profile.times.rescoring = times;
+            }
         }
         if ranking.keys.is_empty() {
             found.max_score = found.candidates.first().and_then(|(_, hit)| hit.score);
         }
+        found.profile = profile;
         Ok(Outcome::Gathered(Box::new(found)))
     }
 }
@@ -471,6 +515,7 @@ struct Placed {
 struct Leaf {
     number: usize,
     found: Option<(OpenSplit, LeafResponse)>,
+    times: Times,
 }
 
 /// A search as it is run on every split of an index.
@@ -494,11 +539,13 @@ impl SplitSearch {
         let Placed { number, split, places } = placed;
         let is_late = || self.deadline.is_some_and(|deadline| Instant::now() >= deadline);
         if is_late() {
-            return Ok(Leaf { number, found: None });
+            return Ok(Leaf { number, found: None, times: Times::default() });
         }
+        let started = Instant::now();
         let inner = self.service.inner.clone();
         let schema = self.ctx.builder.mapper().schema();
         let open = self.service.reader(&self.index, &split, schema, &self.opened).await?;
+        let mut times = Times { opening: started.elapsed(), ..Times::default() };
         let single_valued = match &self.request.count {
             CountPlan::TermSum { field, .. } => split.is_single_valued(field),
             _ => false,
@@ -513,14 +560,15 @@ impl SplitSearch {
                 aggs: Some((*aggs).clone()),
                 ..LeafResponse::default()
             };
-            return Ok(Leaf { number, found: Some((open, found)) });
+            return Ok(Leaf { number, found: Some((open, found)), times });
         }
         let _turn = inner.cores.acquire().await.map_err(Error::internal)?;
         if is_late() {
-            return Ok(Leaf { number, found: None });
+            return Ok(Leaf { number, found: None, times });
         }
         let (blocking, search) = (open.clone(), self.clone());
-        let found = tokio::task::spawn_blocking(move || {
+        let (found, reading, searching) = tokio::task::spawn_blocking(move || {
+            let started = Instant::now();
             let inner = &search.service.inner;
             // A local split has nothing to fetch ahead of the query.
             if !blocking.directory.is_local() {
@@ -534,14 +582,19 @@ impl SplitSearch {
                     true
                 });
             }
-            leaf::search(&blocking.stats, &search.request, &inner.pool, known)
+            let reading = started.elapsed();
+            let found = leaf::search(&blocking.stats, &search.request, &inner.pool, known)?;
+            Ok::<_, Error>((found, reading, started.elapsed() - reading))
         })
         .await
         .map_err(join_err)??;
+        times.opening += reading;
+        times.aggregating = found.aggregating;
+        times.matching = searching.saturating_sub(found.aggregating);
         if let (Some(key), Some(aggs)) = (kept, &found.aggs) {
             inner.whole_aggs.insert(key, Arc::new(aggs.clone()));
         }
-        Ok(Leaf { number, found: Some((open, found)) })
+        Ok(Leaf { number, found: Some((open, found)), times })
     }
 }
 

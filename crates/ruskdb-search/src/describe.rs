@@ -19,18 +19,16 @@ use crate::term::CachedTermQuery;
 /// Letters a description may have. A query may have a million words.
 const MAX_LEN: usize = 10_000;
 
-/// A query, and those it consists of.
+/// A query in words.
 #[derive(Debug, Default)]
 pub(crate) struct Described {
     pub kind: &'static str,
     pub text: String,
-    #[cfg_attr(not(test), expect(dead_code, reason = "for profiles"))]
-    pub parts: Vec<Described>,
 }
 
 impl Described {
     fn new(kind: &'static str, text: impl Into<String>) -> Self {
-        Self { kind, text: text.into(), parts: Vec::new() }
+        Self { kind, text: text.into() }
     }
 }
 
@@ -205,12 +203,12 @@ fn with_parts(query: &dyn Query, schema: &Schema) -> Described {
             1.0 | 0.0 => text,
             boost => format!("({text})^{boost:?}"),
         };
-        return Described { kind: "ConstantScoreQuery", text, parts: vec![inner] };
+        return Described { kind: "ConstantScoreQuery", text };
     }
     let Some(query) = query.downcast_ref::<BooleanQuery>() else {
         return in_its_words(query, schema);
     };
-    let (mut texts, mut parts) = (Vec::new(), Vec::new());
+    let mut texts = Vec::new();
     for (occur, clause) in query.clauses() {
         // What only has to match counts nothing.
         let filter = clause.downcast_ref::<ConstantQuery>().filter(|filter| filter.score() == 0.0);
@@ -221,7 +219,6 @@ fn with_parts(query: &dyn Query, schema: &Schema) -> Described {
             (Occur::Should, _) => ("", describe(&**clause, schema)),
         };
         texts.push(format!("{sign}{}", part(&clause)));
-        parts.push(clause);
         if texts.iter().map(String::len).sum::<usize>() > MAX_LEN {
             break;
         }
@@ -232,7 +229,7 @@ fn with_parts(query: &dyn Query, schema: &Schema) -> Described {
     if required > 1 || (required == 1 && optional < query.clauses().len() && optional > 0) {
         text = format!("({text})~{required}");
     }
-    Described { kind: "BooleanQuery", text, parts }
+    Described { kind: "BooleanQuery", text }
 }
 
 #[cfg(test)]
@@ -277,7 +274,7 @@ mod tests {
         ];
         let described = describe(&BooleanQuery::with_minimum_required_clauses(clauses, 0), &schema);
         let expected = "+title:a #title:b -title:c (title:d title:e) (ConstantScore(title:f))^2.0";
-        assert_eq!((described.text.as_str(), described.parts.len()), (expected, 5));
+        assert_eq!((described.kind, described.text.as_str()), ("BooleanQuery", expected));
         assert_eq!(text(&BoostQuery::new(term("a"), 2.0)), "(title:a)^2");
         let many = (0..100_000).map(|n| term(&n.to_string())).collect();
         assert!(text(&BooleanQuery::union(many)).len() < MAX_LEN + 10);

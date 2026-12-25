@@ -6,6 +6,8 @@ use ruskdb_search::request::{self, StoredFields, time_value};
 use ruskdb_search::{Params, SearchRequest, TrackTotal};
 use serde_json::{Map, Value};
 
+use crate::streams::Goal;
+
 /// Documents in a page, unless the request says otherwise.
 pub(super) const PAGE: usize = 1000;
 /// Slices one operation may be split into.
@@ -32,6 +34,12 @@ pub(crate) struct Target {
     /// the same if this says so.
     pub external: Option<bool>,
     pub routing: Routing,
+}
+
+impl Target {
+    pub fn goal(&self) -> Goal {
+        Goal { require_alias: self.require_alias, ..Goal::default() }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

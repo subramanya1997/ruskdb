@@ -15,6 +15,7 @@
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
 use ruskdb_common::{Error, Result};
@@ -205,6 +206,8 @@ pub(crate) struct LeafResponse {
     /// The best score of any match, where that takes no extra work.
     pub max_score: Option<f32>,
     pub aggs: Option<IntermediateAggregationResults>,
+    /// How long the aggregations took.
+    pub aggregating: Duration,
     /// How many matches counted where there is a limit, and whether there
     /// were more.
     pub taken: u64,
@@ -387,10 +390,12 @@ pub(crate) fn search(
     let mut found = LeafResponse { taken, cut_short, ..LeafResponse::default() };
     let mut counted = None;
     if let Some(aggs) = &request.aggs {
+        let started = Instant::now();
         let context = AggContextParams::new(agg_limits(), request.tokenizers.clone());
         let collector = (Count, DistributedAggregationCollector::from_aggs(aggs.clone(), context));
         let (count, aggs) = split.run(query, &collector)?;
         found.aggs = Some(aggs);
+        found.aggregating = started.elapsed();
         counted = hits_query.is_none().then_some(count as u64);
     }
     if request.top_k > 0 {

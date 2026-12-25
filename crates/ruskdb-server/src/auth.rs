@@ -185,9 +185,17 @@ pub fn required_role(method: &Method, path: &str) -> Option<Role> {
         (Some("_tasks"), Some(id)) if *method == Method::POST && id != "_cancel" => {
             return Some(Role::Write);
         }
-        (Some("_index_template" | "_component_template" | "_template" | "_alias" | "_aliases"), _) => {
-            return Some(reading_or(Role::Admin));
-        }
+        (
+            Some(
+                "_index_template"
+                | "_component_template"
+                | "_template"
+                | "_alias"
+                | "_aliases"
+                | "_data_stream",
+            ),
+            _,
+        ) => return Some(reading_or(Role::Admin)),
         _ => {}
     }
     // `/{index}/_doc/{id}`: likewise.
@@ -363,6 +371,8 @@ mod tests {
             (Method::GET, "/logs/_alias/a"),
             (Method::HEAD, "/_alias/a"),
             (Method::GET, "/_index_template/a"),
+            (Method::GET, "/_data_stream/logs"),
+            (Method::GET, "/_data_stream/logs/_stats"),
             (Method::GET, "/logs/_mapping/field/a"),
             (Method::POST, "/_resolve/index/logs"),
             (Method::POST, "/_index_template/_simulate/a"),
@@ -419,6 +429,11 @@ mod tests {
             (Method::POST, "/logs/_close"),
             (Method::POST, "/_cache/clear"),
             (Method::PUT, "/_index_template/a"),
+            (Method::PUT, "/_data_stream/logs"),
+            (Method::PUT, "/_data_stream/_search"),
+            (Method::DELETE, "/_data_stream/_bulk"),
+            (Method::POST, "/_data_stream/_modify"),
+            (Method::POST, "/_data_stream/_migrate/_count"),
             (Method::PUT, "/_component_template/_bulk"),
             (Method::DELETE, "/_template/_search"),
             (Method::PUT, "/logs/_alias/a"),
