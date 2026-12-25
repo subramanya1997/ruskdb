@@ -11,6 +11,7 @@ mod conditions;
 mod contexts;
 mod documents;
 mod error;
+mod field_caps;
 mod index;
 mod keys;
 mod maintain;
@@ -89,6 +90,8 @@ pub fn router(node: Node) -> Router {
         .route("/{index}/_source/{id}", get(documents::get_source))
         .route("/{index}/_mget", get(documents::mget).post(documents::mget))
         .route("/{index}/_search", get(search::search).post(search::search))
+        .route("/_field_caps", get(field_caps::of_all).post(field_caps::of_all))
+        .route("/{index}/_field_caps", get(field_caps::of).post(field_caps::of))
         .route("/_validate/query", get(queries::validate_all).post(queries::validate_all))
         .route("/{index}/_validate/query", get(queries::validate).post(queries::validate))
         .route("/{index}/_explain/{id}", get(queries::explain).post(queries::explain))

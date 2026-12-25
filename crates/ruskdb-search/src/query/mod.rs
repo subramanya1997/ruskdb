@@ -482,7 +482,7 @@ struct Building<'a> {
 
 /// Fields every document has in Elasticsearch and that are not kept in a
 /// form that can be searched here.
-const NOT_SEARCHED: &[&str] = &["_index", "_primary_term", "_seq_no", "_tier", "_version"];
+pub(crate) const NOT_SEARCHED: &[&str] = &["_index", "_primary_term", "_seq_no", "_tier", "_version"];
 
 /// Clauses Elasticsearch has and this does not, yet.
 const NOT_YET: &[&str] = &[

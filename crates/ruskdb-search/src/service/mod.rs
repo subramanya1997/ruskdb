@@ -1,5 +1,6 @@
 //! Runs a search across the splits of an index.
 
+mod capabilities;
 mod contexts;
 mod failures;
 mod finish;
@@ -34,6 +35,7 @@ use crate::request::{SearchRequest, SourceFilter, TrackTotal};
 use crate::response::{Hit, SearchResponse};
 use crate::suggest::Vocabulary;
 
+pub use capabilities::FieldsAsked;
 pub use snapshot::Snapshot;
 pub use validate::Validated;
 pub use vocabulary::SuggestResponse;
