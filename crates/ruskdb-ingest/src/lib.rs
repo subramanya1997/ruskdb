@@ -131,7 +131,7 @@ pub enum Action {
     Create,
     Delete,
     /// Change some fields of the document there is.
-    Update(Update),
+    Update(Box<Update>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -147,6 +147,21 @@ pub struct Update {
     pub insert_if: Option<Condition>,
     /// What is done to the document it leaves before that is written.
     pub finish: Option<Finish>,
+    /// The routing value of the document once its fields are changed.
+    pub routing: NewRouting,
+}
+
+/// Which routing value a document has after an update without a script.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum NewRouting {
+    /// That of the request, or else the one it had.
+    #[default]
+    Asked,
+    /// The one it had, or else that of the request.
+    Held,
+    /// This one, which came with the changes, as far as the document can
+    /// still be found by the one it had. Otherwise as with `Held`.
+    Given(String),
 }
 
 /// Changes a document that is about to be written.
@@ -209,6 +224,7 @@ impl Default for Update {
             return_source: false,
             insert_if: None,
             finish: None,
+            routing: NewRouting::Asked,
         }
     }
 }
@@ -612,16 +628,16 @@ impl IngestService {
     pub async fn write_on(
         &self,
         index: &str,
-        docs: Vec<DocInput>,
+        docs: impl Into<Arc<Vec<DocInput>>>,
         terms: Terms<'_>,
     ) -> Result<Vec<ItemResult>> {
+        let docs = docs.into();
         // Looked up afresh before saying no: it may be allowed again.
         if let Some(known) = self.inner.metastore.cached(index).filter(|known| !known.deleted)
             && known.check(Access::Write).is_err()
         {
             self.inner.metastore.refresh(index).await?.check(Access::Write)?;
         }
-        let docs = Arc::new(docs);
         for last in (0..MAX_PREPARATIONS).rev().map(|left| left == 0) {
             let (mapper, batch) = self.prepare(index, terms, &docs).await?;
             // Refused by the mapping, which may be that of an index deleted

@@ -1,10 +1,12 @@
 //! Reading what a search says about vectors.
 
+use std::sync::Arc;
+
 use ruskdb_common::{Error, Problem, Result};
 use ruskdb_vector::Similarity;
 use serde_json::{Map, Value};
 
-use super::{Given, Knn};
+use super::{Given, Knn, Known};
 use crate::query::{Options, illegal, is_not_yet, not_yet, unreadable};
 use crate::request::InnerHits;
 use crate::request::parse::{token, x_content};
@@ -116,6 +118,54 @@ impl Knn {
                 Err(illegal("either [query_vector_builder] or [query_vector] must be provided"))
             }
             _ => Ok(knn),
+        }
+    }
+
+    /// A `knn` retriever, which has to say how many documents it wants.
+    pub(crate) fn retriever(body: &Map<String, Value>) -> Result<Self> {
+        if body.contains_key("min_score") {
+            return Err(not_yet("[min_score] of a [knn] retriever"));
+        }
+        for (option, value) in body {
+            if option == "boost" || !OPTIONS.contains(&option.as_str()) {
+                return Err(x_content(format!("[knn] unknown field [{option}]")));
+            }
+            if value.is_null() {
+                return Err(wrong_kind("knn", option, value));
+            }
+        }
+        let options = Options::of("knn", body);
+        let missing = ["field", "k"].into_iter().filter(|name| !options.has(name)).collect::<Vec<_>>();
+        if !missing.is_empty() {
+            return Err(illegal(format!("Required [{}]", missing.join(", "))));
+        }
+        let mut knn = Self::read(&options, &|why| illegal(why))?;
+        match (options.has("query_vector"), options.has("query_vector_builder")) {
+            (true, true) => Err(not_built(
+                "knn",
+                "only one of [query_vector] and [query_vector_builder] must be provided",
+            )),
+            (false, false) => {
+                Err(not_built("knn", "either [query_vector] or [query_vector_builder] must be provided"))
+            }
+            _ => knn.settle(0).map(|()| knn),
+        }
+    }
+
+    /// What has been found already, as a section.
+    pub(crate) fn of_known(known: Known) -> Self {
+        Self {
+            field: String::new(),
+            vector: Given::Known(Arc::new(known)),
+            k: None,
+            candidates: None,
+            filter: Vec::new(),
+            similarity: None,
+            oversample: None,
+            visit: None,
+            boost: 1.0,
+            name: None,
+            inner_hits: None,
         }
     }
 

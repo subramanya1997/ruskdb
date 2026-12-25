@@ -8,13 +8,14 @@
 //! with it. Where every vector counts, however far away it is, there is
 //! nothing to find out first: a [`VectorQuery`] scores them as it goes.
 
+mod diverse;
 mod groups;
 mod parse;
 mod query;
 mod scan;
 mod sought;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -23,9 +24,10 @@ use tantivy::{DocId, Score};
 
 use crate::features::{Ask, Tally};
 
+pub(crate) use diverse::{Vectors, choose};
 pub(crate) use groups::{BestOfEach, Within};
 pub(crate) use parse::{ExactClause, Lookup, asks_lookup, lookups};
-pub(crate) use query::{NearestQuery, VectorQuery};
+pub(crate) use query::{NearestQuery, RankedQuery, VectorQuery};
 pub(crate) use scan::{Best, Found, Read, Unit, VectorReader};
 pub(crate) use sought::{Sought, refused};
 
@@ -58,6 +60,18 @@ pub(crate) enum Given {
     Vector(Value),
     /// To be replaced by the vector before anything is searched.
     Lookup(Lookup),
+    /// There is nothing to look for any more.
+    Known(Arc<Known>),
+}
+
+/// Documents that other searches have found, by the number of the index.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Known {
+    pub nearest: Vec<Arc<Nearest>>,
+    /// The splits they are in, by number.
+    pub splits: Vec<HashSet<usize>>,
+    /// What each of the searches found that have a name.
+    pub named: Vec<(String, Vec<Arc<Nearest>>)>,
 }
 
 /// Whose vectors are compared, and for whom.
@@ -83,7 +97,7 @@ impl Place {
 
 /// The documents of an index that are nearest to a vector, or their nested
 /// objects, by segment and in order, with their scores.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq)]
 pub(crate) struct Nearest(HashMap<SegmentId, Vec<(DocId, Score)>>);
 
 impl Nearest {

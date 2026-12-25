@@ -87,6 +87,54 @@ fn filters() {
 }
 
 #[test]
+fn words_are_there_or_not() {
+    let part = |more: Value| {
+        let mut part = json!({ "type": "word_delimiter_graph" });
+        part.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        part
+    };
+    let filter = json!({
+        "parts": part(json!({})),
+        "older_parts": { "type": "word_delimiter", "protected_words": ["-"] },
+        "all": part(json!({ "generate_word_parts": false, "generate_number_parts": false, "catenate_all": true })),
+        "no_numbers": part(json!({ "generate_number_parts": false })),
+        "no_words": part(json!({ "generate_word_parts": false })),
+        "odd": part(json!({ "type_table": ["a => SUBWORD_DELIM", "1 => SUBWORD_DELIM", "- => ALPHA"] })),
+        "grams": { "type": "ngram", "min_gram": 2, "max_gram": 3 },
+        "stops": { "type": "stop", "stopwords": ["a", "a1"] },
+        "none": { "type": "pattern_replace", "pattern": "[a1]", "replacement": "" },
+    });
+    let names: Vec<String> = filter.as_object().unwrap().keys().cloned().collect();
+    let some = names.iter().map(|name| (name.clone(), vec!["lowercase", "asciifolding", name.as_str()]));
+    let some = some.chain([("lower".to_string(), vec!["lowercase"]), ("nothing".to_string(), vec![])]);
+    let chains: Vec<(String, Vec<&str>)> = some.collect();
+    let mut analyzers = serde_json::Map::new();
+    for (name, filters) in &chains {
+        for tokenizer in ["keyword", "standard"] {
+            let analyzer = json!({ "tokenizer": tokenizer, "filter": filters });
+            analyzers.insert(format!("{tokenizer}_{name}"), analyzer);
+        }
+    }
+    let r = registry(json!({ "filter": filter, "analyzer": analyzers.clone() }));
+    let letters = ["a", "1", "-", " ", "'s", "A", "\u{e9}", "\u{130}", "\u{2019}", "\u{4e2d}"];
+    let texts = (0..1000).map(|n| {
+        let digits = [n / 100, n / 10 % 10, n % 10];
+        digits.iter().map(|digit| letters[*digit]).collect::<String>()
+    });
+    let long =
+        ["a".repeat(255), "a".repeat(256), "\u{130}".repeat(100), format!("a{}", "\u{130}".repeat(125))];
+    let texts: Vec<String> = texts.chain(long).chain([String::new(), "a".into(), "-".into()]).collect();
+    for name in analyzers.keys() {
+        let analyzer = r.analyzer(name).unwrap();
+        for text in &texts {
+            let words = analyzer.words_for_index(text);
+            assert_eq!(analyzer.has_words(text), !words.is_empty(), "{name}: {text:?}");
+        }
+    }
+    assert!(!r.analyzer("keyword_all").unwrap().has_words("-"));
+}
+
+#[test]
 fn char_filters_keep_original_offsets() {
     let r = registry(json!({
         "char_filter": {

@@ -177,3 +177,42 @@ fn new_fields_are_found_in_objects() {
     let error = mapper.build("1", &doc.to_string(), &doc).err().unwrap().to_string();
     assert!(error.contains("dynamic introduction of [n] within [s] is not allowed"), "{error}");
 }
+
+#[test]
+fn names_with_dots_lead_into_objects() {
+    let long = json!({ "type": "long" });
+    let mut config = config(json!({ "subobjects": false, "properties": {
+        "o.a": { "type": "nested", "properties": {
+            "k": long, "p": { "subobjects": false, "properties": { "q": long, "q.r": long } },
+        } },
+        "o.all": { "type": "long" }, "o.c": { "type": "constant_keyword", "value": "x" },
+        "o.k": { "type": "alias", "path": "o.all" },
+    } }));
+    let doc = json!({
+        "o.a": [{ "k": 1, "p": { "q": 2, "q.r": 3 } }, { "p.q.r": 4, "new": { "n": 5 } }],
+        "o": { "a": { "k": 6 }, "all": 7 }, "o.a.k": 8,
+    });
+    let found = DocMapper::new(&config).unwrap().build("1", &doc.to_string(), &doc).unwrap();
+    config.discover(&found.missing).unwrap();
+    let mapper = DocMapper::new(&config).unwrap();
+    let built = build(&mapper, doc);
+    let mut each: Vec<Value> = ["k", "p.q", "p.q.r", "new.n"]
+        .map(|name| objects(&mapper, &built, "o.a", &format!("o.a.{name}")))
+        .into_iter()
+        .map(|objects| objects.into_iter().map(|(_, values)| Value::from(values)).collect())
+        .collect();
+    for values in &mut each {
+        values.as_array_mut().unwrap().sort_by_key(Value::to_string);
+    }
+    assert_eq!(each[0], json!([[1], [6], [8], []]));
+    assert_eq!(each[1], json!([[2], [], [], []]));
+    assert_eq!(each[2], json!([[3], [4], [], []]));
+    assert_eq!(each[3], json!([[5], [], [], []]));
+    assert_eq!(values(&mapper, &built.doc, "o.all"), [json!(7)]);
+
+    // What the mapping says of names and constants holds for objects as well.
+    let level = &mapper.level("o.a").unwrap().mapper;
+    assert_eq!(level.own_name("o.k"), "o.all");
+    assert_eq!(level.constant("o.c").and_then(|field| field.value()), Some("x"));
+    assert!(level.mapped("o.k").is_none() && level.mapped("o.a.k").is_some());
+}

@@ -6,6 +6,7 @@
 //! form that Elasticsearch gives them.
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 
 use base64::Engine;
 use base64::prelude::BASE64_URL_SAFE_NO_PAD;
@@ -174,6 +175,7 @@ pub fn route_by_dimensions(config: &mut IndexConfig) {
         }
         paths.extend(dimension_keys(leaf.field).map(|key| format!("{}.{key}", leaf.path)));
     }
+    open_paths(&config.mapping.properties, "", &mut paths);
     let templates = config.mapping.options.get("dynamic_templates").and_then(Value::as_array);
     for template in templates.into_iter().flatten().filter_map(Value::as_object).flat_map(Map::values) {
         let is_dimension = template.pointer("/mapping/time_series_dimension");
@@ -187,6 +189,18 @@ pub fn route_by_dimensions(config: &mut IndexConfig) {
     }
     if !paths.is_empty() {
         config.settings.insert("routing_path".into(), paths.into());
+    }
+}
+
+/// Patterns for the objects whose fields are all to be dimensions.
+fn open_paths(fields: &BTreeMap<String, FieldMapping>, path: &str, out: &mut Vec<String>) {
+    for (name, field) in fields {
+        let path = if path.is_empty() { name.clone() } else { format!("{path}.{name}") };
+        open_paths(&field.properties, &path, out);
+        if field.has_dimensions() {
+            out.retain(|known| !glob(&format!("{path}.*"), known));
+            out.push(format!("{path}.*"));
+        }
     }
 }
 
@@ -279,7 +293,7 @@ pub(crate) fn dimension_keys(field: &FieldMapping) -> impl Iterator<Item = &str>
 /// All fields that a document's routing hash may be made of have to be
 /// dimensions, or two documents of a series could be apart.
 fn check_path(mapping: &Mapping, leaves: &[Leaf<'_>], routing_path: &[String]) -> Result<()> {
-    fn objects(fields: &std::collections::BTreeMap<String, FieldMapping>, path: &str, out: &mut Vec<String>) {
+    fn objects(fields: &BTreeMap<String, FieldMapping>, path: &str, out: &mut Vec<String>) {
         for (name, field) in fields.iter().filter(|(_, field)| field.kind.is_object()) {
             let path = if path.is_empty() { name.clone() } else { format!("{path}.{name}") };
             objects(&field.properties, &path, out);

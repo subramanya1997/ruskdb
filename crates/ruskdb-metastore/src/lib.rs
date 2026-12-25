@@ -42,7 +42,9 @@ pub use blocks::Access;
 pub use names::{Expand, Target};
 pub use pins::{Pin, end_of_pin};
 pub use registry::{Registry, Section};
-pub use streams::{Backing, Own, Stream, Streams};
+pub use streams::{
+    Backing, Expired, Expiry, FailureOptions, Failures, Lifecycle, Own, Round, Row, Stream, Streams,
+};
 
 pub const MAX_COMMIT_ATTEMPTS: usize = 32;
 
@@ -662,18 +664,48 @@ impl Metastore {
         Ok(keys)
     }
 
+    /// The time in milliseconds by the clock of the bucket.
+    pub async fn bucket_time(&self) -> Result<u64> {
+        self.storage.now().await
+    }
+
+    /// When an index was last written to or changed, by the clock of the
+    /// bucket.
+    pub async fn last_change(&self, index: &str) -> Result<u64> {
+        known_name(index)?;
+        let listed = self.storage.list(&manifest_prefix(index), None).await?;
+        let last = listed.iter().map(|object| object.modified_at_ms).max();
+        last.ok_or_else(|| Error::NotFound(format!("index [{index}]")))
+    }
+
     /// Deletes an index. It is gone the moment the deletion is recorded,
     /// for every node and in the face of a crash; its data is removed after,
     /// here or, should that fail, by [`purge`](Self::purge).
     pub async fn delete_index(&self, index: &str) -> Result<()> {
+        self.delete_exactly(index, None).await
+    }
+
+    /// The same, but not for another index that has taken the name since, nor
+    /// if somebody has blocked it, in whatever way.
+    pub async fn delete_exactly(&self, index: &str, uuid: Option<&str>) -> Result<()> {
         // Listed first, so nothing of an index created under the name later
         // can be among them.
         known_name(index)?;
+        if uuid.is_some() {
+            // Somebody may have lifted a block meanwhile.
+            self.refresh(index).await?;
+        }
         let mut objects: std::collections::BTreeSet<String> =
             self.data_objects(index).await?.into_iter().collect();
         // What was live when the deletion took effect.
         let mut last: Option<Manifest> = None;
         let recorded = self.commit(index, |m| {
+            if uuid.is_some_and(|uuid| uuid != m.uuid) {
+                return Err(Error::NotFound(format!("index [{index}]")));
+            }
+            if uuid.is_some() {
+                m.check_unblocked()?;
+            }
             last = Some(m.clone());
             m.splits.clear();
             m.retired.clear();
@@ -686,7 +718,7 @@ impl Metastore {
         match recorded.await {
             Ok(_) => {}
             // Being unreadable must not keep an index from being deleted.
-            Err(Error::Internal(reason)) => self.delete_unreadable(index, reason).await?,
+            Err(Error::Internal(reason)) if uuid.is_none() => self.delete_unreadable(index, reason).await?,
             Err(e) => return Err(e),
         }
         self.names_changed();

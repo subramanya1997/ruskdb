@@ -6,6 +6,10 @@
 //! taken out. A node that stops in between leaves an index that belongs to no
 //! stream; the next one then has a higher number.
 
+mod aging;
+mod failures;
+mod lifecycle;
+mod logs;
 mod own;
 mod times;
 
@@ -14,16 +18,22 @@ use std::time::Duration;
 use ruskdb_common::{Error, IndexConfig, IndexMode, Problem, Result, TIMESTAMP};
 use ruskdb_ingest::{Action, Condition, DocInput};
 use ruskdb_metastore::aliases::{Aliases, Change};
-use ruskdb_metastore::names::{Destination, Within, date_name};
+use ruskdb_metastore::names::{Destination, Within, check_plain, date_name};
 use ruskdb_metastore::streams::{index_name, no_such_stream, validate_stream_name};
-use ruskdb_metastore::{Alias, Backing, Manifest, Own, Stream, Streams, now_ms};
+use ruskdb_metastore::{Alias, Backing, Expired, Failures, Manifest, Own, Row, Stream, Streams, now_ms};
 use serde_json::json;
 
-pub(crate) use self::own::{Outlook, Reach, next_mode, reach};
+pub(crate) use self::aging::{
+    Aging, Limits, check, describe, lifecycle_of, named_policy, origin, policy_of, prefers_policy, thins_out,
+};
+pub(crate) use self::failures::{Kept, Refused, is_blocked, with_suppressed};
+pub use self::lifecycle::keep_to_lifecycles;
+pub(crate) use self::logs::{LOGS, LogStreams, may_be_logs};
+pub(crate) use self::own::{Outlook, Reach, add_own, next_config, reach};
 pub(crate) use self::times::{joined, prepare};
 use crate::Node;
 use crate::api::settings;
-use crate::templates::{IndexTemplate, StreamTemplate, Templates};
+use crate::templates::{Design, IndexTemplate, StreamTemplate, Templates};
 use crate::warnings::about_dots;
 
 /// Numbers to try for a new index, should those before be taken.
@@ -40,28 +50,19 @@ pub struct Goal {
 
 /// A change of which indexes a stream has.
 #[derive(Debug, Clone)]
-pub enum StreamAction {
-    Add {
-        stream: String,
-        index: String,
-    },
-    Remove {
-        stream: String,
-        index: String,
-    },
-    /// Takes the index out and deletes it.
-    Delete {
-        stream: String,
-        index: String,
-    },
+pub struct StreamAction {
+    pub kind: ActionKind,
+    pub stream: String,
+    pub row: Row,
+    pub index: String,
 }
 
-impl StreamAction {
-    fn names(&self) -> (&str, &str) {
-        let (Self::Add { stream, index } | Self::Remove { stream, index } | Self::Delete { stream, index }) =
-            self;
-        (stream, index)
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActionKind {
+    Add,
+    Remove,
+    /// Takes the index out and deletes it.
+    Delete,
 }
 
 pub(crate) fn only_creates() -> Error {
@@ -142,8 +143,10 @@ fn template_of<'a>(templates: &'a Templates, name: &str) -> Result<&'a IndexTemp
 }
 
 /// A stream that is about to be created with these indexes.
-fn begin(about: StreamTemplate, generation: u64, indexes: Vec<Backing>) -> Stream {
-    Stream {
+/// A stream as its template would have it. What that says later is only for
+/// its indexes.
+fn begin(about: StreamTemplate, design: &Design, generation: u64, indexes: Vec<Backing>) -> Result<Stream> {
+    Ok(Stream {
         id: ulid::Ulid::new().to_string().to_lowercase(),
         generation,
         indexes,
@@ -151,12 +154,14 @@ fn begin(about: StreamTemplate, generation: u64, indexes: Vec<Backing>) -> Strea
         allow_custom_routing: about.allow_custom_routing,
         rollover_on_write: false,
         own: Own::default(),
-    }
+        lifecycle: design.lifecycle()?,
+        failures: Failures { options: design.failure_options()?, ..Failures::default() },
+    })
 }
 
 /// The name of the index a stream has with this number, if created now.
-pub(crate) fn name_today(stream: &str, generation: u64) -> Result<String> {
-    Ok(index_name(stream, &date_name("<{now/d}>", now_ms())?, generation))
+pub(crate) fn name_today(stream: &str, row: Row, generation: u64) -> Result<String> {
+    Ok(index_name(stream, row, &date_name("<{now/d}>", now_ms())?, generation))
 }
 
 /// Makes an index fit to be part of a stream.
@@ -198,12 +203,7 @@ impl Node {
             let templates = self.templates().await?;
             let template = templates.matching(&to.index, false).map(|(_, template)| template);
             if template.is_some_and(|template| template.data_stream.is_some()) {
-                self.check_automatic(&templates, &to.index).await?;
-                match self.create_stream(&to.index).await {
-                    // Someone else has just done it.
-                    Err(Error::Problem(problem)) if problem.kind == "resource_already_exists_exception" => {}
-                    result => result?,
-                }
+                self.create_automatically(&templates, &to.index, false).await?;
                 to = look_up(Duration::ZERO).await?;
             }
         }
@@ -228,7 +228,7 @@ impl Node {
         {
             let stream = self.stream(&within.stream).await?;
             if stream.rollover_on_write {
-                match self.move_on(&within.stream, &stream).await {
+                match self.move_on(&within.stream, Row::Data, &stream).await {
                     // Someone else has just done it.
                     Ok(_) | Err(Error::Conflict(_)) => {}
                     Err(e) => return Err(e),
@@ -239,6 +239,16 @@ impl Node {
         Ok(to)
     }
 
+    /// Creates a stream for documents that are about to be written.
+    async fn create_automatically(&self, templates: &Templates, name: &str, failures: bool) -> Result<()> {
+        self.check_automatic(templates, name).await?;
+        match self.create_stream_with(name, failures).await {
+            // Someone else has just done it.
+            Err(Error::Problem(problem)) if problem.kind == "resource_already_exists_exception" => Ok(()),
+            result => result,
+        }
+    }
+
     /// A stream as it is right now.
     pub(crate) async fn stream(&self, name: &str) -> Result<Stream> {
         let streams = self.metastore.streams(Duration::ZERO).await?;
@@ -247,6 +257,12 @@ impl Node {
 
     /// Creates a data stream as its template says, with its first index.
     pub async fn create_stream(&self, name: &str) -> Result<()> {
+        self.create_stream_with(name, false).await
+    }
+
+    /// The same, with the first index of its failure store if one is needed
+    /// at once.
+    async fn create_stream_with(&self, name: &str, with_failures: bool) -> Result<()> {
         validate_stream_name(name)?;
         let name = &*date_name(name, now_ms())?;
         let templates = self.templates().await?;
@@ -257,15 +273,26 @@ impl Node {
             return Err(Problem::bad("resource_already_exists_exception", reason).into());
         }
         self.check_not_taken(name).await?;
-        let aliases = templates.compose(name, template)?.aliases;
-        aliases.values().try_for_each(check_alias_of_stream)?;
+        let design = templates.compose(name, template)?;
+        design.aliases.values().try_for_each(check_alias_of_stream)?;
+
+        let mut stream = begin(about, &design, 1, Vec::new())?;
 
         let (first, generation) = self.create_backing(&templates, name, 1, &Own::default(), &[]).await?;
-        let stream = begin(about, generation, vec![first.clone()]);
+        (stream.generation, stream.indexes) = (generation, vec![first.clone()]);
+        if with_failures {
+            match self.create_failures(name, generation).await {
+                Ok((store, _)) => stream.failures.indexes.push(store),
+                Err(error) => {
+                    self.discard(&first).await;
+                    return Err(error);
+                }
+            }
+        }
         let created = async {
             let edit = |all: &mut Aliases, streams: &mut Streams| {
                 streams.create(name, stream.clone())?;
-                all.change(aliases.iter().map(|(alias, options)| Change::Add {
+                all.change(design.aliases.iter().map(|(alias, options)| Change::Add {
                     index: name.to_string(),
                     uuid: stream.id.clone(),
                     name: alias.clone(),
@@ -281,7 +308,9 @@ impl Node {
             Err(error)
         };
         if let Err(error) = created.await {
-            self.discard(&first).await;
+            for unused in stream.all() {
+                self.discard(unused).await;
+            }
             return Err(error);
         }
         about_dots(name);
@@ -314,7 +343,8 @@ impl Node {
     ) -> Result<(Backing, u64)> {
         let mut periods = None;
         for generation in generation..generation.saturating_add(MAX_TRIES) {
-            let mut design = own::design(templates, stream, &name_today(stream, generation)?, own)?;
+            let mut design =
+                own::design(templates, stream, &name_today(stream, Row::Data, generation)?, own)?;
             adopt(&mut design.config)?;
             // Searches for a time then leave out what is of another.
             design.config.timestamp_field.get_or_insert_with(|| TIMESTAMP.into());
@@ -343,26 +373,36 @@ impl Node {
 
     /// Has a stream go on with a new index, whose name is returned. Fails
     /// with a conflict if somebody else has done that since `seen`.
-    pub(crate) async fn move_on(&self, name: &str, seen: &Stream) -> Result<String> {
-        let templates = self.templates().await?;
-        let (next, generation) =
-            self.create_backing(&templates, name, seen.generation + 1, &seen.own, &seen.indexes).await?;
-        let last = seen.last();
+    pub(crate) async fn move_on(&self, name: &str, row: Row, seen: &Stream) -> Result<String> {
+        let generation = seen.generation + 1;
+        let (next, generation) = match row {
+            Row::Data => {
+                let templates = self.templates().await?;
+                self.create_backing(&templates, name, generation, &seen.own, &seen.indexes).await?
+            }
+            Row::Failures => self.create_failures(name, generation).await?,
+        };
+        let last = seen.row(row).last();
+        let ended_at = match last {
+            Some(last) => self.ended_now(&last.index).await,
+            None => None,
+        };
         let edit = |streams: &mut Streams| {
             if streams.get(name).is_some_and(|stream| stream.id != seen.id) {
                 return Err(Error::Conflict(format!("data stream [{name}] is another by now")));
             }
-            if streams.get(name).is_some_and(|stream| stream.own != seen.own) {
+            if row == Row::Data && streams.get(name).is_some_and(|stream| stream.own != seen.own) {
                 let what = "settings or mappings";
                 return Err(Error::Conflict(format!("{what} of data stream [{name}] have just changed")));
             }
-            streams.move_on(name, last, next.clone(), generation)
+            streams.move_on(name, row, last, next.clone(), generation, ended_at)
         };
         if let Err(error) = self.metastore.registry().update(edit).await {
             self.discard(&next).await;
             return Err(error);
         }
-        tracing::info!(stream = name, old = last.index, new = next.index, "data stream rolled over");
+        let old = last.map(|last| &last.index);
+        tracing::info!(stream = name, ?old, new = next.index, "data stream rolled over");
         Ok(next.index)
     }
 
@@ -378,6 +418,7 @@ impl Node {
     /// Deletes data streams with all their indexes. Once started this is seen
     /// through even if the caller goes away.
     pub async fn delete_streams(&self, expression: &str, hidden: bool) -> Result<()> {
+        check_plain(expression)?;
         let streams = self.metastore.streams(Duration::ZERO).await?;
         let (chosen, missing) = streams.select(expression, hidden);
         if let Some(missing) = missing.first() {
@@ -391,7 +432,7 @@ impl Node {
         let deletion = tokio::spawn(async move {
             let gone = node.forget_streams(&names).await?;
             tracing::info!(streams = names.join(","), "data streams deleted");
-            for backing in gone.iter().flat_map(|stream| &stream.indexes) {
+            for backing in gone.iter().flat_map(Stream::all) {
                 match node.metastore.refresh(&backing.index).await {
                     // The name is that of another index by now.
                     Ok(manifest) if manifest.uuid != backing.uuid => continue,
@@ -412,12 +453,15 @@ impl Node {
     pub(crate) async fn take_out_of_stream(&self, index: &str) -> Result<()> {
         let streams = self.metastore.streams(Duration::ZERO).await?;
         let Some((name, stream)) = streams.of(index) else { return Ok(()) };
-        if stream.last().index == index {
+        if let Some(row) = stream.writes_to(index) {
+            let what = if row == Row::Failures { "failure store write index" } else { "write index" };
             return Err(Error::invalid(format!(
-                "index [{index}] is the write index for data stream [{name}] and cannot be deleted"
+                "index [{index}] is the {what} for data stream [{name}] and cannot be deleted"
             )));
         }
-        self.metastore.registry().update(|streams: &mut Streams| streams.remove_index(name, index)).await
+        let is_failure = stream.failures.indexes.iter().any(|backing| backing.index == index);
+        let row = if is_failure { Row::Failures } else { Row::Data };
+        self.metastore.registry().update(|streams: &mut Streams| streams.remove_index(name, row, index)).await
     }
 
     /// Adds indexes to streams and takes some out, all at once.
@@ -425,8 +469,7 @@ impl Node {
         let streams = self.metastore.streams(Duration::ZERO).await?;
         let no_such = |what: &str, name: &str| Error::invalid(format!("{what} [{name}] not found"));
         let mut indexes = Vec::with_capacity(actions.len());
-        for action in actions {
-            let (stream, index) = action.names();
+        for StreamAction { kind, stream, row, index } in actions {
             if streams.get(stream).is_none() {
                 return Err(no_such("data stream", stream));
             }
@@ -434,48 +477,53 @@ impl Node {
                 Err(Error::NotFound(_)) => return Err(no_such("index", index)),
                 manifest => manifest?,
             };
-            if matches!(action, StreamAction::Add { .. }) {
-                self.check_can_join(&streams, stream, &manifest).await?;
+            if *kind == ActionKind::Add {
+                self.check_can_join(&streams, stream, *row, &manifest).await?;
             }
             indexes.push(manifest);
         }
         for (action, manifest) in actions.iter().zip(&indexes) {
-            if matches!(action, StreamAction::Add { .. }) {
+            if action.kind == ActionKind::Add {
                 self.reconfigure(manifest, adopt).await?;
             }
         }
-        let edit = |streams: &mut Streams| {
-            actions.iter().zip(&indexes).try_for_each(|(action, manifest)| match action {
-                StreamAction::Add { stream, .. } => streams.add(stream, Backing::of(manifest)),
-                StreamAction::Remove { stream, index } | StreamAction::Delete { stream, index } => {
-                    streams.remove_index(stream, index)
+        let edit = |streams: &mut Streams, expired: &mut Expired| {
+            let change = |(action, manifest): (&StreamAction, _)| {
+                let StreamAction { kind, stream, row, index } = action;
+                match kind {
+                    ActionKind::Add if expired.0.contains_key(index) => Err(no_such("index", index)),
+                    ActionKind::Add => streams.add(stream, *row, Backing::of(manifest)),
+                    ActionKind::Remove | ActionKind::Delete => streams.remove_index(stream, *row, index),
                 }
-            })
+            };
+            actions.iter().zip(&indexes).map(|(action, manifest)| (action, &**manifest)).try_for_each(change)
         };
-        self.metastore.registry().update(edit).await?;
+        self.metastore.registry().update_both(edit).await?;
         for (action, manifest) in actions.iter().zip(&indexes) {
-            match action {
-                StreamAction::Add { .. } => {}
-                StreamAction::Remove { .. } => {
+            match action.kind {
+                ActionKind::Add => {}
+                ActionKind::Remove => {
                     let show =
                         |config: &mut IndexConfig| settings::apply(config, &json!({ "hidden": false }));
                     self.reconfigure(manifest, show).await?;
                 }
-                StreamAction::Delete { index, .. } => self.delete_index(index).await?,
+                ActionKind::Delete => self.delete_index(&action.index).await?,
             }
         }
         Ok(())
     }
 
-    async fn check_can_join(&self, streams: &Streams, stream: &str, manifest: &Manifest) -> Result<()> {
+    async fn check_can_join(
+        &self,
+        streams: &Streams,
+        stream: &str,
+        row: Row,
+        manifest: &Manifest,
+    ) -> Result<()> {
         let index = &manifest.config.name;
-        if let Some((other, _)) = streams.of(index)
-            && other != stream
-        {
-            return Err(Error::invalid(format!(
-                "cannot add index [{index}] to data stream [{stream}] because it is already a backing index on \
-                 data stream [{other}]"
-            )));
+        let backing = Backing::of(manifest);
+        if !streams.get(stream).is_some_and(|stream| stream.has(row, &backing)) {
+            streams.check_free(&backing, stream)?;
         }
         let aliases = self.metastore.aliases(Duration::ZERO).await?;
         let names: Vec<&str> = aliases.of(index, &manifest.uuid).map(|(name, _)| name).collect();
@@ -527,7 +575,9 @@ impl Node {
         }
         validate_stream_name(alias)?;
         let templates = self.templates().await?;
-        let about = template_of(&templates, alias)?.data_stream.unwrap_or_default();
+        let template = template_of(&templates, alias)?;
+        let about = template.data_stream.unwrap_or_default();
+        let design = templates.compose(alias, template)?;
         // The last one takes new documents.
         indexes.sort_by_key(|(_, writes)| *writes);
         for (manifest, _) in &indexes {
@@ -536,7 +586,8 @@ impl Node {
         for (manifest, _) in &indexes {
             self.reconfigure(manifest, adopt).await?;
         }
-        let stream = begin(about, 1, indexes.iter().map(|(manifest, _)| Backing::of(manifest)).collect());
+        let indexes = indexes.iter().map(|(manifest, _)| Backing::of(manifest)).collect();
+        let stream = begin(about, &design, 1, indexes)?;
         let edit = |all: &mut Aliases, streams: &mut Streams| {
             if all.members(alias) != members {
                 return Err(Error::Conflict(format!("alias [{alias}] has been changed meanwhile")));

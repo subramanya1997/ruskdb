@@ -122,7 +122,12 @@ pub(crate) struct Real(pub u64);
 impl Real {
     pub fn new(number: f64) -> Self {
         // Zero is zero.
-        Self((if number == 0.0 { 0.0 } else { number }).to_u64())
+        Self::exact(if number == 0.0 { 0.0 } else { number })
+    }
+
+    /// With the sign that a zero may have.
+    pub fn exact(number: f64) -> Self {
+        Self(number.to_u64())
     }
 
     pub fn get(self) -> f64 {

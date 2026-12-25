@@ -263,6 +263,12 @@ impl Host for Reader {
         Ok(Some(Column { id, kind: page.field(id).seen_by_scripts(&page.index)? }))
     }
 
+    fn given(&self, name: &str) -> Result<Option<Column>, String> {
+        let page = &*self.0;
+        let given = page.mapper.number(name).and_then(|id| Some((id, page.field(id).given_to_scripts()?)));
+        given.map_or_else(|| self.column(name), |(id, kind)| Ok(Some(Column { id, kind })))
+    }
+
     fn read(&self, column: usize, _doc: u32, out: &mut Values) -> Result<(), Refusal> {
         let page = &self.0;
         if column == ELSEWHERE {
@@ -278,7 +284,8 @@ impl Host for Reader {
             None => page.given(field),
         };
         values.sort_unstable_by(Scalar::order);
-        if matches!(field.field_type, FieldType::Keyword | FieldType::Ip | FieldType::Binary) {
+        let is_word = matches!(field.field_type, FieldType::Text | FieldType::Keyword);
+        if is_word || matches!(field.field_type, FieldType::Ip | FieldType::Binary) {
             values.dedup();
         }
         let kind = field.kind_for_scripts();
@@ -342,6 +349,9 @@ impl MappedField {
         if self.fast {
             return Ok(self.kind_for_scripts());
         }
+        if self.kind == Kind::MatchOnlyText {
+            return Err("match_only_text fields do not support sorting and aggregations".into());
+        }
         if self.field_type == FieldType::Text {
             return Err(format!(
                 "Fielddata is disabled on [{name}] in [{index}]. Text fields are not optimised for operations that \
@@ -355,6 +365,22 @@ impl MappedField {
             "Can't load fielddata on [{name}] because fielddata is unsupported on fields of type [{kind}]. Use doc \
              values instead."
         ))
+    }
+
+    /// What `field('name')` takes the field for if it has the values from
+    /// the source. It does where there is no column of them, and for texts,
+    /// whose column would have the words one by one.
+    pub fn given_to_scripts(&self) -> Option<FieldKind> {
+        let is_given = match self.kind {
+            Kind::Text | Kind::MatchOnlyText => true,
+            Kind::Keyword | Kind::Boolean | Kind::Date | Kind::DateNanos | Kind::GeoPoint => !self.fast,
+            _ => !self.fast && self.is_number(),
+        };
+        (is_given && self.runtime.is_none()).then(|| self.kind_for_scripts())
+    }
+
+    fn is_number(&self) -> bool {
+        matches!(self.field_type, FieldType::Long | FieldType::UnsignedLong | FieldType::Double)
     }
 
     fn kind_for_scripts(&self) -> FieldKind {

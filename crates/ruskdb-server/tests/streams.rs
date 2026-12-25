@@ -370,6 +370,11 @@ async fn streams_have_mappings_of_their_own() {
     }
     let now = &api.get(path).await["data_streams"][0];
     assert_eq!((&now["mappings"], kind(&now["effective_mappings"], "k")), (&only, json!("keyword")));
+    for (name, m) in [("logs", json!("ip")), ("logs2", Value::Null)] {
+        let simulated =
+            api.ok("POST", &format!("/_index_template/_simulate_index/{name}"), Value::Null).await;
+        assert_eq!(kind(&simulated["template"]["mappings"], "m"), m, "{name}");
+    }
     assert!(change(json!({})).await.get("mappings").is_none());
     assert_eq!(api.get("/_data_stream/logs").await["data_streams"][0]["mappings"], json!({}));
 }

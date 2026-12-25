@@ -19,7 +19,7 @@ use parking_lot::{Mutex, RwLock};
 use ruskdb_common::{Error, IndexConfig, Result};
 use ruskdb_metastore::{Manifest, Metastore, SplitMeta, now_ms, split_key};
 use ruskdb_split::{
-    DocMapper, DocVector, Objects, PLACE_FIELD, ScratchDirectory, VectorSpool, build_split_file,
+    DocMapper, DocVector, Objects, PLACE_FIELD, ScratchDirectory, TokenCounts, VectorSpool, build_split_file,
     write_objects,
 };
 use ruskdb_storage::Storage;
@@ -711,17 +711,21 @@ async fn publish_split(
         let mut writer = Arc::try_unwrap(writer)
             .map_err(|_| Error::Internal("index writer still shared at commit".into()))?;
         let err = |e: tantivy::TantivyError| Error::Index(e.to_string());
-        writer.commit().map_err(err)?;
+        let mut commit = writer.prepare_commit().map_err(err)?;
+        commit.set_payload(TokenCounts::OF_NEW);
+        commit.commit().map_err(err)?;
         // Documents replaced within the batch are only marked as deleted.
         // Splits hold no such marks, so those segments are always rewritten.
         let segments = writer.index().searchable_segment_metas().map_err(err)?;
         let marked = |s: &tantivy::SegmentMeta| s.has_deletes();
+        let mut shrunk = Vec::new();
         if single_segment && (segments.len() > 1 || segments.iter().any(marked)) {
             let all = in_order(writer.index()).map_err(err)?;
-            writer.merge(&all).wait().map_err(err)?;
+            let merged = writer.merge(&all).wait().map_err(err)?;
+            shrunk.extend(merged.filter(|_| segments.iter().any(marked)));
         } else {
             for segment in segments.iter().filter(|s| marked(s)) {
-                writer.merge(&[segment.id()]).wait().map_err(err)?;
+                shrunk.extend(writer.merge(&[segment.id()]).wait().map_err(err)?);
             }
         }
         drop(segments);
@@ -732,6 +736,15 @@ async fn publish_split(
         vectors.give(&index, mapper.given_vectors())?;
         write_objects(&files, &mapper, objects, &vectors, threads)?;
         vectors.remove()?;
+        if !shrunk.is_empty() {
+            let mut counts = TokenCounts::default();
+            for segment in index.searchable_segments().map_err(err)? {
+                if shrunk.iter().any(|meta| meta.id() == segment.id()) {
+                    counts.count(&SegmentReader::open(&segment).map_err(err)?)?;
+                }
+            }
+            counts.write(&files)?;
+        }
         build_split_file(&files, &bundle)
     })
     .await

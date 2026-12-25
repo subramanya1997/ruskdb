@@ -7,14 +7,21 @@ URIHOST %{IPORHOST}(?::%{POSINT})?
 SYSLOGPROG %{PROG:process.name}(?:\[%{POSINT:process.pid:int}\])?
 SYSLOGFACILITY <%{NONNEGINT:log.syslog.facility.code:int}.%{NONNEGINT:log.syslog.priority:int}>
 SYSLOGBASE %{SYSLOGTIMESTAMP:timestamp} (?:%{SYSLOGFACILITY} )?%{SYSLOGHOST:host.hostname} %{SYSLOGPROG}:
+SYSLOGBASE2 (?:%{SYSLOGTIMESTAMP:timestamp}|%{TIMESTAMP_ISO8601:timestamp})(?: %{SYSLOGFACILITY})?(?: %{SYSLOGHOST:host.hostname})?(?: %{SYSLOGPROG}:)?
 
 # Web servers.
 COMMONAPACHELOG %{IPORHOST:source.address} (?:-|%{HTTPDUSER:apache.access.user.identity}) (?:-|%{HTTPDUSER:user.name}) \[%{HTTPDATE:timestamp}\] "(?:%{WORD:http.request.method} %{NOTSPACE:url.original}(?: HTTP/%{NUMBER:http.version})?|%{DATA})" (?:-|%{INT:http.response.status_code:int}) (?:-|%{INT:http.response.body.bytes:int})
 COMBINEDAPACHELOG %{COMMONAPACHELOG} "(?:-|%{DATA:http.request.referrer})" "(?:-|%{DATA:user_agent.original})"
-_HAPROXYREQUEST <BADREQ>|%{WORD:http.request.method} %{_HAPROXYTARGET:url.original}(?: HTTP/%{NUMBER:http.version})?
-_HAPROXYTARGET %{HAPROXYURI}|[^\s"]+
+# A target is read to its end if a version follows, whether or not all of it is
+# understood. Long requests are cut off, and have none.
+_HAPROXYREQUEST <BADREQ>|%{WORD:http.request.method} (?:(?:%{_HAPROXYURI:url.original}|%{_HAPROXYTARGET:url.original}) HTTP/%{NUMBER:http.version}|%{_HAPROXYURI:url.original}|%{_HAPROXYTARGET:url.original})
+_HAPROXYTARGET [^\s"]*
 HAPROXYHTTPREQUESTLINE %{_HAPROXYREQUEST}
-HAPROXYURI (?:%{URIPROTO:url.scheme}://(?:%{USER:url.username}(?::[^@/\s]*)?@)?(?:%{IPORHOST:url.domain}(?::%{POSINT:url.port:int})?)?)?(?:%{URIPATH:url.path}(?:\?%{URIQUERY:url.query})?)?
+_HAPROXYHOST %{IPORHOST:url.domain}(?::%{POSINT:url.port:int})?
+_HAPROXYPATH %{URIPATH:url.path}(?:\?%{URIQUERY:url.query})?
+_HAPROXYURI (?:%{URIPROTO:url.scheme}://(?:%{USER:url.username}(?::[^@/\s]*)?@)?(?:%{_HAPROXYHOST})?|%{_HAPROXYHOST})(?:%{_HAPROXYPATH})?|%{_HAPROXYPATH}
+HAPROXYURI (?:%{_HAPROXYURI})?
+_HTTPD24CLIENT \[client %{IPORHOST:source.address}(?::%{POSINT:source.port:int})?\]
 HTTPD24_ERRORLOG %{_HTTPD24HEAD}(?: %{_HTTPD24CLIENT})?(?: %{DATA:error.code}:)? %{GREEDYDATA:message}
 SQUID3_STATUS 0+|%{POSINT:http.response.status_code:int}
 
@@ -34,9 +41,9 @@ ELB_V1_HTTP_LOG %{ELB_ACCESS_LOG}
 CATALINA7_DATESTAMP %{MONTH} %{MONTHDAY}, %{YEAR} %{TIME} [AP]M
 CATALINA8_DATESTAMP %{MONTHDAY}-%{MONTH}-%{YEAR} %{TIME}
 CATALINA_DATESTAMP %{CATALINA8_DATESTAMP}|%{CATALINA7_DATESTAMP}
-TOMCATLEGACY_DATESTAMP %{_LOCALTIME}
+TOMCATLEGACY_DATESTAMP %{YEAR}-%{MONTHNUM}-%{MONTHDAY} %{TIME}(?: %{ISO8601_TIMEZONE})?
 TOMCAT_DATESTAMP %{CATALINA8_DATESTAMP}|%{CATALINA7_DATESTAMP}|%{TOMCATLEGACY_DATESTAMP}
-CATALINA7_LOG %{CATALINA7_DATESTAMP:timestamp} %{JAVACLASS:java.log.origin.class.name}(?: %{JAVAMETHOD:log.origin.function})?\s*%{LOGLEVEL:log.level}: %{JAVALOGMESSAGE:message}
+CATALINA7_LOG %{CATALINA7_DATESTAMP:timestamp} %{JAVACLASS:java.log.origin.class.name}(?: %{JAVAMETHOD:log.origin.function})?\s*(?:%{LOGLEVEL:log.level}:)? %{JAVALOGMESSAGE:message}
 CATALINA8_LOG %{CATALINA8_DATESTAMP:timestamp} %{LOGLEVEL:log.level} \[%{DATA:java.log.origin.thread.name}\] %{JAVACLASS:java.log.origin.class.name}\.%{JAVAMETHOD:log.origin.function} %{JAVALOGMESSAGE:message}
 CATALINALOG %{CATALINA8_LOG}|%{CATALINA7_LOG}
 TOMCAT7_LOG %{CATALINA7_LOG}
@@ -45,6 +52,7 @@ TOMCATLEGACY_LOG %{TOMCATLEGACY_DATESTAMP:timestamp} \| %{LOGLEVEL:log.level} \|
 TOMCATLOG %{TOMCAT8_LOG}|%{TOMCAT7_LOG}|%{TOMCATLEGACY_LOG}
 
 # Other programs.
+NETSCREENSESSIONLOG %{_NETSCREENHEAD}(?: %{_NETSCREENEND})?
 BACULA_LOG %{BACULA_LOGLINE}
 EXIM_QUOTED_CONTENT (?:\\.|[^\\"])*
 EXIM_SUBJECT T="%{EXIM_QUOTED_CONTENT:exim.log.message.subject}"

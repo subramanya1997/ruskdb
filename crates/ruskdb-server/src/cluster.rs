@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::Node;
-use crate::units::parse_size;
+use crate::units::{parse_size, parse_time};
 
 /// Settings by their full names, as text.
 pub type Settings = BTreeMap<String, String>;
@@ -43,6 +43,21 @@ pub(crate) const MAX_PIPELINE_SIZE: &str = "ingest.pipeline.max_pipeline_size";
 pub(crate) const MAX_PIPELINES: &str = "ingest.pipeline.max_pipelines";
 pub(crate) const MAX_PIPELINES_SIZE: &str = "ingest.pipeline.max_total_metadata_size";
 
+/// Which data streams keep the documents that they cannot take, unless they
+/// say so themselves: patterns for their names.
+pub(crate) const KEEPS_FAILURES: &str = "data_streams.failure_store.enabled";
+
+/// How long data streams with a lifecycle keep documents if they do not say
+/// so, and at most, and how long failure stores do. `-1` is for ever.
+pub(crate) const RETENTION: &str = "data_streams.lifecycle.retention.default";
+pub(crate) const MAX_RETENTION: &str = "data_streams.lifecycle.retention.max";
+pub(crate) const FAILURES_RETENTION: &str = "data_streams.lifecycle.retention.failures_default";
+const FOR_EVER: &str = "-1";
+
+/// The shortest such time, in nanoseconds: what is shorter is a mistake, and
+/// would delete almost everything.
+const SHORTEST_RETENTION: u128 = 10_000_000_000;
+
 /// Whether scripted metrics may only have the scripts that are listed: those
 /// that requests bring along by what they say, stored ones by their names.
 const ONLY_ALLOWED_METRICS: &str = "search.aggs.only_allowed_metric_scripts";
@@ -55,12 +70,16 @@ const MOST_BUCKETS: &str = "search.max_buckets";
 
 /// Settings whose values are lists, kept as JSON: there may be commas in
 /// scripts.
-const LISTS: &[&str] = &[ALLOWED_INLINE_METRICS, ALLOWED_STORED_METRICS];
+const LISTS: &[&str] = &[ALLOWED_INLINE_METRICS, ALLOWED_STORED_METRICS, KEEPS_FAILURES];
 
 /// The settings that do something, with their defaults.
 pub const DEFAULTS: &[(&str, &str)] = &[
     (CREATES_INDEXES, "true"),
     (REQUIRES_NAME, "true"),
+    (KEEPS_FAILURES, "[]"),
+    (RETENTION, FOR_EVER),
+    (MAX_RETENTION, FOR_EVER),
+    (FAILURES_RETENTION, "30d"),
     (MAX_PIPELINE_SIZE, "1mb"),
     (MAX_PIPELINES, "10000"),
     // They share the registry, which takes twice that.
@@ -104,6 +123,7 @@ const ALLOWED: &[&str] = &["search.allow_expensive_queries", "search.default_all
 const NOT_YET: &[&str] = &[
     "action.",
     "cluster.blocks.",
+    "cluster.lifecycle.",
     "cluster.remote.",
     "data_stream.",
     "data_streams.",
@@ -154,8 +174,22 @@ fn check(kind: &str, name: &str, value: &str) -> Result<()> {
         CREATES_INDEXES if value.split(',').count() > MAX_PATTERNS => {
             Err(Error::invalid(format!("[{name}] takes at most {MAX_PATTERNS} patterns")))
         }
-        CREATES_INDEXES | ALLOWED_INLINE_METRICS | ALLOWED_STORED_METRICS => Ok(()),
+        KEEPS_FAILURES if read_list(value).len() > MAX_PATTERNS => {
+            Err(Error::invalid(format!("[{name}] takes at most {MAX_PATTERNS} patterns")))
+        }
+        CREATES_INDEXES | KEEPS_FAILURES | ALLOWED_INLINE_METRICS | ALLOWED_STORED_METRICS => Ok(()),
         MAX_PIPELINE_SIZE | MAX_PIPELINES_SIZE => parse_size(name, value).map(drop),
+        RETENTION | MAX_RETENTION | FAILURES_RETENTION if kind != "persistent" => {
+            Err(Error::invalid(format!(
+                "{kind} setting [{name}] is not supported: every node deletes old documents by it, so it has to be \
+             persistent"
+            )))
+        }
+        RETENTION | MAX_RETENTION | FAILURES_RETENTION if value == FOR_EVER => Ok(()),
+        RETENTION | MAX_RETENTION | FAILURES_RETENTION => match parse_time(name, value)? {
+            nanos if nanos >= SHORTEST_RETENTION => Ok(()),
+            _ => Err(Error::invalid(format!("[{name}] has to be at least [10s], and not [{value}]"))),
+        },
         MAX_PIPELINES => match value.parse::<u32>() {
             Ok(_) => Ok(()),
             Err(_) => Err(Error::invalid(format!("Failed to parse value [{value}] for setting [{name}]"))),
@@ -263,6 +297,12 @@ fn find(name: &str, transient: &Settings, persistent: &Settings) -> String {
     transient.get(name).or(persistent.get(name)).cloned().or_else(default).unwrap_or_default()
 }
 
+/// One of the times for which data streams keep documents, by the settings of
+/// the cluster. `None` is for ever.
+pub(crate) fn retention(name: &str, persistent: &Settings) -> Option<String> {
+    Some(find(name, &Settings::new(), persistent)).filter(|time| time != FOR_EVER)
+}
+
 /// Finds the value of a setting by its name.
 type Settled<'a> = dyn Fn(&str) -> String + 'a;
 
@@ -350,6 +390,12 @@ impl Node {
         }
         let persistent = self.persistent_settings(self.config.search.manifest_staleness).await?;
         Ok(find(name, &Settings::new(), &persistent.settings))
+    }
+
+    /// Whether one of the patterns in a setting is for this name.
+    pub(crate) async fn setting_names(&self, setting: &str, name: &str) -> Result<bool> {
+        let patterns = read_list(&self.setting(setting).await?);
+        Ok(patterns.iter().any(|pattern| matches(pattern, name)))
     }
 
     /// Refuses patterns, unless a setting allows them, for what cannot be
@@ -440,6 +486,8 @@ mod tests {
             (json!({ "action.destructive_requires_name": 1 }), "Failed to parse"),
             (json!({ "search.aggs.only_allowed_metric_scripts": "yes" }), "Failed to parse"),
             (json!({ "logger.a": "loud" }), "[LOUD]"),
+            (json!({ "data_streams.lifecycle.retention.max": "9s" }), "at least [10s]"),
+            (json!({ "data_streams.lifecycle.retention.default": "soon" }), "[soon] as a time value"),
             (json!(1), "must be an object"),
         ] {
             let error = read(bad.clone()).unwrap_err().to_string();

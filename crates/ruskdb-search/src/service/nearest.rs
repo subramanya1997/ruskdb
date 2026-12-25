@@ -1,7 +1,7 @@
 //! Finding the documents nearest to a vector, and whatever else a query has
 //! to know about all of an index, ahead of the search that is about them.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::time::{Duration, Instant};
@@ -26,7 +26,7 @@ use crate::limits;
 use crate::profile::Effort;
 use crate::query::mishap::{Abandoned, Mishap};
 use crate::query::{Built, Clauses, Occasion, calls_stored_scripts, in_filter, narrowed};
-use crate::request::{FieldAsked, Rescore, SearchRequest};
+use crate::request::{FieldAsked, Rescore, Retriever, SearchRequest};
 use crate::response::Hit;
 use crate::together::Together;
 use crate::turn;
@@ -49,6 +49,11 @@ pub(super) struct Sections {
     pub found: Vec<Arc<Nearest>>,
     /// What the filters of each can be built with.
     pub clauses: Vec<Clauses>,
+    /// The only splits that have any of it, by number, if nothing else counts
+    /// either.
+    pub only: Option<HashSet<usize>>,
+    /// What searches found that led to this, by their names.
+    pub named: Vec<(String, Arc<Nearest>)>,
     /// What each has taken, if that is asked for.
     pub efforts: Vec<(Described, Effort)>,
     pub timed_out: bool,
@@ -166,14 +171,14 @@ impl Hunt<'_> {
         let index = &self.part.manifest.config.name;
         let open = service.reader(index, &split, ctx.builder.mapper(), &AtomicUsize::new(0)).await?;
         if open.directory.is_local() {
-            let work = move || Tally::of(&open.searcher, ctx.builder.mapper(), &ask, None);
+            let work = move || Tally::of(open.stats.split(), ctx.builder.mapper(), &ask, None);
             return service.compute(work).await?;
         }
         let turn = service.remote_turn().await?;
         let inner = service.inner.clone();
         let tally = tokio::task::spawn_blocking(move || {
             let _turn = turn;
-            Tally::of(&open.searcher, ctx.builder.mapper(), &ask, Some(&inner.io_pool))
+            Tally::of(open.stats.split(), ctx.builder.mapper(), &ask, Some(&inner.io_pool))
         });
         tally.await.map_err(join_err)?
     }
@@ -463,6 +468,20 @@ impl SearchService {
         let scripts = &self.scripts_if(may_call).await?;
         let deadline = request.timeout.map(|timeout| started + timeout);
         for knn in &request.knn {
+            if let Given::Known(known) = &knn.vector {
+                let alone = request.query.is_none() && request.knn.len() == 1;
+                for (part, out) in out.iter_mut().enumerate() {
+                    let Ok(sections) = out else { continue };
+                    sections.found.push(known.nearest[part].clone());
+                    sections.clauses.push(Clauses::default());
+                    // The scores to tell of go by all splits.
+                    let alone = alone && request.told_by().is_none();
+                    sections.only = alone.then(|| known.splits[part].clone());
+                    let named = known.named.iter().map(|(name, found)| (name.clone(), found[part].clone()));
+                    sections.named.extend(named);
+                }
+                continue;
+            }
             let k = knn.k.unwrap_or(request.size);
             let searches = parts.iter().map(|part| async move {
                 if part.gone.is_some() {
@@ -523,6 +542,28 @@ impl SearchService {
         request: &SearchRequest,
         expand: Expand,
     ) -> Result<Option<SearchRequest>> {
+        let taken = &mut Taken::nothing();
+        let mut filled = self.sections_looked_up(request, expand, taken).await?;
+        if let Some(retriever) = &request.retriever {
+            let mut retriever = Retriever::clone(retriever);
+            if let Some(base) = self.sections_looked_up(&retriever.base, expand, taken).await? {
+                *retriever.base = base;
+            }
+            for dsl in retriever.passes().filter_map(Rescore::query_mut) {
+                self.fill_in(dsl, expand, taken).await?;
+            }
+            filled.get_or_insert_with(|| request.clone()).retriever = Some(Arc::new(retriever));
+        }
+        Ok(filled)
+    }
+
+    /// The same without a look into a retriever.
+    async fn sections_looked_up(
+        &self,
+        request: &SearchRequest,
+        expand: Expand,
+        taken: &mut Taken,
+    ) -> Result<Option<SearchRequest>> {
         let asks = |dsl: &Option<Value>| dsl.as_ref().is_some_and(lookups::asks);
         let in_sections = request
             .knn
@@ -534,23 +575,22 @@ impl SearchService {
             return Ok(None);
         }
         let mut request = request.clone();
-        let mut taken = Taken::nothing();
         for knn in &mut request.knn {
             if let Given::Lookup(lookup) = &knn.vector {
-                knn.vector = Given::Vector(self.look_up(lookup, expand, &mut taken).await?);
+                knn.vector = Given::Vector(self.look_up(lookup, expand, taken).await?);
             }
         }
         let filters = request.knn.iter_mut().flat_map(|knn| &mut knn.filter);
         let queries = request.query.iter_mut().chain(&mut request.post_filter).chain(&mut request.aggs);
         let passes = request.rescore.iter_mut().filter_map(Rescore::query_mut);
         for dsl in filters.chain(queries).chain(passes) {
-            self.fill_in(dsl, expand, &mut taken).await?;
+            self.fill_in(dsl, expand, taken).await?;
         }
         Ok(Some(request))
     }
 
     /// The same for the body a request was read from.
-    pub(super) async fn body_looked_up(&self, body: &Value, expand: Expand) -> Result<Option<Value>> {
+    pub async fn body_looked_up(&self, body: &Value, expand: Expand) -> Result<Option<Value>> {
         if !lookups::asks(body) {
             return Ok(None);
         }

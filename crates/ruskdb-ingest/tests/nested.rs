@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use ruskdb_common::{IndexConfig, Mapping};
-use ruskdb_ingest::{Action, DocInput, MergeOptions, Update, merge_splits};
+use ruskdb_ingest::{Action, DocInput, MergeOptions, merge_splits};
 use ruskdb_metastore::{deletes_key, split_key};
 use ruskdb_split::{DeletedDocs, DocMapper, SplitDirectory, SplitLevel};
 use ruskdb_testkit::{TestCluster, index_config};
@@ -173,7 +173,7 @@ async fn objects_stay_with_their_documents_through_updates_and_merges() {
                         let new = json!({ "payments": sums.iter().map(|n| json!({ "sum": n })).collect::<Vec<_>>() });
                         let doc = expected.get_mut(&id).unwrap();
                         (doc.1, doc.2) = (sums.clone(), sums);
-                        inputs.push(input(Action::Update(Update::default()), new));
+                        inputs.push(input(Action::Update(Box::default()), new));
                     }
                     _ => {
                         // Rounds without any objects make splits without them.

@@ -70,6 +70,8 @@ enum Style {
 
 /// A field to highlight.
 struct Planned {
+    /// What the field was asked for by, which may be another name than its own.
+    name: String,
     field: MappedField,
     /// Knows the field, which may be one of nested objects.
     builder: Arc<QueryBuilder>,
@@ -164,24 +166,30 @@ impl Highlighter {
             let is_own = own.is_some();
             let query = own.as_ref().unwrap_or(&query);
             let known = ctx.builder.each().flat_map(|builder| {
-                let is_new = move |field: &&MappedField| {
-                    builder.level() == ctx.builder.level() || mapper.mapped(&field.name).is_none()
+                let own = builder.mapper();
+                let is_new = move |called: &str| {
+                    builder.level() == ctx.builder.level() || mapper.mapped(called).is_none()
                 };
-                builder.mapper().matching(name).filter(is_new).map(move |field| (builder, field))
+                let is_whole = move |(field, called, _): &(&MappedField, &str, _)| {
+                    is_new(called) && own.mapped(called).is_some_and(|whole| whole.name == field.name)
+                };
+                let known = own.holders(name).filter(is_whole);
+                known.map(move |(field, called, _)| (builder, field, called))
             });
-            for (builder, field) in known {
+            for (builder, field, called) in known {
                 if name.contains('*') && !fits_pattern(ctx, field, asked) {
                     continue;
                 }
                 let planned = Planned::new(ctx, (builder, field), asked, query, is_own, &of_words, &budget)?;
+                let planned = Planned { name: called.to_owned(), ..planned };
                 if planned.style.is_ok() && planned.sought.is_empty() && asked.no_match == 0 {
                     continue;
                 }
                 // Of several requests for a field, the last one counts.
-                match places.get(field.name.as_str()) {
+                match places.get(called) {
                     Some(at) => fields[*at] = planned,
                     None => {
-                        places.insert(&field.name, fields.len());
+                        places.insert(called, fields.len());
                         fields.push(planned);
                     }
                 }
@@ -227,7 +235,7 @@ impl Highlighter {
             let written: usize = fragments.iter().filter_map(Value::as_str).map(str::len).sum();
             self.budget.charge(written as u64 * EFFORT_TO_WRITE)?;
             if !fragments.is_empty() {
-                out.insert(planned.field.name.clone(), fragments.into());
+                out.insert(planned.name.clone(), fragments.into());
             }
         }
         Ok((!out.is_empty()).then_some(Value::Object(out)))
@@ -321,10 +329,11 @@ impl Planned {
             }
         }
         Ok(Self {
+            name: field.name.clone(),
             field: field.clone(),
             builder: builder.clone(),
             sources: std::iter::once(field.source.as_str())
-                .chain(ctx.copied_to(&field.name))
+                .chain(ctx.copied_to(&field.source))
                 .map(str::to_owned)
                 .collect(),
             asked: asked.clone(),

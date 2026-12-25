@@ -9,7 +9,7 @@ use std::sync::Arc;
 use ruskdb_common::{Problem, Result};
 use ruskdb_script::Refusal;
 use ruskdb_split::{Scalar, read_error};
-use tantivy::columnar::{ColumnType, ColumnarReader, ColumnarWriter, DynamicColumnHandle};
+use tantivy::columnar::{ColumnType, ColumnarReader, ColumnarWriter};
 use tantivy::{DateTime, DocId};
 
 use super::block::Lease;
@@ -20,6 +20,7 @@ use super::valued::{self, Valued};
 use crate::nested::levels::Way;
 use crate::query::mishap::Mishap;
 use crate::scripts::{Computed, Reader};
+use crate::texts::Texts;
 
 /// The documents of a segment that one walk over it leads to.
 #[derive(Default)]
@@ -29,6 +30,8 @@ pub(crate) struct Sight<'a> {
     docs: Option<&'a [DocId]>,
     /// The scores of these documents, if they have any.
     scores: Option<&'a [f32]>,
+    /// Whether values are wanted of the other documents as well.
+    of_all: bool,
     /// The columns of runtime fields.
     made: RefCell<HashMap<String, Column>>,
 }
@@ -55,8 +58,8 @@ pub(crate) enum Maker {
 
 /// The same on the documents of a segment.
 enum Making<'a> {
-    Field(&'a Computed, Reader),
-    Script(valued::Reader),
+    Field(&'a Computed, Box<Reader>),
+    Script(Box<valued::Reader>),
 }
 
 /// What goes with a column that was made.
@@ -78,7 +81,12 @@ const STRETCH: usize = 1024;
 
 impl<'a> Sight<'a> {
     pub fn of(docs: &'a [DocId], scores: Option<&'a [f32]>) -> Self {
-        Self { docs: Some(docs), scores, made: RefCell::default() }
+        Self { docs: Some(docs), scores, ..Self::default() }
+    }
+
+    /// The same documents, for who looks at the values of all there are.
+    pub fn of_all(&self) -> Self {
+        Self { docs: self.docs, scores: self.scores, of_all: true, ..Self::default() }
     }
 
     /// The nested objects in these documents, if they are known, with the
@@ -98,21 +106,27 @@ impl<'a> Sight<'a> {
     pub fn column(&self, maker: &Maker, held: Held, segment: &Segment<'_>) -> Result<Column> {
         let field = match maker {
             Maker::Field(field) => field,
-            Maker::Script(script) => return self.made(Making::Script(script.on(segment)?), held, segment),
+            Maker::Script(script) => {
+                return self.made(Making::Script(Box::new(script.on(segment)?)), held, segment);
+            }
         };
         if let Some(column) = self.made.borrow().get(field.name()) {
             return Ok(column.clone());
         }
-        let column = self.made(Making::Field(field, field.on(segment.reader)), held, segment)?;
+        let column = self.made(Making::Field(field, Box::new(field.on(segment.reader))), held, segment)?;
         self.made.borrow_mut().insert(field.name().to_string(), column.clone());
         Ok(column)
     }
 
     fn made(&self, making: Making<'_>, held: Held, segment: &Segment<'_>) -> Result<Column> {
+        // Without a query all are equally good.
+        let score = |at: usize| self.scores.map_or(1.0, |scores| scores[at]);
         match self.docs {
+            Some(docs) if self.of_all => {
+                let of = |doc: DocId| docs.binary_search(&doc).map_or(0.0, score);
+                made(segment.reader.doc_ids_alive().map(|doc| (doc, of(doc))), making, held, segment)
+            }
             Some(docs) => {
-                // Without a query all are equally good.
-                let score = |at: usize| self.scores.map_or(1.0, |scores| scores[at]);
                 made(docs.iter().enumerate().map(|(at, doc)| (*doc, score(at))), making, held, segment)
             }
             None => made(segment.reader.doc_ids_alive().map(|doc| (doc, 1.0)), making, held, segment),
@@ -153,6 +167,49 @@ impl Making<'_> {
     }
 }
 
+/// The words of a column in the making.
+#[derive(Default)]
+struct Words {
+    /// Each with its number, which is how many there were before it.
+    numbers: HashMap<Box<str>, u32>,
+    of_docs: Vec<(DocId, u32)>,
+    /// How many bytes the words have.
+    size: usize,
+}
+
+impl Words {
+    fn add(&mut self, doc: DocId, word: &str) {
+        let number = match self.numbers.get(word) {
+            Some(number) => *number,
+            None => {
+                let number = self.numbers.len() as u32;
+                self.numbers.insert(word.into(), number);
+                self.size += word.len();
+                number
+            }
+        };
+        self.of_docs.push((doc, number));
+    }
+
+    /// About how much memory it takes.
+    fn weight(&self) -> usize {
+        self.size + 32 * self.numbers.capacity() + size_of::<(DocId, u32)>() * self.of_docs.capacity()
+    }
+
+    /// Records where the words of documents are among all words, and returns
+    /// these in ascending order.
+    fn record(self, writer: &mut ColumnarWriter) -> Vec<Box<str>> {
+        let mut words: Vec<(Box<str>, u32)> = self.numbers.into_iter().collect();
+        words.sort_unstable();
+        let mut places = vec![0u64; words.len()];
+        words.iter().zip(0..).for_each(|((_, number), place)| places[*number as usize] = place);
+        for (doc, number) in self.of_docs {
+            writer.record_numerical(doc, NAME, places[number as usize]);
+        }
+        words.into_iter().map(|(word, _)| word).collect()
+    }
+}
+
 /// The column of these documents, which come with their scores.
 fn made(
     docs: impl Iterator<Item = (DocId, f32)>,
@@ -162,8 +219,10 @@ fn made(
 ) -> Result<Column> {
     let (segment, budget) = (segment.reader, segment.budget);
     let mut lease = Lease::new(budget);
-    let mut writer = ColumnarWriter::default();
-    writer.record_column_type(NAME, column_type(held), false);
+    let (mut writer, mut words) = (ColumnarWriter::default(), Words::default());
+    // Of words it holds the places.
+    let kind = if held == Held::Word { ColumnType::U64 } else { column_type(held) };
+    writer.record_column_type(NAME, kind, false);
     let (mut failing, mut why, mut count) = (Vec::new(), None, 0);
     for (at, (doc, score)) in docs.enumerate() {
         // The time is up, or something else has failed.
@@ -171,7 +230,10 @@ fn made(
         match values {
             Ok(values) => {
                 count += values.len();
-                values.iter().for_each(|value| record(&mut writer, doc, value, &making));
+                values.iter().for_each(|value| match value {
+                    Scalar::Text(text) => words.add(doc, text),
+                    value => record(&mut writer, doc, value, &making),
+                });
             }
             Err(refusal) => {
                 why.get_or_insert_with(|| refusal.into());
@@ -179,36 +241,33 @@ fn made(
             }
         }
         if at % STRETCH == 0 {
-            lease.hold(writer.mem_usage() + size_of_val(&failing[..]))?;
+            lease.hold(writer.mem_usage() + words.weight() + size_of_val(&failing[..]))?;
         }
     }
     making.rest();
+    let size = words.size + size_of::<Box<str>>() * words.numbers.len();
+    let words = words.record(&mut writer);
     let mut bytes = Vec::new();
     if count > 0 {
         writer.serialize(segment.max_doc(), None, &mut bytes).map_err(ruskdb_common::Error::internal)?;
     }
     drop((writer, lease));
     let mut lease = Lease::new(budget);
-    lease.hold(bytes.len() + size_of_val(&failing[..]))?;
+    lease.hold(bytes.len() + size + size_of_val(&failing[..]))?;
     let origin = Origin { failing, why, mishap: making.mishap().clone(), _lease: lease };
     let mut column = Column::empty(segment.max_doc(), held);
     if count > 0 {
         let columns = ColumnarReader::open(bytes).map_err(read_error)?;
-        for handle in columns.read_columns(NAME).map_err(read_error)? {
-            column = opened(&handle, held)?.unwrap_or(column);
+        let handle = columns.read_columns(NAME).map_err(read_error)?.into_iter().next();
+        let numbers = handle.map(|handle| handle.open_u64_lenient().map_err(read_error)).transpose()?;
+        if let Some(numbers) = numbers.flatten() {
+            column = match held {
+                Held::Word => Column::of_words(Texts::made(numbers, words)),
+                held => Column::of_numbers(numbers, held, NAME)?,
+            };
         }
     }
     Ok(column.made_by(origin))
-}
-
-fn opened(handle: &DynamicColumnHandle, held: Held) -> Result<Option<Column>> {
-    use tantivy::columnar::DynamicColumn::Str;
-    if held == Held::Word {
-        let words = if let Str(words) = handle.open().map_err(read_error)? { Some(words) } else { None };
-        return Ok(words.map(|words| Column::of_words(words.into())));
-    }
-    let numbers = handle.open_u64_lenient().map_err(read_error)?;
-    numbers.map(|numbers| Column::of_numbers(numbers, held, NAME)).transpose()
 }
 
 pub(super) fn column_type(held: Held) -> ColumnType {
@@ -225,9 +284,10 @@ pub(super) fn column_type(held: Held) -> ColumnType {
 
 fn record(writer: &mut ColumnarWriter, doc: DocId, value: &Scalar, making: &Making<'_>) {
     match value {
-        Scalar::Text(text) => writer.record_str(doc, NAME, text),
         Scalar::Long(number) => writer.record_numerical(doc, NAME, *number),
         Scalar::UnsignedLong(number) => writer.record_numerical(doc, NAME, *number),
+        // After all others in the order of raw values.
+        Scalar::Double(number) if number.is_nan() => writer.record_numerical(doc, NAME, f64::NAN.abs()),
         Scalar::Double(number) => writer.record_numerical(doc, NAME, *number),
         Scalar::Boolean(flag) => writer.record_bool(doc, NAME, *flag),
         Scalar::Date(nanos) => {
@@ -236,8 +296,9 @@ fn record(writer: &mut ColumnarWriter, doc: DocId, value: &Scalar, making: &Maki
         }
         Scalar::Ip(address) => writer.record_ip_addr(doc, NAME, *address),
         Scalar::Point(point) => writer.record_numerical(doc, NAME, point.held()),
-        // Nothing that is made is any of these.
-        Scalar::Binary(_) | Scalar::Range(_) => {}
+        // Words have a dictionary of their own, and nothing that is made is any
+        // of the others.
+        Scalar::Text(_) | Scalar::Binary(_) | Scalar::Range(_) => {}
     }
 }
 
@@ -251,7 +312,14 @@ impl Origin {
     /// not be found out.
     pub fn check(&self, docs: &[DocId]) {
         let is_failing = |doc: &DocId| self.failing.binary_search(doc).is_ok();
-        if let Some(why) = self.why.as_ref().filter(|_| docs.iter().any(is_failing)) {
+        if self.fails() && docs.iter().any(is_failing) {
+            self.check_all();
+        }
+    }
+
+    /// The same for all documents.
+    pub fn check_all(&self) {
+        if let Some(why) = &self.why {
             self.mishap.set(why.clone());
         }
     }

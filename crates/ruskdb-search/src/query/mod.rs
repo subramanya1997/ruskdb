@@ -53,7 +53,7 @@ use std::sync::Arc;
 
 use ruskdb_analysis::{Analyzer, Piece};
 use ruskdb_common::{
-    Error, FieldType, IndexConfig, Kind, MetricScripts, Part, Problem, Result, StoredScripts, glob,
+    Error, FieldType, IndexConfig, Kind, Mapping, MetricScripts, Part, Problem, Result, StoredScripts, glob,
 };
 use ruskdb_split::{DocMapper, MappedField};
 use serde_json::{Map, Value};
@@ -63,7 +63,7 @@ use tantivy::schema::{Field, Schema};
 use tantivy::tokenizer::{TextAnalyzer, TokenizerManager};
 
 pub(crate) use self::constant::{everything_scored, narrowed, no_match};
-use self::constants::{INDEX_FIELD, asks_index_name, is_constant};
+use self::constants::{INDEX_FIELD, asks_index_name};
 pub(crate) use self::distance::text as distance_text;
 pub(crate) use self::flat::flat_score;
 use self::kinds::{Shingling, is_searched_by_pattern};
@@ -82,7 +82,7 @@ use self::wrapper::is_inside;
 use crate::knn::{Place, refused};
 use crate::nested::inner::Shown;
 use crate::nested::query::NestedQuery;
-use crate::scripts::{Fields, Splits};
+use crate::scripts::{Copies, Fields, Splits};
 use crate::together::Together;
 
 /// Clauses in all of a query, and words a pattern may stand for where each
@@ -247,24 +247,28 @@ pub(crate) struct Span {
 
 impl QueryBuilder {
     pub fn new(mapper: DocMapper) -> Self {
-        Self::with_settings(mapper, "", Settings::default())
+        Self::with_settings(mapper, "", Settings::default(), Copies::default())
     }
 
     /// For an index as it is set up.
     pub fn for_index(config: &IndexConfig) -> Result<Self> {
-        Ok(Self::with_settings(DocMapper::new(config)?, &config.name, Settings::of(config)))
+        let (mapper, copies) = (DocMapper::new(config)?, Copies::of(&config.mapping));
+        Ok(Self::with_settings(mapper, &config.name, Settings::of(config), copies))
     }
 
-    fn with_settings(mapper: DocMapper, index: &str, settings: Settings) -> Self {
-        Self::of(Arc::new(mapper), &index.into(), &Arc::new(settings))
+    fn with_settings(mapper: DocMapper, index: &str, settings: Settings, copies: Copies) -> Self {
+        Self::of(Arc::new(mapper), &index.into(), &Arc::new(settings), &Arc::new(copies))
     }
 
-    fn of(mapper: Arc<DocMapper>, index: &Arc<str>, settings: &Arc<Settings>) -> Self {
+    fn of(mapper: Arc<DocMapper>, index: &Arc<str>, settings: &Arc<Settings>, copies: &Arc<Copies>) -> Self {
         let paths: Arc<[Arc<str>]> = mapper.levels().iter().map(|level| level.path.clone()).collect();
         let whole = mapper.clone();
+        let fields = |mapper: &Arc<DocMapper>, level| {
+            Fields::new(mapper.clone(), index.clone(), level, whole.clone(), copies.clone())
+        };
         let make = |mapper: &Arc<DocMapper>, level, inside| Self {
             mapper: mapper.clone(),
-            fields: Arc::new(Fields::new(mapper.clone(), index.clone(), level, whole.clone())),
+            fields: Arc::new(fields(mapper, level)),
             analyzer: mapper.tokenizers().get("default").expect("tantivy registers a default tokenizer"),
             settings: settings.clone(),
             level,
@@ -302,6 +306,7 @@ impl QueryBuilder {
     /// The one that knows the field `name`: for nested objects further in, if
     /// it is in some.
     pub(crate) fn holding(&self, name: &str) -> &Self {
+        let name = self.mapper.own_name(name);
         let around = |path: &str| name.strip_prefix(path).is_some_and(|rest| rest.starts_with('.'));
         let inside = self.inside.iter().filter(|(path, _)| around(path));
         inside.max_by_key(|(path, _)| path.len()).map_or(self, |(_, builder)| builder)
@@ -320,7 +325,7 @@ impl QueryBuilder {
     /// The same with the runtime fields that a request brings along.
     pub(crate) fn with_runtime(&self, definitions: &Map<String, Value>) -> Result<Self> {
         let mapper = Arc::new(self.mapper.with_runtime(definitions)?);
-        Ok(Self::of(mapper, &self.fields.index, &self.settings))
+        Ok(Self::of(mapper, &self.fields.index, &self.settings, &self.fields.copies))
     }
 
     /// What scripts can name in the index.
@@ -347,14 +352,18 @@ impl QueryBuilder {
         let keyed = || self.mapper.keyed(name).map(|keyed| (keyed.field.field, keyed.field.field_type));
         // Neither words nor numbers, so clauses for these do not go for it.
         let features = || self.mapper.feature_field(name).map(|field| (field.field, FieldType::Binary));
-        match self.mapper.field(name).or_else(keyed).or_else(features) {
+        // There is nothing at all of these.
+        let lookup = || self.mapper.lookup(name).map(|_| (self.mapper.source_field(), FieldType::Binary));
+        match self.mapper.field(name).or_else(keyed).or_else(features).or_else(lookup) {
             Some(field) => Ok(field),
-            // What looks for a word in it knows better, see `constants`.
-            None if is_constant(name) => Ok((self.mapper.id_field(), FieldType::Keyword)),
             None if self.mapper.vector(name).is_some() => {
                 Err(refused(format!("Field [{name}] of type [dense_vector] doesn't support term queries")))
             }
             None if NOT_SEARCHED.contains(&name) => Err(not_yet(format!("searching the field [{name}]"))),
+            // What looks for a word in it does not come here, see `constants`.
+            None if self.is_constant(name) => {
+                Err(not_yet(format!("this query on the field [{name}] of type [{}]", self.kind_name(name))))
+            }
             None if self.mapper.series_column(name).is_some() => {
                 let why = Problem::bad("illegal_argument_exception", format!("[{name}] is not searchable"));
                 let reason = format!("failed to create query: {}", why.reason);
@@ -367,10 +376,18 @@ impl QueryBuilder {
         }
     }
 
+    /// What a field is searched as.
+    fn type_of(&self, name: &str) -> Result<FieldType> {
+        match self.is_constant(name) {
+            true => Ok(FieldType::Keyword),
+            false => self.field(name).map(|(_, field_type)| field_type),
+        }
+    }
+
     /// Whether there is anything to search under a name.
     fn is_known(&self, name: &str) -> bool {
         let own = || self.mapper.keyed(name).is_some() || self.mapper.special(name).is_some();
-        is_constant(name) || self.mapper.field(name).is_some() || own()
+        self.mapper.field(name).is_some() || own() || self.is_constant(name)
     }
 
     /// What holds the values of a field, or of a key of a flattened one.
@@ -432,17 +449,18 @@ impl QueryBuilder {
                 out.push((pattern.to_string(), boost));
                 continue;
             }
-            for field in self.mapper.matching(pattern) {
-                if !by_name && !is_searched_by_pattern(field) {
-                    continue;
-                }
-                match places.get(field.name.as_str()) {
+            let fields = self.mapper.called(pattern);
+            let fields = fields.filter(|(field, _)| by_name || is_searched_by_pattern(field));
+            let constants = self.mapper.constants_called(pattern);
+            let constants = constants.map(|(name, _)| self.mapper.own_name(name));
+            for name in fields.map(|(_, name)| name).chain(constants) {
+                match places.get(name) {
                     // Older formats go by the first that names a field.
                     Some(_) if self.is_old() => {}
                     Some(place) => out[*place].1 *= boost,
                     None => {
-                        places.insert(&field.name, out.len());
-                        out.push((field.name.clone(), boost));
+                        places.insert(name, out.len());
+                        out.push((name.to_string(), boost));
                     }
                 }
             }
@@ -626,7 +644,6 @@ impl QueryBuilder {
                 // Text is tokenized, so it has no one term per value.
                 match self.field(name) {
                     Ok((_, FieldType::Text)) | Err(_) => return single_pass,
-                    _ if is_constant(name) => return single_pass,
                     Ok(_) if matches!(self.in_dictionary(name), Ok(true)) => {}
                     Ok(_) => return single_pass,
                 }
@@ -647,7 +664,7 @@ impl QueryBuilder {
 
     /// The one term that finds `value`, if there is one.
     fn only_term(&self, name: &str, value: &Value) -> Option<Term> {
-        if is_constant(name) || self.part(name).is_some() || self.is_shingle(name, value) {
+        if self.part(name).is_some() || self.is_shingle(name, value) {
             return None;
         }
         match (self.in_dictionary(name), self.term(name, value)) {
@@ -785,6 +802,12 @@ pub fn changes_with_time(request: &Value) -> bool {
     names_index || goes_by_time(request)
 }
 
+/// Whether an index has fields that a script may calculate in another way
+/// the next time.
+pub(crate) fn has_fleeting_fields(mapping: &Mapping) -> bool {
+    mapping.runtime().any(|(_, field)| changes_with_time(field))
+}
+
 fn goes_by_time(request: &Value) -> bool {
     // As a word of its own: `now-1d/d`, `[now TO *]`, but not `snow`.
     let says_now = |text: &str| {
@@ -804,6 +827,8 @@ fn goes_by_time(request: &Value) -> bool {
                 // The cluster may allow their scripts no longer.
                 || key == "scripted_metric"
                 || (key.contains("script") && script_may_change(value))
+                // Shows what is in another index.
+                || (key == "type" && value == "lookup")
                 || is_inside(key, value, goes_by_time)
                 || goes_by_time(value)
         }),
@@ -818,13 +843,13 @@ fn lacks_origin(decay: &Value) -> bool {
 }
 
 /// Whether a script may give another answer the next time: one that is stored
-/// may be replaced, and some leave things to chance.
+/// may be replaced, and some look at the clock or leave things to chance.
 fn script_may_change(script: &Value) -> bool {
-    let is_random = |source: &str| ["andom", "shuffle"].iter().any(|word| source.contains(word));
     match script {
-        Value::String(source) => is_random(source),
+        Value::String(source) => ruskdb_script::may_change(source),
         Value::Object(script) => {
-            is_stored(script) || script.get("source").and_then(Value::as_str).is_some_and(is_random)
+            let source = script.get("source").and_then(Value::as_str);
+            is_stored(script) || source.is_some_and(ruskdb_script::may_change)
         }
         _ => false,
     }
@@ -1140,7 +1165,12 @@ impl Building<'_> {
         words: impl FnOnce() -> Option<Wanted>,
         query: Box<dyn Query>,
     ) -> Box<dyn Query> {
-        if self.spent.is_to_mark { Named::boxed(name, words(), query) } else { query }
+        if !self.spent.is_to_mark {
+            return query;
+        }
+        let whole = self.index.mapper.whole_name(name);
+        let own = self.index.mapper.mapped(name).map_or(&*whole, |field| &field.name);
+        Named::boxed(own, words(), query)
     }
 
     /// Applies what every clause may have: a boost and a name.

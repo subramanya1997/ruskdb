@@ -60,6 +60,8 @@ async fn what_scripts_make_is_indexed() {
         "home": { "type": "ip", "script": "emit('10.0.0.' + doc['size'].size())" },
         "short": { "type": "keyword", "ignore_above": 2, "script": "for (w in doc['word']) emit(w)" },
         "letters": { "type": "long", "script": "emit(params._fields.text.value.length())" },
+        // `field` needs no column of it.
+        "copy": { "type": "keyword", "script": "for (t in field('text')) emit(t + field('size').size())" },
     }))
     .await;
     let docs = [
@@ -75,6 +77,7 @@ async fn what_scripts_make_is_indexed() {
         (json!({ "term": { "flags": false } }), "ab"),
         (json!({ "term": { "home": "10.0.0.0/24" } }), "ab"),
         (json!({ "term": { "letters": 5 } }), "b"),
+        (json!({ "term": { "copy": "four3" } }), "a"),
         (json!({ "term": { "short": "all" } }), ""),
         (json!({ "term": { "_ignored": "short" } }), "a"),
     ] {

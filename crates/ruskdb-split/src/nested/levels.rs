@@ -1,6 +1,5 @@
 //! What there is to know about the levels of an index.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use ruskdb_analysis::Registry;
@@ -9,7 +8,7 @@ use tantivy::TantivyDocument;
 use tantivy::schema::{Field, Value};
 
 use crate::document::Frame;
-use crate::mapper::{DocMapper, MappedField};
+use crate::mapper::DocMapper;
 
 /// The objects at one nested path.
 pub struct Level {
@@ -108,21 +107,14 @@ impl Level {
         Ok(levels)
     }
 
-    /// Once there is a mapper for the documents.
-    pub(crate) fn known_to(mut self, documents: &DocMapper) -> Self {
-        self.to_documents = self.in_documents.then(|| Copies::between(&self.mapper, documents).into());
-        if documents.runtime.is_empty() { self } else { self.with_runtime(&documents.runtime) }
-    }
-
-    /// The same with other runtime fields. They are the same everywhere: a
-    /// script is run on the objects where these are looked at.
-    pub(crate) fn with_runtime(&self, runtime: &Arc<BTreeMap<String, MappedField>>) -> Self {
-        let mapper = self.mapper.over(runtime.clone(), Arc::default());
+    /// The same with what the mapper of the documents knows.
+    pub(crate) fn known_to(&self, documents: &DocMapper) -> Self {
+        let copies = || Arc::new(Copies::between(&self.mapper, documents));
         Self {
             path: self.path.clone(),
-            mapper: Arc::new(mapper),
+            mapper: Arc::new(self.mapper.known_to(documents)),
             to_above: self.to_above.clone(),
-            to_documents: self.to_documents.clone(),
+            to_documents: self.to_documents.clone().or_else(|| self.in_documents.then(copies)),
             ..*self
         }
     }

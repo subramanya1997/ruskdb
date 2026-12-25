@@ -20,6 +20,8 @@ mod health;
 mod index;
 mod ingest;
 mod keys;
+mod lifecycle;
+mod log_streams;
 mod maintain;
 mod manage;
 mod msearch;
@@ -39,6 +41,7 @@ mod shape;
 mod shards;
 mod simulate;
 mod stats;
+mod stream_options;
 mod tasks;
 mod templates;
 mod tree;
@@ -204,7 +207,19 @@ pub fn router(node: Node) -> Router {
             "/_data_stream/{name}/_mappings",
             get(data_streams::get_mappings).put(data_streams::put_mappings),
         )
+        .route(
+            "/_data_stream/{name}/_options",
+            get(stream_options::get).put(stream_options::put).delete(stream_options::delete),
+        )
+        .route(
+            "/_data_stream/{name}/_lifecycle",
+            get(lifecycle::get).put(lifecycle::put).delete(lifecycle::delete),
+        )
+        .route("/{index}/_lifecycle/explain", get(lifecycle::explain))
         .route("/_data_stream/_migrate/{alias}", post(data_streams::migrate))
+        .route("/_streams/status", get(log_streams::status))
+        .route("/_streams/{name}/_enable", post(log_streams::enable))
+        .route("/_streams/{name}/_disable", post(log_streams::disable))
         .route("/_data_stream/_modify", post(data_streams::modify))
         .route("/_index_template", get(templates::get_index_templates))
         .route(

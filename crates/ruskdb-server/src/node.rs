@@ -1,13 +1,15 @@
 //! One process-worth of RuskDB: storage, manifest, ingest and search.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ops::Deref;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use parking_lot::Mutex;
 use ruskdb_common::{Error, IndexConfig, Result};
 use ruskdb_ingest::{Action, DocInput, IngestConfig, IngestService, ItemResult, Terms, Upsert};
+use ruskdb_metastore::streams::{FAILURES_PREFIX, PREFIX};
 use ruskdb_metastore::{Access, Alias, Manifest, Metastore};
 use ruskdb_search::{SearchConfig, SearchService};
 use ruskdb_split::SplitCache;
@@ -51,6 +53,9 @@ pub struct NodeConfig {
     pub http_address: Option<String>,
     /// Says that it is Elasticsearch, for clients that insist on that.
     pub es_compatible_info: bool,
+    /// Has data streams go on with new indexes and deletes their old ones, as
+    /// their lifecycles say. `keep_to_lifecycles` does that.
+    pub lifecycles: bool,
 }
 
 impl NodeConfig {
@@ -68,6 +73,7 @@ impl NodeConfig {
             name: "ruskdb".into(),
             http_address: None,
             es_compatible_info: false,
+            lifecycles: true,
         }
     }
 
@@ -110,6 +116,11 @@ pub struct Parts {
     pub(crate) workshop: Arc<Workshop>,
     /// Turns at holding a page of documents, for what goes through many.
     pub(crate) pages: Arc<Semaphore>,
+    /// Old indexes of data streams that could not be deleted when this node
+    /// last tried, or whose streams could not go on.
+    pub(crate) stuck: Mutex<BTreeSet<String>>,
+    /// Those that are to be deleted when it looks again, by their uuids.
+    pub(crate) announced: Mutex<HashSet<String>>,
     /// Finished search responses by (indexes, their versions, request).
     pub results: Option<ResultCache>,
 }
@@ -177,6 +188,8 @@ impl Node {
             tasks: Tasks::default(),
             workshop: Arc::default(),
             pages: Arc::new(Semaphore::new(by_query::PAGES)),
+            stuck: Mutex::default(),
+            announced: Mutex::default(),
             results,
         })))
     }
@@ -202,7 +215,7 @@ impl Node {
         self.settle_aliases(&manifest, &aliases).await?;
         let config = &manifest.config;
         tracing::info!(index = %config.name, "index created");
-        if !config.name.starts_with(ruskdb_metastore::streams::PREFIX) {
+        if ![PREFIX, FAILURES_PREFIX].iter().any(|prefix| config.name.starts_with(prefix)) {
             warnings::about_dots(settings::provided_name(config));
         }
         if config.name.starts_with('.') && !config.is_hidden() {
@@ -222,14 +235,19 @@ impl Node {
 
     /// Writes documents. An index that does not exist is created, if there is
     /// something to put into it and `may_create` says so.
-    pub async fn write(&self, index: &str, docs: Vec<DocInput>, may_create: bool) -> Result<Vec<ItemResult>> {
+    pub async fn write(
+        &self,
+        index: &str,
+        docs: Arc<Vec<DocInput>>,
+        may_create: bool,
+    ) -> Result<Vec<ItemResult>> {
         self.write_on(index, docs, may_create, Terms::default()).await
     }
 
     pub async fn write_on(
         &self,
         index: &str,
-        docs: Vec<DocInput>,
+        docs: Arc<Vec<DocInput>>,
         may_create: bool,
         terms: Terms<'_>,
     ) -> Result<Vec<ItemResult>> {
@@ -277,9 +295,15 @@ impl Node {
             Err(e) => return Err(e),
         }
         self.take_out_of_stream(index).await?;
+        self.delete_exactly(index, None).await
+    }
+
+    /// Deletes an index that is in no stream, if it still is the one that is
+    /// meant.
+    pub(crate) async fn delete_exactly(&self, index: &str, uuid: Option<&str>) -> Result<()> {
         // Let writes that have arrived finish, so none of them fails.
         self.ingest.close_index(index).await;
-        self.metastore.delete_index(index).await?;
+        self.metastore.delete_exactly(index, uuid).await?;
         self.search.forget_index(index);
         if let Err(error) = self.forget_aliases(index).await {
             tracing::warn!(index, %error, "could not remove the aliases of a deleted index");

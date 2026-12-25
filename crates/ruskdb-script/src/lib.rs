@@ -77,6 +77,7 @@ mod value;
 mod vm;
 mod walk;
 
+pub use api::may_change;
 pub use context::Context;
 pub use docs::{Column, FieldKind, Host, Values};
 pub use env::{Env, Lang, MAX_SOURCE, Script, Statistics, Summary, TermStats, Token, compile};

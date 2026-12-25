@@ -8,6 +8,7 @@ use rayon::prelude::*;
 use ruskdb_common::{Pruning, Result};
 use ruskdb_split::DocMapper;
 use ruskdb_split::features::{WeightsFile, weight_of_rank};
+use tantivy::query::Bm25StatisticsProvider;
 use tantivy::schema::Field;
 use tantivy::{Searcher, Term};
 
@@ -15,6 +16,7 @@ use super::bests::Bests;
 use crate::leaf::err;
 use crate::nested::levels::{OpenLevel, levels_of};
 use crate::term::term_info;
+use crate::together::Split;
 
 /// What a clause has to know about the index.
 #[derive(Debug, Clone, PartialEq)]
@@ -43,13 +45,13 @@ pub(crate) struct Tally {
 
 impl Tally {
     /// What is still in the bucket is read by the threads of `pool`.
-    pub fn of(searcher: &Searcher, mapper: &DocMapper, ask: &Ask, pool: Option<&ThreadPool>) -> Result<Self> {
+    pub fn of(split: &Split, mapper: &DocMapper, ask: &Ask, pool: Option<&ThreadPool>) -> Result<Self> {
         let (Ask::Frequencies { field: name, .. } | Ask::Weights { field: name, .. }) = ask;
         if let Some(level) = mapper.level_around(name) {
             // The documents are nested objects, then.
-            let levels = levels_of(searcher).map_err(err)?;
+            let levels = levels_of(&split.searcher).map_err(err)?;
             let objects = levels.as_ref().map(|levels| levels.at(&level.path)).transpose()?.flatten();
-            let of = |objects: &Arc<OpenLevel>| Self::of(objects.stats.searcher(), &level.mapper, ask, pool);
+            let of = |objects: &Arc<OpenLevel>| Self::of(objects.stats.split(), &level.mapper, ask, pool);
             return objects.map_or_else(|| Ok(Self::default()), of);
         }
         let Some(field) = mapper.feature_field(name).map(|field| field.field) else {
@@ -62,27 +64,28 @@ impl Tally {
                 if let Some(system) = mapper.system_fields() {
                     terms.push(Term::from_field_text(system.field_names, name));
                 }
-                Self::frequencies(searcher, field, &terms, tokens.len(), pool)
+                Self::frequencies(split, field, &terms, tokens.len(), pool)
             }
-            Ask::Weights { token, .. } => Self::weights(searcher, &Term::from_field_text(field, token)),
+            Ask::Weights { token, .. } => {
+                Self::weights(&split.searcher, &Term::from_field_text(field, token))
+            }
         }
     }
 
     /// After the first `tokens` terms comes the name of the field.
     fn frequencies(
-        searcher: &Searcher,
+        split: &Split,
         field: Field,
         terms: &[Term],
         tokens: usize,
         pool: Option<&ThreadPool>,
     ) -> Result<Self> {
         let mut tally = Self { each: vec![0; tokens], ..Self::default() };
-        for segment in searcher.segment_readers() {
+        for segment in split.searcher.segment_readers() {
             let docs = |term: &Term| {
                 Ok(term_info(segment, term).map_err(err)?.map_or(0, |place| u64::from(place.doc_freq)))
             };
             let words = segment.inverted_index(field).map_err(err)?;
-            tally.all += words.total_num_tokens();
             tally.different = tally.different.max(words.terms().num_terms() as u64);
             let counts: Vec<u64> = match pool {
                 None => terms.iter().map(docs).collect::<Result<_>>()?,
@@ -91,6 +94,10 @@ impl Tally {
             tally.docs += counts[tokens..].iter().sum::<u64>();
             tally.each.iter_mut().zip(counts).for_each(|(sum, count)| *sum += count);
         }
+        // A split may be older than the counting of its words after merges,
+        // and have fewer than it should. So many there are at least.
+        let least = tally.docs.max(tally.each.iter().sum());
+        tally.all = split.total_num_tokens(field).map_err(err)?.max(least);
         Ok(tally)
     }
 

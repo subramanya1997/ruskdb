@@ -1,7 +1,7 @@
 //! Putting together what the indexes of a search have found.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::Instant;
@@ -14,7 +14,7 @@ use super::everywhere::Everywhere;
 use super::failures::{self, Stop};
 use super::gather::{Gathered, Outcome, max_of, place_of};
 use super::nearest::Sections;
-use super::{Moment, OpenSplit, Part, SearchService, join_err};
+use super::{Moment, OpenSplit, Part, QueryContext, SearchService, join_err};
 use crate::aggs;
 use crate::fetch::{Fetcher, Opened};
 use crate::profile::Step;
@@ -30,7 +30,7 @@ type Placed = (usize, (usize, Candidate));
 
 /// What the indexes have found, and which of them failed. Or the response,
 /// if one could give it at once.
-enum All {
+pub(super) enum All {
     Done(Box<SearchResponse>),
     Gathered(Vec<Gathered>, Vec<FailedShard>),
 }
@@ -61,6 +61,10 @@ impl SearchService {
                 Routing::of(&part.manifest.config).check_search(Some(routing))?;
             }
         }
+        if let Some(retriever) = &request.retriever {
+            // Boxed, as it makes such searches itself.
+            return Box::pin(self.retrieve(parts, request, retriever, aggs, moment)).await;
+        }
         if parts.len() > 1 && in_order(request, moment) {
             return self.search_in_turn(parts, request, moment).await;
         }
@@ -68,7 +72,11 @@ impl SearchService {
         let everywhere = Everywhere::new(parts, request, moment);
         // A search within another goes by what that goes by.
         let across = (request.scores_across && parts.len() > 1).then_some(&everywhere);
-        let moment = Moment { everywhere: moment.everywhere.or(across), ..moment };
+        let others = match aggs {
+            Some(aggs) if aggs.fills_in && parts.len() > 1 => self.contexts(parts, request).await,
+            _ => Vec::new(),
+        };
+        let moment = Moment { everywhere: moment.everywhere.or(across), others: &others, ..moment };
         let (found, failures) = match self.gather_all(parts, request, aggs, moment).await? {
             All::Done(response) => return Ok(*response),
             All::Gathered(found, failures) => (found, failures),
@@ -80,7 +88,7 @@ impl SearchService {
     }
 
     /// Has each index search on its own, and tells which could not.
-    async fn gather_all(
+    pub(super) async fn gather_all(
         &self,
         parts: &[Part],
         request: &SearchRequest,
@@ -134,7 +142,7 @@ impl SearchService {
     /// The request with whole numbers of one index and fractions of another
     /// both sorted by as fractions, so that the last value of a page means the
     /// same to each.
-    async fn comparable<'a>(
+    pub(super) async fn comparable<'a>(
         &self,
         parts: &[Part],
         request: &'a SearchRequest,
@@ -150,10 +158,7 @@ impl SearchService {
                 continue;
             }
             let mut kinds = HashSet::new();
-            for part in parts.iter().filter(|part| part.gone.is_none()) {
-                // One that cannot be made sense of is reported by the search.
-                let ctx = self.context_with(&part.manifest, request.runtime_mappings.as_ref()).await;
-                let Ok(ctx) = ctx else { continue };
+            for ctx in self.contexts(parts, &request).await {
                 let kind = match ctx.builder.holding(&key.field).mapper().mapped(&key.field) {
                     Some(field) => Some(field.kind),
                     None => key.unmapped_type.as_deref().and_then(Kind::parse),
@@ -171,6 +176,16 @@ impl SearchService {
             }
         }
         Ok(request)
+    }
+
+    /// What queries go by in each index. One that cannot be made sense of is
+    /// left out: its own search reports it.
+    async fn contexts(&self, parts: &[Part], request: &SearchRequest) -> Vec<Arc<QueryContext>> {
+        let mut contexts = Vec::with_capacity(parts.len());
+        for part in parts.iter().filter(|part| part.gone.is_none()) {
+            contexts.extend(self.context_with(&part.manifest, request.runtime_mappings.as_ref()).await);
+        }
+        contexts
     }
 
     /// The same for hits that are wanted in the order in which documents are
@@ -282,6 +297,7 @@ impl SearchService {
             response.hits.retain(|_| each.next().unwrap_or(false));
             page.retain(is_whole);
         }
+        self.fill_lookups(&mut response.hits, moment.behind).await?;
         response.last = page.last().map(|(_, (_, hit))| hit.keys.clone());
         let rankings: Vec<&Ranking> = gathered.iter().map(|found| &found.ranking).collect();
         show_sort_values(&rankings, &page, &mut response.hits);
@@ -302,7 +318,7 @@ impl SearchService {
             for (hit, (_, (_, candidate))) in response.hits.iter_mut().zip(&page) {
                 let group = candidate.group.as_ref().map(|group| collapse.show(group)).unwrap_or_default();
                 if !group.is_null() {
-                    hit.fields.insert(collapse.field.clone(), json!([group]));
+                    hit.fields.insert(asked.field.clone(), json!([group]));
                 }
             }
             if !asked.inner_hits.is_empty() {
@@ -314,14 +330,16 @@ impl SearchService {
             let bound: Vec<Arc<aggs::Bound>> =
                 gathered.iter().filter_map(|found| found.aggs.clone()).collect();
             let merged = aggs.merge(contributed).map_err(failures::in_reduction)?;
-            let comparison = self.compare(parts, request, aggs.lookups(&merged)?, moment).await?;
+            let mut comparison = self.compare(parts, request, aggs.lookups(&merged)?, moment).await?;
+            self.load_found(aggs.read_first(&merged)?, &mut comparison.loaded, &gathered).await?;
+            let loaded = comparison.loaded.clone();
             let most_buckets = moment.most_buckets;
             let mut answers = match aggs.has_scripts {
                 true => self.finish_with_scripts(aggs, merged, bound, comparison, most_buckets).await,
                 false => aggs.finish(merged, &bound, &comparison, &Occasion::default(), most_buckets),
             }
             .map_err(failures::in_reduction)?;
-            self.fetch_for(&mut answers, &gathered).await?;
+            self.fetch_for(&mut answers, loaded, &gathered).await?;
             if let Some((_, failure)) = failed_since(&gathered, parts).into_iter().next() {
                 failures::check(&[failure], 1, true)?;
             }
@@ -439,29 +457,48 @@ impl SearchService {
         self.compute(move || account(&targets, hits, &pool)).await?
     }
 
-    /// Loads the documents that are part of aggregations.
-    async fn fetch_for(&self, answers: &mut aggs::Answers, gathered: &[Gathered]) -> Result<()> {
-        // By aggregation, as that decides how documents are shown. Each one
-        // is loaded once, whatever number of buckets it is in.
+    /// Loads the documents that are part of aggregations, but for those that
+    /// are `loaded`.
+    async fn fetch_for(
+        &self,
+        answers: &mut aggs::Answers,
+        mut loaded: aggs::Loaded,
+        gathered: &[Gathered],
+    ) -> Result<()> {
+        // By aggregation, as that decides how documents are shown.
         let mut wanted: BTreeMap<usize, Vec<aggs::Found>> = BTreeMap::new();
-        let mut count = 0;
         answers.each_hits(&mut |hits| {
-            count += hits.list.len();
-            wanted.entry(hits.number).or_default().extend(hits.list.iter().map(|(found, _)| found.clone()));
+            let missing = hits.list.iter().filter(|(_, hit)| hit.is_none());
+            wanted.entry(hits.number).or_default().extend(missing.map(|(found, _)| found.clone()));
         });
-        if count == 0 {
-            return Ok(());
+        self.load_found(wanted, &mut loaded, gathered).await?;
+        let mut shown = 0;
+        answers.each_hits(&mut |hits| {
+            for (found, hit) in &mut hits.list {
+                let Some((json, size)) = loaded.hits.get(&(hits.number, found.address)) else { continue };
+                shown += size;
+                *hit = Some(json.clone());
+            }
+        });
+        match shown > MAX_AGGREGATED_BYTES {
+            true => Err(too_many(format!("[{shown}] bytes of documents"))),
+            false => Ok(()),
         }
-        let too_many = |what: String| {
-            let reason = format!("the aggregations would return {what}, which is more than is allowed");
-            Error::from(Problem::bad("illegal_argument_exception", reason))
-        };
+    }
+
+    /// Loads documents for aggregations, each one once, whatever number of
+    /// buckets it is in.
+    async fn load_found(
+        &self,
+        wanted: BTreeMap<usize, Vec<aggs::Found>>,
+        loaded: &mut aggs::Loaded,
+        gathered: &[Gathered],
+    ) -> Result<()> {
+        let count: usize = wanted.values().map(Vec::len).sum();
         if count > MAX_AGGREGATED_HITS {
             return Err(too_many(format!("[{count}] documents")));
         }
-        let mut loaded: HashMap<(usize, aggs::Address), (Value, usize)> = HashMap::new();
-        let mut held = 0;
-        for (number, mut wanted) in wanted {
+        for (number, mut wanted) in wanted.into_iter().filter(|(_, wanted)| !wanted.is_empty()) {
             wanted.sort_unstable_by_key(|found| found.address);
             wanted.dedup_by_key(|found| found.address);
             let rankings: Vec<&Ranking> =
@@ -471,7 +508,7 @@ impl SearchService {
             }
             for some in wanted.chunks(HITS_AT_ONCE) {
                 let page: Vec<Placed> = some.iter().map(|found| found.candidate()).collect();
-                let most = Some(MAX_AGGREGATED_BYTES.saturating_sub(held));
+                let most = Some(MAX_AGGREGATED_BYTES.saturating_sub(loaded.held));
                 let mut hits =
                     self.fetch_page(gathered, &page, most, |found| &found.sections[&number]).await?;
                 if hits.len() < page.len() {
@@ -480,25 +517,13 @@ impl SearchService {
                 show_sort_values(&rankings, &page, &mut hits);
                 for (found, hit) in some.iter().zip(hits) {
                     let size = hit.source.as_ref().map_or(0, |source| source.get().len());
-                    held += size;
-                    loaded.insert((number, found.address), (aggs::hit_json(&hit)?, size));
+                    loaded.held += size;
+                    let json = Arc::new(aggs::hit_json(&hit)?);
+                    loaded.hits.insert((number, found.address), (json, size));
                 }
             }
         }
-        let mut shown = 0;
-        answers.each_hits(&mut |hits| {
-            for (found, json) in &mut hits.list {
-                let Some((hit, size)) = loaded.get(&(hits.number, found.address)) else { continue };
-                shown += size;
-                if shown <= MAX_AGGREGATED_BYTES {
-                    *json = Some(hit.clone());
-                }
-            }
-        });
-        match shown > MAX_AGGREGATED_BYTES {
-            true => Err(too_many(format!("[{shown}] bytes of documents"))),
-            false => Ok(()),
-        }
+        Ok(())
     }
 }
 
@@ -533,6 +558,11 @@ const MAX_AGGREGATED_BYTES: usize = 128 << 20;
 
 /// Documents of aggregations that are loaded at the same time.
 const HITS_AT_ONCE: usize = 1000;
+
+fn too_many(what: String) -> Error {
+    let reason = format!("the aggregations would return {what}, which is more than is allowed");
+    Problem::bad("illegal_argument_exception", reason).into()
+}
 
 /// Those of the indexes, by number, in which something has gone wrong while
 /// documents were fetched.

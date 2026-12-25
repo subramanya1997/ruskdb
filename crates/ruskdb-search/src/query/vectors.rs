@@ -9,7 +9,7 @@ use tantivy::query::{AllQuery, EmptyQuery, Query};
 
 use super::options::not_yet;
 use super::pattern::boosted;
-use super::{Building, Occasion, QueryBuilder, Spent, is_constant, narrowed};
+use super::{Building, Occasion, QueryBuilder, Spent, narrowed};
 use crate::knn::{
     BestOfEach, ExactClause, Findings, Given, Knn, NearestQuery, Needs, Place, Sought, VectorQuery, refused,
 };
@@ -293,7 +293,7 @@ impl<'a> Building<'a> {
         let is_computed = self.root.mapper().mapped(name).is_some_and(|field| field.runtime.is_some());
         let level = match name {
             _ if is_computed => return self.root.at_or_self(self.place.around),
-            _ if is_constant(name) => self.root,
+            _ if self.root.is_constant(name) => self.root,
             _ if self.root.is_nested(name) => self.root.inside(name).map(|level| &**level)?,
             _ => self.root.holding(name),
         };

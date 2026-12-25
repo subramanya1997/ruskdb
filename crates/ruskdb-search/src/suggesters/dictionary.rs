@@ -8,7 +8,7 @@ use std::sync::Arc;
 use rayon::ThreadPool;
 use ruskdb_analysis::Expansion;
 use ruskdb_common::Result;
-use ruskdb_split::read_error;
+use ruskdb_split::{TokenCounts, read_error};
 use tantivy::postings::{Postings, TermInfo};
 use tantivy::schema::{Field, IndexRecordOption};
 use tantivy::{DocSet, InvertedIndexReader, Searcher, SegmentReader, TERMINATED, Term};
@@ -28,6 +28,8 @@ struct Segment {
     reader: SegmentReader,
     inverted: Arc<InvertedIndexReader>,
     words: Option<Arc<Words>>,
+    /// How many words the field has in it.
+    size: u64,
 }
 
 impl Segment {
@@ -69,10 +71,18 @@ impl<'a> Dictionary<'a> {
     ) -> Result<Self> {
         let readers: Vec<&SegmentReader> = searchers.iter().flat_map(Searcher::segment_readers).collect();
         let docs = readers.iter().map(|reader| u64::from(reader.max_doc())).sum();
+        let mut counts = TokenCounts::default();
+        for searcher in searchers {
+            if !searcher.schema().get_field_entry(field).has_fieldnorms() {
+                counts.extend(TokenCounts::of_index(searcher.index())?);
+            }
+        }
         let open = |reader: &&SegmentReader| {
             let inverted = reader.inverted_index(field).map_err(err)?;
             let words = Words::of(reader, field).map_err(err)?;
-            Ok(Segment { reader: (*reader).clone(), inverted, words })
+            let counted = counts.get(reader.segment_id(), reader.schema().get_field_name(field));
+            let size = counted.unwrap_or_else(|| inverted.total_num_tokens());
+            Ok(Segment { reader: (*reader).clone(), inverted, words, size })
         };
         let indexed = |searcher: &Searcher| searcher.schema().get_field_entry(field).is_indexed();
         let segments = match searchers.iter().all(indexed) {
@@ -152,7 +162,7 @@ impl<'a> Dictionary<'a> {
     /// phrases, less the words of one after the first, and nearly all
     /// phrases are taken to be different.
     pub fn size(&self) -> (u64, u64) {
-        let words: u64 = self.segments.iter().map(|segment| segment.inverted.total_num_tokens()).sum();
+        let words: u64 = self.segments.iter().map(|segment| segment.size).sum();
         let different = self.segments.iter().map(|segment| segment.inverted.terms().num_terms()).max();
         let different = different.unwrap_or(0) as u64;
         let Some(Expansion::Shingle { min, max, unigrams }) = self.phrases else {

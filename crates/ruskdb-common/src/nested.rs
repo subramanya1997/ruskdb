@@ -9,6 +9,8 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
+use serde_json::{Map, Value};
+
 use crate::{Error, FieldMapping, Kind, Mapping, Problem, Result};
 
 /// A place in the mapping whose objects are looked at one by one.
@@ -52,11 +54,32 @@ fn view(fields: &Fields, own: bool, is_root: bool) -> Fields {
         // An object of the mapping is there without fields too.
         if own || !properties.is_empty() {
             let kind = if nested { Kind::Object } else { field.kind };
-            let options = if nested { Default::default() } else { field.options.clone() };
+            let options = if nested { naming(field) } else { field.options.clone() };
             seen.insert(name.clone(), FieldMapping { kind, properties, fields: Fields::new(), options });
         }
     }
     seen
+}
+
+/// What says how the fields of an object are named.
+fn naming(object: &FieldMapping) -> Map<String, Value> {
+    object
+        .options
+        .get_key_value("subobjects")
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .into_iter()
+        .collect()
+}
+
+/// Whether what is at `path` is in the objects at `nested`, or is them.
+fn is_in(nested: &str, path: &str) -> bool {
+    path.strip_prefix(nested).is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+}
+
+/// The path of the innermost of these objects around `path`.
+fn innermost<'a>(levels: &'a [NestedPath], path: &str) -> Option<&'a str> {
+    let around = levels.iter().map(|level| level.path.as_str()).filter(|level| is_in(level, path));
+    around.max_by_key(|level| level.len())
 }
 
 impl Mapping {
@@ -98,9 +121,13 @@ impl Mapping {
     /// The mapping with only the fields that the objects at a nested `path`
     /// have, under their full names.
     pub fn of_objects(&self, path: &str) -> Self {
-        let own = self.get(path).map(|object| view(&object.properties, true, false)).unwrap_or_default();
+        let object = self.get(path);
+        let own = object.map(|object| view(&object.properties, true, false)).unwrap_or_default();
+        let mut options = object.map(naming).unwrap_or_default();
         let around = path.rsplit('.').fold(own, |properties, name| {
-            Fields::from([(name.to_string(), FieldMapping { properties, ..FieldMapping::new(Kind::Object) })])
+            let options = std::mem::take(&mut options);
+            let object = FieldMapping { properties, options, ..FieldMapping::new(Kind::Object) };
+            Fields::from([(name.to_string(), object)])
         });
         Self { properties: around, options: Default::default() }
     }
@@ -115,33 +142,51 @@ impl Mapping {
     }
 
     /// Refuses values that would be copied to objects other than those they
-    /// come from and those around these.
-    pub fn check_copies(&self) -> Result<()> {
+    /// come from and those around these, and names for fields that are in
+    /// other objects than the names.
+    pub fn check_scopes(&self) -> Result<()> {
         if !self.has_nested() {
             return Ok(());
         }
         let levels = self.nested();
-        let within = |level: &str, path: &str| {
-            path.strip_prefix(level).is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
-        };
-        let level_of = |path: &str| {
-            let around = levels.iter().filter(|level| within(&level.path, path));
-            around.map(|level| level.path.as_str()).max_by_key(|level| level.len())
-        };
+        let refuse = |reason: String| Err(Problem::bad("illegal_argument_exception", reason).into());
+        for (name, target) in self.aliases().0 {
+            let (own, other) = (innermost(&levels, &name), innermost(&levels, &target));
+            if own == other {
+                continue;
+            }
+            let scopes = match (own, other) {
+                (None, other) => {
+                    let other = other.unwrap_or_default();
+                    format!("The alias is not nested, but the target's nested scope is [{other}].")
+                }
+                (Some(own), None) => {
+                    format!("The alias's nested scope is [{own}], but the target is not nested.")
+                }
+                (Some(own), Some(other)) => {
+                    format!(
+                        "The alias's nested scope is [{own}], but the target's nested scope is [{other}]."
+                    )
+                }
+            };
+            return refuse(format!(
+                "Invalid [path] value [{target}] for field alias [{name}]: an alias must have the same nested \
+                 scope as its target. {scopes}"
+            ));
+        }
         for leaf in self.leaves() {
-            let from = level_of(&leaf.path);
-            let targets = leaf.field.options.get("copy_to").and_then(serde_json::Value::as_array);
-            for target in targets.into_iter().flatten().filter_map(serde_json::Value::as_str) {
-                let to = level_of(target);
-                if to.is_some_and(|to| !from.is_some_and(|from| within(to, from))) {
-                    let reason = format!(
+            let from = innermost(&levels, &leaf.path);
+            let targets = leaf.field.options.get("copy_to").and_then(Value::as_array);
+            for target in targets.into_iter().flatten().filter_map(Value::as_str) {
+                let to = innermost(&levels, target);
+                if to.is_some_and(|to| !from.is_some_and(|from| is_in(to, from))) {
+                    return refuse(format!(
                         "Illegal combination of [copy_to] and [nested] mappings: [copy_to] may only copy data to \
                          the current nested document or any of its parents, however one [copy_to] directive is \
                          trying to copy data from nested object [{}] to [{}]",
                         from.unwrap_or("null"),
                         to.unwrap_or("null")
-                    );
-                    return Err(Problem::bad("illegal_argument_exception", reason).into());
+                    ));
                 }
             }
         }
@@ -221,10 +266,53 @@ mod tests {
             .unwrap()
         };
         for (from, inner) in [("all", "all"), ("all", "a.all"), ("new", "a.x.other")] {
-            assert!(mapping(from, inner).check_copies().is_ok(), "{from} {inner}");
+            assert!(mapping(from, inner).check_scopes().is_ok(), "{from} {inner}");
         }
         for (from, inner) in [("a.all", "all"), ("all", "ab.all")] {
-            assert!(mapping(from, inner).check_copies().is_err(), "{from} {inner}");
+            assert!(mapping(from, inner).check_scopes().is_err(), "{from} {inner}");
+        }
+    }
+
+    #[test]
+    fn a_field_goes_by_other_names_among_the_same_objects_only() {
+        let named = |name: &str, target: &str| {
+            let mut mapping = json!({ "properties": {
+                "k": { "type": "long" },
+                "a": { "type": "nested", "properties": {
+                    "k": { "type": "long" }, "o": { "properties": { "k": { "type": "long" } } },
+                    "x": { "type": "nested", "properties": { "k": { "type": "long" } } },
+                } },
+                "ab": { "type": "nested", "properties": { "k": { "type": "long" } } },
+            } });
+            let path: String = name.split('.').map(|part| format!("/properties/{part}")).collect();
+            let (object, last) = path.rsplit_once('/').unwrap();
+            mapping.pointer_mut(object).unwrap()[last] = json!({ "type": "alias", "path": target });
+            let mapping = Mapping::from_request(&mapping).unwrap();
+            mapping.check_scopes().map_err(|error| error.to_string())
+        };
+        for (name, target) in [("z", "k"), ("a.z", "a.o.k"), ("a.o.z", "a.k"), ("a.x.z", "a.x.k")] {
+            named(name, target).unwrap();
+        }
+        for (name, target, why) in [
+            ("z", "a.k", "The alias is not nested, but the target's nested scope is [a]."),
+            ("a.z", "k", "The alias's nested scope is [a], but the target is not nested."),
+            ("a.z", "a.x.k", "The alias's nested scope is [a], but the target's nested scope is [a.x]."),
+            ("a.z", "ab.k", "The alias's nested scope is [a], but the target's nested scope is [ab]."),
+        ] {
+            assert!(named(name, target).unwrap_err().contains(why), "{name} {target}");
+        }
+    }
+
+    #[test]
+    fn views_name_fields_as_the_mapping_does() {
+        let long = json!({ "type": "long" });
+        let mapping = Mapping::from_request(&json!({ "subobjects": false, "properties": {
+            "o.a": { "type": "nested", "include_in_root": true, "subobjects": false, "properties": { "x": long, "x.y": long } },
+        } }))
+        .unwrap();
+        for view in [mapping.of_documents().into_owned(), mapping.of_objects("o.a")] {
+            assert_eq!(paths(&view), ["o.a.x", "o.a.x.y"]);
+            assert!(view.get("o.a").unwrap().is_dotted());
         }
     }
 }

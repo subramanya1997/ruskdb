@@ -209,6 +209,11 @@ struct Inner {
     reads_offsets: bool,
     /// Whether an index or a request put it together itself.
     custom: bool,
+    /// See [`Registry::of_older`].
+    drops_empty: bool,
+    /// Whether an index finds a word in every short ASCII text that begins
+    /// with a letter or digit.
+    keeps_words: bool,
 }
 
 /// A built analyzer. Cheap to clone.
@@ -239,7 +244,8 @@ impl Analyzer {
         let mut tokens = tokens.list;
         // An empty text may be a word: where a value is kept whole, or where
         // a filter has taken every letter.
-        tokens.retain(|t| t.text.len() <= MAX_TOKEN_BYTES);
+        let least = usize::from(self.0.drops_empty);
+        tokens.retain(|t| (least..=MAX_TOKEN_BYTES).contains(&t.text.len()));
         if let Some(origin) = origin {
             for token in &mut tokens {
                 token.start = origin.get(token.start).copied().unwrap_or(text.len());
@@ -275,6 +281,14 @@ impl Analyzer {
     pub fn single_position(&self) -> bool {
         matches!(self.0.parts.tokenizer.part, Tokenizer::Keyword)
             && self.0.indexed.iter().all(|filter| filter.keeps_positions())
+    }
+
+    /// Whether an index finds any word in `text`. For most texts that is
+    /// seen without looking for the words.
+    pub fn has_words(&self, text: &str) -> bool {
+        let begins_a_word = text.starts_with(|first: char| first.is_ascii_alphanumeric());
+        let short = text.is_ascii() && text.len() <= MAX_TOKEN_BYTES;
+        (self.0.keeps_words && begins_a_word && short) || !self.words_for_index(text).is_empty()
     }
 
     /// True when every value becomes one token at most.

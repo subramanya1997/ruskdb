@@ -1,6 +1,5 @@
 //! Values of the documents of a page read from columns.
 
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::sync::Arc;
@@ -94,6 +93,7 @@ pub(crate) fn date_format(ctx: &QueryContext, name: &str, kind: Kind) -> Result<
     if let Some(field) = ctx.builder.mapper().mapped(name).filter(|field| field.runtime.is_some()) {
         return Ok(field.reading().format.clone());
     }
+    let name = ctx.builder.mapper().own_name(name);
     let own = ctx.config.mapping.get(name).and_then(|field| field.text("format"));
     parse_date_format(own.unwrap_or(match kind {
         Kind::DateNanos => "strict_date_optional_time_nanos",
@@ -127,6 +127,11 @@ impl ColumnAsked {
         Self { name, column, held: Held::Text, format: Format::Plain, computed: None, same: None }
     }
 
+    /// What is `value` for every document.
+    pub fn of_same(name: &str, value: &str) -> Self {
+        Self { same: Some(value.to_owned()), ..Self::of_series(name) }
+    }
+
     /// Whether the values are among the numbers that are kept beside a
     /// split.
     pub fn is_number(&self) -> bool {
@@ -137,7 +142,10 @@ impl ColumnAsked {
     pub fn count(asked: &FieldAsked, ctx: &QueryContext) -> usize {
         match asked.name.starts_with('_') {
             true => 1,
-            false => ctx.builder.mapper().holders(&asked.name).count(),
+            false => {
+                let mapper = ctx.builder.mapper();
+                mapper.holders(&asked.name).count() + mapper.constants_called(&asked.name).count()
+            }
         }
     }
 
@@ -167,24 +175,38 @@ impl ColumnAsked {
             }
             (name @ ("_index" | MODE_FIELD), _) => {
                 let same = if name == MODE_FIELD { mapper.mode().name() } else { index };
-                return Ok(vec![Self { same: Some(same.to_owned()), ..Self::of_series(name) }]);
+                return Ok(vec![Self::of_same(name, same)]);
             }
             _ => {}
         }
         let mut features = mapper.feature_fields().filter(|field| glob(&asked.name, &field.name));
         if let Some(field) = features.next() {
-            return Err(illegal(super::features::no_column(field.options.kind)).into());
+            return Err(illegal(super::features::no_column(&field.name, field.options.kind)).into());
+        }
+        if let Some((name, _)) = mapper.lookups().find(|(name, _)| glob(&asked.name, name)) {
+            return Err(illegal(super::features::no_column(name, Kind::Lookup)).into());
         }
         let format = asked.format.as_deref();
-        let one = |(field, name, column): (&MappedField, &str, Cow<'_, str>)| {
+        let mut columns = Vec::new();
+        for (name, constant) in mapper.constants_called(&asked.name) {
+            if format.is_some_and(|format| format != "use_field_mapping") {
+                return Err(illegal(format!(
+                    "Field [{name}] of type [{}] does not support custom formats",
+                    Kind::ConstantKeyword.name()
+                ))
+                .into());
+            }
+            columns.extend(constant.value().map(|value| Self::of_same(name, value)));
+        }
+        for (field, name, column) in mapper.holders(&asked.name) {
             let held = Held::of(field).filter(|_| field.fast);
             let held = held.ok_or_else(|| no_column(mapper, index, name))?;
             let format = Self::format(field, name, held, format, ctx)?;
             let computed = Computed::of(name, ctx.builder.fields(), occasion);
             let (name, column) = (name.to_owned(), column.into_owned());
-            Ok(Self { name, column, held, format, computed, same: None })
-        };
-        mapper.holders(&asked.name).map(one).collect()
+            columns.push(Self { name, column, held, format, computed, same: None });
+        }
+        Ok(columns)
     }
 
     /// A field whose values its script makes, or makes again.

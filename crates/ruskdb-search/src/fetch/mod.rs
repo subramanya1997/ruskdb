@@ -2,8 +2,10 @@
 
 mod columns;
 mod document;
+mod explained;
 mod features;
 mod fields;
+mod lookups;
 mod vectors;
 
 use std::collections::HashMap;
@@ -13,12 +15,11 @@ use ruskdb_common::{DOC_COUNT, Error, KeptSource, MODE_FIELD, Problem, Result};
 use ruskdb_script::Context;
 use ruskdb_split::{DocNumbers, SplitNumbers, read_error};
 use serde_json::value::RawValue;
-use serde_json::{Map, Value, json};
-use tantivy::query::{EnableScoring, Explanation, Query, Scorer};
-use tantivy::schema::{Schema, Value as _};
+use serde_json::{Map, Value};
+use tantivy::query::{EnableScoring, Query, Scorer};
+use tantivy::schema::Value as _;
 use tantivy::{DocAddress, DocId, SegmentReader, TantivyDocument};
 
-use crate::describe::with_names;
 use crate::highlight::{Highlighter, Place};
 use crate::leaf::{SplitStats, err};
 use crate::nested::inner::{Section, Shown, Source, unwrapped, wrapped};
@@ -36,9 +37,12 @@ use crate::top::Candidate;
 use columns::ColumnAsked;
 pub(crate) use columns::{Opened, SystemColumns, Values};
 pub(crate) use document::{Document, Held, values_at};
+use explained::explained;
 pub(crate) use features::no_column;
 pub(crate) use fields::stored_values;
 use fields::{FieldPlan, StoredPlan};
+use lookups::LookupPlan;
+pub(crate) use lookups::Sought;
 use vectors::VectorPlan;
 pub(crate) use vectors::is_long;
 
@@ -78,6 +82,7 @@ pub(crate) struct Fetcher {
     reshapes: bool,
     columns: Vec<ColumnAsked>,
     vectors: VectorPlan,
+    lookups: Option<LookupPlan>,
     scripts: Vec<Scripted>,
     version: bool,
     seq_no: bool,
@@ -208,7 +213,7 @@ impl Fetcher {
         }
         let highlighter = match &request.highlight {
             Some(spec) => {
-                let query = request.query.as_ref();
+                let query = request.found_by.as_ref().or(request.query.as_ref());
                 Some(Highlighter::new(ctx, spec, query, !request.knn.is_empty(), occasion)?)
             }
             None => None,
@@ -239,6 +244,7 @@ impl Fetcher {
                 && *builder.mapper().kept_source() != KeptSource::Synthetic,
             columns,
             vectors,
+            lookups: LookupPlan::resolve(&request.fields, ctx, index, occasion)?,
             scripts,
             version: request.version,
             seq_no: request.seq_no_primary_term,
@@ -274,6 +280,7 @@ impl Fetcher {
             || self.columns.iter().any(ColumnAsked::is_number)
             || self.fields.system.iter().any(|name| name == "_version")
             || self.inner.iter().any(Section::needs_numbers)
+            || self.lookups.as_ref().is_some_and(LookupPlan::needs_numbers)
     }
 
     /// Loads one hit. Call from a blocking thread.
@@ -290,6 +297,9 @@ impl Fetcher {
             }
             let mut hit = self.read(split, numbers, candidate, opened)?;
             self.run_scripts(split, candidate, opened, &mut hit);
+            if let Some(lookups) = &self.lookups {
+                hit.sought = lookups.read(split, numbers, candidate, opened)?;
+            }
             Ok(hit)
         })
     }
@@ -399,6 +409,7 @@ impl Fetcher {
 
     /// Fills in what `fields` asks for that every document has.
     fn show_system(&self, numbers: Option<DocNumbers>, hit: &mut Hit) {
+        hit.fields.extend(self.fields.constants());
         for name in &self.fields.system {
             let values: Vec<Value> = match name.as_str() {
                 "_id" => vec![hit.id.clone().into()],
@@ -760,33 +771,9 @@ fn explain(
     let weight = query.weight(scoring).map_err(err)?;
     for (candidate, hit) in hits {
         let segment = split.searcher().segment_reader(candidate.doc.segment_ord);
-        let first =
-            explained(&weight.explain(segment, candidate.doc.doc_id).map_err(err)?, segment.schema())?;
+        let doc = candidate.doc.doc_id;
+        let first = explained(&weight.explain(segment, doc).map_err(err)?, segment.schema(), doc)?;
         hit.explanation = Some(rescore::explain(passes, first, split, candidate)?);
     }
     Ok(())
-}
-
-/// How a score came about, in Elasticsearch's shape.
-pub(crate) fn explained(explanation: &Explanation, schema: &Schema) -> Result<Value> {
-    fn shape(node: &Value, schema: &Schema) -> Value {
-        let mut description = match node["description"].as_str().unwrap_or_default() {
-            "AllQuery" => "*:*".to_string(),
-            "BooleanClause. sum of ..." => "sum of:".to_string(),
-            description => with_names(description, schema),
-        };
-        for context in node["context"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-            let context = with_names(context, schema);
-            match context.strip_prefix("Term=") {
-                Some(term) => description = format!("weight({term}), product of:"),
-                None => description.push_str(&format!(" [{context}]")),
-            }
-        }
-        let details = node["details"].as_array().into_iter().flatten();
-        let details: Vec<Value> = details.map(|node| shape(node, schema)).collect();
-        json!({ "value": node["value"], "description": description, "details": details })
-    }
-    // Its parts cannot be reached but by writing it.
-    let text = serde_json::to_string(explanation).map_err(Error::internal)?;
-    Ok(shape(&serde_json::from_str(&text).map_err(Error::internal)?, schema))
 }

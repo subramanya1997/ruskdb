@@ -6,7 +6,7 @@ use std::sync::atomic::AtomicUsize;
 
 use futures::{StreamExt, TryStreamExt};
 use ruskdb_common::{
-    DOC_COUNT, Error, Kind, MODE_FIELD, Mapping, Part as FieldPart, Result, glob, java_text,
+    DOC_COUNT, Error, FieldMapping, Kind, MODE_FIELD, Mapping, Part as FieldPart, Result, glob, java_text,
 };
 use ruskdb_split::{DocMapper, MappedField, ROUTING_HASH_FIELD, SERIES_FIELD};
 use serde_json::{Map, Value, json};
@@ -96,12 +96,7 @@ impl Capability {
     }
 
     fn of_field(path: &str, mapping: &Mapping, mapper: &DocMapper) -> Option<Self> {
-        let mut path = path;
-        let mut field = mapping.get(path)?;
-        if field.kind == Kind::Alias {
-            path = field.text("path")?;
-            field = mapping.get(path)?;
-        }
+        let field = mapping.get(path)?;
         let mapped = held_by(mapper, path).mapped(path);
         let (searchable, aggregatable) = match mapped {
             Some(mapped) => (mapped.indexed || mapped.fast, mapped.fast && field.kind != Kind::Binary),
@@ -128,14 +123,13 @@ impl Capability {
             }
         };
         let meta = field.options.get("meta").and_then(Value::as_object).into_iter().flatten();
-        let passthrough = (field.kind == Kind::Flattened).then(|| field.flag("passthrough", false));
         Some(Self {
-            passthrough,
             dimension: mapped.is_some_and(|field| field.dimension),
             metric: mapped.and_then(|field| field.metric.clone()),
             kind: family(field.kind),
             searchable,
             aggregatable,
+            passthrough: (field.kind == Kind::Flattened).then(|| field.passes_through().is_some()),
             meta: meta.map(|(key, value)| (key.clone(), java_text(value))).collect(),
             ..Self::default()
         })
@@ -184,7 +178,7 @@ fn parents(path: &str) -> impl Iterator<Item = &str> {
 /// The fields of one index that were asked for, without their objects.
 fn fields_of(mapping: &Mapping, mapper: &DocMapper, asked: &FieldsAsked, filters: &Filters) -> Fields {
     let named = |path: &str| asked.names.iter().any(|name| glob(name, path));
-    let left_out = |path: &str| filters.no_nested && mapper.level_around(path).is_some();
+    let left_out = |name: &str| filters.no_nested && mapper.level_around(mapper.own_name(name)).is_some();
     let typed = |found: &Capability| asked.types.is_empty() || asked.types.iter().any(|t| t == found.kind);
     let mut fields = Fields::new();
     if !filters.no_metadata {
@@ -222,6 +216,12 @@ fn fields_of(mapping: &Mapping, mapper: &DocMapper, asked: &FieldsAsked, filters
                 fields.insert(leaf.path, found);
             }
         }
+        for (name, own) in mapper.other_names().filter(|(name, _)| named(name) && !left_out(name)) {
+            if let Some(found) = Capability::of_field(own, mapping, mapper) {
+                // What passes on its keys is the field, not a name for it.
+                fields.insert(name.to_owned(), Capability { passthrough: None, ..found });
+            }
+        }
     }
     fields.extend(runtime_fields(mapper).into_iter().filter(|(path, _)| named(path) && !left_out(path)));
     fields.retain(|_, found| typed(found));
@@ -247,18 +247,26 @@ fn runtime_fields(mapper: &DocMapper) -> Fields {
         };
         fields.insert(field.name.clone(), found);
     }
+    for (name, lookup) in mapper.lookups() {
+        let kind = Kind::Lookup.name();
+        let found = Capability { kind, meta: lookup.meta.clone(), ..Capability::default() };
+        fields.insert(name.clone(), found);
+    }
     fields
 }
 
-fn add_parents(fields: &mut Fields, mapping: &Mapping) {
+fn add_parents(fields: &mut Fields, mapping: &Mapping, mapper: &DocMapper) {
     let mut objects = Fields::new();
-    // Of another name for a field, those that the field itself is in.
-    let own = |path| mapping.get(path).filter(|f| f.kind == Kind::Alias).and_then(|f| f.text("path"));
-    for path in fields.keys().flat_map(|path| parents(own(path).unwrap_or(path))) {
-        if let Some(object) = mapping.get(path).filter(|field| field.kind.is_object())
-            && !objects.contains_key(path)
-        {
-            objects.insert(path.to_string(), Capability::of_object(object.kind));
+    for path in fields.keys().flat_map(|name| parents(mapper.own_name(name))) {
+        let holds = |field: &FieldMapping| field.kind.is_object() || field.kind == Kind::Flattened;
+        let kind = match mapping.get(path) {
+            Some(field) => field.kind,
+            // The beginning of a name with dots or of a key.
+            None if parents(path).filter_map(|path| mapping.get(path)).any(holds) => continue,
+            None => Kind::Object,
+        };
+        if kind.is_object() && !objects.contains_key(path) {
+            objects.insert(path.to_string(), Capability::of_object(kind));
         }
     }
     fields.extend(objects);
@@ -274,7 +282,7 @@ enum Sign {
 }
 
 /// Where to look for values of a field of these documents or nested objects,
-/// if it can be known.
+/// by its own name, if it can be known.
 fn sign_of(path: &str, mapper: &DocMapper) -> Option<Sign> {
     let listed = |path: &str| {
         let names = mapper.system_fields()?.field_names;
@@ -453,7 +461,7 @@ impl SearchService {
                 fields.retain(|path, _| filled.contains(path));
             }
             if !filters.no_parents {
-                add_parents(&mut fields, mapping);
+                add_parents(&mut fields, mapping, ctx.builder.mapper());
             }
             indexes.insert(part.manifest.config.name.clone(), fields);
         }
@@ -463,14 +471,12 @@ impl SearchService {
     /// Those of `fields` that documents have values for.
     async fn filled(&self, part: &Part, mapper: &Arc<DocMapper>, fields: &Fields) -> Result<HashSet<String>> {
         let manifest = &part.manifest;
-        let mapping = &manifest.config.mapping;
         // With the path of the nested objects they are in.
         let mut wanted: Vec<(String, Option<Arc<str>>, Sign)> = Vec::new();
         let mut filled = HashSet::new();
         let has_documents = manifest.splits.iter().any(|split| split.num_docs > 0);
         for (path, found) in fields {
-            let target = mapping.get(path).filter(|field| field.kind == Kind::Alias);
-            let own = target.and_then(|field| field.text("path")).unwrap_or(path);
+            let own = mapper.own_name(path);
             let level = mapper.level_around(own);
             match sign_of(own, level.map_or(mapper, |level| &level.mapper)) {
                 Some(sign) => wanted.push((path.clone(), level.map(|level| level.path.clone()), sign)),
@@ -479,7 +485,8 @@ impl SearchService {
                 None if found.metadata
                     && !has_documents
                     && !matches!(path.as_str(), "_index" | MODE_FIELD) => {}
-                // Not known, so it is not left out.
+                // Not known, so it is not left out. Nor is a constant, even if
+                // it waits for its value.
                 None => {
                     filled.insert(path.clone());
                 }
@@ -557,7 +564,7 @@ mod tests {
             let mapper = DocMapper::new(config).unwrap();
             let mut fields = fields_of(&config.mapping, &mapper, asked, &filters);
             if !filters.no_parents {
-                add_parents(&mut fields, &config.mapping);
+                add_parents(&mut fields, &config.mapping, &mapper);
             }
             (config.name.clone(), fields)
         };

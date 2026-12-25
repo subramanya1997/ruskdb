@@ -76,10 +76,21 @@ impl Stats {
 
     fn merge(&mut self, other: &Stats) {
         self.count += other.count;
+        // The lesser of two is never the one that is no number.
+        let any_is_none = [self.min, self.max, other.min, other.max].iter().any(|number| number.is_nan());
         self.min = self.min.min(other.min);
         self.max = self.max.max(other.max);
+        if any_is_none {
+            self.has_no_number();
+        }
         self.sum.merge(other.sum);
         self.squares.merge(other.squares);
+    }
+
+    /// Among other values, one that is no number is both the least and the
+    /// greatest.
+    fn has_no_number(&mut self) {
+        (self.min, self.max) = (f64::NAN, f64::NAN);
     }
 
     pub fn scale(&mut self, by: f64) {
@@ -238,10 +249,11 @@ impl Aggregation for StatsAgg {
                 let json = Map::from_iter([("value".to_string(), count.into())]);
                 Answer::metric(kind, json, vec![("value".into(), count as f64)])
             }
-            Want::Min => Answer::number(kind, stats.min, format),
-            Want::Max => Answer::number(kind, stats.max, format),
-            Want::Avg => Answer::number(kind, stats.avg(), format),
-            Want::Sum => Answer::number(kind, stats.sum.get() * stats.factor, format),
+            // Infinite is what the least and greatest of nothing are.
+            Want::Min => Answer::number_if(!stats.min.is_infinite(), kind, stats.min, format),
+            Want::Max => Answer::number_if(!stats.max.is_infinite(), kind, stats.max, format),
+            Want::Avg => Answer::number_if(stats.count > 0, kind, stats.avg(), format),
+            Want::Sum => Answer::number_if(true, kind, stats.sum.get() * stats.factor, format),
             Want::Stats => stats.answer(kind, None, format),
             Want::Extended => stats.answer(kind, Some(self.sigma), format),
         })
@@ -375,6 +387,9 @@ impl Tally for Ranged {
         stats.count = stats.count.max(self.count());
         if self.lo <= self.hi {
             (stats.min, stats.max) = (held.number(self.lo), held.number(self.hi));
+            if stats.max.is_nan() {
+                stats.has_no_number();
+            }
         }
     }
 }
@@ -496,6 +511,10 @@ impl Tally for Squared {
 
     fn tell(&self, _: Held, stats: &mut Stats) {
         *stats = self.0;
+        // Of numbers it would be infinite at most.
+        if stats.squares.get().is_nan() {
+            stats.has_no_number();
+        }
     }
 }
 

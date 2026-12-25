@@ -2,6 +2,8 @@
 //! Elasticsearch 9.6.
 
 mod common;
+#[path = "nested/names.rs"]
+mod names;
 
 use std::collections::BTreeMap;
 
@@ -460,6 +462,31 @@ async fn hits_show_the_objects_that_matched() {
     assert_eq!(found, [json!(["items/0", ["first"]]), json!(["items/2", ["many"]])]);
     let hits = search(json!({ "bool": { "must_not": red(json!({})) } })).await;
     assert_eq!((hits.len(), &hits[0]["inner_hits"]), (1, &Value::Null));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn retrievers_show_the_objects_that_matched() {
+    let api = shop().await;
+    let red = json!({ "nested": {
+        "path": "items",
+        "query": { "match": { "items.t": { "query": "red", "_name": "word" } } },
+        "inner_hits": { "_source": false, "highlight": { "fields": { "items.t": {} } } },
+    } });
+    let shown = async |body: Value| {
+        let answer = api.ok("POST", "/s/_search", body).await;
+        let hits = answer["hits"]["hits"].as_array().unwrap().clone();
+        hits.iter().map(|hit| (hit["_id"].clone(), hit["inner_hits"].clone())).collect::<Vec<_>>()
+    };
+    let expected = shown(json!({ "query": red })).await;
+    let marked = "/items/hits/hits/0/highlight/items.t/0";
+    let marked: Vec<_> = expected.iter().map(|(_, sections)| sections.pointer(marked).unwrap()).collect();
+    assert_eq!(marked, ["<em>red</em>", "<em>red</em> <em>red</em> dog"]);
+    let standard = json!({ "standard": { "query": red } });
+    let again = json!({ "window_size": 5, "query": { "rescore_query": { "match_all": {} } } });
+    let rescored = json!({ "rescorer": { "retriever": standard, "rescore": again } });
+    for retriever in [standard, rescored] {
+        assert_eq!(shown(json!({ "retriever": retriever })).await, expected, "{retriever}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
