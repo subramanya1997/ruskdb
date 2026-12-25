@@ -162,7 +162,7 @@ pub(super) struct TermsFromDictionary {
 
 impl TermsFromDictionary {
     pub(super) fn detect(aggs: &Value, mapper: &DocMapper) -> Option<Self> {
-        let aggs = aggs.as_object().filter(|o| o.len() == 1)?;
+        let aggs = aggs.as_object().filter(|o| o.len() == 1 && mapper.doc_count().is_none())?;
         let (name, agg) = aggs.iter().next()?;
         // No sub-aggregations and no options that change bucket selection.
         let agg = agg.as_object().filter(|o| o.len() == 1)?;

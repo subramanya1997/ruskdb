@@ -10,6 +10,7 @@ use tantivy::DocId;
 use super::single::finish_group;
 use crate::aggs::answer::{Answer, Finishing};
 use crate::aggs::block::{BLOCK, Block, Budget, Collector, Owners, Subs};
+use crate::aggs::doc_counts::DocCounts;
 use crate::aggs::metric::grow;
 use crate::aggs::options::{Options, refused, token, unparsable};
 use crate::aggs::partial::{Group, Partial, join_group};
@@ -161,6 +162,7 @@ impl Bound for BoundNested {
         let documents = segment.documents();
         let room =
             Room { subs, counts: Vec::new(), docs: Vec::new(), owners: Vec::new(), scores: Vec::new() };
+        let back = |to: Option<usize>| documents.doc_counts.filter(|_| to.is_none()).cloned();
         let Some(levels) = documents.split.levels() else { return Ok(Box::new(Nothing)) };
         match self.0 {
             Target::Objects { from, to } => {
@@ -184,7 +186,7 @@ impl Bound for BoundNested {
                     _ => None,
                 };
                 let Some(way) = way else { return Ok(Box::new(Nothing)) };
-                Ok(Box::new(Up { way: Some(way), ..Up::new(room) }))
+                Ok(Box::new(Up { way: Some(way), doc_counts: back(to), ..Up::new(room) }))
             }
             Target::Nowhere => Ok(Box::new(Nothing)),
         }
@@ -225,7 +227,8 @@ impl Room {
         self.scores.extend(score);
     }
 
-    fn hand_on(&mut self, buckets: u32) -> Result<()> {
+    /// `weights` are what each document stands for, if not for one.
+    fn hand_on(&mut self, buckets: u32, weights: Option<&[u32]>) -> Result<()> {
         if self.docs.is_empty() {
             return Ok(());
         }
@@ -234,7 +237,7 @@ impl Room {
             owners: Owners::Each(&self.owners),
             buckets,
             scores: (!self.scores.is_empty()).then_some(&self.scores[..]),
-            weights: None,
+            weights,
         });
         self.docs.clear();
         self.owners.clear();
@@ -292,14 +295,14 @@ impl Collector for Down {
                         room.push(object, block.owners.of(at), block.scores.map(|scores| scores[at]));
                     }
                     if room.docs.len() >= BLOCK {
-                        room.hand_on(block.buckets)?;
+                        room.hand_on(block.buckets, None)?;
                     }
                 }
             }
             at += same;
         }
         budget.work(objects)?;
-        room.hand_on(block.buckets)
+        room.hand_on(block.buckets, None)
     }
 
     fn finish(&mut self, owners: &[u32]) -> Result<Vec<Partial>> {
@@ -314,6 +317,9 @@ impl Collector for Down {
 struct Up {
     /// `None` leads to the objects themselves.
     way: Option<Way>,
+    /// If it leads to documents that may stand for several.
+    doc_counts: Option<DocCounts>,
+    weights: Vec<u32>,
     room: Room,
     /// By bucket, one more than the last document it got.
     last: Vec<DocId>,
@@ -323,13 +329,21 @@ struct Up {
 
 impl Up {
     fn new(room: Room) -> Self {
-        Self { way: None, room, last: Vec::new(), parents: Vec::new(), wide: Vec::new() }
+        Self {
+            way: None,
+            doc_counts: None,
+            weights: Vec::new(),
+            room,
+            last: Vec::new(),
+            parents: Vec::new(),
+            wide: Vec::new(),
+        }
     }
 }
 
 impl Collector for Up {
     fn collect(&mut self, block: &Block<'_>) -> Result<()> {
-        let Self { way, room, last, parents, wide } = self;
+        let Self { way, doc_counts, weights, room, last, parents, wide } = self;
         grow(&mut room.counts, block.buckets);
         grow(last, block.buckets);
         parents.clear();
@@ -344,11 +358,17 @@ impl Collector for Up {
             let last = &mut last[owner as usize];
             if *last != parent + 1 {
                 *last = parent + 1;
-                room.counts[owner as usize] += 1;
                 room.push(parent, owner, block.scores.map(|scores| scores[at]));
             }
         }
-        room.hand_on(block.buckets)
+        let weights = doc_counts.as_ref().map(|counts| {
+            counts.of(&room.docs, weights);
+            &weights[..]
+        });
+        for (at, owner) in room.owners.iter().enumerate() {
+            room.counts[*owner as usize] += weights.map_or(1, |weights| u64::from(weights[at]));
+        }
+        room.hand_on(block.buckets, weights)
     }
 
     fn finish(&mut self, owners: &[u32]) -> Result<Vec<Partial>> {

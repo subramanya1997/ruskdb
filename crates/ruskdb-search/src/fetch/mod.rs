@@ -7,7 +7,7 @@ mod vectors;
 
 use std::sync::Arc;
 
-use ruskdb_common::{Error, KeptSource, MODE_FIELD, Problem, Result};
+use ruskdb_common::{DOC_COUNT, Error, KeptSource, MODE_FIELD, Problem, Result};
 use ruskdb_script::Context;
 use ruskdb_split::{DocNumbers, SplitNumbers, read_error};
 use serde_json::value::RawValue;
@@ -305,6 +305,12 @@ impl Fetcher {
             }
         }
         self.show_system(numbers, &mut hit);
+        if self.fields.system.iter().any(|name| name == DOC_COUNT) {
+            let column = segment.fast_fields().column_opt::<u64>(DOC_COUNT).map_err(read_error)?;
+            if let Some(count) = column.and_then(|column| column.first(doc)) {
+                hit.fields.insert(DOC_COUNT.to_string(), vec![count].into());
+            }
+        }
         for column in &self.fields.series {
             let values = opened.show(segment, column, doc, None)?;
             hit.fields.insert(column.name.clone(), values.into());
@@ -326,6 +332,8 @@ impl Fetcher {
         for name in &self.fields.system {
             let values: Vec<Value> = match name.as_str() {
                 "_id" => vec![hit.id.clone().into()],
+                // Only documents may have one.
+                DOC_COUNT => Vec::new(),
                 "_index" => vec![self.index.clone().into()],
                 MODE_FIELD => vec![self.ctx.builder.mapper().mode().name().into()],
                 "_ignored" => hit.ignored.iter().cloned().map(Value::from).collect(),

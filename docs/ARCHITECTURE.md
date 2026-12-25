@@ -153,7 +153,8 @@ limited to 16 MiB, because every node reads all of it after a change: what is
 larger should be an object of its own that a section refers to.
 
 `PUT /_cluster/settings` takes three kinds of settings. `action.*` for
-automatic creation and for deleting by pattern do what they say. Those about
+automatic creation and for deleting by pattern do what they say, and so do
+`search.aggs.*` for which scripts a `scripted_metric` may have. Those about
 moving shards, electing a master, recovery, log levels and memory limits
 (`indices.breaker.*`, `cluster.max_shards_per_node`) are kept and returned for
 clients that set them, **and have no effect**. All others are refused. Voting
@@ -262,7 +263,8 @@ the shape of Elasticsearch with what is true here:
   the bucket. With one it looks at every index.
 
 Settings of the cluster are accepted if they do something here
-(`action.auto_create_index`, `action.destructive_requires_name`) or are about
+(`action.auto_create_index`, `action.destructive_requires_name`,
+`search.aggs.*metric_scripts`) or are about
 moving shards, which changes nothing. `persistent` ones are in the registry.
 `transient` ones hold for the node that was asked, until it stops.
 
@@ -637,8 +639,8 @@ does nothing of all this.
 
 What is different from Elasticsearch:
 
-- For nested objects, `dense_vector`, `scripted_metric`, `significant_text`,
-  `collapse` in `inner_hits` and `explain` in `top_hits` are refused. So is a
+- For nested objects, `dense_vector`, `significant_text`, `collapse` in
+  `inner_hits` and `explain` in `top_hits` are refused. So is a
   document whose objects have a new field with a list of 128 or more floats,
   which would become a `dense_vector`.
 - Inner hits cannot be sorted by a field of the document around them.

@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 
-use ruskdb_common::{Kind, MODE_FIELD, Problem, Result};
+use ruskdb_common::{DOC_COUNT, Kind, MODE_FIELD, Problem, Result};
 use ruskdb_dates::DateFormat;
 use ruskdb_geo::Point;
 use ruskdb_split::{
@@ -117,7 +117,7 @@ impl ColumnAsked {
             ("_id", _) => {
                 return Err(illegal(crate::ranking::no_id_column(mapper).into()).into());
             }
-            (name @ ("_routing" | "_source" | "_field_names"), _) => {
+            (name @ (DOC_COUNT | "_routing" | "_source" | "_field_names"), _) => {
                 let reason = format!("Fielddata is not supported on field [{name}] of type [{name}]");
                 return Err(illegal(reason).into());
             }

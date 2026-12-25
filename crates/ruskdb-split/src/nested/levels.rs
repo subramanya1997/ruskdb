@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use ruskdb_analysis::Registry;
-use ruskdb_common::{Error, FieldType, IndexConfig, Result};
+use ruskdb_common::{DOC_COUNT, Error, FieldType, IndexConfig, Result};
 use tantivy::TantivyDocument;
 use tantivy::schema::{Field, Value};
 
@@ -73,6 +73,8 @@ impl Level {
             let config = IndexConfig {
                 mapping: config.mapping.of_objects(&nested.path),
                 timestamp_field: None,
+                // Only documents stand for several.
+                field_order: config.field_order.iter().filter(|name| *name != DOC_COUNT).cloned().collect(),
                 ..config.clone()
             };
             let mut mapper = DocMapper::of_level(&config, registry.clone())?;

@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use ruskdb_common::{FieldType, Kind, MODE_FIELD, Problem, Result, java_text};
+use ruskdb_common::{DOC_COUNT, FieldType, Kind, MODE_FIELD, Problem, Result, java_text};
 use ruskdb_dates::{DateFormat, TimeZone};
 use ruskdb_geo::{Rules, read_point};
 use ruskdb_split::{Reading, parse_ip};
@@ -183,7 +183,7 @@ impl Source {
                 return Ok(Values { column: None, kind: None, stored, held, filler, format });
             }
             "_id" => return Err(refused(crate::ranking::no_id_column(mapper))),
-            "_routing" | "_source" => {
+            DOC_COUNT | "_routing" | "_source" => {
                 return Err(refused(format!(
                     "Fielddata is not supported on field [{name}] of type [{name}]"
                 )));

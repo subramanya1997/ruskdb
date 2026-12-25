@@ -452,11 +452,19 @@ fn date(value: &Value) -> Result<&Date> {
 
 /// The time a `Date` stands for.
 pub(super) fn instant_of(value: &Value) -> Option<Instant> {
-    value.as_obj::<Date>().map(|date| Instant::from_millis(date.0.get()))
+    millis_of(value).map(Instant::from_millis)
+}
+
+pub(crate) fn millis_of(value: &Value) -> Option<i64> {
+    value.as_obj::<Date>().map(|date| date.0.get())
+}
+
+pub(crate) fn date_of(millis: i64) -> Value {
+    Value::obj(Date(Cell::new(millis)))
 }
 
 fn new_date(millis: i64) -> Result {
-    Ok(Value::obj(Date(Cell::new(millis))))
+    Ok(date_of(millis))
 }
 
 fn install_date(b: &mut Builder) {

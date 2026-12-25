@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::ops::ControlFlow;
 
-use ruskdb_common::{Kind, MODE_FIELD, Problem, Result, glob};
+use ruskdb_common::{DOC_COUNT, Kind, MODE_FIELD, Problem, Result, glob};
 use ruskdb_geo::Point;
 use ruskdb_split::{MappedField, Scalar, base64_text, ip_text};
 use serde_json::{Map, Value, json};
@@ -42,7 +42,7 @@ struct Inside {
 }
 
 /// Metadata that can be asked for like a field.
-const READABLE: &[&str] = &["_id", "_ignored", "_index", MODE_FIELD, "_routing", "_version"];
+const READABLE: &[&str] = &[DOC_COUNT, "_id", "_ignored", "_index", MODE_FIELD, "_routing", "_version"];
 const INTERNAL: &[&str] = &["_field_names", "_primary_term", "_seq_no", "_source"];
 
 impl FieldPlan {

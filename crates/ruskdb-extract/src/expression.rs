@@ -19,8 +19,6 @@ const STEPS: u64 = 20_000_000;
 /// One search is linear in the text, but there can be one for each character.
 const MANY: usize = 1000;
 const LONGEST: Duration = Duration::from_secs(2);
-/// Groups an expression may have. Each match has to remember them all.
-const MOST_GROUPS: usize = 1000;
 
 #[derive(Debug)]
 pub struct Expression {
@@ -42,9 +40,6 @@ enum Engine {
 impl Expression {
     pub fn new(source: &str, flavour: Flavour) -> Result<Expression, String> {
         let parsed = syntax::parse(source, flavour)?;
-        if parsed.groups.len() > MOST_GROUPS {
-            return Err(format!("the expression has more than {MOST_GROUPS} groups"));
-        }
         let mut room = source.len();
         let mut program = || {
             let program = Program::new(&parsed, flavour)?;
@@ -480,6 +475,39 @@ mod tests {
         let text = "a".repeat(5000) + "b";
         assert_eq!(java("(?=x|)(a+a+)+$").is_match(&text), Err(TooManySteps));
         assert_eq!(java("(a+a+)+$").is_match(&text), Ok(false));
+    }
+
+    /// Whatever is asked for, compiling it ends soon, and what it takes is
+    /// known.
+    #[test]
+    fn compiling_is_bounded() {
+        let began = Instant::now();
+        let big = "a?".repeat(50_000);
+        let many = |text: &str, times: usize| text.repeat(times);
+        for source in [
+            // Repetitions of nothing, which add nothing.
+            "(?=(?:(?:(?:){10000}){10000}){10000})a".to_string(),
+            "(?:(?:(?:(?=)){10000}){10000}){10000}".to_string(),
+            // What is not even there, looked at again and again.
+            format!("(?=(?:(?:{big}){{0}}+){{10000}})"),
+            format!("(?=(?:(?<=(?:{big}){{0}})){{10000}})"),
+            many(r"\p{L}", 40_000),
+            format!("[{}]", many(r"\p{L}", 40_000)),
+            many("(?<n>a)", 30_000),
+            many("a", 300_000),
+        ] {
+            let start = &source[..source.len().min(40)];
+            assert!(Expression::new(&source, Flavour::Ruby).is_err(), "{start}");
+        }
+        let distinct: String = (0..40_000).filter_map(|n| char::from_u32(0x2_0000 + 2 * n)).collect();
+        assert!(java(&format!("[{distinct}]")).is_match("\u{20002}").unwrap());
+        assert!(began.elapsed() < Duration::from_secs(30), "{:?}", began.elapsed());
+
+        // Classes are kept once, however often they are repeated.
+        let one = java(r"(?=\p{L})a").room();
+        assert!(one > 4_000 && java(r"(?=\p{L}{1000})a").room() < one + 100_000);
+        // Names of classes can be anything.
+        assert!(Expression::new("[[:é:]]", Flavour::Ruby).is_err());
     }
 
     /// Both engines have to agree, whatever the expression.

@@ -644,3 +644,28 @@ async fn aggregations_and_sorting_by_objects() {
         assert!(answer.to_string().contains(reason), "{body}: {answer}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn documents_stand_for_several_but_objects_do_not() {
+    let api = shop().await;
+    let document =
+        json!({ "n": 7, "_doc_count": 5, "items": [{ "kw": "many", "q": 1 }, { "kw": "many", "q": 2 }] });
+    assert_eq!(api.call("PUT", "/s/_doc/many?refresh=true", document).await.0, 201);
+    let back = json!({ "reverse_nested": {}, "aggs": {
+        "n": { "terms": { "field": "n" } }, "sum": { "sum": { "field": "n" } },
+    } });
+    let body = json!({
+        "size": 0, "query": { "ids": { "values": ["many"] } },
+        "aggs": { "n": { "terms": { "field": "n" }, "aggs": {
+            "i": { "nested": { "path": "items" }, "aggs": {
+                "w": { "terms": { "field": "items.kw" }, "aggs": { "back": back } },
+            } },
+        } } },
+    });
+    let (_, answer) = api.call("POST", "/s/_search", body).await;
+    let outer = &answer["aggregations"]["n"]["buckets"][0];
+    let word = &outer["i"]["w"]["buckets"][0];
+    let counts = [outer, &outer["i"], word, &word["back"], &word["back"]["n"]["buckets"][0]];
+    assert_eq!(counts.map(|bucket| bucket["doc_count"].as_u64()), [5, 2, 2, 5, 5].map(Some), "{answer}");
+    assert_eq!(word["back"]["sum"]["value"], 7.0);
+}
