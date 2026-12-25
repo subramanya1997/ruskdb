@@ -477,13 +477,13 @@ mod tests {
             ("d", "binary", true, false),
             ("u", "text", true, true),
         ] {
-            let found = &all["fields"][path][kind];
+            let found = &all[path][kind];
             assert_eq!(found["searchable"], searchable, "{path}");
             assert_eq!(found["aggregatable"], aggregatable, "{path}");
             assert_eq!(found.get("meta").is_some(), path == "a", "{path}");
         }
-        assert_eq!(all["fields"].as_object().unwrap().len(), 6);
-        assert_eq!(told(&[config], &names("-multifield"))["fields"].as_object().unwrap().len(), 4);
+        assert_eq!(all.as_object().unwrap().len(), 6);
+        assert_eq!(told(&[config], &names("-multifield")).as_object().unwrap().len(), 4);
     }
 
     #[test]
