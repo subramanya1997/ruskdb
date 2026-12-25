@@ -14,6 +14,10 @@
 //! versions of RuskDB from before there were any cannot read. They would
 //! otherwise search those documents and, on their next write, bring them
 //! back for good.
+//!
+//! What belongs to no single index is in the [`registry`].
+
+pub mod registry;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -25,6 +29,8 @@ use parking_lot::RwLock;
 use ruskdb_common::{Error, IndexConfig, Result, validate_index_name};
 use ruskdb_storage::{ObjectInfo, Storage};
 use serde::{Deserialize, Serialize};
+
+pub use registry::{Registry, Section};
 
 pub const MAX_COMMIT_ATTEMPTS: usize = 32;
 
@@ -251,6 +257,7 @@ pub struct Metastore {
     cache: Arc<RwLock<HashMap<String, Cached>>>,
     /// Lists of deleted documents, by id.
     deletes: moka::sync::Cache<String, Bytes>,
+    registry: Registry,
 }
 
 /// Memory for lists of deleted documents.
@@ -262,7 +269,13 @@ impl Metastore {
             .weigher(|_, list: &Bytes| (list.len() + 64).min(u32::MAX as usize) as u32)
             .max_capacity(DELETES_CACHE_BYTES)
             .build();
-        Self { storage, cache: Arc::default(), deletes }
+        let registry = Registry::new(storage.clone());
+        Self { storage, cache: Arc::default(), deletes, registry }
+    }
+
+    /// What belongs to the whole cluster.
+    pub fn registry(&self) -> &Registry {
+        &self.registry
     }
 
     pub async fn create_index(&self, mut config: IndexConfig) -> Result<Arc<Manifest>> {

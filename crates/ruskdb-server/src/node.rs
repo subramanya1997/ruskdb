@@ -191,8 +191,12 @@ impl Node {
         Ok(())
     }
 
-    /// Removes from the bucket what deleted indexes have left behind.
+    /// Removes from the bucket what deleted indexes have left behind, and what
+    /// the registry no longer needs.
     pub async fn sweep(&self) -> Result<()> {
+        if let Err(error) = self.metastore.registry().purge(SWEEP_GRACE).await {
+            tracing::warn!(%error, "could not remove old versions of the registry");
+        }
         for name in self.metastore.list_names().await? {
             let removed = match self.metastore.manifest(&name, Duration::MAX).await {
                 Ok(_) => Ok(0),
