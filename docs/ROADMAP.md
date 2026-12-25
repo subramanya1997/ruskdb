@@ -168,11 +168,14 @@ Goal: filtered approximate nearest-neighbour search with a cold query in single-
 - [x] Compressed request bodies (gzip, zstd)
 - [x] `_msearch`; search and count across several indexes (lists, `*` patterns, `_all`, exclusions)
 - [x] Compressed responses (gzip, zstd)
-- [ ] Index templates, dynamic mapping, aliases
+- [x] Index templates, dynamic mapping, aliases, index expressions
+- [x] Index settings that change, blocks, open and close
+- [x] `_stats`, `_segments`, `_recovery`, `_cat`, `_cluster`, `_nodes`
+- [ ] Data streams, index lifecycles; names of indexes that start with a dot
 - [x] Run Elasticsearch's own REST test suite (`scripts/es-conformance.py`)
 - [x] Get, delete and update by id
 - [ ] What stops most of that suite's tests now: field types and mapping options that are not supported (about 1,500 of 4,751), creating an index on the first write to it (350), `_refresh` (230), ingest pipelines (190), index templates (180)
-- [ ] `X-Elastic-Product` header, which the official clients insist on
+- [x] `X-Elastic-Product` header, which the official clients insist on, with `--es-compatible-info`
 
 ## M8: Distribution
 

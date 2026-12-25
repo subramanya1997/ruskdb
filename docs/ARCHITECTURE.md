@@ -154,6 +154,64 @@ One indexer owns an index (later: a shard of an index) at a time. Ownership is
 an epoch number stored in the manifest; a stale indexer's publish fails the
 put-if-absent check, so a paused or partitioned node cannot corrupt anything.
 
+### Names, aliases and templates
+
+A request names indexes by an expression: names, patterns, `-` to leave some
+out, aliases, dates (`<logs-{now/d}>`). It is resolved once per request into
+the indexes it means and the filters that aliases put on them; the rest of the
+code only sees those. One plain name that is no alias is taken as it is, at the
+price of one lookup in memory. Patterns go over a listing of the bucket that is
+at most five seconds old; the node that creates or deletes an index lists
+again.
+
+An alias belongs to an index with a certain id, so it is gone with the index
+even if removing it from the registry fails, and does not come back with a new
+index of the same name. An alias and an index cannot be created under one name
+through the same node. Through two nodes at the same moment they can; then the
+alias wins wherever both would do, and the index can still be deleted.
+
+Templates are merged when an index is created, whether by request or by the
+first write to it, and leave no trace afterwards. What a composed template
+amounts to is checked when it is stored.
+
+The files of an index are in a folder of its name. Names may be in any script;
+all but `a-z`, digits, `-`, `_` and `.` is written as `=` and two hexadecimal
+digits, so that no two names share a folder, not even where the file system
+takes no notice of case.
+
+### What a node tells about itself
+
+`_stats`, `_segments`, `_recovery`, `_cat`, `_cluster` and `_nodes` answer in
+the shape of Elasticsearch with what is true here:
+
+- An index is one shard, and its segments are its splits. There are no
+  replicas to assign, since the bucket keeps the copies, so an index is
+  `green` whatever `number_of_replicas` says, or `red` if its manifest cannot
+  be read.
+- A node knows of no other. `_nodes`, `_cat/nodes` and `_tasks` are about the
+  node that answers, and so are counters: how many documents were written,
+  searches run or responses taken from the cache. They are kept in memory,
+  begin at zero with the node and with every new index, and have to be added up
+  over all nodes by whoever wants the total. Sizes and numbers of documents
+  come from the manifest and are the same everywhere.
+- What does not exist (heap, translog, shards on the move) is zero where
+  clients expect a number, or left out, or refused by name if somebody asks for
+  just that.
+- Waiting (`_cluster/health?wait_for_...`) waits until it is so or the time is
+  up, for at most ten minutes.
+- `/_cluster/health` without a key says that the node is up, without looking at
+  the bucket. With one it looks at every index.
+
+Settings of the cluster are accepted if they do something here
+(`action.auto_create_index`, `action.destructive_requires_name`) or are about
+moving shards, which changes nothing. `persistent` ones are in the registry.
+`transient` ones hold for the node that was asked, until it stops.
+
+Clients of Elasticsearch that insist on talking to it are told so with
+`--es-compatible-info`: `/` then gives version 9 and every response carries
+`X-Elastic-Product`. It is off by default. `version.compatible_version` is
+always there.
+
 ### Replacing documents
 
 An index holds one live document per `_id`. A commit that brings an `_id`
@@ -437,14 +495,16 @@ What makes queries fast, in rough order of payoff:
 Elasticsearch-compatible subset, grown in order of how much real client
 traffic it unlocks:
 
-- Index management: create, get, delete, mappings.
+- Index management: create, get, delete, open and close, mappings, settings,
+  blocks, aliases, templates.
 - Ingest: `_bulk`, `_doc`, `_create`, `_update` (without scripts).
 - Single documents: `_doc`, `_source`, `_mget`.
 - Search: `match`, `match_phrase`, `term`, `terms`, `range`, `bool`,
   `query_string`, `exists`; `from`/`size`, `sort`, `search_after`.
 - Aggregations: `terms`, `date_histogram`, `histogram`, `range`, metrics,
   percentiles (Tantivy's aggregation engine already speaks this JSON).
-- `_cat`, `_count`, `_msearch`.
+- `_count`, `_msearch`.
+- `_stats`, `_segments`, `_cat`, `_cluster`, `_nodes`.
 - Analysis: custom analyzers in index settings, `_analyze`, `_synonyms`.
 - Vectors: `dense_vector` mapping, `knn` search, `rrf` and linear fusion.
 

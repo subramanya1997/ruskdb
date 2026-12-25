@@ -12,9 +12,9 @@ use serde_json::Value;
 
 use self::table::{Cell, Column, Table, help};
 use super::cluster::{CLUSTER_NAME, ROLES, health_status};
-use super::options::{Params, expand, strict_flag};
+use super::options::{Params, expand, flag, strict_flag};
 use super::stats::Wanted;
-use super::{ApiResult, settings};
+use super::{ApiResult, settings, shards};
 use crate::Node;
 use crate::counters::{Count, Tally};
 
@@ -329,7 +329,13 @@ pub(super) async fn segments_of(
     headers: HeaderMap,
 ) -> ApiResult<Response> {
     let rows = async || {
-        let (found, _) = node.survey(&index, &expand(&params, Expand::DOCUMENTS)?).await?;
+        // Patterns may be asked to match closed ones, whose splits are there
+        // as well. To name one is to want what it cannot do.
+        let usual = Expand {
+            open_only: !strict_flag(&params, "allow_closed")?.unwrap_or(false),
+            ..Expand::DOCUMENTS
+        };
+        let (found, _) = node.survey(&index, &expand(&params, usual)?).await?;
         let mut rows = Vec::new();
         for manifest in &found {
             for (generation, split) in manifest.splits.iter().enumerate() {
@@ -364,7 +370,7 @@ fn time_of_day(millis: u64) -> Result<Cell> {
 /// Seconds since 1970 and the time of day.
 fn now() -> Result<[Cell; 2]> {
     let millis = now_ms();
-    Ok([(millis / 1000).into(), time_of_day(millis)?])
+    Ok([(millis / 1000).to_string().into(), time_of_day(millis)?])
 }
 
 fn port(node: &Node) -> Option<&str> {
@@ -480,7 +486,7 @@ pub(super) async fn aliases_called(
     headers: HeaderMap,
 ) -> ApiResult<Response> {
     let rows = async || {
-        let hidden = expand(&params, Expand::INDEXES)?.hidden;
+        let hidden = expand(&params, Expand::EVERYTHING)?.hidden;
         let (found, _) = node.survey("*", &Expand::EVERYTHING).await?;
         let all = node.metastore.aliases(node.config.search.manifest_staleness).await?;
         let mut rows = Vec::new();
@@ -534,6 +540,9 @@ pub(super) async fn templates_called(
     Query(params): Query<Params>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
+    if name.contains(',') {
+        return Err(Error::invalid("template name may not contain ','").into());
+    }
     let rows = async || {
         let all = node.templates().await?;
         let in_brackets = |names: &[String]| Cell::from(format!("[{}]", names.join(", ")));
@@ -687,6 +696,7 @@ const TASKS: Columns = &[
     ("node", "n", "+what the node calls itself"),
     ("version", "v", "version of RuskDB"),
     ("x_opaque_id", "x", "what the request was marked with"),
+    ("description", "desc", "more about it; nothing in this case"),
 ];
 
 pub(super) async fn tasks(
@@ -716,9 +726,14 @@ pub(super) async fn tasks(
             who.name.clone().into(),
             env!("CARGO_PKG_VERSION").into(),
             task["headers"]["X-Opaque-Id"].as_str().into(),
+            text("description"),
         ]])
     };
-    show(&params, &headers, columns(TASKS), rows).await
+    let mut columns = columns(TASKS);
+    if let Some(description) = columns.last_mut().filter(|_| flag(&params, "detailed")) {
+        description.usual = true;
+    }
+    show(&params, &headers, columns, rows).await
 }
 
 const MASTER: Columns = &[
@@ -776,6 +791,83 @@ pub(super) async fn allocation(
         ]])
     };
     show(&params, &headers, columns(ALLOCATION), rows).await
+}
+
+const RECOVERY: Columns = &[
+    ("index", "i,idx", "+the index"),
+    ("shard", "s,sh", "+always 0: there is one"),
+    ("start_time", "start", "when the index was created"),
+    ("start_time_millis", "start_millis", "the same in milliseconds since 1970"),
+    ("stop_time", "stop", "when it could be used: at once"),
+    ("stop_time_millis", "stop_millis", "the same in milliseconds since 1970"),
+    ("time", "t,ti", "+how long that took"),
+    ("type", "ty", "+empty_store for a new index, or existing_store"),
+    ("stage", "st", "+always done"),
+    ("local_retries", "lr", "+always 0"),
+    ("source_host", "shost", "+always n/a: nothing is copied from other nodes"),
+    ("source_node", "snode", "+likewise"),
+    ("target_host", "thost", "+machine of the node that answers"),
+    ("target_node", "tnode", "+what that node calls itself"),
+    ("repository", "rep", "+always n/a"),
+    ("snapshot", "snap", "+always n/a"),
+    ("files", "f", "+files that were copied before it could be used: none"),
+    ("files_recovered", "fr", "+likewise"),
+    ("files_percent", "fp", "+likewise"),
+    ("files_total", "tf", "+likewise"),
+    ("bytes", "b", "+likewise in bytes"),
+    ("bytes_recovered", "br", "+likewise"),
+    ("bytes_percent", "bp", "+likewise"),
+    ("bytes_total", "tb", "+likewise"),
+    ("translog_ops", "to", "+always 0: there is no log to repeat"),
+    ("translog_ops_recovered", "tor", "+always 0"),
+    ("translog_ops_percent", "top", "+always 100%"),
+];
+
+pub(super) async fn recovery(
+    node: State<Node>,
+    params: Query<Params>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    recovery_of(node, Path("_all".into()), params, headers).await
+}
+
+pub(super) async fn recovery_of(
+    State(node): State<Node>,
+    Path(index): Path<String>,
+    Query(params): Query<Params>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    let rows = async || {
+        let row = |(name, shard): (String, Value)| {
+            let moment = |member: &str| -> Result<[Cell; 2]> {
+                let millis = shard[member].as_u64().unwrap_or(0);
+                Ok([settings::date_text(millis)?.into(), millis.into()])
+            };
+            let mut row: Vec<Cell> = vec![name.into(), 0u64.into()];
+            row.extend(moment("start_time_in_millis")?);
+            row.extend(moment("stop_time_in_millis")?);
+            row.push(Cell::Millis(shard["total_time_in_millis"].as_u64().unwrap_or(0)));
+            row.push(shard["type"].as_str().map(str::to_ascii_lowercase).into());
+            row.push("done".into());
+            row.push(shard["local_retries"].as_u64().into());
+            row.extend(
+                ["n/a", "n/a", &node.identity.host, &node.identity.name, "n/a", "n/a"].map(Cell::from),
+            );
+            let (files, size) = (&shard["index"]["files"], &shard["index"]["size"]);
+            for member in ["total", "recovered", "percent", "total"] {
+                row.push(files[member].as_u64().map(Cell::Number).unwrap_or(files[member].as_str().into()));
+            }
+            for member in ["total_in_bytes", "recovered_in_bytes", "percent", "total_in_bytes"] {
+                row.push(size[member].as_u64().map(Cell::Size).unwrap_or(size[member].as_str().into()));
+            }
+            let log = &shard["translog"];
+            row.extend([log["total"].as_u64().into(), log["recovered"].as_u64().into()]);
+            row.push(log["percent"].as_str().into());
+            Ok(row)
+        };
+        shards::recoveries(&node, &index, &params).await?.into_iter().map(row).collect()
+    };
+    show(&params, &headers, columns(RECOVERY), rows).await
 }
 
 /// Tables of things there are none of.
@@ -852,7 +944,7 @@ pub(super) async fn plugins(Query(params): Query<Params>, headers: HeaderMap) ->
 pub(super) async fn list() -> Response {
     const TABLES: &str = "/_cat/aliases\n/_cat/aliases/{alias}\n/_cat/allocation\n/_cat/component_templates\n\
         /_cat/count\n/_cat/count/{index}\n/_cat/fielddata\n/_cat/health\n/_cat/indices\n/_cat/indices/{index}\n\
-        /_cat/master\n/_cat/nodeattrs\n/_cat/nodes\n/_cat/pending_tasks\n/_cat/plugins\n/_cat/segments\n\
+        /_cat/master\n/_cat/nodeattrs\n/_cat/nodes\n/_cat/pending_tasks\n/_cat/plugins\n/_cat/recovery\n/_cat/recovery/{index}\n/_cat/segments\n\
         /_cat/segments/{index}\n/_cat/shards\n/_cat/shards/{index}\n/_cat/tasks\n/_cat/templates\n/_cat/templates/{name}\n";
     ([(header::CONTENT_TYPE, "text/plain; charset=UTF-8")], TABLES).into_response()
 }

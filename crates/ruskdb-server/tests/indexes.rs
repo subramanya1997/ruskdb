@@ -1037,3 +1037,29 @@ async fn strangers_learn_nothing_from_probes() {
     }
     assert_eq!(ask("/_cluster/health", Some(key)).await.1["active_shards"], 0);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn small_print() {
+    let api = Api::new();
+    // Routing for one purpose counts wherever it stands.
+    for (alias, body) in
+        [("a", r#"{"routing":"r","index_routing":"i"}"#), ("b", r#"{"index_routing":"i","routing":"r"}"#)]
+    {
+        api.call("PUT", "/x", Value::Null).await;
+        let (status, answer) = api.text("PUT", &format!("/x/_alias/{alias}"), body).await;
+        assert_eq!(status, 200, "{answer}");
+        let known = api.get(&format!("/_alias/{alias}")).await;
+        assert_eq!(known["x"]["aliases"][alias], json!({ "index_routing": "i", "search_routing": "r" }));
+    }
+    // Something has to be there after all.
+    let path = "/nope/_mapping?ignore_unavailable=true";
+    assert_eq!(api.get(path).await, json!({}));
+    assert_eq!(api.refused("GET", &format!("{path}&allow_no_indices=false"), Value::Null).await.0, 404);
+    for setting in ["soft_deletes.enabled", "translog.retention.age"] {
+        let body = json!({ "settings": { "index": { setting: "false" } } });
+        assert_eq!(api.refused("PUT", "/y", body).await.0, 400, "{setting}");
+    }
+    let recovery = api.get("/x/_recovery?human").await;
+    assert!(recovery["x"]["shards"][0]["start_time"].as_str().unwrap().starts_with("20"), "{recovery}");
+    assert_eq!(api.get("/_recovery?active_only").await, json!({}));
+}

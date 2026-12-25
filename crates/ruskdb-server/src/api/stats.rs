@@ -10,7 +10,7 @@ use serde_json::{Map, Value, json};
 
 use super::ApiResult;
 use super::maintain::shards;
-use super::options::{Params, expand, flag, strict_flag};
+use super::options::{Params, expand, flag, strict_flag, unrecognized};
 use crate::Node;
 use crate::counters::{Count, Group, Tally};
 use crate::units::add_readable;
@@ -96,8 +96,8 @@ impl Wanted {
             }
         }
         if !unknown.is_empty() {
-            let (what, names) = (if unknown.len() > 1 { "metrics" } else { "metric" }, unknown.join("], ["));
-            return Err(Error::invalid(format!("request [{path}] contains unrecognized {what}: [{names}]")));
+            let known = METRICS.iter().map(|(name, _)| *name);
+            return Err(unrecognized(path, "metric", &unknown, known));
         }
         Ok(wanted)
     }
@@ -129,9 +129,7 @@ impl Wanted {
             return Ok(self);
         }
         unknown.sort_unstable();
-        let what = if unknown.len() > 1 { "parameters" } else { "parameter" };
-        let names = unknown.join("], [");
-        Err(Error::invalid(format!("request [{path}] contains unrecognized {what}: [{names}]")))
+        Err(unrecognized(path, "parameter", &unknown, known.iter().copied()))
     }
 
     /// The statistics as they are returned.

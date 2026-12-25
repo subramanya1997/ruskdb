@@ -13,7 +13,7 @@ use ruskdb_metastore::{Expand, now_ms};
 use serde_json::{Map, Value, json};
 
 use super::cluster::{CLUSTER_NAME, ROLES};
-use super::options::{Params, flag};
+use super::options::{Params, flag, unrecognized};
 use super::settings::nest;
 use super::stats::Wanted;
 use super::{ApiResult, MAX_BODY_BYTES};
@@ -285,11 +285,12 @@ async fn show_stats(
         return Err(Error::invalid(reason).into());
     }
     if let Some(name) = names.iter().find(|name| !matches!(**name, "_all" | "indices" | "os")) {
-        let reason = match NOT_COUNTED.contains(name) {
-            true => format!("the metric [{name}] is not supported: nodes have nothing to tell about it"),
-            false => format!("request [{path}] contains unrecognized metric: [{name}]"),
-        };
-        return Err(Error::invalid(reason).into());
+        if NOT_COUNTED.contains(name) {
+            let reason = format!("the metric [{name}] is not supported: nodes have nothing to tell about it");
+            return Err(Error::invalid(reason).into());
+        }
+        let known = ["indices", "os"].into_iter().chain(NOT_COUNTED.iter().copied());
+        return Err(unrecognized(path, "metric", &[name], known).into());
     }
     let indices = all || names.contains(&"indices");
     if let Some(metrics) = of_indexes.filter(|_| !indices) {

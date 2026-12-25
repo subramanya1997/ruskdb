@@ -208,6 +208,8 @@ fn tables() -> Router<Node> {
         .route("/_cat/nodes", get(cat::nodes))
         .route("/_cat/pending_tasks", get(cat::pending_tasks))
         .route("/_cat/plugins", get(cat::plugins))
+        .route("/_cat/recovery", get(cat::recovery))
+        .route("/_cat/recovery/{index}", get(cat::recovery_of))
         .route("/_cat/segments", get(cat::segments))
         .route("/_cat/segments/{index}", get(cat::segments_of))
         .route("/_cat/shards", get(cat::shards))

@@ -228,6 +228,15 @@ pub(crate) fn apply(config: &mut IndexConfig, settings: &Value) -> Result<()> {
             name if is_among(NOT_YET, name) && text != "false" => {
                 return Err(Error::invalid(format!("setting [index.{name}] is not supported yet")));
             }
+            "soft_deletes.enabled" if text == "false" => {
+                return Err(Error::invalid(format!(
+                    "setting [index.{name}] can only be true: what is deleted is marked, and removed later"
+                )));
+            }
+            name if name.starts_with("translog.retention.") => {
+                let why = "there is no log that would be kept";
+                return Err(Error::invalid(format!("setting [index.{name}] is not supported: {why}")));
+            }
             "number_of_shards" if text.parse::<u32>().is_ok_and(|n| n > 1024) => {
                 return Err(Error::invalid(format!(
                     "Failed to parse value [{text}] for setting [index.number_of_shards] must be <= 1024"
