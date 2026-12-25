@@ -571,6 +571,24 @@ async fn queries_are_looked_at_without_running_them() {
     let explained = answer["explanation"]["value"].as_f64().unwrap();
     assert!(answer["matched"] == true && (explained - score).abs() < 1e-6, "{answer}");
     assert!(answer["explanation"]["description"].as_str().unwrap().contains("t:fox"), "{answer}");
+    for (share, expected) in [(1.0, "sum of:"), (0.0, "max of:"), (0.5, "max plus a share of the others of:")]
+    {
+        let clauses = json!([{ "match": { "t": "fox" } }, { "match": { "t": "quick" } }]);
+        let best = query(json!({ "dis_max": { "queries": clauses, "tie_breaker": share } }));
+        let told = api.ok("POST", "/a/_explain/0", best).await;
+        assert_eq!(told["explanation"]["description"], expected);
+    }
+    // The score is told to be what its parts make, in the words clients know.
+    for (boost, times) in [(1.0, 2.2), (2.0, 4.4)] {
+        let boosted = query(json!({ "match": { "t": { "query": "fox", "boost": boost } } }));
+        let told = api.ok("POST", "/a/_explain/0", boosted).await["explanation"].clone();
+        assert_eq!(told["description"], "weight(t:fox in 0) [PerFieldSimilarity], result of:");
+        let made = &told["details"][0];
+        assert_eq!(made["description"], "score(freq=1.0), computed as boost * idf * tf from:");
+        let [boost, idf, tf] = [0, 1, 2].map(|at| made["details"][at]["value"].as_f64().unwrap());
+        assert_eq!(boost, times);
+        assert!((boost * idf * tf - told["value"].as_f64().unwrap()).abs() < 1e-6, "{told}");
+    }
     assert_eq!(answer.get("get"), None);
     let answer = api.ok("GET", "/a/_explain/0?q=fox&df=t&_source=n", Value::Null).await;
     assert_eq!(answer["get"]["_source"], json!({ "n": 1 }));
