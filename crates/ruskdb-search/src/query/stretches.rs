@@ -55,6 +55,8 @@ pub(super) enum Needs {
 /// Finds stretches in one segment.
 pub(super) enum Finder {
     Words(Words),
+    /// These, whatever the document.
+    Here(Vec<Stretch>),
     Parts(Needs, Vec<Finder>, Combine),
 }
 
@@ -71,6 +73,7 @@ impl Finder {
     pub fn seek_to(&mut self, target: DocId) -> DocId {
         match self {
             Self::Words(words) => words.seek_to(target),
+            Self::Here(_) => target,
             Self::Parts(Needs::All, parts, _) => seek_all(parts, target, Self::seek_to),
             Self::Parts(Needs::Any, parts, _) => {
                 parts.iter_mut().map(|part| part.seek_to(target)).min().unwrap_or(TERMINATED)
@@ -84,6 +87,7 @@ impl Finder {
     pub fn size(&self) -> u32 {
         match self {
             Self::Words(words) => words.size(),
+            Self::Here(_) => 1,
             Self::Parts(Needs::All, parts, _) => parts.iter().map(Self::size).min().unwrap_or(0),
             Self::Parts(Needs::Any, parts, _) => {
                 parts.iter().fold(0, |sum, part| sum.saturating_add(part.size()))
@@ -104,6 +108,7 @@ impl Finder {
                 let stretch = |start| Stretch::new(start, start + 1);
                 return positions.into_iter().map(stretch).collect();
             }
+            Self::Here(found) => return found.clone(),
             Self::Parts(needs, parts, combine) => (*needs, parts, combine),
         };
         let mut found = Vec::with_capacity(parts.len());

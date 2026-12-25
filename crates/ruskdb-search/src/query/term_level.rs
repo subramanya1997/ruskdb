@@ -20,6 +20,7 @@ use super::options::{
     unreadable,
 };
 use super::pattern::Rewrite;
+use super::positions::Wanted;
 use super::ranges::Relation;
 use super::regexp::{self, Flags};
 use super::{Building, QueryBuilder, dates};
@@ -222,7 +223,7 @@ impl Building<'_> {
         match self.index.field(name) {
             Err(Error::Problem(problem)) if problem.kind == super::UNMAPPED => Ok(Box::new(EmptyQuery)),
             Err(error) => Err(error),
-            Ok(_) => make(),
+            Ok(_) => Ok(self.on(name, || None, make()?)),
         }
     }
 
@@ -336,7 +337,21 @@ impl Building<'_> {
             };
             Ok(term.map(|term| if inclusive { Bound::Included(term) } else { Bound::Excluded(term) }))
         };
-        Ok(match (bound(lower, false)?, bound(upper, true)?) {
+        // A range does not tell which words are in it.
+        let words = || {
+            let word = |value: &Value| {
+                let term = self.index.term(name, value).ok().flatten();
+                term.and_then(|term| term.value().as_str().map(str::to_string)).unwrap_or_default()
+            };
+            let (lower, upper) = (lower.map(word), upper.map(word));
+            matches!(field_type, FieldType::Text | FieldType::Keyword).then_some(Wanted::Between {
+                field,
+                lower,
+                upper,
+                most: usize::MAX,
+            })
+        };
+        let query = match (bound(lower, false)?, bound(upper, true)?) {
             (Some(Bound::Unbounded), Some(Bound::Unbounded)) => self.index.exists(name)?,
             // The column has whole texts, and words are asked for.
             (Some(lower), Some(upper))
@@ -346,7 +361,8 @@ impl Building<'_> {
             }
             (Some(lower), Some(upper)) => self.index.unweighed(Box::new(RangeQuery::new(lower, upper))),
             _ => Box::new(EmptyQuery),
-        })
+        };
+        Ok(self.on(name, words, query))
     }
 
     pub(super) fn range(&self, body: &Value) -> Result<Box<dyn Query>> {
