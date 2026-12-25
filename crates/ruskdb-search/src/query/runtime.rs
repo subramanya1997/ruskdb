@@ -6,6 +6,7 @@ use std::ops::Bound;
 use std::sync::Arc;
 
 use ruskdb_common::{Error, FieldType, Problem, Result};
+use ruskdb_geo::Area;
 use ruskdb_split::Scalar;
 use serde_json::Value;
 use tantivy::query::{EmptyQuery, EnableScoring, Explanation, Query, Weight};
@@ -37,6 +38,7 @@ enum Test {
     OneOf(Vec<Scalar>),
     Like(Arc<Matcher>),
     Near(Near),
+    In(Box<Area>),
 }
 
 impl Test {
@@ -57,6 +59,7 @@ impl Test {
             }
             (Test::Like(matcher), Scalar::Text(text)) => matcher.matches(text),
             (Test::Near(near), Scalar::Text(text)) => near.takes(text),
+            (Test::In(area), Scalar::Point(point)) => area.has(point.held()),
             _ => false,
         }
     }
@@ -83,7 +86,7 @@ impl RuntimeQuery {
             return None;
         }
         Some(match &*self.test {
-            Test::Anything => return None,
+            Test::Anything | Test::In(_) => return None,
             Test::OneOf(all) => {
                 Wanted::These(all.iter().map(|one| Term::from_field_text(field, &word(one))).collect())
             }
@@ -283,13 +286,20 @@ impl Building<'_> {
             FieldType::Double => "Double",
             FieldType::Boolean => "Boolean",
             FieldType::Ip => "Ip",
+            FieldType::Point => "GeoPoint",
             _ => "Long",
         };
-        RuntimeQuery::boxed(field, Test::Anything, format!("{kind}ScriptFieldExistsQuery"))
+        // Even points that are not on the earth.
+        RuntimeQuery::boxed(field.unrounded(), Test::Anything, format!("{kind}ScriptFieldExistsQuery"))
     }
 
     pub(super) fn computed_like(&self, field: Computed, matcher: Matcher, words: String) -> Box<dyn Query> {
         RuntimeQuery::boxed(field, Test::Like(matcher.into()), words)
+    }
+
+    /// Documents with a point in an area.
+    pub(super) fn computed_in(&self, field: Computed, area: Area) -> Box<dyn Query> {
+        RuntimeQuery::boxed(field, Test::In(area.into()), "GeoPointScriptFieldGeoShapeQuery".into())
     }
 
     pub(super) fn computed_near(&self, field: Computed, word: String, reach: Reach) -> Box<dyn Query> {
