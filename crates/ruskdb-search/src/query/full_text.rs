@@ -392,7 +392,7 @@ impl Building<'_> {
             Some(analyzer) => analyzer.expansion(),
             None => self.index.mapper.search_expansion(name),
         };
-        let shingled = self.index.shingles(name);
+        let shingled = self.shingles(name);
         let typed_shingles = Made::of(search_expansion).filter(|_| !self.index.is_old());
         // Words have to be the whole value where only that is known.
         if !self.index.is_old() && !self.index.in_dictionary(name)? {
@@ -572,7 +572,7 @@ impl Building<'_> {
             _ => self.index.mapper.search_expansion(name),
         };
         let text = scalar_text(value)?;
-        let shingled = self.index.shingles(name);
+        let shingled = self.shingles(name);
         if let Some(how) = Shingling::between(shingled, Made::of(expansion)) {
             let phrase = self.phrase_of_shingles(name, &text, (slop, begun), analyzer, how)?;
             return Ok(phrase.unwrap_or_else(|| self.nothing_typed(all_if_empty)));

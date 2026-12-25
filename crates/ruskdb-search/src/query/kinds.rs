@@ -128,6 +128,18 @@ impl QueryBuilder {
 }
 
 impl Building<'_> {
+    /// The shingles that a field's documents have. How many words there are is
+    /// only known for sure from what splits say of each other if the lengths
+    /// of the documents are not recorded.
+    pub(super) fn shingles(&self, name: &str) -> Option<Made> {
+        let made = self.index.shingles(name)?;
+        let field = self.index.field(name).ok()?.0;
+        if !self.index.mapper.schema().get_field_entry(field).has_fieldnorms() {
+            self.splits().need();
+        }
+        Some(made)
+    }
+
     /// Refuses a clause on a field that nothing can be looked up in.
     pub(super) fn searchable(&self, name: &str, clause: &str) -> Result<()> {
         let features = self.index.mapper().feature_field(name).map(|field| field.options.kind);
@@ -196,7 +208,7 @@ impl Building<'_> {
         if text.split(' ').any(|word| word == FILLER) {
             return Err(not_yet(format!("a shingle of the field [{name}] with a dropped word")));
         }
-        let Some(made) = self.index.shingles(name) else { return Ok(Box::new(EmptyQuery)) };
+        let Some(made) = self.shingles(name) else { return Ok(Box::new(EmptyQuery)) };
         let place = Start::written(field, text, made);
         self.count(place.words.len())?;
         self.found_shingles(name, field, Some(made), vec![place], 0)
@@ -290,7 +302,7 @@ impl Building<'_> {
     /// A query for single words of a field, whose documents are longer for
     /// their shingles.
     pub(super) fn beside_shingles(&self, name: &str, field: Field, query: Box<dyn Query>) -> Box<dyn Query> {
-        match self.index.shingles(name) {
+        match self.shingles(name) {
             Some(made) => ShingledQuery::boxed(field, made.sizes, query, self.splits()),
             None => query,
         }

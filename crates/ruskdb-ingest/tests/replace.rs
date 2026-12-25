@@ -658,10 +658,11 @@ async fn shingles_of_replaced_documents_are_forgotten() {
             _ => doc(i, json!(["big red apple", "red apple"])),
         })
         .collect();
-    let first: Vec<Value> =
-        (0..30).map(|i| doc(i, json!(["red", "apple tree", "pear"].repeat(1 + i)))).collect();
+    // Ten of them stay, so that a merge has to tell them from the others.
+    let first = (0..30).map(|i| doc(i, json!(["red", "apple tree", "pear"].repeat(1 + i))));
+    let first: Vec<Value> = first.chain(last[30..].iter().cloned()).collect();
     let mut found = Vec::new();
-    for history in [&[&last[..]][..], &[&first, &last[..15], &last[15..]]] {
+    for history in [&[&last[..]][..], &[&first, &last[..15], &last[15..30]]] {
         let cluster = TestCluster::with(Default::default(), |c| c.compaction = Some(MergePolicy::default()));
         cluster.create_index(serde_json::from_value(config.clone()).unwrap()).await;
         for docs in history {
