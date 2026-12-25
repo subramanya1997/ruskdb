@@ -197,6 +197,10 @@ impl Reading {
             if !value.is_null() {
                 // What leaves out a day leaves out all of it.
                 *end = Some((self.end(value, included == is_upper)?, included));
+            } else if !included {
+                // More than the least there is.
+                let all = self.everything();
+                *end = Some((if is_upper { all.to } else { all.from }, false));
             }
         }
         self.between(from, to).ok_or_else(|| {
@@ -223,7 +227,7 @@ impl Reading {
     /// The same as text, as fields that are stored give it back.
     pub fn show_stored(&self, value: &Value) -> Result<String, String> {
         let span = self.span(value)?;
-        let has = |name: &str| value.get(name).is_some_and(|end| !end.is_null());
+        let has = |name: &str| value.get(name).is_some();
         let (from, to) = (has("gt"), has("lt"));
         // As they were before the ends that are left out were taken off.
         let from_at = if from { self.next_to(span.from, false) } else { None }.unwrap_or(span.from);
@@ -296,6 +300,8 @@ mod tests {
             ("integer_range", json!({ "gt": 1, "lt": 5 }), json!({ "gte": 2, "lte": 4 })),
             ("integer_range", json!({ "gte": "1.9", "lte": null }), json!({ "gte": 1, "lte": null })),
             ("integer_range", json!({}), json!({ "gte": null, "lte": null })),
+            ("long_range", json!({ "gt": null, "lte": 5 }), json!({ "gte": i64::MIN + 1, "lte": 5 })),
+            ("ip_range", json!({ "gt": null, "lte": "::5" }), json!({ "gte": "::1", "lte": "::5" })),
             (
                 "long_range",
                 json!({ "gt": 9007199254740993_i64 }),
