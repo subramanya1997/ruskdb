@@ -175,6 +175,22 @@ impl Shingles {
         Self { field, made, places, slop }
     }
 
+    /// The runs of words of which any is enough, with how far into a run
+    /// each word is, and how loose they may be.
+    pub fn runs(&self) -> (Vec<Vec<(usize, &Wanted)>>, u32) {
+        fn run(words: &[(usize, Wanted)]) -> impl Iterator<Item = (usize, &Wanted)> {
+            words.iter().map(|(at, word)| (*at, word))
+        }
+        if let [only] = &self.places[..] {
+            return (only.shingles().map(|words| run(words).collect()).collect(), 0);
+        }
+        let mut words = BTreeMap::new();
+        for place in &self.places {
+            words.extend(run(&place.words).map(|(at, word)| (place.at + at, word)));
+        }
+        (vec![words.into_iter().collect()], self.slop)
+    }
+
     /// In how many documents each of the ways to write a shingle is, for the
     /// first of them.
     fn held(
