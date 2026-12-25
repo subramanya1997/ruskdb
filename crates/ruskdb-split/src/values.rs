@@ -49,7 +49,6 @@ pub enum Scalar {
     Double(f64),
     Boolean(bool),
     /// Nanoseconds since the epoch.
-    /// Nanoseconds since the epoch.
     Date(i128),
     Ip(Ipv6Addr),
     Binary(Vec<u8>),

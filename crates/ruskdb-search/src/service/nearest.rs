@@ -17,6 +17,7 @@ use tantivy::query::Query;
 
 use super::failures::Stop;
 use super::gather::overlaps;
+use super::lookups::{self, Taken};
 use super::{Moment, OpenSplit, Part, QueryContext, Scope, SearchService, join_err};
 use crate::describe::Described;
 use crate::features::{Ask, Tally};
@@ -38,9 +39,7 @@ const REMOTE_UNIT: usize = 4 << 20;
 const REMOTE_UNITS: usize = 8;
 /// Documents one search may ask to be found, however many there are.
 const MAX_FOUND: usize = 1_000_000;
-/// Vectors a request may take from documents.
-const MAX_LOOKUPS: usize = 100;
-/// The type of the error if one is not there.
+/// The type of the error if what is to be looked up is not there.
 pub(super) const LOOKUP_FAILED: &str = "status_exception";
 
 /// What the `knn` sections of a request have found in one index.
@@ -412,7 +411,9 @@ impl SearchService {
                 let ctx = &self.context(&part.manifest)?;
                 let (scripts, mishap) = (scripts.clone(), Mishap::with_deadline(deadline));
                 let _work = Abandoned(mishap.clone());
-                let occasion = &Occasion { now, scripts, mishap, ..Occasion::default() };
+                let filters = knn.filter.iter().chain(part.filter.as_deref());
+                let other_names = self.other_names(&part.manifest, filters).await?;
+                let occasion = &Occasion { now, scripts, mishap, other_names, ..Occasion::default() };
                 Hunt { service: self, part, ctx, occasion, size: request.nearest_size() }
                     .nearest(knn, k)
                     .await
@@ -454,53 +455,55 @@ impl SearchService {
         Ok(out)
     }
 
-    /// The request with the vectors in place that it wants to be taken from
-    /// documents, if there are any such.
+    /// The request with the vectors and terms in place that it wants to be
+    /// taken from documents, if there are any such.
     pub(super) async fn looked_up(
         &self,
         request: &SearchRequest,
         expand: Expand,
     ) -> Result<Option<SearchRequest>> {
-        let asks = |dsl: &Option<Value>| dsl.as_ref().is_some_and(knn::asks_lookup);
+        let asks = |dsl: &Option<Value>| dsl.as_ref().is_some_and(lookups::asks);
         let in_sections = request
             .knn
             .iter()
-            .any(|knn| matches!(knn.vector, Given::Lookup(_)) || knn.filter.iter().any(knn::asks_lookup));
-        let in_rescore = request.rescore.iter().filter_map(Rescore::query).any(knn::asks_lookup);
-        if !in_sections && !in_rescore && !asks(&request.query) && !asks(&request.post_filter) {
+            .any(|knn| matches!(knn.vector, Given::Lookup(_)) || knn.filter.iter().any(lookups::asks));
+        let in_rescore = request.rescore.iter().filter_map(Rescore::query).any(lookups::asks);
+        let in_query = asks(&request.query) || asks(&request.post_filter) || asks(&request.aggs);
+        if !in_sections && !in_rescore && !in_query {
             return Ok(None);
         }
         let mut request = request.clone();
-        let mut left = MAX_LOOKUPS;
+        let mut taken = Taken::nothing();
         for knn in &mut request.knn {
             if let Given::Lookup(lookup) = &knn.vector {
-                knn.vector = Given::Vector(self.look_up(lookup, expand, &mut left).await?);
+                knn.vector = Given::Vector(self.look_up(lookup, expand, &mut taken).await?);
             }
         }
         let filters = request.knn.iter_mut().flat_map(|knn| &mut knn.filter);
-        let queries = request.query.iter_mut().chain(&mut request.post_filter);
+        let queries = request.query.iter_mut().chain(&mut request.post_filter).chain(&mut request.aggs);
         let passes = request.rescore.iter_mut().filter_map(Rescore::query_mut);
         for dsl in filters.chain(queries).chain(passes) {
-            self.fill_in(dsl, expand, &mut left).await?;
+            self.fill_in(dsl, expand, &mut taken).await?;
         }
         Ok(Some(request))
     }
 
     /// The same for the body a request was read from.
     pub(super) async fn body_looked_up(&self, body: &Value, expand: Expand) -> Result<Option<Value>> {
-        if !knn::asks_lookup(body) {
+        if !lookups::asks(body) {
             return Ok(None);
         }
         let mut body = body.clone();
-        self.fill_in(&mut body, expand, &mut MAX_LOOKUPS.clone()).await?;
+        self.fill_in(&mut body, expand, &mut Taken::nothing()).await?;
         Ok(Some(body))
     }
 
-    async fn fill_in(&self, dsl: &mut Value, expand: Expand, left: &mut usize) -> Result<()> {
+    async fn fill_in(&self, dsl: &mut Value, expand: Expand, taken: &mut Taken) -> Result<()> {
+        self.fill_terms(dsl, expand, taken).await?;
         // One may be in the filter of another.
         while knn::asks_lookup(dsl) {
             for (clause, lookup) in knn::lookups(dsl)? {
-                let vector = self.look_up(&lookup, expand, left).await?;
+                let vector = self.look_up(&lookup, expand, taken).await?;
                 clause.remove("query_vector_builder");
                 clause.insert("query_vector".into(), vector);
             }
@@ -521,10 +524,8 @@ impl SearchService {
 
     /// The vector a document has in a field, whether or not its source has
     /// it.
-    async fn look_up(&self, lookup: &Lookup, expand: Expand, left: &mut usize) -> Result<Value> {
-        *left = left.checked_sub(1).ok_or_else(|| {
-            Error::invalid(format!("more than {MAX_LOOKUPS} vectors are to be taken from documents"))
-        })?;
+    async fn look_up(&self, lookup: &Lookup, expand: Expand, taken: &mut Taken) -> Result<Value> {
+        taken.one_more()?;
         let Lookup { index, id, path, .. } = lookup;
         let missing = |what: String| {
             let reason = format!("{what} for lookup query vector builder.");
@@ -532,9 +533,8 @@ impl SearchService {
         };
         // An alias may hide the document, so it is looked for by the name
         // that was given, if that stands for one index only.
-        let targets = self.resolve(Scope { expression: index, expand }).await?;
-        let one = if let [only] = &targets[..] { &only.index } else { index };
-        let hit = self.with_column(one.clone(), Lookup::clone(lookup), expand).await?;
+        let one = self.only_index(index, expand).await?;
+        let hit = self.with_column(one, Lookup::clone(lookup), expand).await?;
         let hit =
             hit.ok_or_else(|| missing(format!("Document with id [{id}] not found in index [{index}]")))?;
         match hit.fields.get(path).and_then(|values| values.get(0)) {

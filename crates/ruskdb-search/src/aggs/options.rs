@@ -120,10 +120,6 @@ impl<'a> Options<'a> {
         self.get(key)
     }
 
-    pub fn has(&self, key: &'static str) -> bool {
-        self.get(key).is_some()
-    }
-
     fn wrong_type(&self, key: &str, value: &Value) -> Error {
         let reason = format!("[{}] {key} doesn't support values of type: {}", self.kind, token(value));
         Problem::bad("x_content_parse_exception", reason).into()
@@ -246,6 +242,7 @@ impl<'a> Options<'a> {
         }
     }
 
+    /// The script under `key`.
     pub fn script(&self, key: &'static str) -> Result<Option<Asked>> {
         self.known.borrow_mut().push(key);
         let script = self.map.get(key).map(|script| Asked::read_field(self.kind, key, script));

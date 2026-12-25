@@ -116,11 +116,17 @@ struct ServeArgs {
     log_format: LogFormat,
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    match Cli::parse().command {
-        Command::Serve(args) => serve(args).await,
-    }
+/// How long calculations that nobody waits for may keep the program from
+/// ending.
+const LAST_WORK: Duration = Duration::from_secs(5);
+
+fn main() -> anyhow::Result<()> {
+    let Command::Serve(args) = Cli::parse().command;
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    let ended = runtime.block_on(serve(args));
+    // What was acknowledged is in the bucket by now.
+    runtime.shutdown_timeout(LAST_WORK);
+    ended
 }
 
 async fn serve(args: ServeArgs) -> anyhow::Result<()> {
