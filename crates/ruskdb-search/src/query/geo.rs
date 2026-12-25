@@ -157,8 +157,7 @@ impl Building<'_> {
             Some(_) => return Err(unsupported("geo_distance", "distance")),
         };
         let metres = metres.ok_or_else(|| illegal("distance must be a number"))?;
-        // Written so that it holds for what is not a number.
-        if !(metres > 0.0) {
+        if metres.is_nan() || metres <= 0.0 {
             return Err(illegal("distance must be greater than zero"));
         }
         // Near the ground both ways to measure come to the same, and this
