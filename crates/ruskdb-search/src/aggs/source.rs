@@ -78,6 +78,17 @@ pub(crate) struct Shape {
     pub limits: Limits,
     /// Of those that return documents.
     pub ranking: Option<std::sync::Arc<Ranking>>,
+    /// Of those with several fields.
+    pub parts: Vec<Shape>,
+}
+
+impl Shape {
+    /// For values of several fields together.
+    pub fn of_parts(parts: Vec<Shape>) -> Self {
+        // There are none if any field has none.
+        let held = parts.iter().all(|part| part.held.is_some()).then_some(Held::Word);
+        Self { held, parts, ..Self::default() }
+    }
 }
 
 fn default_date_format(kind: Option<Kind>) -> &'static str {
@@ -136,7 +147,7 @@ impl Source {
             missing,
             format: options.text("format")?.map(str::to_owned),
             zone,
-            kind: options.text("value_type")?.map(str::to_owned),
+            kind: value_type(options)?,
         })
     }
 
@@ -215,6 +226,20 @@ impl Source {
                 "Field [{name}] of type [{type_name}] is not supported for aggregation [{agg}]"
             )));
         }
+        if let Some(shown) = self.kind.as_deref().and_then(shown_value_type) {
+            let fits = match shown {
+                "string" => held == Held::Word,
+                "date" => held.is_date(),
+                "ip" => held == Held::Address,
+                "boolean" => held == Held::Boolean,
+                _ => held.is_number(),
+            };
+            if !fits {
+                return Err(refused(format!(
+                    "Field type [{type_name}] is incompatible with specified value_type [{shown}]"
+                )));
+            }
+        }
         let no_custom = |what: &str| {
             refused(format!("Field [{name}] of type [{type_name}] does not support custom {what}"))
         };
@@ -242,9 +267,9 @@ impl Source {
             (Some("date"), _) | (None, Accepts::Dates) => Held::Date,
             (Some("boolean"), _) => Held::Boolean,
             (Some("ip"), _) | (None, Accepts::Addresses) => Held::Address,
-            (Some("long" | "integer" | "short" | "byte" | "number" | "numeric"), _) => Held::Long,
             (Some("double" | "float"), _) | (None, Accepts::Numbers | Accepts::Quantities) => Held::Double,
-            _ => Held::Word,
+            (Some("string"), _) | (None, _) => Held::Word,
+            (Some(_), _) => Held::Long,
         };
         let format = match (held, &self.format) {
             (Held::Date, pattern) => {
@@ -276,6 +301,28 @@ impl Source {
             Some(raw) => Ok((Some(Filler::Raw(raw)), held)),
             None => Ok((Held::Double.raw(number).map(Filler::Raw), Held::Double)),
         }
+    }
+}
+
+/// What `value_type` calls the kinds of values, and how errors show them.
+const VALUE_TYPES: &[(&[&str], &str)] = &[
+    (&["string"], "string"),
+    (&["long", "integer", "short", "byte", "number", "numeric"], "byte|short|integer|long"),
+    (&["double", "float"], "float|double"),
+    (&["date"], "date"),
+    (&["ip"], "ip"),
+    (&["boolean"], "boolean"),
+];
+
+fn shown_value_type(name: &str) -> Option<&'static str> {
+    VALUE_TYPES.iter().find(|(names, _)| names.contains(&name)).map(|(_, shown)| *shown)
+}
+
+pub(crate) fn value_type(options: &Options<'_>) -> Result<Option<String>> {
+    let Some(name) = options.text("value_type")? else { return Ok(None) };
+    match shown_value_type(name) {
+        Some(_) => Ok(Some(name.to_owned())),
+        None => Err(options.failed("value_type", refused(format!("Unknown value type [{name}]")))),
     }
 }
 

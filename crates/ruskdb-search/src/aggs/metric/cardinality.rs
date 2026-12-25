@@ -50,6 +50,10 @@ impl Cardinality {
 }
 
 impl Aggregation for Cardinality {
+    fn fields(&self) -> usize {
+        0
+    }
+
     fn bind(&self, binding: &Binding<'_>, _: &Agg) -> Result<Box<dyn Bound>> {
         let values = self.source.bind(binding, Accepts::Anything, "cardinality")?;
         Ok(Box::new(BoundCardinality { values, precision: self.precision }))

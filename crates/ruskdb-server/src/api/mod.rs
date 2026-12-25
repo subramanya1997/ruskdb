@@ -24,11 +24,13 @@ mod msearch;
 mod nodes;
 mod options;
 mod queries;
+mod rank_eval;
 mod resize;
 mod resolve;
 mod rollover;
 mod scripts;
 mod search;
+mod search_templates;
 mod setting_rules;
 pub(crate) mod settings;
 mod shape;
@@ -38,6 +40,7 @@ mod tasks;
 mod templates;
 mod tree;
 mod update_body;
+mod vectors;
 
 use axum::extract::{DefaultBodyLimit, Request};
 use axum::middleware::Next;
@@ -111,6 +114,21 @@ pub fn router(node: Node) -> Router {
         .route("/{index}/_validate/query", get(queries::validate).post(queries::validate))
         .route("/{index}/_explain/{id}", get(queries::explain).post(queries::explain))
         .route("/{index}/_count", get(search::count).post(search::count))
+        .route("/{index}/_termvectors", get(vectors::of_given).post(vectors::of_given))
+        .route("/{index}/_termvectors/{id}", get(vectors::of).post(vectors::of))
+        .route("/_mtermvectors", get(vectors::of_several).post(vectors::of_several))
+        .route("/{index}/_mtermvectors", get(vectors::of_several_in).post(vectors::of_several_in))
+        .route("/_rank_eval", get(rank_eval::evaluate_all).post(rank_eval::evaluate_all))
+        .route("/{index}/_rank_eval", get(rank_eval::evaluate).post(rank_eval::evaluate))
+        .route("/_render/template", get(search_templates::render).post(search_templates::render))
+        .route(
+            "/_render/template/{id}",
+            get(search_templates::render_named).post(search_templates::render_named),
+        )
+        .route("/_search/template", get(search_templates::search_all).post(search_templates::search_all))
+        .route("/{index}/_search/template", get(search_templates::search).post(search_templates::search))
+        .route("/_msearch/template", get(msearch::templates_all).post(msearch::templates_all))
+        .route("/{index}/_msearch/template", get(msearch::templates).post(msearch::templates))
         .route("/{index}/_delete_by_query", post(by_query::delete))
         .route("/{index}/_update_by_query", post(by_query::update))
         .route("/_reindex", post(by_query::copy).get(tasks::list_copying))

@@ -11,6 +11,7 @@ mod possible;
 mod snapshot;
 mod suggestions;
 mod validate;
+mod vectors;
 mod vocabulary;
 
 use std::collections::{BTreeMap, HashMap};
@@ -40,6 +41,7 @@ use crate::suggest::Vocabulary;
 pub use capabilities::FieldsAsked;
 pub use snapshot::Snapshot;
 pub use validate::Validated;
+pub use vectors::{Given, VectorsAsked, WordFilter};
 pub use vocabulary::SuggestResponse;
 
 #[derive(Debug, Clone)]

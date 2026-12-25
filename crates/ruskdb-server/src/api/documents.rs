@@ -273,6 +273,35 @@ impl<'a> Document<'a> {
     }
 }
 
+/// A document as its index has it.
+pub(super) struct Found {
+    pub version: u64,
+    /// Its JSON, as far as the index keeps that.
+    pub source: Option<String>,
+    /// The values of fields that are stored by themselves.
+    pub stored: Map<String, Value>,
+}
+
+/// The index a name stands for, and the document in it.
+pub(super) async fn look_up(
+    node: &Node,
+    index: &str,
+    id: &str,
+    realtime: Option<&str>,
+    routing: Option<String>,
+    version: Option<i64>,
+) -> Result<(String, Option<Found>), Error> {
+    let params = realtime.map(|realtime| ("realtime".to_string(), realtime.to_string()));
+    let params = params.into_iter().collect();
+    let (index, hit) = read(node, index, id, &params, Source::Whole, vec!["*".into()]).await?;
+    let reading = Reading { version, routing, ..Reading::default() };
+    let document = Document::new(node, &index, id, hit.as_ref(), &reading)?;
+    let source = document.source.map(|source| source.get().to_string());
+    let found = document.version.map(|version| (version, source));
+    let stored = hit.map(|hit| hit.fields).unwrap_or_default();
+    Ok((index, found.map(|(version, source)| Found { version, source, stored })))
+}
+
 /// The index a name stands for, and the document in it.
 async fn read(
     node: &Node,
@@ -281,7 +310,7 @@ async fn read(
     params: &Params,
     source: Source,
     stored: Vec<String>,
-) -> ApiResult<(String, Option<Hit>)> {
+) -> Result<(String, Option<Hit>), Error> {
     let max_staleness = max_staleness(node, params)?;
     let index = node.metastore.index_to_read(index, node.config.search.manifest_staleness).await?;
     let ids = vec![id.to_string()];
