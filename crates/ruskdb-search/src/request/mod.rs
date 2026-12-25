@@ -11,6 +11,7 @@ use ruskdb_common::{Error, Problem, Result};
 use ruskdb_script::Asked;
 use serde_json::Value;
 
+pub(crate) use options::MAX_INNER_HITS;
 pub(crate) use options::script;
 pub use options::{
     Collapse, FieldAsked, InnerHits, PointInTime, Rescore, Rescorer, ScoreMode, ScriptField, Slice,

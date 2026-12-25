@@ -13,6 +13,7 @@ mod full_text;
 mod intervals;
 mod kinds;
 pub(crate) mod mishap;
+mod nested;
 mod options;
 pub(crate) mod pattern;
 mod phrases;
@@ -29,6 +30,7 @@ mod term_level;
 mod word_stats;
 
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::sync::Arc;
 
@@ -48,6 +50,8 @@ pub(crate) use self::options::{Fuzziness, ON_SHARDS, scalar_text};
 use self::options::{Options, illegal, not_yet, token, unfit, unreadable};
 use self::pattern::boosted;
 use self::positions::{PositionalQuery, Shape};
+use crate::nested::inner::Shown;
+use crate::nested::query::NestedQuery;
 use crate::scripts::Fields;
 
 /// Clauses in all of a query, and words a pattern may stand for where each
@@ -68,7 +72,13 @@ pub struct QueryBuilder {
     fields: Arc<Fields>,
     /// For text fields that name no analyzer of their own.
     analyzer: TextAnalyzer,
-    settings: Settings,
+    settings: Arc<Settings>,
+    /// The number of the nested objects it is for. `None` for documents.
+    level: Option<usize>,
+    /// For the nested objects further in, by their paths.
+    inside: BTreeMap<Arc<str>, Arc<QueryBuilder>>,
+    /// The paths of all nested objects of the index.
+    paths: Arc<[Arc<str>]>,
 }
 
 /// The settings of an index that queries heed.
@@ -149,11 +159,16 @@ const UNMAPPED: &str = "unmapped_field";
 pub struct Built {
     pub query: Box<dyn Query>,
     pub named: Vec<(String, Box<dyn Query>)>,
+    /// What to show of nested objects.
+    pub(crate) shown: Vec<Shown>,
+    /// The clauses about nested objects, those in others included.
+    pub(crate) nested: Vec<NestedQuery>,
 }
 
 impl Built {
     pub fn everything() -> Self {
-        Self { query: Box::new(tantivy::query::AllQuery), named: Vec::new() }
+        let (named, shown, nested) = Default::default();
+        Self { query: Box::new(tantivy::query::AllQuery), named, shown, nested }
     }
 }
 
@@ -180,10 +195,40 @@ impl QueryBuilder {
     }
 
     fn with_settings(mapper: DocMapper, index: &str, settings: Settings) -> Self {
-        let analyzer = mapper.tokenizers().get("default").expect("tantivy registers a default tokenizer");
-        let mapper = Arc::new(mapper);
-        let fields = Arc::new(Fields { mapper: mapper.clone(), index: index.into() });
-        Self { mapper, fields, analyzer, settings }
+        let (mapper, settings) = (Arc::new(mapper), Arc::new(settings));
+        let paths: Arc<[Arc<str>]> = mapper.levels().iter().map(|level| level.path.clone()).collect();
+        let make = |mapper: &Arc<DocMapper>, level, inside| Self {
+            mapper: mapper.clone(),
+            fields: Arc::new(Fields { mapper: mapper.clone(), index: index.into() }),
+            analyzer: mapper.tokenizers().get("default").expect("tantivy registers a default tokenizer"),
+            settings: settings.clone(),
+            level,
+            inside,
+            paths: paths.clone(),
+        };
+        // Those further in come later, and are made first.
+        let mut made: BTreeMap<Arc<str>, Arc<Self>> = BTreeMap::new();
+        for (number, level) in mapper.levels().iter().enumerate().rev() {
+            let inside = made.iter().filter(|(path, _)| level.has(path));
+            let inside = inside.map(|(path, inner)| (path.clone(), inner.clone())).collect();
+            made.insert(level.path.clone(), Arc::new(make(&level.mapper, Some(number), inside)));
+        }
+        make(&mapper, None, made)
+    }
+
+    /// The number of the nested objects it is for. `None` for documents.
+    pub(crate) fn level(&self) -> Option<usize> {
+        self.level
+    }
+
+    /// The one for the nested objects at `path`, if they are further in.
+    pub(crate) fn inside(&self, path: &str) -> Option<&Arc<Self>> {
+        self.inside.get(path)
+    }
+
+    /// Whether there are nested objects at `path`, further in or not.
+    pub(crate) fn is_nested(&self, path: &str) -> bool {
+        self.paths.iter().any(|known| **known == *path)
     }
 
     /// What scripts can name in the index.
@@ -191,7 +236,7 @@ impl QueryBuilder {
         &self.fields
     }
 
-    pub fn mapper(&self) -> &DocMapper {
+    pub fn mapper(&self) -> &Arc<DocMapper> {
         &self.mapper
     }
 
@@ -497,17 +542,12 @@ impl QueryBuilder {
     }
 
     pub(crate) fn build_on(&self, dsl: &Value, occasion: &Occasion) -> Result<Built> {
-        let building = Building {
-            index: self,
-            now: occasion.now,
-            occasion,
-            patterns: Cell::new(MAX_PATTERN_EFFORT),
-            clauses: Cell::new(0),
-            depth: Cell::new(0),
-            named: RefCell::new(Vec::new()),
-        };
+        let (clauses, depth, nested) = Default::default();
+        let spent = Spent { patterns: Cell::new(MAX_PATTERN_EFFORT), clauses, depth, nested };
+        let building = Building::new(self, occasion, &spent);
         let query = building.clause(dsl)?;
-        Ok(Built { query, named: building.named.into_inner() })
+        let built = building.done(query);
+        Ok(Built { nested: spent.nested.into_inner(), ..built })
     }
 
     /// The inclusive range of timestamps (microseconds) a query can match
@@ -640,16 +680,24 @@ impl Occasion {
     }
 }
 
-/// The work on one request.
+/// The work on one request, or on what it asks of nested objects.
 struct Building<'a> {
     index: &'a QueryBuilder,
     now: i128,
     occasion: &'a Occasion,
+    spent: &'a Spent,
+    named: RefCell<Vec<(String, Box<dyn Query>)>>,
+    shown: RefCell<Vec<Shown>>,
+}
+
+/// What a request has cost so far.
+struct Spent {
     /// What all patterns together may still cost.
     patterns: Cell<u64>,
     clauses: Cell<usize>,
     depth: Cell<usize>,
-    named: RefCell<Vec<(String, Box<dyn Query>)>>,
+    /// The clauses about nested objects so far.
+    nested: RefCell<Vec<NestedQuery>>,
 }
 
 /// Fields every document has in Elasticsearch and that are not kept in a
@@ -666,7 +714,6 @@ const NOT_YET: &[&str] = &[
     "has_child",
     "has_parent",
     "knn",
-    "nested",
     "parent_id",
     "percolate",
     "rule",
@@ -694,6 +741,7 @@ const CLAUSES: &[&str] = &[
     "match_phrase",
     "match_phrase_prefix",
     "multi_match",
+    "nested",
     "prefix",
     "query_string",
     "range",
@@ -705,6 +753,18 @@ const CLAUSES: &[&str] = &[
     "terms",
     "wildcard",
 ];
+
+impl<'a> Building<'a> {
+    fn new(index: &'a QueryBuilder, occasion: &'a Occasion, spent: &'a Spent) -> Self {
+        let (named, shown) = Default::default();
+        Self { index, now: occasion.now, occasion, spent, named, shown }
+    }
+
+    fn done(self, query: Box<dyn Query>) -> Built {
+        let (named, shown) = (self.named.into_inner(), self.shown.into_inner());
+        Built { query, named, shown, nested: Vec::new() }
+    }
+}
 
 impl Building<'_> {
     fn clause(&self, dsl: &Value) -> Result<Box<dyn Query>> {
@@ -731,22 +791,24 @@ impl Building<'_> {
     /// Accounts for a clause and for being inside of it while it is made.
     fn deeper<T>(&self, make: impl FnOnce() -> Result<T>) -> Result<T> {
         self.count(1)?;
-        if self.depth.get() >= MAX_DEPTH {
+        let depth = &self.spent.depth;
+        if depth.get() >= MAX_DEPTH {
             return Err(illegal(format!(
                 "The nested depth of the query exceeds the maximum nested depth for bool queries set in \
                  [indices.query.bool.max_nested_depth]: [{MAX_DEPTH}]"
             )));
         }
-        self.depth.set(self.depth.get() + 1);
+        depth.set(depth.get() + 1);
         let made = make();
-        self.depth.set(self.depth.get() - 1);
+        depth.set(depth.get() - 1);
         made
     }
 
     /// Accounts for so many more clauses.
     fn count(&self, more: usize) -> Result<()> {
-        self.clauses.set(self.clauses.get() + more);
-        if self.clauses.get() > MAX_CLAUSES {
+        let clauses = &self.spent.clauses;
+        clauses.set(clauses.get() + more);
+        if clauses.get() > MAX_CLAUSES {
             return Err(unfit(format!(
                 "failed to create query: Query contains too many nested clauses; maxClauseCount is set to \
                  {MAX_CLAUSES}"
@@ -773,6 +835,7 @@ impl Building<'_> {
             "ids" => self.ids(body),
             "range" => self.range(body),
             "exists" => self.exists_clause(body),
+            "nested" => self.nested(body),
             "prefix" => self.prefix(body),
             "wildcard" => self.wildcard(body),
             "regexp" => self.regexp(body),

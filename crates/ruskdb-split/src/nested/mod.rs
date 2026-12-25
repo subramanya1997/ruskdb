@@ -42,7 +42,7 @@ pub use write::write_objects;
 const META: &str = "meta.json";
 
 /// The file that tells about the levels.
-pub(crate) const LEVELS_FILE: &str = "nested.json";
+pub const LEVELS_FILE: &str = "nested.json";
 
 const VERSION: u32 = 1;
 

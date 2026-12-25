@@ -9,6 +9,7 @@ use tantivy::query::{
 use tantivy::schema::{Field, Schema, Type};
 
 use crate::fuzzy::ScoredFuzzyQuery;
+use crate::nested::query::NestedQuery;
 use crate::phrase::PrunedPhraseQuery;
 use crate::query::constant::ConstantQuery;
 use crate::query::pattern::PatternQuery;
@@ -216,6 +217,13 @@ fn with_parts(query: &dyn Query, schema: &Schema) -> Described {
             boost => format!("({text})^{boost:?}"),
         };
         return Described { kind: "ConstantScoreQuery", text };
+    }
+    if let Some(query) = query.downcast_ref::<NestedQuery>() {
+        let objects = describe(&*query.objects, &query.schema);
+        return Described::new(
+            "ToParentBlockJoinQuery",
+            format!("ToParentBlockJoinQuery ({})", objects.text),
+        );
     }
     if let Some(query) = query.downcast_ref::<ScriptQuery>() {
         return Described::new("ScriptQuery", query.to_string());

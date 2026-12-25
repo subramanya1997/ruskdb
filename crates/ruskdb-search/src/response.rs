@@ -14,6 +14,9 @@ pub struct Hit {
     /// The index the document is in.
     pub index: String,
     pub id: String,
+    /// Which nested object it is, if it is one: the path of the objects and
+    /// its place among them, for each level from the outside in.
+    pub nested: Vec<(String, u32)>,
     /// The request did not want to know the id.
     pub hide_id: bool,
     pub score: Option<f32>,
@@ -215,6 +218,13 @@ impl Serialize for Hit {
         out.serialize_entry("_index", &self.index)?;
         if !self.hide_id {
             out.serialize_entry("_id", &self.id)?;
+        }
+        if !self.nested.is_empty() {
+            let nest = |inner: Value, (field, offset): &(String, u32)| match inner {
+                Value::Null => json!({ "field": field, "offset": offset }),
+                inner => json!({ "field": field, "offset": offset, "_nested": inner }),
+            };
+            out.serialize_entry("_nested", &self.nested.iter().rev().fold(Value::Null, nest))?;
         }
         let primary_term = self.seq_no.map(|_| PRIMARY_TERM);
         for (key, value) in

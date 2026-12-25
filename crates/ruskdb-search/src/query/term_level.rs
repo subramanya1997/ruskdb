@@ -478,9 +478,10 @@ impl Building<'_> {
         states: u32,
         make: impl FnOnce(&mut Effort) -> Result<Matcher, TooComplex>,
     ) -> Result<Matcher> {
-        let mut effort = Effort::new(states).within(self.patterns.get());
+        let mut effort = Effort::new(states).within(self.spent.patterns.get());
         let made = make(&mut effort);
-        self.patterns.set(self.patterns.get().saturating_sub(effort.spent()));
+        let patterns = &self.spent.patterns;
+        patterns.set(patterns.get().saturating_sub(effort.spent()));
         made.map_err(|TooComplex(why)| failed_to_create(why))
     }
 

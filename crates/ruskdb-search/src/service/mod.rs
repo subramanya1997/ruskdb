@@ -25,12 +25,12 @@ use ruskdb_metastore::{Access, Expand, Manifest, Metastore, SplitMeta, Target, V
 use ruskdb_split::{DeletedDocs, DocMapper, SplitCache, SplitDirectory, SplitNumbers, Versions, read_error};
 use ruskdb_storage::Storage;
 use serde_json::Value;
-use tantivy::schema::Schema;
 use tantivy::{Executor, Index, ReloadPolicy, Searcher};
 use tokio::sync::OnceCell;
 
 use crate::aggs;
 use crate::leaf::SplitStats;
+use crate::nested::levels::Levels;
 use crate::query::{QueryBuilder, changes_with_time};
 use crate::ranking::SortValue;
 use crate::request::{SearchRequest, SourceFilter, StoredFields, TrackTotal};
@@ -99,13 +99,26 @@ impl Default for SearchConfig {
 
 pub(crate) struct QueryContext {
     pub config: IndexConfig,
-    pub builder: QueryBuilder,
+    pub builder: Arc<QueryBuilder>,
+    /// The same for nested objects, by their numbers, as if they were the
+    /// documents. Only the context of documents has them.
+    pub levels: Vec<Arc<QueryContext>>,
     /// The fields whose values are copied to another, by that one.
     copies: BTreeMap<String, Vec<String>>,
 }
 
 impl QueryContext {
     fn new(config: &IndexConfig) -> Result<Self> {
+        let builder = Arc::new(QueryBuilder::for_index(config)?);
+        let levels = builder.mapper().levels().iter().filter_map(|level| {
+            let config = IndexConfig { mapping: config.mapping.of_objects(&level.path), ..config.clone() };
+            Some(Arc::new(Self::with(config, builder.inside(&level.path)?.clone(), Vec::new())))
+        });
+        let levels = levels.collect();
+        Ok(Self::with(config.clone(), builder, levels))
+    }
+
+    fn with(config: IndexConfig, builder: Arc<QueryBuilder>, levels: Vec<Arc<Self>>) -> Self {
         let mut copies: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for leaf in config.mapping.leaves() {
             let targets = leaf.field.options.get("copy_to").and_then(Value::as_array);
@@ -113,8 +126,7 @@ impl QueryContext {
                 copies.entry(target.to_string()).or_default().push(leaf.path.clone());
             }
         }
-        let builder = QueryBuilder::for_index(config)?;
-        Ok(Self { config: config.clone(), builder, copies })
+        Self { config, builder, levels, copies }
     }
 
     /// A setting of the index that is a number, which may be given as text.
@@ -148,6 +160,9 @@ pub struct Returned {
 #[derive(Clone)]
 struct OpenSplit {
     searcher: Searcher,
+    /// How many there were in the mapping when it was opened, those of
+    /// nested objects included.
+    num_fields: usize,
     directory: SplitDirectory,
     stats: Arc<SplitStats>,
     numbers: Arc<Numbers>,
@@ -418,18 +433,18 @@ impl SearchService {
         Ok(ctx)
     }
 
-    /// The open reader of a split, with every field of `schema`: one that was
+    /// The open reader of a split, with every field of `mapper`: one that was
     /// opened when the mapping had fewer is opened again.
     async fn reader(
         &self,
         index: &str,
         split: &SplitMeta,
-        schema: &Schema,
+        mapper: &Arc<DocMapper>,
         opened: &AtomicUsize,
     ) -> Result<OpenSplit> {
         for _ in 0..MAX_REOPENINGS {
-            let known = self.reader_with(index, split, schema, opened).await?;
-            if known.searcher.schema().num_fields() >= schema.num_fields() {
+            let known = self.reader_with(index, split, mapper, opened).await?;
+            if known.num_fields >= mapper.num_fields() {
                 return Ok(known);
             }
             self.inner.readers.invalidate(&split.view()).await;
@@ -441,11 +456,11 @@ impl SearchService {
         &self,
         index: &str,
         split: &SplitMeta,
-        schema: &Schema,
+        mapper: &Arc<DocMapper>,
         opened: &AtomicUsize,
     ) -> Result<OpenSplit> {
         let inner = &self.inner;
-        let schema = schema.clone();
+        let (mapper, num_fields) = (mapper.clone(), mapper.num_fields());
         inner
             .readers
             .try_get_with(split.view(), async {
@@ -477,17 +492,20 @@ impl SearchService {
                         Some(deleted) => directory.with_deletes(&deleted)?,
                         None => directory,
                     };
-                    let directory = directory.with_schema(&schema)?;
+                    let directory = directory.with_schema(mapper.schema())?;
                     let mut index = Index::open(directory.clone()).map_err(err)?;
                     // Tantivy hops onto the pool even for one segment,
                     // which costs more than a selective query takes.
                     if index.searchable_segment_ids().map_err(err)?.len() > 1 {
-                        index.set_executor(Executor::ThreadPool(pool));
+                        index.set_executor(Executor::ThreadPool(pool.clone()));
                     }
                     let reader =
                         index.reader_builder().reload_policy(ReloadPolicy::Manual).try_into().map_err(err)?;
                     let searcher = reader.searcher();
-                    let stats = SplitStats::new(searcher.clone())?;
+                    let mut stats = SplitStats::new(searcher.clone())?;
+                    if let Some(levels) = Levels::open(&directory, &mapper, Some(pool))? {
+                        stats = stats.with(levels);
+                    }
                     Ok::<_, Error>((searcher, Arc::new(stats), directory))
                 })
                 .await
@@ -497,7 +515,7 @@ impl SearchService {
                     versions: split.versions.clone(),
                     opened: OnceCell::new(),
                 });
-                Ok::<_, Error>(OpenSplit { searcher, directory, stats, numbers })
+                Ok::<_, Error>(OpenSplit { searcher, num_fields, directory, stats, numbers })
             })
             .await
             .map_err(|e: Arc<Error>| (*e).clone())

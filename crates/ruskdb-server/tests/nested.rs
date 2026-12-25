@@ -1,0 +1,361 @@
+//! Nested objects in searches. The answers written out here are those of
+//! Elasticsearch 9.6.
+
+mod common;
+
+use std::collections::BTreeMap;
+
+use common::Api;
+use serde_json::{Value, json};
+
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, limit: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 20) % limit
+    }
+
+    fn pick<'a>(&mut self, from: &[&'a str]) -> &'a str {
+        from[self.below(from.len() as u64) as usize]
+    }
+}
+
+fn fields() -> Value {
+    json!({
+        "k": { "type": "keyword" }, "n": { "type": "long" },
+        "items": { "type": "nested", "properties": {
+            "k": { "type": "keyword" }, "n": { "type": "long" },
+            "parts": { "type": "nested", "properties": {
+                "k": { "type": "keyword" }, "n": { "type": "long" },
+            } },
+        } },
+        "paid": { "type": "nested", "properties": { "k": { "type": "keyword" }, "n": { "type": "long" } } },
+    })
+}
+
+/// The nested objects by path, from what is around them.
+const BELOW: [(&str, &[&str]); 4] = [
+    ("", &["items", "paid", "items.parts"]),
+    ("items", &["items.parts"]),
+    ("items.parts", &[]),
+    ("paid", &[]),
+];
+
+fn object(random: &mut Random, path: &str) -> Value {
+    let mut object = json!({});
+    if random.below(5) > 0 {
+        object["k"] = random.pick(&["a", "b", "c"]).into();
+    }
+    if random.below(5) > 0 {
+        object["n"] = random.below(10).into();
+    }
+    let inside: &[&str] = match path {
+        "" => &["items", "paid"],
+        "items" => &["parts"],
+        _ => &[],
+    };
+    for name in inside {
+        let path = if path.is_empty() { name.to_string() } else { format!("{path}.{name}") };
+        let objects: Vec<Value> = (0..random.below(4)).map(|_| object_of(random, &path)).collect();
+        match objects.len() {
+            0 => {}
+            1 => object[*name] = objects[0].clone(),
+            _ => object[*name] = objects.into(),
+        }
+    }
+    object
+}
+
+fn object_of(random: &mut Random, path: &str) -> Value {
+    object(random, path)
+}
+
+fn objects<'a>(object: &'a Value, path: &str) -> Vec<&'a Value> {
+    let mut found = vec![object];
+    for name in path.split('.') {
+        found = found
+            .into_iter()
+            .flat_map(|object| match &object[name] {
+                Value::Array(items) => items.iter().collect(),
+                Value::Null => Vec::new(),
+                one => vec![one],
+            })
+            .collect();
+    }
+    found
+}
+
+fn query(random: &mut Random, path: &str, depth: u32) -> Value {
+    let field = |name: &str| if path.is_empty() { name.to_string() } else { format!("{path}.{name}") };
+    let below = BELOW.iter().find(|(of, _)| *of == path).unwrap().1;
+    match random.below(if depth == 0 { 3 } else { 8 }) {
+        0 => json!({ "constant_score": {
+            "filter": { "term": { field("k"): random.pick(&["a", "b", "c"]) } }, "boost": 1 + random.below(4),
+        } }),
+        1 => json!({ "range": { field("n"): { "gte": random.below(10) } } }),
+        2 => json!({ "exists": { "field": field("n") } }),
+        3..=5 if !below.is_empty() => {
+            let path = random.pick(below);
+            json!({ "nested": {
+                "path": path, "query": query(random, path, depth - 1),
+                "score_mode": random.pick(&["avg", "max", "min", "sum", "none"]),
+            } })
+        }
+        _ => {
+            let mut clauses = json!({});
+            for kind in ["must", "should", "filter", "must_not"] {
+                if random.below(2) == 0 {
+                    // For others, debug builds of tantivy trip over its own
+                    // assertions, nested or not.
+                    let depth = if kind == "must_not" { 0 } else { depth - 1 };
+                    clauses[kind] = (0..=random.below(2)).map(|_| query(random, path, depth)).collect();
+                }
+            }
+            json!({ "bool": clauses })
+        }
+    }
+}
+
+/// The score of an object, which is at `path`, if it matches.
+fn score(query: &Value, path: &str, object: &Value) -> Option<f64> {
+    let (kind, body) = query.as_object().unwrap().iter().next().unwrap();
+    let own = |field: &str| &object[field.rsplit('.').next().unwrap()];
+    match kind.as_str() {
+        "constant_score" => {
+            let (field, word) = body["filter"]["term"].as_object().unwrap().iter().next().unwrap();
+            (own(field) == word).then(|| body["boost"].as_f64().unwrap())
+        }
+        "range" => {
+            let (field, range) = body.as_object().unwrap().iter().next().unwrap();
+            (own(field).as_u64()? >= range["gte"].as_u64().unwrap()).then_some(1.0)
+        }
+        "exists" => (!own(body["field"].as_str().unwrap()).is_null()).then_some(1.0),
+        "nested" => {
+            let inner = body["path"].as_str().unwrap();
+            let from_here = if path.is_empty() { inner } else { &inner[path.len() + 1..] };
+            let scores: Vec<f64> =
+                objects(object, from_here).iter().filter_map(|o| score(&body["query"], inner, o)).collect();
+            let sum: f64 = scores.iter().sum();
+            let first = *scores.first()?;
+            Some(match body["score_mode"].as_str().unwrap() {
+                "avg" => sum / scores.len() as f64,
+                "max" => scores.iter().copied().fold(first, f64::max),
+                "min" => scores.iter().copied().fold(first, f64::min),
+                "sum" => sum,
+                _ => 0.0,
+            })
+        }
+        _ => {
+            let all = |kind: &str| -> Vec<Option<f64>> {
+                let clauses = body[kind].as_array().into_iter().flatten();
+                clauses.map(|query| score(query, path, object)).collect()
+            };
+            if all("must_not").iter().any(Option::is_some) || all("filter").iter().any(Option::is_none) {
+                return None;
+            }
+            let must: Option<Vec<f64>> = all("must").into_iter().collect();
+            let should: Vec<f64> = all("should").into_iter().flatten().collect();
+            let optional = !body["must"].is_null() || !body["filter"].is_null() || body["should"].is_null();
+            if should.is_empty() && !optional {
+                return None;
+            }
+            // Without any clause it is the same as `match_all`.
+            let base = if body.as_object().unwrap().is_empty() { 1.0 } else { 0.0 };
+            Some(base + must?.iter().sum::<f64>() + should.iter().sum::<f64>())
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn queries_find_what_trying_each_object_finds() {
+    for seed in [3, 2026] {
+        let mut random = Random(seed);
+        let api = Api::new();
+        api.ok("PUT", "/o", json!({ "mappings": { "properties": fields() } })).await;
+        let mut documents = BTreeMap::new();
+        for round in 0..5 {
+            for _ in 0..12 {
+                let id = random.below(50).to_string();
+                if random.below(5) == 0 {
+                    let path = format!("/o/_doc/{id}?refresh");
+                    api.call("DELETE", &path, Value::Null).await;
+                    documents.remove(&id);
+                } else {
+                    let document = object(&mut random, "");
+                    api.ok("PUT", &format!("/o/_doc/{id}?refresh"), document.clone()).await;
+                    documents.insert(id, document);
+                }
+            }
+            if round == 3 {
+                api.ok("POST", "/o/_forcemerge?max_num_segments=1", Value::Null).await;
+            }
+            for _ in 0..40 {
+                let query = query(&mut random, "", 3);
+                let wanted: BTreeMap<&str, f64> = documents
+                    .iter()
+                    .filter_map(|(id, document)| Some((id.as_str(), score(&query, "", document)?)))
+                    .collect();
+                let answer = api.ok("POST", "/o/_search", json!({ "query": query, "size": 100 })).await;
+                let hits = answer["hits"]["hits"].as_array().unwrap();
+                let found: BTreeMap<&str, f64> = hits
+                    .iter()
+                    .map(|hit| (hit["_id"].as_str().unwrap(), hit["_score"].as_f64().unwrap()))
+                    .collect();
+                assert!(found.keys().eq(wanted.keys()), "{query}: {found:?} for {wanted:?}");
+                let close = found.values().zip(wanted.values()).all(|(a, b)| (a - b).abs() < 1e-4);
+                assert!(close, "{query}: {found:?} for {wanted:?}");
+                // As a filter as well, which goes another way.
+                let count = api.ok("POST", "/o/_count", json!({ "query": query })).await;
+                assert_eq!(count["count"], wanted.len(), "{query}");
+            }
+        }
+    }
+}
+
+async fn shop() -> Api {
+    let api = Api::new();
+    let properties = json!({
+        "n": { "type": "long" },
+        "items": { "type": "nested", "properties": {
+            "q": { "type": "long" }, "t": { "type": "text" }, "kw": { "type": "keyword" },
+            "parts": { "type": "nested", "properties": { "p": { "type": "keyword" }, "w": { "type": "long" } } },
+            "o": { "properties": { "z": { "type": "nested", "properties": { "y": { "type": "keyword" } } } } },
+        } },
+    });
+    api.ok("PUT", "/s", json!({ "mappings": { "properties": properties } })).await;
+    for (id, document) in [
+        json!({ "n": 1, "items": [
+            { "q": 1, "t": "red fox", "kw": "a", "parts": [{ "p": "x", "w": 1 }, { "p": "y", "w": 2 }] },
+            { "q": 2, "t": "red red dog", "kw": "b", "o": { "z": [{ "y": "1" }, { "y": "2" }] } },
+            { "q": 3, "t": "blue fox", "kw": "c", "parts": { "p": "x", "w": 3 } },
+        ] }),
+        json!({ "n": 2, "items": { "q": 5, "t": "red", "kw": ["d", "e"] } }),
+        json!({ "n": 3 }),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        api.ok("PUT", &format!("/s/_doc/{id}?refresh"), document).await;
+    }
+    api
+}
+
+/// The hits of a section as places with something of each.
+fn places(section: &Value, of: &str) -> Vec<Value> {
+    fn place(nested: &Value) -> String {
+        let here = format!("{}/{}", nested["field"].as_str().unwrap(), nested["offset"]);
+        if nested["_nested"].is_null() { here } else { format!("{here} {}", place(&nested["_nested"])) }
+    }
+    let hits = section["hits"]["hits"].as_array().unwrap();
+    hits.iter().map(|hit| json!([place(&hit["_nested"]), hit.pointer(of).unwrap_or(&Value::Null)])).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hits_show_the_objects_that_matched() {
+    let api = shop().await;
+    let search = async |query: Value| {
+        let body = json!({ "query": query, "sort": ["n"], "_source": false });
+        api.ok("POST", "/s/_search", body).await["hits"]["hits"].as_array().unwrap().clone()
+    };
+    let red = |inner_hits: Value| json!({ "nested": { "path": "items", "query": { "match": { "items.t": "red" } }, "inner_hits": inner_hits } });
+    let hits = search(red(json!({}))).await;
+    assert_eq!(hits.len(), 2);
+    let section = &hits[0]["inner_hits"]["items"];
+    assert_eq!(section["hits"]["total"], json!({ "value": 2, "relation": "eq" }));
+    assert_eq!(section["hits"]["max_score"], section["hits"]["hits"][0]["_score"]);
+    assert_eq!(places(section, "/_source/q"), [json!(["items/1", 2]), json!(["items/0", 1])]);
+    assert_eq!(section["hits"]["hits"][0]["_id"], "0");
+
+    // By a field, from the second on, with what is asked for of each.
+    let hits = search(red(json!({
+        "name": "mine", "sort": [{ "items.q": "desc" }], "from": 1, "_source": ["items.kw"],
+        "docvalue_fields": ["items.q"], "highlight": { "fields": { "items.t": {} } },
+    })))
+    .await;
+    let section = &hits[0]["inner_hits"]["mine"];
+    assert_eq!(section["hits"]["total"]["value"], 2);
+    let hit = &section["hits"]["hits"][0];
+    assert_eq!(hit["_nested"], json!({ "field": "items", "offset": 0 }));
+    assert_eq!((&hit["_source"], &hit["sort"]), (&json!({ "kw": "a" }), &json!([1])));
+    assert_eq!(hit["fields"], json!({ "items.q": [1] }));
+    assert_eq!(hit["highlight"], json!({ "items.t": ["<em>red</em> fox"] }));
+    assert_eq!(hits[1]["inner_hits"]["mine"]["hits"]["hits"], json!([]));
+
+    // Objects in objects: by themselves, and in those around them.
+    let x = |inner_hits: Value| {
+        let mut nested = json!({ "path": "items.parts", "query": { "term": { "items.parts.p": "x" } } });
+        nested["inner_hits"] = inner_hits;
+        json!({ "nested": nested })
+    };
+    let hits = search(x(json!({}))).await;
+    let found = places(&hits[0]["inner_hits"]["items.parts"], "/_source/w");
+    assert_eq!(found, [json!(["items/0 parts/0", 1]), json!(["items/2 parts/0", 3])]);
+    let around =
+        json!({ "nested": { "path": "items", "query": x(json!({ "name": "p" })), "inner_hits": {} } });
+    let hits = search(around).await;
+    let items = &hits[0]["inner_hits"]["items"]["hits"]["hits"];
+    let found = places(&items[1]["inner_hits"]["p"], "/_source/w");
+    assert_eq!(found, [json!(["items/2 parts/0", 3])]);
+
+    // Names belong to the objects, and what must not be there is not shown.
+    let named = json!({ "nested": {
+        "path": "items", "inner_hits": {},
+        "query": { "bool": { "should": [
+            { "term": { "items.kw": { "value": "a", "_name": "first" } } },
+            { "range": { "items.q": { "gte": 3, "_name": "many" } } },
+        ] } },
+    } });
+    let hits = search(named).await;
+    assert!(hits[0]["matched_queries"].is_null());
+    let mut found = places(&hits[0]["inner_hits"]["items"], "/matched_queries");
+    found.sort_by_key(Value::to_string);
+    assert_eq!(found, [json!(["items/0", ["first"]]), json!(["items/2", ["many"]])]);
+    let hits = search(json!({ "bool": { "must_not": red(json!({})) } })).await;
+    assert_eq!((hits.len(), &hits[0]["inner_hits"]), (1, &Value::Null));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_cannot_be_asked_is_refused() {
+    let api = shop().await;
+    let all = || json!({ "match_all": {} });
+    for (nested, status, reason) in [
+        (json!({ "path": "items" }), 400, "[nested] requires 'query' field"),
+        (json!({ "query": all() }), 400, "[nested] requires 'path' field"),
+        (
+            json!({ "path": "items", "query": all(), "score_mode": "most" }),
+            400,
+            "No score mode for child query [most] found",
+        ),
+        (json!({ "path": "n", "query": all() }), 400, "[nested] failed to find nested object under path [n]"),
+        (
+            json!({ "path": "items", "query": all(), "inner_hits": { "size": 101 } }),
+            400,
+            "Inner result window is too large",
+        ),
+        (
+            json!({ "path": "items", "query": all(), "inner_hits": { "version": true } }),
+            400,
+            "sequence numbers",
+        ),
+        (
+            json!({ "path": "items", "query": all(), "wrong": 1 }),
+            400,
+            "[nested] query does not support [wrong]",
+        ),
+    ] {
+        let (found, answer) = api.call("POST", "/s/_search", json!({ "query": { "nested": nested } })).await;
+        assert_eq!(found, status, "{nested}: {answer}");
+        assert!(answer.to_string().contains(reason), "{nested}: {answer}");
+    }
+    let twice = json!({ "nested": { "path": "items", "query": all(), "inner_hits": {} } });
+    let body = json!({ "query": { "bool": { "must": [twice, twice] } } });
+    let (status, answer) = api.call("POST", "/s/_search", body).await;
+    assert_eq!(status, 400);
+    assert!(answer.to_string().contains("already contains an entry for key [items]"), "{answer}");
+    let unmapped = json!({ "nested": { "path": "none", "query": all(), "ignore_unmapped": true } });
+    let answer = api.ok("POST", "/s/_search", json!({ "query": unmapped })).await;
+    assert_eq!(answer["hits"]["total"]["value"], 0);
+}

@@ -58,6 +58,12 @@ impl SplitLevel {
         Ok(index)
     }
 
+    /// The segments of the level around this that have such objects, each
+    /// with the one that has them.
+    pub fn segments(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.segments.iter().map(|(around, segment)| (around.as_str(), segment.as_str()))
+    }
+
     /// The segment that has the objects of those in a segment of the level
     /// around this, if they have any.
     pub fn segment_in(&self, around: &str) -> Option<&str> {

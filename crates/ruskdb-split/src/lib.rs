@@ -33,7 +33,7 @@ pub use flattened::{Keyed, column_and_key, value_range};
 pub use grow::{check_files, combine_metas, complete_lengths};
 pub use local::{SplitCache, SplitCacheStats};
 pub use mapper::{DocMapper, ID_FIELD, MappedField, SOURCE_FIELD, SystemFields, upper_ends};
-pub use nested::{Level, Links, MergedSegment, NestedParts, Objects, SplitLevel, write_objects};
+pub use nested::{LEVELS_FILE, Level, Links, MergedSegment, NestedParts, Objects, SplitLevel, write_objects};
 pub use numbers::{
     DocNumbers, IGNORED_FIELD, Names, PLACE_FIELD, ROUTING_FIELD, SegmentTable, SplitNumbers, Versions,
 };

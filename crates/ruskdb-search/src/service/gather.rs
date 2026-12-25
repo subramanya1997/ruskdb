@@ -23,6 +23,8 @@ use crate::aggs;
 use crate::describe::describe;
 use crate::fetch::Fetcher;
 use crate::leaf::{self, CountPlan, Known, LeafRequest, LeafResponse, Limits, Separate};
+use crate::nested::inner::Shown;
+use crate::nested::query::NestedQuery;
 use crate::profile::{Profile, Times};
 use crate::query::mishap::{Abandoned, Mishap};
 use crate::query::{Built, Occasion, calls_stored_scripts, narrowed};
@@ -157,6 +159,8 @@ struct Queries {
     post_filter: Option<Box<dyn Query>>,
     passes: Vec<Pass>,
     named: Vec<(String, Box<dyn Query>)>,
+    shown: Vec<Shown>,
+    nested: Vec<NestedQuery>,
 }
 
 impl Queries {
@@ -168,15 +172,17 @@ impl Queries {
 
     fn build(ctx: &QueryContext, request: &SearchRequest, occasion: &Occasion) -> Result<Self> {
         let build = |dsl: &Value| ctx.builder.build_on(dsl, occasion);
-        let Built { query, mut named } =
+        let Built { query, mut named, mut shown, mut nested } =
             request.query.as_ref().map_or_else(|| Ok(Built::everything()), build)?;
         let post_filter = request.post_filter.as_ref().map(build).transpose()?;
         let post_filter = post_filter.map(|built| {
             named.extend(built.named);
+            shown.extend(built.shown);
+            nested.extend(built.nested);
             built.query
         });
         let passes = rescore::passes(&request.rescore, &ctx.builder, occasion, &mut named)?;
-        Ok(Self { query, post_filter, passes, named })
+        Ok(Self { query, post_filter, passes, named, shown, nested })
     }
 }
 
@@ -189,6 +195,10 @@ struct Plan {
     passes: Arc<Vec<Pass>>,
     /// The clauses that have a name, in all of the queries.
     named: Vec<(String, Box<dyn Query>)>,
+    /// Those that want to have nested objects shown.
+    shown: Vec<Shown>,
+    /// All that are about nested objects.
+    nested: Vec<NestedQuery>,
 }
 
 /// A search that finds only what an alias lets through. Scores stay the
@@ -252,12 +262,12 @@ impl Job<'_> {
             };
             let named = plan.named.iter().map(|(name, query)| (name.clone(), query.box_clone())).collect();
             let explain = section.explain.then(|| scoring(Arc::default()));
-            let fetcher = Fetcher::new(ctx, index, &section, explain, named, occasion)?;
+            let fetcher = Fetcher::new(ctx, index, &section, explain, named, Vec::new(), occasion)?;
             sections.insert(number, Arc::new(fetcher));
         }
         // What an alias hides is no reason to highlight anything.
-        let named = std::mem::take(&mut plan.named);
-        let fetcher = Arc::new(Fetcher::new(ctx, index, asked, explain, named, occasion)?);
+        let (named, shown) = (std::mem::take(&mut plan.named), std::mem::take(&mut plan.shown));
+        let fetcher = Arc::new(Fetcher::new(ctx, index, asked, explain, named, shown, occasion)?);
         let aggs = match self.aggs {
             Some(aggs) => {
                 let (number, filter) = (self.number as u64, self.filter);
@@ -277,7 +287,8 @@ impl Job<'_> {
         let Job { ctx, number, request, .. } = self;
         let index = ctx.config.name.as_str();
         let queries = Queries::build(ctx, request, self.occasion);
-        let Queries { mut query, post_filter, passes, named } = queries.map_err(Stop::of_query)?;
+        let Queries { mut query, post_filter, passes, named, shown, nested } =
+            queries.map_err(Stop::of_query)?;
         if let Some((_, boost)) = request.indices_boost.iter().find(|(name, _)| name == index) {
             query = Box::new(BoostQuery::new(query, *boost));
         }
@@ -319,7 +330,7 @@ impl Job<'_> {
         if let Some(after) = self.after {
             ranking.after = Some(after.to_vec());
         }
-        Ok(Plan { query, hits_query, ranking, collapse, passes: Arc::new(passes), named })
+        Ok(Plan { query, hits_query, ranking, collapse, passes: Arc::new(passes), named, shown, nested })
     }
 }
 
@@ -387,7 +398,7 @@ impl SearchService {
                 aggregates: request.aggs.is_some(),
             }
         });
-        let Plan { query, hits_query, ranking, collapse, passes, .. } = plan;
+        let Plan { query, hits_query, ranking, collapse, passes, nested, .. } = plan;
         let share = match &request.slice {
             Some(slice) => share(slice, ctx.builder.mapper(), &inner.id_hashes).map_err(Stop::Index)?,
             None => None,
@@ -531,6 +542,7 @@ impl SearchService {
             deadline,
             mishap: mishap.clone(),
             whole_aggs,
+            nested,
             opened: AtomicUsize::new(0),
             request: LeafRequest {
                 query,
@@ -660,6 +672,7 @@ struct SplitSearch {
     deadline: Option<Instant>,
     mishap: Mishap,
     whole_aggs: Option<String>,
+    nested: Vec<NestedQuery>,
     opened: AtomicUsize,
     request: LeafRequest,
 }
@@ -681,8 +694,8 @@ impl SplitSearch {
         }
         let started = Instant::now();
         let inner = self.service.inner.clone();
-        let schema = self.ctx.builder.mapper().schema();
-        let open = self.service.reader(&self.index, &split, schema, &self.opened).await?;
+        let mapper = self.ctx.builder.mapper();
+        let open = self.service.reader(&self.index, &split, mapper, &self.opened).await?;
         let mut times = Times { opening: started.elapsed(), ..Times::default() };
         let single_valued = match &self.request.count {
             CountPlan::TermSum { field, .. } => split.is_single_valued(field),
@@ -712,15 +725,23 @@ impl SplitSearch {
             let inner = &search.service.inner;
             // A local split has nothing to fetch ahead of the query.
             if !blocking.directory.is_local() {
-                let searcher = &blocking.searcher;
-                leaf::warm_up(searcher, &*search.request.query, &inner.io_pool, &|term, positions| {
-                    let key = (split.id.clone(), term.clone(), positions);
-                    if inner.warmed.contains_key(&key) {
-                        return false;
+                let warm_up = |searcher, query, place: &str| {
+                    leaf::warm_up(searcher, query, &inner.io_pool, &|term, positions| {
+                        let key = (place.to_string(), term.clone(), positions);
+                        if inner.warmed.contains_key(&key) {
+                            return false;
+                        }
+                        inner.warmed.insert(key, ());
+                        true
+                    });
+                };
+                warm_up(&blocking.searcher, &*search.request.query, &split.id);
+                let levels = blocking.stats.levels();
+                for NestedQuery { level: number, objects, .. } in &search.nested {
+                    if let Some(level) = levels.as_ref().and_then(|levels| levels.level(*number).ok()?) {
+                        warm_up(level.stats.searcher(), &**objects, &format!("{}/{number}", split.id));
                     }
-                    inner.warmed.insert(key, ());
-                    true
-                });
+                }
             }
             let reading = started.elapsed();
             let found = leaf::search(&blocking.stats, &search.request, &inner.pool, known)?;

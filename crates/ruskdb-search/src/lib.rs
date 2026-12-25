@@ -10,6 +10,7 @@ mod fuzzy;
 mod highlight;
 mod leaf;
 mod limits;
+mod nested;
 mod phrase;
 mod profile;
 mod query;

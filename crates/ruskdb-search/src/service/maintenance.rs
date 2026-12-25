@@ -78,12 +78,12 @@ impl SearchService {
     pub async fn disk_usage(&self, index: &str) -> Result<Value> {
         let manifest = self.inner.metastore.refresh(index).await?;
         let ctx = self.context(&manifest)?;
-        let schema = ctx.builder.mapper().schema();
+        let mapper = ctx.builder.mapper();
         let opened = AtomicUsize::new(0);
         let mut fields: std::collections::BTreeMap<String, [u64; 5]> = Default::default();
         let (mut store, mut total) = (0u64, 0u64);
         for split in &manifest.splits {
-            let open = self.reader(index, split, schema, &opened).await?;
+            let open = self.reader(index, split, mapper, &opened).await?;
             let searcher = open.searcher.clone();
             let usage = tokio::task::spawn_blocking(move || searcher.space_usage())
                 .await
@@ -134,7 +134,7 @@ impl SearchService {
         let manifest = inner.metastore.refresh(index).await?;
         self.observe(&manifest).await;
         let ctx = self.context(&manifest)?;
-        let schema = ctx.builder.mapper().schema();
+        let mapper = ctx.builder.mapper();
         let opened = AtomicUsize::new(0);
         let mut loaded = 0;
         if let Some(cache) = &inner.config.split_cache
@@ -143,7 +143,7 @@ impl SearchService {
             loaded += self.sync_local(index, &manifest, cache).await?;
         }
         for split in &manifest.splits {
-            let open = self.reader(index, split, schema, &opened).await?;
+            let open = self.reader(index, split, mapper, &opened).await?;
             if open.directory.is_local()
                 || !inner.config.preload_splits
                 || inner.preloaded.lock().contains(&split.id)

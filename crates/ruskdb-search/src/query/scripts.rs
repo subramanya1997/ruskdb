@@ -15,6 +15,7 @@ use super::constant::{ConstantQuery, no_match, unscored};
 use super::options::{Options, illegal, on_shard, token, unreadable};
 use super::word_stats::{Words, WordsHere};
 use super::{Building, Occasion, QueryBuilder};
+use crate::nested::query::NestedQuery;
 use crate::scripts::{Ready, Run};
 
 /// What running a script on a document costs, compared to finding the
@@ -95,6 +96,8 @@ pub(super) fn asks_script(query: &dyn Query) -> bool {
         asks_script(query.inner())
     } else if let Some(query) = query.downcast_ref::<ScriptScoreQuery>() {
         query.min_score.is_some() || asks_script(query.inner())
+    } else if let Some(query) = query.downcast_ref::<NestedQuery>() {
+        asks_script(&*query.objects)
     } else {
         query.is::<ScriptQuery>()
     }

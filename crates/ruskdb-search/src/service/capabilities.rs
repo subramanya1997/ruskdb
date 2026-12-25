@@ -387,10 +387,10 @@ impl SearchService {
             let looks: Vec<_> = batch
                 .iter()
                 .map(|split| {
-                    let (asked, opened, schema) = (asked.clone(), &opened, mapper.schema());
+                    let (asked, opened) = (asked.clone(), &opened);
                     async move {
                         let index = manifest.config.name.as_str();
-                        let searcher = self.reader(index, split, schema, opened).await?.searcher;
+                        let searcher = self.reader(index, split, mapper, opened).await?.searcher;
                         let look = move || {
                             let has = |field: &Field| is_filled(&searcher, *field).map_err(err);
                             asked.iter().map(|(_, field)| has(field)).collect::<Result<Vec<bool>>>()

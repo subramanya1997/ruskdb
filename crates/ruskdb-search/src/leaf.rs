@@ -27,6 +27,7 @@ use tantivy::{DocId, DocSet, Searcher, SegmentReader, TERMINATED, Term};
 
 use crate::aggs;
 use crate::fetch::SystemColumns;
+use crate::nested::levels::{Attached, Levels};
 use crate::ranking::{Key, Ranking};
 use crate::restrict::{Ranges, Restricted, Share};
 use crate::top::{Candidate, Top, Wanted, top};
@@ -50,6 +51,9 @@ pub(crate) struct SplitStats {
     counts: TokenCounts,
     has_deletes: bool,
     system: OnceLock<SystemColumns>,
+    attached: Option<Attached>,
+    /// The nested objects in the documents, if these are documents.
+    levels: Option<Arc<Levels>>,
 }
 
 impl SplitStats {
@@ -63,7 +67,24 @@ impl SplitStats {
             counts,
             has_deletes,
             system: OnceLock::new(),
+            attached: None,
+            levels: None,
         })
+    }
+
+    /// With the nested objects that are in the documents.
+    pub fn with(self, levels: Arc<Levels>) -> Self {
+        Self { levels: Some(levels.clone()), ..self.within(&levels) }
+    }
+
+    /// For one of these levels of nested objects.
+    pub fn within(self, levels: &Levels) -> Self {
+        Self { attached: Some(levels.attach(&self.searcher)), ..self }
+    }
+
+    /// All nested objects of the split, if it has any.
+    pub fn levels(&self) -> Option<Arc<Levels>> {
+        self.levels.clone().or_else(|| self.attached.as_ref()?.levels())
     }
 
     pub(crate) fn searcher(&self) -> &Searcher {
