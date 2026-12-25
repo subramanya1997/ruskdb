@@ -390,6 +390,11 @@ fn add_missing(fields: &mut BTreeMap<String, FieldMapping>, new: &BTreeMap<Strin
 /// Puts fields named `a.b` into an object `a`, and settles all of them.
 fn settle_fields(fields: &mut BTreeMap<String, FieldMapping>, path: &str, objects: bool) -> Result<()> {
     let full = |name: &str| if path.is_empty() { name.to_string() } else { format!("{path}.{name}") };
+    let around = if path.is_empty() { 0 } else { path.split('.').count() };
+    // Before anything is done for each of the objects around a field.
+    if fields.keys().any(|name| around + name.split('.').count() > DEEPEST) {
+        return Err(too_deep(DEEPEST as u64));
+    }
     if objects {
         for (name, field) in std::mem::take(fields) {
             if name.split('.').any(|part| part.trim().is_empty()) {
@@ -496,8 +501,14 @@ const ROOT_OPTIONS: &[&str] = &[
     "subobjects",
 ];
 
-/// Nesting deeper than this is refused.
-const MAX_DEPTH: usize = 20;
+/// Objects within objects, whatever the limit of an index. Each takes two
+/// levels of the JSON a mapping is stored as, and that can only be read again
+/// if it has less than 128.
+pub(crate) const DEEPEST: usize = 50;
+
+pub(crate) fn too_deep(limit: u64) -> Error {
+    mapping_error(format!("Limit of mapping depth [{limit}] has been exceeded"))
+}
 
 impl Mapping {
     pub fn new(properties: impl IntoIterator<Item = (String, FieldMapping)>) -> Self {
@@ -547,15 +558,15 @@ impl Mapping {
             }
         }
         let objects = self.options.get("subobjects").and_then(Value::as_bool).unwrap_or(true);
-        settle_fields(&mut self.properties, "", objects)?;
-        match self.leaves().iter().map(|leaf| leaf.path.split('.').count()).max() {
-            Some(depth) if depth > MAX_DEPTH => Err(Problem::bad(
-                "illegal_argument_exception",
-                format!("Limit of mapping depth [{MAX_DEPTH}] has been exceeded"),
-            )
-            .into()),
-            _ => Ok(()),
+        settle_fields(&mut self.properties, "", objects)
+    }
+
+    /// Names in the longest path there is.
+    pub fn depth(&self) -> usize {
+        fn of(fields: &BTreeMap<String, FieldMapping>) -> usize {
+            fields.values().map(|field| 1 + of(&field.properties)).max().unwrap_or(0)
         }
+        of(&self.properties)
     }
 
     pub fn dynamic(&self) -> Option<Dynamic> {
@@ -600,6 +611,31 @@ impl Mapping {
             self.options.remove("runtime");
         }
         Ok(())
+    }
+
+    /// Whether fields that are there are something else in `new`.
+    pub fn differs(&self, new: &BTreeMap<String, FieldMapping>) -> bool {
+        fn differ(fields: &BTreeMap<String, FieldMapping>, new: &BTreeMap<String, FieldMapping>) -> bool {
+            new.iter().any(|(name, field)| match fields.get(name) {
+                Some(known) if known.kind.is_object() && field.kind.is_object() => {
+                    differ(&known.properties, &field.properties)
+                }
+                Some(known) => known != field,
+                None => false,
+            })
+        }
+        differ(&self.properties, new)
+    }
+
+    /// Whether there are fields in `new` that are not there yet.
+    pub fn lacks(&self, new: &BTreeMap<String, FieldMapping>) -> bool {
+        fn lack(fields: &BTreeMap<String, FieldMapping>, new: &BTreeMap<String, FieldMapping>) -> bool {
+            new.iter().any(|(name, field)| match fields.get(name) {
+                Some(known) => known.kind.is_object() && lack(&known.properties, &field.properties),
+                None => true,
+            })
+        }
+        lack(&self.properties, new)
     }
 
     /// Adds the fields of `new` that are not there yet, whatever it says
@@ -690,7 +726,7 @@ pub struct Leaf<'a> {
     pub sub_field: bool,
 }
 
-fn in_mapping(error: Error) -> Error {
+pub(crate) fn in_mapping(error: Error) -> Error {
     match error {
         Error::Problem(cause) if cause.kind == "mapper_parsing_exception" => {
             let reason = format!("Failed to parse mapping: {}", cause.reason);

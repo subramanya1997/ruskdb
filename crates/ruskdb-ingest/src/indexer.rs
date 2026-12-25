@@ -16,8 +16,8 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use parking_lot::{Mutex, RwLock};
-use ruskdb_common::{Error, Result};
-use ruskdb_metastore::{Metastore, SplitMeta, now_ms, split_key};
+use ruskdb_common::{Error, IndexConfig, Result};
+use ruskdb_metastore::{Manifest, Metastore, SplitMeta, now_ms, split_key};
 use ruskdb_split::{DocMapper, build_split_file};
 use ruskdb_storage::Storage;
 use tantivy::merge_policy::NoMergePolicy;
@@ -97,20 +97,46 @@ type Ack = oneshot::Sender<Vec<Result<Done, Arc<Error>>>>;
 /// mapper made fits an index made for a later one.
 pub(crate) struct Mappers {
     now: RwLock<Arc<DocMapper>>,
+    /// The config that one was made for, and the last version of the manifest
+    /// it was compared with.
+    seen: Mutex<(u64, IndexConfig)>,
     /// Those replaced that someone may still hold.
     earlier: Mutex<Vec<Weak<DocMapper>>>,
 }
 
 impl Mappers {
-    pub fn new(mapper: DocMapper) -> Self {
-        Self { now: RwLock::new(Arc::new(mapper)), earlier: Mutex::default() }
+    pub fn new(manifest: &Manifest) -> Result<Self> {
+        Ok(Self {
+            now: RwLock::new(Arc::new(DocMapper::new(&manifest.config)?)),
+            seen: Mutex::new((manifest.version, manifest.config.clone())),
+            earlier: Mutex::default(),
+        })
+    }
+
+    /// Has documents prepared by what the manifest says from here on.
+    pub fn follow(&self, manifest: &Manifest) -> Result<()> {
+        let mut seen = self.seen.lock();
+        if seen.0 >= manifest.version {
+            return Ok(());
+        }
+        let (before, now) = (&seen.1, &manifest.config);
+        let same = before.mapping == now.mapping
+            && before.field_order == now.field_order
+            && before.settings == now.settings
+            && before.analysis == now.analysis;
+        if !same {
+            self.replace(DocMapper::new(now)?);
+            seen.1 = now.clone();
+        }
+        seen.0 = manifest.version;
+        Ok(())
     }
 
     pub fn now(&self) -> Arc<DocMapper> {
         self.now.read().clone()
     }
 
-    pub fn replace(&self, mapper: DocMapper) {
+    fn replace(&self, mapper: DocMapper) {
         let before = std::mem::replace(&mut *self.now.write(), Arc::new(mapper));
         let mut earlier = self.earlier.lock();
         earlier.retain(|mapper| mapper.strong_count() > 0);

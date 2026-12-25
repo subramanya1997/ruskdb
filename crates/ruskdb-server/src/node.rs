@@ -131,7 +131,7 @@ impl Node {
         }
         // Builds every analyzer, so a bad definition is refused now rather
         // than when the first document arrives.
-        ruskdb_split::DocMapper::new(&config)?;
+        ruskdb_split::DocMapper::check(&config)?;
         self.check_aliases(&config, &aliases)?;
         let manifest = self.metastore.create_index(config).await?;
         self.settle_aliases(&manifest, &aliases).await?;

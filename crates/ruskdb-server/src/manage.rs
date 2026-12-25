@@ -50,7 +50,10 @@ impl Node {
                 return Err(Error::Conflict(String::new()));
             }
             // Refused before it is there to stay.
-            ruskdb_split::DocMapper::new(&manifest.config).map(|_| ())
+            match manifest.config.mapping == before.mapping {
+                true => ruskdb_split::DocMapper::new(&manifest.config).map(|_| ()),
+                false => ruskdb_split::DocMapper::check(&manifest.config),
+            }
         });
         match committed.await {
             Err(Error::Conflict(_)) if !changed => Ok(false),

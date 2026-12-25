@@ -1,6 +1,7 @@
 //! The write path: group commit, split building, publishing, compaction.
 
 mod compactor;
+mod growth;
 mod ids;
 mod indexer;
 mod merge_policy;
@@ -14,7 +15,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use parking_lot::Mutex;
-use ruskdb_common::{Error, IndexConfig, Mapping, Problem, Result};
+use ruskdb_common::{Error, Mapping, Problem, Result};
 use ruskdb_metastore::{Access, Manifest, Metastore, SplitMeta};
 use ruskdb_split::{Built, DocMapper, NewFields, SplitCache};
 use ruskdb_storage::Storage;
@@ -264,20 +265,10 @@ impl PreparedBatch {
             (Action::Index, Some(_)) => indexer::Write::Replace,
             (Action::Create, Some(_)) => indexer::Write::Create,
             (Action::Delete, Some(_)) => indexer::Write::Delete,
-            (Action::Update(update), Some(_)) => {
+            (Action::Update(_), Some(_)) => {
                 patch::check(&input.raw)?;
-                let mut missing = Mapping::default();
-                let upsert = match &update.upsert {
-                    Upsert::Document(raw) => Some(raw),
-                    _ => None,
-                };
-                for raw in [Some(&input.raw), upsert].into_iter().flatten() {
-                    // Whether it is any good is seen when it is applied.
-                    if let Ok(value) = serde_json::from_str(raw) {
-                        missing.add_missing(&self.mapper.missing(&value));
-                    }
-                }
-                return Ok((indexer::Write::Update, None, missing.properties));
+                // Which fields that brings is seen when it is applied.
+                return Ok((indexer::Write::Update, None, NewFields::new()));
             }
             (Action::Delete | Action::Update(_), None) => {
                 return Err(Error::invalid("an _id is required to delete or update a document"));
@@ -294,8 +285,7 @@ impl PreparedBatch {
             let plain = input.condition.is_none() && !mapper.routing().matters();
             return Ok((if plain { write } else { indexer::Write::Update }, None, NewFields::new()));
         }
-        let Built { mut doc, timestamp, missing } =
-            build(&self.mapper, id, &input.raw, &mut self.multi_valued)?;
+        let Built { mut doc, times, missing } = build(&self.mapper, id, &input.raw, &mut self.multi_valued)?;
         // What comes of it depends on the document there is.
         if input.condition.is_some() {
             return Ok((indexer::Write::Update, None, missing));
@@ -303,7 +293,7 @@ impl PreparedBatch {
         if let Some(routing) = &input.routing {
             self.mapper.set_routing(&mut doc, routing);
         }
-        self.time_range = indexer::merge_time_range(self.time_range, timestamp.map(|t| (t, t)));
+        self.time_range = indexer::merge_time_range(self.time_range, times);
         Ok((write, Some(doc), missing))
     }
 
@@ -323,10 +313,6 @@ fn build(mapper: &DocMapper, id: &str, raw: &str, multi_valued: &mut BTreeSet<St
     mapper.build_tracking(id, raw, &value, multi_valued)
 }
 
-/// Times the mapping is made to grow for one batch. Once is enough, unless
-/// documents have to be refused for want of room.
-const MAX_GROWTHS: usize = 20;
-
 /// Times documents are prepared for an index that is deleted and recreated
 /// under them before that is reported.
 const MAX_PREPARATIONS: usize = 4;
@@ -337,33 +323,9 @@ const MAX_MERGE_CONFLICTS: usize = 5;
 struct IndexerHandle {
     /// Which index of this name it writes to.
     uuid: String,
-    /// The config its mapper was made for, and the last version of the
-    /// manifest it was compared with.
-    seen: Mutex<(u64, IndexConfig)>,
     mappers: Arc<indexer::Mappers>,
     tx: mpsc::Sender<indexer::Batch>,
     task: JoinHandle<()>,
-}
-
-impl IndexerHandle {
-    /// Has documents prepared by what the manifest says from here on.
-    fn follow(&self, manifest: &Manifest) -> Result<()> {
-        let mut seen = self.seen.lock();
-        if seen.0 >= manifest.version {
-            return Ok(());
-        }
-        let (before, now) = (&seen.1, &manifest.config);
-        let same = before.mapping == now.mapping
-            && before.field_order == now.field_order
-            && before.settings == now.settings
-            && before.analysis == now.analysis;
-        if !same {
-            self.mappers.replace(DocMapper::new(now)?);
-            seen.1 = now.clone();
-        }
-        seen.0 = manifest.version;
-        Ok(())
-    }
 }
 
 struct Inner {
@@ -471,53 +433,21 @@ impl IngestService {
                 let prepare = move || PreparedBatch::without(&mapper, docs, &refused);
                 tokio::task::spawn_blocking(prepare).await.map_err(Error::internal)?
             };
-            if batch.missing.is_empty() || growths == MAX_GROWTHS {
+            if batch.missing.is_empty() {
                 return Ok((mapper, batch));
             }
-            let more = self.discover(index, &uuid, &batch.missing).await?;
+            let mut more = HashMap::new();
+            if growths < growth::MAX_GROWTHS {
+                let last_rounds = growths >= growth::MAX_GROWTHS / 2;
+                let grown =
+                    growth::grow(&self.inner.metastore, index, &uuid, &batch.missing, last_rounds).await?;
+                more = grown.refused;
+            } else {
+                more.extend(batch.missing.iter().map(|(number, _)| (*number, growth::never_settled())));
+            }
             Arc::make_mut(&mut refused).extend(more);
         }
-        unreachable!("returned at the limit")
-    }
-
-    /// Adds new fields to the mapping of the index. Returns the documents, by
-    /// their number, whose fields cannot be added.
-    async fn discover(
-        &self,
-        index: &str,
-        uuid: &str,
-        missing: &[(usize, NewFields)],
-    ) -> Result<HashMap<usize, Error>> {
-        let mut refused = HashMap::new();
-        let mut changed = false;
-        let committed = self.inner.metastore.commit(index, |manifest| {
-            if manifest.uuid != uuid {
-                return Err(publish::recreated(index));
-            }
-            (refused, changed) = (HashMap::new(), false);
-            for (number, fields) in missing {
-                match manifest.config.discover(fields) {
-                    Ok(added) => changed |= added,
-                    Err(Error::Problem(why)) => {
-                        let reason = format!("failed to parse: {}", why.reason);
-                        let problem = Problem::bad("document_parsing_exception", reason).because(*why);
-                        refused.insert(*number, problem.into());
-                    }
-                    Err(other) => return Err(other),
-                }
-            }
-            // Others may have added all of it already.
-            if changed { Ok(()) } else { Err(Error::Conflict(String::new())) }
-        });
-        match committed.await {
-            Err(Error::Conflict(_)) if !changed => Ok(refused),
-            Err(error) => Err(error),
-            Ok(manifest) => {
-                let fields = manifest.config.mapping.num_fields();
-                tracing::info!(index, version = manifest.version, fields, "mapping has grown");
-                Ok(refused)
-            }
-        }
+        unreachable!("there are only so many documents to refuse")
     }
 
     /// Carries out a batch and returns once that is durable and searchable.
@@ -590,20 +520,19 @@ impl IngestService {
         if let Some(manifest) = self.inner.metastore.cached(index).filter(|manifest| !manifest.deleted)
             && let Some(handle) = known(&manifest)
         {
-            handle.follow(&manifest)?;
+            handle.mappers.follow(&manifest)?;
             return Ok(handle);
         }
         let manifest = self.inner.metastore.manifest(index, Duration::from_secs(1)).await?;
-        let mapper = DocMapper::new(&manifest.config)?;
+        let mappers = Arc::new(indexer::Mappers::new(&manifest)?);
         let mut indexers = self.inner.indexers.lock();
         if let Some(handle) = indexers.get(index)
             && handle.uuid == manifest.uuid
         {
-            handle.follow(&manifest)?;
+            handle.mappers.follow(&manifest)?;
             return Ok(handle.clone());
         }
         let (tx, rx) = mpsc::channel(64);
-        let mappers = Arc::new(indexer::Mappers::new(mapper));
         let ctx = indexer::IndexerContext {
             index: index.to_string(),
             uuid: manifest.uuid.clone(),
@@ -616,7 +545,6 @@ impl IngestService {
         };
         let handle = Arc::new(IndexerHandle {
             uuid: manifest.uuid.clone(),
-            seen: Mutex::new((manifest.version, manifest.config.clone())),
             mappers,
             tx,
             task: tokio::spawn(indexer::run(ctx, rx)),
