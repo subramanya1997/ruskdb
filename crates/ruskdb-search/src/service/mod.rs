@@ -9,6 +9,7 @@ mod inner;
 mod maintenance;
 mod possible;
 mod snapshot;
+mod suggestions;
 mod validate;
 mod vocabulary;
 

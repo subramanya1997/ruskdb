@@ -28,6 +28,7 @@ use crate::request::{SearchRequest, Slice, TrackTotal};
 use crate::rescore::{self, Pass, Scoring};
 use crate::response::{SearchResponse, SearchStats};
 use crate::restrict::Share;
+use crate::suggesters::Suggested;
 use crate::top::{self, Candidate};
 
 /// Hits a page may reach down to, unless the index says otherwise.
@@ -50,6 +51,7 @@ pub(super) struct Gathered {
     pub capped: bool,
     pub max_score: Option<f32>,
     pub cut_short: bool,
+    pub suggested: Option<Suggested>,
     pub timed_out: bool,
     pub stats: SearchStats,
 }
@@ -269,6 +271,7 @@ impl SearchService {
             capped: false,
             max_score: None,
             cut_short: false,
+            suggested: None,
             timed_out: false,
             stats,
         };
@@ -277,6 +280,9 @@ impl SearchService {
         let match_all = request.is_match_all();
         let everything =
             match_all && hits_query.is_none() && limits.min_score.is_none() && request.slice.is_none();
+        if let Some(asked) = request.suggest.as_ref().filter(|asked| !asked.is_empty()) {
+            found.suggested = Some(self.suggested(part, &ctx, asked).await?);
+        }
         if request.only_suggests() {
             found.stats.splits_pruned = stats.splits_total;
             return Ok(Outcome::Gathered(Box::new(found)));

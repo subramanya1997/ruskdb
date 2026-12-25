@@ -128,6 +128,7 @@ impl SearchService {
         }
         let mut stats = SearchStats::default();
         let mut capped = false;
+        let mut suggested = Vec::new();
         let mut merged_aggs: Option<IntermediateAggregationResults> = None;
         let mut candidates: Vec<Placed> = Vec::new();
         for (at, found) in gathered.iter_mut().enumerate() {
@@ -138,6 +139,7 @@ impl SearchService {
             if found.cut_short {
                 response.terminated_early = Some(true);
             }
+            suggested.extend(found.suggested.take());
             stats.splits_total += found.stats.splits_total;
             stats.splits_pruned += found.stats.splits_pruned;
             stats.splits_searched += found.stats.splits_searched;
@@ -151,6 +153,9 @@ impl SearchService {
                 }
             }
             candidates.extend(found.candidates.drain(..).map(|candidate| (at, candidate)));
+        }
+        if let Some(asked) = request.suggest.as_ref().filter(|_| !suggested.is_empty()) {
+            response.suggest = Some(asked.finish(suggested, request.typed_keys)?);
         }
         response.stats = stats;
         // Ties break on index, split and document order, so paging is stable.
@@ -251,6 +256,7 @@ fn in_order(request: &SearchRequest, moment: Moment<'_>) -> bool {
     (moment.after.is_some() || request.all_or_nothing)
         && request.track_total == TrackTotal::No
         && request.aggs.is_none()
+        && request.suggest.is_none()
         && matches!(&request.sort[..], [key] if key.field == "_shard_doc" && !key.descending)
 }
 
