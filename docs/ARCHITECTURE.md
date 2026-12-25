@@ -328,7 +328,10 @@ sees the old document or the new one, never both and never neither.
   merge runs, their deletion is carried over to the output. For keywords and
   other fields without recorded lengths the words that remain are counted
   anew, since Tantivy only estimates them: so replacing the same documents over
-  and over does not shift their scores.
+  and over does not shift their scores, or make the tokens of a `sparse_vector`
+  look more frequent than they are. The same is done where a request writes a
+  document twice. A split says in its `meta.json` that its counts are right;
+  one from before that was noted is counted at its next merge.
 - **Automatic ids** are unique by construction and skip the lookup.
 - **Recreated indexes.** Documents prepared for an index that was deleted and
   created again meanwhile are prepared anew for the new mapping. If that keeps
