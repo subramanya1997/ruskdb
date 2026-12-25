@@ -104,6 +104,9 @@ pub struct SplitMeta {
     /// each field that is for vectors.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub vectors: BTreeMap<String, u64>,
+    /// Bytes of each field of suggestions, which are part of the size.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub suggested_bytes: BTreeMap<String, u64>,
 }
 
 /// Which documents of a split have another version than 1, by their place
@@ -883,6 +886,7 @@ mod tests {
             first_seq_no: 0,
             versions: None,
             vectors: BTreeMap::new(),
+            suggested_bytes: BTreeMap::new(),
         }
     }
 

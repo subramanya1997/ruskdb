@@ -102,6 +102,10 @@ impl Level {
                 let why = "type [dense_vector] in nested objects is not supported yet";
                 return Err(Error::invalid(format!("field [{}]: {why}", vector.name)));
             }
+            if let Some(field) = mapper.completions.first() {
+                let why = "type [completion] in nested objects is not supported yet";
+                return Err(Error::invalid(format!("field [{}]: {why}", field.name)));
+            }
             if let Some(field) = mapper.features.first().filter(|_| nested.in_above || nested.in_documents) {
                 let (name, kind) = (&field.name, field.options.kind.name());
                 let why = "in nested objects that are included in what they are in is not supported yet";

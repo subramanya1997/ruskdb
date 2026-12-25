@@ -297,8 +297,11 @@ fn sign_of(path: &str, mapper: &DocMapper) -> Option<Sign> {
             None => Some(Sign::Of(field.field)),
             listed => listed,
         },
-        None if mapper.lookup(path).is_some() => None,
-        None => mapper.special(path).and_then(|_| listed(path)),
+        None => match mapper.completion(path) {
+            Some(suggested) => Some(Sign::Of(suggested.field)),
+            None if mapper.lookup(path).is_some() => None,
+            None => mapper.special(path).and_then(|_| listed(path)),
+        },
     }
 }
 

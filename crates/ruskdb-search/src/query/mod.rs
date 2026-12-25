@@ -73,6 +73,7 @@ pub(crate) use self::distance::text as distance_text;
 pub(crate) use self::flat::flat_score;
 use self::kinds::{Shingling, is_searched_by_pattern};
 use self::mishap::Mishap;
+pub(crate) use self::options::Fuzziness;
 pub(crate) use self::options::{
     ON_SHARDS, Options, illegal, not_created, not_yet, on_shard, scalar_text, unreadable,
 };
@@ -368,7 +369,9 @@ impl QueryBuilder {
         let features = || self.mapper.feature_field(name).map(|field| (field.field, FieldType::Binary));
         // There is nothing at all of these.
         let lookup = || self.mapper.lookup(name).map(|_| (self.mapper.source_field(), FieldType::Binary));
-        match self.mapper.field(name).or_else(keyed).or_else(features).or_else(lookup) {
+        let completion = || self.mapper.completion(name).map(|field| (field.field, FieldType::Binary));
+        let own = || keyed().or_else(features).or_else(lookup).or_else(completion);
+        match self.mapper.field(name).or_else(own) {
             Some(field) => Ok(field),
             None if self.mapper.vector(name).is_some() => {
                 Err(refused(format!("Field [{name}] of type [dense_vector] doesn't support term queries")))

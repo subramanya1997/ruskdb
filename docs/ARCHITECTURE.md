@@ -910,8 +910,8 @@ does nothing of all this.
 
 What is different from Elasticsearch:
 
-- For nested objects, `dense_vector`, `significant_text`, `collapse` in
-  `inner_hits` and `explain` in `top_hits` are refused. So is a
+- For nested objects, `dense_vector`, `completion`, `significant_text`,
+  `collapse` in `inner_hits` and `explain` in `top_hits` are refused. So is a
   document whose objects have a new field with a list of 128 or more floats,
   which would become a `dense_vector`.
 - Inner hits cannot be sorted by a field of the document around them, nor
@@ -1148,9 +1148,48 @@ The rest of what a search product expects, by milestone:
   walk skips every word that starts too differently. A word not looked up
   before takes 0.3 to 0.7 ms among half a million.
 - Phrase and proximity: `match_phrase` with `slop`, `match_phrase_prefix`.
-- Autocomplete: edge-ngram fields first, a completion suggester later.
+- Autocomplete: `completion` fields, `search_as_you_type`, edge n-grams.
 - Highlighting, field boosts, `multi_match`, `function_score`, `rescore`.
 - Facets through `terms` aggregations on keyword fields.
+
+### Suggestions while somebody types
+
+A field of the type `completion` has texts with weights. Asked for what begins
+the way somebody has typed, it gives the heaviest. Elasticsearch keeps these
+texts in memory. Here they stay in the split and are read like everything
+else, so a field that is not asked costs a node nothing.
+
+- **The terms of a field of their own hold the texts.** A term is the row of
+  words that the analyzer makes of a text, then its weight, the greater the
+  earlier, then the text itself. With contexts it begins with one of those.
+  So what begins the same way is a stretch of neighbours in the dictionary,
+  whose blocks are found with a few reads. A document may have several texts.
+  The same text may have another weight for each context.
+- **A file beside the terms has their weights**, by place, and the greatest of
+  every 1024. The heaviest ten of a stretch of any length come from the chunks
+  with the greatest weights, which are looked at first; most are never read.
+  The file is made from the terms whenever a split is put together, so merging
+  needs nothing of its own.
+- **`fuzzy` and `regex`** walk the dictionary with an automaton and jump over
+  what cannot match. What a request may look at this way is limited, and one
+  that asks for more is refused.
+- **Documents that are deleted** are passed over, and the next text takes
+  their place.
+- `_stats` tells the bytes of terms and weights for each field, which are noted
+  in the manifest when a split is written.
+
+What is different from Elasticsearch:
+
+- Texts with the same score come in the order of their words, whatever split
+  they are in. There it depends on the segments.
+- There are always as many as asked for if there are that many. There some may
+  be missing.
+- The words of the texts are not searched: `match`, `term` and the like on
+  such a field are refused, and clauses on all fields leave it out.
+- Sub-fields of other types have the texts alone. There the names and values
+  that a text comes with are among the words of the sub-field.
+- `regex` goes by letters, not by bytes, and `flags` have to be names.
+- `size` is 10,000 at most, and a pattern has 1,000 letters at most.
 
 ### Scripts
 
@@ -1585,7 +1624,7 @@ traffic it unlocks:
   pipeline aggregations over their results. It is bound to the mapping of each
   index, reads columns a block at a time, and joins what segments, splits and
   indexes find before anything is cut off or computed from it.
-- `suggest` with `term` and `phrase`; `highlight`; `collapse`; `rescore`;
+- `suggest` with `term`, `phrase` and `completion`; `highlight`; `collapse`; `rescore`;
   `profile`.
 - Page after page: `_search/scroll`, `_pit`, `search_after`, `slice`.
 - `_count`, `_msearch`, `_search/template`, `_msearch/template`,

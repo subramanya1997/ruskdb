@@ -224,12 +224,20 @@ pub struct Tally {
     pub groups: BTreeMap<String, Group>,
     /// Bytes of the smallest and the largest split.
     pub split_sizes: Option<(u64, u64)>,
+    /// Bytes of each field of suggestions.
+    pub suggested_bytes: BTreeMap<String, u64>,
     pub loads: Loads,
 }
 
 impl Default for Tally {
     fn default() -> Self {
-        Self { counts: [0; COUNTS], groups: BTreeMap::new(), split_sizes: None, loads: Loads::default() }
+        Self {
+            counts: [0; COUNTS],
+            groups: BTreeMap::new(),
+            split_sizes: None,
+            suggested_bytes: BTreeMap::new(),
+            loads: Loads::default(),
+        }
     }
 }
 
@@ -259,6 +267,9 @@ impl Tally {
             (Some((least, most)), Some((a, b))) => Some((least.min(a), most.max(b))),
             (one, other) => one.or(other),
         };
+        for (field, more) in &other.suggested_bytes {
+            *self.suggested_bytes.entry(field.clone()).or_default() += more;
+        }
         let (own, more) = (&mut self.loads, other.loads);
         *own = Loads {
             counted: own.counted + more.counted,
@@ -501,10 +512,15 @@ impl Node {
         let counters = self.counters.of(manifest);
         let merges = self.ingest.merges(manifest);
         let sizes = || manifest.splits.iter().map(|split| split.size_bytes);
+        let mut suggested_bytes = BTreeMap::new();
+        for (field, bytes) in manifest.splits.iter().flat_map(|split| &split.suggested_bytes) {
+            *suggested_bytes.entry(field.clone()).or_default() += bytes;
+        }
         let mut tally = Tally {
             counts: std::array::from_fn(|i| counters.counts[i].load(Relaxed)),
             groups: counters.groups.lock().clone(),
             split_sizes: sizes().min().zip(sizes().max()),
+            suggested_bytes,
             loads: counters.loads(),
         };
         for (count, n) in [

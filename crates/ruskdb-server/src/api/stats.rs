@@ -66,8 +66,9 @@ pub(super) struct Wanted {
     metrics: Vec<&'static str>,
     /// Patterns for the groups of searches to list.
     groups: Vec<String>,
-    /// Whether fields were asked for, of which there is nothing to list.
-    fields: (bool, bool),
+    /// Patterns for the fields to list, of suggestions and of what is held
+    /// in memory.
+    fields: (Vec<String>, Vec<String>),
     file_sizes: bool,
 }
 
@@ -121,8 +122,11 @@ impl Wanted {
                 known.extend(["fields", name]);
             }
         }
-        let has = |names: [&str; 2]| names.iter().any(|name| params.contains_key(*name));
-        self.fields = (has(["fields", "completion_fields"]), has(["fields", "fielddata_fields"]));
+        let fields = |own: &str| {
+            let names = params.get(own).or_else(|| params.get("fields")).filter(|names| !names.is_empty());
+            names.map(|names| names.split(',').map(str::to_string).collect()).unwrap_or_default()
+        };
+        self.fields = (fields("completion_fields"), fields("fielddata_fields"));
         self.file_sizes = strict_flag(params, "include_segment_file_sizes")?.unwrap_or(false);
         let mut unknown: Vec<&str> =
             params.keys().map(String::as_str).filter(|name| !known.contains(name)).collect();
@@ -163,15 +167,20 @@ impl Wanted {
             // built from them that would be kept.
             "fielddata" => {
                 let mut out = json!({ "memory_size_in_bytes": 0, "evictions": 0 });
-                if self.fields.1 {
+                if !self.fields.1.is_empty() {
                     out["fields"] = json!({});
                 }
                 out
             }
             "completion" => {
-                let mut out = json!({ "size_in_bytes": 0 });
-                if self.fields.0 {
-                    out["fields"] = json!({});
+                let all = &tally.suggested_bytes;
+                let mut out = json!({ "size_in_bytes": all.values().sum::<u64>() });
+                if !self.fields.0.is_empty() {
+                    let is_wanted = |name: &str| self.fields.0.iter().any(|pattern| matches(pattern, name));
+                    let fields = all.iter().filter(|(name, _)| is_wanted(name));
+                    let fields =
+                        fields.map(|(name, bytes)| (name.clone(), json!({ "size_in_bytes": bytes })));
+                    out["fields"] = fields.collect::<Map<_, _>>().into();
                 }
                 out
             }
@@ -402,6 +411,7 @@ async fn show(node: &Node, uri: &Uri, index: &str, metrics: Option<&str>, params
         if config.closed && !unloaded {
             tally[Count::Splits] = 0;
             tally.split_sizes = None;
+            tally.suggested_bytes.clear();
         }
         all.add(&tally);
         if level == Level::Cluster {

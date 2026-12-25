@@ -147,7 +147,11 @@ fn in_object<'v>(at: &str, object: &'v Map<String, Value>, path: &str) -> Vec<&'
     out
 }
 
-fn taken_apart<'v>(field: &MappedField, found: Vec<&'v Value>) -> Vec<&'v Value> {
+fn taken_apart<'v>(field: &MappedField, mut found: Vec<&'v Value>) -> Vec<&'v Value> {
+    if field.of_suggestions {
+        let text = |value: &'v Value| value.as_object().map_or(Some(value), |object| object.get("input"));
+        found = found.into_iter().flat_map(leaves).filter_map(text).collect();
+    }
     match field.kind {
         Kind::GeoPoint => found.into_iter().flat_map(points_in).flatten().collect(),
         _ => found.into_iter().flat_map(leaves).collect(),

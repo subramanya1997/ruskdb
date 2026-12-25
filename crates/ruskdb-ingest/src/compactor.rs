@@ -276,6 +276,7 @@ pub async fn merge_splits(
         first_seq_no: 0,
         versions: None,
         vectors,
+        suggested_bytes: built.suggested_bytes,
     };
     let expected: u64 = inputs.iter().map(|s| s.num_docs).sum();
     if output.num_docs != expected {

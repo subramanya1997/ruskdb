@@ -13,7 +13,7 @@ use crate::kind::mapping_error;
 use crate::names::priority;
 use crate::runtime::{script_text, settle_calculated};
 use crate::source::{merge_source, settle_source};
-use crate::{Error, FieldType, Kind, Problem, Result, features, vectors};
+use crate::{Error, FieldType, Kind, Problem, Result, completion, features, vectors};
 
 /// What happens to a field of a document that the mapping does not know.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -267,6 +267,8 @@ impl FieldMapping {
             vectors::settle(self, path)?;
         } else if kind.has_features() {
             features::settle(self)?;
+        } else if kind == Kind::Completion {
+            completion::settle(self)?;
         } else {
             self.options.retain(|option, value| !is_default(kind, option, value));
         }
@@ -583,6 +585,7 @@ impl FieldMapping {
             (Kind::Flattened | Kind::GeoPoint | Kind::RankFeature, "null_value") => false,
             (Kind::Flattened, "depth_limit" | "passthrough") | (Kind::Alias, "path") => true,
             (Kind::ConstantKeyword, "value") => is_completed,
+            (Kind::Completion, "max_input_length") => true,
             (Kind::SparseVector, "store" | "index_options") => true,
             _ => CHANGEABLE.contains(&option),
         };
@@ -599,6 +602,7 @@ impl FieldMapping {
             let said = |options: &Map<String, Value>| match options.get(option) {
                 script if option == "script" => script_text(script),
                 value if self.kind.has_features() => features::said(option, value),
+                value if self.kind == Kind::Completion => completion::said(option, value),
                 Some(point) if is_point => format!("{}, {}", point["lat"], point["lon"]),
                 value => value.map_or(unsaid.into(), java_text),
             };
@@ -652,6 +656,8 @@ const FLAGS: &[&str] = &[
     "normalizer_skip_store_original_value",
     "norms",
     "positive_score_impact",
+    "preserve_position_increments",
+    "preserve_separators",
     "split_queries_on_whitespace",
     "store",
     "time_series_dimension",

@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use tantivy::directory::Directory;
 use tantivy::{Index, ReloadPolicy};
 
+use crate::completion::{CompletionField, Weights, count_bytes, weights_path, write_weights};
 use crate::deletes::DeletedDocs;
 use crate::directory::RecordingDirectory;
 use crate::index_err;
@@ -86,6 +87,8 @@ pub struct BuiltSplit {
     pub data: Bytes,
     pub footer_offset: u64,
     pub num_docs: u64,
+    /// Bytes of each field of suggestions.
+    pub suggested_bytes: BTreeMap<String, u64>,
 }
 
 /// A split written to a local file, ready to upload.
@@ -94,6 +97,8 @@ pub struct BuiltSplitFile {
     pub size_bytes: u64,
     pub footer_offset: u64,
     pub num_docs: u64,
+    /// Bytes of each field of suggestions.
+    pub suggested_bytes: BTreeMap<String, u64>,
 }
 
 /// Packs the committed tantivy index in `scratch` into a split held in memory.
@@ -102,7 +107,8 @@ pub struct BuiltSplitFile {
 pub fn build_split(scratch: &ScratchDirectory) -> Result<BuiltSplit> {
     let mut data = Vec::new();
     let layout = write_split(scratch, &mut data)?;
-    Ok(BuiltSplit { data: Bytes::from(data), footer_offset: layout.footer_offset, num_docs: layout.num_docs })
+    let Layout { footer_offset, num_docs, suggested_bytes, .. } = layout;
+    Ok(BuiltSplit { data: Bytes::from(data), footer_offset, num_docs, suggested_bytes })
 }
 
 /// Packs the committed tantivy index in `scratch` into a split at `out`,
@@ -118,6 +124,7 @@ pub fn build_split_file(scratch: &ScratchDirectory, out: &Path) -> Result<BuiltS
         size_bytes: layout.size_bytes,
         footer_offset: layout.footer_offset,
         num_docs: layout.num_docs,
+        suggested_bytes: layout.suggested_bytes,
     })
 }
 
@@ -125,6 +132,7 @@ struct Layout {
     size_bytes: u64,
     footer_offset: u64,
     num_docs: u64,
+    suggested_bytes: BTreeMap<String, u64>,
 }
 
 fn write_split(scratch: &ScratchDirectory, out: &mut impl Write) -> Result<Layout> {
@@ -143,9 +151,19 @@ fn write_split(scratch: &ScratchDirectory, out: &mut impl Write) -> Result<Layou
     let tables = metas.segments.iter().map(|segment| table_path(&segment.id().uuid_string()));
     names.extend(tables);
     names.extend(metas.segments.iter().map(|segment| vectors_path(&segment.id().uuid_string())));
-    replay(&index, scratch, &recorder, table_path)?;
+    let suggests =
+        index.schema().fields().any(|(_, entry)| CompletionField::is_called(entry.name()).is_some());
+    if suggests {
+        write_weights(scratch)?;
+        names.extend(metas.segments.iter().map(|segment| weights_path(&segment.id().uuid_string())));
+    }
+    let searcher = replay(&index, scratch, &recorder, table_path)?;
     for segment in &metas.segments {
-        SegmentVectors::open(index.directory(), &segment.id().uuid_string())?;
+        let segment = segment.id().uuid_string();
+        SegmentVectors::open(index.directory(), &segment)?;
+        if suggests {
+            Weights::open(index.directory(), &segment, "")?;
+        }
     }
     let levels = Path::new(LEVELS_FILE);
     if scratch.has(levels) {
@@ -162,6 +180,11 @@ fn write_split(scratch: &ScratchDirectory, out: &mut impl Write) -> Result<Layou
     names.retain(|name| scratch.has(name));
     names.sort();
     let recorded = recorder.take();
+    let mut suggested_bytes = BTreeMap::new();
+    for segment in searcher.segment_readers().iter().filter(|_| suggests) {
+        count_bytes(index.directory(), segment, &mut suggested_bytes)?;
+    }
+    drop(searcher);
 
     let mut written = 0u64;
     let mut files = Vec::with_capacity(names.len());
@@ -217,7 +240,7 @@ fn write_split(scratch: &ScratchDirectory, out: &mut impl Write) -> Result<Layou
     written += footer.len() as u64 + 8;
     out.flush().map_err(index_err)?;
 
-    Ok(Layout { size_bytes: written, footer_offset, num_docs })
+    Ok(Layout { size_bytes: written, footer_offset, num_docs, suggested_bytes })
 }
 
 /// Does what a searcher does when it opens an index, so that every range of
@@ -228,7 +251,7 @@ fn replay(
     scratch: &ScratchDirectory,
     recorder: &RecordingDirectory,
     beside: fn(&str) -> PathBuf,
-) -> Result<()> {
+) -> Result<tantivy::Searcher> {
     let reader = index.reader_builder().reload_policy(ReloadPolicy::Manual).try_into().map_err(index_err)?;
     let searcher: tantivy::Searcher = reader.searcher();
     for segment in searcher.segment_readers() {
@@ -243,7 +266,7 @@ fn replay(
             recorder.atomic_read(&table).map_err(index_err)?;
         }
     }
-    Ok(())
+    Ok(searcher)
 }
 
 /// Marks `deleted` as deleted in the index files a split was unpacked to, so

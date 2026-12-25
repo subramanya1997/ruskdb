@@ -22,6 +22,7 @@ use tantivy::store::{Compressor, ZstdCompressor};
 use tantivy::tokenizer::TokenizerManager;
 use tantivy::{IndexSettings, TantivyDocument};
 
+use crate::completion::CompletionField;
 use crate::constant::ConstantField;
 use crate::document::{Node, Tree};
 use crate::features::FeatureField;
@@ -55,6 +56,8 @@ pub struct MappedField {
     /// Whose values it holds: a sub-field (`title.raw`) has its parent's.
     pub source: String,
     pub sub_field: bool,
+    /// Whether that parent holds suggestions, of which it has the texts.
+    pub of_suggestions: bool,
     pub kind: Kind,
     pub field_type: FieldType,
     /// Where the values are indexed. Text fields that index the same values
@@ -135,6 +138,7 @@ impl MappedField {
             name: name.to_string(),
             source: name.to_string(),
             sub_field: false,
+            of_suggestions: false,
             kind: reading.kind,
             field_type: reading.field_type,
             field: nowhere,
@@ -178,6 +182,7 @@ impl MappedField {
             name: name.to_owned(),
             source: name.to_owned(),
             sub_field: false,
+            of_suggestions: false,
             kind: Kind::Keyword,
             field_type: FieldType::Keyword,
             field,
@@ -335,6 +340,7 @@ pub struct DocMapper {
     names: Arc<HashMap<String, usize>>,
     pub(crate) vectors: Arc<Vec<VectorField>>,
     pub(crate) features: Arc<Vec<FeatureField>>,
+    pub(crate) completions: Arc<Vec<CompletionField>>,
     pub(crate) constants: Arc<Vec<ConstantField>>,
     /// For each flattened field what holds its values with their keys.
     pub(crate) with_keys: Arc<HashMap<String, MappedField>>,
@@ -478,6 +484,19 @@ fn not_yet(name: &str, what: String) -> Error {
     Error::invalid(format!("field [{name}]: {what} is not supported yet"))
 }
 
+fn in_field(name: &str, error: Error) -> Error {
+    Error::invalid(format!("field [{name}]: {error}"))
+}
+
+/// The analyzer that the field `name` asks for.
+fn known(registry: &Registry, name: &str, analyzer: &str) -> Result<Analyzer> {
+    let unknown = || {
+        let why = format!("analyzer [{analyzer}] has not been configured in mappings");
+        Error::from(Problem::bad("illegal_argument_exception", why))
+    };
+    registry.find_analyzer(analyzer).map_err(|error| in_field(name, error))?.ok_or_else(unknown)
+}
+
 /// Builds the fields of a schema.
 struct Fields<'a> {
     config: &'a IndexConfig,
@@ -507,7 +526,7 @@ impl Fields<'_> {
                 });
             }
         }
-        let in_field = |e: Error| Error::invalid(format!("field [{name}]: {e}"));
+        let in_field = |e: Error| in_field(name, e);
         let grows = self.config.can_grow();
         let (mut index_analyzer, mut search_analyzer, mut normalizer) = (None, None, None);
         let mut search_quote_analyzer = None;
@@ -517,13 +536,7 @@ impl Fields<'_> {
             // Indexes of the older formats use tantivy's own default.
             let default = || grows.then(|| custom("default").unwrap_or("standard"));
             let given = mapping.text("analyzer");
-            let analyzer = |a: &str| {
-                let unknown = || {
-                    let why = format!("analyzer [{a}] has not been configured in mappings");
-                    Error::from(Problem::bad("illegal_argument_exception", why))
-                };
-                self.registry.find_analyzer(a).map_err(in_field)?.ok_or_else(unknown)
-            };
+            let analyzer = |a: &str| known(&self.registry, name, a);
             index_analyzer = given.or_else(default).map(analyzer).transpose()?;
             let for_queries = mapping.text("search_analyzer");
             let for_queries =
@@ -591,6 +604,7 @@ impl Fields<'_> {
             name: name.clone(),
             source: leaf.source.clone(),
             sub_field: leaf.sub_field,
+            of_suggestions: false,
             kind: mapping.kind,
             field_type,
             field,
@@ -939,6 +953,7 @@ impl DocMapper {
             shared: HashMap::new(),
         };
         let (mut vectors, mut features, mut constants) = (Vec::new(), Vec::new(), Vec::new());
+        let mut completions = Vec::new();
         let mut add = |fields: &mut Fields<'_>, leaf: &Leaf<'_>| {
             if grows && let Some(field) = VectorField::new(&leaf.path, leaf.field) {
                 vectors.push(field);
@@ -946,6 +961,10 @@ impl DocMapper {
                 features.extend(FeatureField::new(leaf, &mut fields.builder));
             } else if grows && let Some(field) = ConstantField::new(leaf)? {
                 constants.push(field);
+            } else if grows && leaf.field.kind == Kind::Completion {
+                let Fields { registry, builder, .. } = fields;
+                completions
+                    .extend(CompletionField::new(leaf, builder, |name| known(registry, &leaf.path, name))?);
             } else {
                 fields.add(leaf)?;
             }
@@ -958,6 +977,9 @@ impl DocMapper {
         let Fields { tokenizers, registry, builder, mut fields, with_keys, .. } = fields;
         let names: HashMap<String, usize> =
             fields.iter().enumerate().map(|(n, field)| (field.name.clone(), n)).collect();
+        for field in fields.iter_mut().filter(|field| field.sub_field) {
+            field.of_suggestions = completions.iter().any(|other| *other.name == *field.source);
+        }
         let kept_source = KeptSource::of(config);
         hold_apart(&mut fields, &kept_source);
         let left_out = left_out(config, &kept_source, &vectors, &features);
@@ -980,6 +1002,7 @@ impl DocMapper {
             names: Arc::new(names),
             vectors: Arc::new(vectors),
             features: Arc::new(features),
+            completions: Arc::new(completions),
             constants: Arc::new(constants),
             with_keys: Arc::new(with_keys),
             others: Arc::new(config.mapping.other_names().into_iter().collect()),
@@ -1013,11 +1036,13 @@ impl DocMapper {
         config.mapping.check_timestamp()?;
         config.mapping.check_other_names()?;
         config.mapping.check_scopes()?;
-        Self::new(config).and_then(|_| check_templates(config)).map_err(|cause| {
+        let mapper = Self::new(config).and_then(|mapper| check_templates(config).map(|()| mapper));
+        let mapper = mapper.map_err(|cause| {
             let cause = as_problem(cause);
             let reason = format!("Failed to parse mapping: {}", cause.reason);
-            Problem::bad("mapper_parsing_exception", reason).because(cause).into()
-        })
+            Error::from(Problem::bad("mapper_parsing_exception", reason).because(cause))
+        })?;
+        mapper.check_contexts()
     }
 
     /// Refuses a mapping in which documents are indexed by an analyzer that is
@@ -1294,12 +1319,33 @@ impl DocMapper {
         &self.features
     }
 
+    /// A field of suggestions.
+    pub fn completion(&self, name: &str) -> Option<&CompletionField> {
+        let own = self.given_name(name);
+        self.completions.iter().find(|field| *field.name == *own).filter(|_| !self.is_hidden(name))
+    }
+
+    /// Those that a name with `*` in it stands for, by every name they have.
+    pub fn completions_called<'a>(
+        &'a self,
+        pattern: &'a str,
+    ) -> impl Iterator<Item = (&'a str, &'a CompletionField)> {
+        let own = self.completions().map(|field| (&*field.name, field));
+        self.by_every_name(pattern, own, |name| self.completion(name))
+    }
+
+    /// The fields of suggestions, without those that runtime fields hide.
+    pub fn completions(&self) -> impl Iterator<Item = &CompletionField> {
+        self.completions.iter().filter(|field| !self.runtime.contains_key(&*field.name))
+    }
+
     /// The type of a field that is held in a way of its own, and has neither
     /// a column nor values that can be looked up like those of others.
     pub fn special(&self, name: &str) -> Option<Kind> {
         let vector = || self.vector(name).map(|_| Kind::DenseVector);
         let feature = || Some(self.feature_field(name)?.options.kind);
-        self.lookup(name).map(|_| Kind::Lookup).or_else(vector).or_else(feature)
+        let completion = || self.completion(name).map(|_| Kind::Completion);
+        self.lookup(name).map(|_| Kind::Lookup).or_else(vector).or_else(feature).or_else(completion)
     }
 
     /// The analyzer for queries on a text field, if it does not use the

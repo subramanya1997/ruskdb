@@ -14,6 +14,7 @@ use ruskdb_dates::DateFormat;
 use ruskdb_geo::{NOT_NUMBERS, points_in};
 use serde_json::{Map, Value, json};
 
+use crate::completion::CompletionField;
 use crate::constant;
 use crate::document::{NOT_GIVEN, check_key, no_object, not_an_object, unreadable};
 use crate::features::FeatureField;
@@ -780,6 +781,9 @@ impl<'a> Finder<'a, '_> {
         }
         if field.kind.has_features() {
             return FeatureField::check(path, field, self.id, value);
+        }
+        if field.kind == Kind::Completion {
+            return CompletionField::check(path, field, value);
         }
         if field.options.contains_key("script") {
             return Err(unreadable(path, field.kind, self.id, value, NOT_GIVEN.into()));

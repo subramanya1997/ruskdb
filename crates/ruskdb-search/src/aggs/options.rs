@@ -43,7 +43,8 @@ pub(crate) fn token(value: &Value) -> &'static str {
     }
 }
 
-fn problem_of(error: Error) -> Problem {
+/// An error as the cause of another.
+pub(crate) fn problem_of(error: Error) -> Problem {
     match error {
         Error::Problem(problem) => *problem,
         Error::InvalidRequest(reason) => Problem::bad("illegal_argument_exception", reason),

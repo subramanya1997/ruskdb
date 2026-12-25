@@ -956,6 +956,127 @@ async fn suggestions_that_cannot_be_right_are_refused() {
     assert_eq!((status, cause), (400, &json!("no mapping found for field [other]")));
 }
 
+/// What the search itself finds is tested where it is done. This is about
+/// everything around it.
+#[tokio::test]
+async fn texts_are_completed_until_their_document_is_gone() {
+    let api = Api::new();
+    let place = json!({ "name": "place", "type": "category", "path": "place" });
+    let mapping = json!({ "mappings": { "properties": {
+        "name": { "type": "text", "fields": { "typed": { "type": "completion" } } },
+        "menu": { "type": "completion", "contexts": [place] },
+        "place": { "type": "keyword" }, "unused": { "type": "completion" }
+    } } });
+    api.create("tea", mapping).await;
+    api.create("none", json!({ "mappings": { "properties": { "name": { "type": "text" } } } })).await;
+    let of = |name: &str, place: &str, weight: u64| {
+        let menu = json!({ "input": [name, format!("Hot {name}")], "weight": weight });
+        json!({ "name": name, "place": place, "menu": menu })
+    };
+    let docs = [of("Green tea", "home", 2), of("Green apple", "shop", 5), of("Black tea", "shop", 1)];
+    api.fill("tea", &docs.clone().map(|doc| vec![doc])).await;
+    let typed = |text: &str| {
+        json!({ "suggest": {
+            "text": text,
+            "names": { "completion": { "field": "name.typed" } },
+            "here": { "completion": { "field": "menu", "contexts": { "place": ["shop"] } } }
+        } })
+    };
+    let texts = |answer: &Value| ["names", "here"].map(|section| suggested(answer, section).concat());
+
+    let answer = api.search("/tea/_search", typed("gre")).await;
+    assert_eq!(texts(&answer), [vec!["Green apple", "Green tea"], vec!["Green apple"]]);
+    let option = &answer["suggest"]["here"][0]["options"][0];
+    let expected = json!({ "text": "Green apple", "_index": "tea", "_id": "1", "_score": 5.0,
+        "_source": docs[1], "contexts": { "place": ["shop"] } });
+    assert_eq!(option, &expected);
+    let answer = api.search("/tea/_search", typed("hot")).await;
+    assert_eq!(texts(&answer), [vec![], vec!["Hot Green apple", "Hot Black tea"]]);
+
+    // A document that is replaced or deleted has no say any more.
+    let grey = json!({ "name": "Grey" }).to_string();
+    let (status, _) = api.call(Method::PUT, "/tea/_doc/1?refresh=true", grey).await;
+    assert_eq!(status, 200);
+    let answer = api.search("/tea/_search", typed("gre")).await;
+    assert_eq!(texts(&answer), [vec!["Green tea", "Grey"], vec![]]);
+    let (status, _) = api.call(Method::DELETE, "/tea/_doc/0?refresh=true", String::new()).await;
+    assert_eq!(status, 200);
+    let answer = api.search("/tea/_search", typed("gre")).await;
+    assert_eq!(texts(&answer), [vec!["Grey"], vec![]]);
+
+    // How much space they take, of which there is none without documents.
+    let sizes = async |path: &str| {
+        let (status, answer) = api.call(Method::GET, path, String::new()).await;
+        assert_eq!(status, 200, "{answer}");
+        answer["_all"]["total"]["completion"].clone()
+    };
+    let all = sizes("/tea/_stats/completion?fields=*").await;
+    let of = |field: &str| all["fields"][field]["size_in_bytes"].as_u64().unwrap();
+    assert!(of("menu") > 0 && of("name.typed") > 0, "{all}");
+    assert_eq!(all["size_in_bytes"], of("menu") + of("name.typed"));
+    assert_eq!(all["fields"].as_object().unwrap().len(), 2);
+    let some = sizes("/tea/_stats/completion?fields=menu&completion_fields=na*,x").await;
+    assert_eq!(some["fields"], json!({ "name.typed": all["fields"]["name.typed"] }));
+    assert_eq!(sizes("/none/_stats?fields=*").await, json!({ "size_in_bytes": 0, "fields": {} }));
+    assert_eq!(sizes("/tea/_stats?fields=").await, json!({ "size_in_bytes": all["size_in_bytes"] }));
+
+    let filled = json!({ "query": { "exists": { "field": "menu" } } });
+    let answer = api.search("/tea/_search", filled).await;
+    assert_eq!(
+        (&answer["hits"]["hits"][0]["_id"], &answer["hits"]["total"]["value"]),
+        (&json!("2"), &json!(1))
+    );
+    let path = "/tea/_field_caps?fields=menu,unused&include_empty_fields=false";
+    let (_, answer) = api.call(Method::GET, path, String::new()).await;
+    let kind = &answer["fields"]["menu"]["completion"];
+    assert_eq!((&kind["searchable"], &kind["aggregatable"]), (&json!(true), &json!(false)), "{answer}");
+    assert!(answer["fields"].get("unused").is_none(), "{answer}");
+
+    // They are returned as they were given, and sub-fields have the texts.
+    let sub_fields = json!({ "words": { "type": "text", "store": true }, "whole": { "type": "keyword" } });
+    let mapping = json!({ "mappings": { "properties": {
+        "drink": { "type": "completion", "fields": sub_fields }, "any": { "type": "alias", "path": "drink" }
+    } } });
+    api.create("menu", mapping).await;
+    let drinks = json!([{ "input": ["Mint tea", "Tea"], "weight": 3 }, "Cocoa"]);
+    api.fill("menu", &[vec![json!({ "drink": drinks })]]).await;
+    let body = json!({
+        "_source": false, "fields": ["drink*", "any"], "query": { "match": { "drink.words": "tea" } },
+        "highlight": { "fields": { "drink.words": {} } }
+    });
+    let answer = api.search("/menu/_search", body).await;
+    let (hit, inputs) = (&answer["hits"]["hits"][0], ["Mint tea", "Tea", "Cocoa"]);
+    let expected = json!({ "drink": drinks, "any": drinks, "drink.words": inputs, "drink.whole": inputs });
+    assert_eq!(hit["fields"], expected);
+    assert_eq!(hit["highlight"]["drink.words"], json!(["Mint <em>tea</em>", "<em>Tea</em>"]));
+    let answer = api.search("/menu/_search", json!({ "stored_fields": ["drink.words"] })).await;
+    assert_eq!(answer["hits"]["hits"][0]["fields"], json!({ "drink.words": inputs }));
+
+    // They are for nothing else.
+    let no_column = "Fielddata is not supported on field [menu] of type [completion]";
+    for (body, why) in [
+        (json!({ "sort": ["menu"] }), no_column),
+        (json!({ "docvalue_fields": ["menu"] }), no_column),
+        (json!({ "docvalue_fields": ["men*"] }), no_column),
+        (
+            json!({ "fields": [{ "field": "menu", "format": "x" }] }),
+            "error fetching [menu]: Field [menu] of type [completion] doesn't support formats.",
+        ),
+        (json!({ "aggs": { "a": { "terms": { "field": "menu" } } } }), no_column),
+        (json!({ "query": { "prefix": { "menu": "a" } } }), "Can only use prefix queries on"),
+        (json!({ "query": { "range": { "menu": { "gte": "a" } } } }), "does not support range queries"),
+        (json!({ "query": { "match": { "menu": "tea" } } }), "searching for words in the field [menu]"),
+        (json!({ "query": { "term": { "menu": "tea" } } }), "searching for words in the field [menu]"),
+    ] {
+        let (status, answer) = api.refused("/tea/_search", body).await;
+        assert_eq!(status, 400, "{answer}");
+        assert!(answer["error"]["root_cause"][0]["reason"].as_str().unwrap().contains(why), "{answer}");
+    }
+    // An index without the field fails, and the other does not.
+    let answer = api.search("/tea,none/_search", typed("gre")).await;
+    assert_eq!((&texts(&answer)[0], &answer["_shards"]["failed"]), (&vec!["Grey".to_string()], &json!(1)));
+}
+
 #[tokio::test]
 async fn a_profile_tells_what_took_how_long() {
     let api = Api::new();
