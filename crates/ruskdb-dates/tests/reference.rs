@@ -109,6 +109,26 @@ fn local_times_are_the_same_moments() {
     });
 }
 
+/// The lines were read in 2026.
+#[test]
+fn dates_without_a_year_are_of_the_given_one() {
+    check("without_year.jsonl", |row| {
+        let format = DateFormat::parse_pattern(text(&row[0])).unwrap();
+        differs(millis(format.parse_in(text(&row[1]), zone(&row[2]).as_ref(), 2026)), &row[3])
+    });
+}
+
+/// Each line has a pattern, a zone, a moment and what an ingest pipeline
+/// makes of them.
+#[test]
+fn moments_are_written_the_same_outside_of_english() {
+    check("print_root.jsonl", |row| {
+        let format = DateFormat::parse_pattern(text(&row[0])).unwrap().with_locale(Locale::Root);
+        let ours = format.format(text(&row[2]).parse().unwrap(), zone(&row[1]).as_ref());
+        differs(ours.unwrap_or_else(|error| error.to_string()).into(), &row[3])
+    });
+}
+
 #[test]
 fn date_math_gives_the_same() {
     let format = DateFormat::parse_pattern("strict_date_optional_time||epoch_millis").unwrap();

@@ -37,6 +37,8 @@ pub struct Document {
     /// Whether a processor sent it to another index, whose own pipelines are
     /// to run next.
     pub rerouted: bool,
+    /// Whether nothing more of the pipeline is to run.
+    pub terminated: bool,
 }
 
 /// What holds the value at the end of a path.
@@ -47,15 +49,21 @@ enum Holder<'a> {
     Meta(&'a mut Map),
 }
 
+/// Fails if the source has members that are metadata.
+pub fn check_source(source: &Map) -> Result<()> {
+    let odd = METADATA.iter().filter_map(|key| Some(format!("{key}:{}", source.get(*key)?.show())));
+    let mut odd: Vec<String> = odd.collect();
+    odd.sort();
+    match odd.is_empty() {
+        true => Ok(()),
+        false => Err(illegal(format!("unexpected metadata [{}] in source", odd.join(", ")))),
+    }
+}
+
 impl Document {
     /// Fails if the source has members that are metadata.
     pub fn new(index: &str, id: Option<&str>, source: Map) -> Result<Document> {
-        let odd = METADATA.iter().filter_map(|key| Some(format!("{key}:{}", source.get(*key)?.show())));
-        let mut odd: Vec<String> = odd.collect();
-        odd.sort();
-        if !odd.is_empty() {
-            return Err(illegal(format!("unexpected metadata [{}] in source", odd.join(", "))));
-        }
+        check_source(&source)?;
         let mut meta = Map::new();
         meta.insert("_index".into(), index.into());
         if let Some(id) = id {
@@ -100,6 +108,17 @@ impl Document {
         self.changes += 1;
         self.meta.insert(key.to_string(), value);
         Ok(())
+    }
+
+    /// Whether no more of the pipeline at work is to run.
+    pub fn is_done(&self) -> bool {
+        self.rerouted || self.terminated
+    }
+
+    /// Sends it to another index. No more of the pipelines at work is to run.
+    pub fn reroute(&mut self, index: &str) -> Result<()> {
+        self.rerouted = true;
+        self.set_meta("_index", index.into())
     }
 
     /// Everything a script or a template sees at the top, as JSON.
@@ -401,17 +420,13 @@ impl Document {
         Ok(())
     }
 
-    /// Keeps only the fields that these paths lead to or through.
-    pub fn keep(&mut self, paths: &[Path]) {
+    /// Takes away the fields that have nothing to do with these names: that
+    /// are not one of them, nor in one of them, nor have one of them in
+    /// them. What no path leads to stays, whatever it is called.
+    pub fn keep(&mut self, names: &[String]) {
         self.changes += 1;
-        let access = self.access;
-        let kept: Vec<Vec<&str>> = paths
-            .iter()
-            .filter(|path| !path.ingest)
-            .map(|path| (0..path.len()).map(|at| path.part(at)).collect())
-            .collect();
-        let kept: Vec<&[&str]> = kept.iter().map(Vec::as_slice).collect();
-        keep_in(&mut self.source, &kept, access);
+        let kept: Vec<&str> = names.iter().map(String::as_str).collect();
+        keep_in(&mut self.source, &kept, self.access);
         self.size = self.source.values().map(Value::weight).sum();
     }
 }
@@ -427,31 +442,52 @@ pub(crate) fn merge_into(there: &mut Map, new: Map) {
     }
 }
 
-fn keep_in(map: &mut Map, kept: &[&[&str]], access: Access) {
+/// `kept` has what is left of each name at this place.
+fn keep_in(map: &mut Map, kept: &[&str], access: Access) {
+    let has = |outer: &str, inner: &str| {
+        inner.strip_prefix(outer).is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+    };
+    let stays = |key: &str| kept.iter().any(|name| has(key, name) || has(name, key));
+    let mut out_of_reach = out_of_reach(map, access, stays).into_iter();
     map.retain(|key, value| {
-        let mut below = Vec::new();
-        for path in kept {
-            let parts = match access {
-                Access::Classic if path.first() == Some(&key.as_str()) => 1,
-                Access::Flexible => key.split('.').count(),
-                Access::Classic => continue,
-            };
-            if parts > path.len() || path[..parts].join(".") != *key {
-                continue;
-            }
-            match &path[parts..] {
-                [] => return true,
-                rest => below.push(rest),
-            }
+        if out_of_reach.next() == Some(true) || kept.iter().any(|name| has(name, key)) {
+            return true;
         }
-        if below.is_empty() {
-            return false;
-        }
-        if let Value::Map(inner) = value {
+        let below = kept.iter().filter_map(|name| name.strip_prefix(key.as_str())?.strip_prefix('.'));
+        let below: Vec<&str> = below.collect();
+        if let Value::Map(inner) = value
+            && !below.is_empty()
+        {
             keep_in(inner, &below, access);
         }
-        true
+        !below.is_empty()
     });
+}
+
+/// For each key of an object, whether no path gets to it.
+fn out_of_reach(map: &Map, access: Access, stays: impl Fn(&str) -> bool) -> Vec<bool> {
+    let mut out: Vec<bool> = map.keys().map(|key| key.is_empty() || key.contains('.')).collect();
+    if access == Access::Classic || !out.contains(&true) {
+        return out;
+    }
+    // A path goes to the shortest key it can. In this order a key comes
+    // right after those that its path starts with.
+    let mut keys: Vec<(usize, &str)> = map.keys().map(String::as_str).enumerate().collect();
+    keys.sort_unstable_by(|(_, one), (_, other)| one.split('.').cmp(other.split('.')));
+    let mut before: Vec<&str> = Vec::new();
+    for (at, key) in keys {
+        while before
+            .last()
+            .is_some_and(|start| !key.strip_prefix(start).is_some_and(|rest| rest.starts_with('.')))
+        {
+            before.pop();
+        }
+        out[at] = !before.is_empty() || key.split('.').any(str::is_empty);
+        if stays(key) {
+            before.push(key);
+        }
+    }
+    out
 }
 
 /// Why a part of a path is not a position in a list.
@@ -596,7 +632,7 @@ mod tests {
         assert_eq!(source(&document), expected);
         assert_eq!(document.get(&path("_ingest.x.y")).unwrap(), &Value::Bool(true));
         assert_eq!(document.meta_text("_routing"), Some("r"));
-        document.keep(&[path("a.b"), path("m.k.z")]);
+        document.keep(&["a.b".into(), "m.k.z".into()]);
         assert_eq!(source(&document), r#"{"a":[{"b":2},["new"]],"m":{"k":{"z":{"w":7}}}}"#);
     }
 
@@ -648,8 +684,29 @@ mod tests {
             source(&document),
             r#"{"a.b.c":1,"a":{"x":{"y":3,"k.l":1}},"l":[{"p":1}],"q.r":{"s":6},"m.n":7}"#
         );
-        document.keep(&[path("a.x.y"), path("q.r.s"), path("m.n.o")]);
-        assert_eq!(source(&document), r#"{"a":{"x":{"y":3}},"q.r":{"s":6},"m.n":7}"#);
+    }
+
+    #[test]
+    fn dotted_names_are_kept() {
+        let text =
+            r#"{"log.level":1,"a":{"b":1,"b.x":2,"c.d":3,"e":4},"a.b":5,"tmp":6,"m":{"k.l":{"n":1,"o":2}}}"#;
+        for (kept, classic, flexible) in [
+            ("log.level", r#"{"log.level":1,"a.b":5}"#, r#"{"log.level":1}"#),
+            ("log", r#"{"log.level":1,"a.b":5}"#, r#"{"log.level":1}"#),
+            (
+                "a.b",
+                r#"{"log.level":1,"a":{"b":1,"b.x":2,"c.d":3},"a.b":5}"#,
+                r#"{"a":{"b":1,"b.x":2},"a.b":5}"#,
+            ),
+            ("m.k.l.n", r#"{"log.level":1,"a.b":5,"m":{"k.l":{"n":1,"o":2}}}"#, r#"{"m":{"k.l":{"n":1}}}"#),
+        ] {
+            for (access, expected) in [(Access::Classic, classic), (Access::Flexible, flexible)] {
+                let mut document = document(text);
+                document.access = access;
+                document.keep(&[kept.to_string()]);
+                assert_eq!(source(&document), expected, "{kept} {access:?}");
+            }
+        }
     }
 
     #[test]

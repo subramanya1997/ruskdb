@@ -90,7 +90,9 @@ impl How {
             How::Lowercase => text.to_lowercase(),
             How::Uppercase => text.to_uppercase(),
             How::Trim => trimmed(text).to_string(),
-            How::WithoutHtml => Html::strip(text),
+            // What has no tags is no HTML, whatever entities it has.
+            How::WithoutHtml if text.contains('<') && text.contains('>') => Html::strip(text),
+            How::WithoutHtml => text.to_string(),
             How::UrlDecoded => decode_form(text)?,
             How::Replaced(expression, with) => {
                 let replaced = expression.replace_all(text, with, LARGEST);
