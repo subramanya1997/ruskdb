@@ -307,6 +307,9 @@ async fn objects_can_be_left_out_of_names() {
     assert_eq!(caps["o"]["object"]["passthrough"], false);
     assert_eq!(caps["l"]["flattened"]["passthrough"], true);
     assert_eq!(caps["a"]["long"]["type"], "long");
+    assert!(caps.get("b").is_some() && caps.get("low.b").is_none(), "{caps}");
+    let of_one = &api.get("/p/_field_caps?fields=a,status").await["fields"];
+    assert_eq!(of_one.as_object().unwrap().keys().collect::<Vec<_>>(), ["a", "o", "o.high", "status"]);
     let same = json!({ "properties": { "q": open(2, json!({})) } });
     let (status, answer) = api.call("PUT", "/p/_mapping", same).await;
     assert!(status == 400 && answer.to_string().contains("conflicting param [priority=2]"), "{answer}");

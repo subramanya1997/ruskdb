@@ -5,7 +5,9 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
 use futures::{StreamExt, TryStreamExt};
-use ruskdb_common::{Error, Kind, MODE_FIELD, Mapping, Part as FieldPart, Result, glob, java_text};
+use ruskdb_common::{
+    Error, FieldMapping, Kind, MODE_FIELD, Mapping, Part as FieldPart, Result, glob, java_text,
+};
 use ruskdb_split::{DocMapper, MappedField, ROUTING_HASH_FIELD, SERIES_FIELD};
 use serde_json::{Map, Value, json};
 use tantivy::Searcher;
@@ -215,15 +217,14 @@ fn fields_of(mapping: &Mapping, mapper: &DocMapper, asked: &FieldsAsked, filters
     fields
 }
 
-fn add_parents(fields: &mut Fields, mapping: &Mapping) {
+fn add_parents(fields: &mut Fields, mapping: &Mapping, mapper: &DocMapper) {
     let mut objects = Fields::new();
-    for path in fields.keys().flat_map(|path| parents(path)) {
+    for path in fields.keys().flat_map(|name| parents(mapper.own_name(name))) {
+        let holds = |field: &FieldMapping| field.kind.is_object() || field.kind == Kind::Flattened;
         let kind = match mapping.get(path) {
             Some(field) => field.kind,
-            None if parents(path).filter_map(|path| mapping.get(path)).any(|f| f.kind == Kind::Flattened) => {
-                continue;
-            }
-            // The beginning of a name with dots.
+            // The beginning of a name with dots or of a key.
+            None if parents(path).filter_map(|path| mapping.get(path)).any(holds) => continue,
             None => Kind::Object,
         };
         if kind.is_object() && !objects.contains_key(path) {
@@ -382,7 +383,7 @@ impl SearchService {
                 fields.retain(|path, found| found.metadata || filled.contains(path));
             }
             if !filters.no_parents {
-                add_parents(&mut fields, mapping);
+                add_parents(&mut fields, mapping, ctx.builder.mapper());
             }
             indexes.insert(part.manifest.config.name.clone(), fields);
         }
