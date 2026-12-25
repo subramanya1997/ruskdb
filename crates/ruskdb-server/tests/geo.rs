@@ -403,6 +403,32 @@ async fn what_is_far_away_counts_for_less() {
     }
 }
 
+#[tokio::test]
+async fn indexes_without_the_field_of_a_decay_fail_alone() {
+    let api = Api::new();
+    let fields = json!({ "p": { "type": "geo_point" }, "n": { "type": "integer" }, "d": { "type": "date" } });
+    api.ok("PUT", "/has", json!({ "mappings": { "properties": fields } })).await;
+    api.ok("PUT", "/has/_doc/1?refresh", json!({ "p": [0, 0], "n": 1, "d": "2020-01-01" })).await;
+    api.ok("PUT", "/hasnt/_doc/2?refresh", json!({ "k": "x" })).await;
+    for (field, origin, scale) in [
+        ("p", json!([0, 0]), json!("1km")),
+        ("n", json!(1), json!(2)),
+        ("d", json!("2020-01-01"), json!("1d")),
+    ] {
+        let decay = json!({ "gauss": { field: { "origin": origin, "scale": scale } } });
+        let body = json!({ "query": { "function_score": decay } });
+        let answer = api.ok("POST", "/has,hasnt/_search", body.clone()).await;
+        assert_eq!((ids(&answer), &answer["_shards"]["failed"]), (vec!["1"], &json!(1)), "{answer}");
+        let reason = &answer["_shards"]["failures"][0]["reason"];
+        assert_eq!(
+            (&reason["type"], &reason["reason"]),
+            (&json!("parsing_exception"), &json!(format!("unknown field [{field}]")))
+        );
+        let (status, answer) = api.call("POST", "/hasnt/_search", body).await;
+        assert_eq!((status, &answer["error"]["type"]), (400, &json!("search_phase_execution_exception")));
+    }
+}
+
 /// Answers to documents that each have one value for `p`: the points that
 /// are indexed, or the reason why it is refused.
 async fn read_as(api: &Api, index: &str, value: &Value) -> Result<(Vec<[f64; 2]>, bool), String> {
