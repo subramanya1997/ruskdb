@@ -314,7 +314,7 @@ fn only_what_is_asked_for_is_in_the_schema() {
     };
     let whole_numbers = json!({
         "name": "f", "type": "i64",
-        "options": { "indexed": true, "fieldnorms": true, "fast": true, "stored": false },
+        "options": { "indexed": true, "fieldnorms": false, "fast": true, "stored": false },
     });
     let ends = |kind: &str| {
         let options = json!({ "indexed": false, "fieldnorms": false, "fast": true, "stored": false });

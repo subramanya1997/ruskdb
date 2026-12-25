@@ -474,9 +474,15 @@ impl Fields<'_> {
         indexed: bool,
         fast: bool,
     ) -> Result<Field> {
+        // Nobody asks how many numbers a field has.
+        let counted = self.config.format < 3;
         let numeric = || {
             let options = NumericOptions::default();
-            let options = if indexed { options | INDEXED } else { options };
+            let options = match indexed {
+                true if counted => options | INDEXED,
+                true => options.set_indexed(),
+                false => options,
+            };
             if fast { options | FAST } else { options }
         };
         Ok(match field_type {
