@@ -1073,8 +1073,9 @@ pub(crate) fn in_mapping(error: Error) -> Error {
     match error {
         Error::Problem(mut cause) => {
             let reason = format!("Failed to parse mapping: {}", cause.reason);
-            // The one that has another cause is there only for its reason.
-            let cause = cause.cause.take().unwrap_or(cause);
+            // One about the mapping of a field is there only for its reason.
+            let inner = cause.cause.take_if(|inner| inner.kind == "mapper_parsing_exception");
+            let cause = inner.unwrap_or(cause);
             Problem::bad("mapper_parsing_exception", reason).because(*cause).into()
         }
         other => other,
