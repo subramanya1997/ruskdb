@@ -32,6 +32,7 @@ use crate::rescore::{self, Scoring};
 use crate::response::{About, Hit, single};
 use crate::scripts::{Ready, only_about};
 use crate::service::QueryContext;
+use crate::together::Together;
 use crate::top::Candidate;
 
 use columns::ColumnAsked;
@@ -72,6 +73,9 @@ pub(crate) struct Fetcher {
     /// The context of the documents, for what loads nested objects, and the
     /// path of these with the steps to it.
     objects: Option<(Arc<QueryContext>, String, Vec<String>)>,
+    /// All of the search, for what objects are scored by if no query has
+    /// picked them.
+    together: Arc<Together>,
     index: String,
     with_id: bool,
     with_source: bool,
@@ -237,6 +241,7 @@ impl Fetcher {
         Ok(Self {
             ctx: ctx.clone(),
             objects,
+            together: ctx.builder.among(occasion),
             inner,
             index: index.to_string(),
             // Elasticsearch has it at hand once it runs a script.
@@ -627,7 +632,7 @@ impl Fetcher {
         if let Some(number) = self.ctx.builder.level() {
             let Some(levels) = split.levels() else { return Ok(()) };
             let Some(level) = levels.level(number)? else { return Ok(()) };
-            return self.account_for(&level.stats, hits, &[], pool);
+            return self.account_for(&level.stats.within(&self.together), hits, &[], pool);
         }
         if self.inner.is_empty() {
             return self.account_for(split, hits, &[], pool);

@@ -64,7 +64,7 @@ use ruskdb_geo::Plane;
 use ruskdb_split::{DocMapper, MappedField};
 use serde_json::{Map, Value};
 use tantivy::Term;
-use tantivy::query::{EmptyQuery, Query};
+use tantivy::query::{AllQuery, EmptyQuery, Query};
 use tantivy::schema::{Field, Schema};
 use tantivy::tokenizer::{TextAnalyzer, TokenizerManager};
 
@@ -240,7 +240,7 @@ pub struct Built {
 impl Built {
     pub fn everything() -> Self {
         let (named, shown, nested) = Default::default();
-        Self { query: Box::new(tantivy::query::AllQuery), named, shown, nested }
+        Self { query: Box::new(AllQuery), named, shown, nested }
     }
 }
 
@@ -1152,12 +1152,16 @@ impl Building<'_> {
             let inner = inside.deeper(|| inside.clause_of(kind, body))?.into();
             return Ok(Box::new(Bare { inner, level: level.level() }));
         }
-        match self.deeper(|| self.clause_of(kind, body)) {
+        let made = match self.deeper(|| self.clause_of(kind, body)) {
             // No document has a value in a field that is not mapped.
-            Err(Error::Problem(problem)) if problem.kind == UNMAPPED => Ok(Box::new(EmptyQuery)),
-            Err(_) if self.spent.is_elsewhere => Ok(Box::new(EmptyQuery)),
-            result => result,
-        }
+            Err(Error::Problem(problem)) if problem.kind == UNMAPPED => Box::new(EmptyQuery),
+            Err(_) if self.spent.is_elsewhere => Box::new(EmptyQuery),
+            made => made?,
+        };
+        // It may be about what these objects are in. That is no reason to
+        // mark nothing in them.
+        let is_beside = self.spent.is_to_mark && self.index.level().is_some() && !self.spent.hides.get();
+        Ok(if is_beside && made.is::<EmptyQuery>() { Box::new(AllQuery) } else { made })
     }
 
     /// The clauses with a name in `dsl` that something here may match although
