@@ -11,7 +11,7 @@ mod simple;
 use ruskdb_analysis::{Analyzer, Piece};
 use ruskdb_common::{Error, FieldType, Problem, Result};
 use serde_json::{Map, Value};
-use tantivy::query::{AllQuery, DisjunctionMaxQuery, EmptyQuery, Occur, Query};
+use tantivy::query::{AllQuery, EmptyQuery, Occur, Query};
 
 use super::automaton::DEFAULT_STATES;
 use super::compound::{combined, with_beside};
@@ -21,6 +21,7 @@ use super::options::{
     Fuzziness, Minimum, Options, conjunction, failed_to_create, illegal, is_not_yet, not_yet, scalar_text,
     token, unfit, unreadable,
 };
+use super::parts::BestOf;
 use super::pattern::{Rewrite, boosted};
 use super::regexp::Flags;
 use super::term_level::{Near, outside_of_operators, reach_options, union};
@@ -213,7 +214,7 @@ impl Asked<'_> {
         each.retain(|query| !query.is::<EmptyQuery>());
         Ok(Some(Made::One(match each.len() {
             0 | 1 => union(each),
-            _ => Box::new(DisjunctionMaxQuery::with_tie_breaker(each, tie_breaker)),
+            _ => BestOf::boxed(each, tie_breaker),
         })))
     }
 

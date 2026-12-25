@@ -16,6 +16,7 @@ mod intervals;
 mod kinds;
 pub(crate) mod mishap;
 mod options;
+pub(crate) mod parts;
 pub(crate) mod pattern;
 mod phrases;
 mod positions;

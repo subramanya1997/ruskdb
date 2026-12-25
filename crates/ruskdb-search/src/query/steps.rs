@@ -5,13 +5,12 @@ use std::sync::Arc;
 use ruskdb_analysis::{Expansion, Piece};
 use ruskdb_common::Result;
 use tantivy::Term;
-use tantivy::query::{
-    BooleanQuery, DisjunctionMaxQuery, EmptyQuery, FuzzyTermQuery, Occur, Query, TermQuery,
-};
+use tantivy::query::{BooleanQuery, EmptyQuery, FuzzyTermQuery, Occur, Query, TermQuery};
 use tantivy::schema::{Field, IndexRecordOption};
 
 use super::Building;
 use super::full_text::Matching;
+use super::parts::BestOf;
 use super::same_word::SameWordQuery;
 use super::shingles::Made;
 use crate::fuzzy::{MAX_EXPANSIONS, ScoredFuzzyQuery};
@@ -108,7 +107,7 @@ impl Finder<'_, '_> {
                     [(_, only)] => self.exactly(only),
                     words => self.phrase(words, |word| self.exactly(word)),
                 });
-                Box::new(DisjunctionMaxQuery::new(each.collect()))
+                BestOf::boxed(each.collect(), 0.0)
             }
         };
         let plain: Vec<&str> = step
@@ -126,12 +125,12 @@ impl Finder<'_, '_> {
                 let together = SameWordQuery::boxed(plain.iter().map(|text| self.term(text)).collect());
                 match (self.matching.fuzziness.edits(plain[0]), self.matching.prefix_last && is_last) {
                     (0, false) => together,
-                    _ => Box::new(DisjunctionMaxQuery::new(vec![together, single(&step[0], true)])),
+                    _ => BestOf::boxed(vec![together, single(&step[0], true)], 0.0),
                 }
             }
             step => {
                 let each = step.iter().enumerate().map(|(n, piece)| single(piece, n == 0));
-                Box::new(DisjunctionMaxQuery::new(each.collect()))
+                BestOf::boxed(each.collect(), 0.0)
             }
         }
     }
@@ -178,14 +177,14 @@ impl Building<'_> {
         if phrases.is_empty() && words.len() > 1 {
             if matches!(finder.indexed, Some(Expansion::Prefix { .. })) {
                 let each = words.iter().map(|word| finder.word(word, 0, false));
-                return Ok(Box::new(DisjunctionMaxQuery::new(each.collect())));
+                return Ok(BestOf::boxed(each.collect(), 0.0));
             }
             return Ok(SameWordQuery::boxed(words.iter().map(|word| finder.term(word)).collect()));
         }
         if begun && !phrases.is_empty() && matching.synonyms_as_phrases {
             let typed = self.typed_step(finder.field, step, Some(MAX_EXPANSIONS), true)?;
             let ways = typed.ways.into_iter().map(|way| self.placed(finder.field, way, 0));
-            return Ok(Box::new(DisjunctionMaxQuery::new(ways.collect())));
+            return Ok(BestOf::boxed(ways.collect(), 0.0));
         }
         // The beginning of a word is taken as it is typed.
         let edits = |word: &str| if begun { 0 } else { matching.fuzziness.edits(word) };
@@ -194,7 +193,7 @@ impl Building<'_> {
         let mut each: Vec<_> = words.iter().copied().map(word).chain(phrases).collect();
         Ok(match each.len() {
             1 => each.remove(0),
-            _ => Box::new(DisjunctionMaxQuery::new(each)),
+            _ => BestOf::boxed(each, 0.0),
         })
     }
 }

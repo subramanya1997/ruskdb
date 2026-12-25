@@ -5,14 +5,14 @@ use std::sync::Arc;
 use ruskdb_common::{Error, Problem, Result};
 use serde_json::Value;
 use tantivy::query::{
-    AllQuery, BooleanQuery, DisjunctionMaxQuery, EmptyQuery, EnableScoring, Explanation, Occur, Query,
-    Scorer, Weight,
+    AllQuery, BooleanQuery, EmptyQuery, EnableScoring, Explanation, Occur, Query, Scorer, Weight,
 };
 use tantivy::{DocId, DocSet, Score, SegmentReader, Term};
 
 use super::Building;
 use super::constant::{ConstantQuery, everything_scored, unscored};
 use super::options::{Minimum, ON_SHARDS, Options, token, unreadable};
+use super::parts::BestOf;
 use super::scripts::asks_script;
 
 impl Building<'_> {
@@ -48,7 +48,7 @@ impl Building<'_> {
         }
         let queries = queries.into_iter().map(everything_scored).collect();
         let tie_breaker = options.float("tie_breaker")?.unwrap_or(0.0);
-        self.finish(&options, Box::new(DisjunctionMaxQuery::with_tie_breaker(queries, tie_breaker)))
+        self.finish(&options, BestOf::boxed(queries, tie_breaker))
     }
 
     pub(super) fn boosting(&self, body: &Value) -> Result<Box<dyn Query>> {

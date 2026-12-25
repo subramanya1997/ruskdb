@@ -8,8 +8,8 @@ use ruskdb_split::MappedField;
 use serde_json::Value;
 use tantivy::Term;
 use tantivy::query::{
-    AllQuery, BooleanQuery, DisjunctionMaxQuery, EmptyQuery, FuzzyTermQuery, Occur, PhrasePrefixQuery,
-    PhraseQuery, Query, QueryParser, QueryParserError,
+    AllQuery, BooleanQuery, EmptyQuery, FuzzyTermQuery, Occur, PhrasePrefixQuery, PhraseQuery, Query,
+    QueryParser, QueryParserError,
 };
 use tantivy::schema::{Field, IndexRecordOption};
 
@@ -22,6 +22,7 @@ use super::options::{
     Fuzziness, Minimum, Options, conjunction, failed_to_create, field_clause, illegal, not_yet, scalar_text,
     token, unfit, unreadable,
 };
+use super::parts::BestOf;
 use super::pattern::{PatternQuery, Rewrite, boosted};
 use super::phrases::{Phrase, Place};
 use super::positions::{PositionalQuery, TooMany, Wanted};
@@ -454,7 +455,7 @@ impl Building<'_> {
                 let plain = long(self.step(&finder, step, n == last)?);
                 Ok(match shingled {
                     Some(word) if matching.fuzziness == Fuzziness::Exact => word,
-                    Some(word) => Box::new(DisjunctionMaxQuery::new(vec![word, plain])),
+                    Some(word) => BestOf::boxed(vec![word, plain], 0.0),
                     None => plain,
                 })
             })
@@ -877,9 +878,7 @@ impl Building<'_> {
         let query = match (queries.len(), tie_breaker) {
             (0 | 1, _) => union(queries),
             (_, None) if summed => union(queries),
-            (_, tie_breaker) => {
-                Box::new(DisjunctionMaxQuery::with_tie_breaker(queries, tie_breaker.unwrap_or(0.0)))
-            }
+            (_, tie_breaker) => BestOf::boxed(queries, tie_breaker.unwrap_or(0.0)),
         };
         self.finish(&options, query)
     }
