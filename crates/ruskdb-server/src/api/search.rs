@@ -30,8 +30,11 @@ pub(super) async fn search(
     let scope = Scope { expression: &index, expand: expand(&params, Expand::DOCUMENTS)? };
     // The same request against the same versions of the same indexes has
     // the same answer.
-    let key = match &node.results {
-        Some(_) => Some((index.clone(), node.search.versions(scope).await?, body.clone())),
+    let mut key = match &node.results {
+        Some(_) => {
+            let versions = node.search.versions(scope).await?;
+            versions.map(|versions| (index.clone(), versions, body.clone()))
+        }
         None => None,
     };
     if let (Some(results), Some(key)) = (&node.results, &key)
@@ -39,7 +42,11 @@ pub(super) async fn search(
     {
         return Ok(json_bytes(found, "hit"));
     }
-    let request = SearchRequest::from_json(&json_body(&body)?)?;
+    let parsed = json_body(&body)?;
+    if ruskdb_search::changes_with_time(&parsed) {
+        key = None;
+    }
+    let request = SearchRequest::from_json(&parsed)?;
     let before = node.storage.stats();
     let response = node.search.search(scope, &request).await?;
     let after = node.storage.stats();

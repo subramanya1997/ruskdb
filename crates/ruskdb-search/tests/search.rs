@@ -849,7 +849,7 @@ async fn fuzzy_matching_tolerates_typos() {
         let result = c
             .search("shop", json!({ "query": { "match": { "title": { "query": "x", "fuzziness": bad } } } }))
             .await;
-        assert!(matches!(result, Err(Error::InvalidRequest(_))));
+        assert!(matches!(result, Err(Error::Problem(problem)) if problem.status == 400));
     }
 }
 

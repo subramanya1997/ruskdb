@@ -3,9 +3,11 @@
 use std::net::Ipv6Addr;
 
 use ruskdb_common::{FieldType, Kind, java_text};
+use ruskdb_dates::{DateFormat, to_millis, to_nanos};
 use serde_json::Value;
 
-use crate::dates::DateFormat;
+/// What dates are read with if a field does not say.
+pub(crate) const DATE_FORMAT: &str = "strict_date_optional_time||epoch_millis";
 
 /// A value as it is indexed.
 #[derive(Debug, Clone, PartialEq)]
@@ -29,6 +31,10 @@ pub struct Reading {
     pub coerce: bool,
     pub scaling_factor: f64,
     pub format: DateFormat,
+    /// What a date that is just a number counts since the epoch, in
+    /// nanoseconds, if that does not depend on the format. So it was in
+    /// older indexes.
+    pub date_unit: Option<i64>,
 }
 
 impl Reading {
@@ -55,21 +61,56 @@ impl Reading {
                 }
             },
             FieldType::Long | FieldType::UnsignedLong | FieldType::Double => return self.number(value),
-            FieldType::Date => {
-                if value.is_object() || value.is_array() {
-                    return Err("Cannot parse object or array as a date value".into());
-                }
-                let nanos = self.format.read(value).ok_or_else(|| {
-                    format!("failed to parse date field [{}] with format [{}]", java_text(value), self.format)
-                })?;
-                Scalar::Date(nanos)
-            }
+            FieldType::Date => Scalar::Date(self.date(value)?),
             FieldType::Ip => {
                 let text = value.as_str().ok_or("Expected an IP address as text")?;
                 Scalar::Ip(parse_ip(text).ok_or_else(|| format!("'{text}' is not an IP string literal."))?)
             }
         };
         Ok(Some(scalar))
+    }
+
+    fn date(&self, value: &Value) -> Result<i64, String> {
+        let written;
+        let text = match value {
+            Value::String(text) => text,
+            Value::Object(_) | Value::Array(_) => {
+                return Err("Cannot parse object or array as a date value".into());
+            }
+            other => {
+                written = other.to_string();
+                &written
+            }
+        };
+        if let Some(nanos) = self.counted_date(text) {
+            return self.held_date(nanos);
+        }
+        let nanos = self.format.parse(text, None).map_err(|e| e.to_string())?;
+        self.held_date(nanos)
+    }
+
+    /// The moment a number stands for where that is up to the index alone.
+    pub fn counted_date(&self, text: &str) -> Option<i128> {
+        let unit = self.date_unit?;
+        match text.parse::<i64>() {
+            Ok(n) => Some(i128::from(n) * i128::from(unit)),
+            Err(_) if text.bytes().any(|b| matches!(b, b'.' | b'e' | b'E')) => {
+                Some((text.parse::<f64>().ok()? * unit as f64) as i128)
+            }
+            Err(_) => None,
+        }
+    }
+
+    /// A moment as this type holds it, in nanoseconds since the epoch.
+    pub fn held_date(&self, nanos: i128) -> Result<i64, String> {
+        if self.kind == Kind::DateNanos {
+            return to_nanos(nanos).map_err(|e| e.to_string());
+        }
+        let millis = to_millis(nanos).map_err(|e| e.to_string())?;
+        // Columns hold nanoseconds, which reach less far.
+        millis
+            .checked_mul(1_000_000)
+            .ok_or_else(|| format!("date [{millis}] is out of range: the years 1678 to 2261 are supported"))
     }
 
     fn number(&self, value: &Value) -> Result<Option<Scalar>, String> {
@@ -307,8 +348,37 @@ mod tests {
             field_type: kind.field_type().unwrap(),
             coerce: true,
             scaling_factor: 100.0,
-            format: DateFormat::default(),
+            format: DateFormat::parse_pattern(DATE_FORMAT).unwrap(),
+            date_unit: None,
         }
+    }
+
+    #[test]
+    fn dates() {
+        let read = |kind, value: Value| match reading(kind).read(&value) {
+            Ok(Some(Scalar::Date(nanos))) => Some(nanos),
+            _ => None,
+        };
+        let new_year = 1_767_225_600_000_000_000;
+        for text in
+            ["1767225600000", "2026-01-01T00:00:00Z", "2026-01-01T05:30:00+05:30", "2026-01-01", "2026"]
+        {
+            assert_eq!(read(Kind::Date, json!(text)), Some(new_year), "{text}");
+        }
+        assert_eq!(read(Kind::Date, json!(1_767_225_600_000i64)), Some(new_year));
+        assert_eq!(read(Kind::Date, json!("1969-12-31T23:59:59Z")), Some(-1_000_000_000));
+        let fine = json!("2026-01-01T00:00:00.123456789Z");
+        assert_eq!(read(Kind::Date, fine.clone()), Some(new_year + 123_000_000));
+        assert_eq!(read(Kind::DateNanos, fine), Some(new_year + 123_456_789));
+        for none in [json!("soon"), json!(true), json!(i64::MAX), json!("0001-01-01"), json!([1])] {
+            assert_eq!(read(Kind::Date, none.clone()), None, "{none}");
+        }
+        assert_eq!(read(Kind::DateNanos, json!("1969-12-31")), None);
+        // Four digits are a year, but not in indexes from before that.
+        assert_eq!(read(Kind::Date, json!(2026)), Some(new_year));
+        let old = Reading { date_unit: Some(1_000_000), ..reading(Kind::Date) };
+        assert_eq!(old.read(&json!(2026)), Ok(Some(Scalar::Date(2_026_000_000))));
+        assert_eq!(old.read(&json!("2026-01-01")), Ok(Some(Scalar::Date(new_year))));
     }
 
     #[test]

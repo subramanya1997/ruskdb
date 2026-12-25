@@ -256,10 +256,7 @@ async fn several_indexes_and_several_searches_in_one_request() {
         (&responses[3]["status"], error_type(&responses[3])),
         (&json!(404), "index_not_found_exception")
     );
-    assert_eq!(
-        (&responses[4]["status"], error_type(&responses[4])),
-        (&json!(400), "illegal_argument_exception")
-    );
+    assert_eq!((&responses[4]["status"], error_type(&responses[4])), (&json!(400), "parsing_exception"));
     assert!(body["took"].is_u64());
 
     // Without an index in the path, headers must name one, or all are searched.
@@ -306,6 +303,22 @@ async fn repeated_searches_are_answered_from_the_result_cache_until_the_index_ch
     let (after, cache) = search(body).await;
     assert_eq!((after["hits"]["total"]["value"].as_u64(), cache.as_str()), (Some(30), "miss"));
     assert_eq!(search(body).await.1, "hit");
+
+    // Nor is what depends on the time, said in the request or by an alias.
+    let since = json!({ "range": { "timestamp": { "lt": "now" } } });
+    let logs = "/logs/_search";
+    let dated = json!({ "query": since }).to_string();
+    let named = json!({ "query": { "match": { "message": "snow" } } }).to_string();
+    for (path, body, second) in
+        [(logs, &dated, "miss"), (logs, &named, "hit"), ("/until/_search", &named, "miss")]
+    {
+        let alias = json!({ "filter": if path == logs { json!({}) } else { since.clone() } });
+        api.put("/logs/_alias/until", alias).await;
+        let (_, _, headers) = api.call(Method::POST, path, body).await;
+        assert_eq!(headers["x-ruskdb-cache"], "miss", "{path} {body}");
+        let (_, _, headers) = api.call(Method::POST, path, body).await;
+        assert_eq!(headers["x-ruskdb-cache"], second, "{path} {body}");
+    }
 
     // Bad requests are not cached as answers.
     let (status, _, _) = api.call(Method::POST, "/logs/_search", r#"{"query":{"bogus":{}}}"#).await;
@@ -474,7 +487,6 @@ async fn search_request_forms_and_errors() {
     assert_eq!(buckets.iter().map(|b| b["doc_count"].as_u64().unwrap()).sum::<u64>(), 40);
 
     for (body, needle) in [
-        (json!({ "query": { "nope": {} } }), "unsupported query type"),
         (json!({ "size": 20000 }), "from + size"),
         (json!({ "sort": [{ "message": "asc" }] }), "Fielddata is disabled on [message] in [logs]"),
         (json!({ "suggest": {} }), "unsupported search option"),
@@ -486,6 +498,14 @@ async fn search_request_forms_and_errors() {
         assert!(response["error"]["reason"].as_str().unwrap().contains(needle), "{response}");
         assert_eq!(response["error"]["root_cause"][0]["type"], "illegal_argument_exception");
     }
+    let (status, body) = api.post("/logs/_search", json!({ "query": { "nope": {} } })).await;
+    assert_eq!((status, error_type(&body)), (StatusCode::BAD_REQUEST, "parsing_exception"));
+    assert_eq!(body["error"]["reason"], "unknown query [nope]");
+    // What a shard finds wrong is told as in Elasticsearch, with the index.
+    let (status, body) = api.post("/logs/_search", json!({ "query": { "term": { "status": "x" } } })).await;
+    assert_eq!((status, error_type(&body)), (StatusCode::BAD_REQUEST, "search_phase_execution_exception"));
+    let cause = &body["error"]["root_cause"][0];
+    assert_eq!((&cause["type"], &cause["index"]), (&json!("query_shard_exception"), &json!("logs")));
     let (status, _, _) = api.call(Method::POST, "/logs/_search", "{ broken").await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     let (status, body) = api.get("/missing/_search").await;

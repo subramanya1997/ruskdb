@@ -5,7 +5,6 @@
 //! hotcache of the bytes needed to open it, and a footer locating both.
 
 mod bundle;
-mod dates;
 mod deletes;
 mod directory;
 mod document;
@@ -20,7 +19,6 @@ mod values;
 pub use bundle::{
     BuiltSplit, BuiltSplitFile, apply_deletes, build_split, build_split_file, unpack_split, unpack_split_file,
 };
-pub use dates::{DateFormat, parse_date_micros};
 pub use deletes::DeletedDocs;
 pub use directory::SplitDirectory;
 pub use document::{Built, NewFields};

@@ -18,6 +18,8 @@ use tantivy::query::{Bm25Weight, EnableScoring, Explanation, PhraseQuery, Query,
 use tantivy::schema::IndexRecordOption;
 use tantivy::{DocId, DocSet, Score, SegmentReader, TERMINATED, Term};
 
+use crate::query::similarity::{FieldStats, with_field_stats};
+
 /// An exact phrase (no slop). Terms carry their position in the phrase.
 #[derive(Debug, Clone)]
 pub(crate) struct PrunedPhraseQuery {
@@ -34,14 +36,16 @@ impl PrunedPhraseQuery {
 
 impl Query for PrunedPhraseQuery {
     fn weight(&self, enable_scoring: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
+        let field = self.terms[0].1.field();
         let bm25 = match enable_scoring {
-            EnableScoring::Enabled { statistics_provider, .. } => {
+            EnableScoring::Enabled { searcher, statistics_provider } => {
                 let terms: Vec<Term> = self.terms.iter().map(|(_, term)| term.clone()).collect();
-                Some(Bm25Weight::for_terms(statistics_provider, &terms)?)
+                let stats = FieldStats::new(searcher, statistics_provider, field)?;
+                Some(Bm25Weight::for_terms(&stats, &terms)?)
             }
             EnableScoring::Disabled { .. } => None,
         };
-        let inner = self.inner.weight(enable_scoring)?;
+        let inner = with_field_stats(enable_scoring, field, |scoring| self.inner.weight(scoring))?;
         Ok(Box::new(PrunedPhraseWeight { terms: self.terms.clone(), bm25, inner }))
     }
 

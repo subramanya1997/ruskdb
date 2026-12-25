@@ -25,7 +25,7 @@ use tokio::sync::OnceCell;
 
 use crate::highlight::Highlighter;
 use crate::leaf::{self, CountPlan, LeafRequest, LeafResponse, Ranking, SortValue, SplitStats};
-use crate::query::QueryBuilder;
+use crate::query::{QueryBuilder, changes_with_time};
 use crate::request::{About, Hit, SearchRequest, SearchResponse, SearchStats, SourceFilter, TrackTotal};
 use crate::suggest::{self, Completion, Correction, Vocabulary};
 
@@ -291,7 +291,7 @@ impl SearchService {
         {
             return Ok(ctx.clone());
         }
-        let builder = QueryBuilder::new(DocMapper::new(&manifest.config)?);
+        let builder = QueryBuilder::for_index(&manifest.config)?;
         let ctx = Arc::new(QueryContext { config: manifest.config.clone(), builder });
         self.inner.contexts.lock().insert(name.clone(), ctx.clone());
         Ok(ctx)
@@ -453,8 +453,8 @@ impl SearchService {
 
     /// The indexes a search is about with the version of each, and what
     /// aliases leave of them, as one string. Two searches that see the same
-    /// string see the same data.
-    pub async fn versions(&self, scope: impl Into<Scope<'_>>) -> Result<String> {
+    /// string see the same data. `None` if that depends on the time.
+    pub async fn versions(&self, scope: impl Into<Scope<'_>>) -> Result<Option<String>> {
         let (scope, staleness) = (scope.into(), self.inner.config.manifest_staleness);
         let mut out = String::new();
         for target in self.resolve(scope).await? {
@@ -462,10 +462,13 @@ impl SearchService {
             let Some(manifest) = found else { continue };
             out.push_str(&format!("{}@{};", target.index, state_of(&manifest)));
             if let Some(filter) = &target.filter {
+                if changes_with_time(filter) {
+                    return Ok(None);
+                }
                 out.push_str(&format!("{filter};"));
             }
         }
-        Ok(out)
+        Ok(Some(out))
     }
 
     /// Searches one index or several (see [`resolve`](Self::resolve)).
@@ -563,16 +566,19 @@ impl SearchService {
 
         // Validate everything before touching a split, so a bad request
         // fails the same way on an empty index as on a full one.
-        let query = match &request.query {
+        let now = crate::query::now();
+        let built = match &request.query {
             Some(dsl) if crate::limits::takes_a_while(dsl) => {
                 // Among themselves they queue; other searches go ahead.
                 let _turn = inner.slow_builds.acquire().await.map_err(Error::internal)?;
                 let (ctx, dsl) = (ctx.clone(), dsl.clone());
-                tokio::task::spawn_blocking(move || ctx.builder.build(&dsl)).await.map_err(join_err)??
+                let built = tokio::task::spawn_blocking(move || ctx.builder.build_at(&dsl, now));
+                built.await.map_err(join_err)?
             }
-            Some(dsl) => ctx.builder.build(dsl)?,
-            None => Box::new(tantivy::query::AllQuery),
+            Some(dsl) => ctx.builder.build_at(dsl, now),
+            None => Ok(crate::query::Built::everything()),
         };
+        let query = built.map_err(|error| crate::query::in_search(error, index, &manifest.uuid))?.query;
         let ranking = match &request.sort {
             None => Ranking::Score,
             Some(sort) => {
@@ -618,12 +624,7 @@ impl SearchService {
         }
 
         let bounds = match (&request.query, &ctx.config.timestamp_field) {
-            // Bounds in a format of the field's own may mean something else.
-            (Some(dsl), Some(field))
-                if ctx.config.mapping.get(field).is_some_and(|field| field.text("format").is_none()) =>
-            {
-                crate::query::time_bounds(dsl, field)
-            }
+            (Some(dsl), Some(field)) => ctx.builder.time_bounds(dsl, field, now),
             _ => (None, None),
         };
         // Owned, so the fan-out futures below borrow nothing from this frame.

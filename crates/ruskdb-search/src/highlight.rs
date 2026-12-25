@@ -299,7 +299,7 @@ fn collect(builder: &QueryBuilder, dsl: &Value, wanted: &mut HashMap<String, Vec
         .and_then(|o| o.get("fuzziness"))
     {
         None => default,
-        some => Fuzziness::parse(some, "highlight").unwrap_or(Fuzziness::Exact),
+        some => Fuzziness::parse(some).unwrap_or(Fuzziness::Exact),
     };
     match kind {
         "match" | "match_bool_prefix" | "match_phrase" | "match_phrase_prefix" => {
@@ -326,7 +326,7 @@ fn collect(builder: &QueryBuilder, dsl: &Value, wanted: &mut HashMap<String, Vec
             let matcher = match kind {
                 "prefix" => Matcher::Prefix(text),
                 "fuzzy" => {
-                    let edits = fuzziness_of(options, Fuzziness::Auto).edits(&text);
+                    let edits = fuzziness_of(options, Fuzziness::AUTO).edits(&text);
                     Matcher::Fuzzy(text, edits)
                 }
                 _ => Matcher::Exact(text),
