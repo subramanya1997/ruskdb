@@ -153,7 +153,7 @@ impl Aggregation for TopHits {
             )));
         }
         let SearchRequest { sort, track_scores, .. } = &self.section;
-        let mapper = binding.builder.mapper();
+        let mapper = binding.ctx.builder.mapper();
         let mut ranking = Ranking::resolve(sort, None, *track_scores, mapper, binding.index, binding.number)?;
         // Sort values are shown as they are in here.
         ranking.keys.iter_mut().for_each(|key| key.format = None);
@@ -238,7 +238,7 @@ impl Aggregation for TopMetrics {
                 self.size
             )));
         }
-        let mapper = binding.builder.mapper();
+        let mapper = binding.ctx.builder.mapper();
         let name = &self.sort.field;
         let failed = |why: Error| {
             let cause = match why {

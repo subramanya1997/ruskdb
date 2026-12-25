@@ -274,9 +274,12 @@ impl SearchService {
         let explain = request.explain.then(|| Scoring { query: query.box_clone(), passes: passes.clone() });
         let mut sections = HashMap::new();
         for (number, section) in aggs.into_iter().flat_map(|aggs| aggs.sections()) {
+            // `fields` is the one option that these take over from the search.
+            let fields = if section.fields.is_empty() { &asked.fields } else { &section.fields };
             let section = SearchRequest {
                 query: asked.query.clone(),
                 named_scores: asked.named_scores,
+                fields: fields.clone(),
                 ..section.clone()
             };
             let named = named.iter().map(|(name, query)| (name.clone(), query.box_clone())).collect();
@@ -288,8 +291,8 @@ impl SearchService {
         let fetcher = Arc::new(Fetcher::new(&ctx, index, asked, explain, named)?);
         let aggs = match aggs {
             Some(aggs) => {
-                let (config, builder, filter) = (&ctx.config, &ctx.builder, part.filter.as_deref());
-                let binding = aggs::Binding { index, number: number as u64, config, builder, filter, now };
+                let filter = part.filter.as_deref();
+                let binding = aggs::Binding { index, number: number as u64, ctx: &ctx, filter, now };
                 Some(Arc::new(aggs.bind(&binding, shortcuts)?))
             }
             None => None,
