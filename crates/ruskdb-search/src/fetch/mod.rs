@@ -10,10 +10,11 @@ use ruskdb_common::{Error, Problem, Result};
 use ruskdb_split::{DocNumbers, SplitNumbers, read_error};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
-use tantivy::query::{EnableScoring, Explanation, Query};
-use tantivy::schema::Value as _;
-use tantivy::{DocSet, TantivyDocument};
+use tantivy::query::{EnableScoring, Explanation, Query, Scorer};
+use tantivy::schema::{Schema, Value as _};
+use tantivy::{DocAddress, TantivyDocument};
 
+use crate::describe::with_names;
 use crate::highlight::Highlighter;
 use crate::leaf::{SplitStats, err};
 use crate::request::{SearchRequest, SourceFilter, StoredFields};
@@ -139,6 +140,11 @@ impl Fetcher {
         if let Some(raw) = text(mapper.source_field()) {
             self.read_source(raw, &mut hit)?;
         }
+        // What `fields` shows is not shown again as `docvalue_fields` would.
+        let from_source: Vec<String> = match self.columns.is_empty() {
+            true => Vec::new(),
+            false => hit.fields.keys().cloned().collect(),
+        };
         if mapper.system_fields().is_some() && self.with_id {
             let system = split.system_columns()?;
             let at = address.segment_ord as usize;
@@ -166,35 +172,56 @@ impl Fetcher {
                 hit.fields.insert(name.clone(), values.into());
             }
         }
-        for column in &self.columns {
+        for column in self.columns.iter().filter(|column| !from_source.contains(&column.name)) {
             let values = opened.show(segment, column, doc, numbers)?;
             if !values.is_empty() {
                 hit.fields.insert(column.name.clone(), values.into());
             }
         }
+        Ok(hit)
+    }
+
+    /// Whether hits tell how they came about, see [`account`](Self::account).
+    pub fn accounts(&self) -> bool {
+        self.explain.is_some() || !self.named.is_empty()
+    }
+
+    /// Fills in which clauses hits match and what their scores are made of.
+    /// The hits are of one split, in the order it has them: what looks for
+    /// them only moves forward, and is set up once for all of them.
+    pub fn account(&self, split: &SplitStats, hits: &mut [(&Candidate, &mut Hit)]) -> Result<()> {
         let scoring = EnableScoring::enabled_from_statistics_provider(split, split.searcher());
-        if !self.named.is_empty() {
-            let mut matched = Map::new();
-            for (name, query) in &self.named {
-                let weight = query.weight(scoring).map_err(err)?;
-                let mut scorer = weight.scorer(segment, 1.0).map_err(err)?;
+        let mut matched: Vec<Map<String, Value>> = vec![Map::new(); hits.len()];
+        for (name, query) in &self.named {
+            let weight = query.weight(scoring).map_err(err)?;
+            let mut open: Option<(u32, Box<dyn Scorer>)> = None;
+            for ((candidate, _), matched) in hits.iter().zip(&mut matched) {
+                let DocAddress { segment_ord, doc_id: doc } = candidate.doc;
+                if open.as_ref().is_none_or(|(ord, _)| *ord != segment_ord) {
+                    let segment = split.searcher().segment_reader(segment_ord);
+                    open = Some((segment_ord, weight.scorer(segment, 1.0).map_err(err)?));
+                }
+                let Some((_, scorer)) = &mut open else { continue };
                 if scorer.doc() == doc || (scorer.doc() < doc && scorer.seek(doc) == doc) {
                     matched.insert(name.clone(), single(scorer.score()));
                 }
             }
-            if !matched.is_empty() {
-                hit.matched_queries = Some(match self.named_scores {
-                    true => Value::Object(matched),
-                    false => matched.into_iter().map(|(name, _)| Value::from(name)).collect(),
-                });
-            }
         }
-        if let Some(Scoring { query, passes }) = &self.explain {
-            let weight = query.weight(scoring).map_err(err)?;
-            let first = explained(&weight.explain(segment, doc).map_err(err)?)?;
-            hit.explanation = Some(rescore::explain(passes, first, split, segment, doc)?);
+        for ((_, hit), matched) in hits.iter_mut().zip(matched).filter(|(_, matched)| !matched.is_empty()) {
+            hit.matched_queries = Some(match self.named_scores {
+                true => Value::Object(matched),
+                false => matched.into_iter().map(|(name, _)| Value::from(name)).collect(),
+            });
         }
-        Ok(hit)
+        let Some(Scoring { query, passes }) = &self.explain else { return Ok(()) };
+        let weight = query.weight(scoring).map_err(err)?;
+        for (candidate, hit) in hits {
+            let segment = split.searcher().segment_reader(candidate.doc.segment_ord);
+            let first =
+                explained(&weight.explain(segment, candidate.doc.doc_id).map_err(err)?, segment.schema())?;
+            hit.explanation = Some(rescore::explain(passes, first, split, candidate)?);
+        }
+        Ok(())
     }
 
     /// Fills in everything that comes from the source.
@@ -225,16 +252,24 @@ impl Fetcher {
 }
 
 /// How a score came about, in Elasticsearch's shape.
-pub(crate) fn explained(explanation: &Explanation) -> Result<Value> {
-    fn shape(node: &Value) -> Value {
-        let mut description = node["description"].as_str().unwrap_or_default().to_string();
+pub(crate) fn explained(explanation: &Explanation, schema: &Schema) -> Result<Value> {
+    fn shape(node: &Value, schema: &Schema) -> Value {
+        let mut description = match node["description"].as_str().unwrap_or_default() {
+            "AllQuery" => "*:*".to_string(),
+            description => with_names(description, schema),
+        };
         for context in node["context"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-            description.push_str(&format!(" [{context}]"));
+            let context = with_names(context, schema);
+            match context.strip_prefix("Term=") {
+                Some(term) => description = format!("weight({term}), product of:"),
+                None => description.push_str(&format!(" [{context}]")),
+            }
         }
-        let details: Vec<Value> = node["details"].as_array().into_iter().flatten().map(shape).collect();
+        let details = node["details"].as_array().into_iter().flatten();
+        let details: Vec<Value> = details.map(|node| shape(node, schema)).collect();
         json!({ "value": node["value"], "description": description, "details": details })
     }
     // Its parts cannot be reached but by writing it.
     let text = serde_json::to_string(explanation).map_err(Error::internal)?;
-    Ok(shape(&serde_json::from_str(&text).map_err(Error::internal)?))
+    Ok(shape(&serde_json::from_str(&text).map_err(Error::internal)?, schema))
 }

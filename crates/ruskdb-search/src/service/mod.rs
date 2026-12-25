@@ -1,10 +1,15 @@
 //! Runs a search across the splits of an index.
 
+mod capabilities;
+mod contexts;
 mod failures;
 mod finish;
 mod gather;
 mod inner;
 mod maintenance;
+mod possible;
+mod snapshot;
+mod validate;
 mod vocabulary;
 
 use std::collections::{BTreeMap, HashMap};
@@ -25,10 +30,14 @@ use tokio::sync::OnceCell;
 
 use crate::leaf::SplitStats;
 use crate::query::{QueryBuilder, changes_with_time};
+use crate::ranking::SortValue;
 use crate::request::{SearchRequest, SourceFilter, TrackTotal};
 use crate::response::{Hit, SearchResponse};
 use crate::suggest::Vocabulary;
 
+pub use capabilities::FieldsAsked;
+pub use snapshot::Snapshot;
+pub use validate::Validated;
 pub use vocabulary::SuggestResponse;
 
 #[derive(Debug, Clone)]
@@ -36,6 +45,8 @@ pub struct SearchConfig {
     /// How stale a cached manifest may be before it is revalidated. Writes
     /// made through the same node are visible immediately regardless.
     pub manifest_staleness: Duration,
+    /// How long splits stay in the bucket after they have been replaced.
+    pub retired_grace: Duration,
     /// Splits searched at once per request.
     pub split_concurrency: usize,
     /// Open split readers kept for reuse.
@@ -65,6 +76,7 @@ impl Default for SearchConfig {
         let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
         Self {
             manifest_staleness: Duration::from_secs(1),
+            retired_grace: Duration::from_secs(300),
             split_concurrency: cores * 2,
             max_open_splits: 4096,
             search_threads: cores,
@@ -170,6 +182,9 @@ struct Inner {
     preloaded: Mutex<std::collections::HashSet<String>>,
     /// Vocabularies by (index, field, state of the index).
     vocabularies: moka::future::Cache<(String, String, String), Arc<Vocabulary>>,
+    /// How far scrolls have come, and what has been closed, by the key of
+    /// the context.
+    contexts_seen: moka::sync::Cache<String, contexts::Remembered>,
 }
 
 /// Which indexes a search is about: an expression, and how it is taken.
@@ -199,17 +214,19 @@ struct Part {
     filter: Option<Arc<Value>>,
 }
 
-/// When a search takes place.
+/// When a search takes place, and where it goes on.
 #[derive(Clone, Copy)]
-struct Moment {
+struct Moment<'a> {
     started: Instant,
     /// What `now` stands for, in nanoseconds since the epoch.
     now: i128,
+    /// What the last hit of the page before was ranked by.
+    after: Option<&'a [SortValue]>,
 }
 
-impl Moment {
+impl Moment<'_> {
     fn begin() -> Self {
-        Self { started: Instant::now(), now: crate::query::now() }
+        Self { started: Instant::now(), now: crate::query::now(), after: None }
     }
 }
 
@@ -255,6 +272,7 @@ impl SearchService {
                 warmed: moka::sync::Cache::builder().max_capacity(200_000).build(),
                 preloaded: Mutex::default(),
                 vocabularies: moka::future::Cache::builder().max_capacity(64).build(),
+                contexts_seen: contexts::Remembered::cache(),
             }),
         }
     }
@@ -552,13 +570,38 @@ impl SearchService {
         request: &SearchRequest,
     ) -> Result<SearchResponse> {
         request.validate()?;
+        if let Some(pit) = &request.point_in_time {
+            return self.search_at(pit, request).await;
+        }
         let scope = scope.into();
+        let boosted = match request.indices_boost.is_empty() {
+            true => None,
+            false => Some(self.boosted(scope.expand, request).await?),
+        };
+        let request = boosted.as_ref().unwrap_or(request);
         self.settled(scope, || async {
             let moment = Moment::begin();
             let parts = self.parts(scope).await?;
             self.search_in(&parts, request, moment).await
         })
         .await
+    }
+
+    /// The request with the boosts given to aliases and patterns given to
+    /// the indexes they stand for. The first one for an index counts.
+    async fn boosted(&self, expand: Expand, request: &SearchRequest) -> Result<SearchRequest> {
+        let mut boosts: Vec<(String, f32)> = Vec::new();
+        for (name, boost) in &request.indices_boost {
+            for target in self.resolve(Scope { expression: name, expand }).await? {
+                // Also tells of a name that nothing has.
+                let staleness = self.inner.config.manifest_staleness;
+                self.inner.metastore.manifest_of(&target, &expand, staleness).await?;
+                if !boosts.iter().any(|(known, _)| *known == target.index) {
+                    boosts.push((target.index.clone(), *boost));
+                }
+            }
+        }
+        Ok(SearchRequest { indices_boost: boosts, ..request.clone() })
     }
 
     /// The indexes a search is about, as they are now.

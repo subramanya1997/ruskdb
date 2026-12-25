@@ -1,11 +1,12 @@
 //! A query that matches fewer documents than the one it wraps: those within
-//! certain ranges, or those that score high enough.
+//! certain ranges, those that score high enough, or a share of all.
 
 use std::collections::HashMap;
 use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
 
+use tantivy::columnar::Column;
 use tantivy::index::SegmentId;
 use tantivy::query::{EnableScoring, Explanation, Query, Scorer, Weight};
 use tantivy::{DocId, DocSet, Score, SegmentReader, TERMINATED, TantivyError, Term};
@@ -15,27 +16,59 @@ use crate::leaf::SplitStats;
 /// The documents of each segment that count. Segments left out have none.
 pub(crate) type Ranges = HashMap<SegmentId, Range<DocId>>;
 
+/// One of `max` shares of the documents, which are told apart by a number
+/// they hold. The least counts where there are several, so that no document
+/// is in two shares. Those without one are in the first.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Share {
+    pub field: String,
+    pub id: u32,
+    pub max: u32,
+}
+
+impl Share {
+    fn has(&self, number: Option<u64>) -> bool {
+        // Spreads numbers that have much in common.
+        let mixed = number.map_or(0, |number| {
+            let mixed = (number ^ (number >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            let mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            mixed ^ (mixed >> 31)
+        });
+        mixed % u64::from(self.max) == u64::from(self.id)
+    }
+}
+
 pub(crate) struct Restricted {
     query: Box<dyn Query>,
     docs: Option<Arc<Ranges>>,
     /// The least score, and the statistics to score with even where nobody
     /// asks for scores.
     min_score: Option<(Score, Arc<SplitStats>)>,
+    share: Option<Share>,
 }
 
 impl Restricted {
     pub(crate) fn to_docs(query: Box<dyn Query>, docs: Ranges) -> Self {
-        Self { query, docs: Some(Arc::new(docs)), min_score: None }
+        Self { query, docs: Some(Arc::new(docs)), min_score: None, share: None }
+    }
+
+    pub(crate) fn to_share(query: Box<dyn Query>, share: Share) -> Self {
+        Self { query, docs: None, min_score: None, share: Some(share) }
     }
 
     pub(crate) fn to_scores(query: Box<dyn Query>, least: Score, stats: Arc<SplitStats>) -> Self {
-        Self { query, docs: None, min_score: Some((least, stats)) }
+        Self { query, docs: None, min_score: Some((least, stats)), share: None }
     }
 }
 
 impl Clone for Restricted {
     fn clone(&self) -> Self {
-        Self { query: self.query.box_clone(), docs: self.docs.clone(), min_score: self.min_score.clone() }
+        Self {
+            query: self.query.box_clone(),
+            docs: self.docs.clone(),
+            min_score: self.min_score.clone(),
+            share: self.share.clone(),
+        }
     }
 }
 
@@ -46,6 +79,7 @@ impl fmt::Debug for Restricted {
             .field("query", &self.query)
             .field("docs", &self.docs)
             .field("min_score", &least)
+            .field("share", &self.share)
             .finish()
     }
 }
@@ -60,7 +94,12 @@ impl Query for Restricted {
             None => self.query.weight(scoring)?,
         };
         let min_score = self.min_score.as_ref().map(|(least, _)| *least);
-        Ok(Box::new(RestrictedWeight { weight, docs: self.docs.clone(), min_score }))
+        Ok(Box::new(RestrictedWeight {
+            weight,
+            docs: self.docs.clone(),
+            min_score,
+            share: self.share.clone(),
+        }))
     }
 
     fn query_terms<'a>(&'a self, visitor: &mut dyn FnMut(&'a Term, bool)) {
@@ -72,6 +111,7 @@ struct RestrictedWeight {
     weight: Box<dyn Weight>,
     docs: Option<Arc<Ranges>>,
     min_score: Option<Score>,
+    share: Option<Share>,
 }
 
 impl Weight for RestrictedWeight {
@@ -80,10 +120,18 @@ impl Weight for RestrictedWeight {
             Some(docs) => docs.get(&reader.segment_id()).cloned().unwrap_or(0..0),
             None => 0..TERMINATED,
         };
+        let share = match &self.share {
+            Some(share) => {
+                let column = reader.fast_fields().u64_lenient(&share.field)?;
+                Some((share.clone(), column.map(|(column, _)| column)))
+            }
+            None => None,
+        };
         let mut scorer = RestrictedScorer {
             inner: self.weight.scorer(reader, boost)?,
             end: docs.end,
             min_score: self.min_score,
+            share,
         };
         if scorer.inner.doc() < docs.start {
             scorer.inner.seek(docs.start);
@@ -105,6 +153,7 @@ struct RestrictedScorer {
     inner: Box<dyn Scorer>,
     end: DocId,
     min_score: Option<Score>,
+    share: Option<(Share, Option<Column<u64>>)>,
 }
 
 impl RestrictedScorer {
@@ -112,6 +161,12 @@ impl RestrictedScorer {
     fn settle(&mut self) -> DocId {
         if let Some(least) = self.min_score {
             while self.inner.doc() < self.end && self.inner.score() < least {
+                self.inner.advance();
+            }
+        }
+        if let Some((share, column)) = &self.share {
+            let number = |doc| column.as_ref().and_then(|column| column.values_for_doc(doc).min());
+            while self.inner.doc() < self.end && !share.has(number(self.inner.doc())) {
                 self.inner.advance();
             }
         }

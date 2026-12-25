@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 
 use super::ApiResult;
 use super::asked::Asked;
+use super::contexts::check_point_in_time;
 use crate::Node;
 use crate::counters::Count;
 
@@ -23,24 +24,35 @@ const X_CACHE: header::HeaderName = header::HeaderName::from_static("x-ruskdb-ca
 
 /// `POST /_search`: every index.
 pub(super) async fn search_all(state: State<Node>, asked: Asked) -> ApiResult<Response> {
-    search(state, Path("_all".to_string()), asked).await
+    answer(state, None, asked).await
 }
 
 /// `POST /{index}/_search`.
 pub(super) async fn search(
-    State(node): State<Node>,
+    state: State<Node>,
     Path(index): Path<String>,
     asked: Asked,
 ) -> ApiResult<Response> {
+    answer(state, Some(index), asked).await
+}
+
+/// Whether a search is of indexes as they were, or will be. A mention is
+/// enough.
+fn goes_on(asked: &Asked) -> bool {
+    asked.params.get("scroll").is_some() || asked.body.windows(5).any(|word| word == b"\"pit\"")
+}
+
+async fn answer(State(node): State<Node>, named: Option<String>, asked: Asked) -> ApiResult<Response> {
     asked.allow(&[Params::INDICES, Params::URI_QUERY, Params::SEARCH])?;
-    let scope = asked.scope(&index)?;
+    let index = named.as_deref().unwrap_or("_all");
+    let scope = asked.scope(index)?;
     // The same request against the same versions of the same indexes has
     // the same answer.
     let doing = node.searching(scope).await;
     let options = asked.params.key();
     let unwanted = asked.params.flag("request_cache")? == Some(false);
     let mut key = match &node.results {
-        Some(_) if !unwanted => {
+        Some(_) if !unwanted && !goes_on(&asked) => {
             let versions = node.search.versions(scope).await?;
             versions.map(|versions| (format!("{index}\n{options}"), versions, asked.body.clone()))
         }
@@ -65,13 +77,21 @@ pub(super) async fn search(
         // Answered from the cache, it would not be counted in them.
         key = None;
     }
+    check_point_in_time(&request, named.as_deref(), &asked.params)?;
+    let doing = match &request.point_in_time {
+        Some(pit) => node.searching_held(&pit.id).await,
+        None => doing,
+    };
     let before = node.storage.stats();
-    let result = node.search.search(scope, &request).await;
+    let result = match request.scroll {
+        Some(_) => node.search.open_scroll(scope, &request, &body, &asked.params).await,
+        None => node.search.search(scope, &request).await,
+    };
     doing.searched(result.is_ok(), request.size > 0, &request.groups);
     let response = result?;
     let after = node.storage.stats();
     let (gets, get_bytes) = (after.gets - before.gets, after.get_bytes - before.get_bytes);
-    log(&node, &index, &asked.body, &response, (gets, get_bytes));
+    log(&node, index, &asked.body, &response, (gets, get_bytes));
 
     let stats = json!({ "splits": response.stats, "storage": { "gets": gets, "get_bytes": get_bytes } });
     let view = View { more: vec![("_ruskdb", stats)] };

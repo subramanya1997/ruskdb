@@ -13,6 +13,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use super::asked::{Asked, expand};
+use super::contexts::check_point_in_time;
 use super::error::{classify, error_body};
 use super::{ApiResult, json_body};
 use crate::Node;
@@ -173,8 +174,13 @@ async fn search(
     let mut request = SearchRequest::from_json(&json_body(body.as_bytes())?)?;
     let params = params.with(options);
     request.apply(&params)?;
+    let named = (target != "_all").then_some(target.as_str());
+    check_point_in_time(&request, named, &params)?;
     let scope = Scope { expression: &target, expand: expand(&params, Expand::DOCUMENTS)? };
-    let doing = node.searching(scope).await;
+    let doing = match &request.point_in_time {
+        Some(pit) => node.searching_held(&pit.id).await,
+        None => node.searching(scope).await,
+    };
     let result = node.search.search(scope, &request).await;
     doing.searched(result.is_ok(), request.size > 0, &request.groups);
     result

@@ -1,6 +1,8 @@
 //! Options every response takes: which parts of it to return and how to lay
 //! them out. A request that asks for none of this is passed through untouched.
 
+use std::collections::HashMap;
+
 use axum::body::Body;
 use axum::extract::Request;
 use axum::http::{HeaderMap, HeaderValue, header};
@@ -16,6 +18,8 @@ use super::tree::{self, Node};
 const MAX_PATHS: usize = 256;
 /// Names one such path may consist of.
 const MAX_PATH_LENGTH: usize = 64;
+/// A response longer than this is not worked on where requests are taken.
+const LONG: usize = 256 * 1024;
 
 #[derive(Debug, Default)]
 struct Shape {
@@ -81,8 +85,9 @@ impl Shape {
             };
             // A dot within a name is written `\.`.
             let names = path.replace("\\.", "\0");
-            let names: Vec<String> =
+            let mut names: Vec<String> =
                 names.split('.').filter(|n| !n.is_empty()).map(|n| n.replace('\0', ".")).collect();
+            names.dedup_by(|a, b| a == "**" && b == "**");
             if names.len() > MAX_PATH_LENGTH || paths.len() == MAX_PATHS {
                 return Err(Error::invalid(format!(
                     "[filter_path] takes at most {MAX_PATHS} paths of {MAX_PATH_LENGTH} names"
@@ -104,13 +109,10 @@ impl Shape {
         let mut node = tree::parse(traced.as_deref().unwrap_or(body))?;
         // Errors are told in full.
         if self.filters() && !failed {
-            let starts = |paths: &[Vec<String>]| (0..paths.len()).map(|path| (path, 0)).collect::<Vec<_>>();
             if !self.includes.is_empty() {
-                node =
-                    keep(node, &self.includes, &starts(&self.includes)).unwrap_or(Node::Object(Vec::new()));
+                node = Walk::along(&self.includes).keep(node, START).unwrap_or(Node::Object(Vec::new()));
             }
-            node =
-                leave_out(node, &self.excludes, &starts(&self.excludes)).unwrap_or(Node::Object(Vec::new()));
+            node = Walk::along(&self.excludes).leave_out(node, START).unwrap_or(Node::Object(Vec::new()));
         }
         let mut out = String::with_capacity(body.len());
         match (self.yaml, self.pretty) {
@@ -132,82 +134,127 @@ impl Shape {
 /// How far into which path.
 type Places = Vec<(usize, usize)>;
 
-/// Where `name` leads from `places`, and whether that is the end of a path.
-fn step(paths: &[Vec<String>], places: &[(usize, usize)], name: &str) -> (Places, bool) {
-    let mut next = Places::new();
-    let mut add = |place| {
-        if !next.contains(&place) {
-            next.push(place);
-        }
-    };
-    let mut ended = false;
-    for &(path, at) in places {
-        let names = &paths[path];
-        // `**` stands for any number of names, also none.
-        let mut at = at;
-        while names[at] == "**" {
-            add((path, at));
-            at += 1;
-            if at == names.len() {
-                return (next, true);
-            }
-        }
-        if ruskdb_common::glob(&names[at], name) {
-            ended |= at + 1 == names.len();
-            if at + 1 < names.len() {
-                add((path, at + 1));
-            }
-        }
-    }
-    (next, ended)
+/// The step at which no path leads any further, and that at the beginning.
+const NOWHERE: usize = 0;
+const START: usize = 1;
+
+/// A walk through a response along some paths. The same names come up in
+/// every hit, so where one leads is found out once.
+struct Walk<'p> {
+    paths: &'p [Vec<String>],
+    steps: Vec<Places>,
+    known: HashMap<Places, usize>,
+    /// For each step, where names lead from there, and whether that is the
+    /// end of a path.
+    leads: Vec<HashMap<String, (usize, bool)>>,
 }
 
-/// What of `node` the paths lead to.
-fn keep<'a>(node: Node<'a>, paths: &[Vec<String>], places: &Places) -> Option<Node<'a>> {
-    match node {
-        Node::Object(fields) => {
-            let mut kept = Vec::new();
-            for (key, value) in fields {
-                let (next, ended) = step(paths, places, &tree::name(key));
-                let value = match (ended, next.is_empty()) {
-                    (true, _) => Some(value),
-                    (false, true) => None,
-                    (false, false) => keep(value, paths, &next),
-                };
-                kept.extend(value.map(|value| (key, value)));
-            }
-            (!kept.is_empty()).then_some(Node::Object(kept))
-        }
-        Node::Array(items) => {
-            let kept: Vec<Node<'a>> =
-                items.into_iter().filter_map(|item| keep(item, paths, places)).collect();
-            (!kept.is_empty()).then_some(Node::Array(kept))
-        }
-        Node::Scalar(_) => None,
+impl<'p> Walk<'p> {
+    fn along(paths: &'p [Vec<String>]) -> Self {
+        let mut walk = Self { paths, steps: Vec::new(), known: HashMap::new(), leads: Vec::new() };
+        walk.number(Places::new());
+        let start = (0..paths.len()).map(|path| (path, 0)).collect();
+        walk.steps.push(start);
+        walk.leads.push(HashMap::new());
+        walk
     }
-}
 
-/// `node` without what the paths lead to, and without what that leaves empty.
-fn leave_out<'a>(node: Node<'a>, paths: &[Vec<String>], places: &Places) -> Option<Node<'a>> {
-    if places.is_empty() {
-        return Some(node);
+    fn number(&mut self, places: Places) -> usize {
+        if let Some(known) = self.known.get(&places) {
+            return *known;
+        }
+        self.steps.push(places.clone());
+        self.leads.push(HashMap::new());
+        self.known.insert(places, self.steps.len() - 1);
+        self.steps.len() - 1
     }
-    match node {
-        Node::Object(fields) if !fields.is_empty() => {
-            let mut kept = Vec::new();
-            for (key, value) in fields {
-                let (next, ended) = step(paths, places, &tree::name(key));
-                let value = if ended { None } else { leave_out(value, paths, &next) };
-                kept.extend(value.map(|value| (key, value)));
+
+    /// Where `name` leads from a step, and whether that is the end of a path.
+    fn step(&mut self, from: usize, name: &str) -> (usize, bool) {
+        if from == NOWHERE {
+            return (NOWHERE, false);
+        }
+        if let Some(known) = self.leads[from].get(name) {
+            return *known;
+        }
+        let (places, ended) = self.places(from, name);
+        let found = (self.number(places), ended);
+        self.leads[from].insert(name.to_string(), found);
+        found
+    }
+
+    fn places(&self, from: usize, name: &str) -> (Places, bool) {
+        let mut next = Places::new();
+        let mut ended = false;
+        for &(path, mut at) in &self.steps[from] {
+            let names = &self.paths[path];
+            // `**` stands for any number of names, also none.
+            if names[at] == "**" {
+                next.push((path, at));
+                at += 1;
+                if at == names.len() {
+                    return (next, true);
+                }
             }
-            (!kept.is_empty()).then_some(Node::Object(kept))
+            if ruskdb_common::glob(&names[at], name) {
+                ended |= at + 1 == names.len();
+                if at + 1 < names.len() {
+                    next.push((path, at + 1));
+                }
+            }
         }
-        Node::Array(items) if !items.is_empty() => {
-            let kept: Vec<Node<'a>> =
-                items.into_iter().filter_map(|item| leave_out(item, paths, places)).collect();
-            (!kept.is_empty()).then_some(Node::Array(kept))
+        next.sort_unstable();
+        next.dedup();
+        (next, ended)
+    }
+
+    /// What of `node` the paths lead to.
+    fn keep<'a>(&mut self, node: Node<'a>, from: usize) -> Option<Node<'a>> {
+        match node {
+            Node::Object(fields) => {
+                let mut kept = Vec::new();
+                for (key, value) in fields {
+                    let value = match self.step(from, &tree::name(key)) {
+                        (_, true) => Some(value),
+                        (NOWHERE, false) => None,
+                        (next, false) => self.keep(value, next),
+                    };
+                    kept.extend(value.map(|value| (key, value)));
+                }
+                (!kept.is_empty()).then_some(Node::Object(kept))
+            }
+            Node::Array(items) => {
+                let kept: Vec<Node<'a>> =
+                    items.into_iter().filter_map(|item| self.keep(item, from)).collect();
+                (!kept.is_empty()).then_some(Node::Array(kept))
+            }
+            Node::Scalar(_) => None,
         }
-        node => Some(node),
+    }
+
+    /// `node` without what the paths lead to, and without what that leaves
+    /// empty.
+    fn leave_out<'a>(&mut self, node: Node<'a>, from: usize) -> Option<Node<'a>> {
+        if self.steps[from].is_empty() {
+            return Some(node);
+        }
+        match node {
+            Node::Object(fields) if !fields.is_empty() => {
+                let mut kept = Vec::new();
+                for (key, value) in fields {
+                    let (next, ended) = self.step(from, &tree::name(key));
+                    let value = if ended { None } else { self.leave_out(value, next) };
+                    kept.extend(value.map(|value| (key, value)));
+                }
+                (!kept.is_empty()).then_some(Node::Object(kept))
+            }
+            Node::Array(items) if !items.is_empty() => {
+                let kept: Vec<Node<'a>> =
+                    items.into_iter().filter_map(|item| self.leave_out(item, from)).collect();
+                (!kept.is_empty()).then_some(Node::Array(kept))
+            }
+            node => Some(node),
+        }
     }
 }
 
@@ -257,13 +304,17 @@ pub(super) async fn shape(request: Request, next: Next) -> Response {
         Ok(bytes) => bytes,
         Err(error) => return ApiError(Error::internal(error)).into_response(),
     };
-    let shaped = std::str::from_utf8(&bytes).ok().and_then(|text| {
-        let failed = parts.status.is_client_error() || parts.status.is_server_error();
-        shape.apply(text, failed)
-    });
+    let failed = parts.status.is_client_error() || parts.status.is_server_error();
+    let yaml = shape.yaml;
+    let text = bytes.clone();
+    let work = move || std::str::from_utf8(&text).ok().and_then(|text| shape.apply(text, failed));
+    let shaped = match bytes.len() > LONG {
+        true => tokio::task::spawn_blocking(work).await.unwrap_or_default(),
+        false => work(),
+    };
     let Some(shaped) = shaped else { return Response::from_parts(parts, Body::from(bytes)) };
     parts.headers.remove(header::CONTENT_LENGTH);
-    if shape.yaml {
+    if yaml {
         parts.headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/yaml"));
     }
     Response::from_parts(parts, Body::from(shaped))

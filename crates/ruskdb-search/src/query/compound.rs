@@ -11,7 +11,7 @@ use tantivy::query::{
 use tantivy::{DocId, DocSet, Score, SegmentReader, Term};
 
 use super::Building;
-use super::constant::{ConstantQuery, unscored};
+use super::constant::{ConstantQuery, everything_scored, unscored};
 use super::options::{Minimum, ON_SHARDS, Options, token, unreadable};
 
 impl Building<'_> {
@@ -117,11 +117,15 @@ impl Building<'_> {
         if required > optional {
             return self.finish(&options, Box::new(EmptyQuery));
         }
+        // Everything that the filters let through, all with the same score.
+        let same = !filter.is_empty() && optional == 0 && must.iter().all(|query| query.is::<AllQuery>());
+        let same = same.then_some(must.len() as Score);
+        let must = if same.is_some() { Vec::new() } else { must };
         let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
-        clauses.extend(must.into_iter().map(|query| (Occur::Must, query)));
+        clauses.extend(must.into_iter().map(|query| (Occur::Must, everything_scored(query))));
         // Filters select documents without contributing to the score.
         clauses.extend(filter.into_iter().map(|query| (Occur::Must, ConstantQuery::boxed(query, 0.0))));
-        clauses.extend(should.into_iter().map(|query| (Occur::Should, query)));
+        clauses.extend(should.into_iter().map(|query| (Occur::Should, everything_scored(query))));
         if none_needed && optional == 0 {
             if !options.flag("adjust_pure_negative", true)? {
                 return self.finish(&options, Box::new(EmptyQuery));
@@ -134,7 +138,14 @@ impl Building<'_> {
         clauses.extend(must_not.into_iter().map(|query| (Occur::MustNot, query)));
         // Without anything else at least one of the optional ones is needed.
         let required = if none_needed && optional > 0 { required.max(1) } else { required };
-        self.finish(&options, Box::new(BooleanQuery::with_minimum_required_clauses(clauses, required)))
+        let query = Box::new(BooleanQuery::with_minimum_required_clauses(clauses, required));
+        self.finish(
+            &options,
+            match same {
+                Some(score) => ConstantQuery::boxed(query, score),
+                None => query,
+            },
+        )
     }
 }
 

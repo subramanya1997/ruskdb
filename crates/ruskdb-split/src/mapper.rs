@@ -54,7 +54,7 @@ pub struct MappedField {
     /// Whether each document's values can be read from a column.
     pub fast: bool,
     /// Whether a document that has any value is to be known by it.
-    pub(crate) kept: bool,
+    pub kept: bool,
     /// For what a `search_as_you_type` field brings along: what it finds of
     /// that field's words.
     pub part: Option<Part>,

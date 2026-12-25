@@ -1,0 +1,614 @@
+//! What a search may ask for, through the REST API: over several splits and
+//! indexes, page after page. And what else there is to ask about queries.
+
+use std::time::Duration;
+
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Method, Request};
+use ruskdb_server::{Node, NodeConfig, api};
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+struct Api {
+    router: Router,
+    _scratch: tempfile::TempDir,
+}
+
+impl Api {
+    fn new() -> Self {
+        let scratch = tempfile::tempdir().unwrap();
+        let mut config = NodeConfig::in_memory(scratch.path());
+        config.ingest.commit_interval = Duration::from_millis(2);
+        config.ingest.writer_threads = 1;
+        config.ingest.writer_memory_bytes = 32 << 20;
+        config.ingest.compaction = None;
+        config.search.manifest_staleness = Duration::ZERO;
+        Self { router: api::router(Node::open(config).unwrap()), _scratch: scratch }
+    }
+
+    async fn call(&self, method: Method, path: &str, body: String) -> (u16, Value) {
+        let request = Request::builder().method(method).uri(path).body(Body::from(body)).unwrap();
+        let response = self.router.clone().oneshot(request).await.unwrap();
+        let status = response.status().as_u16();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+
+    async fn create(&self, index: &str, body: Value) {
+        let (status, answer) = self.call(Method::PUT, &format!("/{index}"), body.to_string()).await;
+        assert_eq!(status, 200, "{answer}");
+    }
+
+    /// Writes documents with their place in the list for an id, those of
+    /// each list into a split of their own.
+    async fn fill(&self, index: &str, splits: &[Vec<Value>]) {
+        let mut id = 0;
+        for documents in splits {
+            let mut lines = String::new();
+            for document in documents {
+                lines.push_str(&format!("{}\n{document}\n", json!({ "index": { "_id": id.to_string() } })));
+                id += 1;
+            }
+            let (_, answer) = self.call(Method::POST, &format!("/{index}/_bulk"), lines).await;
+            assert_eq!(answer["errors"], false, "{answer}");
+        }
+    }
+
+    async fn refused(&self, path: &str, body: Value) -> (u16, Value) {
+        let (status, answer) = self.call(Method::POST, path, body.to_string()).await;
+        assert_ne!(status, 200, "{answer}");
+        (status, answer)
+    }
+
+    async fn search(&self, path: &str, body: Value) -> Value {
+        let (status, answer) = self.call(Method::POST, path, body.to_string()).await;
+        assert_eq!(status, 200, "{body}: {answer}");
+        answer
+    }
+
+    /// The ids of every hit, taking pages of `size` with `search_after`.
+    async fn paged(&self, path: &str, mut body: Value, size: usize) -> Vec<String> {
+        let mut out = Vec::new();
+        body["size"] = size.into();
+        for _ in 0..100 {
+            let answer = self.search(path, body.clone()).await;
+            let Some(last) = hits(&answer).last() else { return out };
+            body["search_after"] = last["sort"].clone();
+            out.extend(ids(&answer));
+        }
+        panic!("the pages never end: {body}")
+    }
+
+    /// Creates an index of so many documents in one split.
+    async fn index(&self, index: &str, properties: Value, documents: &[Value]) {
+        self.create(index, mapping(properties)).await;
+        self.fill(index, &[documents.to_vec()]).await;
+    }
+
+    /// Calls what has to succeed.
+    async fn ok(&self, method: &str, path: &str, body: Value) -> Value {
+        let (status, answer) = self.call(method.parse().unwrap(), path, text_of(body)).await;
+        assert!(status < 300, "{method} {path}: {status} {answer}");
+        answer
+    }
+
+    /// The status and reason of an error.
+    async fn refusal(&self, method: &str, path: &str, body: Value) -> (u16, String) {
+        let (status, answer) = self.call(method.parse().unwrap(), path, text_of(body)).await;
+        assert!(status >= 400, "{method} {path}: {status} {answer}");
+        (status, answer["error"]["reason"].as_str().unwrap_or_default().to_string())
+    }
+}
+
+/// A body as it is sent: nothing, lines or JSON.
+fn text_of(body: Value) -> String {
+    match body {
+        Value::Null => String::new(),
+        Value::String(lines) => lines,
+        body => body.to_string(),
+    }
+}
+
+fn hits(answer: &Value) -> &Vec<Value> {
+    answer["hits"]["hits"].as_array().unwrap()
+}
+
+fn ids(answer: &Value) -> Vec<String> {
+    hits(answer).iter().map(|hit| hit["_id"].as_str().unwrap().to_string()).collect()
+}
+
+fn scores(answer: &Value) -> Vec<f64> {
+    hits(answer).iter().map(|hit| hit["_score"].as_f64().unwrap()).collect()
+}
+
+fn mapping(properties: Value) -> Value {
+    json!({ "mappings": { "properties": properties } })
+}
+
+#[tokio::test]
+async fn everything_keeps_its_score_next_to_a_filter() {
+    let api = Api::new();
+    api.create("a", mapping(json!({ "n": { "type": "long" }, "t": { "type": "text" } }))).await;
+    api.fill("a", &[(0..6).map(|n| json!({ "n": n, "t": "word" })).collect()]).await;
+    let filter = json!({ "range": { "n": { "gte": 2 } } });
+    let all = json!({ "match_all": {} });
+    for (body, score) in [
+        (json!({ "post_filter": filter }), 1.0),
+        (json!({ "query": all, "post_filter": filter }), 1.0),
+        (json!({ "query": { "bool": { "must": [all], "filter": [filter] } } }), 1.0),
+        (json!({ "query": { "bool": { "must": [all, all], "filter": [filter] } } }), 2.0),
+        (json!({ "query": { "bool": { "must": [all, { "constant_score": { "filter": filter } }] } } }), 2.0),
+        (json!({ "query": { "bool": { "must": [filter], "should": [all] } } }), 2.0),
+        (json!({ "query": { "bool": { "filter": [filter], "must_not": [{ "term": { "n": 9 } }] } } }), 0.0),
+    ] {
+        let answer = api.search("/a/_search", body.clone()).await;
+        assert_eq!(scores(&answer), [score; 4], "{body}");
+        assert_eq!(answer["hits"]["max_score"], score, "{body}");
+        let mut enough = body;
+        enough["min_score"] = json!(0.5);
+        assert_eq!(hits(&api.search("/a/_search", enough).await).len(), if score > 0.5 { 4 } else { 0 });
+    }
+}
+
+#[tokio::test]
+async fn pages_go_on_where_the_last_one_ended() {
+    let api = Api::new();
+    let fields = json!({
+        "f": { "type": "float" }, "h": { "type": "half_float" }, "d": { "type": "double" },
+        "n": { "type": "long" }, "ts": { "type": "date" },
+    });
+    let mut index = mapping(fields);
+    index["settings"] = json!({ "timestamp_field": "ts" });
+    api.create("p", index).await;
+    let document = |n: u64| {
+        let value = 1.1 + (n / 2) as f64 / 10.0;
+        let mut document = json!({ "f": value, "h": value, "d": value, "n": n });
+        if n % 3 != 2 {
+            document["ts"] = json!(1_700_000_000_000 + n * 1000);
+        }
+        document
+    };
+    api.fill(
+        "p",
+        &[(0..4).map(document).collect(), (4..8).map(document).collect(), (8..12).map(document).collect()],
+    )
+    .await;
+    for field in ["f", "h", "d", "ts"] {
+        for order in ["asc", "desc"] {
+            let sort = json!({ "sort": [{ field: order }, { "n": "asc" }] });
+            let mut whole = sort.clone();
+            whole["size"] = json!(20);
+            let whole = ids(&api.search("/p/_search", whole).await);
+            assert_eq!(whole.len(), 12);
+            for size in [1, 2, 5] {
+                assert_eq!(
+                    api.paged("/p/_search", sort.clone(), size).await,
+                    whole,
+                    "{field} {order} {size}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn whole_numbers_and_others_have_one_order() {
+    let api = Api::new();
+    let near = 1i64 << 60;
+    for n in 0..8 {
+        let name = format!("mixed-{n}");
+        let kind = if n % 2 == 0 { "long" } else { "double" };
+        api.create(&name, mapping(json!({ "v": { "type": kind } }))).await;
+        api.fill(&name, &[(0..40).map(|i| json!({ "v": near + (i * 37 + n * 11) % 300 })).collect()]).await;
+    }
+    for size in [10, 200, 320] {
+        let answer = api.search("/mixed-*/_search", json!({ "size": size, "sort": ["v"] })).await;
+        assert_eq!(hits(&answer).len(), size);
+    }
+}
+
+#[tokio::test]
+async fn totals_are_told_as_asked() {
+    let api = Api::new();
+    api.create("t", mapping(json!({ "k": { "type": "keyword" } }))).await;
+    api.fill("t", &[(0..10).map(|n| json!({ "k": format!("k{}", n % 3) })).collect()]).await;
+    let body = json!({ "size": 0, "aggs": { "k": { "terms": { "field": "k" } } } });
+    let total = |answer: Value| answer["hits"].get("total").cloned();
+    assert_eq!(total(api.search("/t/_search", body.clone()).await).unwrap()["value"], 10);
+    let as_int = api.search("/t/_search?rest_total_hits_as_int=true", body.clone()).await;
+    assert_eq!(total(as_int).unwrap(), 10);
+    assert_eq!(total(api.search("/t/_search?track_total_hits=false", body.clone()).await), None);
+    let some = total(api.search("/t/_search?track_total_hits=5", body).await).unwrap();
+    assert_eq!(some, json!({ "value": 5, "relation": "gte" }));
+}
+
+#[tokio::test]
+async fn a_small_window_does_not_concern_documents_by_id() {
+    let api = Api::new();
+    api.create("w", json!({ "settings": { "index.max_result_window": 3 } })).await;
+    api.fill("w", &[(0..6).map(|n| json!({ "n": n })).collect()]).await;
+    let found = api.search("/w/_mget", json!({ "ids": ["0", "1", "2", "3", "4", "5"] })).await;
+    assert!(found["docs"].as_array().unwrap().iter().all(|doc| doc["found"] == true), "{found}");
+    api.refused("/w/_search", json!({ "size": 4 })).await;
+    // A page far larger than the index needs no room for what is not there.
+    api.create("wide", json!({ "settings": { "index.max_result_window": i32::MAX } })).await;
+    api.fill("wide", &[(0..6).map(|n| json!({ "n": n })).collect()]).await;
+    for sort in [json!(["_score"]), json!(["n"]), json!([{ "n": "desc" }, "_doc"])] {
+        let answer = api.search("/wide/_search", json!({ "size": 2_000_000_000, "sort": sort })).await;
+        assert_eq!(hits(&answer).len(), 6);
+    }
+    assert_eq!(hits(&api.search("/wide/_search", json!({ "size": 2_000_000_000 })).await).len(), 6);
+}
+
+#[tokio::test]
+async fn aliases_and_patterns_can_be_boosted() {
+    let api = Api::new();
+    for name in ["one", "two", "three"] {
+        api.create(name, json!({ "aliases": { format!("the-{name}"): {} } })).await;
+        api.fill(name, &[vec![json!({ "n": 1 })]]).await;
+    }
+    let body = json!({ "indices_boost": [{ "the-one": 5 }, { "t*": 2 }, { "two": 9 }] });
+    let answer = api.search("/one,two,three/_search", body).await;
+    let found =
+        |index: &str| hits(&answer).iter().find(|hit| hit["_index"] == index).unwrap()["_score"].clone();
+    assert_eq!((found("one"), found("two"), found("three")), (json!(5.0), json!(2.0), json!(2.0)));
+    let body = json!({ "indices_boost": [{ "nix": 5 }] });
+    assert_eq!(api.refused("/one/_search", body.clone()).await.0, 404);
+    api.search("/one/_search?ignore_unavailable=true", body).await;
+}
+
+#[tokio::test]
+async fn a_search_that_must_be_whole_says_if_it_is_not() {
+    let api = Api::new();
+    api.create("l", mapping(json!({ "k": { "type": "keyword" }, "n": { "type": "long" } }))).await;
+    api.create("m", mapping(json!({ "k": { "type": "keyword" } }))).await;
+    api.fill("l", &[(0..3).map(|n| json!({ "k": "a", "n": n })).collect()]).await;
+    api.fill("m", &[vec![json!({ "k": "a" })]]).await;
+    let late = json!({ "timeout": "1nanos", "query": { "term": { "k": "a" } } });
+    assert_eq!(api.search("/l/_search", late.clone()).await["timed_out"], true);
+    let (status, answer) = api.refused("/l/_search?allow_partial_search_results=false", late).await;
+    assert_eq!(
+        (status, &answer["error"]["root_cause"][0]["type"]),
+        (429, &json!("search_timeout_exception"))
+    );
+    let groups = json!({
+        "collapse": { "field": "k", "inner_hits": { "name": "more", "sort": [{ "n": "asc" }] } },
+    });
+    api.search("/l,m/_search", groups.clone()).await;
+    assert_eq!(api.refused("/l,m/_search?allow_partial_search_results=false", groups).await.0, 400);
+}
+
+#[tokio::test]
+async fn hits_tell_how_they_came_about() {
+    let api = Api::new();
+    api.create("e", mapping(json!({ "t": { "type": "text" }, "n": { "type": "long" } }))).await;
+    let document =
+        |n: usize| json!({ "t": format!("word{} {}", " word".repeat(n % 4), "x ".repeat(n)), "n": n });
+    api.fill("e", &[(0..5).map(document).collect(), (5..10).map(document).collect()]).await;
+    let body = json!({
+        "query": { "bool": {
+            "must": [{ "match": { "t": { "query": "word", "_name": "word" } } }],
+            "should": [
+                { "range": { "n": { "lt": 4, "_name": "small" } } },
+                { "wildcard": { "t": { "value": "x*", "_name": "x" } } },
+            ],
+        } },
+        "rescore": { "window_size": 4, "query": {
+            "rescore_query": { "range": { "n": { "gte": 5 } } },
+            "query_weight": 0.5, "rescore_query_weight": 3,
+        } },
+        "explain": true,
+    });
+    let answer = api.search("/e/_search", body).await;
+    assert_eq!(hits(&answer).len(), 10);
+    for hit in hits(&answer) {
+        let n: usize = hit["_id"].as_str().unwrap().parse().unwrap();
+        let mut names = Vec::from_iter((n < 4).then_some("small"));
+        names.extend(["word", "x"].into_iter().take(if n > 0 { 2 } else { 1 }));
+        assert_eq!(hit["matched_queries"], json!(names), "{n}");
+        let (score, told) = (hit["_score"].as_f64().unwrap(), hit["_explanation"]["value"].as_f64().unwrap());
+        assert!((score - told).abs() < 1e-5, "{n}: {score} {told}");
+    }
+    // Only as many as the window has room for got the bonus.
+    let raised = scores(&answer).into_iter().filter(|score| *score >= 3.0).count();
+    assert!((1..=4).contains(&raised), "{raised}");
+}
+
+#[tokio::test]
+async fn long_lists_of_paths_and_fields_take_no_time() {
+    let api = Api::new();
+    api.create("c", json!({})).await;
+    let wide = |n: usize| {
+        Value::Object((0..200).map(|key| (format!("f{key}"), json!({ "a": { "b": n } }))).collect())
+    };
+    api.fill("c", &[(0..20).map(wide).collect()]).await;
+    let began = std::time::Instant::now();
+    let path = ["**.a*"; 21].concat().replace("a*", "a*.");
+    let paths = vec![format!("hits.{}b", path.trim_end_matches('.')); 100].join(",");
+    api.search(&format!("/c/_search?filter_path={paths}"), json!({ "size": 20 })).await;
+    let fields: Vec<String> = (0..300).map(|n| format!("*{}", "*".repeat(n % 5))).collect();
+    let answer = api.search("/c/_search", json!({ "size": 1, "_source": false, "fields": fields })).await;
+    assert_eq!(hits(&answer)[0]["fields"].as_object().unwrap().len(), 200);
+    assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
+}
+
+#[tokio::test]
+async fn numbers_are_kept_exactly() {
+    let api = Api::new();
+    api.create("x", mapping(json!({ "d": { "type": "double" } }))).await;
+    // Values that a quick way to read numbers gets wrong in the last digit.
+    let values =
+        [0.1 + 0.2, 5e-324, 1.7976931348623157e308, 123456789.01234567, 7.205759403792794e16, 3.3e-21];
+    api.fill("x", &[values.iter().map(|value| json!({ "d": value })).collect()]).await;
+    let answer = api.search("/x/_search", json!({ "sort": ["_doc", "d"] })).await;
+    let shown: Vec<f64> = hits(&answer).iter().map(|hit| hit["sort"][1].as_f64().unwrap()).collect();
+    assert_eq!(shown, values);
+}
+
+#[tokio::test]
+async fn zeros_and_missing_dates_have_their_place() {
+    let api = Api::new();
+    api.create("z", mapping(json!({ "d": { "type": "double" }, "at": { "type": "date_nanos" } }))).await;
+    let of = |d: f64| json!({ "d": d });
+    api.fill(
+        "z",
+        &[vec![of(0.0), of(-0.0), of(-1.0)], vec![of(-0.0), json!({ "at": "2024-01-01" }), of(0.0)]],
+    )
+    .await;
+    let sort =
+        json!({ "sort": [{ "d": "asc" }, "_doc"], "size": 5, "query": { "exists": { "field": "d" } } });
+    let order = ids(&api.search("/z/_search", sort).await);
+    assert_eq!(order[0], "2");
+    assert_eq!(
+        std::collections::BTreeSet::from_iter(&order[1..3]),
+        ["1".into(), "3".into()].iter().collect()
+    );
+    let dates = json!({ "sort": [{ "at": { "order": "asc", "missing": "_first" } }], "size": 6 });
+    let dates = api.search("/z/_search", dates).await;
+    assert_eq!((&hits(&dates)[0]["sort"], ids(&dates)[5].as_str()), (&json!([0]), "4"));
+}
+
+#[tokio::test]
+async fn pages_in_the_order_of_documents_span_indexes() {
+    let api = Api::new();
+    for name in ["one", "two"] {
+        api.create(name, json!({})).await;
+        api.fill(name, &[(0..4).map(|n| json!({ "n": n })).collect(), vec![json!({ "n": 4 })]]).await;
+    }
+    for size in [1, 2, 3, 10] {
+        let found = api.paged("/one,two/_search", json!({ "sort": ["_shard_doc"] }), size).await;
+        assert_eq!(found, ["0", "1", "2", "3", "4", "0", "1", "2", "3", "4"], "{size}");
+    }
+}
+
+#[tokio::test]
+async fn searches_end_after_so_many_matches_of_an_index() {
+    let api = Api::new();
+    for name in ["one", "two"] {
+        api.create(name, mapping(json!({ "n": { "type": "long" } }))).await;
+        let split = |from: i64| (from..from + 3).map(|n| json!({ "n": n })).collect();
+        api.fill(name, &[split(0), split(3), split(6)]).await;
+    }
+    let few = json!({ "query": { "range": { "n": { "gte": 1 } } }, "sort": ["n"], "aggs": { "n": { "max": { "field": "n" } } } });
+    for (first, last) in [(1, 1), (2, 2), (4, 4), (7, 7)] {
+        let answer = api.search(&format!("/one/_search?terminate_after={first}"), few.clone()).await;
+        assert_eq!(hits(&answer).len(), first);
+        assert_eq!(answer["hits"]["total"]["value"], first);
+        assert_eq!(answer["aggregations"]["n"]["value"], f64::from(last));
+        assert_eq!(answer["terminated_early"], true);
+        let body = json!({ "query": few["query"] });
+        let answer = api.search(&format!("/one,two/_count?terminate_after={first}"), body).await;
+        assert_eq!(answer["count"], 2 * first);
+    }
+    let answer = api.search("/one/_search?terminate_after=8", few).await;
+    assert_eq!((hits(&answer).len(), &answer["terminated_early"]), (8, &json!(false)));
+    // How many there are in all is known without looking.
+    let answer = api.search("/one/_search?terminate_after=4", json!({})).await;
+    assert_eq!((hits(&answer).len(), &answer["hits"]["total"]["value"]), (4, &json!(9)));
+}
+
+#[tokio::test]
+async fn small_things_are_as_in_elasticsearch() {
+    let api = Api::new();
+    let fields = json!({
+        "d": { "type": "double" }, "k": { "type": "keyword" }, "t": { "type": "text" },
+        "date": { "type": "date" },
+    });
+    api.create("s", mapping(fields)).await;
+    let documents = [
+        json!({ "d": 0.0, "k": "a", "t": "x y", "date": "2024-03-05" }),
+        json!({ "d": -0.0, "k": "a", "t": "x" }),
+        json!({ "d": 1.0, "k": "b", "t": "y" }),
+    ];
+    api.fill("s", &documents.map(|document| vec![document])).await;
+    let sorted = api.search("/s/_search", json!({ "sort": ["d"] })).await;
+    assert_eq!(ids(&sorted), ["1", "0", "2"]);
+
+    let body = json!({
+        "query": { "term": { "date": "2024-03-05" } },
+        "fields": [{ "field": "date", "format": "MM" }],
+        "docvalue_fields": [{ "field": "date", "format": "yyyy" }, "k"],
+    });
+    let answer = api.search("/s/_search", body).await;
+    assert_eq!(hits(&answer)[0]["fields"], json!({ "date": ["03"], "k": ["a"] }));
+
+    let named = |word: &str| json!({ "match": { "t": { "query": word, "_name": "q" } } });
+    let body = json!({ "query": { "bool": { "should": [named("x"), named("y")] } }, "sort": ["_doc"] });
+    let answer = api.search("/s/_search", body).await;
+    let matched: Vec<bool> = hits(&answer).iter().map(|hit| hit["matched_queries"].is_array()).collect();
+    assert_eq!(matched, [true, false, true]);
+
+    // Groups are shown with what scores less than hits have to.
+    let same = |filter: Value, boost: f64| json!({ "constant_score": { "filter": filter, "boost": boost } });
+    let clauses = [same(json!({ "match_all": {} }), 0.25), same(json!({ "term": { "t": "y" } }), 1.0)];
+    let body = json!({
+        "query": { "bool": { "should": clauses } },
+        "min_score": 0.5,
+        "collapse": { "field": "k", "inner_hits": { "name": "all" } },
+    });
+    let answer = api.search("/s/_search", body).await;
+    assert_eq!(ids(&answer), ["0", "2"]);
+    assert_eq!(ids(&hits(&answer)[0]["inner_hits"]["all"]), ["0", "1"]);
+}
+
+#[tokio::test]
+async fn scrolls_and_points_in_time() {
+    let api = Api::new();
+    let numbers: Vec<Value> = (0..5).map(|n| json!({ "n": 10 - n })).collect();
+    api.index("a", json!({ "n": { "type": "long" } }), &numbers).await;
+
+    let first = api.ok("POST", "/a/_search?scroll=1m&size=2&sort=n&rest_total_hits_as_int", json!({})).await;
+    assert_eq!(ids(&first), ["4", "3"]);
+    assert_eq!(&first["hits"]["total"], &json!(5));
+    assert_eq!(first["hits"]["hits"][0]["sort"], json!([6]));
+    let body = json!({ "scroll": "1m", "scroll_id": first["_scroll_id"] });
+    let second = api.ok("POST", "/_search/scroll", body).await;
+    assert_eq!(ids(&second), ["2", "1"]);
+    assert_eq!(&second["hits"]["total"]["value"], &json!(5));
+    let id = second["_scroll_id"].as_str().unwrap();
+    let third = api
+        .ok("GET", &format!("/_search/scroll/{id}?scroll=1m&rest_total_hits_as_int=true"), Value::Null)
+        .await;
+    assert_eq!(ids(&third), ["0"]);
+    assert_eq!(&third["hits"]["total"], &json!(5));
+    // Each page is a search of the index.
+    let stats = api.ok("GET", "/a/_stats", Value::Null).await;
+    assert_eq!(stats["indices"]["a"]["total"]["search"]["query_total"], 3);
+    // An id that somebody has changed is none.
+    let changed = id.replace(&id[id.len() - 9..], &"A".repeat(9));
+    let body = json!({ "scroll": "1m", "scroll_id": changed });
+    assert_eq!(api.refusal("POST", "/_search/scroll", body).await.0, 400);
+    let cleared = json!({ "scroll_id": [third["_scroll_id"]] });
+    let answer = api.ok("DELETE", "/_search/scroll", cleared.clone()).await;
+    assert_eq!(answer, json!({ "succeeded": true, "num_freed": 1 }));
+    assert_eq!(api.call(Method::DELETE, "/_search/scroll", text_of(cleared)).await.0, 404);
+    assert_eq!(
+        api.call(Method::GET, &format!("/_search/scroll?scroll_id={id}"), text_of(Value::Null)).await.0,
+        404
+    );
+    api.ok("POST", "/a/_search?scroll=1m", json!({})).await;
+    let answer = api.ok("DELETE", "/_search/scroll/_all", Value::Null).await;
+    assert_eq!(answer["num_freed"], 1);
+
+    let pit = api.ok("POST", "/a/_pit?keep_alive=1m", Value::Null).await["id"].clone();
+    let body = json!({ "pit": { "id": pit }, "sort": "n", "size": 1 });
+    let one = api.ok("POST", "/_search", body.clone()).await;
+    assert_eq!(ids(&one), ["4"]);
+    assert_eq!(&one["hits"]["hits"][0]["sort"], &json!([6, 4]));
+    // A point in time has indexes of its own.
+    let (status, reason) = api.refusal("POST", "/a/_search?routing=x", body.clone()).await;
+    assert!(status == 400 && reason.contains("[indices]") && reason.contains("[routing]"), "{reason}");
+    let lines = format!("{}\n{body}\n{}\n{body}\n", json!({}), json!({ "index": "a" }));
+    let answers = api.ok("POST", "/_msearch", Value::String(lines)).await;
+    assert_eq!(ids(&answers["responses"][0]), ["4"]);
+    assert_eq!(answers["responses"][1]["status"], 400);
+    assert_eq!(api.ok("DELETE", "/_pit", json!({ "id": pit })).await["num_freed"], 1);
+    assert_eq!(api.refusal("POST", "/_search", body).await.0, 404);
+
+    // Indexes that can have nothing for a filter are left out.
+    api.index("b", json!({ "n": { "type": "long" } }), &[json!({ "n": 100 })]).await;
+    let filter = json!({ "index_filter": { "range": { "n": { "gte": 50 } } } });
+    let opened = api.ok("POST", "/a,b/_pit?keep_alive=1m", filter).await;
+    assert_eq!(opened["_shards"]["total"], 1);
+
+    for (method, path, body, reason) in [
+        ("POST", "/a/_search?scroll=1m", json!({ "size": 0 }), "[size] cannot be [0] in a scroll context"),
+        ("POST", "/a/_search?scroll=1m", json!({ "from": 1 }), "using [from] is not allowed"),
+        ("POST", "/a/_search?scroll=25h", json!({}), "all shards failed"),
+        ("POST", "/_search/scroll", json!({}), "scrollId is missing"),
+        ("POST", "/_search/scroll", json!({ "scroll_id": "x" }), "Cannot parse scroll id"),
+        ("POST", "/_search/scroll", json!({ "id": "x" }), "Unknown parameter [id]"),
+        ("DELETE", "/_search/scroll", json!({}), "no scroll ids specified"),
+        ("POST", "/a/_pit", Value::Null, "[keep_alive] is not specified"),
+        ("POST", "/_pit?keep_alive=1m", Value::Null, "[index] is not specified"),
+        ("DELETE", "/_pit", json!({ "id": "x" }), "Cannot parse point in time id"),
+        ("POST", "/_search", json!({ "slice": { "id": 0, "max": 2 } }), "[slice]"),
+    ] {
+        let (status, found) = api.refusal(method, path, body).await;
+        assert!(status == 400 && found.contains(reason), "{method} {path}: {found}");
+    }
+}
+
+#[tokio::test]
+async fn queries_are_looked_at_without_running_them() {
+    let api = Api::new();
+    let properties = json!({ "t": { "type": "text" }, "n": { "type": "long" } });
+    api.index("a", properties, &[json!({ "t": "quick fox", "n": 1 }), json!({ "t": "dog" })]).await;
+    let query = |query: Value| json!({ "query": query });
+
+    let sound = query(json!({ "match": { "t": "quick fox" } }));
+    let answer = api.ok("POST", "/a/_validate/query", sound.clone()).await;
+    assert_eq!(answer["valid"], true);
+    assert_eq!(answer.get("explanations"), None);
+    let answer = api.ok("GET", "/a/_validate/query?explain=true", sound).await;
+    assert_eq!(
+        answer["explanations"],
+        json!([{ "index": "a", "valid": true, "explanation": "t:quick t:fox" }])
+    );
+    let answer = api.ok("GET", "/_validate/query?q=n:1&rewrite=true", Value::Null).await;
+    assert_eq!(answer["explanations"][0]["valid"], true);
+    // What is wrong with the query itself, and what is wrong for an index.
+    let answer = api.ok("POST", "/a/_validate/query?explain=true", query(json!({ "no": {} }))).await;
+    assert_eq!((&answer["valid"], answer.get("_shards")), (&json!(false), None));
+    assert!(answer["error"].as_str().unwrap().contains("unknown query [no]"));
+    let wrong = query(json!({ "range": { "n": { "gte": "abc" } } }));
+    let answer = api.ok("POST", "/a/_validate/query?explain=true", wrong.clone()).await;
+    assert_eq!((&answer["valid"], &answer["_shards"]["total"]), (&json!(false), &json!(1)));
+    assert!(answer["explanations"][0]["error"].as_str().unwrap().contains("abc"));
+    assert_eq!(api.refusal("POST", "/a/_validate/query", json!({})).await.0, 400);
+    assert_eq!(api.refusal("POST", "/none/_validate/query", wrong.clone()).await.0, 404);
+
+    let fox = query(json!({ "match": { "t": "fox" } }));
+    let answer = api.ok("POST", "/a/_explain/0", fox.clone()).await;
+    let score = api.ok("POST", "/a/_search", fox.clone()).await["hits"]["max_score"].as_f64().unwrap();
+    let explained = answer["explanation"]["value"].as_f64().unwrap();
+    assert!(answer["matched"] == true && (explained - score).abs() < 1e-6, "{answer}");
+    assert!(answer["explanation"]["description"].as_str().unwrap().contains("t:fox"), "{answer}");
+    assert_eq!(answer.get("get"), None);
+    let answer = api.ok("GET", "/a/_explain/0?q=fox&df=t&_source=n", Value::Null).await;
+    assert_eq!(answer["get"]["_source"], json!({ "n": 1 }));
+    let answer = api.ok("POST", "/a/_explain/1", fox.clone()).await;
+    assert_eq!((&answer["matched"], &answer["explanation"]["value"]), (&json!(false), &json!(0.0)));
+    let (status, answer) = api.call(Method::POST, "/a/_explain/2", text_of(fox.clone())).await;
+    assert_eq!((status, answer), (404, json!({ "_index": "a", "_id": "2", "matched": false })));
+    assert_eq!(api.refusal("POST", "/a/_explain/0", json!({})).await.0, 400);
+    assert_eq!(api.refusal("POST", "/a*/_explain/0", fox).await.0, 404);
+    let (status, answer) = api.call(Method::POST, "/a/_explain/0", text_of(wrong)).await;
+    assert_eq!((status, &answer["error"]["type"]), (400, &json!("query_shard_exception")));
+}
+
+#[tokio::test]
+async fn fields_and_what_can_be_done_with_them() {
+    let api = Api::new();
+    let properties = json!({
+        "t": { "type": "text", "fields": { "raw": { "type": "keyword", "ignore_above": 3 } } },
+        "o": { "properties": { "n": { "type": "long" }, "none": { "type": "date" } } }
+    });
+    api.index("a", properties, &[json!({ "t": "quick" }), json!({ "o": { "n": 5 } })]).await;
+    api.index("b", json!({ "t": { "type": "keyword" } }), &[json!({ "t": "x" })]).await;
+    let names =
+        |answer: &Value| -> Vec<String> { answer["fields"].as_object().unwrap().keys().cloned().collect() };
+
+    let answer = api.ok("GET", "/_field_caps?fields=t", Value::Null).await;
+    assert_eq!(answer["indices"], json!(["a", "b"]));
+    assert_eq!(answer["fields"]["t"]["text"]["aggregatable"], false);
+    assert_eq!(answer["fields"]["t"]["keyword"]["indices"], json!(["b"]));
+    let answer = api.ok("POST", "/a/_field_caps?filters=-metadata", json!({ "fields": "*" })).await;
+    assert_eq!(names(&answer), ["o", "o.n", "o.none", "t", "t.raw"]);
+    let filled = "/a/_field_caps?fields=*&filters=-metadata&include_empty_fields=false";
+    assert_eq!(names(&api.ok("GET", filled, Value::Null).await), ["o", "o.n", "t"]);
+    let filter = |from: Value| json!({ "index_filter": { "range": { "o.n": { "gte": from } } } });
+    let of = |from: Value| api.ok("POST", "/a,b/_field_caps?fields=t", filter(from));
+    assert_eq!(of(json!(5)).await["indices"], json!(["a"]));
+    assert_eq!(of(json!(6)).await, json!({ "indices": [], "fields": {} }));
+    for (path, body) in [
+        ("/a/_field_caps", Value::Null),
+        ("/a/_field_caps?fields=t", json!({ "fields": ["t"] })),
+        ("/a/_field_caps?fields=t&filters=other", Value::Null),
+        ("/a/_field_caps?fields=t", json!({ "index_filter": { "none": {} } })),
+        ("/a/_field_caps?fields=t", json!({ "runtime_mappings": { "r": { "type": "long" } } })),
+    ] {
+        assert_eq!(api.refusal("POST", path, body).await.0, 400, "{path}");
+    }
+}

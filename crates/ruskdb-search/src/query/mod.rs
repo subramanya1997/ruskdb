@@ -7,13 +7,13 @@
 
 mod automaton;
 mod compound;
-mod constant;
+pub(crate) mod constant;
 mod dates;
 mod full_text;
 mod intervals;
 mod kinds;
 mod options;
-mod pattern;
+pub(crate) mod pattern;
 mod phrases;
 mod positions;
 mod regexp;
@@ -33,6 +33,7 @@ use tantivy::query::{EmptyQuery, Query};
 use tantivy::schema::Field;
 use tantivy::tokenizer::{TextAnalyzer, TokenizerManager};
 
+pub(crate) use self::constant::narrowed;
 use self::kinds::is_searched_by_pattern;
 pub(crate) use self::options::{Fuzziness, ON_SHARDS, scalar_text};
 use self::options::{Options, illegal, not_yet, token, unfit, unreadable};
@@ -513,7 +514,7 @@ struct Building<'a> {
 
 /// Fields every document has in Elasticsearch and that are not kept in a
 /// form that can be searched here.
-const NOT_SEARCHED: &[&str] = &["_index", "_primary_term", "_seq_no", "_tier", "_version"];
+pub(crate) const NOT_SEARCHED: &[&str] = &["_index", "_primary_term", "_seq_no", "_tier", "_version"];
 
 /// Clauses Elasticsearch has and this does not, yet.
 const NOT_YET: &[&str] = &[

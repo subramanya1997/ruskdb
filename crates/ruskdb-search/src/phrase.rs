@@ -32,6 +32,10 @@ impl PrunedPhraseQuery {
         let inner = PhraseQuery::new_with_offset(terms.clone());
         Self { terms, inner }
     }
+
+    pub(crate) fn phrase(&self) -> &PhraseQuery {
+        &self.inner
+    }
 }
 
 impl Query for PrunedPhraseQuery {
