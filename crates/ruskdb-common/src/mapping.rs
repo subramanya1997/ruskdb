@@ -1000,10 +1000,14 @@ impl Mapping {
     }
 }
 
+/// How many documents one stands for. The only metadata that documents have
+/// in themselves. An index has a column for it once one of them does.
+pub const DOC_COUNT: &str = "_doc_count";
+
 /// Names a mapping cannot give to fields.
 pub const METADATA: &[&str] = &[
     "_data_stream_timestamp",
-    "_doc_count",
+    DOC_COUNT,
     "_field_names",
     "_id",
     "_ignored",

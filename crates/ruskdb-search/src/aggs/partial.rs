@@ -4,6 +4,7 @@
 //! down and read again.
 
 use ruskdb_common::Result;
+use ruskdb_script::Sent;
 use serde::{Deserialize, Serialize};
 
 use super::metric::{digest, hdr, matrix, sketch, stats, strings, top, weighted};
@@ -22,6 +23,8 @@ pub(crate) enum Partial {
     Matrix(Box<matrix::Matrix>),
     Strings(Box<strings::Strings>),
     Top(Box<top::Top>),
+    /// What the scripts of a metric made of each segment.
+    States(Vec<Sent>),
     /// One bucket.
     Group(Box<Group>),
     /// Buckets known by their place, some of which may be missing at the end.
@@ -109,7 +112,8 @@ impl Partial {
             | Partial::Digest(_)
             | Partial::Hdr(_)
             | Partial::Strings(_)
-            | Partial::Top(_) => {}
+            | Partial::Top(_)
+            | Partial::States(_) => {}
         }
     }
 }

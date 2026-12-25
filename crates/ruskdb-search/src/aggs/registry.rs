@@ -19,6 +19,7 @@ use super::bucket::variable::VariableHistogram;
 use super::metric::cardinality::Cardinality;
 use super::metric::matrix::MatrixStats;
 use super::metric::percentiles::Percentiles;
+use super::metric::scripted::ScriptedMetric;
 use super::metric::stats::{StatsAgg, Want};
 use super::metric::strings::StringStats;
 use super::metric::top::{TopHits, TopMetrics};
@@ -57,6 +58,7 @@ pub(crate) const KINDS: &[&str] = &[
     "range",
     "rare_terms",
     "sampler",
+    "scripted_metric",
     "significant_terms",
     "significant_text",
     "stats",
@@ -93,7 +95,6 @@ const MISSING: &[&str] = &[
     "rate",
     "reverse_nested",
     "roaring_bitmap",
-    "scripted_metric",
     "t_test",
 ];
 
@@ -121,6 +122,8 @@ pub(crate) fn parse(kind: &str, name: &str, options: &Options<'_>) -> Result<Opt
         "weighted_avg" => leaf(WeightedAvg::parse(options)?),
         "matrix_stats" => leaf(MatrixStats::parse(options)?),
         "string_stats" => leaf(StringStats::parse(options)?),
+        // What is below it is taken, but there is no answer of it.
+        "scripted_metric" => agg(ScriptedMetric::parse(options)?),
         "top_hits" => leaf(TopHits::parse(name, options)?),
         "top_metrics" => leaf(TopMetrics::parse(options)?),
         "filter" => agg(Single::filter(options)),

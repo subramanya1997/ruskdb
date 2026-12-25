@@ -6,11 +6,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use parking_lot::RwLock;
-use ruskdb_common::{Error, Problem, Result, java_text};
-use ruskdb_metastore::Section;
+use ruskdb_common::{Error, MetricScripts, Problem, Result, java_text};
 use ruskdb_metastore::names::matches;
+use ruskdb_metastore::{Metastore, Section};
+use ruskdb_search::MetricRules;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::Node;
 use crate::units::parse_size;
@@ -42,6 +43,16 @@ pub(crate) const MAX_PIPELINE_SIZE: &str = "ingest.pipeline.max_pipeline_size";
 pub(crate) const MAX_PIPELINES: &str = "ingest.pipeline.max_pipelines";
 pub(crate) const MAX_PIPELINES_SIZE: &str = "ingest.pipeline.max_total_metadata_size";
 
+/// Whether scripted metrics may only have the scripts that are listed: those
+/// that requests bring along by what they say, stored ones by their names.
+const ONLY_ALLOWED_METRICS: &str = "search.aggs.only_allowed_metric_scripts";
+const ALLOWED_INLINE_METRICS: &str = "search.aggs.allowed_inline_metric_scripts";
+const ALLOWED_STORED_METRICS: &str = "search.aggs.allowed_stored_metric_scripts";
+
+/// Settings whose values are lists, kept as JSON: there may be commas in
+/// scripts.
+const LISTS: &[&str] = &[ALLOWED_INLINE_METRICS, ALLOWED_STORED_METRICS];
+
 /// The settings that do something, with their defaults.
 pub const DEFAULTS: &[(&str, &str)] = &[
     (CREATES_INDEXES, "true"),
@@ -50,6 +61,9 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     (MAX_PIPELINES, "10000"),
     // They share the registry, which takes twice that.
     (MAX_PIPELINES_SIZE, "8mb"),
+    (ONLY_ALLOWED_METRICS, "false"),
+    (ALLOWED_INLINE_METRICS, "[]"),
+    (ALLOWED_STORED_METRICS, "[]"),
 ];
 
 /// Settings and groups of settings that are kept for clients that set them,
@@ -127,15 +141,15 @@ fn is_among(name: &str, known: &[&str]) -> bool {
 fn check(kind: &str, name: &str, value: &str) -> Result<()> {
     let is_flag = matches!(value, "true" | "false");
     match name {
-        REQUIRES_NAME if is_flag => Ok(()),
-        REQUIRES_NAME => {
+        REQUIRES_NAME | ONLY_ALLOWED_METRICS if is_flag => Ok(()),
+        REQUIRES_NAME | ONLY_ALLOWED_METRICS => {
             let reason = format!("Failed to parse value [{value}] as only [true] or [false] are allowed.");
             Err(Error::invalid(reason))
         }
         CREATES_INDEXES if value.split(',').count() > MAX_PATTERNS => {
             Err(Error::invalid(format!("[{name}] takes at most {MAX_PATTERNS} patterns")))
         }
-        CREATES_INDEXES => Ok(()),
+        CREATES_INDEXES | ALLOWED_INLINE_METRICS | ALLOWED_STORED_METRICS => Ok(()),
         MAX_PIPELINE_SIZE | MAX_PIPELINES_SIZE => parse_size(name, value).map(drop),
         MAX_PIPELINES => match value.parse::<u32>() {
             Ok(_) => Ok(()),
@@ -185,6 +199,7 @@ fn read_changes(kind: &str, value: Option<&Value>) -> Result<Changes> {
     let change = |(name, value): (String, Value)| {
         let value = match value {
             Value::Null => None,
+            value if LISTS.contains(&name.as_str()) => Some(json!(list_of(&value)).to_string()),
             Value::Array(list) => Some(list.iter().map(java_text).collect::<Vec<_>>().join(",")),
             value => Some(java_text(&value)),
         };
@@ -196,6 +211,26 @@ fn read_changes(kind: &str, value: Option<&Value>) -> Result<Changes> {
     flat.into_iter().map(change).collect()
 }
 
+/// The elements of a list, which may also be given as text with commas.
+fn list_of(value: &Value) -> Vec<String> {
+    match value {
+        Value::Array(list) => list.iter().map(java_text).collect(),
+        value => match java_text(value) {
+            text if text.is_empty() => Vec::new(),
+            text => text.split(',').map(|element| element.trim().to_string()).collect(),
+        },
+    }
+}
+
+fn read_list(kept: &str) -> Vec<String> {
+    serde_json::from_str(kept).unwrap_or_default()
+}
+
+/// The value of a setting as it is shown.
+pub(crate) fn shown(name: &str, value: &str) -> Value {
+    if LISTS.contains(&name) { read_list(value).into() } else { value.into() }
+}
+
 fn make(settings: &mut Settings, changes: &Changes) {
     for (name, value) in changes {
         match value {
@@ -205,6 +240,38 @@ fn make(settings: &mut Settings, changes: &Changes) {
             None => settings.retain(|known, _| !matches(name, known)),
         }
     }
+}
+
+/// Finds a setting: a transient one comes first, then a persistent one.
+fn find(name: &str, transient: &Settings, persistent: &Settings) -> String {
+    let default = || DEFAULTS.iter().find(|(known, _)| *known == name).map(|(_, value)| value.to_string());
+    transient.get(name).or(persistent.get(name)).cloned().or_else(default).unwrap_or_default()
+}
+
+/// Which scripts scripted metrics may have, by the settings of the cluster.
+/// Those of other nodes count once they are `max_staleness` old.
+pub(crate) fn metric_rules(
+    metastore: &Metastore,
+    transient: &Transient,
+    max_staleness: Duration,
+) -> MetricRules {
+    let (metastore, transient) = (metastore.clone(), transient.clone());
+    Box::new(move || {
+        let (metastore, transient) = (metastore.clone(), transient.clone());
+        Box::pin(async move {
+            let persistent = metastore.registry().read::<Persistent>(max_staleness).await?;
+            let transient = transient.read();
+            let find = |name: &str| find(name, &transient, &persistent.settings);
+            if find(ONLY_ALLOWED_METRICS) != "true" {
+                return Ok(MetricScripts::All);
+            }
+            let list = |name: &str| read_list(&find(name)).into_iter().collect();
+            Ok(MetricScripts::Only {
+                inline: list(ALLOWED_INLINE_METRICS),
+                stored: list(ALLOWED_STORED_METRICS),
+            })
+        })
+    })
 }
 
 impl Node {
@@ -244,9 +311,7 @@ impl Node {
             return Ok(value.clone());
         }
         let persistent = self.persistent_settings(self.config.search.manifest_staleness).await?;
-        let default =
-            || DEFAULTS.iter().find(|(known, _)| *known == name).map(|(_, value)| value.to_string());
-        Ok(persistent.settings.get(name).cloned().or_else(default).unwrap_or_default())
+        Ok(find(name, &Settings::new(), &persistent.settings))
     }
 
     /// Refuses patterns, unless a setting allows them, for what cannot be
@@ -295,9 +360,23 @@ impl Node {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
-
     use super::*;
+
+    #[test]
+    fn lists_keep_their_commas() {
+        let mut settings = Settings::new();
+        for (given, kept) in [
+            (json!(["f(a, b)", "[1]"]), json!(["f(a, b)", "[1]"])),
+            (json!("a, b"), json!(["a", "b"])),
+            (json!([]), json!([])),
+            (json!(""), json!([])),
+        ] {
+            let changes = json!({ "search.aggs": { "allowed_inline_metric_scripts": given } });
+            make(&mut settings, &read_changes("transient", Some(&changes)).unwrap());
+            let found = find(ALLOWED_INLINE_METRICS, &settings, &Settings::new());
+            assert_eq!(shown(ALLOWED_INLINE_METRICS, &found), kept);
+        }
+    }
 
     #[test]
     fn settings_are_changed_and_taken_back() {
@@ -320,6 +399,7 @@ mod tests {
             (json!({ "search": { "max_buckets": 3 } }), "not supported yet"),
             (json!({ "search.default_allow_partial_results": false }), "not supported yet"),
             (json!({ "action.destructive_requires_name": 1 }), "Failed to parse"),
+            (json!({ "search.aggs.only_allowed_metric_scripts": "yes" }), "Failed to parse"),
             (json!({ "logger.a": "loud" }), "[LOUD]"),
             (json!(1), "must be an object"),
         ] {

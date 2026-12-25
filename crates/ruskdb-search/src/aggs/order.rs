@@ -9,6 +9,7 @@ use super::answer::{Answer, Answers, Body};
 use super::options::{Options, refused, token, unparsable};
 use super::tree::{Level, Numbers};
 use super::value::Key;
+use crate::request::order::members;
 
 /// A path such as `sales>price.max`, taken apart.
 #[derive(Debug, Clone, PartialEq)]
@@ -102,7 +103,9 @@ pub(crate) fn parse(options: &Options<'_>) -> Result<Option<Asked>> {
         if order.is_empty() {
             return Err(options.failed("order", unparsable("Must specify at least one field for [order]")));
         }
-        for (key, direction) in order {
+        // The last one counts.
+        let mut last = None;
+        for (key, direction) in members(order) {
             let direction = direction.as_str().unwrap_or_default().to_lowercase();
             let descending = match direction.as_str() {
                 "asc" => false,
@@ -112,8 +115,9 @@ pub(crate) fn parse(options: &Options<'_>) -> Result<Option<Asked>> {
                     return Err(options.failed("order", cause));
                 }
             };
-            all.push((key.clone(), descending));
+            last = Some((key.clone(), descending));
         }
+        all.extend(last);
         Ok(())
     };
     let mut all = Vec::new();
