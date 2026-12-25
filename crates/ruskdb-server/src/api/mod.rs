@@ -9,6 +9,7 @@ mod bulk;
 mod by_query;
 mod cat;
 mod cluster;
+mod cluster_stats;
 mod conditions;
 mod contexts;
 mod data_streams;
@@ -25,6 +26,7 @@ mod log_streams;
 mod maintain;
 mod manage;
 mod msearch;
+mod node_stats;
 mod nodes;
 mod options;
 mod queries;
@@ -298,7 +300,7 @@ fn about_the_cluster() -> Router<Node> {
         .route("/_cluster/state", get(cluster::state))
         .route("/_cluster/state/{metrics}", get(cluster::state_metrics))
         .route("/_cluster/state/{metrics}/{index}", get(cluster::state_of_indexes))
-        .route("/_cluster/stats", get(cluster::stats))
+        .route("/_cluster/stats", get(cluster_stats::stats))
         .route("/_cluster/pending_tasks", get(cluster::pending_tasks))
         .route("/_cluster/allocation/explain", get(allocation::explain).post(allocation::explain))
         .route("/_cluster/reroute", post(allocation::reroute))
@@ -311,12 +313,12 @@ fn about_the_cluster() -> Router<Node> {
         .route("/_nodes", get(nodes::all))
         .route("/_nodes/{names}", get(nodes::some))
         .route("/_nodes/{names}/{parts}", get(nodes::some_parts))
-        .route("/_nodes/stats", get(nodes::stats))
-        .route("/_nodes/stats/{metrics}", get(nodes::stats_metrics))
-        .route("/_nodes/stats/{metrics}/{of_indexes}", get(nodes::stats_index_metrics))
-        .route("/_nodes/{names}/stats", get(nodes::stats_of))
-        .route("/_nodes/{names}/stats/{metrics}", get(nodes::stats_of_metrics))
-        .route("/_nodes/{names}/stats/{metrics}/{of_indexes}", get(nodes::stats_of_index_metrics))
+        .route("/_nodes/stats", get(node_stats::all))
+        .route("/_nodes/stats/{metrics}", get(node_stats::metrics))
+        .route("/_nodes/stats/{metrics}/{of_indexes}", get(node_stats::index_metrics))
+        .route("/_nodes/{names}/stats", get(node_stats::of))
+        .route("/_nodes/{names}/stats/{metrics}", get(node_stats::metrics_of))
+        .route("/_nodes/{names}/stats/{metrics}/{of_indexes}", get(node_stats::index_metrics_of))
         .route("/_tasks", get(tasks::list))
         .route("/_tasks/_cancel", post(tasks::cancel_all))
         .route("/_tasks/{id}", get(tasks::get))
@@ -344,7 +346,7 @@ fn about_pipelines() -> Router<Node> {
         .route("/_ingest/processor/grok", get(ingest::grok))
         .route("/_ingest/_simulate", get(simulate::simulate).post(simulate::simulate))
         .route("/_ingest/{index}/_simulate", get(simulate::simulate_into).post(simulate::simulate_into))
-        .route("/_info/{targets}", get(nodes::totals))
+        .route("/_info/{targets}", get(node_stats::totals))
 }
 
 fn about_synonyms() -> Router<Node> {

@@ -19,8 +19,9 @@ use tokio::sync::Semaphore;
 use crate::api::settings;
 use crate::auth::KeyStore;
 use crate::by_query;
-use crate::cluster::{Transient, bucket_rule, metric_rules};
-use crate::counters::AllCounters;
+use crate::cluster::{Transient, aggregation_rules, metric_rules};
+use crate::connections::Connections;
+use crate::counters::{AllCounters, Volume};
 use crate::identity::Identity;
 use crate::pipelines::Workshop;
 use crate::synonyms;
@@ -109,6 +110,9 @@ pub struct Parts {
     pub config: Arc<NodeConfig>,
     pub identity: Arc<Identity>,
     pub(crate) counters: AllCounters,
+    pub(crate) volume: Volume,
+    /// Those of clients, if they come through [`Connections::of`].
+    pub connections: Arc<Connections>,
     /// Settings of the cluster that are forgotten when the node stops.
     pub(crate) transient: Transient,
     /// What takes a while and is going on.
@@ -132,7 +136,8 @@ pub struct Parts {
 /// long as the versions of the indexes it searched stand; the versions are
 /// part of the key, together with which index of that name it was, and stale
 /// entries simply stop being asked for.
-pub type ResultCache = moka::sync::Cache<(String, String, bytes::Bytes), bytes::Bytes>;
+pub type ResultCache = moka::sync::Cache<CacheKey, bytes::Bytes>;
+pub type CacheKey = (String, String, bytes::Bytes);
 
 /// How long the files of a deleted index stay for searches and merges that
 /// were running when it was deleted.
@@ -167,12 +172,12 @@ impl Node {
         let transient = Transient::default();
         let staleness = config.search.manifest_staleness;
         search.restrict_metrics(metric_rules(&metastore, &transient, staleness));
-        search.limit_buckets(bucket_rule(&metastore, &transient, staleness));
+        search.rule_aggregations(aggregation_rules(&metastore, &transient, staleness));
         let auth = config.admin_key.as_deref().map(|key| Arc::new(KeyStore::new(storage.clone(), key)));
         let results = (config.result_cache_bytes > 0).then(|| {
             moka::sync::Cache::builder()
                 .max_capacity(config.result_cache_bytes)
-                .weigher(|key: &(String, String, bytes::Bytes), value: &bytes::Bytes| {
+                .weigher(|key: &CacheKey, value: &bytes::Bytes| {
                     (key.0.len() + key.1.len() + key.2.len() + value.len() + 64).min(u32::MAX as usize) as u32
                 })
                 .build()
@@ -186,6 +191,8 @@ impl Node {
             config: Arc::new(config),
             identity,
             counters: AllCounters::default(),
+            volume: Volume::default(),
+            connections: Arc::default(),
             transient,
             tasks: Tasks::default(),
             workshop: Arc::default(),

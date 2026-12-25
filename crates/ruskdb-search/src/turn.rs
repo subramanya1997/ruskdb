@@ -6,9 +6,10 @@
 
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{AcquireError, OwnedSemaphorePermit, Semaphore};
 
 use crate::query::mishap::Mishap;
 
@@ -18,8 +19,54 @@ const TURN: Duration = Duration::from_millis(50);
 /// another. Each takes room on its stack.
 const MAX_ASIDE: u32 = 3;
 
+/// The turns there are at a time.
+#[derive(Debug)]
+pub(crate) struct Cores {
+    turns: Arc<Semaphore>,
+    number: usize,
+    waiting: AtomicUsize,
+}
+
+/// How busy the cores are with searches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Load {
+    /// How many searches may be at work at a time.
+    pub most: usize,
+    pub active: usize,
+    pub waiting: usize,
+}
+
+impl Cores {
+    pub fn new(number: usize) -> Self {
+        Self { turns: Arc::new(Semaphore::new(number)), number, waiting: AtomicUsize::new(0) }
+    }
+
+    /// Waits for a turn, behind those who came earlier.
+    pub async fn turn(&self) -> Result<OwnedSemaphorePermit, AcquireError> {
+        struct Waiting<'a>(&'a AtomicUsize);
+
+        impl Drop for Waiting<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Relaxed);
+            }
+        }
+
+        if let Ok(turn) = self.turns.clone().try_acquire_owned() {
+            return Ok(turn);
+        }
+        self.waiting.fetch_add(1, Relaxed);
+        let _waiting = Waiting(&self.waiting);
+        self.turns.clone().acquire_owned().await
+    }
+
+    pub fn load(&self) -> Load {
+        let active = self.number.saturating_sub(self.turns.available_permits());
+        Load { most: self.number, active, waiting: self.waiting.load(Relaxed) }
+    }
+}
+
 struct Turn {
-    cores: Arc<Semaphore>,
+    cores: Arc<Cores>,
     permit: Option<OwnedSemaphorePermit>,
     may_take_long: bool,
 }
@@ -32,7 +79,7 @@ thread_local! {
 
 /// Does `work` on this thread, which has been given a turn. The turn is over
 /// when the work is, also if nobody waits for it any more.
-pub(crate) fn during<T>(cores: &Arc<Semaphore>, permit: OwnedSemaphorePermit, work: impl FnOnce() -> T) -> T {
+pub(crate) fn during<T>(cores: &Arc<Cores>, permit: OwnedSemaphorePermit, work: impl FnOnce() -> T) -> T {
     struct Over;
 
     impl Drop for Over {
@@ -78,7 +125,7 @@ fn take_turn() {
     let Some(cores) = cores else { return };
     // The semaphore is never closed. Were it, there would be no turns to wait
     // for either.
-    let permit = futures::executor::block_on(cores.acquire_owned()).ok();
+    let permit = futures::executor::block_on(cores.turn()).ok();
     HELD.with_borrow_mut(|held| {
         if let Some(turn) = held {
             turn.permit = permit;
@@ -160,8 +207,8 @@ mod tests {
 
     #[test]
     fn long_work_lets_others_go_first() {
-        let cores = Arc::new(Semaphore::new(1));
-        let turn = || futures::executor::block_on(cores.clone().acquire_owned()).unwrap();
+        let cores = Arc::new(Cores::new(1));
+        let turn = || futures::executor::block_on(cores.turn()).unwrap();
         let first = turn();
         std::thread::scope(|scope| {
             let long = scope.spawn(|| {
@@ -174,22 +221,40 @@ mod tests {
             });
             assert!(short.join().unwrap() < long.join().unwrap());
         });
-        assert_eq!(cores.available_permits(), 1);
+        assert_eq!(cores.load().active, 0);
+    }
+
+    #[tokio::test]
+    async fn who_waits_is_counted_until_there_is_a_turn_or_no_need() {
+        let cores = Cores::new(2);
+        let load = |active, waiting| assert_eq!(cores.load(), Load { most: 2, active, waiting });
+        let (one, two) = (cores.turn().await.unwrap(), cores.turn().await.unwrap());
+        load(2, 0);
+        let (mut third, mut fourth) = (Box::pin(cores.turn()), Box::pin(cores.turn()));
+        assert!(futures::poll!(&mut third).is_pending() && futures::poll!(&mut fourth).is_pending());
+        load(2, 2);
+        drop(fourth);
+        load(2, 1);
+        drop(one);
+        let three = third.await.unwrap();
+        load(2, 0);
+        drop((two, three));
+        load(0, 0);
     }
 
     #[test]
     fn nobody_has_a_turn_who_waits_for_others() {
-        let cores = Arc::new(Semaphore::new(1));
-        let permit = cores.clone().try_acquire_owned().unwrap();
+        let cores = Arc::new(Cores::new(1));
+        let permit = futures::executor::block_on(cores.turn()).unwrap();
         during(&cores, permit, || {
-            assert_eq!(cores.available_permits(), 0);
+            assert_eq!(cores.load().active, 1);
             // Coming back for it is not worth it where the wait is short.
-            on_pool(|| assert_eq!(cores.available_permits(), 0));
+            on_pool(|| assert_eq!(cores.load().active, 1));
             may_take_long();
-            on_pool(|| assert_eq!(cores.available_permits(), 1));
-            assert_eq!(cores.available_permits(), 0);
+            on_pool(|| assert_eq!(cores.load().active, 0));
+            assert_eq!(cores.load().active, 1);
         });
-        assert_eq!(cores.available_permits(), 1);
+        assert_eq!(cores.load().active, 0);
         assert_eq!(on_pool(|| 5), 5);
     }
 

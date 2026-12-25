@@ -46,7 +46,7 @@ use tantivy::{Executor, Index, ReloadPolicy, Searcher};
 use tokio::sync::OnceCell;
 
 use self::everywhere::Everywhere;
-use crate::aggs::{self, MAX_BUCKETS};
+use crate::aggs::{self, AggregationRules, MAX_BUCKETS};
 use crate::leaf::SplitStats;
 use crate::nested::levels::Levels;
 use crate::query::constants::asks_index_name;
@@ -264,7 +264,7 @@ struct Inner {
     /// Aggregations over all of a split, by (view, aggregations).
     whole_aggs: moka::sync::Cache<(String, String), Arc<Vec<aggs::Partial>>>,
     /// Turns at the cores, see `SearchConfig::max_concurrent_searches`.
-    cores: Arc<tokio::sync::Semaphore>,
+    cores: Arc<turn::Cores>,
     /// Turns at waiting for the bucket, see `SearchConfig::max_remote_fetches`.
     remote_fetches: Arc<tokio::sync::Semaphore>,
     /// Turns at building queries that take a while to build.
@@ -286,8 +286,8 @@ struct Inner {
     /// the context.
     contexts_seen: moka::sync::Cache<String, contexts::Remembered>,
     metric_rules: OnceLock<Rule<MetricScripts>>,
-    bucket_rule: OnceLock<Rule<usize>>,
     synonyms: Arc<synonyms::Analyzed>,
+    aggregation_rules: OnceLock<Rule<AggregationRules>>,
 }
 
 /// Finds out what a setting of the cluster is at the moment.
@@ -347,8 +347,7 @@ struct Moment<'a> {
     others: &'a [Arc<QueryContext>],
     /// The lookups it is made for, if it is for any.
     behind: Option<elsewhere::Behind<'a>>,
-    /// How many the answer may have.
-    most_buckets: usize,
+    rules: AggregationRules,
 }
 
 impl Moment<'_> {
@@ -360,7 +359,7 @@ impl Moment<'_> {
             everywhere: None,
             others: &[],
             behind: None,
-            most_buckets: MAX_BUCKETS,
+            rules: AggregationRules::default(),
         }
     }
 }
@@ -377,7 +376,7 @@ fn join_err(e: tokio::task::JoinError) -> Error {
 impl SearchService {
     pub fn new(storage: Storage, metastore: Metastore, config: SearchConfig) -> Self {
         let readers = moka::future::Cache::builder().max_capacity(config.max_open_splits).build();
-        let cores = Arc::new(tokio::sync::Semaphore::new(config.max_concurrent_searches.max(1)));
+        let cores = Arc::new(turn::Cores::new(config.max_concurrent_searches.max(1)));
         let remote_fetches = Arc::new(tokio::sync::Semaphore::new(config.max_remote_fetches.max(1)));
         let slow_builds = tokio::sync::Semaphore::new((config.max_concurrent_searches / 2).max(1));
         let pool = rayon::ThreadPoolBuilder::new()
@@ -410,8 +409,8 @@ impl SearchService {
                 id_hashes: IdHashes::default(),
                 contexts_seen: contexts::Remembered::cache(),
                 metric_rules: OnceLock::new(),
-                bucket_rule: OnceLock::new(),
                 synonyms: Arc::default(),
+                aggregation_rules: OnceLock::new(),
             }),
         }
     }
@@ -422,10 +421,9 @@ impl SearchService {
         let _ = self.inner.metric_rules.set(rules);
     }
 
-    /// Limits how many buckets an answer may have, for good. It never has
-    /// more than [`MAX_BUCKETS`].
-    pub fn limit_buckets(&self, rule: Rule<usize>) {
-        let _ = self.inner.bucket_rule.set(rule);
+    /// Tells where to find the rules for aggregations, for good.
+    pub fn rule_aggregations(&self, rules: Rule<AggregationRules>) {
+        let _ = self.inner.aggregation_rules.set(rules);
     }
 
     /// Drops every open split reader and every local split copy, so the
@@ -651,6 +649,11 @@ impl SearchService {
             .map_err(|e: Arc<Error>| (*e).clone())
     }
 
+    /// How busy this node is with searches.
+    pub fn load(&self) -> turn::Load {
+        self.inner.cores.load()
+    }
+
     /// Makes splits known to each other, see [`Together::open`].
     async fn open_together(
         &self,
@@ -678,7 +681,7 @@ impl SearchService {
     /// when whoever asked for it has gone, and so does the turn.
     async fn compute<T: Send + 'static>(&self, work: impl FnOnce() -> T + Send + 'static) -> Result<T> {
         let cores = self.inner.cores.clone();
-        let turn = cores.clone().acquire_owned().await.map_err(Error::internal)?;
+        let turn = cores.turn().await.map_err(Error::internal)?;
         tokio::task::spawn_blocking(move || turn::during(&cores, turn, work)).await.map_err(join_err)
     }
 
@@ -726,10 +729,13 @@ impl SearchService {
         }))
     }
 
-    async fn most_buckets(&self, aggs: Option<&Arc<aggs::Request>>) -> Result<usize> {
-        match self.inner.bucket_rule.get() {
-            Some(rule) if aggs.is_some_and(|aggs| aggs.has_buckets) => Ok(rule().await?.min(MAX_BUCKETS)),
-            _ => Ok(MAX_BUCKETS),
+    async fn aggregation_rules(&self, aggs: Option<&Arc<aggs::Request>>) -> Result<AggregationRules> {
+        match self.inner.aggregation_rules.get() {
+            Some(rules) if aggs.is_some_and(|aggs| aggs.has_buckets) => {
+                let rules = rules().await?;
+                Ok(AggregationRules { most_buckets: rules.most_buckets.min(MAX_BUCKETS), ..rules })
+            }
+            _ => Ok(AggregationRules::default()),
         }
     }
 
@@ -885,8 +891,8 @@ impl SearchService {
         self.settled(scope, || async {
             let moment = Moment::begin();
             // Both may have to ask the bucket.
-            let (parts, most_buckets) = tokio::try_join!(self.parts(scope), self.most_buckets(aggs))?;
-            self.search_with(&parts, request, aggs, Moment { most_buckets, ..moment }).await
+            let (parts, rules) = tokio::try_join!(self.parts(scope), self.aggregation_rules(aggs))?;
+            self.search_with(&parts, request, aggs, Moment { rules, ..moment }).await
         })
         .await
     }

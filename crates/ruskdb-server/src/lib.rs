@@ -7,6 +7,7 @@ pub mod api;
 pub mod auth;
 mod by_query;
 mod cluster;
+mod connections;
 mod counters;
 mod identity;
 pub mod logging;

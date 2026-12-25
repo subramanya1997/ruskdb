@@ -44,8 +44,8 @@ impl SearchService {
         moment: Moment<'_>,
     ) -> Result<SearchResponse> {
         let aggs = request.aggs.as_ref().map(aggs::Request::parse).transpose()?.map(Arc::new);
-        let most_buckets = self.most_buckets(aggs.as_ref()).await?;
-        self.search_with(parts, request, aggs.as_ref(), Moment { most_buckets, ..moment }).await
+        let rules = self.aggregation_rules(aggs.as_ref()).await?;
+        self.search_with(parts, request, aggs.as_ref(), Moment { rules, ..moment }).await
     }
 
     /// The same with the aggregations of the request.
@@ -333,7 +333,7 @@ impl SearchService {
             let mut comparison = self.compare(parts, request, aggs.lookups(&merged)?, moment).await?;
             self.load_found(aggs.read_first(&merged)?, &mut comparison.loaded, &gathered).await?;
             let loaded = comparison.loaded.clone();
-            let most_buckets = moment.most_buckets;
+            let most_buckets = moment.rules.most_buckets;
             let mut answers = match aggs.has_scripts {
                 true => self.finish_with_scripts(aggs, merged, bound, comparison, most_buckets).await,
                 false => aggs.finish(merged, &bound, &comparison, &Occasion::default(), most_buckets),

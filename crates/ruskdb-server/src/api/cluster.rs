@@ -3,7 +3,6 @@
 //! Nodes do not know each other, so what is told here about nodes is always
 //! about the one that answers.
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use axum::Json;
@@ -11,22 +10,20 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
-use ruskdb_analysis::SynonymSources;
-use ruskdb_common::{DenseVector, Error, FieldMapping, Problem, Result};
+use ruskdb_common::{Error, Problem, Result};
 use ruskdb_metastore::names::aliases_of;
-use ruskdb_metastore::{Expand, Manifest, now_ms};
+use ruskdb_metastore::{Expand, Manifest};
 use serde_json::{Map, Value, json};
 
 use super::allocation::NotVoting;
 use super::options::{Params, expand, flag, strict_flag};
 use super::settings::{self, nest};
-use super::stats::{Wanted, routing};
+use super::stats::routing;
 use super::{ApiResult, json_body, nodes};
 use crate::Node;
 use crate::auth::Known;
 use crate::cluster::{self, DEFAULTS, Settings};
-use crate::counters::{Count, Tally};
-use crate::units::{add_readable, parse_time};
+use crate::units::parse_time;
 
 pub(super) const CLUSTER_NAME: &str = "ruskdb";
 /// What every node does.
@@ -462,141 +459,6 @@ pub(super) async fn state_of_indexes(
     state_of(&node, &metrics, &index, &params).await
 }
 
-/// How many fields of each type there are, and in how many indexes.
-fn field_types<'a>(types: impl Iterator<Item = (usize, &'a str)>) -> Vec<Value> {
-    // Fields, indexes, and the index that was seen last.
-    let mut all: BTreeMap<&str, (u64, u64, usize)> = BTreeMap::new();
-    for (index, kind) in types {
-        let entry = all.entry(kind).or_insert((0, 0, usize::MAX));
-        entry.0 += 1;
-        if entry.2 != index {
-            (entry.1, entry.2) = (entry.1 + 1, index);
-        }
-    }
-    let describe = |(kind, (count, indexes, _)): (&str, (u64, u64, usize))| json!({ "name": kind, "count": count, "index_count": indexes });
-    all.into_iter().map(describe).collect()
-}
-
-/// What fields of vectors have in common, for their entry among the types.
-fn describe_vectors(entry: &mut Value, fields: &[&FieldMapping]) {
-    let vectors: Vec<(&FieldMapping, DenseVector)> =
-        fields.iter().filter_map(|field| Some((*field, DenseVector::of(field)?))).collect();
-    let indexed = || vectors.iter().filter(|(_, vector)| vector.indexed);
-    let count = |names: &mut dyn Iterator<Item = String>| {
-        let mut all: BTreeMap<String, u64> = BTreeMap::new();
-        names.for_each(|name| *all.entry(name).or_default() += 1);
-        all
-    };
-    let ways = &mut vectors.iter().map(|(field, vector)| match field.options.get("index_options") {
-        _ if !vector.indexed => "not_indexed".to_string(),
-        Some(index) => index["type"].as_str().unwrap_or("hnsw").to_string(),
-        None => "hnsw".to_string(),
-    });
-    // -1 as long as no document has told any.
-    let dims = || indexed().filter_map(|(_, vector)| vector.dims);
-    let or_none = |dims: Option<usize>| dims.map_or(json!(-1), |dims| json!(dims));
-    entry["indexed_vector_count"] = json!(indexed().count());
-    entry["indexed_vector_dim_min"] = or_none(dims().min());
-    entry["indexed_vector_dim_max"] = or_none(dims().max());
-    entry["vector_index_type_count"] = json!(count(ways));
-    entry["vector_similarity_type_count"] =
-        json!(count(&mut indexed().map(|(_, vector)| vector.similarity.name().to_string())));
-    entry["vector_element_type_count"] =
-        json!(count(&mut vectors.iter().map(|(_, vector)| vector.element.name().to_string())));
-}
-
-/// Where indexes have their synonyms from: how many filters or different
-/// places of each sort, and in how many indexes.
-fn describe_synonyms(all: &[SynonymSources]) -> Value {
-    let sort = |count: usize, has: &dyn Fn(&SynonymSources) -> bool| {
-        let indexes = all.iter().filter(|one| has(one)).count();
-        (indexes > 0).then(|| json!({ "count": count, "index_count": indexes }))
-    };
-    let distinct = |names: fn(&SynonymSources) -> &BTreeSet<String>| {
-        let count = all.iter().flat_map(names).collect::<BTreeSet<_>>().len();
-        sort(count, &|one| !names(one).is_empty())
-    };
-    let sorts = [
-        ("inline", sort(all.iter().map(|one| one.inline).sum(), &|one| one.inline > 0)),
-        ("paths", distinct(|one| &one.paths)),
-        ("sets", distinct(|one| &one.sets)),
-    ];
-    let sorts = sorts.into_iter().filter_map(|(name, counts)| Some((name.to_string(), counts?)));
-    let several = all.iter().map(|one| one.with_several_graphs);
-    json!({
-        "synonyms": sorts.collect::<Map<_, _>>(),
-        "multiple_synonym_graph_filters": {
-            "analyzer_count": several.clone().sum::<usize>(),
-            "index_count": several.filter(|analyzers| *analyzers > 0).count(),
-        },
-    })
-}
-
-/// `GET /_cluster/stats`.
-pub(super) async fn stats(State(node): State<Node>, Query(params): Query<Params>) -> ApiResult {
-    let (found, damaged) = node.survey("*", &Expand::EVERYTHING).await?;
-    let mut all = Tally::default();
-    found.iter().for_each(|manifest| all.add(&node.tally(manifest)));
-    all[Count::CacheBytes] = node.cached_bytes().values().sum();
-    let count = found.len();
-    // Every index is one shard, stored once.
-    let same = json!({ "min": 1, "max": 1, "avg": 1.0 });
-    let mut shards = json!({ "total": count, "primaries": count, "replication": 0.0 });
-    if count > 0 {
-        shards["index"] = json!({ "shards": same, "primaries": same, "replication": { "min": 0.0, "max": 0.0, "avg": 0.0 } });
-    } else {
-        shards = json!({});
-    }
-    let leaves: Vec<(usize, &FieldMapping)> = found
-        .iter()
-        .enumerate()
-        .flat_map(|(i, manifest)| {
-            manifest.config.mapping.leaves().into_iter().map(move |leaf| (i, leaf.field))
-        })
-        .collect();
-    let mut types = field_types(leaves.iter().map(|(i, field)| (*i, field.kind.name())));
-    if let Some(entry) = types.iter_mut().find(|entry| entry["name"] == "dense_vector") {
-        describe_vectors(entry, &leaves.iter().map(|(_, field)| *field).collect::<Vec<_>>());
-    }
-    let synonyms: Vec<SynonymSources> =
-        found.iter().map(|manifest| SynonymSources::of(&manifest.config.analysis)).collect();
-    let is_well = damaged.is_empty() && found.iter().all(|manifest| manifest.config.unusable.is_none());
-    let mut indices = json!({
-        "count": count,
-        "shards": shards,
-        "mappings": {
-            "total_field_count": leaves.len(),
-            "field_types": types,
-        },
-        "analysis": describe_synonyms(&synonyms),
-    });
-    let every = Wanted::everything().describe(&all);
-    for name in ["docs", "store", "fielddata", "query_cache", "completion", "segments"] {
-        indices[name] = every[name].clone();
-    }
-    let version = node.version();
-    let mut out = json!({
-        "_nodes": { "total": 1, "successful": 1, "failed": 0 },
-        "cluster_name": CLUSTER_NAME,
-        "cluster_uuid": node.cluster_uuid().await,
-        "timestamp": now_ms(),
-        "status": if is_well { "green" } else { "red" },
-        "indices": indices,
-        "nodes": {
-            "count": {
-                "total": 1, "coordinating_only": 0, "data": 1, "ingest": 1, "master": 1, "voting_only": 0,
-            },
-            "versions": [version],
-            "os": nodes::operating_system(),
-            "plugins": [],
-        },
-    });
-    if flag(&params, "human") {
-        add_readable(&mut out);
-    }
-    Ok(Json(out))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -619,41 +481,6 @@ mod tests {
         for bad in ["", "ge(1", "=1", "-1", "many", ">"] {
             assert!(enough_nodes(bad, 1).is_err(), "{bad}");
         }
-    }
-
-    #[test]
-    fn types_are_counted_by_index() {
-        let types = [(0, "text"), (0, "text"), (0, "long"), (2, "text")];
-        assert_eq!(
-            json!(field_types(types.into_iter())),
-            json!([
-                { "name": "long", "count": 1, "index_count": 1 },
-                { "name": "text", "count": 3, "index_count": 2 },
-            ])
-        );
-    }
-
-    #[test]
-    fn vectors_are_counted_by_what_they_are() {
-        let field = |body: Value| serde_json::from_value::<FieldMapping>(body).unwrap();
-        let fields = [
-            field(json!({ "type": "dense_vector", "index": false, "dims": 900, "element_type": "byte" })),
-            field(json!({ "type": "dense_vector" })),
-            field(json!({ "type": "text" })),
-        ];
-        let mut entry = json!({});
-        describe_vectors(&mut entry, &fields.iter().take(1).collect::<Vec<_>>());
-        assert_eq!(entry["indexed_vector_dim_max"], -1);
-        describe_vectors(&mut entry, &fields.iter().collect::<Vec<_>>());
-        assert_eq!(
-            entry,
-            json!({
-                "indexed_vector_count": 1, "indexed_vector_dim_min": -1, "indexed_vector_dim_max": -1,
-                "vector_index_type_count": { "hnsw": 1, "not_indexed": 1 },
-                "vector_similarity_type_count": { "cosine": 1 },
-                "vector_element_type_count": { "byte": 1, "float": 1 },
-            })
-        );
     }
 
     #[test]

@@ -24,6 +24,7 @@ const METRICS: &[(&str, &str)] = &[
     ("flush", "flush"),
     ("get", "get"),
     ("indexing", "indexing"),
+    (MAPPINGS, MAPPINGS),
     ("merge", "merges"),
     ("query_cache", "query_cache"),
     ("recovery", "recovery"),
@@ -36,6 +37,9 @@ const METRICS: &[(&str, &str)] = &[
     ("translog", "translog"),
     ("warmer", "warmer"),
 ];
+
+/// Can be asked for, and is only told of nodes.
+const MAPPINGS: &str = "mappings";
 
 /// Known elsewhere, and nothing that is counted here.
 const NOT_COUNTED: &[&str] = &["dense_vector", "sparse_vector"];
@@ -136,7 +140,8 @@ impl Wanted {
     /// The statistics as they are returned.
     pub(super) fn describe(&self, tally: &Tally) -> Value {
         let mut out = Map::new();
-        for (metric, name) in METRICS.iter().filter(|(metric, _)| self.wants(metric)) {
+        let known = METRICS.iter().filter(|(metric, _)| *metric != MAPPINGS && self.wants(metric));
+        for (metric, name) in known {
             out.insert(name.to_string(), self.metric(metric, tally));
         }
         Value::Object(out)
