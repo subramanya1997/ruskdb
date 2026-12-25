@@ -9,6 +9,7 @@ license.workspace = true
 ruskdb-common.workspace = true
 ruskdb-analysis.workspace = true
 ruskdb-dates.workspace = true
+ruskdb-geo.workspace = true
 ruskdb-storage.workspace = true
 base64.workspace = true
 tantivy.workspace = true

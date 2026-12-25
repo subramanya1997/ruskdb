@@ -3,8 +3,9 @@
 
 use std::collections::BTreeMap;
 
+use ruskdb_geo::{Rules, read_point};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use crate::kind::mapping_error;
 use crate::source::{merge_source, settle_source};
@@ -206,6 +207,7 @@ impl FieldMapping {
         let kind = self.kind;
         self.options.retain(|option, value| !is_default(kind, option, value));
         self.settle_text(path)?;
+        self.settle_point()?;
         for (name, field) in &mut self.fields {
             if name.is_empty() || name.contains('.') {
                 return Err(mapping_error(format!(
@@ -334,6 +336,27 @@ impl FieldMapping {
         }
     }
 
+    /// What only makes sense for points.
+    fn settle_point(&mut self) -> Result<()> {
+        if self.kind != Kind::GeoPoint {
+            return Ok(());
+        }
+        if self.options.contains_key("time_series_dimension") {
+            return Err(mapping_error("Parameter [time_series_dimension] cannot be set to geo_point"));
+        }
+        if let Some(metric) = self.text("time_series_metric").filter(|metric| *metric != "position") {
+            return Err(mapping_error(format!(
+                "Unknown value [{metric}] for field [time_series_metric] - accepted values are [position]"
+            )));
+        }
+        // It may be given in any form, and is shown in one.
+        if let Some(value) = self.options.get_mut("null_value") {
+            let point = read_point(value, Rules::default()).map_err(mapping_error)?;
+            *value = json!({ "lat": point.lat, "lon": point.lon });
+        }
+        Ok(())
+    }
+
     /// The fields that a `search_as_you_type` field brings along, by name.
     pub fn parts(&self) -> impl Iterator<Item = (String, Part)> + use<> {
         let size = self.options.get("max_shingle_size").and_then(Value::as_u64).unwrap_or(3) as usize;
@@ -381,14 +404,19 @@ impl FieldMapping {
         }
         let mut fixed = self.options.keys().chain(new.options.keys());
         let changeable = |option: &str| match (self.kind, option) {
-            (Kind::Flattened, "null_value") => false,
+            (Kind::Flattened | Kind::GeoPoint, "null_value") => false,
             (Kind::Flattened, "depth_limit") => true,
             _ => CHANGEABLE.contains(&option),
         };
         let changed =
             fixed.find(|option| !changeable(option) && self.options.get(*option) != new.options.get(*option));
         if let Some(option) = changed {
-            let said = |options: &Map<String, Value>| options.get(option).map_or("default".into(), java_text);
+            let is_point = (self.kind, option.as_str()) == (Kind::GeoPoint, "null_value");
+            let said = |options: &Map<String, Value>| match options.get(option) {
+                Some(point) if is_point => format!("{}, {}", point["lat"], point["lon"]),
+                None if is_point => "null".into(),
+                value => value.map_or("default".into(), java_text),
+            };
             return Err(conflict(format!(
                 "Mapper for [{path}] conflicts with existing mapper:\n\tCannot update parameter [{option}] \
                  from [{}] to [{}]",
@@ -411,6 +439,7 @@ const CHANGEABLE: &[&str] = &[
     "fielddata_frequency_filter",
     "ignore_above",
     "ignore_malformed",
+    "ignore_z_value",
     "meta",
     "normalizer_skip_store_original_value",
     "null_value",
@@ -430,6 +459,7 @@ const FLAGS: &[&str] = &[
     "enabled",
     "fielddata",
     "ignore_malformed",
+    "ignore_z_value",
     "include_in_parent",
     "include_in_root",
     "index",

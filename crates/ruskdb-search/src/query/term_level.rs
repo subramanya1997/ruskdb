@@ -41,6 +41,8 @@ pub(super) fn scalar_term(field: Field, scalar: Scalar) -> Term {
         Scalar::Binary(bytes) => Term::from_field_bytes(field, &bytes),
         // Ranges are looked up in their columns, see `ranges`.
         Scalar::Range(span) => Term::from_field_i64(field, span.from as i64),
+        // As are points, see `searchable`.
+        Scalar::Point(point) => Term::from_field_i64(field, point.held()),
     }
 }
 

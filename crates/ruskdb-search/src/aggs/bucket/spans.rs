@@ -230,6 +230,7 @@ mod tests {
             date_unit: None,
             lenient: false,
             ends: None,
+            points: Default::default(),
         };
         Buckets { how, ends, limits, listed: None, places: 0 }
     }

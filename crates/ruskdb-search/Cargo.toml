@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 ruskdb-common.workspace = true
 ruskdb-dates.workspace = true
+ruskdb-geo.workspace = true
 ruskdb-analysis.workspace = true
 ruskdb-storage.workspace = true
 ruskdb-metastore.workspace = true

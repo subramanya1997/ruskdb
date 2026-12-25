@@ -12,8 +12,9 @@ pub struct Point {
 const LAT_STEP: f64 = 180.0 / (1u64 << 32) as f64;
 const LON_STEP: f64 = 360.0 / (1u64 << 32) as f64;
 
-/// Bits of each half that make up a [`cell`](Point::cell).
-const CELL_BITS: u32 = 16;
+/// Bits of each half that make up a [`cell`](Point::cell). With more of them
+/// there are more cells to go through, with fewer more points in each.
+const CELL_BITS: u32 = 14;
 
 impl Point {
     pub fn new(lat: f64, lon: f64) -> Self {
@@ -37,9 +38,9 @@ impl Point {
     }
 
     /// The number of the cell that a point lies in, by which it is looked
-    /// up. A cell is some 300 metres high and at most 600 wide; the numbers of
-    /// those next to each other mostly are, too, as the bits of longitude and
-    /// latitude take turns.
+    /// up. A cell is some 1.2 kilometres high and at most twice as wide; the
+    /// numbers of those next to each other mostly are, too, as the bits of
+    /// longitude and latitude take turns.
     pub fn cell(held: i64) -> u64 {
         interleaved(held) >> (2 * (32 - CELL_BITS))
     }
@@ -133,10 +134,10 @@ mod tests {
     fn cells_count_from_the_south_west() {
         let cell = |lat, lon| Point::cell(Point::new(lat, lon).held());
         assert_eq!(cell(-90.0, -180.0), 0);
-        assert_eq!(cell(90.0, 180.0), u64::from(u32::MAX));
-        assert_eq!(cell(-90.0, 180.0), 0xAAAA_AAAA);
-        assert_eq!(cell(90.0, -180.0), 0x5555_5555);
-        assert_eq!((cell(0.0, 0.0), cell(-1e-9, 0.0)), (0xC000_0000, 0x9555_5555));
+        assert_eq!(cell(90.0, 180.0), (1 << 28) - 1);
+        assert_eq!(cell(-90.0, 180.0), 0xAAA_AAAA);
+        assert_eq!(cell(90.0, -180.0), 0x555_5555);
+        assert_eq!((cell(0.0, 0.0), cell(-1e-9, 0.0)), (0xC00_0000, 0x955_5555));
         assert_eq!(cell(48.8584, 2.2945), cell(48.8583, 2.2946));
     }
 

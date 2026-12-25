@@ -824,6 +824,10 @@ impl Building<'_> {
         if let Some(name) = named.iter().find(|name| self.ends(name).is_some()) {
             return Err(not_yet(format!("[query_string] on the range field [{name}]")));
         }
+        let is_point = |name: &&&str| matches!(mapper.field(name), Some((_, FieldType::Point)));
+        if let Some(name) = named.iter().find(is_point) {
+            return Err(not_yet(format!("[query_string] on the geo_point field [{name}]")));
+        }
         fields_named(&parsed, true, &mut named);
         if let Some(name) = named.iter().find(|name| mapper.keyed(name).is_some()) {
             return Err(not_yet(format!("[query_string] on [{name}], a key of a flattened field")));

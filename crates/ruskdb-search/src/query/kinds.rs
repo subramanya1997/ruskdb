@@ -48,7 +48,7 @@ pub(super) fn is_searched_by_default(field: &MappedField) -> bool {
 /// Whether a clause that names fields with a pattern looks into this one:
 /// what comes with another field says nothing that field does not.
 pub(super) fn is_searched_by_pattern(field: &MappedField) -> bool {
-    field.part.is_none() && field.field_type != FieldType::Binary
+    field.part.is_none() && !matches!(field.field_type, FieldType::Binary | FieldType::Point)
 }
 
 impl QueryBuilder {
@@ -81,8 +81,13 @@ impl Building<'_> {
     pub(super) fn searchable(&self, name: &str, clause: &str) -> Result<()> {
         match (self.index.field(name)?.1, clause) {
             (FieldType::Binary, "term") => Err(failed_to_create("Binary fields do not support searching")),
-            (FieldType::Binary, clause) => Err(failed_to_create(format!(
-                "Field [{name}] of type [binary] does not support {clause} queries"
+            (FieldType::Point, "term") => Err(failed_to_create(format!(
+                "Geometry fields do not support exact searching, use dedicated geometry queries instead: \
+                 [{name}]"
+            ))),
+            (FieldType::Binary | FieldType::Point, clause) => Err(failed_to_create(format!(
+                "Field [{name}] of type [{}] does not support {clause} queries",
+                self.type_name(name)
             ))),
             _ => Ok(()),
         }

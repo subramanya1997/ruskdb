@@ -7,6 +7,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use ruskdb_common::{Error, FieldType, Kind, Problem};
+use ruskdb_geo::Point;
 use ruskdb_script::{Column, FieldKind, Host, Values};
 use ruskdb_split::{
     DocMapper, ID_FIELD, IGNORED_FIELD, MappedField, ROUTING_FIELD, ip_text, read_error, to_half,
@@ -97,6 +98,7 @@ fn kind_of(field: &MappedField) -> Option<FieldKind> {
             FieldType::Ip => FieldKind::Ip,
             FieldType::Binary => FieldKind::Binary,
             FieldType::Text | FieldType::Keyword => FieldKind::Keyword,
+            FieldType::Point => FieldKind::GeoPoint,
             FieldType::Range => return None,
         },
     })
@@ -255,6 +257,13 @@ impl Host for Documents {
                     _ => n,
                 };
                 each(column.values_for_doc(doc), |n| out.push_double(rounded(n)), f64::total_cmp);
+            }
+            Opened::Points(column) => {
+                let push = |held| {
+                    let point = Point::of_held(held);
+                    out.push_point(point.lat, point.lon);
+                };
+                each(column.values_for_doc(doc), push, Ord::cmp);
             }
             Opened::Ip(column) => each_once(column.values_for_doc(doc), |ip| out.push_str(&ip_text(*ip))),
             Opened::Text(column) => {

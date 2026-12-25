@@ -27,6 +27,20 @@ pub fn is_point_list(items: &[Value]) -> bool {
     items.first().is_some_and(Value::is_number)
 }
 
+/// What stands for one point each in a value of a document: a list may be a
+/// point or have several.
+pub fn points_in(value: &Value) -> Vec<&Value> {
+    fn collect<'v>(value: &'v Value, out: &mut Vec<&'v Value>) {
+        match value {
+            Value::Array(items) if !is_point_list(items) => items.iter().for_each(|item| collect(item, out)),
+            value => out.push(value),
+        }
+    }
+    let mut out = Vec::new();
+    collect(value, &mut out);
+    out
+}
+
 /// The one point that `value` stands for, or why it stands for none:
 /// `{"lat": 1, "lon": 2}`, `"1,2"`, `[2, 1]`, `"POINT (2 1)"`, a geohash or
 /// `{"type": "Point", "coordinates": [2, 1]}`.
@@ -65,6 +79,8 @@ fn check_height(height: f64, rules: Rules) -> Result<(), String> {
 
 fn parse_number(text: &str) -> Option<f64> {
     let text = text.trim();
+    // Java takes the letter of a type at the end.
+    let text = text.strip_suffix(['d', 'D', 'f', 'F']).unwrap_or(text);
     // Rust also reads names of numbers, such as "inf".
     let plain = |byte: u8| byte.is_ascii_digit() || matches!(byte, b'.' | b'e' | b'E' | b'+' | b'-');
     text.bytes().all(plain).then(|| text.parse().ok()).flatten()
@@ -185,6 +201,7 @@ mod tests {
             json!({ "lat": "41.12", "lon": "-71.34", "z": 5 }),
             json!("41.12,-71.34"),
             json!(" 41.12 , -71.34,10 "),
+            json!("41.12d,-7134e-2"),
             json!([-71.34, 41.12]),
             json!([-71.34, "41.12", 10]),
             json!("POINT (-71.34 41.12)"),
@@ -197,6 +214,22 @@ mod tests {
         }
         assert_eq!(read_point(&json!("u"), STRICT), Ok(Point::new(45.0, 0.0)));
         assert_eq!(read_point(&json!([180, -90]), STRICT), Ok(Point::new(-90.0, 180.0)));
+    }
+
+    #[test]
+    fn a_list_is_one_point_or_several() {
+        for (value, points) in [
+            (json!([1, 2]), json!([[1, 2]])),
+            (json!([[1, 2], [3, 4]]), json!([[1, 2], [3, 4]])),
+            (
+                json!(["1,2", { "lat": 1, "lon": 2 }, [[3, 4]], null]),
+                json!(["1,2", { "lat": 1, "lon": 2 }, [3, 4], null]),
+            ),
+            (json!("1,2"), json!(["1,2"])),
+            (json!([]), json!([])),
+        ] {
+            assert_eq!(json!(points_in(&value)), points, "{value}");
+        }
     }
 
     #[test]
@@ -223,6 +256,7 @@ mod tests {
             json!("1,2,3,4"),
             json!("NaN,1"),
             json!("inf,1"),
+            json!("0x10,1"),
             json!("abc,1"),
             json!("1,"),
             json!("POINT(1,2)"),

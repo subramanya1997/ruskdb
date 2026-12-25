@@ -4,7 +4,8 @@
 use std::net::IpAddr;
 use std::rc::Rc;
 
-use crate::distance::{EARTH_RADIUS, haversine};
+use ruskdb_geo::{haversine, plane_distance};
+
 use crate::error::{Result, illegal_argument};
 use crate::text::{Out, java_double};
 use crate::types::{self, ClassId};
@@ -35,6 +36,28 @@ impl Object for GeoPoint {
     }
 }
 
+/// The smallest box with all points of a field.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct GeoBox {
+    pub top_left: GeoPoint,
+    pub bottom_right: GeoPoint,
+}
+
+impl Object for GeoBox {
+    fn class(&self) -> ClassId {
+        types::GEO_BOX
+    }
+
+    fn show(&self, out: &mut Out) -> Result<()> {
+        let sides = [self.top_left.lon, self.bottom_right.lon, self.top_left.lat, self.bottom_right.lat];
+        out.push(&format!("BBOX ({})", sides.map(java_double).join(", ")))
+    }
+
+    fn equals(&self, other: &Value) -> bool {
+        other.as_obj::<GeoBox>().is_some_and(|other| self == other)
+    }
+}
+
 impl GeoPoint {
     /// Distance along the surface.
     pub fn arc_distance(self, to: GeoPoint) -> f64 {
@@ -43,9 +66,7 @@ impl GeoPoint {
 
     /// Distance as if the surface between the points was flat.
     pub fn plane_distance(self, to: GeoPoint) -> f64 {
-        let x = (to.lon - self.lon).to_radians() * ((to.lat + self.lat) / 2.0).to_radians().cos();
-        let y = (to.lat - self.lat).to_radians();
-        (x * x + y * y).sqrt() * EARTH_RADIUS
+        plane_distance(self.lat, self.lon, to.lat, to.lon)
     }
 
     /// The corner of the cell a geohash names, as distances use it.

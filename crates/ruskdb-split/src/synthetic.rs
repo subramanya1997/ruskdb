@@ -7,7 +7,8 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use ruskdb_common::{FieldType, Kind, java_text};
-use serde_json::{Map, Number, Value};
+use ruskdb_geo::{Point, is_point_list, points_in};
+use serde_json::{Map, Number, Value, json};
 
 use crate::document::{Node, is_longer};
 use crate::flattened::{Found, each_value};
@@ -85,6 +86,7 @@ pub(crate) fn forms(fields: &[MappedField]) -> Vec<(usize, Form)> {
             | Kind::Ip
             | Kind::Binary
             | Kind::Flattened
+            | Kind::GeoPoint
                 if column(field) =>
             {
                 own
@@ -124,6 +126,8 @@ enum Slot<'v> {
     Given(Vec<&'v Value>),
     /// The values of a field that is mapped, one by one.
     Values(&'v Node, Vec<&'v Value>),
+    /// Points as they were given, each of which may be a list.
+    Points(Vec<&'v Value>),
     /// The objects of a flattened field, or what is at a key of one.
     Flat(&'v Node, Vec<(Option<&'v str>, &'v Value)>),
 }
@@ -133,9 +137,20 @@ impl<'v> Object<'v> {
         match self.0.entry(name.to_string()) {
             Entry::Vacant(free) => drop(free.insert(Slot::Given(vec![value]))),
             Entry::Occupied(mut found) => match found.get_mut() {
-                Slot::Given(values) | Slot::Values(_, values) | Slot::Object(_, values) => values.push(value),
+                Slot::Given(values)
+                | Slot::Values(_, values)
+                | Slot::Points(values)
+                | Slot::Object(_, values) => values.push(value),
                 Slot::Flat(_, values) => values.push((None, value)),
             },
+        }
+    }
+
+    /// One of several points in the objects of a list.
+    fn give_point(&mut self, name: &str, point: &'v Value) {
+        match self.0.entry(name.to_string()) {
+            Entry::Vacant(free) => drop(free.insert(Slot::Points(vec![point]))),
+            Entry::Occupied(_) => self.give(name, point),
         }
     }
 
@@ -143,7 +158,10 @@ impl<'v> Object<'v> {
     fn give_flat(&mut self, node: &'v Node, name: &str, key: Option<&'v str>, value: &'v Value) {
         match self.0.entry(name.to_string()).or_insert_with(|| Slot::Flat(node, Vec::new())) {
             Slot::Flat(_, values) => values.push((key, value)),
-            Slot::Given(values) | Slot::Values(_, values) | Slot::Object(_, values) => values.push(value),
+            Slot::Given(values)
+            | Slot::Values(_, values)
+            | Slot::Points(values)
+            | Slot::Object(_, values) => values.push(value),
         }
     }
 
@@ -203,21 +221,31 @@ impl<'v> Source<'v> {
 
     /// The value of a field or an object that is mapped.
     fn found(&self, node: &'v Node, name: &str, value: &'v Value, listed: bool, out: &mut Object<'v>) {
+        let among_others = listed;
         let listed = listed || value.is_array();
         let kept = node.keep == Keep::All || (node.keep == Keep::Arrays && listed);
         match value {
+            _ if node.point && among_others && !node.disabled && (kept || node.form == Form::Given) => {
+                let points = points_in(value).into_iter().filter(|point| !point.is_null());
+                points.for_each(|point| out.give_point(name, point));
+            }
             _ if node.disabled || kept => out.give(name, value),
             _ if node.leaf && node.form == Form::Given => {
                 if !value.is_null() {
                     out.give(name, value);
                 }
             }
-            Value::Array(items) => items.iter().for_each(|item| self.found(node, name, item, true, out)),
+            Value::Array(items) if !(node.point && is_point_list(items)) => {
+                items.iter().for_each(|item| self.found(node, name, item, true, out))
+            }
             value if node.flat => out.give_flat(node, name, None, value),
             value if node.leaf => match out.0.entry(name.to_string()) {
                 Entry::Vacant(free) => drop(free.insert(Slot::Values(node, vec![value]))),
                 Entry::Occupied(mut found) => match found.get_mut() {
-                    Slot::Values(_, values) | Slot::Given(values) | Slot::Object(_, values) => {
+                    Slot::Values(_, values)
+                    | Slot::Given(values)
+                    | Slot::Points(values)
+                    | Slot::Object(_, values) => {
                         values.push(value);
                     }
                     Slot::Flat(_, values) => values.push((None, value)),
@@ -240,6 +268,8 @@ impl<'v> Source<'v> {
                     (object, false) => object.into_iter().chain(others.into_iter().cloned()).collect(),
                 },
                 Slot::Given(values) => as_given(values)?,
+                Slot::Points(mut values) if values.len() == 1 => values.pop()?.clone(),
+                Slot::Points(values) => values.into_iter().cloned().collect(),
                 Slot::Values(node, values) => self.values(node, values)?,
                 Slot::Flat(node, values) => self.flat(node, values)?,
             };
@@ -371,6 +401,7 @@ fn order(scalar: &Scalar) -> (i128, i128, &[u8]) {
         Scalar::Double(n) => (place_of(*n), 0, &[]),
         Scalar::Ip(ip) => (place_of_ip(*ip), 0, &[]),
         Scalar::Range(span) => (span.from, span.to, &[]),
+        Scalar::Point(point) => (point.held().into(), 0, &[]),
     }
 }
 
@@ -386,6 +417,10 @@ fn shown(field: &MappedField, scalar: Scalar) -> Option<Value> {
         Scalar::Ip(ip) => ip_text(ip).into(),
         Scalar::Binary(bytes) => base64_text(&bytes).into(),
         Scalar::Range(span) => field.reading().ends.as_ref()?.show_span(span, &field.reading().format),
+        Scalar::Point(point) => {
+            let Point { lat, lon } = Point::of_held(point.held());
+            json!({ "lat": lat, "lon": lon })
+        }
     })
 }
 

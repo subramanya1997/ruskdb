@@ -3,7 +3,7 @@
 
 use super::Builder;
 use super::score::{self, Vectors};
-use crate::elastic::{GeoPoint, IpAddress, Vector};
+use crate::elastic::{GeoBox, GeoPoint, IpAddress, Vector};
 use crate::error::{Result, illegal_argument, null_pointer};
 use crate::ops::wrong_class;
 use crate::record::Record;
@@ -28,6 +28,14 @@ fn install_values(b: &mut Builder) {
         })
         .method("double getLat()", |_, a| Ok(Value::Double(point(&a[0])?.lat)))
         .method("double getLon()", |_, a| Ok(Value::Double(point(&a[0])?.lon)));
+
+    fn corner(value: &Value, which: fn(&GeoBox) -> GeoPoint) -> Result {
+        let found = value.as_obj().ok_or_else(|| wrong_class(value, ty::class(types::GEO_BOX)))?;
+        Ok(Value::obj(which(found)))
+    }
+    b.class(types::GEO_BOX)
+        .method("GeoPoint topLeft()", |_, a| corner(&a[0], |found| found.top_left))
+        .method("GeoPoint bottomRight()", |_, a| corner(&a[0], |found| found.bottom_right));
 
     fn address(value: &Value) -> Result<&IpAddress> {
         value.as_obj().ok_or_else(|| wrong_class(value, ty::class(types::IP_ADDRESS)))

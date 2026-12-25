@@ -10,6 +10,7 @@ use ruskdb_common::{
     mapping_error, name_length, name_too_long,
 };
 use ruskdb_dates::DateFormat;
+use ruskdb_geo::points_in;
 use serde_json::{Map, Value, json};
 
 use crate::document::{no_object, not_an_object, unreadable};
@@ -397,7 +398,14 @@ impl Finder<'_, '_> {
             return Ok(());
         }
         if let Value::Array(items) = value {
-            return items.iter().try_for_each(|item| self.add(fields, parent, key, item));
+            // Only for points it matters what a list is as a whole.
+            let kind = match fields.get(key) {
+                Some(known) => Some(known.kind),
+                None => self.rules.templated(&path, key, "object", "object")?.map(|field| field.kind),
+            };
+            if kind != Some(Kind::GeoPoint) || items.is_empty() {
+                return items.iter().try_for_each(|item| self.add(fields, parent, key, item));
+            }
         }
         let field = match fields.entry(key.to_string()) {
             Entry::Occupied(known) => known.into_mut(),
@@ -450,6 +458,13 @@ impl Finder<'_, '_> {
         };
         if sure || ignores_malformed(&self.rules.index, field) {
             return Ok(());
+        }
+        if field.kind == Kind::GeoPoint {
+            let reading = reading(&self.rules.index, path, field)?;
+            return points_in(value).into_iter().filter(|point| !point.is_null()).try_for_each(|point| {
+                let read = reading.read(point).map(|_| ());
+                read.map_err(|why| unreadable(path, field.kind, self.id, point, why))
+            });
         }
         if let Some(flat) = Flat::of(field) {
             if !value.is_object() {
