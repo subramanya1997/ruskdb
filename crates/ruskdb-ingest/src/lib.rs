@@ -329,7 +329,7 @@ impl PreparedBatch {
         &mut self,
         id: &str,
         input: &DocInput,
-    ) -> Result<(indexer::Write, Option<tantivy::TantivyDocument>, NewFields)> {
+    ) -> Result<(indexer::Write, Option<indexer::Document>, NewFields)> {
         let mapper = self.mapper.clone();
         mapper.routing().check(id, input.routing.as_deref())?;
         let write = match (&input.action, &input.id) {
@@ -359,7 +359,8 @@ impl PreparedBatch {
             let plain = input.condition.is_none() && !mapper.routing().matters();
             return Ok((if plain { write } else { indexer::Write::Update }, None, NewFields::new()));
         }
-        let Built { mut doc, times, missing } = build(&self.mapper, id, &input.raw, &mut self.multi_valued)?;
+        let Built { mut doc, vectors, times, missing } =
+            build(&self.mapper, id, &input.raw, &mut self.multi_valued)?;
         // What comes of it depends on the document there is.
         if input.condition.is_some() {
             return Ok((indexer::Write::Update, None, missing));
@@ -368,7 +369,7 @@ impl PreparedBatch {
             self.mapper.set_routing(&mut doc, routing);
         }
         self.time_range = indexer::merge_time_range(self.time_range, times);
-        Ok((write, Some(doc), missing))
+        Ok((write, Some(indexer::Document { doc, vectors }), missing))
     }
 
     /// Operations left after refusing those that cannot be carried out.

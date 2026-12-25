@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use ruskdb_common::{Error, Problem, Result};
-pub(crate) use ruskdb_common::{names, parsing, token, unknown_key};
+pub(crate) use ruskdb_common::{flag, flag_text, names, parsing, token, unknown_key};
 use serde_json::{Map, Value};
 
 pub(crate) fn x_content(reason: impl Into<String>) -> Error {
@@ -19,27 +19,6 @@ pub(crate) fn object<'a>(what: &str, value: &'a Value) -> Result<&'a Map<String,
     value
         .as_object()
         .ok_or_else(|| x_content(format!("[{what}] Expected START_OBJECT but was: {}", token(value))))
-}
-
-pub(crate) fn flag_text(text: &str) -> Result<bool> {
-    match text {
-        "" | "true" => Ok(true),
-        "false" => Ok(false),
-        other => Err(Error::invalid(format!(
-            "Failed to parse value [{other}] as only [true] or [false] are allowed."
-        ))),
-    }
-}
-
-pub(crate) fn flag(key: &str, value: &Value) -> Result<bool> {
-    match value {
-        Value::Bool(flag) => Ok(*flag),
-        Value::String(text) if !text.is_empty() => flag_text(text),
-        Value::String(_) => {
-            Err(Error::invalid("Failed to parse value [] as only [true] or [false] are allowed."))
-        }
-        other => Err(unknown_key(key, other)),
-    }
 }
 
 /// A 32 bit number, which most options are.

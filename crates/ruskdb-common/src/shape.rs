@@ -41,3 +41,24 @@ pub fn names(key: &str, value: &Value) -> Result<Vec<String>> {
         other => Err(unknown_key(key, other)),
     }
 }
+
+pub fn flag_text(text: &str) -> Result<bool> {
+    match text {
+        "" | "true" => Ok(true),
+        "false" => Ok(false),
+        other => Err(Error::invalid(format!(
+            "Failed to parse value [{other}] as only [true] or [false] are allowed."
+        ))),
+    }
+}
+
+pub fn flag(key: &str, value: &Value) -> Result<bool> {
+    match value {
+        Value::Bool(flag) => Ok(*flag),
+        Value::String(text) if !text.is_empty() => flag_text(text),
+        Value::String(_) => {
+            Err(Error::invalid("Failed to parse value [] as only [true] or [false] are allowed."))
+        }
+        other => Err(unknown_key(key, other)),
+    }
+}

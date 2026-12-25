@@ -30,12 +30,13 @@ mod process;
 mod queue;
 mod random;
 mod regex;
-pub(crate) mod score;
+mod score;
 mod spans;
 mod stream;
 mod string;
 mod string_builder;
 pub(crate) mod time;
+pub(crate) mod vectors;
 mod write;
 mod zones;
 

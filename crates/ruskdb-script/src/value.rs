@@ -395,6 +395,14 @@ impl List {
     pub fn is_array(&self) -> bool {
         matches!(self.kind, ListKind::Array(_))
     }
+
+    /// What it is an array of, if it is one.
+    pub fn element(&self) -> Option<Ty> {
+        match self.kind {
+            ListKind::Array(element) => Some(element),
+            _ => None,
+        }
+    }
 }
 
 impl Drop for List {

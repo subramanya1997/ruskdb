@@ -8,8 +8,8 @@ Nodes are stateless: memory and local disk are caches. An acknowledged write
 is already in the bucket and already searchable.
 
 **Status: early.** The single-node engine works and is tested. Vector
-search and multi-node operation are designed but not built. See the
-[roadmap](docs/ROADMAP.md).
+search is exact and has no index for large collections yet; multi-node
+operation is designed but not built. See the [roadmap](docs/ROADMAP.md).
 
 ## Try it
 

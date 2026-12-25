@@ -335,7 +335,7 @@ async fn run_bulk(
         require_alias: strict_flag(params, "require_alias")?.unwrap_or(false),
         require_data_stream: strict_flag(params, "require_data_stream")?.unwrap_or(false),
     };
-    let mut actions = parse_bulk(body, default_index, Source::from_params(params), goal, params)?;
+    let mut actions = parse_bulk(body, default_index, Source::from_params(params)?, goal, params)?;
     scripts::supply(node, actions.iter_mut().filter_map(|action| action.input.as_mut()?.as_mut().ok()))
         .await?;
 
