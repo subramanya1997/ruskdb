@@ -13,7 +13,7 @@ use super::{Building, QueryBuilder};
 pub(crate) const INDEX_FIELD: &str = "_index";
 
 /// Whether a field is one of these.
-pub(super) fn is_constant(name: &str) -> bool {
+pub(crate) fn is_constant(name: &str) -> bool {
     name == INDEX_FIELD || name == MODE_FIELD
 }
 

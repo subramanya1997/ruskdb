@@ -221,6 +221,8 @@ impl Fetcher {
         named.reverse();
         named.sort_by(|a, b| a.0.cmp(&b.0));
         named.dedup_by(|a, b| a.0 == b.0);
+        let count = named.len();
+        named.sort_by_key(|(name, _)| place_of_name(name, count));
         let (vectors, filter) = VectorPlan::resolve(request, ctx)?;
         Ok(Self {
             ctx: ctx.clone(),
@@ -642,7 +644,7 @@ impl Fetcher {
 
     fn name_clauses(&self, split: &SplitStats, hits: &mut [(&Candidate, &mut Hit)]) -> Result<()> {
         let scoring = EnableScoring::enabled_from_statistics_provider(split, split.searcher());
-        let mut matched: Vec<Map<String, Value>> = vec![Map::new(); hits.len()];
+        let mut matched: Vec<Vec<(String, Value)>> = vec![Vec::new(); hits.len()];
         for (name, query) in &self.named {
             let weight = query.weight(scoring).map_err(err)?;
             let mut open: Option<(u32, Box<dyn Scorer>)> = None;
@@ -654,13 +656,13 @@ impl Fetcher {
                 }
                 let Some((_, scorer)) = &mut open else { continue };
                 if scorer.doc() == doc || (scorer.doc() < doc && scorer.seek(doc) == doc) {
-                    matched.insert(name.clone(), single(scorer.score()));
+                    matched.push((name.clone(), single(scorer.score())));
                 }
             }
         }
         for ((_, hit), matched) in hits.iter_mut().zip(matched).filter(|(_, matched)| !matched.is_empty()) {
             hit.matched_queries = Some(match self.named_scores {
-                true => Value::Object(matched),
+                true => Value::Object(matched.into_iter().collect()),
                 false => matched.into_iter().map(|(name, _)| Value::from(name)).collect(),
             });
         }
@@ -731,6 +733,14 @@ fn numbers_of(
 ) -> Result<Option<DocNumbers>> {
     let Some(numbers) = numbers else { return Ok(None) };
     Ok(Some(numbers.of(split.searcher().segment_reader(segment_ord))?.get(doc_id)))
+}
+
+/// Where the reference has a name among `count` others: the order of a hash
+/// table of Java, which clients see in the list of the clauses that match.
+fn place_of_name(name: &str, count: usize) -> u32 {
+    let places = (count * 4).div_ceil(3).next_power_of_two().max(16) as u32;
+    let hash = name.encode_utf16().fold(0u32, |hash, unit| hash.wrapping_mul(31).wrapping_add(unit.into()));
+    (hash ^ hash >> 16) & (places - 1)
 }
 
 /// Fills in what the scores of hits are made of.

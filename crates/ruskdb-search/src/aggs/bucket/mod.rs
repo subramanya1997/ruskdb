@@ -4,6 +4,7 @@ pub(crate) mod auto;
 pub(crate) mod composite;
 pub(crate) mod counter;
 pub(crate) mod filters;
+pub(crate) mod grid;
 mod heuristic;
 pub(crate) mod histogram;
 pub(crate) mod include;

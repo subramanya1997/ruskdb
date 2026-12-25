@@ -1,6 +1,8 @@
 //! Geohashes: names of cells, each letter of which divides the cell that the
 //! letters before it name into 32.
 
+use std::f64::consts::PI;
+
 use crate::Point;
 use crate::point::interleaved;
 
@@ -23,6 +25,18 @@ pub fn geohash_number(held: i64, letters: usize) -> u64 {
 pub fn name_of_geohash(number: u64, letters: usize) -> String {
     let letters = letters.clamp(1, MOST_LETTERS);
     (0..letters).rev().map(|at| char::from(LETTERS[(number >> (5 * at)) as usize & 31])).collect()
+}
+
+/// The letters of the largest cells that are no larger than a distance in
+/// metres. The size of a cell is its width and its height together, where
+/// cells are the widest. `None` if even the smallest are larger.
+pub fn letters_for(metres: f64) -> Option<usize> {
+    /// Around the equator, and from pole to pole.
+    const AROUND: f64 = 2.0 * PI * 6_378_137.0 + PI * 6_356_752.314_245;
+    (1..=MOST_LETTERS).find(|letters| {
+        let halvings = (5 * letters).div_ceil(2) as i32;
+        AROUND / 2f64.powi(halvings) <= metres.abs()
+    })
 }
 
 /// The bits of the longitude and the latitude that a name gives, with how
@@ -90,6 +104,26 @@ mod tests {
         }
         for name in ["", "a", "DRM3", "é", " "] {
             assert!(point_of_geohash(name).is_err(), "{name}");
+        }
+    }
+
+    /// The same.
+    #[test]
+    fn letters_for_distances() {
+        for (metres, letters) in [
+            (4e7, Some(1)),
+            (7_505_668.0, Some(1)),
+            (7_505_667.0, Some(2)),
+            (1832.44, Some(6)),
+            (1832.43, Some(7)),
+            (5.0, Some(10)),
+            (-5.0, Some(10)),
+            (0.056, Some(12)),
+            (0.0559, None),
+            (0.0, None),
+            (f64::NAN, None),
+        ] {
+            assert_eq!(letters_for(metres), letters, "{metres}");
         }
     }
 }

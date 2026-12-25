@@ -3,10 +3,11 @@
 
 use std::cmp::Ordering;
 
-use ruskdb_common::{Error, Problem, Result};
+use ruskdb_common::{Error, Problem, Result, java_text};
 use serde_json::{Map, Value};
 use tantivy::DocId;
 
+use super::grid::{self, Gridded};
 use super::histogram::{Coder, Steps};
 use super::multi::none_of;
 use super::tuple::{Missing, Part, Tuples, key_json, unify_parts};
@@ -29,8 +30,9 @@ pub(crate) struct Composite {
 struct Sorted {
     name: String,
     source: Source,
-    /// `None` for a bucket for each value.
+    /// `None` for a bucket for each value, or cell.
     steps: Option<Steps>,
+    cells: Option<grid::Asked>,
     descending: bool,
     missing: Option<Missing>,
 }
@@ -67,9 +69,13 @@ impl Sorted {
                 Some(Steps::Numbers { interval, offset: 0.0 })
             }
             "date_histogram" => Some(Steps::of_dates(&options, options.text("time_zone")?)?),
-            "geotile_grid" => return Err(not_yet("[geotile_grid] in a composite aggregation")),
+            "geotile_grid" => None,
             other => return Err(unparsable(format!("invalid source type: {other}"))),
         };
+        let cells = (kind == "geotile_grid").then(|| grid::Asked::parse(&kind, &options)).transpose()?;
+        if cells.is_some() && options.get("script").is_some() {
+            return Err(not_yet("[script] of [geotile_grid] in a composite aggregation"));
+        }
         let dates = kind == "date_histogram";
         let text = |key| Ok::<_, Error>(options.text(key)?.map(str::to_owned));
         let source = Source {
@@ -106,11 +112,12 @@ impl Sorted {
             (true, place) => Some(place.unwrap_or(Missing::First)),
         };
         options.done()?;
-        Ok(Self { name, source, steps, descending, missing })
+        Ok(Self { name, source, steps, cells, descending, missing })
     }
 
     fn bind(&self, binding: &Binding<'_>) -> Result<Values> {
         let (accepts, agg) = match self.steps {
+            None if self.cells.is_some() => (Accepts::Points, "geotile_grid"),
             None => (Accepts::Anything, "terms"),
             Some(Steps::Numbers { .. }) => (Accepts::Numbers, "histogram"),
             Some(Steps::Dates(_)) => (Accepts::Dates, "date_histogram"),
@@ -144,6 +151,9 @@ impl Sorted {
                     self.name
                 ))),
             };
+        }
+        if let Some(cells) = &self.cells {
+            return cells.place(&java_text(value), self.descending);
         }
         let date = match (&values.format, value) {
             (Format::Date(_), Value::String(_)) => {
@@ -212,6 +222,9 @@ impl Sorted {
     /// How a key is written. What cannot be read again would not do to go on
     /// from there.
     fn show(&self, key: Key, shape: &Shape) -> Result<Value> {
+        if let (Some(asked), Key::Unsigned(number)) = (&self.cells, &key) {
+            return Ok(asked.cells.name(*number).into());
+        }
         let key = match &self.steps {
             Some(steps) => steps.start(key),
             None => key,
@@ -326,13 +339,17 @@ impl Aggregation for Composite {
                 Some(keys)
             }
         };
-        let sources = self.sources.iter().zip(fields).map(|(source, values)| BoundSource {
-            values,
-            steps: source.steps.clone(),
-            descending: source.descending,
-            missing: source.missing,
-        });
-        Ok(Box::new(BoundComposite { sources: sources.collect(), size: self.size, after }))
+        let bound = |(source, values): (&Sorted, Values)| {
+            Ok(BoundSource {
+                values,
+                steps: source.steps.clone(),
+                cells: source.cells.as_ref().map(grid::Asked::bind).transpose()?,
+                descending: source.descending,
+                missing: source.missing,
+            })
+        };
+        let sources = self.sources.iter().zip(fields).map(bound).collect::<Result<_>>()?;
+        Ok(Box::new(BoundComposite { sources, size: self.size, after }))
     }
 
     fn merge(&self, mut parts: Vec<Partial>, subs: &Level) -> Result<Partial> {
@@ -394,6 +411,7 @@ fn incompatible(name: &str, at: usize, error: Error) -> Error {
 struct BoundSource {
     values: Values,
     steps: Option<Steps>,
+    cells: Option<Gridded>,
     descending: bool,
     missing: Option<Missing>,
 }
@@ -411,7 +429,10 @@ impl Bound for BoundComposite {
 
     fn collector(&self, segment: &Segment<'_>, mut subs: Subs) -> Result<Box<dyn Collector>> {
         let part = |source: &BoundSource| -> Result<Part> {
-            let column = source.values.open(segment)?;
+            let column = match source.cells {
+                Some(cells) => cells.inside(&source.values, segment)?,
+                None => source.values.open(segment)?,
+            };
             let part = match &source.steps {
                 None => Part::values(column),
                 Some(steps) => {

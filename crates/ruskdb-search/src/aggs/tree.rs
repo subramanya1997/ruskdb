@@ -365,7 +365,7 @@ fn parse_one(
 }
 
 fn unknown(kind: &str) -> ruskdb_common::Error {
-    let hint = match closest(kind, super::registry::KINDS.iter().copied()) {
+    let hint = match closest(kind, super::registry::KINDS.iter().map(|(known, _)| *known)) {
         Some(meant) => format!(" did you mean [{meant}]?"),
         None => String::new(),
     };
@@ -395,15 +395,21 @@ impl Level {
         self.aggs
             .iter()
             .map(|agg| {
-                let context = agg.what.context(binding)?;
-                let inside = Binding { ctx: context.as_ref().unwrap_or(binding.ctx), ..*binding };
-                Ok(BoundAgg {
-                    number: agg.number,
-                    global: agg.what.is_global(),
-                    level,
-                    what: agg.what.bind(binding, agg)?,
-                    subs: agg.subs.bind(&inside)?,
-                })
+                let bind = || {
+                    let context = agg.what.context(binding)?;
+                    let inside = Binding { ctx: context.as_ref().unwrap_or(binding.ctx), ..*binding };
+                    Ok(BoundAgg {
+                        number: agg.number,
+                        global: agg.what.is_global(),
+                        level,
+                        what: agg.what.bind(binding, agg)?,
+                        subs: agg.subs.bind(&inside)?,
+                    })
+                };
+                match binding.meters {
+                    Some(meters) => meters.binding(agg.number, bind),
+                    None => bind(),
+                }
             })
             .collect()
     }

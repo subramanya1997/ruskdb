@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::ops::ControlFlow;
 
-use ruskdb_common::{DOC_COUNT, Kind, MODE_FIELD, Result, glob};
+use ruskdb_common::{DOC_COUNT, Kind, MODE_FIELD, Result, glob, java_text};
 use ruskdb_split::{MappedField, Scalar, base64_text, ip_text};
 use serde_json::{Map, Value};
 
@@ -197,7 +197,12 @@ impl FieldPlan {
                     continue;
                 }
                 let is_point = field.kind == Kind::GeoPoint;
-                match field.taken(value) {
+                // Sub-fields of a point have its geohash, but show what was given.
+                let of_point =
+                    || mapper.mapped(&field.source).is_some_and(|from| from.kind == Kind::GeoPoint);
+                let text = (field.sub_field && !is_point && value.is_object() && of_point())
+                    .then(|| Value::String(java_text(value)));
+                match field.taken(text.as_ref().unwrap_or(value)) {
                     // Of points nothing is told but what was given and read.
                     _ if is_point && value.is_null() => {}
                     Err(_) if is_point => {}

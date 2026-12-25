@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use crate::api::vectors::Elements;
+use crate::api::vectors::{Elements, Own};
 use crate::elastic::{Bytes, GeoPoint, IpAddress, Vector};
 use crate::error::{Refusal, Result, illegal_argument, illegal_state, throw};
 use crate::ir::Program;
@@ -133,6 +133,8 @@ pub struct Values {
     doubles: Vec<f64>,
     points: Vec<(f64, f64)>,
     vector: Vec<f32>,
+    /// How long it is, if the numbers do not say it exactly.
+    length: Option<f32>,
     /// Strings and binary values, one after the other, and where each ends.
     bytes: Vec<u8>,
     ends: Vec<usize>,
@@ -169,9 +171,11 @@ impl Values {
         self.longs.sort_unstable();
     }
 
-    /// The numbers of the vector. A document has at most one.
-    pub fn push_vector(&mut self, value: &[f32]) {
+    /// The numbers of the vector, and how long it is if they are rounded and
+    /// that is known better. A document has at most one.
+    pub fn push_vector(&mut self, value: &[f32], length: Option<f32>) {
         self.vector.extend_from_slice(value);
+        self.length = length;
     }
 
     pub fn clear(&mut self) {
@@ -179,6 +183,7 @@ impl Values {
         self.doubles.clear();
         self.points.clear();
         self.vector.clear();
+        self.length = None;
         self.bytes.clear();
         self.ends.clear();
     }
@@ -288,8 +293,13 @@ impl DocField {
             }
             FieldKind::DenseVector | FieldKind::ByteVector | FieldKind::BitVector => {
                 let elements = Elements::of(self.kind);
-                (at == 0 && !values.vector.is_empty())
-                    .then(|| Value::obj(Vector { numbers: values.vector.as_slice().into(), elements }))?
+                (at == 0 && !values.vector.is_empty()).then(|| {
+                    Value::obj(Vector {
+                        numbers: values.vector.as_slice().into(),
+                        elements,
+                        length: values.length,
+                    })
+                })?
             }
             _ => return None,
         })
@@ -329,12 +339,12 @@ impl DocField {
     }
 
     /// Reads the vector, or fails if the document has none.
-    pub fn with_vector<T>(&self, read: impl FnOnce(&[f32]) -> T) -> Result<T> {
+    pub fn with_vector<T>(&self, read: impl FnOnce(Own<'_>) -> T) -> Result<T> {
         let values = self.values.borrow();
         if values.vector.is_empty() {
             return Err(no_vector());
         }
-        Ok(read(&values.vector))
+        Ok(read(Own { numbers: &values.vector, elements: Elements::of(self.kind), length: values.length }))
     }
 
     pub fn with_numbers<T>(&self, read: impl FnOnce(Numbers) -> T) -> T {

@@ -289,8 +289,10 @@ struct Next {
     /// latitudes of the area.
     seen: usize,
     level: usize,
-    /// Points of the stretch.
+    /// Points of the stretch, and where those of them are that are on the
+    /// latitudes of the area.
     held: Vec<i64>,
+    near: Vec<u32>,
 }
 
 impl Next {
@@ -304,6 +306,7 @@ impl Next {
             seen: 0,
             level: 0,
             held: Vec::new(),
+            near: Vec::new(),
         }
     }
 
@@ -325,23 +328,30 @@ impl Next {
             self.sieve = Some(Sieve::new(area.clone()));
         }
         let rows = column.index.docid_range_to_rowids(from..self.next);
-        let Self { docs, held, sieve, .. } = self;
-        let has = |held: i64| sieve.as_ref().map_or_else(|| area.has(held), |sieve| sieve.has(held));
+        let Self { docs, near, held, sieve, .. } = self;
         self.at = 0;
         docs.clear();
-        if sieve.is_some() && self.level * 3 > self.seen {
+        if let Some(sieve) = sieve
+            && self.level * 3 > self.seen
+        {
             held.resize(rows.len(), 0);
             column.values.get_range(rows.start.into(), held);
-            docs.extend(rows.zip(&*held).filter(|(_, held)| has(**held)).map(|(row, _)| row));
+            sieve.sift(rows, held, docs);
         } else {
             // To compare all with two numbers is faster than to read them.
+            near.clear();
             self.seen += rows.len();
-            column.values.get_row_ids_for_value_range(area.latitudes(), rows, docs);
-            self.level += docs.len();
-            held.resize(docs.len(), 0);
-            column.values.get_vals(docs, held);
-            let mut points = held.iter();
-            docs.retain(|_| points.next().is_some_and(|held| has(*held)));
+            column.values.get_row_ids_for_value_range(area.latitudes(), rows, near);
+            self.level += near.len();
+            held.resize(near.len(), 0);
+            column.values.get_vals(near, held);
+            let near = near.iter().copied();
+            match sieve {
+                Some(sieve) => sieve.sift(near, held, docs),
+                None => {
+                    docs.extend(near.zip(&*held).filter(|(_, held)| area.has(**held)).map(|(row, _)| row))
+                }
+            }
         }
         column.index.select_batch_in_place(from, &mut self.docs);
         self.docs.dedup();
