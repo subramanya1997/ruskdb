@@ -212,7 +212,7 @@ impl WriteField {
     fn docs(&self, vm: &mut Vm) -> Result<Rc<List>> {
         let list = match self.value(vm)? {
             Some(Value::List(list)) => return Ok(list),
-            None | Some(Value::Null) => List::new(ListKind::ArrayList, Vec::new()),
+            None => List::new(ListKind::ArrayList, Vec::new()),
             Some(one @ Value::Map(_)) => List::new(ListKind::ArrayList, vec![one]),
             Some(other) => {
                 return Err(illegal_state(format!(
@@ -227,8 +227,14 @@ impl WriteField {
         Ok(list)
     }
 
-    /// The object at a position, with new ones up to there.
+    /// The object at a position, with new ones up to there. The first one of
+    /// a field that is not there yet stands without a list.
     fn doc(&self, vm: &mut Vm, at: Option<i32>) -> Result {
+        if at.unwrap_or(0) == 0 && self.value(vm)?.is_none() {
+            let doc = Value::Map(Map::new(MapKind::Hash));
+            self.set(vm, doc.clone())?;
+            return Ok(doc);
+        }
         let list = self.docs(vm)?;
         let at = at.unwrap_or(list.len() as i32);
         let Ok(place) = usize::try_from(at) else {
@@ -439,9 +445,6 @@ fn install_nested(b: &mut Builder) {
                 return field.remove(vm).map(|_| Value::Null);
             };
             filter(vm, &list, |_, item| Ok(!item.same(doc)))?;
-            if list.len() == 0 {
-                field.remove(vm)?;
-            }
             Ok(Value::Null)
         });
 }

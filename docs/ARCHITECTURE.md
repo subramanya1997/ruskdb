@@ -424,6 +424,11 @@ searchable. Commits are pipelined (the indexer fills the next batch while
 earlier ones upload) with a bound on how many are in flight, which is the
 backpressure. The cost is ack latency of about one commit interval.
 
+Nothing of a split has to survive a crash before it is uploaded. Its files
+are therefore held in memory while they are small, together up to 8 MB, and
+only larger ones go to the scratch directory, without being synced: a disk
+that is busy or slow to sync does not hold up small batches.
+
 The write-ahead log (milestone 6) changes more than ack latency. Following
 turbopuffer and Elasticsearch serverless, queries will read the unindexed
 log tail directly, so freshness no longer depends on how often splits are
@@ -456,6 +461,27 @@ takes the splits there are when it is called, so it ends even while documents
 keep arriving. The checksums of the inputs are verified before anything is
 merged, since the inputs are removed after. Retention is a manifest edit
 followed by deferred object deletion.
+
+### Field types
+
+A field costs what its type needs and what its mapping asks for, no more: an
+index that uses none of the types below has the same fields and files as if
+they did not exist.
+
+- `binary`: base64 text, read only if `doc_values` or `store` is asked for.
+  With `doc_values` the bytes are a column, for `exists` and
+  `docvalue_fields`. It cannot be searched, nor sorted by.
+- `match_only_text`: words with their positions, but not how long each text is.
+  Every match of a clause scores 1. Unlike Elasticsearch, which reads the
+  source again to check a phrase, positions are kept.
+- `search_as_you_type`: one field with the words of the text. Its sub-fields
+  `_2gram`, `_3gram` and `_index_prefix` are not indexed: words side by side
+  are found by their positions, and a word that was only begun by its range of
+  the dictionary, of which the first 4096 words are taken.
+- `token_count`: the number of words, as a column of integers.
+- `text` with `doc_values`: the words in the index and the whole text in a
+  column, to sort and to group by. Without `index`, terms and patterns are
+  compared with the whole text.
 
 ### Text analysis and synonyms
 
@@ -640,15 +666,20 @@ traffic it unlocks:
 - Stored scripts: `_scripts`, `_script_context`, `_script_language`.
 - Search: `match`, `match_phrase`, `term`, `terms`, `range`, `bool`,
   `query_string`, `exists`; `from`/`size`, `sort`, `search_after`.
-- Aggregations: `terms`, `date_histogram`, `histogram`, `range`, metrics,
-  percentiles (Tantivy's aggregation engine already speaks this JSON).
+- Aggregations by an engine of our own (`ruskdb-search/src/aggs`): buckets of
+  terms, histograms, ranges, filters; metrics, percentiles, `top_hits`; and
+  pipeline aggregations over their results. It is bound to the mapping of each
+  index, reads columns a block at a time, and joins what segments, splits and
+  indexes find before anything is cut off or computed from it.
+- `suggest` with `term` and `phrase`; `profile`.
 - `_count`, `_msearch`.
 - `_stats`, `_segments`, `_cat`, `_cluster`, `_nodes`.
 - Analysis: custom analyzers in index settings, `_analyze`, `_synonyms`.
 - Vectors: `dense_vector` mapping, `knn` search, `rrf` and linear fusion.
 
-Full compatibility is not a goal. Parent/child joins, percolators and
-cross-cluster features are out of scope.
+The goal is to stand in for Elasticsearch, and the measure is how many of its
+own REST tests pass (`scripts/es-conformance.py`). What has no equivalent here
+stays out: moving shards between nodes, and searches across clusters.
 
 ## Workspace layout
 

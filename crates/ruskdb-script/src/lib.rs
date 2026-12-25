@@ -6,6 +6,8 @@
 //! the documents of a segment with a [`Host`], and runs it once per document:
 //!
 //! ```
+//! use std::rc::Rc;
+//!
 //! use ruskdb_script::{Column, Context, FieldKind, Host, Lang, Values, compile};
 //!
 //! /// Documents with one number each, in the field `views`.
@@ -24,9 +26,8 @@
 //!
 //! let source = "_score * Math.log10(params.base + doc['views'].value)";
 //! let script = compile(source, Lang::Painless, Context::Score)?;
-//! let segment = Segment(vec![90, 990]);
 //! let mut env = script.env(&serde_json::json!({ "base": 10 }));
-//! env.bind(&segment);
+//! env.bind(Rc::new(Segment(vec![90, 990])));
 //! let mut scores = Vec::new();
 //! for doc in 0..2 {
 //!     env.set_doc(doc);

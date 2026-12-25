@@ -6,7 +6,8 @@
 
 use std::collections::HashMap;
 
-use ruskdb_common::{Error, FieldType, Result};
+use ruskdb_common::{Error, FieldType, Kind, Result};
+use ruskdb_split::MappedField;
 use serde_json::{Map, Value};
 
 use crate::fetch::Document;
@@ -264,6 +265,8 @@ fn collect(builder: &QueryBuilder, dsl: &Value, wanted: &mut HashMap<String, Vec
         Some(Value::Null) | None => {}
         Some(single) => collect(builder, single, wanted),
     };
+    let by_beginnings =
+        kind == "match_bool_prefix" || body.get("type").and_then(Value::as_str) == Some("bool_prefix");
     // The words of `text` on `name`; the last is a prefix when `prefix_last`.
     let mut words = |name: &str, text: &Value, fuzziness: Fuzziness, prefix_last: bool| {
         let Ok(text) = scalar_text(text) else { return };
@@ -273,8 +276,13 @@ fn collect(builder: &QueryBuilder, dsl: &Value, wanted: &mut HashMap<String, Vec
             list.push(Matcher::Exact(text));
             return;
         }
-        let tokens = builder.tokens(name, &text);
+        let mut tokens = builder.tokens(name, &text);
         let last = tokens.len().saturating_sub(1);
+        // There, what was only begun is looked for in a field of its own.
+        let has_own = |field: &MappedField| field.kind == Kind::SearchAsYouType;
+        if by_beginnings && builder.mapper().mapped(name).is_some_and(has_own) {
+            tokens.truncate(last);
+        }
         // A field analyzed into prefixes matches words that start as typed.
         let prefixes =
             matches!(builder.mapper().index_expansion(name), Some(ruskdb_analysis::Expansion::Prefix { .. }));

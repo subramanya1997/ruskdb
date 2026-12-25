@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use ruskdb_analysis::{Analyzer, Expansion, Piece};
-use ruskdb_common::{Error, FieldType, Problem, Result};
+use ruskdb_common::{Error, FieldType, Part, Problem, Result};
 use serde_json::Value;
 use tantivy::Term;
 use tantivy::query::{
@@ -15,6 +15,7 @@ use tantivy::schema::{Field, IndexRecordOption};
 use super::Building;
 use super::automaton::{prefixes, states_of};
 use super::constant::ConstantQuery;
+use super::kinds::is_searched_by_default;
 use super::options::{
     Fuzziness, Minimum, Options, conjunction, failed_to_create, field_clause, illegal, not_yet, scalar_text,
     token, unfit, unreadable,
@@ -183,13 +184,16 @@ impl Building<'_> {
 
     fn match_words(&self, name: &str, value: &Value, matching: &Matching<'_>) -> Result<Box<dyn Query>> {
         let (field, field_type) = self.index.field(name)?;
+        self.searchable(name, if matching.prefix_last { "match_bool_prefix" } else { "match" })?;
         if field_type == FieldType::Text {
             return self.match_text(name, field, value, matching);
         }
         // Everything else is one value, unless the clause brings its own
         // idea of what a word is.
+        let splits = self.index.mapper.mapped(name).is_some_and(|field| field.splits_queries);
         let words = match &matching.analyzer {
             Some(analyzer) => analyzer.words(&scalar_text(value)?).into_iter().map(|t| t.text).collect(),
+            None if splits => scalar_text(value)?.split_whitespace().map(str::to_string).collect(),
             None => Vec::new(),
         };
         let one = |value: &Value| -> Result<Box<dyn Query>> {
@@ -214,7 +218,7 @@ impl Building<'_> {
                 _ => self.exact(name, value),
             }
         };
-        if matching.analyzer.is_none() {
+        if matching.analyzer.is_none() && !splits {
             return one(value);
         }
         let each: Result<Vec<_>> = words.into_iter().map(|word: String| one(&Value::String(word))).collect();
@@ -275,6 +279,20 @@ impl Building<'_> {
             Some(analyzer) => analyzer.expansion(),
             None => self.index.mapper.search_expansion(name),
         };
+        if let Some(Part::Shingles(size)) = self.index.part(name) {
+            if matching.fuzziness != Fuzziness::Exact {
+                return Err(not_yet(format!("[fuzziness] on the field [{name}]")));
+            }
+            return self.match_shingles(name, &steps, size, matching.prefix_last, occur);
+        }
+        // Words have to be the whole value where only that is known.
+        if !self.index.is_old() && !self.index.in_dictionary(name)? {
+            let words = steps.iter().flatten().filter_map(|piece| match piece {
+                Piece::Word { text, .. } => Some(self.exact(name, &text.as_str().into())),
+                Piece::Any { .. } => None,
+            });
+            return self.together(words.collect::<Result<_>>()?, matching);
+        }
         // Indexed as phrases only: the typed words count only side by side.
         if let Some(Expansion::Shingle { min, max, unigrams: false }) = index_expansion {
             let wanted = match search_expansion {
@@ -383,6 +401,7 @@ impl Building<'_> {
                     }
                 }
             })
+            .map(|clause| self.index.scored(name, clause))
             .collect();
         let nothing = clauses.is_empty();
         let query = self.together(clauses, matching)?;
@@ -427,6 +446,7 @@ impl Building<'_> {
         all_if_empty: bool,
     ) -> Result<Box<dyn Query>> {
         let (field, field_type) = self.index.field(name)?;
+        self.searchable(name, "match_phrase")?;
         if field_type != FieldType::Text {
             return self.exact(name, value);
         }
@@ -457,6 +477,19 @@ impl Building<'_> {
         name: &str,
         field: Field,
         value: &Value,
+        how: (u32, Option<usize>),
+        analyzer: Option<&Analyzer>,
+        all_if_empty: bool,
+    ) -> Result<Box<dyn Query>> {
+        let phrase = self.words_in_order(name, field, value, how, analyzer, all_if_empty)?;
+        Ok(self.index.scored(name, phrase))
+    }
+
+    fn words_in_order(
+        &self,
+        name: &str,
+        field: Field,
+        value: &Value,
         (slop, begun): (u32, Option<usize>),
         analyzer: Option<&Analyzer>,
         all_if_empty: bool,
@@ -464,6 +497,14 @@ impl Building<'_> {
         let analyzer = analyzer.or(self.index.mapper.quote_analyzer(name));
         let pieces = self.pieces_of(name, &scalar_text(value)?, analyzer);
         let typed = self.typed(field, pieces.clone(), begun, false)?;
+        match self.index.part(name) {
+            Some(Part::Shingles(size)) if typed.len() < size => return Ok(Box::new(EmptyQuery)),
+            Some(Part::Beginnings(_)) => {
+                let why = format!("field:[{name}] {NO_POSITIONS}; cannot run PhraseQuery");
+                return Err(failed_to_create(why));
+            }
+            _ => {}
+        }
         let plain = typed.iter().all(|step| step.length == 1 && step.ways.len() == 1);
         if (typed.len() > 1 || !plain) && !self.index.has_positions(field) {
             let several = |step: &Typed| {
@@ -506,7 +547,7 @@ impl Building<'_> {
     }
 
     /// Words that stand in these places.
-    fn placed(&self, field: Field, mut words: Way, slop: u32) -> Box<dyn Query> {
+    pub(super) fn placed(&self, field: Field, mut words: Way, slop: u32) -> Box<dyn Query> {
         if words.len() == 1 {
             return match words.remove(0).1 {
                 Wanted::These(terms) if terms.len() > 1 => Box::new(SameWordQuery::new(terms)),
@@ -755,8 +796,8 @@ impl Building<'_> {
             return self.index.expand_fields(None);
         }
         // Flags are left out: any word would have to be read as one.
-        let fields = self.index.mapper.fields().filter(|(_, kind, _)| *kind != FieldType::Boolean);
-        Ok(fields.map(|(name, ..)| (name.to_string(), 1.0)).collect())
+        let fields = self.index.mapper.all().iter().filter(|field| is_searched_by_default(field));
+        Ok(fields.map(|field| (field.name.clone(), 1.0)).collect())
     }
 
     pub(super) fn query_string(&self, body: &Value) -> Result<Box<dyn Query>> {
@@ -866,7 +907,12 @@ fn step_text(piece: &Piece) -> &str {
 /// Phrases of `min` to `max` adjacent typed words, for analyzers that make
 /// them. The index holds words and positions, so a phrase token is found as
 /// those words side by side.
-fn side_by_side(steps: &[Vec<Piece>], field: Field, min: usize, max: usize) -> Vec<Box<dyn Query>> {
+pub(super) fn side_by_side(
+    steps: &[Vec<Piece>],
+    field: Field,
+    min: usize,
+    max: usize,
+) -> Vec<Box<dyn Query>> {
     let mut out: Vec<Box<dyn Query>> = Vec::new();
     let mut run: Vec<(usize, &str)> = Vec::new();
     let mut flush = |run: &mut Vec<(usize, &str)>| {

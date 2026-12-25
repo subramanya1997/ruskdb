@@ -148,7 +148,7 @@ impl Asked {
     pub fn compile(&self, stored: &StoredScripts, context: Context) -> Result<Script, Problem> {
         let (kind, shown_as, script) = match &self.script {
             Which::Inline(script) => ("inline", &script.source, script),
-            Which::Stored(id) => ("stored", id, find(id, stored)?),
+            Which::Stored(id) => ("stored", id, stored.find(id)?),
         };
         let ScriptSource { lang, source, options } = script;
         let failed = |why: String| {
@@ -183,14 +183,6 @@ fn painless() -> ScriptSource {
     ScriptSource { lang: Lang::Painless.name().into(), ..ScriptSource::default() }
 }
 
-fn find<'a>(id: &str, stored: &'a StoredScripts) -> Result<&'a ScriptSource, Problem> {
-    let missing = || {
-        let reason = format!("unable to find script [{id}] in cluster state");
-        Problem::new(404, "resource_not_found_exception", reason)
-    };
-    stored.scripts.get(id).ok_or_else(missing)
-}
-
 /// Says that a language is not for a context.
 fn unfit(lang: &str, context: &str) -> String {
     let what = if lang == TEMPLATES { "context" } else { "script context" };
@@ -218,6 +210,10 @@ pub fn check_stored(id: &str, script: &ScriptSource, context: &str) -> Result<()
     let known = Context::named(context);
     if !for_templates && known.is_none() {
         return Err(failed(format!("Unknown context [{context}]")));
+    }
+    // Runtime fields have to go on working whatever becomes of a script.
+    if context.ends_with("_field") {
+        return Err(failed(format!("cannot store a script for context [{context}]")));
     }
     match (Lang::named(lang), known) {
         (None, _) if lang == TEMPLATES && for_templates => {
@@ -336,6 +332,7 @@ mod tests {
         for (lang, source, context, why) in [
             ("painless", "1", "nothing", "Unknown context [nothing]"),
             ("painless", "1 +", "score", "compile error"),
+            ("painless", "emit(1)", "long_field", "cannot store a script for context [long_field]"),
             (
                 "expression",
                 "1",

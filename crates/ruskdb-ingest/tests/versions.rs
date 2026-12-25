@@ -4,13 +4,15 @@
 mod common;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Duration;
 
 use common::merge;
 use ruskdb_common::{CURRENT_FORMAT, IndexConfig};
 use ruskdb_ingest::{
-    Action, Condition, DocInput, ItemResult, Outcome, PRIMARY_TERM, Update, Upsert, collect_garbage,
+    Action, Condition, DocInput, ItemResult, Outcome, PRIMARY_TERM, Scripted, Update, Upsert, collect_garbage,
 };
+use ruskdb_script::Asked;
 use ruskdb_search::About;
 use ruskdb_testkit::TestCluster;
 use serde_json::json;
@@ -175,6 +177,17 @@ async fn routing_stays_with_the_document() {
     let south = |input| DocInput { routing: Some("south".into()), ..input };
     run(&cluster, vec![south(update("a", 3)), south(update("b", 3))]).await;
     assert_eq!(routing().await, [Some("south".into()), Some("south".into()), None]);
+    // A script leaves it as it is, and takes that of the request if there is none.
+    let scripted = |id| {
+        let script = Asked::read(&json!("ctx._source.n = ctx._routing == 'south' ? 4 : 5")).unwrap();
+        let script = Some(Scripted { script, stored: Arc::default(), on_insert: false });
+        let input = DocInput { raw: "{}".into(), ..update(id, 0) };
+        DocInput { action: Action::Update(Update { script, ..Default::default() }), ..input }
+    };
+    run(&cluster, vec![routed(scripted("a")), routed(scripted("c"))]).await;
+    assert_eq!(routing().await, [Some("south".into()), Some("south".into()), Some("north".into())]);
+    let seen = all(&cluster, &["a", "c"]).await.into_values().map(|(n, _)| n);
+    assert_eq!(seen.collect::<Vec<_>>(), [4, 5]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

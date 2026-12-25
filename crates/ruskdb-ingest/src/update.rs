@@ -591,8 +591,8 @@ fn what_next(
     };
     match &update.script {
         Some(script) if now.is_some() || script.on_insert => {
-            let routing = step.inputs[step.input].routing.as_deref();
-            let known = now.map(|now| (now.version, routing.or(now.routing.as_deref())));
+            let known =
+                now.map(|now| (now.version, routing_after(update, &step.inputs[step.input], Some(now))));
             let subject = Subject { index: context.index, id, source, known };
             Ok(match context.limits.script_time.charge(step.waiter, || script.run(&subject))? {
                 Verdict::Write(raw) => Next::Written(raw, outcome),
@@ -606,6 +606,16 @@ fn what_next(
             (merged, _) => Ok(Next::Written(merged, outcome)),
         },
         _ => Ok(Next::Written(source.to_string(), outcome)),
+    }
+}
+
+/// The routing value of a document once it is updated. A script leaves it the
+/// one it has, whatever the request says, and changes do not.
+fn routing_after<'a>(update: &Update, input: &'a DocInput, now: Option<&'a Now<'_>>) -> Option<&'a str> {
+    let (asked, held) = (input.routing.as_deref(), now.and_then(|now| now.routing.as_deref()));
+    match update.script {
+        Some(_) => held.or(asked),
+        None => asked.or(held),
     }
 }
 
@@ -716,8 +726,7 @@ fn work_out(
                     Next::Written(raw, outcome) => {
                         built = Some(build(&raw)?);
                         touched = true;
-                        let former = now.take().and_then(|now| now.routing);
-                        let routing = input.routing.clone().or(former);
+                        let routing = routing_after(update, input, now.as_ref()).map(str::to_owned);
                         now = Some(Now { raw: Cow::Owned(raw), version, seq_no, routing });
                         Ok(outcome)
                     }

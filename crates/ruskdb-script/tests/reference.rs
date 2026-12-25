@@ -6,6 +6,7 @@
 
 mod common;
 
+use std::rc::Rc;
 use std::sync::LazyLock;
 
 use common::{Segment, file, lines};
@@ -111,7 +112,7 @@ fn context(case: &Json, default: Context) -> Context {
 #[test]
 fn painless() {
     let common = file("common.json");
-    let segment = Segment::new(&common["mapping"], &common["document"]);
+    let segment = Rc::new(Segment::new(&common["mapping"], &common["document"]));
     check("painless.jsonl", |case| {
         let context = context(case, Context::PainlessTest);
         let params = case.get("params").unwrap_or(&common["params"]);
@@ -120,11 +121,11 @@ fn painless() {
     });
 }
 
-fn run_painless(script: &Script, params: &Json, segment: &Segment) -> Result<Json, Box<ScriptError>> {
+fn run_painless(script: &Script, params: &Json, segment: &Rc<Segment>) -> Result<Json, Box<ScriptError>> {
     let mut env = script.env(params);
     env.name_field(script.context().name());
     if script.context() != Context::PainlessTest {
-        env.bind(segment);
+        env.bind(segment.clone());
         env.set_doc(0);
         env.set_score(2.5);
     }
@@ -168,12 +169,12 @@ fn run_painless(script: &Script, params: &Json, segment: &Segment) -> Result<Jso
 #[test]
 fn expressions() {
     let common = file("common.json");
-    let segment = Segment::new(&common["mapping"], &common["document"]);
+    let segment = Rc::new(Segment::new(&common["mapping"], &common["document"]));
     check("expressions.jsonl", |case| {
         let run = || {
             let script = compile(source(case), Lang::Expression, context(case, Context::Field))?;
             let mut env = script.env(&case["params"]);
-            env.bind(&segment);
+            env.bind(segment.clone());
             env.link()?;
             env.set_doc(0);
             Ok(number(env.run_double()?))
