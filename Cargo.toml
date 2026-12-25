@@ -23,6 +23,7 @@ ruskdb-testkit = { path = "crates/ruskdb-testkit" }
 ruskdb-server = { path = "crates/ruskdb-server" }
 
 anyhow = "1"
+base64 = "0.22"
 axum = "0.8"
 clap = { version = "4", features = ["derive", "env"] }
 moka = { version = "0.12", features = ["sync", "future"] }
@@ -50,7 +51,6 @@ jiff = { version = "0.2", default-features = false, features = ["std", "tzdb-bun
 rayon = "1"
 sha2 = "0.10"
 hmac = "0.12"
-base64 = "0.22"
 zstd = { version = "0.14", default-features = false }
 rand = "0.9"
 time = { version = "0.3", features = ["parsing", "formatting"] }

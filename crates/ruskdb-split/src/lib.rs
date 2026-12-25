@@ -33,7 +33,7 @@ pub use numbers::{
 };
 pub use scratch::ScratchDirectory;
 pub use tokens::TokenCounts;
-pub use values::{Reading, Scalar, ip_text, parse_ip};
+pub use values::{Reading, Scalar, base64_text, ip_text, parse_ip, to_half};
 pub use vectors::{
     DocIds, DocVector, FieldVectors, Magnitudes, Part, SegmentVectors, VectorField, VectorSpool,
     join_vectors, token,

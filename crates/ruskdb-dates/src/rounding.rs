@@ -103,6 +103,17 @@ impl Rounding {
         Ok(Rounding { interval, zone, offset })
     }
 
+    /// How long every bucket is, if they are all the same.
+    pub fn even(&self) -> Option<i64> {
+        match self.interval {
+            Interval::Fixed(length) | Interval::Clock(length) => Some(length),
+            Interval::Day => Some(DAY_MILLIS),
+            Interval::Week => Some(7 * DAY_MILLIS),
+            Interval::Months(_) => None,
+        }
+        .filter(|_| self.zone.is_fixed())
+    }
+
     /// The start of the bucket that `millis` is in.
     #[inline]
     pub fn round(&self, millis: i64) -> i64 {

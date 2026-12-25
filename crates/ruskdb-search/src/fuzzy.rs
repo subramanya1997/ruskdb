@@ -37,7 +37,7 @@ const REST_OF_PREFIX_SCORE: f32 = 0.1;
 const MAX_CANDIDATES: usize = 200_000;
 
 type SegmentWord = (SegmentId, Field, String, Reach);
-type Words = Vec<Word>;
+pub(crate) type Words = Vec<Word>;
 
 /// Which words stand in for a typed one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -64,10 +64,10 @@ impl Reach {
 }
 
 /// An indexed word near a typed one.
-struct Word {
-    text: String,
-    edits: usize,
-    doc_freq: u64,
+pub(crate) struct Word {
+    pub text: String,
+    pub edits: usize,
+    pub doc_freq: u64,
 }
 
 /// The closest indexed words to a typed word, per segment.
@@ -113,7 +113,7 @@ impl ScoredFuzzyQuery {
     /// The closest and most common words of one segment within reach, each
     /// with its number of edits and of documents. The rest can never be
     /// among the expansions.
-    fn closest(&self, segment: &SegmentReader, typed: &str) -> tantivy::Result<Words> {
+    pub(crate) fn closest(&self, segment: &SegmentReader, typed: &str) -> tantivy::Result<Words> {
         let field = self.term.field();
         let expansions = self.reach.expansions;
         if !self.reach.prefix

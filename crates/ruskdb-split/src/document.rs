@@ -244,9 +244,7 @@ impl DocMapper {
             if *count > 1 && !multi_valued.contains(&field.name) {
                 multi_valued.insert(field.name.clone());
             }
-            if let (Some(system), false, true, true) =
-                (self.system_fields(), field.fast, field.indexed, *count > 0)
-            {
+            if let (Some(system), true, true) = (self.system_fields(), field.kept, *count > 0) {
                 draft.doc.add_text(system.field_names, &field.name);
             }
         }
@@ -508,6 +506,7 @@ impl DocMapper {
     /// Adds one value to one field.
     fn add<'a>(&'a self, number: usize, value: &Value, draft: &mut Draft<'a>) -> Result<()> {
         let mapped = &self.fields[number];
+        let is_null = value.is_null();
         let value = match (value, &mapped.null_value) {
             (Value::Null, None) => return Ok(()),
             (Value::Null, Some(instead)) => instead,
@@ -515,9 +514,13 @@ impl DocMapper {
         };
         let field = mapped.field;
         let words;
-        let text = match (mapped.field_type, value) {
-            (FieldType::Text | FieldType::Keyword, Value::String(text)) => Some(text.as_str()),
-            (FieldType::Text | FieldType::Keyword, Value::Number(_) | Value::Bool(_)) => {
+        let is_text = match mapped.kind {
+            Kind::TokenCount => !is_null,
+            _ => matches!(mapped.field_type, FieldType::Text | FieldType::Keyword),
+        };
+        let text = match value {
+            Value::String(text) if is_text => Some(text.as_str()),
+            Value::Number(_) | Value::Bool(_) if is_text => {
                 let number = value.as_f64().filter(|_| value.is_f64() && self.tree.exact);
                 match number.and_then(|number| draft.written.number(number)) {
                     Some(written) => Some(written),
@@ -529,6 +532,17 @@ impl DocMapper {
             }
             _ => None,
         };
+        if let (Some(text), Kind::TokenCount) = (text, mapped.kind) {
+            let count = mapped.count(text);
+            let count = count.map_err(|why| unreadable(&mapped.name, mapped.kind, draft.id, value, why))?;
+            draft.doc.add_i64(field, count);
+            draft.counts[number] += 1;
+            return Ok(());
+        }
+        // Bytes nobody can ask for.
+        if mapped.kind == Kind::Binary && !mapped.fast && !mapped.kept && !value.is_object() {
+            return Ok(());
+        }
         if let Some(text) = text {
             // Counted the way Java does.
             if mapped.ignore_above.is_some_and(|max| text.len() > max && text.encode_utf16().count() > max) {
@@ -570,6 +584,7 @@ impl DocMapper {
             Scalar::Double(n) => draft.doc.add_f64(field, n),
             Scalar::Boolean(b) => draft.doc.add_bool(field, b),
             Scalar::Ip(ip) => draft.doc.add_ip_addr(field, ip),
+            Scalar::Binary(bytes) => draft.doc.add_bytes(field, &bytes),
             Scalar::Date(nanos) => {
                 draft.doc.add_date(field, DateTime::from_timestamp_nanos(nanos));
                 if Some(field) == self.timestamp {

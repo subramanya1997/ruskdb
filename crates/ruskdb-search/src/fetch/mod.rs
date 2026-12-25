@@ -18,6 +18,7 @@ use tantivy::{DocAddress, TantivyDocument};
 use crate::describe::with_names;
 use crate::highlight::Highlighter;
 use crate::leaf::{SplitStats, err};
+use crate::profile::{Clock, Step};
 use crate::request::{SearchRequest, SourceFilter, StoredFields};
 use crate::rescore::{self, Scoring};
 use crate::response::{About, Hit, single};
@@ -51,6 +52,8 @@ pub(crate) struct Fetcher {
     named: Vec<(String, Box<dyn Query>)>,
     named_scores: bool,
     highlighter: Option<Highlighter>,
+    /// Measures the steps, if somebody wants to know.
+    pub clock: Option<Clock>,
 }
 
 impl Fetcher {
@@ -105,7 +108,12 @@ impl Fetcher {
                 Some(spec) => Some(Highlighter::new(builder, spec, request.query.as_ref())?),
                 None => None,
             },
+            clock: request.profile.then(Clock::default),
         })
+    }
+
+    fn timed<T>(&self, step: Step, work: impl FnOnce() -> T) -> T {
+        Clock::time(self.clock.as_ref(), step, 1, work)
     }
 
     pub fn index(&self) -> &str {
@@ -130,11 +138,22 @@ impl Fetcher {
         candidate: &Candidate,
         opened: &mut Opened,
     ) -> Result<Hit> {
+        self.timed(Step::Whole, || self.read(split, numbers, candidate, opened))
+    }
+
+    fn read(
+        &self,
+        split: &SplitStats,
+        numbers: Option<&SplitNumbers>,
+        candidate: &Candidate,
+        opened: &mut Opened,
+    ) -> Result<Hit> {
         let mapper = self.ctx.builder.mapper();
         let address = candidate.doc;
         let segment = split.searcher().segment_reader(address.segment_ord);
         let doc = address.doc_id;
-        let stored: TantivyDocument = split.searcher().doc(address).map_err(read_error)?;
+        let stored: TantivyDocument =
+            self.timed(Step::Stored, || split.searcher().doc(address)).map_err(read_error)?;
         let text = |field| stored.get_first(field).and_then(|v| v.as_str()).map(str::to_owned);
         let mut hit = Hit {
             index: self.index.clone(),
@@ -178,17 +197,22 @@ impl Fetcher {
                 hit.fields.insert(name.clone(), values.into());
             }
         }
-        for column in self.columns.iter().filter(|column| !from_source.contains(&column.name)) {
-            let values = opened.show(segment, column, doc, numbers)?;
-            if !values.is_empty() {
-                hit.fields.insert(column.name.clone(), values.into());
-            }
-        }
         self.vectors.read(split.searcher(), segment, doc, opened, &mut hit.fields)?;
         if let Some(source) = hit.source.take() {
             hit.source = Some(self.vectors.spell_out(source)?);
         }
-        Ok(hit)
+        if self.columns.is_empty() {
+            return Ok(hit);
+        }
+        self.timed(Step::Columns, || {
+            for column in self.columns.iter().filter(|column| !from_source.contains(&column.name)) {
+                let values = opened.show(segment, column, doc, numbers)?;
+                if !values.is_empty() {
+                    hit.fields.insert(column.name.clone(), values.into());
+                }
+            }
+            Ok(hit)
+        })
     }
 
     /// Whether hits tell how they came about, see [`account`](Self::account).
@@ -200,6 +224,19 @@ impl Fetcher {
     /// The hits are of one split, in the order it has them: what looks for
     /// them only moves forward, and is set up once for all of them.
     pub fn account(&self, split: &SplitStats, hits: &mut [(&Candidate, &mut Hit)]) -> Result<()> {
+        let (clock, times) = (self.clock.as_ref(), hits.len());
+        Clock::time(clock, Step::Whole, times, || {
+            if !self.named.is_empty() {
+                Clock::time(clock, Step::Named, times, || self.name_clauses(split, hits))?;
+            }
+            match &self.explain {
+                Some(scoring) => Clock::time(clock, Step::Explain, times, || explain(scoring, split, hits)),
+                None => Ok(()),
+            }
+        })
+    }
+
+    fn name_clauses(&self, split: &SplitStats, hits: &mut [(&Candidate, &mut Hit)]) -> Result<()> {
         let scoring = EnableScoring::enabled_from_statistics_provider(split, split.searcher());
         let mut matched: Vec<Map<String, Value>> = vec![Map::new(); hits.len()];
         for (name, query) in &self.named {
@@ -223,14 +260,6 @@ impl Fetcher {
                 false => matched.into_iter().map(|(name, _)| Value::from(name)).collect(),
             });
         }
-        let Some(Scoring { query, passes }) = &self.explain else { return Ok(()) };
-        let weight = query.weight(scoring).map_err(err)?;
-        for (candidate, hit) in hits {
-            let segment = split.searcher().segment_reader(candidate.doc.segment_ord);
-            let first =
-                explained(&weight.explain(segment, candidate.doc.doc_id).map_err(err)?, segment.schema())?;
-            hit.explanation = Some(rescore::explain(passes, first, split, candidate)?);
-        }
         Ok(())
     }
 
@@ -243,15 +272,17 @@ impl Fetcher {
             }
             return Ok(());
         }
-        let document = Document::new(&raw);
+        let document = self.timed(Step::Source, || Document::new(&raw));
         if let Some(highlighter) = &self.highlighter {
-            hit.highlight = highlighter.highlight(&self.ctx.builder, &document)?;
+            hit.highlight =
+                self.timed(Step::Highlight, || highlighter.highlight(&self.ctx.builder, &document))?;
         }
         if self.fields.reads_source() {
-            (hit.fields, hit.ignored_values) = self.fields.read(&document, &self.ctx);
+            (hit.fields, hit.ignored_values) =
+                self.timed(Step::Fields, || self.fields.read(&document, &self.ctx));
         }
         if let (true, Some(filter)) = (self.with_source, &self.filter) {
-            hit.source = Some(filter.pick(&document.fields)?);
+            hit.source = Some(self.timed(Step::Filter, || filter.pick(&document.fields))?);
         }
         drop(document);
         if whole {
@@ -259,6 +290,23 @@ impl Fetcher {
         }
         Ok(())
     }
+}
+
+/// Fills in what the scores of hits are made of.
+fn explain(
+    Scoring { query, passes }: &Scoring,
+    split: &SplitStats,
+    hits: &mut [(&Candidate, &mut Hit)],
+) -> Result<()> {
+    let scoring = EnableScoring::enabled_from_statistics_provider(split, split.searcher());
+    let weight = query.weight(scoring).map_err(err)?;
+    for (candidate, hit) in hits {
+        let segment = split.searcher().segment_reader(candidate.doc.segment_ord);
+        let first =
+            explained(&weight.explain(segment, candidate.doc.doc_id).map_err(err)?, segment.schema())?;
+        hit.explanation = Some(rescore::explain(passes, first, split, candidate)?);
+    }
+    Ok(())
 }
 
 /// How a score came about, in Elasticsearch's shape.

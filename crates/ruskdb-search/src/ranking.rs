@@ -55,29 +55,35 @@ mod bits64 {
 }
 
 impl SortValue {
+    /// Not a number if it is none.
+    pub(crate) fn number(&self) -> f64 {
+        match self {
+            SortValue::Score(n) => f64::from(*n),
+            SortValue::Long(n) => *n as f64,
+            SortValue::Unsigned(n) => *n as f64,
+            SortValue::Double(n) => *n,
+            _ => f64::NAN,
+        }
+    }
+
     /// Ascending order. Values that cannot be compared are equal; whether
     /// there are any is checked beforehand.
     fn compare(&self, other: &Self) -> Ordering {
-        use SortValue::{Double, Ip, Long, Score, Text, Unsigned};
+        use SortValue::{Ip, Long, Text, Unsigned};
         let whole = |value: &Self| match value {
             Long(n) => Some(i128::from(*n)),
             Unsigned(n) => Some(i128::from(*n)),
             _ => None,
-        };
-        let number = |value: &Self| match value {
-            Score(n) => f64::from(*n),
-            Double(n) => *n,
-            _ => f64::NAN,
         };
         match (self, other) {
             (Text(a), Text(b)) => a.cmp(b),
             (Ip(a), Ip(b)) => a.cmp(b),
             _ => match (whole(self), whole(other)) {
                 (Some(a), Some(b)) => a.cmp(&b),
-                (Some(a), None) => whole_and_double(a, number(other)),
-                (None, Some(b)) => whole_and_double(b, number(self)).reverse(),
+                (Some(a), None) => whole_and_double(a, other.number()),
+                (None, Some(b)) => whole_and_double(b, self.number()).reverse(),
                 // Below zero comes minus zero.
-                (None, None) => number(self).total_cmp(&number(other)),
+                (None, None) => self.number().total_cmp(&other.number()),
             },
         }
     }
@@ -109,29 +115,31 @@ pub(crate) enum Held {
     Float,
     Text,
     Ip,
+    Bytes,
 }
 
 impl Held {
+    /// Of a column, if a field of this type has one.
     pub(crate) fn of(kind: Kind) -> Option<Self> {
         Some(match kind {
             Kind::Integer | Kind::Short | Kind::Byte => Held::Int,
             Kind::Float | Kind::HalfFloat => Held::Float,
             Kind::DateNanos => Held::Nanos,
             kind => match kind.field_type()? {
-                FieldType::Text => return None,
-                FieldType::Keyword => Held::Text,
+                FieldType::Text | FieldType::Keyword => Held::Text,
                 FieldType::Long => Held::Long,
                 FieldType::UnsignedLong => Held::Unsigned,
                 FieldType::Double => Held::Double,
                 FieldType::Boolean => Held::Boolean,
                 FieldType::Date => Held::Millis,
                 FieldType::Ip => Held::Ip,
+                FieldType::Binary => Held::Bytes,
             },
         })
     }
 
     pub(crate) fn is_number(self) -> bool {
-        !matches!(self, Held::Text | Held::Ip)
+        !matches!(self, Held::Text | Held::Ip | Held::Bytes)
     }
 
     /// The name for it in errors about fields that do not go together.
@@ -140,7 +148,7 @@ impl Held {
             Held::Int => "INT",
             Held::Double => "DOUBLE",
             Held::Float => "FLOAT",
-            Held::Text | Held::Ip => "STRING",
+            Held::Text | Held::Ip | Held::Bytes => "STRING",
             _ => "LONG",
         }
     }
@@ -154,7 +162,7 @@ impl Held {
             (Held::Unsigned, false) => SortValue::Unsigned(0),
             (Held::Double | Held::Float, true) => SortValue::Double(f64::INFINITY),
             (Held::Double | Held::Float, false) => SortValue::Double(f64::NEG_INFINITY),
-            (Held::Text | Held::Ip, _) => SortValue::Missing,
+            (Held::Text | Held::Ip | Held::Bytes, _) => SortValue::Missing,
             // Dates counted in nanoseconds begin in 1970.
             (Held::Nanos, false) => SortValue::Long(0),
             (_, true) => SortValue::Long(i64::MAX),
@@ -225,6 +233,13 @@ impl Key {
         Self { field: field.into(), by, descending, absent: Absent::Last, mode: None, held, format: None }
     }
 
+    /// Says which of two values comes first, which takes no mapping, and
+    /// nothing else.
+    pub(crate) fn order_of(key: &SortKey) -> Self {
+        let absent = if key.missing == Missing::First { Absent::First } else { Absent::Last };
+        Self { absent, ..Self::new(&key.field, By::Nothing, Held::Long, key.descending) }
+    }
+
     /// The best score first.
     pub(crate) fn score() -> Self {
         Self::new("_score", By::Score, Held::Float, true)
@@ -246,6 +261,13 @@ impl Key {
             Some(field) => {
                 let held = Held::of(field.kind).filter(|_| field.fast);
                 let held = held.ok_or_else(|| no_column(mapper, index, &key.field))?;
+                if held == Held::Bytes {
+                    let kind = field.kind.name();
+                    return Err(illegal(format!(
+                        "sorting by the field [{}] of type [{kind}] is not supported yet",
+                        key.field
+                    )));
+                }
                 (By::Column(held), held, field.kind)
             }
             None => match (key.field.as_str(), mapper.system_fields(), &key.unmapped_type) {
@@ -258,7 +280,7 @@ impl Key {
                     let named = Kind::parse(kind)
                         .ok_or_else(|| illegal(format!("No mapper found for type [{kind}]")))?;
                     // What cannot be sorted by has no order to put it in.
-                    let held = Held::of(named).ok_or_else(|| {
+                    let held = Held::of(named).filter(|_| named.has_column()).ok_or_else(|| {
                         illegal(format!("[unmapped_type] does not support fields of type [{kind}]"))
                     })?;
                     (By::Nothing, held, named)
@@ -340,8 +362,8 @@ impl Key {
             return Err(illegal(format!("no mapping found for `{field}` in order to collapse on")));
         };
         let held = Held::of(mapped.kind).filter(|held| {
-            !matches!(held, Held::Boolean | Held::Millis | Held::Nanos | Held::Ip)
-                && mapped.kind != Kind::Text
+            !matches!(held, Held::Boolean | Held::Millis | Held::Nanos | Held::Ip | Held::Bytes)
+                && mapped.field_type != FieldType::Text
         });
         match held {
             None => Err(illegal(format!(
@@ -585,6 +607,10 @@ pub(crate) fn is_fraction(field: &MappedField) -> Option<bool> {
 pub(crate) fn no_column(mapper: &DocMapper, index: &str, name: &str) -> Error {
     let kind = mapper.mapped(name).map_or("keyword", |field| field.kind.name());
     illegal(match mapper.field(name) {
+        _ if kind == "match_only_text" => format!("{kind} fields do not support sorting and aggregations"),
+        _ if kind == "search_as_you_type" => {
+            format!("Fielddata is not supported on field [{name}] of type [{kind}]")
+        }
         Some((_, FieldType::Text)) => format!(
             "Fielddata is disabled on [{name}] in [{index}]. Text fields cannot be sorted or aggregated on; use a \
              keyword field instead."

@@ -292,3 +292,124 @@ fn numbers_in_text_are_read_as_java_does() {
         assert_eq!(read("l", text), works, "{text:?}");
     }
 }
+
+/// The fields of a schema with what each of them costs.
+fn schema_of(mapping: Value) -> Value {
+    let schema = serde_json::to_value(DocMapper::new(&config(mapping)).unwrap().schema()).unwrap();
+    let own = |entry: &&Value| !entry["name"].as_str().unwrap().starts_with('_');
+    schema.as_array().unwrap().iter().filter(own).cloned().collect()
+}
+
+#[test]
+fn only_what_is_asked_for_is_in_the_schema() {
+    let words = |tokenizer: &str, record: &str, norms: bool| json!({ "record": record, "fieldnorms": norms, "tokenizer": tokenizer });
+    let text = |name: &str, indexing: Value, fast: bool| {
+        let mut options = json!({ "indexing": indexing, "stored": false, "fast": fast });
+        options.as_object_mut().unwrap().retain(|_, value| !value.is_null());
+        json!({ "name": name, "type": "text", "options": options })
+    };
+    let bytes = |name: &str, fast: bool| {
+        json!({ "name": name, "type": "bytes",
+                "options": { "indexed": false, "fieldnorms": false, "fast": fast, "stored": false } })
+    };
+    let whole_numbers = json!({
+        "name": "f", "type": "i64",
+        "options": { "indexed": true, "fieldnorms": true, "fast": true, "stored": false },
+    });
+    for (field, wanted) in [
+        // What there was before any of the other types.
+        (json!({ "type": "text" }), text("f", words("ruskdb:f", "position", true), false)),
+        (json!({ "type": "text", "index": false }), text("f", Value::Null, false)),
+        (json!({ "type": "keyword" }), text("f", words("raw", "basic", false), true)),
+        (
+            json!({ "type": "keyword", "split_queries_on_whitespace": true }),
+            text("f", words("raw", "basic", false), true),
+        ),
+        (json!({ "type": "text", "doc_values": true }), text("f", words("ruskdb:f", "position", true), true)),
+        (json!({ "type": "text", "doc_values": true, "index": false }), text("f", Value::Null, true)),
+        (json!({ "type": "match_only_text" }), text("f", words("ruskdb:f", "position", false), false)),
+        // The parts of it are looked up in its own words.
+        (json!({ "type": "search_as_you_type" }), text("f", words("ruskdb:f", "position", true), false)),
+        (json!({ "type": "binary" }), bytes("f", false)),
+        (json!({ "type": "binary", "doc_values": true }), bytes("f", true)),
+        (json!({ "type": "long" }), whole_numbers.clone()),
+        (json!({ "type": "token_count", "analyzer": "standard" }), whole_numbers),
+    ] {
+        let found = schema_of(json!({ "properties": { "f": field } }));
+        assert_eq!(found, json!([wanted]), "{field}");
+    }
+}
+
+#[test]
+fn a_field_with_a_column_has_its_own_words() {
+    let mapping = |first: bool, second: bool| {
+        json!({ "properties": { "f": { "type": "text", "doc_values": first, "fields": {
+            "g": { "type": "text", "search_analyzer": "whitespace", "doc_values": second },
+        }}}})
+    };
+    let mapper = |first, second| DocMapper::new(&config(mapping(first, second))).unwrap();
+    for (first, second, same) in [(false, false, true), (true, false, true), (false, true, false)] {
+        let mapper = mapper(first, second);
+        assert_eq!(mapper.field("f").unwrap().0 == mapper.field("f.g").unwrap().0, same);
+        assert_eq!(mapper.mapped("f.g").unwrap().stored_as == "f", same);
+    }
+}
+
+#[test]
+fn bytes_are_only_read_if_anybody_can_ask_for_them() {
+    let mapper = DocMapper::new(&config(json!({ "properties": {
+        "b": { "type": "binary" }, "s": { "type": "binary", "store": true },
+        "d": { "type": "binary", "doc_values": true },
+    }})))
+    .unwrap();
+    let system = mapper.system_fields().unwrap();
+    let (doc, _) = build(&mapper, json!({ "b": ["?", 5], "s": "AAAA", "d": ["AQ\n==", "", null] })).unwrap();
+    assert!(values(&mapper, &doc, "b").is_empty());
+    assert_eq!(values(&mapper, &doc, "d"), [OwnedValue::Bytes(vec![1]), OwnedValue::Bytes(Vec::new())]);
+    let listed: Vec<_> = doc.get_all(system.field_names).filter_map(|value| value.as_str()).collect();
+    assert_eq!(listed, ["s"]);
+    for bad in [json!({ "b": {} }), json!({ "s": "?" }), json!({ "d": 5 }), json!({ "d": "AQ" })] {
+        assert!(build(&mapper, bad.clone()).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn words_are_counted_as_analyzed() {
+    let count = |options: Value, values: Value| {
+        let mut field = json!({ "type": "token_count", "analyzer": "a" });
+        field.as_object_mut().unwrap().extend(options.as_object().unwrap().clone());
+        let mut config = config(json!({ "properties": { "n": field } }));
+        config.analysis = serde_json::from_value(json!({
+            "analyzer": { "a": { "type": "custom", "tokenizer": "whitespace", "filter": ["stop", "two"] } },
+            "filter": { "two": { "type": "shingle", "max_shingle_size": 2 } },
+        }))
+        .unwrap();
+        let mapper = DocMapper::new(&config).unwrap();
+        let (doc, _) = build(&mapper, json!({ "n": values })).unwrap();
+        let counts = self::values(&mapper, &doc, "n").into_iter();
+        counts.map(|value| value.as_ref().as_i64().unwrap()).collect::<Vec<_>>()
+    };
+    let texts = json!(["old boat", "the old boat on the", "", 7, null]);
+    assert_eq!(count(json!({}), texts.clone()), [2, 5, 0, 1]);
+    let bare = json!({ "enable_position_increments": false, "null_value": 9 });
+    assert_eq!(count(bare, texts), [2, 3, 0, 1, 9]);
+}
+
+#[test]
+fn values_of_an_array_are_as_far_apart_as_asked() {
+    let gaps = |gap: Option<u64>| {
+        let mut field = json!({ "type": "text" });
+        if let Some(gap) = gap {
+            field["position_increment_gap"] = gap.into();
+        }
+        let mapper = DocMapper::new(&config(json!({ "properties": { "f": field } }))).unwrap();
+        let mut analyzer = mapper.tokenizers().get("ruskdb:f").unwrap();
+        let mut stream = analyzer.token_stream("one two");
+        let mut last = (0, 0);
+        while let Some(token) = stream.next() {
+            last = (token.position, token.position_length);
+        }
+        last
+    };
+    assert_eq!([gaps(None), gaps(Some(0)), gaps(Some(7))], [(1, 100), (1, 0), (1, 7)]);
+}

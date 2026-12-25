@@ -50,6 +50,18 @@ impl Dynamic {
     }
 }
 
+/// What a part of a `search_as_you_type` field finds of its words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Part {
+    /// So many words side by side, as if they were one.
+    Shingles(usize),
+    /// The first letters of up to so many words side by side.
+    Beginnings(usize),
+}
+
+/// The most places there may be between two values of an array.
+const MOST_GAP: u64 = 1 << 20;
+
 /// A field, or an object that holds fields.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(try_from = "Value")]
@@ -192,6 +204,7 @@ impl FieldMapping {
         } else {
             self.options.retain(|option, value| !is_default(kind, option, value));
         }
+        self.settle_text(path)?;
         for (name, field) in &mut self.fields {
             if name.is_empty() || name.contains('.') {
                 return Err(mapping_error(format!(
@@ -218,6 +231,59 @@ impl FieldMapping {
         }
         let objects = self.flag("subobjects", true);
         settle_fields(&mut self.properties, path, objects)
+    }
+
+    /// What only makes sense for types that are made of words.
+    fn settle_text(&mut self, path: &str) -> Result<()> {
+        if let Some(gap) = self.options.get("position_increment_gap")
+            && gap.as_u64().is_none_or(|gap| gap > MOST_GAP)
+        {
+            let gap = java_text(gap);
+            return Err(mapping_error(match gap.starts_with('-') {
+                true => format!("[position_increment_gap] must be positive, got [{gap}]"),
+                false => {
+                    format!("[position_increment_gap] must be a whole number up to {MOST_GAP}, got [{gap}]")
+                }
+            }));
+        }
+        match self.kind {
+            Kind::TokenCount if self.text("analyzer").is_none() => {
+                Err(mapping_error(format!("Analyzer must be set for field [{path}] but wasn't.")))
+            }
+            Kind::SearchAsYouType => {
+                if self.flag("doc_values", false) {
+                    return Err(mapping_error(
+                        "Cannot set [doc_values] on field of type [search_as_you_type]",
+                    ));
+                }
+                let given = self.options.entry("max_shingle_size").or_insert_with(|| 3.into());
+                let size = given.as_u64().or_else(|| given.as_str().and_then(|text| text.parse().ok()));
+                let Some(size @ 2..=4) = size else {
+                    return Err(mapping_error(format!(
+                        "[max_shingle_size] must be at least [2] and at most [4], got [{}]",
+                        java_text(given)
+                    )));
+                };
+                *given = size.into();
+                // It says this about itself whether asked or not.
+                self.options.insert("doc_values".into(), false.into());
+                match self.parts().find(|(part, _)| self.fields.contains_key(part)) {
+                    Some((part, _)) => {
+                        Err(mapping_error(format!("Field [{path}.{part}] is defined more than once")))
+                    }
+                    None => Ok(()),
+                }
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// The fields that a `search_as_you_type` field brings along, by name.
+    pub fn parts(&self) -> impl Iterator<Item = (String, Part)> + use<> {
+        let size = self.options.get("max_shingle_size").and_then(Value::as_u64).unwrap_or(3) as usize;
+        let most = if self.kind == Kind::SearchAsYouType { size.min(4) } else { 0 };
+        let shingles = (2..=most).map(|words| (format!("_{words}gram"), Part::Shingles(words)));
+        shingles.chain((most > 0).then(|| ("_index_prefix".to_string(), Part::Beginnings(most))))
     }
 
     /// Takes over what `new` says about the field at `path`.
@@ -292,7 +358,6 @@ const CHANGEABLE: &[&str] = &[
     "null_value",
     "search_analyzer",
     "search_quote_analyzer",
-    "boost",
     "split_queries_on_whitespace",
     "time_series_metric",
 ];
@@ -302,6 +367,7 @@ const FLAGS: &[&str] = &[
     "coerce",
     "doc_values",
     "eager_global_ordinals",
+    "enable_position_increments",
     "enabled",
     "fielddata",
     "ignore_malformed",
@@ -317,8 +383,8 @@ const FLAGS: &[&str] = &[
 
 fn is_default(kind: Kind, option: &str, value: &Value) -> bool {
     match (option, value) {
-        ("index" | "enabled", Value::Bool(value)) => *value,
-        ("doc_values", Value::Bool(value)) => *value == (kind != Kind::Binary),
+        ("index" | "enabled" | "enable_position_increments", Value::Bool(value)) => *value,
+        ("doc_values", Value::Bool(value)) => *value == kind.has_column(),
         ("norms", Value::Bool(value)) => *value == (kind != Kind::Keyword),
         (
             "store"

@@ -1,0 +1,322 @@
+//! Where an aggregation gets its values from: a field, with what stands in
+//! for it where there is none, and how the values are written.
+
+use ruskdb_common::{FieldType, IndexConfig, Kind, Problem, Result, java_text};
+use ruskdb_dates::{DateFormat, TimeZone};
+use ruskdb_split::parse_ip;
+use serde_json::Value;
+use tantivy::SegmentReader;
+
+use super::bucket::histogram::Limits;
+use super::bucket::range::Range;
+use super::column::{Column, Filler};
+use super::decimal::Decimal;
+use super::options::{Options, no_number, not_yet, refused};
+use super::value::{Format, Held};
+use crate::query::QueryBuilder;
+use crate::ranking::Ranking;
+
+/// The index an aggregation is about to run on.
+pub(crate) struct Binding<'a> {
+    pub index: &'a str,
+    /// Which of the indexes of the search it is.
+    pub number: u64,
+    pub config: &'a IndexConfig,
+    pub builder: &'a QueryBuilder,
+    /// What documents have to match to be there at all.
+    pub filter: Option<&'a Value>,
+    /// What `now` stands for, in nanoseconds.
+    pub now: i128,
+}
+
+/// The kinds of fields an aggregation takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Accepts {
+    /// Numbers, dates and booleans.
+    Numbers,
+    /// Numbers alone.
+    Quantities,
+    Dates,
+    Words,
+    Addresses,
+    Anything,
+}
+
+/// What is asked for.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Source {
+    pub field: Option<String>,
+    pub missing: Option<Value>,
+    pub format: Option<String>,
+    pub zone: Option<String>,
+    /// The type of an unmapped field.
+    pub kind: Option<String>,
+}
+
+/// What that means on one index.
+#[derive(Debug, Clone)]
+pub(crate) struct Values {
+    /// None if the index has no such field.
+    pub column: Option<String>,
+    pub kind: Option<Kind>,
+    /// As the column holds them, and as they are to be read.
+    pub stored: Held,
+    pub held: Held,
+    pub filler: Option<Filler>,
+    pub format: Format,
+}
+
+/// What finishing needs to know about the values of an aggregation.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Shape {
+    /// None if no index has the field.
+    pub held: Option<Held>,
+    pub format: Format,
+    /// Of those that have ranges, in the order of the answer.
+    pub ranges: Option<std::sync::Arc<Vec<Range>>>,
+    /// Of histograms, where there are buckets in any case.
+    pub limits: Limits,
+    /// Of those that return documents.
+    pub ranking: Option<std::sync::Arc<Ranking>>,
+}
+
+fn default_date_format(kind: Option<Kind>) -> &'static str {
+    match kind {
+        Some(Kind::DateNanos) => "strict_date_optional_time_nanos||epoch_millis",
+        _ => "strict_date_optional_time||epoch_millis",
+    }
+}
+
+pub(crate) fn date_format(pattern: &str) -> Result<DateFormat> {
+    DateFormat::parse_pattern(pattern).map_err(|e| refused(format!("Invalid format: [{pattern}]: {e}")))
+}
+
+pub(crate) fn time_zone(zone: &str) -> Result<TimeZone> {
+    TimeZone::parse(zone).map_err(|e| refused(e.to_string()))
+}
+
+impl Source {
+    /// Reads the options every aggregation over a field has.
+    pub fn parse(options: &Options<'_>) -> Result<Self> {
+        if options.has("script") {
+            return Err(not_yet("[script] in an aggregation"));
+        }
+        let source = Self::parse_optional(options)?;
+        if source.field.is_none() {
+            return Err(refused("Required one of fields [field, script], but none were specified."));
+        }
+        Ok(source)
+    }
+
+    pub fn parse_optional(options: &Options<'_>) -> Result<Self> {
+        let missing = match options.get("missing") {
+            Some(value @ (Value::Array(_) | Value::Object(_))) => {
+                let kind = super::options::token(value);
+                let reason = format!("[{}] missing doesn't support values of type: {kind}", options.kind());
+                return Err(Problem::bad("x_content_parse_exception", reason).into());
+            }
+            missing => missing.cloned(),
+        };
+        let zone = match options.get("time_zone") {
+            None => None,
+            Some(Value::Number(hours)) => {
+                let hours = hours
+                    .as_i64()
+                    .filter(|h| h.abs() <= 18)
+                    .ok_or_else(|| refused(format!("Invalid time zone offset [{hours}]")))?;
+                Some(format!("{}{:02}:00", if hours < 0 { '-' } else { '+' }, hours.abs()))
+            }
+            Some(_) => options.text("time_zone")?.map(str::to_owned),
+        };
+        if let Some(zone) = &zone {
+            time_zone(zone).map_err(|e| options.failed("time_zone", e))?;
+        }
+        Ok(Self {
+            field: options.text("field")?.map(str::to_owned),
+            missing,
+            format: options.text("format")?.map(str::to_owned),
+            zone,
+            kind: options.text("value_type")?.map(str::to_owned),
+        })
+    }
+
+    pub fn of_field(field: &str) -> Self {
+        Self { field: Some(field.to_owned()), ..Self::default() }
+    }
+
+    /// Looks the field up. `agg` is the type of the aggregation asking.
+    pub fn bind(&self, binding: &Binding<'_>, accepts: Accepts, agg: &str) -> Result<Values> {
+        let zone = self.zone.as_deref().map(time_zone).transpose()?;
+        let name = self.field.as_deref().unwrap_or_default();
+        let mapper = binding.builder.mapper();
+        match name {
+            // The same for every document.
+            "_index" if matches!(accepts, Accepts::Anything | Accepts::Words) => {
+                let filler = Some(Filler::Text(binding.index.to_owned()));
+                let (stored, held, format) = (Held::Word, Held::Word, Format::Plain);
+                return Ok(Values { column: None, kind: None, stored, held, filler, format });
+            }
+            "_id" => return Err(refused("Fielddata access on the _id field is disallowed")),
+            "_routing" | "_source" => {
+                return Err(refused(format!(
+                    "Fielddata is not supported on field [{name}] of type [{name}]"
+                )));
+            }
+            "_seq_no" | "_version" => return Err(not_yet(format!("[{name}] in an aggregation"))),
+            _ => {}
+        }
+        let Some((_, field_type)) = mapper.field(name) else {
+            return self.bind_unmapped(accepts, zone);
+        };
+        let mapped = mapper.mapped(name);
+        if mapped.map_or(field_type == FieldType::Text, |field| !field.fast) {
+            return Err(crate::ranking::no_column(mapper, binding.index, name));
+        }
+        let kind = mapped.map(|field| field.kind);
+        let held = match field_type {
+            FieldType::Text | FieldType::Keyword => Held::Word,
+            FieldType::Long => Held::Long,
+            FieldType::UnsignedLong => Held::Unsigned,
+            FieldType::Double => Held::Double,
+            FieldType::Boolean => Held::Boolean,
+            FieldType::Date if kind == Some(Kind::DateNanos) => Held::DateNanos,
+            FieldType::Date => Held::Date,
+            FieldType::Ip => Held::Address,
+            FieldType::Binary if matches!(accepts, Accepts::Anything | Accepts::Words) => {
+                return Err(not_yet(format!("[{agg}] of the field [{name}] of type [binary]")));
+            }
+            FieldType::Binary => {
+                return Err(refused(format!(
+                    "Field [{name}] of type [binary] is not supported for aggregation [{agg}]"
+                )));
+            }
+        };
+        let taken = match accepts {
+            Accepts::Quantities => held.is_number(),
+            Accepts::Numbers => held.is_number() || held.is_date() || held == Held::Boolean,
+            Accepts::Dates => held.is_number() || held.is_date() || held == Held::Boolean,
+            Accepts::Words => held == Held::Word,
+            Accepts::Addresses => held == Held::Address,
+            Accepts::Anything => true,
+        };
+        let type_name = kind.map_or("keyword", Kind::name);
+        if !taken {
+            return Err(refused(format!(
+                "Field [{name}] of type [{type_name}] is not supported for aggregation [{agg}]"
+            )));
+        }
+        let no_custom = |what: &str| {
+            refused(format!("Field [{name}] of type [{type_name}] does not support custom {what}"))
+        };
+        if zone.is_some() && !held.is_date() && accepts != Accepts::Dates {
+            return Err(no_custom("time zones"));
+        }
+        let format = match (held, &self.format) {
+            (Held::Date | Held::DateNanos, pattern) => {
+                let own = binding.config.mapping.get(name).and_then(|field| field.text("format"));
+                let pattern = pattern.as_deref().or(own).unwrap_or(default_date_format(kind));
+                Format::date(date_format(pattern)?, zone)
+            }
+            (Held::Boolean | Held::Word | Held::Address, Some(_)) => return Err(no_custom("formats")),
+            (Held::Boolean, None) => Format::Boolean,
+            (Held::Unsigned, None) => Format::Unsigned,
+            (Held::Long | Held::Unsigned | Held::Double, Some(pattern)) => decimal(pattern)?,
+            _ => Format::Plain,
+        };
+        let (filler, read) = self.filler(held, &format)?;
+        Ok(Values { column: Some(name.to_owned()), kind, stored: held, held: read, filler, format })
+    }
+
+    fn bind_unmapped(&self, accepts: Accepts, zone: Option<TimeZone>) -> Result<Values> {
+        let held = match (self.kind.as_deref(), accepts) {
+            (Some("date"), _) | (None, Accepts::Dates) => Held::Date,
+            (Some("boolean"), _) => Held::Boolean,
+            (Some("ip"), _) | (None, Accepts::Addresses) => Held::Address,
+            (Some("long" | "integer" | "short" | "byte" | "number" | "numeric"), _) => Held::Long,
+            (Some("double" | "float"), _) | (None, Accepts::Numbers | Accepts::Quantities) => Held::Double,
+            _ => Held::Word,
+        };
+        let format = match (held, &self.format) {
+            (Held::Date, pattern) => {
+                Format::date(date_format(pattern.as_deref().unwrap_or(default_date_format(None)))?, zone)
+            }
+            (Held::Boolean, _) => Format::Boolean,
+            (Held::Long | Held::Double, Some(pattern)) => decimal(pattern)?,
+            _ => Format::Plain,
+        };
+        let (filler, read) = self.filler(held, &format)?;
+        Ok(Values { column: None, kind: None, stored: held, held: read, filler, format })
+    }
+
+    /// What stands in for missing values, and how the column has to be read
+    /// for that.
+    fn filler(&self, held: Held, format: &Format) -> Result<(Option<Filler>, Held)> {
+        let Some(missing) = &self.missing else { return Ok((None, held)) };
+        if held == Held::Word {
+            return Ok((Some(Filler::Text(java_text(missing))), held));
+        }
+        if held == Held::Address {
+            let text = java_text(missing);
+            let address =
+                parse_ip(&text).ok_or_else(|| refused(format!("'{text}' is not an IP string literal.")))?;
+            return Ok((Some(Filler::Address(address)), held));
+        }
+        let number = parse_number(missing, format)?;
+        match held.raw(number) {
+            Some(raw) => Ok((Some(Filler::Raw(raw)), held)),
+            None => Ok((Held::Double.raw(number).map(Filler::Raw), Held::Double)),
+        }
+    }
+}
+
+pub(crate) fn decimal(pattern: &str) -> Result<Format> {
+    Ok(Format::Decimal(std::sync::Arc::new(Decimal::parse(pattern).map_err(refused)?)))
+}
+
+/// A number from a request, which may be written in the format of the field.
+pub(crate) fn parse_number(value: &Value, format: &Format) -> Result<f64> {
+    let parsed = match (value, format) {
+        (Value::Number(number), _) => number.as_f64(),
+        (Value::Bool(flag), _) => Some(f64::from(u8::from(*flag))),
+        (Value::String(text), Format::Date(date)) => {
+            let nanos = date
+                .format
+                .parse(text, date.zone.as_ref())
+                .map_err(|e| Problem::bad("parse_exception", e.to_string()))?;
+            Some(nanos.div_euclid(1_000_000) as f64)
+        }
+        (Value::String(text), Format::Boolean) => match text.as_str() {
+            "true" => Some(1.0),
+            "false" => Some(0.0),
+            _ => {
+                return Err(refused(format!(
+                    "Cannot parse boolean [{text}], expected either [true] or [false]"
+                )));
+            }
+        },
+        (Value::String(text), Format::Decimal(decimal)) => {
+            decimal.read(text).or_else(|| text.trim().parse().ok())
+        }
+        (Value::String(text), _) => text.trim().parse().ok(),
+        _ => None,
+    };
+    parsed.ok_or_else(|| no_number(value))
+}
+
+impl Values {
+    pub fn open(&self, segment: &SegmentReader) -> Result<Column> {
+        Column::open(segment, self.column.as_deref(), self.stored, self.held, self.filler.as_ref())
+    }
+
+    /// Whether there may be anything to see.
+    pub fn is_unmapped(&self) -> bool {
+        self.column.is_none() && self.filler.is_none()
+    }
+
+    pub fn shape(&self) -> Shape {
+        match self.is_unmapped() {
+            true => Shape { format: self.format.clone(), ..Shape::default() },
+            false => Shape { held: Some(self.held), format: self.format.clone(), ..Shape::default() },
+        }
+    }
+}
