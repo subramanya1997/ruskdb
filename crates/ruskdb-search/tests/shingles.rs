@@ -37,6 +37,7 @@ fn config() -> IndexConfig {
                 "pairs": shingles(2, 2, false),
                 "more": shingles(2, 3, false),
                 "beside": shingles(2, 2, true),
+                "same": { "type": "synonym_graph", "synonyms": ["house, red"] },
                 "small": { "type": "stop", "stopwords": ["the", "of", "and"] },
             },
             "analyzer": {
@@ -44,9 +45,11 @@ fn config() -> IndexConfig {
                 "more": analyzer(&["more"]),
                 "beside": analyzer(&["beside"]),
                 "dropped": analyzer(&["small", "pairs"]),
+                "either": analyzer(&["same"]),
             },
         },
         "mapping": { "properties": {
+            "typed": { "type": "search_as_you_type", "search_analyzer": "either" },
             "t": { "type": "text", "fields": {
                 "pairs": field("pairs"),
                 "more": field("more"),
@@ -61,8 +64,11 @@ fn config() -> IndexConfig {
 async fn index(texts: &[&str]) -> TestCluster {
     let cluster = TestCluster::new();
     cluster.create_index(config()).await;
-    let docs: Vec<Value> =
-        texts.iter().enumerate().map(|(n, text)| json!({ "_id": n.to_string(), "t": text })).collect();
+    let docs: Vec<Value> = texts
+        .iter()
+        .enumerate()
+        .map(|(n, text)| json!({ "_id": n.to_string(), "t": text, "typed": text }))
+        .collect();
     cluster.ingest_docs("p", &docs).await.unwrap();
     cluster
 }
@@ -172,6 +178,22 @@ async fn fields_of_shingles_score_as_in_elasticsearch() {
             vec![(0, 1.0), (2, 1.0), (6, 1.0), (7, 1.0), (10, 1.0)],
         ),
         (query("match", "t.beside", "red boat", json!({ "analyzer": "keyword" })), beside),
+        // Two ways to write one shingle weigh as much as the common one.
+        (
+            query("match", "typed._2gram", "boat house", none()),
+            vec![
+                (1, 0.7714),
+                (2, 0.62334),
+                (3, 0.62334),
+                (6, 0.52296),
+                (7, 0.39556),
+                (8, 0.7714),
+                (10, 0.52296),
+            ],
+        ),
+        // A phrase is weighed as the shingles of as many words.
+        (query("match_phrase", "typed", "in york", none()), vec![(7, 1.25524)]),
+        (query("match_phrase", "typed", "new red boat", none()), vec![(7, 1.03841)]),
     ] {
         let found = scores(&cluster, &query).await;
         let near = |(a, b): (&(usize, f64), &(usize, f64))| a.0 == b.0 && (a.1 - b.1).abs() < 1e-4 * b.1;

@@ -591,6 +591,13 @@ impl Building<'_> {
         if typed.is_empty() {
             return Ok(self.nothing_typed(all_if_empty));
         }
+        // A phrase in a `search_as_you_type` field is weighed as the shingles
+        // of as many words, which are a part of the field.
+        let most = self.index.most_side_by_side(name).min(typed.len());
+        if most > 1 && !self.index.is_old() && (slop, begun) == (0, None) && has_no_gap(&typed) {
+            let part = format!("{name}._{most}gram");
+            return self.words_in_order(&part, field, value, (slop, begun), analyzer, all_if_empty);
+        }
         let index_expansion = self.index.mapper.index_expansion(name);
         let sizes = shingles_beside_words(index_expansion).filter(|_| !self.index.is_old());
         let long = |query| match sizes {
@@ -983,4 +990,10 @@ pub(super) struct Typed {
     /// The places it takes up there.
     pub length: usize,
     pub ways: Vec<Way>,
+}
+
+/// Whether a single word follows on the other, however it may be written.
+fn has_no_gap(typed: &[Typed]) -> bool {
+    let single = |step: &Typed| step.length == 1 && step.ways.iter().all(|words| words.len() == 1);
+    typed.iter().all(single) && typed.windows(2).all(|pair| pair[0].at + 1 == pair[1].at)
 }

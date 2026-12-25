@@ -282,9 +282,13 @@ impl Shape for Shingles {
                 break;
             }
             counted += 1;
-            // What occurs nowhere counts nothing, as for words.
-            let held = held.into_iter().filter(|held| *held > 0);
-            worth += held.map(|held| idf(held.min(docs), docs)).sum::<Score>();
+            let weigh = |held: u64| idf(held.min(docs), docs);
+            worth += match held.iter().max() {
+                // In a single place they are ways to write the same.
+                Some(most) if self.places.len() == 1 => weigh(*most),
+                // What occurs nowhere counts nothing, as for words.
+                _ => held.into_iter().filter(|held| *held > 0).map(weigh).sum(),
+            };
         }
         // The rest of a very long phrase is taken to be like its beginning.
         let worth = worth * asked.len() as Score / counted.max(1) as Score;
