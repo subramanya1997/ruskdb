@@ -1,17 +1,20 @@
 //! One process-worth of RuskDB: storage, manifest, ingest and search.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ruskdb_common::{CURRENT_FORMAT, Error, IndexConfig, Mapping, Result};
+use ruskdb_common::{Error, IndexConfig, Result};
 use ruskdb_ingest::{Action, DocInput, IngestConfig, IngestService, ItemResult, Upsert};
-use ruskdb_metastore::{Manifest, Metastore};
+use ruskdb_metastore::{Access, Alias, Manifest, Metastore};
 use ruskdb_search::{SearchConfig, SearchService};
 use ruskdb_split::SplitCache;
 use ruskdb_storage::{Storage, StorageOptions};
 
 use crate::auth::KeyStore;
+use crate::cluster::Transient;
+use crate::templates::Content;
 
 #[derive(Debug, Clone)]
 pub struct NodeConfig {
@@ -67,6 +70,8 @@ pub struct Node {
     /// `None` when the node runs without authentication.
     pub auth: Option<Arc<KeyStore>>,
     pub config: Arc<NodeConfig>,
+    /// Settings of the cluster that are forgotten when the node stops.
+    pub(crate) transient: Transient,
     /// Finished search responses by (indexes, their versions, request).
     pub results: Option<ResultCache>,
 }
@@ -106,10 +111,20 @@ impl Node {
                 })
                 .build()
         });
-        Ok(Self { storage, metastore, ingest, search, auth, config: Arc::new(config), results })
+        let transient = Transient::default();
+        Ok(Self { storage, metastore, ingest, search, auth, config: Arc::new(config), transient, results })
     }
 
     pub async fn create_index(&self, config: IndexConfig) -> Result<Arc<Manifest>> {
+        self.create_index_with(config, BTreeMap::new()).await
+    }
+
+    /// Creates an index that has these aliases from the start.
+    pub async fn create_index_with(
+        &self,
+        config: IndexConfig,
+        aliases: BTreeMap<String, Alias>,
+    ) -> Result<Arc<Manifest>> {
         if config.name == "console" {
             // Where the web console is served, which would hide the index.
             return Err(Error::invalid("index name [console] is taken by the web console"));
@@ -117,10 +132,23 @@ impl Node {
         // Builds every analyzer, so a bad definition is refused now rather
         // than when the first document arrives.
         ruskdb_split::DocMapper::new(&config)?;
+        self.check_aliases(&config, &aliases)?;
         let manifest = self.metastore.create_index(config).await?;
-        self.search.names_changed();
+        self.settle_aliases(&manifest, &aliases).await?;
         tracing::info!(index = %manifest.config.name, "index created");
         Ok(manifest)
+    }
+
+    /// The index that documents written under a name go to: the name may be
+    /// an alias, and with `require_alias` has to be.
+    pub async fn index_to_write(&self, name: &str, require_alias: bool) -> Result<String> {
+        let staleness = self.config.search.manifest_staleness;
+        let index = self.metastore.index_to_write(name, require_alias, staleness).await?;
+        if self.metastore.cached(&index).is_some_and(|manifest| !manifest.deleted) {
+            return Ok(index.into_owned());
+        }
+        // About to be created, unless it has become an alias elsewhere.
+        Ok(self.metastore.index_to_write(name, require_alias, Duration::ZERO).await?.into_owned())
     }
 
     /// Writes documents. An index that does not exist is created, if there is
@@ -143,27 +171,9 @@ impl Node {
             Err(Error::NotFound(_)) => {}
             result => return result.map(|_| ()),
         }
-        let config = IndexConfig { name: index.into(), format: CURRENT_FORMAT, ..Default::default() };
-        match self.create_index(config).await {
+        match self.create_from(index, &Content::default(), true).await {
             // Someone else has just done it.
             Err(Error::AlreadyExists(_)) => Ok(()),
-            result => result.map(|_| ()),
-        }
-    }
-
-    /// Adds to the mapping of an index what `new` says.
-    pub async fn grow_mapping(&self, index: &str, new: &Mapping) -> Result<()> {
-        let mut changed = false;
-        let committed = self.metastore.commit(index, |manifest| {
-            changed = manifest.config.grow(new)?;
-            if !changed {
-                return Err(Error::Conflict(String::new()));
-            }
-            // Refused before it is there to stay.
-            ruskdb_split::DocMapper::new(&manifest.config).map(|_| ())
-        });
-        match committed.await {
-            Err(Error::Conflict(_)) if !changed => Ok(()),
             result => result.map(|_| ()),
         }
     }
@@ -180,19 +190,27 @@ impl Node {
         // Nothing below should see a name that cannot be an index. One whose
         // manifest is damaged can still be deleted.
         match self.metastore.refresh(index).await {
-            Ok(_) | Err(Error::Internal(_)) => {}
+            Ok(manifest) => manifest.check(Access::Delete)?,
+            Err(Error::Internal(_)) => {}
             Err(e) => return Err(e),
         }
         // Let writes that have arrived finish, so none of them fails.
         self.ingest.close_index(index).await;
         self.metastore.delete_index(index).await?;
         self.search.forget_index(index);
+        if let Err(error) = self.forget_aliases(index).await {
+            tracing::warn!(index, %error, "could not remove the aliases of a deleted index");
+        }
         tracing::info!(index, "index deleted");
         Ok(())
     }
 
-    /// Removes from the bucket what deleted indexes have left behind.
+    /// Removes from the bucket what deleted indexes have left behind, and what
+    /// the registry no longer needs.
     pub async fn sweep(&self) -> Result<()> {
+        if let Err(error) = self.metastore.registry().purge(SWEEP_GRACE).await {
+            tracing::warn!(%error, "could not remove old versions of the registry");
+        }
         for name in self.metastore.list_names().await? {
             let removed = match self.metastore.manifest(&name, Duration::MAX).await {
                 Ok(_) => Ok(0),

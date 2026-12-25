@@ -1,6 +1,7 @@
 //! `_bulk`: writing, deleting and updating many documents in one request.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::time::Instant;
 
 use axum::Json;
@@ -17,6 +18,7 @@ use super::conditions::validation_failed;
 use super::documents::{
     Params, Source, Telling, UpdateBody, Written, add_options, forces_refresh, parse_update,
 };
+use super::options::strict_flag;
 use crate::Node;
 use crate::auth::MayCreate;
 
@@ -24,6 +26,8 @@ use crate::auth::MayCreate;
 struct Item {
     op: &'static str,
     index: String,
+    /// The name must be an alias.
+    require_alias: bool,
     /// How much to return of the document an update leaves.
     source: Source,
     /// Taken when the document is handed to its index.
@@ -131,7 +135,12 @@ fn parse_action(line: &str, number: usize) -> Result<(&'static str, Map<String, 
 
 /// Parses an NDJSON bulk body into actions, in order. `source` is what the
 /// request as a whole wants to see of the documents its updates leave.
-fn parse_bulk(body: &str, default_index: Option<&str>, source: Option<Source>) -> Result<Vec<Item>, Error> {
+fn parse_bulk(
+    body: &str,
+    default_index: Option<&str>,
+    source: Option<Source>,
+    require_alias: bool,
+) -> Result<Vec<Item>, Error> {
     let mut actions = Vec::new();
     let mut problems = Vec::new();
     let mut lines = body.lines().enumerate();
@@ -197,7 +206,8 @@ fn parse_bulk(body: &str, default_index: Option<&str>, source: Option<Source>) -
             Ok((input, source)) => (Ok(input), source),
             Err(error) => (Err(Written::failed(index.clone(), id, &error)), Source::Nothing),
         };
-        actions.push(Item { op, index, source, input: Some(input) });
+        let require_alias = meta.get("require_alias").and_then(Value::as_bool).unwrap_or(require_alias);
+        actions.push(Item { op, index, require_alias, source, input: Some(input) });
     }
     // Unless its options contradict each other: then nothing is done, before
     // something is done that was not meant.
@@ -228,16 +238,39 @@ async fn run_bulk(
         return Err(Error::from(Problem::bad("parse_exception", "request body is required")).into());
     }
     let body = std::str::from_utf8(&body).map_err(|_| Error::invalid("bulk body is not UTF-8"))?;
-    let mut actions = parse_bulk(body, default_index, Source::from_params(params))?;
+    let require_alias = strict_flag(params, "require_alias")?.unwrap_or(false);
+    let mut actions = parse_bulk(body, default_index, Source::from_params(params), require_alias)?;
 
     // Group documents by index, remembering where each came from.
     let mut outcomes: Vec<Option<Written>> = (0..actions.len()).map(|_| None).collect();
-    let mut by_index: HashMap<String, Vec<(usize, DocInput)>> = HashMap::new();
+    let mut by_name: HashMap<(String, bool), Vec<(usize, DocInput)>> = HashMap::new();
     for (position, action) in actions.iter_mut().enumerate() {
+        let name = || (action.index.clone(), action.require_alias);
         match action.input.take() {
-            Some(Ok(input)) => by_index.entry(action.index.clone()).or_default().push((position, input)),
+            Some(Ok(input)) => by_name.entry(name()).or_default().push((position, input)),
             Some(Err(refused)) => outcomes[position] = Some(refused),
             None => {}
+        }
+    }
+    let mut by_index: HashMap<String, Vec<(usize, DocInput)>> = HashMap::new();
+    for ((name, require_alias), mut docs) in by_name {
+        match node.index_to_write(&name, require_alias).await {
+            Ok(index) => match by_index.entry(index) {
+                Entry::Vacant(group) => {
+                    group.insert(docs);
+                }
+                // Known by several names. What is written to one document
+                // has to stay in order.
+                Entry::Occupied(mut group) => {
+                    group.get_mut().append(&mut docs);
+                    group.get_mut().sort_unstable_by_key(|(position, _)| *position);
+                }
+            },
+            Err(error) => {
+                for (position, doc) in docs {
+                    outcomes[position] = Some(Written::failed(name.clone(), doc.id, &error));
+                }
+            }
         }
     }
 

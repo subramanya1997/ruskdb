@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use parking_lot::Mutex;
 use ruskdb_common::{Error, IndexConfig, Mapping, Problem, Result};
-use ruskdb_metastore::{Manifest, Metastore, SplitMeta};
+use ruskdb_metastore::{Access, Manifest, Metastore, SplitMeta};
 use ruskdb_split::{Built, DocMapper, NewFields, SplitCache};
 use ruskdb_storage::Storage;
 use tokio::sync::{mpsc, oneshot};
@@ -428,6 +428,12 @@ impl IngestService {
     /// Writes, deletes and updates documents, in any number, and returns what
     /// became of each once that is durable and visible to search.
     pub async fn write(&self, index: &str, docs: Vec<DocInput>) -> Result<Vec<ItemResult>> {
+        // Looked up afresh before saying no: it may be allowed again.
+        if let Some(known) = self.inner.metastore.cached(index).filter(|known| !known.deleted)
+            && known.check(Access::Write).is_err()
+        {
+            self.inner.metastore.refresh(index).await?.check(Access::Write)?;
+        }
         let docs = Arc::new(docs);
         for last in (0..MAX_PREPARATIONS).rev().map(|left| left == 0) {
             let (mapper, batch) = self.prepare(index, &docs).await?;

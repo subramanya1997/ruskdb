@@ -1,0 +1,138 @@
+//! Changing indexes that are there: their mappings, settings and blocks, and
+//! whether they are open.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use ruskdb_common::{Error, IndexConfig, Mapping, Result};
+use ruskdb_metastore::{Access, Expand, Manifest};
+
+use crate::Node;
+use crate::api::settings::Update;
+
+/// What can be forbidden by hand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Block {
+    Metadata,
+    Read,
+    ReadOnly,
+    Write,
+}
+
+impl Block {
+    fn setting(self) -> &'static str {
+        match self {
+            Self::Metadata => "blocks.metadata",
+            Self::Read => "blocks.read",
+            Self::ReadOnly => "blocks.read_only",
+            Self::Write => "blocks.write",
+        }
+    }
+}
+
+impl Node {
+    /// Changes the configuration of one index. Returns whether there was
+    /// anything to change.
+    async fn reconfigure(
+        &self,
+        known: &Manifest,
+        edit: impl Fn(&mut IndexConfig) -> Result<()>,
+    ) -> Result<bool> {
+        let mut changed = false;
+        let committed = self.metastore.commit(&known.config.name, |manifest| {
+            if manifest.uuid != known.uuid {
+                return Err(Error::NotFound(format!("index [{}]", known.config.name)));
+            }
+            let before = manifest.config.clone();
+            edit(&mut manifest.config)?;
+            changed = manifest.config != before;
+            if !changed {
+                return Err(Error::Conflict(String::new()));
+            }
+            // Refused before it is there to stay.
+            ruskdb_split::DocMapper::new(&manifest.config).map(|_| ())
+        });
+        match committed.await {
+            Err(Error::Conflict(_)) if !changed => Ok(false),
+            result => result.map(|_| true),
+        }
+    }
+
+    /// The indexes to change, as they are right now.
+    async fn to_change(&self, expression: &str, expand: &Expand) -> Result<Vec<Arc<Manifest>>> {
+        self.metastore.find(expression, expand, Duration::ZERO).await
+    }
+
+    /// Adds to the mappings of indexes what `new` says. All of them are
+    /// looked at before the first one is changed.
+    pub async fn grow_mapping(&self, expression: &str, expand: &Expand, new: &Mapping) -> Result<()> {
+        let indexes = self.to_change(expression, expand).await?;
+        for index in &indexes {
+            index.check(Access::ChangeMetadata)?;
+            index.config.clone().grow(new)?;
+        }
+        for index in &indexes {
+            self.reconfigure(index, |config| config.grow(new).map(|_| ())).await?;
+        }
+        Ok(())
+    }
+
+    /// Changes settings of indexes. All of them are looked at before the
+    /// first one is changed. With `preserve`, what an index says already
+    /// stands; with `reopen`, an open index is treated like a closed one.
+    pub(crate) async fn update_settings(
+        &self,
+        expression: &str,
+        expand: &Expand,
+        update: &Update,
+        (preserve, reopen): (bool, bool),
+    ) -> Result<()> {
+        let indexes = self.to_change(expression, expand).await?;
+        update.check(&indexes, reopen)?;
+        for index in &indexes {
+            self.reconfigure(index, |config| update.make(config, preserve)).await?;
+        }
+        Ok(())
+    }
+
+    /// Opens or closes indexes. Returns those that were not like that yet.
+    pub async fn set_closed(&self, expression: &str, expand: &Expand, closed: bool) -> Result<Vec<String>> {
+        let mut changed = Vec::new();
+        for index in self.to_change(expression, expand).await? {
+            let edit = |config: &mut IndexConfig| {
+                config.closed = closed;
+                Ok(())
+            };
+            if self.reconfigure(&index, edit).await? {
+                changed.push(index.config.name.clone());
+            }
+        }
+        Ok(changed)
+    }
+
+    /// Adds a block to indexes, or lifts it. Returns all of them with whether
+    /// that changed anything. No write that was under way gets past a block
+    /// once this has returned: it would have to be committed on a manifest
+    /// without the block.
+    pub async fn set_block(
+        &self,
+        expression: &str,
+        expand: &Expand,
+        block: Block,
+        blocked: bool,
+    ) -> Result<Vec<(String, bool)>> {
+        let mut out = Vec::new();
+        for index in self.to_change(expression, expand).await? {
+            let edit = |config: &mut IndexConfig| {
+                match blocked {
+                    true => config.settings.insert(block.setting().into(), "true".into()),
+                    false => config.settings.remove(block.setting()),
+                };
+                Ok(())
+            };
+            let changed = self.reconfigure(&index, edit).await?;
+            out.push((index.config.name.clone(), changed));
+        }
+        Ok(out)
+    }
+}

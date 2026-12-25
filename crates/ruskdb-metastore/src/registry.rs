@@ -1,0 +1,475 @@
+//! What belongs to the whole cluster rather than to one index: aliases,
+//! templates, settings of the cluster.
+//!
+//! It is one JSON object with a named section for each of these. Like a
+//! manifest it is versioned: a change is a new object, written only if nobody
+//! else has written that version, so changes made at the same time through
+//! different nodes all take effect, one after the other. A change to one
+//! section is atomic, however much of it changes.
+//!
+//! To keep something new here, give it a type and a name:
+//!
+//! ```
+//! # use ruskdb_metastore::{Registry, Section};
+//! #[derive(Default, serde::Serialize, serde::Deserialize)]
+//! struct Scripts(std::collections::BTreeMap<String, String>);
+//!
+//! impl Section for Scripts {
+//!     const NAME: &'static str = "scripts";
+//! }
+//!
+//! # async fn example(registry: &Registry) -> ruskdb_common::Result<()> {
+//! registry
+//!     .update(|scripts: &mut Scripts| {
+//!         scripts.0.insert("half".into(), "doc.n / 2".into());
+//!         Ok(())
+//!     })
+//!     .await?;
+//! let scripts = registry.read::<Scripts>(std::time::Duration::from_secs(60)).await?;
+//! assert_eq!(scripts.0["half"], "doc.n / 2");
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! A node sees its own changes at once, and those of others once what it
+//! knows is older than it said it would accept. Sections are read whole by
+//! every node whenever anything changes, so what is large, or changes with
+//! every request, belongs in objects of its own.
+
+use std::any::Any;
+use std::collections::BTreeMap;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use parking_lot::RwLock;
+use ruskdb_common::{Error, Result};
+use ruskdb_storage::Storage;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
+
+use crate::{KNOWN_FOR, MAX_COMMIT_ATTEMPTS, newest_of, now_ms};
+
+const FOLDER: &str = "system/registry";
+
+/// The newest format of the object. A node refuses what is newer, rather
+/// than drop what it does not understand with its next change.
+const FORMAT: u32 = 1;
+
+/// Largest the object may become. Every node reads all of it after a change.
+const MAX_BYTES: usize = 16 << 20;
+
+/// Something kept in the registry.
+pub trait Section: Serialize + DeserializeOwned + Default + Send + Sync + 'static {
+    /// Its name there, for good: another name is another section, and what
+    /// was in this one is no longer found.
+    const NAME: &'static str;
+}
+
+#[derive(Serialize, Deserialize)]
+struct Stored {
+    format: u32,
+    /// Made up once, when something is first registered.
+    cluster_uuid: String,
+    changed_at_ms: u64,
+    /// Those this version knows nothing about are kept as they are.
+    sections: BTreeMap<String, Box<RawValue>>,
+}
+
+/// A section as it was read, and what it means once somebody has asked.
+struct Held {
+    json: Box<RawValue>,
+    parsed: OnceLock<Arc<dyn Any + Send + Sync>>,
+}
+
+impl Held {
+    fn new(json: Box<RawValue>) -> Arc<Self> {
+        Arc::new(Self { json, parsed: OnceLock::new() })
+    }
+
+    fn parse<S: Section>(&self) -> Result<S> {
+        serde_json::from_str(self.json.get())
+            .map_err(|e| Error::Internal(format!("cannot read [{}] of the registry: {e}", S::NAME)))
+    }
+
+    fn get<S: Section>(&self) -> Result<Arc<S>> {
+        if let Some(parsed) = self.parsed.get()
+            && let Ok(parsed) = parsed.clone().downcast::<S>()
+        {
+            return Ok(parsed);
+        }
+        let parsed: Arc<S> = Arc::new(self.parse()?);
+        let _ = self.parsed.set(parsed.clone());
+        Ok(parsed)
+    }
+}
+
+#[derive(Default)]
+struct State {
+    /// Zero as long as nothing has been registered.
+    version: u64,
+    cluster_uuid: String,
+    changed_at_ms: u64,
+    sections: BTreeMap<String, Arc<Held>>,
+}
+
+impl State {
+    fn decode(version: u64, bytes: &[u8], before: Option<&State>) -> Result<Self> {
+        let corrupt = |e| Error::Internal(format!("corrupt registry version {version}: {e}"));
+        #[derive(Deserialize)]
+        struct Header {
+            format: u32,
+        }
+        let Header { format } = serde_json::from_slice(bytes).map_err(corrupt)?;
+        if format > FORMAT {
+            return Err(Error::Internal(format!(
+                "the registry was written by a newer version of RuskDB (format {format}; this version reads up \
+                 to {FORMAT})"
+            )));
+        }
+        let stored: Stored = serde_json::from_slice(bytes).map_err(corrupt)?;
+        // A section that has not changed need not be parsed again.
+        let held = |name: &str, json: Box<RawValue>| {
+            let known = before.and_then(|before| before.sections.get(name));
+            known.filter(|known| known.json.get() == json.get()).cloned().unwrap_or_else(|| Held::new(json))
+        };
+        let sections = stored.sections.into_iter().map(|(name, json)| (name.clone(), held(&name, json)));
+        Ok(Self {
+            version,
+            cluster_uuid: stored.cluster_uuid,
+            changed_at_ms: stored.changed_at_ms,
+            sections: sections.collect(),
+        })
+    }
+
+    fn encode(&self) -> Result<Bytes> {
+        let sections = self.sections.iter().map(|(name, held)| (name.clone(), held.json.clone()));
+        let stored = Stored {
+            format: FORMAT,
+            cluster_uuid: self.cluster_uuid.clone(),
+            changed_at_ms: self.changed_at_ms,
+            sections: sections.collect(),
+        };
+        serde_json::to_vec(&stored).map(Bytes::from).map_err(Error::internal)
+    }
+
+    fn get<S: Section>(&self) -> Result<Arc<S>> {
+        self.sections.get(S::NAME).map_or_else(|| Ok(Arc::default()), |held| held.get())
+    }
+}
+
+struct Known {
+    state: Arc<State>,
+    checked_at: Instant,
+}
+
+struct Inner {
+    storage: Storage,
+    known: RwLock<Option<Known>>,
+    /// Changes made through one node wait for each other instead of racing.
+    turn: tokio::sync::Mutex<()>,
+}
+
+/// See the [module](self).
+#[derive(Clone)]
+pub struct Registry {
+    inner: Arc<Inner>,
+}
+
+fn key(version: u64) -> String {
+    format!("{FOLDER}/{version:020}.json")
+}
+
+impl Registry {
+    pub fn new(storage: Storage) -> Self {
+        Self { inner: Arc::new(Inner { storage, known: RwLock::default(), turn: Default::default() }) }
+    }
+
+    /// A section as it was at most `max_staleness` ago. One that nothing has
+    /// been put into yet is its default.
+    pub async fn read<S: Section>(&self, max_staleness: Duration) -> Result<Arc<S>> {
+        self.state(max_staleness).await?.get()
+    }
+
+    /// Changes a section, and returns what `edit` does once that is durable.
+    /// An `edit` that fails changes nothing, and one that leaves the section
+    /// as it was writes nothing. It is called again when another node was
+    /// faster, with what that has left.
+    pub async fn update<S: Section, T>(&self, mut edit: impl FnMut(&mut S) -> Result<T>) -> Result<T> {
+        let _turn = self.inner.turn.lock().await;
+        for _ in 0..MAX_COMMIT_ATTEMPTS {
+            // Not what is merely known: whether something exists, say, must
+            // not be decided by what another node has changed since.
+            let base = self.state(Duration::ZERO).await?;
+            let mut section: S = match base.sections.get(S::NAME) {
+                Some(held) => held.parse()?,
+                None => S::default(),
+            };
+            let result = edit(&mut section)?;
+            let json = serde_json::value::to_raw_value(&section).map_err(Error::internal)?;
+            let before = base.sections.get(S::NAME).map(|held| held.json.get());
+            if before == Some(json.get()) {
+                return Ok(result);
+            }
+            if self.commit(&base, S::NAME, Held::new(json)).await? {
+                return Ok(result);
+            }
+        }
+        Err(Error::Unavailable(format!("registry: lost {MAX_COMMIT_ATTEMPTS} commit races in a row")))
+    }
+
+    /// Publishes `base` with this section changed. False if somebody else
+    /// took the version.
+    async fn commit(&self, base: &State, name: &str, held: Arc<Held>) -> Result<bool> {
+        let mut sections = base.sections.clone();
+        sections.insert(name.to_string(), held);
+        let cluster_uuid = match base.cluster_uuid.is_empty() {
+            true => ulid::Ulid::new().to_string().to_lowercase(),
+            false => base.cluster_uuid.clone(),
+        };
+        let next = State { version: base.version + 1, cluster_uuid, changed_at_ms: now_ms(), sections };
+        let (key, body) = (key(next.version), next.encode()?);
+        if body.len() > MAX_BYTES {
+            return Err(Error::invalid(format!(
+                "[{name}] is too large: aliases, templates and all else that belongs to the cluster may take {} \
+                 MiB together",
+                MAX_BYTES >> 20
+            )));
+        }
+        // An object found in place may be this one: see `Metastore::write`.
+        let written = self.inner.storage.put_if_absent(&key, body.clone()).await?
+            || self.inner.storage.get(&key).await? == Some(body);
+        if written {
+            self.remember(next);
+        }
+        Ok(written)
+    }
+
+    async fn state(&self, max_staleness: Duration) -> Result<Arc<State>> {
+        let known = self.inner.known.read().as_ref().map(|known| (known.state.clone(), known.checked_at));
+        let Some((state, checked_at)) = known else { return self.look_up(None).await };
+        // As for manifests: asking for the next version is cheap, and right
+        // as long as it cannot have been purged.
+        match checked_at.elapsed() {
+            age if age <= max_staleness && !max_staleness.is_zero() => Ok(state),
+            age if age < KNOWN_FOR => {
+                let asked_at = Instant::now();
+                if self.inner.storage.get(&key(state.version + 1)).await?.is_some() {
+                    return self.look_up(Some(&state)).await;
+                }
+                if let Some(known) = self.inner.known.write().as_mut()
+                    && known.state.version == state.version
+                {
+                    known.checked_at = asked_at;
+                }
+                Ok(state)
+            }
+            _ => self.look_up(None).await,
+        }
+    }
+
+    /// Finds the newest version, among those after `known` if there is one.
+    async fn look_up(&self, known: Option<&State>) -> Result<Arc<State>> {
+        let storage = &self.inner.storage;
+        let after = known.map(|known| key(known.version));
+        for _ in 0..MAX_COMMIT_ATTEMPTS {
+            let listed = storage.list(FOLDER, after.as_deref()).await?;
+            let Some((version, newest)) = newest_of(&listed) else {
+                return Ok(self.remember(State::default()));
+            };
+            // Purged between the two requests: look again.
+            let Some(bytes) = storage.get(newest).await? else { continue };
+            return Ok(self.remember(State::decode(version, &bytes, known)?));
+        }
+        Err(Error::Storage("versions of the registry are listed but cannot be found".into()))
+    }
+
+    fn remember(&self, state: State) -> Arc<State> {
+        let mut known = self.inner.known.write();
+        match &*known {
+            // Never let a slow reader replace a newer version.
+            Some(known) if known.state.version > state.version => known.state.clone(),
+            _ => {
+                let state = Arc::new(state);
+                *known = Some(Known { state: state.clone(), checked_at: Instant::now() });
+                state
+            }
+        }
+    }
+
+    /// Looks for changes made through other nodes.
+    pub async fn refresh(&self) -> Result<()> {
+        self.state(Duration::ZERO).await.map(|_| ())
+    }
+
+    /// Tells this cluster from others. `None` until something is registered.
+    pub async fn cluster_uuid(&self, max_staleness: Duration) -> Result<Option<String>> {
+        let state = self.state(max_staleness).await?;
+        Ok(Some(state.cluster_uuid.clone()).filter(|uuid| !uuid.is_empty()))
+    }
+
+    /// How often anything has been changed.
+    pub async fn version(&self, max_staleness: Duration) -> Result<u64> {
+        Ok(self.state(max_staleness).await?.version)
+    }
+
+    /// Removes versions that have been superseded for `grace`, which must be
+    /// longer than a node goes without listing them. Returns how many.
+    pub async fn purge(&self, grace: Duration) -> Result<usize> {
+        let newest = self.look_up(None).await?;
+        if Duration::from_millis(now_ms().saturating_sub(newest.changed_at_ms)) < grace {
+            return Ok(0);
+        }
+        let current = key(newest.version);
+        let listed = self.inner.storage.list(FOLDER, None).await?;
+        let old: Vec<String> = listed.into_iter().map(|o| o.path).filter(|path| *path < current).collect();
+        let removed = old.len();
+        self.inner.storage.delete_all(old).await?;
+        Ok(removed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ruskdb_storage::StorageOptions;
+
+    use super::*;
+
+    #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+    struct Words(BTreeMap<String, u32>);
+    impl Section for Words {
+        const NAME: &'static str = "words";
+    }
+
+    #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+    struct Limits {
+        most: Option<u32>,
+    }
+    impl Section for Limits {
+        const NAME: &'static str = "limits";
+    }
+
+    fn storage() -> Storage {
+        Storage::from_uri("memory://", StorageOptions::default()).unwrap()
+    }
+
+    async fn put(registry: &Registry, word: &str, n: u32) {
+        let edit = |words: &mut Words| {
+            words.0.insert(word.into(), n);
+            Ok(())
+        };
+        registry.update(edit).await.unwrap();
+    }
+
+    const LONG: Duration = Duration::from_secs(60);
+
+    #[tokio::test]
+    async fn nodes_changing_it_at_once_lose_nothing() {
+        let storage = storage();
+        let nodes = (0..6).map(|node| {
+            let registry = Registry::new(storage.clone());
+            tokio::spawn(async move {
+                for n in 0..5 {
+                    put(&registry, &format!("{node}-{n}"), n).await;
+                    let count = |limits: &mut Limits| {
+                        limits.most = Some(limits.most.unwrap_or(0) + 1);
+                        Ok(())
+                    };
+                    registry.update(count).await.unwrap();
+                }
+            })
+        });
+        for node in nodes.collect::<Vec<_>>() {
+            node.await.unwrap();
+        }
+        let registry = Registry::new(storage);
+        assert_eq!(registry.read::<Words>(LONG).await.unwrap().0.len(), 30);
+        assert_eq!(registry.read::<Limits>(LONG).await.unwrap().most, Some(30));
+        assert_eq!(registry.version(LONG).await.unwrap(), 60);
+    }
+
+    #[tokio::test]
+    async fn a_node_sees_its_own_changes_at_once_and_others_in_time() {
+        let storage = storage();
+        let (a, b) = (Registry::new(storage.clone()), Registry::new(storage.clone()));
+        assert!(b.read::<Words>(LONG).await.unwrap().0.is_empty());
+        assert_eq!(b.cluster_uuid(LONG).await.unwrap(), None);
+        put(&a, "x", 1).await;
+        let before = storage.stats();
+        assert_eq!(a.read::<Words>(LONG).await.unwrap().0["x"], 1);
+        assert!(b.read::<Words>(LONG).await.unwrap().0.is_empty(), "known well enough");
+        assert_eq!(storage.stats().gets, before.gets, "without asking the bucket");
+        assert_eq!(b.read::<Words>(Duration::ZERO).await.unwrap().0["x"], 1);
+        assert_eq!(a.cluster_uuid(LONG).await.unwrap(), b.cluster_uuid(LONG).await.unwrap());
+
+        // What is unchanged is not even parsed again.
+        let words = b.read::<Words>(LONG).await.unwrap();
+        let raise = |limits: &mut Limits| {
+            limits.most = Some(3);
+            Ok(())
+        };
+        a.update(raise).await.unwrap();
+        b.refresh().await.unwrap();
+        assert_eq!(b.read::<Limits>(LONG).await.unwrap().most, Some(3));
+        assert!(Arc::ptr_eq(&words, &b.read::<Words>(LONG).await.unwrap()));
+    }
+
+    #[tokio::test]
+    async fn an_edit_that_fails_or_changes_nothing_writes_nothing() {
+        let storage = storage();
+        let registry = Registry::new(storage.clone());
+        put(&registry, "x", 1).await;
+        let puts = storage.stats().puts;
+        let failed = registry.update(|words: &mut Words| {
+            words.0.clear();
+            Err::<(), _>(Error::invalid("no"))
+        });
+        assert_eq!(failed.await, Err(Error::invalid("no")));
+        put(&registry, "x", 1).await;
+        let large = "x".repeat(MAX_BYTES);
+        let refused = registry.update(|words: &mut Words| Ok(words.0.insert(large.clone(), 1))).await;
+        assert!(refused.unwrap_err().to_string().contains("too large"));
+        assert_eq!(storage.stats().puts, puts);
+        assert_eq!(registry.read::<Words>(Duration::ZERO).await.unwrap().0.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn what_other_versions_wrote_is_kept_or_refused() {
+        let storage = storage();
+        let newer = r#"{"format":1,"cluster_uuid":"u","changed_at_ms":1,"also":0,
+                        "sections":{"pipelines":{"p":[1.10]},"limits":"?"}}"#;
+        storage.put(&key(4), Bytes::from_static(newer.as_bytes())).await.unwrap();
+        storage.put(&format!("{FOLDER}/copy.json"), Bytes::from_static(b"{")).await.unwrap();
+        let registry = Registry::new(storage.clone());
+        put(&registry, "x", 1).await;
+        let written = storage.get(&key(5)).await.unwrap().unwrap();
+        assert!(String::from_utf8_lossy(&written).contains(r#""pipelines":{"p":[1.10]}"#));
+        // A damaged section does not take the others with it.
+        assert!(matches!(registry.read::<Limits>(LONG).await, Err(Error::Internal(_))));
+        assert_eq!(registry.read::<Words>(LONG).await.unwrap().0["x"], 1);
+
+        storage.put(&key(6), Bytes::from_static(br#"{"format":2}"#)).await.unwrap();
+        let clear = |words: &mut Words| {
+            words.0.clear();
+            Ok(())
+        };
+        let refused = registry.update(clear).await;
+        assert!(refused.unwrap_err().to_string().contains("newer version"));
+    }
+
+    #[tokio::test]
+    async fn purging_leaves_the_newest_version() {
+        let storage = storage();
+        let (a, b) = (Registry::new(storage.clone()), Registry::new(storage.clone()));
+        assert_eq!(a.purge(Duration::ZERO).await.unwrap(), 0);
+        for n in 0..4 {
+            put(&a, "x", n).await;
+        }
+        assert_eq!(a.purge(LONG).await.unwrap(), 0, "too soon");
+        assert_eq!(a.purge(Duration::ZERO).await.unwrap(), 3);
+        assert_eq!(b.read::<Words>(LONG).await.unwrap().0["x"], 3);
+        put(&b, "x", 9).await;
+        assert_eq!(a.read::<Words>(Duration::ZERO).await.unwrap().0["x"], 9);
+    }
+}

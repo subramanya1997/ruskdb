@@ -23,6 +23,7 @@ use serde_json::{Map, Value};
 use super::bulk::token;
 use super::conditions::{Operation, Versioning, check_id, validation_failed};
 use super::error::{classify, describe, error_body};
+use super::options::strict_flag;
 use super::search::MAX_MSEARCH;
 use super::{ApiError, ApiResult, settings};
 use crate::Node;
@@ -307,10 +308,19 @@ fn stored_values(value: &Value, path: &str, field: &FieldMapping, out: &mut Vec<
     }
 }
 
-async fn read(node: &Node, index: &str, id: &str, params: &Params, source: Source) -> ApiResult<Option<Hit>> {
+/// The index a name stands for, and the document in it.
+async fn read(
+    node: &Node,
+    index: &str,
+    id: &str,
+    params: &Params,
+    source: Source,
+) -> ApiResult<(String, Option<Hit>)> {
     let max_staleness = max_staleness(node, params)?;
+    let index = node.metastore.index_to_read(index, node.config.search.manifest_staleness).await?;
     let ids = vec![id.to_string()];
-    Ok(node.search.documents(index, ids, source.filter(), max_staleness).await?.remove(id))
+    let hit = node.search.documents(&index, ids, source.filter(), max_staleness).await?.remove(id);
+    Ok((index.into_owned(), hit))
 }
 
 /// `GET /{index}/_doc/{id}`.
@@ -320,7 +330,7 @@ pub(super) async fn get(
     Query(params): Query<Params>,
 ) -> ApiResult<Response> {
     let reading = Reading::from_params(&params)?;
-    let hit = read(&node, &index, &id, &params, reading.needs()).await?;
+    let (index, hit) = read(&node, &index, &id, &params, reading.needs()).await?;
     let document = Document::new(&node, &index, &id, hit.as_ref(), &reading)?;
     let status = if document.found == Some(true) { StatusCode::OK } else { StatusCode::NOT_FOUND };
     Ok((status, Json(document)).into_response())
@@ -336,7 +346,7 @@ pub(super) async fn get_source(
     if !reading.source().is_wanted() {
         return Err(ApiError(validation_failed(&["fetching source can not be disabled".into()])));
     }
-    let hit = read(&node, &index, &id, &params, reading.source()).await?;
+    let (index, hit) = read(&node, &index, &id, &params, reading.source()).await?;
     // Not of another version than the caller asked for.
     let document = Document::new(&node, &index, &id, hit.as_ref(), &reading)?;
     match document.source {
@@ -489,7 +499,9 @@ async fn get_many(node: &Node, index: Option<&str>, params: &Params, body: &[u8]
     let searches = lookups.into_iter().map(|Lookup { index, source, mut ids }| async move {
         ids.sort_unstable();
         ids.dedup();
-        node.search.documents(&index, ids, source.filter(), max_staleness).await
+        let index = node.metastore.index_to_read(&index, node.config.search.manifest_staleness).await?;
+        let hits = node.search.documents(&index, ids, source.filter(), max_staleness).await?;
+        Ok((index.into_owned(), hits))
     });
     let mut found = Vec::with_capacity(indexes.len());
     let mut searches = futures::stream::iter(searches).buffered(LOOKUPS_AT_ONCE);
@@ -507,12 +519,16 @@ async fn get_many(node: &Node, index: Option<&str>, params: &Params, body: &[u8]
         docs: Vec<Document<'a>>,
     }
     let docs = wanted.iter().map(|(lookup, id, reading)| {
-        let index = &indexes[*lookup];
         let document = match &found[*lookup] {
-            Ok(hits) => Document::new(node, index, id, hits.get(id), reading),
+            Ok((index, hits)) => Document::new(node, index, id, hits.get(id), reading),
             Err(error) => Err(error.clone()),
         };
-        document.unwrap_or_else(|error| Document { index, id, error: Some(error), ..Document::default() })
+        document.unwrap_or_else(|error| Document {
+            index: &indexes[*lookup],
+            id,
+            error: Some(error),
+            ..Document::default()
+        })
     });
     let docs: Vec<Document<'_>> = docs.collect();
     // One document can be asked for many times.
@@ -698,6 +714,7 @@ async fn write(
     if !problems.is_empty() {
         return Err(validation_failed(&problems).into());
     }
+    let index = node.index_to_write(&index, strict_flag(params, "require_alias")?.unwrap_or(false)).await?;
     let mut items = node.write(&index, vec![input], may_create.0).await?;
     let item = items.pop().ok_or_else(|| Error::internal("ingest returned no result"))?;
     let telling = Telling::of(node, &index, forced_refresh);
