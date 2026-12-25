@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::kind::mapping_error;
+use crate::names::priority;
 use crate::source::{merge_source, settle_source};
 use crate::{Error, FieldType, Kind, Problem, Result, vectors};
 
@@ -157,7 +158,37 @@ impl FieldMapping {
     /// Whether it is an object that has no objects in it: what lies further
     /// down has a name with dots.
     pub fn is_dotted(&self) -> bool {
-        self.kind.is_object() && is_dotted(&self.options)
+        self.kind == Kind::Passthrough || (self.kind.is_object() && is_dotted(&self.options))
+    }
+
+    /// Whether it is no field, but another name for one.
+    pub fn is_alias(&self) -> bool {
+        self.kind == Kind::Alias
+    }
+
+    /// The same field as one that tells time series apart, if it can be that.
+    pub fn as_dimension(mut self) -> Result<Self> {
+        self.become_dimension().map(|()| self)
+    }
+
+    fn become_dimension(&mut self) -> Result<()> {
+        if !self.kind.can_be_dimension() {
+            return Ok(());
+        }
+        self.options.insert("time_series_dimension".into(), true.into());
+        self.settle_series()
+    }
+
+    /// Whether the fields in this object are to be dimensions.
+    pub fn has_dimensions(&self) -> bool {
+        self.kind == Kind::Passthrough && self.flag("time_series_dimension", false)
+    }
+
+    fn pass_on(&mut self) -> Result<()> {
+        match self.has_dimensions() {
+            true => self.properties.values_mut().try_for_each(Self::become_dimension),
+            false => Ok(()),
+        }
     }
 
     /// Checks the options, and drops those that say what holds anyway.
@@ -177,7 +208,8 @@ impl FieldMapping {
             )));
         }
         for (option, value) in &self.options {
-            if self.kind.is_object() && self.kind.check_option(path, option).is_err() {
+            let is_no_field = self.kind.is_object() || self.is_alias();
+            if is_no_field && self.kind.check_option(path, option).is_err() {
                 return Err(mapping_error(format!(
                     "Mapping definition for [{path}] has unsupported parameters:  [{option} : {}]",
                     java_text(value)
@@ -192,6 +224,17 @@ impl FieldMapping {
             }
         }
         settle_subobjects(&mut self.options)?;
+        if self.is_alias() && self.text("path").is_none() {
+            return Err(mapping_error(format!("The [path] property must be specified for field [{path}].")));
+        }
+        if self.kind == Kind::Passthrough {
+            let Some(Ok(priority)) = priority(self.options.get("priority")) else {
+                return Err(mapping_error(format!(
+                    "Pass-through object [{path}] is missing a non-negative value for parameter [priority]"
+                )));
+            };
+            self.options.insert("priority".into(), priority.into());
+        }
         for option in FLAGS {
             let Some(value) = self.options.get_mut(*option) else { continue };
             match value {
@@ -229,7 +272,7 @@ impl FieldMapping {
                     "Field name [{name}] which is a multi field of [{path}] cannot contain '.'"
                 )));
             }
-            if field.kind.is_object() {
+            if field.kind.is_object() || field.is_alias() {
                 return Err(mapping_error(format!(
                     "Type [{}] cannot be used in multi field",
                     field.kind.name()
@@ -249,13 +292,14 @@ impl FieldMapping {
         }
         let dynamic = self.dynamic().unwrap_or(dynamic);
         let dotted = self.kind == Kind::Flattened || self.is_dotted();
-        settle_fields(&mut self.properties, path, dynamic, dotted)
+        settle_fields(&mut self.properties, path, dynamic, dotted)?;
+        self.pass_on()
     }
 
     /// What only makes sense for measurements over time.
     fn settle_series(&mut self) -> Result<()> {
         let is_dimension = self.flag("time_series_dimension", false);
-        if !is_dimension {
+        if !is_dimension && self.kind != Kind::Passthrough {
             self.options.remove("time_series_dimension");
         }
         if is_dimension && !self.flag("doc_values", true) {
@@ -327,6 +371,29 @@ impl FieldMapping {
         }
         if self.text("index_options") == Some("freqs") {
             return refuse(format!("field [{path}]: [index_options] [freqs] is not supported yet"));
+        }
+        if let Some(given) = self.options.get_mut("passthrough") {
+            let Value::Object(options) = given else {
+                let given = java_text(given);
+                return refuse(format!(
+                    "[passthrough] must be an object with a [priority] field, got [{given}]"
+                ));
+            };
+            match priority(options.get("priority")) {
+                Some(Ok(priority)) => options.insert("priority".into(), priority.into()),
+                Some(Err(number)) => {
+                    return refuse(format!("[passthrough.priority] must be non-negative, got [{number}]"));
+                }
+                None => return refuse("[passthrough] requires a [priority] field".into()),
+            };
+            if let Some(unknown) = options.keys().find(|option| *option != "priority") {
+                return refuse(format!("unknown parameter [{unknown}] in [passthrough] of field [{path}]"));
+            }
+            if self.properties.is_empty() {
+                return refuse(format!(
+                    "Flattened field [{path}] has [passthrough] set but no [properties] defined"
+                ));
+            }
         }
         for (key, field) in &self.properties {
             if key.split('.').any(|part| part.trim().is_empty()) {
@@ -430,12 +497,28 @@ impl FieldMapping {
     /// `dynamic` is what holds in the object it is in.
     fn merge(&mut self, new: &FieldMapping, path: &str, dynamic: Dynamic) -> Result<()> {
         let conflict = |reason: String| Error::from(Problem::bad("illegal_argument_exception", reason));
+        if (self.kind, new.kind) == (Kind::Object, Kind::Passthrough) {
+            self.kind = new.kind;
+            self.options.remove("subobjects");
+            self.options.extend(new.options.clone());
+            arrange(&mut self.properties, path, dynamic, true)?;
+        }
         if self.kind != new.kind {
             // Naming fields of an object says nothing about its type.
-            let only_names =
-                new.kind == Kind::Object && self.kind == Kind::Nested && !new.properties.is_empty();
+            let only_names = new.kind == Kind::Object
+                && match self.kind {
+                    Kind::Passthrough => true,
+                    kind => kind == Kind::Nested && !new.properties.is_empty(),
+                };
             if !only_names {
                 return Err(conflict(match (self.kind.is_object(), new.kind.is_object()) {
+                    _ if self.is_alias() => format!(
+                        "Cannot merge a field alias mapping [{path}] with a mapping that is not for a field \
+                         alias."
+                    ),
+                    (true, true) if new.kind == Kind::Nested => {
+                        format!("can't merge a non-nested mapping [{path}] with a nested mapping")
+                    }
                     (true, true) => {
                         format!("object mapping [{path}] can't be changed from nested to non-nested")
                     }
@@ -454,8 +537,14 @@ impl FieldMapping {
             }
         }
         if self.kind.is_object() {
+            let is_open = self.kind == Kind::Passthrough;
             for (option, value) in &new.options {
-                if option != "dynamic" && self.options.get(option) != Some(value) {
+                let changeable = match option.as_str() {
+                    "dynamic" => true,
+                    "priority" | "time_series_dimension" => is_open,
+                    _ => false,
+                };
+                if !changeable && self.options.get(option) != Some(value) {
                     // Naming what holds anyway changes nothing.
                     if option == "subobjects" && self.is_dotted() == is_dotted(&new.options) {
                         continue;
@@ -467,7 +556,11 @@ impl FieldMapping {
                 self.options.insert(option.clone(), value.clone());
             }
             let dynamic = self.dynamic().unwrap_or(dynamic);
-            let new = joined(&new.properties, path, dynamic, self.is_dotted())?;
+            let mut new = joined(&new.properties, path, dynamic, self.is_dotted())?;
+            if self.has_dimensions() {
+                new.to_mut().values_mut().try_for_each(Self::become_dimension)?;
+                self.pass_on()?;
+            }
             return merge_fields(&mut self.properties, &new, path, dynamic);
         }
         if self.kind == Kind::DenseVector {
@@ -477,7 +570,7 @@ impl FieldMapping {
         let mut fixed = self.options.keys().chain(new.options.keys());
         let changeable = |option: &str| match (self.kind, option) {
             (Kind::Flattened | Kind::GeoPoint, "null_value") => false,
-            (Kind::Flattened, "depth_limit") => true,
+            (Kind::Flattened, "depth_limit" | "passthrough") | (Kind::Alias, "path") => true,
             _ => CHANGEABLE.contains(&option),
         };
         let changed =
@@ -568,8 +661,7 @@ fn is_default(kind: Kind, option: &str, value: &Value) -> bool {
             | "index_phrases"
             | "include_in_parent"
             | "include_in_root"
-            | "split_queries_on_whitespace"
-            | "time_series_dimension",
+            | "split_queries_on_whitespace",
             Value::Bool(value),
         ) => !value,
         ("null_value", Value::Null) => true,
@@ -653,7 +745,7 @@ fn add_missing(fields: &mut BTreeMap<String, FieldMapping>, new: &BTreeMap<Strin
     added
 }
 
-fn full(path: &str, name: &str) -> String {
+pub(crate) fn full(path: &str, name: &str) -> String {
     if path.is_empty() { name.to_owned() } else { format!("{path}.{name}") }
 }
 
@@ -679,13 +771,13 @@ fn joined<'a>(
     dynamic: Dynamic,
     dotted: bool,
 ) -> Result<Cow<'a, BTreeMap<String, FieldMapping>>> {
-    if !dotted || fields.values().all(|field| field.kind != Kind::Object) {
+    if !dotted || !fields.values().any(|field| matches!(field.kind, Kind::Object | Kind::Passthrough)) {
         return Ok(Cow::Borrowed(fields));
     }
     let mut out = BTreeMap::new();
     for (name, field) in fields {
         let full = full(path, name);
-        if field.kind != Kind::Object {
+        if !matches!(field.kind, Kind::Object | Kind::Passthrough) {
             add_joined(&mut out, name.clone(), field.clone(), &full, dynamic)?;
             continue;
         }
@@ -695,6 +787,9 @@ fn joined<'a>(
                  Auto-flattening [{full}] failed because {why}"
             )))
         };
+        if field.kind == Kind::Passthrough {
+            return refuse("the value of [type] is [passthrough]".into());
+        }
         let says = |option: &str| field.options.get(option).map(java_text);
         if let Some(own) = field.dynamic().filter(|own| *own != dynamic) {
             let [own, around] = [own, dynamic].map(|dynamic| dynamic.name().to_uppercase());
@@ -1124,12 +1219,16 @@ impl Mapping {
     }
 
     /// Every field that holds values, sub-fields right after their parent.
+    /// Aliases do not.
     pub fn leaves(&self) -> Vec<Leaf<'_>> {
         fn walk<'a>(fields: &'a BTreeMap<String, FieldMapping>, path: &str, out: &mut Vec<Leaf<'a>>) {
             for (name, field) in fields {
                 let path = if path.is_empty() { name.clone() } else { format!("{path}.{name}") };
                 if field.kind.is_object() {
                     walk(&field.properties, &path, out);
+                    continue;
+                }
+                if field.is_alias() {
                     continue;
                 }
                 out.push(Leaf { path: path.clone(), source: path.clone(), field, sub_field: false });

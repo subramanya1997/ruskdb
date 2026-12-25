@@ -89,12 +89,7 @@ impl Capability {
     }
 
     fn of_field(path: &str, mapping: &Mapping, mapper: &DocMapper) -> Option<Self> {
-        let mut path = path;
-        let mut field = mapping.get(path)?;
-        if field.kind == Kind::Alias {
-            path = field.text("path")?;
-            field = mapping.get(path)?;
-        }
+        let field = mapping.get(path)?;
         let (searchable, aggregatable) = match mapper.mapped(path) {
             Some(mapped) => (mapped.indexed || mapped.fast, mapped.fast && field.kind != Kind::Binary),
             None => {
@@ -127,6 +122,7 @@ impl Capability {
             kind: family(field.kind),
             searchable,
             aggregatable,
+            passthrough: (field.kind == Kind::Flattened).then(|| field.passes_through().is_some()),
             meta: meta.map(|(key, value)| (key.clone(), java_text(value))).collect(),
             ..Self::default()
         })
@@ -206,6 +202,12 @@ fn fields_of(mapping: &Mapping, mapper: &DocMapper, asked: &FieldsAsked, filters
             }
             if let Some(found) = Capability::of_field(&leaf.path, mapping, mapper) {
                 fields.insert(leaf.path, found);
+            }
+        }
+        for (name, own) in mapper.other_names().filter(|(name, _)| named(name)) {
+            if let Some(found) = Capability::of_field(own, mapping, mapper) {
+                // What passes on its keys is the field, not a name for it.
+                fields.insert(name.to_owned(), Capability { passthrough: None, ..found });
             }
         }
     }
@@ -392,12 +394,10 @@ impl SearchService {
         let manifest = &part.manifest;
         let ctx = self.context(manifest)?;
         let mapper = ctx.builder.mapper();
-        let mapping = &manifest.config.mapping;
         let mut wanted: Vec<(String, Field)> = Vec::new();
         let mut filled = HashSet::new();
         for path in fields.keys() {
-            let target = mapping.get(path).filter(|field| field.kind == Kind::Alias);
-            match mapper.mapped(target.and_then(|field| field.text("path")).unwrap_or(path)) {
+            match mapper.mapped(path) {
                 // Not known, so it is not left out.
                 Some(MappedField { kept: true, kind: Kind::Binary, .. }) | None => {
                     filled.insert(path.clone());

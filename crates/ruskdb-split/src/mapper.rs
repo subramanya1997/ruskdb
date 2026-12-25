@@ -1,13 +1,13 @@
 //! Turns an index mapping into a tantivy schema, and says how each field is
 //! indexed and queried.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::ops::Bound;
 
 use ruskdb_analysis::{Analyzer, Expansion, Registry, TantivyAnalyzer};
 use ruskdb_common::{
     Error, FieldMapping, FieldType, IndexConfig, IndexMode, KeptSource, Kind, Leaf, Part, Problem, Result,
-    Routing, TIMESTAMP, java_text, mapping_error,
+    Routing, TIMESTAMP, glob, java_text, mapping_error,
 };
 use ruskdb_dates::{DateError, DateFormat};
 use ruskdb_geo::Rules;
@@ -214,6 +214,8 @@ pub struct DocMapper {
     pub(crate) vectors: Vec<VectorField>,
     /// For each flattened field what holds its values with their keys.
     pub(crate) with_keys: HashMap<String, MappedField>,
+    /// Names that fields go by besides their own, each with that.
+    pub(crate) others: HashMap<String, String>,
     pub(crate) timestamp: Option<Field>,
     /// The number of the field that each document has to have one value for.
     pub(crate) required_time: Option<usize>,
@@ -725,6 +727,7 @@ impl DocMapper {
             names,
             vectors,
             with_keys,
+            others: config.mapping.other_names().into_iter().collect(),
             timestamp,
             required_time,
             tokenizers,
@@ -749,6 +752,7 @@ impl DocMapper {
             return Err(mapping_error(format!("Failed to parse mapping: {reason}")));
         }
         config.mapping.check_timestamp()?;
+        config.mapping.check_other_names()?;
         Self::new(config).and_then(|_| check_templates(config)).map_err(|cause| {
             let cause = as_problem(cause);
             let reason = format!("Failed to parse mapping: {}", cause.reason);
@@ -781,13 +785,29 @@ impl DocMapper {
         &self.tokenizers
     }
 
+    /// What the field that goes by `name` is really called.
+    pub fn own_name<'a>(&'a self, name: &'a str) -> &'a str {
+        if self.others.is_empty() { name } else { self.others.get(name).map_or(name, String::as_str) }
+    }
+
+    /// The names that fields go by besides their own, each with that.
+    pub fn other_names(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.others.iter().map(|(name, own)| (name.as_str(), own.as_str()))
+    }
+
+    /// Whether `name` is not a field itself, but goes for one.
+    pub(crate) fn is_other_name(&self, name: &str) -> bool {
+        !self.others.is_empty() && self.others.contains_key(name)
+    }
+
     /// All there is to know about a field.
     pub fn mapped(&self, name: &str) -> Option<&MappedField> {
-        self.names.get(name).map(|n| &self.fields[*n])
+        self.names.get(self.own_name(name)).map(|n| &self.fields[*n])
     }
 
     /// A field of vectors.
     pub fn vector(&self, name: &str) -> Option<&VectorField> {
+        let name = self.own_name(name);
         self.vectors.iter().find(|field| *field.name == *name)
     }
 
@@ -911,7 +931,7 @@ impl DocMapper {
     /// The tantivy field and type for a field name.
     pub fn field(&self, name: &str) -> Option<(Field, FieldType)> {
         let system = |field: fn(&SystemFields) -> Field| self.system.as_ref().map(field);
-        let field = match name {
+        let field = match self.own_name(name) {
             ID_FIELD => Some(self.id),
             "_routing" => system(|s| s.routing),
             "_ignored" => system(|s| s.ignored),
@@ -923,7 +943,10 @@ impl DocMapper {
     /// The fields that `name` stands for when asking whether there is any
     /// value: itself, or everything in the object of that name.
     pub fn within<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a MappedField> {
-        let object = self.mapped(name).is_none().then(|| self.inside(name));
+        let is_inside = move |other: &str| other.strip_prefix(name).is_some_and(|rest| rest.starts_with('.'));
+        let others = self.other_names().filter(move |(other, _)| is_inside(other));
+        let others = others.filter_map(|(_, own)| self.mapped(own));
+        let object = self.mapped(name).is_none().then(|| self.inside(name).chain(others));
         self.mapped(name).into_iter().chain(object.into_iter().flatten())
     }
 
@@ -939,12 +962,20 @@ impl DocMapper {
         self.inside(name).next().is_some()
     }
 
-    /// The mapped fields that a name with `*` in it stands for.
+    /// The mapped fields that a name with `*` in it stands for. They are not
+    /// found by other names than their own.
     pub fn matching<'a>(&'a self, pattern: &'a str) -> impl Iterator<Item = &'a MappedField> {
-        let named = self.mapped(pattern);
+        let named = self.names.get(pattern).map(|n| &self.fields[*n]);
         let matching = move |field: &&MappedField| ruskdb_common::glob(pattern, &field.name);
         let others = pattern.contains('*').then(|| self.fields.iter().filter(matching));
         named.into_iter().chain(others.into_iter().flatten())
+    }
+
+    /// The same by any name, each field once.
+    pub fn called<'a>(&'a self, pattern: &'a str) -> impl Iterator<Item = &'a MappedField> {
+        let others = self.other_names().filter(|(name, own)| glob(pattern, name) && !glob(pattern, own));
+        let others: BTreeSet<&str> = others.map(|(_, own)| own).collect();
+        self.matching(pattern).chain(others.into_iter().filter_map(|own| self.mapped(own)))
     }
 
     /// Every mapped field, sub-fields included.

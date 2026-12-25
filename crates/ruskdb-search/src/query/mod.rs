@@ -337,7 +337,7 @@ impl QueryBuilder {
                 out.push((pattern.to_string(), boost));
                 continue;
             }
-            for field in self.mapper.matching(pattern) {
+            for field in self.mapper.called(pattern) {
                 if !by_name && !is_searched_by_pattern(field) {
                     continue;
                 }

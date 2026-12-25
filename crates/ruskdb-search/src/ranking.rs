@@ -292,7 +292,8 @@ impl Key {
 
     fn resolve(key: &SortKey, builder: &QueryBuilder, occasion: &Occasion, number: u64) -> Result<Self> {
         let (mapper, index) = (builder.mapper(), &*builder.fields().index);
-        let plain = |by: By, held: Held| Self::new(&key.field, by, held, key.descending);
+        let field = &*mapper.whole_name(&key.field);
+        let plain = |by: By, held: Held| Self::new(field, by, held, key.descending);
         if let Some(SortScript { kind, script }) = &key.script {
             let (context, held) = match kind {
                 ScriptKind::Number => (Context::NumberSort, Held::Double),
@@ -311,12 +312,12 @@ impl Key {
             "_id" => return Err(illegal(no_id_column(mapper))),
             _ => {}
         }
-        let (by, native, kind) = match mapper.holder(&key.field) {
-            Some((field, column)) => {
-                let held = Held::of(field).filter(|_| field.fast);
-                let held = held.ok_or_else(|| no_column(mapper, index, &key.field))?;
+        let (by, native, kind) = match mapper.holder(field) {
+            Some((mapped, column)) => {
+                let held = Held::of(mapped).filter(|_| mapped.fast);
+                let held = held.ok_or_else(|| no_column(mapper, index, field))?;
                 if held == Held::Span {
-                    let reason = format!("Sorting by range field [{}] is not supported", key.field);
+                    let reason = format!("Sorting by range field [{field}] is not supported");
                     return Err(illegal(reason));
                 }
                 if held == Held::Point {
@@ -325,14 +326,13 @@ impl Key {
                     return Err(illegal(reason));
                 }
                 if held == Held::Bytes {
-                    let kind = field.kind.name();
+                    let kind = mapped.kind.name();
                     return Err(illegal(format!(
-                        "sorting by the field [{}] of type [{kind}] is not supported yet",
-                        key.field
+                        "sorting by the field [{field}] of type [{kind}] is not supported yet"
                     )));
                 }
-                let is_key = column != key.field;
-                (if is_key { By::Key(column.into_owned()) } else { By::Column(held) }, held, field.kind)
+                let is_key = column != field;
+                (if is_key { By::Key(column.into_owned()) } else { By::Column(held) }, held, mapped.kind)
             }
             None => match (key.field.as_str(), mapper.system_fields(), &key.unmapped_type) {
                 // Kept beside the splits, not in a column.

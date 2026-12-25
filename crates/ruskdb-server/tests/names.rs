@@ -1,0 +1,338 @@
+//! What fields are called: names with dots, and other names for a field. The
+//! answers are those of Elasticsearch 9.6.
+
+mod common;
+
+use common::Api;
+use serde_json::{Value, json};
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fields_can_have_dots_in_their_names() {
+    let api = Api::new();
+    let long = json!({ "type": "long" });
+    let templates = json!([
+        { "m": { "match": "m", "match_mapping_type": "object", "mapping": { "type": "object", "subobjects": false } } },
+        { "f": { "match": "*.flat", "match_mapping_type": "object", "mapping": { "type": "flattened" } } },
+    ]);
+    let body = json!({ "subobjects": false, "dynamic_templates": templates, "properties": { "o": { "properties": { "x": long } } } });
+    api.ok("PUT", "/d", json!({ "mappings": body })).await;
+    for (id, document) in [
+        json!({ "time": 10, "time.max": 100, "o": { "x": 1, "y": { "z": [2, 3] } } }),
+        json!({ "time": { "max": 7, "min": 1 }, "o.x": 5, "l": [{ "k": 1 }, { "k": [2] }], "a.flat": { "b": { "c": "v" } } }),
+        json!({ "o": 6, "none": {}, "text": "one two", "text.more": true }),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        api.ok("PUT", &format!("/d/_doc/{}?refresh", id + 1), document).await;
+    }
+    let mapping = api.get("/d/_mapping").await["d"]["mappings"].clone();
+    let types: Vec<_> = mapping["properties"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(name, field)| format!("{name}:{}", field["type"].as_str().unwrap()))
+        .collect();
+    let expected = [
+        "a.flat:flattened",
+        "l.k:long",
+        "o:long",
+        "o.x:long",
+        "o.y.z:long",
+        "text:text",
+        "text.more:boolean",
+        "time:long",
+        "time.max:long",
+        "time.min:long",
+    ];
+    assert_eq!(types, expected);
+    for (query, ids) in [
+        (json!({ "term": { "time": 10 } }), &["1"][..]),
+        (json!({ "range": { "time.max": { "gte": 7 } } }), &["1", "2"]),
+        (json!({ "terms": { "l.k": [2] } }), &["2"]),
+        (json!({ "term": { "a.flat.b.c": "v" } }), &["2"]),
+        (json!({ "exists": { "field": "o.y" } }), &["1"]),
+        (json!({ "exists": { "field": "o" } }), &["3"]),
+        (json!({ "match": { "text": "two" } }), &["3"]),
+    ] {
+        let body = json!({ "query": query, "sort": ["_doc"] });
+        let answer = api.ok("POST", "/d/_search", body.clone()).await;
+        let hits = answer["hits"]["hits"].as_array().unwrap();
+        assert_eq!(hits.iter().map(|hit| &hit["_id"]).collect::<Vec<_>>(), ids, "{body}");
+    }
+    let body = json!({ "fields": ["time*", "o.*", "l.k"], "docvalue_fields": ["o.x"], "sort": ["_doc"], "_source": false });
+    let answer = api.ok("POST", "/d/_search", body).await;
+    let shown: Vec<_> =
+        answer["hits"]["hits"].as_array().unwrap().iter().map(|hit| hit["fields"].clone()).collect();
+    assert_eq!(shown[0], json!({ "time": [10], "time.max": [100], "o.x": [1], "o.y.z": [2, 3] }));
+    assert_eq!(shown[1], json!({ "time.max": [7], "time.min": [1], "o.x": [5], "l.k": [1, 2] }));
+    assert!(answer["hits"]["hits"][1].get("ignored_field_values").is_none(), "{answer}");
+    let caps = &api.get("/d/_field_caps?fields=time*,o*").await["fields"];
+    assert!(caps["time"]["long"].is_object() && caps["time.max"]["long"].is_object(), "{caps}");
+    assert!(caps["o"]["long"].is_object() && caps["o.y"]["object"].is_object(), "{caps}");
+
+    // Objects of a mapping are only another way to write these names.
+    let new = json!({ "properties": { "o": { "properties": { "w": { "type": "ip" } } } } });
+    api.ok("PUT", "/d/_mapping", new).await;
+    let field = &api.get("/d/_mapping/field/o.w").await["d"]["mappings"]["o.w"];
+    assert_eq!(*field, json!({ "full_name": "o.w", "mapping": { "o.w": { "type": "ip" } } }));
+    for (method, path, body, expected) in [
+        (
+            "PUT",
+            "/d/_mapping",
+            json!({ "properties": { "o.w": long } }),
+            "mapper [o.w] cannot be changed from type",
+        ),
+        ("PUT", "/d/_mapping", json!({ "subobjects": true }), "the [subobjects] parameter can't be updated"),
+        (
+            "PUT",
+            "/d/_doc/4",
+            json!({ "s": "x", "s.keyword": "y" }),
+            "Field [s.keyword] is defined more than once",
+        ),
+        ("PUT", "/d/_doc/4", json!({ "l": [{ "k": "x" }] }), "failed to parse field [l.k] of type [long]"),
+    ] {
+        let (status, answer) = api.call(method, path, body).await;
+        assert!(status == 400 && answer.to_string().contains(expected), "{answer}");
+    }
+
+    // An object of such fields among others, as a template makes it.
+    api.ok("PUT", "/e", json!({ "mappings": { "dynamic_templates": templates } })).await;
+    api.ok(
+        "PUT",
+        "/e/_doc/1?refresh",
+        json!({ "m": { "a": 1, "a.b": 2 }, "o": { "m": { "x": { "y": 1 } } } }),
+    )
+    .await;
+    api.ok("PUT", "/e/_doc/2?refresh", json!({ "m.e.f": 1, "m": { "e": 3 }, "p.q": 1 })).await;
+    let inner = |fields: Value| json!({ "subobjects": false, "properties": fields });
+    let expected = json!({
+        "m": inner(json!({ "a": long, "a.b": long, "e": long, "e.f": long })),
+        "o": { "properties": { "m": inner(json!({ "x.y": long })) } }, "p": { "properties": { "q": long } },
+    });
+    assert_eq!(api.get("/e/_mapping").await["e"]["mappings"]["properties"], expected);
+    let strict = json!({ "properties": { "m": { "dynamic": "strict", "type": "object" } } });
+    api.ok("PUT", "/e/_mapping", strict).await;
+    for (document, name) in [
+        (json!({ "m": { "a": { "c": 1 } } }), "[a.c] within [m]"),
+        (json!({ "m.a.c": 1 }), "[a.c] within [m]"),
+        (json!({ "m": { "z": { "y": 1 } } }), "[z] within [m]"),
+    ] {
+        let (status, answer) = api.call("PUT", "/e/_doc/3", document).await;
+        assert!(status == 400 && answer.to_string().contains(name), "{answer}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fields_go_by_other_names() {
+    let api = Api::new();
+    let alias = |path: &str| json!({ "type": "alias", "path": path });
+    let properties = json!({
+        "k": { "type": "keyword", "store": true }, "t": { "type": "text", "fields": { "raw": { "type": "keyword" } } },
+        "d": { "type": "date", "format": "yyyy" }, "f": { "type": "flattened" }, "r": { "type": "integer_range" },
+        "n": { "type": "long", "index": false }, "c": { "type": "keyword", "index": false },
+        "kk": alias("k"), "o.tt": alias("t"), "raw": alias("t.raw"), "dd": alias("d"), "ff": alias("f"),
+        "rr": alias("r"), "nn": alias("n"), "cc": alias("c"),
+    });
+    api.ok("PUT", "/a", json!({ "mappings": { "properties": properties } })).await;
+    for (id, n) in [(1, 3), (2, 7)] {
+        let document = json!({
+            "k": format!("v{id}"), "t": "some words", "d": format!("202{id}"), "f": { "x": { "y": format!("w{id}") } },
+            "r": { "gte": n, "lt": n + 2 }, "n": n, "c": format!("c{id}"),
+        });
+        api.ok("PUT", &format!("/a/_doc/{id}?refresh"), document).await;
+    }
+    for (query, ids) in [
+        (json!({ "term": { "kk": "v1" } }), &["1"][..]),
+        (json!({ "prefix": { "kk": "v" } }), &["1", "2"]),
+        (json!({ "match_phrase": { "o.tt": "some words" } }), &["1", "2"]),
+        (json!({ "multi_match": { "query": "words", "fields": ["o.*"] } }), &["1", "2"]),
+        (json!({ "query_string": { "query": "o.tt:words AND kk:v2 AND _exists_:raw" } }), &["2"]),
+        (json!({ "range": { "dd": { "gte": "2022" } } }), &["2"]),
+        (json!({ "range": { "rr": { "gte": 8 } } }), &["2"]),
+        (json!({ "range": { "nn": { "lt": 7 } } }), &["1"]),
+        (json!({ "wildcard": { "cc": "*2" } }), &["2"]),
+        (json!({ "term": { "ff.x.y": "w2" } }), &["2"]),
+        (json!({ "exists": { "field": "o" } }), &["1", "2"]),
+        (json!({ "exists": { "field": "ff.x" } }), &[]),
+        (json!({ "exists": { "field": "ff.x.y" } }), &["1", "2"]),
+    ] {
+        let body = json!({ "query": query, "sort": ["nn"] });
+        let answer = api.ok("POST", "/a/_search", body.clone()).await;
+        let hits = answer["hits"]["hits"].as_array().unwrap();
+        assert_eq!(hits.iter().map(|hit| &hit["_id"]).collect::<Vec<_>>(), ids, "{body}");
+    }
+    let body = json!({
+        "query": { "match": { "t": "words" } }, "highlight": { "fields": { "o.tt": {} } }, "size": 1, "_source": false,
+        "sort": [{ "ff.x.y": "desc" }, { "kk": "desc" }, "dd"], "collapse": { "field": "kk", "inner_hits": { "name": "same" } },
+        "fields": ["kk", "o.*", "raw", "dd", "ff", "ff.x.y", "rr"], "docvalue_fields": ["nn", "cc"],
+        "aggs": {
+            "words": { "terms": { "field": "kk" } }, "keys": { "terms": { "field": "ff.x.y" } },
+            "sum": { "sum": { "field": "nn" } },
+            "years": { "date_histogram": { "field": "dd", "calendar_interval": "year" } },
+            "spans": { "histogram": { "field": "rr", "interval": 10 } },
+        },
+    });
+    let answer = api.ok("POST", "/a/_search", body).await;
+    let hit = &answer["hits"]["hits"][0];
+    assert_eq!(hit["sort"], json!(["w2", "v2", 1640995200000_i64]));
+    assert_eq!(hit["highlight"], json!({ "o.tt": ["some <em>words</em>"] }));
+    assert_eq!(hit["inner_hits"]["same"]["hits"]["total"]["value"], 1);
+    let shown = json!({
+        "kk": ["v2"], "o.tt": ["some words"], "raw": ["some words"], "dd": ["2022"], "ff": [{ "x": { "y": "w2" } }],
+        "ff.x.y": ["w2"], "rr": [{ "gte": 7, "lt": 9 }], "nn": [7], "cc": ["c2"],
+    });
+    assert_eq!(hit["fields"], shown);
+    let keys = |name: &str, key: &str| {
+        let buckets = answer["aggregations"][name]["buckets"].as_array().unwrap();
+        buckets.iter().map(|bucket| bucket[key].clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        (keys("words", "key"), keys("keys", "key")),
+        (vec![json!("v1"), json!("v2")], vec![json!("w1"), json!("w2")])
+    );
+    assert_eq!(
+        (keys("years", "key_as_string"), keys("spans", "doc_count")),
+        (vec![json!("2021"), json!("2022")], vec![json!(2)])
+    );
+    assert_eq!(answer["aggregations"]["sum"]["value"], 10.0);
+    let stored = api.ok("POST", "/a/_search", json!({ "stored_fields": ["k*"], "size": 1 })).await;
+    assert_eq!(stored["hits"]["hits"][0]["fields"], json!({ "k": ["v1"], "kk": ["v1"] }));
+    let caps = &api.get("/a/_field_caps?fields=kk,o.tt,ff,nn&include_empty_fields=false").await["fields"];
+    let types = ["kk", "o.tt", "ff", "nn"]
+        .map(|name| caps[name].as_object().unwrap().keys().next().unwrap().as_str());
+    assert_eq!(types, ["keyword", "text", "flattened", "long"]);
+    assert!(caps["ff"]["flattened"].get("passthrough").is_none(), "{caps}");
+    let field = &api.get("/a/_mapping/field/o.tt").await["a"]["mappings"]["o.tt"];
+    assert_eq!(*field, json!({ "full_name": "o.tt", "mapping": { "tt": alias("t") } }));
+
+    for (method, path, body, expected) in [
+        ("PUT", "/a/_doc/3", json!({ "kk": "v" }), "Cannot write to a field alias [kk]."),
+        (
+            "PUT",
+            "/a/_doc/3",
+            json!({ "o": { "tt": { "x": null } } }),
+            "Cannot write to a field alias [o.tt].",
+        ),
+        (
+            "PUT",
+            "/a/_mapping",
+            json!({ "properties": { "z": alias("nope") } }),
+            "must refer to an existing field",
+        ),
+        (
+            "PUT",
+            "/a/_mapping",
+            json!({ "properties": { "kk": alias("raw") } }),
+            "cannot refer to another alias",
+        ),
+        (
+            "PUT",
+            "/a/_mapping",
+            json!({ "properties": { "kk": { "type": "keyword" } } }),
+            "Cannot merge a field alias mapping [kk]",
+        ),
+        (
+            "PUT",
+            "/b",
+            json!({ "mappings": { "properties": { "x": alias("x") } } }),
+            "an alias cannot refer to itself.",
+        ),
+    ] {
+        let (status, answer) = api.call(method, path, body).await;
+        assert!(status == 400 && answer.to_string().contains(expected), "{answer}");
+    }
+    api.ok(
+        "PUT",
+        "/a/_mapping",
+        json!({ "properties": { "kk": alias("c"), "i": { "type": "long", "copy_to": "nn" } } }),
+    )
+    .await;
+    let moved = api.ok("POST", "/a/_search", json!({ "query": { "term": { "kk": "c1" } } })).await;
+    assert_eq!(moved["hits"]["total"]["value"], 1);
+    let (status, answer) = api.call("PUT", "/a/_doc/3", json!({ "i": 1 })).await;
+    assert!(status == 400 && answer.to_string().contains("Cannot copy to a field alias [nn]."), "{answer}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn objects_can_be_left_out_of_names() {
+    let api = Api::new();
+    let (long, keyword) = (json!({ "type": "long" }), json!({ "type": "keyword" }));
+    let open = |priority: u64, fields: Value| json!({ "type": "passthrough", "priority": priority, "properties": fields });
+    let properties = json!({
+        "own": keyword, "low": open(1, json!({ "a": keyword, "b.c": long, "own": long })),
+        "o": { "properties": { "high": open(2, json!({ "a": long })) } },
+        "l": { "type": "flattened", "passthrough": { "priority": 0 }, "properties": { "status": keyword } },
+    });
+    api.ok("PUT", "/p", json!({ "mappings": { "properties": properties } })).await;
+    let document = json!({
+        "own": "x", "low": { "a": "low", "b": { "c": 3 }, "own": 4, "new": 1 }, "o.high.a": 5,
+        "l": { "status": "active", "other": "z" },
+    });
+    api.ok("PUT", "/p/_doc/1?refresh", document).await;
+    // Values for such a name are passed over, as the field lies elsewhere.
+    api.ok("PUT", "/p/_doc/2?refresh", json!({ "a": "text", "b": { "c": "text", "d": 1 }, "status": 5 }))
+        .await;
+    let mapping = api.get("/p/_mapping").await["p"]["mappings"]["properties"].clone();
+    let names =
+        |object: &Value| object["properties"].as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+    assert_eq!(
+        (names(&mapping["low"]), names(&mapping["b"])),
+        (vec!["a".into(), "b.c".into(), "new".into(), "own".into()], vec!["d".to_string()])
+    );
+    assert!(mapping.get("a").is_none() && mapping.get("status").is_none(), "{mapping}");
+    for (query, total) in [
+        (json!({ "term": { "a": 5 } }), 1),
+        (json!({ "range": { "b.c": { "gte": 3 } } }), 1),
+        (json!({ "term": { "low.b.c": 3 } }), 1),
+        (json!({ "term": { "own": "x" } }), 1),
+        (json!({ "term": { "own": "4" } }), 0),
+        (json!({ "term": { "new": 1 } }), 1),
+        (json!({ "term": { "status": "active" } }), 1),
+        (json!({ "exists": { "field": "b" } }), 2),
+    ] {
+        let answer = api.ok("POST", "/p/_search", json!({ "query": query })).await;
+        assert_eq!(answer["hits"]["total"]["value"], total, "{query}");
+    }
+    let body = json!({ "query": { "ids": { "values": ["1"] } }, "fields": ["*"], "_source": false });
+    let answer = api.ok("POST", "/p/_search", body).await;
+    let shown = json!({
+        "a": [5], "o.high.a": [5], "low.a": ["low"], "b.c": [3], "low.b.c": [3], "own": ["x"], "low.own": [4],
+        "new": [1], "low.new": [1], "l": [{ "status": "active", "other": "z" }], "l.status": ["active"],
+        "status": ["active"],
+    });
+    assert_eq!(answer["hits"]["hits"][0]["fields"], shown);
+    let caps = &api.get("/p/_field_caps?fields=*").await["fields"];
+    assert_eq!(caps["o.high"]["object"]["passthrough"], true);
+    assert_eq!(caps["o"]["object"]["passthrough"], false);
+    assert_eq!(caps["l"]["flattened"]["passthrough"], true);
+    assert_eq!(caps["a"]["long"]["type"], "long");
+    let same = json!({ "properties": { "q": open(2, json!({})) } });
+    let (status, answer) = api.call("PUT", "/p/_mapping", same).await;
+    assert!(status == 400 && answer.to_string().contains("conflicting param [priority=2]"), "{answer}");
+
+    // Dimensions are what is in the object, known or not.
+    let mut dimensions = open(1, json!({ "host": keyword }));
+    dimensions["time_series_dimension"] = true.into();
+    let properties = json!({ "@timestamp": { "type": "date" }, "at": dimensions });
+    let settings = json!({
+        "index.mode": "time_series", "index.routing_path": ["at.*"],
+        "index.time_series": { "start_time": "2020-01-01T00:00:00Z", "end_time": "2030-01-01T00:00:00Z" },
+    });
+    let body = json!({ "settings": settings, "mappings": { "properties": properties } });
+    api.ok("PUT", "/m", body).await;
+    for (host, pod) in [("a", 1), ("a", 2), ("b", 1)] {
+        let document = json!({ "@timestamp": "2021-01-01T00:00:00Z", "at": { "host": host, "pod": { "n": pod, "id": "p q" } }, "v": 1 });
+        api.ok("POST", "/m/_doc?refresh", document).await;
+    }
+    let mapping = api.get("/m/_mapping").await["m"]["mappings"]["properties"]["at"]["properties"].clone();
+    let dimension = |kind: &str| json!({ "type": kind, "time_series_dimension": true });
+    assert_eq!(
+        mapping,
+        json!({ "host": dimension("keyword"), "pod.id": dimension("keyword"), "pod.n": dimension("long") })
+    );
+    let aggs = json!({ "series": { "cardinality": { "field": "_tsid" } }, "hosts": { "terms": { "field": "host" } } });
+    let answer = api.ok("POST", "/m/_search", json!({ "size": 0, "aggs": aggs })).await;
+    assert_eq!(answer["aggregations"]["series"]["value"], 3);
+    assert_eq!(answer["aggregations"]["hosts"]["buckets"][0], json!({ "key": "a", "doc_count": 2 }));
+}

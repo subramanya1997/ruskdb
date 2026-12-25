@@ -57,6 +57,7 @@ impl Format {
 
 /// The format dates of a field are written in if nobody asks for another.
 pub(crate) fn date_format(ctx: &QueryContext, name: &str, kind: Kind) -> Result<DateFormat> {
+    let name = ctx.builder.mapper().own_name(name);
     let own = ctx.config.mapping.get(name).and_then(|field| field.text("format"));
     parse_date_format(own.unwrap_or(match kind {
         Kind::DateNanos => "strict_date_optional_time_nanos",

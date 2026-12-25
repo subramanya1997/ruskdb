@@ -221,7 +221,7 @@ fn each_field<'a>(
     for (name, field) in fields {
         let path = format!("{before}{name}");
         let inside = format!("{path}.");
-        if !matches!(field.kind, Kind::Object | Kind::Nested) {
+        if !field.kind.is_object() {
             visit(path, name, field);
         }
         each_field(&field.properties, &inside, visit);

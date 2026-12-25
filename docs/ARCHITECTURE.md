@@ -575,6 +575,27 @@ passed over, and a field whose name a sub-field has already is refused. Names
 with an empty part (`a..b`) are refused here though Elasticsearch takes them
 in such an index, as the fields that a type brings along are named that way.
 
+### Other names of a field
+
+A field has one name that is its own, by which the index holds it, and may have
+others. An `alias` field is another name for the field in its `path`. The
+fields of a `passthrough` object can be named without the object: `host` is
+`attributes.host`, unless the mapping has a `host` itself or an object with a
+higher `priority` has one. A `flattened` field with `passthrough` does the same
+for the keys among its `properties`.
+
+`Mapping::other_names` lists all of them with the field's own name, and
+`DocMapper` keeps that list. Nothing is indexed for them. A request may use any
+of the names; it is turned into the own name where a column or a list of terms
+is opened (`own_name`, or `whole_name` if it may be a key), and the answer is
+labelled with the name that was asked for. In lists of fields to search, a
+pattern finds a field once, however many of its names fit.
+
+Documents cannot write to an alias. A value for a name that lies in a
+`passthrough` object is kept in the source and not indexed, as in
+Elasticsearch. With `time_series_dimension: true` all fields in such an object
+are dimensions, and new texts in it become keywords.
+
 ### What is kept of a source
 
 A split stores the JSON of each document as it was sent, compressed. An index

@@ -139,7 +139,8 @@ impl Highlighter {
                     all.push(matcher.clone());
                 }
             }
-            wanted = spec.fields.iter().map(|(name, _)| (name.clone(), all.clone())).collect();
+            let named = spec.fields.iter().map(|(name, _)| builder.mapper().own_name(name).to_owned());
+            wanted = named.map(|name| (name, all.clone())).collect();
         }
         Ok(Self { spec: spec.clone(), wanted })
     }
@@ -150,7 +151,7 @@ impl Highlighter {
         for (name, options) in &self.spec.fields {
             // A sub-field shows its parent's value.
             let key = builder.mapper().source_key(name).unwrap_or(name);
-            let Some(matchers) = self.wanted.get(name) else { continue };
+            let Some(matchers) = self.wanted.get(builder.mapper().own_name(name)) else { continue };
             let is_text = builder.mapper().field(name).is_some_and(|(_, t)| t == FieldType::Text);
             let stored = builder.mapper().mapped(name).and_then(|field| held.stored(field));
             let values = stored.unwrap_or_else(|| held.source.values(key));
@@ -269,11 +270,12 @@ fn collect(builder: &QueryBuilder, dsl: &Value, wanted: &mut HashMap<String, Vec
     };
     let by_beginnings =
         kind == "match_bool_prefix" || body.get("type").and_then(Value::as_str) == Some("bool_prefix");
+    let own = |name: &str| builder.mapper().own_name(name).to_owned();
     // The words of `text` on `name`; the last is a prefix when `prefix_last`.
     let mut words = |name: &str, text: &Value, fuzziness: Fuzziness, prefix_last: bool| {
         let Ok(text) = scalar_text(text) else { return };
         let Some((_, field_type)) = builder.mapper().field(name) else { return };
-        let list = wanted.entry(name.to_string()).or_default();
+        let list = wanted.entry(own(name)).or_default();
         if field_type != FieldType::Text {
             list.push(Matcher::Exact(text));
             return;
@@ -333,11 +335,11 @@ fn collect(builder: &QueryBuilder, dsl: &Value, wanted: &mut HashMap<String, Vec
                 }
                 _ => Matcher::Exact(text),
             };
-            wanted.entry(name.to_string()).or_default().push(matcher);
+            wanted.entry(own(name)).or_default().push(matcher);
         }
         "terms" => {
             let Ok((name, Value::Array(values))) = single_entry(body, "terms") else { return };
-            let list = wanted.entry(name.to_string()).or_default();
+            let list = wanted.entry(own(name)).or_default();
             list.extend(values.iter().filter_map(|v| scalar_text(v).ok()).map(Matcher::Exact));
         }
         "bool" => {

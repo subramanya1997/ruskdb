@@ -4,7 +4,7 @@
 
 use std::borrow::Cow;
 
-use ruskdb_common::{FieldMapping, Kind, Result};
+use ruskdb_common::{FieldMapping, Kind, Result, glob};
 use serde_json::{Map, Value};
 
 use crate::document::Node;
@@ -209,15 +209,30 @@ impl DocMapper {
         if self.with_keys.is_empty() || self.mapped(name).is_some() || name.contains(KEY_END) {
             return None;
         }
-        name.match_indices('.')
-            .find_map(|(at, _)| Some(Keyed { field: self.with_keys.get(&name[..at])?, key: &name[at + 1..] }))
+        let name = self.own_name(name);
+        name.match_indices('.').find_map(|(at, _)| {
+            let field = self.with_keys.get(self.own_name(&name[..at]))?;
+            Some(Keyed { field, key: &name[at + 1..] })
+        })
+    }
+
+    /// The whole name of a field, or of a key of a flattened one, that goes
+    /// by `name`.
+    pub fn whole_name<'a>(&'a self, name: &'a str) -> Cow<'a, str> {
+        if self.others.is_empty() {
+            return name.into();
+        }
+        match self.keyed(name) {
+            Some(Keyed { field, key }) => format!("{}.{key}", without_keys(&field.stored_as)).into(),
+            None => self.own_name(name).into(),
+        }
     }
 
     /// What holds the values of `name`, be it a field or a key of a flattened
     /// one, and the name to open its column by.
     pub fn holder<'a>(&'a self, name: &'a str) -> Option<(&'a MappedField, Cow<'a, str>)> {
         let mapped = self.mapped(name).or_else(|| self.series_column(name));
-        let mapped = mapped.map(|field| (field, Cow::Borrowed(name)));
+        let mapped = mapped.map(|field| (field, Cow::Borrowed(field.name.as_str())));
         mapped.or_else(|| self.keyed(name).map(|keyed| (keyed.field, Cow::Owned(keyed.column()))))
     }
 
@@ -229,7 +244,10 @@ impl DocMapper {
     ) -> impl Iterator<Item = (&'a MappedField, &'a str, Cow<'a, str>)> {
         let keyed = self.keyed(pattern).map(|keyed| (keyed.field, pattern, keyed.column().into()));
         let mapped = self.matching(pattern).chain(self.series_column(pattern));
-        mapped.map(|field| (field, field.name.as_str(), field.name.as_str().into())).chain(keyed)
+        let mapped = mapped.map(|field| (field, field.name.as_str()));
+        let others = self.other_names().filter(move |(name, _)| glob(pattern, name));
+        let others = others.filter_map(|(name, own)| Some((self.mapped(own)?, name)));
+        mapped.chain(others).map(|(field, name)| (field, name, field.name.as_str().into())).chain(keyed)
     }
 }
 

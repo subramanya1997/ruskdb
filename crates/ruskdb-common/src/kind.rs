@@ -152,6 +152,12 @@ impl Kind {
         matches!(self.field_type(), Some(FieldType::Long | FieldType::UnsignedLong | FieldType::Double))
     }
 
+    /// Whether it can tell time series apart.
+    pub fn can_be_dimension(self) -> bool {
+        matches!(self, Kind::Keyword | Kind::Boolean | Kind::Ip)
+            || (self.is_numeric() && !matches!(self, Kind::ScaledFloat | Kind::TokenCount))
+    }
+
     /// The options it may be declared with, besides `type`.
     fn options(self) -> &'static [&'static str] {
         const TEXT: &[&str] = &[
@@ -256,15 +262,16 @@ impl Kind {
             "time_series_dimension",
         ];
         match self {
-            Kind::Object | Kind::Passthrough => &[
+            Kind::Object => &["dynamic", "enabled", "properties", "subobjects", "synthetic_source_keep"],
+            Kind::Passthrough => &[
                 "dynamic",
                 "enabled",
                 "priority",
                 "properties",
-                "subobjects",
                 "synthetic_source_keep",
                 "time_series_dimension",
             ],
+            Kind::Alias => &["path"],
             Kind::Nested => &[
                 "dynamic",
                 "enabled",
@@ -316,6 +323,7 @@ impl Kind {
                 "index_options",
                 "meta",
                 "null_value",
+                "passthrough",
                 "preserve_leaf_arrays",
                 "similarity",
                 "split_queries_on_whitespace",
@@ -366,12 +374,15 @@ impl Kind {
     }
 
     pub(crate) fn check_option(self, field: &str, option: &str) -> Result<()> {
-        if self.field_type().is_none() && !self.is_object() && self != Kind::DenseVector {
+        let is_done = self.field_type().is_some()
+            || self.is_object()
+            || matches!(self, Kind::Alias | Kind::DenseVector);
+        if !is_done {
             return Ok(());
         }
         let is_known = match option {
             "scaling_factor" => self == Kind::ScaledFloat,
-            "time_series_dimension" => !matches!(self, Kind::Object | Kind::ScaledFloat),
+            "time_series_dimension" => self != Kind::ScaledFloat,
             _ => true,
         };
         if is_known && self.options().contains(&option) {

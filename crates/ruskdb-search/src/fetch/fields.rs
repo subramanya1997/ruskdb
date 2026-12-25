@@ -105,10 +105,11 @@ impl FieldPlan {
         for (name, format) in &self.mapped {
             let Some((field, _)) = mapper.holder(name) else { continue };
             let (mut values, mut left_out) = (Vec::new(), Vec::new());
-            let is_key = field.name != *name;
+            let whole = &*mapper.whole_name(name);
+            let is_key = field.name != whole;
             // Copies to a key are found there, but not shown.
-            let own = if is_key { name.as_str() } else { field.source.as_str() };
-            let copied = ctx.copied_to(name).filter(|_| !is_key);
+            let own = if is_key { whole } else { field.source.as_str() };
+            let copied = ctx.copied_to(whole).filter(|_| !is_key);
             let sources = std::iter::once(own).chain(copied);
             for value in sources.flat_map(|source| held.source.given(field, source)) {
                 if field.kind == Kind::Flattened {
@@ -190,13 +191,13 @@ impl StoredPlan {
     pub fn resolve(asked: Option<&StoredFields>, ctx: &QueryContext) -> Result<Self> {
         let Some(StoredFields::Named { names, .. }) = asked else { return Ok(Self::default()) };
         let mut fields = BTreeMap::new();
-        let matching = names.iter().flat_map(|name| ctx.builder.mapper().matching(name));
-        for field in matching.filter(|field| field.stored) {
+        let matching = names.iter().flat_map(|name| ctx.builder.mapper().holders(name));
+        for (field, name, _) in matching.filter(|(field, ..)| field.stored) {
             let format = match field.kind {
-                Kind::Date | Kind::DateNanos => Format::Date(date_format(ctx, &field.name, field.kind)?),
+                Kind::Date | Kind::DateNanos => Format::Date(date_format(ctx, name, field.kind)?),
                 _ => Format::Plain,
             };
-            fields.insert(field.name.clone(), format);
+            fields.insert(name.to_owned(), format);
         }
         Ok(Self(fields))
     }
@@ -215,7 +216,7 @@ impl StoredPlan {
             let field = ctx.builder.mapper().mapped(name);
             let Some(field) = field.filter(|_| !found.contains_key(name)) else { continue };
             let given = held.stored(field).unwrap_or_else(|| {
-                let sources = std::iter::once(field.source.as_str()).chain(ctx.copied_to(name));
+                let sources = std::iter::once(field.source.as_str()).chain(ctx.copied_to(&field.name));
                 sources.flat_map(|source| held.source.given(field, source)).collect()
             });
             if let Some(ends) = field.reading().ends.as_deref() {

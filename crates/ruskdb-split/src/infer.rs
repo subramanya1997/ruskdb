@@ -2,13 +2,13 @@
 
 use std::borrow::Cow;
 use std::collections::btree_map::Entry;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::RangeInclusive;
 
 use regex::Regex;
 use ruskdb_common::{
     Dynamic, Error, FieldMapping, FieldType, IndexConfig, Kind, Mapping, Problem, Result, java_text,
-    mapping_error, name_length, name_too_long,
+    mapping_error, name_length, name_too_long, only_a_name,
 };
 use ruskdb_dates::DateFormat;
 use ruskdb_geo::points_in;
@@ -49,6 +49,10 @@ pub(crate) struct Inference {
 pub(crate) struct Finder<'a, 'd> {
     rules: &'a Inference,
     id: &'a str,
+    /// Names that other fields go by.
+    taken: &'a HashMap<String, String>,
+    /// Whether those that can are to tell time series apart.
+    dimensions: bool,
     /// How many fields it has brought so far.
     brought: &'a mut usize,
     /// Paths of fields that are left out.
@@ -310,10 +314,12 @@ impl Inference {
     pub fn finder<'a, 'd>(
         &'a self,
         id: &'a str,
+        taken: &'a HashMap<String, String>,
+        dimensions: bool,
         brought: &'a mut usize,
         ignored: &'a mut BTreeSet<Cow<'d, str>>,
     ) -> Finder<'a, 'd> {
-        Finder { rules: self, id, brought, ignored }
+        Finder { rules: self, id, taken, dimensions, brought, ignored }
     }
 
     fn templated(&self, path: &str, name: &str, detected: &str, kind: &str) -> Result<Option<FieldMapping>> {
@@ -324,10 +330,18 @@ impl Inference {
     }
 
     /// What the field at `path` with this value is to be.
-    fn field(&self, path: &str, name: &str, value: &Value) -> Result<FieldMapping> {
+    /// `is_dimension` if it is to tell time series apart.
+    fn field(&self, path: &str, name: &str, value: &Value, is_dimension: bool) -> Result<FieldMapping> {
         let (detected, default) = self.detect(value);
         let templated = self.templated(path, name, detected, default.kind.name())?;
-        Ok(templated.unwrap_or(default))
+        match templated {
+            Some(field) if field.is_alias() => Err(only_a_name("write", path)),
+            Some(field) if is_dimension => field.as_dimension(),
+            Some(field) => Ok(field),
+            None if !is_dimension => Ok(default),
+            None if default.kind == Kind::Text => FieldMapping::new(Kind::Keyword).as_dimension(),
+            None => default.as_dimension(),
+        }
     }
 
     /// The field of vectors that a list is a value of, if it is one: because a
@@ -455,6 +469,9 @@ impl Finder<'_, '_> {
             return Ok(());
         }
         let path = if parent.is_empty() { key.to_string() } else { format!("{parent}.{key}") };
+        if self.taken.contains_key(&path) {
+            return Ok(());
+        }
         if let Some(max) = self.rules.max_name.filter(|max| name_length(key) > *max) {
             if !self.rules.ignores_long_names {
                 return Err(name_too_long(key, max).into());
@@ -489,7 +506,9 @@ impl Finder<'_, '_> {
                 }
                 let found = match room {
                     Some(0) => None,
-                    _ => Some(vector.map_or_else(|| self.rules.field(&path, key, value), Ok)?),
+                    _ => Some(
+                        vector.map_or_else(|| self.rules.field(&path, key, value, self.dimensions), Ok)?,
+                    ),
                 };
                 let fits = |field: &FieldMapping| room.is_none_or(|room| field.num_fields() <= room);
                 let Some(field) = found.filter(fits) else {
@@ -508,13 +527,16 @@ impl Finder<'_, '_> {
             Value::Object(object) => match (field.dynamic(), object.keys().next()) {
                 (None | Some(Dynamic::True), _) => {
                     let dotted = field.is_dotted();
-                    object.iter().try_for_each(|(key, value)| match dotted {
+                    let around = std::mem::replace(&mut self.dimensions, field.has_dimensions());
+                    let done = object.iter().try_for_each(|(key, value)| match dotted {
                         true => {
                             check_key(key)?;
                             self.add_dotted(&mut field.properties, &path, key, value)
                         }
                         false => self.add(&mut field.properties, &path, key, value),
-                    })
+                    });
+                    self.dimensions = around;
+                    done
                 }
                 (Some(Dynamic::Strict), Some(key)) => Err(not_allowed(&path, key).into()),
                 _ => Ok(()),
@@ -585,7 +607,10 @@ mod tests {
         let rules = Inference::new(&IndexConfig { mapping, ..Default::default() }).unwrap();
         let (mut fields, mut brought, mut ignored) = (BTreeMap::new(), 0, BTreeSet::new());
         for (key, value) in document.as_object().unwrap() {
-            rules.finder("1", &mut brought, &mut ignored).add(&mut fields, "", key, value).unwrap();
+            rules
+                .finder("1", &HashMap::new(), false, &mut brought, &mut ignored)
+                .add(&mut fields, "", key, value)
+                .unwrap();
         }
         serde_json::to_value(&fields).unwrap()
     }

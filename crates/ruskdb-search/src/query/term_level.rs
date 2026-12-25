@@ -125,6 +125,7 @@ impl QueryBuilder {
 
     /// Documents with any value in a field, or in any field of an object.
     pub(super) fn exists(&self, name: &str) -> Result<Box<dyn Query>> {
+        let name = &*self.mapper.whole_name(name);
         if name == ID_FIELD || name == MODE_FIELD || self.mapper.series_column(name).is_some() {
             return Ok(Box::new(AllQuery));
         }

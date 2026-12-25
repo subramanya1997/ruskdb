@@ -8,6 +8,7 @@ mod kind;
 mod mapping;
 mod mode;
 pub mod murmur3;
+mod names;
 mod routing;
 mod script;
 mod shape;
@@ -26,6 +27,7 @@ pub use glob::glob;
 pub use kind::{FieldType, Kind, mapping_error};
 pub use mapping::{Dynamic, FieldMapping, Leaf, METADATA, Mapping, Part, TIMESTAMP, arrange, java_text};
 pub use mode::{IndexMode, MODE_FIELD};
+pub use names::only_a_name;
 pub use routing::Routing;
 pub use script::{ScriptSource, StoredScripts};
 pub use shape::{flag, flag_text, names, parsing, token, unknown_key};
@@ -280,7 +282,10 @@ impl IndexConfig {
         }
         // The mapping is written anew with each commit, and every node holds
         // it. Elasticsearch has no such limit.
-        let names = |mapping: &Mapping| mapping.leaves().iter().map(|leaf| leaf.path.len()).sum::<usize>();
+        let names = |mapping: &Mapping| {
+            let own = mapping.leaves().iter().map(|leaf| leaf.path.len()).sum::<usize>();
+            own + mapping.other_names().iter().map(|(name, path)| name.len() + path.len()).sum::<usize>()
+        };
         let now = names(&mapping);
         if now > MAX_NAMES_BYTES && now > names(&self.mapping) {
             let most = MAX_NAMES_BYTES >> 20;

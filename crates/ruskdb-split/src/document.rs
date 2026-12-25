@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use ruskdb_common::{
     Dynamic, Error, FieldMapping, FieldType, IndexConfig, KeptSource, Kind, METADATA, Mapping, Problem,
-    Result, TIMESTAMP, java_text,
+    Result, TIMESTAMP, java_text, only_a_name,
 };
 use ruskdb_geo::{Point, geohash, is_point_list};
 use serde_json::{Map, Value};
@@ -62,6 +62,10 @@ pub(crate) struct Node {
     copy_to: Vec<String>,
     /// Whether it is a field, though maybe one nothing is indexed of.
     pub(crate) leaf: bool,
+    /// Whether it only is another name for a field, which takes no values.
+    alias: bool,
+    /// Whether new fields in it tell time series apart.
+    dimensions: bool,
     /// Whether that field takes objects. Its `children` are the keys that
     /// have fields of their own.
     pub(crate) flat: bool,
@@ -84,8 +88,8 @@ pub(crate) struct Node {
 impl Node {
     fn at(&mut self, path: &str) -> &mut Node {
         path.split('.').fold(self, |node, part| {
-            let (dynamic, dotted) = (node.dynamic, node.dotted);
-            let new = || Node { dynamic, dotted, ..Node::default() };
+            let (dynamic, dotted, dimensions) = (node.dynamic, node.dotted, node.dimensions);
+            let new = || Node { dynamic, dotted, dimensions, ..Node::default() };
             node.children.entry(part.to_string()).or_insert_with(new)
         })
     }
@@ -103,12 +107,13 @@ impl Node {
     /// `keep` holds where the mapping says nothing about it, and `before` is
     /// how long the path of this object is.
     fn describe(&mut self, name: &str, mapping: &FieldMapping, keep: Keep, before: usize) -> Result<()> {
-        if matches!(mapping.kind, Kind::Nested | Kind::Passthrough) {
-            let kind = mapping.kind.name();
-            return Err(Error::invalid(format!("field [{name}]: type [{kind}] is not supported yet")));
+        if mapping.kind == Kind::Nested {
+            return Err(Error::invalid(format!("field [{name}]: type [nested] is not supported yet")));
         }
         let node = self.at(name);
         node.leaf = !mapping.kind.is_object();
+        node.alias = mapping.is_alias();
+        node.dimensions = mapping.has_dimensions();
         node.flat = mapping.kind == Kind::Flattened;
         node.point = mapping.kind == Kind::GeoPoint;
         node.takes_objects = node.flat || node.point || mapping.kind.ends().is_some();
@@ -199,8 +204,6 @@ fn listed(items: &[Value], everywhere: bool) -> u64 {
     items.iter().map(count).sum()
 }
 
-/// Does something to the fields of the object at `path`. Objects on the way
-/// to it are put there, unless nothing comes of it.
 /// Refuses a key that no field can have for its name.
 pub(crate) fn check_key(key: &str) -> Result<()> {
     if !key.split('.').any(|part| part.trim().is_empty()) {
@@ -213,6 +216,8 @@ pub(crate) fn check_key(key: &str) -> Result<()> {
     Err(refused(format!("failed to parse: {why}"), why))
 }
 
+/// Does something to the fields of the object at `path`. Objects on the way
+/// to it are put there, unless nothing comes of it.
 fn within(fields: &mut NewFields, path: &str, add: impl FnOnce(&mut NewFields) -> Result<()>) -> Result<()> {
     if path.is_empty() {
         return add(fields);
@@ -514,6 +519,7 @@ impl DocMapper {
         }
         path.push_str(name);
         let done = match rest {
+            _ if child.alias => Err(only_a_name("write", path)),
             Some(rest) if child.flat => self.flatten(child, path, Some(rest), value, draft),
             Some(rest) if child.children.is_empty() && child.leaf && child.dotted.is_none() => {
                 self.wrong_shape(child, rest, value, draft)
@@ -695,6 +701,7 @@ impl DocMapper {
     fn copy<'a>(&'a self, target: &str, value: &Value, draft: &mut Draft<'a>) -> Result<()> {
         let root = &self.tree.root;
         match root.find(target) {
+            Some(Node { alias: true, .. }) => return Err(only_a_name("copy", target)),
             Some(Node { vector: Some(number), .. }) => return self.add_vector(*number, value, draft),
             Some(node) => return self.give(node, value, draft),
             None => {}
@@ -730,14 +737,20 @@ impl DocMapper {
         let inside = [inside.trim_start_matches('.'), key];
         let name = inside.into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(".");
         let full = if parent.is_empty() { name.clone() } else { format!("{parent}.{name}") };
-        if self.mapped(&full).is_some_and(|field| field.sub_field) {
+        if self.mapped(&full).is_some_and(|field| field.sub_field) || self.is_other_name(&full) {
             return Ok(());
         }
         match (node.dynamic, &self.tree.inference) {
             (Dynamic::Strict, _) => Err(not_allowed(parent, &name).into()),
             (Dynamic::True, Some(inference)) => {
                 self.count_new(value, draft)?;
-                let mut finder = inference.finder(draft.id, &mut draft.brought, &mut draft.ignored);
+                let mut finder = inference.finder(
+                    draft.id,
+                    &self.others,
+                    node.dimensions,
+                    &mut draft.brought,
+                    &mut draft.ignored,
+                );
                 within(&mut draft.missing, parent, |fields| finder.add_dotted(fields, parent, &name, value))
             }
             _ => self.unmapped(node.dynamic, parent, &name, value, draft),
@@ -762,6 +775,13 @@ impl DocMapper {
         value: &Value,
         draft: &mut Draft<'_>,
     ) -> Result<()> {
+        // The field of that name lies in a `passthrough` object.
+        if !self.others.is_empty() {
+            let name = if parent.is_empty() { key.to_owned() } else { format!("{parent}.{key}") };
+            if self.is_other_name(&name) {
+                return Ok(());
+            }
+        }
         match (dynamic, &self.tree.inference) {
             (Dynamic::Strict, _) => {
                 let name = key.split('.').next().unwrap_or(key);
@@ -769,7 +789,8 @@ impl DocMapper {
             }
             (Dynamic::True, Some(inference)) => {
                 self.count_new(value, draft)?;
-                let mut finder = inference.finder(draft.id, &mut draft.brought, &mut draft.ignored);
+                let mut finder =
+                    inference.finder(draft.id, &self.others, false, &mut draft.brought, &mut draft.ignored);
                 within(&mut draft.missing, parent, |fields| finder.add(fields, parent, key, value))
             }
             (Dynamic::Runtime, _) => Err(Error::invalid("[dynamic: runtime] is not supported yet")),

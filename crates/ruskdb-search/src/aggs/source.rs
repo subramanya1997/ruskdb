@@ -313,7 +313,7 @@ impl Source {
         if !field.fast {
             return Err(crate::ranking::no_column(mapper, binding.index, name));
         }
-        let kind = field.kind.name();
+        let (name, kind) = (field.name.as_str(), field.kind.name());
         let is_date = ends.kind == Kind::Date;
         if accepts == Accepts::Dates && !is_date {
             return Err(refused(format!("Expected date range type but found range type [{kind}]")));

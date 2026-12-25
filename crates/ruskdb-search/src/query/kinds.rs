@@ -196,7 +196,9 @@ impl Building<'_> {
             return Ok(PatternQuery::boxed(field, matcher, rewrite, self.splits()));
         }
         // That of a key is in the column with all of them.
-        let name = self.index.mapper.keyed(name).map_or(name, |keyed| keyed.field.stored_as.as_str()).into();
+        let mapper = &self.index.mapper;
+        let holder = mapper.keyed(name).map_or(mapper.own_name(name), |keyed| &keyed.field.stored_as);
+        let name = holder.to_owned();
         Ok(ConstantQuery::boxed(Box::new(ColumnPattern { name, matcher: matcher.into() }), 1.0))
     }
 }
