@@ -25,7 +25,7 @@ use super::{ApiResult, json_body};
 use crate::Node;
 
 /// The scripts of the cluster as they are right now.
-async fn stored(node: &Node) -> Result<Arc<StoredScripts>> {
+pub(super) async fn stored(node: &Node) -> Result<Arc<StoredScripts>> {
     node.metastore.registry().read(Duration::ZERO).await
 }
 

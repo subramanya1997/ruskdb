@@ -148,7 +148,7 @@ impl Asked {
     pub fn compile(&self, stored: &StoredScripts, context: Context) -> Result<Script, Problem> {
         let (kind, shown_as, script) = match &self.script {
             Which::Inline(script) => ("inline", &script.source, script),
-            Which::Stored(id) => ("stored", id, find(id, stored)?),
+            Which::Stored(id) => ("stored", id, stored.find(id)?),
         };
         let ScriptSource { lang, source, options } = script;
         let failed = |why: String| {
@@ -181,14 +181,6 @@ impl Asked {
 
 fn painless() -> ScriptSource {
     ScriptSource { lang: Lang::Painless.name().into(), ..ScriptSource::default() }
-}
-
-fn find<'a>(id: &str, stored: &'a StoredScripts) -> Result<&'a ScriptSource, Problem> {
-    let missing = || {
-        let reason = format!("unable to find script [{id}] in cluster state");
-        Problem::new(404, "resource_not_found_exception", reason)
-    };
-    stored.scripts.get(id).ok_or_else(missing)
 }
 
 /// Says that a language is not for a context.

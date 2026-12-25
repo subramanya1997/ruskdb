@@ -4,6 +4,8 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::Problem;
+
 /// What a script says, and in what language.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScriptSource {
@@ -18,4 +20,15 @@ pub struct ScriptSource {
 pub struct StoredScripts {
     #[serde(default)]
     pub scripts: BTreeMap<String, ScriptSource>,
+}
+
+impl StoredScripts {
+    /// The script or template of this name, for a request that calls it.
+    pub fn find(&self, id: &str) -> Result<&ScriptSource, Problem> {
+        let missing = || {
+            let reason = format!("unable to find script [{id}] in cluster state");
+            Problem::new(404, "resource_not_found_exception", reason)
+        };
+        self.scripts.get(id).ok_or_else(missing)
+    }
 }
