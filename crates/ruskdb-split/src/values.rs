@@ -370,7 +370,13 @@ impl Reading {
             Kind::HalfFloat => to_half(number as f32),
             // Held as a whole number by those that scale, which has no
             // zero below zero.
-            Kind::ScaledFloat => (number * self.scaling_factor).round() / self.scaling_factor + 0.0,
+            Kind::ScaledFloat => {
+                let scaled = number * self.scaling_factor;
+                let below = scaled.floor();
+                // Halves go up, also those below zero.
+                let up = if scaled - below >= 0.5 { 1.0 } else { 0.0 };
+                (below + up) / self.scaling_factor + 0.0
+            }
             _ => number,
         }
     }
@@ -666,6 +672,24 @@ mod tests {
             assert_eq!(to_half(given), held, "{given}");
         }
         assert!(to_half(70000.0).is_infinite());
+    }
+
+    #[test]
+    fn halves_go_up() {
+        let cents = reading(Kind::ScaledFloat);
+        for (given, held) in [
+            (0.005, 0.01),
+            (-0.005, 0.0),
+            (-2.675, -2.67),
+            (-0.0051, -0.01),
+            (0.004999999999999999, 0.0),
+            (-1e-30, 0.0),
+            (1e15, 1e15),
+            (-1e300, -1e300),
+        ] {
+            assert_eq!(cents.round(given), held, "{given}");
+            assert!(cents.round(given).is_sign_positive() || held < 0.0, "{given}");
+        }
     }
 
     #[test]
