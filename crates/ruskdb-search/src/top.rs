@@ -20,6 +20,7 @@ use tantivy::columnar::{Cardinality, Column, DynamicColumn, HasAssociatedColumnT
 use tantivy::query::{EnableScoring, Query, Weight};
 use tantivy::{DateTime, DocAddress, DocId, DocSet, SegmentReader, TERMINATED};
 
+use crate::geo::{Distances, Nearest};
 use crate::leaf::{SplitStats, err, for_all};
 use crate::ranking::{Absent, By, Held, Key, Ranking, SortValue};
 use crate::request::Mode;
@@ -178,7 +179,11 @@ where
 /// The key, if there is only one and it is as simple as they come.
 fn one_number(ranking: &Ranking) -> Option<(&Key, Held)> {
     let [key] = ranking.keys.as_slice() else { return None };
-    let By::Column(native) = key.by else { return None };
+    let native = match &key.by {
+        By::Column(native) => *native,
+        By::Distance(_) => key.held,
+        _ => return None,
+    };
     let simple = native.is_number()
         && native == key.held
         && ranking.after.is_none()
@@ -195,10 +200,18 @@ enum KeyColumn {
     Millis(Column<DateTime>),
     Nanos(Column<DateTime>),
     Double(Column<f64>),
+    /// `None` if no document has a point.
+    Distance(Option<Distances>),
 }
 
 impl KeyColumn {
-    fn open(segment: &SegmentReader, name: &str, held: Held) -> Result<Self> {
+    fn open(segment: &SegmentReader, key: &Key, held: Held) -> Result<Self> {
+        let name = &key.field;
+        if let By::Distance(asked) = &key.by {
+            return Ok(KeyColumn::Distance(
+                Distances::open(segment, name, asked, one_of(key.mode, key.descending)).map_err(err)?,
+            ));
+        }
         Ok(match held {
             Held::Unsigned => KeyColumn::Unsigned(column(segment, name)?),
             Held::Boolean => KeyColumn::Boolean(column(segment, name)?),
@@ -220,6 +233,7 @@ impl KeyColumn {
                 (c.min_value().into_timestamp_nanos(), c.max_value().into_timestamp_nanos())
             }
             KeyColumn::Double(c) => (f64_key(c.min_value()), f64_key(c.max_value())),
+            KeyColumn::Distance(_) => (f64_key(0.0), f64_key(f64::INFINITY)),
         }
     }
 
@@ -230,6 +244,8 @@ impl KeyColumn {
             KeyColumn::Boolean(c) => is_multi(c),
             KeyColumn::Millis(c) | KeyColumn::Nanos(c) => is_multi(c),
             KeyColumn::Double(c) => is_multi(c),
+            // It makes one distance of several itself.
+            KeyColumn::Distance(_) => false,
         }
     }
 
@@ -241,6 +257,7 @@ impl KeyColumn {
             KeyColumn::Millis(c) => c.first(doc).map(millis),
             KeyColumn::Nanos(c) => c.first(doc).map(DateTime::into_timestamp_nanos),
             KeyColumn::Double(c) => c.first(doc).map(f64_key),
+            KeyColumn::Distance(distances) => distances.as_ref()?.of(doc).map(f64_key),
         }
     }
 
@@ -254,9 +271,19 @@ impl KeyColumn {
             KeyColumn::Millis(c) => pick(&mut c.values_for_doc(doc).map(millis)),
             KeyColumn::Nanos(c) => pick(&mut c.values_for_doc(doc).map(DateTime::into_timestamp_nanos)),
             KeyColumn::Double(c) => pick(&mut c.values_for_doc(doc).map(f64_key)),
+            KeyColumn::Distance(_) => self.key(doc),
         }
     }
 }
+
+/// Which of several values counts if that is not said.
+fn one_of(mode: Option<Mode>, descending: bool) -> Mode {
+    mode.unwrap_or(if descending { Mode::Max } else { Mode::Min })
+}
+
+/// The best hits of a segment so far, the worst of them first, and of those
+/// equally good the last one.
+type Kept = BinaryHeap<Reverse<(i64, Reverse<DocId>)>>;
 
 /// What one segment contributes to a sorted top-k.
 struct SegmentTop {
@@ -280,17 +307,29 @@ struct Scan<'a> {
 
 impl Scan<'_> {
     fn segment(&self, segment: &SegmentReader, column: &KeyColumn) -> Result<SegmentTop> {
-        match column.is_multi() {
-            true => self.keys(segment, |doc| column.extreme(doc, self.largest)),
-            false => self.keys(segment, |doc| column.key(doc)),
+        match column {
+            KeyColumn::Distance(Some(distances)) if !self.descending => {
+                let mut nearest = Nearest::new(distances);
+                self.keys(segment, |doc, best| {
+                    let worst = best.peek().filter(|_| best.len() >= self.k).map(|Reverse((rank, _))| *rank);
+                    let worst = worst.max(self.threshold).map(|rank| key_f64(!rank));
+                    nearest.of(doc, worst).map(f64_key)
+                })
+            }
+            column if column.is_multi() => self.keys(segment, |doc, _| column.extreme(doc, self.largest)),
+            column => self.keys(segment, |doc, _| column.key(doc)),
         }
     }
 
-    fn keys(&self, segment: &SegmentReader, key_of: impl Fn(DocId) -> Option<i64>) -> Result<SegmentTop> {
+    /// `key_of` may take a document for worse than it is once it is not
+    /// among the best.
+    fn keys(
+        &self,
+        segment: &SegmentReader,
+        mut key_of: impl FnMut(DocId, &Kept) -> Option<i64>,
+    ) -> Result<SegmentTop> {
         let Scan { k, descending, threshold, want_missing, .. } = *self;
-        // Min-heap on (rank, earlier doc wins), holding the best k so far.
-        let mut heap: BinaryHeap<Reverse<(i64, Reverse<DocId>)>> =
-            BinaryHeap::with_capacity(k.min(segment.max_doc() as usize) + 1);
+        let mut heap: Kept = BinaryHeap::with_capacity(k.min(segment.max_doc() as usize) + 1);
         let mut missing = Vec::new();
         let mut matched = 0u64;
         let alive = segment.alive_bitset();
@@ -301,7 +340,7 @@ impl Scan<'_> {
                         continue;
                     }
                     matched += 1;
-                    let Some(key) = key_of(doc) else {
+                    let Some(key) = key_of(doc, &heap) else {
                         if want_missing && missing.len() < k {
                             missing.push(doc);
                         }
@@ -353,7 +392,7 @@ fn by_number(
 
     let mut segments = Vec::with_capacity(searcher.segment_readers().len());
     for (ord, segment) in searcher.segment_readers().iter().enumerate() {
-        let column = KeyColumn::open(segment, &key.field, held)?;
+        let column = KeyColumn::open(segment, key, held)?;
         let (min, max) = column.bounds();
         let best = rank_of(if descending { max } else { min });
         segments.push((best, ord as u32, segment, column));
@@ -509,6 +548,7 @@ enum Source {
     SomeText(Texts),
     /// Used by one thread at a time, though not always by the same.
     Script(Box<Mutex<Run>>),
+    Distance(Distances),
 }
 
 /// How far apart the ranks of two words of a segment that follow each other
@@ -525,6 +565,13 @@ impl Lane {
             By::Index(name) => Source::Same(SortValue::Text(name.clone())),
             By::Nothing => Source::Same(key.absent_value()),
             By::Script(script) => Source::Script(Box::new(Mutex::new(script.on(segment)))),
+            By::Distance(asked) => {
+                let mode = one_of(key.mode, key.descending);
+                match Distances::open(segment, name, asked, mode).map_err(err)? {
+                    Some(distances) => Source::Distance(distances),
+                    None => Source::Same(key.absent_value()),
+                }
+            }
             By::Column(native) => match native {
                 Held::Int | Held::Long => Source::Long(column(segment, name)?),
                 Held::Unsigned => Source::Unsigned(column(segment, name)?),
@@ -700,6 +747,7 @@ impl Lane {
                 });
                 number.map(|number| f64_key(number).into())
             }
+            Source::Distance(distances) => distances.of(doc).map(|distance| f64_key(distance).into()),
         }
     }
 

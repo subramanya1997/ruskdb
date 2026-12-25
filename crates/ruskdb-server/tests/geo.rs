@@ -147,3 +147,192 @@ async fn documents_with_a_point_are_known() {
         assert_eq!((&told["searchable"], &told["aggregatable"]), (&searchable.into(), &aggregatable.into()));
     }
 }
+
+/// Points at the ends of the earth and around the middle of it.
+async fn world() -> Api {
+    let api = Api::new();
+    let fields = json!({
+        "p": { "type": "geo_point" }, "bare": { "type": "geo_point", "doc_values": false },
+        "col": { "type": "geo_point", "index": false },
+        "none": { "type": "geo_point", "index": false, "doc_values": false },
+        "k": { "type": "keyword" },
+    });
+    api.ok("PUT", "/w", json!({ "mappings": { "properties": fields } })).await;
+    for (id, lat, lon) in [
+        ("a", 0.0, 0.0),
+        ("b", 1.0, 1.0),
+        ("c", -1.0, -1.0),
+        ("np", 90.0, 0.0),
+        ("np2", 90.0, 180.0),
+        ("sp", -90.0, 0.0),
+        ("e", 0.0, 180.0),
+        ("w", 0.0, -180.0),
+        ("e1", 1.0, 179.5),
+        ("w1", 1.0, -179.5),
+        ("x", 48.8566, 2.3522),
+        ("near", 48.86, 2.36),
+    ] {
+        let point = json!([lon, lat]);
+        let document = json!({ "p": point, "bare": point, "col": point, "none": point, "k": id });
+        // Some of them in a segment of their own.
+        api.ok("PUT", &format!("/w/_doc/{id}?refresh"), document).await;
+    }
+    let several = json!({ "p": [[10, 10], [-10, -10]], "k": "multi" });
+    api.ok("PUT", "/w/_doc/multi", several).await;
+    api.ok("PUT", "/w/_doc/nil?refresh", json!({ "k": "nil" })).await;
+    api
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn points_are_found_by_where_they_are() {
+    let api = world().await;
+    let around = |distance: &str, lon: f64, lat: f64| json!({ "geo_distance": { "distance": distance, "p": [lon, lat] } });
+    let sides = |top: f64, left: f64, bottom: f64, right: f64| {
+        json!({ "geo_bounding_box": {
+            "p": { "top": top, "left": left, "bottom": bottom, "right": right }, "validation_method": "COERCE",
+        } })
+    };
+    let polygon = |points: Value| json!({ "geo_polygon": { "p": { "points": points } } });
+    let cell = |grid: &str, name: &str| json!({ "geo_grid": { "p": { grid: name } } });
+    for (query, wanted) in [
+        (around("200km", 0.0, 0.0), "a b c"),
+        (around("108nmi", 0.0, 0.0), "a b c"),
+        (around("1km", 77.0, 90.0), "np np2"),
+        (around("50km", 0.0, 89.9), "np np2"),
+        (around("1km", -180.0, 0.0), "e w"),
+        (around("200km", 179.9, 1.0), "e e1 w w1"),
+        (around("10007km", 0.0, 0.0), "a b c multi near x"),
+        (around("30000km", 0.0, 0.0), "a b c e e1 multi near np np2 sp w w1 x"),
+        (around("0.01m", 2.3522, 48.8566), "x"),
+        (sides(2.0, -2.0, -2.0, 2.0), "a b c"),
+        (sides(2.0, 179.0, -2.0, -179.0), "e e1 w w1"),
+        (sides(1.0, 180.0, -1.0, 180.0), "e"),
+        (sides(1.0, 1.0, 1.0, 1.0), "b"),
+        (sides(90.0, 0.0, 90.0, 0.0), "np"),
+        (sides(2.0, 0.0, -2.0, 360.0), "a b c e e1 w w1"),
+        (sides(91.0, -2.0, -2.0, 2.0), "a b c e e1 w w1"),
+        (json!({ "geo_bounding_box": { "p": { "top_left": "s0", "bottom_right": "s0" } } }), "a b"),
+        (json!({ "geo_bounding_box": { "p": { "wkt": "BBOX (-2, 2, 2, -2)" } } }), "a b c"),
+        (polygon(json!([[-2, -2], [2, -2], [2, 2]])), "a c"),
+        (polygon(json!([[0, 0], [2, 2], [2, 0], [0, 2]])), "a b"),
+        // It does not go the short way.
+        (polygon(json!([[170, -5], [-170, -5], [-170, 5], [170, 5]])), "a b c"),
+        (cell("geohash", "s"), "a b multi"),
+        (cell("geohash", "x"), "e e1"),
+        (cell("geohash", "upb"), "np"),
+        (cell("geotile", "1/1/1"), "a e"),
+        (cell("geotile", "0/0/0"), "a b c e e1 multi near w w1 x"),
+        (json!({ "geo_distance": { "distance": 200, "unit": "km", "bare": "0,0" } }), "a b c"),
+        (json!({ "geo_distance": { "distance": 200, "unit": "km", "col": "s00000" } }), "a b c"),
+        (json!({ "geo_distance": { "distance": "1m", "zz": [0, 0], "ignore_unmapped": true } }), ""),
+        (json!({ "bool": { "must_not": around("10007km", 0.0, 0.0) } }), "e e1 nil np np2 sp w w1"),
+        (json!({ "bool": { "filter": [around("200km", 0.0, 0.0), { "terms": { "k": ["b", "x"] } }] } }), "b"),
+    ] {
+        let answer = api.ok("POST", "/w/_search", json!({ "query": query, "size": 50 })).await;
+        assert_eq!(ids(&answer).join(" "), wanted, "{query}");
+        assert!(answer["hits"]["max_score"].as_f64().is_none_or(|score| score <= 1.0), "{answer}");
+        let counted = api.ok("POST", "/w/_count", json!({ "query": query })).await;
+        assert_eq!(counted["count"], wanted.split_whitespace().count(), "{query}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn places_that_make_no_sense_are_refused() {
+    let api = world().await;
+    let circle = |more: Value| {
+        let mut circle = json!({ "distance": "1km", "p": [0, 0] });
+        circle.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        json!({ "geo_distance": circle })
+    };
+    let sides = json!({ "top": 1, "left": 0, "bottom": 2, "right": 1 });
+    for (query, reason) in [
+        (circle(json!({ "distance": "0" })), "distance must be greater than zero"),
+        (circle(json!({ "distance": "1 parsec" })), "For input string"),
+        (circle(json!({ "unit": "parsec" })), "No distance unit match [parsec]"),
+        (circle(json!({ "p": [0, 91] })), "[geo_distance] center point latitude is invalid: 91.0"),
+        (circle(json!({ "p": { "type": "Point", "coordinates": [0, 0] } })), "does not support [p]"),
+        (circle(json!({ "distance_type": "crow" })), "No geo distance for [crow]"),
+        (circle(json!({ "speed": 1 })), "unexpected field [speed]"),
+        (json!({ "geo_distance": { "distance": "1km", "k": [0, 0] } }), "unsupported type [keyword]"),
+        (json!({ "geo_distance": { "distance": "1km", "zz": [0, 0] } }), "failed to find geo field [zz]"),
+        (json!({ "geo_distance": { "distance": "1km", "none": [0, 0] } }), "not indexed nor has doc values"),
+        (json!({ "geo_bounding_box": { "p": sides } }), "top is below bottom corner: 1.0 vs. 2.0"),
+        (json!({ "geo_bounding_box": { "p": { "top": 1 } } }), "bottom latitude is invalid: NaN"),
+        (json!({ "geo_polygon": { "p": { "points": [[0, 0], [1, 1]] } } }), "too few points"),
+        (json!({ "geo_grid": { "p": { "geohash": "a" } } }), "unsupported symbol [a] in geohash [a]"),
+        (json!({ "geo_grid": { "p": { "geotile": "1/2/0" } } }), "Zoom/X/Y combination is not valid: 1/2/0"),
+        (json!({ "geo_grid": { "p": { "geohex": "811fbffffffffff" } } }), "not supported yet"),
+    ] {
+        let (status, answer) = api.call("POST", "/w/_search", json!({ "query": query })).await;
+        assert!(status == 400 && answer.to_string().contains(reason), "{query}: {answer}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn documents_are_sorted_by_how_far_they_are() {
+    let api = world().await;
+    let inf = || json!("Infinity");
+    let (b, c) = (157249.5916907891, 157249.6015756357);
+    let multi = json!({ "ids": { "values": ["multi", "a"] } });
+    let all = json!({ "match_all": {} });
+    for (query, sort, after, wanted) in [
+        (&all, json!({ "p": [0, 0] }), None, json!({ "a": 0.0, "b": b, "c": c })),
+        (&all, json!({ "p": [0, 0] }), Some(json!(b)), json!({ "c": c, "multi": 1568522.7148369243 })),
+        (
+            &all,
+            json!({ "p": [0, 0], "order": "desc" }),
+            None,
+            json!({ "nil": inf(), "e": 20015114.352186374 }),
+        ),
+        (&all, json!({ "p": [0, 0], "unit": "mi" }), None, json!({ "a": 0.0, "b": 97.71036626773959 })),
+        (&all, json!({ "p": ["0,0", [2.3, 48]] }), None, json!({ "a": 0.0, "x": 95327.53539327119 })),
+        (
+            &multi,
+            json!({ "p": [0, 9] }),
+            None,
+            json!({ "a": 1000755.7176093169, "multi": 1102270.851205187 }),
+        ),
+        (&multi, json!({ "p": [0, 9], "mode": "max" }), None, json!({ "multi": 2385059.7811221723 })),
+        (&multi, json!({ "p": [0, 9], "mode": "avg" }), None, json!({ "multi": 1743665.3161636796 })),
+        (&all, json!({ "zz": [0, 0], "ignore_unmapped": true }), None, json!({ "a": inf() })),
+    ] {
+        // One way for a page of the nearest, another for everything else.
+        for more in [None, Some(json!({ "k": "asc" }))] {
+            let mut keys = vec![json!({ "_geo_distance": sort })];
+            keys.extend(more.clone());
+            let mut body = json!({ "query": query, "sort": keys, "size": 20 });
+            if let Some(after) = &after {
+                body["search_after"] = json!([after]);
+                if more.is_some() {
+                    body["search_after"] = json!([after, "b"]);
+                }
+            }
+            let answer = api.ok("POST", "/w/_search", body.clone()).await;
+            let hits = answer["hits"]["hits"].as_array().unwrap();
+            for (id, distance) in wanted.as_object().unwrap() {
+                let hit = hits.iter().find(|hit| hit["_id"] == **id).unwrap();
+                assert_eq!(hit["sort"][0], *distance, "{body} {id}");
+            }
+            // A short page has the same as the start of a long one.
+            for size in 1..hits.len() {
+                body["size"] = json!(size);
+                let page = api.ok("POST", "/w/_search", body.clone()).await;
+                assert_eq!(page["hits"]["hits"].as_array().unwrap()[..], hits[..size], "{body}");
+            }
+        }
+    }
+    for (sort, reason) in [
+        (json!({ "p": [0, 91] }), "illegal latitude value [91.0] for [GeoDistanceSort]"),
+        (json!({ "p": [0, 0], "mode": "sum" }), "sort_mode [sum] isn't supported"),
+        (json!({ "p": [0, 0], "nested": { "path": "k" } }), "not supported yet"),
+        (json!({ "p": [0, 0], "k": [0, 0] }), "takes one field"),
+        (json!({ "order": "asc" }), "needs at least one point"),
+        (json!({ "k": [0, 0] }), "unable to apply geo distance sort to field [k] of type [keyword]"),
+        (json!({ "zz": [0, 0] }), "failed to find mapper for [zz] for geo distance based sort"),
+        (json!({ "bare": [0, 0] }), "Can't load fielddata on [bare]"),
+    ] {
+        let body = json!({ "sort": [{ "_geo_distance": sort }] });
+        let (status, answer) = api.call("POST", "/w/_search", body).await;
+        assert!(status == 400 && answer.to_string().contains(reason), "{sort}: {answer}");
+    }
+}

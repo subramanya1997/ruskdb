@@ -78,6 +78,7 @@ const FOREIGN: &[&str] = &[
     "named_object_not_found_exception",
     "null_pointer_exception",
     "number_format_exception",
+    "query_validation_exception",
     "pattern_parse",
     "runtime_exception",
     "unsupported_operation_exception",

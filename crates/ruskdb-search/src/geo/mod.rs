@@ -1,0 +1,12 @@
+//! Points on the earth: which documents have one in an area, and how far
+//! they are from somewhere.
+
+mod distances;
+mod options;
+mod within;
+
+pub(crate) use self::distances::{Distance, Distances, Nearest};
+pub(crate) use self::options::{
+    Beyond, around, asked_point, invalid, is_plane, no_point, off_the_earth, unit,
+};
+pub(crate) use self::within::WithinQuery;

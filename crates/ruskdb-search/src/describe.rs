@@ -9,6 +9,7 @@ use tantivy::query::{
 use tantivy::schema::{Field, Schema, Type};
 
 use crate::fuzzy::ScoredFuzzyQuery;
+use crate::geo::WithinQuery;
 use crate::phrase::PrunedPhraseQuery;
 use crate::query::constant::ConstantQuery;
 use crate::query::pattern::PatternQuery;
@@ -194,6 +195,9 @@ fn with_parts(query: &dyn Query, schema: &Schema) -> Described {
     if let Some(query) = query.downcast_ref::<PatternQuery>() {
         let name = schema.get_field_name(query.field());
         return Described::new("MultiTermQuery", format!("{name}:{}", query.text()));
+    }
+    if let Some(query) = query.downcast_ref::<WithinQuery>() {
+        return Described::new("IndexOrDocValuesQuery", query.text());
     }
     if let Some(text) = positions_text(query, schema) {
         return Described::new("PhraseQuery", text);

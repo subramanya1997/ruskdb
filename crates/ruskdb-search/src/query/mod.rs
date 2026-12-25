@@ -10,6 +10,7 @@ mod compound;
 pub(crate) mod constant;
 mod dates;
 mod full_text;
+mod geo;
 mod intervals;
 mod kinds;
 pub(crate) mod mishap;
@@ -44,8 +45,8 @@ use tantivy::tokenizer::{TextAnalyzer, TokenizerManager};
 pub(crate) use self::constant::narrowed;
 use self::kinds::is_searched_by_pattern;
 use self::mishap::Mishap;
-pub(crate) use self::options::{Fuzziness, ON_SHARDS, scalar_text};
-use self::options::{Options, illegal, not_yet, token, unfit, unreadable};
+pub(crate) use self::options::{Fuzziness, ON_SHARDS, illegal, on_shard, scalar_text};
+use self::options::{Options, not_yet, token, unfit, unreadable};
 use self::pattern::boosted;
 use self::positions::{PositionalQuery, Shape};
 use crate::scripts::Fields;
@@ -658,10 +659,6 @@ pub(crate) const NOT_SEARCHED: &[&str] = &["_index", "_primary_term", "_seq_no",
 
 /// Clauses Elasticsearch has and this does not, yet.
 const NOT_YET: &[&str] = &[
-    "geo_bounding_box",
-    "geo_distance",
-    "geo_grid",
-    "geo_polygon",
     "geo_shape",
     "has_child",
     "has_parent",
@@ -685,6 +682,10 @@ const CLAUSES: &[&str] = &[
     "dis_max",
     "exists",
     "fuzzy",
+    "geo_bounding_box",
+    "geo_distance",
+    "geo_grid",
+    "geo_polygon",
     "ids",
     "intervals",
     "match",
@@ -780,6 +781,10 @@ impl Building<'_> {
             "script" => self.script(body),
             "script_score" => self.script_score(body),
             "intervals" => self.intervals(body),
+            "geo_bounding_box" => self.geo_bounding_box(body),
+            "geo_distance" => self.geo_distance(body),
+            "geo_grid" => self.geo_grid(body),
+            "geo_polygon" => self.geo_polygon(body),
             "query_string" | "simple_query_string" => self.query_string(body),
             other if NOT_YET.contains(&other) => Err(not_yet(format!("query [{other}]"))),
             other => Err(unknown_clause(other)),
