@@ -314,13 +314,24 @@ impl Key {
             |builder: &QueryBuilder| constant.is_some() || builder.mapper().holder(&key.field).is_some();
         let Some(nested) = &key.nested else {
             let is_known = is_mapped(holding) || holding.mapper().vector(&key.field).is_some();
-            if holding.level() != builder.level() && is_known {
-                return Err(query_shard(format!(
-                    "it is mandatory to set the [nested] context on the nested sort field: [{}].",
-                    key.field
-                )));
+            if holding.level() == builder.level() || !is_known {
+                return Self::resolve_own(key, builder, occasion, number);
             }
-            return Self::resolve_own(key, builder, occasion, number);
+            let has_copies = match (builder.level(), holding.level()) {
+                (None, Some(level)) => builder.mapper().levels()[level].in_root,
+                _ => is_mapped(builder),
+            };
+            if has_copies {
+                return Self::resolve_own(key, builder, occasion, number);
+            }
+            if builder.level().is_some() {
+                // Objects without the field, as good as any others.
+                return Ok(Self { by: By::Nothing, ..Self::resolve_own(key, holding, occasion, number)? });
+            }
+            return Err(query_shard(format!(
+                "it is mandatory to set the [nested] context on the nested sort field: [{}].",
+                key.field
+            )));
         };
         if key.script.is_none() && !is_mapped(holding) {
             // Then it does not matter where it would be.
@@ -334,7 +345,7 @@ impl Key {
             )));
         }
         let last = nested.each().last().map_or("", |last| &last.path);
-        let inner = match (nested.each().all(|nested| nested.path.is_empty()), builder.inside(last)) {
+        let inner = match (nested.each().all(|nested| nested.path.is_empty()), builder.at_path(last)) {
             (true, _) => builder,
             (_, Some(inner)) => inner,
             _ => return Err(no_objects(last)),
@@ -345,14 +356,10 @@ impl Key {
                 let own = Self::resolve_own(key, inner, occasion, number)?;
                 Self { absent: Absent::As(SortValue::Double(f64::MAX)), mode: key.mode, ..own }
             }
-            None => {
-                let made = holding.mapper().mapped(&key.field).is_some_and(|field| field.runtime.is_some());
-                let holding = if made { inner } else { holding };
-                let own = Self::resolve_own(key, holding, occasion, number)?;
-                // No object at the path has a field that is somewhere else.
-                let by = if holding.level() == inner.level() { own.by } else { By::Nothing };
-                Self { by, ..own }
-            }
+            // The objects may have copies of what is further in.
+            None if is_mapped(inner) => Self::resolve_own(key, inner, occasion, number)?,
+            // No object at the path has a field that is somewhere else.
+            None => Self { by: By::Nothing, ..Self::resolve_own(key, holding, occasion, number)? },
         };
         if key.mode == Some(Mode::Median) {
             return Err(illegal("Unsupported sort mode: MEDIAN"));
@@ -745,26 +752,29 @@ fn stand_in(value: &Value, held: Held) -> Result<SortValue> {
 pub(crate) const PLACE_BITS: u32 = 40;
 
 impl Within {
-    /// `builder` is the one for what is sorted. `None` if no path is given.
+    /// `builder` is the one for what is sorted. `None` if there are no objects
+    /// in that at the path, or no path is given.
     fn resolve(nested: &NestedSort, builder: &QueryBuilder, occasion: &Occasion) -> Result<Option<Self>> {
         let (mut from, mut found) = (builder.level(), None);
         let mut filter: Option<Arc<dyn Query>> = None;
         for one in nested.each().filter(|one| !one.path.is_empty()) {
-            let inner = builder.inside(&one.path).ok_or_else(|| no_objects(&one.path))?;
+            let inner = builder.at_path(&one.path).ok_or_else(|| no_objects(&one.path))?;
             let Some(level) = inner.level() else { return Err(no_objects(&one.path)) };
             // What is in objects that do not count does not count.
-            let outer = filter.take().map(|around| InsideQuery { around, from, level });
+            let outer = filter.take().map(|around| -> Box<dyn Query> {
+                let is_same = from == Some(level);
+                if is_same { around.box_clone() } else { Box::new(InsideQuery { around, from, level }) }
+            });
             let own = one.filter.as_ref().map(|filter| builder.build_among(Some(level), filter, occasion));
             let own = own.transpose()?;
             filter = match (outer, own.map(|own| own.query)) {
                 (None, own) => own.map(Arc::from),
-                (Some(outer), None) => Some(Arc::new(outer)),
+                (Some(outer), None) => Some(Arc::from(outer)),
                 (Some(outer), Some(own)) => {
-                    let both = vec![(Occur::Must, own), (Occur::Must, Box::new(outer) as Box<dyn Query>)];
-                    Some(Arc::new(BooleanQuery::new(both)))
+                    Some(Arc::new(BooleanQuery::new(vec![(Occur::Must, own), (Occur::Must, outer)])))
                 }
             };
-            (from, found) = (Some(level), Some(level));
+            (from, found) = (Some(level), Some(level).filter(|_| Some(level) != builder.level()));
         }
         let most = nested.max_children.map_or(usize::MAX, |most| usize::try_from(most).unwrap_or(0));
         Ok(found.map(|level| Self { around: builder.level(), level, filter, most }))

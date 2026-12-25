@@ -176,6 +176,9 @@ pub struct SourceFilter {
     /// Paths of fields that are left out as if they had never been there: what
     /// they were in stays, even with nothing in it.
     pub without: Vec<String>,
+    /// Whether every `*` stands for any part of a path. That is so for nested
+    /// objects.
+    pub across: bool,
 }
 
 impl SourceFilter {
@@ -330,7 +333,7 @@ impl SourceFilter {
 
     /// Whether a `*` stands for more than one name.
     fn leaves_out_across(&self) -> bool {
-        self.excludes.iter().any(|pattern| pattern.contains('*'))
+        self.across || self.excludes.iter().any(|pattern| pattern.contains('*'))
     }
 
     /// `source` with only the wanted fields.

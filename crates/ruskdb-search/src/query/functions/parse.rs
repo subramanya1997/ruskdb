@@ -146,7 +146,8 @@ impl Building<'_> {
                 return Err(unreadable(format!("{CLAUSE} {why}")));
             }
         };
-        let filter = self.inner(&options, "filter")?.filter(|filter| !filter.is::<AllQuery>());
+        let filter = self.hidden(|| self.inner(&options, "filter"))?;
+        let filter = filter.filter(|filter| !filter.is::<AllQuery>());
         Ok(Part { filter: filter.map(Arc::from), function, weight })
     }
 

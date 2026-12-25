@@ -54,12 +54,21 @@ impl Within {
 }
 
 impl Counted {
-    /// Calls `with` for the objects of `parent` that count.
+    /// Calls `with` for the objects of `parent` that count. It says whether
+    /// an object has anything to sort by: those without are not among the
+    /// most there may be.
     #[inline]
-    pub fn each(&self, parent: DocId, mut with: impl FnMut(DocId)) {
+    pub fn each(&self, parent: DocId, mut with: impl FnMut(DocId) -> bool) {
         let range = self.way.objects(parent);
+        let mut left = self.most;
         let Some(filter) = &self.filter else {
-            return range.take(self.most).for_each(with);
+            for object in range {
+                if left == 0 {
+                    break;
+                }
+                left -= usize::from(with(object));
+            }
+            return;
         };
         if range.is_empty() {
             return;
@@ -68,11 +77,8 @@ impl Counted {
         if objects.doc() < range.start {
             objects.seek(range.start);
         }
-        for _ in 0..self.most {
-            if objects.doc() >= range.end {
-                break;
-            }
-            with(objects.doc());
+        while left > 0 && objects.doc() < range.end {
+            left -= usize::from(with(objects.doc()));
             objects.advance();
         }
     }

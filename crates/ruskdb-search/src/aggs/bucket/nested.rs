@@ -114,7 +114,15 @@ impl Aggregation for Nested {
                 Some(binding.root.levels[to].clone())
             }
             Target::Around { to: None, .. } => Some(binding.root.clone()),
-            Target::Nowhere => None,
+            // What follows may still be about fields of these.
+            Target::Nowhere => match self {
+                Self::Up(Some(path)) => {
+                    let levels = binding.root.builder.mapper().levels();
+                    let number = levels.iter().position(|level| *level.path == **path);
+                    number.map(|number| binding.root.levels[number].clone())
+                }
+                _ => None,
+            },
         })
     }
 

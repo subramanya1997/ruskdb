@@ -303,6 +303,12 @@ impl QueryBuilder {
         self.inside.get(path)
     }
 
+    /// The same, or this one if it is for the objects at `path` itself.
+    pub(crate) fn at_path(&self, path: &str) -> Option<&Self> {
+        let is_own = self.level().and_then(|level| self.paths.get(level)).is_some_and(|own| **own == *path);
+        if is_own { Some(self) } else { self.inside(path).map(|inner| &**inner) }
+    }
+
     /// The one that knows the field `name`: for nested objects further in, if
     /// it is in some.
     pub(crate) fn holding(&self, name: &str) -> &Self {
@@ -320,6 +326,13 @@ impl QueryBuilder {
     /// Whether there are nested objects at `path`, further in or not.
     pub(crate) fn is_nested(&self, path: &str) -> bool {
         self.paths.iter().any(|known| **known == *path)
+    }
+
+    /// Whether this is for nested objects at `path`, or for some in them.
+    fn is_within(&self, path: &str) -> bool {
+        let own = self.level().and_then(|level| self.paths.get(level));
+        let rest = own.and_then(|own| own.strip_prefix(path));
+        rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
     }
 
     /// The same with the runtime fields that a request brings along.
@@ -715,6 +728,21 @@ impl QueryBuilder {
         Ok(Built { nested: spent.nested.take(), ..built })
     }
 
+    /// The clauses with a name in a query that nested objects may match, when
+    /// it is not that query that has found them. The number is that of their
+    /// level.
+    pub(crate) fn names_among(
+        &self,
+        level: usize,
+        dsl: &Value,
+        occasion: &Occasion,
+    ) -> Vec<(String, Box<dyn Query>)> {
+        let Some(index) = self.paths.get(level).and_then(|path| self.inside(path)) else { return Vec::new() };
+        let spent = Spent::new(false);
+        let place = Place { level: Some(level), around: Some(level), ..Place::default() };
+        Building::new(self, occasion, &spent).at(index, place).named_elsewhere(dsl, Vec::new())
+    }
+
     /// The same query in a form that [`Sought`] can be made of.
     pub(crate) fn build_to_mark(&self, dsl: &Value, occasion: &Occasion) -> Result<ToMark> {
         let spent = Spent::new(true);
@@ -955,12 +983,23 @@ struct Spent {
     depth: Cell<usize>,
     /// The clauses about nested objects so far.
     nested: RefCell<Vec<NestedQuery>>,
+    /// Whether nothing is shown of the objects that clauses are about.
+    hides: Cell<bool>,
+    /// Whether this is only to tell which of the clauses with a name match
+    /// something else than what they are about.
+    is_elsewhere: bool,
+    /// Whether that is to be found out about clauses in others.
+    names_all: bool,
+    /// Clauses with a name so far.
+    names: Cell<usize>,
 }
 
 impl Spent {
     fn new(is_to_mark: bool) -> Self {
-        let (by_words, clauses, depth, nested) = Default::default();
-        Self { is_to_mark, by_words, patterns: Cell::new(MAX_PATTERN_EFFORT), clauses, depth, nested }
+        let (by_words, clauses, depth, nested, hides, names) = Default::default();
+        let patterns = Cell::new(MAX_PATTERN_EFFORT);
+        let (is_elsewhere, names_all) = (false, true);
+        Self { is_to_mark, by_words, patterns, clauses, depth, nested, hides, is_elsewhere, names_all, names }
     }
 }
 
@@ -968,6 +1007,14 @@ impl Building<'_> {
     /// Those the query is run on.
     fn splits(&self) -> &Arc<Together> {
         &self.splits
+    }
+
+    /// Makes clauses whose nested objects are not shown, whatever these say.
+    fn hidden<T>(&self, build: impl FnOnce() -> Result<T>) -> Result<T> {
+        let before = self.spent.hides.replace(true);
+        let built = build();
+        self.spent.hides.set(before);
+        built
     }
 }
 
@@ -1090,8 +1137,23 @@ impl Building<'_> {
         match self.deeper(|| self.clause_of(kind, body)) {
             // No document has a value in a field that is not mapped.
             Err(Error::Problem(problem)) if problem.kind == UNMAPPED => Ok(Box::new(EmptyQuery)),
+            Err(_) if self.spent.is_elsewhere => Ok(Box::new(EmptyQuery)),
             result => result,
         }
+    }
+
+    /// The clauses with a name in `dsl` that something here may match although
+    /// they are about nested objects at the levels of `scopes`.
+    fn named_elsewhere(&self, dsl: &Value, scopes: Vec<usize>) -> Vec<(String, Box<dyn Query>)> {
+        let spent = Spent { is_elsewhere: true, ..Spent::new(false) };
+        let own = Building::new(self.index, self.occasion, &spent);
+        let place = Place { scopes, ..self.place.clone() };
+        let building = Building { root: self.root, place, ..own };
+        if building.clause(dsl).is_err() {
+            return Vec::new();
+        }
+        let named = building.named.into_inner().into_iter();
+        named.filter(|(_, query)| !query.is::<EmptyQuery>()).collect()
     }
 
     /// The nested objects that have the field a clause is on, if it is only
@@ -1199,6 +1261,7 @@ impl Building<'_> {
 
     fn named_as(&self, name: &Option<String>, query: Box<dyn Query>) -> Result<Box<dyn Query>> {
         if let Some(name) = name {
+            self.spent.names.set(self.spent.names.get() + 1);
             self.named.borrow_mut().push((name.clone(), query.box_clone()));
         }
         Ok(query)

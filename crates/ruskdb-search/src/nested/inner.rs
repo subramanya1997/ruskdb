@@ -13,6 +13,7 @@ use tantivy::query::{EnableScoring, Query, Scorer, Weight};
 use tantivy::{DocAddress, DocId, DocSet, SegmentOrdinal};
 
 use super::levels::{OpenLevel, Way};
+use super::wide;
 use crate::fetch::{Fetcher, Opened};
 use crate::leaf::{SplitStats, err};
 use crate::query::{Occasion, QueryBuilder};
@@ -267,6 +268,8 @@ pub(crate) struct Source {
     /// What there is of its source. `None` if it is not kept, or if nobody
     /// needs it.
     fields: Option<Arc<Map<String, Value>>>,
+    /// Whether integers that are too large for JSON values are hidden in it.
+    hides: bool,
     /// Its version and sequence number, if they are wanted.
     pub numbers: Option<DocNumbers>,
 }
@@ -274,6 +277,8 @@ pub(crate) struct Source {
 impl Source {
     /// Only what holds the objects at these paths is read.
     pub fn read(raw: &str, paths: &[&str]) -> Result<Self> {
+        let hidden = wide::hide(raw);
+        let raw = hidden.as_deref().unwrap_or(raw);
         let fields: BTreeMap<String, &RawValue> = serde_json::from_str(raw).map_err(Error::internal)?;
         let mut kept = Map::new();
         for (key, value) in fields {
@@ -281,7 +286,13 @@ impl Source {
                 kept.insert(key, serde_json::from_str(value.get()).map_err(Error::internal)?);
             }
         }
-        Ok(Self { fields: Some(Arc::new(kept)), numbers: None })
+        Ok(Self { fields: Some(Arc::new(kept)), hides: hidden.is_some(), numbers: None })
+    }
+
+    /// Something that is made of its fields, as text.
+    pub fn text(&self, value: &Value) -> String {
+        let text = value.to_string();
+        if self.hides { wide::put_back(&text) } else { text }
     }
 
     pub fn with(self, numbers: Option<DocNumbers>) -> Self {
@@ -361,9 +372,14 @@ pub(crate) fn wrapped(path: &str, object: &Map<String, Value>) -> Value {
     path.rsplit('.').fold(object, |inner, name| Value::Object(Map::from_iter([(name.to_string(), inner)])))
 }
 
-/// The other way round: what is at a path in a document made so.
-pub(crate) fn unwrapped<'a>(path: &str, document: &'a Value) -> Option<&'a Value> {
-    path.split('.').try_fold(document, |value, name| value.get(name))
+/// The other way round: what is at a path in the text of a document made so.
+pub(crate) fn inside(path: &str, document: &str) -> Result<Box<RawValue>> {
+    let mut at = document;
+    for name in path.split('.') {
+        let fields: BTreeMap<String, &RawValue> = serde_json::from_str(at).map_err(Error::internal)?;
+        at = fields.get(name).map_or("{}", |value| value.get());
+    }
+    RawValue::from_string(at.to_owned()).map_err(Error::internal)
 }
 
 #[cfg(test)]
@@ -396,6 +412,7 @@ mod tests {
         assert_eq!(at(&[("other", 0)]), None);
         let document = wrapped("o.a", &Map::from_iter([("x".to_string(), json!(1))]));
         assert_eq!(document, json!({ "o": { "a": { "x": 1 } } }));
-        assert_eq!(unwrapped("o.a", &document), Some(&json!({ "x": 1 })));
+        assert_eq!(inside("o.a", &document.to_string()).unwrap().get(), r#"{"x":1}"#);
+        assert_eq!(inside("o.b", &document.to_string()).unwrap().get(), "{}");
     }
 }

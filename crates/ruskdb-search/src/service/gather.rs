@@ -395,7 +395,9 @@ impl Job<'_> {
                 ..section.clone()
             };
             if let Some(level) = bound.as_ref().and_then(|bound| bound.level(number)) {
-                let fetcher = Fetcher::of_objects_alone(ctx, level, index, &section, occasion)?;
+                let queries = asked.query.iter().chain(&asked.post_filter);
+                let named = queries.flat_map(|dsl| ctx.builder.names_among(level, dsl, occasion)).collect();
+                let fetcher = Fetcher::of_objects_alone(ctx, level, index, &section, named, occasion)?;
                 sections.insert(number, Arc::new(fetcher));
                 continue;
             }

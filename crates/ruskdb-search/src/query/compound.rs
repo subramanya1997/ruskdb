@@ -102,11 +102,9 @@ impl Building<'_> {
         let must = clauses_of("must")?;
         let filter = clauses_of("filter")?;
         let should = clauses_of("should")?;
-        let shown = self.shown.borrow().len();
-        let mut must_not = clauses_of("must_not")?;
-        must_not.extend(clauses_of("mustNot")?);
         // There is nothing to show of what is not there.
-        self.shown.borrow_mut().truncate(shown);
+        let mut must_not = self.hidden(|| clauses_of("must_not"))?;
+        must_not.extend(self.hidden(|| clauses_of("mustNot"))?);
 
         let optional = should.len();
         let none_needed = must.is_empty() && filter.is_empty();
