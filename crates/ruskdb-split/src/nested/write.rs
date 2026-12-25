@@ -14,11 +14,14 @@ use crate::mapper::DocMapper;
 use crate::numbers::{place, places};
 use crate::scratch::ScratchDirectory;
 use crate::tokens::TokenCounts;
+use crate::vectors::{Owner, SpooledVectors};
 
 /// The objects of one level that go into one segment.
 #[derive(Default)]
 struct Segment {
     docs: Vec<TantivyDocument>,
+    /// By whom the vectors of each are known, if any have some.
+    owners: Vec<Owner>,
     parents: Vec<u64>,
     num_parents: u32,
 }
@@ -32,6 +35,7 @@ fn write(
     scratch: &ScratchDirectory,
     mapper: &DocMapper,
     segment: Segment,
+    vectors: &SpooledVectors,
 ) -> Result<(String, serde_json::Value)> {
     let directory = LevelDirectory::new(scratch.clone());
     let mut writer: SingleSegmentIndexWriter = Index::builder()
@@ -48,6 +52,10 @@ fn write(
     let id = ids.first().ok_or_else(|| Error::Internal("nested objects left no segment".into()))?;
     let id = id.uuid_string();
     Links::write(scratch, &id, &segment.parents, segment.num_parents)?;
+    if let Ok(count @ 1..) = u32::try_from(segment.owners.len()) {
+        let owner = |object: u32| segment.owners.get(object as usize).copied();
+        vectors.write(&id, count, &mapper.vectors, owner)?;
+    }
     Ok((id, directory.meta()?))
 }
 
@@ -56,13 +64,16 @@ fn of_segment(
     documents: &SegmentReader,
     mapper: &DocMapper,
     objects: &mut HashMap<u64, Vec<Objects>>,
+    vectors: &SpooledVectors,
 ) -> Result<Vec<Segment>> {
     let levels = mapper.levels();
+    let has_vectors: Vec<bool> = levels.iter().map(|level| vectors.has_any(&level.mapper.vectors)).collect();
     let mut found: Vec<Segment> = Vec::new();
     found.resize_with(levels.len(), Segment::default);
     let places = places(documents)?.ok_or_else(|| index_err("an index this old has no nested objects"))?;
     for doc in 0..documents.max_doc() {
-        let Some(of_doc) = objects.remove(&place(&places, doc)) else { continue };
+        let place = place(&places, doc);
+        let Some(of_doc) = objects.remove(&place) else { continue };
         // Where those of this document begin at each level.
         let starts: Vec<u64> = found.iter().map(|segment| segment.docs.len() as u64).collect();
         for Objects { path, docs } in of_doc {
@@ -70,6 +81,9 @@ fn of_segment(
                 Error::Internal(format!("nested objects at [{path}], which the mapping does not have"))
             })?;
             let start = levels[number].above.map_or(u64::from(doc), |above| starts[above]);
+            if has_vectors[number] {
+                found[number].owners.extend((0..docs.len() as u32).map(|object| (place, object)));
+            }
             for (parent, object) in docs {
                 found[number].parents.push(start + u64::from(parent));
                 found[number].docs.push(object);
@@ -85,11 +99,13 @@ fn of_segment(
 
 /// Adds nested objects to the index in `scratch`, which has been committed
 /// and merged. They are found by the [place](DocMapper::set_place) of their
-/// document. Those of documents that are no longer there are left out.
+/// document, and so are their `vectors`. Those of documents that are no longer
+/// there are left out.
 pub fn write_objects(
     scratch: &ScratchDirectory,
     mapper: &DocMapper,
     mut objects: HashMap<u64, Vec<Objects>>,
+    vectors: &SpooledVectors,
     threads: usize,
 ) -> Result<()> {
     if objects.is_empty() {
@@ -100,7 +116,7 @@ pub fn write_objects(
     let (mut documents, mut tasks) = (Vec::new(), Vec::new());
     for segment in index.searchable_segments().map_err(index_err)? {
         let reader = SegmentReader::open(&segment).map_err(index_err)?;
-        for (level, objects) in of_segment(&reader, mapper, &mut objects)?.into_iter().enumerate() {
+        for (level, objects) in of_segment(&reader, mapper, &mut objects, vectors)?.into_iter().enumerate() {
             if !objects.docs.is_empty() {
                 tasks.push((documents.len(), level, objects));
             }
@@ -114,7 +130,7 @@ pub fn write_objects(
     // The largest first, so that none is left to wait for at the end.
     tasks.sort_by_key(|(_, _, objects)| std::cmp::Reverse(objects.docs.len()));
     let written = in_parallel(threads, tasks, |(segment, level, objects)| {
-        write(scratch, &levels[level].mapper, objects).map(|written| (segment, level, written))
+        write(scratch, &levels[level].mapper, objects, vectors).map(|written| (segment, level, written))
     })?;
     for (segment, level, (id, meta)) in written {
         ids[segment][level] = Some(id);

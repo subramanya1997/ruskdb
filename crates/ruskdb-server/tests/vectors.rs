@@ -14,6 +14,8 @@ use tower::ServiceExt;
 mod counts;
 #[path = "vectors/features.rs"]
 mod features;
+#[path = "vectors/in_objects.rs"]
+mod in_objects;
 #[path = "vectors/left_out.rs"]
 mod left_out;
 #[path = "vectors/lookups.rs"]

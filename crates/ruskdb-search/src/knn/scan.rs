@@ -11,20 +11,24 @@ use tantivy::directory::{ManagedDirectory, OwnedBytes};
 use tantivy::query::{EnableScoring, Query};
 use tantivy::{BitSet, DocId, Score, Searcher, SegmentReader};
 
-use super::Sought;
+use super::{Place, Sought, Within};
 use crate::leaf::err;
+use crate::nested::levels::Levels;
 
 /// Bytes between two wanted vectors that are rather read than made another
 /// request for.
 const GAP: usize = 64 << 10;
 
-/// A document that is near.
+/// A document or a nested object that is near.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Found {
     pub score: Score,
     pub split: u32,
     pub segment: u32,
     pub doc: DocId,
+    /// What is found by it, of which there is one in the end: an object
+    /// further out or the document. Itself, if it stands for nothing else.
+    pub group: DocId,
 }
 
 impl Found {
@@ -34,19 +38,25 @@ impl Found {
         let place = |found: &Self| (found.split, found.segment, found.doc);
         other.score.total_cmp(&self.score).then_with(|| place(self).cmp(&place(other)))
     }
+
+    fn group(&self) -> (u32, u32, DocId) {
+        (self.split, self.segment, self.group)
+    }
 }
 
 /// The best of what is found, so many of them.
 pub(crate) struct Best {
     k: usize,
+    /// Whether several may stand for the same.
+    is_grouped: bool,
     kept: Vec<Found>,
     /// The last of the best, once there are enough.
     last: Option<Found>,
 }
 
 impl Best {
-    pub fn new(k: usize) -> Self {
-        Self { k, kept: Vec::new(), last: None }
+    pub fn new(k: usize, place: &Place) -> Self {
+        Self { k, is_grouped: place.is_grouped(), kept: Vec::new(), last: None }
     }
 
     #[inline]
@@ -63,6 +73,10 @@ impl Best {
     }
 
     fn trim(&mut self) {
+        if self.is_grouped {
+            self.kept.sort_unstable_by(|a, b| a.group().cmp(&b.group()).then_with(|| a.order(b)));
+            self.kept.dedup_by_key(|found| found.group());
+        }
         if self.k == 0 {
             self.kept.clear();
         } else if self.kept.len() >= self.k {
@@ -89,15 +103,19 @@ pub(crate) struct Unit {
     docs: DocIds,
     /// The documents that count, if not all do.
     allowed: Option<Arc<BitSet>>,
+    /// What they are in, if they are nested objects.
+    within: Option<Within>,
     numbers: Range<usize>,
 }
 
 impl Unit {
     /// Divides the vectors a split has in a field into units of about
-    /// `size` bytes. Only documents that match `filter` count.
+    /// `size` bytes. Only documents that match `filter` count. The searcher
+    /// is that of the level in `place`, one of `levels`.
     pub fn divide(
         split: u32,
         searcher: &Searcher,
+        (levels, place): (Option<&Levels>, &Place),
         sought: &Sought,
         filter: Option<&dyn Query>,
         size: usize,
@@ -121,6 +139,13 @@ impl Unit {
                     Some(Arc::new(allowed))
                 }
             };
+            let within = match levels {
+                Some(levels) => match Within::open(levels, place, segment as u32)? {
+                    Some(within) => Some(within),
+                    None => continue,
+                },
+                None => None,
+            };
             let docs = field.docs()?;
             let each = (size / sought.space.bytes()).max(1);
             units.extend((0..field.len()).step_by(each).map(|start| Self {
@@ -130,6 +155,7 @@ impl Unit {
                 field: field.clone(),
                 docs: docs.clone(),
                 allowed: allowed.clone(),
+                within: within.clone(),
                 numbers: start..(start + each).min(field.len()),
             }));
         }
@@ -148,11 +174,15 @@ impl Unit {
 
     /// Returns how many vectors it has compared.
     pub fn compare(&self, sought: &Sought, best: &mut Best) -> Result<usize> {
-        let alive = self.reader.alive_bitset();
+        let documents = self.within.as_ref().map_or(&self.reader, Within::documents);
+        let alive = documents.alive_bitset();
         let counts = |number: &usize| {
             let doc = self.docs.get(*number);
             self.allowed.as_ref().is_none_or(|allowed| allowed.contains(doc))
-                && alive.is_none_or(|alive| alive.is_alive(doc))
+                && match &self.within {
+                    None => alive.is_none_or(|alive| alive.is_alive(doc)),
+                    Some(within) => within.is_alive(doc),
+                }
         };
         if self.allowed.is_none() && alive.is_none() {
             self.compare_run(self.numbers.clone(), |_| true, sought, best)?;
@@ -193,7 +223,8 @@ impl Unit {
             let score = sought.scorer.score(&vectors[at * each..(at + 1) * each], magnitudes.get(at));
             if sought.least.is_none_or(|least| score >= least) {
                 let doc = self.docs.get(number);
-                best.push(Found { score, split: self.split, segment: self.segment, doc });
+                let group = self.within.as_ref().map_or(doc, |within| within.group(doc));
+                best.push(Found { score, split: self.split, segment: self.segment, doc, group });
             }
         }
         Ok(())
@@ -294,16 +325,39 @@ mod tests {
 
     #[test]
     fn the_best_are_kept_whatever_comes_first() {
-        let found = |doc: DocId| Found { score: (doc % 7) as f32, split: 0, segment: 0, doc };
+        let found = |doc: DocId| Found { score: (doc % 7) as f32, split: 0, segment: 0, doc, group: doc };
         for k in [0, 1, 5, 40, 1000] {
             let mut all: Vec<Found> = (0..500).map(found).collect();
-            let (mut up, mut down) = (Best::new(k), Best::new(k));
+            let place = Place::default();
+            let (mut up, mut down) = (Best::new(k, &place), Best::new(k, &place));
             all.iter().for_each(|found| up.push(*found));
             all.iter().rev().for_each(|found| down.push(*found));
             all.sort_by(Found::order);
             all.truncate(k);
             assert_eq!(up.into_sorted(), all);
             assert_eq!(down.into_sorted(), all);
+        }
+    }
+
+    #[test]
+    fn of_each_group_the_best_is_kept() {
+        let place = Place { level: Some(0), ..Place::default() };
+        let score = |doc: DocId| (doc * 7919 % 1009) as f32;
+        let all = (0..3000).map(|doc| Found { score: score(doc), split: 0, segment: 0, doc, group: doc / 9 });
+        let mut expected: Vec<Found> = Vec::new();
+        for found in all.clone() {
+            match expected.last_mut().filter(|last| last.group == found.group) {
+                Some(last) if found.order(last) == Ordering::Less => *last = found,
+                Some(_) => {}
+                None => expected.push(found),
+            }
+        }
+        expected.sort_by(Found::order);
+        for k in [1, 5, 40, 1000] {
+            let mut best = Best::new(k, &place);
+            all.clone().for_each(|found| best.push(found));
+            let wanted = &expected[..k.min(expected.len())];
+            assert_eq!(best.into_sorted(), wanted, "{k}");
         }
     }
 }

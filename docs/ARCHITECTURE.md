@@ -288,28 +288,40 @@ hold:
   has announced itself in the pass directly before.
 - A time in the future is never old. If the clock of the bucket has not gone on
   like that of the process since the last pass, the pass is left out; so is the
-  first one of a node.
+  first one of a node, and any while the clock of the node differs from that of
+  the bucket by more than a minute.
 - The index is taken out of the stream in one conditional change of the
   registry, by what the stream and the settings of the cluster say at that
-  moment. The change also notes its name and uuid as to be deleted. Only then it
-  is deleted, if it still has that uuid; a node that stops in between leaves the
-  note to the others. Every deletion is logged with the index, its age and the
-  retention.
+  moment. The same change notes its name, its uuid and the time, so whoever
+  stops after it leaves the rest to the others.
+- It is deleted after waiting for as long as replaced splits stay in the bucket
+  (five minutes, and what a node may know the registry late by), so five to ten
+  minutes after it has left its stream. Until then it is a hidden index of its
+  own that takes no documents. Whoever began to read it through its stream is
+  done by then or has pinned it, so short scrolls need no pin for this. If nodes
+  keep replaced splits for different times the shortest counts, here as there.
+- The deletion is conditional on that note and the uuid. Putting the index into
+  a stream again takes the note back, and so does deleting it by hand. To delete
+  it, a node first seals the note, after which that is refused, and looks for
+  pins then. Whoever opens a scroll or a point in time on such an index by its
+  own name pins it at once and looks for the seal after. So one of the two sees
+  the other. Every deletion is logged with the index, its age and the retention.
 - An index that somebody has blocked, in whatever way, or closed stays, with a
   warning in the log and in `_health_report`. Elasticsearch deletes some of them.
   This is looked at once more in the very change that deletes the index. Nothing
   can be cloned, shrunk or split that is not blocked for writes, so what is
   being copied that way stays as well.
-- An index with a pin stays: a scroll or a point in time that lasts for some
-  minutes, or an operation by query. `_reindex` pins the indexes of data streams
-  that it reads from the beginning. Shorter searches leave no trace that other
-  nodes could see, so they do not keep an index. A pin that is made in the very
-  moment in which an index is given up comes too late, and what needs it fails.
+- An index with a pin stays in its stream: a scroll or a point in time that
+  lasts for more than some minutes, or an operation by query.
   Snapshots, once there are any, will have to pin what they are made of.
 - An index that names a policy (`index.lifecycle.name`) is left alone, unless it
   does not prefer that (`index.lifecycle.prefer_ilm`): there are no such policies
   here, but whoever named one did not ask for this. An index of time series stays
   until its time is over.
+
+`_lifecycle/explain` says how old an index is by what is counted here: for one
+that was put into its stream, `generation_time` is the time since its last
+change, not since its creation as in Elasticsearch.
 
 `downsampling` is kept for streams that are not time series, for which it means
 nothing, and refused for those that are. `frozen_after` changes nothing: old
@@ -689,7 +701,9 @@ object whose name says until when, and whoever removes old splits lists the
 pins first. It ends by itself, so a node that dies leaves nothing behind for
 good. A context stays for a day at most without being used and for seven days
 in all, and an index can be held at some 500 versions at a time. Clocks of
-nodes may differ by a minute.
+nodes may differ by a minute. Before a node removes pins that have ended, or
+splits that were replaced long enough ago, it asks the bucket for the time, so
+one whose clock is ahead takes nothing away too early.
 
 ### Compaction
 
@@ -929,10 +943,8 @@ does nothing of all this.
 
 What is different from Elasticsearch:
 
-- For nested objects, `dense_vector`, `significant_text`, `collapse` in
-  `inner_hits` and `explain` in `top_hits` are refused. So is a
-  document whose objects have a new field with a list of 128 or more floats,
-  which would become a `dense_vector`.
+- For nested objects, `significant_text`, `collapse` in `inner_hits` and
+  `explain` in `top_hits` are refused.
 - Inner hits cannot be sorted by a field of the document around them, nor
   documents by a `constant_keyword` field with `nested`.
 - In the hits themselves, words of objects are marked wherever they are in the
@@ -940,8 +952,9 @@ What is different from Elasticsearch:
   Elasticsearch, too, but it marks nothing in fields with `term_vector`. In
   fields with `store` neither does. In `inner_hits` only what matches is
   marked.
-- Fields of features (`sparse_vector`, `rank_feature`, `rank_features`) cannot
-  be in objects with `include_in_parent` or `include_in_root`.
+- Fields of vectors and features (`dense_vector`, `sparse_vector`,
+  `rank_feature`, `rank_features`) cannot be in objects with
+  `include_in_parent` or `include_in_root`.
 - Objects do not count as documents in `_stats` and `_cat/indices`.
 - Scores go by how common a word is among the objects of a path, or among the
   documents. Elasticsearch counts both together, which makes a difference for
@@ -1357,6 +1370,12 @@ An index without vectors has no such file, and nothing looks for one.
   defaults: vectors are `bfloat16` where a mapping does not name an
   `element_type`, which takes half the room, and it does not return them
   unasked, whatever the settings say.
+- **Nested objects** with vectors have a file of their own at each level. A
+  `knn` section finds each document once, by its nearest object, so `k` counts
+  documents; the same goes for a clause in `nested`, for whatever that turns
+  its objects into. Filters may be about the objects, about what they are in
+  and about the documents. `inner_hits` shows the objects that pass them, the
+  nearest first.
 - **Scripts** read the same file, a window of documents at a time, and compare
   vectors with functions of their own (`cosineSimilarity`, `dotProduct`,
   `l1norm`, `l2norm`, `hamming`).

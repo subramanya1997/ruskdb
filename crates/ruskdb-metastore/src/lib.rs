@@ -41,7 +41,7 @@ use serde::{Deserialize, Serialize};
 pub use aliases::{Alias, Aliases};
 pub use blocks::Access;
 pub use names::{Expand, Target};
-pub use pins::{Pin, end_of_pin};
+pub use pins::{Pin, SKEW_MS, end_of_pin};
 pub use registry::{Registry, Section};
 pub use streams::{
     Backing, Expired, Expiry, FailureOptions, Failures, Lifecycle, Own, Round, Row, Stream, Streams,

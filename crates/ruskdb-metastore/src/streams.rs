@@ -218,8 +218,35 @@ impl From<Streams> for BTreeMap<String, Stream> {
 /// Indexes that streams have given up because of their age, by name. They are
 /// noted here in the same change, so that whoever is interrupted before they
 /// are deleted does not leave them behind.
+///
+/// They are deleted some time later, when all searches have ended that found
+/// them through their stream. Whoever begins to read one after that has to pin
+/// it at once, and to look here again after: once it is `sealed` it is too late.
+/// Whoever deletes one seals it first and looks for pins after, so one of the
+/// two sees the other.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Expired(pub BTreeMap<String, Expiry>);
+
+impl Expired {
+    pub fn of(&self, index: &str, uuid: &str) -> Option<&Expiry> {
+        self.0.get(index).filter(|expiry| expiry.uuid == uuid)
+    }
+
+    /// Has an index stay that somebody wants to keep, which can be too late.
+    pub fn take_back(&mut self, index: &str, uuid: &str) -> Result<()> {
+        match self.of(index, uuid) {
+            Some(expiry) if expiry.sealed => Err(Error::invalid(format!(
+                "index [{index}] is being deleted, as data stream [{}] has given it up for its age",
+                expiry.stream
+            ))),
+            Some(_) => {
+                self.0.remove(index);
+                Ok(())
+            }
+            None => Ok(()),
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Expiry {
@@ -229,6 +256,12 @@ pub struct Expiry {
     pub ended_at_ms: u64,
     /// For how long the stream wanted to keep it.
     pub retention: String,
+    /// By the clock of the bucket. Nodes that did not wait have not noted it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub given_up_at_ms: Option<u64>,
+    /// Whether it is being deleted. That is never taken back.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sealed: bool,
 }
 
 impl Section for Expired {
@@ -391,6 +424,9 @@ impl Streams {
         self.check_free(&backing, name)?;
         let stream = self.get_mut(name)?;
         check_room(name, stream.row(row))?;
+        if row == Row::Failures && stream.failures.indexes.is_empty() {
+            stream.failures.rollover_on_write = true;
+        }
         stream.row_mut(row).insert(0, backing);
         stream.generation += 1;
         self.turn_round();
@@ -409,8 +445,7 @@ impl Streams {
     }
 
     /// Takes an index out of a stream, unless it is the last with documents.
-    /// The last of a failure store may go: without it the next failure
-    /// gets a new one.
+    /// The last of a failure store may go: the next failure gets a new one.
     pub fn remove_index(&mut self, name: &str, row: Row, index: &str) -> Result<()> {
         let stream = self.get_mut(name)?;
         let place = stream.row(row).iter().position(|backing| backing.index == index);
@@ -422,6 +457,9 @@ impl Streams {
             return Err(Error::invalid(format!(
                 "cannot remove backing index [{index}] of data stream [{name}] because it is the write index"
             )));
+        }
+        if place + 1 == stream.row(row).len() {
+            stream.failures.rollover_on_write = true;
         }
         stream.row_mut(row).remove(place);
         stream.generation += 1;
@@ -561,7 +599,25 @@ mod tests {
         assert_eq!((logs.writes_to("i3"), logs.writes_to("i1")), (Some(data), None));
         let read: Streams = serde_json::from_str(&serde_json::to_string(&streams).unwrap()).unwrap();
         assert_eq!(read, streams);
+        // What was added is not for new failures, nor is what is left when
+        // the last one is taken out.
+        let state = |streams: &Streams| {
+            let store = &streams.get("logs").unwrap().failures;
+            (store.rollover_on_write, store.indexes.len())
+        };
+        streams.add("logs", failures, backing(9)).unwrap();
+        assert_eq!(state(&streams), (false, 2));
         streams.remove_index("logs", failures, "i11").unwrap();
+        assert_eq!(state(&streams), (true, 1));
+        streams.move_on("logs", failures, Some(&backing(9)), backing(12), 12, None).unwrap();
+        assert_eq!(state(&streams), (false, 2));
+        for index in ["i12", "i9"] {
+            streams.remove_index("logs", failures, index).unwrap();
+        }
+        let mut fresh = Streams::default();
+        fresh.create("logs", stream(1)).unwrap();
+        fresh.add("logs", failures, backing(9)).unwrap();
+        assert_eq!(state(&fresh), (true, 1));
         streams.delete("logs");
         assert_eq!(streams, Streams::default());
         // Whoever goes by the last index must find one.
