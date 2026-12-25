@@ -9,6 +9,7 @@
 
 use std::collections::BTreeMap;
 
+use tantivy::fieldnorm::FieldNormReader;
 use tantivy::query::Bm25StatisticsProvider;
 use tantivy::schema::{Field, Schema};
 use tantivy::{DocId, Score, SegmentReader, TERMINATED, Term};
@@ -16,8 +17,8 @@ use tantivy::{DocId, Score, SegmentReader, TERMINATED, Term};
 use super::full_text::Typed;
 use super::phrases::{Loose, few_repeats};
 use super::positions::{Pattern, Shape, Wanted, Words, seek_all};
-use super::shingles::{ENOUGH_LOOKED_AT, MOST_ASKED, Made, held_in, tokens_in};
-use super::similarity::{FieldStats, Similarity, idf};
+use super::shingles::{ENOUGH_LOOKED_AT, MOST_ASKED, Made, held_in, lengths_by_shingles, tokens_in};
+use super::similarity::{FieldStats, Similarity, idf, lengths};
 use crate::describe::value_of;
 use crate::together::Segments;
 
@@ -253,6 +254,13 @@ impl Shape for Shingles {
         Ok(Self { places, ..self.clone() })
     }
 
+    fn lengths(&self, segment: &SegmentReader, field: Field) -> tantivy::Result<FieldNormReader> {
+        match self.made.words {
+            true => lengths(segment, field),
+            false => lengths_by_shingles(segment, field, self.made.sizes.min),
+        }
+    }
+
     fn similarity(&self, segments: &Segments<'_>) -> tantivy::Result<Option<Similarity>> {
         let stats = FieldStats::new(segments.searcher(), segments.statistics(), self.field)?;
         let tokens = tokens_in(segments, self.field, self.made.sizes)?;
@@ -281,7 +289,8 @@ impl Shape for Shingles {
         // The rest of a very long phrase is taken to be like its beginning.
         let worth = worth * asked.len() as Score / counted.max(1) as Score;
         let average = all.max(1) as Score / docs.max(1) as Score;
-        let fewer = if self.made.words { 0 } else { self.made.sizes.min as u32 - 1 };
+        let lengths = segments.searcher().schema().get_field_entry(self.field).has_fieldnorms();
+        let fewer = if self.made.words || !lengths { 0 } else { self.made.sizes.min as u32 - 1 };
         Ok(Some(Similarity::shortened(worth, average, fewer)))
     }
 

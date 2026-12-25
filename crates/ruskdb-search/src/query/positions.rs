@@ -313,6 +313,11 @@ pub(super) trait Shape: Debug + Clone + Send + Sync + 'static {
 
     fn open(&self, segment: &SegmentReader) -> tantivy::Result<Box<dyn Pattern>>;
 
+    /// How long the documents are.
+    fn lengths(&self, segment: &SegmentReader, field: Field) -> tantivy::Result<FieldNormReader> {
+        lengths(segment, field)
+    }
+
     /// What a resolved shape is worth, if not as much as all its words.
     fn similarity(&self, _: &Segments<'_>) -> tantivy::Result<Option<Similarity>> {
         Ok(None)
@@ -386,7 +391,7 @@ impl<S: Shape> PositionalWeight<S> {
             None => Ranked::Same(boost),
             Some(Rank::Closeness) => Ranked::Closeness(boost),
             Some(Rank::Words(field, similarity)) => {
-                Ranked::Words(similarity.clone(), lengths(segment, *field)?, boost)
+                Ranked::Words(similarity.clone(), self.shape.lengths(segment, *field)?, boost)
             }
         };
         let mut pattern = self.shape.open(segment)?;

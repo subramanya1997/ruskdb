@@ -10,6 +10,8 @@ use std::ops::Range;
 use std::sync::{Arc, LazyLock};
 
 use ruskdb_analysis::Expansion;
+use ruskdb_split::ToldShingles;
+use tantivy::directory::FileSlice;
 use tantivy::fieldnorm::FieldNormReader;
 use tantivy::index::SegmentId;
 use tantivy::postings::{Postings, SegmentPostings};
@@ -21,7 +23,7 @@ use tantivy::{DocId, DocSet, Score, Searcher, SegmentReader, Term};
 
 use super::constant::no_match;
 use super::positions::seek_all;
-use super::similarity::{FieldStats, Similarity, lengths};
+use super::similarity::{FieldStats, Similarity, lengths, with_words_in};
 use crate::describe::value_of;
 use crate::phrase::catch_up;
 use crate::term::{CachedTermQuery, postings};
@@ -178,8 +180,7 @@ pub(super) fn tokens_in(segments: &Segments<'_>, field: Field, sizes: Sizes) -> 
     let known = |segment: &SegmentReader| SHINGLES.get(&(segment.segment_id(), field, sizes));
     let each = segments.recall(known, |segment| shingles_of(segment, field, sizes))?;
     let (shingles, documents) = each.iter().fold((0, 0), |all, each| (all.0 + each.0, all.1 + each.1));
-    let words = segments.iter().map(|segment| Ok(segment.inverted_index(field)?.total_num_tokens()));
-    Ok(Tokens { words: words.sum::<tantivy::Result<_>>()?, shingles, documents })
+    Ok(Tokens { words: segments.statistics().total_num_tokens(field)?, shingles, documents })
 }
 
 /// Shingles, and the documents that have any.
@@ -191,10 +192,31 @@ static SHINGLES: LazyLock<moka::sync::Cache<(SegmentId, Field, Sizes), Counted>>
 /// How many shingles all documents of a segment have in a field, and how
 /// many of them have any.
 fn shingles_of(segment: &SegmentReader, field: Field, sizes: Sizes) -> tantivy::Result<Counted> {
+    let name = segment.schema().get_field_name(field);
+    let told = ToldShingles::read(segment, name, sizes.min..=sizes.max)?;
+    let (told, without) = told.map_or((0, 0), |told| (told.count(), told.without(sizes.min)));
+    let made = match segment.fieldnorms_readers().get_field(field)? {
+        // What documents tell of is what they lack.
+        Some(lengths) => {
+            let (shingles, documents) = shingles_by_length(segment, field, sizes, &lengths)?;
+            (shingles.saturating_sub(told), documents.saturating_sub(without))
+        }
+        None => (told, with_words_in(segment, field)?.saturating_sub(without)),
+    };
+    SHINGLES.insert((segment.segment_id(), field, sizes), made);
+    Ok(made)
+}
+
+/// The same if every document had one value only.
+fn shingles_by_length(
+    segment: &SegmentReader,
+    field: Field,
+    sizes: Sizes,
+    lengths: &FieldNormReader,
+) -> tantivy::Result<Counted> {
     // Documents with more words than a shingle have so many of each size
     // less a few, so the sum of their lengths is enough. Short lengths are
     // kept as they are, long ones only nearly.
-    let lengths = segment.get_fieldnorms_reader(field)?;
     let mut words = segment.inverted_index(field)?.total_num_tokens();
     let (mut long, mut count, mut documents) = (0u64, 0u64, 0u64);
     for doc in 0..segment.max_doc() {
@@ -211,9 +233,50 @@ fn shingles_of(segment: &SegmentReader, field: Field, sizes: Sizes) -> tantivy::
     let kinds = (sizes.max - sizes.min + 1) as f64;
     let less = (sizes.min as f64 + sizes.max as f64 - 2.0) / 2.0;
     let of_long = kinds * (words as f64 - less * long as f64);
-    let made = (count.saturating_add(of_long.max(0.0) as u64), documents + long);
-    SHINGLES.insert((segment.segment_id(), field, sizes), made);
-    Ok(made)
+    Ok((count.saturating_add(of_long.max(0.0) as u64), documents + long))
+}
+
+/// How long documents are that have several values, by the codes of lengths.
+/// Nothing for a segment without any.
+static BY_VALUES: LazyLock<moka::sync::Cache<(SegmentId, Field, usize), Option<FieldNormReader>>> =
+    LazyLock::new(|| {
+        let bytes = |_: &_, lengths: &Option<FieldNormReader>| {
+            lengths.as_ref().map_or(0, FieldNormReader::num_docs).saturating_add(100)
+        };
+        moka::sync::Cache::builder().weigher(bytes).max_capacity(64 << 20).build()
+    });
+
+/// The lengths of documents in a field where only shingles count, as if each
+/// had one value with as many shingles of the shortest size.
+pub(super) fn lengths_by_shingles(
+    segment: &SegmentReader,
+    field: Field,
+    shortest: usize,
+) -> tantivy::Result<FieldNormReader> {
+    let plain = lengths(segment, field)?;
+    if !segment.schema().get_field_entry(field).has_fieldnorms() {
+        return Ok(plain);
+    }
+    let key = (segment.segment_id(), field, shortest);
+    if let Some(known) = BY_VALUES.get(&key) {
+        return Ok(known.unwrap_or(plain));
+    }
+    let name = segment.schema().get_field_name(field);
+    let told = ToldShingles::read(segment, name, shortest..=shortest)?;
+    let shorter = match told.filter(|told| !told.is_empty()) {
+        None => None,
+        Some(told) => {
+            let mut lengths: Vec<u32> = (0..segment.max_doc()).map(|doc| plain.fieldnorm(doc)).collect();
+            told.each(|doc, lacks| {
+                let length = &mut lengths[doc as usize];
+                *length = length.saturating_sub(lacks as u32);
+            })?;
+            let codes: Vec<u8> = lengths.into_iter().map(FieldNormReader::fieldnorm_to_id).collect();
+            Some(FieldNormReader::open(FileSlice::from(codes))?)
+        }
+    };
+    BY_VALUES.insert(key, shorter.clone());
+    Ok(shorter.unwrap_or(plain))
 }
 
 /// How much two or more typed words that stand side by side in a document add

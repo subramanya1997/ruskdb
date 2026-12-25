@@ -19,6 +19,7 @@ use crate::infer::{Inference, not_allowed};
 use crate::mapper::{DocMapper, Inspected, MappedField, without_words};
 use crate::ranges::ip_at;
 use crate::series::{Dimensions, Identity};
+use crate::shingles::Shingled;
 use crate::synthetic::{Form, Keep, forms};
 use crate::values::Scalar;
 use crate::vectors::{self, DocVector, Taken, VectorField};
@@ -132,6 +133,9 @@ struct Draft<'a> {
     words: HashSet<(Field, Box<str>)>,
     /// The fields with words among those that are [inspected](Inspected).
     worded: HashSet<Field>,
+    /// How many words each value has of fields that [count](Shingled) their
+    /// shingles, by the number of the field.
+    values: BTreeMap<usize, Vec<u64>>,
     vectors: Vec<DocVector>,
     /// By the number of the field.
     features: Vec<(usize, features::Found)>,
@@ -169,8 +173,8 @@ impl Draft<'_> {
         !self.words.insert((field, word.into()))
     }
 
-    /// Adds a text by its words.
-    fn add_words(&mut self, field: Field, text: &str, inspected: &Inspected) {
+    /// Adds a text by its words, and returns how many there are.
+    fn add_words(&mut self, field: Field, text: &str, inspected: &Inspected) -> u64 {
         let mut tokens = inspected.analyzer.tokens(text);
         if inspected.once {
             tokens.retain(|token| self.words.insert((field, token.text.as_str().into())));
@@ -178,7 +182,26 @@ impl Draft<'_> {
         if !tokens.is_empty() {
             self.worded.insert(field);
         }
+        let words = tokens.len() as u64;
         self.doc.add_pre_tokenized_text(field, PreTokenizedString { text: String::new(), tokens });
+        words
+    }
+
+    /// Adds a text to a field that has one already and counts its shingles.
+    fn add_another(&mut self, number: usize, mapped: &MappedField, text: &str, shingled: &Shingled) {
+        let first = || self.doc.get_first(mapped.field).and_then(|value| value.as_str());
+        let count = |text: &str| shingled.analyzer.tokens(text).len() as u64;
+        let values = self.values.entry(number).or_insert_with(|| first().map(count).into_iter().collect());
+        let tokens = shingled.analyzer.tokens(text);
+        values.push(tokens.len() as u64);
+        match mapped.fast {
+            // Its column holds the texts whole.
+            true => self.doc.add_text(mapped.field, text),
+            false => {
+                let words = PreTokenizedString { text: String::new(), tokens };
+                self.doc.add_pre_tokenized_text(mapped.field, words);
+            }
+        }
     }
 }
 
@@ -426,6 +449,12 @@ impl DocMapper {
             }
         }
         if let Some(system) = self.system_fields() {
+            for (number, values) in &draft.values {
+                let field = &self.fields[*number];
+                for told in field.shingled.iter().flat_map(|shingled| shingled.told(&field.name, values)) {
+                    draft.doc.add_text(system.field_names, told);
+                }
+            }
             for name in &draft.ignored {
                 draft.doc.add_text(system.ignored, name.as_ref());
             }
@@ -463,6 +492,7 @@ impl DocMapper {
             counts: vec![0; self.fields.len()],
             words: HashSet::new(),
             worded: HashSet::new(),
+            values: BTreeMap::new(),
             vectors: Vec::new(),
             features: Vec::new(),
             ignored: BTreeSet::new(),
@@ -972,7 +1002,12 @@ impl DocMapper {
             }
             let is_word = self.tree.exact && mapped.field_type == FieldType::Keyword;
             if let Some(inspected) = &mapped.inspected {
-                draft.add_words(field, word, inspected);
+                let words = draft.add_words(field, word, inspected);
+                if mapped.shingled.is_some() {
+                    draft.values.entry(number).or_default().push(words);
+                }
+            } else if let Some(shingled) = mapped.shingled.as_ref().filter(|_| draft.counts[number] > 0) {
+                draft.add_another(number, mapped, word, shingled);
             } else if !(is_word && draft.repeats(field, word, draft.counts[number])) {
                 draft.doc.add_text(field, word);
             }

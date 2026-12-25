@@ -26,6 +26,7 @@ use crate::flattened::{Flat, with_keys};
 use crate::infer::{as_problem, check_templates};
 use crate::numbers::{IGNORED_FIELD, PLACE_FIELD, ROUTING_FIELD};
 use crate::series::{self, Series, dimension_keys};
+use crate::shingles::Shingled;
 use crate::values::{DATE_FORMAT, DATE_NANOS_FORMAT, Reading, Scalar};
 use crate::vectors::VectorField;
 
@@ -84,6 +85,9 @@ pub struct MappedField {
     index_analyzer: Option<Analyzer>,
     /// For text whose words are to be looked at before they are indexed.
     pub(crate) inspected: Option<Inspected>,
+    /// For text whose shingles are looked for, in this field or in others that
+    /// share its words.
+    pub(crate) shingled: Option<Shingled>,
     /// For text whose queries are analyzed differently from its documents.
     search_analyzer: Option<Analyzer>,
     search_quote_analyzer: Option<Analyzer>,
@@ -135,6 +139,7 @@ impl MappedField {
             ignore_malformed: false,
             index_analyzer: None,
             inspected: None,
+            shingled: None,
             search_analyzer: None,
             search_quote_analyzer: None,
             normalizer: None,
@@ -183,6 +188,17 @@ impl MappedField {
 
     pub(crate) fn copies(&self) -> impl Iterator<Item = &str> {
         self.copy_to.iter().map(String::as_str)
+    }
+
+    /// What the analyzer adds to each indexed word, which the index leaves out
+    /// and queries make up for.
+    fn index_expansion(&self) -> Option<Expansion> {
+        match self.part {
+            Some(Part::Shingles(words)) => {
+                Some(Expansion::Shingle { min: words, max: words, unigrams: false })
+            }
+            _ => self.index_analyzer.as_ref().and_then(Analyzer::expansion),
+        }
     }
 
     /// How the values are read.
@@ -439,8 +455,8 @@ impl Fields<'_> {
         });
         let key = shared_as.map(|how| (leaf.source.clone(), how));
         // A column is known by the name of its field.
-        let existing = key.as_ref().filter(|_| !fast).and_then(|key| self.shared.get(key));
-        let existing = existing.map(|n| &self.fields[*n]);
+        let shared = key.as_ref().filter(|_| !fast).and_then(|key| self.shared.get(key)).copied();
+        let existing = shared.map(|n| &self.fields[n]);
         let (field, stored_as) = match existing {
             Some(other) => (other.field, other.name.clone()),
             None => {
@@ -497,6 +513,7 @@ impl Fields<'_> {
             ignore_malformed: ignores_malformed(self.config, mapping),
             index_analyzer,
             inspected,
+            shingled: None,
             search_analyzer,
             search_quote_analyzer,
             keeps_original: normalizer.as_ref().is_some_and(|normalizer| !skips_original(normalizer)),
@@ -527,9 +544,38 @@ impl Fields<'_> {
             ..field.clone()
         });
         let parts: Vec<MappedField> = parts.collect();
+        let own = self.fields.len();
         self.fields.push(field);
         self.fields.extend(parts);
+        self.count_shingles(own, shared.unwrap_or(own), mapping);
         Ok(())
+    }
+
+    /// Has the field that adds the words count the shingles which fields from
+    /// `new` on make of them.
+    fn count_shingles(&mut self, new: usize, adding: usize, mapping: &FieldMapping) {
+        let positions = !matches!(mapping.text("index_options"), Some("docs" | "freqs"));
+        let (older, newer) = self.fields.split_at_mut(new);
+        let sizes = newer.iter().filter_map(|field| match field.index_expansion() {
+            Some(Expansion::Shingle { min, max, .. }) => Some(min..=max),
+            _ => None,
+        });
+        let sizes: Vec<usize> = sizes.flatten().collect();
+        let adding = older.get_mut(adding).unwrap_or(&mut newer[0]);
+        let (Some(analyzer), true) = (&adding.index_analyzer, positions && self.config.can_grow()) else {
+            return;
+        };
+        if !adding.indexed || sizes.is_empty() {
+            return;
+        }
+        let shingled = adding.shingled.get_or_insert_with(|| Shingled {
+            analyzer: TantivyAnalyzer { analyzer: analyzer.clone(), last_word: value_gap(mapping) },
+            sizes: Vec::new(),
+            lengths: has_lengths(mapping, analyzer),
+        });
+        shingled.sizes.extend(sizes);
+        shingled.sizes.sort_unstable();
+        shingled.sizes.dedup();
     }
 
     /// Adds a field to the schema.
@@ -900,12 +946,7 @@ impl DocMapper {
     /// What the field's analyzer adds to each indexed word, which the index
     /// leaves out and queries make up for.
     pub fn index_expansion(&self, name: &str) -> Option<Expansion> {
-        match self.mapped(name)?.part {
-            Some(Part::Shingles(words)) => {
-                Some(Expansion::Shingle { min: words, max: words, unigrams: false })
-            }
-            _ => self.index_analyzer(name).and_then(Analyzer::expansion),
-        }
+        self.mapped(name)?.index_expansion()
     }
 
     /// The same for the analyzer its queries go through.

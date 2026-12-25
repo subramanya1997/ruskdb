@@ -750,6 +750,13 @@ documents hold them. `match` adds to that a fifth of the score of each typed
 shingle's phrase, which Elasticsearch does not: without it a query of nothing
 but `match` clauses found fewer products of the same catalogue.
 
+How many shingles a document has follows from the length of its text, unless it
+has several values, as no shingle reaches from one into the next. Such a
+document lists in `_field_names` how many it lacks, as the powers of two that
+add up to it. That is a few terms for a field, and a merge drops what deleted
+documents have listed. In a field without lengths each document lists those it
+has.
+
 Some more is different where a field has shingles, and finds more:
 
 - `fuzziness` applies to every typed word. Elasticsearch only looks for words
