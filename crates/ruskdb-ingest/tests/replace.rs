@@ -545,7 +545,7 @@ async fn a_forced_merge_ends_while_documents_keep_being_replaced() {
     let writer = tokio::spawn({
         let cluster = cluster.clone();
         async move {
-            for status in 0.. {
+            for status in 0..=i64::MAX {
                 write(&cluster, &[doc("hot", status), doc(&format!("new{status}"), status)]).await;
             }
         }
