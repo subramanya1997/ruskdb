@@ -414,8 +414,6 @@ impl SearchService {
                 for (part, out) in out.iter_mut().enumerate() {
                     let Ok(sections) = out else { continue };
                     sections.found.push(known.nearest[part].clone());
-                    // The scores to tell of go by all splits.
-                    let alone = alone && request.told_by().is_none();
                     sections.only = alone.then(|| known.splits[part].clone());
                     let named = known.named.iter().map(|(name, found)| (name.clone(), found[part].clone()));
                     sections.named.extend(named);

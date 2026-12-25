@@ -115,7 +115,7 @@ pub(crate) struct Pin {
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Pinned {
-    /// In whichever index, if none is given.
+    /// The name or an alias of the indexes to look in, all if there is none.
     pub index: Option<String>,
     pub id: String,
 }
@@ -185,6 +185,14 @@ impl Action {
             Action::Rescore(passes) => window(passes),
             Action::Diversify(diversify) => diversify.window(),
             Action::Pin(pin) => pin.window,
+        }
+    }
+
+    /// The option that says so.
+    fn window_option(&self) -> &'static str {
+        match self {
+            Action::Rescore(_) => "window_size",
+            Action::Diversify(_) | Action::Pin(_) => "rank_window_size",
         }
     }
 }
@@ -383,12 +391,8 @@ impl Retriever {
         all.iter().for_each(|one| one.check_steps(wrong));
         let (window, option) = match (self.steps.last().map(|step| &step.action), &self.source) {
             (Some(last), _) => {
-                let option = match last {
-                    Action::Rescore(_) => Some("window_size"),
-                    Action::Pin(_) => Some("rank_window_size"),
-                    Action::Diversify(_) => None,
-                };
-                (last.window(), option)
+                let limits = !matches!(last, Action::Diversify(_));
+                (last.window(), limits.then(|| last.window_option()))
             }
             (None, Source::Fusion(fusion)) => (fusion.window, Some("rank_window_size")),
             (None, Source::Search(_)) => return,
@@ -414,25 +418,29 @@ impl Retriever {
 
     /// What is wrong with the parts that follow the source.
     fn check_steps(&self, wrong: &mut Vec<Cow<'_, str>>) {
-        let mut before = None;
-        for step in &self.steps {
-            let mut within = None;
-            match &step.action {
-                Action::Rescore(passes) => {
-                    let window = window(passes);
-                    if let Some(before) = before.filter(|before| window > *before) {
+        // Windows below one that diversifies may be of any size, as they may
+        // in Elasticsearch.
+        let any_below = self.steps.iter().rposition(|step| matches!(step.action, Action::Diversify(_)));
+        let mut before = match &self.source {
+            Source::Search(_) => None,
+            Source::Fusion(fusion) => Some((fusion.kind(), "rank_window_size", fusion.window)),
+        };
+        for (at, Step { action, .. }) in self.steps.iter().enumerate() {
+            let (kind, option, window) = (action.kind(), action.window_option(), action.window());
+            match action {
+                Action::Rescore(_) if any_below.is_none_or(|below| at > below) => {
+                    if let Some((child, of_child, before)) = before.filter(|(.., before)| window > *before) {
                         let why = format!(
-                            "[rescorer] requires [window_size: {window}] to be smaller than or equal to its sub \
-                             retriever's rescorer [window_size: {before}]"
+                            "[{kind}] requires [{option}: {window}] to be smaller than or equal to its sub \
+                             retriever's {child} [{of_child}: {before}]"
                         );
                         wrong.push(why.into());
                     }
-                    within = Some(window);
                 }
                 Action::Diversify(diversify) => diversify.check(wrong),
-                Action::Pin(_) => {}
+                Action::Rescore(_) | Action::Pin(_) => {}
             }
-            before = within;
+            before = Some((kind, option, window));
         }
     }
 }
@@ -669,7 +677,7 @@ fn diversify(body: &Map<String, Value>) -> Result<Retriever> {
         Some("mmr") => common.build(Action::Diversify(Diversify {
             field: field.unwrap_or_default(),
             lambda,
-            size: size.unwrap_or(window),
+            size: size.unwrap_or(window.min(WINDOW)),
             window,
             vector,
         })),
@@ -897,6 +905,10 @@ fn specified(doc: &Value) -> Result<Pinned> {
         }
     }
     let id = id.ok_or_else(|| Error::invalid("Required [_id]"))?;
+    if index.as_ref().is_some_and(|index: &String| index.contains('*')) {
+        let reason = "Specified document index cannot contain wildcard expressions";
+        return Err(failed(KIND, "_id", not_built(KIND, reason)));
+    }
     Ok(Pinned { index, id })
 }
 
@@ -1057,14 +1069,47 @@ mod tests {
     }
 
     #[test]
+    fn a_window_is_no_larger_than_the_one_below() {
+        let all = json!({ "standard": {} });
+        let diverse = |child: &Value, window: usize| {
+            json!({ "diversify": {
+                "retriever": child, "type": "mmr", "field": "v", "lambda": 0.5, "rank_window_size": window } })
+        };
+        let pinned = |child: &Value, window: usize| json!({ "pinned": { "retriever": child, "ids": ["1"], "rank_window_size": window } });
+        let merged = json!({ "rrf": { "retrievers": [all, all], "rank_window_size": 5 } });
+        let wrong = again(&again(&all, 5), 10);
+        for (retriever, child) in [
+            (wrong.clone(), Some("rescorer [window_size: 5]")),
+            (again(&wrong, 5), Some("rescorer [window_size: 5]")),
+            (pinned(&wrong, 10), Some("rescorer [window_size: 5]")),
+            (again(&pinned(&again(&all, 5), 5), 10), Some("pinned [rank_window_size: 5]")),
+            (again(&diverse(&again(&all, 5), 5), 10), Some("diversify [rank_window_size: 5]")),
+            (again(&merged, 10), Some("rrf [rank_window_size: 5]")),
+            (pinned(&again(&all, 5), 10), None),
+            (diverse(&wrong, 10), None),
+            (pinned(&diverse(&wrong, 10), 10), None),
+            (again(&diverse(&wrong, 10), 10), None),
+        ] {
+            let told =
+                read(json!({ "retriever": retriever, "size": 3 })).err().map(|error| error.to_string());
+            let expected = child.map(|child| format!("smaller than or equal to its sub retriever's {child}"));
+            match (&told, &expected) {
+                (Some(told), Some(expected)) => assert!(told.contains(expected), "{told}"),
+                _ => assert_eq!(told, expected, "{retriever}"),
+            }
+        }
+    }
+
+    #[test]
     fn what_does_not_go_together_is_refused() {
         let all = json!({ "standard": {} });
         let why = reason(json!({ "retriever": all, "query": { "match_all": {} }, "sort": "a" }));
         assert!(why.contains("cannot specify [retriever] and [query, sort]"), "{why}");
         let why = reason(json!({ "retriever": again(&all, 5), "size": 10 }));
         assert!(why.contains("requires [window_size: 5] be greater than or equal to [size: 10]"), "{why}");
-        let why = reason(json!({ "retriever": again(&again(&all, 10), 20) }));
-        assert!(why.contains("its sub retriever's rescorer [window_size: 10]"), "{why}");
+        let wildcard = json!({ "pinned": { "retriever": all, "docs": [{ "_index": "a*", "_id": "1" }] } });
+        let why = innermost(json!({ "retriever": wildcard }));
+        assert_eq!(why, "Specified document index cannot contain wildcard expressions");
         let after = json!({ "standard": { "terminate_after": 3 } });
         let why = reason(json!({ "retriever": again(&after, 10) }));
         assert!(why.contains("[terminate_after] cannot be used in children"), "{why}");
