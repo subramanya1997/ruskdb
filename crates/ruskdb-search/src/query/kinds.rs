@@ -310,7 +310,7 @@ impl Building<'_> {
         begun: Option<usize>,
     ) -> Result<Places> {
         let field = self.index.field(name)?.0;
-        let pieces = self.pieces_of(name, text, analyzer);
+        let pieces = self.pieces_of(name, text, analyzer)?;
         let steps = self.typed(name, field, pieces.clone(), None, false)?;
         let end = self.end_of(name, text, analyzer, &steps);
         let all = match (how.typed, how.indexed) {

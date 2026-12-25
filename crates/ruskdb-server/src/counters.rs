@@ -512,6 +512,22 @@ impl Node {
         Ok((found, damaged))
     }
 
+    /// The same, with those that cannot be used for another reason among the
+    /// damaged ones.
+    pub(crate) async fn survey_shards(
+        &self,
+        expression: &str,
+        expand: &Expand,
+    ) -> Result<(Vec<Arc<Manifest>>, Vec<(String, Error)>)> {
+        let (found, mut damaged) = self.survey(expression, expand).await?;
+        let is_usable =
+            |manifest: &Arc<Manifest>| manifest.config.closed || manifest.config.unusable.is_none();
+        let (found, unusable): (Vec<_>, Vec<_>) = found.into_iter().partition(is_usable);
+        let describe = |manifest: Arc<Manifest>| (manifest.config.name.clone(), manifest.unusable().into());
+        damaged.extend(unusable.into_iter().map(describe));
+        Ok((found, damaged))
+    }
+
     /// Everything about every index that can be read.
     pub(crate) async fn tally_all(&self) -> Result<Tally> {
         let mut all = Tally::default();

@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::ops::Bound;
 use std::sync::Arc;
 
-use ruskdb_analysis::{Analyzer, Expansion, Registry, TantivyAnalyzer};
+use ruskdb_analysis::{Analyzer, Expansion, Registry, SynonymMap, SynonymSets, TantivyAnalyzer};
 use ruskdb_common::{
     DOC_COUNT, Error, FieldMapping, FieldType, IndexConfig, IndexMode, KeptSource, Kind, Leaf, Part, Problem,
     Result, Routing, SourceFilter, TIMESTAMP, glob, java_text, mapping_error, settle_runtime,
@@ -853,13 +853,19 @@ fn value_gap(mapping: &FieldMapping) -> usize {
 }
 
 impl DocMapper {
+    /// For documents. Queries do without what is in sets of synonyms.
     pub fn new(config: &IndexConfig) -> Result<Self> {
+        Self::made(config, None)
+    }
+
+    /// For queries, with the sets of synonyms that the index uses.
+    pub fn with_synonyms(config: &IndexConfig, sets: SynonymSets) -> Result<Self> {
+        Self::made(config, Some(sets))
+    }
+
+    fn made(config: &IndexConfig, sets: Option<SynonymSets>) -> Result<Self> {
         config.validate()?;
-        let registry = Arc::new(if config.can_grow() {
-            Registry::new(&config.analysis)
-        } else {
-            Registry::of_older(&config.analysis)
-        }?);
+        let registry = Arc::new(Registry::for_index(&config.analysis, !config.can_grow(), sets)?);
         let levels = Level::all(config, &registry)?;
         let mut mapper = match config.mapping.of_documents() {
             Cow::Borrowed(_) => Self::of_level(config, registry)?,
@@ -1005,6 +1011,39 @@ impl DocMapper {
             let reason = format!("Failed to parse mapping: {}", cause.reason);
             Problem::bad("mapper_parsing_exception", reason).because(cause).into()
         })
+    }
+
+    /// Refuses a mapping in which documents are indexed by an analyzer that is
+    /// for searches only: what it does may change while there are documents.
+    pub fn check_analyzers(config: &IndexConfig) -> Result<()> {
+        let for_searches = ruskdb_analysis::for_searches_only(&config.analysis);
+        if for_searches.is_empty() {
+            return Ok(());
+        }
+        let refused = |name: &str, mode: &str| {
+            let filters = for_searches.get(name)?.join(", ");
+            Some(format!(
+                "analyzer [{name}] contains filters [{filters}] that are not allowed to run in {mode} mode."
+            ))
+        };
+        if let Some(reason) = refused("default", "all") {
+            return Err(Problem::bad("mapper_exception", reason).into());
+        }
+        let leaves = config.mapping.leaves().into_iter();
+        let mut named = leaves.filter_map(|leaf| leaf.field.text("analyzer"));
+        match named.find_map(|name| refused(name, "index time")) {
+            Some(reason) => {
+                let cause = Problem::bad("mapper_exception", reason);
+                let reason = format!("Failed to parse mapping: {}", cause.reason);
+                Err(Problem::bad("mapper_parsing_exception", reason).because(cause).into())
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// The synonyms that the analyzers of the index know.
+    pub fn synonyms(&self) -> impl Iterator<Item = &Arc<SynonymMap>> {
+        self.registry.defined().filter_map(|analyzer| analyzer.synonyms())
     }
 
     /// The nested objects, each level after the one around it.

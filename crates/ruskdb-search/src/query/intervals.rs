@@ -908,7 +908,7 @@ impl Building<'_> {
         text: &str,
         analyzer: Option<&Analyzer>,
     ) -> Result<Vec<Source>> {
-        let steps = self.typed(name, field, self.pieces_of(name, text, analyzer), None, false)?;
+        let steps = self.typed(name, field, self.pieces_of(name, text, analyzer)?, None, false)?;
         let indexed = self.index.shingles(name);
         let typed = match analyzer.filter(|_| !self.index.is_old()) {
             Some(analyzer) => Made::of(analyzer.expansion()),

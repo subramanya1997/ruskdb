@@ -36,7 +36,7 @@ enum Action {
     /// Anything else.
     Rewrite(Rewrite),
     Delimiter(Delimiter),
-    Synonyms(Synonyms),
+    Synonyms(Arc<Synonyms>),
 }
 
 use Action::*;
@@ -536,7 +536,12 @@ impl Filter {
             }
             "flatten_graph" => Self::new(Rewrite(Box::new(graph::flatten))),
             "synonym" | "synonym_graph" => {
-                Self::moving(Synonyms(Synonyms::build(kind, name, &options, place, strict)?))
+                let synonyms = Arc::new(Synonyms::build(kind, name, &options, place, strict)?);
+                let makes: Option<Count> = Some(Box::new({
+                    let synonyms = synonyms.clone();
+                    move |tokens| synonyms.makes(tokens)
+                }));
+                Self { makes, ..Self::moving(Synonyms(synonyms)) }
             }
             "multiplexer" => {
                 let mut chains: Vec<Vec<Arc<Filter>>> = Vec::new();

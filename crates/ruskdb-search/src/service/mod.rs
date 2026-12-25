@@ -16,6 +16,7 @@ mod possible;
 mod retrievers;
 mod snapshot;
 mod suggestions;
+mod synonyms;
 mod trial;
 mod validate;
 mod vectors;
@@ -28,6 +29,7 @@ use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
 use parking_lot::Mutex;
+use ruskdb_analysis::SynonymSets;
 use ruskdb_common::{
     Error, FailedShard, FieldType, IndexConfig, KeptSource, MetricScripts, Problem, Result, StoredScripts,
 };
@@ -136,10 +138,14 @@ pub(crate) struct QueryContext {
 }
 
 impl QueryContext {
-    fn new(config: &IndexConfig) -> Result<Self> {
+    /// `sets` are the sets of synonyms that the index uses, if it uses any.
+    fn new(config: &IndexConfig, sets: Option<SynonymSets>) -> Result<Self> {
         static LAST: AtomicU64 = AtomicU64::new(0);
         let number = LAST.fetch_add(1, Relaxed);
-        let builder = Arc::new(QueryBuilder::for_index(config)?);
+        let builder = Arc::new(match sets {
+            Some(sets) => QueryBuilder::with_synonyms(config, sets)?,
+            None => QueryBuilder::for_index(config)?,
+        });
         let levels = builder.mapper().levels().iter().filter_map(|level| {
             let config = IndexConfig { mapping: config.mapping.of_objects(&level.path), ..config.clone() };
             Some(Arc::new(Self::with(number, config, builder.inside(&level.path)?.clone(), Vec::new())))
@@ -280,6 +286,7 @@ struct Inner {
     contexts_seen: moka::sync::Cache<String, contexts::Remembered>,
     metric_rules: OnceLock<Rule<MetricScripts>>,
     bucket_rule: OnceLock<Rule<usize>>,
+    synonyms: Arc<synonyms::Analyzed>,
 }
 
 /// Finds out what a setting of the cluster is at the moment.
@@ -403,6 +410,7 @@ impl SearchService {
                 contexts_seen: contexts::Remembered::cache(),
                 metric_rules: OnceLock::new(),
                 bucket_rule: OnceLock::new(),
+                synonyms: Arc::default(),
             }),
         }
     }
@@ -513,20 +521,30 @@ impl SearchService {
         }
     }
 
-    fn context(&self, manifest: &Arc<Manifest>) -> Result<Arc<QueryContext>> {
-        let name = &manifest.config.name;
-        if let Some((seen, ctx)) = self.inner.contexts.lock().get_mut(name) {
-            // Mappings may be large, and are rarely another one.
-            if std::ptr::eq(seen.as_ptr(), Arc::as_ptr(manifest)) {
-                return Ok(ctx.clone());
+    /// What was made for an index as it is in `manifest`, if it still is.
+    fn known_context(&self, manifest: &Arc<Manifest>) -> Option<Arc<QueryContext>> {
+        let mut contexts = self.inner.contexts.lock();
+        let (seen, ctx) = contexts.get_mut(&manifest.config.name)?;
+        // Mappings may be large, and are rarely another one.
+        if !std::ptr::eq(seen.as_ptr(), Arc::as_ptr(manifest)) {
+            if *ctx.config != manifest.config {
+                return None;
             }
-            if *ctx.config == manifest.config {
-                *seen = Arc::downgrade(manifest);
-                return Ok(ctx.clone());
-            }
+            *seen = Arc::downgrade(manifest);
         }
-        let ctx = Arc::new(QueryContext::new(&manifest.config)?);
-        self.inner.contexts.lock().insert(name.clone(), (Arc::downgrade(manifest), ctx.clone()));
+        Some(ctx.clone())
+    }
+
+    async fn context(&self, manifest: &Arc<Manifest>) -> Result<Arc<QueryContext>> {
+        if let Some(ctx) = self.known_context(manifest) {
+            return Ok(ctx);
+        }
+        if !manifest.config.synonym_sets.is_empty() {
+            return Box::pin(self.context_with_synonyms(manifest)).await;
+        }
+        let ctx = Arc::new(QueryContext::new(&manifest.config, None)?);
+        let known = (Arc::downgrade(manifest), ctx.clone());
+        self.inner.contexts.lock().insert(manifest.config.name.clone(), known);
         Ok(ctx)
     }
 
@@ -536,7 +554,7 @@ impl SearchService {
         manifest: &Arc<Manifest>,
         runtime: Option<&RuntimeMappings>,
     ) -> Result<Arc<QueryContext>> {
-        let ctx = self.context(manifest)?;
+        let ctx = self.context(manifest).await?;
         let Some(definitions) = runtime.cloned() else { return Ok(ctx) };
         // Scripts take a while to compile.
         let _turn = self.inner.slow_builds.acquire().await.map_err(Error::internal)?;
@@ -903,9 +921,12 @@ impl SearchService {
         let parts = futures::future::try_join_all(targets.iter().map(|target| async move {
             let found = metastore.manifest_of(target, &scope.expand, staleness).await?;
             let Some(manifest) = found else { return Ok::<_, Error>(None) };
-            manifest.check(Access::Read)?;
+            let gone = match &manifest.config.unusable {
+                Some(_) => Some(manifest.unusable()),
+                None => manifest.check(Access::Read).map(|()| None)?,
+            };
             self.observe(&manifest).await;
-            Ok(Some(Part { manifest, filter: target.filter.clone(), gone: None }))
+            Ok(Some(Part { manifest, filter: target.filter.clone(), gone }))
         }))
         .await?;
         Ok(parts.into_iter().flatten().collect())

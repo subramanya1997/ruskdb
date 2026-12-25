@@ -193,7 +193,7 @@ impl SearchService {
         most_words: usize,
     ) -> Result<(Value, usize)> {
         let manifest = self.inner.metastore.manifest(index, self.inner.config.manifest_staleness).await?;
-        let ctx = self.context(&manifest)?;
+        let ctx = self.context(&manifest).await?;
         let mapper = ctx.builder.mapper();
         let kept = |name: &str| {
             let option = ctx.config.mapping.get(name).and_then(|field| field.text("term_vector"));

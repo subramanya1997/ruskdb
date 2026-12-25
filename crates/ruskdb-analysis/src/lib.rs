@@ -7,7 +7,7 @@
 //! came from, for highlighting.
 //!
 //! Synonyms are expanded when a query is analyzed, never when a document is
-//! indexed, so editing a synonym list does not require rewriting splits.
+//! indexed, so another list of synonyms does not require rewriting splits.
 
 mod addresses;
 mod analyze;
@@ -43,7 +43,10 @@ pub use crate::analyze::{Analysis, Limits, Shown, Stage};
 use crate::filters::Filter;
 use crate::registry::Parts;
 pub use crate::registry::{Custom, GramLimits, Registry};
-pub use crate::synonyms::{Phrase, Piece, SynonymMap};
+pub use crate::synonyms::{
+    Phrase, Piece, Shelf, SynonymMap, SynonymSets, SynonymSources, for_searches_only, mistake_in_rule,
+    needs_all_of_sets, sets_in, sets_of_filters,
+};
 pub use crate::tantivy_adapter::TantivyAnalyzer;
 use crate::tokenizers::Tokenizer;
 
@@ -167,10 +170,10 @@ fn bad(msg: impl Into<String>) -> Error {
 }
 
 /// An error of a rule, given as the number of its line.
-fn bad_rule(filter: &str, line: usize, cause: impl std::fmt::Display) -> Error {
+fn bad_rule(place: &str, line: usize, cause: impl std::fmt::Display) -> Error {
     let cause = Problem::bad("illegal_argument_exception", cause.to_string());
     let rule = Problem::bad("parse_exception", format!("Invalid synonym rule at line {line}")).because(cause);
-    let reason = format!("failed to build synonyms from ['{filter}' analyzer settings]");
+    let reason = format!("failed to build synonyms from [{place}]");
     Problem::bad("illegal_argument_exception", reason).because(rule).into()
 }
 
@@ -203,7 +206,7 @@ struct Inner {
     /// or edge n-gram filter.
     indexed: Vec<Arc<Filter>>,
     expansion: Option<(Expansion, Arc<Filter>)>,
-    synonyms: Option<SynonymMap>,
+    synonyms: Option<Arc<SynonymMap>>,
     /// Two analyzers with the same identity give the same words.
     identity: String,
     /// Positions left between the values of an array.
@@ -212,7 +215,7 @@ struct Inner {
     reads_offsets: bool,
     /// Whether an index or a request put it together itself.
     custom: bool,
-    /// See [`Registry::of_older`].
+    /// See [`Registry::for_index`].
     drops_empty: bool,
     /// Whether an index finds a word in every short ASCII text that begins
     /// with a letter or digit.
@@ -329,12 +332,21 @@ impl Analyzer {
     }
 
     /// The words of a query, with the alternatives its synonyms allow.
-    pub fn analyze_query(&self, text: &str) -> Vec<Piece> {
+    /// Nothing if these have more than `most` words together.
+    pub fn analyze_query(&self, text: &str, most: usize) -> Option<Vec<Piece>> {
         let tokens = self.words(text);
         match &self.0.synonyms {
-            Some(synonyms) => synonyms.expand(tokens),
-            None => tokens.into_iter().map(|t| Piece::Word { position: t.position, text: t.text }).collect(),
+            Some(synonyms) => synonyms.expand(tokens, most),
+            None => {
+                let word = |token: Token| Piece::Word { position: token.position, text: token.text };
+                Some(tokens.into_iter().map(word).collect())
+            }
         }
+    }
+
+    /// The synonyms it knows, for those who want to know how large they are.
+    pub fn synonyms(&self) -> Option<&Arc<SynonymMap>> {
+        self.0.synonyms.as_ref()
     }
 
     /// How many words were dropped after the last one that is left.

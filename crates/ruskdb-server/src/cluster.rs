@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::Node;
+use crate::synonyms::MAX_RULES;
 use crate::units::{parse_size, parse_time};
 
 /// Settings by their full names, as text.
@@ -87,6 +88,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     (ONLY_ALLOWED_METRICS, "false"),
     (ALLOWED_INLINE_METRICS, "[]"),
     (ALLOWED_STORED_METRICS, "[]"),
+    (MAX_RULES, "100000"),
     (MOST_BUCKETS, "65536"),
 ];
 
@@ -134,7 +136,6 @@ const NOT_YET: &[&str] = &[
     "search.",
     "slm.",
     "snapshot.",
-    "synonyms.",
     "xpack.",
 ];
 
@@ -190,7 +191,7 @@ fn check(kind: &str, name: &str, value: &str) -> Result<()> {
             nanos if nanos >= SHORTEST_RETENTION => Ok(()),
             _ => Err(Error::invalid(format!("[{name}] has to be at least [10s], and not [{value}]"))),
         },
-        MAX_PIPELINES => match value.parse::<u32>() {
+        MAX_PIPELINES | MAX_RULES => match value.parse::<u32>() {
             Ok(_) => Ok(()),
             Err(_) => Err(Error::invalid(format!("Failed to parse value [{value}] for setting [{name}]"))),
         },

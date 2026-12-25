@@ -23,6 +23,7 @@ use crate::cluster::{Transient, bucket_rule, metric_rules};
 use crate::counters::AllCounters;
 use crate::identity::Identity;
 use crate::pipelines::Workshop;
+use crate::synonyms;
 use crate::tasks::Tasks;
 use crate::templates::Content;
 use crate::warnings;
@@ -87,7 +88,7 @@ impl NodeConfig {
 
 /// A server. Cheap to clone, which every request does several times.
 #[derive(Clone)]
-pub struct Node(Arc<Parts>);
+pub struct Node(pub(crate) Arc<Parts>);
 
 impl Deref for Node {
     type Target = Parts;
@@ -116,6 +117,7 @@ pub struct Parts {
     pub(crate) workshop: Arc<Workshop>,
     /// Turns at holding a page of documents, for what goes through many.
     pub(crate) pages: Arc<Semaphore>,
+    pub(crate) synonyms: synonyms::Care,
     /// Old indexes of data streams that could not be deleted when this node
     /// last tried, or whose streams could not go on.
     pub(crate) stuck: Mutex<BTreeSet<String>>,
@@ -134,7 +136,7 @@ pub type ResultCache = moka::sync::Cache<(String, String, bytes::Bytes), bytes::
 
 /// How long the files of a deleted index stay for searches and merges that
 /// were running when it was deleted.
-const SWEEP_GRACE: Duration = Duration::from_secs(300);
+pub(crate) const SWEEP_GRACE: Duration = Duration::from_secs(300);
 
 /// Where the web console is served, which would hide an index.
 pub(crate) fn check_not_console(name: &str) -> Result<()> {
@@ -188,6 +190,7 @@ impl Node {
             tasks: Tasks::default(),
             workshop: Arc::default(),
             pages: Arc::new(Semaphore::new(by_query::PAGES)),
+            synonyms: synonyms::Care::default(),
             stuck: Mutex::default(),
             announced: Mutex::default(),
             results,
@@ -210,8 +213,11 @@ impl Node {
         // document arrives.
         settings::check_analysis(&config)?;
         ruskdb_split::DocMapper::check(&config)?;
+        ruskdb_split::DocMapper::check_analyzers(&config)?;
         self.check_aliases(&config, &aliases).await?;
+        self.pin_synonyms(&mut config).await?;
         let manifest = self.metastore.create_index(config).await?;
+        let manifest = self.catch_up(manifest).await?;
         self.settle_aliases(&manifest, &aliases).await?;
         let config = &manifest.config;
         tracing::info!(index = %config.name, "index created");
@@ -231,6 +237,12 @@ impl Node {
     /// Whether this node has heard of the index, and not of its deletion.
     pub(crate) fn is_known(&self, index: &str) -> bool {
         self.metastore.cached(index).is_some_and(|manifest| !manifest.deleted)
+    }
+
+    /// Whether nothing keeps an index from being used, as far as this node
+    /// has heard.
+    pub(crate) fn is_usable(&self, index: &str) -> bool {
+        self.metastore.cached(index).is_none_or(|manifest| manifest.config.unusable.is_none())
     }
 
     /// Writes documents. An index that does not exist is created, if there is
@@ -322,9 +334,15 @@ impl Node {
             tracing::warn!(%error, "could not look through the records of tasks");
         }
         self.counters.retain(|name| self.is_known(name));
+        let sets = self.metastore.synonym_sets(Duration::ZERO).await?;
         for name in self.metastore.list_names().await? {
             let removed = match self.metastore.manifest(&name, Duration::MAX).await {
-                Ok(_) => self.metastore.remove_ended_pins(&name).await.map(|()| 0),
+                Ok(manifest) => {
+                    if let Err(error) = self.follow_synonyms(&manifest, &sets).await {
+                        tracing::warn!(index = name, %error, "index goes on with the synonyms it has");
+                    }
+                    self.metastore.remove_ended_pins(&name).await.map(|()| 0)
+                }
                 Err(Error::NotFound(_)) => self.metastore.purge(&name, SWEEP_GRACE).await,
                 Err(e) => Err(e),
             };
@@ -335,7 +353,8 @@ impl Node {
                 Err(error) => tracing::warn!(index = name, %error, "could not look for leftovers"),
             }
         }
-        Ok(())
+        // After the pins that have ended, which name some as well.
+        self.sweep_synonyms().await
     }
 
     /// The current manifest, read fresh from the bucket.

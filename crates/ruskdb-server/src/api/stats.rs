@@ -375,7 +375,7 @@ async fn show(node: &Node, uri: &Uri, index: &str, metrics: Option<&str>, params
         false => Expand::INDEXES,
     };
     let unloaded = strict_flag(params, "include_unloaded_segments")?.unwrap_or(false);
-    let (found, damaged) = node.survey(index, &expand(params, usual)?).await?;
+    let (found, damaged) = node.survey_shards(index, &expand(params, usual)?).await?;
     let cached = if wanted.wants("request_cache") { node.cached_bytes() } else { Default::default() };
     let mut all = Tally::default();
     let mut indexes = Map::new();

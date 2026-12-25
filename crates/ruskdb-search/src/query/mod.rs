@@ -55,7 +55,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::ops::Bound;
 use std::sync::Arc;
 
-use ruskdb_analysis::{Analyzer, Piece};
+use ruskdb_analysis::{Analyzer, Piece, SynonymSets};
 use ruskdb_common::{
     Error, FieldType, IndexConfig, Kind, Mapping, MetricScripts, Part, Problem, Result, StoredScripts, glob,
 };
@@ -261,6 +261,12 @@ impl QueryBuilder {
     /// For an index as it is set up.
     pub fn for_index(config: &IndexConfig) -> Result<Self> {
         let (mapper, copies) = (DocMapper::new(config)?, Copies::of(&config.mapping));
+        Ok(Self::with_settings(mapper, &config.name, Settings::of(config), copies))
+    }
+
+    /// The same with the sets of synonyms that the index uses.
+    pub(crate) fn with_synonyms(config: &IndexConfig, sets: SynonymSets) -> Result<Self> {
+        let (mapper, copies) = (DocMapper::with_synonyms(config, sets)?, Copies::of(&config.mapping));
         Ok(Self::with_settings(mapper, &config.name, Settings::of(config), copies))
     }
 
@@ -558,12 +564,12 @@ impl QueryBuilder {
 
     /// The words of a query on field `name`, with the alternatives the
     /// field's synonyms allow.
-    pub(crate) fn pieces(&self, name: &str, text: &str) -> Vec<Piece> {
+    pub(crate) fn pieces(&self, name: &str, text: &str) -> Result<Vec<Piece>> {
         match self.mapper.search_analyzer(name) {
-            Some(analyzer) => analyzer.analyze_query(text),
+            Some(analyzer) => pieces_by(analyzer, text),
             None => {
                 let tokens = self.tokens(name, text).into_iter();
-                tokens.map(|(position, text)| Piece::Word { position, text }).collect()
+                Ok(tokens.map(|(position, text)| Piece::Word { position, text }).collect())
             }
         }
     }
@@ -618,7 +624,8 @@ impl QueryBuilder {
                     Ok((_, FieldType::Text)) if own_words => 2,
                     Ok((_, FieldType::Text)) if !matches!(self.in_dictionary(name), Ok(true)) => 2,
                     Ok((field, FieldType::Text)) => {
-                        let pieces = scalar_text(value).map(|t| self.pieces(name, &t)).unwrap_or_default();
+                        let pieces =
+                            scalar_text(value).and_then(|t| self.pieces(name, &t)).unwrap_or_default();
                         let as_indexed = self.mapper.index_expansion(name).is_none()
                             && Lengths::of(self.mapper.search_expansion(name)).is_none()
                             && Shingling::between(self.shingles(name), self.searched_shingles(name))
@@ -1180,6 +1187,12 @@ pub(crate) fn positions_text(query: &dyn Query, schema: &Schema) -> Option<Strin
     text::<phrases::Phrase>(query, schema)
         .or_else(|| text::<intervals::Intervals>(query, schema))
         .or_else(|| text::<Shingles>(query, schema))
+}
+
+/// The words of a query as an analyzer gives them, unless its synonyms make
+/// too many of them.
+fn pieces_by(analyzer: &Analyzer, text: &str) -> Result<Vec<Piece>> {
+    analyzer.analyze_query(text, MAX_CLAUSES).ok_or_else(too_many_clauses)
 }
 
 fn too_many_clauses() -> Error {

@@ -82,7 +82,7 @@ async fn make(
     };
     Ok(Json(json!({
         "acknowledged": outcome.done || outcome.postponed,
-        "shards_acknowledged": outcome.done,
+        "shards_acknowledged": outcome.done && node.is_usable(&outcome.new),
         "old_index": outcome.old.as_deref().unwrap_or("_none_"),
         "new_index": outcome.new,
         "rolled_over": outcome.done,

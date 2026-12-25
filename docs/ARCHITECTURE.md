@@ -62,6 +62,7 @@ part of milestone 1, not an afterthought.
 <prefix>/indexes/<index>/splits/<ulid>.split                  # immutable index data
 <prefix>/indexes/<index>/deletes/<ulid>.del                   # which documents of one split were replaced or deleted
 <prefix>/system/registry/00000000000000000007.json            # what belongs to no single index, one file per version
+<prefix>/system/synonyms/<ulid>.json                          # the rules of a set of synonyms, one file per version
 <prefix>/system/keys/<id>.json                                # API keys
 <prefix>/system/tasks/{running,done,ended}/...                # tasks nobody waits for, and their results
 <prefix>/system/tasks/{cancel,speed}/...                      # what is asked of tasks that another node runs
@@ -150,17 +151,20 @@ then. A decision that depends on the registry, such as whether a name is taken,
 is made against the version it is committed on. Versions that have been
 superseded for five minutes are removed by the hourly sweep. The object is
 limited to 16 MiB, because every node reads all of it after a change: what is
-larger should be an object of its own that a section refers to.
+larger should be an object of its own that a section refers to. The rules of
+sets of synonyms are: the registry has the name, the version, the number of
+rules and the size of each set, and the id of the object that has the rules.
 
 `PUT /_cluster/settings` takes three kinds of settings. `action.*` for
 automatic creation and for deleting by pattern do what they say, and so do
-`search.aggs.*` for which scripts a `scripted_metric` may have. Those about
-moving shards, electing a master, recovery, log levels and memory limits
-(`indices.breaker.*`, `cluster.max_shards_per_node`) are kept and returned for
-clients that set them, **and have no effect**. All others are refused. Voting
-exclusions are likewise only remembered, `_cluster/reroute` declines every
-command, and `_cluster/allocation/explain` says where the one shard of an index
-is: on any node that is asked.
+`search.aggs.*` for which scripts a `scripted_metric` may have and
+`synonyms.max_synonym_rules`. Those about moving shards, electing a master,
+recovery, log levels and memory limits (`indices.breaker.*`,
+`cluster.max_shards_per_node`) are kept and returned for clients that set them,
+**and have no effect**. All others are refused. Voting exclusions are likewise
+only remembered, `_cluster/reroute` declines every command, and
+`_cluster/allocation/explain` says where the one shard of an index is: on any
+node that is asked.
 
 `_health_report` is about the bucket and the node that answers. An index whose
 manifest cannot be read makes it red, and so does a node with less than 512 MiB
@@ -984,9 +988,8 @@ the same tokens as there; the tables and rules are those of Apache Lucene.
 so index-time synonyms would mean rewriting every split whenever the list
 changes. Instead:
 
-- Synonym sets are named objects stored beside the manifest and managed
-  through an Elasticsearch-style `_synonyms` API. An edit takes effect on the
-  next query, with no reindex.
+- Rules are in the settings of an index, or in a set that several indexes
+  share and that `_synonyms` changes while they are open (see below).
 - At query time the analyzer expands each term into its synonym group, which
   becomes an OR of terms. Multi-word synonyms ("nyc" = "new york city")
   become phrase queries, the equivalent of Elasticsearch's `synonym_graph`.
@@ -1000,6 +1003,63 @@ changes. Instead:
 - A `minimum_should_match` is not applied to a single typed word, also if it
   has synonyms of several words. Elasticsearch then takes it for one optional
   clause, and finds nothing with a minimum of two.
+
+**Sets of synonyms.** A set is changed by writing all of its rules to a new
+object, under an id that has nothing of the name of the set, and then naming
+that object in the registry if nobody else has changed the set in between.
+Whoever was second starts again with the rules of the first, so no rule gets
+lost.
+
+An index says in its manifest which version of each set it searches with
+(`IndexConfig::synonym_sets`). It gets the newest when it is created or opened,
+when the set changes, and by `_reload_search_analyzers`. That makes a change of
+a set a change of the manifest of every index that uses it, and settles what
+would be hard otherwise:
+
+- A search learns nothing new to know its rules. One in an index without sets
+  does what it did before there were any.
+- Everything that is kept for an index is kept for a manifest or a
+  configuration: analyzers, expansions, answers. None of it can
+  outlive the rules it was made with.
+- The node that took the change searches with it before it answers. Others do as
+  soon as they see the new manifest, which is when they would see a new
+  document: within `--refresh-interval-ms`, 2 seconds by default. What
+  `_synonyms` itself answers is the newest on every node.
+- A scroll or a point in time goes on with the rules it began with.
+
+`refresh=false` changes the set and leaves the indexes as they are until the
+next change or reload. If a node stops after it has changed a set and before
+all indexes have followed, the hourly sweep of any node makes up for it: the
+registry also says which version all indexes should have at least. An index that
+cannot follow, say because a rule is wrong for its analyzer and that is not
+`lenient`, goes on with the rules it has, and the answer names it among the
+failed shards of `reload_analyzers_details`.
+
+An index can be created with a filter that is not lenient and names a set that
+is not there. As in Elasticsearch, it exists then and cannot be used: its shard
+is not assigned, and its health is red. It works as soon as the set is there;
+after a change with `refresh=false`, once the index is opened again or a reload
+or `_cluster/reroute?retry_failed` tries again.
+
+An object that neither the registry nor any index names, nor an earlier version
+of an index that a scroll or a point in time holds, is removed five minutes
+after a node has found that out, which is longer than any other goes by an
+older manifest.
+
+There are limits, as every node that searches has the rules in memory: a set
+may have `synonyms.max_synonym_rules` rules (100,000) and 16 MiB, the sets of
+one index 32 MiB together, a filter may name 100 sets, and there may be 10,000
+sets. What takes long, reading a request, trying rules out and analyzing them
+(some 20 microseconds for each), is done away from the threads that answer
+requests, and the last two a few at a time. Analyzed rules are shared by
+indexes that analyze them alike. Beyond 256 MiB of them the index that has been
+ready for longest is made ready again when it is next searched.
+
+Filters with sets are for searching only, so they need `updateable: true` and
+cannot be in the `analyzer` of a field without a `search_analyzer` of its own.
+Three things are different from Elasticsearch: a phrase of several words is
+matched as a whole by `synonym` too and not only by `synonym_graph`, text after
+the JSON of a request is refused, and so is half of a surrogate pair.
 
 **How long a text is.** Scores weigh a word by the length of the text it is in,
 which is counted as Elasticsearch counts it, with one difference. Where an
@@ -1499,7 +1559,8 @@ traffic it unlocks:
 - About queries and fields: `_validate/query`, `_explain`, `_field_caps`,
   `_termvectors`, `_mtermvectors`, `_rank_eval`.
 - `_stats`, `_segments`, `_cat`, `_cluster`, `_nodes`.
-- Analysis: custom analyzers in index settings, `_analyze`, `_synonyms`.
+- Analysis: custom analyzers in index settings, `_analyze`, `_synonyms`,
+  `_reload_search_analyzers`.
 - Vectors: `dense_vector` mapping, `knn` search, `rrf` and linear fusion.
 
 The goal is to stand in for Elasticsearch, and the measure is how many of its

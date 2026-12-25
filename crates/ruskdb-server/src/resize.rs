@@ -81,7 +81,7 @@ impl Node {
         let source = self.metastore.refresh(source).await?;
         source.check(Access::ReadMetadata)?;
         source.check(Access::Read)?;
-        let config = resized(&source.config, how, target, settings)?;
+        let mut config = resized(&source.config, how, target, settings)?;
         let streams = self.metastore.streams(Duration::ZERO).await?;
         if let Some((stream, about)) = streams.of(&source.config.name)
             && about.last().index == source.config.name
@@ -106,11 +106,13 @@ impl Node {
         check_not_console(target)?;
         ruskdb_split::DocMapper::new(&config)?;
         self.check_aliases(&config, &aliases).await?;
+        self.pin_synonyms(&mut config).await?;
         // Seen through even if the caller goes away, so that nothing is left
         // lying about.
         let node = self.clone();
         let making = tokio::spawn(async move {
             let manifest = node.metastore.clone_index(&source, config, COPIED_WITHIN).await?;
+            let manifest = node.catch_up(manifest).await?;
             node.settle_aliases(&manifest, &aliases).await?;
             tracing::info!(index = %manifest.config.name, source = %source.config.name, "index copied");
             Ok(manifest)

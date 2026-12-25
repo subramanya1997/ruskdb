@@ -25,6 +25,7 @@ pub mod names;
 mod pins;
 pub mod registry;
 pub mod streams;
+pub mod synonyms;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -45,6 +46,7 @@ pub use registry::{Registry, Section};
 pub use streams::{
     Backing, Expired, Expiry, FailureOptions, Failures, Lifecycle, Own, Round, Row, Stream, Streams,
 };
+pub use synonyms::{SynonymSet, SynonymSets};
 
 pub const MAX_COMMIT_ATTEMPTS: usize = 32;
 
@@ -407,6 +409,7 @@ pub struct Metastore {
     secret: Arc<tokio::sync::OnceCell<[u8; 32]>>,
     registry: Registry,
     listing: Arc<names::Listing>,
+    synonyms: Arc<synonyms::Shared>,
 }
 
 /// Memory for lists of deleted documents.
@@ -434,6 +437,7 @@ impl Metastore {
             secret: Arc::default(),
             registry,
             listing: Arc::default(),
+            synonyms: Arc::default(),
         }
     }
 
