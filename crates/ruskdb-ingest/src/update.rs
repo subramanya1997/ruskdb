@@ -31,7 +31,9 @@ use crate::publish::{
     Change, Expected, KNOWN_FOR, NewVersion, Place, WrittenIds, conflict, in_index, live_places, recreated,
 };
 use crate::scripted::{ScriptTime, Subject, Verdict};
-use crate::{Action, Condition, DocInput, MAX_RETURNED_BYTES, Outcome, PRIMARY_TERM, Update, Upsert, build};
+use crate::{
+    Action, Condition, DocInput, Finished, MAX_RETURNED_BYTES, Outcome, PRIMARY_TERM, Update, Upsert, build,
+};
 
 /// How often the documents may turn out to have changed before the updates
 /// are reported as conflicts.
@@ -576,8 +578,14 @@ enum Next {
     Declined,
     /// It stays as it is.
     Kept,
-    Written(String, Outcome),
+    Written {
+        raw: String,
+        routing: Option<String>,
+        outcome: Outcome,
+    },
     Removed,
+    /// It is to be written where it is not.
+    Conflict(String),
 }
 
 /// Applies an update to the document there is `now`.
@@ -600,13 +608,14 @@ fn what_next(
         (None, Some(raw)) => raw.into(),
         (None, None) => return Ok(Next::Missing),
     };
+    let routing = routing_after(update, &step.inputs[step.input], now);
+    let written = |raw| Next::Written { raw, routing: routing.map(str::to_owned), outcome };
     match &update.script {
         Some(script) if now.is_some() || script.on_insert => {
-            let known =
-                now.map(|now| (now.version, routing_after(update, &step.inputs[step.input], Some(now))));
+            let known = now.map(|now| (now.version, routing));
             let subject = Subject { index: context.index, id, source: &source, known };
             Ok(match context.limits.script_time.charge(step.waiter, || script.run(&subject))? {
-                Verdict::Write(raw) => Next::Written(raw, outcome),
+                Verdict::Write(raw) => written(raw),
                 Verdict::Delete => Next::Removed,
                 Verdict::Nothing if now.is_some() => Next::Kept,
                 Verdict::Nothing => Next::Declined,
@@ -614,9 +623,9 @@ fn what_next(
         }
         None if now.is_some() => match merge(&source, changes)? {
             (_, false) if update.detect_noop => Ok(Next::Kept),
-            (merged, _) => Ok(Next::Written(merged, outcome)),
+            (merged, _) => Ok(written(merged)),
         },
-        _ => Ok(Next::Written(source.to_string(), outcome)),
+        _ => Ok(written(source.to_string())),
     }
 }
 
@@ -629,17 +638,26 @@ fn finished(
     now: Option<&Now<'_>>,
     next: Next,
 ) -> Result<Next> {
-    let (raw, outcome, finish) = match (next, &update.finish) {
-        (Next::Written(raw, outcome), Some(finish)) => (raw, outcome, finish),
+    let (raw, routing, outcome, finish) = match (next, &update.finish) {
+        (Next::Written { raw, routing, outcome }, Some(finish)) => (raw, routing, outcome, finish),
         (next, _) => return Ok(next),
     };
-    let routing = routing_after(update, &step.inputs[step.input], now);
-    let finished = context.limits.script_time.charge(step.waiter, || finish.0(id, routing, raw))?;
-    Ok(match finished {
-        Some(raw) => Next::Written(raw, outcome),
-        None if now.is_some() => Next::Kept,
-        None => Next::Declined,
-    })
+    let finished =
+        context.limits.script_time.charge(step.waiter, || finish.0(id, routing.as_deref(), raw))?;
+    let Some(Finished { raw, routing }) = finished else {
+        return Ok(if now.is_some() { Next::Kept } else { Next::Declined });
+    };
+    let places = context.mapper.routing();
+    places.check(id, routing.as_deref())?;
+    match now {
+        Some(now) if !places.leads_to(id, now.routing.as_deref(), routing.as_deref()) => {
+            let routing = routing.as_deref().unwrap_or(id);
+            Ok(Next::Conflict(format!(
+                "its pipelines route it to [{routing}], where there is no such document"
+            )))
+        }
+        _ => Ok(Next::Written { raw, routing, outcome }),
+    }
 }
 
 /// What a search would return of a document, also if it has only just been
@@ -754,13 +772,14 @@ fn work_out(
                 }
             }
             Action::Update(update) => {
+                let mut refusal = None;
                 let next = what_next(context, &chain.id, step, update, now.as_ref())
                     .and_then(|next| finished(context, &chain.id, step, update, now.as_ref(), next));
                 let next = next.and_then(|next| {
                     let left = match &next {
                         Next::Kept => now.as_ref().and_then(|now| now.raw.as_deref()),
-                        Next::Written(raw, _) => Some(raw.as_str()),
-                        Next::Missing | Next::Declined | Next::Removed => None,
+                        Next::Written { raw, .. } => Some(raw.as_str()),
+                        Next::Missing | Next::Declined | Next::Removed | Next::Conflict(_) => None,
                     };
                     if let (Some(left), true) = (left, update.return_source) {
                         limits.returned.add(step.waiter, left.len())?;
@@ -768,10 +787,9 @@ fn work_out(
                     Ok(next)
                 });
                 let next = next.and_then(|next| match next {
-                    Next::Written(raw, outcome) => {
+                    Next::Written { raw, routing, outcome } => {
                         built = Some(build(&raw)?);
                         touched = true;
-                        let routing = routing_after(update, input, now.as_ref()).map(str::to_owned);
                         now = Some(Now { raw: Some(raw.into()), version, seq_no, routing });
                         Ok(outcome)
                     }
@@ -783,8 +801,13 @@ fn work_out(
                     Next::Kept => Ok(Outcome::Unchanged),
                     Next::Declined => Ok(Outcome::Declined),
                     Next::Missing => Ok(Outcome::Missing),
+                    Next::Conflict(why) => {
+                        refusal = Some(conflict(index, uuid, &chain.id, why));
+                        Ok(Outcome::Conflict)
+                    }
                 });
                 match (next, &now) {
+                    (Ok(Outcome::Conflict), _) => Done { error: refusal, ..Outcome::Conflict.into() },
                     (Ok(Outcome::Deleted), _) => as_new(Outcome::Deleted),
                     (Ok(Outcome::Declined), _) => Outcome::Declined.into(),
                     (Ok(outcome), Some(now)) if outcome != Outcome::Missing => {

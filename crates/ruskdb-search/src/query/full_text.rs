@@ -7,8 +7,8 @@ use ruskdb_common::{Error, FieldType, Part, Problem, Result};
 use serde_json::Value;
 use tantivy::Term;
 use tantivy::query::{
-    AllQuery, BooleanQuery, DisjunctionMaxQuery, EmptyQuery, FuzzyTermQuery, Occur, PhrasePrefixQuery,
-    PhraseQuery, Query, QueryParser, QueryParserError,
+    AllQuery, BooleanQuery, EmptyQuery, Occur, PhrasePrefixQuery, PhraseQuery, Query, QueryParser,
+    QueryParserError,
 };
 use tantivy::schema::{Field, IndexRecordOption};
 
@@ -28,6 +28,7 @@ use super::settled::{all_if, is_near};
 use super::shingles::{ADJACENT_WORDS_BOOST, ShingledPhrase, ShingledQuery, ShingledWord, Sizes, runs};
 use super::similarity::FieldQuery;
 use super::steps::{Finder, side_by_side, steps, written_out};
+use super::telling::{BegunQuery, BestOf};
 use super::term_level::{reach_options, union};
 use crate::fuzzy::{Reach, ScoredFuzzyQuery};
 use crate::limits::{fields_named, parse_query_string};
@@ -462,7 +463,7 @@ impl Building<'_> {
                 let plain = long(self.step(&finder, step, n == last)?);
                 Ok(match shingled {
                     Some(word) if matching.fuzziness == Fuzziness::Exact => word,
-                    Some(word) => Box::new(DisjunctionMaxQuery::new(vec![word, plain])),
+                    Some(word) => BestOf::boxed(vec![word, plain], 0.0),
                     None => plain,
                 })
             })
@@ -805,7 +806,7 @@ impl Building<'_> {
         }
         Ok(match terms.len() {
             0 => self.nothing_typed(all_if_empty),
-            1 => Box::new(FuzzyTermQuery::new_prefix(terms.pop().expect("length checked").1, 0, true)),
+            1 => BegunQuery::boxed(terms.pop().expect("length checked").1, 0),
             _ => {
                 let mut query = PhrasePrefixQuery::new_with_offset(terms);
                 query.set_max_expansions(expansions);
@@ -867,6 +868,7 @@ impl Building<'_> {
             let query = or_nothing(lenient, query)?;
             everything &= query.is::<AllQuery>();
             let query = if fields.len() > 1 { everything_scored(query) } else { query };
+            let query = self.on(name, || None, query);
             queries.push(boosted(query, *boost));
         }
         queries.retain(|query| !query.is::<EmptyQuery>());
@@ -878,9 +880,7 @@ impl Building<'_> {
         let query = match (queries.len(), tie_breaker) {
             (0 | 1, _) => union(queries),
             (_, None) if summed => union(queries),
-            (_, tie_breaker) => {
-                Box::new(DisjunctionMaxQuery::with_tie_breaker(queries, tie_breaker.unwrap_or(0.0)))
-            }
+            (_, tie_breaker) => BestOf::boxed(queries, tie_breaker.unwrap_or(0.0)),
         };
         self.finish(&options, query)
     }

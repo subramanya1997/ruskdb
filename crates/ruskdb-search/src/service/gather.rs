@@ -286,6 +286,7 @@ impl Job<'_> {
             let fields = if section.fields.is_empty() { &asked.fields } else { &section.fields };
             let section = SearchRequest {
                 query: asked.query.clone(),
+                knn: asked.knn.clone(),
                 named_scores: asked.named_scores,
                 fields: fields.clone(),
                 ..section.clone()

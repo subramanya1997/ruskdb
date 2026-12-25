@@ -5,14 +5,16 @@ use std::cmp::Ordering;
 use std::net::Ipv6Addr;
 
 use ruskdb_common::{Error, FieldType, IndexMode, Kind, MODE_FIELD, Problem, Result, java_text};
-use ruskdb_dates::DateFormat;
+use ruskdb_dates::{DateFormat, to_nanos};
 use ruskdb_script::Context;
-use ruskdb_split::{ConstantField, DocMapper, MappedField, Scalar, ip_text, parse_ip};
+use ruskdb_split::{ConstantField, DocMapper, MappedField, ip_text, parse_ip};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::query::{Occasion, QueryBuilder};
-use crate::request::{Missing, Mode, NumericType, ScriptKind, SortKey, SortScript};
+use crate::geo::Measure;
+use crate::query::mishap::Mishap;
+use crate::query::{Occasion, QueryBuilder, on_shard};
+use crate::request::{Missing, Mode, NumericType, ScriptKind, SortDistance, SortKey, SortScript};
 use crate::response::single;
 use crate::scripts::Ready;
 use crate::software_version::SoftwareVersion;
@@ -225,6 +227,8 @@ pub(crate) enum By {
     Index(String),
     /// What a script says.
     Script(Ready),
+    /// How far away the points of a column are.
+    Distance(Measure),
     /// A field this index does not have.
     Nothing,
 }
@@ -302,6 +306,15 @@ impl Key {
             };
             let ready = Ready::new(script.clone(), context, builder.fields(), occasion)?;
             return Ok(plain(By::Script(ready), held));
+        }
+        if let Some(asked) = &key.distance {
+            let by = distance(asked, mapper, index, &key.field, &occasion.mishap)?;
+            // A document without a point is infinitely far away.
+            let absent = match key.descending {
+                true => Absent::As(SortValue::Double(f64::INFINITY)),
+                false => Absent::Last,
+            };
+            return Ok(Self { absent, mode: key.mode, ..plain(by, Held::Double) });
         }
         match key.field.as_str() {
             "_score" => return Ok(plain(By::Score, Held::Float)),
@@ -514,14 +527,16 @@ impl Key {
             held if held.is_date() && value.is_string() => {
                 // In the format it was written in, which is the field's own
                 // unless the sort has one.
-                let nanos = match (&self.format, mapper.mapped(&self.field)) {
+                let nanos = match (&self.format, mapper.mapped(&self.field).map(MappedField::reading)) {
                     (Some(format), _) => format.parse(&text, None).ok(),
-                    (None, Some(field)) => match field.wanted(value) {
-                        Ok(Some(Scalar::Date(nanos))) => Some(nanos),
-                        _ => None,
-                    },
+                    (None, Some(reading)) => {
+                        reading.counted_date(&text).or_else(|| reading.format.parse(&text, None).ok())
+                    }
                     (None, None) => None,
                 };
+                if let (Some(nanos), Held::Nanos) = (nanos, held) {
+                    to_nanos(nanos).map_err(|why| illegal(why.to_string()))?;
+                }
                 let count = |nanos: i128| i64::try_from(nanos.div_euclid(held.nanos_per_count().into())).ok();
                 SortValue::Long(nanos.and_then(count).ok_or_else(|| {
                     Error::from(Problem::bad(
@@ -544,9 +559,8 @@ impl Key {
             SortValue::Missing => Value::Null,
             SortValue::Score(score) => single(*score),
             SortValue::Long(n) => match &self.format {
-                Some(_) if *value == self.held.extreme(true) || *value == self.held.extreme(false) => {
-                    Value::Null
-                }
+                // Which no date is, but what stands for one that is missing.
+                Some(_) if matches!(*n, i64::MIN | i64::MAX) => Value::Null,
                 Some(format) => {
                     let nanos = i128::from(*n) * i128::from(self.held.nanos_per_count());
                     format.format(nanos, None).map_or(Value::Null, Value::from)
@@ -573,6 +587,26 @@ impl Key {
     /// Whether a script makes words to order by, which no column has.
     pub(crate) fn is_worded(&self) -> bool {
         matches!(self.by, By::Script(_)) && !self.held.is_number()
+    }
+}
+
+fn distance(
+    asked: &SortDistance,
+    mapper: &DocMapper,
+    index: &str,
+    name: &str,
+    mishap: &Mishap,
+) -> Result<By> {
+    let illegal = |reason: String| on_shard(Problem::bad("illegal_argument_exception", reason));
+    match mapper.mapped(name) {
+        None if asked.ignores_unmapped => Ok(By::Nothing),
+        None => Err(illegal(format!("failed to find mapper for [{name}] for geo distance based sort"))),
+        Some(field) if field.field_type != FieldType::Point => Err(illegal(format!(
+            "unable to apply geo distance sort to field [{name}] of type [{}]",
+            field.kind.name()
+        ))),
+        Some(field) if !field.fast => Err(no_column(mapper, index, name)),
+        Some(_) => Ok(By::Distance(Measure { distance: asked.distance.clone(), mishap: mishap.clone() })),
     }
 }
 

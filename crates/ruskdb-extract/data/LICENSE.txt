@@ -2,3 +2,7 @@ html-entities.txt
     A table taken from the compiled classes of Apache Lucene's
     analysis-common module: HTMLStripCharFilter.
     Copyright The Apache Software Foundation, Apache License 2.0.
+
+user-agents.yaml
+    The expressions of the project uap-core (regexes.yaml), unchanged.
+    Copyright 2009 Google Inc., Apache License 2.0.
