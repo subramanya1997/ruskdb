@@ -36,7 +36,7 @@ impl Building<'_> {
     pub(super) fn dis_max(&self, body: &Value) -> Result<Box<dyn Query>> {
         let options = Options::body("dis_max", body)?;
         options.only(&["queries", "tie_breaker"])?;
-        let queries = match options.get("queries") {
+        let queries: Vec<Box<dyn Query>> = match options.get("queries") {
             None => Vec::new(),
             Some(Value::Array(clauses)) => {
                 clauses.iter().map(|clause| self.clause(clause)).collect::<Result<_>>()?
@@ -46,6 +46,7 @@ impl Building<'_> {
         if queries.is_empty() {
             return Err(unreadable("[dis_max] requires 'queries' field with at least one clause"));
         }
+        let queries = queries.into_iter().map(everything_scored).collect();
         let tie_breaker = options.float("tie_breaker")?.unwrap_or(0.0);
         self.finish(&options, BestOf::boxed(queries, tie_breaker))
     }
@@ -131,10 +132,9 @@ impl Building<'_> {
             if !options.flag("adjust_pure_negative", true)? {
                 return self.finish(&options, Box::new(EmptyQuery));
             }
-            // Only exclusions: start from every document.
-            let all: Box<dyn Query> = Box::new(AllQuery);
-            let all = if self.index.is_old() { all } else { ConstantQuery::boxed(all, 0.0) };
-            clauses.push((Occur::Must, all));
+            if self.index.is_old() {
+                clauses.push((Occur::Must, Box::new(AllQuery)));
+            }
         }
         clauses.extend(must_not.into_iter().map(|query| (Occur::MustNot, query)));
         // They are asked in this order about where to begin, and a script
@@ -142,9 +142,7 @@ impl Building<'_> {
         if clauses.iter().any(|(_, query)| asks_script(&**query)) {
             clauses.sort_by_key(|(_, query)| asks_script(&**query));
         }
-        // Without anything else at least one of the optional ones is needed.
-        let required = if none_needed && optional > 0 { required.max(1) } else { required };
-        let query = Box::new(BooleanQuery::with_minimum_required_clauses(clauses, required));
+        let query = combined(clauses, required);
         self.finish(
             &options,
             match same {
@@ -153,6 +151,31 @@ impl Building<'_> {
             },
         )
     }
+}
+
+/// One query for some clauses, of whose optional ones so many are needed.
+pub(super) fn combined(mut clauses: Vec<(Occur, Box<dyn Query>)>, required: usize) -> Box<dyn Query> {
+    let count = |wanted: Occur| clauses.iter().filter(|(occur, _)| *occur == wanted).count();
+    let (needed, optional) = (count(Occur::Must), count(Occur::Should));
+    if required > optional || clauses.is_empty() {
+        return Box::new(EmptyQuery);
+    }
+    if needed + optional == 0 {
+        // Only exclusions: start from every document.
+        clauses.push((Occur::Must, ConstantQuery::boxed(Box::new(AllQuery), 0.0)));
+    }
+    // Without anything else at least one of the optional ones is needed.
+    let required = if needed == 0 && optional > 0 { required.max(1) } else { required };
+    Box::new(BooleanQuery::with_minimum_required_clauses(clauses, required))
+}
+
+/// The matches of `query`, better if they match any of `beside` as well.
+pub(super) fn with_beside(query: Box<dyn Query>, beside: Vec<Box<dyn Query>>) -> Box<dyn Query> {
+    if beside.is_empty() {
+        return query;
+    }
+    let beside = beside.into_iter().map(|query| (Occur::Should, query));
+    Box::new(BooleanQuery::new([(Occur::Must, query)].into_iter().chain(beside).collect()))
 }
 
 /// An error in a clause of a `bool`, told as one in the `bool`.

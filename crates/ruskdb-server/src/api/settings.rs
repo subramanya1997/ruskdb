@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use ruskdb_analysis::{GramLimits, Limits, Registry};
-use ruskdb_common::{AnalysisConfig, Error, IndexConfig, Problem, Result, check_mode};
+use ruskdb_common::{AnalysisConfig, Error, IndexConfig, IndexMode, Problem, Result, check_mode};
 use ruskdb_dates::DateFormat;
 use ruskdb_metastore::names::matches;
 use ruskdb_metastore::{Access, Manifest};
@@ -39,6 +39,9 @@ const KNOWN: &[&str] = &[
     "indexing.",
     "lifecycle.",
     "load_fixed_bitset_filters_eagerly",
+    "logsdb.route_on_sort_fields",
+    "look_ahead_time",
+    "look_back_time",
     "mapping.array_objects.limit",
     "mapping.coerce",
     "mapping.depth.limit",
@@ -51,6 +54,7 @@ const KNOWN: &[&str] = &[
     "mapping.nested_fields.limit",
     "mapping.nested_objects.limit",
     "mapping.source.mode",
+    "mapping.synthetic_id",
     "mapping.synthetic_source_keep",
     "mapping.total_fields.ignore_dynamic_beyond_limit",
     "mapping.total_fields.limit",
@@ -89,7 +93,8 @@ const KNOWN: &[&str] = &[
     "soft_deletes.",
     "sort.",
     "store.",
-    "time_series.",
+    "time_series.end_time",
+    "time_series.start_time",
     "timestamp_field",
     "translog.",
     "unassigned.node_left.delayed_timeout",
@@ -102,7 +107,7 @@ const KNOWN: &[&str] = &[
 
 /// Settings that change what is stored or found in ways not built yet. An
 /// index that quietly behaved otherwise would be worse than none.
-const NOT_YET: &[&str] = &["routing_partition_size", "routing_path", "similarity.", "sort.", "time_series."];
+const NOT_YET: &[&str] = &["logsdb.route_on_sort_fields", "routing_partition_size", "similarity.", "sort."];
 
 fn check_source_mode(mode: &str) -> Result<()> {
     check_mode(mode).map_err(Error::invalid)?;
@@ -213,6 +218,12 @@ pub(crate) fn apply(config: &mut IndexConfig, settings: &Value) -> Result<()> {
     merge_analysis(&mut config.analysis, analysis(settings)?);
     let mut flat = Map::new();
     flatten(settings, "", &mut flat);
+    // In an index of time series they are refused for that.
+    let is_series = match flat.get("mode").map(ruskdb_common::java_text) {
+        Some(mode) => IndexMode::parse(&mode).is_ok_and(|mode| mode == IndexMode::TimeSeries),
+        None => config.mode() == IndexMode::TimeSeries,
+    };
+    let sorts = is_series || flat.contains_key("sort.field");
     for (name, value) in flat {
         if name == "analysis" || name.starts_with("analysis.") {
             continue;
@@ -249,14 +260,20 @@ pub(crate) fn apply(config: &mut IndexConfig, settings: &Value) -> Result<()> {
                     "private index setting [index.{name}] can not be set explicitly"
                 )));
             }
-            "mode" if text != "standard" => {
-                return Err(Error::invalid(format!("[index.mode={text}] is not supported yet")));
-            }
+            "mode" => drop(IndexMode::parse(&text)?),
             "mapping.source.mode" => check_source_mode(&text)?,
             "mapping.synthetic_source_keep" if text.eq_ignore_ascii_case("all") => {
                 return Err(Error::invalid(format!("index.{name} can't be set to [all]")));
             }
-            name if is_among(NOT_YET, name) && text != "false" => {
+            "sort.order" | "sort.missing" | "sort.mode" if !sorts => {
+                return Err(Error::invalid(format!(
+                    "setting [index.{name}] requires [index.sort.field] to be configured"
+                )));
+            }
+            name if is_among(NOT_YET, name)
+                && text != "false"
+                && !(is_series && is_among(&["routing_partition_size", "sort."], name)) =>
+            {
                 return Err(Error::invalid(format!("setting [index.{name}] is not supported yet")));
             }
             "soft_deletes.enabled" if text == "false" => {
@@ -376,9 +393,10 @@ impl Update {
         let before = config.clone();
         apply(config, &self.settings)?;
         if preserve {
-            config.settings.extend(before.settings);
+            config.settings.extend(before.settings.clone());
             merge_analysis(&mut config.analysis, before.analysis.clone());
         }
+        ruskdb_split::check_times(&before, config)?;
         match config.analysis == before.analysis {
             true => Ok(()),
             false => check_analysis(config),
@@ -514,8 +532,10 @@ impl View {
             settings.insert("index.version.created_string".into(), format.into());
         }
         let defaults = self.defaults.then(|| {
+            let mode = manifest.config.mode();
+            let usual = |rule: &setting_rules::Rule| mode.usual(rule.name).unwrap_or(rule.default);
             let missing =
-                setting_rules::RULES.iter().map(|rule| (format!("index.{}", rule.name), rule.default));
+                setting_rules::RULES.iter().map(|rule| (format!("index.{}", rule.name), usual(rule)));
             let missing = missing.filter(|(name, _)| !settings.contains_key(name) && self.shows(name));
             let missing = missing.map(|(name, default)| (name, default.into())).collect();
             if self.flat { Value::Object(missing) } else { nest(missing) }

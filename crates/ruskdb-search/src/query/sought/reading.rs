@@ -14,6 +14,7 @@ use crate::fuzzy::{Blended, Near, ScoredFuzzyQuery};
 use crate::phrase::PrunedPhraseQuery;
 use crate::query::compound::DemotingQuery;
 use crate::query::constant::ConstantQuery;
+use crate::query::functions::FunctionScoreQuery;
 use crate::query::intervals::Intervals;
 use crate::query::kinds::ColumnPattern;
 use crate::query::pattern::PatternQuery;
@@ -94,6 +95,9 @@ impl<'a> Making<'a> {
         }
         if let Some(scripted) = query.downcast_ref::<ScriptScoreQuery>() {
             return self.node(scripted.inner(), named, weight, known);
+        }
+        if let Some(scored) = query.downcast_ref::<FunctionScoreQuery>() {
+            return self.node(scored.inner(), named, weight, known);
         }
         if let Some(query) = query.downcast_ref::<BooleanQuery>() {
             let least = query.get_minimum_number_should_match();
@@ -256,10 +260,8 @@ impl<'a> Making<'a> {
             self.tests += 1;
             return Some(Looks::Phrase(places, slop));
         }
-        if let Some(shingled) =
-            query.downcast_ref::<PositionalQuery<ShingledWord>>().map(PositionalQuery::shape)
-        {
-            return self.word(&shingled.word, named);
+        if let Some(shingled) = query.downcast_ref::<ShingledWord>() {
+            return self.word(shingled.word(), named);
         }
         if let Some(phrase) = query.downcast_ref::<PositionalQuery<Phrase>>().map(PositionalQuery::shape) {
             let has = match self.on {

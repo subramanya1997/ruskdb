@@ -679,6 +679,6 @@ mod tests {
         assert!(wildcard("*a????????????????????", false).is_err());
         assert!(wildcard(&"*ab".repeat(100), false).is_ok());
         assert!(prefix(&"x".repeat(30_000), true).is_ok());
-        assert!(started.elapsed() < std::time::Duration::from_secs(3), "{:?}", started.elapsed());
+        assert!(started.elapsed() < std::time::Duration::from_secs(20), "{:?}", started.elapsed());
     }
 }

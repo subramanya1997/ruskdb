@@ -5,7 +5,7 @@
 
 use ruskdb_common::{Error, Result};
 use serde_json::Value;
-use tantivy::query_grammar::{UserInputAst, UserInputLeaf, parse_query};
+use tantivy::query_grammar::{Occur, UserInputAst, UserInputLeaf, parse_query};
 
 /// Groups within groups in a query string.
 const MAX_GROUP_DEPTH: usize = 64;
@@ -29,7 +29,7 @@ pub(crate) fn parse_query_string(text: &str) -> Result<UserInputAst> {
     // some may stand side by side, or be quoted.
     let groups = text.matches('(').count() + text.matches("NOT").count();
     if groups <= MAX_GROUP_DEPTH {
-        return parse(text);
+        return parse(text).map(settled);
     }
     if groups > MAX_GROUPS {
         return Err(Error::invalid(format!("[query_string] has more than {MAX_GROUPS} groups")));
@@ -41,12 +41,48 @@ pub(crate) fn parse_query_string(text: &str) -> Result<UserInputAst> {
             .stack_size(PARSER_STACK_BYTES)
             .spawn_scoped(scope, || {
                 let parsed = parse(text)?;
-                if depth(&parsed) > MAX_GROUP_DEPTH { Err(too_deep()) } else { Ok(parsed) }
+                if depth(&parsed) > MAX_GROUP_DEPTH { Err(too_deep()) } else { Ok(settled(parsed)) }
             })
             .map_err(Error::internal)?
             .join()
             .map_err(|_| Error::internal("query_string parser failed"))?
     })
+}
+
+/// Leaves out of a clause what its parts leave out, as `a AND NOT b` is meant:
+/// tantivy asks for a match of `NOT b` alone, and that has none. Where nothing
+/// else is asked for, it is left out of everything.
+fn settled(ast: UserInputAst) -> UserInputAst {
+    out_of_all(merged(ast))
+}
+
+fn out_of_all(ast: UserInputAst) -> UserInputAst {
+    let left_out = |(occur, _): &(Option<Occur>, UserInputAst)| *occur == Some(Occur::MustNot);
+    match ast {
+        UserInputAst::Clause(mut clauses) if !clauses.is_empty() && clauses.iter().all(left_out) => {
+            let all = UserInputAst::Leaf(Box::new(UserInputLeaf::All));
+            clauses.push((Some(Occur::Must), UserInputAst::Boost(Box::new(all), 0.0.into())));
+            UserInputAst::Clause(clauses)
+        }
+        other => other,
+    }
+}
+
+fn merged(ast: UserInputAst) -> UserInputAst {
+    let clauses = match ast {
+        UserInputAst::Clause(clauses) => clauses,
+        UserInputAst::Boost(ast, by) => return UserInputAst::Boost(Box::new(settled(*ast)), by),
+        leaf => return leaf,
+    };
+    let part = |(occur, ast): (Option<Occur>, UserInputAst)| match merged(ast) {
+        UserInputAst::Clause(mut inner)
+            if occur != Some(Occur::MustNot) && inner.len() == 1 && inner[0].0 == Some(Occur::MustNot) =>
+        {
+            inner.remove(0)
+        }
+        ast => (occur, out_of_all(ast)),
+    };
+    UserInputAst::Clause(clauses.into_iter().map(part).collect())
 }
 
 fn depth(ast: &UserInputAst) -> usize {

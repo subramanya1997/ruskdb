@@ -1116,6 +1116,43 @@ async fn next_to_vectors_every_word_is_marked_for_itself() {
 
 /// The answers are those of Elasticsearch 9.6.
 #[tokio::test]
+async fn what_a_query_string_finds_is_marked_in_the_fields_it_names() {
+    let api = Api::new();
+    api.create("a", mapping(json!({ "t": { "type": "text" }, "b": { "type": "text" } }))).await;
+    let doc = json!({ "t": "The quick fox and a t, a quick dog.", "b": "A lazy dog, and b." });
+    api.fill("a", &[vec![doc]]).await;
+    let text = |query: &str| json!({ "query_string": { "query": query } });
+    let simple = json!({ "simple_query_string": { "query": "foz~1 + la*", "fields": ["t", "b"] } });
+    let quick = "The <em>quick</em> fox and a t, a <em>quick</em> dog.";
+    let dog = "The quick fox and a t, a quick <em>dog</em>.";
+    let lazy = "A <em>lazy</em> dog, and b.";
+    let weighed = json!({ "filter": { "match": { "t": "quick" } }, "weight": 2 });
+    let cases = [
+        (text("t:quick b:dog"), json!({ "t": [quick], "b": ["A lazy <em>dog</em>, and b."] })),
+        (text("(t:qui* OR b:lazy) AND NOT b:cat"), json!({ "t": [quick], "b": [lazy] })),
+        (
+            text("\"quick dog\" lazy"),
+            json!({ "t": ["The quick fox and a t, a <em>quick dog</em>."], "b": [lazy] }),
+        ),
+        (simple, json!({ "t": ["The quick <em>fox</em> and a t, a quick dog."], "b": [lazy] })),
+        // Having a field is about no word in it, also not about its name.
+        (text("t:*"), Value::Null),
+        (text("_exists_:t dog"), json!({ "t": [dog], "b": ["A lazy <em>dog</em>, and b."] })),
+        // What only decides on a score is not what was looked for.
+        (
+            json!({ "function_score": { "query": { "match": { "t": "dog" } }, "functions": [weighed] } }),
+            json!({ "t": [dog] }),
+        ),
+    ];
+    for (query, expected) in cases {
+        let body = json!({ "query": query, "highlight": { "fields": { "t": {}, "b": {} } } });
+        let found = api.search("/a/_search", body).await;
+        assert_eq!(found["hits"]["hits"][0]["highlight"], expected, "{query}");
+    }
+}
+
+/// The answers are those of Elasticsearch 9.6.
+#[tokio::test]
 async fn what_matches_is_marked() {
     let api = with_marks(100).await;
     let body = |text: &str| json!({ "match": { "body": text } });

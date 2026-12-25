@@ -901,6 +901,10 @@ impl SplitSearch {
         if self.occasion.mishap.has_scripts() {
             self.occasion.splits.add(&open.searcher);
         }
+        if self.occasion.numbering.is_wanted() {
+            let numbers = self.service.numbers(&self.index, &open).await?;
+            self.occasion.numbering.add(open.searcher.segment_readers(), &numbers);
+        }
         let mut times = Times { opening: started.elapsed(), ..Times::default() };
         let single_valued = match &self.request.count {
             CountPlan::TermSum { field, .. } => split.is_single_valued(field),

@@ -83,6 +83,7 @@ const FOREIGN: &[&str] = &[
     "runtime_exception",
     "unsupported_operation_exception",
     "x_content_parse_exception",
+    "zone_rules_exception",
 ];
 
 impl Problem {
@@ -134,6 +135,13 @@ impl Problem {
         problem
     }
 
+    fn is_foreign(&self) -> bool {
+        // Lucene's parser of query strings has a type that Elasticsearch
+        // has as well.
+        let of_lucene = self.kind == "parse_exception" && self.reason.starts_with("Cannot parse '");
+        of_lucene || FOREIGN.contains(&self.kind)
+    }
+
     /// What it says under `root_cause`: itself, or what caused it, without
     /// what caused that.
     fn root(&self) -> &Problem {
@@ -142,7 +150,7 @@ impl Problem {
             Some(cause) if self.kind == ALL_SHARDS_FAILED => cause.root(),
             // The innermost of these tells the most.
             Some(cause) if self.kind == UNREADABLE && cause.kind == UNREADABLE => cause.root(),
-            Some(cause) if !is_told_alone && !FOREIGN.contains(&cause.kind) => cause.root(),
+            Some(cause) if !is_told_alone && !cause.is_foreign() => cause.root(),
             _ => self,
         }
     }

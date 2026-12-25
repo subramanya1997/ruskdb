@@ -24,6 +24,7 @@ use super::options::{Fuzziness, Options, failed_to_create, illegal, not_yet, one
 use super::positions::{Pattern, PositionalQuery, Shape, TooMany, Wanted, Words};
 use super::regexp::Flags;
 use super::stretches::{Finder, Found, Needs, Stretch};
+use super::term_level::outside_of_operators;
 use super::term_level::reach_options;
 use super::{Building, MAX_CLAUSES};
 use crate::fuzzy::{Near, Reach};
@@ -799,7 +800,7 @@ impl Building<'_> {
             "wildcard" => {
                 let text = match &analyzer {
                     Some(_) => folded(text)?,
-                    None => self.outside_of_operators(&name, &text)?,
+                    None => outside_of_operators(&text, |part| self.as_indexed(&name, part))?,
                 };
                 self.compile(DEFAULT_STATES, |effort| wildcard(&text, false, effort))?
             }

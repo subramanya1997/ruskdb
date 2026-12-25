@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use ruskdb_common::{FieldType, Kind, Problem, Result, java_text};
+use ruskdb_common::{FieldType, Kind, MODE_FIELD, Problem, Result, java_text};
 use ruskdb_dates::{DateFormat, TimeZone};
 use ruskdb_geo::{Rules, read_point};
 use ruskdb_split::{Reading, parse_ip};
@@ -171,12 +171,15 @@ impl Source {
         let mapper = binding.ctx.builder.mapper();
         match name {
             // The same for every document.
-            "_index" if matches!(accepts, Accepts::Anything | Accepts::Presence | Accepts::Words) => {
-                let filler = Some(Filler::Text(binding.index.to_owned()));
+            "_index" | MODE_FIELD
+                if matches!(accepts, Accepts::Anything | Accepts::Presence | Accepts::Words) =>
+            {
+                let same = if name == MODE_FIELD { mapper.mode().name() } else { binding.index };
+                let filler = Some(Filler::Text(same.to_owned()));
                 let (stored, held, format) = (Held::Word, Held::Word, Format::Plain);
                 return Ok(Values { column: None, kind: None, stored, held, filler, format });
             }
-            "_id" => return Err(refused("Fielddata access on the _id field is disallowed")),
+            "_id" => return Err(refused(crate::ranking::no_id_column(mapper))),
             "_routing" | "_source" => {
                 return Err(refused(format!(
                     "Fielddata is not supported on field [{name}] of type [{name}]"
