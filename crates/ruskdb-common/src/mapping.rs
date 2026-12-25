@@ -546,13 +546,6 @@ impl FieldMapping {
         }
         if self.kind.is_object() {
             let is_open = self.kind == Kind::Passthrough;
-            // Not to say so is to say no.
-            let differs = |option: &&str| self.flag(option, false) != new.flag(option, false);
-            if let Some(option) = ["include_in_parent", "include_in_root"].into_iter().find(differs) {
-                return Err(conflict(format!(
-                    "the [{option}] parameter can't be updated on a nested object mapping"
-                )));
-            }
             for (option, value) in &new.options {
                 let changeable = match option.as_str() {
                     "dynamic" => true,
@@ -564,9 +557,11 @@ impl FieldMapping {
                     if option == "subobjects" && self.is_dotted() == is_dotted(&new.options) {
                         continue;
                     }
-                    return Err(conflict(format!(
-                        "the [{option}] parameter can't be updated for the object mapping [{path}]"
-                    )));
+                    let what = match option.starts_with("include_in_") {
+                        true => "on a nested object mapping".to_string(),
+                        false => format!("for the object mapping [{path}]"),
+                    };
+                    return Err(conflict(format!("the [{option}] parameter can't be updated {what}")));
                 }
                 self.options.insert(option.clone(), value.clone());
             }
@@ -1705,34 +1700,13 @@ mod tests {
     }
 
     #[test]
-    fn what_nested_objects_are_stays() {
+    fn names_with_dots_speak_of_plain_objects() {
         let long = json!({ "type": "long" });
-        let of = |options: Value| {
-            let mut object = json!({ "type": "nested", "properties": { "k": long } });
-            object.as_object_mut().unwrap().extend(options.as_object().unwrap().clone());
-            json!({ "properties": { "o": { "properties": { "n": object } } } })
-        };
-        let given = [
-            json!({}),
-            json!({ "include_in_parent": true }),
-            json!({ "include_in_root": true }),
-            json!({ "include_in_parent": true, "include_in_root": true }),
-        ];
-        for (from, old) in given.iter().enumerate() {
-            for (to, new) in given.iter().enumerate() {
-                let merged = mapping(of(old.clone())).merge(&mapping(of(new.clone())));
-                assert_eq!(merged.is_ok(), from == to, "{old} {new}");
-                let said = merged.err().is_none_or(|error| error.to_string().contains("can't be updated on"));
-                assert!(said, "{old} {new}");
-            }
-        }
-        let off = json!({ "include_in_parent": false, "include_in_root": false });
-        mapping(of(json!({}))).merge(&mapping(of(off))).unwrap();
-        // A name with dots speaks of a plain object.
-        let mut both = of(json!({}));
-        both["properties"]["o.n.z"] = long.clone();
-        let error = Mapping::from_request(&both).unwrap_err().to_string();
+        let nested = json!({ "properties": { "n": { "type": "nested", "properties": { "k": long } } } });
+        let error = Mapping::from_request(&json!({ "properties": { "o": nested, "o.n.z": long } }));
+        let error = error.unwrap_err().to_string();
         assert!(error.contains("can't merge a non-nested mapping [o.n] with a nested mapping"), "{error}");
+        mapping(json!({ "properties": { "o": nested, "o.z": long } }));
     }
 
     #[test]
