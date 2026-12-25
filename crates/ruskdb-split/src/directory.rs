@@ -181,16 +181,33 @@ impl SplitDirectory {
 /// many fields already.
 fn widen(meta: &[u8], schema: &Schema) -> Result<Option<Vec<u8>>> {
     let mut meta: serde_json::Value = serde_json::from_slice(meta).map_err(crate::index_err)?;
-    if num_fields(&meta) >= schema.num_fields() {
+    let schema = serde_json::to_value(schema).map_err(crate::index_err)?;
+    same_fields(&meta["schema"], &schema)?;
+    if fields(&meta["schema"]).len() >= fields(&schema).len() {
         return Ok(None);
     }
-    meta["schema"] = serde_json::to_value(schema).map_err(crate::index_err)?;
+    meta["schema"] = schema;
     serde_json::to_vec(&meta).map(Some).map_err(crate::index_err)
 }
 
-/// How many fields the index of a `meta.json` has.
-pub(crate) fn num_fields(meta: &serde_json::Value) -> usize {
-    meta["schema"].as_array().map_or(0, Vec::len)
+/// The fields of a schema written as JSON.
+pub(crate) fn fields(schema: &serde_json::Value) -> &[serde_json::Value] {
+    schema.as_array().map_or(&[], Vec::as_slice)
+}
+
+/// Fields are known by their number. If those of two schemas do not agree,
+/// as far as both have them, one finds the values of another field or none:
+/// better an error than a wrong answer.
+pub(crate) fn same_fields(one: &serde_json::Value, other: &serde_json::Value) -> Result<()> {
+    for (at, (a, b)) in fields(one).iter().zip(fields(other)).enumerate() {
+        if a["name"] != b["name"] || a["type"] != b["type"] {
+            return Err(crate::index_err(format!(
+                "the split was written for another mapping: its field {at} is {} of type {}, not {} of type {}",
+                a["name"], a["type"], b["name"], b["type"]
+            )));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug)]

@@ -289,7 +289,6 @@ impl SearchService {
         if everything && request.size == 0 && aggs.is_none() {
             found.stats.splits_pruned = stats.splits_total;
             found.total = manifest.num_docs();
-            found.cut_short = limits.first.is_some_and(|first| first < found.total);
             return Ok(Outcome::Gathered(Box::new(found)));
         }
         // Per-term counts over everything come from the term dictionaries.
@@ -383,12 +382,14 @@ impl SearchService {
                 tokenizers: ctx.builder.tokenizers().clone(),
                 count,
                 counted: Default::default(),
-                count_limit: request.track_total.limit(),
+                // Where there is a limit, splits may be searched in vain.
+                count_limit: request.track_total.limit().filter(|_| request.terminate_after.is_none()),
             },
         });
         let first_come = known_total.is_some() && whole_order(&ranking) && search.request.collapse.is_none();
         let leaves: Vec<Leaf> = match time_sorted {
             Some(order) => order.search(&search, splits, top_k).await?,
+            None if request.terminate_after.is_some() => search_first(&search, splits).await?,
             None if first_come => search_in_place(&search, splits, top_k).await?,
             None => {
                 futures::stream::iter(splits)
@@ -485,6 +486,11 @@ struct SplitSearch {
 
 impl SplitSearch {
     async fn run(self: Arc<Self>, placed: Placed) -> Result<Leaf> {
+        self.run_first(placed, None).await
+    }
+
+    /// Searches a split of which only so many matches count, the first ones.
+    async fn run_first(self: Arc<Self>, placed: Placed, first: Option<u64>) -> Result<Leaf> {
         let Placed { number, split, places } = placed;
         let is_late = || self.deadline.is_some_and(|deadline| Instant::now() >= deadline);
         if is_late() {
@@ -497,7 +503,7 @@ impl SplitSearch {
             CountPlan::TermSum { field, .. } => split.is_single_valued(field),
             _ => false,
         };
-        let known = Known { base: places.start, single_valued };
+        let known = Known { base: places.start, single_valued, first };
         let kept = self.whole_aggs.as_ref().map(|aggs| (split.view(), aggs.clone()));
         if let Some(key) = &kept
             && let Some(aggs) = inner.whole_aggs.get(key)
@@ -624,6 +630,37 @@ impl TimeOrder {
 /// Whether hits are wanted in the order in which documents are held.
 fn whole_order(ranking: &Ranking) -> bool {
     matches!(&ranking.keys[..], [Key { by: By::Place(_), descending: false, .. }]) && !ranking.scores()
+}
+
+/// Searches one split after the other until as many matches have been found
+/// as count, and one more.
+async fn search_first(search: &Arc<SplitSearch>, splits: Vec<Placed>) -> Result<Vec<Leaf>> {
+    let mut left = search.request.limits.first.unwrap_or(u64::MAX);
+    let mut leaves: Vec<Leaf> = Vec::new();
+    let mut wave = 1;
+    let mut splits = splits.into_iter();
+    loop {
+        let batch: Vec<Placed> = splits.by_ref().take(wave).collect();
+        if batch.is_empty() {
+            return Ok(leaves);
+        }
+        wave = (wave * 2).min(search.service.inner.config.split_concurrency.max(1));
+        let run = batch.iter().map(|placed| search.clone().run_first(placed.clone(), Some(left)));
+        for (placed, leaf) in batch.iter().zip(futures::future::try_join_all(run).await?) {
+            let taken = leaf.found.as_ref().map_or(0, |(_, found)| found.taken);
+            // Those before it have left it fewer than it was told.
+            let leaf = match taken > left {
+                true => search.clone().run_first(placed.clone(), Some(left)).await?,
+                false => leaf,
+            };
+            left = left.saturating_sub(taken);
+            let cut_short = leaf.found.as_ref().is_some_and(|(_, found)| found.cut_short);
+            leaves.push(leaf);
+            if cut_short {
+                return Ok(leaves);
+            }
+        }
+    }
 }
 
 /// Searches one split after the other until there are enough hits.
