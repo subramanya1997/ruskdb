@@ -31,7 +31,7 @@ use tokio::sync::OnceCell;
 use crate::leaf::SplitStats;
 use crate::query::{QueryBuilder, changes_with_time};
 use crate::ranking::SortValue;
-use crate::request::{SearchRequest, SourceFilter, TrackTotal};
+use crate::request::{SearchRequest, SourceFilter, StoredFields, TrackTotal};
 use crate::response::{Hit, SearchResponse};
 use crate::restrict::IdHashes;
 use crate::suggest::Vocabulary;
@@ -513,6 +513,19 @@ impl SearchService {
         source: Option<Option<SourceFilter>>,
         max_staleness: Duration,
     ) -> Result<HashMap<String, Hit>> {
+        self.documents_with(index, ids, source, Vec::new(), max_staleness).await
+    }
+
+    /// Like [`documents`](Self::documents), with the values of the `stored`
+    /// fields.
+    pub async fn documents_with(
+        &self,
+        index: &str,
+        ids: Vec<String>,
+        source: Option<Option<SourceFilter>>,
+        stored: Vec<String>,
+        max_staleness: Duration,
+    ) -> Result<HashMap<String, Hit>> {
         // This is what makes searching it see the latest. It also knows no
         // index of a name that searching would take for a pattern.
         let manifest = self.inner.metastore.manifest(index, max_staleness).await?;
@@ -526,7 +539,10 @@ impl SearchService {
             size: ids.len(),
             query: Some(serde_json::json!({ "ids": { "values": ids } })),
             include_source: source.is_some(),
+            source_asked: source.is_some(),
             source_filter: source.flatten(),
+            stored_fields: (!stored.is_empty())
+                .then_some(StoredFields::Named { source: false, names: stored }),
             about: true,
             ..Default::default()
         };

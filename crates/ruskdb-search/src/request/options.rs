@@ -338,12 +338,12 @@ pub(super) fn indices_boost(value: &Value) -> Result<Vec<(String, f32)>> {
     Ok(boosts)
 }
 
-/// Which stored fields to return. None are stored but the source, so all
-/// that matters is whether that or anything else is wanted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Which stored fields to return.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StoredFields {
-    /// Fields were named; the source is left out unless it is one of them.
-    Named { source: bool },
+    /// These, by names or patterns. The source is left out unless it is one
+    /// of them.
+    Named { source: bool, names: Vec<String> },
     /// `_none_`: not even the id.
     None,
 }
@@ -356,7 +356,8 @@ impl StoredFields {
                 _ => Err(Error::invalid("cannot combine _none_ with other fields")),
             };
         }
-        Ok(Self::Named { source: names.iter().any(|name| name == "_source") })
+        let (source, names): (Vec<_>, Vec<_>) = names.iter().cloned().partition(|name| name == "_source");
+        Ok(Self::Named { source: !source.is_empty(), names })
     }
 }
 

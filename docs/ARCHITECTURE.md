@@ -432,6 +432,11 @@ the source, because an answer without it would look as if the document lacked
 those fields. `fields` and `highlight`, which read the source, find nothing.
 Where a part was left out, an update starts from the part that is there.
 
+Fields with `store: true` do not depend on it. Usually their values are taken
+from the source, so that asking for `store` costs nothing. Only an index that
+leaves out some of the source holds them a second time, as JSON next to it,
+which `stored_fields` and `highlight` then read.
+
 `synthetic` is refused until it is done. `_source.mode` in a mapping has no
 effect but a warning, as in Elasticsearch 9.
 

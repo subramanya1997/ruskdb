@@ -331,7 +331,7 @@ impl SearchRequest {
     pub fn returns_source(&self) -> bool {
         match self.stored_fields {
             None => self.include_source,
-            Some(StoredFields::Named { source: true }) => true,
+            Some(StoredFields::Named { source: true, .. }) => true,
             _ => self.source_asked && self.include_source,
         }
     }

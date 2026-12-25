@@ -3,8 +3,30 @@
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
 
+use ruskdb_split::MappedField;
 use serde_json::Value;
 use serde_json::value::RawValue;
+
+/// What is stored of a document.
+pub(crate) struct Held<'a> {
+    /// Without any field if the source is not kept.
+    pub source: Document<'a>,
+    /// Values the source may not have.
+    apart: Document<'a>,
+}
+
+impl<'a> Held<'a> {
+    pub fn new(source: Option<&'a str>, apart: Option<&'a str>) -> Self {
+        let read = |raw: Option<&'a str>| Document::new(raw.unwrap_or("{}"));
+        Self { source: read(source), apart: read(apart) }
+    }
+
+    /// The values that are held apart for a field, if there are any.
+    pub fn stored(&self, field: &MappedField) -> Option<Vec<&Value>> {
+        let there = field.stored && self.apart.fields.contains_key(&field.stored_as);
+        there.then(|| self.apart.values(&field.stored_as))
+    }
+}
 
 /// A document by its top-level fields. A product is mostly long text that
 /// is searched but not shown, and parsing it all costs more than finding it.

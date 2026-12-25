@@ -155,3 +155,75 @@ async fn modes_are_followed_or_refused() {
     assert_eq!(api.ok("GET", "/j/_doc/1", "").await["_source"], json!({ "a": 1 }));
     assert_eq!(api.ok("GET", "/j/_mapping", "").await["j"]["mappings"].get("_source"), None);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stored_fields_do_not_need_a_source() {
+    let api = Api::new();
+    let fields = json!({
+        "k": { "type": "keyword", "store": true, "null_value": "N", "ignore_above": 4 },
+        "l": { "type": "long", "store": true },
+        "u": { "type": "unsigned_long", "store": true },
+        "o": { "properties": { "x": { "type": "date", "format": "yyyy", "store": true } } },
+        // Both are in the index only once.
+        "t": { "type": "text", "fields": { "r": { "type": "text", "store": true } } },
+        "m": { "type": "keyword", "copy_to": "k" },
+        "n": { "type": "keyword" },
+    });
+    let doc = json!({
+        "k": ["b", "a", "b", null, "toolong"], "l": ["5", 3.7], "u": 7, "o": { "x": 2020 },
+        "t": ["some words", "more"], "m": "cc", "n": "n",
+    });
+    let k = json!(["b", "a", "b", "N", "cc"]);
+    let all = json!({ "k": k, "l": [5, 3], "u": ["7"], "o.x": ["2020"], "t.r": ["some words", "more"] });
+    for (index, source, kept) in [
+        ("whole", json!({}), Some(doc.clone())),
+        ("part", json!({ "includes": ["n"] }), Some(json!({ "n": "n" }))),
+        ("none", json!({ "enabled": false }), None),
+    ] {
+        api.ok(
+            "PUT",
+            &format!("/{index}"),
+            json!({ "mappings": { "_source": source, "properties": fields } }),
+        )
+        .await;
+        api.ok("PUT", &format!("/{index}/_doc/1?refresh=true"), &doc).await;
+        let hit = async |search: Value| {
+            let found = api.ok("POST", &format!("/{index}/_search"), search).await;
+            found["hits"]["hits"][0].clone()
+        };
+        let found = hit(json!({ "stored_fields": ["*"] })).await;
+        assert_eq!((&found["fields"], found.get("_source")), (&all, None), "{index}");
+        let found = hit(json!({ "stored_fields": ["o.*", "n", "nope"], "_source": true })).await;
+        assert_eq!((&found["fields"], found.get("_source")), (&json!({ "o.x": ["2020"] }), kept.as_ref()));
+        let twice = json!({ "stored_fields": ["k", "l"], "docvalue_fields": ["k"], "fields": ["l"] });
+        let column = ["N", "a", "b", "cc"].map(Value::from);
+        let both: Vec<Value> = k.as_array().unwrap().iter().cloned().chain(column).collect();
+        assert_eq!(hit(twice).await["fields"]["k"], Value::from(both), "{index}");
+        let marked =
+            json!({ "query": { "match": { "t.r": "words" } }, "highlight": { "fields": { "t.r": {} } } });
+        assert_eq!(hit(marked).await["highlight"], json!({ "t.r": ["some <em>words</em>"] }), "{index}");
+
+        let found = api.ok("GET", &format!("/{index}/_doc/1?stored_fields=k,n,*"), "").await;
+        assert_eq!((&found["fields"], found.get("_source")), (&json!({ "k": k }), None), "{index}");
+        let docs = json!({ "docs": [
+            { "_id": "1", "stored_fields": "k" }, { "_id": "1", "stored_fields": ["u"] }, { "_id": "1" },
+        ] });
+        let found = api.ok("POST", &format!("/{index}/_mget"), docs).await;
+        let told =
+            |n: usize| (found["docs"][n].get("fields").cloned(), found["docs"][n].get("_source").cloned());
+        assert_eq!(told(0), (Some(json!({ "k": k })), None));
+        assert_eq!(told(1), (Some(json!({ "u": ["7"] })), None));
+        assert_eq!(told(2), (None, kept));
+    }
+    // By-query operations need all that there was, or what is kept of it.
+    for (path, body) in [
+        ("/none/_update_by_query", json!({})),
+        ("/_reindex", json!({ "source": { "index": "none" }, "dest": { "index": "other" } })),
+    ] {
+        let (status, why) = api.refused("POST", path, body).await;
+        assert_eq!((status, why.as_str()), (400, "[none][1] didn't store _source"));
+    }
+    let copy = json!({ "source": { "index": "part" }, "dest": { "index": "other" } });
+    assert_eq!(api.ok("POST", "/_reindex?refresh=true", copy).await["created"], 1);
+    assert_eq!(api.ok("GET", "/other/_doc/1", "").await["_source"], json!({ "n": "n" }));
+}

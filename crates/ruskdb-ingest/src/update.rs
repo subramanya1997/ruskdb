@@ -20,7 +20,6 @@ use futures::StreamExt;
 use parking_lot::Mutex;
 use ruskdb_common::{Error, Mapping, Problem, Result};
 use ruskdb_split::{Built, DocMapper, DocNumbers, Names, NewFields, ROUTING_FIELD, read_error};
-use tantivy::schema::Value as _;
 use tantivy::{DocAddress, TantivyDocument};
 use tokio::sync::{Semaphore, oneshot};
 
@@ -470,8 +469,7 @@ impl Worker {
         if read {
             let address = DocAddress::new(ordinal as u32, place.doc);
             let doc: TantivyDocument = searcher.doc(address).map_err(read_error)?;
-            let source = doc.get_first(self.mapper.source_field()).and_then(|v| v.as_str());
-            now.raw = source.map(|source| source.to_owned().into());
+            now.raw = self.mapper.source_of(&doc).map(|source| source.to_owned().into());
         }
         if read || self.mapper.routing().matters() {
             now.routing = Names::open(segment, ROUTING_FIELD)?.of(place.doc)?.pop();

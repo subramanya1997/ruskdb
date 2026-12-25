@@ -105,7 +105,14 @@ struct Draft<'a> {
     brought: usize,
     /// Objects seen in lists.
     listed_objects: u64,
+    /// Values to be held apart from the source, by field.
+    apart: Map<String, Value>,
+    apart_bytes: usize,
 }
+
+/// Bytes of the values of a document that are held apart. A long text can be
+/// copied to many fields.
+const MOST_APART: usize = 100 << 20;
 
 /// The objects in a list and in lists within it, and `everywhere` in what
 /// those hold.
@@ -230,7 +237,11 @@ impl DocMapper {
             }
         }
         draft.doc.add_text(self.id_field(), id);
-        if let Some(source) = self.kept_source().apply(raw.into())? {
+        let source = self.kept_source().apply(raw.into())?;
+        if !draft.apart.is_empty() {
+            draft.doc.add_text(self.source_field(), source.unwrap_or_default());
+            draft.doc.add_text(self.source_field(), Value::Object(draft.apart).to_string());
+        } else if let Some(source) = source {
             draft.doc.add_text(self.source_field(), source);
         }
         for (field, count) in self.fields.iter().zip(&draft.counts) {
@@ -264,6 +275,8 @@ impl DocMapper {
             missing: NewFields::new(),
             brought: 0,
             listed_objects: 0,
+            apart: Map::new(),
+            apart_bytes: 0,
         };
         if self.tree.exact
             && let Some(name) = object.keys().find(|key| METADATA.contains(&key.as_str()))
@@ -438,6 +451,27 @@ impl DocMapper {
 
     /// Adds one value to one field.
     fn add<'a>(&'a self, number: usize, value: &Value, draft: &mut Draft<'a>) -> Result<()> {
+        let before = draft.counts[number];
+        self.index(number, value, draft)?;
+        let field = &self.fields[number];
+        if !field.held_apart || draft.counts[number] == before {
+            return Ok(());
+        }
+        draft.apart_bytes += value.as_str().map_or(size_of::<Value>(), str::len);
+        if draft.apart_bytes > MOST_APART {
+            let most = MOST_APART >> 20;
+            let reason = format!("the values of stored fields must not exceed {most} MiB in a document");
+            return Err(Problem::bad("document_parsing_exception", reason).into());
+        }
+        if let Value::Array(values) =
+            draft.apart.entry(field.name.as_str()).or_insert_with(|| Value::Array(Vec::new()))
+        {
+            values.push(value.clone());
+        }
+        Ok(())
+    }
+
+    fn index<'a>(&'a self, number: usize, value: &Value, draft: &mut Draft<'a>) -> Result<()> {
         let mapped = &self.fields[number];
         let is_null = value.is_null();
         let value = match (value, &mapped.null_value) {
