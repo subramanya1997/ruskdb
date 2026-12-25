@@ -66,11 +66,11 @@ pub struct IndexConfig {
     /// `analysis` is not among them.
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub settings: Map<String, Value>,
-    /// Other names of the index, with their options.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub aliases: BTreeMap<String, Value>,
     #[serde(default)]
     pub created_at_ms: u64,
+    /// Neither read nor written until it is opened again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub closed: bool,
 }
 
 /// The format given to new indexes.
@@ -126,6 +126,20 @@ impl IndexConfig {
         let new: Vec<String> = self.mapping.leaves().into_iter().map(|leaf| leaf.path).collect();
         let new: Vec<String> = new.into_iter().filter(|path| !known.contains(path.as_str())).collect();
         self.field_order.extend(new);
+    }
+
+    /// Whether a setting that is on or off is on.
+    pub fn is_set(&self, setting: &str) -> bool {
+        match self.settings.get(setting) {
+            Some(Value::String(value)) => value == "true",
+            Some(value) => value == &Value::Bool(true),
+            None => false,
+        }
+    }
+
+    /// Whether patterns pass it over.
+    pub fn is_hidden(&self) -> bool {
+        self.is_set("hidden")
     }
 
     pub fn max_fields(&self) -> u64 {

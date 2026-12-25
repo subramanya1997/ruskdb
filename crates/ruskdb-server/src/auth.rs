@@ -165,12 +165,16 @@ pub fn required_role(method: &Method, path: &str) -> Option<Role> {
     if path.starts_with("/_ruskdb/keys") || path.starts_with("/_ruskdb/cache/") {
         return Some(Role::Admin);
     }
+    let reading_or = |other| match *method {
+        Method::GET | Method::HEAD => Role::Read,
+        _ => other,
+    };
     // `/{index}/_doc/{id}`, where the id may look like anything.
     match path.split('/').nth(2) {
-        Some("_doc" | "_source") if matches!(*method, Method::GET | Method::HEAD) => {
-            return Some(Role::Read);
-        }
-        Some("_doc" | "_source" | "_create" | "_update") => return Some(Role::Write),
+        Some("_doc" | "_source") => return Some(reading_or(Role::Write)),
+        Some("_create" | "_update") => return Some(Role::Write),
+        // Likewise what comes after these is a name.
+        Some("_alias" | "_aliases") => return Some(reading_or(Role::Admin)),
         _ => {}
     }
     let last = path.rsplit('/').next().unwrap_or("");
@@ -282,6 +286,9 @@ mod tests {
             (Method::GET, "/_mget"),
             (Method::POST, "/_mget"),
             (Method::POST, "/logs/_mget"),
+            (Method::GET, "/_alias"),
+            (Method::GET, "/logs/_alias/a"),
+            (Method::HEAD, "/_alias/a"),
         ] {
             assert_eq!(role(method.clone(), path), Some(Role::Read), "{method} {path}");
         }
@@ -315,6 +322,10 @@ mod tests {
             (Method::POST, "/_ruskdb/keys"),
             (Method::DELETE, "/_ruskdb/keys/abc"),
             (Method::POST, "/logs/_unknown"),
+            (Method::POST, "/_aliases"),
+            (Method::PUT, "/logs/_alias/a"),
+            (Method::PUT, "/logs/_alias/_search"),
+            (Method::DELETE, "/logs/_aliases/_bulk"),
         ] {
             assert_eq!(role(method.clone(), path), Some(Role::Admin), "{method} {path}");
         }

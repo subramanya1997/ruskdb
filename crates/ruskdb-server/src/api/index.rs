@@ -1,14 +1,18 @@
 //! Index management endpoints.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
+use std::time::Duration;
 
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use ruskdb_common::{CURRENT_FORMAT, Error, IndexConfig, Mapping, Problem};
-use ruskdb_metastore::Manifest;
+use ruskdb_metastore::names::{aliases_of, date_name};
+use ruskdb_metastore::{Access, Expand, Manifest, now_ms};
 use serde_json::{Map, Value, json};
 
+use super::aliases::read_aliases;
+use super::options::{Params, expand, flag, refuse_patterns};
 use super::{ApiResult, json_body, settings};
 use crate::Node;
 
@@ -19,42 +23,39 @@ pub(super) async fn create_index(
     body: Bytes,
 ) -> ApiResult {
     let body = json_body(&body)?;
+    let index = date_name(&index, now_ms())?.into_owned();
     let mut config = IndexConfig { format: CURRENT_FORMAT, name: index.clone(), ..Default::default() };
+    let mut aliases = BTreeMap::new();
     for (key, value) in body.as_object().into_iter().flatten() {
         match key.as_str() {
             "mappings" => config.mapping = Mapping::from_request(value)?,
             "settings" => settings::apply(&mut config, value)?,
-            "aliases" if value.as_object().is_none_or(|aliases| aliases.is_empty()) => {}
-            "aliases" => return Err(Error::invalid("[aliases] are not supported yet").into()),
+            "aliases" => aliases = read_aliases(value)?,
             other => {
                 let reason = format!("unknown key [{other}] for create index");
                 return Err(Error::from(Problem::bad("parse_exception", reason)).into());
             }
         }
     }
-    node.create_index(config).await?;
+    node.create_index_with(config, aliases).await?;
     Ok(Json(json!({ "acknowledged": true, "shards_acknowledged": true, "index": index })))
 }
 
 /// What `describe` says about each index that `expression` names.
-async fn for_each(node: &Node, expression: &str, describe: impl Fn(&Manifest) -> Value) -> ApiResult {
+async fn for_each(
+    node: &Node,
+    expression: &str,
+    params: &Params,
+    describe: impl Fn(&Manifest) -> Value,
+) -> ApiResult {
+    let expand = expand(params, Expand::INDEXES)?;
+    let staleness = node.config.search.manifest_staleness;
     let mut out = Map::new();
-    for name in node.search.resolve(expression).await? {
-        let manifest = match node.manifest(&name).await {
-            // Deleted since the names were listed.
-            Err(Error::NotFound(_)) if name != expression => continue,
-            manifest => manifest?,
-        };
-        out.insert(name, describe(&manifest));
+    for manifest in node.metastore.find(expression, &expand, staleness).await? {
+        manifest.check(Access::ReadMetadata)?;
+        out.insert(manifest.config.name.clone(), describe(&manifest));
     }
     Ok(Json(Value::Object(out)))
-}
-
-pub(super) type Params = HashMap<String, String>;
-
-/// Whether a parameter that is on or off is on. Naming it is enough.
-pub(super) fn flag(params: &Params, name: &str) -> bool {
-    params.get(name).is_some_and(|value| value != "false")
 }
 
 pub(super) async fn get_index(
@@ -63,24 +64,29 @@ pub(super) async fn get_index(
     Query(params): Query<Params>,
 ) -> ApiResult {
     let flat = flag(&params, "flat_settings");
+    let aliases = node.metastore.aliases(node.config.search.manifest_staleness).await?;
     let describe = |manifest: &Manifest| {
         json!({
-            "aliases": manifest.config.aliases,
+            "aliases": aliases_of(&aliases, manifest),
             "mappings": manifest.config.mapping,
             "settings": settings::describe(manifest, flat),
         })
     };
-    for_each(&node, &index, describe).await
+    for_each(&node, &index, &params, describe).await
 }
 
 /// `GET /{index}/_mapping`.
-pub(super) async fn get_mapping(State(node): State<Node>, Path(index): Path<String>) -> ApiResult {
-    for_each(&node, &index, |manifest| json!({ "mappings": manifest.config.mapping })).await
+pub(super) async fn get_mapping(
+    State(node): State<Node>,
+    Path(index): Path<String>,
+    Query(params): Query<Params>,
+) -> ApiResult {
+    for_each(&node, &index, &params, |manifest| json!({ "mappings": manifest.config.mapping })).await
 }
 
 /// `GET /_mapping`: of every index.
-pub(super) async fn get_mapping_all(state: State<Node>) -> ApiResult {
-    get_mapping(state, Path("_all".into())).await
+pub(super) async fn get_mapping_all(state: State<Node>, params: Query<Params>) -> ApiResult {
+    get_mapping(state, Path("_all".into()), params).await
 }
 
 /// `PUT /{index}/_mapping`: adds fields, and changes what may change.
@@ -105,7 +111,8 @@ pub(super) async fn get_settings(
     Query(params): Query<Params>,
 ) -> ApiResult {
     let flat = flag(&params, "flat_settings");
-    for_each(&node, &index, |manifest| json!({ "settings": settings::describe(manifest, flat) })).await
+    for_each(&node, &index, &params, |manifest| json!({ "settings": settings::describe(manifest, flat) }))
+        .await
 }
 
 /// `GET /_settings`: of every index.
@@ -116,24 +123,35 @@ pub(super) async fn get_settings_all(state: State<Node>, params: Query<Params>) 
 /// `_refresh` and `_flush`. There is nothing to do: what has been
 /// acknowledged is in the bucket and found by searches. Other nodes find it
 /// a moment later; this one is made to look now.
-pub(super) async fn refresh(State(node): State<Node>, Path(index): Path<String>) -> ApiResult {
-    let mut found = 0;
-    for name in node.search.resolve(&index).await? {
-        match node.metastore.refresh(&name).await {
-            Ok(_) => found += 1,
-            Err(Error::NotFound(_)) if name != index => {}
-            Err(error) => return Err(error.into()),
-        }
-    }
+pub(super) async fn refresh(
+    State(node): State<Node>,
+    Path(index): Path<String>,
+    Query(params): Query<Params>,
+) -> ApiResult {
+    let expand = expand(&params, Expand::DOCUMENTS)?;
+    let found = node.metastore.find(&index, &expand, Duration::ZERO).await?.len();
     Ok(Json(json!({ "_shards": { "total": found, "successful": found, "failed": 0 } })))
 }
 
-pub(super) async fn refresh_all(state: State<Node>) -> ApiResult {
-    refresh(state, Path("_all".into())).await
+pub(super) async fn refresh_all(state: State<Node>, params: Query<Params>) -> ApiResult {
+    refresh(state, Path("_all".into()), params).await
 }
 
-pub(super) async fn delete_index(State(node): State<Node>, Path(index): Path<String>) -> ApiResult {
-    node.delete_index(&index).await?;
+/// `DELETE /{index}`: one or several, each by its own name.
+pub(super) async fn delete_index(
+    State(node): State<Node>,
+    Path(index): Path<String>,
+    Query(params): Query<Params>,
+) -> ApiResult {
+    refuse_patterns(&index)?;
+    let exactly = Expand { allow_no_indices: true, ..Expand::EXACTLY };
+    let targets = node.metastore.resolve(&index, &expand(&params, exactly)?, Duration::ZERO).await?;
+    for target in targets {
+        match node.delete_index(&target.index).await {
+            Err(Error::NotFound(_)) if !target.named => {}
+            result => result?,
+        }
+    }
     Ok(Json(json!({ "acknowledged": true })))
 }
 

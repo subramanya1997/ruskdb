@@ -1,16 +1,18 @@
 //! The REST API: an Elasticsearch-compatible subset plus a few `/_ruskdb`
 //! endpoints for operations and benchmarking.
 
+mod aliases;
 mod bulk;
 mod documents;
 mod error;
 mod index;
 mod keys;
+mod options;
 mod search;
 mod settings;
 
 use axum::extract::DefaultBodyLimit;
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use ruskdb_common::{Error, Result};
 use serde_json::{Value, json};
@@ -64,6 +66,21 @@ pub fn router(node: Node) -> Router {
         .route("/{index}/_mapping", get(index::get_mapping).put(index::put_mapping).post(index::put_mapping))
         .route("/_settings", get(index::get_settings_all))
         .route("/{index}/_settings", get(index::get_settings))
+        .route("/_aliases", post(aliases::update_aliases))
+        .route("/_alias", get(aliases::get_all))
+        .route("/_alias/{name}", get(aliases::get_by_name))
+        .route("/{index}/_alias", get(aliases::get_of_index))
+        .route(
+            "/{index}/_alias/{name}",
+            get(aliases::get_of_index_by_name)
+                .put(aliases::put_alias)
+                .post(aliases::put_alias)
+                .delete(aliases::delete_alias),
+        )
+        .route(
+            "/{index}/_aliases/{name}",
+            put(aliases::put_alias).post(aliases::put_alias).delete(aliases::delete_alias),
+        )
         .route("/_refresh", get(index::refresh_all).post(index::refresh_all))
         .route("/{index}/_refresh", get(index::refresh).post(index::refresh))
         .route("/_flush", get(index::refresh_all).post(index::refresh_all))

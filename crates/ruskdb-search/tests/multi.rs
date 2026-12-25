@@ -57,6 +57,10 @@ async fn shop() -> TestCluster {
     cluster
 }
 
+async fn names(search: &ruskdb_search::SearchService, expression: &str) -> Vec<String> {
+    search.resolve(expression).await.unwrap().into_iter().map(|target| target.index).collect()
+}
+
 async fn hits(cluster: &TestCluster, indexes: &str, body: Value) -> Vec<(String, String)> {
     let response = cluster.search(indexes, body).await.unwrap().to_json(indexes);
     let hits = response["hits"]["hits"].as_array().unwrap();
@@ -242,7 +246,7 @@ async fn searches_whose_splits_are_gone_look_again() {
     // Deleted by another node.
     let (metastore, search) = trusting(&cluster);
     metastore.refresh("orders").await.unwrap();
-    assert_eq!(search.resolve("*").await.unwrap(), ["orders", "products"]);
+    assert_eq!(names(&search, "*").await, ["orders", "products"]);
     cluster.metastore.delete_index("orders").await.unwrap();
     assert_eq!(search.search("*", &query).await.unwrap().total, 3, "what is left of the pattern");
     let (metastore, search) = trusting(&cluster);
@@ -278,12 +282,11 @@ async fn a_list_finds_an_index_newer_than_the_listing() {
     let cluster = TestCluster::new();
     cluster.create_index(logs_config("orders")).await;
     let (_, search) = trusting(&cluster);
-    assert_eq!(search.resolve("*").await.unwrap(), ["orders"]);
+    assert_eq!(names(&search, "*").await, ["orders"]);
     cluster.create_index(logs_config("products")).await;
     cluster.ingest_docs("products", &[json!({ "_id": "1", "message": "hello" })]).await.unwrap();
     assert_eq!(search.count("orders,products", None).await.unwrap(), 1);
-    assert_eq!(search.resolve("products,-orders").await.unwrap(), ["products"]);
-    for missing in ["orders,nothing", "orders,-nothing"] {
-        assert!(matches!(search.resolve(missing).await, Err(Error::NotFound(_))), "{missing}");
-    }
+    assert_eq!(names(&search, "products,-orders").await, ["products"]);
+    assert_eq!(names(&search, "orders,-nothing").await, ["orders"]);
+    assert!(matches!(search.resolve("orders,nothing").await, Err(Error::NotFound(_))));
 }

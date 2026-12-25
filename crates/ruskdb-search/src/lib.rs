@@ -16,4 +16,4 @@ mod words;
 pub use highlight::HighlightSpec;
 pub use query::{QueryBuilder, time_bounds};
 pub use request::{Hit, SearchRequest, SearchResponse, SearchStats, SortSpec, SourceFilter, TrackTotal};
-pub use service::{SearchConfig, SearchService, SuggestResponse};
+pub use service::{Scope, SearchConfig, SearchService, SuggestResponse};

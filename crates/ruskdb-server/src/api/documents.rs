@@ -18,6 +18,7 @@ use serde_json::Value;
 use serde_json::value::RawValue;
 
 use super::error::{classify, describe, error_body};
+use super::options::strict_flag;
 use super::search::MAX_MSEARCH;
 use super::{ApiError, ApiResult};
 use crate::Node;
@@ -168,10 +169,19 @@ impl<'a> Document<'a> {
     }
 }
 
-async fn read(node: &Node, index: &str, id: &str, params: &Params, source: Source) -> ApiResult<Option<Hit>> {
+/// The index a name stands for, and the document in it.
+async fn read(
+    node: &Node,
+    index: &str,
+    id: &str,
+    params: &Params,
+    source: Source,
+) -> ApiResult<(String, Option<Hit>)> {
     let max_staleness = max_staleness(node, params)?;
+    let index = node.metastore.index_to_read(index, node.config.search.manifest_staleness).await?;
     let ids = vec![id.to_string()];
-    Ok(node.search.documents(index, ids, source.filter(), max_staleness).await?.remove(id))
+    let hit = node.search.documents(&index, ids, source.filter(), max_staleness).await?.remove(id);
+    Ok((index.into_owned(), hit))
 }
 
 /// `GET /{index}/_doc/{id}`.
@@ -181,7 +191,7 @@ pub(super) async fn get(
     Query(params): Query<Params>,
 ) -> ApiResult<Response> {
     let source = Source::from_params(&params).unwrap_or_default();
-    let hit = read(&node, &index, &id, &params, source).await?;
+    let (index, hit) = read(&node, &index, &id, &params, source).await?;
     let status = if hit.is_some() { StatusCode::OK } else { StatusCode::NOT_FOUND };
     Ok((status, Json(Document::new(&index, &id, hit.as_ref()))).into_response())
 }
@@ -196,7 +206,8 @@ pub(super) async fn get_source(
     if !source.is_wanted() {
         return Err(ApiError(Error::invalid("[_source] cannot be [false] when it is all that is returned")));
     }
-    match read(&node, &index, &id, &params, source).await?.and_then(|hit| hit.source) {
+    let (index, hit) = read(&node, &index, &id, &params, source).await?;
+    match hit.and_then(|hit| hit.source) {
         Some(source) => Ok(Json(source).into_response()),
         None => {
             let reason = format!("Document not found [{index}]/[{id}]");
@@ -330,7 +341,9 @@ async fn get_many(node: &Node, index: Option<&str>, params: &Params, body: &[u8]
     let searches = lookups.into_iter().map(|Lookup { index, source, mut ids }| async move {
         ids.sort_unstable();
         ids.dedup();
-        node.search.documents(&index, ids, source.filter(), max_staleness).await
+        let index = node.metastore.index_to_read(&index, node.config.search.manifest_staleness).await?;
+        let hits = node.search.documents(&index, ids, source.filter(), max_staleness).await?;
+        Ok((index.into_owned(), hits))
     });
     let mut found = Vec::with_capacity(indexes.len());
     let mut searches = futures::stream::iter(searches).buffered(LOOKUPS_AT_ONCE);
@@ -348,7 +361,7 @@ async fn get_many(node: &Node, index: Option<&str>, params: &Params, body: &[u8]
         docs: Vec<Document<'a>>,
     }
     let docs = wanted.iter().map(|(lookup, id)| match &found[*lookup] {
-        Ok(hits) => Document::new(&indexes[*lookup], id, hits.get(id)),
+        Ok((index, hits)) => Document::new(index, id, hits.get(id)),
         Err(error) => {
             let error = Some(error_body(error));
             Document { index: &indexes[*lookup], id, found: None, source: None, error }
@@ -467,12 +480,14 @@ async fn write(
     node: &Node,
     may_create: MayCreate,
     index: String,
+    params: &Params,
     input: DocInput,
     source: &Source,
 ) -> ApiResult<Response> {
     if let Some(id) = &input.id {
         check_id(id)?;
     }
+    let index = node.index_to_write(&index, strict_flag(params, "require_alias")?.unwrap_or(false)).await?;
     let mut items = node.write(&index, vec![input], may_create.0).await?;
     let item = items.pop().ok_or_else(|| Error::internal("ingest returned no result"))?;
     let (status, written) = Written::new(index, item, source)?;
@@ -482,14 +497,14 @@ async fn write(
 async fn index_one(
     node: &Node,
     may_create: MayCreate,
-    index: String,
-    id: Option<String>,
+    (index, id): (String, Option<String>),
+    params: &Params,
     create: bool,
     body: Bytes,
 ) -> ApiResult<Response> {
     let raw = String::from_utf8(body.to_vec()).map_err(|_| Error::invalid("document is not UTF-8"))?;
     let action = if create { Action::Create } else { Action::Index };
-    write(node, may_create, index, DocInput { id, raw, action }, &Source::Nothing).await
+    write(node, may_create, index, params, DocInput { id, raw, action }, &Source::Nothing).await
 }
 
 pub(super) async fn index(
@@ -501,7 +516,7 @@ pub(super) async fn index(
 ) -> ApiResult<Response> {
     // Without an id every document is new, so creating is all it can do.
     let create = wants_create(|name| params.get(name).cloned())?;
-    index_one(&node, may_create, index, None, create, body).await
+    index_one(&node, may_create, (index, None), &params, create, body).await
 }
 
 pub(super) async fn index_with_id(
@@ -512,7 +527,7 @@ pub(super) async fn index_with_id(
     body: Bytes,
 ) -> ApiResult<Response> {
     let create = wants_create(|name| params.get(name).cloned())?;
-    index_one(&node, may_create, index, Some(id), create, body).await
+    index_one(&node, may_create, (index, Some(id)), &params, create, body).await
 }
 
 /// `PUT /{index}/_create/{id}`: only if there is no document with this id.
@@ -524,7 +539,7 @@ pub(super) async fn create(
     body: Bytes,
 ) -> ApiResult<Response> {
     wants_create(|name| params.get(name).cloned())?;
-    index_one(&node, may_create, index, Some(id), true, body).await
+    index_one(&node, may_create, (index, Some(id)), &params, true, body).await
 }
 
 /// `DELETE /{index}/_doc/{id}`.
@@ -536,7 +551,7 @@ pub(super) async fn delete(
 ) -> ApiResult<Response> {
     refuse_versions(|name| params.get(name).cloned())?;
     let input = DocInput { id: Some(id), action: Action::Delete, ..Default::default() };
-    write(&node, may_create, index, input, &Source::Nothing).await
+    write(&node, may_create, index, &params, input, &Source::Nothing).await
 }
 
 /// `POST /{index}/_update/{id}`.
@@ -550,7 +565,7 @@ pub(super) async fn update(
     refuse_versions(|name| params.get(name).cloned())?;
     let body = std::str::from_utf8(&body).map_err(|_| Error::invalid("update is not UTF-8"))?;
     let (input, source) = parse_update(id, body, Source::from_params(&params))?;
-    write(&node, may_create, index, input, &source).await
+    write(&node, may_create, index, &params, input, &source).await
 }
 
 const UPDATE_OPTIONS: &[&str] = &["doc", "upsert", "doc_as_upsert", "detect_noop", "_source"];

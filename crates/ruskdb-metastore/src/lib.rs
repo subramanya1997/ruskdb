@@ -15,8 +15,12 @@
 //! otherwise search those documents and, on their next write, bring them
 //! back for good.
 //!
-//! What belongs to no single index is in the [`registry`].
+//! What belongs to no single index is in the [`registry`], such as their
+//! [`aliases`]. [`names`] finds out which indexes a request means.
 
+pub mod aliases;
+mod blocks;
+pub mod names;
 pub mod registry;
 
 use std::collections::HashMap;
@@ -30,6 +34,9 @@ use ruskdb_common::{Error, IndexConfig, Result, validate_index_name};
 use ruskdb_storage::{ObjectInfo, Storage};
 use serde::{Deserialize, Serialize};
 
+pub use aliases::{Alias, Aliases};
+pub use blocks::Access;
+pub use names::{Expand, Target};
 pub use registry::{Registry, Section};
 
 pub const MAX_COMMIT_ATTEMPTS: usize = 32;
@@ -258,6 +265,7 @@ pub struct Metastore {
     /// Lists of deleted documents, by id.
     deletes: moka::sync::Cache<String, Bytes>,
     registry: Registry,
+    listing: Arc<names::Listing>,
 }
 
 /// Memory for lists of deleted documents.
@@ -270,7 +278,7 @@ impl Metastore {
             .max_capacity(DELETES_CACHE_BYTES)
             .build();
         let registry = Registry::new(storage.clone());
-        Self { storage, cache: Arc::default(), deletes, registry }
+        Self { storage, cache: Arc::default(), deletes, registry, listing: Arc::default() }
     }
 
     /// What belongs to the whole cluster.
@@ -325,7 +333,9 @@ impl Metastore {
             cache.remove(&name);
         }
         drop(cache);
-        Ok(self.remember(manifest))
+        let manifest = self.remember(manifest);
+        self.names_changed();
+        Ok(manifest)
     }
 
     /// The manifest, at most `max_staleness` old. A node always sees its own
@@ -495,6 +505,7 @@ impl Metastore {
             Err(Error::Internal(reason)) => self.delete_unreadable(index, reason).await?,
             Err(e) => return Err(e),
         }
+        self.names_changed();
         // Written since the listing.
         if let Some(last) = last {
             let splits = last.splits.iter().map(|s| &s.id).chain(last.retired.iter().map(|r| &r.id));

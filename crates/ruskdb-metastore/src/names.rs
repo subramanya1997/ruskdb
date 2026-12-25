@@ -1,0 +1,848 @@
+//! Which indexes a request means: `logs`, `a,b`, `logs-*,-logs-old`, `_all`,
+//! an alias, `<logs-{now/d}>`.
+
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering::Relaxed;
+use std::time::{Duration, Instant};
+
+use parking_lot::Mutex;
+use ruskdb_common::{Error, Problem, Result};
+use ruskdb_dates::{DateError, DateFormat, TimeZone};
+use serde_json::{Value, json};
+
+use crate::aliases::{Alias, Aliases, Member};
+use crate::{Access, Manifest, Metastore, missing, now_ms};
+
+/// How long a listing of the indexes is used. It takes a request to the
+/// bucket, and patterns are common in searches.
+const LISTING_TTL: Duration = Duration::from_secs(5);
+
+/// Names and patterns one expression may consist of.
+const MAX_PARTS: usize = 1024;
+
+/// What patterns match, and what becomes of names that stand for nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Expand {
+    /// Patterns match open indexes.
+    pub open: bool,
+    /// Patterns match closed indexes.
+    pub closed: bool,
+    /// Patterns match hidden indexes and aliases.
+    pub hidden: bool,
+    /// Names of indexes that cannot be used are passed over.
+    pub ignore_unavailable: bool,
+    /// Patterns may match nothing.
+    pub allow_no_indices: bool,
+    /// Closed indexes cannot be used.
+    pub open_only: bool,
+    /// Aliases stand for their indexes. Otherwise patterns pass them over,
+    /// and to name one is an error.
+    pub aliases: bool,
+}
+
+impl Expand {
+    /// For what looks at documents.
+    pub const DOCUMENTS: Self = Self {
+        open: true,
+        closed: false,
+        hidden: false,
+        ignore_unavailable: false,
+        allow_no_indices: true,
+        open_only: true,
+        aliases: true,
+    };
+    /// For what looks at indexes themselves.
+    pub const INDEXES: Self = Self { open_only: false, ..Self::DOCUMENTS };
+    /// Whatever there is.
+    pub const EVERYTHING: Self = Self { closed: true, hidden: true, ..Self::INDEXES };
+    /// For changes that must not reach further than whoever makes them
+    /// thinks: every name has to be that of an index.
+    pub const EXACTLY: Self = Self { allow_no_indices: false, aliases: false, ..Self::INDEXES };
+}
+
+/// One of the indexes a request means.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Target {
+    pub index: String,
+    /// Only documents that match are meant: it was reached only through
+    /// aliases, and all of them have filters.
+    pub filter: Option<Arc<Value>>,
+    /// It was asked for by name, so if it cannot be used that is an error.
+    pub named: bool,
+}
+
+/// How an index was reached.
+#[derive(Default)]
+struct Reached<'a> {
+    whole: bool,
+    filters: Vec<&'a Value>,
+    named: bool,
+}
+
+impl<'a> Reached<'a> {
+    fn through(&mut self, alias: &'a Alias, named: bool) {
+        match &alias.filter {
+            None => self.whole = true,
+            Some(filter) if !self.filters.contains(&filter) => self.filters.push(filter),
+            Some(_) => {}
+        }
+        self.named |= named;
+    }
+
+    fn itself(&mut self, named: bool) {
+        self.whole = true;
+        self.named |= named;
+    }
+
+    fn filter(&self) -> Option<Arc<Value>> {
+        match self.filters.as_slice() {
+            _ if self.whole => None,
+            [] => None,
+            [filter] => Some(Arc::new((*filter).clone())),
+            several => Some(Arc::new(json!({ "bool": { "should": several } }))),
+        }
+    }
+}
+
+/// A map that remembers in which order things were put in.
+struct Ordered<T> {
+    places: HashMap<String, usize>,
+    entries: Vec<Option<(String, T)>>,
+}
+
+impl<T: Default> Ordered<T> {
+    fn new() -> Self {
+        Self { places: HashMap::new(), entries: Vec::new() }
+    }
+
+    fn entry(&mut self, name: &str) -> &mut T {
+        let place = match self.places.get(name) {
+            Some(place) => *place,
+            None => {
+                self.places.insert(name.to_string(), self.entries.len());
+                self.entries.push(Some((name.to_string(), T::default())));
+                self.entries.len() - 1
+            }
+        };
+        &mut self.entries[place].get_or_insert_with(|| (name.to_string(), T::default())).1
+    }
+
+    fn remove(&mut self, name: &str) {
+        if let Some(place) = self.places.remove(name) {
+            self.entries[place] = None;
+        }
+    }
+
+    fn into_iter(self) -> impl Iterator<Item = (String, T)> {
+        self.entries.into_iter().flatten()
+    }
+}
+
+/// The names of all indexes, as listed last.
+#[derive(Default)]
+pub(crate) struct Listing {
+    last: Mutex<Option<(Instant, Arc<Vec<String>>)>>,
+    /// How often names have come or gone through this node.
+    changes: AtomicU64,
+}
+
+impl Listing {
+    pub(crate) fn changed(&self) {
+        let mut last = self.last.lock();
+        self.changes.fetch_add(1, Relaxed);
+        *last = None;
+    }
+}
+
+/// True when `name` matches `pattern`, where `*` stands for any characters.
+pub fn matches(pattern: &str, name: &str) -> bool {
+    let mut parts = pattern.split('*');
+    let Some(mut rest) = name.strip_prefix(parts.next().unwrap_or("")) else { return false };
+    let parts: Vec<&str> = parts.collect();
+    for (i, part) in parts.iter().enumerate() {
+        if i + 1 == parts.len() {
+            return rest.ends_with(part);
+        }
+        match rest.find(part) {
+            Some(at) => rest = &rest[at + part.len()..],
+            None => return false,
+        }
+    }
+    rest.is_empty()
+}
+
+fn invalid_name(name: &str, why: &str) -> Error {
+    let reason = format!("Invalid index name [{name}], {why}");
+    Problem::bad("invalid_index_name_exception", reason).with("index_uuid", "_na_").with("index", name).into()
+}
+
+fn is_an_alias(name: &str) -> Error {
+    Error::invalid(format!(
+        "The provided expression [{name}] matches an alias, specify the corresponding concrete indices instead."
+    ))
+}
+
+impl Metastore {
+    /// Lists the indexes afresh for whoever needs them next. To be called
+    /// when there is reason to think that what was listed is wrong.
+    pub fn names_changed(&self) {
+        self.listing.changed();
+    }
+
+    /// The names of all indexes, at most a few seconds old.
+    pub async fn index_names(&self) -> Result<Arc<Vec<String>>> {
+        if let Some((listed, names)) = &*self.listing.last.lock()
+            && listed.elapsed() < LISTING_TTL
+        {
+            return Ok(names.clone());
+        }
+        let changes = self.listing.changes.load(Relaxed);
+        let names = Arc::new(self.list_indexes().await?);
+        let mut last = self.listing.last.lock();
+        // Not if a name came or went meanwhile: it may have been listed before.
+        if self.listing.changes.load(Relaxed) == changes {
+            *last = Some((Instant::now(), names.clone()));
+        }
+        Ok(names)
+    }
+
+    pub async fn aliases(&self, max_staleness: Duration) -> Result<Arc<Aliases>> {
+        self.registry().read(max_staleness).await
+    }
+
+    /// The indexes an expression means. One plain name that is no alias is
+    /// taken as it is, whether or not there is such an index; whoever looks
+    /// at it finds out. All else is looked up.
+    pub async fn resolve(
+        &self,
+        expression: &str,
+        expand: &Expand,
+        max_staleness: Duration,
+    ) -> Result<Vec<Target>> {
+        let aliases = self.aliases(max_staleness).await?;
+        let plain = !expression.contains([',', '*', '<']) && !expression.starts_with(['-', '_']);
+        if plain && !expression.is_empty() && aliases.members(expression).is_empty() {
+            let named = !expand.ignore_unavailable;
+            return Ok(vec![Target { index: expression.to_string(), filter: None, named }]);
+        }
+        self.expand(expression, expand, &aliases, max_staleness).await
+    }
+
+    async fn expand(
+        &self,
+        expression: &str,
+        expand: &Expand,
+        aliases: &Aliases,
+        max_staleness: Duration,
+    ) -> Result<Vec<Target>> {
+        let expression = if expression.is_empty() { "_all" } else { expression };
+        if expression.split(',').count() > MAX_PARTS {
+            return Err(Error::invalid(format!("more than {MAX_PARTS} names in one index expression")));
+        }
+        // Names as they were given, and the indexes that patterns matched.
+        let mut chosen: Ordered<Reached<'_>> = Ordered::new();
+        for part in expression.split(',') {
+            if part.is_empty() {
+                return Err(invalid_name("", "expression cannot be empty"));
+            }
+            let (exclude, part) = match part.strip_prefix('-') {
+                Some(part) => (true, part),
+                None => (false, part),
+            };
+            let name = date_name(part, now_ms())?;
+            let name = if expression == "_all" { Cow::Borrowed("*") } else { name };
+            if !name.contains('*') {
+                if exclude {
+                    chosen.remove(&name);
+                    continue;
+                }
+                if name.starts_with('_') {
+                    return Err(invalid_name(&name, "must not start with '_'."));
+                }
+                if !expand.aliases && !aliases.members(&name).is_empty() {
+                    // While one takes the place of an index there are both.
+                    match self.manifest(&name, max_staleness).await {
+                        Ok(_) => chosen.entry(&name).itself(true),
+                        Err(Error::NotFound(_)) if self.exists(&name, aliases, max_staleness).await? => {
+                            return Err(is_an_alias(&name));
+                        }
+                        Err(e) => return Err(e),
+                    }
+                    continue;
+                }
+                if self.exists(&name, aliases, max_staleness).await? {
+                    chosen.entry(&name).named = true;
+                } else if !expand.ignore_unavailable {
+                    return Err(missing(&name));
+                }
+                continue;
+            }
+            if !expand.open && !expand.closed {
+                match expand.ignore_unavailable {
+                    true => continue,
+                    false => return Err(missing(&name)),
+                }
+            }
+            let matching = self.matching(&name, expand, aliases, max_staleness).await?;
+            if matching.is_empty() && !expand.allow_no_indices {
+                return Err(missing(&name));
+            }
+            for (index, via) in matching {
+                match via {
+                    _ if exclude => chosen.remove(&index),
+                    None => chosen.entry(&index).itself(false),
+                    Some(alias) => chosen.entry(&index).through(alias, false),
+                }
+            }
+        }
+        // What was given by name may be an alias, and is still to be told
+        // apart.
+        let mut found: Ordered<Reached<'_>> = Ordered::new();
+        for (name, reached) in chosen.into_iter() {
+            let given = reached.named && expand.aliases;
+            let members = if given { aliases.members(&name) } else { &[] };
+            for member in members {
+                if self.is_live(member, max_staleness).await? {
+                    found.entry(&member.index).through(&member.alias, !expand.ignore_unavailable);
+                }
+            }
+            if members.is_empty() {
+                let entry = found.entry(&name);
+                entry.whole |= reached.whole || reached.named;
+                entry.filters.extend(reached.filters);
+                entry.named |= reached.named && !expand.ignore_unavailable;
+            }
+        }
+        let targets: Vec<Target> = found
+            .into_iter()
+            .map(|(index, reached)| Target { index, filter: reached.filter(), named: reached.named })
+            .collect();
+        if targets.is_empty() && !expand.allow_no_indices {
+            return Err(missing(expression));
+        }
+        Ok(targets)
+    }
+
+    async fn exists(&self, name: &str, aliases: &Aliases, max_staleness: Duration) -> Result<bool> {
+        for member in aliases.members(name) {
+            if self.is_live(member, max_staleness).await? {
+                return Ok(true);
+            }
+        }
+        match self.manifest(name, max_staleness).await {
+            // One that cannot be read exists all the same.
+            Ok(_) | Err(Error::Internal(_)) => Ok(true),
+            Err(Error::NotFound(_)) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Whether the index that was given an alias is still there.
+    async fn is_live(&self, member: &Member, max_staleness: Duration) -> Result<bool> {
+        match self.manifest(&member.index, max_staleness).await {
+            Ok(manifest) => Ok(manifest.uuid == member.uuid),
+            Err(Error::Internal(_)) => Ok(true),
+            Err(Error::NotFound(_)) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The indexes with a name, or an alias, that matches a pattern, and in
+    /// the latter case the alias.
+    async fn matching<'a>(
+        &self,
+        pattern: &str,
+        expand: &Expand,
+        aliases: &'a Aliases,
+        max_staleness: Duration,
+    ) -> Result<Vec<(String, Option<&'a Alias>)>> {
+        // A dot says that hidden ones are meant.
+        let shown = |name: &str, hidden: bool| {
+            !hidden || expand.hidden || (pattern.starts_with('.') && name.starts_with('.'))
+        };
+        let mut out = Vec::new();
+        for name in self.index_names().await?.iter().filter(|name| matches(pattern, name)) {
+            let (is_closed, hidden) = match self.manifest(name, max_staleness).await {
+                Ok(manifest) => (manifest.config.closed, manifest.config.is_hidden()),
+                // Whoever asked should hear about it.
+                Err(Error::Internal(_)) => (false, false),
+                // Deleted since the listing.
+                Err(Error::NotFound(_)) => continue,
+                Err(e) => return Err(e),
+            };
+            if (if is_closed { expand.closed } else { expand.open }) && shown(name, hidden) {
+                out.push((name.clone(), None));
+            }
+        }
+        if !expand.aliases {
+            return Ok(out);
+        }
+        for (name, members) in aliases.iter().filter(|(name, _)| matches(pattern, name)) {
+            for member in members {
+                if !shown(name, member.alias.is_hidden == Some(true)) {
+                    continue;
+                }
+                let is_closed = match self.manifest(&member.index, max_staleness).await {
+                    Ok(manifest) if manifest.uuid != member.uuid => continue,
+                    Ok(manifest) => manifest.config.closed,
+                    Err(Error::Internal(_)) => false,
+                    Err(Error::NotFound(_)) => continue,
+                    Err(e) => return Err(e),
+                };
+                if if is_closed { expand.closed } else { expand.open } {
+                    out.push((member.index.clone(), Some(&member.alias)));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// The manifest of an index a request means. `None` if there is nothing
+    /// to be done about it: it was not asked for by name, and has been
+    /// deleted or closed in the meantime.
+    pub async fn manifest_of(
+        &self,
+        target: &Target,
+        expand: &Expand,
+        max_staleness: Duration,
+    ) -> Result<Option<Arc<Manifest>>> {
+        match self.manifest(&target.index, max_staleness).await {
+            Ok(manifest) if manifest.config.closed && expand.open_only => match target.named || expand.closed
+            {
+                true if !expand.ignore_unavailable => manifest.check(Access::Read).map(|()| None),
+                _ => Ok(None),
+            },
+            Ok(manifest) => Ok(Some(manifest)),
+            Err(Error::NotFound(_)) if !target.named => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The manifests of all indexes an expression means.
+    pub async fn find(
+        &self,
+        expression: &str,
+        expand: &Expand,
+        max_staleness: Duration,
+    ) -> Result<Vec<Arc<Manifest>>> {
+        let mut out = Vec::new();
+        for target in self.resolve(expression, expand, max_staleness).await? {
+            out.extend(self.manifest_of(&target, expand, max_staleness).await?);
+        }
+        Ok(out)
+    }
+
+    /// The one index in which documents of this name are looked up by id.
+    pub async fn index_to_read<'a>(&self, name: &'a str, max_staleness: Duration) -> Result<Cow<'a, str>> {
+        let name = date_name(name, now_ms())?;
+        let aliases = self.aliases(max_staleness).await?;
+        let mut live = Vec::new();
+        for member in aliases.members(&name) {
+            if self.is_live(member, max_staleness).await? {
+                live.push(member.index.as_str());
+            }
+        }
+        match live.as_slice() {
+            [] => Ok(name),
+            [index] => Ok(Cow::Owned(index.to_string())),
+            several => Err(Error::invalid(format!(
+                "alias [{name}] has more than one index associated with it [{}], can't execute a single index \
+                 op",
+                several.join(", ")
+            ))),
+        }
+    }
+
+    /// The index that documents written under this name go to, which need
+    /// not exist if the name is not an alias. With `require_alias` it must
+    /// be one.
+    pub async fn index_to_write<'a>(
+        &self,
+        name: &'a str,
+        require_alias: bool,
+        max_staleness: Duration,
+    ) -> Result<Cow<'a, str>> {
+        let name = date_name(name, now_ms())?;
+        let aliases = self.aliases(max_staleness).await?;
+        let mut live = Vec::new();
+        for member in aliases.members(&name) {
+            if self.is_live(member, max_staleness).await? {
+                live.push(member);
+            }
+        }
+        let chosen = match live.as_slice() {
+            [] if require_alias => {
+                let reason = format!(
+                    "no such index [{name}] and [require_alias] request flag is [true] and [{name}] is not an \
+                     alias"
+                );
+                return Err(Problem::new(404, "index_not_found_exception", reason)
+                    .with("index_uuid", "_na_")
+                    .with("index", name.as_ref())
+                    .into());
+            }
+            [] => return Ok(name),
+            [only] if only.alias.is_write_index != Some(false) => Some(only),
+            several => several.iter().find(|member| member.alias.is_write_index == Some(true)),
+        };
+        chosen.map(|member| Cow::Owned(member.index.clone())).ok_or_else(|| {
+            Error::invalid(format!(
+                "no write index is defined for alias [{name}]. The write index may be explicitly disabled using \
+                 is_write_index=false or the alias points to multiple indices without one being designated as a \
+                 write index"
+            ))
+        })
+    }
+}
+
+fn parse_error(reason: impl std::fmt::Display) -> Error {
+    Problem::bad("parse_exception", reason.to_string()).into()
+}
+
+/// `<logs-{now/d}>` as the name it stands for at `now`: braces hold date
+/// math, and in braces of its own how the date is written, with a time zone
+/// after `|`. Any other name is returned as it is.
+pub fn date_name(name: &str, now: u64) -> Result<Cow<'_, str>> {
+    let Some(inner) = name.strip_prefix('<').and_then(|name| name.strip_suffix('>')) else {
+        return Ok(Cow::Borrowed(name));
+    };
+    let refuse = |why: String| parse_error(format!("invalid dynamic name expression [{inner}>]. {why}"));
+    let (mut out, mut math) = (String::new(), String::new());
+    let (mut depth, mut escaped) = (0, false);
+    for (at, c) in inner.char_indices() {
+        let into = if depth == 0 { &mut out } else { &mut math };
+        match c {
+            _ if escaped => {
+                into.push(c);
+                escaped = false;
+            }
+            '\\' => escaped = true,
+            '{' if depth == 0 => depth = 1,
+            '{' if depth == 1 => {
+                into.push(c);
+                depth = 2;
+            }
+            '{' => return Err(refuse(format!("invalid character in placeholder at position [{at}]"))),
+            '}' if depth == 2 => {
+                into.push(c);
+                depth = 1;
+            }
+            '}' if depth == 1 => {
+                out.push_str(&date_of(&math, now)?);
+                math.clear();
+                depth = 0;
+            }
+            '}' => {
+                return Err(refuse(format!(
+                    "invalid character at position [{at}]. `{{` and `}}` are reserved characters and should be \
+                     escaped when used as part of the index name using `\\` (e.g. `\\{{text\\}}`)"
+                )));
+            }
+            c => into.push(c),
+        }
+    }
+    if depth > 0 {
+        return Err(refuse("date math placeholder is open ended".into()));
+    }
+    if out.is_empty() {
+        return Err(parse_error("nothing captured"));
+    }
+    Ok(Cow::Owned(out))
+}
+
+fn date_of(placeholder: &str, now: u64) -> Result<String> {
+    let invalid = |e: DateError| Error::invalid(e.to_string());
+    let (math, format) = match placeholder.split_once('{') {
+        None => (placeholder, None),
+        Some((math, format)) => (math, format.strip_suffix('}')),
+    };
+    if format.is_some_and(str::is_empty) {
+        let reason = format!("invalid dynamic name expression [{placeholder}]. missing date format");
+        return Err(parse_error(reason));
+    }
+    let (pattern, zone) = match format {
+        None => ("uuuu.MM.dd", None),
+        Some(format) => match format.split_once('|') {
+            None => (format, None),
+            Some((pattern, zone)) => (pattern, Some(TimeZone::parse(zone).map_err(invalid)?)),
+        },
+    };
+    let format = DateFormat::parse_pattern(pattern).map_err(invalid)?;
+    let now = i128::from(now) * 1_000_000;
+    let moment = format.date_math(math, now, zone.as_ref(), false).map_err(parse_error)?;
+    format.format(moment, zone.as_ref()).map_err(invalid)
+}
+
+/// The aliases of each index, for those that show them.
+pub fn aliases_of(aliases: &Aliases, manifest: &Manifest) -> BTreeMap<String, Alias> {
+    let of_index = aliases.of(&manifest.config.name, &manifest.uuid);
+    of_index.map(|(name, alias)| (name.to_string(), alias.clone())).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use ruskdb_common::IndexConfig;
+    use ruskdb_storage::{Storage, StorageOptions};
+
+    use super::*;
+    use crate::aliases::Change;
+
+    const FRESH: Duration = Duration::ZERO;
+
+    async fn metastore(indexes: &[(&str, bool, bool)]) -> Metastore {
+        let store = Metastore::new(Storage::from_uri("memory://", StorageOptions::default()).unwrap());
+        for (name, closed, hidden) in indexes {
+            let mut config = IndexConfig { name: name.to_string(), closed: *closed, ..Default::default() };
+            if *hidden {
+                config.settings.insert("hidden".into(), "true".into());
+            }
+            store.create_index(config).await.unwrap();
+        }
+        store
+    }
+
+    async fn alias(store: &Metastore, index: &str, name: &str, options: Value) {
+        let uuid = store.refresh(index).await.unwrap().uuid.clone();
+        let alias: Alias = serde_json::from_value(options).unwrap();
+        let add = Change::Add { index: index.into(), uuid, name: name.into(), alias };
+        store.registry().update(|aliases: &mut Aliases| aliases.change([add.clone()])).await.unwrap();
+    }
+
+    /// Indexes as the reference server names them, with `?` after those
+    /// that are filtered, or the type of the error.
+    async fn found(store: &Metastore, expression: &str, expand: Expand) -> String {
+        let show =
+            |target: &Target| format!("{}{}", target.index, if target.filter.is_some() { "?" } else { "" });
+        match store.resolve(expression, &expand, FRESH).await {
+            Ok(targets) => {
+                let mut names: Vec<String> = Vec::new();
+                for target in &targets {
+                    match store.manifest_of(target, &expand, FRESH).await {
+                        Ok(Some(_)) => names.push(show(target)),
+                        Ok(None) => {}
+                        Err(e) => return e.to_string(),
+                    }
+                }
+                names.sort();
+                names.join(" ")
+            }
+            Err(e) => e.to_string(),
+        }
+    }
+
+    /// Checked against Elasticsearch 9.6, which gives the same for all of it.
+    #[tokio::test]
+    async fn expressions() {
+        let store =
+            metastore(&[("a", false, false), ("b", false, false), ("c", true, false), ("h", false, true)]);
+        let store = store.await;
+        for index in ["a", "b"] {
+            alias(&store, index, "both", json!({})).await;
+        }
+        alias(&store, "a", "some", json!({ "filter": { "term": { "x": 1 } } })).await;
+        alias(&store, "b", "secret", json!({ "is_hidden": true })).await;
+        let documents = Expand::DOCUMENTS;
+        for (expression, expected) in [
+            ("a", "a"),
+            ("*", "a b"),
+            ("_all", "a b"),
+            ("a,-a", ""),
+            ("-a", ""),
+            ("*,-a", "b"),
+            ("a,*,-a", "b"),
+            ("*,-z", "a b"),
+            ("z", "index [z] not found"),
+            ("a,z*,z", "index [z] not found"),
+            ("a,c,z", "index [z] not found"),
+            ("z*", ""),
+            ("both", "a b"),
+            ("bo*", "a b"),
+            ("both,-a", "a b"),
+            ("bo*,-a", "b"),
+            ("both,-both", ""),
+            ("both,-bo*", "a b"),
+            ("some", "a?"),
+            ("so*", "a?"),
+            ("some,-a", "a?"),
+            ("some,a", "a"),
+            ("some,both", "a b"),
+            ("so*,both", "a b"),
+            ("*,-some", "a b"),
+            ("c", "closed"),
+            ("a,c", "closed"),
+            ("h", "h"),
+            ("h*", ""),
+            ("secret", "b"),
+            ("sec*", ""),
+            ("a,,b", "Invalid index name [], expression cannot be empty"),
+            ("_x", "Invalid index name [_x], must not start with '_'."),
+        ] {
+            assert_eq!(found(&store, expression, documents).await, expected, "{expression}");
+        }
+        let with = |change: fn(&mut Expand)| {
+            let mut expand = documents;
+            change(&mut expand);
+            expand
+        };
+        let lenient = with(|e| e.ignore_unavailable = true);
+        let strict = with(|e| e.allow_no_indices = false);
+        let none = with(|e| e.open = false);
+        let closed = with(|e| (e.open, e.closed) = (false, true));
+        for (expand, expression, expected) in [
+            (lenient, "z", ""),
+            (lenient, "c", ""),
+            (lenient, "a,c,z", "a"),
+            (strict, "z*", "index [z*] not found"),
+            (strict, "a,z*", "index [z*] not found"),
+            (strict, "*", "a b"),
+            (none, "*", "index [*] not found"),
+            (none, "a", "a"),
+            (closed, "*", "closed"),
+            (closed, "h*", ""),
+            (with(|e| e.hidden = true), "*", "a b h"),
+            (with(|e| e.hidden = true), "sec*", "b"),
+            (Expand::INDEXES, "c", "c"),
+            (Expand::INDEXES, "*", "a b"),
+            (Expand::EVERYTHING, "*", "a b c h"),
+        ] {
+            assert_eq!(found(&store, expression, expand).await, expected, "{expression} {expand:?}");
+        }
+        for (expression, expected) in [
+            ("a", "a"),
+            ("*", "a b"),
+            ("bo*", "index [bo*] not found"),
+            ("z*", "index [z*] not found"),
+            ("both", "The provided expression [both] matches an alias"),
+            ("a,both", "The provided expression [both] matches an alias"),
+        ] {
+            let found = found(&store, expression, Expand::EXACTLY).await;
+            assert!(found.starts_with(expected), "{expression}: {found}");
+        }
+        let many = vec!["*"; MAX_PARTS + 1].join(",");
+        assert!(found(&store, &many, documents).await.contains("more than"));
+    }
+
+    #[tokio::test]
+    async fn filters_of_several_aliases_add_up() {
+        let store = metastore(&[("a", false, false)]).await;
+        let filter = |n: u32| json!({ "filter": { "term": { "n": n } } });
+        for (name, n) in [("one", 1), ("same", 1), ("two", 2)] {
+            alias(&store, "a", name, filter(n)).await;
+        }
+        let resolve = async |expression| store.resolve(expression, &Expand::DOCUMENTS, FRESH).await.unwrap();
+        let [target] = resolve("one,same").await.try_into().unwrap();
+        assert_eq!(target.filter.as_deref(), Some(&filter(1)["filter"]));
+        let [target] = resolve("one,t*").await.try_into().unwrap();
+        let either = json!({ "bool": { "should": [filter(1)["filter"], filter(2)["filter"]] } });
+        assert_eq!(target.filter.as_deref(), Some(&either));
+        assert_eq!(resolve("one,a").await[0].filter, None);
+    }
+
+    #[tokio::test]
+    async fn an_alias_ends_with_its_index() {
+        let store = metastore(&[("a", false, false), ("b", false, false)]).await;
+        for index in ["a", "b"] {
+            alias(&store, index, "x", json!({})).await;
+        }
+        store.delete_index("a").await.unwrap();
+        assert_eq!(found(&store, "x", Expand::DOCUMENTS).await, "b");
+        // Another index of that name has never been given the alias.
+        store.create_index(IndexConfig { name: "a".into(), ..Default::default() }).await.unwrap();
+        assert_eq!(found(&store, "x", Expand::DOCUMENTS).await, "b");
+        assert_eq!(store.index_to_read("x", FRESH).await.unwrap(), "b");
+        store.delete_index("b").await.unwrap();
+        assert_eq!(found(&store, "x", Expand::DOCUMENTS).await, "index [x] not found");
+    }
+
+    #[tokio::test]
+    async fn single_documents_through_an_alias() {
+        let store = metastore(&[("a", false, false), ("b", false, false)]).await;
+        alias(&store, "a", "one", json!({ "filter": { "term": { "x": 1 } } })).await;
+        alias(&store, "a", "read-only", json!({ "is_write_index": false })).await;
+        for index in ["a", "b"] {
+            alias(&store, index, "both", json!({})).await;
+            alias(&store, index, "current", json!({ "is_write_index": index == "b" })).await;
+        }
+        let read = async |name| store.index_to_read(name, FRESH).await.map(Cow::into_owned);
+        let write = async |name| store.index_to_write(name, false, FRESH).await.map(Cow::into_owned);
+        assert_eq!(read("one").await.unwrap(), "a");
+        assert_eq!(read("new").await.unwrap(), "new");
+        assert!(read("both").await.unwrap_err().to_string().contains("[a, b], can't execute"));
+        assert_eq!(write("one").await.unwrap(), "a");
+        assert_eq!(write("current").await.unwrap(), "b");
+        assert_eq!(write("new").await.unwrap(), "new");
+        for name in ["both", "read-only"] {
+            assert!(
+                write(name).await.unwrap_err().to_string().contains("no write index is defined"),
+                "{name}"
+            );
+        }
+        assert_eq!(store.index_to_write("one", true, FRESH).await.unwrap(), "a");
+        for name in ["a", "new"] {
+            let refused = store.index_to_write(name, true, FRESH).await.unwrap_err();
+            assert!(refused.to_string().contains("is not an alias"), "{refused}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_plain_name_costs_no_request() {
+        let store = metastore(&[("a", false, false)]).await;
+        let long = Duration::from_secs(60);
+        store.resolve("a", &Expand::DOCUMENTS, long).await.unwrap();
+        let before = store.storage.stats();
+        for _ in 0..10 {
+            let targets = store.resolve("a", &Expand::DOCUMENTS, long).await.unwrap();
+            store.manifest_of(&targets[0], &Expand::DOCUMENTS, long).await.unwrap();
+        }
+        let after = store.storage.stats();
+        assert_eq!((after.gets, after.lists), (before.gets, before.lists));
+    }
+
+    #[test]
+    fn names_with_dates() {
+        // 2026-12-25T23:30:00Z
+        let now = 1_798_241_400_000;
+        for (name, expected) in [
+            ("logs", "logs"),
+            ("<logs", "<logs"),
+            ("<logs>", "logs"),
+            ("<x-{now/d}>", "x-2026.12.25"),
+            ("<x-{now/M{yyyy.MM}}>", "x-2026.12"),
+            ("<x-{now/d{yyyy.MM.dd|+12:00}}>", "x-2026.12.26"),
+            ("<x-{now}-y-{now/M-1M}>", "x-2026.12.25-y-2026.11.01"),
+            (r"<x-\{a\}-{now/d}>", "x-{a}-2026.12.25"),
+            ("<x-{2022-12-31||/d{yyyy-MM-dd}}>", "x-2022-12-31"),
+            ("<x-{now/d}*>", "x-2026.12.25*"),
+        ] {
+            assert_eq!(date_name(name, now).unwrap(), expected, "{name}");
+        }
+        for (name, why) in [
+            ("<x-{now/d>", "open ended"),
+            ("<x-now/d}>", "invalid character at position [7]"),
+            ("<x-{}>", "cannot parse empty datetime"),
+            ("<x-{now/d{}}>", "missing date format"),
+            ("<x-{foo}>", "failed to parse date field [foo]"),
+            ("<>", "nothing captured"),
+            ("<x-{now/d{yyyy|Foo/Bar}}>", "Foo/Bar"),
+            ("<x-{now/d{yyyy{x}}}>", "invalid character in placeholder"),
+        ] {
+            let error = date_name(name, now).unwrap_err().to_string();
+            assert!(error.contains(why), "{name}: {error}");
+        }
+    }
+
+    #[test]
+    fn patterns() {
+        for (pattern, name) in [("*", "a"), ("a*", "a"), ("*-x-*", "a-x-b"), ("a*b*c", "a1b2c"), ("ab", "ab")]
+        {
+            assert!(matches(pattern, name), "{pattern} {name}");
+        }
+        for (pattern, name) in [("a*", "ba"), ("*-x-*", "a-x"), ("a*b*c", "acb"), ("ab", "abc"), ("a*a", "a")]
+        {
+            assert!(!matches(pattern, name), "{pattern} {name}");
+        }
+    }
+}
