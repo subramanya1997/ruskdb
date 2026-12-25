@@ -4,28 +4,17 @@
 //! This is what `_analyze` shows. Queries expand synonyms in their own way
 //! (see `synonyms`), and an index holds none.
 
-use std::collections::HashMap;
-
 use ruskdb_common::Result;
 
 use crate::options::Options;
 use crate::registry::{Parts, Place};
-use crate::synonyms::{self, Rule};
+use crate::synonyms::{self, MAX_PHRASE_WORDS, Phrase, Rule, RuleMap, Source};
 use crate::{Kind, Token, Tokens, bad, bad_rule};
 
 pub(crate) struct Synonyms {
     /// Whether longer synonyms get positions of their own.
     graph: bool,
-    rules: HashMap<Vec<String>, Alternatives>,
-    /// Longest key, in words.
-    longest: usize,
-}
-
-#[derive(Default)]
-struct Alternatives {
-    phrases: Vec<Vec<String>>,
-    /// Whether what was typed stays.
-    keep_typed: bool,
+    rules: RuleMap,
 }
 
 /// Filters that make several tokens of one, which a rule cannot follow.
@@ -52,51 +41,49 @@ impl Synonyms {
         place: &Place<'_>,
         strict: bool,
     ) -> Result<Self> {
-        let rules = synonyms::rules(name, options, strict)?;
+        let graph = kind == "synonym_graph";
+        let from_sets = matches!(Source::of(options)?, Some(Source::Sets(_)));
+        if from_sets && !place.registry.shows_sets() {
+            return Ok(Self { graph, rules: RuleMap::default() });
+        }
+        let strict = strict || from_sets;
+        let rules = synonyms::rules(name, options, strict, place.registry.sets())?;
         if let Some(filter) = place.before.filters.iter().find(|filter| unfit_for_rules(filter.part.kind()))
             && strict
         {
             return Err(bad(format!("Token filter [{}] cannot be used to parse synonyms", filter.name)));
         }
-        let lenient = !strict || options.flag("lenient", false)?;
-        let mut map: HashMap<Vec<String>, Alternatives> = HashMap::new();
-        for (line, rule) in rules.iter().enumerate() {
+        let lenient = !strict || synonyms::is_lenient(options)?;
+        let mut map = RuleMap::default();
+        for (line, rule) in &rules.list {
             // A phrase that cannot be used takes only itself out of a lenient list.
-            let phrases = |list: &[String]| -> Result<Vec<Vec<String>>> {
+            let phrases = |list: &[String]| -> Result<Vec<Phrase>> {
                 let words = list.iter().map(|phrase| words_of(phrase, place.before));
                 match lenient {
                     true => Ok(words.filter_map(Result::ok).collect()),
                     false => words.collect(),
                 }
             };
-            let context = |e| bad_rule(name, line + 1, e);
-            let (from, to, keep_typed) = match rule {
-                Rule::Same(all) => (phrases(all).map_err(context)?, None, true),
+            let context = |e| bad_rule(&rules.place, *line, e);
+            match rule {
+                Rule::Same(all) => map.add(&phrases(all).map_err(context)?, None),
                 Rule::Replace(from, to) => {
-                    (phrases(from).map_err(context)?, Some(phrases(to).map_err(context)?), false)
-                }
-            };
-            for (i, key) in from.iter().enumerate() {
-                let others = match &to {
-                    Some(to) => to.clone(),
-                    None => {
-                        from.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, p)| p.clone()).collect()
-                    }
-                };
-                if others.is_empty() {
-                    continue;
-                }
-                let entry = map.entry(key.clone()).or_default();
-                entry.keep_typed |= keep_typed;
-                for phrase in others {
-                    if !entry.phrases.contains(&phrase) {
-                        entry.phrases.push(phrase);
-                    }
+                    map.add(&phrases(from).map_err(context)?, Some(&phrases(to).map_err(context)?));
                 }
             }
         }
-        let longest = map.keys().map(Vec::len).max().unwrap_or(0);
-        Ok(Self { graph: kind == "synonym_graph", rules: map, longest })
+        Ok(Self { graph, rules: map })
+    }
+
+    /// Roughly how many bytes it adds to these tokens.
+    pub(crate) fn makes(&self, tokens: &Tokens) -> usize {
+        let (list, mut at, mut words) = (&tokens.list, 0, 0usize);
+        while at < list.len() {
+            let found = self.rules.find(&list[at..]);
+            words = words.saturating_add(found.map_or(0, |(_, found)| found.words()));
+            at += found.map_or(1, |(count, _)| count);
+        }
+        words.saturating_mul(2 * size_of::<Token>())
     }
 
     pub(crate) fn apply(&self, tokens: Tokens) -> Tokens {
@@ -104,12 +91,6 @@ impl Synonyms {
             true => self.as_graph(tokens),
             false => self.as_list(tokens),
         }
-    }
-
-    /// The longest rule that begins with the first of these tokens.
-    fn find(&self, tokens: &[Token]) -> Option<(usize, &Alternatives)> {
-        let words: Vec<String> = tokens.iter().take(self.longest).map(|token| token.text.clone()).collect();
-        (1..=words.len()).rev().find_map(|n| self.rules.get(&words[..n]).map(|found| (n, found)))
     }
 
     /// Every alternative is a way through the graph, from where what was
@@ -122,7 +103,7 @@ impl Synonyms {
         let (mut last, mut next) = (0, 0);
         let mut at = 0;
         while at < list.len() {
-            let Some((count, found)) = self.find(&list[at..]) else {
+            let Some((count, found)) = self.rules.find(&list[at..]) else {
                 last += list[at].position + 1 - before(list, at);
                 next = last - 1 + list[at].length as usize;
                 out.push(Token { position: last - 1, ..list[at].clone() });
@@ -131,12 +112,10 @@ impl Synonyms {
             };
             let typed = &list[at..at + count];
             let (start, end) = (typed[0].start, typed[count - 1].end);
-            let mut ways: Vec<Vec<Token>> = Vec::with_capacity(found.phrases.len() + 1);
-            for phrase in &found.phrases {
-                let token = |word: &String| Token::new(word.clone(), 0, start, end, Kind::Synonym);
-                ways.push(phrase.iter().map(token).collect());
-            }
-            if found.keep_typed {
+            let token = |word: &str| Token::new(word.to_string(), 0, start, end, Kind::Synonym);
+            let mut ways: Vec<Vec<Token>> =
+                found.phrases().into_iter().map(|phrase| phrase.into_iter().map(token).collect()).collect();
+            if found.keeps_typed() {
                 ways.push(typed.to_vec());
             }
             let first = next;
@@ -177,21 +156,22 @@ impl Synonyms {
         slots.resize_with(list.len(), Slot::default);
         let mut at = 0;
         while at < list.len() {
-            let Some((count, found)) = self.find(&list[at..]) else {
+            let Some((count, found)) = self.rules.find(&list[at..]) else {
                 at += 1;
                 continue;
             };
-            for phrase in &found.phrases {
+            let keeps_typed = found.keeps_typed();
+            for phrase in found.phrases() {
                 if slots.len() < at + phrase.len() {
                     slots.resize_with(at + phrase.len(), Slot::default);
                 }
                 let whole = (phrase.len() == 1).then(|| list[at + count - 1].end);
-                let length = if phrase.len() == 1 && found.keep_typed { count } else { 1 };
+                let length = if phrase.len() == 1 && keeps_typed { count } else { 1 };
                 for (slot, word) in slots[at..].iter_mut().zip(phrase) {
                     slot.words.push((word, whole, length));
                 }
             }
-            slots[at..at + count].iter_mut().for_each(|slot| slot.replaced = !found.keep_typed);
+            slots[at..at + count].iter_mut().for_each(|slot| slot.replaced = !keeps_typed);
             at += count;
         }
         let mut out: Vec<Token> = Vec::with_capacity(slots.len());
@@ -228,10 +208,13 @@ fn before(list: &[Token], at: usize) -> usize {
 }
 
 /// The words of one side of a rule, as the filters before leave them.
-fn words_of(phrase: &str, before: &Parts) -> Result<Vec<String>> {
+fn words_of(phrase: &str, before: &Parts) -> Result<Phrase> {
     let tokens = before.tokens_for_rules(phrase);
+    if tokens.list.len() > MAX_PHRASE_WORDS {
+        return Err(bad(format!("term: {phrase} has more than {MAX_PHRASE_WORDS} words")));
+    }
     let mut next = 0;
-    let mut words = Vec::with_capacity(tokens.list.len());
+    let mut words = Phrase::with_capacity(tokens.list.len());
     for token in tokens.list {
         let step = token.position + 1 - next;
         next = token.position + 1;
@@ -244,7 +227,7 @@ fn words_of(phrase: &str, before: &Parts) -> Result<Vec<String>> {
                 token.text
             )));
         }
-        words.push(token.text);
+        words.push((words.len(), token.text));
     }
     match words.is_empty() {
         true => Err(bad(format!("term: {phrase} was completely eliminated by analyzer"))),

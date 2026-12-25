@@ -52,6 +52,21 @@ async fn searches_through_aliases_find_what_they_let_through() {
     let hits = api.ok("POST", "/first/_search", search).await["hits"].clone();
     assert_eq!((&hits["total"]["value"], &hits["max_score"]), (&json!(1), &direct));
 
+    // A filter may call a script that is kept, also in a template.
+    let source = json!({ "lang": "painless", "source": "doc['n'].value == params.n" });
+    api.ok("PUT", "/_scripts/has", json!({ "script": source })).await;
+    let called =
+        |id: &str| json!({ "filter": { "script": { "script": { "id": id, "params": { "n": 2 } } } } });
+    api.ok("PUT", "/a/_alias/called", called("has")).await;
+    assert_eq!(api.found("/called/_search").await, ["a/2"]);
+    let template =
+        |id: &str| json!({ "index_patterns": ["t-*"], "template": { "aliases": { "ts": called(id) } } });
+    api.ok("PUT", "/_index_template/t", template("has")).await;
+    for (path, body) in [("/a/_alias/other", called("none")), ("/_index_template/u", template("none"))] {
+        let (status, _, reason) = api.refused("PUT", path, body).await;
+        assert!(status == 400 || status == 404, "{path}: {status} {reason}");
+    }
+
     // The answer to the same request changes with the alias.
     api.ok("PUT", "/a/_alias/one", json!({ "filter": { "term": { "n": 2 } } })).await;
     assert_eq!(api.found("/one/_search").await, ["a/2"]);
@@ -721,13 +736,7 @@ async fn statistics_count_what_was_done() {
     assert!(all(&stats).get("docs").is_none());
     assert_eq!(api.get("/_stats?level=cluster").await.get("indices"), None);
     assert!(api.get("/_stats/docs?human").await["_all"]["total"]["docs"]["total_size"].is_string());
-    for bad in [
-        "/_stats/colour",
-        "/_stats/_all,docs",
-        "/_stats/sparse_vector",
-        "/_stats?level=x",
-        "/_stats/docs?groups=x",
-    ] {
+    for bad in ["/_stats/colour", "/_stats/_all,docs", "/_stats?level=x", "/_stats/docs?groups=x"] {
         assert_eq!(api.refused("GET", bad, Value::Null).await.1, "illegal_argument_exception", "{bad}");
     }
 
@@ -795,6 +804,10 @@ async fn disk_usage_tells_what_takes_up_the_space() {
         let path = format!("/a/_disk_usage{bad}");
         assert_eq!(api.refused("POST", &path, Value::Null).await.1, "illegal_argument_exception", "{bad}");
     }
+    // Those that are closed take up space as well.
+    api.ok("POST", "/b/_close", Value::Null).await;
+    let usage = api.ok("POST", "/b*/_disk_usage?run_expensive_tasks=true", Value::Null).await;
+    assert_eq!((&usage["_shards"]["total"], usage["b"].is_object()), (&json!(1), true));
     let missing = api.refused("POST", "/x*/_disk_usage?run_expensive_tasks=true", Value::Null).await;
     assert_eq!(missing.1, "index_not_found_exception");
 }
@@ -994,6 +1007,22 @@ async fn answers_have_as_many_buckets_as_the_cluster_allows() {
     }
     most(json!(0)).await;
     b.ok("POST", "/words/_search", json!({ "aggs": { "all": { "max": { "field": "n" } } } })).await;
+    most(json!(null)).await;
+
+    // Reading counts from the dictionary changes no answer, only the way.
+    let ask = json!({ "size": 0, "profile": true, "aggs": { "words": { "terms": { "field": "w" } } } });
+    let mut answers = Vec::new();
+    for (allowed, way) in [
+        (json!(false), "GlobalOrdinalsStringTermsAggregator"),
+        (json!(null), "StringTermsAggregatorFromFilters"),
+    ] {
+        let settings = json!({ "search.aggs.rewrite_to_filter_by_filter": allowed });
+        a.ok("PUT", "/_cluster/settings", json!({ "persistent": settings })).await;
+        let answer = b.ok("POST", "/words/_search", ask.clone()).await;
+        assert_eq!(answer["profile"]["shards"][0]["aggregations"][0]["type"], way);
+        answers.push(answer["aggregations"].clone());
+    }
+    assert_eq!(answers[0], answers[1]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1044,16 +1073,83 @@ async fn a_node_tells_about_itself() {
     let disk = &api.get("/_nodes/stats/fs").await["nodes"][id]["fs"];
     assert_eq!(disk["data"][0]["available_in_bytes"].is_u64(), disk["total"]["free_in_bytes"].is_u64());
     assert!(disk["total"]["total_in_bytes"].as_u64() >= disk["total"]["free_in_bytes"].as_u64(), "{disk}");
-    for bad in ["colour", "jvm", "os/docs", "indices/colour", "_all,os", "indices?level=x"] {
+    for bad in ["colour", "jvm", "os/docs", "indices/colour", "_all,os", "indices?level=x", "breaker"] {
         let path = format!("/_nodes/stats/{bad}");
         assert_eq!(api.refused("GET", &path, Value::Null).await.1, "illegal_argument_exception", "{bad}");
     }
+
+    let all = api.get("/_nodes/stats?level=indices&human").await;
+    let all = &all["nodes"][id];
+    for (metric, least) in [
+        ("/allocations/shards", 1),
+        ("/allocations/current_disk_usage_in_bytes", 100),
+        ("/indexing_pressure/memory/total/all_in_bytes", 9),
+        ("/indices/mappings/total_count", 1),
+        ("/indices/indices/a/mappings/total_estimated_overhead_in_bytes", 10),
+        ("/process/open_file_descriptors", 1),
+        ("/thread_pool/search/threads", 1),
+    ] {
+        assert!(all.pointer(metric).and_then(Value::as_u64) >= Some(least), "{metric}: {all}");
+    }
+    for (metric, expected) in [
+        // Nothing is being written, and nobody waits.
+        ("/indexing_pressure/memory/current/all_in_bytes", json!(0)),
+        ("/thread_pool/search/queue", json!(0)),
+        ("/repositories", json!({})),
+        ("/transport/rx_size", json!("0b")),
+    ] {
+        assert_eq!(all.pointer(metric), Some(&expected), "{metric}: {all}");
+    }
+    let known: Vec<&String> = all["thread_pool"].as_object().unwrap().keys().collect();
+    assert_eq!(known, ["search"]);
+    let buffer = &api.get("/_nodes/indices?human").await["nodes"][id];
+    assert!(buffer["total_indexing_buffer"].is_u64() && buffer["total_indexing_buffer_in_bytes"].is_string());
+    let info = api.get("/_info/http,script").await;
+    assert_eq!(info["http"], json!({ "current_open": 0, "total_opened": 0 }));
+    assert!(info["script"]["compilations"].is_u64() && info.get("thread_pool").is_none());
+
+    let mapping = json!({ "mappings": {
+        "runtime": { "t": { "type": "long", "script": "emit(doc['n'].value)" } },
+        "properties": { "t": { "type": "text", "analyzer": "french" } },
+    } });
+    api.ok("PUT", "/b", mapping).await;
+    let stats = api.get("/_cluster/stats").await;
+    let known = &stats["indices"]["mappings"];
+    assert_eq!((&known["total_field_count"], &known["source_modes"]), (&json!(3), &json!({ "stored": 2 })));
+    let runtime = &known["runtime_field_types"][0];
+    assert_eq!((&runtime["shadowed_count"], &runtime["doc_total"]), (&json!(1), &json!(1)));
+    let french = json!([{ "name": "french", "count": 1, "index_count": 1 }]);
+    assert_eq!(stats["indices"]["analysis"]["built_in_analyzers"], french);
+    assert!(stats["nodes"]["process"]["open_file_descriptors"]["max"].is_u64(), "{stats}");
 
     let tasks = api.get("/_tasks?group_by=none").await;
     assert_eq!(tasks["tasks"][0]["node"], id.as_str());
     assert_eq!(api.get("/_tasks?actions=*search").await["nodes"], json!({}));
     assert_eq!(api.refused("GET", "/_tasks/x:1", Value::Null).await.0, 404);
     assert_eq!(api.refused("POST", "/_tasks/x/_cancel", Value::Null).await.0, 400);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn statistics_do_not_ask_the_bucket_about_every_index() {
+    let api = node_on("memory://", |config| config.search.manifest_staleness = Duration::from_millis(200));
+    for n in 0..20 {
+        api.ok("PUT", &format!("/i{n}"), json!({})).await;
+    }
+    let ask = async || {
+        for path in ["/_nodes/stats", "/_cluster/stats", "/_cat/nodes?format=json"] {
+            api.get(path).await;
+        }
+    };
+    ask().await;
+    let before = api.node.storage.stats();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    ask().await;
+    let after = api.node.storage.stats();
+    assert_eq!(after.lists, before.lists);
+    // What is registered for the cluster is one object.
+    assert!(after.gets - before.gets < 10, "{before:?} {after:?}");
+    api.ok("PUT", "/i7/_doc/1", json!({ "n": 1 })).await;
+    assert_eq!(api.get("/_cluster/stats").await["indices"]["docs"]["count"], 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]

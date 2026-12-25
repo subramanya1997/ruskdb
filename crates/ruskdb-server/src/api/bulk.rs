@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
-use ruskdb_common::{Error, Problem, java_text};
-use ruskdb_ingest::{Action, DocInput, NewRouting, Outcome};
+use ruskdb_common::{Error, Problem, flag as flag_value, java_text};
+use ruskdb_ingest::{Action, ChosenTemplates, DocInput, NewRouting, Outcome};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
@@ -23,7 +23,7 @@ use super::update_body::{UpdateBody, parse_update};
 use crate::Node;
 use crate::auth::MayCreate;
 use crate::pipelines::{Arrived, End, Failure, Own, Plan, Sent};
-use crate::streams::{Goal, Kept, Refused, admit, is_blocked, may_be_logs};
+use crate::streams::{Goal, Kept, Refused, admit, may_be_logs};
 
 /// One parsed bulk action, or why it could not be accepted.
 struct Item {
@@ -42,6 +42,9 @@ struct Item {
     input: Option<Result<DocInput, Written>>,
 }
 
+/// The option that chooses dynamic templates for new fields.
+const TEMPLATES: &str = "dynamic_templates";
+
 /// What the actions of a bulk request may say about a document. Some of it
 /// means nothing here.
 const BULK_OPTIONS: &[&str] = &[
@@ -54,7 +57,7 @@ const BULK_OPTIONS: &[&str] = &[
     "_type",
     "_version",
     "_version_type",
-    "dynamic_templates",
+    TEMPLATES,
     "if_primary_term",
     "if_seq_no",
     "list_executed_pipelines",
@@ -133,12 +136,39 @@ fn parse_action(line: &str, number: usize) -> Result<(&'static str, Map<String, 
             let reason = format!("Action/metadata line [{number}] contains an unknown parameter [{key}]");
             return Err(Error::invalid(reason));
         }
-        let is_simple = !matches!(value, Value::Array(_) | Value::Object(_));
-        if !is_simple && !matches!(key.as_str(), "_source" | "dynamic_templates") {
+        let is_simple = match value {
+            Value::Object(_) => key == TEMPLATES || key == "_source",
+            Value::Array(_) => key == "_source",
+            _ => true,
+        };
+        if !is_simple {
             return Err(malformed(&format!("a simple value for field [{key}]"), token(value)));
         }
     }
     Ok((op, meta))
+}
+
+/// The dynamic templates that a line chooses for new fields.
+fn chosen(op: &str, number: usize, templates: &Value) -> Result<ChosenTemplates, Error> {
+    let templates = match (templates, op) {
+        (Value::Null, _) => return Ok(ChosenTemplates::new()),
+        (Value::Object(_), "update") => Err(format!("Update request in line [{number}] does not accept")),
+        (Value::Object(_), "delete") => Err(format!("Delete request in line [{number}] does not accept")),
+        (Value::Object(templates), _) => Ok(templates),
+        _ => {
+            let reason =
+                format!("Action/metadata line [{number}] contains an unknown parameter [{TEMPLATES}]");
+            return Err(Error::invalid(reason));
+        }
+    };
+    let templates = templates.map_err(|why| Error::invalid(format!("{why} {TEMPLATES}")))?;
+    let text = |(path, name): (&String, &Value)| match name {
+        Value::Null | Value::Array(_) | Value::Object(_) => {
+            Err(Error::invalid(format!("Expected text but found {}", token(name))))
+        }
+        name => Ok((path.clone(), java_text(name))),
+    };
+    templates.iter().map(text).collect()
 }
 
 /// Parses an NDJSON bulk body into actions, in order. `source` is what the
@@ -162,6 +192,8 @@ fn parse_bulk(
             continue;
         }
         let (op, meta) = parse_action(line, number + 1)?;
+        let templates = meta.get(TEMPLATES).map(|templates| chosen(op, number + 1, templates));
+        let templates = templates.transpose()?.unwrap_or_default();
         let index = match meta.get("_index") {
             None | Some(Value::Null) => default_index.map(str::to_string),
             Some(name) => Some(java_text(name)),
@@ -217,6 +249,7 @@ fn parse_bulk(
             "create" => plain(Action::Create),
             _ => plain(Action::Index),
         };
+        input.templates = templates;
         let given = |name: &str| condition.iter().find(|(key, _)| key == name).map(|(_, v)| v.clone());
         let option = |name: &str| given(name).or_else(|| option(name));
         // What is wrong with one document does not concern the others.
@@ -228,12 +261,15 @@ fn parse_bulk(
         if op != "delete" {
             check_pipeline(pipeline.as_deref(), &mut problems);
         }
-        let flag = |name: &str, usual| meta.get(name).and_then(Value::as_bool).unwrap_or(usual);
-        let goal = Goal {
-            require_alias: flag("require_alias", goal.require_alias),
-            require_data_stream: flag("require_data_stream", goal.require_data_stream),
+        let flag = |name: &str, usual| match meta.get(name) {
+            None | Some(Value::Null) => Ok(usual),
+            Some(value) => flag_value(name, value),
         };
-        let tells_pipelines = flag("list_executed_pipelines", tells_pipelines);
+        let goal = Goal {
+            require_alias: flag("require_alias", goal.require_alias)?,
+            require_data_stream: flag("require_data_stream", goal.require_data_stream)?,
+        };
+        let tells_pipelines = flag("list_executed_pipelines", tells_pipelines)?;
         actions.push(Item {
             op,
             index,
@@ -324,11 +360,11 @@ async fn through_pipelines(
                 by_name.entry((name, goal)).or_default().push((position, input));
             }
             End::Drop => outcomes[position] = Some(Written::dropped_item(name, id, &input.action)),
-            End::Fail(Failure { error, at, for_good }) => {
+            End::Fail(Failure { error, at }) => {
                 outcomes[position] =
                     Some(Written::failed(name.clone(), id.or_else(|| Some(no_id())), &error));
                 let asked = actions[position].index.clone();
-                not_taken.push((position, Refused { asked, name, input, error, at, for_good }));
+                not_taken.push((position, Refused { asked, name, input, error, at, own: true }));
             }
         }
     }
@@ -412,8 +448,8 @@ async fn run_bulk(
                                     let id = doc.id.clone();
                                     outcomes[position] = Some(Written::failed(name.clone(), id, &error));
                                     let (asked, name) = (actions[position].index.clone(), name.clone());
-                                    let (at, for_good) = (None, true);
-                                    let refused = Refused { asked, name, input: doc, error, at, for_good };
+                                    let (at, own) = (None, true);
+                                    let refused = Refused { asked, name, input: doc, error, at, own };
                                     not_taken.push((position, refused));
                                 }
                             }
@@ -453,9 +489,9 @@ async fn run_bulk(
         let result = node.write(&index, docs.clone(), may_create.0).await;
         (index, positions, docs, result)
     });
-    let refuse = |asked: &str, index: &str, input: DocInput, error, for_good| {
-        let (asked, name) = (asked.to_string(), index.to_string());
-        Refused { asked, name, input, error, at: None, for_good }
+    let refuse = |name: &str, input: DocInput, error: &Error, own| {
+        let (asked, name) = (name.to_string(), name.to_string());
+        Refused { asked, name, input, error: error.clone(), at: None, own }
     };
     for (index, positions, docs, result) in futures::future::join_all(tasks).await {
         let is_whole = result.as_ref().is_ok_and(|items| items.iter().all(|item| item.error.is_none()));
@@ -466,9 +502,8 @@ async fn run_bulk(
                 for ((position, item), doc) in positions.into_iter().zip(items).zip(docs.iter()) {
                     if let Some(error) = item.error.as_ref().filter(|_| in_stream) {
                         let input = DocInput { id: Some(item.id.clone()), ..doc.clone() };
-                        let for_good = item.outcome == Outcome::Invalid;
-                        let refused =
-                            refuse(&actions[position].index, &index, input, error.clone(), for_good);
+                        let own = item.outcome != Outcome::Failed;
+                        let refused = refuse(&actions[position].index, input, error, own);
                         not_taken.push((position, refused));
                     }
                     let source = &actions[position].source;
@@ -487,8 +522,7 @@ async fn run_bulk(
                 for (position, doc) in positions.into_iter().zip(docs.iter()) {
                     outcomes[position] = Some(Written::failed(index.clone(), doc.id.clone(), &error));
                     if in_stream {
-                        let asked = &actions[position].index;
-                        let refused = refuse(asked, &index, doc.clone(), error.clone(), is_blocked(&error));
+                        let refused = refuse(&actions[position].index, doc.clone(), &error, false);
                         not_taken.push((position, refused));
                     }
                 }

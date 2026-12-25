@@ -7,7 +7,9 @@ use std::hash::Hash;
 use tantivy::schema::{Field, Schema};
 use tantivy::{DocId, Score, SegmentReader, TantivyError, Term};
 
-use super::positions::{Pattern, Shape, Wanted, Words, seek_all};
+use super::places::{Detail, Words};
+use super::positions::{Pattern, Shape, Wanted, seek_all, worth};
+use super::similarity::Similarity;
 use crate::together::Segments;
 
 /// Places of a loose phrase that may share words. Each time one of them
@@ -84,16 +86,23 @@ impl Shape for Phrase {
         }
     }
 
+    fn similarity(&self, segments: &Segments<'_>) -> tantivy::Result<Option<Similarity>> {
+        let places: Vec<&Wanted> = self.places.iter().map(|place| &place.words).collect();
+        worth(segments, self.field, &places)
+    }
+
     fn open(&self, segment: &SegmentReader) -> tantivy::Result<Box<dyn Pattern>> {
         let sets: Vec<&[Term]> = self.places.iter().map(|place| place.words.terms()).collect();
+        // Where a single word stands does not matter.
+        let detail = if sets.len() == 1 { Detail::Often } else { Detail::Places };
         // The same words are read once, however many places they have.
         let mut known: HashMap<&[Term], usize> = HashMap::new();
         let mut words: Vec<Occurring> = Vec::new();
         let mut of = Vec::with_capacity(sets.len());
-        for set in &sets {
+        for (set, place) in sets.iter().zip(&self.places) {
             let at = *known.entry(set).or_insert(words.len());
             if at == words.len() {
-                words.push(Occurring { at, places: 0, words: Words::open(segment, set)? });
+                words.push(Occurring { at, places: 0, words: Words::open(segment, &place.words, detail)? });
             }
             words[at].places += 1;
             of.push(at);
@@ -165,6 +174,14 @@ struct PhrasePattern {
 }
 
 impl PhrasePattern {
+    /// How often it occurs if it is a single word.
+    fn alone(&self) -> Option<u32> {
+        match (&self.words[..], &self.loose.of[..]) {
+            ([only], [_]) => Some(only.words.frequency()),
+            _ => None,
+        }
+    }
+
     fn read(&mut self) {
         for Occurring { at, words, .. } in &mut self.words {
             words.positions(&mut self.positions[*at]);
@@ -190,6 +207,9 @@ impl Pattern for PhrasePattern {
     }
 
     fn frequency(&mut self) -> Score {
+        if let Some(often) = self.alone() {
+            return (often * self.times) as Score;
+        }
         self.read();
         match self.loose.slop {
             0 => {
@@ -201,6 +221,9 @@ impl Pattern for PhrasePattern {
     }
 
     fn matches(&mut self) -> bool {
+        if let Some(often) = self.alone() {
+            return often > 0;
+        }
         self.read();
         match self.loose.slop {
             0 => exact(&self.positions, &self.loose.of, &self.loose.offsets, 1) > 0,

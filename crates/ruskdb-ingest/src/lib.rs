@@ -20,6 +20,7 @@ use std::time::Duration;
 use parking_lot::Mutex;
 use ruskdb_common::{Error, NewFields, Problem, Result};
 use ruskdb_metastore::{Access, Manifest, Metastore, SplitMeta};
+pub use ruskdb_split::ChosenTemplates;
 use ruskdb_split::{Built, DocMapper, Identity, SplitCache, Tally};
 use ruskdb_storage::Storage;
 use tokio::sync::{mpsc, oneshot};
@@ -99,6 +100,8 @@ pub struct DocInput {
     pub condition: Option<Condition>,
     /// Kept with the document. It has no bearing on where that is.
     pub routing: Option<String>,
+    /// What new fields are to come from. Not for updates.
+    pub templates: ChosenTemplates,
 }
 
 /// What has to be so for an operation to be carried out.
@@ -330,14 +333,17 @@ pub struct PreparedBatch {
 
 impl PreparedBatch {
     pub fn new(mapper: &Arc<DocMapper>, inputs: impl Into<Arc<Vec<DocInput>>>) -> Self {
-        Self::without(mapper, inputs, &HashMap::new())
+        Self::without(mapper, inputs, &HashMap::new(), false)
     }
 
-    /// Leaves out what has been `refused` already.
+    /// Leaves out what has been `refused` already. Documents often bring the
+    /// same new fields. It takes one of them to have those added, unless they
+    /// are to be `on_their_own` as there is no room for all.
     fn without(
         mapper: &Arc<DocMapper>,
         inputs: impl Into<Arc<Vec<DocInput>>>,
         refused: &HashMap<usize, Error>,
+        on_their_own: bool,
     ) -> Self {
         let inputs = inputs.into();
         let mut batch = PreparedBatch {
@@ -350,9 +356,6 @@ impl PreparedBatch {
             missing: Vec::new(),
             items: Vec::with_capacity(inputs.len()),
         };
-        // Documents often bring the same new fields. It takes one of them to
-        // have those added, unless there is no room for all: then each is
-        // on its own.
         let mut found = NewFields::default();
         for (number, input) in inputs.iter().enumerate() {
             // Documents of time series have ids of their own.
@@ -370,7 +373,7 @@ impl PreparedBatch {
                     if let Some(identity) = identity {
                         id = identity.id;
                     }
-                    if !missing.is_empty() && (found.add_missing(&missing) || !refused.is_empty()) {
+                    if !missing.is_empty() && (found.add_missing(&missing) || on_their_own) {
                         batch.missing.push((number, missing));
                     }
                     batch.source_bytes += input.raw.len();
@@ -416,7 +419,7 @@ impl PreparedBatch {
             return Ok(if plain { write } else { indexer::Write::Update }.into());
         }
         let Built { mut doc, vectors, times, missing, objects, identity } =
-            build(&self.mapper, id, &input.raw, &mut self.tally)?;
+            build(&self.mapper, id, &input.raw, &input.templates, &mut self.tally)?;
         // What comes of it depends on the document there is.
         if input.condition.is_some() {
             return Ok(Prepared { missing, identity, ..indexer::Write::Update.into() });
@@ -469,8 +472,14 @@ impl From<indexer::Write> for Prepared {
 }
 
 /// What is indexed for a JSON text.
-fn build(mapper: &DocMapper, id: &str, raw: &str, tally: &mut Tally) -> Result<Built> {
-    mapper.build_tracking(id, raw, &parse(raw)?, tally)
+fn build(
+    mapper: &DocMapper,
+    id: &str,
+    raw: &str,
+    chosen: &ChosenTemplates,
+    tally: &mut Tally,
+) -> Result<Built> {
+    mapper.build_tracking(id, raw, &parse(raw)?, chosen, tally)
 }
 
 /// Times documents are prepared for an index that is deleted and recreated
@@ -665,6 +674,7 @@ impl IngestService {
         docs: &Arc<Vec<DocInput>>,
     ) -> Result<(Arc<DocMapper>, PreparedBatch)> {
         let (mut docs, mut refused) = (docs.clone(), Arc::new(HashMap::new()));
+        let mut on_their_own = false;
         for growths in 0.. {
             let handle = self.indexer(index).await?;
             let (uuid, mapper) = (handle.uuid.clone(), handle.mappers.now());
@@ -679,7 +689,7 @@ impl IngestService {
             // Parsing and analysis are CPU-bound; keep them off the reactor.
             let batch = {
                 let (mapper, docs, refused) = (mapper.clone(), docs.clone(), refused.clone());
-                let prepare = move || PreparedBatch::without(&mapper, docs, &refused);
+                let prepare = move || PreparedBatch::without(&mapper, docs, &refused, on_their_own);
                 tokio::task::spawn_blocking(prepare).await.map_err(Error::internal)?
             };
             if batch.missing.is_empty() {
@@ -694,6 +704,11 @@ impl IngestService {
             } else {
                 more.extend(batch.missing.iter().map(|(number, _)| (*number, growth::never_settled())));
             }
+            on_their_own |= !more.is_empty();
+            // What was refused before anything new came stays so: documents are
+            // taken in order.
+            let before = batch.items.iter().take(batch.missing[0].0).enumerate();
+            more.extend(before.filter_map(|(number, item)| Some((number, item.error.clone()?))));
             Arc::make_mut(&mut refused).extend(more);
         }
         unreachable!("there are only so many documents to refuse")
@@ -762,7 +777,13 @@ impl IngestService {
                     let why = format!("document already exists (current version [{}])", done.version);
                     // Ids of time series say little to who reads the error.
                     let known_as = given.as_ref().and_then(|(mapper, inputs)| {
-                        let built = build(mapper, &item.id, &inputs[number].raw, &mut Tally::default());
+                        let built = build(
+                            mapper,
+                            &item.id,
+                            &inputs[number].raw,
+                            &ChosenTemplates::new(),
+                            &mut Tally::default(),
+                        );
                         Some(format!("{}][{}", item.id, built.ok()?.identity?.name()))
                     });
                     Some(publish::conflict(index, &uuid, known_as.as_deref().unwrap_or(&item.id), why))

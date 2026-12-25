@@ -469,20 +469,30 @@ async fn endless_keywords_are_refused() {
     let cluster = with_mapping(json!({ "properties": {
         "k": keyword(json!({})), "short": keyword(json!({ "ignore_above": 10 })),
         "aside": keyword(json!({ "index": false, "doc_values": false })),
+        "whole": { "type": "text", "analyzer": "keyword" },
+        "unindexed": { "type": "text", "analyzer": "keyword", "index": false },
     }}))
     .await;
     let long = "é".repeat(16_384);
     let docs = [
         json!({ "_id": "1", "k": &long[2..] }),
         json!({ "_id": "2", "k": long }),
-        json!({ "_id": "3", "short": long, "aside": long, "text": long }),
+        json!({ "_id": "3", "short": long, "aside": long, "text": long, "unindexed": long }),
+        json!({ "_id": "4", "whole": ["a", long] }),
+        json!({ "_id": "5", "whole": ["a", &long[2..]] }),
     ];
     let items = cluster.ingest_docs("things", &docs).await.unwrap();
     let outcomes: Vec<Outcome> = items.iter().map(|item| item.outcome).collect();
-    assert_eq!(outcomes, [Outcome::Created, Outcome::Invalid, Outcome::Created]);
+    use Outcome::{Created, Invalid};
+    assert_eq!(outcomes, [Created, Invalid, Created, Invalid, Created]);
     let Some(Error::Problem(problem)) = &items[1].error else { panic!("{items:?}") };
     let why = &problem.cause.as_ref().unwrap().reason;
     assert!(why.contains("immense term in field=\"k\"") && why.contains("'[-61, -87, -61,"), "{why}");
+    let Some(Error::Problem(problem)) = &items[3].error else { panic!("{items:?}") };
+    assert_eq!(problem.kind, "illegal_argument_exception");
+    assert!(problem.reason.contains("immense term in field=\"whole\""), "{}", problem.reason);
+    let why = &problem.cause.as_ref().unwrap().reason;
+    assert_eq!(why, "bytes can be at most 32766 in length; got 32768");
 }
 
 /// Many writers bring fields of their own at the same time, on two nodes.

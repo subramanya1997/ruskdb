@@ -109,7 +109,7 @@ pub(super) async fn recoveries(node: &Node, index: &str, params: &Params) -> Res
     let expand = expand(params, Expand::INDEXES)?;
     let found = node.metastore.find(index, &expand, node.config.search.manifest_staleness).await?;
     let (detailed, human) = (flag(params, "detailed"), flag(params, "human"));
-    let wanted = found.iter().filter(|_| !flag(params, "active_only"));
+    let wanted = found.iter().filter(|m| m.config.unusable.is_none() && !flag(params, "active_only"));
     wanted.map(|m| Ok((m.config.name.clone(), recovered(node, m, detailed, human)?))).collect()
 }
 

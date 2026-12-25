@@ -116,7 +116,7 @@ async fn what_a_stream_refuses_is_kept() {
 
     // What is the fault of the request is not kept.
     for (path, body) in [
-        ("/logs/_doc", r#"{"@timestamp":"#),
+        ("/logs/_doc", ""),
         ("/logs/_doc?op_type=index", r#"{"@timestamp":1}"#),
         ("/logs/_doc?routing=1", r#"{"@timestamp":1}"#),
         ("/logs/_doc?require_alias=true", r#"{"@timestamp":1,"n":"x"}"#),
@@ -132,6 +132,8 @@ async fn what_a_stream_refuses_is_kept() {
     assert_eq!(count(&api, "logs::failures").await, 4);
 
     // If it cannot be kept, the answer has both reasons.
+    let (status, answer) = api.text("POST", "/logs/_doc", r#"{"@timestamp":"#).await;
+    assert!(status == 400 && answer.contains(r#""failure_store":"failed""#), "{answer}");
     let store = stores(&api, "logs").await.remove(0);
     api.ok("PUT", &format!("/{store}/_settings"), json!({ "index.blocks.write": true })).await;
     let item = bulk(&api, "logs", &[r#"{"@timestamp":1,"n":"x"}"#]).await.remove(0);
@@ -153,6 +155,104 @@ async fn what_a_stream_refuses_is_kept() {
     // With the streams their failures are gone.
     api.ok("DELETE", "/_data_stream/logs*", Value::Null).await;
     assert_eq!(count(&api, ".fs-*").await, 0);
+}
+
+/// Whoever may have to send a document again is not told that all is well.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_not_wrong_with_a_document_is_returned() {
+    let api = with_failures(enabled()).await;
+    assert_eq!(api.text("POST", "/logs-2/_doc", "").await.0, 400);
+    assert_eq!(api.call("HEAD", "/logs-2", Value::Null).await.0, 404, "nothing was sent");
+
+    let first = api.ok("POST", "/logs/_doc?refresh=true", json!({ "@timestamp": TIME, "n": 1 })).await;
+    let (index, id) = (first["_index"].as_str().unwrap(), first["_id"].as_str().unwrap());
+    // A change of a document that is there.
+    let current = format!("if_seq_no={}&if_primary_term={}", first["_seq_no"], first["_primary_term"]);
+    let bad = json!({ "@timestamp": TIME, "bad": 1 });
+    let wrong = json!({ "@timestamp": TIME, "n": "x" });
+    for (condition, doc, status) in [
+        ("if_seq_no=99&if_primary_term=1", json!({ "@timestamp": TIME, "n": 2 }), 409),
+        (&*current, wrong, 400),
+        (&*current, bad, 500),
+    ] {
+        let path = format!("/{index}/_doc/{id}?{condition}");
+        let (answered, answer) = api.call("PUT", &path, doc.clone()).await;
+        assert_eq!((answered, answer.get("failure_store")), (status, None), "{doc}: {answer}");
+        assert!(answer["error"].get("failure_store").is_none(), "{answer}");
+
+        let numbers: Vec<u64> = condition.split(['=', '&']).filter_map(|part| part.parse().ok()).collect();
+        let about = json!({
+            "_index": index, "_id": id, "if_seq_no": numbers[0], "if_primary_term": numbers[1],
+        });
+        let lines = format!("{}\n{doc}\n", json!({ "index": about }));
+        let answer: Value = serde_json::from_str(&api.text("POST", "/_bulk", lines).await.1).unwrap();
+        let item = &answer["items"][0]["index"];
+        assert_eq!((&item["status"], item.get("failure_store")), (&json!(status), None), "{answer}");
+    }
+    assert_eq!(api.get(&format!("/{index}/_doc/{id}")).await["_source"]["n"], 1);
+    assert_eq!(count(&api, "logs::failures").await, 0);
+
+    // No room is left on the disk, or somebody wants no more documents.
+    let block = async |name: &str, on: bool| {
+        let settings = json!({ "index.blocks": { name: on } });
+        api.ok("PUT", &format!("/{index}/_settings"), settings).await;
+    };
+    for (name, status, kept) in [("read_only_allow_delete", 429, 0), ("write", 201, 2)] {
+        block(name, true).await;
+        let doc = json!({ "@timestamp": TIME, "n": 3 });
+        assert_eq!(api.call("POST", "/logs/_doc", doc.clone()).await.0, status, "{name}");
+        let item = bulk(&api, "logs", &[&doc.to_string()]).await.remove(0);
+        assert_eq!(item["status"], status, "{item}");
+        block(name, false).await;
+        assert_eq!(count(&api, "logs::failures").await, kept, "{name}");
+    }
+
+    let lines = |flag: Value| {
+        let about = json!({ "create": { "_index": "logs", "require_alias": flag } });
+        format!("{about}\n{{\"@timestamp\":1}}\n")
+    };
+    let answer = api.text("POST", "/_bulk", lines(json!("true"))).await.1;
+    assert!(answer.contains(r#""status":404"#), "{answer}");
+    assert_eq!(api.text("POST", "/_bulk", lines(json!("maybe"))).await.0, 400);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn copies_that_a_stream_refuses_are_kept() {
+    let api = with_failures(enabled()).await;
+    api.ok("PUT", "/from", json!({ "mappings": { "properties": { "n": { "type": "keyword" } } } })).await;
+    for (id, doc) in [
+        json!({ "@timestamp": TIME, "n": 1 }),
+        json!({ "@timestamp": TIME, "n": "x" }),
+        json!({ "@timestamp": TIME, "bad": 1 }),
+        json!({ "n": 1 }),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        api.ok("PUT", &format!("/from/_doc/{id}?refresh=true"), doc).await;
+    }
+    let copy = |to: &str| {
+        let to = json!({ "index": to, "op_type": "create" });
+        json!({ "conflicts": "proceed", "source": { "index": "from" }, "dest": to })
+    };
+    let done = api.ok("POST", "/_reindex?refresh=true", copy("logs")).await;
+    assert_eq!((&done["created"], &done["failures"]), (&json!(4), &json!([])), "{done}");
+    assert_eq!((count(&api, "logs").await, count(&api, "logs::failures").await), (1, 3));
+    let hits = &api.get("/logs::failures/_search").await["hits"]["hits"];
+    for hit in hits.as_array().unwrap() {
+        assert_eq!(hit["_source"]["document"]["index"], "logs", "{hit}");
+        assert!(hit["_source"]["document"]["id"].is_string(), "{hit}");
+    }
+    // One that is there already is a conflict.
+    let done = api.ok("POST", "/_reindex?refresh=true", copy("logs")).await;
+    assert_eq!((&done["created"], &done["version_conflicts"]), (&json!(3), &json!(1)), "{done}");
+    assert_eq!((count(&api, "logs").await, count(&api, "logs::failures").await), (1, 6));
+
+    prepare(&api, json!({ "failure_store": { "enabled": false } })).await;
+    let (status, done) = api.call("POST", "/_reindex?refresh=true", copy("logs-2")).await;
+    let failures = done["failures"].as_array().unwrap();
+    assert!(status >= 400 && !failures.is_empty(), "{done}");
+    assert_eq!(done["created"].as_u64().unwrap() + failures.len() as u64, 4, "{done}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -217,6 +317,15 @@ async fn failures_are_only_found_if_asked_for() {
     assert_eq!(rolled["new_index"], fail(&api, "logs").await);
     let resolved = api.get("/_resolve/index/lo*::failures").await;
     assert_eq!(resolved["data_streams"][0]["backing_indices"], json!([first, rolled["new_index"]]));
+    // The name of the stream means what it has taken.
+    for (index, found) in [("logs", 0), ("a", 0), (&*first, 1), (".fs-logs*", 2)] {
+        let query = json!({ "query": { "wildcard": { "_index": index } } });
+        let answer = api.ok("POST", "/logs::failures/_count", query).await;
+        assert_eq!(answer["count"], found, "{index}");
+    }
+    // The age of a stream is that of all it keeps.
+    let stats = api.get("/_data_stream/logs/_stats").await;
+    assert!(stats["data_streams"][0]["maximum_timestamp"].as_u64() > Some(1_600_000_000_000), "{stats}");
     // Only its own index can say what is in a failure, by a query as well.
     let script = json!({ "script": { "source": "ctx._source.seen = true" } });
     let changed = api.ok("POST", "/logs::failures/_update_by_query?refresh=true", script).await;
@@ -253,6 +362,24 @@ async fn failures_are_only_found_if_asked_for() {
     assert_eq!((stores(&api, "logs").await.len(), count(&api, &first).await), (0, 1));
     api.ok("POST", "/_data_stream/_modify", change("add_backing_index", &first)).await;
     assert_eq!(stores(&api, "logs").await, [&*first]);
+    // An index that does not get in stays as it is.
+    api.ok("PUT", "/other", json!({ "mappings": { "properties": { "@timestamp": { "type": "date" } } } }))
+        .await;
+    let before = api.node.metastore.refresh("other").await.unwrap();
+    let about =
+        |failures: bool| json!({ "data_stream": "logs", "index": "other", "failure_store": failures });
+    for actions in [
+        json!([{ "add_backing_index": about(true) }, { "add_backing_index": about(false) }]),
+        json!([
+            { "add_backing_index": about(false) },
+            { "remove_backing_index": about(false) },
+            { "remove_backing_index": about(false) },
+        ]),
+    ] {
+        let body = json!({ "actions": actions });
+        assert_eq!(api.refused("POST", "/_data_stream/_modify", body).await.0, 400);
+        assert_eq!(api.node.metastore.refresh("other").await.unwrap(), before);
+    }
     // One that a stream has given up does not come back by another request.
     api.ok("DELETE", &format!("/{last}"), Value::Null).await;
 }

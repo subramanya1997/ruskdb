@@ -232,6 +232,10 @@ impl HighlightSpec {
         self.fields.iter().filter_map(|(_, asked)| asked.query.as_ref())
     }
 
+    pub(crate) fn queries_mut(&mut self) -> impl Iterator<Item = &mut Value> {
+        self.fields.iter_mut().filter_map(|(_, asked)| asked.query.as_mut())
+    }
+
     pub fn from_json(value: &Value) -> Result<Self> {
         let section = Options::of(SECTION, value)?;
         let base = Asked::default().with(&section)?;

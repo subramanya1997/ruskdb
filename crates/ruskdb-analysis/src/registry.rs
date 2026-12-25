@@ -10,9 +10,11 @@ use crate::analyze::VALUE_GAP;
 use crate::chars::CharFilter;
 use crate::filters::{self, Filter};
 use crate::options::Options;
-use crate::synonyms::{self, SynonymMap};
+use crate::synonyms::{self, Rules, Shelf, Source, SynonymMap, SynonymSets};
 use crate::tokenizers::Tokenizer;
-use crate::{Analyzer, Inner, Named, Tokens, bad, builtin, chars};
+use crate::{
+    Analyzer, Expansion, Inner, MAX_OLDER_WORD, MAX_WORD, Named, SHORT_TEXT, Tokens, bad, builtin, chars,
+};
 
 /// The analyzers and normalizers of one index.
 pub struct Registry {
@@ -25,8 +27,15 @@ pub struct Registry {
     limits: GramLimits,
     /// Set when there is no index.
     global: bool,
-    /// See [`of_older`](Self::of_older).
+    /// The sets of synonyms, if anybody has looked them up.
+    sets: Option<SynonymSets>,
+    /// Whether somebody wants to see what synonyms from sets do to a text,
+    /// besides what they do to a query.
+    shows_sets: bool,
+    /// See [`for_index`](Self::for_index).
     drops_empty: bool,
+    /// Bytes that a word may have.
+    longest: usize,
 }
 
 /// An analyzer put together for one request: names or definitions.
@@ -84,12 +93,17 @@ impl Place<'_> {
     }
 }
 
-fn kind_of<'a>(name: &'a str, def: Option<&'a Value>) -> &'a str {
+pub(crate) fn kind_of<'a>(name: &'a str, def: Option<&'a Value>) -> &'a str {
     def.and_then(|d| d.get("type")).and_then(Value::as_str).unwrap_or(name)
 }
 
+/// Whether an analyzer is put together from parts.
+pub(crate) fn is_custom(def: &Value) -> bool {
+    matches!(def.get("type").and_then(Value::as_str), None | Some("custom"))
+}
+
 /// What an entry of such a list is called, and its definition if it has one.
-fn name_of(item: &Value) -> (String, Option<&Value>) {
+pub(crate) fn name_of(item: &Value) -> (String, Option<&Value>) {
     match item {
         Value::String(name) => (name.clone(), None),
         _ => (kind_of("", Some(item)).to_string(), Some(item)),
@@ -97,7 +111,7 @@ fn name_of(item: &Value) -> (String, Option<&Value>) {
 }
 
 /// The entries of a list of filters: names, or definitions given in place.
-fn named_or_inline(def: &Value, key: &str) -> Vec<Value> {
+pub(crate) fn named_or_inline(def: &Value, key: &str) -> Vec<Value> {
     match def.get(key) {
         Some(Value::Array(items)) if items.iter().any(Value::is_object) => items.clone(),
         _ => Options::new(Some(def)).list(key).unwrap_or_default().into_iter().map(Value::String).collect(),
@@ -105,22 +119,33 @@ fn named_or_inline(def: &Value, key: &str) -> Vec<Value> {
 }
 
 impl Registry {
-    /// Builds every analyzer and normalizer the settings define.
+    /// Builds every analyzer and normalizer the settings define. Those with
+    /// synonyms from sets do without them.
     pub fn new(config: &AnalysisConfig) -> Result<Self> {
-        Self::building(config, false)
+        Self::for_index(config, false, None)
     }
 
-    /// The same for an index of an older format. Those do not have the words
-    /// that a filter has taken every letter from, so they are not to be looked
-    /// for either.
-    pub fn of_older(config: &AnalysisConfig) -> Result<Self> {
-        Self::building(config, true)
-    }
-
-    fn building(config: &AnalysisConfig, drops_empty: bool) -> Result<Self> {
-        let mut registry = Self { config: config.clone(), drops_empty, ..Self::empty(false, false) };
+    /// The same for an index, for searches with the sets of synonyms.
+    ///
+    /// Those of an `older` format do not have the words that a filter has
+    /// taken every letter from, nor very long ones, so they are not to be
+    /// looked for either.
+    pub fn for_index(config: &AnalysisConfig, older: bool, sets: Option<SynonymSets>) -> Result<Self> {
+        let longest = if older { MAX_OLDER_WORD } else { MAX_WORD };
+        let config = config.clone();
+        let mut registry = Self { config, sets, drops_empty: older, longest, ..Self::empty(false, false) };
         registry.define_all()?;
         Ok(registry)
+    }
+
+    /// Whether the sets of synonyms are what the filters of an index need
+    /// that are not lenient: that they are all there, and every rule means
+    /// something.
+    pub fn check_sets(config: &AnalysisConfig, sets: SynonymSets) -> Result<()> {
+        let names = synonyms::exacting(config);
+        let registry =
+            Self { config: config.clone(), sets: Some(sets), shows_sets: true, ..Self::empty(false, false) };
+        names.iter().try_for_each(|name| registry.define(name, &config.analyzer[name]).map(|_| ()))
     }
 
     /// The same for a new index: everything that is not supported is
@@ -139,7 +164,10 @@ impl Registry {
             filters: Vec::new(),
         };
         for (name, def) in &config.filter {
-            check("filter", name, def, |def| registry.filter(name, def, &nothing))?;
+            check("filter", name, def, |def| match filters::is_synonym(kind_of(name, def)) {
+                true => synonyms::check_unused(&Options::new(def)),
+                false => registry.filter(name, def, &nothing).map(|_| ()),
+            })?;
         }
         if let Some(name) = config.analyzer.keys().find(|name| name.starts_with('_')) {
             return Err(bad(format!("analyzer name must not start with '_'. got \"{name}\"")));
@@ -149,21 +177,49 @@ impl Registry {
     }
 
     /// For requests that name no index and can only use what is built in.
-    pub fn global() -> Self {
-        Self::empty(true, true)
+    pub fn global(sets: SynonymSets) -> Self {
+        Self { sets: Some(sets), shows_sets: true, ..Self::empty(true, true) }
     }
 
     /// For requests about an index: it may have parts that would be refused
-    /// today, but what a request defines is new.
-    pub fn for_requests(config: &AnalysisConfig, limits: GramLimits) -> Result<Self> {
-        Ok(Self { strict: true, limits, ..Self::new(config)? })
+    /// today, but what a request defines is new. Analyzers are built when
+    /// they are asked for.
+    pub fn for_requests(config: &AnalysisConfig, limits: GramLimits, sets: SynonymSets) -> Self {
+        Self { config: config.clone(), limits, global: false, ..Self::global(sets) }
     }
 
     fn empty(strict: bool, global: bool) -> Self {
-        let config = AnalysisConfig::default();
-        let limits = GramLimits::default();
-        let (built, normalizers) = (BTreeMap::new(), BTreeMap::new());
-        Self { config, built, normalizers, strict, limits, global, drops_empty: false }
+        Self {
+            config: AnalysisConfig::default(),
+            built: BTreeMap::new(),
+            normalizers: BTreeMap::new(),
+            strict,
+            limits: GramLimits::default(),
+            global,
+            sets: None,
+            shows_sets: false,
+            drops_empty: false,
+            longest: MAX_WORD,
+        }
+    }
+
+    /// This one for what the index has already.
+    fn of_index(&self) -> Self {
+        let (config, sets) = (self.config.clone(), self.sets.clone());
+        Self { config, sets, shows_sets: self.shows_sets, ..Self::empty(false, false) }
+    }
+
+    pub(crate) fn sets(&self) -> Option<&SynonymSets> {
+        self.sets.as_ref()
+    }
+
+    pub(crate) fn shows_sets(&self) -> bool {
+        self.shows_sets
+    }
+
+    /// The analyzers that the settings define.
+    pub fn defined(&self) -> impl Iterator<Item = &Analyzer> {
+        self.built.values()
     }
 
     fn define_all(&mut self) -> Result<()> {
@@ -185,9 +241,10 @@ impl Registry {
 
     /// Nothing when there is no analyzer of this name.
     pub fn find_analyzer(&self, name: &str) -> Result<Option<Analyzer>> {
-        match self.built.get(name) {
-            Some(analyzer) => Ok(Some(analyzer.clone())),
-            None => match builtin::definition(
+        match (self.built.get(name), self.config.analyzer.get(name)) {
+            (Some(analyzer), _) => Ok(Some(analyzer.clone())),
+            (None, Some(def)) => self.of_index().define(name, def).map(Some),
+            (None, None) => match builtin::definition(
                 if name == "default" { "standard" } else { name },
                 &Options::new(None),
             )? {
@@ -202,6 +259,9 @@ impl Registry {
     }
 
     pub fn find_normalizer(&self, name: &str) -> Result<Option<Analyzer>> {
+        if let (None, Some(def)) = (self.normalizers.get(name), self.config.normalizer.get(name)) {
+            return self.of_index().define_normalizer(name, def).map(Some);
+        }
         match (self.normalizers.get(name), name) {
             (Some(normalizer), _) => Ok(Some(normalizer.clone())),
             (None, "lowercase") => self.define_normalizer(name, &json!({ "type": name })).map(Some),
@@ -210,10 +270,10 @@ impl Registry {
     }
 
     fn define(&self, name: &str, def: &Value) -> Result<Analyzer> {
-        let kind = match def.get("type").and_then(Value::as_str) {
-            None | Some("custom") => return self.custom_analyzer(name, def),
-            Some(kind) => kind,
-        };
+        if is_custom(def) {
+            return self.custom_analyzer(name, def);
+        }
+        let kind = kind_of("", Some(def));
         match builtin::definition(kind, &Options::new(Some(def)))? {
             Some(def) => self.built_in(name, &def),
             None => Err(bad(format!("Unknown analyzer type [{kind}] for [{name}]"))),
@@ -223,7 +283,8 @@ impl Registry {
     /// Builds an analyzer that comes with us, which does not see what an
     /// index calls `stop` or `lowercase`.
     fn built_in(&self, name: &str, def: &Value) -> Result<Analyzer> {
-        let analyzer = Self::empty(self.strict, false).custom_analyzer(name, def)?;
+        let plain = Self { longest: self.longest, ..Self::empty(self.strict, false) };
+        let analyzer = plain.custom_analyzer(name, def)?;
         Ok(analyzer.built_in())
     }
 
@@ -291,7 +352,7 @@ impl Registry {
             }
             parts.char_filters.push(Named { name, part });
         }
-        let mut synonym_rules = Vec::new();
+        let mut synonyms = Synonyms::default();
         for item in named_or_inline(def, "filter") {
             let (name, inline) = name_of(&item);
             if name.is_empty() {
@@ -303,10 +364,7 @@ impl Registry {
                 return Err(bad(format!("Custom normalizer [{owner}] may not use filter [{name}]")));
             }
             if filters::is_synonym(kind) {
-                synonym_rules.extend(
-                    synonyms::rules(&name, &Options::new(def), self.strict)
-                        .map_err(|e| context("filter", &name, e))?,
-                );
+                synonyms.add(&name, def, self).map_err(|e| context("filter", &name, e))?;
             } else {
                 steps.push(json!(["filter", name, def]));
             }
@@ -318,7 +376,7 @@ impl Registry {
             true => 0,
             false => Options::new(Some(def)).number("position_increment_gap", VALUE_GAP)?,
         };
-        Ok(finish(parts, steps, &synonym_rules, gap, self.drops_empty))
+        Ok(finish(parts, steps, &synonyms, gap, self.drops_empty, self.longest))
     }
 
     /// Puts an analyzer together from the parts a request names or defines.
@@ -346,7 +404,7 @@ impl Registry {
             }
             parts.filters.push(Named { name, part: Arc::new(part) });
         }
-        Ok(finish(parts, Vec::new(), &[], VALUE_GAP, self.drops_empty))
+        Ok(finish(parts, Vec::new(), &Synonyms::default(), VALUE_GAP, self.drops_empty, self.longest))
     }
 
     /// The name and the definition of a part of a request.
@@ -420,13 +478,52 @@ fn check<T>(what: &str, name: &str, def: &Value, build: impl Fn(Option<&Value>) 
     }
 }
 
+/// The rules of all filters of synonyms of an analyzer.
+#[derive(Default)]
+struct Synonyms<'a> {
+    rules: Vec<Rules>,
+    /// What tells them from others, as far as they are from sets.
+    keys: Vec<Value>,
+    shelf: Option<&'a Arc<dyn Shelf>>,
+}
+
+impl<'a> Synonyms<'a> {
+    fn add(&mut self, name: &str, def: Option<&Value>, registry: &'a Registry) -> Result<()> {
+        let options = Options::new(def);
+        self.rules.push(synonyms::rules(name, &options, registry.strict, registry.sets())?);
+        let mut key = vec![json!(def)];
+        if let (Some(Source::Sets(names)), Some(sets)) = (Source::of(&options)?, registry.sets()) {
+            key.push(json!(sets.keys(&names)));
+            self.shelf = sets.shelf();
+        }
+        self.keys.push(key.into());
+        Ok(())
+    }
+
+    /// Analyzes the rules with the steps that the text goes through which
+    /// they will be compared with.
+    fn analyzed(&self, analyzer: &Analyzer) -> Option<Arc<SynonymMap>> {
+        let rules = || self.rules.iter().flat_map(|rules| &rules.list).map(|(_, rule)| rule);
+        rules().next()?;
+        let mut make = || Arc::new(SynonymMap::new(rules(), analyzer));
+        Some(match self.shelf {
+            Some(shelf) => {
+                let key = json!([analyzer.identity(), analyzer.0.drops_empty, self.keys]);
+                shelf.get_or_make(key.to_string(), &mut make)
+            }
+            None => make(),
+        })
+    }
+}
+
 /// Works out which filters an index runs, and what it leaves to the query.
 fn finish(
     parts: Parts,
     mut steps: Vec<Value>,
-    synonym_rules: &[synonyms::Rule],
+    synonyms: &Synonyms<'_>,
     value_gap: usize,
     drops_empty: bool,
+    longest: usize,
 ) -> Analyzer {
     let mut indexed: Vec<Arc<Filter>> = parts
         .filters
@@ -443,12 +540,15 @@ fn finish(
         None => None,
     };
     let identity = Value::Array(steps).to_string();
-    // Synonym rules are analyzed by the same steps as the text they will be
-    // compared with.
     let keeps_words = parts.char_filters.is_empty()
         && matches!(parts.tokenizer.part, Tokenizer::Keyword)
         && indexed.iter().all(|filter| filter.keeps_words());
-    let mut inner = Inner {
+    // Beginnings are short, whatever the word is.
+    let is_cut = matches!(expansion, Some((Expansion::Prefix { .. }, _)));
+    let may_be_long = parts.tokenizer.part.longest().is_none_or(|longest| longest > SHORT_TEXT);
+    let inner = Inner {
+        longest,
+        refuses_long: may_be_long && longest == MAX_WORD && !is_cut,
         keeps_words,
         reads_offsets: parts.filters.iter().any(|filter| filter.part.reads_offsets),
         parts,
@@ -460,11 +560,11 @@ fn finish(
         custom: true,
         drops_empty,
     };
-    if !synonym_rules.is_empty() {
-        let plain = Analyzer(Arc::new(inner));
-        let synonyms = Some(SynonymMap::new(synonym_rules, &plain));
-        inner = Arc::try_unwrap(plain.0).unwrap_or_else(|_| unreachable!("the analyzer was not shared"));
-        inner.synonyms = synonyms;
+    let mut analyzer = Analyzer(Arc::new(inner));
+    if let Some(synonyms) = synonyms.analyzed(&analyzer)
+        && let Some(inner) = Arc::get_mut(&mut analyzer.0)
+    {
+        inner.synonyms = Some(synonyms);
     }
-    Analyzer(Arc::new(inner))
+    analyzer
 }

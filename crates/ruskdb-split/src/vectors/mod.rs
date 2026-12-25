@@ -5,6 +5,7 @@
 //! a split is written it is not known yet which document gets which number,
 //! so vectors wait in a [`spool`] until it is.
 
+mod count;
 mod file;
 mod spool;
 
@@ -16,6 +17,7 @@ use serde_json::Value;
 
 use crate::document::refused;
 
+pub use count::count_vectors;
 pub(crate) use file::vectors_path;
 pub use file::{DocIds, FieldVectors, Magnitudes, Part, SegmentVectors, join_vectors};
 pub(crate) use spool::Owner;

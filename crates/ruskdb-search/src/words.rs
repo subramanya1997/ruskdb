@@ -17,6 +17,7 @@ use tantivy::index::SegmentId;
 use tantivy::postings::TermInfo;
 use tantivy::schema::Field;
 use tantivy::{InvertedIndexReader, SegmentReader};
+use tantivy_fst::Automaton;
 
 /// Memory for all of them together. The least used ones are dropped first.
 const CACHE_BYTES: u64 = 384 << 20;
@@ -116,17 +117,19 @@ impl Words {
             match self.bytes(middle).cmp(word) {
                 Ordering::Less => from = middle + 1,
                 Ordering::Greater => to = middle,
-                Ordering::Equal => {
-                    let range = |starts: &[u32]| starts[middle] as usize..starts[middle + 1] as usize;
-                    return Some(TermInfo {
-                        doc_freq: self.doc_freqs[middle],
-                        postings_range: range(&self.postings),
-                        positions_range: range(&self.positions),
-                    });
-                }
+                Ordering::Equal => return Some(self.info(middle)),
             }
         }
         None
+    }
+
+    fn info(&self, word: usize) -> TermInfo {
+        let range = |starts: &[u32]| starts[word] as usize..starts[word + 1] as usize;
+        TermInfo {
+            doc_freq: self.doc_freqs[word],
+            postings_range: range(&self.postings),
+            positions_range: range(&self.positions),
+        }
     }
 
     /// Words must be added in order.
@@ -195,6 +198,54 @@ impl Words {
         }
         found
     }
+
+    /// Calls `found` with every word that `automaton` accepts, in order, and
+    /// where its documents are.
+    pub(crate) fn each_accepted<A: Automaton, E>(
+        &self,
+        automaton: &A,
+        mut found: impl FnMut(&[u8], &TermInfo) -> Result<(), E>,
+    ) -> Result<(), E> {
+        // The state after each letter of the current word.
+        let mut states = vec![automaton.start()];
+        let mut at = 0;
+        while at < self.ends.len() {
+            // See `matching`.
+            states.truncate(usize::from(self.shared[at]) + 1);
+            let word = self.bytes(at);
+            let mut lost = false;
+            for &byte in &word[states.len() - 1..] {
+                let last = &states[states.len() - 1];
+                if automaton.will_always_match(last) {
+                    break;
+                }
+                let next = automaton.accept(last, byte);
+                if !automaton.can_match(&next) {
+                    lost = true;
+                    break;
+                }
+                states.push(next);
+            }
+            let (followed, last) = (states.len() - 1, &states[states.len() - 1]);
+            if lost {
+                at = next_sharing_at_most(&self.shared, at + 1, followed.min(255) as u8);
+                continue;
+            }
+            // What is certain after some letters is so for all words that
+            // share them.
+            let end = match (automaton.will_always_match(last), followed) {
+                (true, 0) => self.ends.len(),
+                (true, 1..=255) => next_sharing_at_most(&self.shared, at + 1, followed as u8 - 1),
+                (true, _) => at + 1,
+                (false, _) => at + usize::from(automaton.is_match(last)),
+            };
+            for word in at..end {
+                found(self.bytes(word), &self.info(word))?;
+            }
+            at = end.max(at + 1);
+        }
+        Ok(())
+    }
 }
 
 /// The first position from `at` on whose number is at most `most`, or the
@@ -223,6 +274,7 @@ fn next_sharing_at_most(shared: &[u8], mut at: usize, most: u8) -> usize {
 mod tests {
     use super::Words;
     use crate::fuzzy::edit_distance;
+    use crate::query::automaton::{DEFAULT_STATES, Effort, near, prefix, wildcard};
 
     fn words(mut list: Vec<String>) -> Words {
         list.sort();
@@ -231,27 +283,68 @@ mod tests {
         for (i, word) in list.iter().enumerate() {
             words.push(word.as_bytes(), i as u32 + 1);
         }
+        words.postings = (0..=list.len() as u32).collect();
+        words.positions = words.postings.clone();
         words
     }
 
-    /// Finds what comparing with every word finds.
-    #[test]
-    fn finds_every_neighbour() {
+    fn some_words() -> (Vec<String>, impl FnMut(u64) -> String) {
         // A small xorshift: the same words every time.
         let mut seed = 0x2545_f491_4f6c_dd1d_u64;
-        let mut random = |below: u64| {
+        let mut random = move |below: u64| {
             seed ^= seed << 13;
             seed ^= seed >> 7;
             seed ^= seed << 17;
             seed % below
         };
         let letters = ['a', 'b', '1', '2', '-', 'é', '漢'];
-        let mut word = |longest: u64| -> String {
+        let mut word = move |longest: u64| -> String {
             (0..random(longest) + 1).map(|_| letters[random(letters.len() as u64) as usize]).collect()
         };
         let mut list: Vec<String> = (0..3000).map(|_| word(8)).collect();
         // Longer than the shared length can say.
         list.extend((0..40).map(|_| format!("{}{}", "ab".repeat(140), word(4))));
+        (list, word)
+    }
+
+    #[test]
+    fn finds_all_that_match_a_pattern() {
+        let (list, _) = some_words();
+        let words = words(list.clone());
+        let effort = || Effort::new(DEFAULT_STATES);
+        let long = "ab".repeat(130);
+        for matcher in [
+            wildcard("*", false, &mut effort()),
+            wildcard("a*b?*", false, &mut effort()),
+            wildcard("*1-*", false, &mut effort()),
+            wildcard("zz*", false, &mut effort()),
+            prefix("", false, &mut effort()),
+            prefix("b", false, &mut effort()),
+            prefix("\u{e9}a", false, &mut effort()),
+            prefix(&long, false, &mut effort()),
+            near("ab12", 2, 0, true, &mut effort()).map(|near| near.of_beginnings(1, 5)),
+        ] {
+            let Ok(matcher) = matcher else { panic!("too much") };
+            let mut found = Vec::new();
+            let all = words.each_accepted(&matcher, |word, info| {
+                found.push((
+                    String::from_utf8_lossy(word).into_owned(),
+                    info.doc_freq,
+                    info.postings_range.start,
+                ));
+                Ok::<(), ()>(())
+            });
+            assert!(all.is_ok());
+            let all = (0..words.ends.len()).map(|n| (words.text(n as u32).to_string(), n as u32 + 1, n));
+            let expected: Vec<_> = all.filter(|(word, ..)| matcher.matches(word)).collect();
+            assert_eq!(found, expected, "{}", matcher.text);
+        }
+    }
+
+    /// Finds what comparing with every word finds.
+    #[test]
+    fn finds_every_neighbour() {
+        let (list, mut word) = some_words();
         let words = words(list.clone());
         let typed: Vec<String> =
             (0..150).map(|_| word(9)).chain([list[3010].clone(), String::new()]).collect();

@@ -3,7 +3,7 @@
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
-use ruskdb_common::{Error, Mapping, Problem};
+use ruskdb_common::{Error, Problem};
 use ruskdb_metastore::Expand;
 use ruskdb_metastore::names::check_plain;
 use serde_json::{Map, Value, json};
@@ -36,14 +36,13 @@ pub(super) async fn put_mapping(
         return Err(Error::from(Problem::bad("parse_exception", "request body is required")).into());
     }
     check_plain(&index)?;
-    let mapping = Mapping::from_request(&body)?;
-    about_source_mode(&body);
     let expand = expand(&params, CHANGED)?;
     let index = match flag(&params, "write_index_only") {
         true => node.index_to_write(&index, Goal::default(), false).await?.index.into_owned(),
         false => index,
     };
-    node.grow_mapping(&index, &expand, &mapping).await?;
+    node.grow_mapping(&index, &expand, &body).await?;
+    about_source_mode(&body);
     Ok(Json(json!({ "acknowledged": true })))
 }
 
@@ -100,8 +99,9 @@ pub(super) async fn open(
 ) -> ApiResult {
     check_waiting(&params)?;
     node.require_names(&index).await?;
-    node.set_closed(&index, &expand(&params, OPEN_OR_CLOSED)?, false).await?;
-    Ok(Json(json!({ "acknowledged": true, "shards_acknowledged": true })))
+    let opened = node.set_closed(&index, &expand(&params, OPEN_OR_CLOSED)?, false).await?;
+    let usable = opened.iter().all(|index| node.is_usable(index));
+    Ok(Json(json!({ "acknowledged": true, "shards_acknowledged": usable })))
 }
 
 fn read_block(name: &str) -> Result<Block, Error> {

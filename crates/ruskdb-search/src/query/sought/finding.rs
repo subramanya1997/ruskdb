@@ -303,7 +303,8 @@ impl<'a, 'h> Finding<'a, 'h> {
             places.into_iter().map(|place| Stretch::new(place, place + 1)).collect()
         };
         let found = intervals.stretches(&mut stretches).map_err(err)?;
-        let found: Vec<(u32, u32)> = found.iter().map(|one| (one.start, one.end - 1)).collect();
+        let beyond = intervals.beyond();
+        let found: Vec<(u32, u32)> = found.iter().map(|one| (one.start, one.end - 1 + beyond)).collect();
         if self.sought.how != How::Whole {
             let inside = within(words.into_iter(), |word| self.position(word), &found).collect();
             self.add_words(inside, weight);
@@ -329,7 +330,9 @@ impl<'a, 'h> Finding<'a, 'h> {
                 let numbers = terms.iter().filter_map(|term| self.sought.numbers.get(term.value().as_str()?));
                 self.places(&Test::AnyOf(numbers.collect()))
             }
-            Wanted::Like { matcher, .. } => self.places(&Test::Like(matcher.clone())),
+            Wanted::Like { matcher, .. } | Wanted::Every { matcher, .. } => {
+                self.places(&Test::Like(matcher.clone()))
+            }
             Wanted::Near(near) => self.places(&Test::Near(near.clone())),
             Wanted::Between { lower, upper, .. } => self.places(&Test::Between(lower.clone(), upper.clone())),
         }

@@ -132,13 +132,16 @@ type Visit<'n, 'v, 'f> = dyn FnMut(&str, Found<'n>, &'v Value) -> Result<()> + '
 /// Goes through the values in an object with their full keys.
 struct Walk<'n, 'v, 'f> {
     key: String,
+    /// Whether a name led here that goes on after that of the field.
+    named: bool,
     depth_limit: usize,
     visit: &'f mut Visit<'n, 'v, 'f>,
 }
 
 /// Calls `visit` for each value in an object, those of lists one by one. The
 /// keys that have fields of their own are below `node`. `before` is where in
-/// the field the object is.
+/// the field the object is. Only that can be the name of a field that is no
+/// key of this one, but has a name that begins with its name.
 pub(crate) fn each_value<'n, 'v>(
     node: Option<&'n Node>,
     before: Option<&str>,
@@ -159,7 +162,7 @@ pub(crate) fn each_value<'n, 'v>(
             _ => Ok(()),
         }
     }
-    run(&mut Walk { key: String::new(), depth_limit, visit }, node, before, value)
+    run(&mut Walk { key: String::new(), named: before.is_some(), depth_limit, visit }, node, before, value)
 }
 
 impl<'n, 'v> Walk<'n, 'v, '_> {
@@ -179,11 +182,12 @@ impl<'n, 'v> Walk<'n, 'v, '_> {
     }
 
     fn value(&mut self, node: Option<&'n Node>, value: &'v Value, depth: usize) -> Result<()> {
+        let is_field = |node: &Node| node.leaf && (node.keyed || self.named && depth == 1);
         match (node, value) {
-            (Some(node), Value::Array(items)) if node.leaf && has_objects(items) => {
+            (Some(node), Value::Array(items)) if is_field(node) && has_objects(items) => {
                 self.apart(node, items, depth)
             }
-            (Some(node), value) if node.leaf && !value.is_object() => {
+            (Some(node), value) if is_field(node) && !value.is_object() => {
                 (self.visit)(&self.key, Found::Mapped(node), value)
             }
             (_, Value::Array(items)) => items.iter().try_for_each(|item| self.value(node, item, depth)),
