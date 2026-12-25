@@ -264,9 +264,13 @@ impl Source {
         if zone.is_some() && !held.is_date() && accepts != Accepts::Dates {
             return Err(no_custom("time zones"));
         }
+        let computed = Computed::of(name, binding.ctx.builder.fields(), &binding.occasion.mishap);
         let format = match (held, &self.format) {
             (Held::Date | Held::DateNanos, pattern) => {
-                let own = binding.ctx.config.mapping.get(name).and_then(|field| field.text("format"));
+                let own = match &computed {
+                    Some(computed) => Some(computed.field().reading().format.pattern()),
+                    None => binding.ctx.config.mapping.get(name).and_then(|field| field.text("format")),
+                };
                 let pattern = pattern.as_deref().or(own).unwrap_or(default_date_format(kind));
                 Format::date(date_format(pattern)?, zone)
             }
@@ -277,7 +281,6 @@ impl Source {
             _ => Format::Plain,
         };
         let (filler, read) = self.filler(held, &format)?;
-        let computed = Computed::of(name, binding.ctx.builder.fields(), &binding.occasion.mishap);
         let column = Some(name.to_owned());
         Ok(Values { column, computed, kind, stored: held, held: read, filler, format })
     }

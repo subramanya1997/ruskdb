@@ -1,12 +1,11 @@
 //! The values of runtime fields, made when they are asked for.
 
-use std::cmp::Ordering;
 use std::fmt;
 use std::sync::Arc;
 
 use ruskdb_common::{Error, FieldType, Problem, java_text};
 use ruskdb_script::{Refusal, Values};
-use ruskdb_split::{FieldScript, MappedField, Reading, Scalar, parse_ip, read_error};
+use ruskdb_split::{FieldScript, MappedField, Reading, Scalar, read_error};
 use serde_json::Value;
 use tantivy::store::StoreReader;
 use tantivy::{DocId, SegmentReader, TantivyDocument};
@@ -23,6 +22,10 @@ pub(super) const MAX_CHAIN: usize = 5;
 pub(super) struct Chain(Arc<[Box<str>]>);
 
 impl Chain {
+    pub fn last(&self) -> Option<&str> {
+        self.0.last().map(|name| &**name)
+    }
+
     pub fn to(&self, name: &str) -> Result<Self, String> {
         let is_new = !self.0.iter().any(|known| **known == *name);
         let longer: Arc<[Box<str>]> = self.0.iter().cloned().chain([name.into()]).collect();
@@ -37,7 +40,7 @@ impl Chain {
     }
 }
 
-/// A runtime field in one request.
+/// A runtime field in one request, or another one that a script makes.
 #[derive(Clone)]
 pub(crate) struct Computed {
     name: Arc<str>,
@@ -61,9 +64,17 @@ impl fmt::Debug for Computed {
 impl Computed {
     /// None if that is no runtime field.
     pub fn of(name: &str, fields: &Arc<Fields>, mishap: &Mishap) -> Option<Self> {
-        let runtime = fields.mapper.mapped(name)?.runtime.as_ref()?;
-        if let Some(script) = &runtime.script {
-            fields.announce(&script.script, mishap);
+        fields.mapper.mapped(name)?.runtime.as_ref()?;
+        Self::made(name, fields, mishap)
+    }
+
+    /// The same for a field that had its values made when documents were
+    /// indexed, for all that its script gave out. None if it has no script.
+    pub fn made(name: &str, fields: &Arc<Fields>, mishap: &Mishap) -> Option<Self> {
+        let field = fields.mapper.mapped(name)?;
+        match script_of(field) {
+            Some(script) => fields.announce(&script.script, mishap),
+            None => drop(field.runtime.as_ref()?),
         }
         let (fields, mishap) = (fields.clone(), mishap.clone());
         Some(Self { name: name.into(), is_bounded: true, fields, mishap })
@@ -89,9 +100,19 @@ impl Computed {
     }
 }
 
-/// Finds the values of a runtime field in one document after the other.
+fn script_of(field: &MappedField) -> Option<&FieldScript> {
+    match &field.runtime {
+        Some(runtime) => runtime.script.as_ref(),
+        None => field.script.as_deref(),
+    }
+}
+
+/// Finds the values of such a field in one document after the other.
 pub(crate) struct Reader {
     from: From,
+    /// Whether they are only made in searches. Then they are in ascending
+    /// order, and not in that of the script.
+    is_runtime: bool,
     reading: Reading,
     mishap: Mishap,
 }
@@ -122,7 +143,7 @@ impl Reader {
         chain: Chain,
         is_bounded: bool,
     ) -> Self {
-        let from = match field.runtime.as_ref().and_then(|runtime| runtime.script.clone()) {
+        let from = match script_of(field).cloned() {
             Some(script) => {
                 // One that makes several fields goes by their common name.
                 let own = script.member.as_ref().map_or(0, |member| member.len() + 1);
@@ -138,23 +159,32 @@ impl Reader {
                 pace: Pace::new(),
             }),
         };
-        Self { from, reading: field.reading().clone(), mishap: mishap.clone() }
+        Self {
+            from,
+            is_runtime: field.runtime.is_some(),
+            reading: field.reading().clone(),
+            mishap: mishap.clone(),
+        }
     }
 
-    /// The values of a document in ascending order. None once the work on
+    /// The values of a document. None once the work on
     /// the request is over, be it because they could not be found out.
     pub fn values(&mut self, doc: DocId) -> Option<Vec<Scalar>> {
         let values = self.attempt(doc)?;
-        values.map_err(|refusal| self.mishap.set(problem(refusal))).ok()
+        values.map_err(|refusal| self.mishap.set(Problem::from(refusal))).ok()
     }
 
     /// The same for somebody who does something about an error.
     pub fn attempt(&mut self, doc: DocId) -> Option<Result<Vec<Scalar>, Refusal>> {
         let mut values = match &mut self.from {
-            From::Script { run, script, emitted } => match made(run, script, emitted, &self.reading, doc)? {
-                Ok(values) => values,
-                Err(refusal) => return Some(Err(refusal)),
-            },
+            From::Script { run, script, emitted } => {
+                match made(run, script, emitted, self.is_runtime, &self.reading, doc)? {
+                    Ok(values) => values,
+                    // Nothing of it is in the index, whatever it gave out before.
+                    Err(_) if script.continues && !self.is_runtime => Vec::new(),
+                    Err(refusal) => return Some(Err(refusal)),
+                }
+            }
             From::Source(source) => {
                 source.pace.step(&self.mishap);
                 if self.mishap.is_set() {
@@ -164,7 +194,9 @@ impl Reader {
                 found.map_err(|error| self.mishap.set(unreadable(error))).ok()?
             }
         };
-        values.sort_unstable_by(order);
+        if self.is_runtime || self.reading.field_type == FieldType::Boolean {
+            values.sort_unstable_by(Scalar::order);
+        }
         Some(Ok(values))
     }
 
@@ -180,13 +212,6 @@ impl Reader {
     }
 }
 
-pub(crate) fn problem(refusal: Refusal) -> Problem {
-    match refusal {
-        Refusal::Because(why) => Problem::bad("illegal_argument_exception", why),
-        Refusal::Script(error) => Problem::from(error),
-    }
-}
-
 fn unreadable(error: Error) -> Problem {
     match error {
         Error::Problem(problem) => *problem,
@@ -194,11 +219,13 @@ fn unreadable(error: Error) -> Problem {
     }
 }
 
-/// What a script says the values are.
+/// What a script says the values are. The ones it has given out before it
+/// failed are good if it may fail and `is_runtime`.
 fn made(
     run: &mut Run,
     script: &FieldScript,
     emitted: &mut Values,
+    is_runtime: bool,
     reading: &Reading,
     doc: DocId,
 ) -> Option<Result<Vec<Scalar>, Refusal>> {
@@ -216,28 +243,13 @@ fn made(
     match result {
         // Told to stop, it fails too.
         Err(_) if run.is_over() => return None,
-        Err(error) if !script.continues => return Some(Err(error.into())),
+        Err(error) if !(script.continues && is_runtime) => return Some(Err(error.into())),
         _ => {}
     }
     if script.member.is_some() {
         return Some(Ok(values));
     }
-    let days = |millis: &i64| {
-        millis.checked_mul(1_000_000).map(Scalar::Date).ok_or_else(|| {
-            Refusal::Because(format!("date [{millis}] is out of range: the years 1678 to 2261 are supported"))
-        })
-    };
-    Some(Ok(match reading.field_type {
-        FieldType::Boolean => emitted.longs().iter().map(|flag| Scalar::Boolean(*flag != 0)).collect(),
-        FieldType::Double => emitted.doubles().iter().copied().map(Scalar::Double).collect(),
-        FieldType::Long => emitted.longs().iter().copied().map(Scalar::Long).collect(),
-        FieldType::Date => match emitted.longs().iter().map(days).collect() {
-            Ok(dates) => dates,
-            Err(refusal) => return Some(Err(refusal)),
-        },
-        FieldType::Ip => emitted.strings().filter_map(|ip| parse_ip(&ip)).map(Scalar::Ip).collect(),
-        _ => emitted.strings().map(|text| Scalar::Text(text.into_owned())).collect(),
-    }))
+    Some(reading.emitted(emitted))
 }
 
 /// A value as the field has it. What does not fit is not there.
@@ -282,21 +294,6 @@ fn collect(source: &Value, path: &str, reading: &Reading, out: &mut Vec<Scalar>)
         }
         value if path.is_empty() => out.extend(fitting(reading, value)),
         _ => {}
-    }
-}
-
-/// How values of one type are ordered.
-pub(crate) fn order(a: &Scalar, b: &Scalar) -> Ordering {
-    use Scalar::*;
-    match (a, b) {
-        (Text(a), Text(b)) => a.cmp(b),
-        (Long(a), Long(b)) | (Date(a), Date(b)) => a.cmp(b),
-        (UnsignedLong(a), UnsignedLong(b)) => a.cmp(b),
-        (Double(a), Double(b)) => a.total_cmp(b),
-        (Boolean(a), Boolean(b)) => a.cmp(b),
-        (Ip(a), Ip(b)) => a.cmp(b),
-        (Binary(a), Binary(b)) => a.cmp(b),
-        _ => Ordering::Equal,
     }
 }
 

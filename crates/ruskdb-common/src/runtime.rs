@@ -3,11 +3,16 @@
 
 use serde_json::{Map, Value, json};
 
-use crate::{Error, Problem, Result, java_text, mapping_error};
+use crate::{Error, FieldMapping, Kind, Problem, Result, java_text, mapping_error};
 
 /// The types of runtime fields.
 const TYPES: &[&str] =
     &["boolean", "composite", "date", "double", "geo_point", "geo_shape", "ip", "keyword", "long", "lookup"];
+
+/// Whether there are runtime fields of this type.
+pub fn is_runtime_type(name: &str) -> bool {
+    TYPES.contains(&name)
+}
 
 /// The definition of the runtime field `name` as it is stored and shown.
 pub fn settle_runtime(name: &str, definition: &Value) -> Result<Map<String, Value>> {
@@ -31,7 +36,7 @@ pub fn settle_runtime(name: &str, definition: &Value) -> Result<Map<String, Valu
         }
         Some(kind) => java_text(kind),
     };
-    if !TYPES.contains(&kind.as_str()) {
+    if !is_runtime_type(&kind) {
         return Err(mapping_error(format!(
             "The mapper type [{kind}] declared on runtime field [{name}] does not exist. It might have been \
              created within a future version or requires a plugin to be installed. Check the documentation."
@@ -45,17 +50,12 @@ pub fn settle_runtime(name: &str, definition: &Value) -> Result<Map<String, Valu
                     "[{option}] on runtime field [{name}] of type [{kind}] must not have a [null] value"
                 )));
             }
-            ("script", kind) if kind != "lookup" => script(name, value)?,
-            ("on_script_error", kind) if kind != "lookup" => match java_text(value).as_str() {
-                // As it is unless something else is said.
-                "fail" => continue,
-                "continue" => value.clone(),
-                other => {
-                    return Err(mapping_error(format!(
-                        "Unknown value [{other}] for field [on_script_error] - accepted values are [fail, \
-                         continue]"
-                    )));
-                }
+            ("script", kind) if kind != "lookup" => {
+                script(value, || format!("stored scripts are not supported for runtime field [{name}]"))?
+            }
+            ("on_script_error", kind) if kind != "lookup" => match continues(value)? {
+                true => value.clone(),
+                false => continue,
             },
             ("meta", _) => meta(name, value)?,
             ("format" | "locale", "date") if value.is_null() => continue,
@@ -76,12 +76,68 @@ pub fn settle_runtime(name: &str, definition: &Value) -> Result<Map<String, Valu
         "composite" if settled.get("fields").and_then(Value::as_object).is_none_or(Map::is_empty) => {
             format!("composite runtime field [{name}] must declare its [fields]")
         }
-        _ if has("on_script_error") && !has("script") => {
-            "Field [on_script_error] requires field [script] to be configured".to_string()
-        }
+        _ if has("on_script_error") && !has("script") => NO_SCRIPT.to_string(),
         _ => return Ok(settled),
     };
     Err(illegal(missing))
+}
+
+const NO_SCRIPT: &str = "Field [on_script_error] requires field [script] to be configured";
+
+/// Whether it is no error of a field if its script fails. It is one unless
+/// something else is said.
+fn continues(value: &Value) -> Result<bool> {
+    match java_text(value).as_str() {
+        "fail" => Ok(false),
+        "continue" => Ok(true),
+        other => Err(mapping_error(format!(
+            "Unknown value [{other}] for field [on_script_error] - accepted values are [fail, continue]"
+        ))),
+    }
+}
+
+/// Checks what a field says about a script that makes its values when a
+/// document is indexed, and puts it in one form.
+pub(crate) fn settle_calculated(field: &mut FieldMapping, path: &str) -> Result<()> {
+    let options = &mut field.options;
+    if let Some(then) = options.get("on_script_error")
+        && !continues(then)?
+    {
+        options.remove("on_script_error");
+    }
+    let Some(given) = options.get_mut("script") else {
+        return if options.contains_key("on_script_error") { Err(illegal(NO_SCRIPT)) } else { Ok(()) };
+    };
+    use Kind::{Boolean, Date, DateNanos, Double, Ip, Keyword, Long};
+    if !matches!(field.kind, Boolean | Date | DateNanos | Double | Ip | Keyword | Long) {
+        return Err(illegal(format!("Unknown parameter [script] for mapper [{path}]")));
+    }
+    *given = script(given, || format!("stored scripts are not supported on field [{path}]"))?;
+    let of_values = ["null_value", "ignore_malformed", "coerce"];
+    if let Some(other) = of_values.iter().find(|option| options.contains_key(**option)) {
+        return Err(illegal(format!("Field [{other}] cannot be set in conjunction with field [script]")));
+    }
+    let is_useless = !field.flag("index", true) && !field.flag("doc_values", true);
+    let reason = match field.options.contains_key("copy_to") {
+        true => "Cannot define copy_to parameter on a field with a script",
+        false if !field.fields.is_empty() => "Cannot define multifields on a field with a script",
+        false if is_useless => "Cannot define script on field with index:false and doc_values:false",
+        false => return Ok(()),
+    };
+    Err(mapping_error(reason))
+}
+
+/// A script the way Java writes it.
+pub(crate) fn script_text(script: Option<&Value>) -> String {
+    let Some(script) = script else { return "null".into() };
+    let part = |name: &str| script.get(name).map_or("{}".into(), java_text);
+    format!(
+        "Script{{type=inline, lang='{}', idOrCode='{}', options={}, params={}}}",
+        part("lang"),
+        part("source"),
+        part("options"),
+        part("params")
+    )
 }
 
 fn illegal(reason: impl Into<String>) -> Error {
@@ -110,8 +166,8 @@ fn simple_class(value: &Value) -> &'static str {
 
 /// A script as an object with its source and language. It has to go on
 /// working whatever happens to the scripts that are stored, so it cannot be
-/// one of those.
-fn script(name: &str, value: &Value) -> Result<Value> {
+/// one of those: then the reason is `if_stored`.
+fn script(value: &Value, if_stored: impl FnOnce() -> String) -> Result<Value> {
     let options = match value {
         Value::String(source) => return Ok(json!({ "source": source, "lang": "painless" })),
         Value::Object(options) => options,
@@ -129,9 +185,7 @@ fn script(name: &str, value: &Value) -> Result<Value> {
             return Err(Problem::bad("parse_exception", reason).into());
         }
         match option.as_str() {
-            "id" | "stored" => {
-                return Err(illegal(format!("stored scripts are not supported for runtime field [{name}]")));
-            }
+            "id" | "stored" => return Err(illegal(if_stored())),
             "inline" => settled.insert("source".into(), value.clone()),
             _ if value.as_object().is_some_and(Map::is_empty) => continue,
             option => settled.insert(option.into(), value.clone()),

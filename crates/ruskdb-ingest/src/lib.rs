@@ -10,16 +10,16 @@ mod publish;
 mod scripted;
 mod update;
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use parking_lot::Mutex;
-use ruskdb_common::{Error, Mapping, Problem, Result};
+use ruskdb_common::{Error, NewFields, Problem, Result};
 use ruskdb_metastore::{Access, Manifest, Metastore, SplitMeta};
-use ruskdb_split::{Built, DocMapper, NewFields, SplitCache};
+use ruskdb_split::{Built, DocMapper, SplitCache, Tally};
 use ruskdb_storage::Storage;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -236,7 +236,7 @@ pub struct PreparedBatch {
     operations: Vec<indexer::Operation>,
     source_bytes: usize,
     time_range: Option<(i64, i64)>,
-    multi_valued: BTreeSet<String>,
+    tally: Tally,
     /// What the mapping lacks, by the operation that brought it. To be added
     /// before the batch is carried out, which else ignores these fields.
     missing: Vec<(usize, NewFields)>,
@@ -261,14 +261,14 @@ impl PreparedBatch {
             operations: Vec::with_capacity(inputs.len()),
             source_bytes: 0,
             time_range: None,
-            multi_valued: BTreeSet::new(),
+            tally: Tally::default(),
             missing: Vec::new(),
             items: Vec::with_capacity(inputs.len()),
         };
         // Documents often bring the same new fields. It takes one of them to
         // have those added, unless there is no room for all: then each is
         // on its own.
-        let mut found = Mapping::default();
+        let mut found = NewFields::default();
         for (number, input) in inputs.iter().enumerate() {
             let id = input.id.clone().unwrap_or_else(|| ulid::Ulid::new().to_string().to_lowercase());
             let prepared = match refused.get(&number) {
@@ -308,7 +308,7 @@ impl PreparedBatch {
                     patch::check(&input.raw)?;
                 }
                 // Which fields that brings is seen when it is applied.
-                return Ok((indexer::Write::Update, None, NewFields::new()));
+                return Ok((indexer::Write::Update, None, NewFields::default()));
             }
             (Action::Delete | Action::Update(_), None) => {
                 return Err(Error::invalid("an _id is required to delete or update a document"));
@@ -323,9 +323,9 @@ impl PreparedBatch {
         if write == indexer::Write::Delete {
             // It may take a look at the document.
             let plain = input.condition.is_none() && !mapper.routing().matters();
-            return Ok((if plain { write } else { indexer::Write::Update }, None, NewFields::new()));
+            return Ok((if plain { write } else { indexer::Write::Update }, None, NewFields::default()));
         }
-        let Built { mut doc, times, missing } = build(&self.mapper, id, &input.raw, &mut self.multi_valued)?;
+        let Built { mut doc, times, missing } = build(&self.mapper, id, &input.raw, &mut self.tally)?;
         // What comes of it depends on the document there is.
         if input.condition.is_some() {
             return Ok((indexer::Write::Update, None, missing));
@@ -344,13 +344,13 @@ impl PreparedBatch {
 }
 
 /// What is indexed for a JSON text.
-fn build(mapper: &DocMapper, id: &str, raw: &str, multi_valued: &mut BTreeSet<String>) -> Result<Built> {
+fn build(mapper: &DocMapper, id: &str, raw: &str, tally: &mut Tally) -> Result<Built> {
     let value = serde_json::from_str(raw).map_err(|e| {
         let cause = Problem::bad("x_content_parse_exception", format!("malformed JSON: {e}"));
         Problem::bad("document_parsing_exception", format!("failed to parse: malformed JSON: {e}"))
             .because(cause)
     })?;
-    mapper.build_tracking(id, raw, &value, multi_valued)
+    mapper.build_tracking(id, raw, &value, tally)
 }
 
 /// Times documents are prepared for an index that is deleted and recreated
@@ -586,16 +586,8 @@ impl IngestService {
         batch: PreparedBatch,
         together: Option<&Together>,
     ) -> Result<Vec<ItemResult>> {
-        let PreparedBatch {
-            mapper,
-            inputs,
-            operations,
-            source_bytes,
-            time_range,
-            multi_valued,
-            mut items,
-            ..
-        } = batch;
+        let PreparedBatch { mapper, inputs, operations, source_bytes, time_range, tally, mut items, .. } =
+            batch;
         if operations.is_empty() {
             return Ok(items);
         }
@@ -616,7 +608,7 @@ impl IngestService {
             inputs,
             source_bytes,
             time_range,
-            multi_valued,
+            multi_valued: tally.multi_valued,
             together: together.cloned(),
             ack,
         };

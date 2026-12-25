@@ -17,7 +17,7 @@ use super::judged::{Judge, JudgedWeight, Judging};
 use super::options::{scalar_text, uncreated};
 use super::{Building, dates};
 use crate::fuzzy::{Reach, edit_distance};
-use crate::scripts::{Computed, Reader, order};
+use crate::scripts::{Computed, Reader};
 
 #[derive(Debug, Clone)]
 pub(crate) struct RuntimeQuery {
@@ -42,15 +42,15 @@ impl Test {
     fn accepts(&self, value: &Scalar) -> bool {
         match (self, value) {
             (Test::Anything, _) => true,
-            (Test::OneOf(wanted), value) => wanted.binary_search_by(|one| order(one, value)).is_ok(),
+            (Test::OneOf(wanted), value) => wanted.binary_search_by(|one| one.order(value)).is_ok(),
             (Test::Within(lower, upper), value) => {
                 (match lower {
-                    Bound::Included(least) => order(value, least).is_ge(),
-                    Bound::Excluded(below) => order(value, below).is_gt(),
+                    Bound::Included(least) => value.order(least).is_ge(),
+                    Bound::Excluded(below) => value.order(below).is_gt(),
                     Bound::Unbounded => true,
                 }) && match upper {
-                    Bound::Included(most) => order(value, most).is_le(),
-                    Bound::Excluded(above) => order(value, above).is_lt(),
+                    Bound::Included(most) => value.order(most).is_le(),
+                    Bound::Excluded(above) => value.order(above).is_lt(),
                     Bound::Unbounded => true,
                 }
             }
@@ -98,14 +98,14 @@ impl RuntimeQuery {
 
     /// Why a document has the score it has.
     pub fn explain(&self, score: Score) -> Explanation {
+        let boost = if score == 1.0 { String::new() } else { format!("^{score:?}") };
         if matches!(*self.test, Test::Anything) {
-            let boost = if score == 1.0 { String::new() } else { format!("^{score:?}") };
             return Explanation::new_with_string(format!("ConstantScore({self}){boost}"), score);
         }
         let mut product = Explanation::new("boost * runtime_field_score", score);
         product.add_const("boost", score);
         product.add_const("runtime_field_score is always 1", 1.0);
-        let mut explanation = Explanation::new_with_string(self.to_string(), score);
+        let mut explanation = Explanation::new_with_string(format!("{self}{boost}"), score);
         explanation.add_detail(product);
         explanation
     }
@@ -211,7 +211,7 @@ impl Building<'_> {
         if wanted.is_empty() {
             return Ok(Box::new(EmptyQuery));
         }
-        wanted.sort_unstable_by(order);
+        wanted.sort_unstable_by(Scalar::order);
         wanted.dedup();
         let words: Vec<String> = wanted.iter().map(written).collect();
         Ok(RuntimeQuery::boxed(field, Test::OneOf(wanted), format!("[{}]", words.join(", "))))

@@ -4,6 +4,7 @@ mod columns;
 mod document;
 mod fields;
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use ruskdb_common::{Error, KeptSource, Problem, Result};
@@ -65,6 +66,8 @@ pub(crate) struct Fetcher {
     named: Vec<(String, Box<dyn Query>)>,
     named_scores: bool,
     highlighter: Option<Highlighter>,
+    /// The fields to highlight whose values a script makes.
+    marked: Vec<ColumnAsked>,
     /// Measures the steps, if somebody wants to know.
     pub clock: Option<Clock>,
 }
@@ -118,6 +121,15 @@ impl Fetcher {
                 "unable to fetch fields from _source field: _source is disabled in the mappings for index [{index}]"
             )));
         }
+        let highlighter = match &request.highlight {
+            Some(spec) => Some(Highlighter::new(builder, spec, request.query.as_ref())?),
+            None => None,
+        };
+        let marked = highlighter.iter().flat_map(Highlighter::fields);
+        let marked = marked.filter_map(|name| builder.mapper().mapped(name));
+        let marked = marked.filter(|field| field.runtime.is_some() || field.script.is_some());
+        let marked =
+            marked.map(|field| ColumnAsked::made(field, None, ctx, occasion)).collect::<Result<_>>()?;
         // Of clauses with the same name the last one counts.
         named.reverse();
         named.sort_by(|a, b| a.0.cmp(&b.0));
@@ -129,7 +141,7 @@ impl Fetcher {
             with_id: request.stored_fields != Some(StoredFields::None) || !request.script_fields.is_empty(),
             with_source: request.returns_source(),
             filter: request.source_filter.clone(),
-            fields: FieldPlan::resolve(&request.fields, ctx, index, occasion)?,
+            fields: FieldPlan::resolve(&request.fields, ctx, occasion)?,
             stored: StoredPlan::resolve(request.stored_fields.as_ref(), ctx)?,
             reshapes: request.force_synthetic_source
                 && *builder.mapper().kept_source() != KeptSource::Synthetic,
@@ -141,10 +153,8 @@ impl Fetcher {
             explain,
             named,
             named_scores: request.named_scores,
-            highlighter: match &request.highlight {
-                Some(spec) => Some(Highlighter::new(builder, spec, request.query.as_ref())?),
-                None => None,
-            },
+            highlighter,
+            marked,
             clock: request.profile.then(Clock::default),
         })
     }
@@ -207,7 +217,12 @@ impl Fetcher {
             score: candidate.score,
             ..Hit::default()
         };
-        self.read_source(mapper.source_of(&stored), mapper.held_apart(&stored), &mut hit)?;
+        let made = self.marked.iter().map(|field| {
+            let values = self.timed(Step::Highlight, || opened.show(segment, field, doc, None))?;
+            Ok((field.name.clone(), values))
+        });
+        let made = made.collect::<Result<HashMap<_, _>>>()?;
+        self.read_source(mapper.source_of(&stored), mapper.held_apart(&stored), &made, &mut hit)?;
         for field in &self.fields.computed {
             let values = self.timed(Step::Fields, || opened.show(segment, field, doc, None))?;
             if !values.is_empty() {
@@ -344,8 +359,15 @@ impl Fetcher {
     }
 
     /// Fills in everything that comes from the source, or from the values
-    /// that are held `apart` from it.
-    fn read_source(&self, raw: Option<&str>, apart: Option<&str>, hit: &mut Hit) -> Result<()> {
+    /// that are held `apart` from it. Those that are `made` are for
+    /// highlighting.
+    fn read_source(
+        &self,
+        raw: Option<&str>,
+        apart: Option<&str>,
+        made: &HashMap<String, Vec<Value>>,
+        hit: &mut Hit,
+    ) -> Result<()> {
         let reshaped = match raw.filter(|_| self.reshapes) {
             Some(raw) => {
                 let document = serde_json::from_str(raw).map_err(Error::internal)?;
@@ -365,7 +387,7 @@ impl Fetcher {
         let held = self.timed(Step::Source, || Held::new(raw, apart));
         if let Some(highlighter) = &self.highlighter {
             hit.highlight =
-                self.timed(Step::Highlight, || highlighter.highlight(&self.ctx.builder, &held))?;
+                self.timed(Step::Highlight, || highlighter.highlight(&self.ctx.builder, &held, made))?;
         }
         if self.fields.reads_source() {
             (hit.fields, hit.ignored_values) =

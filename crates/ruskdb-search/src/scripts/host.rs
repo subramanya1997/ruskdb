@@ -6,11 +6,10 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use ruskdb_common::{Error, FieldType, Kind, Problem};
+use ruskdb_common::{Error, Problem};
 use ruskdb_script::{Column, FieldKind, Host, Refusal, Script, Values};
 use ruskdb_split::{
-    DocMapper, DocNumbers, ID_FIELD, IGNORED_FIELD, MappedField, ROUTING_FIELD, Scalar, SegmentNumbers,
-    ip_text, read_error, to_half,
+    DocMapper, DocNumbers, ID_FIELD, ROUTING_FIELD, SegmentNumbers, as_precise, ip_text, metadata, read_error,
 };
 use serde_json::Value;
 use tantivy::columnar::StrColumn;
@@ -67,65 +66,17 @@ impl Fields {
     /// How a field is held and what scripts take it for, or why its values
     /// cannot be read document by document.
     fn find(&self, name: &str) -> Result<Option<(Held, FieldKind)>, String> {
-        match name {
-            "_index" | IGNORED_FIELD => return Ok(Some((Held::Text, FieldKind::Keyword))),
-            ID_FIELD => {
-                return Err(
-                    "Fielddata access on the _id field is disallowed, you can re-enable it by updating \
-                            the dynamic cluster setting: indices.id_field_data.enabled"
-                        .into(),
-                );
-            }
-            ROUTING_FIELD | "_source" | "_field_names" => {
-                return Err(format!("Fielddata is not supported on field [{name}] of type [{name}]"));
-            }
-            VERSION | SEQ_NO => return Ok(Some((Held::Long, FieldKind::Long))),
-            _ => {}
+        if matches!(name, VERSION | SEQ_NO) {
+            return Ok(Some((Held::Long, FieldKind::Long)));
         }
-        let Some(field) = self.mapper.mapped(name) else { return Ok(None) };
-        match Held::of(field.kind).filter(|_| field.fast) {
-            Some(held) => match kind_of(field) {
-                Some(kind) => Ok(Some((held, kind))),
-                None => Err(format!("the range field [{name}] cannot be read by scripts yet")),
-            },
-            None if field.field_type == FieldType::Text => Err(format!(
-                "Fielddata is disabled on [{name}] in [{}]. Text fields are not optimised for operations that \
-                 require per-document field data like aggregations and sorting, so these operations are disabled \
-                 by default. Please use a keyword field instead. Alternatively, set fielddata=true on [{name}] in \
-                 order to load field data by uninverting the inverted index. Note that this can use significant \
-                 memory.",
-                self.index
-            )),
-            None => Err(format!(
-                "Can't load fielddata on [{name}] because fielddata is unsupported on fields of type [{}]. Use \
-                 doc values instead.",
-                field.kind.name()
-            )),
+        match self.mapper.mapped(name) {
+            Some(field) => {
+                let kind = field.seen_by_scripts(&self.index)?;
+                Ok(Held::of(field.kind).map(|held| (held, kind)))
+            }
+            None => Ok(metadata(name)?.map(|kind| (Held::Text, kind))),
         }
     }
-}
-
-fn kind_of(field: &MappedField) -> Option<FieldKind> {
-    Some(match field.kind {
-        Kind::Integer | Kind::TokenCount => FieldKind::Integer,
-        Kind::Short => FieldKind::Short,
-        Kind::Byte => FieldKind::Byte,
-        Kind::Float => FieldKind::Float,
-        Kind::HalfFloat => FieldKind::HalfFloat,
-        Kind::ScaledFloat => FieldKind::ScaledFloat,
-        Kind::DateNanos => FieldKind::DateNanos,
-        _ => match field.field_type {
-            FieldType::Long => FieldKind::Long,
-            FieldType::UnsignedLong => FieldKind::UnsignedLong,
-            FieldType::Double => FieldKind::Double,
-            FieldType::Boolean => FieldKind::Boolean,
-            FieldType::Date => FieldKind::Date,
-            FieldType::Ip => FieldKind::Ip,
-            FieldType::Binary => FieldKind::Binary,
-            FieldType::Text | FieldType::Keyword => FieldKind::Keyword,
-            FieldType::Range => return None,
-        },
-    })
 }
 
 /// A field a script has named.
@@ -180,22 +131,6 @@ fn each_once<T: Ord>(values: impl Iterator<Item = T>, mut push: impl FnMut(&T)) 
         },
         Ord::cmp,
     );
-}
-
-/// The value of a runtime field as scripts see it.
-fn push(value: &Scalar, out: &mut Values) {
-    match value {
-        Scalar::Text(text) => out.push_str(text),
-        Scalar::Long(n) => out.push_long(*n),
-        Scalar::UnsignedLong(n) => out.push_long(*n as i64),
-        Scalar::Double(n) => out.push_double(*n),
-        Scalar::Boolean(flag) => out.push_bool(*flag),
-        Scalar::Date(nanos) => out.push_long(nanos.div_euclid(1_000_000)),
-        Scalar::Ip(ip) => out.push_str(&ip_text(*ip)),
-        Scalar::Binary(bytes) => out.push_bytes(bytes),
-        // No runtime field has them.
-        Scalar::Range(_) => {}
-    }
 }
 
 impl Documents {
@@ -309,7 +244,7 @@ impl Host for Documents {
         if let Some(computed) = &named.computed {
             let values = computed.borrow_mut().attempt(doc);
             let over = || Err(Refusal::Because("the work on the request is over".into()));
-            values.unwrap_or_else(over)?.iter().for_each(|value| push(value, out));
+            values.unwrap_or_else(over)?.iter().for_each(|value| value.give(named.kind, out));
             return Ok(());
         }
         if let Some(numbers) = &named.numbers {
@@ -330,13 +265,11 @@ impl Host for Documents {
                 each(nanos, |nanos| out.push_long(nanos.div_euclid(unit)), Ord::cmp);
             }
             Opened::Double(column) => {
-                // As precise as the field is, whatever the column holds.
-                let rounded = |n: f64| match named.kind {
-                    FieldKind::Float => f64::from(n as f32),
-                    FieldKind::HalfFloat => to_half(n as f32),
-                    _ => n,
-                };
-                each(column.values_for_doc(doc), |n| out.push_double(rounded(n)), f64::total_cmp);
+                each(
+                    column.values_for_doc(doc),
+                    |n| out.push_double(as_precise(n, named.kind)),
+                    f64::total_cmp,
+                );
             }
             Opened::Ip(column) => each_once(column.values_for_doc(doc), |ip| out.push_str(&ip_text(*ip))),
             Opened::Text(column) => {
@@ -390,6 +323,15 @@ impl Host for Documents {
         // Where it is not kept there is an empty one.
         let source = self.fields.mapper.source_of(&stored).unwrap_or("{}");
         Ok(Some(Cow::Owned(source.to_owned())))
+    }
+
+    /// By the format of the field that the script runs for.
+    fn parse_date(&self, text: &str) -> Result<i64, String> {
+        let field = self.chain.last().and_then(|name| self.fields.mapper.mapped(name));
+        field.map_or_else(
+            || Err(format!("failed to parse date [{text}]")),
+            |field| field.reading().millis(text),
+        )
     }
 
     /// As Java hashes the name of an index, with room for the number of a

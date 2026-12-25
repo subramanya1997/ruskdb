@@ -89,6 +89,16 @@ impl From<Box<ScriptError>> for Refusal {
     }
 }
 
+/// For whoever asked for the values.
+impl From<Refusal> for Problem {
+    fn from(refusal: Refusal) -> Problem {
+        match refusal {
+            Refusal::Because(why) => Problem::bad("illegal_argument_exception", why),
+            Refusal::Script(error) => Problem::from(error),
+        }
+    }
+}
+
 impl From<Refusal> for Thrown {
     #[cold]
     fn from(refusal: Refusal) -> Thrown {

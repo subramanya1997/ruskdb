@@ -126,10 +126,30 @@ impl ColumnAsked {
         index: &str,
         occasion: &Occasion,
     ) -> Result<Self> {
-        let illegal = |reason: String| Problem::bad("illegal_argument_exception", reason);
         let name = &field.name;
         let held = Held::of(field.kind).filter(|_| field.fast);
         let held = held.ok_or_else(|| no_column(ctx.builder.mapper(), index, name))?;
+        let format = Self::format(field, held, format, ctx)?;
+        let computed = Computed::of(name, ctx.builder.fields(), &occasion.mishap);
+        Ok(Self { name: name.clone(), held, format, computed })
+    }
+
+    /// A field whose values its script makes, or makes again.
+    pub fn made(
+        field: &MappedField,
+        format: Option<&str>,
+        ctx: &QueryContext,
+        occasion: &Occasion,
+    ) -> Result<Self> {
+        let held = Held::of(field.kind).unwrap_or(Held::Text);
+        let format = Self::format(field, held, format, ctx)?;
+        let computed = Computed::made(&field.name, ctx.builder.fields(), &occasion.mishap);
+        Ok(Self { name: field.name.clone(), held, format, computed })
+    }
+
+    fn format(field: &MappedField, held: Held, format: Option<&str>, ctx: &QueryContext) -> Result<Format> {
+        let illegal = |reason: String| Problem::bad("illegal_argument_exception", reason);
+        let name = &field.name;
         let is_date = matches!(held, Held::Millis | Held::Nanos) || field.kind == Kind::DateRange;
         let format = match format.filter(|format| *format != "use_field_mapping") {
             None if is_date => Format::Date(date_format(ctx, name, field.kind)?),
@@ -147,13 +167,11 @@ impl ColumnAsked {
                 .into());
             }
         };
-        let format = match (&field.reading().ends, format) {
+        Ok(match (&field.reading().ends, format) {
             (Some(ends), Format::Date(format)) => Format::Range(ends.clone(), format),
             (Some(ends), _) => Format::Range(ends.clone(), ends.format.clone()),
             (None, format) => format,
-        };
-        let computed = Computed::of(name, ctx.builder.fields(), &occasion.mishap);
-        Ok(Self { name: name.clone(), held, format, computed })
+        })
     }
 }
 
@@ -263,7 +281,13 @@ fn show_scalar(value: Scalar, format: &Format) -> Value {
         (Scalar::Long(n), Format::Decimal(format)) => format.write(n as f64).into(),
         (Scalar::Double(n), Format::Decimal(format)) => format.write(n).into(),
         (Scalar::Long(n), _) => n.into(),
-        (Scalar::Double(n), _) => n.into(),
+        (Scalar::Double(n), _) if n.is_finite() => n.into(),
+        // The way Java writes what JSON has no numbers for.
+        (Scalar::Double(n), _) => match n {
+            f64::INFINITY => "Infinity".into(),
+            f64::NEG_INFINITY => "-Infinity".into(),
+            _ => "NaN".into(),
+        },
         (Scalar::Boolean(flag), _) => flag.into(),
         (Scalar::Date(nanos), format) => show_date(nanos, format),
         (Scalar::Ip(ip), _) => ip_text(ip).into(),

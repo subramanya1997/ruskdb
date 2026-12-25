@@ -22,9 +22,9 @@ use serde_json::{Map, Value};
 pub use error::{Cause, Error, FailedShard, Problem, Result};
 pub use glob::glob;
 pub use kind::{FieldType, Kind, mapping_error};
-pub use mapping::{Dynamic, FieldMapping, Leaf, METADATA, Mapping, Part, TIMESTAMP, java_text};
+pub use mapping::{Dynamic, FieldMapping, Leaf, METADATA, Mapping, NewFields, Part, TIMESTAMP, java_text};
 pub use routing::Routing;
-pub use runtime::settle_runtime;
+pub use runtime::{is_runtime_type, settle_runtime};
 pub use script::{ScriptSource, StoredScripts};
 pub use shape::{names, parsing, token, unknown_key};
 pub use source::{KeptSource, SourceFilter, check_mode};
@@ -239,7 +239,7 @@ impl IndexConfig {
     /// Adds fields found in documents, unless they have been added in the
     /// meantime. Returns whether that changed anything. It is a conflict if
     /// there is less room for them than when they were found.
-    pub fn discover(&mut self, fields: &BTreeMap<String, FieldMapping>) -> Result<bool> {
+    pub fn discover(&mut self, fields: &NewFields) -> Result<bool> {
         if !self.mapping.lacks(fields) {
             return Ok(false);
         }

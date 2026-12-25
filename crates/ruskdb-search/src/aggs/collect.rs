@@ -166,13 +166,11 @@ fn everything(reader: &SegmentReader, with: &mut dyn FnMut(&[DocId]) -> Result<(
     Ok(())
 }
 
+/// Takes a block of documents, with their scores if those are wanted.
+type Taker<'a> = dyn FnMut(&[DocId], Option<&[f32]>) -> Result<()> + 'a;
+
 /// The same for the documents that a query finds.
-fn matches(
-    weight: &dyn Weight,
-    reader: &SegmentReader,
-    scored: bool,
-    with: &mut dyn FnMut(&[DocId], Option<&[f32]>) -> Result<()>,
-) -> Result<()> {
+fn matches(weight: &dyn Weight, reader: &SegmentReader, scored: bool, with: &mut Taker<'_>) -> Result<()> {
     let alive = reader.alive_bitset();
     let mut docs: Vec<DocId> = Vec::with_capacity(BLOCK + 64);
     let mut scores: Vec<f32> = Vec::new();

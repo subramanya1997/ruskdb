@@ -31,12 +31,7 @@ const READABLE: &[&str] = &["_id", "_ignored", "_index", "_routing", "_version"]
 const INTERNAL: &[&str] = &["_field_names", "_primary_term", "_seq_no", "_source"];
 
 impl FieldPlan {
-    pub fn resolve(
-        asked: &[FieldAsked],
-        ctx: &QueryContext,
-        index: &str,
-        occasion: &Occasion,
-    ) -> Result<Self> {
+    pub fn resolve(asked: &[FieldAsked], ctx: &QueryContext, occasion: &Occasion) -> Result<Self> {
         let mut plan = Self::default();
         let fails = |name: &str, why: String| {
             let cause = Problem::bad("illegal_argument_exception", why.clone());
@@ -55,10 +50,10 @@ impl FieldPlan {
             }
             for field in ctx.builder.mapper().matching(name) {
                 let name = &field.name;
-                if field.runtime.is_some() {
+                if field.runtime.is_some() || field.script.is_some() {
                     plan.computed.retain(|known| known.name != *name);
                     let format = asked.format.as_deref();
-                    plan.computed.push(ColumnAsked::of(field, format, ctx, index, occasion)?);
+                    plan.computed.push(ColumnAsked::made(field, format, ctx, occasion)?);
                     continue;
                 }
                 let is_date = matches!(field.kind, Kind::Date | Kind::DateNanos | Kind::DateRange);

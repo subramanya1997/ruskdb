@@ -139,7 +139,7 @@ fn unknown_fields_are_reported_ignored_or_refused() {
     let doc = json!({ "a": 1, "o": { "b": "x" }, "none": null });
     let missing = |mapping: Value| {
         let mapper = DocMapper::new(&config(mapping)).unwrap();
-        mapper.build("1", "{}", &doc).map(|built| built.missing.into_keys().collect::<Vec<_>>())
+        mapper.build("1", "{}", &doc).map(|built| built.missing.properties.into_keys().collect::<Vec<_>>())
     };
     assert_eq!(missing(json!({})).unwrap(), ["a", "o"]);
     assert_eq!(missing(json!({ "properties": { "a": { "type": "long" } } })).unwrap(), ["o"]);

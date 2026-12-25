@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::kind::mapping_error;
+use crate::runtime::{script_text, settle_calculated};
 use crate::source::{merge_source, settle_source};
 use crate::{Error, Kind, Problem, Result};
 
@@ -33,11 +34,7 @@ impl Dynamic {
             Value::String(s) if s.eq_ignore_ascii_case("false") => Self::False,
             Value::String(s) if s.eq_ignore_ascii_case("strict") => Self::Strict,
             Value::String(s) if s.eq_ignore_ascii_case("runtime") => Self::Runtime,
-            other => {
-                return Err(mapping_error(format!(
-                    "Could not convert [dynamic] to boolean, strict or runtime: {other}"
-                )));
-            }
+            other => return Err(not_a_flag("dynamic.dynamic").because(neither(other)).into()),
         })
     }
 
@@ -163,6 +160,9 @@ impl FieldMapping {
                 "Mapping definition for [{path}] has unsupported parameters:  [fields : ...]"
             )));
         }
+        if self.options.get("script").is_some_and(Value::is_null) && !self.kind.is_object() {
+            self.options.remove("script");
+        }
         for (option, value) in &self.options {
             if self.kind.is_object() && self.kind.check_option(path, option).is_err() {
                 return Err(mapping_error(format!(
@@ -180,16 +180,16 @@ impl FieldMapping {
         }
         for option in FLAGS {
             let Some(value) = self.options.get_mut(*option) else { continue };
-            match value {
-                Value::Bool(_) => {}
-                Value::String(s) if s == "true" => *value = true.into(),
-                Value::String(s) if s == "false" => *value = false.into(),
-                other => {
-                    return Err(mapping_error(format!(
-                        "Failed to parse value [{}] as only [true] or [false] are allowed.",
-                        java_text(other)
-                    )));
-                }
+            settle_flag(value).map_err(|why| match *option {
+                "doc_values" => not_a_flag("doc_values").because(why),
+                "enabled" => not_a_flag("enabled.enabled").because(why),
+                _ => why,
+            })?;
+        }
+        if let Some(value) = self.options.get_mut("ignore_above") {
+            *value = java_int(value)?.into();
+            if value.as_i64().is_some_and(|most| most < 0) {
+                return Err(illegal(format!("[ignore_above] must be positive, got [{value}]")).into());
             }
         }
         if let Some(value) = self.options.get_mut("dynamic") {
@@ -203,6 +203,7 @@ impl FieldMapping {
         let kind = self.kind;
         self.options.retain(|option, value| !is_default(kind, option, value));
         self.settle_text(path)?;
+        settle_calculated(self, path)?;
         for (name, field) in &mut self.fields {
             if name.is_empty() || name.contains('.') {
                 return Err(mapping_error(format!(
@@ -326,7 +327,10 @@ impl FieldMapping {
             !CHANGEABLE.contains(&option.as_str()) && self.options.get(*option) != new.options.get(*option)
         });
         if let Some(option) = changed {
-            let said = |options: &Map<String, Value>| options.get(option).map_or("default".into(), java_text);
+            let said = |options: &Map<String, Value>| match option.as_str() {
+                "script" => script_text(options.get(option)),
+                option => options.get(option).map_or("default".into(), java_text),
+            };
             return Err(conflict(format!(
                 "Mapper for [{path}] conflicts with existing mapper:\n\tCannot update parameter [{option}] \
                  from [{}] to [{}]",
@@ -351,6 +355,7 @@ const CHANGEABLE: &[&str] = &[
     "meta",
     "normalizer_skip_store_original_value",
     "null_value",
+    "on_script_error",
     "search_analyzer",
     "search_quote_analyzer",
     "split_queries_on_whitespace",
@@ -426,6 +431,41 @@ pub fn java_text(value: &Value) -> String {
             format!("{{{}}}", fields.collect::<Vec<_>>().join(", "))
         }
         other => other.to_string(),
+    }
+}
+
+fn illegal(reason: String) -> Problem {
+    Problem::bad("illegal_argument_exception", reason)
+}
+
+/// Makes `"true"` out of a text, too.
+fn settle_flag(value: &mut Value) -> Result<(), Problem> {
+    *value = match value {
+        Value::Bool(flag) => *flag,
+        Value::String(text) if text == "true" => true,
+        Value::String(text) if text == "false" => false,
+        other => return Err(neither(other)),
+    }
+    .into();
+    Ok(())
+}
+
+fn neither(value: &Value) -> Problem {
+    let value = java_text(value);
+    illegal(format!("Failed to parse value [{value}] as only [true] or [false] are allowed."))
+}
+
+fn not_a_flag(option: &str) -> Problem {
+    illegal(format!("Could not convert [{option}] to boolean"))
+}
+
+/// A whole number, or a text that is one.
+fn java_int(value: &Value) -> Result<i32, Problem> {
+    let text = java_text(value);
+    match (text.parse(), value) {
+        (Ok(number), _) => Ok(number),
+        (_, Value::Number(_)) => Err(illegal(format!("{text} is not an integer value"))),
+        _ => Err(Problem::bad("number_format_exception", format!("For input string: \"{text}\""))),
     }
 }
 
@@ -620,15 +660,8 @@ impl Mapping {
             }
             value => Self::try_from(value.clone()),
         }
-        .and_then(|mut mapping| mapping.settle().map(|()| mapping))
         .map_err(in_mapping)?;
-        mapping.settle_runtime().map_err(|error| match error {
-            Error::Problem(cause) => {
-                let reason = format!("Failed to parse mapping: {}", cause.reason);
-                Problem::bad("mapper_parsing_exception", reason).because(*cause).into()
-            }
-            other => other,
-        })?;
+        mapping.settle().and_then(|()| mapping.settle_runtime()).map_err(in_mapping)?;
         Ok(mapping)
     }
 
@@ -663,6 +696,11 @@ impl Mapping {
         }
         if let Some(value) = self.options.get_mut("dynamic") {
             *value = Dynamic::parse(value)?.name().into();
+        }
+        for option in ["date_detection", "numeric_detection"] {
+            if let Some(value) = self.options.get_mut(option) {
+                settle_flag(value).map_err(|why| not_a_flag(option).because(why))?;
+            }
         }
         check_keep(&self.options)?;
         if let Some(source) = self.options.get_mut("_source") {
@@ -768,7 +806,7 @@ impl Mapping {
     }
 
     /// Whether fields that are there are something else in `new`.
-    pub fn differs(&self, new: &BTreeMap<String, FieldMapping>) -> bool {
+    pub fn differs(&self, new: &NewFields) -> bool {
         fn differ(fields: &BTreeMap<String, FieldMapping>, new: &BTreeMap<String, FieldMapping>) -> bool {
             new.iter().any(|(name, field)| match fields.get(name) {
                 Some(known) if known.kind.is_object() && field.kind.is_object() => {
@@ -778,24 +816,37 @@ impl Mapping {
                 None => false,
             })
         }
-        differ(&self.properties, new)
+        // A runtime field takes any value.
+        differ(&self.properties, &new.properties)
     }
 
     /// Whether there are fields in `new` that are not there yet.
-    pub fn lacks(&self, new: &BTreeMap<String, FieldMapping>) -> bool {
+    pub fn lacks(&self, new: &NewFields) -> bool {
         fn lack(fields: &BTreeMap<String, FieldMapping>, new: &BTreeMap<String, FieldMapping>) -> bool {
             new.iter().any(|(name, field)| match fields.get(name) {
                 Some(known) => known.kind.is_object() && lack(&known.properties, &field.properties),
                 None => true,
             })
         }
-        lack(&self.properties, new)
+        let known = self.options.get("runtime").and_then(Value::as_object);
+        let is_known = |name: &String| known.is_some_and(|known| known.contains_key(name));
+        lack(&self.properties, &new.properties) || !new.runtime.keys().all(is_known)
     }
 
     /// Adds the fields of `new` that are not there yet, whatever it says
     /// about the others. Returns whether there were any.
-    pub fn add_missing(&mut self, new: &BTreeMap<String, FieldMapping>) -> bool {
-        add_missing(&mut self.properties, new)
+    pub fn add_missing(&mut self, new: &NewFields) -> bool {
+        let is_new = add_missing(&mut self.properties, &new.properties);
+        if new.runtime.is_empty() {
+            return is_new;
+        }
+        let known = self.options.entry("runtime").or_insert_with(|| Map::new().into());
+        let Some(known) = known.as_object_mut() else { return is_new };
+        let before = known.len();
+        for (name, field) in &new.runtime {
+            known.entry(name.clone()).or_insert_with(|| field.clone());
+        }
+        is_new || known.len() > before
     }
 
     /// Every field that holds values, sub-fields right after their parent.
@@ -853,6 +904,31 @@ impl Mapping {
     }
 }
 
+/// Fields that documents have and their mapping lacks, as they would be
+/// added.
+#[derive(Debug, Clone, Default)]
+pub struct NewFields {
+    pub properties: BTreeMap<String, FieldMapping>,
+    /// By their full names.
+    pub runtime: Map<String, Value>,
+}
+
+impl NewFields {
+    pub fn is_empty(&self) -> bool {
+        self.properties.is_empty() && self.runtime.is_empty()
+    }
+
+    /// Adds the fields of `new` that are not there yet. Returns whether there
+    /// were any.
+    pub fn add_missing(&mut self, new: &Self) -> bool {
+        let missing = new.runtime.iter().filter(|(name, _)| !self.runtime.contains_key(*name));
+        let missing: Vec<_> = missing.map(|(name, field)| (name.clone(), field.clone())).collect();
+        let is_new = !missing.is_empty();
+        self.runtime.extend(missing);
+        add_missing(&mut self.properties, &new.properties) || is_new
+    }
+}
+
 /// Names a mapping cannot give to fields.
 pub const METADATA: &[&str] = &[
     "_data_stream_timestamp",
@@ -884,7 +960,7 @@ pub struct Leaf<'a> {
 
 pub(crate) fn in_mapping(error: Error) -> Error {
     match error {
-        Error::Problem(cause) if cause.kind == "mapper_parsing_exception" => {
+        Error::Problem(cause) => {
             let reason = format!("Failed to parse mapping: {}", cause.reason);
             Problem::bad("mapper_parsing_exception", reason).because(*cause).into()
         }

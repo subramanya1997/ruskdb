@@ -20,7 +20,7 @@ use tantivy::index::SegmentId;
 use tantivy::{DocId, SegmentReader};
 
 use self::computed::Chain;
-pub(crate) use self::computed::{Computed, Reader, order};
+pub(crate) use self::computed::{Computed, Reader};
 use self::host::Documents;
 pub(crate) use self::host::Fields;
 use crate::query::Occasion;

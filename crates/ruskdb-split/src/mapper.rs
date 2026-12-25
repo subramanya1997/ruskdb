@@ -23,7 +23,8 @@ use tantivy::{IndexSettings, TantivyDocument};
 use crate::document::{Node, Tree};
 use crate::infer::{as_problem, check_templates};
 use crate::numbers::{IGNORED_FIELD, PLACE_FIELD, ROUTING_FIELD};
-use crate::runtime::{Definition, RuntimeField, define};
+use crate::runtime::{Definition, FieldScript, RuntimeField, calculation, define};
+use crate::scripted::Calculated;
 use crate::values::{DATE_FORMAT, DATE_NANOS_FORMAT, Reading, Scalar};
 
 /// The places between two values of an array.
@@ -89,6 +90,8 @@ pub struct MappedField {
     /// For runtime fields, of which `field` says nothing: they are not in
     /// the index.
     pub runtime: Option<Arc<RuntimeField>>,
+    /// Makes the values when a document is indexed.
+    pub script: Option<Arc<FieldScript>>,
 }
 
 impl MappedField {
@@ -121,6 +124,7 @@ impl MappedField {
             keeps_original: false,
             copy_to: Vec::new(),
             runtime: Some(Arc::new(runtime)),
+            script: None,
         }
     }
 
@@ -143,13 +147,19 @@ impl MappedField {
             _ => self.reading.read(value)?,
         };
         let Some(Scalar::Text(text)) = taken else { return Ok(taken) };
-        if self.ignore_above.is_some_and(|max| text.encode_utf16().count() > max) {
+        if self.is_too_long(&text) {
             return Err("longer than [ignore_above]".into());
         }
         Ok(Some(Scalar::Text(match &self.normalizer {
             Some(normalizer) => normalizer.normalize(&text),
             None => text,
         })))
+    }
+
+    /// Whether a word is left out for its length, which is counted the way
+    /// Java does.
+    pub(crate) fn is_too_long(&self, text: &str) -> bool {
+        self.ignore_above.is_some_and(|max| text.len() > max && text.encode_utf16().count() > max)
     }
 
     /// How many words a text has, for a field that holds only that.
@@ -201,6 +211,8 @@ pub struct DocMapper {
     /// What documents are indexed as.
     pub(crate) fields: Arc<Vec<MappedField>>,
     names: Arc<HashMap<String, usize>>,
+    /// The fields that scripts make of the others, if there are any.
+    pub(crate) calculated: Option<Arc<Calculated>>,
     /// Fields for searches alone, which hide others of the same name.
     runtime: Arc<BTreeMap<String, MappedField>>,
     pub(crate) timestamp: Option<Field>,
@@ -230,7 +242,7 @@ fn whole() -> TextOptions {
 
 /// Options that change what is found or returned in ways not built yet.
 /// Better no index than one that quietly behaves differently.
-const NOT_YET: &[&str] = &["script", "on_script_error", "time_series_dimension", "time_series_metric"];
+const NOT_YET: &[&str] = &["time_series_dimension", "time_series_metric"];
 
 /// A setting of the index that fields may override.
 fn setting(config: &IndexConfig, name: &str) -> Option<Value> {
@@ -459,6 +471,7 @@ impl Fields<'_> {
             copy_to: targets.into_iter().flatten().filter_map(|t| t.as_str().map(str::to_owned)).collect(),
             normalizer,
             runtime: None,
+            script: calculation(mapping)?.map(Arc::new),
         };
         let parts = mapping.parts().map(|(part, what)| MappedField {
             name: format!("{name}.{part}"),
@@ -644,6 +657,9 @@ impl DocMapper {
                 stored.filter_map(|field| names.get(&field.stored_as)).copied().collect();
             owners.into_iter().for_each(|owner| fields[owner].held_apart = true);
         }
+        // No source has them.
+        let calculated = fields.iter_mut().filter(|field| field.script.is_some());
+        calculated.for_each(|field| field.held_apart = field.stored);
         let timestamp =
             config.timestamp_field.as_ref().and_then(|ts| names.get(ts)).map(|n| fields[*n].field);
         let required_time = config.mapping.wants_timestamp().then(|| names.get(TIMESTAMP).copied()).flatten();
@@ -653,6 +669,7 @@ impl DocMapper {
             source,
             system,
             tree: Arc::new(Tree::new(config, &fields)?),
+            calculated: Calculated::new(&config.name, &fields).map(Arc::new),
             fields: Arc::new(fields),
             names: Arc::new(names),
             runtime: Arc::new(runtime.collect()),
@@ -712,6 +729,11 @@ impl DocMapper {
     /// given these before documents are added to it.
     pub fn tokenizers(&self) -> &TokenizerManager {
         &self.tokenizers
+    }
+
+    /// The place among `fields` of what documents are indexed as.
+    pub(crate) fn number(&self, name: &str) -> Option<usize> {
+        self.names.get(name).copied()
     }
 
     /// All there is to know about a field.

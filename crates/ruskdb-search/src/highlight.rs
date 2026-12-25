@@ -144,8 +144,19 @@ impl Highlighter {
         Ok(Self { spec: spec.clone(), wanted })
     }
 
-    /// `{"field": ["fragment", ...]}` for the fields that matched.
-    pub(crate) fn highlight(&self, builder: &QueryBuilder, held: &Held<'_>) -> Result<Option<Value>> {
+    /// The fields that may be shown.
+    pub(crate) fn fields(&self) -> impl Iterator<Item = &str> {
+        self.spec.fields.iter().map(|(name, _)| name.as_str())
+    }
+
+    /// `{"field": ["fragment", ...]}` for the fields that matched. Those
+    /// among `made` have values that the source does not.
+    pub(crate) fn highlight(
+        &self,
+        builder: &QueryBuilder,
+        held: &Held<'_>,
+        made: &HashMap<String, Vec<Value>>,
+    ) -> Result<Option<Value>> {
         let mut out = Map::new();
         for (name, options) in &self.spec.fields {
             // A sub-field shows its parent's value.
@@ -153,7 +164,8 @@ impl Highlighter {
             let Some(matchers) = self.wanted.get(name) else { continue };
             let is_text = builder.mapper().field(name).is_some_and(|(_, t)| t == FieldType::Text);
             let stored = builder.mapper().mapped(name).and_then(|field| held.stored(field));
-            let values = stored.unwrap_or_else(|| held.source.values(key));
+            let made = made.get(name).map(|values| values.iter().collect());
+            let values = made.or(stored).unwrap_or_else(|| held.source.values(key));
             let values = values.into_iter().filter_map(Value::as_str);
             let mut fragments: Vec<Value> = Vec::new();
             for text in values {

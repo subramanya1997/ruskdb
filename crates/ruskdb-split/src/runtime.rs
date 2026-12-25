@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use ruskdb_common::{Error, Kind, Problem, Result, StoredScripts};
+use ruskdb_common::{Error, FieldMapping, Kind, Problem, Result, StoredScripts};
 use ruskdb_dates::DateFormat;
 use ruskdb_script::{Asked, Context, Script};
 use serde_json::{Map, Value};
@@ -44,7 +44,8 @@ pub(crate) fn define<'a>(
     let mut fields = BTreeMap::new();
     for (name, definition) in definitions {
         let Value::Object(options) = definition else { continue };
-        let script = script(options)?;
+        let kind = options.get("type").and_then(Value::as_str).unwrap_or_default();
+        let script = script(kind, options)?;
         let Some(Value::Object(members)) = options.get("fields") else {
             fields.insert(
                 name.clone(),
@@ -66,9 +67,14 @@ fn meta(options: &Map<String, Value>) -> BTreeMap<String, String> {
     meta.filter_map(|(key, value)| Some((key.clone(), value.as_str()?.to_string()))).collect()
 }
 
-fn script(options: &Map<String, Value>) -> Result<Option<FieldScript>> {
+/// The script that makes the values of a mapped field.
+pub(crate) fn calculation(mapping: &FieldMapping) -> Result<Option<FieldScript>> {
+    let kind = if mapping.kind == Kind::DateNanos { Kind::Date } else { mapping.kind };
+    script(kind.name(), &mapping.options)
+}
+
+fn script(kind: &str, options: &Map<String, Value>) -> Result<Option<FieldScript>> {
     let Some(script) = options.get("script") else { return Ok(None) };
-    let kind = options.get("type").and_then(Value::as_str).unwrap_or_default();
     let context = Context::named(&format!("{kind}_field"))
         .ok_or_else(|| Error::invalid(format!("runtime fields of type [{kind}] are not supported yet")))?;
     let asked = Asked::read(script)?;
