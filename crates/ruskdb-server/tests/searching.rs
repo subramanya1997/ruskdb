@@ -1019,6 +1019,8 @@ async fn searches_keep_the_order_they_are_written_in() {
         for source in [body.clone(), Value::from(body.as_str()).to_string()] {
             let request = format!(r#"{{"source":{source},"explain":false}}"#);
             assert_eq!(ids(&read("/o/_search/template", request.clone()).await), expected);
+            let answer = read("/_render/template", format!(r#"{{"source":{source}}}"#)).await;
+            assert_eq!(answer["template_output"], serde_json::from_str::<Value>(body).unwrap());
             let answer = read("/o/_msearch/template", format!("{{}}\n{request}\n")).await;
             assert_eq!(ids(&answer["responses"][0]), expected);
         }

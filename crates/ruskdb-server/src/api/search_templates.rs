@@ -7,12 +7,14 @@ use std::sync::Arc;
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Path, State};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use ruskdb_common::{Error, Problem, Result, StoredScripts, java_text};
 use ruskdb_script::{Escape, TEMPLATES, Template};
 use ruskdb_search::Params;
 use ruskdb_search::request::{failed, read};
-use serde_json::{Value, json};
+use serde::Serialize;
+use serde_json::Value;
+use serde_json::value::RawValue;
 
 use super::asked::Asked;
 use super::search::answer;
@@ -166,7 +168,7 @@ fn body_of(asked: &Asked) -> Result<Value> {
 }
 
 /// `POST /_render/template`: what a template becomes.
-pub(super) async fn render(State(node): State<Node>, asked: Asked) -> ApiResult {
+pub(super) async fn render(State(node): State<Node>, asked: Asked) -> ApiResult<Response> {
     rendered(&node, &asked, None).await
 }
 
@@ -175,15 +177,22 @@ pub(super) async fn render_named(
     State(node): State<Node>,
     Path(id): Path<String>,
     asked: Asked,
-) -> ApiResult {
+) -> ApiResult<Response> {
     rendered(&node, &asked, Some(id)).await
 }
 
-async fn rendered(node: &Node, asked: &Asked, named: Option<String>) -> ApiResult {
+#[derive(Serialize)]
+struct Rendered {
+    template_output: Box<RawValue>,
+}
+
+async fn rendered(node: &Node, asked: &Asked, named: Option<String>) -> ApiResult<Response> {
     asked.allow(&[&["source", "source_content_type"]])?;
     let template = Templated::from_json(&body_of(asked)?, named)?;
-    let (_, filled) = template.fill(&*library(node, template.place.called().as_slice()).await?)?;
-    Ok(Json(json!({ "template_output": filled })))
+    let (filled, _) = template.fill(&*library(node, template.place.called().as_slice()).await?)?;
+    // As it was written, in the same order.
+    let template_output = RawValue::from_string(filled).map_err(Error::internal)?;
+    Ok(Json(Rendered { template_output }).into_response())
 }
 
 /// `POST /_search/template`: every index.
