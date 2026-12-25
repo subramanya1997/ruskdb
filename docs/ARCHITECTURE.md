@@ -381,6 +381,27 @@ keep arriving. The checksums of the inputs are verified before anything is
 merged, since the inputs are removed after. Retention is a manifest edit
 followed by deferred object deletion.
 
+### Field types
+
+A field costs what its type needs and what its mapping asks for, no more: an
+index that uses none of the types below has the same fields and files as if
+they did not exist.
+
+- `binary`: base64 text, read only if `doc_values` or `store` is asked for.
+  With `doc_values` the bytes are a column, for `exists` and
+  `docvalue_fields`. It cannot be searched, nor sorted by.
+- `match_only_text`: words with their positions, but not how long each text is.
+  Every match of a clause scores 1. Unlike Elasticsearch, which reads the
+  source again to check a phrase, positions are kept.
+- `search_as_you_type`: one field with the words of the text. Its sub-fields
+  `_2gram`, `_3gram` and `_index_prefix` are not indexed: words side by side
+  are found by their positions, and a word that was only begun by its range of
+  the dictionary, of which the first 4096 words are taken.
+- `token_count`: the number of words, as a column of integers.
+- `text` with `doc_values`: the words in the index and the whole text in a
+  column, to sort and to group by. Without `index`, terms and patterns are
+  compared with the whole text.
+
 ### Text analysis and synonyms
 
 Each text field has an analyzer: a tokenizer followed by filters. Analyzers

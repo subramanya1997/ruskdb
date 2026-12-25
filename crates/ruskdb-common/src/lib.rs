@@ -18,7 +18,7 @@ use serde_json::{Map, Value};
 pub use error::{Error, FailedShard, Problem, Result};
 pub use glob::glob;
 pub use kind::{FieldType, Kind, mapping_error};
-pub use mapping::{Dynamic, FieldMapping, Leaf, METADATA, Mapping, java_text};
+pub use mapping::{Dynamic, FieldMapping, Leaf, METADATA, Mapping, Part, java_text};
 pub use routing::Routing;
 
 /// The `analysis` section of index settings, in Elasticsearch's shape. The

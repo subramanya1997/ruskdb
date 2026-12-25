@@ -63,29 +63,31 @@ pub(crate) enum Held {
     Float,
     Text,
     Ip,
+    Bytes,
 }
 
 impl Held {
+    /// Of a column, if a field of this type has one.
     pub(crate) fn of(kind: Kind) -> Option<Self> {
         Some(match kind {
             Kind::Integer | Kind::Short | Kind::Byte => Held::Int,
             Kind::Float | Kind::HalfFloat => Held::Float,
             Kind::DateNanos => Held::Nanos,
             kind => match kind.field_type()? {
-                FieldType::Text => return None,
-                FieldType::Keyword => Held::Text,
+                FieldType::Text | FieldType::Keyword => Held::Text,
                 FieldType::Long => Held::Long,
                 FieldType::UnsignedLong => Held::Unsigned,
                 FieldType::Double => Held::Double,
                 FieldType::Boolean => Held::Boolean,
                 FieldType::Date => Held::Millis,
                 FieldType::Ip => Held::Ip,
+                FieldType::Binary => Held::Bytes,
             },
         })
     }
 
     pub(crate) fn is_number(self) -> bool {
-        !matches!(self, Held::Text | Held::Ip)
+        !matches!(self, Held::Text | Held::Ip | Held::Bytes)
     }
 
     /// The name for it in errors about fields that do not go together.
@@ -94,7 +96,7 @@ impl Held {
             Held::Int => "INT",
             Held::Double => "DOUBLE",
             Held::Float => "FLOAT",
-            Held::Text | Held::Ip => "STRING",
+            Held::Text | Held::Ip | Held::Bytes => "STRING",
             _ => "LONG",
         }
     }
@@ -108,7 +110,7 @@ impl Held {
             (Held::Unsigned, false) => SortValue::Unsigned(0),
             (Held::Double | Held::Float, true) => SortValue::Double(f64::INFINITY),
             (Held::Double | Held::Float, false) => SortValue::Double(f64::NEG_INFINITY),
-            (Held::Text | Held::Ip, _) => SortValue::Missing,
+            (Held::Text | Held::Ip | Held::Bytes, _) => SortValue::Missing,
             (_, true) => SortValue::Long(i64::MAX),
             (_, false) => SortValue::Long(i64::MIN),
         }
@@ -197,6 +199,13 @@ impl Key {
             Some(field) => {
                 let held = Held::of(field.kind).filter(|_| field.fast);
                 let held = held.ok_or_else(|| no_column(mapper, index, &key.field))?;
+                if held == Held::Bytes {
+                    let kind = field.kind.name();
+                    return Err(illegal(format!(
+                        "sorting by the field [{}] of type [{kind}] is not supported yet",
+                        key.field
+                    )));
+                }
                 (By::Column(held), held, field.kind)
             }
             None => match (key.field.as_str(), mapper.system_fields(), &key.unmapped_type) {
@@ -209,7 +218,7 @@ impl Key {
                     let named = Kind::parse(kind)
                         .ok_or_else(|| illegal(format!("No mapper found for type [{kind}]")))?;
                     // What cannot be sorted by has no order to put it in.
-                    let held = Held::of(named).ok_or_else(|| {
+                    let held = Held::of(named).filter(|_| named.has_column()).ok_or_else(|| {
                         illegal(format!("[unmapped_type] does not support fields of type [{kind}]"))
                     })?;
                     (By::Nothing, held, named)
@@ -285,8 +294,8 @@ impl Key {
             return Err(illegal(format!("no mapping found for `{field}` in order to collapse on")));
         };
         let held = Held::of(mapped.kind).filter(|held| {
-            !matches!(held, Held::Boolean | Held::Millis | Held::Nanos | Held::Ip)
-                && mapped.kind != Kind::Text
+            !matches!(held, Held::Boolean | Held::Millis | Held::Nanos | Held::Ip | Held::Bytes)
+                && mapped.field_type != FieldType::Text
         });
         match held {
             None => Err(illegal(format!(
@@ -511,6 +520,10 @@ impl Ranking {
 pub(crate) fn no_column(mapper: &DocMapper, index: &str, name: &str) -> Error {
     let kind = mapper.mapped(name).map_or("keyword", |field| field.kind.name());
     illegal(match mapper.field(name) {
+        _ if kind == "match_only_text" => format!("{kind} fields do not support sorting and aggregations"),
+        _ if kind == "search_as_you_type" => {
+            format!("Fielddata is not supported on field [{name}] of type [{kind}]")
+        }
         Some((_, FieldType::Text)) => format!(
             "Fielddata is disabled on [{name}] in [{index}]. Text fields cannot be sorted or aggregated on; use a \
              keyword field instead."

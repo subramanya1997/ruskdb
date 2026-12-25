@@ -7,11 +7,11 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::Instant;
 
 use futures::{StreamExt, TryStreamExt};
-use ruskdb_common::{Error, Problem, Result, glob};
+use ruskdb_common::{Error, FieldType, Problem, Result, glob};
 use ruskdb_metastore::SplitMeta;
 use serde_json::{Value, json};
 use tantivy::DocAddress;
-use tantivy::aggregation::agg_req::Aggregations;
+use tantivy::aggregation::agg_req::{Aggregations, get_fast_field_names};
 use tantivy::aggregation::intermediate_agg_result::IntermediateAggregationResults;
 use tantivy::query::{BooleanQuery, BoostQuery, ConstScoreQuery, Occur, Query};
 
@@ -213,6 +213,17 @@ impl SearchService {
             ),
             None => None,
         };
+        if let Some(aggs) = &aggs {
+            let read = get_fast_field_names(aggs);
+            let is_binary = |name: &&String| {
+                ctx.builder.mapper().mapped(name).is_some_and(|field| field.field_type == FieldType::Binary)
+            };
+            // Bytes would be passed over, as if no document had any.
+            if let Some(name) = read.iter().find(is_binary) {
+                let why = "of type [binary] is not supported yet";
+                return Err(Error::invalid(format!("aggregating by the field [{name}] {why}")).into());
+            }
+        }
         let limits = Limits { places: None, min_score: request.min_score, first: request.terminate_after };
         let mut found = Gathered {
             fetcher,
