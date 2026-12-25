@@ -446,23 +446,36 @@ impl TwoSteps for Constant {
 /// Tells whether documents are among the matches of a query. No script is
 /// run for any others.
 pub(crate) struct Among {
-    steps: Boxed,
+    query: Asked,
     /// The document asked for last.
     at: DocId,
     is_match: bool,
 }
 
+enum Asked {
+    Plain(Plain),
+    /// It may run a script.
+    Steps(Boxed),
+}
+
 impl Among {
     pub fn new(scorer: Box<dyn Scorer>) -> Self {
         let mut among = Self::most(scorer);
-        among.steps.follow();
+        match &mut among.query {
+            Asked::Plain(scorer) => scorer.follow(),
+            Asked::Steps(steps) => steps.follow(),
+        }
         among
     }
 
     /// For who asks about most documents, one after the other. It is worth
     /// reading them ahead then.
     pub fn most(scorer: Box<dyn Scorer>) -> Self {
-        Self { steps: Boxed::of(scorer), at: TERMINATED, is_match: false }
+        let query = match scorer.is::<InSteps>() {
+            true => Asked::Steps(Boxed::of(scorer)),
+            false => Asked::Plain(Plain::of(scorer)),
+        };
+        Self { query, at: TERMINATED, is_match: false }
     }
 
     /// Whether it can still be asked about a document, as it only goes
@@ -475,16 +488,33 @@ impl Among {
     pub fn has(&mut self, doc: DocId) -> bool {
         if self.at != doc {
             self.at = doc;
-            self.is_match = self.steps.propose(doc) == doc && self.steps.confirm();
+            self.is_match = match &mut self.query {
+                Asked::Plain(scorer) => scorer.propose(doc) == doc && scorer.confirm(),
+                Asked::Steps(steps) => steps.propose(doc) == doc && steps.confirm(),
+            };
         }
         self.is_match
     }
 
     /// The score of the document that it was asked about, if it has it.
     pub fn score(&mut self) -> Score {
-        self.steps.score()
+        match &mut self.query {
+            Asked::Plain(scorer) => scorer.score(),
+            Asked::Steps(steps) => steps.score(),
+        }
     }
 }
+
+/// Where each of some clauses is.
+enum Places {
+    /// The next document of each. To look at all of them is the fastest way
+    /// as long as there are few.
+    Few(Vec<DocId>),
+    /// The next document of every clause that has one, and which it is.
+    Many(BinaryHeap<Reverse<(DocId, usize)>>),
+}
+
+const FEW: usize = 12;
 
 /// Clauses of which a document may match several.
 pub(super) struct Several<C> {
@@ -493,8 +523,7 @@ pub(super) struct Several<C> {
     plain: usize,
     /// How many have to propose a document.
     least: usize,
-    /// The next document of every clause that has one.
-    queue: BinaryHeap<Reverse<(DocId, usize)>>,
+    places: Places,
     doc: DocId,
     /// The clauses that propose this document.
     here: Vec<usize>,
@@ -505,11 +534,17 @@ pub(super) struct Several<C> {
 
 impl<C: TwoSteps> Several<C> {
     pub fn new(each: Vec<C>, plain: usize, least: usize) -> Self {
-        let next = |(n, clause): (usize, &mut C)| Reverse((clause.propose(0), n));
         let mut each = each;
-        let queue = each.iter_mut().enumerate().map(next).filter(|next| next.0.0 != TERMINATED).collect();
+        let first: Vec<DocId> = each.iter_mut().map(|clause| clause.propose(0)).collect();
+        let places = match each.len() <= FEW {
+            true => Places::Few(first),
+            false => {
+                let known = first.into_iter().zip(0..).filter(|(doc, _)| *doc != TERMINATED);
+                Places::Many(known.map(Reverse).collect())
+            }
+        };
         let (here, matched) = (Vec::new(), Vec::new());
-        let mut several = Self { each, plain, least, queue, doc: 0, here, asked: 0, matched };
+        let mut several = Self { each, plain, least, places, doc: 0, here, asked: 0, matched };
         several.settle();
         several
     }
@@ -526,37 +561,44 @@ impl<C: TwoSteps> Several<C> {
     }
 
     fn go_to(&mut self, target: DocId) {
-        while let Some(mut first) = self.queue.peek_mut() {
-            let Reverse((doc, n)) = *first;
-            if doc >= target {
-                break;
+        match &mut self.places {
+            Places::Few(places) => {
+                for (at, clause) in places.iter_mut().zip(&mut self.each) {
+                    if *at < target {
+                        *at = clause.propose(target);
+                    }
+                }
             }
-            match self.each[n].propose(target) {
-                TERMINATED => drop(PeekMut::pop(first)),
-                next => first.0.0 = next,
+            Places::Many(queue) => {
+                while let Some(mut first) = queue.peek_mut().filter(|first| first.0.0 < target) {
+                    match self.each[first.0.1].propose(target) {
+                        TERMINATED => drop(PeekMut::pop(first)),
+                        next => first.0.0 = next,
+                    }
+                }
             }
         }
         self.settle();
     }
 
-    /// Finds the first document in the queue and all clauses that have it.
-    /// These stay where they are: whatever is not after another in the queue
-    /// has a parent there that is not either.
+    /// Finds the first document that a clause is at, and all that are there.
     fn settle(&mut self) {
-        (self.asked, self.doc) = (0, self.queue.peek().map_or(TERMINATED, |first| first.0.0));
+        self.asked = 0;
         self.matched.clear();
         self.here.clear();
-        let queue = self.queue.as_slice();
-        let clause_at = |at: usize| queue.get(at).filter(|next| next.0.0 == self.doc).map(|next| next.0.1);
-        // First where they are in the queue, then which they are.
-        self.here.extend(clause_at(0).map(|_| 0));
-        let mut seen = 0;
-        while let Some(at) = self.here.get(seen).copied() {
-            self.here.extend([2 * at + 1, 2 * at + 2].into_iter().filter(|at| clause_at(*at).is_some()));
-            seen += 1;
+        match &self.places {
+            Places::Few(places) => {
+                self.doc = places.iter().copied().min().unwrap_or(TERMINATED);
+                let is_here = |(n, at): (usize, &DocId)| (*at == self.doc).then_some(n);
+                if self.doc != TERMINATED {
+                    self.here.extend(places.iter().enumerate().filter_map(is_here));
+                }
+            }
+            Places::Many(queue) => {
+                self.doc = queue.peek().map_or(TERMINATED, |first| first.0.0);
+                all_first(queue.as_slice(), &mut self.here);
+            }
         }
-        self.here.iter_mut().for_each(|at| *at = queue[*at].0.1);
-        self.here.sort_unstable();
     }
 
     /// Whether so many match the document. As long as no script is to be
@@ -604,6 +646,23 @@ impl<C: TwoSteps> Several<C> {
     pub fn cost(&self) -> u64 {
         self.each.iter().map(C::cost).sum()
     }
+}
+
+/// The clauses that are at the first document of a queue, in their order.
+/// They stay where they are: whatever is not after another in the queue has a
+/// parent there that is not either.
+fn all_first(queue: &[Reverse<(DocId, usize)>], here: &mut Vec<usize>) {
+    let Some(Reverse((doc, _))) = queue.first() else { return };
+    // First where they are in the queue, then which they are.
+    here.push(0);
+    let mut seen = 0;
+    while let Some(at) = here.get(seen).copied() {
+        let is_first = |at: &usize| queue.get(*at).is_some_and(|next| next.0.0 == *doc);
+        here.extend([2 * at + 1, 2 * at + 2].into_iter().filter(is_first));
+        seen += 1;
+    }
+    here.iter_mut().for_each(|at| *at = queue[*at].0.1);
+    here.sort_unstable();
 }
 
 /// Makes something that decides about the documents of a segment by itself.
@@ -675,9 +734,10 @@ impl<J: Judge> TwoSteps for JudgedSteps<J> {
 mod tests {
     use super::*;
 
-    /// Even documents. Once asked about some, it wants to hear nothing but
-    /// questions.
-    struct Even {
+    /// Every so many documents one. Once asked about some, it wants to hear
+    /// nothing but questions.
+    struct Every {
+        step: DocId,
         at: DocId,
         is_asked: bool,
     }
@@ -685,17 +745,21 @@ mod tests {
     const END: DocId = 100;
 
     fn even() -> Box<dyn Scorer> {
-        Box::new(Even { at: 0, is_asked: false })
+        every(2)
     }
 
-    impl DocSet for Even {
+    fn every(step: DocId) -> Box<dyn Scorer> {
+        Box::new(Every { step, at: 0, is_asked: false })
+    }
+
+    impl DocSet for Every {
         fn advance(&mut self) -> DocId {
             self.seek(self.at + 1)
         }
 
         fn seek(&mut self, target: DocId) -> DocId {
             assert!(!self.is_asked, "asked about {} and then told to go to {target}", self.at);
-            let next = target.next_multiple_of(2);
+            let next = target.next_multiple_of(self.step);
             self.at = if next < END { next } else { TERMINATED };
             self.at
         }
@@ -704,7 +768,7 @@ mod tests {
             (self.is_asked, self.at) = (true, target);
             match target {
                 END.. => SeekDangerResult::SeekLowerBound(TERMINATED),
-                _ if target.is_multiple_of(2) => SeekDangerResult::Found,
+                _ if target.is_multiple_of(self.step) => SeekDangerResult::Found,
                 _ => SeekDangerResult::SeekLowerBound(target + 1),
             }
         }
@@ -718,7 +782,7 @@ mod tests {
         }
     }
 
-    impl Scorer for Even {
+    impl Scorer for Every {
         fn score(&mut self) -> Score {
             1.0
         }
@@ -772,11 +836,29 @@ mod tests {
 
     #[test]
     fn several_clauses_meet() {
-        let mut several = Several::new(vec![Plain::of(even()), Plain::of(even()), Plain::of(even())], 3, 2);
-        assert_eq!([several.propose(0), several.propose(3), several.propose(4)], [0, 4, 4]);
-        assert!(several.have(3, false) && !several.have(4, false));
-        assert_eq!((several.scores().sum::<Score>(), several.matched()), (3.0, 3));
-        assert_eq!([several.propose(99), several.propose(TERMINATED)], [TERMINATED; 2]);
-        assert!(several.here.is_empty());
+        for n in [3, FEW + 5] {
+            let mut several = Several::new((0..n).map(|_| Plain::of(even())).collect(), n, 2);
+            assert_eq!([several.propose(0), several.propose(3), several.propose(4)], [0, 4, 4]);
+            assert!(several.here.iter().copied().eq(0..n));
+            assert!(several.have(n, false) && !several.have(n + 1, false));
+            assert_eq!((several.scores().sum::<Score>(), several.matched()), (n as Score, n));
+            assert_eq!([several.propose(99), several.propose(TERMINATED)], [TERMINATED; 2]);
+            assert!(several.here.is_empty());
+        }
+    }
+
+    #[test]
+    fn few_and_many_clauses_are_found_alike() {
+        for n in [5, FEW + 5] {
+            let steps = || (0..n).map(|n| 2 + (n as DocId * 7) % 13);
+            let mut several = Several::new(steps().map(|step| Plain::of(every(step))).collect(), n, 2);
+            let at = |doc: DocId| steps().enumerate().filter(move |(_, step)| doc.is_multiple_of(*step));
+            for doc in (0..END).filter(|doc| at(*doc).nth(1).is_some()) {
+                assert_eq!(several.propose(doc.saturating_sub(1)).max(doc), doc);
+                assert_eq!(several.propose(doc), doc);
+                assert!(several.here.iter().copied().eq(at(doc).map(|(n, _)| n)), "{doc}");
+            }
+            assert_eq!(several.propose(END), TERMINATED);
+        }
     }
 }
