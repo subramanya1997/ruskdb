@@ -22,7 +22,7 @@ use serde_json::{Map, Value};
 pub(crate) use self::merge::overlay_values;
 use crate::Node;
 use crate::api::settings;
-use crate::warnings::{DYNAMIC_TEMPLATES, about_dots, about_doubles};
+use crate::warnings::{DYNAMIC_TEMPLATES, about_dots, about_doubles, about_source_mode};
 
 /// Name patterns one template may have.
 const MAX_PATTERNS: usize = 256;
@@ -125,6 +125,7 @@ impl Design {
         }
         if let Some(mappings) = &content.mappings {
             merge::overlay(&mut self.config.mapping, Mapping::from_request(mappings)?);
+            about_source_mode(mappings);
         }
         self.add_aliases(content)
     }

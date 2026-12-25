@@ -402,6 +402,22 @@ they did not exist.
   column, to sort and to group by. Without `index`, terms and patterns are
   compared with the whole text.
 
+### What is kept of a source
+
+A split stores the JSON of each document as it was sent, compressed. An index
+can ask for less: nothing (`index.mapping.source.mode: disabled`, or
+`_source.enabled: false`), or a part (`_source.includes` and `excludes`). All
+of a document is indexed either way, and the schema stays the same; the field
+of the source just has no value. This is fixed when the index is created.
+
+Without a source `_update` is refused, and so is a search that wants a part of
+the source, because an answer without it would look as if the document lacked
+those fields. `fields` and `highlight`, which read the source, find nothing.
+Where a part was left out, an update starts from the part that is there.
+
+`synthetic` is refused until it is done. `_source.mode` in a mapping has no
+effect but a warning, as in Elasticsearch 9.
+
 ### Text analysis and synonyms
 
 Each text field has an analyzer: a tokenizer followed by filters. Analyzers

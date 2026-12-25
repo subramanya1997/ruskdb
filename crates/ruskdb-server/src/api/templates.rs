@@ -19,7 +19,7 @@ use crate::Node;
 use crate::templates::{
     ComponentTemplate, Content, IndexTemplate, LegacyTemplate, Templates, failed_validation, invalid_template,
 };
-use crate::warnings::warn;
+use crate::warnings::{about_source_mode, warn};
 
 /// Reads the members of an object, saying which one is wrong.
 struct Reader<'a> {
@@ -102,6 +102,7 @@ fn read_part(content: &mut Content, key: &str, value: &Value) -> Option<Result<(
                 Some(inner) if inner.is_object() => inner,
                 _ => value,
             };
+            about_source_mode(value);
             content.mappings = Some(unwrapped.clone());
         }),
         "aliases" => read_aliases(value).map(|aliases| content.aliases = Some(aliases)),

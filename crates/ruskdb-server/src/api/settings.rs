@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use ruskdb_analysis::{GramLimits, Limits, Registry};
-use ruskdb_common::{AnalysisConfig, Error, IndexConfig, Problem, Result};
+use ruskdb_common::{AnalysisConfig, Error, IndexConfig, Problem, Result, check_mode};
 use ruskdb_dates::DateFormat;
 use ruskdb_metastore::names::matches;
 use ruskdb_metastore::{Access, Manifest};
@@ -104,13 +104,24 @@ const KNOWN: &[&str] = &[
 const NOT_YET: &[&str] = &[
     "default_pipeline",
     "final_pipeline",
-    "mapping.source.mode",
     "routing_partition_size",
     "routing_path",
     "similarity.",
     "sort.",
     "time_series.",
 ];
+
+fn check_source_mode(mode: &str) -> Result<()> {
+    check_mode(mode).map_err(Error::invalid)?;
+    match mode.to_ascii_lowercase().as_str() {
+        "synthetic" => Err(Error::invalid("[index.mapping.source.mode=synthetic] is not supported yet")),
+        "columnar_stored" => Err(Error::invalid(
+            "unsupported source mode [COLUMNAR_STORED] for index mode [standard]; supported values: \
+             [DISABLED, STORED]",
+        )),
+        _ => Ok(()),
+    }
+}
 
 fn is_among(names: &[&str], name: &str) -> bool {
     names.iter().any(|known| match known.ends_with('.') {
@@ -235,6 +246,7 @@ pub(crate) fn apply(config: &mut IndexConfig, settings: &Value) -> Result<()> {
             "mode" if text != "standard" => {
                 return Err(Error::invalid(format!("[index.mode={text}] is not supported yet")));
             }
+            "mapping.source.mode" => check_source_mode(&text)?,
             name if is_among(NOT_YET, name) && text != "false" => {
                 return Err(Error::invalid(format!("setting [index.{name}] is not supported yet")));
             }

@@ -4,7 +4,6 @@ mod options;
 mod params;
 pub(crate) mod parse;
 mod sort;
-mod source;
 
 use std::time::Duration;
 
@@ -14,8 +13,8 @@ use serde_json::Value;
 pub use options::{Collapse, FieldAsked, InnerHits, PointInTime, Rescore, ScoreMode, Slice, StoredFields};
 pub use params::Params;
 pub use parse::time_value;
+pub use ruskdb_common::SourceFilter;
 pub use sort::{Missing, Mode, NumericType, SortKey};
-pub use source::SourceFilter;
 
 use parse::{flag, float, int, parsing, token, unknown_key};
 

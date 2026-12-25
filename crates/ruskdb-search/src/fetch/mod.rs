@@ -6,7 +6,7 @@ mod fields;
 
 use std::sync::Arc;
 
-use ruskdb_common::{Error, Problem, Result};
+use ruskdb_common::{Error, KeptSource, Problem, Result};
 use ruskdb_split::{DocNumbers, SplitNumbers, read_error};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
@@ -77,6 +77,11 @@ impl Fetcher {
             columns.extend(ColumnAsked::resolve(asked, ctx, index)?);
         }
         let builder = &ctx.builder;
+        if request.source_filter.is_some() && *builder.mapper().kept_source() == KeptSource::Nothing {
+            return Err(Error::invalid(format!(
+                "unable to fetch fields from _source field: _source is disabled in the mappings for index [{index}]"
+            )));
+        }
         // Of clauses with the same name the last one counts.
         named.reverse();
         named.sort_by(|a, b| a.0.cmp(&b.0));

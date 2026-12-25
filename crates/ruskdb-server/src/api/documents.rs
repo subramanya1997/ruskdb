@@ -358,7 +358,8 @@ pub(super) async fn get_source(
     match document.source {
         Some(source) => Ok(Json(source).into_response()),
         None => {
-            let reason = format!("Document not found [{index}]/[{id}]");
+            let what = if document.found == Some(true) { "Source" } else { "Document" };
+            let reason = format!("{what} not found [{index}]/[{id}]");
             Err(Error::from(Problem::new(404, "resource_not_found_exception", reason)).into())
         }
     }

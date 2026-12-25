@@ -6,8 +6,8 @@ use std::ops::Bound;
 
 use ruskdb_analysis::{Analyzer, Expansion, Registry, TantivyAnalyzer};
 use ruskdb_common::{
-    Error, FieldMapping, FieldType, IndexConfig, Kind, Leaf, Part, Problem, Result, Routing, java_text,
-    mapping_error,
+    Error, FieldMapping, FieldType, IndexConfig, KeptSource, Kind, Leaf, Part, Problem, Result, Routing,
+    java_text, mapping_error,
 };
 use ruskdb_dates::{DateError, DateFormat};
 use serde_json::Value;
@@ -150,6 +150,7 @@ pub struct DocMapper {
     tokenizers: TokenizerManager,
     registry: Registry,
     routing: Routing,
+    kept_source: KeptSource,
     format: u32,
     pub(crate) tree: Tree,
 }
@@ -494,7 +495,8 @@ impl DocMapper {
         let mut builder = Schema::builder();
         let grows = config.can_grow();
         let id = builder.add_text_field(ID_FIELD, if grows { whole() | STORED } else { STRING | STORED });
-        // The original JSON, returned verbatim in hits. Stored, not indexed.
+        // The JSON that hits return. Stored, not indexed. An index that does
+        // not keep it has the field all the same, without values.
         let source = builder.add_text_field(SOURCE_FIELD, TextOptions::default().set_stored());
         let system = grows.then(|| SystemFields {
             field_names: builder.add_text_field("_field_names", whole()),
@@ -540,6 +542,7 @@ impl DocMapper {
             registry,
             format: config.format,
             routing: Routing::of(config),
+            kept_source: KeptSource::of(config),
         })
     }
 
@@ -639,6 +642,12 @@ impl DocMapper {
 
     pub fn source_field(&self) -> Field {
         self.source
+    }
+
+    /// What is stored of the JSON of a document, to be returned as
+    /// `_source`.
+    pub fn kept_source(&self) -> &KeptSource {
+        &self.kept_source
     }
 
     /// `None` for an index from before they were kept.

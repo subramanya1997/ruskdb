@@ -202,8 +202,8 @@ fn too_long(field: &str, word: &str) -> String {
 }
 
 impl DocMapper {
-    /// Builds a document. `raw` is the JSON text `value` was parsed from; it
-    /// is stored as `_source`.
+    /// Builds a document. `raw` is the JSON text `value` was parsed from, of
+    /// which is stored what the index keeps.
     pub fn build(&self, id: &str, raw: &str, value: &Value) -> Result<Built> {
         self.build_tracking(id, raw, value, &mut BTreeSet::new())
     }
@@ -221,7 +221,9 @@ impl DocMapper {
     ) -> Result<Built> {
         let mut draft = self.read(id, raw, value)?;
         draft.doc.add_text(self.id_field(), id);
-        draft.doc.add_text(self.source_field(), raw);
+        if let Some(source) = self.kept_source().apply(raw.into())? {
+            draft.doc.add_text(self.source_field(), source);
+        }
         for (field, count) in self.fields.iter().zip(&draft.counts) {
             if *count > 1 && !multi_valued.contains(&field.name) {
                 multi_valued.insert(field.name.clone());
