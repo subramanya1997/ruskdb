@@ -14,6 +14,7 @@ SYSLOGBASE2 (?:%{SYSLOGTIMESTAMP:timestamp}|%{TIMESTAMP_ISO8601:timestamp8601}) 
 COMMONAPACHELOG %{IPORHOST:clientip} %{HTTPDUSER:ident} %{HTTPDUSER:auth} \[%{HTTPDATE:timestamp}\] "(?:%{WORD:verb} %{NOTSPACE:request}(?: HTTP/%{NUMBER:httpversion})?|%{DATA:rawrequest})" (?:%{NUMBER:response}|-) (?:%{NUMBER:bytes}|-)
 COMBINEDAPACHELOG %{COMMONAPACHELOG} %{QS:referrer} %{QS:agent}
 _HAPROXYREQUEST <BADREQ>|%{WORD:http_verb} (?:%{URIPROTO:http_proto}://)?(?:%{USER:http_user}(?::[^@/\s]*)?@)?(?:%{URIHOST:http_host})?(?:%{URIPATHPARAM:http_request}|[^\s"]*)(?: HTTP/%{NUMBER:http_version})?
+_HAPROXYASKED (?: "(?:%{_HAPROXYREQUEST})?"?)
 _HTTPD24CLIENT \[client (?:%{IPORHOST:clientip}:%{POSINT:clientport}|%{IPORHOST:clientip})\]
 HTTPD24_ERRORLOG %{_HTTPD24HEAD}(?: \(%{POSINT:proxy_errorcode}\)%{DATA:proxy_message}:)?(?: %{_HTTPD24CLIENT})?(?: %{DATA:errorcode}:)? %{GREEDYDATA:message}
 
