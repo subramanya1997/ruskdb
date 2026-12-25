@@ -34,7 +34,8 @@ const NO_ROUTING: &str = "routing_missing_exception";
 /// A document that was not taken.
 #[derive(Debug)]
 pub(crate) struct Refused {
-    /// The name that the request had for the index.
+    /// The name that the request had for the index, or the pipelines if it
+    /// was not them that failed.
     pub asked: String,
     /// The one it was for in the end: of a data stream, of an alias, or of
     /// an index.

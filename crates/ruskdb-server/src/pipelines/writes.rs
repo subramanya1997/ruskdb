@@ -281,7 +281,9 @@ impl Moving {
             self.document = Some(document);
             self.executed.push(id.clone());
             if name != self.name {
-                self.moves(name, &id, is_last, &book.logs)?;
+                self.moves(name, &id, is_last, &book.logs).inspect_err(|_| {
+                    self.failed_at = Some(FailedAt { kind: None, tag: None, trace: vec![id.clone()] });
+                })?;
                 return Ok(Way::Moved);
             }
         }

@@ -190,7 +190,8 @@ Goal: filtered approximate nearest-neighbour search with a cold query in single-
 - [x] `geo_point` fields
 - [x] Geo queries on points: `geo_distance`, `geo_bounding_box`, `geo_polygon`, `geo_grid`; sorting by `_geo_distance`
 - [ ] Grids and other geo aggregations; `geo_shape`, `point` and `shape` fields
-- [ ] Lifecycles and failure stores of data streams, time series
+- [x] Failure stores of data streams, with `::failures`, `_options` and their retention; streams for logs (`_streams`)
+- [ ] Lifecycles of data streams, time series
 - [x] Run Elasticsearch's own REST test suite (`scripts/es-conformance.py`)
 - [x] Get, delete and update by id
 - [ ] What stops most of that suite's tests now: field types and mapping options that are not supported (about 1,500 of 4,751), creating an index on the first write to it (350), `_refresh` (230), index templates (180)

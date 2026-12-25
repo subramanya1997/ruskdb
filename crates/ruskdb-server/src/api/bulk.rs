@@ -23,7 +23,7 @@ use super::update_body::{UpdateBody, parse_update};
 use crate::Node;
 use crate::auth::MayCreate;
 use crate::pipelines::{Arrived, End, Failure, Own, Plan, Sent};
-use crate::streams::{Goal, Refused, admit, is_blocked, may_be_logs};
+use crate::streams::{Goal, Kept, Refused, admit, is_blocked, may_be_logs};
 
 /// One parsed bulk action, or why it could not be accepted.
 struct Item {
@@ -312,7 +312,11 @@ async fn through_pipelines(
         let id = input.id.clone();
         match end {
             End::Write => {
-                actions[position].executed = executed;
+                let action = &mut actions[position];
+                action.executed = executed;
+                if action.index != name {
+                    action.index.clone_from(&name);
+                }
                 by_name.entry((name, goal)).or_default().push((position, input));
             }
             End::Drop => outcomes[position] = Some(Written::dropped_item(name, id, &input.action)),
@@ -491,6 +495,9 @@ async fn run_bulk(
     let kept = node.keep_failures(&not_taken, may_create.0).await;
     for ((position, refused), kept) in places.into_iter().zip(&not_taken).zip(kept) {
         let telling = |index: &str| Telling::of(node, index, forced_refresh);
+        if matches!(kept, Kept::In(..)) {
+            actions[position].op = "create";
+        }
         outcomes[position] =
             outcomes[position].take().map(|outcome| outcome.after(&refused.error, kept, telling));
     }

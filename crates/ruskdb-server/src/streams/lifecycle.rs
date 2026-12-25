@@ -291,7 +291,8 @@ impl Node {
 
 #[cfg(test)]
 mod tests {
-    use ruskdb_metastore::Lifecycle;
+    use ruskdb_metastore::{Failures, Lifecycle};
+    use serde_json::json;
 
     use super::*;
 
@@ -314,5 +315,50 @@ mod tests {
         assert_eq!(Aging::of(None).unwrap().unwrap().max_age, "7d");
         let off = Lifecycle { enabled: false, data_retention: Some("1d".into()) };
         assert_eq!(Aging::of(Some(&FailureOptions { enabled: None, lifecycle: Some(off) })).unwrap(), None);
+    }
+
+    #[test]
+    fn only_what_ended_long_enough_ago_is_due() {
+        const HOUR: u64 = 3_600_000;
+        let now = 1_000 * HOUR;
+        let ended =
+            [Some(now - 25 * HOUR), None, Some(now - 24 * HOUR), Some(now - 23 * HOUR), Some(now + 1)];
+        let backing = |(place, ended_at_ms): (usize, Option<u64>)| Backing {
+            index: place.to_string(),
+            uuid: place.to_string(),
+            ended_at_ms,
+        };
+        // The last one takes new documents, whatever is noted about it.
+        let all = ended.into_iter().chain([Some(0)]).enumerate().map(backing);
+        let failures = Failures { indexes: all.collect(), ..Failures::default() };
+        let first = Backing { index: "data".into(), uuid: "data".into(), ended_at_ms: Some(0) };
+        let stream = json!({ "id": "", "generation": 1, "indexes": [first], "failures": failures });
+        let stream: Stream = serde_json::from_value(stream).unwrap();
+        let lifecycle = Lifecycle { enabled: true, data_retention: Some("1d".into()) };
+        let options = FailureOptions { enabled: None, lifecycle: Some(lifecycle) };
+        let aging = Aging::of(Some(&options)).unwrap().unwrap();
+        let due_at = |now: u64| {
+            let due = due(&stream, Row::Failures, &aging, now);
+            due.map(|(backing, _)| backing.index.clone()).collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(due_at(now), "0 2");
+        assert_eq!(due_at(now + HOUR), "0 2 3");
+        assert_eq!((due_at(0), due_at(u64::MAX)), (String::new(), "0 2 3 4".into()));
+    }
+
+    #[test]
+    fn a_clock_that_was_set_is_noticed() {
+        let passed = Duration::from_secs(300);
+        for (now, steady) in [
+            (1_300_000, true),
+            (1_359_000, true),
+            (1_241_000, true),
+            (1_361_000, false),
+            (1_000_000, false),
+            (86_400_000, false),
+            (0, false),
+        ] {
+            assert_eq!(runs_steadily(1_000_000, now, passed), steady, "{now}");
+        }
     }
 }
