@@ -21,7 +21,7 @@ use crate::units::{parse_size, size_text};
 
 mod writes;
 
-pub(crate) use writes::{Arrived, End, Own, Plan, Sent};
+pub(crate) use writes::{ANY_VERSION, Arrived, End, Instead, Own, Plan, Sent};
 
 /// Bytes that compiled pipelines may take which are kept for the next
 /// request, and one of them alone.
@@ -182,6 +182,8 @@ impl Default for Workshop {
 pub(crate) struct Book {
     kept: Arc<Pipelines>,
     pub scripts: Arc<StoredScripts>,
+    /// Pipelines that take the place of others of their names.
+    instead: Arc<HashMap<String, Arc<Pipeline>>>,
     workshop: Arc<Workshop>,
     /// Those that have been asked for.
     seen: Mutex<HashMap<String, Option<Arc<Pipeline>>>>,
@@ -189,6 +191,9 @@ pub(crate) struct Book {
 
 impl Book {
     fn look_up(&self, id: &str) -> Result<Option<Arc<Pipeline>>, Problem> {
+        if let Some(pipeline) = self.instead.get(id) {
+            return Ok(Some(pipeline.clone()));
+        }
         let Some(kept) = self.kept.get(id) else { return Ok(None) };
         let key = (id.to_string(), kept.config.clone(), kept.created);
         let compile = || {
@@ -256,7 +261,8 @@ impl Node {
         if { names }.any(|name| kept.get(name).is_none()) {
             (kept, scripts) = registry.read_both(Duration::ZERO).await?;
         }
-        Ok(Book { kept, scripts, workshop: self.workshop.clone(), seen: Mutex::default() })
+        let (instead, workshop) = (Arc::default(), self.workshop.clone());
+        Ok(Book { kept, scripts, instead, workshop, seen: Mutex::default() })
     }
 
     /// Stores a pipeline that has been read from `size` bytes.

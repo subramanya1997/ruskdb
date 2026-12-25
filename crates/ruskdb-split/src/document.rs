@@ -773,7 +773,10 @@ impl DocMapper {
         match (dynamic, &self.tree.inference) {
             (Dynamic::Strict, _) => {
                 let name = key.split('.').next().unwrap_or(key);
-                Err(not_allowed(parent, name).into())
+                let path = if parent.is_empty() { key.to_string() } else { format!("{parent}.{key}") };
+                let mut why = not_allowed(parent, name);
+                why.reason.insert_str(0, &draft.written.place(&path));
+                Err(why.into())
             }
             (Dynamic::True, Some(inference)) => {
                 if self.tree.max_listed_objects != u64::MAX {

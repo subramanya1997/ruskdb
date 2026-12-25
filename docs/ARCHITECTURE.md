@@ -388,9 +388,9 @@ other write.
   since an index is one shard. A slice that a client asks for by itself is
   made by a hash of `_id`, as the others may come from later snapshots.
 - **Scripts** (`by_query/change.rs`) run on a page before any of it is written,
-  on at most half of the cores. A pipeline would have its place there too.
+  on at most half of the cores, and after them the pipelines, if there are any.
 - **Limits.** `remote` is refused as a host that is not on the list of allowed
-  ones, and so are pipelines. Writes are visible as soon as they are
+  ones. Writes are visible as soon as they are
   acknowledged, so `refresh` changes nothing.
 
 ### Tasks
@@ -801,6 +801,47 @@ document by document.
   The tests hold several thousand scripts with the answers of Elasticsearch
   9.6; a line with `differs` is a known difference.
 
+### Ingest pipelines
+
+`ruskdb-pipeline` turns documents into documents. It knows nothing of HTTP,
+storage or indexes: whoever runs pipelines implements `Pipelines`, which finds
+one by name. What takes texts apart (grok, dissect, user agents, URIs) is in
+`ruskdb-extract`.
+
+- **Where they are kept.** Pipelines are a section of the cluster's registry.
+  Writes read it no older than any other metadata, and once more when a name is
+  not found, so a pipeline can be used on every node as soon as it is there,
+  while a changed one may run in its earlier form until that time is over.
+- **Which ones run.** The one that the request or the item names, or else
+  `index.default_pipeline`, and then `index.final_pipeline`. For an index that
+  the write is about to create they come from its template. A write to an index
+  without pipelines looks at two settings and does nothing else.
+- **Compiling.** A pipeline is compiled once: its scripts, its templates, its
+  grok patterns. What was compiled is kept by the text it was made of, up to
+  256 MiB, and shared by all that use it.
+- **Order.** Documents keep the order of their fields, and new fields come
+  last.
+- **Moving.** A pipeline can give a document another index, by `reroute` or by
+  setting `_index`. The pipelines of that index run then, but no index is
+  visited twice.
+- **Safety.** Patterns run on an engine without backtracking, or, where they
+  need lookaround, on one with a limit of steps. The pipelines of one request
+  may take 30 seconds together. A document may grow to 100 MiB and 128 levels,
+  and all documents of a request together to 512 MiB. Pipelines call each other
+  at most 100 deep, and a circle is an error.
+  Compiling is bounded as well, by 256 MiB and 30 seconds for all expressions
+  of a pipeline.
+- **Trying them out.** `_ingest/pipeline/_simulate` runs a pipeline alone.
+  `_ingest/_simulate` does all that a write would do up to the commit, with
+  other pipelines, templates and mappings than there are if the request brings
+  some, and writes nothing. As in Elasticsearch, it takes the last index of a
+  stream, also for a measurement whose time would lead it to an earlier one.
+- **Compared.** The tests hold inputs with the answers of Elasticsearch 9.6, for
+  processors and for every grok pattern of log formats that both read alike.
+  The expressions of those patterns were written for this project after the
+  formats of the programs; the regular expressions for user agents are those of
+  the uap-core project.
+
 ### Vector search
 
 Tantivy has no vector index, so each segment has a file of its own for them,
@@ -1013,6 +1054,8 @@ stays out: moving shards between nodes, and searches across clusters.
 | `ruskdb-analysis` | Analyzers, tokenizer filters, synonym sets |
 | `ruskdb-geo` | Points: the forms they are written in, how they are held, distances; areas, and which cells lie in them |
 | `ruskdb-script` | Painless, Lucene expressions and Mustache templates |
+| `ruskdb-extract` | Taking texts apart: grok, dissect, URIs, user agents, sizes, HTML |
+| `ruskdb-pipeline` | Ingest pipelines: processors, conditions, templates; documents in, documents out |
 | `ruskdb-vector` | Clustered vector index: training, quantization, scan, rerank |
 | `ruskdb-ingest` | Group commit, split building, compaction |
 | `ruskdb-search` | ES DSL parsing, pruning, fan-out, merge, hybrid fusion |
