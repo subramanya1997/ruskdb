@@ -11,6 +11,7 @@ use super::request::{Copies, Kind, Routing};
 use super::response::{Failure, Tally};
 use super::run::Run;
 use crate::api::{describe, replicas};
+use crate::streams::check_write;
 
 /// What has become of a page.
 pub(super) struct Written {
@@ -46,25 +47,32 @@ impl Written {
 impl Run {
     pub(super) async fn write(&self, hits: Vec<Hit>, begun: Instant) -> Result<Written> {
         let request = &self.operation.request;
+        let proceed = request.options.proceed;
         let mut written = Written { docs: hits.len(), begun, tally: Tally::default(), failures: Vec::new() };
         let target = match &request.kind {
-            Kind::Copy(target) => Some(
-                self.node
-                    .index_to_write(&target.index, target.require_alias)
-                    .await
-                    .map_err(|error| (target.index.clone(), error)),
-            ),
+            Kind::Copy(target) => {
+                let creates = target.create && request.may_create;
+                let to = self.node.index_to_write(&target.index, target.goal(), creates).await;
+                Some(to.map_err(|error| (target.index.clone(), error)))
+            }
             _ => None,
         };
         let mut by_index: BTreeMap<String, Vec<DocInput>> = BTreeMap::new();
         for hit in hits {
-            let index = match &target {
-                Some(Ok(index) | Err((index, _))) => index.clone(),
-                None => hit.index.clone(),
+            let (index, within) = match &target {
+                Some(Ok(to)) => (to.index.to_string(), to.within.as_ref()),
+                Some(Err((index, _))) => (index.clone(), None),
+                None => (hit.index.clone(), None),
             };
-            match change(&request.kind, hit)? {
-                Some(doc) => by_index.entry(index).or_default().push(doc),
-                None => written.tally.noops += 1,
+            let Some(doc) = change(&request.kind, hit)? else {
+                written.tally.noops += 1;
+                continue;
+            };
+            match within.map(|within| (within, check_write(within, &doc))) {
+                Some((within, Err(error))) => {
+                    written.fail(&within.stream, doc.id.unwrap_or_default(), describe(&error), proceed);
+                }
+                _ => by_index.entry(index).or_default().push(doc),
             }
         }
         let refused = target.and_then(Result::err).map(|(_, error)| error);
@@ -79,7 +87,6 @@ impl Run {
                 (index, ids, results)
             }
         });
-        let proceed = request.options.proceed;
         for (index, ids, results) in futures::future::join_all(writes).await {
             match results {
                 Ok(results) => {
