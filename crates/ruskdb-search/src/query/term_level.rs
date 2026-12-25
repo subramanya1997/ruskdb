@@ -15,6 +15,7 @@ use super::automaton::{
     self, DEFAULT_STATES, Effort, MOST_STATES, Matcher, TooComplex, any_case, prefix, states_of, wildcard,
 };
 use super::constant::ConstantQuery;
+use super::flags::FlagQuery;
 use super::options::{
     Fuzziness, Options, failed_to_create, field_clause, illegal, one_field, scalar_text, token, unfit,
     unreadable,
@@ -129,7 +130,9 @@ impl QueryBuilder {
             return Ok(Box::new(AllQuery));
         }
         if let Some(keyed) = self.mapper.keyed(name) {
-            self.in_dictionary(name)?;
+            if !keyed.field.indexed && !keyed.field.fast {
+                return Ok(Box::new(EmptyQuery));
+            }
             let (first, after) = value_range(keyed.key);
             let term = |text: &str| Term::from_field_text(keyed.field.field, text);
             let any = RangeQuery::new(Bound::Included(term(&first)), Bound::Excluded(term(&after)));
@@ -253,9 +256,14 @@ impl Building<'_> {
         let query: Box<dyn Query> = match term {
             None => return Ok(Box::new(EmptyQuery)),
             Some(term) if by_word => CachedTermQuery::boxed(term, IndexRecordOption::WithFreqs),
-            Some(term) => Box::new(RangeQuery::new(Bound::Included(term.clone()), Bound::Included(term))),
+            Some(term) => match term.value().as_bool() {
+                Some(flag) => Box::new(FlagQuery { name: name.to_string(), flag }),
+                None => Box::new(RangeQuery::new(Bound::Included(term.clone()), Bound::Included(term))),
+            },
         };
-        Ok(match self.index.is_weighed(name) {
+        // What goes by the column has no statistics. And a range that covers a
+        // whole split loses its score there.
+        Ok(match self.index.is_weighed(name) && (by_word || self.index.is_old()) {
             true => self.beside_shingles(name, field, query),
             false => ConstantQuery::boxed(query, 1.0),
         })

@@ -128,6 +128,52 @@ async fn words_that_only_match_all_count_the_same() {
     assert_eq!(reason, "match_only_text fields do not support sorting and aggregations");
 }
 
+/// Without an index values are found by the column. That scores the same
+/// where all documents of a split match and where only some do.
+#[tokio::test(flavor = "multi_thread")]
+async fn values_outside_of_the_index_score_alike_in_every_split() {
+    let properties = json!({
+        "f": { "type": "flattened", "index": false }, "k": { "type": "keyword", "index": false },
+        "b": { "type": "boolean", "index": false }, "none": { "type": "flattened", "index": false, "doc_values": false },
+    });
+    let doc = |n: u32, value: &str| json!({ "_id": n.to_string(), "f": { "q": value }, "k": value, "b": value == "1", "none": { "a": value } });
+    let cluster = index(properties, &[doc(0, "1"), doc(1, "2")]).await;
+    cluster.ingest_docs("k", &[doc(2, "1")]).await.unwrap();
+    cluster.ingest_docs("k", &[doc(3, "2")]).await.unwrap();
+    for clause in [
+        json!({ "term": { "f.q": "1" } }),
+        json!({ "match": { "f.q": "1" } }),
+        json!({ "term": { "k": "1" } }),
+        json!({ "match": { "k": "1" } }),
+        json!({ "term": { "b": true } }),
+        json!({ "terms": { "b": ["true"] } }),
+        json!({ "range": { "b": { "gt": false } } }),
+        json!({ "query_string": { "query": "b:true" } }),
+    ] {
+        assert_eq!(found(&cluster, clause.clone()).await, [(0, 1.0), (2, 1.0)], "{clause}");
+        let optional = json!({ "bool": { "must": { "match_all": {} }, "should": clause } });
+        let expected = [(0, 2.0), (1, 1.0), (2, 2.0), (3, 1.0)];
+        assert_eq!(found(&cluster, optional).await, expected, "{clause}");
+    }
+    assert!(ids(&cluster, json!({ "exists": { "field": "none.a" } })).await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn values_of_keys_are_not_begun() {
+    let properties = json!({ "f": { "type": "flattened" }, "k": { "type": "keyword" } });
+    let docs =
+        [json!({ "f": { "a": "red fox" }, "k": "red fox" }), json!({ "f": { "a": "red" }, "k": "red" })];
+    let cluster = index(properties, &docs).await;
+    for (field, text, wanted) in
+        [("k", "re", vec![0, 1]), ("f", "re", vec![]), ("f.a", "re", vec![]), ("f.a", "red", vec![1])]
+    {
+        let query = json!({ "match_bool_prefix": { field: text } });
+        assert_eq!(ids(&cluster, query).await, wanted, "{field} {text}");
+        let query = json!({ "multi_match": { "query": text, "type": "bool_prefix", "fields": [field] } });
+        assert_eq!(ids(&cluster, query).await, wanted, "{field} {text}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn texts_are_words_in_the_index_and_whole_in_the_column() {
     let docs =

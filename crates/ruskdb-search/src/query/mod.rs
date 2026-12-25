@@ -9,6 +9,7 @@ pub(crate) mod automaton;
 mod compound;
 pub(crate) mod constant;
 mod dates;
+mod flags;
 mod full_text;
 pub(crate) mod functions;
 mod intervals;

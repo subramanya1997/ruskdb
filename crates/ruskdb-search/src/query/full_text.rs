@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use ruskdb_analysis::{Analyzer, Expansion, Piece};
 use ruskdb_common::{Error, FieldType, Part, Problem, Result};
+use ruskdb_split::MappedField;
 use serde_json::Value;
 use tantivy::Term;
 use tantivy::query::{
@@ -279,7 +280,10 @@ impl Building<'_> {
         }
         // Everything else is one value, unless the clause brings its own
         // idea of what a word is.
-        let splits = self.index.mapped(name).is_some_and(|field| field.splits_queries);
+        let mapped = self.index.mapped(name);
+        let splits = mapped.is_some_and(|field| field.splits_queries);
+        // Values of an object's keys are only found as a whole.
+        let begins = matching.prefix_last && !mapped.is_some_and(MappedField::is_flattened);
         let words = match &matching.analyzer {
             Some(analyzer) => analyzer.words(&scalar_text(value)?).into_iter().map(|t| t.text).collect(),
             None if splits => scalar_text(value)?.split_whitespace().map(str::to_string).collect(),
@@ -289,7 +293,7 @@ impl Building<'_> {
             let text = scalar_text(value)?;
             let edits = matching.fuzziness.edits(&text);
             match field_type {
-                FieldType::Keyword if matching.prefix_last && is_last => {
+                FieldType::Keyword if begins && is_last => {
                     self.starting(name, text, false, Rewrite::Constant)
                 }
                 FieldType::Keyword if edits > 0 => {

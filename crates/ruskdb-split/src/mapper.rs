@@ -93,6 +93,11 @@ pub struct MappedField {
 }
 
 impl MappedField {
+    /// Whether its values are those of an object's keys.
+    pub fn is_flattened(&self) -> bool {
+        self.flat.is_some()
+    }
+
     /// `value` as something to look for in this field. `None` if no document
     /// can have it.
     pub fn wanted(&self, value: &Value) -> Result<Option<Scalar>, String> {
