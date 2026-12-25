@@ -2,7 +2,7 @@
 
 use std::ops::{Bound, RangeBounds};
 
-use ruskdb_common::{Error, FieldType, Kind, Part, Problem, Result};
+use ruskdb_common::{Error, FieldType, Kind, MODE_FIELD, Part, Problem, Result};
 use ruskdb_split::{ID_FIELD, MappedField, Scalar, ip_text, parse_ip, value_range};
 use serde_json::{Map, Value};
 use tantivy::query::{
@@ -68,6 +68,13 @@ pub(super) fn is_network(value: &Value) -> bool {
 
 /// The error for a value that a field of this type cannot have.
 pub(super) fn cannot_have(name: &str, why: String) -> Error {
+    // What is no flag is told in other words than in a document.
+    let flag = why.strip_prefix("Failed to parse value [");
+    let flag = flag.and_then(|rest| rest.strip_suffix("] as only [true] or [false] are allowed."));
+    let why = match flag {
+        Some(value) => format!("Can't parse boolean value [{value}], expected [true] or [false]"),
+        None => why,
+    };
     let cause = Problem::bad("illegal_argument_exception", why.clone());
     let problem = Problem::bad("query_shard_exception", format!("failed to create query: {why}"));
     super::options::on_shard(problem.because(cause).with("field", name))
@@ -118,7 +125,7 @@ impl QueryBuilder {
 
     /// Documents with any value in a field, or in any field of an object.
     pub(super) fn exists(&self, name: &str) -> Result<Box<dyn Query>> {
-        if name == ID_FIELD {
+        if name == ID_FIELD || name == MODE_FIELD || self.mapper.series_column(name).is_some() {
             return Ok(Box::new(AllQuery));
         }
         if let Some(keyed) = self.mapper.keyed(name) {
@@ -190,10 +197,19 @@ impl Building<'_> {
         };
         let (name, value, options) = field_clause("term", body, key, &["case_insensitive"])?;
         let any_case = options.flag("case_insensitive", false)?;
+        if name == MODE_FIELD {
+            return self.finish(&options, self.of_mode(std::slice::from_ref(value)));
+        }
         let query = self.lenient_field(name, || {
             if any_case { self.any_case(name, value) } else { self.exact(name, value) }
         })?;
         self.finish(&options, query)
+    }
+
+    /// All documents if the mode of the index is one of these, or none.
+    fn of_mode(&self, names: &[Value]) -> Box<dyn Query> {
+        let mode = self.index.mapper.mode().name();
+        if names.iter().any(|name| name == mode) { Box::new(AllQuery) } else { Box::new(EmptyQuery) }
     }
 
     /// `make`, or nothing if the field is not mapped. Unlike leaving that to
@@ -345,6 +361,9 @@ impl Building<'_> {
             let given = options.text("relation")?.unwrap_or_default();
             return Err(illegal(format!("[range] query does not support relation [{given}]")));
         }
+        if !self.index.is_old() {
+            dates::zone(&options)?;
+        }
         let query = self.lenient_field(name, || self.range_of(name, &options))?;
         self.finish(&options, query)
     }
@@ -441,6 +460,9 @@ impl Building<'_> {
         if values.iter().any(Value::is_null) {
             return Err(unreadable("No value specified for terms query"));
         }
+        if name == MODE_FIELD {
+            return self.finish(&options, self.of_mode(values));
+        }
         let query = self.lenient_field(name, || self.any_of(name, values))?;
         self.finish(&options, query)
     }
@@ -525,17 +547,27 @@ impl Building<'_> {
         any_case: bool,
         rewrite: Rewrite,
     ) -> Result<Box<dyn Query>> {
+        self.starting_with(name, &self.as_indexed(name, text)?, any_case, rewrite)
+    }
+
+    /// Words that begin with `text`, which is in the form of indexed ones.
+    pub(super) fn starting_with(
+        &self,
+        name: &str,
+        text: &str,
+        any_case: bool,
+        rewrite: Rewrite,
+    ) -> Result<Box<dyn Query>> {
         self.of_words(name, "prefix", "keyword, text and wildcard")?;
-        let text = self.as_indexed(name, text)?;
         match self.index.mapper.mapped(name).map(|field| (field.part, field.kind)) {
-            Some((Some(part), _)) if !any_case => self.beginning_part(name, part, &text),
+            Some((Some(part), _)) if !any_case => self.beginning_part(name, part, text),
             // This one is known by its beginnings, across words.
             Some((None, Kind::SearchAsYouType)) if !any_case && text.contains(' ') => {
-                self.beginning_part(name, Part::Beginnings(self.index.most_side_by_side(name)), &text)
+                self.beginning_part(name, Part::Beginnings(self.index.most_side_by_side(name)), text)
             }
             _ => {
                 self.whole_words(name, "prefix")?;
-                self.starting_word(name, &text, any_case, rewrite)
+                self.starting_word(name, text, any_case, rewrite)
             }
         }
     }
@@ -578,12 +610,23 @@ impl Building<'_> {
         any_case: bool,
         rewrite: Rewrite,
     ) -> Result<Box<dyn Query>> {
-        let field = self.of_words(name, "wildcard", "keyword, text and wildcard")?;
-        self.whole_words(name, "wildcard")?;
         // A normalizer would change what the pattern says, letter by letter
         // it can be told which are part of it.
-        let pattern = self.outside_of_operators(name, &pattern)?;
-        let matcher = self.compile(DEFAULT_STATES, |effort| wildcard(&pattern, any_case, effort))?;
+        let pattern = outside_of_operators(&pattern, |part| self.as_indexed(name, part))?;
+        self.shaped_like(name, &pattern, any_case, rewrite)
+    }
+
+    /// Words like a pattern whose letters are in the form of indexed ones.
+    pub(super) fn shaped_like(
+        &self,
+        name: &str,
+        pattern: &str,
+        any_case: bool,
+        rewrite: Rewrite,
+    ) -> Result<Box<dyn Query>> {
+        let field = self.of_words(name, "wildcard", "keyword, text and wildcard")?;
+        self.whole_words(name, "wildcard")?;
+        let matcher = self.compile(DEFAULT_STATES, |effort| wildcard(pattern, any_case, effort))?;
         self.by_pattern(name, field, matcher, rewrite)
     }
 
@@ -607,27 +650,6 @@ impl Building<'_> {
         self.compile(states.min(MOST_STATES), |effort| {
             regexp::compile(pattern, flags, any_case, effort).map_err(TooComplex)
         })
-    }
-
-    /// The literal parts of a wildcard pattern as they are indexed.
-    pub(super) fn outside_of_operators(&self, name: &str, pattern: &str) -> Result<String> {
-        let mut out = String::with_capacity(pattern.len());
-        let mut literal = String::new();
-        let mut letters = pattern.chars();
-        while let Some(letter) = letters.next() {
-            let operator = match letter {
-                '*' | '?' => letter.to_string(),
-                '\\' => format!("\\{}", letters.next().map(String::from).unwrap_or_default()),
-                letter => {
-                    literal.push(letter);
-                    continue;
-                }
-            };
-            out.push_str(&self.as_indexed(name, std::mem::take(&mut literal))?);
-            out.push_str(&operator);
-        }
-        out.push_str(&self.as_indexed(name, literal)?);
-        Ok(out)
     }
 
     pub(super) fn regexp(&self, body: &Value) -> Result<Box<dyn Query>> {
@@ -669,41 +691,82 @@ impl Building<'_> {
     pub(super) fn fuzzy(&self, body: &Value) -> Result<Box<dyn Query>> {
         let known = ["fuzziness", "prefix_length", "max_expansions", "transpositions", "rewrite"];
         let (name, value, options) = field_clause("fuzzy", body, "value", &known)?;
-        let fuzziness = match options.get("fuzziness") {
-            None => Fuzziness::AUTO,
-            some => Fuzziness::parse(some)?,
-        };
         let (same, expansions, swaps) = reach_options(&options)?;
-        let rewrite = Rewrite::parse(options.text("rewrite")?)?;
+        let near = Near {
+            fuzziness: match options.get("fuzziness") {
+                None => Fuzziness::AUTO,
+                some => Fuzziness::parse(some)?,
+            },
+            same,
+            expansions,
+            swaps,
+            rewrite: Rewrite::parse(options.text("rewrite")?)?,
+        };
         let query = self.lenient_field(name, || {
-            let field = match self.of_words(name, "fuzzy", "keyword and text") {
-                Err(Error::Problem(problem)) if problem.cause.is_some() => {
-                    let why = problem.cause.expect("just checked").reason;
-                    return Err(failed_to_create(why));
-                }
-                other => other?,
-            };
-            self.whole_words(name, "fuzzy")?;
-            let text = self.as_indexed(name, scalar_text(value)?)?;
-            let reach = Reach { same, expansions, swaps, ..Reach::edits(fuzziness.edits(&text)) };
-            let near =
-                |reach| ScoredFuzzyQuery::new(Term::from_field_text(field, &text), reach, self.splits());
-            Ok(match rewrite {
-                Some(Rewrite::Constant | Rewrite::ConstantFew | Rewrite::TopConstant(_)) => {
-                    ConstantQuery::boxed(Box::new(near(reach)), 1.0)
-                }
-                Some(Rewrite::Top(_) | Rewrite::Scored) => {
-                    return Err(super::not_yet("[fuzzy] with a [rewrite] that scores every word on its own"));
-                }
-                Some(Rewrite::TopBlended(most)) => {
-                    let expansions = expansions.min(most);
-                    Box::new(near(Reach { expansions, ..reach }))
-                }
-                None => self.index.scored(name, Box::new(near(reach))),
-            })
+            self.near_word(name, &self.as_indexed(name, scalar_text(value)?)?, &near)
         })?;
         self.finish(&options, query)
     }
+
+    /// Words near `text`, which is in the form of indexed ones.
+    pub(super) fn near_word(&self, name: &str, text: &str, near: &Near) -> Result<Box<dyn Query>> {
+        let field = match self.of_words(name, "fuzzy", "keyword and text") {
+            Err(Error::Problem(problem)) if problem.cause.is_some() => {
+                return Err(failed_to_create(problem.cause.expect("just checked").reason));
+            }
+            other => other?,
+        };
+        self.whole_words(name, "fuzzy")?;
+        let expansions = match near.rewrite {
+            Some(Rewrite::TopBlended(most)) => near.expansions.min(most),
+            _ => near.expansions,
+        };
+        let edits = Reach::edits(near.fuzziness.edits(text));
+        let reach = Reach { same: near.same, expansions, swaps: near.swaps, ..edits };
+        let query = Box::new(ScoredFuzzyQuery::new(Term::from_field_text(field, text), reach, self.splits()));
+        match near.rewrite {
+            None | Some(Rewrite::TopBlended(_)) => Ok(self.index.scored(name, query)),
+            Some(Rewrite::Constant | Rewrite::ConstantFew | Rewrite::TopConstant(_)) => {
+                Ok(ConstantQuery::boxed(query, 1.0))
+            }
+            Some(Rewrite::Top(_) | Rewrite::Scored) => {
+                Err(super::not_yet("[fuzzy] with a [rewrite] that scores every word on its own"))
+            }
+        }
+    }
+}
+
+/// How far a word may be from the one asked for, and what it then scores.
+#[derive(Clone, Copy)]
+pub(super) struct Near {
+    pub fuzziness: Fuzziness,
+    /// Letters at the beginning that have to be the same.
+    pub same: usize,
+    pub expansions: usize,
+    pub swaps: bool,
+    pub rewrite: Option<Rewrite>,
+}
+
+/// A pattern with `fold` applied to all of it but its `*`, `?` and what
+/// follows a backslash.
+pub(super) fn outside_of_operators(pattern: &str, fold: impl Fn(String) -> Result<String>) -> Result<String> {
+    let mut out = String::with_capacity(pattern.len());
+    let mut literal = String::new();
+    let mut letters = pattern.chars();
+    while let Some(letter) = letters.next() {
+        let operator = match letter {
+            '*' | '?' => letter.to_string(),
+            '\\' => format!("\\{}", letters.next().map(String::from).unwrap_or_default()),
+            letter => {
+                literal.push(letter);
+                continue;
+            }
+        };
+        out.push_str(&fold(std::mem::take(&mut literal))?);
+        out.push_str(&operator);
+    }
+    out.push_str(&fold(literal)?);
+    Ok(out)
 }
 
 /// `prefix_length`, `max_expansions` and `transpositions`, which every
@@ -711,14 +774,16 @@ impl Building<'_> {
 pub(super) fn reach_options(options: &Options<'_>) -> Result<(usize, usize, bool)> {
     let clause = options.clause;
     let of_fuzzy = clause == "fuzzy";
-    let same = options.whole("prefix_length")?.unwrap_or(0);
-    let same = usize::try_from(same).map_err(|_| match of_fuzzy {
+    let of_string = clause.ends_with("query_string");
+    let key = |key: &'static str| if of_string { format!("fuzzy_{key}") } else { key.to_string() };
+    let same = options.whole(&key("prefix_length"))?.unwrap_or(0);
+    let same = usize::try_from(same).map_err(|_| match of_fuzzy || of_string {
         true => failed_to_create("prefixLength cannot be negative."),
         false => illegal(format!("[{clause}] requires prefix length to be non-negative.")),
     })?;
-    let expansions = options.whole("max_expansions")?.unwrap_or(MAX_EXPANSIONS as i32);
+    let expansions = options.whole(&key("max_expansions"))?.unwrap_or(MAX_EXPANSIONS as i32);
     if expansions <= 0 {
-        return Err(match of_fuzzy {
+        return Err(match of_fuzzy || of_string {
             true => failed_to_create("maxExpansions must be positive."),
             false => illegal(format!("[{clause}] requires maxExpansions to be positive.")),
         });

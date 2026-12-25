@@ -68,7 +68,7 @@ impl Shown<'_> {
                 let _ = write!(out, "{}", self.zone);
             }
             &Item::ZoneName { full, generic } => {
-                out.push_str(&zone_names::name(self.zone, self.seconds, full, generic));
+                out.push_str(&zone_names::name(self.zone, self.seconds, full, generic, self.locale));
             }
             Item::Optional(items) => print(items, self, out)?,
             Item::Either(items) => self.item(&items[0], out)?,

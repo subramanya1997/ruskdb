@@ -34,8 +34,6 @@ pub trait Pipelines {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Flow {
     Next,
-    /// This pipeline is done with it.
-    Done,
     /// It is not to be written.
     Drop,
 }
@@ -143,6 +141,7 @@ impl<'r> Run<'r> {
         self.stack.clear();
         self.shown = None;
         self.spoilt = false;
+        (document.rerouted, document.terminated) = (false, false);
         let flow = self.whole(pipeline, document).map_err(|failed| failed.problem);
         document.ingest.shift_remove("pipeline");
         flow
@@ -227,11 +226,14 @@ impl<'r> Run<'r> {
     }
 
     fn whole(&mut self, pipeline: &Pipeline, document: &mut Document) -> Result<Flow, Failed> {
+        if document.is_done() {
+            return Ok(Flow::Next);
+        }
         let access = std::mem::replace(&mut document.access, pipeline.access);
         let before = document.ingest.insert("pipeline".into(), pipeline.id.as_str().into());
         self.stack.push(pipeline.id.clone());
         let started = pipeline.counters.as_ref().map(|counters| counters.all.start());
-        let done = match self.steps(&pipeline.steps, document) {
+        let done = match self.steps(&pipeline.steps, document, false) {
             Err(failed) if !pipeline.on_failure.is_empty() => {
                 self.handle(failed, &pipeline.on_failure, document)
             }
@@ -245,7 +247,9 @@ impl<'r> Run<'r> {
         if let Some(before) = before {
             document.ingest.insert("pipeline".into(), before);
         }
-        done.map(|flow| if flow == Flow::Done { Flow::Next } else { flow })
+        // A pipeline ends just itself, another index ends all of them.
+        document.terminated = false;
+        done
     }
 
     /// Runs what is there for failures, which can learn what went wrong.
@@ -264,21 +268,23 @@ impl<'r> Run<'r> {
         for (name, value) in known.clone() {
             document.ingest.insert(name.to_string(), value);
         }
-        let done = self.steps(steps, document);
+        let done = self.steps(steps, document, true);
         for (name, _) in known {
             document.ingest.shift_remove(name);
         }
         done
     }
 
-    fn steps(&mut self, steps: &[Step], document: &mut Document) -> Result<Flow, Failed> {
+    /// Runs processors one after the other. Those that are there for failures
+    /// all run, even if one of them ends the pipeline.
+    fn steps(&mut self, steps: &[Step], document: &mut Document, handling: bool) -> Result<Flow, Failed> {
         self.deep += 1;
         let done = if self.deep > MOST_DEEP {
             Err(illegal("there are too many processors inside each other").into())
         } else {
             steps.iter().try_fold(Flow::Next, |flow, step| match flow {
-                Flow::Next => self.step(step, document),
-                ended => Ok(ended),
+                Flow::Next if handling || !document.is_done() => self.step(step, document),
+                flow => Ok(flow),
             })
         };
         self.deep -= 1;

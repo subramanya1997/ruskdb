@@ -291,7 +291,12 @@ pub fn read_first(text: &str, lenient: bool) -> Result<(Value, &str), Unreadable
     if reader.at == text.len() {
         return Ok((Value::Null, ""));
     }
+    let is_number = matches!(reader.peek(), Some(b'-' | b'0'..=b'9'));
     let value = reader.value()?;
+    let next = reader.peek();
+    if is_number && next.is_some_and(|next| !matches!(next, b' ' | b'\t' | b'\r' | b'\n')) {
+        return Err(reader.unexpected("Expected space separating root-level values"));
+    }
     reader.space();
     Ok((value, &text[reader.at..]))
 }

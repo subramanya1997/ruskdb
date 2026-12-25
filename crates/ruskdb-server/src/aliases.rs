@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use ruskdb_common::{Error, IndexConfig, Problem, Result};
+use ruskdb_common::{Error, IndexConfig, IndexMode, Problem, Result};
 use ruskdb_metastore::aliases::{Change, invalid_alias, validate_alias_name};
 use ruskdb_metastore::names::{date_name, matches};
 use ruskdb_metastore::{Alias, Aliases, Expand, Manifest, Streams, now_ms};
@@ -91,6 +91,10 @@ impl Node {
             if alias.index_routing.as_ref().is_some_and(|routing| routing.contains(',')) {
                 let reason = format!("alias [{name}] has several index routing values associated with it");
                 return Err(Error::invalid(reason));
+            }
+            let is_routed = alias.index_routing.is_some() || alias.search_routing.is_some();
+            if is_routed && config.mode() == IndexMode::TimeSeries {
+                return Err(Error::invalid(ruskdb_split::NO_ROUTING));
             }
             let Some(filter) = &alias.filter else { continue };
             if filter.to_string().len() > MAX_FILTER_BYTES {

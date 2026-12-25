@@ -4,7 +4,8 @@
 //! came. But a document that was written with a routing value is not found
 //! without it if that leads to another shard, and callers may count on that.
 
-use crate::{IndexConfig, Problem};
+use crate::murmur3::hash32;
+use crate::{IndexConfig, IndexMode, Problem};
 
 /// What an index makes of the routing values its documents come with.
 #[derive(Debug, Clone)]
@@ -13,6 +14,9 @@ pub struct Routing {
     /// Whether documents may only be named together with one.
     required: bool,
     shards: u32,
+    /// For an index of time series, whose documents go by their dimensions
+    /// and by nothing else: whether their ids have the longer form.
+    series: Option<bool>,
 }
 
 impl Routing {
@@ -24,6 +28,7 @@ impl Routing {
             index: config.name.clone(),
             required: required.is_some_and(|required| required == true || required == "true"),
             shards: shards.unwrap_or(1).max(1),
+            series: (config.mode() == IndexMode::TimeSeries).then(|| config.has_long_ids()),
         }
     }
 
@@ -34,7 +39,8 @@ impl Routing {
 
     /// The number of the shard for a document.
     fn shard(&self, id: &str, routing: Option<&str>) -> i64 {
-        let hash = murmur3(routing.unwrap_or(id)) as i32;
+        let text: Vec<u8> = routing.unwrap_or(id).encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let hash = hash32(&text) as i32;
         i64::from(hash).rem_euclid(self.shards.into())
     }
 
@@ -44,8 +50,50 @@ impl Routing {
         kept == given || !self.matters() || self.shard(id, kept) == self.shard(id, given)
     }
 
-    /// Refuses to name a document without a value if there has to be one.
+    /// Refuses `what` is to be done for the mode of the index.
+    fn not_here(&self, what: &str) -> Problem {
+        let index = &self.index;
+        let reason =
+            format!("{what} is not supported because the destination index [{index}] is in time_series mode");
+        Problem::bad("illegal_argument_exception", reason)
+    }
+
+    /// Refuses to change parts of documents where these say what it is.
+    pub fn check_update(&self) -> Result<(), Problem> {
+        if self.series.is_some() { Err(self.not_here("update")) } else { Ok(()) }
+    }
+
+    /// Refuses to look only where a value leads if it leads nowhere.
+    pub fn check_search(&self, given: Option<&str>) -> Result<(), Problem> {
+        match (self.series, given) {
+            (Some(_), Some(_)) => Err(self.not_here("searching with a specified routing")),
+            _ => Ok(()),
+        }
+    }
+
+    /// Refuses an id that no document of the index can have.
+    pub fn check_known(&self, id: &str) -> Result<(), Problem> {
+        let fits = match self.series {
+            None => true,
+            // The form of Base64 of at least 45 bytes, or of exactly 20.
+            Some(true) => id.len() >= 60,
+            Some(false) => id.len() == 27,
+        };
+        let is_plain =
+            |id: &str| id.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte));
+        if fits && (self.series.is_none() || is_plain(id)) {
+            return Ok(());
+        }
+        let reason = format!("invalid id [{id}] for index [{}] in time_series mode", self.index);
+        Err(Problem::new(404, "resource_not_found_exception", reason))
+    }
+
+    /// Refuses to name a document without a value if there has to be one, and
+    /// with one if there cannot be any.
     pub fn check(&self, id: &str, given: Option<&str>) -> Result<(), Problem> {
+        if self.series.is_some() && given.is_some() {
+            return Err(self.not_here("specifying routing"));
+        }
         if !self.required || given.is_some() {
             return Ok(());
         }
@@ -53,24 +101,6 @@ impl Routing {
         let problem = Problem::bad("routing_missing_exception", reason);
         Err(problem.with("index_uuid", "_na_").with("index", self.index.as_str()))
     }
-}
-
-/// The 32-bit hash of the UTF-16 code units of a text, low bytes first.
-fn murmur3(text: &str) -> u32 {
-    let bytes: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
-    let mix = |k: u32| k.wrapping_mul(0xcc9e_2d51).rotate_left(15).wrapping_mul(0x1b87_3593);
-    let mut blocks = bytes.chunks_exact(4);
-    let mut hash = 0u32;
-    for block in &mut blocks {
-        hash ^= mix(u32::from_le_bytes([block[0], block[1], block[2], block[3]]));
-        hash = hash.rotate_left(13).wrapping_mul(5).wrapping_add(0xe654_6b64);
-    }
-    let rest = blocks.remainder().iter().rev().fold(0, |rest, byte| rest << 8 | u32::from(*byte));
-    hash ^= mix(rest);
-    hash ^= bytes.len() as u32;
-    hash = (hash ^ hash >> 16).wrapping_mul(0x85eb_ca6b);
-    hash = (hash ^ hash >> 13).wrapping_mul(0xc2b2_ae35);
-    hash ^ hash >> 16
 }
 
 #[cfg(test)]
@@ -99,6 +129,25 @@ mod tests {
         assert!(!five.leads_to("1", Some("5"), None));
         assert!(five.leads_to("1", Some("5"), Some("5")));
         assert!(routing(&[("number_of_shards", "0")]).leads_to("1", Some("5"), None));
+    }
+
+    #[test]
+    fn time_series_are_not_routed_by_values() {
+        let mut settings = vec![("mode", "time_series"), ("mapping.synthetic_id", "false")];
+        let short = routing(&settings);
+        assert!(short.check("x", Some("a")).is_err() && short.check("x", None).is_ok());
+        assert!(short.check_search(Some("a")).is_err() && short.check_search(None).is_ok());
+        assert!(short.check_update().is_err() && routing(&[]).check_update().is_ok());
+        assert!(short.check_known("cn4excfoxSs_KdA5AAABeRnRFAY").is_ok());
+        assert_eq!(
+            short.check_known("abc").unwrap_err().reason,
+            "invalid id [abc] for index [] in time_series mode"
+        );
+        settings.pop();
+        let long = routing(&settings);
+        assert!(long.check_known("cn4excfoxSs_KdA5AAABeRnRFAY").is_err());
+        assert!(long.check_known(&"a".repeat(74)).is_ok() && long.check_known(&"é".repeat(37)).is_err());
+        assert!(routing(&[]).check_known("abc").is_ok());
     }
 
     #[test]

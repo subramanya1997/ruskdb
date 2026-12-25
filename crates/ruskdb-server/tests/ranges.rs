@@ -62,6 +62,9 @@ async fn ranges_are_found_by_how_they_lie() {
         (json!({ "term": { "dt": "2024-01-02" } }), vec!["1", "2"]),
         (json!({ "range": { "dt": { "gte": "2024-01-03||/d", "relation": "within" } } }), vec![]),
         (json!({ "term": { "bare": 2 } }), vec!["2"]),
+        (json!({ "query_string": { "query": "i:15" } }), vec!["1"]),
+        (json!({ "query_string": { "query": "i:[25 TO 41]" } }), vec!["1", "2"]),
+        (json!({ "query_string": { "query": "i:>40" } }), vec!["2", "3"]),
         (json!({ "exists": { "field": "i" } }), vec!["1", "2", "3"]),
         (json!({ "exists": { "field": "bare" } }), vec!["2"]),
         (json!({ "exists": { "field": "no" } }), vec!["2"]),
@@ -84,7 +87,6 @@ async fn ranges_are_found_by_how_they_lie() {
             "does not support relation [contains]",
         ),
         (json!({ "term": { "no": 1 } }), "Cannot search on field [no] since it is not indexed."),
-        (json!({ "query_string": { "query": "i:15" } }), "[query_string] on the range field [i]"),
     ] {
         let told = refused(&api, json!({ "query": query })).await;
         assert!(told.contains(reason), "{query}: {told}");

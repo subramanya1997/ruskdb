@@ -184,6 +184,28 @@ pub(crate) fn resolve(mut fields: Fields, mut rules: Rules, round_up: Option<Tra
     Ok(Local { days, second, nano, place })
 }
 
+/// The date and time in a certain year, for fields that say nothing of the
+/// year. What counts are the month, the day of the month, which has to
+/// exist in some month, and the time: neither the weekday nor the place.
+pub(crate) fn resolve_in(year: i64, mut fields: Fields, rules: Rules) -> Resolved<Local> {
+    if rules.overflow == Overflow::Clamp && is_midnight(&fields) {
+        fields.take(Hour);
+        matches(fields.set(Hour, 0))?;
+    }
+    let (second, nano) = match stated_time(&mut fields)? {
+        Some((second, nano)) => {
+            check_time(&fields, second)?;
+            (second, nano)
+        }
+        None => (fields.get(Hour).unwrap_or(0) * 3600, fields.get(Nano).unwrap_or(0)),
+    };
+    let (month, day) = (fields.get(Month).unwrap_or(1), fields.get(Day).unwrap_or(1));
+    within(Some(month), 1, 12)?;
+    within(Some(day), 1, 31)?;
+    let days = civil::days(year, month, day.min(civil::month_length(year, month)));
+    Ok(Local { days, second, nano, place: Place::Unstated })
+}
+
 /// A date whose month or day is moved into range.
 fn overflowing_date(fields: &mut Fields, overflow: Overflow) -> Option<i64> {
     let (year, month, day) = (fields.get(Year)?, fields.get(Month)?, fields.get(Day)?);
