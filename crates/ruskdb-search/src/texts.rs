@@ -13,7 +13,7 @@ use tantivy_fst::Automaton;
 #[derive(Clone)]
 pub(crate) struct Texts {
     column: StrColumn,
-    under: Option<Under>,
+    under: Option<Box<Under>>,
 }
 
 /// A stretch of the dictionary with the values of a key.
@@ -45,7 +45,7 @@ impl Texts {
         let Some(key) = key else { return Ok(Some(Self { column, under: None })) };
         let (first, after) = value_range(key);
         let ords = place(&column, &first)?.0..place(&column, &after)?.0;
-        Ok((!ords.is_empty()).then_some(Self { column, under: Some(Under { ords, key: first }) }))
+        Ok((!ords.is_empty()).then_some(Self { column, under: Some(Under { ords, key: first }.into()) }))
     }
 
     /// The column as it is, which has codes unless only some of its values
@@ -79,7 +79,8 @@ impl Texts {
     /// The code of a text, or of the next greater one here, and whether it is
     /// the very same. More than any there is if none is greater.
     pub fn find(&self, text: &str) -> Result<(u64, bool)> {
-        let Some(Under { ords, key }) = &self.under else { return place(&self.column, text) };
+        let Some(under) = &self.under else { return place(&self.column, text) };
+        let Under { ords, key } = &**under;
         let (ord, exact) = place(&self.column, &format!("{key}{text}"))?;
         Ok((ord.clamp(ords.start, ords.end) - ords.start, exact))
     }
@@ -90,7 +91,8 @@ impl Texts {
         let dictionary = self.column.dictionary();
         let done = match &self.under {
             None => dictionary.sorted_ords_to_term_cb(codes, each),
-            Some(Under { ords, key }) => {
+            Some(under) => {
+                let Under { ords, key } = &**under;
                 let codes: Vec<u64> = codes.iter().map(|code| code + ords.start).collect();
                 dictionary.sorted_ords_to_term_cb(&codes, |text| each(text.get(key.len()..).unwrap_or(text)))
             }
@@ -109,7 +111,9 @@ impl Texts {
         let dictionary = self.column.dictionary();
         let (first, skipped, stream) = match &self.under {
             None => (0, 0, dictionary.stream()),
-            Some(Under { ords, key }) => (ords.start, key.len(), dictionary.prefix_range(key).into_stream()),
+            Some(under) => {
+                (under.ords.start, under.key.len(), dictionary.prefix_range(&under.key).into_stream())
+            }
         };
         let mut stream = stream.map_err(read_error)?;
         while stream.advance() {
