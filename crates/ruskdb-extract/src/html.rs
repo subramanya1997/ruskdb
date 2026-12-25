@@ -28,7 +28,8 @@ static ENTITIES: LazyLock<HashMap<&str, char>> = LazyLock::new(|| {
     include_str!("../data/html-entities.txt").lines().filter_map(line).collect()
 });
 
-pub(crate) struct Html {
+/// What to take out of a page.
+pub struct Html {
     /// Elements whose tags stay, in lower case.
     escaped: Vec<String>,
 }
@@ -43,11 +44,25 @@ enum With {
 }
 
 impl Html {
-    pub(crate) fn new(escaped: Vec<String>) -> Self {
+    /// The text without any markup.
+    pub fn strip(text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        let mut from = 0;
+        Self::new(Vec::new()).replacements(text, &mut |range, with| {
+            out.push_str(&text[from..range.start]);
+            out.push_str(with);
+            from = range.end;
+        });
+        out.push_str(&text[from..]);
+        out
+    }
+
+    pub fn new(escaped: Vec<String>) -> Self {
         Self { escaped: escaped.iter().map(|tag| tag.to_lowercase()).collect() }
     }
 
-    pub(crate) fn replacements(&self, text: &str, emit: &mut dyn FnMut(Range<usize>, &str)) {
+    /// Tells which parts of the text have to make way for what.
+    pub fn replacements(&self, text: &str, emit: &mut dyn FnMut(Range<usize>, &str)) {
         let bytes = text.as_bytes();
         let mut at = 0;
         // The next `>`, kept as a text may have many `<?` before it.

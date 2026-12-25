@@ -5,9 +5,9 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use ruskdb_common::Result;
+use ruskdb_extract::Html;
 use serde_json::Value;
 
-use crate::html::Html;
 use crate::options::Options;
 use crate::patterns::{Pattern, Replacement};
 use crate::{Named, bad, not_found, unicode};

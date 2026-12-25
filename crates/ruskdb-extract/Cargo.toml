@@ -1,0 +1,17 @@
+[package]
+name = "ruskdb-extract"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+base64.workspace = true
+regex.workspace = true
+# The version `regex` itself is built with, for its tables of characters.
+regex-syntax = "0.8"
+ruskdb-common.workspace = true
+sha1 = "0.10"
+
+[lints]
+workspace = true

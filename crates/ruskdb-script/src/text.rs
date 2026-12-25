@@ -48,7 +48,7 @@ impl Out {
 }
 
 /// `Double.toString`.
-pub(crate) fn java_double(v: f64) -> String {
+pub fn java_double(v: f64) -> String {
     if v.is_nan() {
         return "NaN".to_string();
     }
@@ -68,7 +68,7 @@ pub(crate) fn java_double(v: f64) -> String {
 }
 
 /// `Float.toString`.
-pub(crate) fn java_float(v: f32) -> String {
+pub fn java_float(v: f32) -> String {
     if !v.is_finite() {
         return java_double(v as f64);
     }

@@ -438,12 +438,13 @@ async fn malformed_bulk_bodies_are_rejected_whole() {
     let api = Api::new();
     api.create_logs().await;
     for (body, needle) in [
-        ("{\"index\":{}}\n", "no document"),
+        ("{\"index\":{}}\n", "no requests added"),
+        ("{\"index\":{}}\n{}\n{\"index\":{}}", "must be terminated by a newline"),
         ("not json\n{}\n", "malformed action"),
         ("{}\n", "Malformed action/metadata line [1], expected FIELD_NAME but found [END_OBJECT]"),
         // Nothing but the action belongs to a deletion.
         ("{\"delete\":{\"_id\":\"1\"}}\n{}\n", "line [2], expected FIELD_NAME"),
-        ("{\"update\":{\"_id\":\"1\"}}\n", "no document"),
+        ("{\"update\":{\"_id\":\"1\"}}", "must be terminated by a newline"),
         (
             "{\"remove\":{\"_id\":\"1\"}}\n{}\n",
             "expected field [create], [delete], [index] or [update] but found [remove]",
@@ -471,9 +472,11 @@ async fn malformed_bulk_bodies_are_rejected_whole() {
     assert!(response["error"]["reason"].as_str().unwrap().contains("1: index is missing;"));
     assert_eq!(api.get("/logs/_count").await.1["count"], 0);
 
-    let (status, body, _) =
-        api.call(Method::POST, "/_bulk", "{\"index\":{\"_index\":\"logs\"}}\n{\"message\":\"hi\"}\n").await;
-    assert_eq!((status, body["errors"].as_bool()), (StatusCode::OK, Some(false)));
+    // A last action without a document is passed over.
+    let body = "{\"index\":{\"_index\":\"logs\"}}\n{\"message\":\"hi\"}\n{\"index\":{}}\n";
+    let (status, response, _) = api.call(Method::POST, "/logs/_bulk", body).await;
+    assert_eq!((status, response["errors"].as_bool()), (StatusCode::OK, Some(false)));
+    assert_eq!(response["items"].as_array().unwrap().len(), 1, "{response}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
