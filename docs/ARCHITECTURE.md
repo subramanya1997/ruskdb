@@ -232,6 +232,40 @@ and a number of replicas to the last one, after the entry has been changed, so
 that an index created meanwhile has them too. An index that does not let its
 settings be changed is reported, and the others are changed all the same.
 
+A stream can have a second row of indexes, its failure store
+(`.fs-<stream>-<date>-<number>`), which `<stream>::failures` names. A document
+that a pipeline or the mapping refuses is written there, with the reason, and
+the answer says so instead of an error. Nothing is looked up for this until a
+document has been refused, so that those that are taken cost what they did
+before. Whether there is a store is decided by what the stream says itself
+(`_options`, at first from its template) and otherwise by the setting
+`data_streams.failure_store.enabled` of the cluster. What the request is to
+blame for is not kept: conflicts of versions, a missing or forbidden routing, a
+name that must be an alias, a single document that is no JSON. A document that
+cannot be kept either is answered with the error it was refused for, and the
+other one as `suppressed`.
+
+The indexes of a failure store are deleted when all in them is older than the
+retention, 30 days if none is given. Every node looks for them every five
+minutes, unless it was started with `--no-lifecycles`. As this deletes data
+without being asked, these rules hold:
+
+- Only an index that the registry has in the failure store of a stream is
+  deleted, never the last one of the row, which takes the next failure.
+- Its age counts from its rollover, which is recorded in the registry by the
+  clock of the bucket: the time the bucket gives to the empty object `clock`
+  when that is written. If an index has no such record, the time of its last
+  change is noted, and only the next pass may act on it.
+- A time in the future is never old. If the clock of the bucket has not gone on
+  like that of the process since the last pass, the pass is left out; so is the
+  first one of a node.
+- The index is taken out of the stream in one conditional change of the
+  registry, by the retention the stream has at that moment. The change also
+  notes its name and uuid as to be deleted. Only then it is deleted, if it still
+  has that uuid; a node that stops in between leaves the note to the others.
+- An index with a block that forbids to delete it stays, with a warning in the
+  log. Every deletion is logged with the index, its age and the retention.
+
 `_clone`, `_shrink` and `_split` all make a copy, since the number of shards is
 only a setting here. The bucket copies the files, which get new names, so
 the copy has nothing in common with the original. It appears complete or not at
@@ -974,6 +1008,17 @@ one by name. What takes texts apart (grok, dissect, user agents, URIs) is in
   The expressions of those patterns were written for this project after the
   formats of the programs; the regular expressions for user agents are those of
   the uap-core project.
+- **Known differences.** Some lines are understood here that Elasticsearch
+  refuses or cuts off, and stay that way: `HAPROXYHTTP` keeps targets that are
+  no URLs (`*`, `[::1]:443`) whole and reads the version after them,
+  `HTTPD_ERRORLOG` finds a client without a port in the old naming as well, and
+  there `SYSLOGLINE` also reads a host that is followed by a colon. IPv6
+  addresses are read with the IPv4 address they may end in.
+  When a pipeline gives a document that `_bulk` updates another `_routing`,
+  the document is kept with that value only if it leads to the same shard.
+  Elasticsearch stores the value in any case, and the document is then not
+  where its own routing leads. Here that is where a document is, so the update
+  would have hidden it from those who use the routing they wrote it with.
 
 ### Vector search
 

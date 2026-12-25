@@ -189,9 +189,9 @@ fn write_outcome(document: Arrived, targets: &HashMap<String, Target>, out: &mut
                 r#"{{"_index":{index},"_id":{id},"_version":{ANY_VERSION},"result":"noop","_shards":{{"total":0,"successful":0,"failed":0}},"_seq_no":-2,"_primary_term":0}}"#
             );
         }
-        End::Fail(error) => {
+        End::Fail(failure) => {
             let _ = write!(out, r#"{{"_id":{},"_index":{index},"error":"#, id("auto-generated"));
-            out.push_str(&explained(&error)?);
+            out.push_str(&explained(&failure.error)?);
             out.push('}');
         }
         End::Write => {

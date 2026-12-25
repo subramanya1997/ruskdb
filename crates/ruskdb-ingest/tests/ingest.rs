@@ -67,16 +67,14 @@ async fn updates_and_long_requests_keep_their_order() {
         cluster.create_index(logs_config(&name)).await;
         let sent: Vec<String> = (0..100).map(|n| format!("{}", (n * 37 + round) % 100)).collect();
         let upsert = |id: &String| {
-            let update = Update {
-                script: None,
-                upsert: Upsert::Changes,
-                detect_noop: true,
-                return_source: false,
-                insert_if: None,
-                finish: None,
-            };
+            let update = Update { upsert: Upsert::Changes, ..Update::default() };
             let raw = r#"{"message":"new"}"#.to_string();
-            DocInput { id: Some(id.clone()), raw, action: Action::Update(update), ..Default::default() }
+            DocInput {
+                id: Some(id.clone()),
+                raw,
+                action: Action::Update(update.into()),
+                ..Default::default()
+            }
         };
         cluster.ingest.write(&name, sent.iter().map(upsert).collect()).await.unwrap();
         assert_eq!(cluster.search_ids(&name, all(100)).await, sent);

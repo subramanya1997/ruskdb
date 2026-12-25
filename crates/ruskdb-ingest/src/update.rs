@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use parking_lot::Mutex;
-use ruskdb_common::{Error, NewFields, Problem, Result};
+use ruskdb_common::{Error, NewFields, Problem, Result, Routing};
 use ruskdb_split::{
     Built, DocMapper, DocNumbers, Names, ROUTING_FIELD, ScriptClock, SegmentVectors, Tally, read_error,
 };
@@ -35,8 +35,8 @@ use crate::publish::{
 };
 use crate::scripted::{ScriptTime, Subject, Verdict};
 use crate::{
-    Action, Condition, DocInput, Finished, MAX_RETURNED_BYTES, Outcome, PRIMARY_TERM, Unfinished, Update,
-    Upsert, build, check_versions,
+    Action, Condition, DocInput, Finished, MAX_RETURNED_BYTES, NewRouting, Outcome, PRIMARY_TERM, Unfinished,
+    Update, Upsert, build, check_versions,
 };
 
 /// How often the documents may turn out to have changed before the updates
@@ -726,7 +726,7 @@ fn what_next(
         (None, Some(raw)) => raw.into(),
         (None, None) => return Ok(Next::Missing),
     };
-    let routing = routing_after(update, &step.inputs[step.input], now);
+    let routing = routing_after(context.mapper.routing(), id, update, &step.inputs[step.input], now);
     let condition = update.insert_if.filter(|_| now.is_none());
     let written = |raw| Next::Written { raw, routing: routing.map(str::to_owned), condition, outcome };
     match &update.script {
@@ -797,12 +797,22 @@ fn source_now<'a>(context: &Context<'_>, id: &str, now: &'a Now<'_>) -> Result<C
 }
 
 /// The routing value of a document once it is updated. A script leaves it the
-/// one it has, whatever the request says, and changes do not.
-fn routing_after<'a>(update: &Update, input: &'a DocInput, now: Option<&'a Now<'_>>) -> Option<&'a str> {
-    let (asked, held) = (input.routing.as_deref(), now.and_then(|now| now.routing.as_deref()));
-    match update.script {
-        Some(_) => held.or(asked),
-        None => asked.or(held),
+/// one it has, whatever the request says.
+fn routing_after<'a>(
+    places: &Routing,
+    id: &str,
+    update: &'a Update,
+    input: &'a DocInput,
+    now: Option<&'a Now<'_>>,
+) -> Option<&'a str> {
+    let asked = input.routing.as_deref();
+    let Some(now) = now else { return asked };
+    let held = now.routing.as_deref();
+    match &update.routing {
+        _ if update.script.is_some() => held.or(asked),
+        NewRouting::Given(given) if places.leads_to(id, held, Some(given)) => Some(given),
+        NewRouting::Asked => asked.or(held),
+        _ => held.or(asked),
     }
 }
 

@@ -29,8 +29,8 @@ use super::{ApiError, ApiResult, scripts, settings};
 use crate::Node;
 use crate::auth::MayCreate;
 use crate::counters::Count;
-use crate::pipelines::{Arrived, End, Plan, Sent};
-use crate::streams::{Goal, admit, routed};
+use crate::pipelines::{Arrived, End, Failure, Plan, Sent};
+use crate::streams::{Goal, Kept, Refused, admit, is_blocked, may_be_logs, routed, with_suppressed};
 
 pub(super) type Params = HashMap<String, String>;
 
@@ -627,6 +627,9 @@ pub(super) struct Written {
     /// Said here only among others in the response to a `_bulk`.
     #[serde(skip_serializing_if = "Option::is_none")]
     status: Option<u16>,
+    /// What the failure store of a data stream had to do with it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure_store: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<Problem>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -723,6 +726,7 @@ impl Written {
             primary_term: Some(primary_term),
             executed_pipelines: None,
             status: None,
+            failure_store: None,
             error: None,
             get,
         };
@@ -743,6 +747,7 @@ impl Written {
             primary_term: Some(0),
             executed_pipelines: None,
             status: None,
+            failure_store: None,
             error: None,
             get: None,
         }
@@ -776,8 +781,24 @@ impl Written {
             primary_term: None,
             executed_pipelines: None,
             status: Some(classify(error).0.as_u16()),
+            failure_store: None,
             error: Some(describe(error)),
             get: None,
+        }
+    }
+
+    /// The same after the failure store of the data stream had its turn.
+    pub(super) fn after(self, error: &Error, kept: Kept, telling: impl FnOnce(&str) -> Telling) -> Self {
+        match kept {
+            Kept::No => self,
+            Kept::NotEnabled => Self { failure_store: Some("not_enabled"), ..self },
+            Kept::Failed(why) => {
+                Self { failure_store: Some("failed"), error: Some(with_suppressed(error, &why)), ..self }
+            }
+            Kept::In(index, item) => {
+                let telling = telling(&index);
+                Self { failure_store: Some("used"), ..Self::item(index, item, &Source::Nothing, telling) }
+            }
         }
     }
 }
@@ -798,6 +819,9 @@ async fn write(
     more_problems: Vec<String>,
     source: &Source,
 ) -> ApiResult<Response> {
+    if may_be_logs(&index) {
+        node.log_streams().await?.check(&index, &input, params.keys().map(String::as_str), None)?;
+    }
     let forced_refresh = forces_refresh(params)?;
     let mut problems = Vec::new();
     let pipeline = params.get("pipeline").map(String::as_str);
@@ -821,6 +845,12 @@ async fn write(
     let mut left = match carry_out(node, may_create, index.clone(), pipeline, goal, input).await? {
         Left::Dropped(dropped) => return Ok((StatusCode::OK, Json(dropped)).into_response()),
         Left::Written(index, item) => (index, item),
+        Left::Kept(index, item) => {
+            let telling = telling(&index);
+            let (status, mut written) = Written::new(index, item, &Source::Nothing, telling)?;
+            written.failure_store = Some("used");
+            return Ok((status, Json(written)).into_response());
+        }
     };
     // The answer has what the update has made of the document, and not what
     // the pipelines have made of that.
@@ -843,7 +873,9 @@ async fn write(
                     DocInput { id: Some(id), routing, raw, action: Action::Create, ..DocInput::default() };
                 match carry_out(node, may_create, index, None, goal, input).await? {
                     Left::Dropped(dropped) => return Ok((StatusCode::OK, Json(dropped)).into_response()),
-                    Left::Written(index, item) => left = (index, ItemResult { source, ..item }),
+                    Left::Written(index, item) | Left::Kept(index, item) => {
+                        left = (index, ItemResult { source, ..item });
+                    }
                 }
             }
             (_, _) => left.1.source = left.1.source.map(|_| raw),
@@ -858,9 +890,28 @@ async fn write(
 /// What a single operation leaves.
 enum Left {
     /// Nothing, as a pipeline has dropped it.
-    Dropped(Written),
+    Dropped(Box<Written>),
     /// In which index, and what.
     Written(String, ItemResult),
+    /// The same in the failure store of a data stream, which could not take
+    /// the document.
+    Kept(String, ItemResult),
+}
+
+/// Has a document that was not taken kept in the failure store of its data
+/// stream, or says why it is not.
+async fn refuse(node: &Node, may_create: MayCreate, refused: Refused) -> Result<Left, Error> {
+    if refused.malformed().is_some() {
+        return Err(refused.error);
+    }
+    let kept = node.keep_failures(std::slice::from_ref(&refused), may_create.0).await.pop();
+    let error = &refused.error;
+    Err(match kept {
+        Some(Kept::In(index, item)) => return Ok(Left::Kept(index, item)),
+        Some(Kept::NotEnabled) => describe(error).with("failure_store", "not_enabled").into(),
+        Some(Kept::Failed(why)) => with_suppressed(error, &why).with("failure_store", "failed").into(),
+        Some(Kept::No) | None => refused.error,
+    })
 }
 
 /// Takes an operation through the pipelines that the request names, or that
@@ -873,6 +924,7 @@ async fn carry_out(
     goal: Goal,
     input: DocInput,
 ) -> Result<Left, Error> {
+    let asked_for = name.clone();
     let plan = match &input.action {
         Action::Delete | Action::Update(_) => Plan::default(),
         Action::Index | Action::Create => node.own_pipelines(&name).await?.plan(asked, &input),
@@ -881,20 +933,48 @@ async fn carry_out(
     let Arrived { name, mut input, end, .. } =
         arrived.pop().ok_or_else(|| Error::internal("a document was lost between pipelines"))?;
     match end {
-        End::Fail(error) => return Err(error),
-        End::Drop => return Ok(Left::Dropped(Written::dropped(name, input.id, &input.action))),
+        End::Fail(Failure { error, at, for_good }) => {
+            let refused = Refused { asked: asked_for, name, input, error, at, for_good };
+            return refuse(node, may_create, refused).await;
+        }
+        End::Drop => return Ok(Left::Dropped(Written::dropped(name, input.id, &input.action).into())),
         End::Write => {}
     }
     let creates = may_create.0 && matches!(input.action, Action::Create | Action::Index);
     let to = node.index_to_write(&name, goal, creates).await?;
     admit(&name, &to, &mut input)?;
+    let of_stream = to.within.is_some();
+    let refused =
+        |input, error, for_good| Refused { asked: name.clone(), name, input, error, at: None, for_good };
     let index = match node.times(&to).await? {
-        Some(mut times) => times.index_for(&input).await?,
+        Some(mut times) => match times.index_for(&input).await {
+            Ok(index) => index,
+            Err(error) => return refuse(node, may_create, refused(input, error, true)).await,
+        },
         None => to.index.into_owned(),
     };
-    let mut items = node.write(&index, vec![input], may_create.0).await?;
-    let item = items.pop().ok_or_else(|| Error::internal("ingest returned no result"))?;
-    Ok(Left::Written(index, item))
+    let input = Arc::new(vec![input]);
+    let mut id = None;
+    let (error, for_good) = match node.write(&index, input.clone(), may_create.0).await {
+        Ok(mut items) => {
+            let mut item = items.pop().ok_or_else(|| Error::internal("ingest returned no result"))?;
+            match item.error.take_if(|_| of_stream) {
+                Some(error) => {
+                    id = Some(item.id);
+                    (error, item.outcome == Outcome::Invalid)
+                }
+                None => return Ok(Left::Written(index, item)),
+            }
+        }
+        Err(error) if of_stream => {
+            let for_good = is_blocked(&error);
+            (error, for_good)
+        }
+        Err(error) => return Err(error),
+    };
+    let mut input = input[0].clone();
+    input.id = id.or(input.id);
+    refuse(node, may_create, refused(input, error, for_good)).await
 }
 
 /// Adds to an operation what the options of the request, looked up with
