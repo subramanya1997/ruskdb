@@ -463,6 +463,40 @@ async fn hits_show_the_objects_that_matched() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn objects_show_the_version_of_their_document() {
+    let api = shop().await;
+    let document = json!({ "n": 2, "items": { "q": 5, "parts": { "p": "x", "w": 7 } } });
+    let written = api.ok("PUT", "/s/_doc/1?refresh", document).await;
+    let (version, seq_no) = (&written["_version"], &written["_seq_no"]);
+    assert_eq!(version, 2);
+    let asked = json!({ "version": true, "docvalue_fields": ["_seq_no"], "fields": ["_version", "_id"] });
+    let check = |hit: &Value| {
+        let fields = json!({ "_seq_no": [seq_no], "_version": [version], "_id": ["1"] });
+        assert_eq!((&hit["_version"], &hit["fields"]), (version, &fields), "{hit}");
+        assert!(hit["_seq_no"].is_null(), "{hit}");
+    };
+    let x = json!({ "nested": {
+        "path": "items.parts", "query": { "term": { "items.parts.p": "x" } }, "inner_hits": asked,
+    } });
+    let both = json!({ "nested": { "path": "items", "query": x, "inner_hits": asked } });
+    let mut top = asked.clone();
+    top["_source"] = false.into();
+    // The version of the hit itself is not asked for, only that of what is
+    // in it.
+    let body = json!({
+        "query": { "bool": { "must": both, "filter": { "term": { "n": 2 } } } },
+        "aggs": { "items": { "nested": { "path": "items" }, "aggs": { "top": { "top_hits": top } } } },
+    });
+    let answer = api.ok("POST", "/s/_search", body).await;
+    let hit = &answer["hits"]["hits"][0];
+    assert!(hit["_version"].is_null(), "{hit}");
+    let object = &hit["inner_hits"]["items"]["hits"]["hits"][0];
+    check(object);
+    check(&object["inner_hits"]["items.parts"]["hits"]["hits"][0]);
+    check(&answer["aggregations"]["items"]["top"]["hits"]["hits"][0]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn what_cannot_be_asked_is_refused() {
     let api = shop().await;
     let all = || json!({ "match_all": {} });
@@ -481,7 +515,7 @@ async fn what_cannot_be_asked_is_refused() {
             "Inner result window is too large",
         ),
         (
-            json!({ "path": "items", "query": all(), "inner_hits": { "version": true } }),
+            json!({ "path": "items", "query": all(), "inner_hits": { "seq_no_primary_term": true } }),
             400,
             "sequence numbers",
         ),

@@ -256,7 +256,7 @@ impl InnerHits {
         if request.collapse.is_some() {
             return Err(refused("collapse"));
         }
-        if request.version || request.seq_no_primary_term {
+        if request.seq_no_primary_term {
             return Err(Error::invalid("nested documents are not assigned sequence numbers"));
         }
         Ok((name, request))

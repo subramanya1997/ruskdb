@@ -119,13 +119,8 @@ impl Fetcher {
         request: &SearchRequest,
         occasion: &Occasion,
     ) -> Result<Self> {
-        let refused = [
-            (request.explain, "explain"),
-            (request.version, "version"),
-            (request.seq_no_primary_term, "seq_no_primary_term"),
-        ];
-        if let Some((_, option)) = refused.iter().find(|(asked, _)| *asked) {
-            return Err(Error::invalid(format!("[{option}] of nested objects is not supported yet")));
+        if request.explain {
+            return Err(Error::invalid("[explain] of nested objects is not supported yet"));
         }
         Self::make(root, Some(level), index, request, None, Vec::new(), Vec::new(), occasion)
     }
@@ -245,6 +240,7 @@ impl Fetcher {
             || self.about
             || self.columns.iter().any(ColumnAsked::is_number)
             || self.fields.system.iter().any(|name| name == "_version")
+            || self.inner.iter().any(Section::needs_numbers)
     }
 
     /// Loads one hit. Call from a blocking thread.
@@ -257,7 +253,7 @@ impl Fetcher {
     ) -> Result<Hit> {
         self.timed(Step::Whole, || {
             if let Some((root, ..)) = &self.objects {
-                return self.read_nested(root, split, candidate, opened);
+                return self.read_nested(root, split, numbers, candidate, opened);
             }
             let mut hit = self.read(split, numbers, candidate, opened)?;
             self.run_scripts(split, candidate, opened, &mut hit);
@@ -299,7 +295,7 @@ impl Fetcher {
             hit.ignored = system.ignored[at].of(doc)?;
             hit.routing = system.routing[at].of(doc)?.pop();
         }
-        let numbers = numbers.map(|numbers| Ok::<_, Error>(numbers.of(segment)?.get(doc))).transpose()?;
+        let numbers = numbers_of(split, numbers, address)?;
         if let Some(DocNumbers { version, seq_no }) = numbers {
             hit.version = self.version.then_some(version);
             hit.seq_no = self.seq_no.then_some(seq_no);
@@ -308,6 +304,21 @@ impl Fetcher {
                 hit.about = Some(About { version, seq_no, routing, ignored });
             }
         }
+        self.show_system(numbers, &mut hit);
+        self.vectors.read(split.searcher(), segment, doc, opened, &mut hit.fields)?;
+        if let Some(source) = hit.source.take() {
+            hit.source = Some(self.vectors.spell_out(source)?);
+        }
+        if !self.columns.is_empty() {
+            self.timed(Step::Columns, || {
+                self.read_columns(segment, doc, numbers, &from_source, opened, &mut hit)
+            })?;
+        }
+        Ok(hit)
+    }
+
+    /// Fills in what `fields` asks for that every document has.
+    fn show_system(&self, numbers: Option<DocNumbers>, hit: &mut Hit) {
         for name in &self.fields.system {
             let values: Vec<Value> = match name.as_str() {
                 "_id" => vec![hit.id.clone().into()],
@@ -320,16 +331,6 @@ impl Fetcher {
                 hit.fields.insert(name.clone(), values.into());
             }
         }
-        self.vectors.read(split.searcher(), segment, doc, opened, &mut hit.fields)?;
-        if let Some(source) = hit.source.take() {
-            hit.source = Some(self.vectors.spell_out(source)?);
-        }
-        if !self.columns.is_empty() {
-            self.timed(Step::Columns, || {
-                self.read_columns(segment, doc, numbers, &from_source, opened, &mut hit)
-            })?;
-        }
-        Ok(hit)
     }
 
     fn read_columns(
@@ -359,6 +360,7 @@ impl Fetcher {
         &self,
         root: &QueryContext,
         split: &SplitStats,
+        numbers: Option<&SplitNumbers>,
         candidate: &Candidate,
         opened: &mut Opened,
     ) -> Result<Hit> {
@@ -376,6 +378,7 @@ impl Fetcher {
             Some(raw) => Source::read(raw, &[&*self.steps()[0]])?,
             None => Source::default(),
         };
+        let source = source.with(numbers_of(split, numbers, around)?);
         let mut hit = Hit {
             index: self.index.clone(),
             id: stored.get_first(mapper.id_field()).and_then(|id| id.as_str()).unwrap_or_default().to_owned(),
@@ -412,10 +415,14 @@ impl Fetcher {
         } else if self.with_source && source.is_known() {
             hit.source = Some(RawValue::from_string("{}".into()).map_err(Error::internal)?);
         }
+        // Objects have the version of the document. A sequence number is
+        // only shown as the value of a field.
+        hit.version = source.numbers.filter(|_| self.version).map(|numbers| numbers.version);
+        self.show_system(source.numbers, hit);
         let from_source: Vec<String> =
             hit.fields.keys().filter(|name| !self.only_stored(name)).cloned().collect();
         let segment = split.searcher().segment_reader(candidate.doc.segment_ord);
-        self.read_columns(segment, candidate.doc.doc_id, None, &from_source, opened, hit)?;
+        self.read_columns(segment, candidate.doc.doc_id, source.numbers, &from_source, opened, hit)?;
         self.run_scripts(split, candidate, opened, hit);
         Ok(())
     }
@@ -493,6 +500,7 @@ impl Fetcher {
     pub fn account(
         &self,
         split: &SplitStats,
+        numbers: Option<&SplitNumbers>,
         hits: &mut [(&Candidate, &mut Hit)],
         pool: &rayon::ThreadPool,
     ) -> Result<()> {
@@ -503,7 +511,11 @@ impl Fetcher {
         let paths: Vec<&str> = self.inner.iter().map(|section| section.outermost(&self.ctx)).collect();
         let source = |(Candidate { doc, .. }, _): &(&Candidate, &mut Hit)| {
             let stored: TantivyDocument = split.searcher().doc(*doc).map_err(read_error)?;
-            mapper.source_of(&stored).map_or_else(|| Ok(Source::default()), |raw| Source::read(raw, &paths))
+            let source = match mapper.source_of(&stored) {
+                Some(raw) => Source::read(raw, &paths)?,
+                None => Source::default(),
+            };
+            Ok(source.with(numbers_of(split, numbers, *doc)?))
         };
         let sources: Vec<Source> = hits.iter().map(source).collect::<Result<_>>()?;
         self.account_for(split, hits, &sources, pool)
@@ -603,6 +615,15 @@ impl Fetcher {
         }
         Ok(())
     }
+}
+
+fn numbers_of(
+    split: &SplitStats,
+    numbers: Option<&SplitNumbers>,
+    DocAddress { segment_ord, doc_id }: DocAddress,
+) -> Result<Option<DocNumbers>> {
+    let Some(numbers) = numbers else { return Ok(None) };
+    Ok(Some(numbers.of(split.searcher().segment_reader(segment_ord))?.get(doc_id)))
 }
 
 /// Fills in what the scores of hits are made of.

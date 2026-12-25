@@ -604,7 +604,7 @@ fn account(targets: &[Target], mut hits: Vec<Hit>, pool: &rayon::ThreadPool) -> 
         let first = of_split[0].0;
         let mut of_split: Vec<_> =
             of_split.iter_mut().map(|(target, hit)| (&target.hit, &mut **hit)).collect();
-        first.fetcher.account(&first.open.stats, &mut of_split, pool)?;
+        first.fetcher.account(&first.open.stats, first.numbers.as_deref(), &mut of_split, pool)?;
     }
     Ok(hits)
 }

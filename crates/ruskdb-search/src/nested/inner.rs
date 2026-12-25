@@ -6,6 +6,7 @@ use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use ruskdb_common::{Error, Problem, Result};
+use ruskdb_split::DocNumbers;
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 use tantivy::query::{EnableScoring, Query, Scorer, Weight};
@@ -74,6 +75,10 @@ impl Section {
     pub fn is_scored(&self) -> bool {
         let shown = self.size > 0 && (self.ranking.scores() || self.fetcher.explains());
         shown || self.fetcher.scores_objects()
+    }
+
+    pub fn needs_numbers(&self) -> bool {
+        self.fetcher.needs_numbers()
     }
 
     /// The path of the outermost objects that are needed to show these.
@@ -256,10 +261,15 @@ impl<'a> Finder<'a> {
     }
 }
 
-/// What there is of the source of a document around nested objects. `None`
-/// if it is not kept, or if nobody needs it.
+/// What nested objects have from the document around them.
 #[derive(Clone, Default)]
-pub(crate) struct Source(Option<Arc<Map<String, Value>>>);
+pub(crate) struct Source {
+    /// What there is of its source. `None` if it is not kept, or if nobody
+    /// needs it.
+    fields: Option<Arc<Map<String, Value>>>,
+    /// Its version and sequence number, if they are wanted.
+    pub numbers: Option<DocNumbers>,
+}
 
 impl Source {
     /// Only what holds the objects at these paths is read.
@@ -271,16 +281,20 @@ impl Source {
                 kept.insert(key, serde_json::from_str(value.get()).map_err(Error::internal)?);
             }
         }
-        Ok(Self(Some(Arc::new(kept))))
+        Ok(Self { fields: Some(Arc::new(kept)), numbers: None })
+    }
+
+    pub fn with(self, numbers: Option<DocNumbers>) -> Self {
+        Self { numbers, ..self }
     }
 
     pub fn is_known(&self) -> bool {
-        self.0.is_some()
+        self.fields.is_some()
     }
 
     /// The object at a place, given from the outside in.
     pub fn at(&self, place: &[(String, u32)]) -> Option<Map<String, Value>> {
-        let fields = self.0.as_deref()?;
+        let fields = self.fields.as_deref()?;
         let ((path, offset), further) = place.split_first()?;
         let mut object = nth_object(fields, path, *offset)?;
         for (path, offset) in further {
