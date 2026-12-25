@@ -352,6 +352,7 @@ pub(crate) fn parts(vm: &mut Vm, of: &Value) -> Result<Option<Walk>> {
     if let Some(walk) = map::walk_view(of) {
         return Ok(Some(walk));
     }
+    vectors::may_walk(of)?;
     match collections::as_list(of) {
         Some(items) => Ok(Some(Walk::items(items))),
         None => write::walk(vm, of),
