@@ -506,7 +506,10 @@ async fn bad_analysis_settings_are_refused() {
         });
         mapper.err().map(|e| e.to_string()).unwrap_or_default()
     };
-    assert!(refuse(json!({ "type": "text", "analyzer": "nope" })).contains("analyzer [nope] is not defined"));
+    assert!(
+        refuse(json!({ "type": "text", "analyzer": "nope" }))
+            .contains("analyzer [nope] has not been configured in mappings")
+    );
     assert!(
         refuse(json!({ "type": "keyword", "analyzer": "standard" })).contains("unknown parameter [analyzer]")
     );
