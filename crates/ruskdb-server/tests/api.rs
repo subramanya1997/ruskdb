@@ -149,7 +149,7 @@ async fn create_index_validation() {
     for (path, body, kind) in [
         ("/Bad_Name", json!({}), "invalid_index_name_exception"),
         ("/_bad", json!({}), "invalid_index_name_exception"),
-        ("/logs", field(json!({ "type": "dense_vector" })), "illegal_argument_exception"),
+        ("/logs", field(json!({ "type": "dense_vector" })), "mapper_parsing_exception"),
         ("/logs", field(json!({ "type": "nope" })), "mapper_parsing_exception"),
         ("/logs", field(json!({ "type": "long", "analyzer": "standard" })), "mapper_parsing_exception"),
         ("/logs", field(json!({ "dynamic": false })), "mapper_parsing_exception"),
