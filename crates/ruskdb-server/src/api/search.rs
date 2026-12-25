@@ -6,7 +6,9 @@ use axum::extract::{Path, State};
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
 use ruskdb_common::{Error, Problem, Result};
-use ruskdb_search::{Params, SearchRequest, SearchResponse, TrackTotal, View, changes_with_time};
+use ruskdb_search::{
+    Params, SearchRequest, SearchResponse, TrackTotal, View, asks_lookup, changes_with_time,
+};
 use serde_json::{Value, json};
 
 use super::ApiResult;
@@ -71,7 +73,9 @@ pub(super) async fn answer(
         return Ok(json_bytes(found, "hit"));
     }
     let body = asked.search()?;
-    if changes_with_time(&body) || changes_with_time(&Value::String(options)) {
+    // The versions are of the indexes that are searched, and a vector may be
+    // taken from another.
+    if changes_with_time(&body) || changes_with_time(&Value::String(options)) || asks_lookup(&body) {
         key = None;
     }
     let mut request = SearchRequest::from_json(&body)?;
