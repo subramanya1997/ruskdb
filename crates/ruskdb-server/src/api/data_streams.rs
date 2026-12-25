@@ -232,10 +232,10 @@ pub(super) async fn get_settings(
     Path(names): Path<String>,
     Query(params): Query<Params>,
 ) -> ApiResult {
-    let templates = node.templates().await?;
+    let (templates, scripts) = tokio::try_join!(node.templates(), node.stored_scripts())?;
     let mut out = Vec::new();
     for (name, stream) in chosen(&node, &names, &params).await? {
-        let mut described = settings_of(&node.outlook(&templates, &name, &stream.own)?);
+        let mut described = settings_of(&node.outlook(&templates, &name, &stream.own, &scripts)?);
         described["name"] = name.into();
         out.push(described);
     }
@@ -248,10 +248,10 @@ pub(super) async fn get_mappings(
     Path(names): Path<String>,
     Query(params): Query<Params>,
 ) -> ApiResult {
-    let templates = node.templates().await?;
+    let (templates, scripts) = tokio::try_join!(node.templates(), node.stored_scripts())?;
     let mut out = Vec::new();
     for (name, stream) in chosen(&node, &names, &params).await? {
-        let mut described = mappings_of(&node.outlook(&templates, &name, &stream.own)?);
+        let mut described = mappings_of(&node.outlook(&templates, &name, &stream.own, &scripts)?);
         if stream.own.mappings.is_none() {
             described["mappings"] = json!({});
         }

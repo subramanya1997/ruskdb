@@ -21,10 +21,12 @@ use super::lookups::{self, Taken};
 use super::{Moment, OpenSplit, Part, QueryContext, Scope, SearchService, join_err};
 use crate::describe::Described;
 use crate::features::{Ask, Tally};
+use crate::highlight::HighlightSpec;
 use crate::knn::{self, Best, Findings, Found, Given, Knn, Lookup, Nearest, Needs, Sought, Unit};
 use crate::limits;
 use crate::profile::Effort;
 use crate::query::mishap::{Abandoned, Mishap};
+use crate::query::wrapper::unwrap_all;
 use crate::query::{Built, Clauses, Occasion, calls_stored_scripts, in_filter, narrowed};
 use crate::request::{FieldAsked, Rescore, SearchRequest};
 use crate::response::Hit;
@@ -469,7 +471,8 @@ impl SearchService {
             .any(|knn| matches!(knn.vector, Given::Lookup(_)) || knn.filter.iter().any(lookups::asks));
         let in_rescore = request.rescore.iter().filter_map(Rescore::query).any(lookups::asks);
         let in_query = asks(&request.query) || asks(&request.post_filter) || asks(&request.aggs);
-        if !in_sections && !in_rescore && !in_query {
+        let in_highlight = request.highlight.iter().flat_map(HighlightSpec::queries).any(lookups::asks);
+        if !in_sections && !in_rescore && !in_query && !in_highlight {
             return Ok(None);
         }
         let mut request = request.clone();
@@ -482,7 +485,8 @@ impl SearchService {
         let filters = request.knn.iter_mut().flat_map(|knn| &mut knn.filter);
         let queries = request.query.iter_mut().chain(&mut request.post_filter).chain(&mut request.aggs);
         let passes = request.rescore.iter_mut().filter_map(Rescore::query_mut);
-        for dsl in filters.chain(queries).chain(passes) {
+        let marked = request.highlight.iter_mut().flat_map(HighlightSpec::queries_mut);
+        for dsl in filters.chain(queries).chain(passes).chain(marked) {
             self.fill_in(dsl, expand, &mut taken).await?;
         }
         Ok(Some(request))
@@ -499,6 +503,7 @@ impl SearchService {
     }
 
     async fn fill_in(&self, dsl: &mut Value, expand: Expand, taken: &mut Taken) -> Result<()> {
+        unwrap_all(dsl);
         self.fill_terms(dsl, expand, taken).await?;
         // One may be in the filter of another.
         while knn::asks_lookup(dsl) {

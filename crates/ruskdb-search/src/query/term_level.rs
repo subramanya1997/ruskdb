@@ -176,7 +176,7 @@ impl Building<'_> {
     /// A query matching documents whose field equals `value` exactly.
     pub(super) fn exact(&self, name: &str, value: &Value) -> Result<Box<dyn Query>> {
         if let Some(constant) = self.constant(name) {
-            return Ok(constant.like(&scalar_text(value)?, false));
+            return constant.like(&scalar_text(value)?, false);
         }
         let (field, field_type) = self.index.field(name)?;
         self.searchable(name, "term")?;
@@ -237,7 +237,7 @@ impl Building<'_> {
 
     fn any_case(&self, name: &str, value: &Value) -> Result<Box<dyn Query>> {
         if let Some(constant) = self.constant(name) {
-            return Ok(constant.like(&scalar_text(value)?, true));
+            return constant.like(&scalar_text(value)?, true);
         }
         let (field, field_type) = self.index.field(name)?;
         if !matches!(field_type, FieldType::Text | FieldType::Keyword) {
@@ -588,8 +588,9 @@ impl Building<'_> {
             )));
         }
         if let Some(constant) = self.constant(name) {
-            let texts = values.iter().map(scalar_text).collect::<Result<Vec<_>>>()?;
-            return Ok(all_if(texts.iter().any(|text| constant.is_like(text, false))));
+            let like = |value| constant.is_like(&scalar_text(value)?, false);
+            let each = values.iter().map(like).collect::<Result<Vec<_>>>()?;
+            return Ok(all_if(each.contains(&true)));
         }
         if values.is_empty() {
             self.index.field(name)?;
@@ -690,7 +691,7 @@ impl Building<'_> {
         rewrite: Rewrite,
     ) -> Result<Box<dyn Query>> {
         if let Some(constant) = self.constant(name) {
-            return Ok(constant.starting(text, any_case));
+            return constant.starting(text, any_case);
         }
         self.of_words(name, "prefix", "keyword, text and wildcard")?;
         match self.index.mapper.mapped(name).map(|field| (field.part, field.kind)) {
@@ -766,7 +767,7 @@ impl Building<'_> {
         rewrite: Rewrite,
     ) -> Result<Box<dyn Query>> {
         if let Some(constant) = self.constant(name) {
-            return Ok(constant.like(pattern, any_case));
+            return constant.like(pattern, any_case);
         }
         let field = self.of_words(name, "wildcard", "keyword, text and wildcard")?;
         self.whole_words(name, "wildcard", pattern)?;

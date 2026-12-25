@@ -1,7 +1,8 @@
 //! Fields that have the same value in every document of an index. A clause
 //! about one of them finds all documents or none.
 
-use ruskdb_common::{Error, MODE_FIELD, glob};
+use ruskdb_common::{Error, MODE_FIELD, Result, glob};
+use ruskdb_metastore::names::{may_match, single_name};
 use serde_json::Value;
 use tantivy::query::{AllQuery, EmptyQuery, Query};
 
@@ -33,24 +34,41 @@ pub(crate) fn asks_index_name(dsl: &Value) -> bool {
     }
 }
 
-/// What a field has in every document, under all its names.
-pub(super) struct Constant<'a>(Vec<&'a str>);
+/// What a field has in every document.
+pub(super) enum Constant<'a> {
+    Value(&'a str),
+    /// All the names of the index, and whether patterns pass over them. What
+    /// is looked for may be anything that stands for an index in a request.
+    Index {
+        names: Vec<(&'a str, bool)>,
+        now: u64,
+    },
+}
 
 impl Constant<'_> {
-    /// Whether a value is like `pattern`, in which `*` stands for anything
+    /// Whether the value is like `pattern`, in which `*` stands for anything
     /// whatever the clause.
-    pub fn is_like(&self, pattern: &str, any_case: bool) -> bool {
+    pub fn is_like(&self, pattern: &str, any_case: bool) -> Result<bool> {
         // Names of indexes have no other letters.
         let lower = any_case.then(|| pattern.to_ascii_lowercase());
         let pattern = lower.as_deref().unwrap_or(pattern);
-        self.0.iter().any(|name| glob(pattern, name))
+        let (names, now) = match self {
+            Self::Value(value) => return Ok(glob(pattern, value)),
+            Self::Index { names, now } => (names, *now),
+        };
+        let pattern = single_name(pattern, now)?;
+        let is_exact = !pattern.contains('*');
+        Ok(pattern == "*"
+            || names.iter().any(|(name, is_hidden)| {
+                glob(&pattern, name) && (is_exact || may_match(&pattern, name, *is_hidden))
+            }))
     }
 
-    pub fn like(&self, pattern: &str, any_case: bool) -> Box<dyn Query> {
-        all_if(self.is_like(pattern, any_case))
+    pub fn like(&self, pattern: &str, any_case: bool) -> Result<Box<dyn Query>> {
+        self.is_like(pattern, any_case).map(all_if)
     }
 
-    pub fn starting(&self, text: &str, any_case: bool) -> Box<dyn Query> {
+    pub fn starting(&self, text: &str, any_case: bool) -> Result<Box<dyn Query>> {
         self.like(&format!("{text}*"), any_case)
     }
 }
@@ -68,14 +86,17 @@ impl QueryBuilder {
 
 impl Building<'_> {
     pub(super) fn constant(&self, name: &str) -> Option<Constant<'_>> {
-        Some(Constant(match name {
+        Some(match name {
             INDEX_FIELD => {
-                let others = self.occasion.other_names.iter().map(String::as_str);
-                others.chain([self.index.index_name()]).collect()
+                let others = self.occasion.other_names.iter();
+                let others = others.map(|(name, is_hidden)| (name.as_str(), *is_hidden));
+                let own = (self.index.index_name(), self.index.settings.is_hidden);
+                let now = u64::try_from(self.now / 1_000_000).unwrap_or(0);
+                Constant::Index { names: others.chain([own]).collect(), now }
             }
-            MODE_FIELD => vec![self.index.mapper.mode().name()],
+            MODE_FIELD => Constant::Value(self.index.mapper.mode().name()),
             _ => return None,
-        }))
+        })
     }
 }
 

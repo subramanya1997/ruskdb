@@ -1,6 +1,8 @@
 //! One search over several indexes: products and orders with different
 //! mappings, ranked, counted, sorted and aggregated together.
 
+use base64::Engine;
+use base64::prelude::BASE64_STANDARD;
 use ruskdb_common::{Error, FieldType};
 use ruskdb_metastore::aliases::{Aliases, Change};
 use ruskdb_search::SearchRequest;
@@ -315,22 +317,38 @@ async fn terms_are_taken_from_a_document_of_another_index() {
         assert_eq!(hits(&cluster, "shop-*", json!({ "query": others })).await.len(), 6);
     }
 
-    // Everywhere else that a query may stand.
-    let body = json!({
-        "post_filter": brand("1"),
-        "aggs": {
-            "one": { "filter": brand("1") },
-            "each": { "filters": { "filters": { "x": brand("1"), "y": sums } } },
-        },
-        "rescore": { "query": { "rescore_query": brand("1"), "rescore_query_weight": 5 } },
-    });
-    let answer = cluster.search("shop-*", body.clone()).await.unwrap().to_json();
-    assert_eq!(answer["hits"]["total"]["value"], 4);
+    // Everywhere else that a query may stand, also written as base64.
+    let body = |brands: Value, sums: Value| {
+        json!({
+            "query": { "bool": { "should": { "match_all": {} }, "must_not": { "bool": { "must_not": brands } } } },
+            "post_filter": brands,
+            "aggs": {
+                "one": { "filter": brands },
+                "each": { "filters": { "filters": { "x": brands, "y": sums } } },
+            },
+            "rescore": { "query": { "rescore_query": brands, "rescore_query_weight": 5 } },
+            "highlight": { "fields": { "brand": { "highlight_query": brands } } },
+        })
+    };
+    let wrapped = |query: Value| json!({ "wrapper": { "query": BASE64_STANDARD.encode(query.to_string()) } });
+    for body in [
+        body(brand("1"), sums.clone()),
+        body(wrapped(brand("1")), wrapped(sums.clone())),
+        body(wrapped(json!({ "bool": { "filter": wrapped(brand("1")) } })), sums.clone()),
+    ] {
+        let answer = cluster.search("shop-*", body.clone()).await.unwrap().to_json();
+        assert_eq!(answer["hits"]["total"]["value"], 4, "{body}");
+        assert_eq!(answer["aggregations"]["one"]["doc_count"], 4, "{body}");
+        assert_eq!(answer["aggregations"]["each"]["buckets"]["y"]["doc_count"], 1, "{body}");
+        for hit in answer["hits"]["hits"].as_array().unwrap() {
+            let marked = format!("<em>{}</em>", hit["_source"]["brand"].as_str().unwrap());
+            assert_eq!(hit["highlight"]["brand"], json!([marked]), "{body}");
+        }
+        // Nothing that is kept from one search to the next goes by an old list.
+        assert!(ruskdb_search::changes_with_time(&body));
+    }
+    let answer = cluster.search("shop-*", body(brand("1"), sums)).await.unwrap().to_json();
     assert_eq!(answer["hits"]["max_score"], 6.0);
-    assert_eq!(answer["aggregations"]["one"]["doc_count"], 4);
-    assert_eq!(answer["aggregations"]["each"]["buckets"]["y"]["doc_count"], 2);
-    // Nothing that is kept from one search to the next goes by an old list.
-    assert!(ruskdb_search::changes_with_time(&body));
     let count = async || {
         let body = json!({ "size": 0, "aggs": { "one": { "filter": brand("1") } } });
         let answer = cluster.search("shop-*", body).await.unwrap().to_json();
@@ -361,6 +379,11 @@ async fn queries_may_ask_for_the_index() {
     let registry = cluster.metastore.registry();
     registry.update(|aliases: &mut Aliases| aliases.change([add.clone()])).await.unwrap();
 
+    let mut hidden = index_config("shop-old", &[("name", FieldType::Text)], None);
+    hidden.settings.insert("hidden".into(), "true".into());
+    cluster.create_index(hidden).await;
+    cluster.ingest_docs("shop-old", &[json!({ "_id": "h1", "name": "lead pipe" })]).await.unwrap();
+
     let (orders, products, all) = (vec!["o1", "o2", "o3"], vec!["p1", "p2", "p3"], 6);
     for (query, wanted) in [
         (json!({ "term": { "_index": "shop-products" } }), &products),
@@ -386,6 +409,15 @@ async fn queries_may_ask_for_the_index() {
     ] {
         assert_eq!(hits(&cluster, "shop-*", json!({ "query": query })).await.len(), wanted, "{query}");
     }
+    // A pattern passes over hidden ones, unless it stands for every name.
+    for (name, wanted) in [("shop-*", 6), ("shop-old", 1), ("*", 7), ("_all", 7), ("<shop-old>", 1)] {
+        let found =
+            hits(&cluster, "shop-*,shop-old", json!({ "query": { "term": { "_index": name } } })).await;
+        assert_eq!(found.len(), wanted, "{name}");
+    }
+    let error =
+        cluster.search("shop-*", json!({ "query": { "term": { "_index": "_x" } } })).await.unwrap_err();
+    assert!(format!("{error:?}").contains("Invalid index name [_x]"), "{error:?}");
     // It is worth the same to all, and as much as is said.
     let boosted = json!({ "term": { "_index": { "value": "sold", "boost": 3 } } });
     let answer = cluster.search("shop-*", json!({ "query": boosted })).await.unwrap();

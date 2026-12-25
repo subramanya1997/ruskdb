@@ -197,7 +197,7 @@ impl Node {
         // document arrives.
         settings::check_analysis(&config)?;
         ruskdb_split::DocMapper::check(&config)?;
-        self.check_aliases(&config, &aliases)?;
+        self.check_aliases(&config, &aliases).await?;
         let manifest = self.metastore.create_index(config).await?;
         self.settle_aliases(&manifest, &aliases).await?;
         let config = &manifest.config;

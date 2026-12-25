@@ -647,6 +647,11 @@ async fn fields_and_what_can_be_done_with_them() {
     let of = |from: Value| api.ok("POST", "/a,b/_field_caps?fields=t", filter(from));
     assert_eq!(of(json!(5)).await["indices"], json!(["a"]));
     assert_eq!(of(json!(6)).await, json!({ "indices": [], "fields": {} }));
+    let listed = json!({ "terms": { "t": { "index": "b", "id": "0", "path": "t" } } });
+    let listed =
+        json!({ "index_filter": { "bool": { "should": [listed, { "exists": { "field": "o" } }] } } });
+    let of_listed = api.ok("POST", "/a,b/_field_caps?fields=t", listed).await;
+    assert_eq!(of_listed["indices"], json!(["a", "b"]));
     let made = json!({ "runtime_mappings": { "r": { "type": "long" } } });
     let made = api.ok("POST", "/a/_field_caps?fields=r", made).await;
     assert_eq!(made["fields"]["r"]["long"]["aggregatable"], true);

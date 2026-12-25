@@ -29,7 +29,7 @@ use ruskdb_common::{
     Error, FailedShard, FieldType, IndexConfig, KeptSource, MetricScripts, Problem, Result, StoredScripts,
 };
 use ruskdb_metastore::{
-    Access, Aliases, Expand, Manifest, Metastore, SplitMeta, Streams, Target, VersionsMeta, split_key,
+    Access, Alias, Aliases, Expand, Manifest, Metastore, SplitMeta, Streams, Target, VersionsMeta, split_key,
 };
 use ruskdb_split::{
     DeletedDocs, DocMapper, MappedField, SplitCache, SplitDirectory, SplitNumbers, Versions, read_error,
@@ -45,7 +45,7 @@ use crate::aggs::{self, MAX_BUCKETS};
 use crate::leaf::SplitStats;
 use crate::query::constants::asks_index_name;
 use crate::query::mishap::Mishap;
-use crate::query::{QueryBuilder, changes_with_time};
+use crate::query::{Occasion, QueryBuilder, changes_with_time};
 use crate::ranking::SortValue;
 use crate::request::{RuntimeMappings, SearchRequest, SourceFilter, StoredFields, TrackTotal};
 use crate::response::{Hit, SearchResponse};
@@ -451,9 +451,16 @@ impl SearchService {
         }
     }
 
-    /// Refuses a query that could not be run on an index like this.
-    pub fn check_query(&self, config: &IndexConfig, query: &Value) -> Result<()> {
-        QueryBuilder::new(DocMapper::new(config)?).build(query).map(|_| ())
+    /// Refuses a query that could not be run on an index like this, with these
+    /// scripts in the cluster.
+    pub fn check_query(
+        &self,
+        config: &IndexConfig,
+        query: &Value,
+        scripts: &Arc<StoredScripts>,
+    ) -> Result<()> {
+        let occasion = Occasion { scripts: scripts.clone(), ..Occasion::now() };
+        QueryBuilder::new(DocMapper::new(config)?).build_on(query, &occasion).map(|_| ())
     }
 
     /// Closes readers of splits that left the index since the manifest
@@ -626,7 +633,7 @@ impl SearchService {
         &self,
         manifest: &Manifest,
         mut queries: impl Iterator<Item = &'a Value>,
-    ) -> Result<Arc<[String]>> {
+    ) -> Result<Arc<[(String, bool)]>> {
         if !queries.any(asks_index_name) {
             return Ok(Arc::default());
         }
@@ -634,11 +641,12 @@ impl SearchService {
         let staleness = self.inner.config.manifest_staleness;
         let (aliases, streams): (Arc<Aliases>, Arc<Streams>) = registry.read_both(staleness).await?;
         let index = &manifest.config.name;
+        let known = |(name, alias): (&str, &Alias)| (name.to_string(), alias.is_hidden == Some(true));
         let of_stream = streams.of(index).into_iter().flat_map(|(name, stream)| {
-            std::iter::once(name).chain(aliases.of(name, &stream.id).map(|(alias, _)| alias))
+            let own = std::iter::once((name.to_string(), stream.hidden));
+            own.chain(aliases.of(name, &stream.id).map(known))
         });
-        let own = aliases.of(index, &manifest.uuid).map(|(alias, _)| alias);
-        Ok(own.chain(of_stream).map(str::to_string).collect())
+        Ok(aliases.of(index, &manifest.uuid).map(known).chain(of_stream).collect())
     }
 
     /// Which scripts the scripted metrics of a request may have, if it has

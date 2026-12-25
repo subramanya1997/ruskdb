@@ -422,10 +422,7 @@ impl Metastore {
         names: &'a Names,
         max_staleness: Duration,
     ) -> Result<Vec<(String, Option<&'a Alias>)>> {
-        // A dot says that hidden ones are meant.
-        let shown = |name: &str, hidden: bool| {
-            !hidden || expand.hidden || (pattern.starts_with('.') && name.starts_with('.'))
-        };
+        let shown = |name: &str, hidden: bool| expand.hidden || may_match(pattern, name, hidden);
         let mut out = Vec::new();
         for name in self.index_names().await?.iter().filter(|name| matches(pattern, name)) {
             let (is_closed, hidden) = match self.manifest(name, max_staleness).await {
@@ -704,6 +701,25 @@ fn is_a_stream(name: &str) -> Error {
 
 fn parse_error(reason: impl std::fmt::Display) -> Error {
     Problem::bad("parse_exception", reason.to_string()).into()
+}
+
+/// The name or the pattern that is meant where only one may be given: with
+/// the dates in it, and `*` for `_all`.
+pub fn single_name(name: &str, now: u64) -> Result<Cow<'_, str>> {
+    if name.is_empty() {
+        return Err(invalid_name(name, "expression cannot be empty"));
+    }
+    let name = if name == "_all" { Cow::Borrowed("*") } else { date_name(name, now)? };
+    if name.starts_with('_') {
+        return Err(invalid_name(&name, "must not start with '_'."));
+    }
+    Ok(name)
+}
+
+/// Whether a pattern may stand for a name. Those that are hidden it only
+/// finds if it begins with a dot as they do.
+pub fn may_match(pattern: &str, name: &str, is_hidden: bool) -> bool {
+    !is_hidden || (pattern.starts_with('.') && name.starts_with('.'))
 }
 
 /// `<logs-{now/d}>` as the name it stands for at `now`: braces hold date

@@ -484,7 +484,7 @@ pub(super) async fn simulate_index(
     let mut templates = node.templates().await?;
     if !json_body(&body)?.is_null() {
         let template = read_index_template(TRIED, &body_of(&body)?)?;
-        templates = node.with_template(&templates, TRIED, template)?.into();
+        templates = node.with_template(&templates, TRIED, template).await?.into();
     }
     Ok(Json(match templates.matching(&index, false) {
         Some((name, _)) => simulated(&templates, name, &index, &params)?,
@@ -503,7 +503,7 @@ pub(super) async fn simulate_template(
     let mut templates = node.templates().await?;
     if !json_body(&body)?.is_null() {
         let template = read_index_template(&name, &body_of(&body)?)?;
-        templates = node.with_template(&templates, &name, template)?.into();
+        templates = node.with_template(&templates, &name, template).await?.into();
     } else if name == TRIED {
         let what = "either index name or index template body must be specified for simulation";
         let reason = failed_validation(&[what.into()]);

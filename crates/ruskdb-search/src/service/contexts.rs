@@ -145,9 +145,11 @@ impl SearchService {
         filter: Option<&Value>,
     ) -> Result<(String, usize)> {
         let begun = now_ms();
-        let mut parts = self.parts(scope.into()).await?;
+        let scope = scope.into();
+        let mut parts = self.parts(scope).await?;
         if let Some(filter) = filter {
-            parts = self.possible(parts, filter, None).await?;
+            let looked_up = self.body_looked_up(filter, scope.expand).await?;
+            parts = self.possible(parts, looked_up.as_ref().unwrap_or(filter), None).await?;
         }
         let context = self.hold(&parts, begun, keep_alive, Holder::Client).await?;
         Ok((context.to_id(&self.secret().await?)?, parts.len()))
@@ -451,9 +453,9 @@ impl SearchService {
         let looked_up = self.body_looked_up(body, scope.expand).await?;
         let filled = match &looked_up {
             Some(body) => {
-                let SearchRequest { query, knn, post_filter, rescore, aggs, .. } =
+                let SearchRequest { query, knn, post_filter, rescore, aggs, highlight, .. } =
                     SearchRequest::from_json(body)?;
-                Some(SearchRequest { query, knn, post_filter, rescore, aggs, ..request.clone() })
+                Some(SearchRequest { query, knn, post_filter, rescore, aggs, highlight, ..request.clone() })
             }
             None => None,
         };

@@ -45,7 +45,7 @@ mod typed_shingles;
 mod vectors;
 mod with_shingles;
 mod word_stats;
-mod wrapper;
+pub(crate) mod wrapper;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -121,6 +121,8 @@ struct Settings {
     /// Whether a field that is not mapped is one nobody has a value in,
     /// rather than a mistake.
     takes_unmapped: bool,
+    /// Whether patterns pass over the name of the index.
+    is_hidden: bool,
 }
 
 impl Default for Settings {
@@ -132,6 +134,7 @@ impl Default for Settings {
             default_fields: vec!["*".to_string()],
             lenient: false,
             takes_unmapped: true,
+            is_hidden: false,
         }
     }
 }
@@ -162,6 +165,7 @@ impl Settings {
                 .settings
                 .get("query.parse.allow_unmapped_fields")
                 .is_none_or(|value| value.as_bool() != Some(false) && value.as_str() != Some("false")),
+            is_hidden: config.is_hidden(),
         }
     }
 }
@@ -800,8 +804,8 @@ pub(crate) struct Occasion {
     /// What is known for clauses that are about all of the index.
     pub nearest: Clauses,
     /// What the index may be called besides its name, if a query asks for
-    /// that.
-    pub other_names: Arc<[String]>,
+    /// that, and whether patterns pass over it.
+    pub other_names: Arc<[(String, bool)]>,
     /// Documents are read by their ids, however many these are.
     pub reads_by_id: bool,
 }

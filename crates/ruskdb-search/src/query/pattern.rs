@@ -206,6 +206,10 @@ pub(crate) fn boosted(query: Box<dyn Query>, boost: f32) -> Box<dyn Query> {
     if boost == 1.0 || query.is::<EmptyQuery>() {
         return query;
     }
+    // Those of some queries are only in part multiplied by their boost.
+    if boost == 0.0 {
+        return ConstantQuery::boxed(query, 0.0);
+    }
     if let Some(constant) = query.downcast_ref::<ConstantQuery>() {
         return constant.boosted(boost);
     }
