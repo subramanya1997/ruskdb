@@ -17,7 +17,6 @@ use super::Building;
 use super::automaton::{prefixes, states_of};
 use super::compound::{combined, with_beside};
 use super::constant::{ConstantQuery, everything_scored};
-use super::constants::{is_constant, only_for_words};
 use super::guarded::union;
 use super::kinds::Shingling;
 use super::options::{
@@ -184,9 +183,12 @@ impl<'a> Matching<'a> {
         }
     }
 
+    fn reach_of(&self, edits: u8) -> Reach {
+        Reach { edits, ..self.reach }
+    }
+
     pub fn near(&self, term: Term, edits: u8, splits: &Arc<Together>) -> Box<dyn Query> {
-        let reach = Reach { edits, ..self.reach };
-        let near = Box::new(ScoredFuzzyQuery::new(term, reach, splits));
+        let near = Box::new(ScoredFuzzyQuery::new(term, self.reach_of(edits), splits));
         if self.flat { ConstantQuery::boxed(near, 1.0) } else { near }
     }
 }
@@ -276,10 +278,10 @@ impl Building<'_> {
         value: &Value,
         matching: &Matching<'_>,
     ) -> Result<Box<dyn Query>> {
-        let (field, field_type) = self.index.field(name)?;
+        let field_type = self.index.type_of(name)?;
         self.searchable(name, if matching.prefix_last { "match_bool_prefix" } else { "match" })?;
         if field_type == FieldType::Text {
-            return self.match_text(name, field, value, matching);
+            return self.match_text(name, self.index.field(name)?.0, value, matching);
         }
         // Everything else is one value, unless the clause brings its own
         // idea of what a word is.
@@ -292,32 +294,38 @@ impl Building<'_> {
             None if splits => scalar_text(value)?.split_whitespace().map(str::to_string).collect(),
             None => Vec::new(),
         };
+        let constant = self.constant(name);
         let one = |value: &Value, is_last: bool| -> Result<Box<dyn Query>> {
             let text = scalar_text(value)?;
             let edits = matching.fuzziness.edits(&text);
-            match field_type {
-                FieldType::Keyword if is_constant(name) => match matching.fuzziness {
+            if let Some(constant) = &constant {
+                return match matching.fuzziness {
                     Fuzziness::Exact => self.exact(name, value),
-                    _ => Err(only_for_words("fuzzy", name)),
-                },
+                    _ if matching.prefix_last && is_last => self.exact(name, value),
+                    _ if constant.is_mapped() => {
+                        let reach = matching.reach_of(edits);
+                        Ok(constant.that(|value| reach.takes(&text, value)))
+                    }
+                    _ => Err(self.only_for_words(name)),
+                };
+            }
+            match field_type {
                 FieldType::Keyword if begins && is_last && self.computed(name).is_none() => {
                     self.starting(name, text, false, Rewrite::Constant)
                 }
                 FieldType::Keyword if edits > 0 => {
+                    let reach = matching.reach_of(edits);
                     if let Some(field) = self.computed(name) {
-                        let reach = Reach { edits, ..matching.reach };
                         return Ok(self.computed_near(field, text, reach));
                     }
                     self.whole_words(name, "fuzzy", &text)?;
+                    let field = self.index.field(name)?.0;
                     let text = self.index.keyword(name, text);
                     Ok(matching.near(Term::from_field_text(field, &text), edits, self.splits()))
                 }
                 FieldType::Keyword => self.exact(name, value),
                 _ if matching.fuzziness != Fuzziness::Exact && !self.index.is_old() => {
-                    Err(failed_to_create(format!(
-                        "Can only use fuzzy queries on keyword and text fields - not on [{name}] which is {}",
-                        self.told_type(name)
-                    )))
+                    Err(self.only_for_words(name))
                 }
                 _ => self.exact(name, value),
             }
@@ -330,6 +338,14 @@ impl Building<'_> {
         let each = words.into_iter().enumerate();
         let each: Result<Vec<_>> = each.map(|(n, word)| one(&Value::String(word), n == last)).collect();
         self.together(each?, matching)
+    }
+
+    /// What is typed with mistakes is a word.
+    fn only_for_words(&self, name: &str) -> Error {
+        failed_to_create(format!(
+            "Can only use fuzzy queries on keyword and text fields - not on [{name}] which is {}",
+            self.told_type(name)
+        ))
     }
 
     /// One query for the words of a text.
@@ -502,7 +518,7 @@ impl Building<'_> {
         analyzer: Option<&Analyzer>,
         all_if_empty: bool,
     ) -> Result<Box<dyn Query>> {
-        let (field, field_type) = self.index.field(name)?;
+        let field_type = self.index.type_of(name)?;
         self.searchable(name, "match_phrase")?;
         if field_type != FieldType::Text {
             let Some(analyzer) = analyzer.filter(|_| !self.index.is_old()) else {
@@ -518,7 +534,7 @@ impl Building<'_> {
                 ))),
             };
         }
-        let text = scalar_text(value)?;
+        let (field, text) = (self.index.field(name)?.0, scalar_text(value)?);
         if !self.index.is_old() {
             return self.phrase_of(name, field, value, (slop, None), analyzer, all_if_empty);
         }
@@ -791,14 +807,14 @@ impl Building<'_> {
         analyzer: Option<&Analyzer>,
         all_if_empty: bool,
     ) -> Result<Box<dyn Query>> {
-        let (field, field_type) = self.index.field(name)?;
-        if field_type != FieldType::Text {
+        if self.index.type_of(name)? != FieldType::Text {
             let holder = self.index.mapped(name).map_or(name, |field| &field.name);
             return Err(failed_to_create(format!(
                 "Can only use phrase prefix queries on text fields - not on [{holder}] which is {}",
                 self.told_type(name)
             )));
         }
+        let field = self.index.field(name)?.0;
         if !self.index.is_old() {
             let how = (slop, Some(expansions as usize));
             return self.phrase_of(name, field, value, how, analyzer, all_if_empty);

@@ -6,7 +6,7 @@ use std::sync::atomic::AtomicUsize;
 
 use futures::{StreamExt, TryStreamExt};
 use ruskdb_common::{
-    DOC_COUNT, Error, Kind, MODE_FIELD, Mapping, Part as FieldPart, Result, glob, java_text,
+    DOC_COUNT, Error, FieldMapping, Kind, MODE_FIELD, Mapping, Part as FieldPart, Result, glob, java_text,
 };
 use ruskdb_split::{DocMapper, MappedField, ROUTING_HASH_FIELD, SERIES_FIELD};
 use serde_json::{Map, Value, json};
@@ -95,12 +95,7 @@ impl Capability {
     }
 
     fn of_field(path: &str, mapping: &Mapping, mapper: &DocMapper) -> Option<Self> {
-        let mut path = path;
-        let mut field = mapping.get(path)?;
-        if field.kind == Kind::Alias {
-            path = field.text("path")?;
-            field = mapping.get(path)?;
-        }
+        let field = mapping.get(path)?;
         let (searchable, aggregatable) = match mapper.mapped(path) {
             Some(mapped) => (mapped.indexed || mapped.fast, mapped.fast && field.kind != Kind::Binary),
             None => {
@@ -127,14 +122,13 @@ impl Capability {
         };
         let meta = field.options.get("meta").and_then(Value::as_object).into_iter().flatten();
         let mapped = mapper.mapped(path);
-        let passthrough = (field.kind == Kind::Flattened).then(|| field.flag("passthrough", false));
         Some(Self {
-            passthrough,
             dimension: mapped.is_some_and(|field| field.dimension),
             metric: mapped.and_then(|field| field.metric.clone()),
             kind: family(field.kind),
             searchable,
             aggregatable,
+            passthrough: (field.kind == Kind::Flattened).then(|| field.passes_through().is_some()),
             meta: meta.map(|(key, value)| (key.clone(), java_text(value))).collect(),
             ..Self::default()
         })
@@ -219,6 +213,12 @@ fn fields_of(mapping: &Mapping, mapper: &DocMapper, asked: &FieldsAsked, filters
                 fields.insert(leaf.path, found);
             }
         }
+        for (name, own) in mapper.other_names().filter(|(name, _)| named(name)) {
+            if let Some(found) = Capability::of_field(own, mapping, mapper) {
+                // What passes on its keys is the field, not a name for it.
+                fields.insert(name.to_owned(), Capability { passthrough: None, ..found });
+            }
+        }
     }
     fields.extend(runtime_fields(mapper).into_iter().filter(|(path, _)| named(path)));
     fields.retain(|_, found| typed(found));
@@ -252,15 +252,18 @@ fn runtime_fields(mapper: &DocMapper) -> Fields {
     fields
 }
 
-fn add_parents(fields: &mut Fields, mapping: &Mapping) {
+fn add_parents(fields: &mut Fields, mapping: &Mapping, mapper: &DocMapper) {
     let mut objects = Fields::new();
-    // Of another name for a field, those that the field itself is in.
-    let own = |path| mapping.get(path).filter(|f| f.kind == Kind::Alias).and_then(|f| f.text("path"));
-    for path in fields.keys().flat_map(|path| parents(own(path).unwrap_or(path))) {
-        if let Some(object) = mapping.get(path).filter(|field| field.kind.is_object())
-            && !objects.contains_key(path)
-        {
-            objects.insert(path.to_string(), Capability::of_object(object.kind));
+    for path in fields.keys().flat_map(|name| parents(mapper.own_name(name))) {
+        let holds = |field: &FieldMapping| field.kind.is_object() || field.kind == Kind::Flattened;
+        let kind = match mapping.get(path) {
+            Some(field) => field.kind,
+            // The beginning of a name with dots or of a key.
+            None if parents(path).filter_map(|path| mapping.get(path)).any(holds) => continue,
+            None => Kind::Object,
+        };
+        if kind.is_object() && !objects.contains_key(path) {
+            objects.insert(path.to_string(), Capability::of_object(kind));
         }
     }
     fields.extend(objects);
@@ -276,7 +279,7 @@ enum Sign {
 }
 
 /// Where to look for values of a field, if it can be known.
-fn sign_of(path: &str, mapping: &Mapping, mapper: &DocMapper) -> Option<Sign> {
+fn sign_of(path: &str, mapper: &DocMapper) -> Option<Sign> {
     let listed = |path: &str| {
         let names = mapper.system_fields()?.field_names;
         Some(Sign::Listed(Term::from_field_text(names, path)))
@@ -286,8 +289,7 @@ fn sign_of(path: &str, mapping: &Mapping, mapper: &DocMapper) -> Option<Sign> {
         "_ignored" | "_routing" => return mapper.field(path).map(|(field, _)| Sign::Of(field)),
         _ => {}
     }
-    let target = mapping.get(path).filter(|field| field.kind == Kind::Alias);
-    let path = target.and_then(|field| field.text("path")).unwrap_or(path);
+    let path = mapper.own_name(path);
     match mapper.mapped(path) {
         Some(field) if field.runtime.is_some() => None,
         Some(field) if field.kept && !field.indexed => listed(path),
@@ -456,7 +458,7 @@ impl SearchService {
                 fields.retain(|path, _| filled.contains(path));
             }
             if !filters.no_parents {
-                add_parents(&mut fields, mapping);
+                add_parents(&mut fields, mapping, ctx.builder.mapper());
             }
             indexes.insert(part.manifest.config.name.clone(), fields);
         }
@@ -470,9 +472,11 @@ impl SearchService {
         let mut filled = HashSet::new();
         let has_documents = manifest.splits.iter().any(|split| split.num_docs > 0);
         for (path, found) in fields {
-            match sign_of(path, &manifest.config.mapping, mapper) {
+            match sign_of(path, mapper) {
                 Some(sign) => wanted.push((path.clone(), sign)),
                 None if path == DOC_COUNT => {}
+                // Nor does one that waits for its first value.
+                None if mapper.constant(path).is_some_and(|field| field.value().is_none()) => {}
                 // Every document has these, and every index those.
                 None if found.metadata
                     && !has_documents
@@ -545,7 +549,7 @@ mod tests {
             let mapper = DocMapper::new(config).unwrap();
             let mut fields = fields_of(&config.mapping, &mapper, asked, &filters);
             if !filters.no_parents {
-                add_parents(&mut fields, &config.mapping);
+                add_parents(&mut fields, &config.mapping, &mapper);
             }
             (config.name.clone(), fields)
         };

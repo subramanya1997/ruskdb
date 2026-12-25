@@ -123,6 +123,33 @@ async fn documents_show_what_others_have() {
     );
 }
 
+/// Fields may go by other names, and may be the same in all documents.
+#[tokio::test(flavor = "multi_thread")]
+async fn lookups_go_by_any_kind_of_field() {
+    let library = library().await;
+    let mapping = json!({ "properties": {
+        "code": { "type": "keyword" },
+        "number": { "type": "alias", "path": "code" },
+        "favourite": { "type": "constant_keyword", "value": "x1" },
+    } });
+    for index in ["shelves", "racks"] {
+        create(&library, index, mapping.clone()).await;
+    }
+    library.ingest_docs("shelves", &[json!({ "_id": "a", "code": "x1" })]).await.unwrap();
+    library.ingest_docs("racks", &[json!({ "code": "x1" })]).await.unwrap();
+    for input in ["code", "number", "favourite"] {
+        for target in ["code", "number", "favourite"] {
+            let field = lookup("racks", input, target, json!(["number", "favourite"]));
+            let body = json!({ "fields": ["f"], "runtime_mappings": { "f": field } });
+            assert_eq!(
+                shown(&library, "shelves", body).await,
+                json!({ "a": { "f": [{ "number": ["x1"], "favourite": ["x1"] }] } }),
+                "{input} {target}"
+            );
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn lookups_follow_lookups_but_not_for_ever() {
     let library = library().await;

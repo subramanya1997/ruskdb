@@ -170,7 +170,7 @@ async fn updates_define_fields_too() {
     let update = |id: &str, doc: Value, upsert: Upsert| DocInput {
         id: Some(id.into()),
         raw: doc.to_string(),
-        action: Action::Update(Update { upsert, ..Default::default() }),
+        action: Action::Update(Update { upsert, ..Default::default() }.into()),
         ..Default::default()
     };
     let items = cluster
@@ -423,7 +423,7 @@ async fn a_document_can_have_several_times() {
     let update = DocInput {
         id: Some("2".into()),
         raw: json!({ "at": ["2024-01-01", "2010-01-01"] }).to_string(),
-        action: Action::Update(Update::default()),
+        action: Action::Update(Default::default()),
         ..Default::default()
     };
     cluster.ingest.write("things", vec![update]).await.unwrap();
@@ -439,7 +439,7 @@ async fn updates_define_the_fields_a_document_had_all_along() {
     let update = |id: &str, doc: Value| DocInput {
         id: Some(id.into()),
         raw: doc.to_string(),
-        action: Action::Update(Update::default()),
+        action: Action::Update(Default::default()),
         ..Default::default()
     };
     let updates = vec![

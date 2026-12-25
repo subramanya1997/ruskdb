@@ -31,7 +31,9 @@ use crate::profile::{Profile, Times};
 use crate::query::guarded::union;
 use crate::query::mishap::{Abandoned, Mishap};
 use crate::query::telling::Boosted;
-use crate::query::{Built, Occasion, boosted, calls_stored_scripts, everything_scored, narrowed};
+use crate::query::{
+    Built, Occasion, boosted, calls_stored_scripts, everything_scored, has_fleeting_fields, narrowed,
+};
 use crate::ranking::{Absent, By, Held, Key, Ranking, SortValue};
 use crate::request::{Rescore, SearchRequest, Slice, TrackTotal};
 use crate::rescore::{self, Pass, Scoring};
@@ -145,7 +147,7 @@ fn share(slice: &Slice, mapper: &DocMapper, hashes: &IdHashes) -> Result<Option<
         Some(mapped)
             if mapped.fast && mapped.runtime.is_none() && Held::of(mapped).is_some_and(Held::is_number) =>
         {
-            Ok(Some(share(ShareBy::Column(field.to_string()))))
+            Ok(Some(share(ShareBy::Column(mapped.name.clone()))))
         }
         Some(_) => Err(illegal(format!("cannot load numeric doc values on {field}"))),
     }
@@ -615,6 +617,7 @@ impl SearchService {
                     && top_k == 0
                     && limits.is_none()
                     && !aggs.is_fleeting()
+                    && !has_fleeting_fields(&ctx.config.mapping)
                     && !request.profile
                     // Which words count may change with the other splits.
                     && !beside.together.is_needed() =>

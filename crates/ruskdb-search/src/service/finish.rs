@@ -303,7 +303,7 @@ impl SearchService {
             for (hit, (_, (_, candidate))) in response.hits.iter_mut().zip(&page) {
                 let group = candidate.group.as_ref().map(|group| collapse.show(group)).unwrap_or_default();
                 if !group.is_null() {
-                    hit.fields.insert(collapse.field.clone(), json!([group]));
+                    hit.fields.insert(asked.field.clone(), json!([group]));
                 }
             }
             if !asked.inner_hits.is_empty() {

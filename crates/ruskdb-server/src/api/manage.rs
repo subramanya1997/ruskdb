@@ -5,6 +5,7 @@ use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use ruskdb_common::{Error, Mapping, Problem};
 use ruskdb_metastore::Expand;
+use ruskdb_metastore::names::check_plain;
 use serde_json::{Map, Value, json};
 
 use super::conditions::validation_failed;
@@ -34,6 +35,7 @@ pub(super) async fn put_mapping(
     if body.is_null() {
         return Err(Error::from(Problem::bad("parse_exception", "request body is required")).into());
     }
+    check_plain(&index)?;
     let mapping = Mapping::from_request(&body)?;
     about_source_mode(&body);
     let expand = expand(&params, CHANGED)?;

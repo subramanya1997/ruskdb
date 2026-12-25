@@ -7,7 +7,7 @@ use std::sync::Arc;
 use ruskdb_common::{DOC_COUNT, Error, FieldType, Kind, MODE_FIELD, Problem, Result, java_text};
 use ruskdb_dates::{DateFormat, TimeZone};
 use ruskdb_script::{Asked, Context};
-use ruskdb_split::{Reading, parse_ip};
+use ruskdb_split::{ConstantField, Reading, parse_ip};
 use serde_json::Value;
 use tantivy::columnar::MonotonicallyMappableToU64;
 
@@ -337,9 +337,7 @@ impl Source {
                 if matches!(accepts, Accepts::Anything | Accepts::Presence | Accepts::Words) =>
             {
                 let same = if name == MODE_FIELD { mapper.mode().name() } else { binding.index };
-                let filler = Some(Filler::Text(same.to_owned()));
-                let (stored, held, format) = (Held::Word, Held::Word, Format::Plain);
-                return Ok(Values { column: None, maker: None, kind: None, stored, held, filler, format });
+                return Ok(Values::same(same));
             }
             "_id" => return Err(refused(crate::ranking::no_id_column(mapper))),
             DOC_COUNT | "_routing" | "_source" => {
@@ -349,6 +347,9 @@ impl Source {
             }
             "_seq_no" | "_version" => return Err(not_yet(format!("[{name}] in an aggregation"))),
             _ => {}
+        }
+        if let Some(constant) = mapper.constant(name) {
+            return self.bind_constant(constant, accepts, agg, zone);
         }
         if let Some(kind) = mapper.special(name) {
             let as_words = matches!(accepts, Accepts::Anything | Accepts::Presence | Accepts::Words);
@@ -421,6 +422,7 @@ impl Source {
             }
         };
         let type_name = kind.map_or("keyword", Kind::name);
+        let computed = Computed::of(name, binding.ctx.builder.fields(), binding.occasion);
         let (column, name) = match &holder {
             Some((field, column)) => (column.to_string(), field.name.as_str()),
             None => (name.to_owned(), name),
@@ -455,7 +457,6 @@ impl Source {
         if zone.is_some() && !held.is_date() && accepts != Accepts::Dates {
             return Err(no_custom("time zones"));
         }
-        let computed = Computed::of(name, binding.ctx.builder.fields(), binding.occasion);
         let format = match (held, &self.format) {
             (held, pattern) if held.is_date() => {
                 let own = match &computed {
@@ -480,6 +481,35 @@ impl Source {
         Ok(Values { column, maker, kind, stored: held, held: read, filler, format })
     }
 
+    fn bind_constant(
+        &self,
+        constant: &ConstantField,
+        accepts: Accepts,
+        agg: &str,
+        zone: Option<TimeZone>,
+    ) -> Result<Values> {
+        let field = format!("[{}] of type [{}]", constant.name, Kind::ConstantKeyword.name());
+        if !matches!(accepts, Accepts::Anything | Accepts::Presence | Accepts::Words) {
+            return Err(refused(format!("Field {field} is not supported for aggregation [{agg}]")));
+        }
+        for (given, what) in [(self.format.is_some(), "formats"), (zone.is_some(), "time zones")] {
+            if given {
+                return Err(refused(format!("Field {field} does not support custom {what}")));
+            }
+        }
+        if let Some(shown) = self.kind.as_deref().and_then(shown_value_type).filter(|kind| *kind != "string")
+        {
+            return Err(refused(format!(
+                "Field type [{}] is incompatible with specified value_type [{shown}]",
+                Kind::ConstantKeyword.name()
+            )));
+        }
+        match constant.value() {
+            Some(value) => Ok(Values::same(value)),
+            None => self.bind_unmapped(accepts, zone),
+        }
+    }
+
     /// The same for histograms of a field whose values are ranges, with how
     /// their ends are read. `None` if the field is of another kind.
     pub fn bind_spans(&self, binding: &Binding<'_>, accepts: Accepts) -> Result<Option<(Values, Reading)>> {
@@ -490,7 +520,7 @@ impl Source {
         if !field.fast {
             return Err(crate::ranking::no_column(mapper, binding.index, name));
         }
-        let kind = field.kind.name();
+        let (name, kind) = (field.name.as_str(), field.kind.name());
         let is_date = ends.kind == Kind::Date;
         if accepts == Accepts::Dates && !is_date {
             return Err(refused(format!("Expected date range type but found range type [{kind}]")));
@@ -631,6 +661,13 @@ pub(crate) fn parse_number(value: &Value, format: &Format) -> Result<f64> {
 }
 
 impl Values {
+    /// The same text for every document.
+    fn same(text: &str) -> Self {
+        let filler = Some(Filler::Text(text.to_owned()));
+        let (stored, held, format) = (Held::Word, Held::Word, Format::Plain);
+        Self { column: None, maker: None, kind: None, stored, held, filler, format }
+    }
+
     pub fn open(&self, segment: &Segment<'_>) -> Result<Column> {
         let column = match (&self.maker, &self.column) {
             (Some(maker), _) => segment.sight.column(maker, self.stored, segment)?,

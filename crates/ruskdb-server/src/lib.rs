@@ -24,3 +24,4 @@ mod warnings;
 
 pub use aliases::{AliasAction, AliasOutcome};
 pub use node::{Node, NodeConfig};
+pub use streams::keep_to_lifecycles;

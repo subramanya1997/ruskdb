@@ -357,11 +357,18 @@ async fn writes_can_be_rehearsed() {
     let changed = rehearse(json!({ "mapping_addition": words })).await;
     assert_eq!(changed[0]["error"]["type"], "document_parsing_exception");
     let open = json!({ "new": { "index_patterns": ["new-*", "logs"], "template": {} } });
-    let changed = rehearse(json!({ "index_template_substitutions": open })).await;
+    let changed = rehearse(json!({ "index_template_substitutions": open.clone() })).await;
     // Now all of them are as if they were new.
     for doc in &changed[..3] {
         assert_eq!((&doc["error"], &doc["executed_pipelines"]), (&Value::Null, &json!([])), "{doc}");
     }
+
+    // An alias stands for an index that is there, whatever templates say.
+    api.ok("POST", "/_aliases", json!({ "actions": [{ "add": { "index": "logs", "alias": "to-logs" } }] }))
+        .await;
+    let body = json!({ "docs": [{ "_source": {} }], "index_template_substitutions": open });
+    let by_alias = api.ok("POST", "/_ingest/to-logs/_simulate", body).await;
+    assert_eq!(by_alias["docs"][0]["doc"]["executed_pipelines"], json!(["usual", "last"]));
 
     // None of that has been written.
     assert_eq!(api.ok("GET", "/logs/_count", Value::Null).await["count"], 0);
@@ -466,6 +473,55 @@ async fn pipelines_route_what_updates_write() {
         assert_eq!((&there["_routing"], &there["_source"]["customer"]), (&json!(stays), &json!(stays)));
         api.ok("DELETE", &format!("{doc}?routing={stays}"), Value::Null).await;
     }
+}
+
+/// In bulk, the routing value of an item says where a document is. What it is
+/// kept with changes only if pipelines say so, and if it is found all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn updates_in_bulk_keep_the_routing() {
+    let api = Api::new();
+    let by_customer =
+        json!({ "set": { "field": "_routing", "copy_from": "customer", "ignore_empty_value": true } });
+    put(&api, "route", json!([by_customer])).await;
+    let config =
+        |shards: u32| json!({ "settings": { "number_of_shards": shards, "default_pipeline": "route" } });
+    api.ok("PUT", "/one", config(1)).await;
+    api.ok("PUT", "/five", config(5)).await;
+    let update = async |index: &str, meta: Value, body: Value| {
+        let lines = format!("{}\n{body}\n", json!({ "update": meta }));
+        let answer = api.text("POST", &format!("/{index}/_bulk?refresh=true"), lines).await.1;
+        let answer: Value = serde_json::from_str(&answer).unwrap();
+        let hits = api.ok("GET", &format!("/{index}/_search"), Value::Null).await;
+        let status = answer["items"][0]["update"]["status"].as_u64().unwrap();
+        (status, hits["hits"]["hits"][0]["_routing"].as_str().unwrap_or("none").to_string())
+    };
+    let now = |status: u64, routing: &str| (status, routing.to_string());
+    // Each different, as an update that changes nothing leaves all as it was.
+    let count = std::cell::Cell::new(0);
+    let changes = |customer: &str| {
+        count.set(count.get() + 1);
+        json!({ "doc": { "customer": customer, "count": count.get() }, "doc_as_upsert": true })
+    };
+    let n = |n: u32| json!({ "doc": { "n": n } });
+
+    let id = json!({ "_id": "0" });
+    assert_eq!(update("one", id.clone(), changes("kk")).await, now(201, "none"));
+    assert_eq!(update("one", id.clone(), changes("kk")).await, now(200, "kk"));
+    assert_eq!(update("one", json!({ "_id": "0", "routing": "q" }), n(1)).await, now(200, "kk"));
+    assert_eq!(update("one", id, changes("zz")).await, now(200, "zz"));
+
+    // Which of ten values lead to the same shard follows from their hashes.
+    let there = json!({ "_id": "0", "routing": "k0" });
+    assert_eq!(update("five", there.clone(), changes("k1")).await, now(201, "k0"));
+    let mut found = [0, 0];
+    for customer in (1..10).map(|n| format!("k{n}")) {
+        let (status, _) = update("five", json!({ "_id": "0", "routing": customer }), n(2)).await;
+        let (_, routing) = update("five", there.clone(), changes(&customer)).await;
+        assert_eq!(routing, if status == 200 { customer } else { "k0".into() });
+        found[usize::from(status == 200)] += 1;
+        assert_eq!(update("five", there.clone(), changes("k0")).await, now(200, "k0"));
+    }
+    assert!(found[0] > 0 && found[1] > 0, "{found:?}");
 }
 
 /// Versions that pipelines give hold for updates, and for what these insert.
@@ -623,4 +679,21 @@ async fn queries_send_what_they_find_through_pipelines() {
     assert_eq!(api.call("POST", away, Value::Null).await.0, 409);
     let answer = api.ok("POST", &format!("{away}&conflicts=proceed"), Value::Null).await;
     assert_eq!((&answer["version_conflicts"], &answer["failures"]), (&json!(250), &json!([])));
+
+    // Nor to where they would not be found by what they were written with.
+    let mapping = json!({ "settings": { "number_of_shards": 5 } });
+    api.ok("PUT", "/five", mapping).await;
+    let docs: String = (0..20).map(|n| format!("{{\"index\":{{\"_id\":\"{n}\"}}}}\n{{}}\n")).collect();
+    api.text("POST", "/five/_bulk?refresh=true", docs).await;
+    put(&api, "route", json!([{ "set": { "field": "_routing", "value": "r" } }])).await;
+    let path = "/five/_update_by_query?refresh=true&pipeline=route";
+    assert_eq!(api.call("POST", path, Value::Null).await.0, 409);
+    api.ok("POST", "/five/_refresh", Value::Null).await;
+    let answer = api.ok("POST", &format!("{path}&conflicts=proceed"), Value::Null).await;
+    let (updated, conflicts) =
+        (answer["updated"].as_u64().unwrap(), answer["version_conflicts"].as_u64().unwrap());
+    assert!(updated > 0 && conflicts > 0 && updated + conflicts == 20, "{answer}");
+    for n in 0..20 {
+        api.ok("GET", &format!("/five/_doc/{n}"), Value::Null).await;
+    }
 }

@@ -51,8 +51,10 @@ impl LookupPlan {
             if mapper.lookup(input).is_some() {
                 continue;
             }
-            let is_known =
-                input.starts_with('_') || mapper.holder(input).is_some() || mapper.special(input).is_some();
+            let is_known = input.starts_with('_')
+                || mapper.holder(input).is_some()
+                || mapper.constant(input).is_some()
+                || mapper.special(input).is_some();
             if !is_known || input.contains('*') {
                 let reason = format!("No field mapping can be found for the field with name [{input}]");
                 return Err(Problem::bad("query_shard_exception", reason).into());
