@@ -28,6 +28,11 @@ impl<'a> Written<'a> {
         self.numbers.get_or_init(|| numbers(self.raw)).get(&number.to_bits()).copied()
     }
 
+    /// `[1:9] `, where the value at a path starts. Nothing if it is not found.
+    pub fn place(&self, path: &str) -> String {
+        place(self.raw, path).map(|(line, column)| format!("[{line}:{column}] ")).unwrap_or_default()
+    }
+
     /// A value as a word, numbers as they are written if `exact`. `None` for
     /// what cannot be one.
     pub fn word<'v>(&self, value: &'v Value, exact: bool) -> Option<Cow<'v, str>>
@@ -46,6 +51,55 @@ impl<'a> Written<'a> {
     }
 }
 
+/// Where the text of a string ends that starts here, with its quotes.
+fn string_end(bytes: &[u8], start: usize) -> usize {
+    let mut at = start + 1;
+    while at < bytes.len() && bytes[at] != b'"' {
+        at += if bytes[at] == b'\\' { 2 } else { 1 };
+    }
+    (at + 1).min(bytes.len())
+}
+
+/// The line and the column of the first value in a JSON text whose keys,
+/// with dots between them, make this path.
+fn place(raw: &str, path: &str) -> Option<(usize, usize)> {
+    let bytes = raw.as_bytes();
+    // The path of each object or list around, and whether keys come next.
+    let mut around: Vec<(String, bool)> = Vec::new();
+    let mut here = String::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        match bytes[at] {
+            open @ (b'{' | b'[') => around.push((here.clone(), open == b'{')),
+            b'}' | b']' => here = around.pop()?.0,
+            b'"' => {
+                let end = string_end(bytes, at);
+                let next = end + bytes[end..].iter().take_while(|byte| byte.is_ascii_whitespace()).count();
+                if let (Some((parent, true)), Some(b':')) = (around.last(), bytes.get(next)) {
+                    let key: String = serde_json::from_str(&raw[at..end]).ok()?;
+                    here = if parent.is_empty() { key } else { format!("{parent}.{key}") };
+                    let value = next + 1;
+                    let value =
+                        value + bytes[value..].iter().take_while(|byte| byte.is_ascii_whitespace()).count();
+                    if here == path {
+                        let line_start = raw[..value].rfind('\n').map_or(0, |at| at + 1);
+                        let line = raw[..value].matches('\n').count() + 1;
+                        return Some((line, raw[line_start..value].chars().count() + 1));
+                    }
+                    // Nothing in there can have the path.
+                    at = value;
+                    continue;
+                }
+                at = end;
+                continue;
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    None
+}
+
 /// The numbers in a JSON text that are not plain whole ones.
 fn numbers(raw: &str) -> HashMap<u64, &str> {
     let bytes = raw.as_bytes();
@@ -53,13 +107,7 @@ fn numbers(raw: &str) -> HashMap<u64, &str> {
     let mut at = 0;
     while at < bytes.len() {
         match bytes[at] {
-            b'"' => {
-                at += 1;
-                while at < bytes.len() && bytes[at] != b'"' {
-                    at += if bytes[at] == b'\\' { 2 } else { 1 };
-                }
-                at += 1;
-            }
+            b'"' => at = string_end(bytes, at),
             b'-' | b'0'..=b'9' => {
                 let digit = |byte: &u8| matches!(byte, b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E');
                 let end = at + bytes[at..].iter().take_while(|byte| digit(byte)).count();
@@ -81,6 +129,29 @@ fn numbers(raw: &str) -> HashMap<u64, &str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn values_are_found_by_their_path() {
+        let raw =
+            "{\"a\":[{\"x\":{\"b\":1}},{\"b\":2}], \"c.d\":{\"e\\u0066\":\"c:d\",\"é\":\n \"\", \"g\" : 3}}";
+        let places = [
+            ("a", Some((1, 6))),
+            ("a.b", Some((1, 26))),
+            ("a.x.b", Some((1, 17))),
+            ("c.d", Some((1, 37))),
+            ("c.d.ef", Some((1, 48))),
+            ("c.d.é", Some((2, 2))),
+            ("c.d.g", Some((2, 12))),
+            ("b", None),
+            ("c", None),
+        ];
+        for (path, found) in places {
+            assert_eq!(place(raw, path), found, "{path}");
+        }
+        for broken in ["{\"a", "{\"a\\", "}", "{\"a\":", "[\"a\"", "{\"a\"  "] {
+            assert_eq!(place(broken, "b"), None, "{broken}");
+        }
+    }
 
     #[test]
     fn numbers_are_found_outside_of_strings() {

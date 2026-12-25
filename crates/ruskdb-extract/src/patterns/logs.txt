@@ -1,0 +1,332 @@
+# The logs of well-known programs, for both namings. They were written for
+# RuskDB, after the formats that the programs write.
+#
+# `%{SYNTAX:one|other}` has the name of the field in the Elastic Common Schema
+# on the left and the one of old on the right. With nothing on its side, a
+# naming captures nothing there. `%{SYNTAX:name}` is the same for both.
+
+# Parts of the patterns below.
+_DASH -
+_MINUSONE -1
+_FIELD [^;]*
+_COLUMN [^\t]+
+_NAME [^:/\s]+
+_SECONDS [0-5][0-9]
+_HMS [0-9]+:[0-5][0-9]:[0-5][0-9]
+_LOCALTIME %{YEAR}-%{MONTHNUM}-%{MONTHDAY} %{TIME} %{ISO8601_TIMEZONE}
+
+# Logs of Unix.
+TIMESTAMP_YMD [0-9]{4}[/-]%{MONTHNUM2}[/-](?:0[1-9]|[12][0-9]|3[01])[- ]%{TIME}
+SYSLOGBASE2 (?:%{SYSLOGTIMESTAMP:timestamp}|%{TIMESTAMP_ISO8601:timestamp|timestamp8601}) (?:%{SYSLOGFACILITY} )?%{SYSLOGHOST:host.hostname|logsource}(?: %{SYSLOGPROG}:|:|)
+SYSLOGLINE %{SYSLOGBASE2} %{GREEDYDATA:message}
+_PAMSESSION %{WORD:system.auth.pam.module|pam_module}\(%{DATA:system.auth.pam.origin|pam_caller}\): session %{WORD:system.auth.pam.session_state|pam_session_state} for user %{USERNAME:user.name|username}(?: by %{GREEDYDATA:|pam_by})?
+SYSLOGPAMSESSION %{SYSLOGBASE} %{_PAMSESSION:message}
+SYSLOG5424PRINTASCII [!-~]+
+SYSLOG5424PRI <%{NONNEGINT:log.syslog.priority:int|syslog5424_pri}>
+SYSLOG5424SD \[(?:[^\]"]|"(?:\\.|[^"\\])*")*\]
+_SYSLOG5424SDS (?:%{SYSLOG5424SD})+
+SYSLOG5424BASE %{SYSLOG5424PRI}%{NONNEGINT:system.syslog.version|syslog5424_ver} +(?:-|%{TIMESTAMP_ISO8601:timestamp|syslog5424_ts}) +(?:-|%{IPORHOST:host.hostname|syslog5424_host}) +(?:-|%{SYSLOG5424PRINTASCII:process.name|syslog5424_app}) +(?:-|%{POSINT:process.pid:int|syslog5424_proc}) +(?:-|%{SYSLOG5424PRINTASCII:event.code|syslog5424_msgid}) +(?:-|%{_SYSLOG5424SDS:system.syslog.structured_data|syslog5424_sd})
+SYSLOG5424LINE %{SYSLOG5424BASE} +%{GREEDYDATA:message|syslog5424_msg}
+CRON_ACTION [A-Z ]+
+CRONLOG %{SYSLOGBASE} \(%{USER:user.name|user}\) %{CRON_ACTION:system.cron.action|action} \(%{DATA:message}\)
+
+# Web servers and proxies.
+HTTPD_COMMONLOG %{COMMONAPACHELOG}
+HTTPD_COMBINEDLOG %{COMBINEDAPACHELOG}
+HTTPDERROR_DATE %{DAY} %{MONTH} %{MONTHDAY} %{TIME} %{YEAR}
+HTTPD20_ERRORLOG \[%{HTTPDERROR_DATE:timestamp}\] \[%{LOGLEVEL:log.level|loglevel}\] (?:\[client %{IPORHOST:source.address|clientip}\] )?%{GREEDYDATA:message}
+_HTTPD24HEAD \[%{HTTPDERROR_DATE:timestamp}\] \[(?:%{WORD:apache.error.module|module})?:%{LOGLEVEL:log.level|loglevel}\] \[pid %{POSINT:process.pid:int|pid}(?::tid %{INT:process.thread.id:int|tid})?\]
+_HTTPD24CLIENT \[client %{IPORHOST:source.address|clientip}(?::%{POSINT:source.port:int|clientport})?\]
+HTTPD_ERRORLOG %{HTTPD20_ERRORLOG}|%{HTTPD24_ERRORLOG}
+_SQUIDNONE 0+
+SQUID3 %{NUMBER:timestamp}\s+%{NUMBER:squid.request.duration:int|duration} %{IP:source.ip|client_address} %{WORD:event.action|cache_result}/(?:%{_SQUIDNONE:|status_code}|%{NONNEGINT:http.response.status_code:int|status_code}) %{NUMBER:http.response.bytes:int|bytes} %{WORD:http.request.method|request_method} %{NOTSPACE:url.original|url} (?:%{_DASH:|user}|%{NOTSPACE:user.name|user}) %{WORD:squid.hierarchy_code|hierarchy_code}/(?:-|%{IPORHOST:destination.address|server}) (?:%{_DASH:|content_type}|%{NOTSPACE:http.response.mime_type|content_type})
+HAPROXYTIME %{HOUR:|haproxy_hour}:%{MINUTE:|haproxy_minute}:%{_SECONDS:|haproxy_second}
+HAPROXYDATE %{MONTHDAY:|haproxy_monthday}/%{MONTH:|haproxy_month}/%{YEAR:|haproxy_year}:%{HAPROXYTIME:|haproxy_time}\.%{INT:|haproxy_milliseconds}
+_HAPROXYHEADERS [^}]*
+HAPROXYCAPTUREDREQUESTHEADERS %{_HAPROXYHEADERS:haproxy.http.request.captured_headers|captured_request_headers}
+HAPROXYCAPTUREDRESPONSEHEADERS %{_HAPROXYHEADERS:haproxy.http.response.captured_headers|captured_response_headers}
+_HAPROXYHEAD (?:%{SYSLOGTIMESTAMP:timestamp|syslog_timestamp}|%{TIMESTAMP_ISO8601:timestamp|timestamp8601}) %{IPORHOST:host.hostname|syslog_server} %{SYSLOGPROG}:
+_HAPROXYNOSERVER <NOSRV>
+_HAPROXYFROM %{IP:source.address|client_ip}:%{INT:source.port:int|client_port} \[%{HAPROXYDATE:haproxy.request_date|accept_date}\] %{NOTSPACE:haproxy.frontend_name|frontend_name} %{NOTSPACE:haproxy.backend_name|backend_name}/(?:%{_HAPROXYNOSERVER:|server_name}|%{NOTSPACE:haproxy.server_name|server_name})
+_HAPROXYQUEUE (?:%{_MINUSONE:|time_queue}|%{INT:haproxy.total_waiting_time_ms:int|time_queue})/(?:%{_MINUSONE:|time_backend_connect}|%{INT:haproxy.connection_wait_time_ms:int|time_backend_connect})
+_HAPROXYSTATE %{NOTSPACE:haproxy.termination_state|termination_state} %{INT:haproxy.connections.active:int|actconn}/%{INT:haproxy.connections.frontend:int|feconn}/%{INT:haproxy.connections.backend:int|beconn}/%{INT:haproxy.connections.server:int|srvconn}/%{INT:haproxy.connections.retries:int|retries} %{INT:haproxy.server_queue:int|srv_queue}/%{INT:haproxy.backend_queue:int|backend_queue}
+HAPROXYHTTPBASE %{_HAPROXYFROM} (?:%{_MINUSONE:|time_request}|%{INT:haproxy.http.request.time_wait_ms:int|time_request})/%{_HAPROXYQUEUE}/(?:%{_MINUSONE:|time_backend_response}|%{INT:haproxy.http.request.time_wait_without_data_ms:int|time_backend_response})/%{NOTSPACE:haproxy.total_time_ms|time_duration} %{INT:http.response.status_code:int|http_status_code} %{INT:source.bytes:long|bytes_read} (?:%{_DASH:|captured_request_cookie}|%{NOTSPACE:haproxy.http.request.captured_cookie|captured_request_cookie}) (?:%{_DASH:|captured_response_cookie}|%{NOTSPACE:haproxy.http.response.captured_cookie|captured_response_cookie}) %{_HAPROXYSTATE} (?:\{%{HAPROXYCAPTUREDREQUESTHEADERS}\} )?(?:\{%{HAPROXYCAPTUREDRESPONSEHEADERS}\} )?"%{_HAPROXYREQUEST}"?
+HAPROXYHTTP %{_HAPROXYHEAD} %{HAPROXYHTTPBASE}
+HAPROXYTCP %{_HAPROXYHEAD} %{_HAPROXYFROM} %{_HAPROXYQUEUE}/%{NOTSPACE:haproxy.total_time_ms|time_duration} %{INT:source.bytes:long|bytes_read} %{_HAPROXYSTATE}
+
+# Services of Amazon.
+ELB_ACCESS_LOG %{TIMESTAMP_ISO8601:timestamp} %{NOTSPACE:aws.elb.name|elb} %{IP:source.ip|clientip}:%{INT:source.port:int|clientport:int} (?:-|%{IP:aws.elb.backend.ip|backendip}:%{INT:aws.elb.backend.port:int|backendport:int}) (?:%{_MINUSONE:|request_processing_time:float}|%{NUMBER:aws.elb.request_processing_time.sec:float|request_processing_time:float}) (?:%{_MINUSONE:|backend_processing_time:float}|%{NUMBER:aws.elb.backend_processing_time.sec:float|backend_processing_time:float}) (?:%{_MINUSONE:|response_processing_time:float}|%{NUMBER:aws.elb.response_processing_time.sec:float|response_processing_time:float}) (?:-|%{INT:http.response.status_code:int|response:int}) (?:-|%{INT:aws.elb.backend.http.response.status_code:int|backend_response:int}) %{INT:http.request.body.bytes:long|received_bytes:long} %{INT:http.response.body.bytes:long|bytes:long} "(?:%{ELB_REQUEST_LINE}|%{DATA})"(?: "(?:-|%{DATA:user_agent.original|})" (?:-|%{NOTSPACE:tls.cipher|}) (?:-|%{NOTSPACE:aws.elb.ssl_protocol|}))?
+S3_ACCESS_LOG %{WORD:aws.s3access.bucket_owner|owner} %{NOTSPACE:aws.s3access.bucket|bucket} \[%{HTTPDATE:timestamp}\] (?:-|%{IP:client.ip|clientip}) (?:%{_DASH:|requester}|%{NOTSPACE:client.user.id|requester}) %{NOTSPACE:aws.s3access.request_id|request_id} %{NOTSPACE:aws.s3access.operation|operation} (?:%{_DASH:|key}|%{NOTSPACE:aws.s3access.key|key}) (?:-|"(?:%{S3_REQUEST_LINE}|%{DATA})") (?:-|%{INT:http.response.status_code:int|response:int}) (?:-|%{NOTSPACE:aws.s3access.error_code|error_code}) (?:-|%{INT:aws.s3access.bytes_sent:long|bytes:long}) (?:-|%{INT:aws.s3access.object_size:long|object_size:long}) (?:-|%{INT:aws.s3access.total_time:int|request_time_ms:int}) (?:-|%{INT:aws.s3access.turn_around_time:int|turnaround_time_ms:int}) %{_REFERRER} %{_AGENT}(?: (?:-|%{NOTSPACE:aws.s3access.version_id|version_id}))?
+_CLOUDFRONTTIME [0-9]{4}-%{MONTHNUM}-%{MONTHDAY}\t%{TIME}
+CLOUDFRONT_ACCESS_LOG %{_CLOUDFRONTTIME:timestamp}\t%{_COLUMN:aws.cloudfront.x_edge_location|x_edge_location}\t(?:-|%{INT:destination.bytes:long|sc_bytes:long})\t%{IP:source.ip|clientip}\t%{WORD:http.request.method|cs_method}\t%{_COLUMN:url.domain|cs_host}\t%{_COLUMN:url.path|cs_uri_stem}\t(?:0+|%{INT:http.response.status_code:int|sc_status:int})\t(?:%{_DASH:|referrer}|%{_COLUMN:http.request.referrer|referrer})\t(?:%{_DASH:|agent}|%{_COLUMN:user_agent.original|agent})\t(?:%{_DASH:|cs_uri_query}|%{_COLUMN:url.query|cs_uri_query})\t(?:%{_DASH:|cookies}|%{_COLUMN:aws.cloudfront.http.request.cookie|cookies})\t%{_COLUMN:aws.cloudfront.x_edge_result_type|x_edge_result_type}\t%{_COLUMN:aws.cloudfront.x_edge_request_id|x_edge_request_id}\t%{_COLUMN:aws.cloudfront.http.request.host|x_host_header}\t%{_COLUMN:network.protocol|cs_protocol}\t(?:-|%{INT:source.bytes:long|cs_bytes:long})\t%{NUMBER:aws.cloudfront.time_taken:float|time_taken:float}(?:\t(?:%{_DASH:|x_forwarded_for}|%{_COLUMN:network.forwarded_ip|x_forwarded_for})\t(?:%{_DASH:|ssl_protocol}|%{_COLUMN:aws.cloudfront.ssl_protocol|ssl_protocol})\t(?:%{_DASH:|ssl_cipher}|%{_COLUMN:tls.cipher|ssl_cipher})\t%{_COLUMN:aws.cloudfront.x_edge_response_result_type|x_edge_response_result_type})?
+
+# Java.
+JAVACLASS (?:[A-Za-z$_][\w$]*\.)*[A-Za-z$_][\w$]*
+JAVAFILE [\w. $-]+
+JAVAMETHOD <(?:cl)?init>|[A-Za-z$_][\w$]*
+JAVASTACKTRACEPART \s*at %{JAVACLASS:java.log.origin.class.name|class}\.%{JAVAMETHOD:log.origin.function|method}\(%{JAVAFILE:log.origin.file.name|file}(?::%{INT:log.origin.file.line:int|line})?\)
+JAVATHREAD (?:[0-9A-Za-z]+-)+Processor[0-9]+
+JAVALOGMESSAGE .*
+MAVEN_VERSION [0-9]+(?:\.[0-9]+){0,2}(?:[.-](?:RELEASE|SNAPSHOT))?
+
+# Ruby.
+RUUID [0-9a-f]{32}
+_RUBYCLASS [^#\s]+
+RCONTROLLER %{_RUBYCLASS:rails.controller.class|controller}#%{WORD:rails.controller.action|action}
+RAILS3HEAD Started %{WORD:http.request.method|verb} "%{URIPATHPARAM:url.original|request}" for %{IPORHOST:source.address|clientip} at %{_LOCALTIME:timestamp}
+RPROCESSING \s*Processing by %{RCONTROLLER} as %{NOTSPACE:rails.request.format|format}(?:\s*Parameters: \{%{GREEDYDATA:rails.request.params|params}\}\s*)?
+RAILS3PROFILE (?: \((?:Views: %{NUMBER:rails.request.duration.view:float|viewms}ms \| )?ActiveRecord: %{NUMBER:rails.request.duration.active_record:float|activerecordms}ms[^)]*\))?
+RAILS3FOOT Completed %{POSINT:http.response.status_code:int|response}%{DATA} in %{NUMBER:rails.request.duration.total:float|totalms}ms%{RAILS3PROFILE}
+_RAILSREST (?:%{DATA}\n)*
+RAILS3 %{RAILS3HEAD}(?:%{RPROCESSING})?%{_RAILSREST:rails.request.explain.original|context}(?:%{RAILS3FOOT})?
+RUBY_LOGLEVEL DEBUG|INFO|WARN|ERROR|FATAL|ANY
+RUBY_LOGGER [DIWEFA], \[%{TIMESTAMP_ISO8601:timestamp} #%{POSINT:process.pid:int|pid}\] +%{RUBY_LOGLEVEL:log.level|loglevel} +-- +%{DATA:process.name|progname}: %{GREEDYDATA:message}
+MCOLLECTIVE [.DIWEFA], \[%{TIMESTAMP_ISO8601:timestamp} #%{POSINT:process.pid:int|pid}\]\s*%{LOGLEVEL:log.level|event_level}
+MCOLLECTIVEAUDIT %{TIMESTAMP_ISO8601:timestamp}:
+
+# Databases.
+MONGO_WORDDASH \b[\w-]+\b
+MONGO_QUERY \{.*\}
+MONGO_LOG %{SYSLOGTIMESTAMP:timestamp} \[%{WORD:mongodb.component|component}\] %{GREEDYDATA:message}
+MONGO_SLOWQUERY %{WORD:mongodb.profile.op|} %{MONGO_WORDDASH:mongodb.database|database}\.%{MONGO_WORDDASH:mongodb.collection|collection} %{WORD}: %{MONGO_QUERY:mongodb.query.original|query} ntoreturn:%{NONNEGINT:mongodb.profile.ntoreturn:int|ntoreturn} ntoskip:%{NONNEGINT:mongodb.profile.ntoskip:int|ntoskip} nscanned:%{NONNEGINT:mongodb.profile.nscanned:int|nscanned} .*?nreturned:%{NONNEGINT:mongodb.profile.nreturned:int|nreturned}.*? %{INT:mongodb.profile.duration:int|duration}ms
+MONGO3_SEVERITY [A-Z][0-9]?
+MONGO3_COMPONENT [A-Za-z]+|-
+MONGO3_LOG %{TIMESTAMP_ISO8601:timestamp} %{MONGO3_SEVERITY:log.level|severity} +(?:%{_DASH:|component}|%{MONGO3_COMPONENT:mongodb.component|component}) +(?:\[%{DATA:mongodb.context|context}\] )?%{GREEDYDATA:message}
+POSTGRESQL (?:%{TIMESTAMP_ISO8601:timestamp}|%{DATESTAMP:timestamp}) %{TZ:event.timezone|} %{DATA:user.name|user_id} %{GREEDYDATA:postgresql.log.connection_id|connection_id} %{POSINT:process.pid:int|pid}
+REDISTIMESTAMP %{MONTHDAY} %{MONTH} %{TIME}
+REDISLOG \[%{POSINT:process.pid:int|pid}\] %{REDISTIMESTAMP:timestamp} [.*#-]
+REDISMONLOG %{NUMBER:timestamp} (?:\[%{INT:redis.database.id|database} %{IP:client.ip|client}:%{POSINT:client.port:int|port}\] )?"%{DATA:redis.command.name|command}" ?%{GREEDYDATA:redis.command.args|params}
+
+# Bacula.
+BACULA_TIMESTAMP %{MONTHDAY}-%{MONTH}(?:-%{YEAR})? %{HOUR}:%{MINUTE}
+BACULA_HOST %{HOSTNAME}
+BACULA_VOLUME [\w.:-]+
+BACULA_DEVICE [\w.:-]+
+BACULA_DEVICEPATH %{UNIXPATH}
+BACULA_CAPACITY [0-9]{1,3}(?:,[0-9]{3})*
+BACULA_VERSION [0-9]+(?:\.[0-9]+)+
+BACULA_JOB [\w.:-]+
+_BACULAERROR ERR=%{GREEDYDATA:error.message|berror}
+_BACULAVOLUME "%{BACULA_VOLUME:bacula.volume.name|volume}"
+_BACULADEVICE "%{BACULA_DEVICE:bacula.volume.device|device}"
+_BACULAPATH \(%{BACULA_DEVICEPATH:bacula.volume.path|}\)
+_BACULACLIENT %{NOTSPACE:bacula.client.name|client}
+_BACULAADDRESS %{IPORHOST:client.address|}:%{POSINT:client.port:int|}
+_BACULAFATAL Fatal [Ee]rror:
+_BACULASPAN [0-9]+ [a-z]+(?: [0-9]+ [a-z]+)*
+_BACULARATE [0-9.,]+(?: [KMG])?
+BACULA_LOG_MAX_CAPACITY User defined maximum volume capacity %{BACULA_CAPACITY:bacula.volume.max_capacity|} exceeded on device %{_BACULADEVICE} %{_BACULAPATH}\.?
+BACULA_LOG_END_VOLUME End of medium on Volume %{_BACULAVOLUME} Bytes=%{BACULA_CAPACITY:bacula.volume.bytes|} Blocks=%{BACULA_CAPACITY:bacula.volume.blocks|} at %{BACULA_TIMESTAMP:bacula.timestamp|}\.
+BACULA_LOG_NEW_VOLUME Created new Volume %{_BACULAVOLUME}%{DATA} in catalog\.
+BACULA_LOG_NEW_LABEL Labeled new Volume %{_BACULAVOLUME} on (?:file )?device %{_BACULADEVICE} %{_BACULAPATH}\.
+BACULA_LOG_WROTE_LABEL Wrote label to prelabeled Volume %{_BACULAVOLUME} on device "%{BACULA_DEVICE:bacula.volume.device|}" %{_BACULAPATH}
+BACULA_LOG_NEW_MOUNT New volume %{_BACULAVOLUME} mounted on device %{_BACULADEVICE} %{_BACULAPATH} at %{BACULA_TIMESTAMP:bacula.timestamp|}\.
+BACULA_LOG_NOOPEN \s*Cannot open %{DATA}: %{_BACULAERROR}
+BACULA_LOG_NOOPENDIR \s*Could not open directory "?%{DATA:file.path|}"?: %{_BACULAERROR}
+BACULA_LOG_NOSTAT \s*Could not stat %{DATA:file.path|}: %{_BACULAERROR}
+BACULA_LOG_NOJOBS There are no more Jobs associated with Volume %{_BACULAVOLUME}\. Marking it purged\.
+BACULA_LOG_ALL_RECORDS_PRUNED All records pruned from Volume %{_BACULAVOLUME}; marking it "Purged"
+BACULA_LOG_BEGIN_PRUNE_JOBS Begin pruning Jobs older than %{_BACULASPAN}
+BACULA_LOG_BEGIN_PRUNE_FILES Begin pruning Files\.
+BACULA_LOG_PRUNED_JOBS Pruned %{INT} Jobs? for client %{_BACULACLIENT} from catalog\.
+BACULA_LOG_PRUNED_FILES Pruned Files from %{INT} Jobs? for client %{_BACULACLIENT} from catalog\.
+BACULA_LOG_ENDPRUNE End auto prune\.
+BACULA_LOG_STARTJOB Start Backup JobId %{INT}, Job=%{BACULA_JOB:bacula.job.name|job}
+BACULA_LOG_STARTRESTORE Start Restore Job %{BACULA_JOB:bacula.job.name|job}
+BACULA_LOG_USEDEVICE Using Device %{_BACULADEVICE}
+BACULA_LOG_DIFF_FS \s*%{UNIXPATH} is a different filesystem\. Will not descend from / into it\.
+BACULA_LOG_JOBEND Job write elapsed time = %{_HMS:bacula.job.elapsed_time|elapsed}, Transfer rate = %{_BACULARATE} Bytes/second
+BACULA_LOG_NOPRUNE_JOBS No Jobs found to prune\.
+BACULA_LOG_NOPRUNE_FILES No Files found to prune\.
+BACULA_LOG_VOLUME_PREVWRITTEN Volume %{_BACULAVOLUME} previously written, moving to end of data\.
+BACULA_LOG_READYAPPEND Ready to append to end of Volume %{_BACULAVOLUME} size=%{INT:bacula.volume.size:long|}
+BACULA_LOG_CANCELLING Cancelling duplicate JobId=%{INT:bacula.job.other_id|}\.
+BACULA_LOG_MARKCANCEL JobId %{INT:bacula.job.id|}, Job %{BACULA_JOB:bacula.job.name|job} marked to be canceled\.
+BACULA_LOG_CLIENT_RBJ shell command: run Client(?:Run)?BeforeJob "%{DATA:bacula.job.client_run_before_command|runjob}"
+BACULA_LOG_VSS (?:\([^)]*\) )?VSS (?:\([^)]*\)|Writer)(?: %{GREEDYDATA})?
+BACULA_LOG_MAXSTART (?:%{_BACULAFATAL} )?Job canceled because max start delay time exceeded\.
+BACULA_LOG_DUPLICATE %{_BACULAFATAL} JobId %{INT:bacula.job.other_id|duplicate} already running\. Duplicate job not allowed\.
+BACULA_LOG_NOJOBSTAT %{_BACULAFATAL} No Job status returned from FD\.
+BACULA_LOG_FATAL_CONN %{_BACULAFATAL} bsock\.c:%{INT} Unable to connect to Client: %{_BACULACLIENT} on %{_BACULAADDRESS}\. %{_BACULAERROR}
+BACULA_LOG_NO_CONNECT Warning: bsock\.c:%{INT} Could not connect to Client: %{_BACULACLIENT} on %{_BACULAADDRESS}\. %{_BACULAERROR}
+BACULA_LOG_NO_AUTH %{_BACULAFATAL} Unable to authenticate with File daemon(?: at "?%{_BACULAADDRESS}"?)?\. Possible causes:
+BACULA_LOG_NOSUIT No prior or suitable Full backup found in catalog\. Doing FULL backup\.
+BACULA_LOG_NOPRIOR No prior Full backup Job record found\.
+BACULA_LOG_JOB (?:Error: )?Bacula (?:%{BACULA_HOST} )?%{BACULA_VERSION} \([0-9A-Za-z]+\):
+_BACULAMESSAGE %{BACULA_LOG_MAX_CAPACITY}|%{BACULA_LOG_END_VOLUME}|%{BACULA_LOG_NEW_VOLUME}|%{BACULA_LOG_NEW_LABEL}|%{BACULA_LOG_WROTE_LABEL}|%{BACULA_LOG_NEW_MOUNT}|%{BACULA_LOG_NOOPEN}|%{BACULA_LOG_NOOPENDIR}|%{BACULA_LOG_NOSTAT}|%{BACULA_LOG_NOJOBS}|%{BACULA_LOG_ALL_RECORDS_PRUNED}|%{BACULA_LOG_BEGIN_PRUNE_JOBS}|%{BACULA_LOG_BEGIN_PRUNE_FILES}|%{BACULA_LOG_PRUNED_JOBS}|%{BACULA_LOG_PRUNED_FILES}|%{BACULA_LOG_ENDPRUNE}|%{BACULA_LOG_STARTJOB}|%{BACULA_LOG_STARTRESTORE}|%{BACULA_LOG_USEDEVICE}|%{BACULA_LOG_DIFF_FS}|%{BACULA_LOG_JOBEND}|%{BACULA_LOG_NOPRUNE_JOBS}|%{BACULA_LOG_NOPRUNE_FILES}|%{BACULA_LOG_VOLUME_PREVWRITTEN}|%{BACULA_LOG_READYAPPEND}|%{BACULA_LOG_CANCELLING}|%{BACULA_LOG_MARKCANCEL}|%{BACULA_LOG_CLIENT_RBJ}|%{BACULA_LOG_VSS}|%{BACULA_LOG_MAXSTART}|%{BACULA_LOG_DUPLICATE}|%{BACULA_LOG_NOJOBSTAT}|%{BACULA_LOG_FATAL_CONN}|%{BACULA_LOG_NO_CONNECT}|%{BACULA_LOG_NO_AUTH}|%{BACULA_LOG_NOSUIT}|%{BACULA_LOG_NOPRIOR}|%{BACULA_LOG_JOB}
+BACULA_LOGLINE %{BACULA_TIMESTAMP:timestamp|bts} %{BACULA_HOST:host.hostname|hostname}(?: JobId %{INT:bacula.job.id|jobid})?: (?:%{_BACULAMESSAGE})
+
+# Exim.
+EXIM_MSGID [0-9A-Za-z]{6}-(?:[0-9A-Za-z]{11}-[0-9A-Za-z]{4}|[0-9A-Za-z]{6}-[0-9A-Za-z]{2})
+EXIM_FLAGS <=|=>|->|\*>|\*\*|==|<>|>>
+EXIM_DATE %{YEAR:|exim_year}-%{MONTHNUM:|exim_month}-%{MONTHDAY:|exim_day} %{TIME:|exim_time}
+EXIM_PID \[%{POSINT:process.pid:int|pid}\]
+EXIM_QT (?:[0-9]+[ywdhms])+
+EXIM_EXCLUDE_TERMS Message is frozen|(?:Start|End) queue run|Warning: |retry time not reached|no (?:IP address|host name) found for (?:IP address|host)|unexpected disconnection while reading SMTP command|no immediate delivery:|another process is handling this message
+EXIM_REMOTE_HOST H=(?:%{NOTSPACE:source.address|remote_hostname} )?(?:\(%{NOTSPACE:exim.log.remote_address|remote_heloname}\) )?\[%{IP:source.ip|remote_host}\](?::%{POSINT:source.port:int|remote_port})?
+EXIM_INTERFACE I=\[%{IP:destination.ip|exim_interface}\](?::%{POSINT:destination.port:int|exim_interface_port})?
+EXIM_PROTOCOL P=%{NOTSPACE:network.protocol|protocol}
+EXIM_MSG_SIZE S=%{INT:exim.log.message.size:int|exim_msg_size}
+EXIM_HEADER_ID id=%{NOTSPACE:exim.log.header_id|exim_header_id}
+EXIM_UNKNOWN_FIELD [A-Za-z0-9]{1,4}=(?:%{QUOTEDSTRING}|%{NOTSPACE})
+EXIM_NAMED_FIELDS (?: (?:%{EXIM_REMOTE_HOST}|%{EXIM_INTERFACE}|%{EXIM_PROTOCOL}|%{EXIM_MSG_SIZE}|%{EXIM_HEADER_ID}|%{EXIM_SUBJECT}|%{EXIM_UNKNOWN_FIELD}))*
+_EXIMARRIVAL <=
+EXIM_MESSAGE_ARRIVAL %{EXIM_DATE:timestamp} (?:%{EXIM_PID} )?%{EXIM_MSGID:exim.log.message.id|exim_msgid} %{_EXIMARRIVAL:exim.log.flags|exim_flags} %{NOTSPACE:exim.log.sender.email|exim_sender_email}%{EXIM_NAMED_FIELDS}
+EXIM %{EXIM_MESSAGE_ARRIVAL}
+
+# Nagios.
+NAGIOSTIME \[%{NUMBER:timestamp|nagios_epoch}\]
+_NAGIOSHOST %{_FIELD:host.hostname|nagios_hostname}
+_NAGIOSSERVICE %{_FIELD:service.name|nagios_service}
+_NAGIOSSTATE %{_FIELD:service.state|nagios_state}
+_NAGIOSTEXT %{GREEDYDATA:message|nagios_message}
+_NAGIOSCOMMENT %{GREEDYDATA:nagios.log.comment|nagios_comment}
+_NAGIOSNOTIFY %{_FIELD:nagios.log.notification_command|nagios_contact}
+_NAGIOSCURRENT %{_FIELD:nagios.log.state_type|nagios_statetype};%{INT:nagios.log.attempt:int|nagios_statecode}
+_NAGIOSALERT %{_FIELD:nagios.log.state_type|nagios_statelevel};%{INT:nagios.log.attempt:int|nagios_attempt}
+_NAGIOSHANDLER %{_FIELD:nagios.log.state_type|nagios_statelevel};(?:%{INT};)?%{GREEDYDATA:nagios.log.event_handler_name|nagios_event_handler_name}
+NAGIOS_TYPE_CURRENT_SERVICE_STATE CURRENT SERVICE STATE
+NAGIOS_CURRENT_SERVICE_STATE %{NAGIOS_TYPE_CURRENT_SERVICE_STATE:nagios.log.type|nagios_type}: %{_NAGIOSHOST};%{_NAGIOSSERVICE};%{_NAGIOSSTATE};%{_NAGIOSCURRENT};%{_NAGIOSTEXT}
+NAGIOS_TYPE_CURRENT_HOST_STATE CURRENT HOST STATE
+NAGIOS_CURRENT_HOST_STATE %{NAGIOS_TYPE_CURRENT_HOST_STATE:nagios.log.type|nagios_type}: %{_NAGIOSHOST};%{_NAGIOSSTATE};%{_NAGIOSCURRENT};%{_NAGIOSTEXT}
+NAGIOS_TYPE_SERVICE_NOTIFICATION SERVICE NOTIFICATION
+NAGIOS_SERVICE_NOTIFICATION %{NAGIOS_TYPE_SERVICE_NOTIFICATION:nagios.log.type|nagios_type}: %{_FIELD:user.name|nagios_notifyname};%{_NAGIOSHOST};%{_NAGIOSSERVICE};%{_NAGIOSSTATE};%{_NAGIOSNOTIFY};%{_NAGIOSTEXT}
+NAGIOS_TYPE_HOST_NOTIFICATION HOST NOTIFICATION
+NAGIOS_HOST_NOTIFICATION %{NAGIOS_TYPE_HOST_NOTIFICATION:nagios.log.type|nagios_type}: %{_FIELD:user.name|nagios_notifyname};%{_NAGIOSHOST};%{_NAGIOSSTATE};%{_NAGIOSNOTIFY};%{_NAGIOSTEXT}
+NAGIOS_TYPE_SERVICE_ALERT SERVICE ALERT
+NAGIOS_SERVICE_ALERT %{NAGIOS_TYPE_SERVICE_ALERT:nagios.log.type|nagios_type}: %{_NAGIOSHOST};%{_NAGIOSSERVICE};%{_NAGIOSSTATE};%{_NAGIOSALERT};%{_NAGIOSTEXT}
+NAGIOS_TYPE_HOST_ALERT HOST ALERT
+NAGIOS_HOST_ALERT %{NAGIOS_TYPE_HOST_ALERT:nagios.log.type|nagios_type}: %{_NAGIOSHOST};%{_NAGIOSSTATE};%{_NAGIOSALERT};%{_NAGIOSTEXT}
+NAGIOS_TYPE_SERVICE_FLAPPING_ALERT SERVICE FLAPPING ALERT
+NAGIOS_SERVICE_FLAPPING_ALERT %{NAGIOS_TYPE_SERVICE_FLAPPING_ALERT:nagios.log.type|nagios_type}: %{_NAGIOSHOST};%{_NAGIOSSERVICE};%{_NAGIOSSTATE};%{_NAGIOSTEXT}
+NAGIOS_TYPE_HOST_FLAPPING_ALERT HOST FLAPPING ALERT
+NAGIOS_HOST_FLAPPING_ALERT %{NAGIOS_TYPE_HOST_FLAPPING_ALERT:nagios.log.type|nagios_type}: %{_NAGIOSHOST};%{_NAGIOSSTATE};%{_NAGIOSTEXT}
+NAGIOS_TYPE_SERVICE_DOWNTIME_ALERT SERVICE DOWNTIME ALERT
+NAGIOS_SERVICE_DOWNTIME_ALERT %{NAGIOS_TYPE_SERVICE_DOWNTIME_ALERT:nagios.log.type|nagios_type}: %{_NAGIOSHOST};%{_NAGIOSSERVICE};%{_NAGIOSSTATE};%{_NAGIOSCOMMENT}
+NAGIOS_TYPE_HOST_DOWNTIME_ALERT HOST DOWNTIME ALERT
+NAGIOS_HOST_DOWNTIME_ALERT %{NAGIOS_TYPE_HOST_DOWNTIME_ALERT:nagios.log.type|nagios_type}: %{_NAGIOSHOST};%{_NAGIOSSTATE};%{_NAGIOSCOMMENT}
+NAGIOS_TYPE_PASSIVE_SERVICE_CHECK PASSIVE SERVICE CHECK
+NAGIOS_PASSIVE_SERVICE_CHECK %{NAGIOS_TYPE_PASSIVE_SERVICE_CHECK:nagios.log.type|nagios_type}: %{_NAGIOSHOST};%{_NAGIOSSERVICE};%{_NAGIOSSTATE};%{_NAGIOSCOMMENT}
+NAGIOS_TYPE_PASSIVE_HOST_CHECK PASSIVE HOST CHECK
+NAGIOS_PASSIVE_HOST_CHECK %{NAGIOS_TYPE_PASSIVE_HOST_CHECK:nagios.log.type|nagios_type}: %{_NAGIOSHOST};%{_NAGIOSSTATE};%{_NAGIOSCOMMENT}
+NAGIOS_TYPE_SERVICE_EVENT_HANDLER SERVICE EVENT HANDLER
+NAGIOS_SERVICE_EVENT_HANDLER %{NAGIOS_TYPE_SERVICE_EVENT_HANDLER:nagios.log.type|nagios_type}: %{_NAGIOSHOST};%{_NAGIOSSERVICE};%{_NAGIOSSTATE};%{_NAGIOSHANDLER}
+NAGIOS_TYPE_HOST_EVENT_HANDLER HOST EVENT HANDLER
+NAGIOS_HOST_EVENT_HANDLER %{NAGIOS_TYPE_HOST_EVENT_HANDLER:nagios.log.type|nagios_type}: %{_NAGIOSHOST};%{_NAGIOSSTATE};%{_NAGIOSHANDLER}
+NAGIOS_TYPE_TIMEPERIOD_TRANSITION TIMEPERIOD TRANSITION
+NAGIOS_TIMEPERIOD_TRANSITION %{NAGIOS_TYPE_TIMEPERIOD_TRANSITION:nagios.log.type|nagios_type}: %{_NAGIOSSERVICE};%{INT:nagios.log.period_from:int|nagios_unknown1};%{INT:nagios.log.period_to:int|nagios_unknown2}
+NAGIOS_WARNING Warning:%{SPACE}%{_NAGIOSTEXT}
+NAGIOS_TYPE_EXTERNAL_COMMAND EXTERNAL COMMAND
+_NAGIOSCOMMAND %{NAGIOS_TYPE_EXTERNAL_COMMAND:nagios.log.type|nagios_type}:
+NAGIOS_EC_SCHEDULE_SERVICE_DOWNTIME SCHEDULE_SERVICE_DOWNTIME
+NAGIOS_EC_DISABLE_SVC_CHECK DISABLE_SVC_CHECK
+NAGIOS_EC_LINE_DISABLE_SVC_CHECK %{_NAGIOSCOMMAND} %{NAGIOS_EC_DISABLE_SVC_CHECK:nagios.log.command|nagios_command};%{_NAGIOSHOST};%{_NAGIOSSERVICE}
+NAGIOS_EC_DISABLE_HOST_CHECK DISABLE_HOST_CHECK
+NAGIOS_EC_LINE_DISABLE_HOST_CHECK %{_NAGIOSCOMMAND} %{NAGIOS_EC_DISABLE_HOST_CHECK:nagios.log.command|nagios_command};%{_NAGIOSHOST}
+NAGIOS_EC_DISABLE_SVC_NOTIFICATIONS DISABLE_SVC_NOTIFICATIONS
+NAGIOS_EC_LINE_DISABLE_SVC_NOTIFICATIONS %{_NAGIOSCOMMAND} %{NAGIOS_EC_DISABLE_SVC_NOTIFICATIONS:nagios.log.command|nagios_command};%{_NAGIOSHOST};%{_NAGIOSSERVICE}
+NAGIOS_EC_DISABLE_HOST_NOTIFICATIONS DISABLE_HOST_NOTIFICATIONS
+NAGIOS_EC_LINE_DISABLE_HOST_NOTIFICATIONS %{_NAGIOSCOMMAND} %{NAGIOS_EC_DISABLE_HOST_NOTIFICATIONS:nagios.log.command|nagios_command};%{_NAGIOSHOST}
+NAGIOS_EC_DISABLE_HOST_SVC_NOTIFICATIONS DISABLE_HOST_SVC_NOTIFICATIONS
+NAGIOS_EC_LINE_DISABLE_HOST_SVC_NOTIFICATIONS %{_NAGIOSCOMMAND} %{NAGIOS_EC_DISABLE_HOST_SVC_NOTIFICATIONS:nagios.log.command|nagios_command};%{_NAGIOSHOST}
+NAGIOS_EC_ENABLE_SVC_CHECK ENABLE_SVC_CHECK
+NAGIOS_EC_LINE_ENABLE_SVC_CHECK %{_NAGIOSCOMMAND} %{NAGIOS_EC_ENABLE_SVC_CHECK:nagios.log.command|nagios_command};%{_NAGIOSHOST};%{_NAGIOSSERVICE}
+NAGIOS_EC_ENABLE_HOST_CHECK ENABLE_HOST_CHECK
+NAGIOS_EC_LINE_ENABLE_HOST_CHECK %{_NAGIOSCOMMAND} %{NAGIOS_EC_ENABLE_HOST_CHECK:nagios.log.command|nagios_command};%{_NAGIOSHOST}
+NAGIOS_EC_ENABLE_SVC_NOTIFICATIONS ENABLE_SVC_NOTIFICATIONS
+NAGIOS_EC_LINE_ENABLE_SVC_NOTIFICATIONS %{_NAGIOSCOMMAND} %{NAGIOS_EC_ENABLE_SVC_NOTIFICATIONS:nagios.log.command|nagios_command};%{_NAGIOSHOST};%{_NAGIOSSERVICE}
+NAGIOS_EC_ENABLE_HOST_NOTIFICATIONS ENABLE_HOST_NOTIFICATIONS
+NAGIOS_EC_LINE_ENABLE_HOST_NOTIFICATIONS %{_NAGIOSCOMMAND} %{NAGIOS_EC_ENABLE_HOST_NOTIFICATIONS:nagios.log.command|nagios_command};%{_NAGIOSHOST}
+NAGIOS_EC_ENABLE_HOST_SVC_NOTIFICATIONS ENABLE_HOST_SVC_NOTIFICATIONS
+NAGIOS_EC_LINE_ENABLE_HOST_SVC_NOTIFICATIONS %{_NAGIOSCOMMAND} %{NAGIOS_EC_ENABLE_HOST_SVC_NOTIFICATIONS:nagios.log.command|nagios_command};%{_NAGIOSHOST}
+NAGIOS_EC_PROCESS_SERVICE_CHECK_RESULT PROCESS_SERVICE_CHECK_RESULT
+NAGIOS_EC_LINE_PROCESS_SERVICE_CHECK_RESULT %{_NAGIOSCOMMAND} %{NAGIOS_EC_PROCESS_SERVICE_CHECK_RESULT:nagios.log.command|nagios_command};%{_NAGIOSHOST};%{_NAGIOSSERVICE};%{_NAGIOSSTATE};%{GREEDYDATA:nagios.log.check_result|nagios_check_result}
+NAGIOS_EC_PROCESS_HOST_CHECK_RESULT PROCESS_HOST_CHECK_RESULT
+NAGIOS_EC_LINE_PROCESS_HOST_CHECK_RESULT %{_NAGIOSCOMMAND} %{NAGIOS_EC_PROCESS_HOST_CHECK_RESULT:nagios.log.command|nagios_command};%{_NAGIOSHOST};%{_NAGIOSSTATE};%{GREEDYDATA:nagios.log.check_result|nagios_check_result}
+NAGIOS_EC_SCHEDULE_HOST_DOWNTIME SCHEDULE_HOST_DOWNTIME
+NAGIOS_EC_LINE_SCHEDULE_HOST_DOWNTIME %{_NAGIOSCOMMAND} %{NAGIOS_EC_SCHEDULE_HOST_DOWNTIME:nagios.log.command|nagios_command};%{_NAGIOSHOST};%{NUMBER:nagios.log.start_time|nagios_start_time};%{NUMBER:nagios.log.end_time|nagios_end_time};%{INT:nagios.log.fixed|nagios_fixed};%{INT:nagios.log.trigger_id|nagios_trigger_id};%{INT:nagios.log.duration:int|nagios_duration};%{_FIELD:user.name|author};%{GREEDYDATA:nagios.log.comment|comment}
+NAGIOSLOGLINE %{NAGIOSTIME} (?:%{NAGIOS_CURRENT_SERVICE_STATE}|%{NAGIOS_CURRENT_HOST_STATE}|%{NAGIOS_SERVICE_NOTIFICATION}|%{NAGIOS_HOST_NOTIFICATION}|%{NAGIOS_SERVICE_ALERT}|%{NAGIOS_HOST_ALERT}|%{NAGIOS_SERVICE_FLAPPING_ALERT}|%{NAGIOS_HOST_FLAPPING_ALERT}|%{NAGIOS_SERVICE_DOWNTIME_ALERT}|%{NAGIOS_HOST_DOWNTIME_ALERT}|%{NAGIOS_PASSIVE_SERVICE_CHECK}|%{NAGIOS_PASSIVE_HOST_CHECK}|%{NAGIOS_SERVICE_EVENT_HANDLER}|%{NAGIOS_HOST_EVENT_HANDLER}|%{NAGIOS_TIMEPERIOD_TRANSITION}|%{NAGIOS_WARNING}|%{NAGIOS_EC_LINE_DISABLE_SVC_CHECK}|%{NAGIOS_EC_LINE_DISABLE_HOST_CHECK}|%{NAGIOS_EC_LINE_DISABLE_SVC_NOTIFICATIONS}|%{NAGIOS_EC_LINE_DISABLE_HOST_NOTIFICATIONS}|%{NAGIOS_EC_LINE_DISABLE_HOST_SVC_NOTIFICATIONS}|%{NAGIOS_EC_LINE_ENABLE_SVC_CHECK}|%{NAGIOS_EC_LINE_ENABLE_HOST_CHECK}|%{NAGIOS_EC_LINE_ENABLE_SVC_NOTIFICATIONS}|%{NAGIOS_EC_LINE_ENABLE_HOST_NOTIFICATIONS}|%{NAGIOS_EC_LINE_ENABLE_HOST_SVC_NOTIFICATIONS}|%{NAGIOS_EC_LINE_PROCESS_SERVICE_CHECK_RESULT}|%{NAGIOS_EC_LINE_PROCESS_HOST_CHECK_RESULT}|%{NAGIOS_EC_LINE_SCHEDULE_HOST_DOWNTIME})
+
+# Firewalls of Cisco.
+CISCOTIMESTAMP %{MONTH} +%{MONTHDAY}(?: %{YEAR})? %{TIME}
+CISCOTAG [A-Z0-9]+-%{INT}-[A-Z0-9_]+
+CISCO_TAGGED_SYSLOG <%{POSINT:log.syslog.priority:int|syslog_pri}>%{CISCOTIMESTAMP:timestamp}(?: %{SYSLOGHOST:host.hostname|sysloghost})? ?: %%{CISCOTAG:cisco.asa.tag|ciscotag}:
+CISCO_ACTION Built|Teardown|Denied|Deny|denied by ACL|denied|requested|permitted|discarded|est-allowed|Dropping|created|deleted
+CISCO_REASON Duplicate TCP SYN|Failed to locate egress interface|Invalid transport field|No matching connection|DNS Response|DNS Query|(?:\w+\s*)+
+CISCO_DIRECTION [Ii]nbound|[Oo]utbound
+CISCO_INTERVAL first hit|%{INT}-second interval
+CISCO_XLATE_TYPE static|dynamic
+_CISCOUSER [^()]+
+_CISCOLISTUSER [^'\s]+
+_CISCOUNIT \((?:Primary|Secondary)\)
+_CISCOACTION %{CISCO_ACTION:cisco.asa.outcome|action}
+_CISCODIRECTION %{CISCO_DIRECTION:cisco.asa.network.direction|direction}
+_CISCOPROTOCOL (?:protocol )?%{WORD:cisco.asa.network.transport|protocol}
+_CISCOREASON %{CISCO_REASON:event.reason|reason}
+_CISCOICMP \(type %{INT:cisco.asa.icmp_type:int|icmp_type}, code %{INT:cisco.asa.icmp_code:int|icmp_code}\)
+_CISCOFROMIP %{IP:source.ip|src_ip}
+_CISCOTOIP %{IP:destination.ip|dst_ip}
+_CISCOFROM %{_CISCOFROMIP}/%{INT:source.port:int|src_port}
+_CISCOTO %{_CISCOTOIP}/%{INT:destination.port:int|dst_port}
+_CISCOFROMUSER \(%{_CISCOUSER:source.user.name|src_fwuser}\)
+_CISCOTOUSER \(%{_CISCOUSER:destination.user.name|dst_fwuser}\)
+_CISCOFROMIF %{_NAME:observer.ingress.interface.name|src_interface}
+_CISCOTOIF %{_NAME:observer.egress.interface.name|dst_interface}
+_CISCOFROMALL %{_CISCOFROMIF}:(?:%{_CISCOFROMIP}|%{HOSTNAME:source.address|src_ip})(?:/%{INT:source.port:int|src_port})?(?:%{_CISCOFROMUSER})?
+_CISCOTOALL %{_CISCOTOIF}:(?:%{_CISCOTOIP}|%{HOSTNAME:destination.address|dst_ip})(?:/%{INT:destination.port:int|dst_port})?(?:%{_CISCOTOUSER})?
+_CISCOON on interface %{NOTSPACE:observer.egress.interface.name|interface}
+_CISCOUNITIF %{NOTSPACE:network.interface.name|interface_name}
+_CISCOHASH \[%{DATA:|hashcode1}, %{DATA:|hashcode2}\]
+_CISCOINTERVAL first hit|%{INT:cisco.asa.interval:int|}-second interval
+_CISCOHITS hit-cnt %{INT:cisco.asa.hit_count:int|hit_count} %{_CISCOINTERVAL:|interval}
+CISCOFW104001 %{_CISCOUNIT} Switching to ACTIVE - %{GREEDYDATA:event.reason|switch_reason}
+CISCOFW104002 %{_CISCOUNIT} Switching to STANDBY - %{GREEDYDATA:event.reason|switch_reason}
+CISCOFW104003 %{_CISCOUNIT} Switching to FAILED\.
+CISCOFW104004 %{_CISCOUNIT} Switching to OK\.
+CISCOFW105003 %{_CISCOUNIT} Monitoring on [Ii]nterface %{_CISCOUNITIF} waiting
+CISCOFW105004 %{_CISCOUNIT} Monitoring on [Ii]nterface %{_CISCOUNITIF} normal
+CISCOFW105005 %{_CISCOUNIT} Lost Failover communications with mate on [Ii]nterface %{_CISCOUNITIF}
+CISCOFW105008 %{_CISCOUNIT} Testing [Ii]nterface %{_CISCOUNITIF}
+CISCOFW105009 %{_CISCOUNIT} Testing on [Ii]nterface %{_CISCOUNITIF} (?:Passed|Failed)
+CISCOFW106001 %{_CISCODIRECTION} %{_CISCOPROTOCOL} connection %{_CISCOACTION} from %{_CISCOFROM} to %{_CISCOTO} flags %{GREEDYDATA:cisco.asa.tcp_flags|tcp_flags} %{_CISCOON}
+CISCOFW106006_106007_106010 %{_CISCOACTION} %{_CISCODIRECTION} %{_CISCOPROTOCOL} (?:from %{_CISCOFROM} to %{_CISCOTO}|src %{_CISCOFROMALL} dst %{_CISCOTOALL})(?: %{_CISCOON}| due to %{_CISCOREASON})?
+CISCOFW106014 %{_CISCOACTION} %{_CISCODIRECTION} %{_CISCOPROTOCOL} src %{_CISCOFROMALL} dst %{_CISCOTOALL} %{_CISCOICMP}
+CISCOFW106015 %{_CISCOACTION} %{_CISCOPROTOCOL} \(%{DATA:cisco.asa.rule_name|policy_id}\) from %{_CISCOFROM} to %{_CISCOTO} flags %{GREEDYDATA:cisco.asa.tcp_flags|tcp_flags} %{_CISCOON}
+CISCOFW106021 %{_CISCOACTION} %{_CISCOPROTOCOL} reverse path check from %{_CISCOFROMIP} to %{_CISCOTOIP} %{_CISCOON}
+CISCOFW106023 %{_CISCOACTION} %{_CISCOPROTOCOL} src %{_CISCOFROMALL} dst %{_CISCOTOALL}(?: %{_CISCOICMP})? by access-group (?:"%{DATA:cisco.asa.rule_name|policy_id}"|%{NOTSPACE:cisco.asa.rule_name|policy_id})(?: %{_CISCOHASH})?
+CISCOFW106100 access-list %{NOTSPACE:cisco.asa.rule_name|policy_id} %{_CISCOACTION} %{_CISCOPROTOCOL}(?: for user '?%{_CISCOLISTUSER:source.user.name|src_fwuser}'?)? %{_CISCOFROMIF}/%{_CISCOFROMIP}\(%{INT:source.port:int|src_port}\)(?:%{_CISCOFROMUSER})? -> %{_CISCOTOIF}/%{_CISCOTOIP}\(%{INT:destination.port:int|dst_port}\)(?:%{_CISCOTOUSER})? %{_CISCOHITS} %{_CISCOHASH}
+CISCOFW106100_2_3 %{CISCOFW106100}
+CISCOFW110002 %{_CISCOREASON} for %{_CISCOPROTOCOL} from %{_CISCOFROMALL} to %{_CISCOTO}
+CISCOFW302010 %{INT:cisco.asa.connections.in_use:int|connection_count} in use, %{INT:cisco.asa.connections.most_used:int|connection_count_max} most used
+CISCOFW302013_302014_302015_302016 %{_CISCOACTION}(?: %{_CISCODIRECTION})? %{_CISCOPROTOCOL} connection %{INT:cisco.asa.connection_id|connection_id} for %{_CISCOFROMALL}(?: \(%{IP:source.nat.ip|src_mapped_ip}/%{INT:source.nat.port:int|src_mapped_port}\)(?:%{_CISCOFROMUSER})?)? to %{_CISCOTOALL}(?: \(%{IP:destination.nat.ip|dst_mapped_ip}/%{INT:destination.nat.port:int|dst_mapped_port}\)(?:%{_CISCOTOUSER})?)?(?: duration %{_HMS:cisco.asa.duration|duration} bytes %{INT:network.bytes:long|bytes})?(?: %{_CISCOREASON})?(?: ?\(%{_CISCOUSER}\))?
+CISCOFW302020_302021 %{_CISCOACTION}(?: %{_CISCODIRECTION})? %{_CISCOPROTOCOL} connection for faddr %{_CISCOTOIP}/%{INT:cisco.asa.icmp_seq:int|icmp_seq_num}(?:\(%{_CISCOUSER:destination.user.name|fwuser}\))? gaddr %{IP:source.nat.ip|src_xlated_ip}/%{INT:cisco.asa.icmp_type:int|icmp_code_xlated} laddr %{_CISCOFROMIP}/%{INT:|icmp_code}(?: \(%{_CISCOUSER:source.user.name|user}\))?
+CISCOFW305011 %{_CISCOACTION} %{CISCO_XLATE_TYPE:|xlate_type} %{_CISCOPROTOCOL} translation from %{_CISCOFROMALL} to %{_NAME:observer.egress.interface.name|src_xlated_interface}:%{IP:destination.ip|src_xlated_ip}(?:/%{INT:destination.port:int|src_xlated_port})?
+CISCOFW313001_313004_313008 %{_CISCOACTION} %{_CISCOPROTOCOL} type=%{INT:cisco.asa.icmp_type:int|icmp_type}, code=%{INT:cisco.asa.icmp_code:int|icmp_code} from %{_CISCOFROMIP} %{_CISCOON}
+CISCOFW313005 %{_CISCOREASON} for %{_CISCOPROTOCOL} error message: %{WORD:|err_protocol} src %{_NAME:observer.ingress.interface.name|err_src_interface}:%{IP:source.ip|err_src_ip}(?:\(%{_CISCOUSER:source.user.name|err_src_fwuser}\))? dst %{_NAME:observer.egress.interface.name|err_dst_interface}:%{IP:destination.ip|err_dst_ip}(?:\(%{_CISCOUSER:destination.user.name|err_dst_fwuser}\))? \(type %{INT:cisco.asa.icmp_type:int|err_icmp_type}, code %{INT:cisco.asa.icmp_code:int|err_icmp_code}\) on %{NOTSPACE:|interface} interface\. +Original IP payload: %{WORD:cisco.asa.original_ip_payload.network.transport|protocol} src %{IP:cisco.asa.original_ip_payload.source.ip|orig_src_ip}/%{INT:cisco.asa.original_ip_payload.source.port:int|orig_src_port}(?:\(%{_CISCOUSER:cisco.asa.original_ip_payload.source.user.name|orig_src_fwuser}\))? dst %{IP:cisco.asa.original_ip_payload.destination.ip|orig_dst_ip}/%{INT:cisco.asa.original_ip_payload.destination.port:int|orig_dst_port}(?:\(%{_CISCOUSER:cisco.asa.original_ip_payload.destination.user.name|orig_dst_fwuser}\))?
+CISCOFW304001 %{_CISCOFROMIP}(?:%{_CISCOFROMUSER})? Accessed URL %{_CISCOTOIP}:%{GREEDYDATA:url.original|dst_url}
+CISCOFW321001 Resource '%{DATA:cisco.asa.resource.name|resource_name}' limit of %{POSINT:cisco.asa.resource.limit:int|resource_limit} reached(?: for system)?
+CISCOFW402117 %{WORD:cisco.asa.network.type|protocol}: Received a non-IPSec packet \(protocol= ?%{WORD:cisco.asa.network.transport|orig_protocol}\) from %{_CISCOFROMIP} to %{_CISCOTOIP}\.?
+CISCOFW402119 %{WORD:cisco.asa.network.type|protocol}: Received an %{WORD:cisco.asa.ipsec.protocol|orig_protocol} packet \(SPI= ?%{DATA:cisco.asa.ipsec.spi|spi}, sequence number= ?%{DATA:cisco.asa.ipsec.seq_num|seq_num}\) from %{_CISCOFROMIP} \(user= ?%{DATA:source.user.name|user}\) to %{_CISCOTOIP} that failed anti-replay checking\.?
+CISCOFW419001 %{_CISCOACTION} %{_CISCOPROTOCOL} packet from %{_CISCOFROMALL} to %{_CISCOTOALL}, reason: %{GREEDYDATA:event.reason|reason}
+CISCOFW419002 %{_CISCOREASON} from %{_CISCOFROMALL} to %{_CISCOTOALL} with different initial sequence number
+CISCOFW500004 %{_CISCOREASON} for protocol=%{WORD:cisco.asa.network.transport|protocol}, from %{_CISCOFROM} to %{_CISCOTO}
+CISCOFW602303_602304 %{WORD:cisco.asa.network.type|protocol}: An %{_CISCODIRECTION} %{DATA:cisco.asa.ipsec.tunnel_type|tunnel_type} SA \(SPI= ?%{DATA:cisco.asa.ipsec.spi|spi}\) between %{_CISCOFROMIP} and %{_CISCOTOIP} \(user= ?%{DATA:source.user.name|user}\) has been %{_CISCOACTION}
+CISCOFW710001_710002_710003_710005_710006 %{WORD:cisco.asa.network.transport|protocol} (?:request|access) %{_CISCOACTION} from %{_CISCOFROM} to %{_CISCOTOIF}:%{_CISCOTO}
+CISCOFW713172 Group = %{DATA:cisco.asa.source.group|group}, IP = %{_CISCOFROMIP}, Automatic NAT Detection Status:\s+Remote end\s+%{DATA:@metadata.cisco.asa.remote_nat|is_remote_natted}\s+behind a NAT device\s+This\s+end\s+%{DATA:@metadata.cisco.asa.local_nat|is_local_natted}\s+behind a NAT device
+CISCOFW733100 \[\s*%{DATA:cisco.asa.burst.object|drop_type}\] drop %{DATA:cisco.asa.burst.id|drop_rate_id} exceeded\. Current burst rate is %{INT:cisco.asa.burst.current_rate:int|drop_rate_current_burst} per second, max configured rate is %{INT:cisco.asa.burst.configured_rate:int|drop_rate_max_burst}; Current average rate is %{INT:cisco.asa.burst.avg_rate:int|drop_rate_current_avg} per second, max configured rate is %{INT:cisco.asa.burst.configured_avg_rate:int|drop_rate_max_avg}; Cumulative total count is %{INT:cisco.asa.burst.cumulative_count:int|drop_total_count}
+
+# Other firewalls.
+_NETSCREENTIME "%{DATA:netscreen.session.start_time|}"
+NETSCREENSESSIONLOG %{SYSLOGTIMESTAMP:timestamp|date} %{IPORHOST:observer.hostname|device} %{NOTSPACE:observer.name|}: %{WORD:observer.product|} device_id=%{WORD:netscreen.device_id|device_id} +(?:\[Root\])?system-notification-%{NONNEGINT:event.code|}\(%{WORD:netscreen.session.type|}\): start_time=%{_NETSCREENTIME:|start_time} duration=%{INT:netscreen.session.duration:int|duration} policy_id=%{INT:netscreen.policy_id|policy_id} service=%{DATA:netscreen.service|service} proto=%{INT:netscreen.protocol_number:int|proto} src zone=%{WORD:observer.ingress.zone|src_zone} dst zone=%{WORD:observer.egress.zone|dst_zone} action=%{WORD:event.action|action} sent=%{INT:source.bytes:long|sent} rcvd=%{INT:destination.bytes:long|rcvd} src=%{IPORHOST:source.address|src_ip} dst=%{IPORHOST:destination.address|dst_ip}(?: src_port=%{INT:source.port:int|src_port} dst_port=%{INT:destination.port:int|dst_port})?(?: src-xlated ip=%{IP:source.nat.ip|src_xlated_ip} port=%{INT:source.nat.port:int|src_xlated_port} dst-xlated ip=%{IP:destination.nat.ip|dst_xlated_ip} port=%{INT:destination.nat.port:int|dst_xlated_port})? session_id=%{INT:netscreen.session.id|session_id} reason=%{GREEDYDATA:netscreen.session.reason|reason}
+RT_FLOW_EVENT RT_FLOW_SESSION_(?:CREATE|CLOSE|DENY)
+_FLOWEVENT %{RT_FLOW_EVENT:juniper.srx.tag|event}
+_FLOWNONE None
+_FLOWENDS %{IP:source.ip|src-ip}/%{INT:source.port:int|src-port}->%{IP:destination.ip|dst-ip}/%{INT:destination.port:int|dst-port} %{DATA:juniper.srx.service_name|service}
+_FLOWNAT %{IP:source.nat.ip|nat-src-ip}/%{INT:source.nat.port:int|nat-src-port}->%{IP:destination.nat.ip|nat-dst-ip}/%{INT:destination.nat.port:int|nat-dst-port} (?:%{_FLOWNONE:|src-nat-rule-name}|%{NOTSPACE:juniper.srx.src_nat_rule_name|src-nat-rule-name}) (?:%{_FLOWNONE:|dst-nat-rule-name}|%{NOTSPACE:juniper.srx.dst_nat_rule_name|dst-nat-rule-name})
+_FLOWRULE %{NOTSPACE:rule.name|policy-name} %{NOTSPACE:observer.ingress.zone|from-zone} %{NOTSPACE:observer.egress.zone|to-zone}
+_FLOWSESSION %{INT:network.iana_number|protocol-id} %{_FLOWRULE} %{INT:juniper.srx.session_id|session-id}
+RT_FLOW1 %{_FLOWEVENT}: %{GREEDYDATA:juniper.srx.reason|close-reason}: %{_FLOWENDS} %{_FLOWNAT} %{_FLOWSESSION} [0-9]+\(%{INT:source.bytes:long|sent}\) [0-9]+\(%{INT:destination.bytes:long|received}\) %{INT:juniper.srx.elapsed_time:int|elapsed-time}(?: .*)?
+RT_FLOW2 %{_FLOWEVENT}: session created %{_FLOWENDS} %{_FLOWNAT} %{_FLOWSESSION}(?: .*)?
+RT_FLOW3 %{_FLOWEVENT}: session denied %{_FLOWENDS} %{INT:network.iana_number|protocol-id}\([0-9]+\) %{_FLOWRULE}(?: .*)?
+_KERNELTIME (?: \[ *[0-9.]+\])?
+_SHOREWALLHEAD %{SYSLOGTIMESTAMP:timestamp} %{IPORHOST:observer.hostname|nf_host} kernel:%{_KERNELTIME} Shorewall:(?:%{_NAME:shorewall.firewall.type|nf_action1})?:(?:%{_NAME:shorewall.firewall.action|nf_action2})?:

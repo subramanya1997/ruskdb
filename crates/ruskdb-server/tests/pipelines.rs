@@ -263,3 +263,110 @@ async fn pipelines_decide_whether_and_where_a_document_is_written() {
     assert_eq!((&again["updated"], &again["failures"]), (&json!(2), &json!([])));
     assert_eq!(api.ok("GET", DOC, Value::Null).await["_source"]["copied"], true);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pipelines_can_send_documents_to_other_indexes() {
+    let api = Api::new();
+    const START: &str = "/logs-start-default/_doc/1";
+    let marks = |name: &str| json!({ "append": { "field": "ran", "value": name } });
+    let route = json!([
+        { "pipeline": { "name": "inner", "if": "ctx.how == 'inner'" } },
+        marks("route"),
+        { "terminate": { "if": "ctx.how == 'end'" } },
+        { "reroute": { "destination": "logs-start-default", "if": "ctx.how == 'back'" } },
+        { "reroute": { "dataset": ["{{app}}", "none"], "tag": "t" } },
+        marks("never"),
+    ]);
+    put(&api, "route", route).await;
+    // Ends itself, or everything if the document is for another index.
+    let inner = json!([
+        { "terminate": { "if": "ctx.stop != null" } },
+        { "reroute": { "destination": "there" } },
+        marks("never"),
+    ]);
+    put(&api, "inner", inner).await;
+    put(&api, "arrival", json!([marks("arrival")])).await;
+    let settings = |pipeline: &str| json!({ "settings": { "default_pipeline": pipeline } });
+    api.ok("PUT", "/logs-start-default", settings("route")).await;
+    for index in ["there", "logs-my_app-default", "logs-none-default"] {
+        api.ok("PUT", &format!("/{index}"), settings("arrival")).await;
+    }
+    for (doc, index, ran) in [
+        (json!({ "how": "end" }), "logs-start-default", json!(["route"])),
+        (json!({ "how": "inner" }), "there", json!(["arrival"])),
+        (json!({ "how": "inner", "stop": 1 }), "logs-none-default", json!(["route", "arrival"])),
+        (json!({ "how": "", "app": "My-App" }), "logs-my_app-default", json!(["route", "arrival"])),
+    ] {
+        let (_, written) = api.call("PUT", START, doc.clone()).await;
+        assert_eq!(written["_index"], index, "{doc} {written}");
+        let kept = api.ok("GET", &format!("/{index}/_doc/1"), Value::Null).await;
+        assert_eq!(kept["_source"]["ran"], ran, "{doc}");
+    }
+    let to_itself = api.ok("PUT", START, json!({ "how": "back" })).await;
+    assert_eq!(to_itself["_index"], "logs-start-default");
+    let source = api.ok("GET", "/logs-my_app-default/_doc/1", Value::Null).await["_source"].take();
+    let stream = json!({ "type": "logs", "dataset": "my_app", "namespace": "default" });
+    assert_eq!(source["data_stream"], stream);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn writes_can_be_rehearsed() {
+    let api = Api::new();
+    put(&api, "usual", json!([{ "set": { "field": "usual", "value": 1 } }])).await;
+    put(&api, "last", json!([{ "drop": { "if": "ctx.drop != null" } }])).await;
+    let settings = json!({ "default_pipeline": "usual", "final_pipeline": "last" });
+    let mapping = json!({ "properties": { "usual": { "type": "long" }, "word": { "type": "keyword", "ignore_above": 2 } } });
+    api.ok("PUT", "/logs", json!({ "settings": settings, "mappings": mapping })).await;
+    let strict = json!({ "settings": { "default_pipeline": "usual" }, "mappings": { "dynamic": "strict" } });
+    let template = json!({ "index_patterns": ["new-*"], "template": strict });
+    api.ok("PUT", "/_index_template/new", template).await;
+
+    let docs = json!([
+        { "_index": "logs", "_id": "1", "_source": { "word": "abc", "new": 1 } },
+        { "_id": "2", "_source": { "drop": 1 } },
+        { "_index": "new-1", "_id": "3", "_source": { "a": { "b": 1 } } },
+        { "_index": "other", "_source": {} },
+    ]);
+    let rehearse = async |mut body: Value| {
+        body["docs"] = docs.clone();
+        let answer = api.ok("POST", "/_ingest/logs/_simulate", body).await;
+        answer["docs"].as_array().unwrap().iter().map(|doc| doc["doc"].clone()).collect::<Vec<_>>()
+    };
+    let as_it_is = rehearse(json!({})).await;
+    let expected = json!({
+        "_id": "1", "_index": "logs", "_version": -3, "_source": { "word": "abc", "new": 1, "usual": 1 },
+        "executed_pipelines": ["usual", "last"], "ignored_fields": [{ "field": "word" }],
+        "effective_mapping": { "_doc": mapping },
+    });
+    assert_eq!(as_it_is[0], expected);
+    assert_eq!((&as_it_is[1]["_index"], &as_it_is[1]["result"]), (&json!("logs"), &json!("noop")));
+    let why = "[1:6] mapping set to strict, dynamic introduction of [a] within [_doc] is not allowed";
+    assert_eq!(as_it_is[2]["error"]["reason"], why);
+    assert_eq!(as_it_is[2]["executed_pipelines"], json!(["usual"]));
+    let expected = json!({
+        "_id": "<n/a>", "_index": "other", "_version": -3, "_source": {}, "executed_pipelines": [],
+        "effective_mapping": {},
+    });
+    assert_eq!(as_it_is[3], expected);
+
+    let other_pipeline =
+        json!({ "usual": { "processors": [{ "remove": { "field": "a", "ignore_missing": true } }] } });
+    let changed = rehearse(json!({ "pipeline_substitutions": other_pipeline })).await;
+    assert_eq!((&changed[2]["error"], &changed[2]["_source"]), (&Value::Null, &json!({})));
+    let words = json!({ "properties": { "new": { "type": "ip" } } });
+    let changed = rehearse(json!({ "mapping_addition": words })).await;
+    assert_eq!(changed[0]["error"]["type"], "document_parsing_exception");
+    let open = json!({ "new": { "index_patterns": ["new-*", "logs"], "template": {} } });
+    let changed = rehearse(json!({ "index_template_substitutions": open })).await;
+    // Now all of them are as if they were new.
+    for doc in &changed[..3] {
+        assert_eq!((&doc["error"], &doc["executed_pipelines"]), (&Value::Null, &json!([])), "{doc}");
+    }
+
+    // None of that has been written.
+    assert_eq!(api.ok("GET", "/logs/_count", Value::Null).await["count"], 0);
+    assert_eq!(api.call("GET", "/new-1", Value::Null).await.0, 404);
+    let (status, answer) =
+        api.call("POST", "/_ingest/_simulate", json!({ "docs": [{ "_source": {} }] })).await;
+    assert_eq!((status, reason(&answer)), (400, "Validation Failed: 1: index is missing;"));
+}

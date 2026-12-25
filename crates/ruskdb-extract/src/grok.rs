@@ -1,6 +1,7 @@
 //! Grok: named regular expressions, put together from a dictionary, as in
 //! `%{IP:client} %{WORD:verb}`.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
@@ -18,7 +19,7 @@ pub enum Naming {
     Ecs,
 }
 
-type Dictionary = BTreeMap<&'static str, &'static str>;
+type Dictionary = BTreeMap<&'static str, Cow<'static, str>>;
 
 /// The patterns everybody can use, by their usual names. Their expressions
 /// were written for RuskDB, for a matcher that takes linear time and so does
@@ -26,19 +27,45 @@ type Dictionary = BTreeMap<&'static str, &'static str>;
 /// than those of others. A name that begins with `_` is only for the
 /// patterns themselves.
 pub fn dictionary(naming: Naming) -> &'static Dictionary {
-    fn read(parts: [&'static str; 2]) -> Dictionary {
-        let lines = parts.into_iter().flat_map(str::lines);
+    fn read(naming: Naming, own: &'static str) -> Dictionary {
+        const SHARED: [&str; 2] = [include_str!("patterns/common.txt"), include_str!("patterns/logs.txt")];
+        let lines = SHARED.into_iter().chain([own]).flat_map(str::lines);
         let lines = lines.filter(|line| !line.is_empty() && !line.starts_with('#'));
-        lines.filter_map(|line| line.split_once(' ')).collect()
+        let named = lines.filter_map(|line| line.split_once(' '));
+        named.map(|(name, pattern)| (name, half(pattern, naming))).collect()
     }
-    const COMMON: &str = include_str!("patterns/common.txt");
     static LEGACY: LazyLock<Dictionary> =
-        LazyLock::new(|| read([COMMON, include_str!("patterns/legacy.txt")]));
-    static ECS: LazyLock<Dictionary> = LazyLock::new(|| read([COMMON, include_str!("patterns/ecs.txt")]));
+        LazyLock::new(|| read(Naming::Legacy, include_str!("patterns/legacy.txt")));
+    static ECS: LazyLock<Dictionary> = LazyLock::new(|| read(Naming::Ecs, include_str!("patterns/ecs.txt")));
     match naming {
         Naming::Legacy => &LEGACY,
         Naming::Ecs => &ECS,
     }
+}
+
+/// Of `%{SYNTAX:one|other}`, what one of the namings has.
+fn half(pattern: &'static str, naming: Naming) -> Cow<'static, str> {
+    if !pattern.contains("%{") {
+        return Cow::Borrowed(pattern);
+    }
+    let mut out = String::with_capacity(pattern.len());
+    let mut rest = pattern;
+    while let Some((before, (inner, next))) =
+        rest.split_once("%{").and_then(|(before, rest)| Some((before, rest.split_once('}')?)))
+    {
+        let (syntax, field) = match inner.split_once('|') {
+            None => (inner, ""),
+            Some((ecs, legacy)) => {
+                let (syntax, ecs) = ecs.split_once(':').unwrap_or((ecs, ""));
+                (syntax, if naming == Naming::Ecs { ecs } else { legacy })
+            }
+        };
+        let colon = if field.is_empty() { "" } else { ":" };
+        out.push_str(&format!("{before}%{{{syntax}{colon}{field}}}"));
+        rest = next;
+    }
+    out.push_str(rest);
+    Cow::Owned(out)
 }
 
 /// What a captured text becomes.
@@ -193,7 +220,7 @@ struct Book<'a> {
 
 impl Book<'_> {
     fn find(&self, name: &str) -> Option<&str> {
-        self.own.get(name).map(String::as_str).or_else(|| self.known.get(name).copied())
+        self.own.get(name).map(String::as_str).or_else(|| self.known.get(name).map(|pattern| &**pattern))
     }
 
     /// Fails if a pattern leads back to itself, or to one there is not.

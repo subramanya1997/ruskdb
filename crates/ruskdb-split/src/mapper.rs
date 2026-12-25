@@ -817,6 +817,12 @@ impl DocMapper {
         doc.get_all(self.source).nth(1).and_then(|value| value.as_str())
     }
 
+    /// The fields that a document has values for of which nothing is indexed.
+    pub fn ignored(&self, doc: &TantivyDocument) -> Vec<String> {
+        let Some(system) = &self.system else { return Vec::new() };
+        doc.get_all(system.ignored).filter_map(|name| name.as_str().map(str::to_string)).collect()
+    }
+
     /// `None` for an index from before they were kept.
     pub fn system_fields(&self) -> Option<SystemFields> {
         self.system

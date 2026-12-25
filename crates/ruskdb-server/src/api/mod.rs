@@ -36,6 +36,7 @@ mod setting_rules;
 pub(crate) mod settings;
 mod shape;
 mod shards;
+mod simulate;
 mod stats;
 mod tasks;
 mod templates;
@@ -322,6 +323,8 @@ fn about_pipelines() -> Router<Node> {
         .route("/_ingest/pipeline/_simulate", get(ingest::simulate).post(ingest::simulate))
         .route("/_ingest/pipeline/{id}/_simulate", get(ingest::simulate_known).post(ingest::simulate_known))
         .route("/_ingest/processor/grok", get(ingest::grok))
+        .route("/_ingest/_simulate", get(simulate::simulate).post(simulate::simulate))
+        .route("/_ingest/{index}/_simulate", get(simulate::simulate_into).post(simulate::simulate_into))
         .route("/_info/{targets}", get(nodes::totals))
 }
 

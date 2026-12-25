@@ -11,3 +11,84 @@ SYSLOGBASE %{SYSLOGTIMESTAMP:timestamp} (?:%{SYSLOGFACILITY} )?%{SYSLOGHOST:host
 # Web servers.
 COMMONAPACHELOG %{IPORHOST:source.address} (?:-|%{HTTPDUSER:apache.access.user.identity}) (?:-|%{HTTPDUSER:user.name}) \[%{HTTPDATE:timestamp}\] "(?:%{WORD:http.request.method} %{NOTSPACE:url.original}(?: HTTP/%{NUMBER:http.version})?|%{DATA})" (?:-|%{INT:http.response.status_code:int}) (?:-|%{INT:http.response.body.bytes:int})
 COMBINEDAPACHELOG %{COMMONAPACHELOG} "(?:-|%{DATA:http.request.referrer})" "(?:-|%{DATA:user_agent.original})"
+_HAPROXYREQUEST <BADREQ>|%{WORD:http.request.method} %{_HAPROXYTARGET:url.original}(?: HTTP/%{NUMBER:http.version})?
+_HAPROXYTARGET %{HAPROXYURI}|[^\s"]+
+HAPROXYHTTPREQUESTLINE %{_HAPROXYREQUEST}
+HAPROXYURI (?:%{URIPROTO:url.scheme}://(?:%{USER:url.username}(?::[^@/\s]*)?@)?(?:%{IPORHOST:url.domain}(?::%{POSINT:url.port:int})?)?)?(?:%{URIPATH:url.path}(?:\?%{URIQUERY:url.query})?)?
+HTTPD24_ERRORLOG %{_HTTPD24HEAD}(?: %{_HTTPD24CLIENT})?(?: %{DATA:error.code}:)? %{GREEDYDATA:message}
+SQUID3_STATUS 0+|%{POSINT:http.response.status_code:int}
+
+# Services of Amazon.
+_REFERRER "(?:-|%{DATA:http.request.referrer})"
+_AGENT "(?:-|%{DATA:user_agent.original})"
+S3_REQUEST_LINE %{WORD:http.request.method} %{NOTSPACE:url.original}(?: HTTP/%{NUMBER:http.version})?
+ELB_REQUEST_LINE %{WORD:http.request.method} %{ELB_URI:url.original}(?: HTTP/%{NUMBER:http.version})?
+ELB_URIHOST %{IPORHOST:url.domain}(?::%{POSINT:url.port:int})?
+URIQUERY [A-Za-z0-9$.+!*'|(){},~@#%&/=:;_?\-\[\]<>]*
+ELB_URIPATHQUERY %{URIPATH:url.path}(?:\?%{URIQUERY:url.query})?
+ELB_URIPATHPARAM %{ELB_URIPATHQUERY}
+ELB_URI %{URIPROTO:url.scheme}://(?:%{USER:url.username}(?::[^@/\s]*)?@)?(?:%{ELB_URIHOST})?(?:%{ELB_URIPATHQUERY})?
+ELB_V1_HTTP_LOG %{ELB_ACCESS_LOG}
+
+# Java.
+CATALINA7_DATESTAMP %{MONTH} %{MONTHDAY}, %{YEAR} %{TIME} [AP]M
+CATALINA8_DATESTAMP %{MONTHDAY}-%{MONTH}-%{YEAR} %{TIME}
+CATALINA_DATESTAMP %{CATALINA8_DATESTAMP}|%{CATALINA7_DATESTAMP}
+TOMCATLEGACY_DATESTAMP %{_LOCALTIME}
+TOMCAT_DATESTAMP %{CATALINA8_DATESTAMP}|%{CATALINA7_DATESTAMP}|%{TOMCATLEGACY_DATESTAMP}
+CATALINA7_LOG %{CATALINA7_DATESTAMP:timestamp} %{JAVACLASS:java.log.origin.class.name}(?: %{JAVAMETHOD:log.origin.function})?\s*%{LOGLEVEL:log.level}: %{JAVALOGMESSAGE:message}
+CATALINA8_LOG %{CATALINA8_DATESTAMP:timestamp} %{LOGLEVEL:log.level} \[%{DATA:java.log.origin.thread.name}\] %{JAVACLASS:java.log.origin.class.name}\.%{JAVAMETHOD:log.origin.function} %{JAVALOGMESSAGE:message}
+CATALINALOG %{CATALINA8_LOG}|%{CATALINA7_LOG}
+TOMCAT7_LOG %{CATALINA7_LOG}
+TOMCAT8_LOG %{CATALINA8_LOG}
+TOMCATLEGACY_LOG %{TOMCATLEGACY_DATESTAMP:timestamp} \| %{LOGLEVEL:log.level} \| %{JAVACLASS:java.log.origin.class.name} - %{JAVALOGMESSAGE:message}
+TOMCATLOG %{TOMCAT8_LOG}|%{TOMCAT7_LOG}|%{TOMCATLEGACY_LOG}
+
+# Other programs.
+BACULA_LOG %{BACULA_LOGLINE}
+EXIM_QUOTED_CONTENT (?:\\.|[^\\"])*
+EXIM_SUBJECT T="%{EXIM_QUOTED_CONTENT:exim.log.message.subject}"
+BIND9_TIMESTAMP %{MONTHDAY}-%{MONTH}-%{YEAR} %{TIME}
+BIND9_DNSTYPE [A-Z][A-Z0-9-]*
+BIND9_CATEGORY [a-z][a-z-]*
+BIND9_QUERYLOGBASE client(?: @0x[0-9A-Fa-f]+)? %{IP:client.ip}#%{POSINT:client.port:int}(?: \(%{NOTSPACE:bind.log.question.name}\))?:(?: view [^:]+:)? query: %{NOTSPACE:dns.question.name} %{WORD:dns.question.class} %{BIND9_DNSTYPE:dns.question.type} %{NOTSPACE:bind.log.question.flags} \(%{IP:server.ip}\)
+BIND9_QUERYLOG %{BIND9_TIMESTAMP:timestamp}(?: %{BIND9_CATEGORY:bing.log.category}: %{LOGLEVEL:log.level}:)? %{BIND9_QUERYLOGBASE}
+BIND9 %{BIND9_QUERYLOG}
+
+# Logs of Zeek, once Bro, whose columns stand between tabs.
+ZEEK_BOOL [TF]
+ZEEK_DATA %{_COLUMN}
+BRO_BOOL %{ZEEK_BOOL}
+BRO_DATA %{ZEEK_DATA}
+_ZEEKHEAD %{NUMBER:timestamp}\t%{NOTSPACE:zeek.session_id}\t%{IP:source.ip}\t%{INT:source.port:int}\t%{IP:destination.ip}\t%{INT:destination.port:int}
+ZEEK_CONN %{BRO_CONN}(?:\t(?:-|%{COMMONMAC:source.mac})\t(?:-|%{COMMONMAC:destination.mac}))?
+BRO_CONN %{_ZEEKHEAD}\t%{WORD:network.transport}\t(?:-|%{ZEEK_DATA:network.protocol})\t(?:-|%{NUMBER:zeek.connection.duration:float})\t(?:-|%{INT:zeek.connection.orig_bytes:long})\t(?:-|%{INT:zeek.connection.resp_bytes:long})\t(?:-|%{ZEEK_DATA:zeek.connection.state})(?:\t(?:-|%{ZEEK_BOOL:zeek.connection.local_orig}))?(?:\t(?:-|%{ZEEK_BOOL:zeek.connection.local_resp}))?\t(?:-|%{INT:zeek.connection.missed_bytes:long})\t(?:-|%{ZEEK_DATA:zeek.connection.history})\t(?:-|%{INT:source.packets:long})\t(?:-|%{INT:source.bytes:long})\t(?:-|%{INT:destination.packets:long})\t(?:-|%{INT:destination.bytes:long})\t(?:-|%{ZEEK_DATA:zeek.connection.tunnel_parents})
+ZEEK_DNS %{_ZEEKHEAD}\t%{WORD:network.transport}\t(?:-|%{INT:dns.id:int})(?:\t(?:-|%{NUMBER:zeek.dns.rtt:float}))?\t(?:-|%{ZEEK_DATA:dns.question.name})\t(?:-|%{INT:zeek.dns.qclass:int})\t(?:-|%{ZEEK_DATA:zeek.dns.qclass_name})\t(?:-|%{INT:zeek.dns.qtype:int})\t(?:-|%{ZEEK_DATA:dns.question.type})\t(?:-|%{INT:zeek.dns.rcode:int})\t(?:-|%{ZEEK_DATA:dns.response_code})\t%{ZEEK_BOOL:zeek.dns.AA}\t%{ZEEK_BOOL:zeek.dns.TC}\t%{ZEEK_BOOL:zeek.dns.RD}\t%{ZEEK_BOOL:zeek.dns.RA}\t%{INT:zeek.dns.Z:int}\t(?:-|%{ZEEK_DATA:zeek.dns.answers})\t(?:-|%{ZEEK_DATA:zeek.dns.TTLs})\t(?:-|%{ZEEK_BOOL:zeek.dns.rejected})
+BRO_DNS %{ZEEK_DNS}
+ZEEK_FILES_TX_HOSTS -|%{IP:server.ip}(?:,%{IP})*
+ZEEK_FILES_RX_HOSTS -|%{IP:client.ip}(?:,%{IP})*
+BRO_FILES %{NUMBER:timestamp}\t%{NOTSPACE:zeek.files.fuid}\t%{ZEEK_FILES_TX_HOSTS}\t%{ZEEK_FILES_RX_HOSTS}\t(?:-|%{ZEEK_DATA:zeek.files.session_ids})\t(?:-|%{ZEEK_DATA:zeek.files.source})\t(?:-|%{INT:zeek.files.depth:int})\t(?:-|%{ZEEK_DATA:zeek.files.analyzers})\t(?:-|%{ZEEK_DATA:file.mime_type})\t(?:-|%{ZEEK_DATA:file.name})\t(?:-|%{NUMBER:zeek.files.duration:float})\t(?:-|%{ZEEK_BOOL:zeek.files.local_orig})\t(?:-|%{ZEEK_BOOL:zeek.files.is_orig})\t(?:-|%{INT:zeek.files.seen_bytes:long})\t(?:-|%{INT:file.size:long})\t(?:-|%{INT:zeek.files.missing_bytes:long})\t(?:-|%{INT:zeek.files.overflow_bytes:long})\t(?:-|%{ZEEK_BOOL:zeek.files.timedout})\t(?:-|%{ZEEK_DATA:zeek.files.parent_fuid})\t(?:-|%{ZEEK_DATA:file.hash.md5})\t(?:-|%{ZEEK_DATA:file.hash.sha1})\t(?:-|%{ZEEK_DATA:file.hash.sha256})\t(?:-|%{ZEEK_DATA:zeek.files.extracted})
+ZEEK_FILES %{BRO_FILES}(?:\t(?:-|%{ZEEK_BOOL:zeek.files.extracted_cutoff})\t(?:-|%{INT:zeek.files.extracted_size:long}))?
+_ZEEKREQUEST %{_ZEEKHEAD}\t%{INT:zeek.http.trans_depth:int}\t(?:-|%{WORD:http.request.method})\t(?:-|%{ZEEK_DATA:url.domain})\t(?:-|%{ZEEK_DATA:url.original})\t(?:-|%{ZEEK_DATA:http.request.referrer})
+_ZEEKANSWER (?:-|%{INT:http.request.body.bytes:long})\t(?:-|%{INT:http.response.body.bytes:long})\t(?:-|%{INT:http.response.status_code:int})\t(?:-|%{ZEEK_DATA:zeek.http.status_msg})\t(?:-|%{INT:zeek.http.info_code:int})\t(?:-|%{ZEEK_DATA:zeek.http.info_msg})
+_ZEEKLOGIN (?:-|\(empty\)|%{ZEEK_DATA:zeek.http.tags})\t(?:-|%{ZEEK_DATA:url.username})\t(?:-|%{ZEEK_DATA:url.password})\t(?:-|%{ZEEK_DATA:zeek.http.proxied})
+ZEEK_HTTP %{_ZEEKREQUEST}\t(?:-|%{NUMBER:http.version})\t(?:-|%{ZEEK_DATA:user_agent.original})(?:\t(?:-|%{ZEEK_DATA:zeek.http.origin}))?\t%{_ZEEKANSWER}\t%{_ZEEKLOGIN}\t(?:-|%{ZEEK_DATA:zeek.http.orig_fuids})\t(?:-|%{ZEEK_DATA:zeek.http.orig_filenames})\t(?:-|%{ZEEK_DATA:http.request.mime_type})\t(?:-|%{ZEEK_DATA:zeek.http.resp_fuids})\t(?:-|%{ZEEK_DATA:zeek.http.resp_filenames})\t(?:-|%{ZEEK_DATA:http.response.mime_type})
+BRO_HTTP %{_ZEEKREQUEST}\t(?:-|%{ZEEK_DATA:user_agent.original})\t%{_ZEEKANSWER}\t(?:-|%{ZEEK_DATA:zeek.http.filename})\t%{_ZEEKLOGIN}\t(?:-|%{ZEEK_DATA:zeek.http.orig_fuids})\t(?:-|%{ZEEK_DATA:http.request.mime_type})\t(?:-|%{ZEEK_DATA:zeek.http.resp_fuids})\t(?:-|%{ZEEK_DATA:http.response.mime_type})
+
+# Firewalls.
+CISCO_HITCOUNT_INTERVAL %{_CISCOHITS}
+CISCO_SRC_IP_USER %{_CISCOFROMIF}:%{_CISCOFROMIP}(?:%{_CISCOFROMUSER})?
+CISCO_DST_IP_USER %{_CISCOTOIF}:%{_CISCOTOIP}(?:%{_CISCOTOUSER})?
+CISCO_SRC_HOST_PORT_USER %{_CISCOFROMALL}
+CISCO_DST_HOST_PORT_USER %{_CISCOTOALL}
+RT_FLOW_TAG %{RT_FLOW_EVENT}
+IPTABLES_TCP_FLAGS (?:(?:CWR|ECE|URG|ACK|PSH|RST|SYN|FIN) )*
+IPTABLES_TCP_PART (?:SEQ=%{INT:iptables.tcp.seq:long} ACK=%{INT:iptables.tcp.ack:long} )?WINDOW=%{INT:iptables.tcp.window:int} RES=0x%{_HEX:iptables.tcp_reserved_bits} %{IPTABLES_TCP_FLAGS:iptables.tcp.flags}
+_HEX [0-9A-Fa-f]+
+IPTABLES4_FRAG (?:CE|DF|MF|FRAG:[0-9]+)(?: (?:CE|DF|MF|FRAG:[0-9]+))*
+IPTABLES4_PART SRC=%{IPV4:source.ip} DST=%{IPV4:destination.ip} LEN=%{INT:iptables.length:int} TOS=0x%{_HEX:iptables.tos} PREC=0x%{_HEX:iptables.precedence_bits} TTL=%{INT:iptables.ttl:int} ID=%{INT:iptables.id}(?: %{IPTABLES4_FRAG:iptables.fragment_flags})?
+IPTABLES6_PART SRC=%{IPV6:source.ip} DST=%{IPV6:destination.ip} LEN=%{INT:iptables.length:int} TC=%{INT} HOPLIMIT=%{INT:iptables.ttl:int} FLOWLBL=%{INT:iptables.flow_label}
+IPTABLES IN=(?:%{NOTSPACE:observer.ingress.interface.name})? OUT=(?:%{NOTSPACE:observer.egress.interface.name})?(?: MAC=(?:%{COMMONMAC:destination.mac}:%{COMMONMAC:source.mac})?[0-9A-Fa-f:]*)? (?:%{IPTABLES4_PART}|%{IPTABLES6_PART}) PROTO=%{WORD:network.transport}(?: SPT=%{INT:source.port:int} DPT=%{INT:destination.port:int})?(?: %{IPTABLES_TCP_PART})?
+SHOREWALL %{_SHOREWALLHEAD}%{IPTABLES}
+SFW2_LOG_PREFIX SFW2-IN(?:ext|int|dmz)-%{NOTSPACE:suse.firewall.action}
+SFW2 (?:%{SYSLOGTIMESTAMP:timestamp}|%{TIMESTAMP_ISO8601:timestamp}) %{IPORHOST:observer.hostname} kernel:%{_KERNELTIME} %{SFW2_LOG_PREFIX:suse.firewall.log_prefix} %{IPTABLES}

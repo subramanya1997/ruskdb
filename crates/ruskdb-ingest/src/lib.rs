@@ -7,6 +7,7 @@ mod indexer;
 mod merge_policy;
 mod patch;
 mod publish;
+mod rehearsal;
 mod scripted;
 mod update;
 
@@ -29,6 +30,7 @@ pub use ids::SplitLookup;
 pub use indexer::CommitReport;
 pub use merge_policy::MergePolicy;
 pub use publish::conflict;
+pub use rehearsal::Rehearsal;
 pub use scripted::{Found, Place, Rewriter, Rewrites, Rewritten, Scripted};
 
 #[derive(Debug, Clone)]
@@ -378,14 +380,17 @@ impl PreparedBatch {
     }
 }
 
+fn parse(raw: &str) -> Result<serde_json::Value> {
+    serde_json::from_str(raw).map_err(|e| {
+        let cause = Problem::bad("x_content_parse_exception", format!("malformed JSON: {e}"));
+        let reason = format!("failed to parse: malformed JSON: {e}");
+        Problem::bad("document_parsing_exception", reason).because(cause).into()
+    })
+}
+
 /// What is indexed for a JSON text.
 fn build(mapper: &DocMapper, id: &str, raw: &str, multi_valued: &mut BTreeSet<String>) -> Result<Built> {
-    let value = serde_json::from_str(raw).map_err(|e| {
-        let cause = Problem::bad("x_content_parse_exception", format!("malformed JSON: {e}"));
-        Problem::bad("document_parsing_exception", format!("failed to parse: malformed JSON: {e}"))
-            .because(cause)
-    })?;
-    mapper.build_tracking(id, raw, &value, multi_valued)
+    mapper.build_tracking(id, raw, &parse(raw)?, multi_valued)
 }
 
 /// Times documents are prepared for an index that is deleted and recreated
