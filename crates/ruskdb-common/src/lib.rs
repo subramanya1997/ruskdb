@@ -19,7 +19,7 @@ use serde_json::{Map, Value};
 pub use error::{Cause, Error, FailedShard, Problem, Result};
 pub use glob::glob;
 pub use kind::{FieldType, Kind, mapping_error};
-pub use mapping::{Dynamic, FieldMapping, Leaf, METADATA, Mapping, java_text};
+pub use mapping::{Dynamic, FieldMapping, Leaf, METADATA, Mapping, TIMESTAMP, java_text};
 pub use routing::Routing;
 pub use script::{ScriptSource, StoredScripts};
 

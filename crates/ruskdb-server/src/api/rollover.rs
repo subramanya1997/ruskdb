@@ -1,9 +1,13 @@
 //! `POST /{alias}/_rollover`.
 
+use std::time::Duration;
+
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use ruskdb_common::{Error, Problem, Result, java_text};
+use ruskdb_metastore::names::date_name;
+use ruskdb_metastore::now_ms;
 use serde_json::{Value, json};
 
 use super::aliases::read_aliases;
@@ -40,22 +44,42 @@ async fn make(
     Query(params): Query<Params>,
     body: &Bytes,
 ) -> ApiResult {
-    if flag(&params, "lazy") {
-        let reason =
-            "Lazy rollover can be applied only on a data stream. Please remove the query parameter 'lazy'.";
-        return Err(Error::invalid(reason).into());
-    }
+    let (lazy, dry_run) = (flag(&params, "lazy"), flag(&params, "dry_run"));
     let (request, conditions) = read(&json_body(body)?)?;
-    let dry_run = flag(&params, "dry_run");
-    let outcome = node.roll_over(alias, index, &request, &conditions, dry_run).await?;
+    let refuse = |reason: &str| Err(Error::invalid(reason).into());
+    if lazy && !conditions.is_empty() {
+        return refuse(
+            "Lazy rollover can be used only without any conditions. Please remove the conditions from the request \
+             body or the query parameter 'lazy'.",
+        );
+    }
+    let target = date_name(alias, now_ms())?;
+    let is_stream = node.metastore.streams(Duration::ZERO).await?.get(&target).is_some();
+    let outcome = match is_stream {
+        true if index.is_some() => {
+            return refuse("new index name may not be specified when rolling over a data stream");
+        }
+        true if request != Content::default() => {
+            return refuse(
+                "aliases, mappings, and index settings may not be specified when rolling over a data stream",
+            );
+        }
+        true => node.roll_over_stream(&target, &conditions, lazy, dry_run).await?,
+        false if lazy => {
+            return refuse(
+                "Lazy rollover can be applied only on a data stream. Please remove the query parameter 'lazy'.",
+            );
+        }
+        false => node.roll_over(alias, index, &request, &conditions, dry_run).await?,
+    };
     Ok(Json(json!({
-        "acknowledged": outcome.done,
+        "acknowledged": outcome.done || outcome.postponed,
         "shards_acknowledged": outcome.done,
         "old_index": outcome.old,
         "new_index": outcome.new,
         "rolled_over": outcome.done,
         "dry_run": dry_run,
-        "lazy": false,
+        "lazy": lazy,
         "conditions": outcome.conditions,
     })))
 }

@@ -1,0 +1,139 @@
+//! What a part of the documents contributes to an answer.
+//!
+//! Parts of the same request can be joined in any order, and can be written
+//! down and read again.
+
+use ruskdb_common::Result;
+use serde::{Deserialize, Serialize};
+
+use super::metric::{digest, hdr, matrix, sketch, stats, strings, top, weighted};
+use super::tree::Level;
+use super::value::Key;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) enum Partial {
+    /// No document was seen, or the field does not exist.
+    Nothing,
+    Stats(Box<stats::Stats>),
+    Weighted(weighted::Weighted),
+    Sketch(sketch::Sketch),
+    Digest(Box<digest::Digest>),
+    Hdr(Box<hdr::Histogram>),
+    Matrix(Box<matrix::Matrix>),
+    Strings(Box<strings::Strings>),
+    Top(Box<top::Top>),
+    /// One bucket.
+    Group(Box<Group>),
+    /// Buckets known by their place, some of which may be missing at the end.
+    Groups(Vec<Group>),
+    /// Buckets known by their key.
+    Keyed(Box<Keyed>),
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct Group {
+    pub count: u64,
+    pub subs: Vec<Partial>,
+}
+
+/// An error that cannot be told.
+pub(crate) const UNKNOWN: u64 = u64::MAX;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct Keyed {
+    /// In ascending order of their keys, each of which occurs once.
+    pub buckets: Vec<(Key, Group)>,
+    /// Documents of buckets that were left out.
+    pub other: u64,
+    /// How many documents a bucket that was left out may have had, or
+    /// [`UNKNOWN`].
+    pub error: u64,
+    /// For the buckets here, how many documents each may lack. Empty if
+    /// none lacks any.
+    pub errors: Vec<u64>,
+    /// Documents looked at, where that matters.
+    pub seen: u64,
+}
+
+/// Takes the parts of one kind out of a list.
+macro_rules! parts {
+    ($parts:expr, $kind:ident) => {
+        $parts.into_iter().filter_map(|part| match part {
+            $crate::aggs::partial::Partial::$kind(part) => Some(part),
+            _ => None,
+        })
+    };
+}
+pub(crate) use parts;
+
+impl Group {
+    pub fn join(groups: Vec<Group>, subs: &Level) -> Result<Group> {
+        let mut count = 0;
+        let mut sets = Vec::with_capacity(groups.len());
+        for group in groups {
+            count += group.count;
+            sets.push(group.subs);
+        }
+        Ok(Group { count, subs: subs.merge(sets)? })
+    }
+}
+
+/// Joins buckets that are known by their place.
+pub(crate) fn join_groups(parts: Vec<Partial>, subs: &Level) -> Result<Partial> {
+    let mut lists: Vec<std::vec::IntoIter<Group>> =
+        parts!(parts, Groups).map(IntoIterator::into_iter).collect();
+    let mut joined = Vec::new();
+    loop {
+        let same: Vec<Group> = lists.iter_mut().filter_map(Iterator::next).collect();
+        match same.is_empty() {
+            true => return Ok(Partial::Groups(joined)),
+            false => joined.push(Group::join(same, subs)?),
+        }
+    }
+}
+
+pub(crate) fn join_group(parts: Vec<Partial>, subs: &Level) -> Result<Partial> {
+    let groups = parts!(parts, Group).map(|group| *group).collect();
+    Ok(Partial::Group(Box::new(Group::join(groups, subs)?)))
+}
+
+/// Joins lists of buckets that are ordered by key.
+pub(crate) fn join_keyed(parts: Vec<Partial>, subs: &Level) -> Result<Keyed> {
+    let lists: Vec<Keyed> = parts!(parts, Keyed).map(|keyed| *keyed).collect();
+    let mut out = Keyed {
+        other: lists.iter().map(|list| list.other).sum(),
+        error: lists.iter().fold(0, |sum: u64, list| sum.saturating_add(list.error)),
+        seen: lists.iter().map(|list| list.seen).sum(),
+        ..Keyed::default()
+    };
+    // What a bucket may lack: what the lists without it may have left out.
+    let cut = out.error > 0 || lists.iter().any(|list| !list.errors.is_empty());
+    let mut all: Vec<(Key, Group, u64, u64)> =
+        Vec::with_capacity(lists.iter().map(|l| l.buckets.len()).sum());
+    for list in lists {
+        for (at, (key, group)) in list.buckets.into_iter().enumerate() {
+            all.push((key, group, list.error, list.errors.get(at).copied().unwrap_or(0)));
+        }
+    }
+    // Finds the runs that are in order already.
+    all.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut all = all.into_iter().peekable();
+    while let Some((key, group, error, lacks)) = all.next() {
+        let (mut with_it, mut lacking) = (error, lacks);
+        let mut same = vec![group];
+        while let Some((_, group, error, lacks)) = all.next_if(|next| next.0 == key) {
+            same.push(group);
+            with_it = with_it.saturating_add(error);
+            lacking = lacking.saturating_add(lacks);
+        }
+        let group = if same.len() == 1 { same.remove(0) } else { Group::join(same, subs)? };
+        out.buckets.push((key, group));
+        if cut {
+            out.errors.push(match out.error {
+                UNKNOWN => UNKNOWN,
+                error => (error - with_it).saturating_add(lacking),
+            });
+        }
+    }
+    Ok(out)
+}

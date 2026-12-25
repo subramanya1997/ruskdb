@@ -1,7 +1,11 @@
 //! Writing a page of documents.
 
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+
 use ruskdb_common::{Error, Problem, Result};
 use ruskdb_ingest::{DocInput, ItemResult, Outcome};
+use ruskdb_metastore::names::Destination;
 use ruskdb_search::Hit;
 
 use super::change::Changes;
@@ -9,6 +13,7 @@ use super::request::{Copies, Kind};
 use super::response::{Failure, Tally};
 use super::run::Run;
 use crate::api::{describe, replicas};
+use crate::streams::check_write;
 
 /// What has become of a page.
 pub(super) struct Written {
@@ -27,6 +32,17 @@ impl Written {
             (None, Outcome::Deleted) => self.tally.deleted += 1,
             (None, _) => self.tally.noops += 1,
         }
+    }
+
+    fn fail_all(
+        &mut self,
+        index: &str,
+        ids: impl IntoIterator<Item = Option<String>>,
+        why: &Error,
+        proceed: bool,
+    ) {
+        let cause = describe(why);
+        ids.into_iter().for_each(|id| self.fail(index, id.unwrap_or_default(), cause.clone(), proceed));
     }
 
     fn fail(&mut self, index: &str, id: String, cause: Problem, proceed: bool) {
@@ -53,35 +69,54 @@ impl Run {
     }
 
     async fn write_changes(&self, changes: Changes, written: &mut Written) {
-        let writes = changes.docs.into_iter().map(|(name, docs)| async move {
-            let ids: Vec<Option<String>> = docs.iter().map(|doc| doc.id.clone()).collect();
-            let index = match &self.operation.request.kind {
-                Kind::Copy(target) => self.node.index_to_write(&name, target.require_alias).await,
-                _ => Ok(name.clone()),
-            };
-            match index {
-                Ok(index) => {
-                    let results = self.write_to(&index, docs).await;
-                    (index, ids, results)
-                }
-                Err(error) => (name, ids, Err(error)),
-            }
-        });
         let proceed = self.operation.request.options.proceed;
+        let mut by_index: BTreeMap<String, Vec<DocInput>> = BTreeMap::new();
+        for (name, docs) in changes.docs {
+            let to = match self.place_of(&name).await {
+                Ok(to) => to,
+                Err(error) => {
+                    let ids = docs.into_iter().map(|doc| doc.id);
+                    written.fail_all(&name, ids, &error, proceed);
+                    continue;
+                }
+            };
+            for doc in docs {
+                match to.within.as_ref().map(|within| (within, check_write(within, &doc))) {
+                    Some((within, Err(error))) => {
+                        written.fail_all(&within.stream, [doc.id], &error, proceed);
+                    }
+                    _ => by_index.entry(to.index.to_string()).or_default().push(doc),
+                }
+            }
+        }
+        let writes = by_index.into_iter().map(|(index, docs)| async move {
+            // Those without an id are about to be given one.
+            let ids: Vec<Option<String>> = docs.iter().map(|doc| doc.id.clone()).collect();
+            let results = self.write_to(&index, docs).await;
+            (index, ids, results)
+        });
         for (index, ids, results) in futures::future::join_all(writes).await {
-            // Those without an id have just been given one.
-            let ids = ids.into_iter().map(Option::unwrap_or_default);
             match results {
                 Ok(results) => {
-                    for (id, result) in ids.zip(&results) {
-                        written.count(&index, id, result, proceed);
+                    for (id, result) in ids.into_iter().zip(&results) {
+                        written.count(&index, id.unwrap_or_default(), result, proceed);
                     }
                 }
-                Err(error) => {
-                    let cause = describe(&error);
-                    ids.for_each(|id| written.fail(&index, id, cause.clone(), proceed));
-                }
+                Err(error) => written.fail_all(&index, ids, &error, proceed),
             }
+        }
+    }
+
+    /// The index that is behind a name to write to.
+    async fn place_of(&self, name: &str) -> Result<Destination<'static>> {
+        let request = &self.operation.request;
+        match &request.kind {
+            Kind::Copy(target) => {
+                let creates = target.create && request.may_create;
+                self.node.index_to_write(name, target.goal(), creates).await
+            }
+            // Documents that stay where they are.
+            _ => Ok(Destination { index: Cow::Owned(name.to_string()), within: None }),
         }
     }
 

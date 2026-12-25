@@ -193,6 +193,23 @@ the name is taken. Unless the request or a template says what the alias is to be
 for the new index, it keeps its filter and routing. (Elasticsearch drops them,
 which lets a filtered alias show everything from then on.)
 
+A data stream is an entry in the registry: its indexes in order, of which the
+last one takes new documents, and the highest number one of them has had. A
+name of a stream is resolved like an alias, into its indexes; aliases of a
+stream belong to the stream and so need no change when it goes on. The first
+`create` for a name that a template with `data_stream` matches creates the
+stream, any other kind of write to it is refused. An index is created before it
+joins a stream and deleted after it has left, so that a stream never refers to
+an index that does not exist. A node that stops in between leaves a hidden
+index that belongs to nothing (`.ds-<stream>-<date>-<number>`); the next one
+takes the next number that is free. Of several nodes that roll a stream over at
+once, one succeeds and the others delete the index they made; those that only
+wanted to write then write to the new one. Another node may add documents to
+the previous index until it asks for the registry again (`--refresh-interval-ms`),
+which is harmless: they are part of the stream all the same. Indexes of a
+stream take one `@timestamp` per document, and use it to leave out segments a
+search for a time cannot find anything in.
+
 `_clone`, `_shrink` and `_split` all make a copy, since the number of shards is
 only a setting here. The bucket copies the files, which get new names, so
 the copy has nothing in common with the original. It appears complete or not at
@@ -609,7 +626,7 @@ Elasticsearch-compatible subset, grown in order of how much real client
 traffic it unlocks:
 
 - Index management: create, get, delete, open and close, mappings, settings,
-  blocks, aliases, templates, rollover, copies.
+  blocks, aliases, templates, data streams, rollover, copies.
 - Ingest: `_bulk`, `_doc`, `_create`, `_update`.
 - By query: `_delete_by_query`, `_update_by_query`, `_reindex`, `_tasks`.
 - Single documents: `_doc`, `_source`, `_mget`.

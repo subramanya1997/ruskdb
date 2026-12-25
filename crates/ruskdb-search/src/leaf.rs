@@ -15,19 +15,17 @@
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
 use ruskdb_common::{Error, Result};
 use ruskdb_split::{TokenCounts, read_error};
-use tantivy::aggregation::agg_req::Aggregations;
-use tantivy::aggregation::intermediate_agg_result::IntermediateAggregationResults;
-use tantivy::aggregation::{AggContextParams, AggregationLimitsGuard, DistributedAggregationCollector};
 use tantivy::collector::{Count, TopDocs};
 use tantivy::query::{Bm25StatisticsProvider, EnableScoring, Query, Weight};
 use tantivy::schema::{Field, IndexRecordOption};
-use tantivy::tokenizer::TokenizerManager;
 use tantivy::{DocId, DocSet, Searcher, SegmentReader, TERMINATED, Term};
 
+use crate::aggs;
 use crate::fetch::SystemColumns;
 use crate::ranking::{Key, Ranking};
 use crate::restrict::{Ranges, Restricted, Share};
@@ -160,8 +158,9 @@ pub(crate) struct LeafRequest {
     pub ranking: Ranking,
     /// Return one hit for each value of this.
     pub collapse: Option<Key>,
-    pub aggs: Option<Aggregations>,
-    pub tokenizers: TokenizerManager,
+    pub aggs: Option<Arc<aggs::Bound>>,
+    /// Whether no other split takes part.
+    pub only_split: bool,
     pub count: CountPlan,
     /// Stop counting once this many matches are known, where counting is
     /// work of its own. `None` counts everything.
@@ -204,7 +203,9 @@ pub(crate) struct LeafResponse {
     pub hits: Vec<Candidate>,
     /// The best score of any match, where that takes no extra work.
     pub max_score: Option<f32>,
-    pub aggs: Option<IntermediateAggregationResults>,
+    pub aggs: Option<Vec<aggs::Partial>>,
+    /// How long the aggregations took.
+    pub aggregating: Duration,
     /// How many matches counted where there is a limit, and whether there
     /// were more.
     pub taken: u64,
@@ -287,17 +288,11 @@ fn first_matches(split: &SplitStats, query: &dyn Query, n: u64) -> Result<(Range
     Ok((ranges, n - left, false))
 }
 
-pub(crate) fn agg_limits() -> AggregationLimitsGuard {
-    // 500 MB of aggregation state and Elasticsearch's default bucket cap.
-    AggregationLimitsGuard::new(Some(500 << 20), Some(65_535))
-}
-
 pub(crate) fn err(e: tantivy::TantivyError) -> Error {
     match e {
         tantivy::TantivyError::InvalidArgument(msg) | tantivy::TantivyError::SchemaError(msg) => {
             Error::InvalidRequest(msg)
         }
-        tantivy::TantivyError::AggregationError(e) => Error::InvalidRequest(e.to_string()),
         other => read_error(other),
     }
 }
@@ -387,11 +382,12 @@ pub(crate) fn search(
     let mut found = LeafResponse { taken, cut_short, ..LeafResponse::default() };
     let mut counted = None;
     if let Some(aggs) = &request.aggs {
-        let context = AggContextParams::new(agg_limits(), request.tokenizers.clone());
-        let collector = (Count, DistributedAggregationCollector::from_aggs(aggs.clone(), context));
-        let (count, aggs) = split.run(query, &collector)?;
-        found.aggs = Some(aggs);
-        counted = hits_query.is_none().then_some(count as u64);
+        let started = Instant::now();
+        let place = aggs::Place { split, base: known.base, only_split: request.only_split };
+        let aggs::Collected { count, parts } = aggs.run(&place, query, pool)?;
+        found.aggs = Some(parts);
+        found.aggregating = started.elapsed();
+        counted = hits_query.is_none().then_some(count);
     }
     if request.top_k > 0 {
         let top = work.top_hits(single_pass && counted.is_none())?;

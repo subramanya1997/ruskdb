@@ -75,6 +75,11 @@ impl Token {
         Self { text, position, start, end, length: 1, kind, keyword: false, payload: None }
     }
 
+    /// Whether it is made of several words that follow each other.
+    pub fn joins_words(&self) -> bool {
+        self.kind == Kind::Shingle
+    }
+
     /// Another text at the same place.
     pub(crate) fn with_text(&self, text: impl Into<String>) -> Self {
         Self { text: text.into(), payload: self.payload.clone(), ..*self }

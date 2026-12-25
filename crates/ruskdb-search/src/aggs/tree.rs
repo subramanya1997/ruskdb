@@ -1,0 +1,369 @@
+//! The aggregations of a request as a tree, and what each kind of them has
+//! to be able to do.
+
+use ruskdb_common::{Problem, Result};
+use serde_json::{Map, Value};
+use tantivy::SegmentReader;
+
+use super::answer::{Answer, Answers, Finishing};
+use super::block::{Budget, Collector, Subs};
+use super::options::{Options, closest, refused, token, unparsable};
+use super::partial::Partial;
+use super::pipeline::Pipeline;
+use super::source::{Binding, Shape};
+use crate::leaf::SplitStats;
+use crate::request::SearchRequest;
+
+/// Levels of aggregations inside each other.
+const MAX_DEPTH: usize = 32;
+
+/// Aggregations of one request.
+const MAX_AGGREGATIONS: usize = 1000;
+
+/// The aggregations at one place.
+#[derive(Default)]
+pub(crate) struct Level {
+    pub aggs: Vec<Agg>,
+    pub pipelines: Vec<Pipeline>,
+}
+
+pub(crate) struct Agg {
+    pub name: String,
+    /// Its place among all aggregations of the request.
+    pub number: usize,
+    pub meta: Option<Value>,
+    pub what: Box<dyn Aggregation>,
+    pub subs: Level,
+}
+
+/// A segment that is being searched.
+pub(crate) struct Segment<'a> {
+    pub reader: &'a SegmentReader,
+    pub split: &'a SplitStats,
+    /// Its place in the split.
+    pub ordinal: u32,
+    /// How many documents the index has before it.
+    pub base: u64,
+    /// Whether no other segment takes part in the request.
+    pub alone: bool,
+    pub budget: &'a std::sync::Arc<Budget>,
+}
+
+/// What numbers an answer has.
+pub(crate) enum Numbers {
+    None,
+    /// Just one, called `value`.
+    One,
+    /// Several, of which one has to be named.
+    Named(Vec<String>),
+}
+
+/// A kind of aggregation with its options, whatever the index.
+pub(crate) trait Aggregation: Send + Sync {
+    /// Looks up what it needs from an index.
+    fn bind(&self, binding: &Binding<'_>, agg: &Agg) -> Result<Box<dyn Bound>>;
+
+    /// Joins what several segments, splits or indexes have. None of the
+    /// parts is [`Partial::Nothing`].
+    fn merge(&self, parts: Vec<Partial>, subs: &Level) -> Result<Partial>;
+
+    /// The answer. `Nothing` if no document was seen, or no index has the
+    /// field.
+    fn finish(&self, part: Partial, agg: &Agg, finishing: &Finishing<'_>) -> Result<Answer>;
+
+    /// Whether the answer has one bucket, so that paths lead through it.
+    fn is_single_bucket(&self) -> bool {
+        false
+    }
+
+    /// Whether the answer is a list of buckets.
+    fn has_buckets(&self) -> bool {
+        false
+    }
+
+    /// Whether documents the query does not match matter, so that no split
+    /// can be left out.
+    fn needs_all_splits(&self) -> bool {
+        self.is_global()
+    }
+
+    /// The numbers of the answer that others can refer to.
+    fn numbers(&self) -> Numbers {
+        Numbers::None
+    }
+
+    /// Whether documents outside of the query are wanted.
+    fn is_global(&self) -> bool {
+        false
+    }
+
+    /// Whether its buckets follow each other at intervals, as some pipeline
+    /// aggregations require.
+    fn is_histogram(&self) -> bool {
+        false
+    }
+
+    /// What to show of documents, if the answer has any.
+    fn section(&self) -> Option<&SearchRequest> {
+        None
+    }
+
+    /// Whether what a split has to say depends on where it is in the index.
+    fn is_tied_to_place(&self) -> bool {
+        false
+    }
+
+    /// Checks that depend on where it stands and what is in it.
+    fn check(&self, _agg: &Agg, _parent: Option<&Agg>) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// An aggregation on one index.
+pub(crate) trait Bound: Send + Sync {
+    fn shape(&self) -> Shape {
+        Shape::default()
+    }
+
+    fn needs_scores(&self) -> bool {
+        false
+    }
+
+    /// Whether it is worth to wait for which buckets of the parent are
+    /// wanted before looking at documents.
+    fn is_heavy(&self) -> bool {
+        true
+    }
+
+    fn collector(&self, segment: &Segment<'_>, subs: Subs) -> Result<Box<dyn Collector>>;
+}
+
+/// The aggregations at one place, on one index.
+pub(crate) struct BoundAgg {
+    pub number: usize,
+    pub global: bool,
+    pub what: Box<dyn Bound>,
+    pub subs: Vec<BoundAgg>,
+}
+
+/// What the name of a type stands for.
+pub(crate) enum What {
+    Agg(Box<dyn Aggregation>),
+    /// One that cannot have others inside.
+    Leaf(Box<dyn Aggregation>),
+    Pipeline(super::pipeline::Kind),
+}
+
+/// Reads all aggregations of a request.
+pub(crate) fn parse(value: &Value) -> Result<Level> {
+    let mut numbers = 0;
+    let level = parse_level(value, 0, &mut numbers)?;
+    level.check(None)?;
+    Ok(level)
+}
+
+fn parse_level(value: &Value, depth: usize, numbers: &mut usize) -> Result<Level> {
+    let Some(aggs) = value.as_object() else {
+        return Err(unparsable(format!("Unknown key for a {} in [aggs].", token(value))));
+    };
+    if depth >= MAX_DEPTH {
+        return Err(refused(format!("Aggregations are nested more than [{MAX_DEPTH}] levels deep")));
+    }
+    let mut level = Level::default();
+    for (name, body) in aggs {
+        if name.is_empty() || name.contains(['[', ']', '>']) {
+            return Err(unparsable(format!(
+                "Invalid aggregation name [{name}]. Aggregation names can contain any character except '[', ']', \
+                 and '>'"
+            )));
+        }
+        let Value::Object(body) = body else {
+            return Err(unparsable(format!(
+                "Aggregation definition for [{name} starts with a [{}], expected a [START_OBJECT].",
+                token(body)
+            )));
+        };
+        *numbers += 1;
+        if *numbers > MAX_AGGREGATIONS {
+            return Err(refused(format!("A request can have up to [{MAX_AGGREGATIONS}] aggregations")));
+        }
+        parse_one(name, body, depth, numbers, &mut level)?;
+    }
+    Ok(level)
+}
+
+fn parse_one(
+    name: &str,
+    body: &Map<String, Value>,
+    depth: usize,
+    numbers: &mut usize,
+    level: &mut Level,
+) -> Result<()> {
+    let number = *numbers - 1;
+    let (mut meta, mut subs, mut what) = (None, None, None);
+    for (key, value) in body {
+        match key.as_str() {
+            "meta" if value.is_object() => meta = Some(value.clone()),
+            "aggs" | "aggregations" if value.is_object() => {
+                if subs.is_some() {
+                    return Err(unparsable(format!("Found two sub aggregation definitions under [{name}]")));
+                }
+                subs = Some(value);
+            }
+            kind => {
+                let Value::Object(options) = value else {
+                    return Err(unparsable(format!(
+                        "Expected [START_OBJECT] under [{kind}], but got a [{}] in [{name}]",
+                        token(value)
+                    )));
+                };
+                if let Some((first, _)) = &what {
+                    return Err(unparsable(format!(
+                        "Found two aggregation type definitions in [{name}]: [{first}] and [{kind}]"
+                    )));
+                }
+                let options = Options::new(kind, options);
+                let parsed = super::registry::parse(kind, name, &options)?.ok_or_else(|| unknown(kind))?;
+                options.done()?;
+                what = Some((kind, parsed));
+            }
+        }
+    }
+    let Some((kind, what)) = what else {
+        return Err(unparsable(format!("Missing definition for aggregation [{name}]")));
+    };
+    let subs = match subs {
+        Some(value) => parse_level(value, depth + 1, numbers)?,
+        None => Level::default(),
+    };
+    if !matches!(what, What::Agg(_)) && !subs.is_empty() {
+        return Err(refused(match what {
+            What::Leaf(_) => format!("Aggregator [{name}] of type [{kind}] cannot accept sub-aggregations"),
+            _ => format!("Aggregation [{name}] cannot define sub-aggregations"),
+        }));
+    }
+    match what {
+        What::Agg(what) | What::Leaf(what) => {
+            level.aggs.push(Agg { name: name.to_string(), number, meta, what, subs });
+        }
+        What::Pipeline(what) => {
+            level.pipelines.push(Pipeline { name: name.to_string(), meta, kind: kind.to_string(), what });
+        }
+    }
+    Ok(())
+}
+
+fn unknown(kind: &str) -> ruskdb_common::Error {
+    let hint = match closest(kind, super::registry::KINDS.iter().copied()) {
+        Some(meant) => format!(" did you mean [{meant}]?"),
+        None => String::new(),
+    };
+    let cause = Problem::bad("named_object_not_found_exception", format!("unknown field [{kind}]{hint}"));
+    Problem::bad("parsing_exception", format!("Unknown aggregation type [{kind}]{hint}"))
+        .because(cause)
+        .into()
+}
+
+impl Level {
+    pub fn is_empty(&self) -> bool {
+        self.aggs.is_empty() && self.pipelines.is_empty()
+    }
+
+    fn check(&self, parent: Option<&Agg>) -> Result<()> {
+        for agg in &self.aggs {
+            agg.what.check(agg, parent)?;
+            agg.subs.check(Some(agg))?;
+        }
+        super::pipeline::check(self, parent)
+    }
+
+    pub fn bind(&self, binding: &Binding<'_>) -> Result<Vec<BoundAgg>> {
+        self.aggs
+            .iter()
+            .map(|agg| {
+                Ok(BoundAgg {
+                    number: agg.number,
+                    global: agg.what.is_global(),
+                    what: agg.what.bind(binding, agg)?,
+                    subs: agg.subs.bind(binding)?,
+                })
+            })
+            .collect()
+    }
+
+    /// Joins several sets of partial results of these aggregations. An
+    /// empty set stands for one of nothing.
+    pub fn merge(&self, sets: Vec<Vec<Partial>>) -> Result<Vec<Partial>> {
+        let mut sets: Vec<Vec<Partial>> = sets.into_iter().filter(|set| !set.is_empty()).collect();
+        if sets.len() <= 1 {
+            return Ok(sets.pop().unwrap_or_else(|| self.nothing()));
+        }
+        let mut by_agg: Vec<Vec<Partial>> =
+            self.aggs.iter().map(|_| Vec::with_capacity(sets.len())).collect();
+        for set in sets {
+            for (all, part) in by_agg.iter_mut().zip(set) {
+                if !matches!(part, Partial::Nothing) {
+                    all.push(part);
+                }
+            }
+        }
+        self.aggs
+            .iter()
+            .zip(by_agg)
+            .map(|(agg, mut parts)| match parts.len() {
+                0 => Ok(Partial::Nothing),
+                1 => Ok(parts.remove(0)),
+                _ => agg.what.merge(parts, &agg.subs),
+            })
+            .collect()
+    }
+
+    pub fn nothing(&self) -> Vec<Partial> {
+        self.aggs.iter().map(|_| Partial::Nothing).collect()
+    }
+
+    pub fn finish(&self, parts: Vec<Partial>, finishing: &Finishing<'_>) -> Result<Answers> {
+        let parts = if parts.is_empty() { self.nothing() } else { parts };
+        let mut answers = Answers::with_capacity(self.aggs.len() + self.pipelines.len());
+        for (agg, part) in self.aggs.iter().zip(parts) {
+            let mut answer = agg.what.finish(part, agg, finishing)?;
+            if !agg.subs.pipelines.is_empty() {
+                super::pipeline::run_inside(&agg.subs, &agg.name, &mut answer)?;
+            }
+            answers.push(&agg.name, agg.meta.as_ref(), answer);
+        }
+        if !self.pipelines.is_empty() {
+            super::pipeline::run_beside(self, &mut answers)?;
+        }
+        Ok(answers)
+    }
+
+    /// Calls `with` for every aggregation, outer ones first.
+    pub fn each<'a>(&'a self, with: &mut dyn FnMut(&'a Agg)) {
+        for agg in &self.aggs {
+            with(agg);
+            agg.subs.each(with);
+        }
+    }
+}
+
+/// Collectors for these aggregations on a segment.
+pub(crate) fn collectors<'a>(
+    aggs: impl Iterator<Item = &'a BoundAgg>,
+    segment: &Segment<'_>,
+) -> Result<Subs> {
+    let (mut list, mut heavy) = (Vec::new(), false);
+    for agg in aggs {
+        list.push(agg.what.collector(segment, collectors_of(&agg.subs, segment)?)?);
+        heavy |= agg.what.is_heavy();
+    }
+    Ok(Subs::new(list, heavy))
+}
+
+fn collectors_of(aggs: &[BoundAgg], segment: &Segment<'_>) -> Result<Subs> {
+    collectors(aggs.iter(), segment)
+}
+
+pub(crate) fn any_needs_scores(aggs: &[BoundAgg]) -> bool {
+    aggs.iter().any(|agg| agg.what.needs_scores() || any_needs_scores(&agg.subs))
+}

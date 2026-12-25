@@ -28,6 +28,7 @@ use super::{ApiError, ApiResult, scripts, settings};
 use crate::Node;
 use crate::auth::MayCreate;
 use crate::counters::Count;
+use crate::streams::{Goal, check_write};
 
 pub(super) type Params = HashMap<String, String>;
 
@@ -737,7 +738,16 @@ async fn write(
         return Err(validation_failed(&problems).into());
     }
     scripts::supply(node, std::iter::once(&mut input)).await?;
-    let index = node.index_to_write(&index, strict_flag(params, "require_alias")?.unwrap_or(false)).await?;
+    let goal = Goal {
+        require_alias: strict_flag(params, "require_alias")?.unwrap_or(false),
+        require_data_stream: strict_flag(params, "require_data_stream")?.unwrap_or(false),
+    };
+    let creates = may_create.0 && input.action == Action::Create;
+    let to = node.index_to_write(&index, goal, creates).await?;
+    if let Some(within) = &to.within {
+        check_write(within, &input)?;
+    }
+    let index = to.index.into_owned();
     let mut items = node.write(&index, vec![input], may_create.0).await?;
     let item = items.pop().ok_or_else(|| Error::internal("ingest returned no result"))?;
     let telling = Telling::of(node, &index, forced_refresh);

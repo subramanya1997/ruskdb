@@ -113,7 +113,7 @@ impl Operation {
     /// Copies must not end up among what is being copied.
     async fn check_target(&self, node: &Node, snapshot: &Snapshot) -> Result<()> {
         let Kind::Copy(target) = &self.request.kind else { return Ok(()) };
-        match node.index_to_write(&target.index, target.require_alias).await {
+        match node.index_to_write(&target.index, target.goal(), false).await.map(|to| to.index) {
             Ok(index) if snapshot.indexes().any(|source| source == index) => {
                 let reason = format!("reindex cannot write into an index its reading from [{index}]");
                 Err(request::failed(&[reason]))
