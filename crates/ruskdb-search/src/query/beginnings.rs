@@ -56,12 +56,18 @@ impl Lengths {
         }
     }
 
-    /// The same for all words of a text.
+    /// The same for all words of a text. A [`Piece::Word`] is one that is cut
+    /// into a single beginning.
     pub fn cut_all(self, pieces: Vec<Piece>, indexed: Option<Self>) -> Vec<Piece> {
+        let is_single = |word: &str| self.max.min(word.chars().count()) == self.min;
         let cut = |piece: Piece| {
             let (position, length, ways) = match piece {
                 Piece::Word { position, text } => (position, 1, vec![vec![(0, text)]]),
                 Piece::Any { position, length, alternatives } => (position, length, alternatives),
+            };
+            let single = match &ways[..] {
+                [only] => length == 1 && matches!(&only[..], [(0, text)] if is_single(text)),
+                _ => false,
             };
             let mut alternatives: Vec<Vec<(usize, String)>> = Vec::new();
             for way in ways {
@@ -80,9 +86,9 @@ impl Lengths {
                 }
             }
             alternatives.retain(|way| !way.is_empty());
-            match (&mut alternatives[..], length) {
-                ([], _) => None,
-                ([only], 1) if matches!(&only[..], [(0, _)]) => {
+            match &mut alternatives[..] {
+                [] => None,
+                [only] if single => {
                     let (_, text) = only.pop()?;
                     Some(Piece::Word { position, text })
                 }
@@ -186,11 +192,15 @@ mod tests {
         let lengths = |min, max| Lengths { min, max };
         let text = || vec![word(0, "a"), word(1, "red"), word(2, "boatsman")];
         let cut = |typed: Lengths, indexed| typed.cut_all(text(), indexed);
-        // Too short a word leaves its place empty.
-        assert_eq!(cut(lengths(2, 4), Some(lengths(1, 10))), [word(1, "re"), word(2, "bo")]);
-        assert_eq!(cut(lengths(1, 4), Some(lengths(3, 10))), [word(0, "a"), word(1, "red"), word(2, "boa")]);
         let ways = |texts: &[&str]| texts.iter().map(|text| vec![(0, text.to_string())]).collect();
         let any = |position, texts| Piece::Any { position, length: 1, alternatives: ways(texts) };
+        // Too short a word leaves its place empty.
+        assert_eq!(cut(lengths(2, 4), Some(lengths(1, 10))), [any(1, &["re"]), any(2, &["bo"])]);
+        assert_eq!(cut(lengths(3, 4), Some(lengths(1, 10))), [word(1, "red"), any(2, &["boa"])]);
+        assert_eq!(
+            cut(lengths(1, 4), Some(lengths(3, 10))),
+            [word(0, "a"), any(1, &["red"]), any(2, &["boa"])]
+        );
         assert_eq!(cut(lengths(2, 3), None), [any(1, &["re", "red"]), any(2, &["bo", "boa"])]);
     }
 }

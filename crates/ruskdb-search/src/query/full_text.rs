@@ -484,7 +484,7 @@ impl Building<'_> {
             let each = steps.iter().enumerate();
             each.map(|(n, step)| finder.best_of(step, n + 1 == steps.len())).collect()
         } else {
-            let steps = written_out(steps.clone());
+            let steps = written_out(steps.clone(), Lengths::of(search_expansion).is_some());
             let last = steps.len().saturating_sub(1);
             let shingled =
                 |n: usize| shingled_word(field, &steps[n..], sizes?.shared(typed?), sizes?, self.splits());
@@ -733,7 +733,7 @@ impl Building<'_> {
         begun: Option<usize>,
         apart: bool,
     ) -> Result<Vec<Typed>> {
-        let steps = written_out(steps(pieces));
+        let steps = written_out(steps(pieces), false);
         let last = steps.len().saturating_sub(1);
         let typed = |(n, step)| self.typed_step(name, field, step, begun.filter(|_| n == last), apart);
         steps.into_iter().enumerate().map(typed).collect()

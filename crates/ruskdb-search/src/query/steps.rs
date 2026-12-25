@@ -181,7 +181,9 @@ impl Building<'_> {
         }
         self.count(words.len() + phrases.iter().map(|phrase| phrase.len()).sum::<usize>())?;
         if let Some(lengths) = self.index.beginnings(finder.name) {
-            return self.step_of_beginnings(finder, lengths, &words, &phrases, begun);
+            // A typed word that is cut into several has none near it.
+            let has_near = Lengths::of(finder.searched).is_none() || matches!(step[..], [Piece::Word { .. }]);
+            return self.step_of_beginnings(finder, lengths, (&words, &phrases), begun, has_near);
         }
         if phrases.is_empty() && words.len() > 1 {
             return Ok(SameWordQuery::boxed(words.iter().map(|word| finder.term(word)).collect()));
@@ -209,16 +211,14 @@ impl Building<'_> {
         &self,
         finder: &Finder<'_, '_>,
         lengths: Lengths,
-        words: &[&str],
-        phrases: &[&[(usize, String)]],
+        (words, phrases): (&[&str], &[&[(usize, String)]]),
         begun: bool,
+        has_near: bool,
     ) -> Result<Box<dyn Query>> {
         let Finder { field, matching, .. } = *finder;
-        // A typed word that is cut as well is several, and none is near those.
-        let is_exact = begun || Lengths::of(finder.searched).is_some();
         let mut each = Vec::with_capacity(words.len() + phrases.len());
         for word in words {
-            let edits = if is_exact { 0 } else { matching.fuzziness.edits(word) };
+            let edits = if has_near { matching.fuzziness.edits(word) } else { 0 };
             each.push(match edits {
                 _ if begun => self.begun_beginning(field, lengths, word)?,
                 0 => self.beginning(field, lengths, word),
@@ -266,8 +266,9 @@ pub(super) fn steps(pieces: Vec<Piece>) -> Vec<Vec<Piece>> {
 }
 
 /// The same steps with what a rule replaced in only one way written out,
-/// as if it had been typed like this.
-pub(super) fn written_out(steps: Vec<Vec<Piece>>) -> Vec<Vec<Piece>> {
+/// as if it had been typed like this. Words that are only `beginnings` of
+/// typed ones do not become typed ones.
+pub(super) fn written_out(steps: Vec<Vec<Piece>>, beginnings: bool) -> Vec<Vec<Piece>> {
     let mut out = Vec::with_capacity(steps.len());
     let (mut more, mut less) = (0, 0);
     for mut step in steps {
@@ -278,7 +279,11 @@ pub(super) fn written_out(steps: Vec<Vec<Piece>>) -> Vec<Vec<Piece>> {
         match &step[..] {
             [Piece::Any { position, length, alternatives }] if alternatives.len() == 1 => {
                 let word = |(at, text): &(usize, String)| {
-                    vec![Piece::Word { position: position + at, text: text.clone() }]
+                    let (position, text) = (position + at, text.clone());
+                    vec![match beginnings {
+                        true => Piece::Any { position, length: 1, alternatives: vec![vec![(0, text)]] },
+                        false => Piece::Word { position, text },
+                    }]
                 };
                 out.extend(alternatives[0].iter().map(word));
                 more += alternatives[0].last().map_or(0, |(at, _)| at + 1);

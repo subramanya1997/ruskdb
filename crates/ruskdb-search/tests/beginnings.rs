@@ -82,6 +82,9 @@ async fn every_clause_finds_words_by_their_beginnings() {
         (matching("short", "boats a", 0), with_boat),
         (matching("long", "baot", 1), with_boat),
         (matching("short", "fisching", 1), &[7]),
+        // Only one that is cut into a single beginning has others near it.
+        (matching("short", "bi", 1), &[0, 1, 2, 3, 5, 6, 7, 8]),
+        (matching("short", "biat", 1), &[6]),
         (phrase("long", "red bo"), &[2, 5]),
         (phrase("long", "bo red"), &[3]),
         (phrase("long", "of the s"), &[5]),
