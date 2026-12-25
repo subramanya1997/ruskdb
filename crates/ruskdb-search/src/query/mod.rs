@@ -32,6 +32,7 @@ use tantivy::query::{EmptyQuery, Query};
 use tantivy::schema::Field;
 use tantivy::tokenizer::{TextAnalyzer, TokenizerManager};
 
+pub(crate) use self::constant::narrowed;
 pub(crate) use self::options::{Fuzziness, ON_SHARDS, scalar_text};
 use self::options::{Options, illegal, not_yet, token, unfit, unreadable};
 use self::pattern::boosted;

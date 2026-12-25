@@ -33,6 +33,8 @@ pub(crate) struct Candidate {
     pub doc: DocAddress,
     /// The value it shares with the rest of its group.
     pub group: Option<SortValue>,
+    /// For each rescoring there was, whether it got as far as this one.
+    pub rescored: Vec<bool>,
 }
 
 /// What to look for.
@@ -277,7 +279,8 @@ impl Scan<'_> {
     fn keys(&self, segment: &SegmentReader, key_of: impl Fn(DocId) -> Option<i64>) -> Result<SegmentTop> {
         let Scan { k, descending, threshold, want_missing, .. } = *self;
         // Min-heap on (rank, earlier doc wins), holding the best k so far.
-        let mut heap: BinaryHeap<Reverse<(i64, Reverse<DocId>)>> = BinaryHeap::with_capacity(k + 1);
+        let mut heap: BinaryHeap<Reverse<(i64, Reverse<DocId>)>> =
+            BinaryHeap::with_capacity(k.min(segment.max_doc() as usize) + 1);
         let mut missing = Vec::new();
         let mut matched = 0u64;
         let alive = segment.alive_bitset();
@@ -392,6 +395,7 @@ fn by_number(
         score: None,
         doc: DocAddress::new(ord, doc),
         group: None,
+        rescored: Vec::new(),
     };
     let mut hits: Vec<Candidate> =
         top.into_iter().map(|(rank, ord, doc)| hit(value(rank), ord, doc)).collect();
@@ -455,6 +459,7 @@ fn in_place(split: &SplitStats, query: &dyn Query, wanted: &Wanted<'_>) -> Resul
                     score: None,
                     doc: DocAddress::new(ord as u32, doc),
                     group: None,
+                    rescored: Vec::new(),
                 });
                 if hits.len() >= wanted.k {
                     return Ok(Top { hits, matched: None, max_score: None });
@@ -687,14 +692,12 @@ fn combined(mode: Mode, mut values: Vec<i128>, held: Held) -> Option<i128> {
     if matches!(held, Held::Double | Held::Float) {
         let to = |key: i128| key_f64(key as i64);
         let sum: f64 = values.iter().map(|key| to(*key)).sum();
-        return Some(
-            f64_key(match mode {
-                Mode::Sum => sum,
-                Mode::Avg => sum / n as f64,
-                _ => middle(&to),
-            })
-            .into(),
-        );
+        let one = match mode {
+            Mode::Sum => sum,
+            Mode::Avg => sum / n as f64,
+            _ => middle(&to),
+        };
+        return Some(f64_key(if held == Held::Float { f64::from(one as f32) } else { one }).into());
     }
     let sum: i128 = values.iter().sum();
     let round = |n: f64| (n + 0.5).floor() as i128;
@@ -812,7 +815,7 @@ impl Segment<'_> {
     fn scan(&self, weight: &dyn Weight, scored: bool, k: usize, mut floor: Option<i128>) -> Result<Scanned> {
         let mut best = match &self.group {
             Some(_) => Best::Groups(BTreeSet::new(), HashMap::new()),
-            None => Best::Each(BinaryHeap::with_capacity(k + 1)),
+            None => Best::Each(BinaryHeap::with_capacity(k.min(self.reader.max_doc() as usize) + 1)),
         };
         let alive = self.reader.alive_bitset();
         let (first, rest) = self.lanes.split_first().ok_or_else(|| Error::internal("nothing to rank by"))?;
@@ -878,6 +881,7 @@ impl Segment<'_> {
             score: scored.then_some(entry.score),
             doc: DocAddress::new(self.ord, entry.doc),
             group,
+            rescored: Vec::new(),
         })
     }
 }

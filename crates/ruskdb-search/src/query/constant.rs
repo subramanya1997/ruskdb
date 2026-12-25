@@ -2,7 +2,9 @@
 
 use std::sync::Arc;
 
-use tantivy::query::{ConstScorer, EnableScoring, Explanation, Query, Scorer, Weight};
+use tantivy::query::{
+    AllQuery, BooleanQuery, ConstScorer, EnableScoring, Explanation, Occur, Query, Scorer, Weight,
+};
 use tantivy::{DocId, DocSet, Score, SegmentReader, TERMINATED, Term};
 
 /// Finds what `inner` finds and scores it `score`. The scores of `inner`
@@ -25,6 +27,21 @@ impl ConstantQuery {
     pub fn boosted(&self, boost: Score) -> Box<dyn Query> {
         Box::new(Self { inner: self.inner.clone(), score: self.score * boost })
     }
+}
+
+/// What everything matches, with the score it gives. As a part of a boolean
+/// query [`AllQuery`] is left out by tantivy, and its score with it.
+pub(crate) fn everything_scored(query: Box<dyn Query>) -> Box<dyn Query> {
+    if query.is::<AllQuery>() { ConstantQuery::boxed(query, 1.0) } else { query }
+}
+
+/// The matches of `query` that `filter` lets through, with their scores.
+pub(crate) fn narrowed(query: Box<dyn Query>, filter: Box<dyn Query>) -> Box<dyn Query> {
+    if query.is::<AllQuery>() {
+        return ConstantQuery::boxed(filter, 1.0);
+    }
+    let both = vec![(Occur::Must, query), (Occur::Must, ConstantQuery::boxed(filter, 0.0))];
+    Box::new(BooleanQuery::new(both))
 }
 
 /// Scoring turned off.

@@ -1,6 +1,8 @@
 //! `fields`: values as the source has them, in the form the mapping gives
 //! them.
 
+use std::collections::BTreeMap;
+
 use ruskdb_common::{Kind, Problem, Result, glob};
 use ruskdb_split::{MappedField, Scalar, ip_text};
 use serde_json::{Map, Value};
@@ -14,7 +16,7 @@ use crate::service::QueryContext;
 /// Which fields to take from the source, and how to write them.
 #[derive(Debug, Default)]
 pub(crate) struct FieldPlan {
-    mapped: Vec<(String, Format)>,
+    mapped: BTreeMap<String, Format>,
     /// Metadata, by name.
     pub system: Vec<String>,
     /// Patterns for what is not mapped.
@@ -57,8 +59,7 @@ impl FieldPlan {
                     }
                 };
                 // Of several requests for a field, the last one counts.
-                plan.mapped.retain(|(known, _)| known != name);
-                plan.mapped.push((name.clone(), format));
+                plan.mapped.insert(name.clone(), format);
             }
             if asked.include_unmapped {
                 plan.unmapped.push(asked.name.clone());
