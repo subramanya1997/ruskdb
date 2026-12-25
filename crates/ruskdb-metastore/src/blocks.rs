@@ -139,6 +139,18 @@ impl Manifest {
         }
         check(&self.config, access)
     }
+
+    /// Refuses if anything at all is in the way of using the index, also if
+    /// that would let it be deleted. For what nobody has asked for.
+    pub fn check_unblocked(&self) -> Result<()> {
+        let blocks = self.blocks();
+        if blocks.is_empty() {
+            return Ok(());
+        }
+        let described: Vec<&str> = blocks.values().map(|block| block.description).collect();
+        let reason = format!("index [{}] blocked by: [{}];", self.config.name, described.join(", "));
+        Err(Problem::new(403, "cluster_block_exception", reason).into())
+    }
 }
 
 #[cfg(test)]

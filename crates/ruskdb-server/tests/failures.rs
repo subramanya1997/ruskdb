@@ -275,7 +275,10 @@ async fn failures_are_not_kept_for_ever() {
     let second = fail(&a, "logs").await;
     let now = a.node.storage.now().await.unwrap();
     let at = async |api: &Api, days: u64| {
-        api.node.age_streams(now + days * DAY).await.unwrap();
+        // What is too old is announced at first.
+        for _ in 0..2 {
+            api.node.age_streams(now + days * DAY).await.unwrap();
+        }
         stores(api, "logs").await
     };
 

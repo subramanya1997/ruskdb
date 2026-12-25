@@ -347,6 +347,12 @@ fn filters() {
             "to be or not",
             "",
         ),
+        // A word that has lost all its letters takes up a place all the same.
+        (
+            json!({"tokenizer": "whitespace", "filter": [{"type": "pattern_replace", "pattern": "[^a-z]", "replacement": ""}, {"type": "fingerprint", "max_output_size": 5}]}),
+            "c 1 b & a",
+            "",
+        ),
         (
             json!({"tokenizer": "whitespace", "filter": [{"type": "multiplexer", "filters": ["lowercase", "lowercase, porter_stem"]}]}),
             "Pipes END",

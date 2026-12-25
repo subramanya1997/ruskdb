@@ -36,8 +36,8 @@ pub(crate) use answer::{Answers, Style};
 pub use block::MAX_BUCKETS;
 pub(crate) use block::check_buckets;
 pub(crate) use collect::{Bound, Collected, Place};
-pub(crate) use compare::{Comparison, Lookup};
-pub(crate) use metric::top::{Address, Found, hit_json};
+pub(crate) use compare::{Comparison, Loaded, Lookup};
+pub(crate) use metric::top::{Found, hit_json};
 pub(crate) use partial::Partial;
 pub(crate) use script::deadline;
 pub(crate) use source::Binding;
@@ -76,6 +76,9 @@ pub(crate) struct Request {
     pub is_fleeting: bool,
     /// The fields whose values it reads, and maybe others.
     fields: Vec<String>,
+    /// Whether anything stands in for missing values, so that it matters what
+    /// type a field has in other indexes.
+    pub fills_in: bool,
     /// Whether scripts finish the answers, and whether any of them is one of
     /// the cluster's.
     pub has_scripts: bool,
@@ -86,13 +89,16 @@ pub(crate) struct Request {
     pub has_buckets: bool,
     /// Whether each document counts once, whatever it stands for.
     counts_once: bool,
+    /// The aggregations with documents whose sources others compute with.
+    read_by_source: Vec<usize>,
 }
 
 impl Request {
     pub fn parse(json: &Value) -> Result<Self> {
         let mut fields = Vec::new();
         named_fields(json, &mut fields);
-        Ok(Self { fields, ..Self::of(tree::parse(json)?, crate::query::changes_with_time(json)) })
+        let fills_in = fills_in(json);
+        Ok(Self { fields, fills_in, ..Self::of(tree::parse(json)?, crate::query::changes_with_time(json)) })
     }
 
     fn of(level: Level, mut is_fleeting: bool) -> Self {
@@ -114,7 +120,8 @@ impl Request {
                 calls_scripts |= script.is_stored();
             }
         });
-        let fields = Vec::new();
+        let (fields, mut read_by_source) = (Vec::new(), Vec::new());
+        level.read_by_source(&mut read_by_source);
         Self {
             level,
             count,
@@ -125,9 +132,11 @@ impl Request {
             has_scripts,
             calls_scripts,
             fields,
+            fills_in: false,
             has_scripted_metrics,
             has_buckets,
             counts_once: false,
+            read_by_source,
         }
     }
 
@@ -253,6 +262,17 @@ fn named_fields(json: &Value, out: &mut Vec<String>) {
             }
         }
         _ => {}
+    }
+}
+
+/// Whether there is a `missing` beside a `field` anywhere.
+fn fills_in(json: &Value) -> bool {
+    match json {
+        Value::Array(items) => items.iter().any(fills_in),
+        Value::Object(object) => {
+            object.contains_key("missing") && object.contains_key("field") || object.values().any(fills_in)
+        }
+        _ => false,
     }
 }
 

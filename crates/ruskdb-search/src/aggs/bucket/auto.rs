@@ -6,7 +6,7 @@ use ruskdb_dates::{Interval, Rounding};
 
 use super::histogram::{Coder, Steps};
 use crate::aggs::answer::{Answer, Bucket, Finishing};
-use crate::aggs::block::{Block, Collector, Lease, MAX_BUCKETS, NOWHERE, Subs};
+use crate::aggs::block::{Block, Collector, Lease, MAX_BUCKETS, NOWHERE, Subs, check_buckets_of};
 use crate::aggs::column::{Column, Fetched};
 use crate::aggs::metric::grow;
 use crate::aggs::options::{Options, refused};
@@ -45,7 +45,21 @@ pub(crate) struct AutoHistogram {
     units: Vec<Unit>,
 }
 
+impl Unit {
+    /// Whether it is short enough for so many buckets, of which the last
+    /// begins `apart` milliseconds after the first.
+    fn has_room(&self, count: usize, apart: i64) -> bool {
+        count <= self.room && apart <= self.length.saturating_mul(self.room as i64)
+    }
+}
+
 type Buckets = Vec<(Key, Group)>;
+
+/// How far the last of them is from the first.
+fn apart(buckets: &Buckets) -> i64 {
+    let ends = buckets.first().zip(buckets.last());
+    ends.map_or(0, |((first, _), (last, _))| millis(last).saturating_sub(millis(first)))
+}
 
 fn millis(key: &Key) -> i64 {
     if let Key::Long(millis) = key { *millis } else { 0 }
@@ -92,7 +106,7 @@ impl AutoHistogram {
 
     /// Goes over to longer units until there is room for all buckets.
     fn fit(&self, mut unit: usize, mut buckets: Buckets, subs: &Level) -> Result<(usize, Buckets)> {
-        while buckets.len() > self.units[unit].room && unit + 1 < self.units.len() {
+        while !self.units[unit].has_room(buckets.len(), apart(&buckets)) && unit + 1 < self.units.len() {
             unit += 1;
             buckets = self.join(unit, buckets, subs)?;
         }
@@ -125,7 +139,7 @@ impl AutoHistogram {
     fn unit_for(&self, unit: usize, first: i64, last: i64) -> usize {
         let fits = |unit: &Unit| {
             // Where it is clear there is no need to count.
-            if (last - first) / unit.length > 2 * unit.room as i64 + 2 {
+            if last.saturating_sub(first) / unit.length > 2 * unit.room as i64 + 2 {
                 return false;
             }
             let (mut count, mut start) = (0, first);
@@ -143,9 +157,10 @@ impl AutoHistogram {
         longer.filter(|(_, unit)| fits(unit)).map(|(at, _)| at).next().unwrap_or(self.units.len() - 1)
     }
 
-    /// Adds the buckets no document is in.
-    fn fill(&self, unit: usize, buckets: Buckets) -> Buckets {
-        let rounding = &self.units[unit].rounding;
+    /// Adds the buckets no document is in. There are no more than `most` or
+    /// than one of the answer may take.
+    fn fill(&self, unit: usize, buckets: Buckets, most: usize) -> Result<Buckets> {
+        let Unit { rounding, room, .. } = &self.units[unit];
         let mut filled: Buckets = Vec::with_capacity(buckets.len());
         for (key, group) in buckets {
             while let Some(last) = filled.last().map(|(last, _)| millis(last)) {
@@ -154,21 +169,25 @@ impl AutoHistogram {
                     break;
                 }
                 filled.push((Key::Long(next), Group::default()));
+                if filled.len() >= most.max(*room) {
+                    check_buckets_of(filled.len() + 1, most)?;
+                }
             }
             filled.push((key, group));
         }
-        filled
+        Ok(filled)
     }
 
-    /// The buckets of the answer, and how many units each has.
-    fn settle(&self, keyed: Keyed, subs: &Level) -> Result<(Buckets, String)> {
+    /// The buckets of the answer, which may have `most`, and how many units
+    /// each has.
+    fn settle(&self, keyed: Keyed, subs: &Level, most: usize) -> Result<(Buckets, String)> {
         let (mut unit, mut buckets) = self.fit(keyed.unit.into(), keyed.buckets, subs)?;
         if let (Some((first, _)), Some((last, _))) = (buckets.first(), buckets.last()) {
             let better = self.unit_for(unit, millis(first), millis(last));
             if better != unit {
                 (unit, buckets) = (better, self.join(better, buckets, subs)?);
             }
-            (unit, buckets) = self.fit(unit, self.fill(unit, buckets), subs)?;
+            (unit, buckets) = self.fit(unit, self.fill(unit, buckets, most)?, subs)?;
         }
         let Unit { sign, lots, .. } = &self.units[unit];
         let mut lot = 1;
@@ -221,7 +240,7 @@ impl Aggregation for AutoHistogram {
     fn finish(&self, part: Partial, agg: &Agg, finishing: &Finishing<'_>) -> Result<Answer> {
         let shape = finishing.shape(agg);
         let keyed = if let Partial::Keyed(keyed) = part { *keyed } else { Keyed::default() };
-        let (buckets, interval) = self.settle(keyed, &agg.subs)?;
+        let (buckets, interval) = self.settle(keyed, &agg.subs, finishing.most_buckets)?;
         finishing.add_buckets(buckets.len())?;
         let mut list = Vec::with_capacity(buckets.len());
         for (key, group) in buckets {
@@ -268,11 +287,30 @@ impl Bound for BoundAuto {
 }
 
 /// What there is for a bucket of the parent.
-#[derive(Default, Clone)]
+#[derive(Clone)]
 struct Owned {
     unit: u8,
     /// Its buckets.
     numbers: Vec<u32>,
+    /// When the first and the last of them begin.
+    ends: (i64, i64),
+}
+
+impl Owned {
+    fn new(unit: u8) -> Self {
+        Self { unit, numbers: Vec::new(), ends: (i64::MAX, i64::MIN) }
+    }
+
+    fn fits(&self, units: &[Unit]) -> bool {
+        let apart = self.ends.1.saturating_sub(self.ends.0);
+        units[usize::from(self.unit)].has_room(self.numbers.len(), apart)
+    }
+}
+
+impl Default for Owned {
+    fn default() -> Self {
+        Self::new(0)
+    }
 }
 
 struct Made {
@@ -310,10 +348,13 @@ impl AutoCollector {
 
     /// The bucket of a value, which may be new.
     fn number(&mut self, owner: u32, unit: u8, code: u64, raw: u64) -> u32 {
-        let (buckets, own) = (&mut self.buckets, &mut self.owners[owner as usize].numbers);
+        let (buckets, own) = (&mut self.buckets, &mut self.owners[owner as usize]);
+        let coder = &self.coders[usize::from(unit)];
         *self.numbers.entry((owner, unit, code)).or_insert_with(|| {
+            let start = coder.as_ref().map_or(0, |coder| millis(&coder.key(code)));
+            own.ends = (own.ends.0.min(start), own.ends.1.max(start));
             buckets.push(Made { count: 0, raw, now: NOWHERE });
-            own.push(buckets.len() as u32 - 1);
+            own.numbers.push(buckets.len() as u32 - 1);
             buckets.len() as u32 - 1
         })
     }
@@ -321,15 +362,13 @@ impl AutoCollector {
     /// Goes over to longer units if there are too many buckets.
     fn make_room(&mut self, owner: u32) {
         loop {
-            let Owned { unit, numbers } = &mut self.owners[owner as usize];
-            if numbers.len() <= self.units[usize::from(*unit)].room
-                || usize::from(*unit) + 1 == self.units.len()
-            {
+            let owned = &mut self.owners[owner as usize];
+            let unit = owned.unit + 1;
+            if owned.fits(&self.units) || usize::from(unit) == self.units.len() {
                 return;
             }
-            *unit += 1;
-            let (unit, old) = (*unit, std::mem::take(numbers));
-            for old in old {
+            let old = std::mem::replace(owned, Owned::new(unit));
+            for old in old.numbers {
                 let raw = self.buckets[old as usize].raw;
                 let code = self.code(unit, raw);
                 let new = self.number(owner, unit, code, raw);
@@ -371,7 +410,7 @@ impl Collector for AutoCollector {
                 }
             } else {
                 last.2 = self.number(owner, unit, place.2, raw);
-                if self.owners[owner as usize].numbers.len() > self.units[usize::from(unit)].room {
+                if !self.owners[owner as usize].fits(&self.units) {
                     self.make_room(owner);
                     last.2 = self.now(last.2);
                 }
@@ -397,7 +436,7 @@ impl Collector for AutoCollector {
         }
         let (mut wanted, mut found) = (Vec::new(), Vec::with_capacity(owners.len()));
         for owner in owners {
-            let Owned { unit, numbers } = self.owners.get(*owner as usize).cloned().unwrap_or_default();
+            let Owned { unit, numbers, .. } = self.owners.get(*owner as usize).cloned().unwrap_or_default();
             let mut own = Vec::with_capacity(numbers.len());
             for number in numbers {
                 let Made { count, raw, .. } = self.buckets[number as usize];

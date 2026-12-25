@@ -176,6 +176,39 @@ fn disk(node: &str, disk: Option<machine::Disk>, read_only: usize) -> Indicator 
     Indicator { name: "disk", status, symptom: symptom.into(), details, trouble }
 }
 
+/// Whether data streams get to their next indexes and lose their old ones, by
+/// what this node found when it last looked.
+async fn data_stream_lifecycle(node: &Node) -> Result<Indicator> {
+    let streams = node.metastore.streams(node.config.search.manifest_staleness).await?;
+    let managed = streams.iter().filter(|(_, stream)| {
+        stream.lifecycle.as_ref().is_some_and(|it| it.enabled) || !stream.failures.indexes.is_empty()
+    });
+    let stuck: Vec<String> = node.stuck.lock().iter().cloned().collect();
+    let symptom = match (managed.count(), stuck.is_empty()) {
+        (0, _) => "No data stream has a lifecycle",
+        (_, false) => "Some indexes of data streams could not be deleted or followed by a new one.",
+        _ if !node.config.lifecycles => "This node was started without seeing to the age of data streams",
+        _ => "Data streams keep to their lifecycles",
+    };
+    Ok(Indicator {
+        name: "data_stream_lifecycle",
+        status: if stuck.is_empty() { Status::Green } else { Status::Yellow },
+        symptom: symptom.into(),
+        details: json!({
+            "stagnating_backing_indices_count": stuck.len(),
+            "total_backing_indices_in_error": stuck.len(),
+        }),
+        trouble: (!stuck.is_empty()).then(|| Trouble {
+            impact: "Old documents are kept for longer than they should be.".into(),
+            severity: 3,
+            areas: &["deployment_management"],
+            cause: "An index may not be deleted, or its data stream has no template any more.",
+            action: "See the log of this node for the reason, and what blocks the indexes have.",
+            affected: ("indices", stuck),
+        }),
+    })
+}
+
 async fn look(node: &Node) -> Result<Vec<Indicator>> {
     let (found, damaged) = node.survey_shards("*", &Expand::EVERYTHING).await?;
     for (index, error) in &damaged {
@@ -202,11 +235,7 @@ async fn look(node: &Node) -> Result<Vec<Indicator>> {
             json!({ "data": { "current_used_shards": found.len() + damaged.len() } }),
         ),
         Indicator::green("file_settings", "No file-based setting changes have occurred", Value::Null),
-        Indicator::green(
-            "data_stream_lifecycle",
-            "No data stream has a lifecycle",
-            json!({ "stagnating_backing_indices_count": 0, "total_backing_indices_in_error": 0 }),
-        ),
+        data_stream_lifecycle(node).await?,
         shards_availability(found.len(), damaged.into_iter().map(|(index, _)| index).collect()),
     ])
 }

@@ -136,6 +136,12 @@ impl Metastore {
         self.storage.delete(&pin.path(index)).await
     }
 
+    /// Whether somebody holds on to an index, at whatever version.
+    pub async fn is_held(&self, index: &str) -> Result<bool> {
+        known_name(index)?;
+        Ok(self.pins(index).await?.iter().any(|pin| !pin.has_ended()))
+    }
+
     async fn pins(&self, index: &str) -> Result<Vec<Found>> {
         let objects = self.storage.list(&prefix(index), None).await?;
         Ok(objects.into_iter().filter_map(Found::read).collect())
@@ -278,8 +284,10 @@ mod tests {
             }
         };
         end_some().await;
+        assert!(!metastore.is_held("a").await.unwrap());
         metastore.pin_first("a", &Pin { version: 1000, until: now + 1000, holder: "y" }).await.unwrap();
         assert_eq!(metastore.pins("a").await.unwrap().len(), 1);
+        assert!(metastore.is_held("a").await.unwrap());
         end_some().await;
         metastore.remove_ended_pins("a").await.unwrap();
         assert_eq!(metastore.pins("a").await.unwrap().len(), 1);

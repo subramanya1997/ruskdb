@@ -531,7 +531,11 @@ fn finish(
         None => None,
     };
     let identity = Value::Array(steps).to_string();
+    let keeps_words = parts.char_filters.is_empty()
+        && matches!(parts.tokenizer.part, Tokenizer::Keyword)
+        && indexed.iter().all(|filter| filter.keeps_words());
     let inner = Inner {
+        keeps_words,
         reads_offsets: parts.filters.iter().any(|filter| filter.part.reads_offsets),
         parts,
         indexed,

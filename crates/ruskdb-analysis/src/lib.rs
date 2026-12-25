@@ -214,6 +214,9 @@ struct Inner {
     custom: bool,
     /// See [`Registry::for_index`].
     drops_empty: bool,
+    /// Whether an index finds a word in every short ASCII text that begins
+    /// with a letter or digit.
+    keeps_words: bool,
 }
 
 /// A built analyzer. Cheap to clone.
@@ -281,6 +284,14 @@ impl Analyzer {
     pub fn single_position(&self) -> bool {
         matches!(self.0.parts.tokenizer.part, Tokenizer::Keyword)
             && self.0.indexed.iter().all(|filter| filter.keeps_positions())
+    }
+
+    /// Whether an index finds any word in `text`. For most texts that is
+    /// seen without looking for the words.
+    pub fn has_words(&self, text: &str) -> bool {
+        let begins_a_word = text.starts_with(|first: char| first.is_ascii_alphanumeric());
+        let short = text.is_ascii() && text.len() <= MAX_TOKEN_BYTES;
+        (self.0.keeps_words && begins_a_word && short) || !self.words_for_index(text).is_empty()
     }
 
     /// True when every value becomes one token at most.
