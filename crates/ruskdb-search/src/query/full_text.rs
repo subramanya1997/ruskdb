@@ -262,6 +262,12 @@ impl Building<'_> {
         }
     }
 
+    /// Whether the last word of a text goes up to its end, and may go on.
+    fn ends_in_word(&self, name: &str, text: &str, analyzer: Option<&Analyzer>) -> bool {
+        let words = self.index.spans(name, analyzer, text);
+        words.iter().map(|word| word.range.end).max() == Some(text.len())
+    }
+
     fn nothing_typed(&self, all: bool) -> Box<dyn Query> {
         // Text that analyzes to nothing matches nothing, unless asked to.
         if all { Box::new(AllQuery) } else { Box::new(EmptyQuery) }
@@ -396,6 +402,21 @@ impl Building<'_> {
     ) -> Result<Found> {
         let text = scalar_text(value)?;
         let steps = steps(self.pieces_of(name, &text, matching.analyzer.as_ref()));
+        // Ways to say it in several words are taken as begun in any case.
+        let several = |piece: &Piece| match piece {
+            Piece::Word { .. } => false,
+            Piece::Any { length, alternatives, .. } => {
+                *length > 1 || alternatives.iter().any(|way| way.len() > 1)
+            }
+        };
+        let goes_on = || {
+            self.index.is_old()
+                || steps.iter().flatten().any(several)
+                || self.ends_in_word(name, &text, matching.analyzer.as_ref())
+        };
+        let ended = matching.prefix_last && !goes_on();
+        let ended = ended.then(|| Matching { prefix_last: false, ..matching.clone() });
+        let matching = ended.as_ref().unwrap_or(matching);
         let index_expansion = self.index.mapper.index_expansion(name);
         let search_expansion = match &matching.analyzer {
             Some(analyzer) => analyzer.expansion(),
@@ -453,6 +474,7 @@ impl Building<'_> {
             indexed: index_expansion,
             searched: search_expansion,
             shingled,
+            placeless: self.index.mapped(name).is_some_and(|field| field.placeless),
             alone: steps.len() == 1 && self.index.is_old(),
         };
         let each = if self.index.is_old() {
@@ -589,7 +611,7 @@ impl Building<'_> {
         let pieces = self.pieces_of(name, &text, analyzer);
         let typed = self.typed(name, field, pieces.clone(), begun, false)?;
         let plain = typed.iter().all(|step| step.length == 1 && step.ways.len() == 1);
-        if (typed.len() > 1 || !plain) && !self.index.has_positions(field) {
+        if (typed.len() > 1 || !plain) && self.index.refuses_positions(name, field) {
             let several = |step: &Typed| {
                 let mut words = step.ways.iter().flatten();
                 words.any(|(_, words)| words.terms().len() > 1)
@@ -676,6 +698,10 @@ impl Building<'_> {
             Wanted::These(terms) if terms.len() == 1 => Some((*at, terms[0].clone())),
             _ => None,
         };
+        // Where all words of a value are in one place none follows another.
+        if !self.index.has_positions(field) {
+            return Box::new(EmptyQuery);
+        }
         if slop == 0
             && let Some(terms) = words.iter().map(term).collect::<Option<Vec<_>>>()
         {

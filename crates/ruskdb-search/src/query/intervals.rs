@@ -110,11 +110,7 @@ impl Source {
 
     fn field(&self) -> Option<Field> {
         match self {
-            Self::Words(Wanted::These(terms)) => terms.first().map(Term::field),
-            Self::Words(
-                Wanted::Like { field, .. } | Wanted::Every { field, .. } | Wanted::Between { field, .. },
-            ) => Some(*field),
-            Self::Words(Wanted::Near(near)) => Some(near.term.field()),
+            Self::Words(words) => words.field(),
             Self::Ordered(all) | Self::Adjacent(all) | Self::Unordered(all) | Self::Any(all) => {
                 all.iter().find_map(Self::field)
             }
@@ -707,7 +703,7 @@ impl Building<'_> {
             )));
         }
         self.no_part(&name, "intervals")?;
-        if !self.index.has_positions(field) {
+        if self.index.refuses_positions(&name, field) {
             let why = format!("Cannot create intervals over field [{name}] with no positions indexed");
             return Err(failed_to_create(why));
         }

@@ -31,6 +31,8 @@ pub(super) struct Finder<'a, 'm> {
     pub searched: Option<Expansion>,
     /// The shingles that the field has beside its words.
     pub shingled: Option<Made>,
+    /// Whether all words of a value are in the same place.
+    pub placeless: bool,
     /// The word is the whole query, on an index of an older format.
     pub alone: bool,
 }
@@ -55,6 +57,9 @@ impl Finder<'_, '_> {
     /// `word` does.
     fn phrase(&self, words: &[(usize, String)], word: impl Fn(&str) -> Box<dyn Query>) -> Box<dyn Query> {
         if self.matching.synonyms_as_phrases {
+            if self.placeless {
+                return Box::new(EmptyQuery);
+            }
             let terms = words.iter().map(|(at, word)| (*at, self.term(word)));
             return Box::new(PrunedPhraseQuery::new(terms.collect()));
         }

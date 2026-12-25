@@ -305,6 +305,11 @@ impl QueryBuilder {
         entry.field_type().get_index_record_option().is_some_and(|option| option.has_positions())
     }
 
+    /// Whether nobody is to ask for that, as the mapping has it.
+    fn refuses_positions(&self, name: &str, field: Field) -> bool {
+        !self.has_positions(field) && !self.mapped(name).is_some_and(|field| field.placeless)
+    }
+
     /// The fields a `fields` list names, with their boosts. `name^2` sets a
     /// boost and `*` matches any characters; with no list, every text field.
     /// Names that are not mapped are ignored, as in Elasticsearch.

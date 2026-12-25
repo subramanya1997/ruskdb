@@ -76,6 +76,9 @@ pub struct MappedField {
     pub splits_queries: bool,
     /// For counts of words: whether those taken out count as well.
     counts_gaps: bool,
+    /// For text: whether all words of a value are in the same place, and
+    /// places are left out of the index for that reason alone.
+    pub placeless: bool,
     pub(crate) flat: Option<Flat>,
     pub(crate) reading: Reading,
     pub(crate) null_value: Option<Value>,
@@ -132,6 +135,7 @@ impl MappedField {
             part: None,
             splits_queries: false,
             counts_gaps: false,
+            placeless: false,
             flat: None,
             reading: reading(config, name, &FieldMapping::new(Kind::Keyword))?,
             null_value: None,
@@ -503,6 +507,9 @@ impl Fields<'_> {
             part: None,
             splits_queries: mapping.flag("split_queries_on_whitespace", false),
             counts_gaps: mapping.flag("enable_position_increments", true),
+            placeless: index_analyzer.as_ref().is_some_and(Analyzer::single_position)
+                && self.config.can_grow()
+                && !matches!(mapping.text("index_options"), Some("docs" | "freqs")),
             flat: Flat::of(mapping),
             reading: reading(self.config, name, mapping)?,
             null_value: mapping.options.get("null_value").cloned(),

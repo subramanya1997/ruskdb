@@ -17,7 +17,7 @@ use tantivy::postings::{Postings, SegmentPostings};
 use tantivy::query::{
     Bm25StatisticsProvider, EmptyScorer, EnableScoring, Explanation, Query, Scorer, Weight,
 };
-use tantivy::schema::{Field, IndexRecordOption, Schema};
+use tantivy::schema::{Field, FieldType, IndexRecordOption, Schema};
 use tantivy::{DocId, DocSet, Score, SegmentReader, TERMINATED, TantivyError, Term};
 
 use super::automaton::Matcher;
@@ -129,6 +129,16 @@ impl Wanted {
         !matches!(self, Self::These(_) | Self::Every { .. })
     }
 
+    pub fn field(&self) -> Option<Field> {
+        match self {
+            Self::These(terms) => terms.first().map(Term::field),
+            Self::Like { field, .. } | Self::Every { field, .. } | Self::Between { field, .. } => {
+                Some(*field)
+            }
+            Self::Near(near) => Some(near.term.field()),
+        }
+    }
+
     pub fn terms(&self) -> &[Term] {
         match self {
             Self::These(terms) | Self::Every { typed: terms, .. } => terms,
@@ -213,12 +223,17 @@ pub(super) struct Words {
     /// The others, by the document they are at.
     ahead: BinaryHeap<Reverse<(DocId, usize)>>,
     doc: DocId,
+    /// All words of a value are in the first place there is.
+    placeless: bool,
 }
 
 impl Words {
     pub fn open(segment: &SegmentReader, words: &Wanted) -> tantivy::Result<Self> {
         let option = IndexRecordOption::WithFreqsAndPositions;
         let mut postings = Vec::new();
+        let field = words.field().map(|field| segment.schema().get_field_entry(field).field_type());
+        let kept = field.and_then(FieldType::get_index_record_option);
+        let placeless = kept.is_some_and(|kept| !kept.has_positions());
         if let Wanted::Every { field, matcher, .. } = words {
             let inverted = segment.inverted_index(*field)?;
             let mut stream = inverted.terms().search(&**matcher).into_stream()?;
@@ -232,7 +247,7 @@ impl Words {
             }
         }
         let ahead = postings.iter().enumerate().map(|(n, postings)| Reverse((postings.doc(), n)));
-        let mut words = Self { ahead: ahead.collect(), postings, here: Vec::new(), doc: 0 };
+        let mut words = Self { ahead: ahead.collect(), postings, here: Vec::new(), doc: 0, placeless };
         words.settle();
         Ok(words)
     }
@@ -290,6 +305,10 @@ impl Words {
     /// Where, in order.
     pub fn positions(&mut self, out: &mut Vec<u32>) {
         out.clear();
+        if self.placeless {
+            out.extend((!self.here.is_empty()).then_some(0));
+            return;
+        }
         for n in &self.here {
             self.postings[*n].append_positions_with_offset(0, out);
         }

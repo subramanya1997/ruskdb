@@ -8,7 +8,7 @@ use ruskdb_common::{FieldType, Kind, Part, Result};
 use ruskdb_split::MappedField;
 use serde_json::Value;
 use tantivy::Term;
-use tantivy::query::{EmptyQuery, EnableScoring, Query, Scorer, Weight};
+use tantivy::query::{AllQuery, EmptyQuery, EnableScoring, Query, Scorer, Weight};
 use tantivy::schema::Field;
 use tantivy::{DocId, DocSet, Score, SegmentReader, TERMINATED};
 use tantivy_common::BitSet;
@@ -121,9 +121,10 @@ impl QueryBuilder {
         self.mapper.mapped(name).is_none_or(|field| field.kind != Kind::MatchOnlyText)
     }
 
-    /// `query`, whose matches are all the same if the field says so.
+    /// `query`, whose matches are all the same if the field says so. One for
+    /// everything stays what it is, as it may say that no word was typed.
     pub(super) fn scored(&self, name: &str, query: Box<dyn Query>) -> Box<dyn Query> {
-        if self.is_scored(name) { query } else { self.unweighed(query) }
+        if self.is_scored(name) || query.is::<AllQuery>() { query } else { self.unweighed(query) }
     }
 }
 
@@ -292,7 +293,7 @@ impl Building<'_> {
             let words = places.pop().filter(|_| places.is_empty()).map(|place| place.joined(field));
             return Ok(words.map_or(Box::new(EmptyQuery), SameWordQuery::boxed));
         };
-        if !self.index.has_positions(field) {
+        if self.index.refuses_positions(name, field) {
             let why = format!("the shingles of the field [{name}], which was indexed without position data");
             return Err(not_yet(why));
         }
