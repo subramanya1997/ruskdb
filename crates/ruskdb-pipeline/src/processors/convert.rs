@@ -60,7 +60,7 @@ impl Type {
     }
 
     fn convert(self, value: &Value) -> Result<Value> {
-        if value.is_null() {
+        if value.is_null() && self != Type::Auto {
             return Err(thrown("null_pointer_exception", "there is a null among the values to convert"));
         }
         let failed =
