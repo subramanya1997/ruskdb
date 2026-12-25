@@ -154,7 +154,7 @@ async fn words_find_synonyms() {
             "format": format,
             "analysis": {
                 "filter": { "names": { "type": "synonym_graph", "synonyms": [
-                    "big apple, new york", "loud, noisy", "tree => oak wood"
+                    "big apple, new york", "loud, noisy", "tree => oak wood", "lode, big york"
                 ] } },
                 "analyzer": { "asked": { "tokenizer": "standard", "filter": ["lowercase", "names"] } },
             },
@@ -210,6 +210,13 @@ async fn words_find_synonyms() {
         let found = scores(&cluster, &query).await;
         assert!(same(&found, &wanted), "{query}: {found:?}");
     }
+
+    // Neither is one that stands for several. Elasticsearch looks for words
+    // like it here, and only here.
+    let known = json!({ "match": { "t": { "query": "lode", "fuzziness": 2 } } });
+    let found = scores(&cluster, &known).await;
+    assert_eq!(found, scores(&cluster, &json!({ "match_phrase": { "t": "big york" } })).await);
+    assert_eq!(found.len(), 1);
 
     // An older index goes by the best of them.
     let found = scores(&index(1).await, &json!({ "match": { "t": "loud" } })).await;
