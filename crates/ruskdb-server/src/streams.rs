@@ -668,6 +668,8 @@ impl Node {
 
 #[cfg(test)]
 mod tests {
+    use ruskdb_common::Mapping;
+
     use super::*;
     use crate::NodeConfig;
 
@@ -676,14 +678,16 @@ mod tests {
     async fn an_index_that_has_not_joined_is_as_it_was() {
         let dir = tempfile::tempdir().unwrap();
         let node = Node::open(NodeConfig::in_memory(dir.path())).unwrap();
-        let config = IndexConfig { name: "a".into(), ..IndexConfig::default() };
+        let mapping = json!({ "properties": { "@timestamp": { "type": "date" } } });
+        let mapping = Mapping::from_request(&mapping).unwrap();
+        let config = IndexConfig { name: "a".into(), mapping, ..IndexConfig::default() };
         let before = node.create_index(config).await.unwrap();
         let is_hidden = async || node.metastore.refresh("a").await.unwrap().config.is_hidden();
         let refused = async {
             assert!(is_hidden().await);
             Err::<(), _>(Error::invalid("no"))
         };
-        assert!(node.adopting(&[&before], refused).await.is_err());
+        assert!(node.adopting(&[&before], refused).await.unwrap_err().to_string().contains("no"));
         assert!(!is_hidden().await);
         // It has joined, but the answer got lost, or somebody else was faster.
         let lost = async {
@@ -691,7 +695,7 @@ mod tests {
             node.metastore.change_names(|_, streams| streams.create("s", stream.clone())).await?;
             Err::<(), _>(Error::internal("lost"))
         };
-        assert!(node.adopting(&[&before], lost).await.is_err());
+        assert!(node.adopting(&[&before], lost).await.unwrap_err().to_string().contains("lost"));
         assert!(is_hidden().await);
     }
 
