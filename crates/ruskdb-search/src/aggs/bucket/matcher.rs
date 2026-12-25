@@ -23,7 +23,7 @@ impl Matcher {
     pub fn bind(dsl: &Value, binding: &Binding<'_>) -> Result<Self> {
         match dsl.as_object().is_some_and(|query| query.is_empty()) {
             true => Err(empty_query()),
-            false => Ok(Self(binding.ctx.builder.build_at(dsl, binding.now)?.query)),
+            false => Ok(Self(binding.ctx.builder.build_on(dsl, binding.occasion)?.query)),
         }
     }
 

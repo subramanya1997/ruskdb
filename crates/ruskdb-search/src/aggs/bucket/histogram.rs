@@ -126,8 +126,8 @@ impl Aggregation for Histogram {
         Order::resolve(&self.order, &agg.subs)?;
         let accepts = if let Steps::Dates(_) = self.how { Accepts::Dates } else { Accepts::Numbers };
         let values = self.source.bind(binding, accepts, self.kind())?;
-        let extended = self.extended.resolve(&values, binding.now)?;
-        let mut hard = self.hard.resolve(&values, binding.now)?;
+        let extended = self.extended.resolve(&values, binding.occasion.now)?;
+        let mut hard = self.hard.resolve(&values, binding.occasion.now)?;
         for (limits, key) in [(&extended, "extended_bounds"), (&hard, "hard_bounds")] {
             if let (Some(min), Some(max)) = (limits.min, limits.max)
                 && min > max

@@ -6,12 +6,16 @@ use std::net::Ipv6Addr;
 
 use ruskdb_common::{Error, FieldType, Kind, Problem, Result, java_text};
 use ruskdb_dates::DateFormat;
+use ruskdb_script::Context;
 use ruskdb_split::{DocMapper, Scalar, ip_text, parse_ip};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::request::{Missing, Mode, NumericType, SortKey};
+use crate::query::{Occasion, QueryBuilder};
+use crate::request::{Missing, Mode, NumericType, ScriptKind, SortKey, SortScript};
 use crate::response::single;
+use crate::scripts::Ready;
+use crate::software_version::SoftwareVersion;
 
 /// What a hit is ranked by, for one key. Numbers of documents without a
 /// value are the extreme ones that put them where they belong, as in
@@ -28,6 +32,7 @@ pub(crate) enum SortValue {
     Double(f64),
     Text(String),
     Ip(Ipv6Addr),
+    Version(SoftwareVersion),
 }
 
 mod bits32 {
@@ -69,7 +74,7 @@ impl SortValue {
     /// Ascending order. Values that cannot be compared are equal; whether
     /// there are any is checked beforehand.
     fn compare(&self, other: &Self) -> Ordering {
-        use SortValue::{Ip, Long, Text, Unsigned};
+        use SortValue::{Ip, Long, Text, Unsigned, Version};
         let whole = |value: &Self| match value {
             Long(n) => Some(i128::from(*n)),
             Unsigned(n) => Some(i128::from(*n)),
@@ -78,6 +83,7 @@ impl SortValue {
         match (self, other) {
             (Text(a), Text(b)) => a.cmp(b),
             (Ip(a), Ip(b)) => a.cmp(b),
+            (Version(a), Version(b)) => a.cmp(b),
             _ => match (whole(self), whole(other)) {
                 (Some(a), Some(b)) => a.cmp(&b),
                 (Some(a), None) => whole_and_double(a, other.number()),
@@ -116,6 +122,8 @@ pub(crate) enum Held {
     Text,
     Ip,
     Bytes,
+    /// Made by scripts only.
+    Version,
 }
 
 impl Held {
@@ -139,7 +147,7 @@ impl Held {
     }
 
     pub(crate) fn is_number(self) -> bool {
-        !matches!(self, Held::Text | Held::Ip | Held::Bytes)
+        !matches!(self, Held::Text | Held::Ip | Held::Bytes | Held::Version)
     }
 
     /// The name for it in errors about fields that do not go together.
@@ -148,7 +156,7 @@ impl Held {
             Held::Int => "INT",
             Held::Double => "DOUBLE",
             Held::Float => "FLOAT",
-            Held::Text | Held::Ip | Held::Bytes => "STRING",
+            Held::Text | Held::Ip | Held::Bytes | Held::Version => "STRING",
             _ => "LONG",
         }
     }
@@ -162,7 +170,7 @@ impl Held {
             (Held::Unsigned, false) => SortValue::Unsigned(0),
             (Held::Double | Held::Float, true) => SortValue::Double(f64::INFINITY),
             (Held::Double | Held::Float, false) => SortValue::Double(f64::NEG_INFINITY),
-            (Held::Text | Held::Ip | Held::Bytes, _) => SortValue::Missing,
+            (Held::Text | Held::Ip | Held::Bytes | Held::Version, _) => SortValue::Missing,
             // Dates counted in nanoseconds begin in 1970.
             (Held::Nanos, false) => SortValue::Long(0),
             (_, true) => SortValue::Long(i64::MAX),
@@ -180,6 +188,8 @@ pub(crate) enum By {
     Column(Held),
     /// The name of the index.
     Index(String),
+    /// What a script says.
+    Script(Ready),
     /// A field this index does not have.
     Nothing,
 }
@@ -245,8 +255,18 @@ impl Key {
         Self::new("_score", By::Score, Held::Float, true)
     }
 
-    fn resolve(key: &SortKey, mapper: &DocMapper, index: &str, number: u64) -> Result<Self> {
+    fn resolve(key: &SortKey, builder: &QueryBuilder, occasion: &Occasion, number: u64) -> Result<Self> {
+        let (mapper, index) = (builder.mapper(), &*builder.fields().index);
         let plain = |by: By, held: Held| Self::new(&key.field, by, held, key.descending);
+        if let Some(SortScript { kind, script }) = &key.script {
+            let (context, held) = match kind {
+                ScriptKind::Number => (Context::NumberSort, Held::Double),
+                ScriptKind::Text => (Context::StringSort, Held::Text),
+                ScriptKind::Version => (Context::BytesRefSort, Held::Version),
+            };
+            let ready = Ready::new(script.clone(), context, builder.fields(), occasion)?;
+            return Ok(plain(By::Script(ready), held));
+        }
         match key.field.as_str() {
             "_score" => return Ok(plain(By::Score, Held::Float)),
             "_doc" => return Ok(plain(By::Place(0), Held::Long)),
@@ -395,7 +415,6 @@ impl Key {
 
     /// A value given in `search_after`.
     fn after(&self, value: &Value, at: usize, mapper: &DocMapper) -> Result<SortValue> {
-        let failed = || illegal(format!("Failed to parse search_after value for field [{}].", self.field));
         if value.is_null() {
             return match (self.held.is_number(), self.format.is_some()) {
                 (false, _) => Ok(SortValue::Missing),
@@ -409,10 +428,19 @@ impl Key {
             };
         }
         let text = java_text(value);
+        let failed = || {
+            let cause = format!("For input string: \"{text}\"");
+            let cause = Problem::bad("number_format_exception", cause);
+            let reason = format!("Failed to parse search_after value for field [{}].", self.field);
+            Error::from(Problem::bad("illegal_argument_exception", reason).because(cause))
+        };
         Ok(match self.held {
             _ if self.by == By::Score => SortValue::Score(text.parse().map_err(|_| failed())?),
             Held::Text => SortValue::Text(text),
-            Held::Ip => SortValue::Ip(parse_ip(&text).ok_or_else(failed)?),
+            Held::Version => SortValue::Version(SoftwareVersion::new(text)),
+            Held::Ip => SortValue::Ip(parse_ip(&text).ok_or_else(|| {
+                illegal(format!("Failed to parse search_after value for field [{}].", self.field))
+            })?),
             Held::Double => SortValue::Double(text.parse().map_err(|_| failed())?),
             // Read with the digits it has, which are those that are shown.
             Held::Float => SortValue::Double(text.parse::<f32>().map_err(|_| failed())?.into()),
@@ -464,6 +492,7 @@ impl Key {
                 None => (*n).into(),
             },
             SortValue::Unsigned(n) => (*n).into(),
+            SortValue::Double(n) if n.is_nan() => "NaN".into(),
             SortValue::Double(n) if n.is_infinite() => {
                 if *n > 0.0 {
                     "Infinity".into()
@@ -475,7 +504,13 @@ impl Key {
             SortValue::Double(n) => (*n).into(),
             SortValue::Text(text) => text.clone().into(),
             SortValue::Ip(ip) => ip_text(*ip).into(),
+            SortValue::Version(version) => version.text.clone().into(),
         }
+    }
+
+    /// Whether a script makes words to order by, which no column has.
+    pub(crate) fn is_worded(&self) -> bool {
+        matches!(self.by, By::Script(_)) && !self.held.is_number()
     }
 }
 
@@ -512,12 +547,13 @@ impl Ranking {
         keys: &[SortKey],
         after: Option<&[Value]>,
         track_scores: bool,
-        mapper: &DocMapper,
-        index: &str,
+        builder: &QueryBuilder,
+        occasion: &Occasion,
         number: u64,
     ) -> Result<Self> {
+        let mapper = builder.mapper();
         let keys: Vec<Key> =
-            keys.iter().map(|key| Key::resolve(key, mapper, index, number)).collect::<Result<_>>()?;
+            keys.iter().map(|key| Key::resolve(key, builder, occasion, number)).collect::<Result<_>>()?;
         let after = match after {
             None => None,
             Some(_) if keys.is_empty() => return Err(illegal("Sort must contain at least one field.")),

@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
-use ruskdb_common::{Error, FailedShard, IndexConfig, KeptSource, Problem, Result};
+use ruskdb_common::{Error, FailedShard, IndexConfig, KeptSource, Problem, Result, StoredScripts};
 use ruskdb_metastore::{Access, Expand, Manifest, Metastore, SplitMeta, Target, VersionsMeta, split_key};
 use ruskdb_split::{DeletedDocs, DocMapper, SplitCache, SplitDirectory, SplitNumbers, Versions, read_error};
 use ruskdb_storage::Storage;
@@ -37,6 +37,7 @@ use crate::request::{SearchRequest, SourceFilter, StoredFields, TrackTotal};
 use crate::response::{Hit, SearchResponse};
 use crate::restrict::IdHashes;
 use crate::suggest::Vocabulary;
+use crate::turn;
 
 pub use capabilities::FieldsAsked;
 pub use snapshot::Snapshot;
@@ -183,7 +184,7 @@ struct Inner {
     /// Aggregations over all of a split, by (view, aggregations).
     whole_aggs: moka::sync::Cache<(String, String), Arc<Vec<aggs::Partial>>>,
     /// Turns at the cores, see `SearchConfig::max_concurrent_searches`.
-    cores: tokio::sync::Semaphore,
+    cores: Arc<tokio::sync::Semaphore>,
     /// Turns at waiting for the bucket, see `SearchConfig::max_remote_fetches`.
     remote_fetches: Arc<tokio::sync::Semaphore>,
     /// Turns at building queries that take a while to build.
@@ -274,7 +275,7 @@ fn join_err(e: tokio::task::JoinError) -> Error {
 impl SearchService {
     pub fn new(storage: Storage, metastore: Metastore, config: SearchConfig) -> Self {
         let readers = moka::future::Cache::builder().max_capacity(config.max_open_splits).build();
-        let cores = tokio::sync::Semaphore::new(config.max_concurrent_searches.max(1));
+        let cores = Arc::new(tokio::sync::Semaphore::new(config.max_concurrent_searches.max(1)));
         let remote_fetches = Arc::new(tokio::sync::Semaphore::new(config.max_remote_fetches.max(1)));
         let slow_builds = tokio::sync::Semaphore::new((config.max_concurrent_searches / 2).max(1));
         let pool = rayon::ThreadPoolBuilder::new()
@@ -498,6 +499,22 @@ impl SearchService {
     /// work, which carries on when whoever asked for it has gone.
     async fn remote_turn(&self) -> Result<tokio::sync::OwnedSemaphorePermit> {
         self.inner.remote_fetches.clone().acquire_owned().await.map_err(Error::internal)
+    }
+
+    /// Does `work` that keeps a core busy, once it is its turn. It carries on
+    /// when whoever asked for it has gone, and so does the turn.
+    async fn compute<T: Send + 'static>(&self, work: impl FnOnce() -> T + Send + 'static) -> Result<T> {
+        let cores = self.inner.cores.clone();
+        let turn = cores.clone().acquire_owned().await.map_err(Error::internal)?;
+        tokio::task::spawn_blocking(move || turn::during(&cores, turn, work)).await.map_err(join_err)
+    }
+
+    /// The scripts of the cluster, if a request may call them by name.
+    async fn scripts_if(&self, may_call: bool) -> Result<Arc<StoredScripts>> {
+        match may_call {
+            true => self.inner.metastore.registry().read(self.inner.config.manifest_staleness).await,
+            false => Ok(Arc::default()),
+        }
     }
 
     /// The versions and sequence numbers in an open split of an index.

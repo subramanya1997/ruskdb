@@ -15,6 +15,7 @@ use super::column::{Column, Filler};
 use super::decimal::Decimal;
 use super::options::{Options, no_number, not_yet, refused};
 use super::value::{Format, Held};
+use crate::query::Occasion;
 use crate::ranking::Ranking;
 use crate::service::QueryContext;
 
@@ -26,8 +27,7 @@ pub(crate) struct Binding<'a> {
     pub ctx: &'a Arc<QueryContext>,
     /// What documents have to match to be there at all.
     pub filter: Option<&'a Value>,
-    /// What `now` stands for, in nanoseconds.
-    pub now: i128,
+    pub occasion: &'a Occasion,
 }
 
 /// The kinds of fields an aggregation takes.

@@ -7,12 +7,14 @@ use ruskdb_dates::DateFormat;
 use ruskdb_split::{DocNumbers, IGNORED_FIELD, Names, ROUTING_FIELD, base64_text, ip_text, read_error};
 use serde_json::Value;
 use tantivy::columnar::{BytesColumn, Column, StrColumn};
+use tantivy::index::SegmentId;
 use tantivy::{DateTime, DocId, SegmentReader};
 
 use crate::decimal::DecimalFormat;
 use crate::leaf::err;
 use crate::ranking::{Held, no_column};
 use crate::request::FieldAsked;
+use crate::scripts::{Ready, Run};
 use crate::service::QueryContext;
 
 /// How the values of a field are written.
@@ -131,6 +133,8 @@ impl Values {
             Held::Ip => columns.column_opt(name).map_err(err)?.map(Self::Ip),
             Held::Text => columns.str(name).map_err(err)?.map(Self::Text),
             Held::Bytes => columns.bytes(name).map_err(err)?.map(Self::Bytes),
+            // No column has any.
+            Held::Version => None,
         }
         .unwrap_or(Self::None))
     }
@@ -213,18 +217,31 @@ pub(crate) fn show_date(nanos: i64, format: &Format) -> Value {
     }
 }
 
-/// Columns opened for one page, each once.
+/// Columns opened for one page, each once, and what runs its scripts.
 #[derive(Default)]
-pub(crate) struct Opened(HashMap<(tantivy::index::SegmentId, String), Values>);
+pub(crate) struct Opened {
+    columns: HashMap<(SegmentId, String), Values>,
+    runs: Vec<(SegmentId, Ready, Run)>,
+}
 
 impl Opened {
     pub fn get(&mut self, segment: &SegmentReader, name: &str, held: Held) -> Result<&Values> {
-        match self.0.entry((segment.segment_id(), name.to_string())) {
+        match self.columns.entry((segment.segment_id(), name.to_string())) {
             std::collections::hash_map::Entry::Occupied(found) => Ok(found.into_mut()),
             std::collections::hash_map::Entry::Vacant(free) => {
                 Ok(free.insert(Values::open(segment, name, held)?))
             }
         }
+    }
+
+    pub fn run(&mut self, script: &Ready, segment: &SegmentReader) -> &mut Run {
+        let id = segment.segment_id();
+        let found = self.runs.iter().position(|(of, ready, _)| *of == id && ready == script);
+        let at = found.unwrap_or_else(|| {
+            self.runs.push((id, script.clone(), script.on(segment)));
+            self.runs.len() - 1
+        });
+        &mut self.runs[at].2
     }
 
     pub fn show(

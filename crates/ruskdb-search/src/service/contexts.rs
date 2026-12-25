@@ -82,6 +82,7 @@ impl Remembered {
         let Self::At(position) = self else { return 160 };
         let value = |value: &SortValue| match value {
             SortValue::Text(text) => text.len() + 32,
+            SortValue::Version(version) => 3 * version.text.len() + 64,
             _ => 32,
         };
         let after: usize = position.after.iter().flatten().map(value).sum();

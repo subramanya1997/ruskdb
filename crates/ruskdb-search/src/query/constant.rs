@@ -5,7 +5,9 @@ use std::sync::Arc;
 use tantivy::query::{
     AllQuery, BooleanQuery, ConstScorer, EnableScoring, Explanation, Occur, Query, Scorer, Weight,
 };
-use tantivy::{DocId, DocSet, Score, SegmentReader, TERMINATED, Term};
+use tantivy::{DocId, DocSet, Score, SeekDangerResult, SegmentReader, TERMINATED, Term};
+
+use super::scripts::{ScriptQuery, asks_script};
 
 /// Finds what `inner` finds and scores it `score`. The scores of `inner`
 /// are never worked out, and the best hits are simply the first ones.
@@ -48,7 +50,11 @@ pub(crate) fn narrowed(query: Box<dyn Query>, filter: Box<dyn Query>) -> Box<dyn
     if query.is::<AllQuery>() {
         return ConstantQuery::boxed(filter, 1.0);
     }
-    let both = vec![(Occur::Must, query), (Occur::Must, ConstantQuery::boxed(filter, 0.0))];
+    let scripts_last = asks_script(&*query);
+    let mut both = vec![(Occur::Must, query), (Occur::Must, ConstantQuery::boxed(filter, 0.0))];
+    if scripts_last {
+        both.reverse();
+    }
     Box::new(BooleanQuery::new(both))
 }
 
@@ -64,7 +70,11 @@ impl Query for ConstantQuery {
     fn weight(&self, scoring: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
         let scored = scoring.is_scoring_enabled();
         let inner = self.inner.weight(unscored(scoring))?;
-        Ok(if scored { Box::new(ConstantWeight { inner, score: self.score }) } else { inner })
+        if !scored {
+            return Ok(inner);
+        }
+        let words = self.inner.downcast_ref::<ScriptQuery>().map(ScriptQuery::to_string);
+        Ok(Box::new(ConstantWeight { inner, score: self.score, words }))
     }
 
     fn query_terms<'a>(&'a self, visitor: &mut dyn FnMut(&'a Term, bool)) {
@@ -75,6 +85,8 @@ impl Query for ConstantQuery {
 struct ConstantWeight {
     inner: Box<dyn Weight>,
     score: Score,
+    /// What it is called in an explanation, if it has a name of its own.
+    words: Option<String>,
 }
 
 impl Weight for ConstantWeight {
@@ -82,11 +94,24 @@ impl Weight for ConstantWeight {
         Ok(Box::new(ConstScorer::new(self.inner.scorer(reader, 1.0)?, self.score * boost)))
     }
 
+    fn scorer_danger(
+        &self,
+        reader: &SegmentReader,
+        target: DocId,
+        boost: Score,
+    ) -> tantivy::Result<(SeekDangerResult, Box<dyn Scorer>)> {
+        let (found, inner) = self.inner.scorer_danger(reader, target, 1.0)?;
+        Ok((found, Box::new(ConstScorer::new(inner, self.score * boost))))
+    }
+
     fn explain(&self, reader: &SegmentReader, doc: DocId) -> tantivy::Result<Explanation> {
-        let mut scorer = self.inner.scorer(reader, 1.0)?;
-        match scorer.doc() <= doc && scorer.seek(doc) == doc {
-            true => Ok(Explanation::new("the same score for every match", self.score)),
-            false => Err(no_match(doc)),
+        match self.inner.scorer_danger(reader, doc, 1.0)?.0 {
+            SeekDangerResult::Found => Ok(match &self.words {
+                Some(words) if self.score == 1.0 => Explanation::new_with_string(words.clone(), 1.0),
+                Some(words) => Explanation::new_with_string(format!("{words}^{:?}", self.score), self.score),
+                None => Explanation::new("the same score for every match", self.score),
+            }),
+            SeekDangerResult::SeekLowerBound(_) => Err(no_match(doc)),
         }
     }
 
