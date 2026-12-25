@@ -155,6 +155,8 @@ impl Held {
             (Held::Double | Held::Float, true) => SortValue::Double(f64::INFINITY),
             (Held::Double | Held::Float, false) => SortValue::Double(f64::NEG_INFINITY),
             (Held::Text | Held::Ip, _) => SortValue::Missing,
+            // Dates counted in nanoseconds begin in 1970.
+            (Held::Nanos, false) => SortValue::Long(0),
             (_, true) => SortValue::Long(i64::MAX),
             (_, false) => SortValue::Long(i64::MIN),
         }

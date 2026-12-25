@@ -10,7 +10,7 @@ use ruskdb_storage::{Storage, StorageOptions};
 use ruskdb_testkit::{LogGenerator, logs_config, memory_storage_with};
 use tantivy::collector::{Count, TopDocs};
 use tantivy::query::{AllQuery, TermQuery};
-use tantivy::schema::{IndexRecordOption, Value as _};
+use tantivy::schema::{IndexRecordOption, STRING, Schema, Value as _};
 use tantivy::{Index, IndexWriter, ReloadPolicy, Searcher, TantivyDocument, Term};
 
 /// Indexes `docs` generated documents into `dir` over `commits` commits, so
@@ -209,6 +209,30 @@ async fn corrupt_footers_are_rejected() {
         let result =
             SplitDirectory::open(storage.clone(), name, size, split.footer_offset.min(size - 1)).await;
         assert!(result.is_err(), "{name} should fail to open");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_split_is_not_read_with_the_fields_of_another_mapping() {
+    let (mapper, split) = built(10, 1);
+    let storage = memory_storage_with(StorageOptions::default());
+    storage.put("s.split", split.data.clone()).await.unwrap();
+    let size = split.data.len() as u64;
+    let open = || SplitDirectory::open(storage.clone(), "s.split", size, split.footer_offset);
+    let schema = |skip: usize, more: bool| {
+        let mut builder = Schema::builder();
+        for (_, entry) in mapper.schema().fields().skip(skip) {
+            builder.add_field(entry.clone());
+        }
+        if more {
+            builder.add_text_field("later", STRING);
+        }
+        builder.build()
+    };
+    for (skip, more, fits) in [(0, false, true), (0, true, true), (1, false, false), (1, true, false)] {
+        let (directory, schema) = (open().await.unwrap(), schema(skip, more));
+        let seen = tokio::task::spawn_blocking(move || directory.with_schema(&schema).map(|_| ())).await;
+        assert_eq!(seen.unwrap().is_ok(), fits, "{skip} {more}");
     }
 }
 
