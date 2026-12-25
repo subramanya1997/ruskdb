@@ -188,7 +188,11 @@ fn box_of(part: &Partial) -> [(&'static str, f64); 7] {
 
 impl Aggregation for Percentiles {
     fn bind(&self, binding: &Binding<'_>, _: &Agg) -> Result<Box<dyn Bound>> {
-        let values = self.source.bind(binding, Accepts::Numbers, self.name())?;
+        let accepts = match self.asked {
+            Asked::Deviation | Asked::Boxplot => Accepts::Quantities,
+            _ => Accepts::Numbers,
+        };
+        let values = self.source.bind(binding, accepts, self.name())?;
         Ok(Box::new(BoundPercentiles { values, method: self.method, asked: self.asked.clone() }))
     }
 

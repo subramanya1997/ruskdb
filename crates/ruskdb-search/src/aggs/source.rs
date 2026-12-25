@@ -30,7 +30,10 @@ pub(crate) struct Binding<'a> {
 /// The kinds of fields an aggregation takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Accepts {
+    /// Numbers, dates and booleans.
     Numbers,
+    /// Numbers alone.
+    Quantities,
     Dates,
     Words,
     Addresses,
@@ -179,6 +182,7 @@ impl Source {
             FieldType::Ip => Held::Address,
         };
         let taken = match accepts {
+            Accepts::Quantities => held.is_number(),
             Accepts::Numbers => held.is_number() || held.is_date() || held == Held::Boolean,
             Accepts::Dates => held.is_number() || held.is_date() || held == Held::Boolean,
             Accepts::Words => held == Held::Word,
@@ -219,7 +223,7 @@ impl Source {
             (Some("boolean"), _) => Held::Boolean,
             (Some("ip"), _) | (None, Accepts::Addresses) => Held::Address,
             (Some("long" | "integer" | "short" | "byte" | "number" | "numeric"), _) => Held::Long,
-            (Some("double" | "float"), _) | (None, Accepts::Numbers) => Held::Double,
+            (Some("double" | "float"), _) | (None, Accepts::Numbers | Accepts::Quantities) => Held::Double,
             _ => Held::Word,
         };
         let format = match (held, &self.format) {

@@ -37,8 +37,15 @@ pub(crate) fn in_format(number: f64, format: &Format) -> Option<Value> {
         Format::Plain => None,
         Format::Boolean => Some((number != 0.0).into()),
         Format::Unsigned => Some(number_json(number)),
-        _ => format.number(number).map(Value::String),
+        // No moment is that far off.
+        Format::Date(_) if number.abs() >= i64::MAX as f64 => Some(Value::Null),
+        _ => as_text(number, format),
     }
+}
+
+/// The same where it is always text.
+pub(crate) fn as_text(number: f64, format: &Format) -> Option<Value> {
+    format.number(number).map(Value::String)
 }
 
 /// `null` for what is no number.
@@ -52,20 +59,19 @@ pub(crate) fn by_number(list: &[(f64, f64)], keyed: bool, format: &Format) -> Va
         let mut out = Map::new();
         for (key, value) in list {
             let key = java_double(*key);
-            if value.is_finite() && !matches!(format, Format::Plain | Format::Boolean | Format::Unsigned) {
-                put(&mut out, &key, *value, format);
-            } else {
-                out.insert(key, or_null(*value));
+            if let Some(text) = as_text(*value, format).filter(|_| value.is_finite()) {
+                out.insert(format!("{key}_as_string"), text);
             }
+            out.insert(key, or_null(*value));
         }
         return Value::Object(out);
     }
     let one = |(key, value): &(f64, f64)| {
         let mut out = Map::new();
         out.insert("key".into(), number_json(*key));
-        match value.is_finite() {
-            true => put(&mut out, "value", *value, format),
-            false => drop(out.insert("value".into(), Value::Null)),
+        out.insert("value".into(), or_null(*value));
+        if let Some(text) = as_text(*value, format).filter(|_| value.is_finite()) {
+            out.insert("value_as_string".into(), text);
         }
         Value::Object(out)
     };

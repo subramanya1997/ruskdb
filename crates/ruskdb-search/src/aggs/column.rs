@@ -56,6 +56,9 @@ pub(crate) struct Fetched {
     pub at: Vec<u32>,
     /// Every document has exactly one value.
     pub aligned: bool,
+    /// Set by who does not need to know whose value each is. Then `at` may
+    /// be left empty.
+    pub only_values: bool,
     rows: Vec<u32>,
     /// To work with.
     found: Vec<u32>,
@@ -322,7 +325,7 @@ impl Column {
                     out.aligned = true;
                     return;
                 }
-                out.find(present, docs);
+                out.find(present, docs, !out.only_values);
                 self.read_rows(&out.rows, &mut out.raws);
             }
             ColumnIndex::Multivalued(index) if self.fill.is_none() => {
@@ -429,8 +432,9 @@ impl Fetched {
         Self { raws, aligned: true, ..Self::default() }
     }
 
-    /// Finds the rows of documents that have up to one.
-    fn find(&mut self, present: &OptionalIndex, docs: &[DocId]) {
+    /// Finds the rows of documents that have up to one, and with `places`
+    /// whose they are.
+    fn find(&mut self, present: &OptionalIndex, docs: &[DocId], places: bool) {
         self.rows.clear();
         self.at.clear();
         if let Some(first) = run(docs) {
@@ -444,7 +448,7 @@ impl Fetched {
         self.found.clear();
         present.rank_if_exists_batch(docs, &mut self.found, &mut self.rows);
         self.aligned = self.found.len() == docs.len();
-        if !self.aligned {
+        if places && !self.aligned {
             // Most often all of a stretch have a value, or few do.
             const STRETCH: usize = 16;
             let (mut at, mut kept) = (0, 0);
@@ -482,7 +486,7 @@ impl Fetched {
                 self.rows.extend_from_slice(docs);
                 self.aligned = true;
             }
-            MultiValueIndex::MultiValueIndexV2(index) => self.find(&index.optional_index, docs),
+            MultiValueIndex::MultiValueIndexV2(index) => self.find(&index.optional_index, docs, true),
         }
         let starts = index.get_start_index_column();
         let lists = std::mem::take(&mut self.rows);
@@ -607,7 +611,7 @@ mod tests {
             });
             let (rows, whose): (Vec<u32>, Vec<u32>) = one_by_one.unzip();
             assert_eq!((&found.rows, at(&found)), (&rows, whose), "{docs:?}");
-            found.find(&upto_one, &docs);
+            found.find(&upto_one, &docs, true);
             let one_by_one =
                 docs.iter().zip(0..).filter_map(|(doc, at)| Some((upto_one.rank_if_exists(*doc)?, at)));
             let (rows, whose): (Vec<u32>, Vec<u32>) = one_by_one.unzip();

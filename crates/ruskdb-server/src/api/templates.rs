@@ -19,6 +19,7 @@ use crate::Node;
 use crate::templates::{
     ComponentTemplate, Content, IndexTemplate, LegacyTemplate, Templates, failed_validation, invalid_template,
 };
+use crate::warnings::warn;
 
 /// Reads the members of an object, saying which one is wrong.
 struct Reader<'a> {
@@ -262,6 +263,15 @@ impl Style {
     }
 }
 
+/// Every node answers from the registry, and always has.
+fn about_local(params: &Params) {
+    if params.contains_key("local") {
+        let text = "the [?local] query parameter to this API has no effect, is now deprecated, and will be \
+                    removed in a future version";
+        warn(text.into());
+    }
+}
+
 /// `{"kinds": [{"name": ..., "kind": ...}]}` with those that `name` matches.
 fn listed<T: Serialize>(
     all: &BTreeMap<String, T>,
@@ -270,6 +280,7 @@ fn listed<T: Serialize>(
     params: &Params,
 ) -> ApiResult<Response> {
     let style = Style::of(params);
+    about_local(params);
     if name.is_some_and(|name| name.contains(',')) {
         return Err(Error::invalid("template name may not contain ','").into());
     }
@@ -374,6 +385,7 @@ pub(super) async fn get_legacy_template(
     Path(names): Path<String>,
     Query(params): Query<Params>,
 ) -> ApiResult<Response> {
+    about_local(&params);
     let (style, templates) = (Style::of(&params), node.templates().await?);
     let mut out = Map::new();
     for (name, template) in &templates.legacy {

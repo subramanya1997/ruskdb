@@ -416,6 +416,7 @@ impl Collector for HistogramCollector {
         if self.column.is_empty() {
             return Ok(());
         }
+        self.fetched.only_values = !self.tally.needs_places(block);
         self.column.fetch_sorted(block.docs, &mut self.fetched);
         let (tally, fetched) = (&mut self.tally, &self.fetched);
         let codes =

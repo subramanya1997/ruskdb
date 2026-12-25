@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tantivy::columnar::MonotonicallyMappableToU64;
 
-use super::{grow, or_null, put};
+use super::{as_text, grow, or_null, put};
 use crate::aggs::answer::{Answer, Finishing};
 use crate::aggs::block::{Block, Collector, Lease, Owners, Subs};
 use crate::aggs::column::{Column, Fetched};
@@ -13,7 +13,7 @@ use crate::aggs::options::{Options, refused};
 use crate::aggs::partial::{Partial, parts};
 use crate::aggs::source::{Accepts, Binding, Shape, Source, Values};
 use crate::aggs::tree::{Agg, Aggregation, Bound, Level, Numbers, Segment};
-use crate::aggs::value::{Format, Held, Sum};
+use crate::aggs::value::{Format, Held, Sum, number_json};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Want {
@@ -123,10 +123,15 @@ impl Stats {
         let mut all = |names: &[&str]| {
             for name in names {
                 let number = self.number(name, sigma).unwrap_or(f64::NAN);
-                match self.count {
-                    0 => drop(json.insert(name.to_string(), or_null(number))),
-                    _ if number.is_finite() => put(&mut json, name, number, format),
-                    _ => drop(json.insert(name.to_string(), or_null(number))),
+                if self.count == 0 {
+                    json.insert(name.to_string(), or_null(number));
+                    continue;
+                }
+                put(&mut json, name, number, format);
+                if name.starts_with("std_")
+                    && let Some(text) = as_text(number, format)
+                {
+                    json.insert(format!("{name}_as_string"), text);
                 }
             }
         };
@@ -137,17 +142,18 @@ impl Stats {
                 json.insert("sum_of_squares".into(), Value::Null);
             }
             let mut bounds = Map::new();
-            let mut as_text = Map::new();
+            let mut texts = Map::new();
             for name in BOUNDS {
                 let number = self.number(&format!("std_{name}"), sigma).unwrap_or(f64::NAN);
-                bounds.insert(name.to_string(), or_null(number));
-                if let Some(text) = super::in_format(number, format).filter(|_| number.is_finite()) {
-                    as_text.insert(name.to_string(), text);
+                let shown = if self.count == 0 { or_null(number) } else { number_json(number) };
+                bounds.insert(name.to_string(), shown);
+                if let Some(text) = as_text(number, format).filter(|_| self.count > 0) {
+                    texts.insert(name.to_string(), text);
                 }
             }
             json.insert("std_deviation_bounds".into(), Value::Object(bounds));
-            if !as_text.is_empty() {
-                json.insert("std_deviation_bounds_as_string".into(), Value::Object(as_text));
+            if !texts.is_empty() {
+                json.insert("std_deviation_bounds_as_string".into(), Value::Object(texts));
             }
         }
         let names = PLAIN.iter().chain(if extended.is_some() { EXTENDED } else { &[] });
@@ -214,7 +220,6 @@ impl Aggregation for StatsAgg {
             Want::Min => Answer::number(kind, stats.min, format),
             Want::Max => Answer::number(kind, stats.max, format),
             Want::Avg => Answer::number(kind, stats.avg(), format),
-            Want::Sum if stats.count == 0 => Answer::number(kind, 0.0, &Format::Plain),
             Want::Sum => Answer::number(kind, stats.sum.get(), format),
             Want::Stats => stats.answer(kind, None, format),
             Want::Extended => stats.answer(kind, Some(self.sigma), format),
@@ -512,6 +517,7 @@ impl<T: Tally> Collector for StatsCollector<T> {
             }
             return Ok(());
         }
+        self.fetched.only_values = matches!(block.owners, Owners::All(_));
         // A set of strings has each once; numbers are a list.
         match held {
             Held::Word | Held::Address => self.column.fetch_distinct(block.docs, &mut self.fetched),

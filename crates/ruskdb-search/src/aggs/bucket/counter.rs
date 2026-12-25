@@ -34,6 +34,7 @@ impl Counter {
         if self.column.is_empty() {
             return Ok(());
         }
+        self.fetched.only_values = !self.tally.needs_places(block);
         self.column.fetch_distinct(block.docs, &mut self.fetched);
         let base = self.base;
         match &self.allowed {

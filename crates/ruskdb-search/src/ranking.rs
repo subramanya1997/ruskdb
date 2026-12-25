@@ -43,14 +43,33 @@ impl SortValue {
     /// there are any is checked beforehand.
     fn compare(&self, other: &Self) -> Ordering {
         use SortValue::{Ip, Long, Text, Unsigned};
+        let whole = |value: &Self| match value {
+            Long(n) => Some(i128::from(*n)),
+            Unsigned(n) => Some(i128::from(*n)),
+            _ => None,
+        };
         match (self, other) {
-            (Long(a), Long(b)) => a.cmp(b),
-            (Unsigned(a), Unsigned(b)) => a.cmp(b),
             (Text(a), Text(b)) => a.cmp(b),
             (Ip(a), Ip(b)) => a.cmp(b),
-            _ => self.number().partial_cmp(&other.number()).unwrap_or(Ordering::Equal),
+            _ => match (whole(self), whole(other)) {
+                (Some(a), Some(b)) => a.cmp(&b),
+                (Some(a), None) => whole_and_double(a, other.number()),
+                (None, Some(b)) => whole_and_double(b, self.number()).reverse(),
+                (None, None) => self.number().partial_cmp(&other.number()).unwrap_or(Ordering::Equal),
+            },
         }
     }
+}
+
+/// Exactly, so that whole numbers and others have one order among them.
+fn whole_and_double(whole: i128, double: f64) -> Ordering {
+    if double.is_nan() {
+        return Ordering::Equal;
+    }
+    // More than fits is far beyond any whole number there is here.
+    whole
+        .cmp(&(double.trunc() as i128))
+        .then_with(|| 0.0.partial_cmp(&double.fract()).unwrap_or(Ordering::Equal))
 }
 
 /// How the values of a field are held and compared.
@@ -105,7 +124,7 @@ impl Held {
     }
 
     /// The greatest or the least value there is.
-    fn extreme(self, greatest: bool) -> SortValue {
+    pub(crate) fn extreme(self, greatest: bool) -> SortValue {
         match (self, greatest) {
             (Held::Int, true) => SortValue::Long(i32::MAX.into()),
             (Held::Int, false) => SortValue::Long(i32::MIN.into()),
@@ -354,7 +373,9 @@ impl Key {
             _ if self.by == By::Score => SortValue::Score(text.parse().map_err(|_| failed())?),
             Held::Text => SortValue::Text(text),
             Held::Ip => SortValue::Ip(parse_ip(&text).ok_or_else(failed)?),
-            Held::Double | Held::Float => SortValue::Double(text.parse().map_err(|_| failed())?),
+            Held::Double => SortValue::Double(text.parse().map_err(|_| failed())?),
+            // Read with the digits it has, which are those that are shown.
+            Held::Float => SortValue::Double(text.parse::<f32>().map_err(|_| failed())?.into()),
             Held::Unsigned => SortValue::Unsigned(text.parse().map_err(|_| failed())?),
             Held::Boolean if text == "true" => SortValue::Long(1),
             Held::Boolean if text == "false" => SortValue::Long(0),
@@ -427,7 +448,8 @@ fn stand_in(value: &Value, held: Held) -> Result<SortValue> {
         Held::Ip => SortValue::Ip(
             parse_ip(&text).ok_or_else(|| illegal(format!("'{text}' is not an IP string literal.")))?,
         ),
-        Held::Double | Held::Float => SortValue::Double(number(&text)?),
+        Held::Double => SortValue::Double(number(&text)?),
+        Held::Float => SortValue::Double((number(&text)? as f32).into()),
         Held::Unsigned => match text.trim().parse() {
             Ok(n) => SortValue::Unsigned(n),
             Err(_) => SortValue::Unsigned(number(&text)? as u64),

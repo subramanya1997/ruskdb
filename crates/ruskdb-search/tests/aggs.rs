@@ -1,0 +1,272 @@
+//! What aggregations answer: over nothing, over dates, and over documents
+//! that are spread in different ways.
+
+use ruskdb_common::{Error, IndexConfig};
+use ruskdb_testkit::TestCluster;
+use serde_json::{Value, json};
+
+fn config(name: &str) -> IndexConfig {
+    let fields = json!({
+        "tag": { "type": "keyword" },
+        "count": { "type": "long" },
+        "price": { "type": "double" },
+        "flag": { "type": "boolean" },
+        "day": { "type": "date" },
+        "short": { "type": "date", "format": "yyyy-MM-dd" },
+        "exact": { "type": "date_nanos" },
+        "ip": { "type": "ip" },
+    });
+    let config = json!({
+        "name": name, "format": 3, "timestamp_field": "day", "mapping": { "properties": fields },
+    });
+    serde_json::from_value(config).unwrap()
+}
+
+async fn aggregate(cluster: &TestCluster, index: &str, query: Value, aggs: Value) -> Value {
+    let body = json!({ "size": 0, "query": query, "aggs": aggs });
+    cluster.search(index, body).await.unwrap().aggregations.unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_has_an_answer_for_every_aggregation() {
+    let cluster = TestCluster::new();
+    cluster.create_index(config("empty")).await;
+    cluster.create_index(config("full")).await;
+    let doc = json!({ "tag": "a", "count": 1, "price": 1.5, "day": "2020-12-12", "ip": "10.0.0.1" });
+    cluster.ingest_docs("full", &[doc]).await.unwrap();
+
+    let no_buckets = json!({ "buckets": [] });
+    let none = json!({ "value": null });
+    let cases = [
+        ("terms", json!({ "field": "tag" }), {
+            json!({ "doc_count_error_upper_bound": 0, "sum_other_doc_count": 0, "buckets": [] })
+        }),
+        ("histogram", json!({ "field": "count", "interval": 5 }), no_buckets.clone()),
+        ("date_histogram", json!({ "field": "day", "fixed_interval": "1d" }), no_buckets),
+        ("value_count", json!({ "field": "tag" }), json!({ "value": 0 })),
+        ("cardinality", json!({ "field": "tag" }), json!({ "value": 0 })),
+        ("sum", json!({ "field": "price" }), json!({ "value": 0.0 })),
+        ("sum", json!({ "field": "short" }), json!({ "value": 0.0, "value_as_string": "1970-01-01" })),
+        ("min", json!({ "field": "price" }), none.clone()),
+        ("max", json!({ "field": "day" }), none.clone()),
+        ("avg", json!({ "field": "nowhere" }), none),
+        ("stats", json!({ "field": "count" }), {
+            json!({ "count": 0, "min": null, "max": null, "avg": null, "sum": 0.0 })
+        }),
+        ("percentiles", json!({ "field": "price", "percents": [50] }), json!({ "values": { "50.0": null } })),
+        ("range", json!({ "field": "count", "ranges": [{ "to": 5 }] }), {
+            json!({ "buckets": [{ "key": "*-5.0", "to": 5.0, "doc_count": 0 }] })
+        }),
+        ("filter", json!({ "term": { "tag": "a" } }), json!({ "doc_count": 0 })),
+        ("filters", json!({ "filters": { "a": { "term": { "tag": "a" } } } }), {
+            json!({ "buckets": { "a": { "doc_count": 0 } } })
+        }),
+        ("missing", json!({ "field": "tag" }), json!({ "doc_count": 0 })),
+        ("top_hits", json!({}), {
+            json!({ "hits": { "total": { "value": 0, "relation": "eq" }, "max_score": null, "hits": [] } })
+        }),
+    ];
+    let mut aggs = serde_json::Map::new();
+    for (n, (kind, options, _)) in cases.iter().enumerate() {
+        aggs.insert(n.to_string(), json!({ *kind: options }));
+    }
+    let inner = json!({ "field": "day" });
+    aggs.insert(
+        "outer".into(),
+        json!({ "filter": { "match_all": {} }, "aggs": { "inner": { "max": inner } } }),
+    );
+    let ways = [
+        // Without splits, with one that no document is found in, and with
+        // one that need not be looked at.
+        ("empty", json!({ "match_all": {} })),
+        ("full", json!({ "match_none": {} })),
+        ("full", json!({ "term": { "tag": "b" } })),
+        ("full", json!({ "range": { "day": { "gte": "2030-01-01" } } })),
+    ];
+    for (index, query) in ways {
+        let answers = aggregate(&cluster, index, query.clone(), Value::Object(aggs.clone())).await;
+        for (n, (kind, options, wanted)) in cases.iter().enumerate() {
+            assert_eq!(&answers[n.to_string()], wanted, "{kind} {options} on {index}, {query}");
+        }
+        assert_eq!(answers["outer"], json!({ "doc_count": 0, "inner": { "value": null } }));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn moments_are_milliseconds_and_written_like_their_field() {
+    let cluster = TestCluster::new();
+    cluster.create_index(config("days")).await;
+    let docs = ["2020-12-12T00:00:00.000Z", "2020-12-14T12:00:00.250Z"].map(|moment| {
+        json!({ "tag": "a", "day": moment, "short": moment[..10], "exact": moment.replace('Z', "123456Z") })
+    });
+    cluster.ingest_docs("days", &docs).await.unwrap();
+
+    let first = 1_607_731_200_000.0;
+    let texts = [
+        ("day", 1_607_947_200_250.0, ["2020-12-12T00:00:00.000Z", "2020-12-14T12:00:00.250Z"]),
+        ("exact", 1_607_947_200_250.0, ["2020-12-12T00:00:00.000Z", "2020-12-14T12:00:00.250Z"]),
+        ("short", 1_607_904_000_000.0, ["2020-12-12", "2020-12-14"]),
+    ];
+    for (field, last, [first_text, last_text]) in texts {
+        let of = json!({ "field": field });
+        let answers = aggregate(
+            &cluster,
+            "days",
+            json!({ "match_all": {} }),
+            json!({
+                "min": { "min": of }, "max": { "max": of }, "avg": { "avg": of }, "stats": { "stats": of },
+                "ends": { "percentiles": { "field": field, "percents": [0, 100] } },
+                "top": { "top_metrics": { "metrics": of, "sort": { field: "desc" } } },
+                "terms": { "terms": { "field": field, "order": { "_key": "desc" }, "size": 1 } },
+                "by_tag": { "terms": { "field": "tag" }, "aggs": { "last": { "max": of } } },
+                "months": { "date_histogram": { "field": field, "calendar_interval": "month" } },
+            }),
+        )
+        .await;
+        let number = |number: f64, text: &str| json!({ "value": number, "value_as_string": text });
+        assert_eq!(answers["min"], number(first, first_text), "{field}");
+        assert_eq!(answers["max"], number(last, last_text), "{field}");
+        assert_eq!(answers["avg"]["value"], (first + last) / 2.0, "{field}");
+        assert_eq!(answers["stats"]["max"], last, "{field}");
+        assert_eq!(answers["stats"]["max_as_string"], last_text, "{field}");
+        assert_eq!(answers["ends"]["values"]["100.0"], last, "{field}");
+        assert_eq!(answers["ends"]["values"]["0.0_as_string"], first_text, "{field}");
+        assert_eq!(answers["top"]["top"][0]["metrics"][field], last_text, "{field}");
+        assert_eq!(answers["top"]["top"][0]["sort"], json!([last_text]), "{field}");
+        let bucket = json!({ "key": last as i64, "key_as_string": last_text, "doc_count": 1 });
+        assert_eq!(answers["terms"]["buckets"], json!([bucket]), "{field}");
+        assert_eq!(answers["by_tag"]["buckets"][0]["last"], number(last, last_text), "{field}");
+        assert_eq!(answers["months"]["buckets"][0]["key"], 1_606_780_800_000_i64, "{field}");
+        assert_eq!(answers["months"]["buckets"][0]["doc_count"], 2, "{field}");
+    }
+    let refused = json!({ "aggs": { "a": { "boxplot": { "field": "day" } } } });
+    let error = cluster.search("days", refused).await.unwrap_err();
+    let Error::Problem(problem) = error else { panic!("{error:?}") };
+    let reason = &problem.cause.as_ref().unwrap_or(&problem).reason;
+    assert!(reason.ends_with("of type [date] is not supported for aggregation [boxplot]"), "{reason}");
+}
+
+/// Numbers may differ in what adding in another order loses.
+fn assert_same(a: &Value, b: &Value, at: &str) {
+    match (a, b) {
+        (Value::Object(a), Value::Object(b)) => {
+            assert!(a.keys().eq(b.keys()), "{at}: {a:?} {b:?}");
+            a.iter().for_each(|(key, value)| assert_same(value, &b[key], &format!("{at}.{key}")));
+        }
+        (Value::Array(a), Value::Array(b)) => {
+            assert_eq!(a.len(), b.len(), "{at}: {a:?} {b:?}");
+            a.iter().zip(b).enumerate().for_each(|(n, (a, b))| assert_same(a, b, &format!("{at}[{n}]")));
+        }
+        (Value::Number(x), Value::Number(y)) => {
+            let (x, y) = (x.as_f64().unwrap(), y.as_f64().unwrap());
+            assert!((x - y).abs() <= 1e-9 * x.abs().max(y.abs()), "{at}: {a} {b}");
+        }
+        _ => assert_eq!(a, b, "{at}"),
+    }
+}
+
+/// The same documents in one split and in many, where dictionaries, bounds
+/// and orders of values differ, have the same answers. A part of them is
+/// also counted by hand.
+#[tokio::test(flavor = "multi_thread")]
+async fn answers_do_not_depend_on_how_documents_are_spread() {
+    let mut state = 11u64;
+    let mut below = move |n: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % n
+    };
+    let docs: Vec<Value> = (0..3000)
+        .map(|n| {
+            // Later documents have other tags, and more and more dates.
+            let mut doc = json!({ "day": 1_600_000_000_000u64 + n * 5_000_000 + below(9_000_000) });
+            let tag = |n: u64| format!("t{n:02}");
+            match below(4) {
+                0 => {}
+                1 => doc["tag"] = json!([tag(below(20) + n / 100), tag(below(20))]),
+                _ => doc["tag"] = json!(tag(below(20) + n / 100)),
+            }
+            if below(3) > 0 {
+                doc["count"] = json!(below(200) as i64 - 100);
+            }
+            if below(5) > 0 {
+                doc["price"] = json!(below(100_000) as f64 / 100.0);
+            }
+            if below(2) > 0 {
+                doc["flag"] = json!(below(3) == 0);
+                doc["ip"] = json!(format!("10.0.{}.{}", below(4), below(3)));
+            }
+            doc
+        })
+        .collect();
+    let cluster = TestCluster::new();
+    for (name, size) in [("one", 3000), ("few", 1100), ("many", 230)] {
+        cluster.create_index(config(name)).await;
+        for some in docs.chunks(size) {
+            cluster.ingest_docs(name, some).await.unwrap();
+        }
+    }
+    assert_eq!(cluster.num_splits("one").await, 1);
+    assert!(cluster.num_splits("many").await > 3);
+
+    let metrics = json!({
+        "stats": { "extended_stats": { "field": "price" } }, "tags": { "cardinality": { "field": "tag" } },
+        "ips": { "cardinality": { "field": "ip" } }, "last": { "max": { "field": "day" } },
+        "given": { "value_count": { "field": "tag" } }, "words": { "string_stats": { "field": "tag" } },
+        "top": { "top_metrics": { "metrics": { "field": "count" }, "sort": { "day": "desc" } } },
+        "weighted": { "weighted_avg": { "value": { "field": "price" }, "weight": { "field": "price" } } },
+    });
+    let tags = json!({ "field": "tag", "size": 100 });
+    let aggs = json!({
+        "tags": { "terms": tags, "aggs": metrics },
+        "rich": { "terms": { "field": "tag", "size": 100, "order": { "price": "desc" } },
+                  "aggs": { "price": { "avg": { "field": "price" } } } },
+        "nested": { "terms": tags, "aggs": {
+            "flags": { "terms": { "field": "flag" }, "aggs": { "sum": { "sum": { "field": "count" } } } },
+            "ips": { "terms": { "field": "ip", "size": 50 } } } },
+        "counts": { "histogram": { "field": "count", "interval": 7, "offset": 2, "min_doc_count": 0 },
+                    "aggs": { "sum": { "sum": { "field": "price" } }, "all": { "cumulative_sum": { "buckets_path": "sum" } } } },
+        "months": { "date_histogram": { "field": "day", "calendar_interval": "month", "time_zone": "Europe/Paris" },
+                    "aggs": { "tags": { "terms": tags } } },
+        "hours": { "date_histogram": { "field": "day", "fixed_interval": "36h" } },
+        "ranges": { "range": { "field": "price", "ranges": [{ "to": 100 }, { "from": 50, "to": 500 }, { "from": 500 }] }, "aggs": metrics },
+        "nets": { "ip_range": { "field": "ip", "ranges": [{ "mask": "10.0.1.0/24" }, { "from": "10.0.2.0" }] } },
+        "filters": { "filters": { "filters": [{ "term": { "tag": "t03" } }, { "range": { "count": { "gt": 5 } } }], "other_bucket": true }, "aggs": metrics },
+        "without": { "missing": { "field": "price" }, "aggs": metrics },
+    });
+    for query in [
+        json!({ "match_all": {} }),
+        json!({ "range": { "count": { "gte": 0 } } }),
+        json!({ "term": { "tag": "t07" } }),
+    ] {
+        let one = aggregate(&cluster, "one", query.clone(), aggs.clone()).await;
+        for name in ["few", "many"] {
+            let other = aggregate(&cluster, name, query.clone(), aggs.clone()).await;
+            assert_same(&one, &other, &format!("{name} {query}"));
+        }
+
+        let has = |doc: &Value, tag: &str| match &doc["tag"] {
+            Value::Array(tags) => tags.iter().any(|other| other == tag),
+            other => other == tag,
+        };
+        let found =
+            docs.iter().filter(|doc| match query.as_object().unwrap().keys().next().unwrap().as_str() {
+                "range" => doc["count"].as_i64().is_some_and(|count| count >= 0),
+                "term" => has(doc, "t07"),
+                _ => true,
+            });
+        let found: Vec<&Value> = found.collect();
+        for bucket in one["tags"]["buckets"].as_array().unwrap() {
+            let own: Vec<&&Value> =
+                found.iter().filter(|doc| has(doc, bucket["key"].as_str().unwrap())).collect();
+            assert_eq!(bucket["doc_count"], own.len(), "{bucket}");
+            let prices: Vec<f64> = own.iter().filter_map(|doc| doc["price"].as_f64()).collect();
+            assert_eq!(bucket["stats"]["count"], prices.len(), "{bucket}");
+            let sum = json!(prices.iter().sum::<f64>());
+            assert_same(&bucket["stats"]["sum"], &sum, "sum of prices");
+            let last = own.iter().map(|doc| doc["day"].as_u64().unwrap()).max().unwrap();
+            assert_eq!(bucket["last"]["value"], last as f64, "{bucket}");
+        }
+    }
+}

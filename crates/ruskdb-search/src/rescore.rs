@@ -108,27 +108,32 @@ pub(crate) fn rescore<'a>(
             let found = scorer.doc() == doc || (scorer.doc() < doc && scorer.seek(doc) == doc);
             let second = found.then(|| scorer.score());
             hit.score = Some(pass.combine(hit.score.unwrap_or(0.0), second));
+            hit.rescored.push(true);
         }
         // Those past the window are treated like those that do not match.
         for (_, hit) in &mut hits[window..] {
             hit.score = Some(hit.score.unwrap_or(0.0) * pass.query_weight);
+            hit.rescored.push(false);
         }
         hits.sort_by(|(_, a), (_, b)| b.score.unwrap_or(0.0).total_cmp(&a.score.unwrap_or(0.0)));
     }
     Ok(())
 }
 
-/// Adds the passes to the explanation of a first score.
+/// Adds the passes to the explanation of the first score of a hit.
 pub(crate) fn explain(
     passes: &[Pass],
     mut explanation: Value,
     split: &SplitStats,
-    segment: &SegmentReader,
-    doc: u32,
+    hit: &Candidate,
 ) -> Result<Value> {
-    for pass in passes {
+    let segment = split.searcher().segment_reader(hit.doc.segment_ord);
+    for (n, pass) in passes.iter().enumerate() {
         let first = explanation["value"].as_f64().unwrap_or(0.0) as f32;
-        let second = pass.score_of(split, segment, doc)?;
+        let second = match hit.rescored.get(n) {
+            Some(false) => None,
+            _ => pass.score_of(split, segment, hit.doc.doc_id)?,
+        };
         let weighed = |score: f32, weight: f32, inner: Value| {
             json!({ "value": single(score * weight), "description": "product of:", "details": [
                 inner, { "value": single(weight), "description": "weight", "details": [] }] })

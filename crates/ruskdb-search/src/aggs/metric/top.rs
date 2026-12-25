@@ -72,8 +72,13 @@ impl Found {
     /// The index, the split, and what a search calls such a document.
     pub fn candidate(&self) -> (usize, (usize, Candidate)) {
         let Address { index, split, segment, doc } = self.address;
-        let doc = DocAddress::new(segment, doc);
-        let candidate = Candidate { keys: self.sort.clone(), score: self.score, doc, group: None };
+        let candidate = Candidate {
+            keys: self.sort.clone(),
+            score: self.score,
+            doc: DocAddress::new(segment, doc),
+            group: None,
+            rescored: Vec::new(),
+        };
         (index as usize, (split as usize, candidate))
     }
 }

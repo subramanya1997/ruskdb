@@ -676,6 +676,11 @@ async fn force_merge_compacts_when_enabled() {
     }
     assert_eq!(splits, 1);
     assert_eq!(api.get("/logs/_count").await.1["count"], 100);
+    let merges = api.get("/logs/_stats/merge").await.1["indices"]["logs"]["total"]["merges"].clone();
+    assert!(merges["total"].as_u64() >= Some(1) && merges["total_docs"].as_u64() >= Some(100), "{merges}");
+    assert_eq!(merges["current"], 0);
+    let table = api.get("/_cat/indices/logs?h=mt,mc&format=json").await.1;
+    assert_eq!(table[0], json!({ "mt": merges["total"].to_string(), "mc": "0" }));
     let (_, body) =
         api.post("/logs/_search", json!({ "size": 0, "query": { "term": { "ok": true } } })).await;
     assert_eq!(body["_shards"]["total"], 1);

@@ -15,6 +15,7 @@ ruskdb-metastore = { path = "crates/ruskdb-metastore" }
 ruskdb-split = { path = "crates/ruskdb-split" }
 ruskdb-ingest = { path = "crates/ruskdb-ingest" }
 ruskdb-search = { path = "crates/ruskdb-search" }
+ruskdb-script = { path = "crates/ruskdb-script" }
 ruskdb-analysis = { path = "crates/ruskdb-analysis" }
 ruskdb-dates = { path = "crates/ruskdb-dates" }
 ruskdb-vector = { path = "crates/ruskdb-vector" }
@@ -27,7 +28,9 @@ clap = { version = "4", features = ["derive", "env"] }
 moka = { version = "0.12", features = ["sync", "future"] }
 object_store = { version = "0.14", features = ["aws"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["raw_value"] }
+# `float_roundtrip`: a number is stored and compared as exactly as it was
+# written, not a unit off in the last place.
+serde_json = { version = "1", features = ["raw_value", "float_roundtrip"] }
 tantivy = { version = "0.27", features = ["quickwit", "zstd-compression"] }
 bytes = "1"
 futures = "0.3"

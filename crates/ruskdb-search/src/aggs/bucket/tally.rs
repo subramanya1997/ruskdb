@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use ruskdb_common::Result;
 
-use crate::aggs::block::{Block, Budget, Lease, NOWHERE, Subs};
+use crate::aggs::block::{Block, Budget, Lease, NOWHERE, Owners, Subs};
 use crate::aggs::column::Fetched;
 use crate::aggs::partial::{Group, Partial};
 use crate::aggs::slots::{Slots, visit};
@@ -51,6 +51,11 @@ impl Tally {
             seen: 0,
             lease: Lease::new(budget),
         }
+    }
+
+    /// Whether it matters which documents of a block the values are of.
+    pub fn needs_places(&self, block: &Block<'_>) -> bool {
+        !self.subs.is_empty() || block.weights.is_some() || !matches!(block.owners, Owners::All(_))
     }
 
     /// Puts each value into the bucket with the code that `code` gives.
