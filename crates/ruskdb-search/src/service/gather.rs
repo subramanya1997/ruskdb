@@ -65,6 +65,8 @@ pub(super) struct Gathered {
     /// Its best candidates, the best first, with the split they are in.
     pub candidates: Vec<(usize, Candidate)>,
     pub splits: HashMap<usize, OpenSplit>,
+    /// The times it has looked at.
+    pub within: (Option<i64>, Option<i64>),
     /// What its splits contribute to the aggregations.
     pub parts: Vec<aggs::Partial>,
     pub total: u64,
@@ -564,6 +566,7 @@ impl SearchService {
             sections,
             candidates: Vec::new(),
             splits: HashMap::new(),
+            within: (None, None),
             parts: Vec::new(),
             total: 0,
             capped: false,
@@ -617,11 +620,8 @@ impl SearchService {
             return Ok(Outcome::Done(Box::new(response)));
         }
 
-        let bounds = match (&request.query, &ctx.config.timestamp_field) {
-            // Of other times there may be something near.
-            (Some(dsl), Some(field)) if request.knn.is_empty() => ctx.builder.time_bounds(dsl, field, now),
-            _ => (None, None),
-        };
+        let bounds = times(&ctx, request, number, now);
+        found.within = bounds;
         // Where the documents of each split begin, in the order the index
         // has them.
         let mut end = 0;
@@ -634,12 +634,13 @@ impl SearchService {
         let needs_all = aggs.as_ref().is_some_and(|aggs| aggs.request.needs_all_splits);
         let by_place = request.slice.as_ref().filter(|_| limits.share.is_none());
         let limits = Limits { places: by_place.map(|slice| places(slice, end)), ..limits };
-        let has_any = |number: &usize| nearest.only.as_ref().is_none_or(|only| only.contains(number));
-        splits.retain(|Placed { number, split, .. }| {
-            needs_all || (overlaps(split.time_range, bounds) && has_any(number))
-        });
-        // A slice is a part of the same search, with the same scores.
+        splits.retain(|placed| needs_all || overlaps(placed.split.time_range, bounds));
+        // Documents that are known and a slice are parts of the same search,
+        // with the same scores.
         let everyone = splits.clone();
+        if let Some(only) = nearest.only.as_ref().filter(|_| !needs_all) {
+            splits.retain(|placed| only.contains(&placed.number));
+        }
         if let Some(slice) = &limits.places {
             splits.retain(|Placed { places, .. }| slice.start < places.end && places.start < slice.end);
         }
@@ -708,8 +709,9 @@ impl SearchService {
         let explains = asked.explain
             || asked.named_scores
             || aggs.iter().flat_map(|aggs| aggs.request.sections()).any(|(_, section)| section.explain);
+        let weighs_again = |pass: &Rescore| pass.query().is_none_or(|dsl| ctx.builder.weighs_words(dsl));
         let scored = (weighs_words && wants_scores)
-            || !passes.is_empty()
+            || request.rescore.iter().any(weighs_again)
             || explains
             || (request.size > 0 && found.fetcher.scores_objects());
         let search = Arc::new(SplitSearch {
@@ -1206,6 +1208,32 @@ async fn search_in_place(
             leaves.push(leaf);
         }
     }
+}
+
+/// The times that a search looks at in the index with this number: those that
+/// its query may match, and those at which others have looked for what is
+/// known.
+pub(super) fn times(
+    ctx: &QueryContext,
+    request: &SearchRequest,
+    number: usize,
+    now: i128,
+) -> (Option<i64>, Option<i64>) {
+    let Some(field) = &ctx.config.timestamp_field else { return (None, None) };
+    let of_query = request.query.iter().map(|dsl| ctx.builder.time_bounds(dsl, field, now));
+    let of_nearest = request.knn.iter().map(|knn| {
+        // Of any time there may be something near.
+        knn.known().and_then(|known| known.within.get(number).copied()).unwrap_or_default()
+    });
+    of_query.chain(of_nearest).reduce(either).unwrap_or_default()
+}
+
+/// The time from the beginning of the first to the end of the last.
+pub(super) fn either(
+    (from, to): (Option<i64>, Option<i64>),
+    (other_from, other_to): (Option<i64>, Option<i64>),
+) -> (Option<i64>, Option<i64>) {
+    (from.zip(other_from).map(|(a, b)| a.min(b)), to.zip(other_to).map(|(a, b)| a.max(b)))
 }
 
 /// Whether a split with `range` could hold documents within `bounds`. A split

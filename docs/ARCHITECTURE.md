@@ -570,9 +570,13 @@ splits, and when those are merged, makes no difference to scores. Good to know:
   worth something else in a search of the last hour.
 - Documents whose text comes to no words do not count for how rare a word is,
   nor for how long texts are.
+- What is scored once more, by a retriever above another, is worth what it is
+  in the search that found it: the same splits count, also those that none of
+  the documents left is in.
 - Each index of a search counts by itself, as each shard does in
   Elasticsearch. With `search_type=dfs_query_then_fetch` all of them count
-  together.
+  together, and so they do in a search that has a `knn` section or begins with
+  a `knn` retriever.
 
 In a cluster, the node receiving the request assigns each split to a searcher
 by rendezvous hashing on the split id, so the same split lands on the same

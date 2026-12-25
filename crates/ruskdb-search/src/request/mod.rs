@@ -366,6 +366,12 @@ impl SearchRequest {
         }
     }
 
+    /// Whether scores go by how common words are in all indexes together. They
+    /// do too where the nearest are looked for in all of them.
+    pub(crate) fn weighs_across(&self) -> bool {
+        self.scores_across || self.knn.iter().any(|knn| knn.known().is_none())
+    }
+
     /// The query that others have found the documents by, if there is more to
     /// tell of it than what it marks.
     pub(crate) fn told_by(&self) -> Option<&Value> {

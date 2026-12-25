@@ -207,6 +207,19 @@ async fn documents_that_are_alike_make_room_for_others() {
     assert_eq!(ids(&answer), ["a9", "a6", "a0"]);
     assert_eq!(answer["hits"]["hits"][0]["_score"], json!(10.0));
     assert_eq!(total(&answer), 20);
+    // They are chosen in another order than they are in.
+    let some = json!({ "query_vector": [1, 0], "lambda": 1, "size": 6 });
+    let mut inner = differing("v", some);
+    inner["size"] = json!(3);
+    let pinned =
+        json!({ "pinned": { "retriever": inner["retriever"], "ids": ["nobody"], "rank_window_size": 3 } });
+    let all = ids(&api.ok("POST", "/a,b/_search", inner).await).join(" ");
+    let of_pinned = api.ok("POST", "/a,b/_search", json!({ "retriever": pinned, "size": 3 })).await;
+    assert_eq!((all.as_str(), ids(&of_pinned).join(" ")), ("a2 b2 a1", "a2 b2 a1".to_string()));
+    // Ten are chosen unless something is said, however long the page is.
+    let mut many = differing("v", json!({}));
+    many["retriever"]["diversify"].as_object_mut().unwrap().remove("size");
+    assert_eq!(ids(&api.ok("POST", "/a,b/_search", many).await).len(), 10);
     // Only being near counts.
     let near = json!({ "query_vector": [1, 0], "lambda": 1, "size": 4 });
     let mut near = ids(&api.ok("POST", "/a,b/_search", differing("v", near)).await).join(" ");
@@ -253,6 +266,22 @@ async fn pinned_documents_come_first() {
     let docs = json!([{ "_index": "b", "_id": "a7" }, { "_index": "b", "_id": "b7" }, { "_id": "a6" }]);
     let answer = api.ok("POST", "/a,b/_search", pinned(json!({ "docs": docs }))).await;
     assert_eq!(ids(&answer), ["b7", "a6", "a4", "b4", "a3"]);
+    // An index may go by another name, and several by the same.
+    let actions = json!([
+        { "add": { "index": "b", "alias": "only-b", "filter": { "term": { "half": "low" } } } },
+        { "add": { "indices": ["a", "b"], "alias": "both" } }
+    ]);
+    api.ok("POST", "/_aliases", json!({ "actions": actions })).await;
+    let named =
+        [("only-b", "a7"), ("only-b", "b7"), ("both", "a6"), ("_all", "b6"), ("nowhere", "b5"), ("a", "a6")];
+    let docs = named.map(|(index, id)| json!({ "_index": index, "_id": id }));
+    let answer = api.ok("POST", "/a,b/_search", pinned(json!({ "docs": docs }))).await;
+    assert_eq!(ids(&answer), ["b7", "a6", "b6", "a4", "b4"]);
+    // The outer ones go before the inner ones.
+    let inner = pinned(json!({ "ids": ["a0", "b8"] }))["retriever"].clone();
+    let twice = json!({ "pinned": { "retriever": inner, "ids": ["b0", "a9"] } });
+    let answer = api.ok("POST", "/a,b/_search", json!({ "retriever": twice, "size": 5 })).await;
+    assert_eq!(ids(&answer), ["b0", "a9", "a0", "b8", "a4"]);
     // Those of the query need the score, those put first do not.
     let mut good = pinned(json!({ "ids": ["a0", "b8"] }));
     good["retriever"]["pinned"]["retriever"]["standard"]["min_score"] = json!(4);
@@ -263,6 +292,144 @@ async fn pinned_documents_come_first() {
         pinned(json!({ "ids": (0..10).map(|n| format!("a{n}")).collect::<Vec<_>>(), "rank_window_size": 5 }));
     let answer = api.ok("POST", "/a,b/_search", few).await;
     assert_eq!((ids(&answer), total(&answer)), (vec!["a0", "a1", "a2", "a3", "a4"], &json!(15)));
+}
+
+/// Documents with few words, two in each split: `1` to `6` in `few`, and in
+/// `many` ten others, of which `y9` and `y10` have the word that `few` is full
+/// of.
+async fn words() -> Api {
+    let api = Api::new();
+    let mapping = json!({ "mappings": { "properties": {
+        "t": { "type": "text" }, "n": { "type": "integer" }, "@timestamp": { "type": "date" },
+        "v": { "type": "dense_vector", "dims": 2, "similarity": "l2_norm" }
+    } }, "settings": { "timestamp_field": "@timestamp" } });
+    let few = ["tea cup", "cup of milk", "tea tea", "tea pot", "tea", "green tea leaves"];
+    let few = few.iter().zip(1..).map(|(text, n)| (n.to_string(), n, text.to_string()));
+    let many =
+        (1..11).map(|n| (format!("y{n}"), n, if n > 8 { "tea".into() } else { format!("word{n} milk") }));
+    for (index, docs) in [("few", few.collect::<Vec<_>>()), ("many", many.collect())] {
+        api.ok("PUT", &format!("/{index}"), mapping.clone()).await;
+        for some in docs.chunks(2) {
+            let line = |(id, n, text): &(String, i32, String)| {
+                let day = format!("2026-01-{n:02}");
+                let doc = json!({ "t": text, "n": n, "v": [n, if index == "few" { 1 } else { 30 }], "@timestamp": day });
+                format!("{{\"index\":{{\"_id\":\"{id}\"}}}}\n{doc}\n")
+            };
+            let lines: String = some.iter().map(line).collect();
+            api.ok("POST", &format!("/{index}/_bulk?refresh=true"), Value::String(lines)).await;
+        }
+    }
+    api
+}
+
+/// Scores the best of a retriever by another query alone.
+fn anew(child: &Value, query: &Value) -> Value {
+    let pass = json!({ "window_size": 10, "query": { "rescore_query": query, "query_weight": 0 } });
+    json!({ "rescorer": { "retriever": child, "rescore": pass } })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_word_is_worth_the_same_in_every_part() {
+    let api = words().await;
+    let (tea, all) = (json!({ "match": { "t": "tea" } }), json!({ "match_all": {} }));
+    let first = |range: Value| json!({ "standard": { "query": { "range": range } } });
+    let low = first(json!({ "n": { "lte": 2 } }));
+    let diverse = json!({ "diversify": {
+        "retriever": low, "type": "mmr", "field": "v", "lambda": 0.5, "rank_window_size": 10 } });
+    let score = async |path: &str, retriever: Value, id: &str| {
+        let answer =
+            api.ok("POST", &format!("/{path}/_search"), json!({ "retriever": retriever, "size": 10 })).await;
+        scores(&answer).into_iter().find(|(found, _)| *found == id).map(|(_, score)| score)
+    };
+    // Only the first split has anything to score, and all of them count.
+    for child in [
+        low.clone(),
+        anew(&low, &all),
+        json!({ "pinned": { "retriever": low, "ids": ["1"] } }),
+        diverse,
+        json!({ "rrf": { "retrievers": [low, low] } }),
+    ] {
+        assert_eq!(score("few", anew(&child, &tea), "1").await, Some(0.249), "{child}");
+        let mistyped = json!({ "match": { "t": { "query": "tex", "fuzziness": 1 } } });
+        assert_eq!(score("few", anew(&child, &mistyped), "1").await, Some(0.166), "{child}");
+    }
+    // Those of other times count in neither, unless one of them is pinned.
+    let early = first(json!({ "@timestamp": { "lt": "2026-01-03" } }));
+    let once = score("few", anew(&early, &tea), "1").await;
+    assert_ne!(once, Some(0.249));
+    assert_eq!(score("few", anew(&anew(&early, &all), &tea), "1").await, once);
+    let pinned = json!({ "pinned": { "retriever": early, "ids": ["5"] } });
+    assert_eq!(score("few", anew(&pinned, &tea), "1").await, Some(0.249));
+    assert_eq!(score("few", anew(&pinned, &tea), "5").await, Some(0.3093));
+
+    // What is nearest is so in all indexes, and there words are counted then.
+    let knn = json!({ "field": "v", "query_vector": [1, 1], "k": 6 });
+    let near = json!({ "knn": knn });
+    assert_eq!(score("few", anew(&near, &tea), "3").await, Some(0.3389));
+    assert_eq!(score("few,many", anew(&near, &tea), "3").await, Some(1.1151));
+    assert_eq!(score("few,many", anew(&anew(&near, &all), &tea), "3").await, Some(0.3389));
+    assert_eq!(score("few,many", anew(&json!({ "standard": {} }), &tea), "3").await, Some(0.3389));
+    // The vectors may be of any time, whatever the query says.
+    let timed = json!({ "bool": {
+        "must": [tea], "filter": [{ "range": { "@timestamp": { "gte": "2026-01-03" } } }] } });
+    let hybrid =
+        json!({ "query": timed, "knn": { "field": "v", "query_vector": [1, 1], "k": 1, "boost": 1e-6 } });
+    let answer = api.ok("POST", "/few,many/_search", hybrid).await;
+    assert_eq!(scores(&answer)[..2], [("3", 1.1151), ("5", 1.0203)]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn aggregations_see_the_scores_of_what_is_ranked() {
+    let api = words().await;
+    let tea = json!({ "standard": { "query": { "match": { "t": "tea" } } } });
+    let mut again = anew(&tea, &by_number());
+    again["rescorer"]["rescore"]["window_size"] = json!(2);
+    let near = json!({ "knn": { "field": "v", "query_vector": [1, 1], "k": 2 } });
+    let pinned = json!({ "pinned": { "retriever": tea, "ids": ["6", "2"], "rank_window_size": 2 } });
+    let high = 1.701_412_2e38_f32;
+    for (retriever, expected) in [
+        (&again, vec![(1, 0.0), (3, 4.0), (4, 0.0), (5, 6.0), (6, 0.0)]),
+        (&anew(&near, &by_number()), vec![(1, 2.0), (2, 3.0)]),
+        (&pinned, vec![(1, 0.0), (2, high), (3, 0.0), (4, 0.0), (5, 0.0), (6, high.next_up())]),
+    ] {
+        let body = json!({ "retriever": retriever, "size": 1, "aggs": {
+            "ns": { "terms": { "field": "n", "order": { "_key": "asc" } }, "aggs": {
+                "score": { "max": { "script": "_score" } } } },
+            "best": { "top_hits": { "size": 1, "highlight": { "fields": { "t": {} } } } }
+        } });
+        let answer = api.ok("POST", "/few/_search", body).await;
+        let found = answer["aggregations"]["ns"]["buckets"].as_array().unwrap().iter();
+        let found: Vec<_> = found
+            .map(|bucket| {
+                (bucket["key"].as_i64().unwrap(), bucket["score"]["value"].as_f64().unwrap() as f32)
+            })
+            .collect();
+        assert_eq!(found, expected, "{retriever}");
+        let best = &answer["aggregations"]["best"]["hits"]["hits"][0];
+        assert_eq!(best["_id"], answer["hits"]["hits"][0]["_id"], "{retriever}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_filter_of_vectors_is_marked_in_a_chain() {
+    let api = words().await;
+    let (tea, all) = (json!({ "match": { "t": "tea" } }), json!({ "match_all": {} }));
+    let knn = json!({ "field": "v", "query_vector": [1, 1], "k": 1 });
+    let mut filtered = knn.clone();
+    filtered["filter"] = tea.clone();
+    let mut outside = anew(&json!({ "knn": knn }), &all);
+    outside["rescorer"]["filter"] = tea.clone();
+    for (retriever, marked) in [
+        (json!({ "knn": filtered }), Value::Null),
+        (anew(&json!({ "knn": filtered }), &all), json!(["<em>tea</em> cup"])),
+        (outside, json!(["<em>tea</em> cup"])),
+        // What scores them once more has not found them.
+        (anew(&json!({ "knn": knn }), &tea), Value::Null),
+    ] {
+        let body = json!({ "retriever": retriever, "highlight": { "fields": { "t": {} } } });
+        let answer = api.ok("POST", "/few/_search", body).await;
+        assert_eq!(answer["hits"]["hits"][0]["highlight"]["t"], marked, "{retriever}");
+    }
 }
 
 /// Five documents of which two lists are made: by `p` it is `one` to `four`,

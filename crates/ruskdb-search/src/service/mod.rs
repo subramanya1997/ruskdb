@@ -671,9 +671,14 @@ impl SearchService {
         manifest: &Manifest,
         mut queries: impl Iterator<Item = &'a Value>,
     ) -> Result<Arc<[String]>> {
-        if !queries.any(asks_index_name) {
-            return Ok(Arc::default());
+        match queries.any(asks_index_name) {
+            true => self.names_beside(manifest).await,
+            false => Ok(Arc::default()),
         }
+    }
+
+    /// What else an index is called.
+    async fn names_beside(&self, manifest: &Manifest) -> Result<Arc<[String]>> {
         let registry = self.inner.metastore.registry();
         let staleness = self.inner.config.manifest_staleness;
         let (aliases, streams): (Arc<Aliases>, Arc<Streams>) = registry.read_both(staleness).await?;
