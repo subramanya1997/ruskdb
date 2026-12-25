@@ -2,7 +2,7 @@
 //! them.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ops::ControlFlow;
 
 use ruskdb_common::{DOC_COUNT, Kind, MODE_FIELD, Problem, Result, glob};
@@ -15,6 +15,7 @@ use super::document::{Held, Part};
 use super::features::FeaturePlan;
 use crate::aggs::java_double;
 use crate::nested::inner::{each_object, rest_of};
+use crate::query::Occasion;
 use crate::request::{FieldAsked, StoredFields};
 use crate::response::single;
 use crate::service::QueryContext;
@@ -23,6 +24,13 @@ use crate::service::QueryContext;
 #[derive(Debug, Default)]
 pub(crate) struct FieldPlan {
     mapped: BTreeMap<String, Format>,
+    /// Those that the source says nothing about.
+    pub computed: Vec<ColumnAsked>,
+    /// The same for those that are shown in nested objects, each of which
+    /// gets what they are for the hit.
+    pub placed: Vec<ColumnAsked>,
+    /// The names of those that are shown right in here.
+    here: Vec<String>,
     /// Metadata, by name.
     pub system: Vec<String>,
     /// What says which series a document belongs to.
@@ -48,13 +56,24 @@ const READABLE: &[&str] = &[DOC_COUNT, "_id", "_ignored", "_index", MODE_FIELD, 
 const INTERNAL: &[&str] = &["_field_names", "_primary_term", "_seq_no", "_source"];
 
 impl FieldPlan {
-    /// `root` is the context of the documents.
-    pub fn resolve(asked: &[FieldAsked], root: &QueryContext) -> Result<Self> {
-        Self::at(asked, root, root)
+    /// `root` is the context of the documents, and `hit` that of the hits.
+    pub fn resolve(
+        asked: &[FieldAsked],
+        root: &QueryContext,
+        hit: &QueryContext,
+        occasion: &Occasion,
+    ) -> Result<Self> {
+        Self::at(asked, root, root, hit, occasion)
     }
 
     /// For what `ctx` is about.
-    fn at(asked: &[FieldAsked], root: &QueryContext, ctx: &QueryContext) -> Result<Self> {
+    fn at(
+        asked: &[FieldAsked],
+        root: &QueryContext,
+        ctx: &QueryContext,
+        hit: &QueryContext,
+        occasion: &Occasion,
+    ) -> Result<Self> {
         let mut plan = Self { features: FeaturePlan::resolve(asked, ctx)?, ..Self::default() };
         let (builder, mapper) = (&ctx.builder, ctx.builder.mapper());
         let fails = |name: &str, why: String| {
@@ -81,6 +100,12 @@ impl FieldPlan {
             // are indexed.
             let own = |name: &str| builder.holding(name).level() == builder.level();
             for (field, name, _) in mapper.holders(name).filter(|(_, name, _)| own(name)) {
+                if field.runtime.is_some() || field.script.is_some() {
+                    plan.computed.retain(|known| known.name != name);
+                    let format = asked.format.as_deref();
+                    plan.computed.push(ColumnAsked::made(field, format, hit, occasion)?);
+                    continue;
+                }
                 let is_date = matches!(field.kind, Kind::Date | Kind::DateNanos | Kind::DateRange);
                 let is_point = field.kind == Kind::GeoPoint;
                 let format = match &asked.format {
@@ -116,8 +141,10 @@ impl FieldPlan {
             if level.above != builder.level() {
                 continue;
             }
-            let inner = Self::at(asked, root, &root.levels[number])?;
-            if inner.reads_source() {
+            let mut inner = Self::at(asked, root, &root.levels[number], hit, occasion)?;
+            inner.here = inner.computed.iter().map(|column| column.name.clone()).collect();
+            plan.placed.extend(inner.computed.drain(..).chain(inner.placed.drain(..)));
+            if inner.reads_source() || !inner.here.is_empty() {
                 let above = level.above.map(|above| &root.builder.mapper().levels()[above].path);
                 let name = above.and_then(|above| rest_of(&level.path, above)).unwrap_or(&level.path);
                 let (path, name) = (level.path.to_string(), name.to_string());
@@ -138,13 +165,20 @@ impl FieldPlan {
     }
 
     /// The values of the fields, and those that were left out of the index.
-    pub fn read(&self, held: &Held<'_>, root: &QueryContext) -> (Map<String, Value>, Map<String, Value>) {
-        self.read_part(Part::Whole(&held.source), root, root)
+    /// `placed` has those of [`placed`](Self::placed) by their names.
+    pub fn read(
+        &self,
+        held: &Held<'_>,
+        placed: &HashMap<String, Vec<Value>>,
+        root: &QueryContext,
+    ) -> (Map<String, Value>, Map<String, Value>) {
+        self.read_part(Part::Whole(&held.source), placed, root, root)
     }
 
     fn read_part(
         &self,
         part: Part<'_>,
+        placed: &HashMap<String, Vec<Value>>,
         root: &QueryContext,
         ctx: &QueryContext,
     ) -> (Map<String, Value>, Map<String, Value>) {
@@ -195,6 +229,11 @@ impl FieldPlan {
                 ignored.insert(name.clone(), Value::Array(left_out));
             }
         }
+        for name in &self.here {
+            if let Some(values) = placed.get(name).filter(|values| !values.is_empty()) {
+                found.insert(name.clone(), values.clone().into());
+            }
+        }
         self.features.read(part, ctx, &mut found);
         if !self.unmapped.is_empty() {
             match part {
@@ -215,6 +254,7 @@ impl FieldPlan {
             let mut read = |object: Cow<'_, Map<String, Value>>| {
                 let (fields, _) = inside.plan.read_part(
                     Part::Object(&inside.path, &object),
+                    placed,
                     root,
                     &root.levels[inside.level],
                 );

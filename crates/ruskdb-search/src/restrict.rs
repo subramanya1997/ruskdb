@@ -140,6 +140,12 @@ impl Restricted {
     }
 }
 
+impl Restricted {
+    pub fn inner(&self) -> &dyn Query {
+        &*self.query
+    }
+}
+
 impl Clone for Restricted {
     fn clone(&self) -> Self {
         Self {

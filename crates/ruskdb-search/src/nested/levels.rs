@@ -115,6 +115,17 @@ impl Levels {
         &self.documents
     }
 
+    pub fn mapper(&self) -> &DocMapper {
+        &self.mapper
+    }
+
+    /// The place of an open segment of a level, if it is one of this split.
+    pub fn ordinal(&self, level: usize, segment: SegmentId) -> Option<SegmentOrdinal> {
+        let (_, opened) = self.levels.get(level)?.as_ref()?;
+        let segments = opened.get()?.stats.searcher().segment_readers().iter().zip(0..);
+        segments.into_iter().find(|(reader, _)| reader.segment_id() == segment).map(|(_, at)| at)
+    }
+
     /// The objects at a path, if there are any.
     pub fn at(&self, path: &str) -> Result<Option<&Arc<OpenLevel>>> {
         match self.mapper.levels().iter().position(|level| *level.path == *path) {

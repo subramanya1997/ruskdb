@@ -1,11 +1,11 @@
 //! Scripted metrics: what their scripts share, and what becomes of it.
 
 use std::rc::Rc;
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
-use ruskdb_script::{Column, Context, FieldKind, Given, Host, Lang, Metric, Script, Sent, Values, compile};
+use ruskdb_script::{
+    Column, Context, FieldKind, Given, Host, Lang, Metric, Refusal, Script, Sent, Values, compile,
+};
 use serde_json::{Value as Json, json};
 
 /// Documents that have their own number in the field `n`.
@@ -16,7 +16,7 @@ impl Host for Numbers {
         Ok((field == "n").then_some(Column { id: 0, kind: FieldKind::Long }))
     }
 
-    fn read(&self, _column: usize, doc: u32, out: &mut Values) -> Result<(), String> {
+    fn read(&self, _column: usize, doc: u32, out: &mut Values) -> Result<(), Refusal> {
         out.push_long(i64::from(doc));
         Ok(())
     }
@@ -45,8 +45,8 @@ impl Scripts {
     fn metric(&self, params: &Json) -> Metric {
         let given = |script| Given { script, params: &Json::Null };
         let host: Rc<dyn Host> = Rc::new(Numbers);
-        let cancel = Arc::new(AtomicBool::new(false));
-        Metric::new(Some(given(&self.init)), given(&self.map), given(&self.combine), params, &host, &cancel)
+        let never: Rc<dyn Fn() -> bool> = Rc::new(|| false);
+        Metric::new(Some(given(&self.init)), given(&self.map), given(&self.combine), params, &host, &never)
     }
 
     /// The answer over three documents, or why there is none.

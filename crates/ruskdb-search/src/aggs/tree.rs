@@ -7,19 +7,20 @@ use std::time::Instant;
 use ruskdb_common::{Problem, Result};
 use ruskdb_script::Asked;
 use serde_json::{Map, Value};
-use tantivy::{SegmentOrdinal, SegmentReader};
+use tantivy::SegmentReader;
 
 use super::answer::{Answer, Answers, Finishing};
-use super::block::{Budget, Collector, Subs};
+use super::block::{Budget, Collector, Lease, Subs};
 use super::bucket::significant::Wanted;
 use super::doc_counts::DocCounts;
+use super::made::Sight;
 use super::meter::Meters;
 use super::options::{Options, closest, refused, token, unparsable};
 use super::partial::Partial;
 use super::pipeline::Pipeline;
 use super::source::{Binding, Shape};
 use crate::leaf::SplitStats;
-use crate::nested::levels::OpenLevel;
+use crate::nested::levels::{OpenLevel, Way};
 use crate::request::SearchRequest;
 use crate::request::order::members;
 use crate::service::QueryContext;
@@ -58,6 +59,7 @@ pub(crate) struct Segment<'a> {
     /// Whether no other segment takes part in the request.
     pub alone: bool,
     pub budget: &'a Arc<Budget>,
+    pub sight: &'a Sight<'a>,
     pub meters: Option<&'a Arc<Meters>>,
     /// If some of its documents may stand for several. Nested objects never
     /// do.
@@ -80,8 +82,9 @@ pub(crate) enum Inside {
     /// The same as this one.
     Same,
     Documents,
-    /// The nested objects in a segment of their level.
-    Objects(Arc<OpenLevel>, SegmentOrdinal),
+    /// The nested objects of a level, and how to get there from the
+    /// documents.
+    Objects(Arc<OpenLevel>, Way),
     /// There is nothing.
     Nothing,
 }
@@ -490,10 +493,14 @@ pub(crate) fn collectors<'a>(
         let subs = match agg.what.inside(segment)? {
             Inside::Same => collectors_of(&agg.subs, &here)?,
             Inside::Documents => collectors_of(&agg.subs, &Segment { alone, ..*segment.documents() })?,
-            Inside::Objects(level, ordinal) => {
-                let (split, documents) = (&*level.stats, Some(segment.documents()));
-                let reader = split.searcher().segment_reader(ordinal);
-                let objects = Segment { reader, split, ordinal, documents, doc_counts: None, ..here };
+            Inside::Objects(level, way) => {
+                let (split, documents) = (&*level.stats, segment.documents());
+                let (reader, ordinal) = (level.segment(&way), way.segment);
+                let mut lease = Lease::new(segment.budget);
+                let docs = documents.sight.inside(&way, &mut lease)?;
+                let sight = &docs.as_deref().map_or_else(Sight::default, Sight::of);
+                let documents = Some(documents);
+                let objects = Segment { reader, split, ordinal, documents, sight, doc_counts: None, ..here };
                 collectors_of(&agg.subs, &objects)?
             }
             Inside::Nothing => Subs::new(Vec::new(), false),

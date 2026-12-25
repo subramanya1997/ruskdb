@@ -57,7 +57,8 @@ impl Scripted {
         let env = match known {
             Some(env) => env,
             None => {
-                let env = self.compile(scripts)?.env(&self.asked.params).cancelled_by(mishap.flag());
+                let stop = mishap.clone();
+                let env = self.compile(scripts)?.env(&self.asked.params).stopped_when(move || stop.is_due());
                 let env = Rc::new(RefCell::new(env));
                 finishing.scripts.borrow_mut().insert(self, env.clone());
                 env

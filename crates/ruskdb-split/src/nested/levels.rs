@@ -1,5 +1,6 @@
 //! What there is to know about the levels of an index.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use ruskdb_analysis::Registry;
@@ -8,7 +9,7 @@ use tantivy::TantivyDocument;
 use tantivy::schema::{Field, Value};
 
 use crate::document::Frame;
-use crate::mapper::DocMapper;
+use crate::mapper::{DocMapper, MappedField};
 
 /// The objects at one nested path.
 pub struct Level {
@@ -19,8 +20,8 @@ pub struct Level {
     pub mapper: Arc<DocMapper>,
     /// How the values get to the level around it and to the documents, if
     /// these have them too.
-    pub(crate) to_above: Option<Copies>,
-    pub(crate) to_documents: Option<Copies>,
+    pub(crate) to_above: Option<Arc<Copies>>,
+    pub(crate) to_documents: Option<Arc<Copies>>,
     in_documents: bool,
 }
 
@@ -38,7 +39,7 @@ impl Copies {
     fn between(from: &DocMapper, to: &DocMapper) -> Self {
         let mut copies = Self { fields: vec![None; from.schema().num_fields()], numbers: Vec::new() };
         for (number, field) in from.fields.iter().enumerate() {
-            let Some(other) = to.number_of(&field.name) else { continue };
+            let Some(other) = to.number(&field.name) else { continue };
             copies.numbers.push((number, other));
             let once = field.inspected.as_ref().is_some_and(|inspected| inspected.once);
             let words = (once || field.field_type == FieldType::Keyword).then_some(other);
@@ -82,7 +83,11 @@ impl Level {
                 ..config.clone()
             };
             let mut mapper = DocMapper::of_level(&config, registry.clone())?;
-            if let Some(vector) = mapper.vectors().first() {
+            if let Some(field) = mapper.fields.iter().find(|field| field.script.is_some()) {
+                let why = "[script] in nested objects is not supported yet";
+                return Err(Error::invalid(format!("field [{}]: {why}", field.name)));
+            }
+            if let Some(vector) = mapper.vectors.first() {
                 let why = "type [dense_vector] in nested objects is not supported yet";
                 return Err(Error::invalid(format!("field [{}]: {why}", vector.name)));
             }
@@ -91,12 +96,12 @@ impl Level {
                 let why = "in nested objects that are included in what they are in is not supported yet";
                 return Err(Error::invalid(format!("field [{name}]: type [{kind}] {why}")));
             }
-            mapper.fields.iter_mut().for_each(|field| field.held_apart = false);
+            Arc::make_mut(&mut mapper.fields).iter_mut().for_each(|field| field.held_apart = false);
             let above = nested.above.filter(|_| nested.in_above).map(|above| &levels[above].mapper);
             levels.push(Self {
                 path: nested.path.into(),
                 above: nested.above,
-                to_above: above.map(|above| Copies::between(&mapper, above)),
+                to_above: above.map(|above| Copies::between(&mapper, above).into()),
                 to_documents: None,
                 in_documents: nested.in_documents || (nested.in_above && nested.above.is_none()),
                 mapper: Arc::new(mapper),
@@ -107,8 +112,21 @@ impl Level {
 
     /// Once there is a mapper for the documents.
     pub(crate) fn known_to(mut self, documents: &DocMapper) -> Self {
-        self.to_documents = self.in_documents.then(|| Copies::between(&self.mapper, documents));
-        self
+        self.to_documents = self.in_documents.then(|| Copies::between(&self.mapper, documents).into());
+        if documents.runtime.is_empty() { self } else { self.with_runtime(&documents.runtime) }
+    }
+
+    /// The same with other runtime fields. They are the same everywhere: a
+    /// script is run on the objects where these are looked at.
+    pub(crate) fn with_runtime(&self, runtime: &Arc<BTreeMap<String, MappedField>>) -> Self {
+        let mapper = self.mapper.over(runtime.clone(), Arc::default());
+        Self {
+            path: self.path.clone(),
+            mapper: Arc::new(mapper),
+            to_above: self.to_above.clone(),
+            to_documents: self.to_documents.clone(),
+            ..*self
+        }
     }
 
     /// Whether what is at `path` is in these objects, or is them.

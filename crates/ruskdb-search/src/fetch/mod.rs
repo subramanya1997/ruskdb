@@ -6,6 +6,7 @@ mod features;
 mod fields;
 mod vectors;
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use ruskdb_common::{DOC_COUNT, Error, KeptSource, MODE_FIELD, Problem, Result};
@@ -53,6 +54,14 @@ struct Scripted {
     ignore_failure: bool,
 }
 
+/// Values of a hit that scripts have made, by the names of the fields.
+struct Made {
+    /// To be highlighted.
+    marked: HashMap<String, Vec<Value>>,
+    /// To be shown in nested objects.
+    placed: HashMap<String, Vec<Value>>,
+}
+
 /// What to load of each hit from one index.
 pub(crate) struct Fetcher {
     ctx: Arc<QueryContext>,
@@ -79,6 +88,8 @@ pub(crate) struct Fetcher {
     highlighter: Option<Highlighter>,
     /// What to show of the objects in a hit.
     inner: Vec<Section>,
+    /// The fields to highlight whose values a script makes.
+    marked: Vec<ColumnAsked>,
     /// Told what goes wrong with a hit, which fails its index only.
     mishap: Mishap,
     /// Measures the steps, if somebody wants to know.
@@ -186,7 +197,7 @@ impl Fetcher {
         let scripts = scripts.collect::<Result<_>>()?;
         let mut columns: Vec<ColumnAsked> = Vec::new();
         for asked in &request.docvalue_fields {
-            columns.extend(ColumnAsked::resolve(asked, ctx, index)?);
+            columns.extend(ColumnAsked::resolve(asked, ctx, index, occasion)?);
         }
         let builder = &ctx.builder;
         let chooses = request.source_filter.as_ref().is_some_and(SourceFilter::chooses);
@@ -195,6 +206,17 @@ impl Fetcher {
                 "unable to fetch fields from _source field: _source is disabled in the mappings for index [{index}]"
             )));
         }
+        let highlighter = match &request.highlight {
+            Some(spec) => {
+                let query = request.query.as_ref();
+                Some(Highlighter::new(ctx, spec, query, !request.knn.is_empty(), occasion)?)
+            }
+            None => None,
+        };
+        let marked = highlighter.iter().flat_map(Highlighter::fields);
+        let marked = marked.filter(|field| field.runtime.is_some() || field.script.is_some());
+        let marked =
+            marked.map(|field| ColumnAsked::made(field, None, ctx, occasion)).collect::<Result<_>>()?;
         // Of clauses with the same name the last one counts.
         named.reverse();
         named.sort_by(|a, b| a.0.cmp(&b.0));
@@ -209,7 +231,7 @@ impl Fetcher {
             with_id: request.stored_fields != Some(StoredFields::None) || !request.script_fields.is_empty(),
             with_source: request.returns_source(),
             filter,
-            fields: FieldPlan::resolve(&request.fields, root)?,
+            fields: FieldPlan::resolve(&request.fields, root, ctx, occasion)?,
             stored: StoredPlan::resolve(request.stored_fields.as_ref(), ctx)?,
             reshapes: request.force_synthetic_source
                 && *builder.mapper().kept_source() != KeptSource::Synthetic,
@@ -222,13 +244,8 @@ impl Fetcher {
             explain,
             named,
             named_scores: request.named_scores,
-            highlighter: match &request.highlight {
-                Some(spec) => {
-                    let query = request.query.as_ref();
-                    Some(Highlighter::new(ctx, spec, query, !request.knn.is_empty(), occasion)?)
-                }
-                None => None,
-            },
+            highlighter,
+            marked,
             mishap: occasion.mishap.clone(),
             clock: request.profile.then(Clock::default),
         })
@@ -240,6 +257,10 @@ impl Fetcher {
 
     pub fn index(&self) -> &str {
         &self.index
+    }
+
+    pub fn ctx(&self) -> &QueryContext {
+        &self.ctx
     }
 
     /// Whether versions or sequence numbers are wanted, which are read apart
@@ -292,8 +313,11 @@ impl Fetcher {
             score: candidate.score,
             ..Hit::default()
         };
+        let made = self.made(segment, doc, opened)?;
         let mut holds = |query: &Arc<dyn Query>| opened.holds(query, split.searcher(), address);
-        self.read_source(mapper.source_of(&stored), mapper.held_apart(&stored), doc, &mut holds, &mut hit)?;
+        let (raw, apart) = (mapper.source_of(&stored), mapper.held_apart(&stored));
+        self.read_source(raw, apart, made, doc, &mut holds, &mut hit)?;
+        self.show_computed(segment, doc, opened, &mut hit)?;
         // What `fields` shows is not shown again as `docvalue_fields` would,
         // but values that are stored are followed by those.
         let from_source: Vec<String> = match self.columns.is_empty() {
@@ -336,6 +360,37 @@ impl Fetcher {
             })?;
         }
         Ok(hit)
+    }
+
+    fn made(&self, segment: &SegmentReader, doc: DocId, opened: &mut Opened) -> Result<Made> {
+        let mut all = |step, fields: &[ColumnAsked]| {
+            let one = |field: &ColumnAsked| {
+                let values = self.timed(step, || opened.show(segment, field, doc, None))?;
+                Ok((field.name.clone(), values))
+            };
+            fields.iter().map(one).collect::<Result<_>>()
+        };
+        Ok(Made {
+            marked: all(Step::Highlight, &self.marked)?,
+            placed: all(Step::Fields, &self.fields.placed)?,
+        })
+    }
+
+    /// Fills in what `fields` asks for that is in no source.
+    fn show_computed(
+        &self,
+        segment: &SegmentReader,
+        doc: DocId,
+        opened: &mut Opened,
+        hit: &mut Hit,
+    ) -> Result<()> {
+        for field in &self.fields.computed {
+            let values = self.timed(Step::Fields, || opened.show(segment, field, doc, None))?;
+            if !values.is_empty() {
+                hit.fields.insert(field.name.clone(), values.into());
+            }
+        }
+        Ok(())
     }
 
     /// Fills in what `fields` asks for that every document has.
@@ -434,20 +489,23 @@ impl Fetcher {
         hit: &mut Hit,
     ) -> Result<()> {
         let Some((root, path, _)) = &self.objects else { return Ok(()) };
+        let (doc, segment) =
+            (candidate.doc.doc_id, split.searcher().segment_reader(candidate.doc.segment_ord));
         if let Some(object) = object {
+            let made = self.made(segment, doc, opened)?;
             let mut holds = |query: &Arc<dyn Query>| opened.holds(query, split.searcher(), candidate.doc);
-            self.read_object(root, path, object, candidate.doc.doc_id, &mut holds, hit)?;
+            self.read_object(root, path, object, made, doc, &mut holds, hit)?;
         } else if self.with_source && source.is_known() {
             hit.source = Some(RawValue::from_string("{}".into()).map_err(Error::internal)?);
         }
         // Objects have the version of the document. A sequence number is
         // only shown as the value of a field.
         hit.version = source.numbers.filter(|_| self.version).map(|numbers| numbers.version);
+        self.show_computed(segment, doc, opened, hit)?;
         self.show_system(source.numbers, hit);
         let from_source: Vec<String> =
             hit.fields.keys().filter(|name| !self.only_stored(name)).cloned().collect();
-        let segment = split.searcher().segment_reader(candidate.doc.segment_ord);
-        self.read_columns(segment, candidate.doc.doc_id, source.numbers, &from_source, opened, hit)?;
+        self.read_columns(segment, doc, source.numbers, &from_source, opened, hit)?;
         self.run_scripts(split, candidate, opened, hit);
         Ok(())
     }
@@ -457,13 +515,14 @@ impl Fetcher {
         root: &QueryContext,
         path: &str,
         object: &Map<String, Value>,
+        made: Made,
         doc: DocId,
         holds: &mut Holds<'_>,
         hit: &mut Hit,
     ) -> Result<()> {
         // Fields have their full names, in filters as well.
         let raw = wrapped(path, object).to_string();
-        let held = Held::new(Some(&raw), None);
+        let held = Held::new(Some(&raw), None).with(made.marked);
         if self.with_source {
             let shown = match &self.filter {
                 None => serde_json::to_string(object).map_err(Error::internal)?,
@@ -479,7 +538,7 @@ impl Fetcher {
             return Ok(());
         }
         if self.fields.reads_source() {
-            (hit.fields, hit.ignored_values) = self.fields.read(&held, root);
+            (hit.fields, hit.ignored_values) = self.fields.read(&held, &made.placed, root);
         }
         self.stored.read(&held, &self.ctx, &mut hit.fields);
         Ok(())
@@ -623,11 +682,12 @@ impl Fetcher {
     }
 
     /// Fills in everything that comes from the source, or from the values
-    /// that are held `apart` from it.
+    /// that are held `apart` from it or `made` for highlighting.
     fn read_source(
         &self,
         raw: Option<&str>,
         apart: Option<&str>,
+        made: Made,
         doc: DocId,
         holds: &mut Holds<'_>,
         hit: &mut Hit,
@@ -648,13 +708,13 @@ impl Fetcher {
         if !looks_into && filter.is_none() {
             return Ok(());
         }
-        let held = self.timed(Step::Source, || Held::new(raw, apart));
+        let held = self.timed(Step::Source, || Held::new(raw, apart).with(made.marked));
         if !self.highlight(&held, doc, holds, hit)? {
             return Ok(());
         }
         if self.fields.reads_source() {
             (hit.fields, hit.ignored_values) =
-                self.timed(Step::Fields, || self.fields.read(&held, &self.ctx));
+                self.timed(Step::Fields, || self.fields.read(&held, &made.placed, &self.ctx));
         }
         self.stored.read(&held, &self.ctx, &mut hit.fields);
         if let (Some(filter), Some(_)) = (filter, raw) {
@@ -695,6 +755,7 @@ pub(crate) fn explained(explanation: &Explanation, schema: &Schema) -> Result<Va
     fn shape(node: &Value, schema: &Schema) -> Value {
         let mut description = match node["description"].as_str().unwrap_or_default() {
             "AllQuery" => "*:*".to_string(),
+            "BooleanClause. sum of ..." => "sum of:".to_string(),
             description => with_names(description, schema),
         };
         for context in node["context"].as_array().into_iter().flatten().filter_map(Value::as_str) {

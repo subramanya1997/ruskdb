@@ -211,7 +211,7 @@ impl<'v> Source<'v> {
     /// The fields that the numbers of a node stand for.
     fn fields(&self, node: &Node) -> &'v [MappedField] {
         let nested = node.level.and_then(|number| self.mapper.levels().get(number));
-        nested.map_or(self.mapper, |level| &level.mapper).all()
+        &nested.map_or(self.mapper, |level| &level.mapper).fields
     }
 
     /// The fields of an object. `listed` says whether it is in a list.

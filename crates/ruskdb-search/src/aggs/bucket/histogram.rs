@@ -336,7 +336,7 @@ impl Bound for BoundHistogram {
     }
 
     fn collector(&self, segment: &Segment<'_>, subs: Subs) -> Result<Box<dyn Collector>> {
-        let column = self.values.open(segment.reader)?;
+        let column = self.values.open(segment)?;
         let coder = Coder::new(&self.how, &column);
         Ok(Box::new(HistogramCollector {
             tally: Tally::new(coder.width, subs, segment.budget),

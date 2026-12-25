@@ -6,11 +6,12 @@ mod params;
 pub(crate) mod parse;
 mod sort;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use ruskdb_common::{Error, Problem, Result};
 use ruskdb_script::Asked;
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 pub(crate) use options::MAX_INNER_HITS;
 pub(crate) use options::script;
@@ -71,6 +72,9 @@ impl TrackTotal {
     }
 }
 
+/// Definitions of runtime fields, by their names.
+pub type RuntimeMappings = Arc<Map<String, Value>>;
+
 #[derive(Debug, Clone)]
 pub struct SearchRequest {
     /// Query DSL. `None` means match everything, or what `knn` finds.
@@ -108,6 +112,8 @@ pub struct SearchRequest {
     /// Whether to return all that is known about a document besides its JSON,
     /// for reading documents by id.
     pub about: bool,
+    /// Fields that are there for this search alone.
+    pub runtime_mappings: Option<RuntimeMappings>,
     /// Groups the search is to be counted in.
     pub groups: Vec<String>,
     pub version: bool,
@@ -176,6 +182,7 @@ impl Default for SearchRequest {
             docvalue_fields: Vec::new(),
             script_fields: Vec::new(),
             about: false,
+            runtime_mappings: None,
             groups: Vec::new(),
             version: false,
             seq_no_primary_term: false,
@@ -271,9 +278,12 @@ impl SearchRequest {
             }
             ("pit", _) => self.point_in_time = Some(PointInTime::from_json(value)?),
             ("stats", Value::Array(_)) => self.count_in(parse::names(key, value)?)?,
-            ("ext" | "runtime_mappings", Value::Object(options)) if options.is_empty() => {}
+            ("ext", Value::Object(options)) if options.is_empty() => {}
+            ("runtime_mappings", Value::Object(fields)) => {
+                self.runtime_mappings = Some(Arc::new(fields.clone())).filter(|fields| !fields.is_empty());
+            }
             ("script_fields", Value::Object(fields)) => self.script_fields = options::script_fields(fields)?,
-            ("ext" | "runtime_mappings" | "retriever" | "rank", Value::Object(_)) => {
+            ("ext" | "retriever" | "rank", Value::Object(_)) => {
                 return Err(Error::invalid(format!("[{key}] is not supported yet")));
             }
             _ => return Err(unknown_key(key, value)),

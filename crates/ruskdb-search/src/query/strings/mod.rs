@@ -234,7 +234,7 @@ impl Asked<'_> {
     }
 
     fn exists(&self, name: &str) -> Result<Option<Made>> {
-        let query = everything_scored(self.building.index.exists(name)?);
+        let query = everything_scored(self.building.exists(name)?);
         // The word this looks for is the name of the field, not one in it.
         Ok(Some(Made::One(self.building.on("_field_names", || None, query))))
     }

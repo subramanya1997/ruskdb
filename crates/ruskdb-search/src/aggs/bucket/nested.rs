@@ -155,7 +155,7 @@ impl Bound for BoundNested {
         let Some(way) = levels.way(None, to, documents.reader.segment_id())? else {
             return Ok(Inside::Nothing);
         };
-        Ok(levels.level(to)?.map_or(Inside::Nothing, |level| Inside::Objects(level.clone(), way.segment)))
+        Ok(levels.level(to)?.map_or(Inside::Nothing, |level| Inside::Objects(level.clone(), way)))
     }
 
     fn collector(&self, segment: &Segment<'_>, subs: Subs) -> Result<Box<dyn Collector>> {

@@ -2,6 +2,7 @@
 //! them. Here the numbers of objects and of the documents they are in become
 //! each other.
 
+pub(crate) mod given;
 pub(crate) mod inner;
 pub(crate) mod inside;
 pub(crate) mod levels;

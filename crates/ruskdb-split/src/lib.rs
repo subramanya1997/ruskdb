@@ -17,7 +17,9 @@ mod mapper;
 mod nested;
 mod numbers;
 mod ranges;
+mod runtime;
 mod scratch;
+mod scripted;
 mod series;
 mod synthetic;
 mod tokens;
@@ -31,7 +33,7 @@ pub use bundle::{
 };
 pub use deletes::DeletedDocs;
 pub use directory::SplitDirectory;
-pub use document::{Built, NewFields};
+pub use document::Built;
 pub use features::FeatureField;
 pub use flattened::{Keyed, column_and_key, value_range, without_keys};
 pub use grow::{check_files, combine_metas, complete_lengths};
@@ -39,11 +41,13 @@ pub use local::{SplitCache, SplitCacheStats};
 pub use mapper::{DocMapper, ID_FIELD, MappedField, SOURCE_FIELD, SystemFields, upper_ends, without_words};
 pub use nested::{LEVELS_FILE, Level, Links, MergedSegment, NestedParts, Objects, SplitLevel, write_objects};
 pub use numbers::{
-    DocNumbers, IGNORED_FIELD, Names, PLACE_FIELD, ROUTING_FIELD, SegmentTable, SeqNos, SplitNumbers,
+    DocNumbers, IGNORED_FIELD, Names, PLACE_FIELD, ROUTING_FIELD, SegmentNumbers, SegmentTable, SplitNumbers,
     Versions,
 };
 pub use ranges::{End, Span, ip_at, place_of_ip};
+pub use runtime::{FieldScript, RuntimeField};
 pub use scratch::ScratchDirectory;
+pub use scripted::{ScriptClock, Tally, as_precise, metadata};
 pub use series::{
     Identity, NO_ROUTING, Period, ROUTING_HASH_FIELD, SERIES_FIELD, Series, check_times, complete, instant,
     route_by_dimensions,

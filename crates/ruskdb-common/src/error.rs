@@ -202,7 +202,8 @@ impl Problem {
 
     fn describe<M: SerializeMap>(&self, out: &mut M) -> Result<(), M::Error> {
         out.serialize_entry("type", self.kind)?;
-        out.serialize_entry("reason", &self.reason)?;
+        // Some of Java's exceptions have nothing to say.
+        out.serialize_entry("reason", &Some(&self.reason).filter(|reason| !reason.is_empty()))?;
         self.details.iter().try_for_each(|(name, detail)| out.serialize_entry(name, detail))
     }
 

@@ -24,6 +24,7 @@ use super::terms::{Sizes, kind_of, parse_hint, unify};
 use crate::aggs::answer::{Answer, Answers, Bucket, Finishing};
 use crate::aggs::block::{BLOCK, Block, Budget, Collector, Lease, Owners, Subs};
 use crate::aggs::column::{Column, Fetched};
+use crate::aggs::made::Sight;
 use crate::aggs::metric::grow;
 use crate::aggs::options::{Options, not_yet, refused};
 use crate::aggs::partial::{Group, Keyed, Partial, join_keyed};
@@ -133,6 +134,14 @@ impl Aggregation for Significant {
             return Err(not_yet(format!("[{}] of nested objects", agg.kind)));
         }
         if let Some(text) = &self.text {
+            let mapped =
+                binding.ctx.builder.mapper().mapped(self.source.field.as_deref().unwrap_or_default());
+            if let Some(field) = mapped.filter(|field| field.runtime.is_some()) {
+                return Err(refused(format!(
+                    "Field [{}] has no analyzer, but SignificantText requires an analyzed field",
+                    field.name
+                )));
+            }
             match field_type {
                 None | Some(FieldType::Keyword) if text.sources.is_none() => {}
                 Some(FieldType::Text) => {
@@ -275,7 +284,7 @@ impl Bound for BoundValues {
     }
 
     fn collector(&self, segment: &Segment<'_>, mut subs: Subs) -> Result<Box<dyn Collector>> {
-        let column = self.values.open(segment.reader)?;
+        let column = self.values.open(segment)?;
         let allowed = self.filter.allowed(&column, &self.values.format)?;
         if subs.is_heavy() {
             subs.defer(segment.budget);
@@ -457,7 +466,7 @@ struct BoundCount {
 
 impl Bound for BoundCount {
     fn collector(&self, segment: &Segment<'_>, subs: Subs) -> Result<Box<dyn Collector>> {
-        let column = self.values.open(segment.reader)?;
+        let column = self.values.open(segment)?;
         let mut raws = crate::aggs::value::NumberSet::default();
         for key in &self.wanted.keys {
             raws.extend(column.raw_of(key)?);
@@ -484,7 +493,9 @@ impl Bound for BoundObjects {
             && let Some(way) = levels.way(None, self.level, segment.reader.segment_id())?
             && let Some(level) = levels.level(self.level)?
         {
-            objects = Some((self.values.open(level.segment(&way))?, way));
+            let (reader, sight) = (level.segment(&way), &Sight::default());
+            let segment = Segment { reader, split: &level.stats, ordinal: way.segment, sight, ..*segment };
+            objects = Some((self.values.open(&segment)?, way));
         }
         Ok(Box::new(ObjectCounter {
             objects,

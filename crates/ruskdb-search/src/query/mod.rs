@@ -12,10 +12,12 @@ mod dates;
 mod distance;
 mod features;
 mod flags;
+mod flat;
 mod full_text;
 pub(crate) mod functions;
 mod geo;
 mod intervals;
+mod judged;
 mod kinds;
 pub(crate) mod mishap;
 mod nested;
@@ -25,6 +27,7 @@ mod phrases;
 mod positions;
 pub(crate) mod ranges;
 pub(crate) mod regexp;
+pub(crate) mod runtime;
 pub(crate) mod same_word;
 pub(crate) mod scripts;
 pub(crate) mod shingles;
@@ -57,7 +60,7 @@ use tantivy::tokenizer::{TextAnalyzer, TokenizerManager};
 
 pub(crate) use self::constant::{everything_scored, narrowed, no_match};
 pub(crate) use self::distance::text as distance_text;
-use self::functions::Numbering;
+pub(crate) use self::flat::flat_score;
 use self::kinds::{Shingling, is_searched_by_pattern};
 use self::mishap::Mishap;
 pub(crate) use self::options::{
@@ -103,6 +106,7 @@ pub struct QueryBuilder {
 }
 
 /// The settings of an index that queries heed.
+#[derive(Clone)]
 struct Settings {
     /// Letters in a regular expression.
     max_regex_length: usize,
@@ -241,11 +245,14 @@ impl QueryBuilder {
     }
 
     fn with_settings(mapper: DocMapper, index: &str, settings: Settings) -> Self {
-        let (mapper, settings) = (Arc::new(mapper), Arc::new(settings));
+        Self::of(Arc::new(mapper), &index.into(), &Arc::new(settings))
+    }
+
+    fn of(mapper: Arc<DocMapper>, index: &Arc<str>, settings: &Arc<Settings>) -> Self {
         let paths: Arc<[Arc<str>]> = mapper.levels().iter().map(|level| level.path.clone()).collect();
         let make = |mapper: &Arc<DocMapper>, level, inside| Self {
             mapper: mapper.clone(),
-            fields: Arc::new(Fields { mapper: mapper.clone(), index: index.into() }),
+            fields: Arc::new(Fields::new(mapper.clone(), index.clone(), level)),
             analyzer: mapper.tokenizers().get("default").expect("tantivy registers a default tokenizer"),
             settings: settings.clone(),
             level,
@@ -296,6 +303,12 @@ impl QueryBuilder {
     /// Whether there are nested objects at `path`, further in or not.
     pub(crate) fn is_nested(&self, path: &str) -> bool {
         self.paths.iter().any(|known| **known == *path)
+    }
+
+    /// The same with the runtime fields that a request brings along.
+    pub(crate) fn with_runtime(&self, definitions: &Map<String, Value>) -> Result<Self> {
+        let mapper = Arc::new(self.mapper.with_runtime(definitions)?);
+        Ok(Self::of(mapper, &self.fields.index, &self.settings))
     }
 
     /// What scripts can name in the index.
@@ -364,7 +377,7 @@ impl QueryBuilder {
         let items = match spec {
             None | Some(Value::Null) => {
                 let is_text = |field: &&MappedField| field.field_type == FieldType::Text && !field.sub_field;
-                let top_level_text = self.mapper.all().iter().filter(is_text);
+                let top_level_text = self.mapper.all().filter(is_text);
                 return Ok(top_level_text.map(|field| (field.name.clone(), 1.0)).collect());
             }
             Some(Value::Array(items)) => &items[..],
@@ -419,7 +432,7 @@ impl QueryBuilder {
                     }
                 }
             }
-            for field in self.mapper.feature_fields().iter().filter(|_| !by_name) {
+            for field in self.mapper.feature_fields().filter(|_| !by_name) {
                 if field.options.kind != Kind::RankFeature && glob(pattern, &field.name) {
                     out.push((field.name.to_string(), boost));
                 }
@@ -680,7 +693,7 @@ impl QueryBuilder {
             return (None, None);
         };
         match kind {
-            "range" => match self.mapper.mapped(timestamp_field) {
+            "range" => match self.mapper.mapped(timestamp_field).filter(|field| field.runtime.is_none()) {
                 Some(field) if body.get(timestamp_field).is_some_and(Value::is_object) => {
                     self.moments(field, &body[timestamp_field], now)
                 }
@@ -813,8 +826,6 @@ pub(crate) struct Occasion {
     pub splits: Splits,
     /// What is known for clauses that are about all of the index.
     pub nearest: Clauses,
-    /// The numbers of documents, if anything goes by them.
-    pub numbering: Numbering,
 }
 
 impl Occasion {
