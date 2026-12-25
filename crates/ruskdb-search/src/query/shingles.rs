@@ -8,17 +8,21 @@
 
 use std::sync::{Arc, LazyLock};
 
+use tantivy::fieldnorm::FieldNormReader;
 use tantivy::index::SegmentId;
 use tantivy::postings::{Postings, SegmentPostings};
-use tantivy::query::{Bm25StatisticsProvider, EnableScoring, Explanation, Query, Scorer, Weight};
+use tantivy::query::{
+    Bm25StatisticsProvider, EmptyScorer, EnableScoring, Explanation, Query, Scorer, Weight,
+};
 use tantivy::schema::{Field, IndexRecordOption, Schema};
 use tantivy::{DocId, DocSet, Score, Searcher, SegmentReader, TERMINATED, Term};
 
-use super::positions::{Pattern, Shape, seek_all};
-use super::similarity::FieldStats;
+use super::constant::no_match;
+use super::positions::seek_all;
+use super::similarity::{FieldStats, Similarity, lengths};
 use crate::describe::value_of;
 use crate::phrase::{PrunedPhraseQuery, catch_up};
-use crate::term::postings;
+use crate::term::{CachedTermQuery, postings};
 use crate::together::{Choice, Segments, Together};
 
 /// How many words the shingles of a field have.
@@ -46,12 +50,28 @@ impl Sizes {
     }
 }
 
-/// A query on a field with shingles.
+/// A field with shingles, whose documents are longer for them.
 #[derive(Debug, Clone)]
-pub(crate) struct ShingledQuery {
+struct Shingled {
     field: Field,
     sizes: Sizes,
     tokens: Choice<Tokens>,
+}
+
+impl Shingled {
+    fn new(field: Field, sizes: Sizes, splits: &Arc<Together>) -> Self {
+        Self { field, sizes, tokens: splits.for_scores() }
+    }
+
+    fn statistics<'a>(&'a self, searcher: &'a Searcher, inner: &'a dyn Bm25StatisticsProvider) -> Longer<'a> {
+        Longer { inner, searcher, of: self }
+    }
+}
+
+/// A query on a field with shingles.
+#[derive(Debug, Clone)]
+pub(crate) struct ShingledQuery {
+    of: Shingled,
     inner: Arc<dyn Query>,
 }
 
@@ -62,7 +82,7 @@ impl ShingledQuery {
         inner: Box<dyn Query>,
         splits: &Arc<Together>,
     ) -> Box<dyn Query> {
-        Box::new(Self { field, sizes, tokens: splits.for_scores(), inner: inner.into() })
+        Box::new(Self { of: Shingled::new(field, sizes, splits), inner: inner.into() })
     }
 
     pub fn inner(&self) -> &dyn Query {
@@ -75,7 +95,7 @@ impl Query for ShingledQuery {
         let EnableScoring::Enabled { searcher, statistics_provider } = scoring else {
             return self.inner.weight(scoring);
         };
-        let stats = Longer { inner: statistics_provider, searcher, query: self };
+        let stats = self.of.statistics(searcher, statistics_provider);
         self.inner.weight(EnableScoring::Enabled { searcher, statistics_provider: &stats })
     }
 
@@ -88,17 +108,17 @@ impl Query for ShingledQuery {
 struct Longer<'a> {
     inner: &'a dyn Bm25StatisticsProvider,
     searcher: &'a Searcher,
-    query: &'a ShingledQuery,
+    of: &'a Shingled,
 }
 
 impl Bm25StatisticsProvider for Longer<'_> {
     fn total_num_tokens(&self, field: Field) -> tantivy::Result<u64> {
         let tokens = self.inner.total_num_tokens(field)?;
-        if field != self.query.field {
+        if field != self.of.field {
             return Ok(tokens);
         }
-        let count = |segments: &Segments<'_>| tokens_in(segments, field, self.query.sizes);
-        let Tokens { words, shingles } = *self.query.tokens.of(self.searcher, count)?;
+        let count = |segments: &Segments<'_>| tokens_in(segments, field, self.of.sizes);
+        let Tokens { words, shingles } = *self.of.tokens.of(self.searcher, count)?;
         // They may be those of other indexes too, which are not looked at.
         Ok(tokens + (tokens as f64 * shingles as f64 / words.max(1) as f64).round() as u64)
     }
@@ -155,110 +175,195 @@ fn shingles_of(segment: &SegmentReader, field: Field, sizes: Sizes) -> tantivy::
     Ok(count)
 }
 
+/// How much two or more typed words that stand side by side in a document add
+/// to its score, as a share of the score of their phrase.
+pub(super) const ADJACENT_WORDS_BOOST: Score = 0.2;
+
 /// A word that counts once more for each shingle it begins that was typed.
+///
+/// Elasticsearch leaves it at that. Here such words count for more still, by
+/// a share of the score of each phrase: this finds more of what was meant.
 #[derive(Debug, Clone)]
-pub(super) struct ShingledWord {
-    pub word: Term,
-    /// The words typed after it.
-    pub next: Vec<Term>,
-    pub min: usize,
+pub(crate) struct ShingledWord {
+    of: Shingled,
+    /// The word and those typed after it.
+    words: Arc<[Term]>,
+    /// How many words the shortest typed shingle has.
+    min: usize,
 }
 
-impl Shape for ShingledWord {
-    fn field(&self) -> Option<Field> {
-        Some(self.word.field())
+impl ShingledWord {
+    /// For more than one word.
+    pub fn boxed(words: Vec<Term>, min: usize, sizes: Sizes, splits: &Arc<Together>) -> Box<dyn Query> {
+        Box::new(Self { of: Shingled::new(words[0].field(), sizes, splits), words: words.into(), min })
     }
 
-    fn resolve(&self, _: &Segments<'_>) -> tantivy::Result<Self> {
-        Ok(self.clone())
+    /// The typed shingles that begin with the word.
+    fn shingles(&self) -> impl Iterator<Item = &[Term]> {
+        (self.min..=self.words.len()).map(|size| &self.words[..size])
     }
 
-    fn is_open(&self) -> bool {
-        false
-    }
-
-    fn text(&self, schema: &Schema) -> String {
-        let field = schema.get_field_name(self.word.field());
-        let mut words = value_of(&self.word);
-        let mut all = vec![format!("{field}:{words}")];
-        for (n, next) in self.next.iter().enumerate() {
-            words = format!("{words} {}", value_of(next));
-            if n + 2 >= self.min {
-                all.push(format!("{field}:{words}"));
-            }
-        }
+    /// The way Lucene writes it.
+    pub fn text(&self, schema: &Schema) -> String {
+        let field = schema.get_field_name(self.words[0].field());
+        let text = |words: &[Term]| {
+            let words: Vec<String> = words.iter().map(value_of).collect();
+            format!("{field}:{}", words.join(" "))
+        };
+        let all: Vec<String> = std::iter::once(&self.words[..1]).chain(self.shingles()).map(text).collect();
         format!("Synonym({})", all.join(" "))
     }
+}
 
-    /// A shingle is never in more documents than its first word.
-    fn terms(&self) -> Vec<Term> {
-        vec![self.word.clone()]
+impl Query for ShingledWord {
+    fn weight(&self, scoring: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
+        let EnableScoring::Enabled { searcher, statistics_provider } = scoring else {
+            return CachedTermQuery::boxed(self.words[0].clone(), IndexRecordOption::Basic).weight(scoring);
+        };
+        let longer = self.of.statistics(searcher, statistics_provider);
+        let with_shingles = FieldStats::new(searcher, &longer, self.of.field)?;
+        // A shingle is never in more documents than its first word.
+        let word = Similarity::for_same(&with_shingles, &self.words[..1])?;
+        let stats = FieldStats::new(searcher, statistics_provider, self.of.field)?;
+        let phrases = self.shingles().map(|words| Similarity::for_terms(&stats, words));
+        let phrases = phrases.collect::<tantivy::Result<Vec<_>>>()?;
+        Ok(Box::new(ShingledWordWeight { words: self.words.clone(), min: self.min, word, phrases }))
     }
 
-    fn typed<'a>(&'a self, visitor: &mut dyn FnMut(&'a Term, bool)) {
-        visitor(&self.word, true);
-        self.next.iter().for_each(|term| visitor(term, true));
+    fn query_terms<'a>(&'a self, visitor: &mut dyn FnMut(&'a Term, bool)) {
+        self.words.iter().for_each(|term| visitor(term, true));
     }
+}
 
-    fn open(&self, segment: &SegmentReader) -> tantivy::Result<Box<dyn Pattern>> {
+struct ShingledWordWeight {
+    words: Arc<[Term]>,
+    min: usize,
+    word: Similarity,
+    /// Those of the shingles, by their size.
+    phrases: Vec<Similarity>,
+}
+
+impl ShingledWordWeight {
+    fn open(&self, segment: &SegmentReader, boost: Score) -> tantivy::Result<Option<ShingledWordScorer>> {
         let read = |term: &Term| postings(segment, term, IndexRecordOption::WithFreqsAndPositions);
-        let mut next = Vec::with_capacity(self.next.len());
-        for term in &self.next {
+        let Some(word) = read(&self.words[0])? else { return Ok(None) };
+        let mut next = Vec::with_capacity(self.words.len() - 1);
+        for term in &self.words[1..] {
             match read(term)? {
-                Some(postings) => next.push(postings),
+                Some(postings) => next.push((postings, Vec::new())),
                 None => break,
             }
         }
-        let at = vec![Vec::new(); next.len()];
-        Ok(Box::new(ShinglePattern { word: read(&self.word)?, next, min: self.min, own: Vec::new(), at }))
+        Ok(Some(ShingledWordScorer {
+            word,
+            next,
+            min: self.min,
+            own: Vec::new(),
+            found: vec![0; self.phrases.len()],
+            lengths: lengths(segment, self.words[0].field())?,
+            similarity: self.word.clone(),
+            phrases: self.phrases.clone(),
+            boost,
+        }))
     }
 }
 
-struct ShinglePattern {
-    word: Option<SegmentPostings>,
-    next: Vec<SegmentPostings>,
+impl Weight for ShingledWordWeight {
+    fn scorer(&self, segment: &SegmentReader, boost: Score) -> tantivy::Result<Box<dyn Scorer>> {
+        Ok(match self.open(segment, boost)? {
+            Some(scorer) => Box::new(scorer),
+            None => Box::new(EmptyScorer),
+        })
+    }
+
+    fn explain(&self, segment: &SegmentReader, doc: DocId) -> tantivy::Result<Explanation> {
+        let Some(mut scorer) = self.open(segment, 1.0)? else { return Err(no_match(doc)) };
+        if scorer.doc() > doc || scorer.seek(doc) != doc {
+            return Err(no_match(doc));
+        }
+        let mut out = Explanation::new("a word and the typed shingles it begins, sum of:", scorer.score());
+        let (length, found) = (scorer.lengths.fieldnorm_id(doc), scorer.found.iter().sum::<u32>());
+        out.add_detail(self.word.explain(length, (scorer.word.term_freq() + found) as Score));
+        for (similarity, found) in self.phrases.iter().zip(&scorer.found).filter(|(_, found)| **found > 0) {
+            let phrase = similarity.explain(length, *found as Score);
+            let mut share =
+                Explanation::new("words side by side, product of:", phrase.value() * ADJACENT_WORDS_BOOST);
+            share.add_const("share", ADJACENT_WORDS_BOOST);
+            share.add_detail(phrase);
+            out.add_detail(share);
+        }
+        Ok(out)
+    }
+}
+
+struct ShingledWordScorer {
+    word: SegmentPostings,
+    /// The words after it, and where they stand.
+    next: Vec<(SegmentPostings, Vec<u32>)>,
     min: usize,
-    /// Where the word stands, and where those after it.
     own: Vec<u32>,
-    at: Vec<Vec<u32>>,
+    /// How often each shingle is in the document scored last, by its size.
+    found: Vec<u32>,
+    lengths: FieldNormReader,
+    similarity: Similarity,
+    phrases: Vec<Similarity>,
+    boost: Score,
 }
 
-impl Pattern for ShinglePattern {
-    fn seek_to(&mut self, target: DocId) -> DocId {
-        self.word.as_mut().map_or(TERMINATED, |word| catch_up(word, target))
-    }
-
-    fn size(&self) -> u32 {
-        self.word.as_ref().map_or(0, SegmentPostings::doc_freq)
-    }
-
-    fn at_most(&self) -> Score {
-        let shingles = (self.next.len() + 2).saturating_sub(self.min);
-        self.word.as_ref().map_or(0.0, |word| word.term_freq() as Score * (1 + shingles) as Score)
-    }
-
-    fn frequency(&mut self) -> Score {
-        let Some(word) = &mut self.word else { return 0.0 };
-        let (doc, mut frequency) = (word.doc(), word.term_freq());
-        let present =
-            self.next.iter_mut().map_while(|next| (catch_up(next, doc) == doc).then_some(())).count();
-        if present + 1 >= self.min {
-            word.positions(&mut self.own);
-            for (next, at) in self.next[..present].iter_mut().zip(&mut self.at) {
-                next.positions(at);
-            }
-            for start in &self.own {
-                let follows =
-                    |(n, at): &(usize, &Vec<u32>)| at.binary_search(&(start + *n as u32 + 1)).is_ok();
-                let words = 1 + self.at[..present].iter().enumerate().take_while(follows).count();
-                frequency += (words + 1).saturating_sub(self.min) as u32;
+impl ShingledWordScorer {
+    fn count(&mut self) {
+        self.found.fill(0);
+        let doc = self.word.doc();
+        let here =
+            self.next.iter_mut().map_while(|(next, _)| (catch_up(next, doc) == doc).then_some(())).count();
+        if here + 1 < self.min {
+            return;
+        }
+        self.word.positions(&mut self.own);
+        for (next, at) in &mut self.next[..here] {
+            next.positions(at);
+        }
+        for start in &self.own {
+            let follows =
+                |(n, (_, at)): &(usize, &(_, Vec<u32>))| at.binary_search(&(start + *n as u32 + 1)).is_ok();
+            let words = 1 + self.next[..here].iter().enumerate().take_while(follows).count();
+            for found in self.found.iter_mut().take((words + 1).saturating_sub(self.min)) {
+                *found += 1;
             }
         }
-        frequency as Score
+    }
+}
+
+impl DocSet for ShingledWordScorer {
+    fn advance(&mut self) -> DocId {
+        self.word.advance()
     }
 
-    fn matches(&mut self) -> bool {
-        self.word.is_some()
+    fn seek(&mut self, target: DocId) -> DocId {
+        if target <= self.word.doc() { self.word.doc() } else { self.word.seek(target) }
+    }
+
+    fn doc(&self) -> DocId {
+        self.word.doc()
+    }
+
+    fn size_hint(&self) -> u32 {
+        self.word.size_hint()
+    }
+}
+
+impl Scorer for ShingledWordScorer {
+    fn score(&mut self) -> Score {
+        self.count();
+        let length = self.lengths.fieldnorm_id(self.word.doc());
+        let shingles: u32 = self.found.iter().sum();
+        let mut score = self.similarity.score(length, (self.word.term_freq() + shingles) as Score);
+        if shingles > 0 {
+            let phrases = self.phrases.iter().zip(&self.found).filter(|(_, found)| **found > 0);
+            let adjacent = phrases.map(|(similarity, found)| similarity.score(length, *found as Score));
+            score += ADJACENT_WORDS_BOOST * adjacent.sum::<Score>();
+        }
+        self.boost * score
     }
 }
 

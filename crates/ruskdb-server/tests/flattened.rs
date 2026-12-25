@@ -85,6 +85,12 @@ async fn values_are_found_as_a_whole_and_by_their_keys() {
         (json!({ "exists": { "field": "l.a" } }), vec!["1", "2", "4"]),
         (json!({ "exists": { "field": "l.b" } }), vec![]),
         (json!({ "exists": { "field": "s.q" } }), vec![]),
+        (json!({ "query_string": { "query": "l.a:*" } }), vec!["1", "2", "4"]),
+        (json!({ "query_string": { "query": "l.a:(x OR Do*)" } }), vec!["1", "4"]),
+        (json!({ "query_string": { "query": "l.a:>=c -l.b.c:w" } }), vec!["2"]),
+        (json!({ "query_string": { "query": "l.a:D*t" } }), vec![]),
+        (json!({ "query_string": { "query": "Dot" } }), vec!["4"]),
+        (json!({ "simple_query_string": { "query": "x", "fields": ["l.a", "l.e"] } }), vec!["1"]),
         (json!({ "term": { "n.a": "none" } }), vec!["1"]),
         (json!({ "exists": { "field": "ni.a" } }), vec!["1"]),
         (json!({ "term": { "nd.a": "x" } }), vec!["1"]),
@@ -99,7 +105,6 @@ async fn values_are_found_as_a_whole_and_by_their_keys() {
         (json!({ "regexp": { "l.a": "D.*" } }), "[regexp] queries are not currently supported on keyed"),
         (json!({ "match": { "l.a": { "query": "Dat", "fuzziness": 1 } } }), "[fuzzy] queries are not"),
         (json!({ "match_phrase_prefix": { "l.a": "Do" } }), "not on [l._keyed] which is of type [flattened]"),
-        (json!({ "query_string": { "query": "l.a:*" } }), "a key of a flattened field is not supported yet"),
     ] {
         let why = refused(&api, json!({ "query": query })).await;
         assert!(why.contains(reason), "{query}: {why}");

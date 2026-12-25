@@ -152,9 +152,8 @@ impl Params {
             options.insert("default_operator".into(), json!(operator));
         }
         for name in ["analyze_wildcard", "lenient"] {
-            // Saying what is the case anyway adds nothing to the query.
-            if self.flag(name)? == Some(true) {
-                options.insert(name.into(), json!(true));
+            if let Some(flag) = self.flag(name)? {
+                options.insert(name.into(), json!(flag));
             }
         }
         Ok(Some(json!({ "query_string": options })))
