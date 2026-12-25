@@ -541,6 +541,17 @@ they did not exist.
   of the documents, so a key that is used a lot is better off with a field of
   its own, which `properties` gives it. The keys and values of a document may
   have 64 MiB, and objects go 20 deep unless `depth_limit` says otherwise.
+- `geo_point`: 64 bits per point in a column, the upper half for the latitude
+  and the lower for the longitude, in the same steps as Lucene, so what comes
+  back has the same digits as in Elasticsearch: a point is at most a
+  centimetre off. With `index`, a hidden field named like the field with
+  `..cells` behind it has the cell of a grid that each point is in, 1.2 km
+  high and up to 2.4 km wide. Cells close to each other are mostly close in the
+  dictionary, for queries to go through the few that they touch instead of
+  through all points. Both together take 10 to 13 bytes per point. With
+  `ignore_malformed`, a list that is broken as such is left out as a whole.
+  Distances are calculated with the tables that Lucene has, and are the same
+  to the last digit on every machine.
 
 ### What is kept of a source
 
@@ -841,6 +852,7 @@ stays out: moving shards between nodes, and searches across clusters.
 | `ruskdb-metastore` | Manifest versions, put-if-absent commits, epochs |
 | `ruskdb-split` | Split file format, hotcache, tantivy `Directory` |
 | `ruskdb-analysis` | Analyzers, tokenizer filters, synonym sets |
+| `ruskdb-geo` | Points: the forms they are written in, how they are held, distances |
 | `ruskdb-script` | Painless, Lucene expressions and Mustache templates |
 | `ruskdb-vector` | Clustered vector index: training, quantization, scan, rerank |
 | `ruskdb-ingest` | Group commit, split building, compaction |

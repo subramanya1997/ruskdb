@@ -7,14 +7,13 @@
 use std::f64::consts::PI;
 use std::sync::LazyLock;
 
+use crate::math::{self, HALF_PI_HIGH, HALF_PI_LOW};
+
 /// The mean radius of the earth in metres.
-pub(crate) const EARTH_RADIUS: f64 = 6_371_008.771_4;
+pub const EARTH_RADIUS: f64 = 6_371_008.771_4;
 
 /// Steps of a full turn in the table of sines and cosines.
 const TURN: usize = 1 << 11;
-/// Half pi in two parts, so that multiples of the first are exact.
-const HALF_PI_HIGH: f64 = f64::from_bits(0x3FF9_21FB_5440_0000);
-const HALF_PI_LOW: f64 = f64::from_bits(0x3DD0_B461_1A62_6331);
 const STEP_HIGH: f64 = 4.0 * HALF_PI_HIGH / TURN as f64;
 const STEP_LOW: f64 = 4.0 * HALF_PI_LOW / TURN as f64;
 
@@ -33,11 +32,11 @@ static TABLES: LazyLock<Tables> = LazyLock::new(|| {
     let turn = (0..=TURN).map(|i| {
         let angle = i as f64 * STEP_HIGH + i as f64 * STEP_LOW;
         // The zeros are exact.
-        let sin = if i % (TURN / 2) == 0 { 0.0 } else { angle.sin() };
-        let cos = if i % (TURN / 2) == TURN / 4 { 0.0 } else { angle.cos() };
+        let sin = if i % (TURN / 2) == 0 { 0.0 } else { math::sin(angle) };
+        let cos = if i % (TURN / 2) == TURN / 4 { 0.0 } else { math::cos(angle) };
         (sin, cos)
     });
-    let largest = 73f64.to_radians().sin();
+    let largest = math::sin(73f64.to_radians());
     let arcs = (0..=ARC_STEPS).map(|i| {
         let x = i as f64 * (largest / ARC_STEPS as f64);
         let inverse = 1.0 / (1.0 - x * x);
@@ -46,7 +45,7 @@ static TABLES: LazyLock<Tables> = LazyLock::new(|| {
         let c = b * inverse;
         let d = c * inverse;
         [
-            x.asin(),
+            math::asin(x),
             a,
             x * b * (1.0 / 2.0),
             (1.0 + 2.0 * x * x) * c * (1.0 / 6.0),
@@ -59,7 +58,7 @@ static TABLES: LazyLock<Tables> = LazyLock::new(|| {
 fn cos(tables: &Tables, angle: f64) -> f64 {
     let angle = angle.abs();
     let step = (angle * (1.0 / (STEP_HIGH + STEP_LOW)) + 0.5) as usize;
-    let Some(&(sin, cos)) = tables.turn.get(step) else { return angle.cos() };
+    let Some(&(sin, cos)) = tables.turn.get(step) else { return math::cos(angle) };
     let off = (angle - step as f64 * STEP_HIGH) - step as f64 * STEP_LOW;
     cos + off * (-sin + off * (-cos * (1.0 / 2.0) + off * (sin * (1.0 / 6.0) + off * cos * (1.0 / 24.0))))
 }
@@ -67,7 +66,7 @@ fn cos(tables: &Tables, angle: f64) -> f64 {
 /// For numbers from 0 to 1.
 fn asin(tables: &Tables, x: f64) -> f64 {
     if x > tables.largest || x.is_nan() {
-        return x.asin();
+        return math::steep_asin(x);
     }
     let width = tables.largest / ARC_STEPS as f64;
     let step = (x * (1.0 / width) + 0.5) as usize;
@@ -77,7 +76,7 @@ fn asin(tables: &Tables, x: f64) -> f64 {
 }
 
 /// Metres along the surface between two points in degrees.
-pub(crate) fn haversine(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+pub fn haversine(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     let tables = &*TABLES;
     let (x1, x2) = (lat1 * (PI / 180.0), lat2 * (PI / 180.0));
     let lats = 1.0 - cos(tables, x1 - x2);
@@ -88,6 +87,14 @@ pub(crate) fn haversine(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     let half = (h * 0.5).sqrt();
     // Unlike `min`, this keeps what is not a number.
     EARTH_RADIUS * 2.0 * asin(tables, if half > 1.0 { 1.0 } else { half })
+}
+
+/// The same as if the surface between them was flat.
+pub fn plane_distance(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+    let radians = |degrees: f64| degrees * (PI / 180.0);
+    let x = radians(lon2 - lon1) * math::cos(radians((lat2 + lat1) / 2.0));
+    let y = radians(lat2 - lat1);
+    (x * x + y * y).sqrt() * EARTH_RADIUS
 }
 
 #[cfg(test)]

@@ -3,6 +3,8 @@
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
 
+use ruskdb_common::Kind;
+use ruskdb_geo::points_in;
 use ruskdb_split::MappedField;
 use serde_json::Value;
 use serde_json::value::RawValue;
@@ -24,7 +26,7 @@ impl<'a> Held<'a> {
     /// The values that are held apart for a field, if there are any.
     pub fn stored(&self, field: &MappedField) -> Option<Vec<&Value>> {
         let there = field.stored && self.apart.fields.contains_key(&field.stored_as);
-        there.then(|| self.apart.values(&field.stored_as))
+        there.then(|| self.apart.given(field, &field.stored_as))
     }
 }
 
@@ -61,9 +63,22 @@ impl<'a> Document<'a> {
 
     /// Every value at `path`, those in lists one by one.
     pub fn values(&self, path: &str) -> Vec<&Value> {
+        self.at(path).into_iter().flat_map(leaves).collect()
+    }
+
+    /// The same as `field` takes them: a point may be a list.
+    pub fn given(&self, field: &MappedField, path: &str) -> Vec<&Value> {
+        match field.kind {
+            Kind::GeoPoint => self.at(path).into_iter().flat_map(points_in).collect(),
+            _ => self.values(path),
+        }
+    }
+
+    /// What is at `path`, in each of the objects of a list.
+    fn at(&self, path: &str) -> Vec<&Value> {
         let mut out = Vec::new();
         if self.fields.contains_key(path) {
-            leaves(self.value(path), &mut out);
+            out.push(self.value(path));
         }
         for (at, _) in path.match_indices('.') {
             if self.fields.contains_key(&path[..at]) {
@@ -74,10 +89,10 @@ impl<'a> Document<'a> {
     }
 }
 
-fn leaves<'v>(value: &'v Value, out: &mut Vec<&'v Value>) {
+fn leaves(value: &Value) -> Vec<&Value> {
     match value {
-        Value::Array(items) => items.iter().for_each(|item| leaves(item, out)),
-        value => out.push(value),
+        Value::Array(items) => items.iter().flat_map(leaves).collect(),
+        value => vec![value],
     }
 }
 
@@ -86,7 +101,7 @@ fn collect<'v>(value: &'v Value, path: &str, out: &mut Vec<&'v Value>) {
         Value::Array(items) => items.iter().for_each(|item| collect(item, path, out)),
         Value::Object(object) => {
             if let Some(value) = object.get(path) {
-                leaves(value, out);
+                out.push(value);
             }
             for (at, _) in path.match_indices('.') {
                 if let Some(value) = object.get(&path[..at]) {

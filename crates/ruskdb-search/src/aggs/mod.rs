@@ -38,6 +38,7 @@ pub(crate) use metric::top::{Address, Found, hit_json};
 pub(crate) use partial::Partial;
 pub(crate) use script::deadline;
 pub(crate) use source::Binding;
+pub(crate) use value::java_double;
 
 use answer::Finishing;
 use meter::Meters;

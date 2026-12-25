@@ -5,6 +5,7 @@ use std::collections::hash_map::Entry;
 
 use ruskdb_common::{Kind, Problem, Result};
 use ruskdb_dates::DateFormat;
+use ruskdb_geo::Point;
 use ruskdb_split::{
     DocNumbers, IGNORED_FIELD, Names, ROUTING_FIELD, Reading, SegmentVectors, Span, base64_text, ip_text,
     read_error,
@@ -15,6 +16,7 @@ use tantivy::columnar::{BytesColumn, Column};
 use tantivy::index::SegmentId;
 use tantivy::{DateTime, DocId, Searcher, SegmentReader};
 
+use crate::aggs::java_double;
 use crate::decimal::DecimalFormat;
 use crate::leaf::err;
 use crate::query::ranges::SpanColumns;
@@ -33,6 +35,8 @@ pub(crate) enum Format {
     Decimal(DecimalFormat),
     /// With how the ends are read, and the form of those that are dates.
     Range(Box<Reading>, DateFormat),
+    /// For points, instead of GeoJSON.
+    Wkt,
 }
 
 impl Format {
@@ -155,6 +159,7 @@ pub(crate) enum Values {
     Text(Texts),
     Bytes(BytesColumn),
     Spans(SpanColumns),
+    Points(Column<i64>),
 }
 
 impl Values {
@@ -174,6 +179,7 @@ impl Values {
             Held::Bytes => columns.bytes(name).map_err(err)?.map(Self::Bytes),
             // No column has any.
             Held::Version => None,
+            Held::Point => columns.column_opt(name).map_err(err)?.map(Self::Points),
             Held::Span => SpanColumns::open(segment, name).map_err(err)?.map(Self::Spans),
         }
         .unwrap_or(Self::None))
@@ -240,8 +246,17 @@ impl Values {
             Self::Spans(columns) => {
                 columns.spans(doc).into_iter().map(|span| format.show_span(span)).collect()
             }
+            Self::Points(column) => {
+                let points = sorted(column.values_for_doc(doc)).into_iter().map(Point::of_held);
+                points.map(|point| point_text(point).into()).collect()
+            }
         })
     }
+}
+
+/// A point the way Java's clients read it.
+pub(crate) fn point_text(point: Point) -> String {
+    format!("{}, {}", java_double(point.lat), java_double(point.lon))
 }
 
 fn sorted<T: Ord>(values: impl Iterator<Item = T>) -> Vec<T> {

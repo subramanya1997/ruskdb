@@ -11,6 +11,7 @@ use ruskdb_common::{
     mapping_error, name_length, name_too_long,
 };
 use ruskdb_dates::DateFormat;
+use ruskdb_geo::points_in;
 use serde_json::{Map, Value, json};
 
 use crate::document::{no_object, not_an_object, unreadable};
@@ -416,7 +417,13 @@ impl Finder<'_, '_> {
         let mut vector = None;
         if let Value::Array(items) = value {
             vector = self.rules.vector(&path, key, items)?;
-            if vector.is_none() {
+            // Otherwise only for points it matters what a list is as a whole.
+            let kind = match fields.get(key) {
+                Some(known) => Some(known.kind),
+                None => self.rules.templated(&path, key, "object", "object")?.map(|field| field.kind),
+            };
+            let is_point = kind == Some(Kind::GeoPoint) && !items.is_empty();
+            if vector.is_none() && !is_point {
                 return items.iter().try_for_each(|item| self.add(fields, parent, key, item));
             }
         }
@@ -474,6 +481,13 @@ impl Finder<'_, '_> {
         };
         if sure || ignores_malformed(&self.rules.index, field) {
             return Ok(());
+        }
+        if field.kind == Kind::GeoPoint {
+            let reading = reading(&self.rules.index, path, field)?;
+            return points_in(value).into_iter().filter(|point| !point.is_null()).try_for_each(|point| {
+                let read = reading.read(point).map(|_| ());
+                read.map_err(|why| unreadable(path, field.kind, self.id, point, why))
+            });
         }
         if let Some(flat) = Flat::of(field) {
             if !value.is_object() {
@@ -564,6 +578,23 @@ mod tests {
             }},
             "n12": { "type": "short" }, "nx": { "type": "long" },
             "raw": { "type": "object", "dynamic": "false" }, "name": { "type": "text", "norms": false },
+        });
+        assert_eq!(inferred(mapping, document), expected);
+    }
+
+    #[test]
+    fn templates_can_make_points() {
+        let mapping = json!({ "dynamic_templates": [
+            { "points": { "match": "at*", "mapping": { "type": "geo_point" } } },
+        ]});
+        let document = json!({
+            "at_object": { "lat": 1, "lon": 2 }, "at_text": "1,2", "at_pair": [2, 1],
+            "at_list": [[2, 1], [3, 4]], "at_objects": [{ "lat": 1, "lon": 2 }], "far": { "lat": 1 },
+        });
+        let point = json!({ "type": "geo_point" });
+        let expected = json!({
+            "at_object": point, "at_text": point, "at_pair": point, "at_list": point, "at_objects": point,
+            "far": { "properties": { "lat": { "type": "long" } } },
         });
         assert_eq!(inferred(mapping, document), expected);
     }

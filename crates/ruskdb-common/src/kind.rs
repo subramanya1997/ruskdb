@@ -20,6 +20,8 @@ pub enum FieldType {
     Binary,
     /// All between two values, see [`Kind::ends`].
     Range,
+    /// Places on the earth.
+    Point,
 }
 
 macro_rules! kinds {
@@ -108,6 +110,7 @@ impl Kind {
             Kind::Date | Kind::DateNanos => FieldType::Date,
             Kind::Ip => FieldType::Ip,
             Kind::Binary => FieldType::Binary,
+            Kind::GeoPoint => FieldType::Point,
             kind if kind.ends().is_some() => FieldType::Range,
             _ => return None,
         })
@@ -333,6 +336,22 @@ impl Kind {
                 "similarity",
                 "synthetic_source_keep",
             ],
+            Kind::GeoPoint => &[
+                "copy_to",
+                "doc_values",
+                "fields",
+                "ignore_malformed",
+                "ignore_z_value",
+                "index",
+                "meta",
+                "null_value",
+                "on_script_error",
+                "script",
+                "store",
+                "synthetic_source_keep",
+                "time_series_dimension",
+                "time_series_metric",
+            ],
             kind if kind.is_numeric() => NUMBER,
             kind if kind.ends().is_some() => RANGE,
             // What the others take is up to those who implement them.
@@ -376,6 +395,7 @@ impl From<FieldType> for Kind {
             FieldType::Ip => Kind::Ip,
             FieldType::Binary => Kind::Binary,
             FieldType::Range => Kind::LongRange,
+            FieldType::Point => Kind::GeoPoint,
         }
     }
 }

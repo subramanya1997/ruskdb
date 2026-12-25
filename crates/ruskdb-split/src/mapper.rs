@@ -10,6 +10,7 @@ use ruskdb_common::{
     TIMESTAMP, java_text, mapping_error,
 };
 use ruskdb_dates::{DateError, DateFormat};
+use ruskdb_geo::Rules;
 use serde_json::Value;
 use tantivy::schema::{
     BytesOptions, DateOptions, DateTimePrecision, FAST, Field, INDEXED, IndexRecordOption, IpAddrOptions,
@@ -53,6 +54,8 @@ pub struct MappedField {
     pub stored_as: String,
     /// For ranges: the column of the upper ends. `field` has the lower ones.
     pub(crate) upper: Option<Field>,
+    /// For points: the cells they lie in, by which they are looked up.
+    pub cells: Option<Field>,
     /// Whether its values can be looked up.
     pub indexed: bool,
     /// Whether each document's values can be read from a column.
@@ -272,14 +275,20 @@ pub(crate) fn reading(config: &IndexConfig, name: &str, mapping: &FieldMapping) 
             nanos_per_count: 1,
             format,
             ends: None,
+            points: Rules::default(),
         }))
     });
+    let points = Rules {
+        takes_height: mapping.flag("ignore_z_value", true),
+        wraps: ignores_malformed(config, mapping),
+    };
     Ok(Reading {
         kind: mapping.kind,
         nanos_per_count: if grows && mapping.kind == Kind::Date { 1_000_000 } else { 1 },
         field_type,
         coerce,
         ends,
+        points,
         scaling_factor,
         lenient: !grows,
         date_unit: (!grows).then(|| {
@@ -390,6 +399,8 @@ impl Fields<'_> {
             self.shared.entry(key).or_insert(self.fields.len());
         }
         let upper = (field_type == FieldType::Range).then(|| self.column_of_ends(&upper_ends(name), mapping));
+        let cells = (field_type == FieldType::Point && indexed)
+            .then(|| self.builder.add_u64_field(&cells(name), NumericOptions::default().set_indexed()));
         let above = || setting(self.config, "ignore_above");
         let limit = mapping.options.get("ignore_above").cloned().or_else(above);
         // The normalizer that is built in only changes the case.
@@ -406,6 +417,7 @@ impl Fields<'_> {
             field,
             stored_as,
             upper,
+            cells,
             indexed,
             fast,
             kept: !fast && (indexed || mapping.flag("store", false)),
@@ -544,6 +556,11 @@ impl Fields<'_> {
                 self.builder.add_bytes_field(name, if fast { options.set_fast() } else { options })
             }
             FieldType::Range => self.column_of_ends(name, mapping),
+            // The cells only tell which points to look at.
+            FieldType::Point => {
+                let options = NumericOptions::default();
+                self.builder.add_i64_field(name, if indexed || fast { options | FAST } else { options })
+            }
         })
     }
 
@@ -568,6 +585,11 @@ impl Fields<'_> {
 /// can be called so, as none has an empty part in its name.
 pub fn upper_ends(name: &str) -> String {
     format!("{name}..to")
+}
+
+/// The field with the cells that the points in the field `name` lie in.
+fn cells(name: &str) -> String {
+    format!("{name}..cells")
 }
 
 fn norms(mapping: &FieldMapping) -> bool {

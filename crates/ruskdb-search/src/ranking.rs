@@ -130,6 +130,7 @@ pub(crate) enum Held {
     Version,
     /// Ranges, which have two columns.
     Span,
+    Point,
 }
 
 impl Held {
@@ -156,6 +157,7 @@ impl Held {
                 FieldType::Ip => Held::Ip,
                 FieldType::Binary => Held::Bytes,
                 FieldType::Range => Held::Span,
+                FieldType::Point => Held::Point,
             },
         })
     }
@@ -175,7 +177,7 @@ impl Held {
     }
 
     pub(crate) fn is_number(self) -> bool {
-        !matches!(self, Held::Text | Held::Ip | Held::Bytes | Held::Span | Held::Version)
+        !matches!(self, Held::Text | Held::Ip | Held::Bytes | Held::Span | Held::Point | Held::Version)
     }
 
     /// The name for it in errors about fields that do not go together.
@@ -184,7 +186,7 @@ impl Held {
             Held::Int => "INT",
             Held::Double => "DOUBLE",
             Held::Float => "FLOAT",
-            Held::Text | Held::Ip | Held::Bytes | Held::Span | Held::Version => "STRING",
+            Held::Text | Held::Ip | Held::Bytes | Held::Span | Held::Point | Held::Version => "STRING",
             _ => "LONG",
         }
     }
@@ -198,7 +200,9 @@ impl Held {
             (Held::Unsigned, false) => SortValue::Unsigned(0),
             (Held::Double | Held::Float, true) => SortValue::Double(f64::INFINITY),
             (Held::Double | Held::Float, false) => SortValue::Double(f64::NEG_INFINITY),
-            (Held::Text | Held::Ip | Held::Bytes | Held::Span | Held::Version, _) => SortValue::Missing,
+            (Held::Text | Held::Ip | Held::Bytes | Held::Span | Held::Point | Held::Version, _) => {
+                SortValue::Missing
+            }
             // Dates counted in nanoseconds begin in 1970.
             (Held::Nanos, false) => SortValue::Long(0),
             (_, true) => SortValue::Long(i64::MAX),
@@ -314,6 +318,11 @@ impl Key {
                 let held = held.ok_or_else(|| no_column(mapper, index, &key.field))?;
                 if held == Held::Span {
                     let reason = format!("Sorting by range field [{}] is not supported", key.field);
+                    return Err(illegal(reason));
+                }
+                if held == Held::Point {
+                    let reason = "can't sort on geo_point or point field without using specific sorting \
+                                  feature, like geo_distance";
                     return Err(illegal(reason));
                 }
                 if held == Held::Bytes {

@@ -7,6 +7,7 @@ use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
 use ruskdb_common::{FieldType, Kind, java_text};
 use ruskdb_dates::{DateFormat, to_millis, to_nanos};
+use ruskdb_geo::{Point, Rules, read_point};
 use serde_json::Value;
 
 use crate::ranges::Span;
@@ -53,6 +54,7 @@ pub enum Scalar {
     Ip(Ipv6Addr),
     Binary(Vec<u8>),
     Range(Span),
+    Point(Point),
 }
 
 /// How the values of a field are read.
@@ -75,6 +77,8 @@ pub struct Reading {
     pub lenient: bool,
     /// How the ends are read, if the values are ranges.
     pub ends: Option<Box<Reading>>,
+    /// What is taken for a point.
+    pub points: Rules,
 }
 
 fn end(scalar: Scalar, inclusive: bool) -> Bound<Scalar> {
@@ -117,6 +121,7 @@ impl Reading {
                 let ends = self.ends.as_ref().ok_or("a range without ends")?;
                 Scalar::Range(ends.span(value)?)
             }
+            FieldType::Point => Scalar::Point(read_point(value, self.points)?),
         };
         Ok(Some(scalar))
     }
@@ -493,6 +498,7 @@ mod tests {
             nanos_per_count: if kind == Kind::Date { 1_000_000 } else { 1 },
             lenient: false,
             ends: None,
+            points: Rules::default(),
         }
     }
 
