@@ -11,6 +11,7 @@ use tantivy::schema::{Field, Schema, Type};
 use crate::fuzzy::ScoredFuzzyQuery;
 use crate::phrase::PrunedPhraseQuery;
 use crate::query::constant::ConstantQuery;
+use crate::query::functions::FunctionScoreQuery;
 use crate::query::pattern::PatternQuery;
 use crate::query::positions_text;
 use crate::query::same_word::SameWordQuery;
@@ -231,6 +232,11 @@ fn with_parts(query: &dyn Query, schema: &Schema) -> Described {
             boost => format!("({text})^{boost:?}"),
         };
         return Described::new("ScriptScoreQuery", text);
+    }
+    if let Some(query) = query.downcast_ref::<FunctionScoreQuery>() {
+        let inner = describe(query.inner(), schema);
+        let text = format!("function score ({}, functions: [{query}])", inner.text);
+        return Described::new("FunctionScoreQuery", text);
     }
     let Some(query) = query.downcast_ref::<BooleanQuery>() else {
         return in_its_words(query, schema);

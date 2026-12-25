@@ -45,6 +45,7 @@ use options::refused;
 use source::Shape;
 use tree::Level;
 use value::Held;
+pub(crate) use value::java_double;
 
 use crate::query::Occasion;
 use crate::ranking::Ranking;

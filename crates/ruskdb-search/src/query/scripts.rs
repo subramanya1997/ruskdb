@@ -12,6 +12,7 @@ use tantivy::query::{BooleanQuery, ConstScorer, EnableScoring, Explanation, Quer
 use tantivy::{DocId, DocSet, Score, SeekDangerResult, SegmentReader, TERMINATED, Term};
 
 use super::constant::{ConstantQuery, no_match, unscored};
+use super::functions::FunctionScoreQuery;
 use super::options::{Options, illegal, on_shard, token, unreadable};
 use super::word_stats::{Words, WordsHere};
 use super::{Building, Occasion, QueryBuilder};
@@ -95,6 +96,8 @@ pub(super) fn asks_script(query: &dyn Query) -> bool {
         asks_script(query.inner())
     } else if let Some(query) = query.downcast_ref::<ScriptScoreQuery>() {
         query.min_score.is_some() || asks_script(query.inner())
+    } else if let Some(query) = query.downcast_ref::<FunctionScoreQuery>() {
+        query.asks_script()
     } else {
         query.is::<ScriptQuery>()
     }

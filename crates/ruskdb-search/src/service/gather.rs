@@ -24,6 +24,7 @@ use crate::describe::describe;
 use crate::fetch::Fetcher;
 use crate::leaf::{self, CountPlan, Known, LeafRequest, LeafResponse, Limits, Separate};
 use crate::profile::{Profile, Times};
+use crate::query::functions::Numbering;
 use crate::query::mishap::{Abandoned, Mishap};
 use crate::query::{Built, Occasion, calls_stored_scripts, narrowed};
 use crate::ranking::{Absent, By, Held, Key, Ranking, SortValue};
@@ -370,7 +371,12 @@ impl SearchService {
         let work = Abandoned(mishap.clone());
         let may_call = Queries::sources(request).chain(&request.aggs).any(calls_stored_scripts)
             || request.scripts().any(Asked::is_stored);
-        let occasion = Occasion { now, scripts: self.scripts_if(may_call).await?, mishap: mishap.clone() };
+        let occasion = Occasion {
+            now,
+            scripts: self.scripts_if(may_call).await?,
+            mishap: mishap.clone(),
+            numbering: Numbering::default(),
+        };
         let (filter, only_index) = (part.filter.as_deref(), shortcuts);
         let occasion = &occasion;
         let job = Job { ctx: &ctx, number, asked, request, filter, aggs, after, only_index, occasion };
@@ -530,6 +536,7 @@ impl SearchService {
             ctx: ctx.clone(),
             deadline,
             mishap: mishap.clone(),
+            numbering: occasion.numbering.clone(),
             whole_aggs,
             opened: AtomicUsize::new(0),
             request: LeafRequest {
@@ -659,6 +666,7 @@ struct SplitSearch {
     ctx: Arc<QueryContext>,
     deadline: Option<Instant>,
     mishap: Mishap,
+    numbering: Numbering,
     whole_aggs: Option<String>,
     opened: AtomicUsize,
     request: LeafRequest,
@@ -683,6 +691,10 @@ impl SplitSearch {
         let inner = self.service.inner.clone();
         let schema = self.ctx.builder.mapper().schema();
         let open = self.service.reader(&self.index, &split, schema, &self.opened).await?;
+        if self.numbering.is_wanted() {
+            let numbers = self.service.numbers(&self.index, &open).await?;
+            self.numbering.add(open.searcher.segment_readers(), &numbers);
+        }
         let mut times = Times { opening: started.elapsed(), ..Times::default() };
         let single_valued = match &self.request.count {
             CountPlan::TermSum { field, .. } => split.is_single_valued(field),

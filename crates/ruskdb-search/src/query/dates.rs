@@ -131,6 +131,12 @@ pub(crate) fn period(field: &MappedField, value: &Value, now: i128) -> Result<(i
     }
 }
 
+/// The moment `value` says, or the first one of the day or year it says, in
+/// nanoseconds.
+pub(crate) fn beginning(field: &MappedField, value: &Value, now: i128) -> Result<i128> {
+    Reader { field, given: None, zone: None, now, old: false }.read(value, false)
+}
+
 /// The one moment `value` says, as an index of the older formats holds it.
 /// `None` if no document can have it.
 pub(crate) fn moment(field: &MappedField, value: &Value, now: i128) -> Result<Option<i64>> {

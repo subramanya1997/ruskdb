@@ -10,6 +10,7 @@ mod compound;
 pub(crate) mod constant;
 mod dates;
 mod full_text;
+pub(crate) mod functions;
 mod intervals;
 mod kinds;
 pub(crate) mod mishap;
@@ -44,6 +45,7 @@ use tantivy::schema::{Field, Schema};
 use tantivy::tokenizer::{TextAnalyzer, TokenizerManager};
 
 pub(crate) use self::constant::narrowed;
+use self::functions::Numbering;
 use self::kinds::is_searched_by_pattern;
 use self::mishap::Mishap;
 pub(crate) use self::options::{Fuzziness, ON_SHARDS, scalar_text};
@@ -618,12 +620,19 @@ pub fn changes_with_time(request: &Value) -> bool {
         Value::String(text) => says_now(text),
         Value::Array(items) => items.iter().any(changes_with_time),
         Value::Object(object) => object.iter().any(|(key, value)| {
-            (key == "random_score" && value.get("seed").is_none())
+            (key == "random_score" && value.get("seed").is_none_or(Value::is_null))
+                || (matches!(key.as_str(), "gauss" | "exp" | "linear") && lacks_origin(value))
                 || (key.contains("script") && script_may_change(value))
                 || changes_with_time(value)
         }),
         _ => false,
     }
+}
+
+/// Whether a decay function goes by how long ago something was.
+fn lacks_origin(decay: &Value) -> bool {
+    let lacks = |field: &Value| field.is_object() && field.get("origin").is_none_or(Value::is_null);
+    decay.as_object().is_some_and(|decay| decay.values().any(lacks))
 }
 
 /// Whether a script may give another answer the next time: one that is stored
@@ -665,6 +674,7 @@ pub(crate) struct Occasion {
     pub scripts: Arc<StoredScripts>,
     /// What is told if something goes wrong when the query runs.
     pub mishap: Mishap,
+    pub numbering: Numbering,
 }
 
 impl Occasion {
@@ -717,6 +727,7 @@ const CLAUSES: &[&str] = &[
     "constant_score",
     "dis_max",
     "exists",
+    "function_score",
     "fuzzy",
     "ids",
     "intervals",
@@ -794,6 +805,7 @@ impl Building<'_> {
             "dis_max" => self.dis_max(body),
             "constant_score" => self.constant_score(body),
             "boosting" => self.boosting(body),
+            "function_score" => self.function_score(body),
             "bool" => self.bool_clause(body),
             "term" => self.term_clause(body),
             "terms" => self.terms(body),
