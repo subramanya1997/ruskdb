@@ -123,16 +123,19 @@ impl Sorted {
             Some(Steps::Dates(_)) => (Accepts::Dates, "date_histogram"),
         };
         let mut values = self.source.bind(binding, accepts, agg)?;
-        if let (Some(Steps::Numbers { .. }), Held::Boolean) = (&self.steps, values.held) {
-            return Err(refused(format!(
-                "Field [{}] of type [boolean] is not supported for aggregation [{agg}]",
-                self.source.field.as_deref().unwrap_or_default()
-            )));
+        if let (Some(Steps::Numbers { .. }), Format::Boolean) = (&self.steps, &values.format) {
+            return Err(refused(match &self.source.field {
+                Some(name) => {
+                    format!("Field [{name}] of type [boolean] is not supported for aggregation [{agg}]")
+                }
+                None => format!("Script yielding [boolean] is not supported for aggregation [{agg}]"),
+            }));
         }
         // Dates are numbers unless a format is asked for.
         let plain = match (&self.steps, &values.format) {
             (Some(Steps::Numbers { .. }), Format::Date(_)) => false,
             (Some(Steps::Dates(_)), Format::Date(_)) => self.source.format.is_none(),
+            (_, Format::Boolean) => false,
             _ => true,
         };
         if plain {
@@ -186,16 +189,17 @@ impl Sorted {
                     .ok_or_else(|| refused(format!("'{text}' is not an IP string literal.")))?;
                 Key::Address(address.into())
             }
-            (Held::Boolean, _) => {
+            _ if matches!(values.format, Format::Boolean) => {
                 Key::Long(crate::aggs::source::parse_number(value, &Format::Boolean)? as i64)
             }
-            (Held::Double, _) => Key::Double(Real::new(real()?)),
+            // Zero has two sides, and a bucket for each.
+            (Held::Double, _) => Key::Double(Real::exact(real()?)),
             (Held::Unsigned, _) => Key::Unsigned(match value {
                 Value::Number(number) => number.as_u64().unwrap_or(real()?.max(0.0) as u64),
                 Value::String(text) => text.trim().parse().map_err(|_| no_number(value))?,
                 _ => return Err(no_number(value)),
             }),
-            (Held::Long | Held::Date | Held::OldDate | Held::DateNanos, _) => {
+            (Held::Long | Held::Boolean | Held::Date | Held::OldDate | Held::DateNanos, _) => {
                 Key::Long(match (date, value) {
                     (Some(millis), _) => millis as i64,
                     (None, Value::Number(number)) => number.as_i64().unwrap_or(real()? as i64),
@@ -233,6 +237,10 @@ impl Sorted {
             (Format::Date(_), Some(millis)) => Key::Long(millis as i64),
             _ => key,
         };
+        if let (Format::Boolean, Key::Long(number @ (..=-1 | 2..))) = (&shape.format, &key) {
+            let reason = format!("Format [boolean] created output it couldn't parse for value [{number}]");
+            return Err(refused(reason));
+        }
         if let (Format::Date(date), Key::Long(millis)) = (&shape.format, &key) {
             let read = date.format.parse(&date.write(*millis), date.zone.as_ref());
             if !read.is_ok_and(|nanos| nanos == i128::from(*millis) * 1_000_000) {
@@ -242,7 +250,7 @@ impl Sorted {
                 )));
             }
         }
-        Ok(key_json(&key, shape.held, &shape.format))
+        Ok(key_json(&key, &shape.format))
     }
 }
 
@@ -312,7 +320,7 @@ impl Aggregation for Composite {
 
     fn check(&self, _: &Agg, above: &[&Agg]) -> Result<()> {
         // It goes through all documents just once.
-        match above.iter().rev().find(|agg| agg.kind != "filter") {
+        match above.iter().rev().find(|agg| !matches!(agg.kind.as_str(), "filter" | "nested")) {
             None => Ok(()),
             Some(agg) => Err(refused(format!(
                 "[composite] aggregation cannot be used with a parent aggregation of type: [{}]",

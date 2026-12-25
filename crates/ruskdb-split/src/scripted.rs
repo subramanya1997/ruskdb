@@ -242,6 +242,10 @@ struct Reader(Rc<Page>);
 /// Stands for the name of the index, which is no field.
 const INDEX: usize = usize::MAX;
 
+/// Stands for the fields of nested objects, which a document has no values
+/// of itself.
+const ELSEWHERE: usize = usize::MAX - 1;
+
 impl Host for Reader {
     fn column(&self, name: &str) -> Result<Option<Column>, String> {
         let page = &*self.0;
@@ -250,7 +254,11 @@ impl Host for Reader {
         }
         // Runtime fields are for searches only.
         let Some(id) = page.mapper.number(name) else {
-            return metadata(name).map(|_| None);
+            let elsewhere = page.mapper.levels().iter().find_map(|level| level.mapper.mapped(name));
+            return match elsewhere {
+                Some(field) => Ok(Some(Column { id: ELSEWHERE, kind: field.seen_by_scripts(&page.index)? })),
+                None => metadata(name).map(|_| None),
+            };
         };
         Ok(Some(Column { id, kind: page.field(id).seen_by_scripts(&page.index)? }))
     }
@@ -263,6 +271,9 @@ impl Host for Reader {
 
     fn read(&self, column: usize, _doc: u32, out: &mut Values) -> Result<(), Refusal> {
         let page = &self.0;
+        if column == ELSEWHERE {
+            return Ok(());
+        }
         if column == INDEX {
             out.push_str(&page.index);
             return Ok(());

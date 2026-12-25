@@ -87,6 +87,54 @@ fn filters() {
 }
 
 #[test]
+fn words_are_there_or_not() {
+    let part = |more: Value| {
+        let mut part = json!({ "type": "word_delimiter_graph" });
+        part.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        part
+    };
+    let filter = json!({
+        "parts": part(json!({})),
+        "older_parts": { "type": "word_delimiter", "protected_words": ["-"] },
+        "all": part(json!({ "generate_word_parts": false, "generate_number_parts": false, "catenate_all": true })),
+        "no_numbers": part(json!({ "generate_number_parts": false })),
+        "no_words": part(json!({ "generate_word_parts": false })),
+        "odd": part(json!({ "type_table": ["a => SUBWORD_DELIM", "1 => SUBWORD_DELIM", "- => ALPHA"] })),
+        "grams": { "type": "ngram", "min_gram": 2, "max_gram": 3 },
+        "stops": { "type": "stop", "stopwords": ["a", "a1"] },
+        "none": { "type": "pattern_replace", "pattern": "[a1]", "replacement": "" },
+    });
+    let names: Vec<String> = filter.as_object().unwrap().keys().cloned().collect();
+    let some = names.iter().map(|name| (name.clone(), vec!["lowercase", "asciifolding", name.as_str()]));
+    let some = some.chain([("lower".to_string(), vec!["lowercase"]), ("nothing".to_string(), vec![])]);
+    let chains: Vec<(String, Vec<&str>)> = some.collect();
+    let mut analyzers = serde_json::Map::new();
+    for (name, filters) in &chains {
+        for tokenizer in ["keyword", "standard"] {
+            let analyzer = json!({ "tokenizer": tokenizer, "filter": filters });
+            analyzers.insert(format!("{tokenizer}_{name}"), analyzer);
+        }
+    }
+    let r = registry(json!({ "filter": filter, "analyzer": analyzers.clone() }));
+    let letters = ["a", "1", "-", " ", "'s", "A", "\u{e9}", "\u{130}", "\u{2019}", "\u{4e2d}"];
+    let texts = (0..1000).map(|n| {
+        let digits = [n / 100, n / 10 % 10, n % 10];
+        digits.iter().map(|digit| letters[*digit]).collect::<String>()
+    });
+    let long =
+        ["a".repeat(255), "a".repeat(256), "\u{130}".repeat(100), format!("a{}", "\u{130}".repeat(125))];
+    let texts: Vec<String> = texts.chain(long).chain([String::new(), "a".into(), "-".into()]).collect();
+    for name in analyzers.keys() {
+        let analyzer = r.analyzer(name).unwrap();
+        for text in &texts {
+            let words = analyzer.words(text);
+            assert_eq!(analyzer.has_words(text), !words.is_empty(), "{name}: {text:?}");
+        }
+    }
+    assert!(!r.analyzer("keyword_all").unwrap().has_words("-"));
+}
+
+#[test]
 fn char_filters_keep_original_offsets() {
     let r = registry(json!({
         "char_filter": {
@@ -107,9 +155,65 @@ fn char_filters_keep_original_offsets() {
 
     // Highlighting needs the place in the text as it was written.
     let text = "a 1-1/2\" valve";
-    let tokens = r.analyzer("sizes").unwrap().words(text);
+    let tokens = r.analyzer("sizes").unwrap().words_in_place(text);
     let slices: Vec<&str> = tokens.iter().map(|t| &text[t.start..t.end]).collect();
     assert_eq!(slices, ["a", "1-1/2\"", "valve"]);
+}
+
+/// Where words are is told the same way as by `_analyze`, which counts in
+/// UTF-16 units.
+#[test]
+fn words_are_in_the_same_place_for_all() {
+    let r = registry(json!({
+        "char_filter": {
+            "letters": { "type": "mapping", "mappings": ["ph => f", "x =>", "ß => ss", "& => and", "😀 => smile"] },
+            "ends": { "type": "pattern_replace", "pattern": "ies\\b", "replacement": "y" }
+        },
+        "filter": { "parts": { "type": "word_delimiter_graph" } },
+        "analyzer": {
+            "marked_up": { "tokenizer": "standard", "char_filter": ["html_strip", "letters", "ends"] },
+            "parts": { "tokenizer": "whitespace", "char_filter": ["ends"], "filter": ["parts"] }
+        }
+    }));
+    let pieces = [
+        "Caf&eacute; ",
+        "r&eacute;sum&eacute; ",
+        "<b>bold</b> ",
+        "graph ",
+        "boxx ",
+        "part",
+        "ies ",
+        "straße ",
+        "😀 ",
+        "&#x1F600;b ",
+        "Fish &amp; Chips ",
+        "é",
+        "x",
+        " ",
+        "wi-fi ",
+        "PowerShot ",
+        "ha-ha ",
+        "parties-x2 ",
+    ];
+    let mut seed = 7u64;
+    for length in (0..60).chain([400, 401]) {
+        let text: String = (0..length)
+            .map(|_| {
+                seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                pieces[(seed >> 33) as usize % pieces.len()]
+            })
+            .collect();
+        for name in ["marked_up", "parts"] {
+            let analyzer = r.analyzer(name).unwrap();
+            let units = |at: usize| text[..at].encode_utf16().count();
+            let words = analyzer.words_in_place(&text).into_iter();
+            let words: Vec<_> = words.map(|word| (word.text, units(word.start), units(word.end))).collect();
+            let shown =
+                analyzer.analyze(std::slice::from_ref(&text), &Limits::default()).unwrap().tokens.into_iter();
+            let shown: Vec<_> = shown.map(|token| (token.text, token.start, token.end)).collect();
+            assert_eq!(words, shown, "{name}: {text}");
+        }
+    }
 }
 
 #[test]
@@ -262,6 +366,12 @@ fn an_index_keeps_parts_in_one_place() {
     let words = r.analyzer("a").unwrap().words("AB-12 end");
     let placed: Vec<(usize, &str)> = words.iter().map(|t| (t.position, t.text.as_str())).collect();
     assert_eq!(placed, [(0, "AB-12"), (0, "AB"), (0, "12"), (1, "end")]);
+    // Only who wants to know where they are is told of all of them.
+    let analyzer = r.analyzer("a").unwrap();
+    assert_eq!(analyzer.words("ha-ha").len(), 2);
+    let words = analyzer.words_in_place("ha-ha");
+    let places: Vec<_> = words.iter().map(|t| (t.position, t.text.as_str(), t.start..t.end)).collect();
+    assert_eq!(places, [(0, "ha-ha", 0..5), (0, "ha", 0..2), (0, "ha", 3..5)]);
     // Longer than a term may be.
     assert!(r.analyzer("keyword").unwrap().words(&"x".repeat(256)).is_empty());
     // An empty value is one word nevertheless.

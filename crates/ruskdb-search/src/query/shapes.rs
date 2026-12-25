@@ -95,6 +95,12 @@ impl Asked {
     }
 }
 
+fn unsupported(clause: &str, name: &str, kind: &str) -> ruskdb_common::Error {
+    // Those that every index has are of a type of their own.
+    let kind = if name.starts_with('_') { name } else { kind };
+    unfit(format!("Field [{name}] is of unsupported type [{kind}] for [{clause}] query"))
+}
+
 impl Building<'_> {
     /// `geo_shape` for a map of the earth, and `shape` for one of anything
     /// else.
@@ -105,19 +111,21 @@ impl Building<'_> {
         let ignores = options.flag("ignore_unmapped", false)?;
         // Without a boost these do not add to a score.
         let boost = if options.has("boost") { options.boost()? } else { 0.0 };
-        let query = match self.index.mapped(name) {
-            Some(field) => self.lying(clause, plane, name, field, asked)?,
+        let here = self.index.mapped(name);
+        // One that only other nested objects have, or what is around these, is
+        // a field like any other. None of those searched has a value in it.
+        let query = match here.or_else(|| self.index.fields().mapped(name)) {
+            Some(field) => {
+                let query = self.lying(clause, plane, name, field, asked)?;
+                if here.is_some() { query } else { Box::new(EmptyQuery) }
+            }
             None if ignores => Box::new(EmptyQuery),
-            None if self.index.is_known(name) => return Err(self.unsupported(clause, name)),
+            None if self.index.is_known(name) => {
+                return Err(unsupported(clause, name, self.type_name(name)));
+            }
             None => return Err(unfit(format!("failed to find type for field [{name}]"))),
         };
         self.named_as(&options.name()?, ConstantQuery::boxed(query, boost))
-    }
-
-    fn unsupported(&self, clause: &str, name: &str) -> ruskdb_common::Error {
-        // Those that every index has are of a type of their own.
-        let kind = if name.starts_with('_') { name } else { self.type_name(name) };
-        unfit(format!("Field [{name}] is of unsupported type [{kind}] for [{clause}] query"))
     }
 
     fn lying(
@@ -129,7 +137,7 @@ impl Building<'_> {
         asked: Asked,
     ) -> Result<Box<dyn Query>> {
         if !field.field_type.is_geometry() || field.reading().plane() != plane {
-            return Err(self.unsupported(clause, name));
+            return Err(unsupported(clause, name, field.reading().kind.name()));
         }
         if !field.indexed && !field.fast && field.runtime.is_none() {
             return Err(failed_to_create(format!(

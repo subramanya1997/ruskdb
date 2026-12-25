@@ -92,7 +92,7 @@ impl Aggregation for MultiTerms {
             let keys = if let Key::Many(keys) = &key { &keys[..] } else { &[] };
             let (mut json, mut text) = (Vec::with_capacity(keys.len()), String::new());
             for (key, field) in keys.iter().zip(&shape.parts) {
-                let shown = key_json(key, field.held, &field.format);
+                let shown = key_json(key, &field.format);
                 if !json.is_empty() {
                     text.push('|');
                 }

@@ -617,6 +617,16 @@ impl Filter {
         matches!(self.action, Change(_) | ChangeWith(_) | ChangeUnmarked(_) | Stem(_) | Keep(_))
     }
 
+    /// Whether it is certain, without a closer look, that it leaves something
+    /// of a word that begins with an ASCII letter or digit, and that this
+    /// begins with one, too.
+    pub(crate) fn keeps_words(&self) -> bool {
+        match &self.action {
+            Delimiter(delimiter) => delimiter.keeps_words(),
+            _ => matches!(self.kind.as_str(), "lowercase" | "uppercase" | "asciifolding"),
+        }
+    }
+
     /// Whether the tokens this filter makes of one stay in its place.
     pub(crate) fn keeps_positions(&self) -> bool {
         self.keeps_positions
@@ -747,12 +757,11 @@ fn fingerprint(tokens: Tokens, separator: char, most: usize) -> Tokens {
     let mut words: Vec<String> = tokens.list.into_iter().map(|token| token.text).collect();
     words.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
     words.dedup();
-    // A word without letters comes first, and only counts by itself.
-    if words.len() > 1 && words[0].is_empty() {
-        words.remove(0);
-    }
-    let text = words.join(separator.encode_utf8(&mut [0; 4]));
-    let list = match words.is_empty() || unicode::utf16_len(&text) > most {
+    // A word without letters comes first, and is written only if there is no
+    // other. Of the length it takes up what separates it from the next.
+    let unwritten = usize::from(words.len() > 1 && words[0].is_empty());
+    let text = words[unwritten..].join(separator.encode_utf8(&mut [0; 4]));
+    let list = match words.is_empty() || unicode::utf16_len(&text) + unwritten > most {
         true => Vec::new(),
         false => vec![Token::new(text, 0, 0, tokens.size, Kind::Fingerprint)],
     };
@@ -843,7 +852,14 @@ fn multiplex(chains: &[Vec<Arc<Filter>>], tokens: Tokens) -> Tokens {
         for chain in chains {
             let (end, size) = (token.position + 1, token.end);
             let list = vec![token.clone()];
-            let one = Tokens { list, end, size, offsets: tokens.offsets.clone(), problem: None };
+            let one = Tokens {
+                list,
+                end,
+                size,
+                offsets: tokens.offsets.clone(),
+                problem: None,
+                repeats: tokens.repeats,
+            };
             let made = run_chain(chain, before, one);
             problem = problem.or(made.problem);
             out.list.extend(made.list);
@@ -876,7 +892,14 @@ fn on_condition(script: &Script, chain: &[Arc<Filter>], tokens: Tokens) -> Token
         let Some(last) = run.last() else { return };
         let (end, size) = (last.position + 1, last.end);
         let run = std::mem::take(run);
-        let some = Tokens { list: run, end, size, offsets: tokens.offsets.clone(), problem: problem.take() };
+        let some = Tokens {
+            list: run,
+            end,
+            size,
+            offsets: tokens.offsets.clone(),
+            problem: problem.take(),
+            repeats: tokens.repeats,
+        };
         let made = run_chain(chain, list.last().map_or(0, |last| last.position + 1), some);
         problem = made.problem;
         list.extend(made.list);
@@ -891,5 +914,5 @@ fn on_condition(script: &Script, chain: &[Arc<Filter>], tokens: Tokens) -> Token
         }
     }
     flush(&mut run, &mut list);
-    Tokens { list, end: tokens.end, size: tokens.size, offsets: tokens.offsets, problem }
+    Tokens { list, problem, ..tokens }
 }

@@ -36,8 +36,8 @@ pub(crate) use answer::{Answers, Style};
 pub use block::MAX_BUCKETS;
 pub(crate) use block::check_buckets;
 pub(crate) use collect::{Bound, Collected, Place};
-pub(crate) use compare::{Comparison, Lookup};
-pub(crate) use metric::top::{Address, Found, hit_json};
+pub(crate) use compare::{Comparison, Loaded, Lookup};
+pub(crate) use metric::top::{Found, hit_json};
 pub(crate) use partial::Partial;
 pub(crate) use script::deadline;
 pub(crate) use source::Binding;
@@ -76,6 +76,9 @@ pub(crate) struct Request {
     pub is_fleeting: bool,
     /// The fields whose values it reads, and maybe others.
     fields: Vec<String>,
+    /// Whether anything stands in for missing values, so that it matters what
+    /// type a field has in other indexes.
+    pub fills_in: bool,
     /// Whether scripts finish the answers, and whether any of them is one of
     /// the cluster's.
     pub has_scripts: bool,
@@ -86,13 +89,16 @@ pub(crate) struct Request {
     pub has_buckets: bool,
     /// Whether each document counts once, whatever it stands for.
     counts_once: bool,
+    /// The aggregations with documents whose sources others compute with.
+    read_by_source: Vec<usize>,
 }
 
 impl Request {
     pub fn parse(json: &Value) -> Result<Self> {
         let mut fields = Vec::new();
         named_fields(json, &mut fields);
-        Ok(Self { fields, ..Self::of(tree::parse(json)?, crate::query::changes_with_time(json)) })
+        let fills_in = fills_in(json);
+        Ok(Self { fields, fills_in, ..Self::of(tree::parse(json)?, crate::query::changes_with_time(json)) })
     }
 
     fn of(level: Level, mut is_fleeting: bool) -> Self {
@@ -114,7 +120,8 @@ impl Request {
                 calls_scripts |= script.is_stored();
             }
         });
-        let fields = Vec::new();
+        let (fields, mut read_by_source) = (Vec::new(), Vec::new());
+        level.read_by_source(&mut read_by_source);
         Self {
             level,
             count,
@@ -125,9 +132,11 @@ impl Request {
             has_scripts,
             calls_scripts,
             fields,
+            fills_in: false,
             has_scripted_metrics,
             has_buckets,
             counts_once: false,
+            read_by_source,
         }
     }
 
@@ -139,14 +148,14 @@ impl Request {
     /// Looks up the fields in an index, `only_index` if it is the only one.
     pub fn bind(self: &Arc<Self>, binding: &Binding<'_>, only_index: bool) -> Result<Bound> {
         let aggs = self.level.bind(binding)?;
-        let mut shapes = vec![Shape::default(); self.count];
-        fn collect(aggs: &[tree::BoundAgg], shapes: &mut [Shape]) {
+        let (mut shapes, mut levels) = (vec![Shape::default(); self.count], vec![None; self.count]);
+        fn collect(aggs: &[tree::BoundAgg], shapes: &mut [Shape], levels: &mut [Option<usize>]) {
             for agg in aggs {
-                shapes[agg.number] = agg.what.shape();
-                collect(&agg.subs, shapes);
+                (shapes[agg.number], levels[agg.number]) = (agg.what.shape(), agg.level);
+                collect(&agg.subs, shapes, levels);
             }
         }
-        collect(&aggs, &mut shapes);
+        collect(&aggs, &mut shapes, &mut levels);
         let everything = match binding.filter {
             Some(filter) => Some(binding.ctx.builder.build_on(filter, binding.occasion)?.query),
             None => None,
@@ -159,6 +168,7 @@ impl Request {
             aggs,
             everything,
             shapes,
+            levels,
             only_index,
             makes_values: needs.docs || self.fields.iter().any(is_runtime),
             scores_values: needs.scores,
@@ -256,6 +266,17 @@ fn named_fields(json: &Value, out: &mut Vec<String>) {
     }
 }
 
+/// Whether there is a `missing` beside a `field` anywhere.
+fn fills_in(json: &Value) -> bool {
+    match json {
+        Value::Array(items) => items.iter().any(fills_in),
+        Value::Object(object) => {
+            object.contains_key("missing") && object.contains_key("field") || object.values().any(fills_in)
+        }
+        _ => false,
+    }
+}
+
 impl Bound {
     /// Whether the answer for a split can change although its documents do
     /// not. Scripts may look at the clock, and at other fields.
@@ -270,5 +291,11 @@ impl Bound {
     /// The order of the documents an aggregation returns.
     pub fn ranking(&self, number: usize) -> Option<&Ranking> {
         self.shapes.get(number)?.ranking.as_deref()
+    }
+
+    /// The level whose nested objects an aggregation looks at, `None` for
+    /// documents.
+    pub fn level(&self, number: usize) -> Option<usize> {
+        self.levels.get(number).copied().flatten()
     }
 }

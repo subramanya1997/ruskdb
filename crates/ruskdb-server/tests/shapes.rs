@@ -432,3 +432,69 @@ async fn costly_shapes_are_stopped() {
     let (status, answer) = api.call("POST", "/g/_search", json!({ "query": query })).await;
     assert!(status == 400 && answer.to_string().contains(too_many), "{answer}");
 }
+
+/// Each object has shapes of its own, and what includes them has all of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn shapes_in_nested_objects_lie_by_themselves() {
+    let api = Api::new();
+    let kinds = json!({ "g": { "type": "geo_shape" }, "s": { "type": "shape" }, "x": { "type": "point" } });
+    let inner = json!({ "type": "nested", "include_in_root": true, "properties": kinds });
+    let mappings = json!({ "properties": {
+        "o": { "type": "nested", "properties": kinds },
+        "all": { "type": "nested", "include_in_parent": true, "properties": kinds },
+        "far": { "type": "nested", "properties": { "in": inner } }
+    } });
+    api.ok("PUT", "/n", json!({ "mappings": mappings })).await;
+    let object = |shapes: Value, places: Value| json!({ "g": shapes, "s": shapes, "x": places });
+    let (low, high) = ("BBOX (0, 10, 10, 0)", "BBOX (20, 30, 30, 20)");
+    for (id, objects) in [
+        ("a", json!([object(json!(low), json!([5, 5])), object(json!(high), json!([25, 25]))])),
+        ("b", json!([object(json!([low, high]), json!([[5, 5], [25, 25]]))])),
+        ("c", json!([object(json!("LINESTRING (1 1, 2 2)"), json!([])), {}])),
+        ("d", json!([object(json!("POINT (5 5)"), json!([5, 5]))])),
+        ("e", json!([])),
+    ] {
+        let document = json!({ "o": objects, "all": objects, "far": [{ "in": objects }, {}] });
+        api.ok("PUT", &format!("/n/_doc/{id}?refresh"), document).await;
+    }
+    let both = "GEOMETRYCOLLECTION (POINT (5 5), POINT (25 25))";
+    // By single objects, and by all of a document together: each time for the
+    // shapes, and for the places, which `c` has none of. Elasticsearch does
+    // not take `a` where all are included, as it has two objects with shapes.
+    let asked = [
+        ("BBOX (15, 40, 40, 15)", "intersects", ["a b", "a b"], ["a b", "a b"]),
+        ("BBOX (15, 40, 40, 15)", "within", ["a", "a"], ["", ""]),
+        ("BBOX (-1, 11, 11, -1)", "within", ["a c d", "a d"], ["c d", "d"]),
+        (both, "contains", ["b", "b"], ["a b", "a b"]),
+        ("POINT (5 5)", "disjoint", ["a c", "a"], ["c", ""]),
+    ];
+    for merged in [false, true] {
+        if merged {
+            api.ok("POST", "/n/_forcemerge?max_num_segments=1", json!({})).await;
+        }
+        for (shape, relation, by_object, whole) in &asked {
+            for (kind, field, number) in [("geo_shape", "g", 0), ("shape", "s", 0), ("shape", "x", 1)] {
+                let clause = |path: &str| json!({ kind: { format!("{path}.{field}"): { "shape": shape, "relation": relation } } });
+                for path in ["o", "all", "far.in"] {
+                    let query = json!({ "nested": { "path": path, "query": clause(path) } });
+                    let answer = api.ok("POST", "/n/_search", json!({ "query": query })).await;
+                    assert_eq!(ids(&answer), by_object[number], "{query}");
+                }
+                for (path, wanted) in [("o", ""), ("all", whole[number]), ("far.in", whole[number])] {
+                    let query = clause(path);
+                    let answer = api.ok("POST", "/n/_search", json!({ "query": query })).await;
+                    assert_eq!(ids(&answer), wanted, "{query}");
+                }
+            }
+        }
+    }
+    let shown = json!({ "_source": false, "fields": [{ "field": "o.g", "format": "wkt" }] });
+    let query = json!({ "geo_shape": { "o.g": { "shape": "POINT (25 25)" } } });
+    let query = json!({ "nested": { "path": "o", "query": query, "inner_hits": shown } });
+    let filter = json!({ "bool": { "filter": [query, { "ids": { "values": ["a"] } }] } });
+    let answer = api.ok("POST", "/n/_search", json!({ "query": filter })).await;
+    let hits = &answer["hits"]["hits"][0]["inner_hits"]["o"]["hits"]["hits"];
+    assert_eq!(hits.as_array().unwrap().len(), 1);
+    assert_eq!(hits[0]["_nested"], json!({ "field": "o", "offset": 1 }));
+    assert_eq!(hits[0]["fields"]["o"][0]["g"], json!(["BBOX (20.0, 30.0, 30.0, 20.0)"]));
+}

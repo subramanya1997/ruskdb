@@ -298,6 +298,7 @@ impl Kind {
                 "include_in_parent",
                 "include_in_root",
                 "properties",
+                "subobjects",
                 "synthetic_source_keep",
             ],
             Kind::Text => TEXT,

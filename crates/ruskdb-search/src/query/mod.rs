@@ -23,6 +23,7 @@ mod judged;
 mod kinds;
 pub(crate) mod lookups;
 pub(crate) mod mishap;
+mod nested;
 mod options;
 pub(crate) mod pattern;
 mod phrases;
@@ -47,7 +48,7 @@ mod word_stats;
 mod wrapper;
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ops::Bound;
 use std::sync::Arc;
 
@@ -75,12 +76,14 @@ pub(crate) use self::options::{
 use self::options::{token, unfit};
 pub(crate) use self::pattern::boosted;
 use self::positions::{PositionalQuery, Shape, Wanted};
-use self::telling::Named;
+use self::telling::{Bare, Named};
 use self::typed_shingles::Shingles;
 pub(crate) use self::vectors::{Clauses, in_filter};
 use self::wrapper::is_inside;
 use crate::knn::refused;
-use crate::scripts::{Fields, Splits};
+use crate::nested::inner::Shown;
+use crate::nested::query::NestedQuery;
+use crate::scripts::{Copies, Fields, Splits};
 use crate::together::Together;
 
 /// Clauses in all of a query, and words a pattern may stand for where each
@@ -101,7 +104,13 @@ pub struct QueryBuilder {
     fields: Arc<Fields>,
     /// For text fields that name no analyzer of their own.
     analyzer: TextAnalyzer,
-    settings: Settings,
+    settings: Arc<Settings>,
+    /// The number of the nested objects it is for. `None` for documents.
+    level: Option<usize>,
+    /// For the nested objects further in, by their paths.
+    inside: BTreeMap<Arc<str>, Arc<QueryBuilder>>,
+    /// The paths of all nested objects of the index.
+    paths: Arc<[Arc<str>]>,
 }
 
 /// The settings of an index that queries heed.
@@ -202,20 +211,26 @@ const UNMAPPED: &str = "unmapped_field";
 /// A query that is only looked at, to see which words it asks for.
 pub(crate) struct ToMark {
     pub query: Box<dyn Query>,
-    /// Whether it asks for vectors too, so that nothing in a document need
-    /// be what the words ask for.
-    pub has_vectors: bool,
+    /// Whether every word counts by itself. If it asks for vectors too,
+    /// nothing in a document need be what the words ask for, and where it
+    /// asks for nested objects, Elasticsearch does not look any closer.
+    pub by_words: bool,
 }
 
 /// A query with the clauses in it that have a `_name`.
 pub struct Built {
     pub query: Box<dyn Query>,
     pub named: Vec<(String, Box<dyn Query>)>,
+    /// What to show of nested objects.
+    pub(crate) shown: Vec<Shown>,
+    /// The clauses about nested objects, those in others included.
+    pub(crate) nested: Vec<NestedQuery>,
 }
 
 impl Built {
     pub fn everything() -> Self {
-        Self { query: Box::new(tantivy::query::AllQuery), named: Vec::new() }
+        let (named, shown, nested) = Default::default();
+        Self { query: Box::new(tantivy::query::AllQuery), named, shown, nested }
     }
 }
 
@@ -233,28 +248,85 @@ pub(crate) struct Span {
 
 impl QueryBuilder {
     pub fn new(mapper: DocMapper) -> Self {
-        Self::with_settings(mapper, "", Settings::default())
+        Self::with_settings(mapper, "", Settings::default(), Copies::default())
     }
 
     /// For an index as it is set up.
     pub fn for_index(config: &IndexConfig) -> Result<Self> {
-        let builder = Self::with_settings(DocMapper::new(config)?, &config.name, Settings::of(config));
-        let fields = Fields::new(builder.mapper.clone(), config.name.as_str().into());
-        Ok(Self { fields: Arc::new(fields.with_copies(&config.mapping)), ..builder })
+        let (mapper, copies) = (DocMapper::new(config)?, Copies::of(&config.mapping));
+        Ok(Self::with_settings(mapper, &config.name, Settings::of(config), copies))
     }
 
-    fn with_settings(mapper: DocMapper, index: &str, settings: Settings) -> Self {
-        let analyzer = mapper.tokenizers().get("default").expect("tantivy registers a default tokenizer");
-        let mapper = Arc::new(mapper);
-        let fields = Arc::new(Fields::new(mapper.clone(), index.into()));
-        Self { mapper, fields, analyzer, settings }
+    fn with_settings(mapper: DocMapper, index: &str, settings: Settings, copies: Copies) -> Self {
+        Self::of(Arc::new(mapper), &index.into(), &Arc::new(settings), &Arc::new(copies))
+    }
+
+    fn of(mapper: Arc<DocMapper>, index: &Arc<str>, settings: &Arc<Settings>, copies: &Arc<Copies>) -> Self {
+        let paths: Arc<[Arc<str>]> = mapper.levels().iter().map(|level| level.path.clone()).collect();
+        let whole = mapper.clone();
+        let fields = |mapper: &Arc<DocMapper>, level| {
+            Fields::new(mapper.clone(), index.clone(), level, whole.clone(), copies.clone())
+        };
+        let make = |mapper: &Arc<DocMapper>, level, inside| Self {
+            mapper: mapper.clone(),
+            fields: Arc::new(fields(mapper, level)),
+            analyzer: mapper.tokenizers().get("default").expect("tantivy registers a default tokenizer"),
+            settings: settings.clone(),
+            level,
+            inside,
+            paths: paths.clone(),
+        };
+        // Those further in come later, and are made first.
+        let mut made: BTreeMap<Arc<str>, Arc<Self>> = BTreeMap::new();
+        for (number, level) in mapper.levels().iter().enumerate().rev() {
+            let inside = made.iter().filter(|(path, _)| level.has(path));
+            let inside = inside.map(|(path, inner)| (path.clone(), inner.clone())).collect();
+            made.insert(level.path.clone(), Arc::new(make(&level.mapper, Some(number), inside)));
+        }
+        make(&mapper, None, made)
+    }
+
+    /// The number of the nested objects it is for. `None` for documents.
+    pub(crate) fn level(&self) -> Option<usize> {
+        self.level
+    }
+
+    /// The splits of a search, as far as they are about what this is for.
+    pub(crate) fn among(&self, occasion: &Occasion) -> Arc<Together> {
+        match self.level {
+            Some(level) => occasion.together.inside(&self.paths[level]),
+            None => occasion.together.clone(),
+        }
+    }
+
+    /// The one for the nested objects at `path`, if they are further in.
+    pub(crate) fn inside(&self, path: &str) -> Option<&Arc<Self>> {
+        self.inside.get(path)
+    }
+
+    /// The one that knows the field `name`: for nested objects further in, if
+    /// it is in some.
+    pub(crate) fn holding(&self, name: &str) -> &Self {
+        let name = self.mapper.own_name(name);
+        let around = |path: &str| name.strip_prefix(path).is_some_and(|rest| rest.starts_with('.'));
+        let inside = self.inside.iter().filter(|(path, _)| around(path));
+        inside.max_by_key(|(path, _)| path.len()).map_or(self, |(_, builder)| builder)
+    }
+
+    /// This one and all for nested objects further in.
+    pub(crate) fn each(self: &Arc<Self>) -> impl Iterator<Item = &Arc<Self>> {
+        std::iter::once(self).chain(self.inside.values())
+    }
+
+    /// Whether there are nested objects at `path`, further in or not.
+    pub(crate) fn is_nested(&self, path: &str) -> bool {
+        self.paths.iter().any(|known| **known == *path)
     }
 
     /// The same with the runtime fields that a request brings along.
     pub(crate) fn with_runtime(&self, definitions: &Map<String, Value>) -> Result<Self> {
         let mapper = Arc::new(self.mapper.with_runtime(definitions)?);
-        let fields = Arc::new(self.fields.with_mapper(mapper.clone()));
-        Ok(Self { mapper, fields, analyzer: self.analyzer.clone(), settings: self.settings.clone() })
+        Ok(Self::of(mapper, &self.fields.index, &self.settings, &self.fields.copies))
     }
 
     /// What scripts can name in the index.
@@ -262,7 +334,7 @@ impl QueryBuilder {
         &self.fields
     }
 
-    pub fn mapper(&self) -> &DocMapper {
+    pub fn mapper(&self) -> &Arc<DocMapper> {
         &self.mapper
     }
 
@@ -452,7 +524,7 @@ impl QueryBuilder {
     /// The words that `analyzer` makes of a text, or the default one.
     fn taken_apart(&self, analyzer: Option<&Analyzer>, text: &str) -> Vec<Span> {
         if let Some(analyzer) = analyzer {
-            let words = analyzer.words(text).into_iter();
+            let words = analyzer.words_in_place(text).into_iter();
             return words
                 .map(|word| Span {
                     position: word.position,
@@ -608,29 +680,18 @@ impl QueryBuilder {
     }
 
     pub(crate) fn build_on(&self, dsl: &Value, occasion: &Occasion) -> Result<Built> {
-        let building = self.building(occasion);
+        let spent = Spent::new(false);
+        let building = Building::new(self, occasion, &spent);
         let query = building.clause(dsl)?;
-        Ok(Built { query, named: building.named.into_inner() })
+        let built = building.done(query);
+        Ok(Built { nested: spent.nested.into_inner(), ..built })
     }
 
     /// The same query in a form that [`Sought`] can be made of.
     pub(crate) fn build_to_mark(&self, dsl: &Value, occasion: &Occasion) -> Result<ToMark> {
-        let building = Building { is_to_mark: true, ..self.building(occasion) };
-        Ok(ToMark { query: building.clause(dsl)?, has_vectors: building.has_vectors.get() })
-    }
-
-    fn building<'a>(&'a self, occasion: &'a Occasion) -> Building<'a> {
-        Building {
-            index: self,
-            now: occasion.now,
-            occasion,
-            is_to_mark: false,
-            has_vectors: Cell::new(false),
-            patterns: Cell::new(MAX_PATTERN_EFFORT),
-            clauses: Cell::new(0),
-            depth: Cell::new(0),
-            named: RefCell::new(Vec::new()),
-        }
+        let spent = Spent::new(true);
+        let query = Building::new(self, occasion, &spent).clause(dsl)?;
+        Ok(ToMark { query, by_words: spent.by_words.get() })
     }
 
     /// The inclusive range of timestamps (microseconds) a query can match
@@ -650,6 +711,12 @@ impl QueryBuilder {
             _ if self.is_old() => true,
             "match_all" | "match_none" | "constant_score" | "range" | "exists" | "ids" | "terms" => false,
             "bool" => any("must") || any("should"),
+            "nested" if body.get("score_mode").and_then(Value::as_str) == Some("none") => false,
+            "nested" => body
+                .get("path")
+                .and_then(Value::as_str)
+                .and_then(|path| self.inside(path))
+                .is_none_or(|inside| body.get("query").is_none_or(|clause| inside.weighs_words(clause))),
             _ => true,
         }
     }
@@ -826,27 +893,43 @@ impl Occasion {
     }
 }
 
-/// The work on one request.
+/// The work on one request, or on what it asks of nested objects.
 struct Building<'a> {
     index: &'a QueryBuilder,
     now: i128,
+    occasion: &'a Occasion,
+    splits: Arc<Together>,
+    spent: &'a Spent,
+    named: RefCell<Vec<(String, Box<dyn Query>)>>,
+    shown: RefCell<Vec<Shown>>,
+}
+
+/// What a request has cost so far, and what is true for all of it.
+struct Spent {
     /// Whether this is only to tell which words to mark. Clauses then say
     /// which field they are on, and those on vectors match everything.
     is_to_mark: bool,
-    /// Whether one of those was among them.
-    has_vectors: Cell<bool>,
-    occasion: &'a Occasion,
+    /// See [`ToMark::by_words`].
+    by_words: Cell<bool>,
     /// What all patterns together may still cost.
     patterns: Cell<u64>,
     clauses: Cell<usize>,
     depth: Cell<usize>,
-    named: RefCell<Vec<(String, Box<dyn Query>)>>,
+    /// The clauses about nested objects so far.
+    nested: RefCell<Vec<NestedQuery>>,
+}
+
+impl Spent {
+    fn new(is_to_mark: bool) -> Self {
+        let (by_words, clauses, depth, nested) = Default::default();
+        Self { is_to_mark, by_words, patterns: Cell::new(MAX_PATTERN_EFFORT), clauses, depth, nested }
+    }
 }
 
 impl Building<'_> {
     /// Those the query is run on.
     fn splits(&self) -> &Arc<Together> {
-        &self.occasion.together
+        &self.splits
     }
 }
 
@@ -856,7 +939,7 @@ pub(crate) const NOT_SEARCHED: &[&str] = &["_primary_term", "_seq_no", "_tier", 
 
 /// Clauses Elasticsearch has and this does not, yet.
 const NOT_YET: &[&str] =
-    &["has_child", "has_parent", "nested", "parent_id", "percolate", "rule", "semantic", "text_expansion"];
+    &["has_child", "has_parent", "parent_id", "percolate", "rule", "semantic", "text_expansion"];
 
 /// For telling what a clause that is misspelt may have meant.
 const CLAUSES: &[&str] = &[
@@ -884,6 +967,7 @@ const CLAUSES: &[&str] = &[
     "match_phrase",
     "match_phrase_prefix",
     "multi_match",
+    "nested",
     "prefix",
     "query_string",
     "range",
@@ -902,6 +986,18 @@ const CLAUSES: &[&str] = &[
     "wrapper",
 ];
 
+impl<'a> Building<'a> {
+    fn new(index: &'a QueryBuilder, occasion: &'a Occasion, spent: &'a Spent) -> Self {
+        let (named, shown) = Default::default();
+        Self { index, now: occasion.now, occasion, splits: index.among(occasion), spent, named, shown }
+    }
+
+    fn done(self, query: Box<dyn Query>) -> Built {
+        let (named, shown) = (self.named.into_inner(), self.shown.into_inner());
+        Built { query, named, shown, nested: Vec::new() }
+    }
+}
+
 impl Building<'_> {
     fn clause(&self, dsl: &Value) -> Result<Box<dyn Query>> {
         let Value::Object(object) = dsl else {
@@ -917,6 +1013,11 @@ impl Building<'_> {
                 )));
             }
         };
+        if let Some(level) = self.level_of(body) {
+            let inside = Building::new(level, self.occasion, self.spent);
+            let inner = inside.deeper(|| inside.clause_of(kind, body))?.into();
+            return Ok(Box::new(Bare { inner, level: level.level() }));
+        }
         match self.deeper(|| self.clause_of(kind, body)) {
             // No document has a value in a field that is not mapped.
             Err(Error::Problem(problem)) if problem.kind == UNMAPPED => Ok(Box::new(EmptyQuery)),
@@ -924,25 +1025,39 @@ impl Building<'_> {
         }
     }
 
+    /// The nested objects that have the field a clause is on, if it is only
+    /// looked at and does not say that it is about them.
+    fn level_of(&self, body: &Value) -> Option<&QueryBuilder> {
+        let named = body.as_object().filter(|_| self.spent.is_to_mark && !self.index.inside.is_empty())?;
+        let has = |builder: &QueryBuilder, name: &str| builder.mapper().mapped(name).is_some();
+        let unknown = named.keys().filter(|name| !has(self.index, name));
+        unknown
+            .map(|name| (self.index.holding(name), name))
+            .find(|(level, name)| has(level, name))
+            .map(|(l, _)| l)
+    }
+
     /// Accounts for a clause and for being inside of it while it is made.
     fn deeper<T>(&self, make: impl FnOnce() -> Result<T>) -> Result<T> {
         self.count(1)?;
-        if self.depth.get() >= MAX_DEPTH {
+        let depth = &self.spent.depth;
+        if depth.get() >= MAX_DEPTH {
             return Err(illegal(format!(
                 "The nested depth of the query exceeds the maximum nested depth for bool queries set in \
                  [indices.query.bool.max_nested_depth]: [{MAX_DEPTH}]"
             )));
         }
-        self.depth.set(self.depth.get() + 1);
+        depth.set(depth.get() + 1);
         let made = make();
-        self.depth.set(self.depth.get() - 1);
+        depth.set(depth.get() - 1);
         made
     }
 
     /// Accounts for so many more clauses.
     fn count(&self, more: usize) -> Result<()> {
-        self.clauses.set(self.clauses.get() + more);
-        if self.clauses.get() > MAX_CLAUSES { Err(too_many_clauses()) } else { Ok(()) }
+        let clauses = &self.spent.clauses;
+        clauses.set(clauses.get() + more);
+        if clauses.get() > MAX_CLAUSES { Err(too_many_clauses()) } else { Ok(()) }
     }
 
     fn clause_of(&self, kind: &str, body: &Value) -> Result<Box<dyn Query>> {
@@ -966,6 +1081,7 @@ impl Building<'_> {
             "ids" => self.ids(body),
             "range" => self.range(body),
             "exists" => self.exists_clause(body),
+            "nested" => self.nested(body),
             "prefix" => self.prefix(body),
             "wildcard" => self.wildcard(body),
             "regexp" => self.regexp(body),
@@ -1000,7 +1116,7 @@ impl Building<'_> {
         words: impl FnOnce() -> Option<Wanted>,
         query: Box<dyn Query>,
     ) -> Box<dyn Query> {
-        if !self.is_to_mark {
+        if !self.spent.is_to_mark {
             return query;
         }
         let whole = self.index.mapper.whole_name(name);

@@ -6,8 +6,10 @@ use std::collections::{BTreeMap, HashMap};
 use ruskdb_common::Kind;
 use ruskdb_geo::points_in;
 use ruskdb_split::MappedField;
-use serde_json::Value;
 use serde_json::value::RawValue;
+use serde_json::{Map, Value};
+
+use crate::nested::inner::rest_of;
 
 /// What is stored of a document.
 pub(crate) struct Held<'a> {
@@ -23,11 +25,6 @@ impl<'a> Held<'a> {
     pub fn new(source: Option<&'a str>, apart: Option<&'a str>) -> Self {
         let read = |raw: Option<&'a str>| Document::new(raw.unwrap_or("{}"));
         Self { source: read(source), apart: read(apart), made: HashMap::new() }
-    }
-
-    /// What is held apart under this name.
-    pub fn apart(&self, name: &str) -> Vec<&Value> {
-        self.apart.values(name)
     }
 
     /// With the values of some fields by their names.
@@ -76,6 +73,12 @@ impl<'a> Document<'a> {
         }
     }
 
+    /// The fields that hold what is at `path`.
+    pub fn holding(&self, path: &str) -> impl Iterator<Item = (&String, &Value)> {
+        let holds = move |key: &str| rest_of(path, key).is_some() || rest_of(key, path).is_some();
+        self.parsed().keys().filter(move |key| holds(key)).map(|key| (key, self.value(key)))
+    }
+
     /// Every value at `path`, those in lists one by one.
     pub fn values(&self, path: &str) -> Vec<&Value> {
         self.at(path).into_iter().flat_map(leaves).collect()
@@ -83,10 +86,7 @@ impl<'a> Document<'a> {
 
     /// The same as `field` takes them: a point may be a list.
     pub fn given(&self, field: &MappedField, path: &str) -> Vec<&Value> {
-        match field.kind {
-            Kind::GeoPoint | Kind::Point => self.at(path).into_iter().flat_map(points_in).flatten().collect(),
-            _ => self.values(path),
-        }
+        taken_apart(field, self.at(path))
     }
 
     /// What is at `path`, in each of the objects of a list.
@@ -101,6 +101,56 @@ impl<'a> Document<'a> {
             }
         }
         out
+    }
+}
+
+/// What to take values from: a document, or an object in one that is at a
+/// path. Either way they go by their full names.
+#[derive(Clone, Copy)]
+pub(crate) enum Part<'v> {
+    Whole(&'v Held<'v>),
+    Object(&'v str, &'v Map<String, Value>),
+}
+
+impl<'v> Part<'v> {
+    /// Every value at `path` as `field` takes them, see [`Document::given`].
+    pub fn given(self, field: &MappedField, path: &str) -> Vec<&'v Value> {
+        match self {
+            Self::Whole(held) => held.source.given(field, path),
+            Self::Object(at, object) => taken_apart(field, in_object(at, object, path)),
+        }
+    }
+
+    /// What is held apart under this name.
+    pub fn apart(self, name: &str) -> Vec<&'v Value> {
+        match self {
+            Self::Whole(held) => held.apart.values(name),
+            Self::Object(..) => Vec::new(),
+        }
+    }
+
+    /// Every value at `path`, those in lists one by one.
+    pub fn values(self, path: &str) -> Vec<&'v Value> {
+        match self {
+            Self::Whole(held) => held.source.values(path),
+            Self::Object(at, object) => in_object(at, object, path).into_iter().flat_map(leaves).collect(),
+        }
+    }
+}
+
+/// What is at `path` in an object that is `at` a path itself.
+fn in_object<'v>(at: &str, object: &'v Map<String, Value>, path: &str) -> Vec<&'v Value> {
+    let mut out = Vec::new();
+    if let Some(rest) = rest_of(path, at) {
+        collect_from(object, rest, &mut out);
+    }
+    out
+}
+
+fn taken_apart<'v>(field: &MappedField, found: Vec<&'v Value>) -> Vec<&'v Value> {
+    match field.kind {
+        Kind::GeoPoint | Kind::Point => found.into_iter().flat_map(points_in).flatten().collect(),
+        _ => found.into_iter().flat_map(leaves).collect(),
     }
 }
 
@@ -121,17 +171,19 @@ fn leaves(value: &Value) -> Vec<&Value> {
 fn collect<'v>(value: &'v Value, path: &str, out: &mut Vec<&'v Value>) {
     match value {
         Value::Array(items) => items.iter().for_each(|item| collect(item, path, out)),
-        Value::Object(object) => {
-            if let Some(value) = object.get(path) {
-                out.push(value);
-            }
-            for (at, _) in path.match_indices('.') {
-                if let Some(value) = object.get(&path[..at]) {
-                    collect(value, &path[at + 1..], out);
-                }
-            }
-        }
+        Value::Object(object) => collect_from(object, path, out),
         _ => {}
+    }
+}
+
+fn collect_from<'v>(object: &'v Map<String, Value>, path: &str, out: &mut Vec<&'v Value>) {
+    if let Some(value) = object.get(path) {
+        out.push(value);
+    }
+    for (at, _) in path.match_indices('.') {
+        if let Some(value) = object.get(&path[..at]) {
+            collect(value, &path[at + 1..], out);
+        }
     }
 }
 

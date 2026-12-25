@@ -12,8 +12,8 @@ use ruskdb_metastore::SplitMeta;
 use ruskdb_script::Asked;
 use ruskdb_split::DocMapper;
 use serde_json::{Value, json};
-use tantivy::DocAddress;
 use tantivy::query::{BooleanQuery, Query};
+use tantivy::{DocAddress, Searcher};
 
 use super::everywhere::Everywhere;
 use super::failures::Stop;
@@ -27,6 +27,8 @@ use crate::fetch::Fetcher;
 use crate::highlight::HighlightSpec;
 use crate::knn::{NearestQuery, RankedQuery};
 use crate::leaf::{self, CountPlan, Known, LeafRequest, LeafResponse, Limits, Separate};
+use crate::nested::inner::Shown;
+use crate::nested::query::NestedQuery;
 use crate::profile::{Profile, Times};
 use crate::query::mishap::{Abandoned, Mishap};
 use crate::query::telling::Boosted;
@@ -39,7 +41,7 @@ use crate::rescore::{self, Pass, Scoring};
 use crate::response::{SearchResponse, SearchStats};
 use crate::restrict::{IdHashes, Share, ShareBy};
 use crate::suggesters::Suggested;
-use crate::together::Together;
+use crate::together::{Split, Together};
 use crate::top::{self, Candidate};
 use crate::turn;
 
@@ -84,6 +86,11 @@ pub(super) enum Outcome {
 
 fn illegal(reason: String) -> Problem {
     Problem::bad("illegal_argument_exception", reason)
+}
+
+/// What a request multiplies the scores of an index with.
+fn boost_of(request: &SearchRequest, index: &str) -> Option<f32> {
+    request.indices_boost.iter().find(|(name, _)| name == index).map(|(_, boost)| *boost)
 }
 
 /// Refuses pages that would keep too much in memory.
@@ -167,14 +174,15 @@ struct Queries {
     post_filter: Option<Box<dyn Query>>,
     passes: Vec<Pass>,
     named: Vec<(String, Box<dyn Query>)>,
+    shown: Vec<Shown>,
+    nested: Vec<NestedQuery>,
 }
 
 impl Queries {
     /// The parts of a request they are made of.
     fn sources(request: &SearchRequest) -> impl Iterator<Item = &Value> {
         let rescoring = request.rescore.iter().filter_map(Rescore::query);
-        let explaining = request.found_by.iter().filter(|_| request.explain);
-        request.query.iter().chain(&request.post_filter).chain(rescoring).chain(explaining)
+        request.query.iter().chain(&request.post_filter).chain(rescoring).chain(request.told_by())
     }
 
     /// All parts of a request that have queries in them, also those that
@@ -193,20 +201,22 @@ impl Queries {
     ) -> Result<Self> {
         let build = |dsl: &Value| ctx.builder.build_on(dsl, occasion);
         let asked = request.query.as_ref().map(build).transpose()?;
-        let Built { query, mut named } = match request.knn.is_empty() {
+        let Built { query, mut named, mut shown, mut nested } = match request.knn.is_empty() {
             true => asked.unwrap_or_else(Built::everything),
             false => {
-                let by = request.found_by.as_ref().filter(|_| request.explain).map(build).transpose()?;
-                joined(asked, request, nearest, by.map(|by| by.query))
+                let by = request.told_by().map(build).transpose()?;
+                joined(asked, request, nearest, by)
             }
         };
         let post_filter = request.post_filter.as_ref().map(build).transpose()?;
         let post_filter = post_filter.map(|built| {
             named.extend(built.named);
+            shown.extend(built.shown);
+            nested.extend(built.nested);
             built.query
         });
         let passes = rescore::passes(&request.rescore, &ctx.builder, occasion, &mut named)?;
-        Ok(Self { query, post_filter, passes, named })
+        Ok(Self { query, post_filter, passes, named, shown, nested })
     }
 }
 
@@ -219,6 +229,10 @@ struct Plan {
     passes: Arc<Vec<Pass>>,
     /// The clauses that have a name, in all of the queries.
     named: Vec<(String, Box<dyn Query>)>,
+    /// Those that want to have nested objects shown.
+    shown: Vec<Shown>,
+    /// All that are about nested objects.
+    nested: Vec<NestedQuery>,
 }
 
 /// A search that finds only what an alias lets through. Scores stay the
@@ -236,17 +250,19 @@ pub(super) fn filtered(request: &SearchRequest, filter: &Value) -> SearchRequest
 /// What the query of a request finds, if it has one, and what its `knn`
 /// sections have found, each with the sum of its scores. `by` is what others
 /// have found that by.
-fn joined(
-    asked: Option<Built>,
-    request: &SearchRequest,
-    nearest: &Sections,
-    mut by: Option<Box<dyn Query>>,
-) -> Built {
-    let (mut any, mut named): (Vec<Box<dyn Query>>, _) = Default::default();
+fn joined(asked: Option<Built>, request: &SearchRequest, nearest: &Sections, by: Option<Built>) -> Built {
+    let mut any: Vec<Box<dyn Query>> = Vec::new();
+    let (mut named, mut shown, mut nested): (_, Vec<_>, Vec<_>) = Default::default();
     if let Some(asked) = asked {
         any.push(everything_scored(asked.query));
-        named = asked.named;
+        (named, shown, nested) = (asked.named, asked.shown, asked.nested);
     }
+    let mut by = by.map(|by| {
+        shown.extend(by.shown);
+        nested.extend(by.nested);
+        by.query
+    });
+    by = by.filter(|_| request.explain);
     for (knn, found) in request.knn.iter().zip(&nearest.found) {
         let found = NearestQuery(found.clone());
         let query: Box<dyn Query> = match by.take() {
@@ -262,7 +278,7 @@ fn joined(
         1 => any.remove(0),
         _ => Box::new(BooleanQuery::union(any)),
     };
-    Built { query, named }
+    Built { query, named, shown, nested }
 }
 
 /// What a search is made ready from, in one index.
@@ -283,6 +299,7 @@ struct Job<'a> {
     occasion: &'a Occasion,
     /// The same for aggregations.
     beside: &'a Occasion,
+    others: &'a [Arc<QueryContext>],
 }
 
 /// All that depends on a mapping and not yet on a split.
@@ -310,6 +327,18 @@ impl Job<'_> {
         let index = ctx.config.name.as_str();
         let scoring = |passes| Scoring { query: plan.query.box_clone(), passes };
         let explain = asked.explain.then(|| scoring(plan.passes.clone()));
+        let bound = match self.aggs {
+            Some(aggs) => {
+                let (number, filter) = (self.number as u64, self.filter);
+                let meters = self.request.profile.then(|| aggs.meters());
+                let (occasion, meters, needs) = (self.beside, meters.as_ref(), &Default::default());
+                let (root, others) = (ctx, self.others);
+                let binding =
+                    aggs::Binding { index, number, root, ctx, filter, occasion, meters, needs, others };
+                Some(Arc::new(aggs.bind(&binding, self.only_index)?))
+            }
+            None => None,
+        };
         let mut sections = HashMap::new();
         for (number, section) in self.aggs.into_iter().flat_map(|aggs| aggs.sections()) {
             // `fields` is the one option that these take over from the search.
@@ -322,34 +351,30 @@ impl Job<'_> {
                 fields: fields.clone(),
                 ..section.clone()
             };
+            if let Some(level) = bound.as_ref().and_then(|bound| bound.level(number)) {
+                let fetcher = Fetcher::of_objects_alone(ctx, level, index, &section, occasion)?;
+                sections.insert(number, Arc::new(fetcher));
+                continue;
+            }
             let named = plan.named.iter().map(|(name, query)| (name.clone(), query.box_clone())).collect();
             let explain = section.explain.then(|| scoring(Arc::default()));
-            let fetcher = Fetcher::new(ctx, index, &section, explain, named, occasion)?;
+            let fetcher = Fetcher::new(ctx, index, &section, explain, named, Vec::new(), occasion)?;
             sections.insert(number, Arc::new(fetcher));
         }
         // What an alias hides is no reason to highlight anything.
-        let named = std::mem::take(&mut plan.named);
-        let fetcher = Arc::new(Fetcher::new(ctx, index, asked, explain, named, occasion)?);
-        let aggs = match self.aggs {
-            Some(aggs) => {
-                let (number, filter) = (self.number as u64, self.filter);
-                let meters = self.request.profile.then(|| aggs.meters());
-                let (occasion, meters, needs) = (self.beside, meters.as_ref(), Default::default());
-                let binding = aggs::Binding { index, number, ctx, filter, occasion, meters, needs };
-                Some(Arc::new(aggs.bind(&binding, self.only_index)?))
-            }
-            None => None,
-        };
-        Ok(Prepared { plan, fetcher, sections, aggs })
+        let (named, shown) = (std::mem::take(&mut plan.named), std::mem::take(&mut plan.shown));
+        let fetcher = Arc::new(Fetcher::new(ctx, index, asked, explain, named, shown, occasion)?);
+        Ok(Prepared { plan, fetcher, sections, aggs: bound })
     }
 
     fn plan(self) -> Result<Plan, Stop> {
         let Job { ctx, number, request, .. } = self;
         let index = ctx.config.name.as_str();
         let queries = Queries::build(ctx, request, self.nearest, self.occasion);
-        let Queries { mut query, post_filter, passes, named } = queries.map_err(Stop::of_query)?;
-        if let Some((_, boost)) = request.indices_boost.iter().find(|(name, _)| name == index) {
-            query = Boosted::boxed(query, *boost);
+        let Queries { mut query, post_filter, passes, named, shown, nested } =
+            queries.map_err(Stop::of_query)?;
+        if let Some(boost) = boost_of(request, index) {
+            query = Boosted::boxed(query, boost);
         }
         let hits_query = post_filter.map(|filter| narrowed(query.box_clone(), filter));
         // Documents asked for by id are as many as there are ids.
@@ -389,18 +414,18 @@ impl Job<'_> {
         if let Some(after) = self.after {
             ranking.after = Some(after.to_vec());
         }
-        Ok(Plan { query, hits_query, ranking, collapse, passes: Arc::new(passes), named })
+        Ok(Plan { query, hits_query, ranking, collapse, passes: Arc::new(passes), named, shown, nested })
     }
 }
 
 impl SearchService {
-    /// Reads from the bucket what a query needs of a split. One on this
-    /// machine has nothing to fetch ahead of the query.
-    pub(super) fn warm(&self, open: &OpenSplit, id: &str, query: &dyn Query) {
+    /// Reads from the bucket what a query needs of a split, or of nested
+    /// objects in it.
+    pub(super) fn warm(&self, open: &OpenSplit, searcher: &Searcher, id: &str, query: &dyn Query) {
         if open.directory.is_local() {
             return;
         }
-        leaf::warm_up(&open.searcher, query, &self.inner.io_pool, &|term, positions| {
+        leaf::warm_up(searcher, query, &self.inner.io_pool, &|term, positions| {
             let key = (id.to_string(), term.clone(), positions);
             if self.inner.warmed.contains_key(&key) {
                 return false;
@@ -421,10 +446,11 @@ impl SearchService {
         let (filter, aggs, nearest) = (job.filter.cloned(), job.aggs.cloned(), job.nearest.clone());
         let (occasion, beside) = (job.occasion.clone(), job.beside.clone());
         let after = job.after.map(<[SortValue]>::to_vec);
+        let others = job.others.to_vec();
         let prepared = tokio::task::spawn_blocking(move || {
             let (ctx, asked, request, nearest) = (&ctx, &asked, &request, &nearest);
             let (filter, aggs, after) = (filter.as_ref(), aggs.as_ref(), after.as_deref());
-            let (occasion, beside) = (&occasion, &beside);
+            let (occasion, beside, others) = (&occasion, &beside, &others);
             let job = Job {
                 ctx,
                 number,
@@ -437,6 +463,7 @@ impl SearchService {
                 nearest,
                 occasion,
                 beside,
+                others,
             };
             job.prepare()
         });
@@ -459,7 +486,7 @@ impl SearchService {
             return Err(Stop::Index(gone.clone()));
         }
         let inner = &self.inner;
-        let Moment { started, now, after, everywhere, .. } = moment;
+        let Moment { started, now, after, everywhere, others, .. } = moment;
         let manifest = &part.manifest;
         let filtered = part.filter.as_ref().map(|filter| filtered(asked, filter));
         let request = filtered.as_ref().unwrap_or(asked);
@@ -505,6 +532,7 @@ impl SearchService {
             nearest: &nearest,
             occasion,
             beside: &beside,
+            others,
         };
         let Prepared { plan, fetcher, sections, aggs } = self.prepare(job).await?;
         let mut profile = request.profile.then(|| {
@@ -520,7 +548,7 @@ impl SearchService {
                 aggregates: request.aggs.is_some(),
             }
         });
-        let Plan { query, hits_query, ranking, collapse, passes, .. } = plan;
+        let Plan { query, hits_query, ranking, collapse, passes, nested, .. } = plan;
         let share = match &request.slice {
             Some(slice) => share(slice, ctx.builder.mapper(), &inner.id_hashes).map_err(Stop::Index)?,
             None => None,
@@ -646,7 +674,10 @@ impl SearchService {
                     // Which words count may change with the other splits.
                     && !beside.together.is_needed() =>
             {
-                Some(format!("{json}{number}{}", shortcuts && only_split))
+                // Aggregations may look at scores.
+                let boost = boost_of(request, index).unwrap_or(1.0);
+                let others = others.iter().map(|ctx| ctx.number).collect::<Option<Vec<_>>>();
+                others.map(|others| format!("{json}{number}{}{boost}{others:?}", shortcuts && only_split))
             }
             _ => None,
         };
@@ -677,7 +708,10 @@ impl SearchService {
         let explains = asked.explain
             || asked.named_scores
             || aggs.iter().flat_map(|aggs| aggs.request.sections()).any(|(_, section)| section.explain);
-        let scored = (weighs_words && wants_scores) || !passes.is_empty() || explains;
+        let scored = (weighs_words && wants_scores)
+            || !passes.is_empty()
+            || explains
+            || (request.size > 0 && found.fetcher.scores_objects());
         let search = Arc::new(SplitSearch {
             service: self.clone(),
             index: index.to_string(),
@@ -685,6 +719,7 @@ impl SearchService {
             deadline,
             occasion: occasion.clone(),
             whole_aggs,
+            nested,
             opened: AtomicUsize::new(0),
             scored,
             request: LeafRequest {
@@ -836,6 +871,7 @@ struct SplitSearch {
     deadline: Option<Instant>,
     occasion: Occasion,
     whole_aggs: Option<String>,
+    nested: Vec<NestedQuery>,
     opened: AtomicUsize,
     /// Whether scores go by how common words are.
     scored: bool,
@@ -843,6 +879,38 @@ struct SplitSearch {
 }
 
 impl SplitSearch {
+    /// Reads from the bucket what the query needs of a split and of the
+    /// nested objects in it. One on this machine has nothing to fetch ahead
+    /// of the query.
+    fn warm(&self, open: &OpenSplit, id: &str) {
+        self.service.warm(open, &open.searcher, id, &*self.request.query);
+        self.each_inside(open, &mut |number, objects, split| {
+            self.service.warm(open, &split.searcher, &format!("{id}/{number}"), objects);
+            Ok(())
+        })
+        // The query will come across the same and say so.
+        .ok();
+    }
+
+    fn read_statistics(&self, open: &OpenSplit) -> Result<()> {
+        open.stats.split().read_statistics(&*self.request.query).map_err(leaf::err)?;
+        self.each_inside(open, &mut |_, objects, split| split.read_statistics(objects).map_err(leaf::err))
+    }
+
+    /// Calls `with` for each clause about nested objects, with the number of
+    /// their level and those of the split.
+    fn each_inside(
+        &self,
+        open: &OpenSplit,
+        with: &mut dyn FnMut(usize, &dyn Query, &Split) -> Result<()>,
+    ) -> Result<()> {
+        let Some(levels) = open.stats.levels().filter(|_| !open.directory.is_local()) else { return Ok(()) };
+        self.nested.iter().try_for_each(|NestedQuery { level, objects, .. }| match levels.level(*level)? {
+            Some(held) => with(*level, &**objects, held.stats.split()),
+            None => Ok(()),
+        })
+    }
+
     fn is_late(&self) -> bool {
         self.occasion.mishap.is_set() || self.deadline.is_some_and(|deadline| Instant::now() >= deadline)
     }
@@ -891,11 +959,13 @@ impl SplitSearch {
                 Some(all) => all.splits(&self.service, number, &self.opened).await?,
                 None => (own, Vec::new()),
             };
-            self.occasion.together.open(own, others, pool.clone(), self.occasion.mishap.clone());
+            let Occasion { together, mishap, .. } = &self.occasion;
+            self.service.open_together(together, own, others, pool, mishap).await?;
         }
         if for_aggs {
             let all = open.iter().map(|(_, open)| split(open)).collect();
-            beside.together.open(all, Vec::new(), pool.clone(), self.occasion.mishap.clone());
+            let mishap = &self.occasion.mishap;
+            self.service.open_together(&beside.together, all, Vec::new(), pool, mishap).await?;
         }
         Ok(late)
     }
@@ -906,16 +976,13 @@ impl SplitSearch {
         if self.is_late() || until.is_some_and(|until| Instant::now() >= until) {
             return Ok(None);
         }
-        let schema = self.ctx.builder.mapper().schema();
-        let open = self.service.reader(&self.index, &placed.split, schema, &self.opened).await?;
+        let mapper = self.ctx.builder.mapper();
+        let open = self.service.reader(&self.index, &placed.split, mapper, &self.opened).await?;
         if !open.directory.is_local() {
             let (search, blocking) = (self.clone(), open.clone());
             let read = move || {
-                search.service.warm(&blocking, &placed.split.id, &*search.request.query);
-                if search.scored {
-                    blocking.stats.split().read_statistics(&*search.request.query).map_err(leaf::err)?;
-                }
-                Ok::<_, Error>(())
+                search.warm(&blocking, &placed.split.id);
+                if search.scored { search.read_statistics(&blocking) } else { Ok(()) }
             };
             self.service.compute(read).await??;
         }
@@ -934,8 +1001,8 @@ impl SplitSearch {
         }
         let started = Instant::now();
         let inner = self.service.inner.clone();
-        let schema = self.ctx.builder.mapper().schema();
-        let mut open = self.service.reader(&self.index, &split, schema, &self.opened).await?;
+        let mapper = self.ctx.builder.mapper();
+        let mut open = self.service.reader(&self.index, &split, mapper, &self.opened).await?;
         open.stats = Arc::new(open.stats.within(&self.occasion.together));
         if self.occasion.mishap.has_scripts() {
             self.occasion.splits.add(&open.searcher);
@@ -967,7 +1034,7 @@ impl SplitSearch {
                 turn::may_take_long();
             }
             let started = Instant::now();
-            search.service.warm(&blocking, &split.id, &*search.request.query);
+            search.warm(&blocking, &split.id);
             let reading = started.elapsed();
             let found = leaf::search(&blocking.stats, &search.request, &search.service.inner.pool, known)?;
             Ok::<_, Error>(Some((found, reading, started.elapsed() - reading)))

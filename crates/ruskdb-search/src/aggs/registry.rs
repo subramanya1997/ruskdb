@@ -1,6 +1,6 @@
 //! Every type of aggregation there is, by name.
 
-use ruskdb_common::{Error, Problem, Result};
+use ruskdb_common::Result;
 
 use super::bucket::auto::AutoHistogram;
 use super::bucket::composite::Composite;
@@ -8,6 +8,7 @@ use super::bucket::filters::{Filters, Matrix};
 use super::bucket::grid::Grid;
 use super::bucket::histogram::Histogram;
 use super::bucket::multi::MultiTerms;
+use super::bucket::nested::Nested;
 use super::bucket::prefix::Prefixes;
 use super::bucket::range::Ranges;
 use super::bucket::rare::RareTerms;
@@ -70,11 +71,13 @@ pub(crate) const KINDS: &[(&str, Types)] = &[
     ("min", MOMENTS),
     ("missing", EVERYTHING),
     ("multi_terms", OTHER),
+    ("nested", OTHER),
     ("percentile_ranks", MOMENTS),
     ("percentiles", MOMENTS),
     ("random_sampler", OTHER),
     ("range", MOMENTS),
     ("rare_terms", VALUES),
+    ("reverse_nested", OTHER),
     ("sampler", OTHER),
     ("scripted_metric", OTHER),
     ("significant_terms", VALUES),
@@ -99,21 +102,15 @@ const MISSING: &[&str] = &[
     "change_point",
     "children",
     "frequent_item_sets",
+    "geo_line",
+    "geohex_grid",
     "inference",
     "moving_percentiles",
-    "nested",
     "parent",
     "rate",
-    "reverse_nested",
     "roaring_bitmap",
     "t_test",
 ];
-
-/// What Elasticsearch says to those it only has for a fee.
-fn unlicensed(feature: &'static str) -> Error {
-    let reason = format!("current license is non-compliant for [{feature}]");
-    Problem::new(403, "security_exception", reason).with("license.expired.feature", feature).into()
-}
 
 /// Reads the options of an aggregation called `name`. `None` if there is no
 /// such `kind`.
@@ -148,6 +145,8 @@ pub(crate) fn parse(kind: &str, name: &str, options: &Options<'_>) -> Result<Opt
         "adjacency_matrix" => agg(Matrix::parse(name, options)?),
         "global" => agg(Single::global(name, options)?),
         "missing" => agg(Single::missing(options)?),
+        "nested" => agg(Nested::down(name, options)?),
+        "reverse_nested" => agg(Nested::up(name, options)?),
         "range" => agg(Ranges::numbers(name, options)?),
         "date_range" => agg(Ranges::dates(name, options)?),
         "ip_range" => agg(Ranges::addresses(name, options)?),
@@ -155,8 +154,6 @@ pub(crate) fn parse(kind: &str, name: &str, options: &Options<'_>) -> Result<Opt
         "geohash_grid" | "geotile_grid" => agg(Grid::parse(kind, name, options)?),
         "geo_bounds" => leaf(Points::bounds(options)?),
         "geo_centroid" => leaf(Points::centroid(options)?),
-        "geohex_grid" => Err(unlicensed("geo-hex-agg")),
-        "geo_line" => Err(unlicensed("geo-line-agg")),
         "histogram" => agg(Histogram::numbers(name, options)?),
         "date_histogram" => agg(Histogram::dates(name, options)?),
         "auto_date_histogram" => agg(AutoHistogram::parse(name, options)?),

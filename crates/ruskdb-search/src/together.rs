@@ -11,7 +11,7 @@
 //! range asked for hold no match, and opening them would undo what pruning
 //! is for.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
@@ -26,6 +26,7 @@ use tantivy::schema::{Field, Schema};
 use tantivy::{Searcher, SegmentReader, Term};
 
 use crate::fetch::SystemColumns;
+use crate::nested::levels::{Attached, Levels};
 use crate::query::mishap::Mishap;
 use crate::query::similarity::{FieldStats, documents_with_words, name_of_words};
 
@@ -48,6 +49,10 @@ pub(crate) struct Split {
     /// Where documents list the names of their fields.
     names: Option<Field>,
     system: OnceLock<SystemColumns>,
+    /// The nested objects in the documents, if these are documents.
+    levels: Option<Arc<Levels>>,
+    /// What these nested objects are among, if they are such.
+    attached: Option<Attached>,
 }
 
 impl Split {
@@ -60,7 +65,31 @@ impl Split {
             doc_freqs: Default::default(),
             tokens: Default::default(),
             system: OnceLock::new(),
+            levels: None,
+            attached: None,
         })
+    }
+
+    /// With the nested objects that are in the documents.
+    pub fn with(self, levels: Arc<Levels>) -> Self {
+        Self { levels: Some(levels.clone()), ..self.among(&levels) }
+    }
+
+    /// For one of these levels of nested objects.
+    pub fn among(self, levels: &Levels) -> Self {
+        Self { attached: Some(levels.attach(&self.searcher)), ..self }
+    }
+
+    /// All nested objects of the split, if it has any.
+    pub fn levels(&self) -> Option<Arc<Levels>> {
+        self.levels.clone().or_else(|| self.attached.as_ref()?.levels())
+    }
+
+    /// The nested objects at a path, as if they were the documents. They are
+    /// opened if they have not been yet.
+    fn inside(&self, path: &str) -> Result<Option<Arc<Self>>> {
+        let Some(levels) = self.levels() else { return Ok(None) };
+        Ok(levels.at(path)?.map(|level| level.stats.split().clone()))
     }
 
     /// Only opened once somebody looks at a hit.
@@ -146,8 +175,17 @@ impl Bm25StatisticsProvider for Split {
 /// open, and nothing at all if nobody has to know.
 #[derive(Default)]
 pub(crate) struct Together {
+    open: Arc<OnceLock<Open>>,
+    shared: Arc<Shared>,
+}
+
+/// What is the same for the documents and for the nested objects in them.
+#[derive(Default)]
+struct Shared {
     needed: AtomicBool,
-    open: OnceLock<Open>,
+    /// The nested objects somebody asks about, by their paths. What their
+    /// words are worth is a matter among them.
+    inside: Mutex<BTreeMap<String, Arc<OnceLock<Open>>>>,
 }
 
 struct Open {
@@ -158,6 +196,18 @@ struct Open {
     mishap: Mishap,
 }
 
+impl Open {
+    fn of(
+        splits: Vec<Arc<Split>>,
+        others: Vec<Arc<Split>>,
+        pool: &Arc<rayon::ThreadPool>,
+        mishap: &Mishap,
+    ) -> Self {
+        let all = (!others.is_empty()).then(|| Sum::of(splits.clone(), others, pool.clone()));
+        Self { own: Sum::of(splits, Vec::new(), pool.clone()), all, mishap: mishap.clone() }
+    }
+}
+
 impl fmt::Debug for Together {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{} splits", self.open.get().map_or(0, |open| open.own.splits.len()))
@@ -165,13 +215,26 @@ impl fmt::Debug for Together {
 }
 
 impl Together {
+    /// The same for the nested objects at a path. To be asked for before the
+    /// splits are opened.
+    pub fn inside(&self, path: &str) -> Arc<Self> {
+        let open = self.shared.inside.lock().entry(path.to_string()).or_default().clone();
+        Arc::new(Self { open, shared: self.shared.clone() })
+    }
+
+    /// Whether somebody asks about nested objects, which have to be opened
+    /// then.
+    pub fn looks_inside(&self) -> bool {
+        !self.shared.inside.lock().is_empty()
+    }
+
     /// Says that what a query matches depends on all splits.
     pub fn need(&self) {
-        self.needed.store(true, Relaxed);
+        self.shared.needed.store(true, Relaxed);
     }
 
     pub fn is_needed(&self) -> bool {
-        self.needed.load(Relaxed)
+        self.shared.needed.load(Relaxed)
     }
 
     pub fn is_open(&self) -> bool {
@@ -180,17 +243,26 @@ impl Together {
 
     /// Makes the splits known to each other, before any of them is searched.
     /// Scores go by those of other indexes too if there are any. Whatever
-    /// takes long ends when `mishap` says so.
+    /// takes long ends when `mishap` says so. Call from a blocking thread if
+    /// it [looks inside](Self::looks_inside).
     pub fn open(
         &self,
         splits: Vec<Arc<Split>>,
         others: Vec<Arc<Split>>,
         pool: Arc<rayon::ThreadPool>,
         mishap: Mishap,
-    ) {
-        let all = (!others.is_empty()).then(|| Sum::of(splits.clone(), others, pool.clone()));
+    ) -> Result<()> {
+        for (path, open) in &*self.shared.inside.lock() {
+            let inside = |splits: &[Arc<Split>]| -> Result<Vec<Arc<Split>>> {
+                pool.install(|| {
+                    splits.par_iter().filter_map(|split| split.inside(path).transpose()).collect()
+                })
+            };
+            let _ = open.set(Open::of(inside(&splits)?, inside(&others)?, &pool, &mishap));
+        }
         // Opening them twice comes to the same.
-        let _ = self.open.set(Open { own: Sum::of(splits, Vec::new(), pool), all, mishap });
+        let _ = self.open.set(Open::of(splits, others, &pool, &mishap));
+        Ok(())
     }
 
     /// What scores in the split of `searcher` go by.

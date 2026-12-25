@@ -115,7 +115,8 @@ fn beyond(options: &Options<'_>) -> Result<Beyond> {
 
 impl Building<'_> {
     /// The field a clause looks for points or shapes in. `None` if there is
-    /// none and that does not matter.
+    /// none and that does not matter, and for one that only other nested
+    /// objects have, or what is around these.
     fn field_to_look_in<'a>(
         &'a self,
         options: &Options<'_>,
@@ -127,7 +128,8 @@ impl Building<'_> {
         let unsupported = |kind: &str| {
             unfit(format!("Field [{name}] is of unsupported type [{kind}] for [{clause}] query"))
         };
-        let Some(field) = self.index.mapped(name) else {
+        let here = self.index.mapped(name);
+        let Some(field) = here.or_else(|| self.index.fields().mapped(name)) else {
             if self.index.mapper.lookup(name).is_some() {
                 return Err(unsupported("lookup"));
             }
@@ -145,7 +147,7 @@ impl Building<'_> {
         if !is_known {
             return Err(match is_polygon {
                 true => unfit(format!("field [{name}] is not a geo_point field")),
-                false => unsupported(self.type_name(name)),
+                false => unsupported(field.reading().kind.name()),
             });
         }
         if !field.indexed && !field.fast {
@@ -153,7 +155,7 @@ impl Building<'_> {
                 "Cannot search on field [{name}] since it is not indexed nor has doc values."
             )));
         }
-        Ok(Some(field))
+        Ok(here)
     }
 
     fn within(

@@ -50,7 +50,7 @@ impl Parts {
     /// The tokens of a rule of a synonym filter, on which other synonyms
     /// have no effect.
     pub(crate) fn tokens_for_rules(&self, text: &str) -> Tokens {
-        let (filtered, _) = chars::apply(&self.char_filters, text, false);
+        let filtered = chars::apply(&self.char_filters, text);
         let filters = self.filters.iter().filter(|filter| !filter.part.is_synonyms());
         filters.fold(self.tokenizer.part.tokenize(&filtered), |tokens, filter| filter.part.apply(tokens))
     }
@@ -445,7 +445,11 @@ fn finish(
     let identity = Value::Array(steps).to_string();
     // Synonym rules are analyzed by the same steps as the text they will be
     // compared with.
+    let keeps_words = parts.char_filters.is_empty()
+        && matches!(parts.tokenizer.part, Tokenizer::Keyword)
+        && indexed.iter().all(|filter| filter.keeps_words());
     let mut inner = Inner {
+        keeps_words,
         reads_offsets: parts.filters.iter().any(|filter| filter.part.reads_offsets),
         parts,
         indexed,
