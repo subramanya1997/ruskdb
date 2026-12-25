@@ -10,6 +10,10 @@ ruskdb-common.workspace = true
 serde_json.workspace = true
 tantivy.workspace = true
 fancy-regex = "0.14"
+icu_properties = "2.4"
+regex = "1.13"
+regex-automata = "0.4"
+frostem = "1.20260821"
 rust-stemmers = "1.2"
 unicode-normalization = "0.1"
 

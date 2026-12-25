@@ -2,6 +2,7 @@
 //! endpoints for operations and benchmarking.
 
 mod aliases;
+mod analyze;
 mod bulk;
 mod conditions;
 mod documents;
@@ -37,6 +38,7 @@ pub fn router(node: Node) -> Router {
         .route("/", get(info))
         .route("/_cluster/health", get(health))
         .route("/_cat/indices", get(index::cat_indices))
+        .route("/_analyze", get(analyze::analyze).post(analyze::analyze))
         .route("/_bulk", post(bulk::bulk).put(bulk::bulk))
         .route("/_mget", get(documents::mget_all).post(documents::mget_all))
         .route("/_search", get(search::search_all).post(search::search_all))
@@ -52,6 +54,7 @@ pub fn router(node: Node) -> Router {
         .route("/{index}/_suggest", get(keys::suggest).post(keys::suggest))
         .route("/{index}/_disk_usage", get(keys::disk_usage))
         .route("/{index}", get(index::get_index).put(index::create_index).delete(index::delete_index))
+        .route("/{index}/_analyze", get(analyze::analyze_in).post(analyze::analyze_in))
         .route("/{index}/_bulk", post(bulk::bulk_into).put(bulk::bulk_into))
         .route("/{index}/_doc", post(documents::index))
         .route(

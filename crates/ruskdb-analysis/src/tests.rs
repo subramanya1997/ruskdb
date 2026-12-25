@@ -1,7 +1,9 @@
 use ruskdb_common::AnalysisConfig;
 use serde_json::{Value, json};
 
-use crate::{Piece, Registry};
+use crate::{Custom, GramLimits, Limits, Piece, Registry};
+
+mod reference;
 
 fn registry(analysis: serde_json::Value) -> Registry {
     let config: AnalysisConfig = serde_json::from_value(analysis).unwrap();
@@ -9,7 +11,8 @@ fn registry(analysis: serde_json::Value) -> Registry {
 }
 
 fn words(registry: &Registry, analyzer: &str, text: &str) -> Vec<String> {
-    registry.analyzer(analyzer).unwrap().analyze(text).into_iter().map(|t| t.text).collect()
+    let stage = registry.analyzer(analyzer).unwrap().analyze(&[text.to_string()], &Limits::default());
+    stage.unwrap().tokens.into_iter().map(|t| t.text).collect()
 }
 
 #[test]
@@ -61,7 +64,7 @@ fn filters() {
         ["brass", "brass ball", "brass ball valve", "ball", "ball valve", "valve"]
     );
     assert_eq!(words(&r, "sized", "a an valve valve thermostat"), ["an", "valve"]);
-    assert_eq!(words(&r, "part", "77CLF-105-01"), ["77clf-105-01", "77clf", "105", "01", "77clf10501"]);
+    assert_eq!(words(&r, "part", "77CLF-105-01"), ["77clf-105-01", "77clf10501", "77clf", "105", "01"]);
     assert_eq!(words(&r, "backwards", "AB-12"), ["21-ba"]);
     assert_eq!(words(&r, "category", "Valves > Ball Valves"), ["Valves", "Valves > Ball Valves"]);
     assert_eq!(words(&r, "prefixes", "ball-va"), ["ba", "bal", "va"]);
@@ -79,8 +82,8 @@ fn filters() {
     assert_ne!(phrases.identity(), typing_analyzer.identity());
 
     // Tokens that stand in the same place share a position.
-    let typing = r.analyzer("typing").unwrap().analyze("ab cd");
-    assert_eq!(typing.iter().map(|t| t.position).collect::<Vec<_>>(), [0, 1]);
+    let typing = r.analyzer("typing").unwrap().analyze(&["ab cde".to_string()], &Limits::default()).unwrap();
+    assert_eq!(typing.tokens.iter().map(|t| t.position).collect::<Vec<_>>(), [0, 1, 1]);
 }
 
 #[test]
@@ -104,7 +107,7 @@ fn char_filters_keep_original_offsets() {
 
     // Highlighting needs the place in the text as it was written.
     let text = "a 1-1/2\" valve";
-    let tokens = r.analyzer("sizes").unwrap().analyze(text);
+    let tokens = r.analyzer("sizes").unwrap().words(text);
     let slices: Vec<&str> = tokens.iter().map(|t| &text[t.start..t.end]).collect();
     assert_eq!(slices, ["a", "1-1/2\"", "valve"]);
 }
@@ -122,7 +125,8 @@ fn synonyms_expand_queries_only() {
     }));
     let search = r.analyzer("search").unwrap();
     // Documents are indexed as written.
-    assert_eq!(words(&r, "search", "Push Fit vlv"), ["push", "fit", "vlv"]);
+    let indexed: Vec<String> = search.words("Push Fit vlv").into_iter().map(|t| t.text).collect();
+    assert_eq!(indexed, ["push", "fit", "vlv"]);
     let phrase =
         |words: &[&str]| words.iter().enumerate().map(|(i, w)| (i, w.to_string())).collect::<Vec<_>>();
     assert_eq!(
@@ -160,14 +164,17 @@ fn normalizers_and_errors() {
         let config: AnalysisConfig = serde_json::from_value(analysis).unwrap();
         Registry::new(&config).err().map(|e| e.to_string()).unwrap_or_default()
     };
-    assert!(broken(json!({ "analyzer": { "a": { "tokenizer": "nope" } } })).contains("tokenizer [nope]"));
+    assert!(
+        broken(json!({ "analyzer": { "a": { "tokenizer": "nope" } } }))
+            .contains("tokenizer under name [nope]")
+    );
     assert!(
         broken(json!({ "analyzer": { "a": { "tokenizer": "standard", "filter": ["nope"] } } }))
-            .contains("filter [nope]")
+            .contains("filter under name [nope]")
     );
     assert!(
         broken(json!({ "analyzer": { "a": { "filter": ["lowercase"] } } }))
-            .contains("requires a [tokenizer]")
+            .contains("must be configured with a tokenizer")
     );
     assert!(
         broken(json!({ "char_filter": { "c": { "type": "pattern_replace", "pattern": "(" } },
@@ -237,9 +244,239 @@ fn english_stems() {
     assert_eq!(stems(json!({ "type": "stemmer" })), named("english"));
     // Not another stemmer in its place.
     let unknown = AnalysisConfig {
-        filter: [("x".to_string(), json!({ "type": "stemmer", "language": "light_french" }))].into(),
+        filter: [("x".to_string(), json!({ "type": "stemmer", "language": "light_klingon" }))].into(),
         analyzer: [("a".to_string(), json!({ "tokenizer": "standard", "filter": ["x"] }))].into(),
         ..Default::default()
     };
     assert!(Registry::new(&unknown).is_err());
+}
+
+/// What an index stores of a word that `_analyze` shows in several places.
+#[test]
+fn an_index_keeps_parts_in_one_place() {
+    let r = registry(json!({
+        "filter": { "parts": { "type": "word_delimiter_graph", "preserve_original": true } },
+        "analyzer": { "a": { "tokenizer": "whitespace", "filter": ["parts"] } }
+    }));
+    let words = r.analyzer("a").unwrap().words("AB-12 end");
+    let placed: Vec<(usize, &str)> = words.iter().map(|t| (t.position, t.text.as_str())).collect();
+    assert_eq!(placed, [(0, "AB-12"), (0, "AB"), (0, "12"), (1, "end")]);
+    // Longer than a term may be.
+    assert!(r.analyzer("keyword").unwrap().words(&"x".repeat(256)).is_empty());
+    assert!(r.analyzer("keyword").unwrap().words("").is_empty());
+}
+
+fn custom(r: &Registry, tokenizer: &str, filters: Value) -> Result<crate::Analyzer, ruskdb_common::Error> {
+    let filters = filters.as_array().unwrap();
+    r.custom(&Custom { tokenizer: Some(&tokenizer.into()), char_filters: &[], filters })
+}
+
+#[test]
+fn several_values_and_every_step() {
+    let r = Registry::global();
+    let analyzer =
+        custom(&r, "whitespace", json!(["lowercase", { "type": "stop", "stopwords": ["b"] }])).unwrap();
+    let texts = ["A b".to_string(), "C".to_string()];
+    let limits = Limits::default();
+    // A gap keeps phrases from reaching over from one value to the next.
+    let place = |t: &crate::Shown| (t.text.clone(), t.position, t.start, t.end);
+    let tokens = analyzer.analyze(&texts, &limits).unwrap().tokens;
+    assert_eq!(
+        tokens.iter().map(place).collect::<Vec<_>>(),
+        [("a".into(), 0, 0, 1), ("c".into(), 102, 4, 5)]
+    );
+
+    let steps = analyzer.explain(&texts, &limits).unwrap();
+    assert_eq!(steps.tokenizer.name, "whitespace");
+    let words = |stage: &crate::Stage| stage.tokens.iter().map(|t| t.text.clone()).collect::<Vec<_>>();
+    assert_eq!(words(&steps.tokenizer), ["A", "b", "C"]);
+    let filters: Vec<_> = steps.filters.iter().map(|stage| (stage.name.as_str(), words(stage))).collect();
+    assert_eq!(
+        filters,
+        [
+            ("lowercase", vec!["a".into(), "b".into(), "c".into()]),
+            ("__anonymous__stop", vec!["a".into(), "c".into()])
+        ]
+    );
+
+    let few = Limits { tokens: 1, chars: 3 };
+    assert!(analyzer.analyze(&texts, &few).unwrap_err().to_string().contains("maximum of [1]"));
+    let long = ["four".to_string()];
+    assert!(analyzer.analyze(&long, &few).unwrap_err().to_string().contains("maximum of [3]"));
+}
+
+/// A short request must not be able to use up the memory of a node.
+#[test]
+fn a_flood_of_tokens_is_refused() {
+    let r = Registry::for_requests(&AnalysisConfig::default(), GramLimits { ngram: 100_000, shingle: 3 })
+        .unwrap();
+    let grams = json!([{ "type": "ngram", "min_gram": 1, "max_gram": 100_000 }]);
+    let analyzer = custom(&r, "keyword", grams).unwrap();
+    let limits = Limits { tokens: usize::MAX, chars: usize::MAX };
+    let error = analyzer.analyze(&["x".repeat(100_000)], &limits).unwrap_err();
+    assert!(error.to_string().contains("too much memory"), "{error}");
+}
+
+#[test]
+fn scripts() {
+    let r = Registry::global();
+    let kept = |script: &str, text: &str| -> Result<String, String> {
+        let filter = json!([{ "type": "predicate_token_filter", "script": { "source": script } }]);
+        let analyzer = custom(&r, "standard", filter).map_err(|e| e.to_string())?;
+        let tokens = analyzer.analyze(&[text.to_string()], &Limits::default()).unwrap().tokens;
+        Ok(tokens.into_iter().map(|t| t.text).collect::<Vec<_>>().join(" "))
+    };
+    let text = "one 22 three 😀 five";
+    for (script, expected) in [
+        ("token.position % 2 == 0", "one three five"),
+        ("token.type == '<NUM>' || token.term.length() > 4", "22 three"),
+        (
+            "return !(token.getTerm().toString().startsWith('t')) && token.isKeyword() == false;",
+            "one 22 😀 five",
+        ),
+        ("token.startOffset >= 7 && token.endOffset < 17", "three 😀"),
+        ("token.positionIncrement == 1 && token.positionLength == 1", text),
+    ] {
+        assert_eq!(kept(script, text), Ok(expected.to_string()), "{script}");
+    }
+    // Refused, not misread.
+    for script in ["token.nope", "token.position", "int x = 1; return true", "doc['a'].value == 1", "'a"] {
+        assert!(kept(script, text).unwrap_err().contains("cannot compile script"), "{script}");
+    }
+    let filter = json!([{ "type": "condition", "filter": ["uppercase"], "script": { "source": "token.position == 1" } }]);
+    let analyzer = custom(&r, "standard", filter).unwrap();
+    let tokens = analyzer.words("a b c");
+    assert_eq!(tokens.iter().map(|t| t.text.as_str()).collect::<Vec<_>>(), ["a", "B", "c"]);
+}
+
+/// A new index is checked in full; one that exists is opened as it is.
+#[test]
+fn new_indexes_are_checked() {
+    let refused = |analysis: Value| {
+        let config: AnalysisConfig = serde_json::from_value(analysis).unwrap();
+        assert!(Registry::new(&config).is_ok());
+        Registry::strict(&config, GramLimits::default()).err().map(|e| e.to_string()).unwrap_or_default()
+    };
+    let grams = json!({ "type": "ngram", "min_gram": 1, "max_gram": 5 });
+    for (analysis, reason) in [
+        (json!({ "filter": { "f": { "type": "nope" } } }), "Unknown filter type [nope] for [f]"),
+        (json!({ "filter": { "f": { "min": 1 } } }), "filter [f] must specify"),
+        (json!({ "tokenizer": { "t": grams } }), "[index.max_ngram_diff]"),
+        (
+            json!({ "filter": { "f": { "type": "shingle", "max_shingle_size": 9 } } }),
+            "[index.max_shingle_diff]",
+        ),
+        (json!({ "filter": { "f": { "type": "hunspell", "locale": "en" } } }), "[hunspell] is not supported"),
+        (json!({ "filter": { "f": { "type": "stop", "stopwords_path": "x" } } }), "stopwords_path: [x]"),
+        (
+            json!({ "normalizer": { "n": { "type": "custom", "filter": ["porter_stem"] } } }),
+            "may not use filter",
+        ),
+        (json!({ "analyzer": { "_a": { "tokenizer": "standard" } } }), "must not start with '_'"),
+    ] {
+        let given = refused(analysis.clone());
+        assert!(given.contains(reason), "{analysis}: {given}");
+    }
+    let config = serde_json::from_value(json!({ "tokenizer": { "t": grams } })).unwrap();
+    assert!(Registry::strict(&config, GramLimits { ngram: 4, shingle: 3 }).is_ok());
+}
+
+/// What the languages of patterns have that Rust's does not, or not alike.
+#[test]
+fn java_patterns() {
+    let replaced = |pattern: &str, flags: &str, text: &str| {
+        let pattern = crate::patterns::Pattern::new(pattern, Some(flags)).unwrap();
+        let mark = pattern.replacement("<$0>", true).unwrap();
+        pattern.replace(text, &mark, true).unwrap_or_else(|| text.to_string())
+    };
+    for (pattern, flags, text, expected) in [
+        (r"\w+", "", "été x1", "é<t>é <x1>"),
+        (r"\w+", "UNICODE_CHARACTER_CLASS", "été x1", "<été> <x1>"),
+        ("É", "CASE_INSENSITIVE", "É é", "<É> é"),
+        ("É", "CASE_INSENSITIVE|UNICODE_CASE", "É é", "<É> <é>"),
+        ("a$", "", "a a\n", "a <a>\n"),
+        ("^b", "MULTILINE", "a\rb", "a\r<b>"),
+        ("a.b", "", "a\rb", "a\rb"),
+        ("a.b", "UNIX_LINES", "a\rb", "<a\rb>"),
+        ("a.c", "LITERAL", "abc a.c", "abc <a.c>"),
+        (r"(\w)\1", "", "hello", "he<ll>o"),
+        (r"[a-z&&[^aeiou]]+", "", "stream", "<str>ea<m>"),
+        (r"\p{Lower}+", "", "aBc", "<a>B<c>"),
+        ("x*", "", "axb", "<>a<x><>b<>"),
+    ] {
+        assert_eq!(replaced(pattern, flags, text), expected, "{pattern} with {flags}");
+    }
+    assert!(crate::patterns::Pattern::new("a", Some("CANON_EQ")).is_err());
+    assert!(crate::patterns::Pattern::new("(a", None).is_err());
+}
+
+/// Parts of words, as in wildcard queries, go only through what a
+/// normalizer could have. Elasticsearch says the same of each.
+#[test]
+fn parts_of_words() {
+    let r = registry(json!({
+        "char_filter": { "and": { "type": "mapping", "mappings": ["& => and"] } },
+        "filter": { "articles": { "type": "elision", "articles": ["l"] } },
+        "analyzer": { "f": {
+            "tokenizer": "standard", "char_filter": ["html_strip", "and"],
+            "filter": ["uppercase", "asciifolding", "articles", "porter_stem"]
+        } }
+    }));
+    let part = "L'ÉtÉß&I١";
+    for (analyzer, expected) in [
+        ("f", "L'ETEssANDI١"),
+        ("english", "l'étéß&i١"),
+        ("french", "étéß&i١"),
+        ("german", "l'étéss&i١"),
+        ("arabic", "l'étéß&i1"),
+        ("turkish", "l'étéß&ı١"),
+        ("whitespace", part),
+    ] {
+        assert_eq!(r.analyzer(analyzer).unwrap().fold(part), expected, "{analyzer}");
+    }
+}
+
+/// Markup that is not finished.
+#[test]
+fn broken_html() {
+    let r = Registry::global();
+    let filters = [json!("html_strip")];
+    let definition = Custom { tokenizer: Some(&json!("keyword")), char_filters: &filters, filters: &[] };
+    let analyzer = r.custom(&definition).unwrap();
+    for (text, expected) in [
+        ("pipe <b", "pipe "),
+        ("pipe </b", "pipe "),
+        ("pipe <b title", "pipe <b title"),
+        ("pipe <!-- never closed", "pipe "),
+        ("1 < 2 > 0 & more", "1 < 2 > 0 & more"),
+        ("a&nosuch;b &amp", "a&nosuch;b &"),
+    ] {
+        let tokens = analyzer.analyze(&[text.to_string()], &Limits::default()).unwrap().tokens;
+        assert_eq!(tokens[0].text, expected, "{text}");
+    }
+}
+
+/// One value must not hold up a node: what looks far ahead in vain must not
+/// do so again and again.
+#[test]
+fn long_texts_take_no_ages() {
+    let r = Registry::global();
+    let tokens = |tokenizer: &str, char_filters: &[Value], text: String| {
+        let tokenizer = json!(tokenizer);
+        let definition = Custom { tokenizer: Some(&tokenizer), char_filters, filters: &[] };
+        r.custom(&definition).unwrap().words(&text).len()
+    };
+    let started = std::time::Instant::now();
+    assert_eq!(tokens("standard", &[], "x".repeat(255 << 13)), 1 << 13);
+    assert_eq!(tokens("uax_url_email", &[], "x".repeat(255 << 10)), 1 << 10);
+    assert_eq!(tokens("standard", &[], "_".repeat(1 << 20)), 0);
+    assert_eq!(tokens("classic", &[], "ab-".repeat(1 << 13)), 1 << 13);
+    assert_eq!(tokens("keyword", &[json!("html_strip")], format!("a{}", "<?".repeat(100))), 1);
+    assert_eq!(tokens("whitespace", &[json!("html_strip")], format!("{} a", "<?".repeat(1 << 18))), 2058);
+    assert!(started.elapsed().as_secs() < 60, "{:?}", started.elapsed());
+    // Words may begin with as many joiners as leave room for a letter.
+    let cut = json!({ "type": "standard", "max_token_length": 4 });
+    let analyzer = r.custom(&Custom { tokenizer: Some(&cut), char_filters: &[], filters: &[] }).unwrap();
+    let words: Vec<String> = analyzer.words("______ab abcd_____e").into_iter().map(|t| t.text).collect();
+    assert_eq!(words, ["___a", "b", "abcd", "___e"]);
 }
