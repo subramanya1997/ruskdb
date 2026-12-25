@@ -130,7 +130,7 @@ impl Aggregation for Significant {
         if let Some(query) = &self.background {
             // Told now if it cannot be understood. It is about documents, also
             // where nested objects are compared.
-            binding.root.builder.build_on(query, binding.occasion)?;
+            binding.root.builder.build_within(query, binding.occasion)?;
         }
         let name = self.source.field.as_deref().unwrap_or_default();
         let field_type = binding.ctx.builder.mapper().field(name).map(|(_, field_type)| field_type);

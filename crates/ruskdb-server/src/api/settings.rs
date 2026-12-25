@@ -12,6 +12,7 @@ use serde_json::{Map, Value, json};
 use super::options::{Params, flag};
 use super::setting_rules::{self, Change};
 use crate::templates::overlay_values;
+use crate::warnings::about_filters;
 
 /// Settings by their full name without `index.`. One that ends with a dot
 /// stands for all that begin with it.
@@ -29,6 +30,7 @@ const KNOWN: &[&str] = &[
     "compound_format",
     "creation_date",
     "default_pipeline",
+    "disable_sequence_numbers",
     "final_pipeline",
     "flush_after_merge",
     "gc_deletes",
@@ -46,6 +48,8 @@ const KNOWN: &[&str] = &[
     "mapping.coerce",
     "mapping.depth.limit",
     "mapping.dimension_fields.limit",
+    "mapping.dynamic_strings.auto_keyword_subfield",
+    "mapping.dynamic_strings.auto_text",
     "mapping.exclude_source_vectors",
     "mapping.field_name_length.ignore_dynamic_beyond_limit",
     "mapping.field_name_length.limit",
@@ -215,7 +219,9 @@ pub(crate) fn apply(config: &mut IndexConfig, settings: &Value) -> Result<()> {
     if !settings.is_object() {
         return Err(Problem::bad("parse_exception", "key [settings] must be an object").into());
     }
-    merge_analysis(&mut config.analysis, analysis(settings)?);
+    let given = analysis(settings)?;
+    about_filters(given.filter.values());
+    merge_analysis(&mut config.analysis, given);
     let mut flat = Map::new();
     flatten(settings, "", &mut flat);
     // In an index of time series they are refused for that.

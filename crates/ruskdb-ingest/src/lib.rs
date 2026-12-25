@@ -31,6 +31,7 @@ pub use indexer::CommitReport;
 pub use merge_policy::MergePolicy;
 pub use publish::conflict;
 pub use rehearsal::Rehearsal;
+pub use ruskdb_split::Chosen;
 pub use scripted::{Found, Place, Rewriter, Rewrites, Rewritten, Scripted};
 
 #[derive(Debug, Clone)]
@@ -99,6 +100,8 @@ pub struct DocInput {
     pub condition: Option<Condition>,
     /// Kept with the document. It has no bearing on where that is.
     pub routing: Option<String>,
+    /// The dynamic templates it wants for new fields, if it says.
+    pub templates: Option<Arc<Chosen>>,
 }
 
 /// What has to be so for an operation to be carried out.
@@ -106,6 +109,8 @@ pub struct DocInput {
 pub enum Condition {
     /// The document there is has these numbers.
     SeqNo { seq_no: u64, primary_term: u64 },
+    /// The same asked by the node itself, about a document it has just read.
+    Unchanged { seq_no: u64 },
     /// The document there is, or its deletion if that was a moment ago, has a
     /// lower version than this one, which the new one is to have.
     External {
@@ -115,6 +120,19 @@ pub enum Condition {
     },
     /// The document there is has this version.
     Current(u64),
+}
+
+/// Refuses what goes by sequence numbers where they are not told.
+fn check_without_numbers(input: &DocInput) -> Result<()> {
+    let (kind, what) = match (&input.action, input.condition) {
+        (Action::Update(_), _) => ("update_not_supported_exception", "Updates are"),
+        (_, Some(Condition::SeqNo { .. })) => {
+            ("o_c_c_not_supported_exception", "Optimistic concurrency control is")
+        }
+        _ => return Ok(()),
+    };
+    let reason = format!("{what} not supported on indices with sequence numbers disabled");
+    Err(Problem::bad(kind, reason).into())
 }
 
 /// The primary term of every document. It would go up with each change of
@@ -389,6 +407,9 @@ impl PreparedBatch {
         if matches!(input.action, Action::Update(_)) {
             mapper.routing().check_update()?;
         }
+        if mapper.hides_numbers() {
+            check_without_numbers(input)?;
+        }
         mapper.routing().check(id, input.routing.as_deref())?;
         let write = match (&input.action, &input.id) {
             (Action::Delete | Action::Update(_), None) => {
@@ -416,7 +437,7 @@ impl PreparedBatch {
             return Ok(if plain { write } else { indexer::Write::Update }.into());
         }
         let Built { mut doc, vectors, times, missing, objects, identity } =
-            build(&self.mapper, id, &input.raw, &mut self.tally)?;
+            build(&self.mapper, id, &input.raw, input.templates.as_deref(), &mut self.tally)?;
         // What comes of it depends on the document there is.
         if input.condition.is_some() {
             return Ok(Prepared { missing, identity, ..indexer::Write::Update.into() });
@@ -469,8 +490,14 @@ impl From<indexer::Write> for Prepared {
 }
 
 /// What is indexed for a JSON text.
-fn build(mapper: &DocMapper, id: &str, raw: &str, tally: &mut Tally) -> Result<Built> {
-    mapper.build_tracking(id, raw, &parse(raw)?, tally)
+fn build(
+    mapper: &DocMapper,
+    id: &str,
+    raw: &str,
+    chosen: Option<&Chosen>,
+    tally: &mut Tally,
+) -> Result<Built> {
+    mapper.build_tracking(id, raw, &parse(raw)?, chosen, tally)
 }
 
 /// Times documents are prepared for an index that is deleted and recreated
@@ -694,6 +721,10 @@ impl IngestService {
             } else {
                 more.extend(batch.missing.iter().map(|(number, _)| (*number, growth::never_settled())));
             }
+            // Those before the first that brings something new stay as they
+            // are. What later documents add cannot help them.
+            let settled = batch.items.iter().take(batch.missing[0].0).enumerate();
+            more.extend(settled.filter_map(|(number, item)| Some((number, item.error.clone()?))));
             Arc::make_mut(&mut refused).extend(more);
         }
         unreachable!("there are only so many documents to refuse")
@@ -762,7 +793,9 @@ impl IngestService {
                     let why = format!("document already exists (current version [{}])", done.version);
                     // Ids of time series say little to who reads the error.
                     let known_as = given.as_ref().and_then(|(mapper, inputs)| {
-                        let built = build(mapper, &item.id, &inputs[number].raw, &mut Tally::default());
+                        let input = &inputs[number];
+                        let chosen = input.templates.as_deref();
+                        let built = build(mapper, &item.id, &input.raw, chosen, &mut Tally::default());
                         Some(format!("{}][{}", item.id, built.ok()?.identity?.name()))
                     });
                     Some(publish::conflict(index, &uuid, known_as.as_deref().unwrap_or(&item.id), why))

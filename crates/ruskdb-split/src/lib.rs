@@ -40,6 +40,7 @@ pub use document::Built;
 pub use features::FeatureField;
 pub use flattened::{Keyed, column_and_key, value_range, without_keys};
 pub use grow::{check_files, combine_metas, complete_lengths, widest_schema};
+pub use infer::Chosen;
 pub use left_out::{LeftOut, returns_as_written};
 pub use local::{SplitCache, SplitCacheStats};
 pub use mapper::{DocMapper, ID_FIELD, MappedField, SOURCE_FIELD, SystemFields, upper_ends, without_words};
@@ -53,8 +54,8 @@ pub use runtime::{FieldScript, Lookup, RuntimeField};
 pub use scratch::ScratchDirectory;
 pub use scripted::{ScriptClock, Tally, as_precise, metadata};
 pub use series::{
-    Identity, NO_ROUTING, Period, ROUTING_HASH_FIELD, SERIES_FIELD, Series, check_times, complete, instant,
-    route_by_dimensions,
+    Identity, NO_ROUTING, Period, ROUTING_HASH_FIELD, SERIES_FIELD, Series, check_shards, check_times,
+    complete, instant, route_by_dimensions,
 };
 pub use tokens::TokenCounts;
 pub use values::{Reading, Scalar, base64_text, ip_text, parse_ip, to_half};

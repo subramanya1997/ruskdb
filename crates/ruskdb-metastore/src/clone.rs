@@ -11,7 +11,7 @@ use futures::{StreamExt, TryStreamExt};
 use ruskdb_common::{Error, IndexConfig, Result};
 use ruskdb_storage::Storage;
 
-use crate::{Manifest, Metastore, SplitMeta, VersionsMeta, deletes_key, now_ms, split_key};
+use crate::{Manifest, Metastore, SplitMeta, VersionsMeta, deletes_key, new_uuid, now_ms, split_key};
 
 const COPIES_AT_ONCE: usize = 16;
 
@@ -74,7 +74,7 @@ impl Metastore {
             version: reserved.version + 1,
             config,
             splits,
-            uuid: new_id(),
+            uuid: new_uuid(),
             deleted: false,
             deleted_at_ms: 0,
             next_seq_no: source.next_seq_no,
@@ -180,6 +180,7 @@ mod tests {
         let b = metastore.clone_index(&a, IndexConfig { format: 1, ..config("b") }, SOON).await.unwrap();
         assert_eq!((b.next_seq_no, b.config.format, b.deleted), (9, 1, false));
         assert_ne!(a.uuid, b.uuid);
+        assert_eq!((a.uuid.len(), b.uuid.len()), (22, 22));
         metastore.delete_index("a").await.unwrap();
         let split = &b.splits[0];
         assert_eq!(metastore.storage.get(&split_key("b", &split.id)).await.unwrap().unwrap(), "split");

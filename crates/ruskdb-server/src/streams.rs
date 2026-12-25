@@ -103,7 +103,9 @@ fn check_write(within: &Within, doc: &DocInput) -> Result<()> {
     };
     match (&doc.action, within.direct) {
         (Action::Create, true) => refuse("op_type=create"),
-        (Action::Index, true) if !matches!(doc.condition, Some(Condition::SeqNo { .. })) => {
+        (Action::Index, true)
+            if !matches!(doc.condition, Some(Condition::SeqNo { .. } | Condition::Unchanged { .. })) =>
+        {
             refuse("op_type=index and no if_primary_term and if_seq_no set")
         }
         (_, true) => Ok(()),

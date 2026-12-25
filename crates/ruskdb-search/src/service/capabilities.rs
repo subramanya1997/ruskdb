@@ -194,7 +194,8 @@ fn fields_of(mapping: &Mapping, mapper: &DocMapper, asked: &FieldsAsked, filters
             let searchable =
                 !matches!(*name, "_source" | DOC_COUNT) && !of_series && !NOT_SEARCHED.contains(name);
             let kind = if *name == DOC_COUNT { Kind::Integer.name() } else { name };
-            let (metadata, aggregatable) = (true, *aggregatable);
+            let aggregatable = *aggregatable || *name == "_routing" && mapper.routing().has_column();
+            let metadata = true;
             fields.insert(
                 name.to_string(),
                 Capability { kind, metadata, searchable, aggregatable, ..Capability::default() },

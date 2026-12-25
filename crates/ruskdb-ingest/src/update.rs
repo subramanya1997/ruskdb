@@ -20,7 +20,8 @@ use futures::StreamExt;
 use parking_lot::Mutex;
 use ruskdb_common::{Error, NewFields, Problem, Result, Routing};
 use ruskdb_split::{
-    Built, DocMapper, DocNumbers, Names, ROUTING_FIELD, ScriptClock, SegmentVectors, Tally, read_error,
+    Built, Chosen, DocMapper, DocNumbers, Names, ROUTING_FIELD, ScriptClock, SegmentVectors, Tally,
+    read_error,
 };
 use tantivy::indexer::UserOperation;
 use tantivy::{DocAddress, Searcher, TantivyDocument};
@@ -649,6 +650,9 @@ struct Context<'a> {
 /// there is or else the version of its deletion.
 fn violated(condition: Condition, now: Option<&Now<'_>>, deleted_version: Option<u64>) -> Option<String> {
     match condition {
+        Condition::Unchanged { seq_no } => {
+            violated(Condition::SeqNo { seq_no, primary_term: PRIMARY_TERM }, now, deleted_version)
+        }
         Condition::SeqNo { seq_no, primary_term } => {
             let required = format!("required seqNo [{seq_no}], primary term [{primary_term}].");
             match now.map(|now| now.seq_no) {
@@ -836,8 +840,8 @@ fn work_out(
     let Context { index, uuid, mapper, limits, unmapped, places } = *context;
     // An index from before versions were kept has only first ones.
     let versioned = mapper.system_fields().is_some();
-    let mut build = |raw: &str| {
-        let built = build(mapper, &chain.id, raw, tally)?;
+    let mut build = |raw: &str, chosen: Option<&Chosen>| {
+        let built = build(mapper, &chain.id, raw, chosen, tally)?;
         match unmapped {
             Some(why) if !built.missing.is_empty() => Err(why.clone()),
             _ => {
@@ -849,6 +853,8 @@ fn work_out(
     let (mut now, mut deleted_version) = (there.live, there.deleted_version);
     // The document made of `now`, if that has been necessary already.
     let mut built = None;
+    // For what is there now.
+    let mut chosen: Option<&Chosen> = None;
     let mut touched = false;
     let missing = |context: &Context<'_>| {
         let reason = format!("[{}]: document missing", chain.id);
@@ -895,6 +901,7 @@ fn work_out(
             Action::Create if now.is_some() => Done { version: last, ..Outcome::Exists.into() },
             Action::Create | Action::Index => {
                 (built, touched) = (None, true);
+                chosen = input.templates.as_deref();
                 let routing = input.routing.clone();
                 let raw = Some(Cow::Borrowed(input.raw.as_str()));
                 match now.replace(Now { raw, version, seq_no, routing }) {
@@ -943,7 +950,7 @@ fn work_out(
                             Some(Condition::External { version, .. }) => version,
                             _ => version,
                         };
-                        built = Some(build(&raw)?);
+                        built = Some(build(&raw, chosen)?);
                         touched = true;
                         now = Some(Now { raw: Some(raw.into()), version, seq_no, routing });
                         Ok(outcome)
@@ -983,26 +990,28 @@ fn work_out(
             let version = NewVersion::Exactly(deleted_version.unwrap_or(1));
             End::Removed(Change { place: None, version, remember: true })
         }
-        (true, Some(now)) => match built.map_or_else(|| build(now.raw.as_deref().unwrap_or_default()), Ok) {
-            Ok(Built { doc, vectors, objects, times, .. }) => {
-                let place = match now.seq_no {
-                    SeqNo::Place(place) => Some(place),
-                    SeqNo::Known(_) => None,
-                };
-                let version = NewVersion::Exactly(now.version);
-                let change = Change { place, version, remember: false };
-                let document = Document { doc, vectors, objects };
-                let bytes = now.raw.map_or(0, |raw| raw.len());
-                End::Written { document, times, bytes, routing: now.routing, change }
+        (true, Some(now)) => {
+            match built.map_or_else(|| build(now.raw.as_deref().unwrap_or_default(), chosen), Ok) {
+                Ok(Built { doc, vectors, objects, times, .. }) => {
+                    let place = match now.seq_no {
+                        SeqNo::Place(place) => Some(place),
+                        SeqNo::Known(_) => None,
+                    };
+                    let version = NewVersion::Exactly(now.version);
+                    let change = Change { place, version, remember: false };
+                    let document = Document { doc, vectors, objects };
+                    let bytes = now.raw.map_or(0, |raw| raw.len());
+                    End::Written { document, times, bytes, routing: now.routing, change }
+                }
+                // Checked before it got here. If it fails all the same, none of
+                // it has happened.
+                Err(e) => {
+                    let failed = || Done { error: Some(e.clone()), ..Outcome::Invalid.into() };
+                    done.iter_mut().for_each(|done| *done = failed());
+                    End::Kept
+                }
             }
-            // Checked before it got here. If it fails all the same, none of
-            // it has happened.
-            Err(e) => {
-                let failed = || Done { error: Some(e.clone()), ..Outcome::Invalid.into() };
-                done.iter_mut().for_each(|done| *done = failed());
-                End::Kept
-            }
-        },
+        }
     };
     (done, end)
 }

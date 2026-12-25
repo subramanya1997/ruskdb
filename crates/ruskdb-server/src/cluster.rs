@@ -9,12 +9,12 @@ use parking_lot::RwLock;
 use ruskdb_common::{Error, MetricScripts, Problem, Result, java_text};
 use ruskdb_metastore::names::matches;
 use ruskdb_metastore::{Metastore, Section};
-use ruskdb_search::{MAX_BUCKETS, Rule};
+use ruskdb_search::{KeepAlive, LONGEST_KEPT, MAX_BUCKETS, Rule};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::Node;
-use crate::units::{parse_size, parse_time};
+use crate::units::{parse_size, parse_time, time_text};
 
 /// Settings by their full names, as text.
 pub type Settings = BTreeMap<String, String>;
@@ -68,6 +68,15 @@ const ALLOWED_STORED_METRICS: &str = "search.aggs.allowed_stored_metric_scripts"
 /// memory for.
 const MOST_BUCKETS: &str = "search.max_buckets";
 
+/// Whether a search that does not say so itself may answer with what it has
+/// although an index has failed, or ran out of time.
+const TAKES_PARTS: &str = "search.default_allow_partial_results";
+
+/// How long scrolls and points in time are kept that do not say so, and how
+/// long they may ask for: never for longer than nodes can keep them.
+const USUAL_KEEP_ALIVE: &str = "search.default_keep_alive";
+const LONGEST_KEEP_ALIVE: &str = "search.max_keep_alive";
+
 /// Settings whose values are lists, kept as JSON: there may be commas in
 /// scripts.
 const LISTS: &[&str] = &[ALLOWED_INLINE_METRICS, ALLOWED_STORED_METRICS, KEEPS_FAILURES];
@@ -88,6 +97,9 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     (ALLOWED_INLINE_METRICS, "[]"),
     (ALLOWED_STORED_METRICS, "[]"),
     (MOST_BUCKETS, "65536"),
+    (TAKES_PARTS, "true"),
+    (USUAL_KEEP_ALIVE, "5m"),
+    (LONGEST_KEEP_ALIVE, "24h"),
 ];
 
 /// Settings and groups of settings that are kept for clients that set them,
@@ -117,7 +129,7 @@ const IDLE: &[&str] = &[
 ];
 
 /// What may be allowed or not elsewhere, and always is here.
-const ALLOWED: &[&str] = &["search.allow_expensive_queries", "search.default_allow_partial_results"];
+const ALLOWED: &[&str] = &["search.allow_expensive_queries"];
 
 /// Settings that Elasticsearch has and that would change what users get.
 const NOT_YET: &[&str] = &[
@@ -166,8 +178,8 @@ fn is_among(name: &str, known: &[&str]) -> bool {
 fn check(kind: &str, name: &str, value: &str) -> Result<()> {
     let is_flag = matches!(value, "true" | "false");
     match name {
-        REQUIRES_NAME | ONLY_ALLOWED_METRICS if is_flag => Ok(()),
-        REQUIRES_NAME | ONLY_ALLOWED_METRICS => {
+        REQUIRES_NAME | ONLY_ALLOWED_METRICS | TAKES_PARTS if is_flag => Ok(()),
+        REQUIRES_NAME | ONLY_ALLOWED_METRICS | TAKES_PARTS => {
             let reason = format!("Failed to parse value [{value}] as only [true] or [false] are allowed.");
             Err(Error::invalid(reason))
         }
@@ -203,6 +215,13 @@ fn check(kind: &str, name: &str, value: &str) -> Result<()> {
                 "{kind} setting [{name}] with more than [{MAX_BUCKETS}] is not supported yet"
             ))),
             Ok(_) => Ok(()),
+        },
+        USUAL_KEEP_ALIVE | LONGEST_KEEP_ALIVE => match parse_time(name, value)? {
+            time if time > LONGEST_KEPT.as_nanos() => Err(Error::invalid(format!(
+                "{kind} setting [{name}] with more than [{}] is not supported yet",
+                time_text(LONGEST_KEPT.as_nanos())
+            ))),
+            _ => Ok(()),
         },
         _ if name.starts_with("logger.") && !LEVELS.contains(&value.to_ascii_lowercase().as_str()) => {
             Err(Error::invalid(format!("Unknown level constant [{}].", value.to_uppercase())))
@@ -352,6 +371,45 @@ pub(crate) fn bucket_rule(
     rule(metastore, transient, max_staleness, |find| find(MOST_BUCKETS).parse().unwrap_or(MAX_BUCKETS))
 }
 
+/// Whether searches may answer although some of it has failed.
+pub(crate) fn partial_rule(
+    metastore: &Metastore,
+    transient: &Transient,
+    max_staleness: Duration,
+) -> Rule<bool> {
+    rule(metastore, transient, max_staleness, |find| find(TAKES_PARTS) != "false")
+}
+
+fn keep_alive(find: &Settled<'_>) -> KeepAlive {
+    let time = |name: &str| {
+        let nanos = parse_time(name, &find(name)).unwrap_or_default();
+        Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX))
+    };
+    KeepAlive { usual: time(USUAL_KEEP_ALIVE), longest: time(LONGEST_KEEP_ALIVE) }
+}
+
+/// How long scrolls and points in time are kept.
+pub(crate) fn keep_alive_rule(
+    metastore: &Metastore,
+    transient: &Transient,
+    max_staleness: Duration,
+) -> Rule<KeepAlive> {
+    rule(metastore, transient, max_staleness, keep_alive)
+}
+
+/// Refuses settings that do not go together.
+fn check_together(transient: &Settings, persistent: &Settings) -> Result<()> {
+    let KeepAlive { usual, longest } = keep_alive(&|name| find(name, transient, persistent));
+    if usual <= longest {
+        return Ok(());
+    }
+    let [usual, longest] = [usual, longest].map(|time| time_text(time.as_nanos()));
+    Err(Error::invalid(format!(
+        "Default keep alive setting for request [{USUAL_KEEP_ALIVE}] should be smaller than max keep alive \
+         [{LONGEST_KEEP_ALIVE}], was ({usual} > {longest})"
+    )))
+}
+
 impl Node {
     pub async fn persistent_settings(&self, max_staleness: Duration) -> Result<Arc<Persistent>> {
         self.metastore.registry().read(max_staleness).await
@@ -370,10 +428,14 @@ impl Node {
             let reason = "Validation Failed: 1: no settings to update;";
             return Err(Problem::bad("action_request_validation_exception", reason).into());
         }
-        if !persistent.is_empty() {
+        let mut settled = self.transient_settings();
+        make(&mut settled, &transient);
+        if persistent.is_empty() {
+            check_together(&settled, &self.persistent_settings(Duration::ZERO).await?.settings)?;
+        } else {
             let edit = |all: &mut Persistent| {
                 make(&mut all.settings, &persistent);
-                Ok(())
+                check_together(&settled, &all.settings)
             };
             self.metastore.registry().update(edit).await?;
         }
@@ -482,7 +544,9 @@ mod tests {
             (json!({ "indices.breakers": 1 }), "not supported yet"),
             (json!({ "search": { "max_buckets": 65537 } }), "not supported yet"),
             (json!({ "search": { "max_buckets": -1 } }), "must be >= 0"),
-            (json!({ "search.default_allow_partial_results": false }), "not supported yet"),
+            (json!({ "search.default_allow_partial_results": "no" }), "Failed to parse"),
+            (json!({ "search.max_keep_alive": "25h" }), "more than [1d] is not supported yet"),
+            (json!({ "search.default_keep_alive": "-2s" }), "negative durations"),
             (json!({ "action.destructive_requires_name": 1 }), "Failed to parse"),
             (json!({ "search.aggs.only_allowed_metric_scripts": "yes" }), "Failed to parse"),
             (json!({ "logger.a": "loud" }), "[LOUD]"),
@@ -494,8 +558,19 @@ mod tests {
             assert!(error.contains(reason), "{bad}: {error}");
         }
         let without_effect = json!({
-            "logger.a": "DEBUG", "indices.breaker.total.limit": "70%", "search.default_allow_partial_results": true,
+            "logger.a": "DEBUG", "indices.breaker.total.limit": "70%", "search.allow_expensive_queries": true,
         });
         read(without_effect).unwrap();
+    }
+
+    #[test]
+    fn contexts_are_not_kept_for_longer_than_allowed_unless_told_so() {
+        let of = |longest: &str| Settings::from([(LONGEST_KEEP_ALIVE.to_string(), longest.to_string())]);
+        let none = Settings::new();
+        assert!(check_together(&none, &none).is_ok() && check_together(&none, &of("5m")).is_ok());
+        let error = check_together(&none, &of("1m")).unwrap_err().to_string();
+        assert!(error.contains("was (5m > 1m)"), "{error}");
+        // A transient one counts more.
+        assert!(check_together(&of("1h"), &of("1m")).is_ok());
     }
 }

@@ -19,7 +19,7 @@ use tokio::sync::Semaphore;
 use crate::api::settings;
 use crate::auth::KeyStore;
 use crate::by_query;
-use crate::cluster::{Transient, bucket_rule, metric_rules};
+use crate::cluster::{Transient, bucket_rule, keep_alive_rule, metric_rules, partial_rule};
 use crate::counters::AllCounters;
 use crate::identity::Identity;
 use crate::pipelines::Workshop;
@@ -166,6 +166,8 @@ impl Node {
         let staleness = config.search.manifest_staleness;
         search.restrict_metrics(metric_rules(&metastore, &transient, staleness));
         search.limit_buckets(bucket_rule(&metastore, &transient, staleness));
+        search.allow_parts(partial_rule(&metastore, &transient, staleness));
+        search.limit_keep_alive(keep_alive_rule(&metastore, &transient, staleness));
         let auth = config.admin_key.as_deref().map(|key| Arc::new(KeyStore::new(storage.clone(), key)));
         let results = (config.result_cache_bytes > 0).then(|| {
             moka::sync::Cache::builder()

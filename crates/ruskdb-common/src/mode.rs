@@ -19,19 +19,22 @@ pub enum IndexMode {
     /// Lines of logs. What is wrong with one of their fields does not keep
     /// them out.
     LogsDb,
+    /// What other indexes are joined with, in one piece.
+    Lookup,
 }
 
 /// Those there are in Elasticsearch and not here.
-const NOT_YET: &[&str] = &["columnar", "logsdb_columnar", "lookup"];
+const NOT_YET: &[&str] = &["columnar", "logsdb_columnar", "vectordb_columnar", "vectordb_document"];
 
 impl IndexMode {
-    const ALL: [Self; 3] = [Self::Standard, Self::TimeSeries, Self::LogsDb];
+    const ALL: [Self; 4] = [Self::Standard, Self::TimeSeries, Self::LogsDb, Self::Lookup];
 
     pub fn name(self) -> &'static str {
         match self {
             Self::Standard => "standard",
             Self::TimeSeries => "time_series",
             Self::LogsDb => "logsdb",
+            Self::Lookup => "lookup",
         }
     }
 

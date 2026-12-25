@@ -159,8 +159,9 @@ pub struct SearchRequest {
     pub named_scores: bool,
     /// Put the kind of each aggregation and suggestion before its name.
     pub typed_keys: bool,
-    /// Fail if any index does, rather than answer from the others.
-    pub all_or_nothing: bool,
+    /// Fail if any index does, rather than answer from the others. Whoever
+    /// does not say so leaves it to the settings of the cluster.
+    pub all_or_nothing: Option<bool>,
     /// Where to look, if documents were routed. All of them are looked at
     /// anyway, but some indexes refuse it.
     pub routing: Option<String>,
@@ -218,7 +219,7 @@ impl Default for SearchRequest {
             cacheable: false,
             named_scores: false,
             typed_keys: false,
-            all_or_nothing: false,
+            all_or_nothing: None,
             routing: None,
             page_bytes: None,
         }

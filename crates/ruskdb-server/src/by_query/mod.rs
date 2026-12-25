@@ -62,7 +62,28 @@ pub(crate) enum Begun {
     InBackground(String),
 }
 
-pub(crate) async fn start(node: &Node, request: Request, opaque_id: Option<String>) -> Result<Begun> {
+/// Slices that an operation is cut into at most if that is left to its indexes.
+const MOST_SLICES: u64 = 20;
+
+/// How many slices suit an operation: as many as the smallest of its indexes
+/// has shards, by what it says of itself.
+async fn slices(node: &Node, request: &Request) -> u32 {
+    if request.search.slice.is_some() {
+        return 1;
+    }
+    let indexes =
+        node.metastore.find(&request.indexes, &request.expand, node.config.search.manifest_staleness);
+    // If there is something wrong with the names, the search tells.
+    let indexes = indexes.await.unwrap_or_default();
+    let shards = indexes.iter().map(|index| index.config.number("number_of_shards").unwrap_or(1));
+    let most = request.options.max_docs.unwrap_or(MOST_SLICES).min(MOST_SLICES);
+    shards.min().unwrap_or(1).clamp(1, most.max(1)) as u32
+}
+
+pub(crate) async fn start(node: &Node, mut request: Request, opaque_id: Option<String>) -> Result<Begun> {
+    if request.options.slices.is_none() {
+        request.options.slices = Some(slices(node, &request).await);
+    }
     let (about, waits) = (about(&request, opaque_id), request.options.wait);
     // Whoever waits is told by the first search.
     if let (false, Some(query)) = (waits, &request.search.query) {

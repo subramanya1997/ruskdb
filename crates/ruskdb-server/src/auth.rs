@@ -174,6 +174,7 @@ pub fn required_role(method: &Method, path: &str) -> Option<Role> {
     match (parts.next(), parts.next()) {
         (Some("_index_template"), Some("_simulate" | "_simulate_index")) => return Some(Role::Read),
         (Some("_resolve"), _) => return Some(Role::Read),
+        (Some("_capabilities" | "_features"), None) => return Some(reading_or(Role::Admin)),
         // Asked with a body, but only asked.
         (Some("_cluster"), Some("allocation")) => return Some(Role::Read),
         // Trying a script out leaves nothing behind.
@@ -407,6 +408,8 @@ mod tests {
             (Method::GET, "/_health_report"),
             (Method::GET, "/_data_stream/logs/_settings"),
             (Method::GET, "/_remote/info"),
+            (Method::GET, "/_capabilities"),
+            (Method::GET, "/_features"),
             (Method::GET, "/_health_report/disk"),
             (Method::GET, "/_cluster/state/metadata"),
             (Method::GET, "/_nodes/stats"),

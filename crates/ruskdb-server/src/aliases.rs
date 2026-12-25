@@ -8,7 +8,6 @@ use ruskdb_common::{Error, IndexConfig, IndexMode, Problem, Result};
 use ruskdb_metastore::aliases::{Change, invalid_alias, validate_alias_name};
 use ruskdb_metastore::names::{date_name, matches};
 use ruskdb_metastore::{Alias, Aliases, Expand, Manifest, Streams, now_ms};
-use serde_json::Value;
 
 use crate::Node;
 use crate::streams::check_alias_of_stream;
@@ -359,55 +358,4 @@ fn apply(aliases: &mut Aliases, ready: &[Ready], doomed: &BTreeSet<String>) -> R
     changes.extend(doomed.iter().map(|index| Change::Forget { index: index.clone() }));
     aliases.change(changes)?;
     Ok(outcomes)
-}
-
-/// What a request says about an alias, under any of the names there are for
-/// it. `None` if this is no property of an alias.
-pub(crate) fn read_property(alias: &mut Alias, key: &str, value: &Value) -> Option<Result<()>> {
-    let text = |value: &Value| match value {
-        Value::Null => Ok(None),
-        Value::String(text) => Ok(Some(text.clone())),
-        Value::Number(number) => Ok(Some(number.to_string())),
-        Value::Bool(_) | Value::Array(_) | Value::Object(_) => {
-            let token = match value {
-                Value::Array(_) => "START_ARRAY",
-                Value::Object(_) => "START_OBJECT",
-                _ => "VALUE_BOOLEAN",
-            };
-            Err(Error::invalid(format!("[{key}] of an alias must be text: Unexpected token [{token}]")))
-        }
-    };
-    let flag = |value: &Value| match value {
-        Value::Null => Ok(None),
-        Value::Bool(flag) => Ok(Some(*flag)),
-        Value::String(flag) if flag == "true" || flag == "false" => Ok(Some(flag == "true")),
-        other => Err(Error::invalid(format!("[{key}] must be true or false, not {other}"))),
-    };
-    let read = match key {
-        "filter" => match value {
-            Value::Null => Ok(()),
-            Value::Object(filter) if filter.is_empty() => Ok(()),
-            Value::Object(_) => {
-                alias.filter = Some(value.clone());
-                Ok(())
-            }
-            other => Err(Error::invalid(format!("[filter] of an alias must be an object, not {other}"))),
-        },
-        // The more special ones count wherever they stand.
-        "routing" => text(value).map(|routing| {
-            alias.index_routing = alias.index_routing.take().or_else(|| routing.clone());
-            alias.search_routing = alias.search_routing.take().or(routing);
-        }),
-        "index_routing" | "indexRouting" | "index-routing" => {
-            text(value).map(|routing| alias.index_routing = routing)
-        }
-        "search_routing" | "searchRouting" | "search-routing" => {
-            text(value).map(|routing| alias.search_routing = routing)
-        }
-        "is_write_index" => flag(value).map(|flag| alias.is_write_index = flag),
-        // Not to be hidden is what an alias is anyway, and not kept.
-        "is_hidden" => flag(value).map(|flag| alias.is_hidden = flag.filter(|hidden| *hidden)),
-        _ => return None,
-    };
-    Some(read)
 }

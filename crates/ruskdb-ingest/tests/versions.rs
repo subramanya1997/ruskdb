@@ -24,7 +24,13 @@ async fn cluster(format: u32) -> TestCluster {
 }
 
 fn input(id: &str, n: u64, action: Action, condition: Option<Condition>) -> DocInput {
-    DocInput { id: Some(id.into()), raw: json!({ "n": n }).to_string(), action, condition, routing: None }
+    DocInput {
+        id: Some(id.into()),
+        raw: json!({ "n": n }).to_string(),
+        action,
+        condition,
+        ..Default::default()
+    }
 }
 
 fn index(id: &str, n: u64) -> DocInput {

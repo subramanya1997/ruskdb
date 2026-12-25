@@ -111,7 +111,7 @@ impl Settings {
                     config.mode().name().to_uppercase()
                 )));
             }
-            return Ok(None);
+            return check_shards(config).map(|()| None);
         };
         let sorts = |name: &&String| name.starts_with("sort.") || *name == "routing_partition_size";
         if let Some(name) = config.settings.keys().find(sorts) {
@@ -129,6 +129,17 @@ impl Settings {
         }
         Ok(Some(settings))
     }
+}
+
+/// Refuses more than one shard for an index that others are joined with.
+pub fn check_shards(config: &IndexConfig) -> Result<()> {
+    let shards = config.number("number_of_shards").unwrap_or(1);
+    if config.mode() == IndexMode::Lookup && shards != 1 {
+        return Err(Error::invalid(format!(
+            "index with [lookup] mode must have [index.number_of_shards] set to 1 or unset; provided {shards}"
+        )));
+    }
+    Ok(())
 }
 
 /// Refuses to change until when the documents of an index may be to an earlier
@@ -152,7 +163,7 @@ pub fn check_times(before: &IndexConfig, now: &IndexConfig) -> Result<()> {
 
 /// Adds to the mapping of a new index what its mode wants to be there.
 pub fn complete(config: &mut IndexConfig) {
-    if config.mode() != IndexMode::Standard {
+    if matches!(config.mode(), IndexMode::TimeSeries | IndexMode::LogsDb) {
         let wanted = || Value::Object(Map::from_iter([("enabled".to_owned(), Value::Bool(true))]));
         config.mapping.options.entry("_data_stream_timestamp".to_owned()).or_insert_with(wanted);
         if config.mapping.get(TIMESTAMP).is_none() {

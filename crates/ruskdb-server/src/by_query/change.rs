@@ -7,7 +7,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
 
 use ruskdb_common::{Error, Problem, Result, StoredScripts};
-use ruskdb_ingest::{Action, Condition, DocInput, Found, PRIMARY_TERM, Rewriter, Rewrites, Rewritten};
+use ruskdb_ingest::{Action, Condition, DocInput, Found, Rewriter, Rewrites, Rewritten};
 use ruskdb_search::Hit;
 use ruskdb_search::request;
 
@@ -145,9 +145,9 @@ fn change(
     };
     let Kind::Copy(target) = &request.kind else {
         // Only if it is still the one that was found.
-        let condition = Some(Condition::SeqNo { seq_no: about.seq_no, primary_term: PRIMARY_TERM });
+        let condition = Some(Condition::Unchanged { seq_no: about.seq_no });
         let action = if deletes { Action::Delete } else { Action::Index };
-        let doc = DocInput { id: place.id, raw, action, condition, routing: place.routing };
+        let doc = DocInput { id: place.id, raw, action, condition, routing: place.routing, templates: None };
         return Ok(Some((hit.index, doc)));
     };
     let index = place.index.take().unwrap_or_else(|| target.index.clone());
@@ -189,5 +189,5 @@ fn copy(
         Routing::Discard => None,
         Routing::Set(routing) => Some(routing.clone()),
     };
-    Ok(DocInput { id: place.id, raw, action, condition, routing })
+    Ok(DocInput { id: place.id, raw, action, condition, routing, templates: None })
 }

@@ -9,7 +9,7 @@ use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use ruskdb_common::{Error, Problem, java_text};
-use ruskdb_ingest::{Action, DocInput, NewRouting, Outcome};
+use ruskdb_ingest::{Action, Chosen, DocInput, NewRouting, Outcome};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
@@ -24,6 +24,7 @@ use crate::Node;
 use crate::auth::MayCreate;
 use crate::pipelines::{Arrived, End, Failure, Own, Plan, Sent};
 use crate::streams::{Goal, Kept, Refused, admit, is_blocked, may_be_logs};
+use crate::warnings::DYNAMIC_TEMPLATES;
 
 /// One parsed bulk action, or why it could not be accepted.
 struct Item {
@@ -134,11 +135,44 @@ fn parse_action(line: &str, number: usize) -> Result<(&'static str, Map<String, 
             return Err(Error::invalid(reason));
         }
         let is_simple = !matches!(value, Value::Array(_) | Value::Object(_));
-        if !is_simple && !matches!(key.as_str(), "_source" | "dynamic_templates") {
+        if !(is_simple || key == "_source" || key == DYNAMIC_TEMPLATES && value.is_object()) {
             return Err(malformed(&format!("a simple value for field [{key}]"), token(value)));
         }
     }
     Ok((op, meta))
+}
+
+/// The dynamic templates that an action line wants for new fields.
+fn chosen_templates(
+    meta: &Map<String, Value>,
+    op: &str,
+    number: usize,
+) -> Result<Option<Arc<Chosen>>, Error> {
+    let chosen = match meta.get(DYNAMIC_TEMPLATES) {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::Object(chosen)) => chosen,
+        Some(_) => {
+            return Err(Error::invalid(format!(
+                "Action/metadata line [{number}] contains an unknown parameter [{DYNAMIC_TEMPLATES}]"
+            )));
+        }
+    };
+    let what = match op {
+        "delete" => "Delete",
+        "update" => "Update",
+        _ => {
+            let one = |(path, name): (&String, &Value)| match name {
+                Value::Object(_) | Value::Array(_) => {
+                    Err(Error::invalid(format!("Expected text but found {}", token(name))))
+                }
+                name => Ok((path.clone(), java_text(name))),
+            };
+            let chosen: Chosen = chosen.iter().map(one).collect::<Result<_, Error>>()?;
+            return Ok(Some(Arc::new(chosen)).filter(|chosen| !chosen.is_empty()));
+        }
+    };
+    let reason = format!("{what} request in line [{number}] does not accept {DYNAMIC_TEMPLATES}");
+    Err(Error::invalid(reason))
 }
 
 /// Parses an NDJSON bulk body into actions, in order. `source` is what the
@@ -217,6 +251,7 @@ fn parse_bulk(
             "create" => plain(Action::Create),
             _ => plain(Action::Index),
         };
+        input.templates = chosen_templates(&meta, op, number + 1)?;
         let given = |name: &str| condition.iter().find(|(key, _)| key == name).map(|(_, v)| v.clone());
         let option = |name: &str| given(name).or_else(|| option(name));
         // What is wrong with one document does not concern the others.

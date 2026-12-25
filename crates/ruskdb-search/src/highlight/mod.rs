@@ -24,7 +24,7 @@ use tantivy::schema::Field;
 
 use crate::fetch::Held;
 use crate::query::sought::{Budget, Few, Granted, Holds, How, Levels, Mark, On, Run, Sought};
-use crate::query::{Occasion, QueryBuilder, Span, ToMark};
+use crate::query::{Occasion, QueryBuilder, Span, ToMark, only_why};
 use crate::service::QueryContext;
 
 use passages::{Cut, forth, units};
@@ -166,7 +166,7 @@ impl Highlighter {
                 ))
                 .into());
             }
-            let own = asked.query.as_ref().map(build).transpose()?;
+            let own = asked.query.as_ref().map(build).transpose().map_err(only_why)?;
             let is_own = own.is_some();
             let query = own.as_ref().unwrap_or(&query);
             let known = ctx.builder.each().flat_map(|builder| {

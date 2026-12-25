@@ -58,6 +58,7 @@ use crate::together::{Split, Together};
 use crate::turn;
 
 pub use capabilities::FieldsAsked;
+pub use contexts::{KeepAlive, LONGEST_KEPT};
 pub use disk_usage::{DiskUsage, FieldUsage};
 pub use snapshot::Snapshot;
 pub use trial::Trial;
@@ -280,6 +281,8 @@ struct Inner {
     contexts_seen: moka::sync::Cache<String, contexts::Remembered>,
     metric_rules: OnceLock<Rule<MetricScripts>>,
     bucket_rule: OnceLock<Rule<usize>>,
+    partial_rule: OnceLock<Rule<bool>>,
+    keep_alive_rule: OnceLock<Rule<KeepAlive>>,
 }
 
 /// Finds out what a setting of the cluster is at the moment.
@@ -403,6 +406,8 @@ impl SearchService {
                 contexts_seen: contexts::Remembered::cache(),
                 metric_rules: OnceLock::new(),
                 bucket_rule: OnceLock::new(),
+                partial_rule: OnceLock::new(),
+                keep_alive_rule: OnceLock::new(),
             }),
         }
     }
@@ -417,6 +422,18 @@ impl SearchService {
     /// more than [`MAX_BUCKETS`].
     pub fn limit_buckets(&self, rule: Rule<usize>) {
         let _ = self.inner.bucket_rule.set(rule);
+    }
+
+    /// Says, for good, how to find out whether a search that does not say so
+    /// itself may answer although an index has failed. Without a rule it may.
+    pub fn allow_parts(&self, rule: Rule<bool>) {
+        let _ = self.inner.partial_rule.set(rule);
+    }
+
+    /// Says, for good, how to find out how long scrolls and points in time
+    /// are kept. It is never more than [`LONGEST_KEPT`].
+    pub fn limit_keep_alive(&self, rule: Rule<KeepAlive>) {
+        let _ = self.inner.keep_alive_rule.set(rule);
     }
 
     /// Drops every open split reader and every local split copy, so the
@@ -699,6 +716,16 @@ impl SearchService {
         match self.inner.bucket_rule.get() {
             Some(rule) if aggs.is_some_and(|aggs| aggs.has_buckets) => Ok(rule().await?.min(MAX_BUCKETS)),
             _ => Ok(MAX_BUCKETS),
+        }
+    }
+
+    /// Whether nothing of the answer may be missing. To be asked once
+    /// something is.
+    async fn wants_all(&self, request: &SearchRequest) -> Result<bool> {
+        match (request.all_or_nothing, self.inner.partial_rule.get()) {
+            (Some(all), _) => Ok(all),
+            (None, Some(rule)) => Ok(!rule().await?),
+            (None, None) => Ok(false),
         }
     }
 

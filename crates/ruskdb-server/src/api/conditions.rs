@@ -29,6 +29,10 @@ enum VersionType {
     ExternalOrEqual,
 }
 
+/// The sequence number of what has none. Hits of an index that does not tell
+/// them have it, and whoever sends it back sets no condition.
+const NO_NUMBER: i64 = -2;
+
 /// The options about versions of a write, or of reading a document.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Versioning {
@@ -76,8 +80,9 @@ impl Versioning {
             Some("external_gte") => VersionType::ExternalOrEqual,
             Some(other) => return Err(Error::invalid(format!("No version type match [{other}]"))),
         };
+        let if_seq_no = long("if_seq_no")?.filter(|number| *number != NO_NUMBER);
         Ok(Self {
-            if_seq_no: not_negative("sequence numbers", long("if_seq_no")?, ".")?,
+            if_seq_no: not_negative("sequence numbers", if_seq_no, ".")?,
             if_primary_term: not_negative("primary term", long("if_primary_term")?, "")?.unwrap_or(0),
             version: long("version")?,
             version_type,

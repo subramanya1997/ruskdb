@@ -358,6 +358,7 @@ impl Source {
                 return Ok(Values::same(same));
             }
             "_id" => return Err(refused(crate::ranking::no_id_column(mapper))),
+            "_routing" if mapper.routing().has_column() => {}
             DOC_COUNT | "_routing" | "_source" => {
                 return Err(refused(format!(
                     "Fielddata is not supported on field [{name}] of type [{name}]"

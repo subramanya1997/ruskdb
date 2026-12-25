@@ -210,7 +210,7 @@ impl SearchRequest {
             self.count_in(groups)?;
         }
         if let Some(partial) = params.flag("allow_partial_search_results")? {
-            self.all_or_nothing = !partial;
+            self.all_or_nothing = Some(!partial);
         }
         self.routing = params.text("routing").map(str::to_owned);
         if let Some(timeout) = params.text("timeout") {
@@ -271,21 +271,28 @@ impl SearchRequest {
             Some(kind) => return Err(Error::invalid(format!("No search type for [{kind}]"))),
         }
         self.check_hints(params)?;
+        self.check_total(params)?;
         if params.flag("rest_total_hits_as_int")? == Some(true) {
             self.total_as_int = true;
-            // One number cannot say "at least".
-            match self.track_total {
-                TrackTotal::Enough => self.track(true),
-                TrackTotal::UpTo(limit) => {
-                    return Err(Error::invalid(format!(
-                        "[rest_total_hits_as_int] cannot be used if the tracking of total hits is not accurate, \
-                         got {limit}"
-                    )));
-                }
-                _ => {}
+            if self.track_total == TrackTotal::Enough {
+                self.track(true);
             }
         }
         Ok(())
+    }
+
+    /// Refuses to give a total as one number, which cannot say "at least", if
+    /// the search only counts up to a limit.
+    pub fn check_total(&self, params: &Params) -> Result<()> {
+        match self.track_total {
+            TrackTotal::UpTo(limit) if params.flag("rest_total_hits_as_int")? == Some(true) => {
+                Err(Error::invalid(format!(
+                    "[rest_total_hits_as_int] cannot be used if the tracking of total hits is not accurate, \
+                     got {limit}"
+                )))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Options that change how a cluster goes about a search, not what it

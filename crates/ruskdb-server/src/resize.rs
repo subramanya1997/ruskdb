@@ -97,6 +97,7 @@ impl Node {
                 source.config.name
             )));
         }
+        ruskdb_split::check_shards(&config)?;
         if source.check(Access::Write).is_ok() {
             let name = &source.config.name;
             let reason =
