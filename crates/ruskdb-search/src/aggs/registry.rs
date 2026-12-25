@@ -87,6 +87,7 @@ const MISSING: &[&str] = &[
     "parent",
     "rate",
     "reverse_nested",
+    "roaring_bitmap",
     "scripted_metric",
     "significant_terms",
     "significant_text",
