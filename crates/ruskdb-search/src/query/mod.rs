@@ -8,6 +8,7 @@
 pub(crate) mod automaton;
 mod compound;
 pub(crate) mod constant;
+pub(crate) mod constants;
 mod dates;
 mod flags;
 mod full_text;
@@ -51,6 +52,7 @@ use tantivy::schema::{Field, Schema};
 use tantivy::tokenizer::{TextAnalyzer, TokenizerManager};
 
 pub(crate) use self::constant::{everything_scored, narrowed, no_match};
+use self::constants::{INDEX_FIELD, asks_index_name, is_constant};
 use self::functions::Numbering;
 use self::kinds::{Shingling, is_searched_by_pattern};
 use self::mishap::Mishap;
@@ -93,6 +95,8 @@ struct Settings {
     max_regex_length: usize,
     /// Values of a `terms` clause.
     max_terms_count: usize,
+    /// Hits a page may reach to, and values of an `ids` clause.
+    max_result_window: usize,
     /// What query strings search if they do not say.
     default_fields: Vec<String>,
     /// Whether they let a field have no value like what is looked for.
@@ -107,6 +111,7 @@ impl Default for Settings {
         Self {
             max_regex_length: 1000,
             max_terms_count: 65_536,
+            max_result_window: 10_000,
             default_fields: vec!["*".to_string()],
             lenient: false,
             takes_unmapped: true,
@@ -133,6 +138,7 @@ impl Settings {
         Self {
             max_regex_length: number("max_regex_length", defaults.max_regex_length).min(MAX_REGEX_LENGTH),
             max_terms_count: number("max_terms_count", defaults.max_terms_count),
+            max_result_window: number("max_result_window", defaults.max_result_window),
             default_fields,
             lenient: lenient.is_some_and(|value| value == true || value == "true"),
             takes_unmapped: config
@@ -242,6 +248,8 @@ impl QueryBuilder {
         let keyed = || self.mapper.keyed(name).map(|keyed| (keyed.field.field, keyed.field.field_type));
         match self.mapper.field(name).or_else(keyed) {
             Some(field) => Ok(field),
+            // What looks for a word in it knows better, see `constants`.
+            None if is_constant(name) => Ok((self.mapper.id_field(), FieldType::Keyword)),
             None if self.mapper.vector(name).is_some() => {
                 Err(refused(format!("Field [{name}] of type [dense_vector] doesn't support term queries")))
             }
@@ -260,7 +268,7 @@ impl QueryBuilder {
 
     /// Whether there is anything to search under a name.
     fn is_known(&self, name: &str) -> bool {
-        self.mapper.field(name).is_some() || self.mapper.keyed(name).is_some()
+        is_constant(name) || self.mapper.field(name).is_some() || self.mapper.keyed(name).is_some()
     }
 
     /// What holds the values of a field, or of a key of a flattened one.
@@ -530,6 +538,7 @@ impl QueryBuilder {
                 // Text is tokenized, so it has no one term per value.
                 match self.field(name) {
                     Ok((_, FieldType::Text)) | Err(_) => return single_pass,
+                    _ if is_constant(name) => return single_pass,
                     Ok(_) if matches!(self.in_dictionary(name), Ok(true)) => {}
                     Ok(_) => return single_pass,
                 }
@@ -550,7 +559,7 @@ impl QueryBuilder {
 
     /// The one term that finds `value`, if there is one.
     fn only_term(&self, name: &str, value: &Value) -> Option<Term> {
-        if self.part(name).is_some() || self.is_shingle(name, value) {
+        if is_constant(name) || self.part(name).is_some() || self.is_shingle(name, value) {
             return None;
         }
         match (self.in_dictionary(name), self.term(name, value)) {
@@ -663,6 +672,15 @@ pub fn now() -> i128 {
 
 /// Whether the answer to a request may change although no document does.
 pub fn changes_with_time(request: &Value) -> bool {
+    // An index may be given another alias.
+    let names_index = match request {
+        Value::String(text) => text.contains(INDEX_FIELD),
+        request => asks_index_name(request),
+    };
+    names_index || goes_by_time(request)
+}
+
+fn goes_by_time(request: &Value) -> bool {
     // As a word of its own: `now-1d/d`, `[now TO *]`, but not `snow`.
     let says_now = |text: &str| {
         text.match_indices("now").any(|(at, word)| {
@@ -672,14 +690,14 @@ pub fn changes_with_time(request: &Value) -> bool {
     };
     match request {
         Value::String(text) => says_now(text),
-        Value::Array(items) => items.iter().any(changes_with_time),
+        Value::Array(items) => items.iter().any(goes_by_time),
         // What is in a document of another index may have changed.
         Value::Object(object) if ["index", "id", "path"].iter().all(|key| object.contains_key(*key)) => true,
         Value::Object(object) => object.iter().any(|(key, value)| {
             (key == "random_score" && value.get("seed").is_none_or(Value::is_null))
                 || (matches!(key.as_str(), "gauss" | "exp" | "linear") && lacks_origin(value))
                 || (key.contains("script") && script_may_change(value))
-                || changes_with_time(value)
+                || goes_by_time(value)
         }),
         _ => false,
     }
@@ -738,6 +756,11 @@ pub(crate) struct Occasion {
     pub nearest: Clauses,
     /// The numbers of documents, if anything goes by them.
     pub numbering: Numbering,
+    /// What the index may be called besides its name, if a query asks for
+    /// that.
+    pub other_names: Arc<[String]>,
+    /// Documents are read by their ids, however many these are.
+    pub reads_by_id: bool,
 }
 
 impl Occasion {
@@ -767,7 +790,7 @@ impl Building<'_> {
 
 /// Fields every document has in Elasticsearch and that are not kept in a
 /// form that can be searched here.
-pub(crate) const NOT_SEARCHED: &[&str] = &["_index", "_primary_term", "_seq_no", "_tier", "_version"];
+pub(crate) const NOT_SEARCHED: &[&str] = &["_primary_term", "_seq_no", "_tier", "_version"];
 
 /// Clauses Elasticsearch has and this does not, yet.
 const NOT_YET: &[&str] = &[

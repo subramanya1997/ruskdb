@@ -61,8 +61,10 @@ impl SearchService {
                 .as_ref()
                 .map(|filter| json!({ "bool": { "must": [query], "filter": [**filter] } }));
             let (whole, scripts) = (whole.unwrap_or_else(|| query.clone()), scripts.clone());
+            let other_names = self.other_names(&part.manifest, std::iter::once(&whole)).await?;
+            let nearest = Clauses::Unasked;
             let (building, occasion) =
-                (ctx.clone(), Occasion { scripts, nearest: Clauses::Unasked, ..Occasion::now() });
+                (ctx.clone(), Occasion { scripts, nearest, other_names, ..Occasion::now() });
             let built = tokio::task::spawn_blocking(move || building.builder.build_on(&whole, &occasion));
             let outcome = match built.await.map_err(join_err)?.map_err(Stop::of_query) {
                 Ok(Built { query, .. }) => Ok(describe(&*query, ctx.builder.mapper().schema()).text),

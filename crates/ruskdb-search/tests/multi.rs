@@ -2,6 +2,7 @@
 //! mappings, ranked, counted, sorted and aggregated together.
 
 use ruskdb_common::{Error, FieldType};
+use ruskdb_metastore::aliases::{Aliases, Change};
 use ruskdb_search::SearchRequest;
 use ruskdb_testkit::{TestCluster, index_config, logs_config};
 use serde_json::{Value, json};
@@ -349,4 +350,71 @@ async fn terms_are_taken_from_a_document_of_another_index() {
     let error =
         cluster.search("shop-*", json!({ "query": { "bool": { "should": many } } })).await.unwrap_err();
     assert!(format!("{error:?}").contains("more than 100 documents"), "{error:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn queries_may_ask_for_the_index() {
+    let cluster = shop().await;
+    let uuid = cluster.metastore.refresh("shop-orders").await.unwrap().uuid.clone();
+    let alias = serde_json::from_value(json!({ "filter": { "term": { "brand": "Apollo" } } })).unwrap();
+    let add = Change::Add { index: "shop-orders".into(), uuid, name: "sold".into(), alias };
+    let registry = cluster.metastore.registry();
+    registry.update(|aliases: &mut Aliases| aliases.change([add.clone()])).await.unwrap();
+
+    let (orders, products, all) = (vec!["o1", "o2", "o3"], vec!["p1", "p2", "p3"], 6);
+    for (query, wanted) in [
+        (json!({ "term": { "_index": "shop-products" } }), &products),
+        (json!({ "term": { "_index": { "value": "Shop-P*", "case_insensitive": true } } }), &products),
+        (json!({ "terms": { "_index": ["notes", "shop-orders"] } }), &orders),
+        // The other documents of the index count as well.
+        (json!({ "term": { "_index": "sold" } }), &orders),
+        (json!({ "match": { "_index": "s*d" } }), &orders),
+        (json!({ "prefix": { "_index": "shop-o" } }), &orders),
+        (json!({ "wildcard": { "_index": "*products" } }), &products),
+        (json!({ "query_string": { "query": "_index:shop-o* AND NOT _index:notes" } }), &orders),
+        (json!({ "bool": { "must_not": { "term": { "_index": "sold" } } } }), &products),
+    ] {
+        let answer = cluster.search("shop-*", json!({ "query": query })).await.unwrap().to_json();
+        assert_eq!(answer["hits"]["total"]["value"], 3, "{query}");
+        assert_eq!(&ids(hits(&cluster, "shop-*", json!({ "query": query })).await), wanted, "{query}");
+    }
+    for (query, wanted) in [
+        (json!({ "exists": { "field": "_index" } }), all),
+        (json!({ "term": { "_index": "SHOP-orders" } }), 0),
+        (json!({ "wildcard": { "_index": "shop-order?" } }), 0),
+        (json!({ "term": { "_index_mode": "stand*" } }), all),
+    ] {
+        assert_eq!(hits(&cluster, "shop-*", json!({ "query": query })).await.len(), wanted, "{query}");
+    }
+    // It is worth the same to all, and as much as is said.
+    let boosted = json!({ "term": { "_index": { "value": "sold", "boost": 3 } } });
+    let answer = cluster.search("shop-*", json!({ "query": boosted })).await.unwrap();
+    assert!(answer.hits.iter().all(|hit| hit.score == Some(3.0)));
+    for query in [
+        json!({ "range": { "_index": { "gte": "a" } } }),
+        json!({ "regexp": { "_index": "shop.*" } }),
+        json!({ "fuzzy": { "_index": "shop" } }),
+        json!({ "match_phrase_prefix": { "_index": "shop" } }),
+    ] {
+        assert!(cluster.search("shop-*", json!({ "query": query })).await.is_err(), "{query}");
+    }
+    // What is said of an alias may be another thing the next time.
+    assert!(ruskdb_search::changes_with_time(&json!({ "query": { "term": { "_index": "sold" } } })));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_query_may_not_list_more_ids_than_a_page_reaches_to() {
+    let cluster = shop().await;
+    let ids = |count: usize| {
+        // The same one twice is one.
+        let values: Vec<String> = (0..count).map(|n| format!("p{n}")).chain(["p1".into()]).collect();
+        json!({ "query": { "ids": { "values": values } } })
+    };
+    assert_eq!(hits(&cluster, "shop-products", ids(10_000)).await.len(), 3);
+    let error = cluster.search("shop-products", ids(10_001)).await.unwrap_err();
+    assert!(format!("{error:?}").contains("Too many ids specified"), "{error:?}");
+    // Reading documents one by one has no such limit.
+    let list = (0..10_001).map(|n| format!("p{n}")).collect();
+    let found = cluster.search.documents("shop-products", list, None, std::time::Duration::ZERO).await;
+    assert_eq!(found.unwrap().len(), 3);
 }

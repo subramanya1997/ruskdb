@@ -444,11 +444,14 @@ impl SearchService {
         let may_call = Queries::sources(request).chain(&request.aggs).any(calls_stored_scripts)
             || request.scripts().any(Asked::is_stored);
         let together = Arc::<Together>::default();
+        let queries = Queries::sources(request).chain(part.filter.as_deref());
         let occasion = Occasion {
             now,
             scripts: self.scripts_if(may_call).await?,
             mishap: mishap.clone(),
             together: together.clone(),
+            other_names: self.other_names(manifest, queries.chain(&request.aggs)).await?,
+            reads_by_id: request.about && request.page_bytes.is_none(),
             ..Occasion::default()
         };
         let hunt = Hunt { service: self, part, ctx: &ctx, occasion: &occasion, size: request.nearest_size() };

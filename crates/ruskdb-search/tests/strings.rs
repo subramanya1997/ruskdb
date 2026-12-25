@@ -228,6 +228,38 @@ async fn words_without_a_field_are_looked_for_everywhere() {
     }
 }
 
+/// A word is worth in each field what it is worth there, not what it is worth
+/// in the first one, and words that no date can be do no harm.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_field_is_asked_in_its_own_way() {
+    let cluster = index(3, json!({})).await;
+    let both = json!({ "bool": { "should": [{ "term": { "k": "boat" } }, { "match": { "t": "lake" } }] } });
+    let wanted = scores(&cluster, &both).await;
+    assert_eq!(wanted.len(), 4);
+    check(&cluster, clause("query_string", "k:boat OR t:lake", json!({})), &wanted).await;
+
+    let ids = async |query: Value| -> Vec<usize> {
+        scores(&cluster, &query).await.into_iter().map(|(id, _)| id).collect()
+    };
+    for kind in ["query_string", "simple_query_string"] {
+        let of = |fields: Value| json!({ "fields": fields, "lenient": true });
+        assert_eq!(ids(clause(kind, "2024-01-02", of(json!(["d"])))).await, [1], "{kind}");
+        assert_eq!(ids(clause(kind, "boots", of(json!(["d", "t"])))).await, [4], "{kind}");
+        let strict = json!({ "query": clause(kind, "boots", json!({ "fields": ["d"], "lenient": false })) });
+        assert!(cluster.search("p", strict).await.is_err(), "{kind}");
+    }
+    for (field, wanted) in
+        [("d", vec![0, 1, 2, 4]), ("b", vec![0, 1]), ("s", vec![5]), ("n", (0..6).collect())]
+    {
+        let all = clause("query_string", &format!("{field}:[* TO *]"), json!({}));
+        assert_eq!(ids(all).await, wanted, "{field}");
+    }
+    // tantivy insists on being asked for documents in order.
+    let phrase = json!({ "match_phrase": { "t": "red boat" } });
+    let others = json!({ "bool": { "must": { "match": { "t": "boat" } }, "must_not": phrase } });
+    assert_eq!(ids(others).await, [1]);
+}
+
 /// Older indexes go on with tantivy's syntax, but leave out what they are
 /// told to.
 #[tokio::test(flavor = "multi_thread")]

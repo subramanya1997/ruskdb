@@ -337,7 +337,9 @@ impl SearchService {
                 let ctx = &self.context(&part.manifest)?;
                 let (scripts, mishap) = (scripts.clone(), Mishap::with_deadline(deadline));
                 let _work = Abandoned(mishap.clone());
-                let occasion = &Occasion { now, scripts, mishap, ..Occasion::default() };
+                let filters = knn.filter.iter().chain(part.filter.as_deref());
+                let other_names = self.other_names(&part.manifest, filters).await?;
+                let occasion = &Occasion { now, scripts, mishap, other_names, ..Occasion::default() };
                 Hunt { service: self, part, ctx, occasion, size: request.nearest_size() }
                     .nearest(knn, k)
                     .await

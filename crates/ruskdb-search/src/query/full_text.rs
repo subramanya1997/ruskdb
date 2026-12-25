@@ -17,6 +17,7 @@ use super::Building;
 use super::automaton::{prefixes, states_of};
 use super::compound::with_beside;
 use super::constant::{ConstantQuery, everything_scored};
+use super::constants::{is_constant, only_for_words};
 use super::kinds::Shingling;
 use super::options::{
     Fuzziness, Minimum, Options, conjunction, failed_to_create, field_clause, illegal, not_yet, scalar_text,
@@ -294,6 +295,10 @@ impl Building<'_> {
             let text = scalar_text(value)?;
             let edits = matching.fuzziness.edits(&text);
             match field_type {
+                FieldType::Keyword if is_constant(name) => match matching.fuzziness {
+                    Fuzziness::Exact => self.exact(name, value),
+                    _ => Err(only_for_words("fuzzy", name)),
+                },
                 FieldType::Keyword if begins && is_last => {
                     self.starting(name, text, false, Rewrite::Constant)
                 }

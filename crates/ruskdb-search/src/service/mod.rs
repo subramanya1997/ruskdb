@@ -24,7 +24,9 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use ruskdb_common::{Error, FailedShard, IndexConfig, KeptSource, Problem, Result, StoredScripts};
-use ruskdb_metastore::{Access, Expand, Manifest, Metastore, SplitMeta, Target, VersionsMeta, split_key};
+use ruskdb_metastore::{
+    Access, Aliases, Expand, Manifest, Metastore, SplitMeta, Streams, Target, VersionsMeta, split_key,
+};
 use ruskdb_split::{DeletedDocs, DocMapper, SplitCache, SplitDirectory, SplitNumbers, Versions, read_error};
 use ruskdb_storage::Storage;
 use serde_json::Value;
@@ -35,6 +37,7 @@ use tokio::sync::OnceCell;
 use self::everywhere::Everywhere;
 use crate::aggs;
 use crate::leaf::SplitStats;
+use crate::query::constants::asks_index_name;
 use crate::query::{QueryBuilder, changes_with_time};
 use crate::ranking::SortValue;
 use crate::request::{SearchRequest, SourceFilter, StoredFields, TrackTotal};
@@ -540,6 +543,27 @@ impl SearchService {
             true => self.inner.metastore.registry().read(self.inner.config.manifest_staleness).await,
             false => Ok(Arc::default()),
         }
+    }
+
+    /// What else an index is called, if one of these queries asks for that:
+    /// its aliases, and the stream it is in with those of the stream.
+    async fn other_names<'a>(
+        &self,
+        manifest: &Manifest,
+        mut queries: impl Iterator<Item = &'a Value>,
+    ) -> Result<Arc<[String]>> {
+        if !queries.any(asks_index_name) {
+            return Ok(Arc::default());
+        }
+        let registry = self.inner.metastore.registry();
+        let staleness = self.inner.config.manifest_staleness;
+        let (aliases, streams): (Arc<Aliases>, Arc<Streams>) = registry.read_both(staleness).await?;
+        let index = &manifest.config.name;
+        let of_stream = streams.of(index).into_iter().flat_map(|(name, stream)| {
+            std::iter::once(name).chain(aliases.of(name, &stream.id).map(|(alias, _)| alias))
+        });
+        let own = aliases.of(index, &manifest.uuid).map(|(alias, _)| alias);
+        Ok(own.chain(of_stream).map(str::to_string).collect())
     }
 
     /// The versions and sequence numbers in an open split of an index.

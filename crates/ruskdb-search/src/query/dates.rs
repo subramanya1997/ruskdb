@@ -43,6 +43,8 @@ impl Reader<'_> {
             }
             // A number says when, whatever dates look like in this field.
             Value::Number(number) if self.given.is_none() && !self.old => match number.as_i64() {
+                // All of that millisecond.
+                Some(millis) if round_up => return Ok(i128::from(millis) * 1_000_000 + 999_999),
                 Some(millis) => return Ok(i128::from(millis) * 1_000_000),
                 None => number.to_string(),
             },
