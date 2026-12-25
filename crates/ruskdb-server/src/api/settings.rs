@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use ruskdb_analysis::{GramLimits, Limits, Registry};
 use ruskdb_common::{AnalysisConfig, Error, IndexConfig, Problem, Result};
 use ruskdb_dates::DateFormat;
 use ruskdb_metastore::names::matches;
@@ -16,6 +17,8 @@ use crate::templates::overlay_values;
 /// stands for all that begin with it.
 const KNOWN: &[&str] = &[
     "allocation.",
+    "analyze.max_char_count",
+    "analyze.max_token_count",
     "auto_expand_replicas",
     "blocks.metadata",
     "blocks.read",
@@ -131,6 +134,13 @@ fn flatten(value: &Value, path: &str, out: &mut Map<String, Value>) {
     }
 }
 
+fn unknown(name: &str) -> Error {
+    Error::invalid(format!(
+        "unknown setting [index.{name}] please check that any required plugins are installed, or check the \
+         breaking changes documentation for removed settings"
+    ))
+}
+
 /// The `analysis` section wherever it stands. It is taken as it was nested,
 /// not flattened: the names in it are the user's. Written out in full, as in
 /// `index.analysis.analyzer.name.type`, a name has no dots.
@@ -142,6 +152,9 @@ fn analysis(settings: &Value) -> Result<AnalysisConfig> {
             let Some(rest) = name.strip_prefix("analysis") else { continue };
             if value.is_null() || !(rest.is_empty() || rest.starts_with('.')) {
                 continue;
+            }
+            if rest.is_empty() && !value.is_object() {
+                return Err(unknown(name));
             }
             let path = rest.split('.').skip(1).collect::<Vec<_>>();
             let nested = path.iter().rev().fold(value.clone(), |inner, name| json!({ *name: inner }));
@@ -192,10 +205,7 @@ pub(crate) fn apply(config: &mut IndexConfig, settings: &Value) -> Result<()> {
             continue;
         }
         if !is_among(KNOWN, &name) {
-            return Err(Error::invalid(format!(
-                "unknown setting [index.{name}] please check that any required plugins are installed, or check \
-                 the breaking changes documentation for removed settings"
-            )));
+            return Err(unknown(&name));
         }
         if value.is_null() {
             match name.as_str() {
@@ -314,23 +324,51 @@ impl Update {
 
     /// Changes the settings; with `preserve` only those that say nothing yet.
     pub(crate) fn make(&self, config: &mut IndexConfig, preserve: bool) -> Result<()> {
-        if !preserve {
-            return apply(config, &self.settings);
-        }
         let before = config.clone();
         apply(config, &self.settings)?;
-        config.settings.extend(before.settings);
-        merge_analysis(&mut config.analysis, before.analysis);
-        Ok(())
+        if preserve {
+            config.settings.extend(before.settings);
+            merge_analysis(&mut config.analysis, before.analysis.clone());
+        }
+        match config.analysis == before.analysis {
+            true => Ok(()),
+            false => check_analysis(config),
+        }
     }
+}
+
+fn number(config: &IndexConfig, name: &str) -> Option<u64> {
+    let given = config.settings.get(name)?;
+    given.as_str().map_or_else(|| given.as_u64(), |text| text.parse().ok())
 }
 
 /// How many copies an index is said to have besides the first.
 pub(super) fn replicas(config: &IndexConfig) -> u64 {
-    let given = config.settings.get("number_of_replicas");
-    given
-        .and_then(|given| given.as_str().map_or_else(|| given.as_u64(), |text| text.parse().ok()))
-        .unwrap_or(1)
+    number(config, "number_of_replicas").unwrap_or(1)
+}
+
+/// Refuses definitions of analyzers and their parts that cannot work. An
+/// index that is there already is opened with what it has.
+pub(crate) fn check_analysis(config: &IndexConfig) -> Result<()> {
+    Registry::strict(&config.analysis, gram_limits(config)).map(|_| ())
+}
+
+/// How far the sizes of n-grams and shingles may lie apart.
+pub(super) fn gram_limits(config: &IndexConfig) -> GramLimits {
+    let default = GramLimits::default();
+    GramLimits {
+        ngram: number(config, "max_ngram_diff").map_or(default.ngram, |n| n as usize),
+        shingle: number(config, "max_shingle_diff").map_or(default.shingle, |n| n as usize),
+    }
+}
+
+/// How much `_analyze` may do for an index.
+pub(super) fn analyze_limits(config: &IndexConfig) -> Limits {
+    let default = Limits::default();
+    Limits {
+        tokens: number(config, "analyze.max_token_count").map_or(default.tokens, |n| n as usize),
+        chars: number(config, "analyze.max_char_count").map_or(default.chars, |n| n as usize),
+    }
 }
 
 /// What is shown even of an index that nothing has been said about.
@@ -529,6 +567,9 @@ mod tests {
             json!({ "colour": 1 }),
             json!({ "sort.field": "a" }),
             json!({ "number_of_shards": 0 }),
+            json!({ "analyze.max_token_count": 0 }),
+            json!({ "max_ngram_diff": "x" }),
+            json!({ "analysis": [] }),
             json!({ "timestamp_field": 1 }),
             json!({ "uuid": "x" }),
             json!({ "colour": null }),

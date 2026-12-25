@@ -2233,6 +2233,7 @@ dependencies = [
  "moka",
  "parking_lot",
  "rand 0.9.5",
+ "ruskdb-analysis",
  "ruskdb-common",
  "ruskdb-dates",
  "ruskdb-ingest",
