@@ -382,6 +382,11 @@ impl Kind {
             || (self == Kind::SparseVector && option == "index_options")
     }
 
+    /// Whether fields of this type have such an option.
+    pub fn takes(self, option: &str) -> bool {
+        self.check_option("", option).is_ok()
+    }
+
     pub(crate) fn check_option(self, field: &str, option: &str) -> Result<()> {
         let is_checked = self.is_object() || self == Kind::DenseVector || self.has_features();
         if self.field_type().is_none() && !is_checked {

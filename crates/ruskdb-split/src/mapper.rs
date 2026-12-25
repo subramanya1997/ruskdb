@@ -77,6 +77,9 @@ pub struct MappedField {
     pub part: Option<Part>,
     /// For keywords: whether every word of a query's text is a value.
     pub splits_queries: bool,
+    /// For text: whether the mapping asks for its words to be read document
+    /// by document, which cannot be done yet.
+    pub fielddata: bool,
     /// For counts of words: whether those taken out count as well.
     counts_gaps: bool,
     pub(crate) flat: Option<Flat>,
@@ -130,6 +133,7 @@ impl MappedField {
             stored_as: name.to_string(),
             indexed: false,
             fast: true,
+            fielddata: false,
             kept: false,
             stored: false,
             held_apart: false,
@@ -175,6 +179,7 @@ impl MappedField {
             held_apart: false,
             part: None,
             splits_queries: false,
+            fielddata: false,
             counts_gaps: false,
             flat: None,
             reading: reading(config, name, &FieldMapping::new(Kind::Keyword))?,
@@ -547,6 +552,7 @@ impl Fields<'_> {
             held_apart: false,
             part: None,
             splits_queries: mapping.flag("split_queries_on_whitespace", false),
+            fielddata: mapping.flag("fielddata", false),
             counts_gaps: mapping.flag("enable_position_increments", true),
             flat: Flat::of(mapping),
             reading: reading(self.config, name, mapping)?,

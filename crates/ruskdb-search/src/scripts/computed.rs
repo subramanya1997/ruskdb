@@ -322,7 +322,7 @@ fn collect(source: &Value, path: &str, reading: &Reading, out: &mut Vec<Scalar>)
     match source {
         // A list may be a point, and so may be an object.
         value if path.is_empty() && reading.field_type == FieldType::Point => {
-            out.extend(points_in(value).into_iter().filter_map(|point| fitting(reading, point)));
+            out.extend(points_in(value).flatten().filter_map(|point| fitting(reading, point)));
         }
         Value::Array(items) => items.iter().for_each(|item| collect(item, path, reading, out)),
         Value::Object(_) if path.is_empty() => {}

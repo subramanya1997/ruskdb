@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use ruskdb_common::{DOC_COUNT, Kind, MODE_FIELD, Result, glob};
+use ruskdb_common::{DOC_COUNT, Kind, MODE_FIELD, Result, glob, java_text};
 use ruskdb_split::{MappedField, Scalar, base64_text, ip_text};
 use serde_json::{Map, Value};
 
@@ -32,7 +32,7 @@ pub(crate) struct FieldPlan {
 
 /// Metadata that can be asked for like a field.
 const READABLE: &[&str] = &[DOC_COUNT, "_id", "_ignored", "_index", MODE_FIELD, "_routing", "_version"];
-const INTERNAL: &[&str] = &["_field_names", "_primary_term", "_seq_no", "_source"];
+const INTERNAL: &[&str] = &["_feature", "_field_names", "_nested_path", "_seq_no", "_source"];
 
 impl FieldPlan {
     pub fn resolve(asked: &[FieldAsked], ctx: &QueryContext, occasion: &Occasion) -> Result<Self> {
@@ -126,7 +126,12 @@ impl FieldPlan {
                     continue;
                 }
                 let is_point = field.kind == Kind::GeoPoint;
-                match field.taken(value) {
+                // Sub-fields of a point have its geohash, but show what was given.
+                let of_point =
+                    || mapper.mapped(&field.source).is_some_and(|from| from.kind == Kind::GeoPoint);
+                let text = (field.sub_field && !is_point && value.is_object() && of_point())
+                    .then(|| Value::String(java_text(value)));
+                match field.taken(text.as_ref().unwrap_or(value)) {
                     // Of points nothing is told but what was given and read.
                     _ if is_point && value.is_null() => {}
                     Err(_) if is_point => {}
@@ -160,7 +165,12 @@ impl FieldPlan {
                     self.unmapped(&format!("{path}.{key}"), value, ctx, found);
                 }
             }
-            Value::Array(items) => items.iter().for_each(|item| self.unmapped(path, item, ctx, found)),
+            // What is in lists and objects comes first.
+            Value::Array(items) => {
+                let (nested, single): (Vec<_>, Vec<_>) =
+                    items.iter().partition(|item| item.is_array() || item.is_object());
+                nested.into_iter().chain(single).for_each(|item| self.unmapped(path, item, ctx, found));
+            }
             Value::Null => {}
             value if ctx.builder.mapper().mapped(path).is_none() => {
                 if self.unmapped.iter().any(|pattern| glob(pattern, path))

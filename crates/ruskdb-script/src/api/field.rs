@@ -80,7 +80,8 @@ pub(super) fn install(b: &mut Builder) {
         });
     b.class(types::DENSE_VECTOR_FIELD)
         .method("DenseVector get()", |_, a| {
-            let none = || Value::obj(Vector { numbers: Box::default(), elements: Elements::Floats });
+            let none =
+                || Value::obj(Vector { numbers: Box::default(), elements: Elements::Floats, length: None });
             Ok(field(&a[0])?.get(0).unwrap_or_else(none))
         })
         .method("DenseVector get(DenseVector)", first);

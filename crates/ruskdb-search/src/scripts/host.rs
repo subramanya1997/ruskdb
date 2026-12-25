@@ -26,9 +26,9 @@ use super::computed::{Chain, MAX_CHAIN, Reader};
 use super::given::Given;
 use super::numbers::{Numbers as DocsNumbers, SEQ_NO, VERSION};
 use crate::fetch::{Held as Stored, Values as Opened, stored_values};
-use crate::knn::VectorReader;
+use crate::knn::{Read, VectorReader};
 use crate::query::mishap::Mishap;
-use crate::ranking::Held;
+use crate::ranking::{Held, no_fielddata};
 use crate::texts::Texts;
 use crate::turn::Pace;
 
@@ -131,6 +131,7 @@ impl Fields {
             return Err(crate::fetch::no_column(name, kind));
         }
         match self.mapper.holder(name) {
+            Some((field, _)) if field.fielddata => Err(no_fielddata(name)),
             Some((field, column)) => {
                 let kind = field.seen_by_scripts(&self.index)?;
                 Ok(Held::of(field).map(|held| (Some((column, held)), kind)))
@@ -269,7 +270,7 @@ impl Documents {
         vectors.field(field).cloned().map(VectorReader::new).transpose()
     }
 
-    fn vector(&self, named: &Named, doc: DocId) -> ruskdb_common::Result<Option<Numbers>> {
+    fn vector(&self, named: &Named, doc: DocId) -> ruskdb_common::Result<Option<Read>> {
         let vectors = match named.vectors.get() {
             Some(vectors) => vectors,
             None => {
@@ -287,7 +288,8 @@ impl Documents {
             Entry::Occupied(known) => known.into_mut(),
             Entry::Vacant(free) => free.insert(self.vectors(field)?),
         };
-        reader.as_mut().map_or(Ok(None), |vectors| vectors.of(doc))
+        let vector = reader.as_mut().map_or(Ok(None), |vectors| vectors.of(doc))?;
+        Ok(vector.map(|vector| vector.numbers))
     }
 
     fn document(&self, doc: DocId) -> Result<Option<TantivyDocument>, String> {
@@ -396,12 +398,13 @@ impl Host for Documents {
             return Ok(());
         }
         if named.held.is_none() {
-            match self.vector(&named, doc).map_err(|error| self.unreadable(error))? {
-                Some(Numbers::Floats(floats)) => out.push_vector(&floats),
-                Some(Numbers::Bytes(bytes)) => {
-                    out.push_vector(&bytes.into_iter().map(f32::from).collect::<Vec<_>>());
-                }
-                None => {}
+            let vector = self.vector(&named, doc).map_err(|error| self.unreadable(error))?;
+            if let Some(Read { numbers, length }) = vector {
+                let numbers = match numbers {
+                    Numbers::Floats(floats) => floats,
+                    Numbers::Bytes(bytes) => bytes.into_iter().map(f32::from).collect(),
+                };
+                out.push_vector(&numbers, length);
             }
             return Ok(());
         }
