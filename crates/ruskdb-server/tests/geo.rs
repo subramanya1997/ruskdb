@@ -579,6 +579,7 @@ async fn documents_score_by_how_near_they_are() {
         ("p", place.clone(), "Infinity", "For input string"),
         ("p", json!("x y"), "1km", "unsupported symbol [ ] in geohash [x y]"),
         ("p", json!([[1, 2]]), "1km", "failed to parse field [origin]"),
+        ("p", json!(["1", "2"]), "1km", "numeric value expected"),
         ("p", json!([200, 10]), "1km", "invalid longitude 200.0"),
         ("p", json!(5), "1km", "Illegal type"),
         ("bare", place.clone(), "1km", "is not supported yet"),

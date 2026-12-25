@@ -4,7 +4,7 @@
 use std::fmt::Debug;
 
 use ruskdb_common::{Error, Kind, Problem, Result};
-use ruskdb_geo::{Point, metres_of};
+use ruskdb_geo::{NOT_NUMBERS, Point, metres_of};
 use ruskdb_split::MappedField;
 use serde_json::Value;
 use tantivy::columnar::Column;
@@ -16,7 +16,7 @@ use super::mishap::Mishap;
 use super::options::{Options, illegal, not_created, not_yet};
 use super::{Building, dates};
 use crate::aggs::java_double;
-use crate::geo::{self, Distance, Measure, Nearest, asked_point, invalid, off_the_earth};
+use crate::geo::{self, Distance, Measure, Nearest, asked_point, invalid, no_point, off_the_earth};
 use crate::knn::refused;
 use crate::request::Mode;
 use crate::request::parse::{token, x_content};
@@ -334,10 +334,14 @@ fn place(origin: &Value, pivot: &str) -> Result<(Point, f64)> {
         }
         // Texts are only looked at once it is known what the field is.
         Value::String(_) => asked_point(origin).map_err(not_created)?,
-        _ => asked_point(origin).map_err(|why| {
-            let what = "[distance_feature] failed to parse field [origin]";
-            Problem::bad("x_content_parse_exception", what).because(why)
-        })?,
+        _ => {
+            let has_others = origin.as_array().is_some_and(|items| !items.iter().all(Value::is_number));
+            let point = if has_others { Err(no_point(NOT_NUMBERS.into())) } else { asked_point(origin) };
+            point.map_err(|why| {
+                let what = "[distance_feature] failed to parse field [origin]";
+                Problem::bad("x_content_parse_exception", what).because(why)
+            })?
+        }
     };
     if let Some(wrong) = off_the_earth(point) {
         return Err(refused(invalid(wrong)));
