@@ -427,7 +427,7 @@ pub fn ip_text(ip: Ipv6Addr) -> String {
 }
 
 /// The nearest number that 16 bits can hold, ties to even.
-fn to_half(number: f32) -> f64 {
+pub fn to_half(number: f32) -> f64 {
     if number == 0.0 || !number.is_finite() {
         return f64::from(number);
     }

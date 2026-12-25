@@ -5,7 +5,7 @@
 //! [`Building`] one request: what time it is, what has been spent on it and
 //! which clauses have names.
 
-mod automaton;
+pub(crate) mod automaton;
 mod compound;
 pub(crate) mod constant;
 mod dates;
@@ -16,7 +16,7 @@ mod options;
 pub(crate) mod pattern;
 mod phrases;
 mod positions;
-mod regexp;
+pub(crate) mod regexp;
 pub(crate) mod similarity;
 mod stretches;
 mod term_level;
@@ -142,6 +142,16 @@ impl Built {
     pub fn everything() -> Self {
         Self { query: Box::new(tantivy::query::AllQuery), named: Vec::new() }
     }
+}
+
+/// A word of a text.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Span {
+    pub text: String,
+    /// Where it is, in bytes.
+    pub range: std::ops::Range<usize>,
+    /// It is made of several words.
+    pub joined: bool,
 }
 
 impl QueryBuilder {
@@ -275,6 +285,30 @@ impl QueryBuilder {
             out.push((token.position, token.text.clone()));
         }
         out
+    }
+
+    /// The words of a text for field `name`, with where they are in it, as
+    /// `analyzer` makes them or that of the field. Only text is taken apart.
+    pub(crate) fn spans(&self, name: &str, analyzer: Option<&Analyzer>, text: &str) -> Vec<Span> {
+        let is_text = matches!(self.mapper.field(name), Some((_, FieldType::Text)));
+        if let Some(analyzer) = analyzer.or(self.mapper.search_analyzer(name).filter(|_| is_text)) {
+            let words = analyzer.words(text).into_iter();
+            return words
+                .map(|word| Span { joined: word.joins_words(), range: word.start..word.end, text: word.text })
+                .collect();
+        }
+        if !is_text {
+            let whole = self.keyword(name, text.to_string());
+            return vec![Span { text: whole, range: 0..text.len(), joined: false }];
+        }
+        let mut analyzer = self.analyzer.clone();
+        let mut stream = analyzer.token_stream(text);
+        let mut words = Vec::new();
+        while let Some(word) = stream.next() {
+            let range = word.offset_from..word.offset_to;
+            words.push(Span { text: word.text.clone(), range, joined: false });
+        }
+        words
     }
 
     /// The words of a query on field `name`, with the alternatives the

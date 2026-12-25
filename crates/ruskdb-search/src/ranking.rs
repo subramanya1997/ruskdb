@@ -55,29 +55,35 @@ mod bits64 {
 }
 
 impl SortValue {
+    /// Not a number if it is none.
+    pub(crate) fn number(&self) -> f64 {
+        match self {
+            SortValue::Score(n) => f64::from(*n),
+            SortValue::Long(n) => *n as f64,
+            SortValue::Unsigned(n) => *n as f64,
+            SortValue::Double(n) => *n,
+            _ => f64::NAN,
+        }
+    }
+
     /// Ascending order. Values that cannot be compared are equal; whether
     /// there are any is checked beforehand.
     fn compare(&self, other: &Self) -> Ordering {
-        use SortValue::{Double, Ip, Long, Score, Text, Unsigned};
+        use SortValue::{Ip, Long, Text, Unsigned};
         let whole = |value: &Self| match value {
             Long(n) => Some(i128::from(*n)),
             Unsigned(n) => Some(i128::from(*n)),
             _ => None,
-        };
-        let number = |value: &Self| match value {
-            Score(n) => f64::from(*n),
-            Double(n) => *n,
-            _ => f64::NAN,
         };
         match (self, other) {
             (Text(a), Text(b)) => a.cmp(b),
             (Ip(a), Ip(b)) => a.cmp(b),
             _ => match (whole(self), whole(other)) {
                 (Some(a), Some(b)) => a.cmp(&b),
-                (Some(a), None) => whole_and_double(a, number(other)),
-                (None, Some(b)) => whole_and_double(b, number(self)).reverse(),
+                (Some(a), None) => whole_and_double(a, other.number()),
+                (None, Some(b)) => whole_and_double(b, self.number()).reverse(),
                 // Below zero comes minus zero.
-                (None, None) => number(self).total_cmp(&number(other)),
+                (None, None) => self.number().total_cmp(&other.number()),
             },
         }
     }
@@ -225,6 +231,13 @@ fn not_a_number(text: &str) -> Error {
 impl Key {
     fn new(field: &str, by: By, held: Held, descending: bool) -> Self {
         Self { field: field.into(), by, descending, absent: Absent::Last, mode: None, held, format: None }
+    }
+
+    /// Says which of two values comes first, which takes no mapping, and
+    /// nothing else.
+    pub(crate) fn order_of(key: &SortKey) -> Self {
+        let absent = if key.missing == Missing::First { Absent::First } else { Absent::Last };
+        Self { absent, ..Self::new(&key.field, By::Nothing, Held::Long, key.descending) }
     }
 
     /// The best score first.

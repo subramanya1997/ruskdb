@@ -88,8 +88,12 @@ async fn bytes_are_kept_and_not_searched() {
         (json!({ "collapse": { "field": "d" } }), "collapse is not supported for the field [d]"),
         (json!({ "aggs": { "a": { "value_count": { "field": "d" } } } }), "is not supported yet"),
         (
-            json!({ "aggs": { "t": { "terms": { "field": "t" }, "aggs": { "a": { "cardinality": { "field": "d" } } } } } }),
-            "aggregating by the field [d] of type [binary]",
+            json!({ "aggs": { "t": { "missing": { "field": "none" }, "aggs": { "a": { "cardinality": { "field": "d" } } } } } }),
+            "of the field [d] of type [binary] is not supported yet",
+        ),
+        (
+            json!({ "aggs": { "a": { "max": { "field": "d" } } } }),
+            "Field [d] of type [binary] is not supported for aggregation [max]",
         ),
     ] {
         let reason = refusal(&cluster, request.clone()).await;
