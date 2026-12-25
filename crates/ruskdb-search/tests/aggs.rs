@@ -1284,6 +1284,85 @@ async fn bounds_and_pages_heed_offsets_and_segments_without_dates() {
     }
 }
 
+/// Lines of the documents of several splits and two indexes, against the
+/// points put in order by hand.
+#[tokio::test(flavor = "multi_thread")]
+async fn points_make_lines() {
+    let cluster = TestCluster::new();
+    let fields = json!({
+        "at": { "type": "geo_point" }, "n": { "type": "long" }, "way": { "type": "keyword" },
+    });
+    let mut documents: Vec<(i64, u32, [f64; 2])> = Vec::new();
+    for (index, batches) in [("one", 3), ("two", 1)] {
+        let config = json!({ "name": index, "format": 3, "mapping": { "properties": fields } });
+        cluster.create_index(serde_json::from_value(config).unwrap()).await;
+        for batch in 0..batches {
+            let mut docs = Vec::new();
+            for i in 0..60 {
+                let number = documents.len() as i64 * 77 % 241 - 100;
+                let place = [f64::from(i) + 0.125_403, f64::from(batch) - 0.5 + number as f64 / 1000.0];
+                let way = i % 3;
+                documents.push((number, way, place));
+                docs.push(json!({ "at": place, "n": number, "way": way.to_string() }));
+            }
+            // Neither has a place on a line.
+            docs.push(json!({ "n": 1, "way": "0" }));
+            docs.push(json!({ "at": [1, 2], "way": "0" }));
+            cluster.ingest_docs(index, &docs).await.unwrap();
+        }
+    }
+    let rounded = |place: [f64; 2]| place.map(|degrees| (degrees * 1e6).round() / 1e6);
+    for (order, size) in [("asc", 10_000), ("DESC", 7), ("asc", 1)] {
+        let line = json!({ "geo_line": {
+            "point": { "field": "at" }, "sort": { "field": "n" },
+            "sort_order": order, "size": size, "include_sort": true,
+        } });
+        let ways =
+            json!({ "terms": { "field": "way", "order": { "_key": "asc" } }, "aggs": { "line": line } });
+        let answer =
+            aggregate(&cluster, "one,two", json!({ "match_all": {} }), json!({ "ways": ways })).await;
+        for (way, bucket) in answer["ways"]["buckets"].as_array().unwrap().iter().enumerate() {
+            let mut wanted: Vec<_> = documents.iter().filter(|(_, of, _)| *of == way as u32).collect();
+            wanted.sort_by_key(|(number, ..)| if order == "asc" { *number } else { -number });
+            let complete = wanted.len() <= size;
+            wanted.truncate(size);
+            let line = &bucket["line"];
+            let shown = &line["geometry"]["coordinates"];
+            if size == 1 {
+                assert_eq!(
+                    (&line["geometry"]["type"], shown),
+                    (&json!("Point"), &json!(rounded(wanted[0].2)))
+                );
+            } else {
+                let places: Vec<_> = wanted.iter().map(|(.., place)| rounded(*place)).collect();
+                assert_eq!((&line["geometry"]["type"], shown), (&json!("LineString"), &json!(places)));
+            }
+            let numbers: Vec<_> = wanted.iter().map(|(number, ..)| *number as f64).collect();
+            assert_eq!(line["properties"], json!({ "complete": complete, "sort_values": numbers }));
+            assert_eq!(line["type"], "Feature");
+        }
+    }
+
+    let many = json!({ "at": [[1, 2], [3, 4]], "n": 1, "way": "9" });
+    cluster.ingest_docs("two", &[many]).await.unwrap();
+    let of = |options: Value| json!({ "size": 0, "aggs": { "line": { "geo_line": options } } });
+    let (at, n) = (json!({ "field": "at" }), json!({ "field": "n" }));
+    for (options, reason) in [
+        (json!({ "point": at, "sort": n }), "Encountered more than one geo_point value"),
+        (json!({ "point": at }), "Required one of fields [sort]"),
+        (json!({ "sort": n }), "point"),
+        (json!({ "point": at, "sort": n, "size": 10_001 }), "[size] of [geo_line]"),
+        (json!({ "point": at, "sort": n, "size": 0 }), "[size] of [geo_line]"),
+        (json!({ "point": at, "sort": n, "sort_order": "up" }), "[sort_order]"),
+        (json!({ "point": n, "sort": n }), "geo_line"),
+        (json!({ "point": at, "sort": { "field": "way" } }), "geo_line"),
+        (json!({ "point": at, "sort": n, "simplify": true }), "simplify"),
+    ] {
+        let error = format!("{:?}", cluster.search("two", of(options.clone())).await.err());
+        assert!(error.contains(reason) && error.contains("status: 400"), "{options}: {error}");
+    }
+}
+
 /// Points of the documents of three splits, some of which have none and
 /// some several, against what is counted by hand.
 #[tokio::test(flavor = "multi_thread")]

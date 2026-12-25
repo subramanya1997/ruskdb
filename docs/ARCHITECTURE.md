@@ -684,7 +684,12 @@ search goes to shards that know nothing of each other:
   and infinite ones, with `hdr` as well.
 - An order by another aggregation may take more buckets than an answer can
   have. A request gets a thousand times that limit for them.
-- `geohex_grid` and `geo_line` are not supported yet.
+- `geo_line` puts up to `size` points in order and cuts off the rest. In a
+  `time_series` it leaves out the points that bend the line the least instead.
+  Each split does that by itself first, so which points stay can depend on how
+  documents are spread over splits. A line of one point is a `Point`, since
+  GeoJSON has no line with one end.
+- `geohex_grid` is not supported yet.
 
 Gaps between buckets are only filled once it is known that their number stays
 within the limit, so two dates at both ends of time cost as much as any two.
