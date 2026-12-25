@@ -11,7 +11,7 @@ pub(crate) mod constant;
 pub(crate) mod constants;
 pub(crate) mod covering;
 mod dates;
-mod distance;
+pub(crate) mod distance;
 mod features;
 mod flags;
 mod flat;

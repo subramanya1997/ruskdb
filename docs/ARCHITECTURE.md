@@ -1292,8 +1292,10 @@ nothing else.
   is one shard here.
 - `distance_feature` is no such field: it reads the column of a date or of
   points and scores every document that has one, as Elasticsearch does. If
-  only the best hits are wanted, the distances of points that are farther away
-  than the worst of these are not worked out.
+  only the best hits are wanted and a segment is large, a distance is found
+  out first that as many documents are not farther away than: for points from
+  the documents in the cells around the origin, else from a sample of some
+  thousands. After that only documents within this distance are looked at.
 
 ### Hybrid search
 

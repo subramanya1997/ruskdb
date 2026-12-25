@@ -100,6 +100,14 @@ impl Distances {
         }
     }
 
+    /// From where all is measured, if that is one place on a round earth.
+    pub fn place(&self) -> Option<Point> {
+        match &self.origins[..] {
+            [origin] if !self.is_plane => Some(origin.point()),
+            _ => None,
+        }
+    }
+
     /// If there is only one distance for each document, from where it is
     /// measured to what.
     #[inline]
