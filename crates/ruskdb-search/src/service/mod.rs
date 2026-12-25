@@ -233,7 +233,7 @@ struct Inner {
     /// Aggregations over all of a split, by (view, aggregations).
     whole_aggs: moka::sync::Cache<(String, String), Arc<Vec<aggs::Partial>>>,
     /// Turns at the cores, see `SearchConfig::max_concurrent_searches`.
-    cores: Arc<tokio::sync::Semaphore>,
+    cores: Arc<turn::Cores>,
     /// Turns at waiting for the bucket, see `SearchConfig::max_remote_fetches`.
     remote_fetches: Arc<tokio::sync::Semaphore>,
     /// Turns at building queries that take a while to build.
@@ -344,7 +344,7 @@ fn join_err(e: tokio::task::JoinError) -> Error {
 impl SearchService {
     pub fn new(storage: Storage, metastore: Metastore, config: SearchConfig) -> Self {
         let readers = moka::future::Cache::builder().max_capacity(config.max_open_splits).build();
-        let cores = Arc::new(tokio::sync::Semaphore::new(config.max_concurrent_searches.max(1)));
+        let cores = Arc::new(turn::Cores::new(config.max_concurrent_searches.max(1)));
         let remote_fetches = Arc::new(tokio::sync::Semaphore::new(config.max_remote_fetches.max(1)));
         let slow_builds = tokio::sync::Semaphore::new((config.max_concurrent_searches / 2).max(1));
         let pool = rayon::ThreadPoolBuilder::new()
@@ -596,6 +596,11 @@ impl SearchService {
             .map_err(|e: Arc<Error>| (*e).clone())
     }
 
+    /// How busy this node is with searches.
+    pub fn load(&self) -> turn::Load {
+        self.inner.cores.load()
+    }
+
     /// A turn at keeping a thread waiting for the bucket. It goes with the
     /// work, which carries on when whoever asked for it has gone.
     async fn remote_turn(&self) -> Result<tokio::sync::OwnedSemaphorePermit> {
@@ -606,7 +611,7 @@ impl SearchService {
     /// when whoever asked for it has gone, and so does the turn.
     async fn compute<T: Send + 'static>(&self, work: impl FnOnce() -> T + Send + 'static) -> Result<T> {
         let cores = self.inner.cores.clone();
-        let turn = cores.clone().acquire_owned().await.map_err(Error::internal)?;
+        let turn = cores.turn().await.map_err(Error::internal)?;
         tokio::task::spawn_blocking(move || turn::during(&cores, turn, work)).await.map_err(join_err)
     }
 

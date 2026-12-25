@@ -332,7 +332,7 @@ impl Statistics {
                 (vector.field, vector.counted, words)
             })
             .collect();
-        let _core = service.inner.cores.acquire().await.map_err(Error::internal)?;
+        let _core = service.inner.cores.turn().await.map_err(Error::internal)?;
         let pool = service.inner.io_pool.clone();
         let count = move || {
             let mut all = nothing;

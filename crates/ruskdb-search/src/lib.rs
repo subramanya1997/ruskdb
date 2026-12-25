@@ -44,3 +44,4 @@ pub use service::{
     DiskUsage, FieldUsage, FieldsAsked, Given, Returned, Rule, Scope, SearchConfig, SearchService, Snapshot,
     SuggestResponse, Trial, Validated, Validation, VectorsAsked, WordFilter,
 };
+pub use turn::Load;

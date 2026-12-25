@@ -290,9 +290,18 @@ the shape of Elasticsearch with what is true here:
   documents come from the manifest and are the same everywhere.
 - The load averages in `_stats` are how many writes and searches a node had at
   a time. For the recent ones, what is five minutes ago counts for half.
-- What does not exist (heap, translog, shards on the move) is zero where
-  clients expect a number, or left out, or refused by name if somebody asks for
-  just that.
+- What does not exist (translog, shards on the move, messages between nodes)
+  is zero where clients expect a number. What is there but not measured is left
+  out, or refused by name if somebody asks for just that (`jvm`, `breaker`).
+- `_nodes/stats` counts bytes of documents being written, connections, scripts
+  compiled, and searches at work and waiting for a turn. Files, time and memory
+  of the process come from `/proc`, so other systems than Linux tell less.
+- What says something about all indexes together (`_nodes/stats`,
+  `_cluster/stats`, `_cat/nodes`) opens no split. It goes by manifests that may
+  be thirty times as old as those a search trusts, half a minute that is, so
+  that asking every few seconds does not ask the bucket about every index. What
+  the node itself has written shows at once.
+- The size of mappings in memory is worked out from their fields, not measured.
 - Waiting (`_cluster/health?wait_for_...`) waits until it is so or the time is
   up, for at most ten minutes.
 - `/_cluster/health` without a key says that the node is up, without looking at
@@ -300,8 +309,8 @@ the shape of Elasticsearch with what is true here:
 
 Settings of the cluster are accepted if they do something here
 (`action.auto_create_index`, `action.destructive_requires_name`,
-`search.aggs.*metric_scripts`, `search.max_buckets`) or are about moving
-shards, which changes nothing. `persistent` ones are in the registry.
+`search.aggs.*metric_scripts`, `search.aggs.rewrite_to_filter_by_filter`,
+`search.max_buckets`) or are about moving shards, which changes nothing. `persistent` ones are in the registry.
 `transient` ones hold for the node that was asked, until it stops.
 
 Clients of Elasticsearch that insist on talking to it are told so with
