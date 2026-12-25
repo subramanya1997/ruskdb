@@ -234,6 +234,11 @@ async fn answers_do_not_depend_on_how_documents_are_spread() {
         "nets": { "ip_range": { "field": "ip", "ranges": [{ "mask": "10.0.1.0/24" }, { "from": "10.0.2.0" }] } },
         "filters": { "filters": { "filters": [{ "term": { "tag": "t03" } }, { "range": { "count": { "gt": 5 } } }], "other_bucket": true }, "aggs": metrics },
         "without": { "missing": { "field": "price" }, "aggs": metrics },
+        "pairs": { "multi_terms": { "terms": [{ "field": "tag" }, { "field": "flag", "missing": false }], "size": 100 },
+                   "aggs": metrics },
+        "page": { "composite": { "size": 40, "sources": [
+            { "tag": { "terms": { "field": "tag", "order": "desc" } } },
+            { "ip": { "terms": { "field": "ip", "missing_bucket": true } } } ] }, "aggs": metrics },
     });
     for query in [
         json!({ "match_all": {} }),
@@ -268,5 +273,72 @@ async fn answers_do_not_depend_on_how_documents_are_spread() {
             let last = own.iter().map(|doc| doc["day"].as_u64().unwrap()).max().unwrap();
             assert_eq!(bucket["last"]["value"], last as f64, "{bucket}");
         }
+    }
+}
+
+/// Going from page to page finds every combination of values once, in order,
+/// with as many documents as there are.
+#[tokio::test(flavor = "multi_thread")]
+async fn pages_of_a_composite_are_all_there_is() {
+    let cluster = TestCluster::new();
+    cluster.create_index(config("pages")).await;
+    let docs: Vec<Value> = (0..600u64)
+        .map(|n| {
+            let mut doc = json!({ "day": 1_600_000_000_000u64 + n * 40_000_000 });
+            if n % 5 > 0 {
+                doc["tag"] = json!([format!("t{}", n * 7 % 11), format!("t{}", n * 3 % 4)]);
+            }
+            if n % 3 > 0 {
+                doc["count"] = json!((n * 13 % 50) as i64 - 25);
+            }
+            doc
+        })
+        .collect();
+    for some in docs.chunks(170) {
+        cluster.ingest_docs("pages", some).await.unwrap();
+    }
+
+    const DAY: i64 = 86_400_000;
+    let mut wanted: std::collections::BTreeMap<(i64, Option<i64>, String), u64> = Default::default();
+    for doc in &docs {
+        let mut tags: Vec<&str> =
+            doc["tag"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        tags.sort_unstable();
+        tags.dedup();
+        let week = doc["day"].as_i64().unwrap() / (7 * DAY) * (7 * DAY);
+        let step = doc["count"].as_i64().map(|count| count.div_euclid(10) * 10);
+        for tag in tags {
+            *wanted.entry((-week, step, tag.to_owned())).or_default() += 1;
+        }
+    }
+
+    for size in [1000, 37] {
+        let mut after = Value::Null;
+        let mut found = Vec::new();
+        loop {
+            let mut composite = json!({ "size": size, "sources": [
+                { "week": { "date_histogram": { "field": "day", "fixed_interval": "7d", "order": "desc" } } },
+                { "step": { "histogram": { "field": "count", "interval": 10, "missing_bucket": true } } },
+                { "tag": { "terms": { "field": "tag" } } },
+            ] });
+            if !after.is_null() {
+                composite["after"] = after;
+            }
+            let aggs = json!({ "all": { "composite": composite } });
+            let mut answer = aggregate(&cluster, "pages", json!({ "match_all": {} }), aggs).await;
+            let buckets = answer["all"]["buckets"].as_array().unwrap();
+            found.extend(buckets.iter().map(|bucket| {
+                let key = &bucket["key"];
+                let step = key["step"].as_f64().map(|step| step as i64);
+                let tag = key["tag"].as_str().unwrap().to_owned();
+                ((-key["week"].as_i64().unwrap(), step, tag), bucket["doc_count"].as_u64().unwrap())
+            }));
+            assert!(buckets.len() <= size);
+            after = answer["all"]["after_key"].take();
+            if after.is_null() {
+                break;
+            }
+        }
+        assert_eq!(found, wanted.clone().into_iter().collect::<Vec<_>>(), "pages of {size}");
     }
 }

@@ -2,8 +2,10 @@
 
 use ruskdb_common::Result;
 
+use super::bucket::composite::Composite;
 use super::bucket::filters::{Filters, Matrix};
 use super::bucket::histogram::Histogram;
+use super::bucket::multi::MultiTerms;
 use super::bucket::range::Ranges;
 use super::bucket::single::Single;
 use super::bucket::terms::Terms;
@@ -24,6 +26,7 @@ pub(crate) const KINDS: &[&str] = &[
     "avg",
     "boxplot",
     "cardinality",
+    "composite",
     "date_histogram",
     "date_range",
     "extended_stats",
@@ -37,6 +40,7 @@ pub(crate) const KINDS: &[&str] = &[
     "median_absolute_deviation",
     "min",
     "missing",
+    "multi_terms",
     "percentile_ranks",
     "percentiles",
     "range",
@@ -58,7 +62,6 @@ const MISSING: &[&str] = &[
     "categorize_text",
     "change_point",
     "children",
-    "composite",
     "diversified_sampler",
     "frequent_item_sets",
     "geo_bounds",
@@ -71,7 +74,6 @@ const MISSING: &[&str] = &[
     "inference",
     "ip_prefix",
     "moving_percentiles",
-    "multi_terms",
     "nested",
     "parent",
     "random_sampler",
@@ -123,6 +125,8 @@ pub(crate) fn parse(kind: &str, name: &str, options: &Options<'_>) -> Result<Opt
         "ip_range" => agg(Ranges::addresses(name, options)?),
         "histogram" => agg(Histogram::numbers(name, options)?),
         "date_histogram" => agg(Histogram::dates(name, options)?),
+        "multi_terms" => agg(MultiTerms::parse(name, options)?),
+        "composite" => agg(Composite::parse(name, options)?),
         "terms" => agg(Terms::parse(name, options)?),
         kind if MISSING.contains(&kind) => Err(not_yet(format!("Aggregation type [{kind}]"))),
         kind => Ok(pipeline::parse(kind, name, options)?.map(What::Pipeline)),

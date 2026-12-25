@@ -78,6 +78,17 @@ pub(crate) struct Shape {
     pub limits: Limits,
     /// Of those that return documents.
     pub ranking: Option<std::sync::Arc<Ranking>>,
+    /// Of those with several fields.
+    pub parts: Vec<Shape>,
+}
+
+impl Shape {
+    /// For values of several fields together.
+    pub fn of_parts(parts: Vec<Shape>) -> Self {
+        // There are none if any field has none.
+        let held = parts.iter().all(|part| part.held.is_some()).then_some(Held::Word);
+        Self { held, parts, ..Self::default() }
+    }
 }
 
 fn default_date_format(kind: Option<Kind>) -> &'static str {
