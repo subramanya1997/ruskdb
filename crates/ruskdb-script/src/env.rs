@@ -1,0 +1,541 @@
+//! Compiling scripts and running them: what the rest of the server uses.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+use serde_json::Value as Json;
+
+use crate::context::{Context, Global, Globals};
+use crate::cycles;
+use crate::docs::{Host, Lookup, Values};
+use crate::error::{
+    Cause, CompileError, Exception, Excerpts, NOWHERE, Result as Ran, ScriptError, exception_name, pointer,
+};
+use crate::ir::{Program, Uses};
+use crate::json;
+use crate::map::{Map, MapKind};
+use crate::meter::{self, Limits};
+use crate::record::Record;
+use crate::types;
+use crate::value::Value;
+use crate::vm::Vm;
+
+/// What a script is written in. Templates have a type of their own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Lang {
+    Painless,
+    /// Lucene expressions: one formula over numbers.
+    Expression,
+}
+
+impl Lang {
+    pub fn name(self) -> &'static str {
+        match self {
+            Lang::Painless => "painless",
+            Lang::Expression => "expression",
+        }
+    }
+}
+
+/// A script ready to run. Copies share everything.
+#[derive(Debug, Clone)]
+pub struct Script {
+    inner: Arc<Compiled>,
+}
+
+#[derive(Debug)]
+struct Compiled {
+    source: String,
+    lang: Lang,
+    context: Context,
+    program: Arc<Program>,
+}
+
+/// Characters a source may have, as in Elasticsearch.
+pub const MAX_SOURCE: usize = 65_535;
+/// The compiler walks the source recursively, up to its bound on nesting.
+/// That takes more stack than a thread of the server has.
+const COMPILER_STACK: usize = 32 << 20;
+
+/// Compiles a script. This takes a thread for a moment and far longer than
+/// running it, so scripts should be compiled once and kept.
+pub fn compile(source: &str, lang: Lang, context: Context) -> Result<Script, Box<ScriptError>> {
+    let length = source.encode_utf16().count();
+    if length > MAX_SOURCE {
+        let reason = format!(
+            "Scripts may be no longer than {MAX_SOURCE} characters. The passed in script is {length} characters. \
+             Consider using a plugin if a script longer than this length is a requirement."
+        );
+        return Err(plain_error(source, lang, "compile error", types::ILLEGAL_ARGUMENT, Some(reason)));
+    }
+    if lang == Lang::Expression && !crate::expression::runs_in(context) {
+        let name = context.name();
+        let reason = format!("expression engine does not know how to handle script context [{name}]");
+        let failed = format!("Failed to compile inline script [{source}] using lang [{}]", lang.name());
+        let mut error = plain_error(source, lang, &failed, types::ILLEGAL_ARGUMENT, Some(reason));
+        error.kind = "general_script_exception";
+        return Err(error);
+    }
+    let translate = || match lang {
+        Lang::Painless => {
+            crate::parser::parse(source).and_then(|parsed| crate::compile::compile(&parsed, context))
+        }
+        Lang::Expression => crate::expression::compile(source, context),
+    };
+    let compiled = std::thread::scope(|scope| {
+        let builder = std::thread::Builder::new().name("script-compiler".into()).stack_size(COMPILER_STACK);
+        builder.spawn_scoped(scope, translate).map(|thread| thread.join())
+    });
+    let program = match compiled {
+        Ok(Ok(result)) => result.map_err(|error| describe(source, lang, &error))?,
+        _ => {
+            let reason = "the script could not be compiled".to_string();
+            return Err(plain_error(source, lang, "compile error", types::ILLEGAL_STATE, Some(reason)));
+        }
+    };
+    let program = Arc::new(program);
+    Ok(Script { inner: Arc::new(Compiled { source: source.to_string(), lang, context, program }) })
+}
+
+fn plain_error(
+    source: &str,
+    lang: Lang,
+    reason: &str,
+    class: types::ClassId,
+    message: Option<String>,
+) -> Box<ScriptError> {
+    Box::new(ScriptError {
+        kind: "script_exception",
+        reason: reason.to_string(),
+        script_stack: Vec::new(),
+        script: source.to_string(),
+        lang: lang.name(),
+        position: None,
+        cause: Cause { kind: exception_name(class.name()), reason: message, cause: None },
+        explained: None,
+    })
+}
+
+fn describe(source: &str, lang: Lang, error: &CompileError) -> Box<ScriptError> {
+    let mut described = plain_error(source, lang, "compile error", error.class, error.message.clone());
+    described.cause.cause = error.inner.map(|kind| {
+        Box::new(Cause { kind: kind.to_string(), reason: error.inner_message.clone(), cause: None })
+    });
+    if let Some(pos) = error.pos {
+        if lang == Lang::Expression {
+            described.script_stack = vec![source.to_string(), pointer(pos as usize)];
+            return described;
+        }
+        let (position, stack) = Excerpts { source, statements: &[] }.around(pos);
+        described.position = Some(position);
+        described.script_stack = stack;
+    }
+    described
+}
+
+impl Script {
+    pub fn source(&self) -> &str {
+        &self.inner.source
+    }
+
+    pub fn lang(&self) -> Lang {
+        self.inner.lang
+    }
+
+    pub fn context(&self) -> Context {
+        self.inner.context
+    }
+
+    /// What the script reads, so that the host need not prepare the rest.
+    pub fn uses(&self) -> Uses {
+        self.inner.program.uses
+    }
+
+    /// The fields it names by constants.
+    pub fn fields(&self) -> impl Iterator<Item = &str> {
+        self.inner.program.fields.iter().map(|(name, _)| &**name)
+    }
+
+    /// Something to run the script in, with its parameters: a JSON object or
+    /// null. Every thread needs its own.
+    pub fn env<'h>(&self, params: &Json) -> Env<'h> {
+        Env::new(self.clone(), params)
+    }
+}
+
+/// Everything one thread needs to run a script again and again.
+pub struct Env<'h> {
+    script: Script,
+    vm: Vm<'h>,
+    limits: Limits,
+    owner: u32,
+    /// Memory in use on this thread before anything of the script was.
+    baseline: usize,
+    state: Option<State>,
+}
+
+/// The `state` of a scripted aggregation, which its scripts share.
+#[derive(Clone)]
+pub struct State(Rc<Kept>);
+
+struct Kept {
+    value: RefCell<Value>,
+    owner: u32,
+    baseline: usize,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        let kept = Kept {
+            baseline: meter::live(),
+            value: RefCell::new(Value::Map(Map::new(MapKind::Hash))),
+            owner: cycles::new_owner(),
+        };
+        cycles::keep(kept.owner, kept.value.borrow().clone());
+        State(Rc::new(kept))
+    }
+}
+
+impl State {
+    pub fn to_json(&self) -> Json {
+        json::to_json(&self.0.value.borrow()).unwrap_or_default()
+    }
+}
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        cycles::disown(self.owner);
+    }
+}
+
+/// Numbers a similarity script computes a score from.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Statistics {
+    pub weight: f64,
+    pub boost: f32,
+    pub doc_count: i64,
+    pub sum_doc_freq: i64,
+    pub sum_total_term_freq: i64,
+    pub doc_freq: i64,
+    pub total_term_freq: i64,
+    pub length: i32,
+    pub freq: f32,
+}
+
+/// Summary of a number over the terms of a query, for `_termStats`.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Summary {
+    pub min: f64,
+    pub max: f64,
+    pub sum: f64,
+    pub count: i64,
+}
+
+/// What `_termStats` tells about the terms of the query in a document.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct TermStats {
+    pub unique_terms: i32,
+    pub matched_terms: i32,
+    pub doc_freq: Summary,
+    pub total_term_freq: Summary,
+    pub term_freq: Summary,
+    pub term_positions: Summary,
+}
+
+impl<'h> Env<'h> {
+    fn new(script: Script, params: &Json) -> Env<'h> {
+        let baseline = meter::live();
+        let owner = cycles::new_owner();
+        let _owned = cycles::own(owner);
+        let program = &script.inner.program;
+        let map = match json::from_json(params, MapKind::Hash) {
+            Value::Map(map) => map,
+            _ => Map::new(MapKind::Hash),
+        };
+        let constants = program.params.iter().map(|name| map.get_str(name).unwrap_or_default()).collect();
+        let globals =
+            Globals { constants, params: Value::Map(map), doc: Value::obj(Lookup), ..Globals::default() };
+        let vm = Vm::new(program.clone(), globals);
+        Env { vm, limits: Limits::default(), owner, baseline, state: None, script }
+    }
+
+    pub fn with_limits(mut self, limits: Limits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    /// Stops runs soon after the flag is set.
+    pub fn cancelled_by(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.vm.cancel = Some(flag);
+        self
+    }
+
+    pub fn script(&self) -> &Script {
+        &self.script
+    }
+
+    /// Names the runtime field the script is for, for its errors.
+    pub fn name_field(&mut self, name: &str) {
+        self.vm.globals.field = name.into();
+    }
+
+    // What the script sees.
+
+    /// Gives access to the documents of a segment.
+    pub fn bind(&mut self, host: &'h dyn Host) {
+        self.vm.docs.bind(host);
+    }
+
+    pub fn set_doc(&mut self, doc: u32) {
+        self.vm.docs.turn_to(doc);
+    }
+
+    /// `_score`
+    pub fn set_score(&mut self, score: f64) {
+        self.vm.globals.score = score;
+    }
+
+    /// `_value` of an aggregation.
+    pub fn set_value(&mut self, value: &Json) {
+        self.set(Global::Value, |_| json::from_json(value, MapKind::Hash));
+    }
+
+    /// `ctx`, from the text of a JSON object.
+    pub fn set_ctx(&mut self, ctx: &str) -> Result<(), Box<ScriptError>> {
+        let _owned = cycles::own(self.owner);
+        let kind = match self.script.context() {
+            Context::ProcessorConditional => MapKind::Frozen,
+            _ => MapKind::Linked,
+        };
+        let ctx = json::read(ctx, kind).map_err(|why| {
+            plain_error(
+                self.script.source(),
+                self.script.lang(),
+                "runtime error",
+                types::ILLEGAL_ARGUMENT,
+                Some(why),
+            )
+        })?;
+        self.vm.globals.subject = crate::ctx::prepare(self.script.context(), ctx);
+        Ok(())
+    }
+
+    /// What the script made of `ctx`, as the text of a JSON object.
+    pub fn ctx(&mut self) -> Result<String, Box<ScriptError>> {
+        self.guarded(|vm| json::write(&vm.globals.subject.clone()))
+    }
+
+    /// `state` of a scripted aggregation.
+    pub fn set_state(&mut self, state: &State) {
+        self.vm.globals.subject = state.0.value.borrow().clone();
+        self.baseline = state.0.baseline;
+        self.state = Some(state.clone());
+    }
+
+    /// `states`: what each shard returned.
+    pub fn set_states(&mut self, states: &[Json]) {
+        self.set(Global::Subject, |_| {
+            Value::list(states.iter().map(|state| json::from_json(state, MapKind::Hash)).collect())
+        });
+    }
+
+    /// `values` of a moving function.
+    pub fn set_window(&mut self, values: &[f64]) {
+        self.set(Global::Second, |_| {
+            Value::array(types::ty::DOUBLE, values.iter().map(|v| Value::Double(*v)).collect())
+        });
+    }
+
+    /// `query`, `field`, `term`, `doc` and `weight` of a similarity.
+    pub fn set_statistics(&mut self, s: &Statistics) {
+        let long = Value::Long;
+        let globals = &mut self.vm.globals;
+        globals.second = Value::Double(s.weight);
+        globals.similarity = [
+            Record::value(types::SIMILARITY_QUERY, vec![Value::Float(s.boost)]),
+            Record::value(
+                types::SIMILARITY_FIELD,
+                vec![long(s.doc_count), long(s.sum_doc_freq), long(s.sum_total_term_freq)],
+            ),
+            Record::value(types::SIMILARITY_TERM, vec![long(s.doc_freq), long(s.total_term_freq)]),
+            Record::value(types::SIMILARITY_DOC, vec![Value::Int(s.length), Value::Float(s.freq)]),
+        ];
+    }
+
+    /// `_termStats`
+    pub fn set_term_stats(&mut self, stats: &TermStats) {
+        let summary = |s: &Summary| {
+            let average = if s.count == 0 { 0.0 } else { s.sum / s.count as f64 };
+            let numbers = [s.min, s.max, average, s.sum].map(Value::Double);
+            Record::value(types::STATS_SUMMARY, numbers.into_iter().chain([Value::Long(s.count)]).collect())
+        };
+        self.vm.globals.term_stats = Record::value(
+            types::TERM_STATS,
+            vec![
+                Value::Int(stats.unique_terms),
+                Value::Int(stats.matched_terms),
+                summary(&stats.doc_freq),
+                summary(&stats.total_term_freq),
+                summary(&stats.term_freq),
+                summary(&stats.term_positions),
+            ],
+        );
+    }
+
+    /// `interval` of an intervals query.
+    pub fn set_interval(&mut self, start: i32, end: i32, gaps: i32) {
+        let numbers = [start, end, gaps].map(Value::Int).to_vec();
+        self.vm.globals.subject = Record::value(types::INTERVAL, numbers);
+    }
+
+    /// `token` of an analysis predicate.
+    pub fn set_token(&mut self, token: &Token) {
+        let ints = [
+            token.position,
+            token.position_increment,
+            token.position_length,
+            token.start_offset,
+            token.end_offset,
+        ];
+        let mut values = vec![Value::str(token.term), Value::str(token.kind), Value::Bool(token.keyword)];
+        values.extend(ints.map(Value::Int));
+        self.vm.globals.subject = Record::value(types::TOKEN, values);
+    }
+
+    fn set(&mut self, global: Global, make: impl FnOnce(&mut Vm<'h>) -> Value) {
+        let _owned = cycles::own(self.owner);
+        let value = make(&mut self.vm);
+        self.vm.globals.set(global, value);
+    }
+
+    // Running.
+
+    /// Looks up the names of an expression, whose errors Elasticsearch
+    /// reports before it reads a document. For other scripts there is nothing
+    /// to do. Call this after `bind`.
+    pub fn link(&mut self) -> Result<(), Box<ScriptError>> {
+        self.guarded(|vm| {
+            let program = vm.program.clone();
+            program.formula.as_ref().map_or(Ok(()), |formula| formula.link(vm))
+        })
+    }
+
+    /// Runs the script for a number, as for scores and sorting.
+    pub fn run_double(&mut self) -> Result<f64, Box<ScriptError>> {
+        self.guarded(|vm| vm.main().map(|v| v.to_f64()))
+    }
+
+    /// Runs the script for a yes or no.
+    pub fn run_bool(&mut self) -> Result<bool, Box<ScriptError>> {
+        self.guarded(|vm| vm.main().map(|v| v.truth()))
+    }
+
+    /// Runs the script for its result as JSON.
+    pub fn run(&mut self) -> Result<Json, Box<ScriptError>> {
+        self.guarded(|vm| {
+            let result = vm.main()?;
+            json::to_json(&result)
+        })
+    }
+
+    /// Runs the script for its result as text, as `Objects.toString` gives it.
+    pub fn run_text(&mut self) -> Result<Option<String>, Box<ScriptError>> {
+        self.guarded(|vm| match vm.main()? {
+            Value::Null => Ok(None),
+            result => result.to_text().map(Some),
+        })
+    }
+
+    /// Runs the script of a runtime field and collects what it emits. Numbers
+    /// and strings are in the order they came in, not yet sorted.
+    pub fn run_field(&mut self, out: &mut Values) -> Result<(), Box<ScriptError>> {
+        out.clear();
+        let context = self.script.context();
+        self.guarded(|vm| {
+            vm.main()?;
+            std::mem::take(&mut vm.globals.emitted)
+                .iter()
+                .for_each(|value| crate::api::doc::collect(value, out));
+            if context == Context::BooleanField {
+                out.sort_longs();
+            }
+            Ok(())
+        })
+    }
+
+    /// Runs the script of a composite runtime field: each name with its values.
+    pub fn run_composite(&mut self) -> Result<Vec<(String, Vec<Json>)>, Box<ScriptError>> {
+        self.guarded(|vm| {
+            vm.main()?;
+            crate::api::doc::composite(std::mem::take(&mut vm.globals.emitted))
+        })
+    }
+
+    /// Runs something within the limits, and turns what goes wrong into the
+    /// error callers see.
+    fn guarded<T>(&mut self, run: impl FnOnce(&mut Vm<'h>) -> Ran<T>) -> Result<T, Box<ScriptError>> {
+        let _owned = cycles::own(self.owner);
+        let since = cycles::tracked();
+        let _limits = meter::enter(&self.limits, self.baseline);
+        self.vm.globals.emitted.clear();
+        let result = run(&mut self.vm).and_then(|done| meter::check(None).map(|()| done));
+        self.vm.leave();
+        if let Some(state) = &self.state {
+            state.0.value.replace(self.vm.globals.subject.clone());
+            cycles::keep(state.0.owner, self.vm.globals.subject.clone());
+        }
+        if cycles::tracked() > since {
+            let roots: Vec<&Value> = self.vm.globals.roots().collect();
+            cycles::collect(since, &roots);
+        }
+        result.map_err(|thrown| self.explain(&thrown))
+    }
+
+    #[cold]
+    fn explain(&self, thrown: &Exception) -> Box<ScriptError> {
+        let program = &self.script.inner.program;
+        let (source, lang) = (self.script.source(), self.script.lang());
+        let mut error = plain_error(source, lang, "runtime error", thrown.class, None);
+        error.cause = thrown.into();
+        error.explained = thrown.explained.clone();
+        if lang == Lang::Expression {
+            error.reason = "link error".to_string();
+            if let Some(name) = error.explained.take() {
+                error.script_stack = vec![name.text, pointer(thrown.pos.unwrap_or(0) as usize)];
+            }
+            return error;
+        }
+        match thrown.pos.filter(|pos| *pos != NOWHERE) {
+            Some(pos) => {
+                let (position, stack) = Excerpts { source, statements: &program.statements }.statement(pos);
+                error.position = Some(position);
+                error.script_stack = stack;
+            }
+            None => error.script_stack = vec!["<<< unknown portion of script >>>".to_string()],
+        }
+        error
+    }
+}
+
+impl Drop for Env<'_> {
+    fn drop(&mut self) {
+        self.vm.globals = Globals::default();
+        self.state = None;
+        cycles::disown(self.owner);
+    }
+}
+
+/// A token of an analysis chain, for predicates on tokens.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Token<'a> {
+    pub term: &'a str,
+    pub kind: &'a str,
+    pub keyword: bool,
+    pub position: i32,
+    pub position_increment: i32,
+    pub position_length: i32,
+    pub start_offset: i32,
+    pub end_offset: i32,
+}

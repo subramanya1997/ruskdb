@@ -1,0 +1,22 @@
+[package]
+name = "ruskdb-script"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+base64 = "0.22"
+jiff.workspace = true
+md-5 = "0.11"
+num-bigint = "0.4"
+num-traits = "0.2"
+regex = "1"
+serde.workspace = true
+# Without this, reading a number and writing it again may change its last digit.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+sha1 = "0.10"
+sha2.workspace = true
+
+[lints]
+workspace = true

@@ -775,9 +775,13 @@ async fn statistics_count_what_was_done() {
     assert!(all(&stats).get("docs").is_none());
     assert_eq!(api.get("/_stats?level=cluster").await.get("indices"), None);
     assert!(api.get("/_stats/docs?human").await["_all"]["total"]["docs"]["total_size"].is_string());
-    for bad in
-        ["/_stats/colour", "/_stats/_all,docs", "/_stats/merge", "/_stats?level=x", "/_stats/docs?groups=x"]
-    {
+    for bad in [
+        "/_stats/colour",
+        "/_stats/_all,docs",
+        "/_stats/sparse_vector",
+        "/_stats?level=x",
+        "/_stats/docs?groups=x",
+    ] {
         assert_eq!(api.refused("GET", bad, Value::Null).await.1, "illegal_argument_exception", "{bad}");
     }
 
@@ -1319,8 +1323,8 @@ async fn requests_are_told_what_is_out_of_date() {
     let told = api.warnings("PUT", "/_index_template/t", index_template, &[]).await;
     assert!(told.len() == 2 && told[0].starts_with("Index [.y*]"), "{told:?}");
     assert_eq!(told[1], doubled("template [t]"));
-    api.ok("PUT", "/i", json!({ "aliases": { "w": {} } })).await;
-    assert_eq!(api.warnings("PUT", "/i/_mapping", twice, &[]).await, [doubled("index [i]")]);
+    api.ok("PUT", "/i-1", json!({ "aliases": { "w": {} } })).await;
+    assert_eq!(api.warnings("PUT", "/i-1/_mapping", twice, &[]).await, [doubled("index [i-1]")]);
     for path in ["/_component_template/c", "/_index_template", "/_template/*"] {
         assert!(api.warnings("GET", path, Value::Null, &[]).await.is_empty(), "{path}");
         let told = api.warnings("GET", &format!("{path}?local=true"), Value::Null, &[]).await;

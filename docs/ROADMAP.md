@@ -175,6 +175,8 @@ Goal: filtered approximate nearest-neighbour search with a cold query in single-
 - [x] Index settings that change, blocks, open and close
 - [x] `_stats`, `_segments`, `_recovery`, `_cat`, `_cluster`, `_nodes`
 - [x] `_rollover`, `_clone`, `_shrink`, `_split`
+- [x] `ruskdb-script`: Painless, Lucene expressions and Mustache templates, compared with a real server
+- [ ] Scripts where Elasticsearch takes them: `_update`, stored scripts, queries, script fields and sorts, aggregations, runtime fields, ingest pipelines, search templates
 - [ ] Data streams, index lifecycles
 - [x] Run Elasticsearch's own REST test suite (`scripts/es-conformance.py`)
 - [x] Get, delete and update by id
