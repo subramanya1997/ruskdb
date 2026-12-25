@@ -475,6 +475,34 @@ async fn profiles_tell_what_each_aggregation_did() {
     assert_eq!(counted[0]["breakdown"]["collect_count"], 0);
     let walked = profile(json!({ "range": { "count": { "gt": 5 } } }), tags).await;
     assert_eq!(walked[0]["breakdown"]["collect_count"], 2);
+
+    // Measuring changes no answer, whether words are only counted, as in the
+    // one split, or have to be compared with those of another.
+    let distinct = json!({ "tags": { "cardinality": { "field": "tag" } } });
+    for splits in 1..=2 {
+        let mut body = json!({ "size": 0, "aggs": distinct });
+        let plain = cluster.search("measured", body.clone()).await.unwrap().aggregations;
+        body["profile"] = true.into();
+        assert_eq!(cluster.search("measured", body).await.unwrap().aggregations, plain);
+        let steps = &profile(json!({ "match_all": {} }), distinct.clone()).await[0]["breakdown"];
+        assert_eq!(
+            (&steps["initialize_count"], &steps["post_collection_count"]),
+            (&json!(1), &json!(splits))
+        );
+        assert!(steps["initialize"].as_u64() > Some(0) && steps["post_collection"].as_u64() > Some(0));
+        if splits == 1 {
+            let docs = ["red red, blue", "red"].map(|note| json!({ "tag": "b", "note": note }));
+            cluster.ingest_docs("measured", &docs).await.unwrap();
+        }
+    }
+    let notes = json!({ "notes": { "significant_text": { "field": "note" } } });
+    let read = profile(json!({ "exists": { "field": "note" } }), notes).await[0]["debug"].take();
+    assert_eq!(read["collection_strategy"], "analyze note from _source");
+    for (what, count) in [("extract", 2), ("collect_analyzed", 3)] {
+        assert_eq!(read[format!("{what}_count")], count, "{read}");
+        assert!(read[format!("{what}_ns")].as_u64() > Some(0), "{read}");
+    }
+    assert_eq!((&read["values_fetched"], &read["chars_fetched"]), (&json!(2), &json!(16)));
 }
 
 #[tokio::test(flavor = "multi_thread")]

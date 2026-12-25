@@ -301,12 +301,10 @@ impl Job<'_> {
         let aggs = match self.aggs {
             Some(aggs) => {
                 let (number, filter) = (self.number as u64, self.filter);
-                let binding = aggs::Binding { index, number, ctx, filter, occasion: self.beside };
-                let mut bound = aggs.bind(&binding, self.only_index)?;
-                if self.request.profile {
-                    bound.measure();
-                }
-                Some(Arc::new(bound))
+                let meters = self.request.profile.then(|| aggs.meters());
+                let (occasion, meters) = (self.beside, meters.as_ref());
+                let binding = aggs::Binding { index, number, ctx, filter, occasion, meters };
+                Some(Arc::new(aggs.bind(&binding, self.only_index)?))
             }
             None => None,
         };

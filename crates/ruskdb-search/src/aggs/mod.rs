@@ -114,6 +114,11 @@ impl Request {
         }
     }
 
+    /// To have every aggregation measured in an index.
+    pub fn meters(&self) -> Arc<Meters> {
+        Meters::new(self.count)
+    }
+
     /// Looks up the fields in an index, `only_index` if it is the only one.
     pub fn bind(self: &Arc<Self>, binding: &Binding<'_>, only_index: bool) -> Result<Bound> {
         let aggs = self.level.bind(binding)?;
@@ -136,7 +141,7 @@ impl Request {
             everything,
             shapes,
             only_index,
-            meters: None,
+            meters: binding.meters.cloned(),
             has_doc_counts,
         })
     }
@@ -212,11 +217,6 @@ impl Request {
 impl Bound {
     pub fn needs_scores(&self) -> bool {
         tree::any_needs_scores(&self.aggs)
-    }
-
-    /// Has every aggregation measured from here on.
-    pub fn measure(&mut self) {
-        self.meters = Some(Meters::new(self.request.count));
     }
 
     /// The order of the documents an aggregation returns.

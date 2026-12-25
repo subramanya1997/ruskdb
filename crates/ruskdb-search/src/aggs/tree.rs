@@ -345,12 +345,18 @@ impl Level {
         self.aggs
             .iter()
             .map(|agg| {
-                Ok(BoundAgg {
-                    number: agg.number,
-                    global: agg.what.is_global(),
-                    what: agg.what.bind(binding, agg)?,
-                    subs: agg.subs.bind(binding)?,
-                })
+                let bind = || {
+                    Ok(BoundAgg {
+                        number: agg.number,
+                        global: agg.what.is_global(),
+                        what: agg.what.bind(binding, agg)?,
+                        subs: agg.subs.bind(binding)?,
+                    })
+                };
+                match binding.meters {
+                    Some(meters) => meters.binding(agg.number, bind),
+                    None => bind(),
+                }
             })
             .collect()
     }

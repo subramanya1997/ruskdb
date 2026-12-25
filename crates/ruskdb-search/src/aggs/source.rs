@@ -15,6 +15,7 @@ use super::bucket::histogram::Limits;
 use super::bucket::range::Range;
 use super::column::{Column, Filler};
 use super::decimal::Decimal;
+use super::meter::Meters;
 use super::options::{Options, no_number, not_yet, refused};
 use super::value::{Format, Held};
 use crate::query::Occasion;
@@ -30,6 +31,8 @@ pub(crate) struct Binding<'a> {
     /// What documents have to match to be there at all.
     pub filter: Option<&'a Value>,
     pub occasion: &'a Occasion,
+    /// If the time is to be measured.
+    pub meters: Option<&'a Arc<Meters>>,
 }
 
 /// The kinds of fields an aggregation takes.
