@@ -2,12 +2,15 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use ruskdb_common::Result;
 use serde_json::{Value, json};
 use tantivy::query::{EnableScoring, Query};
+use tantivy::schema::Schema;
 use tantivy::{DocSet, SegmentReader};
 
+use crate::describe::{Described, describe};
 use crate::leaf::{SplitStats, err};
 use crate::query::QueryBuilder;
 use crate::request::{Rescore, ScoreMode};
@@ -52,6 +55,11 @@ pub(crate) fn passes(
 }
 
 impl Pass {
+    /// Its query in words, and how many hits it looks at.
+    pub fn described(&self, schema: &Schema) -> (Described, usize) {
+        (describe(&*self.query, schema), self.window)
+    }
+
     fn score_of(&self, split: &SplitStats, segment: &SegmentReader, doc: u32) -> Result<Option<f32>> {
         let scoring = EnableScoring::enabled_from_statistics_provider(split, split.searcher());
         let weight = self.query.weight(scoring).map_err(err)?;
@@ -74,13 +82,16 @@ impl Pass {
 }
 
 /// Runs the passes over `hits`, the best first, each given with the split it
-/// is in, and puts them in their new order.
+/// is in, and puts them in their new order. Tells how long each pass took:
+/// scoring, and all of it.
 pub(crate) fn rescore<'a>(
     passes: &[Pass],
     hits: &mut [(usize, Candidate)],
     split: impl Fn(usize) -> &'a SplitStats,
-) -> Result<()> {
+) -> Result<Vec<(Duration, Duration)>> {
+    let mut times = Vec::with_capacity(passes.len());
     for pass in passes {
+        let started = Instant::now();
         // Scorers only move forward, so documents are taken in their order.
         let window = pass.window.min(hits.len());
         let mut order: Vec<usize> = (0..window).collect();
@@ -110,14 +121,16 @@ pub(crate) fn rescore<'a>(
             hit.score = Some(pass.combine(hit.score.unwrap_or(0.0), second));
             hit.rescored.push(true);
         }
+        let scoring = started.elapsed();
         // Those past the window are treated like those that do not match.
         for (_, hit) in &mut hits[window..] {
             hit.score = Some(hit.score.unwrap_or(0.0) * pass.query_weight);
             hit.rescored.push(false);
         }
         hits.sort_by(|(_, a), (_, b)| b.score.unwrap_or(0.0).total_cmp(&a.score.unwrap_or(0.0)));
+        times.push((scoring, started.elapsed()));
     }
-    Ok(())
+    Ok(times)
 }
 
 /// Adds the passes to the explanation of the first score of a hit.
