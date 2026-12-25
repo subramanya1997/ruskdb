@@ -1065,6 +1065,38 @@ in a sort, where Elasticsearch leaves it out for a single place in metres; a
 nothing; and a clause with two fields is refused rather than using the last.
 A `geo_grid` query with `geohex` is refused.
 
+### Retrievers
+
+A `retriever` says what finds documents, and may be made of others. `standard`
+and `knn` find them; on their own they are another way to write the `query`,
+`knn`, `sort` and so on of a search, and that is what they are turned into
+before anything else happens. `rescorer`, `diversify` and `pinned` work on
+what one other retriever has found, so together they form a chain:
+
+1. The search at its beginning runs in all indexes and returns the best
+   documents, as many as the next part wants to look at. Filters of later
+   parts are filters of this search.
+2. Each part makes another list of the list before it. `rescorer` is a search
+   with that list in the place of its query. `diversify` reads the vectors of
+   the documents and picks one after the other, each as unlike those before it
+   as `lambda` wants (maximal marginal relevance); it compares 128 MB of
+   vectors at most. `pinned` looks its documents up by id and puts them first.
+3. The last list is what the search that was asked for then runs on: hits,
+   pages, groups, `post_filter`, `highlight` and all that is fetched. Only the
+   splits that the documents are in are looked at.
+
+The total and the aggregations are about everything the first search matches,
+and the pinned documents, not only about the list; of a `knn` retriever that
+is the documents it has found. A search that wants aggregations, or a total
+that `post_filter`, a slice or pinned documents change, therefore counts in a
+search of its own. With a `min_score` above zero only the list counts.
+
+Elasticsearch fills pages up with documents that were never ranked, with a
+score of zero, once a `post_filter`, groups or a slice leave fewer than wanted.
+That does not happen here. Parts it needs a licence for (`rrf`, `linear`,
+`rule`, `text_similarity_reranker`) are answered like by a cluster without
+one, and options it accepts and does nothing about are refused.
+
 ## Performance levers
 
 What makes queries fast, in rough order of payoff:

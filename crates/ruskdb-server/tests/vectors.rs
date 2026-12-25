@@ -12,6 +12,8 @@ use tower::ServiceExt;
 
 #[path = "vectors/features.rs"]
 mod features;
+#[path = "vectors/retrievers.rs"]
+mod retrievers;
 
 const DIMS: usize = 6;
 

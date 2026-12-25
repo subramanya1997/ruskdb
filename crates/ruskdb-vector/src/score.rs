@@ -139,6 +139,12 @@ pub(crate) fn of_byte_product(product: f32, dims: usize) -> f32 {
     0.5 + product / (dims as f32 * 32768.0)
 }
 
+/// How similar two vectors of the same length are by their product, as
+/// [`Similarity::MaxInnerProduct`] has it.
+pub fn product_score(a: &[f32], b: &[f32]) -> f32 {
+    of_product(kernel::dot(a, b))
+}
+
 /// Scores have to be positive, and to grow with the product.
 pub(crate) fn of_product(product: f32) -> f32 {
     if product < 0.0 { 1.0 / (1.0 - product) } else { product + 1.0 }

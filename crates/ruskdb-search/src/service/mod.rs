@@ -11,6 +11,7 @@ mod lookups;
 mod maintenance;
 mod nearest;
 mod possible;
+mod retrievers;
 mod snapshot;
 mod suggestions;
 mod validate;
@@ -768,6 +769,7 @@ impl SearchService {
     ) -> Result<SearchResponse> {
         request.validate()?;
         let scope = scope.into();
+        let request = &*request.unwrapped();
         let boosted = self.boosted(scope.expand, request).await?;
         let request = boosted.as_ref().unwrap_or(request);
         if let Some(pit) = &request.point_in_time {

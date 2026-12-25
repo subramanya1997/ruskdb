@@ -4,8 +4,10 @@ mod options;
 pub(crate) mod order;
 mod params;
 pub(crate) mod parse;
+mod retriever;
 mod sort;
 
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -21,6 +23,8 @@ pub use options::{
 pub use order::{read, read_template};
 pub use params::Params;
 pub use parse::time_value;
+pub use retriever::Retriever;
+pub(crate) use retriever::{Action, Diversify, Pin, Step, window};
 pub use ruskdb_common::SourceFilter;
 pub use sort::{Missing, Mode, NumericType, ScriptKind, SortDistance, SortKey, SortScript};
 
@@ -80,6 +84,12 @@ pub struct SearchRequest {
     pub query: Option<Value>,
     /// What is nearest to vectors, added to what the query finds.
     pub knn: Vec<Knn>,
+    /// What finds documents instead of `query`, `knn` and what else goes with
+    /// those.
+    pub retriever: Option<Arc<Retriever>>,
+    /// The query by which another search has found what `knn` knows already:
+    /// its words are marked, and its scores explained.
+    pub found_by: Option<Value>,
     /// What a `knn` clause goes by that does not say how many documents it
     /// wants, if that is not `size`.
     pub nearest: Option<usize>,
@@ -163,6 +173,8 @@ impl Default for SearchRequest {
         Self {
             query: None,
             knn: Vec::new(),
+            retriever: None,
+            found_by: None,
             nearest: None,
             from: 0,
             size: DEFAULT_SIZE,
@@ -219,6 +231,11 @@ impl SearchRequest {
             Value::Object(body) => {
                 for (key, value) in body {
                     request.read(key, value)?;
+                }
+                if !body.contains_key("size")
+                    && let Some(size) = request.retriever.as_ref().and_then(|retriever| retriever.size())
+                {
+                    request.size = size;
                 }
                 let size = request.size;
                 request.knn.iter_mut().try_for_each(|knn| knn.settle(size))?;
@@ -282,7 +299,9 @@ impl SearchRequest {
                 self.runtime_mappings = Some(Arc::new(fields.clone())).filter(|fields| !fields.is_empty());
             }
             ("script_fields", Value::Object(fields)) => self.script_fields = options::script_fields(fields)?,
-            ("ext" | "retriever" | "rank", Value::Object(_)) => {
+            ("retriever", _) => self.retriever = Some(Arc::new(Retriever::from_json(value)?)),
+            ("rank", Value::Object(kinds)) if kinds.contains_key("rrf") => return Err(unlicensed(RRF)),
+            ("ext" | "rank", Value::Object(_)) => {
                 return Err(Error::invalid(format!("[{key}] is not supported yet")));
             }
             _ => return Err(unknown_key(key, value)),
@@ -312,12 +331,20 @@ impl SearchRequest {
 
     /// Checks what no option can tell on its own.
     pub fn validate(&self) -> Result<()> {
-        let mut wrong: Vec<&str> = Vec::new();
+        let mut wrong: Vec<Cow<'_, str>> = Vec::new();
+        if let Some(retriever) = &self.retriever {
+            retriever.check(self, &mut wrong);
+        }
+        self.unwrapped().check(&mut wrong);
+        invalid(&wrong)
+    }
+
+    fn check(&self, wrong: &mut Vec<Cow<'_, str>>) {
         if self.search_after.is_some() && self.from > 0 {
-            wrong.push("[from] parameter must be set to 0 when [search_after] is used");
+            wrong.push("[from] parameter must be set to 0 when [search_after] is used".into());
         }
         if self.stored_fields == Some(StoredFields::None) && self.source_asked && self.include_source {
-            wrong.push("[stored_fields] cannot be disabled if [_source] is requested");
+            wrong.push("[stored_fields] cannot be disabled if [_source] is requested".into());
         }
         if self.scroll.is_some() {
             let tracks = matches!(self.track_total, TrackTotal::Exact | TrackTotal::Enough);
@@ -331,18 +358,17 @@ impl SearchRequest {
                 (self.cacheable, "[request_cache] cannot be used in a scroll context"),
                 (self.point_in_time.is_some(), "using [point in time] is not allowed in a scroll context"),
             ];
-            wrong.extend(not_allowed.iter().filter(|(found, _)| *found).map(|(_, why)| *why));
+            wrong.extend(not_allowed.into_iter().filter(|(found, _)| *found).map(|(_, why)| why.into()));
         }
         if self.slice.is_some() && self.point_in_time.is_none() && self.scroll.is_none() {
-            wrong.push("[slice] can only be used with [scroll] or [point-in-time] requests");
+            wrong.push("[slice] can only be used with [scroll] or [point-in-time] requests".into());
         }
-        invalid(&wrong)
     }
 
     /// True when the query matches every document.
     pub fn is_match_all(&self) -> bool {
         match &self.query {
-            _ if !self.knn.is_empty() => false,
+            _ if !self.knn.is_empty() || self.retriever.is_some() => false,
             None => true,
             Some(q) => q.as_object().is_some_and(|o| {
                 o.len() == 1
@@ -381,6 +407,15 @@ impl SearchRequest {
     pub(crate) fn only_suggests(&self) -> bool {
         self.suggest.is_some() && self.query.is_none() && self.knn.is_empty() && self.aggs.is_none()
     }
+}
+
+/// What the licences are called that Elasticsearch asks for.
+const RRF: &str = "Reciprocal Rank Fusion (RRF)";
+
+/// The answer of a cluster without the licence for something.
+fn unlicensed(feature: &str) -> Error {
+    let reason = format!("current license is non-compliant for [{feature}]");
+    Problem::new(403, "security_exception", reason).with("license.expired.feature", feature).into()
 }
 
 /// An error that lists everything that is wrong, if anything is.

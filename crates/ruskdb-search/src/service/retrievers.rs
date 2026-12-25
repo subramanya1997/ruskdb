@@ -1,0 +1,540 @@
+//! Searching with a retriever that has parts.
+//!
+//! What finds documents to begin with is a search of its own, and so is each
+//! part that scores them once more. What they come to is a list of documents
+//! with scores, and the search that was asked for then runs like any other,
+//! with that list in the place of its query. The total and the aggregations
+//! are not about the list but about everything the first search has found.
+
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
+
+use futures::{StreamExt, TryStreamExt};
+use ruskdb_common::{Error, FailedShard, Problem, Result};
+use ruskdb_split::SegmentVectors;
+use ruskdb_vector::Numbers;
+use serde_json::{Value, json};
+use tantivy::DocAddress;
+
+use super::everywhere::Everywhere;
+use super::failures;
+use super::finish::{All, limit_total};
+use super::gather::place_of;
+use super::{Moment, OpenSplit, Part, SearchService, join_err};
+use crate::aggs;
+use crate::knn::{Knn, Known, Nearest, VectorReader, Vectors, choose};
+use crate::query::mishap::{Abandoned, Mishap};
+use crate::request::{Action, Diversify, Pin, Retriever, SearchRequest, Step, TrackTotal, window};
+use crate::response::SearchResponse;
+use crate::top;
+use crate::turn::{self, Pace};
+
+/// Bytes of vectors that are compared with each other.
+const MAX_COMPARED: usize = 128 << 20;
+/// Numbers that are multiplied to compare them, which takes some seconds.
+const MAX_PRODUCTS: usize = 16 << 30;
+/// Documents whose vectors are read one after another, where each may take a
+/// request to the bucket.
+const READ_TOGETHER: usize = 16;
+/// Documents that may be pinned, in all indexes together.
+const MAX_FOUND: usize = 10_000;
+
+/// A document and the score it has so far.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Place {
+    part: usize,
+    split: usize,
+    doc: DocAddress,
+    score: f32,
+}
+
+impl Place {
+    /// The document it is, whatever its score.
+    fn address(&self) -> (usize, usize, DocAddress) {
+        (self.part, self.split, self.doc)
+    }
+}
+
+/// What a search comes to that is a part of another.
+#[derive(Default)]
+struct Found {
+    /// The best first.
+    best: Vec<Place>,
+    total: u64,
+    capped: bool,
+}
+
+/// A search with a retriever, as far as it has come.
+struct Course<'a> {
+    service: &'a SearchService,
+    parts: &'a [Part],
+    request: &'a SearchRequest,
+    moment: Moment<'a>,
+    /// The splits of what has been found, by the numbers of the index and the
+    /// split.
+    open: HashMap<(usize, usize), OpenSplit>,
+    /// What was found by those parts that have a name.
+    named: Vec<(String, Vec<Place>)>,
+    failures: Vec<FailedShard>,
+    timed_out: bool,
+}
+
+impl SearchService {
+    /// Searches with a retriever that has parts.
+    pub(super) async fn retrieve(
+        &self,
+        parts: &[Part],
+        request: &SearchRequest,
+        retriever: &Retriever,
+        aggs: Option<&Arc<aggs::Request>>,
+        moment: Moment<'_>,
+    ) -> Result<SearchResponse> {
+        // Only what has been ranked is there at all, if scores decide.
+        let least = request.min_score.filter(|least| *least > 0.0);
+        let has_pins = retriever.steps.iter().any(|step| matches!(step.action, Action::Pin(_)));
+        let wants_total = request.track_total != TrackTotal::No;
+        let looks_at_all = least.is_none()
+            && (aggs.is_some()
+                || (wants_total && (has_pins || request.post_filter.is_some() || request.slice.is_some())));
+        let counts = wants_total && !looks_at_all && least.is_none();
+
+        let mut course = Course {
+            service: self,
+            parts,
+            request,
+            moment: Moment { after: None, ..moment },
+            open: HashMap::new(),
+            named: Vec::new(),
+            failures: Vec::new(),
+            timed_out: false,
+        };
+        let base = &retriever.base;
+        let by_vector = !base.knn.is_empty();
+        let mut first = SearchRequest {
+            query: base.query.clone(),
+            knn: base.knn.clone(),
+            sort: base.sort.clone(),
+            min_score: base.min_score,
+            collapse: base.collapse.clone(),
+            track_total: if counts && !by_vector { request.track_total } else { TrackTotal::No },
+            ..course.common()
+        };
+        let mut steps = &retriever.steps[..];
+        let Some(next) = steps.first() else {
+            return Err(Error::internal("a retriever without parts has a search of its own"));
+        };
+        first.size = next.action.window();
+        // Both are one search.
+        if let Action::Rescore(passes) = &next.action {
+            first.rescore = passes.clone();
+            steps = &steps[1..];
+        }
+        let nearest = first.size;
+        let mut child = retriever.base_kind();
+        let failed = |error| in_child(next.action.kind(), child, error);
+        let Found { mut best, mut total, capped } = course.search(parts, &first).await.map_err(failed)?;
+        if by_vector {
+            total = best.len() as u64;
+        }
+        course.named.extend(retriever.base_name().map(|name| (name.clone(), best.clone())));
+        if steps.len() < retriever.steps.len() {
+            child = next.action.kind();
+            course.named.extend(next.name.clone().map(|name| (name, best.clone())));
+        }
+        let mut everything = if by_vector { best.clone() } else { Vec::new() };
+        for Step { name, action } in steps {
+            let kind = action.kind();
+            best = match action {
+                Action::Rescore(passes) => {
+                    let again = SearchRequest {
+                        knn: vec![course.known(&best, Vec::new())],
+                        size: window(passes),
+                        rescore: passes.clone(),
+                        ..course.common()
+                    };
+                    let again = course.search(parts, &again).await;
+                    again.map_err(|error| in_child(kind, child, error))?.best
+                }
+                Action::Diversify(diversify) => course.diversified(diversify, child, best).await?,
+                Action::Pin(pin) => {
+                    let pinned = course.pinned(pin).await?;
+                    everything.retain(|place| !pinned.iter().any(|pin| pin.address() == place.address()));
+                    everything.extend(&pinned);
+                    let mut there: HashSet<_> = pinned.iter().map(Place::address).collect();
+                    let mut all = pinned;
+                    all.extend(best.into_iter().filter(|place| there.insert(place.address())));
+                    all.truncate(pin.window);
+                    all
+                }
+            };
+            course.named.extend(name.clone().map(|name| (name, best.clone())));
+            child = kind;
+        }
+
+        let named = std::mem::take(&mut course.named);
+        let ranked = SearchRequest {
+            retriever: None,
+            knn: vec![course.known(&best, named)],
+            found_by: base.query.clone(),
+            nearest: Some(nearest),
+            min_score: least,
+            aggs: request.aggs.clone().filter(|_| least.is_some()),
+            track_total: TrackTotal::Exact,
+            // There is little left to do, and it would be a pity not to show
+            // what has been found in time.
+            timeout: None,
+            ..request.clone()
+        };
+        let all = looks_at_all.then(|| SearchRequest {
+            query: base.query.clone().or_else(|| (!by_vector).then(|| json!({ "match_all": {} }))),
+            knn: if everything.is_empty() && !by_vector {
+                Vec::new()
+            } else {
+                vec![course.known(&everything, Vec::new())]
+            },
+            nearest: Some(nearest),
+            size: 0,
+            min_score: base.min_score,
+            post_filter: request.post_filter.clone(),
+            slice: request.slice.clone(),
+            aggs: request.aggs.clone(),
+            fields: request.fields.clone(),
+            typed_keys: request.typed_keys,
+            track_total: request.track_total,
+            ..course.common()
+        });
+        // Boxed, as these are searches within a search.
+        let moment = course.moment;
+        let about_all = async {
+            match &all {
+                Some(all) => Box::pin(self.search_with(parts, all, aggs, moment)).await.map(Some),
+                None => Ok(None),
+            }
+        };
+        let ranked_aggs = aggs.filter(|_| least.is_some());
+        let ranked = Box::pin(self.search_with(parts, &ranked, ranked_aggs, moment));
+        let (mut response, about_all) = futures::try_join!(ranked, about_all)?;
+        match about_all {
+            Some(all) => {
+                response.total = all.total;
+                response.total_is_lower_bound = all.total_is_lower_bound;
+                response.total_untracked = all.total_untracked;
+                response.aggregations = all.aggregations;
+                response.timed_out |= all.timed_out;
+                response.failures.extend(all.failures);
+            }
+            None => {
+                if least.is_none() {
+                    response.total = total;
+                }
+                response.total_is_lower_bound = false;
+                limit_total(&mut response, request, capped && least.is_none());
+            }
+        }
+        response.timed_out |= course.timed_out;
+        response.failures.append(&mut course.failures);
+        // Each search may have failed for the same index.
+        let mut told: Vec<FailedShard> = Vec::new();
+        for failure in response.failures.drain(..) {
+            if !told.contains(&failure) {
+                told.push(failure);
+            }
+        }
+        response.failures = told;
+        response.took = moment.started.elapsed();
+        Ok(response)
+    }
+}
+
+/// The error of a part that could not do its work because the one before it
+/// has failed in every index. What is wrong with the request says so itself.
+fn in_child(kind: &str, child: &str, error: Error) -> Error {
+    match error {
+        Error::Problem(problem) if problem.kind == "search_phase_execution_exception" => {
+            let reason =
+                format!("[{kind}] search failed - retrievers '[{child}]' returned errors, see [suppressed]");
+            Problem::new(problem.status, "status_exception", reason).with_suppressed(vec![*problem]).into()
+        }
+        other => other,
+    }
+}
+
+impl Course<'_> {
+    /// What all searches have in common that this one is made of.
+    fn common(&self) -> SearchRequest {
+        SearchRequest {
+            track_scores: true,
+            track_total: TrackTotal::No,
+            include_source: false,
+            timeout: self.request.timeout,
+            all_or_nothing: self.request.all_or_nothing,
+            scores_across: self.request.scores_across,
+            total_as_int: self.request.total_as_int,
+            runtime_mappings: self.request.runtime_mappings.clone(),
+            ..SearchRequest::default()
+        }
+    }
+
+    /// Documents that have been found, as something to search by.
+    fn known(&self, best: &[Place], named: Vec<(String, Vec<Place>)>) -> Knn {
+        let mut splits = vec![HashSet::new(); self.parts.len()];
+        for place in best {
+            splits[place.part].insert(place.split);
+        }
+        let named = named.into_iter().map(|(name, best)| (name, self.by_part(&best))).collect();
+        Knn::of_known(Known { nearest: self.by_part(best), splits, named })
+    }
+
+    fn by_part(&self, best: &[Place]) -> Vec<Arc<Nearest>> {
+        let of_part = |part: usize| {
+            let own = best.iter().filter(move |place| place.part == part);
+            own.filter_map(|place| {
+                let open = self.open.get(&(place.part, place.split))?;
+                let segment = open.searcher.segment_reader(place.doc.segment_ord).segment_id();
+                Some((segment, place.doc.doc_id, place.score))
+            })
+        };
+        (0..self.parts.len()).map(|part| Arc::new(Nearest::of(of_part(part)))).collect()
+    }
+
+    /// The best of a search in some of the indexes, without a look at what
+    /// they are.
+    async fn search(&mut self, parts: &[Part], request: &SearchRequest) -> Result<Found> {
+        let service = self.service;
+        let request = &*service.comparable(parts, request, self.moment).await?;
+        let everywhere = Everywhere::new(parts, request, self.moment);
+        let across = (request.scores_across && parts.len() > 1).then_some(&everywhere);
+        let moment = Moment { everywhere: self.moment.everywhere.or(across), ..self.moment };
+        let gathering = Box::pin(service.gather_all(parts, request, None, moment)).await?;
+        let All::Gathered(mut gathered, failures) = gathering else { return Ok(Found::default()) };
+        self.failures.extend(failures);
+        let Some(first) = gathered.first() else { return Ok(Found::default()) };
+        let ranking = first.ranking.clone();
+        for other in &gathered[1..] {
+            ranking.goes_with(&other.ranking).map_err(failures::in_fetch)?;
+        }
+        let mut found = Found::default();
+        let mut candidates = Vec::new();
+        for of_index in &mut gathered {
+            // Some may be missing among them.
+            let name = of_index.fetcher.index();
+            let named = |part: &Part| part.manifest.config.name == name;
+            let Some(part) = self.parts.iter().position(named) else { continue };
+            found.total += of_index.total;
+            found.capped |= of_index.capped;
+            self.timed_out |= of_index.timed_out;
+            candidates.extend(of_index.candidates.drain(..).map(|candidate| (part, candidate)));
+            self.open.extend(of_index.splits.drain().map(|(split, open)| ((part, split), open)));
+        }
+        let candidates = top::merge(
+            &ranking,
+            candidates,
+            request.size,
+            |(_, (_, hit))| hit,
+            |(part, hit)| place_of(*part, hit),
+        );
+        let place = |(part, (split, hit)): (usize, (usize, top::Candidate))| Place {
+            part,
+            split,
+            doc: hit.doc,
+            score: hit.score.unwrap_or(0.0),
+        };
+        found.best = candidates.into_iter().map(place).collect();
+        Ok(found)
+    }
+
+    /// The documents to put first, each with a score that no query gives.
+    async fn pinned(&mut self, Pin { docs, .. }: &Pin) -> Result<Vec<Place>> {
+        // Two to the power of 127, and from there a step for each.
+        let bits = 2.0f32.powi(127).to_bits();
+        let score = |at: usize| f32::from_bits(bits + 1 + (docs.len() - at) as u32);
+        let mut by_index: BTreeMap<Option<&str>, Vec<Value>> = BTreeMap::new();
+        for (at, doc) in docs.iter().enumerate() {
+            let only = json!({ "ids": { "values": [doc.id] } });
+            let clause = json!({ "constant_score": { "filter": only, "boost": score(at) } });
+            by_index.entry(doc.index.as_deref()).or_default().push(clause);
+        }
+        let mut all: Vec<Place> = Vec::new();
+        for (index, clauses) in by_index {
+            let is_meant = |part: &&Part| index.is_none_or(|index| part.manifest.config.name == index);
+            let parts: Vec<Part> = self.parts.iter().filter(is_meant).cloned().collect();
+            if parts.is_empty() {
+                continue;
+            }
+            let wanted = (clauses.len() * parts.len()).min(MAX_FOUND);
+            let search = SearchRequest {
+                size: wanted,
+                query: Some(json!({ "bool": { "should": clauses } })),
+                // As many as there are ids, whatever a page may hold.
+                about: true,
+                ..self.common()
+            };
+            all.extend(self.search(&parts, &search).await?.best);
+        }
+        all.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.address().cmp(&b.address())));
+        // One may have been named with its index and without.
+        let mut there = HashSet::new();
+        all.retain(|place| there.insert(place.address()));
+        Ok(all)
+    }
+
+    /// Those of the best that are not much like something better.
+    async fn diversified(
+        &mut self,
+        asked: &Diversify,
+        child: &str,
+        mut best: Vec<Place>,
+    ) -> Result<Vec<Place>> {
+        best.truncate(asked.window());
+        let query = asked.vector()?;
+        let kind = "diversify";
+        let (places, vectors) =
+            self.vectors(asked, best).await.map_err(|error| in_child(kind, child, error))?;
+        if let Some(query) = query.as_ref().filter(|query| !places.is_empty() && query.len() != vectors.dims)
+        {
+            let reason = format!("vector dimensions differ: {}!={}", vectors.dims, query.len());
+            let cause = Problem::bad("illegal_argument_exception", reason);
+            let reason =
+                format!("[{kind}] search failed - retrievers '[{kind}]' returned errors, see [suppressed]");
+            return Err(Problem::bad("status_exception", reason).with_suppressed(vec![cause]).into());
+        }
+        let deadline = self.request.timeout.map(|timeout| self.moment.started + timeout);
+        let mishap = Mishap::with_deadline(deadline);
+        let _work = Abandoned(mishap.clone());
+        let (lambda, size, watched) = (asked.lambda(), asked.size(), mishap.clone());
+        let chosen = self.service.compute(move || {
+            turn::may_take_long();
+            let mut pace = Pace::new();
+            choose(&vectors, query.as_deref(), lambda, size, || {
+                pace.step(&watched);
+                !watched.is_set()
+            })
+        });
+        let chosen = chosen.await?;
+        self.timed_out |= mishap.is_set();
+        Ok(chosen.into_iter().map(|at| places[at]).collect())
+    }
+
+    /// The vectors that documents have in a field, and the documents, but for
+    /// those without one.
+    async fn vectors(&self, asked: &Diversify, best: Vec<Place>) -> Result<(Vec<Place>, Vectors)> {
+        let mut fields: HashMap<usize, Option<(Arc<str>, usize)>> = HashMap::new();
+        for place in &best {
+            if let Entry::Vacant(unknown) = fields.entry(place.part) {
+                unknown.insert(self.field(asked, &self.parts[place.part])?);
+            }
+        }
+        let field = |place: &Place| fields.get(&place.part)?.clone();
+        let best: Vec<(Place, Arc<str>, usize)> = best
+            .into_iter()
+            .filter_map(|place| field(&place).map(|(name, dims)| (place, name, dims)))
+            .collect();
+        let dims = best.first().map_or(0, |(.., dims)| *dims);
+        if let Some((.., other)) = best.iter().find(|(.., other)| *other != dims) {
+            return Err(Error::invalid(format!("vector dimensions differ: {dims}!={other}")));
+        }
+        let numbers = best.len().saturating_mul(dims);
+        if numbers > MAX_COMPARED / size_of::<f32>()
+            || numbers.saturating_mul(asked.size().min(best.len())) > MAX_PRODUCTS
+        {
+            return Err(Error::invalid(format!(
+                "[diversify] cannot compare [{}] vectors of [{dims}] numbers with each other, use a smaller \
+                 [size] or [rank_window_size]",
+                best.len()
+            )));
+        }
+        // By where they are, so that those next to each other are read
+        // together.
+        let mut order: Vec<usize> = (0..best.len()).collect();
+        order.sort_unstable_by_key(|at| best[*at].0.address());
+        let mut reads = Vec::new();
+        for of_split in order.chunk_by(|a, b| {
+            let (a, b) = (&best[*a].0, &best[*b].0);
+            (a.part, a.split) == (b.part, b.split)
+        }) {
+            let (place, name, _) = &best[of_split[0]];
+            let Some(open) = self.open.get(&(place.part, place.split)) else { continue };
+            let together = if open.directory.is_local() { of_split.len() } else { READ_TOGETHER };
+            for some in of_split.chunks(together) {
+                let docs: Vec<_> = some.iter().map(|at| (*at, best[*at].0.doc)).collect();
+                reads.push(read(self.service.clone(), open.clone(), name.clone(), docs));
+            }
+        }
+        let concurrency = self.service.inner.config.split_concurrency.max(1);
+        let found: Vec<Vec<(usize, Vec<f32>)>> =
+            futures::stream::iter(reads).buffer_unordered(concurrency).try_collect().await?;
+        let mut found: Vec<(usize, Vec<f32>)> = found.into_iter().flatten().collect();
+        found.sort_unstable_by_key(|(at, _)| *at);
+        let mut vectors = Vectors { dims, numbers: Vec::with_capacity(found.len() * dims) };
+        let mut places = Vec::with_capacity(found.len());
+        for (at, numbers) in found {
+            vectors.numbers.extend(numbers);
+            places.push(best[at].0);
+        }
+        Ok((places, vectors))
+    }
+
+    /// The field of an index with the vectors to compare, and how many
+    /// numbers they have. `None` if there are none.
+    fn field(&self, asked: &Diversify, part: &Part) -> Result<Option<(Arc<str>, usize)>> {
+        let ctx = self.service.context(&part.manifest)?;
+        let mapper = ctx.builder.mapper();
+        if let Some(field) = mapper.vector(&asked.field) {
+            // Bits are taken as numbers of eight each.
+            let numbers = |space: ruskdb_vector::Space| match space.element {
+                ruskdb_vector::Element::Bit => space.dims / 8,
+                _ => space.dims,
+            };
+            return Ok(field.vector.space().map(|space| (field.name.clone(), numbers(space))));
+        }
+        let kind = mapper.special(&asked.field).or_else(|| Some(mapper.mapped(&asked.field)?.kind));
+        let Some(kind) = kind else { return Ok(None) };
+        let reason = format!(
+            "Field [{}] of type [{}] does not support [dense_vector] embeddings",
+            asked.field,
+            kind.name()
+        );
+        let failed = part.failed(Problem::bad("illegal_argument_exception", reason));
+        Err(Problem::of_shards(vec![failed], "query", "all shards failed").into())
+    }
+}
+
+/// The vectors of documents in one split, with the numbers they came with.
+async fn read(
+    service: SearchService,
+    open: OpenSplit,
+    field: Arc<str>,
+    docs: Vec<(usize, DocAddress)>,
+) -> Result<Vec<(usize, Vec<f32>)>> {
+    let is_local = open.directory.is_local();
+    let work = move || {
+        let mut found = Vec::with_capacity(docs.len());
+        for of_segment in docs.chunk_by(|(_, a), (_, b)| a.segment_ord == b.segment_ord) {
+            let segment = open.searcher.segment_reader(of_segment[0].1.segment_ord);
+            let directory = open.searcher.index().directory();
+            let vectors = SegmentVectors::open(directory, &segment.segment_id().uuid_string())?;
+            let Some(vectors) = vectors.field(&field) else { continue };
+            let mut vectors = VectorReader::new(vectors.clone())?;
+            for (at, doc) in of_segment {
+                match vectors.of(doc.doc_id)? {
+                    Some(Numbers::Floats(numbers)) => found.push((*at, numbers)),
+                    Some(Numbers::Bytes(numbers)) => {
+                        found.push((*at, numbers.into_iter().map(f32::from).collect()));
+                    }
+                    None => {}
+                }
+            }
+        }
+        Ok(found)
+    };
+    if is_local {
+        return service.compute(work).await?;
+    }
+    let turn = service.remote_turn().await?;
+    let found = tokio::task::spawn_blocking(move || {
+        let _turn = turn;
+        work()
+    });
+    found.await.map_err(join_err)?
+}
