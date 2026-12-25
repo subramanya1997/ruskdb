@@ -9,7 +9,7 @@
 
 use std::ops::RangeInclusive;
 
-use ruskdb_analysis::TantivyAnalyzer;
+use ruskdb_analysis::Analyzer;
 use tantivy::postings::TermInfo;
 use tantivy::schema::IndexRecordOption;
 use tantivy::{DocId, DocSet, InvertedIndexReader, SegmentReader, TERMINATED};
@@ -27,7 +27,7 @@ fn made_of(words: u64, size: usize) -> u64 {
 /// How the shingles of a text are counted.
 #[derive(Debug, Clone)]
 pub(crate) struct Shingled {
-    pub analyzer: TantivyAnalyzer,
+    pub analyzer: Analyzer,
     /// How many words they have, for all fields that share the words.
     pub sizes: Vec<usize>,
     /// Whether the length of the text is recorded.
@@ -45,9 +45,11 @@ impl Shingled {
                 true => (made_of(words, *size) - has, made_of(words, *size) > 0),
                 false => (has, words > 0),
             };
-            // By powers of two, so that there are few terms.
-            let powers = (0..u64::BITS).filter(|power| number >> power & 1 == 1);
-            told.extend(powers.map(|power| format!("{name}{TOLD}{size}{TOLD}{power}")));
+            // Digit by digit, so that there are few terms and most documents
+            // need only one of them.
+            let digits = (0..u64::BITS).step_by(4).map(|shift| number & (0xf << shift));
+            let digits = digits.filter(|digit| *digit > 0);
+            told.extend(digits.map(|digit| format!("{name}{TOLD}{size}{TOLD}{digit:x}")));
             if counts && has == 0 {
                 told.push(format!("{name}{TOLD}{size}{TOLD}{NONE}"));
             }
@@ -64,8 +66,9 @@ pub struct ToldShingles {
 
 struct Told {
     size: usize,
-    /// Which power of two, or none of the shingles.
-    power: Option<u32>,
+    /// What each of the documents adds to its number, or none if they have no
+    /// shingles.
+    number: Option<u64>,
     documents: TermInfo,
 }
 
@@ -85,7 +88,8 @@ impl ToldShingles {
             let told = std::str::from_utf8(&terms.key()[start.len()..]).unwrap_or_default();
             let Some((size, number)) = told.split_once(TOLD) else { continue };
             let Some(size) = size.parse().ok().filter(|size| sizes.contains(size)) else { continue };
-            each.push(Told { size, power: number.parse().ok(), documents: terms.value().clone() });
+            let number = u64::from_str_radix(number, 16).ok();
+            each.push(Told { size, number, documents: terms.value().clone() });
         }
         drop(terms);
         Ok(Some(Self { index, each }))
@@ -97,24 +101,25 @@ impl ToldShingles {
 
     /// The sum of what all documents tell.
     pub fn count(&self) -> u64 {
-        let number = |told: &Told| told.power.map_or(0, |power| u64::from(told.documents.doc_freq) << power);
-        self.each.iter().map(number).sum()
+        let all =
+            |told: &Told| told.number.map(|number| number.saturating_mul(told.documents.doc_freq.into()));
+        self.each.iter().filter_map(all).fold(0, u64::saturating_add)
     }
 
     /// How many have words, but no shingle of a size.
     pub fn without(&self, size: usize) -> u64 {
-        let without = self.each.iter().filter(|told| told.size == size && told.power.is_none());
+        let without = self.each.iter().filter(|told| told.size == size && told.number.is_none());
         without.map(|told| u64::from(told.documents.doc_freq)).sum()
     }
 
-    /// Shows the number that each document tells, a part at a time.
+    /// Shows the number that each document tells, a digit at a time.
     pub fn each(&self, mut show: impl FnMut(DocId, u64)) -> tantivy::Result<()> {
         for told in &self.each {
-            let Some(power) = told.power else { continue };
+            let Some(number) = told.number else { continue };
             let mut documents =
                 self.index.read_postings_from_terminfo(&told.documents, IndexRecordOption::Basic)?;
             while documents.doc() != TERMINATED {
-                show(documents.doc(), 1 << power);
+                show(documents.doc(), number);
                 documents.advance();
             }
         }

@@ -236,6 +236,17 @@ impl Analyzer {
         self.run(text, false)
     }
 
+    /// How many words an index stores of `text`.
+    pub fn count_words(&self, text: &str) -> usize {
+        let inner = &self.0;
+        let is_plain = inner.parts.char_filters.is_empty()
+            && !inner.drops_empty
+            && inner.indexed.iter().all(|filter| filter.only_respells());
+        // Whatever its letters become, such a word is not too long.
+        let counted = || inner.parts.tokenizer.part.count(text, MAX_TOKEN_BYTES / 4);
+        is_plain.then(counted).flatten().unwrap_or_else(|| self.words_for_index(text).len())
+    }
+
     fn run(&self, text: &str, original_ranges: bool) -> Vec<Token> {
         let (tokens, origin) = self.all_words(text, original_ranges);
         let mut tokens = tokens.list;

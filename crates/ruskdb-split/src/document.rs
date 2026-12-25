@@ -230,21 +230,12 @@ impl Draft<'_> {
         words
     }
 
-    /// Adds a text to a field that has one already and counts its shingles.
-    fn add_another(&mut self, number: usize, mapped: &MappedField, text: &str, shingled: &Shingled) {
-        let first = || self.doc.get_first(mapped.field).and_then(|value| value.as_str());
-        let count = |text: &str| shingled.analyzer.tokens(text).len() as u64;
+    /// Counts the words of a text for a field that has one already.
+    fn count_another(&mut self, number: usize, field: Field, text: &str, shingled: &Shingled) {
+        let first = || self.doc.get_first(field).and_then(|value| value.as_str());
+        let count = |text: &str| shingled.analyzer.count_words(text) as u64;
         let values = self.values.entry(number).or_insert_with(|| first().map(count).into_iter().collect());
-        let tokens = shingled.analyzer.tokens(text);
-        values.push(tokens.len() as u64);
-        match mapped.fast {
-            // Its column holds the texts whole.
-            true => self.doc.add_text(mapped.field, text),
-            false => {
-                let words = PreTokenizedString { text: String::new(), tokens };
-                self.doc.add_pre_tokenized_text(mapped.field, words);
-            }
-        }
+        values.push(count(text));
     }
 }
 
@@ -1203,9 +1194,10 @@ impl DocMapper {
                 if mapped.shingled.is_some() {
                     draft.values.entry(number).or_default().push(words);
                 }
-            } else if let Some(shingled) = mapped.shingled.as_ref().filter(|_| draft.counts[number] > 0) {
-                draft.add_another(number, mapped, word, shingled);
             } else if !(is_word && draft.repeats(field, word, draft.counts[number])) {
+                if let Some(shingled) = mapped.shingled.as_ref().filter(|_| draft.counts[number] > 0) {
+                    draft.count_another(number, field, word, shingled);
+                }
                 draft.doc.add_text(field, word);
             }
             draft.counts[number] += 1;

@@ -651,7 +651,7 @@ impl Fields<'_> {
             return;
         }
         let shingled = adding.shingled.get_or_insert_with(|| Shingled {
-            analyzer: TantivyAnalyzer { analyzer: analyzer.clone(), last_word: value_gap(mapping) },
+            analyzer: analyzer.clone(),
             sizes: Vec::new(),
             lengths: has_lengths(mapping, analyzer),
         });
