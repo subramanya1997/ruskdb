@@ -10,7 +10,7 @@ use super::tuple::Tuples;
 use crate::aggs::block::{Block, Budget, Subs};
 use crate::aggs::column::{Column, Fetched};
 use crate::aggs::partial::Group;
-use crate::aggs::value::{Key, hash_key};
+use crate::aggs::value::{Held, Key, hash_key};
 
 pub(crate) struct Counter {
     pub tally: Tally,
@@ -22,6 +22,7 @@ pub(crate) struct Counter {
 enum From {
     One {
         column: Box<Column>,
+        budget: Arc<Budget>,
         allowed: Allowed,
         /// Raw values less than this do not occur. Codes count from here.
         base: u64,
@@ -37,7 +38,8 @@ impl Counter {
             None => column.bounds().unwrap_or((0, 0)),
         };
         let tally = Tally::new((last - base).saturating_add(1), subs, budget);
-        Self { tally, from: From::One { column: column.into(), allowed, base, fetched: Fetched::default() } }
+        let (column, budget, fetched) = (column.into(), budget.clone(), Fetched::default());
+        Self { tally, from: From::One { column, budget, allowed, base, fetched } }
     }
 
     /// For values of several fields together.
@@ -48,7 +50,7 @@ impl Counter {
     pub fn collect(&mut self, block: &Block<'_>) -> Result<()> {
         let (column, allowed, base, fetched) = match &mut self.from {
             From::One { column, .. } if column.is_empty() => return Ok(()),
-            From::One { column, allowed, base, fetched } => (column, allowed, *base, fetched),
+            From::One { column, allowed, base, fetched, .. } => (column, allowed, *base, fetched),
             From::Many(tuples) => {
                 return self.tally.collect(block, tuples.fetch(block.docs)?, Codes::All, Some);
             }
@@ -66,21 +68,15 @@ impl Counter {
 
     /// The code of every value of a field that occurs in the segment, in
     /// ascending order, whatever the query.
-    pub fn everything(&mut self, docs: u32) -> Vec<u64> {
-        let From::One { column, allowed, base, fetched } = &mut self.from else { return Vec::new() };
-        if let Some(codes) = column.codes() {
-            return (0..codes).filter(|&code| allowed.has(code)).collect();
+    pub fn everything(&self, docs: u32) -> Result<Vec<u64>> {
+        let From::One { column, budget, allowed, base, .. } = &self.from else { return Ok(Vec::new()) };
+        if let (Some(codes), Held::Word) = (column.codes(), column.held()) {
+            column.check_all();
+            return Ok((0..codes).filter(|&code| allowed.has(code)).collect());
         }
-        let mut codes = Vec::new();
-        let all: Vec<u32> = (0..docs).collect();
-        for docs in all.chunks(1 << 16) {
-            column.fetch(docs, fetched);
-            let raws = fetched.raws.iter().copied();
-            codes.extend(raws.filter(|&raw| allowed.has(raw)).map(|raw| raw - *base));
-            codes.sort_unstable();
-            codes.dedup();
-        }
-        codes
+        // Not every code of an address is that of one.
+        let (raws, _lease) = column.occurring(docs, budget, |raw| raw)?;
+        Ok(raws.into_iter().filter(|&raw| allowed.has(raw)).map(|raw| raw - base).collect())
     }
 
     /// The raw value a code stands for.

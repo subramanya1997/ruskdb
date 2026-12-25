@@ -288,6 +288,7 @@ struct Job<'a> {
     occasion: &'a Occasion,
     /// The same for aggregations.
     beside: &'a Occasion,
+    others: &'a [Arc<QueryContext>],
 }
 
 /// All that depends on a mapping and not yet on a split.
@@ -340,7 +341,8 @@ impl Job<'_> {
                 let (number, filter) = (self.number as u64, self.filter);
                 let meters = self.request.profile.then(|| aggs.meters());
                 let (occasion, meters, needs) = (self.beside, meters.as_ref(), Default::default());
-                let binding = aggs::Binding { index, number, ctx, filter, occasion, meters, needs };
+                let others = self.others;
+                let binding = aggs::Binding { index, number, ctx, filter, occasion, meters, needs, others };
                 Some(Arc::new(aggs.bind(&binding, self.only_index)?))
             }
             None => None,
@@ -426,10 +428,11 @@ impl SearchService {
         let (filter, aggs, nearest) = (job.filter.cloned(), job.aggs.cloned(), job.nearest.clone());
         let (occasion, beside) = (job.occasion.clone(), job.beside.clone());
         let after = job.after.map(<[SortValue]>::to_vec);
+        let others = job.others.to_vec();
         let prepared = tokio::task::spawn_blocking(move || {
             let (ctx, asked, request, nearest) = (&ctx, &asked, &request, &nearest);
             let (filter, aggs, after) = (filter.as_ref(), aggs.as_ref(), after.as_deref());
-            let (occasion, beside) = (&occasion, &beside);
+            let (occasion, beside, others) = (&occasion, &beside, &others);
             let job = Job {
                 ctx,
                 number,
@@ -442,6 +445,7 @@ impl SearchService {
                 nearest,
                 occasion,
                 beside,
+                others,
             };
             job.prepare()
         });
@@ -464,7 +468,7 @@ impl SearchService {
             return Err(Stop::Index(gone.clone()));
         }
         let inner = &self.inner;
-        let Moment { started, now, after, everywhere, .. } = moment;
+        let Moment { started, now, after, everywhere, others, .. } = moment;
         let manifest = &part.manifest;
         let filtered = part.filter.as_ref().map(|filter| filtered(asked, filter));
         let request = filtered.as_ref().unwrap_or(asked);
@@ -510,6 +514,7 @@ impl SearchService {
             nearest: &nearest,
             occasion,
             beside: &beside,
+            others,
         };
         let Prepared { plan, fetcher, sections, aggs } = self.prepare(job).await?;
         let mut profile = request.profile.then(|| {
@@ -653,7 +658,8 @@ impl SearchService {
             {
                 // Aggregations may look at scores.
                 let boost = boost_of(request, index).unwrap_or(1.0);
-                Some(format!("{json}{number}{}{boost}", shortcuts && only_split))
+                let others = others.iter().map(|ctx| ctx.number).collect::<Option<Vec<_>>>();
+                others.map(|others| format!("{json}{number}{}{boost}{others:?}", shortcuts && only_split))
             }
             _ => None,
         };

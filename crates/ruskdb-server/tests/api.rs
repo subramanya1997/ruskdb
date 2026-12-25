@@ -383,7 +383,7 @@ async fn repeated_searches_are_answered_from_the_result_cache_until_the_index_ch
     assert_eq!(api.post("/_aliases", moved).await.0, 200);
     assert_eq!(best("favourite").await, expected("two", "miss"));
 
-    // Nor is what depends on a document of another index.
+    // What is taken from a document of another index is part of the request.
     let vectors = json!({ "mappings": { "properties": { "v": { "type": "dense_vector", "dims": 2 } } } });
     api.put("/vectors", vectors.clone()).await;
     api.put("/asked", vectors).await;
@@ -392,6 +392,7 @@ async fn repeated_searches_are_answered_from_the_result_cache_until_the_index_ch
     }
     let lookup = json!({ "lookup": { "index": "asked", "id": "it", "path": "v" } });
     let knn = json!({ "field": "v", "k": 1, "query_vector_builder": lookup });
+    let terms = json!({ "terms": { "_id": { "index": "asked", "id": "it", "path": "id" } } });
     let again = json!({ "window_size": 1, "query": { "rescore_query": { "match_all": {} } } });
     let rescorer = json!({ "retriever": { "knn": knn }, "rescore": again });
     for body in [
@@ -399,13 +400,21 @@ async fn repeated_searches_are_answered_from_the_result_cache_until_the_index_ch
         json!({ "query": { "bool": { "must": [{ "knn": knn }] } } }),
         json!({ "retriever": { "knn": knn } }),
         json!({ "retriever": { "rescorer": rescorer } }),
+        json!({ "query": terms }),
+        json!({ "post_filter": terms, "aggs": { "a": { "filter": terms } } }),
     ] {
         for (v, expected) in [([0, 1], "1"), ([1, 0], "2")] {
-            api.put("/asked/_doc/it", json!({ "v": v })).await;
-            let (_, found, _) = api.call(Method::POST, "/vectors/_search", &body.to_string()).await;
-            assert_eq!(found["hits"]["hits"][0]["_id"], expected, "{body}");
+            api.put("/asked/_doc/it", json!({ "v": v, "id": expected })).await;
+            for cache in ["miss", "hit"] {
+                let (_, found, headers) = api.call(Method::POST, "/vectors/_search", &body.to_string()).await;
+                assert_eq!(found["hits"]["hits"][0]["_id"], expected, "{body}");
+                assert_eq!(headers["x-ruskdb-cache"], cache, "{body}");
+            }
         }
     }
+    let nowhere = json!({ "query": { "terms": { "_id": { "index": "none", "id": "it", "path": "id" } } } });
+    let (status, ..) = api.call(Method::POST, "/vectors/_search", &nowhere.to_string()).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 
     // Whatever the URL says makes it another request.
     for options in [
