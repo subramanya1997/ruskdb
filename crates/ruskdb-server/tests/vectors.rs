@@ -266,6 +266,9 @@ async fn sources_keep_their_vectors_to_themselves() {
     let hit = api.ok("POST", "/from/_search", json!({ "_source": ["v"], "fields": ["v"] })).await;
     let hit = &hit["hits"]["hits"][0];
     assert_eq!((&hit["_source"]["v"], &hit["fields"]["v"]), (&whole["v"], &whole["v"]));
+    let forced = api.ok("GET", "/from/_search?force_synthetic_source=true", Value::Null).await;
+    assert_eq!(forced["hits"]["hits"][0]["_source"], whole);
+    assert_eq!(read("/from/_doc/1?force_synthetic_source=true").await, json!({ "n": 1 }));
 
     api.ok("POST", "/from/_update/1", json!({ "doc": { "n": 2 } })).await;
     api.ok("POST", "/from/_update_by_query", json!({ "query": { "match_all": {} } })).await;

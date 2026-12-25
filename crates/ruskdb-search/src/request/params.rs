@@ -239,6 +239,10 @@ impl SearchRequest {
             self.source_filter.get_or_insert_default().exclude_vectors = Some(exclude);
         }
         self.force_synthetic_source = params.flag("force_synthetic_source")?.unwrap_or(false);
+        if self.force_synthetic_source {
+            // Such a source has everything, unless something else is asked for.
+            self.source_filter.get_or_insert_default().exclude_vectors.get_or_insert(false);
+        }
         if let Some(names) = params.list("stored_fields") {
             self.stored_fields = Some(StoredFields::of(&names)?);
         }
