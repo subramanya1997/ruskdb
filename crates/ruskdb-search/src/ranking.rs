@@ -314,7 +314,8 @@ impl Key {
         let is_mapped =
             |builder: &QueryBuilder| constant.is_some() || builder.mapper().holder(&key.field).is_some();
         let Some(nested) = &key.nested else {
-            if holding.level() != builder.level() && is_mapped(holding) {
+            let is_known = is_mapped(holding) || holding.mapper().vector(&key.field).is_some();
+            if holding.level() != builder.level() && is_known {
                 return Err(query_shard(format!(
                     "it is mandatory to set the [nested] context on the nested sort field: [{}].",
                     key.field
@@ -751,7 +752,8 @@ impl Within {
             let Some(level) = inner.level() else { return Err(no_objects(&one.path)) };
             // What is in objects that do not count does not count.
             let outer = filter.take().map(|around| InsideQuery { around, from, level });
-            let own = one.filter.as_ref().map(|filter| inner.build_on(filter, occasion)).transpose()?;
+            let own = one.filter.as_ref().map(|filter| builder.build_among(Some(level), filter, occasion));
+            let own = own.transpose()?;
             filter = match (outer, own.map(|own| own.query)) {
                 (None, own) => own.map(Arc::from),
                 (Some(outer), None) => Some(Arc::new(outer)),

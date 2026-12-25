@@ -523,6 +523,7 @@ impl Fetcher {
         // only shown as the value of a field.
         hit.version = source.numbers.filter(|_| self.version).map(|numbers| numbers.version);
         self.show_computed(segment, doc, opened, hit)?;
+        self.vectors.read(split.searcher(), segment, doc, opened, &mut hit.fields)?;
         self.show_system(source.numbers, hit);
         let from_source: Vec<String> =
             hit.fields.keys().filter(|name| !self.only_stored(name)).cloned().collect();
@@ -544,11 +545,17 @@ impl Fetcher {
         // Fields have their full names, in filters as well.
         let raw = object.map(|object| wrapped(path, object).to_string());
         let held = Held::new(raw.as_deref(), apart).with(made.marked);
-        if let (true, Some(object)) = (self.with_source, object) {
+        if let (true, Some(object), Some(raw)) = (self.with_source, object, &raw) {
             let shown = match &self.filter {
-                None => serde_json::to_string(object).map_err(Error::internal)?,
-                Some(filter) => {
-                    let picked = filter.pick(&held.source.fields)?;
+                None if !self.vectors.spells_out() => {
+                    serde_json::to_string(object).map_err(Error::internal)?
+                }
+                filter => {
+                    let picked = match filter {
+                        Some(filter) => filter.pick(&held.source.fields)?,
+                        None => RawValue::from_string(raw.clone()).map_err(Error::internal)?,
+                    };
+                    let picked = self.vectors.spell_out(picked)?;
                     let picked: Value = serde_json::from_str(picked.get()).map_err(Error::internal)?;
                     unwrapped(path, &picked).map_or_else(|| "{}".into(), Value::to_string)
                 }

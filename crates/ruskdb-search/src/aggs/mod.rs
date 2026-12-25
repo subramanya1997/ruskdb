@@ -37,6 +37,7 @@ pub(crate) use block::check_buckets;
 pub use block::{AggregationRules, MAX_BUCKETS};
 pub(crate) use collect::{Bound, Collected, Place};
 pub(crate) use compare::{Comparison, Loaded, Lookup};
+pub(crate) use meter::Meters;
 pub(crate) use metric::top::{Found, hit_json};
 pub(crate) use partial::Partial;
 pub(crate) use script::deadline;
@@ -49,7 +50,6 @@ pub fn kinds() -> impl Iterator<Item = (&'static str, &'static [&'static str])> 
 }
 
 use answer::Finishing;
-use meter::Meters;
 use options::refused;
 use script::Scripted;
 use source::Shape;

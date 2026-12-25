@@ -103,12 +103,16 @@ impl Made {
 
     /// Notes of each clause that it is on field `name`.
     fn on(self, building: &Building<'_>, name: &str) -> Self {
-        let note = |query| building.on(name, || None, query);
+        self.each(&|query| building.on(name, || None, query))
+    }
+
+    /// The same with each of its queries changed.
+    fn each(self, change: &impl Fn(Box<dyn Query>) -> Box<dyn Query>) -> Self {
         match self {
-            Self::One(query) => Self::One(note(query)),
+            Self::One(query) => Self::One(change(query)),
             Self::Several { clauses, beside, boost, depth } => Self::Several {
-                clauses: clauses.into_iter().map(|(occur, made)| (occur, made.on(building, name))).collect(),
-                beside: beside.into_iter().map(note).collect(),
+                clauses: clauses.into_iter().map(|(occur, made)| (occur, made.each(change))).collect(),
+                beside: beside.into_iter().map(change).collect(),
                 boost,
                 depth,
             },
@@ -209,7 +213,7 @@ impl Asked<'_> {
         &self,
         fields: Vec<(String, f32)>,
         tie_breaker: f32,
-        make: impl Fn(&str) -> Result<Option<Made>>,
+        make: impl Fn(&Building<'_>, &str) -> Result<Option<Made>>,
     ) -> Result<Option<Made>> {
         self.building.count(fields.len().max(1))?;
         if fields.is_empty() {
@@ -218,16 +222,22 @@ impl Asked<'_> {
         let alone = fields.len() == 1;
         let mut each = Vec::with_capacity(fields.len());
         for (name, boost) in fields {
-            let made = match make(&name) {
+            let elsewhere = self.building.reaching(&name);
+            let there = elsewhere.as_ref().unwrap_or(self.building);
+            let made = match make(there, &name) {
                 // What only is not known here is no reason to find nothing in
                 // the one field asked for.
                 Err(Error::Problem(why)) if self.matching.lenient && !(alone && is_not_yet(&why)) => {
                     Some(Made::nothing())
                 }
-                Ok(Some(Made::One(query))) => Some(Made::One(self.building.of_documents(&name, query))),
+                Ok(Some(Made::One(query))) => Some(Made::One(there.of_documents(&name, query))),
                 made => made?,
             };
-            each.extend(made.map(|made| made.scored().on(self.building, &name).boosted(boost)));
+            let made = made.map(|made| made.scored().on(there, &name).boosted(boost));
+            each.extend(made.map(|made| match elsewhere {
+                Some(_) => made.each(&|query| self.building.joined_in(query, there.index.level())),
+                None => made,
+            }));
         }
         if each.len() < 2 {
             return Ok(each.pop());
@@ -240,10 +250,18 @@ impl Asked<'_> {
         })))
     }
 
-    fn exists(&self, name: &str) -> Result<Option<Made>> {
-        let query = everything_scored(self.building.exists(name)?);
+    fn exists(there: &Building<'_>, name: &str) -> Result<Option<Made>> {
+        let query = everything_scored(there.exists(name)?);
         // The word this looks for is the name of the field, not one in it.
-        Ok(Some(Made::One(self.building.on("_field_names", || None, query))))
+        Ok(Some(Made::One(there.on("_field_names", || None, query))))
+    }
+
+    /// What has a field, wherever that is.
+    fn having(&self, name: &str) -> Result<Option<Made>> {
+        let elsewhere = self.building.reaching(name);
+        let there = elsewhere.as_ref().unwrap_or(self.building);
+        let made = Self::exists(there, name)?;
+        Ok(made.map(|made| made.each(&|query| self.building.joined_in(query, there.index.level()))))
     }
 
     /// Nothing, if there were no words to look for.
@@ -254,7 +272,7 @@ impl Asked<'_> {
     /// Words, analyzed for each field.
     fn text(&self, field: Option<&str>, text: &str) -> Result<Option<Made>> {
         if field == Some(EXISTS) {
-            return self.exists(text);
+            return self.having(text);
         }
         if let Some(name) = field.or(self.default_field.as_deref())
             && let Some((lower, upper)) = compared(text)
@@ -266,37 +284,37 @@ impl Asked<'_> {
             return Err(not_yet(format!("[{}] type [cross_fields] with several fields", self.clause)));
         }
         if let ([(name, _)], Some(_)) = (&fields[..], &self.time_zone)
-            && matches!(self.building.index.mapper.field(name), Some((_, FieldType::Date)))
+            && matches!(self.building.home(name).mapper.field(name), Some((_, FieldType::Date)))
         {
             let whole = || Some((text.to_string(), true));
             return self.range(field, whole(), whole());
         }
         let value = Value::from(text);
-        self.in_each(fields, self.tie_breaker, |name| {
+        self.in_each(fields, self.tie_breaker, |there, name| {
             let matching = &self.matching;
             let slop = || slop(self.slop);
             Ok(Self::some(match self.kind {
                 Kind::Phrase => {
-                    self.building.phrase_field(name, &value, slop()?, matching.analyzer.as_ref(), true)?
+                    there.phrase_field(name, &value, slop()?, matching.analyzer.as_ref(), true)?
                 }
                 Kind::PhrasePrefix => {
                     let most = crate::fuzzy::MAX_EXPANSIONS as u32;
                     let analyzer = matching.analyzer.as_ref();
-                    self.building.phrase_prefix_field(name, &value, slop()?, most, analyzer, true)?
+                    there.phrase_prefix_field(name, &value, slop()?, most, analyzer, true)?
                 }
-                _ => return self.words(name, &value),
+                _ => return self.words(there, name, &value),
             }))
         })
     }
 
     /// Each word of a text as a clause.
-    fn words(&self, name: &str, value: &Value) -> Result<Option<Made>> {
-        let field_type = self.building.index.type_of(name)?;
+    fn words(&self, there: &Building<'_>, name: &str, value: &Value) -> Result<Option<Made>> {
+        let field_type = there.index.type_of(name)?;
         if field_type != FieldType::Text {
-            return Ok(Self::some(self.building.match_words(name, value, &self.matching)?));
+            return Ok(Self::some(there.match_words(name, value, &self.matching)?));
         }
-        let field = self.building.index.field(name)?.0;
-        let found = self.building.words_of(name, field, value, &self.matching)?;
+        let field = there.index.field(name)?.0;
+        let found = there.words_of(name, field, value, &self.matching)?;
         self.building.count(found.each.len())?;
         let mut each = found.each;
         if each.len() < 2 {
@@ -314,51 +332,51 @@ impl Asked<'_> {
     /// Words next to each other.
     fn phrase(&self, field: Option<&str>, text: &str, loose: i32) -> Result<Option<Made>> {
         if field == Some(EXISTS) {
-            return self.exists(text);
+            return self.having(text);
         }
         let mut fields = self.fields_of(field)?;
         if let Some(suffix) = &self.quote_suffix {
             for (name, _) in &mut fields {
                 let quoted = format!("{name}{suffix}");
-                if self.building.index.mapper.field(&quoted).is_some() {
+                if self.building.home(&quoted).mapper.field(&quoted).is_some() {
                     *name = quoted;
                 }
             }
         }
         let value = Value::from(text);
         let analyzer = self.quote_analyzer.as_ref().or(self.matching.analyzer.as_ref());
-        self.in_each(fields, self.phrase_tie_breaker, |name| {
-            Ok(Self::some(self.building.phrase_field(name, &value, slop(loose)?, analyzer, true)?))
+        self.in_each(fields, self.phrase_tie_breaker, |there, name| {
+            Ok(Self::some(there.phrase_field(name, &value, slop(loose)?, analyzer, true)?))
         })
     }
 
     /// Words a few letters away from one.
     fn near(&self, field: Option<&str>, text: &str, fuzziness: Fuzziness) -> Result<Option<Made>> {
-        self.in_each(self.fields_of(field)?, self.tie_breaker, |name| {
+        self.in_each(self.fields_of(field)?, self.tie_breaker, |there, name| {
             let near = Near { fuzziness, ..self.near };
-            let folded = self.folded(name, text)?;
-            Ok(Some(Made::One(self.building.near_word(name, &folded, &near)?)))
+            let folded = self.folded(there, name, text)?;
+            Ok(Some(Made::One(there.near_word(name, &folded, &near)?)))
         })
     }
 
     /// A part of a word as it is indexed.
-    fn folded(&self, name: &str, text: &str) -> Result<String> {
-        match (&self.matching.analyzer, self.building.index.type_of(name)?) {
+    fn folded(&self, there: &Building<'_>, name: &str, text: &str) -> Result<String> {
+        match (&self.matching.analyzer, there.index.type_of(name)?) {
             (Some(analyzer), FieldType::Text) => Ok(analyzer.fold(text)),
-            _ => self.building.as_indexed(name, text.to_string()),
+            _ => there.as_indexed(name, text.to_string()),
         }
     }
 
     /// Words that begin with a text.
     fn beginning(&self, field: Option<&str>, text: &str) -> Result<Option<Made>> {
-        self.in_each(self.fields_of(field)?, self.tie_breaker, |name| {
-            let starting = |text: String| self.building.starting_with(name, &text, false, self.rewrite);
-            let is_text = self.building.index.type_of(name)? == FieldType::Text;
+        self.in_each(self.fields_of(field)?, self.tie_breaker, |there, name| {
+            let starting = |text: String| there.starting_with(name, &text, false, self.rewrite);
+            let is_text = there.index.type_of(name)? == FieldType::Text;
             if !self.analyzed_wildcards || !is_text {
-                return Ok(Some(Made::One(starting(self.folded(name, text)?)?)));
+                return Ok(Some(Made::One(starting(self.folded(there, name, text)?)?)));
             }
             // All words but the last are whole.
-            let pieces = self.building.pieces_of(name, text, self.matching.analyzer.as_ref())?;
+            let pieces = there.pieces_of(name, text, self.matching.analyzer.as_ref())?;
             let mut places: Vec<(usize, Vec<String>)> = Vec::new();
             for piece in pieces {
                 let (position, words) = match piece {
@@ -379,7 +397,7 @@ impl Asked<'_> {
             for (n, (_, words)) in places.into_iter().enumerate() {
                 let find = |word: String| match n == last {
                     true => starting(word),
-                    false => self.building.exact(name, &Value::from(word)),
+                    false => there.exact(name, &Value::from(word)),
                 };
                 let any = words.into_iter().map(find).collect::<Result<Vec<_>>>()?;
                 each.push((self.usual(), Made::One(union(any))));
@@ -404,16 +422,16 @@ impl Asked<'_> {
                 // An object is no field, but there may be something in it.
                 fields.push((name.to_owned(), 1.0));
             }
-            return self.in_each(fields, 0.0, |name| self.exists(name));
+            return self.in_each(fields, 0.0, Self::exists);
         }
-        self.in_each(self.fields_of(field)?, self.tie_breaker, |name| {
+        self.in_each(self.fields_of(field)?, self.tie_breaker, |there, name| {
             let folded = match &self.matching.analyzer {
-                Some(analyzer) if self.building.index.type_of(name)? == FieldType::Text => {
+                Some(analyzer) if there.index.type_of(name)? == FieldType::Text => {
                     outside_of_operators(pattern, |part| Ok(analyzer.fold(&part)))?
                 }
-                _ => outside_of_operators(pattern, |part| self.building.as_indexed(name, part))?,
+                _ => outside_of_operators(pattern, |part| there.as_indexed(name, part))?,
             };
-            Ok(Some(Made::One(self.building.shaped_like(name, &folded, false, self.rewrite)?)))
+            Ok(Some(Made::One(there.shaped_like(name, &folded, false, self.rewrite)?)))
         })
     }
 
@@ -427,15 +445,15 @@ impl Asked<'_> {
                 self.clause
             )));
         }
-        self.in_each(self.fields_of(field)?, self.tie_breaker, |name| {
-            let query = self.building.regular(name, pattern, Flags::ALL, false, self.states, self.rewrite)?;
+        self.in_each(self.fields_of(field)?, self.tie_breaker, |there, name| {
+            let query = there.regular(name, pattern, Flags::ALL, false, self.states, self.rewrite)?;
             Ok(Some(Made::One(query)))
         })
     }
 
     fn range(&self, field: Option<&str>, lower: Bound, upper: Bound) -> Result<Option<Made>> {
-        self.in_each(self.fields_of(field)?, self.tie_breaker, |name| {
-            let folds = match self.building.index.type_of(name)? {
+        self.in_each(self.fields_of(field)?, self.tie_breaker, |there, name| {
+            let folds = match there.index.type_of(name)? {
                 FieldType::Text => true,
                 kind => kind == FieldType::Keyword && self.matching.analyzer.is_some(),
             };
@@ -446,7 +464,7 @@ impl Asked<'_> {
                     let text = match (&self.matching.analyzer, folds) {
                         (_, false) => text.clone(),
                         (Some(analyzer), _) => analyzer.fold(text),
-                        (None, _) => self.folded(name, text)?,
+                        (None, _) => self.folded(there, name, text)?,
                     };
                     map.insert(keys[usize::from(*inclusive)].to_string(), text.into());
                 }
@@ -454,7 +472,7 @@ impl Asked<'_> {
             if let Some(zone) = &self.time_zone {
                 map.insert("time_zone".to_string(), zone.as_str().into());
             }
-            Ok(Some(Made::One(self.building.range_of(name, &Options::of("range", &map))?)))
+            Ok(Some(Made::One(there.range_of(name, &Options::of("range", &map))?)))
         })
     }
 }
@@ -494,7 +512,11 @@ impl Building<'_> {
         if NOT_SEARCHED.contains(&name) {
             self.index.field(name)?;
         }
-        Ok(self.index.is_known(name).then(|| (name.to_string(), 1.0)).into_iter().collect())
+        let is_known = match self.reaches_out {
+            true => self.home_of(name).is_some_and(|index| index.is_known(name)),
+            false => self.index.is_known(name),
+        };
+        Ok(is_known.then(|| (name.to_string(), 1.0)).into_iter().collect())
     }
 
     /// The fields a clause searches where its text does not say, and whether

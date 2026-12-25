@@ -83,3 +83,34 @@ async fn vectors_in_nested_objects_are_counted_one_by_one() {
     api.ok("POST", "/i/_forcemerge?max_num_segments=1", Value::Null).await;
     assert_eq!(count().await, 7);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dense_vectors_in_nested_objects_are_counted_once() {
+    let api = Api::new();
+    let floats = json!({ "type": "dense_vector", "dims": 3 });
+    let bytes = json!({ "type": "dense_vector", "dims": 4, "element_type": "byte" });
+    let unused = json!({ "type": "dense_vector", "dims": 3, "index": false });
+    let inner = json!({ "type": "nested", "properties": { "b": bytes, "u": unused } });
+    let outer = json!({ "type": "nested", "properties": { "v": floats, "p": inner } });
+    api.ok("PUT", "/i", json!({ "mappings": { "properties": { "v": floats, "o": outer } } })).await;
+    let count = async || {
+        let (vectors, bytes, _) = counted(&api).await;
+        (vectors, bytes)
+    };
+    let deep = json!([{ "b": [1, 2, 3, 4] }, { "b": [1, 2, 3, 4], "u": [1, 1, 1] }]);
+    let documents = [
+        json!({ "v": [1, 2, 3] }),
+        json!({ "o": [{ "v": [1, 2, 3] }, { "v": [3, 2, 1] }, {}] }),
+        json!({ "v": [1, 1, 1], "o": [{ "p": deep }, { "v": [0, 0, 1], "p": { "b": [1, 1, 1, 1] } }] }),
+    ];
+    let line = |(id, document)| format!("{{\"index\":{{\"_id\":\"{id}\"}}}}\n{document}\n");
+    let lines: String = (1..).zip(documents).map(line).collect();
+    api.ok("POST", "/i/_bulk?refresh=true", Value::String(lines)).await;
+    assert_eq!(count().await, (5 + 3, 5 * 12 + 3 * 4));
+    api.ok("PUT", "/i/_doc/2?refresh=true", json!({ "o": { "v": [1, 2, 3] } })).await;
+    assert_eq!(count().await, (9, 6 * 12 + 3 * 4));
+    for _ in 0..2 {
+        api.ok("POST", "/i/_forcemerge?max_num_segments=1", Value::Null).await;
+        assert_eq!(count().await, (4 + 3, 4 * 12 + 3 * 4));
+    }
+}

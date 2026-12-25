@@ -75,8 +75,9 @@ pub(crate) use self::distance::text as distance_text;
 pub(crate) use self::flat::flat_score;
 use self::kinds::{Shingling, is_searched_by_pattern};
 use self::mishap::Mishap;
+pub(crate) use self::nested::shown_twice;
 pub(crate) use self::options::{
-    ON_SHARDS, Options, illegal, not_created, not_yet, on_shard, scalar_text, unreadable,
+    ON_SHARDS, Options, illegal, is_not_yet, not_created, not_yet, on_shard, scalar_text, unreadable,
 };
 use self::options::{token, unfit};
 pub(crate) use self::pattern::boosted;
@@ -85,7 +86,7 @@ use self::telling::{Bare, Named};
 use self::typed_shingles::Shingles;
 pub(crate) use self::vectors::{Clauses, in_filter};
 use self::wrapper::is_inside;
-use crate::knn::refused;
+use crate::knn::{Place, refused};
 use crate::nested::inner::Shown;
 use crate::nested::query::NestedQuery;
 use crate::scripts::{Copies, Fields, Splits};
@@ -704,10 +705,39 @@ impl QueryBuilder {
 
     pub(crate) fn build_on(&self, dsl: &Value, occasion: &Occasion) -> Result<Built> {
         let spent = Spent::new(false);
+        self.built(Building::new(self, occasion, &spent), dsl)
+    }
+
+    /// The same for the nested objects of a level that is further in.
+    pub(crate) fn build_among(
+        &self,
+        level: Option<usize>,
+        dsl: &Value,
+        occasion: &Occasion,
+    ) -> Result<Built> {
+        let spent = Spent::new(false);
         let building = Building::new(self, occasion, &spent);
+        let building = match level.and_then(|level| self.at(level)) {
+            Some(index) => {
+                building.at(index, Place { level, around: None, scopes: level.into_iter().collect() })
+            }
+            None => building,
+        };
+        self.built(building, dsl)
+    }
+
+    /// A filter for the vectors at a place.
+    pub(crate) fn build_filter(&self, dsl: &Value, place: &Place, occasion: &Occasion) -> Result<Built> {
+        let spent = Spent::new(false);
+        let building = Building::new(self, occasion, &spent);
+        self.built(building.filtering(place)?, dsl)
+    }
+
+    fn built(&self, building: Building<'_>, dsl: &Value) -> Result<Built> {
+        let spent = building.spent;
         let query = building.clause(dsl)?;
         let built = building.done(query);
-        Ok(Built { nested: spent.nested.into_inner(), ..built })
+        Ok(Built { nested: spent.nested.take(), ..built })
     }
 
     /// The same query in a form that [`Sought`] can be made of.
@@ -919,6 +949,16 @@ impl Occasion {
 /// The work on one request, or on what it asks of nested objects.
 struct Building<'a> {
     index: &'a QueryBuilder,
+    /// The one that the request was given to.
+    root: &'a QueryBuilder,
+    /// Where vectors are looked for.
+    place: Place,
+    /// Whether clauses may be on fields of what is further out, as those in
+    /// a filter for vectors may.
+    reaches_out: bool,
+    /// Whether every vector is compared, however many are asked for. That is
+    /// how the objects in the hits are found.
+    is_exact: bool,
     now: i128,
     occasion: &'a Occasion,
     splits: Arc<Together>,
@@ -1012,7 +1052,26 @@ const CLAUSES: &[&str] = &[
 impl<'a> Building<'a> {
     fn new(index: &'a QueryBuilder, occasion: &'a Occasion, spent: &'a Spent) -> Self {
         let (named, shown) = Default::default();
-        Self { index, now: occasion.now, occasion, splits: index.among(occasion), spent, named, shown }
+        let place = Place { level: index.level(), ..Place::default() };
+        Self {
+            index,
+            root: index,
+            place,
+            reaches_out: false,
+            is_exact: false,
+            now: occasion.now,
+            occasion,
+            splits: index.among(occasion),
+            spent,
+            named,
+            shown,
+        }
+    }
+
+    /// The same for clauses about something else.
+    fn at(&self, index: &'a QueryBuilder, place: Place) -> Self {
+        let own = Self::new(index, self.occasion, self.spent);
+        Self { root: self.root, is_exact: self.is_exact, place, ..own }
     }
 
     fn done(self, query: Box<dyn Query>) -> Built {
@@ -1036,8 +1095,13 @@ impl Building<'_> {
                 )));
             }
         };
+        if self.reaches_out
+            && let Some(query) = self.further_out(kind, body)?
+        {
+            return Ok(query);
+        }
         if let Some(level) = self.level_of(body) {
-            let inside = Building::new(level, self.occasion, self.spent);
+            let inside = self.at(level, Place { level: level.level(), ..Place::default() });
             let inner = inside.deeper(|| inside.clause_of(kind, body))?.into();
             return Ok(Box::new(Bare { inner, level: level.level() }));
         }

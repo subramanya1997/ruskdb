@@ -943,10 +943,8 @@ does nothing of all this.
 
 What is different from Elasticsearch:
 
-- For nested objects, `dense_vector`, `significant_text`, `collapse` in
-  `inner_hits` and `explain` in `top_hits` are refused. So is a
-  document whose objects have a new field with a list of 128 or more floats,
-  which would become a `dense_vector`.
+- For nested objects, `significant_text`, `collapse` in `inner_hits` and
+  `explain` in `top_hits` are refused.
 - Inner hits cannot be sorted by a field of the document around them, nor
   documents by a `constant_keyword` field with `nested`.
 - In the hits themselves, words of objects are marked wherever they are in the
@@ -954,8 +952,9 @@ What is different from Elasticsearch:
   Elasticsearch, too, but it marks nothing in fields with `term_vector`. In
   fields with `store` neither does. In `inner_hits` only what matches is
   marked.
-- Fields of features (`sparse_vector`, `rank_feature`, `rank_features`) cannot
-  be in objects with `include_in_parent` or `include_in_root`.
+- Fields of vectors and features (`dense_vector`, `sparse_vector`,
+  `rank_feature`, `rank_features`) cannot be in objects with
+  `include_in_parent` or `include_in_root`.
 - Objects do not count as documents in `_stats` and `_cat/indices`.
 - Scores go by how common a word is among the objects of a path, or among the
   documents. Elasticsearch counts both together, which makes a difference for
@@ -1367,6 +1366,12 @@ An index without vectors has no such file, and nothing looks for one.
   by document, so that one is held apart from the source, with the weights as
   the index has them. With `exclude_source_vectors: false` a mapping means
   what it says, and what it leaves out is gone with the next update.
+- **Nested objects** with vectors have a file of their own at each level. A
+  `knn` section finds each document once, by its nearest object, so `k` counts
+  documents; the same goes for a clause in `nested`, for whatever that turns
+  its objects into. Filters may be about the objects, about what they are in
+  and about the documents. `inner_hits` shows the objects that pass them, the
+  nearest first.
 - **Scripts** read the same file, a window of documents at a time, and compare
   vectors with functions of their own (`cosineSimilarity`, `dotProduct`,
   `l1norm`, `l2norm`, `hamming`).
