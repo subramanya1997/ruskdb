@@ -668,9 +668,9 @@ async fn waiting_updates_become_one_commit() {
     for request in requests {
         request.await.unwrap();
     }
-    // Besides those that add the new fields to the mapping, one per request.
-    let commits = version(&near).await - before - 20;
-    assert!(commits < 20, "{commits} commits");
+    // One alone would take two each: for its fields and for its document.
+    let commits = version(&near).await - before;
+    assert!(commits < 40, "{commits} commits");
     let x = read(&near, "x").await.unwrap();
     assert!((0..20).all(|i| x[format!("own{i}")] == i), "{x}");
     assert_eq!(near.search.count("logs", None).await.unwrap(), 22);

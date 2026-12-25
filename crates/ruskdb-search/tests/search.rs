@@ -1,7 +1,10 @@
 //! Search behaviour end to end: correctness across splits, ranking, paging,
 //! sorting, aggregations, pruning and I/O cost.
 
+use std::time::Duration;
+
 use ruskdb_common::{Error, FieldType};
+use ruskdb_storage::{Storage, StorageOptions};
 use ruskdb_testkit::{LogGenerator, TestCluster, index_config, logs_config};
 use serde_json::{Value, json};
 
@@ -372,6 +375,31 @@ async fn warm_queries_do_no_io_and_cold_ones_recover() {
     let cold = c.search("books", query).await.unwrap();
     assert_eq!(cold.stats.splits_opened, 3);
     assert_eq!(cold.hits.iter().map(|h| h.id.clone()).collect::<Vec<_>>(), first);
+}
+
+/// Threads that wait for a split to be read must not be those that read it.
+#[test]
+fn more_cold_reads_than_threads_still_finish() {
+    let few_threads =
+        tokio::runtime::Builder::new_multi_thread().max_blocking_threads(4).enable_all().build();
+    few_threads.unwrap().block_on(async {
+        let bucket = tempfile::tempdir().unwrap();
+        // Small blocks, so that every document has to be asked for.
+        let options = StorageOptions {
+            block_size: 1 << 10,
+            simulated_latency: Duration::from_millis(1),
+            ..Default::default()
+        };
+        let storage = Storage::from_uri(bucket.path().to_str().unwrap(), options).unwrap();
+        let c = TestCluster::on(storage, |_| {});
+        c.create_index(logs_config("logs")).await;
+        c.ingest_lines("logs", LogGenerator::with_vocabulary(3, 5_000).docs(400)).await.unwrap();
+        c.storage.clear_cache();
+        c.search.clear_readers(false).await;
+        let search = c.search("logs", json!({ "size": 300 }));
+        let answer = tokio::time::timeout(Duration::from_secs(60), search).await.expect("an answer").unwrap();
+        assert_eq!(answer.hits.len(), 300);
+    });
 }
 
 #[tokio::test(flavor = "multi_thread")]

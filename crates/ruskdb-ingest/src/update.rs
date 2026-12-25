@@ -18,12 +18,13 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use parking_lot::Mutex;
-use ruskdb_common::{Error, Problem, Result};
-use ruskdb_split::{Built, DocMapper, DocNumbers, Names, ROUTING_FIELD, read_error};
+use ruskdb_common::{Error, Mapping, Problem, Result};
+use ruskdb_split::{Built, DocMapper, DocNumbers, Names, NewFields, ROUTING_FIELD, read_error};
 use tantivy::schema::Value as _;
 use tantivy::{DocAddress, TantivyDocument};
 use tokio::sync::{Semaphore, oneshot};
 
+use crate::growth::{MAX_GROWTHS, grow, never_settled};
 use crate::ids::Opened;
 use crate::indexer::{self, Done, Draft, IndexerContext, SeqNo, merge_time_range};
 use crate::patch::merge;
@@ -62,16 +63,24 @@ struct Worked {
     done: Vec<Done>,
     /// What it leaves. `None` if everything stays as it is.
     change: Option<Change>,
+    /// Fields that have to be added to the mapping before.
+    missing: NewFields,
 }
 
 /// What came of a round.
-struct Round {
-    /// The chains, in their order.
-    worked: Vec<Worked>,
-    /// The ids whose documents had changed by then, for which nothing was
-    /// done.
-    refused: HashSet<String>,
-    first_seq_no: u64,
+enum Round {
+    Published {
+        /// The chains, in their order.
+        worked: Vec<Worked>,
+        /// The ids whose documents had changed by then, for which nothing was
+        /// done.
+        refused: HashSet<String>,
+        first_seq_no: u64,
+    },
+    /// Nothing: the documents had changed before they could be read.
+    Outrun,
+    /// Nothing, for want of these fields. With the numbers of the chains.
+    Lacking(Vec<(usize, NewFields)>),
 }
 
 /// What came of each step: the waiter, the place among its documents, and
@@ -163,13 +172,23 @@ async fn commit(ctx: &Arc<IndexerContext>, mut chains: Vec<Chain>) -> Results {
     // Lookups want them sorted.
     chains.sort_unstable_by(|a, b| a.id.cmp(&b.id));
     let mut chains: Vec<Arc<Chain>> = chains.into_iter().map(Arc::new).collect();
+    let (mut growths, mut unmapped) = (0, Arc::new(HashMap::new()));
     for round in 0..MAX_ROUNDS {
         if chains.is_empty() {
             break;
         }
         let returned = Returned::so_far(&chains, &results);
-        match run_round(ctx, chains.clone(), returned, round > 0).await {
-            Ok(Some(Round { worked, refused, first_seq_no })) => {
+        let mut ran = run_round(ctx, chains.clone(), returned, unmapped.clone(), round > 0).await;
+        if let Ok(Round::Lacking(missing)) = &ran {
+            growths += 1;
+            match map_fields(ctx, missing, growths).await {
+                Ok(refused) => Arc::make_mut(&mut unmapped)
+                    .extend(refused.into_iter().map(|(number, why)| (chains[number].id.clone(), why))),
+                Err(error) => ran = Err(error),
+            }
+        }
+        match ran {
+            Ok(Round::Published { worked, refused, first_seq_no }) => {
                 let mut left = Vec::new();
                 for (chain, worked) in chains.into_iter().zip(worked) {
                     if refused.contains(&chain.id) {
@@ -188,7 +207,7 @@ async fn commit(ctx: &Arc<IndexerContext>, mut chains: Vec<Chain>) -> Results {
                 }
                 chains = left;
             }
-            Ok(None) => {}
+            Ok(Round::Outrun | Round::Lacking(_)) => {}
             Err(error) => {
                 let error = Arc::new(error);
                 for chain in chains {
@@ -209,14 +228,37 @@ async fn commit(ctx: &Arc<IndexerContext>, mut chains: Vec<Chain>) -> Results {
     results
 }
 
-/// Works out the chains and publishes what comes of them. `None` if the
-/// documents could not even be read before they changed.
+/// Adds what chains lack to the mapping. Returns those, by their number, for
+/// which that is not possible, and why.
+async fn map_fields(
+    ctx: &IndexerContext,
+    missing: &[(usize, NewFields)],
+    growths: usize,
+) -> Result<HashMap<usize, Error>> {
+    if growths > MAX_GROWTHS {
+        return Ok(missing.iter().map(|(number, _)| (*number, never_settled())).collect());
+    }
+    let last_rounds = growths > MAX_GROWTHS / 2;
+    let grown = grow(&ctx.metastore, &ctx.index, &ctx.uuid, missing, last_rounds).await?;
+    let manifest = match grown.manifest {
+        Some(manifest) => manifest,
+        None => ctx.metastore.manifest(&ctx.index, KNOWN_FOR).await?,
+    };
+    if manifest.uuid == ctx.uuid {
+        ctx.mappers.follow(&manifest)?;
+    }
+    Ok(grown.refused)
+}
+
+/// Works out the chains and publishes what comes of them. The fields of those
+/// that are `unmapped` cannot be added.
 async fn run_round(
     ctx: &Arc<IndexerContext>,
     chains: Vec<Arc<Chain>>,
     returned: Returned,
+    unmapped: Arc<HashMap<String, Error>>,
     look_again: bool,
-) -> Result<Option<Round>> {
+) -> Result<Round> {
     // An old manifest will do for a start: using one is noticed.
     let max_age = if look_again { Duration::ZERO } else { KNOWN_FOR };
     let base = ctx.metastore.manifest(&ctx.index, max_age).await?;
@@ -227,7 +269,7 @@ async fn run_round(
     let ids: Arc<Vec<String>> = Arc::new(chains.iter().map(|chain| chain.id.clone()).collect());
     let mut found = HashMap::new();
     publisher.look_up(&base, &ids, &mut found).await?;
-    let Some(deleted) = publisher.deleted_of(&base, &found).await? else { return Ok(None) };
+    let Some(deleted) = publisher.deleted_of(&base, &found).await? else { return Ok(Round::Outrun) };
     let mut live = live_places(&found, &deleted, |_| true);
     let places: Vec<Vec<Place>> =
         chains.iter().map(|chain| live.remove(chain.id.as_str()).unwrap_or_default()).collect();
@@ -269,6 +311,7 @@ async fn run_round(
             first_places,
             splits,
             returned,
+            unmapped,
             draft,
         });
         let chunks =
@@ -285,16 +328,21 @@ async fn run_round(
         let draft = worker.draft.lock().take();
         Ok::<_, Error>((chunks.into_iter().flatten().collect::<Vec<_>>(), draft))
     };
-    let (worked, draft) = match working.await {
+    let (mut worked, draft): (Vec<Worked>, _) = match working.await {
         Ok(done) => done,
         // The splits may have been removed, by a merge or with the index.
-        Err(_) if publisher.is_outdated(&base).await? => return Ok(None),
+        Err(_) if publisher.is_outdated(&base).await? => return Ok(Round::Outrun),
         Err(e) => return Err(e),
     };
+    let missing = worked.iter_mut().map(|worked| std::mem::take(&mut worked.missing)).enumerate();
+    let missing: Vec<_> = missing.filter(|(_, missing)| !missing.is_empty()).collect();
+    if !missing.is_empty() {
+        return Ok(Round::Lacking(missing));
+    }
     let changes = ids.iter().zip(&worked).filter_map(|(id, worked)| Some((id.clone(), worked.change?)));
     let written = WrittenIds { expected, changes: changes.collect(), ids, operations };
     let published = indexer::publish(ctx, draft, &written, found, waiters.len()).await?;
-    Ok(Some(Round { worked, refused: published.refused, first_seq_no: published.first_seq_no }))
+    Ok(Round::Published { worked, refused: published.refused, first_seq_no: published.first_seq_no })
 }
 
 /// The bytes of documents that each caller gets back, by its number. One
@@ -342,6 +390,8 @@ struct Worker {
     first_places: Vec<u64>,
     splits: HashMap<String, Opened>,
     returned: Returned,
+    /// Ids of documents with fields that cannot be added to the mapping.
+    unmapped: Arc<HashMap<String, Error>>,
     /// The new documents. `None` as long as there are none.
     draft: Mutex<Option<Draft>>,
 }
@@ -366,14 +416,19 @@ impl Worker {
                 uuid: &self.ctx.uuid,
                 mapper: &self.mapper,
                 returned: &self.returned,
+                unmapped: self.unmapped.get(&chain.id),
                 first_place: self.first_places[number],
             };
-            let (done, end) = work_out(&context, chain, there, &mut multi_valued);
+            let mut missing = Mapping::default();
+            let (done, end) = work_out(&context, chain, there, &mut multi_valued, &mut missing);
+            let missing = missing.properties;
             let change = match &end {
                 End::Kept => None,
                 End::Removed(change) | End::Written { change, .. } => Some(*change),
             };
-            if let End::Written { mut doc, timestamp, bytes, routing, change } = end {
+            if let End::Written { mut doc, times, bytes, routing, change } = end
+                && missing.is_empty()
+            {
                 if let Some(place) = change.place {
                     self.mapper.set_place(&mut doc, place);
                 }
@@ -381,7 +436,7 @@ impl Worker {
                     self.mapper.set_routing(&mut doc, routing);
                 }
                 source_bytes += bytes;
-                time_range = merge_time_range(time_range, timestamp.map(|t| (t, t)));
+                time_range = merge_time_range(time_range, times);
                 let writer = {
                     let mut draft = self.draft.lock();
                     if draft.is_none() {
@@ -391,7 +446,7 @@ impl Worker {
                 };
                 writer.add_document(doc).map_err(|e| Error::Index(e.to_string()))?;
             }
-            out.push(Worked { done, change });
+            out.push(Worked { done, change, missing });
         }
         if let Some(draft) = &mut *self.draft.lock() {
             draft.source_bytes += source_bytes;
@@ -446,6 +501,8 @@ struct Context<'a> {
     uuid: &'a str,
     mapper: &'a DocMapper,
     returned: &'a Returned,
+    /// Why the fields it brings cannot be added to the mapping.
+    unmapped: Option<&'a Error>,
     first_place: u64,
 }
 
@@ -483,24 +540,35 @@ enum End {
     Removed(Change),
     Written {
         doc: TantivyDocument,
-        timestamp: Option<i64>,
+        times: Option<(i64, i64)>,
         bytes: usize,
         routing: Option<String>,
         change: Change,
     },
 }
 
-/// Applies the steps of a chain to what is `there`.
+/// Applies the steps of a chain to what is `there`. If fields turn out to be
+/// `missing` from the mapping, it is to be done again once they are there.
 fn work_out(
     context: &Context<'_>,
     chain: &Chain,
     there: There,
     multi_valued: &mut BTreeSet<String>,
+    missing_fields: &mut Mapping,
 ) -> (Vec<Done>, End) {
-    let Context { index, uuid, mapper, returned, first_place } = *context;
+    let Context { index, uuid, mapper, returned, unmapped, first_place } = *context;
     // An index from before versions were kept has only first ones.
     let versioned = mapper.system_fields().is_some();
-    let mut build = |raw: &str| build(mapper, &chain.id, raw, multi_valued);
+    let mut build = |raw: &str| {
+        let built = build(mapper, &chain.id, raw, multi_valued)?;
+        match unmapped {
+            Some(why) if !built.missing.is_empty() => Err(why.clone()),
+            _ => {
+                missing_fields.add_missing(&built.missing);
+                Ok(built)
+            }
+        }
+    };
     let (mut now, mut deleted_version) = (there.live, there.deleted_version);
     // The document made of `now`, if that has been necessary already.
     let mut built = None;
@@ -622,17 +690,14 @@ fn work_out(
             End::Removed(Change { place: None, version, remember: true })
         }
         (true, Some(now)) => match built.map_or_else(|| build(&now.raw), Ok) {
-            // Fields that only the document there was has, and the mapping
-            // still lacks, stay unindexed: those of the changes were added
-            // when they arrived.
-            Ok(Built { doc, timestamp, .. }) => {
+            Ok(Built { doc, times, .. }) => {
                 let place = match now.seq_no {
                     SeqNo::Place(place) => Some(place),
                     SeqNo::Known(_) => None,
                 };
                 let version = NewVersion::Exactly(now.version);
                 let change = Change { place, version, remember: false };
-                End::Written { doc, timestamp, bytes: now.raw.len(), routing: now.routing, change }
+                End::Written { doc, times, bytes: now.raw.len(), routing: now.routing, change }
             }
             // Checked before it got here. If it fails all the same, none of
             // it has happened.

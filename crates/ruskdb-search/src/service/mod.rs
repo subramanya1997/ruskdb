@@ -7,6 +7,7 @@ mod gather;
 mod inner;
 mod maintenance;
 mod possible;
+mod validate;
 mod vocabulary;
 
 use std::collections::{BTreeMap, HashMap};
@@ -32,6 +33,7 @@ use crate::request::{SearchRequest, SourceFilter, TrackTotal};
 use crate::response::{Hit, SearchResponse};
 use crate::suggest::Vocabulary;
 
+pub use validate::Validated;
 pub use vocabulary::SuggestResponse;
 
 #[derive(Debug, Clone)]

@@ -85,6 +85,12 @@ pub const CURRENT_FORMAT: u32 = 3;
 /// Fields an index may have unless its settings say otherwise.
 const MAX_FIELDS: u64 = 1000;
 
+/// Objects within objects, unless the index says otherwise.
+const MAX_DEPTH: u64 = 20;
+
+/// Largest the full names of all fields may be together.
+const MAX_NAMES_BYTES: usize = 4 << 20;
+
 fn original_format() -> u32 {
     1
 }
@@ -170,10 +176,16 @@ impl IndexConfig {
         self.number("mapping.field_name_length.limit")
     }
 
-    /// Refuses a mapping with names that are too long. To be called for those
-    /// that are given, not for what there is already: the limit may have been
-    /// lower then.
-    pub fn check_names(&self, mapping: &Mapping) -> Result<()> {
+    /// Objects within objects that a mapping may have, with the field in the
+    /// innermost.
+    pub fn max_depth(&self) -> u64 {
+        self.number("mapping.depth.limit").unwrap_or(MAX_DEPTH).min(mapping::DEEPEST as u64)
+    }
+
+    /// Refuses a mapping that is too deep or has names that are too long. To
+    /// be called for what is given, not for what there is already: the limits
+    /// may have been others then.
+    pub fn check_shape(&self, mapping: &Mapping) -> Result<()> {
         fn check(fields: &BTreeMap<String, FieldMapping>, max: u64) -> Result<()> {
             for (name, field) in fields {
                 if name_length(name) > max {
@@ -186,6 +198,9 @@ impl IndexConfig {
             }
             Ok(())
         }
+        if mapping.depth() as u64 > self.max_depth() {
+            return Err(mapping::in_mapping(mapping::too_deep(self.max_depth())));
+        }
         self.max_name().map_or(Ok(()), |max| check(&mapping.properties, max))
     }
 
@@ -197,7 +212,7 @@ impl IndexConfig {
 
     /// Adds `new` to the mapping. Returns whether that changed anything.
     pub fn grow(&mut self, new: &Mapping) -> Result<bool> {
-        self.check_names(new)?;
+        self.check_shape(new)?;
         let mut mapping = self.mapping.clone();
         mapping.merge(new)?;
         if mapping == self.mapping {
@@ -209,10 +224,11 @@ impl IndexConfig {
     /// Adds fields found in documents, unless they have been added in the
     /// meantime. Returns whether that changed anything.
     pub fn discover(&mut self, fields: &BTreeMap<String, FieldMapping>) -> Result<bool> {
-        let mut mapping = self.mapping.clone();
-        if !mapping.add_missing(fields) {
+        if !self.mapping.lacks(fields) {
             return Ok(false);
         }
+        let mut mapping = self.mapping.clone();
+        mapping.add_missing(fields);
         self.replace_mapping(mapping).map(|()| true)
     }
 
@@ -227,6 +243,15 @@ impl IndexConfig {
         let limit = self.max_fields();
         if mapping.num_fields() > self.mapping.num_fields() && mapping.num_fields() as u64 > limit {
             let reason = format!("Limit of total fields [{limit}] has been exceeded");
+            return Err(Problem::bad("illegal_argument_exception", reason).into());
+        }
+        // The mapping is written anew with each commit, and every node holds
+        // it. Elasticsearch has no such limit.
+        let names = |mapping: &Mapping| mapping.leaves().iter().map(|leaf| leaf.path.len()).sum::<usize>();
+        let now = names(&mapping);
+        if now > MAX_NAMES_BYTES && now > names(&self.mapping) {
+            let most = MAX_NAMES_BYTES >> 20;
+            let reason = format!("The names of all fields together are longer than {most} MiB");
             return Err(Problem::bad("illegal_argument_exception", reason).into());
         }
         self.mapping = mapping;

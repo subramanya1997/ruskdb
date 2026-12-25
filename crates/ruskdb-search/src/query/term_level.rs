@@ -186,6 +186,12 @@ impl Building<'_> {
         }
         let by_word = self.index.in_dictionary(name)?;
         let term = match (field_type, self.index.mapper.mapped(name)) {
+            (FieldType::Date, Some(mapped)) if !self.index.is_old() => {
+                let (first, last) = dates::period(mapped, value, self.now)?;
+                let term = |nanos| Term::from_field_date(field, DateTime::from_timestamp_nanos(nanos));
+                let within = RangeQuery::new(Bound::Included(term(first)), Bound::Included(term(last)));
+                return Ok(ConstantQuery::boxed(Box::new(within), 1.0));
+            }
             (FieldType::Date, Some(mapped)) => {
                 let moment = dates::moment(mapped, value, self.now)?;
                 moment.map(|nanos| Term::from_field_date(field, DateTime::from_timestamp_nanos(nanos)))
@@ -251,10 +257,13 @@ impl Building<'_> {
                 (FieldType::Text, _) if self.index.is_old() => {
                     Some(Term::from_field_text(field, &scalar_text(value)?.to_lowercase()))
                 }
-                (FieldType::Long | FieldType::UnsignedLong, Some(mapped)) => {
-                    let whole = mapped.whole_bound(value, inclusive, is_upper);
-                    let whole = whole.map_err(|why| cannot_have(name, why))?;
-                    return Ok(whole.map(|scalar| Bound::Included(scalar_term(field, scalar))));
+                (
+                    FieldType::Long | FieldType::UnsignedLong | FieldType::Double | FieldType::Ip,
+                    Some(mapped),
+                ) => {
+                    let bound = mapped.bound(value, inclusive, is_upper);
+                    let bound = bound.map_err(|why| cannot_have(name, why))?;
+                    return Ok(bound.map(|bound| bound.map(|scalar| scalar_term(field, scalar))));
                 }
                 _ => self.index.term(name, value)?,
             };

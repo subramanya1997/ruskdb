@@ -176,6 +176,7 @@ pub fn required_role(method: &Method, path: &str) -> Option<Role> {
         (Some("_resolve"), _) => return Some(Role::Read),
         // Continuing and ending searches, which are in the path or the body.
         (Some("_search"), Some("scroll")) | (Some("_pit"), None) => return Some(Role::Read),
+        (Some("_validate"), Some("query")) => return Some(Role::Read),
         (Some("_index_template" | "_component_template" | "_template" | "_alias" | "_aliases"), _) => {
             return Some(reading_or(Role::Admin));
         }
@@ -185,6 +186,7 @@ pub fn required_role(method: &Method, path: &str) -> Option<Role> {
     match path.split('/').nth(2) {
         Some("_doc" | "_source") => return Some(reading_or(Role::Write)),
         Some("_create" | "_update") => return Some(Role::Write),
+        Some("_explain" | "_validate") => return Some(Role::Read),
         Some("_alias" | "_aliases" | "_block" | "_mapping" | "_settings") => {
             return Some(reading_or(Role::Admin));
         }
@@ -199,9 +201,9 @@ pub fn required_role(method: &Method, path: &str) -> Option<Role> {
         return Some(Role::Write);
     }
     // Searching is a read even though clients send it as POST.
-    if matches!(last, "_search" | "_msearch" | "_mget" | "_count" | "_suggest" | "_pit")
-        || matches!(*method, Method::GET | Method::HEAD)
-    {
+    const SEARCHES: &[&str] =
+        &["_search", "_msearch", "_mget", "_count", "_suggest", "_pit", "_analyze", "_field_caps"];
+    if SEARCHES.contains(&last) || matches!(*method, Method::GET | Method::HEAD) {
         return Some(Role::Read);
     }
     // What is left creates or deletes indexes.
@@ -290,6 +292,11 @@ mod tests {
             (Method::DELETE, "/_search/scroll"),
             (Method::POST, "/logs/_pit"),
             (Method::DELETE, "/_pit"),
+            (Method::POST, "/_validate/query"),
+            (Method::POST, "/logs/_validate/query"),
+            (Method::POST, "/logs/_explain/_bulk"),
+            (Method::POST, "/_field_caps"),
+            (Method::POST, "/logs/_field_caps"),
             (Method::GET, "/logs"),
             (Method::HEAD, "/logs"),
             (Method::GET, "/logs/_stats"),
@@ -305,6 +312,10 @@ mod tests {
             (Method::GET, "/_mget"),
             (Method::POST, "/_mget"),
             (Method::POST, "/logs/_mget"),
+            (Method::GET, "/_analyze"),
+            (Method::POST, "/_analyze"),
+            (Method::GET, "/logs/_analyze"),
+            (Method::POST, "/logs/_analyze"),
             (Method::GET, "/_alias"),
             (Method::GET, "/logs/_alias/a"),
             (Method::HEAD, "/_alias/a"),
@@ -331,6 +342,7 @@ mod tests {
             (Method::POST, "/logs/_update/7"),
             (Method::POST, "/logs/_update/_search"),
             (Method::POST, "/logs/_update/_mget"),
+            (Method::POST, "/logs/_doc/_analyze"),
             (Method::GET, "/logs/_update/7"),
         ] {
             assert_eq!(role(method.clone(), path), Some(Role::Write), "{method} {path}");

@@ -21,6 +21,14 @@ impl ConstantQuery {
         }
     }
 
+    pub fn inner(&self) -> &dyn Query {
+        &*self.inner
+    }
+
+    pub fn score(&self) -> Score {
+        self.score
+    }
+
     /// `query` with its scores multiplied, if they are not constant already.
     pub fn boosted(&self, boost: Score) -> Box<dyn Query> {
         Box::new(Self { inner: self.inner.clone(), score: self.score * boost })

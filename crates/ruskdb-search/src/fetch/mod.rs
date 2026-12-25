@@ -11,9 +11,10 @@ use ruskdb_split::{DocNumbers, SplitNumbers, read_error};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 use tantivy::query::{EnableScoring, Explanation, Query};
-use tantivy::schema::Value as _;
+use tantivy::schema::{Schema, Value as _};
 use tantivy::{DocSet, TantivyDocument};
 
+use crate::describe::with_names;
 use crate::highlight::Highlighter;
 use crate::leaf::{SplitStats, err};
 use crate::request::{SearchRequest, SourceFilter, StoredFields};
@@ -191,7 +192,7 @@ impl Fetcher {
         }
         if let Some(Scoring { query, passes }) = &self.explain {
             let weight = query.weight(scoring).map_err(err)?;
-            let first = explained(&weight.explain(segment, doc).map_err(err)?)?;
+            let first = explained(&weight.explain(segment, doc).map_err(err)?, segment.schema())?;
             hit.explanation = Some(rescore::explain(passes, first, split, segment, doc)?);
         }
         Ok(hit)
@@ -225,16 +226,24 @@ impl Fetcher {
 }
 
 /// How a score came about, in Elasticsearch's shape.
-pub(crate) fn explained(explanation: &Explanation) -> Result<Value> {
-    fn shape(node: &Value) -> Value {
-        let mut description = node["description"].as_str().unwrap_or_default().to_string();
+pub(crate) fn explained(explanation: &Explanation, schema: &Schema) -> Result<Value> {
+    fn shape(node: &Value, schema: &Schema) -> Value {
+        let mut description = match node["description"].as_str().unwrap_or_default() {
+            "AllQuery" => "*:*".to_string(),
+            description => with_names(description, schema),
+        };
         for context in node["context"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-            description.push_str(&format!(" [{context}]"));
+            let context = with_names(context, schema);
+            match context.strip_prefix("Term=") {
+                Some(term) => description = format!("weight({term}), product of:"),
+                None => description.push_str(&format!(" [{context}]")),
+            }
         }
-        let details: Vec<Value> = node["details"].as_array().into_iter().flatten().map(shape).collect();
+        let details = node["details"].as_array().into_iter().flatten();
+        let details: Vec<Value> = details.map(|node| shape(node, schema)).collect();
         json!({ "value": node["value"], "description": description, "details": details })
     }
     // Its parts cannot be reached but by writing it.
     let text = serde_json::to_string(explanation).map_err(Error::internal)?;
-    Ok(shape(&serde_json::from_str(&text).map_err(Error::internal)?))
+    Ok(shape(&serde_json::from_str(&text).map_err(Error::internal)?, schema))
 }

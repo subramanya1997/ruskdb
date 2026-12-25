@@ -2,6 +2,7 @@
 //! endpoints for operations and benchmarking.
 
 mod aliases;
+mod analyze;
 mod asked;
 mod bulk;
 mod conditions;
@@ -14,6 +15,7 @@ mod maintain;
 mod manage;
 mod msearch;
 mod options;
+mod queries;
 mod resolve;
 mod search;
 mod setting_rules;
@@ -42,6 +44,7 @@ pub fn router(node: Node) -> Router {
         .route("/", get(info))
         .route("/_cluster/health", get(health))
         .route("/_cat/indices", get(index::cat_indices))
+        .route("/_analyze", get(analyze::analyze).post(analyze::analyze))
         .route("/_bulk", post(bulk::bulk).put(bulk::bulk))
         .route("/_mget", get(documents::mget_all).post(documents::mget_all))
         .route("/_search", get(search::search_all).post(search::search_all))
@@ -66,6 +69,7 @@ pub fn router(node: Node) -> Router {
         .route("/{index}/_suggest", get(keys::suggest).post(keys::suggest))
         .route("/{index}/_disk_usage", get(keys::disk_usage))
         .route("/{index}", get(index::get_index).put(index::create_index).delete(index::delete_index))
+        .route("/{index}/_analyze", get(analyze::analyze_in).post(analyze::analyze_in))
         .route("/{index}/_bulk", post(bulk::bulk_into).put(bulk::bulk_into))
         .route("/{index}/_doc", post(documents::index))
         .route(
@@ -80,6 +84,9 @@ pub fn router(node: Node) -> Router {
         .route("/{index}/_source/{id}", get(documents::get_source))
         .route("/{index}/_mget", get(documents::mget).post(documents::mget))
         .route("/{index}/_search", get(search::search).post(search::search))
+        .route("/_validate/query", get(queries::validate_all).post(queries::validate_all))
+        .route("/{index}/_validate/query", get(queries::validate).post(queries::validate))
+        .route("/{index}/_explain/{id}", get(queries::explain).post(queries::explain))
         .route("/{index}/_count", get(search::count).post(search::count))
         .route("/{index}/_stats", get(index::index_stats))
         .route("/_mapping", get(index::get_mapping_all))
