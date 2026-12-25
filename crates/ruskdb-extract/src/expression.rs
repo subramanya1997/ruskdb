@@ -10,8 +10,9 @@ use std::time::{Duration, Instant};
 use crate::machine::{Places, Program, TooManySteps};
 use crate::syntax::{self, Assert, Flavour, Greed, Node, Parsed};
 
-/// A compiled expression may take this many bytes.
-const SIZE_LIMIT: usize = 4 << 20;
+/// Bytes that a compiled expression may take. The smallest of these that is
+/// enough is what it is said to take, as the `regex` crate does not tell.
+const SIZES: [usize; 3] = [64 << 10, 512 << 10, 4 << 20];
 /// Steps for one text, whatever is done to it. They take a few nanoseconds.
 const STEPS: u64 = 20_000_000;
 /// Matches before the time they take is looked at, and how long it may be.
@@ -26,6 +27,7 @@ pub struct Expression {
     source: String,
     groups: Vec<Option<String>>,
     engine: Engine,
+    room: usize,
 }
 
 #[derive(Debug)]
@@ -43,13 +45,30 @@ impl Expression {
         if parsed.groups.len() > MOST_GROUPS {
             return Err(format!("the expression has more than {MOST_GROUPS} groups"));
         }
-        let program = || Program::new(&parsed, flavour);
+        let mut room = source.len();
+        let mut program = || {
+            let program = Program::new(&parsed, flavour)?;
+            room += program.room();
+            Ok::<_, String>(program)
+        };
         let engine = match (is_plain(&parsed.node, flavour), asks_for_last_line(&parsed.node)) {
             (false, _) => Engine::Stepped(program()?),
-            (true, true) => Engine::Almost(plain(&parsed, flavour)?, program()?),
-            (true, false) => Engine::Plain(plain(&parsed, flavour)?),
+            (true, last_line) => {
+                let program = last_line.then(&mut program).transpose()?;
+                let (regex, size) = plain(&parsed, flavour)?;
+                room += size;
+                match program {
+                    Some(program) => Engine::Almost(regex, program),
+                    None => Engine::Plain(regex),
+                }
+            }
         };
-        Ok(Expression { source: source.to_string(), groups: parsed.groups, engine })
+        Ok(Expression { source: source.to_string(), groups: parsed.groups, engine, room })
+    }
+
+    /// Bytes it takes at most, for those who keep many.
+    pub fn room(&self) -> usize {
+        self.room
     }
 
     pub fn source(&self) -> &str {
@@ -300,14 +319,17 @@ fn asks_for_last_line(node: &Node) -> bool {
     }
 }
 
-fn plain(parsed: &Parsed, flavour: Flavour) -> Result<regex::Regex, String> {
+fn plain(parsed: &Parsed, flavour: Flavour) -> Result<(regex::Regex, usize), String> {
     let mut out = String::new();
     write(&parsed.node, flavour, &mut out);
-    regex::RegexBuilder::new(&out).size_limit(SIZE_LIMIT).nest_limit(400).build().map_err(|error| match error
-    {
-        regex::Error::CompiledTooBig(_) => "the expression is too large".to_string(),
-        other => other.to_string(),
-    })
+    for size in SIZES {
+        match regex::RegexBuilder::new(&out).size_limit(size).nest_limit(400).build() {
+            Ok(regex) => return Ok((regex, size)),
+            Err(regex::Error::CompiledTooBig(_)) => {}
+            Err(other) => return Err(other.to_string()),
+        }
+    }
+    Err("the expression is too large".to_string())
 }
 
 /// Writes an expression the way the `regex` crate reads it.
@@ -488,7 +510,7 @@ mod tests {
                 if flavour == Flavour::Ruby && text.ends_with('\n') {
                     continue;
                 }
-                let regex = plain(&parsed, flavour).unwrap();
+                let (regex, _) = plain(&parsed, flavour).unwrap();
                 let expected = regex.captures(&text).map(|found| {
                     found
                         .iter()

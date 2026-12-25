@@ -4,7 +4,7 @@ use crate::civil::ISO_WEEKS;
 use crate::iso::{Iso, Part, Zone};
 use crate::named::{self, Read};
 use crate::parse;
-use crate::pattern::{self, Item};
+use crate::pattern::{self, Field, Item};
 use crate::print::{self, Shown};
 use crate::resolve::{Overflow, PATTERN_WEEKS, Refusal, Rules, Traits, resolve};
 use crate::zone::TimeZone;
@@ -29,6 +29,15 @@ pub struct DateFormat {
     readers: Vec<Reader>,
     writer: Writer,
     locale: Locale,
+}
+
+fn has(items: &[Item], says: &dyn Fn(&Item) -> bool) -> bool {
+    items.iter().any(|item| match item {
+        Item::Optional(items) => has(items, says),
+        Item::Either(items) => has(&items[..], says),
+        Item::Padded { item, .. } => has(std::slice::from_ref(item), says),
+        item => says(item),
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -71,6 +80,32 @@ impl DateFormat {
     /// The format as it was written.
     pub fn pattern(&self) -> &str {
         &self.pattern
+    }
+
+    /// Whether every pattern has a year, so that a text says which one.
+    pub fn says_year(&self) -> bool {
+        let is_year = |field: Field| matches!(field, Field::YearOfEra | Field::Year | Field::WeekYear);
+        let says = |item: &Item| match item {
+            Item::Number { field, .. } => is_year(*field) || *field == Field::JulianDay,
+            Item::ShortYear { .. } => true,
+            _ => false,
+        };
+        self.all_items(|items| has(items, &says))
+    }
+
+    /// Whether it has names of months, days or parts of the day, which
+    /// depend on the language.
+    pub fn says_names(&self) -> bool {
+        let says = |item: &Item| matches!(item, Item::Text { .. } | Item::DayPeriod(_));
+        !self.all_items(|items| !has(items, &says))
+    }
+
+    fn all_items(&self, holds: impl Fn(&[Item]) -> bool) -> bool {
+        self.readers.iter().all(|reader| match reader {
+            Reader::Pattern { items, .. } => holds(items),
+            // They start with the year and have no names.
+            _ => holds(&[Item::ShortYear { field: Field::Year, reserved: 0 }]),
+        })
     }
 
     /// The moment `text` stands for, in nanoseconds since the epoch. If the

@@ -86,3 +86,4 @@ pub use request::{
     Asked, CONTENT_TYPE, FOR_TEMPLATES, JSON_CONTENT, TEMPLATES, Which, check_options, check_stored,
     compile_once,
 };
+pub use text::{java_double, java_float};

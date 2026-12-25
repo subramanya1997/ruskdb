@@ -113,6 +113,16 @@ impl Grok {
         Ok(Grok { expression, captures, patterns: around })
     }
 
+    /// Bytes it takes at most.
+    pub fn room(&self) -> usize {
+        self.expression.room()
+    }
+
+    /// The names under which it captures something.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.captures.iter().map(|capture| capture.name.as_str())
+    }
+
     pub fn is_match(&self, text: &str) -> Result<bool, TooManySteps> {
         self.expression.is_match(text)
     }

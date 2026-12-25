@@ -56,6 +56,11 @@ pub struct TooManySteps;
 pub type Places = Vec<Option<(usize, usize)>>;
 
 impl Program {
+    /// Bytes it takes, roughly.
+    pub fn room(&self) -> usize {
+        self.ops.len() * size_of::<Op>()
+    }
+
     pub fn new(parsed: &Parsed, flavour: Flavour) -> Result<Program, String> {
         let groups = parsed.groups.len();
         let mut program = Program {

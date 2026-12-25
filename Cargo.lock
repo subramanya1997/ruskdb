@@ -2146,6 +2146,7 @@ dependencies = [
  "regex",
  "regex-automata",
  "ruskdb-common",
+ "ruskdb-extract",
  "rust-stemmers",
  "serde_json",
  "tantivy",
@@ -2241,6 +2242,24 @@ dependencies = [
  "tokio",
  "tracing",
  "ulid",
+]
+
+[[package]]
+name = "ruskdb-pipeline"
+version = "0.0.1"
+dependencies = [
+ "base64 0.22.1",
+ "indexmap",
+ "md-5",
+ "moka",
+ "parking_lot",
+ "ruskdb-common",
+ "ruskdb-dates",
+ "ruskdb-extract",
+ "ruskdb-script",
+ "serde_json",
+ "sha1",
+ "sha2",
 ]
 
 [[package]]
