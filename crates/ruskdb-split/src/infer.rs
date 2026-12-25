@@ -537,6 +537,8 @@ impl Finder<'_, '_> {
         key: &str,
         value: &Value,
     ) -> Result<()> {
+        // Names of the mapping are not looked at again.
+        check_key(key)?;
         if let Some((first, rest)) = key.split_once('.') {
             self.check_depth(parent, key, value)?;
             let inner = Map::from_iter([(rest.to_string(), value.clone())]);
