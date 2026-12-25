@@ -14,7 +14,7 @@ use super::response::{Failure, Tally};
 use super::run::{LARGE, Run};
 use crate::api::{describe, replicas};
 use crate::pipelines::{Arrived, End, Sent};
-use crate::streams::admit;
+use crate::streams::{admit, may_be_logs};
 
 /// Documents that go through pipelines together. They have a limited time for
 /// that, however many more there are.
@@ -83,6 +83,15 @@ impl Run {
         }
         let mut sent = Vec::new();
         for (name, docs) in changes.docs {
+            let is_new = matches!(request.kind, Kind::Copy(_)) && may_be_logs(&name);
+            if let (true, Some(first)) = (is_new, docs.first())
+                && let Err(error) =
+                    self.node.log_streams().await?.check(&name, first, std::iter::empty(), None)
+            {
+                let ids = docs.into_iter().map(|doc| doc.id);
+                written.fail_all(&name, ids, &error, request.options.proceed);
+                continue;
+            }
             match self.node.own_pipelines(&name).await {
                 Ok(own) => sent.extend(docs.into_iter().map(|input| {
                     let plan = own.plan(request.pipeline.as_deref(), &input);
@@ -107,7 +116,9 @@ impl Run {
                     End::Write => docs.entry(name).or_default().push(input),
                     // Done with, and one of those that were asked for.
                     End::Drop => written.tally.updated += 1,
-                    End::Fail(error) => written.fail_all(&name, [input.id], &error, request.options.proceed),
+                    End::Fail(failure) => {
+                        written.fail_all(&name, [input.id], &failure.error, request.options.proceed);
+                    }
                 }
             }
         }
@@ -200,7 +211,7 @@ impl Run {
         self.check_copies(index, docs.len()).await?;
         if let Kind::Copy(_) = self.operation.request.kind {
             let terms = Terms { uuid: None, together, copies: true };
-            return self.node.write_on(index, docs, self.operation.request.may_create, terms).await;
+            return self.node.write_on(index, docs.into(), self.operation.request.may_create, terms).await;
         }
         // Not to an index that has got the name since, nor to create one. A
         // pipeline may have sent them to one that was not searched, where they
@@ -214,7 +225,8 @@ impl Run {
             });
             return Ok(conflicts.collect());
         };
-        self.node.write_on(index, docs, false, Terms { uuid: Some(uuid), together, copies: false }).await
+        let terms = Terms { uuid: Some(uuid), together, copies: false };
+        self.node.write_on(index, docs.into(), false, terms).await
     }
 
     /// There is one copy of the data that anybody here knows of.

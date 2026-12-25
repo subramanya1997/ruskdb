@@ -9,13 +9,14 @@ use parking_lot::Mutex;
 use ruskdb_common::{Error, IndexConfig, Problem, Result, java_text};
 use ruskdb_ingest::{Action, Condition, DocInput, Finish, Finished, Unfinished, Upsert};
 use ruskdb_pipeline::{
-    CIRCULAR, Document, Flow, MAX_TIME, Pipeline, PipelineCounters, Pipelines as _, Run, Value, read,
-    write_map,
+    CIRCULAR, Document, FailedAt, Flow, MAX_TIME, Pipeline, PipelineCounters, Pipelines as _, Run, Value,
+    read, write_map,
 };
 
 use super::{Book, Waiting, Workshop, timestamp};
 use crate::Node;
 use crate::api::{Operation, check_id, describe, validation_failed};
+use crate::streams::LogStreams;
 use crate::templates::Templates;
 
 /// How old may be what is known of the settings of an index. Each write
@@ -121,7 +122,18 @@ pub(crate) enum End {
     Write,
     /// It is not to be written, and that is fine.
     Drop,
-    Fail(Error),
+    /// The document is as it was sent.
+    Fail(Failure),
+}
+
+/// Why a document did not make it.
+#[derive(Debug)]
+pub(crate) struct Failure {
+    pub error: Error,
+    pub at: Option<FailedAt>,
+    /// Whether it would be the same again. Otherwise the request was too
+    /// much, or what the document needs was not to be had.
+    pub for_good: bool,
 }
 
 /// A document between two pipelines.
@@ -136,6 +148,9 @@ struct Moving {
     names: Vec<String>,
     /// Once it has been read.
     document: Option<Document>,
+    /// What it was read from, for when it fails.
+    original: Option<String>,
+    failed_at: Option<FailedAt>,
     /// Those of the pipeline that ran first.
     counters: Option<Arc<PipelineCounters>>,
     counting: Option<Counting>,
@@ -186,6 +201,8 @@ impl Moving {
             plan: sent.plan,
             executed: Vec::new(),
             document: None,
+            original: None,
+            failed_at: None,
             counters: None,
             counting: None,
         }
@@ -204,9 +221,12 @@ impl Moving {
 
     fn read(&mut self, now: &str) -> Result<Document, Problem> {
         let raw = std::mem::take(self.text());
-        let source = match read(&raw).map_err(|why| why.of(&raw))? {
+        let source = read(&raw).map_err(|why| why.of(&raw));
+        let is_empty = raw.trim_ascii().is_empty();
+        self.original = Some(raw);
+        let source = match source? {
             Value::Map(source) => source,
-            Value::Null if raw.trim_ascii().is_empty() => {
+            Value::Null if is_empty => {
                 return Err(Problem::bad("parse_exception", "request body is required"));
             }
             _ => return Err(illegal("a document has to be an object")),
@@ -245,10 +265,13 @@ impl Moving {
                 Some(document) => document,
                 None => self.read(now)?,
             };
-            let flow = run.pipeline(&pipeline, &mut document);
-            let flow = flow.map_err(|why| match why.reason == CIRCULAR {
-                true => self.no_source(&id).because(why),
-                false => why,
+            let flow = run.pipeline(&pipeline, &mut document).map_err(|why| {
+                self.failed_at = run.failed_at();
+                if why.reason != CIRCULAR {
+                    return why;
+                }
+                self.failed_at = self.failed_at.take().map(|at| FailedAt { kind: None, tag: None, ..at });
+                self.no_source(&id).because(why)
             })?;
             if flow == Flow::Drop {
                 return Ok(Way::Dropped);
@@ -258,7 +281,7 @@ impl Moving {
             self.document = Some(document);
             self.executed.push(id.clone());
             if name != self.name {
-                self.moves(name, &id, is_last)?;
+                self.moves(name, &id, is_last, &book.logs)?;
                 return Ok(Way::Moved);
             }
         }
@@ -274,13 +297,29 @@ impl Moving {
     }
 
     /// Notes that a pipeline has chosen another index.
-    fn moves(&mut self, name: String, pipeline: &str, is_last: bool) -> Result<(), Problem> {
+    fn moves(
+        &mut self,
+        name: String,
+        pipeline: &str,
+        is_last: bool,
+        logs: &LogStreams,
+    ) -> Result<(), Problem> {
         let id = self.input.id.as_deref().unwrap_or("null");
         if is_last {
             return Err(illegal_state(format!(
                 "final pipeline [{pipeline}] can't change the target index (from [{}] to [{name}]) for document \
                  [{id}]",
                 self.name
+            )));
+        }
+        if let Some(stream) = logs.parent_of(&name)
+            && !self.names.iter().any(|before| before == stream)
+        {
+            return Err(illegal(format!(
+                "Pipeline [{pipeline}] can't change the target index (from [{}] to [{stream}] child stream \
+                 [{name}]) History: [{}]",
+                self.name,
+                self.names.join(", ")
             )));
         }
         let known = self.names.contains(&name);
@@ -335,12 +374,19 @@ impl Moving {
         Ok(())
     }
 
-    fn arrive(mut self, end: Result<End, Problem>) -> (usize, Arrived) {
-        let end = end.unwrap_or_else(|problem| End::Fail(problem.into()));
-        if let (End::Fail(_), Some(counting)) = (&end, &mut self.counting) {
+    fn arrive(self, end: End) -> (usize, Arrived) {
+        (self.place, Arrived { name: self.name, input: self.input, executed: self.executed, end })
+    }
+
+    fn fail(mut self, problem: Problem, for_good: bool) -> (usize, Arrived) {
+        if let Some(counting) = &mut self.counting {
             counting.failed = true;
         }
-        (self.place, Arrived { name: self.name, input: self.input, executed: self.executed, end })
+        if let Some(original) = self.original.take() {
+            *self.text() = original;
+        }
+        let failure = Failure { error: problem.into(), at: self.failed_at.take(), for_good };
+        self.arrive(End::Fail(failure))
     }
 }
 
@@ -397,7 +443,10 @@ fn run_all(
             Ok(Way::Dropped) => Ok(End::Drop),
             Err(why) => Err(why),
         };
-        arrived.push(document.arrive(end));
+        arrived.push(match end {
+            Ok(end) => document.arrive(end),
+            Err(why) => document.fail(why, !run.is_spent()),
+        });
     }
     (arrived, on)
 }
@@ -489,7 +538,7 @@ impl Node {
                 let own = match &known[&document.name] {
                     Ok(own) => own,
                     Err(error) => {
-                        let (place, failed) = document.arrive(Err(describe(error)));
+                        let (place, failed) = document.fail(describe(error), false);
                         arrived[place] = Some(failed);
                         continue;
                     }
@@ -533,7 +582,7 @@ impl Node {
             let moving = Moving::new(0, Sent { name: index.clone(), input, plan: plan.clone() });
             let (arrived, _) = run_all(vec![moving], &book, Instant::now() + MAX_TIME, Arc::default());
             let after = match arrived.into_iter().next().map(|(_, document)| document) {
-                Some(Arrived { end: End::Fail(error), .. }) => return Err(error),
+                Some(Arrived { end: End::Fail(failure), .. }) => return Err(failure.error),
                 Some(Arrived { end: End::Drop, .. }) => Finished::Nothing,
                 Some(Arrived { input: DocInput { id, raw, routing, condition, .. }, .. })
                     if id.as_ref() == Some(&document.id) =>

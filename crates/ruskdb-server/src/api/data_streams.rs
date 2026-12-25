@@ -5,23 +5,27 @@ use std::time::Duration;
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
-use ruskdb_common::{Error, IndexMode, Problem, Result, TIMESTAMP};
+use ruskdb_common::{Error, IndexMode, Problem, Result, TIMESTAMP, java_text};
+use ruskdb_metastore::names::{check_plain, is_an_alias};
 use ruskdb_metastore::streams::no_such_stream;
-use ruskdb_metastore::{Backing, Expand, Own, Stream};
+use ruskdb_metastore::{Backing, Expand, Own, Row, Stream};
 use ruskdb_search::{Scope, SearchRequest};
 use ruskdb_split::{Period, instant};
 use serde_json::{Value, json};
 
+use super::conditions::validation_failed;
 use super::error::describe;
 use super::options::{Params, expand, flag, strict_flag};
 use super::settings::{describe_given, flatten_in_full, nest};
 use super::{ApiResult, json_body};
 use crate::Node;
-use crate::streams::{Outlook, Reach, StreamAction, joined, next_mode, reach};
+use crate::streams::{
+    ActionKind, Aging, LARGEST, MOST_DOCS, Outlook, Reach, StreamAction, joined, next_mode, reach,
+};
 use crate::templates::problem;
 use crate::units::size_text;
 
-fn done() -> ApiResult {
+pub(super) fn done() -> ApiResult {
     Ok(Json(json!({ "acknowledged": true })))
 }
 
@@ -55,27 +59,75 @@ pub(super) async fn get_all(state: State<Node>, params: Query<Params>) -> ApiRes
 }
 
 /// The streams that `names` means, as they were a moment ago.
-async fn chosen(node: &Node, names: &str, params: &Params) -> Result<Vec<(String, Stream)>> {
+pub(super) async fn chosen(node: &Node, names: &str, params: &Params) -> Result<Vec<(String, Stream)>> {
     select(node, names, params, node.config.search.manifest_staleness).await
 }
 
-async fn select(
+pub(super) async fn select(
     node: &Node,
     names: &str,
     params: &Params,
     staleness: Duration,
 ) -> Result<Vec<(String, Stream)>> {
+    check_plain(names)?;
     let hidden = sees_hidden(params)?;
     let streams = node.metastore.streams(staleness).await?;
     let (chosen, missing) = streams.select(names, hidden);
-    match missing.first() {
-        Some(missing) => Err(no_such_stream(missing)),
-        None => Ok(chosen.into_iter().map(|(name, stream)| (name.to_string(), stream.clone())).collect()),
+    for name in missing {
+        if node.metastore.is_alias(name, staleness).await? {
+            return Err(is_an_alias(name));
+        }
+        // An index is no data stream, but it is there.
+        if !matches!(node.metastore.manifest(name, staleness).await, Ok(_)) {
+            return Err(no_such_stream(name));
+        }
     }
+    Ok(chosen.into_iter().map(|(name, stream)| (name.to_string(), stream.clone())).collect())
 }
 
-/// `GET /_data_stream/{names}`. Nothing manages the age of indexes here, so
-/// none of them is managed.
+/// The failure store of a stream, whose lifecycle is the only one there is
+/// here.
+async fn failure_store(node: &Node, name: &str, stream: &Stream, defaults: bool) -> Result<Value> {
+    let store = &stream.failures;
+    let enabled = node.keeps_failures(name, store.options.as_ref()).await?;
+    let aging = Aging::of(store.options.as_ref())?;
+    let managed_by = if aging.is_some() { "Data stream lifecycle" } else { "Unmanaged" };
+    let indexes = store.indexes.iter().map(|Backing { index, uuid, .. }| {
+        json!({ "index_name": index, "index_uuid": uuid, "managed_by": managed_by })
+    });
+    let mut out = json!({
+        "enabled": enabled,
+        // The first failure makes the first index.
+        "rollover_on_write": store.rollover_on_write || (enabled && store.indexes.is_empty()),
+        "indices": indexes.collect::<Vec<_>>(),
+    });
+    let lifecycle = store.options.as_ref().and_then(|options| options.lifecycle.as_ref());
+    if !enabled && lifecycle.is_none() && store.indexes.is_empty() {
+        return Ok(out);
+    }
+    let mut described = json!({ "enabled": aging.is_some() });
+    if let Some(retention) = lifecycle.and_then(|lifecycle| lifecycle.data_retention.as_ref()) {
+        described["data_retention"] = retention.clone().into();
+    }
+    if let Some(aging) = aging {
+        let by = if aging.is_own { "data_stream_configuration" } else { "default_failures_retention" };
+        described["effective_retention"] = aging.retention.into();
+        described["retention_determined_by"] = by.into();
+        if defaults {
+            described["rollover"] = json!({
+                "min_docs": 1,
+                "max_primary_shard_docs": MOST_DOCS,
+                "max_primary_shard_size": LARGEST.0,
+                "max_age": format!("{} [automatic]", aging.max_age),
+            });
+        }
+    }
+    out["lifecycle"] = described;
+    Ok(out)
+}
+
+/// `GET /_data_stream/{names}`. Nothing manages the age of the indexes with
+/// documents here, so none of them is managed.
 pub(super) async fn get(
     State(node): State<Node>,
     Path(names): Path<String>,
@@ -98,9 +150,10 @@ pub(super) async fn get(
                 periods.extend(Period::of(&manifest.config)?);
             }
         }
+        let failure_store = failure_store(&node, &name, &stream, flag(&params, "include_defaults")).await?;
         let next = next_mode(&templates, &name, &stream.own);
         let mode = next.or(modes.last().copied()).unwrap_or(IndexMode::Standard);
-        let indexes = stream.indexes.iter().zip(&modes).map(|(Backing { index, uuid }, mode)| {
+        let indexes = stream.indexes.iter().zip(&modes).map(|(Backing { index, uuid, .. }, mode)| {
             json!({
                 "index_name": index,
                 "index_uuid": uuid,
@@ -125,7 +178,7 @@ pub(super) async fn get(
             "index_mode": mode.name(),
             "settings": own_settings(&stream.own),
             "mappings": stream.own.mappings.unwrap_or_else(|| json!({})),
-            "failure_store": { "enabled": false, "rollover_on_write": false, "indices": [] },
+            "failure_store": failure_store,
         });
         if let Some((template, about)) = templates.matching(&name, false) {
             described["template"] = template.as_str().into();
@@ -184,19 +237,19 @@ pub(super) async fn stats(
     let (mut out, mut total, mut shards) = (Vec::new(), 0, 0);
     for (name, stream) in chosen(&node, &names, &params).await? {
         let mut bytes = 0;
-        for backing in &stream.indexes {
+        for backing in stream.all() {
             let manifest =
                 node.metastore.manifest(&backing.index, node.config.search.manifest_staleness).await;
             bytes += manifest.map_or(0, |manifest| manifest.size_bytes());
         }
         let described = json!({
             "data_stream": name,
-            "backing_indices": stream.indexes.len(),
+            "backing_indices": stream.all().count(),
             "maximum_timestamp": last_time(&node, &name).await?,
         });
         out.push(sized(described, "store_size", bytes));
         total += bytes;
-        shards += stream.indexes.len();
+        shards += stream.all().count();
     }
     let all = json!({
         "_shards": { "total": shards, "successful": shards, "failed": 0 },
@@ -350,7 +403,18 @@ pub(super) async fn migrate(State(node): State<Node>, Path(alias): Path<String>)
 
 /// `POST /_data_stream/_modify`.
 pub(super) async fn modify(State(node): State<Node>, body: Bytes) -> ApiResult {
-    node.modify_streams(&read_actions(&json_body(&body)?)?).await?;
+    let actions = read_actions(&json_body(&body)?)?;
+    let selects = actions.iter().filter(|action| check_plain(&action.stream).is_err());
+    let wrong: Vec<String> = selects
+        .map(|action| {
+            let name = &action.stream;
+            format!("selectors [::] are not supported in data stream modification actions but found [{name}]")
+        })
+        .collect();
+    if !wrong.is_empty() {
+        return Err(validation_failed(&wrong).into());
+    }
+    node.modify_streams(&actions).await?;
     done()
 }
 
@@ -375,8 +439,9 @@ fn read_actions(body: &Value) -> Result<Vec<StreamAction>> {
             return Err(Error::invalid("an action has to be an object with one entry"));
         };
         let about_all = about.as_object().into_iter().flatten().map(|(key, _)| key);
-        if let Some(other) =
-            about_all.into_iter().find(|key| !matches!(key.as_str(), "data_stream" | "index"))
+        if let Some(other) = about_all
+            .into_iter()
+            .find(|key| !matches!(key.as_str(), "data_stream" | "index" | "failure_store"))
         {
             return Err(unknown("data_stream_action", other));
         }
@@ -384,13 +449,25 @@ fn read_actions(body: &Value) -> Result<Vec<StreamAction>> {
             let name = about.get(key).and_then(Value::as_str).map(str::to_string);
             name.ok_or_else(|| Error::invalid(format!("[{key}] of [{kind}] must be a name")))
         };
-        let make: fn(String, String) -> StreamAction = match kind.as_str() {
-            "add_backing_index" => |stream, index| StreamAction::Add { stream, index },
-            "remove_backing_index" => |stream, index| StreamAction::Remove { stream, index },
-            "delete_backing_index" => |stream, index| StreamAction::Delete { stream, index },
+        let row = match about.get("failure_store") {
+            None | Some(Value::Bool(false)) => Row::Data,
+            Some(Value::Bool(true)) => Row::Failures,
+            Some(Value::String(text)) if text == "true" => Row::Failures,
+            Some(Value::String(text)) if text == "false" => Row::Data,
+            Some(other) => {
+                let other = java_text(other);
+                return Err(Error::invalid(format!(
+                    "Failed to parse value [{other}] as only [true] or [false] are allowed."
+                )));
+            }
+        };
+        let kind = match kind.as_str() {
+            "add_backing_index" => ActionKind::Add,
+            "remove_backing_index" => ActionKind::Remove,
+            "delete_backing_index" => ActionKind::Delete,
             other => return Err(unknown("data_stream_action", other)),
         };
-        Ok(make(name("data_stream")?, name("index")?))
+        Ok(StreamAction { kind, stream: name("data_stream")?, row, index: name("index")? })
     };
     actions.iter().map(read).collect::<Result<_>>().map_err(|cause| {
         let reason = "[data_stream_actions] failed to parse field [actions]";

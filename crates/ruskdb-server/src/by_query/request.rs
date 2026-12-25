@@ -348,9 +348,12 @@ impl Request {
         if kind == Kind::Delete && search.query.is_none() {
             wrong.push("query is missing".into());
         }
-        // Names of indexes have no colon, unless there is a date in them.
-        let elsewhere: Vec<&str> =
-            indexes.split(',').filter(|name| name.contains(':') && !name.contains('<')).collect();
+        // Names of indexes have no colon, unless there is a date in them or
+        // `::failures` after them.
+        let is_remote = |name: &&str| {
+            name.split_once(':').is_some_and(|(_, rest)| !rest.starts_with(':')) && !name.contains('<')
+        };
+        let elsewhere: Vec<&str> = indexes.split(',').filter(is_remote).collect();
         if !elsewhere.is_empty() {
             wrong.push(format!(
                 "Cross-cluster calls are not supported in this context but remote indices were requested: [{}]",

@@ -611,16 +611,16 @@ impl IngestService {
     pub async fn write_on(
         &self,
         index: &str,
-        docs: Vec<DocInput>,
+        docs: impl Into<Arc<Vec<DocInput>>>,
         terms: Terms<'_>,
     ) -> Result<Vec<ItemResult>> {
+        let docs = docs.into();
         // Looked up afresh before saying no: it may be allowed again.
         if let Some(known) = self.inner.metastore.cached(index).filter(|known| !known.deleted)
             && known.check(Access::Write).is_err()
         {
             self.inner.metastore.refresh(index).await?.check(Access::Write)?;
         }
-        let docs = Arc::new(docs);
         for last in (0..MAX_PREPARATIONS).rev().map(|left| left == 0) {
             let (mapper, batch) = self.prepare(index, terms, &docs).await?;
             // Refused by the mapping, which may be that of an index deleted

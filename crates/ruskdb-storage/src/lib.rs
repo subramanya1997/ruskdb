@@ -71,11 +71,16 @@ pub struct StorageStats {
     pub cache_miss_blocks: u64,
 }
 
+/// Written to ask the store for the time. Nothing is in it.
+const CLOCK: &str = "clock";
+
 #[derive(Debug, Clone)]
 pub struct ObjectInfo {
     /// Key relative to the storage root.
     pub path: String,
     pub size: u64,
+    /// When it was written, by the clock of the store.
+    pub modified_at_ms: u64,
 }
 
 type BlockKey = (Arc<str>, u64);
@@ -532,7 +537,11 @@ impl Storage {
                 Some(key) => storage.store.list_with_offset(Some(&prefix), &key),
                 None => storage.store.list(Some(&prefix)),
             };
-            let found = stream.map_ok(|m| ObjectInfo { path: storage.relative(&m.location), size: m.size });
+            let found = stream.map_ok(|m| ObjectInfo {
+                path: storage.relative(&m.location),
+                size: m.size,
+                modified_at_ms: modified_at(&m),
+            });
             found.try_collect::<Vec<_>>().await.map_err(storage_err)
         });
         let mut out = out.await?;
@@ -564,6 +573,15 @@ impl Storage {
         .await
     }
 
+    /// The time in milliseconds by the clock of the store, which all nodes
+    /// share. A local folder has that of the machine.
+    pub async fn now(&self) -> Result<u64> {
+        self.put(CLOCK, Bytes::new()).await?;
+        let (store, path) = (self.store.clone(), self.full(CLOCK));
+        apart(async move { store.head(&path).await.map(|meta| modified_at(&meta)).map_err(storage_err) })
+            .await
+    }
+
     pub async fn delete(&self, key: &str) -> Result<()> {
         self.counters.deletes.fetch_add(1, Relaxed);
         let (store, path) = (self.store.clone(), self.full(key));
@@ -587,6 +605,10 @@ impl Storage {
         }
         outcome
     }
+}
+
+fn modified_at(meta: &object_store::ObjectMeta) -> u64 {
+    u64::try_from(meta.last_modified.timestamp_millis()).unwrap_or(0)
 }
 
 /// Copies an object by reading and writing it.

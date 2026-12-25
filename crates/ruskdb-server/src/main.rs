@@ -106,6 +106,11 @@ struct ServeArgs {
     #[arg(long, default_value_t = 2000)]
     refresh_interval_ms: u64,
 
+    /// Leave it to other nodes to delete what data streams need not keep any
+    /// longer, and to begin new indexes for it in time.
+    #[arg(long, env = "RUSKDB_NO_LIFECYCLES")]
+    no_lifecycles: bool,
+
     /// Tell clients that this is Elasticsearch 9: in the version and tagline
     /// at `/` and in the header `X-Elastic-Product`. Its official clients
     /// refuse to work without. The real version is always told as well.
@@ -147,6 +152,7 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
     config.http_address = (!args.listen.ip().is_unspecified()).then(|| args.listen.to_string());
 
     config.es_compatible_info = args.es_compatible_info;
+    config.lifecycles = !args.no_lifecycles;
 
     config.admin_key = args.admin_key.filter(|key| !key.is_empty());
     if let Some(key) = &config.admin_key
@@ -186,6 +192,9 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
             tokio::time::sleep(Duration::from_secs(3600)).await;
         }
     });
+    if node.config.lifecycles {
+        tokio::spawn(ruskdb_server::keep_to_lifecycles(node.clone()));
+    }
     if node.auth.is_none() {
         tracing::warn!("running without authentication; set RUSKDB_ADMIN_KEY before exposing this node");
     }

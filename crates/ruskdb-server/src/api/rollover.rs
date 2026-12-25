@@ -6,11 +6,13 @@ use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use ruskdb_common::{Error, Problem, Result, java_text};
-use ruskdb_metastore::names::date_name;
-use ruskdb_metastore::now_ms;
+use ruskdb_metastore::names::{date_name, row_of};
+use ruskdb_metastore::{Row, now_ms};
 use serde_json::{Value, json};
 
 use super::aliases::read_aliases;
+use super::conditions::validation_failed;
+use super::error::describe;
 use super::options::{Params, flag};
 use super::{ApiResult, json_body};
 use crate::Node;
@@ -53,6 +55,7 @@ async fn make(
              body or the query parameter 'lazy'.",
         );
     }
+    let (alias, row) = row_of(alias).map_err(|error| validation_failed(&[describe(&error).reason]))?;
     let target = date_name(alias, now_ms())?;
     let is_stream = node.metastore.streams(Duration::ZERO).await?.get(&target).is_some();
     let outcome = match is_stream {
@@ -64,7 +67,12 @@ async fn make(
                 "aliases, mappings, and index settings may not be specified when rolling over a data stream",
             );
         }
-        true => node.roll_over_stream(&target, &conditions, lazy, dry_run).await?,
+        true => node.roll_over_stream(&target, row, &conditions, lazy, dry_run).await?,
+        false if row == Row::Failures => {
+            // Which may be refused for more than that.
+            node.roll_over(alias, index, &request, &conditions, true).await?;
+            return refuse("aliases/indices on the failure store is not supported");
+        }
         false if lazy => {
             return refuse(
                 "Lazy rollover can be applied only on a data stream. Please remove the query parameter 'lazy'.",
@@ -75,7 +83,7 @@ async fn make(
     Ok(Json(json!({
         "acknowledged": outcome.done || outcome.postponed,
         "shards_acknowledged": outcome.done,
-        "old_index": outcome.old,
+        "old_index": outcome.old.as_deref().unwrap_or("_none_"),
         "new_index": outcome.new,
         "rolled_over": outcome.done,
         "dry_run": dry_run,
@@ -89,13 +97,15 @@ fn unknown_field(place: &str, name: &str) -> Error {
 }
 
 fn read(body: &Value) -> Result<(Content, Vec<Condition>)> {
+    let is_empty = |value: &Value| value.as_object().is_some_and(|value| value.is_empty());
     let mut request = Content::default();
     let mut conditions = Vec::new();
     for (key, value) in body.as_object().into_iter().flatten() {
         match key.as_str() {
-            "settings" => request.settings = Some(value.clone()),
-            "mappings" => request.mappings = Some(value.clone()),
-            "aliases" => request.aliases = Some(read_aliases(value)?),
+            "settings" if !is_empty(value) => request.settings = Some(value.clone()),
+            "mappings" if !is_empty(value) => request.mappings = Some(value.clone()),
+            "aliases" if !is_empty(value) => request.aliases = Some(read_aliases(value)?),
+            "settings" | "mappings" | "aliases" => {}
             "conditions" => conditions = read_conditions(value)?,
             other => return Err(unknown_field("rollover", other)),
         }

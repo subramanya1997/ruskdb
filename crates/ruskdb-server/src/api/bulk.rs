@@ -2,13 +2,14 @@
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use ruskdb_common::{Error, Problem, java_text};
-use ruskdb_ingest::{Action, DocInput};
+use ruskdb_ingest::{Action, DocInput, Outcome};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
@@ -21,8 +22,8 @@ use super::scripts;
 use super::update_body::{UpdateBody, parse_update};
 use crate::Node;
 use crate::auth::MayCreate;
-use crate::pipelines::{Arrived, End, Own, Plan, Sent};
-use crate::streams::{Goal, admit};
+use crate::pipelines::{Arrived, End, Failure, Own, Plan, Sent};
+use crate::streams::{Goal, Refused, admit, is_blocked, may_be_logs};
 
 /// One parsed bulk action, or why it could not be accepted.
 struct Item {
@@ -263,6 +264,10 @@ pub(super) struct BulkResponse {
 /// request.
 type ByName = HashMap<(String, Goal), Vec<(usize, DocInput)>>;
 
+/// Documents that were not taken, with their places in the request. If they
+/// were for data streams, those may keep them elsewhere.
+type NotTaken = Vec<(usize, Refused)>;
+
 /// Runs the pipelines that the request names, or that the indexes have. Also
 /// says how long that took, if there were any.
 async fn through_pipelines(
@@ -270,6 +275,7 @@ async fn through_pipelines(
     by_name: ByName,
     actions: &mut [Item],
     outcomes: &mut [Option<Written>],
+    not_taken: &mut NotTaken,
 ) -> Result<(ByName, Option<Duration>), Error> {
     let mut own = HashMap::new();
     for ((name, _), docs) in &by_name {
@@ -310,8 +316,11 @@ async fn through_pipelines(
                 by_name.entry((name, goal)).or_default().push((position, input));
             }
             End::Drop => outcomes[position] = Some(Written::dropped_item(name, id, &input.action)),
-            End::Fail(error) => {
-                outcomes[position] = Some(Written::failed(name, id.or_else(|| Some(no_id())), &error));
+            End::Fail(Failure { error, at, for_good }) => {
+                outcomes[position] =
+                    Some(Written::failed(name.clone(), id.or_else(|| Some(no_id())), &error));
+                let asked = actions[position].index.clone();
+                not_taken.push((position, Refused { asked, name, input, error, at, for_good }));
             }
         }
     }
@@ -339,6 +348,21 @@ async fn run_bulk(
     scripts::supply(node, actions.iter_mut().filter_map(|action| action.input.as_mut()?.as_mut().ok()))
         .await?;
 
+    if actions.iter().any(|action| may_be_logs(&action.index)) {
+        let logs = node.log_streams().await?;
+        for action in &mut actions {
+            let (params, pipeline) = (params.keys().map(String::as_str), action.pipeline.as_deref());
+            let refused = match &action.input {
+                Some(Ok(input)) => logs.check(&action.index, input, params, pipeline).err(),
+                _ => None,
+            };
+            if let (Some(error), Some(Ok(input))) = (refused, &action.input) {
+                let id = input.id.clone();
+                action.input = Some(Err(Written::failed(action.index.clone(), id, &error)));
+            }
+        }
+    }
+
     // Group documents by index, remembering where each came from.
     let mut outcomes: Vec<Option<Written>> = (0..actions.len()).map(|_| None).collect();
     let mut by_name = ByName::new();
@@ -350,7 +374,9 @@ async fn run_bulk(
             None => {}
         }
     }
-    let (by_name, in_pipelines) = through_pipelines(node, by_name, &mut actions, &mut outcomes).await?;
+    let mut not_taken = NotTaken::new();
+    let (by_name, in_pipelines) =
+        through_pipelines(node, by_name, &mut actions, &mut outcomes, &mut not_taken).await?;
     let mut by_index: HashMap<String, Vec<(usize, DocInput)>> = HashMap::new();
     for ((name, goal), mut docs) in by_name {
         let creates = may_create.0 && docs.iter().any(|(_, doc)| doc.action != Action::Delete);
@@ -375,7 +401,12 @@ async fn run_bulk(
                             match times.index_for(&doc).await {
                                 Ok(index) => spread.entry(index).or_default().push((position, doc)),
                                 Err(error) => {
-                                    outcomes[position] = Some(Written::failed(name.clone(), doc.id, &error));
+                                    let id = doc.id.clone();
+                                    outcomes[position] = Some(Written::failed(name.clone(), id, &error));
+                                    let (asked, name) = (actions[position].index.clone(), name.clone());
+                                    let (at, for_good) = (None, true);
+                                    let refused = Refused { asked, name, input: doc, error, at, for_good };
+                                    not_taken.push((position, refused));
                                 }
                             }
                         }
@@ -409,16 +440,29 @@ async fn run_bulk(
     }
 
     let tasks = by_index.into_iter().map(|(index, docs)| async move {
-        let (positions, inputs): (Vec<usize>, Vec<DocInput>) = docs.into_iter().unzip();
-        let ids: Vec<Option<String>> = inputs.iter().map(|doc| doc.id.clone()).collect();
-        let result = node.write(&index, inputs, may_create.0).await;
-        (index, positions, ids, result)
+        let (positions, docs): (Vec<usize>, Vec<DocInput>) = docs.into_iter().unzip();
+        let docs = Arc::new(docs);
+        let result = node.write(&index, docs.clone(), may_create.0).await;
+        (index, positions, docs, result)
     });
-    for (index, positions, ids, result) in futures::future::join_all(tasks).await {
+    let refuse = |asked: &str, index: &str, input: DocInput, error, for_good| {
+        let (asked, name) = (asked.to_string(), index.to_string());
+        Refused { asked, name, input, error, at: None, for_good }
+    };
+    for (index, positions, docs, result) in futures::future::join_all(tasks).await {
+        let is_whole = result.as_ref().is_ok_and(|items| items.iter().all(|item| item.error.is_none()));
+        let in_stream = !is_whole && node.is_of_stream(&index).await;
         match result {
             Ok(items) => {
                 let telling = Telling::of(node, &index, forced_refresh);
-                for (position, item) in positions.into_iter().zip(items) {
+                for ((position, item), doc) in positions.into_iter().zip(items).zip(docs.iter()) {
+                    if let Some(error) = item.error.as_ref().filter(|_| in_stream) {
+                        let input = DocInput { id: Some(item.id.clone()), ..doc.clone() };
+                        let for_good = item.outcome == Outcome::Invalid;
+                        let refused =
+                            refuse(&actions[position].index, &index, input, error.clone(), for_good);
+                        not_taken.push((position, refused));
+                    }
                     let source = &actions[position].source;
                     let mut written = Written::item(index.clone(), item, source, telling);
                     let action = &mut actions[position];
@@ -432,11 +476,23 @@ async fn run_bulk(
                 }
             }
             Err(error) => {
-                for (position, id) in positions.into_iter().zip(ids) {
-                    outcomes[position] = Some(Written::failed(index.clone(), id, &error));
+                for (position, doc) in positions.into_iter().zip(docs.iter()) {
+                    outcomes[position] = Some(Written::failed(index.clone(), doc.id.clone(), &error));
+                    if in_stream {
+                        let asked = &actions[position].index;
+                        let refused = refuse(asked, &index, doc.clone(), error.clone(), is_blocked(&error));
+                        not_taken.push((position, refused));
+                    }
                 }
             }
         }
+    }
+    let (places, not_taken): (Vec<usize>, Vec<Refused>) = not_taken.into_iter().unzip();
+    let kept = node.keep_failures(&not_taken, may_create.0).await;
+    for ((position, refused), kept) in places.into_iter().zip(&not_taken).zip(kept) {
+        let telling = |index: &str| Telling::of(node, index, forced_refresh);
+        outcomes[position] =
+            outcomes[position].take().map(|outcome| outcome.after(&refused.error, kept, telling));
     }
 
     // Every document was accounted for above.
