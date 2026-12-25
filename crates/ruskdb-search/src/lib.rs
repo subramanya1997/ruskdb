@@ -9,6 +9,7 @@ mod describe;
 mod features;
 mod fetch;
 mod fuzzy;
+mod geo;
 mod highlight;
 mod knn;
 mod leaf;

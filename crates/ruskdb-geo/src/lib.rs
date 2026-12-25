@@ -1,13 +1,23 @@
 //! Places on the earth: how documents and queries write them, and what an
 //! index holds of them.
 
+mod area;
 mod distance;
 mod geohash;
+mod grid;
 mod math;
 mod point;
+mod polygon;
 mod read;
+mod sieve;
+mod units;
 
-pub use distance::{EARTH_RADIUS, haversine, plane_distance};
-pub use geohash::{geohash, point_of_geohash};
-pub use point::Point;
-pub use read::{Rules, is_point_list, points_in, read_point};
+pub use area::{Area, Block, Lies};
+pub use distance::{EARTH_RADIUS, Origin, haversine, plane_distance};
+pub use geohash::{geohash, geohash_corners, geohash_number, name_of_geohash, point_of_geohash};
+pub use grid::{GridError, geohash_block, tile_block, tile_of};
+pub use point::{Point, wrapped};
+pub use polygon::Polygon;
+pub use read::{Rules, is_point_list, points_in, read_point, read_unchecked};
+pub use sieve::Sieve;
+pub use units::{metres_in, metres_of};

@@ -83,6 +83,8 @@ pub struct MappedField {
     pub(crate) ignore_malformed: bool,
     /// For text with an analyzer of its own.
     index_analyzer: Option<Analyzer>,
+    /// For text whose words are to be looked at before they are indexed.
+    pub(crate) inspected: Option<Inspected>,
     /// For text whose queries are analyzed differently from its documents.
     search_analyzer: Option<Analyzer>,
     search_quote_analyzer: Option<Analyzer>,
@@ -102,6 +104,11 @@ pub struct MappedField {
 }
 
 impl MappedField {
+    /// Whether its values are those of an object's keys.
+    pub fn is_flattened(&self) -> bool {
+        self.flat.is_some()
+    }
+
     /// A column of words that no mapping mentions.
     pub(crate) fn of_words(config: &IndexConfig, name: &str, field: Field) -> Result<Self> {
         Ok(Self {
@@ -128,6 +135,7 @@ impl MappedField {
             ignore_above: None,
             ignore_malformed: false,
             index_analyzer: None,
+            inspected: None,
             search_analyzer: None,
             search_quote_analyzer: None,
             normalizer: None,
@@ -459,6 +467,12 @@ impl Fields<'_> {
             mapping.flag("normalizer_skip_store_original_value", !normalizer.is_custom())
         };
         let targets = mapping.options.get("copy_to").and_then(Value::as_array);
+        let inspected = match (&index_analyzer, field_type) {
+            (Some(analyzer), FieldType::Text) if indexed && !fast && self.config.can_grow() => {
+                Inspected::of(mapping, analyzer)
+            }
+            _ => None,
+        };
         let field = MappedField {
             name: name.clone(),
             source: leaf.source.clone(),
@@ -486,6 +500,7 @@ impl Fields<'_> {
                 .map(|limit| limit as usize),
             ignore_malformed: ignores_malformed(self.config, mapping),
             index_analyzer,
+            inspected,
             search_analyzer,
             search_quote_analyzer,
             keeps_original: normalizer.as_ref().is_some_and(|normalizer| !skips_original(normalizer)),
@@ -558,7 +573,7 @@ impl Fields<'_> {
                     },
                 );
                 // A value analyzed whole (a part number and its pieces) has
-                // no word order and no length to weigh.
+                // no word order.
                 let whole = self.config.format >= 2 && analyzer.single_position();
                 let record = match mapping.text("index_options") {
                     Some("docs") => IndexRecordOption::Basic,
@@ -568,7 +583,10 @@ impl Fields<'_> {
                 };
                 let indexing = TextFieldIndexing::default()
                     .set_tokenizer(&registered)
-                    .set_fieldnorms(!whole && norms(mapping))
+                    .set_fieldnorms(match self.config.can_grow() {
+                        true => has_lengths(mapping, analyzer),
+                        false => !whole && norms(mapping),
+                    })
                     .set_index_option(record);
                 let options = TextOptions::default().set_indexing_options(indexing);
                 // Its column holds the texts whole.
@@ -657,6 +675,37 @@ fn cells(name: &str) -> String {
 
 fn norms(mapping: &FieldMapping) -> bool {
     mapping.flag("norms", mapping.kind != Kind::MatchOnlyText)
+}
+
+/// Whether the length of a text is recorded. A value of which there are
+/// pieces, all in one place, is one word long. Its pieces would be counted.
+fn has_lengths(mapping: &FieldMapping, analyzer: &Analyzer) -> bool {
+    norms(mapping) && (!analyzer.single_position() || analyzer.single_word())
+}
+
+/// How a text is looked at before it is indexed.
+#[derive(Debug, Clone)]
+pub(crate) struct Inspected {
+    pub analyzer: TantivyAnalyzer,
+    /// Whether each word counts once. Without its frequency nobody can tell
+    /// how often a word is there.
+    pub once: bool,
+}
+
+impl Inspected {
+    /// Of text without lengths it has to be known whether there is any word.
+    fn of(mapping: &FieldMapping, analyzer: &Analyzer) -> Option<Self> {
+        let once = mapping.text("index_options") == Some("docs");
+        let analyzer_for_index =
+            || TantivyAnalyzer { analyzer: analyzer.clone(), last_word: value_gap(mapping) };
+        (once || !has_lengths(mapping, analyzer)).then(|| Self { analyzer: analyzer_for_index(), once })
+    }
+}
+
+/// What a document is listed by, next to the names of its fields, if it has a
+/// text in the field `name` but no word. No field has such a name.
+pub fn without_words(name: &str) -> String {
+    format!("{name}\u{1}")
 }
 
 /// The places between two values of an array, for text.
@@ -920,6 +969,12 @@ impl DocMapper {
     /// for each field, by the name it is [stored as](MappedField::stored_as).
     pub fn held_apart<'a>(&self, doc: &'a TantivyDocument) -> Option<&'a str> {
         doc.get_all(self.source).nth(1).and_then(|value| value.as_str())
+    }
+
+    /// The fields that a document has values for of which nothing is indexed.
+    pub fn ignored(&self, doc: &TantivyDocument) -> Vec<String> {
+        let Some(system) = &self.system else { return Vec::new() };
+        doc.get_all(system.ignored).filter_map(|name| name.as_str().map(str::to_string)).collect()
     }
 
     /// `None` for an index from before they were kept.

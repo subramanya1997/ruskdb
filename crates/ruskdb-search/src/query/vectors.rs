@@ -5,7 +5,7 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 use ruskdb_common::{DenseVector, Error, Problem, Result};
 use serde_json::Value;
-use tantivy::query::{EmptyQuery, Query};
+use tantivy::query::{AllQuery, EmptyQuery, Query};
 
 use super::options::not_yet;
 use super::pattern::boosted;
@@ -91,6 +91,12 @@ pub(crate) fn in_filter(error: Error) -> Error {
 impl Building<'_> {
     pub(super) fn knn(&self, body: &Value) -> Result<Box<dyn Query>> {
         let knn = Knn::clause(body)?;
+        if self.is_to_mark {
+            knn.filter.iter().try_for_each(|filter| self.clause(filter).map(drop).map_err(in_filter))?;
+            self.index.sought(&knn)?;
+            self.has_vectors.set(true);
+            return Ok(Box::new(AllQuery));
+        }
         let nearest = &self.occasion.nearest;
         let not_here = || not_yet("query [knn] here");
         if let Clauses::Refused = nearest {

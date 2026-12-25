@@ -491,7 +491,6 @@ impl Matcher {
         }
     }
 
-    #[cfg(test)]
     pub fn matches(&self, word: &str) -> bool {
         let end = word.bytes().fold(self.start(), |at, byte| self.accept(&at, byte));
         self.is_match(&end)

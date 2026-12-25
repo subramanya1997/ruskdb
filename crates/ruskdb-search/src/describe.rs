@@ -10,6 +10,7 @@ use tantivy::schema::{Field, Schema, Type};
 
 use crate::features::FeatureQuery;
 use crate::fuzzy::ScoredFuzzyQuery;
+use crate::geo::WithinQuery;
 use crate::knn::{NearestQuery, VectorQuery};
 use crate::phrase::PrunedPhraseQuery;
 use crate::query::constant::ConstantQuery;
@@ -21,6 +22,7 @@ use crate::query::same_word::SameWordQuery;
 use crate::query::scripts::{ScriptQuery, ScriptScoreQuery};
 use crate::query::shingles::{ShingledPhrase, ShingledQuery, ShingledWord};
 use crate::query::similarity::FieldQuery;
+use crate::query::telling::{BegunQuery, BestOf, Boosted};
 use crate::term::CachedTermQuery;
 
 /// Letters a description may have. A query may have a million words.
@@ -45,6 +47,21 @@ fn part(query: &Described) -> String {
         true => format!("({})", query.text),
         false => query.text.clone(),
     }
+}
+
+/// Several as parts of a longer text, up to about as many as that may have.
+fn joined(queries: impl Iterator<Item = Described>, between: &str) -> String {
+    let mut text = String::new();
+    for query in queries {
+        if text.len() > MAX_LEN {
+            break;
+        }
+        if !text.is_empty() {
+            text.push_str(between);
+        }
+        text.push_str(&part(&query));
+    }
+    text
 }
 
 pub(crate) fn value_of(term: &Term) -> String {
@@ -144,15 +161,11 @@ fn in_its_words(query: &dyn Query, schema: &Schema) -> Described {
         let name = between("field_name: \"", "\"").unwrap_or_default();
         return Described::new("FieldExistsQuery", format!("FieldExistsQuery [field={name}]"));
     }
-    if let Some((inner, boost)) = between("Boost(query=", ")").and_then(|text| text.rsplit_once(", boost=")) {
-        return Described::new("BoostQuery", format!("({inner})^{boost}"));
-    }
     if let Some(terms) = between("TermSetQuery { terms_map: {", "]} }") {
         let terms = terms.split_once(": [").map_or("", |(_, terms)| terms);
         return Described::new("TermInSetQuery", format!("TermInSetQuery [{terms}]"));
     }
-    let kind = if text.starts_with("DisjunctionMax") { "DisjunctionMaxQuery" } else { "Query" };
-    Described::new(kind, text)
+    Described::new("Query", text)
 }
 
 pub(crate) fn describe(query: &dyn Query, schema: &Schema) -> Described {
@@ -188,8 +201,20 @@ fn with_parts(query: &dyn Query, schema: &Schema) -> Described {
         return Described::new("PhrasePrefixQuery", phrase(&query.phrase_terms(), "*", schema));
     }
     if let Some(query) = query.downcast_ref::<ScoredFuzzyQuery>() {
-        let end = if query.is_prefix() { "*" } else { "~" };
+        let end = if query.near().is_prefix() { "*" } else { "~" };
         return Described::new("FuzzyQuery", term(query.term(), schema) + end);
+    }
+    if let Some(query) = query.downcast_ref::<BegunQuery>() {
+        return Described::new("PrefixQuery", term(query.term(), schema) + "*");
+    }
+    if let Some(query) = query.downcast_ref::<Boosted>() {
+        let inner = describe(query.inner(), schema).text;
+        return Described::new("BoostQuery", format!("({inner})^{:?}", query.boost()));
+    }
+    if let Some(query) = query.downcast_ref::<BestOf>() {
+        let texts = joined(query.each().map(|clause| describe(clause, schema)), " | ");
+        let share = if query.share() > 0.0 { format!("~{:?}", query.share()) } else { String::new() };
+        return Described::new("DisjunctionMaxQuery", format!("({texts}){share}"));
     }
     if let Some(query) = query.downcast_ref::<SameWordQuery>() {
         let terms: Vec<String> = query.terms().iter().map(|word| term(word, schema)).collect();
@@ -198,6 +223,9 @@ fn with_parts(query: &dyn Query, schema: &Schema) -> Described {
     if let Some(query) = query.downcast_ref::<PatternQuery>() {
         let name = schema.get_field_name(query.field());
         return Described::new("MultiTermQuery", format!("{name}:{}", query.text()));
+    }
+    if let Some(query) = query.downcast_ref::<WithinQuery>() {
+        return Described::new("IndexOrDocValuesQuery", query.text());
     }
     if let Some(text) = positions_text(query, schema) {
         return Described::new("PhraseQuery", text);
@@ -285,7 +313,7 @@ fn with_parts(query: &dyn Query, schema: &Schema) -> Described {
 mod tests {
     use std::ops::Bound;
 
-    use tantivy::query::{BoostQuery, TermSetQuery};
+    use tantivy::query::TermSetQuery;
     use tantivy::schema::{FAST, INDEXED, STRING, TEXT};
 
     use super::*;
@@ -325,7 +353,15 @@ mod tests {
         let described = describe(&BooleanQuery::with_minimum_required_clauses(clauses, 0), &schema);
         let expected = "+title:a #title:b -title:c (title:d title:e) (ConstantScore(title:f))^2.0";
         assert_eq!((described.kind, described.text.as_str()), ("BooleanQuery", expected));
-        assert_eq!(text(&BoostQuery::new(term("a"), 2.0)), "(title:a)^2");
+        assert_eq!(text(&*Boosted::boxed(term("a"), 2.0)), "(title:a)^2.0");
+        let best = |share| BestOf::boxed(vec![term("a"), term("b")], share);
+        assert_eq!(text(&*best(0.0)), "(title:a | title:b)");
+        assert_eq!(text(&*best(0.3)), "(title:a | title:b)~0.3");
+        assert_eq!(text(&*BegunQuery::boxed(word("a"), 0)), "title:a*");
+        let both = || Box::new(BooleanQuery::union(vec![term("a"), term("b")])) as Box<dyn Query>;
+        let best = BestOf::boxed(vec![both(), Boosted::boxed(both(), 0.5)], 0.25);
+        assert_eq!(text(&*best), "((title:a title:b) | (title:a title:b)^0.5)~0.25");
+        assert_eq!(text(&*Boosted::boxed(best, 3.0)).matches("title").count(), 4);
         let many = (0..100_000).map(|n| term(&n.to_string())).collect();
         assert!(text(&BooleanQuery::union(many)).len() < MAX_LEN + 10);
     }
@@ -347,6 +383,15 @@ mod tests {
             (
                 r#"{ "intervals": { "t": { "match": { "query": "red boat", "ordered": true, "max_gaps": 2 } } } }"#,
                 "t:MAXGAPS/2(ORDERED(red,boat))",
+            ),
+            (
+                r#"{ "intervals": { "t": { "match": { "query": "red", "filter": {
+                    "not_containing": { "match": { "query": "boat" } } } } } } }"#,
+                "t:NOT_CONTAINING(red,boat)",
+            ),
+            (
+                r#"{ "multi_match": { "query": "red boat", "fields": ["t", "k^2"] } }"#,
+                "((t:red t:boat) | (k:red boat)^2.0)",
             ),
         ] {
             let query = builder.build(&serde_json::from_str(dsl).unwrap()).unwrap();
