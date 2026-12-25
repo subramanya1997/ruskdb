@@ -29,6 +29,27 @@ pub(super) fn strict_flag(params: &Params, name: &str) -> Result<Option<bool>> {
     }
 }
 
+/// Those of the known names that `name` was probably meant to be.
+fn alike<'a>(name: &str, known: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
+    // Comparing takes as long as both names together.
+    if name.len() > 100 {
+        return Vec::new();
+    }
+    let likeness = |known: &'a str| (strsim::normalized_levenshtein(name, known), known);
+    let mut like: Vec<(f64, &str)> = known.map(likeness).filter(|(like, _)| *like > 0.5).collect();
+    like.sort_by(|a, b| b.0.total_cmp(&a.0));
+    like.into_iter().map(|(_, known)| known).collect()
+}
+
+/// What to say about the unknown field of a body, after its name.
+pub(super) fn hint(name: &str, known: &[&str]) -> String {
+    match alike(name, known.iter().copied())[..] {
+        [] => String::new(),
+        [one] => format!(" did you mean [{one}]?"),
+        ref several => format!(" did you mean any of [{}]?", several.join(", ")),
+    }
+}
+
 /// Refuses names that a request has and that mean nothing, together with
 /// those that were probably meant.
 pub(super) fn unrecognized<'a>(
@@ -38,14 +59,7 @@ pub(super) fn unrecognized<'a>(
     known: impl Iterator<Item = &'a str> + Clone,
 ) -> Error {
     let describe = |name: &&str| {
-        let likeness = |known: &str| strsim::normalized_levenshtein(name, known);
-        let mut like: Vec<(f64, &str)> = Vec::new();
-        // Comparing takes as long as both names together.
-        if name.len() <= 100 && names.len() <= 100 {
-            like.extend(known.clone().map(|known| (likeness(known), known)).filter(|(like, _)| *like > 0.5));
-        }
-        like.sort_by(|a, b| b.0.total_cmp(&a.0));
-        let like: Vec<&str> = like.into_iter().map(|(_, known)| known).collect();
+        let like = if names.len() <= 100 { alike(name, known.clone()) } else { Vec::new() };
         match like[..] {
             [] => format!("[{name}]"),
             [one] => format!("[{name}] -> did you mean [{one}]?"),

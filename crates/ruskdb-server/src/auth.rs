@@ -176,6 +176,10 @@ pub fn required_role(method: &Method, path: &str) -> Option<Role> {
         (Some("_resolve"), _) => return Some(Role::Read),
         // Asked with a body, but only asked.
         (Some("_cluster"), Some("allocation")) => return Some(Role::Read),
+        // Trying a script out leaves nothing behind.
+        (Some("_scripts"), Some("painless")) if path == "/_scripts/painless/_execute" => {
+            return Some(Role::Read);
+        }
         // Continuing and ending searches, which are in the path or the body.
         (Some("_search"), Some("scroll")) | (Some("_pit"), None) => return Some(Role::Read),
         (Some("_validate"), Some("query")) => return Some(Role::Read),
@@ -194,7 +198,8 @@ pub fn required_role(method: &Method, path: &str) -> Option<Role> {
                 | "_template"
                 | "_alias"
                 | "_aliases"
-                | "_data_stream",
+                | "_data_stream"
+                | "_scripts",
             ),
             _,
         ) => return Some(reading_or(Role::Admin)),
@@ -382,6 +387,8 @@ mod tests {
             (Method::GET, "/_data_stream/logs/_stats"),
             (Method::GET, "/logs/_mapping/field/a"),
             (Method::POST, "/_resolve/index/logs"),
+            (Method::GET, "/_scripts/a"),
+            (Method::POST, "/_scripts/painless/_execute"),
             (Method::POST, "/_index_template/_simulate/a"),
             (Method::POST, "/_index_template/_simulate_index/a"),
         ] {
@@ -441,6 +448,9 @@ mod tests {
             (Method::POST, "/logs/_close"),
             (Method::POST, "/_cache/clear"),
             (Method::PUT, "/_index_template/a"),
+            (Method::PUT, "/_scripts/_search"),
+            (Method::POST, "/_scripts/a/_execute"),
+            (Method::DELETE, "/_scripts/painless"),
             (Method::PUT, "/_data_stream/logs"),
             (Method::PUT, "/_data_stream/_search"),
             (Method::DELETE, "/_data_stream/_bulk"),

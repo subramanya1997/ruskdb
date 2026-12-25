@@ -177,7 +177,8 @@ Goal: filtered approximate nearest-neighbour search with a cold query in single-
 - [x] `_health_report`, `_cluster/allocation/explain`, `_resolve/cluster`
 - [x] `_rollover`, `_clone`, `_shrink`, `_split`
 - [x] `ruskdb-script`: Painless, Lucene expressions and Mustache templates, compared with a real server
-- [ ] Scripts where Elasticsearch takes them: `_update`, stored scripts, queries, script fields and sorts, aggregations, runtime fields, ingest pipelines, search templates
+- [x] Scripts in `_update` and `_bulk`, stored scripts
+- [ ] Scripts where else Elasticsearch takes them: queries, script fields and sorts, aggregations, runtime fields, ingest pipelines, search templates
 - [x] Data streams, their aliases, settings and mappings, `_rollover`, `_modify`, `_migrate`, `_stats`
 - [ ] Lifecycles and failure stores of data streams, time series
 - [x] Run Elasticsearch's own REST test suite (`scripts/es-conformance.py`)

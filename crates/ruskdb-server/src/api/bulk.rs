@@ -15,10 +15,10 @@ use serde_json::{Map, Value};
 
 use super::ApiResult;
 use super::conditions::validation_failed;
-use super::documents::{
-    Params, Source, Telling, UpdateBody, Written, add_options, forces_refresh, parse_update,
-};
+use super::documents::{Params, Source, Telling, Written, add_options, forces_refresh};
 use super::options::strict_flag;
+use super::scripts;
+use super::update_body::{UpdateBody, parse_update};
 use crate::Node;
 use crate::auth::MayCreate;
 use crate::streams::{Goal, check_write};
@@ -180,30 +180,30 @@ fn parse_bulk(
             Some("create") if op == "index" => "create",
             _ => op,
         };
-        let mut parse = || {
-            let input =
-                |action| DocInput { id: id.clone(), raw: line.to_string(), action, ..Default::default() };
-            let (mut input, source, condition) = match op {
-                "delete" => (input(Action::Delete), Source::Nothing, Vec::new()),
-                "update" => {
-                    let source = match meta.get("_source") {
-                        None | Some(Value::Null) => source.clone(),
-                        Some(wanted) => Some(Source::from_json(wanted)?),
-                    };
-                    let id = id.clone().unwrap_or_default();
-                    let UpdateBody { input, source, condition } = parse_update(id, line, source)?;
-                    (input, source, condition)
-                }
-                "create" => (input(Action::Create), Source::Nothing, Vec::new()),
-                _ => (input(Action::Index), Source::Nothing, Vec::new()),
-            };
-            let of_body = |name: &str| condition.iter().find(|(key, _)| key == name).map(|(_, v)| v.clone());
-            add_options(&mut input, |name| of_body(name).or_else(|| option(name)), &mut problems)?;
-            Ok((input, source))
+        let raw = |action| DocInput { id: id.clone(), raw: line.to_string(), action, ..Default::default() };
+        let plain = |action| UpdateBody {
+            input: raw(action),
+            problems: Vec::new(),
+            source: Source::Nothing,
+            condition: Vec::new(),
         };
+        let UpdateBody { mut input, problems: of_body, source, condition } = match op {
+            "delete" => plain(Action::Delete),
+            "update" => {
+                let source = match meta.get("_source") {
+                    None | Some(Value::Null) => source.clone(),
+                    Some(wanted) => Some(Source::from_json(wanted)?),
+                };
+                parse_update(id.clone().unwrap_or_default(), line, source)?
+            }
+            "create" => plain(Action::Create),
+            _ => plain(Action::Index),
+        };
+        let given = |name: &str| condition.iter().find(|(key, _)| key == name).map(|(_, v)| v.clone());
+        let option = |name: &str| given(name).or_else(|| option(name));
         // What is wrong with one document does not concern the others.
-        let (input, source) = match parse() {
-            Ok((input, source)) => (Ok(input), source),
+        let (input, source) = match add_options(&mut input, option, of_body, &mut problems) {
+            Ok(()) => (Ok(input), source),
             Err(error) => (Err(Written::failed(index.clone(), id, &error)), Source::Nothing),
         };
         let flag = |name: &str, usual| meta.get(name).and_then(Value::as_bool).unwrap_or(usual);
@@ -247,6 +247,8 @@ async fn run_bulk(
         require_data_stream: strict_flag(params, "require_data_stream")?.unwrap_or(false),
     };
     let mut actions = parse_bulk(body, default_index, Source::from_params(params), goal)?;
+    scripts::supply(node, actions.iter_mut().filter_map(|action| action.input.as_mut()?.as_mut().ok()))
+        .await?;
 
     // Group documents by index, remembering where each came from.
     let mut outcomes: Vec<Option<Written>> = (0..actions.len()).map(|_| None).collect();

@@ -22,7 +22,7 @@ use crate::types::{self, Base, ClassId, LIST, MAP, OBJECT, Ty, ty};
 use crate::value::{List, ListKind, Object, Value};
 use crate::walk::Walk;
 
-pub(crate) struct Vm<'h> {
+pub(crate) struct Vm {
     /// Cloned for every call of a lambda, by a count that no other thread
     /// touches.
     #[allow(clippy::redundant_allocation)]
@@ -34,7 +34,7 @@ pub(crate) struct Vm<'h> {
     /// What each place that looks methods up found last, by class.
     sites: Vec<(ClassId, Option<&'static Method>)>,
     pub globals: Globals,
-    pub docs: Docs<'h>,
+    pub docs: Docs,
     /// Functions that were made ready with their first arguments.
     bound: Vec<Option<Rc<dyn Bound>>>,
     pub cancel: Option<Arc<AtomicBool>>,
@@ -54,8 +54,8 @@ pub(crate) struct Caught(pub Exception);
 /// More arguments than this are rare enough to allocate for.
 const FEW: usize = 4;
 
-impl<'h> Vm<'h> {
-    pub fn new(program: Arc<Program>, globals: Globals) -> Vm<'h> {
+impl Vm {
+    pub fn new(program: Arc<Program>, globals: Globals) -> Vm {
         let strings = program.strings.iter().map(|s| Value::str(s.clone())).collect();
         let ready = program.ready.iter().map(|constant| constant.value()).collect();
         Vm {
@@ -1031,7 +1031,7 @@ pub(crate) fn new_array(element: Ty, sizes: &[i32]) -> Result {
 
 /// Comparison as the API uses it for sorting: a comparator or, without one,
 /// the natural order.
-pub(crate) fn order(vm: &mut Vm<'_>, comparator: &Value, a: &Value, b: &Value) -> Result<std::cmp::Ordering> {
+pub(crate) fn order(vm: &mut Vm, comparator: &Value, a: &Value, b: &Value) -> Result<std::cmp::Ordering> {
     if comparator.is_null() {
         return a.compare(b);
     }

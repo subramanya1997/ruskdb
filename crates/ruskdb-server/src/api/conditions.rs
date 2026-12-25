@@ -13,7 +13,9 @@ pub(super) enum Operation {
     Create,
     Delete,
     Update {
-        /// Something is written also if there is no document.
+        /// If there is no document, one is made of the changes.
+        changes_as_upsert: bool,
+        /// If there is no document, another one is written.
         upsert: bool,
         retries: bool,
     },
@@ -75,6 +77,11 @@ impl Versioning {
         self.version
     }
 
+    /// Whether they say anything about the version itself, which no update may.
+    pub(super) fn is_versioned(&self) -> bool {
+        self.version.is_some() || self.version_type != VersionType::Internal
+    }
+
     /// The condition these options come to. What is wrong with them is added
     /// to `problems`.
     pub(super) fn condition(
@@ -105,12 +112,15 @@ impl Versioning {
         let is_update = matches!(operation, Operation::Update { .. });
         // What the version is without being given.
         let given = version.unwrap_or(-3);
-        if is_update && (external || version.is_some()) || !external && version.is_some() {
+        if is_update && self.is_versioned() || !external && version.is_some() {
             wrong(
                 "internal versioning can not be used for optimistic concurrency control. Please use \
                  `if_seq_no` and `if_primary_term` instead"
                     .into(),
             );
+            if is_update {
+                return None;
+            }
         } else if external && given < 0 {
             let name = if version_type == VersionType::External { "EXTERNAL" } else { "EXTERNAL_GTE" };
             wrong(format!("illegal version value [{given}] for version type [{name}]"));
@@ -124,12 +134,15 @@ impl Versioning {
             }
             _ => {}
         }
-        if let (Operation::Update { upsert, retries }, Some(_)) = (operation, if_seq_no) {
-            if upsert {
-                wrong("compare and write operations can not be used with upsert".into());
-            }
+        if let (Operation::Update { changes_as_upsert, upsert, retries }, Some(_)) = (operation, if_seq_no) {
             if retries {
                 wrong("compare and write operations can not be retried".into());
+            }
+            if changes_as_upsert {
+                wrong("compare and write operations can not be used with upsert".into());
+            }
+            if upsert {
+                wrong("upsert requests don't support `if_seq_no` and `if_primary_term`".into());
             }
         }
         if problems.len() > before {
