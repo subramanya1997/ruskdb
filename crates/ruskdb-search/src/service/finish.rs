@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::time::Instant;
 
 use ruskdb_common::{Error, FailedShard, Problem, Result};
 use ruskdb_split::SplitNumbers;
@@ -13,6 +14,7 @@ use super::gather::{Gathered, Outcome, max_of, place_of};
 use super::{Moment, OpenSplit, Part, SearchService, join_err};
 use crate::aggs;
 use crate::fetch::{Fetcher, Opened};
+use crate::profile::Step;
 use crate::ranking::{PLACE_BITS, Ranking, SortValue};
 use crate::request::{SearchRequest, TrackTotal};
 use crate::response::{Hit, SearchResponse, SearchStats};
@@ -142,6 +144,7 @@ impl SearchService {
         }
         let mut stats = SearchStats::default();
         let mut capped = false;
+        let mut suggested = Vec::new();
         let mut contributed: Vec<Vec<aggs::Partial>> = Vec::new();
         let mut candidates: Vec<Placed> = Vec::new();
         for (at, found) in gathered.iter_mut().enumerate() {
@@ -152,6 +155,7 @@ impl SearchService {
             if found.cut_short {
                 response.terminated_early = Some(true);
             }
+            suggested.extend(found.suggested.take());
             stats.splits_total += found.stats.splits_total;
             stats.splits_pruned += found.stats.splits_pruned;
             stats.splits_searched += found.stats.splits_searched;
@@ -162,6 +166,9 @@ impl SearchService {
                 contributed.push(own);
             }
             candidates.extend(found.candidates.drain(..).map(|candidate| (at, candidate)));
+        }
+        if let Some(asked) = request.suggest.as_ref().filter(|_| !suggested.is_empty()) {
+            response.suggest = Some(asked.finish(suggested, request.typed_keys)?);
         }
         response.stats = stats;
         // Ties break on index, split and document order, so paging is stable.
@@ -175,6 +182,15 @@ impl SearchService {
         response.last = page.last().map(|(_, (_, hit))| hit.keys.clone());
         let rankings: Vec<&Ranking> = gathered.iter().map(|found| &found.ranking).collect();
         show_sort_values(&rankings, &page, &mut response.hits);
+        if request.profile && !request.only_suggests() {
+            let node = &self.inner.config.node;
+            let of_index = |found: &Gathered| {
+                let (profile, fetcher) = (found.profile.as_ref()?, &found.fetcher);
+                Some(profile.show(node, fetcher.index(), fetcher.clock.as_ref()))
+            };
+            response.profile =
+                Some(json!({ "shards": gathered.iter().filter_map(of_index).collect::<Value>() }));
+        }
         if let (Some(collapse), Some(asked)) = (&collapse, &request.collapse) {
             for (hit, (_, (_, candidate))) in response.hits.iter_mut().zip(&page) {
                 let group = candidate.group.as_ref().map(|group| collapse.show(group)).unwrap_or_default();
@@ -221,7 +237,15 @@ impl SearchService {
                 let open = found.splits[split].clone();
                 // Read once for each split, and kept.
                 let numbers = match fetcher.needs_numbers() {
-                    true => Some(self.numbers(fetcher.index(), &open).await?),
+                    true => {
+                        let started = Instant::now();
+                        let numbers = self.numbers(fetcher.index(), &open).await?;
+                        if let Some(clock) = &fetcher.clock {
+                            clock.add(Step::Numbers, started.elapsed(), 1);
+                            clock.add(Step::Whole, started.elapsed(), 0);
+                        }
+                        Some(numbers)
+                    }
                     false => None,
                 };
                 Ok::<_, Error>(Target { place, fetcher, open, numbers, hit: hit.clone() })
@@ -348,6 +372,7 @@ fn in_order(request: &SearchRequest, moment: Moment<'_>) -> bool {
     (moment.after.is_some() || request.all_or_nothing)
         && request.track_total == TrackTotal::No
         && request.aggs.is_none()
+        && request.suggest.is_none()
         && matches!(&request.sort[..], [key] if key.field == "_shard_doc" && !key.descending)
 }
 

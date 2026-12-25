@@ -16,6 +16,8 @@ pub enum FieldType {
     /// Nanoseconds since the epoch.
     Date,
     Ip,
+    /// Bytes, in documents as base64.
+    Binary,
 }
 
 macro_rules! kinds {
@@ -95,14 +97,15 @@ impl Kind {
     /// How its values are indexed, for those held as one simple value each.
     pub fn field_type(self) -> Option<FieldType> {
         Some(match self {
-            Kind::Text => FieldType::Text,
+            Kind::Text | Kind::MatchOnlyText | Kind::SearchAsYouType => FieldType::Text,
             Kind::Keyword => FieldType::Keyword,
-            Kind::Long | Kind::Integer | Kind::Short | Kind::Byte => FieldType::Long,
+            Kind::Long | Kind::Integer | Kind::Short | Kind::Byte | Kind::TokenCount => FieldType::Long,
             Kind::UnsignedLong => FieldType::UnsignedLong,
             Kind::Double | Kind::Float | Kind::HalfFloat | Kind::ScaledFloat => FieldType::Double,
             Kind::Boolean => FieldType::Boolean,
             Kind::Date | Kind::DateNanos => FieldType::Date,
             Kind::Ip => FieldType::Ip,
+            Kind::Binary => FieldType::Binary,
             _ => return None,
         })
     }
@@ -110,6 +113,12 @@ impl Kind {
     /// Whether it holds other fields.
     pub fn is_object(self) -> bool {
         matches!(self, Kind::Object | Kind::Nested | Kind::Passthrough)
+    }
+
+    /// Whether its values can be read from a column unless a mapping says
+    /// otherwise.
+    pub fn has_column(self) -> bool {
+        !matches!(self, Kind::Binary | Kind::Text | Kind::MatchOnlyText | Kind::SearchAsYouType)
     }
 
     pub fn is_numeric(self) -> bool {
@@ -120,8 +129,8 @@ impl Kind {
     fn options(self) -> &'static [&'static str] {
         const TEXT: &[&str] = &[
             "analyzer",
-            "boost",
             "copy_to",
+            "doc_values",
             "eager_global_ordinals",
             "fielddata",
             "fielddata_frequency_filter",
@@ -141,7 +150,6 @@ impl Kind {
             "term_vector",
         ];
         const KEYWORD: &[&str] = &[
-            "boost",
             "copy_to",
             "doc_values",
             "eager_global_ordinals",
@@ -162,7 +170,6 @@ impl Kind {
             "time_series_dimension",
         ];
         const NUMBER: &[&str] = &[
-            "boost",
             "coerce",
             "copy_to",
             "doc_values",
@@ -180,7 +187,6 @@ impl Kind {
             "scaling_factor",
         ];
         const DATE: &[&str] = &[
-            "boost",
             "copy_to",
             "doc_values",
             "fields",
@@ -196,7 +202,6 @@ impl Kind {
             "synthetic_source_keep",
         ];
         const SIMPLE: &[&str] = &[
-            "boost",
             "copy_to",
             "doc_values",
             "fields",
@@ -229,10 +234,42 @@ impl Kind {
                 "synthetic_source_keep",
             ],
             Kind::Text => TEXT,
+            Kind::MatchOnlyText => {
+                &["copy_to", "doc_values", "fields", "index", "meta", "synthetic_source_keep"]
+            }
+            Kind::SearchAsYouType => &[
+                "analyzer",
+                "copy_to",
+                "doc_values",
+                "fields",
+                "index",
+                "index_options",
+                "max_shingle_size",
+                "meta",
+                "norms",
+                "search_analyzer",
+                "search_quote_analyzer",
+                "similarity",
+                "store",
+                "synthetic_source_keep",
+                "term_vector",
+            ],
+            Kind::TokenCount => &[
+                "analyzer",
+                "copy_to",
+                "doc_values",
+                "enable_position_increments",
+                "fields",
+                "index",
+                "meta",
+                "null_value",
+                "store",
+                "synthetic_source_keep",
+            ],
             Kind::Keyword => KEYWORD,
             Kind::Date | Kind::DateNanos => DATE,
             Kind::Boolean | Kind::Ip => SIMPLE,
-            Kind::Binary => &["copy_to", "doc_values", "meta", "store", "synthetic_source_keep"],
+            Kind::Binary => &["copy_to", "doc_values", "fields", "meta", "store", "synthetic_source_keep"],
             kind if kind.is_numeric() => NUMBER,
             // What the others take is up to those who implement them.
             _ => &[],
@@ -240,7 +277,7 @@ impl Kind {
     }
 
     pub(crate) fn check_option(self, field: &str, option: &str) -> Result<()> {
-        if self.field_type().is_none() && !self.is_object() && self != Kind::Binary {
+        if self.field_type().is_none() && !self.is_object() {
             return Ok(());
         }
         let known =
@@ -267,6 +304,7 @@ impl From<FieldType> for Kind {
             FieldType::Boolean => Kind::Boolean,
             FieldType::Date => Kind::Date,
             FieldType::Ip => Kind::Ip,
+            FieldType::Binary => Kind::Binary,
         }
     }
 }

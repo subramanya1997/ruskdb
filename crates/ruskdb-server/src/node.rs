@@ -132,6 +132,8 @@ impl Node {
         let storage = Storage::from_uri(&config.storage_uri, config.storage.clone())?;
         let metastore = Metastore::new(storage.clone());
         let ingest = IngestService::new(storage.clone(), metastore.clone(), config.ingest.clone());
+        let identity = Arc::new(Identity::new(&config.name, config.http_address.clone()));
+        config.search.node = identity.id.clone();
         let search = SearchService::new(storage.clone(), metastore.clone(), config.search.clone());
         let auth = config.admin_key.as_deref().map(|key| Arc::new(KeyStore::new(storage.clone(), key)));
         let results = (config.result_cache_bytes > 0).then(|| {
@@ -142,7 +144,6 @@ impl Node {
                 })
                 .build()
         });
-        let identity = Arc::new(Identity::new(&config.name, config.http_address.clone()));
         Ok(Self {
             storage,
             metastore,

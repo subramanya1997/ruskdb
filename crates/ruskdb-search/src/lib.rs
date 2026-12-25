@@ -11,6 +11,7 @@ mod highlight;
 mod leaf;
 mod limits;
 mod phrase;
+mod profile;
 mod query;
 mod ranking;
 pub mod request;

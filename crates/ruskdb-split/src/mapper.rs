@@ -6,14 +6,14 @@ use std::ops::Bound;
 
 use ruskdb_analysis::{Analyzer, Expansion, Registry, TantivyAnalyzer};
 use ruskdb_common::{
-    Error, FieldMapping, FieldType, IndexConfig, Kind, Leaf, Problem, Result, Routing, TIMESTAMP,
-    mapping_error,
+    Error, FieldMapping, FieldType, IndexConfig, Kind, Leaf, Part, Problem, Result, Routing, TIMESTAMP,
+    java_text, mapping_error,
 };
 use ruskdb_dates::{DateError, DateFormat};
 use serde_json::Value;
 use tantivy::schema::{
-    DateOptions, DateTimePrecision, FAST, Field, INDEXED, IndexRecordOption, IpAddrOptions, NumericOptions,
-    STORED, STRING, Schema, SchemaBuilder, TEXT, TextFieldIndexing, TextOptions,
+    BytesOptions, DateOptions, DateTimePrecision, FAST, Field, INDEXED, IndexRecordOption, IpAddrOptions,
+    NumericOptions, STORED, STRING, Schema, SchemaBuilder, TEXT, TextFieldIndexing, TextOptions,
 };
 use tantivy::store::{Compressor, ZstdCompressor};
 use tantivy::tokenizer::TokenizerManager;
@@ -36,6 +36,7 @@ pub const SOURCE_FIELD: &str = "_source";
 const DOCSTORE_BLOCK_BYTES: usize = 16 << 10;
 
 /// A field that can be queried.
+#[derive(Clone)]
 pub struct MappedField {
     pub name: String,
     /// Whose values it holds: a sub-field (`title.raw`) has its parent's.
@@ -52,6 +53,15 @@ pub struct MappedField {
     pub indexed: bool,
     /// Whether each document's values can be read from a column.
     pub fast: bool,
+    /// Whether a document that has any value is to be known by it.
+    pub kept: bool,
+    /// For what a `search_as_you_type` field brings along: what it finds of
+    /// that field's words.
+    pub part: Option<Part>,
+    /// For keywords: whether every word of a query's text is a value.
+    pub splits_queries: bool,
+    /// For counts of words: whether those taken out count as well.
+    counts_gaps: bool,
     pub(crate) reading: Reading,
     pub(crate) null_value: Option<Value>,
     pub(crate) ignore_above: Option<usize>,
@@ -75,12 +85,15 @@ impl MappedField {
     /// What this field makes of a value in a document: nothing of `null`,
     /// and an error of one that is left out.
     pub fn taken(&self, value: &Value) -> Result<Option<Scalar>, String> {
-        let value = match (value, &self.null_value) {
-            (Value::Null, None) => return Ok(None),
-            (Value::Null, Some(instead)) => instead,
-            _ => value,
+        let taken = match (value, &self.null_value, self.kind) {
+            (Value::Null, None, _) => return Ok(None),
+            (Value::Null, Some(instead), _) => self.reading.read(instead)?,
+            (_, _, Kind::Binary) if value.is_string() => return Ok(Some(Scalar::Text(java_text(value)))),
+            (_, _, Kind::TokenCount) if !value.is_object() => {
+                return self.count(&java_text(value)).map(|count| Some(Scalar::Long(count)));
+            }
+            _ => self.reading.read(value)?,
         };
-        let taken = self.reading.read(value)?;
         let Some(Scalar::Text(text)) = taken else { return Ok(taken) };
         if self.ignore_above.is_some_and(|max| text.encode_utf16().count() > max) {
             return Err("longer than [ignore_above]".into());
@@ -89,6 +102,13 @@ impl MappedField {
             Some(normalizer) => normalizer.normalize(&text),
             None => text,
         })))
+    }
+
+    /// How many words a text has, for a field that holds only that.
+    pub(crate) fn count(&self, text: &str) -> Result<i64, String> {
+        let Some(analyzer) = &self.index_analyzer else { return Ok(0) };
+        let count = analyzer.count(text, self.counts_gaps).map_err(|why| why.to_string())?;
+        i32::try_from(count).map(i64::from).map_err(|_| "too many words to count".into())
     }
 
     /// How the values are read.
@@ -172,8 +192,20 @@ fn flag(config: &IndexConfig, mapping: &FieldMapping, option: &str, default: boo
 
 /// Whether values that cannot be read are left out.
 pub(crate) fn ignores_malformed(config: &IndexConfig, mapping: &FieldMapping) -> bool {
-    let words = matches!(mapping.kind.field_type(), Some(FieldType::Text | FieldType::Keyword));
-    !words && flag(config, mapping, "ignore_malformed", false)
+    let anything =
+        matches!(mapping.kind.field_type(), Some(FieldType::Text | FieldType::Keyword | FieldType::Binary));
+    !anything && mapping.kind != Kind::TokenCount && flag(config, mapping, "ignore_malformed", false)
+}
+
+/// Whether a field takes whatever a document has for it, except objects.
+pub(crate) fn takes_anything(mapping: &FieldMapping) -> bool {
+    match mapping.kind {
+        Kind::Binary => !mapping.flag("doc_values", false) && !mapping.flag("store", false),
+        kind => {
+            matches!(kind.field_type(), Some(FieldType::Text | FieldType::Keyword))
+                || kind == Kind::TokenCount
+        }
+    }
 }
 
 /// How the values of the field `name` are read.
@@ -256,7 +288,7 @@ impl Fields<'_> {
         let grows = self.config.can_grow();
         let (mut index_analyzer, mut search_analyzer, mut normalizer) = (None, None, None);
         let mut search_quote_analyzer = None;
-        if field_type == FieldType::Text {
+        if field_type == FieldType::Text || mapping.kind == Kind::TokenCount {
             let custom =
                 |name: &'static str| self.config.analysis.analyzer.contains_key(name).then_some(name);
             // Indexes of the older formats use tantivy's own default.
@@ -284,24 +316,26 @@ impl Fields<'_> {
             };
             normalizer = given.map(find).transpose()?;
         }
-        let indexed = mapping.flag("index", true);
+        let indexed = mapping.flag("index", true) && field_type != FieldType::Binary;
         let fast = match field_type {
-            FieldType::Text => false,
             // Sub-fields used to be for searching only.
             FieldType::Keyword if leaf.sub_field && self.config.format == 2 => false,
-            _ => mapping.flag("doc_values", true),
+            _ => mapping.flag("doc_values", mapping.kind.has_column()),
         };
         // Text sub-fields that differ only in how queries are analyzed, or
         // only by a final shingle or prefix filter, index the same words:
         // one copy serves them all.
         let shared_as = (field_type == FieldType::Text && indexed).then(|| {
             let words = index_analyzer.as_ref().map_or("", Analyzer::identity);
-            let detail =
-                [mapping.text("index_options").unwrap_or(""), if norms(mapping) { "" } else { "bare" }];
-            format!("{}:{words}", detail.concat())
+            let gap = value_gap(mapping);
+            let gap = if gap == VALUE_GAP { String::new() } else { gap.to_string() };
+            let norms = if norms(mapping) { "" } else { "bare" };
+            format!("{}{norms}{gap}:{words}", mapping.text("index_options").unwrap_or(""))
         });
         let key = shared_as.map(|how| (leaf.source.clone(), how));
-        let existing = key.as_ref().and_then(|key| self.shared.get(key)).map(|n| &self.fields[*n]);
+        // A column is known by the name of its field.
+        let existing = key.as_ref().filter(|_| !fast).and_then(|key| self.shared.get(key));
+        let existing = existing.map(|n| &self.fields[*n]);
         let (field, stored_as) = match existing {
             Some(other) => (other.field, other.name.clone()),
             None => {
@@ -315,7 +349,7 @@ impl Fields<'_> {
         }
         let above = || setting(self.config, "ignore_above");
         let limit = mapping.options.get("ignore_above").cloned().or_else(above);
-        self.fields.push(MappedField {
+        let field = MappedField {
             name: name.clone(),
             source: leaf.source.clone(),
             sub_field: leaf.sub_field,
@@ -325,6 +359,10 @@ impl Fields<'_> {
             stored_as,
             indexed,
             fast,
+            kept: !fast && (indexed || mapping.flag("store", false)),
+            part: None,
+            splits_queries: mapping.flag("split_queries_on_whitespace", false),
+            counts_gaps: mapping.flag("enable_position_increments", true),
             reading: reading(self.config, name, mapping)?,
             null_value: mapping.options.get("null_value").cloned(),
             ignore_above: limit
@@ -336,7 +374,16 @@ impl Fields<'_> {
             search_analyzer,
             search_quote_analyzer,
             normalizer,
+        };
+        let parts = mapping.parts().map(|(part, what)| MappedField {
+            name: format!("{name}.{part}"),
+            sub_field: true,
+            part: Some(what),
+            ..field.clone()
         });
+        let parts: Vec<MappedField> = parts.collect();
+        self.fields.push(field);
+        self.fields.extend(parts);
         Ok(())
     }
 
@@ -356,7 +403,10 @@ impl Fields<'_> {
             if fast { options | FAST } else { options }
         };
         Ok(match field_type {
-            FieldType::Text if !indexed => self.builder.add_text_field(name, TextOptions::default()),
+            FieldType::Text if !indexed => {
+                let options = TextOptions::default();
+                self.builder.add_text_field(name, if fast { options | FAST } else { options })
+            }
             FieldType::Text => {
                 let Some(analyzer) = analyzer else { return Ok(self.builder.add_text_field(name, TEXT)) };
                 let registered = tokenizer_name(name);
@@ -364,7 +414,7 @@ impl Fields<'_> {
                     &registered,
                     TantivyAnalyzer {
                         analyzer: analyzer.clone(),
-                        last_word: if self.config.can_grow() { VALUE_GAP } else { 1 },
+                        last_word: if self.config.can_grow() { value_gap(mapping) } else { 1 },
                     },
                 );
                 // A value analyzed whole (a part number and its pieces) has
@@ -380,7 +430,9 @@ impl Fields<'_> {
                     .set_tokenizer(&registered)
                     .set_fieldnorms(!whole && norms(mapping))
                     .set_index_option(record);
-                self.builder.add_text_field(name, TextOptions::default().set_indexing_options(indexing))
+                let options = TextOptions::default().set_indexing_options(indexing);
+                // Its column holds the texts whole.
+                self.builder.add_text_field(name, if fast { options | FAST } else { options })
             }
             FieldType::Keyword if self.config.format < 2 => self.builder.add_text_field(name, STRING | FAST),
             // Keywords are matched whole: their length is always one, so
@@ -420,12 +472,22 @@ impl Fields<'_> {
                 }
                 self.builder.add_ip_addr_field(name, options)
             }
+            FieldType::Binary => {
+                let options = BytesOptions::default();
+                self.builder.add_bytes_field(name, if fast { options.set_fast() } else { options })
+            }
         })
     }
 }
 
 fn norms(mapping: &FieldMapping) -> bool {
-    mapping.flag("norms", true)
+    mapping.flag("norms", mapping.kind != Kind::MatchOnlyText)
+}
+
+/// The places between two values of an array, for text.
+fn value_gap(mapping: &FieldMapping) -> usize {
+    let given = mapping.options.get("position_increment_gap").and_then(Value::as_u64);
+    given.map_or(VALUE_GAP, |gap| gap as usize)
 }
 
 impl DocMapper {
@@ -541,12 +603,20 @@ impl DocMapper {
     /// What the field's analyzer adds to each indexed word, which the index
     /// leaves out and queries make up for.
     pub fn index_expansion(&self, name: &str) -> Option<Expansion> {
-        self.index_analyzer(name).and_then(Analyzer::expansion)
+        match self.mapped(name)?.part {
+            Some(Part::Shingles(words)) => {
+                Some(Expansion::Shingle { min: words, max: words, unigrams: false })
+            }
+            _ => self.index_analyzer(name).and_then(Analyzer::expansion),
+        }
     }
 
     /// The same for the analyzer its queries go through.
     pub fn search_expansion(&self, name: &str) -> Option<Expansion> {
-        self.search_analyzer(name).and_then(Analyzer::expansion)
+        match self.mapped(name)?.part {
+            Some(Part::Shingles(_)) => self.index_expansion(name),
+            _ => self.search_analyzer(name).and_then(Analyzer::expansion),
+        }
     }
 
     /// The analyzer a text field's documents were indexed with, if not the
@@ -628,6 +698,11 @@ impl DocMapper {
         let matching = move |field: &&MappedField| ruskdb_common::glob(pattern, &field.name);
         let others = pattern.contains('*').then(|| self.fields.iter().filter(matching));
         named.into_iter().chain(others.into_iter().flatten())
+    }
+
+    /// Every mapped field, sub-fields included.
+    pub fn all(&self) -> &[MappedField] {
+        &self.fields
     }
 
     /// Every mapped field, sub-fields included, with its type and whether

@@ -273,7 +273,6 @@ impl SearchRequest {
 
     /// Checks what no option can tell on its own.
     pub fn validate(&self) -> Result<()> {
-        self.refuse_unsupported()?;
         let mut wrong: Vec<&str> = Vec::new();
         if self.search_after.is_some() && self.from > 0 {
             wrong.push("[from] parameter must be set to 0 when [search_after] is used");
@@ -299,19 +298,6 @@ impl SearchRequest {
             wrong.push("[slice] can only be used with [scroll] or [point-in-time] requests");
         }
         invalid(&wrong)
-    }
-
-    /// An option that is understood but not acted on is an error, never a
-    /// surprise in the results.
-    fn refuse_unsupported(&self) -> Result<()> {
-        let unsupported = [
-            ("suggest", self.suggest.as_ref().is_some_and(|suggest| !suggest.is_empty())),
-            ("profile", self.profile),
-        ];
-        match unsupported.iter().find(|(_, asked)| *asked) {
-            Some((name, _)) => Err(Error::invalid(format!("[{name}] is not supported yet"))),
-            None => Ok(()),
-        }
     }
 
     /// True when the query matches every document.
