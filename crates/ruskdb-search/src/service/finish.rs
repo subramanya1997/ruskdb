@@ -12,7 +12,7 @@ use super::gather::{Gathered, Outcome, max_of, place_of};
 use super::{Moment, OpenSplit, Part, SearchService, join_err};
 use crate::fetch::{Fetcher, Opened};
 use crate::leaf;
-use crate::ranking::{Ranking, SortValue};
+use crate::ranking::{PLACE_BITS, Ranking, SortValue};
 use crate::request::{SearchRequest, TrackTotal};
 use crate::response::{Hit, SearchResponse, SearchStats};
 use crate::top::{self, Candidate};
@@ -26,10 +26,14 @@ impl SearchService {
         &self,
         parts: &[Part],
         request: &SearchRequest,
-        moment: Moment,
+        moment: Moment<'_>,
     ) -> Result<SearchResponse> {
+        if parts.len() > 1 && in_order(request, moment) {
+            return self.search_in_turn(parts, request, moment).await;
+        }
         let single = parts.len() == 1;
-        let searches = parts.iter().map(|part| self.gather(part, request, single, moment));
+        let numbered = parts.iter().enumerate();
+        let searches = numbered.map(|(number, part)| self.gather((number, part), request, single, moment));
         let mut found = Vec::with_capacity(parts.len());
         let mut failures = Vec::new();
         for (outcome, part) in futures::future::join_all(searches).await.into_iter().zip(parts) {
@@ -50,6 +54,45 @@ impl SearchService {
         Ok(response)
     }
 
+    /// The same for hits that are wanted in the order in which documents are
+    /// held, without a total: one index after the other, until there are
+    /// enough.
+    async fn search_in_turn(
+        &self,
+        parts: &[Part],
+        request: &SearchRequest,
+        moment: Moment<'_>,
+    ) -> Result<SearchResponse> {
+        let mut found = Vec::new();
+        let mut enough = request.from + request.size;
+        for (number, part) in parts.iter().enumerate() {
+            if let Some([SortValue::Long(after)]) = moment.after
+                && (*after >> PLACE_BITS) as usize > number
+            {
+                continue;
+            }
+            match self.gather((number, part), request, false, moment).await {
+                Ok(Outcome::Done(response)) => return Ok(*response),
+                Ok(Outcome::Gathered(gathered)) => {
+                    enough = enough.saturating_sub(gathered.candidates.len());
+                    found.push(*gathered);
+                }
+                Err(Stop::Request(error)) => return Err(error),
+                Err(Stop::Index(problem)) => {
+                    let manifest = &part.manifest;
+                    let failure = FailedShard::new(problem, &manifest.config.name, &manifest.uuid);
+                    failures::check(&[failure], 1, true)?;
+                }
+            }
+            if enough == 0 {
+                break;
+            }
+        }
+        let mut response = self.finish(parts, found, request, moment).await?;
+        response.took = moment.started.elapsed();
+        Ok(response)
+    }
+
     /// Ranks the candidates of every index together, fetches the page and
     /// finishes the aggregations.
     async fn finish(
@@ -57,7 +100,7 @@ impl SearchService {
         parts: &[Part],
         mut gathered: Vec<Gathered>,
         request: &SearchRequest,
-        moment: Moment,
+        moment: Moment<'_>,
     ) -> Result<SearchResponse> {
         let mut response = SearchResponse {
             indexes: parts.len(),
@@ -110,6 +153,7 @@ impl SearchService {
             top::merge(&ranking, candidates, depth, |(_, (_, hit))| hit, |(at, hit)| place_of(*at, hit));
         let page: Vec<Placed> = candidates.into_iter().skip(request.from).collect();
 
+        response.last = page.last().map(|(_, (_, hit))| hit.keys.clone());
         response.hits = self.fetch_page(&gathered, &page).await?;
         show_sort_values(&gathered, &page, &mut response.hits);
         if let (Some(collapse), Some(asked)) = (&collapse, &request.collapse) {
@@ -203,6 +247,14 @@ impl SearchService {
         });
         futures::future::try_join_all(fetches).await
     }
+}
+
+/// Whether hits come one index after the other, and nothing else is wanted.
+fn in_order(request: &SearchRequest, moment: Moment<'_>) -> bool {
+    moment.after.is_some()
+        && request.track_total == TrackTotal::No
+        && request.aggs.is_none()
+        && matches!(&request.sort[..], [key] if key.field == "_shard_doc" && !key.descending)
 }
 
 /// Fills in what the hits were ranked by.

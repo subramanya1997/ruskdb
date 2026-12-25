@@ -7,11 +7,11 @@
 
 mod automaton;
 mod compound;
-mod constant;
+pub(crate) mod constant;
 mod dates;
 mod full_text;
 mod options;
-mod pattern;
+pub(crate) mod pattern;
 mod regexp;
 pub(crate) mod similarity;
 mod term_level;

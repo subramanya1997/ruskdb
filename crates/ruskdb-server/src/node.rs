@@ -112,6 +112,7 @@ impl Node {
             config.ingest.split_cache = Some(cache.clone());
             config.search.split_cache = Some(cache);
         }
+        config.search.retired_grace = config.ingest.retired_grace;
         let storage = Storage::from_uri(&config.storage_uri, config.storage.clone())?;
         let metastore = Metastore::new(storage.clone());
         let ingest = IngestService::new(storage.clone(), metastore.clone(), config.ingest.clone());

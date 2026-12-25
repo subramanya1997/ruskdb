@@ -19,7 +19,7 @@ impl SearchService {
         parts: &[Part],
         request: &SearchRequest,
         collapse: &Collapse,
-        moment: Moment,
+        moment: Moment<'_>,
         hits: &mut [Hit],
     ) -> Result<()> {
         let sections = hits.iter().enumerate().flat_map(|(at, hit)| {
@@ -33,7 +33,7 @@ impl SearchService {
                 ..section.request.clone()
             };
             // Boxed, as this is a search within a search.
-            let moment = Moment { started: Instant::now(), ..moment };
+            let moment = Moment { started: Instant::now(), after: None, ..moment };
             let found = Box::pin(self.search_in(parts, &inner, moment)).await?;
             let result = InnerResult {
                 total: found.total,

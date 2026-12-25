@@ -30,7 +30,7 @@ use tantivy::{DocId, DocSet, Searcher, SegmentReader, TERMINATED, Term};
 
 use crate::fetch::SystemColumns;
 use crate::ranking::{Key, Ranking};
-use crate::restrict::{Ranges, Restricted};
+use crate::restrict::{Ranges, Restricted, Share};
 use crate::top::{Candidate, Top, Wanted, top};
 
 /// Term statistics remembered per term.
@@ -177,6 +177,8 @@ pub(crate) struct LeafRequest {
 pub(crate) struct Limits {
     /// Those outside these places in the index.
     pub places: Option<Range<u64>>,
+    /// Those in other shares.
+    pub share: Option<Share>,
     pub min_score: Option<f32>,
     /// All but the first so many of each split.
     pub first: Option<u64>,
@@ -214,7 +216,7 @@ struct Limited {
 
 impl Limits {
     pub fn is_none(&self) -> bool {
-        self.places.is_none() && self.min_score.is_none() && self.first.is_none()
+        self.places.is_none() && self.share.is_none() && self.min_score.is_none() && self.first.is_none()
     }
 
     fn apply(&self, split: &Arc<SplitStats>, request: &LeafRequest, base: u64) -> Result<Limited> {
@@ -238,6 +240,9 @@ impl Limits {
                 start += u64::from(segment.max_doc());
             }
             wrap(&|query| Box::new(Restricted::to_docs(query, ranges.clone())), &mut limited);
+        }
+        if let Some(share) = &self.share {
+            wrap(&|query| Box::new(Restricted::to_share(query, share.clone())), &mut limited);
         }
         if let Some(least) = self.min_score {
             wrap(&|query| Box::new(Restricted::to_scores(query, least, split.clone())), &mut limited);
