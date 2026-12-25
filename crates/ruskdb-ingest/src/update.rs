@@ -32,7 +32,8 @@ use crate::publish::{
 };
 use crate::scripted::{ScriptTime, Subject, Verdict};
 use crate::{
-    Action, Condition, DocInput, Finished, MAX_RETURNED_BYTES, Outcome, PRIMARY_TERM, Update, Upsert, build,
+    Action, Condition, DocInput, Finished, MAX_RETURNED_BYTES, Outcome, PRIMARY_TERM, Unfinished, Update,
+    Upsert, build, check_versions,
 };
 
 /// How often the documents may turn out to have changed before the updates
@@ -581,10 +582,11 @@ enum Next {
     Written {
         raw: String,
         routing: Option<String>,
+        condition: Option<Condition>,
         outcome: Outcome,
     },
     Removed,
-    /// It is to be written where it is not.
+    /// Why it cannot be written as it is to be.
     Conflict(String),
 }
 
@@ -609,7 +611,8 @@ fn what_next(
         (None, None) => return Ok(Next::Missing),
     };
     let routing = routing_after(update, &step.inputs[step.input], now);
-    let written = |raw| Next::Written { raw, routing: routing.map(str::to_owned), outcome };
+    let condition = update.insert_if.filter(|_| now.is_none());
+    let written = |raw| Next::Written { raw, routing: routing.map(str::to_owned), condition, outcome };
     match &update.script {
         Some(script) if now.is_some() || script.on_insert => {
             let known = now.map(|now| (now.version, routing));
@@ -639,14 +642,20 @@ fn finished(
     next: Next,
 ) -> Result<Next> {
     let (raw, routing, outcome, finish) = match (next, &update.finish) {
-        (Next::Written { raw, routing, outcome }, Some(finish)) => (raw, routing, outcome, finish),
+        (Next::Written { raw, routing, outcome, .. }, Some(finish)) => (raw, routing, outcome, finish),
         (next, _) => return Ok(next),
     };
-    let finished =
-        context.limits.script_time.charge(step.waiter, || finish.0(id, routing.as_deref(), raw))?;
-    let Some(Finished { raw, routing }) = finished else {
-        return Ok(if now.is_some() { Next::Kept } else { Next::Declined });
+    let unfinished = Unfinished { id: id.to_owned(), routing, raw, replaces: now.is_some() };
+    let finished = context.limits.script_time.charge(step.waiter, || finish.0(unfinished))?;
+    let (raw, routing, condition) = match finished {
+        Finished::Write { raw, routing, condition } => (raw, routing, condition),
+        Finished::Elsewhere if now.is_some() => {
+            let why = "its pipelines send it elsewhere, where there is no such document";
+            return Ok(Next::Conflict(why.to_owned()));
+        }
+        _ => return Ok(if now.is_some() { Next::Kept } else { Next::Declined }),
     };
+    check_versions(context.mapper, condition)?;
     let places = context.mapper.routing();
     places.check(id, routing.as_deref())?;
     match now {
@@ -656,7 +665,7 @@ fn finished(
                 "its pipelines route it to [{routing}], where there is no such document"
             )))
         }
-        _ => Ok(Next::Written { raw, routing, outcome }),
+        _ => Ok(Next::Written { raw, routing, condition, outcome }),
     }
 }
 
@@ -775,6 +784,12 @@ fn work_out(
                 let mut refusal = None;
                 let next = what_next(context, &chain.id, step, update, now.as_ref())
                     .and_then(|next| finished(context, &chain.id, step, update, now.as_ref(), next));
+                let next = next.map(|next| match next {
+                    Next::Written { condition: Some(condition), .. } => {
+                        violated(condition, now.as_ref(), deleted_version).map_or(next, Next::Conflict)
+                    }
+                    next => next,
+                });
                 let next = next.and_then(|next| {
                     let left = match &next {
                         Next::Kept => now.as_ref().and_then(|now| now.raw.as_deref()),
@@ -787,7 +802,11 @@ fn work_out(
                     Ok(next)
                 });
                 let next = next.and_then(|next| match next {
-                    Next::Written { raw, routing, outcome } => {
+                    Next::Written { raw, routing, condition, outcome } => {
+                        let version = match condition {
+                            Some(Condition::External { version, .. }) => version,
+                            _ => version,
+                        };
                         built = Some(build(&raw)?);
                         touched = true;
                         now = Some(Now { raw: Some(raw.into()), version, seq_no, routing });

@@ -849,7 +849,8 @@ one by name. What takes texts apart (grok, dissect, user agents, URIs) is in
 - **Trying them out.** `_ingest/pipeline/_simulate` runs a pipeline alone.
   `_ingest/_simulate` does all that a write would do up to the commit, with
   other pipelines, templates and mappings than there are if the request brings
-  some, and writes nothing. As in Elasticsearch, it takes the last index of a
+  some, and writes nothing. What either keeps for its answer is limited to 100
+  MiB. As in Elasticsearch, it takes the last index of a
   stream, also for a measurement whose time would lead it to an earlier one.
 - **Compared.** The tests hold inputs with the answers of Elasticsearch 9.6, for
   processors and for every grok pattern of log formats that both read alike.

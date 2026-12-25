@@ -184,6 +184,9 @@ impl Making<'_> {
         self.takes(0)?;
         let mut options = match config {
             Value::Map(options) => Options::new(options),
+            source @ Value::Str(_) if kind == "script" => {
+                Options::new(Map::from_iter([("source".to_string(), source)]))
+            }
             Value::Null => {
                 let problem = Problem::bad("parse_exception", "processor config cannot be [null]");
                 return Err(about(problem, kind, None));
