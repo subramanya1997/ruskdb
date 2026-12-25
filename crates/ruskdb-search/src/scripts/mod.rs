@@ -28,7 +28,7 @@ pub(crate) use self::host::Fields;
 pub(crate) use self::metric::MetricReady;
 pub(crate) use self::numbers::{SEQ_NO, VERSION};
 use crate::nested::given::Given;
-use crate::nested::levels::levels_of;
+use crate::nested::levels::{Levels, levels_of};
 use crate::query::Occasion;
 use crate::query::mishap::Mishap;
 use crate::turn::Pace;
@@ -51,6 +51,16 @@ impl Splits {
 
     /// The nested objects in a segment of a level.
     fn given(&self, level: usize, segment: SegmentId) -> OrError<Given> {
+        Given::open(self.levels(level, segment)?, level, segment)
+    }
+
+    /// The searcher that has a segment of a level.
+    fn of_level(&self, level: usize, segment: SegmentId) -> OrError<Searcher> {
+        let levels = self.levels(level, segment)?;
+        levels.level(level)?.map(|level| level.stats.searcher().clone()).ok_or_else(Self::unknown)
+    }
+
+    fn levels(&self, level: usize, segment: SegmentId) -> OrError<Arc<Levels>> {
         let mut found = None;
         for searcher in self.0.lock().values() {
             let levels = levels_of(searcher).map_err(read_error)?;
@@ -59,7 +69,7 @@ impl Splits {
                 break;
             }
         }
-        Given::open(found.ok_or_else(Self::unknown)?, level, segment)
+        found.ok_or_else(Self::unknown)
     }
 
     fn unknown() -> Error {

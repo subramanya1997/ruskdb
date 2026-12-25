@@ -23,7 +23,7 @@ pub(crate) fn not_yet(what: impl std::fmt::Display) -> Error {
 }
 
 /// Whether an error is one of those.
-pub(super) fn is_not_yet(problem: &Problem) -> bool {
+pub(crate) fn is_not_yet(problem: &Problem) -> bool {
     problem.reason.ends_with("is not supported yet")
 }
 

@@ -728,8 +728,10 @@ async fn publish_split(
         let index = writer.index().clone();
         writer.wait_merging_threads().map_err(err)?;
         let vectors = std::mem::replace(&mut *vectors.lock(), VectorSpool::new(files.clone()));
-        vectors.finish(&index)?;
-        write_objects(&files, &mapper, objects, threads)?;
+        let vectors = vectors.close()?;
+        vectors.give(&index, mapper.given_vectors())?;
+        write_objects(&files, &mapper, objects, &vectors, threads)?;
+        vectors.remove()?;
         build_split_file(&files, &bundle)
     })
     .await

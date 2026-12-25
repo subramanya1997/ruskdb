@@ -8,17 +8,20 @@ use std::sync::Arc;
 
 use ruskdb_common::{Error, Result};
 use ruskdb_vector::Space;
-use tantivy::Index;
-use tantivy::directory::{Directory, TerminatingWrite, WritePtr};
+use tantivy::directory::{Directory, FileHandle, TerminatingWrite, WritePtr};
+use tantivy::{DocId, Index};
 
-use super::DocVector;
 use super::file::VectorsWriter;
+use super::{DocVector, VectorField};
 use crate::numbers::places;
 use crate::scratch::ScratchDirectory;
 use crate::{index_err, read_error};
 
-/// Holds the vectors of a split being written. A document is known
-/// by its place among the operations of the commit.
+/// Whose a vector is: the place of the document among the operations of the
+/// commit, and the number of the [object](DocVector::object) in it.
+pub(crate) type Owner = (u64, u32);
+
+/// Holds the vectors of a split being written.
 pub struct VectorSpool {
     files: ScratchDirectory,
     fields: BTreeMap<Arc<str>, Spooled>,
@@ -28,8 +31,8 @@ struct Spooled {
     space: Space,
     file: PathBuf,
     out: WritePtr,
-    /// Of the documents, in the order their vectors came.
-    places: Vec<u64>,
+    /// In the order in which the vectors came.
+    owners: Vec<Owner>,
     magnitudes: Vec<f32>,
 }
 
@@ -42,38 +45,65 @@ impl VectorSpool {
 
     /// Adds the vectors of the document at `place`.
     pub fn add(&mut self, place: u64, vectors: Vec<DocVector>) -> Result<()> {
-        for DocVector { field, space, vector } in vectors {
+        for DocVector { field, space, vector, object } in vectors {
             let number = self.fields.len();
             let spooled = match self.fields.entry(field.clone()) {
                 Entry::Occupied(known) => known.into_mut(),
                 Entry::Vacant(new) => {
                     let file = PathBuf::from(format!("{number}.spool"));
                     let out = self.files.open_write(&file).map_err(index_err)?;
-                    new.insert(Spooled { space, file, out, places: Vec::new(), magnitudes: Vec::new() })
+                    new.insert(Spooled { space, file, out, owners: Vec::new(), magnitudes: Vec::new() })
                 }
             };
             if spooled.space != space {
                 return Err(Error::Internal(format!("vectors of [{field}] of two kinds")));
             }
             spooled.out.write_all(&vector.bytes).map_err(index_err)?;
-            spooled.places.push(place);
+            spooled.owners.push((place, object));
             spooled.magnitudes.push(vector.magnitude);
         }
         Ok(())
     }
 
-    /// Gives each segment of the committed `index` the vectors of its
-    /// documents. Those of documents that are gone are dropped.
-    pub fn finish(self, index: &Index) -> Result<()> {
-        let mut spooled = Vec::with_capacity(self.fields.len());
-        for (name, Spooled { space, file, out, places, magnitudes }) in self.fields {
+    /// Once all have come.
+    pub fn close(self) -> Result<SpooledVectors> {
+        let Self { files, fields } = self;
+        let closed = fields.into_iter().map(|(name, Spooled { space, file, out, owners, magnitudes })| {
             out.terminate().map_err(index_err)?;
-            let mut by_place: Vec<(u64, usize)> = places.into_iter().zip(0..).collect();
-            by_place.sort_unstable();
-            let stored = self.files.get_file_handle(&file).map_err(read_error)?;
-            spooled.push((name, space, file, stored, by_place, magnitudes));
-        }
-        if spooled.is_empty() {
+            let mut by_owner: Vec<(Owner, usize)> = owners.into_iter().zip(0..).collect();
+            by_owner.sort_unstable();
+            let stored = files.get_file_handle(&file).map_err(read_error)?;
+            Ok((name, Closed { space, file, stored, by_owner, magnitudes }))
+        });
+        let fields = closed.collect::<Result<_>>()?;
+        Ok(SpooledVectors { files, fields })
+    }
+}
+
+/// All vectors of a split, to be given to its segments.
+pub struct SpooledVectors {
+    files: ScratchDirectory,
+    fields: BTreeMap<Arc<str>, Closed>,
+}
+
+struct Closed {
+    space: Space,
+    file: PathBuf,
+    stored: Arc<dyn FileHandle>,
+    by_owner: Vec<(Owner, usize)>,
+    magnitudes: Vec<f32>,
+}
+
+impl SpooledVectors {
+    /// Whether there are vectors in any of these fields.
+    pub(crate) fn has_any(&self, fields: &[VectorField]) -> bool {
+        fields.iter().any(|field| self.fields.contains_key(&field.name))
+    }
+
+    /// Gives each segment of the committed `index` the vectors its documents
+    /// have in `fields`. Those of documents that are gone are dropped.
+    pub fn give(&self, index: &Index, fields: &[VectorField]) -> Result<()> {
+        if !self.has_any(fields) {
             return Ok(());
         }
         for segment in index.searchable_segments().map_err(index_err)? {
@@ -81,24 +111,45 @@ impl VectorSpool {
             let segment = tantivy::SegmentReader::open(&segment).map_err(index_err)?;
             let places =
                 places(&segment)?.ok_or_else(|| Error::Internal("documents without places".into()))?;
-            let mut writer = VectorsWriter::new(&self.files, &id, segment.max_doc());
-            for (name, space, _, stored, by_place, magnitudes) in &spooled {
-                let size = space.bytes();
-                let mut out = writer.field(name, *space);
-                for doc in 0..segment.max_doc() {
-                    let Some(place) = places.first(doc) else { continue };
-                    let Ok(found) = by_place.binary_search_by_key(&place, |(place, _)| *place) else {
-                        continue;
-                    };
-                    let at = by_place[found].1;
-                    let vector = stored.read_bytes(at * size..(at + 1) * size).map_err(index_err)?;
-                    out.push(doc, &vector, magnitudes[at])?;
-                }
-                out.finish()?;
-            }
-            writer.finish()?;
+            let owner = |doc| places.first(doc).map(|place| (place, 0));
+            self.write(&id, segment.max_doc(), fields, owner)?;
         }
-        for (_, _, file, stored, ..) in spooled {
+        Ok(())
+    }
+
+    /// Writes the vectors of a segment, given who has which number in it.
+    pub(crate) fn write(
+        &self,
+        segment: &str,
+        max_doc: DocId,
+        fields: &[VectorField],
+        owner: impl Fn(DocId) -> Option<Owner>,
+    ) -> Result<()> {
+        let mut writer = VectorsWriter::new(&self.files, segment, max_doc);
+        for (name, closed) in &self.fields {
+            if !fields.iter().any(|field| field.name == *name) {
+                continue;
+            }
+            let Closed { space, stored, by_owner, magnitudes, .. } = closed;
+            let size = space.bytes();
+            let mut out = writer.field(name, *space);
+            for doc in 0..max_doc {
+                let Some(owner) = owner(doc) else { continue };
+                let Ok(found) = by_owner.binary_search_by_key(&owner, |(owner, _)| *owner) else {
+                    continue;
+                };
+                let at = by_owner[found].1;
+                let vector = stored.read_bytes(at * size..(at + 1) * size).map_err(index_err)?;
+                out.push(doc, &vector, magnitudes[at])?;
+            }
+            out.finish()?;
+        }
+        writer.finish()
+    }
+
+    /// Takes away the files they are in.
+    pub fn remove(self) -> Result<()> {
+        for Closed { file, stored, .. } in self.fields.into_values() {
             drop(stored);
             self.files.delete(&file).map_err(index_err)?;
         }

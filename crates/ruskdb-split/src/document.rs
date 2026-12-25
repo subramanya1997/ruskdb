@@ -166,6 +166,7 @@ pub(crate) struct Frame<'a> {
     pub(crate) worded: HashSet<Field>,
     /// By the number of the field.
     features: Vec<(usize, features::Found)>,
+    vectors: Vec<DocVector>,
 }
 
 impl<'a> Frame<'a> {
@@ -179,6 +180,7 @@ impl<'a> Frame<'a> {
             words: HashSet::new(),
             worded: HashSet::new(),
             features: Vec::new(),
+            vectors: Vec::new(),
         }
     }
 
@@ -242,6 +244,9 @@ impl<'a> Frame<'a> {
             for (number, _) in features.iter().filter(|(_, found)| found.is_there()) {
                 self.doc.add_text(system.field_names, &self.mapper.features[*number].name);
             }
+            for vector in &self.vectors {
+                self.doc.add_text(system.field_names, &vector.field);
+            }
         }
         for (number, found) in features {
             if let Some(text) = found.into_text() {
@@ -264,6 +269,7 @@ struct Draft<'a> {
     objects: Vec<Vec<(u32, TantivyDocument)>>,
     num_objects: u64,
     times: Option<(i64, i64)>,
+    /// Those of the nested objects that are done.
     vectors: Vec<DocVector>,
     ignored: BTreeSet<Cow<'a, str>>,
     missing: NewFields,
@@ -386,9 +392,9 @@ impl Tree {
                     node.features.push(number);
                 }
             }
-        }
-        for (number, field) in documents.vectors.iter().enumerate() {
-            root.at(&field.name).vector = Some(number);
+            for (number, field) in mapper.vectors.iter().enumerate() {
+                root.at(&field.name).vector = Some(number);
+            }
         }
         let exact = config.can_grow();
         let inference = exact.then(|| Inference::new(config)).transpose()?;
@@ -574,14 +580,13 @@ impl DocMapper {
             for name in &draft.ignored {
                 frame.doc.add_text(system.ignored, name.as_ref());
             }
-            for vector in &draft.vectors {
-                frame.doc.add_text(system.field_names, &vector.field);
-            }
         }
         let objects = self.levels.iter().zip(draft.objects).filter(|(_, docs)| !docs.is_empty());
         let objects = objects.map(|(level, docs)| Objects { path: level.path.clone(), docs }).collect();
         let (times, missing) = (draft.times, draft.missing);
-        Ok(Built { doc: frame.doc, vectors: draft.vectors, times, missing, objects, identity })
+        let mut vectors = frame.vectors;
+        vectors.append(&mut draft.vectors);
+        Ok(Built { doc: frame.doc, vectors, times, missing, objects, identity })
     }
 
     fn read<'a>(&'a self, id: &'a str, raw: &'a str, value: &'a Value) -> Result<Draft<'a>> {
@@ -773,6 +778,8 @@ impl DocMapper {
         object.finish();
         // The one it is in comes after all that are done at its level.
         let parent = level.above.map_or(0, |above| draft.objects[above].len());
+        let own = draft.objects[number].len() as u32;
+        draft.vectors.extend(object.vectors.drain(..).map(|vector| DocVector { object: own, ..vector }));
         draft.objects[number].push((parent as u32, object.doc));
         Ok(())
     }
@@ -1034,7 +1041,7 @@ impl DocMapper {
     ) -> Result<()> {
         self.add_vector(number, value, draft)?;
         if value.is_array() && !node.copy_to.is_empty() {
-            return Err(not_copied(&self.vectors[number].name, &node.copy_to));
+            return Err(not_copied(&draft.here.mapper.vectors[number].name, &node.copy_to));
         }
         match value {
             Value::Null => Ok(()),
@@ -1078,8 +1085,9 @@ impl DocMapper {
         if value.is_null() {
             return Ok(());
         }
-        match vectors::take(&self.vectors[number], draft.id, value)? {
-            Taken::Vector(vector) if draft.vectors.iter().any(|other| other.field == vector.field) => {
+        let Frame { vectors, mapper, .. } = &mut draft.here;
+        match vectors::take(&mapper.vectors[number], draft.id, value)? {
+            Taken::Vector(vector) if vectors.iter().any(|other| other.field == vector.field) => {
                 let why = format!(
                     "Field [{}] of type [dense_vector] doesn't support indexing multiple values for the same \
                      field in the same document",
@@ -1088,12 +1096,12 @@ impl DocMapper {
                 Err(refused(format!("failed to parse: {why}"), why))
             }
             Taken::Vector(vector) => {
-                draft.vectors.push(vector);
+                vectors.push(vector);
                 Ok(())
             }
             // The first vector there is says how long they are.
             Taken::Completed(field) => {
-                let name = &self.vectors[number].name;
+                let name = &mapper.vectors[number].name;
                 let (parent, key) = name.rsplit_once('.').unwrap_or(("", name));
                 within(&mut draft.missing.properties, parent, |fields| {
                     fields.insert(key.to_string(), field);

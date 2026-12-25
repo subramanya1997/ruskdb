@@ -136,12 +136,20 @@ impl QueryContext {
         static LAST: AtomicU64 = AtomicU64::new(0);
         let number = LAST.fetch_add(1, Relaxed);
         let builder = Arc::new(QueryBuilder::for_index(config)?);
+        let long = config.mapping.leaves().into_iter().filter(|leaf| crate::fetch::is_long(leaf.field.kind));
+        let long: Vec<String> = match builder.mapper().system_fields() {
+            Some(_) => long.map(|leaf| leaf.path).collect(),
+            None => Vec::new(),
+        };
         let levels = builder.mapper().levels().iter().filter_map(|level| {
             let config = IndexConfig { mapping: config.mapping.of_objects(&level.path), ..config.clone() };
-            Some(Arc::new(Self::with(number, config, builder.inside(&level.path)?.clone(), Vec::new())))
+            let inside = Self::with(number, config, builder.inside(&level.path)?.clone(), Vec::new());
+            // Also those of objects further in, which are shown with these.
+            let long = long.iter().filter(|name| level.has(name)).cloned().collect();
+            Some(Arc::new(Self { long_fields: long, ..inside }))
         });
         let levels = levels.collect();
-        Ok(Self::with(number, config.clone(), builder, levels))
+        Ok(Self { long_fields: long, ..Self::with(number, config.clone(), builder, levels) })
     }
 
     fn with(number: u64, config: IndexConfig, builder: Arc<QueryBuilder>, levels: Vec<Arc<Self>>) -> Self {
@@ -152,12 +160,8 @@ impl QueryContext {
                 copies.entry(target.to_string()).or_default().push(leaf.path.clone());
             }
         }
-        let long = config.mapping.leaves().into_iter().filter(|leaf| crate::fetch::is_long(leaf.field.kind));
-        let long_fields = match builder.mapper().system_fields() {
-            Some(_) => long.map(|leaf| leaf.path).collect(),
-            None => Vec::new(),
-        };
-        Self { number: Some(number), config: Arc::new(config), builder, levels, copies, long_fields }
+        let (config, long_fields) = (Arc::new(config), Vec::new());
+        Self { number: Some(number), config, builder, levels, copies, long_fields }
     }
 
     fn with_runtime(&self, definitions: &Map<String, Value>) -> Result<Self> {

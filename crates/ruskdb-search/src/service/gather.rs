@@ -32,7 +32,9 @@ use crate::nested::query::NestedQuery;
 use crate::profile::{Profile, Times};
 use crate::query::mishap::{Abandoned, Mishap};
 use crate::query::telling::Boosted;
-use crate::query::{Built, Occasion, boosted, calls_stored_scripts, everything_scored, narrowed};
+use crate::query::{
+    Built, Occasion, boosted, calls_stored_scripts, everything_scored, narrowed, shown_twice,
+};
 use crate::ranking::{Absent, By, Held, Key, Ranking, SortValue};
 use crate::request::{Rescore, SearchRequest, Slice, TrackTotal};
 use crate::rescore::{self, Pass, Scoring};
@@ -195,7 +197,7 @@ impl Queries {
         let asked = request.query.as_ref().map(build).transpose()?;
         let Built { query, mut named, mut shown, mut nested } = match request.knn.is_empty() {
             true => asked.unwrap_or_else(Built::everything),
-            false => joined(asked, request, nearest),
+            false => joined(ctx, asked, request, nearest, occasion)?,
         };
         let post_filter = request.post_filter.as_ref().map(build).transpose()?;
         let post_filter = post_filter.map(|built| {
@@ -238,23 +240,37 @@ pub(super) fn filtered(request: &SearchRequest, filter: &Value) -> SearchRequest
 
 /// What the query of a request finds, if it has one, and what its `knn`
 /// sections have found, each with the sum of its scores.
-fn joined(asked: Option<Built>, request: &SearchRequest, nearest: &Sections) -> Built {
+fn joined(
+    ctx: &QueryContext,
+    asked: Option<Built>,
+    request: &SearchRequest,
+    nearest: &Sections,
+    occasion: &Occasion,
+) -> Result<Built> {
     let mut any: Vec<Box<dyn Query>> = Vec::new();
-    let (mut named, mut shown, mut nested) = Default::default();
+    let (mut named, mut shown, mut nested): (_, Vec<Shown>, _) = Default::default();
     if let Some(asked) = asked {
         any.push(everything_scored(asked.query));
         (named, shown, nested) = (asked.named, asked.shown, asked.nested);
     }
-    for (knn, found) in request.knn.iter().zip(&nearest.found) {
+    for ((knn, found), clauses) in request.knn.iter().zip(&nearest.found).zip(&nearest.clauses) {
+        if let Some(objects) = ctx.builder.shown_by(knn, clauses, occasion)? {
+            if shown.iter().any(|known| known.name == objects.name) {
+                return Err(shown_twice(&objects.name));
+            }
+            shown.push(objects);
+        }
         let query = boosted(Box::new(NearestQuery(found.clone())), knn.boost);
-        named.extend(knn.name.clone().map(|name| (name, query.box_clone())));
+        // It is nested objects that match where these have the vectors.
+        let name = knn.name.clone().filter(|_| ctx.builder.place_of(&knn.field).level.is_none());
+        named.extend(name.map(|name| (name, query.box_clone())));
         any.push(query);
     }
     let query = match any.len() {
         1 => any.remove(0),
         _ => Box::new(BooleanQuery::union(any)),
     };
-    Built { query, named, shown, nested }
+    Ok(Built { query, named, shown, nested })
 }
 
 /// What a search is made ready from, in one index.

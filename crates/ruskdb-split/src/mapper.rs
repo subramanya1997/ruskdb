@@ -26,7 +26,7 @@ use crate::document::{Node, Tree};
 use crate::features::FeatureField;
 use crate::flattened::{Flat, with_keys};
 use crate::infer::{as_problem, check_templates};
-use crate::left_out::{LeftOut, left_out, with_vectors};
+use crate::left_out::{LeftOut, left_out, returns_as_written, vectors_in_objects, with_vectors};
 use crate::nested::Level;
 use crate::numbers::{IGNORED_FIELD, PLACE_FIELD, ROUTING_FIELD};
 use crate::runtime::{Definition, FieldScript, RuntimeField, calculation, define};
@@ -790,6 +790,14 @@ impl DocMapper {
             Cow::Owned(mapping) => Self::of_level(&IndexConfig { mapping, ..config.clone() }, registry)?,
         };
         mapper.tree = Arc::new(Tree::new(config, &mapper, &levels)?);
+        if !returns_as_written(config) {
+            let kept = match &mut mapper.kept_source {
+                KeptSource::Part(filter) => Some(filter),
+                _ => None,
+            };
+            let filters = kept.into_iter().chain(&mut mapper.with_vectors);
+            filters.for_each(|filter| filter.always.extend(vectors_in_objects(&levels)));
+        }
         mapper.levels = Arc::new(levels.into_iter().map(|level| level.known_to(&mapper)).collect());
         Ok(mapper)
     }

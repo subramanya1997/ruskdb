@@ -20,7 +20,7 @@ use super::gather::overlaps;
 use super::lookups::{self, Taken};
 use super::{Moment, OpenSplit, Part, QueryContext, SearchService, join_err};
 use crate::features::{Ask, Tally};
-use crate::knn::{self, Best, Findings, Found, Given, Knn, Lookup, Nearest, Needs, Sought, Unit};
+use crate::knn::{self, Best, Findings, Found, Given, Knn, Lookup, Nearest, Needs, Place, Sought, Unit};
 use crate::limits;
 use crate::query::mishap::{Abandoned, Mishap};
 use crate::query::{Built, Clauses, Occasion, calls_stored_scripts, in_filter, narrowed};
@@ -37,10 +37,13 @@ const REMOTE_UNITS: usize = 8;
 /// Documents one search may ask to be found, however many there are.
 const MAX_FOUND: usize = 1_000_000;
 
-/// What the `knn` sections of a request have found in one index.
+/// What the `knn` sections of a request have found in one index: documents,
+/// also where the vectors are in nested objects.
 #[derive(Clone, Default)]
 pub(super) struct Sections {
     pub found: Vec<Arc<Nearest>>,
+    /// What the filters of each can be built with.
+    pub clauses: Vec<Clauses>,
     pub timed_out: bool,
 }
 
@@ -55,18 +58,32 @@ pub(super) struct Hunt<'a> {
     pub size: usize,
 }
 
+/// A segment, and the one of the documents that its objects are in. For
+/// documents it is the same.
+type Home = (SegmentId, SegmentId);
+
 /// The nearest of an index, and the segments their numbers stand for.
 #[derive(Default)]
 struct Hits {
     found: Vec<Found>,
-    segments: HashMap<(u32, u32), SegmentId>,
+    segments: HashMap<(u32, u32), Home>,
+    clauses: Clauses,
     timed_out: bool,
 }
 
 impl Hits {
-    fn nearest(&self, found: impl IntoIterator<Item = Found>) -> Nearest {
-        let segment = |found: &Found| self.segments.get(&(found.split, found.segment)).copied();
-        Nearest::of(found.into_iter().filter_map(|found| Some((segment(&found)?, found.doc, found.score))))
+    fn home(&self, found: &Found) -> Option<Home> {
+        self.segments.get(&(found.split, found.segment)).copied()
+    }
+
+    fn nearest(&self) -> Nearest {
+        Nearest::of(self.found.iter().filter_map(|found| Some((self.home(found)?.0, found.doc, found.score))))
+    }
+
+    /// The documents of some that stand for one each.
+    fn documents(&self, found: impl IntoIterator<Item = Found>) -> Nearest {
+        let documents = found.into_iter();
+        Nearest::of(documents.filter_map(|found| Some((self.home(&found)?.1, found.group, found.score))))
     }
 }
 
@@ -76,19 +93,28 @@ struct Filter {
     bounds: (Option<i64>, Option<i64>),
     /// The splits it is run on, once they are open.
     together: Arc<Together>,
+    clauses: Clauses,
 }
 
 impl Hunt<'_> {
     /// Finds out what clauses in these queries have to know, and returns what
     /// they can be built with. There may be more such clauses in the filter
     /// of each.
-    pub fn known<'a>(&'a self, queries: &'a [&'a Value]) -> BoxFuture<'a, Result<Occasion, Stop>> {
+    pub async fn known(&self, queries: &[&Value]) -> Result<Occasion, Stop> {
+        self.known_at(&Place::default(), queries).await
+    }
+
+    fn known_at<'a>(
+        &'a self,
+        place: &'a Place,
+        queries: &'a [&'a Value],
+    ) -> BoxFuture<'a, Result<Occasion, Stop>> {
         async move {
             let mut known = Findings { size: self.size, ..Findings::default() };
             for dsl in queries.iter().filter(|dsl| knn::mentions(dsl)) {
                 let listed: Arc<Mutex<Needs>> = Arc::default();
                 let nearest = Clauses::Listed(Arc::clone(&listed));
-                self.built(dsl, &Occasion { nearest, ..self.occasion.clone() }).await?;
+                self.built(dsl, place, &Occasion { nearest, ..self.occasion.clone() }).await?;
                 let needed = std::mem::take(&mut *listed.lock());
                 for ask in needed.tallies {
                     if known.tally(&ask).is_none() {
@@ -96,14 +122,13 @@ impl Hunt<'_> {
                         known.tallies.push((ask, tally));
                     }
                 }
-                for knn in needed.nearest {
-                    if known.nearest(&knn).is_some() {
+                for (knn, place) in needed.nearest {
+                    if known.nearest(&knn, &place).is_some() {
                         continue;
                     }
                     let wanted = known.wanted(&knn).map_err(Stop::of_query)?;
-                    let hits = self.nearest(&knn, wanted).await?;
-                    let nearest = hits.nearest(hits.found.iter().copied());
-                    known.found.push((knn, Arc::new(nearest)));
+                    let nearest = self.nearest(&knn, &place, wanted).await?.nearest();
+                    known.found.push((knn, place, Arc::new(nearest)));
                 }
             }
             Ok(Occasion { nearest: Clauses::Known(Arc::new(known)), ..self.occasion.clone() })
@@ -145,21 +170,22 @@ impl Hunt<'_> {
         tally.await.map_err(join_err)?
     }
 
-    async fn built(&self, dsl: &Value, occasion: &Occasion) -> Result<Built, Stop> {
+    async fn built(&self, dsl: &Value, place: &Place, occasion: &Occasion) -> Result<Built, Stop> {
         if !limits::takes_a_while(dsl) {
-            return self.ctx.builder.build_on(dsl, occasion).map_err(Stop::of_query);
+            return self.ctx.builder.build_filter(dsl, place, occasion).map_err(Stop::of_query);
         }
         // Among themselves they queue; other searches go ahead.
         let _turn = self.service.inner.slow_builds.acquire().await.map_err(Error::internal)?;
-        let (ctx, dsl, occasion) = (self.ctx.clone(), dsl.clone(), occasion.clone());
-        let built = tokio::task::spawn_blocking(move || ctx.builder.build_on(&dsl, &occasion));
+        let (ctx, dsl, place, occasion) = (self.ctx.clone(), dsl.clone(), place.clone(), occasion.clone());
+        let built = tokio::task::spawn_blocking(move || ctx.builder.build_filter(&dsl, &place, &occasion));
         built.await.map_err(join_err)?.map_err(Stop::of_query)
     }
 
     /// The documents that count: those that match the filters of a clause
     /// and that an alias lets through.
-    async fn filter(&self, knn: &Knn) -> Result<Filter, Stop> {
+    async fn filter(&self, knn: &Knn, place: &Place) -> Result<Filter, Stop> {
         let mut query: Option<Box<dyn Query>> = None;
+        let mut clauses = Clauses::default();
         let mut both: Vec<Value> = Vec::new();
         // The filter chooses its words among the splits it is run on.
         let together = Arc::<Together>::default();
@@ -172,12 +198,15 @@ impl Hunt<'_> {
             }
             let dsl = json!({ "bool": { "filter": filters } });
             let occasion = match own {
-                true => self.known(&filters.iter().collect::<Vec<_>>()).await?,
+                true => self.known_at(place, &filters.iter().collect::<Vec<_>>()).await?,
                 false => self.occasion.clone(),
             };
+            if own {
+                clauses = occasion.nearest.clone();
+            }
             let occasion = Occasion { together: together.clone(), ..occasion };
             let Built { query: built, .. } =
-                self.built(&dsl, &occasion).await.map_err(|stop| match stop {
+                self.built(&dsl, place, &occasion).await.map_err(|stop| match stop {
                     Stop::Request(error) if own => Stop::Request(in_filter(error)),
                     stop => stop,
                 })?;
@@ -194,18 +223,26 @@ impl Hunt<'_> {
             }
             _ => (None, None),
         };
-        Ok(Filter { query, bounds, together })
+        Ok(Filter { query, bounds, together, clauses })
     }
 
-    /// The `wanted` documents of the index that are nearest, the best first.
-    async fn nearest(&self, knn: &Knn, wanted: usize) -> Result<Hits, Stop> {
+    /// The `wanted` documents or objects of the index that are nearest, the
+    /// best first.
+    async fn nearest(&self, knn: &Knn, place: &Place, wanted: usize) -> Result<Hits, Stop> {
         let Self { service, part, ctx, occasion, .. } = self;
         let mishap = &occasion.mishap;
         let manifest = &part.manifest;
-        let sought = ctx.builder.sought(knn).map_err(Stop::of_query)?;
-        let filter = self.filter(knn).await?;
-        let wanted = wanted.min(manifest.num_docs() as usize);
-        let Some(sought) = sought.filter(|_| wanted > 0) else { return Ok(Hits::default()) };
+        let sought = ctx.builder.of_place(place).map(|builder| builder.sought(knn)).transpose();
+        let sought = sought.map_err(Stop::of_query)?.flatten();
+        let filter = self.filter(knn, place).await?;
+        let wanted = match place.around {
+            None => wanted.min(manifest.num_docs() as usize),
+            // Nobody has counted these.
+            Some(_) => wanted,
+        };
+        let Some(sought) = sought.filter(|_| wanted > 0) else {
+            return Ok(Hits { clauses: filter.clauses, ..Hits::default() });
+        };
         if wanted > MAX_FOUND {
             let why = format!("[k] of more than {MAX_FOUND} is not supported yet");
             return Err(Stop::Index(Problem::bad("illegal_argument_exception", why)));
@@ -215,6 +252,7 @@ impl Hunt<'_> {
             index: manifest.config.name.clone(),
             ctx: (*ctx).clone(),
             sought,
+            place: place.clone(),
             filter: filter.query,
             wanted,
             occasion: (*occasion).clone(),
@@ -235,7 +273,7 @@ impl Hunt<'_> {
             let open = open.iter().map(|open| open.stats.split().clone()).collect();
             service.open_together(&filter.together, open, Vec::new(), pool, mishap).await?;
         }
-        let mut best = Best::new(wanted);
+        let mut best = Best::new(wanted, place);
         let mut segments = HashMap::new();
         let mut units = Vec::new();
         let mut opened = futures::stream::iter(splits)
@@ -259,7 +297,8 @@ impl Hunt<'_> {
                 found.into_iter().for_each(|found| best.push(found));
             }
         }
-        Ok(Hits { found: best.into_sorted(), segments, timed_out: mishap.is_set() })
+        let (found, clauses) = (best.into_sorted(), filter.clauses);
+        Ok(Hits { found, segments, clauses, timed_out: mishap.is_set() })
     }
 }
 
@@ -269,6 +308,7 @@ struct Chase {
     index: String,
     ctx: Arc<QueryContext>,
     sought: Sought,
+    place: Place,
     filter: Option<Box<dyn Query>>,
     wanted: usize,
     occasion: Occasion,
@@ -277,7 +317,7 @@ struct Chase {
 /// What there is to do about a split.
 #[derive(Default)]
 struct Opened {
-    segments: Vec<((u32, u32), SegmentId)>,
+    segments: Vec<((u32, u32), Home)>,
     found: Vec<Found>,
     /// What is too much to be done at once, and whether it is on this
     /// machine.
@@ -310,19 +350,41 @@ impl Chase {
             }
             let is_local = open.directory.is_local();
             let filter = chase.filter.as_deref();
+            let levels = open.stats.levels().filter(|_| chase.place.level.is_some());
+            let objects = match (chase.place.level, &levels) {
+                (None, _) => None,
+                (Some(level), Some(levels)) => match levels.level(level)? {
+                    Some(objects) => Some((level, objects)),
+                    None => return Ok(Opened::default()),
+                },
+                (Some(_), None) => return Ok(Opened::default()),
+            };
+            let searcher = objects.map_or(&open.searcher, |(_, objects)| objects.stats.searcher());
             if let Some(filter) = filter {
-                chase.service.warm(&open, &open.searcher, &id, filter);
+                let id = match chase.place.level {
+                    Some(level) => format!("{id}/{level}"),
+                    None => id,
+                };
+                chase.service.warm(&open, searcher, &id, filter);
             }
             let size = if is_local { UNIT } else { REMOTE_UNIT };
-            let units = Unit::divide(number, &open.searcher, &chase.sought, filter, size)?;
-            let segments = open.searcher.segment_readers().iter().enumerate();
-            let segments =
-                segments.map(|(at, segment)| ((number, at as u32), segment.segment_id())).collect();
+            let place = (levels.as_deref(), &chase.place);
+            let units = Unit::divide(number, searcher, place, &chase.sought, filter, size)?;
+            let mut segments = Vec::new();
+            for (at, segment) in (0..).zip(searcher.segment_readers()) {
+                let home = match (&levels, objects) {
+                    (Some(levels), Some((level, _))) => levels
+                        .home(level, at)?
+                        .map(|(home, _)| open.searcher.segment_reader(home).segment_id()),
+                    _ => Some(segment.segment_id()),
+                };
+                segments.extend(home.map(|home| ((number, at), (segment.segment_id(), home))));
+            }
             if units.iter().map(Unit::size).sum::<usize>() > size {
                 let rest = units.into_iter().map(|unit| (is_local, unit)).collect();
                 return Ok(Opened { segments, found: Vec::new(), rest });
             }
-            let mut best = Best::new(chase.wanted);
+            let mut best = Best::new(chase.wanted, &chase.place);
             units.iter().try_for_each(|unit| unit.compare(&chase.sought, &mut best))?;
             Ok(Opened { segments, found: best.into_sorted(), rest: Vec::new() })
         });
@@ -332,7 +394,7 @@ impl Chase {
     async fn compare(self: Arc<Self>, is_local: bool, unit: Unit) -> Result<Vec<Found>> {
         let chase = self.clone();
         let work = move || {
-            let mut best = Best::new(chase.wanted);
+            let mut best = Best::new(chase.wanted, &chase.place);
             if !chase.is_late() {
                 unit.compare(&chase.sought, &mut best)?;
             }
@@ -383,7 +445,7 @@ impl SearchService {
                 let other_names = self.other_names(&part.manifest, filters).await?;
                 let occasion = &Occasion { now, scripts, mishap, other_names, ..Occasion::default() };
                 Hunt { service: self, part, ctx, occasion, size: request.nearest_size() }
-                    .nearest(knn, k)
+                    .nearest(knn, &ctx.builder.place_of(&knn.field), k)
                     .await
             });
             let hits: Vec<Option<Hits>> = futures::future::join_all(searches)
@@ -410,7 +472,8 @@ impl SearchService {
             for (part, (hits, out)) in hits.iter().zip(&mut out).enumerate() {
                 if let (Some(hits), Ok(sections)) = (hits, out) {
                     let own = all.iter().filter(|(of, _)| *of == part).map(|(_, found)| *found);
-                    sections.found.push(Arc::new(hits.nearest(own)));
+                    sections.found.push(Arc::new(hits.documents(own)));
+                    sections.clauses.push(hits.clauses.clone());
                     sections.timed_out |= hits.timed_out;
                 }
             }

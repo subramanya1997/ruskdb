@@ -307,7 +307,8 @@ impl Key {
         let holding = builder.holding(&key.field);
         let is_mapped = |builder: &QueryBuilder| builder.mapper().holder(&key.field).is_some();
         let Some(nested) = &key.nested else {
-            if holding.level() != builder.level() && is_mapped(holding) {
+            let is_known = is_mapped(holding) || holding.mapper().vector(&key.field).is_some();
+            if holding.level() != builder.level() && is_known {
                 return Err(query_shard(format!(
                     "it is mandatory to set the [nested] context on the nested sort field: [{}].",
                     key.field

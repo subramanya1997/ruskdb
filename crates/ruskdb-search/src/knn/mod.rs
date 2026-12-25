@@ -8,6 +8,7 @@
 //! with it. Where every vector counts, however far away it is, there is
 //! nothing to find out first: a [`VectorQuery`] scores them as it goes.
 
+mod groups;
 mod parse;
 mod query;
 mod scan;
@@ -22,6 +23,7 @@ use tantivy::{DocId, Score};
 
 use crate::features::{Ask, Tally};
 
+pub(crate) use groups::{BestOfEach, Within};
 pub use parse::asks_lookup;
 pub(crate) use parse::{ExactClause, Lookup, lookups};
 pub(crate) use query::{NearestQuery, VectorQuery};
@@ -48,6 +50,8 @@ pub struct Knn {
     pub(crate) visit: Option<f32>,
     pub(crate) boost: Score,
     pub(crate) name: Option<String>,
+    /// How a section wants to have the nested objects shown that are near.
+    pub(crate) inner_hits: Option<Value>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -57,8 +61,29 @@ pub(crate) enum Given {
     Lookup(Lookup),
 }
 
-/// The documents of an index that are nearest to a vector, by segment and in
-/// order, with their scores.
+/// Whose vectors are compared, and for whom.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(crate) struct Place {
+    /// The number of the level of nested objects that have them. `None` for
+    /// documents.
+    pub level: Option<usize>,
+    /// The level of what is found once only, by the nearest object in it. It
+    /// is the same if each object is found by itself.
+    pub around: Option<usize>,
+    /// The levels of the `nested` clauses that it is in, from the outermost
+    /// inwards.
+    pub scopes: Vec<usize>,
+}
+
+impl Place {
+    /// Whether only one of several objects counts.
+    pub fn is_grouped(&self) -> bool {
+        self.around != self.level
+    }
+}
+
+/// The documents of an index that are nearest to a vector, or their nested
+/// objects, by segment and in order, with their scores.
 #[derive(Debug, Default)]
 pub(crate) struct Nearest(HashMap<SegmentId, Vec<(DocId, Score)>>);
 
@@ -81,7 +106,7 @@ impl Nearest {
 /// query can be built.
 #[derive(Debug, Default)]
 pub(crate) struct Needs {
-    pub nearest: Vec<Knn>,
+    pub nearest: Vec<(Knn, Place)>,
     pub tallies: Vec<Ask>,
 }
 
@@ -91,13 +116,14 @@ pub(crate) struct Findings {
     /// How many hits the request wants, which is what clauses go for that do
     /// not say it themselves.
     pub size: usize,
-    pub found: Vec<(Knn, Arc<Nearest>)>,
+    pub found: Vec<(Knn, Place, Arc<Nearest>)>,
     pub tallies: Vec<(Ask, Tally)>,
 }
 
 impl Findings {
-    pub fn nearest(&self, knn: &Knn) -> Option<&Arc<Nearest>> {
-        self.found.iter().find(|(known, _)| known == knn).map(|(_, nearest)| nearest)
+    pub fn nearest(&self, knn: &Knn, place: &Place) -> Option<&Arc<Nearest>> {
+        let known = self.found.iter().find(|(known, at, _)| known == knn && at == place);
+        known.map(|(.., nearest)| nearest)
     }
 
     pub fn tally(&self, ask: &Ask) -> Option<&Tally> {
@@ -110,11 +136,20 @@ const ASKING: &[&str] = &["knn", "rank_feature", "sparse_vector", "weighted_toke
 
 /// Whether there is any of those clauses somewhere in a query.
 pub(crate) fn mentions(dsl: &Value) -> bool {
+    has_any(ASKING, dsl)
+}
+
+/// Whether a query may only find what is nearest to a vector.
+pub(crate) fn asks_nearest(dsl: &Value) -> bool {
+    has_any(&["knn"], dsl)
+}
+
+fn has_any(names: &[&str], dsl: &Value) -> bool {
     match dsl {
         Value::Object(object) => {
-            object.iter().any(|(key, value)| ASKING.contains(&key.as_str()) || mentions(value))
+            object.iter().any(|(key, value)| names.contains(&key.as_str()) || has_any(names, value))
         }
-        Value::Array(items) => items.iter().any(mentions),
+        Value::Array(items) => items.iter().any(|item| has_any(names, item)),
         _ => false,
     }
 }

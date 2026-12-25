@@ -12,6 +12,7 @@ use serde_json::{Map, Value};
 use super::columns::{ColumnAsked, Format, date_format, not_fetched, parse_date_format, show_date};
 use super::document::{Held, Part};
 use super::features::FeaturePlan;
+use super::vectors::InObjects;
 use crate::nested::inner::{each_object, rest_of};
 use crate::query::Occasion;
 use crate::request::{FieldAsked, StoredFields};
@@ -36,6 +37,9 @@ pub(crate) struct FieldPlan {
     /// Patterns for what is not mapped.
     unmapped: Vec<String>,
     features: FeaturePlan,
+    /// Of vectors in nested objects. Those of documents are read from the
+    /// index.
+    vectors: InObjects,
     /// For the nested objects right in here.
     inside: Vec<Inside>,
 }
@@ -74,6 +78,9 @@ impl FieldPlan {
     ) -> Result<Self> {
         let mut plan = Self { features: FeaturePlan::resolve(asked, ctx)?, ..Self::default() };
         let (builder, mapper) = (&ctx.builder, ctx.builder.mapper());
+        if builder.level().is_some() {
+            plan.vectors = InObjects::resolve(asked, mapper)?;
+        }
         for asked in asked {
             let name = asked.name.as_str();
             if INTERNAL.contains(&name) {
@@ -145,7 +152,8 @@ impl FieldPlan {
     /// Whether the source has to be read.
     pub fn reads_source(&self) -> bool {
         let has_fields = !self.mapped.is_empty() || !self.unmapped.is_empty();
-        has_fields || !self.features.is_empty() || !self.inside.is_empty()
+        let has_long = !self.features.is_empty() || !self.vectors.is_empty();
+        has_fields || has_long || !self.inside.is_empty()
     }
 
     /// The values of the fields, and those that were left out of the index.
@@ -219,6 +227,7 @@ impl FieldPlan {
             }
         }
         self.features.read(part, ctx, &mut found);
+        self.vectors.read(part, &mut found);
         if !self.unmapped.is_empty() {
             match part {
                 Part::Whole(held) => {
