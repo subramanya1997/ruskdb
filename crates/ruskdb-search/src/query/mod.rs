@@ -52,7 +52,7 @@ use std::sync::Arc;
 
 use ruskdb_analysis::{Analyzer, Piece};
 use ruskdb_common::{
-    Error, FieldType, IndexConfig, Kind, MetricScripts, Part, Problem, Result, StoredScripts, glob,
+    Error, FieldType, IndexConfig, Kind, Mapping, MetricScripts, Part, Problem, Result, StoredScripts, glob,
 };
 use ruskdb_split::{DocMapper, MappedField};
 use serde_json::{Map, Value};
@@ -723,6 +723,12 @@ pub fn changes_with_time(request: &Value) -> bool {
     names_index || goes_by_time(request)
 }
 
+/// Whether an index has fields that a script may calculate in another way
+/// the next time.
+pub(crate) fn has_fleeting_fields(mapping: &Mapping) -> bool {
+    mapping.runtime().any(|(_, field)| changes_with_time(field))
+}
+
 fn goes_by_time(request: &Value) -> bool {
     // As a word of its own: `now-1d/d`, `[now TO *]`, but not `snow`.
     let says_now = |text: &str| {
@@ -758,13 +764,13 @@ fn lacks_origin(decay: &Value) -> bool {
 }
 
 /// Whether a script may give another answer the next time: one that is stored
-/// may be replaced, and some leave things to chance.
+/// may be replaced, and some look at the clock or leave things to chance.
 fn script_may_change(script: &Value) -> bool {
-    let is_random = |source: &str| ["andom", "shuffle"].iter().any(|word| source.contains(word));
     match script {
-        Value::String(source) => is_random(source),
+        Value::String(source) => ruskdb_script::may_change(source),
         Value::Object(script) => {
-            is_stored(script) || script.get("source").and_then(Value::as_str).is_some_and(is_random)
+            let source = script.get("source").and_then(Value::as_str);
+            is_stored(script) || source.is_some_and(ruskdb_script::may_change)
         }
         _ => false,
     }

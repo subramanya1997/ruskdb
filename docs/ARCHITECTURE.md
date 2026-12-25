@@ -455,11 +455,14 @@ are therefore held in memory while they are small, together up to 8 MB, and
 only larger ones go to the scratch directory, without being synced: a disk
 that is busy or slow to sync does not hold up small batches.
 
-Hits that are equally good come in the order in which their documents are
-kept, which is that of the request, for documents that updates wrote as for
-others. With several indexing threads this holds for its first 128
-documents. Those after them are written in groups, each in order, and the
-groups follow each other in the order in which they arrived at a thread.
+Hits that are equally good come in the order in which their documents are kept,
+which is that of the request, for documents that updates wrote as for others.
+One that a request writes twice stands where it was written last. The updates
+of a request and its other operations are two commits side by side, each in
+order, and either may come first. With several indexing threads this holds for
+its first 128 documents. Those after them are written in groups, each in order,
+and the groups follow each other in the order in which they arrived at a
+thread.
 
 The write-ahead log (milestone 6) changes more than ack latency. Following
 turbopuffer and Elasticsearch serverless, queries will read the unindexed

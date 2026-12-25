@@ -47,7 +47,7 @@ use crate::aggs::{self, MAX_BUCKETS};
 use crate::leaf::SplitStats;
 use crate::query::constants::asks_index_name;
 use crate::query::mishap::Mishap;
-use crate::query::{QueryBuilder, changes_with_time};
+use crate::query::{QueryBuilder, changes_with_time, has_fleeting_fields};
 use crate::ranking::SortValue;
 use crate::request::{RuntimeMappings, SearchRequest, SourceFilter, StoredFields, TrackTotal};
 use crate::response::{Hit, SearchResponse};
@@ -769,7 +769,7 @@ impl SearchService {
             let found = self.inner.metastore.manifest_of(&target, &scope.expand, staleness).await?;
             let Some(manifest) = found else { continue };
             // What lookups show changes with other indexes.
-            if manifest.config.mapping.runtime().any(|(_, field)| changes_with_time(field)) {
+            if has_fleeting_fields(&manifest.config.mapping) {
                 return Ok(None);
             }
             out.push_str(&format!("{}@{};", target.index, state_of(&manifest)));

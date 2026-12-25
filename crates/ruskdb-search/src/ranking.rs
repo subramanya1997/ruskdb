@@ -252,6 +252,9 @@ pub(crate) struct Key {
     pub mode: Option<Mode>,
     /// What the values are compared as.
     pub held: Held,
+    /// How they count time, if they are dates, also where they are compared as
+    /// numbers.
+    dated: Option<Held>,
     /// How dates are written.
     pub format: Option<DateFormat>,
 }
@@ -280,7 +283,8 @@ fn not_a_number(text: &str) -> Error {
 
 impl Key {
     fn new(field: &str, by: By, held: Held, descending: bool) -> Self {
-        Self { field: field.into(), by, descending, absent: Absent::Last, mode: None, held, format: None }
+        let (field, dated) = (field.into(), Some(held).filter(|held| held.is_date()));
+        Self { field, by, descending, absent: Absent::Last, mode: None, held, dated, format: None }
     }
 
     /// Says which of two values comes first, which takes no mapping, and
@@ -409,6 +413,8 @@ impl Key {
                 )));
             }
         }
+        // Fractions of dates are numbers like any others.
+        let as_long = is_date && key.numeric_type == Some(NumericType::Long);
         let held = match key.numeric_type {
             None => native.as_read(),
             Some(NumericType::Long) => Held::Long,
@@ -451,7 +457,8 @@ impl Key {
             Missing::First => Absent::First,
             Missing::Value(value) => Absent::As(stand_in(value, held)?),
         };
-        Ok(Self { absent, mode: key.mode, format, ..plain(by, held) })
+        let sorted = Self { absent, mode: key.mode, format, ..plain(by, held) };
+        Ok(if as_long { Self { dated: Some(native.as_read()), ..sorted } } else { sorted })
     }
 
     /// What documents are grouped by, one of each group being shown.
@@ -530,6 +537,9 @@ impl Key {
             let reason = format!("Failed to parse search_after value for field [{}].", self.field);
             Error::from(Problem::bad("illegal_argument_exception", reason).because(cause))
         };
+        if let (Some(dated), true) = (self.dated, value.is_string()) {
+            return self.after_date(&text, dated, mapper);
+        }
         Ok(match self.held {
             _ if self.by == By::Score => SortValue::Score(text.parse().map_err(|_| failed())?),
             Held::Text => SortValue::Text(text),
@@ -543,38 +553,40 @@ impl Key {
             Held::Unsigned => SortValue::Unsigned(text.parse().map_err(|_| failed())?),
             Held::Boolean if text == "true" => SortValue::Long(1),
             Held::Boolean if text == "false" => SortValue::Long(0),
-            held if held.is_date() && value.is_string() => {
-                if text.starts_with("now") {
-                    let why = "could not read the current timestamp";
-                    return Err(Problem::bad("parse_exception", why).into());
-                }
-                // In the format it was written in, which is the field's own
-                // unless the sort has one.
-                let nanos = match (&self.format, mapper.mapped(&self.field).map(MappedField::reading)) {
-                    (Some(format), _) => format.date_math(&text, 0, None, false).ok(),
-                    (None, Some(reading)) => {
-                        let read = || reading.format.date_math(&text, 0, None, false).ok();
-                        reading.counted_date(&text).or_else(read)
-                    }
-                    (None, None) => None,
-                };
-                if let (Some(nanos), Held::Nanos) = (nanos, held) {
-                    to_nanos(nanos).map_err(|why| illegal(why.to_string()))?;
-                }
-                let count = |nanos: i128| i64::try_from(nanos.div_euclid(held.nanos_per_count().into())).ok();
-                SortValue::Long(nanos.and_then(count).ok_or_else(|| {
-                    Error::from(Problem::bad(
-                        "parse_exception",
-                        format!("failed to parse date field [{text}] of [search_after]"),
-                    ))
-                })?)
-            }
             _ => SortValue::Long(match (text.parse::<i64>(), text.parse::<f64>()) {
                 (Ok(n), _) => n,
                 (_, Ok(n)) if !n.is_nan() => n as i64,
                 _ => return Err(failed()),
             }),
         })
+    }
+
+    /// The same for a date that is written out, where dates count time as
+    /// `dated` does.
+    fn after_date(&self, text: &str, dated: Held, mapper: &DocMapper) -> Result<SortValue> {
+        if text.starts_with("now") {
+            let why = "could not read the current timestamp";
+            return Err(Problem::bad("parse_exception", why).into());
+        }
+        // In the format it was written in, which is the field's own unless the
+        // sort has one.
+        let nanos = match (&self.format, mapper.mapped(&self.field).map(MappedField::reading)) {
+            (Some(format), _) => format.date_math(text, 0, None, false).ok(),
+            (None, Some(reading)) => {
+                let read = || reading.format.date_math(text, 0, None, false).ok();
+                reading.counted_date(text).or_else(read)
+            }
+            (None, None) => None,
+        };
+        if let (Some(nanos), Held::Nanos) = (nanos, dated) {
+            to_nanos(nanos).map_err(|why| illegal(why.to_string()))?;
+        }
+        let count = |nanos: i128| i64::try_from(nanos.div_euclid(dated.nanos_per_count().into())).ok();
+        let count = nanos.and_then(count).ok_or_else(|| {
+            let reason = format!("failed to parse date field [{text}] of [search_after]");
+            Error::from(Problem::bad("parse_exception", reason))
+        })?;
+        Ok(SortValue::Long(count))
     }
 
     /// A value the way Elasticsearch shows it.
@@ -586,7 +598,8 @@ impl Key {
                 // Which no date is, but what stands for one that is missing.
                 Some(_) if matches!(*n, i64::MIN | i64::MAX) => Value::Null,
                 Some(format) => {
-                    let nanos = i128::from(*n) * i128::from(self.held.nanos_per_count());
+                    let nanos =
+                        i128::from(*n) * i128::from(self.dated.unwrap_or(self.held).nanos_per_count());
                     format.format(nanos, None).map_or(Value::Null, Value::from)
                 }
                 None => (*n).into(),

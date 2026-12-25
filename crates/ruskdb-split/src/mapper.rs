@@ -820,7 +820,11 @@ impl DocMapper {
         }
         let mut fields = Fields {
             config,
-            registry: Registry::new(&config.analysis)?,
+            registry: if grows {
+                Registry::new(&config.analysis)
+            } else {
+                Registry::of_older(&config.analysis)
+            }?,
             tokenizers: TokenizerManager::default(),
             builder,
             fields: Vec::with_capacity(leaves.len()),

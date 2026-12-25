@@ -209,6 +209,8 @@ struct Inner {
     reads_offsets: bool,
     /// Whether an index or a request put it together itself.
     custom: bool,
+    /// See [`Registry::of_older`].
+    drops_empty: bool,
 }
 
 /// A built analyzer. Cheap to clone.
@@ -239,7 +241,8 @@ impl Analyzer {
         let mut tokens = tokens.list;
         // An empty text may be a word: where a value is kept whole, or where
         // a filter has taken every letter.
-        tokens.retain(|t| t.text.len() <= MAX_TOKEN_BYTES);
+        let least = usize::from(self.0.drops_empty);
+        tokens.retain(|t| (least..=MAX_TOKEN_BYTES).contains(&t.text.len()));
         if let Some(origin) = origin {
             for token in &mut tokens {
                 token.start = origin.get(token.start).copied().unwrap_or(text.len());
