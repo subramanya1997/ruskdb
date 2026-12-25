@@ -173,7 +173,12 @@ impl SearchService {
     }
 
     /// `begun` is when finding the parts was begun.
-    async fn hold(&self, parts: &[Part], begun: u64, keep_alive: Option<Duration>) -> Result<Context> {
+    pub(super) async fn hold(
+        &self,
+        parts: &[Part],
+        begun: u64,
+        keep_alive: Option<Duration>,
+    ) -> Result<Context> {
         let index = |part: &Part| HeldIndex {
             name: part.manifest.config.name.clone(),
             uuid: part.manifest.uuid.clone(),
@@ -194,7 +199,7 @@ impl SearchService {
     }
 
     /// Makes a context last for this long from now, if it does not anyway.
-    async fn extend(&self, context: &mut Context, keep_alive: Option<Duration>) -> Result<()> {
+    pub(super) async fn extend(&self, context: &mut Context, keep_alive: Option<Duration>) -> Result<()> {
         let keep_alive = allowed(keep_alive).map_err(|problem| match context.indexes.first() {
             Some(index) => problem.in_search(&index.name, &index.uuid),
             None => problem,

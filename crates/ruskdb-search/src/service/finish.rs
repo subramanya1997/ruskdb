@@ -65,12 +65,12 @@ impl SearchService {
     ) -> Result<SearchResponse> {
         let mut found = Vec::new();
         let mut enough = request.from + request.size;
-        for (number, part) in parts.iter().enumerate() {
-            if let Some([SortValue::Long(after)]) = moment.after
-                && (*after >> PLACE_BITS) as usize > number
-            {
-                continue;
-            }
+        let after = match (moment.after, request.search_after.as_deref()) {
+            (Some([SortValue::Long(after)]), _) => *after,
+            (_, Some([after])) => after.as_i64().unwrap_or(0),
+            _ => 0,
+        };
+        for (number, part) in parts.iter().enumerate().skip((after >> PLACE_BITS).max(0) as usize) {
             match self.gather((number, part), request, false, moment).await {
                 Ok(Outcome::Done(response)) => return Ok(*response),
                 Ok(Outcome::Gathered(gathered)) => {
@@ -249,9 +249,10 @@ impl SearchService {
     }
 }
 
-/// Whether hits come one index after the other, and nothing else is wanted.
+/// Whether hits come one index after the other, and nothing else is wanted,
+/// not even what is left if an index fails.
 fn in_order(request: &SearchRequest, moment: Moment<'_>) -> bool {
-    moment.after.is_some()
+    (moment.after.is_some() || request.all_or_nothing)
         && request.track_total == TrackTotal::No
         && request.aggs.is_none()
         && matches!(&request.sort[..], [key] if key.field == "_shard_doc" && !key.descending)
