@@ -659,6 +659,59 @@ async fn fields_found_by_a_pattern_and_those_without_a_mapping() {
     }
 }
 
+/// Documents list more about a field than its name: that it has a text and no
+/// word, and how many shingles are missing between its values.
+#[tokio::test]
+async fn what_documents_list_about_their_fields_stays_hidden() {
+    let api = Api::new();
+    let analysis = json!({
+        "filter": { "pairs": { "type": "shingle", "output_unigrams": false } },
+        "analyzer": { "pairs": { "tokenizer": "standard", "filter": ["pairs"] } },
+    });
+    let bare = json!({ "type": "text", "analyzer": "pairs", "norms": false });
+    let properties = json!({
+        "t": { "type": "text", "analyzer": "pairs", "fields": { "bare": bare } },
+        "none": { "type": "text" },
+    });
+    api.create(
+        "a",
+        json!({ "settings": { "analysis": analysis }, "mappings": { "properties": properties } }),
+    )
+    .await;
+    let documents = [
+        json!({ "t": ["red boat", "blue sea", "sun"], "none": "?" }),
+        json!({ "t": "sun", "none": "!" }),
+        json!({ "t": ["a b c d e f", "g"], "none": [] }),
+    ];
+    api.fill("a", &documents.map(|document| vec![document])).await;
+    for step in ["written", "merged"] {
+        let caps = "/a/_field_caps?fields=*&include_empty_fields=false&filters=-metadata";
+        let caps = api.ok("GET", caps, Value::Null).await;
+        let names: Vec<&String> = caps["fields"].as_object().unwrap().keys().collect();
+        assert_eq!(names, ["none", "t", "t.bare"], "{step}");
+        let count = async |query: Value| {
+            let answer = api.ok("POST", "/a/_search", json!({ "query": query, "size": 0 })).await;
+            answer["hits"]["total"]["value"].clone()
+        };
+        let exists = |field: &str| json!({ "exists": { "field": field } });
+        for (field, documents) in [("t", 3), ("t.bare", 3), ("t*", 3), ("none", 2), ("none*", 2)] {
+            assert_eq!(count(exists(field)).await, documents, "{field} {step}");
+        }
+        for name in ["t\u{2}2\u{2}1", "t\u{2}2\u{2}none", "t.bare\u{2}2\u{2}2", "none\u{1}"] {
+            assert_eq!(count(exists(name)).await, 0, "{name:?} {step}");
+            assert_eq!(count(json!({ "term": { "_field_names": name } })).await, 0, "{name:?} {step}");
+        }
+        let every = json!({ "query_string": { "query": "_field_names:*" } });
+        assert_eq!(count(every).await, 0, "{step}");
+        let hits = json!({ "query": { "match_all": {} }, "fields": ["*"], "_source": false });
+        for hit in api.ok("POST", "/a/_search", hits).await["hits"]["hits"].as_array().unwrap() {
+            let mut names = hit["fields"].as_object().unwrap().keys();
+            assert!(names.all(|name| ["t", "t.bare", "none"].contains(&&name[..])), "{hit}");
+        }
+        api.ok("POST", "/a/_forcemerge", Value::Null).await;
+    }
+}
+
 #[tokio::test]
 async fn fields_and_what_can_be_done_with_them() {
     let api = Api::new();

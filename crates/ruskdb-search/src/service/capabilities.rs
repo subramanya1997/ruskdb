@@ -277,7 +277,7 @@ fn add_parents(fields: &mut Fields, mapping: &Mapping, mapper: &DocMapper) {
 enum Sign {
     /// Anything in its index or column.
     Of(Field),
-    /// Its name among those of the fields that have neither.
+    /// Its name among those of the fields without a column.
     Listed(Term),
 }
 
@@ -293,9 +293,14 @@ fn sign_of(path: &str, mapper: &DocMapper) -> Option<Sign> {
         "_ignored" | "_routing" => return mapper.field(path).map(|(field, _)| Sign::Of(field)),
         _ => {}
     }
+    // Whichever field has the words has the column.
+    let in_column = |name: &str| mapper.indexed(name).is_some_and(|holder| holder.fast);
     match mapper.mapped(path) {
         Some(field) if field.runtime.is_some() => None,
-        Some(field) if field.kept && !field.indexed => listed(path),
+        // A text without any word is a value, too.
+        Some(field) if field.kept && !in_column(&field.stored_as) => {
+            listed(&field.stored_as).or(field.indexed.then_some(Sign::Of(field.field)))
+        }
         Some(field) => Some(Sign::Of(field.field)),
         None => mapper.vector(path).and_then(|_| listed(path)),
     }
