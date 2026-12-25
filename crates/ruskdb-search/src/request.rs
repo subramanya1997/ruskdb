@@ -1,5 +1,6 @@
 //! The search request and response, in Elasticsearch's JSON shapes.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use ruskdb_common::{Error, Result};
@@ -64,6 +65,32 @@ impl SourceFilter {
     pub fn keeps(&self, key: &str) -> bool {
         !self.excludes.iter().any(|pattern| matches(pattern, key))
             && (self.includes.is_empty() || self.includes.iter().any(|pattern| matches(pattern, key)))
+    }
+
+    /// The wanted fields of a document given as JSON text.
+    pub fn apply_to_text(&self, raw: &str) -> Result<Box<RawValue>> {
+        if self.is_flat() {
+            return self.pick(&serde_json::from_str(raw).map_err(Error::internal)?);
+        }
+        // Paths into nested objects need the values parsed.
+        let parsed: Value = serde_json::from_str(raw).map_err(Error::internal)?;
+        RawValue::from_string(self.apply(&parsed).to_string()).map_err(Error::internal)
+    }
+
+    /// For a flat filter: the wanted ones of a document's fields, with their
+    /// values as they were written.
+    pub(crate) fn pick(&self, fields: &BTreeMap<String, &RawValue>) -> Result<Box<RawValue>> {
+        let mut out = String::from("{");
+        for (key, value) in fields.iter().filter(|(key, _)| self.keeps(key)) {
+            if out.len() > 1 {
+                out.push(',');
+            }
+            out.push_str(&serde_json::to_string(key).map_err(Error::internal)?);
+            out.push(':');
+            out.push_str(value.get());
+        }
+        out.push('}');
+        RawValue::from_string(out).map_err(Error::internal)
     }
 
     /// `source` with only the wanted fields.

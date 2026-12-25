@@ -1,11 +1,12 @@
 # RuskDB architecture
 
 Status: the single-node engine is implemented and tested (storage, manifest,
-splits with hotcache, group-commit ingest, compaction, search, REST API).
-Text analysis, vector search, the write-ahead log, updates and distribution
-are designed below but not built. [ROADMAP.md](ROADMAP.md) tracks which is
-which, [PRIOR_ART.md](PRIOR_ART.md) explains where the design came from, and
-[BENCHMARKS.md](BENCHMARKS.md) has measurements.
+splits with hotcache, group-commit ingest, compaction, search, replacing,
+deleting and updating documents, text analysis, REST API). Vector search, the
+write-ahead log and distribution are designed below but not built.
+[ROADMAP.md](ROADMAP.md) tracks which is which, [PRIOR_ART.md](PRIOR_ART.md)
+explains where the design came from, and [BENCHMARKS.md](BENCHMARKS.md) has
+measurements.
 
 ## What it is
 
@@ -35,8 +36,8 @@ Where it will be worse, by design, and what we do about it:
   Our floor is one object-store PUT plus an indexing interval. Target: durable
   ack under 200 ms, searchable within 1-2 seconds.
 - **Frequent updates and deletes.** Immutable files in a bucket suit
-  append-heavy data. Replacing a document by `_id` marks the old copy in a
-  small file of its own, and never becomes as cheap as appending.
+  append-heavy data. Replacing or deleting a document by `_id` marks the old
+  copy in a small file of its own, and never becomes as cheap as appending.
 
 "Much better" is a claim to earn with benchmarks, so the benchmark harness is
 part of milestone 1, not an afterthought.
@@ -59,7 +60,7 @@ part of milestone 1, not an afterthought.
 <prefix>/indexes/<index>/manifest/00000000000000000042.json   # one file per version
 <prefix>/indexes/<index>/wal/<epoch>-<seq>.wal                # raw batches, deleted once indexed
 <prefix>/indexes/<index>/splits/<ulid>.split                  # immutable index data
-<prefix>/indexes/<index>/deletes/<ulid>.del                   # which documents of one split were replaced
+<prefix>/indexes/<index>/deletes/<ulid>.del                   # which documents of one split were replaced or deleted
 ```
 
 ## Components
@@ -169,6 +170,49 @@ sees the old document or the new one, never both and never neither.
   the first document replaced. Stop nodes of such a build before starting newer
   ones on the same bucket: they know nothing of index identities either, so
   deleting and recreating an index while both run breaks it.
+
+### Deleting and updating documents
+
+Deleting a document is the commit above without a new copy: a deletion file
+for each split that holds one, and a manifest that names them. If nothing
+else was written in the same interval, no split is built. If there is nothing
+to delete, nothing is written at all, but the node makes sure that it looked
+at the latest manifest before it says so. A split whose last document goes is
+dropped with it.
+
+An update is a read followed by a replacement, and must not undo what
+somebody else did in between:
+
+- What an update leads to depends on the document there is, so nothing can be
+  prepared when it arrives. The commit takes everything its batch does with an
+  id that is updated (deletions and replacements included), applies it in
+  order to the live document, and writes the result as one new copy. A hundred
+  updates of one document in one interval cost one document.
+- The result is published on the condition that the copy it was made from is
+  still the live one, which is a place: split, segment and number. As splits
+  never change, the same place means the same content. The condition is
+  checked against the very manifest being replaced, so it cannot be outdated.
+- If the copy is no longer there, because another node changed the document or
+  a merge moved it, only that document is left out of the commit and worked
+  out again from what there is now. This is repeated up to 32 times before the
+  answer is a 409. Callers do not have to retry, and `retry_on_conflict` has
+  no effect.
+- Updates are committed apart from the rest of their batch, which is
+  acknowledged without waiting for them. Those that arrive while earlier ones
+  are worked on gather, and become one commit.
+- The new document is merged as text, so that fields an update does not
+  mention keep every digit and the order they were written in. An update that
+  changes nothing writes nothing (`noop`).
+
+`GET /{index}/_doc/{id}` and `_mget` are searches for ids. By default they
+first ask the bucket whether there is a newer manifest, one small request, so
+they see every write acknowledged by any node. Searches do not: they see
+another node's writes at the next refresh. What one request can have returned
+is bounded (10,000 documents and 128 MiB per `_mget`), since naming one
+document many times costs next to nothing.
+
+Documents have no versions or sequence numbers. Responses do not invent any,
+and requests that depend on them are refused.
 
 ### Split format
 
@@ -370,7 +414,8 @@ Elasticsearch-compatible subset, grown in order of how much real client
 traffic it unlocks:
 
 - Index management: create, get, delete, mappings.
-- Ingest: `_bulk`, `_doc`.
+- Ingest: `_bulk`, `_doc`, `_create`, `_update` (without scripts).
+- Single documents: `_doc`, `_source`, `_mget`.
 - Search: `match`, `match_phrase`, `term`, `terms`, `range`, `bool`,
   `query_string`, `exists`; `from`/`size`, `sort`, `search_after`.
 - Aggregations: `terms`, `date_histogram`, `histogram`, `range`, metrics,

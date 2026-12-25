@@ -202,4 +202,4 @@ pub(super) async fn msearch(State(node): State<Node>, Path(index): Path<String>,
 }
 
 /// Searches one `_msearch` request may carry.
-const MAX_MSEARCH: usize = 100;
+pub(super) const MAX_MSEARCH: usize = 100;

@@ -95,7 +95,7 @@ impl TestCluster {
                     .as_object_mut()
                     .and_then(|o| o.remove("_id"))
                     .and_then(|v| v.as_str().map(str::to_owned));
-                DocInput { id, raw: doc.to_string(), create: false }
+                DocInput { id, raw: doc.to_string(), ..Default::default() }
             })
             .collect();
         self.ingest.ingest(index, PreparedBatch::new(&mapper, inputs)).await

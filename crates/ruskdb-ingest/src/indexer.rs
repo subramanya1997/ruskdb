@@ -5,47 +5,74 @@
 //! trigger turns it into a split, uploads it, publishes it in the manifest,
 //! and only then wakes the callers. An acknowledged write is therefore
 //! durable in the bucket and visible to search.
+//!
+//! What a batch does with an id that it also updates cannot be known before
+//! the document there is has been read. All of that is left to [`update`],
+//! which has a queue of its own: callers that update nothing do not wait for
+//! those that do.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
-use std::path::Path;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ruskdb_common::{Error, Result};
 use ruskdb_metastore::{Metastore, SplitMeta, now_ms, split_key};
-use ruskdb_split::build_split_file;
+use ruskdb_split::{DocMapper, build_split_file};
 use ruskdb_storage::Storage;
 use tantivy::merge_policy::NoMergePolicy;
-use tantivy::schema::{Field, Schema};
 use tantivy::{Index, IndexWriter, TantivyDocument, Term};
-use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::task::JoinSet;
 
-use crate::ids::SplitLookup;
-use crate::publish::{Publisher, WrittenIds};
-use crate::{IngestConfig, Outcome};
+use crate::ids::{Found, SplitLookup};
+use crate::publish::{Published, Publisher, WrittenIds};
+use crate::update::{Chain, Step, Updates};
+use crate::{DocInput, IngestConfig, Outcome};
 
-/// What a document does if its id exists.
+/// What an operation does if its id exists, and if not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Write {
     /// Cannot be: the id was made up for it.
     New,
     Create,
     Replace,
+    Delete,
+    Update,
 }
 
-pub(crate) struct NewDoc {
+pub(crate) struct Operation {
     pub id: String,
     pub write: Write,
-    pub doc: TantivyDocument,
+    /// Where it came from, in [`Batch::inputs`].
+    pub input: usize,
+    /// The document to write. Only deletions and updates have none.
+    pub doc: Option<TantivyDocument>,
 }
 
-/// Outcomes in the order of the documents, or why none were written.
-type Ack = oneshot::Sender<Result<Vec<Outcome>, Arc<Error>>>;
+/// What came of one operation.
+#[derive(Debug)]
+pub(crate) struct Done {
+    pub outcome: Outcome,
+    /// Why nothing was written.
+    pub error: Option<String>,
+    /// The document an update left, if it was asked for.
+    pub source: Option<String>,
+}
 
-/// Documents ready to index, plus what the manifest needs to know about them.
+impl From<Outcome> for Done {
+    fn from(outcome: Outcome) -> Self {
+        Self { outcome, error: None, source: None }
+    }
+}
+
+/// What came of each operation, in their order, or why that is not known.
+type Ack = oneshot::Sender<Vec<Result<Done, Arc<Error>>>>;
+
+/// Operations ready to carry out, plus what the manifest needs to know about
+/// their documents.
 pub(crate) struct Batch {
-    pub docs: Vec<NewDoc>,
+    pub operations: Vec<Operation>,
+    pub inputs: Arc<Vec<DocInput>>,
     pub source_bytes: usize,
     pub time_range: Option<(i64, i64)>,
     pub multi_valued: BTreeSet<String>,
@@ -56,7 +83,8 @@ pub(crate) struct Batch {
 #[derive(Debug, Clone)]
 pub struct CommitReport {
     pub index: String,
-    pub split_id: String,
+    /// The new split. A commit that only deletes has none.
+    pub split_id: Option<String>,
     pub num_docs: u64,
     pub source_bytes: usize,
     pub split_bytes: u64,
@@ -70,40 +98,63 @@ pub(crate) struct IndexerContext {
     pub index: String,
     /// Which index of that name.
     pub uuid: String,
-    pub id_field: Field,
+    pub mapper: Arc<DocMapper>,
     pub lookup: Arc<SplitLookup>,
-    pub schema: Schema,
-    /// The index's analyzers, which tantivy needs to index text.
-    pub tokenizers: tantivy::tokenizer::TokenizerManager,
-    pub settings: tantivy::IndexSettings,
     pub storage: Storage,
     pub metastore: Metastore,
     pub config: IngestConfig,
     pub on_commit: mpsc::UnboundedSender<CommitReport>,
 }
 
-struct PendingId {
-    /// Written at least once with [`Write::Replace`].
-    replace: bool,
+impl IndexerContext {
+    pub fn publisher(&self) -> Publisher<'_> {
+        Publisher {
+            index: &self.index,
+            uuid: &self.uuid,
+            storage: &self.storage,
+            metastore: &self.metastore,
+            lookup: &self.lookup,
+        }
+    }
 }
 
-/// A caller and what each of its documents does, with the place of its id in
-/// [`Pending::ids`].
+/// A split being written.
+pub(crate) struct Draft {
+    dir: tempfile::TempDir,
+    pub writer: Arc<IndexWriter>,
+    pub source_bytes: usize,
+    pub time_range: Option<(i64, i64)>,
+    pub multi_valued: BTreeSet<String>,
+}
+
+#[derive(Default)]
+struct PendingId {
+    /// The document there was is gone in any case.
+    replace: bool,
+    /// The draft holds a document of this id.
+    written: bool,
+    /// Updated at least once, so nothing is known before the commit.
+    update: bool,
+}
+
+/// A caller and what each of its operations does, with the place of its id
+/// in [`Pending::ids`] and that of the operation in `inputs`.
 struct Waiter {
     ack: Ack,
-    writes: Vec<(Write, usize)>,
+    inputs: Arc<Vec<DocInput>>,
+    writes: Vec<(Write, usize, usize)>,
 }
 
 struct Pending {
-    dir: tempfile::TempDir,
-    writer: Arc<IndexWriter>,
+    /// Opened for the first document.
+    draft: Option<Draft>,
+    /// Documents in the draft whose id was made up.
+    new: usize,
     waiters: Vec<Waiter>,
     /// Ids given by callers, in the order they first came.
     ids: Vec<PendingId>,
     known: HashMap<String, usize>,
     source_bytes: usize,
-    time_range: Option<(i64, i64)>,
-    multi_valued: BTreeSet<String>,
     deadline: Instant,
 }
 
@@ -123,6 +174,7 @@ pub(crate) fn merge_time_range(a: Option<(i64, i64)>, b: Option<(i64, i64)>) -> 
 pub(crate) async fn run(ctx: IndexerContext, mut rx: mpsc::Receiver<Batch>) {
     let ctx = Arc::new(ctx);
     let permits = Arc::new(Semaphore::new(ctx.config.max_inflight_commits.max(1)));
+    let updates = Arc::new(Updates::new(ctx.config.max_inflight_commits.max(1)));
     let mut inflight: JoinSet<()> = JoinSet::new();
     let mut pending: Option<Pending> = None;
     loop {
@@ -150,11 +202,11 @@ pub(crate) async fn run(ctx: IndexerContext, mut rx: mpsc::Receiver<Batch>) {
             None => {} // deadline reached
         }
         if let Some(p) = pending.take() {
-            start_commit(&ctx, &permits, &mut inflight, p).await;
+            start_commit(&ctx, &permits, &updates, &mut inflight, p).await;
         }
     }
     if let Some(p) = pending.take() {
-        start_commit(&ctx, &permits, &mut inflight, p).await;
+        start_commit(&ctx, &permits, &updates, &mut inflight, p).await;
     }
     while inflight.join_next().await.is_some() {}
 }
@@ -162,68 +214,91 @@ pub(crate) async fn run(ctx: IndexerContext, mut rx: mpsc::Receiver<Batch>) {
 async fn start_commit(
     ctx: &Arc<IndexerContext>,
     permits: &Arc<Semaphore>,
+    updates: &Arc<Updates>,
     inflight: &mut JoinSet<()>,
     pending: Pending,
 ) {
     let permit = permits.clone().acquire_owned().await.expect("semaphore is never closed");
-    let ctx = ctx.clone();
-    inflight.spawn(async move {
-        commit(&ctx, pending).await;
-        drop(permit);
-    });
+    let (ctx, updates) = (ctx.clone(), updates.clone());
+    inflight.spawn(async move { commit(&ctx, &updates, permit, pending).await });
 }
 
 async fn add(ctx: &IndexerContext, pending: &mut Option<Pending>, batch: Batch) -> Result<()> {
-    if pending.is_none() {
-        match open(ctx) {
-            Ok(p) => *pending = Some(p),
-            Err(e) => {
-                let _ = batch.ack.send(Err(Arc::new(e.clone())));
-                return Err(e);
-            }
-        }
-    }
-    let p = pending.as_mut().expect("opened above");
+    let p = pending.get_or_insert_with(|| Pending {
+        draft: None,
+        new: 0,
+        waiters: Vec::new(),
+        ids: Vec::new(),
+        known: HashMap::new(),
+        source_bytes: 0,
+        deadline: Instant::now() + ctx.config.commit_interval,
+    });
     p.source_bytes += batch.source_bytes;
-    p.time_range = merge_time_range(p.time_range, batch.time_range);
-    p.multi_valued.extend(batch.multi_valued);
-    // `add_document` blocks when tantivy's indexing threads fall behind,
-    // which is the backpressure we want, but not on an async worker.
-    let writer = p.writer.clone();
-    let id_field = ctx.id_field;
-    let mut writes = Vec::with_capacity(batch.docs.len());
-    let mut docs = Vec::with_capacity(batch.docs.len());
-    for NewDoc { id, write, doc } in batch.docs {
+    let id_field = ctx.mapper.id_field();
+    let mut writes = Vec::with_capacity(batch.operations.len());
+    // To the draft: the id whose document goes, and the one that comes.
+    let mut changes = Vec::with_capacity(batch.operations.len());
+    for Operation { id, write, input, doc } in batch.operations {
         if write == Write::New {
-            writes.push((write, 0));
-            docs.push((None, doc));
+            p.new += 1;
+            writes.push((write, 0, input));
+            changes.push((None, doc));
             continue;
         }
-        let seen = p.known.get(&id).copied();
-        let number = seen.unwrap_or_else(|| {
-            p.ids.push(PendingId { replace: false });
+        let number = p.known.get(&id).copied().unwrap_or_else(|| {
+            p.ids.push(PendingId::default());
             p.known.insert(id.clone(), p.ids.len() - 1);
             p.ids.len() - 1
         });
-        writes.push((write, number));
-        p.ids[number].replace |= write == Write::Replace;
-        match seen {
-            None => docs.push((None, doc)),
-            // Takes the place of the one a moment ago.
-            Some(_) if write == Write::Replace => {
-                docs.push((Some(Term::from_field_text(id_field, &id)), doc))
-            }
+        writes.push((write, number, input));
+        let state = &mut p.ids[number];
+        if state.update {
+            continue;
+        }
+        let before = state.written.then(|| Term::from_field_text(id_field, &id));
+        match write {
             // Exists since a moment ago.
-            Some(_) => {}
+            Write::Create if state.written => {}
+            Write::New | Write::Create | Write::Replace => {
+                state.replace |= write == Write::Replace;
+                state.written = true;
+                changes.push((before, doc));
+            }
+            Write::Delete | Write::Update => {
+                state.replace |= write == Write::Delete;
+                state.update |= write == Write::Update;
+                state.written = false;
+                if before.is_some() {
+                    changes.push((before, None));
+                }
+            }
         }
     }
-    p.waiters.push(Waiter { ack: batch.ack, writes });
+    p.waiters.push(Waiter { ack: batch.ack, inputs: batch.inputs, writes });
+    if changes.is_empty() {
+        return Ok(());
+    }
+    if p.draft.is_none() {
+        // A slow disk must not leave less time for others to join.
+        let started = Instant::now();
+        p.draft = Some(open(ctx)?);
+        p.deadline += started.elapsed();
+    }
+    let draft = p.draft.as_mut().expect("opened above");
+    draft.source_bytes += batch.source_bytes;
+    draft.time_range = merge_time_range(draft.time_range, batch.time_range);
+    draft.multi_valued.extend(batch.multi_valued);
+    // `add_document` blocks when tantivy's indexing threads fall behind,
+    // which is the backpressure we want, but not on an async worker.
+    let writer = draft.writer.clone();
     tokio::task::spawn_blocking(move || {
-        for (replaces, doc) in docs {
-            if let Some(term) = replaces {
+        for (before, doc) in changes {
+            if let Some(term) = before {
                 writer.delete_term(term);
             }
-            writer.add_document(doc)?;
+            if let Some(doc) = doc {
+                writer.add_document(doc)?;
+            }
         }
         Ok::<_, tantivy::TantivyError>(())
     })
@@ -232,125 +307,192 @@ async fn add(ctx: &IndexerContext, pending: &mut Option<Pending>, batch: Batch) 
     .map_err(|e| Error::Index(e.to_string()))
 }
 
-fn open(ctx: &IndexerContext) -> Result<Pending> {
+pub(crate) fn open(ctx: &IndexerContext) -> Result<Draft> {
     let err = |e: &dyn std::fmt::Display| Error::Index(e.to_string());
     std::fs::create_dir_all(&ctx.config.data_dir).map_err(|e| err(&e))?;
     let dir =
         tempfile::Builder::new().prefix("indexing-").tempdir_in(&ctx.config.data_dir).map_err(|e| err(&e))?;
     let mut index = Index::builder()
-        .schema(ctx.schema.clone())
-        .settings(ctx.settings.clone())
+        .schema(ctx.mapper.schema().clone())
+        .settings(ctx.mapper.index_settings())
         .create_in_dir(dir.path())
         .map_err(|e| err(&e))?;
-    index.set_tokenizers(ctx.tokenizers.clone());
+    index.set_tokenizers(ctx.mapper.tokenizers().clone());
     let writer: IndexWriter = index
         .writer_with_num_threads(ctx.config.writer_threads, ctx.config.writer_memory_bytes)
         .map_err(|e| err(&e))?;
     // The split is uploaded as soon as it is committed; merging segments
     // inside it first would be wasted work. Compaction merges splits later.
     writer.set_merge_policy(Box::new(NoMergePolicy));
-    Ok(Pending {
+    Ok(Draft {
         dir,
         writer: Arc::new(writer),
-        waiters: Vec::new(),
-        ids: Vec::new(),
-        known: HashMap::new(),
         source_bytes: 0,
         time_range: None,
         multi_valued: BTreeSet::new(),
-        deadline: Instant::now() + ctx.config.commit_interval,
     })
 }
 
 fn fail(pending: Option<Pending>, error: &Error) {
     tracing::error!(%error, "indexing batch failed");
-    if let Some(p) = pending {
-        let error = Arc::new(error.clone());
-        for waiter in p.waiters {
-            let _ = waiter.ack.send(Err(error.clone()));
-        }
+    let error = Arc::new(error.clone());
+    for waiter in pending.into_iter().flat_map(|p| p.waiters) {
+        let _ = waiter.ack.send(waiter.writes.iter().map(|_| Err(error.clone())).collect());
     }
 }
 
-async fn commit(ctx: &IndexerContext, pending: Pending) {
-    let Pending { dir, writer, waiters, ids, known, source_bytes, time_range, multi_valued, .. } = pending;
-    let built = Built {
-        writer,
-        source_bytes,
-        time_range,
-        multi_valued: multi_valued.into_iter().collect(),
-        waiters: waiters.len(),
-    };
-    let create_only = known.iter().filter(|(_, number)| !ids[**number].replace).map(|(id, _)| id.clone());
-    let create_only = create_only.collect();
-    let mut sorted: Vec<String> = known.keys().cloned().collect();
+/// Publishes everything but updates, holding the `permit` meanwhile, and
+/// hands those to the queue for them.
+async fn commit(
+    ctx: &Arc<IndexerContext>,
+    updates: &Updates,
+    permit: OwnedSemaphorePermit,
+    pending: Pending,
+) {
+    let Pending { draft, new, waiters, ids, known, .. } = pending;
+    let mut chains: Vec<Chain> = Vec::new();
+    let mut sorted = Vec::with_capacity(known.len());
+    let mut chain_of = HashMap::new();
+    let mut expected = HashMap::new();
+    for (id, number) in &known {
+        if ids[*number].update {
+            chain_of.insert(*number, chains.len());
+            chains.push(Chain { id: id.clone(), steps: Vec::new() });
+            continue;
+        }
+        sorted.push(id.clone());
+        if !ids[*number].replace {
+            expected.insert(id.clone(), Vec::new());
+        }
+    }
+    // Whether a caller has to be told what came of an update as well.
+    let mut updates_too = vec![false; waiters.len()];
+    if !chains.is_empty() {
+        for (number, waiter) in waiters.iter().enumerate() {
+            for (place, (write, id, input)) in waiter.writes.iter().enumerate() {
+                if let (true, Some(chain)) = (*write != Write::New, chain_of.get(id)) {
+                    let step = Step { inputs: waiter.inputs.clone(), input: *input, waiter: number, place };
+                    chains[*chain].steps.push(step);
+                    updates_too[number] = true;
+                }
+            }
+        }
+    }
     sorted.sort_unstable();
-    let written = WrittenIds { ids: Arc::new(sorted), create_only };
-    let result = publish(ctx, dir.path(), built, &written).await;
+    let written = WrittenIds { ids: Arc::new(sorted), expected, ..Default::default() };
+    let draft = draft.filter(|_| new > 0 || ids.iter().any(|id| id.written));
+    let callers = waiters.len();
+    let others = async {
+        let published = match draft {
+            None if written.ids.is_empty() => Ok(Published::default()),
+            draft => publish(ctx, draft, &written, HashMap::new(), callers).await.map_err(Arc::new),
+        };
+        // As if the operations had been carried out one after the other.
+        let mut exists = vec![false; ids.len()];
+        if let Ok(published) = &published {
+            for number in published.existed.iter().filter_map(|id| known.get(id)) {
+                exists[*number] = true;
+            }
+        }
+        let mut waiting = HashMap::new();
+        for (number, waiter) in waiters.into_iter().enumerate() {
+            let results = waiter.writes.iter().map(|&(write, number, _)| {
+                if let Err(error) = &published {
+                    return Err(error.clone());
+                }
+                let before =
+                    write != Write::New && std::mem::replace(&mut exists[number], write != Write::Delete);
+                Ok(Done::from(match (write, before) {
+                    (Write::Create, true) => Outcome::Exists,
+                    (Write::Delete, true) => Outcome::Deleted,
+                    (Write::Delete, false) => Outcome::Missing,
+                    (_, true) => Outcome::Updated,
+                    (_, false) => Outcome::Created,
+                }))
+            });
+            let results: Vec<_> = results.collect();
+            if updates_too[number] {
+                waiting.insert(number, (waiter.ack, results));
+            } else {
+                let _ = waiter.ack.send(results);
+            }
+        }
+        drop(permit);
+        waiting
+    };
+    let (mut waiting, updated) = tokio::join!(others, updates.commit(ctx, chains, callers));
+    for (waiter, place, result) in updated {
+        if let Some((_, results)) = waiting.get_mut(&waiter) {
+            results[place] = result;
+        }
+    }
+    for (ack, results) in waiting.into_values() {
+        let _ = ack.send(results);
+    }
+}
+
+/// Publishes a draft and what else is `written`, and reports the commit.
+/// `found` is what is known already about where the ids are.
+pub(crate) async fn publish(
+    ctx: &IndexerContext,
+    draft: Option<Draft>,
+    written: &WrittenIds,
+    found: HashMap<String, Found>,
+    waiters: usize,
+) -> Result<Published> {
+    let mut report = CommitReport {
+        index: ctx.index.clone(),
+        split_id: None,
+        num_docs: 0,
+        source_bytes: 0,
+        split_bytes: 0,
+        waiters,
+        build: Duration::ZERO,
+        upload: Duration::ZERO,
+        publish: Duration::ZERO,
+    };
+    let result = match draft {
+        Some(draft) => publish_split(ctx, draft, written, found, &mut report).await,
+        None => {
+            let started = Instant::now();
+            let published = ctx.publisher().publish(None, written, found).await;
+            report.publish = started.elapsed();
+            published.map_err(|failed| failed.error)
+        }
+    };
     match &result {
-        Ok((report, _)) => {
+        Ok(published) if published.changed => {
             tracing::info!(
                 index = %report.index,
-                split = %report.split_id,
+                split = report.split_id.as_deref(),
                 docs = report.num_docs,
+                existed = published.existed.len(),
                 source_bytes = report.source_bytes,
                 split_bytes = report.split_bytes,
                 waiters = report.waiters,
                 build_ms = report.build.as_millis() as u64,
                 upload_ms = report.upload.as_millis() as u64,
                 publish_ms = report.publish.as_millis() as u64,
-                "split committed"
+                "committed"
             );
-            let _ = ctx.on_commit.send(report.clone());
+            let _ = ctx.on_commit.send(report);
         }
-        Err(error) => tracing::error!(index = %ctx.index, %error, "split commit failed"),
+        Ok(_) => {}
+        Err(error) => tracing::error!(index = %ctx.index, %error, "commit failed"),
     }
-    let existed = match result {
-        Ok((_, existed)) => existed,
-        Err(error) => {
-            let error = Arc::new(error);
-            for waiter in waiters {
-                let _ = waiter.ack.send(Err(error.clone()));
-            }
-            return;
-        }
-    };
-    let mut exists = vec![false; ids.len()];
-    for id in &existed {
-        if let Some(number) = known.get(id) {
-            exists[*number] = true;
-        }
-    }
-    // As if the documents had been written one after the other.
-    for waiter in waiters {
-        let outcomes = waiter.writes.iter().map(|&(write, number)| match write {
-            Write::New => Outcome::Created,
-            _ if !std::mem::replace(&mut exists[number], true) => Outcome::Created,
-            Write::Create => Outcome::Exists,
-            Write::Replace => Outcome::Updated,
-        });
-        let _ = waiter.ack.send(Ok(outcomes.collect()));
-    }
+    result
 }
 
-/// A finished batch, about to become a split.
-struct Built {
-    writer: Arc<IndexWriter>,
-    source_bytes: usize,
-    time_range: Option<(i64, i64)>,
-    multi_valued: Vec<String>,
-    waiters: usize,
-}
-
-async fn publish(
+async fn publish_split(
     ctx: &IndexerContext,
-    dir: &Path,
-    batch: Built,
+    draft: Draft,
     written: &WrittenIds,
-) -> Result<(CommitReport, HashSet<String>)> {
-    let Built { writer, source_bytes, time_range, multi_valued, waiters } = batch;
+    mut found: HashMap<String, Found>,
+    report: &mut CommitReport,
+) -> Result<Published> {
+    let Draft { dir, writer, source_bytes, time_range, multi_valued } = draft;
     let started = Instant::now();
-    let path = dir.to_path_buf();
+    let path = dir.path().to_path_buf();
     let single_segment = ctx.config.single_segment_splits;
     let built = tokio::task::spawn_blocking(move || {
         let mut writer = Arc::try_unwrap(writer)
@@ -375,7 +517,7 @@ async fn publish(
     })
     .await
     .map_err(Error::internal)??;
-    let build = started.elapsed();
+    report.build = started.elapsed();
 
     let split_id = ulid::Ulid::new().to_string().to_lowercase();
     let meta = SplitMeta {
@@ -384,24 +526,17 @@ async fn publish(
         size_bytes: built.size_bytes,
         footer_offset: built.footer_offset,
         time_range,
-        multi_valued_fields: Some(multi_valued),
+        multi_valued_fields: Some(multi_valued.into_iter().collect()),
         created_at_ms: now_ms(),
         deletes: None,
     };
-    let publisher = Publisher {
-        index: &ctx.index,
-        uuid: &ctx.uuid,
-        storage: &ctx.storage,
-        metastore: &ctx.metastore,
-        lookup: &ctx.lookup,
-    };
+    let publisher = ctx.publisher();
 
     let started = Instant::now();
     let key = split_key(&ctx.index, &split_id);
     // Looking the ids up in the splits known now, while uploading, leaves
     // little to do between reading the manifest and replacing it.
     let warm = async {
-        let mut found = HashMap::new();
         if let Some(manifest) = ctx.metastore.cached(&ctx.index).filter(|m| !m.deleted) {
             // Whatever goes wrong here goes wrong again below, and counts.
             let _ = publisher.look_up(&manifest, &written.ids, &mut found).await;
@@ -410,7 +545,7 @@ async fn publish(
     };
     let (stored, found) = tokio::join!(ctx.storage.put_file(&key, &built.path), warm);
     stored?;
-    let upload = started.elapsed();
+    report.upload = started.elapsed();
     // Keep the file as the local copy, so the first search of this split
     // reads memory instead of the bucket.
     let cache = ctx.config.split_cache.as_deref();
@@ -419,26 +554,17 @@ async fn publish(
     // The split only exists once the manifest says so. If this fails, the
     // uploaded object is unreferenced garbage, never partial data.
     let started = Instant::now();
-    let committed = publisher.publish(&meta, written, found).await;
+    let committed = publisher.publish(Some(&meta), written, found).await;
     if let (Err(_), true, Some(cache)) = (&committed, adopted, cache) {
         cache.remove(&ctx.index, &split_id);
     }
     if committed.as_ref().is_err_and(|failed| !failed.uncertain) {
         publisher.discard(&split_id).await;
     }
-    let existed = committed.map_err(|failed| failed.error)?;
-    let publish = started.elapsed();
-
-    let report = CommitReport {
-        index: ctx.index.clone(),
-        split_id,
-        num_docs: meta.num_docs,
-        source_bytes,
-        split_bytes: meta.size_bytes,
-        waiters,
-        build,
-        upload,
-        publish,
-    };
-    Ok((report, existed))
+    report.publish = started.elapsed();
+    report.split_id = Some(split_id);
+    report.num_docs = meta.num_docs;
+    report.source_bytes = source_bytes;
+    report.split_bytes = meta.size_bytes;
+    committed.map_err(|failed| failed.error)
 }
