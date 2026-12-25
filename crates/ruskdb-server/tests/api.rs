@@ -490,7 +490,10 @@ async fn search_request_forms_and_errors() {
         (json!({ "size": 20000 }), "from + size"),
         (json!({ "sort": [{ "message": "asc" }] }), "Fielddata is disabled on [message] in [logs]"),
         (json!({ "suggest": {} }), "unsupported search option"),
-        (json!({ "aggs": { "a": { "terms": { "field": "level" }, "bogus": 1 } } }), "aggregations"),
+        (
+            json!({ "aggs": { "a": { "terms": { "field": "level", "size": 0 } } } }),
+            "[size] must be greater than 0",
+        ),
     ] {
         let (status, response) = api.post("/logs/_search", body.clone()).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body} -> {response}");
@@ -498,6 +501,13 @@ async fn search_request_forms_and_errors() {
         assert!(response["error"]["reason"].as_str().unwrap().contains(needle), "{response}");
         assert_eq!(response["error"]["root_cause"][0]["type"], "illegal_argument_exception");
     }
+    let aggs = json!({ "a": { "terms": { "field": "level" }, "bogus": 1 } });
+    let (status, body) = api.post("/logs/_search", json!({ "aggs": aggs })).await;
+    assert_eq!((status, error_type(&body)), (StatusCode::BAD_REQUEST, "parsing_exception"));
+    assert_eq!(
+        body["error"]["reason"],
+        "Expected [START_OBJECT] under [bogus], but got a [VALUE_NUMBER] in [a]"
+    );
     let (status, body) = api.post("/logs/_search", json!({ "query": { "nope": {} } })).await;
     assert_eq!((status, error_type(&body)), (StatusCode::BAD_REQUEST, "parsing_exception"));
     assert_eq!(body["error"]["reason"], "unknown query [nope]");

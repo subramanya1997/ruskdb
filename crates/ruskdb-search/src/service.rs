@@ -623,8 +623,9 @@ impl SearchService {
             && let Some(aggs_json) = &request.aggs
             && let Some(plan) = TermsFromDictionary::detect(aggs_json, ctx.builder.mapper())
         {
+            let typed = request.typed_keys;
             return Ok(Outcome::Done(
-                self.terms_from_dictionary(index, &manifest, plan, stats, started).await?,
+                self.terms_from_dictionary(index, &manifest, plan, typed, stats, started).await?,
             ));
         }
 
@@ -1641,6 +1642,7 @@ impl SearchService {
         index: &str,
         manifest: &Manifest,
         plan: TermsFromDictionary,
+        typed_keys: bool,
         mut stats: SearchStats,
         started: Instant,
     ) -> Result<SearchResponse> {
@@ -1677,6 +1679,8 @@ impl SearchService {
             .take(plan.size)
             .map(|(key, count)| serde_json::json!({ "key": key, "doc_count": count }))
             .collect();
+        aggs::check_buckets(shown.len())?;
+        let name = if typed_keys { format!("sterms#{}", plan.name) } else { plan.name };
         stats.splits_searched = manifest.splits.len();
         stats.splits_opened = opened.load(Relaxed);
         Ok(SearchResponse {
@@ -1686,7 +1690,7 @@ impl SearchService {
             max_score: None,
             hits: Vec::new(),
             aggregations: Some(serde_json::json!({
-                plan.name: {
+                name: {
                     "buckets": shown,
                     "sum_other_doc_count": other,
                     "doc_count_error_upper_bound": 0,

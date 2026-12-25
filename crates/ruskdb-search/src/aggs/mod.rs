@@ -29,6 +29,7 @@ use ruskdb_common::Result;
 use serde_json::Value;
 
 pub(crate) use answer::Answers;
+pub(crate) use block::check_buckets;
 pub(crate) use collect::{Bound, Collected};
 pub(crate) use metric::top::{Fetch, Found, hit_json};
 pub(crate) use partial::Partial;
