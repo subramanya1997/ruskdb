@@ -15,7 +15,7 @@ enum Node {
 fn node(value: &Value, depth: usize) -> Result<Node, String> {
     let wrong = || "geo coordinates must be numbers".to_string();
     let Value::Array(items) = value else { return Err(wrong()) };
-    if !items.first().is_some_and(|first| !first.is_array()) {
+    if items.first().is_none_or(Value::is_array) {
         if depth == 0 {
             return Err("coordinates are too deep in each other".into());
         }

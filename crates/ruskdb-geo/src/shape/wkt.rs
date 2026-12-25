@@ -215,12 +215,12 @@ fn position(out: &mut String, at: &Position) {
     }
 }
 
-fn line(out: &mut String, places: &Vec<Position>) {
+fn line(out: &mut String, places: &[Position]) {
     list(out, ", ", places, position);
 }
 
 fn rings(out: &mut String, rings: &Rings) {
-    list(out, ", ", rings, line);
+    list(out, ", ", rings, |out, ring| line(out, ring));
 }
 
 impl Geometry {
@@ -240,7 +240,7 @@ impl Geometry {
             Self::Nothing(_) => out.push_str("EMPTY"),
             Self::Point(at) => list(out, "", &[*at], position),
             Self::MultiPoint(places) | Self::Line(places) => line(out, places),
-            Self::MultiLine(lines) => list(out, ",", lines, line),
+            Self::MultiLine(lines) => list(out, ",", lines, |out, places| line(out, places)),
             Self::Polygon(all) => rings(out, all),
             Self::MultiPolygon(all) => list(out, ",", all, rings),
             Self::Collection(all) => list(out, ",", all, |out, one| one.write(out)),
