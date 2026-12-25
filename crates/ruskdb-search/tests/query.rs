@@ -285,7 +285,7 @@ fn queries_may_be_wrapped() {
         deep = wrap(&deep.to_string());
     }
     rejects_with(&deep, "nested depth");
-    rejects_with(&wrap("{\"foo\": {}}"), "unknown query [foo]");
+    rejects_with(&wrap("{\"foo\": {}}"), "unknown field [foo]");
     rejects_with(&wrap("{\"term\":"), "cannot read [query]");
     for (body, why) in [
         (json!({}), "[wrapper] query malformed"),
