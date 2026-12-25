@@ -255,6 +255,9 @@ pub(super) fn all_found(asked: SearchRequest, wrong: &mut Vec<String>) -> Result
     if !matches!(asked.stored_fields, None | Some(StoredFields::Named { source: true, .. })) {
         wrong.push("stored_fields is not supported in this context".into());
     }
+    if asked.retriever.is_some() {
+        wrong.push("retriever is not supported in this context".into());
+    }
     Ok(SearchRequest {
         query: asked.query,
         knn: asked.knn,

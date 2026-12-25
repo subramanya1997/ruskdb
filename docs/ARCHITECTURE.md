@@ -326,7 +326,10 @@ sees the old document or the new one, never both and never neither.
   merge runs, their deletion is carried over to the output. For keywords and
   other fields without recorded lengths the words that remain are counted
   anew, since Tantivy only estimates them: so replacing the same documents over
-  and over does not shift their scores.
+  and over does not shift their scores, or make the tokens of a `sparse_vector`
+  look more frequent than they are. The same is done where a request writes a
+  document twice. A split says in its `meta.json` that its counts are right;
+  one from before that was noted is counted at its next merge.
 - **Automatic ids** are unique by construction and skip the lookup.
 - **Recreated indexes.** Documents prepared for an index that was deleted and
   created again meanwhile are prepared anew for the new mapping. If that keeps
@@ -1206,6 +1209,56 @@ in a sort, where Elasticsearch leaves it out for a single place in metres; a
 `geo_polygon` on a field without an index finds what it should instead of
 nothing; and a clause with two fields is refused rather than using the last.
 A `geo_grid` query with `geohex` is refused.
+
+### Retrievers
+
+A `retriever` says what finds documents, and may be made of others. `standard`
+and `knn` find them; on their own they are another way to write the `query`,
+`knn`, `sort` and so on of a search, and that is what they are turned into
+before anything else happens. `rescorer`, `diversify` and `pinned` work on
+what one other retriever has found, so together they form a chain:
+
+1. The search at its beginning runs in all indexes and returns the best
+   documents, as many as the next part wants to look at. Filters of later
+   parts are filters of this search.
+2. Each part makes another list of the list before it. `rescorer` is a search
+   with that list in the place of its query. `diversify` reads the vectors of
+   the documents and picks one after the other, each as unlike those before it
+   as `lambda` wants (maximal marginal relevance); it compares 128 MB of
+   vectors at most. `pinned` looks its documents up by id and puts them first.
+3. The last list is what the search that was asked for then runs on: hits,
+   pages, groups, `post_filter`, `highlight` and all that is fetched. Only the
+   splits that the documents are in are looked at.
+
+The total and the aggregations are about everything the first search matches,
+and the pinned documents, not only about the list; of a `knn` retriever that
+is the documents it has found. A search that wants aggregations, or a total
+that `post_filter`, a slice or pinned documents change, therefore counts in a
+search of its own. With a `min_score` above zero, of the request or of the
+first search, only the list counts, or with pinned documents those and all
+that have the score.
+
+`rrf`, `linear`, `rule`, `text_similarity_reranker` and `random_reranker` are
+not supported yet and are refused.
+
+What is different from Elasticsearch:
+
+- Pages are not filled up with documents that were never ranked, with a score
+  of zero, once a `post_filter`, groups or a slice leave fewer than wanted.
+- With pinned documents, those that the `min_score` of the first search leaves
+  out are not counted. There they are, though no page shows them.
+- `track_total_hits` with a number says `gte` whenever there is more than was
+  counted. There it may say `eq` with fewer than there are.
+- `pinned` over another part keeps as many documents as its own
+  `rank_window_size`, not as many as that part. Over nothing but a `filter`
+  they score 0 and not 1, and over a `standard` without a query it works.
+- What is accepted there without an effect is refused: `min_score` of `knn`,
+  `rescorer`, `diversify` and `pinned`.
+- Not supported yet, and refused: `indices_boost` and `inner_hits` with the
+  three parts that work on a list, `query_vector_builder` of `diversify`,
+  `pinned` with the lowest score first, and retrievers in requests that change
+  documents by a query.
+- Errors say the same with other words, without the line and the column.
 
 ## Performance levers
 
