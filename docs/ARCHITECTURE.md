@@ -763,8 +763,9 @@ they did not exist.
   line is cut in two there. All shapes that a document has in a field are held
   together: two columns, the second one with `..to` behind its name, have the
   south-western and the north-eastern corner of what they lie in, and a column
-  of bytes, `..shape`, all of their edges, if they are more than one place. The
-  hidden field `..cells` has the few cells that have all of the shapes: not
+  of bytes, `..shape`, all of their edges, if they are more than one place. If
+  these take 256 bytes or more, a column of numbers, `..map`, has a coarse map
+  of the areas among them, a sixteenth of that or less. The hidden field `..cells` has the few cells that have all of the shapes: not
   more than 16, and one for most. A `point` is held like a `geo_point`. A
   document's shapes may have 16 MiB as held, and a single one a million places.
   One that crosses the date line several times with each edge is refused.
@@ -1514,9 +1515,14 @@ A document is listed under cells that have all of its shapes, in one of 15
 sizes, some times as large as the shapes are. The cells that a query touches,
 and all larger ones around these, tell which documents to look at; if they are
 too many, all are looked at. The two corners then tell of most documents
-whether they are found. Of the others the edges are read, for many documents at
-once in the order they are stored in, or one by one if another clause leaves
-few.
+whether they are found. As they are those of the smallest box around a shape,
+it has a place on each side of that: a box with one side in the area asked for
+is found, and one with a side outside is not `within`. Shapes of many corners
+have a coarse map as well, a sixteenth as large as they are at most. It divides
+the box into four again and again where an edge goes through, and tells of a
+small area in a large shape whether it is inside or outside. Of what is left
+the edges are read, for many documents at once in the order they are stored in,
+or one by one if another clause leaves few.
 
 All of this work is counted, also that of cutting up the shape that is asked
 for. It ends when the time of the request is up.

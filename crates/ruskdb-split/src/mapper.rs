@@ -70,8 +70,9 @@ pub struct MappedField {
     /// For points and shapes: the cells they lie in, by which they are looked
     /// up.
     pub cells: Option<Field>,
-    /// The column of shapes.
+    /// The column of shapes, and that of maps of the large ones.
     pub(crate) shapes: Option<Field>,
+    pub(crate) maps: Option<Field>,
     /// Whether its values can be looked up.
     pub indexed: bool,
     /// Whether each document's values can be read from a column.
@@ -147,6 +148,7 @@ impl MappedField {
             upper: None,
             cells: None,
             shapes: None,
+            maps: None,
             stored_as: name.to_string(),
             indexed: false,
             fast: true,
@@ -192,6 +194,7 @@ impl MappedField {
             upper: None,
             cells: None,
             shapes: None,
+            maps: None,
             indexed: false,
             fast: true,
             kept: false,
@@ -593,8 +596,11 @@ impl Fields<'_> {
             FieldType::Shape => Some(self.builder.add_i64_field(&upper_ends(name), places(indexed || fast))),
             _ => None,
         };
-        let shapes = (field_type == FieldType::Shape && (indexed || fast))
+        let has_shapes = field_type == FieldType::Shape && (indexed || fast);
+        let shapes = has_shapes
             .then(|| self.builder.add_bytes_field(&shapes_of(name), BytesOptions::default().set_fast()));
+        let maps = has_shapes
+            .then(|| self.builder.add_u64_field(&maps_of(name), NumericOptions::default().set_fast()));
         let cells = (field_type.is_geometry() && indexed)
             .then(|| self.builder.add_u64_field(&cells(name), NumericOptions::default().set_indexed()));
         let above = || setting(self.config, "ignore_above");
@@ -621,6 +627,7 @@ impl Fields<'_> {
             upper,
             cells,
             shapes,
+            maps,
             indexed,
             fast,
             kept: !fast && (indexed || mapping.flag("store", false)),
@@ -845,6 +852,12 @@ pub fn upper_ends(name: &str) -> String {
 /// a place are not in it.
 pub fn shapes_of(name: &str) -> String {
     format!("{name}..shape")
+}
+
+/// The column of the maps of large shapes in the field `name`, which tell of
+/// most places at a glance whether they are in one.
+pub fn maps_of(name: &str) -> String {
+    format!("{name}..map")
 }
 
 /// How places are held.

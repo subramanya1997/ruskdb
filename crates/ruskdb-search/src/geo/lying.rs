@@ -3,8 +3,8 @@
 //! An index lists a document under the few cells that have all of its shape,
 //! and has two corners of what the shape lies in. The cells tell which
 //! documents to look at, unless they are so many that all are looked at. The
-//! corners tell of most of them whether they are found, and only of the
-//! others the shapes themselves are read.
+//! corners tell of most of them whether they are found, and of large shapes
+//! a coarse map does. Only of the others the shapes themselves are read.
 //!
 //! That is done for many documents at once: shapes close to each other are
 //! next to each other in the column, and are read together. But as long as
@@ -14,8 +14,10 @@ use std::io;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 
-use ruskdb_geo::{Area, Block, Figure, Lies, Plane, Relation, Sieve, Stopped, Toll, shape_cells_around};
-use ruskdb_split::{shapes_of, upper_ends};
+use ruskdb_geo::{
+    Area, Block, Figure, Lies, Plane, Relation, Sieve, Sketch, Stopped, Toll, shape_cells_around,
+};
+use ruskdb_split::{maps_of, shapes_of, upper_ends};
 use tantivy::columnar::{BytesColumn, Column};
 use tantivy::postings::TermInfo;
 use tantivy::query::{ConstScorer, EmptyScorer, EnableScoring, Explanation, Query, Scorer, Weight};
@@ -119,6 +121,7 @@ impl LyingQuery {
             low,
             high,
             figures: columns.bytes(&shapes_of(&self.column))?,
+            maps: columns.column_opt(&maps_of(&self.column))?,
             asked: self.asked.clone(),
             sieve: None,
         };
@@ -189,6 +192,8 @@ struct Shapes {
     high: Column<i64>,
     /// Of those that are more than a place.
     figures: Option<BytesColumn>,
+    /// Of the large ones.
+    maps: Option<Column<u64>>,
     asked: Arc<Asked>,
     /// Once there have been many.
     sieve: Option<Sieve>,
@@ -216,10 +221,44 @@ impl Shapes {
             Some(sieve) => sieve.lies(low, high, effort)?,
             None => asked.area.lies_between(low, high, effort)?,
         };
-        Ok(match lies {
-            Lies::Inside => Glance::Found,
-            Lies::Outside => Glance::NotFound,
-            Lies::Across => Glance::Unsure,
+        match lies {
+            Lies::Inside => return Ok(Glance::Found),
+            Lies::Outside => return Ok(Glance::NotFound),
+            Lies::Across => {}
+        }
+        // The shape has a place on each side of what it lies in.
+        let (telling, told) = match asked.relation {
+            Relation::Within => (Lies::Outside, Glance::NotFound),
+            _ => (Lies::Inside, Glance::Found),
+        };
+        for side in block.sides() {
+            if asked.area.lies_to(&side, effort)? == telling {
+                return Ok(told);
+            }
+        }
+        Ok(Glance::Unsure)
+    }
+
+    /// The same for what the map of a shape tells, if it has one.
+    fn glance_at_map(
+        &self,
+        doc: DocId,
+        (low, high): (i64, i64),
+        words: &mut Vec<u64>,
+        effort: &mut Effort,
+    ) -> Result<Glance, Stopped> {
+        let Some(maps) = &self.maps else { return Ok(Glance::Unsure) };
+        words.clear();
+        words.extend(maps.values_for_doc(doc));
+        if words.is_empty() {
+            return Ok(Glance::Unsure);
+        }
+        let Asked { figure, area, plane, relation, .. } = &*self.asked;
+        let map = Sketch { words, block: Block::between(low, high) };
+        Ok(match map.is_found((figure, area), *plane, *relation, effort)? {
+            Some(true) => Glance::Found,
+            Some(false) => Glance::NotFound,
+            None => Glance::Unsure,
         })
     }
 
@@ -264,7 +303,11 @@ impl Shapes {
     /// Whether one document is found.
     fn is_found(&self, doc: DocId, effort: &mut Effort) -> Result<bool, Stopped> {
         let (Some(low), Some(high)) = (self.low.first(doc), self.high.first(doc)) else { return Ok(false) };
-        Ok(match self.glance(low, high, effort)? {
+        let glance = match self.glance(low, high, effort)? {
+            Glance::Unsure => self.glance_at_map(doc, (low, high), &mut Vec::new(), effort)?,
+            glance => glance,
+        };
+        Ok(match glance {
             Glance::Found => true,
             Glance::NotFound => false,
             Glance::Unsure => match self.pieces(doc).next() {
@@ -276,7 +319,7 @@ impl Shapes {
 
     /// Which of the documents of a batch are found.
     fn look(&self, batch: &mut Batch, effort: &mut Effort) -> Result<(), Stopped> {
-        let Batch { docs, found, low, high, unsure, ords, .. } = batch;
+        let Batch { docs, found, low, high, words, unsure, ords, .. } = batch;
         for (corners, column) in [(&mut *low, &self.low), (&mut *high, &self.high)] {
             corners.clear();
             corners.resize(docs.len(), None);
@@ -285,7 +328,11 @@ impl Shapes {
         unsure.clear();
         for (doc, corners) in docs.iter().zip(low.iter().zip(&*high)) {
             let (Some(low), Some(high)) = corners else { continue };
-            match self.glance(*low, *high, effort)? {
+            let glance = match self.glance(*low, *high, effort)? {
+                Glance::Unsure => self.glance_at_map(*doc, (*low, *high), words, effort)?,
+                glance => glance,
+            };
+            match glance {
                 Glance::Found => found.push(*doc),
                 Glance::NotFound => {}
                 Glance::Unsure => {
@@ -350,6 +397,8 @@ struct Batch {
     at: usize,
     low: Vec<Option<i64>>,
     high: Vec<Option<i64>>,
+    /// Of the map at hand.
+    words: Vec<u64>,
     /// Those whose shapes have to be looked at, and the numbers of these.
     unsure: Vec<(u64, DocId)>,
     ords: Vec<u64>,
@@ -549,9 +598,17 @@ mod tests {
         }
 
         /// A place, a line, a triangle or several things, mostly small ones.
+        /// Some have many corners.
         fn shape(&mut self, most: f64) -> String {
             let (x, y) = (self.between(-40.0, 40.0), self.between(-40.0, 40.0));
             let size = 10f64.powf(self.between(-3.0, most));
+            if self.between(0.0, 12.0) < 1.0 {
+                let at = |n: u32| {
+                    let (angle, far) = (f64::from(n % 90) * 0.0698, size * f64::from(9 + n % 90 % 2) / 10.0);
+                    format!("{:.4} {:.4}", x + far * angle.cos(), y + far * angle.sin())
+                };
+                return format!("POLYGON (({}))", (0..=90).map(at).collect::<Vec<_>>().join(", "));
+            }
             let mut at = || format!("{:.4} {:.4}", x + self.between(0.0, size), y + self.between(0.0, size));
             let (a, b, c, d) = (at(), at(), at(), at());
             match self.between(0.0, 5.0) as usize {
@@ -576,6 +633,7 @@ mod tests {
         let low = schema.add_i64_field("g", NumericOptions::default().set_fast());
         let high = schema.add_i64_field(&upper_ends("g"), NumericOptions::default().set_fast());
         let bytes = schema.add_bytes_field(&shapes_of("g"), BytesOptions::default().set_fast());
+        let maps = schema.add_u64_field(&maps_of("g"), NumericOptions::default().set_fast());
         let cells = schema.add_u64_field("g..cells", INDEXED);
         let rare = schema.add_u64_field("rare", INDEXED | FAST);
         let index = Index::create_in_ram(schema.build());
@@ -597,6 +655,8 @@ mod tests {
                         for (number, piece) in whole.chunks(size).enumerate() {
                             doc.add_bytes(bytes, &[&[number as u8], piece].concat());
                         }
+                        let map = figure.sketch(plane, whole.len());
+                        map.into_iter().for_each(|word| doc.add_u64(maps, word));
                     }
                     figure.cells(plane).into_iter().for_each(|cell| doc.add_u64(cells, cell));
                 }
@@ -610,7 +670,10 @@ mod tests {
             all.push(figures);
         }
         let reader = index.reader_builder().reload_policy(ReloadPolicy::Manual).try_into().unwrap();
-        (reader.searcher(), all, cells, rare)
+        let searcher: Searcher = reader.searcher();
+        let maps: Column<u64> = searcher.segment_reader(0).fast_fields().u64(&maps_of("g")).unwrap();
+        assert!((0..20_000).filter(|doc| maps.first(*doc).is_some()).count() > 500);
+        (searcher, all, cells, rare)
     }
 
     fn found(searcher: &Searcher, query: &dyn Query) -> Vec<(u32, DocId)> {
@@ -688,7 +751,7 @@ mod tests {
                 }
             }
             // Otherwise this has shown nothing.
-            assert!(some > 45 && (20..85).contains(&by_cells), "{some} {by_cells}");
+            assert!(some > 45 && (20..90).contains(&by_cells), "{some} {by_cells}");
         }
     }
 }
