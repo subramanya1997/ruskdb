@@ -110,6 +110,13 @@ pub(crate) fn compile(source: &Source, context: Context) -> Compiled<Program> {
     })
 }
 
+fn no_statements<T>(name: &str, count: usize, pos: u32) -> Compiled<T> {
+    let message = format!(
+        "invalid function definition: found no statements for function [{name}] with [{count}] parameters"
+    );
+    compile_error(ILLEGAL_ARGUMENT, pos, message)
+}
+
 /// `params` may then be looked up once instead of for every document.
 fn reads_params_by_name(source: &Source) -> bool {
     let mut bare = false;
@@ -149,10 +156,7 @@ impl<'a> Compiler<'a> {
     fn own_function(&mut self, function: &'a ast::Function) -> Compiled<Function> {
         let (name, count) = (&function.name, function.params.len());
         if function.body.is_empty() {
-            let message = format!(
-                "invalid function definition: found no statements for function [{name}] with [{count}] parameters"
-            );
-            return compile_error(ILLEGAL_ARGUMENT, function.pos, message);
+            return no_statements(name, count, function.pos);
         }
         let Some(own) = self.own.get(&(name.as_str(), count)) else {
             return compile_error(ILLEGAL_ARGUMENT, function.pos, format!("Unknown call [{name}]"));
@@ -173,6 +177,9 @@ impl<'a> Compiler<'a> {
     }
 
     fn main(&mut self) -> Compiled<Function> {
+        if self.source.body.is_empty() {
+            return no_statements("execute", self.context.arguments(), 0);
+        }
         let returns = self.context.returns();
         self.frame = Frame::new(returns, true, true);
         let (body, _) = self.body(&self.source.body, 0)?;

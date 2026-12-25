@@ -30,7 +30,8 @@ use crate::patch::merge;
 use crate::publish::{
     Change, Expected, KNOWN_FOR, NewVersion, Place, WrittenIds, conflict, in_index, live_places, recreated,
 };
-use crate::{Action, Condition, DocInput, MAX_RETURNED_BYTES, Outcome, PRIMARY_TERM, Upsert, build};
+use crate::scripted::{ScriptTime, Subject, Verdict};
+use crate::{Action, Condition, DocInput, MAX_RETURNED_BYTES, Outcome, PRIMARY_TERM, Update, Upsert, build};
 
 /// How often the documents may turn out to have changed before the updates
 /// are reported as conflicts.
@@ -172,12 +173,15 @@ async fn commit(ctx: &Arc<IndexerContext>, mut chains: Vec<Chain>) -> Results {
     chains.sort_unstable_by(|a, b| a.id.cmp(&b.id));
     let mut chains: Vec<Arc<Chain>> = chains.into_iter().map(Arc::new).collect();
     let (mut growths, mut unmapped) = (0, Arc::new(HashMap::new()));
+    let script_time = ScriptTime::new(chains.iter().flat_map(|chain| &chain.steps).map(|step| step.waiter));
+    let script_time = Arc::new(script_time);
     for round in 0..MAX_ROUNDS {
         if chains.is_empty() {
             break;
         }
         let returned = Returned::so_far(&chains, &results);
-        let mut ran = run_round(ctx, chains.clone(), returned, unmapped.clone(), round > 0).await;
+        let limits = Allowances { returned, script_time: script_time.clone() };
+        let mut ran = run_round(ctx, chains.clone(), limits, unmapped.clone(), round > 0).await;
         if let Ok(Round::Lacking(missing)) = &ran {
             growths += 1;
             match map_fields(ctx, missing, growths).await {
@@ -254,7 +258,7 @@ async fn map_fields(
 async fn run_round(
     ctx: &Arc<IndexerContext>,
     chains: Vec<Arc<Chain>>,
-    returned: Returned,
+    limits: Allowances,
     unmapped: Arc<HashMap<String, Error>>,
     look_again: bool,
 ) -> Result<Round> {
@@ -309,7 +313,7 @@ async fn run_round(
             deleted_versions,
             first_places,
             splits,
-            returned,
+            limits,
             unmapped,
             draft,
         });
@@ -375,6 +379,12 @@ impl Returned {
     }
 }
 
+/// How much more each caller may ask for.
+struct Allowances {
+    returned: Returned,
+    script_time: Arc<ScriptTime>,
+}
+
 /// The part of a round that keeps cores busy.
 struct Worker {
     ctx: Arc<IndexerContext>,
@@ -388,7 +398,7 @@ struct Worker {
     /// commit.
     first_places: Vec<u64>,
     splits: HashMap<String, Opened>,
-    returned: Returned,
+    limits: Allowances,
     /// Ids of documents with fields that cannot be added to the mapping.
     unmapped: Arc<HashMap<String, Error>>,
     /// The new documents. `None` as long as there are none.
@@ -414,7 +424,7 @@ impl Worker {
                 index: &self.ctx.index,
                 uuid: &self.ctx.uuid,
                 mapper: &self.mapper,
-                returned: &self.returned,
+                limits: &self.limits,
                 unmapped: self.unmapped.get(&chain.id),
                 first_place: self.first_places[number],
             };
@@ -498,7 +508,7 @@ struct Context<'a> {
     index: &'a str,
     uuid: &'a str,
     mapper: &'a DocMapper,
-    returned: &'a Returned,
+    limits: &'a Allowances,
     /// Why the fields it brings cannot be added to the mapping.
     unmapped: Option<&'a Error>,
     first_place: u64,
@@ -545,6 +555,78 @@ enum End {
     },
 }
 
+/// What an update makes of a document.
+enum Next {
+    /// There is none, and none to insert.
+    Missing,
+    /// There is none, and there is to be none.
+    Declined,
+    /// It stays as it is.
+    Kept,
+    Written(String, Outcome),
+    Removed,
+}
+
+/// Applies an update to the document there is `now`.
+fn what_next(
+    context: &Context<'_>,
+    id: &str,
+    step: &Step,
+    update: &Update,
+    now: Option<&Now<'_>>,
+) -> Result<Next> {
+    let changes = &step.inputs[step.input].raw;
+    let outcome = if now.is_some() { Outcome::Updated } else { Outcome::Created };
+    let insert = match &update.upsert {
+        Upsert::No => None,
+        Upsert::Changes => Some(changes),
+        Upsert::Document(raw) => Some(raw),
+    };
+    let source = match (now, insert) {
+        (Some(now), _) => source_now(context, id, now)?,
+        (None, Some(raw)) => raw.into(),
+        (None, None) => return Ok(Next::Missing),
+    };
+    match &update.script {
+        Some(script) if now.is_some() || script.on_insert => {
+            let known =
+                now.map(|now| (now.version, routing_after(update, &step.inputs[step.input], Some(now))));
+            let subject = Subject { index: context.index, id, source: &source, known };
+            Ok(match context.limits.script_time.charge(step.waiter, || script.run(&subject))? {
+                Verdict::Write(raw) => Next::Written(raw, outcome),
+                Verdict::Delete => Next::Removed,
+                Verdict::Nothing if now.is_some() => Next::Kept,
+                Verdict::Nothing => Next::Declined,
+            })
+        }
+        None if now.is_some() => match merge(&source, changes)? {
+            (_, false) if update.detect_noop => Ok(Next::Kept),
+            (merged, _) => Ok(Next::Written(merged, outcome)),
+        },
+        _ => Ok(Next::Written(source.to_string(), outcome)),
+    }
+}
+
+/// What a search would return of a document, also if it has only just been
+/// written.
+fn source_now<'a>(context: &Context<'_>, id: &str, now: &'a Now<'_>) -> Result<Cow<'a, str>> {
+    let source = now.raw.as_deref().map(|raw| context.mapper.keep(raw.into(), None)).transpose()?;
+    source.flatten().ok_or_else(|| {
+        let reason = format!("[{id}]: document source missing");
+        in_index(Problem::bad("document_source_missing_exception", reason), context.index, context.uuid)
+    })
+}
+
+/// The routing value of a document once it is updated. A script leaves it the
+/// one it has, whatever the request says, and changes do not.
+fn routing_after<'a>(update: &Update, input: &'a DocInput, now: Option<&'a Now<'_>>) -> Option<&'a str> {
+    let (asked, held) = (input.routing.as_deref(), now.and_then(|now| now.routing.as_deref()));
+    match update.script {
+        Some(_) => held.or(asked),
+        None => asked.or(held),
+    }
+}
+
 /// Applies the steps of a chain to what is `there`. If fields turn out to be
 /// `missing` from the mapping, it is to be done again once they are there.
 fn work_out(
@@ -554,7 +636,7 @@ fn work_out(
     multi_valued: &mut BTreeSet<String>,
     missing_fields: &mut Mapping,
 ) -> (Vec<Done>, End) {
-    let Context { index, uuid, mapper, returned, unmapped, first_place } = *context;
+    let Context { index, uuid, mapper, limits, unmapped, first_place } = *context;
     // An index from before versions were kept has only first ones.
     let versioned = mapper.system_fields().is_some();
     let mut build = |raw: &str| {
@@ -576,18 +658,6 @@ fn work_out(
         let problem = Problem::new(404, "document_missing_exception", reason);
         let error = in_index(problem, context.index, context.uuid);
         Done { error: Some(error), ..Outcome::Missing.into() }
-    };
-    // Changes are made to what a search would return of the document, also if
-    // it has only just been written.
-    let change = |before: &Now<'_>, changes: &str| {
-        let kept = before.raw.as_deref().map(|raw| mapper.keep(raw.into(), None)).transpose()?;
-        match kept.flatten() {
-            Some(raw) => merge(&raw, changes),
-            None => {
-                let reason = format!("[{}]: document source missing", chain.id);
-                Err(in_index(Problem::bad("document_source_missing_exception", reason), index, uuid))
-            }
-        }
     };
     let mut done = Vec::with_capacity(chain.steps.len());
     for (place, step) in (first_place..).zip(&chain.steps) {
@@ -649,41 +719,38 @@ fn work_out(
                 }
             }
             Action::Update(update) => {
-                let next = match (&now, &update.upsert) {
-                    (None, Upsert::No) => Ok(None),
-                    (None, Upsert::Changes) => Ok(Some((input.raw.clone(), Outcome::Created))),
-                    (None, Upsert::Document(raw)) => Ok(Some((raw.clone(), Outcome::Created))),
-                    (Some(before), _) => change(before, &input.raw).map(|(merged, changed)| {
-                        let outcome = match changed || !update.detect_noop {
-                            true => Outcome::Updated,
-                            false => Outcome::Unchanged,
-                        };
-                        Some((merged, outcome))
-                    }),
-                };
+                let next = what_next(context, &chain.id, step, update, now.as_ref());
                 let next = next.and_then(|next| {
                     let left = match &next {
-                        Some((_, Outcome::Unchanged)) => now.as_ref().and_then(|now| now.raw.as_deref()),
-                        Some((raw, _)) => Some(raw.as_str()),
-                        None => None,
+                        Next::Kept => now.as_ref().and_then(|now| now.raw.as_deref()),
+                        Next::Written(raw, _) => Some(raw.as_str()),
+                        Next::Missing | Next::Declined | Next::Removed => None,
                     };
                     if let (Some(left), true) = (left, update.return_source) {
-                        returned.add(step.waiter, left.len())?;
+                        limits.returned.add(step.waiter, left.len())?;
                     }
                     Ok(next)
                 });
                 let next = next.and_then(|next| match next {
-                    Some((raw, outcome)) if outcome != Outcome::Unchanged => {
+                    Next::Written(raw, outcome) => {
                         built = Some(build(&raw)?);
                         touched = true;
-                        let routing = now.take().and_then(|now| now.routing).or(input.routing.clone());
+                        let routing = routing_after(update, input, now.as_ref()).map(str::to_owned);
                         now = Some(Now { raw: Some(raw.into()), version, seq_no, routing });
                         Ok(outcome)
                     }
-                    Some((_, outcome)) => Ok(outcome),
-                    None => Ok(Outcome::Missing),
+                    Next::Removed => {
+                        (built, now, touched) = (None, None, true);
+                        deleted_version = Some(version);
+                        Ok(Outcome::Deleted)
+                    }
+                    Next::Kept => Ok(Outcome::Unchanged),
+                    Next::Declined => Ok(Outcome::Declined),
+                    Next::Missing => Ok(Outcome::Missing),
                 });
                 match (next, &now) {
+                    (Ok(Outcome::Deleted), _) => as_new(Outcome::Deleted),
+                    (Ok(Outcome::Declined), _) => Outcome::Declined.into(),
                     (Ok(outcome), Some(now)) if outcome != Outcome::Missing => {
                         let source =
                             now.raw.as_ref().filter(|_| update.return_source).map(|raw| raw.to_string());

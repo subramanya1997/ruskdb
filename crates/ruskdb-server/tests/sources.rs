@@ -321,3 +321,44 @@ async fn what_a_synthetic_source_cannot_be_is_refused() {
         assert_eq!(api.ok("GET", &format!("/i/_doc/{id}"), "").await["_source"], expected);
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scripts_see_what_is_kept_of_a_source() {
+    let api = Api::new();
+    let script = |source: &str| json!({ "script": { "source": source } });
+    let fields = json!({
+        "a": { "type": "long" }, "b": { "type": "keyword" }, "seen": { "type": "keyword" },
+    });
+    api.ok("PUT", "/part", json!({ "mappings": { "_source": { "excludes": ["b"] }, "properties": fields } }))
+        .await;
+    api.ok("PUT", "/part/_doc/1", json!({ "a": 1, "b": "x" })).await;
+    let look = script("ctx._source.seen = ctx._source.containsKey('b') ? 'b' : 'no b'; ctx._source.a += 1");
+    // Whether the document is only written or already in the index.
+    for (path, a) in [("/part/_update/1", 2), ("/part/_update/1?refresh=true", 3), ("/part/_update/1", 4)] {
+        api.ok("POST", path, &look).await;
+        let found = api.ok("GET", "/part/_doc/1", "").await;
+        assert_eq!(found["_source"], json!({ "a": a, "seen": "no b" }));
+    }
+    // What a script gives a field that is left out is indexed all the same.
+    api.ok("POST", "/part/_update/1?refresh=true", script("ctx._source.b = 'y'")).await;
+    let found = api.ok("POST", "/part/_search", json!({ "query": { "term": { "b": "y" } } })).await;
+    assert_eq!(found["hits"]["hits"][0]["_source"], json!({ "a": 4, "seen": "no b" }));
+
+    api.ok("PUT", "/none", json!({ "mappings": { "_source": { "enabled": false }, "properties": fields } }))
+        .await;
+    api.ok("PUT", "/none/_doc/1", json!({ "a": 1 })).await;
+    for source in ["ctx._source.a += 1", "ctx.op = 'none'", "ctx.op = 'delete'"] {
+        let (status, answer) = api.call("POST", "/none/_update/1", script(source)).await;
+        assert_eq!((status, &answer["error"]["type"]), (400, &json!("document_source_missing_exception")));
+    }
+    let mut create = script("ctx._source.a += 1");
+    create["scripted_upsert"] = true.into();
+    create["upsert"] = json!({ "a": 5 });
+    assert_eq!(api.ok("POST", "/none/_update/2", create).await["result"], "created");
+
+    let synthetic = json!({ "index.mapping.source.mode": "synthetic" });
+    api.ok("PUT", "/formed", json!({ "settings": synthetic, "mappings": { "properties": fields } })).await;
+    api.ok("PUT", "/formed/_doc/1", json!({ "a": [2, 1] })).await;
+    api.ok("POST", "/formed/_update/1", script("ctx._source.b = ctx._source.a[0]")).await;
+    assert_eq!(api.ok("GET", "/formed/_doc/1", "").await["_source"], json!({ "a": [1, 2], "b": "1" }));
+}

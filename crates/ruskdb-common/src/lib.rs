@@ -7,6 +7,7 @@ mod glob;
 mod kind;
 mod mapping;
 mod routing;
+mod script;
 mod shape;
 mod source;
 
@@ -17,11 +18,12 @@ use std::fmt::Write;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-pub use error::{Error, FailedShard, Problem, Result};
+pub use error::{Cause, Error, FailedShard, Problem, Result};
 pub use glob::glob;
 pub use kind::{FieldType, Kind, mapping_error};
 pub use mapping::{Dynamic, FieldMapping, Leaf, METADATA, Mapping, Part, TIMESTAMP, java_text};
 pub use routing::Routing;
+pub use script::{ScriptSource, StoredScripts};
 pub use shape::{names, parsing, token, unknown_key};
 pub use source::{KeptSource, SourceFilter, check_mode};
 

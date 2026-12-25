@@ -9,12 +9,13 @@ license.workspace = true
 base64 = "0.22"
 jiff.workspace = true
 md-5 = "0.11"
+moka.workspace = true
 num-bigint = "0.4"
 num-traits = "0.2"
 regex = "1"
+ruskdb-common.workspace = true
 serde.workspace = true
-# Without this, reading a number and writing it again may change its last digit.
-serde_json = { workspace = true, features = ["float_roundtrip"] }
+serde_json.workspace = true
 sha1 = "0.10"
 sha2.workspace = true
 

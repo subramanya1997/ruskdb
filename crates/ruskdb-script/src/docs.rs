@@ -452,8 +452,8 @@ impl Object for Stored {
 
 /// The current document of the current segment.
 #[derive(Default)]
-pub(crate) struct Docs<'h> {
-    host: Option<&'h dyn Host>,
+pub(crate) struct Docs {
+    host: Option<Rc<dyn Host>>,
     pub doc: u32,
     /// Grows with every document, so that old values are recognised.
     turn: u64,
@@ -466,13 +466,13 @@ pub(crate) struct Docs<'h> {
     source: Option<(u64, Value)>,
 }
 
-impl<'h> Docs<'h> {
-    pub fn new(program: Arc<Program>) -> Docs<'h> {
+impl Docs {
+    pub fn new(program: Arc<Program>) -> Docs {
         Docs { known: vec![None; program.fields.len()], program: Some(program), ..Docs::default() }
     }
 
     /// Turns to another segment. Its columns are not those of the last one.
-    pub fn bind(&mut self, host: &'h dyn Host) {
+    pub fn bind(&mut self, host: Rc<dyn Host>) {
         self.host = Some(host);
         self.turn += 1;
         self.known.fill(None);
@@ -484,8 +484,8 @@ impl<'h> Docs<'h> {
         self.turn += 1;
     }
 
-    pub fn host(&self) -> Option<&'h dyn Host> {
-        self.host
+    pub fn host(&self) -> Option<Rc<dyn Host>> {
+        self.host.clone()
     }
 
     /// The first value of a field: `doc['name'].value`.
@@ -528,7 +528,7 @@ impl<'h> Docs<'h> {
         match &self.known[at as usize] {
             Some(found) => {
                 if found.0.loaded.get() != self.turn {
-                    load(self.host, &found.0, self.doc, self.turn)?;
+                    load(self.host.as_deref(), &found.0, self.doc, self.turn)?;
                 }
                 Ok(found)
             }
@@ -562,7 +562,8 @@ impl<'h> Docs<'h> {
         let field = match self.named.get(name) {
             Some(field) => field.clone(),
             None => {
-                let host = self.host.ok_or_else(|| illegal_state("the script has no documents to read"))?;
+                let host =
+                    self.host.as_ref().ok_or_else(|| illegal_state("the script has no documents to read"))?;
                 let column = host.column(name).map_err(illegal_argument)?;
                 let field = Rc::new(DocField {
                     name: name.into(),
@@ -576,7 +577,7 @@ impl<'h> Docs<'h> {
             }
         };
         if field.loaded.get() != self.turn {
-            load(self.host, &field, self.doc, self.turn)?;
+            load(self.host.as_deref(), &field, self.doc, self.turn)?;
         }
         Ok(field)
     }
@@ -597,7 +598,13 @@ impl<'h> Docs<'h> {
         {
             return Ok(source.clone());
         }
-        let text = self.host.map(|host| host.source(self.doc)).transpose().map_err(illegal_state)?.flatten();
+        let text = self
+            .host
+            .as_ref()
+            .map(|host| host.source(self.doc))
+            .transpose()
+            .map_err(illegal_state)?
+            .flatten();
         let source = match text {
             Some(text) => crate::json::read(&text, MapKind::Linked).map_err(illegal_argument)?,
             None => Value::Null,
@@ -607,12 +614,12 @@ impl<'h> Docs<'h> {
     }
 
     pub fn has(&mut self, name: &str) -> bool {
-        let Some(host) = self.host else { return false };
+        let Some(host) = &self.host else { return false };
         !matches!(host.column(name), Ok(None))
     }
 
     pub fn stored(&self, name: &str) -> Vec<serde_json::Value> {
-        self.host.and_then(|host| host.stored(name, self.doc)).unwrap_or_default()
+        self.host.as_ref().and_then(|host| host.stored(name, self.doc)).unwrap_or_default()
     }
 }
 

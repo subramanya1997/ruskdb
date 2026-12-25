@@ -131,17 +131,31 @@ fn is_among(names: &[&str], name: &str) -> bool {
 
 /// `{"index": {"a": {"b": 1}}}` as `a.b` and 1.
 fn flatten(value: &Value, path: &str, out: &mut Map<String, Value>) {
+    flatten_with(value, path, &mut |path, value| {
+        out.insert(path.strip_prefix("index.").unwrap_or(path).to_string(), value.clone());
+    });
+}
+
+fn flatten_with(value: &Value, path: &str, add: &mut impl FnMut(&str, &Value)) {
     match value {
         Value::Object(inner) => {
             for (name, value) in inner {
                 let path = if path.is_empty() { name.clone() } else { format!("{path}.{name}") };
-                flatten(value, &path, out);
+                flatten_with(value, &path, add);
             }
         }
-        value => {
-            out.insert(path.strip_prefix("index.").unwrap_or(path).to_string(), value.clone());
-        }
+        value => add(path, value),
     }
+}
+
+/// `{"index": {"a": {"b": 1}}}` as `index.a.b` and 1, for those who tell
+/// apart what is named in full and what is not.
+pub(super) fn flatten_in_full(settings: &Value) -> Map<String, Value> {
+    let mut out = Map::new();
+    flatten_with(settings, "", &mut |path, value| {
+        out.insert(path.to_string(), value.clone());
+    });
+    out
 }
 
 fn unknown(name: &str) -> Error {

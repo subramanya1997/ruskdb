@@ -93,7 +93,13 @@ async fn documents_go_to_the_last_index_and_are_found_in_all() {
     let statuses: Vec<&Value> =
         items.iter().map(|item| &item.as_object().unwrap().values().next().unwrap()["status"]).collect();
     assert_eq!(statuses, [201, 400, 201, 400], "{answer}");
-    assert_eq!(api.refused("GET", "/_data_stream/logs-other", Value::Null).await.0, 404);
+    // The stream is there even if its first document is refused, unless there
+    // was none.
+    assert_eq!(indexes(&api, "logs-other").await.len(), 1);
+    assert_eq!(api.refused("PUT", "/logs-put/_doc/1", json!({ "@timestamp": TIME })).await.0, 400);
+    assert_eq!(api.get("/logs-put/_count").await["count"], 0);
+    api.refused("DELETE", "/logs-gone/_doc/1", Value::Null).await;
+    assert_eq!(api.refused("GET", "/_data_stream/logs-gone", Value::Null).await.0, 404);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -258,6 +264,114 @@ async fn by_query() {
     let a = json!({ "query": { "term": { "k": "a" } } });
     assert_eq!(api.ok("POST", "/logs/_delete_by_query?refresh=true", a).await["deleted"], 2);
     assert_eq!(api.get("/logs/_count").await["count"], 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn streams_have_settings_of_their_own() {
+    let api = with_template().await;
+    api.ok("PUT", "/_data_stream/logs", Value::Null).await;
+    api.ok("POST", "/logs/_rollover", Value::Null).await;
+    let path = "/_data_stream/logs/_settings";
+    let change = async |settings: Value, how: &str| {
+        api.ok("PUT", &format!("{path}{how}"), settings).await["data_streams"][0].clone()
+    };
+    // Of each index of the stream.
+    let of_indexes = async |setting: &str| {
+        let mut found = Vec::new();
+        for index in indexes(&api, "logs").await {
+            let settings = api.get(&format!("/{index}/_settings?flat_settings")).await;
+            found.push(settings[&index]["settings"][setting].as_str().unwrap_or("-").to_string());
+        }
+        found.join(" ")
+    };
+    let all =
+        json!({ "index": { "refresh_interval": "9s", "number_of_replicas": 0, "number_of_shards": 3 } });
+    let tried = change(all.clone(), "?dry_run=true").await;
+    assert_eq!(change(json!({}), "").await["settings"], json!({}));
+    let changed = change(all, "").await;
+    assert_eq!(tried, changed);
+    assert_eq!(
+        changed["index_settings_results"],
+        json!({
+            "applied_to_data_stream_only": ["index.number_of_shards"],
+            "applied_to_data_stream_and_write_indices": ["index.number_of_replicas"],
+            "applied_to_data_stream_and_backing_indices": ["index.refresh_interval"],
+        })
+    );
+    api.ok("POST", "/logs/_rollover", Value::Null).await;
+    assert_eq!(of_indexes("index.refresh_interval").await, "9s 9s 9s");
+    assert_eq!(of_indexes("index.number_of_replicas").await, "1 0 0");
+    assert_eq!(of_indexes("index.number_of_shards").await, "1 1 3");
+    let own = json!({ "index": {
+        "refresh_interval": "9s", "number_of_replicas": "0", "number_of_shards": "3",
+    } });
+    assert_eq!(api.get("/_data_stream/logs").await["data_streams"][0]["settings"], own);
+
+    // What is taken back is as the template has it by now.
+    let new = json!({
+        "index_patterns": ["logs*"], "data_stream": {},
+        "template": { "settings": { "refresh_interval": "5s" } },
+    });
+    api.ok("PUT", "/_index_template/t", new).await;
+    let old = indexes(&api, "logs").await.remove(0);
+    api.ok("PUT", &format!("/{old}/_block/metadata"), Value::Null).await;
+    let changed = change(json!({ "index.refresh_interval": null }), "").await;
+    assert_eq!(changed["effective_settings"]["index"]["refresh_interval"], "5s");
+    assert!(changed["settings"]["index"].get("refresh_interval").is_none(), "{changed}");
+    assert_eq!(changed["index_settings_results"]["errors"][0]["index"], old.as_str());
+    api.ok("PUT", &format!("/{old}/_settings"), json!({ "index.blocks.metadata": false })).await;
+    assert_eq!(of_indexes("index.refresh_interval").await, "9s 5s 5s");
+
+    for refused in [
+        json!({ "index.max_result_window": 5 }),
+        json!({ "index.hidden": false }),
+        json!({ "number_of_replicas": 1 }),
+        json!({ "index": { "refresh_interval": "soon", "number_of_replicas": 1 } }),
+    ] {
+        let answer = change(refused.clone(), "").await;
+        assert!(answer["error"].is_string() && answer["applied_to_data_stream"] == false, "{answer}");
+    }
+    let now = &api.get(path).await["data_streams"][0];
+    assert_eq!(now["settings"], json!({ "index": { "number_of_replicas": "0", "number_of_shards": "3" } }));
+    for (names, status) in [("gone", 404), ("logs,gone", 404)] {
+        let path = format!("/_data_stream/{names}/_settings");
+        assert_eq!(api.refused("PUT", &path, json!({})).await.0, status, "{names}");
+    }
+    assert_eq!(api.refused("PUT", path, Value::Null).await.0, 400);
+    assert_eq!(api.get("/_data_stream/x*/_settings").await, json!({ "data_streams": [] }));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn streams_have_mappings_of_their_own() {
+    let api = with_template().await;
+    api.ok("PUT", "/_data_stream/logs", Value::Null).await;
+    let path = "/_data_stream/logs/_mappings";
+    let change = async |mappings: Value| api.ok("PUT", path, mappings).await["data_streams"][0].clone();
+    let kind = |mappings: &Value, field: &str| mappings["properties"][field]["type"].clone();
+    // Whatever the field is in the template.
+    let changed = change(json!({ "properties": { "k": { "type": "long" }, "n": { "type": "date" } } })).await;
+    assert_eq!(kind(&changed["effective_mappings"], "k"), "long");
+    api.ok("POST", "/logs/_rollover", Value::Null).await;
+    let names = indexes(&api, "logs").await;
+    let of_all = api.get("/logs/_mapping").await;
+    let kinds: Vec<Value> = names.iter().map(|index| kind(&of_all[index]["mappings"], "k")).collect();
+    assert_eq!(kinds, ["keyword", "long"]);
+
+    // The last ones stand alone, and what cannot be is not kept.
+    let only = json!({ "properties": { "m": { "type": "ip" } } });
+    change(only.clone()).await;
+    for refused in [
+        json!({ "properties": { "@timestamp": { "type": "keyword" } } }),
+        json!({ "properties": { "z": { "type": "nope" } } }),
+        json!({ "colour": 1 }),
+    ] {
+        let answer = change(refused).await;
+        assert!(answer["error"].is_string() && answer["applied_to_data_stream"] == false, "{answer}");
+    }
+    let now = &api.get(path).await["data_streams"][0];
+    assert_eq!((&now["mappings"], kind(&now["effective_mappings"], "k")), (&only, json!("keyword")));
+    assert!(change(json!({})).await.get("mappings").is_none());
+    assert_eq!(api.get("/_data_stream/logs").await["data_streams"][0]["mappings"], json!({}));
 }
 
 /// However many nodes create a stream, or have it go on, at the same time:
