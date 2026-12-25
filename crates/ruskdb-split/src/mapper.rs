@@ -5,7 +5,9 @@ use std::collections::HashMap;
 use std::ops::Bound;
 
 use ruskdb_analysis::{Analyzer, Expansion, Registry, TantivyAnalyzer};
-use ruskdb_common::{Error, FieldMapping, FieldType, IndexConfig, Kind, Leaf, Result, Routing};
+use ruskdb_common::{
+    Error, FieldMapping, FieldType, IndexConfig, Kind, Leaf, Problem, Result, Routing, mapping_error,
+};
 use ruskdb_dates::{DateError, DateFormat};
 use serde_json::Value;
 use tantivy::schema::{
@@ -17,7 +19,7 @@ use tantivy::tokenizer::TokenizerManager;
 use tantivy::{IndexSettings, TantivyDocument};
 
 use crate::document::Tree;
-use crate::infer::check_templates;
+use crate::infer::{as_problem, check_templates};
 use crate::numbers::{IGNORED_FIELD, PLACE_FIELD, ROUTING_FIELD};
 use crate::values::{DATE_FORMAT, DATE_NANOS_FORMAT, Reading, Scalar};
 
@@ -54,6 +56,7 @@ pub struct MappedField {
     index_analyzer: Option<Analyzer>,
     /// For text whose queries are analyzed differently from its documents.
     search_analyzer: Option<Analyzer>,
+    search_quote_analyzer: Option<Analyzer>,
     /// For keywords.
     pub(crate) normalizer: Option<Analyzer>,
 }
@@ -154,7 +157,11 @@ pub(crate) fn reading(config: &IndexConfig, name: &str, mapping: &FieldMapping) 
         return Err(not_yet(name, format!("type [{}]", mapping.kind.name())));
     };
     let grows = config.can_grow();
-    let invalid = |e: DateError| Error::invalid(format!("field [{name}]: {e}"));
+    let illegal = |why: String| Problem::bad("illegal_argument_exception", why);
+    let invalid = |e: DateError| {
+        let reason = format!("Error parsing [format] on field [{name}]: {e}");
+        Error::from(illegal(reason).because(illegal(e.to_string())))
+    };
     let usual = if grows && mapping.kind == Kind::DateNanos { DATE_NANOS_FORMAT } else { DATE_FORMAT };
     let format = match DateFormat::parse_pattern(mapping.text("format").unwrap_or(usual)) {
         // Older indexes were made without a look at their formats.
@@ -176,7 +183,7 @@ pub(crate) fn reading(config: &IndexConfig, name: &str, mapping: &FieldMapping) 
         field_type,
         coerce: flag(config, mapping, "coerce", true),
         scaling_factor,
-        any_bound: !grows,
+        lenient: !grows,
         date_unit: (!grows).then(|| {
             let seconds = format.pattern().split("||").any(|one| one == "epoch_second");
             if seconds { 1_000_000_000 } else { 1_000_000 }
@@ -210,28 +217,47 @@ impl Fields<'_> {
         if let Some(option) = NOT_YET.iter().find(|option| mapping.options.contains_key(**option)) {
             return Err(not_yet(format!("[{option}]")));
         }
-        if let Some(similarity) = mapping.text("similarity") {
-            return Err(not_yet(format!("similarity [{similarity}]")));
+        match mapping.text("similarity") {
+            None | Some("BM25") => {}
+            Some(other) => {
+                let defined = |key: &String| key.starts_with(&format!("similarity.{other}."));
+                return Err(match other == "boolean" || self.config.settings.keys().any(defined) {
+                    true => not_yet(format!("similarity [{other}]")),
+                    false => mapping_error(format!("Unknown Similarity type [{other}] for field [{name}]")),
+                });
+            }
         }
         let in_field = |e: Error| Error::invalid(format!("field [{name}]: {e}"));
         let grows = self.config.can_grow();
         let (mut index_analyzer, mut search_analyzer, mut normalizer) = (None, None, None);
+        let mut search_quote_analyzer = None;
         if field_type == FieldType::Text {
             let custom =
                 |name: &'static str| self.config.analysis.analyzer.contains_key(name).then_some(name);
             // Indexes of the older formats use tantivy's own default.
             let default = || grows.then(|| custom("default").unwrap_or("standard"));
             let given = mapping.text("analyzer");
-            let analyzer = |a: &str| self.registry.analyzer(a).map_err(in_field);
+            let analyzer = |a: &str| {
+                let unknown = || {
+                    let why = format!("analyzer [{a}] has not been configured in mappings");
+                    Error::from(Problem::bad("illegal_argument_exception", why))
+                };
+                self.registry.find_analyzer(a).map_err(in_field)?.ok_or_else(unknown)
+            };
             index_analyzer = given.or_else(default).map(analyzer).transpose()?;
             let for_queries = mapping.text("search_analyzer");
             let for_queries =
                 for_queries.or_else(|| given.is_none().then(|| custom("default_search")).flatten());
             search_analyzer = for_queries.map(analyzer).transpose()?;
+            search_quote_analyzer = mapping.text("search_quote_analyzer").map(analyzer).transpose()?;
         }
         if field_type == FieldType::Keyword {
             let given = mapping.text("normalizer");
-            normalizer = given.map(|n| self.registry.normalizer(n)).transpose().map_err(in_field)?;
+            let find = |n: &str| {
+                let unknown = || mapping_error(format!("normalizer [{n}] not found for field [{name}]"));
+                self.registry.find_normalizer(n).map_err(in_field)?.ok_or_else(unknown)
+            };
+            normalizer = given.map(find).transpose()?;
         }
         let indexed = mapping.flag("index", true);
         let fast = match field_type {
@@ -283,6 +309,7 @@ impl Fields<'_> {
             ignore_malformed: ignores_malformed(self.config, mapping),
             index_analyzer,
             search_analyzer,
+            search_quote_analyzer,
             normalizer,
         });
         Ok(())
@@ -428,8 +455,12 @@ impl DocMapper {
     /// Refuses a mapping that has just been given if it cannot work. Goes
     /// further than [`new`](Self::new), which has to take what there is.
     pub fn check(config: &IndexConfig) -> Result<()> {
-        Self::new(config)?;
-        check_templates(config)
+        config.validate()?;
+        Self::new(config).and_then(|_| check_templates(config)).map_err(|cause| {
+            let cause = as_problem(cause);
+            let reason = format!("Failed to parse mapping: {}", cause.reason);
+            Problem::bad("mapper_parsing_exception", reason).because(cause).into()
+        })
     }
 
     /// How new splits of this index are written. Documents are most of an
@@ -460,6 +491,11 @@ impl DocMapper {
     /// default one.
     pub fn search_analyzer(&self, name: &str) -> Option<&Analyzer> {
         self.mapped(name).and_then(|f| f.search_analyzer.as_ref().or(f.index_analyzer.as_ref()))
+    }
+
+    /// The same for phrases.
+    pub fn quote_analyzer(&self, name: &str) -> Option<&Analyzer> {
+        self.mapped(name).and_then(|f| f.search_quote_analyzer.as_ref()).or(self.search_analyzer(name))
     }
 
     /// An analyzer of this index, or a built-in one, for a query that names
