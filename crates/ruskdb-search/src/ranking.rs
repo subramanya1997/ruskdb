@@ -344,6 +344,14 @@ impl Key {
                 Kind::ConstantKeyword.name()
             )));
         }
+        let is_elsewhere = |path: &str| builder.is_nested(path) && builder.at_path(path).is_none();
+        if key.script.is_none()
+            && builder.level().is_some()
+            && nested.each().any(|one| is_elsewhere(&one.path))
+        {
+            // These objects have none at such a path.
+            return Ok(Self { by: By::Nothing, ..Self::resolve_own(key, holding, occasion, number)? });
+        }
         let last = nested.each().last().map_or("", |last| &last.path);
         let inner = match (nested.each().all(|nested| nested.path.is_empty()), builder.at_path(last)) {
             (true, _) => builder,

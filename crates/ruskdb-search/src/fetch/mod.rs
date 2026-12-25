@@ -510,11 +510,18 @@ impl Fetcher {
     ) -> Result<()> {
         let (doc, segment) =
             (candidate.doc.doc_id, split.searcher().segment_reader(candidate.doc.segment_ord));
-        if let Some(object) = object {
+        let mapper = self.ctx.builder.mapper();
+        let stored: Option<TantivyDocument> = match self.looks_into() && mapper.holds_apart() {
+            true => Some(split.searcher().doc(candidate.doc).map_err(read_error)?),
+            false => None,
+        };
+        let apart = stored.as_ref().and_then(|stored| mapper.held_apart(stored));
+        if object.is_some() || apart.is_some() {
             let made = self.made(segment, doc, opened)?;
             let mut holds = |query: &Arc<dyn Query>| opened.holds(query, split.searcher(), candidate.doc);
-            self.read_object(source, object, made, doc, &mut holds, hit)?;
-        } else if self.with_source && source.is_known() {
+            self.read_object((source, object), apart, made, doc, &mut holds, hit)?;
+        }
+        if object.is_none() && self.with_source && source.is_known() {
             hit.source = Some(RawValue::from_string("{}".into()).map_err(Error::internal)?);
         }
         // Objects have the version of the document. A sequence number is
@@ -532,8 +539,8 @@ impl Fetcher {
 
     fn read_object(
         &self,
-        source: &Source,
-        object: &Map<String, Value>,
+        (source, object): (&Source, Option<&Map<String, Value>>),
+        apart: Option<&str>,
         made: Made,
         doc: DocId,
         holds: &mut Holds<'_>,
@@ -541,11 +548,11 @@ impl Fetcher {
     ) -> Result<()> {
         let Some((root, path, _)) = &self.objects else { return Ok(()) };
         // Fields have their full names, in filters as well.
-        let raw = source.text(&wrapped(path, object));
-        let held = Held::new(Some(&raw), None).with(made.marked);
-        if self.with_source {
+        let raw = object.map(|object| source.text(&wrapped(path, object)));
+        let held = Held::new(raw.as_deref(), apart).with(made.marked);
+        if let (true, Some(raw)) = (self.with_source, &raw) {
             let shown = match &self.filter {
-                None if !self.vectors.spells_out() => inside(path, &raw)?,
+                None if !self.vectors.spells_out() => inside(path, raw)?,
                 filter => {
                     let picked = match filter {
                         Some(filter) => filter.pick(&held.source.fields)?,
@@ -564,6 +571,11 @@ impl Fetcher {
         }
         self.stored.read(&held, &self.ctx, &mut hit.fields);
         Ok(())
+    }
+
+    /// Whether more than the source is wanted that is in it, or beside it.
+    fn looks_into(&self) -> bool {
+        self.highlighter.is_some() || self.fields.reads_source() || !self.stored.is_empty()
     }
 
     /// Fields of scripts give way to others of the same name.
@@ -733,8 +745,7 @@ impl Fetcher {
             hit.source = Some(RawValue::from_string(raw.to_string()).map_err(Error::internal)?);
         }
         let filter = self.filter.as_ref().filter(|_| self.with_source);
-        let looks_into = self.highlighter.is_some() || self.fields.reads_source() || !self.stored.is_empty();
-        if !looks_into && filter.is_none() {
+        if !self.looks_into() && filter.is_none() {
             return Ok(());
         }
         let held = self.timed(Step::Source, || Held::new(raw, apart).with(made.marked));

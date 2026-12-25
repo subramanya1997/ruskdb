@@ -3,6 +3,7 @@
 
 use std::fmt;
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use moka::sync::Cache;
 use ruskdb_common::{Problem, ScriptSource, StoredScripts};
@@ -259,18 +260,35 @@ const BYTES_PER_SCRIPT: usize = 2048;
 
 type Compiled = Result<Script, Box<ScriptError>>;
 
+static COMPILATIONS: AtomicU64 = AtomicU64::new(0);
+static EVICTIONS: AtomicU64 = AtomicU64::new(0);
+
+/// How many scripts this process has compiled, and how many of them it has
+/// forgotten for want of room.
+pub fn compilations() -> (u64, u64) {
+    // What is forgotten is noted now and then.
+    COMPILED.run_pending_tasks();
+    (COMPILATIONS.load(Relaxed), EVICTIONS.load(Relaxed))
+}
+
 /// What compiling comes to depends on nothing else, so everybody in the
 /// process can share it.
 static COMPILED: LazyLock<Cache<(Lang, Context, String), Compiled>> = LazyLock::new(|| {
     let weigh = |(_, _, source): &(Lang, Context, String), _: &Compiled| {
         u32::try_from(source.len() * BYTES_PER_CHARACTER + BYTES_PER_SCRIPT).unwrap_or(u32::MAX)
     };
-    Cache::builder().max_capacity(KEPT_BYTES).weigher(weigh).build()
+    let forget = |_, _, _| {
+        EVICTIONS.fetch_add(1, Relaxed);
+    };
+    Cache::builder().max_capacity(KEPT_BYTES).weigher(weigh).eviction_listener(forget).build()
 });
 
 /// Like [`compile`], but remembers scripts and what was wrong with them.
 pub fn compile_once(source: &str, lang: Lang, context: Context) -> Compiled {
-    COMPILED.get_with((lang, context, source.to_string()), || compile(source, lang, context))
+    COMPILED.get_with((lang, context, source.to_string()), || {
+        COMPILATIONS.fetch_add(1, Relaxed);
+        compile(source, lang, context)
+    })
 }
 
 #[cfg(test)]

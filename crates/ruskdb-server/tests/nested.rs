@@ -2,8 +2,12 @@
 //! Elasticsearch 9.6.
 
 mod common;
+#[path = "nested/levels.rs"]
+mod levels;
 #[path = "nested/names.rs"]
 mod names;
+#[path = "nested/shown.rs"]
+mod shown;
 
 use std::collections::BTreeMap;
 

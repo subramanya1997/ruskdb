@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 
 use super::Api;
 
-async fn index(api: &Api, name: &str, mapping: Value, docs: Value) {
+pub async fn index(api: &Api, name: &str, mapping: Value, docs: Value) {
     api.ok("PUT", &format!("/{name}"), json!({ "mappings": mapping })).await;
     for (number, doc) in docs.as_array().unwrap().iter().enumerate() {
         api.ok("PUT", &format!("/{name}/_doc/{}", number + 1), doc.clone()).await;
@@ -29,7 +29,7 @@ fn ids(answer: &Value) -> Vec<&str> {
     answer["hits"]["hits"].as_array().unwrap().iter().map(|hit| hit["_id"].as_str().unwrap()).collect()
 }
 
-fn nested(path: &str, query: Value, hits: Value) -> Value {
+pub fn nested(path: &str, query: Value, hits: Value) -> Value {
     json!({ "nested": { "path": path, "query": query, "inner_hits": hits } })
 }
 

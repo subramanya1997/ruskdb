@@ -50,6 +50,7 @@ async fn make(
         }
     }
     let target = date_name(&target, now_ms())?;
-    node.resize(how, &source, &target, &settings, aliases).await?;
-    Ok(Json(json!({ "acknowledged": true, "shards_acknowledged": true, "index": target })))
+    let made = node.resize(how, &source, &target, &settings, aliases).await?;
+    let usable = made.config.unusable.is_none();
+    Ok(Json(json!({ "acknowledged": true, "shards_acknowledged": usable, "index": target })))
 }

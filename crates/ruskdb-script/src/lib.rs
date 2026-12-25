@@ -88,7 +88,7 @@ pub use metric::{Given, Metric};
 pub use mustache::{Escape, Template};
 pub use request::{
     Asked, CONTENT_TYPE, FOR_TEMPLATES, JSON_CONTENT, TEMPLATES, Which, check_options, check_stored,
-    compile_once,
+    compilations, compile_once,
 };
 pub use sent::Sent;
 pub use text::{java_double, java_float};

@@ -125,6 +125,16 @@ pub(crate) fn documents_with_words(searcher: &Searcher, field: Field) -> tantivy
     }
 }
 
+/// The same for a segment of an index that lists the names of fields, and a
+/// field without lengths.
+pub(super) fn with_words_in(segment: &SegmentReader, field: Field) -> tantivy::Result<u64> {
+    let names = segment.schema().get_field("_field_names")?;
+    let name = segment.schema().get_field_name(field);
+    let index = segment.inverted_index(names)?;
+    let listed = |name: &str| index.doc_freq(&Term::from_field_text(names, name));
+    Ok(u64::from(listed(name)?.saturating_sub(listed(&without_words(name))?)))
+}
+
 fn with_length(segment: &SegmentReader, field: Field) -> tantivy::Result<u64> {
     let key = (segment.segment_id(), field);
     if let Some(known) = WITH_LENGTH.get(&key) {

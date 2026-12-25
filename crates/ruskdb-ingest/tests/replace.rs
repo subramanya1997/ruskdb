@@ -557,7 +557,8 @@ async fn catalogue(policy: MergePolicy) -> TestCluster {
             "message": { "type": "text" },
             "status": { "type": "long" },
             "service": { "type": "keyword" },
-            "part": { "type": "keyword", "fields": { "pieces": { "type": "text", "analyzer": "part" } } }
+            "part": { "type": "keyword", "fields": { "pieces": { "type": "text", "analyzer": "part" } } },
+            "about": { "type": "text" }
         } }
     });
     cluster.create_index(serde_json::from_value(config).unwrap()).await;
@@ -571,6 +572,11 @@ fn item(i: usize) -> Value {
         doc["service"] = if i == 1 { json!(["summer", "sale"]) } else { json!("summer") };
         doc["part"] = json!(format!("AB-{i}-01"));
     }
+    if i % 25 == 1 {
+        // Lengths above 40 words are kept roughly, and odd ones never as they are.
+        let words = ["made", "of", "brass", "and"].iter().cycle().take(43 + 2 * (i * 7 % 45));
+        doc["about"] = json!(words.copied().collect::<Vec<_>>().join(" "));
+    }
     doc
 }
 
@@ -580,6 +586,7 @@ async fn scores(cluster: &TestCluster) -> Vec<Vec<(String, f32)>> {
     let queries = [
         summer.clone(),
         json!({ "match": { "part.pieces": "ab 51" } }),
+        json!({ "match": { "about": "brass" } }),
         json!({ "bool": { "should": [
             summer, { "match": { "message": "valve" } }, { "match": { "part.pieces": "01" } }
         ] } }),
@@ -630,6 +637,55 @@ async fn scores_do_not_depend_on_history() {
         cluster.ingest.force_merge("logs").await.unwrap();
     }
     assert_eq!(scores(&replaced).await, scores(&once).await);
+}
+
+/// What documents tell of the shingles in several values goes with them.
+#[tokio::test(flavor = "multi_thread")]
+async fn shingles_of_replaced_documents_are_forgotten() {
+    let config = json!({
+        "name": "logs", "format": 3,
+        "analysis": {
+            "filter": { "pairs": { "type": "shingle", "output_unigrams": false } },
+            "analyzer": {
+                "pairs": { "tokenizer": "standard", "filter": ["pairs"] },
+                "both": { "tokenizer": "standard", "filter": ["shingle"] }
+            }
+        },
+        "mapping": { "properties": {
+            "tags": { "type": "text", "analyzer": "pairs" },
+            "bare": { "type": "text", "analyzer": "both", "norms": false }
+        } }
+    });
+    let doc = |i: usize, tags: Value| json!({ "_id": i.to_string(), "tags": tags, "bare": tags });
+    let last: Vec<Value> = (0..40)
+        .map(|i| match i % 4 {
+            0 => doc(i, json!(["red apple", "pear", "green pear tree"])),
+            1 => doc(i, json!("red apple green pear")),
+            2 => doc(i, json!(["red", "apple"])),
+            _ => doc(i, json!(["big red apple", "red apple"])),
+        })
+        .collect();
+    // Ten of them stay, so that a merge has to tell them from the others.
+    let first = (0..30).map(|i| doc(i, json!(["red", "apple tree", "pear"].repeat(1 + i))));
+    let first: Vec<Value> = first.chain(last[30..].iter().cloned()).collect();
+    let mut found = Vec::new();
+    for history in [&[&last[..]][..], &[&first, &last[..15], &last[15..30]]] {
+        let cluster = TestCluster::with(Default::default(), |c| c.compaction = Some(MergePolicy::default()));
+        cluster.create_index(serde_json::from_value(config.clone()).unwrap()).await;
+        for docs in history {
+            write(&cluster, docs).await;
+        }
+        cluster.ingest.force_merge("logs").await.unwrap();
+        for query in [json!({ "tags": "red apple" }), json!({ "bare": "red apple" })] {
+            let body = json!({ "size": 100, "query": { "match": query } });
+            let hits = cluster.search("logs", body).await.unwrap().hits;
+            let mut scores: Vec<_> = hits.into_iter().map(|h| (h.id, h.score.unwrap())).collect();
+            scores.sort_by(|a, b| a.0.cmp(&b.0));
+            found.push(scores);
+        }
+    }
+    assert_eq!(found[0].len(), 30);
+    assert_eq!(found[..2], found[2..]);
 }
 
 /// The splits a forced merge set out to merge can be gone when it gets to

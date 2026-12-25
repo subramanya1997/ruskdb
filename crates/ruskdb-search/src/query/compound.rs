@@ -111,7 +111,9 @@ impl Building<'_> {
         if none_needed && optional == 0 && must_not.is_empty() {
             return self.finish(&options, Box::new(AllQuery));
         }
-        let required = match Minimum::parse(options.get("minimum_should_match").filter(|_| optional > 0))? {
+        // Exclusions alone ask for nothing that could be there too rarely.
+        let applies = |_: &Minimum| optional > 0 || !none_needed;
+        let required = match Minimum::parse(options.get("minimum_should_match"))?.filter(applies) {
             // Older indexes took a minimum above their number for all.
             Some(minimum) if self.index.is_old() => minimum.required(optional).min(optional),
             Some(minimum) => minimum.required(optional),

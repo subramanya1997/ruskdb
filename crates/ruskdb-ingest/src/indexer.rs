@@ -16,11 +16,11 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use parking_lot::{Mutex, RwLock};
-use ruskdb_common::{Error, IndexConfig, Result};
+use ruskdb_common::{Error, IndexConfig, Kind, Result};
 use ruskdb_metastore::{Manifest, Metastore, SplitMeta, now_ms, split_key};
 use ruskdb_split::{
     DocMapper, DocVector, Objects, PLACE_FIELD, ScratchDirectory, TokenCounts, VectorSpool, build_split_file,
-    write_objects,
+    count_vectors, write_objects,
 };
 use ruskdb_storage::Storage;
 use tantivy::index::SegmentId;
@@ -707,7 +707,7 @@ async fn publish_split(
     let bundle = dir.path().join("split.bundle");
     let single_segment = ctx.config.single_segment_splits;
     let threads = ctx.config.writer_threads;
-    let built = tokio::task::spawn_blocking(move || {
+    let (built, vectors) = tokio::task::spawn_blocking(move || {
         let mut writer = Arc::try_unwrap(writer)
             .map_err(|_| Error::Internal("index writer still shared at commit".into()))?;
         let err = |e: tantivy::TantivyError| Error::Index(e.to_string());
@@ -745,7 +745,11 @@ async fn publish_split(
             }
             counts.write(&files)?;
         }
-        build_split_file(&files, &bundle)
+        let of_objects = mapper.levels().iter().flat_map(|level| level.mapper.given_features());
+        let features = mapper.given_features().iter().chain(of_objects);
+        let sparse = features.filter(|field| field.options.kind == Kind::SparseVector);
+        let vectors = count_vectors(&index, &files, sparse.map(|field| &*field.name))?;
+        Ok::<_, Error>((build_split_file(&files, &bundle)?, vectors))
     })
     .await
     .map_err(Error::internal)??;
@@ -763,6 +767,7 @@ async fn publish_split(
         deletes: None,
         first_seq_no: 0,
         versions: None,
+        vectors,
     };
     let publisher = ctx.publisher();
 

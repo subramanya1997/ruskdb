@@ -62,6 +62,7 @@ part of milestone 1, not an afterthought.
 <prefix>/indexes/<index>/splits/<ulid>.split                  # immutable index data
 <prefix>/indexes/<index>/deletes/<ulid>.del                   # which documents of one split were replaced or deleted
 <prefix>/system/registry/00000000000000000007.json            # what belongs to no single index, one file per version
+<prefix>/system/synonyms/<ulid>.json                          # the rules of a set of synonyms, one file per version
 <prefix>/system/keys/<id>.json                                # API keys
 <prefix>/system/tasks/{running,done,ended}/...                # tasks nobody waits for, and their results
 <prefix>/system/tasks/{cancel,speed}/...                      # what is asked of tasks that another node runs
@@ -150,17 +151,20 @@ then. A decision that depends on the registry, such as whether a name is taken,
 is made against the version it is committed on. Versions that have been
 superseded for five minutes are removed by the hourly sweep. The object is
 limited to 16 MiB, because every node reads all of it after a change: what is
-larger should be an object of its own that a section refers to.
+larger should be an object of its own that a section refers to. The rules of
+sets of synonyms are: the registry has the name, the version, the number of
+rules and the size of each set, and the id of the object that has the rules.
 
 `PUT /_cluster/settings` takes three kinds of settings. `action.*` for
 automatic creation and for deleting by pattern do what they say, and so do
-`search.aggs.*` for which scripts a `scripted_metric` may have. Those about
-moving shards, electing a master, recovery, log levels and memory limits
-(`indices.breaker.*`, `cluster.max_shards_per_node`) are kept and returned for
-clients that set them, **and have no effect**. All others are refused. Voting
-exclusions are likewise only remembered, `_cluster/reroute` declines every
-command, and `_cluster/allocation/explain` says where the one shard of an index
-is: on any node that is asked.
+`search.aggs.*` for which scripts a `scripted_metric` may have and
+`synonyms.max_synonym_rules`. Those about moving shards, electing a master,
+recovery, log levels and memory limits (`indices.breaker.*`,
+`cluster.max_shards_per_node`) are kept and returned for clients that set them,
+**and have no effect**. All others are refused. Voting exclusions are likewise
+only remembered, `_cluster/reroute` declines every command, and
+`_cluster/allocation/explain` says where the one shard of an index is: on any
+node that is asked.
 
 `_health_report` is about the bucket and the node that answers. An index whose
 manifest cannot be read makes it red, and so does a node with less than 512 MiB
@@ -239,11 +243,19 @@ the answer says so instead of an error. Nothing is looked up for this until a
 document has been refused, so that those that are taken cost what they did
 before. Whether there is a store is decided by what the stream says itself
 (`_options`, at first from its template) and otherwise by the setting
-`data_streams.failure_store.enabled` of the cluster. What the request is to
-blame for is not kept: conflicts of versions, a missing or forbidden routing, a
-name that must be an alias, a single document that is no JSON. A document that
-cannot be kept either is answered with the error it was refused for, and the
-other one as `suppressed`.
+`data_streams.failure_store.enabled` of the cluster. As a document that is kept
+is answered like one that was written, only what is wrong with the document
+itself is kept: the mapping or a pipeline refuses it, or somebody has set a
+block on writes, as in Elasticsearch. All else goes back to whoever has sent
+it: conflicts of versions, a full disk, faults of the bucket, limits that the
+documents of a request reach only together, and what the request is to blame
+for, such as a missing or forbidden routing or a name that must be an alias.
+`fate_of` decides about all of these in one place. Nor is anything kept that
+names an index of the stream instead of the stream, as such a request changes a
+document that it knows. What `_reindex` copies into a stream is treated the same
+and counts as created. A document that cannot be kept either, such as one that
+is no JSON, is answered with the error it was refused for, and the other one as
+`suppressed`.
 
 A data stream can have a lifecycle (`_data_stream/{name}/_lifecycle`, at first
 from its template): its indexes are deleted when all in them is older than
@@ -327,9 +339,18 @@ the shape of Elasticsearch with what is true here:
   documents come from the manifest and are the same everywhere.
 - The load averages in `_stats` are how many writes and searches a node had at
   a time. For the recent ones, what is five minutes ago counts for half.
-- What does not exist (heap, translog, shards on the move) is zero where
-  clients expect a number, or left out, or refused by name if somebody asks for
-  just that.
+- What does not exist (translog, shards on the move, messages between nodes)
+  is zero where clients expect a number. What is there but not measured is left
+  out, or refused by name if somebody asks for just that (`jvm`, `breaker`).
+- `_nodes/stats` counts bytes of documents being written, connections, scripts
+  compiled, and searches at work and waiting for a turn. Files, time and memory
+  of the process come from `/proc`, so other systems than Linux tell less.
+- What says something about all indexes together (`_nodes/stats`,
+  `_cluster/stats`, `_cat/nodes`) opens no split. It goes by manifests that may
+  be thirty times as old as those a search trusts, half a minute that is, so
+  that asking every few seconds does not ask the bucket about every index. What
+  the node itself has written shows at once.
+- The size of mappings in memory is worked out from their fields, not measured.
 - Waiting (`_cluster/health?wait_for_...`) waits until it is so or the time is
   up, for at most ten minutes.
 - `/_cluster/health` without a key says that the node is up, without looking at
@@ -337,8 +358,8 @@ the shape of Elasticsearch with what is true here:
 
 Settings of the cluster are accepted if they do something here
 (`action.auto_create_index`, `action.destructive_requires_name`,
-`search.aggs.*metric_scripts`, `search.max_buckets`) or are about moving
-shards, which changes nothing. `persistent` ones are in the registry.
+`search.aggs.*metric_scripts`, `search.aggs.rewrite_to_filter_by_filter`,
+`search.max_buckets`) or are about moving shards, which changes nothing. `persistent` ones are in the registry.
 `transient` ones hold for the node that was asked, until it stops.
 
 Clients of Elasticsearch that insist on talking to it are told so with
@@ -596,6 +617,8 @@ are analyzed again. What to look for is read from the built query
   nothing here, but clients rely on being told. A fragment ends with its own
   value. In Elasticsearch it goes on into the next one if a better fragment
   of a later value was written before it.
+  It marks what a `script_score` around a phrase has found, which
+  Elasticsearch does not.
 
 The rules for sentences and words are those of Java, which Elasticsearch
 uses. A text is gone through once, from the front to the back, however many
@@ -745,10 +768,18 @@ is made, as fields that are there would change their names. A field in Tantivy
 is named by its whole path in either case, so such an index is searched,
 loaded and stored like any other.
 
+What is added to a mapping, by a request or by a template on top of others,
+need not say again that names have dots: it is read with the mapping in mind
+that it is added to (`Mapping::from_request_for`). So an index template can
+only be looked at together with its component templates.
+
 A few things follow from that. A value for the name of a sub-field (`t.raw`) is
 passed over, and a field whose name a sub-field has already is refused. Names
 with an empty part (`a..b`) are refused here though Elasticsearch takes them
 in such an index, as the fields that a type brings along are named that way.
+Beside a `flattened` field `l` there may be a field `l.e`. Documents reach it
+by its whole name only, and an object for `l` keeps its key `e`. A longer name
+that is no field, like `l.x`, is a key of `l`; Elasticsearch drops the value.
 
 ### Other names of a field
 
@@ -764,7 +795,9 @@ for the keys among its `properties`.
 of the names; it is turned into the own name where a column or a list of terms
 is opened (`own_name`, or `whole_name` if it may be a key), and the answer is
 labelled with the name that was asked for. In lists of fields to search, a
-pattern finds a field once, however many of its names fit.
+pattern finds a field once, however many of its names fit. Vectors come back by
+any name as well, which Elasticsearch has only for scripts and
+`docvalue_fields`.
 
 Documents cannot write to an alias. A value for a name that lies in a
 `passthrough` object is kept in the source and not indexed, as in
@@ -809,7 +842,8 @@ Where a part was left out, an update starts from the part that is there.
 Fields with `store: true` do not depend on it. Usually their values are taken
 from the source, so that asking for `store` costs nothing. Only an index that
 leaves out some of the source holds them a second time, as JSON next to it,
-which `stored_fields` and `highlight` then read.
+which `stored_fields` and `highlight` then read. Nested objects hold those of
+their own fields.
 
 In the mode `synthetic` Elasticsearch stores no source and puts one together
 from the columns when it is asked for. RuskDB gives documents the same form,
@@ -883,11 +917,17 @@ What is different from Elasticsearch:
 - In the hits themselves, words of objects are marked wherever they are in the
   document, each by itself, whether or not the object matches. That is so in
   Elasticsearch, too, but it marks nothing in fields with `term_vector`. In
-  `inner_hits` only what matches is marked.
+  fields with `store` neither does. In `inner_hits` only what matches is
+  marked.
 - Fields of vectors and features (`dense_vector`, `sparse_vector`,
   `rank_feature`, `rank_features`) cannot be in objects with
   `include_in_parent` or `include_in_root`.
 - Objects do not count as documents in `_stats` and `_cat/indices`.
+- Scores go by how common a word is among the objects of a path, or among the
+  documents. Elasticsearch counts both together, which makes a difference for
+  fields with `include_in_parent` or `include_in_root`: it counts their words
+  more than once. A search of the documents alone would have to open all
+  nested objects to do the same.
 - A split from before the mapping had the field has no such objects, until the
   documents are written again.
 
@@ -981,9 +1021,8 @@ the same tokens as there; the tables and rules are those of Apache Lucene.
 so index-time synonyms would mean rewriting every split whenever the list
 changes. Instead:
 
-- Synonym sets are named objects stored beside the manifest and managed
-  through an Elasticsearch-style `_synonyms` API. An edit takes effect on the
-  next query, with no reindex.
+- Rules are in the settings of an index, or in a set that several indexes
+  share and that `_synonyms` changes while they are open (see below).
 - At query time the analyzer expands each term into its synonym group, which
   becomes an OR of terms. Multi-word synonyms ("nyc" = "new york city")
   become phrase queries, the equivalent of Elasticsearch's `synonym_graph`.
@@ -997,6 +1036,63 @@ changes. Instead:
 - A `minimum_should_match` is not applied to a single typed word, also if it
   has synonyms of several words. Elasticsearch then takes it for one optional
   clause, and finds nothing with a minimum of two.
+
+**Sets of synonyms.** A set is changed by writing all of its rules to a new
+object, under an id that has nothing of the name of the set, and then naming
+that object in the registry if nobody else has changed the set in between.
+Whoever was second starts again with the rules of the first, so no rule gets
+lost.
+
+An index says in its manifest which version of each set it searches with
+(`IndexConfig::synonym_sets`). It gets the newest when it is created or opened,
+when the set changes, and by `_reload_search_analyzers`. That makes a change of
+a set a change of the manifest of every index that uses it, and settles what
+would be hard otherwise:
+
+- A search learns nothing new to know its rules. One in an index without sets
+  does what it did before there were any.
+- Everything that is kept for an index is kept for a manifest or a
+  configuration: analyzers, expansions, answers. None of it can
+  outlive the rules it was made with.
+- The node that took the change searches with it before it answers. Others do as
+  soon as they see the new manifest, which is when they would see a new
+  document: within `--refresh-interval-ms`, 2 seconds by default. What
+  `_synonyms` itself answers is the newest on every node.
+- A scroll or a point in time goes on with the rules it began with.
+
+`refresh=false` changes the set and leaves the indexes as they are until the
+next change or reload. If a node stops after it has changed a set and before
+all indexes have followed, the hourly sweep of any node makes up for it: the
+registry also says which version all indexes should have at least. An index that
+cannot follow, say because a rule is wrong for its analyzer and that is not
+`lenient`, goes on with the rules it has, and the answer names it among the
+failed shards of `reload_analyzers_details`.
+
+An index can be created with a filter that is not lenient and names a set that
+is not there. As in Elasticsearch, it exists then and cannot be used: its shard
+is not assigned, and its health is red. It works as soon as the set is there;
+after a change with `refresh=false`, once the index is opened again or a reload
+or `_cluster/reroute?retry_failed` tries again.
+
+An object that neither the registry nor any index names, nor an earlier version
+of an index that a scroll or a point in time holds, is removed five minutes
+after a node has found that out, which is longer than any other goes by an
+older manifest.
+
+There are limits, as every node that searches has the rules in memory: a set
+may have `synonyms.max_synonym_rules` rules (100,000) and 16 MiB, the sets of
+one index 32 MiB together, a filter may name 100 sets, and there may be 10,000
+sets. What takes long, reading a request, trying rules out and analyzing them
+(some 20 microseconds for each), is done away from the threads that answer
+requests, and the last two a few at a time. Analyzed rules are shared by
+indexes that analyze them alike. Beyond 256 MiB of them the index that has been
+ready for longest is made ready again when it is next searched.
+
+Filters with sets are for searching only, so they need `updateable: true` and
+cannot be in the `analyzer` of a field without a `search_analyzer` of its own.
+Three things are different from Elasticsearch: a phrase of several words is
+matched as a whole by `synonym` too and not only by `synonym_graph`, text after
+the JSON of a request is refused, and so is half of a surrogate pair.
 
 **How long a text is.** Scores weigh a word by the length of the text it is in,
 which is counted as Elasticsearch counts it, with one difference. Where an
@@ -1015,6 +1111,13 @@ documents hold them. `match` adds to that a fifth of the score of each typed
 shingle's phrase, which Elasticsearch does not: without it a query of nothing
 but `match` clauses found fewer products of the same catalogue.
 
+How many shingles a document has follows from the length of its text, unless it
+has several values, as no shingle reaches from one into the next. Such a
+document lists in `_field_names` how many it lacks, as the powers of two that
+add up to it. That is a few terms for a field, and a merge drops what deleted
+documents have listed. In a field without lengths each document lists those it
+has.
+
 Some more is different where a field has shingles, and finds more:
 
 - `fuzziness` applies to every typed word. Elasticsearch only looks for words
@@ -1025,7 +1128,26 @@ Some more is different where a field has shingles, and finds more:
 - On a field that keeps its words, a pattern without a space goes by these
   alone, and not by the shingles too.
 - `wildcard`, `regexp`, `fuzzy`, `range` and `term` without regard to case are
-  refused where only the shingles could answer them. `prefix` is not.
+  refused where only the shingles could answer them, as they are in
+  `intervals`. `prefix` is not. On a field without its words it also finds a
+  word that no other follows, if the document has a shingle at all: the index
+  does not say where a value ends.
+
+**Nor are the beginnings of words.** A final edge n-gram filter leaves the whole
+words in the index, and a typed beginning stands for all that begin so. For a
+single letter these are tens of thousands, where Elasticsearch reads one list.
+What such words hold together in a segment is therefore worked out once and
+kept, up to 24 MB for each of three kinds: which documents have any of them, how
+often a document has the one it has most often, and where they stand. Other
+patterns that score every match the same are kept the same way. To read all of
+them into memory for a phrase would take too much of it, so words in many
+documents are read as the search goes on once there are more than 262,144 places.
+
+The same documents are found, but their scores are not those of Elasticsearch.
+There, a document is worth more if several of its words begin as typed, and is
+compared with an average length that counts every beginning. Here the best of
+these words counts, and the average is one of whole words. How rare a typed
+beginning is goes by the documents that have it, as there.
 
 The rest of what a search product expects, by milestone:
 
@@ -1139,8 +1261,10 @@ one by name. What takes texts apart (grok, dissect, user agents, URIs) is in
 - **Safety.** Patterns run on an engine without backtracking, or, where they
   need lookaround, on one with a limit of steps. The pipelines of one request
   may take 30 seconds together. A document may grow to 100 MiB and 128 levels,
-  and all documents of a request together to 512 MiB. Pipelines call each other
-  at most 100 deep, and a circle is an error.
+  and all documents of a request together to 512 MiB. A document that does not
+  get through because of the others in its request is refused with 429, so that
+  it is sent again. Pipelines call each other at most 100 deep, and a circle is
+  an error.
   Compiling is bounded as well, by 256 MiB and 30 seconds for all expressions
   of a pipeline.
 - **Trying them out.** `_ingest/pipeline/_simulate` runs a pipeline alone.
@@ -1195,6 +1319,9 @@ An index without vectors has no such file, and nothing looks for one.
   from the file of vectors, whatever the source has, once for a request before
   anything else is done. An alias with a filter gives those of the documents
   that match it.
+- **How many** vectors a split has in each field is in its entry in the
+  manifest, for `_stats`, `_nodes/stats`, `_cluster/stats` and `_cat`, which
+  need not open any split. Deleted documents count until a merge drops them.
 - **Sources** leave vectors out unless a request asks for them
   (`index.mapping.exclude_source_vectors`). They are kept as they were
   written, so nothing is lost to rounding when a document is updated or
@@ -1482,7 +1609,8 @@ traffic it unlocks:
 - About queries and fields: `_validate/query`, `_explain`, `_field_caps`,
   `_termvectors`, `_mtermvectors`, `_rank_eval`.
 - `_stats`, `_segments`, `_cat`, `_cluster`, `_nodes`.
-- Analysis: custom analyzers in index settings, `_analyze`, `_synonyms`.
+- Analysis: custom analyzers in index settings, `_analyze`, `_synonyms`,
+  `_reload_search_analyzers`.
 - Vectors: `dense_vector` mapping, `knn` search, `rrf` and linear fusion.
 
 The goal is to stand in for Elasticsearch, and the measure is how many of its

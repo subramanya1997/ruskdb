@@ -38,7 +38,7 @@ impl SearchService {
         let open: Vec<OpenSplit> = futures::stream::iter(open).buffered(concurrency).try_collect().await?;
         let (_core, _fetch);
         match open.iter().all(|split| split.directory.is_local()) {
-            true => _core = self.inner.cores.acquire().await.map_err(Error::internal)?,
+            true => _core = self.inner.cores.turn().await.map_err(Error::internal)?,
             false => _fetch = self.remote_turn().await?,
         }
         let pool = self.inner.io_pool.clone();

@@ -16,6 +16,7 @@ mod possible;
 mod retrievers;
 mod snapshot;
 mod suggestions;
+mod synonyms;
 mod trial;
 mod validate;
 mod vectors;
@@ -28,11 +29,13 @@ use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
 use parking_lot::Mutex;
+use ruskdb_analysis::SynonymSets;
 use ruskdb_common::{
     Error, FailedShard, FieldType, IndexConfig, KeptSource, MetricScripts, Problem, Result, StoredScripts,
 };
 use ruskdb_metastore::{
-    Access, Aliases, Expand, Manifest, Metastore, SplitMeta, Streams, Target, VersionsMeta, split_key,
+    Access, Alias, Aliases, Expand, Manifest, Metastore, Row, SplitMeta, Streams, Target, VersionsMeta,
+    split_key,
 };
 use ruskdb_split::{
     DeletedDocs, DocMapper, MappedField, SplitCache, SplitDirectory, SplitNumbers, Versions, read_error,
@@ -43,12 +46,12 @@ use tantivy::{Executor, Index, ReloadPolicy, Searcher};
 use tokio::sync::OnceCell;
 
 use self::everywhere::Everywhere;
-use crate::aggs::{self, MAX_BUCKETS};
+use crate::aggs::{self, AggregationRules, MAX_BUCKETS};
 use crate::leaf::SplitStats;
 use crate::nested::levels::Levels;
 use crate::query::constants::asks_index_name;
 use crate::query::mishap::Mishap;
-use crate::query::{QueryBuilder, changes_with_time, has_fleeting_fields};
+use crate::query::{Occasion, QueryBuilder, changes_with_time, has_fleeting_fields};
 use crate::ranking::SortValue;
 use crate::request::{RuntimeMappings, SearchRequest, SourceFilter, StoredFields, TrackTotal};
 use crate::response::{Hit, SearchResponse};
@@ -136,10 +139,14 @@ pub(crate) struct QueryContext {
 }
 
 impl QueryContext {
-    fn new(config: &IndexConfig) -> Result<Self> {
+    /// `sets` are the sets of synonyms that the index uses, if it uses any.
+    fn new(config: &IndexConfig, sets: Option<SynonymSets>) -> Result<Self> {
         static LAST: AtomicU64 = AtomicU64::new(0);
         let number = LAST.fetch_add(1, Relaxed);
-        let builder = Arc::new(QueryBuilder::for_index(config)?);
+        let builder = Arc::new(match sets {
+            Some(sets) => QueryBuilder::with_synonyms(config, sets)?,
+            None => QueryBuilder::for_index(config)?,
+        });
         let long = config.mapping.leaves().into_iter().filter(|leaf| crate::fetch::is_long(leaf.field.kind));
         let long: Vec<String> = match builder.mapper().system_fields() {
             Some(_) => long.map(|leaf| leaf.path).collect(),
@@ -261,7 +268,7 @@ struct Inner {
     /// Aggregations over all of a split, by (view, aggregations).
     whole_aggs: moka::sync::Cache<(String, String), Arc<Vec<aggs::Partial>>>,
     /// Turns at the cores, see `SearchConfig::max_concurrent_searches`.
-    cores: Arc<tokio::sync::Semaphore>,
+    cores: Arc<turn::Cores>,
     /// Turns at waiting for the bucket, see `SearchConfig::max_remote_fetches`.
     remote_fetches: Arc<tokio::sync::Semaphore>,
     /// Turns at building queries that take a while to build.
@@ -283,7 +290,8 @@ struct Inner {
     /// the context.
     contexts_seen: moka::sync::Cache<String, contexts::Remembered>,
     metric_rules: OnceLock<Rule<MetricScripts>>,
-    bucket_rule: OnceLock<Rule<usize>>,
+    synonyms: Arc<synonyms::Analyzed>,
+    aggregation_rules: OnceLock<Rule<AggregationRules>>,
 }
 
 /// Finds out what a setting of the cluster is at the moment.
@@ -343,8 +351,7 @@ struct Moment<'a> {
     others: &'a [Arc<QueryContext>],
     /// The lookups it is made for, if it is for any.
     behind: Option<elsewhere::Behind<'a>>,
-    /// How many the answer may have.
-    most_buckets: usize,
+    rules: AggregationRules,
 }
 
 impl Moment<'_> {
@@ -356,7 +363,7 @@ impl Moment<'_> {
             everywhere: None,
             others: &[],
             behind: None,
-            most_buckets: MAX_BUCKETS,
+            rules: AggregationRules::default(),
         }
     }
 }
@@ -373,7 +380,7 @@ fn join_err(e: tokio::task::JoinError) -> Error {
 impl SearchService {
     pub fn new(storage: Storage, metastore: Metastore, config: SearchConfig) -> Self {
         let readers = moka::future::Cache::builder().max_capacity(config.max_open_splits).build();
-        let cores = Arc::new(tokio::sync::Semaphore::new(config.max_concurrent_searches.max(1)));
+        let cores = Arc::new(turn::Cores::new(config.max_concurrent_searches.max(1)));
         let remote_fetches = Arc::new(tokio::sync::Semaphore::new(config.max_remote_fetches.max(1)));
         let slow_builds = tokio::sync::Semaphore::new((config.max_concurrent_searches / 2).max(1));
         let pool = rayon::ThreadPoolBuilder::new()
@@ -406,7 +413,8 @@ impl SearchService {
                 id_hashes: IdHashes::default(),
                 contexts_seen: contexts::Remembered::cache(),
                 metric_rules: OnceLock::new(),
-                bucket_rule: OnceLock::new(),
+                synonyms: Arc::default(),
+                aggregation_rules: OnceLock::new(),
             }),
         }
     }
@@ -417,10 +425,9 @@ impl SearchService {
         let _ = self.inner.metric_rules.set(rules);
     }
 
-    /// Limits how many buckets an answer may have, for good. It never has
-    /// more than [`MAX_BUCKETS`].
-    pub fn limit_buckets(&self, rule: Rule<usize>) {
-        let _ = self.inner.bucket_rule.set(rule);
+    /// Tells where to find the rules for aggregations, for good.
+    pub fn rule_aggregations(&self, rules: Rule<AggregationRules>) {
+        let _ = self.inner.aggregation_rules.set(rules);
     }
 
     /// Drops every open split reader and every local split copy, so the
@@ -479,9 +486,16 @@ impl SearchService {
         }
     }
 
-    /// Refuses a query that could not be run on an index like this.
-    pub fn check_query(&self, config: &IndexConfig, query: &Value) -> Result<()> {
-        QueryBuilder::new(DocMapper::new(config)?).build(query).map(|_| ())
+    /// Refuses a query that could not be run on an index like this, with these
+    /// scripts in the cluster.
+    pub fn check_query(
+        &self,
+        config: &IndexConfig,
+        query: &Value,
+        scripts: &Arc<StoredScripts>,
+    ) -> Result<()> {
+        let occasion = Occasion { scripts: scripts.clone(), ..Occasion::now() };
+        QueryBuilder::new(DocMapper::new(config)?).build_on(query, &occasion).map(|_| ())
     }
 
     /// Closes readers of splits that left the index since the manifest
@@ -510,20 +524,30 @@ impl SearchService {
         }
     }
 
-    fn context(&self, manifest: &Arc<Manifest>) -> Result<Arc<QueryContext>> {
-        let name = &manifest.config.name;
-        if let Some((seen, ctx)) = self.inner.contexts.lock().get_mut(name) {
-            // Mappings may be large, and are rarely another one.
-            if std::ptr::eq(seen.as_ptr(), Arc::as_ptr(manifest)) {
-                return Ok(ctx.clone());
+    /// What was made for an index as it is in `manifest`, if it still is.
+    fn known_context(&self, manifest: &Arc<Manifest>) -> Option<Arc<QueryContext>> {
+        let mut contexts = self.inner.contexts.lock();
+        let (seen, ctx) = contexts.get_mut(&manifest.config.name)?;
+        // Mappings may be large, and are rarely another one.
+        if !std::ptr::eq(seen.as_ptr(), Arc::as_ptr(manifest)) {
+            if *ctx.config != manifest.config {
+                return None;
             }
-            if *ctx.config == manifest.config {
-                *seen = Arc::downgrade(manifest);
-                return Ok(ctx.clone());
-            }
+            *seen = Arc::downgrade(manifest);
         }
-        let ctx = Arc::new(QueryContext::new(&manifest.config)?);
-        self.inner.contexts.lock().insert(name.clone(), (Arc::downgrade(manifest), ctx.clone()));
+        Some(ctx.clone())
+    }
+
+    async fn context(&self, manifest: &Arc<Manifest>) -> Result<Arc<QueryContext>> {
+        if let Some(ctx) = self.known_context(manifest) {
+            return Ok(ctx);
+        }
+        if !manifest.config.synonym_sets.is_empty() {
+            return Box::pin(self.context_with_synonyms(manifest)).await;
+        }
+        let ctx = Arc::new(QueryContext::new(&manifest.config, None)?);
+        let known = (Arc::downgrade(manifest), ctx.clone());
+        self.inner.contexts.lock().insert(manifest.config.name.clone(), known);
         Ok(ctx)
     }
 
@@ -533,7 +557,7 @@ impl SearchService {
         manifest: &Arc<Manifest>,
         runtime: Option<&RuntimeMappings>,
     ) -> Result<Arc<QueryContext>> {
-        let ctx = self.context(manifest)?;
+        let ctx = self.context(manifest).await?;
         let Some(definitions) = runtime.cloned() else { return Ok(ctx) };
         // Scripts take a while to compile.
         let _turn = self.inner.slow_builds.acquire().await.map_err(Error::internal)?;
@@ -629,6 +653,11 @@ impl SearchService {
             .map_err(|e: Arc<Error>| (*e).clone())
     }
 
+    /// How busy this node is with searches.
+    pub fn load(&self) -> turn::Load {
+        self.inner.cores.load()
+    }
+
     /// Makes splits known to each other, see [`Together::open`].
     async fn open_together(
         &self,
@@ -656,7 +685,7 @@ impl SearchService {
     /// when whoever asked for it has gone, and so does the turn.
     async fn compute<T: Send + 'static>(&self, work: impl FnOnce() -> T + Send + 'static) -> Result<T> {
         let cores = self.inner.cores.clone();
-        let turn = cores.clone().acquire_owned().await.map_err(Error::internal)?;
+        let turn = cores.turn().await.map_err(Error::internal)?;
         tokio::task::spawn_blocking(move || turn::during(&cores, turn, work)).await.map_err(join_err)
     }
 
@@ -669,12 +698,13 @@ impl SearchService {
     }
 
     /// What else an index is called, if one of these queries asks for that:
-    /// its aliases, and the stream it is in with those of the stream.
+    /// its aliases, and the stream it is in with those of the stream. What a
+    /// stream could not take is not meant by its name.
     async fn other_names<'a>(
         &self,
         manifest: &Manifest,
         mut queries: impl Iterator<Item = &'a Value>,
-    ) -> Result<Arc<[String]>> {
+    ) -> Result<Arc<[(String, bool)]>> {
         if !queries.any(asks_index_name) {
             return Ok(Arc::default());
         }
@@ -682,11 +712,15 @@ impl SearchService {
         let staleness = self.inner.config.manifest_staleness;
         let (aliases, streams): (Arc<Aliases>, Arc<Streams>) = registry.read_both(staleness).await?;
         let index = &manifest.config.name;
-        let of_stream = streams.of(index).into_iter().flat_map(|(name, stream)| {
-            std::iter::once(name).chain(aliases.of(name, &stream.id).map(|(alias, _)| alias))
+        let known = |(name, alias): (&str, &Alias)| (name.to_string(), alias.is_hidden == Some(true));
+        let of_data = streams
+            .of(index)
+            .filter(|(_, stream)| stream.row(Row::Data).iter().any(|backing| backing.index == *index));
+        let of_stream = of_data.into_iter().flat_map(|(name, stream)| {
+            let own = std::iter::once((name.to_string(), stream.hidden));
+            own.chain(aliases.of(name, &stream.id).map(known))
         });
-        let own = aliases.of(index, &manifest.uuid).map(|(alias, _)| alias);
-        Ok(own.chain(of_stream).map(str::to_string).collect())
+        Ok(aliases.of(index, &manifest.uuid).map(known).chain(of_stream).collect())
     }
 
     /// Which scripts the scripted metrics of a request may have, if it has
@@ -699,10 +733,13 @@ impl SearchService {
         }))
     }
 
-    async fn most_buckets(&self, aggs: Option<&Arc<aggs::Request>>) -> Result<usize> {
-        match self.inner.bucket_rule.get() {
-            Some(rule) if aggs.is_some_and(|aggs| aggs.has_buckets) => Ok(rule().await?.min(MAX_BUCKETS)),
-            _ => Ok(MAX_BUCKETS),
+    async fn aggregation_rules(&self, aggs: Option<&Arc<aggs::Request>>) -> Result<AggregationRules> {
+        match self.inner.aggregation_rules.get() {
+            Some(rules) if aggs.is_some_and(|aggs| aggs.has_buckets) => {
+                let rules = rules().await?;
+                Ok(AggregationRules { most_buckets: rules.most_buckets.min(MAX_BUCKETS), ..rules })
+            }
+            _ => Ok(AggregationRules::default()),
         }
     }
 
@@ -858,8 +895,8 @@ impl SearchService {
         self.settled(scope, || async {
             let moment = Moment::begin();
             // Both may have to ask the bucket.
-            let (parts, most_buckets) = tokio::try_join!(self.parts(scope), self.most_buckets(aggs))?;
-            self.search_with(&parts, request, aggs, Moment { most_buckets, ..moment }).await
+            let (parts, rules) = tokio::try_join!(self.parts(scope), self.aggregation_rules(aggs))?;
+            self.search_with(&parts, request, aggs, Moment { rules, ..moment }).await
         })
         .await
     }
@@ -899,9 +936,12 @@ impl SearchService {
         let parts = futures::future::try_join_all(targets.iter().map(|target| async move {
             let found = metastore.manifest_of(target, &scope.expand, staleness).await?;
             let Some(manifest) = found else { return Ok::<_, Error>(None) };
-            manifest.check(Access::Read)?;
+            let gone = match &manifest.config.unusable {
+                Some(_) => Some(manifest.unusable()),
+                None => manifest.check(Access::Read).map(|()| None)?,
+            };
             self.observe(&manifest).await;
-            Ok(Some(Part { manifest, filter: target.filter.clone(), gone: None }))
+            Ok(Some(Part { manifest, filter: target.filter.clone(), gone }))
         }))
         .await?;
         Ok(parts.into_iter().flatten().collect())

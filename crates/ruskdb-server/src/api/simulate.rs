@@ -214,7 +214,7 @@ fn write_outcome(document: Arrived, targets: &HashMap<String, Target>, out: &mut
                     let reason = format!("failed to parse: {}", why.reason);
                     Err(Problem::bad("document_parsing_exception", reason).because(why).into())
                 }
-                Ok(index) => index.write(input.id.as_deref(), raw),
+                Ok(index) => index.write(input.id.as_deref(), raw, &input.templates),
                 Err(error) => Err(error.clone()),
             };
             match written {

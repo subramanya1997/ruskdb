@@ -211,7 +211,7 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
         version = env!("CARGO_PKG_VERSION"),
         "ruskdb listening"
     );
-    axum::serve(listener, api::router(node.clone()))
+    axum::serve(node.connections.of(listener), api::router(node.clone()))
         .with_graceful_shutdown({
             let node = node.clone();
             async move {

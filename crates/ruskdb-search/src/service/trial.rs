@@ -42,7 +42,7 @@ impl SearchService {
     /// ones leave files in `scratch` meanwhile.
     pub async fn try_script(&self, index: &str, trial: Trial, scratch: &Path) -> Result<Value> {
         let manifest = self.inner.metastore.manifest(index, self.inner.config.manifest_staleness).await?;
-        let ctx = self.context(&manifest)?;
+        let ctx = self.context(&manifest).await?;
         let scratch = scratch.to_path_buf();
         let _turn = self.inner.slow_builds.acquire().await.map_err(Error::internal)?;
         tokio::task::spawn_blocking(move || trial.run(&ctx, &scratch)).await.map_err(join_err)?

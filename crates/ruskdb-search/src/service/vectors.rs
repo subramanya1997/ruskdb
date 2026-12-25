@@ -21,6 +21,7 @@ use super::{OpenSplit, QueryContext, SearchService, join_err};
 use crate::fetch::Document;
 use crate::leaf::{SplitStats, err, for_all};
 use crate::response::single;
+use crate::together::Split;
 
 /// Postings read to count how often the words of a document occur.
 const MOST_POSTINGS: u64 = 100_000_000;
@@ -111,7 +112,7 @@ fn refused(reason: impl Into<String>) -> Error {
 /// What a segment has of a field, deleted documents included. It takes going
 /// through the dictionary and all documents, and never changes. Documents are
 /// counted by their lengths, if the field keeps them.
-fn of_segment(segment: &SegmentReader, field: Field, counted: bool) -> Result<OfField> {
+fn of_segment(split: &Split, segment: &SegmentReader, field: Field, counted: bool) -> Result<OfField> {
     static KNOWN: LazyLock<moka::sync::Cache<(SegmentId, Field), OfField>> =
         LazyLock::new(|| moka::sync::Cache::new(100_000));
     let key = (segment.segment_id(), field);
@@ -124,7 +125,7 @@ fn of_segment(segment: &SegmentReader, field: Field, counted: bool) -> Result<Of
     while terms.advance() {
         sum_doc_freq += u64::from(terms.value().doc_freq);
     }
-    let sum_ttf = if counted { inverted.total_num_tokens() } else { sum_doc_freq };
+    let sum_ttf = if counted { split.tokens_in(segment, field).map_err(err)? } else { sum_doc_freq };
     let mut doc_count = 0;
     if let Some(lengths) = segment.fieldnorms_readers().get_field(field).map_err(read_error)? {
         doc_count = segment.doc_ids_alive().filter(|doc| lengths.fieldnorm_id(*doc) > 0).count() as u64;
@@ -204,7 +205,7 @@ impl SearchService {
         most_words: usize,
     ) -> Result<(Value, usize)> {
         let manifest = self.inner.metastore.manifest(index, self.inner.config.manifest_staleness).await?;
-        let ctx = self.context(&manifest)?;
+        let ctx = self.context(&manifest).await?;
         let mapper = ctx.builder.mapper();
         let kept = |name: &str| {
             let option = ctx.config.mapping.get(name).and_then(|field| field.text("term_vector"));
@@ -347,7 +348,7 @@ impl Statistics {
                 (vector.level, vector.field, vector.counted, words)
             })
             .collect();
-        let _core = service.inner.cores.acquire().await.map_err(Error::internal)?;
+        let _core = service.inner.cores.turn().await.map_err(Error::internal)?;
         let pool = service.inner.io_pool.clone();
         let count = move || {
             let mut all = nothing;
@@ -358,12 +359,15 @@ impl Statistics {
             }
             let left = AtomicU64::new(MOST_POSTINGS);
             for (at, (level, field, counted, words)) in wanted.iter().enumerate() {
-                let held = held_in(&open, *level)?;
-                let segments: Vec<&SegmentReader> =
-                    held.iter().flat_map(|stats| stats.searcher().segment_readers()).collect();
-                let each = |segment: &&SegmentReader| {
+                let splits = held_in(&open, *level)?;
+                let segments = splits.iter().flat_map(|stats| {
+                    let split: &Split = stats.split();
+                    split.searcher.segment_readers().iter().map(move |segment| (split, segment))
+                });
+                let segments: Vec<(&Split, &SegmentReader)> = segments.collect();
+                let each = |(split, segment): &(&Split, &SegmentReader)| {
                     let held = held_words(segment, *field, *counted, words, &left)?;
-                    Ok((of_segment(segment, *field, *counted)?, held))
+                    Ok((of_segment(split, segment, *field, *counted)?, held))
                 };
                 for (part, held) in for_all(&pool, &segments, each)? {
                     let field = &mut all.fields[at];
@@ -384,10 +388,15 @@ impl Statistics {
 }
 
 /// What splits have of their documents, or of the nested objects of a level.
-fn held_in(splits: &[OpenSplit], level: Option<usize>) -> Result<Vec<&SplitStats>> {
-    let Some(level) = level else { return Ok(splits.iter().map(|split| &*split.stats).collect()) };
-    let levels = splits.iter().filter_map(|split| split.stats.levels());
-    levels.filter_map(|levels| levels.level(level).transpose()).map(|level| Ok(&level?.stats)).collect()
+fn held_in(splits: &[OpenSplit], level: Option<usize>) -> Result<Vec<Arc<SplitStats>>> {
+    let of = |split: &OpenSplit| match level {
+        None => Ok(Some(split.stats.clone())),
+        Some(level) => {
+            let Some(levels) = split.stats.levels() else { return Ok(None) };
+            Ok(levels.level(level)?.map(|level| level.stats.clone()))
+        }
+    };
+    splits.iter().filter_map(|split| of(split).transpose()).collect()
 }
 
 /// How common words are in a segment.

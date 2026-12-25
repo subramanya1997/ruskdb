@@ -36,7 +36,7 @@ enum Action {
     /// Anything else.
     Rewrite(Rewrite),
     Delimiter(Delimiter),
-    Synonyms(Synonyms),
+    Synonyms(Arc<Synonyms>),
 }
 
 use Action::*;
@@ -536,7 +536,12 @@ impl Filter {
             }
             "flatten_graph" => Self::new(Rewrite(Box::new(graph::flatten))),
             "synonym" | "synonym_graph" => {
-                Self::moving(Synonyms(Synonyms::build(kind, name, &options, place, strict)?))
+                let synonyms = Arc::new(Synonyms::build(kind, name, &options, place, strict)?);
+                let makes: Option<Count> = Some(Box::new({
+                    let synonyms = synonyms.clone();
+                    move |tokens| synonyms.makes(tokens)
+                }));
+                Self { makes, ..Self::moving(Synonyms(synonyms)) }
             }
             "multiplexer" => {
                 let mut chains: Vec<Vec<Arc<Filter>>> = Vec::new();
@@ -615,6 +620,17 @@ impl Filter {
     /// Whether it makes no more than one token of each.
     pub(crate) fn adds_none(&self) -> bool {
         matches!(self.action, Change(_) | ChangeWith(_) | ChangeUnmarked(_) | Stem(_) | Keep(_))
+    }
+
+    /// Whether it does no more than write the letters of each token in another
+    /// way, which cannot make it much longer.
+    pub(crate) fn only_respells(&self) -> bool {
+        matches!(self.action, Change(_))
+    }
+
+    /// Whether each token stays one.
+    pub(crate) fn keeps_each(&self) -> bool {
+        self.adds_none() && !matches!(self.action, Keep(_))
     }
 
     /// Whether it is certain, without a closer look, that it leaves something

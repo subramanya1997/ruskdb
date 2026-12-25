@@ -185,23 +185,26 @@ impl Unit {
                 }
         };
         if self.allowed.is_none() && alive.is_none() {
-            return self.compare_run(self.numbers.clone(), |_| true, sought, best);
+            self.compare_run(self.numbers.clone(), |_| true, sought, best)?;
+            return Ok(self.numbers.len());
         }
         // Runs of wanted vectors, with what is between them if it is little.
         let gap = GAP / sought.space.bytes() + 1;
         let mut wanted = self.numbers.clone().filter(counts);
         let Some(first) = wanted.next() else { return Ok(0) };
         let mut run = first..first + 1;
-        let mut compared = 0;
+        let mut compared = 1;
         for number in wanted {
+            compared += 1;
             if number - run.end < gap {
                 run.end = number + 1;
             } else {
-                compared += self.compare_run(run, counts, sought, best)?;
+                self.compare_run(run, counts, sought, best)?;
                 run = number..number + 1;
             }
         }
-        Ok(compared + self.compare_run(run, counts, sought, best)?)
+        self.compare_run(run, counts, sought, best)?;
+        Ok(compared)
     }
 
     fn compare_run(
@@ -210,15 +213,13 @@ impl Unit {
         counts: impl Fn(&usize) -> bool,
         sought: &Sought,
         best: &mut Best,
-    ) -> Result<usize> {
+    ) -> Result<()> {
         let (vectors, magnitudes) = (self.field.vectors(run.clone())?, self.field.magnitudes(run.clone())?);
         let each = sought.space.bytes();
-        let mut compared = 0;
         for (at, number) in run.enumerate() {
             if !counts(&number) {
                 continue;
             }
-            compared += 1;
             let score = sought.scorer.score(&vectors[at * each..(at + 1) * each], magnitudes.get(at));
             if sought.least.is_none_or(|least| score >= least) {
                 let doc = self.docs.get(number);
@@ -226,7 +227,7 @@ impl Unit {
                 best.push(Found { score, split: self.split, segment: self.segment, doc, group });
             }
         }
-        Ok(compared)
+        Ok(())
     }
 }
 

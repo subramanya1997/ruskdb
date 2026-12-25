@@ -74,7 +74,7 @@ impl<'a> Everywhere<'a> {
         if part.gone.is_some() {
             return Ok(Vec::new());
         }
-        let ctx = service.context(&part.manifest)?;
+        let ctx = service.context(&part.manifest).await?;
         let (index, mapper) = (part.manifest.config.name.as_str(), ctx.builder.mapper());
         let request = part.filter.as_ref().map(|filter| filtered(self.request, filter));
         let query = request.as_ref().unwrap_or(self.request).query.as_ref();

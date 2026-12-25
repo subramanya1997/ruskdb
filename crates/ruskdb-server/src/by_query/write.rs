@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use ruskdb_common::{Error, Problem, Result, Routing};
 use ruskdb_ingest::{DocInput, ItemResult, Outcome, Terms, Together, conflict};
@@ -13,8 +14,8 @@ use super::request::{Copies, Kind};
 use super::response::{Failure, Tally};
 use super::run::{LARGE, Run};
 use crate::api::{describe, replicas};
-use crate::pipelines::{Arrived, End, Sent};
-use crate::streams::{admit, may_be_logs};
+use crate::pipelines::{Arrived, End, Failure as PipelineFailure, Sent};
+use crate::streams::{Fate, Kept, Refused, admit, fate_of, may_be_logs, with_suppressed};
 
 /// Documents that go through pipelines together. They have a limited time for
 /// that, however many more there are.
@@ -26,6 +27,9 @@ pub(super) struct Written {
     pub tally: Tally,
     /// Of version conflicts only those that are to end the operation.
     pub failures: Vec<Failure>,
+    /// Copies that were not taken, but may still be kept elsewhere if they
+    /// were for a data stream. Each with the index that did not want it.
+    refused: Vec<(String, Refused)>,
 }
 
 impl Written {
@@ -64,15 +68,45 @@ impl Written {
 impl Run {
     /// `promptly` means without waiting for what others write.
     pub(super) async fn write(&self, hits: Vec<Hit>, promptly: bool) -> Result<Written> {
-        let mut written = Written { docs: hits.len(), tally: Tally::default(), failures: Vec::new() };
+        let mut written =
+            Written { docs: hits.len(), tally: Tally::default(), failures: Vec::new(), refused: Vec::new() };
         let mut hits = hits.into_iter();
         while hits.len() > 0 && written.failures.is_empty() {
             let changes = self.change(&mut hits).await?;
             written.tally.noops += changes.noops;
             let changes = self.through_pipelines(changes, &mut written).await?;
             self.write_changes(changes, promptly, &mut written).await;
+            self.keep_refused(&mut written).await;
         }
         Ok(written)
+    }
+
+    /// Has data streams keep the copies that they could not take. Those count
+    /// as created.
+    async fn keep_refused(&self, written: &mut Written) {
+        let request = &self.operation.request;
+        if written.refused.is_empty() {
+            return;
+        }
+        let (indexes, refused): (Vec<String>, Vec<Refused>) =
+            std::mem::take(&mut written.refused).into_iter().unzip();
+        let kept = self.node.keep_failures(&refused, request.may_create).await;
+        for ((index, refused), kept) in indexes.into_iter().zip(refused).zip(kept) {
+            let cause = match kept {
+                Kept::In(..) => {
+                    written.tally.created += 1;
+                    continue;
+                }
+                Kept::Failed(why) => with_suppressed(&refused.error, &why),
+                Kept::No | Kept::NotEnabled => describe(&refused.error),
+            };
+            let id = refused.input.id.unwrap_or_default();
+            written.fail(&index, id, cause, request.options.proceed);
+        }
+    }
+
+    fn copies(&self) -> bool {
+        matches!(self.operation.request.kind, Kind::Copy(_))
     }
 
     /// Runs the pipelines that the request names, or that the indexes have.
@@ -111,11 +145,14 @@ impl Run {
                 return Err(Problem::bad("task_cancelled_exception", why).into());
             }
             let some: Vec<Sent> = sent.by_ref().take(IN_PIPELINES).collect();
-            let found_by: Vec<Option<String>> = match request.kind {
-                Kind::Update => some.iter().map(|sent| sent.input.routing.clone()).collect(),
-                _ => vec![None; some.len()],
+            // How each was found, and the name that it was sent to.
+            let before: Vec<(Option<String>, String)> = match request.kind {
+                Kind::Update => some.iter().map(|sent| (sent.input.routing.clone(), String::new())).collect(),
+                _ => some.iter().map(|sent| (None, sent.name.clone())).collect(),
             };
-            for (found_by, arrived) in found_by.into_iter().zip(self.node.through_pipelines(some).await?) {
+            for ((found_by, asked), arrived) in
+                before.into_iter().zip(self.node.through_pipelines(some).await?)
+            {
                 let Arrived { name, input, end, .. } = arrived;
                 match end {
                     End::Write if self.leads_elsewhere(&name, &input, found_by.as_deref()).await? => {
@@ -127,6 +164,10 @@ impl Run {
                     End::Write => docs.entry(name).or_default().push(input),
                     // Done with, and one of those that were asked for.
                     End::Drop => written.tally.updated += 1,
+                    End::Fail(PipelineFailure { error, at }) if self.copies() => {
+                        let refused = Refused { asked, name: name.clone(), input, error, at, own: true };
+                        written.refused.push((name, refused));
+                    }
                     End::Fail(failure) => {
                         written.fail_all(&name, [input.id], &failure.error, request.options.proceed);
                     }
@@ -157,7 +198,8 @@ impl Run {
     async fn write_changes(&self, changes: Changes, promptly: bool, written: &mut Written) {
         let request = &self.operation.request;
         let proceed = request.options.proceed;
-        let mut by_index: BTreeMap<String, Vec<DocInput>> = BTreeMap::new();
+        // Each with the name that has led there.
+        let mut by_index: BTreeMap<String, Vec<(Arc<str>, DocInput)>> = BTreeMap::new();
         for (name, docs) in changes.docs {
             let to = match self.place_of(&name).await {
                 Ok(to) => to,
@@ -174,19 +216,20 @@ impl Run {
                     continue;
                 }
             };
+            let named: Arc<str> = name.as_str().into();
             for mut doc in docs {
                 let mut index = admit(&name, &to, &mut doc).map(|()| to.index.to_string());
                 if let (Ok(index), Some(times)) = (&mut index, &mut times) {
                     match times.index_for(&doc).await {
                         Ok(found) => *index = found,
                         Err(error) => {
-                            written.fail_all(&name, [doc.id], &error, proceed);
+                            written.refused.push((name.clone(), not_taken(&name, doc, error, true)));
                             continue;
                         }
                     }
                 }
                 match index {
-                    Ok(index) => by_index.entry(index).or_default().push(doc),
+                    Ok(index) => by_index.entry(index).or_default().push((named.clone(), doc)),
                     Err(error) => {
                         let name = to.within.as_ref().map_or(&name, |within| &within.stream);
                         written.fail_all(name, [doc.id], &error, proceed);
@@ -202,21 +245,40 @@ impl Run {
             batches(docs, most).into_iter().map(move |docs| {
                 let (index, together) = (index.clone(), together.clone());
                 async move {
-                    // Those without an id are about to be given one.
-                    let ids: Vec<Option<String>> = docs.iter().map(|doc| doc.id.clone()).collect();
-                    let results = self.write_to(&index, docs, together.as_ref()).await;
-                    (index, ids, results)
+                    let (names, docs): (Vec<Arc<str>>, Vec<DocInput>) = docs.into_iter().unzip();
+                    let docs = Arc::new(docs);
+                    let results = self.write_to(&index, docs.clone(), together.as_ref()).await;
+                    (index, names, docs, results)
                 }
             })
         });
-        for (index, ids, results) in futures::future::join_all(writes).await {
+        for (index, names, docs, results) in futures::future::join_all(writes).await {
+            let is_whole = results.as_ref().is_ok_and(|items| items.iter().all(|item| item.error.is_none()));
+            let may_be_kept = !is_whole && self.copies() && self.node.is_of_stream(&index).await;
             match results {
                 Ok(results) => {
-                    for (id, result) in ids.into_iter().zip(&results) {
-                        written.count(&index, id.unwrap_or_default(), result, proceed);
+                    for ((name, doc), result) in names.iter().zip(docs.iter()).zip(&results) {
+                        let own = result.outcome != Outcome::Failed;
+                        match &result.error {
+                            Some(error) if may_be_kept && fate_of(error, own) == Fate::Keep => {
+                                let refused = not_taken(name, doc.clone(), error.clone(), own);
+                                written.refused.push((index.clone(), refused));
+                            }
+                            // Those without an id have been given one, which
+                            // nobody has asked for.
+                            _ => written.count(&index, doc.id.clone().unwrap_or_default(), result, proceed),
+                        }
                     }
                 }
-                Err(error) => written.fail_all(&index, ids, &error, proceed),
+                Err(error) if may_be_kept && fate_of(&error, false) == Fate::Keep => {
+                    for (name, doc) in names.iter().zip(docs.iter()) {
+                        let refused = not_taken(name, doc.clone(), error.clone(), false);
+                        written.refused.push((index.clone(), refused));
+                    }
+                }
+                Err(error) => {
+                    written.fail_all(&index, docs.iter().map(|doc| doc.id.clone()), &error, proceed);
+                }
             }
         }
     }
@@ -234,20 +296,20 @@ impl Run {
     async fn write_to(
         &self,
         index: &str,
-        docs: Vec<DocInput>,
+        docs: Arc<Vec<DocInput>>,
         together: Option<&Together>,
     ) -> Result<Vec<ItemResult>> {
         self.check_copies(index, docs.len()).await?;
         if let Kind::Copy(_) = self.operation.request.kind {
             let terms = Terms { uuid: None, together, copies: true };
-            return self.node.write_on(index, docs.into(), self.operation.request.may_create, terms).await;
+            return self.node.write_on(index, docs, self.operation.request.may_create, terms).await;
         }
         // Not to an index that has got the name since, nor to create one. A
         // pipeline may have sent them to one that was not searched, where they
         // are not.
         let Some(uuid) = self.snapshot.uuid_of(index) else {
-            let conflicts = docs.into_iter().map(|doc| {
-                let id = doc.id.unwrap_or_default();
+            let conflicts = docs.iter().map(|doc| {
+                let id = doc.id.clone().unwrap_or_default();
                 let why = "its pipelines send it elsewhere, where there is no such document";
                 let error = Some(conflict(index, "_na_", &id, why));
                 ItemResult { id, outcome: Outcome::Conflict, error, source: None, version: 0, seq_no: 0 }
@@ -255,7 +317,7 @@ impl Run {
             return Ok(conflicts.collect());
         };
         let terms = Terms { uuid: Some(uuid), together, copies: false };
-        self.node.write_on(index, docs.into(), false, terms).await
+        self.node.write_on(index, docs, false, terms).await
     }
 
     /// There is one copy of the data that anybody here knows of.
@@ -279,8 +341,12 @@ impl Run {
     }
 }
 
+fn not_taken(name: &str, input: DocInput, error: Error, own: bool) -> Refused {
+    Refused { asked: name.to_string(), name: name.to_string(), input, error, at: None, own }
+}
+
 /// The documents in their order, at most so many in a batch.
-fn batches(docs: Vec<DocInput>, most: usize) -> Vec<Vec<DocInput>> {
+fn batches<T>(docs: Vec<T>, most: usize) -> Vec<Vec<T>> {
     if docs.len() <= most {
         return vec![docs];
     }

@@ -3,12 +3,13 @@
 use std::sync::Arc;
 
 use ruskdb_analysis::Registry;
-use ruskdb_common::{DOC_COUNT, Error, FieldType, IndexConfig, Kind, Result};
+use ruskdb_common::{DOC_COUNT, Error, FieldType, IndexConfig, KeptSource, Kind, Result};
+use serde_json::{Value as Json, json};
 use tantivy::TantivyDocument;
 use tantivy::schema::{Field, Value};
 
 use crate::document::Frame;
-use crate::mapper::DocMapper;
+use crate::mapper::{DocMapper, hold_apart};
 
 /// The objects at one nested path.
 pub struct Level {
@@ -52,6 +53,9 @@ impl Copies {
     }
 
     pub fn carry(&self, from: &Frame<'_>, to: &mut Frame<'_>) {
+        for (number, other) in &self.numbers {
+            to.carry_counts(*other, from, *number);
+        }
         for (field, value) in from.doc.field_values() {
             let Some((other, once)) = self.fields[field.field_id() as usize] else { continue };
             match (once, value.as_str(), value.as_pre_tokenized_text()) {
@@ -65,12 +69,20 @@ impl Copies {
         for (number, other) in &self.numbers {
             to.counts[*other] = to.counts[*other].saturating_add(from.counts[*number]);
         }
+        for (name, held) in from.apart.iter().filter(|(name, _)| to.mapper.number(name).is_some()) {
+            if let (Json::Array(all), Json::Array(values)) = (to.apart.entry(name).or_insert(json!([])), held)
+            {
+                all.extend_from_slice(values);
+            }
+        }
+        to.apart_bytes += from.apart_bytes;
     }
 }
 
 impl Level {
     pub(crate) fn all(config: &IndexConfig, registry: &Arc<Registry>) -> Result<Vec<Self>> {
         let mut levels: Vec<Self> = Vec::new();
+        let kept_source = KeptSource::of(config);
         for nested in config.mapping.nested() {
             if !config.can_grow() {
                 let why = "type [nested] needs an index created by a later version of RuskDB";
@@ -95,7 +107,8 @@ impl Level {
                 let why = "in nested objects that are included in what they are in is not supported yet";
                 return Err(Error::invalid(format!("field [{name}]: type [{kind}] {why}")));
             }
-            Arc::make_mut(&mut mapper.fields).iter_mut().for_each(|field| field.held_apart = false);
+            let fields = Arc::make_mut(&mut mapper.fields);
+            hold_apart(fields, &kept_source);
             let above = nested.above.filter(|_| nested.in_above).map(|above| &levels[above].mapper);
             levels.push(Self {
                 path: nested.path.into(),
