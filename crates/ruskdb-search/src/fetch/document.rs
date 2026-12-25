@@ -10,23 +10,26 @@ use serde_json::value::RawValue;
 /// is searched but not shown, and parsing it all costs more than finding it.
 pub(crate) struct Document<'a> {
     pub fields: BTreeMap<String, &'a RawValue>,
-    parsed: BTreeMap<String, OnceCell<Value>>,
+    /// The values looked into so far. Most hits are shown as they are.
+    parsed: OnceCell<BTreeMap<String, OnceCell<Value>>>,
 }
 
 impl<'a> Document<'a> {
     pub fn new(raw: &'a str) -> Self {
-        let fields: BTreeMap<String, &RawValue> = serde_json::from_str(raw).unwrap_or_default();
-        let parsed = fields.keys().map(|key| (key.clone(), OnceCell::new())).collect();
-        Self { fields, parsed }
+        Self { fields: serde_json::from_str(raw).unwrap_or_default(), parsed: OnceCell::new() }
+    }
+
+    fn parsed(&self) -> &BTreeMap<String, OnceCell<Value>> {
+        self.parsed.get_or_init(|| self.fields.keys().map(|key| (key.clone(), OnceCell::new())).collect())
     }
 
     pub fn top(&self) -> impl Iterator<Item = (&str, &Value)> {
-        self.parsed.keys().map(|key| (key.as_str(), self.value(key)))
+        self.parsed().keys().map(|key| (key.as_str(), self.value(key)))
     }
 
     fn value(&self, key: &str) -> &Value {
         static NULL: Value = Value::Null;
-        match (self.parsed.get(key), self.fields.get(key)) {
+        match (self.parsed().get(key), self.fields.get(key)) {
             (Some(cell), Some(raw)) => {
                 cell.get_or_init(|| serde_json::from_str(raw.get()).unwrap_or_default())
             }

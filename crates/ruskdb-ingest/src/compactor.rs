@@ -129,10 +129,10 @@ pub async fn merge_splits(
             counts.extend(TokenCounts::of_meta(&meta));
             parsed.push(meta);
         }
-        let schema = widest_schema(&parsed);
+        let schema = widest_schema(&parsed)?;
         let mut parsed = parsed.into_iter();
         let mut combined = parsed.next().ok_or_else(|| Error::invalid("nothing to merge"))?;
-        combined["schema"] = schema.unwrap_or_default();
+        combined["schema"] = schema;
         for mut meta in parsed {
             let segments = meta["segments"].take();
             let (Some(dst), serde_json::Value::Array(src)) = (combined["segments"].as_array_mut(), segments)
