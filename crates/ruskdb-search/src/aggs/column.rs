@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use ruskdb_common::Result;
 use ruskdb_split::read_error;
-use tantivy::columnar::column_index::Set;
+use tantivy::columnar::column_index::{MultiValueIndex, OptionalIndex, Set};
 use tantivy::columnar::column_values::CompactSpaceU64Accessor;
 use tantivy::columnar::{
     ColumnIndex, ColumnType, ColumnValues, EmptyColumnValues, MonotonicallyMappableToU64, StrColumn,
@@ -57,6 +57,9 @@ pub(crate) struct Fetched {
     /// Every document has exactly one value.
     pub aligned: bool,
     rows: Vec<u32>,
+    /// To work with.
+    found: Vec<u32>,
+    starts: Vec<u32>,
 }
 
 /// Marks a document without a value among rows.
@@ -90,6 +93,18 @@ impl ColumnValues<u64> for AsDouble {
 #[inline(always)]
 fn to_millis(raw: u64) -> u64 {
     Held::Date.raw_of_millis(Held::Date.whole(raw)).unwrap_or(raw)
+}
+
+/// The first of these numbers if each is one more than the one before.
+#[inline]
+fn run(numbers: &[u32]) -> Option<u32> {
+    let (first, last) = (*numbers.first()?, *numbers.last()?);
+    if last.wrapping_sub(first) as usize != numbers.len() - 1 {
+        return None;
+    }
+    // Some may be there twice, and others not at all.
+    let expected = (first..).zip(numbers);
+    (expected.fold(0, |differs, (a, b)| differs | (a ^ b)) == 0).then_some(first)
 }
 
 impl Column {
@@ -307,13 +322,11 @@ impl Column {
                     out.aligned = true;
                     return;
                 }
-                for (at, &doc) in docs.iter().enumerate() {
-                    if let Some(row) = present.rank_if_exists(doc) {
-                        out.rows.push(row);
-                        out.at.push(at as u32);
-                    }
-                }
-                out.aligned = out.rows.len() == docs.len();
+                out.find(present, docs);
+                self.read_rows(&out.rows, &mut out.raws);
+            }
+            ColumnIndex::Multivalued(index) if self.fill.is_none() => {
+                out.find_all(index, docs);
                 self.read_rows(&out.rows, &mut out.raws);
             }
             index @ ColumnIndex::Multivalued(_) => {
@@ -321,7 +334,7 @@ impl Column {
                 out.at.clear();
                 for (at, &doc) in docs.iter().enumerate() {
                     let rows = index.value_row_ids(doc);
-                    if rows.is_empty() && self.fill.is_some() {
+                    if rows.is_empty() {
                         out.rows.push(NO_ROW);
                         out.at.push(at as u32);
                     }
@@ -330,10 +343,7 @@ impl Column {
                         out.at.push(at as u32);
                     }
                 }
-                match self.fill {
-                    Some(fill) => self.read_filled(&out.rows, fill, &mut out.raws),
-                    None => self.read_rows(&out.rows, &mut out.raws),
-                }
+                self.read_filled(&out.rows, self.fill.unwrap_or_default(), &mut out.raws);
             }
         }
     }
@@ -359,13 +369,10 @@ impl Column {
     fn read_rows(&self, rows: &[u32], raws: &mut Vec<u64>) {
         // Every element is overwritten.
         raws.resize(rows.len(), 0);
-        let (Some(&first), Some(&last)) = (rows.first(), rows.last()) else { return };
-        // Rows come in ascending order, so if as many as there are lie
-        // between the ends, they are all of them.
-        if rows.len() > 1 && (last - first) as usize == rows.len() - 1 && rows[1] == first + 1 {
-            self.values.get_range(u64::from(first), raws);
-        } else {
-            self.values.get_vals(rows, raws);
+        match run(rows) {
+            Some(first) => self.values.get_range(u64::from(first), raws),
+            None if rows.is_empty() => {}
+            None => self.values.get_vals(rows, raws),
         }
     }
 
@@ -422,6 +429,78 @@ impl Fetched {
         Self { raws, aligned: true, ..Self::default() }
     }
 
+    /// Finds the rows of documents that have up to one.
+    fn find(&mut self, present: &OptionalIndex, docs: &[DocId]) {
+        self.rows.clear();
+        self.at.clear();
+        if let Some(first) = run(docs) {
+            let rows = present.rank(first)..present.rank(first + docs.len() as u32);
+            if rows.len() == docs.len() {
+                self.rows.extend(rows);
+                self.aligned = true;
+                return;
+            }
+        }
+        self.found.clear();
+        present.rank_if_exists_batch(docs, &mut self.found, &mut self.rows);
+        self.aligned = self.found.len() == docs.len();
+        if !self.aligned {
+            let mut at = 0;
+            self.at.extend(self.found.iter().map(|doc| {
+                while docs[at] != *doc {
+                    at += 1;
+                }
+                at += 1;
+                at as u32 - 1
+            }));
+        }
+    }
+
+    /// Finds the rows of documents that may have several.
+    fn find_all(&mut self, index: &MultiValueIndex, docs: &[DocId]) {
+        // Which of all lists of rows are theirs.
+        match index {
+            MultiValueIndex::MultiValueIndexV1(_) => {
+                self.rows.clear();
+                self.rows.extend_from_slice(docs);
+                self.aligned = true;
+            }
+            MultiValueIndex::MultiValueIndexV2(index) => self.find(&index.optional_index, docs),
+        }
+        let starts = index.get_start_index_column();
+        let lists = std::mem::take(&mut self.rows);
+        let count = lists.len();
+        self.starts.resize(2 * count + 1, 0);
+        let ends = match run(&lists) {
+            Some(first) => {
+                starts.get_range(u64::from(first), &mut self.starts[..count + 1]);
+                1
+            }
+            None => {
+                self.found.clear();
+                self.found.extend(lists.iter().map(|list| list + 1));
+                let (from, to) = self.starts.split_at_mut(count);
+                starts.get_vals(&lists, from);
+                starts.get_vals(&self.found, &mut to[..count]);
+                count
+            }
+        };
+        self.rows = lists;
+        self.rows.clear();
+        let whose = std::mem::take(&mut self.at);
+        self.found.clear();
+        let bounds = self.starts[..count].iter().zip(&self.starts[ends..]);
+        for (i, (&start, &end)) in bounds.enumerate() {
+            let at = if self.aligned { i as u32 } else { whose[i] };
+            for row in start..end {
+                self.rows.push(row);
+                self.found.push(at);
+            }
+        }
+        self.at = std::mem::replace(&mut self.found, whose);
+        self.aligned = false;
+    }
+
     /// Orders the values of each document, and drops repeated ones with
     /// `distinct`.
     fn sort_each(&mut self, distinct: bool) {
@@ -435,8 +514,11 @@ impl Fetched {
             while to < self.at.len() && self.at[to] == at {
                 to += 1;
             }
-            if to - from > 1 {
-                self.raws[from..to].sort_unstable();
+            match to - from {
+                1 => {}
+                2 if self.raws[from] > self.raws[from + 1] => self.raws.swap(from, from + 1),
+                2 => {}
+                _ => self.raws[from..to].sort_unstable(),
             }
             for read in from..to {
                 if distinct && read > from && self.raws[read] == self.raws[kept - 1] {
@@ -457,5 +539,71 @@ impl Fetched {
     #[inline(always)]
     pub fn at(&self, i: usize) -> usize {
         if self.aligned { i } else { self.at[i] as usize }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Rows found for whole blocks are those found one by one.
+    #[test]
+    fn blocks_find_the_rows_of_each_document() {
+        // How many values each document has: stretches of none, one and some.
+        let mut seed = 7u64;
+        let mut random = |below: u64| {
+            seed = crate::aggs::value::mix(seed.wrapping_add(0x9e37_79b9_7f4a_7c15));
+            seed % below
+        };
+        let mut counts: Vec<u32> = Vec::new();
+        while counts.len() < 5000 {
+            let (most, length) = ([1, 2, 4][random(3) as usize], random(400));
+            let least = random(most);
+            counts.extend((0..length).map(|_| (least + random(most - least)) as u32));
+        }
+        let starts: Vec<u32> = std::iter::once(0)
+            .chain(counts.iter().scan(0, |sum, count| {
+                *sum += count;
+                Some(*sum)
+            }))
+            .collect();
+        let several = MultiValueIndex::for_test(&starts);
+        let with: Vec<u32> = (0..counts.len() as u32).filter(|doc| counts[*doc as usize] > 0).collect();
+        let upto_one = OptionalIndex::for_test(counts.len() as u32, &with);
+        for round in 0..400 {
+            let mut doc = random(counts.len() as u64 - 1) as u32;
+            let mut docs = Vec::new();
+            while docs.len() < 100 && (doc as usize) < counts.len() {
+                docs.push(doc);
+                doc += match round % 4 {
+                    // A run, one with repeated and left out documents, gaps.
+                    0 => 1,
+                    1 => random(3) as u32,
+                    _ => 1 + random(50) as u32,
+                };
+            }
+            let mut found = Fetched::default();
+            let at = |found: &Fetched| (0..found.rows.len()).map(|i| found.at(i) as u32).collect::<Vec<_>>();
+            found.find_all(&several, &docs);
+            let one_by_one = docs.iter().zip(0..).flat_map(|(doc, at)| {
+                (starts[*doc as usize]..starts[*doc as usize + 1]).map(move |row| (row, at))
+            });
+            let (rows, whose): (Vec<u32>, Vec<u32>) = one_by_one.unzip();
+            assert_eq!((&found.rows, at(&found)), (&rows, whose), "{docs:?}");
+            found.find(&upto_one, &docs);
+            let one_by_one =
+                docs.iter().zip(0..).filter_map(|(doc, at)| Some((upto_one.rank_if_exists(*doc)?, at)));
+            let (rows, whose): (Vec<u32>, Vec<u32>) = one_by_one.unzip();
+            assert_eq!((&found.rows, at(&found)), (&rows, whose), "{docs:?}");
+        }
+    }
+
+    #[test]
+    fn only_runs_are_runs() {
+        assert_eq!(run(&[4, 5, 6]), Some(4));
+        assert_eq!(run(&[4]), Some(4));
+        for other in [&[][..], &[1, 2, 2, 4], &[1, 1, 3], &[1, 3]] {
+            assert_eq!(run(other), None, "{other:?}");
+        }
     }
 }

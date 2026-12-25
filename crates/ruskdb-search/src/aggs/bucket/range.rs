@@ -112,7 +112,7 @@ impl Ranges {
         let one = |value: &Value| -> Result<Asked> {
             let range = Options::of(of.kind(), value)?;
             let end = |key: &'static str| -> Result<Option<Value>> {
-                match range.get(key) {
+                match range.get_nullable(key) {
                     Some(value @ (Value::Array(_) | Value::Object(_) | Value::Bool(_))) => {
                         let reason =
                             format!("[{}] {key} doesn't support values of type: {}", of.kind(), token(value));
@@ -151,6 +151,14 @@ impl Ranges {
     /// The ranges as numbers, in the order of the answer.
     fn resolve(&self, values: &Values, now: i128) -> Result<Vec<Range>> {
         let number = |value: &Value| -> Result<End> {
+            // Read like text, as in `epoch_second` it means something else.
+            let text = match value {
+                Value::Number(number) if self.of == Of::Dates => {
+                    number.as_f64().map(|number| Value::String((number as i64).to_string()))
+                }
+                _ => None,
+            };
+            let value = text.as_ref().unwrap_or(value);
             let number = match (&values.format, value) {
                 (Format::Date(date), Value::String(text)) => {
                     let nanos = date.format.date_math(text, now, date.zone.as_ref(), false);

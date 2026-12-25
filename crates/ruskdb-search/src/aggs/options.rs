@@ -12,6 +12,8 @@ pub(crate) struct Options<'a> {
     kind: &'a str,
     map: &'a Map<String, Value>,
     known: RefCell<Vec<&'static str>>,
+    /// Those that may be null, which is the same as leaving them out.
+    nullable: RefCell<Vec<&'static str>>,
     /// Whether someone else looks at all of it.
     all_known: Cell<bool>,
 }
@@ -79,7 +81,13 @@ pub(crate) fn closest<'n>(name: &str, known: impl Iterator<Item = &'n str>) -> O
 
 impl<'a> Options<'a> {
     pub fn new(kind: &'a str, map: &'a Map<String, Value>) -> Self {
-        Self { kind, map, known: RefCell::default(), all_known: Cell::new(false) }
+        Self {
+            kind,
+            map,
+            known: RefCell::default(),
+            nullable: RefCell::default(),
+            all_known: Cell::new(false),
+        }
     }
 
     /// The options in `value`, which has to be an object.
@@ -103,6 +111,12 @@ impl<'a> Options<'a> {
     pub fn get(&self, key: &'static str) -> Option<&'a Value> {
         self.known.borrow_mut().push(key);
         self.map.get(key).filter(|value| !value.is_null())
+    }
+
+    /// The same for what may be null.
+    pub fn get_nullable(&self, key: &'static str) -> Option<&'a Value> {
+        self.nullable.borrow_mut().push(key);
+        self.get(key)
     }
 
     pub fn has(&self, key: &'static str) -> bool {
@@ -230,7 +244,13 @@ impl<'a> Options<'a> {
         if self.all_known.get() {
             return Ok(());
         }
-        let known = self.known.into_inner();
+        let nullable = self.nullable.borrow();
+        for (key, value) in self.map {
+            if value.is_null() && !nullable.contains(&key.as_str()) {
+                return Err(self.wrong_type(key, value));
+            }
+        }
+        let known = self.known.borrow();
         let Some(unknown) = self.map.keys().find(|key| !known.contains(&key.as_str())) else {
             return Ok(());
         };

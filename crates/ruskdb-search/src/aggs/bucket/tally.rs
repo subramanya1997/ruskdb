@@ -7,13 +7,15 @@ use ruskdb_common::Result;
 use crate::aggs::block::{Block, Budget, Lease, NOWHERE, Subs};
 use crate::aggs::column::Fetched;
 use crate::aggs::partial::{Group, Partial};
-use crate::aggs::slots::Slots;
+use crate::aggs::slots::{Slots, visit};
 
 pub(crate) struct Tally {
     pub subs: Subs,
     slots: Slots,
     counts: Vec<u64>,
     numbers: Vec<u32>,
+    /// Values so far, if they are only counted.
+    seen: u64,
     lease: Lease,
 }
 
@@ -46,6 +48,7 @@ impl Tally {
             subs,
             counts: Vec::new(),
             numbers: Vec::new(),
+            seen: 0,
             lease: Lease::new(budget),
         }
     }
@@ -59,6 +62,12 @@ impl Tally {
         codes: Codes,
         code: impl Fn(u64) -> Option<u64> + Copy,
     ) -> Result<()> {
+        if self.subs.is_empty() && block.weights.is_none() && codes != Codes::Repeated {
+            self.seen += fetched.raws.len() as u64;
+            if self.count_only(block, fetched, code)? {
+                return Ok(());
+            }
+        }
         self.slots.assign(fetched, block.owners, block.buckets, code, &mut self.numbers)?;
         let numbers = &mut self.numbers;
         if codes == Codes::Repeated && !fetched.aligned {
@@ -68,13 +77,8 @@ impl Tally {
                 }
             }
         }
-        let count = self.slots.count() as usize;
-        if self.counts.len() < count {
-            // In steps, as there may be more with every block.
-            let room = (self.counts.len() * 2).clamp(count, count + (1 << 20));
-            self.counts.resize(room, 0);
-            self.lease.hold(8 * self.counts.capacity())?;
-        }
+        let count = self.slots.count();
+        make_room(&mut self.counts, count, &mut self.lease)?;
         let counts = &mut self.counts[..];
         match block.weights {
             None if codes == Codes::All => {
@@ -92,12 +96,60 @@ impl Tally {
             }
         }
         let at = (!fetched.aligned).then_some(&fetched.at[..]);
-        self.subs.pass(block, at, numbers, count as u32)
+        self.subs.pass(block, at, numbers, count)
+    }
+
+    /// Counts values without working out numbers first, if there are few
+    /// possible buckets or many values.
+    #[inline(always)]
+    fn count_only(
+        &mut self,
+        block: &Block<'_>,
+        fetched: &Fetched,
+        code: impl Fn(u64) -> Option<u64> + Copy,
+    ) -> Result<bool> {
+        let before = self.slots.spread(block.buckets, self.seen);
+        self.slots.prepare(block.buckets)?;
+        let Some(width) = self.slots.direct() else { return Ok(false) };
+        let number = |owner: u32, code: u64| (u64::from(owner) * width + code) as usize;
+        if let Some(before) = before {
+            let counts = std::mem::take(&mut self.counts);
+            make_room(&mut self.counts, self.slots.count(), &mut self.lease)?;
+            for ((owner, code), count) in before.into_iter().zip(counts) {
+                self.counts[number(owner, code)] = count;
+            }
+        }
+        make_room(&mut self.counts, self.slots.count(), &mut self.lease)?;
+        let counts = &mut self.counts[..];
+        visit(fetched, block.owners, |raw, owner| {
+            if let Some(code) = code(raw) {
+                counts[number(owner, code)] += 1;
+            }
+        });
+        Ok(true)
     }
 
     /// The buckets inside each of these, in no order.
     pub fn counted(&self, owners: &[u32]) -> Vec<Vec<Counted>> {
         let mut out = vec![Vec::new(); owners.len()];
+        self.each(owners, |place, bucket| out[place].push(bucket));
+        out
+    }
+
+    /// Calls `with` for each bucket inside of these, with the place of the
+    /// one it is in.
+    #[inline(always)]
+    pub fn each(&self, owners: &[u32], mut with: impl FnMut(usize, Counted)) {
+        if let Some(width) = self.slots.direct() {
+            for (place, &owner) in owners.iter().enumerate() {
+                let first = u64::from(owner) * width;
+                let own = self.counts.iter().skip(first as usize).take(width as usize);
+                for (code, &count) in (0..).zip(own).filter(|(_, count)| **count > 0) {
+                    with(place, Counted { code, number: (first + code) as u32, count });
+                }
+            }
+            return;
+        }
         let last = owners.iter().copied().max().map_or(0, |last| last as usize + 1);
         let mut places = vec![NOWHERE; last];
         for (place, owner) in owners.iter().enumerate() {
@@ -108,10 +160,9 @@ impl Tally {
             if let Some(&place) = places.get(owner as usize)
                 && place != NOWHERE
             {
-                out[place as usize].push(Counted { code, number: number as u32, count });
+                with(place as usize, Counted { code, number: number as u32, count });
             }
         }
-        out
     }
 
     /// Finishes what is inside these buckets.
@@ -122,4 +173,14 @@ impl Tally {
             |bucket: &Counted| Group { count: bucket.count, subs: subs.next().unwrap_or_default() };
         Ok(wanted.iter().map(|buckets| buckets.iter().map(&mut group).collect()).collect())
     }
+}
+
+fn make_room(counts: &mut Vec<u64>, count: u32, lease: &mut Lease) -> Result<()> {
+    let count = count as usize;
+    if counts.len() >= count {
+        return Ok(());
+    }
+    // In steps, as there may be more with every block.
+    counts.resize((counts.len() * 2).clamp(count, count + (1 << 20)), 0);
+    lease.hold(8 * counts.capacity())
 }

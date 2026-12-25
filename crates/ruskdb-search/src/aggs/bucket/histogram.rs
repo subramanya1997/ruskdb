@@ -54,7 +54,8 @@ pub(crate) struct Limits {
 impl Asked {
     fn parse(key: &'static str, options: &Options<'_>) -> Result<Self> {
         let Some(limits) = options.object(key)? else { return Ok(Self::default()) };
-        let asked = Self { min: limits.get("min").cloned(), max: limits.get("max").cloned() };
+        let asked =
+            Self { min: limits.get_nullable("min").cloned(), max: limits.get_nullable("max").cloned() };
         limits.done().map_err(|e| options.failed(key, e))?;
         Ok(asked)
     }

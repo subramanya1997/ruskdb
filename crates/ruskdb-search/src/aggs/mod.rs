@@ -36,8 +36,10 @@ pub(crate) use partial::Partial;
 pub(crate) use source::Binding;
 
 use answer::Finishing;
+use options::refused;
 use source::Shape;
 use tree::Level;
+use value::Held;
 
 /// The aggregations of a search.
 pub(crate) struct Request {
@@ -106,6 +108,24 @@ impl Request {
 
     /// The answers. `bound` are all indexes that were searched.
     pub fn finish(&self, parts: Vec<Partial>, bound: &[&Bound]) -> Result<Answers> {
+        // Words, addresses and numbers cannot be told in one answer.
+        let mut mixed = None;
+        self.level.each(&mut |agg| {
+            let held = bound.iter().filter_map(|bound| bound.shapes[agg.number].held);
+            let mut sorts = held.map(|held| match held {
+                Held::Word => 0,
+                Held::Address => 1,
+                _ => 2,
+            });
+            if sorts.next().is_some_and(|first| sorts.any(|other| other != first)) {
+                mixed = Some(&agg.name);
+            }
+        });
+        if let Some(name) = mixed {
+            return Err(refused(format!(
+                "The field of aggregation [{name}] has types in the indexes that do not go together"
+            )));
+        }
         let shape = |number: usize| {
             let known = bound.iter().map(|bound| &bound.shapes[number]);
             let mut mapped = known.clone().filter(|shape| shape.held.is_some());

@@ -30,8 +30,6 @@ pub(crate) struct Binding<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Accepts {
     Numbers,
-    /// Numbers, but neither dates nor booleans.
-    PlainNumbers,
     Dates,
     Words,
     Addresses,
@@ -143,6 +141,22 @@ impl Source {
         let zone = self.zone.as_deref().map(time_zone).transpose()?;
         let name = self.field.as_deref().unwrap_or_default();
         let mapper = binding.builder.mapper();
+        match name {
+            // The same for every document.
+            "_index" if matches!(accepts, Accepts::Anything | Accepts::Words) => {
+                let filler = Some(Filler::Text(binding.index.to_owned()));
+                let (stored, held, format) = (Held::Word, Held::Word, Format::Plain);
+                return Ok(Values { column: None, kind: None, stored, held, filler, format });
+            }
+            "_id" => return Err(refused("Fielddata access on the _id field is disallowed")),
+            "_routing" | "_source" => {
+                return Err(refused(format!(
+                    "Fielddata is not supported on field [{name}] of type [{name}]"
+                )));
+            }
+            "_seq_no" | "_version" => return Err(not_yet(format!("[{name}] in an aggregation"))),
+            _ => {}
+        }
         let Some((_, field_type)) = mapper.field(name) else {
             return self.bind_unmapped(accepts, zone);
         };
@@ -163,7 +177,6 @@ impl Source {
         };
         let taken = match accepts {
             Accepts::Numbers => held.is_number() || held.is_date() || held == Held::Boolean,
-            Accepts::PlainNumbers => held.is_number(),
             Accepts::Dates => held.is_number() || held.is_date() || held == Held::Boolean,
             Accepts::Words => held == Held::Word,
             Accepts::Addresses => held == Held::Address,
@@ -203,7 +216,7 @@ impl Source {
             (Some("boolean"), _) => Held::Boolean,
             (Some("ip"), _) | (None, Accepts::Addresses) => Held::Address,
             (Some("long" | "integer" | "short" | "byte" | "number" | "numeric"), _) => Held::Long,
-            (Some("double" | "float"), _) | (None, Accepts::Numbers | Accepts::PlainNumbers) => Held::Double,
+            (Some("double" | "float"), _) | (None, Accepts::Numbers) => Held::Double,
             _ => Held::Word,
         };
         let format = match (held, &self.format) {

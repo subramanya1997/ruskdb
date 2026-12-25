@@ -65,10 +65,6 @@ impl Allowed {
             }
         }
     }
-
-    pub fn is_all(&self) -> bool {
-        matches!(self, Allowed::All)
-    }
 }
 
 /// The hash Elasticsearch divides numbers into parts with.

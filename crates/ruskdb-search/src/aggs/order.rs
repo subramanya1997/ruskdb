@@ -140,10 +140,6 @@ impl Order {
         Ok(Self(order))
     }
 
-    pub fn by_count() -> Self {
-        Self(vec![(By::Count, true)])
-    }
-
     pub fn targets(&self) -> impl Iterator<Item = &Target> {
         self.0.iter().filter_map(|(by, _)| if let By::Sub(target) = by { Some(target) } else { None })
     }

@@ -45,7 +45,7 @@ impl Formula {
         if text.len() > MAX_LENGTH {
             return Err(reader.unknown());
         }
-        if reader.takes("return ") {}
+        reader.takes("return ");
         let formula = reader.sum(0)?;
         reader.takes(";");
         match reader.rest.trim().is_empty() {

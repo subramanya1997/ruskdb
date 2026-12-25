@@ -163,15 +163,6 @@ impl Key {
             Key::Many(keys) => keys.iter().map(Key::to_json).collect(),
         }
     }
-
-    /// Bytes this takes besides itself.
-    pub fn heap(&self) -> usize {
-        match self {
-            Key::Text(text) => text.len(),
-            Key::Many(keys) => keys.iter().map(|key| size_of::<Key>() + key.heap()).sum(),
-            _ => 0,
-        }
-    }
 }
 
 /// A number as JSON. What JSON has no number for is written as text.
@@ -232,19 +223,6 @@ impl Format {
             (Format::Unsigned, Key::Unsigned(_)) => None,
             _ => self.number(key.number()?),
         }
-    }
-
-    /// A key where only one form of it is shown: as text, if there is a
-    /// format, or as it is.
-    pub fn shown(&self, key: &Key) -> Value {
-        match (self, key) {
-            (Format::Boolean, Key::Long(n)) => (*n != 0).into(),
-            _ => self.key(key).map_or_else(|| key.to_json(), Value::String),
-        }
-    }
-
-    pub fn is_plain(&self) -> bool {
-        matches!(self, Format::Plain)
     }
 }
 

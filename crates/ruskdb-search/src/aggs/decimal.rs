@@ -112,10 +112,6 @@ impl Decimal {
         })
     }
 
-    pub fn pattern(&self) -> &str {
-        &self.pattern
-    }
-
     pub fn write(&self, number: f64) -> String {
         if number.is_nan() {
             return "NaN".into();

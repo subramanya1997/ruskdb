@@ -99,9 +99,10 @@ impl Matrix {
         let size = values.len();
         for i in 0..size {
             let away = values[i] - self.fields[i][0];
-            for j in 0..i {
-                // The mean of `j` has moved already, that of `i` not yet.
-                self.products[i * size + j] += away * (values[j] - self.fields[j][0]);
+            // The means of those before have moved already, that of `i` not yet.
+            let before = values.iter().zip(&self.fields).take(i);
+            for (product, (value, field)) in self.products[i * size..].iter_mut().zip(before) {
+                *product += away * (value - field[0]);
             }
             let [mean, m2, m3, m4] = &mut self.fields[i];
             let step = away / n;

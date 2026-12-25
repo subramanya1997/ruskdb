@@ -190,10 +190,6 @@ impl Subs {
         });
     }
 
-    pub fn is_deferred(&self) -> bool {
-        self.later.is_some()
-    }
-
     /// Hands a block to every collector as it is.
     pub fn collect(&mut self, block: &Block<'_>) -> Result<()> {
         if let Some(later) = &mut self.later {

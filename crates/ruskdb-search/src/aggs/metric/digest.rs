@@ -10,7 +10,7 @@ const EXACT: f64 = 20.0;
 const MOST_EXACT: f64 = 1_000_000.0;
 
 /// Numbers gathered before they are worked in.
-const BUFFER: usize = 4096;
+const BUFFER: usize = 8192;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct Digest {
@@ -89,11 +89,20 @@ impl Digest {
         while a < self.means.len() || b < other.means.len() {
             let first = b == other.means.len() || (a < self.means.len() && self.means[a] <= other.means[b]);
             let (from, at) = if first { (&*self, &mut a) } else { (other, &mut b) };
-            means.push(from.means[*at]);
-            if !exact {
-                weights.push(from.weight(*at));
-            }
+            let (mean, weight) = (from.means[*at], if exact { 1.0 } else { from.weight(*at) });
             *at += 1;
+            if exact {
+                means.push(mean);
+                continue;
+            }
+            // Many numbers may be the same.
+            match weights.last_mut() {
+                Some(held) if means.last() == Some(&mean) => *held += weight,
+                _ => {
+                    means.push(mean);
+                    weights.push(weight);
+                }
+            }
         }
         (self.means, self.weights) = (means, weights);
         let compression = self.compression.max(20.0);

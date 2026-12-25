@@ -11,6 +11,8 @@ use super::value::mix;
 const DIRECT: u64 = 1 << 14;
 /// The same if something is kept inside of buckets.
 const DIRECT_WITH_SUBS: u64 = 1 << 11;
+/// The same once there have been as many values.
+const SPREAD: u64 = 1 << 20;
 /// Possible buckets up to which each has a place in a list.
 const LISTED: u64 = 1 << 22;
 
@@ -55,8 +57,29 @@ impl Slots {
         }
     }
 
-    /// Prepares for a parent with this many buckets.
-    fn prepare(&mut self, buckets: u32) -> Result<()> {
+    /// The width, if the number of a bucket is that of the parent's times
+    /// the width plus the code, whether or not any document is in it.
+    #[inline]
+    pub fn direct(&self) -> Option<u64> {
+        matches!(self.how, How::Direct).then_some(self.width)
+    }
+
+    /// Changes over to [`direct`](Self::direct) numbers if `seen` values are
+    /// enough for that. Returns what the numbers up to now stood for.
+    pub fn spread(&mut self, buckets: u32, seen: u64) -> Option<Vec<(u32, u64)>> {
+        let possible = u64::from(buckets).saturating_mul(self.width);
+        if matches!(self.how, How::Direct) || possible > SPREAD.min(seen) {
+            return None;
+        }
+        self.how = How::Direct;
+        self.direct = possible;
+        self.count = possible as u32;
+        Some(std::mem::take(&mut self.known))
+    }
+
+    /// Prepares for a parent with this many buckets, as
+    /// [`assign`](Self::assign) does by itself.
+    pub fn prepare(&mut self, buckets: u32) -> Result<()> {
         let possible = u64::from(buckets).saturating_mul(self.width);
         match &mut self.how {
             How::Direct if possible <= self.direct => {
@@ -198,6 +221,7 @@ fn each(
 ) {
     let mut one = |raw: u64, owner: u32| code(raw).map_or(NOWHERE, |code| number(owner, code));
     let raws = &fetched.raws;
+    // Pushing one by one would check for room each time.
     match owners {
         Owners::All(owner) => out.extend(raws.iter().map(|&raw| one(raw, owner))),
         Owners::Each(owners) if fetched.aligned => {
@@ -205,6 +229,21 @@ fn each(
         }
         Owners::Each(owners) => {
             out.extend(raws.iter().zip(&fetched.at).map(|(&raw, &at)| one(raw, owners[at as usize])));
+        }
+    }
+}
+
+/// Calls `with` for each value and the bucket of the parent it is in.
+#[inline(always)]
+pub(crate) fn visit(fetched: &Fetched, owners: Owners<'_>, mut with: impl FnMut(u64, u32)) {
+    let raws = &fetched.raws;
+    match owners {
+        Owners::All(owner) => raws.iter().for_each(|&raw| with(raw, owner)),
+        Owners::Each(owners) if fetched.aligned => {
+            raws.iter().zip(owners).for_each(|(&raw, &owner)| with(raw, owner));
+        }
+        Owners::Each(owners) => {
+            raws.iter().zip(&fetched.at).for_each(|(&raw, &at)| with(raw, owners[at as usize]));
         }
     }
 }
