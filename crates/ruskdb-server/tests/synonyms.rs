@@ -472,8 +472,8 @@ async fn words_may_be_counted_with_what_may_change() {
     api.ok("PUT", "/a/_mapping", json!({ "properties": { "m": counted } })).await;
     api.ok("PUT", "/a/_doc/1?refresh=true", json!({ "t": "a red car", "m": "bike" })).await;
     let answer = api.ok("POST", "/a/_search", json!({ "docvalue_fields": ["t.n", "m"] })).await;
-    // The other name of the car counts too.
-    assert_eq!(answer["hits"]["hits"][0]["fields"], json!({ "t.n": [4], "m": [1] }));
+    // The other name of the car stands in the same place, and places count.
+    assert_eq!(answer["hits"]["hits"][0]["fields"], json!({ "t.n": [3], "m": [1] }));
 }
 
 #[tokio::test]
