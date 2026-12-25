@@ -26,7 +26,7 @@ pub(super) async fn search(
 ) -> ApiResult<Response> {
     // The same request against the same versions of the same indexes has
     // the same answer.
-    let key = match &node.results {
+    let mut key = match &node.results {
         Some(_) => Some((index.clone(), node.search.versions(&index).await?, body.clone())),
         None => None,
     };
@@ -35,7 +35,11 @@ pub(super) async fn search(
     {
         return Ok(json_bytes(found, "hit"));
     }
-    let request = SearchRequest::from_json(&json_body(&body)?)?;
+    let parsed = json_body(&body)?;
+    if ruskdb_search::changes_with_time(&parsed) {
+        key = None;
+    }
+    let request = SearchRequest::from_json(&parsed)?;
     let before = node.storage.stats();
     let response = node.search.search(&index, &request).await?;
     let after = node.storage.stats();

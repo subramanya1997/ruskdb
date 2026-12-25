@@ -4,9 +4,8 @@ use std::collections::BTreeMap;
 
 use regex::Regex;
 use ruskdb_common::{Dynamic, FieldMapping, Kind, Mapping, Problem, Result, mapping_error};
+use ruskdb_dates::DateFormat;
 use serde_json::{Map, Value, json};
-
-use crate::dates::DateFormat;
 
 /// Strings in one of these formats are dates, unless the mapping says
 /// otherwise.
@@ -106,8 +105,8 @@ fn fill_in(value: &Value, name: &str, kind: &str) -> Value {
 impl Inference {
     pub fn new(mapping: &Mapping) -> Result<Self> {
         let formats = |value: &Value| {
-            let formats = strings(value).into_iter().map(|f| DateFormat::parse(&f).map_err(mapping_error));
-            formats.collect::<Result<Vec<_>>>()
+            let format = |f: String| DateFormat::parse_pattern(&f).map_err(|e| mapping_error(e.to_string()));
+            strings(value).into_iter().map(format).collect::<Result<Vec<_>>>()
         };
         let templates = mapping.options.get("dynamic_templates").and_then(Value::as_array);
         let rules = templates.into_iter().flatten().filter_map(Value::as_object).flatten();
@@ -212,10 +211,10 @@ impl Inference {
         }
         if self.date_detection
             && !double
-            && let Some(format) = self.dates.iter().find(|format| format.read(value).is_some())
+            && let Some(format) = self.dates.iter().find(|format| format.parse(text, None).is_ok())
         {
             let date = FieldMapping::new(Kind::Date);
-            return match format.to_string().as_str() {
+            return match format.pattern() {
                 "strict_date_optional_time" => ("date", date),
                 other => ("date", date.with("format", other)),
             };

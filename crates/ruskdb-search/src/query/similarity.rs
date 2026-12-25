@@ -1,0 +1,232 @@
+//! The statistics behind a score, counted the way Lucene counts them.
+//!
+//! Tantivy weighs a word by how many of all documents hold it. Lucene looks
+//! only at the documents that have the field at all, and gives fields that
+//! keep no lengths (keywords) no length to weigh. Indexes of the current
+//! format know both without reading more, and score like Lucene; older ones
+//! keep tantivy's numbers.
+
+use std::sync::{Arc, LazyLock};
+
+use tantivy::columnar::ColumnIndex;
+use tantivy::columnar::column_index::MultiValueIndex;
+use tantivy::fieldnorm::FieldNormReader;
+use tantivy::index::SegmentId;
+use tantivy::query::{Bm25StatisticsProvider, EnableScoring, Explanation, Query, Weight};
+use tantivy::schema::Field;
+use tantivy::{Score, Searcher, SegmentReader, Term};
+
+const K1: Score = 1.2;
+const B: Score = 0.75;
+
+/// Documents with a value in a field that has a column, by segment.
+static WITH_VALUE: LazyLock<moka::sync::Cache<(SegmentId, Field), u64>> =
+    LazyLock::new(|| moka::sync::Cache::builder().max_capacity(1_000_000).build());
+
+/// The numbers for one field.
+pub(crate) struct FieldStats<'a> {
+    inner: &'a dyn Bm25StatisticsProvider,
+    field: Field,
+    docs: u64,
+    tokens: u64,
+}
+
+impl<'a> FieldStats<'a> {
+    pub fn new(
+        searcher: &Searcher,
+        inner: &'a dyn Bm25StatisticsProvider,
+        field: Field,
+    ) -> tantivy::Result<Self> {
+        let schema = searcher.schema();
+        let entry = schema.get_field_entry(field);
+        let docs = match schema.get_field("_field_names") {
+            Err(_) => None,
+            Ok(_) if entry.is_fast() => {
+                let segments = searcher.segment_readers().iter();
+                Some(segments.map(|s| with_value(s, field, entry.name())).sum::<tantivy::Result<u64>>()?)
+            }
+            // Fields without a column are listed by name.
+            Ok(names) => Some(inner.doc_freq(&Term::from_field_text(names, entry.name()))?),
+        };
+        let tokens = match docs {
+            // Without lengths every document is of average length.
+            Some(docs) if !entry.has_fieldnorms() => docs,
+            _ => inner.total_num_tokens(field)?,
+        };
+        let docs = match docs {
+            Some(docs) => docs,
+            None => inner.total_num_docs()?,
+        };
+        Ok(Self { inner, field, docs, tokens })
+    }
+
+    pub fn docs(&self) -> u64 {
+        self.docs
+    }
+}
+
+fn with_value(segment: &SegmentReader, field: Field, name: &str) -> tantivy::Result<u64> {
+    let key = (segment.segment_id(), field);
+    if let Some(known) = WITH_VALUE.get(&key) {
+        return Ok(known);
+    }
+    let docs = u64::from(segment.max_doc());
+    let index = match segment.fast_fields().dynamic_column_handles(name)?.first() {
+        Some(column) => column.open()?.into_column_index(),
+        None => ColumnIndex::Empty { num_docs: segment.max_doc() },
+    };
+    let count = match index {
+        ColumnIndex::Empty { .. } => 0,
+        ColumnIndex::Full => docs,
+        ColumnIndex::Optional(optional) => u64::from(optional.num_non_nulls()),
+        ColumnIndex::Multivalued(MultiValueIndex::MultiValueIndexV2(values)) => {
+            u64::from(values.optional_index.num_non_nulls())
+        }
+        ColumnIndex::Multivalued(values) => values.iter_non_null_docs().count() as u64,
+    };
+    WITH_VALUE.insert(key, count);
+    Ok(count)
+}
+
+impl Bm25StatisticsProvider for FieldStats<'_> {
+    fn total_num_tokens(&self, field: Field) -> tantivy::Result<u64> {
+        if field == self.field { Ok(self.tokens) } else { self.inner.total_num_tokens(field) }
+    }
+
+    fn total_num_docs(&self) -> tantivy::Result<u64> {
+        Ok(self.docs)
+    }
+
+    fn doc_freq(&self, term: &Term) -> tantivy::Result<u64> {
+        Ok(self.inner.doc_freq(term)?.min(self.docs))
+    }
+}
+
+/// Runs `with` with the statistics of `field` in place of those of the
+/// whole index.
+pub(crate) fn with_field_stats<T>(
+    scoring: EnableScoring<'_>,
+    field: Field,
+    with: impl FnOnce(EnableScoring<'_>) -> tantivy::Result<T>,
+) -> tantivy::Result<T> {
+    match scoring {
+        EnableScoring::Enabled { searcher, statistics_provider } => {
+            let stats = FieldStats::new(searcher, statistics_provider, field)?;
+            with(EnableScoring::Enabled { searcher, statistics_provider: &stats })
+        }
+        disabled => with(disabled),
+    }
+}
+
+/// One of tantivy's queries on one field, scored with the numbers of that
+/// field.
+#[derive(Debug, Clone)]
+pub(crate) struct FieldQuery {
+    field: Field,
+    inner: Arc<dyn Query>,
+}
+
+impl FieldQuery {
+    pub fn boxed(field: Field, inner: Box<dyn Query>) -> Box<dyn Query> {
+        Box::new(Self { field, inner: inner.into() })
+    }
+}
+
+impl Query for FieldQuery {
+    fn weight(&self, scoring: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
+        with_field_stats(scoring, self.field, |scoring| self.inner.weight(scoring))
+    }
+
+    fn query_terms<'a>(&'a self, visitor: &mut dyn FnMut(&'a Term, bool)) {
+        self.inner.query_terms(visitor);
+    }
+}
+
+/// BM25 for how often something occurs when that need not be a whole
+/// number: a loose phrase counts for less the looser it is.
+#[derive(Clone)]
+pub(crate) struct Similarity {
+    weight: Score,
+    idf: Score,
+    /// What a document's length does, by its code.
+    lengths: Arc<[Score; 256]>,
+    average: Score,
+}
+
+impl Similarity {
+    /// For terms that are looked for together.
+    pub fn for_terms(stats: &FieldStats<'_>, terms: &[Term]) -> tantivy::Result<Self> {
+        let mut total = 0.0;
+        for term in terms {
+            match stats.doc_freq(term)? {
+                0 => {}
+                doc_freq => total += idf(doc_freq, stats.docs),
+            }
+        }
+        Ok(Self::new(total, stats.tokens as Score / stats.docs.max(1) as Score))
+    }
+
+    pub fn new(idf: Score, average: Score) -> Self {
+        let mut lengths = [K1; 256];
+        if average > 0.0 {
+            for (code, length) in lengths.iter_mut().enumerate() {
+                *length =
+                    K1 * (1.0 - B + B * FieldNormReader::id_to_fieldnorm(code as u8) as Score / average);
+            }
+        }
+        Self { weight: idf * (1.0 + K1), idf, lengths: Arc::new(lengths), average }
+    }
+
+    #[inline]
+    pub fn score(&self, length: u8, frequency: Score) -> Score {
+        self.weight - self.weight / (1.0 + frequency / self.lengths[usize::from(length)])
+    }
+
+    pub fn explain(&self, length: u8, frequency: Score) -> Explanation {
+        let score = self.score(length, frequency);
+        let mut out = Explanation::new("score, computed as (k1 + 1) * idf * tf from:", score);
+        out.add_const("k1 + 1", 1.0 + K1);
+        out.add_const("idf, the sum over all terms", self.idf);
+        let tf = frequency / (frequency + self.lengths[usize::from(length)]);
+        let mut frequencies =
+            Explanation::new("tf, computed as freq / (freq + k1 * (1 - b + b * dl / avgdl)) from:", tf);
+        frequencies.add_const("freq, how often it occurs, less for loose matches", frequency);
+        frequencies.add_const("k1, term saturation parameter", K1);
+        frequencies.add_const("b, length normalization parameter", B);
+        frequencies.add_const("dl, length of field", FieldNormReader::id_to_fieldnorm(length) as Score);
+        frequencies.add_const("avgdl, average length of field", self.average);
+        out.add_detail(frequencies);
+        out
+    }
+}
+
+pub(crate) fn idf(doc_freq: u64, docs: u64) -> Score {
+    let (held, docs) = (doc_freq as f64, docs.max(doc_freq) as f64);
+    (1.0 + (docs - held + 0.5) / (held + 0.5)).ln() as Score
+}
+
+/// The lengths of the documents of a segment in a field, all the same if
+/// the field keeps none.
+pub(crate) fn lengths(segment: &SegmentReader, field: Field) -> tantivy::Result<FieldNormReader> {
+    let kept = segment.fieldnorms_readers().get_field(field)?;
+    Ok(kept.unwrap_or_else(|| FieldNormReader::constant(segment.max_doc(), 1)))
+}
+
+#[cfg(test)]
+mod tests {
+    use tantivy::query::Bm25Weight;
+
+    use super::*;
+
+    #[test]
+    fn whole_frequencies_score_as_in_tantivy() {
+        for (held, docs, average) in [(1, 3, 2.5), (40, 1000, 12.0), (999, 1000, 300.0)] {
+            let ours = Similarity::new(idf(held, docs), average);
+            let theirs = Bm25Weight::for_one_term(held, docs, average);
+            for (length, frequency) in [(1, 1), (30, 2), (100, 9)] {
+                let (ours, theirs) = (ours.score(length, frequency as f32), theirs.score(length, frequency));
+                assert!((ours - theirs).abs() <= 1e-4 * theirs, "{ours} {theirs}");
+            }
+        }
+    }
+}

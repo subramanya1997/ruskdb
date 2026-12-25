@@ -1,7 +1,7 @@
 //! Document mapping: JSON values to typed tantivy fields.
 
 use ruskdb_common::{CURRENT_FORMAT, Error, FieldType, IndexConfig, Mapping};
-use ruskdb_split::{DocMapper, ID_FIELD, SOURCE_FIELD, parse_date_micros};
+use ruskdb_split::{DocMapper, ID_FIELD, SOURCE_FIELD};
 use ruskdb_testkit::{index_config, logs_config};
 use serde_json::{Value, json};
 use tantivy::schema::{OwnedValue, Value as _};
@@ -210,24 +210,11 @@ fn a_grown_mapping_only_adds_to_the_schema() {
 }
 
 #[test]
-fn date_formats() {
-    assert_eq!(parse_date_micros(&json!(1_767_225_600_000i64)), Some(1_767_225_600_000_000));
-    assert_eq!(parse_date_micros(&json!("1767225600000")), Some(1_767_225_600_000_000));
-    assert_eq!(parse_date_micros(&json!("2026-01-01T00:00:00Z")), Some(1_767_225_600_000_000));
-    assert_eq!(parse_date_micros(&json!("2026-01-01T05:30:00+05:30")), Some(1_767_225_600_000_000));
-    assert_eq!(parse_date_micros(&json!("1969-12-31T23:59:59Z")), Some(-1_000_000));
-    assert_eq!(parse_date_micros(&json!("2026-01-01")), Some(1_767_225_600_000_000));
-    assert_eq!(parse_date_micros(&json!("soon")), None);
-    assert_eq!(parse_date_micros(&json!(true)), None);
-    assert_eq!(parse_date_micros(&json!(i64::MAX)), None, "overflow must not wrap");
-}
-
-#[test]
 fn timestamp_comes_only_from_the_configured_field() {
     let config = index_config("i", &[("a", FieldType::Date), ("b", FieldType::Date)], Some("b"));
     let mapper = DocMapper::new(&config).unwrap();
-    let (_, ts) = build(&mapper, json!({ "a": 1000, "b": 2000 })).unwrap();
-    assert_eq!(ts, Some(2_000_000));
-    let (_, ts) = build(&mapper, json!({ "a": 1000 })).unwrap();
+    let (_, ts) = build(&mapper, json!({ "a": 10_000, "b": 20_000 })).unwrap();
+    assert_eq!(ts, Some(20_000_000));
+    let (_, ts) = build(&mapper, json!({ "a": 10_000 })).unwrap();
     assert_eq!(ts, None);
 }

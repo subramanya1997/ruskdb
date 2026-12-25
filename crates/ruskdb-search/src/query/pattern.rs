@@ -1,0 +1,148 @@
+//! Queries for all words that match a pattern.
+
+use std::sync::Arc;
+
+use ruskdb_common::Result;
+use tantivy::query::{AutomatonWeight, BooleanQuery, BoostQuery, EmptyQuery, EnableScoring, Query, Weight};
+use tantivy::schema::{Field, IndexRecordOption};
+use tantivy::{Searcher, TantivyError, Term};
+
+use super::MAX_CLAUSES;
+use super::automaton::Matcher;
+use super::constant::ConstantQuery;
+use super::options::failed_to_create;
+use crate::fuzzy::Blended;
+use crate::term::CachedTermQuery;
+
+/// The `rewrite` option: what the words found contribute to the score.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Rewrite {
+    /// All matches score the same.
+    Constant,
+    /// The same, but too many words are an error.
+    ConstantFew,
+    /// Every word scores as if it had been asked for.
+    Scored,
+    /// So for the first words only.
+    Top(usize),
+    /// The first words score the same, each.
+    TopConstant(usize),
+    /// The first words score as if they were equally common.
+    TopBlended(usize),
+}
+
+impl Rewrite {
+    pub fn parse(text: Option<String>) -> Result<Option<Self>> {
+        let Some(text) = text else { return Ok(None) };
+        let top = |prefix: &str| text.strip_prefix(prefix).and_then(|n| n.parse::<usize>().ok());
+        let found = match text.as_str() {
+            "constant_score" | "constant_score_blended" => Some(Self::Constant),
+            "constant_score_boolean" => Some(Self::ConstantFew),
+            "scoring_boolean" => Some(Self::Scored),
+            _ => (top("top_terms_blended_freqs_").map(Self::TopBlended))
+                .or_else(|| top("top_terms_boost_").map(Self::TopConstant))
+                .or_else(|| top("top_terms_").map(Self::Top)),
+        };
+        match found {
+            Some(rewrite) => Ok(Some(rewrite)),
+            None => Err(failed_to_create(format!("Failed to parse rewrite_method [{text}]"))),
+        }
+    }
+
+    /// How many words count.
+    pub fn limit(self) -> usize {
+        match self {
+            Self::Top(n) | Self::TopConstant(n) | Self::TopBlended(n) => n.min(MAX_CLAUSES),
+            _ => MAX_CLAUSES,
+        }
+    }
+}
+
+/// Documents with a word that `matcher` accepts.
+#[derive(Debug, Clone)]
+pub(crate) struct PatternQuery {
+    field: Field,
+    matcher: Arc<Matcher>,
+    rewrite: Rewrite,
+}
+
+impl PatternQuery {
+    pub fn boxed(field: Field, matcher: Matcher, rewrite: Rewrite) -> Box<dyn Query> {
+        let query = Box::new(Self { field, matcher: Arc::new(matcher), rewrite });
+        if rewrite == Rewrite::Constant { ConstantQuery::boxed(query, 1.0) } else { query }
+    }
+
+    fn some(&self, searcher: &Searcher) -> tantivy::Result<Box<dyn Query>> {
+        let words = words(searcher, self.field, &self.matcher, self.rewrite.limit() + 1)?;
+        combined(words, self.rewrite)
+    }
+}
+
+/// The words of a field that match, in order and with the documents that
+/// hold them, no more than `limit`.
+pub(crate) fn words(
+    searcher: &Searcher,
+    field: Field,
+    matcher: &Matcher,
+    limit: usize,
+) -> tantivy::Result<Vec<(Term, u64)>> {
+    let mut found: std::collections::BTreeMap<Vec<u8>, u64> = Default::default();
+    for segment in searcher.segment_readers() {
+        let inverted = segment.inverted_index(field)?;
+        let mut stream = inverted.terms().search(matcher).into_stream()?;
+        let mut taken = 0;
+        while taken < limit && stream.advance() {
+            *found.entry(stream.key().to_vec()).or_default() += u64::from(stream.value().doc_freq);
+            taken += 1;
+        }
+    }
+    let term = |(word, held): (Vec<u8>, u64)| {
+        Some((Term::from_field_text(field, std::str::from_utf8(&word).ok()?), held))
+    };
+    Ok(found.into_iter().take(limit).filter_map(term).collect())
+}
+
+/// One query for all of some words.
+fn combined(mut words: Vec<(Term, u64)>, rewrite: Rewrite) -> tantivy::Result<Box<dyn Query>> {
+    if words.len() > rewrite.limit() {
+        if matches!(rewrite, Rewrite::ConstantFew | Rewrite::Scored) {
+            return Err(TantivyError::InvalidArgument(format!("maxClauseCount is set to {MAX_CLAUSES}")));
+        }
+        words.truncate(rewrite.limit());
+    }
+    let most_common = words.iter().map(|(_, held)| *held).max().unwrap_or(0);
+    let each = words.into_iter().map(|(term, _)| {
+        let word = CachedTermQuery::boxed(term.clone(), IndexRecordOption::WithFreqs);
+        match rewrite {
+            Rewrite::TopConstant(_) => ConstantQuery::boxed(word, 1.0),
+            Rewrite::TopBlended(_) => Blended::boxed(term.field(), word, most_common),
+            _ => word,
+        }
+    });
+    let each: Vec<Box<dyn Query>> = each.collect();
+    let any: Box<dyn Query> =
+        if each.is_empty() { Box::new(EmptyQuery) } else { Box::new(BooleanQuery::union(each)) };
+    Ok(if rewrite == Rewrite::ConstantFew { ConstantQuery::boxed(any, 1.0) } else { any })
+}
+
+impl Query for PatternQuery {
+    fn weight(&self, scoring: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
+        let all = || Box::new(AutomatonWeight::<Matcher>::new(self.field, self.matcher.clone()));
+        match (self.rewrite, scoring.searcher()) {
+            (Rewrite::Constant, _) | (_, None) => Ok(all()),
+            // Which words count matters even if their scores do not.
+            (_, Some(searcher)) => self.some(searcher)?.weight(scoring),
+        }
+    }
+}
+
+/// `query` with its scores multiplied.
+pub(crate) fn boosted(query: Box<dyn Query>, boost: f32) -> Box<dyn Query> {
+    if boost == 1.0 || query.is::<EmptyQuery>() {
+        return query;
+    }
+    match query.downcast_ref::<ConstantQuery>() {
+        Some(constant) => constant.boosted(boost),
+        None => Box::new(BoostQuery::new(query, boost)),
+    }
+}

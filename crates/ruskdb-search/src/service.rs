@@ -267,7 +267,7 @@ impl SearchService {
         {
             return Ok(ctx.clone());
         }
-        let builder = QueryBuilder::new(DocMapper::new(&manifest.config)?);
+        let builder = QueryBuilder::for_index(&manifest.config)?;
         let ctx = Arc::new(QueryContext { config: manifest.config.clone(), builder });
         self.inner.contexts.lock().insert(name.clone(), ctx.clone());
         Ok(ctx)
@@ -560,16 +560,19 @@ impl SearchService {
 
         // Validate everything before touching a split, so a bad request
         // fails the same way on an empty index as on a full one.
-        let query = match &request.query {
+        let now = crate::query::now();
+        let built = match &request.query {
             Some(dsl) if crate::limits::takes_a_while(dsl) => {
                 // Among themselves they queue; other searches go ahead.
                 let _turn = inner.slow_builds.acquire().await.map_err(Error::internal)?;
                 let (ctx, dsl) = (ctx.clone(), dsl.clone());
-                tokio::task::spawn_blocking(move || ctx.builder.build(&dsl)).await.map_err(join_err)??
+                let built = tokio::task::spawn_blocking(move || ctx.builder.build_at(&dsl, now));
+                built.await.map_err(join_err)?
             }
-            Some(dsl) => ctx.builder.build(dsl)?,
-            None => Box::new(tantivy::query::AllQuery),
+            Some(dsl) => ctx.builder.build_at(dsl, now),
+            None => Ok(crate::query::Built::everything()),
         };
+        let query = built.map_err(|error| crate::query::in_search(error, index, &manifest.uuid))?.query;
         let ranking = match &request.sort {
             None => Ranking::Score,
             Some(sort) => {
@@ -615,12 +618,7 @@ impl SearchService {
         }
 
         let bounds = match (&request.query, &ctx.config.timestamp_field) {
-            // Bounds in a format of the field's own may mean something else.
-            (Some(dsl), Some(field))
-                if ctx.config.mapping.get(field).is_some_and(|field| field.text("format").is_none()) =>
-            {
-                crate::query::time_bounds(dsl, field)
-            }
+            (Some(dsl), Some(field)) => ctx.builder.time_bounds(dsl, field, now),
             _ => (None, None),
         };
         // Owned, so the fan-out futures below borrow nothing from this frame.
