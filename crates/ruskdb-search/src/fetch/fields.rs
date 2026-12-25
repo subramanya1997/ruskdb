@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use ruskdb_common::{Kind, Problem, Result, glob};
-use ruskdb_split::{MappedField, Scalar, ip_text};
+use ruskdb_split::{MappedField, Scalar, base64_text, ip_text};
 use serde_json::{Map, Value};
 
 use super::columns::{Format, date_format, parse_date_format, show_date};
@@ -139,5 +139,6 @@ fn shown(field: &MappedField, scalar: Scalar, format: &Format) -> Value {
         Scalar::Boolean(b) => b.into(),
         Scalar::Date(nanos) => show_date(nanos, format),
         Scalar::Ip(ip) => ip_text(ip).into(),
+        Scalar::Binary(bytes) => base64_text(&bytes).into(),
     }
 }

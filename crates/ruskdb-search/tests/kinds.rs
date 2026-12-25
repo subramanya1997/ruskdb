@@ -1,0 +1,274 @@
+//! Clauses on fields that are neither plain words nor single values. What
+//! is found and how it scores is what Elasticsearch 9.6 says.
+
+use ruskdb_common::{CURRENT_FORMAT, Error, IndexConfig, Mapping};
+use ruskdb_testkit::TestCluster;
+use serde_json::{Value, json};
+
+async fn index(properties: Value, docs: &[Value]) -> TestCluster {
+    let mapping = Mapping::from_request(&json!({ "properties": properties })).unwrap();
+    let mut config = IndexConfig { name: "k".into(), mapping, format: CURRENT_FORMAT, ..Default::default() };
+    config.settle();
+    let cluster = TestCluster::new();
+    cluster.create_index(config).await;
+    let named = |(n, doc): (usize, &Value)| {
+        let mut doc = doc.clone();
+        doc["_id"] = n.to_string().into();
+        doc
+    };
+    let docs: Vec<Value> = docs.iter().enumerate().map(named).collect();
+    cluster.ingest_docs("k", &docs).await.unwrap();
+    cluster
+}
+
+/// The documents that `query` finds, in order, and their scores.
+async fn found(cluster: &TestCluster, query: Value) -> Vec<(usize, f32)> {
+    let answer = cluster.search("k", json!({ "query": query.clone(), "size": 100 })).await;
+    let answer = answer.unwrap_or_else(|error| panic!("{query}: {error}"));
+    let mut found: Vec<_> =
+        answer.hits.iter().map(|hit| (hit.id.parse().unwrap(), hit.score.unwrap())).collect();
+    found.sort_by_key(|(id, _)| *id);
+    // The count may come from elsewhere than the hits.
+    let counted = cluster.search("k", json!({ "query": query.clone(), "size": 0 })).await.unwrap();
+    assert_eq!(counted.total as usize, found.len(), "{query}");
+    found
+}
+
+async fn ids(cluster: &TestCluster, query: Value) -> Vec<usize> {
+    found(cluster, query).await.into_iter().map(|(id, _)| id).collect()
+}
+
+async fn refusal(cluster: &TestCluster, request: Value) -> String {
+    match cluster.search("k", request.clone()).await {
+        Err(Error::Problem(problem)) => match problem.cause {
+            Some(cause) => cause.reason,
+            None => problem.reason,
+        },
+        Err(Error::InvalidRequest(reason)) => reason,
+        other => panic!("{request}: {:?}", other.map(|answer| answer.total)),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bytes_are_kept_and_not_searched() {
+    let docs = [
+        json!({ "b": "U29tZQ==", "s": "U29tZQ==", "d": ["U29tZQ==", "AAAA", "U29t\nZQ=="] }),
+        json!({ "b": 5, "d": "" }),
+        json!({ "b": null, "d": null, "s": null }),
+    ];
+    let properties = json!({
+        "b": { "type": "binary" }, "s": { "type": "binary", "store": true },
+        "d": { "type": "binary", "doc_values": true }, "t": { "type": "text" },
+    });
+    let cluster = index(properties, &docs).await;
+    for (field, wanted) in [("b", vec![]), ("s", vec![0]), ("d", vec![0, 1])] {
+        assert_eq!(ids(&cluster, json!({ "exists": { "field": field } })).await, wanted, "{field}");
+    }
+    let request = json!({ "docvalue_fields": ["d"], "sort": ["_doc"] });
+    let answer = cluster.search("k", request).await.unwrap();
+    let shown: Vec<Value> = answer.hits.iter().map(|hit| json!(hit.fields)["d"].clone()).collect();
+    assert_eq!(shown, [json!(["AAAA", "U29tZQ=="]), json!([""]), Value::Null]);
+    // Without a field, they are passed over.
+    assert_eq!(ids(&cluster, json!({ "multi_match": { "query": "AAAA" } })).await, [0; 0]);
+    for (query, why) in [
+        (json!({ "term": { "d": "AAAA" } }), "Binary fields do not support searching"),
+        (json!({ "terms": { "b": ["AAAA"] } }), "Binary fields do not support searching"),
+        (json!({ "range": { "d": { "gte": "A" } } }), "of type [binary] does not support range queries"),
+        (json!({ "match": { "b": "AAAA" } }), "of type [binary] does not support match queries"),
+        (json!({ "match_phrase": { "b": "A" } }), "of type [binary] does not support match_phrase queries"),
+        (json!({ "prefix": { "d": "A" } }), "not on [d] which is of type [binary]"),
+    ] {
+        let reason = refusal(&cluster, json!({ "query": query })).await;
+        assert!(reason.contains(why), "{query}: {reason}");
+    }
+    for (request, why) in [
+        (json!({ "docvalue_fields": ["b"] }), "Can't load fielddata on [b]"),
+        (json!({ "sort": ["b"] }), "Can't load fielddata on [b]"),
+        (json!({ "sort": ["d"] }), "is not supported yet"),
+        (json!({ "collapse": { "field": "d" } }), "collapse is not supported for the field [d]"),
+        (json!({ "aggs": { "a": { "value_count": { "field": "d" } } } }), "is not supported yet"),
+        (
+            json!({ "aggs": { "t": { "terms": { "field": "t" }, "aggs": { "a": { "cardinality": { "field": "d" } } } } } }),
+            "aggregating by the field [d] of type [binary]",
+        ),
+    ] {
+        let reason = refusal(&cluster, request.clone()).await;
+        assert!(reason.contains(why), "{request}: {reason}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn words_that_only_match_all_count_the_same() {
+    let docs = [
+        json!({ "m": "the quick brown fox" }),
+        json!({ "m": ["fox trot", "the the the"] }),
+        json!({ "m": "" }),
+        json!({}),
+    ];
+    let cluster = index(json!({ "m": { "type": "match_only_text" } }), &docs).await;
+    for (query, wanted) in [
+        (json!({ "match": { "m": "the fox" } }), vec![(0, 2.0), (1, 2.0)]),
+        (json!({ "match": { "m": "quick trot fox" } }), vec![(0, 2.0), (1, 2.0)]),
+        (json!({ "match": { "m": { "query": "fax", "fuzziness": 1 } } }), vec![(0, 1.0), (1, 1.0)]),
+        (json!({ "match_phrase": { "m": "quick brown" } }), vec![(0, 1.0)]),
+        (json!({ "match_phrase": { "m": { "query": "quick fox", "slop": 1 } } }), vec![(0, 1.0)]),
+        (json!({ "match_phrase_prefix": { "m": "quick bro" } }), vec![(0, 1.0)]),
+        (json!({ "match_bool_prefix": { "m": "quick bro" } }), vec![(0, 2.0)]),
+        (json!({ "term": { "m": "fox" } }), vec![(0, 1.0), (1, 1.0)]),
+        (json!({ "fuzzy": { "m": "fax" } }), vec![(0, 1.0), (1, 1.0)]),
+        (json!({ "exists": { "field": "m" } }), vec![(0, 1.0), (1, 1.0), (2, 1.0)]),
+    ] {
+        assert_eq!(found(&cluster, query.clone()).await, wanted, "{query}");
+    }
+    let reason = refusal(&cluster, json!({ "sort": ["m"] })).await;
+    assert_eq!(reason, "match_only_text fields do not support sorting and aggregations");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn texts_are_words_in_the_index_and_whole_in_the_column() {
+    let docs =
+        [json!({ "t": "The Quick fox" }), json!({ "t": ["b a", "a", "b a"] }), json!({ "t": "" }), json!({})];
+    let docs: Vec<Value> = docs
+        .into_iter()
+        .map(|mut doc| {
+            // The same without words.
+            if let Some(text) = doc.get("t").cloned() {
+                doc["c"] = text;
+            }
+            doc
+        })
+        .collect();
+    let properties = json!({
+        "t": { "type": "text", "doc_values": true, "fields": { "w": { "type": "text", "search_analyzer": "simple" } } },
+        "c": { "type": "text", "doc_values": true, "index": false },
+        "n": { "type": "text", "index": false },
+    });
+    let cluster = index(properties, &docs).await;
+    let request = json!({ "docvalue_fields": ["t"], "sort": [{ "t": "desc" }] });
+    let answer = cluster.search("k", request).await.unwrap();
+    let shown =
+        answer.hits.iter().map(|hit| (hit.id.as_str(), json!(hit.fields)["t"].clone())).collect::<Vec<_>>();
+    assert_eq!(
+        shown,
+        [("1", json!(["a", "b a"])), ("0", json!(["The Quick fox"])), ("2", json!([""])), ("3", Value::Null)]
+    );
+    // Whole texts, though the dictionary of the field has words.
+    let request =
+        json!({ "size": 0, "aggs": { "a": { "terms": { "field": "t", "order": { "_key": "asc" } } } } });
+    let answer = cluster.search("k", request).await.unwrap().aggregations.unwrap();
+    let buckets = answer["a"]["buckets"].as_array().unwrap();
+    let keys: Vec<&Value> = buckets.iter().map(|bucket| &bucket["key"]).collect();
+    assert_eq!(keys, ["", "The Quick fox", "a", "b a"]);
+    for (query, wanted) in [
+        (json!({ "match": { "t": "QUICK" } }), vec![0]),
+        (json!({ "term": { "t": "The Quick fox" } }), vec![]),
+        (json!({ "prefix": { "t": "b a" } }), vec![]),
+        // Words from "b" to "g", not texts.
+        (json!({ "range": { "t": { "gte": "b", "lt": "g" } } }), vec![0, 1]),
+        (json!({ "exists": { "field": "t" } }), vec![0, 1, 2]),
+        (json!({ "exists": { "field": "t.w" } }), vec![0, 1, 2]),
+        // Here only the whole text is known.
+        (json!({ "term": { "c": "The Quick fox" } }), vec![0]),
+        (json!({ "terms": { "c": ["a", ""] } }), vec![1, 2]),
+        (json!({ "match": { "c": "quick A" } }), vec![1]),
+        (json!({ "prefix": { "c": "The Q" } }), vec![0]),
+        (json!({ "prefix": { "c": { "value": "the q", "case_insensitive": true } } }), vec![0]),
+        (json!({ "wildcard": { "c": "*Quick*" } }), vec![0]),
+        (json!({ "regexp": { "c": "[ab ]+" } }), vec![1]),
+        (json!({ "exists": { "field": "c" } }), vec![0, 1, 2]),
+    ] {
+        assert_eq!(ids(&cluster, query.clone()).await, wanted, "{query}");
+    }
+    for clause in ["match", "term", "prefix"] {
+        let reason = refusal(&cluster, json!({ "query": { clause: { "n": "a" } } })).await;
+        assert!(reason.contains("Cannot search on field [n] since it is not indexed"), "{clause}: {reason}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_field_finds_what_is_still_being_typed() {
+    let docs = [
+        json!({ "a": "quick brown fox jumps over" }),
+        json!({ "a": "the brown fox was quick" }),
+        json!({ "a": ["red", "quick"] }),
+    ];
+    let cluster = index(json!({ "a": { "type": "search_as_you_type" } }), &docs).await;
+    let parts = json!(["a", "a._2gram", "a._3gram"]);
+    for (query, wanted) in [
+        (json!({ "match": { "a": "quick" } }), vec![0, 1, 2]),
+        // One word is no pair.
+        (json!({ "match": { "a._2gram": "quick" } }), vec![]),
+        (json!({ "match": { "a._2gram": "quick brown fox" } }), vec![0, 1]),
+        (json!({ "match": { "a._2gram": { "query": "quick brown fox", "operator": "and" } } }), vec![0]),
+        (json!({ "match": { "a._3gram": "quick brown fox" } }), vec![0]),
+        (json!({ "match_bool_prefix": { "a._2gram": "fo" } }), vec![]),
+        (json!({ "match_bool_prefix": { "a._2gram": "brown fo" } }), vec![0, 1]),
+        (json!({ "match_bool_prefix": { "a._3gram": "brown fox w" } }), vec![1]),
+        (json!({ "term": { "a._2gram": "fox jumps" } }), vec![0]),
+        (json!({ "term": { "a._2gram": "fox" } }), vec![]),
+        (json!({ "terms": { "a._2gram": ["fox jumps", "fox was"] } }), vec![0, 1]),
+        (json!({ "term": { "a._index_prefix": "fox ju" } }), vec![0]),
+        (json!({ "term": { "a._index_prefix": "quick brown fox jumps" } }), vec![]),
+        (json!({ "prefix": { "a": "fox ju" } }), vec![0]),
+        (json!({ "prefix": { "a._2gram": "quic" } }), vec![0, 1, 2]),
+        (json!({ "match_phrase": { "a._2gram": "quick brown fox" } }), vec![0]),
+        (json!({ "match_phrase": { "a._2gram": "quick" } }), vec![]),
+        (json!({ "match_phrase_prefix": { "a._2gram": "brown fox j" } }), vec![0]),
+        (json!({ "exists": { "field": "a._3gram" } }), vec![0, 1, 2]),
+        (
+            json!({ "multi_match": { "query": "brown fox ju", "type": "bool_prefix", "fields": parts } }),
+            vec![0, 1],
+        ),
+    ] {
+        assert_eq!(ids(&cluster, query.clone()).await, wanted, "{query}");
+    }
+    // What was only begun says nothing about how good a match is.
+    let begun = json!({ "match_bool_prefix": { "a._2gram": "brown fo" } });
+    assert_eq!(found(&cluster, begun).await, [(0, 1.0), (1, 1.0)]);
+    for (query, why) in [
+        (json!({ "wildcard": { "a._2gram": "f*" } }), "is not supported yet"),
+        (json!({ "match": { "a._2gram": { "query": "brwn fox", "fuzziness": 1 } } }), "is not supported yet"),
+        (json!({ "match_phrase": { "a._index_prefix": "a b" } }), "without position data"),
+    ] {
+        let reason = refusal(&cluster, json!({ "query": query })).await;
+        assert!(reason.contains(why), "{query}: {reason}");
+    }
+    let reason = refusal(&cluster, json!({ "sort": ["a"] })).await;
+    assert_eq!(reason, "Fielddata is not supported on field [a] of type [search_as_you_type]");
+
+    let marked = json!({
+        "query": { "multi_match": { "query": "brown fox jumps o", "type": "bool_prefix", "fields": parts } },
+        "highlight": { "fields": { "a": {}, "a._2gram": {}, "a._3gram": {} } }, "size": 1,
+    });
+    let hit = cluster.search("k", marked).await.unwrap().hits.remove(0);
+    assert_eq!(
+        json!(hit.highlight),
+        json!({
+            "a": ["quick <em>brown</em> <em>fox</em> <em>jumps</em> over"],
+            "a._2gram": ["quick <em>brown fox jumps</em> over"],
+            "a._3gram": ["quick <em>brown fox jumps</em> over"],
+        })
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_keyword_may_take_every_word_of_a_query_for_a_value() {
+    let docs = [
+        json!({ "k": ["quick", "brown fox"], "w": ["quick", "brown fox"] }),
+        json!({ "k": "fox", "w": "fox" }),
+    ];
+    let properties = json!({
+        "k": { "type": "keyword", "split_queries_on_whitespace": true }, "w": { "type": "keyword" },
+    });
+    let cluster = index(properties, &docs).await;
+    for (query, wanted) in [
+        (json!({ "match": { "k": "quick  fox" } }), vec![0, 1]),
+        (json!({ "match": { "k": { "query": "quick fox", "operator": "and" } } }), vec![]),
+        (json!({ "match": { "k": "brown fox" } }), vec![1]),
+        (json!({ "match": { "w": "brown fox" } }), vec![0]),
+        (json!({ "term": { "k": "brown fox" } }), vec![0]),
+        (json!({ "match": { "k": " " } }), vec![]),
+    ] {
+        assert_eq!(ids(&cluster, query.clone()).await, wanted, "{query}");
+    }
+}

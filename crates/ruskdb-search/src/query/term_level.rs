@@ -2,10 +2,12 @@
 
 use std::ops::{Bound, RangeBounds};
 
-use ruskdb_common::{Error, FieldType, Problem, Result};
+use ruskdb_common::{Error, FieldType, Kind, Part, Problem, Result};
 use ruskdb_split::{ID_FIELD, Scalar, ip_text, parse_ip};
 use serde_json::{Map, Value};
-use tantivy::query::{AllQuery, BooleanQuery, EmptyQuery, ExistsQuery, Query, RangeQuery, TermSetQuery};
+use tantivy::query::{
+    AllQuery, BooleanQuery, EmptyQuery, ExistsQuery, InvertedIndexRangeQuery, Query, RangeQuery, TermSetQuery,
+};
 use tantivy::schema::{Field, IndexRecordOption};
 use tantivy::{DateTime, Term};
 
@@ -17,7 +19,7 @@ use super::options::{
     Fuzziness, Options, failed_to_create, field_clause, illegal, one_field, scalar_text, token, unfit,
     unreadable,
 };
-use super::pattern::{PatternQuery, Rewrite};
+use super::pattern::Rewrite;
 use super::regexp::{self, Flags};
 use super::{Building, QueryBuilder, dates};
 use crate::fuzzy::{MAX_EXPANSIONS, Reach, ScoredFuzzyQuery};
@@ -35,6 +37,7 @@ pub(super) fn scalar_term(field: Field, scalar: Scalar) -> Term {
         Scalar::Boolean(b) => Term::from_field_bool(field, b),
         Scalar::Date(nanos) => Term::from_field_date(field, DateTime::from_timestamp_nanos(nanos)),
         Scalar::Ip(ip) => Term::from_field_ip_addr(field, ip),
+        Scalar::Binary(bytes) => Term::from_field_bytes(field, &bytes),
     }
 }
 
@@ -96,7 +99,7 @@ impl QueryBuilder {
             self.mapper.field(name),
             Some((_, FieldType::Text | FieldType::Keyword | FieldType::Boolean))
         );
-        self.is_old() || (weighed && name != ID_FIELD)
+        self.is_old() || (weighed && name != ID_FIELD && self.is_scored(name))
     }
 
     /// The same score for every match, except in older indexes, where what
@@ -118,8 +121,10 @@ impl QueryBuilder {
             each.push(Box::new(ExistsQuery::new(name.to_string(), false)));
         }
         for field in self.mapper.within(name) {
-            each.push(match (field.fast, self.mapper.system_fields()) {
-                (true, _) => Box::new(ExistsQuery::new(field.name.clone(), false)),
+            // Whichever field has the words has the column.
+            let fast = self.mapper.mapped(&field.stored_as).is_some_and(|holder| holder.fast);
+            each.push(match (fast, self.mapper.system_fields()) {
+                (true, _) => Box::new(ExistsQuery::new(field.stored_as.clone(), false)),
                 (false, Some(system)) => {
                     let listed = Term::from_field_text(system.field_names, &field.stored_as);
                     CachedTermQuery::boxed(listed, IndexRecordOption::Basic)
@@ -179,6 +184,10 @@ impl Building<'_> {
     /// A query matching documents whose field equals `value` exactly.
     pub(super) fn exact(&self, name: &str, value: &Value) -> Result<Box<dyn Query>> {
         let (field, field_type) = self.index.field(name)?;
+        self.searchable(name, "term")?;
+        if let Some(part) = self.index.part(name) {
+            return self.exact_part(name, part, &scalar_text(value)?);
+        }
         if let (FieldType::Ip, Some(text)) = (field_type, value.as_str())
             && let Some((first, last)) = network(text)
         {
@@ -215,8 +224,9 @@ impl Building<'_> {
             )));
         }
         let text = scalar_text(value)?;
+        self.whole_words(name, "term")?;
         let matcher = self.compile(states_of(&text), |effort| any_case(&text, effort))?;
-        Ok(PatternQuery::boxed(field, matcher, Rewrite::Constant))
+        self.by_pattern(name, field, matcher, Rewrite::Constant)
     }
 
     /// The type of a field as its mapping has it.
@@ -271,6 +281,12 @@ impl Building<'_> {
         };
         Ok(match (bound(lower, false)?, bound(upper, true)?) {
             (Some(Bound::Unbounded), Some(Bound::Unbounded)) => self.index.exists(name)?,
+            // The column has whole texts, and words are asked for.
+            (Some(lower), Some(upper))
+                if field_type == FieldType::Text && self.index.in_dictionary(name)? =>
+            {
+                self.index.unweighed(Box::new(InvertedIndexRangeQuery::new(lower, upper)))
+            }
             (Some(lower), Some(upper)) => self.index.unweighed(Box::new(RangeQuery::new(lower, upper))),
             _ => Box::new(EmptyQuery),
         })
@@ -298,6 +314,8 @@ impl Building<'_> {
 
     pub(super) fn range_of(&self, name: &str, options: &Options<'_>) -> Result<Box<dyn Query>> {
         let (field, field_type) = self.index.field(name)?;
+        self.searchable(name, "range")?;
+        self.whole_words(name, "range")?;
         let mapped = self.index.mapper.mapped(name);
         if let (FieldType::Date, Some(mapped)) = (field_type, mapped) {
             self.index.in_dictionary(name)?;
@@ -397,8 +415,11 @@ impl Building<'_> {
                 values.len()
             )));
         }
-        self.index.field(name)?;
-        if !self.index.in_dictionary(name)? || values.iter().any(is_network) {
+        self.searchable(name, "term")?;
+        if self.index.part(name).is_some()
+            || !self.index.in_dictionary(name)?
+            || values.iter().any(is_network)
+        {
             let each = values.iter().map(|value| self.exact(name, value)).collect::<Result<Vec<_>>>()?;
             return Ok(self.index.unweighed(union(each)));
         }
@@ -422,6 +443,8 @@ impl Building<'_> {
     /// put in the case the field's analyzer gives to words.
     pub(super) fn as_indexed(&self, name: &str, text: String) -> Result<String> {
         Ok(match (self.index.field(name)?.1, self.index.mapper.search_analyzer(name)) {
+            // Whole texts, as they came.
+            (FieldType::Text, _) if !self.index.is_old() && !self.index.in_dictionary(name)? => text,
             (FieldType::Text, Some(analyzer)) if !self.index.is_old() => analyzer.fold(&text),
             (FieldType::Text, _) => text.to_lowercase(),
             (FieldType::Keyword, _) => self.index.keyword(name, text),
@@ -461,10 +484,31 @@ impl Building<'_> {
         any_case: bool,
         rewrite: Rewrite,
     ) -> Result<Box<dyn Query>> {
-        let field = self.of_words(name, "prefix", "keyword, text and wildcard")?;
+        self.of_words(name, "prefix", "keyword, text and wildcard")?;
         let text = self.as_indexed(name, text)?;
-        let matcher = self.compile(states_of(&text), |effort| prefix(&text, any_case, effort))?;
-        Ok(PatternQuery::boxed(field, matcher, rewrite))
+        match self.index.mapper.mapped(name).map(|field| (field.part, field.kind)) {
+            Some((Some(part), _)) if !any_case => self.beginning_part(name, part, &text),
+            // This one is known by its beginnings, across words.
+            Some((None, Kind::SearchAsYouType)) if !any_case && text.contains(' ') => {
+                self.beginning_part(name, Part::Beginnings(self.index.most_side_by_side(name)), &text)
+            }
+            _ => {
+                self.whole_words(name, "prefix")?;
+                self.starting_word(name, &text, any_case, rewrite)
+            }
+        }
+    }
+
+    pub(super) fn starting_word(
+        &self,
+        name: &str,
+        text: &str,
+        any_case: bool,
+        rewrite: Rewrite,
+    ) -> Result<Box<dyn Query>> {
+        let field = self.index.field(name)?.0;
+        let matcher = self.compile(states_of(text), |effort| prefix(text, any_case, effort))?;
+        self.by_pattern(name, field, matcher, rewrite)
     }
 
     pub(super) fn wildcard(&self, body: &Value) -> Result<Box<dyn Query>> {
@@ -489,11 +533,12 @@ impl Building<'_> {
         rewrite: Rewrite,
     ) -> Result<Box<dyn Query>> {
         let field = self.of_words(name, "wildcard", "keyword, text and wildcard")?;
+        self.whole_words(name, "wildcard")?;
         // A normalizer would change what the pattern says, letter by letter
         // it can be told which are part of it.
         let pattern = self.outside_of_operators(name, &pattern)?;
         let matcher = self.compile(DEFAULT_STATES, |effort| wildcard(&pattern, any_case, effort))?;
-        Ok(PatternQuery::boxed(field, matcher, rewrite))
+        self.by_pattern(name, field, matcher, rewrite)
     }
 
     /// The matcher of a regular expression no longer than the index allows.
@@ -570,8 +615,9 @@ impl Building<'_> {
         rewrite: Rewrite,
     ) -> Result<Box<dyn Query>> {
         let field = self.of_words(name, "regexp", "keyword and text")?;
+        self.whole_words(name, "regexp")?;
         let matcher = self.expression(pattern, flags, any_case, states)?;
-        Ok(PatternQuery::boxed(field, matcher, rewrite))
+        self.by_pattern(name, field, matcher, rewrite)
     }
 
     pub(super) fn fuzzy(&self, body: &Value) -> Result<Box<dyn Query>> {
@@ -591,6 +637,7 @@ impl Building<'_> {
                 }
                 other => other?,
             };
+            self.whole_words(name, "fuzzy")?;
             let text = self.as_indexed(name, scalar_text(value)?)?;
             let reach = Reach { same, expansions, swaps, ..Reach::edits(fuzziness.edits(&text)) };
             let near = ScoredFuzzyQuery::new(Term::from_field_text(field, &text), reach);
@@ -608,7 +655,7 @@ impl Building<'_> {
                         Reach { expansions, ..reach },
                     ))
                 }
-                None => Box::new(near),
+                None => self.index.scored(name, Box::new(near)),
             })
         })?;
         self.finish(&options, query)
