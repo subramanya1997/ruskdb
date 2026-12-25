@@ -16,6 +16,7 @@ ruskdb-split = { path = "crates/ruskdb-split" }
 ruskdb-ingest = { path = "crates/ruskdb-ingest" }
 ruskdb-search = { path = "crates/ruskdb-search" }
 ruskdb-analysis = { path = "crates/ruskdb-analysis" }
+ruskdb-dates = { path = "crates/ruskdb-dates" }
 ruskdb-vector = { path = "crates/ruskdb-vector" }
 ruskdb-testkit = { path = "crates/ruskdb-testkit" }
 ruskdb-server = { path = "crates/ruskdb-server" }
@@ -37,6 +38,9 @@ levenshtein_automata = "0.2.1"
 # The version tantivy compiles patterns with.
 regex-syntax = "0.8"
 ulid = "1"
+# Only for time zones: the server's container has no zone files, so the
+# rules are compiled in.
+jiff = { version = "0.2", default-features = false, features = ["std", "tzdb-bundle-always"] }
 rayon = "1"
 sha2 = "0.10"
 rand = "0.9"
