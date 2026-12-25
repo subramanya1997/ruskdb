@@ -170,7 +170,9 @@ Goal: filtered approximate nearest-neighbour search with a cold query in single-
 - [x] Aggregations: `terms`, `date_histogram`, `histogram`, `range`, metrics, percentiles (through Tantivy)
 - [x] `sort` on one field, `query_string`, `exists`
 - [x] `_source` filtering
-- [ ] Multi-key `sort`, `search_after`
+- [x] Multi-key `sort`, `search_after`, `_search/scroll`, `_pit`, `slice`, `collapse`, `rescore`
+- [x] `suggest` with `term` and `phrase`, `profile`, the highlighters `unified`, `plain` and `fvh`
+- [x] `_validate/query`, `_explain`, `_field_caps`, `_termvectors`, `_rank_eval`, search templates
 - [x] `prefix`, `wildcard`, `regexp`
 - [x] Compressed request bodies (gzip, zstd)
 - [x] `_msearch`; search and count across several indexes (lists, `*` patterns, `_all`, exclusions)

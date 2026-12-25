@@ -247,15 +247,18 @@ impl SuggestRequest {
             if let Kind::Phrase(phrase) = kind {
                 let joined = field.and_then(|place| place.phrases);
                 let made = analyzer.as_ref().map_or(joined, Analyzer::expansion);
-                if let Some(Expansion::Shingle { max, unigrams, .. }) = joined {
+                if let Some(Expansion::Shingle { unigrams: false, .. }) = joined
+                    && phrase.sources.is_empty()
+                    && phrase.only_words
+                {
+                    return Err(refused(format!(
+                        "The default candidate generator for phrase suggest can't operate on field: [{name}] \
+                         since it doesn't emit unigrams. If this is intentional try to set the candidate \
+                         generator field explicitly"
+                    )));
+                }
+                if let Some(Expansion::Shingle { max, .. }) = made {
                     task.together = max;
-                    if !unigrams && phrase.sources.is_empty() && phrase.only_words {
-                        return Err(refused(format!(
-                            "The default candidate generator for phrase suggest can't operate on field: [{name}] \
-                             since it doesn't emit unigrams. If this is intentional try to set the candidate \
-                             generator field explicitly"
-                        )));
-                    }
                 }
                 if let (Some(Expansion::Shingle { .. }), false) = (made, phrase.only_words) {
                     return Err(refused(

@@ -32,7 +32,7 @@ pub(crate) struct FieldPlan {
 
 /// Metadata that can be asked for like a field.
 const READABLE: &[&str] = &[DOC_COUNT, "_id", "_ignored", "_index", MODE_FIELD, "_routing", "_version"];
-const INTERNAL: &[&str] = &["_field_names", "_primary_term", "_seq_no", "_source"];
+const INTERNAL: &[&str] = &["_feature", "_field_names", "_nested_path", "_seq_no", "_source"];
 
 impl FieldPlan {
     pub fn resolve(asked: &[FieldAsked], ctx: &QueryContext, occasion: &Occasion) -> Result<Self> {
@@ -160,7 +160,12 @@ impl FieldPlan {
                     self.unmapped(&format!("{path}.{key}"), value, ctx, found);
                 }
             }
-            Value::Array(items) => items.iter().for_each(|item| self.unmapped(path, item, ctx, found)),
+            // What is in lists and objects comes first.
+            Value::Array(items) => {
+                let (nested, single): (Vec<_>, Vec<_>) =
+                    items.iter().partition(|item| item.is_array() || item.is_object());
+                nested.into_iter().chain(single).for_each(|item| self.unmapped(path, item, ctx, found));
+            }
             Value::Null => {}
             value if ctx.builder.mapper().mapped(path).is_none() => {
                 if self.unmapped.iter().any(|pattern| glob(pattern, path))
