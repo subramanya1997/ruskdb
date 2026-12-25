@@ -17,7 +17,8 @@ pub struct Sieve {
     maps: Vec<Map>,
 }
 
-/// Fields of 2^`high` times 2^`wide` steps.
+/// Fields of 2^`high` times 2^`wide` steps, and one more row and column for
+/// all that is beyond them.
 #[derive(Debug, Clone)]
 struct Map {
     high: u32,
@@ -38,19 +39,42 @@ impl Sieve {
         Self { area, maps }
     }
 
-    /// The same as [`Area::has`].
-    #[inline]
-    pub fn has(&self, held: i64) -> bool {
-        if self.maps.is_empty() {
-            return self.area.has(held);
-        }
-        let (lat, lon) = steps(held);
-        match self.maps.iter().find_map(|map| map.at(lat, lon)) {
-            None | Some(Lies::Outside) => false,
-            Some(Lies::Inside) => true,
-            Some(Lies::Across) => self.area.has(held),
+    /// Adds those of the `rows` whose points, which are `held`, are in the
+    /// area.
+    pub fn sift(&self, rows: impl Iterator<Item = u32>, held: &[i64], out: &mut Vec<u32>) {
+        match &self.maps[..] {
+            [] => {
+                let blocks = self.area.blocks();
+                keep(rows, held, out, |lat, lon, _| blocks.iter().fold(false, |is, b| is | b.has(lat, lon)));
+            }
+            maps => keep(rows, held, out, |lat, lon, held| {
+                let lies = maps.iter().fold(Lies::Outside, |lies, map| lies.max(map.at(lat, lon)));
+                match lies {
+                    Lies::Across => self.area.has(held),
+                    lies => lies == Lies::Inside,
+                }
+            }),
         }
     }
+}
+
+/// Every row is written, and stays by being counted. Points are in no order,
+/// and to guess at each of them would take longer.
+#[inline]
+fn keep(
+    rows: impl Iterator<Item = u32>,
+    held: &[i64],
+    out: &mut Vec<u32>,
+    has: impl Fn(u32, u32, i64) -> bool,
+) {
+    let mut count = out.len();
+    out.resize(count + held.len(), 0);
+    for (row, held) in rows.zip(held) {
+        let (lat, lon) = steps(*held);
+        out[count] = row;
+        count += usize::from(has(lat, lon, *held));
+    }
+    out.truncate(count);
 }
 
 impl Map {
@@ -63,19 +87,21 @@ impl Map {
         let (rows, columns) = ((block.north >> high) - south + 1, (block.east >> wide) - west + 1);
         let ends = |field: u32, shift: u32| (field << shift, field << shift | ((1 << shift) - 1));
         let field = |row: u32, column: u32| {
+            if row == rows || column == columns {
+                return Lies::Outside;
+            }
             let ((south, north), (west, east)) = (ends(south + row, high), ends(west + column, wide));
             area.lies_to(&Block { south, north, west, east })
         };
-        let fields = (0..rows).flat_map(|row| (0..columns).map(move |column| (row, column)));
+        let fields = (0..=rows).flat_map(|row| (0..=columns).map(move |column| (row, column)));
         let fields = fields.map(|(row, column)| field(row, column)).collect();
         Self { high, wide, south, west, rows, columns, fields }
     }
 
     #[inline]
-    fn at(&self, lat: u32, lon: u32) -> Option<Lies> {
-        let row = (lat >> self.high).wrapping_sub(self.south);
-        let column = (lon >> self.wide).wrapping_sub(self.west);
-        (row < self.rows && column < self.columns)
-            .then(|| self.fields[(row * self.columns + column) as usize])
+    fn at(&self, lat: u32, lon: u32) -> Lies {
+        let row = (lat >> self.high).wrapping_sub(self.south).min(self.rows);
+        let column = (lon >> self.wide).wrapping_sub(self.west).min(self.columns);
+        self.fields[(row * (self.columns + 1) + column) as usize]
     }
 }

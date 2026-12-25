@@ -21,8 +21,11 @@ pub struct Block {
 impl Block {
     pub const WORLD: Self = Self { south: 0, north: u32::MAX, west: 0, east: u32::MAX };
 
-    fn has(&self, lat: u32, lon: u32) -> bool {
-        self.south <= lat && lat <= self.north && self.west <= lon && lon <= self.east
+    /// Without a branch to guess at.
+    #[inline]
+    pub(crate) fn has(&self, lat: u32, lon: u32) -> bool {
+        (lat.wrapping_sub(self.south) <= self.north.wrapping_sub(self.south))
+            & (lon.wrapping_sub(self.west) <= self.east.wrapping_sub(self.west))
     }
 
     fn meets(&self, other: &Self) -> bool {
@@ -59,8 +62,8 @@ pub(crate) fn held(lat: u32, lon: u32) -> i64 {
     ((u64::from(lat) << 32 | u64::from(lon)) ^ 0x8000_0000_8000_0000) as i64
 }
 
-/// How a cell lies to an area.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// How a cell lies to an area, from the least of it to the most.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Lies {
     Outside,
     /// Some of it may be inside. Its points have to be looked at.
@@ -378,6 +381,13 @@ mod tests {
     }
 
     /// What is looked up by cells is what is found by looking at all points.
+    fn sifted(sieve: &Sieve, held: i64) -> bool {
+        let mut out = vec![9];
+        sieve.sift([4, 5, 6].into_iter(), &[held; 3], &mut out);
+        assert!(out == [9] || out == [9, 4, 5, 6]);
+        out.len() == 4
+    }
+
     #[test]
     fn cells_and_points_agree() {
         let mut dice = Dice(0x9E37_79B9_7F4A_7C15);
@@ -399,7 +409,10 @@ mod tests {
                 let (cell, has) = (Point::cell(held), area.has(held));
                 let is_spanned = spans.iter().any(|span| span.contains(&cell));
                 assert!(!has || is_spanned && area.latitudes().contains(&held), "{area:?} {lat} {lon}");
-                assert!(sieve.as_ref().is_none_or(|sieve| sieve.has(held) == has), "{area:?} {lat} {lon}");
+                assert!(
+                    sieve.as_ref().is_none_or(|sieve| sifted(sieve, held) == has),
+                    "{area:?} {lat} {lon}"
+                );
                 match area.lies(cell) {
                     Lies::Outside => assert!(!has, "{area:?} {lat} {lon}"),
                     Lies::Inside => assert!(has, "{area:?} {lat} {lon}"),
