@@ -67,10 +67,10 @@ pub(crate) fn top(
         if let Some((key, held)) = one_number(wanted.ranking) {
             return by_number(split, query, wanted.k, key, held, pool, count);
         }
-        if let [Key { by: By::Place, descending: false, .. }] = wanted.ranking.keys.as_slice()
+        if let [Key { by: By::Place(before), descending: false, .. }] = wanted.ranking.keys.as_slice()
             && !count
         {
-            return in_place(split, query, wanted);
+            return in_place(split, query, wanted, *before);
         }
     }
     by_any(split, query, wanted, pool, count)
@@ -431,14 +431,14 @@ fn count_skipped(
 // The order in which documents are held.
 
 /// Takes the first `k` matches, from where the last page ended.
-fn in_place(split: &SplitStats, query: &dyn Query, wanted: &Wanted<'_>) -> Result<Top> {
+fn in_place(split: &SplitStats, query: &dyn Query, wanted: &Wanted<'_>, before: u64) -> Result<Top> {
     let weight = weight(split, query, false)?;
     let after = match wanted.ranking.after.as_deref() {
         Some([SortValue::Long(after)]) => Some(*after),
         _ => None,
     };
     let mut hits = Vec::new();
-    let mut base = wanted.base as i64;
+    let mut base = (before + wanted.base) as i64;
     for (ord, segment) in split.searcher().segment_readers().iter().enumerate() {
         let first = base;
         base += i64::from(segment.max_doc());
@@ -503,7 +503,7 @@ impl Lane {
         let name = key.field.as_str();
         let source = match &key.by {
             By::Score => Source::Score,
-            By::Place => Source::Place(place),
+            By::Place(before) => Source::Place(before + place),
             By::Index(name) => Source::Same(SortValue::Text(name.clone())),
             By::Nothing => Source::Same(key.absent_value()),
             By::Column(native) => match native {

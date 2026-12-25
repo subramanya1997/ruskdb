@@ -12,7 +12,7 @@ use super::gather::{Gathered, Outcome, max_of, place_of};
 use super::{Moment, OpenSplit, Part, SearchService, join_err};
 use crate::aggs;
 use crate::fetch::{Fetcher, Opened};
-use crate::ranking::{Ranking, SortValue};
+use crate::ranking::{PLACE_BITS, Ranking, SortValue};
 use crate::request::{SearchRequest, TrackTotal};
 use crate::response::{Hit, SearchResponse, SearchStats};
 use crate::top::{self, Candidate};
@@ -26,11 +26,27 @@ impl SearchService {
         &self,
         parts: &[Part],
         request: &SearchRequest,
-        aggs: Option<&Arc<aggs::Request>>,
-        moment: Moment,
+        moment: Moment<'_>,
     ) -> Result<SearchResponse> {
+        let aggs = request.aggs.as_ref().map(aggs::Request::parse).transpose()?.map(Arc::new);
+        self.search_with(parts, request, aggs.as_ref(), moment).await
+    }
+
+    /// The same with the aggregations of the request.
+    pub(super) async fn search_with(
+        &self,
+        parts: &[Part],
+        request: &SearchRequest,
+        aggs: Option<&Arc<aggs::Request>>,
+        moment: Moment<'_>,
+    ) -> Result<SearchResponse> {
+        if parts.len() > 1 && in_order(request, moment) {
+            return self.search_in_turn(parts, request, moment).await;
+        }
         let single = parts.len() == 1;
-        let searches = parts.iter().map(|part| self.gather(part, request, aggs, single, moment));
+        let numbered = parts.iter().enumerate();
+        let searches =
+            numbered.map(|(number, part)| self.gather((number, part), request, aggs, single, moment));
         let mut found = Vec::with_capacity(parts.len());
         let mut failures = Vec::new();
         for (outcome, part) in futures::future::join_all(searches).await.into_iter().zip(parts) {
@@ -58,6 +74,45 @@ impl SearchService {
         Ok(response)
     }
 
+    /// The same for hits that are wanted in the order in which documents are
+    /// held, without a total: one index after the other, until there are
+    /// enough.
+    async fn search_in_turn(
+        &self,
+        parts: &[Part],
+        request: &SearchRequest,
+        moment: Moment<'_>,
+    ) -> Result<SearchResponse> {
+        let mut found = Vec::new();
+        let mut enough = request.from + request.size;
+        let after = match (moment.after, request.search_after.as_deref()) {
+            (Some([SortValue::Long(after)]), _) => *after,
+            (_, Some([after])) => after.as_i64().unwrap_or(0),
+            _ => 0,
+        };
+        for (number, part) in parts.iter().enumerate().skip((after >> PLACE_BITS).max(0) as usize) {
+            match self.gather((number, part), request, None, false, moment).await {
+                Ok(Outcome::Done(response)) => return Ok(*response),
+                Ok(Outcome::Gathered(gathered)) => {
+                    enough = enough.saturating_sub(gathered.candidates.len());
+                    found.push(*gathered);
+                }
+                Err(Stop::Request(error)) => return Err(error),
+                Err(Stop::Index(problem)) => {
+                    let manifest = &part.manifest;
+                    let failure = FailedShard::new(problem, &manifest.config.name, &manifest.uuid);
+                    failures::check(&[failure], 1, true)?;
+                }
+            }
+            if enough == 0 {
+                break;
+            }
+        }
+        let mut response = self.finish(parts, found, request, None, moment).await?;
+        response.took = moment.started.elapsed();
+        Ok(response)
+    }
+
     /// Ranks the candidates of every index together, fetches the page and
     /// finishes the aggregations.
     async fn finish(
@@ -66,7 +121,7 @@ impl SearchService {
         mut gathered: Vec<Gathered>,
         request: &SearchRequest,
         aggs: Option<&Arc<aggs::Request>>,
-        moment: Moment,
+        moment: Moment<'_>,
     ) -> Result<SearchResponse> {
         let mut response = SearchResponse {
             indexes: parts.len(),
@@ -114,6 +169,7 @@ impl SearchService {
             top::merge(&ranking, candidates, depth, |(_, (_, hit))| hit, |(at, hit)| place_of(*at, hit));
         let page: Vec<Placed> = candidates.into_iter().skip(request.from).collect();
 
+        response.last = page.last().map(|(_, (_, hit))| hit.keys.clone());
         response.hits = self.fetch_page(&gathered, &page, |found| &found.fetcher).await?;
         let rankings: Vec<&Ranking> = gathered.iter().map(|found| &found.ranking).collect();
         show_sort_values(&rankings, &page, &mut response.hits);
@@ -272,6 +328,15 @@ const MAX_AGGREGATED_BYTES: usize = 128 << 20;
 
 /// Documents of aggregations that are loaded at the same time.
 const HITS_AT_ONCE: usize = 1000;
+
+/// Whether hits come one index after the other, and nothing else is wanted,
+/// not even what is left if an index fails.
+fn in_order(request: &SearchRequest, moment: Moment<'_>) -> bool {
+    (moment.after.is_some() || request.all_or_nothing)
+        && request.track_total == TrackTotal::No
+        && request.aggs.is_none()
+        && matches!(&request.sort[..], [key] if key.field == "_shard_doc" && !key.descending)
+}
 
 /// Reports the total the way it was asked for. Counting stopped once the
 /// splits together had counted the limit; then that is the total, as in

@@ -154,7 +154,7 @@ impl Aggregation for TopHits {
         }
         let SearchRequest { sort, track_scores, .. } = &self.section;
         let mapper = binding.builder.mapper();
-        let mut ranking = Ranking::resolve(sort, None, *track_scores, mapper, binding.index)?;
+        let mut ranking = Ranking::resolve(sort, None, *track_scores, mapper, binding.index, binding.number)?;
         // Sort values are shown as they are in here.
         ranking.keys.iter_mut().for_each(|key| key.format = None);
         let shows_scores = sort.is_empty() || *track_scores;
@@ -258,7 +258,7 @@ impl Aggregation for TopMetrics {
             )
         };
         let keys = std::slice::from_ref(&self.sort);
-        let ranking = Ranking::resolve(keys, None, false, mapper, binding.index)?;
+        let ranking = Ranking::resolve(keys, None, false, mapper, binding.index, binding.number)?;
         if ranking.keys.iter().any(|key| !key.held.is_number()) {
             return Err(failed(refused("only supported on numeric fields")));
         }

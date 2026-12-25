@@ -19,6 +19,8 @@ use crate::ranking::Ranking;
 /// The index an aggregation is about to run on.
 pub(crate) struct Binding<'a> {
     pub index: &'a str,
+    /// Which of the indexes of the search it is.
+    pub number: u64,
     pub config: &'a IndexConfig,
     pub builder: &'a QueryBuilder,
     /// What documents have to match to be there at all.

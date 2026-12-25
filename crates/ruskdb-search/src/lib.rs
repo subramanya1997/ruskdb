@@ -2,7 +2,9 @@
 //! fan-out across splits, and merging of hits and aggregations.
 
 mod aggs;
+mod context;
 mod decimal;
+mod describe;
 mod fetch;
 mod fuzzy;
 mod highlight;
@@ -26,4 +28,4 @@ pub use highlight::HighlightSpec;
 pub use query::{Built, QueryBuilder, changes_with_time};
 pub use request::{Params, SearchRequest, SourceFilter, TrackTotal};
 pub use response::{About, Hit, Responses, SearchResponse, SearchStats, View};
-pub use service::{Scope, SearchConfig, SearchService, SuggestResponse};
+pub use service::{FieldsAsked, Scope, SearchConfig, SearchService, Snapshot, SuggestResponse, Validated};
