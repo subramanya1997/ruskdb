@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use super::metric::{digest, geo, hdr, matrix, sketch, stats, strings, top, weighted};
 use super::tree::Level;
 use super::value::Key;
+use super::zeros::Zeros;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) enum Partial {
@@ -34,6 +35,8 @@ pub(crate) enum Partial {
     Keyed(Box<Keyed>),
     /// Buckets of numbers that are close, the least first.
     Clusters(Vec<Cluster>),
+    /// After the partial results of all aggregations, if any wants them.
+    Zeros(Vec<Zeros>),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -71,6 +74,9 @@ pub(crate) struct Keyed {
     pub unit: u8,
     /// Hashes of keys that have no bucket for good, in ascending order.
     pub gone: Vec<u64>,
+    /// The indexes whose terms belong here as well if they have no
+    /// documents.
+    pub zeros_of: Vec<u32>,
 }
 
 impl Partial {
@@ -115,7 +121,8 @@ impl Partial {
             | Partial::Hdr(_)
             | Partial::Strings(_)
             | Partial::Top(_)
-            | Partial::States(_) => {}
+            | Partial::States(_)
+            | Partial::Zeros(_) => {}
         }
     }
 }
@@ -184,6 +191,11 @@ pub(crate) fn join_keyed(parts: Vec<Partial>, subs: &Level) -> Result<Keyed> {
         out.gone = lists.iter().flat_map(|list| &list.gone).copied().collect();
         out.gone.sort_unstable();
         out.gone.dedup();
+    }
+    if lists.iter().any(|list| !list.zeros_of.is_empty()) {
+        out.zeros_of = lists.iter().flat_map(|list| &list.zeros_of).copied().collect();
+        out.zeros_of.sort_unstable();
+        out.zeros_of.dedup();
     }
     // What a bucket may lack: what the lists without it may have left out.
     let cut = out.error > 0 || lists.iter().any(|list| !list.errors.is_empty());

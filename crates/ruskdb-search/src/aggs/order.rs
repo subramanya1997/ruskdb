@@ -166,6 +166,17 @@ impl Order {
         matches!(self.0.as_slice(), [(By::Count, true), ..])
     }
 
+    /// Whether the last keys come first where nothing else differs.
+    pub fn is_backwards(&self) -> bool {
+        matches!(self.0.last(), Some((By::Key, true)))
+    }
+
+    /// Whether buckets without documents may come before others that are
+    /// left out.
+    pub fn favours_empty(&self) -> bool {
+        !self.is_most_first() && !self.is_by_key()
+    }
+
     /// Whether those with the most documents come first, and nothing else
     /// matters but the key.
     pub fn is_usual(&self) -> bool {
