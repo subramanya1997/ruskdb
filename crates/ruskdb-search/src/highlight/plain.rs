@@ -119,7 +119,7 @@ mod tests {
         };
         let marks = Marks {
             list: words.iter().filter_map(mark).collect(),
-            weights: vec![1.0, 3.0],
+            weights: smallvec::smallvec![1.0, 3.0],
             phrases: vec![together],
         };
         let (found, count) = fragments(text, &words, &marks, size, simple);

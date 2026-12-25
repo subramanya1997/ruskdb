@@ -17,11 +17,12 @@ use std::ops::Range;
 use ruskdb_common::{FieldType, Kind, Problem, Result};
 use ruskdb_split::{MappedField, Scalar};
 use serde_json::{Map, Value};
+use smallvec::{SmallVec, smallvec};
 use tantivy::query::{AllQuery, Query};
 use tantivy::schema::Field;
 
 use crate::fetch::Held;
-use crate::query::sought::{Budget, Granted, Holds, How, Mark, On, Run, Sought};
+use crate::query::sought::{Budget, Few, Granted, Holds, How, Mark, On, Run, Sought};
 use crate::query::{Occasion, Span};
 use crate::service::QueryContext;
 
@@ -203,7 +204,7 @@ impl Highlighter {
                 Style::Plain { size, simple } => text.plain(*size, *simple, holds)?,
                 Style::Windows { size, margin, edges } => text.windows(*size, *margin, edges)?,
             };
-            let written: usize = fragments.iter().map(String::len).sum();
+            let written: usize = fragments.iter().filter_map(Value::as_str).map(str::len).sum();
             self.budget.charge(written as u64 * EFFORT_TO_WRITE)?;
             if !fragments.is_empty() {
                 out.insert(planned.field.name.clone(), fragments.into());
@@ -309,7 +310,7 @@ impl Planned {
     }
 
     /// The values of the field that are in the index.
-    fn values<'v>(&self, held: &'v Held<'_>) -> Vec<Given<'v>> {
+    fn values<'v>(&self, held: &'v Held<'_>) -> Few<Given<'v>> {
         let given = held
             .stored(&self.field)
             .unwrap_or_else(|| self.sources.iter().flat_map(|source| held.source.values(source)).collect());
@@ -380,6 +381,9 @@ fn style(ctx: &QueryContext, field: &MappedField, asked: &Asked) -> Result<Style
     }
 }
 
+/// The passages of a value, its marks, and how many units are before it.
+type Cuts<'a> = (&'a str, Few<Fragment>, &'a [Mark], usize);
+
 /// The values of a field of a hit.
 struct Text<'a> {
     ctx: &'a QueryContext,
@@ -448,16 +452,22 @@ impl Text<'_> {
         base
     }
 
-    fn unified(&self, cut: Cut, holds: &mut Holds<'_>) -> Result<Vec<String>> {
+    fn unified(&self, cut: Cut, holds: &mut Holds<'_>) -> Result<Vec<Value>> {
         let asked = &self.planned.asked;
-        let mut marks: Vec<Mark> = Vec::new();
+        let mut marks: Few<Mark> = Few::new();
         let mut keys = 0;
         // Without offsets in the index, only so much of each value is read.
         let words_to = self.reach.filter(|_| !self.planned.has_offsets);
         for (field, sought) in &self.planned.sought {
             let words = self.words(field, words_to);
             let found = sought.find(&words, self.budget, &mut |query| holds(query))?;
-            marks.extend(found.list.into_iter().map(|mark| Mark { key: mark.key + keys, ..mark }));
+            let before = marks.len();
+            match marks.is_empty() {
+                true => marks = found.list,
+                false => marks.extend(found.list),
+            }
+            let last = marks.len();
+            marks[before..last].iter_mut().for_each(|mark| mark.key += keys);
             keys += found.weights.len() as u32;
         }
         if self.planned.sought.len() > 1 {
@@ -474,11 +484,9 @@ impl Text<'_> {
             if asked.no_match == 0 || first[beginning.clone()].trim_matches(is_blank).is_empty() {
                 return Ok(Vec::new());
             }
-            return Ok(vec![finished(self.write(first, beginning, &[]))]);
+            return Ok(vec![finished(self.write(first, beginning, std::iter::empty())).into()]);
         }
-        // Each value by itself: its passages, its marks, and how many units
-        // are before it.
-        let mut cuts: Vec<(&str, Vec<Fragment>, &[Mark], usize)> = Vec::new();
+        let mut cuts: SmallVec<[Cuts<'_>; 1]> = SmallVec::new();
         let (mut rest, mut base, mut before) = (&mut marks[..], 0, 0);
         for given in self.values {
             let text = &*given.shown;
@@ -492,7 +500,7 @@ impl Text<'_> {
             if !own.is_empty() {
                 let whole = Fragment { start: 0, end: text.len(), marks: 0..own.len(), score: 0.0 };
                 let passages =
-                    if asked.fragments == 0 { vec![whole] } else { passages::passages(text, own, cut) };
+                    if asked.fragments == 0 { smallvec![whole] } else { passages::passages(text, own, cut) };
                 cuts.push((text, passages, own, before));
             }
             base = end + 1;
@@ -515,7 +523,7 @@ impl Text<'_> {
         let all = cuts.iter().flat_map(|(text, passages, marks, _)| {
             passages.iter().map(move |passage| (*text, passage, &marks[passage.marks.clone()]))
         });
-        let mut best: Vec<(usize, _)> = all.enumerate().collect();
+        let mut best: Few<(usize, _)> = all.enumerate().collect();
         if asked.by_score || count > most {
             best.sort_by(|(_, (_, a, _)), (_, (_, b, _))| b.score.total_cmp(&a.score));
             best.truncate(most);
@@ -524,12 +532,12 @@ impl Text<'_> {
             best.sort_unstable_by_key(|(number, _)| *number);
         }
         let write = |(_, (text, passage, marks)): (usize, (&str, &Fragment, &[Mark]))| {
-            finished(self.write(text, passage.start..passage.end, &merged(marks, passage.end)))
+            finished(self.write(text, passage.start..passage.end, merged(marks, passage.end))).into()
         };
         Ok(best.into_iter().map(write).collect())
     }
 
-    fn plain(&self, size: usize, simple: bool, holds: &mut Holds<'_>) -> Result<Vec<String>> {
+    fn plain(&self, size: usize, simple: bool, holds: &mut Holds<'_>) -> Result<Vec<Value>> {
         let asked = &self.planned.asked;
         let mut found: Vec<(f32, usize, String)> = Vec::new();
         let mut before = 0;
@@ -540,7 +548,7 @@ impl Text<'_> {
             let marks = sought.find(&words, self.budget, &mut |query| holds(query))?;
             if asked.fragments == 0 {
                 if !marks.list.is_empty() {
-                    let shown = self.write(text, 0..text.len(), &merged(&marks.list, text.len()));
+                    let shown = self.write(text, 0..text.len(), merged(&marks.list, text.len()));
                     found.push((plain::worth(&marks.list, &marks.weights), found.len(), shown));
                 }
                 continue;
@@ -549,8 +557,8 @@ impl Text<'_> {
             best.sort_by(|(_, a), (_, b)| b.score.total_cmp(&a.score));
             best.truncate(asked.fragments);
             for (number, Fragment { start, end, marks: inside, score }) in best {
-                let marks = merged(&marks.list[inside], end);
-                found.push((score, before + number, self.write(text, start..end, &marks)));
+                let shown = self.write(text, start..end, merged(&marks.list[inside], end));
+                found.push((score, before + number, shown));
             }
             before += count.min(asked.fragments);
         }
@@ -558,7 +566,10 @@ impl Text<'_> {
             let first = &self.values[0];
             let words = self.words_of(&self.planned.field, first, self.reach);
             let shown = plain::beginning(&first.shown, &words, asked.no_match);
-            return Ok(shown.map(|shown| self.write(&first.shown, shown, &[])).into_iter().collect());
+            return Ok(shown
+                .map(|shown| self.write(&first.shown, shown, std::iter::empty()).into())
+                .into_iter()
+                .collect());
         }
         match asked.by_score {
             true => found.sort_by(|a, b| b.0.total_cmp(&a.0)),
@@ -567,10 +578,10 @@ impl Text<'_> {
         if asked.fragments > 0 {
             found.truncate(asked.fragments);
         }
-        Ok(found.into_iter().map(|(.., shown)| shown).collect())
+        Ok(found.into_iter().map(|(.., shown)| shown.into()).collect())
     }
 
-    fn windows(&self, size: usize, margin: usize, edges: &Edges) -> Result<Vec<String>> {
+    fn windows(&self, size: usize, margin: usize, edges: &Edges) -> Result<Vec<Value>> {
         let asked = &self.planned.asked;
         let mut runs: Vec<Run> = Vec::new();
         for (field, sought) in &self.planned.sought {
@@ -587,7 +598,10 @@ impl Text<'_> {
             }
             let first = format!("{} ", self.values[0].shown);
             let shown = windows::beginning(&first, asked.no_match, edges, self.values.len() > 1);
-            return Ok(shown.map(|shown| self.write(&first, shown, &[])).into_iter().collect());
+            return Ok(shown
+                .map(|shown| self.write(&first, shown, std::iter::empty()).into())
+                .into_iter()
+                .collect());
         }
         let mut text = String::with_capacity(self.values.iter().map(|given| given.shown.len() + 1).sum());
         let mut places: Vec<(usize, usize)> = Vec::with_capacity(self.values.len());
@@ -628,20 +642,24 @@ impl Text<'_> {
             let parts = runs[marks].iter().flat_map(|run| run.parts.iter().map(|part| (*part, run.number)));
             let within = parts.filter(|((from, to), _)| *from >= start && *from < end && from < to);
             let clipped: Vec<_> = within.map(|((from, to), n)| (from, to.min(end), n)).collect();
-            self.write(&text, start..end, &clipped)
+            self.write(&text, start..end, clipped.into_iter()).into()
         };
         Ok(found.into_iter().map(write).collect())
     }
 
     /// Writes a part of a text with tags around some places, which are in
     /// order. Of several tags, each number has its own.
-    fn write(&self, text: &str, shown: Range<usize>, places: &[(usize, usize, u32)]) -> String {
+    fn write(
+        &self,
+        text: &str,
+        shown: Range<usize>,
+        places: impl Iterator<Item = (usize, usize, u32)> + Clone,
+    ) -> String {
         let asked = &self.planned.asked;
-        let tag = |tags: &'_ [String], number: u32| match tags.len() {
-            0 => String::new(),
-            many => tags[number as usize % many].clone(),
-        };
-        let mut out = String::with_capacity(shown.len() + 16 * places.len());
+        let (before, after) = (&asked.pre_tags, &asked.post_tags);
+        let length = |tags: &[String]| tags.first().map_or(0, String::len);
+        let room = places.clone().count() * (length(before) + length(after));
+        let mut out = String::with_capacity(shown.len() + room);
         let put = |part: &str, out: &mut String| match asked.html {
             true => part.chars().for_each(|c| match c {
                 '&' => out.push_str("&amp;"),
@@ -655,11 +673,11 @@ impl Text<'_> {
             false => out.push_str(part),
         };
         let mut at = shown.start;
-        for &(start, end, number) in places {
+        for (start, end, number) in places {
             put(&text[at..start], &mut out);
-            out.push_str(&tag(&asked.pre_tags, number));
+            out.push_str(tag(before, number));
             put(&text[start..end], &mut out);
-            out.push_str(&tag(&asked.post_tags, number));
+            out.push_str(tag(after, number));
             at = end;
         }
         put(&text[at..shown.end], &mut out);
@@ -668,16 +686,21 @@ impl Text<'_> {
 }
 
 /// Where to put tags for marks that may overlap, none of them behind `end`.
-fn merged(marks: &[Mark], end: usize) -> Vec<(usize, usize, u32)> {
-    let mut out: Vec<(usize, usize, u32)> = Vec::with_capacity(marks.len());
-    for mark in marks {
-        match out.last_mut() {
-            Some(last) if mark.start < last.1 => last.1 = last.1.max(mark.end),
-            _ => out.push((mark.start, mark.end, 0)),
+fn merged(marks: &[Mark], end: usize) -> impl Iterator<Item = (usize, usize, u32)> + Clone {
+    let mut rest = marks.iter().peekable();
+    std::iter::from_fn(move || {
+        let first = rest.next()?;
+        let mut last = first.end;
+        while let Some(mark) = rest.next_if(|mark| mark.start < last) {
+            last = last.max(mark.end);
         }
-    }
-    out.iter_mut().for_each(|place| place.1 = place.1.min(end));
-    out
+        Some((first.start, last.min(end), 0))
+    })
+}
+
+/// Of several tags, the one for this number.
+fn tag(tags: &[String], number: u32) -> &str {
+    tags.get(number as usize % tags.len().max(1)).map_or("", String::as_str)
 }
 
 /// Runs that were found in several fields, those that overlap as one.
@@ -713,7 +736,9 @@ fn is_blank(c: char) -> bool {
 }
 
 /// Without the spaces around it.
-fn trimmed(text: String) -> String {
-    let inner = text.trim_matches(is_blank);
-    if inner.len() == text.len() { text } else { inner.to_string() }
+fn trimmed(mut text: String) -> String {
+    text.truncate(text.trim_end_matches(is_blank).len());
+    let blank = text.len() - text.trim_start_matches(is_blank).len();
+    text.drain(..blank);
+    text
 }

@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use ruskdb_common::{Problem, Result};
 use ruskdb_split::MappedField;
+use smallvec::SmallVec;
 use tantivy::query::Query;
 use tantivy::schema::Field;
 
@@ -34,12 +35,16 @@ pub(crate) struct Mark {
     pub key: u32,
 }
 
+/// Few enough for most texts to need no memory of their own, of which every
+/// field of every hit would need some.
+pub(crate) type Few<T> = SmallVec<[T; 8]>;
+
 /// Matches in the order of the text.
 #[derive(Debug, Default)]
 pub(crate) struct Marks {
-    pub list: Vec<Mark>,
+    pub list: Few<Mark>,
     /// How much more or less than others a match counts, by its key.
-    pub weights: Vec<f32>,
+    pub weights: Few<f32>,
     /// Where phrases are, if every word counts as itself.
     pub phrases: Vec<Together>,
 }

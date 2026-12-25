@@ -6,7 +6,7 @@ use std::ops::RangeBounds;
 
 use ruskdb_common::Result;
 
-use super::{Budget, Holds, How, Leaf, Looks, Mark, Node, Several, Sought, Test, Together};
+use super::{Budget, Few, Holds, How, Leaf, Looks, Mark, Node, Several, Sought, Test, Together};
 use crate::fuzzy::{ScoredFuzzyQuery, edit_distance};
 use crate::leaf::err;
 use crate::query::Span;
@@ -20,20 +20,20 @@ pub(super) struct Finding<'a> {
     words: &'a [Span],
     /// The numbers of words that are looked for as they are, and where in
     /// `words` they are.
-    exact: Vec<(u32, u32)>,
+    exact: Few<(u32, u32)>,
     budget: &'a Budget,
     holds: &'a mut Holds<'a>,
-    pub marks: Vec<Mark>,
+    pub marks: Few<Mark>,
     /// Keys of words found by a pattern.
     names: HashMap<&'a str, u32>,
-    pub weights: Vec<f32>,
+    pub weights: Few<f32>,
     pub phrases: Vec<Together>,
 }
 
 impl<'a> Finding<'a> {
     pub fn new(sought: &'a Sought, words: &'a [Span], budget: &'a Budget, holds: &'a mut Holds<'a>) -> Self {
         let numbered = words.iter().zip(0..);
-        let mut exact: Vec<(u32, u32)> =
+        let mut exact: Few<(u32, u32)> =
             numbered.filter_map(|(word, n)| Some((sought.numbers.get(&word.text)?, n))).collect();
         exact.sort_unstable();
         Self {
@@ -42,7 +42,7 @@ impl<'a> Finding<'a> {
             exact,
             budget,
             holds,
-            marks: Vec::new(),
+            marks: Few::new(),
             names: HashMap::new(),
             weights: sought.word_weights.iter().chain(&sought.leaf_weights).copied().collect(),
             phrases: Vec::new(),

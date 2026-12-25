@@ -8,7 +8,7 @@
 use std::ops::Range;
 
 use super::boundaries::{Sentences, word_after, word_before};
-use super::{Fragment, Mark};
+use super::{Few, Fragment, Mark};
 
 /// How fast more of the same word stops to count, and what long passages
 /// lose, as in the scores of documents.
@@ -67,8 +67,8 @@ pub(super) enum Cut {
 }
 
 /// Cuts a value into passages around its marks, which are in order.
-pub(super) fn passages(text: &str, marks: &[Mark], cut: Cut) -> Vec<Fragment> {
-    let mut out: Vec<Fragment> = Vec::new();
+pub(super) fn passages(text: &str, marks: &[Mark], cut: Cut) -> Few<Fragment> {
+    let mut out: Few<Fragment> = Few::new();
     let mut sentences = match cut {
         Cut::Sentences(size) => Some((Sentences::new(text), size)),
         Cut::Words => None,
@@ -108,6 +108,10 @@ pub(super) fn passages(text: &str, marks: &[Mark], cut: Cut) -> Vec<Fragment> {
 /// Where a passage ends that has the present sentence and as many as fit
 /// after it.
 fn with_following(text: &str, sentences: &mut Sentences<'_>, start: usize, size: usize) -> usize {
+    if !is_longer(&text[start..], size) {
+        sentences.join_to(text.len());
+        return text.len();
+    }
     loop {
         let end = sentences.end();
         let left = start.saturating_add(size.saturating_mul(3)).saturating_sub(end);
