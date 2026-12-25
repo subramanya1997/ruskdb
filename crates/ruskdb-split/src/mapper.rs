@@ -28,7 +28,7 @@ use crate::flattened::{Flat, with_keys};
 use crate::infer::{as_problem, check_templates};
 use crate::left_out::{LeftOut, left_out, with_vectors};
 use crate::numbers::{IGNORED_FIELD, PLACE_FIELD, ROUTING_FIELD};
-use crate::runtime::{Definition, FieldScript, RuntimeField, calculation, define};
+use crate::runtime::{Defined, Definition, FieldScript, Lookup, RuntimeField, calculation, define};
 use crate::scripted::Calculated;
 use crate::series::{self, Series, dimension_keys};
 use crate::values::{DATE_FORMAT, DATE_NANOS_FORMAT, Reading, Scalar};
@@ -297,6 +297,8 @@ pub struct DocMapper {
     pub(crate) calculated: Option<Arc<Calculated>>,
     /// Fields for searches alone, which hide others of the same name.
     pub(crate) runtime: Arc<BTreeMap<String, MappedField>>,
+    /// The runtime fields that have their values from other indexes.
+    lookups: Arc<BTreeMap<String, Arc<Lookup>>>,
     pub(crate) timestamp: Option<Field>,
     /// The number of the field that each document has to have one value for.
     pub(crate) required_time: Option<usize>,
@@ -796,9 +798,10 @@ impl DocMapper {
             routing: builder.add_text_field(ROUTING_FIELD, whole() | FAST),
             place: builder.add_u64_field(PLACE_FIELD, FAST),
         });
-        let runtime = define(config.mapping.runtime())?.into_iter();
-        let runtime =
-            runtime.map(|(name, field)| (name.clone(), MappedField::computed(&name, field, source)));
+        let Defined { fields: runtime, lookups } = define(config.mapping.runtime())?;
+        let runtime = runtime
+            .into_iter()
+            .map(|(name, field)| (name.clone(), MappedField::computed(&name, field, source)));
         let series = match grows {
             true => Series::new(config, |name| builder.add_text_field(name, TextOptions::default() | FAST))?,
             false => None,
@@ -874,6 +877,7 @@ impl DocMapper {
             with_keys: Arc::new(with_keys),
             others: Arc::new(config.mapping.other_names().into_iter().collect()),
             runtime: Arc::new(runtime.collect()),
+            lookups: Arc::new(lookups),
             timestamp,
             required_time,
             tokenizers,
@@ -912,12 +916,20 @@ impl DocMapper {
     pub fn with_runtime(&self, definitions: &Map<String, Value>) -> Result<Self> {
         let settled = definitions.iter().map(|(name, one)| Ok((name, settle_runtime(name, one)?.into())));
         let settled = settled.collect::<Result<Vec<(&String, Value)>>>()?;
+        let defined = define(settled.iter().map(|(name, field)| (*name, field)))?;
         let mut runtime = BTreeMap::clone(&self.runtime);
-        for (name, field) in define(settled.iter().map(|(name, field)| (*name, field)))? {
+        let mut lookups = BTreeMap::clone(&self.lookups);
+        for (name, field) in defined.fields {
             self.check_shadow(&name)?;
+            lookups.remove(&name);
             runtime.insert(name.clone(), MappedField::computed(&name, field, self.source));
         }
-        Ok(Self { runtime: Arc::new(runtime), ..self.clone() })
+        for (name, lookup) in defined.lookups {
+            self.check_shadow(&name)?;
+            runtime.remove(&name);
+            lookups.insert(name, lookup);
+        }
+        Ok(Self { runtime: Arc::new(runtime), lookups: Arc::new(lookups), ..self.clone() })
     }
 
     /// Refuses a mapping that documents have made grow if it cannot work.
@@ -950,9 +962,10 @@ impl DocMapper {
         self.names.get(name).copied()
     }
 
-    /// Whether a runtime field has this name, whatever else does.
+    /// Whether a runtime field has this name, also one with values of another
+    /// index, whatever else does.
     pub(crate) fn is_hidden(&self, name: &str) -> bool {
-        !self.runtime.is_empty() && self.runtime.contains_key(name)
+        self.runtime.contains_key(name) || self.lookups.contains_key(name)
     }
 
     /// What the field that goes by `name` is called in documents. If a
@@ -982,12 +995,23 @@ impl DocMapper {
 
     /// All there is to know about a field.
     pub fn mapped(&self, name: &str) -> Option<&MappedField> {
-        self.runtime.get(name).or_else(|| self.indexed(name))
+        let given = || self.indexed(name).filter(|_| !self.lookups.contains_key(name));
+        self.runtime.get(name).or_else(given)
     }
 
     /// The same without regard to runtime fields.
     pub fn indexed(&self, name: &str) -> Option<&MappedField> {
         self.names.get(self.given_name(name)).map(|n| &self.fields[*n])
+    }
+
+    /// A field that has its values from another index.
+    pub fn lookup(&self, name: &str) -> Option<&Arc<Lookup>> {
+        self.lookups.get(name)
+    }
+
+    /// All of those.
+    pub fn lookups(&self) -> impl Iterator<Item = (&String, &Arc<Lookup>)> {
+        self.lookups.iter()
     }
 
     /// A field of vectors.
@@ -998,7 +1022,7 @@ impl DocMapper {
 
     /// The fields of vectors, without those that runtime fields hide.
     pub fn vectors(&self) -> impl Iterator<Item = &VectorField> {
-        self.vectors.iter().filter(|field| !self.runtime.contains_key(&*field.name))
+        self.vectors.iter().filter(|field| !self.is_hidden(&field.name))
     }
 
     /// The fields of vectors in documents.
@@ -1047,7 +1071,7 @@ impl DocMapper {
 
     /// The fields of features, without those that runtime fields hide.
     pub fn feature_fields(&self) -> impl Iterator<Item = &FeatureField> {
-        self.features.iter().filter(|field| !self.runtime.contains_key(&*field.name))
+        self.features.iter().filter(|field| !self.is_hidden(&field.name))
     }
 
     /// The fields of features in documents.
@@ -1058,8 +1082,9 @@ impl DocMapper {
     /// The type of a field that is held in a way of its own, and has neither
     /// a column nor values that can be looked up like those of others.
     pub fn special(&self, name: &str) -> Option<Kind> {
-        let vector = self.vector(name).map(|_| Kind::DenseVector);
-        vector.or_else(|| Some(self.feature_field(name)?.options.kind))
+        let vector = || self.vector(name).map(|_| Kind::DenseVector);
+        let feature = || Some(self.feature_field(name)?.options.kind);
+        self.lookup(name).map(|_| Kind::Lookup).or_else(vector).or_else(feature)
     }
 
     /// The analyzer for queries on a text field, if it does not use the
@@ -1241,7 +1266,7 @@ impl DocMapper {
 
     /// Every field there is, sub-fields included, by its own name.
     pub fn all(&self) -> impl Iterator<Item = &MappedField> {
-        let hidden = |field: &&MappedField| self.runtime.contains_key(&field.name);
+        let hidden = |field: &&MappedField| self.is_hidden(&field.name);
         self.fields.iter().filter(move |field| !hidden(field)).chain(self.runtime.values())
     }
 

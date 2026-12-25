@@ -367,6 +367,9 @@ impl Key {
                     return Err(illegal(format!("sorting by [{name}] is not supported yet")));
                 }
                 ("_ignored", Some(_), _) => (By::Column(Held::Text), Held::Text, Kind::Keyword),
+                (name, _, _) if mapper.lookup(name).is_some() => {
+                    return Err(illegal(crate::fetch::no_column(name, Kind::Lookup)));
+                }
                 (_, _, Some(kind)) => {
                     let named = Kind::parse(kind)
                         .ok_or_else(|| illegal(format!("No mapper found for type [{kind}]")))?;
@@ -384,7 +387,7 @@ impl Key {
                 }
                 _ if mapper.special(&key.field).is_some() => {
                     let kind = mapper.special(&key.field).unwrap_or(Kind::SparseVector);
-                    return Err(illegal(crate::fetch::no_column(kind)));
+                    return Err(illegal(crate::fetch::no_column(&key.field, kind)));
                 }
                 _ => {
                     return Err(query_shard(format!(

@@ -89,6 +89,10 @@ impl<'a> Compiler<'a> {
         }
         let (inner, made) = if name == "grok" {
             let grok = Grok::new(&[&texts[0]], &BTreeMap::new(), Naming::Legacy)
+                .and_then(|grok| match grok.warnings() {
+                    [] => Ok(grok),
+                    warnings => Err(format!("emitted warnings: [{}]", warnings.join(", "))),
+                })
                 .map_err(|why| format!("error compiling grok pattern [{}]: {why}", texts[0]));
             ("illegal_argument_exception", grok.map(|grok| Extractor::Grok(Arc::new(grok))))
         } else {

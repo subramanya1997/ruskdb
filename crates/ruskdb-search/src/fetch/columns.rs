@@ -181,7 +181,10 @@ impl ColumnAsked {
         }
         let mut features = mapper.feature_fields().filter(|field| glob(&asked.name, &field.name));
         if let Some(field) = features.next() {
-            return Err(illegal(super::features::no_column(field.options.kind)).into());
+            return Err(illegal(super::features::no_column(&field.name, field.options.kind)).into());
+        }
+        if let Some((name, _)) = mapper.lookups().find(|(name, _)| glob(&asked.name, name)) {
+            return Err(illegal(super::features::no_column(name, Kind::Lookup)).into());
         }
         let format = asked.format.as_deref();
         let mut columns = Vec::new();

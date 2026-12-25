@@ -87,6 +87,12 @@ pub trait Host {
     /// if its values cannot be read this way, as with most `text` fields.
     fn column(&self, field: &str) -> std::result::Result<Option<Column>, String>;
 
+    /// The same for `field('name')`, which may know more fields than `doc`
+    /// does, or have other values for them.
+    fn given(&self, field: &str) -> std::result::Result<Option<Column>, String> {
+        self.column(field)
+    }
+
     /// Adds the values a document has in a column, sorted as doc values are.
     fn read(&self, column: usize, doc: u32, out: &mut Values) -> std::result::Result<(), Refusal>;
 
@@ -482,6 +488,8 @@ pub(crate) struct Docs {
     known: Vec<Option<(Rc<DocField>, Value)>>,
     /// All fields looked up so far, by name.
     named: HashMap<Box<str>, Rc<DocField>>,
+    /// Those that `field('name')` has looked up.
+    given: HashMap<Box<str>, Rc<DocField>>,
     program: Option<Arc<Program>>,
     /// The `_source` last read, and the turn it is from.
     source: Option<(u64, Value)>,
@@ -498,6 +506,7 @@ impl Docs {
         self.turn += 1;
         self.known.fill(None);
         self.named.clear();
+        self.given.clear();
     }
 
     pub fn turn_to(&mut self, doc: u32) {
@@ -580,12 +589,23 @@ impl Docs {
 
     /// A field by name, or none if the mapping does not have it.
     pub fn find(&mut self, name: &str) -> Result<Rc<DocField>> {
-        let field = match self.named.get(name) {
+        self.look_up(name, false)
+    }
+
+    /// The same for `field('name')`.
+    pub fn given(&mut self, name: &str) -> Result<Rc<DocField>> {
+        self.look_up(name, true)
+    }
+
+    fn look_up(&mut self, name: &str, is_given: bool) -> Result<Rc<DocField>> {
+        let fields = if is_given { &mut self.given } else { &mut self.named };
+        let field = match fields.get(name) {
             Some(field) => field.clone(),
             None => {
                 let host =
                     self.host.as_ref().ok_or_else(|| illegal_state("the script has no documents to read"))?;
-                let column = host.column(name).map_err(illegal_argument)?;
+                let column = if is_given { host.given(name) } else { host.column(name) };
+                let column = column.map_err(illegal_argument)?;
                 let field = Rc::new(DocField {
                     name: name.into(),
                     kind: column.map(|c| c.kind),
@@ -593,7 +613,7 @@ impl Docs {
                     loaded: Cell::new(0),
                     values: RefCell::default(),
                 });
-                self.named.insert(name.into(), field.clone());
+                fields.insert(name.into(), field.clone());
                 field
             }
         };

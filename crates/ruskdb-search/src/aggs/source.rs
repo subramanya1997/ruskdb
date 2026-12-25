@@ -363,7 +363,7 @@ impl Source {
                 Kind::DenseVector => {
                     format!("Field [{name}] of type [dense_vector] is not supported for aggregation [{agg}]")
                 }
-                kind => crate::fetch::no_column(kind),
+                kind => crate::fetch::no_column(name, kind),
             }));
         }
         let holder = mapper.holder(name);

@@ -236,7 +236,9 @@ impl QueryBuilder {
 
     /// For an index as it is set up.
     pub fn for_index(config: &IndexConfig) -> Result<Self> {
-        Ok(Self::with_settings(DocMapper::new(config)?, &config.name, Settings::of(config)))
+        let builder = Self::with_settings(DocMapper::new(config)?, &config.name, Settings::of(config));
+        let fields = Fields::new(builder.mapper.clone(), config.name.as_str().into());
+        Ok(Self { fields: Arc::new(fields.with_copies(&config.mapping)), ..builder })
     }
 
     fn with_settings(mapper: DocMapper, index: &str, settings: Settings) -> Self {
@@ -249,7 +251,7 @@ impl QueryBuilder {
     /// The same with the runtime fields that a request brings along.
     pub(crate) fn with_runtime(&self, definitions: &Map<String, Value>) -> Result<Self> {
         let mapper = Arc::new(self.mapper.with_runtime(definitions)?);
-        let fields = Arc::new(Fields::new(mapper.clone(), self.fields.index.clone()));
+        let fields = Arc::new(self.fields.with_mapper(mapper.clone()));
         Ok(Self { mapper, fields, analyzer: self.analyzer.clone(), settings: self.settings.clone() })
     }
 
@@ -277,7 +279,9 @@ impl QueryBuilder {
         let keyed = || self.mapper.keyed(name).map(|keyed| (keyed.field.field, keyed.field.field_type));
         // Neither words nor numbers, so clauses for these do not go for it.
         let features = || self.mapper.feature_field(name).map(|field| (field.field, FieldType::Binary));
-        match self.mapper.field(name).or_else(keyed).or_else(features) {
+        // There is nothing at all of these.
+        let lookup = || self.mapper.lookup(name).map(|_| (self.mapper.source_field(), FieldType::Binary));
+        match self.mapper.field(name).or_else(keyed).or_else(features).or_else(lookup) {
             Some(field) => Ok(field),
             None if self.mapper.vector(name).is_some() => {
                 Err(refused(format!("Field [{name}] of type [dense_vector] doesn't support term queries")))
@@ -738,6 +742,8 @@ fn goes_by_time(request: &Value) -> bool {
                 // The cluster may allow their scripts no longer.
                 || key == "scripted_metric"
                 || (key.contains("script") && script_may_change(value))
+                // Shows what is in another index.
+                || (key == "type" && value == "lookup")
                 || is_inside(key, value, goes_by_time)
                 || goes_by_time(value)
         }),

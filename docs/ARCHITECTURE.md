@@ -892,6 +892,11 @@ document by document.
   Scripted searches give their core back now and then, and end with the
   request's timeout, its cancellation or the client's leaving. The first error
   of a script ends the search and is what the request answers.
+- **Fields without a column**, texts above all, are there for `field('name')`,
+  not for `doc['name']`. Their values come from the source, sorted and rounded
+  as a column would have them (`ruskdb-search/src/scripts/given.rs`). A source
+  is read once for each document, however many of its fields a script asks
+  for, and that takes far longer than looking into columns.
 - **Aggregations** take a script for their values, alone or to change those of
   a field. Its results for the documents that match are written into columns of
   a segment before the aggregations run (`ruskdb-search/src/aggs/made.rs`), so
@@ -907,6 +912,12 @@ document by document.
   rounded as a column would, and only `fields` shows them as the script has
   them. What aggregations find in a split is not kept for later requests when
   runtime fields are involved.
+- **`lookup` fields** (`ruskdb-search/src/service/elsewhere.rs`) are runtime
+  fields that show what documents of another index have, once a page of hits
+  is complete. Each different value they are found by takes one small search,
+  eight at a time. A request may cause 65,536 of them, through no more than
+  five lookups behind each other, and get 128 MiB from them. Answers with such
+  fields are not kept, as the other index may change.
 - **Fields with a script** (`ruskdb-split/src/scripted.rs`) are calculated when
   a document is indexed, right after its other fields are known, and stored
   like any other. A script may read a field that another one makes; then that

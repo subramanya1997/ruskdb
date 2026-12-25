@@ -35,7 +35,7 @@ macro_rules! kinds {
                 match self { $(Kind::$variant => $name,)* }
             }
 
-            pub fn parse(name: &str) -> Option<Self> {
+            fn named(name: &str) -> Option<Self> {
                 match name { $($name => Some(Kind::$variant),)* _ => None }
             }
         }
@@ -95,9 +95,16 @@ kinds! {
     Histogram "histogram",
     ExponentialHistogram "exponential_histogram",
     AggregateMetricDouble "aggregate_metric_double",
+    Lookup "lookup",
 }
 
 impl Kind {
+    /// The type a mapping means by a name. There is none for what only
+    /// runtime fields can be.
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::named(name).filter(|kind| *kind != Kind::Lookup)
+    }
+
     /// How its values are indexed, for those held as one simple value each.
     pub fn field_type(self) -> Option<FieldType> {
         Some(match self {
