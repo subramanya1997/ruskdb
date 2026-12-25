@@ -12,6 +12,7 @@ use super::columns::{ColumnAsked, Format, date_format, parse_date_format, point_
 use super::document::Held;
 use super::features::FeaturePlan;
 use crate::aggs::java_double;
+use crate::query::Occasion;
 use crate::request::{FieldAsked, StoredFields};
 use crate::response::single;
 use crate::service::QueryContext;
@@ -20,6 +21,8 @@ use crate::service::QueryContext;
 #[derive(Debug, Default)]
 pub(crate) struct FieldPlan {
     mapped: BTreeMap<String, Format>,
+    /// Those that the source says nothing about.
+    pub computed: Vec<ColumnAsked>,
     /// Metadata, by name.
     pub system: Vec<String>,
     /// What says which series a document belongs to.
@@ -34,7 +37,7 @@ const READABLE: &[&str] = &[DOC_COUNT, "_id", "_ignored", "_index", MODE_FIELD, 
 const INTERNAL: &[&str] = &["_field_names", "_primary_term", "_seq_no", "_source"];
 
 impl FieldPlan {
-    pub fn resolve(asked: &[FieldAsked], ctx: &QueryContext) -> Result<Self> {
+    pub fn resolve(asked: &[FieldAsked], ctx: &QueryContext, occasion: &Occasion) -> Result<Self> {
         let mut plan = Self { features: FeaturePlan::resolve(asked, ctx)?, ..Self::default() };
         let fails = |name: &str, why: String| {
             let cause = Problem::bad("illegal_argument_exception", why.clone());
@@ -57,6 +60,12 @@ impl FieldPlan {
                 continue;
             }
             for (field, name, _) in ctx.builder.mapper().holders(name) {
+                if field.runtime.is_some() || field.script.is_some() {
+                    plan.computed.retain(|known| known.name != name);
+                    let format = asked.format.as_deref();
+                    plan.computed.push(ColumnAsked::made(field, format, ctx, occasion)?);
+                    continue;
+                }
                 let is_date = matches!(field.kind, Kind::Date | Kind::DateNanos | Kind::DateRange);
                 let is_point = field.kind == Kind::GeoPoint;
                 let format = match &asked.format {

@@ -16,6 +16,7 @@ use tantivy::{Searcher, Term};
 use super::{Part, Scope, SearchService, join_err};
 use crate::leaf::err;
 use crate::query::NOT_SEARCHED;
+use crate::request::RuntimeMappings;
 
 /// Which fields to tell about.
 #[derive(Debug, Default)]
@@ -32,6 +33,8 @@ pub struct FieldsAsked {
     pub unmapped: bool,
     /// Only indexes that can have something for this query.
     pub index_filter: Option<Value>,
+    /// Fields to add to those of the mappings.
+    pub runtime_mappings: Option<RuntimeMappings>,
 }
 
 /// What can be done with a field in one index.
@@ -199,7 +202,7 @@ fn fields_of(mapping: &Mapping, mapper: &DocMapper, asked: &FieldsAsked, filters
     }
     if !filters.only_metadata {
         // What fields bring along is not in the mapping.
-        let parts = mapper.all().iter().filter(|field| field.part.is_some() && !filters.no_sub_fields);
+        let parts = mapper.all().filter(|field| field.part.is_some() && !filters.no_sub_fields);
         for field in parts.filter(|field| named(&field.name)) {
             fields.insert(field.name.clone(), Capability::of_part(field));
         }
@@ -217,7 +220,30 @@ fn fields_of(mapping: &Mapping, mapper: &DocMapper, asked: &FieldsAsked, filters
             }
         }
     }
+    fields.extend(runtime_fields(mapper).into_iter().filter(|(path, _)| named(path)));
     fields.retain(|_, found| typed(found));
+    fields
+}
+
+/// The runtime fields, with those that have others in them.
+fn runtime_fields(mapper: &DocMapper) -> Fields {
+    let mut fields = Fields::new();
+    for field in mapper.runtime_fields() {
+        let Some(runtime) = &field.runtime else { continue };
+        let member = runtime.script.as_ref().and_then(|script| script.member.as_ref());
+        if let Some(member) = member {
+            let whole = &field.name[..field.name.len() - member.len() - 1];
+            fields.insert(whole.to_string(), Capability::of_object(Kind::Object));
+        }
+        let found = Capability {
+            kind: family(field.kind),
+            searchable: true,
+            aggregatable: true,
+            meta: runtime.meta.clone(),
+            ..Capability::default()
+        };
+        fields.insert(field.name.clone(), found);
+    }
     fields
 }
 
@@ -258,6 +284,7 @@ fn sign_of(path: &str, mapping: &Mapping, mapper: &DocMapper) -> Option<Sign> {
     let target = mapping.get(path).filter(|field| field.kind == Kind::Alias);
     let path = target.and_then(|field| field.text("path")).unwrap_or(path);
     match mapper.mapped(path) {
+        Some(field) if field.runtime.is_some() => None,
         Some(field) if field.kept && !field.indexed => listed(path),
         Some(field) => Some(Sign::Of(field.field)),
         None => mapper.vector(path).and_then(|_| listed(path)),
@@ -412,15 +439,15 @@ impl SearchService {
         let filters = Filters::parse(&asked.filters)?;
         let mut parts = self.parts(scope.into()).await?;
         if let Some(filter) = &asked.index_filter {
-            parts = self.possible(parts, filter).await?;
+            parts = self.possible(parts, filter, asked.runtime_mappings.as_ref()).await?;
         }
         let mut indexes = BTreeMap::new();
         for part in parts {
-            let ctx = self.context(&part.manifest)?;
+            let ctx = self.context_with(&part.manifest, asked.runtime_mappings.as_ref()).await?;
             let mapping = &part.manifest.config.mapping;
             let mut fields = fields_of(mapping, ctx.builder.mapper(), asked, &filters);
             if asked.only_filled {
-                let filled = self.filled(&part, &fields).await?;
+                let filled = self.filled(&part, ctx.builder.mapper(), &fields).await?;
                 fields.retain(|path, _| filled.contains(path));
             }
             if !filters.no_parents {
@@ -432,10 +459,8 @@ impl SearchService {
     }
 
     /// Those of `fields` that documents have values for.
-    async fn filled(&self, part: &Part, fields: &Fields) -> Result<HashSet<String>> {
+    async fn filled(&self, part: &Part, mapper: &DocMapper, fields: &Fields) -> Result<HashSet<String>> {
         let manifest = &part.manifest;
-        let ctx = self.context(manifest)?;
-        let mapper = ctx.builder.mapper();
         let mut wanted: Vec<(String, Sign)> = Vec::new();
         let mut filled = HashSet::new();
         let has_documents = manifest.splits.iter().any(|split| split.num_docs > 0);

@@ -139,8 +139,11 @@ impl Highlighter {
             _ => ToMark { query: Box::new(AllQuery), has_vectors: false },
         };
         query.has_vectors |= beside_vectors;
-        let of_words: HashSet<Field> =
-            mapper.all().iter().filter(|field| is_words(field)).map(|field| field.field).collect();
+        let of_words: HashSet<Field> = mapper
+            .all()
+            .filter(|field| is_words(field) && field.runtime.is_none())
+            .map(|field| field.field)
+            .collect();
         let most = ctx.number_setting("highlight.max_number_of_fragments", MAX_FRAGMENTS);
         let mut fields: Vec<Planned> = Vec::new();
         let mut places: HashMap<&str, usize> = HashMap::new();
@@ -177,6 +180,11 @@ impl Highlighter {
         }
         let limit = ctx.number_setting("highlight.max_analyzed_offset", MAX_ANALYZED);
         Ok(Self { fields, limit: usize::try_from(limit).unwrap_or(usize::MAX), budget })
+    }
+
+    /// The fields that may be shown.
+    pub fn fields(&self) -> impl Iterator<Item = &MappedField> {
+        self.fields.iter().filter(|planned| planned.style.is_ok()).map(|planned| &planned.field)
     }
 
     /// `{"field": ["fragment", ...]}` for the fields that matched. `holds`

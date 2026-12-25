@@ -263,13 +263,16 @@ fn find(name: &str, transient: &Settings, persistent: &Settings) -> String {
     transient.get(name).or(persistent.get(name)).cloned().or_else(default).unwrap_or_default()
 }
 
+/// Finds the value of a setting by its name.
+type Settled<'a> = dyn Fn(&str) -> String + 'a;
+
 /// What `read` makes of the settings of the cluster, which it is given by
 /// name. Those of other nodes count once they are `max_staleness` old.
 fn rule<T: 'static>(
     metastore: &Metastore,
     transient: &Transient,
     max_staleness: Duration,
-    read: fn(&dyn Fn(&str) -> String) -> T,
+    read: fn(&Settled<'_>) -> T,
 ) -> Rule<T> {
     let (metastore, transient) = (metastore.clone(), transient.clone());
     Box::new(move || {

@@ -7,7 +7,7 @@ use tantivy::query::{AllQuery, EmptyQuery};
 use super::failures::Stop;
 use super::{Moment, Part, SearchService};
 use crate::query::QueryBuilder;
-use crate::request::{SearchRequest, TrackTotal};
+use crate::request::{RuntimeMappings, SearchRequest, TrackTotal};
 
 /// What a filter lets through of an index, as far as that can be told
 /// without a look at its documents.
@@ -94,6 +94,10 @@ impl Chance {
         let is_settled = match kind {
             "range" => {
                 let mapped = field().and_then(|name| builder.mapper().mapped(name));
+                // Finding out about these would take a script.
+                if mapped.is_some_and(|field| field.runtime.is_some()) {
+                    return Perhaps(None);
+                }
                 if mapped.is_some_and(|field| matches!(field.kind, Kind::Date | Kind::DateNanos)) {
                     return Perhaps(Some(dsl.clone()));
                 }
@@ -114,17 +118,23 @@ impl Chance {
 
 impl SearchService {
     /// Leaves out the indexes that can have nothing for a filter.
-    pub(super) async fn possible(&self, parts: Vec<Part>, filter: &Value) -> Result<Vec<Part>> {
+    pub(super) async fn possible(
+        &self,
+        parts: Vec<Part>,
+        filter: &Value,
+        runtime: Option<&RuntimeMappings>,
+    ) -> Result<Vec<Part>> {
         let request = |query: Value| SearchRequest {
             query: Some(query),
             size: 0,
             terminate_after: Some(1),
+            runtime_mappings: runtime.cloned(),
             track_total: TrackTotal::Exact,
             ..SearchRequest::default()
         };
         let mut possible = Vec::with_capacity(parts.len());
         for part in parts {
-            let ctx = self.context(&part.manifest)?;
+            let ctx = self.context_with(&part.manifest, runtime).await?;
             // The whole filter has to make sense. If it does not for the
             // fields of an index, searching that will tell.
             match ctx.builder.build(filter).map_err(Stop::of_query) {
@@ -160,7 +170,7 @@ mod tests {
 
     #[test]
     fn a_filter_is_settled_by_what_is_the_same_for_all_documents() {
-        let mapping = json!({ "properties": { "k": { "type": "keyword" }, "n": { "type": "long" }, "t": { "type": "date" } } });
+        let mapping = json!({ "properties": { "k": { "type": "keyword" }, "n": { "type": "long" }, "t": { "type": "date" } }, "runtime": { "made": { "type": "date" } } });
         let mapping = Mapping::from_request(&mapping).unwrap();
         let config =
             IndexConfig { format: CURRENT_FORMAT, name: "a".into(), mapping, ..IndexConfig::default() };
@@ -196,6 +206,8 @@ mod tests {
             word(),
             json!({ "range": { "n": { "gte": 1 } } }),
             json!({ "match": { "other": "x" } }),
+            json!({ "range": { "made": { "gte": 1 } } }),
+            json!({ "exists": { "field": "made" } }),
             json!({ "bool": { "must_not": [word(), time()] } }),
             any(json!([time(), word()])),
             json!({ "function_score": { "query": all(), "min_score": 9 } }),

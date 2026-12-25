@@ -13,6 +13,7 @@ use super::answer::{Answer, Answers, Finishing};
 use super::block::{Budget, Collector, Subs};
 use super::bucket::significant::Wanted;
 use super::doc_counts::DocCounts;
+use super::made::Sight;
 use super::meter::Meters;
 use super::options::{Options, closest, refused, token, unparsable};
 use super::partial::Partial;
@@ -56,6 +57,7 @@ pub(crate) struct Segment<'a> {
     /// Whether no other segment takes part in the request.
     pub alone: bool,
     pub budget: &'a Arc<Budget>,
+    pub sight: &'a Sight<'a>,
     pub meters: Option<&'a Arc<Meters>>,
     /// If some of its documents may stand for several.
     pub doc_counts: Option<&'a DocCounts>,

@@ -1,5 +1,7 @@
 //! Which fields there are and what can be done with them.
 
+use std::sync::Arc;
+
 use axum::Json;
 use axum::extract::{Path, State};
 use ruskdb_common::{Error, Problem, Result, java_text};
@@ -21,6 +23,7 @@ fn fields_asked(asked: &Asked) -> Result<FieldsAsked> {
     let flag = |name: &str| asked.params.flag(name);
     let in_url = asked.params.get("fields").is_some();
     let mut fields = FieldsAsked {
+        runtime_mappings: None,
         names: list(asked.params.text("fields")),
         filters: list(asked.params.text("filters")),
         types: list(asked.params.text("types")),
@@ -52,9 +55,8 @@ fn fields_asked(asked: &Asked) -> Result<FieldsAsked> {
                             token(&value)
                         )));
                     }
-                    ("runtime_mappings", Value::Object(none)) if none.is_empty() => {}
-                    ("runtime_mappings", _) => {
-                        return Err(Error::invalid("[runtime_mappings] is not supported yet"));
+                    ("runtime_mappings", Value::Object(runtime)) => {
+                        fields.runtime_mappings = Some(Arc::new(runtime)).filter(|fields| !fields.is_empty());
                     }
                     (key, _) => return Err(wrong(format!("unknown field [{key}]"))),
                 }

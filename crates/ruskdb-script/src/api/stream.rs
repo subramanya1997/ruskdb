@@ -15,7 +15,7 @@ use crate::text::{Out, java_double};
 use crate::types::{self, ClassId, Ty, ty};
 use crate::value::{List, ListKind, Object, Value};
 use crate::vm::{Vm, order};
-use crate::walk::{Cursor, Walk};
+use crate::walk::{Cursor, Rest, Walk};
 
 /// Java runs out of stack if there are many more steps than this.
 const MOST_STEPS: usize = 5_000;
@@ -432,6 +432,11 @@ fn iterator(vm: &mut Vm, args: &[Value]) -> Result {
     Ok(Cursor::value(Walk::items(all(vm, &args[0])?.1.into_vec())))
 }
 
+fn spliterator(vm: &mut Vm, args: &[Value]) -> Result {
+    let items = all(vm, &args[0])?.1.into_vec();
+    Ok(Value::obj(Rest(RefCell::new(items.into_iter()))))
+}
+
 fn itself(_: &mut Vm, args: &[Value]) -> Result {
     Ok(args[0].clone())
 }
@@ -645,6 +650,7 @@ macro_rules! number_stream {
             .method(concat!("void forEach(", $name, "Consumer)"), for_each)
             .method(concat!("void forEachOrdered(", $name, "Consumer)"), for_each)
             .method("Iterator iterator()", iterator)
+            .method("Spliterator spliterator()", spliterator)
             .method(concat!($name, "Stream limit(long)"), limit)
             .method(concat!($name, "Stream map(", $name, "UnaryOperator)"), map_same)
             .method(concat!("Stream mapToObj(", $name, "Function)"), |_, a| map_to(a, types::STREAM))
@@ -671,6 +677,7 @@ pub(super) fn install(b: &mut Builder) {
         })
         .method("boolean isParallel()", |_, _| Ok(Value::Bool(false)))
         .method("Iterator iterator()", iterator)
+        .method("Spliterator spliterator()", spliterator)
         .method("BaseStream sequential()", itself)
         .method("BaseStream unordered()", itself);
     let of_all: Native = |_, a| Ok(over(&a[0]));

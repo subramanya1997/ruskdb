@@ -430,7 +430,7 @@ impl Bound for BoundRanges {
     }
 
     fn collector(&self, segment: &Segment<'_>, subs: Subs) -> Result<Box<dyn Collector>> {
-        let mut column = self.values.open(segment.reader)?;
+        let mut column = self.values.open(segment)?;
         if let Some(distances) = self.distances {
             column = column.mapped(Held::Double, (0, u64::MAX), move |point| distances.raw(point));
         }

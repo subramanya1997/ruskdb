@@ -6,7 +6,6 @@ use std::cmp::Ordering;
 use ruskdb_common::{Problem, Result};
 use ruskdb_geo::{Point, geohash_number, letters_for, metres_of, name_of_geohash, tile_of};
 use serde_json::Value;
-use tantivy::SegmentReader;
 use tantivy::columnar::MonotonicallyMappableToU64;
 
 use super::counter::Counter;
@@ -267,7 +266,7 @@ impl Gridded {
     /// The number of each point's cell instead of the point. Points outside
     /// have the number after the last. `backwards`, the last cell is the
     /// first.
-    fn open(self, values: &Values, segment: &SegmentReader, backwards: bool) -> Result<Column> {
+    fn open(self, values: &Values, segment: &Segment<'_>, backwards: bool) -> Result<Column> {
         let count = self.cells.count();
         let number = move |raw: u64| {
             let held = i64::from_u64(raw);
@@ -282,7 +281,7 @@ impl Gridded {
     }
 
     /// The same where documents with no point inside have no value.
-    pub fn inside(self, values: &Values, segment: &SegmentReader) -> Result<Column> {
+    pub fn inside(self, values: &Values, segment: &Segment<'_>) -> Result<Column> {
         let column = self.open(values, segment, false)?;
         Ok(if self.window.is_some() { column.only_below(self.cells.count()) } else { column })
     }
@@ -349,7 +348,7 @@ impl Bound for BoundGrid {
     }
 
     fn collector(&self, segment: &Segment<'_>, subs: Subs) -> Result<Box<dyn Collector>> {
-        let column = self.points.open(&self.values, segment.reader, true)?;
+        let column = self.points.open(&self.values, segment, true)?;
         let allowed = match self.points.window {
             None => Allowed::All,
             Some(_) => Allowed::Below(self.points.cells.count()),

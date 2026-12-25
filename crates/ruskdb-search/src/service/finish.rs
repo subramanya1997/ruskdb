@@ -64,7 +64,7 @@ impl SearchService {
         if parts.len() > 1 && in_order(request, moment) {
             return self.search_in_turn(parts, request, moment).await;
         }
-        let request = &*self.comparable(parts, request, moment)?;
+        let request = &*self.comparable(parts, request, moment).await?;
         let everywhere = Everywhere::new(parts, request, moment);
         // A search within another goes by what that goes by.
         let across = (request.scores_across && parts.len() > 1).then_some(&everywhere);
@@ -117,6 +117,7 @@ impl SearchService {
             let search = SearchRequest {
                 size: 0,
                 query: lookup.query.clone(),
+                runtime_mappings: request.runtime_mappings.clone(),
                 timeout: request.timeout,
                 all_or_nothing: request.all_or_nothing,
                 ..SearchRequest::default()
@@ -133,7 +134,7 @@ impl SearchService {
     /// The request with whole numbers of one index and fractions of another
     /// both sorted by as fractions, so that the last value of a page means the
     /// same to each.
-    fn comparable<'a>(
+    async fn comparable<'a>(
         &self,
         parts: &[Part],
         request: &'a SearchRequest,
@@ -150,7 +151,9 @@ impl SearchService {
             }
             let mut kinds = HashSet::new();
             for part in parts.iter().filter(|part| part.gone.is_none()) {
-                let ctx = self.context(&part.manifest)?;
+                // One that cannot be made sense of is reported by the search.
+                let ctx = self.context_with(&part.manifest, request.runtime_mappings.as_ref()).await;
+                let Ok(ctx) = ctx else { continue };
                 let kind = match ctx.builder.mapper().mapped(&key.field) {
                     Some(field) => Some(field.kind),
                     None => key.unmapped_type.as_deref().and_then(Kind::parse),
@@ -365,6 +368,7 @@ impl SearchService {
             let place = (*at, *split);
             async move {
                 let open = found.splits[split].clone();
+                self.number_scripts(fetcher.ctx(), &found.work.0, &open).await?;
                 // Read once for each split, and kept.
                 let numbers = match fetcher.needs_numbers() {
                     true => {

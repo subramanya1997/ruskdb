@@ -32,7 +32,7 @@ use ruskdb_split::{
     DeletedDocs, DocMapper, MappedField, SplitCache, SplitDirectory, SplitNumbers, Versions, read_error,
 };
 use ruskdb_storage::Storage;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use tantivy::schema::Schema;
 use tantivy::{Executor, Index, ReloadPolicy, Searcher};
 use tokio::sync::OnceCell;
@@ -40,9 +40,10 @@ use tokio::sync::OnceCell;
 use self::everywhere::Everywhere;
 use crate::aggs::{self, MAX_BUCKETS};
 use crate::leaf::SplitStats;
+use crate::query::mishap::Mishap;
 use crate::query::{QueryBuilder, changes_with_time};
 use crate::ranking::SortValue;
-use crate::request::{SearchRequest, SourceFilter, StoredFields, TrackTotal};
+use crate::request::{RuntimeMappings, SearchRequest, SourceFilter, StoredFields, TrackTotal};
 use crate::response::{Hit, SearchResponse};
 use crate::restrict::IdHashes;
 use crate::suggest::Vocabulary;
@@ -114,7 +115,7 @@ impl Default for SearchConfig {
 pub(crate) struct QueryContext {
     /// Another one each time a mapping or a setting has changed.
     pub number: u64,
-    pub config: IndexConfig,
+    pub config: Arc<IndexConfig>,
     pub builder: QueryBuilder,
     /// The fields whose values are copied to another, by that one.
     copies: BTreeMap<String, Vec<String>>,
@@ -139,7 +140,14 @@ impl QueryContext {
             Some(_) => long.map(|leaf| leaf.path).collect(),
             None => Vec::new(),
         };
-        Ok(Self { number, config: config.clone(), builder, copies, long_fields })
+        Ok(Self { number, config: Arc::new(config.clone()), builder, copies, long_fields })
+    }
+
+    fn with_runtime(&self, definitions: &Map<String, Value>) -> Result<Self> {
+        let builder = self.builder.with_runtime(definitions)?;
+        let (config, copies, long_fields) =
+            (self.config.clone(), self.copies.clone(), self.long_fields.clone());
+        Ok(Self { number: self.number, config, builder, copies, long_fields })
     }
 
     /// A setting of the index that is a number, which may be given as text.
@@ -475,7 +483,7 @@ impl SearchService {
             if std::ptr::eq(seen.as_ptr(), Arc::as_ptr(manifest)) {
                 return Ok(ctx.clone());
             }
-            if ctx.config == manifest.config {
+            if *ctx.config == manifest.config {
                 *seen = Arc::downgrade(manifest);
                 return Ok(ctx.clone());
             }
@@ -483,6 +491,20 @@ impl SearchService {
         let ctx = Arc::new(QueryContext::new(&manifest.config)?);
         self.inner.contexts.lock().insert(name.clone(), (Arc::downgrade(manifest), ctx.clone()));
         Ok(ctx)
+    }
+
+    /// The same with the runtime fields that a request brings along.
+    async fn context_with(
+        &self,
+        manifest: &Arc<Manifest>,
+        runtime: Option<&RuntimeMappings>,
+    ) -> Result<Arc<QueryContext>> {
+        let ctx = self.context(manifest)?;
+        let Some(definitions) = runtime.cloned() else { return Ok(ctx) };
+        // Scripts take a while to compile.
+        let _turn = self.inner.slow_builds.acquire().await.map_err(Error::internal)?;
+        let made = tokio::task::spawn_blocking(move || ctx.with_runtime(&definitions));
+        made.await.map_err(join_err)?.map(Arc::new)
     }
 
     /// The open reader of a split, with every field of `schema`: one that was
@@ -634,6 +656,17 @@ impl SearchService {
             .map_err(join_err)?
         };
         opened.get_or_try_init(open).await.cloned()
+    }
+
+    /// Lets scripts read the versions and sequence numbers in a split, if any
+    /// is going to.
+    async fn number_scripts(&self, ctx: &QueryContext, mishap: &Mishap, split: &OpenSplit) -> Result<()> {
+        if mishap.asks_numbers() {
+            let fields = ctx.builder.fields();
+            let numbers = self.numbers(&fields.index, split).await?;
+            fields.numbers.learn(split.searcher.segment_readers(), &numbers);
+        }
+        Ok(())
     }
 
     pub async fn count(&self, scope: impl Into<Scope<'_>>, query: Option<serde_json::Value>) -> Result<u64> {

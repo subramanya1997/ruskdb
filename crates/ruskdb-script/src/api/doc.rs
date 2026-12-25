@@ -290,19 +290,14 @@ pub(crate) fn collect(value: &Value, out: &mut Values) {
     }
 }
 
-/// Puts what a composite field emitted together by name.
-pub(crate) fn composite(emitted: Vec<Value>) -> Result<Vec<(String, Vec<Json>)>> {
-    let mut fields: Vec<(String, Vec<Json>)> = Vec::new();
-    for pair in &emitted {
+/// Passes on what a composite field emitted: names and values.
+pub(crate) fn composite(emitted: &[Value], out: &mut impl FnMut(&str, Json)) -> Result<()> {
+    for pair in emitted {
         let Value::List(pair) = pair else { continue };
         let (name, value) = (pair.get(0).unwrap_or_default(), pair.get(1).unwrap_or_default());
-        let (name, value) = (name.as_str()?, json::to_json(&value)?);
-        match fields.iter_mut().find(|(known, _)| known == name) {
-            Some((_, values)) => values.push(value),
-            None => fields.push((name.to_string(), vec![value])),
-        }
+        out(name.as_str()?, json::to_json(&value)?);
     }
-    Ok(fields)
+    Ok(())
 }
 
 // Grok and dissect.

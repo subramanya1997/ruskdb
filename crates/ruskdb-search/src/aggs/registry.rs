@@ -137,7 +137,7 @@ pub(crate) fn parse(kind: &str, name: &str, options: &Options<'_>) -> Result<Opt
             leaf(Percentiles::parse(kind, name, options)?)
         }
         "weighted_avg" => leaf(WeightedAvg::parse(options)?),
-        "matrix_stats" => leaf(MatrixStats::parse(options)?),
+        "matrix_stats" => leaf(MatrixStats::parse(name, options)?),
         "string_stats" => leaf(StringStats::parse(options)?),
         // What is below it is taken, but there is no answer of it.
         "scripted_metric" => agg(ScriptedMetric::parse(options)?),

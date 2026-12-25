@@ -6,6 +6,7 @@ mod features;
 mod fields;
 mod vectors;
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use ruskdb_common::{DOC_COUNT, Error, KeptSource, MODE_FIELD, Problem, Result};
@@ -73,6 +74,8 @@ pub(crate) struct Fetcher {
     named: Vec<(String, Box<dyn Query>)>,
     named_scores: bool,
     highlighter: Option<Highlighter>,
+    /// The fields to highlight whose values a script makes.
+    marked: Vec<ColumnAsked>,
     /// Told what goes wrong with a hit, which fails its index only.
     mishap: Mishap,
     /// Measures the steps, if somebody wants to know.
@@ -120,7 +123,7 @@ impl Fetcher {
         let scripts = scripts.collect::<Result<_>>()?;
         let mut columns: Vec<ColumnAsked> = Vec::new();
         for asked in &request.docvalue_fields {
-            columns.extend(ColumnAsked::resolve(asked, ctx, index)?);
+            columns.extend(ColumnAsked::resolve(asked, ctx, index, occasion)?);
         }
         let builder = &ctx.builder;
         let chooses = request.source_filter.as_ref().is_some_and(SourceFilter::chooses);
@@ -129,6 +132,17 @@ impl Fetcher {
                 "unable to fetch fields from _source field: _source is disabled in the mappings for index [{index}]"
             )));
         }
+        let highlighter = match &request.highlight {
+            Some(spec) => {
+                let query = request.query.as_ref();
+                Some(Highlighter::new(ctx, spec, query, !request.knn.is_empty(), occasion)?)
+            }
+            None => None,
+        };
+        let marked = highlighter.iter().flat_map(Highlighter::fields);
+        let marked = marked.filter(|field| field.runtime.is_some() || field.script.is_some());
+        let marked =
+            marked.map(|field| ColumnAsked::made(field, None, ctx, occasion)).collect::<Result<_>>()?;
         // Of clauses with the same name the last one counts.
         named.reverse();
         named.sort_by(|a, b| a.0.cmp(&b.0));
@@ -143,7 +157,7 @@ impl Fetcher {
             with_id: request.stored_fields != Some(StoredFields::None) || !request.script_fields.is_empty(),
             with_source: request.returns_source(),
             filter,
-            fields: FieldPlan::resolve(&request.fields, ctx)?,
+            fields: FieldPlan::resolve(&request.fields, ctx, occasion)?,
             stored: StoredPlan::resolve(request.stored_fields.as_ref(), ctx)?,
             reshapes: request.force_synthetic_source
                 && *builder.mapper().kept_source() != KeptSource::Synthetic,
@@ -156,13 +170,8 @@ impl Fetcher {
             explain,
             named,
             named_scores: request.named_scores,
-            highlighter: match &request.highlight {
-                Some(spec) => {
-                    let query = request.query.as_ref();
-                    Some(Highlighter::new(ctx, spec, query, !request.knn.is_empty(), occasion)?)
-                }
-                None => None,
-            },
+            highlighter,
+            marked,
             mishap: occasion.mishap.clone(),
             clock: request.profile.then(Clock::default),
         })
@@ -174,6 +183,10 @@ impl Fetcher {
 
     pub fn index(&self) -> &str {
         &self.index
+    }
+
+    pub fn ctx(&self) -> &QueryContext {
+        &self.ctx
     }
 
     /// Whether versions or sequence numbers are wanted, which are read apart
@@ -222,8 +235,20 @@ impl Fetcher {
             score: candidate.score,
             ..Hit::default()
         };
+        let made = self.marked.iter().map(|field| {
+            let values = self.timed(Step::Highlight, || opened.show(segment, field, doc, None))?;
+            Ok((field.name.clone(), values))
+        });
+        let made = made.collect::<Result<HashMap<_, _>>>()?;
         let mut holds = |query: &Arc<dyn Query>| opened.holds(query, split.searcher(), address);
-        self.read_source(mapper.source_of(&stored), mapper.held_apart(&stored), doc, &mut holds, &mut hit)?;
+        let (raw, apart) = (mapper.source_of(&stored), mapper.held_apart(&stored));
+        self.read_source(raw, apart, made, doc, &mut holds, &mut hit)?;
+        for field in &self.fields.computed {
+            let values = self.timed(Step::Fields, || opened.show(segment, field, doc, None))?;
+            if !values.is_empty() {
+                hit.fields.insert(field.name.clone(), values.into());
+            }
+        }
         // What `fields` shows is not shown again as `docvalue_fields` would,
         // but values that are stored are followed by those.
         let from_source: Vec<String> = match self.columns.is_empty() {
@@ -367,11 +392,12 @@ impl Fetcher {
     }
 
     /// Fills in everything that comes from the source, or from the values
-    /// that are held `apart` from it.
+    /// that are held `apart` from it or `made` for highlighting.
     fn read_source(
         &self,
         raw: Option<&str>,
         apart: Option<&str>,
+        made: HashMap<String, Vec<Value>>,
         doc: DocId,
         holds: &mut Holds<'_>,
         hit: &mut Hit,
@@ -392,7 +418,7 @@ impl Fetcher {
         if !looks_into && filter.is_none() {
             return Ok(());
         }
-        let held = self.timed(Step::Source, || Held::new(raw, apart));
+        let held = self.timed(Step::Source, || Held::new(raw, apart).with(made));
         if let Some(highlighter) = &self.highlighter {
             let place = Place { index: &self.index, doc };
             let found = self.timed(Step::Highlight, || highlighter.highlight(&self.ctx, &held, place, holds));
@@ -446,6 +472,7 @@ pub(crate) fn explained(explanation: &Explanation, schema: &Schema) -> Result<Va
     fn shape(node: &Value, schema: &Schema) -> Value {
         let mut description = match node["description"].as_str().unwrap_or_default() {
             "AllQuery" => "*:*".to_string(),
+            "BooleanClause. sum of ..." => "sum of:".to_string(),
             description => with_names(description, schema),
         };
         for context in node["context"].as_array().into_iter().flatten().filter_map(Value::as_str) {

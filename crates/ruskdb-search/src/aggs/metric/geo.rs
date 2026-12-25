@@ -194,7 +194,7 @@ impl Bound for BoundPoints {
     }
 
     fn collector(&self, segment: &Segment<'_>, _: Subs) -> Result<Box<dyn Collector>> {
-        let column = self.values.open(segment.reader)?;
+        let column = self.values.open(segment)?;
         let lease = Lease::new(segment.budget);
         Ok(Box::new(PointsCollector { column, fetched: Fetched::default(), all: Vec::new(), lease }))
     }

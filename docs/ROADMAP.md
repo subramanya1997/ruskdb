@@ -183,7 +183,10 @@ Goal: filtered approximate nearest-neighbour search with a cold query in single-
 - [x] `ruskdb-script`: Painless, Lucene expressions and Mustache templates, compared with a real server
 - [x] Scripts in `_update`, `_update_by_query`, `_reindex` and `_bulk`, stored scripts
 - [x] Scripts in searches: `script` and `script_score` queries, `script_fields`, `_script` sorts, rescoring
-- [ ] Scripts where else Elasticsearch takes them: runtime fields, aggregations
+- [x] Runtime fields, in mappings and in requests, for queries, sorting, `fields` and aggregations; `dynamic: runtime`
+- [x] Fields with a `script`, calculated when a document is indexed
+- [ ] Scripts in aggregations
+- [ ] Runtime fields of the types `geo_point` and `lookup`
 - [x] Ingest pipelines: 39 processors, `default_pipeline` and `final_pipeline`, `reroute`, `_simulate` for pipelines and for whole writes
 - [ ] Refused so far: the processors `attachment`, `enrich`, `geoip`, `ip_location`, `inference`, `redact` and `set_security_user`, kinds of devices in `user_agent`, full names of time zones when dates are written
 - [x] Data streams, their aliases, settings and mappings, `_rollover`, `_modify`, `_migrate`, `_stats`

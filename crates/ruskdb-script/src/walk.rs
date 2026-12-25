@@ -176,6 +176,19 @@ impl Object for Cursor {
     }
 }
 
+/// What is left of a collection to go through, as `spliterator()` gives it.
+pub(crate) struct Rest(pub RefCell<std::vec::IntoIter<Value>>);
+
+impl Object for Rest {
+    fn class(&self) -> ClassId {
+        types::SPLITERATOR
+    }
+
+    fn refers(&self, visit: &mut dyn FnMut(&Value)) {
+        self.0.borrow().as_slice().iter().for_each(visit);
+    }
+}
+
 /// An entry of a map, or one made by the script.
 pub(crate) struct Entry {
     pub map: Option<Rc<Map>>,

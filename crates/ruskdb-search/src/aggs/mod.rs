@@ -13,6 +13,7 @@ mod column;
 mod compare;
 mod decimal;
 mod doc_counts;
+mod made;
 mod meter;
 mod metric;
 pub(crate) mod options;
@@ -73,6 +74,8 @@ pub(crate) struct Request {
     /// Whether the answer for a split can change although its documents do
     /// not: with time, or with the splits before it.
     pub is_fleeting: bool,
+    /// The fields whose values it reads, and maybe others.
+    fields: Vec<String>,
     /// Whether scripts finish the answers, and whether any of them is one of
     /// the cluster's.
     pub has_scripts: bool,
@@ -87,7 +90,9 @@ pub(crate) struct Request {
 
 impl Request {
     pub fn parse(json: &Value) -> Result<Self> {
-        Ok(Self::of(tree::parse(json)?, crate::query::changes_with_time(json)))
+        let mut fields = Vec::new();
+        named_fields(json, &mut fields);
+        Ok(Self { fields, ..Self::of(tree::parse(json)?, crate::query::changes_with_time(json)) })
     }
 
     fn of(level: Level, mut is_fleeting: bool) -> Self {
@@ -109,6 +114,7 @@ impl Request {
                 calls_scripts |= script.is_stored();
             }
         });
+        let fields = Vec::new();
         Self {
             level,
             count,
@@ -118,6 +124,7 @@ impl Request {
             is_fleeting,
             has_scripts,
             calls_scripts,
+            fields,
             has_scripted_metrics,
             has_buckets,
             counts_once: false,
@@ -144,15 +151,17 @@ impl Request {
             Some(filter) => Some(binding.ctx.builder.build_on(filter, binding.occasion)?.query),
             None => None,
         };
-        let has_doc_counts = !self.counts_once && binding.ctx.builder.mapper().doc_count().is_some();
+        let mapper = binding.ctx.builder.mapper();
+        let is_runtime = |name: &String| mapper.mapped(name).is_some_and(|field| field.runtime.is_some());
         Ok(Bound {
             request: self.clone(),
             aggs,
             everything,
             shapes,
             only_index,
+            makes_values: self.fields.iter().any(is_runtime),
             meters: binding.meters.cloned(),
-            has_doc_counts,
+            has_doc_counts: !self.counts_once && mapper.doc_count().is_some(),
         })
     }
 
@@ -226,7 +235,32 @@ impl Request {
     }
 }
 
+/// What `field` and `fields` say, anywhere in the aggregations.
+fn named_fields(json: &Value, out: &mut Vec<String>) {
+    match json {
+        Value::Array(items) => items.iter().for_each(|item| named_fields(item, out)),
+        Value::Object(object) => {
+            for (key, value) in object {
+                match (key.as_str(), value) {
+                    ("field", Value::String(name)) => out.push(name.clone()),
+                    ("fields", Value::Array(names)) => {
+                        out.extend(names.iter().filter_map(Value::as_str).map(String::from));
+                    }
+                    _ => named_fields(value, out),
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 impl Bound {
+    /// Whether the answer for a split can change although its documents do
+    /// not. Scripts may look at the clock, and at other fields.
+    pub fn is_fleeting(&self) -> bool {
+        self.request.is_fleeting || self.makes_values
+    }
+
     pub fn needs_scores(&self) -> bool {
         tree::any_needs_scores(&self.aggs)
     }
