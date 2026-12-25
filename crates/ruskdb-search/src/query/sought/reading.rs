@@ -1,0 +1,335 @@
+//! Reads out of a query what it looks for in a field.
+
+use std::collections::HashSet;
+
+use ruskdb_common::Kind;
+use tantivy::Term;
+use tantivy::query::{
+    AllQuery, BooleanQuery, EmptyQuery, Occur, PhrasePrefixQuery, PhraseQuery, Query, TermQuery,
+};
+use tantivy::schema::Type;
+
+use super::{How, Leaf, Looks, Node, Numbers, On, Several, Test};
+use crate::fuzzy::{Blended, ScoredFuzzyQuery};
+use crate::phrase::PrunedPhraseQuery;
+use crate::query::compound::DemotingQuery;
+use crate::query::constant::ConstantQuery;
+use crate::query::intervals::Intervals;
+use crate::query::kinds::ColumnPattern;
+use crate::query::pattern::PatternQuery;
+use crate::query::phrases::{Phrase, Place};
+use crate::query::positions::{PositionalQuery, Wanted};
+use crate::query::same_word::SameWordQuery;
+use crate::query::scripts::ScriptScoreQuery;
+use crate::query::shingles::{ShingledPhrase, ShingledQuery, ShingledWord};
+use crate::query::similarity::FieldQuery;
+use crate::query::telling::{BegunQuery, BestOf, Boosted, Named};
+use crate::term::CachedTermQuery;
+
+pub(super) struct Making<'a> {
+    on: On<'a>,
+    how: How,
+    /// Whether scores do not count here.
+    filters: bool,
+    is_included: bool,
+    pub numbers: Numbers,
+    pub word_weights: Vec<f32>,
+    pub leaf_weights: Vec<f32>,
+    pub tests: usize,
+    /// How many there have been so far.
+    pub clauses: u64,
+}
+
+impl<'a> Making<'a> {
+    pub fn new(on: On<'a>, how: How, is_included: bool) -> Self {
+        Self {
+            on,
+            how,
+            filters: false,
+            is_included,
+            numbers: Numbers::default(),
+            word_weights: Vec::new(),
+            leaf_weights: Vec::new(),
+            tests: 1,
+            clauses: 0,
+        }
+    }
+
+    /// `named` says that the clause is known to be on the field.
+    pub fn node(&mut self, query: &dyn Query, named: Option<&Named>, weight: f32, known: bool) -> Node {
+        self.clauses += 1;
+        if let Some(named) = query.downcast_ref::<Named>() {
+            if matches!(self.on, On::Field(field) if *field.name != *named.name) {
+                return elsewhere(query, known);
+            }
+            if let Some(words) = &named.words {
+                let test = self.test(words);
+                return self.leaf(Looks::Word(test), weight);
+            }
+            return self.node(&*named.inner, Some(named), weight, known);
+        }
+        if let Some(boosted) = query.downcast_ref::<Boosted>() {
+            return self.node(boosted.inner(), named, weight * boosted.boost(), known);
+        }
+        if let Some(constant) = query.downcast_ref::<ConstantQuery>() {
+            // A filter counts nothing for the score, but as a match.
+            let score = Some(constant.score()).filter(|score| *score > 0.0).unwrap_or(1.0);
+            return self.within(true, |making| making.node(constant.inner(), named, weight * score, known));
+        }
+        if let Some(inner) = query.downcast_ref::<FieldQuery>() {
+            return self.node(inner.inner(), named, weight, known);
+        }
+        // Shingles are made of words that are marked anyway.
+        if let Some(shingled) = query.downcast_ref::<ShingledQuery>() {
+            return self.node(shingled.inner(), named, weight, known);
+        }
+        if let Some(shingled) = query.downcast_ref::<ShingledPhrase>() {
+            return self.node(shingled.inner(), named, weight, known);
+        }
+        if let Some(blended) = query.downcast_ref::<Blended>() {
+            return self.node(blended.inner(), named, weight, known);
+        }
+        if let Some(demoting) = query.downcast_ref::<DemotingQuery>() {
+            return self.node(&*demoting.positive, named, weight, known);
+        }
+        if let Some(scripted) = query.downcast_ref::<ScriptScoreQuery>() {
+            return self.node(scripted.inner(), named, weight, known);
+        }
+        if let Some(query) = query.downcast_ref::<BooleanQuery>() {
+            let least = query.get_minimum_number_should_match();
+            let clauses = query.clauses().iter().map(|(occur, clause)| (*occur, &**clause)).collect();
+            return match self.several(clauses, least, named, weight, known) {
+                Some(node) => node,
+                None => elsewhere(query, known),
+            };
+        }
+        if let Some(best) = query.downcast_ref::<BestOf>() {
+            let clauses = best.each().map(|clause| (Occur::Should, clause)).collect();
+            return match self.within(false, |making| making.several(clauses, 1, named, weight, known)) {
+                Some(node) => node,
+                None => elsewhere(query, known),
+            };
+        }
+        if query.is::<AllQuery>() {
+            return Node::Always;
+        }
+        if query.is::<EmptyQuery>() {
+            return Node::Never;
+        }
+        match self.looks(query, named.is_some()).filter(|looks| !self.is_apart(looks)) {
+            Some(looks) => self.leaf(looks, weight),
+            None => elsewhere(query, known),
+        }
+    }
+
+    /// Goes into a clause in which scores do or do not count.
+    fn within<T>(&mut self, filters: bool, work: impl FnOnce(&mut Self) -> T) -> T {
+        let before = std::mem::replace(&mut self.filters, filters);
+        let out = work(self);
+        self.filters = before;
+        out
+    }
+
+    /// Whether this is about words that were only begun, for which a field
+    /// that is searched as one types has a field of its own.
+    fn is_apart(&self, looks: &Looks) -> bool {
+        let is_begun = |test: &Test| matches!(test, Test::Near(near) if near.is_prefix());
+        let has_own = matches!(self.on, On::Field(field) if field.kind == Kind::SearchAsYouType);
+        has_own
+            && match looks {
+                Looks::Word(test) => is_begun(test),
+                // Within a phrase there is no other use for a pattern.
+                Looks::Phrase(places, _) => {
+                    places.iter().any(|(_, test)| is_begun(test) || matches!(test, Test::Like(_)))
+                }
+                Looks::Intervals(_) => false,
+            }
+    }
+
+    fn leaf(&mut self, looks: Looks, weight: f32) -> Node {
+        if let Looks::Word(Test::Is(number)) = &looks {
+            self.word_weights[*number as usize] = weight;
+        }
+        let number = self.leaf_weights.len() as u32;
+        self.leaf_weights.push(weight);
+        Node::Leaf(Leaf { number, looks })
+    }
+
+    /// Clauses that go together, or `None` if there is nothing to mark.
+    fn several(
+        &mut self,
+        clauses: Vec<(Occur, &dyn Query)>,
+        least: usize,
+        named: Option<&Named>,
+        weight: f32,
+        known: bool,
+    ) -> Option<Node> {
+        let required = clauses.iter().filter(|(occur, _)| *occur == Occur::Must).count();
+        let optional = clauses.iter().filter(|(occur, _)| *occur == Occur::Should).count();
+        let least = if required == 0 { least.max(1) } else { least };
+        let mut out = Several { known, least, ..Several::default() };
+        // A filter does not look at what may match or not.
+        let is_idle = self.how == How::Whole && self.filters && least == 0;
+        for (occur, clause) in clauses {
+            match occur {
+                Occur::Should if is_idle => {}
+                Occur::MustNot if known || self.is_included => {}
+                Occur::MustNot => out.not.push(clause.box_clone().into()),
+                Occur::Must => match self.node(clause, named, weight, known) {
+                    Node::Always => {}
+                    Node::Never => return Some(Node::Never),
+                    Node::Elsewhere(query) => out.also.push(query),
+                    node if node.is_among(&out.all) => {}
+                    node => out.all.push(node),
+                },
+                Occur::Should => match self.node(clause, named, weight, known && least == optional) {
+                    Node::Always => out.least = out.least.saturating_sub(1),
+                    Node::Never => {}
+                    Node::Elsewhere(query) => out.or.push(query),
+                    node if least <= 1 && node.is_among(&out.any) => {}
+                    node => out.any.push(node),
+                },
+            }
+        }
+        if out.all.is_empty() && out.any.is_empty() {
+            return None;
+        }
+        let alone = out.also.is_empty() && out.or.is_empty() && out.not.is_empty();
+        if alone && out.all.len() + out.any.len() == 1 && (out.any.is_empty() || out.least <= 1) {
+            return out.all.pop().or(out.any.pop());
+        }
+        Some(Node::Several(out))
+    }
+
+    /// Whether a word is one of the field.
+    fn has(&self, term: &Term, named: bool) -> bool {
+        let is_word = term.value().typ() == Type::Str;
+        is_word
+            && match self.on {
+                On::Field(field) => named || field.field == term.field(),
+                On::Any(fields) => fields.contains(&term.field()),
+            }
+    }
+
+    /// What a query on one field looks for, if that is the field.
+    fn looks(&mut self, query: &dyn Query, named: bool) -> Option<Looks> {
+        if let Some(query) = query.downcast_ref::<CachedTermQuery>() {
+            return self.word(query.term(), named);
+        }
+        if let Some(query) = query.downcast_ref::<TermQuery>() {
+            return self.word(query.term(), named);
+        }
+        if let Some(query) = query.downcast_ref::<ScoredFuzzyQuery>() {
+            let has = self.has(query.term(), named);
+            self.tests += 1;
+            return has.then(|| Looks::Word(Test::Near(query.clone())));
+        }
+        if let Some(query) = query.downcast_ref::<BegunQuery>() {
+            let has = self.has(query.term(), named);
+            self.tests += 1;
+            return has.then(|| Looks::Word(Test::Near(ScoredFuzzyQuery::prefix(query.term().clone()))));
+        }
+        if let Some(query) = query.downcast_ref::<PatternQuery>() {
+            let has = match self.on {
+                On::Field(field) => named || field.field == query.field(),
+                On::Any(fields) => fields.contains(&query.field()),
+            };
+            self.tests += 1;
+            return has.then(|| Looks::Word(Test::Like(query.matcher().clone())));
+        }
+        if let Some(query) = query.downcast_ref::<ColumnPattern>() {
+            self.tests += 1;
+            return named.then(|| Looks::Word(Test::Like(query.matcher.clone())));
+        }
+        if let Some(query) = query.downcast_ref::<PrunedPhraseQuery>() {
+            return self.phrase(query.terms(), 0, named);
+        }
+        if let Some(query) = query.downcast_ref::<PhraseQuery>() {
+            let terms: Vec<(usize, Term)> = query.phrase_terms().into_iter().enumerate().collect();
+            return self.phrase(&terms, 0, named);
+        }
+        if let Some(query) = query.downcast_ref::<PhrasePrefixQuery>() {
+            let mut terms: Vec<(usize, Term)> = query.phrase_terms().into_iter().enumerate().collect();
+            let (at, last) = terms.pop()?;
+            let Looks::Phrase(mut places, slop) = self.phrase(&terms, 0, named)? else { return None };
+            places.push((at as i64, Test::Near(ScoredFuzzyQuery::prefix(last))));
+            self.tests += 1;
+            return Some(Looks::Phrase(places, slop));
+        }
+        if let Some(PositionalQuery(shingled)) = query.downcast_ref::<PositionalQuery<ShingledWord>>() {
+            return self.word(&shingled.word, named);
+        }
+        if let Some(PositionalQuery(phrase)) = query.downcast_ref::<PositionalQuery<Phrase>>() {
+            let has = match self.on {
+                On::Field(field) => named || field.field == phrase.field,
+                On::Any(fields) => fields.contains(&phrase.field),
+            };
+            let place = |place: &Place| (i64::from(place.offset), self.test(&place.words));
+            let places: Vec<(i64, Test)> = phrase.places.iter().map(place).collect();
+            return has.then_some(Looks::Phrase(places, i64::from(phrase.slop)));
+        }
+        if let Some(PositionalQuery(intervals)) = query.downcast_ref::<PositionalQuery<Intervals>>() {
+            // Its words may be of several fields, which only the name tells.
+            if !named {
+                return None;
+            }
+            intervals.each_word(true, &mut |words| drop(self.test(words)));
+            return Some(Looks::Intervals(intervals.clone()));
+        }
+        if let Some(query) = query.downcast_ref::<SameWordQuery>() {
+            return self.any_of(query.terms().iter(), named);
+        }
+        let mut terms = Vec::new();
+        query.query_terms(&mut |term, _| terms.push(term));
+        self.any_of(terms.into_iter(), named)
+    }
+
+    fn word(&mut self, term: &Term, named: bool) -> Option<Looks> {
+        if !self.has(term, named) {
+            return None;
+        }
+        Some(Looks::Word(Test::Is(self.number(term))))
+    }
+
+    fn number(&mut self, term: &Term) -> u32 {
+        let value = term.value();
+        let number = self.numbers.number(value.as_str().unwrap_or_default());
+        self.word_weights.resize(self.numbers.list.len(), 1.0);
+        number
+    }
+
+    fn any_of<'t>(&mut self, terms: impl Iterator<Item = &'t Term>, named: bool) -> Option<Looks> {
+        let terms: Vec<&Term> = terms.filter(|term| self.has(term, named)).collect();
+        let numbers: HashSet<u32> = terms.into_iter().map(|term| self.number(term)).collect();
+        (!numbers.is_empty()).then_some(Looks::Word(Test::AnyOf(numbers)))
+    }
+
+    fn phrase(&mut self, terms: &[(usize, Term)], slop: i64, named: bool) -> Option<Looks> {
+        if !self.has(&terms.first()?.1, named) {
+            return None;
+        }
+        let places = terms.iter().map(|(at, term)| (*at as i64, Test::Is(self.number(term))));
+        Some(Looks::Phrase(places.collect(), slop))
+    }
+
+    fn test(&mut self, words: &Wanted) -> Test {
+        if !matches!(words, Wanted::These(_)) {
+            self.tests += 1;
+        }
+        match words {
+            Wanted::These(terms) => match &terms[..] {
+                [only] => Test::Is(self.number(only)),
+                terms => Test::AnyOf(terms.iter().map(|term| self.number(term)).collect()),
+            },
+            Wanted::Like { matcher, .. } => Test::Like(matcher.clone()),
+            Wanted::Near(near) => Test::Near(near.clone()),
+            Wanted::Between { lower, upper, .. } => Test::Between(lower.clone(), upper.clone()),
+        }
+    }
+}
+
+/// A clause with nothing to mark, which is only kept if somebody may want to
+/// know whether it matches.
+fn elsewhere(query: &dyn Query, known: bool) -> Node {
+    if known { Node::Always } else { Node::Elsewhere(query.box_clone().into()) }
+}
