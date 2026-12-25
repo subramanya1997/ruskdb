@@ -6,9 +6,7 @@ use axum::extract::{Path, State};
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
 use ruskdb_common::{Error, Problem, Result};
-use ruskdb_search::{
-    Params, SearchRequest, SearchResponse, TrackTotal, View, asks_lookup, changes_with_time,
-};
+use ruskdb_search::{Params, SearchRequest, SearchResponse, TrackTotal, View, changes_with_time};
 use serde_json::{Value, json};
 
 use super::ApiResult;
@@ -72,13 +70,21 @@ pub(super) async fn answer(
         doing.count(Count::CacheHits, 1);
         return Ok(json_bytes(found, "hit"));
     }
-    let body = asked.search()?;
-    // The versions are of the indexes that are searched, and a vector may be
-    // taken from another.
-    if changes_with_time(&body) || changes_with_time(&Value::String(options)) || asks_lookup(&body) {
+    let mut body = asked.search()?;
+    let mut request = SearchRequest::from_json(&body)?;
+    // The versions are of the indexes that are searched, and vectors or terms
+    // may be taken from others. With these in it the request says all that
+    // its answer depends on.
+    let mut looked_up = false;
+    if let Some((.., asked)) = &mut key
+        && let Some(filled) = node.search.body_looked_up(&body, scope.expand).await?
+    {
+        *asked = serde_json::to_vec(&filled).map_err(Error::internal)?.into();
+        (request, body, looked_up) = (SearchRequest::from_json(&filled)?, filled, true);
+    }
+    if changes_with_time(&body) || changes_with_time(&Value::String(options)) {
         key = None;
     }
-    let mut request = SearchRequest::from_json(&body)?;
     if !asked.params.is_empty() {
         request.apply(&asked.params)?;
     }
@@ -88,6 +94,14 @@ pub(super) async fn answer(
         key = None;
     }
     check_point_in_time(&request, named.as_deref(), &asked.params)?;
+    if looked_up
+        && let (Some(results), Some(key)) = (&node.results, &key)
+        && let Some(found) = results.get(key)
+    {
+        doing.searched(true, false, &[]);
+        doing.count(Count::CacheHits, 1);
+        return Ok(json_bytes(found, "hit"));
+    }
     let doing = match &request.point_in_time {
         Some(pit) => node.searching_held(&pit.id).await,
         None => doing,
