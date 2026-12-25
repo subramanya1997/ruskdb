@@ -3,6 +3,7 @@
 //! Everything other crates need to agree on lives here, and nothing else.
 
 mod error;
+mod glob;
 mod kind;
 mod mapping;
 
@@ -12,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 pub use error::{Error, Problem, Result};
+pub use glob::glob;
 pub use kind::{FieldType, Kind, mapping_error};
 pub use mapping::{Dynamic, FieldMapping, Leaf, METADATA, Mapping, java_text};
 

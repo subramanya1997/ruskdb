@@ -8,6 +8,8 @@ mod index;
 mod keys;
 mod search;
 mod settings;
+mod shape;
+mod tree;
 
 use axum::extract::DefaultBodyLimit;
 use axum::routing::{get, post};
@@ -69,6 +71,7 @@ pub fn router(node: Node) -> Router {
         .route("/_flush", get(index::refresh_all).post(index::refresh_all))
         .route("/{index}/_flush", get(index::refresh).post(index::refresh))
         .route("/{index}/_forcemerge", post(index::force_merge))
+        .layer(axum::middleware::from_fn(shape::shape))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         // Bodies sent with `Content-Encoding: gzip` or `zstd`. JSON shrinks
         // about tenfold, which matters when the client's uplink is the
