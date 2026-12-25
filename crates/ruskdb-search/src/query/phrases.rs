@@ -7,7 +7,8 @@ use std::hash::Hash;
 use tantivy::schema::{Field, Schema};
 use tantivy::{DocId, Score, SegmentReader, TantivyError, Term};
 
-use super::positions::{Pattern, Shape, Wanted, Words, seek_all};
+use super::positions::{Pattern, Shape, Wanted, Words, seek_all, worth};
+use super::similarity::Similarity;
 use crate::together::Segments;
 
 /// Places of a loose phrase that may share words. Each time one of them
@@ -84,16 +85,21 @@ impl Shape for Phrase {
         }
     }
 
+    fn similarity(&self, segments: &Segments<'_>) -> tantivy::Result<Option<Similarity>> {
+        let places: Vec<&Wanted> = self.places.iter().map(|place| &place.words).collect();
+        worth(segments, self.field, &places)
+    }
+
     fn open(&self, segment: &SegmentReader) -> tantivy::Result<Box<dyn Pattern>> {
         let sets: Vec<&[Term]> = self.places.iter().map(|place| place.words.terms()).collect();
         // The same words are read once, however many places they have.
         let mut known: HashMap<&[Term], usize> = HashMap::new();
         let mut words: Vec<Occurring> = Vec::new();
         let mut of = Vec::with_capacity(sets.len());
-        for set in &sets {
+        for (set, place) in sets.iter().zip(&self.places) {
             let at = *known.entry(set).or_insert(words.len());
             if at == words.len() {
-                words.push(Occurring { at, places: 0, words: Words::open(segment, set)? });
+                words.push(Occurring { at, places: 0, words: Words::open(segment, &place.words)? });
             }
             words[at].places += 1;
             of.push(at);
@@ -190,6 +196,10 @@ impl Pattern for PhrasePattern {
     }
 
     fn frequency(&mut self) -> Score {
+        // Where a single word stands does not matter.
+        if let ([only], [_]) = (&self.words[..], &self.loose.of[..]) {
+            return (only.words.frequency() * self.times) as Score;
+        }
         self.read();
         match self.loose.slop {
             0 => {

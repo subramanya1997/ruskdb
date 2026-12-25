@@ -1,5 +1,7 @@
 //! Queries for all words that match a pattern.
 
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 use std::sync::Arc;
 
 use ruskdb_common::Result;
@@ -137,6 +139,34 @@ pub(crate) fn words(
         Some((Term::from_field_text(field, std::str::from_utf8(&word).ok()?), held))
     };
     Ok(found.into_iter().take(limit).filter_map(term).collect())
+}
+
+/// How many documents hold the most common of the words that match, or one
+/// that is about as common.
+pub(crate) fn most_common(segments: &Segments<'_>, field: Field, matcher: &Matcher) -> tantivy::Result<u64> {
+    /// Of a segment only so many words are remembered.
+    const FEW: usize = 32;
+    let most_of = |segment: &SegmentReader| {
+        let inverted = segment.inverted_index(field)?;
+        let mut stream = inverted.terms().search(matcher).into_stream()?;
+        let mut most: BinaryHeap<Reverse<(u32, Vec<u8>)>> = BinaryHeap::new();
+        while stream.advance() {
+            let held = stream.value().doc_freq;
+            if most.len() == FEW {
+                match most.peek() {
+                    Some(Reverse((least, _))) if *least < held => most.pop(),
+                    _ => continue,
+                };
+            }
+            most.push(Reverse((held, stream.key().to_vec())));
+        }
+        Ok(most.into_vec())
+    };
+    let mut held: HashMap<Vec<u8>, u64> = HashMap::new();
+    for Reverse((documents, word)) in segments.each(most_of)?.into_iter().flatten() {
+        *held.entry(word).or_default() += u64::from(documents);
+    }
+    Ok(held.into_values().max().unwrap_or(0))
 }
 
 /// One query for all of some words.

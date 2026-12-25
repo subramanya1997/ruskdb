@@ -393,7 +393,7 @@ pub(crate) fn edit_distance(a: &str, b: &str) -> usize {
 /// Whether `b` is at most so many edits from `a`, where such a swap counts
 /// as one only if `swaps` says so. Takes no longer than a comparison for
 /// each edit and letter, and gives up on most words after a few letters.
-fn is_near(a: &str, b: &str, edits: usize, swaps: bool) -> bool {
+pub(crate) fn is_near(a: &str, b: &str, edits: usize, swaps: bool) -> bool {
     type Letters = SmallVec<[char; 32]>;
     type Row = SmallVec<[usize; 34]>;
     let (a, b): (Letters, Letters) = (a.chars().collect(), b.chars().collect());

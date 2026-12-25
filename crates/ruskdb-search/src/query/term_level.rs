@@ -248,6 +248,10 @@ impl Building<'_> {
         if let Some((field, ends)) = self.ends(name) {
             return Ok(self.index.unweighed(self.spans_with(field, ends, value)?));
         }
+        if let Some(lengths) = self.index.beginnings(name) {
+            let found = self.beginning(field, lengths, &scalar_text(value)?);
+            return Ok(self.index.scored(name, found));
+        }
         if self.index.is_shingle(name, value) {
             let found = self.exact_shingle(name, &scalar_text(value)?)?;
             return Ok(self.index.scored(name, found));
@@ -333,6 +337,20 @@ impl Building<'_> {
             let values: Vec<Value> =
                 [false, true].into_iter().filter(|flag| within.contains(flag)).map(Value::Bool).collect();
             return self.any_of(name, &values);
+        }
+        if self.index.beginnings(name).is_some() && (lower, upper) != (Bound::Unbounded, Bound::Unbounded) {
+            let text = |bound: Bound<&Value>| -> Result<Bound<String>> {
+                Ok(match bound {
+                    Bound::Included(value) => Bound::Included(scalar_text(value)?),
+                    Bound::Excluded(value) => Bound::Excluded(scalar_text(value)?),
+                    Bound::Unbounded => Bound::Unbounded,
+                })
+            };
+            let (lower, upper) = (text(lower)?, text(upper)?);
+            let ends = (lower.as_ref().map(String::as_str), upper.as_ref().map(String::as_str));
+            let matcher =
+                self.compile(automaton::DEFAULT_STATES, |effort| automaton::between(ends.0, ends.1, effort))?;
+            return self.by_pattern(name, field, matcher, Rewrite::Constant);
         }
         let ends = self.index.mapper.keyed(name).map(|keyed| value_range(keyed.key));
         let bound = |bound: Bound<&Value>, is_upper: bool| -> Result<Option<Bound<Term>>> {
@@ -550,6 +568,13 @@ impl Building<'_> {
         {
             let each = values.iter().map(|value| self.exact(name, value)).collect::<Result<Vec<_>>>()?;
             return Ok(self.index.unweighed(union(each)));
+        }
+        if self.index.beginnings(name).is_some() {
+            let texts = values.iter().map(scalar_text).collect::<Result<Vec<_>>>()?;
+            let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+            let states = texts.iter().map(|text| states_of(text)).fold(0, u32::saturating_add);
+            let matcher = self.compile(states, |effort| automaton::exactly(&texts, effort))?;
+            return self.by_pattern(name, self.index.field(name)?.0, matcher, Rewrite::Constant);
         }
         let terms = values.iter().filter_map(|value| self.index.term(name, value).transpose());
         Ok(set_of(terms.collect::<Result<Vec<_>>>()?))
@@ -798,6 +823,14 @@ impl Building<'_> {
         };
         let edits = Reach::edits(near.fuzziness.edits(text));
         let reach = Reach { same: near.same, expansions, swaps: near.swaps, ..edits };
+        if let Some(lengths) = self.index.beginnings(name) {
+            return match near.rewrite {
+                None | Some(Rewrite::TopBlended(_)) => {
+                    Ok(self.index.scored(name, self.near_beginning(field, lengths, text, reach)?))
+                }
+                _ => self.by_pattern(name, field, self.near_matcher(text, reach)?, Rewrite::Constant),
+            };
+        }
         let query = Box::new(ScoredFuzzyQuery::new(Term::from_field_text(field, text), reach, self.splits()));
         match near.rewrite {
             None | Some(Rewrite::TopBlended(_)) => {

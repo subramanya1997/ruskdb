@@ -317,7 +317,9 @@ impl<'a> Finding<'a> {
                 let numbers = terms.iter().filter_map(|term| self.sought.numbers.get(term.value().as_str()?));
                 self.places(&Test::AnyOf(numbers.collect()))
             }
-            Wanted::Like { matcher, .. } => self.places(&Test::Like(matcher.clone())),
+            Wanted::Like { matcher, .. } | Wanted::Every { matcher, .. } => {
+                self.places(&Test::Like(matcher.clone()))
+            }
             Wanted::Near(near) => self.places(&Test::Near(near.clone())),
             Wanted::Between { lower, upper, .. } => self.places(&Test::Between(lower.clone(), upper.clone())),
         }

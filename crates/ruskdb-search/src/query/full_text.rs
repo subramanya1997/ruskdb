@@ -15,6 +15,7 @@ use tantivy::schema::{Field, IndexRecordOption};
 
 use super::Building;
 use super::automaton::{prefixes, states_of};
+use super::beginnings::Lengths;
 use super::compound::with_beside;
 use super::constant::{ConstantQuery, everything_scored};
 use super::constants::{is_constant, only_for_words};
@@ -247,9 +248,17 @@ impl Building<'_> {
 
     /// The words of a text on a field, with what they may stand for.
     pub(super) fn pieces_of(&self, name: &str, text: &str, analyzer: Option<&Analyzer>) -> Vec<Piece> {
-        match analyzer {
+        let pieces = match analyzer {
             Some(analyzer) => analyzer.analyze_query(text),
             None => self.index.pieces(name, text),
+        };
+        if self.index.is_old() || self.index.part(name).is_some() {
+            return pieces;
+        }
+        let analyzer = analyzer.or(self.index.mapper.search_analyzer(name));
+        match Lengths::of(analyzer.and_then(Analyzer::expansion)) {
+            Some(typed) => typed.cut_all(pieces, self.index.beginnings(name)),
+            None => pieces,
         }
     }
 
@@ -578,7 +587,7 @@ impl Building<'_> {
             return Ok(phrase.unwrap_or_else(|| self.nothing_typed(all_if_empty)));
         }
         let pieces = self.pieces_of(name, &text, analyzer);
-        let typed = self.typed(field, pieces.clone(), begun, false)?;
+        let typed = self.typed(name, field, pieces.clone(), begun, false)?;
         let plain = typed.iter().all(|step| step.length == 1 && step.ways.len() == 1);
         if (typed.len() > 1 || !plain) && !self.index.has_positions(field) {
             let several = |step: &Typed| {
@@ -626,7 +635,7 @@ impl Building<'_> {
             return Ok(long(self.any_spelling(field, typed)?));
         }
         // Every way to write all of it is a loose phrase of its own.
-        let typed = self.typed(field, pieces, begun, true)?;
+        let typed = self.typed(name, field, pieces, begun, true)?;
         let paths = typed.iter().fold(1, |paths: usize, step| paths.saturating_mul(step.ways.len()));
         self.count(paths.saturating_mul(typed.len()))?;
         let first = typed[0].at;
@@ -659,6 +668,7 @@ impl Building<'_> {
                 Wanted::Like { matcher, most, .. } => {
                     PatternQuery::boxed(field, matcher, Rewrite::Top(most), self.splits())
                 }
+                every @ Wanted::Every { .. } => self.counted_as_one(field, every),
                 _ => unreachable!("no other words are typed"),
             };
         }
@@ -681,6 +691,7 @@ impl Building<'_> {
     /// many. Words that can stand in one place are together, or `apart`.
     pub(super) fn typed(
         &self,
+        name: &str,
         field: Field,
         pieces: Vec<Piece>,
         begun: Option<usize>,
@@ -688,7 +699,7 @@ impl Building<'_> {
     ) -> Result<Vec<Typed>> {
         let steps = written_out(steps(pieces));
         let last = steps.len().saturating_sub(1);
-        let typed = |(n, step)| self.typed_step(field, step, begun.filter(|_| n == last), apart);
+        let typed = |(n, step)| self.typed_step(name, field, step, begun.filter(|_| n == last), apart);
         steps.into_iter().enumerate().map(typed).collect()
     }
 
@@ -701,13 +712,20 @@ impl Building<'_> {
 
     pub(super) fn typed_step(
         &self,
+        name: &str,
         field: Field,
         step: Vec<Piece>,
         begun: Option<usize>,
         apart: bool,
     ) -> Result<Typed> {
-        let word = |text: &str| Wanted::These(vec![Term::from_field_text(field, text)]);
-        let beginning = |texts: &[&str], most: usize| self.beginning_of(field, texts, most);
+        let beginnings = self.index.beginnings(name);
+        let words = |texts: &[&str], begun: Option<usize>| match (beginnings, begun) {
+            (Some(lengths), begun) => self.with_beginnings(field, lengths, texts, begun.is_some()),
+            (None, Some(most)) => self.beginning_of(field, texts, most),
+            (None, None) => {
+                Ok(Wanted::These(texts.iter().map(|text| Term::from_field_text(field, text)).collect()))
+            }
+        };
         let (mut at, mut length) = (0, 1);
         let mut short: Vec<String> = Vec::new();
         let mut ways: Vec<Way> = Vec::new();
@@ -727,16 +745,10 @@ impl Building<'_> {
                             continue;
                         }
                         let last = way.len().saturating_sub(1);
-                        let words = way.iter().enumerate().map(|(n, (at, text))| {
-                            Ok((
-                                *at,
-                                match begun {
-                                    Some(most) if n == last => beginning(&[text], most)?,
-                                    _ => word(text),
-                                },
-                            ))
-                        });
-                        ways.push(words.collect::<Result<_>>()?);
+                        let each = way.iter().enumerate();
+                        let each = each
+                            .map(|(n, (at, text))| Ok((*at, words(&[text], begun.filter(|_| n == last))?)));
+                        ways.push(each.collect::<Result<_>>()?);
                     }
                 }
             }
@@ -748,13 +760,7 @@ impl Building<'_> {
             let together = if apart { 1 } else { short.len() };
             let each = short.chunks(together).map(|texts| {
                 let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
-                let words = match begun {
-                    Some(most) => beginning(&texts, most)?,
-                    None => {
-                        Wanted::These(texts.iter().map(|text| Term::from_field_text(field, text)).collect())
-                    }
-                };
-                Ok(vec![(0, words)])
+                Ok(vec![(0, words(&texts, begun)?)])
             });
             ways.splice(0..0, each.collect::<Result<Vec<Way>>>()?);
         }

@@ -316,7 +316,7 @@ impl Shape for Shingles {
         let mut from = shortest;
         for size in only.each.iter().skip(1) {
             let words = only.words[from..size.words].iter();
-            let words = words.map(|(at, words)| Ok((*at as u32, Words::open(segment, words.terms())?)));
+            let words = words.map(|(at, words)| Ok((*at as u32, Words::open(segment, words)?)));
             longer.push(words.collect::<tantivy::Result<Vec<_>>>()?);
             from = size.words;
         }
@@ -372,7 +372,7 @@ struct SideBySide {
 
 impl SideBySide {
     fn open(segment: &SegmentReader, words: &[(usize, Wanted)]) -> tantivy::Result<Self> {
-        let words = words.iter().map(|(at, words)| Ok((*at as u32, Words::open(segment, words.terms())?)));
+        let words = words.iter().map(|(at, words)| Ok((*at as u32, Words::open(segment, words)?)));
         let mut words = words.collect::<tantivy::Result<Vec<_>>>()?;
         words.sort_by_key(|(_, words)| words.size());
         Ok(Self { words, read: Vec::new() })

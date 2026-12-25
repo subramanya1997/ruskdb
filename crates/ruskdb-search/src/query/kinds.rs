@@ -254,7 +254,7 @@ impl Building<'_> {
         let pieces = self.pieces_of(name, text, analyzer);
         let analyzer = analyzer.or(self.index.mapper.search_analyzer(name));
         let dropped = analyzer.map_or(0, |analyzer| analyzer.dropped_at_end(text));
-        let steps = self.typed(field, pieces.clone(), None, false)?;
+        let steps = self.typed(name, field, pieces.clone(), None, false)?;
         let end = steps.last().map_or(0, |step| step.at + step.length) + dropped;
         let all = match (how.typed, how.indexed) {
             (Some(typed), indexed) => starts(&steps, end, typed, indexed.unwrap_or(typed)),
@@ -268,7 +268,7 @@ impl Building<'_> {
             // It may be shorter than any in the index, and begin one of them.
             Some(_) => {
                 let typed = how.typed.unwrap_or(Made::WORDS);
-                starts(&self.typed(field, pieces, begun, false)?, end, typed, typed).pop()
+                starts(&self.typed(name, field, pieces, begun, false)?, end, typed, typed).pop()
             }
         };
         Ok(Places { all, begun })
@@ -371,6 +371,10 @@ impl Building<'_> {
         rewrite: Rewrite,
     ) -> Result<Box<dyn Query>> {
         if self.index.is_old() || self.index.in_dictionary(name)? {
+            let matcher = match self.index.beginnings(name) {
+                Some(beginnings) => beginnings.among(matcher),
+                None => matcher,
+            };
             return Ok(PatternQuery::boxed(field, matcher, rewrite, self.splits()));
         }
         // That of a key is in the column with all of them.

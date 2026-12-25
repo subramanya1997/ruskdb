@@ -6,6 +6,7 @@
 //! pattern can keep a core busy or fill the memory.
 
 use std::collections::{BTreeMap, HashMap};
+use std::ops::Bound;
 
 use tantivy_fst::Automaton;
 
@@ -16,6 +17,8 @@ const MAX_PARTS: usize = 50_000;
 
 const LAST: u32 = char::MAX as u32;
 const DEAD: u32 = u32::MAX;
+/// The word begins with what was looked for, however it goes on.
+const FOUND: u32 = u32::MAX - 1;
 
 /// A pattern as it is put together: from one state, several ways may be
 /// open for the same letter.
@@ -255,6 +258,72 @@ impl Nfa {
         Ok(Part { from: start, to: end })
     }
 
+    /// `text` with up to so many `edits`: a letter more, less or another, and
+    /// if they count as one, two that have `swaps` places. So many letters at
+    /// the start have to be the `same`.
+    pub fn near(&mut self, text: &str, edits: u8, same: usize, swaps: bool) -> Result<Part, TooComplex> {
+        let letters: Vec<u32> = text.chars().map(u32::from).collect();
+        let (rows, end) = (usize::from(edits) + 1, self.state()?);
+        let first = self.states.len();
+        for _ in 0..(letters.len() + 1) * rows {
+            self.state()?;
+        }
+        let state = |read: usize, edits: usize| (first + read * rows + edits) as u32;
+        for read in 0..=letters.len() {
+            for edits in 0..rows {
+                let from = state(read, edits) as usize;
+                let more = edits + 1 < rows && read >= same;
+                if more {
+                    self.states[from].edges.push((0, LAST, state(read, edits + 1)));
+                }
+                let Some(&letter) = letters.get(read) else {
+                    self.states[from].free.push(end);
+                    continue;
+                };
+                self.states[from].edges.push((letter, letter, state(read + 1, edits)));
+                if !more {
+                    continue;
+                }
+                self.states[from].edges.push((0, LAST, state(read + 1, edits + 1)));
+                self.states[from].free.push(state(read + 1, edits + 1));
+                if let (true, Some(&next)) = (swaps, letters.get(read + 1)) {
+                    let between = self.state()?;
+                    self.states[from].edges.push((next, next, between));
+                    self.states[between as usize].edges.push((letter, letter, state(read + 2, edits + 1)));
+                }
+            }
+        }
+        Ok(Part { from: state(0, 0), to: end })
+    }
+
+    /// Texts on one side of `bound`, by the order of their letters.
+    fn beyond(&mut self, bound: &str, is_included: bool, above: bool) -> Result<Part, TooComplex> {
+        let rest = self.any_text()?;
+        let start = self.state()?;
+        let mut at = start;
+        for letter in bound.chars().map(u32::from) {
+            let next = self.state()?;
+            let state = &mut self.states[at as usize];
+            state.edges.push((letter, letter, next));
+            match above {
+                true if letter < LAST => state.edges.push((letter + 1, LAST, rest.from)),
+                false if letter > 0 => state.edges.push((0, letter - 1, rest.from)),
+                _ => {}
+            }
+            if !above {
+                state.free.push(rest.to);
+            }
+            at = next;
+        }
+        if above {
+            self.states[at as usize].edges.push((0, LAST, rest.from));
+        }
+        if is_included {
+            self.free(at, rest.to);
+        }
+        Ok(Part { from: start, to: rest.to })
+    }
+
     /// What both parts match.
     pub fn both(&mut self, a: Part, b: Part, effort: &mut Effort) -> Result<Part, TooComplex> {
         let (a, b) = (self.determinize(a, effort)?, self.determinize(b, effort)?);
@@ -445,9 +514,18 @@ pub(crate) struct Matcher {
     accepts: Vec<bool>,
     /// States from which everything matches.
     always: Vec<bool>,
+    /// The pattern is for the beginnings of words that have so many letters.
+    beginnings: Option<(u16, u16)>,
 }
 
 impl Matcher {
+    /// Matches words with a beginning of `min` to `max` letters that this
+    /// matches.
+    pub fn of_beginnings(self, min: usize, max: usize) -> Self {
+        let most = |letters: usize| u16::try_from(letters).unwrap_or(u16::MAX);
+        Self { beginnings: Some((most(min.max(1)), most(max))), ..self }
+    }
+
     pub fn called(self, text: impl Into<String>) -> Self {
         Self { text: text.into(), ..self }
     }
@@ -488,6 +566,7 @@ impl Matcher {
             others,
             accepts: dfa.states.iter().map(|s| s.accepts).collect(),
             always: dfa.states.iter().enumerate().map(everything).collect(),
+            beginnings: None,
         }
     }
 
@@ -503,39 +582,18 @@ pub(crate) struct At {
     state: u32,
     letter: u32,
     missing: u8,
+    /// How many letters there were, where that counts.
+    letters: u16,
 }
 
-impl Automaton for Matcher {
-    type State = At;
+const NOWHERE: At = At { state: DEAD, letter: 0, missing: 0, letters: 0 };
 
-    fn start(&self) -> At {
-        At { state: 0, letter: 0, missing: 0 }
-    }
-
-    fn is_match(&self, at: &At) -> bool {
-        at.missing == 0 && at.state != DEAD && self.accepts[at.state as usize]
-    }
-
-    fn can_match(&self, at: &At) -> bool {
-        at.state != DEAD
-    }
-
-    fn will_always_match(&self, at: &At) -> bool {
-        at.missing == 0 && at.state != DEAD && self.always[at.state as usize]
-    }
-
+impl Matcher {
     #[inline]
-    fn accept(&self, at: &At, byte: u8) -> At {
-        let dead = At { state: DEAD, letter: 0, missing: 0 };
-        if at.state == DEAD {
-            return dead;
-        }
+    fn step(&self, at: &At, byte: u8) -> At {
         if at.missing == 0 && byte < 128 {
-            return At {
-                state: self.ascii[at.state as usize * 128 + usize::from(byte)],
-                letter: 0,
-                missing: 0,
-            };
+            let state = self.ascii[at.state as usize * 128 + usize::from(byte)];
+            return At { state, letter: 0, missing: 0, letters: at.letters };
         }
         let (letter, missing) = match (at.missing, byte) {
             (0, 0xc0..=0xdf) => (u32::from(byte & 0x1f), 1),
@@ -543,18 +601,104 @@ impl Automaton for Matcher {
             (0, 0xf0..=0xf7) => (u32::from(byte & 0x07), 3),
             (missing @ 1.., 0x80..=0xbf) => (at.letter << 6 | u32::from(byte & 0x3f), missing - 1),
             // Not text.
-            _ => return dead,
+            _ => return NOWHERE,
         };
         if missing > 0 {
-            return At { state: at.state, letter, missing };
+            return At { letter, missing, ..*at };
         }
         let edges = &self.others[at.state as usize];
         let found = edges.partition_point(|(_, last, _)| *last < letter);
         match edges.get(found) {
-            Some((first, _, to)) if *first <= letter => At { state: *to, letter: 0, missing: 0 },
-            _ => dead,
+            Some((first, _, to)) if *first <= letter => At { state: *to, letter: 0, missing: 0, ..*at },
+            _ => NOWHERE,
         }
     }
+}
+
+impl Automaton for Matcher {
+    type State = At;
+
+    fn start(&self) -> At {
+        At { state: 0, letter: 0, missing: 0, letters: 0 }
+    }
+
+    fn is_match(&self, at: &At) -> bool {
+        match at.state {
+            FOUND => true,
+            DEAD => false,
+            state => at.missing == 0 && self.beginnings.is_none() && self.accepts[state as usize],
+        }
+    }
+
+    fn can_match(&self, at: &At) -> bool {
+        at.state != DEAD
+    }
+
+    fn will_always_match(&self, at: &At) -> bool {
+        match at.state {
+            FOUND => true,
+            DEAD => false,
+            state => at.missing == 0 && self.beginnings.is_none() && self.always[state as usize],
+        }
+    }
+
+    #[inline]
+    fn accept(&self, at: &At, byte: u8) -> At {
+        if at.state >= FOUND {
+            return *at;
+        }
+        let next = self.step(at, byte);
+        match self.beginnings {
+            Some((min, max)) if next.missing == 0 && next.state != DEAD => {
+                let letters = at.letters + 1;
+                match self.accepts[next.state as usize] {
+                    true if (min..=max).contains(&letters) => At { state: FOUND, ..next },
+                    _ if letters >= max => NOWHERE,
+                    _ => At { letters, ..next },
+                }
+            }
+            _ => next,
+        }
+    }
+}
+
+/// The words `texts`, and no others.
+pub(crate) fn exactly(texts: &[&str], effort: &mut Effort) -> Result<Matcher, TooComplex> {
+    let mut nfa = Nfa::new();
+    let each = texts.iter().map(|text| nfa.text(text, false)).collect::<Result<Vec<_>, _>>()?;
+    let whole = nfa.either(&each)?;
+    let text = if texts.len() == 1 { texts.concat() } else { format!("({})", texts.join(" ")) };
+    Ok(nfa.finish(whole, effort)?.called(text))
+}
+
+/// Words up to so many edits away from `text`, see [`Nfa::near`].
+pub(crate) fn near(
+    text: &str,
+    edits: u8,
+    same: usize,
+    swaps: bool,
+    effort: &mut Effort,
+) -> Result<Matcher, TooComplex> {
+    let mut nfa = Nfa::new();
+    let whole = nfa.near(text, edits, same, swaps)?;
+    Ok(nfa.finish(whole, effort)?.called(format!("{text}~{edits}")))
+}
+
+/// Words from one to another in the order of a dictionary.
+pub(crate) fn between(
+    lower: Bound<&str>,
+    upper: Bound<&str>,
+    effort: &mut Effort,
+) -> Result<Matcher, TooComplex> {
+    let mut nfa = Nfa::new();
+    let mut side = |bound: Bound<&str>, above: bool| match bound {
+        Bound::Included(text) => nfa.beyond(text, true, above),
+        Bound::Excluded(text) => nfa.beyond(text, false, above),
+        Bound::Unbounded => nfa.any_text(),
+    };
+    let (lower, upper) = (side(lower, true)?, side(upper, false)?);
+    let whole = nfa.both(lower, upper, effort)?;
+    nfa.finish(whole, effort)
 }
 
 /// Words that start with `text`.
@@ -666,6 +810,60 @@ mod tests {
         }
         assert!(prefix("QU", true).unwrap().matches("quick"));
         assert!(!prefix("QU", false).unwrap().matches("quick"));
+    }
+
+    #[test]
+    fn beginnings_of_words() {
+        let effort = || Effort::new(DEFAULT_STATES);
+        let checks: [(Matcher, &[&str], &[&str]); 5] = [
+            (exactly(&["bo", "é"], &mut effort()).unwrap(), &["bo", "boat"], &["b", "abo", "ém", "é"]),
+            (super::prefix("b", false, &mut effort()).unwrap(), &["bo", "boat"], &["b", "ab"]),
+            (super::wildcard("b*t", false, &mut effort()).unwrap(), &["boats", "bité"], &["b", "boast"]),
+            (super::wildcard("日??", false, &mut effort()).unwrap(), &["日本語", "日本語学"], &["日本"]),
+            // With more letters than any beginning has.
+            (exactly(&["boats"], &mut effort()).unwrap(), &[], &["boat", "boats", "boatsman"]),
+        ];
+        for (matcher, fit, others) in checks {
+            let matcher = matcher.of_beginnings(2, 4);
+            for word in fit {
+                assert!(matcher.matches(word), "{} {word}", matcher.text);
+            }
+            for word in others {
+                assert!(!matcher.matches(word), "{} {word}", matcher.text);
+            }
+        }
+    }
+
+    /// The same words as when the distance to each is worked out.
+    #[test]
+    fn words_near_a_word() {
+        let mut words = vec![String::new()];
+        for from in 0..364 {
+            let longer = ['a', 'b', 'é'].map(|letter| format!("{}{letter}", words[from]));
+            words.extend(longer);
+        }
+        for (text, edits) in [("abé", 0), ("abé", 1), ("aab", 2), ("bababb", 2), ("", 1)] {
+            for (same, swaps) in [(0, true), (0, false), (2, true)] {
+                let matcher = near(text, edits, same, swaps, &mut Effort::new(DEFAULT_STATES)).unwrap();
+                for word in &words {
+                    let alike = text.chars().take(same).eq(word.chars().take(same));
+                    let fits = alike && crate::fuzzy::is_near(text, word, usize::from(edits), swaps);
+                    assert_eq!(matcher.matches(word), fits, "{text}~{edits} {word} {same} {swaps}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn words_between_others() {
+        let ends = [Bound::Unbounded, Bound::Included("ab"), Bound::Excluded("ab"), Bound::Included("é")];
+        for (lower, upper) in ends.iter().flat_map(|lower| ends.iter().map(move |upper| (*lower, *upper))) {
+            let matcher = between(lower, upper, &mut Effort::new(DEFAULT_STATES)).unwrap();
+            for word in ["", "a", "ab", "aba", "ac", "b", "z", "é", "éa", "ê"] {
+                let fits = std::ops::RangeBounds::<str>::contains(&(lower, upper), word);
+                assert_eq!(matcher.matches(word), fits, "{lower:?} {upper:?} {word}");
+            }
+        }
     }
 
     /// The number of states can double with each letter; the effort is what

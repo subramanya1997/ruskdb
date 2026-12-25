@@ -17,12 +17,13 @@ use tantivy::query::{EmptyQuery, Query};
 use tantivy::schema::{Field, Schema};
 use tantivy::{Score, SegmentReader, TantivyError, Term};
 
-use super::automaton::{DEFAULT_STATES, prefix, states_of, wildcard};
+use super::automaton::{DEFAULT_STATES, between, prefix, states_of, wildcard};
 use super::constant::no_match;
 use super::full_text::{Typed, Way};
 use super::options::{Fuzziness, Options, failed_to_create, illegal, not_yet, one_field, unreadable};
-use super::positions::{Pattern, PositionalQuery, Shape, TooMany, Wanted, Words};
+use super::positions::{Pattern, PositionalQuery, Shape, TooMany, Wanted, Words, worth};
 use super::regexp::Flags;
+use super::similarity::Similarity;
 use super::stretches::{Finder, Found, Needs, Stretch};
 use super::term_level::outside_of_operators;
 use super::term_level::reach_options;
@@ -110,7 +111,9 @@ impl Source {
     fn field(&self) -> Option<Field> {
         match self {
             Self::Words(Wanted::These(terms)) => terms.first().map(Term::field),
-            Self::Words(Wanted::Like { field, .. } | Wanted::Between { field, .. }) => Some(*field),
+            Self::Words(
+                Wanted::Like { field, .. } | Wanted::Every { field, .. } | Wanted::Between { field, .. },
+            ) => Some(*field),
             Self::Words(Wanted::Near(near)) => Some(near.term.field()),
             Self::Ordered(all) | Self::Adjacent(all) | Self::Unordered(all) | Self::Any(all) => {
                 all.iter().find_map(Self::field)
@@ -341,8 +344,8 @@ impl Source {
         Ok(match self {
             Self::Words(wanted) => {
                 let words = open(wanted)?;
-                match wanted.terms().len() {
-                    0 | 1 => words,
+                match wanted {
+                    Wanted::These(terms) if terms.len() <= 1 => words,
                     _ => Finder::parts(Needs::All, vec![words], |mut found| {
                         let mut found = found.pop().unwrap_or_default();
                         found.dedup();
@@ -605,8 +608,19 @@ impl Shape for Intervals {
         self.source.typed(visitor);
     }
 
+    fn similarity(&self, segments: &Segments<'_>) -> tantivy::Result<Option<Similarity>> {
+        let Some(field) = self.field else { return Ok(None) };
+        let mut places = Vec::new();
+        self.each_word(true, &mut |words| {
+            if !places.contains(words) {
+                places.push(words.clone());
+            }
+        });
+        worth(segments, field, &places.iter().collect::<Vec<_>>())
+    }
+
     fn open(&self, segment: &SegmentReader) -> tantivy::Result<Box<dyn Pattern>> {
-        let mut open = |words: &Wanted| Ok(Finder::Words(Words::open(segment, words.terms())?));
+        let mut open = |words: &Wanted| Ok(Finder::Words(Words::open(segment, words)?));
         let finder = self.source.finder(&mut open)?;
         if self.field.is_some() {
             return Ok(Found::boxed(finder, |_| 1.0));
@@ -713,7 +727,7 @@ impl Building<'_> {
                 let found = match self.field_of(name, &options)? {
                     Some((name, field)) => {
                         let pieces = self.pieces_of(&name, &text, analyzer.as_ref());
-                        Some(self.combined(self.of_text(field, pieces)?, gaps, ordered)?)
+                        Some(self.combined(self.of_text(&name, field, pieces)?, gaps, ordered)?)
                     }
                     None => None,
                 };
@@ -771,8 +785,8 @@ impl Building<'_> {
     }
 
     /// The words of a text, one source for each place.
-    fn of_text(&self, field: Field, pieces: Vec<Piece>) -> Result<Vec<Source>> {
-        self.in_places(self.typed(field, pieces, None, false)?)
+    fn of_text(&self, name: &str, field: Field, pieces: Vec<Piece>) -> Result<Vec<Source>> {
+        self.in_places(self.typed(name, field, pieces, None, false)?)
     }
 
     fn in_places(&self, typed: Vec<Typed>) -> Result<Vec<Source>> {
@@ -805,6 +819,7 @@ impl Building<'_> {
             Some(analyzer) => Ok(Analyzer::fold(analyzer, &text)),
             None => self.as_indexed(&name, text),
         };
+        let beginnings = self.index.beginnings(&name);
         let matcher = match kind {
             "prefix" => {
                 let text = folded(text)?;
@@ -822,8 +837,11 @@ impl Building<'_> {
                 let text = folded(text)?;
                 let (same, _, swaps) = reach_options(&options.called("fuzzy"))?;
                 let reach = Reach { edits: fuzziness.edits(&text), same, swaps, ..Reach::edits(0) };
-                let near = Near { term: Term::from_field_text(field, &text), reach };
-                return Ok(Some(Source::Words(Wanted::Near(near))));
+                if beginnings.is_none() {
+                    let near = Near { term: Term::from_field_text(field, &text), reach };
+                    return Ok(Some(Source::Words(Wanted::Near(near))));
+                }
+                self.near_matcher(&text, reach)?
             }
             _ => {
                 let (lower, upper) = ends.expect("read above");
@@ -835,9 +853,17 @@ impl Building<'_> {
                     })
                 };
                 let (lower, upper) = (fold(lower)?, fold(upper)?);
-                return Ok(Some(Source::Words(Wanted::Between { field, lower, upper, most: MAX_WORDS })));
+                if beginnings.is_none() {
+                    return Ok(Some(Source::Words(Wanted::Between { field, lower, upper, most: MAX_WORDS })));
+                }
+                let ends = (lower.as_ref().map(String::as_str), upper.as_ref().map(String::as_str));
+                self.compile(DEFAULT_STATES, |effort| between(ends.0, ends.1, effort))?
             }
         };
+        if let Some(beginnings) = beginnings {
+            let matcher = Arc::new(beginnings.among(matcher));
+            return Ok(Some(Source::Words(Wanted::Every { field, matcher, typed: Vec::new() })));
+        }
         Ok(Some(Source::Words(Wanted::Like {
             field,
             matcher: Arc::new(matcher),

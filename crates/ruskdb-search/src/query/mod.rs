@@ -6,6 +6,7 @@
 //! which clauses have names.
 
 pub(crate) mod automaton;
+mod beginnings;
 mod compound;
 pub(crate) mod constant;
 pub(crate) mod constants;
@@ -58,6 +59,7 @@ use tantivy::query::{EmptyQuery, Query};
 use tantivy::schema::{Field, Schema};
 use tantivy::tokenizer::{TextAnalyzer, TokenizerManager};
 
+use self::beginnings::Lengths;
 pub(crate) use self::constant::{everything_scored, narrowed, no_match};
 use self::constants::{INDEX_FIELD, asks_index_name, is_constant};
 pub(crate) use self::distance::text as distance_text;
@@ -508,6 +510,7 @@ impl QueryBuilder {
                     Ok((field, FieldType::Text)) => {
                         let pieces = scalar_text(value).map(|t| self.pieces(name, &t)).unwrap_or_default();
                         let as_indexed = self.mapper.index_expansion(name).is_none()
+                            && Lengths::of(self.mapper.search_expansion(name)).is_none()
                             && Shingling::between(self.shingles(name), self.searched_shingles(name))
                                 .is_none();
                         if let ([Piece::Word { text, .. }], true, true) = (&pieces[..], plain, as_indexed) {
@@ -566,7 +569,8 @@ impl QueryBuilder {
 
     /// The one term that finds `value`, if there is one.
     fn only_term(&self, name: &str, value: &Value) -> Option<Term> {
-        if is_constant(name) || self.part(name).is_some() || self.is_shingle(name, value) {
+        let several = || self.is_shingle(name, value) || self.beginnings(name).is_some();
+        if is_constant(name) || self.part(name).is_some() || several() {
             return None;
         }
         match (self.in_dictionary(name), self.term(name, value)) {
