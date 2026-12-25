@@ -10,10 +10,14 @@ mod compound;
 mod constant;
 mod dates;
 mod full_text;
+mod intervals;
 mod options;
 mod pattern;
+mod phrases;
+mod positions;
 mod regexp;
 pub(crate) mod similarity;
+mod stretches;
 mod term_level;
 
 use std::cell::{Cell, RefCell};
@@ -28,6 +32,7 @@ use tantivy::query::{EmptyQuery, Query};
 use tantivy::schema::Field;
 use tantivy::tokenizer::{TextAnalyzer, TokenizerManager};
 
+pub(crate) use self::constant::narrowed;
 pub(crate) use self::options::{Fuzziness, ON_SHARDS, scalar_text};
 use self::options::{Options, illegal, not_yet, token, unfit, unreadable};
 use self::pattern::boosted;
@@ -173,6 +178,12 @@ impl QueryBuilder {
             None if NOT_SEARCHED.contains(&name) => Err(not_yet(format!("searching the field [{name}]"))),
             None => Err(Problem::bad(UNMAPPED, format!("no mapping found for field [{name}]")).into()),
         }
+    }
+
+    /// Whether the index knows where in a text field a word stands.
+    fn has_positions(&self, field: Field) -> bool {
+        let entry = self.mapper.schema().get_field_entry(field);
+        entry.field_type().get_index_record_option().is_some_and(|option| option.has_positions())
     }
 
     /// Each token of a value of field `name`, as it was indexed, with the
@@ -516,6 +527,7 @@ const CLAUSES: &[&str] = &[
     "exists",
     "fuzzy",
     "ids",
+    "intervals",
     "match",
     "match_all",
     "match_bool_prefix",
@@ -548,6 +560,15 @@ impl Building<'_> {
                 )));
             }
         };
+        match self.deeper(|| self.clause_of(kind, body)) {
+            // No document has a value in a field that is not mapped.
+            Err(Error::Problem(problem)) if problem.kind == UNMAPPED => Ok(Box::new(EmptyQuery)),
+            result => result,
+        }
+    }
+
+    /// Accounts for a clause and for being inside of it while it is made.
+    fn deeper<T>(&self, make: impl FnOnce() -> Result<T>) -> Result<T> {
         self.count(1)?;
         if self.depth.get() >= MAX_DEPTH {
             return Err(illegal(format!(
@@ -556,13 +577,9 @@ impl Building<'_> {
             )));
         }
         self.depth.set(self.depth.get() + 1);
-        let built = self.clause_of(kind, body);
+        let made = make();
         self.depth.set(self.depth.get() - 1);
-        match built {
-            // No document has a value in a field that is not mapped.
-            Err(Error::Problem(problem)) if problem.kind == UNMAPPED => Ok(Box::new(EmptyQuery)),
-            result => result,
-        }
+        made
     }
 
     /// Accounts for so many more clauses.
@@ -599,6 +616,7 @@ impl Building<'_> {
             "wildcard" => self.wildcard(body),
             "regexp" => self.regexp(body),
             "fuzzy" => self.fuzzy(body),
+            "intervals" => self.intervals(body),
             "query_string" | "simple_query_string" => self.query_string(body),
             other if NOT_YET.contains(&other) => Err(not_yet(format!("query [{other}]"))),
             other => Err(unknown_clause(other)),

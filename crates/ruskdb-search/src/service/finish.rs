@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use ruskdb_common::{Error, FailedShard, Result};
+use ruskdb_common::{Error, FailedShard, Problem, Result};
 use ruskdb_split::SplitNumbers;
 use serde_json::{Value, json};
 use tantivy::aggregation::intermediate_agg_result::IntermediateAggregationResults;
@@ -35,7 +35,14 @@ impl SearchService {
         for (outcome, part) in futures::future::join_all(searches).await.into_iter().zip(parts) {
             match outcome {
                 Ok(Outcome::Done(response)) => return Ok(*response),
-                Ok(Outcome::Gathered(gathered)) => found.push(*gathered),
+                Ok(Outcome::Gathered(gathered)) => {
+                    if gathered.timed_out && request.all_or_nothing {
+                        let late = Problem::new(429, "search_timeout_exception", "Time exceeded");
+                        let index = &part.manifest.config.name;
+                        failures.push(FailedShard::new(late, index, &part.manifest.uuid));
+                    }
+                    found.push(*gathered);
+                }
                 Err(Stop::Request(error)) => return Err(error),
                 Err(Stop::Index(problem)) => {
                     let index = &part.manifest.config.name;
@@ -61,14 +68,13 @@ impl SearchService {
     ) -> Result<SearchResponse> {
         let mut response = SearchResponse {
             indexes: parts.len(),
-            total_untracked: request.track_total == TrackTotal::No,
-            total_as_int: request.total_as_int,
             terminated_early: request.terminate_after.map(|_| false),
             ..SearchResponse::default()
         };
         let Some(first) = gathered.first() else {
             // The expression named no index: nothing matches.
             response.aggregations = request.aggs.as_ref().map(|_| json!({}));
+            limit_total(&mut response, request, false);
             return Ok(response);
         };
         let ranking = first.ranking.clone();
@@ -136,35 +142,13 @@ impl SearchService {
             _ => None,
         };
 
-        // Counting stopped once the splits together had counted the limit.
-        // Report the limit itself, as Elasticsearch does: "at least 10,000".
-        if let Some(limit) = request.track_total.limit()
-            && (capped || (matches!(request.track_total, TrackTotal::UpTo(_)) && response.total > limit))
-        {
-            response.total = limit.max(if request.track_total == TrackTotal::Enough {
-                response.hits.len() as u64
-            } else {
-                0
-            });
-            response.total_is_lower_bound = true;
-        }
+        limit_total(&mut response, request, capped);
         Ok(response)
     }
 
     /// Loads the hits of the final page only, each with the mapping of its
     /// own index.
     async fn fetch_page(&self, gathered: &[Gathered], page: &[Placed]) -> Result<Vec<Hit>> {
-        struct Target {
-            fetcher: Arc<Fetcher>,
-            open: OpenSplit,
-            numbers: Option<Arc<SplitNumbers>>,
-            hit: Candidate,
-        }
-        impl Target {
-            fn load(&self, opened: &mut Opened) -> Result<Hit> {
-                self.fetcher.load(&self.open.stats, self.numbers.as_deref(), &self.hit, opened)
-            }
-        }
         if page.is_empty() {
             return Ok(Vec::new());
         }
@@ -176,15 +160,18 @@ impl SearchService {
                 true => Some(self.numbers(found.fetcher.index(), &open).await?),
                 false => None,
             };
-            Ok::<_, Error>(Target { fetcher: found.fetcher.clone(), open, numbers, hit: hit.clone() })
+            let place = (*at, *split);
+            Ok::<_, Error>(Target { place, fetcher: found.fetcher.clone(), open, numbers, hit: hit.clone() })
         });
         let targets = futures::future::try_join_all(targets).await?;
+        let accounts = targets.iter().any(|target| target.fetcher.accounts());
         if targets.iter().all(|target| target.open.directory.is_local()) {
             // Everything is in local memory: one hop, no waiting on anything.
             let _turn = self.inner.cores.acquire().await.map_err(Error::internal)?;
             return tokio::task::spawn_blocking(move || {
                 let mut opened = Opened::default();
-                targets.iter().map(|target| target.load(&mut opened)).collect()
+                let hits = targets.iter().map(|target| target.load(&mut opened)).collect::<Result<_>>()?;
+                if accounts { account(&targets, hits) } else { Ok(hits) }
             })
             .await
             .map_err(join_err)?;
@@ -192,17 +179,70 @@ impl SearchService {
         // One task per document: each load is an independent read from the
         // split, so on a cold cache they wait on the bucket concurrently
         // instead of one after another.
-        let fetches = targets.into_iter().map(|target| async move {
-            let turn = self.remote_turn().await?;
-            tokio::task::spawn_blocking(move || {
-                let _turn = turn;
-                target.load(&mut Opened::default())
-            })
-            .await
-            .map_err(join_err)?
+        let targets = Arc::new(targets);
+        let fetches = (0..targets.len()).map(|at| {
+            let targets = targets.clone();
+            async move {
+                let turn = self.remote_turn().await?;
+                tokio::task::spawn_blocking(move || {
+                    let _turn = turn;
+                    targets[at].load(&mut Opened::default())
+                })
+                .await
+                .map_err(join_err)?
+            }
         });
-        futures::future::try_join_all(fetches).await
+        let hits = futures::future::try_join_all(fetches).await?;
+        if !accounts {
+            return Ok(hits);
+        }
+        let _turn = self.inner.cores.acquire().await.map_err(Error::internal)?;
+        tokio::task::spawn_blocking(move || account(&targets, hits)).await.map_err(join_err)?
     }
+}
+
+/// Reports the total the way it was asked for. Counting stopped once the
+/// splits together had counted the limit; then that is the total, as in
+/// Elasticsearch: "at least 10,000".
+pub(super) fn limit_total(response: &mut SearchResponse, request: &SearchRequest, capped: bool) {
+    response.total_untracked = request.track_total == TrackTotal::No;
+    response.total_as_int = request.total_as_int;
+    if let Some(limit) = request.track_total.limit()
+        && (capped || (matches!(request.track_total, TrackTotal::UpTo(_)) && response.total > limit))
+    {
+        response.total =
+            limit.max(if request.track_total == TrackTotal::Enough { response.hits.len() as u64 } else { 0 });
+        response.total_is_lower_bound = true;
+    }
+}
+
+/// A hit to load.
+struct Target {
+    /// Its index and split, by their numbers.
+    place: (usize, usize),
+    fetcher: Arc<Fetcher>,
+    open: OpenSplit,
+    numbers: Option<Arc<SplitNumbers>>,
+    hit: Candidate,
+}
+
+impl Target {
+    fn load(&self, opened: &mut Opened) -> Result<Hit> {
+        self.fetcher.load(&self.open.stats, self.numbers.as_deref(), &self.hit, opened)
+    }
+}
+
+/// Has every hit tell how it came about.
+fn account(targets: &[Target], mut hits: Vec<Hit>) -> Result<Vec<Hit>> {
+    let mut each: Vec<(&Target, &mut Hit)> = targets.iter().zip(&mut hits).collect();
+    each.sort_by_key(|(target, _)| (target.place, target.hit.doc));
+    for of_split in each.chunk_by_mut(|(a, _), (b, _)| a.place == b.place) {
+        let first = of_split[0].0;
+        let mut of_split: Vec<_> =
+            of_split.iter_mut().map(|(target, hit)| (&target.hit, &mut **hit)).collect();
+        first.fetcher.account(&first.open.stats, &mut of_split)?;
+    }
+    Ok(hits)
 }
 
 /// Fills in what the hits were ranked by.

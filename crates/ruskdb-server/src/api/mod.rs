@@ -29,9 +29,12 @@ mod stats;
 mod templates;
 mod tree;
 
-use axum::extract::DefaultBodyLimit;
+use axum::extract::{DefaultBodyLimit, Request};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
+use futures::FutureExt;
 use ruskdb_common::{Error, Result};
 use serde_json::{Value, json};
 
@@ -175,9 +178,19 @@ pub fn router(node: Node) -> Router {
             tower_http::compression::CompressionLayer::new().quality(tower_http::CompressionLevel::Fastest),
         )
         .layer(axum::middleware::from_fn_with_state(node.clone(), crate::auth::require_key))
+        .layer(axum::middleware::from_fn(survive))
         .layer(axum::middleware::map_response_with_state(node.clone(), name_product))
         .layer(axum::middleware::from_fn(crate::logging::access_log))
         .with_state(node)
+}
+
+/// Answers a request that ran into a mistake of ours, instead of closing the
+/// connection on everything that is under way on it. The log has the rest.
+async fn survive(request: Request, next: Next) -> Response {
+    let answer = std::panic::AssertUnwindSafe(next.run(request)).catch_unwind();
+    answer.await.unwrap_or_else(|_| {
+        ApiError(Error::Internal("the request failed in an unexpected way".into())).into_response()
+    })
 }
 
 fn about_the_cluster() -> Router<Node> {

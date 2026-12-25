@@ -435,7 +435,7 @@ struct Settled {
 
 /// Reads the bytes of a word. To be used with a dictionary of words, which
 /// passes over all words that begin in a way that cannot match.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Matcher {
     /// Where to go for each of the 128 letters of a single byte, by state.
     ascii: Vec<u32>,
@@ -553,8 +553,14 @@ impl Automaton for Matcher {
 
 /// Words that start with `text`.
 pub(crate) fn prefix(text: &str, any_case: bool, effort: &mut Effort) -> Result<Matcher, TooComplex> {
+    prefixes(&[text], any_case, effort)
+}
+
+/// Words that start with any of `texts`.
+pub(crate) fn prefixes(texts: &[&str], any_case: bool, effort: &mut Effort) -> Result<Matcher, TooComplex> {
     let mut nfa = Nfa::new();
-    let start = nfa.text(text, any_case)?;
+    let each = texts.iter().map(|text| nfa.text(text, any_case)).collect::<Result<Vec<_>, _>>()?;
+    let start = nfa.either(&each)?;
     let rest = nfa.any_text()?;
     let whole = nfa.then(start, rest);
     nfa.finish(whole, effort)

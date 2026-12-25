@@ -23,6 +23,9 @@ use crate::infer::{as_problem, check_templates};
 use crate::numbers::{IGNORED_FIELD, PLACE_FIELD, ROUTING_FIELD};
 use crate::values::{DATE_FORMAT, DATE_NANOS_FORMAT, Reading, Scalar};
 
+/// The places between two values of an array.
+const VALUE_GAP: usize = 100;
+
 pub const ID_FIELD: &str = "_id";
 pub const SOURCE_FIELD: &str = "_source";
 
@@ -354,7 +357,13 @@ impl Fields<'_> {
             FieldType::Text => {
                 let Some(analyzer) = analyzer else { return Ok(self.builder.add_text_field(name, TEXT)) };
                 let registered = tokenizer_name(name);
-                self.tokenizers.register(&registered, TantivyAnalyzer(analyzer.clone()));
+                self.tokenizers.register(
+                    &registered,
+                    TantivyAnalyzer {
+                        analyzer: analyzer.clone(),
+                        last_word: if self.config.can_grow() { VALUE_GAP } else { 1 },
+                    },
+                );
                 // A value analyzed whole (a part number and its pieces) has
                 // no word order and no length to weigh.
                 let whole = self.config.format >= 2 && analyzer.single_position();
