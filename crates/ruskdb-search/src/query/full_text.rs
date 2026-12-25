@@ -1,5 +1,7 @@
 //! Clauses that analyze their text: `match` and its relatives.
 
+use std::sync::Arc;
+
 use ruskdb_analysis::{Analyzer, Expansion, Piece};
 use ruskdb_common::{Error, FieldType, Problem, Result};
 use serde_json::Value;
@@ -11,12 +13,15 @@ use tantivy::query::{
 use tantivy::schema::{Field, IndexRecordOption};
 
 use super::Building;
+use super::automaton::{prefixes, states_of};
 use super::constant::ConstantQuery;
 use super::options::{
     Fuzziness, Minimum, Options, conjunction, failed_to_create, field_clause, illegal, not_yet, scalar_text,
     token, unfit, unreadable,
 };
-use super::pattern::{Rewrite, boosted};
+use super::pattern::{PatternQuery, Rewrite, boosted};
+use super::phrases::{Phrase, Place};
+use super::positions::{PositionalQuery, TooMany, Wanted};
 use super::similarity::FieldQuery;
 use super::term_level::{reach_options, union};
 use crate::fuzzy::{Reach, SameWordQuery, ScoredFuzzyQuery};
@@ -109,6 +114,9 @@ pub(super) fn all_if_empty(options: &Options<'_>) -> Result<bool> {
     }
 }
 
+/// What is wrong with a field if nobody knows where its words stand.
+const NO_POSITIONS: &str = "was indexed without position data";
+
 /// What an error in the value for one field comes to where the clause is
 /// lenient.
 pub(super) fn or_nothing(lenient: bool, query: Result<Box<dyn Query>>) -> Result<Box<dyn Query>> {
@@ -116,6 +124,11 @@ pub(super) fn or_nothing(lenient: bool, query: Result<Box<dyn Query>>) -> Result
         Err(Error::Problem(_)) if lenient => Ok(Box::new(EmptyQuery)),
         other => other,
     }
+}
+
+fn lacks_positions(query: &Result<Box<dyn Query>>) -> bool {
+    let Err(Error::Problem(problem)) = query else { return false };
+    problem.cause.as_ref().is_some_and(|cause| cause.reason.contains(NO_POSITIONS))
 }
 
 impl Building<'_> {
@@ -417,10 +430,14 @@ impl Building<'_> {
         if field_type != FieldType::Text {
             return self.exact(name, value);
         }
-        let mut terms = self.phrase_terms(name, field, &scalar_text(value)?, analyzer);
+        let text = scalar_text(value)?;
+        if !self.index.is_old() {
+            return self.phrase_of(name, field, value, (slop, None), analyzer, all_if_empty);
+        }
+        let mut terms = self.phrase_terms(name, field, &text, analyzer);
         self.count(terms.len())?;
         // An analyzer may give several tokens for one word (a part number
-        // and its pieces). A phrase is of words: keep the first of each.
+        // and its pieces). Older indexes look for the first of each.
         terms.dedup_by_key(|(position, _)| *position);
         Ok(match terms.len() {
             0 => self.nothing_typed(all_if_empty),
@@ -433,6 +450,168 @@ impl Building<'_> {
         })
     }
 
+    /// The words of a text one after the other, with a slop. The last one
+    /// may only be the beginning of a word, and then stands for so many.
+    fn phrase_of(
+        &self,
+        name: &str,
+        field: Field,
+        value: &Value,
+        (slop, begun): (u32, Option<usize>),
+        analyzer: Option<&Analyzer>,
+        all_if_empty: bool,
+    ) -> Result<Box<dyn Query>> {
+        let analyzer = analyzer.or(self.index.mapper.quote_analyzer(name));
+        let pieces = self.pieces_of(name, &scalar_text(value)?, analyzer);
+        let typed = self.typed(field, pieces.clone(), begun, false)?;
+        let plain = typed.iter().all(|step| step.length == 1 && step.ways.len() == 1);
+        if (typed.len() > 1 || !plain) && !self.index.has_positions(field) {
+            let several = |step: &Typed| {
+                let mut words = step.ways.iter().flatten();
+                words.any(|(_, words)| words.terms().len() > 1)
+            };
+            let kind = if typed.iter().any(several) { "MultiPhraseQuery" } else { "PhraseQuery" };
+            return Err(failed_to_create(format!("field:[{name}] {NO_POSITIONS}; cannot run {kind}")));
+        }
+        if typed.is_empty() {
+            return Ok(self.nothing_typed(all_if_empty));
+        }
+        if plain {
+            let word = |step: Typed| step.ways.into_iter().flatten().map(move |(_, words)| (step.at, words));
+            return Ok(self.placed(field, typed.into_iter().flat_map(word).collect(), slop));
+        }
+        if slop == 0 {
+            return self.any_spelling(field, typed);
+        }
+        // Every way to write all of it is a loose phrase of its own.
+        let typed = self.typed(field, pieces, begun, true)?;
+        let paths = typed.iter().fold(1, |paths: usize, step| paths.saturating_mul(step.ways.len()));
+        self.count(paths.saturating_mul(typed.len()))?;
+        let first = typed[0].at;
+        let mut all: Vec<(usize, Way)> = vec![(first, Vec::new())];
+        let mut expected = first;
+        for step in typed {
+            let gap = step.at.saturating_sub(expected);
+            expected = step.at + step.length;
+            let longer = |(end, path): &(usize, Way), way: &Way| {
+                let start = end + gap;
+                let words = way.iter().map(|(at, words)| (start + at, words.clone()));
+                let end = start + way.last().map_or(0, |(at, _)| at + 1);
+                (end, path.iter().cloned().chain(words).collect())
+            };
+            let ways = |path| step.ways.iter().map(|way| longer(path, way)).collect::<Vec<_>>();
+            all = all.iter().flat_map(ways).collect();
+        }
+        Ok(union(all.into_iter().map(|(_, path)| self.placed(field, path, slop)).collect()))
+    }
+
+    /// Words that stand in these places.
+    fn placed(&self, field: Field, mut words: Way, slop: u32) -> Box<dyn Query> {
+        if words.len() == 1 {
+            return match words.remove(0).1 {
+                Wanted::These(terms) if terms.len() > 1 => Box::new(SameWordQuery::new(terms)),
+                Wanted::These(terms) => match terms.into_iter().next() {
+                    Some(only) => CachedTermQuery::boxed(only, IndexRecordOption::WithFreqs),
+                    None => Box::new(EmptyQuery),
+                },
+                Wanted::Like { matcher, most, .. } => PatternQuery::boxed(field, matcher, Rewrite::Top(most)),
+                _ => unreachable!("no other words are typed"),
+            };
+        }
+        let term = |(at, words): &(usize, Wanted)| match words {
+            Wanted::These(terms) if terms.len() == 1 => Some((*at, terms[0].clone())),
+            _ => None,
+        };
+        if slop == 0
+            && let Some(terms) = words.iter().map(term).collect::<Option<Vec<_>>>()
+        {
+            return Box::new(PrunedPhraseQuery::new(terms));
+        }
+        let place = |(at, words)| Place { offset: at as u32, words };
+        Box::new(PositionalQuery(Phrase { field, places: words.into_iter().map(place).collect(), slop }))
+    }
+
+    /// What was typed, step by step, with all the ways to write each. The
+    /// last word may only be the beginning of one, and then stands for so
+    /// many. Words that can stand in one place are together, or `apart`.
+    pub(super) fn typed(
+        &self,
+        field: Field,
+        pieces: Vec<Piece>,
+        begun: Option<usize>,
+        apart: bool,
+    ) -> Result<Vec<Typed>> {
+        let steps = written_out(steps(pieces));
+        let last = steps.len().saturating_sub(1);
+        let typed = |(n, step)| self.typed_step(field, step, begun.filter(|_| n == last), apart);
+        steps.into_iter().enumerate().map(typed).collect()
+    }
+
+    fn typed_step(&self, field: Field, step: Vec<Piece>, begun: Option<usize>, apart: bool) -> Result<Typed> {
+        let word = |text: &str| Wanted::These(vec![Term::from_field_text(field, text)]);
+        let beginning = |texts: &[&str], most: usize| {
+            let states = texts.iter().map(|text| states_of(text)).fold(0, u32::saturating_add);
+            let matcher = self.compile(states, |effort| prefixes(texts, false, effort))?;
+            Ok::<_, Error>(Wanted::Like {
+                field,
+                matcher: Arc::new(matcher),
+                most,
+                too_many: TooMany::KeepFirst,
+            })
+        };
+        let (mut at, mut length) = (0, 1);
+        let mut short: Vec<String> = Vec::new();
+        let mut ways: Vec<Way> = Vec::new();
+        for piece in step {
+            match piece {
+                Piece::Word { position, text } => {
+                    at = position;
+                    short.push(text);
+                }
+                Piece::Any { position, length: typed, mut alternatives } => {
+                    (at, length) = (position, typed);
+                    // Whichever of them was typed, it is the same step.
+                    alternatives.sort_unstable();
+                    for mut way in alternatives {
+                        if let [(0, _)] = &way[..] {
+                            short.extend(way.pop().map(|(_, text)| text));
+                            continue;
+                        }
+                        let last = way.len().saturating_sub(1);
+                        let words = way.iter().enumerate().map(|(n, (at, text))| {
+                            Ok((
+                                *at,
+                                match begun {
+                                    Some(most) if n == last => beginning(&[text], most)?,
+                                    _ => word(text),
+                                },
+                            ))
+                        });
+                        ways.push(words.collect::<Result<_>>()?);
+                    }
+                }
+            }
+        }
+        self.count(short.len() + ways.iter().map(Vec::len).sum::<usize>())?;
+        if !short.is_empty() {
+            short.sort_unstable();
+            short.dedup();
+            let together = if apart { 1 } else { short.len() };
+            let each = short.chunks(together).map(|texts| {
+                let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+                let words = match begun {
+                    Some(most) => beginning(&texts, most)?,
+                    None => {
+                        Wanted::These(texts.iter().map(|text| Term::from_field_text(field, text)).collect())
+                    }
+                };
+                Ok(vec![(0, words)])
+            });
+            ways.splice(0..0, each.collect::<Result<Vec<Way>>>()?);
+        }
+        Ok(Typed { at, length, ways })
+    }
+
     fn phrase_terms(
         &self,
         name: &str,
@@ -440,7 +619,7 @@ impl Building<'_> {
         text: &str,
         analyzer: Option<&Analyzer>,
     ) -> Vec<(usize, Term)> {
-        let words = match analyzer {
+        let words = match analyzer.or(self.index.mapper.quote_analyzer(name)) {
             Some(analyzer) => analyzer.words(text).into_iter().map(|t| (t.position, t.text)).collect(),
             None => self.index.tokens(name, text),
         };
@@ -477,11 +656,15 @@ impl Building<'_> {
                 self.type_name(name)
             )));
         }
-        if slop > 0 {
-            return Err(not_yet("[match_phrase_prefix] with a [slop]"));
+        if !self.index.is_old() {
+            let how = (slop, Some(expansions as usize));
+            return self.phrase_of(name, field, value, how, analyzer, all_if_empty);
         }
         let mut terms = self.phrase_terms(name, field, &scalar_text(value)?, analyzer);
         self.count(terms.len())?;
+        if slop > 0 {
+            return Err(not_yet("[match_phrase_prefix] with a [slop]"));
+        }
         Ok(match terms.len() {
             0 => self.nothing_typed(all_if_empty),
             1 => Box::new(FuzzyTermQuery::new_prefix(terms.pop().expect("length checked").1, 0, true)),
@@ -529,6 +712,7 @@ impl Building<'_> {
         // error in Elasticsearch unless all fields are searched, and here
         // only for those who ask.
         matching.lenient = options.flag("lenient", true)?;
+        let asked = options.has("lenient");
         let tie_breaker = options.float("tie_breaker")?;
         let analyzer = matching.analyzer.as_ref();
         let mut queries: Vec<Box<dyn Query>> = Vec::new();
@@ -540,7 +724,8 @@ impl Building<'_> {
                 }
                 _ => self.match_field(name, value, &matching),
             };
-            queries.push(boosted(or_nothing(matching.lenient, query)?, *boost));
+            let lenient = matching.lenient && (asked || !lacks_positions(&query));
+            queries.push(boosted(or_nothing(lenient, query)?, *boost));
         }
         queries.retain(|query| !query.is::<EmptyQuery>());
         let summed = matches!(kind.as_str(), "most_fields" | "cross_fields" | "bool_prefix");
@@ -614,6 +799,18 @@ fn expansions(options: &Options<'_>) -> Result<u32> {
     Ok(expansions.min(1024))
 }
 
+/// One way to write something: words and how far into it they stand.
+pub(super) type Way = Vec<(usize, Wanted)>;
+
+/// A step of what was typed, with all the ways to write it.
+pub(super) struct Typed {
+    /// Its place in what was typed.
+    pub at: usize,
+    /// The places it takes up there.
+    pub length: usize,
+    pub ways: Vec<Way>,
+}
+
 /// Tokens an analyzer puts in the same place (a word and the phrases or
 /// prefixes that start with it) are one step of the query.
 fn steps(pieces: Vec<Piece>) -> Vec<Vec<Piece>> {
@@ -630,6 +827,31 @@ fn steps(pieces: Vec<Piece>) -> Vec<Vec<Piece>> {
         previous = Some(position);
     }
     steps
+}
+
+/// The same steps with what a rule replaced in only one way written out,
+/// as if it had been typed like this.
+fn written_out(steps: Vec<Vec<Piece>>) -> Vec<Vec<Piece>> {
+    let mut out = Vec::with_capacity(steps.len());
+    let (mut more, mut less) = (0, 0);
+    for mut step in steps {
+        for piece in &mut step {
+            let (Piece::Word { position, .. } | Piece::Any { position, .. }) = piece;
+            *position = *position + more - less;
+        }
+        match &step[..] {
+            [Piece::Any { position, length, alternatives }] if alternatives.len() == 1 => {
+                let word = |(at, text): &(usize, String)| {
+                    vec![Piece::Word { position: position + at, text: text.clone() }]
+                };
+                out.extend(alternatives[0].iter().map(word));
+                more += alternatives[0].last().map_or(0, |(at, _)| at + 1);
+                less += length;
+            }
+            _ => out.push(step),
+        }
+    }
+    out
 }
 
 /// The text of a piece, when it is a single word.

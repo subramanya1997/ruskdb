@@ -24,6 +24,7 @@ const METRICS: &[(&str, &str)] = &[
     ("flush", "flush"),
     ("get", "get"),
     ("indexing", "indexing"),
+    ("merge", "merges"),
     ("query_cache", "query_cache"),
     ("recovery", "recovery"),
     ("refresh", "refresh"),
@@ -37,7 +38,7 @@ const METRICS: &[(&str, &str)] = &[
 ];
 
 /// Known elsewhere, and nothing that is counted here.
-const NOT_COUNTED: &[&str] = &["dense_vector", "merge", "sparse_vector"];
+const NOT_COUNTED: &[&str] = &["dense_vector", "sparse_vector"];
 
 /// Parameters of every request about statistics.
 const PARAMS: &[&str] = &[
@@ -199,6 +200,20 @@ impl Wanted {
                 "noop_update_total": n(Count::Noops),
                 "is_throttled": false,
                 "throttle_time_in_millis": 0,
+            }),
+            // Of splits. They are held back while documents arrive, but not
+            // slowed down.
+            "merge" => json!({
+                "current": n(Count::MergesNow),
+                "current_docs": n(Count::DocsMergedNow),
+                "current_size_in_bytes": n(Count::BytesMergedNow),
+                "total": n(Count::Merges),
+                "total_time_in_millis": millis(Count::MergeMicros),
+                "total_docs": n(Count::MergedDocs),
+                "total_size_in_bytes": n(Count::MergedBytes),
+                "total_stopped_time_in_millis": 0,
+                "total_throttled_time_in_millis": 0,
+                "total_auto_throttle_in_bytes": 0,
             }),
             // Only whole responses are cached, see `request_cache`.
             "query_cache" => json!({

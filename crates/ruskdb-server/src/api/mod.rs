@@ -20,7 +20,9 @@ mod msearch;
 mod nodes;
 mod options;
 mod queries;
+mod resize;
 mod resolve;
+mod rollover;
 mod search;
 mod setting_rules;
 pub(crate) mod settings;
@@ -30,9 +32,12 @@ mod stats;
 mod templates;
 mod tree;
 
-use axum::extract::DefaultBodyLimit;
+use axum::extract::{DefaultBodyLimit, Request};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
+use futures::FutureExt;
 use ruskdb_common::{Error, Result};
 use serde_json::{Value, json};
 
@@ -120,6 +125,11 @@ pub fn router(node: Node) -> Router {
         .route("/{index}/_open", post(manage::open))
         .route("/{index}/_close", post(manage::close))
         .route("/{index}/_block/{block}", put(manage::add_block).delete(manage::remove_block))
+        .route("/{index}/_clone/{target}", post(resize::clone).put(resize::clone))
+        .route("/{index}/_shrink/{target}", post(resize::shrink).put(resize::shrink))
+        .route("/{index}/_split/{target}", post(resize::split).put(resize::split))
+        .route("/{index}/_rollover", post(rollover::roll_over))
+        .route("/{index}/_rollover/{target}", post(rollover::roll_over_to))
         .route("/_resolve/index/{name}", get(resolve::resolve_index).post(resolve::resolve_index))
         .route("/_aliases", post(aliases::update_aliases))
         .route("/_alias", get(aliases::get_all))
@@ -172,6 +182,7 @@ pub fn router(node: Node) -> Router {
         .route("/_cache/clear", post(maintain::clear_cache_all))
         .route("/{index}/_cache/clear", post(maintain::clear_cache))
         .layer(axum::middleware::from_fn(shape::shape))
+        .layer(axum::middleware::from_fn(crate::warnings::tell))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         // Bodies sent with `Content-Encoding: gzip` or `zstd`. JSON shrinks
         // about tenfold, which matters when the client's uplink is the
@@ -184,9 +195,19 @@ pub fn router(node: Node) -> Router {
             tower_http::compression::CompressionLayer::new().quality(tower_http::CompressionLevel::Fastest),
         )
         .layer(axum::middleware::from_fn_with_state(node.clone(), crate::auth::require_key))
+        .layer(axum::middleware::from_fn(survive))
         .layer(axum::middleware::map_response_with_state(node.clone(), name_product))
         .layer(axum::middleware::from_fn(crate::logging::access_log))
         .with_state(node)
+}
+
+/// Answers a request that ran into a mistake of ours, instead of closing the
+/// connection on everything that is under way on it. The log has the rest.
+async fn survive(request: Request, next: Next) -> Response {
+    let answer = std::panic::AssertUnwindSafe(next.run(request)).catch_unwind();
+    answer.await.unwrap_or_else(|_| {
+        ApiError(Error::Internal("the request failed in an unexpected way".into())).into_response()
+    })
 }
 
 fn about_the_cluster() -> Router<Node> {

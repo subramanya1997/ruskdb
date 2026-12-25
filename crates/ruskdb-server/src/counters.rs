@@ -64,6 +64,14 @@ counted! {
     RefreshMicros,
     Flushes,
     FlushMicros,
+    // Of splits, counted by the ingest service.
+    Merges,
+    MergeMicros,
+    MergedDocs,
+    MergedBytes,
+    MergesNow,
+    DocsMergedNow,
+    BytesMergedNow,
 }
 
 /// Names that searches give in `stats`, for each index. More are not told
@@ -106,12 +114,18 @@ impl Counters {
 }
 
 /// What was counted, at one moment and for one index or several.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Tally {
     counts: [u64; COUNTS],
     pub groups: BTreeMap<String, Group>,
     /// Bytes of the smallest and the largest split.
     pub split_sizes: Option<(u64, u64)>,
+}
+
+impl Default for Tally {
+    fn default() -> Self {
+        Self { counts: [0; COUNTS], groups: BTreeMap::new(), split_sizes: None }
+    }
 }
 
 impl Index<Count> for Tally {
@@ -319,6 +333,7 @@ impl Node {
     /// What there is to say about one index.
     pub(crate) fn tally(&self, manifest: &Manifest) -> Tally {
         let counters = self.counters.of(manifest);
+        let merges = self.ingest.merges(manifest);
         let sizes = || manifest.splits.iter().map(|split| split.size_bytes);
         let mut tally = Tally {
             counts: std::array::from_fn(|i| counters.counts[i].load(Relaxed)),
@@ -331,6 +346,13 @@ impl Node {
             (Count::DeletedDocs, manifest.num_deleted()),
             (Count::Splits, manifest.splits.len() as u64),
             (Count::Bytes, manifest.size_bytes()),
+            (Count::Merges, merges.done),
+            (Count::MergeMicros, u64::try_from(merges.elapsed.as_micros()).unwrap_or(u64::MAX)),
+            (Count::MergedDocs, merges.docs),
+            (Count::MergedBytes, merges.bytes),
+            (Count::MergesNow, merges.running),
+            (Count::DocsMergedNow, merges.running_docs),
+            (Count::BytesMergedNow, merges.running_bytes),
         ] {
             tally[count] = n;
         }

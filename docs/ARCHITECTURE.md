@@ -177,7 +177,26 @@ amounts to is checked when it is stored.
 The files of an index are in a folder of its name. Names may be in any script;
 all but `a-z`, digits, `-`, `_` and `.` is written as `=` and two hexadecimal
 digits, so that no two names share a folder, not even where the file system
-takes no notice of case.
+takes no notice of case. So is a dot at the start. Names that begin with one
+are like others, except that patterns with a dot find them when they are
+hidden, and that whoever creates such an index is warned: Elasticsearch
+means to keep these names for itself. Warnings are `Warning` headers. They tell
+of what the API has deprecated, never of something that was left out.
+
+`_rollover` creates the next index first and then moves the alias, as one
+change of the registry that is only made if the alias still stands for the old
+index. Of several nodes that do it at once, one succeeds. A node that stops
+between the two steps leaves an index nobody uses; the next attempt says that
+the name is taken. Unless the request or a template says what the alias is to be
+for the new index, it keeps its filter and routing. (Elasticsearch drops them,
+which lets a filtered alias show everything from then on.)
+
+`_clone`, `_shrink` and `_split` all make a copy, since the number of shards is
+only a setting here. The bucket copies the files, which get new names, so
+the copy has nothing in common with the original. It appears complete or not at
+all: the name is first recorded as that of a deleted index, which has the sweep
+clear up if the node stops halfway, and the manifest is written last. An index
+whose files take more than 200 seconds to copy cannot be copied yet.
 
 ### What a node tells about itself
 
@@ -190,10 +209,10 @@ the shape of Elasticsearch with what is true here:
   be read.
 - A node knows of no other. `_nodes`, `_cat/nodes` and `_tasks` are about the
   node that answers, and so are counters: how many documents were written,
-  searches run or responses taken from the cache. They are kept in memory,
-  begin at zero with the node and with every new index, and have to be added up
-  over all nodes by whoever wants the total. Sizes and numbers of documents
-  come from the manifest and are the same everywhere.
+  searches run, splits merged or responses taken from the cache. They are kept
+  in memory, begin at zero with the node and with every new index, and have to
+  be added up over all nodes by whoever wants the total. Sizes and numbers of
+  documents come from the manifest and are the same everywhere.
 - What does not exist (heap, translog, shards on the move) is zero where
   clients expect a number, or left out, or refused by name if somebody asks for
   just that.
@@ -412,6 +431,32 @@ The rest of what a search product expects, by milestone:
 - Highlighting, field boosts, `multi_match`, `function_score`, `rescore`.
 - Facets through `terms` aggregations on keyword fields.
 
+### Scripts
+
+`ruskdb-script` compiles and runs Painless, Lucene expressions and Mustache
+templates. It knows nothing of the rest: whoever runs a script implements
+`Host`, which finds a field by name once per segment and then reads its values
+document by document. Nothing calls it yet.
+
+- **Compiling** resolves what it can: variables to slots, methods to
+  functions, arithmetic to the types the source declares. What is left is a
+  tree, walked by a small interpreter. `def` values find their methods by class
+  at run time, and each call site remembers the last one.
+- **Contexts** say which variables exist and what is returned, by the names
+  Elasticsearch has for them (`score`, `filter`, `update`, `ingest`, ...).
+- **Safety.** Whoever may call the API may send a script, and it runs inside
+  the server. Loops end after 1,000,000 iterations, as in Elasticsearch, though
+  counted over the whole run rather than per function. Memory held by strings,
+  lists and maps, steps of work, and nesting of the source, of calls and of
+  values are bounded as well. A script reaches no file, no network and no
+  environment, only the clock and what the host hands it.
+- **Regular expressions** run on the `regex` crate, in linear time. Lookaround,
+  back references, possessive quantifiers and atomic groups are refused when
+  the script is compiled.
+- **Errors** say what Elasticsearch's do, down to the position in the source.
+  The tests hold several thousand scripts with the answers of Elasticsearch
+  9.6; a line with `differs` is a known difference.
+
 ### Vector search
 
 Tantivy has no vector index, so vectors get their own files inside the split,
@@ -504,7 +549,7 @@ Elasticsearch-compatible subset, grown in order of how much real client
 traffic it unlocks:
 
 - Index management: create, get, delete, open and close, mappings, settings,
-  blocks, aliases, templates.
+  blocks, aliases, templates, rollover, copies.
 - Ingest: `_bulk`, `_doc`, `_create`, `_update` (without scripts).
 - Single documents: `_doc`, `_source`, `_mget`.
 - Search: `match`, `match_phrase`, `term`, `terms`, `range`, `bool`,
@@ -516,8 +561,8 @@ traffic it unlocks:
 - Analysis: custom analyzers in index settings, `_analyze`, `_synonyms`.
 - Vectors: `dense_vector` mapping, `knn` search, `rrf` and linear fusion.
 
-Full compatibility is not a goal. Scripting, parent/child joins, percolators,
-and cross-cluster features are out of scope.
+Full compatibility is not a goal. Parent/child joins, percolators and
+cross-cluster features are out of scope.
 
 ## Workspace layout
 
@@ -528,6 +573,7 @@ and cross-cluster features are out of scope.
 | `ruskdb-metastore` | Manifest versions, put-if-absent commits, epochs |
 | `ruskdb-split` | Split file format, hotcache, tantivy `Directory` |
 | `ruskdb-analysis` | Analyzers, tokenizer filters, synonym sets |
+| `ruskdb-script` | Painless, Lucene expressions and Mustache templates |
 | `ruskdb-vector` | Clustered vector index: training, quantization, scan, rerank |
 | `ruskdb-ingest` | Group commit, split building, compaction |
 | `ruskdb-search` | ES DSL parsing, pruning, fan-out, merge, hybrid fusion |

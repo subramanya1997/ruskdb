@@ -51,7 +51,8 @@ pub(crate) async fn grow(
             }
             match config.discover(fields) {
                 Ok(true) => added.push((number, fields)),
-                Ok(false) => {}
+                // Those there is no room for are left out in another round.
+                Ok(false) | Err(Error::Conflict(_)) => {}
                 Err(why) => {
                     refused.insert(*number, not_added(why)?);
                 }
@@ -68,6 +69,7 @@ pub(crate) async fn grow(
                         *config = with;
                         added.push((number, fields));
                     }
+                    Err(Error::Conflict(_)) => {}
                     Err(why) => {
                         refused.insert(*number, not_added(why)?);
                     }

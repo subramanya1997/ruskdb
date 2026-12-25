@@ -1,0 +1,211 @@
+{
+ "params": {
+  "n": 5,
+  "d": 1.5,
+  "s": "abc",
+  "l": [
+   1,
+   2,
+   3
+  ],
+  "m": {
+   "a": 1,
+   "b": {
+    "c": "x"
+   }
+  },
+  "big": 12345678901,
+  "t": true,
+  "z": null
+ },
+ "document": {
+  "n": 5,
+  "ns": [
+   3,
+   1,
+   2
+  ],
+  "d": 1.5,
+  "b": true,
+  "k": "key",
+  "ks": [
+   "b",
+   "a",
+   "c"
+  ],
+  "date": "2024-02-29T10:20:30.123Z",
+  "dates": [
+   "2020-01-01",
+   "2021-06-15T12:00:00Z"
+  ],
+  "nano": "2024-02-29T10:20:30.123456789Z",
+  "ip": "10.1.2.3",
+  "ips": [
+   "::1",
+   "192.168.0.1"
+  ],
+  "geo": {
+   "lat": 41.12,
+   "lon": -71.34
+  },
+  "geos": [
+   {
+    "lat": 1,
+    "lon": 2
+   },
+   {
+    "lat": 3,
+    "lon": 4
+   }
+  ],
+  "bin": "AQID",
+  "vec": [
+   1.0,
+   2.0,
+   3.0
+  ],
+  "bvec": [
+   1,
+   -2,
+   3
+  ],
+  "ul": 18446744073709551615,
+  "f": 1.25,
+  "sh": 7,
+  "v": "1.2.3",
+  "t": "some text here",
+  "obj": {
+   "x": 1,
+   "y": [
+    "q"
+   ]
+  },
+  "range": {
+   "gte": 1,
+   "lte": 5
+  },
+  "hf": 0.5,
+  "sf": 1.23,
+  "wc": "wild",
+  "fl": {
+   "a": "b"
+  }
+ },
+ "mapping": {
+  "b": {
+   "type": "boolean"
+  },
+  "bin": {
+   "type": "binary",
+   "doc_values": true
+  },
+  "bvec": {
+   "type": "dense_vector",
+   "element_type": "byte",
+   "dims": 3,
+   "index": false
+  },
+  "d": {
+   "type": "double"
+  },
+  "date": {
+   "type": "date"
+  },
+  "dates": {
+   "type": "date"
+  },
+  "f": {
+   "type": "float"
+  },
+  "fl": {
+   "type": "flattened"
+  },
+  "geo": {
+   "type": "geo_point"
+  },
+  "geos": {
+   "type": "geo_point"
+  },
+  "hf": {
+   "type": "half_float"
+  },
+  "ip": {
+   "type": "ip"
+  },
+  "ips": {
+   "type": "ip"
+  },
+  "k": {
+   "type": "keyword"
+  },
+  "ks": {
+   "type": "keyword"
+  },
+  "mb": {
+   "type": "boolean"
+  },
+  "md": {
+   "type": "double"
+  },
+  "mdate": {
+   "type": "date"
+  },
+  "mgeo": {
+   "type": "geo_point"
+  },
+  "mip": {
+   "type": "ip"
+  },
+  "mk": {
+   "type": "keyword"
+  },
+  "mn": {
+   "type": "long"
+  },
+  "mvec": {
+   "type": "dense_vector",
+   "dims": 3,
+   "index": false
+  },
+  "n": {
+   "type": "long"
+  },
+  "nano": {
+   "type": "date_nanos"
+  },
+  "nodv": {
+   "type": "long",
+   "doc_values": false
+  },
+  "ns": {
+   "type": "integer"
+  },
+  "range": {
+   "type": "integer_range"
+  },
+  "sf": {
+   "type": "scaled_float",
+   "scaling_factor": 100.0
+  },
+  "sh": {
+   "type": "short"
+  },
+  "t": {
+   "type": "text"
+  },
+  "ul": {
+   "type": "unsigned_long"
+  },
+  "v": {
+   "type": "version"
+  },
+  "vec": {
+   "type": "dense_vector",
+   "dims": 3,
+   "index": false
+  },
+  "wc": {
+   "type": "wildcard"
+  }
+ }
+}

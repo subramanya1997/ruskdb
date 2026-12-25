@@ -9,6 +9,7 @@ use ruskdb_metastore::{Access, Expand, Manifest};
 
 use crate::Node;
 use crate::api::settings::Update;
+use crate::warnings::{DYNAMIC_TEMPLATES, about_doubles};
 
 /// What can be forbidden by hand.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,6 +77,8 @@ impl Node {
         }
         for index in &indexes {
             self.reconfigure(index, |config| config.grow(new).map(|_| ())).await?;
+            let place = format!("index [{}]", index.config.name);
+            about_doubles(new.options.get(DYNAMIC_TEMPLATES), &place);
         }
         Ok(())
     }

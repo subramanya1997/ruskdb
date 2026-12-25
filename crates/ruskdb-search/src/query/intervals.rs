@@ -1,0 +1,767 @@
+//! The `intervals` clause: rules on how close words stand and in which
+//! order.
+//!
+//! A source finds the smallest stretches that fulfil a rule, none of which
+//! contains another. Any that does would only be a looser way to say the
+//! same.
+
+use std::cmp::Reverse;
+use std::collections::{BTreeSet, BinaryHeap, HashMap};
+use std::ops::Bound;
+use std::sync::Arc;
+
+use ruskdb_analysis::{Analyzer, Piece};
+use ruskdb_common::{FieldType, Problem, Result};
+use serde_json::{Map, Value};
+use tantivy::query::{EmptyQuery, Query};
+use tantivy::schema::Field;
+use tantivy::{Score, Searcher, SegmentReader, TantivyError, Term};
+
+use super::automaton::{DEFAULT_STATES, prefix, states_of, wildcard};
+use super::full_text::{Typed, Way};
+use super::options::{Fuzziness, Options, failed_to_create, illegal, not_yet, one_field, unreadable};
+use super::positions::{Pattern, PositionalQuery, Shape, TooMany, Wanted, Words};
+use super::regexp::Flags;
+use super::stretches::{Finder, Found, Needs, Stretch};
+use super::term_level::reach_options;
+use super::{Building, MAX_CLAUSES};
+use crate::fuzzy::{Reach, ScoredFuzzyQuery};
+
+/// Words a pattern may stand for.
+const MAX_WORDS: usize = 1024;
+
+/// Where a stretch has to be, going by another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Relation {
+    Containing,
+    /// Lucene takes one that only runs into the end of the other, or lies
+    /// inside of it, for one that contains it when that is not wanted.
+    Meeting,
+    Within,
+    Overlapping,
+    Before,
+    After,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum Source {
+    Words(Wanted),
+    /// One after the other.
+    Ordered(Vec<Source>),
+    /// The same without anything in between.
+    Adjacent(Vec<Source>),
+    Unordered(Vec<Source>),
+    Any(Vec<Source>),
+    /// So many in a row of the same.
+    Repeated(Box<Source>, usize),
+    /// With so many places in front of it, where words were left out.
+    After(Box<Source>, u32),
+    /// With at most so many places between its parts.
+    Close(Box<Source>, i32),
+    /// Those for which there is, or is not, one of the others.
+    Filtered {
+        source: Box<Source>,
+        relation: Relation,
+        wanted: bool,
+        other: Box<Source>,
+    },
+}
+
+impl Source {
+    fn nothing() -> Self {
+        Self::Words(Wanted::These(Vec::new()))
+    }
+
+    fn any(sources: Vec<Source>) -> Self {
+        let mut flat = Vec::with_capacity(sources.len());
+        for source in sources {
+            match source {
+                Self::Any(inner) => flat.extend(inner),
+                source => flat.push(source),
+            }
+        }
+        match flat.len() {
+            0 => Self::nothing(),
+            1 => flat.pop().expect("length checked"),
+            _ => Self::Any(flat),
+        }
+    }
+
+    /// Any of these ways to write something.
+    fn any_way(ways: Vec<Way>) -> Result<Self> {
+        let spelled = |way: Way| {
+            let mut next = 0;
+            let word = |(at, words)| {
+                let gap = at - std::mem::replace(&mut next, at + 1);
+                Self::Words(words).after(gap as u32)
+            };
+            Self::adjacent(way.into_iter().map(word).collect())
+        };
+        Ok(Self::any(ways.into_iter().map(spelled).collect::<Result<_>>()?))
+    }
+
+    fn ordered(sources: Vec<Source>) -> Self {
+        let mut flat: Vec<(Source, usize)> = Vec::with_capacity(sources.len());
+        for source in sources {
+            match flat.last_mut() {
+                Some((last, times)) if *last == source => *times += 1,
+                _ => flat.push((source, 1)),
+            }
+        }
+        Self::of_several(flat, Self::Ordered)
+    }
+
+    fn unordered(sources: Vec<Source>) -> Self {
+        let mut times: HashMap<&Source, usize> = HashMap::with_capacity(sources.len());
+        sources.iter().for_each(|source| *times.entry(source).or_default() += 1);
+        let first = |source: &Source| times.remove(source).map(|times| (source.clone(), times));
+        let flat = sources.iter().filter_map(first).collect();
+        Self::of_several(flat, Self::Unordered)
+    }
+
+    fn of_several(sources: Vec<(Source, usize)>, make: impl FnOnce(Vec<Source>) -> Self) -> Self {
+        let repeated = |(source, times)| match times {
+            1 => source,
+            _ => Self::Repeated(Box::new(source), times),
+        };
+        let mut sources: Vec<Source> = sources.into_iter().map(repeated).collect();
+        if sources.len() == 1 { sources.pop().expect("length checked") } else { make(sources) }
+    }
+
+    fn adjacent(mut sources: Vec<Source>) -> Result<Self> {
+        if sources.len() == 1 {
+            return Ok(sources.pop().expect("length checked"));
+        }
+        Ok(Self::any(product(&sources, Self::Adjacent)?))
+    }
+
+    fn close(self, gaps: i32) -> Result<Self> {
+        let close = |source| Self::Close(Box::new(source), gaps);
+        Ok(Self::any(self.ways()?.into_iter().map(close).collect()))
+    }
+
+    fn after(self, places: u32) -> Self {
+        if places == 0 { self } else { Self::After(Box::new(self), places) }
+    }
+
+    fn filtered(self, relation: Relation, wanted: bool, other: Source) -> Result<Self> {
+        let filtered = |source: Source, other: Source| Self::Filtered {
+            source: Box::new(source),
+            relation,
+            wanted,
+            other: Box::new(other),
+        };
+        // Of the one that has to be large every way counts, not only the
+        // smallest stretches of all.
+        let within = self.size() + other.size();
+        let each: Vec<Source> = match relation {
+            Relation::Overlapping if wanted => vec![filtered(self, other)],
+            Relation::Containing | Relation::Meeting | Relation::Overlapping => {
+                let sources = self.ways()?;
+                few(sources.len(), within)?;
+                sources.into_iter().map(|source| filtered(source, other.clone())).collect()
+            }
+            Relation::Within | Relation::Before | Relation::After => {
+                let others = other.ways()?;
+                few(others.len(), within)?;
+                others.into_iter().map(|other| filtered(self.clone(), other)).collect()
+            }
+        };
+        Ok(Self::any(each))
+    }
+
+    /// The different ways to fulfil this. The smallest stretch is not always
+    /// the one that also fulfils what else is asked of it. Ways that take up
+    /// one place need no telling apart.
+    fn ways(&self) -> Result<Vec<Source>> {
+        let (short, mut ways): (Vec<_>, Vec<_>) =
+            self.alternatives()?.into_iter().partition(|source| source.least() == 1);
+        if !short.is_empty() {
+            ways.insert(0, Self::any(short));
+        }
+        Ok(ways)
+    }
+
+    fn alternatives(&self) -> Result<Vec<Source>> {
+        Ok(match self {
+            Self::Any(sources) => {
+                let each = sources.iter().map(Self::alternatives).collect::<Result<Vec<_>>>()?;
+                each.into_iter().flatten().collect()
+            }
+            Self::Ordered(sources) => product(sources, Self::Ordered)?,
+            Self::Adjacent(sources) => product(sources, Self::Adjacent)?,
+            Self::Unordered(sources) => product(sources, Self::Unordered)?,
+            Self::After(source, places) => {
+                source.alternatives()?.into_iter().map(|source| source.after(*places)).collect()
+            }
+            source => vec![source.clone()],
+        })
+    }
+
+    /// How many sources it is made of.
+    fn size(&self) -> usize {
+        1 + match self {
+            Self::Words(_) => 0,
+            Self::Ordered(sources)
+            | Self::Adjacent(sources)
+            | Self::Unordered(sources)
+            | Self::Any(sources) => sources.iter().map(Self::size).sum(),
+            Self::Repeated(source, _) | Self::After(source, _) | Self::Close(source, _) => source.size(),
+            Self::Filtered { source, other, .. } => source.size() + other.size(),
+        }
+    }
+
+    /// The fewest places a stretch can take up.
+    fn least(&self) -> i32 {
+        let sum = |sources: &[Source]| sources.iter().map(Self::least).fold(0, i32::saturating_add);
+        match self {
+            Self::Words(_) => 1,
+            Self::Ordered(sources) | Self::Adjacent(sources) | Self::Unordered(sources) => sum(sources),
+            Self::Any(sources) => sources.iter().map(Self::least).min().unwrap_or(0),
+            Self::Repeated(source, _) | Self::Close(source, _) | Self::Filtered { source, .. } => {
+                source.least()
+            }
+            Self::After(source, places) => source.least().saturating_add_unsigned(*places),
+        }
+    }
+
+    fn each_mut(
+        &mut self,
+        visit: &mut impl FnMut(&mut Wanted) -> tantivy::Result<()>,
+    ) -> tantivy::Result<()> {
+        match self {
+            Self::Words(words) => visit(words),
+            Self::Ordered(sources)
+            | Self::Adjacent(sources)
+            | Self::Unordered(sources)
+            | Self::Any(sources) => sources.iter_mut().try_for_each(|source| source.each_mut(visit)),
+            Self::Repeated(source, _) | Self::After(source, _) | Self::Close(source, _) => {
+                source.each_mut(visit)
+            }
+            Self::Filtered { source, other, .. } => {
+                source.each_mut(visit)?;
+                other.each_mut(visit)
+            }
+        }
+    }
+
+    fn finder(&self, segment: &SegmentReader) -> tantivy::Result<Finder> {
+        let each = |sources: &[Source]| {
+            sources.iter().map(|source| source.finder(segment)).collect::<tantivy::Result<Vec<_>>>()
+        };
+        Ok(match self {
+            Self::Words(wanted) => {
+                let words = Finder::Words(Words::open(segment, wanted.terms())?);
+                match wanted.terms().len() {
+                    0 | 1 => words,
+                    _ => Finder::parts(Needs::All, vec![words], |mut found| {
+                        let mut found = found.pop().unwrap_or_default();
+                        found.dedup();
+                        found
+                    }),
+                }
+            }
+            Self::Ordered(sources) => {
+                Finder::parts(Needs::All, each(sources)?, |found| in_order(&found, false))
+            }
+            Self::Adjacent(sources) => {
+                Finder::parts(Needs::All, each(sources)?, |found| in_order(&found, true))
+            }
+            Self::Unordered(sources) => {
+                Finder::parts(Needs::All, each(sources)?, |found| in_any_order(&found))
+            }
+            Self::Any(sources) => Finder::parts(Needs::Any, each(sources)?, smallest),
+            Self::Repeated(source, times) => {
+                let times = *times;
+                Finder::parts(Needs::All, vec![source.finder(segment)?], move |found| {
+                    let run = |run: &[Stretch]| {
+                        let width = run.iter().map(|one| one.width).sum();
+                        let whole = Stretch::around(run[0].start, run[times - 1].end, width);
+                        Stretch { width, ..whole }
+                    };
+                    found[0].windows(times).map(run).collect()
+                })
+            }
+            Self::After(source, places) => {
+                let places = *places;
+                Finder::parts(Needs::All, vec![source.finder(segment)?], move |mut found| {
+                    let found = found.pop().unwrap_or_default();
+                    let more = |one: Stretch| Stretch {
+                        loose: one.loose,
+                        ..Stretch::new(one.start.saturating_sub(places), one.end)
+                    };
+                    found.into_iter().map(more).collect()
+                })
+            }
+            Self::Close(source, gaps) => {
+                let gaps = *gaps;
+                Finder::parts(Needs::All, vec![source.finder(segment)?], move |mut found| {
+                    let mut found = found.pop().unwrap_or_default();
+                    found.retain(|one| one.loose <= gaps);
+                    found.iter_mut().for_each(Stretch::count_in_full);
+                    found
+                })
+            }
+            Self::Filtered { source, relation, wanted, other } => {
+                let (relation, wanted) = (*relation, *wanted);
+                let needs = if wanted { Needs::All } else { Needs::First };
+                let parts = vec![source.finder(segment)?, other.finder(segment)?];
+                Finder::parts(needs, parts, move |mut found| {
+                    let others = found.pop().unwrap_or_default();
+                    let mut found = found.pop().unwrap_or_default();
+                    found.retain(|one| related(relation, one, &others) == wanted);
+                    found.iter_mut().for_each(Stretch::count_in_full);
+                    found
+                })
+            }
+        })
+    }
+}
+
+/// Refuses to look for so many ways to fulfil a rule, each made of so many
+/// sources.
+fn few(ways: usize, size: usize) -> Result<()> {
+    match ways.saturating_mul(size) {
+        ..=MAX_CLAUSES => Ok(()),
+        _ if ways == 1 => Ok(()),
+        _ => Err(failed_to_create("there are too many ways to fulfil an [intervals] rule")),
+    }
+}
+
+/// Every choice of one way for each source.
+fn product(sources: &[Source], make: impl Fn(Vec<Source>) -> Source) -> Result<Vec<Source>> {
+    let each = sources.iter().map(Source::ways).collect::<Result<Vec<_>>>()?;
+    let ways = each.iter().fold(1, |ways: usize, one| ways.saturating_mul(one.len()));
+    few(ways, sources.iter().map(Source::size).sum())?;
+    let mut choices = vec![Vec::with_capacity(sources.len())];
+    for one in each {
+        if let [only] = &one[..] {
+            choices.iter_mut().for_each(|choice: &mut Vec<Source>| choice.push(only.clone()));
+            continue;
+        }
+        let with = |choice: &Vec<Source>, source: &Source| choice.iter().chain([source]).cloned().collect();
+        choices = choices.iter().flat_map(|choice| one.iter().map(|source| with(choice, source))).collect();
+    }
+    Ok(choices.into_iter().map(make).collect())
+}
+
+/// One of each, one after the other.
+fn in_order(parts: &[Vec<Stretch>], adjacent: bool) -> Vec<Stretch> {
+    let mut out: Vec<Stretch> = Vec::new();
+    let mut next = vec![0; parts.len()];
+    'starts: for first in &parts[0] {
+        let mut end = first.end;
+        let mut filled = first.width;
+        for n in 1..parts.len() {
+            while parts[n].get(next[n]).is_some_and(|one| one.start < end) {
+                next[n] += 1;
+            }
+            match parts[n].get(next[n]) {
+                None => break 'starts,
+                Some(one) if adjacent && one.start != end => continue 'starts,
+                Some(one) => {
+                    end = one.end;
+                    filled += one.width;
+                }
+            }
+        }
+        let whole = Stretch::around(first.start, end, filled);
+        match out.last_mut() {
+            // Starting later it ends in the same place.
+            Some(last) if last.end == end => *last = whole,
+            _ => out.push(whole),
+        }
+    }
+    out
+}
+
+/// One of each, wherever they are.
+fn in_any_order(parts: &[Vec<Stretch>]) -> Vec<Stretch> {
+    let mut out: Vec<Stretch> = Vec::new();
+    let mut next = vec![0; parts.len()];
+    let at = |next: &[usize], n: usize| parts[n][next[n]];
+    let entry = |one: Stretch, n: usize| Reverse((one.start, Reverse(one.end), n));
+    let mut ahead: BinaryHeap<_> = (0..parts.len()).map(|n| entry(parts[n][0], n)).collect();
+    let mut end = parts.iter().map(|part| part[0].end).max().unwrap_or(0);
+    let mut filled: i32 = parts.iter().map(|part| part[0].width).sum();
+    while let Some(Reverse((start, _, n))) = ahead.pop() {
+        let whole = Stretch::around(start, end, filled);
+        match out.last_mut() {
+            Some(last) if last.end == end => *last = whole,
+            // One word was two of the parts, and only one of them went on.
+            Some(last) if last.start == start => {}
+            _ => out.push(whole),
+        }
+        // Going on, the one that starts first is replaced by the next one.
+        filled -= at(&next, n).width;
+        next[n] += 1;
+        let Some(one) = parts[n].get(next[n]) else { break };
+        filled += one.width;
+        end = end.max(one.end);
+        ahead.push(entry(*one, n));
+    }
+    out
+}
+
+/// Those that contain no other.
+fn smallest(found: Vec<Vec<Stretch>>) -> Vec<Stretch> {
+    let mut all: Vec<Stretch> = found.into_iter().flatten().collect();
+    all.sort_by_key(|one| (one.end, Reverse(one.start)));
+    let mut out: Vec<Stretch> = Vec::with_capacity(all.len());
+    for one in all {
+        if out.last().is_none_or(|last| one.start > last.start) {
+            out.push(one);
+        }
+    }
+    out
+}
+
+/// Whether one of `others` is where `relation` says. They are in order, and
+/// none contains another.
+fn related(relation: Relation, one: &Stretch, others: &[Stretch]) -> bool {
+    let from = |start| others.partition_point(|other| other.start < start);
+    match relation {
+        Relation::Containing => others.get(from(one.start)).is_some_and(|other| other.end <= one.end),
+        Relation::Meeting => {
+            let first = others.partition_point(|other| other.start < one.start && other.end < one.end);
+            others.get(first).is_some_and(|other| other.start < one.end)
+        }
+        Relation::Within => {
+            let first = others.partition_point(|other| other.end < one.end);
+            others.get(first).is_some_and(|other| other.start <= one.start)
+        }
+        Relation::Overlapping => {
+            let first = others.partition_point(|other| other.end <= one.start);
+            others.get(first).is_some_and(|other| other.start < one.end)
+        }
+        // To Lucene the first word of a text is even before itself.
+        Relation::Before => others.last().is_some_and(|other| one.end <= other.start.max(1)),
+        Relation::After => others.first().is_some_and(|other| other.end <= one.start),
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Intervals {
+    source: Source,
+    /// Where to score the stretches like a word of this field.
+    field: Option<Field>,
+}
+
+impl Shape for Intervals {
+    fn field(&self) -> Option<Field> {
+        self.field
+    }
+
+    fn resolve(&self, searcher: &Searcher) -> tantivy::Result<Self> {
+        let mut source = self.source.clone();
+        let mut all = 0;
+        source.each_mut(&mut |words| {
+            *words = words.resolve(searcher)?;
+            all += words.terms().len();
+            match all {
+                ..=MAX_CLAUSES => Ok(()),
+                _ => Err(TantivyError::InvalidArgument(format!(
+                    "the patterns of a query stand for too many words, more than {MAX_CLAUSES}"
+                ))),
+            }
+        })?;
+        Ok(Self { source, field: self.field })
+    }
+
+    fn terms(&self) -> Vec<Term> {
+        let mut terms = BTreeSet::new();
+        let mut add = |words: &mut Wanted| {
+            terms.extend(words.terms().iter().cloned());
+            Ok(())
+        };
+        self.source.clone().each_mut(&mut add).expect("adding a word cannot fail");
+        terms.into_iter().collect()
+    }
+
+    fn open(&self, segment: &SegmentReader) -> tantivy::Result<Box<dyn Pattern>> {
+        let finder = self.source.finder(segment)?;
+        if self.field.is_some() {
+            return Ok(Found::boxed(finder, |_| 1.0));
+        }
+        let least = self.source.least();
+        let weigh = move |one: &Stretch| 1.0 / (one.length() - least + 1).max(1) as Score;
+        Ok(Found::boxed(finder, weigh))
+    }
+}
+
+/// The names of the rules, as errors list them.
+const RULES: &str = "match, any_of, all_of, prefix, wildcard, regexp, range";
+
+fn malformed(why: String) -> ruskdb_common::Error {
+    Problem::bad("x_content_parse_exception", why).into()
+}
+
+/// The options of a rule, all of which are known.
+fn rule<'a>(kind: &'a str, body: &'a Value, known: &[&str]) -> Result<Options<'a>> {
+    let Value::Object(map) = body else {
+        return Err(malformed(format!(
+            "[{kind}] Expected START_OBJECT but was: {}",
+            super::options::token(body)
+        )));
+    };
+    match map.keys().find(|key| !known.contains(&key.as_str())) {
+        Some(key) => Err(malformed(format!("[{kind}] unknown field [{key}]"))),
+        None => Ok(Options::of(kind, map)),
+    }
+}
+
+fn required(options: &Options<'_>, key: &str) -> Result<String> {
+    options.text(key)?.ok_or_else(|| illegal(format!("Required [{key}]")))
+}
+
+impl Building<'_> {
+    pub(super) fn intervals(&self, body: &Value) -> Result<Box<dyn Query>> {
+        let (name, body) = one_field("intervals", body)?;
+        let Value::Object(map) = body else {
+            return Err(unreadable("Expected [START_OBJECT] in [intervals] query"));
+        };
+        let mut rules = map.iter().filter(|(key, _)| !matches!(key.as_str(), "boost" | "_name"));
+        let (kind, rule) = match (rules.next(), rules.next()) {
+            (Some(only), None) => only,
+            (None, _) => return Err(unreadable("Missing intervals from interval query definition")),
+            (Some((first, _)), Some((second, _))) => {
+                return Err(unreadable(format!(
+                    "Only one interval rule can be specified, found [{first}] and [{second}]"
+                )));
+            }
+        };
+        let source = self.source(name, kind, rule)?;
+        let query = self.lenient_field(name, || {
+            Ok(match source {
+                Some(source) => {
+                    Box::new(PositionalQuery(Intervals { source, field: None })) as Box<dyn Query>
+                }
+                None => Box::new(EmptyQuery),
+            })
+        })?;
+        self.finish(&Options::of("intervals", map), query)
+    }
+
+    /// A phrase some of whose words can be written as several, scored like
+    /// one word.
+    pub(super) fn any_spelling(&self, field: Field, typed: Vec<Typed>) -> Result<Box<dyn Query>> {
+        let sources = self.in_places(typed)?;
+        Ok(Box::new(PositionalQuery(Intervals { source: Source::adjacent(sources)?, field: Some(field) })))
+    }
+
+    /// The field that a rule is about, or none if it is not mapped.
+    fn field_of(&self, name: &str, options: &Options<'_>) -> Result<Option<(String, Field)>> {
+        let name = options.text("use_field")?.unwrap_or_else(|| name.to_string());
+        let Some((field, field_type)) = self.index.mapper.field(&name) else {
+            return self.index.field(&name).map(|_| None).or_else(|error| match error {
+                ruskdb_common::Error::Problem(problem) if problem.kind == super::UNMAPPED => Ok(None),
+                error => Err(error),
+            });
+        };
+        if field_type != FieldType::Text {
+            return Err(failed_to_create(format!(
+                "Can only use interval queries on text fields - not on [{name}] which is of type [{}]",
+                self.type_name(&name)
+            )));
+        }
+        if !self.index.has_positions(field) {
+            let why = format!("Cannot create intervals over field [{name}] with no positions indexed");
+            return Err(failed_to_create(why));
+        }
+        Ok(Some((name, field)))
+    }
+
+    /// A rule. `None` if it is about a field that is not mapped.
+    fn source(&self, name: &str, kind: &str, body: &Value) -> Result<Option<Source>> {
+        self.deeper(|| match kind {
+            "match" => {
+                let known = ["query", "max_gaps", "ordered", "analyzer", "filter", "use_field"];
+                let options = rule(kind, body, &known)?;
+                let text = required(&options, "query")?;
+                let gaps = options.whole("max_gaps")?.unwrap_or(-1);
+                let ordered = options.flag("ordered", false)?;
+                let analyzer = self.named_analyzer(&options)?;
+                let found = match self.field_of(name, &options)? {
+                    Some((name, field)) => {
+                        let pieces = self.pieces_of(&name, &text, analyzer.as_ref());
+                        Some(self.combined(self.of_text(field, pieces)?, gaps, ordered)?)
+                    }
+                    None => None,
+                };
+                self.filtered(name, &options, found)
+            }
+            "all_of" => {
+                let known = ["intervals", "max_gaps", "ordered", "mode", "filter"];
+                let options = rule(kind, body, &known)?;
+                if options.has("mode") {
+                    return Err(not_yet("[mode] of [all_of]"));
+                }
+                let gaps = options.whole("max_gaps")?.unwrap_or(-1);
+                let ordered = options.flag("ordered", false)?;
+                let sources = self.sources(name, &options)?;
+                let found = self.combined(sources, gaps, ordered)?;
+                self.filtered(name, &options, Some(found))
+            }
+            "any_of" => {
+                let options = rule(kind, body, &["intervals", "filter"])?;
+                let found = Source::any(self.sources(name, &options)?);
+                self.filtered(name, &options, Some(found))
+            }
+            "prefix" | "wildcard" | "regexp" | "fuzzy" | "range" => self.words_like(name, kind, body),
+            _ => Err(unreadable(format!("Unknown interval type [{kind}], expecting one of [{RULES}]"))),
+        })
+    }
+
+    fn sources(&self, name: &str, options: &Options<'_>) -> Result<Vec<Source>> {
+        let rules = match options.get("intervals") {
+            None => return Err(illegal("Required [intervals]")),
+            Some(Value::Array(rules)) => &rules[..],
+            Some(one) => std::slice::from_ref(one),
+        };
+        let one = |body: &Value| {
+            let map = body.as_object().filter(|map| map.len() == 1);
+            let (kind, body) = map.and_then(|map| map.iter().next()).ok_or_else(|| {
+                malformed(format!("[{}] failed to parse field [intervals]", options.clause))
+            })?;
+            Ok(self.source(name, kind, body)?.unwrap_or_else(Source::nothing))
+        };
+        rules.iter().map(one).collect()
+    }
+
+    fn combined(&self, mut sources: Vec<Source>, gaps: i32, ordered: bool) -> Result<Source> {
+        if sources.len() <= 1 {
+            return Ok(sources.pop().unwrap_or_else(Source::nothing));
+        }
+        match (ordered, gaps) {
+            (true, 0) => Source::adjacent(sources),
+            (true, -1) => Ok(Source::ordered(sources)),
+            (false, -1) => Ok(Source::unordered(sources)),
+            (true, _) => Source::ordered(sources).close(gaps),
+            (false, _) => Source::unordered(sources).close(gaps),
+        }
+    }
+
+    /// The words of a text, one source for each place.
+    fn of_text(&self, field: Field, pieces: Vec<Piece>) -> Result<Vec<Source>> {
+        self.in_places(self.typed(field, pieces, None, false)?)
+    }
+
+    fn in_places(&self, typed: Vec<Typed>) -> Result<Vec<Source>> {
+        let mut out = Vec::with_capacity(typed.len());
+        let mut expected = typed.first().map_or(0, |first| first.at);
+        for step in typed {
+            let source = Source::any_way(step.ways)?;
+            // Several words in one place are looked up together.
+            out.push(source.after(step.at.saturating_sub(expected) as u32));
+            expected = step.at + step.length;
+        }
+        Ok(out)
+    }
+
+    /// The words of the field that a pattern stands for.
+    fn words_like(&self, name: &str, kind: &str, body: &Value) -> Result<Option<Source>> {
+        let own: &[&str] = match kind {
+            "prefix" => &["prefix"],
+            "wildcard" | "regexp" => &["pattern"],
+            "fuzzy" => &["term", "prefix_length", "transpositions", "fuzziness"],
+            _ => &["gte", "gt", "lte", "lt"],
+        };
+        let options = rule(kind, body, &[own, &["analyzer", "use_field"]].concat())?;
+        let analyzer = self.named_analyzer(&options)?;
+        let text = if kind == "range" { String::new() } else { required(&options, own[0])? };
+        let ends = if kind == "range" { Some(ends(&options)?) } else { None };
+        let fuzziness = Fuzziness::parse(options.get("fuzziness").or(Some(&Value::from("AUTO"))))?;
+        let Some((name, field)) = self.field_of(name, &options)? else { return Ok(None) };
+        let folded = |text: String| match &analyzer {
+            Some(analyzer) => Ok(Analyzer::fold(analyzer, &text)),
+            None => self.as_indexed(&name, text),
+        };
+        let matcher = match kind {
+            "prefix" => {
+                let text = folded(text)?;
+                self.compile(states_of(&text), |effort| prefix(&text, false, effort))?
+            }
+            "wildcard" => {
+                let text = match &analyzer {
+                    Some(_) => folded(text)?,
+                    None => self.outside_of_operators(&name, &text)?,
+                };
+                self.compile(DEFAULT_STATES, |effort| wildcard(&text, false, effort))?
+            }
+            "regexp" => self.expression(&text, Flags::ALL, false, DEFAULT_STATES)?,
+            "fuzzy" => {
+                let text = folded(text)?;
+                let (same, _, swaps) = reach_options(&options.called("fuzzy"))?;
+                let reach = Reach { edits: fuzziness.edits(&text), same, swaps, ..Reach::edits(0) };
+                let near = ScoredFuzzyQuery::new(Term::from_field_text(field, &text), reach);
+                return Ok(Some(Source::Words(Wanted::Near(near))));
+            }
+            _ => {
+                let (lower, upper) = ends.expect("read above");
+                let fold = |bound: Bound<String>| {
+                    Ok::<_, ruskdb_common::Error>(match bound {
+                        Bound::Included(text) => Bound::Included(folded(text)?),
+                        Bound::Excluded(text) => Bound::Excluded(folded(text)?),
+                        Bound::Unbounded => Bound::Unbounded,
+                    })
+                };
+                let (lower, upper) = (fold(lower)?, fold(upper)?);
+                return Ok(Some(Source::Words(Wanted::Between { field, lower, upper, most: MAX_WORDS })));
+            }
+        };
+        Ok(Some(Source::Words(Wanted::Like {
+            field,
+            matcher: Arc::new(matcher),
+            most: MAX_WORDS,
+            too_many: TooMany::Refuse,
+        })))
+    }
+
+    /// What is left of `source` after the filter of its rule.
+    fn filtered(&self, name: &str, options: &Options<'_>, source: Option<Source>) -> Result<Option<Source>> {
+        let Some(filter) = options.get("filter") else { return Ok(source) };
+        let only = |map: &Value| match map.as_object().map(Map::iter) {
+            Some(mut entries) if entries.len() == 1 => entries.next().map(|(k, v)| (k.clone(), v.clone())),
+            _ => None,
+        };
+        let broken = || malformed(format!("[{}] failed to parse field [filter]", options.clause));
+        let (kind, body) = only(filter).ok_or_else(broken)?;
+        if kind == "script" {
+            return Err(not_yet("a [script] as filter of [intervals]"));
+        }
+        let (rule, body) = only(&body).ok_or_else(broken)?;
+        let other = self.source(name, &rule, &body)?.unwrap_or_else(Source::nothing);
+        let (relation, wanted) = match kind.as_str() {
+            "containing" => (Relation::Containing, true),
+            "contained_by" => (Relation::Within, true),
+            "not_containing" => (Relation::Meeting, false),
+            "not_contained_by" => (Relation::Within, false),
+            "overlapping" => (Relation::Overlapping, true),
+            "not_overlapping" => (Relation::Overlapping, false),
+            "before" => (Relation::Before, true),
+            "after" => (Relation::After, true),
+            _ => return Err(failed_to_create(format!("Unknown filter type [{kind}]"))),
+        };
+        source.map(|source| source.filtered(relation, wanted, other)).transpose()
+    }
+}
+
+/// The ends of a `range` rule, both of which have to be there.
+fn ends(options: &Options<'_>) -> Result<(Bound<String>, Bound<String>)> {
+    let end = |with: &str, without: &str| -> Result<Bound<String>> {
+        match (options.text(with)?, options.text(without)?) {
+            (Some(text), None) => Ok(Bound::Included(text)),
+            (None, Some(text)) => Ok(Bound::Excluded(text)),
+            (given, _) => {
+                let how = if given.is_some() { "but not both" } else { "one of them must be provided" };
+                let cause = Problem::bad(
+                    "illegal_argument_exception",
+                    format!("Either [{with}] or [{without}], {how}"),
+                );
+                let why = "Failed to build [range] after last required field arrived";
+                Err(Problem::bad("x_content_parse_exception", why).because(cause).into())
+            }
+        }
+    };
+    Ok((end("gte", "gt")?, end("lte", "lt")?))
+}

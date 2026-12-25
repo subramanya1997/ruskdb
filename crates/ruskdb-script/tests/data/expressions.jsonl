@@ -1,0 +1,206 @@
+{"source": "doc['n'].value", "params": {"n": 5, "half": 0.5}, "result": 5.0}
+{"source": "doc['n'].value + 1", "params": {"n": 5, "half": 0.5}, "result": 6.0}
+{"source": "doc['n']", "params": {"n": 5, "half": 0.5}, "result": 5.0}
+{"source": "doc['n'] * 2", "params": {"n": 5, "half": 0.5}, "result": 10.0}
+{"source": "doc['ns'].value", "params": {"n": 5, "half": 0.5}, "result": 1.0}
+{"source": "doc['ns'].min()", "params": {"n": 5, "half": 0.5}, "result": 1.0}
+{"source": "doc['ns'].max()", "params": {"n": 5, "half": 0.5}, "result": 3.0}
+{"source": "doc['ns'].avg()", "params": {"n": 5, "half": 0.5}, "result": 2.0}
+{"source": "doc['ns'].median()", "params": {"n": 5, "half": 0.5}, "result": 2.0}
+{"source": "doc['ns'].sum()", "params": {"n": 5, "half": 0.5}, "result": 6.0}
+{"source": "doc['ns'].count()", "params": {"n": 5, "half": 0.5}, "result": 3.0}
+{"source": "doc['ns'].length", "params": {"n": 5, "half": 0.5}, "result": 3.0}
+{"source": "doc['ns'].empty", "params": {"n": 5, "half": 0.5}, "result": 0.0}
+{"source": "doc['mn'].empty", "params": {"n": 5, "half": 0.5}, "result": 1.0}
+{"source": "doc['mn'].value", "params": {"n": 5, "half": 0.5}, "result": 0.0}
+{"source": "doc['mn'].length", "params": {"n": 5, "half": 0.5}, "result": 0.0}
+{"source": "doc['mn'].count()", "params": {"n": 5, "half": 0.5}, "result": 0.0}
+{"source": "doc['mn'].sum()", "params": {"n": 5, "half": 0.5}, "result": 0.0}
+{"source": "doc['mn'].min()", "params": {"n": 5, "half": 0.5}, "result": 0.0}
+{"source": "doc['mn'].avg()", "params": {"n": 5, "half": 0.5}, "result": 0.0}
+{"source": "doc['d'].value", "params": {"n": 5, "half": 0.5}, "result": 1.5}
+{"source": "doc['b'].value", "params": {"n": 5, "half": 0.5}, "result": 1.0}
+{"source": "doc['date'].value", "params": {"n": 5, "half": 0.5}, "result": 1709202030123.0}
+{"source": "doc['date'].date.year", "params": {"n": 5, "half": 0.5}, "result": 2024.0}
+{"source": "doc['date'].date.monthOfYear", "params": {"n": 5, "half": 0.5}, "result": 2.0}
+{"source": "doc['date'].date.dayOfMonth", "params": {"n": 5, "half": 0.5}, "result": 29.0}
+{"source": "doc['date'].date.dayOfWeek", "params": {"n": 5, "half": 0.5}, "result": 4.0}
+{"source": "doc['date'].date.dayOfYear", "params": {"n": 5, "half": 0.5}, "result": 60.0}
+{"source": "doc['date'].date.hourOfDay", "params": {"n": 5, "half": 0.5}, "result": 10.0}
+{"source": "doc['date'].date.minuteOfHour", "params": {"n": 5, "half": 0.5}, "result": 20.0}
+{"source": "doc['date'].date.secondOfMinute", "params": {"n": 5, "half": 0.5}, "result": 30.0}
+{"source": "doc['date'].date.millisOfSecond", "params": {"n": 5, "half": 0.5}, "result": 123.0}
+{"source": "doc['date'].date.minuteOfDay", "params": {"n": 5, "half": 0.5}, "result": 620.0}
+{"source": "doc['date'].date.secondOfDay", "params": {"n": 5, "half": 0.5}, "result": 37230.0}
+{"source": "doc['date'].date.weekOfWeekyear", "params": {"n": 5, "half": 0.5}, "result": 9.0}
+{"source": "doc['date'].date.weekyear", "params": {"n": 5, "half": 0.5}, "result": 2024.0}
+{"source": "doc['date'].date.centuryOfEra", "params": {"n": 5, "half": 0.5}, "result": 20.0}
+{"source": "doc['date'].date.era", "params": {"n": 5, "half": 0.5}, "result": 1.0}
+{"source": "doc['date'].date.yearOfCentury", "params": {"n": 5, "half": 0.5}, "result": 24.0}
+{"source": "doc['date'].date.yearOfEra", "params": {"n": 5, "half": 0.5}, "result": 2024.0}
+{"source": "doc['date'].date.millisOfDay", "params": {"n": 5, "half": 0.5}, "result": 37230123.0}
+{"source": "doc['date'].getYear()", "params": {"n": 5, "half": 0.5}, "result": 2024.0}
+{"source": "doc['date'].getMonth()", "params": {"n": 5, "half": 0.5}, "result": 1.0}
+{"source": "doc['date'].getDayOfMonth()", "params": {"n": 5, "half": 0.5}, "result": 29.0}
+{"source": "doc['date'].getHourOfDay()", "params": {"n": 5, "half": 0.5}, "result": 10.0}
+{"source": "doc['date'].getMinutes()", "params": {"n": 5, "half": 0.5}, "result": 20.0}
+{"source": "doc['date'].getSeconds()", "params": {"n": 5, "half": 0.5}, "result": 30.0}
+{"source": "doc['date'].foo", "params": {"n": 5, "half": 0.5}, "error": {"reason": "link error", "cause": [["illegal_argument_exception", "Member variable [foo] does not exist for date field [date]."]], "stack": ["doc['date'].foo", "^---- HERE"]}}
+{"source": "doc['date'].date.foo", "params": {"n": 5, "half": 0.5}, "error": {"reason": "link error", "cause": [["illegal_argument_exception", "Member variable [foo] does not exist for date object on field [date]."]], "stack": ["doc['date'].date.foo", "^---- HERE"]}}
+{"source": "doc['geo'].lat", "params": {"n": 5, "half": 0.5}, "result": 41.1199999647215}
+{"source": "doc['geo'].lon", "params": {"n": 5, "half": 0.5}, "result": -71.34000004269183}
+{"source": "doc['geo'].empty", "params": {"n": 5, "half": 0.5}, "result": 1.0}
+{"source": "doc['mgeo'].lat", "params": {"n": 5, "half": 0.5}, "result": 0.0}
+{"source": "haversin(doc['geo'].lat, doc['geo'].lon, 41, -71)", "params": {"n": 5, "half": 0.5}, "result": 31.475113454432204}
+{"source": "doc['k'].value", "params": {"n": 5, "half": 0.5}, "error": {"reason": "link error", "cause": [["parse_exception", "Field [k] must be numeric, date, or geopoint"]], "stack": ["doc['k'].value", "     ^---- HERE"]}}
+{"source": "doc['t'].value", "params": {"n": 5, "half": 0.5}, "error": {"reason": "link error", "cause": [["illegal_argument_exception", "Fielddata is disabled on [t] in [sc-xdoc]. Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on [t] in order to load field data by uninverting the inverted index. Note that this can use significant memory."]], "stack": ["doc['t'].value", "^---- HERE"]}, "differs": "to do"}
+{"source": "doc['nope'].value", "params": {"n": 5, "half": 0.5}, "error": {"reason": "link error", "cause": [["parse_exception", "Field [nope] does not exist in mappings"]], "stack": ["doc['nope'].value", "     ^---- HERE"]}}
+{"source": "doc['ns'].foo()", "params": {"n": 5, "half": 0.5}, "error": {"reason": "link error", "cause": [["illegal_argument_exception", "Member method [foo] does not exist for numeric field [ns]."]], "stack": ["doc['ns'].foo()", "^---- HERE"]}}
+{"source": "doc['ns'].foo", "params": {"n": 5, "half": 0.5}, "error": {"reason": "link error", "cause": [["illegal_argument_exception", "Member variable [foo] does not exist for numeric field [ns]."]], "stack": ["doc['ns'].foo", "^---- HERE"]}}
+{"source": "n + 1", "params": {"n": 5, "half": 0.5}, "result": 6.0}
+{"source": "params.n", "params": {"n": 5, "half": 0.5}, "error": {"reason": "link error", "cause": [["parse_exception", "Unknown variable [params]"]], "stack": ["params.n", "^---- HERE"]}}
+{"source": "_score", "params": {"n": 5, "half": 0.5}, "error": {"reason": "link error", "cause": [["parse_exception", "Unknown variable [_score]"]], "stack": ["_score", "^---- HERE"]}}
+{"source": "_value", "params": {"n": 5, "half": 0.5}, "error": {"reason": "link error", "cause": [["parse_exception", "Unknown variable [_value]"]], "stack": ["_value", "^---- HERE"]}}
+{"source": "nope", "params": {"n": 5, "half": 0.5}, "error": {"reason": "link error", "cause": [["parse_exception", "Unknown variable [nope]"]], "stack": ["nope", "^---- HERE"]}}
+{"source": "1 + 2 * 3 - 4 / 5 % 2", "params": {"n": 5, "half": 0.5}, "result": 6.2}
+{"source": "7 / 2", "params": {"n": 5, "half": 0.5}, "result": 3.5}
+{"source": "7 % 3", "params": {"n": 5, "half": 0.5}, "result": 1.0}
+{"source": "-7 % 3", "params": {"n": 5, "half": 0.5}, "result": -1.0}
+{"source": "2 > 1", "params": {"n": 5, "half": 0.5}, "result": 1.0}
+{"source": "2 > 1 ? 10 : 20", "params": {"n": 5, "half": 0.5}, "result": 10.0}
+{"source": "2 > 1 && 1 > 2", "params": {"n": 5, "half": 0.5}, "result": 0.0}
+{"source": "2 > 1 || 1 > 2", "params": {"n": 5, "half": 0.5}, "result": 1.0}
+{"source": "!(2 > 1)", "params": {"n": 5, "half": 0.5}, "result": 0.0}
+{"source": "!5", "params": {"n": 5, "half": 0.5}, "result": 0.0}
+{"source": "1 == 1", "params": {"n": 5, "half": 0.5}, "result": 1.0}
+{"source": "1 != 1", "params": {"n": 5, "half": 0.5}, "result": 0.0}
+{"source": "5 & 3", "params": {"n": 5, "half": 0.5}, "result": 1.0}
+{"source": "5 | 3", "params": {"n": 5, "half": 0.5}, "result": 7.0}
+{"source": "5 ^ 3", "params": {"n": 5, "half": 0.5}, "result": 6.0}
+{"source": "~5", "params": {"n": 5, "half": 0.5}, "result": -6.0}
+{"source": "1 << 4", "params": {"n": 5, "half": 0.5}, "result": 16.0}
+{"source": "-16 >> 2", "params": {"n": 5, "half": 0.5}, "result": -4.0}
+{"source": "-1 >>> 60", "params": {"n": 5, "half": 0.5}, "result": 15.0}
+{"source": "5.9 & 3", "params": {"n": 5, "half": 0.5}, "result": 1.0}
+{"source": "0x1F", "params": {"n": 5, "half": 0.5}, "result": 31.0}
+{"source": "017", "params": {"n": 5, "half": 0.5}, "result": 15.0}
+{"source": "1e3", "params": {"n": 5, "half": 0.5}, "result": 1000.0}
+{"source": ".5", "params": {"n": 5, "half": 0.5}, "result": 0.5}
+{"source": "5.", "params": {"n": 5, "half": 0.5}, "result": 5.0}
+{"source": "1 / 0", "params": {"n": 5, "half": 0.5}, "result": "Infinity"}
+{"source": "0 / 0", "params": {"n": 5, "half": 0.5}, "result": "NaN"}
+{"source": "1.0f", "params": {"n": 5, "half": 0.5}, "error": {"reason": "compile error", "cause": [["parse_exception", "unexpected token 'f' on line (1) position (3) was expecting one of <EOF>"]], "stack": ["1.0f", "   ^---- HERE"]}}
+{"source": "1L", "params": {"n": 5, "half": 0.5}, "error": {"reason": "compile error", "cause": [["parse_exception", "unexpected token 'L' on line (1) position (1) was expecting one of <EOF>"]], "stack": ["1L", " ^---- HERE"]}}
+{"source": "abs(-5)", "params": {"n": 5, "half": 0.5}, "result": 5.0}
+{"source": "acos(0.5) + acosh(2) + asin(0.5) + asinh(1) + atan(1) + atan2(1, 2) + atanh(0.5)", "params": {"n": 5, "half": 0.5}, "result": 5.567479727471565, "differs": "to do"}
+{"source": "ceil(1.2) + floor(1.8)", "params": {"n": 5, "half": 0.5}, "result": 3.0}
+{"source": "cos(1) + cosh(1) + sin(1) + sinh(1) + tan(1) + tanh(1)", "params": {"n": 5, "half": 0.5}, "result": 6.419056999745749}
+{"source": "exp(1)", "params": {"n": 5, "half": 0.5}, "result": 2.7182818284590455, "differs": "to do"}
+{"source": "ln(10) + log10(100) + logn(2, 8)", "params": {"n": 5, "half": 0.5}, "result": 7.302585092994046}
+{"source": "max(1, 2, 3)", "params": {"n": 5, "half": 0.5}, "error": {"reason": "compile error", "cause": [["parse_exception", "Invalid expression 'max(1, 2, 3)': Expected (2) arguments for function call (max), but found (3)."]], "stack": ["max(1, 2, 3)", "^---- HERE"]}}
+{"source": "min(3, 1, 2)", "params": {"n": 5, "half": 0.5}, "error": {"reason": "compile error", "cause": [["parse_exception", "Invalid expression 'min(3, 1, 2)': Expected (2) arguments for function call (min), but found (3)."]], "stack": ["min(3, 1, 2)", "^---- HERE"]}}
+{"source": "max(1)", "params": {"n": 5, "half": 0.5}, "error": {"reason": "compile error", "cause": [["parse_exception", "Invalid expression 'max(1)': Expected (2) arguments for function call (max), but found (1)."]], "stack": ["max(1)", "^---- HERE"]}}
+{"source": "min()", "params": {"n": 5, "half": 0.5}, "error": {"reason": "compile error", "cause": [["parse_exception", "Invalid expression 'min()': Expected (2) arguments for function call (min), but found (0)."]], "stack": ["min()", "^---- HERE"]}}
+{"source": "pow(2, 10) + sqrt(16)", "params": {"n": 5, "half": 0.5}, "result": 1028.0}
+{"source": "foo(1)", "params": {"n": 5, "half": 0.5}, "error": {"reason": "compile error", "cause": [["parse_exception", "Invalid expression 'foo(1)': Unrecognized function call (foo)."]], "stack": ["foo(1)", "^---- HERE"]}}
+{"source": "abs(1, 2)", "params": {"n": 5, "half": 0.5}, "error": {"reason": "compile error", "cause": [["parse_exception", "Invalid expression 'abs(1, 2)': Expected (1) arguments for function call (abs), but found (2)."]], "stack": ["abs(1, 2)", "^---- HERE"]}}
+{"source": "1 +", "params": {"n": 5, "half": 0.5}, "error": {"reason": "compile error", "cause": [["parse_exception", "unexpected end of expression"], ["no_viable_alt_exception", null]], "stack": ["1 +", "   ^---- HERE"]}}
+{"source": "(1", "params": {"n": 5, "half": 0.5}, "error": {"reason": "compile error", "cause": [["parse_exception", "unexpected token '<EOF>' on line (1) position (2) was expecting one of RP"]], "stack": ["(1", "  ^---- HERE"]}}
+{"source": "1 2", "params": {"n": 5, "half": 0.5}, "error": {"reason": "compile error", "cause": [["parse_exception", "unexpected token '2' on line (1) position (2) was expecting one of <EOF>"]], "stack": ["1 2", "  ^---- HERE"]}}
+{"source": "'a'", "params": {"n": 5, "half": 0.5}, "error": {"reason": "compile error", "cause": [["parse_exception", "unexpected character ''' on line (1) position (0)"], ["lexer_no_viable_alt_exception", null]], "stack": ["'a'", "^---- HERE"]}}
+{"source": "\"a\" + 1", "params": {"n": 5, "half": 0.5}, "error": {"reason": "compile error", "cause": [["parse_exception", "unexpected character '\"' on line (1) position (0)"], ["lexer_no_viable_alt_exception", null]], "stack": ["\"a\" + 1", "^---- HERE"]}}
+{"source": "a = 1", "params": {"n": 5, "half": 0.5}, "error": {"reason": "compile error", "cause": [["parse_exception", "unexpected character '= ' on line (1) position (2)"], ["lexer_no_viable_alt_exception", null]], "stack": ["a = 1", "  ^---- HERE"]}}
+{"source": "1; 2", "params": {"n": 5, "half": 0.5}, "error": {"reason": "compile error", "cause": [["parse_exception", "unexpected character ';' on line (1) position (1)"], ["lexer_no_viable_alt_exception", null]], "stack": ["1; 2", " ^---- HERE"]}}
+{"source": "true", "params": {"n": 5, "half": 0.5}, "error": {"reason": "link error", "cause": [["parse_exception", "Unknown variable [true]"]], "stack": ["true", "^---- HERE"]}}
+{"source": "doc['n'].value > 3 && doc['d'].value < 2", "params": {"n": 5, "half": 0.5}, "result": 1.0}
+{"source": "doc[\"n\"].value", "params": {"n": 5, "half": 0.5}, "result": 5.0}
+{"source": "doc.n.value", "params": {"n": 5, "half": 0.5}, "error": {"reason": "link error", "cause": [["parse_exception", "Variable 'doc' must be used with a specific field like: doc['myfield']"]], "stack": ["doc.n.value", "   ^---- HERE"]}}
+{"source": "doc[n].value", "params": {"n": 5, "half": 0.5}, "error": {"reason": "compile error", "cause": [["parse_exception", "unexpected character '[' on line (1) position (3)"], ["lexer_no_viable_alt_exception", null]], "stack": ["doc[n].value", "   ^---- HERE"]}}
+{"source": "", "params": {"n": 5, "half": 0.5}, "error": {"reason": "compile error", "cause": [["parse_exception", "unexpected end of expression"], ["no_viable_alt_exception", null]], "stack": ["", "^---- HERE"]}}
+{"source": "/* c */ 1 + 1 // t", "params": {"n": 5, "half": 0.5}, "error": {"reason": "compile error", "cause": [["parse_exception", "invalid sequence of tokens near '/' on line (1) position (0)"], ["no_viable_alt_exception", null]], "stack": ["/* c */ 1 + 1 // t", "^---- HERE"]}}
+{"source": "1 ? 2 : 3 ? 4 : 5", "params": {"n": 5, "half": 0.5}, "result": 2.0}
+{"source": "- - 3", "params": {"n": 5, "half": 0.5}, "result": 3.0}
+{"source": "+3", "params": {"n": 5, "half": 0.5}, "result": 3.0}
+{"source": "!0", "params": {"n": 5, "half": 0.5}, "result": 1.0}
+{"source": "1 < 2 == 1", "params": {"n": 5, "half": 0.5}, "result": 1.0}
+{"source": "2 * -3", "params": {"n": 5, "half": 0.5}, "result": -6.0}
+{"source": "(((1)))", "params": {"n": 5, "half": 0.5}, "result": 1.0}
+{"source": "1 +* 2", "params": {"n": 5, "half": 0.5}, "error": {"reason": "compile error", "cause": [["parse_exception", "invalid sequence of tokens near '*' on line (1) position (3)"], ["no_viable_alt_exception", null]], "stack": ["1 +* 2", "   ^---- HERE"]}}
+{"source": "1 @ 2", "params": {"n": 5, "half": 0.5}, "error": {"reason": "compile error", "cause": [["parse_exception", "unexpected character '@' on line (1) position (2)"], ["lexer_no_viable_alt_exception", null]], "stack": ["1 @ 2", "  ^---- HERE"]}}
+{"source": "9999999999999999999", "params": {"n": 5, "half": 0.5}, "result": 1e+19}
+{"source": "4 >= 4", "params": {"n": 5, "half": 0.5}, "result": 1.0}
+{"source": "3 <= 2", "params": {"n": 5, "half": 0.5}, "result": 0.0}
+{"source": "0 || 5", "params": {"n": 5, "half": 0.5}, "result": 1.0}
+{"source": "0 && 5", "params": {"n": 5, "half": 0.5}, "result": 0.0}
+{"source": "doc['nano'].value", "params": {"n": 5, "half": 0.5, "s": "x", "s5": "5", "b": true, "l": [1], "_u": 2}, "result": 1709202030123.0}
+{"source": "doc['nano'].date.year", "params": {"n": 5, "half": 0.5, "s": "x", "s5": "5", "b": true, "l": [1], "_u": 2}, "result": 2024.0}
+{"source": "doc['ul'].value", "params": {"n": 5, "half": 0.5, "s": "x", "s5": "5", "b": true, "l": [1], "_u": 2}, "result": 1.8446744073709552e+19}
+{"source": "s", "params": {"n": 5, "half": 0.5, "s": "x", "s5": "5", "b": true, "l": [1], "_u": 2}, "error": {"reason": "link error", "cause": [["parse_exception", "Parameter [s] must be a numeric type"]], "stack": ["s", "^---- HERE"]}}
+{"source": "s5 + 1", "params": {"n": 5, "half": 0.5, "s": "x", "s5": "5", "b": true, "l": [1], "_u": 2}, "error": {"reason": "link error", "cause": [["parse_exception", "Parameter [s5] must be a numeric type"]], "stack": ["s5", "^---- HERE"]}}
+{"source": "b", "params": {"n": 5, "half": 0.5, "s": "x", "s5": "5", "b": true, "l": [1], "_u": 2}, "error": {"reason": "link error", "cause": [["parse_exception", "Parameter [b] must be a numeric type"]], "stack": ["b", "^---- HERE"]}}
+{"source": "l", "params": {"n": 5, "half": 0.5, "s": "x", "s5": "5", "b": true, "l": [1], "_u": 2}, "error": {"reason": "link error", "cause": [["parse_exception", "Parameter [l] must be a numeric type"]], "stack": ["l", "^---- HERE"]}}
+{"source": "doc['date'].getFoo()", "params": {"n": 5, "half": 0.5, "s": "x", "s5": "5", "b": true, "l": [1], "_u": 2}, "error": {"reason": "link error", "cause": [["illegal_argument_exception", "Member method [getFoo] does not exist for date field [date]."]], "stack": ["doc['date'].getFoo()", "^---- HERE"]}}
+{"source": "doc['geo'].foo", "params": {"n": 5, "half": 0.5, "s": "x", "s5": "5", "b": true, "l": [1], "_u": 2}, "error": {"reason": "link error", "cause": [["illegal_argument_exception", "Member variable [foo] does not exist for geo field [geo]."]], "stack": ["doc['geo'].foo", "^---- HERE"]}}
+{"source": "doc['geo'].foo()", "params": {"n": 5, "half": 0.5, "s": "x", "s5": "5", "b": true, "l": [1], "_u": 2}, "error": {"reason": "link error", "cause": [["illegal_argument_exception", "Member method [foo] does not exist for geo field [geo]."]], "stack": ["doc['geo'].foo()", "^---- HERE"]}}
+{"source": "doc['geo'].value", "params": {"n": 5, "half": 0.5, "s": "x", "s5": "5", "b": true, "l": [1], "_u": 2}, "error": {"reason": "link error", "cause": [["illegal_argument_exception", "Member variable [value] does not exist for geo field [geo]."]], "stack": ["doc['geo'].value", "^---- HERE"]}}
+{"source": "doc['geo']", "params": {"n": 5, "half": 0.5, "s": "x", "s5": "5", "b": true, "l": [1], "_u": 2}, "error": {"reason": "link error", "cause": [["illegal_argument_exception", "Member variable [value] does not exist for geo field [geo]."]], "stack": ["doc['geo']", "^---- HERE"]}}
+{"source": "doc['geo'].getLat()", "params": {"n": 5, "half": 0.5, "s": "x", "s5": "5", "b": true, "l": [1], "_u": 2}, "result": 41.1199999647215}
+{"source": "doc['n'].date.year", "params": {"n": 5, "half": 0.5, "s": "x", "s5": "5", "b": true, "l": [1], "_u": 2}, "error": {"reason": "link error", "cause": [["illegal_argument_exception", "Member variable [year] does not exist for numeric field [n]."]], "stack": ["doc['n'].date.year", "^---- HERE"]}}
+{"source": "doc['n'].getYear()", "params": {"n": 5, "half": 0.5, "s": "x", "s5": "5", "b": true, "l": [1], "_u": 2}, "error": {"reason": "link error", "cause": [["illegal_argument_exception", "Member method [getYear] does not exist for numeric field [n]."]], "stack": ["doc['n'].getYear()", "^---- HERE"]}}
+{"source": "doc['n'].date", "params": {"n": 5, "half": 0.5, "s": "x", "s5": "5", "b": true, "l": [1], "_u": 2}, "error": {"reason": "link error", "cause": [["illegal_argument_exception", "Member variable [date] does not exist for numeric field [n]."]], "stack": ["doc['n'].date", "^---- HERE"]}}
+{"source": "doc['date']", "params": {"n": 5, "half": 0.5, "s": "x", "s5": "5", "b": true, "l": [1], "_u": 2}, "result": 1709202030123.0}
+{"source": "doc['date'].min()", "params": {"n": 5, "half": 0.5, "s": "x", "s5": "5", "b": true, "l": [1], "_u": 2}, "result": 1709202030123.0}
+{"source": "doc['dates'].max()", "params": {"n": 5, "half": 0.5, "s": "x", "s5": "5", "b": true, "l": [1], "_u": 2}, "result": 1623758400000.0}
+{"source": "doc['dates'].value", "params": {"n": 5, "half": 0.5, "s": "x", "s5": "5", "b": true, "l": [1], "_u": 2}, "result": 1577836800000.0}
+{"source": "doc['date'].date", "params": {"n": 5, "half": 0.5, "s": "x", "s5": "5", "b": true, "l": [1], "_u": 2}, "error": {"reason": "link error", "cause": [["illegal_argument_exception", "Member variable [date] does not exist for date field [date]."]], "stack": ["doc['date'].date", "^---- HERE"]}}
+{"source": "doc['date'].count()", "params": {"n": 5, "half": 0.5, "s": "x", "s5": "5", "b": true, "l": [1], "_u": 2}, "result": 1.0}
+{"source": "doc['date'].empty", "params": {"n": 5, "half": 0.5, "s": "x", "s5": "5", "b": true, "l": [1], "_u": 2}, "result": 0.0}
+{"source": "doc['date'].length", "params": {"n": 5, "half": 0.5, "s": "x", "s5": "5", "b": true, "l": [1], "_u": 2}, "result": 1.0}
+{"source": "haversin(1,2)", "params": {"n": 5, "half": 0.5, "s": "x", "s5": "5", "b": true, "l": [1], "_u": 2}, "error": {"reason": "compile error", "cause": [["parse_exception", "Invalid expression 'haversin(1,2)': Expected (4) arguments for function call (haversin), but found (2)."]], "stack": ["haversin(1,2)", "^---- HERE"]}}
+{"source": "doc['n'].value.foo", "params": {"n": 5, "half": 0.5, "s": "x", "s5": "5", "b": true, "l": [1], "_u": 2}, "error": {"reason": "link error", "cause": [["illegal_argument_exception", "Variable [doc['n'].value.foo] does not follow an allowed format of either doc['field'] or doc['field'].method()"]], "stack": ["doc['n'].value.foo", "^---- HERE"]}}
+{"source": "doc['n']['m']", "params": {"n": 5, "half": 0.5, "s": "x", "s5": "5", "b": true, "l": [1], "_u": 2}, "error": {"reason": "link error", "cause": [["illegal_argument_exception", "Only member variables or member methods may be accessed on a field when not accessing the field directly"]], "stack": ["doc['n']['m']", "^---- HERE"]}}
+{"source": "doc['n'].value()", "params": {"n": 5, "half": 0.5, "s": "x", "s5": "5", "b": true, "l": [1], "_u": 2}, "error": {"reason": "link error", "cause": [["illegal_argument_exception", "Member method [value] does not exist for numeric field [n]."]], "stack": ["doc['n'].value()", "^---- HERE"]}}
+{"source": "doc['n'].min", "params": {"n": 5, "half": 0.5, "s": "x", "s5": "5", "b": true, "l": [1], "_u": 2}, "error": {"reason": "link error", "cause": [["illegal_argument_exception", "Member variable [min] does not exist for numeric field [n]."]], "stack": ["doc['n'].min", "^---- HERE"]}}
+{"source": "doc['n'].count", "params": {"n": 5, "half": 0.5, "s": "x", "s5": "5", "b": true, "l": [1], "_u": 2}, "error": {"reason": "link error", "cause": [["illegal_argument_exception", "Member variable [count] does not exist for numeric field [n]."]], "stack": ["doc['n'].count", "^---- HERE"]}}
+{"source": "doc['n'].length()", "params": {"n": 5, "half": 0.5, "s": "x", "s5": "5", "b": true, "l": [1], "_u": 2}, "error": {"reason": "link error", "cause": [["illegal_argument_exception", "Member method [length] does not exist for numeric field [n]."]], "stack": ["doc['n'].length()", "^---- HERE"]}}
+{"source": "doc['n'].empty()", "params": {"n": 5, "half": 0.5, "s": "x", "s5": "5", "b": true, "l": [1], "_u": 2}, "error": {"reason": "link error", "cause": [["illegal_argument_exception", "Member method [empty] does not exist for numeric field [n]."]], "stack": ["doc['n'].empty()", "^---- HERE"]}}
+{"source": "_u + 1", "params": {"n": 5, "half": 0.5, "s": "x", "s5": "5", "b": true, "l": [1], "_u": 2}, "result": 3.0}
+{"source": "n.m", "params": {"n": 5, "half": 0.5, "s": "x", "s5": "5", "b": true, "l": [1], "_u": 2}, "error": {"reason": "link error", "cause": [["parse_exception", "Unknown variable [n]"]], "stack": ["n.m", "^---- HERE"]}}
+{"source": "n()", "params": {"n": 5, "half": 0.5, "s": "x", "s5": "5", "b": true, "l": [1], "_u": 2}, "error": {"reason": "compile error", "cause": [["parse_exception", "Invalid expression 'n()': Unrecognized function call (n)."]], "stack": ["n()", "^---- HERE"]}}
+{"source": "doc", "params": {"n": 5, "half": 0.5, "s": "x", "s5": "5", "b": true, "l": [1], "_u": 2}, "error": {"reason": "link error", "cause": [["parse_exception", "Variable 'doc' must be used with a specific field like: doc['myfield']"]], "stack": ["doc", "   ^---- HERE"]}}
+{"source": "doc.n", "params": {"n": 5, "half": 0.5, "s": "x", "s5": "5", "b": true, "l": [1], "_u": 2}, "error": {"reason": "link error", "cause": [["parse_exception", "Variable 'doc' must be used with a specific field like: doc['myfield']"]], "stack": ["doc.n", "   ^---- HERE"]}}
+{"source": "doc['n'] .value", "params": {"n": 5, "half": 0.5, "s": "x", "s5": "5", "b": true, "l": [1], "_u": 2}, "error": {"reason": "compile error", "cause": [["parse_exception", "unexpected character '.v' on line (1) position (9)"], ["lexer_no_viable_alt_exception", null]], "stack": ["doc['n'] .value", "         ^---- HERE"]}}
+{"source": "doc['f'].value", "params": {"n": 5, "half": 0.5, "s": "x", "s5": "5", "b": true, "l": [1], "_u": 2}, "result": 1.25}
+{"source": "doc['hf'].value", "params": {"n": 5, "half": 0.5, "s": "x", "s5": "5", "b": true, "l": [1], "_u": 2}, "result": 0.5}
+{"source": "doc['sf'].value", "params": {"n": 5, "half": 0.5, "s": "x", "s5": "5", "b": true, "l": [1], "_u": 2}, "result": 1.23}
+{"source": "doc['mdate'].value", "params": {"n": 5, "half": 0.5, "s": "x", "s5": "5", "b": true, "l": [1], "_u": 2}, "result": 0.0}
+{"source": "doc['mdate'].date.year", "params": {"n": 5, "half": 0.5, "s": "x", "s5": "5", "b": true, "l": [1], "_u": 2}, "result": 0.0}
+{"source": "doc['mdate'].getYear()", "params": {"n": 5, "half": 0.5, "s": "x", "s5": "5", "b": true, "l": [1], "_u": 2}, "result": 0.0}
+{"source": "doc['mgeo'].empty", "params": {"n": 5, "half": 0.5, "s": "x", "s5": "5", "b": true, "l": [1], "_u": 2}, "result": 0.0}
+{"source": "doc['geos'].lat", "params": {"n": 5, "half": 0.5, "s": "x", "s5": "5", "b": true, "l": [1], "_u": 2}, "result": 0.9999999823048711}
+{"source": "doc['bin'].value", "params": {"n": 5, "half": 0.5, "s": "x", "s5": "5", "b": true, "l": [1], "_u": 2}, "error": {"reason": "link error", "cause": [["parse_exception", "Field [bin] must be numeric, date, or geopoint"]], "stack": ["doc['bin'].value", "     ^---- HERE"]}}
+{"source": "doc['ip'].value", "params": {"n": 5, "half": 0.5, "s": "x", "s5": "5", "b": true, "l": [1], "_u": 2}, "error": {"reason": "link error", "cause": [["parse_exception", "Field [ip] must be numeric, date, or geopoint"]], "stack": ["doc['ip'].value", "     ^---- HERE"]}}
+{"source": "doc['vec'].value", "params": {"n": 5, "half": 0.5, "s": "x", "s5": "5", "b": true, "l": [1], "_u": 2}, "error": {"reason": "link error", "cause": [["parse_exception", "Field [vec] must be numeric, date, or geopoint"]], "stack": ["doc['vec'].value", "     ^---- HERE"]}}
+{"source": "doc['nodv'].value", "params": {"n": 5, "half": 0.5, "s": "x", "s5": "5", "b": true, "l": [1], "_u": 2}, "error": {"reason": "link error", "cause": [["illegal_argument_exception", "Can't load fielddata on [nodv] because fielddata is unsupported on fields of type [long]. Use doc values instead."]], "stack": ["doc['nodv'].value", "^---- HERE"]}}
+{"source": "atan2(1)", "params": {"n": 5, "half": 0.5, "s": "x", "s5": "5", "b": true, "l": [1], "_u": 2}, "error": {"reason": "compile error", "cause": [["parse_exception", "Invalid expression 'atan2(1)': Expected (2) arguments for function call (atan2), but found (1)."]], "stack": ["atan2(1)", "^---- HERE"]}}
+{"source": "haversin(1,2,3,4,5)", "params": {"n": 5, "half": 0.5, "s": "x", "s5": "5", "b": true, "l": [1], "_u": 2}, "error": {"reason": "compile error", "cause": [["parse_exception", "Invalid expression 'haversin(1,2,3,4,5)': Expected (4) arguments for function call (haversin), but found (5)."]], "stack": ["haversin(1,2,3,4,5)", "^---- HERE"]}}
+{"source": "1e400", "params": {"n": 5, "half": 0.5, "s": "x", "s5": "5", "b": true, "l": [1], "_u": 2}, "result": "Infinity"}
+{"source": "0x", "params": {"n": 5, "half": 0.5, "s": "x", "s5": "5", "b": true, "l": [1], "_u": 2}, "error": {"reason": "compile error", "cause": [["parse_exception", "unexpected token 'x' on line (1) position (1) was expecting one of <EOF>"]], "stack": ["0x", " ^---- HERE"]}}
+{"source": "08", "params": {"n": 5, "half": 0.5, "s": "x", "s5": "5", "b": true, "l": [1], "_u": 2}, "error": {"reason": "compile error", "cause": [["parse_exception", "unexpected token '8' on line (1) position (1) was expecting one of <EOF>"]], "stack": ["08", " ^---- HERE"]}}
+{"source": "1.5.2", "params": {"n": 5, "half": 0.5, "s": "x", "s5": "5", "b": true, "l": [1], "_u": 2}, "error": {"reason": "compile error", "cause": [["parse_exception", "unexpected token '.2' on line (1) position (3) was expecting one of <EOF>"]], "stack": ["1.5.2", "   ^---- HERE"]}}
+{"source": "1 ? 2", "params": {"n": 5, "half": 0.5, "s": "x", "s5": "5", "b": true, "l": [1], "_u": 2}, "error": {"reason": "compile error", "cause": [["parse_exception", "unexpected token '<EOF>' on line (1) position (5) was expecting one of COLON"]], "stack": ["1 ? 2", "     ^---- HERE"]}}
+{"source": "?", "params": {"n": 5, "half": 0.5, "s": "x", "s5": "5", "b": true, "l": [1], "_u": 2}, "error": {"reason": "compile error", "cause": [["parse_exception", "invalid sequence of tokens near '?' on line (1) position (0)"], ["no_viable_alt_exception", null]], "stack": ["?", "^---- HERE"]}}
+{"source": ")", "params": {"n": 5, "half": 0.5, "s": "x", "s5": "5", "b": true, "l": [1], "_u": 2}, "error": {"reason": "compile error", "cause": [["parse_exception", "invalid sequence of tokens near ')' on line (1) position (0)"], ["no_viable_alt_exception", null]], "stack": [")", "^---- HERE"]}}
+{"source": "sqrt(-1)", "params": {"n": 5, "half": 0.5, "s": "x", "s5": "5", "b": true, "l": [1], "_u": 2}, "result": "NaN"}
+{"source": "ln(0)", "params": {"n": 5, "half": 0.5, "s": "x", "s5": "5", "b": true, "l": [1], "_u": 2}, "result": "-Infinity"}
+{"source": "5 << 70", "params": {"n": 5, "half": 0.5, "s": "x", "s5": "5", "b": true, "l": [1], "_u": 2}, "result": 320.0}
+{"source": "-5 / 2", "params": {"n": 5, "half": 0.5, "s": "x", "s5": "5", "b": true, "l": [1], "_u": 2}, "result": -2.5}
+{"source": "-5.5 >> 1", "params": {"n": 5, "half": 0.5, "s": "x", "s5": "5", "b": true, "l": [1], "_u": 2}, "result": -3.0}
+{"source": "1.9 | 0", "params": {"n": 5, "half": 0.5, "s": "x", "s5": "5", "b": true, "l": [1], "_u": 2}, "result": 1.0}
+{"source": "0/0 == 0/0", "params": {"n": 5, "half": 0.5, "s": "x", "s5": "5", "b": true, "l": [1], "_u": 2}, "result": 0.0}
+{"source": "0/0 ? 1 : 2", "params": {"n": 5, "half": 0.5, "s": "x", "s5": "5", "b": true, "l": [1], "_u": 2}, "result": 2.0}
+{"source": "0/0 && 1", "params": {"n": 5, "half": 0.5, "s": "x", "s5": "5", "b": true, "l": [1], "_u": 2}, "result": 0.0}
+{"source": "!(0/0)", "params": {"n": 5, "half": 0.5, "s": "x", "s5": "5", "b": true, "l": [1], "_u": 2}, "result": 1.0}
+{"source": "max(0/0, 1)", "params": {"n": 5, "half": 0.5, "s": "x", "s5": "5", "b": true, "l": [1], "_u": 2}, "result": "NaN"}
+{"source": "n > 3 ? doc['n'].value : nope", "params": {"n": 5, "half": 0.5, "s": "x", "s5": "5", "b": true, "l": [1], "_u": 2}, "error": {"reason": "link error", "cause": [["parse_exception", "Unknown variable [nope]"]], "stack": ["nope", "^---- HERE"]}}
+{"source": "_score + doc['n'].value", "params": {"n": 5, "half": 0.5, "s": "x", "s5": "5", "b": true, "l": [1], "_u": 2}, "context": "string_sort", "error": {"type": "general_script_exception", "reason": "Failed to compile inline script [_score + doc['n'].value] using lang [expression]", "cause": [["illegal_argument_exception", "expression engine does not know how to handle script context [string_sort]"]]}}

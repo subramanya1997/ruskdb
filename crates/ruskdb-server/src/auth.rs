@@ -190,6 +190,7 @@ pub fn required_role(method: &Method, path: &str) -> Option<Role> {
         Some("_alias" | "_aliases" | "_block" | "_mapping" | "_settings") => {
             return Some(reading_or(Role::Admin));
         }
+        Some("_clone" | "_shrink" | "_split" | "_rollover") => return Some(Role::Admin),
         _ => {}
     }
     let last = path.rsplit('/').next().unwrap_or("");
@@ -403,6 +404,11 @@ mod tests {
             (Method::PUT, "/logs/_alias/a"),
             (Method::PUT, "/logs/_alias/_search"),
             (Method::DELETE, "/logs/_aliases/_bulk"),
+            (Method::PUT, "/logs/_clone/_bulk"),
+            (Method::POST, "/logs/_shrink/_search"),
+            (Method::PUT, "/logs/_split/a"),
+            (Method::POST, "/logs/_rollover"),
+            (Method::POST, "/logs/_rollover/_count"),
         ] {
             assert_eq!(role(method.clone(), path), Some(Role::Admin), "{method} {path}");
         }

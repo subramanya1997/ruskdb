@@ -422,7 +422,9 @@ impl Work<'_> {
             };
             return top(self.split, self.query, &wanted, self.pool, also_count);
         }
-        let best = TopDocs::with_limit(request.top_k).order_by_score();
+        // Room is made for all of them at once.
+        let k = request.top_k.min(self.split.searcher().num_docs() as usize).max(1);
+        let best = TopDocs::with_limit(k).order_by_score();
         let (hits, matched) = match also_count {
             true => {
                 let (hits, count) = self.split.run(self.query, &(best, Count))?;
@@ -431,7 +433,13 @@ impl Work<'_> {
             // Collected alone, so tantivy can prune with block-max scores.
             false => (self.split.run(self.query, &best)?, None),
         };
-        let hit = |(score, doc)| Candidate { keys: Vec::new(), score: Some(score), doc, group: None };
+        let hit = |(score, doc)| Candidate {
+            keys: Vec::new(),
+            score: Some(score),
+            doc,
+            group: None,
+            rescored: Vec::new(),
+        };
         Ok(Top { hits: hits.into_iter().map(hit).collect(), matched, max_score: None })
     }
 

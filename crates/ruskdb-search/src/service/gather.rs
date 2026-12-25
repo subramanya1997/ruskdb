@@ -7,21 +7,22 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::Instant;
 
 use futures::{StreamExt, TryStreamExt};
-use ruskdb_common::{Error, Problem, Result, glob};
+use ruskdb_common::{Error, Problem, Result};
 use ruskdb_metastore::SplitMeta;
 use ruskdb_split::DocMapper;
 use serde_json::{Value, json};
 use tantivy::DocAddress;
 use tantivy::aggregation::agg_req::Aggregations;
 use tantivy::aggregation::intermediate_agg_result::IntermediateAggregationResults;
-use tantivy::query::{BooleanQuery, BoostQuery, ConstScoreQuery, Occur, Query};
+use tantivy::query::{BoostQuery, Query};
 
 use super::failures::Stop;
+use super::finish::limit_total;
 use super::vocabulary::TermsFromDictionary;
 use super::{Moment, OpenSplit, Part, QueryContext, SearchService, join_err};
 use crate::fetch::Fetcher;
 use crate::leaf::{self, CountPlan, Known, LeafRequest, LeafResponse, Limits, Separate};
-use crate::query::Built;
+use crate::query::{Built, narrowed};
 use crate::ranking::{Absent, By, Held, Key, Ranking, SortValue};
 use crate::request::{SearchRequest, Slice, TrackTotal};
 use crate::rescore::{self, Pass, Scoring};
@@ -173,20 +174,21 @@ impl SearchService {
             Some(dsl) => build(dsl)?,
             None => Built::everything(),
         };
-        if let Some((_, boost)) = request.indices_boost.iter().find(|(name, _)| glob(name, index)) {
+        if let Some((_, boost)) = request.indices_boost.iter().find(|(name, _)| name == index) {
             query = Box::new(BoostQuery::new(query, *boost));
         }
         let hits_query = match &request.post_filter {
             Some(filter) => {
                 let built = build(filter)?;
                 named.extend(built.named);
-                let filter: Box<dyn Query> = Box::new(ConstScoreQuery::new(built.query, 0.0));
-                let both = vec![(Occur::Must, query.box_clone()), (Occur::Must, filter)];
-                Some(Box::new(BooleanQuery::new(both)) as Box<dyn Query>)
+                Some(narrowed(query.box_clone(), built.query))
             }
             None => None,
         };
-        check_windows(ctx, request).map_err(Stop::Index)?;
+        // Documents asked for by id are as many as there are ids.
+        if !request.about {
+            check_windows(ctx, request).map_err(Stop::Index)?;
+        }
         let mapper = ctx.builder.mapper();
         let after = request.search_after.as_deref();
         let ranking =
@@ -296,7 +298,8 @@ impl SearchService {
             && let Some(aggs_json) = &request.aggs
             && let Some(plan) = TermsFromDictionary::detect(aggs_json, ctx.builder.mapper())
         {
-            let response = self.terms_from_dictionary(index, manifest, plan, stats, started).await?;
+            let mut response = self.terms_from_dictionary(index, manifest, plan, stats, started).await?;
+            limit_total(&mut response, request, false);
             return Ok(Outcome::Done(Box::new(response)));
         }
 
@@ -544,13 +547,17 @@ impl TimeOrder {
     /// value on it so far.
     fn may_help(&self, split: &SplitMeta, kth: Option<i64>) -> bool {
         let Some((min, max)) = span(split, self.held) else { return true };
-        let after = match self.after.as_ref().and_then(|after| after.first()) {
-            Some(SortValue::Long(after)) => Some(*after),
-            _ => None,
-        };
-        match self.descending {
-            true => kth.is_none_or(|kth| max >= kth) && after.is_none_or(|after| min <= after),
-            false => kth.is_none_or(|kth| min <= kth) && after.is_none_or(|after| max >= after),
+        kth.is_none_or(|kth| if self.descending { max >= kth } else { min <= kth })
+    }
+
+    /// Whether every value in a split comes before where the page begins.
+    /// Documents without a value come last, so there may still be some of
+    /// those.
+    fn is_behind(&self, split: &SplitMeta) -> bool {
+        match (span(split, self.held), self.after.as_ref().and_then(|after| after.first())) {
+            (Some((min, _)), Some(SortValue::Long(after))) if self.descending => min > *after,
+            (Some((_, max)), Some(SortValue::Long(after))) => max < *after,
+            _ => false,
         }
     }
 
@@ -566,6 +573,8 @@ impl TimeOrder {
             None => (0, 0),
             Some((min, max)) => (1, if self.descending { -(max as i128) } else { min as i128 }),
         });
+        let (behind, splits): (Vec<Placed>, Vec<Placed>) =
+            splits.into_iter().partition(|placed| self.is_behind(&placed.split));
         let mut leaves: Vec<Leaf> = Vec::new();
         let mut kth: Option<i64> = None;
         let mut wave = 1;
@@ -597,6 +606,12 @@ impl TimeOrder {
                 values.sort_unstable();
                 kth = Some(if self.descending { values[values.len() - top_k] } else { values[top_k - 1] });
             }
+        }
+        // Not needed if the page is full of documents that have a value.
+        let absent = self.held.extreme(!self.descending);
+        if kth.is_none_or(|kth| SortValue::Long(kth) == absent) {
+            let run = behind.into_iter().map(|placed| search.clone().run(placed));
+            leaves.extend(futures::future::try_join_all(run).await?);
         }
         Ok(leaves)
     }

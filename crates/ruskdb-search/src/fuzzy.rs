@@ -74,7 +74,7 @@ struct Word {
 static SEGMENT_WORDS: LazyLock<moka::sync::Cache<SegmentWord, Arc<Words>>> =
     LazyLock::new(|| moka::sync::Cache::builder().max_capacity(100_000).build());
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct ScoredFuzzyQuery {
     term: Term,
     reach: Reach,
@@ -158,7 +158,7 @@ impl ScoredFuzzyQuery {
 
     /// The indexed words within reach, with how many edits away each is,
     /// and the number of documents holding the most common of them.
-    fn expansions(&self, searcher: &Searcher) -> tantivy::Result<(Vec<(Term, usize)>, u64)> {
+    pub(crate) fn expansions(&self, searcher: &Searcher) -> tantivy::Result<(Vec<(Term, usize)>, u64)> {
         let field = self.term.field();
         let typed = self.term.value().as_str().unwrap_or_default().to_string();
         // Word to (edits, documents holding it).
