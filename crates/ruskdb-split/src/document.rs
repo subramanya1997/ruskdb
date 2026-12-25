@@ -67,6 +67,12 @@ pub(crate) struct Node {
     pub(crate) flat: bool,
     /// Whether that field has points, one of which can be a list.
     pub(crate) point: bool,
+    /// Whether one of its values can be an object.
+    pub(crate) takes_objects: bool,
+    /// How long the path of the object is that it lies in, if the names of
+    /// that object's fields have dots. Such a field can be a leaf and have
+    /// `children` as well.
+    pub(crate) dotted: Option<usize>,
     /// What becomes of keys that are not among `children`.
     dynamic: Dynamic,
     pub(crate) disabled: bool,
@@ -78,8 +84,9 @@ pub(crate) struct Node {
 impl Node {
     fn at(&mut self, path: &str) -> &mut Node {
         path.split('.').fold(self, |node, part| {
-            let dynamic = node.dynamic;
-            node.children.entry(part.to_string()).or_insert_with(|| Node { dynamic, ..Node::default() })
+            let (dynamic, dotted) = (node.dynamic, node.dotted);
+            let new = || Node { dynamic, dotted, ..Node::default() };
+            node.children.entry(part.to_string()).or_insert_with(new)
         })
     }
 
@@ -87,20 +94,28 @@ impl Node {
         path.split('.').try_fold(self, |node, part| node.children.get(part))
     }
 
+    /// Whether an object found here is one of fields, not a value.
+    pub(crate) fn holds_fields(&self) -> bool {
+        !self.leaf || (if self.dotted.is_some() { !self.takes_objects } else { !self.children.is_empty() })
+    }
+
     /// Takes over what the mapping says about objects and copies.
-    /// `keep` holds where the mapping says nothing about it.
-    fn describe(&mut self, name: &str, mapping: &FieldMapping, keep: Keep) -> Result<()> {
+    /// `keep` holds where the mapping says nothing about it, and `before` is
+    /// how long the path of this object is.
+    fn describe(&mut self, name: &str, mapping: &FieldMapping, keep: Keep, before: usize) -> Result<()> {
         if matches!(mapping.kind, Kind::Nested | Kind::Passthrough) {
             let kind = mapping.kind.name();
             return Err(Error::invalid(format!("field [{name}]: type [{kind}] is not supported yet")));
-        }
-        if !mapping.flag("subobjects", true) || mapping.text("subobjects").is_some() {
-            return Err(Error::invalid(format!("field [{name}]: [subobjects] is not supported yet")));
         }
         let node = self.at(name);
         node.leaf = !mapping.kind.is_object();
         node.flat = mapping.kind == Kind::Flattened;
         node.point = mapping.kind == Kind::GeoPoint;
+        node.takes_objects = node.flat || node.point || mapping.kind.ends().is_some();
+        let length = before + usize::from(before > 0) + name.len();
+        if mapping.is_dotted() {
+            node.dotted = Some(length);
+        }
         node.disabled = !mapping.flag("enabled", true);
         if let Some(dynamic) = mapping.dynamic() {
             node.dynamic = dynamic;
@@ -110,7 +125,7 @@ impl Node {
         node.copy_to = targets.into_iter().flatten().filter_map(|t| t.as_str().map(str::to_owned)).collect();
         // Parents first, so that children inherit from them.
         for (name, field) in &mapping.properties {
-            node.describe(name, field, keep)?;
+            node.describe(name, field, keep, length)?;
         }
         Ok(())
     }
@@ -186,6 +201,18 @@ fn listed(items: &[Value], everywhere: bool) -> u64 {
 
 /// Does something to the fields of the object at `path`. Objects on the way
 /// to it are put there, unless nothing comes of it.
+/// Refuses a key that no field can have for its name.
+pub(crate) fn check_key(key: &str) -> Result<()> {
+    if !key.split('.').any(|part| part.trim().is_empty()) {
+        return Ok(());
+    }
+    let why = match key.is_empty() {
+        true => "field name cannot be an empty string".to_string(),
+        false => format!("field name cannot contain only whitespace: ['{key}']"),
+    };
+    Err(refused(format!("failed to parse: {why}"), why))
+}
+
 fn within(fields: &mut NewFields, path: &str, add: impl FnOnce(&mut NewFields) -> Result<()>) -> Result<()> {
     if path.is_empty() {
         return add(fields);
@@ -201,21 +228,19 @@ fn within(fields: &mut NewFields, path: &str, add: impl FnOnce(&mut NewFields) -
 
 impl Tree {
     pub fn new(config: &IndexConfig, fields: &[MappedField], vectors: &[VectorField]) -> Result<Self> {
-        let Mapping { properties, options } = &config.mapping;
-        if options.get("subobjects").is_some_and(|v| v != &Value::Bool(true)) {
-            return Err(Error::invalid("[subobjects] is not supported yet"));
-        }
+        let Mapping { properties, .. } = &config.mapping;
         let said = |keep: Option<&Value>| Keep::parse(&keep?.as_str()?.to_ascii_lowercase());
         let mut root = Node {
             dynamic: config.dynamic(),
             disabled: !config.mapping.flag("enabled", true),
+            dotted: config.mapping.is_dotted().then_some(0),
             keep: said(config.mapping.options.get("synthetic_source_keep")).unwrap_or_default(),
             ..Node::default()
         };
         let keep = config.setting("mapping.synthetic_source_keep");
         let keep = said(keep.as_deref()).unwrap_or_default();
         for (name, field) in properties {
-            root.describe(name, field, keep)?;
+            root.describe(name, field, keep, 0)?;
         }
         for (number, form) in forms(fields) {
             root.at(&fields[number].name).form = form;
@@ -456,12 +481,8 @@ impl DocMapper {
         draft: &mut Draft<'a>,
     ) -> Result<()> {
         for (key, value) in object {
-            if self.tree.exact && key.split('.').any(|part| part.trim().is_empty()) {
-                let why = match key.is_empty() {
-                    true => "field name cannot be an empty string".to_string(),
-                    false => format!("field name cannot contain only whitespace: ['{key}']"),
-                };
-                return Err(refused(format!("failed to parse: {why}"), why));
+            if self.tree.exact {
+                check_key(key)?;
             }
             self.entry(node, path, key, value, draft)?;
         }
@@ -479,7 +500,7 @@ impl DocMapper {
     ) -> Result<()> {
         let (name, rest) = key.split_once('.').map_or((key, None), |(name, rest)| (name, Some(rest)));
         let Some(child) = node.children.get(name) else {
-            return self.unmapped(node.dynamic, path, key, value, draft);
+            return self.unknown(node, path, key, value, draft);
         };
         if child.disabled {
             return match value {
@@ -494,7 +515,7 @@ impl DocMapper {
         path.push_str(name);
         let done = match rest {
             Some(rest) if child.flat => self.flatten(child, path, Some(rest), value, draft),
-            Some(rest) if child.children.is_empty() && child.leaf => {
+            Some(rest) if child.children.is_empty() && child.leaf && child.dotted.is_none() => {
                 self.wrong_shape(child, rest, value, draft)
             }
             Some(rest) => self.entry(child, path, rest, value, draft),
@@ -524,9 +545,7 @@ impl DocMapper {
                 Ok(())
             }
             Value::Object(_) if node.flat => self.flatten(node, path, None, value, draft),
-            Value::Object(object) if !node.leaf || !node.children.is_empty() => {
-                self.object(node, path, object, draft)
-            }
+            Value::Object(object) if node.holds_fields() => self.object(node, path, object, draft),
             _ if node.leaf => {
                 self.give(node, value, draft)?;
                 if !value.is_null() {
@@ -538,6 +557,9 @@ impl DocMapper {
                     }
                 }
                 Ok(())
+            }
+            _ if node.dotted.is_some_and(|before| before < path.len()) => {
+                self.unknown(node, path, "", value, draft)
             }
             Value::Null => Ok(()),
             _ if self.tree.exact => Err(not_an_object(path)),
@@ -683,7 +705,52 @@ impl DocMapper {
                 return self.flatten(node, path, Some(key), value, draft);
             }
         }
-        self.unmapped(root.dynamic, "", target, value, draft)
+        let ends = target.match_indices('.').map(|(at, _)| at);
+        let around = ends.filter_map(|at| Some((at, root.find(&target[..at])?))).next_back();
+        match around.filter(|(_, node)| node.dotted.is_some()) {
+            Some((at, node)) => self.unknown(node, &target[..at], &target[at + 1..], value, draft),
+            None if root.dotted.is_some() => self.unknown(root, "", target, value, draft),
+            None => self.unmapped(root.dynamic, "", target, value, draft),
+        }
+    }
+
+    /// What is at `key`, or at `path` itself if that is empty, where the
+    /// mapping has nothing.
+    fn unknown(
+        &self,
+        node: &Node,
+        path: &str,
+        key: &str,
+        value: &Value,
+        draft: &mut Draft<'_>,
+    ) -> Result<()> {
+        let Some(before) = node.dotted else { return self.unmapped(node.dynamic, path, key, value, draft) };
+        // The object that it lies in, and the rest of its path.
+        let (parent, inside) = path.split_at(before);
+        let inside = [inside.trim_start_matches('.'), key];
+        let name = inside.into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(".");
+        let full = if parent.is_empty() { name.clone() } else { format!("{parent}.{name}") };
+        if self.mapped(&full).is_some_and(|field| field.sub_field) {
+            return Ok(());
+        }
+        match (node.dynamic, &self.tree.inference) {
+            (Dynamic::Strict, _) => Err(not_allowed(parent, &name).into()),
+            (Dynamic::True, Some(inference)) => {
+                self.count_new(value, draft)?;
+                let mut finder = inference.finder(draft.id, &mut draft.brought, &mut draft.ignored);
+                within(&mut draft.missing, parent, |fields| finder.add_dotted(fields, parent, &name, value))
+            }
+            _ => self.unmapped(node.dynamic, parent, &name, value, draft),
+        }
+    }
+
+    /// Counts the objects in lists of something that is not mapped yet.
+    fn count_new(&self, value: &Value, draft: &mut Draft<'_>) -> Result<()> {
+        if self.tree.max_listed_objects == u64::MAX {
+            return Ok(());
+        }
+        let value = std::slice::from_ref(value);
+        self.count_listed(listed(value, true) - u64::from(value[0].is_object()), draft)
     }
 
     /// A key the mapping does not have, in the object at `parent`.
@@ -701,10 +768,7 @@ impl DocMapper {
                 Err(not_allowed(parent, name).into())
             }
             (Dynamic::True, Some(inference)) => {
-                if self.tree.max_listed_objects != u64::MAX {
-                    let value = std::slice::from_ref(value);
-                    self.count_listed(listed(value, true) - u64::from(value[0].is_object()), draft)?;
-                }
+                self.count_new(value, draft)?;
                 let mut finder = inference.finder(draft.id, &mut draft.brought, &mut draft.ignored);
                 within(&mut draft.missing, parent, |fields| finder.add(fields, parent, key, value))
             }

@@ -135,6 +135,8 @@ impl FieldPlan {
                     // Of points nothing is told but what was given and read.
                     _ if is_point && value.is_null() => {}
                     Err(_) if is_point => {}
+                    // Its values are those of fields with longer names.
+                    Err(_) if value.is_object() && mapper.has_within(&field.name) => {}
                     Ok(Some(scalar)) => values.push(shown(field, scalar, format)),
                     Ok(None) => {}
                     Err(_) => left_out.push(value.clone()),

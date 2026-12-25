@@ -216,10 +216,16 @@ fn fields_of(mapping: &Mapping, mapper: &DocMapper, asked: &FieldsAsked, filters
 fn add_parents(fields: &mut Fields, mapping: &Mapping) {
     let mut objects = Fields::new();
     for path in fields.keys().flat_map(|path| parents(path)) {
-        if let Some(object) = mapping.get(path).filter(|field| field.kind.is_object())
-            && !objects.contains_key(path)
-        {
-            objects.insert(path.to_string(), Capability::of_object(object.kind));
+        let kind = match mapping.get(path) {
+            Some(field) => field.kind,
+            None if parents(path).filter_map(|path| mapping.get(path)).any(|f| f.kind == Kind::Flattened) => {
+                continue;
+            }
+            // The beginning of a name with dots.
+            None => Kind::Object,
+        };
+        if kind.is_object() && !objects.contains_key(path) {
+            objects.insert(path.to_string(), Capability::of_object(kind));
         }
     }
     fields.extend(objects);

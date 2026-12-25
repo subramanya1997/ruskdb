@@ -14,7 +14,7 @@ use ruskdb_dates::DateFormat;
 use ruskdb_geo::points_in;
 use serde_json::{Map, Value, json};
 
-use crate::document::{no_object, not_an_object, unreadable};
+use crate::document::{check_key, no_object, not_an_object, unreadable};
 use crate::flattened::{Flat, each_value};
 use crate::mapper::{DocMapper, ignores_malformed, reading, takes_anything};
 use crate::values::parse_double;
@@ -377,6 +377,11 @@ impl Inference {
     }
 }
 
+/// Whether a value of the field can be an object.
+fn takes_objects(field: &FieldMapping) -> bool {
+    matches!(field.kind, Kind::Flattened | Kind::GeoPoint) || field.kind.ends().is_some()
+}
+
 impl Finder<'_, '_> {
     /// Adds to `fields`, which are those of the object at `parent`, what the
     /// value of `key` calls for.
@@ -387,6 +392,39 @@ impl Finder<'_, '_> {
         key: &str,
         value: &Value,
     ) -> Result<()> {
+        if let Some((first, rest)) = key.split_once('.') {
+            self.check_depth(parent, key, value)?;
+            let inner = Map::from_iter([(rest.to_string(), value.clone())]);
+            return self.add(fields, parent, first, &Value::Object(inner));
+        }
+        self.add_named(fields, parent, key, value, false)
+    }
+
+    /// The same for an object whose fields have names with dots.
+    pub fn add_dotted(
+        &mut self,
+        fields: &mut BTreeMap<String, FieldMapping>,
+        parent: &str,
+        key: &str,
+        value: &Value,
+    ) -> Result<()> {
+        let Value::Object(object) = value else { return self.add_named(fields, parent, key, value, true) };
+        let path = if parent.is_empty() { key.to_string() } else { format!("{parent}.{key}") };
+        let is_value = match fields.get(key) {
+            Some(known) => takes_objects(known),
+            None => self.rules.templated(&path, key, "object", "object")?.as_ref().is_some_and(takes_objects),
+        };
+        if is_value {
+            return self.add_named(fields, parent, key, value, true);
+        }
+        self.check_depth(parent, key, value)?;
+        object.iter().try_for_each(|(inner, value)| {
+            check_key(inner)?;
+            self.add_dotted(fields, parent, &format!("{key}.{inner}"), value)
+        })
+    }
+
+    fn check_depth(&self, parent: &str, key: &str, value: &Value) -> Result<()> {
         // Before anything is done for each of the objects around it.
         let names = parent.split('.').filter(|name| !name.is_empty()).chain(key.split('.'));
         let depth = names.clone().count() + usize::from(value.is_object());
@@ -399,10 +437,20 @@ impl Finder<'_, '_> {
             let reason = format!("failed to parse: {why}");
             return Err(Problem::bad("document_parsing_exception", reason).because(cause).into());
         }
-        if let Some((first, rest)) = key.split_once('.') {
-            let inner = Map::from_iter([(rest.to_string(), value.clone())]);
-            return self.add(fields, parent, first, &Value::Object(inner));
-        }
+        Ok(())
+    }
+
+    /// What `add` does for a key that is the name of a field, which only has
+    /// dots if the names are `dotted`.
+    fn add_named(
+        &mut self,
+        fields: &mut BTreeMap<String, FieldMapping>,
+        parent: &str,
+        key: &str,
+        value: &Value,
+        dotted: bool,
+    ) -> Result<()> {
+        self.check_depth(parent, key, value)?;
         if value.is_null() {
             return Ok(());
         }
@@ -424,7 +472,10 @@ impl Finder<'_, '_> {
             };
             let is_point = kind == Some(Kind::GeoPoint) && !items.is_empty();
             if vector.is_none() && !is_point {
-                return items.iter().try_for_each(|item| self.add(fields, parent, key, item));
+                return items.iter().try_for_each(|item| match dotted {
+                    true => self.add_dotted(fields, parent, key, item),
+                    false => self.add_named(fields, parent, key, item, false),
+                });
             }
         }
         let field = match fields.entry(key.to_string()) {
@@ -455,9 +506,16 @@ impl Finder<'_, '_> {
             // It is new, so it takes any field unless its template says
             // otherwise.
             Value::Object(object) => match (field.dynamic(), object.keys().next()) {
-                (None | Some(Dynamic::True), _) => object
-                    .iter()
-                    .try_for_each(|(key, value)| self.add(&mut field.properties, &path, key, value)),
+                (None | Some(Dynamic::True), _) => {
+                    let dotted = field.is_dotted();
+                    object.iter().try_for_each(|(key, value)| match dotted {
+                        true => {
+                            check_key(key)?;
+                            self.add_dotted(&mut field.properties, &path, key, value)
+                        }
+                        false => self.add(&mut field.properties, &path, key, value),
+                    })
+                }
                 (Some(Dynamic::Strict), Some(key)) => Err(not_allowed(&path, key).into()),
                 _ => Ok(()),
             },

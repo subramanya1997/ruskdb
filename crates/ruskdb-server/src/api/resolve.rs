@@ -241,8 +241,7 @@ fn describe_fields(mapping: &Mapping, names: &[&str], defaults: bool) -> Value {
             if defaults {
                 with_defaults(field, &mut described);
             }
-            let last = name.rsplit('.').next().unwrap_or(name);
-            let described = json!({ "full_name": path, "mapping": { last: described } });
+            let described = json!({ "full_name": path, "mapping": { name: described } });
             out.insert(path, described);
         }
     });

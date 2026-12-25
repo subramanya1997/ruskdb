@@ -24,7 +24,7 @@ use serde_json::{Map, Value};
 pub use error::{Cause, Detail, Error, FailedShard, Problem, Result};
 pub use glob::glob;
 pub use kind::{FieldType, Kind, mapping_error};
-pub use mapping::{Dynamic, FieldMapping, Leaf, METADATA, Mapping, Part, TIMESTAMP, java_text};
+pub use mapping::{Dynamic, FieldMapping, Leaf, METADATA, Mapping, Part, TIMESTAMP, arrange, java_text};
 pub use mode::{IndexMode, MODE_FIELD};
 pub use routing::Routing;
 pub use script::{ScriptSource, StoredScripts};
@@ -287,6 +287,7 @@ impl IndexConfig {
             let reason = format!("The names of all fields together are longer than {most} MiB");
             return Err(Problem::bad("illegal_argument_exception", reason).into());
         }
+        mapping.check_names()?;
         self.mapping = mapping;
         self.settle_time();
         self.settle();

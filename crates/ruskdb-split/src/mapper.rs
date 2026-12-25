@@ -923,11 +923,20 @@ impl DocMapper {
     /// The fields that `name` stands for when asking whether there is any
     /// value: itself, or everything in the object of that name.
     pub fn within<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a MappedField> {
+        let object = self.mapped(name).is_none().then(|| self.inside(name));
+        self.mapped(name).into_iter().chain(object.into_iter().flatten())
+    }
+
+    fn inside<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a MappedField> {
         let inside = move |field: &&MappedField| {
             !field.sub_field && field.name.strip_prefix(name).is_some_and(|rest| rest.starts_with('.'))
         };
-        let object = self.mapped(name).is_none().then(|| self.fields.iter().filter(inside));
-        self.mapped(name).into_iter().chain(object.into_iter().flatten())
+        self.fields.iter().filter(inside)
+    }
+
+    /// Whether there are fields whose names go on after `name`.
+    pub fn has_within(&self, name: &str) -> bool {
+        self.inside(name).next().is_some()
     }
 
     /// The mapped fields that a name with `*` in it stands for.

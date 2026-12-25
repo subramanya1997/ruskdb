@@ -137,7 +137,7 @@ impl Design {
             settings::apply(&mut self.config, settings)?;
         }
         if let Some(mappings) = &content.mappings {
-            merge::overlay(&mut self.config.mapping, Mapping::from_request(mappings)?);
+            merge::overlay(&mut self.config.mapping, Mapping::from_request(mappings)?)?;
             about_source_mode(mappings);
         }
         self.add_aliases(content)

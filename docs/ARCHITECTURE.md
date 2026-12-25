@@ -559,6 +559,22 @@ they did not exist.
   Distances are calculated with the tables that Lucene has, and are the same
   to the last digit on every machine.
 
+### Names with dots
+
+A name with dots stands for a field in objects: `a.b` is `b` in `a`. With
+`subobjects: false`, for the whole mapping or for one object, there are no
+objects below: a field is called `a.b`, and there may be another one called
+`a`. Objects written in such a mapping are taken apart into names, and those
+of a document are followed by their names. The mapping can say so only when it
+is made, as fields that are there would change their names. A field in Tantivy
+is named by its whole path in either case, so such an index is searched,
+loaded and stored like any other.
+
+A few things follow from that. A value for the name of a sub-field (`t.raw`) is
+passed over, and a field whose name a sub-field has already is refused. Names
+with an empty part (`a..b`) are refused here though Elasticsearch takes them
+in such an index, as the fields that a type brings along are named that way.
+
 ### What is kept of a source
 
 A split stores the JSON of each document as it was sent, compressed. An index

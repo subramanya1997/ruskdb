@@ -200,6 +200,9 @@ impl<'v> Source<'v> {
     }
 
     fn entry(&self, node: &'v Node, key: &'v str, value: &'v Value, listed: bool, out: &mut Object<'v>) {
+        if node.dotted.is_some() {
+            return self.dotted(node, "", key, value, listed, out);
+        }
         let (name, rest) = key.split_once('.').map_or((key, None), |(name, rest)| (name, Some(rest)));
         match (node.children.get(name), rest) {
             (None, None) => out.give(name, value),
@@ -216,6 +219,50 @@ impl<'v> Source<'v> {
                 out.give_flat(child, name, Some(rest), value);
             }
             (_, Some(rest)) => out.give_dotted(name, rest, value),
+        }
+    }
+
+    /// The same in an object whose fields have names with dots, for something
+    /// inside of `before`.
+    fn dotted(
+        &self,
+        mut node: &'v Node,
+        before: &str,
+        key: &'v str,
+        value: &'v Value,
+        listed: bool,
+        out: &mut Object<'v>,
+    ) {
+        let full = if before.is_empty() { key.to_owned() } else { format!("{before}.{key}") };
+        let mut end = full.len() - key.len();
+        for part in key.split('.') {
+            let Some(child) = node.children.get(part) else { return out.give(&full, value) };
+            end += part.len();
+            if child.flat && end < full.len() {
+                let rest = &key[key.len() - (full.len() - end - 1)..];
+                return match child.form != Form::Given && child.keep == Keep::None {
+                    true => out.give_flat(child, &full[..end], Some(rest), value),
+                    false => out.give(&full, value),
+                };
+            }
+            end += 1;
+            node = child;
+        }
+        self.found_dotted(node, &full, value, listed, out);
+    }
+
+    fn found_dotted(&self, node: &'v Node, name: &str, value: &'v Value, listed: bool, out: &mut Object<'v>) {
+        let holds_more = |item: &Value| item.is_object() || item.is_array();
+        match value {
+            Value::Object(object) if node.holds_fields() => {
+                object.iter().for_each(|(key, value)| self.dotted(node, name, key, value, listed, out));
+            }
+            Value::Array(items) if node.holds_fields() && items.iter().any(holds_more) => {
+                items.iter().for_each(|item| self.found_dotted(node, name, item, true, out));
+            }
+            _ if node.leaf => self.found(node, name, value, listed, out),
+            Value::Null => {}
+            _ => out.give(name, value),
         }
     }
 
@@ -612,6 +659,32 @@ mod tests {
             rewrite(&mapping, None, r#"{"o":[{"p":[3,4]},{"p":"1,2"}]}"#),
             json!({ "o": { "p": [near(1.0, 2.0), near(4.0, 3.0)] } })
         );
+    }
+
+    #[test]
+    fn names_keep_their_dots_where_there_are_no_objects() {
+        let long = json!({ "type": "long" });
+        let fields = json!({
+            "a": { "type": "keyword" }, "a.b": long, "o.x": long, "f": { "type": "flattened" },
+            "k": { "type": "long", "synthetic_source_keep": "arrays" }, "p": { "type": "geo_point" },
+        });
+        let expected = json!({
+            "a": ["u", "v"], "a.b": [1, 2], "o.x": [1, 2, 3], "f": { "g": "1", "h": "2" }, "k": [2, 1],
+            "p": { "lat": 0.0, "lon": 0.0 }, "u": { "v": [3, 1] }, "a.n": 0, "o": 5,
+        });
+        let given = json!({
+            "a": ["v", { "b": 2 }, "u"], "a.b": "1", "o": [{ "x": 3 }, { "x": [2, 1] }, 5], "f": { "h": 2 },
+            "f.g": 1, "k": [2, 1], "p": { "lat": 0.0, "lon": 0.0 }, "u": { "v": [3, 1] }, "a.n": 0,
+        });
+        let outer = json!({ "subobjects": false, "properties": fields });
+        for (mapping, wrap) in [(outer.clone(), None), (json!({ "properties": { "z": outer } }), Some("z"))] {
+            let mut mapping = mapping;
+            mapping["dynamic"] = false.into();
+            let wrap = |value: &Value| wrap.map_or(value.clone(), |name| json!({ name: value }));
+            let once = rewrite(&mapping, None, &wrap(&given).to_string());
+            assert_eq!(once, wrap(&expected), "{mapping}");
+            assert_eq!(rewrite(&mapping, None, &once.to_string()), once, "{mapping}");
+        }
     }
 
     #[test]
