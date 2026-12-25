@@ -13,6 +13,7 @@ use std::sync::Arc;
 use crate::elastic::{Bytes, GeoPoint, IpAddress, Vector};
 use crate::error::{Result, illegal_argument, illegal_state, throw};
 use crate::ir::Program;
+use crate::map::MapKind;
 use crate::text::Out;
 use crate::time::Temporal;
 use crate::time::calendar::Instant;
@@ -115,7 +116,8 @@ pub trait Host {
 
 /// `strict_date_optional_time||epoch_millis`
 pub(crate) fn default_date(text: &str) -> std::result::Result<i64, String> {
-    let read = text.parse().ok().or_else(|| crate::time::parse::optional_time(text)?.millis().ok());
+    let read = crate::time::parse::optional_time(text).and_then(|time| time.millis().ok());
+    let read = read.or_else(|| text.parse().ok());
     read.ok_or_else(|| {
         format!("failed to parse date field [{text}] with format [strict_date_optional_time||epoch_millis]")
     })
@@ -449,6 +451,8 @@ pub(crate) struct Docs<'h> {
     /// All fields looked up so far, by name.
     named: HashMap<Box<str>, Rc<DocField>>,
     program: Option<Arc<Program>>,
+    /// The `_source` last read, and the turn it is from.
+    source: Option<(u64, Value)>,
 }
 
 impl<'h> Docs<'h> {
@@ -523,8 +527,8 @@ impl<'h> Docs<'h> {
 
     #[cold]
     fn open(&mut self, at: u32) -> Result<()> {
-        let name = self.program.as_ref().map(|p| p.fields[at as usize].clone()).unwrap_or_default();
-        let field = self.mapped(&name)?;
+        let (name, pos) = self.program.as_ref().map(|p| p.fields[at as usize].clone()).unwrap_or_default();
+        let field = self.mapped(&name).map_err(|thrown| thrown.at(pos))?;
         let object = Value::obj(DocValues(field.clone()));
         self.known[at as usize] = Some((field, object));
         Ok(())
@@ -535,7 +539,7 @@ impl<'h> Docs<'h> {
     #[inline]
     pub fn linked(&mut self, at: u32) -> Result<&Rc<DocField>> {
         if self.known[at as usize].is_none() {
-            let name = self.program.as_ref().map(|p| p.fields[at as usize].clone()).unwrap_or_default();
+            let (name, _) = self.program.as_ref().map(|p| p.fields[at as usize].clone()).unwrap_or_default();
             let field = self.find(&name)?;
             self.known[at as usize] = Some((field, Value::Null));
         }
@@ -573,6 +577,22 @@ impl<'h> Docs<'h> {
             Some(_) => Ok(field),
             None => Err(illegal_argument(format!("No field found for [{name}] in mapping"))),
         }
+    }
+
+    /// `params._source`, or null if the document has none.
+    pub fn source(&mut self) -> Result {
+        if let Some((turn, source)) = &self.source {
+            if *turn == self.turn {
+                return Ok(source.clone());
+            }
+        }
+        let text = self.host.map(|host| host.source(self.doc)).transpose().map_err(illegal_state)?.flatten();
+        let source = match text {
+            Some(text) => crate::json::read(&text, MapKind::Linked).map_err(illegal_argument)?,
+            None => Value::Null,
+        };
+        self.source = Some((self.turn, source.clone()));
+        Ok(source)
     }
 
     pub fn has(&mut self, name: &str) -> bool {

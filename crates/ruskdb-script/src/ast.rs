@@ -4,6 +4,8 @@
 pub(crate) struct Source {
     pub functions: Vec<Function>,
     pub body: Vec<Stmt>,
+    /// Whether `_source` stands anywhere in it.
+    pub names_source: bool,
 }
 
 #[derive(Debug)]

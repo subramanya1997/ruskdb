@@ -179,6 +179,7 @@ impl<'a> Compiler<'a> {
             let Some(constant) = class.class().and_then(|id| api::constant(id, name)) else {
                 return invalid(pos, format!("field [{class}, {name}] not found"));
             };
+            self.mark(pos);
             return Ok(self.typed(Op::Constant(constant), constant.ty, pos));
         }
         if let Some(found) = self.shortcut(on, name, pos) {
@@ -210,13 +211,11 @@ impl<'a> Compiler<'a> {
 
     /// `params.name` and `doc['name'].value`, which are looked up once.
     fn shortcut(&mut self, on: &Expr, name: &str, pos: u32) -> Option<Typed> {
-        if self.params_by_name && self.is_global(on, Global::Params) {
-            self.mark(pos);
-            if name == "_source" {
-                self.program.uses.source = true;
+        if self.is_global(on, Global::Params) {
+            if let Some(op) = self.param(name) {
+                self.mark(pos);
+                return Some(self.typed(op, ty::DEF, pos));
             }
-            let at = place_of(&mut self.program.params, name);
-            return Some(self.typed(Op::Param(at), ty::DEF, pos));
         }
         let field = self.doc_field(on)?;
         let op: fn(u32) -> Op = match name {
@@ -251,8 +250,27 @@ impl<'a> Compiler<'a> {
         if !self.is_global(doc, Global::Doc) {
             return None;
         }
+        let pos = if let ExprKind::Index(_, at) = &expr.kind { at.pos } else { expr.pos };
+        Some(self.document_field(name, pos))
+    }
+
+    fn document_field(&mut self, name: &str, pos: u32) -> u32 {
         self.program.uses.doc = true;
-        Some(place_of(&mut self.program.fields, name))
+        let fields = &mut self.program.fields;
+        let at = fields.iter().position(|(own, _)| **own == *name).unwrap_or_else(|| {
+            fields.push((name.into(), pos));
+            fields.len() - 1
+        });
+        at as u32
+    }
+
+    /// `params.name`, if it can be looked up without the map.
+    fn param(&mut self, name: &str) -> Option<Op> {
+        if name == "_source" && self.context.reads_documents() {
+            self.program.uses.source = true;
+            return Some(Op::Source);
+        }
+        self.params_by_name.then(|| Op::Param(place_of(&mut self.program.params, name)))
     }
 
     pub fn read_field(&mut self, on: Node, ty: Ty, name: &str, pos: u32) -> Compiled<Typed> {
@@ -299,19 +317,16 @@ impl<'a> Compiler<'a> {
     // Elements.
 
     fn index(&mut self, on: &'a Expr, at: &'a Expr, pos: u32) -> Compiled<Typed> {
-        if let (true, ExprKind::Str(name)) = (self.params_by_name && self.is_global(on, Global::Params), &at.kind) {
-            if name == "_source" {
-                self.program.uses.source = true;
-            }
-            self.mark(at.pos);
-            let op = Op::Param(place_of(&mut self.program.params, name));
-            return Ok(self.typed(op, ty::DEF, pos));
-        }
         if let ExprKind::Str(name) = &at.kind {
-            if self.is_global(on, Global::Doc) {
-                self.program.uses.doc = true;
+            let op = if self.is_global(on, Global::Doc) {
+                Some(Op::Doc(self.document_field(name, at.pos)))
+            } else if self.is_global(on, Global::Params) {
+                self.param(name)
+            } else {
+                None
+            };
+            if let Some(op) = op {
                 self.mark(at.pos);
-                let op = Op::Doc(place_of(&mut self.program.fields, name));
                 return Ok(self.typed(op, ty::DEF, pos));
             }
         }

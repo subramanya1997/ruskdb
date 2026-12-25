@@ -195,14 +195,13 @@ impl<'a> Compiler<'a> {
     /// An expression whose value nobody reads, which only makes sense if it
     /// also does something.
     fn effect(&mut self, value: &'a Expr) -> Compiled<Node> {
-        let node = self.expr(value, None)?.node;
         let what = super::assign::describe(&value.kind);
         let problem = match &value.kind {
             ExprKind::Assign(..)
             | ExprKind::Step { .. }
             | ExprKind::Call(..)
             | ExprKind::Method { .. }
-            | ExprKind::New(..) => return Ok(node),
+            | ExprKind::New(..) => return Ok(self.expr(value, None)?.node),
             ExprKind::Null
             | ExprKind::Bool(_)
             | ExprKind::Int { .. }
@@ -333,6 +332,9 @@ impl<'a> Compiler<'a> {
         };
         let slot = self.declare(name, ty, pos)?;
         self.frame.freeze();
+        if body.is_empty() {
+            return invalid(pos, "extraneous foreach loop");
+        }
         self.mark(pos);
         let (body, exits) = self.loop_block(body, pos)?;
         if exits.enclosing_loop && !exits.any_continue {

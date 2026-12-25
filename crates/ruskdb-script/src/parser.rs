@@ -10,19 +10,23 @@ use crate::types::{ILLEGAL_ARGUMENT, STACK_OVERFLOW};
 pub(crate) const MAX_NESTING: u32 = 1_000;
 
 pub(crate) fn parse(source: &str) -> Compiled<Source> {
-    let mut parser = Parser { source, tokens: lex(source)?, at: 0, level: 0, deepest: 0, tallest: 0 };
+    let mut parser =
+        Parser { source, tokens: lex(source)?, at: 0, undecided: 0, level: 0, deepest: 0, tallest: 0 };
     let mut functions = Vec::new();
     while parser.at_function() {
         functions.push(parser.function()?);
     }
     let body = parser.statements(true)?;
-    Ok(Source { functions, body })
+    Ok(Source { functions, body, names_source: source.contains("_source") })
 }
 
 struct Parser<'a> {
     source: &'a str,
     tokens: Vec<Token>,
     at: usize,
+    /// How many choices are open whose outcome only a later token tells.
+    /// Elasticsearch then has no single token it could name as missing.
+    undecided: u32,
     /// How deep the parser is in its own recursion, and the most it has been.
     level: u32,
     deepest: u32,
@@ -118,15 +122,33 @@ impl<'a> Parser<'a> {
         if self.take(punct) { Ok(()) } else { self.unexpected(&format!("'{punct}'")) }
     }
 
+    /// The error for a token that does not fit. `expected` is empty if
+    /// several things could stand in its place.
     fn unexpected<T>(&self, expected: &str) -> Compiled<T> {
-        let (message, inner) = if *self.kind(0) == Tok::Eof {
+        let ends = *self.kind(0) == Tok::Eof;
+        let (message, inner) = if self.undecided == 0 && !expected.is_empty() {
+            let token = if ends { "<EOF>" } else { self.text(0) };
+            (format!("unexpected token ['{token}'] was expecting one of [{expected}]."), None)
+        } else if ends {
             ("unexpected end of script.".to_string(), Some("no_viable_alt_exception"))
-        } else if expected.is_empty() {
-            (format!("invalid sequence of tokens near ['{}'].", self.text(0)), Some("no_viable_alt_exception"))
         } else {
-            (format!("unexpected token ['{}'] was expecting one of [{expected}].", self.text(0)), None)
+            (format!("invalid sequence of tokens near ['{}'].", self.text(0)), Some("no_viable_alt_exception"))
         };
         Err(Box::new(CompileError { class: ILLEGAL_ARGUMENT, message: Some(message), pos: Some(self.pos()), inner, inner_message: None }))
+    }
+
+    /// The same for a token further on.
+    fn stray<T>(&mut self, ahead: usize) -> Compiled<T> {
+        self.at = (self.at + ahead).min(self.tokens.len() - 1);
+        self.unexpected("")
+    }
+
+    /// Reads something while it is still open what it is.
+    fn open<T>(&mut self, read: impl FnOnce(&mut Self) -> Compiled<T>) -> Compiled<T> {
+        self.undecided += 1;
+        let result = read(self);
+        self.undecided -= 1;
+        result
     }
 
     fn name(&mut self) -> Compiled<String> {
@@ -182,8 +204,14 @@ impl<'a> Parser<'a> {
         Some(len)
     }
 
+    /// Whether the type at `ahead` can be nothing but a type.
+    fn is_plain_type(&self, ahead: usize, len: usize) -> bool {
+        let word = self.text(ahead);
+        PRIMITIVES.contains(&word) || word == "def" || self.is_at(ahead + len - 1, "]")
+    }
+
     fn type_name(&mut self) -> Compiled<TypeName> {
-        let Some(len) = self.type_len(0) else { return self.unexpected("TYPE") };
+        let Some(len) = self.type_len(0) else { return self.unexpected("") };
         let pos = self.pos();
         let mut name = String::new();
         let mut dims = 0u8;
@@ -205,11 +233,7 @@ impl<'a> Parser<'a> {
     // Functions and statements.
 
     fn at_function(&self) -> bool {
-        let Some(len) = self.type_len(0) else { return false };
-        if !self.is_name(len) || !self.is_at(len + 1, "(") {
-            return false;
-        }
-        matches!(self.closing(len + 1), Some(end) if self.is_at(end + 1, "{"))
+        matches!(self.type_len(0), Some(len) if self.is_name(len) && self.is_at(len + 1, "("))
     }
 
     /// Where the bracket that opens at `ahead` closes.
@@ -259,63 +283,139 @@ impl<'a> Parser<'a> {
     fn statements(&mut self, whole: bool) -> Compiled<Vec<Stmt>> {
         let mut list = Vec::new();
         loop {
-            if *self.kind(0) == Tok::Eof || (!whole && self.is("}")) {
-                return Ok(list);
-            }
-            if whole && matches!(self.kind(0), Tok::Punct("{" | "}" | ";")) {
-                return self.unexpected("<EOF>");
-            }
-            let (stmt, closed) = self.statement()?;
-            list.push(stmt);
-            if closed || self.take(";") {
+            if !whole {
+                match self.kind(0) {
+                    Tok::Punct("}") => return Ok(list),
+                    Tok::Eof => return self.unexpected(""),
+                    _ => {}
+                }
+                let stmt = if self.starts_block() { self.statement()? } else { self.open(Self::simple_in_block)? };
+                list.push(stmt);
                 continue;
             }
-            if *self.kind(0) != Tok::Eof && (whole || !self.is("}")) {
-                return self.unexpected("{<EOF>, ';'}");
+            if *self.kind(0) == Tok::Eof {
+                return Ok(list);
             }
+            if !self.starts_statement() {
+                return self.unexpected(if list.is_empty() { "" } else { "<EOF>" });
+            }
+            if let (true, Some(at)) = (list.is_empty(), self.stray_token(|p, at| p.is_at(at, "(") || *p.kind(at) == Tok::Eof)) {
+                return self.stray(at);
+            }
+            let stmt = self.statement()?;
+            list.push(stmt);
         }
     }
 
-    /// A statement, and whether it is complete without a semicolon.
-    fn statement(&mut self) -> Compiled<(Stmt, bool)> {
+    /// A statement without a block of its own, up to its semicolon. The last
+    /// one in a block may go without.
+    fn simple_in_block(&mut self) -> Compiled<Stmt> {
+        let stmt = self.plain_statement()?;
+        if !self.take(";") && !self.is("}") {
+            return self.unexpected("");
+        }
+        Ok(stmt)
+    }
+
+    /// Whether the next statement ends with a block, or like one.
+    fn starts_block(&self) -> bool {
+        *self.kind(0) == Tok::Word && matches!(self.text(0), "if" | "while" | "for" | "try" | "do")
+    }
+
+    fn starts_statement(&self) -> bool {
+        self.starts_block()
+            || self.starts_expression()
+            || self.type_len(0).is_some()
+            || (*self.kind(0) == Tok::Word && matches!(self.text(0), "return" | "throw" | "break" | "continue"))
+    }
+
+    fn starts_expression(&self) -> bool {
+        match self.kind(0) {
+            Tok::Word => self.is_name(0) || matches!(self.text(0), "new" | "true" | "false" | "null"),
+            Tok::Punct(p) => matches!(*p, "(" | "[" | "!" | "~" | "+" | "-" | "++" | "--" | "$"),
+            Tok::Eof | Tok::Member => false,
+            _ => true,
+        }
+    }
+
+    /// At the start of what may be a declaration, an expression or something
+    /// `else`: the first token that fits none of them, if there is one.
+    fn stray_token(&self, other: impl Fn(&Self, usize) -> bool) -> Option<usize> {
+        let len = self.type_len(0)?;
+        if self.is_name(len) {
+            let next = len + 1;
+            let fits = matches!(self.kind(next), Tok::Punct("=" | "," | ";")) || other(self, next);
+            return (!fits).then_some(next);
+        }
+        if self.is_plain_type(0, len) {
+            return Some(if self.is_at(len, "[") { len + 1 } else { len });
+        }
+        let fits = match self.kind(len) {
+            Tok::Word => self.text(len) == "instanceof",
+            Tok::Punct(p) => {
+                !matches!(*p, "{" | "}" | ")" | "]" | ":" | "," | "->" | "::" | "!" | "~" | "$")
+            }
+            Tok::Eof => other(self, len),
+            _ => false,
+        };
+        (!fits).then_some(len)
+    }
+
+    /// A statement up to its end. Only at the end of the script the
+    /// semicolon may be missing.
+    fn statement(&mut self) -> Compiled<Stmt> {
+        if !self.starts_block() {
+            let stmt = self.plain_statement()?;
+            return self.end_statement().map(|()| stmt);
+        }
+        self.nested(|p| {
+            let pos = p.pos();
+            let kind = match p.text(0) {
+                "if" => p.if_statement()?,
+                "while" => p.while_statement()?,
+                "for" => p.for_statement()?,
+                "try" => p.try_statement()?,
+                _ => p.do_statement()?,
+            };
+            Ok(Stmt { kind, pos })
+        })
+    }
+
+    fn end_statement(&mut self) -> Compiled<()> {
+        if self.take(";") || *self.kind(0) == Tok::Eof { Ok(()) } else { self.unexpected("{<EOF>, ';'}") }
+    }
+
+    fn plain_statement(&mut self) -> Compiled<Stmt> {
         self.nested(|p| {
             let pos = p.pos();
             let word = if *p.kind(0) == Tok::Word { p.text(0) } else { "" };
-            let (kind, closed) = match word {
-                "if" => (p.if_statement()?, true),
-                "while" => (p.while_statement()?, true),
-                "for" => (p.for_statement()?, true),
-                "try" => (p.try_statement()?, true),
-                "do" => (p.do_statement()?, false),
-                "return" => {
-                    p.advance();
-                    let done = matches!(p.kind(0), Tok::Eof | Tok::Punct(";" | "}"));
-                    (StmtKind::Return(if done { None } else { Some(p.expression()?) }), false)
-                }
-                "throw" => {
-                    p.advance();
-                    (StmtKind::Throw(p.expression()?), false)
-                }
-                "break" => {
-                    p.advance();
-                    (StmtKind::Break, false)
-                }
-                "continue" => {
-                    p.advance();
-                    (StmtKind::Continue, false)
-                }
-                _ => (p.simple()?, false),
+            if matches!(word, "return" | "throw" | "break" | "continue") {
+                p.advance();
+            }
+            let kind = match word {
+                "return" => StmtKind::Return(p.expression_if_any()?),
+                "throw" => StmtKind::Throw(p.expression()?),
+                "break" => StmtKind::Break,
+                "continue" => StmtKind::Continue,
+                _ => p.simple()?,
             };
-            Ok((Stmt { kind, pos }, closed))
+            Ok(Stmt { kind, pos })
         })
+    }
+
+    fn expression_if_any(&mut self) -> Compiled<Option<Expr>> {
+        if self.starts_expression() { self.expression().map(Some) } else { Ok(None) }
     }
 
     /// A declaration or an expression, as also allowed in the head of a `for`.
     fn simple(&mut self) -> Compiled<StmtKind> {
-        if !matches!(self.type_len(0), Some(len) if self.is_name(len)) {
+        if !matches!(self.type_len(0), Some(len) if self.is_name(len) || self.is_plain_type(0, len)) {
             return Ok(StmtKind::Expr(self.expression()?));
         }
         let ty = self.type_name()?;
+        if self.take("[") {
+            return self.unexpected("']'");
+        }
         let mut vars = Vec::new();
         loop {
             let pos = self.pos();
@@ -333,11 +433,7 @@ impl<'a> Parser<'a> {
         if self.is("{") {
             return self.block();
         }
-        let (stmt, closed) = self.statement()?;
-        if !closed && !self.take(";") && *self.kind(0) != Tok::Eof {
-            return self.unexpected("{<EOF>, ';'}");
-        }
-        Ok(vec![stmt])
+        Ok(vec![self.statement()?])
     }
 
     fn loop_body(&mut self) -> Compiled<Option<Vec<Stmt>>> {
@@ -371,12 +467,16 @@ impl<'a> Parser<'a> {
         if !self.take_word("while") {
             return self.unexpected("'while'");
         }
-        Ok(StmtKind::While { cond: self.condition()?, body, body_first: true })
+        let cond = self.condition()?;
+        self.end_statement()?;
+        Ok(StmtKind::While { cond, body, body_first: true })
     }
 
     fn for_statement(&mut self) -> Compiled<StmtKind> {
         self.advance();
-        self.expect("(")?;
+        if !self.take("(") {
+            return self.unexpected("");
+        }
         if self.is_name(0) && *self.kind(1) == Tok::Word && self.text(1) == "in" {
             let ty = TypeName { name: "def".into(), dims: 0, pos: self.pos() };
             let name = self.name()?;
@@ -389,16 +489,15 @@ impl<'a> Parser<'a> {
             self.advance();
             return self.for_each(ty, name);
         }
-        let pos = self.pos();
-        let init =
-            if self.is(";") { None } else { Some(Box::new(Stmt { kind: self.simple()?, pos })) };
-        self.expect(";")?;
-        let cond = if self.is(";") { None } else { Some(self.expression()?) };
-        self.expect(";")?;
-        let after = if self.is(")") { None } else { Some(self.expression()?) };
-        if init.is_some() && after.is_none() && self.is(",") {
-            return self.unexpected("')'");
+        if let Some(at) = self.stray_token(|_, _| false) {
+            return self.stray(at);
         }
+        let pos = self.pos();
+        let init = if self.is(";") { None } else { Some(Box::new(Stmt { kind: self.simple()?, pos })) };
+        self.expect(";")?;
+        let cond = self.expression_if_any()?;
+        self.expect(";")?;
+        let after = self.expression_if_any()?;
         self.expect(")")?;
         Ok(StmtKind::For { init, cond, after, body: self.loop_body()? })
     }
@@ -437,7 +536,7 @@ impl<'a> Parser<'a> {
     fn assignment(&mut self) -> Compiled<Built> {
         self.nested(|p| {
             let pos = p.pos();
-            let left = p.binary(1)?;
+            let left = p.open(|p| p.binary(1))?;
             if p.take("?") {
                 let then = p.assignment()?;
                 p.expect(":")?;
@@ -589,7 +688,6 @@ impl<'a> Parser<'a> {
             let mut value = self.nested(Self::postfix)?;
             if let ExprKind::Int { negative, .. } | ExprKind::Decimal { negative, .. } = &mut value.expr.kind {
                 *negative = true;
-                value.expr.pos = pos;
                 return Ok(value);
             }
             return self.build(ExprKind::Unary(op, Box::new(value.expr)), pos, value.height);
@@ -649,7 +747,7 @@ impl<'a> Parser<'a> {
                     let safe = *dot == "?.";
                     self.advance();
                     if *self.kind(0) != Tok::Member {
-                        return self.unexpected("DOTID");
+                        return self.unexpected("");
                     }
                     let name = self.text(0).to_string();
                     self.advance();
@@ -685,6 +783,9 @@ impl<'a> Parser<'a> {
         let kind = match self.kind(0).clone() {
             Tok::Punct("(") => {
                 self.advance();
+                if let Some(len) = self.type_len(0).filter(|len| self.is_plain_type(0, *len)) {
+                    return self.stray(if self.is_at(len, "[") { len + 1 } else { len });
+                }
                 let inner = self.assignment()?;
                 self.expect(")")?;
                 return Ok(inner);
@@ -735,9 +836,8 @@ impl<'a> Parser<'a> {
         if self.take("]") {
             return self.build(ExprKind::List(Vec::new()), pos, 0);
         }
-        if self.is(":") && self.is_at(1, "]") {
-            self.advance();
-            self.advance();
+        if self.take(":") {
+            self.expect("]")?;
             return self.build(ExprKind::Map(Vec::new()), pos, 0);
         }
         let first = self.assignment()?;
@@ -773,7 +873,8 @@ impl<'a> Parser<'a> {
         let mut ty = self.type_name()?;
         if ty.dims > 0 {
             if ty.dims > 1 {
-                return self.unexpected("'{'");
+                self.at -= 2 * (ty.dims as usize - 1);
+                return self.unexpected("");
             }
             self.expect("{")?;
             let mut items = Vec::new();
@@ -834,6 +935,9 @@ impl<'a> Parser<'a> {
         }
         let pos = self.pos();
         let this = self.is_word("this");
+        if this && !self.is_at(1, "::") {
+            return self.stray(1);
+        }
         if let Some(len) = if this { Some(1) } else { self.type_len(0) } {
             if self.is_at(len, "::") {
                 let on = match this {
@@ -851,11 +955,21 @@ impl<'a> Parser<'a> {
         self.assignment()
     }
 
+    /// Whether an argument can only be a function. One that lacks its arrow
+    /// is one, too.
     fn at_lambda(&self) -> bool {
-        if self.is_name(0) && self.is_at(1, "->") {
-            return true;
+        let typed = |at: usize| matches!(self.type_len(at), Some(len) if self.is_name(at + len));
+        if !self.is("(") {
+            return typed(0) || (self.is_name(0) && self.is_at(1, "->"));
         }
-        self.is("(") && matches!(self.closing(0), Some(end) if self.is_at(end + 1, "->"))
+        let closes = |at: usize| self.is_at(at, ")") && self.is_at(at + 1, "->");
+        self.is_at(1, ")") || typed(1) || (self.is_name(1) && (self.is_at(2, ",") || closes(2)))
+    }
+
+    fn lambda_param(&mut self) -> Compiled<(Option<TypeName>, String)> {
+        let typed = matches!(self.type_len(0), Some(len) if self.is_name(len) || self.is_plain_type(0, len));
+        let ty = if typed { Some(self.type_name()?) } else { None };
+        Ok((ty, self.name()?))
     }
 
     fn lambda(&mut self) -> Compiled<Built> {
@@ -866,13 +980,11 @@ impl<'a> Parser<'a> {
                 if !params.is_empty() {
                     self.expect(",")?;
                 }
-                let typed = matches!(self.type_len(0), Some(len) if self.is_name(len));
-                let ty = if typed { Some(self.type_name()?) } else { None };
-                params.push((ty, self.name()?));
+                params.push(self.lambda_param()?);
             }
             self.advance();
         } else {
-            params.push((None, self.name()?));
+            params.push(self.lambda_param()?);
         }
         self.expect("->")?;
         // Its height is that of everything inside, statements included.

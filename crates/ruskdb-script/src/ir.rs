@@ -78,6 +78,8 @@ pub(crate) enum Op {
     SetGlobal(Global, Box<Node>),
     /// `params.name`, looked up when the environment was made.
     Param(u32),
+    /// `params._source` of the current document.
+    Source,
 
     Math(BinOp, Num, Two),
     MathDef(BinOp, Two),
@@ -125,7 +127,7 @@ pub(crate) enum Op {
     /// A method found at compile time. The receiver is the first argument.
     Call(&'static Method, Box<[Node]>),
     /// A function whose first arguments are looked at once and for all.
-    Bound { method: &'static Method, fixed: Box<[Node]>, args: Box<[Node]>, site: u32 },
+    Bound { method: &'static Method, fixed: Box<[Node]>, made_at: u32, args: Box<[Node]>, site: u32 },
     /// `new` for exceptions, which remember where they were made.
     Exception(ClassId, Box<[Node]>),
     /// `Integer.MAX_VALUE` and the like.
@@ -205,8 +207,9 @@ pub(crate) struct Program {
     pub strings: Vec<Box<str>>,
     /// Regular expressions and the like.
     pub ready: Vec<crate::ready::Ready>,
-    /// Fields named by constants, which are looked up once.
-    pub fields: Vec<Box<str>>,
+    /// Fields named by constants, which are looked up once, and where the
+    /// source first names them.
+    pub fields: Vec<(Box<str>, u32)>,
     /// Parameters named by constants, if that is all the script reads of them.
     pub params: Vec<Box<str>>,
     /// Places where a method is looked up at run time.
@@ -214,6 +217,8 @@ pub(crate) struct Program {
     /// Where statements begin.
     pub statements: Vec<u32>,
     pub uses: Uses,
+    /// Whether `_source` has to be put into `params` before a run.
+    pub puts_source: bool,
 }
 
 /// What a script asks the host for.

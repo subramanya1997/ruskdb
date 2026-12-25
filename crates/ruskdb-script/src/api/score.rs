@@ -43,6 +43,8 @@ pub(super) fn install(b: &mut Builder) {
 /// The vector of a script and that of a document, equally long.
 pub(crate) struct Vectors<'a> {
     pub query: &'a [f32],
+    /// The magnitude of the query.
+    pub length: f32,
     pub own: &'a [f32],
     /// Bytes are added up exactly, not in single precision.
     pub bytes: bool,
@@ -65,13 +67,23 @@ fn sum(a: &[f32], b: &[f32], add: impl Fn(f32, f32) -> f32) -> f32 {
     lanes.iter().sum::<f32>() + rest
 }
 
-/// The same for bytes, whose sums stay exact.
+/// The same in double precision, so that sums of bytes stay exact.
+#[inline(always)]
 fn exact(a: &[f32], b: &[f32], add: impl Fn(f64, f64) -> f64) -> f64 {
-    a.iter().zip(b).map(|(x, y)| add(*x as f64, *y as f64)).sum()
+    const LANES: usize = 8;
+    let mut lanes = [0f64; LANES];
+    let (a, b) = (a.chunks_exact(LANES), b.chunks_exact(LANES));
+    let rest: f64 = a.remainder().iter().zip(b.remainder()).map(|(x, y)| add(*x as f64, *y as f64)).sum();
+    for (a, b) in a.zip(b) {
+        for lane in 0..LANES {
+            lanes[lane] += add(a[lane] as f64, b[lane] as f64);
+        }
+    }
+    lanes.iter().sum::<f64>() + rest
 }
 
 pub(crate) fn magnitude(vector: &[f32]) -> f64 {
-    sum(vector, vector, |x, y| x * y).sqrt() as f64
+    exact(vector, vector, |x, y| x * y).sqrt() as f32 as f64
 }
 
 pub(crate) fn dot(v: Vectors) -> Result<f64> {
@@ -79,12 +91,11 @@ pub(crate) fn dot(v: Vectors) -> Result<f64> {
 }
 
 pub(crate) fn cosine(v: Vectors) -> Result<f64> {
-    let (query, own) = (magnitude(v.query), magnitude(v.own));
-    if v.bytes {
-        return Ok(dot(v)? / (query * own));
+    let (query, own) = (v.length, magnitude(v.own) as f32);
+    if v.bytes && v.query.iter().all(|x| *x as i8 as f32 == *x) {
+        return Ok(dot(v)? / (query * own) as f64);
     }
-    let query = query as f32;
-    Ok(sum(v.query, v.own, |x, y| x / query * y) as f64 / own)
+    Ok(sum(v.query, v.own, |x, y| x / query * y) as f64 / own as f64)
 }
 
 pub(crate) fn l1(v: Vectors) -> Result<f64> {
@@ -138,7 +149,7 @@ pub(crate) fn query(value: &Value, dims: Option<usize>, bytes: bool) -> Result<V
             let kind = if bytes { "byte" } else { "float" };
             return Err(illegal_argument(format!(
                 "Unsupported input object for {kind} vectors: {}",
-                other.class_name()
+                other.java_class()
             )));
         }
     };
@@ -168,6 +179,8 @@ fn from_hex(text: &str) -> Result<Vec<f32>> {
 
 struct Compared {
     query: Vec<f32>,
+    /// The length of the query, by which cosines are divided.
+    length: f32,
     name: Box<str>,
     compare: Compare,
 }
@@ -194,7 +207,7 @@ fn compared(vm: &mut Vm, a: &[Value], compare: Compare) -> Result<Rc<dyn Bound>>
     // How long the vectors are is known from the first document with one.
     let dims = field.with_vector(<[f32]>::len).ok();
     let query = query(&a[0], dims, field.kind == Some(FieldKind::ByteVector))?;
-    Ok(Rc::new(Compared { query, name: name.into(), compare }))
+    Ok(Rc::new(Compared { length: magnitude(&query) as f32, query, name: name.into(), compare }))
 }
 
 pub(super) fn no_name() -> crate::error::Thrown {
@@ -210,7 +223,7 @@ impl Bound for Compared {
             if own.len() != self.query.len() {
                 return Err(wrong_length(self.query.len(), own.len()));
             }
-            (self.compare)(Vectors { query: &self.query, own, bytes })
+            (self.compare)(Vectors { query: &self.query, length: self.length, own, bytes })
         })?
     }
 }
@@ -357,6 +370,12 @@ fn date(a: &[Value], curve: Curve) -> Result<Rc<dyn Bound>> {
     let Ok(text) = a[0].as_str() else {
         return Err(null_pointer("Cannot invoke \"String.startsWith(String)\" because \"text\" is null"));
     };
+    if text.starts_with("now") {
+        let cause = null_pointer(
+            "Cannot invoke \"java.util.function.LongSupplier.getAsLong()\" because \"now\" is null",
+        );
+        return Err(throw(types::ES_PARSE, "could not read the current timestamp").because(&cause));
+    }
     let origin = crate::docs::default_date(text).map_err(|why| {
         let cause = illegal_argument(why.clone()).because(&throw(
             types::DATE_TIME_PARSE,
@@ -473,7 +492,8 @@ mod tests {
 
     #[test]
     fn vectors() {
-        let v = |bytes| Vectors { query: &[1.0, 2.0, 3.0], own: &[1.0, -2.0, 3.0], bytes };
+        let length = 14f32.sqrt();
+        let v = |bytes| Vectors { query: &[1.0, 2.0, 3.0], length, own: &[1.0, -2.0, 3.0], bytes };
         assert_eq!(dot(v(false)).unwrap(), 6.0);
         assert_eq!(l1(v(true)).unwrap(), 4.0);
         assert_eq!(l2(v(false)).unwrap(), 4.0);

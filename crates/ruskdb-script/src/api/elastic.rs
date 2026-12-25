@@ -64,7 +64,8 @@ fn install_vector(b: &mut Builder) {
                     )));
                 }
                 let query = score::query(&a[1], Some(own.numbers.len()), own.bytes)?;
-                $run(Vectors { query: &query, own: &own.numbers, bytes: own.bytes }).map(Value::Double)
+                let length = score::magnitude(&query) as f32;
+                $run(Vectors { query: &query, length, own: &own.numbers, bytes: own.bytes }).map(Value::Double)
             }))*
         };
     }

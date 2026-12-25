@@ -828,7 +828,7 @@ fn install_painless(b: &mut Builder) {
         .fixed("def load(String)", |_, a| json::load(a[0].as_str()?, false));
     b.class(types::DEBUG).fixed("void explain(Object)", |_, a| {
         let known = a[0].runtime_type().is_none_or(Ty::is_nameable);
-        let java_class = (!a[0].is_null()).then(|| a[0].class_name());
+        let java_class = (!a[0].is_null()).then(|| a[0].java_class());
         let painless_class = java_class.clone().filter(|_| known);
         let mut thrown = throw_bare(types::PAINLESS_EXPLAIN);
         thrown.explained = Some(Explained { painless_class, java_class, text: a[0].to_text()? });

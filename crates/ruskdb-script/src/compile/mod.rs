@@ -61,7 +61,7 @@ struct Compiler<'a> {
 struct Parts {
     strings: Vec<Box<str>>,
     ready: Vec<crate::ready::Ready>,
-    fields: Vec<Box<str>>,
+    fields: Vec<(Box<str>, u32)>,
     params: Vec<Box<str>>,
     sites: u32,
     statements: Vec<u32>,
@@ -93,7 +93,21 @@ pub(crate) fn compile(source: &Source, context: Context) -> Compiled<Program> {
     statements.sort_unstable();
     statements.dedup();
     let functions = compiler.functions.into_iter().flatten().collect();
-    Ok(Program { context, formula: None, main, functions, strings, ready, fields, params, sites, statements, uses })
+    let puts_source = uses.source && !compiler.params_by_name;
+    Ok(Program {
+        context,
+        formula: None,
+        main,
+        functions,
+        strings,
+        ready,
+        fields,
+        params,
+        sites,
+        statements,
+        uses,
+        puts_source,
+    })
 }
 
 /// `params` may then be looked up once instead of for every document.
@@ -108,11 +122,18 @@ impl<'a> Compiler<'a> {
     fn declare_functions(&mut self) -> Compiled<()> {
         for function in &self.source.functions {
             let key = (function.name.as_str(), function.params.len());
-            let mut params = Vec::new();
-            for (ty, name) in &function.params {
-                params.push(self.declared_type(ty, function.pos, name)?);
-            }
-            let returns = self.declared_type(&function.returns, function.pos, &function.name)?;
+            let known = |name: &ast::TypeName, role: &str| match Ty::named(&name.name, name.dims) {
+                Some(ty) => Ok(ty),
+                None => {
+                    let message = format!(
+                        "invalid function definition: {role} type [{}] not found for function [{}/{}]",
+                        name.name, key.0, key.1
+                    );
+                    compile_error(ILLEGAL_ARGUMENT, function.pos, message)
+                }
+            };
+            let returns = known(&function.returns, "return")?;
+            let params = function.params.iter().map(|(ty, _)| known(ty, "parameter")).collect::<Compiled<_>>()?;
             let index = self.functions.len() as u32;
             if self.own.insert(key, Declared { index, params, returns }).is_some() {
                 let message =
@@ -122,16 +143,6 @@ impl<'a> Compiler<'a> {
             self.functions.push(None);
         }
         Ok(())
-    }
-
-    fn declared_type(&self, name: &ast::TypeName, pos: u32, of: &str) -> Compiled<Ty> {
-        match Ty::named(&name.name, name.dims) {
-            Some(ty) => Ok(ty),
-            None => {
-                let message = format!("invalid function definition: cannot resolve type [{}] for [{of}]", name.name);
-                compile_error(ILLEGAL_ARGUMENT, pos, message)
-            }
-        }
     }
 
     fn own_function(&mut self, function: &'a ast::Function) -> Compiled<Function> {
@@ -261,7 +272,10 @@ impl<'a> Compiler<'a> {
             Global::Doc => self.program.uses.doc = true,
             Global::TermStats => self.program.uses.term_stats = true,
             // Its `_source` may be asked for in ways that cannot be seen here.
-            Global::Params => self.program.uses.source |= !self.params_by_name,
+            Global::Params => {
+                self.program.uses.source |=
+                    !self.params_by_name && self.source.names_source && self.context.reads_documents();
+            }
             _ => {}
         }
         Op::Global(global)

@@ -65,7 +65,7 @@ impl Lexer<'_> {
 
     /// `seen` is how much of the source the lexer had to look at to give up.
     fn unexpected<T>(&self, seen: usize, hint: &str) -> Compiled<T> {
-        let text = &self.rest()[..seen];
+        let text = self.rest()[..seen].replace('\n', "\\n").replace('\r', "\\r").replace('\t', "\\t");
         Err(Box::new(CompileError {
             class: ILLEGAL_ARGUMENT,
             message: Some(format!("unexpected character [{text}].{hint}")),
@@ -208,7 +208,7 @@ impl Lexer<'_> {
     fn regex_allowed(&self) -> bool {
         let Some(token) = self.tokens.last() else { return true };
         match &token.kind {
-            Tok::Punct(p) => !matches!(*p, ")" | "]" | "}"),
+            Tok::Punct(p) => !matches!(*p, ")" | "]"),
             Tok::Word => KEYWORDS.contains(&&self.source[token.start as usize..token.end as usize]),
             Tok::Str(_) | Tok::Regex { .. } => true,
             _ => false,

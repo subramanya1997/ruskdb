@@ -49,6 +49,7 @@ mod context;
 mod ctx;
 mod cycles;
 mod dissect;
+mod distance;
 mod docs;
 mod elastic;
 mod env;

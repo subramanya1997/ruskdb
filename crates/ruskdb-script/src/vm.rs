@@ -79,6 +79,12 @@ impl<'h> Vm<'h> {
                 _ => Value::Double(value),
             });
         }
+        if program.puts_source {
+            let source = self.docs.source()?;
+            if let Value::Map(params) = &self.globals.params {
+                params.put_str("_source", source);
+            }
+        }
         self.invoke(&program.main, &[])
     }
 
@@ -364,6 +370,7 @@ impl<'h> Vm<'h> {
             Op::DocValue(field) => self.docs.value(*field)?,
             Op::DocSize(field) => Value::Int(self.docs.size(*field)? as i32),
             Op::Param(at) => self.globals.constants[*at as usize].clone(),
+            Op::Source => self.docs.source()?,
             Op::Call(method, args) => return self.call_method(method, args),
             Op::CallDef { name, args, site } => return self.call_dynamic(name, args, *site),
             Op::GetDef { name, on, site } => {
@@ -482,10 +489,10 @@ impl<'h> Vm<'h> {
             Op::MethodRef { class, name, interface } => {
                 Value::obj(Lambda::method(*class, name.clone(), *interface))
             }
-            Op::Bound { method, fixed, args, site } => {
+            Op::Bound { method, fixed, made_at, args, site } => {
                 let bound = match &self.bound[*site as usize] {
                     Some(bound) => bound.clone(),
-                    None => self.make_ready(method, fixed, *site)?,
+                    None => self.make_ready(method, fixed, *site).map_err(|thrown| thrown.at(*made_at))?,
                 };
                 let args = self.all(args)?;
                 Value::Double(bound.call(self, &args)?)

@@ -14,7 +14,7 @@ impl Compiler<'_> {
         let signed = if negative { format!("-{digits}") } else { digits.to_string() };
         if long {
             let Some(value) = read(digits, radix, negative, 64) else {
-                return invalid(pos, format!("Invalid long constant [{signed}]."));
+                return invalid(pos, format!("Invalid long constant [{signed}L]."));
             };
             return Ok(self.typed(Op::Prim(Prim::Long(value)), ty::LONG, pos));
         }
@@ -60,16 +60,12 @@ impl Compiler<'_> {
     }
 }
 
-/// Reads digits as Java does: hexadecimal and octal numbers may use the sign bit.
+/// Unlike in Java, hexadecimal and octal numbers may not use the sign bit.
 fn read(digits: &str, radix: u32, negative: bool, bits: u32) -> Option<i64> {
     let value = i128::from_str_radix(digits, radix).ok()?;
     let value = if negative { -value } else { value };
     let half = 1i128 << (bits - 1);
-    if (-half..half).contains(&value) {
-        return Some(value as i64);
-    }
-    let wraps = radix != 10 && (0..half * 2).contains(&value);
-    wraps.then(|| (value - half * 2) as i64)
+    (-half..half).contains(&value).then_some(value as i64)
 }
 
 pub(super) fn zero_like(ty: Ty, value: i32) -> Prim {

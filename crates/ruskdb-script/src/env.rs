@@ -153,7 +153,7 @@ impl Script {
 
     /// The fields it names by constants.
     pub fn fields(&self) -> impl Iterator<Item = &str> {
-        self.inner.program.fields.iter().map(|field| &**field)
+        self.inner.program.fields.iter().map(|(name, _)| &**name)
     }
 
     /// Something to run the script in, with its parameters: a JSON object or
@@ -271,6 +271,11 @@ impl<'h> Env<'h> {
 
     pub fn script(&self) -> &Script {
         &self.script
+    }
+
+    /// Names the runtime field the script is for, for its errors.
+    pub fn name_field(&mut self, name: &str) {
+        self.vm.globals.field = name.into();
     }
 
     // What the script sees.
@@ -428,7 +433,8 @@ impl<'h> Env<'h> {
         })
     }
 
-    /// Runs the script of a runtime field and collects what it emits.
+    /// Runs the script of a runtime field and collects what it emits. Numbers
+    /// and strings are in the order they came in, not yet sorted.
     pub fn run_field(&mut self, out: &mut Values) -> Result<(), ScriptError> {
         out.clear();
         self.guarded(|vm| {

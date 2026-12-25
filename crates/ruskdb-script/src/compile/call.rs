@@ -36,16 +36,19 @@ impl<'a> Compiler<'a> {
         };
         self.program.uses.doc |= method.class == types::DOC_FUNCTIONS;
         self.mark(pos);
-        let mut nodes = self.arguments(args, &method.params)?.into_vec();
-        if method.class == types::GROK_FUNCTIONS {
-            return self.extractor(name, &nodes, pos);
-        }
         let Code::Bound { fixed, .. } = method.code else {
-            return Ok(self.typed(Op::Call(method, nodes.into()), method.returns, pos));
+            let nodes = self.arguments(args, &method.params)?;
+            if method.class == types::GROK_FUNCTIONS {
+                return self.extractor(name, &nodes, pos);
+            }
+            return Ok(self.typed(Op::Call(method, nodes), method.returns, pos));
         };
-        let rest = nodes.split_off(fixed);
+        // The first arguments are done with before the others are looked at.
+        let first = self.arguments(&args[..fixed], &method.params)?;
+        let made_at = self.line;
+        let rest = self.arguments(&args[fixed..], &method.params[fixed..])?;
         let site = self.site();
-        let op = Op::Bound { method, fixed: nodes.into(), args: rest.into(), site };
+        let op = Op::Bound { method, fixed: first, made_at, args: rest, site };
         Ok(self.typed(op, method.returns, pos))
     }
 
@@ -187,6 +190,9 @@ impl<'a> Compiler<'a> {
                     format!("Incorrect number of parameters for [{}] in [{}]", method.name, ty::class(id));
                 return super::unplaced(types::ILLEGAL_ARGUMENT, Some(&message));
             }
+        }
+        if let Some((_, name)) = params.iter().find(|(_, name)| self.frame.find(name).is_some()) {
+            return invalid(pos, format!("variable [{name}] is already defined"));
         }
         let captured = self.captured(params, body);
         let mut types: Vec<Ty> = captured.iter().map(|(_, local)| local.ty).collect();

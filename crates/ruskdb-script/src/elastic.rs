@@ -4,6 +4,7 @@
 use std::net::IpAddr;
 use std::rc::Rc;
 
+use crate::distance::{EARTH_RADIUS, haversine};
 use crate::error::{Result, illegal_argument};
 use crate::text::{Out, java_double};
 use crate::types::{self, ClassId};
@@ -34,27 +35,17 @@ impl Object for GeoPoint {
     }
 }
 
-/// The mean radius of the earth in metres, as Elasticsearch has it.
-const EARTH_RADIUS: f64 = 6_371_008.771_4;
-/// Metres of a degree on the surface.
-const METRES_PER_DEGREE: f64 = 2.0 * std::f64::consts::PI * EARTH_RADIUS / 360.0;
-
 impl GeoPoint {
-    /// Distance along the surface, by the haversine formula.
+    /// Distance along the surface.
     pub fn arc_distance(self, to: GeoPoint) -> f64 {
-        let (lat1, lat2) = (self.lat.to_radians(), to.lat.to_radians());
-        let lats = 1.0 - (lat1 - lat2).cos();
-        let lons = 1.0 - (self.lon - to.lon).to_radians().cos();
-        let h = lats + lat1.cos() * lat2.cos() * lons;
-        // The most accurate of the usual forms for both near and far points.
-        2.0 * EARTH_RADIUS * (h * 0.5).sqrt().min(1.0).asin()
+        haversine(self.lat, self.lon, to.lat, to.lon)
     }
 
     /// Distance as if the surface between the points was flat.
     pub fn plane_distance(self, to: GeoPoint) -> f64 {
-        let x = (to.lon - self.lon) * ((to.lat + self.lat) / 2.0).to_radians().cos();
-        let y = to.lat - self.lat;
-        (x * x + y * y).sqrt() * METRES_PER_DEGREE
+        let x = (to.lon - self.lon).to_radians() * ((to.lat + self.lat) / 2.0).to_radians().cos();
+        let y = (to.lat - self.lat).to_radians();
+        (x * x + y * y).sqrt() * EARTH_RADIUS
     }
 
     /// The corner of the cell a geohash names, as distances use it.

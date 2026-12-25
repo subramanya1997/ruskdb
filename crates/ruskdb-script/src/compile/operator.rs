@@ -111,6 +111,10 @@ impl<'a> Compiler<'a> {
             return Ok(Op::CompareDef(op, Box::new((a.node, b.node))));
         }
         let two = Box::new(self.convert_both(a, b, ty, How::Implicit)?);
+        if let (Op::Str(_), Op::Str(_), CmpOp::Same | CmpOp::NotSame) = (&two.0.op, &two.1.op, op) {
+            // Two constants are never the same object to Elasticsearch.
+            return Ok(Op::Prim(Prim::Bool(!wanted)));
+        }
         Ok(match (op, Num::of(ty)) {
             (_, Some(kind)) => Op::Compare(op, kind, two),
             (CmpOp::Same | CmpOp::NotSame, None) => Op::Same(wanted, two),

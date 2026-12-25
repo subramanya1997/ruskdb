@@ -5,7 +5,7 @@
 use crate::context::Context;
 use crate::docs::{DocField, FieldKind};
 use crate::elastic::GeoPoint;
-use crate::error::{CompileError, Compiled, Explained, Result, Thrown, illegal_argument, throw};
+use crate::error::{CompileError, Compiled, Explained, NOWHERE, Result, Thrown, illegal_argument, throw};
 use crate::ir::{Block, Function, Program, Uses};
 use crate::time::Field;
 use crate::time::Temporal;
@@ -437,11 +437,12 @@ pub(crate) fn compile(source: &str, context: Context) -> Compiled<Program> {
         functions: Vec::new(),
         strings: Vec::new(),
         ready: Vec::new(),
-        fields: reader.fields,
+        fields: reader.fields.into_iter().map(|name| (name, NOWHERE)).collect(),
         params: reader.params,
         sites: 0,
         statements: Vec::new(),
         uses: reader.uses,
+        puts_source: false,
     })
 }
 

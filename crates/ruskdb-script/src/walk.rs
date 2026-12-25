@@ -32,7 +32,7 @@ impl Walk {
         match collection {
             Value::List(list) => Ok(Walk::List { list: list.clone(), at: 0, changes: list.changes(), last: None }),
             Value::Map(map) if map.set => Ok(Walk::map(map, Part::Key)),
-            Value::Null => Err(null_pointer("Cannot iterate over [null]")),
+            Value::Null => Err(null_pointer("cannot access method/field [iterator] from a null def reference")),
             Value::Obj(_) => match crate::api::parts(vm, collection)? {
                 Some(walk) => Ok(walk),
                 None => Err(not_iterable(collection)),

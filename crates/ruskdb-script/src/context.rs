@@ -241,6 +241,11 @@ impl Context {
         }
     }
 
+    /// Whether `params` also gives the `_source` of the current document.
+    pub(crate) fn reads_documents(self) -> bool {
+        self.variables().iter().any(|v| v.global == Global::Doc)
+    }
+
     /// Classes whose static methods the script can call by their bare names.
     pub(crate) fn functions(self) -> &'static [ClassId] {
         use Context::*;

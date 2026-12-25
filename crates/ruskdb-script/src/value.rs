@@ -506,6 +506,14 @@ impl Value {
         }
     }
 
+    /// The name of the class as Java writes it, `[I` for an array of `int`.
+    pub fn java_class(&self) -> String {
+        match self.runtime_type() {
+            Some(t) if t.dims > 0 => t.binary_name(),
+            _ => self.class_name(),
+        }
+    }
+
     /// The type name with primitives named as such, as cast messages do.
     pub fn plain_name(&self) -> String {
         match self.runtime_type() {
