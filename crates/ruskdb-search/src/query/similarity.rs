@@ -14,7 +14,7 @@ use tantivy::columnar::column_index::MultiValueIndex;
 use tantivy::fieldnorm::FieldNormReader;
 use tantivy::index::SegmentId;
 use tantivy::query::{Bm25StatisticsProvider, EnableScoring, Explanation, Query, Weight};
-use tantivy::schema::Field;
+use tantivy::schema::{Field, FieldType};
 use tantivy::{Score, Searcher, SegmentReader, Term};
 
 const K1: Score = 1.2;
@@ -52,9 +52,12 @@ impl<'a> FieldStats<'a> {
                 docs => docs,
             }),
         };
-        let tokens = match docs {
-            // Numbers count each document once.
-            Some(docs) if !entry.field_type().is_str() => docs,
+        let tokens = match (docs, entry.field_type()) {
+            (Some(_), FieldType::Bool(_)) => {
+                let holding = |value| inner.doc_freq(&Term::from_field_bool(field, value));
+                holding(false)? + holding(true)?
+            }
+            (Some(docs), kind) if !kind.is_str() => docs,
             _ => inner.total_num_tokens(field)?,
         };
         let docs = match docs {

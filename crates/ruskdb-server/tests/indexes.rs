@@ -549,7 +549,7 @@ async fn aggregations_follow_a_changed_analyzer() {
     let filter = json!({ "type": "synonym", "synonyms": ["fox, vixen"] });
     let analyzer = json!({ "tokenizer": "standard", "filter": ["lowercase", "foxes"] });
     let analysis = json!({ "filter": { "foxes": filter }, "analyzer": { "wide": analyzer } });
-    let mappings = json!({ "properties": { "t": { "type": "text" } } });
+    let mappings = json!({ "properties": { "t": { "type": "text", "analyzer": "standard" } } });
     api.ok("PUT", "/s", json!({ "settings": { "analysis": analysis }, "mappings": mappings })).await;
     api.ok("PUT", "/s/_doc/1?refresh=true", json!({ "t": "a fox" })).await;
     api.ok("PUT", "/s/_doc/2?refresh=true", json!({ "t": "a vixen" })).await;

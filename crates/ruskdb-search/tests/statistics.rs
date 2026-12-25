@@ -459,3 +459,60 @@ async fn empty_texts_do_not_count() {
     let there = json!({ "query": { "exists": { "field": "title" } }, "size": 0 });
     assert_eq!(found(&cluster.search("parts", there).await.unwrap()).1, 7);
 }
+
+/// A keyword with several values makes the field longer on average, a value
+/// given twice does not. The scores are those of Elasticsearch 9.6.
+#[tokio::test(flavor = "multi_thread")]
+async fn keywords_count_each_value_once() {
+    let field = |kind: &str, more: Value| {
+        let mut field = json!({ "type": kind });
+        field.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        field
+    };
+    let fields = json!({
+        "word": field("keyword", json!({})),
+        "keys": field("flattened", json!({})),
+        "bare": field("flattened", json!({ "doc_values": false })),
+        "text": field("text", json!({ "norms": false })),
+        "flag": field("boolean", json!({})),
+    });
+    let doc = |(id, words): (usize, &[&str])| {
+        let keys = json!({ "x": words, "y": "a" });
+        let flag = if words.contains(&"b") { json!([true, false, true]) } else { json!(true) };
+        json!({ "_id": id.to_string(), "word": words, "keys": keys, "bare": keys, "text": words.join(" "),
+                "flag": flag })
+    };
+    let words: [&[&str]; 5] = [&["a", "b", "c"], &["a"], &["a", "a", "a", "b"], &["d"], &["d", "e"]];
+    let mut docs: Vec<Value> = words.into_iter().enumerate().map(doc).collect();
+    docs.push(json!({ "_id": "5" }));
+    let cluster = TestCluster::new();
+    index(&cluster, "whole", &fields, &[&docs]).await;
+    let parts: Vec<&[Value]> = docs.chunks(2).collect();
+    index(&cluster, "parts", &fields, &parts).await;
+    let all = |score: f32| vec![("0", score), ("1", score), ("2", score), ("3", score), ("4", score)];
+    for (query, mut wanted) in [
+        (json!({ "term": { "word": "a" } }), vec![("0", 0.658774), ("1", 0.658774), ("2", 0.658774)]),
+        (json!({ "term": { "word": "d" } }), vec![("3", 1.070017), ("4", 1.070017)]),
+        (json!({ "term": { "keys.x": "a" } }), vec![("0", 0.731326), ("1", 0.731326), ("2", 0.731326)]),
+        (json!({ "term": { "keys": "a" } }), all(0.112004)),
+        (json!({ "term": { "bare.x": "a" } }), vec![("0", 0.731326), ("1", 0.731326), ("2", 0.731326)]),
+        (json!({ "term": { "bare": "d" } }), vec![("3", 1.126933), ("4", 1.126933)]),
+        (json!({ "match": { "text": "a" } }), vec![("0", 0.693815), ("1", 0.693815), ("2", 0.959097)]),
+        (json!({ "match": { "text": "d" } }), vec![("3", 1.126933), ("4", 1.126933)]),
+        (json!({ "term": { "flag": false } }), vec![("0", 0.99134), ("2", 0.99134)]),
+        (json!({ "term": { "flag": true } }), all(0.098528)),
+    ] {
+        wanted.sort_by(|a, b| a.0.cmp(b.0));
+        for index in ["whole", "parts"] {
+            let request = json!({ "query": query });
+            let mut hits = found(&cluster.search(index, request).await.unwrap()).0;
+            hits.sort_by(|a, b| a.0.cmp(&b.0));
+            let same = hits.len() == wanted.len()
+                && hits
+                    .iter()
+                    .zip(&wanted)
+                    .all(|(hit, wanted)| hit.0 == wanted.0 && (hit.1 - wanted.1).abs() < 1e-5);
+            assert!(same, "{index} {query}: {hits:?} and not {wanted:?}");
+        }
+    }
+}

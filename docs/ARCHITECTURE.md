@@ -476,10 +476,12 @@ mean the same. What a word is worth goes by how common it is in all splits
 that are searched, not in the one it was found in, and so does which words
 stand in for a mistyped one or for a prefix. A search by score therefore opens
 all its splits before it looks into the first. How documents are spread over
-splits, and when those are merged, makes no difference to scores. Two limits:
+splits, and when those are merged, makes no difference to scores. Good to know:
 
 - Splits that pruning by time leaves out do not count, so the same words are
   worth something else in a search of the last hour.
+- Documents whose text comes to no words do not count for how rare a word is,
+  nor for how long texts are.
 - Each index of a search counts by itself, as each shard does in
   Elasticsearch. With `search_type=dfs_query_then_fetch` all of them count
   together.
@@ -505,6 +507,10 @@ A field costs what its type needs and what its mapping asks for, no more: an
 index that uses none of the types below has the same fields and files as if
 they did not exist.
 
+- `date`: milliseconds in a column, so that any year from 1 to 9999 and beyond
+  has a place and a time has the precision Elasticsearch gives it.
+  `date_nanos` counts nanoseconds, which ends in 2262. Indexes made before
+  format 3 count nanoseconds in both, and are read as such.
 - `binary`: base64 text, read only if `doc_values` or `store` is asked for.
   With `doc_values` the bytes are a column, for `exists` and
   `docvalue_fields`. It cannot be searched, nor sorted by.

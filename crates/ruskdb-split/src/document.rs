@@ -390,7 +390,7 @@ impl DocMapper {
             keyed_bytes: 0,
         };
         if self.tree.exact
-            && let Some(name) = object.keys().find(|key| METADATA.contains(&key.as_str()))
+            && let Some(name) = object.keys().find(|key| METADATA.contains(&String::as_str(key)))
         {
             let reason = format!(
                 "Field [{name}] is a metadata field and cannot be added inside a document. Use the index API \
