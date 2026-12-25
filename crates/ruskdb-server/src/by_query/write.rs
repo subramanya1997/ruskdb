@@ -13,6 +13,7 @@ use super::request::{Copies, Kind};
 use super::response::{Failure, Tally};
 use super::run::{LARGE, Run};
 use crate::api::{describe, replicas};
+use crate::pipelines::{Arrived, End, Sent};
 use crate::streams::admit;
 
 /// What has become of a page.
@@ -64,9 +65,40 @@ impl Run {
         while hits.len() > 0 && written.failures.is_empty() {
             let changes = self.change(&mut hits).await?;
             written.tally.noops += changes.noops;
+            let changes = self.through_pipelines(changes, &mut written).await?;
             self.write_changes(changes, promptly, &mut written).await;
         }
         Ok(written)
+    }
+
+    /// Runs the pipelines that the request names, or that the indexes have.
+    async fn through_pipelines(&self, changes: Changes, written: &mut Written) -> Result<Changes> {
+        let request = &self.operation.request;
+        if request.kind == Kind::Delete {
+            return Ok(changes);
+        }
+        let mut sent = Vec::new();
+        for (name, docs) in changes.docs {
+            match self.node.own_pipelines(&name).await {
+                Ok(own) => sent.extend(docs.into_iter().map(|input| {
+                    let plan = own.plan(request.pipeline.as_deref(), &input);
+                    Sent { name: name.clone(), input, plan }
+                })),
+                Err(error) => {
+                    let ids = docs.into_iter().map(|doc| doc.id);
+                    written.fail_all(&name, ids, &error, request.options.proceed);
+                }
+            }
+        }
+        let mut docs: BTreeMap<String, Vec<DocInput>> = BTreeMap::new();
+        for Arrived { name, input, end, .. } in self.node.through_pipelines(sent).await? {
+            match end {
+                End::Write => docs.entry(name).or_default().push(input),
+                End::Drop => written.tally.noops += 1,
+                End::Fail(error) => written.fail_all(&name, [input.id], &error, request.options.proceed),
+            }
+        }
+        Ok(Changes { docs, noops: 0 })
     }
 
     async fn write_changes(&self, changes: Changes, promptly: bool, written: &mut Written) {

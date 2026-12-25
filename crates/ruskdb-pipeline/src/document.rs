@@ -135,6 +135,15 @@ impl Document {
         Ok(())
     }
 
+    /// Makes something else of the document itself.
+    pub fn rewrite(&mut self, change: impl FnOnce(Map) -> Map) -> Result<()> {
+        let source = change(std::mem::take(&mut self.source));
+        (self.size, self.changes) = (0, self.changes + 1);
+        let fits = source.values().try_for_each(|value| self.grow(value, 0));
+        self.source = source;
+        fits
+    }
+
     fn top(&self, path: &Path, key: &str) -> Option<&Value> {
         match path.ingest {
             true => self.ingest.get(key),
@@ -407,7 +416,7 @@ impl Document {
     }
 }
 
-fn merge_into(there: &mut Map, new: Map) {
+pub(crate) fn merge_into(there: &mut Map, new: Map) {
     for (key, value) in new {
         match (there.get_mut(&key), value) {
             (Some(Value::Map(there)), Value::Map(new)) => merge_into(there, new),

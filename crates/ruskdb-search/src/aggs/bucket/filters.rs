@@ -12,6 +12,7 @@ use crate::aggs::partial::{Group, Partial, join_groups};
 use crate::aggs::source::Binding;
 use crate::aggs::tree::{Agg, Aggregation, Bound, Level, Segment};
 use crate::aggs::value::Key;
+use crate::leaf::SplitStats;
 
 /// Filters one aggregation can have.
 const MAX_FILTERS: usize = 1024;
@@ -174,6 +175,10 @@ struct BoundFilters {
 }
 
 impl Bound for BoundFilters {
+    fn prepare(&self, split: &SplitStats) -> Result<()> {
+        self.queries.iter().try_for_each(|query| query.prepare(split))
+    }
+
     fn collector(&self, segment: &Segment<'_>, subs: Subs) -> Result<Box<dyn Collector>> {
         let count = self.queries.len();
         Ok(Box::new(FiltersCollector {

@@ -10,8 +10,10 @@ use ruskdb_common::{Error, FailedShard, Kind, Problem, Result, Routing};
 use ruskdb_split::SplitNumbers;
 use serde_json::{Value, json};
 
+use super::everywhere::Everywhere;
 use super::failures::{self, Stop};
 use super::gather::{Gathered, Outcome, max_of, place_of};
+use super::nearest::Sections;
 use super::{Moment, OpenSplit, Part, SearchService, join_err};
 use crate::aggs;
 use crate::fetch::{Fetcher, Opened};
@@ -62,6 +64,10 @@ impl SearchService {
             return self.search_in_turn(parts, request, moment).await;
         }
         let request = &*self.comparable(parts, request, moment)?;
+        let everywhere = Everywhere::new(parts, request, moment);
+        // A search within another goes by what that goes by.
+        let across = (request.scores_across && parts.len() > 1).then_some(&everywhere);
+        let moment = Moment { everywhere: moment.everywhere.or(across), ..moment };
         let (found, failures) = match self.gather_all(parts, request, aggs, moment).await? {
             All::Done(response) => return Ok(*response),
             All::Gathered(found, failures) => (found, failures),
@@ -81,9 +87,11 @@ impl SearchService {
         moment: Moment<'_>,
     ) -> Result<All> {
         let single = parts.len() == 1;
-        let numbered = parts.iter().enumerate();
-        let searches =
-            numbered.map(|(number, part)| self.gather((number, part), request, aggs, single, moment));
+        let nearest = self.sections(parts, request, moment).await?;
+        let numbered = parts.iter().enumerate().zip(nearest);
+        let searches = numbered.map(|(part, nearest)| async move {
+            self.gather(part, request, nearest?, aggs, single, moment).await
+        });
         let (mut found, mut failures) = (Vec::with_capacity(parts.len()), Vec::new());
         for (outcome, part) in futures::future::join_all(searches).await.into_iter().zip(parts) {
             if let Some(response) = sort_out(outcome, part, request, &mut found, &mut failures)? {
@@ -186,7 +194,8 @@ impl SearchService {
                 failures.extend(part.failure());
                 continue;
             }
-            let outcome = self.gather((number, part), request, None, false, moment).await;
+            let outcome =
+                self.gather((number, part), request, Sections::default(), None, false, moment).await;
             if let Some(response) = sort_out(outcome, part, request, &mut found, &mut failures)? {
                 return Ok(*response);
             }
@@ -536,6 +545,8 @@ fn in_order(request: &SearchRequest, moment: Moment<'_>) -> bool {
         && request.track_total == TrackTotal::No
         && request.aggs.is_none()
         && request.suggest.is_none()
+        // What sections find is found in all indexes together.
+        && request.knn.is_empty()
         && matches!(&request.sort[..], [key] if key.field == "_shard_doc" && !key.descending)
 }
 

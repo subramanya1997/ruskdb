@@ -72,15 +72,19 @@ pub struct StepName {
 #[derive(Debug, Default)]
 pub struct Stats {
     pub all: Counter,
-    pipelines: Mutex<BTreeMap<String, Arc<PipelineCounters>>>,
+    /// With the time at which each was made.
+    pipelines: Mutex<BTreeMap<String, (u64, Arc<PipelineCounters>)>>,
 }
 
 impl Stats {
     /// The counters for a pipeline with these processors. If it is a new
     /// version of one that is known, processors that stayed keep theirs.
-    pub fn counters(&self, id: &str, steps: Vec<StepName>) -> Arc<PipelineCounters> {
+    pub fn counters(&self, id: &str, born: u64, steps: Vec<StepName>) -> Arc<PipelineCounters> {
         let mut pipelines = self.pipelines.lock();
-        let before = pipelines.get(id);
+        let before = pipelines.get(id).filter(|(known, _)| *known >= born);
+        // Someone may still be at work with one that has been deleted.
+        let is_gone = before.is_some_and(|(known, _)| *known > born);
+        let before = before.map(|(_, counters)| counters).filter(|_| !is_gone);
         if let Some(before) = before
             && before.steps.iter().map(|(name, _)| name).eq(&steps)
         {
@@ -105,14 +109,16 @@ impl Stats {
             counters.made = before.made.load(Relaxed).into();
         }
         let counters = Arc::new(counters);
-        pipelines.insert(id.to_string(), counters.clone());
+        if !is_gone {
+            pipelines.insert(id.to_string(), (born, counters.clone()));
+        }
         counters
     }
 
     /// The counters of the pipelines that there still are.
-    pub fn of(&self, is_there: impl Fn(&str) -> bool) -> Vec<(String, Arc<PipelineCounters>)> {
+    pub fn of(&self, is_there: impl Fn(&str, u64) -> bool) -> Vec<(String, Arc<PipelineCounters>)> {
         let mut pipelines = self.pipelines.lock();
-        pipelines.retain(|id, _| is_there(id));
-        pipelines.iter().map(|(id, counters)| (id.clone(), counters.clone())).collect()
+        pipelines.retain(|id, (born, _)| is_there(id, *born));
+        pipelines.iter().map(|(id, (_, counters))| (id.clone(), counters.clone())).collect()
     }
 }

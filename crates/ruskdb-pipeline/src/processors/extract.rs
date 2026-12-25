@@ -237,13 +237,18 @@ fn trimmed_by<'t>(text: &'t str, by: &Option<Expression>) -> Result<std::borrow:
 
 impl Processor for KeyValue {
     fn run(&self, document: &mut Document, run: &mut Run) -> Result<Flow, Failed> {
-        let path = self.field.path(document)?;
-        if !self.ignore_missing && !document.has(&path) {
-            return Err(illegal(format!("field [{}] doesn't exist", path.text)).into());
-        }
+        let path = match self.field.path_if_any(document)? {
+            Some(path) if self.ignore_missing || document.has(&path) => path,
+            None if self.ignore_missing => return Ok(Flow::Next),
+            path => {
+                let name = path.map(|path| path.text.clone()).unwrap_or_default();
+                return Err(illegal(format!("field [{name}] doesn't exist")).into());
+            }
+        };
         let Some(text) = document.text(&path, self.ignore_missing)? else { return Ok(Flow::Next) };
-        let target = self.target.as_ref().map(|target| target.path(document)).transpose()?;
-        let start = target.map_or(String::new(), |target| format!("{}.", target.text)) + &self.prefix;
+        let target = self.target.as_ref().map(|target| target.path_if_any(document)).transpose()?;
+        let start =
+            target.flatten().map_or(String::new(), |target| format!("{}.", target.text)) + &self.prefix;
         let (fields, values) = (ready(&self.fields)?, ready(&self.values)?);
         let text = text.to_string();
         for part in fields.split(&text, false).map_err(|_| took_too_long())? {

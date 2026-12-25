@@ -7,9 +7,10 @@ use serde_json::Value as Json;
 
 use super::Builder;
 use super::string::chars;
+use super::vectors::Elements;
 use crate::context::Context;
 use crate::docs::{DocField, DocValues, Stored, Values, missing, value_at};
-use crate::elastic::{GeoPoint, show_ip};
+use crate::elastic::{GeoBox, GeoPoint, show_ip};
 use crate::error::{Result, illegal_argument, null_pointer, throw};
 use crate::json;
 use crate::map::{Map, MapKind};
@@ -88,7 +89,43 @@ fn install_points(b: &mut Builder) {
             (0..field.len()).filter_map(|at| field.point(at)).map(|point| Value::Double(part(point)));
         Ok(Value::array(ty::DOUBLE, numbers.collect()))
     }
+    /// Something of all the points together, or null if there are none.
+    fn together(on: &Value, of: fn(&[(f64, f64)]) -> Value) -> Result {
+        let field = field(on)?;
+        let points: Vec<_> = (0..field.len()).filter_map(|at| field.point(at)).collect();
+        Ok(if points.is_empty() { Value::Null } else { of(&points) })
+    }
+    fn middle(points: &[(f64, f64)]) -> GeoPoint {
+        let (lat, lon) = points.iter().fold((0.0, 0.0), |sum, point| (sum.0 + point.0, sum.1 + point.1));
+        let count = points.len() as f64;
+        GeoPoint { lat: lat / count, lon: lon / count }
+    }
+    /// The point closest to the middle.
+    fn label(points: &[(f64, f64)]) -> Value {
+        let middle = middle(points);
+        let points = points.iter().map(|(lat, lon)| GeoPoint { lat: *lat, lon: *lon });
+        let near = |a: &GeoPoint, b: &GeoPoint| a.arc_distance(middle).total_cmp(&b.arc_distance(middle));
+        points.min_by(near).map_or(Value::Null, Value::obj)
+    }
+    fn bounds(points: &[(f64, f64)]) -> Value {
+        let first = GeoPoint { lat: points[0].0, lon: points[0].1 };
+        let mut found = GeoBox { top_left: first, bottom_right: first };
+        for (lat, lon) in points {
+            found.top_left.lat = found.top_left.lat.max(*lat);
+            found.top_left.lon = found.top_left.lon.min(*lon);
+            found.bottom_right.lat = found.bottom_right.lat.min(*lat);
+            found.bottom_right.lon = found.bottom_right.lon.max(*lon);
+        }
+        Value::obj(found)
+    }
     b.class(types::DOC_GEO_POINTS)
+        .method("GeoPoint getCentroid()", |_, a| together(&a[0], |points| Value::obj(middle(points))))
+        .method("GeoPoint getLabelPosition()", |_, a| together(&a[0], label))
+        .method("GeoBoundingBox getBoundingBox()", |_, a| together(&a[0], bounds))
+        // What only shapes have more of.
+        .method("int getDimensionalType()", |_, a| Ok(Value::Int(if is_empty(&a[0])? { -1 } else { 0 })))
+        .method("double getMercatorWidth()", |_, _| Ok(Value::Double(0.0)))
+        .method("double getMercatorHeight()", |_, _| Ok(Value::Double(0.0)))
         .method("double arcDistance(double, double)", |_, a| {
             Ok(Value::Double(point(&a[0])?.arc_distance(to(a))))
         })
@@ -125,7 +162,8 @@ fn install_points(b: &mut Builder) {
 fn install_vectors(b: &mut Builder) {
     b.class(types::DOC_VECTOR)
         .method("float getMagnitude()", |_, a| {
-            field(&a[0])?.with_vector(|vector| Value::Float(super::score::magnitude(vector) as f32))
+            let field = field(&a[0])?;
+            field.with_vector(|vector| Value::Float(Elements::of(field.kind).magnitude(vector)))
         })
         .method("float[] getVectorValue()", |_, a| {
             field(&a[0])?.with_vector(|vector| {

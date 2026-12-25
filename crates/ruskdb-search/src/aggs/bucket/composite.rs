@@ -186,12 +186,14 @@ impl Sorted {
                 Value::String(text) => text.trim().parse().map_err(|_| no_number(value))?,
                 _ => return Err(no_number(value)),
             }),
-            (Held::Long | Held::Date | Held::DateNanos, _) => Key::Long(match (date, value) {
-                (Some(millis), _) => millis as i64,
-                (None, Value::Number(number)) => number.as_i64().unwrap_or(real()? as i64),
-                (None, Value::String(text)) => text.trim().parse().map_err(|_| no_number(value))?,
-                _ => return Err(no_number(value)),
-            }),
+            (Held::Long | Held::Date | Held::OldDate | Held::DateNanos, _) => {
+                Key::Long(match (date, value) {
+                    (Some(millis), _) => millis as i64,
+                    (None, Value::Number(number)) => number.as_i64().unwrap_or(real()? as i64),
+                    (None, Value::String(text)) => text.trim().parse().map_err(|_| no_number(value))?,
+                    _ => return Err(no_number(value)),
+                })
+            }
         };
         Ok(key)
     }

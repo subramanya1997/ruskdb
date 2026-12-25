@@ -6,77 +6,66 @@
 //! - **Counting** uses index statistics where they are exact (everything,
 //!   one term, a set of terms on a single-valued field) and only otherwise
 //!   visits matching documents.
-//! - **Top hits by score** run alone, which lets tantivy skip blocks of
-//!   postings that cannot reach the current k-th score.
+//! - **Top hits by score** run alone, in [`crate::best`], which skips blocks
+//!   of postings that cannot reach the current k-th score.
 //! - **Top hits by anything else** are found in [`crate::top`].
 //!
 //! All of it fans out across the split's segments on a shared thread pool.
 
 use std::collections::HashMap;
 use std::ops::Range;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
 use ruskdb_common::{Error, Result};
-use ruskdb_split::{TokenCounts, read_error};
+use ruskdb_split::read_error;
 use tantivy::collector::{Count, TopDocs};
 use tantivy::query::{Bm25StatisticsProvider, EnableScoring, Query, Weight};
 use tantivy::schema::{Field, IndexRecordOption};
 use tantivy::{DocId, DocSet, Searcher, SegmentReader, TERMINATED, Term};
 
 use crate::aggs;
+use crate::best::{Floor, best};
 use crate::fetch::SystemColumns;
 use crate::ranking::{Key, Ranking};
 use crate::restrict::{Ranges, Restricted, Share};
+use crate::together::{Split, Together};
 use crate::top::{Candidate, Top, Wanted, top};
 use crate::turn;
 
-/// Term statistics remembered per term.
-const MAX_CACHED_TERMS: usize = 100_000;
-
-/// A split's reader together with the scoring statistics read from it so
-/// far.
-///
-/// Scoring a term needs its document frequency, which tantivy looks up in
-/// every segment's term dictionary on every query; counting a term's
-/// matches is the same lookup again. A split never changes, so each answer
-/// is kept: a repeated term costs one dictionary lookup per segment (to
-/// find its postings) where it used to cost three.
+/// An open split as a search sees it: on its own, or together with others.
+#[derive(Clone)]
 pub(crate) struct SplitStats {
-    searcher: Searcher,
-    doc_freqs: parking_lot::RwLock<HashMap<Term, u64>>,
-    tokens: parking_lot::RwLock<HashMap<Field, u64>>,
-    counts: TokenCounts,
-    has_deletes: bool,
-    system: OnceLock<SystemColumns>,
+    split: Arc<Split>,
+    together: Option<Arc<Together>>,
 }
 
 impl SplitStats {
     pub(crate) fn new(searcher: Searcher) -> Result<Self> {
-        let counts = TokenCounts::of_index(searcher.index())?;
-        let has_deletes = searcher.segment_readers().iter().any(SegmentReader::has_deletes);
-        Ok(Self {
-            searcher,
-            doc_freqs: Default::default(),
-            tokens: Default::default(),
-            counts,
-            has_deletes,
-            system: OnceLock::new(),
-        })
+        Ok(Self { split: Arc::new(Split::new(searcher)?), together: None })
+    }
+
+    pub(crate) fn split(&self) -> &Arc<Split> {
+        &self.split
+    }
+
+    /// The same split, whose scores go by all that are searched with it.
+    pub(crate) fn within(&self, together: &Arc<Together>) -> Self {
+        Self { split: self.split.clone(), together: together.is_open().then(|| together.clone()) }
     }
 
     pub(crate) fn searcher(&self) -> &Searcher {
-        &self.searcher
+        &self.split.searcher
     }
 
-    /// Only opened once somebody looks at a hit.
     pub(crate) fn system_columns(&self) -> Result<&SystemColumns> {
-        if let Some(columns) = self.system.get() {
-            return Ok(columns);
-        }
-        let columns = SystemColumns::open(self.searcher.segment_readers())?;
-        Ok(self.system.get_or_init(|| columns))
+        self.split.system_columns()
+    }
+
+    fn statistics(&self) -> &dyn Bm25StatisticsProvider {
+        let known = self.together.as_ref().and_then(|together| together.known());
+        known.unwrap_or(&*self.split)
     }
 
     pub fn run<C: tantivy::collector::Collector>(
@@ -84,43 +73,24 @@ impl SplitStats {
         query: &dyn Query,
         collector: &C,
     ) -> Result<C::Fruit> {
-        let search = || self.searcher.search_with_statistics_provider(query, collector, self).map_err(err);
+        let searcher = self.searcher();
+        let search = || searcher.search_with_statistics_provider(query, collector, self).map_err(err);
         // One segment is searched right here.
-        if self.searcher.segment_readers().len() > 1 { turn::on_pool(search) } else { search() }
+        if searcher.segment_readers().len() > 1 { turn::on_pool(search) } else { search() }
     }
 }
 
 impl Bm25StatisticsProvider for SplitStats {
     fn total_num_tokens(&self, field: Field) -> tantivy::Result<u64> {
-        if let Some(tokens) = self.tokens.read().get(&field) {
-            return Ok(*tokens);
-        }
-        let name = self.searcher.schema().get_field_name(field);
-        let mut tokens = 0;
-        for segment in self.searcher.segment_readers() {
-            tokens += match self.counts.get(segment.segment_id(), name) {
-                Some(counted) => counted,
-                None => segment.inverted_index(field)?.total_num_tokens(),
-            };
-        }
-        self.tokens.write().insert(field, tokens);
-        Ok(tokens)
+        self.statistics().total_num_tokens(field)
     }
 
     fn total_num_docs(&self) -> tantivy::Result<u64> {
-        Bm25StatisticsProvider::total_num_docs(&self.searcher)
+        self.statistics().total_num_docs()
     }
 
     fn doc_freq(&self, term: &Term) -> tantivy::Result<u64> {
-        if let Some(doc_freq) = self.doc_freqs.read().get(term) {
-            return Ok(*doc_freq);
-        }
-        let doc_freq = Bm25StatisticsProvider::doc_freq(&self.searcher, term)?;
-        let mut doc_freqs = self.doc_freqs.write();
-        if doc_freqs.len() < MAX_CACHED_TERMS {
-            doc_freqs.insert(term.clone(), doc_freq);
-        }
-        Ok(doc_freq)
+        self.statistics().doc_freq(term)
     }
 }
 
@@ -176,6 +146,8 @@ pub(crate) struct LeafRequest {
     /// request, so together they count about `count_limit`, not that many
     /// each.
     pub counted: std::sync::atomic::AtomicU64,
+    /// The score below which no hit of any split is among the best.
+    pub floor: Floor,
 }
 
 /// Which matches do not count.
@@ -435,14 +407,19 @@ impl Work<'_> {
         }
         // Room is made for all of them at once.
         let k = request.top_k.min(self.split.searcher().num_docs() as usize).max(1);
-        let best = TopDocs::with_limit(k).order_by_score();
         let (hits, matched) = match also_count {
             true => {
+                let best = TopDocs::with_limit(k).order_by_score();
                 let (hits, count) = self.split.run(self.query, &(best, Count))?;
                 (hits, Some(count as u64))
             }
-            // Collected alone, so tantivy can prune with block-max scores.
-            false => (self.split.run(self.query, &best)?, None),
+            // Collected alone, so that postings that cannot get this far are
+            // skipped. Where some matches do not count, splits may be
+            // searched in vain, and must not decide on others.
+            false => {
+                let floor = (k == request.top_k && request.limits.first.is_none()).then_some(&request.floor);
+                (best(self.split, self.query, k, self.pool, floor)?, None)
+            }
         };
         let hit = |(score, doc)| Candidate {
             keys: Vec::new(),
@@ -460,15 +437,15 @@ impl Work<'_> {
         let searcher = split.searcher();
         match &request.count {
             CountPlan::Skip => return Ok((0, false)),
-            CountPlan::Term(term) if !split.has_deletes => {
-                return Ok((split.doc_freq(term).map_err(err)?, false));
+            CountPlan::Term(term) if !split.split.has_deletes => {
+                return Ok((split.split.doc_freq(term).map_err(err)?, false));
             }
             _ => {}
         }
         let weight = weight(searcher, self.query)?;
         // Only a count that is work of its own is worth cutting short.
         if let (Some(limit), CountPlan::Query { .. }) = (request.count_limit, &request.count)
-            && !split.has_deletes
+            && !split.split.has_deletes
         {
             return count_up_to(&*weight, searcher.segment_readers(), limit, &request.counted);
         }

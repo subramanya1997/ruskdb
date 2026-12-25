@@ -47,6 +47,12 @@ pub(crate) fn with_keys(name: &str) -> String {
     format!("{name}..keyed")
 }
 
+/// The flattened field whose values and keys are in the field `name`, or
+/// else that name.
+pub fn without_keys(name: &str) -> &str {
+    name.strip_suffix("..keyed").unwrap_or(name)
+}
+
 /// The values that a flattened field has under one of its keys.
 #[derive(Clone, Copy)]
 pub struct Keyed<'a> {

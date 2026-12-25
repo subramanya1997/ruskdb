@@ -2,6 +2,7 @@
 
 use std::rc::Rc;
 
+use super::vectors::Elements;
 use super::{Builder, Native, big, misc};
 use crate::docs::{DocField, NewField};
 use crate::elastic::{Bytes, IpAddress, Vector, show_ip};
@@ -79,7 +80,7 @@ pub(super) fn install(b: &mut Builder) {
         });
     b.class(types::DENSE_VECTOR_FIELD)
         .method("DenseVector get()", |_, a| {
-            let none = || Value::obj(Vector { numbers: Box::default(), bytes: false });
+            let none = || Value::obj(Vector { numbers: Box::default(), elements: Elements::Floats });
             Ok(field(&a[0])?.get(0).unwrap_or_else(none))
         })
         .method("DenseVector get(DenseVector)", first);

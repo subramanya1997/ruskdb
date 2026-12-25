@@ -33,7 +33,7 @@ const MOST_HASHES: usize = 512;
 /// Fields that may be dimensions, unless an index says otherwise.
 const MOST_DIMENSIONS: u64 = 32_768;
 
-const NANOS_PER_MILLI: i64 = 1_000_000;
+const NANOS_PER_MILLI: i128 = 1_000_000;
 
 /// The times that the documents of an index may be from, in nanoseconds: the
 /// first, and the one that is too late.
@@ -319,7 +319,7 @@ impl<'a> Dimensions<'a> {
             Scalar::Ip(ip) => return self.add_word(name, &ip_text(*ip)),
             Scalar::Text(text) => return self.add_word(name, text),
             // No other can be a dimension.
-            Scalar::Date(_) | Scalar::Binary(_) | Scalar::Range(_) => return,
+            Scalar::Date(_) | Scalar::Binary(_) | Scalar::Range(_) | Scalar::Point(_) => return,
         };
         self.0.push((name, bytes));
     }
@@ -390,13 +390,13 @@ pub struct Identity {
     pub id: String,
     pub(crate) series: String,
     pub(crate) routing_hash: String,
-    nanos: i64,
+    nanos: i128,
 }
 
 impl Identity {
     /// What it is a measurement of, and when that was taken.
     pub fn name(&self) -> String {
-        format!("{}@{}", self.series, instant(self.nanos.into(), 3))
+        format!("{}@{}", self.series, instant(self.nanos, 3))
     }
 }
 
@@ -452,13 +452,13 @@ impl Series {
     }
 
     /// Refuses a time, in nanoseconds, that is not one of the index.
-    pub(crate) fn check_time(&self, nanos: i64) -> Result<(), String> {
+    pub(crate) fn check_time(&self, nanos: i128) -> Result<(), String> {
         let refuse = |than: &str, bound: i128| {
-            let (value, bound) = (instant(nanos.into(), 0), instant(bound, 0));
+            let (value, bound) = (instant(nanos, 0), instant(bound, 0));
             Err(format!("time series index {TIMESTAMP} value [{value}] must be {than} than {bound}"))
         };
         let period = &self.settings.period;
-        match i128::from(nanos) {
+        match nanos {
             nanos if nanos < period.from => refuse("larger", period.from),
             nanos if nanos >= period.until => refuse("smaller", period.until),
             _ => Ok(()),
@@ -467,12 +467,21 @@ impl Series {
 
     /// What the document with these dimensions is known by. `kind` is that of
     /// the time, given in nanoseconds.
-    pub(crate) fn identify(&self, hash: u32, dimensions: Dimensions<'_>, nanos: i64, kind: Kind) -> Identity {
+    pub(crate) fn identify(
+        &self,
+        hash: u32,
+        dimensions: Dimensions<'_>,
+        nanos: i128,
+        kind: Kind,
+    ) -> Identity {
         let time = if kind == Kind::DateNanos { nanos } else { nanos.div_euclid(NANOS_PER_MILLI) };
+        // Milliseconds of the years that the index takes fit, and so does what
+        // a column of nanoseconds took.
+        let time = time as i64;
         let series = dimensions.series();
         let id = match self.settings.long_ids {
             // The newest document of a series comes first.
-            true => [&series[..], &(i64::MAX - time).to_be_bytes(), &hash.to_be_bytes()].concat(),
+            true => [&series[..], &i64::MAX.wrapping_sub(time).to_be_bytes(), &hash.to_be_bytes()].concat(),
             false => {
                 let (low, _) = murmur3::hash128(&series);
                 [&hash.to_le_bytes()[..], &low.to_le_bytes(), &time.to_be_bytes()].concat()

@@ -19,8 +19,10 @@ pub(crate) enum Held {
     Unsigned,
     Double,
     Boolean,
-    /// Nanoseconds, all of them whole milliseconds.
+    /// Milliseconds.
     Date,
+    /// Nanoseconds, all of them whole milliseconds.
+    OldDate,
     DateNanos,
     Address,
     Word,
@@ -37,7 +39,7 @@ impl Held {
             Held::Unsigned | Held::Address | Held::Word => raw as f64,
             Held::Double => f64::from_u64(raw),
             Held::Boolean => raw as f64,
-            Held::Date | Held::DateNanos => self.whole(raw) as f64,
+            Held::Date | Held::OldDate | Held::DateNanos => self.whole(raw) as f64,
         }
     }
 
@@ -45,8 +47,8 @@ impl Held {
     #[inline(always)]
     pub fn whole(self, raw: u64) -> i64 {
         match self {
-            Held::Long => i64::from_u64(raw),
-            Held::Date | Held::DateNanos => i64::from_u64(raw).div_euclid(NANOS_PER_MILLI),
+            Held::Long | Held::Date => i64::from_u64(raw),
+            Held::OldDate | Held::DateNanos => i64::from_u64(raw).div_euclid(NANOS_PER_MILLI),
             Held::Double => f64::from_u64(raw) as i64,
             _ => raw as i64,
         }
@@ -60,13 +62,18 @@ impl Held {
             Held::Long if whole && number.abs() < 9.3e18 => Some((number as i64).to_u64()),
             Held::Unsigned if whole && (0.0..1.8446744073709552e19).contains(&number) => Some(number as u64),
             Held::Boolean if number == 0.0 || number == 1.0 => Some(number as u64),
-            Held::Date | Held::DateNanos if whole => self.raw_of_millis(number as i64),
+            _ if whole && self.is_date() => self.raw_of_millis(number as i64),
             _ => None,
         }
     }
 
+    /// How much a millisecond counts in a column of dates.
+    pub fn per_milli(self) -> i64 {
+        if self == Held::Date { 1 } else { NANOS_PER_MILLI }
+    }
+
     pub fn raw_of_millis(self, millis: i64) -> Option<u64> {
-        millis.checked_mul(NANOS_PER_MILLI).map(i64::to_u64)
+        millis.checked_mul(self.per_milli()).map(i64::to_u64)
     }
 
     pub fn key(self, raw: u64) -> Key {
@@ -78,7 +85,7 @@ impl Held {
     }
 
     pub fn is_date(self) -> bool {
-        matches!(self, Held::Date | Held::DateNanos)
+        matches!(self, Held::Date | Held::OldDate | Held::DateNanos)
     }
 
     pub fn is_number(self) -> bool {
@@ -96,8 +103,8 @@ impl Held {
     pub fn sum(self, raws: u128, count: u64) -> i128 {
         let raws = raws as i128;
         match self {
-            Held::Long => raws - (i128::from(count) << 63),
-            Held::Date | Held::DateNanos => {
+            Held::Long | Held::Date => raws - (i128::from(count) << 63),
+            Held::OldDate | Held::DateNanos => {
                 (raws - (i128::from(count) << 63)).div_euclid(i128::from(NANOS_PER_MILLI))
             }
             _ => raws,
@@ -406,6 +413,6 @@ mod tests {
         assert_eq!(Held::Long.sum(raws, 4), sum);
         let nanos = numbers.map(|n| (n % 1000 * NANOS_PER_MILLI).to_u64());
         let sum: i128 = numbers.iter().map(|n| i128::from(n % 1000)).sum();
-        assert_eq!(Held::Date.sum(nanos.iter().map(|n| u128::from(*n)).sum(), 4), sum);
+        assert_eq!(Held::OldDate.sum(nanos.iter().map(|n| u128::from(*n)).sum(), 4), sum);
     }
 }

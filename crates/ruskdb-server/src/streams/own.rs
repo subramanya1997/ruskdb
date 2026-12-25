@@ -70,6 +70,12 @@ impl Node {
         Ok(Outlook { own: own.clone(), next: IndexConfig { settings, ..design.config } })
     }
 
+    /// What the next index of a stream will be like.
+    pub(crate) async fn next_index_of(&self, name: &str) -> Result<IndexConfig> {
+        let own = self.stream(name).await?.own;
+        Ok(design(&*self.templates().await?, name, name, &own)?.config)
+    }
+
     /// Changes what a stream says itself, or with `dry_run` only finds out
     /// what that would lead to.
     async fn change_own(
