@@ -16,27 +16,42 @@ pub fn geohash(point: Point, letters: usize) -> String {
     (0..letters.min(MOST_LETTERS)).map(|at| char::from(letter(at))).collect()
 }
 
-/// The south-western corner of a cell.
-pub fn point_of_geohash(text: &str) -> Result<Point, String> {
+/// The bits of the longitude and the latitude that a name gives, with how
+/// many of them there are. Letters after the twelfth say nothing.
+pub(crate) fn halves(text: &str) -> Result<[(u64, u32); 2], String> {
     if text.is_empty() {
         return Err("empty geohash".into());
     }
-    let (mut lat, mut lon) = (0u64, 0u64);
-    let mut read = 0;
+    let mut halves = [(0, 0); 2];
     for letter in text.chars().take(MOST_LETTERS) {
         let known = u8::try_from(letter).ok().and_then(|letter| LETTERS.iter().position(|l| *l == letter));
         let number = known.ok_or_else(|| format!("unsupported symbol [{letter}] in geohash [{text}]"))?;
-        for bit in (0..5).rev() {
-            let half = if read % 2 == 0 { &mut lon } else { &mut lat };
-            *half = *half << 1 | (number as u64 >> bit & 1);
-            read += 1;
+        for at in (0..5).rev() {
+            // They take turns, and the longitude is first.
+            let (bits, count) = &mut halves[usize::from(halves[0].1 > halves[1].1)];
+            *bits = *bits << 1 | (number as u64 >> at & 1);
+            *count += 1;
         }
     }
-    let degrees = |steps: u64, bits: usize, whole: f64| {
-        let steps = (steps << (32 - bits)) as f64;
+    Ok(halves)
+}
+
+/// The south-western corner of a cell.
+pub fn point_of_geohash(text: &str) -> Result<Point, String> {
+    geohash_corners(text).map(|(south_west, _)| south_west)
+}
+
+/// The south-western corner of a cell and the north-eastern one, which is
+/// that of the next cell on.
+pub fn geohash_corners(text: &str) -> Result<(Point, Point), String> {
+    let [(lon, lon_bits), (lat, lat_bits)] = halves(text)?;
+    let degrees = |bits: u64, count: u32, whole: f64| {
+        let steps = (bits << (32 - count)) as f64;
         steps / ((1u64 << 32) as f64 / whole) - whole / 2.0
     };
-    Ok(Point::new(degrees(lat, read / 2, 180.0), degrees(lon, read.div_ceil(2), 360.0)))
+    let corner =
+        |more| Point::new(degrees(lat + more, lat_bits, 180.0), degrees(lon + more, lon_bits, 360.0));
+    Ok((corner(0), corner(1)))
 }
 
 #[cfg(test)]
