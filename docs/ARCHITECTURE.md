@@ -489,6 +489,12 @@ are therefore held in memory while they are small, together up to 8 MB, and
 only larger ones go to the scratch directory, without being synced: a disk
 that is busy or slow to sync does not hold up small batches.
 
+Hits that are equally good come in the order in which their documents are
+kept, which is that of the request, for documents that updates wrote as for
+others. With several indexing threads this holds for its first 128
+documents. Those after them are written in groups, each in order, and the
+groups follow each other in the order in which they arrived at a thread.
+
 The write-ahead log (milestone 6) changes more than ack latency. Following
 turbopuffer and Elasticsearch serverless, queries will read the unindexed
 log tail directly, so freshness no longer depends on how often splits are
@@ -548,6 +554,23 @@ uses. A text is gone through once, from the front to the back, however many
 fragments it has. The work that all hits of an index may take together is
 limited, and so is the length of a value
 (`index.highlight.max_analyzed_offset`).
+
+### Scrolls and points in time
+
+Both are searches of a manifest version that may have been replaced since. The
+id says all there is to know: the indexes, their versions, and for a scroll the
+search and how far it has come. It is signed with a secret from the bucket, so
+any node can go on with it, and one that was changed is refused. A node
+remembers how far the scrolls it has served have come, for clients that keep
+sending the first id instead of the last. They have to stay with one node.
+
+Splits that were replaced stay in the bucket for a while, which is enough for
+most. A context that is to stay longer pins its versions: a pin is an empty
+object whose name says until when, and whoever removes old splits lists the
+pins first. It ends by itself, so a node that dies leaves nothing behind for
+good. A context stays for a day at most without being used and for seven days
+in all, and an index can be held at some 500 versions at a time. Clocks of
+nodes may differ by a minute.
 
 ### Compaction
 
@@ -855,7 +878,10 @@ document by document.
   after the other: queries judge them last, sorting and `fields` read them as
   if they were columns, and for aggregations a column is made in memory of the
   documents that matched. Queries, sorting and aggregations see no difference
-  but the time it takes: there is no index to skip documents by.
+  but the time it takes: there is no index to skip documents by. Points are
+  rounded as a column would, and only `fields` shows them as the script has
+  them. What aggregations find in a split is not kept for later requests when
+  runtime fields are involved.
 - **Fields with a script** (`ruskdb-split/src/scripted.rs`) are calculated when
   a document is indexed, right after its other fields are known, and stored
   like any other. A script may read a field that another one makes; then that
@@ -949,6 +975,13 @@ An index without vectors has no such file, and nothing looks for one.
   (`index.mapping.exclude_source_vectors`). They are kept as they were
   written, so nothing is lost to rounding when a document is updated or
   copied. `fields` and `docvalue_fields` read the file of vectors.
+  A mapping whose `_source` is to be kept without its vectors (`includes`,
+  `excludes`) saves the space, and loses none: they are read from the file of
+  vectors and put back into the source when a document is updated or copied,
+  or when they are asked for. The index has a `sparse_vector` by token and not
+  by document, so that one is held apart from the source, with the weights as
+  the index has them. With `exclude_source_vectors: false` a mapping means
+  what it says, and what it leaves out is gone with the next update.
 - **Scripts** read the same file, a window of documents at a time, and compare
   vectors with functions of their own (`cosineSimilarity`, `dotProduct`,
   `l1norm`, `l2norm`, `hamming`).
@@ -1139,8 +1172,13 @@ traffic it unlocks:
   pipeline aggregations over their results. It is bound to the mapping of each
   index, reads columns a block at a time, and joins what segments, splits and
   indexes find before anything is cut off or computed from it.
-- `suggest` with `term` and `phrase`; `profile`.
-- `_count`, `_msearch`.
+- `suggest` with `term` and `phrase`; `highlight`; `collapse`; `rescore`;
+  `profile`.
+- Page after page: `_search/scroll`, `_pit`, `search_after`, `slice`.
+- `_count`, `_msearch`, `_search/template`, `_msearch/template`,
+  `_render/template`.
+- About queries and fields: `_validate/query`, `_explain`, `_field_caps`,
+  `_termvectors`, `_mtermvectors`, `_rank_eval`.
 - `_stats`, `_segments`, `_cat`, `_cluster`, `_nodes`.
 - Analysis: custom analyzers in index settings, `_analyze`, `_synonyms`.
 - Vectors: `dense_vector` mapping, `knn` search, `rrf` and linear fusion.

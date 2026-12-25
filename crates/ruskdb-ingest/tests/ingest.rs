@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use ruskdb_common::Error;
-use ruskdb_ingest::{DocInput, PreparedBatch, Terms, Together};
+use ruskdb_ingest::{Action, DocInput, PreparedBatch, Terms, Together, Update, Upsert};
 use ruskdb_split::DocMapper;
 use ruskdb_testkit::{LogGenerator, TestCluster, logs_config};
 use serde_json::json;
@@ -50,6 +50,41 @@ async fn hits_that_are_equally_good_come_in_the_order_they_were_sent() {
             let found = cluster.search_ids(&name, json!({ "query": query, "size": 100 })).await;
             assert_eq!(found, sent, "{query}");
         }
+    }
+}
+
+/// So do documents that updates write, and at least the first ones of a
+/// request that keeps several threads busy.
+#[tokio::test(flavor = "multi_thread")]
+async fn updates_and_long_requests_keep_their_order() {
+    let cluster = TestCluster::with(Default::default(), |ingest| {
+        ingest.writer_threads = 4;
+        ingest.writer_memory_bytes = 64 << 20;
+    });
+    let all = |size: usize| json!({ "query": { "match_all": {} }, "size": size });
+    for round in 0..4 {
+        let name = format!("logs-{round}");
+        cluster.create_index(logs_config(&name)).await;
+        let sent: Vec<String> = (0..100).map(|n| format!("{}", (n * 37 + round) % 100)).collect();
+        let upsert = |id: &String| {
+            let update = Update { upsert: Upsert::Changes, ..Update::default() };
+            let raw = r#"{"message":"new"}"#.to_string();
+            DocInput {
+                id: Some(id.clone()),
+                raw,
+                action: Action::Update(update.into()),
+                ..Default::default()
+            }
+        };
+        cluster.ingest.write(&name, sent.iter().map(upsert).collect()).await.unwrap();
+        assert_eq!(cluster.search_ids(&name, all(100)).await, sent);
+
+        let name = format!("many-{round}");
+        cluster.create_index(logs_config(&name)).await;
+        let sent: Vec<String> = (0..1000).map(|n| n.to_string()).collect();
+        let docs: Vec<_> = sent.iter().map(|id| json!({ "_id": id, "message": "all the same" })).collect();
+        cluster.ingest_docs(&name, &docs).await.unwrap();
+        assert_eq!(cluster.search_ids(&name, all(100)).await, sent[..100]);
     }
 }
 

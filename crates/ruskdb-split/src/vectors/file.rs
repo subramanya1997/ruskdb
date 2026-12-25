@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::ops::Range;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use ruskdb_common::{Error, Result};
 use ruskdb_vector::{Element, Numbers, Similarity, Space};
@@ -123,7 +123,7 @@ impl SegmentVectors {
         let header: Header = serde_json::from_slice(&read(start..len - TAIL)?).map_err(|_| corrupt())?;
         let field = |header: FieldHeader| {
             let space = header.space(start as u64).ok_or_else(corrupt)?;
-            Ok(FieldVectors { file: file.clone(), space, header: Arc::new(header) })
+            Ok(FieldVectors { file: file.clone(), space, header: Arc::new(header), docs: Arc::default() })
         };
         Ok(Self { fields: header.fields.into_iter().map(field).collect::<Result<_>>()? })
     }
@@ -144,6 +144,8 @@ pub struct FieldVectors {
     file: FileSlice,
     space: Space,
     header: Arc<FieldHeader>,
+    /// Read once.
+    docs: Arc<OnceLock<DocIds>>,
 }
 
 impl FieldVectors {
@@ -161,10 +163,14 @@ impl FieldVectors {
 
     /// Whose they are.
     pub fn docs(&self) -> Result<DocIds> {
-        Ok(match self.header.docs {
+        if let Some(docs) = self.docs.get() {
+            return Ok(docs.clone());
+        }
+        let docs = match self.header.docs {
             Some(docs) => DocIds::These(read(&self.file, docs.range())?),
             None => DocIds::All(self.header.count as DocId),
-        })
+        };
+        Ok(self.docs.get_or_init(|| docs).clone())
     }
 
     /// The lengths of those of these numbers, if they are kept.

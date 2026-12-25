@@ -87,7 +87,10 @@ impl Source {
 
     /// What the parameters of a URL ask for, if they say anything about it.
     pub(super) fn from_params(params: &Params) -> Result<Option<Self>, Error> {
-        let names = |names: &String| names.split(',').map(|name| name.trim().to_string()).collect();
+        let names = |names: &String| {
+            let names = names.split(',').map(str::trim).filter(|name| !name.is_empty());
+            names.map(str::to_owned).collect()
+        };
         let (all, includes, excludes) =
             (params.get("_source"), params.get("_source_includes"), params.get("_source_excludes"));
         let exclude_vectors = params.get("_source_exclude_vectors");
@@ -104,6 +107,7 @@ impl Source {
             includes: includes.or(named).map(names).unwrap_or_default(),
             excludes: excludes.map(names).unwrap_or_default(),
             exclude_vectors,
+            ..SourceFilter::default()
         };
         Ok(Some(if filter == SourceFilter::default() { Self::Whole } else { Self::Fields(filter) }))
     }

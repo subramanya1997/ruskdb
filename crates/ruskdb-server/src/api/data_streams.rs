@@ -78,7 +78,7 @@ pub(super) async fn select(
             return Err(is_an_alias(name));
         }
         // An index is no data stream, but it is there.
-        if !matches!(node.metastore.manifest(name, staleness).await, Ok(_)) {
+        if node.metastore.manifest(name, staleness).await.is_err() {
             return Err(no_such_stream(name));
         }
     }

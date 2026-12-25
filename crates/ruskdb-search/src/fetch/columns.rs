@@ -13,14 +13,14 @@ use ruskdb_split::{
     base64_text, ip_text, read_error,
 };
 use ruskdb_vector::Numbers;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tantivy::columnar::{BytesColumn, Column};
 use tantivy::index::SegmentId;
 use tantivy::query::{EnableScoring, Query, Scorer};
 use tantivy::{DateTime, DocAddress, DocId, Searcher, SegmentReader};
 
 use crate::aggs::java_double;
-use crate::decimal::DecimalFormat;
+use crate::decimal::Decimal;
 use crate::leaf::err;
 use crate::query::Occasion;
 use crate::query::ranges::SpanColumns;
@@ -36,11 +36,14 @@ pub(crate) enum Format {
     /// As JSON has them.
     Plain,
     Date(DateFormat),
-    Decimal(DecimalFormat),
+    Decimal(Decimal),
     /// With how the ends are read, and the form of those that are dates.
     Range(Box<Reading>, DateFormat),
-    /// For points, instead of GeoJSON.
+    /// These are for points, which otherwise are written as in columns.
+    GeoJson,
     Wkt,
+    /// The same in bytes.
+    Wkb,
 }
 
 impl Format {
@@ -48,6 +51,33 @@ impl Format {
         match self {
             Self::Date(format) => Some(format),
             _ => None,
+        }
+    }
+
+    /// What `fields` shows of points, or why there is no such format.
+    pub fn of_points(name: Option<&str>, field: &str) -> std::result::Result<Self, String> {
+        Ok(match name {
+            None | Some("geojson") => Self::GeoJson,
+            Some("wkt") => Self::Wkt,
+            Some("wkb") => Self::Wkb,
+            Some(form) if form.starts_with("mvt") => {
+                return Err(format!("the format [mvt] of the field [{field}] is not supported yet"));
+            }
+            Some(form) => return Err(format!("Unrecognized geometry format [{form}].")),
+        })
+    }
+
+    pub fn show_point(&self, point: Point) -> Value {
+        let Point { lat, lon } = point;
+        match self {
+            Self::GeoJson => json!({ "type": "Point", "coordinates": [lon, lat] }),
+            Self::Wkt => format!("POINT ({} {})", java_double(lon), java_double(lat)).into(),
+            // Little-endian, and a point.
+            Self::Wkb => {
+                let head = [1, 1, 0, 0, 0];
+                base64_text(&[&head[..], &lon.to_le_bytes(), &lat.to_le_bytes()].concat()).into()
+            }
+            _ => point_text(point).into(),
         }
     }
 
@@ -160,13 +190,18 @@ impl ColumnAsked {
     /// A field whose values its script makes, or makes again.
     pub fn made(
         field: &MappedField,
-        format: Option<&str>,
+        asked: Option<&FieldAsked>,
         ctx: &QueryContext,
         occasion: &Occasion,
     ) -> Result<Self> {
+        let format = asked.and_then(|asked| asked.format.as_deref());
         let (name, column) = (field.name.clone(), field.name.clone());
         let held = Held::of(field).unwrap_or(Held::Text);
-        let format = Self::format(field, &name, held, format, ctx)?;
+        let format = match held {
+            Held::Point => Format::of_points(format, &name)
+                .map_err(|why| not_fetched(&name, asked.map_or(&name, |asked| &asked.name), why))?,
+            _ => Self::format(field, &name, held, format, ctx)?,
+        };
         let computed = Computed::made(&name, ctx.builder.fields(), occasion);
         Ok(Self { name, column, held, format, computed, same: None })
     }
@@ -183,10 +218,12 @@ impl ColumnAsked {
         let format = match format.filter(|format| *format != "use_field_mapping") {
             None if is_date => Format::Date(date_format(ctx, name, field.kind)?),
             None => Format::Plain,
-            Some(_) if held == Held::Bytes => Format::Plain,
+            // Numbers that may be too large for others are returned as they
+            // are.
+            Some(_) if matches!(held, Held::Bytes | Held::Unsigned) => Format::Plain,
             Some(pattern) if is_date => Format::Date(parse_date_format(pattern)?),
             Some(pattern) if held.is_number() && held != Held::Boolean => {
-                Format::Decimal(DecimalFormat::new(pattern).map_err(|why| illegal(why.to_string()))?)
+                Format::Decimal(Decimal::parse(pattern).map_err(illegal)?)
             }
             Some(_) => {
                 return Err(illegal(format!(
@@ -254,19 +291,15 @@ impl Values {
 
     fn show(&self, doc: DocId, format: &Format) -> Result<Vec<Value>> {
         let whole = |n: i64| match format {
-            Format::Decimal(format) => format.write(n as f64).into(),
+            Format::Decimal(format) => format.write_whole(n.into()).into(),
             _ => Value::from(n),
         };
         Ok(match self {
             Self::None => Vec::new(),
             Self::Long(column) => sorted(column.values_for_doc(doc)).into_iter().map(whole).collect(),
-            Self::Unsigned(column) => sorted(column.values_for_doc(doc))
-                .into_iter()
-                .map(|n| match format {
-                    Format::Decimal(format) => format.write(n as f64).into(),
-                    _ => Value::from(n),
-                })
-                .collect(),
+            Self::Unsigned(column) => {
+                sorted(column.values_for_doc(doc)).into_iter().map(Value::from).collect()
+            }
             Self::Boolean(column) => {
                 sorted(column.values_for_doc(doc)).into_iter().map(Value::from).collect()
             }
@@ -305,10 +338,17 @@ impl Values {
             }
             Self::Points(column) => {
                 let points = sorted(column.values_for_doc(doc)).into_iter().map(Point::of_held);
-                points.map(|point| point_text(point).into()).collect()
+                points.map(|point| format.show_point(point)).collect()
             }
         })
     }
+}
+
+/// The error for a field among those that `asked` stands for.
+pub(super) fn not_fetched(name: &str, asked: &str, why: String) -> Problem {
+    let by = if asked == name { String::new() } else { format!(" which matched [{asked}]") };
+    let cause = Problem::bad("illegal_argument_exception", why.clone());
+    Problem::bad("illegal_argument_exception", format!("error fetching [{name}]{by}: {why}")).because(cause)
 }
 
 /// A value of a runtime field.
@@ -328,6 +368,7 @@ fn show_scalar(value: Scalar, format: &Format) -> Value {
         (Scalar::Date(nanos), format) => show_date(nanos, format),
         (Scalar::Ip(ip), _) => ip_text(ip).into(),
         (Scalar::Text(text), _) => text.into(),
+        (Scalar::Point(point), format) => format.show_point(point),
         _ => Value::Null,
     }
 }

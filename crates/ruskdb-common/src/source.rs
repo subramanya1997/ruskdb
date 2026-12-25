@@ -159,6 +159,10 @@ pub(crate) fn merge_source(known: Option<&Value>, new: &Value) -> Result<()> {
 /// In `includes`, a `*` stands for one name or a part of it, and `**` for
 /// one or more names. If one of `excludes` has a `*`, it stands for any
 /// part of a path in all of them. That is how Elasticsearch reads them.
+///
+/// An object or list that loses all it had is not returned either. With a
+/// `*` in one of `excludes` it stays as an empty field, and it is lists that
+/// lose their empty members.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SourceFilter {
     /// Empty keeps every field that is not excluded.
@@ -167,6 +171,8 @@ pub struct SourceFilter {
     /// Whether to leave out vectors that are not named; if nothing is said it
     /// depends on the index.
     pub exclude_vectors: Option<bool>,
+    /// Paths of fields that are kept whatever the others say.
+    pub always: Vec<String>,
 }
 
 impl SourceFilter {
@@ -240,12 +246,12 @@ impl SourceFilter {
             }
             out.push_str(&serde_json::to_string(key).map_err(Error::internal)?);
             out.push(':');
-            let any = match kept == Kept::Wanted && !reaches_into(&self.excludes, &path) {
+            let any = match kept == Kept::Wanted && self.keeps_whole(&path) {
                 true => {
                     out.push_str(value.get());
                     true
                 }
-                false => self.pick_value(value.get(), &path, kept == Kept::Wanted, out)?,
+                false => self.pick_value(value.get(), &path, kept == Kept::Wanted, false, out)?,
             };
             if !any {
                 out.truncate(before);
@@ -256,18 +262,26 @@ impl SourceFilter {
         Ok(any)
     }
 
-    /// Writes what is wanted of a value, and returns whether that is
-    /// anything. If the value itself is `wanted`, it is there even if all
-    /// that is in it is excluded.
-    fn pick_value(&self, raw: &str, path: &str, wanted: bool, out: &mut String) -> Result<bool> {
+    /// Writes what is wanted of a value, which may be a member of a list,
+    /// and returns whether it is there at all.
+    fn pick_value(
+        &self,
+        raw: &str,
+        path: &str,
+        wanted: bool,
+        listed: bool,
+        out: &mut String,
+    ) -> Result<bool> {
         match raw.as_bytes().first() {
             Some(b'{') => {
                 let fields: BTreeMap<String, &RawValue> =
                     serde_json::from_str(raw).map_err(Error::internal)?;
-                Ok(self.pick_fields(&fields, path, out)? || wanted)
+                let any = self.pick_fields(&fields, path, out)?;
+                Ok(any || (wanted && self.stays_empty(fields.is_empty(), listed)))
             }
             Some(b'[') => {
                 let items: Vec<&RawValue> = serde_json::from_str(raw).map_err(Error::internal)?;
+                let was_empty = items.is_empty();
                 out.push('[');
                 let start = out.len();
                 for item in items {
@@ -275,13 +289,13 @@ impl SourceFilter {
                     if before > start {
                         out.push(',');
                     }
-                    if !self.pick_value(item.get(), path, wanted, out)? {
+                    if !self.pick_value(item.get(), path, wanted, true, out)? {
                         out.truncate(before);
                     }
                 }
                 let any = out.len() > start;
                 out.push(']');
-                Ok(any || wanted)
+                Ok(any || (wanted && self.stays_empty(was_empty, listed)))
             }
             _ => {
                 if wanted {
@@ -292,13 +306,48 @@ impl SourceFilter {
         }
     }
 
+    /// Whether a value with nothing in it is returned, as a member of a list
+    /// or as a field.
+    fn stays_empty(&self, was_empty: bool, listed: bool) -> bool {
+        if self.leaves_out_across() { !listed } else { was_empty }
+    }
+
+    /// Whether a `*` stands for more than one name.
+    fn leaves_out_across(&self) -> bool {
+        self.excludes.iter().any(|pattern| pattern.contains('*'))
+    }
+
     /// `source` with only the wanted fields.
     pub fn apply(&self, source: &Value) -> Value {
         let Value::Object(object) = source else { return source.clone() };
         Value::Object(self.object(object, ""))
     }
 
+    /// Whether nothing of the field at `path` is left out.
+    pub fn keeps_whole(&self, path: &str) -> bool {
+        self.is_always_kept(path) || self.wants(path) == Kept::Wanted && !reaches_into(&self.excludes, path)
+    }
+
+    fn is_always_kept(&self, path: &str) -> bool {
+        self.always.iter().any(|always| always == path)
+    }
+
+    /// Whether the field at `path` is left out with all that is in it.
+    pub fn drops(&self, path: &str) -> bool {
+        self.keeps(path) == Kept::Not
+    }
+
     fn keeps(&self, path: &str) -> Kept {
+        if self.is_always_kept(path) {
+            return Kept::Wanted;
+        }
+        match self.wants(path) {
+            Kept::Not if reaches_into(&self.always, path) => Kept::Perhaps,
+            kept => kept,
+        }
+    }
+
+    fn wants(&self, path: &str) -> Kept {
         // Named itself, or inside something named.
         let names = |pattern: &String| {
             glob(pattern, path)
@@ -310,12 +359,14 @@ impl SourceFilter {
         if self.includes.is_empty() {
             return Kept::Wanted;
         }
-        let across = self.excludes.iter().any(|pattern| pattern.contains('*'));
-        let keeps = |pattern: &String| match pattern.contains('*') && !across {
-            true => name_by_name(pattern, path),
-            false if names(pattern) => Kept::Wanted,
-            false if reaches_into(std::slice::from_ref(pattern), path) => Kept::Perhaps,
-            false => Kept::Not,
+        let across = self.leaves_out_across();
+        let inside = |pattern: &String| path.match_indices('.').any(|(at, _)| glob(pattern, &path[..at]));
+        let keeps = |pattern: &String| match pattern.contains('*') {
+            true if !across => name_by_name(pattern, path),
+            true if inside(pattern) => Kept::Wanted,
+            _ if names(pattern) => Kept::Wanted,
+            _ if reaches_into(std::slice::from_ref(pattern), path) => Kept::Perhaps,
+            _ => Kept::Not,
         };
         self.includes.iter().map(keeps).max().unwrap_or(Kept::Not)
     }
@@ -324,28 +375,28 @@ impl SourceFilter {
         let mut out = Map::new();
         for (key, inner) in object {
             let path = if prefix.is_empty() { key.clone() } else { format!("{prefix}.{key}") };
-            let kept = self.keeps(&path);
-            if kept != Kept::Not
-                && let Some(part) = self.part(inner, &path, kept == Kept::Wanted)
-            {
-                out.insert(key.clone(), part);
-            }
+            let part = match self.keeps(&path) {
+                Kept::Not => None,
+                Kept::Wanted if !reaches_into(&self.excludes, &path) => Some(inner.clone()),
+                kept => self.part(inner, &path, kept == Kept::Wanted, false),
+            };
+            out.extend(part.map(|part| (key.clone(), part)));
         }
         out
     }
 
-    /// What is wanted of a value, which is all there is if it is `wanted`
-    /// and nothing in it is excluded.
-    fn part(&self, value: &Value, path: &str, wanted: bool) -> Option<Value> {
+    /// What is wanted of a value, which may be a member of a list.
+    fn part(&self, value: &Value, path: &str, wanted: bool, listed: bool) -> Option<Value> {
+        let stays = |any: bool, was_empty: bool| any || (wanted && self.stays_empty(was_empty, listed));
         match value {
             Value::Object(object) => {
                 let part = self.object(object, path);
-                (wanted || !part.is_empty()).then_some(Value::Object(part))
+                stays(!part.is_empty(), object.is_empty()).then_some(Value::Object(part))
             }
             Value::Array(items) => {
-                let part: Vec<Value> =
-                    items.iter().filter_map(|item| self.part(item, path, wanted)).collect();
-                (wanted || !part.is_empty()).then_some(Value::Array(part))
+                let part = items.iter().filter_map(|item| self.part(item, path, wanted, true));
+                let part: Vec<Value> = part.collect();
+                stays(!part.is_empty(), items.is_empty()).then_some(Value::Array(part))
             }
             scalar => wanted.then(|| scalar.clone()),
         }
@@ -440,11 +491,44 @@ mod tests {
         }
         let part = kept(json!({ "includes": ["a", "b"], "excludes": ["*.secret"] }), None);
         assert_eq!(part.as_deref(), Some(r#"{"a":1.50,"b":{"c":2}}"#));
+        let part = kept(json!({ "includes": ["*b"], "excludes": ["*.secret"] }), None);
+        assert_eq!(part.as_deref(), Some(r#"{"ab":[{"x":1}],"b":{"c":2}}"#));
         assert_eq!(kept(json!({ "includes": ["z"] }), None).as_deref(), Some("{}"));
 
         let mut old = config(json!({ "enabled": false }), None).unwrap();
         old.format = 2;
         assert_eq!(KeptSource::of(&old), KeptSource::Whole);
+    }
+
+    /// The answers are those of Elasticsearch 9.6.
+    #[test]
+    fn what_loses_everything_goes() {
+        let doc = json!({
+            "a": { "b": { "c": 1, "x": 2 }, "e": {}, "l": [] },
+            "r": [{ "p": 1 }, { "p": 2, "q": 3 }, {}, 5],
+            "g": [[{ "p": 1 }], [], [[{ "p": 2 }]], "x"],
+        });
+        let a = json!({ "e": {}, "l": [] });
+        for (excludes, field, left) in [
+            (vec!["a.b.c", "a.b.x"], "a", a.clone()),
+            (vec!["a.b"], "a", a),
+            (vec!["a.b", "a.e", "a.l"], "a", Value::Null),
+            (vec!["r.p"], "r", json!([{ "q": 3 }, {}, 5])),
+            (vec!["g.p"], "g", json!([[], "x"])),
+            // With a star, wherever it is.
+            (vec!["a.*"], "a", json!({})),
+            (vec!["a.b.c", "a.b.x", "*.z"], "a", json!({ "b": {}, "e": {}, "l": [] })),
+            (vec!["*.p", "*.q"], "r", json!([5])),
+            (vec!["*.p"], "g", json!(["x"])),
+            (vec!["*.z"], "g", json!([[{ "p": 1 }], [[{ "p": 2 }]], "x"])),
+        ] {
+            let excludes: Vec<String> = excludes.into_iter().map(str::to_owned).collect();
+            let filter = SourceFilter { excludes, ..SourceFilter::default() };
+            let text = filter.apply_to_text(&doc.to_string()).unwrap();
+            let picked: Value = serde_json::from_str(text.get()).unwrap();
+            assert_eq!(picked[field], left, "{:?}", filter.excludes);
+            assert_eq!(filter.apply(&doc), picked, "{:?}", filter.excludes);
+        }
     }
 
     #[test]
