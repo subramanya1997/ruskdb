@@ -2292,6 +2292,7 @@ dependencies = [
  "bytes",
  "clap",
  "flate2",
+ "fs4",
  "futures",
  "moka",
  "parking_lot",

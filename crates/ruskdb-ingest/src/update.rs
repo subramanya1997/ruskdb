@@ -20,7 +20,6 @@ use futures::StreamExt;
 use parking_lot::Mutex;
 use ruskdb_common::{Error, Mapping, Problem, Result};
 use ruskdb_split::{Built, DocMapper, DocNumbers, Names, NewFields, ROUTING_FIELD, read_error};
-use tantivy::schema::Value as _;
 use tantivy::{DocAddress, TantivyDocument};
 use tokio::sync::{Semaphore, oneshot};
 
@@ -476,13 +475,11 @@ impl Worker {
             segments.iter().position(|s| s.segment_id().uuid_string() == place.segment).ok_or_else(gone)?;
         let segment = &segments[ordinal];
         let DocNumbers { version, seq_no } = numbers.of(segment)?.get(place.doc);
-        let mut now = Now { raw: Cow::Borrowed(""), version, seq_no: SeqNo::Known(seq_no), routing: None };
+        let mut now = Now { raw: None, version, seq_no: SeqNo::Known(seq_no), routing: None };
         if read {
             let address = DocAddress::new(ordinal as u32, place.doc);
             let doc: TantivyDocument = searcher.doc(address).map_err(read_error)?;
-            let source =
-                doc.get_first(self.mapper.source_field()).and_then(|v| v.as_str().map(str::to_owned));
-            now.raw = source.ok_or_else(|| Error::Index("a document without its source".into()))?.into();
+            now.raw = self.mapper.source_of(&doc).map(|source| source.to_owned().into());
         }
         if read || self.mapper.routing().matters() {
             now.routing = Names::open(segment, ROUTING_FIELD)?.of(place.doc)?.pop();
@@ -493,8 +490,9 @@ impl Worker {
 
 /// A document as it is after some of the steps of a chain.
 struct Now<'a> {
-    /// Its JSON. Empty if no step looks at it.
-    raw: Cow<'a, str>,
+    /// Its JSON. `None` if the index does not keep it, or if no step looks
+    /// at it.
+    raw: Option<Cow<'a, str>>,
     version: u64,
     seq_no: SeqNo,
     routing: Option<String>,
@@ -585,15 +583,15 @@ fn what_next(
         Upsert::Document(raw) => Some(raw),
     };
     let source = match (now, insert) {
-        (Some(now), _) => &*now.raw,
-        (None, Some(raw)) => raw,
+        (Some(now), _) => source_now(context, id, now)?,
+        (None, Some(raw)) => raw.into(),
         (None, None) => return Ok(Next::Missing),
     };
     match &update.script {
         Some(script) if now.is_some() || script.on_insert => {
             let known =
                 now.map(|now| (now.version, routing_after(update, &step.inputs[step.input], Some(now))));
-            let subject = Subject { index: context.index, id, source, known };
+            let subject = Subject { index: context.index, id, source: &source, known };
             Ok(match context.limits.script_time.charge(step.waiter, || script.run(&subject))? {
                 Verdict::Write(raw) => Next::Written(raw, outcome),
                 Verdict::Delete => Next::Removed,
@@ -601,12 +599,23 @@ fn what_next(
                 Verdict::Nothing => Next::Declined,
             })
         }
-        None if now.is_some() => match merge(source, changes)? {
+        None if now.is_some() => match merge(&source, changes)? {
             (_, false) if update.detect_noop => Ok(Next::Kept),
             (merged, _) => Ok(Next::Written(merged, outcome)),
         },
         _ => Ok(Next::Written(source.to_string(), outcome)),
     }
+}
+
+/// What a search would return of a document, also if it has only just been
+/// written.
+fn source_now<'a>(context: &Context<'_>, id: &str, now: &'a Now<'_>) -> Result<Cow<'a, str>> {
+    let kept = context.mapper.kept_source();
+    let source = now.raw.as_deref().map(|raw| kept.apply(raw.into())).transpose()?;
+    source.flatten().ok_or_else(|| {
+        let reason = format!("[{id}]: document source missing");
+        in_index(Problem::bad("document_source_missing_exception", reason), context.index, context.uuid)
+    })
 }
 
 /// The routing value of a document once it is updated. A script leaves it the
@@ -691,7 +700,8 @@ fn work_out(
             Action::Create | Action::Index => {
                 (built, touched) = (None, true);
                 let routing = input.routing.clone();
-                match now.replace(Now { raw: Cow::Borrowed(&input.raw), version, seq_no, routing }) {
+                let raw = Some(Cow::Borrowed(input.raw.as_str()));
+                match now.replace(Now { raw, version, seq_no, routing }) {
                     Some(_) => as_new(Outcome::Updated),
                     None => as_new(Outcome::Created),
                 }
@@ -713,7 +723,7 @@ fn work_out(
                 let next = what_next(context, &chain.id, step, update, now.as_ref());
                 let next = next.and_then(|next| {
                     let left = match &next {
-                        Next::Kept => now.as_ref().map(|now| &*now.raw),
+                        Next::Kept => now.as_ref().and_then(|now| now.raw.as_deref()),
                         Next::Written(raw, _) => Some(raw.as_str()),
                         Next::Missing | Next::Declined | Next::Removed => None,
                     };
@@ -727,7 +737,7 @@ fn work_out(
                         built = Some(build(&raw)?);
                         touched = true;
                         let routing = routing_after(update, input, now.as_ref()).map(str::to_owned);
-                        now = Some(Now { raw: Cow::Owned(raw), version, seq_no, routing });
+                        now = Some(Now { raw: Some(raw.into()), version, seq_no, routing });
                         Ok(outcome)
                     }
                     Next::Removed => {
@@ -743,7 +753,8 @@ fn work_out(
                     (Ok(Outcome::Deleted), _) => as_new(Outcome::Deleted),
                     (Ok(Outcome::Declined), _) => Outcome::Declined.into(),
                     (Ok(outcome), Some(now)) if outcome != Outcome::Missing => {
-                        let source = update.return_source.then(|| now.raw.to_string());
+                        let source =
+                            now.raw.as_ref().filter(|_| update.return_source).map(|raw| raw.to_string());
                         Done { source, version: now.version, seq_no: now.seq_no, ..outcome.into() }
                     }
                     (Ok(_), _) => missing(context),
@@ -758,7 +769,7 @@ fn work_out(
             let version = NewVersion::Exactly(deleted_version.unwrap_or(1));
             End::Removed(Change { place: None, version, remember: true })
         }
-        (true, Some(now)) => match built.map_or_else(|| build(&now.raw), Ok) {
+        (true, Some(now)) => match built.map_or_else(|| build(now.raw.as_deref().unwrap_or_default()), Ok) {
             Ok(Built { doc, times, .. }) => {
                 let place = match now.seq_no {
                     SeqNo::Place(place) => Some(place),
@@ -766,7 +777,8 @@ fn work_out(
                 };
                 let version = NewVersion::Exactly(now.version);
                 let change = Change { place, version, remember: false };
-                End::Written { doc, times, bytes: now.raw.len(), routing: now.routing, change }
+                let bytes = now.raw.map_or(0, |raw| raw.len());
+                End::Written { doc, times, bytes, routing: now.routing, change }
             }
             // Checked before it got here. If it fails all the same, none of
             // it has happened.

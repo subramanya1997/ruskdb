@@ -5,6 +5,8 @@ use std::collections::HashMap;
 use ruskdb_common::{Error, Problem, Result};
 use ruskdb_metastore::Expand;
 
+use crate::warnings::warn;
+
 pub(super) type Params = HashMap<String, String>;
 
 /// Whether a parameter that is on or off is on. Naming it is enough.
@@ -73,6 +75,13 @@ pub(super) fn unrecognized<'a>(
 /// and otherwise as in `usual`.
 pub(super) fn expand(params: &Params, usual: Expand) -> Result<Expand> {
     let mut expand = usual;
+    if params.contains_key("ignore_throttled") {
+        warn(
+            "[ignore_throttled] parameter is deprecated because frozen indices have been deprecated. Consider cold \
+             or frozen tiers in place of frozen indices."
+                .into(),
+        );
+    }
     if let Some(states) = params.get("expand_wildcards") {
         (expand.open, expand.closed, expand.hidden) = (false, false, false);
         for state in states.split(',') {
