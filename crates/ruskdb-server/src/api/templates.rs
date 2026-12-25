@@ -1,6 +1,7 @@
 //! Template endpoints.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use axum::Json;
 use axum::body::Bytes;
@@ -8,6 +9,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use ruskdb_common::{Error, Mapping, Problem, Result};
+use ruskdb_metastore::Own;
 use ruskdb_metastore::names::matches;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -19,7 +21,7 @@ use super::options::{Params, flag};
 use super::stream_options::IN_TEMPLATE;
 use super::{ApiResult, json_body, settings};
 use crate::Node;
-use crate::streams::prepare;
+use crate::streams::{add_own, prepare};
 use crate::templates::{
     ComponentTemplate, Content, IndexTemplate, LegacyTemplate, StreamTemplate, Templates, failed_validation,
     invalid_template, problem,
@@ -472,14 +474,18 @@ pub(super) async fn delete_legacy_template(State(node): State<Node>, Path(name):
     acknowledged()
 }
 
-/// What an index would be like, and which other templates match some of the
-/// same names.
-fn simulated(all: &Templates, name: &str, index: &str, params: &Params) -> Result<Value> {
+/// What an index would be like, with what the data stream of that name says
+/// itself if there is one, and which other templates match some of the same
+/// names.
+fn simulated(all: &Templates, name: &str, index: &str, own: Option<&Own>, params: &Params) -> Result<Value> {
     let template = &all.index[name];
     let style = Style::of(params);
     // Names of aliases that depend on the index are shown as they are in
     // the template.
     let mut design = all.compose(index, template)?;
+    if let Some(own) = own {
+        add_own(&mut design, own)?;
+    }
     if template.data_stream.is_some() {
         prepare(&mut design.config, None)?;
     }
@@ -526,8 +532,10 @@ pub(super) async fn simulate_index(
         let template = read_index_template(TRIED, &body_of(&body)?)?;
         templates = node.with_template(&templates, TRIED, template)?.into();
     }
+    let streams = node.metastore.streams(Duration::ZERO).await?;
+    let own = streams.get(&index).map(|stream| &stream.own);
     Ok(Json(match templates.matching(&index, false) {
-        Some((name, _)) => simulated(&templates, name, &index, &params)?,
+        Some((name, _)) => simulated(&templates, name, &index, own, &params)?,
         None => json!({}),
     }))
 }
@@ -552,7 +560,7 @@ pub(super) async fn simulate_template(
         let reason = format!("unable to simulate template [{name}] that does not exist");
         return Err(Error::invalid(reason).into());
     }
-    Ok(Json(simulated(&templates, &name, "simulated", &params)?))
+    Ok(Json(simulated(&templates, &name, "simulated", None, &params)?))
 }
 
 pub(super) async fn simulate_new_template(

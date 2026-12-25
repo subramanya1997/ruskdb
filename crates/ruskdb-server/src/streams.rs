@@ -29,7 +29,7 @@ pub(crate) use self::aging::{
 pub(crate) use self::failures::{Kept, Refused, is_blocked, with_suppressed};
 pub use self::lifecycle::keep_to_lifecycles;
 pub(crate) use self::logs::{LOGS, LogStreams, may_be_logs};
-pub(crate) use self::own::{Outlook, Reach, next_config, reach};
+pub(crate) use self::own::{Outlook, Reach, add_own, next_config, reach};
 pub(crate) use self::times::{joined, prepare};
 use crate::Node;
 use crate::api::settings;

@@ -48,9 +48,14 @@ pub(crate) struct Outlook {
 /// An index of a stream as the template and the stream have it.
 pub(super) fn design(templates: &Templates, stream: &str, index: &str, own: &Own) -> Result<Design> {
     let mut design = templates.compose(index, template_of(templates, stream)?)?;
-    let settings = (!own.settings.is_empty()).then(|| json!(own.settings));
-    design.add(&Content { settings, mappings: own.mappings.clone(), ..Content::default() })?;
+    add_own(&mut design, own)?;
     Ok(design)
+}
+
+/// Puts what a stream says itself over what its template does.
+pub(crate) fn add_own(design: &mut Design, own: &Own) -> Result<()> {
+    let settings = (!own.settings.is_empty()).then(|| json!(own.settings));
+    design.add(&Content { settings, mappings: own.mappings.clone(), ..Content::default() })
 }
 
 /// What the next index of a stream is going to be like, if there can be one.

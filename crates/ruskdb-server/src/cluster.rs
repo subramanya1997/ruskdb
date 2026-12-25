@@ -123,6 +123,7 @@ const ALLOWED: &[&str] = &["search.allow_expensive_queries", "search.default_all
 const NOT_YET: &[&str] = &[
     "action.",
     "cluster.blocks.",
+    "cluster.lifecycle.",
     "cluster.remote.",
     "data_stream.",
     "data_streams.",
