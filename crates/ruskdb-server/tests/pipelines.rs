@@ -375,6 +375,19 @@ async fn writes_can_be_rehearsed() {
     assert_eq!((status, reason(&answer)), (400, "the documents are for more than 100 indexes"));
 }
 
+/// Trying something out takes no more room than its answer may have.
+#[tokio::test(flavor = "multi_thread")]
+async fn answers_of_trials_are_limited() {
+    let api = Api::new();
+    let step = json!({ "set": { "field": "n", "value": 1 } });
+    let docs = json!([{ "_source": { "text": "x".repeat(2 << 20) } }]);
+    let body =
+        |steps: usize| json!({ "pipeline": { "processors": vec![step.clone(); steps] }, "docs": docs });
+    api.ok("POST", "/_ingest/pipeline/_simulate?verbose=true", body(5)).await;
+    let (status, answer) = api.call("POST", "/_ingest/pipeline/_simulate?verbose=true", body(60)).await;
+    assert_eq!((status, reason(&answer).contains("more than 100 MB")), (400, true), "{status}");
+}
+
 /// Which index of a stream takes a measurement is decided by the time that
 /// its pipelines leave it with.
 #[tokio::test(flavor = "multi_thread")]
