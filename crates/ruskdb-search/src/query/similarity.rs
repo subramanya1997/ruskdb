@@ -13,7 +13,9 @@ use tantivy::columnar::ColumnIndex;
 use tantivy::columnar::column_index::MultiValueIndex;
 use tantivy::fieldnorm::FieldNormReader;
 use tantivy::index::SegmentId;
-use tantivy::query::{Bm25StatisticsProvider, EnableScoring, Explanation, Query, Weight};
+use tantivy::query::{
+    Bm25StatisticsProvider, EnableScoring, Explanation, PhrasePrefixQuery, PhraseQuery, Query, Weight,
+};
 use tantivy::schema::{Field, FieldType};
 use tantivy::{Score, Searcher, SegmentReader, Term};
 
@@ -206,17 +208,28 @@ pub(crate) fn with_field_stats<T>(
     }
 }
 
-/// One of tantivy's queries on one field, scored with the numbers of that
-/// field.
+/// A phrase as tantivy finds it, scored with the numbers of its field.
 #[derive(Debug, Clone)]
 pub(crate) struct FieldQuery {
     field: Field,
     inner: Arc<dyn Query>,
+    /// What tantivy's queries do not tell: the words with their places, and
+    /// whether the last one is only the beginning of a word.
+    pub words: Vec<(usize, Term)>,
+    pub slop: u32,
+    pub is_begun: bool,
 }
 
 impl FieldQuery {
-    pub fn boxed(field: Field, inner: Box<dyn Query>) -> Box<dyn Query> {
-        Box::new(Self { field, inner: inner.into() })
+    pub fn loose(field: Field, words: Vec<(usize, Term)>, slop: u32) -> Box<dyn Query> {
+        let inner = PhraseQuery::new_with_offset_and_slop(words.clone(), slop);
+        Box::new(Self { field, inner: Arc::new(inner), words, slop, is_begun: false })
+    }
+
+    pub fn begun(field: Field, words: Vec<(usize, Term)>, expansions: u32) -> Box<dyn Query> {
+        let mut inner = PhrasePrefixQuery::new_with_offset(words.clone());
+        inner.set_max_expansions(expansions);
+        Box::new(Self { field, inner: Arc::new(inner), words, slop: 0, is_begun: true })
     }
 
     pub fn inner(&self) -> &dyn Query {

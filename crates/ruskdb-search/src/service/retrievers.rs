@@ -1,16 +1,19 @@
 //! Searching with a retriever that has parts.
 //!
 //! What finds documents to begin with is a search of its own, and so is each
-//! part that scores them once more. What they come to is a list of documents
-//! with scores, and the search that was asked for then runs like any other,
-//! with that list in the place of its query. The total and the aggregations
-//! are not about the list but about everything the first search has found.
+//! part that scores them once more. Where the lists of several retrievers
+//! become one, each of those has such a search. What they come to is a list of
+//! documents with scores, and the search that was asked for then runs like any
+//! other, with that list in the place of its query. The total and the
+//! aggregations are not about the list but about everything the first searches
+//! have found.
 
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-use futures::{StreamExt, TryStreamExt};
+use futures::future::BoxFuture;
+use futures::{FutureExt, StreamExt, TryStreamExt};
 use ruskdb_common::{Error, FailedShard, Problem, Result};
 use ruskdb_split::SegmentVectors;
 use ruskdb_vector::Numbers;
@@ -25,7 +28,9 @@ use super::{Moment, OpenSplit, Part, SearchService, join_err};
 use crate::aggs;
 use crate::knn::{Knn, Known, Nearest, VectorReader, Vectors, choose};
 use crate::query::mishap::{Abandoned, Mishap};
-use crate::request::{Action, Diversify, Pin, Retriever, SearchRequest, Step, TrackTotal, window};
+use crate::request::{
+    Action, Diversify, Fusion, Pin, Retriever, SearchRequest, Source, Step, TrackTotal, window,
+};
 use crate::response::SearchResponse;
 use crate::top;
 use crate::turn::{self, Pace};
@@ -39,6 +44,8 @@ const MAX_PRODUCTS: usize = 16 << 30;
 const READ_TOGETHER: usize = 16;
 /// Documents that may be pinned, in all indexes together.
 const MAX_FOUND: usize = 10_000;
+/// Retrievers that search at the same time, of those whose lists are merged.
+const TOGETHER: usize = 4;
 
 /// A document and the score it has so far.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -63,6 +70,31 @@ struct Found {
     best: Vec<Place>,
     total: u64,
     capped: bool,
+}
+
+/// What a retriever comes to.
+struct Outcome {
+    /// The best first.
+    best: Vec<Place>,
+    all: Extent,
+    /// The queries it began with, as they were asked.
+    asked: Vec<Value>,
+    /// How many documents its searches were to return, at most.
+    size: usize,
+}
+
+/// All that a retriever finds, of which the best may only be a part.
+enum Extent {
+    /// There are no more than the best.
+    Best,
+    /// What any of the queries matches, and documents that are known.
+    Matching {
+        queries: Vec<Value>,
+        known: Vec<Place>,
+        /// How many that is, and whether it is only counted so far, if a
+        /// search has counted them.
+        counted: Option<(u64, bool)>,
+    },
 }
 
 /// A search with a retriever, as far as it has come.
@@ -90,18 +122,11 @@ impl SearchService {
         aggs: Option<&Arc<aggs::Request>>,
         moment: Moment<'_>,
     ) -> Result<SearchResponse> {
-        let base = &retriever.base;
-        let has_pins = retriever.steps.iter().any(|step| matches!(step.action, Action::Pin(_)));
         let wants_total = request.track_total != TrackTotal::No;
         // Only what has been ranked is there at all, if scores decide.
-        // Documents that are put first are there whatever their score, so
-        // with them it is what has the score and what is put first.
         let least = request.min_score.filter(|least| *least > 0.0);
-        let only_ranked = least.is_some() || (!has_pins && base.min_score.is_some_and(|least| least > 0.0));
-        let looks_at_all = !only_ranked
-            && (aggs.is_some()
-                || (wants_total && (has_pins || request.post_filter.is_some() || request.slice.is_some())));
-        let counts = wants_total && !looks_at_all && !only_ranked;
+        let is_narrowed = request.post_filter.is_some() || request.slice.is_some();
+        let counts = wants_total && least.is_none() && aggs.is_none() && !is_narrowed;
 
         let mut course = Course {
             service: self,
@@ -113,74 +138,20 @@ impl SearchService {
             failures: Vec::new(),
             timed_out: false,
         };
-        let by_vector = !base.knn.is_empty();
-        let mut first = SearchRequest {
-            query: base.query.clone(),
-            knn: base.knn.clone(),
-            sort: base.sort.clone(),
-            min_score: base.min_score,
-            collapse: base.collapse.clone(),
-            track_total: if counts && !by_vector { request.track_total } else { TrackTotal::No },
-            ..course.common()
-        };
-        let mut steps = &retriever.steps[..];
-        let Some(next) = steps.first() else {
-            return Err(Error::internal("a retriever without parts has a search of its own"));
-        };
-        first.size = next.action.window();
-        // Both are one search.
-        if let Action::Rescore(passes) = &next.action {
-            first.rescore = passes.clone();
-            steps = &steps[1..];
-        }
-        let nearest = first.size;
-        let mut child = retriever.base_kind();
-        let failed = |error| in_child(next.action.kind(), child, error);
-        let Found { mut best, mut total, capped } = course.search(parts, &first).await.map_err(failed)?;
-        if by_vector {
-            total = best.len() as u64;
-        }
-        course.named.extend(retriever.base_name().map(|name| (name.clone(), best.clone())));
-        if steps.len() < retriever.steps.len() {
-            child = next.action.kind();
-            course.named.extend(next.name.clone().map(|name| (name, best.clone())));
-        }
-        let mut everything = if by_vector { best.clone() } else { Vec::new() };
-        for Step { name, action } in steps {
-            let kind = action.kind();
-            best = match action {
-                Action::Rescore(passes) => {
-                    let again = SearchRequest {
-                        knn: vec![course.known(&best, Vec::new())],
-                        size: window(passes),
-                        rescore: passes.clone(),
-                        ..course.common()
-                    };
-                    let again = course.search(parts, &again).await;
-                    again.map_err(|error| in_child(kind, child, error))?.best
-                }
-                Action::Diversify(diversify) => course.diversified(diversify, child, best).await?,
-                Action::Pin(pin) => {
-                    let pinned = course.pinned(pin).await?;
-                    everything.retain(|place| !pinned.iter().any(|pin| pin.address() == place.address()));
-                    everything.extend(&pinned);
-                    let mut there: HashSet<_> = pinned.iter().map(Place::address).collect();
-                    let mut all = pinned;
-                    all.extend(best.into_iter().filter(|place| there.insert(place.address())));
-                    all.truncate(pin.window);
-                    all
-                }
-            };
-            course.named.extend(name.clone().map(|name| (name, best.clone())));
-            child = kind;
-        }
+        let Outcome { best, all, mut asked, size } =
+            course.run(retriever, request.size.max(1), counts).await?;
+        let all = if least.is_some() { Extent::Best } else { all };
+        let only_ranked = matches!(all, Extent::Best);
 
         let named = std::mem::take(&mut course.named);
         let ranked = SearchRequest {
             retriever: None,
             knn: vec![course.known(&best, named)],
-            found_by: base.query.clone(),
-            nearest: Some(nearest),
+            found_by: match asked.len() {
+                0 | 1 => asked.pop(),
+                _ => Some(json!({ "bool": { "should": asked } })),
+            },
+            nearest: Some(size),
             min_score: least,
             aggs: request.aggs.clone().filter(|_| only_ranked),
             track_total: TrackTotal::Exact,
@@ -189,28 +160,42 @@ impl SearchService {
             timeout: None,
             ..request.clone()
         };
-        let all = looks_at_all.then(|| SearchRequest {
-            query: base.query.clone().or_else(|| (!by_vector).then(|| json!({ "match_all": {} }))),
-            knn: if everything.is_empty() && !by_vector {
-                Vec::new()
-            } else {
-                vec![course.known(&everything, Vec::new())]
-            },
-            nearest: Some(nearest),
-            size: 0,
-            min_score: base.min_score,
-            post_filter: request.post_filter.clone(),
-            slice: request.slice.clone(),
-            aggs: request.aggs.clone(),
-            fields: request.fields.clone(),
-            typed_keys: request.typed_keys,
-            track_total: request.track_total,
-            ..course.common()
-        });
+        let mut counted = None;
+        let everything = match all {
+            Extent::Matching { counted: found @ Some(_), .. } if counts => {
+                counted = found;
+                None
+            }
+            Extent::Matching { mut queries, known, .. } if aggs.is_some() || wants_total => {
+                let has_query = !queries.is_empty();
+                Some(SearchRequest {
+                    query: match queries.len() {
+                        0 | 1 => queries.pop(),
+                        _ => Some(json!({ "bool": { "should": queries } })),
+                    },
+                    // Without a query it is about these, even if there are
+                    // none.
+                    knn: match has_query && known.is_empty() {
+                        true => Vec::new(),
+                        false => vec![course.known(&known, Vec::new())],
+                    },
+                    nearest: Some(size),
+                    size: 0,
+                    post_filter: request.post_filter.clone(),
+                    slice: request.slice.clone(),
+                    aggs: request.aggs.clone(),
+                    fields: request.fields.clone(),
+                    typed_keys: request.typed_keys,
+                    track_total: request.track_total,
+                    ..course.common()
+                })
+            }
+            _ => None,
+        };
         // Boxed, as these are searches within a search.
         let moment = course.moment;
         let about_all = async {
-            match &all {
+            match &everything {
                 Some(all) => Box::pin(self.search_with(parts, all, aggs, moment)).await.map(Some),
                 None => Ok(None),
             }
@@ -228,11 +213,9 @@ impl SearchService {
                 response.failures.extend(all.failures);
             }
             None => {
-                if !only_ranked {
-                    response.total = total;
-                }
+                response.total = counted.map_or(response.total, |(total, _)| total);
                 response.total_is_lower_bound = false;
-                limit_total(&mut response, request, capped && !only_ranked);
+                limit_total(&mut response, request, counted.is_some_and(|(_, capped)| capped));
             }
         }
         response.timed_out |= course.timed_out;
@@ -263,7 +246,194 @@ fn in_child(kind: &str, child: &str, error: Error) -> Error {
     }
 }
 
-impl Course<'_> {
+impl<'a> Course<'a> {
+    /// Another one that begins in the same place.
+    fn beside(&self) -> Self {
+        Self { open: HashMap::new(), named: Vec::new(), failures: Vec::new(), timed_out: false, ..*self }
+    }
+
+    /// Runs a retriever that is one of several. Boxed, as it may be made of
+    /// several itself.
+    fn run_apart<'b>(
+        mut self,
+        retriever: &'b Retriever,
+        size: usize,
+    ) -> BoxFuture<'b, (Self, Result<Outcome>)>
+    where
+        'a: 'b,
+    {
+        async move {
+            let outcome = self.run(retriever, size, false).await;
+            (self, outcome)
+        }
+        .boxed()
+    }
+
+    /// What a retriever comes to, of which `size` documents are wanted if it
+    /// does not say itself how many. If `counts` is set, its search is asked
+    /// how many there are in all.
+    async fn run(&mut self, retriever: &Retriever, size: usize, counts: bool) -> Result<Outcome> {
+        let mut steps = &retriever.steps[..];
+        let mut child = retriever.source_kind();
+        // Whether a score is needed to be found at all.
+        let mut is_scored = false;
+        let mut outcome = match &retriever.source {
+            Source::Fusion(fusion) => self.fused(fusion).await?,
+            Source::Search(base) => {
+                let first = steps.first();
+                let has_pins = steps.iter().any(|step| matches!(step.action, Action::Pin(_)));
+                is_scored = base.min_score.is_some_and(|least| least > 0.0);
+                let size = first.map_or(size, |step| step.action.window());
+                let counts = counts && !has_pins && !(is_scored && first.is_some());
+                let mut search = SearchRequest { size, ..base.as_ref().clone() };
+                // Both are one search.
+                if let Some(Step { action: Action::Rescore(passes), .. }) = first {
+                    search.rescore = passes.clone();
+                    steps = &steps[1..];
+                }
+                let found = self.found(search, counts).await;
+                found.map_err(|error| match first {
+                    Some(step) => in_child(step.action.kind(), child, error),
+                    None => error,
+                })?
+            }
+        };
+        let Outcome { best, all, .. } = &mut outcome;
+        let name = retriever.source_name();
+        self.named.extend(name.map(|name| (name.clone(), best.clone())));
+        if steps.len() < retriever.steps.len() {
+            let Step { name, action } = &retriever.steps[0];
+            child = action.kind();
+            self.named.extend(name.clone().map(|name| (name, best.clone())));
+            if is_scored {
+                *all = Extent::Best;
+            }
+        }
+        for Step { name, action } in steps {
+            let kind = action.kind();
+            let before = std::mem::take(best);
+            *best = match action {
+                Action::Rescore(passes) => {
+                    let again = SearchRequest {
+                        knn: vec![self.known(&before, Vec::new())],
+                        size: window(passes),
+                        rescore: passes.clone(),
+                        ..self.common()
+                    };
+                    let again = self.search(self.parts, &again).await;
+                    again.map_err(|error| in_child(kind, child, error))?.best
+                }
+                Action::Diversify(diversify) => self.diversified(diversify, child, before).await?,
+                Action::Pin(pin) => {
+                    let pinned = self.pinned(pin).await?;
+                    if let Extent::Matching { known, counted, .. } = all {
+                        known.retain(|place| !pinned.iter().any(|pin| pin.address() == place.address()));
+                        known.extend(&pinned);
+                        *counted = None;
+                    }
+                    let mut there: HashSet<_> = pinned.iter().map(Place::address).collect();
+                    let mut together = pinned;
+                    together.extend(before.into_iter().filter(|place| there.insert(place.address())));
+                    together.truncate(pin.window);
+                    together
+                }
+            };
+            if is_scored && !matches!(action, Action::Pin(_)) {
+                *all = Extent::Best;
+            }
+            self.named.extend(name.clone().map(|name| (name, best.clone())));
+            child = kind;
+        }
+        Ok(outcome)
+    }
+
+    /// What the search of a retriever finds.
+    async fn found(&mut self, base: SearchRequest, counts: bool) -> Result<Outcome> {
+        let SearchRequest { query, knn, sort, min_score, collapse, rescore, size, .. } = base;
+        let asked: Vec<Value> = query.iter().cloned().collect();
+        let by_vector = !knn.is_empty();
+        let search = SearchRequest {
+            query,
+            knn,
+            sort,
+            min_score,
+            collapse,
+            rescore,
+            size,
+            track_total: if counts && !by_vector { self.request.track_total } else { TrackTotal::No },
+            ..self.common()
+        };
+        let Found { best, total, capped } = self.search(self.parts, &search).await?;
+        let all = if by_vector {
+            let counted = Some((best.len() as u64, false));
+            Extent::Matching { queries: Vec::new(), known: best.clone(), counted }
+        } else {
+            let mut query = asked.first().cloned().unwrap_or_else(|| json!({ "match_all": {} }));
+            if let Some(least) = min_score.filter(|least| *least > 0.0) {
+                query = json!({ "function_score": { "query": query, "min_score": least } });
+            }
+            Extent::Matching {
+                queries: vec![query],
+                known: Vec::new(),
+                counted: counts.then_some((total, capped)),
+            }
+        };
+        Ok(Outcome { best, all, asked, size })
+    }
+
+    /// What several retrievers find, as one list.
+    async fn fused(&mut self, fusion: &Fusion) -> Result<Outcome> {
+        let mut runs = Vec::new();
+        for child in &fusion.children {
+            runs.push(self.beside().run_apart(&child.retriever, fusion.window));
+        }
+        let runs: Vec<(Self, Result<Outcome>)> =
+            futures::stream::iter(runs).buffered(TOGETHER).collect().await;
+        let mut merged: HashMap<(usize, usize, DocAddress), Place> = HashMap::new();
+        let (mut queries, mut known, mut asked) = (Vec::new(), Vec::new(), Vec::new());
+        let mut size = fusion.window;
+        for (child, (course, outcome)) in fusion.children.iter().zip(runs) {
+            let mut outcome =
+                outcome.map_err(|error| in_child(fusion.kind(), child.retriever.kind(), error))?;
+            self.open.extend(course.open);
+            self.named.extend(course.named);
+            self.failures.extend(course.failures);
+            self.timed_out |= course.timed_out;
+            asked.append(&mut outcome.asked);
+            size = size.max(outcome.size);
+            match outcome.all {
+                Extent::Best => known.extend(&outcome.best),
+                Extent::Matching { queries: some, known: more, .. } => {
+                    queries.extend(some);
+                    known.extend(more);
+                }
+            }
+            outcome.best.truncate(fusion.window);
+            let scores = outcome.best.iter().map(|place| place.score).collect();
+            let shares = fusion.merge.shares(scores, child.normalizer, child.weight);
+            for (place, share) in outcome.best.iter().zip(shares) {
+                let sum = merged.entry(place.address()).or_insert(Place { score: 0.0, ..*place });
+                sum.score = (sum.score + share).clamp(f32::MIN, f32::MAX);
+            }
+        }
+        let mut best: Vec<Place> = merged.into_values().collect();
+        if let Some(least) = fusion.least {
+            best.retain(|place| place.score >= least);
+        }
+        best.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.address().cmp(&b.address())));
+        best.truncate(fusion.window);
+        let all = match fusion.least.is_some_and(|least| least > 0.0) {
+            true => Extent::Best,
+            false => {
+                let mut there = HashSet::new();
+                known.retain(|place| there.insert(place.address()));
+                let counted = queries.is_empty().then_some((known.len() as u64, false));
+                Extent::Matching { queries, known, counted }
+            }
+        };
+        Ok(Outcome { best, all, asked, size })
+    }
+
     /// What all searches have in common that this one is made of.
     fn common(&self) -> SearchRequest {
         SearchRequest {

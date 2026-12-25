@@ -75,7 +75,7 @@ impl<'a> Everywhere<'a> {
             return Ok(Vec::new());
         }
         let ctx = service.context(&part.manifest)?;
-        let (index, schema) = (part.manifest.config.name.as_str(), ctx.builder.mapper().schema());
+        let (index, mapper) = (part.manifest.config.name.as_str(), ctx.builder.mapper());
         let request = part.filter.as_ref().map(|filter| filtered(self.request, filter));
         let query = request.as_ref().unwrap_or(self.request).query.as_ref();
         let bounds = match (query, &ctx.config.timestamp_field) {
@@ -89,7 +89,7 @@ impl<'a> Everywhere<'a> {
             if until.is_some_and(|until| Instant::now() >= until) {
                 break;
             }
-            let opening = some.iter().map(|split| service.reader(index, split, schema, opened));
+            let opening = some.iter().map(|split| service.reader(index, split, mapper, opened));
             let open = futures::future::try_join_all(opening).await?;
             splits.extend(open.iter().map(|open| open.stats.split().clone()));
         }

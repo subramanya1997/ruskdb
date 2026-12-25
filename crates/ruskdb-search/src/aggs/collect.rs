@@ -25,6 +25,7 @@ pub(crate) struct Bound {
     pub everything: Option<Box<dyn Query>>,
     /// By number of the aggregation.
     pub shapes: Vec<Shape>,
+    pub levels: Vec<Option<usize>>,
     /// Whether no other index takes part.
     pub only_index: bool,
     /// Whether values may have to be made, which takes knowing for which
@@ -94,8 +95,18 @@ impl Bound {
             let (ordinal, base, budget) = (*ordinal, *base, &budget);
             let (sight, meters) = (&Sight::default(), self.meters.as_ref());
             let doc_counts = if self.has_doc_counts { DocCounts::open(reader)? } else { None };
-            let doc_counts = doc_counts.as_ref();
-            let segment = Segment { reader, split, ordinal, base, alone, budget, sight, meters, doc_counts };
+            let segment = Segment {
+                reader,
+                split,
+                ordinal,
+                base,
+                alone,
+                budget,
+                sight,
+                meters,
+                doc_counts: doc_counts.as_ref(),
+                documents: None,
+            };
             self.segment(&segment, weight.as_deref(), scored, beyond.as_deref())
         })?;
         let count = per_segment.iter().map(|(count, _)| count).sum();

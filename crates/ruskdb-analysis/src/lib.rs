@@ -157,6 +157,9 @@ pub(crate) struct Tokens {
     /// For each byte of the text, its place in the text before the character
     /// filters, in UTF-16 units. Only there if a filter asks for it.
     pub(crate) offsets: Option<Arc<Vec<usize>>>,
+    /// Whether a part that a word has twice, all parts of which are kept in
+    /// one place, is there twice.
+    pub(crate) repeats: bool,
 }
 
 fn bad(msg: impl Into<String>) -> Error {
@@ -228,15 +231,19 @@ impl std::fmt::Debug for Analyzer {
 
 impl Analyzer {
     /// The words of `text`: its tokens before a final shingle or edge
-    /// n-gram filter. This is what an index stores.
+    /// n-gram filter. This is what an index stores. Where they are is told
+    /// for the text after the character filters.
     pub fn words(&self, text: &str) -> Vec<Token> {
-        self.run(text, true)
+        self.kept(self.all_words(&chars::apply(&self.0.parts.char_filters, text), text, false))
     }
 
-    /// The same words, for indexing: their byte ranges are not mapped back
-    /// through character filters, which nothing reads at that point.
-    pub fn words_for_index(&self, text: &str) -> Vec<Token> {
-        self.run(text, false)
+    /// The same words, with where they are in `text`. A word that an index
+    /// has once in a place is there as often as the text has it.
+    pub fn words_in_place(&self, text: &str) -> Vec<Token> {
+        let source = analyze::Source::filtered(&self.0.parts.char_filters, text);
+        let mut words = self.kept(self.all_words(source.text(), text, true));
+        source.take_back(text, &mut words);
+        words
     }
 
     /// How many words an index stores of `text`.
@@ -247,44 +254,29 @@ impl Analyzer {
             && inner.indexed.iter().all(|filter| filter.only_respells());
         // Whatever its letters become, such a word is not too long.
         let counted = || inner.parts.tokenizer.part.count(text, MAX_TOKEN_BYTES / 4);
-        is_plain.then(counted).flatten().unwrap_or_else(|| self.words_for_index(text).len())
+        is_plain.then(counted).flatten().unwrap_or_else(|| self.words(text).len())
     }
 
-    fn run(&self, text: &str, original_ranges: bool) -> Vec<Token> {
-        let (tokens, origin) = self.all_words(text, original_ranges);
-        let mut tokens = tokens.list;
-        // An empty text may be a word: where a value is kept whole, or where
-        // a filter has taken every letter.
+    /// Those that an index takes. An empty text may be a word: where a value
+    /// is kept whole, or where a filter has taken every letter.
+    fn kept(&self, tokens: Tokens) -> Vec<Token> {
         let least = usize::from(self.0.drops_empty);
-        tokens.retain(|t| (least..=MAX_TOKEN_BYTES).contains(&t.text.len()));
-        if let Some(origin) = origin {
-            for token in &mut tokens {
-                token.start = origin.get(token.start).copied().unwrap_or(text.len());
-                token.end = match token.end.checked_sub(1).and_then(|last| origin.get(last)) {
-                    // One past the original byte the token's last byte came from.
-                    Some(&last) => {
-                        (last + 1..=text.len()).find(|&i| text.is_char_boundary(i)).unwrap_or(text.len())
-                    }
-                    None => token.start,
-                };
-            }
-        }
-        tokens
+        let mut words = tokens.list;
+        words.retain(|word| (least..=MAX_TOKEN_BYTES).contains(&word.text.len()));
+        words
     }
 
-    /// The words of `text`, however long. `origin[i]` is the byte of `text`
-    /// that byte `i` came from after the character filters.
-    fn all_words(&self, text: &str, original_ranges: bool) -> (Tokens, Option<Vec<usize>>) {
+    /// The words of a text, however long, which was `original` before the
+    /// character filters.
+    fn all_words(&self, text: &str, original: &str, repeats: bool) -> Tokens {
         let inner = &self.0;
-        let (filtered, origin) = chars::apply(&inner.parts.char_filters, text, original_ranges);
-        let mut tokens = inner.parts.tokenizer.part.tokenize(&filtered);
+        let mut tokens = inner.parts.tokenizer.part.tokenize(text);
+        tokens.repeats = repeats;
         if inner.reads_offsets {
-            tokens.offsets = Some(analyze::original_offsets(&inner.parts.char_filters, text));
+            let source = analyze::Source::filtered(&inner.parts.char_filters, original);
+            tokens.offsets = Some(source.originals());
         }
-        for filter in &inner.indexed {
-            tokens = filter.apply(tokens);
-        }
-        (tokens, origin)
+        inner.indexed.iter().fold(tokens, |tokens, filter| filter.apply(tokens))
     }
 
     /// True when every value becomes tokens at one position: the whole
@@ -299,7 +291,7 @@ impl Analyzer {
     pub fn has_words(&self, text: &str) -> bool {
         let begins_a_word = text.starts_with(|first: char| first.is_ascii_alphanumeric());
         let short = text.is_ascii() && text.len() <= MAX_TOKEN_BYTES;
-        (self.0.keeps_words && begins_a_word && short) || !self.words_for_index(text).is_empty()
+        (self.0.keeps_words && begins_a_word && short) || !self.words(text).is_empty()
     }
 
     /// True when every value becomes one token at most.
@@ -347,7 +339,7 @@ impl Analyzer {
 
     /// How many words were dropped after the last one that is left.
     pub fn dropped_at_end(&self, text: &str) -> usize {
-        let tokens = self.all_words(text, false).0;
+        let tokens = self.all_words(&chars::apply(&self.0.parts.char_filters, text), text, false);
         tokens.end.saturating_sub(tokens.list.last().map_or(0, |token| token.position + 1))
     }
 
@@ -355,7 +347,7 @@ impl Analyzer {
     /// limit on the length of a word is not for these, as nothing would be
     /// left of a longer value.
     pub fn normalize(&self, text: &str) -> String {
-        let (words, _) = self.all_words(text, false);
+        let words = self.all_words(&chars::apply(&self.0.parts.char_filters, text), text, false);
         words.list.into_iter().next().map(|t| t.text).unwrap_or_default()
     }
 
@@ -363,7 +355,7 @@ impl Analyzer {
     /// case and with the same letters, but neither split nor stemmed.
     pub fn fold(&self, part: &str) -> String {
         let parts = &self.0.parts;
-        let (text, _) = chars::apply(parts.char_filters.iter().filter(|f| f.part.normalizes()), part, false);
+        let text = chars::apply(parts.char_filters.iter().filter(|f| f.part.normalizes()), part);
         let whole = Tokenizer::Keyword.tokenize(&text);
         let folds = parts.filters.iter().filter(|filter| filter.part.normalizes());
         let folded = folds.fold(whole, |tokens, filter| filter.part.apply(tokens));

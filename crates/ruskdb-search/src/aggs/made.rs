@@ -17,6 +17,7 @@ use super::column::Column;
 use super::tree::Segment;
 use super::value::Held;
 use super::valued::{self, Valued};
+use crate::nested::levels::Way;
 use crate::query::mishap::Mishap;
 use crate::scripts::{Computed, Reader};
 use crate::texts::Texts;
@@ -33,6 +34,19 @@ pub(crate) struct Sight<'a> {
     of_all: bool,
     /// The columns of runtime fields.
     made: RefCell<HashMap<String, Column>>,
+}
+
+/// Nested objects that a walk leads to.
+#[derive(Default)]
+pub(crate) struct Seen {
+    docs: Vec<DocId>,
+    scores: Option<Vec<f32>>,
+}
+
+impl Seen {
+    pub fn sight(&self) -> Sight<'_> {
+        Sight::of(&self.docs, self.scores.as_deref())
+    }
 }
 
 /// What makes values that are not in the index.
@@ -73,6 +87,19 @@ impl<'a> Sight<'a> {
     /// The same documents, for who looks at the values of all there are.
     pub fn of_all(&self) -> Self {
         Self { docs: self.docs, scores: self.scores, of_all: true, ..Self::default() }
+    }
+
+    /// The nested objects in these documents, if they are known, with the
+    /// scores of the documents.
+    pub fn inside(&self, way: &Way, lease: &mut Lease) -> Result<Option<Seen>> {
+        let Some(docs) = self.docs else { return Ok(None) };
+        let count: usize = docs.iter().map(|doc| way.objects(*doc).len()).sum();
+        lease.hold(count * (size_of::<DocId>() + size_of::<f32>()))?;
+        let scores = self.scores.map(|scores| {
+            let each = docs.iter().zip(scores);
+            each.flat_map(|(doc, score)| way.objects(*doc).map(|_| *score)).collect()
+        });
+        Ok(Some(Seen { docs: docs.iter().flat_map(|doc| way.objects(*doc)).collect(), scores }))
     }
 
     /// The values that `maker` finds, which are `held` like this.

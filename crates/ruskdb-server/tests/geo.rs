@@ -340,7 +340,10 @@ async fn documents_are_sorted_by_how_far_they_are() {
     for (sort, reason) in [
         (json!({ "p": [0, 91] }), "illegal latitude value [91.0] for [GeoDistanceSort]"),
         (json!({ "p": [0, 0], "mode": "sum" }), "sort_mode [sum] isn't supported"),
-        (json!({ "p": [0, 0], "nested": { "path": "k" } }), "not supported yet"),
+        (
+            json!({ "p": [0, 0], "nested": { "path": "k" } }),
+            "[nested] failed to find nested object under path [k]",
+        ),
         (json!({ "p": [0, 0], "k": [0, 0] }), "takes one field"),
         (json!({ "order": "asc" }), "needs at least one point"),
         (json!({ "k": [0, 0] }), "unable to apply geo distance sort to field [k] of type [keyword]"),

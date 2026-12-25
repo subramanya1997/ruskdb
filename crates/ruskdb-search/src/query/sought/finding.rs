@@ -15,23 +15,23 @@ use crate::query::phrases::{Loose, each_exact, few_repeats};
 use crate::query::positions::Wanted;
 use crate::query::stretches::Stretch;
 
-pub(super) struct Finding<'a> {
+pub(super) struct Finding<'a, 'h> {
     sought: &'a Sought,
     words: &'a [Span],
     /// The numbers of words that are looked for as they are, and where in
     /// `words` they are.
     exact: Few<(u32, u32)>,
-    budget: &'a Budget,
-    holds: &'a mut Holds<'a>,
+    budget: &'h Budget,
+    holds: &'h mut Holds<'h>,
     pub marks: Few<Mark>,
     /// Keys of words found by a pattern.
-    names: HashMap<&'a str, u32>,
+    pub names: HashMap<&'a str, u32>,
     pub weights: Few<f32>,
     pub phrases: Vec<Together>,
 }
 
-impl<'a> Finding<'a> {
-    pub fn new(sought: &'a Sought, words: &'a [Span], budget: &'a Budget, holds: &'a mut Holds<'a>) -> Self {
+impl<'a, 'h> Finding<'a, 'h> {
+    pub fn new(sought: &'a Sought, words: &'a [Span], budget: &'h Budget, holds: &'h mut Holds<'h>) -> Self {
         let numbered = words.iter().zip(0..);
         let mut exact: Few<(u32, u32)> =
             numbered.filter_map(|(word, n)| Some((sought.numbers.get(&word.text)?, n))).collect();
@@ -75,8 +75,18 @@ impl<'a> Finding<'a> {
             }
         }
         let mut matching = 0;
+        let mut words: Few<Mark> = Few::new();
         for node in &clauses.any {
+            let own = self.marks.len();
             matching += usize::from(self.look(node, clauses.least > 0)?);
+            if clauses.is_mixed && node.is_of_words() {
+                words.extend(self.marks.drain(own..));
+            }
+        }
+        if clauses.is_mixed {
+            words.sort_unstable();
+            words.dedup();
+            self.marks.extend(words);
         }
         if clauses.known {
             return Ok(true);
@@ -218,8 +228,10 @@ impl<'a> Finding<'a> {
         self.budget.charge(of.iter().map(|at| found[*at].len() as u64).sum())?;
         let positions: Vec<Vec<u32>> = found.iter().map(|words| self.positions(words)).collect();
         let offsets: Vec<i64> = places.iter().map(|(offset, _)| *offset).collect();
+        // Parts of one word may be in one place, and in any order.
         let ends = |first: u32, last: u32| {
-            (self.words[first as usize].range.start, self.words[last as usize].range.end)
+            let (first, last) = (&self.words[first as usize].range, &self.words[last as usize].range);
+            (first.start.min(last.start), first.end.max(last.end))
         };
         let mut marks: Vec<(usize, usize)> = Vec::new();
         let mut single: Vec<u32> = Vec::new();

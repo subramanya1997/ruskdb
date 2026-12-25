@@ -39,13 +39,13 @@ use ruskdb_split::{
 };
 use ruskdb_storage::Storage;
 use serde_json::{Map, Value};
-use tantivy::schema::Schema;
 use tantivy::{Executor, Index, ReloadPolicy, Searcher};
 use tokio::sync::OnceCell;
 
 use self::everywhere::Everywhere;
 use crate::aggs::{self, MAX_BUCKETS};
 use crate::leaf::SplitStats;
+use crate::nested::levels::Levels;
 use crate::query::constants::asks_index_name;
 use crate::query::mishap::Mishap;
 use crate::query::{Occasion, QueryBuilder, changes_with_time, has_fleeting_fields};
@@ -54,6 +54,7 @@ use crate::request::{RuntimeMappings, SearchRequest, SourceFilter, StoredFields,
 use crate::response::{Hit, SearchResponse};
 use crate::restrict::IdHashes;
 use crate::suggest::Vocabulary;
+use crate::together::{Split, Together};
 use crate::turn;
 
 pub use capabilities::FieldsAsked;
@@ -126,7 +127,10 @@ pub(crate) struct QueryContext {
     /// kept for others.
     pub number: Option<u64>,
     pub config: Arc<IndexConfig>,
-    pub builder: QueryBuilder,
+    pub builder: Arc<QueryBuilder>,
+    /// The same for nested objects, by their numbers, as if they were the
+    /// documents. Only the context of documents has them.
+    pub levels: Vec<Arc<QueryContext>>,
     /// Fields that sources are returned without unless they are asked for.
     pub long_fields: Vec<String>,
 }
@@ -135,19 +139,36 @@ impl QueryContext {
     fn new(config: &IndexConfig) -> Result<Self> {
         static LAST: AtomicU64 = AtomicU64::new(0);
         let number = LAST.fetch_add(1, Relaxed);
-        let builder = QueryBuilder::for_index(config)?;
+        let builder = Arc::new(QueryBuilder::for_index(config)?);
+        let levels = builder.mapper().levels().iter().filter_map(|level| {
+            let config = IndexConfig { mapping: config.mapping.of_objects(&level.path), ..config.clone() };
+            Some(Arc::new(Self::with(number, config, builder.inside(&level.path)?.clone(), Vec::new())))
+        });
+        let levels = levels.collect();
+        Ok(Self::with(number, config.clone(), builder, levels))
+    }
+
+    fn with(number: u64, config: IndexConfig, builder: Arc<QueryBuilder>, levels: Vec<Arc<Self>>) -> Self {
         let long = config.mapping.leaves().into_iter().filter(|leaf| crate::fetch::is_long(leaf.field.kind));
         let long_fields = match builder.mapper().system_fields() {
             Some(_) => long.map(|leaf| leaf.path).collect(),
             None => Vec::new(),
         };
-        Ok(Self { number: Some(number), config: Arc::new(config.clone()), builder, long_fields })
+        Self { number: Some(number), config: Arc::new(config), builder, levels, long_fields }
     }
 
     fn with_runtime(&self, definitions: &Map<String, Value>) -> Result<Self> {
-        let builder = self.builder.with_runtime(definitions)?;
+        let builder = Arc::new(self.builder.with_runtime(definitions)?);
+        let inside = builder.mapper().levels().iter().filter_map(|level| builder.inside(&level.path));
+        let levels = self.levels.iter().zip(inside);
+        let levels = levels.map(|(level, builder)| Arc::new(level.over(builder.clone(), Vec::new())));
+        let levels = levels.collect();
+        Ok(self.over(builder, levels))
+    }
+
+    fn over(&self, builder: Arc<QueryBuilder>, levels: Vec<Arc<Self>>) -> Self {
         let (config, long_fields) = (self.config.clone(), self.long_fields.clone());
-        Ok(Self { number: None, config, builder, long_fields })
+        Self { number: None, config, builder, levels, long_fields }
     }
 
     /// A setting of the index that is a number, which may be given as text.
@@ -194,6 +215,9 @@ pub struct Returned {
 #[derive(Clone)]
 struct OpenSplit {
     searcher: Searcher,
+    /// How many there were in the mapping when it was opened, those of
+    /// nested objects included.
+    num_fields: usize,
     directory: SplitDirectory,
     stats: Arc<SplitStats>,
     numbers: Arc<Numbers>,
@@ -520,18 +544,18 @@ impl SearchService {
         made.await.map_err(join_err)?.map(Arc::new)
     }
 
-    /// The open reader of a split, with every field of `schema`: one that was
+    /// The open reader of a split, with every field of `mapper`: one that was
     /// opened when the mapping had fewer is opened again.
     async fn reader(
         &self,
         index: &str,
         split: &SplitMeta,
-        schema: &Schema,
+        mapper: &Arc<DocMapper>,
         opened: &AtomicUsize,
     ) -> Result<OpenSplit> {
         for _ in 0..MAX_REOPENINGS {
-            let known = self.reader_with(index, split, schema, opened).await?;
-            if known.searcher.schema().num_fields() >= schema.num_fields() {
+            let known = self.reader_with(index, split, mapper, opened).await?;
+            if known.num_fields >= mapper.num_fields() {
                 return Ok(known);
             }
             self.inner.readers.invalidate(&split.view()).await;
@@ -543,11 +567,11 @@ impl SearchService {
         &self,
         index: &str,
         split: &SplitMeta,
-        schema: &Schema,
+        mapper: &Arc<DocMapper>,
         opened: &AtomicUsize,
     ) -> Result<OpenSplit> {
         let inner = &self.inner;
-        let schema = schema.clone();
+        let (mapper, num_fields) = (mapper.clone(), mapper.num_fields());
         inner
             .readers
             .try_get_with(split.view(), async {
@@ -579,18 +603,21 @@ impl SearchService {
                         Some(deleted) => directory.with_deletes(&deleted)?,
                         None => directory,
                     };
-                    let directory = directory.with_schema(&schema)?;
+                    let directory = directory.with_schema(mapper.schema())?;
                     let mut index = Index::open(directory.clone()).map_err(err)?;
                     // Tantivy hops onto the pool even for one segment,
                     // which costs more than a selective query takes.
                     if index.searchable_segment_ids().map_err(err)?.len() > 1 {
-                        index.set_executor(Executor::ThreadPool(pool));
+                        index.set_executor(Executor::ThreadPool(pool.clone()));
                     }
                     let reader =
                         index.reader_builder().reload_policy(ReloadPolicy::Manual).try_into().map_err(err)?;
                     let searcher = reader.searcher();
-                    let stats = SplitStats::new(searcher.clone())?;
-                    Ok::<_, Error>((searcher, Arc::new(stats), directory))
+                    let mut split = Split::new(searcher.clone())?;
+                    if let Some(levels) = Levels::open(&directory, &searcher, &mapper, Some(pool))? {
+                        split = split.with(levels);
+                    }
+                    Ok::<_, Error>((searcher, Arc::new(SplitStats::of(split)), directory))
                 })
                 .await
                 .map_err(join_err)??;
@@ -599,10 +626,27 @@ impl SearchService {
                     versions: split.versions.clone(),
                     opened: OnceCell::new(),
                 });
-                Ok::<_, Error>(OpenSplit { searcher, directory, stats, numbers })
+                Ok::<_, Error>(OpenSplit { searcher, num_fields, directory, stats, numbers })
             })
             .await
             .map_err(|e: Arc<Error>| (*e).clone())
+    }
+
+    /// Makes splits known to each other, see [`Together::open`].
+    async fn open_together(
+        &self,
+        together: &Arc<Together>,
+        splits: Vec<Arc<Split>>,
+        others: Vec<Arc<Split>>,
+        pool: &Arc<rayon::ThreadPool>,
+        mishap: &Mishap,
+    ) -> Result<()> {
+        let (pool, mishap) = (pool.clone(), mishap.clone());
+        if !together.looks_inside() {
+            return together.open(splits, others, pool, mishap);
+        }
+        let together = together.clone();
+        self.compute(move || together.open(splits, others, pool, mishap)).await?
     }
 
     /// A turn at keeping a thread waiting for the bucket. It goes with the

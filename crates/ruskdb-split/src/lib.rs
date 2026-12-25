@@ -16,6 +16,7 @@ mod infer;
 mod left_out;
 mod local;
 mod mapper;
+mod nested;
 mod numbers;
 mod ranges;
 mod runtime;
@@ -30,7 +31,8 @@ mod vectors;
 mod written;
 
 pub use bundle::{
-    BuiltSplit, BuiltSplitFile, apply_deletes, build_split, build_split_file, unpack_split, unpack_split_file,
+    BuiltSplit, BuiltSplitFile, Unpacked, apply_deletes, build_split, build_split_file, unpack_split,
+    unpack_split_file,
 };
 pub use constant::ConstantField;
 pub use deletes::DeletedDocs;
@@ -38,10 +40,11 @@ pub use directory::SplitDirectory;
 pub use document::Built;
 pub use features::FeatureField;
 pub use flattened::{Keyed, column_and_key, value_range, without_keys};
-pub use grow::{complete_lengths, widest_schema};
+pub use grow::{check_files, combine_metas, complete_lengths, widest_schema};
 pub use left_out::{LeftOut, returns_as_written};
 pub use local::{SplitCache, SplitCacheStats};
 pub use mapper::{DocMapper, ID_FIELD, MappedField, SOURCE_FIELD, SystemFields, upper_ends, without_words};
+pub use nested::{LEVELS_FILE, Level, Links, MergedSegment, NestedParts, Objects, SplitLevel, write_objects};
 pub use numbers::{
     DocNumbers, IGNORED_FIELD, Names, PLACE_FIELD, ROUTING_FIELD, SegmentNumbers, SegmentTable, SplitNumbers,
     Versions,

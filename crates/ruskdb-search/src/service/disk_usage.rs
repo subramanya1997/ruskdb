@@ -7,9 +7,12 @@ use std::sync::atomic::AtomicUsize;
 use ruskdb_common::{Error, FieldType, Result};
 use ruskdb_metastore::Manifest;
 use ruskdb_split::SegmentVectors;
-use tantivy::space_usage::PerFieldSpaceUsage;
+use tantivy::Searcher;
+use tantivy::space_usage::{PerFieldSpaceUsage, SearcherSpaceUsage};
 
 use super::{SearchService, join_err};
+use crate::leaf::err;
+use crate::nested::levels::levels_of;
 
 /// Bytes of an index, summed over its splits.
 #[derive(Debug, Default)]
@@ -40,6 +43,29 @@ pub struct FieldUsage {
 }
 
 impl DiskUsage {
+    /// Adds what documents take up in a split, or nested objects at a path.
+    fn add(&mut self, space: &SearcherSpaceUsage, vectors: Vec<(String, u64)>) {
+        self.total += space.total().get_bytes();
+        for (name, bytes) in vectors {
+            self.total += bytes;
+            self.fields.entry(name).or_default().vectors += bytes;
+        }
+        for segment in space.segments() {
+            self.store += segment.store().total().get_bytes();
+            let mut add = |per_field: &PerFieldSpaceUsage, kind: fn(&mut FieldUsage) -> &mut u64| {
+                for field in per_field.fields() {
+                    let sizes = self.fields.entry(field.field_name().to_string()).or_default();
+                    *kind(sizes) += field.total().get_bytes();
+                }
+            };
+            add(segment.termdict(), |sizes| &mut sizes.terms);
+            add(segment.postings(), |sizes| &mut sizes.postings);
+            add(segment.positions(), |sizes| &mut sizes.positions);
+            add(segment.fast_fields(), |sizes| &mut sizes.columns);
+            add(segment.fieldnorms(), |sizes| &mut sizes.norms);
+        }
+    }
+
     /// The same with what is kept under a name of its own counted for the
     /// field it belongs to.
     pub fn by_field(&self) -> BTreeMap<&str, FieldUsage> {
@@ -80,46 +106,43 @@ impl SearchService {
         let opened = AtomicUsize::new(0);
         let mut usage = DiskUsage::default();
         for split in &manifest.splits {
-            let open = self.reader(&manifest.config.name, split, mapper.schema(), &opened).await?;
-            let searcher = open.searcher.clone();
+            let open = self.reader(&manifest.config.name, split, mapper, &opened).await?;
+            let num_levels = mapper.levels().len();
             let look = move || -> Result<_> {
-                let failed = |e: std::io::Error| Error::Index(e.to_string());
-                let mut vectors = Vec::new();
-                for segment in searcher.segment_readers() {
-                    let id = segment.segment_id().uuid_string();
-                    let own = SegmentVectors::open(searcher.index().directory(), &id)?;
-                    vectors.extend(own.sizes().map(|(name, bytes)| (name.to_string(), bytes)));
-                }
-                Ok((searcher.space_usage().map_err(failed)?, vectors))
-            };
-            let (space, vectors) = tokio::task::spawn_blocking(look).await.map_err(join_err)??;
-            usage.total += space.total().get_bytes();
-            for (name, bytes) in vectors {
-                usage.total += bytes;
-                usage.fields.entry(name).or_default().vectors += bytes;
-            }
-            for segment in space.segments() {
-                usage.store += segment.store().total().get_bytes();
-                let mut add = |per_field: &PerFieldSpaceUsage, kind: fn(&mut FieldUsage) -> &mut u64| {
-                    for field in per_field.fields() {
-                        let sizes = usage.fields.entry(field.field_name().to_string()).or_default();
-                        *kind(sizes) += field.total().get_bytes();
+                let mut seen = vec![look_into(&open.searcher)?];
+                if let Some(levels) = levels_of(&open.searcher).map_err(err)? {
+                    for level in 0..num_levels {
+                        if let Some(level) = levels.level(level)? {
+                            seen.push(look_into(level.stats.searcher())?);
+                        }
                     }
-                };
-                add(segment.termdict(), |sizes| &mut sizes.terms);
-                add(segment.postings(), |sizes| &mut sizes.postings);
-                add(segment.positions(), |sizes| &mut sizes.positions);
-                add(segment.fast_fields(), |sizes| &mut sizes.columns);
-                add(segment.fieldnorms(), |sizes| &mut sizes.norms);
+                }
+                Ok(seen)
+            };
+            for (space, vectors) in tokio::task::spawn_blocking(look).await.map_err(join_err)?? {
+                usage.add(&space, vectors);
             }
         }
         for (name, sizes) in &mut usage.fields {
             let words = [FieldType::Text, FieldType::Keyword, FieldType::Boolean, FieldType::Binary];
-            let field = mapper.field(part_of(name));
+            let own = part_of(name);
+            let field = mapper.level_around(own).map_or(&**mapper, |level| &level.mapper).field(own);
             sizes.is_number = field.is_some_and(|(_, field_type)| !words.contains(&field_type));
         }
         Ok(usage)
     }
+}
+
+/// The space that everything takes up, and vectors by field.
+fn look_into(searcher: &Searcher) -> Result<(SearcherSpaceUsage, Vec<(String, u64)>)> {
+    let mut vectors = Vec::new();
+    for segment in searcher.segment_readers() {
+        let id = segment.segment_id().uuid_string();
+        let own = SegmentVectors::open(searcher.index().directory(), &id)?;
+        vectors.extend(own.sizes().map(|(name, bytes)| (name.to_string(), bytes)));
+    }
+    let space = searcher.space_usage().map_err(|e| Error::Index(e.to_string()))?;
+    Ok((space, vectors))
 }
 
 fn part_of(name: &str) -> &str {

@@ -1,7 +1,7 @@
 //! Queries a product search is built from: several fields at once, boosts,
 //! prefixes and wildcards, near misses, and highlighting.
 
-use ruskdb_common::FieldType;
+use ruskdb_common::{CURRENT_FORMAT, FieldType};
 use ruskdb_testkit::{TestCluster, index_config};
 use serde_json::{Value, json};
 
@@ -250,6 +250,18 @@ async fn highlighting_marks_what_matched() {
     // `_source: false` still highlights, and returns no source.
     assert!(response["hits"]["hits"][0].get("_source").is_none());
 
+    // Phrases as older indexes look for them.
+    for (query, expected) in [
+        (json!({ "match_phrase_prefix": { "name": "ball va" } }), "Brass <em>ball valve</em>"),
+        (
+            json!({ "match_phrase": { "name": { "query": "brass valve", "slop": 1 } } }),
+            "<em>Brass ball valve</em>",
+        ),
+    ] {
+        let found = search(json!({ "query": query, "highlight": { "fields": { "name": {} } } })).await;
+        assert_eq!(highlight_of(&found, "valve-brass"), json!({ "name": [expected] }));
+    }
+
     // Words from another field are marked only when asked to.
     let across = |require: bool| {
         json!({ "query": { "match": { "name": "copper" } },
@@ -260,6 +272,153 @@ async fn highlighting_marks_what_matched() {
     assert_eq!(marked["description"][0], "Hard drawn <em>copper</em> pipe sold by the foot");
 
     assert!(c.search("products", json!({ "highlight": { "fields": 3 } })).await.is_err());
+}
+
+/// Where Elasticsearch puts its marks, and which fragments it takes for the
+/// best.
+#[tokio::test(flavor = "multi_thread")]
+async fn marks_and_fragments_are_those_of_elasticsearch() {
+    let config: ruskdb_common::IndexConfig = serde_json::from_value(json!({
+        "name": "marks",
+        "format": CURRENT_FORMAT,
+        "analysis": {
+            "char_filter": { "ph": { "type": "mapping", "mappings": ["ph => f", "x =>"] } },
+            "filter": { "parts": { "type": "word_delimiter_graph" }, "some": { "type": "word_delimiter" } },
+            "analyzer": {
+                "html": { "tokenizer": "standard", "char_filter": ["html_strip"], "filter": ["lowercase"] },
+                "ph": { "tokenizer": "standard", "char_filter": ["ph"] },
+                "parts": { "tokenizer": "whitespace", "filter": ["parts", "lowercase"] },
+                "some": { "tokenizer": "whitespace", "filter": ["some", "lowercase"] }
+            },
+            "normalizer": { "low": { "type": "custom", "filter": ["lowercase"] } }
+        },
+        "mapping": { "properties": {
+            "html": { "type": "text", "analyzer": "html", "term_vector": "with_positions_offsets" },
+            "ph": { "type": "text", "analyzer": "ph", "term_vector": "with_positions_offsets" },
+            "parts": { "type": "text", "analyzer": "parts" },
+            "some": { "type": "text", "analyzer": "some" },
+            "word": { "type": "keyword", "normalizer": "low" },
+            "t": { "type": "text", "fields": { "en": { "type": "text", "analyzer": "english" } } },
+            "v": { "type": "text", "term_vector": "with_positions_offsets" }
+        } }
+    }))
+    .unwrap();
+    let cluster = TestCluster::new();
+    cluster.create_index(config).await;
+    let brown = "One quick brown fox. Then a brown bear. And a quick fox. The quick brown thing. \
+                 Foxes brown foxes run and run. Browned bread.";
+    let cars = "Fast cars win. A boat came by. One bat flew. The coat is warm.";
+    let fore = "One quick brown fox. Slow quick fox. Fast fox here. Slow foxes. Quick one. A fore thing.";
+    let docs = [
+        json!({ "_id": "a", "html": "Caf&eacute; <b>bold</b> r&eacute;sum&eacute; 😀 <i>caf&eacute;</i>",
+                "ph": "A graph 😀 fox", "parts": "The dogs. have WiFi-4x power-shot ha-ha football",
+                "some": "The dogs. have WiFi-4x power-shot", "word": "Quick FOX", "t": brown }),
+        json!({ "_id": "b", "t": cars, "v": "Dogs and fast quick the fone" }),
+        json!({ "_id": "c", "t": fore, "v": "Dogs and fast quick. Then dogs quick" }),
+        json!({ "_id": "d", "t": ["", "", "abc def"], "word": ["", "ABC"] }),
+        json!({ "_id": "e", "t": [" ", "abc"] }),
+        json!({ "_id": "f", "t": "One a! bbb two. Omega." }),
+    ];
+    cluster.ingest_docs("marks", &docs).await.unwrap();
+    let check = async |id: &str, field: &str, query: Value, options: Value, expected: &[&str]| {
+        let query = json!({ "bool": { "must": [query], "filter": [{ "ids": { "values": [id] } }] } });
+        let request = json!({ "query": query, "highlight": { "fields": { field: options } } });
+        let answer = cluster.search("marks", request.clone()).await.unwrap().to_json();
+        let marked = answer["hits"]["hits"][0]["highlight"][field].as_array().cloned().unwrap_or_default();
+        assert_eq!(marked, expected, "{request}");
+    };
+    let whole = |kind: &str| json!({ "type": kind, "number_of_fragments": 0 });
+
+    // What a character filter replaced belongs to the word it is in.
+    for kind in ["unified", "plain", "fvh"] {
+        for (field, word, expected) in [
+            (
+                "html",
+                "café",
+                "<em>Caf&eacute;</em> <b>bold</b> r&eacute;sum&eacute; 😀 <i><em>caf&eacute;</i></em>",
+            ),
+            ("html", "bold", "Caf&eacute; <b><em>bold</b></em> r&eacute;sum&eacute; 😀 <i>caf&eacute;</i>"),
+            ("html", "résumé", "Caf&eacute; <b>bold</b> <em>r&eacute;sum&eacute;</em> 😀 <i>caf&eacute;</i>"),
+            ("ph", "graph", "A <em>graph</em> 😀 fox"),
+            ("ph", "fo", "A graph 😀 <em>fox</em>"),
+        ] {
+            check("a", field, json!({ "match": { field: word } }), whole(kind), &[expected]).await;
+        }
+    }
+    // The parts of a word have places of their own.
+    for kind in ["unified", "plain"] {
+        for (word, expected) in [
+            ("dogs", "The <em>dogs</em>. have WiFi-4x power-shot"),
+            ("fi", "The dogs. have Wi<em>Fi</em>-4x power-shot"),
+            ("power-shot", "The dogs. have WiFi-4x <em>power</em>-<em>shot</em>"),
+        ] {
+            check("a", "some", json!({ "match": { "some": word } }), whole(kind), &[expected]).await;
+            let expected = format!("{expected} ha-ha football");
+            check("a", "parts", json!({ "match": { "parts": word } }), whole(kind), &[&expected]).await;
+        }
+        let expected = "The dogs. have WiFi-4x power-shot <em>ha</em>-<em>ha</em> football";
+        check("a", "parts", json!({ "match": { "parts": "ha" } }), whole(kind), &[expected]).await;
+        let word = json!({ "term": { "word": "quick fox" } });
+        check("a", "word", word, json!({ "type": kind }), &["<em>quick fox</em>"]).await;
+    }
+
+    // The beginning of the first value that has one.
+    let beginning = |kind: &str| json!({ "type": kind, "no_match_size": 5 });
+    for (id, field, kind, expected) in [
+        ("d", "t", "unified", &["abc def"][..]),
+        ("d", "word", "unified", &["abc"]),
+        ("d", "t", "plain", &[]),
+        ("e", "t", "unified", &[]),
+        ("e", "t", "plain", &[" "]),
+    ] {
+        check(id, field, json!({ "match_all": {} }), beginning(kind), expected).await;
+    }
+
+    // A field that matches as well as itself counts twice, and a word is the
+    // same in all fields.
+    let best = |matched: Value| json!({ "fragment_size": 0, "order": "score", "number_of_fragments": 2, "matched_fields": matched });
+    let (one, then) = ("One quick <em>brown</em> fox.", "Then a <em>brown</em> bear.");
+    let word = json!({ "match": { "t": "brown" } });
+    check("a", "t", word.clone(), best(json!([])), &[then, one]).await;
+    check("a", "t", word.clone(), best(json!(["t.en"])), &[then, one]).await;
+    check("a", "t", word, best(json!(["t", "t.en"])), &[one, then]).await;
+    let near =
+        json!({ "bool": { "should": [{ "fuzzy": { "t": "brwn" } }, { "fuzzy": { "t.en": "brwn" } }] } });
+    check("a", "t", near, best(json!(["t.en"])), &[one, then]).await;
+
+    // A word that is like two others counts once, unless both are needed.
+    let first = json!({ "order": "score", "fragment_size": 10, "number_of_fragments": 1 });
+    let both = |operator: &str| json!({ "match": { "t": { "query": "cat bat", "fuzziness": "AUTO", "operator": operator } } });
+    check("b", "t", both("or"), first.clone(), &["A <em>boat</em> came"]).await;
+    check("b", "t", both("and"), first, &["One <em>bat</em> flew"]).await;
+
+    // Marked by the words, a phrase with a begun word marks that everywhere,
+    // and one that is scored otherwise all of its words.
+    let by_words = json!({ "number_of_fragments": 0, "require_field_match": false });
+    let begun = json!({ "match_phrase_prefix": { "t": "quick fo" } });
+    let expected = "One quick brown <em>fox</em>. Slow <em>quick</em> <em>fox</em>. Fast <em>fox</em> here. \
+                    Slow <em>foxes</em>. Quick one. A <em>fore</em> thing.";
+    check("c", "t", begun, by_words.clone(), &[expected]).await;
+    let phrase = json!({ "match_phrase": { "t": "quick fox" } });
+    let expected = "One quick brown fox. Slow <em>quick</em> <em>fox</em>. Fast fox here. \
+                    Slow foxes. Quick one. A fore thing.";
+    check("c", "t", phrase.clone(), by_words.clone(), &[expected]).await;
+    let scored = json!({ "function_score": { "query": phrase, "weight": 2 } });
+    let expected = "One <em>quick</em> brown <em>fox</em>. Slow <em>quick</em> <em>fox</em>. Fast <em>fox</em> here. \
+                    Slow foxes. <em>Quick</em> one. A fore thing.";
+    check("c", "t", scored, by_words, &[expected]).await;
+
+    // A loose phrase has to fit into a fragment.
+    let loose = json!({ "match_phrase": { "v": { "query": "dogs quick", "slop": 2 } } });
+    let fvh = |size: usize| json!({ "type": "fvh", "fragment_size": size });
+    check("b", "v", loose.clone(), fvh(18), &[]).await;
+    check("b", "v", loose.clone(), fvh(19), &["<em>Dogs</em> and fast <em>quick</em>"]).await;
+    check("c", "v", loose, fvh(18), &["Then <em>dogs quick</em>"]).await;
+
+    // The middle of the phrase is the first letter of the second sentence.
+    let phrase = json!({ "match_phrase": { "t": "a bbb" } });
+    check("f", "t", phrase.clone(), json!({ "fragment_size": 0 }), &["One <em>a! bbb</em> two."]).await;
+    check("f", "t", phrase, json!({ "fragment_size": 14 }), &["One <em>a! bbb</em>"]).await;
 }
 
 /// A catalogue whose fields are analyzed the way a real one is: stemming,
