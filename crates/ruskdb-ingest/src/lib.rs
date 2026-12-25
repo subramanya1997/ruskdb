@@ -131,7 +131,7 @@ pub enum Action {
     Create,
     Delete,
     /// Change some fields of the document there is.
-    Update(Update),
+    Update(Box<Update>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

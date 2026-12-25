@@ -883,7 +883,7 @@ async fn write(
 /// What a single operation leaves.
 enum Left {
     /// Nothing, as a pipeline has dropped it.
-    Dropped(Written),
+    Dropped(Box<Written>),
     /// In which index, and what.
     Written(String, ItemResult),
     /// The same in the failure store of a data stream, which could not take
@@ -930,7 +930,7 @@ async fn carry_out(
             let refused = Refused { asked: asked_for, name, input, error, at, for_good };
             return refuse(node, may_create, refused).await;
         }
-        End::Drop => return Ok(Left::Dropped(Written::dropped(name, input.id, &input.action))),
+        End::Drop => return Ok(Left::Dropped(Written::dropped(name, input.id, &input.action).into())),
         End::Write => {}
     }
     let creates = may_create.0 && matches!(input.action, Action::Create | Action::Index);
