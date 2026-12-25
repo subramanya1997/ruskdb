@@ -2296,6 +2296,7 @@ dependencies = [
  "ruskdb-dates",
  "ruskdb-ingest",
  "ruskdb-metastore",
+ "ruskdb-script",
  "ruskdb-search",
  "ruskdb-split",
  "ruskdb-storage",

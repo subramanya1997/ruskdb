@@ -344,9 +344,9 @@ pub fn invalid(wrong: &[impl AsRef<str>]) -> Result<()> {
 
 /// An error that lists everything that is wrong.
 pub fn failed(wrong: &[impl AsRef<str>]) -> Error {
-    let mut reason = String::from("Validation Failed:");
+    let mut reason = String::from("Validation Failed: ");
     for (n, what) in wrong.iter().enumerate() {
-        reason.push_str(&format!(" {}: {};", n + 1, what.as_ref()));
+        reason.push_str(&format!("{}: {};", n + 1, what.as_ref()));
     }
     Problem::bad("action_request_validation_exception", reason).into()
 }
