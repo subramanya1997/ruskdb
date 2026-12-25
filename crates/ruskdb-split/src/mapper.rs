@@ -2,6 +2,7 @@
 //! indexed and queried.
 
 use std::collections::HashMap;
+use std::ops::Bound;
 
 use ruskdb_analysis::{Analyzer, Expansion, Registry, TantivyAnalyzer};
 use ruskdb_common::{Error, FieldMapping, FieldType, IndexConfig, Kind, Leaf, Result, Routing};
@@ -16,8 +17,9 @@ use tantivy::tokenizer::TokenizerManager;
 use tantivy::{IndexSettings, TantivyDocument};
 
 use crate::document::Tree;
+use crate::infer::check_templates;
 use crate::numbers::{IGNORED_FIELD, PLACE_FIELD, ROUTING_FIELD};
-use crate::values::{DATE_FORMAT, Reading, Scalar};
+use crate::values::{DATE_FORMAT, DATE_NANOS_FORMAT, Reading, Scalar};
 
 pub const ID_FIELD: &str = "_id";
 pub const SOURCE_FIELD: &str = "_source";
@@ -68,9 +70,14 @@ impl MappedField {
         &self.reading
     }
 
-    /// See [`Reading::whole_bound`].
-    pub fn whole_bound(&self, value: &Value, inclusive: bool, upper: bool) -> Result<Option<Scalar>, String> {
-        self.reading.whole_bound(value, inclusive, upper)
+    /// See [`Reading::bound`].
+    pub fn bound(
+        &self,
+        value: &Value,
+        inclusive: bool,
+        upper: bool,
+    ) -> Result<Option<Bound<Scalar>>, String> {
+        self.reading.bound(value, inclusive, upper)
     }
 }
 
@@ -119,6 +126,69 @@ fn whole() -> TextOptions {
 /// Better no index than one that quietly behaves differently.
 const NOT_YET: &[&str] = &["script", "on_script_error", "time_series_dimension", "time_series_metric"];
 
+/// A setting of the index that fields may override.
+fn setting(config: &IndexConfig, name: &str) -> Option<Value> {
+    let value = config.settings.get(&format!("mapping.{name}"))?;
+    // Settings are often given as text.
+    Some(match value.as_str() {
+        Some(text) => serde_json::from_str(text).unwrap_or_else(|_| value.clone()),
+        None => value.clone(),
+    })
+}
+
+/// What a field says about itself, or else its index.
+fn flag(config: &IndexConfig, mapping: &FieldMapping, option: &str, default: bool) -> bool {
+    let given = mapping.options.get(option).cloned().or_else(|| setting(config, option));
+    given.and_then(|v| v.as_bool()).unwrap_or(default)
+}
+
+/// Whether values that cannot be read are left out.
+pub(crate) fn ignores_malformed(config: &IndexConfig, mapping: &FieldMapping) -> bool {
+    let words = matches!(mapping.kind.field_type(), Some(FieldType::Text | FieldType::Keyword));
+    !words && flag(config, mapping, "ignore_malformed", false)
+}
+
+/// How the values of the field `name` are read.
+pub(crate) fn reading(config: &IndexConfig, name: &str, mapping: &FieldMapping) -> Result<Reading> {
+    let Some(field_type) = mapping.kind.field_type() else {
+        return Err(not_yet(name, format!("type [{}]", mapping.kind.name())));
+    };
+    let grows = config.can_grow();
+    let invalid = |e: DateError| Error::invalid(format!("field [{name}]: {e}"));
+    let usual = if grows && mapping.kind == Kind::DateNanos { DATE_NANOS_FORMAT } else { DATE_FORMAT };
+    let format = match DateFormat::parse_pattern(mapping.text("format").unwrap_or(usual)) {
+        // Older indexes were made without a look at their formats.
+        Err(_) if !grows => DateFormat::parse_pattern(DATE_FORMAT).map_err(invalid)?,
+        format => format.map_err(invalid)?,
+    };
+    let scaling_factor = match (mapping.kind, mapping.options.get("scaling_factor").and_then(Value::as_f64)) {
+        (Kind::ScaledFloat, Some(factor)) if factor > 0.0 => factor,
+        (Kind::ScaledFloat, Some(factor)) => {
+            return Err(Error::invalid(format!(
+                "[scaling_factor] must be a positive number, got [{factor:?}]"
+            )));
+        }
+        (Kind::ScaledFloat, None) => return Err(Error::invalid("Field [scaling_factor] is required")),
+        _ => 1.0,
+    };
+    Ok(Reading {
+        kind: mapping.kind,
+        field_type,
+        coerce: flag(config, mapping, "coerce", true),
+        scaling_factor,
+        any_bound: !grows,
+        date_unit: (!grows).then(|| {
+            let seconds = format.pattern().split("||").any(|one| one == "epoch_second");
+            if seconds { 1_000_000_000 } else { 1_000_000 }
+        }),
+        format,
+    })
+}
+
+fn not_yet(name: &str, what: String) -> Error {
+    Error::invalid(format!("field [{name}]: {what} is not supported yet"))
+}
+
 /// Builds the fields of a schema.
 struct Fields<'a> {
     config: &'a IndexConfig,
@@ -131,19 +201,9 @@ struct Fields<'a> {
 }
 
 impl Fields<'_> {
-    /// A setting of the index that fields may override.
-    fn setting(&self, name: &str) -> Option<Value> {
-        let value = self.config.settings.get(&format!("mapping.{name}"))?;
-        // Settings are often given as text.
-        Some(match value.as_str() {
-            Some(text) => serde_json::from_str(text).unwrap_or_else(|_| value.clone()),
-            None => value.clone(),
-        })
-    }
-
     fn add(&mut self, leaf: &Leaf<'_>) -> Result<()> {
         let (name, mapping) = (&leaf.path, leaf.field);
-        let not_yet = |what: String| Error::invalid(format!("field [{name}]: {what} is not supported yet"));
+        let not_yet = |what: String| not_yet(name, what);
         let Some(field_type) = mapping.kind.field_type() else {
             return Err(not_yet(format!("type [{}]", mapping.kind.name())));
         };
@@ -202,30 +262,8 @@ impl Fields<'_> {
         if let Some(key) = key {
             self.shared.entry(key).or_insert(self.fields.len());
         }
-        let number = |option: &str| mapping.options.get(option).and_then(Value::as_f64);
-        let flag = |option: &str, default: bool| {
-            let given = mapping.options.get(option).cloned().or_else(|| self.setting(option));
-            given.and_then(|v| v.as_bool()).unwrap_or(default)
-        };
-        let invalid = |e: DateError| in_field(Error::invalid(e.to_string()));
-        let format = match DateFormat::parse_pattern(mapping.text("format").unwrap_or(DATE_FORMAT)) {
-            // Older indexes were made without a look at their formats.
-            Err(_) if !grows => DateFormat::parse_pattern(DATE_FORMAT).map_err(invalid)?,
-            format => format.map_err(invalid)?,
-        };
-        let scaling_factor = match (mapping.kind, number("scaling_factor")) {
-            (Kind::ScaledFloat, Some(factor)) if factor > 0.0 => factor,
-            (Kind::ScaledFloat, Some(factor)) => {
-                return Err(Error::invalid(format!(
-                    "[scaling_factor] must be a positive number, got [{factor:?}]"
-                )));
-            }
-            (Kind::ScaledFloat, None) => {
-                return Err(Error::invalid("Field [scaling_factor] is required"));
-            }
-            _ => 1.0,
-        };
-        let limit = mapping.options.get("ignore_above").cloned().or_else(|| self.setting("ignore_above"));
+        let above = || setting(self.config, "ignore_above");
+        let limit = mapping.options.get("ignore_above").cloned().or_else(above);
         self.fields.push(MappedField {
             name: name.clone(),
             source: leaf.source.clone(),
@@ -236,24 +274,13 @@ impl Fields<'_> {
             stored_as,
             indexed,
             fast,
-            reading: Reading {
-                kind: mapping.kind,
-                field_type,
-                coerce: flag("coerce", true),
-                scaling_factor,
-                date_unit: (!grows).then(|| {
-                    let seconds = format.pattern().split("||").any(|one| one == "epoch_second");
-                    if seconds { 1_000_000_000 } else { 1_000_000 }
-                }),
-                format,
-            },
+            reading: reading(self.config, name, mapping)?,
             null_value: mapping.options.get("null_value").cloned(),
             ignore_above: limit
                 .filter(|_| field_type == FieldType::Keyword)
                 .and_then(|v| v.as_u64())
                 .map(|limit| limit as usize),
-            ignore_malformed: flag("ignore_malformed", false)
-                && !matches!(field_type, FieldType::Text | FieldType::Keyword),
+            ignore_malformed: ignores_malformed(self.config, mapping),
             index_analyzer,
             search_analyzer,
             normalizer,
@@ -396,6 +423,13 @@ impl DocMapper {
             format: config.format,
             routing: Routing::of(config),
         })
+    }
+
+    /// Refuses a mapping that has just been given if it cannot work. Goes
+    /// further than [`new`](Self::new), which has to take what there is.
+    pub fn check(config: &IndexConfig) -> Result<()> {
+        Self::new(config)?;
+        check_templates(config)
     }
 
     /// How new splits of this index are written. Documents are most of an

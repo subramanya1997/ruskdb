@@ -1988,3 +1988,179 @@ async fn former_options_of_bulk_actions_are_refused() {
     }
     assert_eq!(api.get("/logs/_doc/1").await.0, StatusCode::OK);
 }
+
+#[tokio::test]
+async fn texts_are_analyzed() {
+    let api = Api::new();
+    let words = |body: &Value| -> Vec<String> {
+        let tokens = body["tokens"].as_array().unwrap_or_else(|| panic!("{body}"));
+        tokens.iter().map(|token| token["token"].as_str().unwrap().to_string()).collect()
+    };
+    // Offsets count what JavaScript and Java call characters.
+    let (status, body) = api.post("/_analyze", json!({ "text": "😀 Two" })).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body,
+        json!({ "tokens": [
+            { "token": "😀", "start_offset": 0, "end_offset": 2, "type": "<EMOJI>", "position": 0 },
+            { "token": "two", "start_offset": 3, "end_offset": 6, "type": "<ALPHANUM>", "position": 1 },
+        ] })
+    );
+    let body = json!({
+        "tokenizer": "keyword", "char_filter": ["html_strip"], "text": ["<b>Hot</b>", "Water"],
+        "filter": ["lowercase", { "type": "edge_ngram", "min_gram": 3, "max_gram": 3 }],
+    });
+    let (_, body, _) = api.call(Method::GET, "/_analyze", body.to_string()).await;
+    assert_eq!(words(&body), ["hot", "wat"]);
+
+    // What an index defines, and what its fields use.
+    let (status, body) = api
+        .put(
+            "/parts",
+            json!({
+                "settings": {
+                    "index.analyze.max_token_count": 3,
+                    "analysis": {
+                        "normalizer": { "plain": { "type": "custom", "filter": ["lowercase"] } },
+                        "analyzer": {
+                            "codes": { "tokenizer": "whitespace", "filter": ["uppercase"], "position_increment_gap": 9 },
+                        },
+                    },
+                },
+                "mappings": { "properties": {
+                    "code": { "type": "text", "analyzer": "codes", "fields": { "raw": { "type": "keyword", "normalizer": "plain" } } },
+                    "count": { "type": "long" },
+                } },
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for (request, expected) in [
+        (json!({ "analyzer": "codes", "text": "a-1 b" }), vec!["A-1", "B"]),
+        (json!({ "field": "code", "text": "a-1 b" }), vec!["A-1", "B"]),
+        (json!({ "field": "code.raw", "text": "A-1 B" }), vec!["a-1 b"]),
+        (json!({ "normalizer": "plain", "text": "A-1 B" }), vec!["a-1 b"]),
+        (json!({ "field": "unknown", "text": "A-1" }), vec!["a", "1"]),
+    ] {
+        let (_, body) = api.post("/parts/_analyze", request.clone()).await;
+        assert_eq!(words(&body), expected, "{request}");
+    }
+    let (_, body) = api.post("/parts/_analyze", json!({ "analyzer": "codes", "text": ["a", "b"] })).await;
+    assert_eq!(body["tokens"][1]["position"], 10);
+
+    // The index under another name.
+    let alias = json!({ "actions": [{ "add": { "index": "parts", "alias": "stock" } }] });
+    assert_eq!(api.post("/_aliases", alias).await.0, StatusCode::OK);
+    let (_, body) = api.post("/stock/_analyze", json!({ "analyzer": "codes", "text": "a-1" })).await;
+    assert_eq!(words(&body), ["A-1"]);
+    // Parts of words are looked for in the form that analyzers store.
+    let documents = [r#"{"index":{"_id":"1"}}"#.to_string(), r#"{"code":"valve-12"}"#.to_string()];
+    assert_eq!(api.bulk("/parts/_bulk?refresh=true", &documents).await.0, StatusCode::OK);
+    let (_, body) = api.post("/parts/_search", json!({ "query": { "prefix": { "code": "Val" } } })).await;
+    assert_eq!(body["hits"]["total"]["value"], 1, "{body}");
+    assert_eq!(api.post("/parts/_close", json!({})).await.0, StatusCode::OK);
+    let (status, body) = api.post("/parts/_analyze", json!({ "text": "a" })).await;
+    assert_eq!((status, error_type(&body)), (StatusCode::BAD_REQUEST, "index_closed_exception"));
+    // Its analyzers may change now, but only to some that work.
+    let analyzers = |kind: &str| json!({ "analysis": { "analyzer": { "other": { "type": kind } } } });
+    let (status, body) = api.put("/parts/_settings", analyzers("nope")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"]["reason"], "Unknown analyzer type [nope] for [other]");
+    assert_eq!(api.put("/parts/_settings", analyzers("simple")).await.0, StatusCode::OK);
+
+    // Each step, with only the details that are wanted.
+    let (_, body) = api
+        .post(
+            "/_analyze",
+            json!({ "tokenizer": "standard", "filter": ["porter_stem"], "text": "pipes", "explain": true, "attributes": "keyword" }),
+        )
+        .await;
+    let token = |text: &str| json!({ "token": text, "start_offset": 0, "end_offset": 5, "type": "<ALPHANUM>", "position": 0 });
+    let mut stemmed = token("pipe");
+    stemmed["keyword"] = json!(false);
+    assert_eq!(
+        body,
+        json!({ "detail": {
+            "custom_analyzer": true,
+            "charfilters": [],
+            "tokenizer": { "name": "standard", "tokens": [token("pipes")] },
+            "tokenfilters": [{ "name": "porter_stem", "tokens": [stemmed] }],
+        } })
+    );
+    let (_, body) =
+        api.post("/_analyze", json!({ "analyzer": "simple", "text": "a", "explain": true })).await;
+    assert_eq!(body["detail"]["analyzer"]["name"], "simple");
+    assert_eq!(body["detail"]["analyzer"]["tokens"][0]["bytes"], "[61]");
+}
+
+#[tokio::test]
+async fn mistakes_in_analyze_requests_are_explained() {
+    let api = Api::new();
+    let (status, _) = api
+        .put(
+            "/parts",
+            json!({
+                "settings": { "index": { "analyze": { "max_token_count": 3 } } },
+                "mappings": { "properties": { "count": { "type": "long" } } },
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    for (path, body, kind, reason) in [
+        ("/_analyze", "", "parse_exception", "request body or source parameter is required"),
+        ("/_analyze", "{}", "action_request_validation_exception", "Validation Failed: 1: text is missing;"),
+        (
+            "/_analyze",
+            r#"{"text": "a", "colour": 1}"#,
+            "x_content_parse_exception",
+            "[1:15] [analyze_request] unknown field [colour]",
+        ),
+        (
+            "/_analyze",
+            r#"{"text": "a", "analyzer": "nope"}"#,
+            "illegal_argument_exception",
+            "failed to find global analyzer [nope]",
+        ),
+        (
+            "/_analyze",
+            r#"{"text": "a", "filter": ["nope"]}"#,
+            "illegal_argument_exception",
+            "failed to find global filter under [nope]",
+        ),
+        (
+            "/_analyze",
+            r#"{"text": "a", "tokenizer": "thai"}"#,
+            "illegal_argument_exception",
+            "tokenizer [thai]: type [thai] is not supported: it takes a dictionary of Thai words",
+        ),
+        (
+            "/parts/_analyze",
+            r#"{"text": "a", "field": "count"}"#,
+            "illegal_argument_exception",
+            "Can't process field [count], Analysis requests are only supported on tokenized fields",
+        ),
+        (
+            "/parts/_analyze",
+            r#"{"text": "a b c d"}"#,
+            "status_exception",
+            "The number of tokens produced by calling _analyze has exceeded the allowed maximum of [3]. This limit can be set by changing the [index.analyze.max_token_count] index level setting.",
+        ),
+    ] {
+        let (status, answer, _) = api.call(Method::POST, path, body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!((error_type(&answer), answer["error"]["reason"].as_str().unwrap()), (kind, reason));
+    }
+    assert_eq!(api.post("/missing/_analyze", json!({ "text": "a" })).await.0, StatusCode::NOT_FOUND);
+
+    // An index with parts that cannot work is not created.
+    for (analysis, reason) in [
+        (json!({ "filter": { "f": { "type": "nope" } } }), "Unknown filter type [nope] for [f]"),
+        (
+            json!({ "analyzer": { "a": { "tokenizer": "nope" } } }),
+            "Custom Analyzer [a] failed to find tokenizer under name [nope]",
+        ),
+    ] {
+        let (status, answer) = api.put("/broken", json!({ "settings": { "analysis": analysis } })).await;
+        assert_eq!((status, answer["error"]["reason"].as_str().unwrap()), (StatusCode::BAD_REQUEST, reason));
+    }
+}

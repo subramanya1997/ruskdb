@@ -162,6 +162,219 @@ async fn a_mapping_only_grows_so_far() {
     assert_eq!(found(&cluster, json!({ "match_all": {} })).await, ["1", "3", "4"]);
 }
 
+/// The outcomes of a batch, with the reason of each error.
+async fn outcomes(cluster: &TestCluster, docs: &[Value]) -> Vec<(Outcome, String)> {
+    let items = cluster.ingest_docs("things", docs).await.unwrap();
+    let reason = |error: Option<Error>| error.map(|error| error.to_string()).unwrap_or_default();
+    items.into_iter().map(|item| (item.outcome, reason(item.error))).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn documents_nest_only_so_deep() {
+    let cluster = with_mapping(json!({})).await;
+    let name = |parts: usize| vec!["a"; parts].join(".");
+    let nested = |parts: usize| (0..parts).fold(json!(1), |inner, _| json!({ "b": inner }));
+    let too_deep = |path: &str| {
+        format!("failed to parse: Limit of mapping depth [20] has been exceeded due to object field [{path}]")
+    };
+    let docs = [
+        json!({ "_id": "1", "c": 1, format!("d.{}", name(5_000)): 1 }),
+        json!({ "_id": "2", name(20): 1 }),
+        json!({ "_id": "3", format!("d.{}", name(20)): 1 }),
+        json!({ "_id": "4", "b": nested(19)["b"] }),
+        json!({ "_id": "5", "e": nested(20) }),
+        json!({ "_id": "6", format!("d.{}", name(19)): {} }),
+        json!({ "_id": "7", format!("d.{}", name(100_000)): null }),
+    ];
+    let refused = |path: String| (Outcome::Invalid, too_deep(&path));
+    let fine = || (Outcome::Created, String::new());
+    let (d, e) = (format!("d.{}", name(19)), format!("e{}", ".b".repeat(19)));
+    let expected =
+        [refused(d.clone()), fine(), refused(d.clone()), fine(), refused(e), refused(d.clone()), refused(d)];
+    assert_eq!(outcomes(&cluster, &docs).await, expected);
+    assert!(mapping(&cluster).await["properties"].get("c").is_none());
+
+    // What an index allows can be read again by whoever has not seen it.
+    let mut deep = config(json!({ "properties": { name(50): { "type": "long" } } }));
+    deep.name = "deep".into();
+    let create = |config: IndexConfig| cluster.metastore.create_index(config);
+    let Err(Error::Problem(why)) = create(deep.clone()).await else { panic!("too deep") };
+    assert_eq!(why.reason, "Failed to parse mapping: Limit of mapping depth [20] has been exceeded");
+    deep.settings.insert("mapping.depth.limit".into(), "1000".into());
+    create(deep).await.unwrap();
+    let fresh = TestCluster::on(cluster.storage.clone(), |_| {});
+    assert_eq!(fresh.metastore.refresh("deep").await.unwrap().config.mapping.depth(), 50);
+    for request in [json!({ name(51): { "type": "long" } }), json!({ name(100_000): { "type": "long" } })] {
+        assert!(Mapping::from_request(&json!({ "properties": request })).is_err());
+    }
+}
+
+/// Nothing can be told about such a template before, for the name of the
+/// field is in it.
+#[tokio::test(flavor = "multi_thread")]
+async fn templates_that_do_not_work_refuse_their_documents_only() {
+    let templates = json!([
+        { "a": { "match": "a_*", "mapping": { "type": "text", "analyzer": "{name}" } } },
+        { "b": { "match": "b_*", "mapping": { "type": "{name}" } } },
+    ]);
+    let cluster = with_mapping(json!({ "dynamic_templates": templates })).await;
+    let docs = [
+        json!({ "_id": "1", "x": 1 }),
+        json!({ "_id": "2", "a_x": "one", "y": 1 }),
+        json!({ "_id": "3", "b_x": "one" }),
+        json!({ "_id": "4", "z": 1 }),
+    ];
+    let found_outcomes = outcomes(&cluster, &docs).await;
+    let each: Vec<Outcome> = found_outcomes.iter().map(|(outcome, _)| *outcome).collect();
+    assert_eq!(each, [Outcome::Created, Outcome::Invalid, Outcome::Invalid, Outcome::Created]);
+    assert!(found_outcomes[1].1.contains("a_x"), "{found_outcomes:?}");
+    let long = json!({ "type": "long" });
+    assert_eq!(mapping(&cluster).await["properties"], json!({ "x": long, "z": long }));
+    // The index is as good as before, here and elsewhere.
+    let fresh = TestCluster::on(cluster.storage.clone(), |_| {});
+    write(&fresh, &[json!({ "_id": "5", "x": 2 })]).await;
+    assert_eq!(found(&fresh, json!({ "match_all": {} })).await, ["1", "4", "5"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn refused_documents_leave_no_fields() {
+    let templates = json!([{ "ip": { "match": "ip", "mapping": { "type": "ip" } } }]);
+    let cluster = with_mapping(json!({ "dynamic_templates": templates, "numeric_detection": true })).await;
+    let docs = [
+        json!({ "_id": "1", "x": 1 }),
+        // Not for what the mapping says, but for the document before it.
+        json!({ "_id": "2", "x": "words", "a": 1 }),
+        json!({ "_id": "3", "n": [1, "words"], "b": 1 }),
+        json!({ "_id": "4", "n": [1, { "o": 1 }], "b": 1 }),
+        json!({ "_id": "5", "o": [{ "p": 1 }, 5], "b": 1 }),
+        json!({ "_id": "6", "ip": "words", "b": 1 }),
+        json!({ "_id": "7", "nan": "NaN", "b": 1 }),
+        json!({ "_id": "8", "word": "nan", "list": [1, 2.5, "3", null, ""], "day": ["2026-01-01", "2026"] }),
+    ];
+    let of = |field: &str, kind: &str, id: u32, value: &str| {
+        format!(
+            "failed to parse field [{field}] of type [{kind}] in document with id '{id}'. Preview of field's \
+             value: '{value}'"
+        )
+    };
+    let wrong = |reason: String| (Outcome::Invalid, reason);
+    let expected = [
+        (Outcome::Created, String::new()),
+        wrong(of("x", "long", 2, "words")),
+        wrong(of("n", "long", 3, "words")),
+        wrong(of("n", "long", 4, "{o=1}")),
+        wrong("object mapping for [o] tried to parse field [o] as object, but found a concrete value".into()),
+        wrong(of("ip", "ip", 6, "words")),
+        wrong(of("nan", "float", 7, "NaN")),
+        (Outcome::Created, String::new()),
+    ];
+    assert_eq!(outcomes(&cluster, &docs).await, expected);
+    let mapping = mapping(&cluster).await;
+    let names: Vec<&String> = mapping["properties"].as_object().unwrap().keys().collect();
+    assert_eq!(names, ["day", "list", "word", "x"]);
+}
+
+/// Nothing to add must not look like something to add, over and over.
+#[tokio::test(flavor = "multi_thread")]
+async fn empty_values_change_the_mapping_once() {
+    let cluster = with_mapping(json!({ "properties": { "o": { "type": "object" } } })).await;
+    let doc = |id: &str| json!({ "_id": id, "o": { "z": null, "l": [], "p": { "q": null } }, "o.r.s": null, "t": [null], "u": {} });
+    let version = async || cluster.metastore.refresh("things").await.unwrap().version;
+    let before = version().await;
+    write(&cluster, &[doc("1")]).await;
+    let object = json!({ "type": "object" });
+    let expected = json!({ "o": { "properties": { "p": object, "r": object } }, "u": object });
+    assert_eq!(mapping(&cluster).await["properties"], expected);
+    // One for the fields, one for the document.
+    assert_eq!(version().await, before + 2);
+    write(&cluster, &[doc("2")]).await;
+    assert_eq!(version().await, before + 3);
+}
+
+/// Splits that cannot match are left out by the times of their documents.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_document_can_have_several_times() {
+    let mut config = config(json!({ "properties": { "at": { "type": "date" } } }));
+    config.timestamp_field = Some("at".into());
+    let cluster = TestCluster::new();
+    cluster.create_index(config).await;
+    write(&cluster, &[json!({ "_id": "1", "at": ["2020-01-01", "2026-01-01", "2023-01-01"] })]).await;
+    write(&cluster, &[json!({ "_id": "2", "at": "2024-01-01" })]).await;
+    for (from, to, ids) in [
+        ("2019-12-31", "2020-01-02", vec!["1"]),
+        ("2025-12-31", "2026-01-02", vec!["1"]),
+        ("2022-12-31", "2024-01-02", vec!["1", "2"]),
+        ("2027-01-01", "2028-01-01", vec![]),
+    ] {
+        let query = json!({ "range": { "at": { "gte": from, "lte": to } } });
+        assert_eq!(found(&cluster, query).await, ids, "{from}");
+    }
+    // The same goes for a document that has been updated.
+    let update = DocInput {
+        id: Some("2".into()),
+        raw: json!({ "at": ["2024-01-01", "2010-01-01"] }).to_string(),
+        action: Action::Update(Update::default()),
+        ..Default::default()
+    };
+    cluster.ingest.write("things", vec![update]).await.unwrap();
+    assert_eq!(found(&cluster, json!({ "range": { "at": { "lt": "2011-01-01" } } })).await, ["2"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn updates_define_the_fields_a_document_had_all_along() {
+    let cluster = with_mapping(json!({ "dynamic": false, "properties": { "n": { "type": "long" } } })).await;
+    write(&cluster, &[json!({ "_id": "1", "n": 1, "late": "words" })]).await;
+    let more = Mapping::from_request(&json!({ "dynamic": true })).unwrap();
+    cluster.metastore.commit("things", |manifest| manifest.config.grow(&more).map(|_| ())).await.unwrap();
+    let update = |id: &str, doc: Value| DocInput {
+        id: Some(id.into()),
+        raw: doc.to_string(),
+        action: Action::Update(Update::default()),
+        ..Default::default()
+    };
+    let updates = vec![
+        update("1", json!({ "n": 2 })),
+        update("none", json!({ "other": 1 })),
+        update("1", json!({ "k": "x" })),
+        update("1", json!({ "n": "words", "bad": 1 })),
+    ];
+    let items = cluster.ingest.write("things", updates).await.unwrap();
+    let outcomes: Vec<Outcome> = items.iter().map(|item| item.outcome).collect();
+    assert_eq!(outcomes, [Outcome::Updated, Outcome::Missing, Outcome::Updated, Outcome::Invalid]);
+    assert_eq!((items[0].version, items[2].version), (2, 3));
+    assert_eq!(found(&cluster, json!({ "match": { "late": "words" } })).await, ["1"]);
+    let mapping = mapping(&cluster).await;
+    let names: Vec<&String> = mapping["properties"].as_object().unwrap().keys().collect();
+    assert_eq!(names, ["k", "late", "n"]);
+}
+
+/// Nobody could look for them, and Lucene has no room for them.
+#[tokio::test(flavor = "multi_thread")]
+async fn endless_keywords_are_refused() {
+    let keyword = |options: Value| {
+        let mut field = json!({ "type": "keyword" });
+        field.as_object_mut().unwrap().extend(options.as_object().unwrap().clone());
+        field
+    };
+    let cluster = with_mapping(json!({ "properties": {
+        "k": keyword(json!({})), "short": keyword(json!({ "ignore_above": 10 })),
+        "aside": keyword(json!({ "index": false, "doc_values": false })),
+    }}))
+    .await;
+    let long = "é".repeat(16_384);
+    let docs = [
+        json!({ "_id": "1", "k": &long[2..] }),
+        json!({ "_id": "2", "k": long }),
+        json!({ "_id": "3", "short": long, "aside": long, "text": long }),
+    ];
+    let items = cluster.ingest_docs("things", &docs).await.unwrap();
+    let outcomes: Vec<Outcome> = items.iter().map(|item| item.outcome).collect();
+    assert_eq!(outcomes, [Outcome::Created, Outcome::Invalid, Outcome::Created]);
+    let Some(Error::Problem(problem)) = &items[1].error else { panic!("{items:?}") };
+    let why = &problem.cause.as_ref().unwrap().reason;
+    assert!(why.contains("immense term in field=\"k\"") && why.contains("'[-61, -87, -61,"), "{why}");
+}
+
 /// Many writers bring fields of their own at the same time, on two nodes.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_mapping_grows_under_concurrent_writes() {

@@ -1,0 +1,83 @@
+//! Numbers as they are written in a document.
+//!
+//! Parsed, `1.10` and `1.1` are the same, and of a number with more than some
+//! 17 digits not all are left. As the words of a keyword or text field they
+//! count to the letter.
+
+use std::cell::OnceCell;
+use std::collections::HashMap;
+
+/// The numbers of one document, looked for once somebody asks.
+pub(crate) struct Written<'a> {
+    raw: &'a str,
+    /// By the bits of what they are parsed to.
+    numbers: OnceCell<HashMap<u64, &'a str>>,
+}
+
+impl<'a> Written<'a> {
+    pub fn new(raw: &'a str) -> Self {
+        Self { raw, numbers: OnceCell::new() }
+    }
+
+    /// How the document writes this number. If it does so in several ways,
+    /// the first.
+    pub fn number(&self, number: f64) -> Option<&'a str> {
+        self.numbers.get_or_init(|| numbers(self.raw)).get(&number.to_bits()).copied()
+    }
+}
+
+/// The numbers in a JSON text that are not plain whole ones.
+fn numbers(raw: &str) -> HashMap<u64, &str> {
+    let bytes = raw.as_bytes();
+    let mut found = HashMap::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'"' => {
+                at += 1;
+                while at < bytes.len() && bytes[at] != b'"' {
+                    at += if bytes[at] == b'\\' { 2 } else { 1 };
+                }
+                at += 1;
+            }
+            b'-' | b'0'..=b'9' => {
+                let digit = |byte: &u8| matches!(byte, b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E');
+                let end = at + bytes[at..].iter().take_while(|byte| digit(byte)).count();
+                let text = &raw[at..end];
+                // Parsed the way documents are, which may be off by a bit.
+                if (text.parse::<i64>().is_err() || text == "-0")
+                    && let Ok(number) = serde_json::from_str::<f64>(text)
+                {
+                    found.entry(number.to_bits()).or_insert(text);
+                }
+                at = end;
+            }
+            _ => at += 1,
+        }
+    }
+    found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numbers_are_found_outside_of_strings() {
+        let raw =
+            r#"{"a 7.70":"\" 8.80 \\","b":[1.10,1.1,-0,1E5,12,{"c":100000000000000000000000}],"d":2.50}"#;
+        let written = Written::new(raw);
+        for (number, text) in [
+            (1.1, Some("1.10")),
+            (-0.0, Some("-0")),
+            (1e5, Some("1E5")),
+            (1e23, Some("100000000000000000000000")),
+            (2.5, Some("2.50")),
+            (12.0, None),
+            (7.7, None),
+            (8.8, None),
+        ] {
+            assert_eq!(written.number(number), text, "{number}");
+        }
+    }
+}
