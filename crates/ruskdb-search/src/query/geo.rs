@@ -124,7 +124,13 @@ impl Building<'_> {
         let clause = options.clause;
         let is_polygon = clause == "geo_polygon";
         let ignores = options.flag("ignore_unmapped", false)?;
+        let unsupported = |kind: &str| {
+            unfit(format!("Field [{name}] is of unsupported type [{kind}] for [{clause}] query"))
+        };
         let Some(field) = self.index.mapped(name) else {
+            if self.index.mapper.lookup(name).is_some() {
+                return Err(unsupported("lookup"));
+            }
             let kind = if is_polygon { "geo_point" } else { "geo" };
             return if ignores {
                 Ok(None)
@@ -137,13 +143,10 @@ impl Building<'_> {
             kind => kind == Kind::GeoShape && !is_polygon,
         };
         if !is_known {
-            return Err(unfit(match is_polygon {
-                true => format!("field [{name}] is not a geo_point field"),
-                false => format!(
-                    "Field [{name}] is of unsupported type [{}] for [{clause}] query",
-                    self.type_name(name)
-                ),
-            }));
+            return Err(match is_polygon {
+                true => unfit(format!("field [{name}] is not a geo_point field")),
+                false => unsupported(self.type_name(name)),
+            });
         }
         if !field.indexed && !field.fast {
             return Err(failed_to_create(format!(

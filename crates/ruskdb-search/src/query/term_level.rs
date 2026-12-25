@@ -16,7 +16,6 @@ use super::automaton::{
     self, DEFAULT_STATES, Effort, MOST_STATES, Matcher, TooComplex, any_case, prefix, states_of, wildcard,
 };
 use super::constant::ConstantQuery;
-use super::constants::{all_if, is_constant};
 use super::flags::FlagQuery;
 use super::lookups::TermsLookup;
 use super::options::{
@@ -168,7 +167,7 @@ impl Building<'_> {
         name: &str,
         make: impl FnOnce() -> Result<Box<dyn Query>>,
     ) -> Result<Box<dyn Query>> {
-        match self.index.field(name) {
+        match self.index.type_of(name) {
             Err(Error::Problem(problem)) if problem.kind == super::UNMAPPED => Ok(Box::new(EmptyQuery)),
             Err(error) => Err(error),
             Ok(_) => Ok(self.on(name, || None, make()?)),
@@ -237,8 +236,7 @@ impl Building<'_> {
         if let Some(constant) = self.constant(name) {
             return Ok(constant.like(&scalar_text(value)?, true));
         }
-        let (field, field_type) = self.index.field(name)?;
-        if !matches!(field_type, FieldType::Text | FieldType::Keyword) {
+        if !matches!(self.index.type_of(name)?, FieldType::Text | FieldType::Keyword) {
             return Err(unfit(format!(
                 "[{name}] field which is of type [{}], does not support case insensitive term queries",
                 self.type_name(name)
@@ -252,15 +250,18 @@ impl Building<'_> {
         if let Some(field) = self.computed(name) {
             return Ok(self.computed_like(field, matcher, text));
         }
-        self.by_pattern(name, field, matcher, Rewrite::Constant)
+        self.by_pattern(name, matcher, Rewrite::Constant)
     }
 
     /// Documents with any value in a field, or in any field of an object.
     pub(super) fn exists(&self, name: &str) -> Result<Box<dyn Query>> {
-        if name == ID_FIELD || is_constant(name) || self.index.mapper.series_column(name).is_some() {
+        let mapper = &self.index.mapper;
+        let name = &*mapper.whole_name(name);
+        let is_same = || self.constant(name).is_some_and(|constant| constant.is_there());
+        if name == ID_FIELD || mapper.series_column(name).is_some() || is_same() {
             return Ok(Box::new(AllQuery));
         }
-        if let Some(keyed) = self.index.mapper.keyed(name) {
+        if let Some(keyed) = mapper.keyed(name) {
             if !keyed.field.indexed && !keyed.field.fast {
                 return Ok(Box::new(EmptyQuery));
             }
@@ -273,17 +274,20 @@ impl Building<'_> {
         if super::NOT_SEARCHED.contains(&name) {
             self.index.field(name)?;
         }
-        if self.index.mapper.mapped(name).is_none() && self.index.mapper.field(name).is_some() {
+        if mapper.mapped(name).is_none() && mapper.field(name).is_some() {
             each.push(Box::new(ExistsQuery::new(name.to_string(), false)));
         }
-        for field in self.index.mapper.within(name) {
-            if let Some(field) = self.computed(&field.name) {
+        if mapper.constants_within(name).any(|field| field.value().is_some()) {
+            return Ok(Box::new(AllQuery));
+        }
+        for field in mapper.within(name) {
+            if let Some(field) = field.runtime.as_ref().and_then(|_| self.computed(&field.name)) {
                 each.push(self.computed_anything(field));
                 continue;
             }
             // Whichever field has the words has the column.
-            let fast = self.index.mapper.mapped(&field.stored_as).is_some_and(|holder| holder.fast);
-            each.push(match (fast, self.index.mapper.system_fields()) {
+            let fast = mapper.indexed(&field.stored_as).is_some_and(|holder| holder.fast);
+            each.push(match (fast, mapper.system_fields()) {
                 (true, _) => Box::new(ExistsQuery::new(field.stored_as.clone(), false)),
                 (false, Some(system)) => {
                     let listed = Term::from_field_text(system.field_names, &field.stored_as);
@@ -297,11 +301,10 @@ impl Building<'_> {
                 }
             });
         }
-        if let Some(system) = self.index.mapper.system_fields() {
+        if let Some(system) = mapper.system_fields() {
             let inside = |field: &str| {
                 field.strip_prefix(name).is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
             };
-            let mapper = &self.index.mapper;
             let vectors = mapper.vectors().map(|field| (&field.name, Kind::DenseVector));
             let features = mapper.feature_fields().map(|field| (&field.name, field.options.kind));
             for (field, kind) in vectors.chain(features).filter(|(field, _)| inside(field)) {
@@ -320,8 +323,8 @@ impl Building<'_> {
     }
 
     /// The type of a field as its mapping has it.
-    pub(super) fn type_name<'n>(&self, name: &'n str) -> &'n str {
-        if is_constant(name) { name } else { self.index.kind_name(name) }
+    pub(super) fn type_name(&self, name: &str) -> &'static str {
+        self.index.kind_name(name)
     }
 
     fn is_computed(&self, name: &str) -> bool {
@@ -336,6 +339,25 @@ impl Building<'_> {
 
     /// Values from `lower` to `upper`, on a field that holds no dates.
     fn between(&self, name: &str, lower: Bound<&Value>, upper: Bound<&Value>) -> Result<Box<dyn Query>> {
+        if let Some(constant) = self.constant(name) {
+            if (lower, upper) == (Bound::Unbounded, Bound::Unbounded) {
+                return self.exists(name);
+            }
+            if !constant.is_mapped() {
+                let kind = self.type_name(name);
+                let why = format!("Field [{name}] of type [{kind}] does not support range queries");
+                return Err(failed_to_create(why));
+            }
+            let text = |bound: Bound<&Value>| -> Result<Bound<String>> {
+                Ok(match bound {
+                    Bound::Included(value) => Bound::Included(scalar_text(value)?),
+                    Bound::Excluded(value) => Bound::Excluded(scalar_text(value)?),
+                    Bound::Unbounded => Bound::Unbounded,
+                })
+            };
+            let within = (text(lower)?, text(upper)?);
+            return Ok(constant.that(|value| within.contains(&value.to_owned())));
+        }
         let (field, field_type) = self.index.field(name)?;
         self.index.in_dictionary(name)?;
         if field_type == FieldType::Boolean && (lower, upper) != (Bound::Unbounded, Bound::Unbounded) {
@@ -439,11 +461,6 @@ impl Building<'_> {
     }
 
     pub(super) fn range_of(&self, name: &str, options: &Options<'_>) -> Result<Box<dyn Query>> {
-        if is_constant(name) {
-            let why = format!("Field [{name}] of type [{name}] does not support range queries");
-            return Err(failed_to_create(why));
-        }
-        let (field, field_type) = self.index.field(name)?;
         if let Some((field, ends)) = self.ends(name) {
             return Ok(self.index.unweighed(self.spans(field, ends, options, Relation::parse(options)?)?));
         }
@@ -451,7 +468,8 @@ impl Building<'_> {
         let ends = ["gte", "gt", "lte", "lt"].into_iter().filter_map(|key| options.get(key)?.as_str());
         self.whole_words(name, "range", &ends.collect::<String>())?;
         let mapped = self.index.mapper.mapped(name);
-        if let (FieldType::Date, Some(mapped)) = (field_type, mapped) {
+        if let (FieldType::Date, Some(mapped)) = (self.index.type_of(name)?, mapped) {
+            let field = mapped.field;
             self.index.in_dictionary(name)?;
             let (lower, upper) = dates::range(mapped, options, self.now, self.index.is_old())?;
             if (&lower, &upper) == (&Bound::Unbounded, &Bound::Unbounded) {
@@ -573,10 +591,10 @@ impl Building<'_> {
         }
         if let Some(constant) = self.constant(name) {
             let texts = values.iter().map(scalar_text).collect::<Result<Vec<_>>>()?;
-            return Ok(all_if(texts.iter().any(|text| constant.is_like(text, false))));
+            return Ok(constant.that(|value| texts.iter().any(|text| glob(text, value))));
         }
         if values.is_empty() {
-            self.index.field(name)?;
+            self.index.type_of(name)?;
             return Ok(Box::new(EmptyQuery));
         }
         self.searchable(name, "term")?;
@@ -596,9 +614,10 @@ impl Building<'_> {
     }
 
     /// The text field or keyword a clause about parts of words is for.
-    fn of_words(&self, name: &str, clause: &str, kinds: &str) -> Result<Field> {
-        match self.index.field(name)? {
-            (field, FieldType::Text | FieldType::Keyword) if !is_constant(name) => Ok(field),
+    fn of_words(&self, name: &str, clause: &str, kinds: &str) -> Result<()> {
+        let is_mapped = || self.constant(name).is_none_or(|constant| constant.is_mapped());
+        match self.index.type_of(name)? {
+            FieldType::Text | FieldType::Keyword if is_mapped() => Ok(()),
             _ => {
                 let why = format!(
                     "Can only use {clause} queries on {kinds} fields - not on [{name}] which is {}",
@@ -613,7 +632,7 @@ impl Building<'_> {
     /// Elasticsearch leaves it alone, and `Cop` finds nothing; here it is
     /// put in the case the field's analyzer gives to words.
     pub(super) fn as_indexed(&self, name: &str, text: String) -> Result<String> {
-        Ok(match (self.index.field(name)?.1, self.index.mapper.search_analyzer(name)) {
+        Ok(match (self.index.type_of(name)?, self.index.mapper.search_analyzer(name)) {
             // Whole texts, as they came.
             (FieldType::Text, _) if !self.index.is_old() && !self.index.in_dictionary(name)? => text,
             (FieldType::Text, Some(analyzer)) if !self.index.is_old() => analyzer.fold(&text),
@@ -667,7 +686,7 @@ impl Building<'_> {
         rewrite: Rewrite,
     ) -> Result<Box<dyn Query>> {
         if let Some(constant) = self.constant(name) {
-            return Ok(constant.starting(text, any_case));
+            return Ok(constant.like(&format!("{text}*"), any_case));
         }
         self.of_words(name, "prefix", "keyword, text and wildcard")?;
         match self.index.mapper.mapped(name).map(|field| (field.part, field.kind)) {
@@ -694,7 +713,6 @@ impl Building<'_> {
         any_case: bool,
         rewrite: Rewrite,
     ) -> Result<Box<dyn Query>> {
-        let field = self.index.field(name)?.0;
         let key = self.index.mapper.keyed(name).map(|keyed| keyed.word("")).unwrap_or_default();
         let matcher = self.compile(states_of(text), |effort| match text.strip_prefix(&key) {
             // The case of the key counts all the same.
@@ -704,7 +722,7 @@ impl Building<'_> {
         if let Some(field) = self.computed(name) {
             return Ok(self.computed_like(field, matcher, format!("{text}*")));
         }
-        self.by_pattern(name, field, matcher, rewrite)
+        self.by_pattern(name, matcher, rewrite)
     }
 
     pub(super) fn wildcard(&self, body: &Value) -> Result<Box<dyn Query>> {
@@ -742,16 +760,17 @@ impl Building<'_> {
         any_case: bool,
         rewrite: Rewrite,
     ) -> Result<Box<dyn Query>> {
-        if let Some(constant) = self.constant(name) {
+        // A `?` says nothing about the others.
+        if let Some(constant) = self.constant(name).filter(|constant| !constant.is_mapped()) {
             return Ok(constant.like(pattern, any_case));
         }
-        let field = self.of_words(name, "wildcard", "keyword, text and wildcard")?;
+        self.of_words(name, "wildcard", "keyword, text and wildcard")?;
         self.whole_words(name, "wildcard", pattern)?;
         let matcher = self.compile(DEFAULT_STATES, |effort| wildcard(pattern, any_case, effort))?;
         if let Some(field) = self.computed(name) {
             return Ok(self.computed_like(field, matcher, pattern.to_string()));
         }
-        self.by_pattern(name, field, matcher, rewrite)
+        self.by_pattern(name, matcher, rewrite)
     }
 
     /// The matcher of a regular expression no longer than the index allows.
@@ -806,13 +825,13 @@ impl Building<'_> {
         states: u32,
         rewrite: Rewrite,
     ) -> Result<Box<dyn Query>> {
-        let field = self.of_words(name, "regexp", "keyword and text")?;
+        self.of_words(name, "regexp", "keyword and text")?;
         self.whole_words(name, "regexp", pattern)?;
         let matcher = self.expression(pattern, flags, any_case, states)?;
         if let Some(field) = self.computed(name) {
             return Ok(self.computed_like(field, matcher, format!("/{pattern}/")));
         }
-        self.by_pattern(name, field, matcher, rewrite)
+        self.by_pattern(name, matcher, rewrite)
     }
 
     pub(super) fn fuzzy(&self, body: &Value) -> Result<Box<dyn Query>> {
@@ -837,12 +856,12 @@ impl Building<'_> {
 
     /// Words near `text`, which is in the form of indexed ones.
     pub(super) fn near_word(&self, name: &str, text: &str, near: &Near) -> Result<Box<dyn Query>> {
-        let field = match self.of_words(name, "fuzzy", "keyword and text") {
+        match self.of_words(name, "fuzzy", "keyword and text") {
             Err(Error::Problem(problem)) if problem.cause.is_some() && !self.is_computed(name) => {
                 return Err(failed_to_create(problem.cause.expect("just checked").reason));
             }
             other => other?,
-        };
+        }
         self.whole_words(name, "fuzzy", text)?;
         let expansions = match near.rewrite {
             Some(Rewrite::TopBlended(most)) => near.expansions.min(most),
@@ -850,9 +869,13 @@ impl Building<'_> {
         };
         let edits = Reach::edits(near.fuzziness.edits(text));
         let reach = Reach { same: near.same, expansions, swaps: near.swaps, ..edits };
+        if let Some(constant) = self.constant(name) {
+            return Ok(constant.that(|value| reach.takes(text, value)));
+        }
         if let Some(field) = self.computed(name) {
             return Ok(self.computed_near(field, text.to_string(), reach));
         }
+        let field = self.index.field(name)?.0;
         let query = Box::new(ScoredFuzzyQuery::new(Term::from_field_text(field, text), reach, self.splits()));
         match near.rewrite {
             None | Some(Rewrite::TopBlended(_)) => {

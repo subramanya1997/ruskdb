@@ -116,6 +116,97 @@ async fn a_script_can_be_tried_out() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_script_can_be_tried_out_on_a_document() {
+    let api = Api::new();
+    let fields = json!({
+        "size": { "type": "long" }, "word": { "type": "keyword" }, "text": { "type": "text" },
+        "day": { "type": "date" }, "place": { "type": "geo_point" },
+        "vector": { "type": "dense_vector", "dims": 2 },
+    });
+    let runtime = json!({ "half": { "type": "double", "script": "emit(doc['size'].value / 2.0)" } });
+    let mapping = json!({ "mappings": { "runtime": runtime, "properties": fields } });
+    assert_eq!(api.put("/boxes", mapping).await.0, 200);
+    let document = json!({
+        "size": 7, "word": ["b", "a"], "text": "red box", "day": "2024-02-29", "place": [4, 3],
+        "vector": [1, 2],
+    });
+    let execute = async |context: &str, source: &str, query: Value| {
+        let mut setup = json!({ "index": "boxes", "document": document });
+        if !query.is_null() {
+            setup["query"] = query;
+        }
+        let script = json!({ "source": source, "params": { "v": [1, 2] } });
+        let body = json!({ "script": script, "context": context, "context_setup": setup });
+        api.post("/_scripts/painless/_execute", body).await
+    };
+    let red = json!({ "constant_score": { "filter": { "match": { "text": "red" } }, "boost": 3 } });
+    for (context, source, query, expected) in [
+        ("filter", "doc['size'].value > 5 && doc['half'].value < 4", Value::Null, json!(true)),
+        ("filter", "doc['word'].size() == 1", Value::Null, json!(false)),
+        ("score", "dotProduct(params.v, 'vector')", Value::Null, json!(5.0)),
+        ("score", "doc['size'].value / 10.0 + _score", Value::Null, json!(0.7)),
+        ("score", "doc['size'].value * _score", red, json!(21.0)),
+        ("score", "-1.0 / 0", Value::Null, json!("-Infinity")),
+        ("long_field", "emit(doc['size'].value); emit(3)", Value::Null, json!([7, 3])),
+        ("double_field", "emit(doc['half'].value)", Value::Null, json!([3.5])),
+        ("boolean_field", "emit(true); emit(false)", Value::Null, json!([false, true])),
+        ("keyword_field", "emit(field('text').get('')); emit('a')", Value::Null, json!(["red box", "a"])),
+        (
+            "date_field",
+            "emit(doc['day'].value.toInstant().toEpochMilli() + 1)",
+            Value::Null,
+            json!(["2024-02-29T00:00:00.001Z"]),
+        ),
+        ("ip_field", "emit('::ffff:10.0.0.1')", Value::Null, json!(["10.0.0.1"])),
+        (
+            "geo_point_field",
+            "emit(1.5, 2)",
+            Value::Null,
+            json!([{ "type": "Point", "coordinates": [2.0, 1.5] }]),
+        ),
+        (
+            "composite_field",
+            "emit('a', 1); emit('a', 'x'); emit(['b': true])",
+            Value::Null,
+            json!({ "composite_field.a": [1, "x"], "composite_field.b": [true] }),
+        ),
+    ] {
+        assert_eq!(execute(context, source, query).await, (200, json!({ "result": expected })), "{source}");
+    }
+    let (_, counted) = api.get("/boxes/_count").await;
+    assert_eq!(counted["count"], 0);
+
+    let blue = json!({ "match": { "text": "blue" } });
+    for (context, source, query, expected) in [
+        ("score", "_score", blue, "The provided query did not match the sample document"),
+        (
+            "filter",
+            "int n = 0; while (n >= 0) { n = 1 } return true",
+            Value::Null,
+            "The maximum number of statements that can be executed in a loop has been reached.",
+        ),
+        ("filter", "doc['nope'].value", Value::Null, "No field found for [nope] in mapping"),
+        ("update", "ctx.op = 'none'", Value::Null, "unsupported script context name [update]"),
+    ] {
+        let (status, answer) = execute(context, source, query).await;
+        assert!(status == 400 && answer.to_string().contains(expected), "{source}: {status} {answer}");
+    }
+    let script = json!({ "source": "true" });
+    for (body, expected) in [
+        (json!({ "script": script, "context": "filter" }), "context_setup is a required parameter"),
+        (
+            json!({ "script": script, "context": "filter", "context_setup": { "index": "boxes" } }),
+            "document is a required parameter",
+        ),
+        (json!({ "script": script, "context_setup": { "index": "none" } }), "no such index [none]"),
+        (json!({ "script": script, "context_setup": { "document": 5 } }), "values of type: VALUE_NUMBER"),
+    ] {
+        let (_, answer) = api.post("/_scripts/painless/_execute", body).await;
+        assert!(answer.to_string().contains(expected), "{answer}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn scripts_update_documents() {
     let api = Api::new();
     let mapping = json!({ "mappings": { "properties": { "left": { "type": "long" } } } });
@@ -150,6 +241,21 @@ async fn scripts_update_documents() {
     assert_eq!((status, answer), (200, expected));
     let (_, answer) = api.post("/stock/_update/3", json!({ "script": "ctx.op = 'delete'" })).await;
     assert_eq!((&answer["result"], api.source("3").await), (&json!("deleted"), Value::Null));
+    // Of one that goes, only what is picked of it is told.
+    for (wanted, source) in [
+        (json!(false), Value::Null),
+        (json!(true), Value::Null),
+        (json!("left"), json!({ "left": 9 })),
+        (json!(["none"]), json!({})),
+        (json!({ "excludes": ["left"] }), json!({ "sold": 1 })),
+    ] {
+        api.put("/stock/_doc/3", json!({ "left": 10, "sold": 1 })).await;
+        let gone = json!({ "script": "ctx._source.left--; ctx.op = 'delete'", "_source": wanted });
+        let (_, answer) = api.post("/stock/_update/3", gone).await;
+        let found = if wanted == json!(false) { Value::Null } else { json!(true) };
+        assert_eq!((&answer["result"], &answer["get"]["found"]), (&json!("deleted"), &found), "{wanted}");
+        assert_eq!(answer["get"]["_source"], source, "{wanted}");
+    }
 
     // What a script threw is told, and nothing has been changed.
     for (script, reason, line) in [

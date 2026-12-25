@@ -46,7 +46,7 @@ macro_rules! kinds {
                 match self { $(Kind::$variant => $name,)* }
             }
 
-            pub fn parse(name: &str) -> Option<Self> {
+            fn named(name: &str) -> Option<Self> {
                 match name { $($name => Some(Kind::$variant),)* _ => None }
             }
         }
@@ -106,9 +106,16 @@ kinds! {
     Histogram "histogram",
     ExponentialHistogram "exponential_histogram",
     AggregateMetricDouble "aggregate_metric_double",
+    Lookup "lookup",
 }
 
 impl Kind {
+    /// The type a mapping means by a name. There is none for what only
+    /// runtime fields can be.
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::named(name).filter(|kind| *kind != Kind::Lookup)
+    }
+
     /// How its values are indexed, for those held as one simple value each.
     pub fn field_type(self) -> Option<FieldType> {
         Some(match self {
@@ -163,6 +170,12 @@ impl Kind {
 
     pub fn is_numeric(self) -> bool {
         matches!(self.field_type(), Some(FieldType::Long | FieldType::UnsignedLong | FieldType::Double))
+    }
+
+    /// Whether it can tell time series apart.
+    pub fn can_be_dimension(self) -> bool {
+        matches!(self, Kind::Keyword | Kind::Boolean | Kind::Ip)
+            || (self.is_numeric() && !matches!(self, Kind::ScaledFloat | Kind::TokenCount))
     }
 
     /// The options it may be declared with, besides `type`.
@@ -269,15 +282,16 @@ impl Kind {
             "time_series_dimension",
         ];
         match self {
-            Kind::Object | Kind::Passthrough => &[
+            Kind::Object => &["dynamic", "enabled", "properties", "subobjects", "synthetic_source_keep"],
+            Kind::Passthrough => &[
                 "dynamic",
                 "enabled",
                 "priority",
                 "properties",
-                "subobjects",
                 "synthetic_source_keep",
                 "time_series_dimension",
             ],
+            Kind::Alias => &["path"],
             Kind::Nested => &[
                 "dynamic",
                 "enabled",
@@ -329,6 +343,7 @@ impl Kind {
                 "index_options",
                 "meta",
                 "null_value",
+                "passthrough",
                 "preserve_leaf_arrays",
                 "similarity",
                 "split_queries_on_whitespace",
@@ -338,6 +353,7 @@ impl Kind {
             Kind::Date | Kind::DateNanos => DATE,
             Kind::Boolean | Kind::Ip => SIMPLE,
             Kind::Binary => &["copy_to", "doc_values", "fields", "meta", "store", "synthetic_source_keep"],
+            Kind::ConstantKeyword => &["copy_to", "fields", "meta", "synthetic_source_keep", "value"],
             Kind::DenseVector => &[
                 "copy_to",
                 "dims",
@@ -433,7 +449,9 @@ impl Kind {
     }
 
     pub(crate) fn check_option(self, field: &str, option: &str) -> Result<()> {
-        let is_checked = self.is_object() || self == Kind::DenseVector || self.has_features();
+        let is_checked = self.is_object()
+            || self.has_features()
+            || matches!(self, Kind::Alias | Kind::ConstantKeyword | Kind::DenseVector);
         if self.field_type().is_none() && !is_checked {
             return Ok(());
         }
@@ -442,7 +460,7 @@ impl Kind {
         }
         let is_known = match option {
             "scaling_factor" => self == Kind::ScaledFloat,
-            "time_series_dimension" => !matches!(self, Kind::Object | Kind::ScaledFloat),
+            "time_series_dimension" => self != Kind::ScaledFloat,
             _ => true,
         };
         if is_known && self.options().contains(&option) {

@@ -30,7 +30,7 @@ type Placed = (usize, (usize, Candidate));
 
 /// What the indexes have found, and which of them failed. Or the response,
 /// if one could give it at once.
-enum All {
+pub(super) enum All {
     Done(Box<SearchResponse>),
     Gathered(Vec<Gathered>, Vec<FailedShard>),
 }
@@ -61,6 +61,10 @@ impl SearchService {
                 Routing::of(&part.manifest.config).check_search(Some(routing))?;
             }
         }
+        if let Some(retriever) = &request.retriever {
+            // Boxed, as it makes such searches itself.
+            return Box::pin(self.retrieve(parts, request, retriever, aggs, moment)).await;
+        }
         if parts.len() > 1 && in_order(request, moment) {
             return self.search_in_turn(parts, request, moment).await;
         }
@@ -80,7 +84,7 @@ impl SearchService {
     }
 
     /// Has each index search on its own, and tells which could not.
-    async fn gather_all(
+    pub(super) async fn gather_all(
         &self,
         parts: &[Part],
         request: &SearchRequest,
@@ -134,7 +138,7 @@ impl SearchService {
     /// The request with whole numbers of one index and fractions of another
     /// both sorted by as fractions, so that the last value of a page means the
     /// same to each.
-    async fn comparable<'a>(
+    pub(super) async fn comparable<'a>(
         &self,
         parts: &[Part],
         request: &'a SearchRequest,
@@ -282,6 +286,7 @@ impl SearchService {
             response.hits.retain(|_| each.next().unwrap_or(false));
             page.retain(is_whole);
         }
+        self.fill_lookups(&mut response.hits, moment.behind).await?;
         response.last = page.last().map(|(_, (_, hit))| hit.keys.clone());
         let rankings: Vec<&Ranking> = gathered.iter().map(|found| &found.ranking).collect();
         show_sort_values(&rankings, &page, &mut response.hits);
@@ -302,7 +307,7 @@ impl SearchService {
             for (hit, (_, (_, candidate))) in response.hits.iter_mut().zip(&page) {
                 let group = candidate.group.as_ref().map(|group| collapse.show(group)).unwrap_or_default();
                 if !group.is_null() {
-                    hit.fields.insert(collapse.field.clone(), json!([group]));
+                    hit.fields.insert(asked.field.clone(), json!([group]));
                 }
             }
             if !asked.inner_hits.is_empty() {

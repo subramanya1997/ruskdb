@@ -204,8 +204,9 @@ impl Part {
             Key::Address(address) => self.column.code_of_address(*address),
             key => {
                 // Whichever way codes are made, those of greater values are
-                // greater.
-                let (mut from, mut to) = (0, self.values);
+                // greater. There may be none at all.
+                let known = if let By::Listed(raws, _) = &self.by { raws.len() as u64 } else { self.values };
+                let (mut from, mut to) = (0, known);
                 while from < to {
                     let middle = from + (to - from) / 2;
                     match self.compare_value(middle, key)? {
@@ -213,7 +214,7 @@ impl Part {
                         _ => to = middle,
                     }
                 }
-                (from, from < self.values && self.compare_value(from, key)?.is_eq())
+                (from, from < known && self.compare_value(from, key)?.is_eq())
             }
         };
         let place = place.min(self.values);

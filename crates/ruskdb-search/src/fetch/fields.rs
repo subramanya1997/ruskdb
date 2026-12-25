@@ -23,7 +23,8 @@ pub(crate) struct FieldPlan {
     pub computed: Vec<ColumnAsked>,
     /// Metadata, by name.
     pub system: Vec<String>,
-    /// What says which series a document belongs to.
+    /// What says which series a document belongs to, and what is the same for
+    /// all documents.
     pub series: Vec<ColumnAsked>,
     /// Patterns for what is not mapped.
     unmapped: Vec<String>,
@@ -51,6 +52,16 @@ impl FieldPlan {
             if ctx.builder.mapper().series_column(name).is_some() {
                 plan.series.push(ColumnAsked::of_series(name));
                 continue;
+            }
+            for (name, constant) in ctx.builder.mapper().constants_called(name) {
+                if asked.format.is_some() {
+                    let kind = Kind::ConstantKeyword.name();
+                    let why = format!("Field [{name}] of type [{kind}] doesn't support formats.");
+                    return Err(not_fetched(name, &asked.name, why).into());
+                }
+                if let Some(value) = constant.value().filter(|_| !plan.has_series(name)) {
+                    plan.series.push(ColumnAsked::of_same(name, value));
+                }
             }
             for (field, name, _) in ctx.builder.mapper().holders(name) {
                 if field.runtime.is_some() || field.script.is_some() {
@@ -83,6 +94,10 @@ impl FieldPlan {
         Ok(plan)
     }
 
+    fn has_series(&self, name: &str) -> bool {
+        self.series.iter().any(|asked| asked.name == name)
+    }
+
     pub fn shows(&self, name: &str) -> bool {
         self.mapped.contains_key(name)
     }
@@ -99,10 +114,11 @@ impl FieldPlan {
         for (name, format) in &self.mapped {
             let Some((field, _)) = mapper.holder(name) else { continue };
             let (mut values, mut left_out) = (Vec::new(), Vec::new());
-            let is_key = field.name != *name;
+            let key = mapper.keyed(name).map(|keyed| keyed.whole_name());
+            let is_key = key.is_some();
             // Copies to a key are found there, but not shown.
-            let own = if is_key { name.as_str() } else { field.source.as_str() };
-            let copied = ctx.copied_to(name).filter(|_| !is_key);
+            let own = key.as_deref().unwrap_or(&field.source);
+            let copied = ctx.copied_to(&field.name).filter(|_| !is_key);
             let sources = std::iter::once(own).chain(copied);
             for value in sources.flat_map(|source| held.source.given(field, source)) {
                 if field.kind == Kind::Flattened {
@@ -135,6 +151,8 @@ impl FieldPlan {
                     // Of shapes nothing is told but what was given and read.
                     _ if is_shape && value.is_null() => {}
                     Err(_) if is_shape => {}
+                    // Its values are those of fields with longer names.
+                    Err(_) if value.is_object() && mapper.has_within(&field.name) => {}
                     Ok(Some(scalar)) => values.push(shown(field, scalar, format)),
                     Ok(None) => {}
                     Err(_) => left_out.push(value.clone()),
@@ -172,7 +190,10 @@ impl FieldPlan {
                 nested.into_iter().chain(single).for_each(|item| self.unmapped(path, item, ctx, found));
             }
             Value::Null => {}
-            value if ctx.builder.mapper().mapped(path).is_none() => {
+            value
+                if ctx.builder.mapper().mapped(path).is_none()
+                    && ctx.builder.mapper().constant(path).is_none() =>
+            {
                 if self.unmapped.iter().any(|pattern| glob(pattern, path))
                     && let Value::Array(values) =
                         found.entry(path).or_insert_with(|| Value::Array(Vec::new()))
@@ -194,13 +215,13 @@ impl StoredPlan {
     pub fn resolve(asked: Option<&StoredFields>, ctx: &QueryContext) -> Result<Self> {
         let Some(StoredFields::Named { names, .. }) = asked else { return Ok(Self::default()) };
         let mut fields = BTreeMap::new();
-        let matching = names.iter().flat_map(|name| ctx.builder.mapper().matching(name));
-        for field in matching.filter(|field| field.stored) {
+        let matching = names.iter().flat_map(|name| ctx.builder.mapper().holders(name));
+        for (field, name, _) in matching.filter(|(field, ..)| field.stored) {
             let format = match field.kind {
-                Kind::Date | Kind::DateNanos => Format::Date(date_format(ctx, &field.name, field.kind)?),
+                Kind::Date | Kind::DateNanos => Format::Date(date_format(ctx, name, field.kind)?),
                 _ => Format::Plain,
             };
-            fields.insert(field.name.clone(), format);
+            fields.insert(name.to_owned(), format);
         }
         Ok(Self(fields))
     }
@@ -219,7 +240,7 @@ impl StoredPlan {
             let field = ctx.builder.mapper().mapped(name);
             let Some(field) = field.filter(|_| !found.contains_key(name)) else { continue };
             let given = held.stored(field).unwrap_or_else(|| {
-                let sources = std::iter::once(field.source.as_str()).chain(ctx.copied_to(name));
+                let sources = std::iter::once(field.source.as_str()).chain(ctx.copied_to(&field.name));
                 sources.flat_map(|source| held.source.given(field, source)).collect()
             });
             if let Some(ends) = field.reading().ends.as_deref() {

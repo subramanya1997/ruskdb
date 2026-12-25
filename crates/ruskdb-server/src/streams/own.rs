@@ -49,7 +49,7 @@ pub(crate) struct Outlook {
 pub(super) fn design(templates: &Templates, stream: &str, index: &str, own: &Own) -> Result<Design> {
     let mut design = templates.compose(index, template_of(templates, stream)?)?;
     let settings = (!own.settings.is_empty()).then(|| json!(own.settings));
-    design.add(&Content { settings, mappings: own.mappings.clone(), aliases: None })?;
+    design.add(&Content { settings, mappings: own.mappings.clone(), ..Content::default() })?;
     Ok(design)
 }
 

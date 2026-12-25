@@ -297,7 +297,9 @@ impl Request {
         if let Some(field) = &self.field {
             let index = index
                 .ok_or_else(|| Error::invalid("analysis based on a specific field requires an index"))?;
-            let Some(mapping) = index.mapping.get(field) else { return analyzer("default") };
+            let others = index.mapping.other_names();
+            let own = others.get(field).unwrap_or(field);
+            let Some(mapping) = index.mapping.get(own) else { return analyzer("default") };
             return match mapping.kind.field_type() {
                 Some(FieldType::Text) => analyzer(mapping.text("analyzer").unwrap_or("default")),
                 Some(FieldType::Keyword) => match mapping.text("normalizer") {

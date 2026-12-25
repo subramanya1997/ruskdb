@@ -1,13 +1,16 @@
 //! Which fields an index has and how they are indexed, in Elasticsearch's
 //! shape: read from and returned as the JSON that `_mapping` uses.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 
 use ruskdb_geo::{Rules, read_place, read_point, turns_left};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::kind::mapping_error;
+use crate::names::priority;
 use crate::runtime::{script_text, settle_calculated};
 use crate::source::{merge_source, settle_source};
 use crate::{Error, FieldType, Kind, Problem, Result, features, vectors};
@@ -108,7 +111,7 @@ impl FieldMapping {
     /// The field that `value` defines at `path`, checked.
     pub fn defined(path: &str, value: Value) -> Result<Self> {
         let mut field = Self::parse(value).map_err(|error| named(path, error))?;
-        field.settle(path)?;
+        field.settle(path, Dynamic::True)?;
         Ok(field)
     }
 
@@ -149,8 +152,45 @@ impl FieldMapping {
         Value::Object(out)
     }
 
+    /// Whether it is an object that has no objects in it: what lies further
+    /// down has a name with dots.
+    pub fn is_dotted(&self) -> bool {
+        self.kind == Kind::Passthrough || (self.kind.is_object() && is_dotted(&self.options))
+    }
+
+    /// Whether it is no field, but another name for one.
+    pub fn is_alias(&self) -> bool {
+        self.kind == Kind::Alias
+    }
+
+    /// The same field as one that tells time series apart, if it can be that.
+    pub fn as_dimension(mut self) -> Result<Self> {
+        self.become_dimension().map(|()| self)
+    }
+
+    fn become_dimension(&mut self) -> Result<()> {
+        if !self.kind.can_be_dimension() {
+            return Ok(());
+        }
+        self.options.insert("time_series_dimension".into(), true.into());
+        self.settle_series()
+    }
+
+    /// Whether the fields in this object are to be dimensions.
+    pub fn has_dimensions(&self) -> bool {
+        self.kind == Kind::Passthrough && self.flag("time_series_dimension", false)
+    }
+
+    fn pass_on(&mut self) -> Result<()> {
+        match self.has_dimensions() {
+            true => self.properties.values_mut().try_for_each(Self::become_dimension),
+            false => Ok(()),
+        }
+    }
+
     /// Checks the options, and drops those that say what holds anyway.
-    fn settle(&mut self, path: &str) -> Result<()> {
+    /// `dynamic` is what holds in the object it is in.
+    fn settle(&mut self, path: &str, dynamic: Dynamic) -> Result<()> {
         if self.kind == Kind::Flattened {
             self.settle_flattened(path)?;
         } else if !self.kind.is_object() && !self.properties.is_empty() {
@@ -179,7 +219,8 @@ impl FieldMapping {
             }
         }
         for (option, value) in &self.options {
-            if self.kind.is_object() && self.kind.check_option(path, option).is_err() {
+            let is_no_field = self.kind.is_object() || self.is_alias();
+            if is_no_field && self.kind.check_option(path, option).is_err() {
                 return Err(mapping_error(format!(
                     "Mapping definition for [{path}] has unsupported parameters:  [{option} : {}]",
                     java_text(value)
@@ -192,6 +233,21 @@ impl FieldMapping {
                     self.kind.name()
                 )));
             }
+        }
+        settle_subobjects(&mut self.options)?;
+        if self.is_alias() && self.text("path").is_none() {
+            return Err(mapping_error(format!("The [path] property must be specified for field [{path}].")));
+        }
+        if self.kind == Kind::ConstantKeyword {
+            self.settle_constant(path)?;
+        }
+        if self.kind == Kind::Passthrough {
+            let Some(Ok(priority)) = priority(self.options.get("priority")) else {
+                return Err(mapping_error(format!(
+                    "Pass-through object [{path}] is missing a non-negative value for parameter [priority]"
+                )));
+            };
+            self.options.insert("priority".into(), priority.into());
         }
         for option in FLAGS {
             let Some(value) = self.options.get_mut(*option) else { continue };
@@ -233,7 +289,7 @@ impl FieldMapping {
                     "Field name [{name}] which is a multi field of [{path}] cannot contain '.'"
                 )));
             }
-            if field.kind.is_object() || field.kind == Kind::GeoShape {
+            if field.kind.is_object() || field.is_alias() || field.kind == Kind::GeoShape {
                 return Err(mapping_error(format!(
                     "Type [{}] cannot be used in multi field",
                     field.kind.name()
@@ -249,16 +305,18 @@ impl FieldMapping {
                     "Encountered a multi-field within a multi-field which is not allowed",
                 ));
             }
-            field.settle(&format!("{path}.{name}"))?;
+            field.settle(&format!("{path}.{name}"), dynamic)?;
         }
-        let objects = self.kind != Kind::Flattened && self.flag("subobjects", true);
-        settle_fields(&mut self.properties, path, objects)
+        let dynamic = self.dynamic().unwrap_or(dynamic);
+        let dotted = self.kind == Kind::Flattened || self.is_dotted();
+        settle_fields(&mut self.properties, path, dynamic, dotted)?;
+        self.pass_on()
     }
 
     /// What only makes sense for measurements over time.
     fn settle_series(&mut self) -> Result<()> {
         let is_dimension = self.flag("time_series_dimension", false);
-        if !is_dimension {
+        if !is_dimension && self.kind != Kind::Passthrough {
             self.options.remove("time_series_dimension");
         }
         if is_dimension && !self.flag("doc_values", true) {
@@ -331,9 +389,36 @@ impl FieldMapping {
         if self.text("index_options") == Some("freqs") {
             return refuse(format!("field [{path}]: [index_options] [freqs] is not supported yet"));
         }
+        if let Some(given) = self.options.get_mut("passthrough") {
+            let Value::Object(options) = given else {
+                let given = java_text(given);
+                return refuse(format!(
+                    "[passthrough] must be an object with a [priority] field, got [{given}]"
+                ));
+            };
+            match priority(options.get("priority")) {
+                Some(Ok(priority)) => options.insert("priority".into(), priority.into()),
+                Some(Err(number)) => {
+                    return refuse(format!("[passthrough.priority] must be non-negative, got [{number}]"));
+                }
+                None => return refuse("[passthrough] requires a [priority] field".into()),
+            };
+            if let Some(unknown) = options.keys().find(|option| *option != "priority") {
+                return refuse(format!("unknown parameter [{unknown}] in [passthrough] of field [{path}]"));
+            }
+            if self.properties.is_empty() {
+                return refuse(format!(
+                    "Flattened field [{path}] has [passthrough] set but no [properties] defined"
+                ));
+            }
+        }
         for (key, field) in &self.properties {
             if key.split('.').any(|part| part.trim().is_empty()) {
                 return refuse(format!("flattened field [{path}] cannot have a field for the key [{key}]"));
+            }
+            if field.kind == Kind::ConstantKeyword {
+                let kind = field.kind.name();
+                return refuse(format!("type [{kind}] for the key [{key}] of [{path}] is not supported yet"));
             }
             if !field.kind.fits_key() {
                 return refuse(format!(
@@ -442,14 +527,31 @@ impl FieldMapping {
     }
 
     /// Takes over what `new` says about the field at `path`.
-    pub(crate) fn merge(&mut self, new: &FieldMapping, path: &str) -> Result<()> {
+    /// `dynamic` is what holds in the object it is in.
+    pub(crate) fn merge(&mut self, new: &FieldMapping, path: &str, dynamic: Dynamic) -> Result<()> {
         let conflict = |reason: String| Error::from(Problem::bad("illegal_argument_exception", reason));
+        if (self.kind, new.kind) == (Kind::Object, Kind::Passthrough) {
+            self.kind = new.kind;
+            self.options.remove("subobjects");
+            self.options.extend(new.options.clone());
+            arrange(&mut self.properties, path, dynamic, true)?;
+        }
         if self.kind != new.kind {
             // Naming fields of an object says nothing about its type.
-            let only_names =
-                new.kind == Kind::Object && self.kind == Kind::Nested && !new.properties.is_empty();
+            let only_names = new.kind == Kind::Object
+                && match self.kind {
+                    Kind::Passthrough => true,
+                    kind => kind == Kind::Nested && !new.properties.is_empty(),
+                };
             if !only_names {
                 return Err(conflict(match (self.kind.is_object(), new.kind.is_object()) {
+                    _ if self.is_alias() => format!(
+                        "Cannot merge a field alias mapping [{path}] with a mapping that is not for a field \
+                         alias."
+                    ),
+                    (true, true) if new.kind == Kind::Nested => {
+                        format!("can't merge a non-nested mapping [{path}] with a nested mapping")
+                    }
                     (true, true) => {
                         format!("object mapping [{path}] can't be changed from nested to non-nested")
                     }
@@ -468,24 +570,42 @@ impl FieldMapping {
             }
         }
         if self.kind.is_object() {
+            let is_open = self.kind == Kind::Passthrough;
             for (option, value) in &new.options {
-                if option != "dynamic" && self.options.get(option) != Some(value) {
+                let changeable = match option.as_str() {
+                    "dynamic" => true,
+                    "priority" | "time_series_dimension" => is_open,
+                    _ => false,
+                };
+                if !changeable && self.options.get(option) != Some(value) {
+                    // Naming what holds anyway changes nothing.
+                    if option == "subobjects" && self.is_dotted() == is_dotted(&new.options) {
+                        continue;
+                    }
                     return Err(conflict(format!(
                         "the [{option}] parameter can't be updated for the object mapping [{path}]"
                     )));
                 }
                 self.options.insert(option.clone(), value.clone());
             }
-            return merge_fields(&mut self.properties, &new.properties, path);
+            let dynamic = self.dynamic().unwrap_or(dynamic);
+            let mut new = joined(&new.properties, path, dynamic, self.is_dotted())?;
+            if self.has_dimensions() {
+                new.to_mut().values_mut().try_for_each(Self::become_dimension)?;
+                self.pass_on()?;
+            }
+            return merge_fields(&mut self.properties, &new, path, dynamic);
         }
         if self.kind == Kind::DenseVector {
             vectors::merge(self, new, path)?;
-            return merge_fields(&mut self.fields, &new.fields, path);
+            return merge_fields(&mut self.fields, &new.fields, path, dynamic);
         }
+        let is_completed = self.is_completed_by(new);
         let mut fixed = self.options.keys().chain(new.options.keys());
         let changeable = |option: &str| match (self.kind, option) {
             (Kind::Flattened | Kind::GeoPoint | Kind::Point | Kind::RankFeature, "null_value") => false,
-            (Kind::Flattened, "depth_limit") => true,
+            (Kind::Flattened, "depth_limit" | "passthrough") | (Kind::Alias, "path") => true,
+            (Kind::ConstantKeyword, "value") => is_completed,
             (Kind::SparseVector, "store" | "index_options") => true,
             _ => CHANGEABLE.contains(&option),
         };
@@ -495,7 +615,7 @@ impl FieldMapping {
             let is_point = matches!(self.kind, Kind::GeoPoint | Kind::Point) && option == "null_value";
             let unsaid = match option.as_str() {
                 "time_series_dimension" => "false",
-                "time_series_metric" => "null",
+                "time_series_metric" | "value" => "null",
                 _ if is_point => "null",
                 _ => "default",
             };
@@ -516,8 +636,8 @@ impl FieldMapping {
             )));
         }
         self.options = new.options.clone();
-        merge_fields(&mut self.fields, &new.fields, path)?;
-        merge_fields(&mut self.properties, &new.properties, path)
+        merge_fields(&mut self.fields, &new.fields, path, dynamic)?;
+        merge_fields(&mut self.properties, &new.properties, path, dynamic)
     }
 }
 
@@ -589,8 +709,7 @@ fn is_default(kind: Kind, option: &str, value: &Value) -> bool {
             | "index_phrases"
             | "include_in_parent"
             | "include_in_root"
-            | "split_queries_on_whitespace"
-            | "time_series_dimension",
+            | "split_queries_on_whitespace",
             Value::Bool(value),
         ) => !value,
         ("null_value", Value::Null) => true,
@@ -692,7 +811,8 @@ fn add_missing(fields: &mut BTreeMap<String, FieldMapping>, new: &BTreeMap<Strin
     for (name, field) in new {
         match fields.get_mut(name) {
             Some(known) if known.kind.is_object() => {
-                added |= add_missing(&mut known.properties, &field.properties);
+                let new = found(&field.properties, known.is_dotted());
+                added |= add_missing(&mut known.properties, &new);
             }
             Some(known) if known.is_completed_by(field) => {
                 known.options = field.options.clone();
@@ -708,15 +828,138 @@ fn add_missing(fields: &mut BTreeMap<String, FieldMapping>, new: &BTreeMap<Strin
     added
 }
 
-/// Puts fields named `a.b` into an object `a`, and settles all of them.
-fn settle_fields(fields: &mut BTreeMap<String, FieldMapping>, path: &str, objects: bool) -> Result<()> {
-    let full = |name: &str| if path.is_empty() { name.to_string() } else { format!("{path}.{name}") };
+pub(crate) fn full(path: &str, name: &str) -> String {
+    if path.is_empty() { name.to_owned() } else { format!("{path}.{name}") }
+}
+
+fn is_dotted(options: &Map<String, Value>) -> bool {
+    options.get("subobjects") == Some(&Value::Bool(false))
+}
+
+fn settle_subobjects(options: &mut Map<String, Value>) -> Result<()> {
+    let Some(value) = options.get_mut("subobjects") else { return Ok(()) };
+    *value = match java_text(value).as_str() {
+        "true" => true.into(),
+        "false" => false.into(),
+        other => return Err(mapping_error(format!("unknown subobjects value: {other}"))),
+    };
+    Ok(())
+}
+
+/// The fields in an object, by the names that they have in one that is
+/// `dotted`. An object inside of that is only a way to write them.
+fn joined<'a>(
+    fields: &'a BTreeMap<String, FieldMapping>,
+    path: &str,
+    dynamic: Dynamic,
+    dotted: bool,
+) -> Result<Cow<'a, BTreeMap<String, FieldMapping>>> {
+    if !dotted || !fields.values().any(|field| matches!(field.kind, Kind::Object | Kind::Passthrough)) {
+        return Ok(Cow::Borrowed(fields));
+    }
+    let mut out = BTreeMap::new();
+    for (name, field) in fields {
+        let full = full(path, name);
+        if !matches!(field.kind, Kind::Object | Kind::Passthrough) {
+            add_joined(&mut out, name.clone(), field.clone(), &full, dynamic)?;
+            continue;
+        }
+        let refuse = |why: String| {
+            Err(mapping_error(format!(
+                "Object mapper [{full}] was found in a context where subobjects is set to false. \
+                 Auto-flattening [{full}] failed because {why}"
+            )))
+        };
+        if field.kind == Kind::Passthrough {
+            return refuse("the value of [type] is [passthrough]".into());
+        }
+        let says = |option: &str| field.options.get(option).map(java_text);
+        if let Some(own) = field.dynamic().filter(|own| *own != dynamic) {
+            let [own, around] = [own, dynamic].map(|dynamic| dynamic.name().to_uppercase());
+            return refuse(format!(
+                "the value of [dynamic] ({own}) is not compatible with the value from its parent context \
+                 ({around})"
+            ));
+        }
+        if says("enabled").is_some_and(|enabled| enabled == "false") {
+            return refuse(format!(
+                "the value of [enabled] is [false]; no fields with the prefix [{full}] are allowed"
+            ));
+        }
+        if says("subobjects").is_some_and(|value| value != "false") {
+            return refuse("the value of [subobjects] is [true]".into());
+        }
+        if let Some(keep) = says("synthetic_source_keep").filter(|keep| keep != "none") {
+            return refuse(format!("the value of [synthetic_source_keep] is [ {keep} ]"));
+        }
+        for (inner, field) in joined(&field.properties, &full, dynamic, true)?.into_owned() {
+            let whole = format!("{full}.{inner}");
+            add_joined(&mut out, format!("{name}.{inner}"), field, &whole, dynamic)?;
+        }
+    }
+    Ok(Cow::Owned(out))
+}
+
+fn add_joined(
+    fields: &mut BTreeMap<String, FieldMapping>,
+    name: String,
+    field: FieldMapping,
+    path: &str,
+    dynamic: Dynamic,
+) -> Result<()> {
+    match fields.entry(name) {
+        Entry::Occupied(mut known) => known.get_mut().merge(&field, path, dynamic),
+        Entry::Vacant(free) => {
+            free.insert(field);
+            Ok(())
+        }
+    }
+}
+
+/// The same for fields that documents brought, whose objects say nothing.
+fn found(fields: &BTreeMap<String, FieldMapping>, dotted: bool) -> Cow<'_, BTreeMap<String, FieldMapping>> {
+    joined(fields, "", Dynamic::True, dotted).unwrap_or(Cow::Borrowed(fields))
+}
+
+/// Arranges the fields of an object and settles them.
+fn settle_fields(
+    fields: &mut BTreeMap<String, FieldMapping>,
+    path: &str,
+    dynamic: Dynamic,
+    dotted: bool,
+) -> Result<()> {
+    arrange(fields, path, dynamic, dotted)?;
+    for (name, field) in fields {
+        field.settle(&full(path, name), dynamic)?;
+    }
+    Ok(())
+}
+
+/// Puts fields named `a.b` into an object `a`, unless the names are to have
+/// dots: then those in an object `a` get the name `a.b`. `dynamic` is what
+/// holds in the object at `path`, which has these fields.
+pub fn arrange(
+    fields: &mut BTreeMap<String, FieldMapping>,
+    path: &str,
+    dynamic: Dynamic,
+    dotted: bool,
+) -> Result<()> {
     let around = if path.is_empty() { 0 } else { path.split('.').count() };
     // Before anything is done for each of the objects around a field.
     if fields.keys().any(|name| around + name.split('.').count() > DEEPEST) {
         return Err(too_deep(DEEPEST as u64));
     }
-    if objects {
+    if dotted {
+        if fields.keys().any(|name| name.trim().is_empty()) {
+            return Err(mapping_error("field name cannot contain only whitespaces"));
+        }
+        if let Cow::Owned(joined) = joined(fields, path, dynamic, true)? {
+            *fields = joined;
+        }
+        if fields.keys().any(|name| around + name.split('.').count() > DEEPEST) {
+            return Err(too_deep(DEEPEST as u64));
+        }
+    } else {
         for (name, field) in std::mem::take(fields) {
             if name.split('.').any(|part| part.trim().is_empty()) {
                 return Err(mapping_error(match name.is_empty() {
@@ -724,11 +967,8 @@ fn settle_fields(fields: &mut BTreeMap<String, FieldMapping>, path: &str, object
                     false => format!("field name cannot contain only whitespace or empty parts: [{name}]"),
                 }));
             }
-            insert(fields, &name, field, path)?;
+            insert(fields, &name, field, path, dynamic)?;
         }
-    }
-    for (name, field) in fields {
-        field.settle(&full(name))?;
     }
     Ok(())
 }
@@ -738,23 +978,23 @@ fn insert(
     name: &str,
     field: FieldMapping,
     path: &str,
+    dynamic: Dynamic,
 ) -> Result<()> {
-    let full = |name: &str| if path.is_empty() { name.to_string() } else { format!("{path}.{name}") };
     match name.split_once('.') {
         Some((parent, rest)) => {
             let object = fields.entry(parent.to_string()).or_insert_with(|| FieldMapping::new(Kind::Object));
             if !object.kind.is_object() {
-                let parent = full(parent);
+                let parent = full(path, parent);
                 return Err(Problem::bad(
                     "illegal_argument_exception",
                     format!("can't merge a non object mapping [{parent}] with an object mapping"),
                 )
                 .into());
             }
-            insert(&mut object.properties, rest, field, &full(parent))
+            insert(&mut object.properties, rest, field, &full(path, parent), dynamic)
         }
         None => match fields.get_mut(name) {
-            Some(known) => known.merge(&field, &full(name)),
+            Some(known) => known.merge(&field, &full(path, name), dynamic),
             None => {
                 fields.insert(name.to_string(), field);
                 Ok(())
@@ -767,11 +1007,11 @@ fn merge_fields(
     fields: &mut BTreeMap<String, FieldMapping>,
     new: &BTreeMap<String, FieldMapping>,
     path: &str,
+    dynamic: Dynamic,
 ) -> Result<()> {
     for (name, field) in new {
-        let full = if path.is_empty() { name.clone() } else { format!("{path}.{name}") };
         match fields.get_mut(name) {
-            Some(known) => known.merge(field, &full)?,
+            Some(known) => known.merge(field, &full(path, name), dynamic)?,
             None => {
                 fields.insert(name.clone(), field.clone());
             }
@@ -908,16 +1148,50 @@ impl Mapping {
                 )));
             }
         }
-        let objects = self.options.get("subobjects").and_then(Value::as_bool).unwrap_or(true);
-        settle_fields(&mut self.properties, "", objects)
+        settle_subobjects(&mut self.options)?;
+        let dynamic = self.dynamic().unwrap_or(Dynamic::True);
+        let dotted = self.is_dotted();
+        settle_fields(&mut self.properties, "", dynamic, dotted)?;
+        self.check_names()
+    }
+
+    /// Whether there are no objects in it: what lies further down has a name
+    /// with dots.
+    pub fn is_dotted(&self) -> bool {
+        is_dotted(&self.options)
+    }
+
+    /// Refuses a field that has the name of another's sub-field. That can only
+    /// be where names have dots.
+    pub(crate) fn check_names(&self) -> Result<()> {
+        fn check(fields: &BTreeMap<String, FieldMapping>, path: &str, dotted: bool) -> Result<()> {
+            for (name, field) in fields {
+                let full = full(path, name);
+                if dotted
+                    && let Some(sub) =
+                        field.fields.keys().find(|sub| fields.contains_key(&format!("{name}.{sub}")))
+                {
+                    return Err(mapping_error(format!("Field [{full}.{sub}] is defined more than once")));
+                }
+                if field.kind.is_object() {
+                    check(&field.properties, &full, field.is_dotted())?;
+                }
+            }
+            Ok(())
+        }
+        check(&self.properties, "", self.is_dotted())
     }
 
     /// Names in the longest path there is.
     pub fn depth(&self) -> usize {
-        fn of(fields: &BTreeMap<String, FieldMapping>) -> usize {
-            fields.values().map(|field| 1 + of(&field.properties)).max().unwrap_or(0)
+        fn of(fields: &BTreeMap<String, FieldMapping>, dotted: bool) -> usize {
+            let names = |name: &str| if dotted { name.split('.').count() } else { 1 };
+            let depth = |(name, field): (&String, &FieldMapping)| {
+                names(name) + of(&field.properties, field.is_dotted())
+            };
+            fields.iter().map(depth).max().unwrap_or(0)
         }
-        of(&self.properties)
+        of(&self.properties, self.is_dotted())
     }
 
     pub fn dynamic(&self) -> Option<Dynamic> {
@@ -978,7 +1252,13 @@ impl Mapping {
     /// Adds what `new` says. Fails, possibly having taken over a part, if a
     /// field is there already as something else.
     pub fn merge(&mut self, new: &Mapping) -> Result<()> {
-        merge_fields(&mut self.properties, &new.properties, "")?;
+        if new.options.contains_key("subobjects") && new.is_dotted() != self.is_dotted() {
+            let reason = "the [subobjects] parameter can't be updated for the object mapping [_doc]";
+            return Err(Problem::bad("illegal_argument_exception", reason).into());
+        }
+        let dynamic = self.dynamic().unwrap_or(Dynamic::True);
+        let fields = joined(&new.properties, "", dynamic, self.is_dotted())?;
+        merge_fields(&mut self.properties, &fields, "", dynamic)?;
         for (option, value) in &new.options {
             match (option.as_str(), self.options.get_mut(option), value) {
                 ("runtime", known, Value::Object(new)) => {
@@ -1012,34 +1292,37 @@ impl Mapping {
         fn differ(fields: &BTreeMap<String, FieldMapping>, new: &BTreeMap<String, FieldMapping>) -> bool {
             new.iter().any(|(name, field)| match fields.get(name) {
                 Some(known) if known.kind.is_object() && field.kind.is_object() => {
-                    differ(&known.properties, &field.properties)
+                    differ(&known.properties, &found(&field.properties, known.is_dotted()))
                 }
                 Some(known) => known != field && !known.is_completed_by(field),
                 None => false,
             })
         }
         // A runtime field takes any value.
-        differ(&self.properties, &new.properties)
+        differ(&self.properties, &found(&new.properties, self.is_dotted()))
     }
 
     /// Whether there are fields in `new` that are not there yet.
     pub fn lacks(&self, new: &NewFields) -> bool {
         fn lack(fields: &BTreeMap<String, FieldMapping>, new: &BTreeMap<String, FieldMapping>) -> bool {
             new.iter().any(|(name, field)| match fields.get(name) {
-                Some(known) if known.kind.is_object() => lack(&known.properties, &field.properties),
+                Some(known) if known.kind.is_object() => {
+                    lack(&known.properties, &found(&field.properties, known.is_dotted()))
+                }
                 Some(known) => known.is_completed_by(field),
                 None => true,
             })
         }
         let known = self.options.get("runtime").and_then(Value::as_object);
         let is_known = |name: &String| known.is_some_and(|known| known.contains_key(name));
-        lack(&self.properties, &new.properties) || !new.runtime.keys().all(is_known)
+        lack(&self.properties, &found(&new.properties, self.is_dotted())) || !new.runtime.keys().all(is_known)
     }
 
     /// Adds the fields of `new` that are not there yet, whatever it says
     /// about the others. Returns whether there were any.
     pub fn add_missing(&mut self, new: &NewFields) -> bool {
-        let is_new = add_missing(&mut self.properties, &new.properties);
+        let properties = found(&new.properties, self.is_dotted());
+        let is_new = add_missing(&mut self.properties, &properties);
         if new.runtime.is_empty() {
             return is_new;
         }
@@ -1053,12 +1336,16 @@ impl Mapping {
     }
 
     /// Every field that holds values, sub-fields right after their parent.
+    /// Aliases do not.
     pub fn leaves(&self) -> Vec<Leaf<'_>> {
         fn walk<'a>(fields: &'a BTreeMap<String, FieldMapping>, path: &str, out: &mut Vec<Leaf<'a>>) {
             for (name, field) in fields {
                 let path = if path.is_empty() { name.clone() } else { format!("{path}.{name}") };
                 if field.kind.is_object() {
                     walk(&field.properties, &path, out);
+                    continue;
+                }
+                if field.is_alias() {
                     continue;
                 }
                 out.push(Leaf { path: path.clone(), source: path.clone(), field, sub_field: false });
@@ -1356,5 +1643,66 @@ mod tests {
             reason(known.merge(&of(json!({ "null_value": "4,3", "index": false })).unwrap()))
                 .contains("[index]")
         );
+    }
+
+    #[test]
+    fn names_have_dots_where_there_are_no_objects() {
+        let long = json!({ "type": "long" });
+        let flat = |fields: Value| json!({ "subobjects": false, "properties": fields });
+        let given = json!({
+            "a": { "type": "keyword" }, "a.b": long, "o": { "properties": { "x": long, "y.z": long } },
+            "e": { "type": "object" },
+        });
+        let expected = json!({ "a": { "type": "keyword" }, "a.b": long, "o.x": long, "o.y.z": long });
+        let mut known = mapping(flat(given));
+        assert_eq!(json!(known), flat(expected.clone()));
+        assert_eq!((known.depth(), known.get("o.y.z").map(|field| field.kind)), (3, Some(Kind::Long)));
+        let mut inner =
+            mapping(json!({ "properties": { "p": { "type": "object", "subobjects": "false" } } }));
+        inner.merge(&mapping(json!({ "properties": { "p.a.b": long } }))).unwrap();
+        assert_eq!(json!(inner), json!({ "properties": { "p": flat(json!({ "a.b": long })) } }));
+
+        let more = mapping(json!({ "properties": { "o": { "properties": { "w": long, "x": long } } } }));
+        let found = NewFields { properties: more.properties.clone(), ..NewFields::default() };
+        assert!(known.lacks(&found) && !known.differs(&found));
+        assert!(known.clone().add_missing(&found));
+        known.merge(&more).unwrap();
+        assert_eq!(known.properties.keys().collect::<Vec<_>>(), ["a", "a.b", "o.w", "o.x", "o.y.z"]);
+        for (new, why) in [
+            (
+                json!({ "properties": { "a.b": { "type": "ip" } } }),
+                "mapper [a.b] cannot be changed from type",
+            ),
+            (json!({ "subobjects": true }), "the [subobjects] parameter can't be updated"),
+            (
+                json!({ "properties": { "n": { "type": "object", "dynamic": "strict" } } }),
+                "[dynamic] (STRICT)",
+            ),
+        ] {
+            let error = known.clone().merge(&mapping(new.clone())).unwrap_err().to_string();
+            assert!(error.contains(why), "{new}: {error}");
+        }
+
+        for (fields, why) in [
+            (json!({ "n": { "enabled": false } }), "no fields with the prefix [n] are allowed"),
+            (json!({ "n": { "type": "object", "subobjects": true } }), "the value of [subobjects] is [true]"),
+            (
+                json!({ "o": { "properties": { "n": { "type": "object", "dynamic": false } } } }),
+                "Auto-flattening [o.n]",
+            ),
+            (
+                json!({ "t": { "type": "text", "fields": { "raw": { "type": "keyword" } } }, "t.raw": long }),
+                "Field [t.raw] is defined more than once",
+            ),
+            (json!({ " ": long }), "field name cannot contain only whitespaces"),
+        ] {
+            let error = Mapping::from_request(&flat(fields.clone())).unwrap_err().to_string();
+            assert!(error.contains(why), "{fields}: {error}");
+        }
+        let error = Mapping::from_request(&json!({ "subobjects": "auto" })).unwrap_err().to_string();
+        assert!(error.contains("unknown subobjects value: auto"), "{error}");
+        // However it is written, a path has an end.
+        let deep = (0..40).fold(long, |field, _| json!({ "properties": { "o.o": field } }));
+        assert!(Mapping::from_request(&flat(json!({ "o": deep }))).is_err());
     }
 }

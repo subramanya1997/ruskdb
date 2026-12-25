@@ -252,7 +252,8 @@ impl<'a> Making<'a> {
 
     fn is_on(&self, asked: Field, named: bool) -> bool {
         match self.on {
-            On::Field(field) => named || field.field == asked,
+            // What is indexed says nothing about a runtime field of the name.
+            On::Field(field) => field.runtime.is_none() && (named || field.field == asked),
             On::Any(fields) => fields.contains(&asked),
         }
     }
@@ -324,7 +325,7 @@ impl<'a> Making<'a> {
             return Some(Looks::Intervals(intervals.clone()));
         }
         if let Some(query) = query.downcast_ref::<RuntimeQuery>() {
-            if matches!(self.on, On::Field(field) if field.name != query.field()) {
+            if matches!(self.on, On::Field(field) if field.runtime.is_none() || field.name != query.field()) {
                 return None;
             }
             return query.wanted().map(|words| Looks::Word(self.test(&words)));

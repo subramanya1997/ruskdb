@@ -69,6 +69,8 @@ enum Style {
 
 /// A field to highlight.
 struct Planned {
+    /// What the field was asked for by, which may be another name than its own.
+    name: String,
     field: MappedField,
     /// The fields of a document that have its values.
     sources: Vec<String>,
@@ -160,19 +162,23 @@ impl Highlighter {
             let own = asked.query.as_ref().map(build).transpose()?;
             let is_own = own.is_some();
             let query = own.as_ref().unwrap_or(&query);
-            for field in mapper.matching(name) {
+            let is_whole = |(field, called, _): &(&MappedField, &str, _)| {
+                mapper.mapped(called).is_some_and(|whole| whole.name == field.name)
+            };
+            for (field, called, _) in mapper.holders(name).filter(is_whole) {
                 if name.contains('*') && !fits_pattern(ctx, field, asked) {
                     continue;
                 }
                 let planned = Planned::new(ctx, field, asked, query, is_own, &of_words, &budget)?;
+                let planned = Planned { name: called.to_owned(), ..planned };
                 if planned.style.is_ok() && planned.sought.is_empty() && asked.no_match == 0 {
                     continue;
                 }
                 // Of several requests for a field, the last one counts.
-                match places.get(field.name.as_str()) {
+                match places.get(called) {
                     Some(at) => fields[*at] = planned,
                     None => {
-                        places.insert(&field.name, fields.len());
+                        places.insert(called, fields.len());
                         fields.push(planned);
                     }
                 }
@@ -218,7 +224,7 @@ impl Highlighter {
             let written: usize = fragments.iter().filter_map(Value::as_str).map(str::len).sum();
             self.budget.charge(written as u64 * EFFORT_TO_WRITE)?;
             if !fragments.is_empty() {
-                out.insert(planned.field.name.clone(), fragments.into());
+                out.insert(planned.name.clone(), fragments.into());
             }
         }
         Ok((!out.is_empty()).then_some(Value::Object(out)))
@@ -309,6 +315,7 @@ impl Planned {
             }
         }
         Ok(Self {
+            name: field.name.clone(),
             field: field.clone(),
             sources: std::iter::once(field.source.as_str())
                 .chain(ctx.copied_to(&field.name))

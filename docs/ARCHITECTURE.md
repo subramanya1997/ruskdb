@@ -232,6 +232,40 @@ and a number of replicas to the last one, after the entry has been changed, so
 that an index created meanwhile has them too. An index that does not let its
 settings be changed is reported, and the others are changed all the same.
 
+A stream can have a second row of indexes, its failure store
+(`.fs-<stream>-<date>-<number>`), which `<stream>::failures` names. A document
+that a pipeline or the mapping refuses is written there, with the reason, and
+the answer says so instead of an error. Nothing is looked up for this until a
+document has been refused, so that those that are taken cost what they did
+before. Whether there is a store is decided by what the stream says itself
+(`_options`, at first from its template) and otherwise by the setting
+`data_streams.failure_store.enabled` of the cluster. What the request is to
+blame for is not kept: conflicts of versions, a missing or forbidden routing, a
+name that must be an alias, a single document that is no JSON. A document that
+cannot be kept either is answered with the error it was refused for, and the
+other one as `suppressed`.
+
+The indexes of a failure store are deleted when all in them is older than the
+retention, 30 days if none is given. Every node looks for them every five
+minutes, unless it was started with `--no-lifecycles`. As this deletes data
+without being asked, these rules hold:
+
+- Only an index that the registry has in the failure store of a stream is
+  deleted, never the last one of the row, which takes the next failure.
+- Its age counts from its rollover, which is recorded in the registry by the
+  clock of the bucket: the time the bucket gives to the empty object `clock`
+  when that is written. If an index has no such record, the time of its last
+  change is noted, and only the next pass may act on it.
+- A time in the future is never old. If the clock of the bucket has not gone on
+  like that of the process since the last pass, the pass is left out; so is the
+  first one of a node.
+- The index is taken out of the stream in one conditional change of the
+  registry, by the retention the stream has at that moment. The change also
+  notes its name and uuid as to be deleted. Only then it is deleted, if it still
+  has that uuid; a node that stops in between leaves the note to the others.
+- An index with a block that forbids to delete it stays, with a warning in the
+  log. Every deletion is logged with the index, its age and the retention.
+
 `_clone`, `_shrink` and `_split` all make a copy, since the number of shards is
 only a setting here. The bucket copies the files, which get new names, so
 the copy has nothing in common with the original. It appears complete or not at
@@ -292,7 +326,10 @@ sees the old document or the new one, never both and never neither.
   merge runs, their deletion is carried over to the output. For keywords and
   other fields without recorded lengths the words that remain are counted
   anew, since Tantivy only estimates them: so replacing the same documents over
-  and over does not shift their scores.
+  and over does not shift their scores, or make the tokens of a `sparse_vector`
+  look more frequent than they are. The same is done where a request writes a
+  document twice. A split says in its `meta.json` that its counts are right;
+  one from before that was noted is counted at its next merge.
 - **Automatic ids** are unique by construction and skip the lookup.
 - **Recreated indexes.** Documents prepared for an index that was deleted and
   created again meanwhile are prepared anew for the new mapping. If that keeps
@@ -455,11 +492,14 @@ are therefore held in memory while they are small, together up to 8 MB, and
 only larger ones go to the scratch directory, without being synced: a disk
 that is busy or slow to sync does not hold up small batches.
 
-Hits that are equally good come in the order in which their documents are
-kept, which is that of the request, for documents that updates wrote as for
-others. With several indexing threads this holds for its first 128
-documents. Those after them are written in groups, each in order, and the
-groups follow each other in the order in which they arrived at a thread.
+Hits that are equally good come in the order in which their documents are kept,
+which is that of the request, for documents that updates wrote as for others.
+One that a request writes twice stands where it was written last. The updates
+of a request and its other operations are two commits side by side, each in
+order, and either may come first. With several indexing threads this holds for
+its first 128 documents. Those after them are written in groups, each in order,
+and the groups follow each other in the order in which they arrived at a
+thread.
 
 The write-ahead log (milestone 6) changes more than ack latency. Following
 turbopuffer and Elasticsearch serverless, queries will read the unindexed
@@ -607,6 +647,65 @@ they did not exist.
   `ignore_malformed`, a list that is broken as such is left out as a whole.
   Distances are calculated with the tables that Lucene has, and are the same
   to the last digit on every machine.
+
+### Names with dots
+
+A name with dots stands for a field in objects: `a.b` is `b` in `a`. With
+`subobjects: false`, for the whole mapping or for one object, there are no
+objects below: a field is called `a.b`, and there may be another one called
+`a`. Objects written in such a mapping are taken apart into names, and those
+of a document are followed by their names. The mapping can say so only when it
+is made, as fields that are there would change their names. A field in Tantivy
+is named by its whole path in either case, so such an index is searched,
+loaded and stored like any other.
+
+A few things follow from that. A value for the name of a sub-field (`t.raw`) is
+passed over, and a field whose name a sub-field has already is refused. Names
+with an empty part (`a..b`) are refused here though Elasticsearch takes them
+in such an index, as the fields that a type brings along are named that way.
+
+### Other names of a field
+
+A field has one name that is its own, by which the index holds it, and may have
+others. An `alias` field is another name for the field in its `path`. The
+fields of a `passthrough` object can be named without the object: `host` is
+`attributes.host`, unless the mapping has a `host` itself or an object with a
+higher `priority` has one. A `flattened` field with `passthrough` does the same
+for the keys among its `properties`.
+
+`Mapping::other_names` lists all of them with the field's own name, and
+`DocMapper` keeps that list. Nothing is indexed for them. A request may use any
+of the names; it is turned into the own name where a column or a list of terms
+is opened (`own_name`, or `whole_name` if it may be a key), and the answer is
+labelled with the name that was asked for. In lists of fields to search, a
+pattern finds a field once, however many of its names fit.
+
+Documents cannot write to an alias. A value for a name that lies in a
+`passthrough` object is kept in the source and not indexed, as in
+Elasticsearch. With `time_series_dimension: true` all fields in such an object
+are dimensions, and new texts in it become keywords.
+
+A runtime field hides whatever else goes by its name, be it a field, an alias,
+the short name of a field in a `passthrough` object or a value that all
+documents have. The other names of a hidden field still lead to what documents
+have, never to the runtime field. An alias may name a runtime field that no
+mapped field has the name of, but then finds nothing, as in Elasticsearch.
+
+### Values that all documents have
+
+A `constant_keyword` field has one value for a whole index, and the mapping is
+the only place that has it. Without a `value` the first document to bring one
+sets it, in the same way as a new field is added; from then on a document with
+another value is refused. There is nothing in the splits, not even for the
+documents that repeat it.
+
+So a query on such a field has its answer before any split is opened: all
+documents or none (`query/constants.rs`). Patterns, ranges and typos are tried
+on the one value. The same code answers for `_index`, which also goes by the
+aliases of the index, and `_index_mode`; these are no words, so expressions,
+ranges and typos are refused there. As in Elasticsearch, a `*` stands for
+anything in every clause on these fields, also in `term`. Sorting, aggregations, scripts and `fields` take it from the
+mapping, also for documents whose source does not have it.
 
 ### What is kept of a source
 
@@ -833,6 +932,11 @@ document by document.
   Scripted searches give their core back now and then, and end with the
   request's timeout, its cancellation or the client's leaving. The first error
   of a script ends the search and is what the request answers.
+- **Fields without a column**, texts above all, are there for `field('name')`,
+  not for `doc['name']`. Their values come from the source, sorted and rounded
+  as a column would have them (`ruskdb-search/src/scripts/given.rs`). A source
+  is read once for each document, however many of its fields a script asks
+  for, and that takes far longer than looking into columns.
 - **Aggregations** take a script for their values, alone or to change those of
   a field. Its results for the documents that match are written into columns of
   a segment before the aggregations run (`ruskdb-search/src/aggs/made.rs`), so
@@ -848,6 +952,12 @@ document by document.
   rounded as a column would, and only `fields` shows them as the script has
   them. What aggregations find in a split is not kept for later requests when
   runtime fields are involved.
+- **`lookup` fields** (`ruskdb-search/src/service/elsewhere.rs`) are runtime
+  fields that show what documents of another index have, once a page of hits
+  is complete. Each different value they are found by takes one small search,
+  eight at a time. A request may cause 65,536 of them, through no more than
+  five lookups behind each other, and get 128 MiB from them. Answers with such
+  fields are not kept, as the other index may change.
 - **Fields with a script** (`ruskdb-split/src/scripted.rs`) are calculated when
   a document is indexed, right after its other fields are known, and stored
   like any other. A script may read a field that another one makes; then that
@@ -901,6 +1011,17 @@ one by name. What takes texts apart (grok, dissect, user agents, URIs) is in
   The expressions of those patterns were written for this project after the
   formats of the programs; the regular expressions for user agents are those of
   the uap-core project.
+- **Known differences.** Some lines are understood here that Elasticsearch
+  refuses or cuts off, and stay that way: `HAPROXYHTTP` keeps targets that are
+  no URLs (`*`, `[::1]:443`) whole and reads the version after them,
+  `HTTPD_ERRORLOG` finds a client without a port in the old naming as well, and
+  there `SYSLOGLINE` also reads a host that is followed by a colon. IPv6
+  addresses are read with the IPv4 address they may end in.
+  When a pipeline gives a document that `_bulk` updates another `_routing`,
+  the document is kept with that value only if it leads to the same shard.
+  Elasticsearch stores the value in any case, and the document is then not
+  where its own routing leads. Here that is where a document is, so the update
+  would have hidden it from those who use the routing they wrote it with.
 
 ### Vector search
 
@@ -1088,6 +1209,56 @@ in a sort, where Elasticsearch leaves it out for a single place in metres; a
 `geo_polygon` on a field without an index finds what it should instead of
 nothing; and a clause with two fields is refused rather than using the last.
 A `geo_grid` query with `geohex` is refused.
+
+### Retrievers
+
+A `retriever` says what finds documents, and may be made of others. `standard`
+and `knn` find them; on their own they are another way to write the `query`,
+`knn`, `sort` and so on of a search, and that is what they are turned into
+before anything else happens. `rescorer`, `diversify` and `pinned` work on
+what one other retriever has found, so together they form a chain:
+
+1. The search at its beginning runs in all indexes and returns the best
+   documents, as many as the next part wants to look at. Filters of later
+   parts are filters of this search.
+2. Each part makes another list of the list before it. `rescorer` is a search
+   with that list in the place of its query. `diversify` reads the vectors of
+   the documents and picks one after the other, each as unlike those before it
+   as `lambda` wants (maximal marginal relevance); it compares 128 MB of
+   vectors at most. `pinned` looks its documents up by id and puts them first.
+3. The last list is what the search that was asked for then runs on: hits,
+   pages, groups, `post_filter`, `highlight` and all that is fetched. Only the
+   splits that the documents are in are looked at.
+
+The total and the aggregations are about everything the first search matches,
+and the pinned documents, not only about the list; of a `knn` retriever that
+is the documents it has found. A search that wants aggregations, or a total
+that `post_filter`, a slice or pinned documents change, therefore counts in a
+search of its own. With a `min_score` above zero, of the request or of the
+first search, only the list counts, or with pinned documents those and all
+that have the score.
+
+`rrf`, `linear`, `rule`, `text_similarity_reranker` and `random_reranker` are
+not supported yet and are refused.
+
+What is different from Elasticsearch:
+
+- Pages are not filled up with documents that were never ranked, with a score
+  of zero, once a `post_filter`, groups or a slice leave fewer than wanted.
+- With pinned documents, those that the `min_score` of the first search leaves
+  out are not counted. There they are, though no page shows them.
+- `track_total_hits` with a number says `gte` whenever there is more than was
+  counted. There it may say `eq` with fewer than there are.
+- `pinned` over another part keeps as many documents as its own
+  `rank_window_size`, not as many as that part. Over nothing but a `filter`
+  they score 0 and not 1, and over a `standard` without a query it works.
+- What is accepted there without an effect is refused: `min_score` of `knn`,
+  `rescorer`, `diversify` and `pinned`.
+- Not supported yet, and refused: `indices_boost` and `inner_hits` with the
+  three parts that work on a list, `query_vector_builder` of `diversify`,
+  `pinned` with the lowest score first, and retrievers in requests that change
+  documents by a query.
+- Errors say the same with other words, without the line and the column.
 
 ## Performance levers
 

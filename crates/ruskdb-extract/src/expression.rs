@@ -26,6 +26,7 @@ pub struct Expression {
     groups: Vec<Option<String>>,
     engine: Engine,
     room: usize,
+    warnings: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -58,7 +59,8 @@ impl Expression {
                 }
             }
         };
-        Ok(Expression { source: source.to_string(), groups: parsed.groups, engine, room })
+        let syntax::Parsed { groups, warnings, .. } = parsed;
+        Ok(Expression { source: source.to_string(), groups, engine, room, warnings })
     }
 
     /// Bytes it takes at most, for those who keep many.
@@ -68,6 +70,11 @@ impl Expression {
 
     pub fn source(&self) -> &str {
         &self.source
+    }
+
+    /// What is probably not meant as it is written.
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
     }
 
     /// The names of the groups, where they have any. The first is the whole.
