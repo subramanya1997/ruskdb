@@ -95,7 +95,7 @@ pub struct MappedField {
     pub(crate) ignore_above: Option<usize>,
     pub(crate) ignore_malformed: bool,
     /// For text with an analyzer of its own.
-    index_analyzer: Option<Analyzer>,
+    pub(crate) index_analyzer: Option<Analyzer>,
     /// For text whose words are to be looked at before they are indexed.
     pub(crate) inspected: Option<Inspected>,
     /// For text whose shingles are looked for, in this field or in others that
@@ -841,7 +841,8 @@ impl Inspected {
 }
 
 /// What a document is listed by, next to the names of its fields, if it has a
-/// text in the field `name` but no word. No field has such a name.
+/// text in the field `name` but no word. Nobody gives a field such a name, or
+/// `exists` would find these documents by it.
 pub fn without_words(name: &str) -> String {
     format!("{name}\u{1}")
 }

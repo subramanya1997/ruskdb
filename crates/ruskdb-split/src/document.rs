@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 
+use ruskdb_analysis::MAX_WORD;
 use ruskdb_common::{
     DOC_COUNT, Dynamic, Error, FieldMapping, FieldType, IndexConfig, KeptSource, Kind, METADATA, Mapping,
     NewFields, Problem, Result, TIMESTAMP, java_text, only_a_name, token,
@@ -561,9 +562,6 @@ pub(crate) fn no_object(field: &str, id: &str, value: &Value) -> Error {
 pub(crate) fn is_longer(text: &str, most: usize) -> bool {
     text.len() > most && text.encode_utf16().count() > most
 }
-
-/// Bytes a word may have to be indexed whole, as in Lucene.
-pub(crate) const MAX_WORD: usize = 32_766;
 
 /// Why a word is too long, the way Elasticsearch tells it.
 pub(crate) fn too_long(field: &str, word: &str) -> String {
@@ -1392,6 +1390,14 @@ impl DocMapper {
             {
                 let why = too_long(&mapped.name, word);
                 return Err(unreadable(&mapped.name, mapped.kind, draft.id, value, why));
+            }
+            if let Some(analyzer) = mapped.index_analyzer.as_ref().filter(|_| mapped.indexed)
+                && let Some(long) = analyzer.too_long(word)
+            {
+                let size = format!("bytes can be at most {MAX_WORD} in length; got {}", long.len());
+                let cause = Problem::bad("max_bytes_length_exceeded_exception", size);
+                let why = Problem::bad("illegal_argument_exception", too_long(&mapped.name, &long));
+                return Err(why.because(cause).into());
             }
             if let Some(shingled) = &mapped.shingled
                 && (draft.here.counts[number] > 0 || !shingled.lengths)
