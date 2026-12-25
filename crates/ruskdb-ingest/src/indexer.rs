@@ -18,11 +18,12 @@ use std::time::{Duration, Instant};
 use parking_lot::{Mutex, RwLock};
 use ruskdb_common::{Error, IndexConfig, Result};
 use ruskdb_metastore::{Manifest, Metastore, SplitMeta, now_ms, split_key};
-use ruskdb_split::{DocMapper, DocVector, ScratchDirectory, VectorSpool, build_split_file};
+use ruskdb_split::{DocMapper, DocVector, PLACE_FIELD, ScratchDirectory, VectorSpool, build_split_file};
 use ruskdb_storage::Storage;
+use tantivy::index::SegmentId;
 use tantivy::indexer::UserOperation;
 use tantivy::merge_policy::NoMergePolicy;
-use tantivy::{Index, IndexWriter, TantivyDocument, Term};
+use tantivy::{Index, IndexWriter, SegmentReader, TantivyDocument, Term};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::task::JoinSet;
 
@@ -34,7 +35,7 @@ use crate::{DocInput, IngestConfig, Outcome, Together};
 /// Documents that one thread takes at a time. It keeps them in their order,
 /// so those of a small request come out as they were sent, as hits that are
 /// equally good do in Elasticsearch, and make one segment.
-const TOGETHER: usize = 128;
+pub(crate) const TOGETHER: usize = 128;
 
 /// What an operation does if its id exists, and if not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -521,7 +522,9 @@ async fn commit(
     let mut chain_of = HashMap::new();
     let mut expected = HashMap::new();
     let mut changes = HashMap::with_capacity(known.len());
-    for (id, number) in &known {
+    let mut in_order: Vec<_> = known.iter().collect();
+    in_order.sort_unstable_by_key(|(_, number)| **number);
+    for (id, number) in in_order {
         let state = &ids[*number];
         if state.update {
             chain_of.insert(*number, chains.len());
@@ -663,6 +666,19 @@ pub(crate) async fn publish(
     result
 }
 
+/// The segments of a new split by when their first documents came. Each has
+/// what one thread took, so a long request is in order at least at first.
+fn in_order(index: &Index) -> tantivy::Result<Vec<SegmentId>> {
+    let mut segments = Vec::new();
+    for segment in index.searchable_segments()? {
+        let reader = SegmentReader::open(&segment)?;
+        let place = reader.fast_fields().u64(PLACE_FIELD).ok().and_then(|places| places.first(0));
+        segments.push((place, segment.id()));
+    }
+    segments.sort_by_key(|(place, _)| *place);
+    Ok(segments.into_iter().map(|(_, id)| id).collect())
+}
+
 async fn publish_split(
     ctx: &IndexerContext,
     draft: Draft,
@@ -684,7 +700,7 @@ async fn publish_split(
         let segments = writer.index().searchable_segment_metas().map_err(err)?;
         let marked = |s: &tantivy::SegmentMeta| s.has_deletes();
         if single_segment && (segments.len() > 1 || segments.iter().any(marked)) {
-            let all: Vec<_> = segments.iter().map(|s| s.id()).collect();
+            let all = in_order(writer.index()).map_err(err)?;
             writer.merge(&all).wait().map_err(err)?;
         } else {
             for segment in segments.iter().filter(|s| marked(s)) {
