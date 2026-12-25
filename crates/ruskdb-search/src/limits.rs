@@ -73,6 +73,7 @@ pub(crate) fn takes_a_while(dsl: &Value) -> bool {
     match dsl {
         Value::Object(object) => object.iter().any(|(key, value)| {
             matches!(key.as_str(), "regexp" | "wildcard" | "prefix" | "query_string" | "simple_query_string")
+                || key.contains("script")
                 || takes_a_while(value)
         }),
         Value::Array(items) => items.iter().any(takes_a_while),

@@ -16,7 +16,7 @@ use super::options::{Minimum, ON_SHARDS, Options, token, unreadable};
 
 impl Building<'_> {
     /// The clause in `body` under `key`, if there is one.
-    fn inner(&self, options: &Options<'_>, key: &str) -> Result<Option<Box<dyn Query>>> {
+    pub(super) fn inner(&self, options: &Options<'_>, key: &str) -> Result<Option<Box<dyn Query>>> {
         match options.get(key) {
             None => Ok(None),
             Some(Value::Array(_)) => Err(unreadable("unexpected token [START_ARRAY]")),

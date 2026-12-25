@@ -23,6 +23,7 @@ use tantivy::{DateTime, DocAddress, DocId, DocSet, SegmentReader, TERMINATED};
 use crate::leaf::{SplitStats, err, for_all};
 use crate::ranking::{Absent, By, Held, Key, Ranking, SortValue};
 use crate::request::Mode;
+use crate::turn;
 
 /// A document that may make it onto the page.
 #[derive(Debug, Clone)]
@@ -987,8 +988,9 @@ fn by_any(
         let found = match open.as_slice() {
             [] => continue,
             [only] => vec![only.scan(&*weight, scored, k, floor)?],
-            _ => pool.install(|| {
-                open.par_iter().map(|segment| segment.scan(&*weight, scored, k, floor)).collect::<Result<_>>()
+            _ => turn::on_pool(|| {
+                let scan = |segment: &&Segment| segment.scan(&*weight, scored, k, floor);
+                pool.install(|| open.par_iter().map(scan).collect::<Result<_>>())
             })?,
         };
         for found in found {

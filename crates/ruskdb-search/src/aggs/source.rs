@@ -13,7 +13,7 @@ use super::column::{Column, Filler};
 use super::decimal::Decimal;
 use super::options::{Options, no_number, not_yet, refused};
 use super::value::{Format, Held};
-use crate::query::QueryBuilder;
+use crate::query::{Occasion, QueryBuilder};
 use crate::ranking::Ranking;
 
 /// The index an aggregation is about to run on.
@@ -25,8 +25,7 @@ pub(crate) struct Binding<'a> {
     pub builder: &'a QueryBuilder,
     /// What documents have to match to be there at all.
     pub filter: Option<&'a Value>,
-    /// What `now` stands for, in nanoseconds.
-    pub now: i128,
+    pub occasion: &'a Occasion,
 }
 
 /// The kinds of fields an aggregation takes.

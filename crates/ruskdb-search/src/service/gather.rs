@@ -23,7 +23,8 @@ use crate::describe::describe;
 use crate::fetch::Fetcher;
 use crate::leaf::{self, CountPlan, Known, LeafRequest, LeafResponse, Limits, Separate};
 use crate::profile::{Profile, Times};
-use crate::query::{Built, narrowed};
+use crate::query::mishap::{Abandoned, Mishap};
+use crate::query::{Built, Occasion, calls_stored_scripts, narrowed};
 use crate::ranking::{Absent, By, Held, Key, Ranking, SortValue};
 use crate::request::{SearchRequest, Slice, TrackTotal};
 use crate::rescore::{self, Pass, Scoring};
@@ -31,6 +32,7 @@ use crate::response::{SearchResponse, SearchStats};
 use crate::restrict::{IdHashes, Share, ShareBy};
 use crate::suggesters::Suggested;
 use crate::top::{self, Candidate};
+use crate::turn;
 
 /// Hits a page may reach down to, unless the index says otherwise.
 const MAX_RESULT_WINDOW: u64 = 10_000;
@@ -40,6 +42,8 @@ const MAX_SLICES: u64 = 1024;
 
 /// What one index contributes to a search before hits are fetched.
 pub(super) struct Gathered {
+    /// Ends what is still running when nobody waits for it any more.
+    pub work: Abandoned,
     pub fetcher: Arc<Fetcher>,
     pub ranking: Ranking,
     pub collapse: Option<Key>,
@@ -146,6 +150,35 @@ fn span(split: &SplitMeta, held: Held) -> Option<(i64, i64)> {
     })
 }
 
+/// The queries of a request, made for one index.
+struct Queries {
+    query: Box<dyn Query>,
+    post_filter: Option<Box<dyn Query>>,
+    passes: Vec<Pass>,
+    named: Vec<(String, Box<dyn Query>)>,
+}
+
+impl Queries {
+    /// The parts of a request they are made of.
+    fn sources(request: &SearchRequest) -> impl Iterator<Item = &Value> {
+        let rescoring = request.rescore.iter().map(|pass| &pass.query);
+        request.query.iter().chain(&request.post_filter).chain(rescoring)
+    }
+
+    fn build(ctx: &QueryContext, request: &SearchRequest, occasion: &Occasion) -> Result<Self> {
+        let build = |dsl: &Value| ctx.builder.build_on(dsl, occasion);
+        let Built { query, mut named } =
+            request.query.as_ref().map_or_else(|| Ok(Built::everything()), build)?;
+        let post_filter = request.post_filter.as_ref().map(build).transpose()?;
+        let post_filter = post_filter.map(|built| {
+            named.extend(built.named);
+            built.query
+        });
+        let passes = rescore::passes(&request.rescore, &ctx.builder, occasion, &mut named)?;
+        Ok(Self { query, post_filter, passes, named })
+    }
+}
+
 /// What a request comes to in one index.
 struct Plan {
     query: Box<dyn Query>,
@@ -173,31 +206,24 @@ impl SearchService {
         ctx: &Arc<QueryContext>,
         (number, index): (usize, &str),
         request: &SearchRequest,
-        now: i128,
+        occasion: &Occasion,
     ) -> Result<Plan, Stop> {
-        let build = |dsl: &Value| ctx.builder.build_at(dsl, now).map_err(Stop::of_query);
-        let Built { mut query, mut named } = match &request.query {
-            Some(dsl) if crate::limits::takes_a_while(dsl) => {
+        let takes_a_while = Queries::sources(request).any(crate::limits::takes_a_while);
+        let queries = match takes_a_while {
+            true => {
                 // Among themselves they queue; other searches go ahead.
                 let _turn = self.inner.slow_builds.acquire().await.map_err(Error::internal)?;
-                let (ctx, dsl) = (ctx.clone(), dsl.clone());
-                let built = tokio::task::spawn_blocking(move || ctx.builder.build_at(&dsl, now));
-                built.await.map_err(join_err)?.map_err(Stop::of_query)?
+                let (ctx, request, occasion) = (ctx.clone(), request.clone(), occasion.clone());
+                let built = tokio::task::spawn_blocking(move || Queries::build(&ctx, &request, &occasion));
+                built.await.map_err(join_err)?
             }
-            Some(dsl) => build(dsl)?,
-            None => Built::everything(),
+            false => Queries::build(ctx, request, occasion),
         };
+        let Queries { mut query, post_filter, passes, named } = queries.map_err(Stop::of_query)?;
         if let Some((_, boost)) = request.indices_boost.iter().find(|(name, _)| name == index) {
             query = Box::new(BoostQuery::new(query, *boost));
         }
-        let hits_query = match &request.post_filter {
-            Some(filter) => {
-                let built = build(filter)?;
-                named.extend(built.named);
-                Some(narrowed(query.box_clone(), built.query))
-            }
-            None => None,
-        };
+        let hits_query = post_filter.map(|filter| narrowed(query.box_clone(), filter));
         // Documents asked for by id are as many as there are ids.
         if !request.about || request.page_bytes.is_some() {
             check_windows(ctx, request).map_err(Stop::Index)?;
@@ -226,8 +252,6 @@ impl SearchService {
             let reason = "Cannot use [sort] option in conjunction with [rescore].";
             return Err(Stop::Index(illegal(reason.into())));
         }
-        let passes =
-            rescore::passes(&request.rescore, &ctx.builder, now, &mut named).map_err(Stop::of_query)?;
         Ok(Plan { query, hits_query, ranking, collapse, passes: Arc::new(passes), named })
     }
 
@@ -251,7 +275,12 @@ impl SearchService {
         let ctx = self.context(manifest)?;
         let mut stats = SearchStats { splits_total: manifest.splits.len(), ..Default::default() };
         let planning = Instant::now();
-        let plan = self.plan(&ctx, (number, index), request, now).await?;
+        let deadline = request.timeout.map(|timeout| started + timeout);
+        let mishap = Mishap::with_deadline(deadline);
+        let work = Abandoned(mishap.clone());
+        let may_call = Queries::sources(request).chain(&request.aggs).any(calls_stored_scripts);
+        let occasion = Occasion { now, scripts: self.scripts_if(may_call).await?, mishap: mishap.clone() };
+        let plan = self.plan(&ctx, (number, index), request, &occasion).await?;
         let mut profile = request.profile.then(|| {
             let schema = ctx.builder.mapper().schema();
             Profile {
@@ -286,7 +315,8 @@ impl SearchService {
         let aggs = match aggs {
             Some(aggs) => {
                 let (config, builder, filter) = (&ctx.config, &ctx.builder, part.filter.as_deref());
-                let binding = aggs::Binding { index, number: number as u64, config, builder, filter, now };
+                let (number, occasion) = (number as u64, &occasion);
+                let binding = aggs::Binding { index, number, config, builder, filter, occasion };
                 Some(Arc::new(aggs.bind(&binding, shortcuts)?))
             }
             None => None,
@@ -298,6 +328,7 @@ impl SearchService {
         let limits =
             Limits { places: None, share, min_score: request.min_score, first: request.terminate_after };
         let mut found = Gathered {
+            work,
             fetcher,
             ranking: ranking.clone(),
             collapse: collapse.clone(),
@@ -423,7 +454,8 @@ impl SearchService {
             service: self.clone(),
             index: index.to_string(),
             ctx: ctx.clone(),
-            deadline: request.timeout.map(|timeout| started + timeout),
+            deadline,
+            mishap: mishap.clone(),
             whole_aggs,
             opened: AtomicUsize::new(0),
             request: LeafRequest {
@@ -454,6 +486,7 @@ impl SearchService {
                     .await?
             }
         };
+        found.timed_out = mishap.found_what_there_is().map_err(Stop::Index)?;
         stats.splits_searched = leaves.iter().filter(|leaf| leaf.found.is_some()).count();
         stats.splits_pruned = stats.splits_total - leaves.len();
         stats.splits_opened = search.opened.load(Relaxed);
@@ -500,12 +533,12 @@ impl SearchService {
         if !passes.is_empty() && !found.candidates.is_empty() {
             let mut candidates = std::mem::take(&mut found.candidates);
             let open = found.splits.clone();
-            let _turn = inner.cores.acquire().await.map_err(Error::internal)?;
-            let rescored = tokio::task::spawn_blocking(move || {
+            let rescored = self.compute(move || {
                 let times = rescore::rescore(&passes, &mut candidates, |split| &*open[&split].stats)?;
                 Ok::<_, Error>((candidates, times))
             });
-            let (candidates, times) = rescored.await.map_err(join_err)??;
+            let (candidates, times) = rescored.await??;
+            mishap.check().map_err(Stop::Index)?;
             found.candidates = candidates;
             if let Some(profile) = &mut profile {
                 profile.times.rescoring = times;
@@ -551,12 +584,17 @@ struct SplitSearch {
     index: String,
     ctx: Arc<QueryContext>,
     deadline: Option<Instant>,
+    mishap: Mishap,
     whole_aggs: Option<String>,
     opened: AtomicUsize,
     request: LeafRequest,
 }
 
 impl SplitSearch {
+    fn is_late(&self) -> bool {
+        self.mishap.is_set() || self.deadline.is_some_and(|deadline| Instant::now() >= deadline)
+    }
+
     async fn run(self: Arc<Self>, placed: Placed) -> Result<Leaf> {
         self.run_first(placed, None).await
     }
@@ -564,8 +602,7 @@ impl SplitSearch {
     /// Searches a split of which only so many matches count, the first ones.
     async fn run_first(self: Arc<Self>, placed: Placed, first: Option<u64>) -> Result<Leaf> {
         let Placed { number, split, places } = placed;
-        let is_late = || self.deadline.is_some_and(|deadline| Instant::now() >= deadline);
-        if is_late() {
+        if self.is_late() {
             return Ok(Leaf { number, found: None, times: Times::default() });
         }
         let started = Instant::now();
@@ -589,12 +626,14 @@ impl SplitSearch {
             };
             return Ok(Leaf { number, found: Some((open, found)), times });
         }
-        let _turn = inner.cores.acquire().await.map_err(Error::internal)?;
-        if is_late() {
-            return Ok(Leaf { number, found: None, times });
-        }
         let (blocking, search) = (open.clone(), self.clone());
-        let (found, reading, searching) = tokio::task::spawn_blocking(move || {
+        let found = self.service.compute(move || {
+            if search.is_late() {
+                return Ok(None);
+            }
+            if search.mishap.has_scripts() {
+                turn::may_take_long();
+            }
             let started = Instant::now();
             let inner = &search.service.inner;
             // A local split has nothing to fetch ahead of the query.
@@ -611,14 +650,15 @@ impl SplitSearch {
             }
             let reading = started.elapsed();
             let found = leaf::search(&blocking.stats, &search.request, &inner.pool, known)?;
-            Ok::<_, Error>((found, reading, started.elapsed() - reading))
-        })
-        .await
-        .map_err(join_err)??;
+            Ok::<_, Error>(Some((found, reading, started.elapsed() - reading)))
+        });
+        let Some((found, reading, searching)) = found.await?? else {
+            return Ok(Leaf { number, found: None, times });
+        };
         times.opening += reading;
         times.aggregating = found.aggregating;
         times.matching = searching.saturating_sub(found.aggregating);
-        if let (Some(key), Some(aggs)) = (kept, &found.aggs) {
+        if let (Some(key), Some(aggs), false) = (kept, &found.aggs, self.mishap.is_set()) {
             inner.whole_aggs.insert(key, Arc::new(aggs.clone()));
         }
         Ok(Leaf { number, found: Some((open, found)), times })

@@ -12,7 +12,7 @@ use tantivy::{DocSet, SegmentReader};
 
 use crate::describe::{Described, describe};
 use crate::leaf::{SplitStats, err};
-use crate::query::QueryBuilder;
+use crate::query::{Occasion, QueryBuilder};
 use crate::request::{Rescore, ScoreMode};
 use crate::response::single;
 use crate::top::Candidate;
@@ -37,11 +37,11 @@ pub(crate) struct Scoring {
 pub(crate) fn passes(
     asked: &[Rescore],
     builder: &QueryBuilder,
-    now: i128,
+    occasion: &Occasion,
     named: &mut Vec<(String, Box<dyn Query>)>,
 ) -> Result<Vec<Pass>> {
     let pass = |asked: &Rescore| {
-        let built = builder.build_at(&asked.query, now)?;
+        let built = builder.build_on(&asked.query, occasion)?;
         named.extend(built.named);
         Ok(Pass {
             window: asked.window,

@@ -25,7 +25,7 @@ use crate::service::QueryContext;
 use crate::top::Candidate;
 
 use columns::ColumnAsked;
-pub(crate) use columns::{Opened, SystemColumns};
+pub(crate) use columns::{Opened, SystemColumns, Values};
 pub(crate) use document::Document;
 use fields::FieldPlan;
 

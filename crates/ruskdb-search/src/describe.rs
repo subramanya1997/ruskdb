@@ -12,6 +12,7 @@ use crate::fuzzy::{SameWordQuery, ScoredFuzzyQuery};
 use crate::phrase::PrunedPhraseQuery;
 use crate::query::constant::ConstantQuery;
 use crate::query::pattern::PatternQuery;
+use crate::query::scripts::{ScriptQuery, ScriptScoreQuery};
 use crate::query::similarity::FieldQuery;
 use crate::term::CachedTermQuery;
 
@@ -196,13 +197,25 @@ fn with_parts(query: &dyn Query, schema: &Schema) -> Described {
     }
     if let Some(query) = query.downcast_ref::<ConstantQuery>() {
         let inner = describe(query.inner(), schema);
-        let all = inner.kind == "MatchAllDocsQuery";
-        let text = if all { inner.text.clone() } else { format!("ConstantScore({})", inner.text) };
+        let as_it_is = matches!(inner.kind, "MatchAllDocsQuery" | "ScriptQuery");
+        let text = if as_it_is { inner.text.clone() } else { format!("ConstantScore({})", inner.text) };
         let text = match query.score() {
             1.0 | 0.0 => text,
             boost => format!("({text})^{boost:?}"),
         };
         return Described { kind: "ConstantScoreQuery", text };
+    }
+    if let Some(query) = query.downcast_ref::<ScriptQuery>() {
+        return Described::new("ScriptQuery", query.to_string());
+    }
+    if let Some(query) = query.downcast_ref::<ScriptScoreQuery>() {
+        let inner = describe(query.inner(), schema);
+        let text = format!("script_score ({}, script: {{{}}}", inner.text, query.script());
+        let text = match query.boost() {
+            1.0 => text,
+            boost => format!("({text})^{boost:?}"),
+        };
+        return Described::new("ScriptScoreQuery", text);
     }
     let Some(query) = query.downcast_ref::<BooleanQuery>() else {
         return in_its_words(query, schema);
