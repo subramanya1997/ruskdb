@@ -4,6 +4,7 @@
 use std::time::{Duration, Instant};
 
 use ruskdb_common::{Error, IndexConfig};
+use ruskdb_ingest::{Action, DocInput};
 use ruskdb_search::SearchResponse;
 use ruskdb_testkit::TestCluster;
 use serde_json::{Value, json};
@@ -418,4 +419,70 @@ async fn runtime_fields_hide_vectors_and_features() {
         let body = json!({ "query": query, "runtime_mappings": hiding });
         assert!(cluster.search("trips", body).await.is_err(), "{query}");
     }
+}
+
+#[tokio::test]
+async fn documents_may_ask_for_matches_with_runtime_fields() {
+    let cluster = TestCluster::new();
+    let needs =
+        "if (doc['bad'].size() > 0) throw new IllegalArgumentException('bad'); emit(doc['n'].value + 1)";
+    let mapping = json!({
+        "runtime": {
+            "needs": { "type": "long", "script": needs },
+            "word": { "type": "keyword", "script": "emit(doc['n'].value > 0 ? 'many' : 'one')" },
+        },
+        "properties": {
+            "k": { "type": "keyword" },
+            "n": { "type": "long" },
+            "bad": { "type": "long" },
+        }
+    });
+    let config = json!({ "name": "trips", "format": 3, "mapping": mapping });
+    cluster.create_index(serde_json::from_value::<IndexConfig>(config).unwrap()).await;
+    let docs = [
+        json!({ "_id": "1", "k": ["a", "b"], "n": 0 }),
+        json!({ "_id": "2", "k": ["a", "b"], "n": 1 }),
+        json!({ "_id": "3", "k": ["a"], "n": 1 }),
+        json!({ "_id": "4", "k": ["a", "b", "c"], "n": 2 }),
+        json!({ "_id": "5", "k": ["a"], "n": 0, "bad": 1 }),
+    ];
+    cluster.ingest_docs("trips", &docs).await.unwrap();
+    let set = |name: &str, terms: Value, field: &str| json!({ "terms_set": { name: { "terms": terms, "minimum_should_match_field": field } } });
+    let by_needs = set("k", json!(["a", "b", "c", "d"]), "needs");
+    // The script never sees what another clause excludes.
+    let but_bad = |query: &Value| json!({ "must": query, "must_not": { "exists": { "field": "bad" } } });
+    let source = "if (doc['bad'].size() > 0) throw new IllegalArgumentException('bad'); doc['n'].value > 0";
+    let script = json!({ "script": { "script": source } });
+    let own = json!({ "exists": { "field": "needs" } });
+    for (query, wanted) in
+        [(&by_needs, vec!["1", "2", "4"]), (&script, vec!["2", "3", "4"]), (&own, vec!["1", "2", "3", "4"])]
+    {
+        assert_eq!(found(&cluster, json!({ "bool": but_bad(query) })).await, wanted, "{query}");
+        let optional = json!({ "bool": { "should": query, "must_not": { "exists": { "field": "bad" } } } });
+        assert_eq!(found(&cluster, optional).await, wanted, "{query}");
+        let within = json!({ "bool": { "filter": { "bool": but_bad(query) } } });
+        assert_eq!(found(&cluster, within).await, wanted, "{query}");
+        let demoted = json!({ "bool": { "must": query, "filter": { "match_all": {} }, "must_not": { "term": { "bad": 1 } } } });
+        assert_eq!(found(&cluster, demoted).await, wanted, "{query}");
+    }
+    assert!(failure(&cluster, json!({ "query": by_needs })).await.contains("bad"));
+    // The rule shows what was asked, and what is excluded is not marked.
+    let query = json!({ "bool": {
+        "must": [{ "term": { "k": "b" } }, script],
+        "must_not": [{ "term": { "k": "c" } }, { "exists": { "field": "bad" } }],
+    } });
+    let highlight = json!({ "fields": { "k": {} } });
+    let marked = cluster.search("trips", json!({ "query": query, "highlight": highlight })).await.unwrap();
+    assert_eq!(ids(&marked), ["2"]);
+    assert_eq!(marked.hits[0].highlight, Some(json!({ "k": ["<em>b</em>"] })));
+    let told = cluster.search.validate("trips", Some(&query)).await.unwrap().remove(0).outcome.unwrap();
+    assert!(told.contains(" -k:c -"), "{told}");
+    let gone = DocInput { id: Some("5".into()), action: Action::Delete, ..DocInput::default() };
+    cluster.ingest.write("trips", vec![gone]).await.unwrap();
+    assert_eq!(found(&cluster, by_needs).await, ["1", "2", "4"]);
+    let filtered = json!({ "bool": {
+        "filter": [set("k", json!(["a", "b"]), "needs"), { "term": { "n": 1 } }]
+    } });
+    assert_eq!(found(&cluster, filtered).await, ["2"]);
+    assert_eq!(found(&cluster, set("word", json!(["many", "one"]), "n")).await, ["1", "2", "3"]);
 }

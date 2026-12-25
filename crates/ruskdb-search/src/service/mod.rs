@@ -7,6 +7,7 @@ mod failures;
 mod finish;
 mod gather;
 mod inner;
+mod lookups;
 mod maintenance;
 mod nearest;
 mod possible;
@@ -26,7 +27,9 @@ use parking_lot::Mutex;
 use ruskdb_common::{
     Error, FailedShard, FieldType, IndexConfig, KeptSource, MetricScripts, Problem, Result, StoredScripts,
 };
-use ruskdb_metastore::{Access, Expand, Manifest, Metastore, SplitMeta, Target, VersionsMeta, split_key};
+use ruskdb_metastore::{
+    Access, Aliases, Expand, Manifest, Metastore, SplitMeta, Streams, Target, VersionsMeta, split_key,
+};
 use ruskdb_split::{
     DeletedDocs, DocMapper, MappedField, SplitCache, SplitDirectory, SplitNumbers, Versions, read_error,
 };
@@ -39,6 +42,7 @@ use tokio::sync::OnceCell;
 use self::everywhere::Everywhere;
 use crate::aggs;
 use crate::leaf::SplitStats;
+use crate::query::constants::asks_index_name;
 use crate::query::mishap::Mishap;
 use crate::query::{QueryBuilder, changes_with_time};
 use crate::ranking::SortValue;
@@ -596,6 +600,27 @@ impl SearchService {
         }
     }
 
+    /// What else an index is called, if one of these queries asks for that:
+    /// its aliases, and the stream it is in with those of the stream.
+    async fn other_names<'a>(
+        &self,
+        manifest: &Manifest,
+        mut queries: impl Iterator<Item = &'a Value>,
+    ) -> Result<Arc<[String]>> {
+        if !queries.any(asks_index_name) {
+            return Ok(Arc::default());
+        }
+        let registry = self.inner.metastore.registry();
+        let staleness = self.inner.config.manifest_staleness;
+        let (aliases, streams): (Arc<Aliases>, Arc<Streams>) = registry.read_both(staleness).await?;
+        let index = &manifest.config.name;
+        let of_stream = streams.of(index).into_iter().flat_map(|(name, stream)| {
+            std::iter::once(name).chain(aliases.of(name, &stream.id).map(|(alias, _)| alias))
+        });
+        let own = aliases.of(index, &manifest.uuid).map(|(alias, _)| alias);
+        Ok(own.chain(of_stream).map(str::to_string).collect())
+    }
+
     /// Which scripts the scripted metrics of a request may have, if it has
     /// any of these.
     async fn metric_scripts_if(&self, has_metrics: bool) -> Result<Arc<MetricScripts>> {
@@ -746,10 +771,10 @@ impl SearchService {
         if let Some(pit) = &request.point_in_time {
             return self.search_at(pit, request).await;
         }
-        let aggs = request.aggs.as_ref().map(aggs::Request::parse).transpose()?.map(Arc::new);
-        let aggs = aggs.as_ref();
         let looked_up = self.looked_up(request, scope.expand).await?;
         let request = looked_up.as_ref().unwrap_or(request);
+        let aggs = request.aggs.as_ref().map(aggs::Request::parse).transpose()?.map(Arc::new);
+        let aggs = aggs.as_ref();
         self.settled(scope, || async {
             let moment = Moment::begin();
             let parts = self.parts(scope).await?;

@@ -448,12 +448,15 @@ impl SearchService {
             || request.scripts().any(Asked::is_stored);
         let has_metrics = aggs.is_some_and(|aggs| aggs.has_scripted_metrics);
         let together = Arc::<Together>::default();
+        let queries = Queries::sources(request).chain(part.filter.as_deref());
         let occasion = Occasion {
             now,
             scripts: self.scripts_if(may_call).await?,
             mishap: mishap.clone(),
             metric_scripts: self.metric_scripts_if(has_metrics).await?,
             together: together.clone(),
+            other_names: self.other_names(manifest, queries.chain(&request.aggs)).await?,
+            reads_by_id: request.about && request.page_bytes.is_none(),
             ..Occasion::default()
         };
         let hunt = Hunt { service: self, part, ctx: &ctx, occasion: &occasion, size: request.nearest_size() };
