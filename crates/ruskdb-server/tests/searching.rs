@@ -612,3 +612,156 @@ async fn fields_and_what_can_be_done_with_them() {
         assert_eq!(api.refusal("POST", path, body).await.0, 400, "{path}");
     }
 }
+
+/// What is suggested for each word or phrase of a section.
+fn suggested(answer: &Value, section: &str) -> Vec<Vec<String>> {
+    let entries = answer["suggest"][section].as_array().unwrap_or_else(|| panic!("{answer}"));
+    let options = |entry: &Value| {
+        let options = entry["options"].as_array().unwrap().iter();
+        options.map(|option| option["text"].as_str().unwrap().to_string()).collect()
+    };
+    entries.iter().map(options).collect()
+}
+
+async fn with_phrases() -> Api {
+    let api = Api::new();
+    let analysis = json!({
+        "analyzer": { "pairs": { "tokenizer": "standard", "filter": ["lowercase", "pairs"] } },
+        "filter": { "pairs": { "type": "shingle", "min_shingle_size": 2, "max_shingle_size": 2 } },
+    });
+    let pairs = json!({ "type": "text", "analyzer": "pairs" });
+    let body = json!({ "type": "text", "fields": { "pairs": pairs } });
+    let settings = json!({
+        "settings": { "analysis": analysis },
+        "mappings": { "properties": { "body": body, "kind": { "type": "keyword" } } },
+    });
+    api.create("castle", settings).await;
+    let of = |bodies: &[&str]| bodies.iter().map(|body| json!({ "body": body, "kind": "tale" })).collect();
+    let first = of(&["the brave knight", "the brave knight of the night", "a brace of birds"]);
+    api.fill("castle", &[first, of(&["one knight", "a good night"])]).await;
+    api
+}
+
+#[tokio::test]
+async fn words_are_suggested_from_all_splits() {
+    let api = with_phrases().await;
+    let term = |text: &str| json!({ "suggest": { "s": { "text": text, "term": { "field": "body" } } } });
+
+    let answer = api.search("/castle/_search", term("Brav knigth night")).await;
+    assert_eq!(answer["hits"]["total"]["value"], 0);
+    let entries = &answer["suggest"]["s"];
+    assert_eq!(
+        (&entries[1]["text"], &entries[1]["offset"], &entries[1]["length"]),
+        (&json!("knigth"), &json!(5), &json!(6))
+    );
+    assert_eq!(entries[1]["options"][0]["freq"], 3);
+    let found = suggested(&answer, "s");
+    assert_eq!(found[0], ["brave", "brace"]);
+    assert_eq!(found[1], ["knight"]);
+    // What is known is not corrected.
+    assert!(found[2].is_empty());
+
+    // Beside a search, as part of several, and with the kind in the name.
+    let mut both = term("knigth");
+    both["query"] = json!({ "match": { "body": "good" } });
+    let answer = api.search("/castle/_search?typed_keys=true", both.clone()).await;
+    assert_eq!(ids(&answer), ["4"]);
+    assert_eq!(suggested(&answer, "term#s"), [["knight"]]);
+    let several = format!("{{}}\n{both}\n{{}}\n{}\n", term("brvae"));
+    let answer = api.ok("POST", "/castle/_msearch", several.into()).await;
+    assert_eq!(suggested(&answer["responses"][0], "s"), [["knight"]]);
+    assert_eq!(suggested(&answer["responses"][1], "s"), [["brave", "brace"]]);
+}
+
+#[tokio::test]
+async fn phrases_are_corrected_by_what_words_stand_together() {
+    let api = with_phrases().await;
+    let phrase = |more: Value| {
+        let mut options = json!({ "field": "body.pairs", "highlight": { "pre_tag": "<", "post_tag": ">" } });
+        options.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        json!({ "suggest": { "text": "the brav knigth", "s": { "phrase": options } } })
+    };
+    let answer = api.search("/castle/_search", phrase(json!({ "max_errors": 2 }))).await;
+    let best = &answer["suggest"]["s"][0]["options"][0];
+    assert_eq!(
+        (&best["text"], &best["highlighted"]),
+        (&json!("the brave knight"), &json!("the <brave knight>"))
+    );
+    // With one error at most, one of the words stays wrong.
+    let answer = api.search("/castle/_search", phrase(json!({}))).await;
+    let found = suggested(&answer, "s").remove(0);
+    assert!(found.iter().all(|text| text.contains("brav ") || text.contains("knigth")), "{found:?}");
+    let refused = api.refusal("POST", "/castle/_search", phrase(json!({ "collate": {} }))).await;
+    assert_eq!(refused, (400, "[collate] of phrase suggestions is not supported yet".to_string()));
+}
+
+#[tokio::test]
+async fn suggestions_that_cannot_be_right_are_refused() {
+    let api = with_phrases().await;
+    let filter = json!({ "term": { "kind": "tale" } });
+    let actions =
+        json!({ "actions": [{ "add": { "index": "castle", "alias": "tales", "filter": filter } }] });
+    api.ok("POST", "/_aliases", actions).await;
+    let term =
+        |field: &str, text: &str| json!({ "suggest": { "s": { "text": text, "term": { "field": field } } } });
+    for (path, body, reason) in [
+        ("/tales/_search", term("body", "x"), "which suggestions cannot respect"),
+        ("/castle/_search", term("body", &"word ".repeat(251)), "at most 250 words"),
+    ] {
+        let (status, answer) = api.refused(path, body).await;
+        assert_eq!(status, 400);
+        assert!(answer.to_string().contains(reason), "{answer}");
+    }
+    let (status, answer) = api.refused("/castle/_search", term("other", "x")).await;
+    let cause = &answer["error"]["root_cause"][0]["reason"];
+    assert_eq!((status, cause), (400, &json!("no mapping found for field [other]")));
+}
+
+#[tokio::test]
+async fn a_profile_tells_what_took_how_long() {
+    let api = Api::new();
+    let properties = json!({ "t": { "type": "text" }, "k": { "type": "keyword" }, "n": { "type": "long" } });
+    for index in ["a", "b"] {
+        api.create(index, mapping(properties.clone())).await;
+        let of = |n: i64| json!({ "t": "some word", "k": index, "n": n });
+        api.fill(index, &[vec![of(0), of(1)], vec![of(2)]]).await;
+    }
+    let body = json!({
+        "profile": true, "size": 4, "_source": ["n"], "docvalue_fields": ["n"], "explain": true,
+        "query": { "bool": { "must": [{ "match": { "t": "word" } }], "filter": [{ "term": { "k": "a" } }] } },
+        "rescore": { "window_size": 2, "query": { "rescore_query": { "match": { "t": "some" } } } },
+        "aggs": { "most": { "max": { "field": "n" } } },
+    });
+    let answer = api.search("/a,b/_search", body.clone()).await;
+    let shards = answer["profile"]["shards"].as_array().unwrap();
+    assert_eq!(shards.len(), 2, "{answer}");
+    let shard = shards.iter().find(|shard| shard["index"] == "a").unwrap();
+    let node = shard["node_id"].as_str().unwrap();
+    assert_eq!(shard["id"], format!("[{node}][a][0]"));
+    let nodes = api.ok("GET", "/_nodes", Value::Null).await;
+    assert!(nodes["nodes"][node].is_object(), "{node}: {nodes}");
+
+    let took = |part: &Value| part["time_in_nanos"].as_u64().unwrap_or_else(|| panic!("{part}"));
+    let query = &shard["searches"][0]["query"];
+    assert_eq!(query[0]["description"], "+t:word #k:a");
+    assert_eq!(query[0]["breakdown"]["next_doc_count"], 3);
+    assert_eq!((&query[1]["description"], &query[1]["debug"]["rescorer"]), (&json!("t:some"), &json!(0)));
+    let fetch = &shard["fetch"];
+    let steps = fetch["children"].as_array().unwrap();
+    let names: Vec<&str> = steps.iter().map(|step| step["type"].as_str().unwrap()).collect();
+    assert_eq!(names, ["ExplainPhase", "FetchDocValuesPhase", "FetchSourcePhase"]);
+    let collectors = &shard["searches"][0]["collector"];
+    for part in [&query[0], &query[1], &collectors[0], &collectors[1], &shard["rescore"][0], fetch] {
+        assert!(took(part) > 0, "{shard}");
+    }
+    assert!(steps.iter().map(took).sum::<u64>() < took(fetch), "{fetch}");
+    // Nothing of the other index is on the page.
+    assert!(shards.iter().any(|shard| shard["index"] == "b" && shard.get("fetch").is_none()), "{answer}");
+
+    // The rest of the answer is the same without it.
+    let mut plain = body;
+    plain.as_object_mut().unwrap().remove("profile");
+    let plain = api.search("/a,b/_search", plain).await;
+    assert_eq!((&plain["hits"], &plain["aggregations"]), (&answer["hits"], &answer["aggregations"]));
+    assert!(plain.get("profile").is_none());
+}

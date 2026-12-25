@@ -9,6 +9,7 @@ mod inner;
 mod maintenance;
 mod possible;
 mod snapshot;
+mod suggestions;
 mod validate;
 mod vocabulary;
 
@@ -43,6 +44,8 @@ pub use vocabulary::SuggestResponse;
 
 #[derive(Debug, Clone)]
 pub struct SearchConfig {
+    /// What this node is called where a search tells who did what.
+    pub node: String,
     /// How stale a cached manifest may be before it is revalidated. Writes
     /// made through the same node are visible immediately regardless.
     pub manifest_staleness: Duration,
@@ -76,6 +79,7 @@ impl Default for SearchConfig {
     fn default() -> Self {
         let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
         Self {
+            node: "ruskdb".into(),
             manifest_staleness: Duration::from_secs(1),
             retired_grace: Duration::from_secs(300),
             split_concurrency: cores * 2,
