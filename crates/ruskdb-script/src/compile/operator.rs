@@ -193,6 +193,8 @@ impl<'a> Compiler<'a> {
         if other_none && ty.is_reference() {
             b.ty = ty;
         }
+        // Only a type that was asked for lets primitives be boxed.
+        let how = if wanted.is_some() { how } else { How::Implicit };
         let three = Box::new((cond, self.convert(a, ty, how)?, self.convert(b, ty, how)?));
         Ok(self.typed(Op::Cond(three), ty, pos))
     }
@@ -230,7 +232,7 @@ impl<'a> Compiler<'a> {
         Ok(self.typed(Op::Elvis(two), ty, pos))
     }
 
-    fn expr_as(&mut self, expr: &'a Expr, wanted: Option<Ty>, how: How) -> Compiled<Typed> {
+    pub fn expr_as(&mut self, expr: &'a Expr, wanted: Option<Ty>, how: How) -> Compiled<Typed> {
         let Some(ty) = wanted else { return self.expr(expr, None) };
         let node = self.value(expr, ty, how)?;
         Ok(Typed { node, ty, pos: expr.pos })

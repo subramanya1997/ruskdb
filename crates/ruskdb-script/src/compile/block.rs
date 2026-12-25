@@ -91,11 +91,9 @@ impl<'a> Compiler<'a> {
         let before = std::mem::take(&mut self.nodes);
         self.program.statements.push(pos);
         let mut done = Vec::new();
-        self.expression_statement(
-            value,
-            Place { in_loop: false, last: true, last_in_loop: false },
-            &mut done,
-        )?;
+        let returns = self.frame.returns;
+        let typed = self.expr_as(value, Some(returns), How::Boxing)?;
+        self.give_back(typed, &mut done)?;
         let cost = std::mem::replace(&mut self.nodes, before) + 1;
         Ok(Block { statements: done.into(), cost })
     }
@@ -192,12 +190,18 @@ impl<'a> Compiler<'a> {
             out.push(St::Expr(self.effect(value)?));
             return Ok(Exits::default());
         }
-        let typed = self.expr(value, Some(returns).filter(|ty| !ty.is_def()))?;
+        // Unlike after `return`, the expression does not know what is wanted.
+        let typed = self.expr(value, None)?;
+        self.give_back(typed, out)
+    }
+
+    /// Returns a value, unless there is none.
+    fn give_back(&mut self, typed: Typed, out: &mut Vec<St>) -> Compiled<Exits> {
         if typed.ty.is_void() {
             out.push(St::Expr(typed.node));
             return Ok(Exits::default());
         }
-        let node = self.convert(typed, returns, How::Boxing)?;
+        let node = self.convert(typed, self.frame.returns, How::Boxing)?;
         out.push(St::Return(Some(node)));
         Ok(Exits::METHOD)
     }
