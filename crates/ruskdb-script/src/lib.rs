@@ -34,7 +34,7 @@
 //!     scores.push(env.run_double()?);
 //! }
 //! assert_eq!(scores, [3.0, 4.5]);
-//! # Ok::<(), ruskdb_script::ScriptError>(())
+//! # Ok::<(), Box<ruskdb_script::ScriptError>>(())
 //! ```
 //!
 //! Scripts come from whoever may call the API. A run is bounded in loops,
@@ -77,9 +77,7 @@ mod walk;
 
 pub use context::Context;
 pub use docs::{Column, FieldKind, Host, Values};
-pub use env::{
-    Env, Lang, MAX_SOURCE, Script, State, Statistics, Summary, TermStats, Token, compile,
-};
+pub use env::{Env, Lang, MAX_SOURCE, Script, State, Statistics, Summary, TermStats, Token, compile};
 pub use error::{Cause, Explained, Position, ScriptError};
 pub use ir::Uses;
 pub use meter::Limits;

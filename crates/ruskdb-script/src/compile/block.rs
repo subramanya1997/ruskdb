@@ -91,7 +91,11 @@ impl<'a> Compiler<'a> {
         let before = std::mem::take(&mut self.nodes);
         self.program.statements.push(pos);
         let mut done = Vec::new();
-        self.expression_statement(value, Place { in_loop: false, last: true, last_in_loop: false }, &mut done)?;
+        self.expression_statement(
+            value,
+            Place { in_loop: false, last: true, last_in_loop: false },
+            &mut done,
+        )?;
         let cost = std::mem::replace(&mut self.nodes, before) + 1;
         Ok(Block { statements: done.into(), cost })
     }
@@ -107,7 +111,10 @@ impl<'a> Compiler<'a> {
                 for var in vars {
                     self.program.statements.push(var.pos);
                     let Some(ty) = Ty::named(&ty.name, ty.dims) else {
-                        return invalid(var.pos, format!("invalid declaration: cannot resolve type [{}]", ty.name));
+                        return invalid(
+                            var.pos,
+                            format!("invalid declaration: cannot resolve type [{}]", ty.name),
+                        );
                     };
                     let value = var.value.as_ref().map(|v| self.value(v, ty, How::Implicit)).transpose()?;
                     let slot = self.declare(&var.name, ty, var.pos)?;
@@ -151,7 +158,9 @@ impl<'a> Compiler<'a> {
                 out.push(St::Continue);
                 Ok(Exits { all: true, any_continue: true, ..Exits::default() })
             }
-            StmtKind::If { cond, then, other } => self.if_statement(cond, then, other.as_deref(), pos, place, out),
+            StmtKind::If { cond, then, other } => {
+                self.if_statement(cond, then, other.as_deref(), pos, place, out)
+            }
             StmtKind::While { cond, body, body_first } => {
                 let scope = self.frame.enter();
                 let exits = match body_first {
@@ -166,7 +175,8 @@ impl<'a> Compiler<'a> {
             }
             StmtKind::For { init, cond, after, body } => {
                 let scope = self.frame.enter();
-                let head = Head { name: "for", init: init.as_deref(), cond: cond.as_ref(), after: after.as_ref() };
+                let head =
+                    Head { name: "for", init: init.as_deref(), cond: cond.as_ref(), after: after.as_ref() };
                 let exits = self.head_loop(head, body.as_deref(), pos, out);
                 self.frame.leave(scope);
                 exits
@@ -368,7 +378,8 @@ impl<'a> Compiler<'a> {
         let mut handlers = Vec::with_capacity(catches.len());
         for catch in catches {
             let Some(class) = Ty::named(&catch.class.name, catch.class.dims) else {
-                let message = format!("invalid catch declaration: cannot resolve type [{}]", catch.class.name);
+                let message =
+                    format!("invalid catch declaration: cannot resolve type [{}]", catch.class.name);
                 return invalid(catch.pos, message);
             };
             let id = class.class().filter(|_| super::convert::is_exception(class));

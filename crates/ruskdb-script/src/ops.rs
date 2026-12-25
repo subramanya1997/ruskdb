@@ -163,7 +163,11 @@ fn cannot_apply(op: &str, a: &Value, b: &Value) -> crate::error::Thrown {
         let name = ["Integer", "Long", "Float", "Double"][kind as usize];
         return class_cast(format!("Cannot cast java.lang.Boolean to java.lang.{name}"));
     }
-    class_cast(format!("Cannot apply [{op}] operation to types [{}] and [{}].", a.class_name(), b.class_name()))
+    class_cast(format!(
+        "Cannot apply [{op}] operation to types [{}] and [{}].",
+        a.class_name(),
+        b.class_name()
+    ))
 }
 
 /// `a op b` where at least one of them is `def`.
@@ -207,7 +211,9 @@ fn is_whole_only(op: BinOp) -> bool {
 fn whole_only(op: BinOp, kind: Num) -> crate::error::Thrown {
     let name = if kind == Num::Float { "float" } else { "double" };
     class_cast(match op {
-        BinOp::Shl | BinOp::Shr | BinOp::UShr => format!("Cannot apply [{}] operation to type [{name}]", symbol(op)),
+        BinOp::Shl | BinOp::Shr | BinOp::UShr => {
+            format!("Cannot apply [{}] operation to type [{name}]", symbol(op))
+        }
         // Elasticsearch names float in both cases.
         _ => format!("Cannot apply [{}] operation to type [float]", symbol(op)),
     })
@@ -234,7 +240,8 @@ fn others(op: BinOp, a: &Value, b: &Value) -> Result {
             if let Some((a, b)) = plain_numbers(a, b) {
                 return binary(op, &a, &b);
             }
-            let other = [a, b].into_iter().find(|v| !matches!(v, Value::Bool(_)) && Num::of_value(v).is_none());
+            let other =
+                [a, b].into_iter().find(|v| !matches!(v, Value::Bool(_)) && Num::of_value(v).is_none());
             match other {
                 Some(v) if is_whole_only(op) => {
                     Err(class_cast(format!("Cannot convert [{}] to an integral value.", v.class_name())))

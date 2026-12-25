@@ -3,8 +3,8 @@
 use std::cell::{Cell, RefCell};
 
 use super::string::{
-    chars, code_point_at, code_point_before, code_points, get_chars, index_of, last_index_of, offset_by_code_points,
-    unit_index, unit_range, units,
+    chars, code_point_at, code_point_before, code_points, get_chars, index_of, last_index_of,
+    offset_by_code_points, unit_index, unit_range, units,
 };
 use super::{Builder, stream};
 use crate::error::{Result, illegal_argument, string_index, throw_bare};
@@ -111,11 +111,15 @@ fn install_class(b: &mut Builder, class: ClassId, builder: bool) {
     let members = if builder {
         members
             .create("()", |_, _| Ok(StringBuilder::value(types::STRING_BUILDER, Vec::new())))
-            .create("(CharSequence)", |_, a| Ok(StringBuilder::value(types::STRING_BUILDER, units(&*chars(&a[0])?))))
+            .create("(CharSequence)", |_, a| {
+                Ok(StringBuilder::value(types::STRING_BUILDER, units(&*chars(&a[0])?)))
+            })
     } else {
         members
             .create("()", |_, _| Ok(StringBuilder::value(types::STRING_BUFFER, Vec::new())))
-            .create("(CharSequence)", |_, a| Ok(StringBuilder::value(types::STRING_BUFFER, units(&*chars(&a[0])?))))
+            .create("(CharSequence)", |_, a| {
+                Ok(StringBuilder::value(types::STRING_BUFFER, units(&*chars(&a[0])?)))
+            })
     };
     members
         .method(own_type!("append(def)"), |_, a| {

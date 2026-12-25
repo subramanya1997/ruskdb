@@ -15,8 +15,7 @@ use super::string::{array, chars};
 use super::{Builder, big, list};
 use crate::elastic::Bytes;
 use crate::error::{
-    Explained,
-    Result, array_index, illegal_argument, null_pointer, throw, throw_bare, unsupported,
+    Explained, Result, array_index, illegal_argument, null_pointer, throw, throw_bare, unsupported,
 };
 use crate::json;
 use crate::meter;
@@ -38,7 +37,9 @@ pub(super) fn install(b: &mut Builder) {
             (Some((_, own)), Some((_, other))) => Ok(Value::Int(own - other)),
             _ => Err(wrong_class(&a[1], ty::class(types::ENUM))),
         })
-        .method("String name()", |_, a| Ok(enum_parts(&a[0]).map_or(Value::Null, |(name, _)| Value::str(name))))
+        .method("String name()", |_, a| {
+            Ok(enum_parts(&a[0]).map_or(Value::Null, |(name, _)| Value::str(name)))
+        })
         .method("int ordinal()", |_, a| Ok(Value::Int(enum_parts(&a[0]).map_or(0, |(_, at)| at))));
     install_exceptions(b);
     install_objects(b);
@@ -187,13 +188,19 @@ fn array_copy(_: &mut Vm, a: &[Value]) -> Result {
         return Err(array_index(format!("arraycopy: length {len} is negative")));
     }
     for (name, first, list, ty) in [("source", at, from, own), ("destination", into, to, other)] {
-        let shown = if ty.is_primitive() { format!("{ty}[{}]", list.len()) } else { format!("object array[{}]", list.len()) };
+        let shown = if ty.is_primitive() {
+            format!("{ty}[{}]", list.len())
+        } else {
+            format!("object array[{}]", list.len())
+        };
         if first < 0 {
             return Err(array_index(format!("arraycopy: {name} index {first} out of bounds for {shown}")));
         }
         if first + len > list.len() as i64 {
             let last = first + len;
-            return Err(array_index(format!("arraycopy: last {name} index {last} out of bounds for {shown}")));
+            return Err(array_index(format!(
+                "arraycopy: last {name} index {last} out of bounds for {shown}"
+            )));
         }
     }
     let moved: Vec<Value> = from.with(|items| items[at as usize..(at + len) as usize].to_vec());
@@ -263,11 +270,16 @@ impl Object for StringTokenizer {
 
 impl StringTokenizer {
     fn make(a: &[Value]) -> Result {
-        let separators = a.get(1).map_or(Ok(" \t\n\r\u{c}".to_string()), |s| s.as_str().map(str::to_string))?;
+        let separators =
+            a.get(1).map_or(Ok(" \t\n\r\u{c}".to_string()), |s| s.as_str().map(str::to_string))?;
         let text = a[0].as_str()?;
         meter::reserve(text.len() * 4)?;
         let state = RefCell::new((0, separators.chars().collect()));
-        Ok(Value::obj(StringTokenizer { text: text.chars().collect(), state, all: a.get(2).is_some_and(Value::truth) }))
+        Ok(Value::obj(StringTokenizer {
+            text: text.chars().collect(),
+            state,
+            all: a.get(2).is_some_and(Value::truth),
+        }))
     }
 
     /// The next token from a place on, and where it ends.
@@ -288,7 +300,9 @@ impl StringTokenizer {
 
     fn next(&self) -> Result {
         let mut state = self.state.borrow_mut();
-        let Some((from, to)) = self.token(state.0, &state.1) else { return Err(throw_bare(types::NO_SUCH_ELEMENT)) };
+        let Some((from, to)) = self.token(state.0, &state.1) else {
+            return Err(throw_bare(types::NO_SUCH_ELEMENT));
+        };
         state.0 = to;
         meter::work((to - from) / 16);
         Ok(Value::str(self.text[from..to].iter().collect::<String>()))
@@ -439,7 +453,11 @@ fn install_uuid(b: &mut Builder) {
             let text = a[0].as_str()?;
             let read = Uuid::read(text).ok_or_else(|| {
                 let long = text.encode_utf16().count() > 36;
-                illegal_argument(if long { "UUID string too large".to_string() } else { format!("Invalid UUID string: {text}") })
+                illegal_argument(if long {
+                    "UUID string too large".to_string()
+                } else {
+                    format!("Invalid UUID string: {text}")
+                })
             })?;
             Ok(Value::obj(read))
         })
@@ -510,7 +528,8 @@ impl Base64Coder {
             (Base64Kind::Plain, false) => STANDARD_NO_PAD.encode(bytes),
             (Base64Kind::Mime, _) => {
                 let text = STANDARD.encode(bytes);
-                let lines: Vec<&str> = (0..text.len()).step_by(76).map(|at| &text[at..(at + 76).min(text.len())]).collect();
+                let lines: Vec<&str> =
+                    (0..text.len()).step_by(76).map(|at| &text[at..(at + 76).min(text.len())]).collect();
                 lines.join("\r\n")
             }
         }
@@ -567,7 +586,9 @@ fn install_base64(b: &mut Builder) {
         .method("int encode(byte[], byte[])", |_, a| {
             fill(&a[2], coder(&a[0])?.encode(&byte_array(&a[1])?).as_bytes())
         })
-        .method("String encodeToString(byte[])", |_, a| Ok(Value::str(coder(&a[0])?.encode(&byte_array(&a[1])?))))
+        .method("String encodeToString(byte[])", |_, a| {
+            Ok(Value::str(coder(&a[0])?.encode(&byte_array(&a[1])?)))
+        })
         .method("Base64.Encoder withoutPadding()", |_, a| {
             let own = coder(&a[0])?;
             Ok(Value::obj(Base64Coder { class: own.class, kind: own.kind, padding: false }))
@@ -602,7 +623,8 @@ impl Object for ByteBuffer {
 
 /// So many bytes from a place on, in the order of the machine.
 fn piece<const N: usize>(a: &[Value]) -> Result<[u8; N]> {
-    let buffer = a[0].as_obj::<ByteBuffer>().ok_or_else(|| wrong_class(&a[0], ty::class(types::BYTE_BUFFER)))?;
+    let buffer =
+        a[0].as_obj::<ByteBuffer>().ok_or_else(|| wrong_class(&a[0], ty::class(types::BYTE_BUFFER)))?;
     let at = usize::try_from(a[1].to_i32()).ok();
     let found = at.and_then(|at| buffer.bytes.get(at..at.checked_add(N)?)?.try_into().ok());
     let mut bytes: [u8; N] = found.ok_or_else(|| throw_bare(types::INDEX_OUT_OF_BOUNDS))?;
@@ -682,7 +704,9 @@ impl Locale {
     /// What stands between thousands and before the fraction.
     pub fn separators(&self) -> (char, char) {
         match self.language.as_str() {
-            "de" | "es" | "it" | "nl" | "pt" | "id" | "tr" | "da" | "el" | "ro" | "hr" | "sl" if self.country != "CH" => {
+            "de" | "es" | "it" | "nl" | "pt" | "id" | "tr" | "da" | "el" | "ro" | "hr" | "sl"
+                if self.country != "CH" =>
+            {
                 ('.', ',')
             }
             "fr" => ('\u{202F}', ','),
@@ -698,8 +722,8 @@ impl Locale {
         const SUNDAY: [&str; 14] =
             ["US", "CA", "MX", "BR", "JP", "KR", "TW", "IN", "IL", "ZA", "CO", "PE", "VE", "PH"];
         const FOUR: [&str; 20] = [
-            "AT", "BE", "CH", "CZ", "DE", "DK", "ES", "FI", "FR", "GB", "GR", "HU", "IE", "IT", "LT", "NL", "NO",
-            "PL", "PT", "SE",
+            "AT", "BE", "CH", "CZ", "DE", "DK", "ES", "FI", "FR", "GB", "GR", "HU", "IE", "IT", "LT", "NL",
+            "NO", "PL", "PT", "SE",
         ];
         let country = self.country.as_str();
         if country.is_empty() || SUNDAY.contains(&country) {
@@ -729,7 +753,8 @@ fn install_locale(b: &mut Builder) {
             let tag = a[0].as_str()?;
             let mut parts = tag.split('-');
             let language = parts.next().filter(|l| *l != "und").unwrap_or("");
-            let country = parts.find(|part| part.len() == 2 || part.len() == 3 && part.bytes().all(|b| b.is_ascii_digit()));
+            let country = parts
+                .find(|part| part.len() == 2 || part.len() == 3 && part.bytes().all(|b| b.is_ascii_digit()));
             Ok(Value::obj(Locale::new(language, country.unwrap_or(""))))
         })
         .fixed("Locale getDefault()", |_, _| Ok(Value::obj(Locale::new("en", ""))))

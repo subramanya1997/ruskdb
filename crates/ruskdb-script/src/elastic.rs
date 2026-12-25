@@ -55,14 +55,16 @@ impl GeoPoint {
         let mut even = true;
         for c in hash.chars().take(12) {
             let Some(digit) = DIGITS.find(c.to_ascii_lowercase()) else {
-                return Err(illegal_argument(format!(
-                    "unsupported symbol [{c}] in geohash [{hash}]"
-                )));
+                return Err(illegal_argument(format!("unsupported symbol [{c}] in geohash [{hash}]")));
             };
             for bit in (0..5).rev() {
                 let range: &mut (f64, f64) = if even { &mut lon } else { &mut lat };
                 let middle = (range.0 + range.1) / 2.0;
-                if digit >> bit & 1 == 1 { range.0 = middle } else { range.1 = middle }
+                if digit >> bit & 1 == 1 {
+                    range.0 = middle
+                } else {
+                    range.1 = middle
+                }
                 even = !even;
             }
         }

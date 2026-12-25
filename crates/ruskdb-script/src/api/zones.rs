@@ -2,9 +2,9 @@
 
 use super::Builder;
 use super::misc::Locale;
-use super::string::chars;
-use super::time::{TextStyle, instant, install_styles, own};
 use super::spans;
+use super::string::chars;
+use super::time::{TextStyle, install_styles, instant, own};
 use crate::error::{Result, date_time, illegal_argument, null_pointer};
 use crate::map::{Map, MapKind};
 use crate::ops::wrong_class;
@@ -169,10 +169,14 @@ fn install_offsets(b: &mut Builder) {
             )));
         }
         if hours > 0 && (minutes < 0 || seconds < 0) {
-            return Err(date_time("Zone offset minutes and seconds must be positive because hours is positive"));
+            return Err(date_time(
+                "Zone offset minutes and seconds must be positive because hours is positive",
+            ));
         }
         if hours < 0 && (minutes > 0 || seconds > 0) {
-            return Err(date_time("Zone offset minutes and seconds must be negative because hours is negative"));
+            return Err(date_time(
+                "Zone offset minutes and seconds must be negative because hours is negative",
+            ));
         }
         if (minutes > 0 && seconds < 0) || (minutes < 0 && seconds > 0) {
             return Err(date_time("Zone offset minutes and seconds must have the same sign"));
@@ -386,7 +390,9 @@ fn install_weeks(b: &mut Builder) {
         let (first, least) = locale.weeks();
         Ok(Value::obj(Weeks { first, least }))
     })
-    .method("DayOfWeek getFirstDayOfWeek()", |_, a| Ok(Value::obj(Temporal::Weekday(own(&a[0])?.first as u8))))
+    .method("DayOfWeek getFirstDayOfWeek()", |_, a| {
+        Ok(Value::obj(Temporal::Weekday(own(&a[0])?.first as u8)))
+    })
     .method("int getMinimalDaysInFirstWeek()", |_, a| Ok(Value::Int(own(&a[0])?.least as i32)));
 }
 

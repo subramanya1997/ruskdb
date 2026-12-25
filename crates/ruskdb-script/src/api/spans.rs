@@ -210,9 +210,10 @@ fn duration_of(nanos: i128) -> Result {
 fn units(amount: i64, unit: Unit) -> Result<i128> {
     let nanos = match unit {
         Unit::Days => 86_400 * SECOND,
-        unit => unit.nanos().map(i128::from).ok_or_else(|| {
-            throw(types::UNSUPPORTED_TEMPORAL, "Unit must not have an estimated duration")
-        })?,
+        unit => unit
+            .nanos()
+            .map(i128::from)
+            .ok_or_else(|| throw(types::UNSUPPORTED_TEMPORAL, "Unit must not have an estimated duration"))?,
     };
     Ok(amount as i128 * nanos)
 }

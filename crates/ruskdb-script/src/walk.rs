@@ -20,19 +20,33 @@ pub(crate) enum Part {
 
 pub(crate) enum Walk {
     /// Notices when the list changes under it, as Java does.
-    List { list: Rc<List>, at: usize, changes: u32, last: Option<usize> },
-    Map { map: Rc<Map>, order: Rc<[u32]>, at: usize, changes: u32, part: Part, last: Option<Value> },
+    List {
+        list: Rc<List>,
+        at: usize,
+        changes: u32,
+        last: Option<usize>,
+    },
+    Map {
+        map: Rc<Map>,
+        order: Rc<[u32]>,
+        at: usize,
+        changes: u32,
+        part: Part,
+        last: Option<Value>,
+    },
     Items(Charged<Value>),
-    /// Another iterator, of the script or the API.
-    Iterator(Value),
 }
 
 impl Walk {
     pub fn over(vm: &mut Vm, collection: &Value) -> Result<Walk> {
         match collection {
-            Value::List(list) => Ok(Walk::List { list: list.clone(), at: 0, changes: list.changes(), last: None }),
+            Value::List(list) => {
+                Ok(Walk::List { list: list.clone(), at: 0, changes: list.changes(), last: None })
+            }
             Value::Map(map) if map.set => Ok(Walk::map(map, Part::Key)),
-            Value::Null => Err(null_pointer("cannot access method/field [iterator] from a null def reference")),
+            Value::Null => {
+                Err(null_pointer("cannot access method/field [iterator] from a null def reference"))
+            }
             Value::Obj(_) => match crate::api::parts(vm, collection)? {
                 Some(walk) => Ok(walk),
                 None => Err(not_iterable(collection)),
@@ -49,17 +63,16 @@ impl Walk {
         Walk::Items(Charged::new(items))
     }
 
-    pub fn has_next(&mut self, vm: &mut Vm) -> Result<bool> {
-        Ok(match self {
+    pub fn has_next(&self) -> bool {
+        match self {
             Walk::List { list, at, .. } => *at != list.len(),
             Walk::Map { order, at, .. } => *at < order.len(),
             Walk::Items(items) => !items.is_empty(),
-            Walk::Iterator(iterator) => vm.call_named("hasNext", std::slice::from_ref(iterator))?.truth(),
-        })
+        }
     }
 
-    pub fn next(&mut self, vm: &mut Vm) -> Result<Option<Value>> {
-        if !self.has_next(vm)? {
+    pub fn next(&mut self) -> Result<Option<Value>> {
+        if !self.has_next() {
             return Ok(None);
         }
         Ok(match self {
@@ -88,7 +101,6 @@ impl Walk {
                 })
             }
             Walk::Items(items) => items.next(),
-            Walk::Iterator(iterator) => Some(vm.call_named("next", std::slice::from_ref(iterator))?),
         })
     }
 
@@ -124,7 +136,7 @@ impl Walk {
             return Ok(items);
         }
         let all = List::new(ListKind::ArrayList, Vec::new());
-        while let Some(item) = self.next(vm)? {
+        while let Some(item) = self.next()? {
             all.push(item)?;
             meter::work(1);
             vm.check()?;
@@ -160,7 +172,6 @@ impl Object for Cursor {
                 last.iter().for_each(visit);
             }
             Walk::Items(items) => items.iter().for_each(visit),
-            Walk::Iterator(iterator) => visit(iterator),
         }
     }
 }

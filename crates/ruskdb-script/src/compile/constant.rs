@@ -10,7 +10,15 @@ use super::{Compiler, Typed, invalid};
 
 impl Compiler<'_> {
     /// Whole numbers become smaller types where one is asked for and they fit.
-    pub fn whole_number(&mut self, digits: &str, radix: u32, long: bool, negative: bool, pos: u32, wanted: Option<Ty>) -> Compiled<Typed> {
+    pub fn whole_number(
+        &mut self,
+        digits: &str,
+        radix: u32,
+        long: bool,
+        negative: bool,
+        pos: u32,
+        wanted: Option<Ty>,
+    ) -> Compiled<Typed> {
         let signed = if negative { format!("-{digits}") } else { digits.to_string() };
         if long {
             let Some(value) = read(digits, radix, negative, 64) else {
@@ -19,12 +27,15 @@ impl Compiler<'_> {
             return Ok(self.typed(Op::Prim(Prim::Long(value)), ty::LONG, pos));
         }
         let Some(value) = read(digits, radix, negative, 32) else {
-            return invalid(pos, match read(digits, radix, negative, 64) {
-                Some(_) => format!(
-                    "Invalid int constant [{signed}]. If you want a long constant then change it to [{signed}L]."
-                ),
-                None => format!("Invalid int constant [{signed}]."),
-            });
+            return invalid(
+                pos,
+                match read(digits, radix, negative, 64) {
+                    Some(_) => format!(
+                        "Invalid int constant [{signed}]. If you want a long constant then change it to [{signed}L]."
+                    ),
+                    None => format!("Invalid int constant [{signed}]."),
+                },
+            );
         };
         let value = value as i32;
         let (prim, ty) = match wanted {

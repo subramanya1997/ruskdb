@@ -47,8 +47,11 @@ impl Segment {
             };
             if kind == "text" {
                 let why = format!(
-                    "Fielddata is disabled on [{name}] in [index]. Text fields are not optimised for operations \
-                     that require per-document field data like aggregations and sorting."
+                    "Fielddata is disabled on [{name}] in [sc-docs]. Text fields are not optimised for operations \
+                     that require per-document field data like aggregations and sorting, so these operations are \
+                     disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on \
+                     [{name}] in order to load field data by uninverting the inverted index. Note that this can use \
+                     significant memory."
                 );
                 segment.refused.push((name.clone(), why));
             } else if field["doc_values"] == false {
@@ -57,6 +60,10 @@ impl Segment {
                      Use doc values instead."
                 );
                 segment.refused.push((name.clone(), why));
+            } else if kind == "flattened" {
+                for (key, value) in document[name].as_object().into_iter().flatten() {
+                    segment.columns.push((format!("{name}.{key}"), FieldKind::Keyword, vec![value.clone()]));
+                }
             } else if let Some(kind) = kind_of(field) {
                 segment.columns.push((name.clone(), kind, values));
             }

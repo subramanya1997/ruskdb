@@ -41,10 +41,6 @@ impl Out {
         &self.text
     }
 
-    pub fn len(&self) -> usize {
-        self.text.len()
-    }
-
     pub fn finish(self) -> String {
         meter::work(self.text.len() / 64);
         self.text

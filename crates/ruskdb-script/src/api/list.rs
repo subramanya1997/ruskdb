@@ -151,7 +151,9 @@ pub(crate) fn by_path(vm: &mut Vm, on: &Value, path: &Value, default: Option<&Va
             Value::List(list) => match part.parse::<usize>() {
                 Ok(at) => list.get(at),
                 Err(_) => {
-                    return Err(illegal_argument(format!("Could not parse [{part}] as a int index into list at path [{path}]")));
+                    return Err(illegal_argument(format!(
+                        "Could not parse [{part}] as a int index into list at path [{path}]"
+                    )));
                 }
             },
             _ => None,
@@ -263,7 +265,9 @@ pub(super) fn install(b: &mut Builder) {
         .method("def clone()", |vm, a| new_list(vm, &a[0], ListKind::LinkedList));
     install_vector(b);
     b.class(types::ARRAYS)
-        .fixed("List asList(Object[])", |vm, a| Ok(Value::List(List::new(ListKind::Fixed, elements(vm, &a[0])?.into_vec()))))
+        .fixed("List asList(Object[])", |vm, a| {
+            Ok(Value::List(List::new(ListKind::Fixed, elements(vm, &a[0])?.into_vec())))
+        })
         .fixed("String deepToString(Object[])", |_, a| {
             let mut out = crate::text::Out::new();
             deep_show(&a[0], &mut out)?;
@@ -278,7 +282,9 @@ fn install_vector(b: &mut Builder) {
     b.class(types::VECTOR)
         .create("()", |_, _| Ok(Value::List(List::new(ListKind::Vector, Vec::new()))))
         .create("(Collection)", |vm, a| new_list(vm, &a[0], ListKind::Vector))
-        .method("void addElement(def)", |vm, a| collections::add(vm, &a[0], a[1].clone()).map(|_| Value::Null))
+        .method("void addElement(def)", |vm, a| {
+            collections::add(vm, &a[0], a[1].clone()).map(|_| Value::Null)
+        })
         .method("def clone()", |vm, a| new_list(vm, &a[0], ListKind::Vector))
         .method("def elementAt(int)", |_, a| {
             let list = items_of(&a[0])?;
@@ -294,7 +300,10 @@ fn install_vector(b: &mut Builder) {
         })
         .method("def lastElement()", |_, a| {
             let list = items_of(&a[0])?;
-            list.len().checked_sub(1).and_then(|at| list.get(at)).ok_or_else(|| throw_bare(types::NO_SUCH_ELEMENT))
+            list.len()
+                .checked_sub(1)
+                .and_then(|at| list.get(at))
+                .ok_or_else(|| throw_bare(types::NO_SUCH_ELEMENT))
         })
         .method("void removeAllElements()", |_, a| {
             items_of(&a[0])?.edit(Vec::clear);
@@ -312,7 +321,9 @@ fn install_vector(b: &mut Builder) {
             let list = items_of(&a[0])?;
             take_out(vm, list, place(a[1].to_i32(), list.len())?).map(|_| Value::Null)
         })
-        .method("void setElementAt(def, int)", |_, a| set_at(&a[0], a[2].to_i32(), &a[1]).map(|_| Value::Null));
+        .method("void setElementAt(def, int)", |_, a| {
+            set_at(&a[0], a[2].to_i32(), &a[1]).map(|_| Value::Null)
+        });
 }
 
 fn install_collections(b: &mut Builder) {
@@ -347,7 +358,9 @@ fn install_collections(b: &mut Builder) {
             map.put(a[0].clone(), a[1].clone());
             Ok(Value::Map(map))
         })
-        .fixed("Collection unmodifiableCollection(Collection)", |vm, a| Ok(immutable(elements(vm, &a[0])?.into_vec())))
+        .fixed("Collection unmodifiableCollection(Collection)", |vm, a| {
+            Ok(immutable(elements(vm, &a[0])?.into_vec()))
+        })
         .fixed("List unmodifiableList(List)", |vm, a| Ok(immutable(elements(vm, &a[0])?.into_vec())))
         .fixed("Set unmodifiableSet(Set)", |vm, a| {
             let set = Map::new_set(MapKind::Immutable);
@@ -535,7 +548,9 @@ pub(crate) fn deep_equals(a: &Value, b: &Value) -> bool {
         (Value::List(x), Value::List(y)) if x.is_array() && y.is_array() => {
             let Ok(_depth) = meter::descend(1) else { return false };
             let (x, y) = (x.to_vec(), y.to_vec());
-            x.len() == y.len() && !meter::exhausted() && x.iter().zip(y.iter()).all(|(a, b)| deep_equals(a, b))
+            x.len() == y.len()
+                && !meter::exhausted()
+                && x.iter().zip(y.iter()).all(|(a, b)| deep_equals(a, b))
         }
         _ => a.equals(b),
     }

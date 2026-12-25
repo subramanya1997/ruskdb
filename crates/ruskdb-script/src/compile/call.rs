@@ -27,7 +27,11 @@ impl<'a> Compiler<'a> {
         if let Some(own) = self.own.get(&(name, args.len())) {
             let (index, params, returns) = (own.index, own.params.clone(), own.returns);
             self.mark(pos);
-            let nodes = args.iter().zip(&params).map(|(arg, ty)| self.value(arg, *ty, How::Implicit)).collect::<Compiled<_>>()?;
+            let nodes = args
+                .iter()
+                .zip(&params)
+                .map(|(arg, ty)| self.value(arg, *ty, How::Implicit))
+                .collect::<Compiled<_>>()?;
             return Ok(self.typed(Op::Function(index, nodes), returns, pos));
         }
         let known = if self.frame.sees_context { self.context.functions() } else { &[] };
@@ -76,17 +80,22 @@ impl<'a> Compiler<'a> {
         let mut texts = Vec::new();
         for (at, arg) in args.iter().enumerate() {
             let Op::Str(text) = arg.op else {
-                let message = format!("all arguments to [{name}] must be constant but the [{}] argument isn't", at + 1);
+                let message =
+                    format!("all arguments to [{name}] must be constant but the [{}] argument isn't", at + 1);
                 return invalid(pos, message);
             };
             texts.push(self.program.strings[text as usize].clone());
         }
         let (inner, made) = if name == "grok" {
-            let grok = Grok::new(&texts[0]).map_err(|why| format!("error compiling grok pattern [{}]: {why}", texts[0]));
+            let grok = Grok::new(&texts[0])
+                .map_err(|why| format!("error compiling grok pattern [{}]: {why}", texts[0]));
             ("illegal_argument_exception", grok.map(|grok| Extractor::Grok(Arc::new(grok))))
         } else {
             let separator = texts.get(1).map_or("", |text| text);
-            ("pattern_parse_exception", Dissect::new(&texts[0], separator).map(|dissect| Extractor::Dissect(Arc::new(dissect))))
+            (
+                "pattern_parse_exception",
+                Dissect::new(&texts[0], separator).map(|dissect| Extractor::Dissect(Arc::new(dissect))),
+            )
         };
         match made {
             Ok(extractor) => Ok(self.ready(Ready::Extractor(extractor), types::GROUP_EXTRACTOR, pos)),
@@ -95,7 +104,14 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    pub fn method(&mut self, on: &'a Expr, name: &'a str, args: &'a [Expr], safe: bool, pos: u32) -> Compiled<Typed> {
+    pub fn method(
+        &mut self,
+        on: &'a Expr,
+        name: &'a str,
+        args: &'a [Expr],
+        safe: bool,
+        pos: u32,
+    ) -> Compiled<Typed> {
         if let Some(class) = self.class_named(on) {
             let found = class.class().and_then(|id| api::static_method(id, name, args.len()));
             let Some(method) = found else {
@@ -108,12 +124,13 @@ impl<'a> Compiler<'a> {
         if let Some(path) = self.unknown(on) {
             return invalid(pos, format!("cannot resolve symbol [{path}]"));
         }
-        if args.is_empty() && matches!(name, "size" | "isEmpty") {
-            if let Some(field) = self.doc_field(on) {
-                self.mark(pos);
-                let op = if name == "size" { Op::DocSize(field) } else { Op::DocEmpty(field) };
-                return Ok(self.typed(op, ty::DEF, pos));
-            }
+        if args.is_empty()
+            && matches!(name, "size" | "isEmpty")
+            && let Some(field) = self.doc_field(on)
+        {
+            self.mark(pos);
+            let op = if name == "size" { Op::DocSize(field) } else { Op::DocEmpty(field) };
+            return Ok(self.typed(op, ty::DEF, pos));
         }
         let value = self.expr(on, None)?;
         if !safe {
@@ -184,12 +201,12 @@ impl<'a> Compiler<'a> {
         wanted: Option<Ty>,
     ) -> Compiled<Typed> {
         let interface = self.interface(wanted, pos)?;
-        if let Some((id, method)) = interface {
-            if method.params.len() != params.len() {
-                let message =
-                    format!("Incorrect number of parameters for [{}] in [{}]", method.name, ty::class(id));
-                return super::unplaced(types::ILLEGAL_ARGUMENT, Some(&message));
-            }
+        if let Some((id, method)) = interface
+            && method.params.len() != params.len()
+        {
+            let message =
+                format!("Incorrect number of parameters for [{}] in [{}]", method.name, ty::class(id));
+            return super::unplaced(types::ILLEGAL_ARGUMENT, Some(&message));
         }
         if let Some((_, name)) = params.iter().find(|(_, name)| self.frame.find(name).is_some()) {
             return invalid(pos, format!("variable [{name}] is already defined"));
@@ -203,7 +220,8 @@ impl<'a> Compiler<'a> {
         for (name, local) in &captured {
             frame.declare(name, local.ty, false);
         }
-        let outer = (std::mem::replace(&mut self.frame, frame), self.line, self.level, self.deepest, self.nodes);
+        let outer =
+            (std::mem::replace(&mut self.frame, frame), self.line, self.level, self.deepest, self.nodes);
         (self.line, self.level, self.deepest) = (NOWHERE, 0, 0);
         for (at, (declared, name)) in params.iter().enumerate() {
             let ty = match (declared, interface) {
@@ -243,7 +261,13 @@ impl<'a> Compiler<'a> {
         found
     }
 
-    fn lambda_body(&mut self, body: &'a [Stmt], expression: bool, wants: Ty, pos: u32) -> Compiled<crate::ir::Block> {
+    fn lambda_body(
+        &mut self,
+        body: &'a [Stmt],
+        expression: bool,
+        wants: Ty,
+        pos: u32,
+    ) -> Compiled<crate::ir::Block> {
         if let (true, [Stmt { kind: StmtKind::Expr(value), .. }]) = (expression, body) {
             return self.expression_body(value, pos);
         }
@@ -258,7 +282,13 @@ impl<'a> Compiler<'a> {
     }
 
     /// `Type::method`, `Type::new`, `variable::method` or `this::function`.
-    pub fn reference(&mut self, on: &'a TypeName, name: &'a str, pos: u32, wanted: Option<Ty>) -> Compiled<Typed> {
+    pub fn reference(
+        &mut self,
+        on: &'a TypeName,
+        name: &'a str,
+        pos: u32,
+        wanted: Option<Ty>,
+    ) -> Compiled<Typed> {
         let interface = self.interface(wanted, pos)?;
         let id = interface.map(|(id, _)| id);
         let count = interface.map(|(_, method)| method.params.len());
@@ -267,10 +297,10 @@ impl<'a> Compiler<'a> {
             return self.own_reference(name, interface, pos, ty);
         }
         if let Some(local) = self.frame.find(&on.name).filter(|_| on.dims == 0) {
-            if let (Some(class), Some(count)) = (local.ty.boxed().class(), count) {
-                if api::method(class, name, count).is_none() {
-                    return invalid(pos, missing_reference(&on.name, name, count, interface));
-                }
+            if let (Some(class), Some(count)) = (local.ty.boxed().class(), count)
+                && api::method(class, name, count).is_none()
+            {
+                return invalid(pos, missing_reference(&on.name, name, count, interface));
             }
             let op_on = Box::new(self.node(Op::Local(local.slot)));
             self.mark(pos);
@@ -287,10 +317,10 @@ impl<'a> Compiler<'a> {
             return invalid(pos, format!("variable [{}] is not defined", on.name));
         };
         let name = if name == "new" { api::NEW } else { name };
-        if let Some(count) = count {
-            if api::referred(class, name, count).is_none() {
-                return invalid(pos, missing_reference(&on.name, name, count, interface));
-            }
+        if let Some(count) = count
+            && api::referred(class, name, count).is_none()
+        {
+            return invalid(pos, missing_reference(&on.name, name, count, interface));
         }
         Ok(self.typed(Op::MethodRef { class, name: name.into(), interface: id }, ty, pos))
     }
@@ -309,14 +339,19 @@ impl<'a> Compiler<'a> {
         let Some((_, function)) = own.next() else {
             return invalid(pos, missing_reference("this", name, count.unwrap_or(0), target));
         };
-        let op = Op::Lambda { function: function.index, captured: Box::new([]), interface: target.map(|(id, _)| id) };
+        let op = Op::Lambda {
+            function: function.index,
+            captured: Box::new([]),
+            interface: target.map(|(id, _)| id),
+        };
         self.mark(pos);
         Ok(self.typed(op, ty, pos))
     }
 }
 
 fn missing_reference(on: &str, name: &str, count: usize, interface: Option<(ClassId, &Method)>) -> String {
-    let (class, method) = interface.map_or(("def".to_string(), ""), |(id, m)| (ty::class(id).to_string(), m.name));
+    let (class, method) =
+        interface.map_or(("def".to_string(), ""), |(id, m)| (ty::class(id).to_string(), m.name));
     format!("function reference [{on}::{name}/{count}] matching [{class}, {method}/{count}] not found")
 }
 

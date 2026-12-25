@@ -84,11 +84,14 @@ fn install_points(b: &mut Builder) {
     }
     fn all(on: &Value, part: fn((f64, f64)) -> f64) -> Result {
         let field = field(on)?;
-        let numbers = (0..field.len()).filter_map(|at| field.point(at)).map(|point| Value::Double(part(point)));
+        let numbers =
+            (0..field.len()).filter_map(|at| field.point(at)).map(|point| Value::Double(part(point)));
         Ok(Value::array(ty::DOUBLE, numbers.collect()))
     }
     b.class(types::DOC_GEO_POINTS)
-        .method("double arcDistance(double, double)", |_, a| Ok(Value::Double(point(&a[0])?.arc_distance(to(a)))))
+        .method("double arcDistance(double, double)", |_, a| {
+            Ok(Value::Double(point(&a[0])?.arc_distance(to(a))))
+        })
         .method("double arcDistanceWithDefault(double, double, double)", |_, a| {
             if is_empty(&a[0])? {
                 return Ok(a[3].clone());
@@ -161,7 +164,8 @@ fn emit_text(vm: &mut Vm, a: &[Value]) -> Result {
                 "Cannot invoke \"String.getBytes(java.nio.charset.Charset)\" because \"ipString\" is null",
             ));
         };
-        let address = text.parse().map_err(|_| illegal_argument(format!("'{text}' is not an IP string literal.")))?;
+        let address =
+            text.parse().map_err(|_| illegal_argument(format!("'{text}' is not an IP string literal.")))?;
         return emit(vm, Value::str(show_ip(address)));
     }
     if a[0].is_null() {
@@ -180,7 +184,8 @@ fn emit_named(vm: &mut Vm, name: &Value, value: &Value) -> Result {
     let Value::Str(_) = name else {
         return Err(wrong_class(name, ty::STRING));
     };
-    let same = |pair: &&Value| matches!(pair, Value::List(pair) if pair.get(0).is_some_and(|n| n.equals(name)));
+    let same =
+        |pair: &&Value| matches!(pair, Value::List(pair) if pair.get(0).is_some_and(|n| n.equals(name)));
     if vm.globals.emitted.iter().filter(same).count() == MAX_VALUES {
         return Err(too_many(vm, MAX_VALUES + 1, "values", MAX_VALUES));
     }
@@ -284,13 +289,16 @@ fn extract(_: &mut Vm, a: &[Value]) -> Result {
         }
         Extractor::Grok(grok) => {
             let text = chars(&a[1]).map_err(|_| {
-                null_pointer("Cannot invoke \"String.getBytes(java.nio.charset.Charset)\" because \"text\" is null")
+                null_pointer(
+                    "Cannot invoke \"String.getBytes(java.nio.charset.Charset)\" because \"text\" is null",
+                )
             })?;
             meter::work(text.as_str().len() * 8);
             meter::reserve(text.as_str().len() * 2)?;
             let Some(found) = grok.extract(text.as_str()) else { return Ok(Value::Null) };
             for (name, texts, kind) in found {
-                let mut values = texts.iter().map(|text| converted(text, kind)).collect::<Result<Vec<_>>>()?;
+                let mut values =
+                    texts.iter().map(|text| converted(text, kind)).collect::<Result<Vec<_>>>()?;
                 let value = if values.len() == 1 { values.remove(0) } else { Value::list(values) };
                 map.put(Value::str(name), value);
             }

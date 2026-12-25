@@ -127,7 +127,11 @@ impl Table {
 
     fn recharge(&mut self) {
         let now = self.slots.capacity() * ENTRY + ENTRY;
-        if now > self.charged { meter::alloc(now - self.charged) } else { meter::free(self.charged - now) }
+        if now > self.charged {
+            meter::alloc(now - self.charged)
+        } else {
+            meter::free(self.charged - now)
+        }
         self.charged = now;
     }
 }
@@ -142,7 +146,8 @@ impl Map {
     }
 
     pub fn sorted(set: bool, comparator: Value) -> Rc<Map> {
-        let map = Rc::new(Self::build(MapKind::Tree, set, (!comparator.is_null()).then_some(Held(comparator))));
+        let map =
+            Rc::new(Self::build(MapKind::Tree, set, (!comparator.is_null()).then_some(Held(comparator))));
         if map.comparator.is_some() {
             crate::cycles::track_map(&map);
         }
@@ -211,7 +216,8 @@ impl Map {
     pub fn get_str(&self, key: &str) -> Option<Value> {
         let table = self.table.borrow();
         if table.index.is_none() {
-            let found = table.slots.iter().flatten().find(|(k, _)| matches!(k, Value::Str(k) if k.as_str() == key));
+            let found =
+                table.slots.iter().flatten().find(|(k, _)| matches!(k, Value::Str(k) if k.as_str() == key));
             return found.map(|(_, v)| v.clone());
         }
         drop(table);
@@ -259,7 +265,8 @@ impl Map {
         self.table.borrow_mut().slots.retain(Option::is_some);
         let table = self.table.borrow();
         let keys = table.slots.iter().flatten().enumerate();
-        let index = (table.slots.len() > SMALL).then(|| keys.map(|(at, (k, _))| (Key::new(k), at as u32)).collect());
+        let index =
+            (table.slots.len() > SMALL).then(|| keys.map(|(at, (k, _))| (Key::new(k), at as u32)).collect());
         drop(table);
         let mut table = self.table.borrow_mut();
         table.index = index;

@@ -40,10 +40,10 @@ fn sift_down(vm: &mut Vm, queue: &Rc<List>, mut at: usize, item: Value) -> Resul
     while at < len / 2 {
         let mut child = 2 * at + 1;
         let mut below = queue.get(child).unwrap_or_default();
-        if let Some(right) = queue.get(child + 1) {
-            if order(vm, &by, &below, &right)?.is_gt() {
-                (child, below) = (child + 1, right);
-            }
+        if let Some(right) = queue.get(child + 1)
+            && order(vm, &by, &below, &right)?.is_gt()
+        {
+            (child, below) = (child + 1, right);
         }
         if order(vm, &by, &item, &below)?.is_le() {
             break;
@@ -137,7 +137,9 @@ pub(super) fn install(b: &mut Builder) {
             items.reverse();
             Ok(crate::walk::Cursor::value(crate::walk::Walk::items(items)))
         })
-        .method("def getFirst()", |vm, a| required(end(vm, &a[0], End::First, false)?, types::NO_SUCH_ELEMENT))
+        .method("def getFirst()", |vm, a| {
+            required(end(vm, &a[0], End::First, false)?, types::NO_SUCH_ELEMENT)
+        })
         .method("def getLast()", |vm, a| required(end(vm, &a[0], End::Last, false)?, types::NO_SUCH_ELEMENT))
         .method("boolean offerFirst(def)", |vm, a| {
             insert(vm, &a[0], End::First, a[1].clone())?;
@@ -153,9 +155,13 @@ pub(super) fn install(b: &mut Builder) {
         .method("def pollLast()", |vm, a| Ok(end(vm, &a[0], End::Last, true)?.unwrap_or_default()))
         .method("def pop()", |vm, a| required(end(vm, &a[0], End::First, true)?, types::NO_SUCH_ELEMENT))
         .method("void push(def)", |vm, a| insert(vm, &a[0], End::First, a[1].clone()))
-        .method("def removeFirst()", |vm, a| required(end(vm, &a[0], End::First, true)?, types::NO_SUCH_ELEMENT))
+        .method("def removeFirst()", |vm, a| {
+            required(end(vm, &a[0], End::First, true)?, types::NO_SUCH_ELEMENT)
+        })
         .method("boolean removeFirstOccurrence(def)", |vm, a| remove_occurrence(vm, &a[0], &a[1], End::First))
-        .method("def removeLast()", |vm, a| required(end(vm, &a[0], End::Last, true)?, types::NO_SUCH_ELEMENT))
+        .method("def removeLast()", |vm, a| {
+            required(end(vm, &a[0], End::Last, true)?, types::NO_SUCH_ELEMENT)
+        })
         .method("boolean removeLastOccurrence(def)", |vm, a| remove_occurrence(vm, &a[0], &a[1], End::Last));
     b.class(types::STACK)
         .create("()", |_, _| Ok(Value::List(List::new(ListKind::Stack, Vec::new()))))

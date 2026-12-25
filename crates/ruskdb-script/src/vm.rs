@@ -23,6 +23,9 @@ use crate::value::{List, ListKind, Object, Value};
 use crate::walk::Walk;
 
 pub(crate) struct Vm<'h> {
+    /// Cloned for every call of a lambda, by a count that no other thread
+    /// touches.
+    #[allow(clippy::redundant_allocation)]
     pub program: Rc<Arc<Program>>,
     stack: Vec<Value>,
     base: usize,
@@ -207,7 +210,9 @@ impl<'h> Vm<'h> {
                 }
                 return self.repeat(cond.as_ref(), after.as_ref(), body, *body_first, *line);
             }
-            St::ForEach { slot, over, cast, body, line } => return self.for_each(*slot, over, *cast, body, *line),
+            St::ForEach { slot, over, cast, body, line } => {
+                return self.for_each(*slot, over, *cast, body, *line);
+            }
             St::Throw(node) => return self.throw(node),
             St::Break => return Ok(Flow::Break),
             St::Continue => return Ok(Flow::Continue),
@@ -227,12 +232,11 @@ impl<'h> Vm<'h> {
     ) -> Result<Flow> {
         let mut first = body_first;
         loop {
-            if !std::mem::take(&mut first) {
-                if let Some(cond) = cond {
-                    if !self.truth(cond)? {
-                        return Ok(Flow::Next);
-                    }
-                }
+            if !std::mem::take(&mut first)
+                && let Some(cond) = cond
+                && !self.truth(cond)?
+            {
+                return Ok(Flow::Next);
             }
             meter::iteration(self.cancel.as_ref()).map_err(|e| e.at(line))?;
             match self.block(body)? {
@@ -250,8 +254,12 @@ impl<'h> Vm<'h> {
     fn for_each(&mut self, slot: u32, over: &Node, cast: Ty, body: &Block, line: u32) -> Result<Flow> {
         let collection = self.eval(over)?;
         let mut walk = Walk::over(self, &collection).map_err(|e| e.at(over.line))?;
-        while let Some(item) = walk.next(self).map_err(|e| e.at(over.line))? {
-            let item = if cast.is_def() { item } else { ops::cast(item, cast, true).map_err(|e| e.at(over.line))? };
+        while let Some(item) = walk.next().map_err(|e| e.at(over.line))? {
+            let item = if cast.is_def() {
+                item
+            } else {
+                ops::cast(item, cast, true).map_err(|e| e.at(over.line))?
+            };
             meter::iteration(self.cancel.as_ref()).map_err(|e| e.at(line))?;
             self.store(slot, item);
             match self.block(body)? {
@@ -325,7 +333,9 @@ impl<'h> Vm<'h> {
                 self.store(*slot, value.clone());
                 value
             }
-            Op::Math(_, Num::Double, _) | Op::F1(..) | Op::F2(..) | Op::Score => Value::Double(self.double(node)?),
+            Op::Math(_, Num::Double, _) | Op::F1(..) | Op::F2(..) | Op::Score => {
+                Value::Double(self.double(node)?)
+            }
             Op::Math(_, Num::Int, _) => Value::Int(self.int(node)?),
             Op::Math(_, Num::Long, _) => Value::Long(self.long(node)?),
             Op::Math(op, Num::Float, two) => {
@@ -505,7 +515,13 @@ impl<'h> Vm<'h> {
                     },
                     None => None,
                 };
-                Value::obj(Caught(Exception { class: *class, message, pos: Some(node.line), cause: None, explained: None }))
+                Value::obj(Caught(Exception {
+                    class: *class,
+                    message,
+                    pos: Some(node.line),
+                    cause: None,
+                    explained: None,
+                }))
             }
             Op::Constant(constant) => (constant.value)(),
             Op::BoundRef { name, on, interface } => {
@@ -682,7 +698,9 @@ impl<'h> Vm<'h> {
 
     #[cold]
     fn make_ready(&mut self, method: &Method, fixed: &[Node], site: u32) -> Result<Rc<dyn Bound>> {
-        let Code::Bound { make, .. } = method.code else { return Err(illegal_argument("not a bound function")) };
+        let Code::Bound { make, .. } = method.code else {
+            return Err(illegal_argument("not a bound function"));
+        };
         let fixed = self.all(fixed)?;
         let bound = make(self, &fixed)?;
         self.bound[site as usize] = Some(bound.clone());
@@ -729,7 +747,9 @@ impl<'h> Vm<'h> {
     /// Calls a method by name, for references such as `String::length` whose
     /// receiver is only known now.
     pub fn call_named(&mut self, name: &str, args: &[Value]) -> Result {
-        let Some(on) = args.first() else { return Err(illegal_argument(format!("[{name}] needs a receiver"))) };
+        let Some(on) = args.first() else {
+            return Err(illegal_argument(format!("[{name}] needs a receiver")));
+        };
         let mut args = args.to_vec();
         let method = self.look_up(on, name, args.len() - 1)?;
         self.fit(method, &mut args[1..])?;
@@ -738,10 +758,10 @@ impl<'h> Vm<'h> {
 
     #[inline]
     fn find_method(&mut self, on: &Value, name: &str, args: usize, site: u32) -> Result<&'static Method> {
-        if let (Some(class), (known, Some(method))) = (on.class(), self.sites[site as usize]) {
-            if class == known {
-                return Ok(method);
-            }
+        if let (Some(class), (known, Some(method))) = (on.class(), self.sites[site as usize])
+            && class == known
+        {
+            return Ok(method);
         }
         let method = self.look_up(on, name, args)?;
         if let Some(class) = on.class() {
@@ -752,10 +772,13 @@ impl<'h> Vm<'h> {
 
     fn look_up(&self, on: &Value, name: &str, args: usize) -> Result<&'static Method> {
         if on.is_null() {
-            return Err(null_pointer(format!("cannot access method/field [{name}] from a null def reference")));
+            return Err(null_pointer(format!(
+                "cannot access method/field [{name}] from a null def reference"
+            )));
         }
-        api::method(on.class().unwrap_or(OBJECT), name, args)
-            .ok_or_else(|| illegal_argument(format!("dynamic method [{}, {name}/{args}] not found", on.class_name())))
+        api::method(on.class().unwrap_or(OBJECT), name, args).ok_or_else(|| {
+            illegal_argument(format!("dynamic method [{}, {name}/{args}] not found", on.class_name()))
+        })
     }
 
     /// Makes arguments fit a method found at run time.
@@ -773,7 +796,9 @@ impl<'h> Vm<'h> {
         let class = match on.class() {
             Some(class) => class,
             None if on.is_null() => {
-                return Err(null_pointer(format!("cannot access method/field [{name}] from a null def reference")));
+                return Err(null_pointer(format!(
+                    "cannot access method/field [{name}] from a null def reference"
+                )));
             }
             None => return array_field(on, name),
         };
@@ -802,7 +827,9 @@ impl<'h> Vm<'h> {
         let class = match on.class() {
             Some(class) => class,
             None if on.is_null() => {
-                return Err(null_pointer(format!("cannot access method/field [{name}] from a null def reference")));
+                return Err(null_pointer(format!(
+                    "cannot access method/field [{name}] from a null def reference"
+                )));
             }
             None => OBJECT,
         };
@@ -846,7 +873,9 @@ impl<'h> Vm<'h> {
     fn set_element(&mut self, on: &Value, at: i32, value: Value) -> Result<()> {
         let Value::List(list) = on else {
             return Err(match on {
-                Value::Null => null_pointer("cannot access method/field [normalizeIndex] from a null def reference"),
+                Value::Null => {
+                    null_pointer("cannot access method/field [normalizeIndex] from a null def reference")
+                }
                 _ => throw(types::UNSUPPORTED, "doc values are unmodifiable"),
             });
         };
@@ -959,7 +988,10 @@ fn position(on: &Value, at: &Value, static_type: Ty) -> Result<i32> {
 
 #[cold]
 fn not_indexed(on: &Value) -> Thrown {
-    illegal_argument(format!("Attempting to address a non-array-like type [{}] as an array.", on.class_name()))
+    illegal_argument(format!(
+        "Attempting to address a non-array-like type [{}] as an array.",
+        on.class_name()
+    ))
 }
 
 #[cold]
@@ -971,7 +1003,10 @@ fn outside(list: &List, at: i64, len: usize) -> Thrown {
 fn array_field(on: &Value, name: &str) -> Result {
     match (on, name) {
         (Value::List(list), "length") => Ok(Value::Int(list.len() as i32)),
-        _ => Err(illegal_argument(format!("Field [{name}] does not exist for array type [{}].", on.class_name()))),
+        _ => Err(illegal_argument(format!(
+            "Field [{name}] does not exist for array type [{}].",
+            on.class_name()
+        ))),
     }
 }
 

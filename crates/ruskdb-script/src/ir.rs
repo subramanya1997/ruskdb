@@ -127,7 +127,13 @@ pub(crate) enum Op {
     /// A method found at compile time. The receiver is the first argument.
     Call(&'static Method, Box<[Node]>),
     /// A function whose first arguments are looked at once and for all.
-    Bound { method: &'static Method, fixed: Box<[Node]>, made_at: u32, args: Box<[Node]>, site: u32 },
+    Bound {
+        method: &'static Method,
+        fixed: Box<[Node]>,
+        made_at: u32,
+        args: Box<[Node]>,
+        site: u32,
+    },
     /// `new` for exceptions, which remember where they were made.
     Exception(ClassId, Box<[Node]>),
     /// `Integer.MAX_VALUE` and the like.
@@ -135,9 +141,21 @@ pub(crate) enum Op {
     F1(fn(f64) -> f64, Box<Node>),
     F2(fn(f64, f64) -> f64, Two),
     /// A method found by the class of the first argument at run time.
-    CallDef { name: Arc<str>, args: Box<[Node]>, site: u32 },
-    GetDef { name: Arc<str>, on: Box<Node>, site: u32 },
-    SetDef { name: Arc<str>, parts: Two, site: u32 },
+    CallDef {
+        name: Arc<str>,
+        args: Box<[Node]>,
+        site: u32,
+    },
+    GetDef {
+        name: Arc<str>,
+        on: Box<Node>,
+        site: u32,
+    },
+    SetDef {
+        name: Arc<str>,
+        parts: Two,
+        site: u32,
+    },
     /// An element of an array or list, counted from the end if negative.
     Index(Two),
     SetIndex(Box<(Node, Node, Node)>),
@@ -148,11 +166,23 @@ pub(crate) enum Op {
     /// A function of the script.
     Function(u32, Box<[Node]>),
     /// A lambda with the slots it captures.
-    Lambda { function: u32, captured: Box<[u32]>, interface: Option<ClassId> },
+    Lambda {
+        function: u32,
+        captured: Box<[u32]>,
+        interface: Option<ClassId>,
+    },
     /// `Type::method`, or `Type::new`.
-    MethodRef { class: ClassId, name: Arc<str>, interface: Option<ClassId> },
+    MethodRef {
+        class: ClassId,
+        name: Arc<str>,
+        interface: Option<ClassId>,
+    },
     /// `value::method`, looked up by the class of the value.
-    BoundRef { name: Arc<str>, on: Box<Node>, interface: Option<ClassId> },
+    BoundRef {
+        name: Arc<str>,
+        on: Box<Node>,
+        interface: Option<ClassId>,
+    },
     /// `new int[]`, as in `int[]::new`.
     ArrayRef(Ty, Option<ClassId>),
 
@@ -170,8 +200,21 @@ pub(crate) enum St {
     /// A declaration without a value starts from the zero of its type.
     Declare(u32, Option<Node>, Ty),
     If(Node, Block, Option<Block>),
-    Loop { init: Option<Box<St>>, cond: Option<Node>, after: Option<Node>, body: Block, body_first: bool, line: u32 },
-    ForEach { slot: u32, over: Node, cast: Ty, body: Block, line: u32 },
+    Loop {
+        init: Option<Box<St>>,
+        cond: Option<Node>,
+        after: Option<Node>,
+        body: Block,
+        body_first: bool,
+        line: u32,
+    },
+    ForEach {
+        slot: u32,
+        over: Node,
+        cast: Ty,
+        body: Block,
+        line: u32,
+    },
     Return(Option<Node>),
     Throw(Node),
     Break,

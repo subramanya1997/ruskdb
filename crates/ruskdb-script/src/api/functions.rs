@@ -97,8 +97,20 @@ fn nulls(comparator: &Value, first: bool) -> Value {
         let first = held[1].0.truth();
         Ok(order_of(match (a[0].is_null(), a[1].is_null()) {
             (true, true) => std::cmp::Ordering::Equal,
-            (true, false) => if first { std::cmp::Ordering::Less } else { std::cmp::Ordering::Greater },
-            (false, true) => if first { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Less },
+            (true, false) => {
+                if first {
+                    std::cmp::Ordering::Less
+                } else {
+                    std::cmp::Ordering::Greater
+                }
+            }
+            (false, true) => {
+                if first {
+                    std::cmp::Ordering::Greater
+                } else {
+                    std::cmp::Ordering::Less
+                }
+            }
             _ if held[0].0.is_null() => std::cmp::Ordering::Equal,
             _ => order(vm, &held[0].0, &a[0], &a[1])?,
         }))
@@ -121,10 +133,16 @@ pub(super) fn install(b: &mut Builder) {
         .fixed("Comparator reverseOrder()", |_, _| Ok(reverse_order()))
         .method("Comparator reversed()", |_, a| Ok(reversed(&a[0])))
         .method("Comparator thenComparing(Comparator)", |_, a| Ok(then(&a[0], a[1].clone())))
-        .method("Comparator thenComparing(Function, Comparator)", |_, a| Ok(then(&a[0], by(&a[1], a[2].clone()))))
-        .method("Comparator thenComparingDouble(ToDoubleFunction)", |_, a| Ok(then(&a[0], by(&a[1], Value::Null))))
+        .method("Comparator thenComparing(Function, Comparator)", |_, a| {
+            Ok(then(&a[0], by(&a[1], a[2].clone())))
+        })
+        .method("Comparator thenComparingDouble(ToDoubleFunction)", |_, a| {
+            Ok(then(&a[0], by(&a[1], Value::Null)))
+        })
         .method("Comparator thenComparingInt(ToIntFunction)", |_, a| Ok(then(&a[0], by(&a[1], Value::Null))))
-        .method("Comparator thenComparingLong(ToLongFunction)", |_, a| Ok(then(&a[0], by(&a[1], Value::Null))));
+        .method("Comparator thenComparingLong(ToLongFunction)", |_, a| {
+            Ok(then(&a[0], by(&a[1], Value::Null)))
+        });
     install_optional(b);
 }
 
@@ -143,14 +161,18 @@ fn install_interfaces(b: &mut Builder) {
     b.class(types::BINARY_OPERATOR)
         .fixed("BinaryOperator maxBy(Comparator)", |_, a| {
             made(
-                |vm, held, a| Ok(if order(vm, &held[0].0, &a[0], &a[1])?.is_ge() { a[0].clone() } else { a[1].clone() }),
+                |vm, held, a| {
+                    Ok(if order(vm, &held[0].0, &a[0], &a[1])?.is_ge() { a[0].clone() } else { a[1].clone() })
+                },
                 a.to_vec(),
                 types::BINARY_OPERATOR,
             )
         })
         .fixed("BinaryOperator minBy(Comparator)", |_, a| {
             made(
-                |vm, held, a| Ok(if order(vm, &held[0].0, &a[0], &a[1])?.is_le() { a[0].clone() } else { a[1].clone() }),
+                |vm, held, a| {
+                    Ok(if order(vm, &held[0].0, &a[0], &a[1])?.is_le() { a[0].clone() } else { a[1].clone() })
+                },
                 a.to_vec(),
                 types::BINARY_OPERATOR,
             )
@@ -226,7 +248,9 @@ macro_rules! primitive_interfaces {
             });
         $b.class(types::$unary)
             .interface(concat!($ty, " applyAs", $name, "(", $ty, ")"))
-            .fixed(concat!($name, "UnaryOperator identity()"), |_, _| made(identity, Vec::new(), types::$unary))
+            .fixed(concat!($name, "UnaryOperator identity()"), |_, _| {
+                made(identity, Vec::new(), types::$unary)
+            })
             .method(concat!($name, "UnaryOperator andThen(", $name, "UnaryOperator)"), |_, a| {
                 made(and_then, a.to_vec(), types::$unary)
             })
@@ -345,7 +369,9 @@ fn install_optional(b: &mut Builder) {
             Ok(Optional::value(types::OPTIONAL, Some(a[0].clone()).filter(|v| !v.is_null())))
         })
         .method("Optional filter(Predicate)", |vm, a| match inside(&a[0]) {
-            Some(value) if !vm.call_bool(&a[1], &[value.clone()])? => Ok(Optional::value(types::OPTIONAL, None)),
+            Some(value) if !vm.call_bool(&a[1], std::slice::from_ref(&value))? => {
+                Ok(Optional::value(types::OPTIONAL, None))
+            }
             _ => Ok(a[0].clone()),
         })
         .method("Optional flatMap(Function)", |vm, a| match inside(&a[0]) {

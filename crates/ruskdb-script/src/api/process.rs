@@ -55,7 +55,19 @@ fn bytes(text: &str) -> Result<i64> {
     if lower == "0" || lower == "-1" {
         return Ok(if lower == "0" { 0 } else { -1 });
     }
-    let units = [("pb", 5), ("p", 5), ("tb", 4), ("t", 4), ("gb", 3), ("g", 3), ("mb", 2), ("m", 2), ("kb", 1), ("k", 1), ("b", 0)];
+    let units = [
+        ("pb", 5),
+        ("p", 5),
+        ("tb", 4),
+        ("t", 4),
+        ("gb", 3),
+        ("g", 3),
+        ("mb", 2),
+        ("m", 2),
+        ("kb", 1),
+        ("k", 1),
+        ("b", 0),
+    ];
     let found = units.iter().find_map(|(unit, power)| Some((lower.strip_suffix(unit)?.trim(), *power)));
     let Some((number, power)) = found else {
         return Err(throw(types::ES_PARSE, format!("{}: unit is missing or unrecognized", name())));
@@ -315,11 +327,18 @@ mod tests {
         // Example values of the specification.
         let id = |from: &str, to: &str, name: &str, ports: (i32, i32)| {
             let (a, b) = (Value::Int(ports.0), Value::Int(ports.1));
-            let args = [Value::str(from), Value::str(to), Value::Null, Value::str(name), a.clone(), b.clone(), a, b];
+            let args =
+                [Value::str(from), Value::str(to), Value::Null, Value::str(name), a.clone(), b.clone(), a, b];
             community_id(&args, 0).unwrap().to_text().unwrap()
         };
-        assert_eq!(id("128.232.110.120", "66.35.250.204", "tcp", (34855, 80)), "1:LQU9qZlK+B5F3KDmev6m5PMibrg=");
-        assert_eq!(id("66.35.250.204", "128.232.110.120", "tcp", (80, 34855)), "1:LQU9qZlK+B5F3KDmev6m5PMibrg=");
+        assert_eq!(
+            id("128.232.110.120", "66.35.250.204", "tcp", (34855, 80)),
+            "1:LQU9qZlK+B5F3KDmev6m5PMibrg="
+        );
+        assert_eq!(
+            id("66.35.250.204", "128.232.110.120", "tcp", (80, 34855)),
+            "1:LQU9qZlK+B5F3KDmev6m5PMibrg="
+        );
         assert_eq!(id("192.168.0.89", "192.168.0.1", "icmp", (8, 0)), "1:X0snYXpgwiv9TZtqg64sgzUn6Dk=");
     }
 }

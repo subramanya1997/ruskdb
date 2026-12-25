@@ -38,7 +38,8 @@ pub(crate) fn load(text: &str, strict: bool) -> Result {
     let mut reader = serde_json::Deserializer::from_str(text);
     let value = Reader(MapKind::Hash).deserialize(&mut reader).map_err(|error| unreadable(&error))?;
     if strict && let Err(error) = reader.end() {
-        let message = format!("The input {text} is not valid JSON and the strict_json_parsing parameter is true");
+        let message =
+            format!("The input {text} is not valid JSON and the strict_json_parsing parameter is true");
         return Err(illegal_argument(message).because(&unreadable(&error)));
     }
     Ok(value)
@@ -206,10 +207,12 @@ impl Serialize for Written<'_> {
             return Err(self.state.fail(illegal_argument("Iterable object is self-referencing itself")));
         }
         self.state.count.set(self.state.count.get() + 1);
-        if self.state.count.get() % 1024 == 0 {
+        if self.state.count.get().is_multiple_of(1024) {
             meter::work(1024);
             let size = self.state.count.get() * size_of::<serde_json::Value>();
-            meter::reserve(size).and_then(|()| meter::check(None)).map_err(|thrown| self.state.fail(thrown))?;
+            meter::reserve(size)
+                .and_then(|()| meter::check(None))
+                .map_err(|thrown| self.state.fail(thrown))?;
         }
         match self.value {
             Value::Null => to.serialize_unit(),
@@ -221,13 +224,14 @@ impl Serialize for Written<'_> {
             Value::Double(v) if v.is_finite() => to.serialize_f64(*v),
             Value::Str(text) => to.serialize_str(text.as_str()),
             Value::List(list) if matches!(list.kind, ListKind::Array(ty::BYTE)) => {
-                let bytes = List::with(list, |items| items.iter().map(|v| v.to_i32() as u8).collect::<Vec<u8>>());
+                let bytes =
+                    List::with(list, |items| items.iter().map(|v| v.to_i32() as u8).collect::<Vec<u8>>());
                 to.serialize_str(&base64::engine::general_purpose::STANDARD.encode(bytes))
             }
             Value::List(list) if matches!(list.kind, ListKind::Array(ty::CHAR)) => Err(self.unknown()),
             Value::List(list) => self.list(&list.to_vec(), to),
             Value::Map(map) if map.set => {
-                let items: Vec<Value> = map.entries().into_iter().map(|(key, _)| key).collect();
+                let items: Vec<Value> = map.entries().map(|(key, _)| key).collect();
                 self.list(&items, to)
             }
             Value::Map(map) => {
@@ -236,7 +240,9 @@ impl Serialize for Written<'_> {
                 for (key, value) in entries.iter() {
                     let key = match key {
                         Value::Str(key) => key.as_str(),
-                        Value::Null => return Err(self.state.fail(illegal_argument("Field name cannot be null"))),
+                        Value::Null => {
+                            return Err(self.state.fail(illegal_argument("Field name cannot be null")));
+                        }
                         other => return Err(self.state.fail(wrong_class(other, ty::STRING))),
                     };
                     out.serialize_entry(key, &self.below(value))?;
@@ -285,7 +291,8 @@ impl Written<'_> {
 
     fn unknown<E: serde::ser::Error>(&self) -> E {
         let class = self.value.class_name();
-        self.state.fail(illegal_argument(format!("cannot write xcontent for unknown value of type class {class}")))
+        self.state
+            .fail(illegal_argument(format!("cannot write xcontent for unknown value of type class {class}")))
     }
 }
 

@@ -105,7 +105,8 @@ impl Dissect {
                     put(&mut result, &key.name, joined.join(&self.separator));
                 }
                 Kind::Name => {
-                    let named = found.iter().find(|(other, _)| other.kind == Kind::Value && other.name == key.name);
+                    let named =
+                        found.iter().find(|(other, _)| other.kind == Kind::Value && other.name == key.name);
                     put(&mut result, value, named.map_or("", |(_, value)| value).to_string());
                 }
                 Kind::Skip | Kind::Value => {}

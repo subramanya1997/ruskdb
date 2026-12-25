@@ -161,6 +161,11 @@ impl Values {
         self.points.push((lat, lon));
     }
 
+    /// Runtime fields count their booleans, and give the false ones first.
+    pub(crate) fn sort_longs(&mut self) {
+        self.longs.sort_unstable();
+    }
+
     /// The numbers of the vector. A document has at most one.
     pub fn push_vector(&mut self, value: &[f32]) {
         self.vector.extend_from_slice(value);
@@ -208,7 +213,11 @@ pub(crate) struct Numbers<'a> {
 
 impl Numbers<'_> {
     pub fn len(&self) -> usize {
-        if self.kind.is_some_and(FieldKind::is_fraction) { self.values.doubles.len() } else { self.values.longs.len() }
+        if self.kind.is_some_and(FieldKind::is_fraction) {
+            self.values.doubles.len()
+        } else {
+            self.values.longs.len()
+        }
     }
 
     pub fn at(&self, at: usize) -> Option<f64> {
@@ -334,7 +343,9 @@ fn zoned(at: Instant) -> Value {
 }
 
 pub(crate) fn no_vector() -> crate::error::Thrown {
-    illegal_argument("Dense vector value missing for a field, use isEmpty() to check for a missing vector value")
+    illegal_argument(
+        "Dense vector value missing for a field, use isEmpty() to check for a missing vector value",
+    )
 }
 
 pub(crate) fn missing() -> crate::error::Thrown {
@@ -581,10 +592,10 @@ impl<'h> Docs<'h> {
 
     /// `params._source`, or null if the document has none.
     pub fn source(&mut self) -> Result {
-        if let Some((turn, source)) = &self.source {
-            if *turn == self.turn {
-                return Ok(source.clone());
-            }
+        if let Some((turn, source)) = &self.source
+            && *turn == self.turn
+        {
+            return Ok(source.clone());
         }
         let text = self.host.map(|host| host.source(self.doc)).transpose().map_err(illegal_state)?.flatten();
         let source = match text {

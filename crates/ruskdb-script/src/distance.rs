@@ -85,7 +85,9 @@ pub(crate) fn haversine(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     let h = lats + cos(tables, x1) * cos(tables, x2) * lons;
     // The last bits are noise.
     let h = f64::from_bits(h.to_bits() & !7);
-    EARTH_RADIUS * 2.0 * asin(tables, (h * 0.5).sqrt().min(1.0))
+    let half = (h * 0.5).sqrt();
+    // Unlike `min`, this keeps what is not a number.
+    EARTH_RADIUS * 2.0 * asin(tables, if half > 1.0 { 1.0 } else { half })
 }
 
 #[cfg(test)]
@@ -100,9 +102,12 @@ mod tests {
             let h = half(a - b) + a.cos() * b.cos() * half((lon1 - lon2).to_radians());
             2.0 * EARTH_RADIUS * h.sqrt().asin()
         };
-        for (lat1, lon1, lat2, lon2) in
-            [(48.8, 2.3, 52.5, 13.4), (0.0, 0.0, 0.0, 180.0), (-90.0, 0.0, 90.0, 0.0), (10.0, -179.0, 11.0, 179.0)]
-        {
+        for (lat1, lon1, lat2, lon2) in [
+            (48.8, 2.3, 52.5, 13.4),
+            (0.0, 0.0, 0.0, 180.0),
+            (-90.0, 0.0, 90.0, 0.0),
+            (10.0, -179.0, 11.0, 179.0),
+        ] {
             let (found, wanted) = (haversine(lat1, lon1, lat2, lon2), exact(lat1, lon1, lat2, lon2));
             assert!((found - wanted).abs() < 1e-3, "{found} {wanted}");
         }

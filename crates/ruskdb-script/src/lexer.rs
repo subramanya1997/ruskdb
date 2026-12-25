@@ -9,10 +9,15 @@ pub(crate) enum Tok {
     Word,
     /// A name or number right after a dot, where keywords are plain names.
     Member,
-    Int { radix: u32 },
+    Int {
+        radix: u32,
+    },
     Decimal,
     Str(String),
-    Regex { pattern: String, flags: String },
+    Regex {
+        pattern: String,
+        flags: String,
+    },
     Punct(&'static str),
     Eof,
 }
@@ -25,8 +30,24 @@ pub(crate) struct Token {
 }
 
 pub(crate) const KEYWORDS: &[&str] = &[
-    "if", "else", "while", "do", "for", "in", "continue", "break", "return", "new", "try", "catch", "throw",
-    "this", "instanceof", "true", "false", "null",
+    "if",
+    "else",
+    "while",
+    "do",
+    "for",
+    "in",
+    "continue",
+    "break",
+    "return",
+    "new",
+    "try",
+    "catch",
+    "throw",
+    "this",
+    "instanceof",
+    "true",
+    "false",
+    "null",
 ];
 
 /// Operators, longest first, so that the first match is the right one.
@@ -106,8 +127,7 @@ impl Lexer<'_> {
     }
 
     fn next(&mut self) -> Compiled<Option<Token>> {
-        let after_dot =
-            matches!(self.tokens.last(), Some(Token { kind: Tok::Punct("." | "?."), end, .. }) if *end as usize == self.at);
+        let after_dot = matches!(self.tokens.last(), Some(Token { kind: Tok::Punct("." | "?."), end, .. }) if *end as usize == self.at);
         if after_dot {
             return self.member();
         }
@@ -143,7 +163,8 @@ impl Lexer<'_> {
     fn number(&mut self) -> Compiled<Option<Token>> {
         let rest = self.rest();
         let bytes = rest.as_bytes();
-        let run = |from: usize, ok: fn(&u8) -> bool| from + bytes[from..].iter().take_while(|b| ok(b)).count();
+        let run =
+            |from: usize, ok: fn(&u8) -> bool| from + bytes[from..].iter().take_while(|b| ok(b)).count();
         let suffix = |at: usize, set: &[u8]| at + usize::from(bytes.get(at).is_some_and(|b| set.contains(b)));
         if bytes[0] == b'0' && matches!(bytes.get(1), Some(b'x' | b'X')) {
             let end = run(2, u8::is_ascii_hexdigit);
@@ -260,7 +281,9 @@ mod tests {
     #[test]
     fn slashes_divide_after_values_and_begin_patterns_elsewhere() {
         assert_eq!(kinds("a / b / c").iter().filter(|t| **t == Tok::Punct("/")).count(), 2);
-        assert!(matches!(&kinds("x = /b+/i")[2], Tok::Regex { pattern, flags } if pattern == "b+" && flags == "i"));
+        assert!(
+            matches!(&kinds("x = /b+/i")[2], Tok::Regex { pattern, flags } if pattern == "b+" && flags == "i")
+        );
     }
 
     #[test]

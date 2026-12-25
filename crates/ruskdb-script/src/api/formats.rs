@@ -59,7 +59,15 @@ impl Shape {
         let negative = if parts.len() > 1 { Some(parts.swap_remove(1)) } else { None };
         let first = parts.swap_remove(0);
         let (prefix, number, suffix) = affixes(&first);
-        let shift = |text: &str| if text.contains('%') { 2 } else if text.contains('\u{2030}') { 3 } else { 0 };
+        let shift = |text: &str| {
+            if text.contains('%') {
+                2
+            } else if text.contains('\u{2030}') {
+                3
+            } else {
+                0
+            }
+        };
         let (mantissa, exponent) = match number.split_once('E') {
             Some((mantissa, zeros)) if !zeros.is_empty() && zeros.bytes().all(|b| b == b'0') => {
                 (mantissa, Some(zeros.len()))
@@ -147,7 +155,8 @@ impl Shape {
             whole = grouped(&whole, self.separators.0);
         } else if self.grouping && self.group > 0 {
             let digits: Vec<char> = whole.chars().collect();
-            let groups: Vec<String> = digits.rchunks(self.group).rev().map(|group| group.iter().collect()).collect();
+            let groups: Vec<String> =
+                digits.rchunks(self.group).rev().map(|group| group.iter().collect()).collect();
             whole = groups.join(&self.separators.0.to_string());
         }
         whole + &fraction
@@ -202,8 +211,10 @@ impl Shape {
         if !any {
             return None;
         }
-        let number = digits.parse::<f64>().ok()? / 10f64.powi(self.shift as i32) * if negative { -1.0 } else { 1.0 };
-        let is_whole = number.fract() == 0.0 && number.abs() < i64::MAX as f64 && !(negative && number == 0.0);
+        let number =
+            digits.parse::<f64>().ok()? / 10f64.powi(self.shift as i32) * if negative { -1.0 } else { 1.0 };
+        let is_whole =
+            number.fract() == 0.0 && number.abs() < i64::MAX as f64 && !(negative && number == 0.0);
         Some(if is_whole { Value::Long(number as i64) } else { Value::Double(number) })
     }
 }
@@ -280,7 +291,8 @@ fn symbols(value: &Value) -> Result<&Symbols> {
 }
 
 fn new_symbols(a: &[Value]) -> Result {
-    let separators = a.first().and_then(|locale| locale.as_obj::<Locale>()).map_or((',', '.'), Locale::separators);
+    let separators =
+        a.first().and_then(|locale| locale.as_obj::<Locale>()).map_or((',', '.'), Locale::separators);
     Ok(Value::obj(Symbols(Cell::new(separators))))
 }
 
@@ -335,7 +347,9 @@ fn install_numbers(b: &mut Builder) {
         meter::reserve(text.len())?;
         Ok(Value::str(text))
     })
-    .method("RoundingMode getRoundingMode()", |_, a| Ok(Value::obj(number_format(&a[0])?.shape.borrow().rounding)))
+    .method("RoundingMode getRoundingMode()", |_, a| {
+        Ok(Value::obj(number_format(&a[0])?.shape.borrow().rounding))
+    })
     .method("void setRoundingMode(RoundingMode)", |_, a| {
         number_format(&a[0])?.shape.borrow_mut().rounding = big::mode(&a[1])?;
         Ok(Value::Null)
@@ -367,12 +381,16 @@ fn install_numbers(b: &mut Builder) {
             number_format(&a[0])?.shape.borrow_mut().separators = symbols(&a[1])?.0.get();
             Ok(Value::Null)
         })
-        .method("int getGroupingSize()", |_, a| Ok(Value::Int(number_format(&a[0])?.shape.borrow().group as i32)))
+        .method("int getGroupingSize()", |_, a| {
+            Ok(Value::Int(number_format(&a[0])?.shape.borrow().group as i32))
+        })
         .method("void setGroupingSize(int)", |_, a| {
             number_format(&a[0])?.shape.borrow_mut().group = digits(&a[1]);
             Ok(Value::Null)
         })
-        .method("String toPattern()", |_, a| Ok(Value::str(number_format(&a[0])?.shape.borrow().pattern.as_str())));
+        .method("String toPattern()", |_, a| {
+            Ok(Value::str(number_format(&a[0])?.shape.borrow().pattern.as_str()))
+        });
     b.class(types::DECIMAL_SYMBOLS)
         .create("()", |_, a| new_symbols(a))
         .create("(Locale)", |_, a| new_symbols(a))
@@ -477,7 +495,8 @@ impl Object for TimeZone {
 impl TimeZone {
     /// Unknown zones are GMT.
     fn named(id: &str) -> TimeZone {
-        let known = if id.starts_with(['+', '-']) || id == "Z" { None } else { Zone::named(long_id(id)).ok() };
+        let known =
+            if id.starts_with(['+', '-']) || id == "Z" { None } else { Zone::named(long_id(id)).ok() };
         match known {
             Some(zone) if id.starts_with("GMT") && id.len() > 3 => TimeZone { id: zone.id(), zone },
             Some(zone) => TimeZone { zone, id: id.to_string() },
@@ -517,7 +536,9 @@ fn install_zone(b: &mut Builder) {
             let at = Instant::from_millis(date(&a[1])?.0.get());
             Ok(Value::Bool(time_zone(&a[0])?.zone.is_daylight_at(at)))
         })
-        .method("boolean useDaylightTime()", |_, a| Ok(Value::Bool(time_zone(&a[0])?.zone.changes_after(now()))))
+        .method("boolean useDaylightTime()", |_, a| {
+            Ok(Value::Bool(time_zone(&a[0])?.zone.changes_after(now())))
+        })
         .method("boolean observesDaylightTime()", |_, a| {
             Ok(Value::Bool(time_zone(&a[0])?.zone.changes_after(now())))
         })
@@ -670,7 +691,8 @@ fn read_date(items: &[Item], text: &str, zone: &Zone) -> Option<i64> {
             continue;
         }
         if matches!(letter, 'z' | 'Z' | 'X') {
-            let end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || "+-:".contains(c))).unwrap_or(rest.len());
+            let end =
+                rest.find(|c: char| !(c.is_ascii_alphanumeric() || "+-:".contains(c))).unwrap_or(rest.len());
             let id = &rest[..end];
             offset = Some(match id {
                 "GMT" | "UTC" | "Z" => 0,
@@ -693,8 +715,12 @@ fn read_date(items: &[Item], text: &str, zone: &Zone) -> Option<i64> {
             'd' => day = value,
             'D' => (month, day) = (1, value),
             'H' | 'K' => in_day = in_day.checked_add(value.checked_mul(3_600_000)?)?,
-            'k' => in_day = in_day.checked_add(if value == 24 { 0 } else { value.checked_mul(3_600_000)? })?,
-            'h' => in_day = in_day.checked_add(if value == 12 { 0 } else { value.checked_mul(3_600_000)? })?,
+            'k' => {
+                in_day = in_day.checked_add(if value == 24 { 0 } else { value.checked_mul(3_600_000)? })?
+            }
+            'h' => {
+                in_day = in_day.checked_add(if value == 12 { 0 } else { value.checked_mul(3_600_000)? })?
+            }
             'm' => in_day = in_day.checked_add(value.checked_mul(60_000)?)?,
             's' => in_day = in_day.checked_add(value.checked_mul(1_000)?)?,
             'S' => in_day = in_day.checked_add(value)?,
@@ -717,7 +743,13 @@ fn read_date(items: &[Item], text: &str, zone: &Zone) -> Option<i64> {
 fn two_digits(value: i64) -> Option<i64> {
     let year = DateTime::from_seconds(now().seconds, 0).ok()?.date.year as i64;
     let guess = year / 100 * 100 + value;
-    Some(if guess > year + 20 { guess - 100 } else if guess <= year - 80 { guess + 100 } else { guess })
+    Some(if guess > year + 20 {
+        guess - 100
+    } else if guess <= year - 80 {
+        guess + 100
+    } else {
+        guess
+    })
 }
 
 struct DateFormat {
@@ -737,7 +769,8 @@ fn date_format(value: &Value) -> Result<&DateFormat> {
 }
 
 fn new_date_format(a: &[Value]) -> Result {
-    let pattern = a.first().map_or(Ok("M/d/yy, h:mm a"), |p| p.as_str().map_err(|_| null_pointer("pattern")))?;
+    let pattern =
+        a.first().map_or(Ok("M/d/yy, h:mm a"), |p| p.as_str().map_err(|_| null_pointer("pattern")))?;
     Ok(Value::obj(DateFormat {
         pattern: RefCell::new((pattern.to_string(), read_pattern(pattern)?)),
         zone: RefCell::new(TimeZone::named("GMT")),

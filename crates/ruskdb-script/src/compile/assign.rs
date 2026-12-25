@@ -27,7 +27,13 @@ enum Place {
 }
 
 impl<'a> Compiler<'a> {
-    pub fn assignment(&mut self, op: Option<BinOp>, target: &'a Expr, value: &'a Expr, pos: u32) -> Compiled<Typed> {
+    pub fn assignment(
+        &mut self,
+        op: Option<BinOp>,
+        target: &'a Expr,
+        value: &'a Expr,
+        pos: u32,
+    ) -> Compiled<Typed> {
         let (place, ty) = self.place(target, pos)?;
         let at = self.line;
         let Some(op) = op else {
@@ -108,10 +114,10 @@ impl<'a> Compiler<'a> {
     }
 
     fn sequence(&mut self, mut nodes: Vec<Node>, ty: Ty, pos: u32) -> Typed {
-        if nodes.len() == 1 {
-            if let Some(node) = nodes.pop() {
-                return Typed { node, ty, pos };
-            }
+        if nodes.len() == 1
+            && let Some(node) = nodes.pop()
+        {
+            return Typed { node, ty, pos };
         }
         self.typed(Op::Seq(nodes.into()), ty, pos)
     }
@@ -130,15 +136,23 @@ impl<'a> Compiler<'a> {
                     Some(variable) => Ok((Place::Global(variable.global), variable.ty)),
                     None if self.class_named(target).is_some() => {
                         let ty = Ty::named(name, 0).unwrap_or(ty::DEF);
-                        invalid(pos, format!("invalid assignment: cannot write a value to a static type [{ty}]"))
+                        invalid(
+                            pos,
+                            format!("invalid assignment: cannot write a value to a static type [{ty}]"),
+                        )
                     }
-                    None => self.expr(target, None).and_then(|_| invalid(pos, format!("cannot assign to [{name}]"))),
+                    None => self
+                        .expr(target, None)
+                        .and_then(|_| invalid(pos, format!("cannot assign to [{name}]"))),
                 }
             }
             ExprKind::Field { on, name, safe: false } => {
                 if self.path(on).is_some() {
                     self.expr(target, None)?;
-                    return invalid(pos, format!("invalid assignment: cannot assign a value to read-only field [{name}]"));
+                    return invalid(
+                        pos,
+                        format!("invalid assignment: cannot assign a value to read-only field [{name}]"),
+                    );
                 }
                 let on = self.expr(on, None)?;
                 let place = self.field_place(on, name, target.pos)?;
@@ -151,7 +165,9 @@ impl<'a> Compiler<'a> {
                 self.mark(target.pos);
                 Ok(place)
             }
-            other => invalid(pos, format!("invalid assignment: cannot assign a value to {}", describe(other))),
+            other => {
+                invalid(pos, format!("invalid assignment: cannot assign a value to {}", describe(other)))
+            }
         }
     }
 
@@ -252,7 +268,10 @@ impl<'a> Compiler<'a> {
                 return Ok(Typed { node, ty, pos });
             }
             Place::Setter(_, None, setter) => {
-                return invalid(pos, format!("field [{}, {}] cannot be read", setter.class.name(), setter.name));
+                return invalid(
+                    pos,
+                    format!("field [{}, {}] cannot be read", setter.class.name(), setter.name),
+                );
             }
         };
         Ok(self.typed(op, ty, pos))

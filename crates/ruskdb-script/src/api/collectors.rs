@@ -248,14 +248,20 @@ pub(super) fn install(b: &mut Builder) {
                 a,
             )
         })
-        .fixed("Collector maxBy(Comparator)", |_, a| made(|vm, held, items| extreme(vm, held, items, true), a))
-        .fixed("Collector minBy(Comparator)", |_, a| made(|vm, held, items| extreme(vm, held, items, false), a))
+        .fixed("Collector maxBy(Comparator)", |_, a| {
+            made(|vm, held, items| extreme(vm, held, items, true), a)
+        })
+        .fixed("Collector minBy(Comparator)", |_, a| {
+            made(|vm, held, items| extreme(vm, held, items, false), a)
+        })
         .fixed("Collector partitioningBy(Predicate)", |_, a| made(partitioning, a))
         .fixed("Collector partitioningBy(Predicate, Collector)", |_, a| made(partitioning, a))
         .fixed("Collector reducing(BinaryOperator)", |_, a| {
             made(
                 |vm, held, mut items| {
-                    let Some(mut sum) = items.next() else { return Ok(Optional::value(types::OPTIONAL, None)) };
+                    let Some(mut sum) = items.next() else {
+                        return Ok(Optional::value(types::OPTIONAL, None));
+                    };
                     for item in items {
                         sum = vm.call(&held[0].0, &[sum, item])?;
                     }
@@ -274,12 +280,22 @@ pub(super) fn install(b: &mut Builder) {
                 &[a[0].clone(), a[2].clone(), a[1].clone()],
             )
         })
-        .fixed("Collector summarizingDouble(ToDoubleFunction)", |_, a| made(|vm, h, i| summary(vm, h, i, ty::DOUBLE), a))
-        .fixed("Collector summarizingInt(ToIntFunction)", |_, a| made(|vm, h, i| summary(vm, h, i, ty::INT), a))
-        .fixed("Collector summarizingLong(ToLongFunction)", |_, a| made(|vm, h, i| summary(vm, h, i, ty::LONG), a))
-        .fixed("Collector summingDouble(ToDoubleFunction)", |_, a| made(|vm, h, i| summing(vm, h, i, ty::DOUBLE), a))
+        .fixed("Collector summarizingDouble(ToDoubleFunction)", |_, a| {
+            made(|vm, h, i| summary(vm, h, i, ty::DOUBLE), a)
+        })
+        .fixed("Collector summarizingInt(ToIntFunction)", |_, a| {
+            made(|vm, h, i| summary(vm, h, i, ty::INT), a)
+        })
+        .fixed("Collector summarizingLong(ToLongFunction)", |_, a| {
+            made(|vm, h, i| summary(vm, h, i, ty::LONG), a)
+        })
+        .fixed("Collector summingDouble(ToDoubleFunction)", |_, a| {
+            made(|vm, h, i| summing(vm, h, i, ty::DOUBLE), a)
+        })
         .fixed("Collector summingInt(ToIntFunction)", |_, a| made(|vm, h, i| summing(vm, h, i, ty::INT), a))
-        .fixed("Collector summingLong(ToLongFunction)", |_, a| made(|vm, h, i| summing(vm, h, i, ty::LONG), a))
+        .fixed("Collector summingLong(ToLongFunction)", |_, a| {
+            made(|vm, h, i| summing(vm, h, i, ty::LONG), a)
+        })
         .fixed("Collector toCollection(Supplier)", |_, a| {
             made(
                 |vm, held, items| {

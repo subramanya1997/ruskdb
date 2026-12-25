@@ -228,7 +228,11 @@ mod tests {
     fn show(pattern: &str, text: &str) -> String {
         let grok = Grok::new(pattern).unwrap();
         let Some(found) = grok.extract(text) else { return "-".to_string() };
-        found.iter().map(|(name, texts, _)| format!("{name}={}", texts.join("+"))).collect::<Vec<_>>().join(";")
+        found
+            .iter()
+            .map(|(name, texts, _)| format!("{name}={}", texts.join("+")))
+            .collect::<Vec<_>>()
+            .join(";")
     }
 
     #[test]
@@ -253,7 +257,8 @@ mod tests {
 
     #[test]
     fn a_line_of_a_web_server() {
-        let line = r#"192.0.2.7 - ann [05/Feb/2024:08:09:10 +0100] "PUT /b?c=1 HTTP/1.1" 201 77 "-" "tool 1""#;
+        let line =
+            r#"192.0.2.7 - ann [05/Feb/2024:08:09:10 +0100] "PUT /b?c=1 HTTP/1.1" 201 77 "-" "tool 1""#;
         assert_eq!(
             show("%{COMBINEDAPACHELOG}", line),
             "clientip=192.0.2.7;ident=-;auth=ann;timestamp=05/Feb/2024:08:09:10 +0100;verb=PUT;request=/b?c=1;\

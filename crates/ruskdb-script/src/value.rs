@@ -119,7 +119,11 @@ impl Text {
     }
 
     pub fn unit(&self, at: usize) -> Option<u16> {
-        if self.ascii { self.text.as_bytes().get(at).map(|b| *b as u16) } else { self.units().get(at).copied() }
+        if self.ascii {
+            self.text.as_bytes().get(at).map(|b| *b as u16)
+        } else {
+            self.units().get(at).copied()
+        }
     }
 
     /// The part between two positions, which must be in order and in range.
@@ -255,7 +259,9 @@ impl List {
 
     /// Puts what a part now holds into the list it is part of.
     fn write_back(&self, len_before: usize) {
-        let Some((parent, from)) = self.extra.as_ref().and_then(|extra| extra.parent.as_ref()) else { return };
+        let Some((parent, from)) = self.extra.as_ref().and_then(|extra| extra.parent.as_ref()) else {
+            return;
+        };
         let now = self.to_vec();
         parent.edit(|items| {
             let from = (*from).min(items.len());
@@ -585,7 +591,10 @@ impl Value {
         match self {
             Value::Str(text) => Ok(text),
             Value::Null => Err(null_pointer("Cannot invoke a method on a string that is null")),
-            _ => Err(class_cast(format!("class {} cannot be cast to class java.lang.String", self.class_name()))),
+            _ => Err(class_cast(format!(
+                "class {} cannot be cast to class java.lang.String",
+                self.class_name()
+            ))),
         }
     }
 
@@ -672,7 +681,13 @@ impl Value {
     pub fn hash_code(&self) -> i32 {
         match self {
             Value::Null => 0,
-            Value::Bool(v) => if *v { 1231 } else { 1237 },
+            Value::Bool(v) => {
+                if *v {
+                    1231
+                } else {
+                    1237
+                }
+            }
             Value::Byte(v) => *v as i32,
             Value::Short(v) => *v as i32,
             Value::Char(v) => *v as i32,
@@ -696,7 +711,10 @@ impl Value {
                 Ok(_depth) if !meter::exhausted() => map.hash_code(),
                 _ => 0,
             },
-            Value::Obj(object) => object.hash_code(),
+            Value::Obj(object) => match meter::descend(1) {
+                Ok(_depth) if !meter::exhausted() => object.hash_code(),
+                _ => 0,
+            },
         }
     }
 
@@ -704,7 +722,9 @@ impl Value {
     pub fn compare(&self, other: &Value) -> Result<Ordering> {
         let order = match (self, other) {
             (Value::Null, _) | (_, Value::Null) => {
-                return Err(null_pointer("Cannot invoke \"java.lang.Comparable.compareTo(Object)\" because a value is null"));
+                return Err(null_pointer(
+                    "Cannot invoke \"java.lang.Comparable.compareTo(Object)\" because a value is null",
+                ));
             }
             (Value::Bool(a), Value::Bool(b)) => Some(a.cmp(b)),
             (Value::Byte(a), Value::Byte(b)) => Some(a.cmp(b)),

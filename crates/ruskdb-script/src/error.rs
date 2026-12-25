@@ -77,7 +77,6 @@ throws! {
     number_format NUMBER_FORMAT;
     date_time DATE_TIME;
     date_time_parse DATE_TIME_PARSE;
-    no_such_element NO_SUCH_ELEMENT;
     unsupported UNSUPPORTED;
     painless_error PAINLESS_ERROR;
 }
@@ -105,7 +104,13 @@ pub(crate) type Compiled<T> = std::result::Result<T, Box<CompileError>>;
 
 #[cold]
 pub(crate) fn compile_error<T>(class: ClassId, pos: u32, message: impl Into<String>) -> Compiled<T> {
-    Err(Box::new(CompileError { class, message: Some(message.into()), pos: Some(pos), inner: None, inner_message: None }))
+    Err(Box::new(CompileError {
+        class,
+        message: Some(message.into()),
+        pos: Some(pos),
+        inner: None,
+        inner_message: None,
+    }))
 }
 
 /// The place an error is reported at, in characters of the source.
@@ -185,7 +190,9 @@ impl ScriptError {
         }
         if let Some(explained) = &self.explained {
             json["to_string"] = explained.text.as_str().into();
-            for (name, class) in [("painless_class", &explained.painless_class), ("java_class", &explained.java_class)] {
+            for (name, class) in
+                [("painless_class", &explained.painless_class), ("java_class", &explained.java_class)]
+            {
                 if let Some(class) = class {
                     json[name] = class.as_str().into();
                 }

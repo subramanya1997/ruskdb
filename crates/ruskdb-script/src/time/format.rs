@@ -14,13 +14,24 @@ use crate::value::{Object, Value};
 pub(crate) enum Item {
     Literal(String),
     /// Digits, padded with zeros to a width. A sign is only shown for years.
-    Number { field: Field, min: usize, max: usize },
+    Number {
+        field: Field,
+        min: usize,
+        max: usize,
+    },
     /// The last two digits of a year, read as 2000 to 2099.
     Reduced(Field),
     /// The first digits of a fraction of a second.
-    Fraction { min: usize, max: usize, point: bool },
+    Fraction {
+        min: usize,
+        max: usize,
+        point: bool,
+    },
     Name(Field, Style),
-    Offset { parts: OffsetStyle, zero: &'static str },
+    Offset {
+        parts: OffsetStyle,
+        zero: &'static str,
+    },
     /// `GMT+8` or `GMT+08:00`
     LocalizedOffset(bool),
     ZoneId,
@@ -148,7 +159,10 @@ impl Formatter {
                 number(Field::MinuteOfHour, 2),
                 Item::Optional(vec![literal(":"), number(Field::SecondOfMinute, 2)]),
                 literal(" "),
-                Item::Offset { parts: OffsetStyle { colon: false, short: false, seconds: false }, zero: "GMT" },
+                Item::Offset {
+                    parts: OffsetStyle { colon: false, short: false, seconds: false },
+                    zero: "GMT",
+                },
             ],
             _ => return None,
         }))
@@ -167,7 +181,9 @@ impl Formatter {
                     at += count;
                     let padded = letters.get(at).copied().filter(char::is_ascii_alphabetic);
                     let Some(padded) = padded else {
-                        return Err(illegal_argument(format!("Pad letter 'p' must be followed by valid pad pattern: {pattern}")));
+                        return Err(illegal_argument(format!(
+                            "Pad letter 'p' must be followed by valid pad pattern: {pattern}"
+                        )));
                     };
                     let width = count;
                     count = letters[at..].iter().take_while(|c| **c == padded).count();
@@ -218,11 +234,11 @@ impl Formatter {
     pub fn format(&self, at: &Temporal) -> Result<String> {
         let moved;
         let mut at = at;
-        if let Some(zone) = &self.zone {
-            if let Some(instant) = at.instant()? {
-                moved = Temporal::at_zone(instant, zone.clone())?;
-                at = &moved;
-            }
+        if let Some(zone) = &self.zone
+            && let Some(instant) = at.instant()?
+        {
+            moved = Temporal::at_zone(instant, zone.clone())?;
+            at = &moved;
         }
         let mut out = String::new();
         write_all(&self.items, at, &mut out)?;
@@ -249,7 +265,9 @@ fn quoted(letters: &[char], start: usize, pattern: &str) -> Result<(String, usiz
                 at += 1;
             }
             (None, _) => {
-                return Err(illegal_argument(format!("Pattern ends with an incomplete string literal: {pattern}")));
+                return Err(illegal_argument(format!(
+                    "Pattern ends with an incomplete string literal: {pattern}"
+                )));
             }
         }
     }
@@ -281,7 +299,8 @@ fn item(letter: char, count: usize) -> Result<Item> {
         1..=19 => Ok(Item::Number { field, min: count, max: 19 }),
         _ => Err(too_many()),
     };
-    let offset = |colon, short, seconds, zero| Item::Offset { parts: OffsetStyle { colon, short, seconds }, zero };
+    let offset =
+        |colon, short, seconds, zero| Item::Offset { parts: OffsetStyle { colon, short, seconds }, zero };
     match letter {
         'G' => text(Field::Era, 0),
         'u' => year(Field::Year),
@@ -346,9 +365,9 @@ fn item(letter: char, count: usize) -> Result<Item> {
             5 => Ok(offset(true, false, true, "Z")),
             _ => Err(too_many()),
         },
-        'S' => Err(illegal_argument(format!(
-            "The fraction width must be from 1 to 9 inclusive but was {count}"
-        ))),
+        'S' => {
+            Err(illegal_argument(format!("The fraction width must be from 1 to 9 inclusive but was {count}")))
+        }
         _ => Err(illegal_argument(format!("Unknown pattern letter: {letter}"))),
     }
 }
@@ -533,7 +552,9 @@ pub(crate) fn for_json(value: &Temporal) -> Option<String> {
             whole(at, &crate::time::zone::show_offset(*offset))
         }
         Temporal::Instant(at) => whole(&DateTime::from_seconds(at.seconds, at.nanos).ok()?, "Z"),
-        Temporal::Year(_) | Temporal::Weekday(_) | Temporal::Month(_) => return Value::obj(value.clone()).to_text().ok().map(|text| text.to_string()),
+        Temporal::Year(_) | Temporal::Weekday(_) | Temporal::Month(_) => {
+            return Value::obj(value.clone()).to_text().ok().map(|text| text.to_string());
+        }
         Temporal::YearMonth(..) | Temporal::Parsed(_) => return None,
     })
 }

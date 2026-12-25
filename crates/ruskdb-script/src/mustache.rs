@@ -41,13 +41,23 @@ struct Code {
 enum What {
     Text(String),
     /// `{{name}}`, or `{{{name}}}` without escapes.
-    Value { name: String, escaped: bool },
+    Value {
+        name: String,
+        escaped: bool,
+    },
     /// `{{#name}}`, or `{{^name}}` if not `wanted`.
-    Section { name: String, wanted: bool, body: Vec<Code> },
+    Section {
+        name: String,
+        wanted: bool,
+        body: Vec<Code>,
+    },
     /// `{{$name}}`, which may be replaced in other templates. There are none.
     Plain(Vec<Code>),
     ToJson(Box<Code>),
-    Join { with: String, of: Box<Code> },
+    Join {
+        with: String,
+        of: Box<Code>,
+    },
     Url(Vec<Code>),
 }
 
@@ -60,7 +70,8 @@ const LIMITS: Limits = Limits { loop_iterations: 0, memory: 64 << 20, work: 20_0
 
 impl Template {
     pub fn compile(source: &str, escape: Escape) -> std::result::Result<Template, Box<ScriptError>> {
-        let mut parser = Parser { rest: source, line: 1, column: 0, open: "{{".into(), close: "}}".into(), depth: 0 };
+        let mut parser =
+            Parser { rest: source, line: 1, column: 0, open: "{{".into(), close: "}}".into(), depth: 0 };
         match parser.block(None, true) {
             Ok(codes) => Ok(Template { source: source.to_string(), codes, escape }),
             Err(error) => Err(Box::new(ScriptError {
@@ -70,7 +81,11 @@ impl Template {
                 script: source.to_string(),
                 lang: "mustache",
                 position: None,
-                cause: Cause { kind: exception_name(error.class.name()), reason: Some(error.message), cause: None },
+                cause: Cause {
+                    kind: exception_name(error.class.name()),
+                    reason: Some(error.message),
+                    cause: None,
+                },
                 explained: None,
             })),
         }
@@ -87,7 +102,8 @@ impl Template {
             let _owned = cycles::own(owner);
             let _limits = meter::enter(&LIMITS, meter::live());
             let mut page = Page { text: Out::new(), units: 0 };
-            let mut filler = Filler { scopes: vec![json::from_json(params, MapKind::Hash)], escape: self.escape };
+            let mut filler =
+                Filler { scopes: vec![json::from_json(params, MapKind::Hash)], escape: self.escape };
             filler.all(&self.codes, &mut page).map(|()| page.text.finish())
         };
         cycles::disown(owner);
@@ -219,7 +235,9 @@ impl<'a> Parser<'a> {
                 if tag != Some(&name) {
                     let tag = tag.unwrap_or("null");
                     let line = self.line;
-                    return self.fail(format!("Mismatched start/end tags: {tag} != {name} in query-template:{line}"));
+                    return self.fail(format!(
+                        "Mismatched start/end tags: {tag} != {name} in query-template:{line}"
+                    ));
                 }
                 return Ok(codes);
             }
@@ -265,7 +283,8 @@ impl<'a> Parser<'a> {
         let mut only = |function: &str| match (body.pop(), body.len()) {
             (Some(code), 0) => Ok(Box::new(code)),
             _ => {
-                let message = format!("Mustache function [{function}] must contain one and only one identifier");
+                let message =
+                    format!("Mustache function [{function}] must contain one and only one identifier");
                 Err(Mistake { class: types::MUSTACHE, message })
             }
         };
@@ -329,7 +348,8 @@ impl<'a> Parser<'a> {
         };
         if !closed {
             let (line, column) = (self.line, self.column);
-            return self.fail(format!("Improperly closed variable: {name} in query-template:{line}@{column}"));
+            return self
+                .fail(format!("Improperly closed variable: {name} in query-template:{line}@{column}"));
         }
         Ok(What::Value { name: name.trim().to_string(), escaped: false })
     }
@@ -375,7 +395,8 @@ impl Page {
     fn full(&self, more: &str) -> Thrown {
         let start: String = self.text.so_far().chars().chain(more.chars()).take(20).collect();
         let units = self.units;
-        let message = format!("String [{start}...] has size [{units}] which exceeds the size limit [{MAX_RESULT}]");
+        let message =
+            format!("String [{start}...] has size [{units}] which exceeds the size limit [{MAX_RESULT}]");
         throw(types::SIZE_LIMIT, message)
     }
 }
@@ -474,7 +495,8 @@ impl Filler {
             return scopes.next().cloned();
         }
         scopes.find_map(|scope| {
-            member(scope, name).or_else(|| name.split('.').try_fold(scope.clone(), |value, part| member(&value, part)))
+            member(scope, name)
+                .or_else(|| name.split('.').try_fold(scope.clone(), |value, part| member(&value, part)))
         })
     }
 
@@ -562,7 +584,9 @@ fn url_encoded(text: &str) -> Result<String> {
     let mut out = Out::new();
     for byte in text.bytes() {
         match byte {
-            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'*' => out.push_char(byte as char)?,
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'*' => {
+                out.push_char(byte as char)?
+            }
             b' ' => out.push("+")?,
             other => out.push(&format!("%{other:02X}"))?,
         }
@@ -586,7 +610,10 @@ mod tests {
     #[test]
     fn sections_and_paths() {
         let params = json!({"user": {"name": "Ada", "tags": ["x", "y"]}, "open": true, "none": []});
-        assert_eq!(render("{{#user}}{{name}}:{{#tags}}<{{.}}>{{/tags}}{{/user}}", params.clone()), "Ada:<x><y>");
+        assert_eq!(
+            render("{{#user}}{{name}}:{{#tags}}<{{.}}>{{/tags}}{{/user}}", params.clone()),
+            "Ada:<x><y>"
+        );
         assert_eq!(render("{{user.tags.1}} {{user.tags.size}} {{user.none}}|", params.clone()), "y 2 |");
         assert_eq!(render("{{#open}}a{{/open}}{{^open}}b{{/open}}{{^none}}c{{/none}}", params), "ac");
     }
@@ -603,7 +630,10 @@ mod tests {
         let params = json!({"ids": [1, 2], "filter": {"b": [true, null]}, "q": "a b/c"});
         assert_eq!(render("{{#toJson}}filter{{/toJson}}", params.clone()), r#"{"b":[true,null]}"#);
         assert_eq!(render("{{#join}}ids{{/join}}", params.clone()), "1,2");
-        assert_eq!(render("{{#join delimiter=' or '}}ids{{/join delimiter=' or '}}", params.clone()), "1 or 2");
+        assert_eq!(
+            render("{{#join delimiter=' or '}}ids{{/join delimiter=' or '}}", params.clone()),
+            "1 or 2"
+        );
         assert_eq!(render("{{#url}}{{q}}?{{/url}}", params), "a+b%2Fc%3F");
     }
 
@@ -615,9 +645,13 @@ mod tests {
 
     #[test]
     fn what_cannot_be_read_or_rendered_is_an_error() {
-        let expected = "script_exception: Mismatched start/end tags: a != b in query-template:2 @[query-template:2]";
+        let expected =
+            "script_exception: Mismatched start/end tags: a != b in query-template:2 @[query-template:2]";
         assert_eq!(render("{{#a}}\n{{/b}}", json!({})), expected);
-        assert_eq!(render("{{#a}}", json!({})), "script_exception: Failed to close 'a' tag @[query-template:1]");
+        assert_eq!(
+            render("{{#a}}", json!({})),
+            "script_exception: Failed to close 'a' tag @[query-template:1]"
+        );
         let nested = format!("{}{}", "{{#a}}".repeat(9_000), "{{/a}}".repeat(9_000));
         assert!(render(&nested, json!({"a": 1})).contains("sections inside each other"));
         let bomb = format!("{}x{}", "{{#a}}".repeat(30), "{{/a}}".repeat(30));

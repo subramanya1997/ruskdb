@@ -11,7 +11,8 @@ use std::cmp::Ordering;
 use crate::error::{Result, date_time, throw};
 use crate::text::Out;
 use crate::time::calendar::{
-    DAY_NANOS, Date, DateTime, Instant, MAX_YEAR, MONTHS, Time, WEEKDAYS, is_leap, overflow, show_year, within,
+    DAY_NANOS, Date, DateTime, Instant, MAX_YEAR, MONTHS, Time, WEEKDAYS, is_leap, overflow, show_year,
+    within,
 };
 use crate::time::zone::{Zone, show_offset};
 use crate::types::{self, ClassId};
@@ -304,7 +305,9 @@ impl Temporal {
     pub fn instant(&self) -> Result<Option<Instant>> {
         match self {
             Temporal::Instant(at) => Ok(Some(*at)),
-            Temporal::Zoned(at, offset, _) | Temporal::Offset(at, offset) => instant_of(*at, *offset).map(Some),
+            Temporal::Zoned(at, offset, _) | Temporal::Offset(at, offset) => {
+                instant_of(*at, *offset).map(Some)
+            }
             Temporal::Parsed(parsed) => parsed.instant(),
             _ => Ok(None),
         }
@@ -407,7 +410,9 @@ impl Temporal {
                 let date = with_date_field(Date { year: *year, month: *month, day: 1 }, field, value)?;
                 return Ok(Temporal::YearMonth(date.year, date.month));
             }
-            Temporal::Weekday(_) | Temporal::Month(_) | Temporal::Parsed(_) => return Err(field.unsupported()),
+            Temporal::Weekday(_) | Temporal::Month(_) | Temporal::Parsed(_) => {
+                return Err(field.unsupported());
+            }
             _ => {}
         }
         match (field, self) {
@@ -494,9 +499,7 @@ impl Temporal {
         let end = end.converted_like(self)?;
         if let (Temporal::Instant(a), Temporal::Instant(b)) = (self, &end) {
             return match unit.nanos().or((unit == Unit::Days).then_some(DAY_NANOS)) {
-                Some(nanos) => {
-                    i64::try_from((b.nanos() - a.nanos()) / nanos as i128).map_err(|_| overflow())
-                }
+                Some(nanos) => i64::try_from((b.nanos() - a.nanos()) / nanos as i128).map_err(|_| overflow()),
                 None => Err(unit.unsupported()),
             };
         }
@@ -555,9 +558,13 @@ impl Temporal {
             let error = self.unobtainable(class);
             // Classes made of others say which of those is not there.
             match class {
-                types::LOCAL_DATE_TIME if self.date().is_some() => error.because(&self.unobtainable(types::LOCAL_TIME)),
+                types::LOCAL_DATE_TIME if self.date().is_some() => {
+                    error.because(&self.unobtainable(types::LOCAL_TIME))
+                }
                 types::LOCAL_DATE_TIME => error.because(&self.unobtainable(types::LOCAL_DATE)),
-                types::ZONED_DATE_TIME if self.zone().is_none() => error.because(&self.unobtainable(types::ZONE_ID)),
+                types::ZONED_DATE_TIME if self.zone().is_none() => {
+                    error.because(&self.unobtainable(types::ZONE_ID))
+                }
                 types::OFFSET_DATE_TIME => error.because(&self.unobtainable(types::ZONE_OFFSET)),
                 types::INSTANT => error.because(&Field::InstantSeconds.unsupported()),
                 _ => error,
@@ -603,7 +610,10 @@ impl Temporal {
             _ => self.class().name(),
         };
         let to = class.name().rsplit('.').next().unwrap_or_default();
-        date_time(format!("Unable to obtain {to} from TemporalAccessor: {} of type {from}", self.show_plain()))
+        date_time(format!(
+            "Unable to obtain {to} from TemporalAccessor: {} of type {from}",
+            self.show_plain()
+        ))
     }
 
     pub fn truncated(&self, unit: Unit) -> Result<Temporal> {
@@ -655,7 +665,9 @@ impl Temporal {
             (Temporal::Instant(a), Temporal::Instant(b)) => a.cmp(b),
             (Temporal::Year(a), Temporal::Year(b)) => a.cmp(b),
             (Temporal::YearMonth(y, m), Temporal::YearMonth(y2, m2)) => (y, m).cmp(&(y2, m2)),
-            (Temporal::Weekday(a), Temporal::Weekday(b)) | (Temporal::Month(a), Temporal::Month(b)) => a.cmp(b),
+            (Temporal::Weekday(a), Temporal::Weekday(b)) | (Temporal::Month(a), Temporal::Month(b)) => {
+                a.cmp(b)
+            }
             (Temporal::Zoned(a, o, _), Temporal::Zoned(b, p, _))
             | (Temporal::Offset(a, o), Temporal::Offset(b, p)) => {
                 (a.nanos() - *o as i128 * 1_000_000_000).cmp(&(b.nanos() - *p as i128 * 1_000_000_000))

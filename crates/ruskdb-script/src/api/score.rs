@@ -128,7 +128,11 @@ pub(crate) fn query(value: &Value, dims: Option<usize>, bytes: bool) -> Result<V
     let numbers = match value {
         Value::List(list) if !list.is_array() => List::with(list, |items| {
             let number = |item: &Value| {
-                if item.is_number() { Ok(item.to_f64() as f32) } else { Err(wrong_class(item, ty::class(types::NUMBER))) }
+                if item.is_number() {
+                    Ok(item.to_f64() as f32)
+                } else {
+                    Err(wrong_class(item, ty::class(types::NUMBER)))
+                }
             };
             items.iter().map(number).collect::<Result<Vec<_>>>()
         })?,
@@ -297,7 +301,9 @@ struct FromPoint(GeoPoint, Decay);
 impl Bound for FromPoint {
     fn call(&self, _: &mut Vm, a: &[Value]) -> Result<f64> {
         let Some(point) = a[0].as_obj::<GeoPoint>() else {
-            return Err(null_pointer("Cannot invoke \"org.elasticsearch.common.geo.GeoPoint.lat()\" because \"docValue\" is null"));
+            return Err(null_pointer(
+                "Cannot invoke \"org.elasticsearch.common.geo.GeoPoint.lat()\" because \"docValue\" is null",
+            ));
         };
         Ok(self.1.at(self.0.arc_distance(*point)))
     }
@@ -305,13 +311,14 @@ impl Bound for FromPoint {
 
 fn geo(a: &[Value], curve: Curve) -> Result<Rc<dyn Bound>> {
     let text = a[0].as_str()?;
-    let origin = match text.strip_prefix("POINT").and_then(|rest| rest.trim().strip_prefix('(')?.strip_suffix(')')) {
-        Some(inner) => {
-            let (lon, lat) = inner.trim().split_once(' ').unwrap_or((inner, ""));
-            GeoPoint::read(&format!("{lat},{lon}"))?
-        }
-        None => GeoPoint::read(text)?,
-    };
+    let origin =
+        match text.strip_prefix("POINT").and_then(|rest| rest.trim().strip_prefix('(')?.strip_suffix(')')) {
+            Some(inner) => {
+                let (lon, lat) = inner.trim().split_once(' ').unwrap_or((inner, ""));
+                GeoPoint::read(&format!("{lat},{lon}"))?
+            }
+            None => GeoPoint::read(text)?,
+        };
     let decay = Decay::new(curve, metres(a[1].as_str()?)?, metres(a[2].as_str()?)?, a[3].to_f64());
     Ok(Rc::new(FromPoint(origin, decay)))
 }
@@ -340,11 +347,17 @@ fn metres(text: &str) -> Result<f64> {
         ("mi", 1609.344),
         ("m", 1.0),
     ];
-    let (number, factor) =
-        UNITS.iter().find_map(|(unit, factor)| Some((text.strip_suffix(unit)?, *factor))).unwrap_or((text, 1.0));
+    let (number, factor) = UNITS
+        .iter()
+        .find_map(|(unit, factor)| Some((text.strip_suffix(unit)?, *factor)))
+        .unwrap_or((text, 1.0));
     let number: f64 = number.trim().parse().map_err(|_| {
         let number = number.trim();
-        let message = if number.is_empty() { "empty String".to_string() } else { format!("For input string: \"{number}\"") };
+        let message = if number.is_empty() {
+            "empty String".to_string()
+        } else {
+            format!("For input string: \"{number}\"")
+        };
         crate::error::number_format(message)
     })?;
     Ok(number * factor)
@@ -355,7 +368,9 @@ struct FromDate(i64, Decay);
 impl Bound for FromDate {
     fn call(&self, _: &mut Vm, a: &[Value]) -> Result<f64> {
         let at = match a[0].as_obj::<Temporal>() {
-            Some(at) => at.instant()?.ok_or_else(|| crate::time::Field::InstantSeconds.unsupported())?.millis()?,
+            Some(at) => {
+                at.instant()?.ok_or_else(|| crate::time::Field::InstantSeconds.unsupported())?.millis()?
+            }
             None => {
                 return Err(null_pointer(
                     "Cannot invoke \"java.time.ZonedDateTime.toInstant()\" because \"docValueDate\" is null",
@@ -377,10 +392,8 @@ fn date(a: &[Value], curve: Curve) -> Result<Rc<dyn Bound>> {
         return Err(throw(types::ES_PARSE, "could not read the current timestamp").because(&cause));
     }
     let origin = crate::docs::default_date(text).map_err(|why| {
-        let cause = illegal_argument(why.clone()).because(&throw(
-            types::DATE_TIME_PARSE,
-            "Failed to parse with all enclosed parsers",
-        ));
+        let cause = illegal_argument(why.clone())
+            .because(&throw(types::DATE_TIME_PARSE, "Failed to parse with all enclosed parsers"));
         throw(types::ES_PARSE, format!("{why}: [{why}]")).because(&cause)
     })?;
     let class = match curve {
@@ -395,15 +408,8 @@ fn date(a: &[Value], curve: Curve) -> Result<Rc<dyn Bound>> {
 
 /// `10d`: a time in milliseconds.
 fn millis(text: &str, class: &str, part: &str) -> Result<f64> {
-    const UNITS: [(&str, f64); 7] = [
-        ("nanos", 1e-6),
-        ("micros", 1e-3),
-        ("ms", 1.0),
-        ("s", 1e3),
-        ("m", 6e4),
-        ("h", 3.6e6),
-        ("d", 8.64e7),
-    ];
+    const UNITS: [(&str, f64); 7] =
+        [("nanos", 1e-6), ("micros", 1e-3), ("ms", 1.0), ("s", 1e3), ("m", 6e4), ("h", 3.6e6), ("d", 8.64e7)];
     let trimmed: Cow<str> = text.trim().to_lowercase().into();
     if let "0" | "-1" = &*trimmed {
         return Ok(if trimmed.len() == 1 { 0.0 } else { -1.0 });
@@ -418,7 +424,8 @@ fn millis(text: &str, class: &str, part: &str) -> Result<f64> {
         Ok(number) => Ok((number as f64 * factor).trunc()),
         Err(_) => {
             let number = number.trim();
-            let why = if number.parse::<f64>().is_ok() { ", fractional time values are not supported" } else { "" };
+            let why =
+                if number.parse::<f64>().is_ok() { ", fractional time values are not supported" } else { "" };
             let cause = crate::error::number_format(format!("For input string: \"{number}\""));
             Err(illegal_argument(format!("failed to parse [{text}]{why}")).because(&cause))
         }

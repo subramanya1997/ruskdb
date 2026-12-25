@@ -124,10 +124,10 @@ impl Compiler<'_> {
 /// A number as another type of number. Constants are converted right away.
 pub(super) fn number(node: Node, to: Base) -> Node {
     let line = node.line;
-    if let Op::Prim(prim) = &node.op {
-        if let Some(prim) = Prim::of(&ops::convert(to, &prim.value())) {
-            return Node { op: Op::Prim(prim), line };
-        }
+    if let Op::Prim(prim) = &node.op
+        && let Some(prim) = Prim::of(&ops::convert(to, &prim.value()))
+    {
+        return Node { op: Op::Prim(prim), line };
     }
     Node { op: Op::Convert(to, Box::new(node)), line }
 }

@@ -71,7 +71,10 @@ pub(crate) fn within(name: &str, value: i64, low: i64, high: i64) -> Result<i64>
     if (low..=high).contains(&value) {
         return Ok(value);
     }
-    Err(date_time(format!("Invalid value for {name} (valid values {low} - {}): {value}", highest(name, high))))
+    Err(date_time(format!(
+        "Invalid value for {name} (valid values {low} - {}): {value}",
+        highest(name, high)
+    )))
 }
 
 /// The upper end of a field, which is not always the same: `28/31`.
@@ -127,12 +130,17 @@ impl Date {
         let day = day + 719_468;
         let era = day.div_euclid(146_097);
         let day_of_era = day.rem_euclid(146_097);
-        let year_of_era = (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+        let year_of_era =
+            (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
         let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
         let shifted = (5 * day_of_year + 2) / 153;
         let month = (shifted + 2) % 12 + 1;
         let year = year_of_era + era * 400 + i64::from(month <= 2);
-        Ok(Date { year: year as i32, month: month as u8, day: (day_of_year - (153 * shifted + 2) / 5 + 1) as u8 })
+        Ok(Date {
+            year: year as i32,
+            month: month as u8,
+            day: (day_of_year - (153 * shifted + 2) / 5 + 1) as u8,
+        })
     }
 
     pub fn from_year_day(year: i64, day: i64) -> Result<Date> {
@@ -310,10 +318,7 @@ impl Instant {
 
     /// Nanoseconds since 1970, as `date_nanos` fields keep them.
     pub fn from_nanos(nanos: i64) -> Instant {
-        Instant {
-            seconds: nanos.div_euclid(1_000_000_000),
-            nanos: nanos.rem_euclid(1_000_000_000) as u32,
-        }
+        Instant { seconds: nanos.div_euclid(1_000_000_000), nanos: nanos.rem_euclid(1_000_000_000) as u32 }
     }
 
     pub fn millis(self) -> Result<i64> {
@@ -347,7 +352,9 @@ mod tests {
 
     #[test]
     fn days_and_dates_go_both_ways() {
-        for day in [-719_529, -719_528, -1, 0, 59, 11_016, 19_782, 2_932_896, 365_241_780_471, -365_243_219_162] {
+        for day in
+            [-719_529, -719_528, -1, 0, 59, 11_016, 19_782, 2_932_896, 365_241_780_471, -365_243_219_162]
+        {
             assert_eq!(Date::from_epoch_day(day).unwrap().epoch_day(), day);
         }
         assert_eq!(Date::from_epoch_day(19_782).unwrap().to_string(), "2024-02-29");

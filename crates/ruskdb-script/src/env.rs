@@ -61,7 +61,7 @@ const COMPILER_STACK: usize = 32 << 20;
 
 /// Compiles a script. This takes a thread for a moment and far longer than
 /// running it, so scripts should be compiled once and kept.
-pub fn compile(source: &str, lang: Lang, context: Context) -> Result<Script, ScriptError> {
+pub fn compile(source: &str, lang: Lang, context: Context) -> Result<Script, Box<ScriptError>> {
     let length = source.encode_utf16().count();
     if length > MAX_SOURCE {
         let reason = format!(
@@ -79,7 +79,9 @@ pub fn compile(source: &str, lang: Lang, context: Context) -> Result<Script, Scr
         return Err(error);
     }
     let translate = || match lang {
-        Lang::Painless => crate::parser::parse(source).and_then(|parsed| crate::compile::compile(&parsed, context)),
+        Lang::Painless => {
+            crate::parser::parse(source).and_then(|parsed| crate::compile::compile(&parsed, context))
+        }
         Lang::Expression => crate::expression::compile(source, context),
     };
     let compiled = std::thread::scope(|scope| {
@@ -103,8 +105,8 @@ fn plain_error(
     reason: &str,
     class: types::ClassId,
     message: Option<String>,
-) -> ScriptError {
-    ScriptError {
+) -> Box<ScriptError> {
+    Box::new(ScriptError {
         kind: "script_exception",
         reason: reason.to_string(),
         script_stack: Vec::new(),
@@ -113,14 +115,14 @@ fn plain_error(
         position: None,
         cause: Cause { kind: exception_name(class.name()), reason: message, cause: None },
         explained: None,
-    }
+    })
 }
 
-fn describe(source: &str, lang: Lang, error: &CompileError) -> ScriptError {
+fn describe(source: &str, lang: Lang, error: &CompileError) -> Box<ScriptError> {
     let mut described = plain_error(source, lang, "compile error", error.class, error.message.clone());
-    described.cause.cause = error
-        .inner
-        .map(|kind| Box::new(Cause { kind: kind.to_string(), reason: error.inner_message.clone(), cause: None }));
+    described.cause.cause = error.inner.map(|kind| {
+        Box::new(Cause { kind: kind.to_string(), reason: error.inner_message.clone(), cause: None })
+    });
     if let Some(pos) = error.pos {
         if lang == Lang::Expression {
             described.script_stack = vec![source.to_string(), pointer(pos as usize)];
@@ -253,7 +255,8 @@ impl<'h> Env<'h> {
             _ => Map::new(MapKind::Hash),
         };
         let constants = program.params.iter().map(|name| map.get_str(name).unwrap_or_default()).collect();
-        let globals = Globals { constants, params: Value::Map(map), doc: Value::obj(Lookup), ..Globals::default() };
+        let globals =
+            Globals { constants, params: Value::Map(map), doc: Value::obj(Lookup), ..Globals::default() };
         let vm = Vm::new(program.clone(), globals);
         Env { vm, limits: Limits::default(), owner, baseline, state: None, script }
     }
@@ -300,21 +303,27 @@ impl<'h> Env<'h> {
     }
 
     /// `ctx`, from the text of a JSON object.
-    pub fn set_ctx(&mut self, ctx: &str) -> Result<(), ScriptError> {
+    pub fn set_ctx(&mut self, ctx: &str) -> Result<(), Box<ScriptError>> {
         let _owned = cycles::own(self.owner);
         let kind = match self.script.context() {
             Context::ProcessorConditional => MapKind::Frozen,
             _ => MapKind::Linked,
         };
         let ctx = json::read(ctx, kind).map_err(|why| {
-            plain_error(self.script.source(), self.script.lang(), "runtime error", types::ILLEGAL_ARGUMENT, Some(why))
+            plain_error(
+                self.script.source(),
+                self.script.lang(),
+                "runtime error",
+                types::ILLEGAL_ARGUMENT,
+                Some(why),
+            )
         })?;
         self.vm.globals.subject = crate::ctx::prepare(self.script.context(), ctx);
         Ok(())
     }
 
     /// What the script made of `ctx`, as the text of a JSON object.
-    pub fn ctx(&mut self) -> Result<String, ScriptError> {
+    pub fn ctx(&mut self) -> Result<String, Box<ScriptError>> {
         self.guarded(|vm| json::write(&vm.globals.subject.clone()))
     }
 
@@ -383,7 +392,13 @@ impl<'h> Env<'h> {
 
     /// `token` of an analysis predicate.
     pub fn set_token(&mut self, token: &Token) {
-        let ints = [token.position, token.position_increment, token.position_length, token.start_offset, token.end_offset];
+        let ints = [
+            token.position,
+            token.position_increment,
+            token.position_length,
+            token.start_offset,
+            token.end_offset,
+        ];
         let mut values = vec![Value::str(token.term), Value::str(token.kind), Value::Bool(token.keyword)];
         values.extend(ints.map(Value::Int));
         self.vm.globals.subject = Record::value(types::TOKEN, values);
@@ -400,7 +415,7 @@ impl<'h> Env<'h> {
     /// Looks up the names of an expression, whose errors Elasticsearch
     /// reports before it reads a document. For other scripts there is nothing
     /// to do. Call this after `bind`.
-    pub fn link(&mut self) -> Result<(), ScriptError> {
+    pub fn link(&mut self) -> Result<(), Box<ScriptError>> {
         self.guarded(|vm| {
             let program = vm.program.clone();
             program.formula.as_ref().map_or(Ok(()), |formula| formula.link(vm))
@@ -408,17 +423,17 @@ impl<'h> Env<'h> {
     }
 
     /// Runs the script for a number, as for scores and sorting.
-    pub fn run_double(&mut self) -> Result<f64, ScriptError> {
+    pub fn run_double(&mut self) -> Result<f64, Box<ScriptError>> {
         self.guarded(|vm| vm.main().map(|v| v.to_f64()))
     }
 
     /// Runs the script for a yes or no.
-    pub fn run_bool(&mut self) -> Result<bool, ScriptError> {
+    pub fn run_bool(&mut self) -> Result<bool, Box<ScriptError>> {
         self.guarded(|vm| vm.main().map(|v| v.truth()))
     }
 
     /// Runs the script for its result as JSON.
-    pub fn run(&mut self) -> Result<Json, ScriptError> {
+    pub fn run(&mut self) -> Result<Json, Box<ScriptError>> {
         self.guarded(|vm| {
             let result = vm.main()?;
             json::to_json(&result)
@@ -426,7 +441,7 @@ impl<'h> Env<'h> {
     }
 
     /// Runs the script for its result as text, as `Objects.toString` gives it.
-    pub fn run_text(&mut self) -> Result<Option<String>, ScriptError> {
+    pub fn run_text(&mut self) -> Result<Option<String>, Box<ScriptError>> {
         self.guarded(|vm| match vm.main()? {
             Value::Null => Ok(None),
             result => result.to_text().map(Some),
@@ -435,17 +450,23 @@ impl<'h> Env<'h> {
 
     /// Runs the script of a runtime field and collects what it emits. Numbers
     /// and strings are in the order they came in, not yet sorted.
-    pub fn run_field(&mut self, out: &mut Values) -> Result<(), ScriptError> {
+    pub fn run_field(&mut self, out: &mut Values) -> Result<(), Box<ScriptError>> {
         out.clear();
+        let context = self.script.context();
         self.guarded(|vm| {
             vm.main()?;
-            std::mem::take(&mut vm.globals.emitted).iter().for_each(|value| crate::api::doc::collect(value, out));
+            std::mem::take(&mut vm.globals.emitted)
+                .iter()
+                .for_each(|value| crate::api::doc::collect(value, out));
+            if context == Context::BooleanField {
+                out.sort_longs();
+            }
             Ok(())
         })
     }
 
     /// Runs the script of a composite runtime field: each name with its values.
-    pub fn run_composite(&mut self) -> Result<Vec<(String, Vec<Json>)>, ScriptError> {
+    pub fn run_composite(&mut self) -> Result<Vec<(String, Vec<Json>)>, Box<ScriptError>> {
         self.guarded(|vm| {
             vm.main()?;
             crate::api::doc::composite(std::mem::take(&mut vm.globals.emitted))
@@ -454,7 +475,7 @@ impl<'h> Env<'h> {
 
     /// Runs something within the limits, and turns what goes wrong into the
     /// error callers see.
-    fn guarded<T>(&mut self, run: impl FnOnce(&mut Vm<'h>) -> Ran<T>) -> Result<T, ScriptError> {
+    fn guarded<T>(&mut self, run: impl FnOnce(&mut Vm<'h>) -> Ran<T>) -> Result<T, Box<ScriptError>> {
         let _owned = cycles::own(self.owner);
         let since = cycles::tracked();
         let _limits = meter::enter(&self.limits, self.baseline);
@@ -473,7 +494,7 @@ impl<'h> Env<'h> {
     }
 
     #[cold]
-    fn explain(&self, thrown: &Exception) -> ScriptError {
+    fn explain(&self, thrown: &Exception) -> Box<ScriptError> {
         let program = &self.script.inner.program;
         let (source, lang) = (self.script.source(), self.script.lang());
         let mut error = plain_error(source, lang, "runtime error", thrown.class, None);

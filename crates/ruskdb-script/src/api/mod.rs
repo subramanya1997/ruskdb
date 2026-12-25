@@ -7,7 +7,7 @@ use std::sync::LazyLock;
 use crate::error::Result;
 use crate::time::Temporal;
 use crate::time::format::for_json;
-use crate::types::{self, Base, ClassId, EXCEPTION, LIST, OBJECT, Ty, ty};
+use crate::types::{self, Base, ClassId, EXCEPTION, OBJECT, Ty, ty};
 use crate::value::Value;
 use crate::vm::Vm;
 use crate::walk::Walk;
@@ -51,7 +51,10 @@ pub(crate) enum Code {
     F2(fn(f64, f64) -> f64),
     /// A function made ready with its first arguments, of which there are
     /// `fixed`, when it is called for the first time.
-    Bound { fixed: usize, make: Make },
+    Bound {
+        fixed: usize,
+        make: Make,
+    },
 }
 
 /// What a `Code::Bound` function became once its first arguments were known.
@@ -333,26 +336,6 @@ pub(crate) fn is_interface(ty: Ty) -> bool {
     matches!(ty.base, Base::Class(id) if ty.dims == 0 && single_method(id).is_some())
 }
 
-/// Every method there is, for the test that compares them with Elasticsearch.
-#[cfg(test)]
-pub(crate) fn listing() -> Vec<String> {
-    let mut lines = Vec::new();
-    for id in ClassId::all() {
-        let class = class(id);
-        let own = class.methods.values().chain(class.statics.values()).filter(|m| m.class == id);
-        for m in own {
-            let params: Vec<String> = m.params.iter().map(Ty::to_string).collect();
-            let kind = if m.is_static { "static " } else { "" };
-            lines.push(format!("{}\t{kind}{} {}({})", id.name(), m.returns, m.name, params.join(",")));
-        }
-        for (name, constant) in &class.constants {
-            lines.push(format!("{}\tconstant {} {name}", id.name(), constant.ty));
-        }
-    }
-    lines.sort();
-    lines
-}
-
 /// Goes over what an object is made of, if `for` can.
 pub(crate) fn parts(vm: &mut Vm, of: &Value) -> Result<Option<Walk>> {
     if let Some(walk) = map::walk_view(of) {
@@ -375,11 +358,6 @@ pub(crate) fn text_for_json(value: &Value) -> Option<String> {
     let known = [types::ENUM, types::DURATION, types::PERIOD, types::LOCALE, types::IP_ADDRESS];
     let class = value.class()?;
     known.iter().any(|known| class.is_a(*known)).then(|| value.to_text().ok())?
-}
-
-/// Whether a value is a list as far as shortcuts such as `list.0` go.
-pub(crate) fn is_list(value: &Value) -> bool {
-    value.class().is_some_and(|c| c.is_a(LIST))
 }
 
 pub(crate) fn is_exception(id: ClassId) -> bool {

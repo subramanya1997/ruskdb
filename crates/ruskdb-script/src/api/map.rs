@@ -351,7 +351,8 @@ fn install_additions(b: &mut Builder) {
         .method("Map findAll(BiPredicate)", |vm, a| {
             // A sorted map stays one, and every other becomes a `HashMap`.
             let from = map_of(&a[0])?;
-            let found = if from.is_tree() { Map::sorted(false, Value::Null) } else { Map::new(MapKind::Hash) };
+            let found =
+                if from.is_tree() { Map::sorted(false, Value::Null) } else { Map::new(MapKind::Hash) };
             for (key, value) in entries(vm, &a[0])? {
                 if vm.call_bool(&a[1], &[key.clone(), value.clone()])? {
                     insert(vm, &found, key, value)?;
@@ -425,12 +426,14 @@ fn first(on: &Value) -> Result<Option<(Value, Value)>> {
     Ok(map_of(on)?.at(0))
 }
 
-fn last(on: &Value) -> Result<Option<(Value, Value)>> {
+type Pair = Option<(Value, Value)>;
+
+fn last(on: &Value) -> Result<Pair> {
     let map = map_of(on)?;
     Ok(map.len().checked_sub(1).and_then(|at| map.at(at)))
 }
 
-fn poll(on: &Value, end: fn(&Value) -> Result<Option<(Value, Value)>>, slot: fn(usize) -> usize) -> Result<Option<(Value, Value)>> {
+fn poll(on: &Value, end: fn(&Value) -> Result<Pair>, slot: fn(usize) -> usize) -> Result<Pair> {
     let found = end(on)?;
     if found.is_some() {
         let map = map_of(on)?;
@@ -474,10 +477,10 @@ fn between(vm: &mut Vm, on: &Value, from: Option<(&Value, bool)>, to: Option<(&V
         },
         None => map.len(),
     };
-    if let (Some((from, _)), Some((to, _))) = (from, to) {
-        if order(vm, &comparator, from, to)?.is_gt() {
-            return Err(illegal_argument("fromKey > toKey"));
-        }
+    if let (Some((from, _)), Some((to, _))) = (from, to)
+        && order(vm, &comparator, from, to)?.is_gt()
+    {
+        return Err(illegal_argument("fromKey > toKey"));
     }
     let part = Map::sorted(map.set, comparator);
     for (slot, at) in (begin..end).enumerate() {
@@ -524,7 +527,8 @@ fn install_sorted_map(b: &mut Builder) {
         .method("Map.Entry lastEntry()", |_, a| Ok(entry(last(&a[0])?)))
         .method("Map.Entry lowerEntry(def)", |vm, a| Ok(entry(near(vm, &a[0], &a[1], Near::Lower)?)))
         .method("NavigableSet navigableKeySet()", |_, a| {
-            let set = Map::sorted(true, map_of(&a[0])?.comparator.as_ref().map_or(Value::Null, |c| c.0.clone()));
+            let set =
+                Map::sorted(true, map_of(&a[0])?.comparator.as_ref().map_or(Value::Null, |c| c.0.clone()));
             for (slot, (key, _)) in map_of(&a[0])?.entries().enumerate() {
                 set.insert_slot(slot, key, Value::Null);
             }
@@ -592,7 +596,9 @@ fn entry_at(on: &Value) -> Result<&Entry> {
 fn install_entry(b: &mut Builder) {
     b.class(types::MAP_ENTRY)
         .fixed("Comparator comparingByKey()", |_, _| Ok(functions::by_method("getKey", Value::Null)))
-        .fixed("Comparator comparingByKey(Comparator)", |_, a| Ok(functions::by_method("getKey", a[0].clone())))
+        .fixed("Comparator comparingByKey(Comparator)", |_, a| {
+            Ok(functions::by_method("getKey", a[0].clone()))
+        })
         .fixed("Comparator comparingByValue()", |_, _| Ok(functions::by_method("getValue", Value::Null)))
         .fixed("Comparator comparingByValue(Comparator)", |_, a| {
             Ok(functions::by_method("getValue", a[0].clone()))

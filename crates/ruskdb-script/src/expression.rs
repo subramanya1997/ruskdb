@@ -53,7 +53,11 @@ pub(crate) enum Read {
     /// `doc['date'].date.year` and `doc['date'].getYear()`
     Date(Part, &'static str),
     /// A member there is not: its name, and whether it was called.
-    Unknown { name: String, called: bool, of_date: bool },
+    Unknown {
+        name: String,
+        called: bool,
+        of_date: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -97,7 +101,9 @@ fn flag(v: bool) -> f64 {
 
 /// Operators with two sides, the loosest first. In a level, longer ones come
 /// before those they begin with.
-const LEVELS: [&[(&str, Two)]; 8] = [
+type Level = &'static [(&'static str, Two)];
+
+const LEVELS: [Level; 8] = [
     &[("|", |a, b| bits(a, b, |a, b| a | b))],
     &[("^", |a, b| bits(a, b, |a, b| a ^ b))],
     &[("&", |a, b| bits(a, b, |a, b| a & b))],
@@ -117,7 +123,9 @@ const LEVELS: [&[(&str, Two)]; 8] = [
     &[("*", |a, b| a * b), ("/", |a, b| a / b), ("%", |a, b| a % b)],
 ];
 
-const F1: [(&str, fn(f64) -> f64); 19] = [
+type One = fn(f64) -> f64;
+
+const F1: [(&str, One); 19] = [
     ("abs", f64::abs),
     ("acos", f64::acos),
     ("acosh", f64::acosh),
@@ -239,7 +247,9 @@ impl Formula {
             Formula::Number(_) | Formula::Score | Formula::Value => Ok(()),
             Formula::Named(name) => name.value(vm).map(|_| ()),
             Formula::F1(_, of) => of.link(vm),
-            Formula::F2(_, of) | Formula::And(of) | Formula::Or(of) => of.iter().try_for_each(|one| one.link(vm)),
+            Formula::F2(_, of) | Formula::And(of) | Formula::Or(of) => {
+                of.iter().try_for_each(|one| one.link(vm))
+            }
             Formula::Choice(of) => of.iter().try_for_each(|one| one.link(vm)),
             Formula::Haversin(of) => of.iter().try_for_each(|one| one.link(vm)),
         }
@@ -273,7 +283,8 @@ impl Named {
                 }
             }
             What::Unknown(name) if name == "doc" => {
-                parse("Variable 'doc' must be used with a specific field like: doc['myfield']".to_string()).at(3)
+                parse("Variable 'doc' must be used with a specific field like: doc['myfield']".to_string())
+                    .at(3)
             }
             What::Unknown(name) => parse(format!("Unknown variable [{name}]")),
             What::Mistake(why) => illegal_argument(why.replace("{}", &self.text)),
@@ -301,7 +312,9 @@ enum Family {
 fn family(field: &DocField) -> Result<Family> {
     let name = &field.name;
     match field.kind {
-        None => Err(throw(types::PARSE_EXCEPTION, format!("Field [{name}] does not exist in mappings")).at(5)),
+        None => {
+            Err(throw(types::PARSE_EXCEPTION, format!("Field [{name}] does not exist in mappings")).at(5))
+        }
         Some(FieldKind::Date | FieldKind::DateNanos) => Ok(Family::Date),
         Some(FieldKind::GeoPoint) => Ok(Family::Geo),
         Some(
@@ -330,10 +343,12 @@ impl Read {
                     _ => return Err(self.missing(family, field)),
                 }
             }
-            Read::Date(part, _) if family == Family::Date => match field.with_numbers(|numbers| numbers.first()) {
-                Some(millis) => part.of(millis as i64)?,
-                None => 0.0,
-            },
+            Read::Date(part, _) if family == Family::Date => {
+                match field.with_numbers(|numbers| numbers.first()) {
+                    Some(millis) => part.of(millis as i64)?,
+                    None => 0.0,
+                }
+            }
             _ => return Err(self.missing(family, field)),
         })
     }
@@ -624,9 +639,8 @@ impl<'a> Reader<'a> {
         let rest = self.rest();
         // `&` is not the beginning of `&&`, nor `<` that of `<<`.
         let other = ["&&", "||", "<<", ">>"].iter().find(|two| rest.starts_with(**two));
-        let found = of.iter().find(|(token, _)| {
-            rest.starts_with(token) && (token.len() > 1 || other.is_none())
-        });
+        let found =
+            of.iter().find(|(token, _)| rest.starts_with(token) && (token.len() > 1 || other.is_none()));
         let (token, run) = found?;
         self.at += token.len();
         Some(*run)
@@ -707,7 +721,8 @@ impl<'a> Reader<'a> {
 
     fn word_at(&self, ahead: usize) -> Option<&'a str> {
         let rest = &self.rest()[ahead..];
-        let end = rest.find(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '$').unwrap_or(rest.len());
+        let end =
+            rest.find(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '$').unwrap_or(rest.len());
         let word = &rest[..end];
         (!word.is_empty() && !word.starts_with(|c: char| c.is_ascii_digit())).then_some(word)
     }
@@ -783,9 +798,10 @@ impl<'a> Reader<'a> {
             (true, Some(a), None, ..) => {
                 F1.iter().find(|(known, _)| *known == name).map(|(_, run)| Formula::F1(*run, Box::new(a)))
             }
-            (true, Some(a), Some(b), None, _) => {
-                F2.iter().find(|(known, _)| *known == name).map(|(_, run)| Formula::F2(*run, Box::new([a, b])))
-            }
+            (true, Some(a), Some(b), None, _) => F2
+                .iter()
+                .find(|(known, _)| *known == name)
+                .map(|(_, run)| Formula::F2(*run, Box::new([a, b]))),
             (true, Some(a), Some(b), Some(c), Some(d)) => Some(Formula::Haversin(Box::new([a, b, c, d]))),
             _ => None,
         };

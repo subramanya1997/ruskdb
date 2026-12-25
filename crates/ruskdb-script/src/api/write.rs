@@ -81,10 +81,9 @@ impl WriteField {
     }
 
     fn path(&self) -> Result<String> {
-        self.path
-            .borrow()
-            .clone()
-            .ok_or_else(|| null_pointer("Cannot invoke \"String.indexOf(int)\" because \"this.path\" is null"))
+        self.path.borrow().clone().ok_or_else(|| {
+            null_pointer("Cannot invoke \"String.indexOf(int)\" because \"this.path\" is null")
+        })
     }
 
     /// The map that holds the value and its key there. Keys with dots in them
@@ -199,7 +198,7 @@ impl WriteField {
 
     fn has(&self, vm: &mut Vm, test: &Value) -> Result {
         let mut walk = self.walk(vm)?;
-        while let Some(value) = walk.next(vm)? {
+        while let Some(value) = walk.next()? {
             if vm.call_bool(test, &[value])? {
                 return Ok(Value::Bool(true));
             }
@@ -281,7 +280,10 @@ pub(super) fn install(b: &mut Builder) {
     }
     b.class(types::WRITE_FIELD)
         .method("WriteField move(def)", chained!(|vm, field, a| field.relocate(vm, "move", &a[1], false)))
-        .method("WriteField overwrite(def)", chained!(|vm, field, a| field.relocate(vm, "overwrite", &a[1], true)))
+        .method(
+            "WriteField overwrite(def)",
+            chained!(|vm, field, a| field.relocate(vm, "overwrite", &a[1], true)),
+        )
         .method("void remove()", |vm, a| own(&a[0])?.remove(vm).map(|_| Value::Null))
         .method("WriteField set(def)", chained!(|vm, field, a| field.set(vm, a[1].clone())))
         .method("WriteField append(def)", chained!(append))
@@ -312,7 +314,7 @@ fn transform(vm: &mut Vm, field: &WriteField, a: &[Value]) -> Result<()> {
         None => Ok(()),
         Some(Value::List(list)) => {
             list.may_change()?;
-            for (at, item) in list.to_vec().into_iter().enumerate() {
+            for (at, item) in list.to_vec().enumerate() {
                 let new = vm.call(&a[1], &[item])?;
                 list.set(at, new);
             }
@@ -347,7 +349,9 @@ fn deduplicate(vm: &mut Vm, field: &WriteField, _: &[Value]) -> Result<()> {
 fn remove_if(vm: &mut Vm, field: &WriteField, a: &[Value]) -> Result<()> {
     match field.value(vm)? {
         None => {}
-        Some(Value::List(list)) => filter(vm, &list, |vm, item| Ok(!vm.call_bool(&a[1], &[item.clone()])?))?,
+        Some(Value::List(list)) => {
+            filter(vm, &list, |vm, item| Ok(!vm.call_bool(&a[1], std::slice::from_ref(item))?))?
+        }
         Some(one) => {
             if vm.call_bool(&a[1], &[one])? {
                 field.remove(vm)?;
@@ -367,7 +371,10 @@ fn remove_at(vm: &mut Vm, field: &WriteField, a: &[Value]) -> Result<()> {
             }
             Ok(_) => {}
             Err(_) => {
-                return Err(index_out_of_bounds(format!("Index {at} out of bounds for length {}", list.len())));
+                return Err(index_out_of_bounds(format!(
+                    "Index {at} out of bounds for length {}",
+                    list.len()
+                )));
             }
         },
         Some(_) if at == 0 => _ = field.remove(vm)?,
@@ -532,7 +539,9 @@ fn install_metadata(b: &mut Builder) {
     with_operation(common(b.class(types::BY_QUERY_METADATA)));
     with_setters(with_operation(common(b.class(types::REINDEX_METADATA))))
         .method("boolean isVersionInternal()", |_, a| Ok(Value::Bool(part(&a[0], "_version")?.is_null())))
-        .method("void setVersionToInternal()", |vm, a| set_part(vm, &[a[0].clone(), Value::Null], "_version"));
+        .method("void setVersionToInternal()", |vm, a| {
+            set_part(vm, &[a[0].clone(), Value::Null], "_version")
+        });
     with_time(with_setters(common(b.class(types::INGEST_METADATA))))
         .method("String getVersionType()", |_, a| part(&a[0], "_version_type"))
         .method("void setVersionType(String)", |vm, a| set_part(vm, a, "_version_type"));

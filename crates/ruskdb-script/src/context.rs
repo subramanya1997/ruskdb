@@ -185,11 +185,17 @@ impl Context {
     pub(crate) fn returns(self) -> Ty {
         use Context::*;
         match self {
-            Score | NumberSort | MovingFunction | ScriptHeuristic | Similarity | SimilarityWeight => ty::DOUBLE,
-            Filter | AggregationSelector | ProcessorConditional | Analysis | Interval | WatcherCondition => ty::BOOL,
+            Score | NumberSort | MovingFunction | ScriptHeuristic | Similarity | SimilarityWeight => {
+                ty::DOUBLE
+            }
+            Filter | AggregationSelector | ProcessorConditional | Analysis | Interval | WatcherCondition => {
+                ty::BOOL
+            }
             StringSort => ty::STRING,
             BucketAggregation | TermsSet => ty::class(types::NUMBER),
-            Field | BytesRefSort | Aggs | AggsCombine | AggsReduce | WatcherTransform | PainlessTest => ty::OBJECT,
+            Field | BytesRefSort | Aggs | AggsCombine | AggsReduce | WatcherTransform | PainlessTest => {
+                ty::OBJECT
+            }
             _ => ty::VOID,
         }
     }
@@ -199,7 +205,12 @@ impl Context {
         match self {
             Score => {
                 const {
-                    &[PARAMS, DOC, SCORE, variable("_termStats", Global::TermStats, ty::class(types::TERM_STATS))]
+                    &[
+                        PARAMS,
+                        DOC,
+                        SCORE,
+                        variable("_termStats", Global::TermStats, ty::class(types::TERM_STATS)),
+                    ]
                 }
             }
             NumberSort | StringSort | BytesRefSort => const { &[PARAMS, DOC, SCORE] },

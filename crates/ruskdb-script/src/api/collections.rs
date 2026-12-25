@@ -173,7 +173,7 @@ fn remove(vm: &mut Vm, on: &Value, item: &Value) -> Result<bool> {
             Some(View { map, part: Part::Key }) => map::take_out(vm, map, item).map(|old| old.is_some()),
             Some(view) => {
                 let at = position(&view.items(), item);
-                let key = at.and_then(|at| view.map.entries().into_iter().nth(at));
+                let key = at.and_then(|at| view.map.entries().nth(at));
                 match key {
                     Some((key, _)) => map::take_out(vm, &view.map, &key).map(|_| true),
                     None => Ok(false),

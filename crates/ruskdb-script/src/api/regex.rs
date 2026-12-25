@@ -8,7 +8,7 @@ use super::string::chars;
 use super::{Builder, stream};
 use crate::error::{Result, illegal_argument, illegal_state, index_out_of_bounds, null_pointer, throw_bare};
 use crate::function::Lambda;
-use crate::meter::{self, Charged};
+use crate::meter::{self};
 use crate::ops::wrong_class;
 use crate::regexes::{Pattern, PatternObject};
 use crate::text::Out;
@@ -54,7 +54,11 @@ impl Object for Matcher {
 
     fn show(&self, out: &mut Out) -> Result<()> {
         let state = self.state.borrow();
-        let last = state.found.as_ref().and_then(|groups| groups[0]).map_or("", |(from, to)| &self.text.as_str()[from..to]);
+        let last = state
+            .found
+            .as_ref()
+            .and_then(|groups| groups[0])
+            .map_or("", |(from, to)| &self.text.as_str()[from..to]);
         out.push(&format!(
             "java.util.regex.Matcher[pattern={} region={},{} lastmatch={last}]",
             state.pattern.source,
@@ -106,7 +110,7 @@ impl Matcher {
         // The first match is one at the start, if there is any.
         let found = self.find();
         let mut state = self.state.borrow_mut();
-        if !state.found.as_ref().and_then(|groups| groups[0]).is_some_and(|(from, _)| from == start) {
+        if state.found.as_ref().and_then(|groups| groups[0]).is_none_or(|(from, _)| from != start) {
             state.found = None;
             state.next = start;
             return false;

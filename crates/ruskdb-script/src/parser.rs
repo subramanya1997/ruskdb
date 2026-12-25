@@ -132,9 +132,18 @@ impl<'a> Parser<'a> {
         } else if ends {
             ("unexpected end of script.".to_string(), Some("no_viable_alt_exception"))
         } else {
-            (format!("invalid sequence of tokens near ['{}'].", self.text(0)), Some("no_viable_alt_exception"))
+            (
+                format!("invalid sequence of tokens near ['{}'].", self.text(0)),
+                Some("no_viable_alt_exception"),
+            )
         };
-        Err(Box::new(CompileError { class: ILLEGAL_ARGUMENT, message: Some(message), pos: Some(self.pos()), inner, inner_message: None }))
+        Err(Box::new(CompileError {
+            class: ILLEGAL_ARGUMENT,
+            message: Some(message),
+            pos: Some(self.pos()),
+            inner,
+            inner_message: None,
+        }))
     }
 
     /// The same for a token further on.
@@ -164,7 +173,13 @@ impl<'a> Parser<'a> {
 
     fn too_deep<T>(&self) -> Compiled<T> {
         let pos = Some(self.pos());
-        Err(Box::new(CompileError { class: STACK_OVERFLOW, message: None, pos, inner: None, inner_message: None }))
+        Err(Box::new(CompileError {
+            class: STACK_OVERFLOW,
+            message: None,
+            pos,
+            inner: None,
+            inner_message: None,
+        }))
     }
 
     fn nested<T>(&mut self, read: impl FnOnce(&mut Self) -> Compiled<T>) -> Compiled<T> {
@@ -289,7 +304,8 @@ impl<'a> Parser<'a> {
                     Tok::Eof => return self.unexpected(""),
                     _ => {}
                 }
-                let stmt = if self.starts_block() { self.statement()? } else { self.open(Self::simple_in_block)? };
+                let stmt =
+                    if self.starts_block() { self.statement()? } else { self.open(Self::simple_in_block)? };
                 list.push(stmt);
                 continue;
             }
@@ -299,7 +315,9 @@ impl<'a> Parser<'a> {
             if !self.starts_statement() {
                 return self.unexpected(if list.is_empty() { "" } else { "<EOF>" });
             }
-            if let (true, Some(at)) = (list.is_empty(), self.stray_token(|p, at| p.is_at(at, "(") || *p.kind(at) == Tok::Eof)) {
+            if let (true, Some(at)) =
+                (list.is_empty(), self.stray_token(|p, at| p.is_at(at, "(") || *p.kind(at) == Tok::Eof))
+            {
                 return self.stray(at);
             }
             let stmt = self.statement()?;
@@ -326,7 +344,8 @@ impl<'a> Parser<'a> {
         self.starts_block()
             || self.starts_expression()
             || self.type_len(0).is_some()
-            || (*self.kind(0) == Tok::Word && matches!(self.text(0), "return" | "throw" | "break" | "continue"))
+            || (*self.kind(0) == Tok::Word
+                && matches!(self.text(0), "return" | "throw" | "break" | "continue"))
     }
 
     fn starts_expression(&self) -> bool {
@@ -352,9 +371,7 @@ impl<'a> Parser<'a> {
         }
         let fits = match self.kind(len) {
             Tok::Word => self.text(len) == "instanceof",
-            Tok::Punct(p) => {
-                !matches!(*p, "{" | "}" | ")" | "]" | ":" | "," | "->" | "::" | "!" | "~" | "$")
-            }
+            Tok::Punct(p) => !matches!(*p, "{" | "}" | ")" | "]" | ":" | "," | "->" | "::" | "!" | "~" | "$"),
             Tok::Eof => other(self, len),
             _ => false,
         };
@@ -686,7 +703,8 @@ impl<'a> Parser<'a> {
         // The smallest numbers can only be written with their sign.
         if op == UnaryOp::Minus && matches!(self.kind(0), Tok::Int { .. } | Tok::Decimal) {
             let mut value = self.nested(Self::postfix)?;
-            if let ExprKind::Int { negative, .. } | ExprKind::Decimal { negative, .. } = &mut value.expr.kind {
+            if let ExprKind::Int { negative, .. } | ExprKind::Decimal { negative, .. } = &mut value.expr.kind
+            {
                 *negative = true;
                 return Ok(value);
             }
@@ -765,7 +783,8 @@ impl<'a> Parser<'a> {
                     let index = self.assignment()?;
                     self.expect("]")?;
                     let below = value.height.max(index.height);
-                    value = self.build(ExprKind::Index(Box::new(value.expr), Box::new(index.expr)), pos, below)?;
+                    value =
+                        self.build(ExprKind::Index(Box::new(value.expr), Box::new(index.expr)), pos, below)?;
                 }
                 Tok::Punct("++" | "--") => {
                     let by = if self.is("++") { 1 } else { -1 };
@@ -938,19 +957,19 @@ impl<'a> Parser<'a> {
         if this && !self.is_at(1, "::") {
             return self.stray(1);
         }
-        if let Some(len) = if this { Some(1) } else { self.type_len(0) } {
-            if self.is_at(len, "::") {
-                let on = match this {
-                    true => {
-                        self.advance();
-                        TypeName { name: "this".into(), dims: 0, pos }
-                    }
-                    false => self.type_name()?,
-                };
-                self.advance();
-                let name = if self.take_word("new") { "new".to_string() } else { self.name()? };
-                return self.build(ExprKind::FuncRef { on, name }, pos, 0);
-            }
+        if let Some(len) = if this { Some(1) } else { self.type_len(0) }
+            && self.is_at(len, "::")
+        {
+            let on = match this {
+                true => {
+                    self.advance();
+                    TypeName { name: "this".into(), dims: 0, pos }
+                }
+                false => self.type_name()?,
+            };
+            self.advance();
+            let name = if self.take_word("new") { "new".to_string() } else { self.name()? };
+            return self.build(ExprKind::FuncRef { on, name }, pos, 0);
         }
         self.assignment()
     }
@@ -988,7 +1007,8 @@ impl<'a> Parser<'a> {
         }
         self.expect("->")?;
         // Its height is that of everything inside, statements included.
-        let (tallest, deepest) = (std::mem::take(&mut self.tallest), std::mem::replace(&mut self.deepest, self.level));
+        let (tallest, deepest) =
+            (std::mem::take(&mut self.tallest), std::mem::replace(&mut self.deepest, self.level));
         let expression = !self.is("{");
         let body = if expression {
             let at = self.pos();

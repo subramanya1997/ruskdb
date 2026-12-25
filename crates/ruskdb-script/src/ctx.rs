@@ -169,6 +169,10 @@ pub(crate) fn frozen() -> Thrown {
 pub(crate) fn check_operation(op: &Value) -> Result<()> {
     match op.as_str() {
         Ok(op) if OPERATIONS.contains(&op) => Ok(()),
-        _ => Err(illegal_argument(format!("op must be one of [{}], not [{}]", OPERATIONS.join(", "), shown(op)))),
+        _ => Err(illegal_argument(format!(
+            "op must be one of [{}], not [{}]",
+            OPERATIONS.join(", "),
+            shown(op)
+        ))),
     }
 }

@@ -24,7 +24,6 @@ impl std::fmt::Debug for Pattern {
 }
 
 // The values Java gives its flags.
-pub(crate) const UNIX_LINES: i32 = 1;
 pub(crate) const CASE_INSENSITIVE: i32 = 2;
 pub(crate) const COMMENTS: i32 = 4;
 pub(crate) const MULTILINE: i32 = 8;
@@ -102,7 +101,9 @@ fn translate(source: &str) -> Result<String, String> {
     while let Some(c) = chars.next() {
         match c {
             '\\' => {
-                let Some(escaped) = chars.next() else { return Err("a pattern ends in a backslash".to_string()) };
+                let Some(escaped) = chars.next() else {
+                    return Err("a pattern ends in a backslash".to_string());
+                };
                 match escaped {
                     'Q' => quote(&mut chars, &mut out),
                     'd' if in_class > 0 => out.push_str("0-9"),

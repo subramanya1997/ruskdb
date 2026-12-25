@@ -65,9 +65,35 @@ const ZONES: &[(&str, &str, &str, &str)] = &[
 
 /// European zones that are not on Central European Time.
 const NOT_CENTRAL: &[&str] = &[
-    "London", "Dublin", "Lisbon", "Athens", "Helsinki", "Kiev", "Kyiv", "Riga", "Sofia", "Tallinn", "Vilnius",
-    "Bucharest", "Chisinau", "Moscow", "Istanbul", "Minsk", "Samara", "Volgograd", "Saratov", "Kirov", "Ulyanovsk",
-    "Astrakhan", "Simferopol", "Mariehamn", "Guernsey", "Jersey", "Isle_of_Man", "Kaliningrad", "Uzhgorod",
+    "London",
+    "Dublin",
+    "Lisbon",
+    "Athens",
+    "Helsinki",
+    "Kiev",
+    "Kyiv",
+    "Riga",
+    "Sofia",
+    "Tallinn",
+    "Vilnius",
+    "Bucharest",
+    "Chisinau",
+    "Moscow",
+    "Istanbul",
+    "Minsk",
+    "Samara",
+    "Volgograd",
+    "Saratov",
+    "Kirov",
+    "Ulyanovsk",
+    "Astrakhan",
+    "Simferopol",
+    "Mariehamn",
+    "Guernsey",
+    "Jersey",
+    "Isle_of_Man",
+    "Kaliningrad",
+    "Uzhgorod",
 ];
 
 /// The long name of a zone. `daylight` is unset for a name that holds always.

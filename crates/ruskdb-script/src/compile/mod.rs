@@ -133,7 +133,8 @@ impl<'a> Compiler<'a> {
                 }
             };
             let returns = known(&function.returns, "return")?;
-            let params = function.params.iter().map(|(ty, _)| known(ty, "parameter")).collect::<Compiled<_>>()?;
+            let params =
+                function.params.iter().map(|(ty, _)| known(ty, "parameter")).collect::<Compiled<_>>()?;
             let index = self.functions.len() as u32;
             if self.own.insert(key, Declared { index, params, returns }).is_some() {
                 let message =
@@ -297,5 +298,11 @@ fn invalid<T>(pos: u32, message: impl Into<String>) -> Compiled<T> {
 
 /// An error Elasticsearch reports without a place.
 fn unplaced<T>(class: crate::types::ClassId, message: Option<&str>) -> Compiled<T> {
-    Err(Box::new(CompileError { class, message: message.map(str::to_string), pos: None, inner: None, inner_message: None }))
+    Err(Box::new(CompileError {
+        class,
+        message: message.map(str::to_string),
+        pos: None,
+        inner: None,
+        inner_message: None,
+    }))
 }

@@ -32,7 +32,9 @@ fn shape(error: &ScriptError, wanted: &Json) -> Json {
     }
     if let Some(explained) = &error.explained {
         found["to_string"] = explained.text.as_str().into();
-        for (name, class) in [("painless_class", &explained.painless_class), ("java_class", &explained.java_class)] {
+        for (name, class) in
+            [("painless_class", &explained.painless_class), ("java_class", &explained.java_class)]
+        {
             if let Some(class) = class {
                 found[name] = class.as_str().into();
             }
@@ -44,10 +46,17 @@ fn shape(error: &ScriptError, wanted: &Json) -> Json {
 /// Numbers are equal if they are the same number, however it is written. The
 /// number at the end of `org.example.Thing@1b2c3d` differs from run to run.
 fn same(a: &Json, b: &Json) -> bool {
-    static IDENTITY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"([a-z]{3}\S*)@[0-9a-f]{5,8}\b").unwrap());
+    static IDENTITY: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"([a-z]{3}\S*|\[\S+)@[0-9a-f]{1,8}\b").unwrap());
     match (a, b) {
         (Json::String(x), Json::String(y)) => {
-            x == y || IDENTITY.replace_all(x, "$1") == IDENTITY.replace_all(y, "$1") && x.contains('@')
+            // What follows names variables of the class Java made of the script.
+            let null = |text: &str| {
+                text.starts_with("Cannot ").then(|| text.split(" because ").next().map(str::len))
+            };
+            x == y
+                || IDENTITY.replace_all(x, "$1") == IDENTITY.replace_all(y, "$1") && x.contains('@')
+                || null(x).flatten().zip(null(y).flatten()).is_some_and(|(a, b)| x[..a] == y[..b])
         }
         (Json::Number(x), Json::Number(y)) => x == y || x.as_f64() == y.as_f64(),
         (Json::Array(x), Json::Array(y)) => x.len() == y.len() && x.iter().zip(y).all(|(x, y)| same(x, y)),
@@ -74,13 +83,20 @@ fn check(name: &str, run: impl Fn(&Json) -> (&'static str, Result<Json, Box<Scri
             }
         };
         if matches != case.get("differs").is_none() {
-            let wanted = case.get("error").map_or_else(|| json!({ key: case[key] }), |error| json!({ "error": error }));
+            let wanted = case
+                .get("error")
+                .map_or_else(|| json!({ key: case[key] }), |error| json!({ "error": error }));
             let context = case["context"].as_str().unwrap_or("");
             wrong.push(format!("{context} {}\n  wanted {wanted}\n  found  {found}", case["source"]));
         }
     }
     let (wrong_count, all) = (wrong.len(), cases.len());
     assert!(wrong.is_empty(), "{wrong_count} of {all} in {name} differ:\n{}", wrong.join("\n"));
+}
+
+/// JSON has no way to write every number.
+fn number(value: f64) -> Json {
+    if value.is_finite() { value.into() } else { format!("{value}").replace("inf", "Infinity").into() }
 }
 
 fn source(case: &Json) -> &str {
@@ -99,12 +115,13 @@ fn painless() {
         let context = context(case, Context::PainlessTest);
         let params = case.get("params").unwrap_or(&common["params"]);
         let run = || run_painless(&compile(source(case), Lang::Painless, context)?, params, &segment);
-        ("result", run().map_err(Box::new))
+        ("result", run())
     });
 }
 
-fn run_painless(script: &Script, params: &Json, segment: &Segment) -> Result<Json, ScriptError> {
+fn run_painless(script: &Script, params: &Json, segment: &Segment) -> Result<Json, Box<ScriptError>> {
     let mut env = script.env(params);
+    env.name_field(script.context().name());
     if script.context() != Context::PainlessTest {
         env.bind(segment);
         env.set_doc(0);
@@ -113,7 +130,7 @@ fn run_painless(script: &Script, params: &Json, segment: &Segment) -> Result<Jso
     let mut values = Values::default();
     Ok(match script.context() {
         Context::PainlessTest => env.run_text()?.unwrap_or("null".into()).into(),
-        Context::Score | Context::NumberSort => env.run_double()?.into(),
+        Context::Score | Context::NumberSort => number(env.run_double()?),
         Context::Filter => env.run_bool()?.into(),
         Context::BooleanField => {
             env.run_field(&mut values)?;
@@ -129,7 +146,7 @@ fn run_painless(script: &Script, params: &Json, segment: &Segment) -> Result<Jso
         }
         Context::DoubleField => {
             env.run_field(&mut values)?;
-            values.doubles().into()
+            values.doubles().iter().copied().map(number).collect()
         }
         Context::KeywordField | Context::IpField | Context::GeometryField => {
             env.run_field(&mut values)?;
@@ -137,10 +154,12 @@ fn run_painless(script: &Script, params: &Json, segment: &Segment) -> Result<Jso
         }
         Context::GeoPointField => {
             env.run_field(&mut values)?;
-            let point = |(lat, lon): &(f64, f64)| json!({ "type": "Point", "coordinates": [lon, lat] });
+            let point = |(lat, lon): &(f64, f64)| json!({ "type": "Point", "coordinates": [number(*lon), number(*lat)] });
             values.points().iter().map(point).collect()
         }
-        Context::CompositeField => env.run_composite()?.into_iter().map(|(name, all)| (name, Json::from(all))).collect(),
+        Context::CompositeField => {
+            env.run_composite()?.into_iter().map(|(name, all)| (name, Json::from(all))).collect()
+        }
         _ => env.run()?,
     })
 }
@@ -156,10 +175,9 @@ fn expressions() {
             env.bind(&segment);
             env.link()?;
             env.set_doc(0);
-            let result = env.run_double()?;
-            Ok(if result.is_finite() { result.into() } else { format!("{result}").replace("inf", "Infinity").into() })
+            Ok(number(env.run_double()?))
         };
-        ("result", run().map_err(Box::new))
+        ("result", run())
     });
 }
 
@@ -171,7 +189,8 @@ fn templates() {
             Some("application/x-www-form-urlencoded") => Escape::Url,
             _ => Escape::Json,
         };
-        let rendered = Template::compile(source(case), escape).and_then(|template| template.render(&case["params"]));
+        let rendered =
+            Template::compile(source(case), escape).and_then(|template| template.render(&case["params"]));
         if case.get("json").is_some() {
             return ("json", rendered.map(|text| serde_json::from_str(&text).unwrap_or(text.into())));
         }
@@ -204,6 +223,6 @@ fn ingest() {
             }
             Ok(after)
         };
-        (key, run().map_err(Box::new))
+        (key, run())
     });
 }

@@ -8,7 +8,9 @@ use super::{spans, zones};
 use crate::error::{Result, date_time, null_pointer, throw, unsupported};
 use crate::ops::wrong_class;
 use crate::text::Out;
-use crate::time::calendar::{DAY_NANOS, Date, DateTime, Instant, MAX_YEAR, MONTHS, Time, WEEKDAYS, highest, month_length};
+use crate::time::calendar::{
+    DAY_NANOS, Date, DateTime, Instant, MAX_YEAR, MONTHS, Time, WEEKDAYS, highest, month_length,
+};
 use crate::time::format::{Formatter, formatter};
 use crate::time::names::{self, Style};
 use crate::time::parse::year_month;
@@ -136,7 +138,9 @@ fn adjust(at: &Temporal, model: &Temporal) -> Result<Temporal> {
         Temporal::Date(_) => &[Field::EpochDay],
         Temporal::Time(_) => &[Field::NanoOfDay],
         Temporal::DateTime(_) => &[Field::EpochDay, Field::NanoOfDay],
-        Temporal::Zoned(..) | Temporal::Offset(..) => &[Field::EpochDay, Field::NanoOfDay, Field::OffsetSeconds],
+        Temporal::Zoned(..) | Temporal::Offset(..) => {
+            &[Field::EpochDay, Field::NanoOfDay, Field::OffsetSeconds]
+        }
         Temporal::Instant(_) => &[Field::InstantSeconds, Field::NanoOfSecond],
         Temporal::Year(_) => &[Field::Year],
         Temporal::YearMonth(..) => &[Field::ProlepticMonth],
@@ -538,7 +542,8 @@ fn install_date_times(b: &mut Builder) {
         let date = Date::new(a[0].to_i64(), a[1].to_i64(), a[2].to_i64())?;
         done(Temporal::DateTime(DateTime { date, time: read_time(&a[3..])? }))
     };
-    let members = moving!(b LOCAL_DATE_TIME "LocalDateTime" Nanos Seconds Minutes Hours Days Weeks Months Years);
+    let members =
+        moving!(b LOCAL_DATE_TIME "LocalDateTime" Nanos Seconds Minutes Hours Days Weeks Months Years);
     let members = reading!(members, LOCAL_DATE_TIME "LocalDateTime" "ISO_LOCAL_DATE_TIME");
     let members = getters!(members, "getDayOfMonth" DayOfMonth "getDayOfYear" DayOfYear "getMonthValue" MonthOfYear "getYear" Year "getHour" HourOfDay "getMinute" MinuteOfHour "getSecond" SecondOfMinute "getNano" NanoOfSecond);
     setters!(members, "LocalDateTime" "withDayOfMonth" DayOfMonth "withDayOfYear" DayOfYear "withMonth" MonthOfYear "withYear" Year "withHour" HourOfDay "withMinute" MinuteOfHour "withSecond" SecondOfMinute "withNano" NanoOfSecond)
@@ -597,12 +602,15 @@ fn install_zoned(b: &mut Builder) {
         .method("boolean isAfter(ChronoZonedDateTime)", after)
         .method("boolean isBefore(ChronoZonedDateTime)", before)
         .method("boolean isEqual(ChronoZonedDateTime)", equal)
-        .method("ZoneOffset getOffset()", |_, a| Ok(Value::obj(Zone::Offset(own(&a[0])?.offset().unwrap_or(0)))))
+        .method("ZoneOffset getOffset()", |_, a| {
+            Ok(Value::obj(Zone::Offset(own(&a[0])?.offset().unwrap_or(0))))
+        })
         .method("ZoneId getZone()", |_, a| Ok(own(&a[0])?.zone().map_or(Value::Null, Value::obj)))
         .method("long toEpochSecond()", epoch_second)
         .method("Instant toInstant()", to_instant)
         .method("LocalTime toLocalTime()", to_time);
-    let members = moving!(b ZONED_DATE_TIME "ZonedDateTime" Nanos Seconds Minutes Hours Days Weeks Months Years);
+    let members =
+        moving!(b ZONED_DATE_TIME "ZonedDateTime" Nanos Seconds Minutes Hours Days Weeks Months Years);
     let members = reading!(members, ZONED_DATE_TIME "ZonedDateTime" "ISO_ZONED_DATE_TIME");
     let members = getters!(members, "getDayOfMonth" DayOfMonth "getDayOfYear" DayOfYear "getMonthValue" MonthOfYear "getYear" Year "getHour" HourOfDay "getMinute" MinuteOfHour "getSecond" SecondOfMinute "getNano" NanoOfSecond);
     let members = setters!(members, "ZonedDateTime" "withDayOfMonth" DayOfMonth "withDayOfYear" DayOfYear "withMonth" MonthOfYear "withYear" Year "withHour" HourOfDay "withMinute" MinuteOfHour "withSecond" SecondOfMinute "withNano" NanoOfSecond);
@@ -700,7 +708,8 @@ fn at_overlap(a: &[Value], later: bool) -> Result {
 }
 
 fn install_offset(b: &mut Builder) {
-    let members = moving!(b OFFSET_DATE_TIME "OffsetDateTime" Nanos Seconds Minutes Hours Days Weeks Months Years);
+    let members =
+        moving!(b OFFSET_DATE_TIME "OffsetDateTime" Nanos Seconds Minutes Hours Days Weeks Months Years);
     let members = reading!(members, OFFSET_DATE_TIME "OffsetDateTime" "ISO_OFFSET_DATE_TIME");
     let members = getters!(members, "getDayOfMonth" DayOfMonth "getDayOfYear" DayOfYear "getMonthValue" MonthOfYear "getYear" Year "getHour" HourOfDay "getMinute" MinuteOfHour "getSecond" SecondOfMinute "getNano" NanoOfSecond);
     let members = setters!(members, "OffsetDateTime" "withDayOfMonth" DayOfMonth "withDayOfYear" DayOfYear "withMonth" MonthOfYear "withYear" Year "withHour" HourOfDay "withMinute" MinuteOfHour "withSecond" SecondOfMinute "withNano" NanoOfSecond);
@@ -717,7 +726,9 @@ fn install_offset(b: &mut Builder) {
             done(Temporal::Offset(DateTime { date, time: read_time(&a[3..7])? }, zone_offset(&a[7])?))
         })
         .fixed("OffsetDateTime ofInstant(Instant, ZoneId)", |_, a| {
-            Temporal::at_zone(instant(&a[0])?, zone_of(&a[1])?.clone())?.to_class(types::OFFSET_DATE_TIME).and_then(done)
+            Temporal::at_zone(instant(&a[0])?, zone_of(&a[1])?.clone())?
+                .to_class(types::OFFSET_DATE_TIME)
+                .and_then(done)
         })
         .constant("OffsetDateTime MIN", || Value::obj(Temporal::Offset(earliest(), 64_800)))
         .constant("OffsetDateTime MAX", || Value::obj(Temporal::Offset(latest(), -64_800)))
@@ -725,7 +736,9 @@ fn install_offset(b: &mut Builder) {
         .method("String format(DateTimeFormatter)", formatted)
         .method("Month getMonth()", month_of)
         .method("DayOfWeek getDayOfWeek()", weekday_of)
-        .method("ZoneOffset getOffset()", |_, a| Ok(Value::obj(Zone::Offset(own(&a[0])?.offset().unwrap_or(0)))))
+        .method("ZoneOffset getOffset()", |_, a| {
+            Ok(Value::obj(Zone::Offset(own(&a[0])?.offset().unwrap_or(0))))
+        })
         .method("long toEpochSecond()", epoch_second)
         .method("Instant toInstant()", to_instant)
         .method("LocalDate toLocalDate()", to_date)
@@ -737,7 +750,8 @@ fn install_offset(b: &mut Builder) {
             Temporal::at_zone(instant(&a[0])?, zone_of(&a[1])?.clone()).and_then(done)
         })
         .method("ZonedDateTime atZoneSimilarLocal(ZoneId)", |_, a| {
-            Temporal::local_at_zone(local(&a[0])?, zone_of(&a[1])?.clone(), own(&a[0])?.offset()).and_then(done)
+            Temporal::local_at_zone(local(&a[0])?, zone_of(&a[1])?.clone(), own(&a[0])?.offset())
+                .and_then(done)
         })
         .method("OffsetDateTime withOffsetSameInstant(ZoneOffset)", |_, a| {
             let at = Temporal::at_zone(instant(&a[0])?, Zone::Offset(zone_offset(&a[1])?))?;
@@ -752,14 +766,18 @@ fn install_instant(b: &mut Builder) {
     let members = moving!(b INSTANT "Instant" Nanos Millis Seconds);
     comparing!(members, "Instant")
         .fixed("Instant from(TemporalAccessor)", |_, a| from(a, types::INSTANT))
-        .fixed("Instant ofEpochMilli(long)", |_, a| done(Temporal::Instant(Instant::from_millis(a[0].to_i64()))))
+        .fixed("Instant ofEpochMilli(long)", |_, a| {
+            done(Temporal::Instant(Instant::from_millis(a[0].to_i64())))
+        })
         .fixed("Instant ofEpochSecond(long)", |_, a| done(Temporal::Instant(Instant::new(a[0].to_i64(), 0)?)))
         .fixed("Instant ofEpochSecond(long, long)", |_, a| {
             done(Temporal::Instant(Instant::new(a[0].to_i64(), a[1].to_i64())?))
         })
         .fixed("Instant parse(CharSequence)", |_, a| parsed(a, types::INSTANT, "ISO_INSTANT"))
         .constant("Instant EPOCH", || Value::obj(Temporal::Instant(Instant { seconds: 0, nanos: 0 })))
-        .constant("Instant MIN", || Value::obj(Temporal::Instant(Instant { seconds: Instant::MIN, nanos: 0 })))
+        .constant("Instant MIN", || {
+            Value::obj(Temporal::Instant(Instant { seconds: Instant::MIN, nanos: 0 }))
+        })
         .constant("Instant MAX", || {
             Value::obj(Temporal::Instant(Instant { seconds: Instant::MAX, nanos: 999_999_999 }))
         })
@@ -917,7 +935,8 @@ fn install_weekdays_and_months(b: &mut Builder) {
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct TextStyle(pub usize);
 
-const STYLES: [&str; 6] = ["FULL", "FULL_STANDALONE", "SHORT", "SHORT_STANDALONE", "NARROW", "NARROW_STANDALONE"];
+const STYLES: [&str; 6] =
+    ["FULL", "FULL_STANDALONE", "SHORT", "SHORT_STANDALONE", "NARROW", "NARROW_STANDALONE"];
 
 impl TextStyle {
     pub fn style(self) -> Style {
@@ -1056,7 +1075,9 @@ fn install_fields(b: &mut Builder) {
         })
         .method("TemporalUnit getBaseUnit()", |_, a| Ok(Value::obj(field(&a[0])?.units().0)))
         .method("TemporalUnit getRangeUnit()", |_, a| Ok(Value::obj(field(&a[0])?.units().1)))
-        .method("long getFrom(TemporalAccessor)", |_, a| get(&[a[1].clone(), a[0].clone()], false).map(Value::Long))
+        .method("long getFrom(TemporalAccessor)", |_, a| {
+            get(&[a[1].clone(), a[0].clone()], false).map(Value::Long)
+        })
         .method("boolean isSupportedBy(TemporalAccessor)", |_, a| {
             Ok(Value::Bool(own(&a[1])?.find(field(&a[0])?)?.is_some()))
         })
@@ -1096,7 +1117,9 @@ fn install_fields(b: &mut Builder) {
         .fixed("ChronoField[] values()", |_, _| {
             Ok(Value::array(ty::class(types::CHRONO_FIELD), chrono_fields().map(Value::obj).collect()))
         })
-        .method("int checkValidIntValue(long)", |_, a| Ok(Value::Int(field(&a[0])?.check(a[1].to_i64())? as i32)))
+        .method("int checkValidIntValue(long)", |_, a| {
+            Ok(Value::Int(field(&a[0])?.check(a[1].to_i64())? as i32))
+        })
         .method("long checkValidValue(long)", |_, a| field(&a[0])?.check(a[1].to_i64()).map(Value::Long));
     constants! {
         b.class(types::ISO_FIELDS), "TemporalField"
@@ -1125,7 +1148,9 @@ fn chrono_units() -> impl Iterator<Item = Unit> {
 
 fn install_units(b: &mut Builder) {
     b.class(types::TEMPORAL_UNIT)
-        .method("Temporal addTo(Temporal, long)", |_, a| own(&a[1])?.plus(a[2].to_i64(), unit(&a[0])?).and_then(done))
+        .method("Temporal addTo(Temporal, long)", |_, a| {
+            own(&a[1])?.plus(a[2].to_i64(), unit(&a[0])?).and_then(done)
+        })
         .method("long between(Temporal, Temporal)", |_, a| {
             own(&a[1])?.until(own(&a[2])?, unit(&a[0])?).map(Value::Long)
         })
@@ -1148,7 +1173,9 @@ fn install_units(b: &mut Builder) {
         "CENTURIES" Centuries "MILLENNIA" Millennia "ERAS" Eras "FOREVER" Forever
     }
     .fixed("ChronoUnit valueOf(String)", |_, a| {
-        enum_value(types::CHRONO_UNIT, chrono_units().map(Unit::constant), &a[0], |at| Value::obj(Unit::ALL[at].0))
+        enum_value(types::CHRONO_UNIT, chrono_units().map(Unit::constant), &a[0], |at| {
+            Value::obj(Unit::ALL[at].0)
+        })
     })
     .fixed("ChronoUnit[] values()", |_, _| {
         Ok(Value::array(ty::class(types::CHRONO_UNIT), chrono_units().map(Value::obj).collect()))

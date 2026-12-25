@@ -4,7 +4,9 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use super::string::{chars, code_point_at, code_point_before, code_points, offset_by_code_points, unit_index, units};
+use super::string::{
+    chars, code_point_at, code_point_before, code_points, offset_by_code_points, unit_index, units,
+};
 use super::string_builder::point_units;
 use super::{Builder, big};
 use crate::error::{Result, null_pointer, number_format, throw_bare};
@@ -48,11 +50,23 @@ pub(crate) fn round(v: f64) -> i64 {
 }
 
 fn max(a: f64, b: f64) -> f64 {
-    if a.is_nan() || b.is_nan() { f64::NAN } else if compare_doubles(a, b).is_ge() { a } else { b }
+    if a.is_nan() || b.is_nan() {
+        f64::NAN
+    } else if compare_doubles(a, b).is_ge() {
+        a
+    } else {
+        b
+    }
 }
 
 fn min(a: f64, b: f64) -> f64 {
-    if a.is_nan() || b.is_nan() { f64::NAN } else if compare_doubles(a, b).is_le() { a } else { b }
+    if a.is_nan() || b.is_nan() {
+        f64::NAN
+    } else if compare_doubles(a, b).is_le() {
+        a
+    } else {
+        b
+    }
 }
 
 fn signum(v: f64) -> f64 {
@@ -102,8 +116,10 @@ fn remainder(a: f64, b: f64) -> f64 {
     // Exact, as both steps are.
     let (size, step) = (a.abs(), b.abs());
     let mut rest = if step <= f64::MAX / 2.0 { size % (step + step) } else { size };
-    let more = |rest: f64| if step < f64::MIN_POSITIVE * 2.0 { rest + rest > step } else { rest > step * 0.5 };
-    let half = |rest: f64| if step < f64::MIN_POSITIVE * 2.0 { rest + rest >= step } else { rest >= step * 0.5 };
+    let more =
+        |rest: f64| if step < f64::MIN_POSITIVE * 2.0 { rest + rest > step } else { rest > step * 0.5 };
+    let half =
+        |rest: f64| if step < f64::MIN_POSITIVE * 2.0 { rest + rest >= step } else { rest >= step * 0.5 };
     if more(rest) {
         rest -= step;
         if half(rest) {
@@ -298,7 +314,9 @@ macro_rules! whole_class {
             .fixed(concat!("String toBinaryString(", $ty, ")"), |_, a| {
                 text(format!("{:b}", a[0].to_i64() as $rust))
             })
-            .fixed(concat!("String toHexString(", $ty, ")"), |_, a| text(format!("{:x}", a[0].to_i64() as $rust)))
+            .fixed(concat!("String toHexString(", $ty, ")"), |_, a| {
+                text(format!("{:x}", a[0].to_i64() as $rust))
+            })
             .fixed(concat!("String toOctalString(", $ty, ")"), |_, a| {
                 text(format!("{:o}", a[0].to_i64() as $rust))
             })
@@ -312,8 +330,12 @@ macro_rules! whole_class {
             .fixed(concat!("String toUnsignedString(", $ty, ", int)"), |_, a| {
                 text(in_radix((a[0].to_i64() as $unsigned) as i128, a[1].to_i32()))
             })
-            .fixed(concat!("int bitCount(", $ty, ")"), |_, a| int((a[0].to_i64() as $rust).count_ones() as i32))
-            .fixed(concat!("int compare(", $ty, ", ", $ty, ")"), |_, a| order(a[0].to_i64().cmp(&a[1].to_i64())))
+            .fixed(concat!("int bitCount(", $ty, ")"), |_, a| {
+                int((a[0].to_i64() as $rust).count_ones() as i32)
+            })
+            .fixed(concat!("int compare(", $ty, ", ", $ty, ")"), |_, a| {
+                order(a[0].to_i64().cmp(&a[1].to_i64()))
+            })
             .fixed(concat!("int compareUnsigned(", $ty, ", ", $ty, ")"), |_, a| {
                 order((a[0].to_i64() as $unsigned).cmp(&(a[1].to_i64() as $unsigned)))
             })
@@ -391,7 +413,10 @@ macro_rules! small_class {
                 let value = decode(&a[0], i32::MIN as i64, i32::MAX as i64)?;
                 match $rust::try_from(value) {
                     Ok(value) => Ok(Value::$value(value)),
-                    Err(_) => Err(number_format(format!("Value {value} out of range from input {}", a[0].as_str()?))),
+                    Err(_) => Err(number_format(format!(
+                        "Value {value} out of range from input {}",
+                        a[0].as_str()?
+                    ))),
                 }
             })
             .fixed(concat!($name, " valueOf(String, int)"), |_, a| {
@@ -410,7 +435,9 @@ macro_rules! small_class {
             .fixed(concat!("int compare(", $ty, ", ", $ty, ")"), |_, a| int(a[0].to_i32() - a[1].to_i32()))
             .fixed(concat!("int hashCode(", $ty, ")"), |_, a| int(a[0].to_i32()))
             .fixed(concat!("int toUnsignedInt(", $ty, ")"), |_, a| int((a[0].to_i64() as $unsigned) as i32))
-            .fixed(concat!("long toUnsignedLong(", $ty, ")"), |_, a| long((a[0].to_i64() as $unsigned) as i64))
+            .fixed(concat!("long toUnsignedLong(", $ty, ")"), |_, a| {
+                long((a[0].to_i64() as $unsigned) as i64)
+            })
             .method(concat!("int compareTo(", $name, ")"), |_, a| match a[1].is_null() {
                 true => compare_to_null(),
                 false => int(a[0].to_i32() - a[1].to_i32()),
@@ -434,7 +461,8 @@ fn install_whole(b: &mut Builder) {
     whole_class!(b, INTEGER, "Integer", "int", i32, u32, Int, "Int");
     whole_class!(b, LONG, "Long", "long", i64, u64, Long, "Long");
     b.class(types::INTEGER).fixed("long toUnsignedLong(int)", |_, a| long(a[0].to_i32() as u32 as i64));
-    b.class(types::LONG).fixed("long sum(long, long)", |_, a| long(a[0].to_i64().wrapping_add(a[1].to_i64())));
+    b.class(types::LONG)
+        .fixed("long sum(long, long)", |_, a| long(a[0].to_i64().wrapping_add(a[1].to_i64())));
     small_class!(b, BYTE, "Byte", "byte", i8, u8, Byte);
     small_class!(b, SHORT, "Short", "short", i16, u16, Short);
     b.class(types::SHORT)
@@ -464,7 +492,9 @@ pub(crate) fn read_double(value: &Value) -> Result<f64> {
         _ if digits.starts_with(|c: char| c.is_ascii_digit() || c == '.') => digits.parse().ok(),
         _ => None,
     };
-    found.map(|v| sign * v).ok_or_else(|| wrong_number(value.as_str().unwrap_or_default().trim_matches(|c| c <= ' '), 10))
+    found
+        .map(|v| sign * v)
+        .ok_or_else(|| wrong_number(value.as_str().unwrap_or_default().trim_matches(|c| c <= ' '), 10))
 }
 
 /// `1.8p3` with hexadecimal digits before the `p`.
@@ -504,7 +534,9 @@ fn install_wrapped(b: &mut Builder) {
         .fixed("boolean isFinite(double)", |_, a| Ok(Value::Bool(a[0].to_f64().is_finite())))
         .fixed("boolean isInfinite(double)", |_, a| Ok(Value::Bool(a[0].to_f64().is_infinite())))
         .fixed("boolean isNaN(double)", |_, a| Ok(Value::Bool(a[0].to_f64().is_nan())))
-        .fixed("double longBitsToDouble(long)", |_, a| Ok(Value::Double(f64::from_bits(a[0].to_i64() as u64))))
+        .fixed("double longBitsToDouble(long)", |_, a| {
+            Ok(Value::Double(f64::from_bits(a[0].to_i64() as u64)))
+        })
         .f2("double max(double, double)", max)
         .f2("double min(double, double)", min)
         .fixed("double parseDouble(String)", |_, a| read_double(&a[0]).map(Value::Double))
@@ -541,7 +573,9 @@ fn install_wrapped(b: &mut Builder) {
             let wide = read_double(&a[0])?;
             Ok(Value::Float(a[0].as_str()?.trim().parse::<f32>().unwrap_or(wide as f32)))
         })
-        .fixed("float sum(float, float)", |_, a| Ok(Value::Float(a[0].to_f64() as f32 + a[1].to_f64() as f32)))
+        .fixed("float sum(float, float)", |_, a| {
+            Ok(Value::Float(a[0].to_f64() as f32 + a[1].to_f64() as f32))
+        })
         .fixed("int compare(float, float)", |_, a| order(compare_doubles(a[0].to_f64(), a[1].to_f64())))
         .fixed("int floatToIntBits(float)", |_, a| int(a[0].hash_code()))
         .fixed("int floatToRawIntBits(float)", |_, a| int((a[0].to_f64() as f32).to_bits() as i32))
@@ -628,7 +662,8 @@ fn decimal(point: i32) -> Option<i32> {
     if c.is_ascii_digit() {
         return Some(c as i32 - '0' as i32);
     }
-    let digit = |point: u32| char::from_u32(point).is_some_and(|c| DIGIT.is_match(c.encode_utf8(&mut [0; 4])));
+    let digit =
+        |point: u32| char::from_u32(point).is_some_and(|c| DIGIT.is_match(c.encode_utf8(&mut [0; 4])));
     if !digit(c as u32) {
         return None;
     }
@@ -649,7 +684,8 @@ fn digit_value(point: i32) -> Option<i32> {
 }
 
 fn array_units(value: &Value, a: &Value) -> Result<Vec<u16>> {
-    let all: Vec<u16> = super::string::array(value)?.with(|items| items.iter().map(|c| c.to_i32() as u16).collect());
+    let all: Vec<u16> =
+        super::string::array(value)?.with(|items| items.iter().map(|c| c.to_i32() as u16).collect());
     let limit = usize::try_from(a.to_i32()).unwrap_or(0).min(all.len());
     Ok(all[..limit].to_vec())
 }
@@ -662,7 +698,9 @@ fn install_character(b: &mut Builder) {
         .fixed("boolean isBmpCodePoint(int)", |_, a| Ok(Value::Bool((0..0x10000).contains(&a[0].to_i32()))))
         .fixed("boolean isDefined(int)", |_, a| is(&a[0], &ASSIGNED))
         .fixed("boolean isDigit(int)", |_, a| is(&a[0], &DIGIT))
-        .fixed("boolean isHighSurrogate(char)", |_, a| Ok(Value::Bool((0xD800..0xDC00).contains(&a[0].to_i32()))))
+        .fixed("boolean isHighSurrogate(char)", |_, a| {
+            Ok(Value::Bool((0xD800..0xDC00).contains(&a[0].to_i32())))
+        })
         .fixed("boolean isISOControl(int)", |_, a| {
             let point = a[0].to_i32();
             Ok(Value::Bool((0..0x20).contains(&point) || (0x7F..0xA0).contains(&point)))
@@ -680,13 +718,17 @@ fn install_character(b: &mut Builder) {
         })
         .fixed("boolean isSurrogate(char)", |_, a| Ok(Value::Bool((0xD800..0xE000).contains(&a[0].to_i32()))))
         .fixed("boolean isSurrogatePair(char, char)", |_, a| {
-            Ok(Value::Bool((0xD800..0xDC00).contains(&a[0].to_i32()) && (0xDC00..0xE000).contains(&a[1].to_i32())))
+            Ok(Value::Bool(
+                (0xD800..0xDC00).contains(&a[0].to_i32()) && (0xDC00..0xE000).contains(&a[1].to_i32()),
+            ))
         })
         .fixed("boolean isTitleCase(int)", |_, a| is(&a[0], &TITLE))
         .fixed("boolean isUnicodeIdentifierPart(int)", |_, a| is(&a[0], &UNICODE_PART))
         .fixed("boolean isUnicodeIdentifierStart(int)", |_, a| is(&a[0], &UNICODE_START))
         .fixed("boolean isUpperCase(int)", |_, a| is(&a[0], &UPPER))
-        .fixed("boolean isValidCodePoint(int)", |_, a| Ok(Value::Bool((0..0x110000).contains(&a[0].to_i32()))))
+        .fixed("boolean isValidCodePoint(int)", |_, a| {
+            Ok(Value::Bool((0..0x110000).contains(&a[0].to_i32())))
+        })
         .fixed("boolean isWhitespace(int)", |_, a| is(&a[0], &WHITESPACE))
         .fixed("char forDigit(int, int)", |_, a| {
             let radix = u32::try_from(a[1].to_i32()).ok().filter(|r| (2..=36).contains(r));
@@ -779,8 +821,22 @@ mod tests {
     #[test]
     fn character_classes_compile() {
         for class in [
-            &ALPHABETIC, &ASSIGNED, &DIGIT, &IDEOGRAPHIC, &IDENTIFIER_START, &IDENTIFIER_PART, &IDENTIFIER_IGNORABLE,
-            &UNICODE_START, &UNICODE_PART, &LETTER, &LETTER_OR_DIGIT, &LOWER, &UPPER, &TITLE, &SPACE_CHAR, &WHITESPACE,
+            &ALPHABETIC,
+            &ASSIGNED,
+            &DIGIT,
+            &IDEOGRAPHIC,
+            &IDENTIFIER_START,
+            &IDENTIFIER_PART,
+            &IDENTIFIER_IGNORABLE,
+            &UNICODE_START,
+            &UNICODE_PART,
+            &LETTER,
+            &LETTER_OR_DIGIT,
+            &LOWER,
+            &UPPER,
+            &TITLE,
+            &SPACE_CHAR,
+            &WHITESPACE,
         ] {
             assert!(!class.is_match(""));
         }

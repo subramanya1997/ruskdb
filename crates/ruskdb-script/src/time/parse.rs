@@ -146,7 +146,11 @@ impl Parsed {
             // A day after the end of its month is its last day, up to the 31st.
             let last = Date::new(year, month, 1)?.length_of_month();
             self.take_all(&[Field::Year, Field::MonthOfYear, Field::DayOfMonth]);
-            Date::new(year, month, if month == 2 && day > 29 { day.min(last) } else { day.min(last.max(29)) })?
+            Date::new(
+                year,
+                month,
+                if month == 2 && day > 29 { day.min(last) } else { day.min(last.max(29)) },
+            )?
         } else if let (Some(year), Some(day)) = (year, self.get(Field::DayOfYear)) {
             self.take(Field::Year);
             self.take(Field::DayOfYear);
@@ -157,13 +161,13 @@ impl Parsed {
         } else {
             return Ok(());
         };
-        if let Some(weekday) = self.take(Field::DayOfWeek) {
-            if weekday != date.weekday() {
-                return Err(crate::error::date_time(format!(
-                    "Conflict found: Field DayOfWeek {} differs from DayOfWeek {weekday} derived from {date}",
-                    date.weekday()
-                )));
-            }
+        if let Some(weekday) = self.take(Field::DayOfWeek)
+            && weekday != date.weekday()
+        {
+            return Err(crate::error::date_time(format!(
+                "Conflict found: Field DayOfWeek {} differs from DayOfWeek {weekday} derived from {date}",
+                date.weekday()
+            )));
         }
         self.date = Some(date);
         Ok(())
@@ -368,7 +372,8 @@ impl Reader<'_> {
     }
 
     fn zone(&mut self) -> bool {
-        let len = self.rest().bytes().take_while(|b| b.is_ascii_alphanumeric() || b"/._~+-:".contains(b)).count();
+        let len =
+            self.rest().bytes().take_while(|b| b.is_ascii_alphanumeric() || b"/._~+-:".contains(b)).count();
         // The longest text that is a zone counts.
         for len in (1..=len.min(40)).rev() {
             if let Ok(zone) = Zone::named(&self.rest()[..len]) {
@@ -383,7 +388,9 @@ impl Reader<'_> {
     /// `2024-02-29T10:15:30.123Z`, or with an offset.
     fn instant(&mut self) -> bool {
         let Some(local) = Formatter::constant("ISO_LOCAL_DATE_TIME") else { return false };
-        if !self.all(&local.items) || !self.offset(OffsetStyle { colon: true, short: true, seconds: true }, "Z") {
+        if !self.all(&local.items)
+            || !self.offset(OffsetStyle { colon: true, short: true, seconds: true }, "Z")
+        {
             return false;
         }
         true
@@ -553,7 +560,10 @@ mod tests {
     #[test]
     fn iso_and_patterns() {
         let zoned = types::ZONED_DATE_TIME;
-        assert_eq!(read("ISO_ZONED_DATE_TIME", "2024-02-29T10:20:30.5+01:00[Europe/Paris]", zoned).unwrap(), "2024-02-29T10:20:30.500+01:00[Europe/Paris]");
+        assert_eq!(
+            read("ISO_ZONED_DATE_TIME", "2024-02-29T10:20:30.5+01:00[Europe/Paris]", zoned).unwrap(),
+            "2024-02-29T10:20:30.500+01:00[Europe/Paris]"
+        );
         assert_eq!(read("yyyyMMddHHmm", "202402291020", types::LOCAL_DATE_TIME).unwrap(), "2024-02-29T10:20");
         assert_eq!(read("d MMM yy", "5 Mar 24", types::LOCAL_DATE).unwrap(), "2024-03-05");
         assert_eq!(read("hh:mm a", "03:15 PM", types::LOCAL_TIME).unwrap(), "15:15");

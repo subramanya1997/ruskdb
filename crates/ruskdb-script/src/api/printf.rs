@@ -121,7 +121,8 @@ fn read(text: &str) -> Result<(Which, Spec<'_>)> {
     if spec.has('+') && spec.has(' ') || spec.has('-') && spec.has('0') {
         return Err(throw(types::ILLEGAL_FORMAT_FLAGS, format!("Flags = '{flags}'")));
     }
-    if precision.is_some() && matches!(conversion, 'c' | 'C' | 'd' | 'o' | 'x' | 'X' | 't' | 'T' | '%' | 'n') {
+    if precision.is_some() && matches!(conversion, 'c' | 'C' | 'd' | 'o' | 'x' | 'X' | 't' | 'T' | '%' | 'n')
+    {
         return Err(throw(types::ILLEGAL_FORMAT_PRECISION, precision.unwrap_or(0).to_string()));
     }
     Ok((which, spec))
@@ -170,7 +171,13 @@ fn convert(spec: &Spec, value: &Value, locale: Option<&Locale>) -> Result<String
         None => Ok(text),
     };
     match lower {
-        'b' => return cut(if let Value::Bool(v) = value { v.to_string() } else { (!value.is_null()).to_string() }),
+        'b' => {
+            return cut(if let Value::Bool(v) = value {
+                v.to_string()
+            } else {
+                (!value.is_null()).to_string()
+            });
+        }
         's' => {
             spec.only("-")?;
             return cut(value.to_text()?);
@@ -207,7 +214,8 @@ fn character(spec: &Spec, value: &Value) -> Result<String> {
 
 fn whole(spec: &Spec, value: &Value, locale: Option<&Locale>) -> Result<String> {
     let large = big::as_whole(value).ok();
-    if large.is_none() && !matches!(value, Value::Byte(_) | Value::Short(_) | Value::Int(_) | Value::Long(_)) {
+    if large.is_none() && !matches!(value, Value::Byte(_) | Value::Short(_) | Value::Int(_) | Value::Long(_))
+    {
         return Err(spec.wrong(value));
     }
     if spec.conversion == 'd' {
@@ -231,7 +239,13 @@ fn whole(spec: &Spec, value: &Value, locale: Option<&Locale>) -> Result<String> 
         _ if hex => format!("{:x}", value.to_i64()),
         _ => format!("{:o}", value.to_i64()),
     };
-    let prefix = if !spec.has('#') { "" } else if hex { "0x" } else { "0" };
+    let prefix = if !spec.has('#') {
+        ""
+    } else if hex {
+        "0x"
+    } else {
+        "0"
+    };
     let zeros = zeros(spec, prefix.len() + digits.len())?;
     Ok(format!("{prefix}{zeros}{digits}"))
 }
@@ -269,7 +283,7 @@ fn signed(spec: &Spec, negative: bool, digits: &str, locale: Option<&Locale>) ->
 pub(crate) fn grouped(digits: &str, separator: char) -> String {
     let mut text = String::with_capacity(digits.len() * 4 / 3 + 1);
     for (i, digit) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i) % 3 == 0 {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
             text.push(separator);
         }
         text.push(digit);
@@ -280,7 +294,9 @@ pub(crate) fn grouped(digits: &str, separator: char) -> String {
 /// `%f`, `%e` and `%g`. Java rounds halves up, looking at the digits a
 /// number is written with rather than at its exact value.
 fn fraction(spec: &Spec, value: &Value, locale: Option<&Locale>) -> Result<String> {
-    if matches!(value, Value::Double(v) if !v.is_finite()) || matches!(value, Value::Float(v) if !v.is_finite()) {
+    if matches!(value, Value::Double(v) if !v.is_finite())
+        || matches!(value, Value::Float(v) if !v.is_finite())
+    {
         let number = value.to_f64();
         let text = java_double(number.abs());
         return Ok(if number == f64::INFINITY || number.is_nan() {

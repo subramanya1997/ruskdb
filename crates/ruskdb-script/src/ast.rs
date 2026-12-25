@@ -48,13 +48,37 @@ pub(crate) struct Catch {
 
 #[derive(Debug)]
 pub(crate) enum StmtKind {
-    If { cond: Expr, then: Vec<Stmt>, other: Option<Vec<Stmt>> },
+    If {
+        cond: Expr,
+        then: Vec<Stmt>,
+        other: Option<Vec<Stmt>>,
+    },
     /// `do` loops run their body first.
-    While { cond: Expr, body: Option<Vec<Stmt>>, body_first: bool },
-    For { init: Option<Box<Stmt>>, cond: Option<Expr>, after: Option<Expr>, body: Option<Vec<Stmt>> },
-    ForEach { ty: TypeName, name: String, over: Expr, body: Vec<Stmt> },
-    Try { body: Vec<Stmt>, catches: Vec<Catch> },
-    Declare { ty: TypeName, vars: Vec<Declared> },
+    While {
+        cond: Expr,
+        body: Option<Vec<Stmt>>,
+        body_first: bool,
+    },
+    For {
+        init: Option<Box<Stmt>>,
+        cond: Option<Expr>,
+        after: Option<Expr>,
+        body: Option<Vec<Stmt>>,
+    },
+    ForEach {
+        ty: TypeName,
+        name: String,
+        over: Expr,
+        body: Vec<Stmt>,
+    },
+    Try {
+        body: Vec<Stmt>,
+        catches: Vec<Catch>,
+    },
+    Declare {
+        ty: TypeName,
+        vars: Vec<Declared>,
+    },
     Return(Option<Expr>),
     Throw(Expr),
     Expr(Expr),
@@ -114,10 +138,21 @@ pub(crate) enum ExprKind {
     Null,
     Bool(bool),
     /// Digits with radix, and whether `l` followed.
-    Int { digits: String, radix: u32, long: bool, negative: bool },
-    Decimal { digits: String, negative: bool },
+    Int {
+        digits: String,
+        radix: u32,
+        long: bool,
+        negative: bool,
+    },
+    Decimal {
+        digits: String,
+        negative: bool,
+    },
     Str(String),
-    Regex { pattern: String, flags: String },
+    Regex {
+        pattern: String,
+        flags: String,
+    },
     /// A variable, or the first part of a class name.
     Name(String),
     Binary(BinOp, Box<Expr>, Box<Expr>),
@@ -131,7 +166,11 @@ pub(crate) enum ExprKind {
     /// `a = b`, or `a op= b`.
     Assign(Option<BinOp>, Box<Expr>, Box<Expr>),
     /// `++` and `--`, by how much, and whether the old value is the result.
-    Step { target: Box<Expr>, by: i32, old: bool },
+    Step {
+        target: Box<Expr>,
+        by: i32,
+        old: bool,
+    },
     Cast(TypeName, Box<Expr>),
     List(Vec<Expr>),
     Map(Vec<(Expr, Expr)>),
@@ -141,10 +180,26 @@ pub(crate) enum ExprKind {
     ArrayOf(TypeName, Vec<Expr>),
     /// A function of the script or the context.
     Call(String, Vec<Expr>),
-    Method { on: Box<Expr>, name: String, args: Vec<Expr>, safe: bool },
-    Field { on: Box<Expr>, name: String, safe: bool },
+    Method {
+        on: Box<Expr>,
+        name: String,
+        args: Vec<Expr>,
+        safe: bool,
+    },
+    Field {
+        on: Box<Expr>,
+        name: String,
+        safe: bool,
+    },
     Index(Box<Expr>, Box<Expr>),
-    Lambda { params: Vec<(Option<TypeName>, String)>, body: Vec<Stmt>, expression: bool },
+    Lambda {
+        params: Vec<(Option<TypeName>, String)>,
+        body: Vec<Stmt>,
+        expression: bool,
+    },
     /// `Type::name`, `value::name`, `this::name` or `Type::new`.
-    FuncRef { on: TypeName, name: String },
+    FuncRef {
+        on: TypeName,
+        name: String,
+    },
 }

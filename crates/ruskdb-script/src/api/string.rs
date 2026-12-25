@@ -18,7 +18,9 @@ use crate::value::{List, Text, Value};
 pub(crate) fn chars(value: &Value) -> Result<Rc<Text>> {
     match value {
         Value::Str(text) => Ok(text.clone()),
-        Value::Null => Err(null_pointer("Cannot invoke \"java.lang.CharSequence.toString()\" because \"s\" is null")),
+        Value::Null => {
+            Err(null_pointer("Cannot invoke \"java.lang.CharSequence.toString()\" because \"s\" is null"))
+        }
         _ => Ok(Text::new(value.to_text()?)),
     }
 }
@@ -31,9 +33,10 @@ pub(crate) fn units(text: &Text) -> Vec<u16> {
 /// A position that has to be one of a unit.
 pub(crate) fn unit_index(at: &Value, len: usize) -> Result<usize> {
     let at = at.to_i32();
-    usize::try_from(at).ok().filter(|i| *i < len).ok_or_else(|| {
-        string_index(format!("Index {at} out of bounds for length {len}"))
-    })
+    usize::try_from(at)
+        .ok()
+        .filter(|i| *i < len)
+        .ok_or_else(|| string_index(format!("Index {at} out of bounds for length {len}")))
 }
 
 /// Two positions that have to be in order and within a length.
@@ -97,8 +100,14 @@ pub(crate) fn offset_by_code_points(units: &[u16], from: i32, count: i32) -> Res
         return Err(throw_bare(types::INDEX_OUT_OF_BOUNDS));
     }
     for _ in 0..count.unsigned_abs() {
-        let wide = |at: i32| usize::try_from(at).is_ok_and(|at| at < units.len() && code_point_at(units, at) > 0xFFFF);
-        if count > 0 { at += if wide(at) { 2 } else { 1 } } else { at -= if wide(at - 2) { 2 } else { 1 } }
+        let wide = |at: i32| {
+            usize::try_from(at).is_ok_and(|at| at < units.len() && code_point_at(units, at) > 0xFFFF)
+        };
+        if count > 0 {
+            at += if wide(at) { 2 } else { 1 }
+        } else {
+            at -= if wide(at - 2) { 2 } else { 1 }
+        }
         if at < 0 || at as usize > units.len() {
             return Err(throw_bare(types::INDEX_OUT_OF_BOUNDS));
         }
@@ -181,7 +190,11 @@ fn split_on(text: &str, token: &str, limit: i32) -> Result {
         return Ok(strings(vec![text]));
     }
     meter::reserve(text.matches(token).count() * size_of::<&str>())?;
-    Ok(strings(if limit > 0 { text.splitn(limit as usize, token).collect() } else { text.split(token).collect() }))
+    Ok(strings(if limit > 0 {
+        text.splitn(limit as usize, token).collect()
+    } else {
+        text.split(token).collect()
+    }))
 }
 
 /// An array of strings.
@@ -317,7 +330,9 @@ pub(super) fn install(b: &mut Builder) {
         .method("String replace(CharSequence, CharSequence)", |_, a| {
             replace(a[0].text()?, chars(&a[1])?.as_str(), chars(&a[2])?.as_str())
         })
-        .method("boolean startsWith(String)", |_, a| Ok(Value::Bool(a[0].as_str()?.starts_with(a[1].as_str()?))))
+        .method("boolean startsWith(String)", |_, a| {
+            Ok(Value::Bool(a[0].as_str()?.starts_with(a[1].as_str()?)))
+        })
         .method("boolean startsWith(String, int)", |_, a| {
             let (own, at) = (a[0].text()?, a[2].to_i32());
             let within = usize::try_from(at).ok().filter(|at| *at <= own.len());
@@ -356,7 +371,9 @@ pub(super) fn install(b: &mut Builder) {
             Ok(stream::numbers(types::INT_STREAM, points))
         })
         .method("int length()", |_, a| Ok(Value::Int(chars(&a[0])?.len() as i32)))
-        .method("CharSequence subSequence(int, int)", |_, a| part(&*chars(&a[0])?, a[1].to_i32(), a[2].to_i32()))
+        .method("CharSequence subSequence(int, int)", |_, a| {
+            part(&*chars(&a[0])?, a[1].to_i32(), a[2].to_i32())
+        })
         .method("String replaceAll(Pattern, Function)", |vm, a| regex::replace(vm, a, usize::MAX))
         .method("String replaceFirst(Pattern, Function)", |vm, a| regex::replace(vm, a, 1))
         .method("String toString()", |_, a| Ok(Value::Str(chars(&a[0])?)));

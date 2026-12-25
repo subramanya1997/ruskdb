@@ -29,8 +29,13 @@ impl<'a> Compiler<'a> {
         let ty = match operand_type(op, a.ty, b.ty) {
             Some(ty) => ty,
             None => {
-                let message =
-                    format!("cannot apply the {} operator [{}] to the types [{}] and [{}]", word(op), ops::symbol(op), a.ty, b.ty);
+                let message = format!(
+                    "cannot apply the {} operator [{}] to the types [{}] and [{}]",
+                    word(op),
+                    ops::symbol(op),
+                    a.ty,
+                    b.ty
+                );
                 return compile_error(CLASS_CAST, pos, message);
             }
         };
@@ -161,7 +166,13 @@ impl<'a> Compiler<'a> {
 
     /// Without a type asked for from outside, both branches get the one that
     /// can hold either.
-    pub fn conditional(&mut self, three: [&'a Expr; 3], pos: u32, wanted: Option<Ty>, how: How) -> Compiled<Typed> {
+    pub fn conditional(
+        &mut self,
+        three: [&'a Expr; 3],
+        pos: u32,
+        wanted: Option<Ty>,
+        how: How,
+    ) -> Compiled<Typed> {
         let [cond, then, other] = three;
         self.mark(pos);
         let cond = self.value(cond, ty::BOOL, How::Implicit)?;
@@ -186,7 +197,14 @@ impl<'a> Compiler<'a> {
         Ok(self.typed(Op::Cond(three), ty, pos))
     }
 
-    pub fn elvis(&mut self, left: &'a Expr, right: &'a Expr, pos: u32, wanted: Option<Ty>, how: How) -> Compiled<Typed> {
+    pub fn elvis(
+        &mut self,
+        left: &'a Expr,
+        right: &'a Expr,
+        pos: u32,
+        wanted: Option<Ty>,
+        how: How,
+    ) -> Compiled<Typed> {
         if wanted.is_some_and(|ty| ty.is_primitive()) {
             return invalid(pos, "Elvis operator cannot return primitives");
         }
@@ -195,7 +213,9 @@ impl<'a> Compiler<'a> {
         match &a.node.op {
             Op::Null => return invalid(pos, "Extraneous elvis operator. LHS is null."),
             Op::Prim(_) | Op::Str(_) => return invalid(pos, "Extraneous elvis operator. LHS is a constant."),
-            _ if a.ty.is_primitive() => return invalid(pos, "Extraneous elvis operator. LHS is a primitive."),
+            _ if a.ty.is_primitive() => {
+                return invalid(pos, "Extraneous elvis operator. LHS is a primitive.");
+            }
             _ => {}
         }
         let mut b = self.expr_as(right, wanted, how)?;

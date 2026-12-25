@@ -74,7 +74,9 @@ pub(super) fn install(b: &mut Builder) {
         .method("List getValues()", |_, a| all(&a[0], Value::clone));
     b.class(types::BINARY_FIELD)
         .method("ByteBuffer get(ByteBuffer)", |_, a| Ok(converted(get(&a[0], 0, &a[1])?, buffer)))
-        .method("ByteBuffer get(int, ByteBuffer)", |_, a| Ok(converted(get(&a[0], a[1].to_i32(), &a[2])?, buffer)));
+        .method("ByteBuffer get(int, ByteBuffer)", |_, a| {
+            Ok(converted(get(&a[0], a[1].to_i32(), &a[2])?, buffer))
+        });
     b.class(types::DENSE_VECTOR_FIELD)
         .method("DenseVector get()", |_, a| {
             let none = || Value::obj(Vector { numbers: Box::default(), bytes: false });

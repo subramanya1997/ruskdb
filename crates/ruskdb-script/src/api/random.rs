@@ -170,13 +170,17 @@ pub(super) fn install(b: &mut Builder) {
                 Value::Double(if value >= high { high.next_down() } else { value })
             })
         })
-        .method("IntStream ints(long)", |_, a| many(a, types::INT_STREAM, |random| Value::Int(random.next(32))))
+        .method("IntStream ints(long)", |_, a| {
+            many(a, types::INT_STREAM, |random| Value::Int(random.next(32)))
+        })
         .method("IntStream ints(long, int, int)", |_, a| {
             let (low, high) = (a[2].to_i32(), a[3].to_i32());
             in_order(low < high)?;
             many(a, types::INT_STREAM, |random| Value::Int(random.between(low, high)))
         })
-        .method("LongStream longs(long)", |_, a| many(a, types::LONG_STREAM, |random| Value::Long(random.long())))
+        .method("LongStream longs(long)", |_, a| {
+            many(a, types::LONG_STREAM, |random| Value::Long(random.long()))
+        })
         .method("LongStream longs(long, long, long)", |_, a| {
             let (low, high) = (a[2].to_i64(), a[3].to_i64());
             in_order(low < high)?;
@@ -188,7 +192,9 @@ pub(super) fn install(b: &mut Builder) {
             into.edit(|items| {
                 for four in items.chunks_mut(4) {
                     let bits = random.next(32);
-                    four.iter_mut().zip(bits.to_le_bytes()).for_each(|(slot, b)| *slot = Value::Byte(b as i8));
+                    four.iter_mut()
+                        .zip(bits.to_le_bytes())
+                        .for_each(|(slot, b)| *slot = Value::Byte(b as i8));
                 }
             });
             Ok(Value::Null)

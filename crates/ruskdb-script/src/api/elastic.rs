@@ -75,7 +75,9 @@ fn install_vector(b: &mut Builder) {
     }
     .constant("DenseVector EMPTY", || Value::obj(Vector { numbers: Box::default(), bytes: false }))
     .method("int getDims()", |_, a| Ok(Value::Int(present(&a[0])?.numbers.len() as i32)))
-    .method("float getMagnitude()", |_, a| Ok(Value::Float(score::magnitude(&present(&a[0])?.numbers) as f32)))
+    .method("float getMagnitude()", |_, a| {
+        Ok(Value::Float(score::magnitude(&present(&a[0])?.numbers) as f32))
+    })
     .method("float[] getVector()", |_, a| {
         let numbers = present(&a[0])?.numbers.iter().map(|number| Value::Float(*number)).collect();
         Ok(Value::array(ty::FLOAT, numbers))
@@ -157,7 +159,9 @@ fn install_moving(b: &mut Builder) {
             Ok(Value::Double((squares / numbers.len() as f64).sqrt()))
         })
         .fixed("double linearWeightedAvg(double[])", |_, a| weighted(&a[0]))
-        .fixed("double ewma(double[], double)", |_, a| Ok(Value::Double(ewma(&present(&a[0])?, a[1].to_f64()))))
+        .fixed("double ewma(double[], double)", |_, a| {
+            Ok(Value::Double(ewma(&present(&a[0])?, a[1].to_f64())))
+        })
         .fixed("double holt(double[], double, double)", |_, a| {
             Ok(Value::Double(holt(&present(&a[0])?, a[1].to_f64(), a[2].to_f64())))
         })

@@ -53,7 +53,10 @@ impl<'a> Compiler<'a> {
             ExprKind::Binary(op, a, b) => self.binary(*op, a, b, pos),
             ExprKind::Compare(op, a, b) => self.comparison(*op, a, b, pos),
             ExprKind::Logic(and, a, b) => {
-                let two = Box::new((self.value(a, ty::BOOL, How::Implicit)?, self.value(b, ty::BOOL, How::Implicit)?));
+                let two = Box::new((
+                    self.value(a, ty::BOOL, How::Implicit)?,
+                    self.value(b, ty::BOOL, How::Implicit)?,
+                ));
                 Ok(self.typed(if *and { Op::And(two) } else { Op::Or(two) }, ty::BOOL, pos))
             }
             ExprKind::InstanceOf(inner, ty) => {
@@ -82,7 +85,10 @@ impl<'a> Compiler<'a> {
                 self.mark(pos);
                 let mut nodes = Vec::with_capacity(entries.len());
                 for (key, value) in entries {
-                    nodes.push((self.value(key, ty::DEF, How::Boxing)?, self.value(value, ty::DEF, How::Boxing)?));
+                    nodes.push((
+                        self.value(key, ty::DEF, How::Boxing)?,
+                        self.value(value, ty::DEF, How::Boxing)?,
+                    ));
                 }
                 Ok(self.typed(Op::Map(nodes.into()), ty::class(types::HASH_MAP), pos))
             }
@@ -211,11 +217,11 @@ impl<'a> Compiler<'a> {
 
     /// `params.name` and `doc['name'].value`, which are looked up once.
     fn shortcut(&mut self, on: &Expr, name: &str, pos: u32) -> Option<Typed> {
-        if self.is_global(on, Global::Params) {
-            if let Some(op) = self.param(name) {
-                self.mark(pos);
-                return Some(self.typed(op, ty::DEF, pos));
-            }
+        if self.is_global(on, Global::Params)
+            && let Some(op) = self.param(name)
+        {
+            self.mark(pos);
+            return Some(self.typed(op, ty::DEF, pos));
         }
         let field = self.doc_field(on)?;
         let op: fn(u32) -> Op = match name {
@@ -357,10 +363,11 @@ impl<'a> Compiler<'a> {
 
 /// `list.name`, where only numbers make sense.
 pub(super) fn bad_index<T>(name: &str, pos: u32) -> Compiled<T> {
-    let mut error = match compile_error::<T>(types::ILLEGAL_ARGUMENT, pos, format!("invalid list index [{name}]")) {
-        Err(error) => error,
-        Ok(value) => return Ok(value),
-    };
+    let mut error =
+        match compile_error::<T>(types::ILLEGAL_ARGUMENT, pos, format!("invalid list index [{name}]")) {
+            Err(error) => error,
+            Ok(value) => return Ok(value),
+        };
     error.inner = Some("number_format_exception");
     error.inner_message = Some(format!("For input string: \"{name}\""));
     Err(error)

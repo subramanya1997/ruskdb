@@ -7,8 +7,8 @@
 //! dropped and compare themselves where no interpreter is at hand.
 
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::error::{Result, Thrown, painless_error, throw, throw_bare};
 use crate::types;
@@ -27,7 +27,7 @@ pub struct Limits {
 
 impl Default for Limits {
     fn default() -> Self {
-        Self { loop_iterations: 1_000_000, memory: 64 << 20, work: 200_000_000 }
+        Self { loop_iterations: 1_000_000, memory: 64 << 20, work: 100_000_000 }
     }
 }
 
@@ -47,6 +47,9 @@ struct Meter {
     reserve: Cell<u64>,
     loops: Cell<u32>,
     depth: Cell<u32>,
+    /// Set once the run went too deep, which ends it. Comparing two values
+    /// cannot fail, and would otherwise go down the next branch as far.
+    overflown: Cell<bool>,
 }
 
 thread_local! {
@@ -58,6 +61,7 @@ thread_local! {
             reserve: Cell::new(0),
             loops: Cell::new(0),
             depth: Cell::new(0),
+            overflown: Cell::new(false),
         }
     };
 }
@@ -70,6 +74,7 @@ pub(crate) struct Saved {
     reserve: u64,
     loops: u32,
     depth: u32,
+    overflown: bool,
 }
 
 /// Memory that values on this thread take now.
@@ -87,6 +92,7 @@ pub(crate) fn enter(limits: &Limits, baseline: usize) -> Saved {
             reserve: m.reserve.replace(limits.work - first as u64),
             loops: m.loops.replace(limits.loop_iterations),
             depth: m.depth.get(),
+            overflown: m.overflown.replace(false),
         }
     })
 }
@@ -99,6 +105,7 @@ impl Drop for Saved {
             m.reserve.set(self.reserve);
             m.loops.set(self.loops);
             m.depth.set(self.depth);
+            m.overflown.set(self.overflown);
         });
     }
 }
@@ -204,7 +211,7 @@ pub(crate) fn work(steps: usize) {
 /// such as comparing two values, stops early when it is.
 #[inline]
 pub(crate) fn exhausted() -> bool {
-    METER.with(|m| m.slice.get() < 0 && m.reserve.get() == 0)
+    METER.with(|m| m.slice.get() < 0 && m.reserve.get() <= m.slice.get().unsigned_abs())
 }
 
 /// Fails if the run has used too much, or was cancelled.
@@ -240,6 +247,9 @@ impl Meter {
         if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
             return Err(throw(types::TASK_CANCELLED, "the script was cancelled"));
         }
+        if self.overflown.get() {
+            return Err(throw_bare(types::STACK_OVERFLOW));
+        }
         let owed = -self.slice.get();
         let reserve = self.reserve.get();
         if owed > 0 && reserve <= owed as u64 {
@@ -260,6 +270,9 @@ pub(crate) fn descend(levels: u32) -> Result<Depth> {
     METER.with(|m| {
         let depth = m.depth.get().saturating_add(levels);
         if depth > MAX_DEPTH {
+            m.overflown.set(true);
+            m.slice.set(-1);
+            m.reserve.set(0);
             return Err(throw_bare(types::STACK_OVERFLOW));
         }
         m.depth.set(depth);

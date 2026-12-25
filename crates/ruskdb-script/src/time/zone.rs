@@ -40,7 +40,7 @@ pub(crate) fn show_offset(offset: i32) -> String {
     let size = offset.unsigned_abs();
     let sign = if offset < 0 { '-' } else { '+' };
     let mut text = format!("{sign}{:02}:{:02}", size / 3600, size / 60 % 60);
-    if size % 60 > 0 {
+    if !size.is_multiple_of(60) {
         text.push_str(&format!(":{:02}", size % 60));
     }
     text
@@ -78,7 +78,9 @@ pub(crate) fn read_offset(text: &str) -> Result<i32> {
         }
         let value: i64 = part.parse().map_err(|_| invalid())?;
         if unit < 3600 && value > 59 {
-            return Err(date_time(format!("Zone offset minutes not in valid range: value {value} is not in the range 0 to 59")));
+            return Err(date_time(format!(
+                "Zone offset minutes not in valid range: value {value} is not in the range 0 to 59"
+            )));
         }
         seconds += value * unit;
     }
@@ -93,13 +95,14 @@ impl Zone {
             return read_offset(id).map(Zone::Offset);
         }
         for prefix in ["UTC", "GMT", "UT"] {
-            if let Some(rest) = id.strip_prefix(prefix) {
-                if rest.starts_with(['+', '-']) {
-                    let offset = read_offset(rest)?;
-                    let zone = jiff::tz::Offset::from_seconds(offset).map(TimeZone::fixed);
-                    let shown = if offset == 0 { prefix.to_string() } else { format!("{prefix}{}", show_offset(offset)) };
-                    return zone.map(|z| Zone::Region(z, shown.into())).map_err(|e| date_time(e.to_string()));
-                }
+            if let Some(rest) = id.strip_prefix(prefix)
+                && rest.starts_with(['+', '-'])
+            {
+                let offset = read_offset(rest)?;
+                let zone = jiff::tz::Offset::from_seconds(offset).map(TimeZone::fixed);
+                let shown =
+                    if offset == 0 { prefix.to_string() } else { format!("{prefix}{}", show_offset(offset)) };
+                return zone.map(|z| Zone::Region(z, shown.into())).map_err(|e| date_time(e.to_string()));
             }
         }
         let known = id.len() >= 2 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"/._~+-".contains(&b));
@@ -156,7 +159,9 @@ impl Zone {
     pub fn changes_after(&self, at: Instant) -> bool {
         match self {
             Zone::Offset(_) => false,
-            Zone::Region(zone, _) => zone.following(timestamp(at)).take(2).any(|change| change.dst().is_dst()),
+            Zone::Region(zone, _) => {
+                zone.following(timestamp(at)).take(2).any(|change| change.dst().is_dst())
+            }
         }
     }
 

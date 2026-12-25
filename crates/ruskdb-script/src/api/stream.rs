@@ -59,7 +59,9 @@ impl Object for Stream {
         visit(&plan.from);
         for step in &plan.steps {
             match step {
-                Step::Map(f, _) | Step::FlatMap(f) | Step::Filter(f) | Step::Peek(f) | Step::Sort(f, _) => visit(f),
+                Step::Map(f, _) | Step::FlatMap(f) | Step::Filter(f) | Step::Peek(f) | Step::Sort(f, _) => {
+                    visit(f)
+                }
                 _ => {}
             }
         }
@@ -218,12 +220,12 @@ impl Running {
     /// Lets the elements go on that waited to be sorted.
     fn release(&mut self, vm: &mut Vm) -> Result<bool> {
         for (at, step) in self.steps.iter_mut().enumerate() {
-            if let Step::Sort(by, held) = step {
-                if let Some(items) = held.take() {
-                    let sorted = list::sort(vm, items, by)?;
-                    self.inputs.push((at + 1, Charged::new(sorted)));
-                    return Ok(true);
-                }
+            if let Step::Sort(by, held) = step
+                && let Some(items) = held.take()
+            {
+                let sorted = list::sort(vm, items, by)?;
+                self.inputs.push((at + 1, Charged::new(sorted)));
+                return Ok(true);
             }
         }
         Ok(false)
@@ -504,7 +506,11 @@ impl Tally {
 
     fn add(&mut self, item: &Value) {
         self.count += 1;
-        if self.kind == ty::DOUBLE { self.sum.add(item.to_f64()) } else { self.whole = self.whole.wrapping_add(item.to_i64()) }
+        if self.kind == ty::DOUBLE {
+            self.sum.add(item.to_f64())
+        } else {
+            self.whole = self.whole.wrapping_add(item.to_i64())
+        }
         self.stretch(item);
     }
 
@@ -561,7 +567,9 @@ pub(crate) fn statistics(kind: Ty, items: impl Iterator<Item = Value>) -> Value 
 }
 
 fn tally(on: &Value) -> Result<&RefCell<Tally>> {
-    on.as_obj::<Statistics>().map(|s| &s.0).ok_or_else(|| wrong_class(on, ty::class(types::DOUBLE_STATISTICS)))
+    on.as_obj::<Statistics>()
+        .map(|s| &s.0)
+        .ok_or_else(|| wrong_class(on, ty::class(types::DOUBLE_STATISTICS)))
 }
 
 fn combine(_: &mut Vm, args: &[Value]) -> Result {

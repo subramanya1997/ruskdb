@@ -7,7 +7,7 @@ use num_traits::{One, Signed, ToPrimitive, Zero};
 use serde_json::value::RawValue;
 
 use super::Builder;
-use crate::error::{Result, arithmetic, illegal_argument, number_format, null_pointer};
+use crate::error::{Result, arithmetic, illegal_argument, null_pointer, number_format};
 use crate::meter;
 use crate::ops::wrong_class;
 use crate::text::{Out, java_double};
@@ -192,7 +192,10 @@ impl Decimal {
         };
         let (whole, fraction) = number.split_once('.').unwrap_or((number, ""));
         let digits = format!("{whole}{fraction}");
-        if digits.is_empty() || digits.len() as i64 > MAX_DIGITS || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        if digits.is_empty()
+            || digits.len() as i64 > MAX_DIGITS
+            || !digits.bytes().all(|b| b.is_ascii_digit())
+        {
             return None;
         }
         meter::work(digits.len() / 8);
@@ -285,7 +288,11 @@ impl Decimal {
     fn divided(&self, by: &Decimal, to: MathContext) -> Result<Decimal> {
         let preferred = self.scale as i64 - by.scale as i64;
         if by.digits.is_zero() {
-            return Err(arithmetic(if self.digits.is_zero() { "Division undefined" } else { "Division by zero" }));
+            return Err(arithmetic(if self.digits.is_zero() {
+                "Division undefined"
+            } else {
+                "Division by zero"
+            }));
         }
         if self.digits.is_zero() {
             let scale = preferred.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
@@ -324,7 +331,11 @@ impl Decimal {
 
     fn divided_at(&self, by: &Decimal, shift: i64, mode: Rounding) -> Result<BigInt> {
         let (mut a, mut b) = (self.digits.clone(), by.digits.clone());
-        if shift >= 0 { a *= ten_to(shift)? } else { b *= ten_to(-shift)? }
+        if shift >= 0 {
+            a *= ten_to(shift)?
+        } else {
+            b *= ten_to(-shift)?
+        }
         divide_rounded(&sized(a)?, &sized(b)?, mode)
     }
 
@@ -332,11 +343,19 @@ impl Decimal {
     fn divided_whole(&self, by: &Decimal) -> Result<Decimal> {
         let preferred = (self.scale as i64 - by.scale as i64).clamp(i32::MIN as i64, i32::MAX as i64) as i32;
         if by.digits.is_zero() {
-            return Err(arithmetic(if self.digits.is_zero() { "Division undefined" } else { "Division by zero" }));
+            return Err(arithmetic(if self.digits.is_zero() {
+                "Division undefined"
+            } else {
+                "Division by zero"
+            }));
         }
         let (a, b, _) = self.aligned(by)?;
         let whole = Decimal::new(a / b, 0);
-        if preferred >= 0 { whole.with_scale(preferred, Rounding::Unnecessary) } else { Ok(whole.stripped(preferred as i64)) }
+        if preferred >= 0 {
+            whole.with_scale(preferred, Rounding::Unnecessary)
+        } else {
+            Ok(whole.stripped(preferred as i64))
+        }
     }
 
     fn rest(&self, by: &Decimal) -> Result<Decimal> {
@@ -415,9 +434,11 @@ impl Decimal {
 
     /// With one digit before the point and so many after it.
     pub fn scientific(&self, places: usize) -> Result<String> {
-        let rounded = self.clone().rounded(MathContext { precision: places as i64 + 1, mode: Rounding::HalfUp })?;
+        let rounded =
+            self.clone().rounded(MathContext { precision: places as i64 + 1, mode: Rounding::HalfUp })?;
         let digits = format!("{:0<1$}", rounded.digits.magnitude().to_string(), places + 1);
-        let size = if rounded.digits.is_zero() { 0 } else { precision(&rounded.digits) - 1 - rounded.scale as i64 };
+        let size =
+            if rounded.digits.is_zero() { 0 } else { precision(&rounded.digits) - 1 - rounded.scale as i64 };
         let (whole, fraction) = digits.split_at(1);
         let point = if places == 0 { "" } else { "." };
         let sign = if size < 0 { '-' } else { '+' };
@@ -426,7 +447,8 @@ impl Decimal {
 
     /// The power of ten of the first digit once rounded to so many digits.
     pub fn magnitude_after(&self, digits: usize) -> Result<Option<i64>> {
-        let rounded = self.clone().rounded(MathContext { precision: digits as i64, mode: Rounding::HalfUp })?;
+        let rounded =
+            self.clone().rounded(MathContext { precision: digits as i64, mode: Rounding::HalfUp })?;
         let zero = rounded.digits.is_zero();
         Ok((!zero).then(|| precision(&rounded.digits) - 1 - rounded.scale as i64))
     }
@@ -619,9 +641,15 @@ pub(super) fn install(b: &mut Builder) {
         .method("int getPrecision()", |_, a| Ok(Value::Int(context(&a[0])?.precision as i32)))
         .method("RoundingMode getRoundingMode()", |_, a| Ok(Value::obj(context(&a[0])?.mode)))
         .constant("MathContext UNLIMITED", || Value::obj(EXACT))
-        .constant("MathContext DECIMAL32", || Value::obj(MathContext { precision: 7, mode: Rounding::HalfEven }))
-        .constant("MathContext DECIMAL64", || Value::obj(MathContext { precision: 16, mode: Rounding::HalfEven }))
-        .constant("MathContext DECIMAL128", || Value::obj(MathContext { precision: 34, mode: Rounding::HalfEven }));
+        .constant("MathContext DECIMAL32", || {
+            Value::obj(MathContext { precision: 7, mode: Rounding::HalfEven })
+        })
+        .constant("MathContext DECIMAL64", || {
+            Value::obj(MathContext { precision: 16, mode: Rounding::HalfEven })
+        })
+        .constant("MathContext DECIMAL128", || {
+            Value::obj(MathContext { precision: 34, mode: Rounding::HalfEven })
+        });
     b.class(types::ROUNDING_MODE)
         .fixed("RoundingMode valueOf(String)", |_, a| {
             let name = a[0].as_str()?;
@@ -699,14 +727,19 @@ fn install_whole(b: &mut Builder) {
             Ok(Value::Int(if number.is_negative() { (!number.clone()).bits() } else { number.bits() } as i32))
         })
         .method("byte byteValueExact()", |_, a| {
-            as_whole(&a[0])?.to_i8().map(Value::Byte).ok_or_else(|| arithmetic("BigInteger out of byte range"))
+            as_whole(&a[0])?
+                .to_i8()
+                .map(Value::Byte)
+                .ok_or_else(|| arithmetic("BigInteger out of byte range"))
         })
         .method("BigInteger clearBit(int)", |_, a| {
             let mut number = as_whole(&a[0])?.clone();
             number.set_bit(bit_index(&a[1])?, false);
             whole(number)
         })
-        .method("int compareTo(BigInteger)", |_, a| Ok(Value::Int(as_whole(&a[0])?.cmp(as_whole(&a[1])?) as i32)))
+        .method("int compareTo(BigInteger)", |_, a| {
+            Ok(Value::Int(as_whole(&a[0])?.cmp(as_whole(&a[1])?) as i32))
+        })
         .method("BigInteger divide(BigInteger)", |_, a| {
             by_zero(as_whole(&a[1])?)?;
             whole(as_whole(&a[0])? / as_whole(&a[1])?)
@@ -738,10 +771,16 @@ fn install_whole(b: &mut Builder) {
             as_whole(&a[0])?.to_i32().map(Value::Int).ok_or_else(|| arithmetic("BigInteger out of int range"))
         })
         .method("long longValueExact()", |_, a| {
-            as_whole(&a[0])?.to_i64().map(Value::Long).ok_or_else(|| arithmetic("BigInteger out of long range"))
+            as_whole(&a[0])?
+                .to_i64()
+                .map(Value::Long)
+                .ok_or_else(|| arithmetic("BigInteger out of long range"))
         })
         .method("short shortValueExact()", |_, a| {
-            as_whole(&a[0])?.to_i16().map(Value::Short).ok_or_else(|| arithmetic("BigInteger out of short range"))
+            as_whole(&a[0])?
+                .to_i16()
+                .map(Value::Short)
+                .ok_or_else(|| arithmetic("BigInteger out of short range"))
         })
         .method("BigInteger max(BigInteger)", |_, a| {
             Ok(if as_whole(&a[0])? > as_whole(&a[1])? { a[0].clone() } else { a[1].clone() })
@@ -821,7 +860,11 @@ fn work_of_powers(bits: u64) -> Result<()> {
 
 fn power_fits(number: &BigInt, power: u32) -> Result<()> {
     let small = number.magnitude().bits() <= 1;
-    if !small && (number.bits() - 1).saturating_mul(power as u64) > MAX_BITS { Err(too_large()) } else { Ok(()) }
+    if !small && (number.bits() - 1).saturating_mul(power as u64) > MAX_BITS {
+        Err(too_large())
+    } else {
+        Ok(())
+    }
 }
 
 /// Runs an operation on two decimals, and rounds if there is a context.
@@ -929,7 +972,9 @@ fn install_decimal(b: &mut Builder) {
         .method("BigDecimal multiply(BigDecimal)", multiply)
         .method("BigDecimal multiply(BigDecimal, MathContext)", multiply)
         .method("BigDecimal negate()", |_, a| decimal(dec(&a[0])?.negated()))
-        .method("BigDecimal negate(MathContext)", |_, a| decimal(dec(&a[0])?.negated().rounded(context(&a[1])?)?))
+        .method("BigDecimal negate(MathContext)", |_, a| {
+            decimal(dec(&a[0])?.negated().rounded(context(&a[1])?)?)
+        })
         .method("BigDecimal plus()", |_, a| Ok(a[0].clone()))
         .method("BigDecimal plus(MathContext)", |_, a| decimal(dec(&a[0])?.clone().rounded(context(&a[1])?)?))
         .method("BigDecimal pow(int)", power)
@@ -937,7 +982,9 @@ fn install_decimal(b: &mut Builder) {
         .method("int precision()", |_, a| Ok(Value::Int(precision(&dec(&a[0])?.digits) as i32)))
         .method("BigDecimal remainder(BigDecimal)", remainder)
         .method("BigDecimal remainder(BigDecimal, MathContext)", remainder)
-        .method("BigDecimal round(MathContext)", |_, a| decimal(dec(&a[0])?.clone().rounded(context(&a[1])?)?))
+        .method("BigDecimal round(MathContext)", |_, a| {
+            decimal(dec(&a[0])?.clone().rounded(context(&a[1])?)?)
+        })
         .method("int scale()", |_, a| Ok(Value::Int(dec(&a[0])?.scale)))
         .method("BigDecimal scaleByPowerOfTen(int)", |_, a| {
             let number = dec(&a[0])?;

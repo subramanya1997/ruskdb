@@ -2,8 +2,8 @@
 
 use std::rc::Rc;
 
-use super::collections::{add, elements};
 use super::Builder;
+use super::collections::{add, elements};
 use crate::error::{Result, throw_bare};
 use crate::map::{Map, MapKind};
 use crate::ops::wrong_class;
@@ -17,10 +17,10 @@ fn cursor(on: &Value) -> Result<&Cursor> {
     on.as_obj::<Cursor>().ok_or_else(|| wrong_class(on, ty::class(types::ITERATOR)))
 }
 
-fn next(vm: &mut Vm, on: &Value) -> Result<Option<Value>> {
+fn next(on: &Value) -> Result<Option<Value>> {
     // An iterator that is asked for more by what it calls cannot go on.
     let mut walk = cursor(on)?.0.try_borrow_mut().map_err(|_| throw_bare(types::ILLEGAL_STATE))?;
-    walk.next(vm)
+    walk.next()
 }
 
 /// `doubleValue()` of what has to be a number.
@@ -29,7 +29,9 @@ pub(crate) fn number(value: &Value) -> Result<f64> {
         return Ok(value.to_f64());
     }
     if value.is_null() {
-        return Err(crate::error::null_pointer("Cannot invoke \"java.lang.Number.doubleValue()\" because a value is null"));
+        return Err(crate::error::null_pointer(
+            "Cannot invoke \"java.lang.Number.doubleValue()\" because a value is null",
+        ));
     }
     super::big::to_f64(value).ok_or_else(|| wrong_class(value, ty::class(types::NUMBER)))
 }
@@ -48,16 +50,15 @@ pub(crate) fn join(vm: &mut Vm, items: &Value, separator: &str) -> Result {
 pub(super) fn install(b: &mut Builder) {
     b.class(types::ITERATOR)
         .method("void forEachRemaining(Consumer)", |vm, a| {
-            while let Some(item) = next(vm, &a[0])? {
+            while let Some(item) = next(&a[0])? {
                 vm.call(&a[1], &[item])?;
             }
             Ok(Value::Null)
         })
-        .method("boolean hasNext()", |vm, a| {
-            let Ok(mut walk) = cursor(&a[0])?.0.try_borrow_mut() else { return Ok(Value::Bool(false)) };
-            walk.has_next(vm).map(Value::Bool)
+        .method("boolean hasNext()", |_, a| {
+            Ok(Value::Bool(cursor(&a[0])?.0.try_borrow().is_ok_and(|walk| walk.has_next())))
         })
-        .method("def next()", |vm, a| next(vm, &a[0])?.ok_or_else(|| throw_bare(types::NO_SUCH_ELEMENT)))
+        .method("def next()", |_, a| next(&a[0])?.ok_or_else(|| throw_bare(types::NO_SUCH_ELEMENT)))
         .method("void remove()", |_, a| {
             if let Ok(mut walk) = cursor(&a[0])?.0.try_borrow_mut() {
                 walk.remove()?;
@@ -65,30 +66,36 @@ pub(super) fn install(b: &mut Builder) {
             Ok(Value::Null)
         });
     b.class(types::LIST_ITERATOR)
-        .method("void add(def)", |_, a| in_list(&a[0], |list, at, _| {
-            super::collections::may_resize(list)?;
-            list.extend(*at, vec![a[1].clone()])?;
-            *at += 1;
-            Ok(Value::Null)
-        }))
+        .method("void add(def)", |_, a| {
+            in_list(&a[0], |list, at, _| {
+                super::collections::may_resize(list)?;
+                list.extend(*at, vec![a[1].clone()])?;
+                *at += 1;
+                Ok(Value::Null)
+            })
+        })
         .method("boolean hasPrevious()", |_, a| in_list(&a[0], |_, at, _| Ok(Value::Bool(*at > 0))))
         .method("int nextIndex()", |_, a| in_list(&a[0], |_, at, _| Ok(Value::Int(*at as i32))))
-        .method("def previous()", |_, a| in_list(&a[0], |list, at, last| {
-            let place = at.checked_sub(1).ok_or_else(|| throw_bare(types::NO_SUCH_ELEMENT))?;
-            *at = place;
-            *last = Some(place);
-            Ok(list.get(place).unwrap_or_default())
-        }))
+        .method("def previous()", |_, a| {
+            in_list(&a[0], |list, at, last| {
+                let place = at.checked_sub(1).ok_or_else(|| throw_bare(types::NO_SUCH_ELEMENT))?;
+                *at = place;
+                *last = Some(place);
+                Ok(list.get(place).unwrap_or_default())
+            })
+        })
         .method("int previousIndex()", |_, a| in_list(&a[0], |_, at, _| Ok(Value::Int(*at as i32 - 1))))
-        .method("void set(def)", |_, a| in_list(&a[0], |list, _, last| match last {
-            Some(at) => {
-                list.set(*at, a[1].clone());
-                Ok(Value::Null)
-            }
-            None => Err(throw_bare(types::ILLEGAL_STATE)),
-        }));
+        .method("void set(def)", |_, a| {
+            in_list(&a[0], |list, _, last| match last {
+                Some(at) => {
+                    list.set(*at, a[1].clone());
+                    Ok(Value::Null)
+                }
+                None => Err(throw_bare(types::ILLEGAL_STATE)),
+            })
+        });
     b.class(types::PRIMITIVE_ITERATOR).method("void forEachRemaining(def)", |vm, a| {
-        while let Some(item) = next(vm, &a[0])? {
+        while let Some(item) = next(&a[0])? {
             vm.call(&a[1], &[item])?;
         }
         Ok(Value::Null)
@@ -97,10 +104,7 @@ pub(super) fn install(b: &mut Builder) {
 }
 
 /// Works on the place of an iterator in a list. The changes made are its own.
-fn in_list(
-    on: &Value,
-    work: impl FnOnce(&Rc<List>, &mut usize, &mut Option<usize>) -> Result,
-) -> Result {
+fn in_list(on: &Value, work: impl FnOnce(&Rc<List>, &mut usize, &mut Option<usize>) -> Result) -> Result {
     let Ok(mut walk) = cursor(on)?.0.try_borrow_mut() else { return Err(throw_bare(types::ILLEGAL_STATE)) };
     match &mut *walk {
         Walk::List { list, at, changes, last } => {
@@ -136,7 +140,7 @@ fn install_additions(b: &mut Builder) {
         .method("Iterator iterator()", |vm, a| Ok(Cursor::value(Walk::over(vm, &a[0])?)))
         .method("void forEach(Consumer)", |vm, a| {
             let mut walk = Walk::over(vm, &a[0])?;
-            while let Some(item) = walk.next(vm)? {
+            while let Some(item) = walk.next()? {
                 vm.call(&a[1], &[item])?;
             }
             Ok(Value::Null)
