@@ -37,7 +37,8 @@ impl Default for AggregationRules {
 /// Memory the collectors of one request may hold at a time.
 const MAX_BYTES: u64 = 500 << 20;
 
-/// A document that is in none of the buckets.
+/// The bucket of a document that is in none of them, and the number of a
+/// bucket that no document is in.
 pub(crate) const NOWHERE: u32 = u32::MAX;
 
 /// Which bucket of the parent the documents of a block are in.
@@ -91,7 +92,8 @@ pub(crate) trait Collector {
     }
 
     /// What was gathered for each of these buckets of the parent, some of
-    /// which may not have got any document. Called once.
+    /// which may not have got any document. Several of them may be
+    /// [`NOWHERE`]. Called once.
     fn finish(&mut self, owners: &[u32]) -> Result<Vec<Partial>>;
 
     /// A number of each of the answers as they stand, to order the parent's
@@ -431,6 +433,15 @@ impl Later {
         }
         Ok(())
     }
+}
+
+/// The numbers of the buckets inside of these, where each has `width` of them
+/// one after the other. What is inside of [`NOWHERE`] is nowhere as well.
+pub(crate) fn inside_of(owners: &[u32], width: usize) -> Vec<u32> {
+    let number = |owner: u32, place: usize| {
+        u32::try_from(u64::from(owner) * width as u64 + place as u64).unwrap_or(NOWHERE)
+    };
+    owners.iter().flat_map(|&owner| (0..width).map(move |place| number(owner, place))).collect()
 }
 
 /// The error for an answer with more buckets than anyone may ask for.
