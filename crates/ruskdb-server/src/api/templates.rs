@@ -452,6 +452,7 @@ fn simulated(all: &Templates, name: &str, index: &str, params: &Params) -> Resul
     if template.data_stream.is_some() {
         prepare(&mut design.config, None)?;
     }
+    ruskdb_split::complete(&mut design.config);
     let components = template.composed_of.iter().filter_map(|name| all.component.get(name));
     let contents = components.map(|component| &component.template).chain(&template.template);
     let mut aliases = BTreeMap::new();

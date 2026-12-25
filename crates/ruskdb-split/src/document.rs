@@ -181,7 +181,8 @@ impl Tree {
             keep: said(config.mapping.options.get("synthetic_source_keep")).unwrap_or_default(),
             ..Node::default()
         };
-        let keep = said(config.settings.get("mapping.synthetic_source_keep")).unwrap_or_default();
+        let keep = config.setting("mapping.synthetic_source_keep");
+        let keep = said(keep.as_deref()).unwrap_or_default();
         for (name, field) in properties {
             root.describe(name, field, keep)?;
         }

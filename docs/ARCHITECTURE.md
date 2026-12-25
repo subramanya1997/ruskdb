@@ -619,6 +619,21 @@ What is different from Elasticsearch:
 - There is no downsampling, and no `time_series_metric: position` as long as
   there are no `geo_point` fields.
 
+### Logs
+
+`index.mode: logsdb` is for lines of logs, where a document with a field that
+is wrong is better than none. Every document needs one `@timestamp`. Other
+values that cannot be read, words of more than 8191 characters and new fields
+beyond the limit are left out of the index and noted in `_ignored`. The mode
+only has other defaults for the settings that say so (`IndexMode::usual`), and
+each can be given to an index of any mode.
+
+Documents stay in the order of arrival, as in all indexes here. In
+Elasticsearch they are sorted by `host.name` and `@timestamp`: there results
+without a `sort` come in that order, and the columns get smaller.
+`index.sort.*` and `index.logsdb.route_on_sort_fields` are refused. The source
+is stored as it was sent unless `index.mapping.source.mode` says otherwise.
+
 ### Text analysis and synonyms
 
 Each text field has an analyzer: a tokenizer followed by filters. Analyzers

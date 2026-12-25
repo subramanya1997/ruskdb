@@ -151,13 +151,19 @@ pub fn check_times(before: &IndexConfig, now: &IndexConfig) -> Result<()> {
 
 /// Adds to the mapping of a new index what its mode wants to be there.
 pub fn complete(config: &mut IndexConfig) {
-    if config.mode() != IndexMode::TimeSeries {
-        return;
+    if config.mode() != IndexMode::Standard {
+        let wanted = || Value::Object(Map::from_iter([("enabled".to_owned(), Value::Bool(true))]));
+        config.mapping.options.entry("_data_stream_timestamp".to_owned()).or_insert_with(wanted);
+        if config.mapping.get(TIMESTAMP).is_none() {
+            config.mapping.properties.insert(TIMESTAMP.to_owned(), FieldMapping::new(Kind::Date));
+        }
     }
-    let wanted = || Value::Object(Map::from_iter([("enabled".to_owned(), Value::Bool(true))]));
-    config.mapping.options.entry("_data_stream_timestamp".to_owned()).or_insert_with(wanted);
-    if config.mapping.get(TIMESTAMP).is_none() {
-        config.mapping.properties.insert(TIMESTAMP.to_owned(), FieldMapping::new(Kind::Date));
+    // Leaving out times that cannot be read is fine for all other fields.
+    if config.mapping.wants_timestamp() && config.is_set("mapping.ignore_malformed") {
+        let time = config.mapping.properties.get_mut(TIMESTAMP);
+        if let Some(time) = time.filter(|time| matches!(time.kind, Kind::Date | Kind::DateNanos)) {
+            time.options.entry("ignore_malformed".to_owned()).or_insert(Value::Bool(false));
+        }
     }
 }
 
@@ -199,26 +205,28 @@ pub(crate) fn check(config: &IndexConfig) -> Result<()> {
     if leaves.iter().filter(|leaf| is_dimension(leaf.field)).count() as u64 > most {
         return Err(Error::invalid(format!("Limit of total dimension fields [{most}] has been exceeded")));
     }
-    let Some(Settings { routing_path, .. }) = settings else { return Ok(()) };
     let Mapping { options, .. } = &config.mapping;
     let says = |name: &str, option: &str| options.get(name).and_then(|options| options.get(option));
+    if config.mode() != IndexMode::Standard {
+        let mode = config.settings.get("mapping.source.mode").map(|mode| java_text(mode).to_lowercase());
+        if mode.as_deref() == Some("disabled") || says("_source", "enabled") == Some(&Value::Bool(false)) {
+            let name = config.mode().name();
+            let reason = format!("_source can not be disabled in index using [{name}] index mode");
+            return Err(mapping_error(format!("Failed to parse mapping: {reason}")));
+        }
+        let is_partial = says("_source", "includes").or(says("_source", "excludes")).is_some();
+        if is_partial && mode.as_deref() != Some("stored") {
+            let reason = "filtering the stored _source is incompatible with synthetic source";
+            return Err(mapping_error(format!("Failed to parse mapping: {reason}")));
+        }
+    }
+    let Some(Settings { routing_path, .. }) = settings else { return Ok(()) };
     if says("_data_stream_timestamp", "enabled").is_some_and(|enabled| java_text(enabled) == "false") {
         let reason = "[_data_stream_timestamp] meta field has been disabled";
         return Err(Problem::new(500, "illegal_state_exception", reason).into());
     }
     if says("_routing", "required").is_some_and(|required| java_text(required) == "true") {
         return Err(Error::invalid(NO_ROUTING));
-    }
-    let disabled = config.settings.get("mapping.source.mode").map(java_text);
-    if disabled.is_some_and(|mode| mode.eq_ignore_ascii_case("disabled"))
-        || says("_source", "enabled") == Some(&Value::Bool(false))
-    {
-        let reason = "_source can not be disabled in index using [time_series] index mode";
-        return Err(mapping_error(format!("Failed to parse mapping: {reason}")));
-    }
-    if says("_source", "includes").or(says("_source", "excludes")).is_some() {
-        let reason = "filtering the stored _source is incompatible with synthetic source";
-        return Err(mapping_error(format!("Failed to parse mapping: {reason}")));
     }
     check_path(&config.mapping, &leaves, &routing_path)
 }

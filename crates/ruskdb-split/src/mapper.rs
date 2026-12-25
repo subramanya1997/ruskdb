@@ -240,13 +240,11 @@ fn whole() -> TextOptions {
 const NOT_YET: &[&str] = &["script", "on_script_error"];
 
 /// A setting of the index that fields may override.
-fn setting(config: &IndexConfig, name: &str) -> Option<Value> {
-    let value = config.settings.get(&format!("mapping.{name}"))?;
+pub(crate) fn setting(config: &IndexConfig, name: &str) -> Option<Value> {
+    let value = config.setting(&format!("mapping.{name}"))?;
     // Settings are often given as text.
-    Some(match value.as_str() {
-        Some(text) => serde_json::from_str(text).unwrap_or_else(|_| value.clone()),
-        None => value.clone(),
-    })
+    let read = value.as_str().and_then(|text| serde_json::from_str(text).ok());
+    Some(read.unwrap_or_else(|| value.into_owned()))
 }
 
 /// What a field says about itself, or else its index.

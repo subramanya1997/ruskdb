@@ -157,7 +157,7 @@ impl IndexConfig {
 
     /// Whether a setting that is on or off is on.
     pub fn is_set(&self, setting: &str) -> bool {
-        match self.settings.get(setting) {
+        match self.setting(setting).as_deref() {
             Some(Value::String(value)) => value == "true",
             Some(value) => value == &Value::Bool(true),
             None => false,

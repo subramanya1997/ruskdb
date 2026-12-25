@@ -38,6 +38,7 @@ const KNOWN: &[&str] = &[
     "indexing.",
     "lifecycle.",
     "load_fixed_bitset_filters_eagerly",
+    "logsdb.route_on_sort_fields",
     "look_ahead_time",
     "look_back_time",
     "mapping.array_objects.limit",
@@ -105,8 +106,14 @@ const KNOWN: &[&str] = &[
 
 /// Settings that change what is stored or found in ways not built yet. An
 /// index that quietly behaved otherwise would be worse than none.
-const NOT_YET: &[&str] =
-    &["default_pipeline", "final_pipeline", "routing_partition_size", "similarity.", "sort."];
+const NOT_YET: &[&str] = &[
+    "default_pipeline",
+    "final_pipeline",
+    "logsdb.route_on_sort_fields",
+    "routing_partition_size",
+    "similarity.",
+    "sort.",
+];
 
 fn check_source_mode(mode: &str) -> Result<()> {
     check_mode(mode).map_err(Error::invalid)?;
@@ -222,6 +229,7 @@ pub(crate) fn apply(config: &mut IndexConfig, settings: &Value) -> Result<()> {
         Some(mode) => IndexMode::parse(&mode).is_ok_and(|mode| mode == IndexMode::TimeSeries),
         None => config.mode() == IndexMode::TimeSeries,
     };
+    let sorts = is_series || flat.contains_key("sort.field");
     for (name, value) in flat {
         if name == "analysis" || name.starts_with("analysis.") {
             continue;
@@ -262,6 +270,11 @@ pub(crate) fn apply(config: &mut IndexConfig, settings: &Value) -> Result<()> {
             "mapping.source.mode" => check_source_mode(&text)?,
             "mapping.synthetic_source_keep" if text.eq_ignore_ascii_case("all") => {
                 return Err(Error::invalid(format!("index.{name} can't be set to [all]")));
+            }
+            "sort.order" | "sort.missing" | "sort.mode" if !sorts => {
+                return Err(Error::invalid(format!(
+                    "setting [index.{name}] requires [index.sort.field] to be configured"
+                )));
             }
             name if is_among(NOT_YET, name)
                 && text != "false"
@@ -525,8 +538,10 @@ impl View {
             settings.insert("index.version.created_string".into(), format.into());
         }
         let defaults = self.defaults.then(|| {
+            let mode = manifest.config.mode();
+            let usual = |rule: &setting_rules::Rule| mode.usual(rule.name).unwrap_or(rule.default);
             let missing =
-                setting_rules::RULES.iter().map(|rule| (format!("index.{}", rule.name), rule.default));
+                setting_rules::RULES.iter().map(|rule| (format!("index.{}", rule.name), usual(rule)));
             let missing = missing.filter(|(name, _)| !settings.contains_key(name) && self.shows(name));
             let missing = missing.map(|(name, default)| (name, default.into())).collect();
             if self.flat { Value::Object(missing) } else { nest(missing) }
