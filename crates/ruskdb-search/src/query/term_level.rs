@@ -29,6 +29,7 @@ use super::regexp::{self, Flags};
 use super::{Building, Clauses, QueryBuilder, dates};
 use crate::fuzzy::{MAX_EXPANSIONS, Reach, ScoredFuzzyQuery};
 use crate::knn::refused;
+use crate::nested::inside::InsideQuery;
 use crate::term::CachedTermQuery;
 
 /// More words near a typed one than anybody would want to look at.
@@ -168,7 +169,18 @@ impl Building<'_> {
         match self.index.type_of(name) {
             Err(Error::Problem(problem)) if problem.kind == super::UNMAPPED => Ok(Box::new(EmptyQuery)),
             Err(error) => Err(error),
-            Ok(_) => Ok(self.on(name, || None, make()?)),
+            Ok(_) => Ok(self.on(name, || None, self.of_documents(name, make()?))),
+        }
+    }
+
+    /// Nested objects have the id of the document they are in, which alone
+    /// has it in the index.
+    pub(super) fn of_documents(&self, name: &str, query: Box<dyn Query>) -> Box<dyn Query> {
+        match self.index.level() {
+            Some(level) if name == ID_FIELD && !query.is::<EmptyQuery>() && !query.is::<InsideQuery>() => {
+                Box::new(InsideQuery { around: query.into(), from: None, level })
+            }
+            _ => query,
         }
     }
 
@@ -548,7 +560,7 @@ impl Building<'_> {
             let why = format!("Too many ids specified, allowed max result window is [{most}]");
             return Err(failed_to_create(why));
         }
-        self.finish(&options, set_of(terms.into_iter().collect()))
+        self.finish(&options, self.of_documents(ID_FIELD, set_of(terms.into_iter().collect())))
     }
 
     pub(super) fn terms(&self, body: &Value) -> Result<Box<dyn Query>> {
@@ -650,9 +662,10 @@ impl Building<'_> {
         states: u32,
         make: impl FnOnce(&mut Effort) -> Result<Matcher, TooComplex>,
     ) -> Result<Matcher> {
-        let mut effort = Effort::new(states).within(self.patterns.get());
+        let mut effort = Effort::new(states).within(self.spent.patterns.get());
         let made = make(&mut effort);
-        self.patterns.set(self.patterns.get().saturating_sub(effort.spent()));
+        let patterns = &self.spent.patterns;
+        patterns.set(patterns.get().saturating_sub(effort.spent()));
         made.map_err(|TooComplex(why)| failed_to_create(why))
     }
 

@@ -524,34 +524,23 @@ impl FieldMapping {
         }
         if self.kind != new.kind {
             // Naming fields of an object says nothing about its type.
-            let only_names = new.kind == Kind::Object
-                && match self.kind {
-                    Kind::Passthrough => true,
-                    kind => kind == Kind::Nested && !new.properties.is_empty(),
-                };
+            let only_names = (self.kind, new.kind) == (Kind::Passthrough, Kind::Object);
             if !only_names {
+                let is_nested = |field: &FieldMapping| field.kind == Kind::Nested;
                 return Err(conflict(match (self.kind.is_object(), new.kind.is_object()) {
                     _ if self.is_alias() => format!(
                         "Cannot merge a field alias mapping [{path}] with a mapping that is not for a field \
                          alias."
                     ),
-                    (true, true) if new.kind == Kind::Nested => {
+                    (_, true) if is_nested(new) || is_nested(self) => {
                         format!("can't merge a non-nested mapping [{path}] with a nested mapping")
                     }
-                    (true, true) => {
-                        format!("object mapping [{path}] can't be changed from nested to non-nested")
-                    }
-                    (false, true) => {
-                        format!("can't merge a non object mapping [{path}] with an object mapping")
-                    }
-                    (true, false) => {
-                        format!("can't merge a non object mapping [{path}] with an object mapping")
-                    }
-                    _ => format!(
+                    (false, false) => format!(
                         "mapper [{path}] cannot be changed from type [{}] to [{}]",
                         self.kind.name(),
                         new.kind.name()
                     ),
+                    _ => format!("can't merge a non object mapping [{path}] with an object mapping"),
                 }));
             }
         }
@@ -568,9 +557,11 @@ impl FieldMapping {
                     if option == "subobjects" && self.is_dotted() == is_dotted(&new.options) {
                         continue;
                     }
-                    return Err(conflict(format!(
-                        "the [{option}] parameter can't be updated for the object mapping [{path}]"
-                    )));
+                    let what = match option.starts_with("include_in_") {
+                        true => "on a nested object mapping".to_string(),
+                        false => format!("for the object mapping [{path}]"),
+                    };
+                    return Err(conflict(format!("the [{option}] parameter can't be updated {what}")));
                 }
                 self.options.insert(option.clone(), value.clone());
             }
@@ -789,7 +780,7 @@ fn add_missing(fields: &mut BTreeMap<String, FieldMapping>, new: &BTreeMap<Strin
     for (name, field) in new {
         match fields.get_mut(name) {
             Some(known) if known.kind.is_object() => {
-                let new = found(&field.properties, known.is_dotted());
+                let new = found(&field.properties, &known.properties, known.is_dotted());
                 added |= add_missing(&mut known.properties, &new);
             }
             Some(known) if known.is_completed_by(field) => {
@@ -895,8 +886,38 @@ fn add_joined(
 }
 
 /// The same for fields that documents brought, whose objects say nothing.
-fn found(fields: &BTreeMap<String, FieldMapping>, dotted: bool) -> Cow<'_, BTreeMap<String, FieldMapping>> {
-    joined(fields, "", Dynamic::True, dotted).unwrap_or(Cow::Borrowed(fields))
+/// Those of objects that are `known`, which only nested ones can be, stay in
+/// them.
+fn found<'a>(
+    fields: &'a BTreeMap<String, FieldMapping>,
+    known: &BTreeMap<String, FieldMapping>,
+    dotted: bool,
+) -> Cow<'a, BTreeMap<String, FieldMapping>> {
+    fn join(
+        fields: &BTreeMap<String, FieldMapping>,
+        path: &str,
+        known: &BTreeMap<String, FieldMapping>,
+        out: &mut BTreeMap<String, FieldMapping>,
+    ) -> Result<()> {
+        for (name, field) in fields {
+            let name = full(path, name);
+            let is_known = || known.get(&name).is_some_and(|known| known.kind.is_object());
+            if field.kind == Kind::Object && !is_known() {
+                join(&field.properties, &name, known, out)?;
+            } else {
+                add_joined(out, name.clone(), field.clone(), &name, Dynamic::True)?;
+            }
+        }
+        Ok(())
+    }
+    if !dotted || !fields.values().any(|field| field.kind == Kind::Object) {
+        return Cow::Borrowed(fields);
+    }
+    let mut out = BTreeMap::new();
+    match join(fields, "", known, &mut out) {
+        Ok(()) => Cow::Owned(out),
+        Err(_) => Cow::Borrowed(fields),
+    }
 }
 
 /// Arranges the fields of an object and settles them.
@@ -1149,8 +1170,8 @@ impl Mapping {
         is_dotted(&self.options)
     }
 
-    /// Refuses a field that has the name of another's sub-field or key. That
-    /// can only be where names have dots.
+    /// Refuses a field that has the name of another's sub-field or key, or of
+    /// one in nested objects. That can only be where names have dots.
     pub(crate) fn check_names(&self) -> Result<()> {
         fn check(fields: &BTreeMap<String, FieldMapping>, path: &str, dotted: bool) -> Result<()> {
             for (name, field) in fields {
@@ -1163,6 +1184,16 @@ impl Mapping {
                         .find(|sub| fields.contains_key(&format!("{name}.{sub}")))
                 {
                     return Err(mapping_error(format!("Field [{full}.{sub}] is defined more than once")));
+                }
+                let mut around = name.match_indices('.').map(|(at, _)| &name[..at]);
+                let is_nested =
+                    |around: &&str| fields.get(*around).is_some_and(|field| field.kind == Kind::Nested);
+                if let Some(nested) = around.find(is_nested) {
+                    let nested = &full[..full.len() - name.len() + nested.len()];
+                    return Err(mapping_error(format!(
+                        "Field [{full}] cannot be added because [{nested}] is a nested field; its sub-fields \
+                         must be declared within its [properties]"
+                    )));
                 }
                 if field.kind.is_object() {
                     check(&field.properties, &full, field.is_dotted())?;
@@ -1283,14 +1314,14 @@ impl Mapping {
         fn differ(fields: &BTreeMap<String, FieldMapping>, new: &BTreeMap<String, FieldMapping>) -> bool {
             new.iter().any(|(name, field)| match fields.get(name) {
                 Some(known) if known.kind.is_object() && field.kind.is_object() => {
-                    differ(&known.properties, &found(&field.properties, known.is_dotted()))
+                    differ(&known.properties, &found(&field.properties, &known.properties, known.is_dotted()))
                 }
                 Some(known) => known != field && !known.is_completed_by(field),
                 None => false,
             })
         }
         // A runtime field takes any value.
-        differ(&self.properties, &found(&new.properties, self.is_dotted()))
+        differ(&self.properties, &found(&new.properties, &self.properties, self.is_dotted()))
     }
 
     /// Whether there are fields in `new` that are not there yet.
@@ -1298,7 +1329,7 @@ impl Mapping {
         fn lack(fields: &BTreeMap<String, FieldMapping>, new: &BTreeMap<String, FieldMapping>) -> bool {
             new.iter().any(|(name, field)| match fields.get(name) {
                 Some(known) if known.kind.is_object() => {
-                    lack(&known.properties, &found(&field.properties, known.is_dotted()))
+                    lack(&known.properties, &found(&field.properties, &known.properties, known.is_dotted()))
                 }
                 Some(known) => known.is_completed_by(field),
                 None => true,
@@ -1306,13 +1337,14 @@ impl Mapping {
         }
         let known = self.options.get("runtime").and_then(Value::as_object);
         let is_known = |name: &String| known.is_some_and(|known| known.contains_key(name));
-        lack(&self.properties, &found(&new.properties, self.is_dotted())) || !new.runtime.keys().all(is_known)
+        let new_fields = found(&new.properties, &self.properties, self.is_dotted());
+        lack(&self.properties, &new_fields) || !new.runtime.keys().all(is_known)
     }
 
     /// Adds the fields of `new` that are not there yet, whatever it says
     /// about the others. Returns whether there were any.
     pub fn add_missing(&mut self, new: &NewFields) -> bool {
-        let properties = found(&new.properties, self.is_dotted());
+        let properties = found(&new.properties, &self.properties, self.is_dotted());
         let is_new = add_missing(&mut self.properties, &properties);
         if new.runtime.is_empty() {
             return is_new;
@@ -1644,5 +1676,35 @@ mod tests {
         // However it is written, a path has an end.
         let deep = (0..40).fold(long, |field, _| json!({ "properties": { "o.o": field } }));
         assert!(Mapping::from_request(&flat(json!({ "o": deep }))).is_err());
+    }
+
+    #[test]
+    fn nested_objects_can_have_names_with_dots() {
+        let long = json!({ "type": "long" });
+        let nested = |fields: Value| json!({ "type": "nested", "properties": fields });
+        let flat = |fields: Value| json!({ "subobjects": false, "properties": fields });
+        let mut known = mapping(flat(
+            json!({ "a": long, "o": { "properties": { "n": nested(json!({ "x.y": long })) } } }),
+        ));
+        let inside = json!({ "x": { "properties": { "y": long } } });
+        assert_eq!(json!(known), flat(json!({ "a": long, "o.n": nested(inside) })));
+
+        // What documents bring stays in the objects it was in.
+        let more = json!({ "properties": { "o": { "properties": { "b": long, "n": { "properties": { "z": { "properties": { "w": long } } } } } } } });
+        let found = NewFields { properties: mapping(more).properties, ..NewFields::default() };
+        assert!(known.lacks(&found) && known.add_missing(&found) && !known.lacks(&found));
+        assert_eq!(known.properties.keys().collect::<Vec<_>>(), ["a", "o.b", "o.n"]);
+        assert_eq!(known.get("o.n.z.w").map(|field| field.kind), Some(Kind::Long));
+
+        for (new, why) in [
+            (json!({ "o.n.v": long }), "Field [o.n.v] cannot be added because [o.n] is a nested field"),
+            (json!({ "o.n": { "properties": { "v": long } } }), "Field [o.n.v] cannot be added"),
+            (json!({ "a": nested(json!({})) }), "can't merge a non-nested mapping [a] with a nested mapping"),
+        ] {
+            let mut grown = known.clone();
+            let merged = grown.merge(&mapping(json!({ "properties": new })));
+            let error = merged.and_then(|()| grown.check_names()).unwrap_err().to_string();
+            assert!(error.contains(why), "{new}: {error}");
+        }
     }
 }

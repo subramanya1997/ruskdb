@@ -13,6 +13,7 @@ mod windows;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::sync::Arc;
 
 use ruskdb_common::{FieldType, Kind, Problem, Result};
 use ruskdb_split::{MappedField, Scalar};
@@ -22,8 +23,8 @@ use tantivy::query::AllQuery;
 use tantivy::schema::Field;
 
 use crate::fetch::Held;
-use crate::query::sought::{Budget, Few, Granted, Holds, How, Mark, On, Run, Sought};
-use crate::query::{Occasion, Span, ToMark};
+use crate::query::sought::{Budget, Few, Granted, Holds, How, Levels, Mark, On, Run, Sought};
+use crate::query::{Occasion, QueryBuilder, Span, ToMark};
 use crate::service::QueryContext;
 
 use passages::{Cut, forth, units};
@@ -72,8 +73,12 @@ struct Planned {
     /// What the field was asked for by, which may be another name than its own.
     name: String,
     field: MappedField,
+    /// Knows the field, which may be one of nested objects.
+    builder: Arc<QueryBuilder>,
     /// The fields of a document that have its values.
     sources: Vec<String>,
+    /// The value of every document, if they all have the same.
+    constant: Option<Value>,
     asked: Asked,
     /// What to look for, by the field whose words are looked at.
     sought: Vec<(MappedField, Sought)>,
@@ -83,6 +88,8 @@ struct Planned {
     /// Whether the index knows where the words are, so that a text may have
     /// any length.
     has_offsets: bool,
+    /// Whether what matches in the field itself is counted twice.
+    counts_twice: bool,
 }
 
 /// A value of a document, and as it is shown.
@@ -138,9 +145,9 @@ impl Highlighter {
         let build = |dsl: &Value| ctx.builder.build_to_mark(dsl, occasion);
         let mut query = match query {
             Some(query) if !spec.fields.is_empty() => build(query)?,
-            _ => ToMark { query: Box::new(AllQuery), has_vectors: false },
+            _ => ToMark { query: Box::new(AllQuery), by_words: false },
         };
-        query.has_vectors |= beside_vectors;
+        query.by_words |= beside_vectors;
         let of_words: HashSet<Field> = mapper
             .all()
             .filter(|field| is_words(field) && field.runtime.is_none())
@@ -162,15 +169,30 @@ impl Highlighter {
             let own = asked.query.as_ref().map(build).transpose()?;
             let is_own = own.is_some();
             let query = own.as_ref().unwrap_or(&query);
-            let is_whole = |(field, called, _): &(&MappedField, &str, _)| {
-                mapper.mapped(called).is_some_and(|whole| whole.name == field.name)
-            };
-            for (field, called, _) in mapper.holders(name).filter(is_whole) {
-                if name.contains('*') && !fits_pattern(ctx, field, asked) {
-                    continue;
-                }
-                let planned = Planned::new(ctx, field, asked, query, is_own, &of_words, &budget)?;
-                let planned = Planned { name: called.to_owned(), ..planned };
+            let known = ctx.builder.each().flat_map(|builder| {
+                let own = builder.mapper();
+                let is_new = move |called: &str| {
+                    builder.level() == ctx.builder.level() || mapper.mapped(called).is_none()
+                };
+                let is_whole = move |(field, called, _): &(&MappedField, &str, _)| {
+                    is_new(called) && own.mapped(called).is_some_and(|whole| whole.name == field.name)
+                };
+                let known = own.holders(name).filter(is_whole);
+                known.map(move |(field, called, _)| (builder, field, called))
+            });
+            let known = known.filter(|(_, field, _)| !name.contains('*') || fits_pattern(ctx, field, asked));
+            let mut wanted: Vec<(_, Cow<'_, MappedField>, &str, Option<Value>)> =
+                known.map(|(builder, field, called)| (builder, Cow::Borrowed(field), called, None)).collect();
+            // No pattern finds these.
+            if let Some(constant) = mapper.constant(name)
+                && let Some(value) = constant.value()
+            {
+                let field = MappedField::of_constant(&ctx.config, constant, mapper.source_field())?;
+                wanted.push((&ctx.builder, Cow::Owned(field), name, Some(value.into())));
+            }
+            for (builder, field, called, constant) in wanted {
+                let planned = Planned::new(ctx, (builder, &field), asked, query, is_own, &of_words, &budget)?;
+                let planned = Planned { name: called.to_owned(), constant, ..planned };
                 if planned.style.is_ok() && planned.sought.is_empty() && asked.no_match == 0 {
                     continue;
                 }
@@ -273,7 +295,7 @@ fn fits_pattern(ctx: &QueryContext, field: &MappedField, asked: &Asked) -> bool 
 impl Planned {
     fn new(
         ctx: &QueryContext,
-        field: &MappedField,
+        (builder, field): (&Arc<QueryBuilder>, &MappedField),
         asked: &Asked,
         query: &ToMark,
         is_own: bool,
@@ -281,7 +303,7 @@ impl Planned {
         budget: &Budget,
     ) -> Result<Self> {
         let style = style(ctx, field, asked);
-        let mapper = ctx.builder.mapper();
+        let mapper = builder.mapper();
         let others = || asked.matched_fields.iter().filter_map(|name| mapper.mapped(name));
         let looked_at: Vec<&MappedField> = match &style {
             Err(_) => Vec::new(),
@@ -294,13 +316,11 @@ impl Planned {
             || option(ctx, field, "term_vector").contains("offsets");
         // Elsewhere, Elasticsearch looks into an index of the words that it
         // is to find, in which there are none that exclude a document.
-        let granted = Granted { matches: !is_own && !query.has_vectors, is_included: !has_offsets };
+        let granted = Granted { matches: !is_own && !query.by_words, is_included: !has_offsets };
         let by_clause = ctx.config.settings.get("highlight.weight_matches_mode.enabled");
         let by_clause = by_clause.is_none_or(|value| *value != Value::Bool(false) && *value != "false");
         let how = match style {
-            Ok(Style::Unified(_)) if asked.require_field_match && by_clause && !query.has_vectors => {
-                How::Whole
-            }
+            Ok(Style::Unified(_)) if asked.require_field_match && by_clause && !query.by_words => How::Whole,
             Ok(Style::Unified(_)) => How::Parts,
             _ => How::Words,
         };
@@ -309,18 +329,26 @@ impl Planned {
             if sought.iter().any(|(known, _)| known.name == looked_at.name) {
                 continue;
             }
-            let on = if asked.require_field_match { On::Field(looked_at) } else { On::Any(of_words) };
-            if let Some(found) = Sought::new(&*query.query, on, how, granted, budget)? {
+            let level = ctx.builder.level();
+            let (on, fields) = match asked.require_field_match {
+                true => (On::Field(looked_at), builder.level()),
+                false => (On::Any(of_words), level),
+            };
+            let levels = Levels { query: level, fields };
+            if let Some(found) = Sought::new(&*query.query, on, levels, how, granted, budget)? {
                 sought.push((looked_at.clone(), found));
             }
         }
         Ok(Self {
             name: field.name.clone(),
             field: field.clone(),
+            builder: builder.clone(),
+            counts_twice: asked.matched_fields.iter().any(|name| **name == *field.name),
             sources: std::iter::once(field.source.as_str())
-                .chain(ctx.copied_to(&field.name))
+                .chain(ctx.copied_to(&field.source))
                 .map(str::to_owned)
                 .collect(),
+            constant: None,
             asked: asked.clone(),
             sought,
             how,
@@ -330,16 +358,18 @@ impl Planned {
     }
 
     /// The values of the field that are in the index.
-    fn values<'v>(&self, held: &'v Held<'_>) -> Few<Given<'v>> {
-        let given = held
-            .stored(&self.field)
-            .unwrap_or_else(|| self.sources.iter().flat_map(|source| held.source.values(source)).collect());
+    fn values<'v>(&'v self, held: &'v Held<'_>) -> Few<Given<'v>> {
+        let given = match &self.constant {
+            Some(value) => std::iter::once(value).collect(),
+            None => held.stored(&self.field).unwrap_or_else(|| {
+                self.sources.iter().flat_map(|source| held.source.values(source)).collect()
+            }),
+        };
         let shown = |value: &'v Value| match value {
             Value::String(text) if self.field.field_type == FieldType::Text => Some(text.as_str().into()),
-            value => match (self.field.taken(value), value) {
-                (Ok(Some(Scalar::Text(_))), Value::String(text)) => Some(text.as_str().into()),
-                (Ok(Some(Scalar::Text(instead))), Value::Null) => Some(instead.into()),
-                (Ok(Some(Scalar::Text(_))), value) => Some(value.to_string().into()),
+            // As it is in the index, which may be in another case.
+            value => match self.field.taken(value) {
+                Ok(Some(Scalar::Text(word))) => Some(word.into()),
                 _ => None,
             },
         };
@@ -427,7 +457,7 @@ impl Text<'_> {
         let ahead = last.saturating_add(LOOK_AHEAD);
         let space = |(at, c): (usize, char)| (at >= ahead && c.is_whitespace()).then_some(at);
         let end = if ahead < text.len() { text.char_indices().find_map(space) } else { None };
-        let mut words = self.ctx.builder.spans_of_index(field, None, &text[..end.unwrap_or(text.len())]);
+        let mut words = self.planned.builder.spans_of_index(field, None, &text[..end.unwrap_or(text.len())]);
         words.retain(|Span { range, .. }| {
             // An empty value may be a word.
             (range.start < range.end || text.is_empty())
@@ -479,19 +509,32 @@ impl Text<'_> {
         let mut keys = 0;
         // Without offsets in the index, only so much of each value is read.
         let words_to = self.reach.filter(|_| !self.planned.has_offsets);
+        // A word is the same whichever field it is found in.
+        let mut same: HashMap<String, u32> = HashMap::new();
         for (field, sought) in &self.planned.sought {
             let words = self.words(field, words_to);
-            let found = sought.find(&words, self.budget, &mut |query| holds(query))?;
-            let before = marks.len();
+            let mut found = sought.find(&words, self.budget, &mut |query| holds(query))?;
+            let count = found.weights.len() as u32;
+            if self.planned.sought.len() > 1 {
+                let mut known: HashMap<u32, u32> = HashMap::new();
+                found.each_word(|word, key| {
+                    known.insert(key, *same.entry(word.to_string()).or_insert(keys + key));
+                });
+                let of_all = |key: u32| known.get(&key).copied().unwrap_or(keys + key);
+                found.list.iter_mut().for_each(|mark| mark.key = of_all(mark.key));
+            }
+            // A field that is named among those that match counts once more.
+            if self.planned.counts_twice && field.name == self.planned.field.name {
+                let again = found.list.clone();
+                found.list.extend(again);
+            }
             match marks.is_empty() {
                 true => marks = found.list,
                 false => marks.extend(found.list),
             }
-            let last = marks.len();
-            marks[before..last].iter_mut().for_each(|mark| mark.key += keys);
-            keys += found.weights.len() as u32;
+            keys += count;
         }
-        if self.planned.sought.len() > 1 {
+        if self.planned.sought.len() > 1 || self.planned.counts_twice {
             marks.sort_unstable();
         }
         if let Some(last) = self.reach.map(|units| self.place(units)) {
@@ -500,7 +543,8 @@ impl Text<'_> {
         // Whole values are shown as they are.
         let finished = |shown| if asked.fragments == 0 { shown } else { trimmed(shown) };
         if marks.is_empty() {
-            let first = &*self.values[0].shown;
+            let first = self.values.iter().map(|given| &*given.shown).find(|shown| !shown.is_empty());
+            let first = first.unwrap_or_default();
             let beginning = passages::beginning(first, asked.no_match);
             if asked.no_match == 0 || first[beginning.clone()].trim_matches(is_blank).is_empty() {
                 return Ok(Vec::new());
@@ -588,7 +632,8 @@ impl Text<'_> {
         if found.is_empty() && asked.no_match > 0 {
             let first = &self.values[0];
             let words = self.words_of(&self.planned.field, first, self.reach);
-            let shown = plain::beginning(&first.shown, &words, asked.no_match);
+            let shown =
+                plain::beginning(&first.shown, &words, asked.no_match).filter(|shown| !shown.is_empty());
             return Ok(shown
                 .map(|shown| self.write(&first.shown, shown, std::iter::empty()).into())
                 .into_iter()
@@ -646,7 +691,8 @@ impl Text<'_> {
             }
             most => {
                 let most = if asked.by_score { usize::MAX } else { most };
-                windows::windows(&text, &marks, size, margin, most)
+                let has_gaps = |mark: &Mark| runs[mark.key as usize].parts.len() > 1;
+                windows::windows(&text, &marks, has_gaps, size, margin, most)
             }
         };
         if let Edges::Chars(_, scan) = edges {

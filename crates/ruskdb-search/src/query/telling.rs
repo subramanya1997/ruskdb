@@ -103,6 +103,21 @@ impl Query for BegunQuery {
     }
 }
 
+/// A clause on a field of nested objects that is not in a `nested` clause.
+/// It finds nothing, and is only made for those who look at a query.
+#[derive(Debug, Clone)]
+pub(crate) struct Bare {
+    pub inner: Arc<dyn Query>,
+    /// The number of the level of the objects.
+    pub level: Option<usize>,
+}
+
+impl Query for Bare {
+    fn weight(&self, scoring: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
+        EmptyQuery.weight(scoring)
+    }
+}
+
 /// A clause on one field with the name the request has for it, as several
 /// may share what is in the index. Only made for those who look at a query
 /// and not at its results.

@@ -7,7 +7,7 @@ use ruskdb_split::FeatureField;
 use ruskdb_split::features::{kept_weight, read_weight};
 use serde_json::{Map, Value};
 
-use super::document::Held;
+use super::document::Part;
 use crate::request::FieldAsked;
 use crate::response::single;
 use crate::service::QueryContext;
@@ -49,15 +49,15 @@ impl FeaturePlan {
         self.0.is_empty()
     }
 
-    pub fn read(&self, held: &Held<'_>, ctx: &QueryContext, found: &mut Map<String, Value>) {
+    pub fn read(&self, part: Part<'_>, ctx: &QueryContext, found: &mut Map<String, Value>) {
         for (name, field) in &self.0 {
             let mut given = match field.options.kind {
-                Kind::SparseVector => held.apart(&field.name),
+                Kind::SparseVector => part.apart(&field.name),
                 _ => Vec::new(),
             };
             if given.is_empty() {
-                let sources = std::iter::once(field.source.as_str()).chain(ctx.copied_to(&field.name));
-                given = sources.flat_map(|source| held.source.values(source)).collect();
+                let sources = std::iter::once(field.source.as_str()).chain(ctx.copied_to(&field.source));
+                given = sources.flat_map(|source| part.values(source)).collect();
             }
             let values = shown(field, given);
             if !values.is_empty() {
