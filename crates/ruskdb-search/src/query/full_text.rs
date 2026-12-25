@@ -66,10 +66,10 @@ fn shingles_beside_words(expansion: Option<Expansion>) -> Option<Sizes> {
 const LONGEST_SHINGLE: usize = 16;
 
 /// The word of the first step with the shingles that begin with it, if any.
-fn shingled_word(field: Field, steps: &[Vec<Piece>], sizes: Sizes) -> Option<Box<dyn Query>> {
+fn shingled_word(field: Field, steps: &[Vec<Piece>], typed: Sizes, sizes: Sizes) -> Option<Box<dyn Query>> {
     let mut words: Vec<Term> = Vec::new();
     let mut expected = None;
-    for step in steps.iter().take(sizes.max.min(LONGEST_SHINGLE)) {
+    for step in steps.iter().take(typed.max.min(LONGEST_SHINGLE)) {
         match &step[..] {
             [Piece::Word { position, text }] if expected.is_none_or(|at| at == *position) => {
                 words.push(Term::from_field_text(field, text));
@@ -78,10 +78,10 @@ fn shingled_word(field: Field, steps: &[Vec<Piece>], sizes: Sizes) -> Option<Box
             _ => break,
         }
     }
-    if sizes.within(words.len()) == 0 {
+    if typed.within(words.len()) == 0 {
         return None;
     }
-    Some(ShingledWord::boxed(words, sizes.min))
+    Some(ShingledWord::boxed(words, typed.min, sizes))
 }
 
 /// Words in these places and the shingles of all that are neighbours, if
@@ -373,7 +373,11 @@ impl Building<'_> {
         // Typed words that stand side by side in a document count for more,
         // as their shingles would have.
         let sizes = shingles_beside_words(index_expansion).filter(|_| !self.index.is_old());
-        let shared = sizes.zip(shingles_beside_words(search_expansion)).map(|(a, b)| a.shared(b));
+        let typed = shingles_beside_words(search_expansion);
+        let long = |query| match sizes {
+            Some(sizes) => ShingledQuery::boxed(field, sizes, query),
+            None => query,
+        };
         let finder = Finder {
             field,
             matching,
@@ -387,11 +391,11 @@ impl Building<'_> {
         } else {
             let steps = written_out(steps.clone());
             let last = steps.len().saturating_sub(1);
-            let shingled = |n: usize| shingled_word(field, &steps[n..], shared?);
+            let shingled = |n: usize| shingled_word(field, &steps[n..], sizes?.shared(typed?), sizes?);
             let shingled: Vec<_> = (0..steps.len()).map(shingled).collect();
             let each = steps.into_iter().enumerate().zip(shingled);
             each.map(|((n, step), shingled)| {
-                let plain = self.step(&finder, step, n == last)?;
+                let plain = long(self.step(&finder, step, n == last)?);
                 Ok(match shingled {
                     Some(word) if matching.fuzziness == Fuzziness::Exact => word,
                     Some(word) => Box::new(DisjunctionMaxQuery::new(vec![word, plain])),
@@ -404,8 +408,8 @@ impl Building<'_> {
             clauses.into_iter().map(|clause| self.index.scored(name, clause)).collect();
         let nothing = clauses.is_empty();
         let query = self.together(clauses, matching)?;
-        if let Some(sizes) = sizes {
-            return Ok(ShingledQuery::boxed(field, sizes, query));
+        if !self.index.is_old() {
+            return Ok(query);
         }
         // Indexed as words and phrases, and searched the same way: typed
         // words that stand side by side in a document count for more, as

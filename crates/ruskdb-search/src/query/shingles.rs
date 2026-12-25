@@ -49,17 +49,29 @@ impl Sizes {
     }
 }
 
+/// A field with shingles, whose documents are longer for them.
+#[derive(Debug, Clone)]
+struct Shingled {
+    field: Field,
+    sizes: Sizes,
+}
+
+impl Shingled {
+    fn statistics<'a>(&'a self, searcher: &'a Searcher, inner: &'a dyn Bm25StatisticsProvider) -> Longer<'a> {
+        Longer { inner, searcher, of: self }
+    }
+}
+
 /// A query on a field with shingles.
 #[derive(Debug, Clone)]
 pub(crate) struct ShingledQuery {
-    field: Field,
-    sizes: Sizes,
+    of: Shingled,
     inner: Arc<dyn Query>,
 }
 
 impl ShingledQuery {
     pub fn boxed(field: Field, sizes: Sizes, inner: Box<dyn Query>) -> Box<dyn Query> {
-        Box::new(Self { field, sizes, inner: inner.into() })
+        Box::new(Self { of: Shingled { field, sizes }, inner: inner.into() })
     }
 
     pub fn inner(&self) -> &dyn Query {
@@ -72,7 +84,7 @@ impl Query for ShingledQuery {
         let EnableScoring::Enabled { searcher, statistics_provider } = scoring else {
             return self.inner.weight(scoring);
         };
-        let stats = Longer { inner: statistics_provider, searcher, field: self.field, sizes: self.sizes };
+        let stats = self.of.statistics(searcher, statistics_provider);
         self.inner.weight(EnableScoring::Enabled { searcher, statistics_provider: &stats })
     }
 
@@ -85,18 +97,17 @@ impl Query for ShingledQuery {
 struct Longer<'a> {
     inner: &'a dyn Bm25StatisticsProvider,
     searcher: &'a Searcher,
-    field: Field,
-    sizes: Sizes,
+    of: &'a Shingled,
 }
 
 impl Bm25StatisticsProvider for Longer<'_> {
     fn total_num_tokens(&self, field: Field) -> tantivy::Result<u64> {
         let tokens = self.inner.total_num_tokens(field)?;
-        if field != self.field {
+        if field != self.of.field {
             return Ok(tokens);
         }
         // They may be those of more documents than are searched here.
-        let Tokens { words, shingles } = tokens_in(self.searcher, field, self.sizes)?;
+        let Tokens { words, shingles } = tokens_in(self.searcher, field, self.of.sizes)?;
         Ok(tokens + (tokens as f64 * shingles as f64 / words.max(1) as f64).round() as u64)
     }
 
@@ -167,15 +178,17 @@ pub(super) const ADJACENT_WORDS_BOOST: Score = 0.2;
 /// a share of the score of each phrase: this finds more of what was meant.
 #[derive(Debug, Clone)]
 pub(crate) struct ShingledWord {
+    of: Shingled,
     /// The word and those typed after it.
     words: Arc<[Term]>,
+    /// How many words the shortest typed shingle has.
     min: usize,
 }
 
 impl ShingledWord {
     /// For more than one word.
-    pub fn boxed(words: Vec<Term>, min: usize) -> Box<dyn Query> {
-        Box::new(Self { words: words.into(), min })
+    pub fn boxed(words: Vec<Term>, min: usize, sizes: Sizes) -> Box<dyn Query> {
+        Box::new(Self { of: Shingled { field: words[0].field(), sizes }, words: words.into(), min })
     }
 
     /// The typed shingles that begin with the word.
@@ -200,9 +213,11 @@ impl Query for ShingledWord {
         let EnableScoring::Enabled { searcher, statistics_provider } = scoring else {
             return CachedTermQuery::boxed(self.words[0].clone(), IndexRecordOption::Basic).weight(scoring);
         };
-        let stats = FieldStats::new(searcher, statistics_provider, self.words[0].field())?;
+        let longer = self.of.statistics(searcher, statistics_provider);
+        let with_shingles = FieldStats::new(searcher, &longer, self.of.field)?;
         // A shingle is never in more documents than its first word.
-        let word = Similarity::for_same(&stats, &self.words[..1])?;
+        let word = Similarity::for_same(&with_shingles, &self.words[..1])?;
+        let stats = FieldStats::new(searcher, statistics_provider, self.of.field)?;
         let phrases = self.shingles().map(|words| Similarity::for_terms(&stats, words));
         let phrases = phrases.collect::<tantivy::Result<Vec<_>>>()?;
         Ok(Box::new(ShingledWordWeight { words: self.words.clone(), min: self.min, word, phrases }))
