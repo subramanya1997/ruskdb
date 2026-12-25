@@ -283,6 +283,197 @@ async fn fields_go_by_other_names() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn no_answer_depends_on_the_name_a_field_goes_by() {
+    let api = Api::new();
+    let vector = json!({ "type": "dense_vector", "dims": 2, "similarity": "l2_norm" });
+    let fields = json!({
+        "k": { "type": "keyword" }, "b": { "type": "boolean", "index": false }, "v": vector,
+        "rf": { "type": "rank_feature" }, "rs": { "type": "rank_features" }, "sv": { "type": "sparse_vector" },
+    });
+    let mut all = fields.clone();
+    for name in fields.as_object().unwrap().keys() {
+        all[format!("a_{name}")] = json!({ "type": "alias", "path": name });
+    }
+    all["p"] = json!({ "type": "passthrough", "priority": 1, "properties": { "s": { "type": "keyword" } } });
+    let documents = [
+        json!({ "k": ["a", "b"], "p.s": ["a", "b"], "b": true, "v": [0, 1], "rf": 3, "rs": { "x": 2 }, "sv": { "y": 1 } }),
+        json!({ "k": "a", "p.s": "a", "b": false, "v": [1, 1] }),
+        json!({ "k": "z", "p.s": "z", "b": [true, true], "v": [2, 1] }),
+    ];
+    api.ok("PUT", "/n", json!({ "mappings": { "properties": all } })).await;
+    for (id, document) in documents.iter().enumerate() {
+        api.ok("PUT", &format!("/n/_doc/{id}?refresh"), document.clone()).await;
+    }
+
+    let near = json!({ "source": "1 / (1 + l2norm(params.q, params.name))", "params": { "q": [2, 1] } });
+    for (own, others) in
+        [("k", ["a_k", "k"]), ("p.s", ["s", "p.s"]), ("b", ["a_b", "b"]), ("v", ["a_v", "v"])]
+    {
+        for name in others {
+            let mut near = near.clone();
+            near["source"] =
+                near["source"].as_str().unwrap().replace("params.name", &format!("'{name}'")).into();
+            let (query, count) = match own {
+                "b" => (json!({ "term": { name: true } }), 2),
+                "v" => (json!({ "script_score": { "query": { "match_all": {} }, "script": near } }), 3),
+                _ => (json!({ "terms": { name: ["a", "b"] } }), 2),
+            };
+            let counted = api.ok("POST", "/n/_count", json!({ "query": query })).await;
+            assert_eq!(counted["count"], count, "{query}");
+            for size in [0, 1] {
+                let body = json!({ "query": query, "size": size });
+                let found = api.ok("POST", "/n/_search", body).await["hits"].clone();
+                assert_eq!(found["total"]["value"], count, "{query}");
+                if own == "v" && size > 0 {
+                    assert_eq!((&found["hits"][0]["_id"], &found["max_score"]), (&json!("2"), &json!(1.0)));
+                }
+            }
+        }
+    }
+    let shown = async |body: Value| {
+        let answer = api.ok("POST", "/n/_search", body).await;
+        answer["hits"]["hits"][0]["fields"].clone()
+    };
+    let columns = json!({ "docvalue_fields": ["a_v", "a_k"], "sort": ["_doc"] });
+    assert_eq!(shown(columns).await, json!({ "a_v": [[0.0, 1.0]], "a_k": ["a", "b"] }));
+    let values = json!({
+        "a_v": [0.0, 1.0], "a_rf": [3.0], "a_rs": [{ "x": 2 }], "a_sv": [{ "y": 1.0 }], "a_k": ["a", "b"],
+        "a_b": [true],
+    });
+    assert_eq!(shown(json!({ "fields": ["a_*"], "sort": ["_doc"] })).await, values);
+    assert_eq!(
+        shown(json!({ "fields": ["*rf"], "sort": ["_doc"] })).await,
+        json!({ "rf": [3.0], "a_rf": [3.0] })
+    );
+    let refused = api.refused("POST", "/n/_search", json!({ "docvalue_fields": ["a_rf"] })).await;
+    assert_eq!(refused.0, 400);
+    let lookup = json!({ "lookup": { "index": "n", "id": "2", "path": "a_v" } });
+    let knn = json!({ "field": "a_v", "k": 1, "num_candidates": 5, "query_vector_builder": lookup });
+    let nearest = api.ok("POST", "/n/_search", json!({ "knn": knn })).await;
+    assert_eq!(nearest["hits"]["hits"][0]["_id"], "2");
+
+    // What goes through all that is found compares it with what was counted.
+    let query = json!({ "terms": { "s": ["a", "b"] } });
+    let from = json!({ "index": "n", "query": query });
+    let done = api.ok("POST", "/_reindex", json!({ "source": from, "dest": { "index": "m" } })).await;
+    assert_eq!((&done["total"], &done["created"]), (&json!(2), &json!(2)));
+    let done = api.ok("POST", "/n/_update_by_query?refresh", json!({ "query": query })).await;
+    assert_eq!((&done["total"], &done["updated"]), (&json!(2), &json!(2)));
+    let done = api.ok("POST", "/n/_delete_by_query?refresh", json!({ "query": query })).await;
+    assert_eq!((&done["total"], &done["deleted"]), (&json!(2), &json!(2)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mappings_are_read_for_what_they_are_added_to() {
+    let api = Api::new();
+    let long = json!({ "type": "long" });
+    let both = json!({ "t": long, "t.max": long });
+    let (dots, fields) = (json!({ "subobjects": false }), json!({ "properties": both }));
+    let of = async |index: &str| api.get(&format!("/{index}/_mapping")).await[index]["mappings"].clone();
+    let whole = json!({ "subobjects": false, "properties": both });
+
+    api.ok("PUT", "/a", json!({ "mappings": dots })).await;
+    api.ok("PUT", "/a/_mapping", fields.clone()).await;
+    assert_eq!(of("a").await, whole);
+    let object = json!({ "type": "object", "subobjects": false });
+    let inner = json!({ "properties": { "m": object, "n": { "type": "object" } } });
+    api.ok("PUT", "/b", json!({ "mappings": inner })).await;
+    api.ok("PUT", "/b/_mapping", json!({ "properties": { "m": fields } })).await;
+    assert_eq!(of("b").await["properties"]["m"]["properties"], both);
+    let open = json!({ "type": "passthrough", "priority": 1, "properties": both });
+    api.ok("PUT", "/b/_mapping", json!({ "properties": { "q": open } })).await;
+    let more = json!({ "properties": { "q": { "properties": { "u": long, "u.max": long } } } });
+    api.ok("PUT", "/b/_mapping", more).await;
+    let added = &of("b").await["properties"]["q"]["properties"];
+    assert_eq!(*added, json!({ "t": long, "t.max": long, "u": long, "u.max": long }));
+    // The same request can be right for one index and wrong for another.
+    let refused = "can't merge a non object mapping";
+    for (path, body) in [
+        ("/b/_mapping", fields.clone()),
+        ("/a,b/_mapping", fields.clone()),
+        ("/b/_mapping", json!({ "properties": { "n": fields } })),
+        ("/c", json!({ "mappings": fields })),
+        ("/_component_template/two", json!({ "template": { "mappings": fields } })),
+        ("/_template/two", json!({ "index_patterns": ["two*"], "mappings": fields })),
+        ("/_index_template/two", json!({ "index_patterns": ["two*"], "template": { "mappings": fields } })),
+    ] {
+        let (status, answer) = api.call("PUT", path, body).await;
+        assert!(status == 400 && answer.to_string().contains(refused), "{path}: {answer}");
+    }
+
+    api.ok("PUT", "/_component_template/dots", json!({ "template": { "mappings": dots } })).await;
+    let template =
+        json!({ "index_patterns": ["i*"], "composed_of": ["dots"], "template": { "mappings": fields } });
+    api.ok("PUT", "/_index_template/i", template).await;
+    let old = json!({ "index_patterns": ["old*"], "mappings": dots });
+    api.ok("PUT", "/_template/old", old).await;
+    for (index, asked) in [("i1", json!({})), ("i2", fields.clone()), ("old", fields.clone())] {
+        api.ok("PUT", &format!("/{index}"), json!({ "mappings": asked })).await;
+        assert_eq!(of(index).await, whole);
+    }
+
+    // A key with a type of its own has the name of a field beside it.
+    let keys = json!({ "l": { "type": "flattened", "properties": { "e": { "type": "keyword" } } } });
+    let twice = json!({ "template": { "mappings": { "properties": keys } }, "index_patterns": ["i*"], "composed_of": ["dots"] });
+    api.ok("PUT", "/_index_template/i", twice).await;
+    let beside = json!({ "mappings": { "properties": { "l.e": { "type": "keyword" } } } });
+    let (_, _, reason) = api.refused("PUT", "/i3", beside).await;
+    assert_eq!(reason, "Field [l.e] is defined more than once");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fields_whose_names_begin_alike_are_not_each_other() {
+    let api = Api::new();
+    let word = json!({ "type": "keyword" });
+    let fields = |around: &str| {
+        json!({
+            "host": { "type": "alias", "path": format!("{around}host.name") }, "host.name": word,
+            "l": { "type": "flattened" }, "l.env": word, "c": { "type": "constant_keyword" }, "c.a": word,
+        })
+    };
+    api.ok("PUT", "/r", json!({ "mappings": { "subobjects": false, "properties": fields("") } })).await;
+    let inner = json!({ "o": { "type": "object", "subobjects": false, "properties": fields("o.") } });
+    api.ok("PUT", "/o", json!({ "mappings": { "properties": inner } })).await;
+    let documents = [
+        json!({ "host.name": "x", "host.other": 1, "c.a": "x" }),
+        json!({ "l": { "env": "in", "team": "in" } }),
+        json!({ "l.env": "on" }),
+        json!({ "l": [{ "env": ["in"] }], "host": [] }),
+        json!({ "l.team": "on" }),
+    ];
+    for (index, around) in [("r", ""), ("o", "o.")] {
+        for (id, document) in documents.iter().enumerate() {
+            let document = if index == "o" { json!({ "o": document }) } else { document.clone() };
+            api.ok("PUT", &format!("/{index}/_doc/{id}?refresh"), document).await;
+        }
+        for (query, ids) in [
+            (json!({ "term": { format!("{around}host"): "x" } }), "0"),
+            (json!({ "exists": { "field": format!("{around}host.other") } }), "0"),
+            (json!({ "exists": { "field": format!("{around}c") } }), ""),
+            (json!({ "exists": { "field": format!("{around}c.a") } }), "0"),
+            (json!({ "exists": { "field": format!("{around}l.env") } }), "2"),
+            (json!({ "term": { format!("{around}l"): "in" } }), "1 3"),
+            (json!({ "exists": { "field": format!("{around}l") } }), "1 3 4"),
+            (json!({ "term": { format!("{around}l.team"): "on" } }), "4"),
+        ] {
+            let body = json!({ "query": query, "sort": ["_doc"] });
+            let answer = api.ok("POST", &format!("/{index}/_search"), body).await;
+            let hits = answer["hits"]["hits"].as_array().unwrap();
+            let found: Vec<&str> = hits.iter().map(|hit| hit["_id"].as_str().unwrap()).collect();
+            assert_eq!(found.join(" "), ids, "{index} {query}");
+        }
+        for value in [json!("x"), json!({ "name": "x" }), json!(null)] {
+            let document = json!({ format!("{around}host"): value });
+            let (_, _, reason) = api.refused("PUT", &format!("/{index}/_doc/9"), document).await;
+            assert!(reason.ends_with(&format!("Cannot write to a field alias [{around}host].")), "{reason}");
+        }
+    }
+    let nested = json!({ "properties": { "host": { "type": "alias", "path": "k" }, "k": word } });
+    api.ok("PUT", "/n", json!({ "mappings": nested })).await;
+    assert_eq!(api.refused("PUT", "/n/_doc/1", json!({ "host.name": "x" })).await.0, 400);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn objects_can_be_left_out_of_names() {
     let api = Api::new();
     let (long, keyword) = (json!({ "type": "long" }), json!({ "type": "keyword" }));

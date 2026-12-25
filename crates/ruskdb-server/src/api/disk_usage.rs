@@ -82,7 +82,7 @@ pub(super) async fn analyze(
         )
         .into());
     }
-    let usual = Expand { allow_no_indices: false, ..Expand::INDEXES };
+    let usual = Expand { allow_no_indices: false, closed: true, ..Expand::INDEXES };
     let (found, damaged) = node.survey(&index, &expand(&params, usual)?).await?;
     if let Some((_, error)) = damaged.into_iter().next() {
         return Err(error.into());

@@ -75,6 +75,9 @@ pub(crate) struct Node {
     /// Whether that field takes objects. Its `children` are the keys that
     /// have fields of their own.
     pub(crate) flat: bool,
+    /// Whether it is a key of such a field that has a field of its own, not
+    /// one beside it whose name begins with its name.
+    pub(crate) keyed: bool,
     /// Whether that field has points, one of which can be a list.
     pub(crate) point: bool,
     /// Whether that field takes no lists of several, as positions of a series.
@@ -145,6 +148,7 @@ impl Node {
         // Parents first, so that children inherit from them.
         for (name, field) in &mapping.properties {
             node.describe(name, field, keep, length)?;
+            node.at(name).keyed = node.flat;
         }
         Ok(())
     }
@@ -626,7 +630,9 @@ impl DocMapper {
         }
         path.push_str(name);
         let done = match rest {
-            _ if child.alias => Err(only_a_name("write", path)),
+            None if child.alias && value.as_array().is_some_and(Vec::is_empty) => Ok(()),
+            None if child.alias => Err(only_a_name("write", path)),
+            Some(_) if child.alias && child.dotted.is_none() => Err(only_a_name("write", path)),
             Some(rest) if child.flat => self.flatten(child, path, Some(rest), value, draft),
             Some(rest) if !child.features.is_empty() && child.dotted.is_none() => {
                 let object = Value::Object(Map::from_iter([(rest.to_string(), value.clone())]));

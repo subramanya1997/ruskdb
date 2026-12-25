@@ -795,6 +795,10 @@ async fn disk_usage_tells_what_takes_up_the_space() {
         let path = format!("/a/_disk_usage{bad}");
         assert_eq!(api.refused("POST", &path, Value::Null).await.1, "illegal_argument_exception", "{bad}");
     }
+    // Those that are closed take up space as well.
+    api.ok("POST", "/b/_close", Value::Null).await;
+    let usage = api.ok("POST", "/b*/_disk_usage?run_expensive_tasks=true", Value::Null).await;
+    assert_eq!((&usage["_shards"]["total"], usage["b"].is_object()), (&json!(1), true));
     let missing = api.refused("POST", "/x*/_disk_usage?run_expensive_tasks=true", Value::Null).await;
     assert_eq!(missing.1, "index_not_found_exception");
 }

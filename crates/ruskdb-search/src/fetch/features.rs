@@ -1,6 +1,8 @@
 //! The features of the documents of a page.
 
-use ruskdb_common::{Kind, Problem, Result, glob};
+use std::collections::BTreeMap;
+
+use ruskdb_common::{Kind, Problem, Result};
 use ruskdb_split::FeatureField;
 use ruskdb_split::features::{kept_weight, read_weight};
 use serde_json::{Map, Value};
@@ -18,16 +20,15 @@ pub(crate) fn no_column(name: &str, kind: Kind) -> String {
     }
 }
 
-/// Which of the fields that hold features to return.
+/// Which of the fields that hold features to return, and by what names.
 #[derive(Debug, Default)]
-pub(super) struct FeaturePlan(Vec<FeatureField>);
+pub(super) struct FeaturePlan(BTreeMap<String, FeatureField>);
 
 impl FeaturePlan {
     pub fn resolve(asked: &[FieldAsked], ctx: &QueryContext) -> Result<Self> {
-        let mut plan: Vec<FeatureField> = Vec::new();
+        let mut plan = BTreeMap::new();
         for asked in asked {
-            let fields = ctx.builder.mapper().feature_fields();
-            for field in fields.filter(|field| glob(&asked.name, &field.name)) {
+            for (name, field) in ctx.builder.mapper().features_called(&asked.name) {
                 if asked.format.is_some() {
                     let of_type = match field.options.kind {
                         Kind::RankFeature => " of type [rank_feature]",
@@ -38,9 +39,7 @@ impl FeaturePlan {
                     let cause = Problem::bad("illegal_argument_exception", why);
                     return Err(Problem::bad("illegal_argument_exception", whole).because(cause).into());
                 }
-                if !plan.iter().any(|known| known.name == field.name) {
-                    plan.push(field.clone());
-                }
+                plan.entry(name.to_string()).or_insert_with(|| field.clone());
             }
         }
         Ok(Self(plan))
@@ -51,7 +50,7 @@ impl FeaturePlan {
     }
 
     pub fn read(&self, held: &Held<'_>, ctx: &QueryContext, found: &mut Map<String, Value>) {
-        for field in &self.0 {
+        for (name, field) in &self.0 {
             let mut given = match field.options.kind {
                 Kind::SparseVector => held.apart(&field.name),
                 _ => Vec::new(),
@@ -62,7 +61,7 @@ impl FeaturePlan {
             }
             let values = shown(field, given);
             if !values.is_empty() {
-                found.insert(field.name.to_string(), values.into());
+                found.insert(name.clone(), values.into());
             }
         }
     }

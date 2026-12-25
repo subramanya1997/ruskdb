@@ -583,7 +583,7 @@ impl QueryBuilder {
                 // Frequencies of the same term must not be added twice.
                 terms.sort();
                 terms.dedup();
-                CountPlan::TermSum { field: name.to_string(), terms }
+                CountPlan::TermSum { field: self.mapper.own_name(name).to_string(), terms }
             }
             _ => single_pass,
         }

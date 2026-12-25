@@ -218,7 +218,9 @@ impl Building<'_> {
             None => return Ok(Box::new(EmptyQuery)),
             Some(term) if by_word => CachedTermQuery::boxed(term, IndexRecordOption::WithFreqs),
             Some(term) => match term.value().as_bool() {
-                Some(flag) => Box::new(FlagQuery { name: name.to_string(), flag }),
+                Some(flag) => {
+                    Box::new(FlagQuery { name: self.index.mapper.own_name(name).to_string(), flag })
+                }
                 None => Box::new(RangeQuery::new(Bound::Included(term.clone()), Bound::Included(term))),
             },
         };
@@ -255,9 +257,11 @@ impl Building<'_> {
     pub(super) fn exists(&self, name: &str) -> Result<Box<dyn Query>> {
         let mapper = &self.index.mapper;
         let name = &*mapper.whole_name(name);
-        let is_same = || self.constant(name).is_some_and(|constant| constant.is_there());
-        if name == ID_FIELD || mapper.series_column(name).is_some() || is_same() {
+        if name == ID_FIELD || mapper.series_column(name).is_some() {
             return Ok(Box::new(AllQuery));
+        }
+        if let Some(constant) = self.constant(name) {
+            return Ok(if constant.is_there() { Box::new(AllQuery) } else { Box::new(EmptyQuery) });
         }
         if let Some(keyed) = mapper.keyed(name) {
             if !keyed.field.indexed && !keyed.field.fast {

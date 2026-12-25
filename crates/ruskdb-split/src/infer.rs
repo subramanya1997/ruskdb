@@ -98,8 +98,6 @@ struct Place<'a> {
 enum Found {
     Field(FieldMapping),
     Runtime(Map<String, Value>),
-    /// An object that is not in the mapping, though its fields may be.
-    Path,
 }
 
 /// Names to match, and names not to.
@@ -439,7 +437,6 @@ impl Inference {
                 FieldMapping::defined(path, json!({ "type": kind }))?
             }
             Some(template) => template.field(path, name, default.kind.name())?,
-            None if as_runtime && detected == "object" => return Ok(Found::Path),
             None if as_runtime => {
                 return runtime(match default.text("format") {
                     Some(format) if detected == "date" => json!({ "type": "date", "format": format }),
@@ -582,6 +579,7 @@ impl<'a> Finder<'a, '_> {
         key: &str,
         value: &Value,
     ) -> Result<()> {
+        check_key(key)?;
         if let Some((first, rest)) = key.split_once('.') {
             self.check_depth(parent, key, value)?;
             let inner = Map::from_iter([(rest.to_string(), value.clone())]);
@@ -604,6 +602,7 @@ impl<'a> Finder<'a, '_> {
         };
         let kind = match fields.get(key) {
             Some(known) => Some(known.kind),
+            None if dynamic == Dynamic::Runtime => None,
             None => {
                 let path = full_name(parent, key);
                 self.rules.kind_of_objects(self.place(&path, key)?).map_err(no_field)?
@@ -661,6 +660,22 @@ impl<'a> Finder<'a, '_> {
             self.ignored.insert(path.into());
             return Ok(());
         }
+        // Only what is in such an object becomes a field. No template is for it.
+        if dynamic == Dynamic::Runtime
+            && let Value::Object(object) = value
+            && !fields.contains_key(key)
+        {
+            let mut around = FieldMapping::new(Kind::Object);
+            for (key, value) in object {
+                self.add(&mut around.properties, dynamic, &path, key, value)?;
+            }
+            // Only there if a template has put a field in it.
+            if !around.properties.is_empty() {
+                *self.brought += 1;
+                fields.insert(key.to_string(), around);
+            }
+            return Ok(());
+        }
         let place = self.place(&path, key)?;
         let mut vector = None;
         if let Value::Array(items) = value {
@@ -691,7 +706,7 @@ impl<'a> Finder<'a, '_> {
                     return Ok(());
                 }
                 let as_runtime = dynamic == Dynamic::Runtime;
-                let takes_no_room = self.runtime.contains_key(&path) || (as_runtime && value.is_object());
+                let takes_no_room = self.runtime.contains_key(&path);
                 let in_series = self.dimensions;
                 let found = match room {
                     Some(0) if !takes_no_room => None,
@@ -703,18 +718,6 @@ impl<'a> Finder<'a, '_> {
                             // Of several values the last one counts.
                             if self.runtime.insert(path, field.into()).is_none() {
                                 *self.brought += 1;
-                            }
-                            return Ok(());
-                        }
-                        Found::Path => {
-                            let mut object = FieldMapping::new(Kind::Object);
-                            for (key, value) in value.as_object().into_iter().flatten() {
-                                self.add(&mut object.properties, dynamic, &path, key, value)?;
-                            }
-                            // Only there if a template has put a field in it.
-                            if !object.properties.is_empty() {
-                                *self.brought += 1;
-                                new.insert(object);
                             }
                             return Ok(());
                         }
@@ -858,24 +861,26 @@ mod tests {
                 { "words": { "match": "w_*", "mapping": { "type": "keyword" } } },
                 { "sizes": { "match": "s_*", "runtime": { "type": "double", "script": "emit(1); // {name}" } } },
                 { "plain": { "match": "p_*", "mapping": { "type": "object", "dynamic": true } } },
+                { "points": { "match": "g_*", "mapping": { "type": "geo_point" } } },
             ],
         });
         let document = json!({
             "word": "x", "whole": 1, "part": 1.5, "flag": false, "day": "2020/01/02", "none": null, "no": [],
             "list": [2, "x"], "in": { "one": { "two": "x" }, "w_a": "x" }, "of.it": [{ "a": 1 }, { "b": 2 }],
-            "s_a": "x", "s_b": { "c": 1 }, "p_a": { "b": 1 }, "known": 5, "w_b": 5,
+            "s_a": "x", "s_b": { "c": 1 }, "p_a": { "b": 1 }, "known": 5, "w_b": 5, "w_c": { "a": 1 },
+            "g_a": [{ "lat": 1, "lon": 2 }], "g_b": { "lat": 1 },
         });
         let long = json!({ "type": "long" });
         let expected = json!({
             "in": { "properties": { "w_a": { "type": "keyword" } } },
-            "p_a": { "dynamic": "true", "properties": { "b": long } },
-            "w_b": { "type": "keyword" },
+            "w_b": { "type": "keyword" }, "g_a": { "type": "geo_point" },
             "runtime": {
                 "word": { "type": "keyword" }, "whole": long, "part": { "type": "double" },
                 "flag": { "type": "boolean" }, "day": { "type": "date", "format": "yyyy/MM/dd" },
                 "list": { "type": "keyword" }, "in.one.two": { "type": "keyword" }, "of.it.a": long, "of.it.b": long,
                 "s_a": { "type": "double", "script": { "source": "emit(1); // s_a", "lang": "painless" } },
-                "s_b.c": long,
+                // No template is for an object here.
+                "s_b.c": long, "p_a.b": long, "w_c.a": long, "g_b.lat": long,
             },
         });
         assert_eq!(inferred(mapping, document), expected);
