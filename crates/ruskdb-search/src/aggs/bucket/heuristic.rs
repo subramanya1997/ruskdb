@@ -91,7 +91,9 @@ impl Heuristic {
     /// What computes the scores of an answer.
     pub fn scores<'a>(&'a self, finishing: &'a Finishing<'_>) -> Result<Box<Scores<'a>>> {
         Ok(match self {
-            Self::Formula(formula) => Box::new(|counts| Ok(formula.score(counts))),
+            Self::Formula(formula) => {
+                Box::new(|counts| formula.check(counts).map(|()| formula.score(counts)))
+            }
             Self::Script(script) => {
                 let mut script = script.start(finishing)?;
                 Box::new(move |Counts { found, all_found, known, all_known }| {
@@ -111,6 +113,28 @@ impl Heuristic {
 type Scores<'a> = dyn FnMut(Counts) -> Result<f64> + 'a;
 
 impl Formula {
+    /// Documents that stand for several make more of a thing than there are
+    /// documents.
+    fn check(self, Counts { found, all_found, known, .. }: Counts) -> Result<()> {
+        let (name, within) = match self {
+            Self::Jlh => ("JLHScore", false),
+            Self::Percentage => ("PercentageScore", false),
+            Self::Gnd { superset } => ("GND", superset),
+            Self::MutualInformation(compared) => ("MutualInformation", compared.superset),
+            Self::ChiSquare(compared) => ("ChiSquare", compared.superset),
+        };
+        if found > all_found {
+            return Err(refused(format!("subsetFreq > subsetSize, in {name}")));
+        }
+        if within && found > known {
+            return Err(refused(
+                "subsetFreq > supersetFreq: more was found than there is in what it is compared with. If that is \
+                 intended, set \"background_is_superset\": false",
+            ));
+        }
+        Ok(())
+    }
+
     /// Only what is above zero is worth showing.
     pub fn score(self, counts: Counts) -> f64 {
         let Counts { found, all_found, known, all_known } = counts;

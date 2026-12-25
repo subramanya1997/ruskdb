@@ -54,7 +54,8 @@ impl Request {
                 subs: Level::default(),
             };
             let level = Level { aggs: vec![agg], pipelines: Vec::new() };
-            Lookup { query, request: Arc::new(Request::of(level, false)), number }
+            let request = Request { counts_once: true, ..Request::of(level, false) };
+            Lookup { query, request: Arc::new(request), number }
         };
         Ok(by_agg.into_iter().map(lookup).collect())
     }

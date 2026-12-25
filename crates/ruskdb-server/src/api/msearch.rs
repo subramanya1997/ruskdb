@@ -17,7 +17,7 @@ use super::asked::{Asked, expand};
 use super::contexts::check_point_in_time;
 use super::error::{classify, error_body};
 use super::search_templates::{Templated, library};
-use super::{ApiResult, json_body};
+use super::{ApiResult, json_body, search_body, template_body};
 use crate::Node;
 
 /// Searches one request may carry.
@@ -94,7 +94,7 @@ pub(super) async fn templates(
     Path(index): Path<String>,
     asked: Asked,
 ) -> ApiResult<Response> {
-    let read = |line| Ok(Body::Template(Templated::from_json(&json_body(str::as_bytes(line))?, None)?));
+    let read = |line| Ok(Body::Template(Templated::from_json(&template_body(str::as_bytes(line))?, None)?));
     answer(&node, &index, &asked, read).await
 }
 
@@ -216,7 +216,7 @@ async fn search(
     if body.trim().is_empty() {
         return Err(Error::invalid("the line after a header must hold a search"));
     }
-    let mut request = SearchRequest::from_json(&json_body(body.as_bytes())?)?;
+    let mut request = SearchRequest::from_json(&search_body(body.as_bytes())?)?;
     let params = params.with(options);
     request.apply(&params)?;
     let named = (target != "_all").then_some(target.as_str());

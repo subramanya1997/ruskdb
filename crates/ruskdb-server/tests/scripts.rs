@@ -212,3 +212,54 @@ async fn scripts_update_documents_in_bulk() {
     assert_eq!((status, reason(&answer)), (400, &json!("[UpdateRequest] failed to parse field [script]")));
     assert_eq!(api.source("5").await, Value::Null);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scripts_of_metrics_can_be_restricted() {
+    let api = Api::new();
+    assert_eq!(api.put("/stock/_doc/1?refresh=true", json!({ "n": 2 })).await.0, 201);
+    let stored = json!({ "script": { "lang": "painless", "source": "state.n = [0, 0].size() - 2" } });
+    assert_eq!(api.put("/_scripts/begin", stored).await.0, 200);
+    let map = "state.n += Math.max(doc.n.value, 1)";
+    let search = |init: Value| {
+        let metric = json!({
+            "init_script": init, "map_script": map, "combine_script": "state.n", "reduce_script": "states[0]",
+        });
+        json!({ "size": 0, "aggs": { "in": { "global": {}, "aggs": { "it": { "scripted_metric": metric } } } } })
+    };
+    let (named, inline) = (search(json!({ "id": "begin" })), search(json!("state.n = 0")));
+    let ask = async |body: &Value| {
+        let (status, answer) = api.post("/stock/_search", body.clone()).await;
+        let reason = answer["error"]["failed_shards"][0]["reason"]["reason"].clone();
+        (status, if status == 200 { answer["aggregations"]["in"]["it"]["value"].clone() } else { reason })
+    };
+    let refused = |script: &str| (400, json!(format!("[{script}] contains not allowed script: [it]")));
+    let set = async |settings: Value| {
+        let settings = json!({ "transient": { "search.aggs": settings } });
+        assert_eq!(api.put("/_cluster/settings", settings).await.0, 200);
+    };
+
+    // Any may run at first, and an answer that is kept is not given again
+    // once its scripts are no longer allowed.
+    assert_eq!(ask(&named).await, (200, json!(2)));
+    assert_eq!(ask(&inline).await, (200, json!(2)));
+    set(json!({ "only_allowed_metric_scripts": true })).await;
+    assert_eq!(ask(&named).await, refused("init_script"));
+    assert_eq!(ask(&inline).await, refused("init_script"));
+    set(json!({ "allowed_inline_metric_scripts": [map, "state.n", "begin"] })).await;
+    assert_eq!(ask(&named).await, refused("init_script"));
+    set(json!({ "allowed_stored_metric_scripts": ["begin", "state.n = 0"] })).await;
+    assert_eq!(ask(&named).await, refused("reduce_script"));
+    set(json!({ "allowed_inline_metric_scripts": [map, "state.n", "states[0]"] })).await;
+    assert_eq!(ask(&named).await, (200, json!(2)));
+    assert_eq!(ask(&inline).await, refused("init_script"));
+
+    // Every way to search has the same rules.
+    let lines = format!("{}\n{inline}\n", json!({ "index": "stock" }));
+    let several = api.send(Method::POST, "/_msearch", lines).await.1;
+    assert_eq!(several["responses"][0]["status"], 400, "{several}");
+    let template = json!({ "source": inline.to_string() });
+    assert_eq!(api.post("/stock/_search/template", template).await.0, 400);
+    let (_, shown) = api.get("/_cluster/settings").await;
+    let list = &shown["transient"]["search"]["aggs"]["allowed_inline_metric_scripts"];
+    assert_eq!(list, &json!([map, "state.n", "states[0]"]));
+}

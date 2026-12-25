@@ -153,7 +153,8 @@ limited to 16 MiB, because every node reads all of it after a change: what is
 larger should be an object of its own that a section refers to.
 
 `PUT /_cluster/settings` takes three kinds of settings. `action.*` for
-automatic creation and for deleting by pattern do what they say. Those about
+automatic creation and for deleting by pattern do what they say, and so do
+`search.aggs.*` for which scripts a `scripted_metric` may have. Those about
 moving shards, electing a master, recovery, log levels and memory limits
 (`indices.breaker.*`, `cluster.max_shards_per_node`) are kept and returned for
 clients that set them, **and have no effect**. All others are refused. Voting
@@ -262,7 +263,8 @@ the shape of Elasticsearch with what is true here:
   the bucket. With one it looks at every index.
 
 Settings of the cluster are accepted if they do something here
-(`action.auto_create_index`, `action.destructive_requires_name`) or are about
+(`action.auto_create_index`, `action.destructive_requires_name`,
+`search.aggs.*metric_scripts`) or are about
 moving shards, which changes nothing. `persistent` ones are in the registry.
 `transient` ones hold for the node that was asked, until it stops.
 
@@ -512,6 +514,23 @@ uses. A text is gone through once, from the front to the back, however many
 fragments it has. The work that all hits of an index may take together is
 limited, and so is the length of a value
 (`index.highlight.max_analyzed_offset`).
+
+### Scrolls and points in time
+
+Both are searches of a manifest version that may have been replaced since. The
+id says all there is to know: the indexes, their versions, and for a scroll the
+search and how far it has come. It is signed with a secret from the bucket, so
+any node can go on with it, and one that was changed is refused. A node
+remembers how far the scrolls it has served have come, for clients that keep
+sending the first id instead of the last. They have to stay with one node.
+
+Splits that were replaced stay in the bucket for a while, which is enough for
+most. A context that is to stay longer pins its versions: a pin is an empty
+object whose name says until when, and whoever removes old splits lists the
+pins first. It ends by itself, so a node that dies leaves nothing behind for
+good. A context stays for a day at most without being used and for seven days
+in all, and an index can be held at some 500 versions at a time. Clocks of
+nodes may differ by a minute.
 
 ### Compaction
 
@@ -926,8 +945,13 @@ traffic it unlocks:
   pipeline aggregations over their results. It is bound to the mapping of each
   index, reads columns a block at a time, and joins what segments, splits and
   indexes find before anything is cut off or computed from it.
-- `suggest` with `term` and `phrase`; `profile`.
-- `_count`, `_msearch`.
+- `suggest` with `term` and `phrase`; `highlight`; `collapse`; `rescore`;
+  `profile`.
+- Page after page: `_search/scroll`, `_pit`, `search_after`, `slice`.
+- `_count`, `_msearch`, `_search/template`, `_msearch/template`,
+  `_render/template`.
+- About queries and fields: `_validate/query`, `_explain`, `_field_caps`,
+  `_termvectors`, `_mtermvectors`, `_rank_eval`.
 - `_stats`, `_segments`, `_cat`, `_cluster`, `_nodes`.
 - Analysis: custom analyzers in index settings, `_analyze`, `_synonyms`.
 - Vectors: `dense_vector` mapping, `knn` search, `rrf` and linear fusion.

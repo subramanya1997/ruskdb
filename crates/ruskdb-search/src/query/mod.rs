@@ -39,7 +39,7 @@ use std::ops::Bound;
 use std::sync::Arc;
 
 use ruskdb_analysis::{Analyzer, Piece};
-use ruskdb_common::{Error, FieldType, IndexConfig, Part, Problem, Result, StoredScripts};
+use ruskdb_common::{Error, FieldType, IndexConfig, MetricScripts, Part, Problem, Result, StoredScripts};
 use ruskdb_split::{DocMapper, MappedField};
 use serde_json::{Map, Value};
 use tantivy::Term;
@@ -667,6 +667,8 @@ pub fn changes_with_time(request: &Value) -> bool {
         Value::Object(object) => object.iter().any(|(key, value)| {
             (key == "random_score" && value.get("seed").is_none_or(Value::is_null))
                 || (matches!(key.as_str(), "gauss" | "exp" | "linear") && lacks_origin(value))
+                // The cluster may allow their scripts no longer.
+                || key == "scripted_metric"
                 || (key.contains("script") && script_may_change(value))
                 || changes_with_time(value)
         }),
@@ -719,6 +721,8 @@ pub(crate) struct Occasion {
     pub scripts: Arc<StoredScripts>,
     /// What is told if something goes wrong when the query runs.
     pub mishap: Mishap,
+    /// Which scripts scripted metrics may have, if there are any.
+    pub metric_scripts: Arc<MetricScripts>,
     /// The splits it is run on.
     pub together: Arc<Together>,
     /// Where scripts find what is not in a column.

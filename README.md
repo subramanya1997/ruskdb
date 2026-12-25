@@ -72,10 +72,12 @@ returns completions for the last word and a correction for misspelt ones.
 - **Analyzers that cost little space**: sub-fields that index the same words share one copy, and shingle and edge n-gram filters are answered from words and positions at query time instead of being indexed. A real catalogue mapping with 90 sub-fields and 24 analyzers takes about the space of the same data with no analyzers in the earlier format. `GET /{index}/_disk_usage` shows bytes per field.
 - **Synonyms at query time**: `synonym` and `synonym_graph` filters, including multi-word synonyms matched as phrases. Documents are indexed as written, so changing a synonym list needs no reindex.
 - **Several indexes at once**: `/a,b/_search`, `/prod-*/_search`, `/_search` and `-name` exclusions; hits are ranked together, totals add up and aggregations merge. `_msearch` runs several searches in one request, each with its own response or error.
-- **Results**: relevance or single-field sort, paging, `_source` on, off, or filtered to named fields (`["name", "price.*"]`, `includes`/`excludes`), which keeps responses small.
+- **Page after page**: `search_after`, `_search/scroll` and points in time (`_pit`), which show indexes as they were and which any node goes on with. A context stays for a day at most without being used, and for seven days in all.
+- **Results**: relevance or sorting by several keys, paging, `collapse`, `rescore`, `_source` on, off, or filtered to named fields (`["name", "price.*"]`, `includes`/`excludes`), which keeps responses small.
 - **Aggregations**: `terms`, `histogram`, `date_histogram`, `range`, `avg`, `sum`, `min`, `max`, `stats`, percentiles.
 - **Storage**: one object per split, opened in a single request; time-range pruning from the manifest; background compaction.
-- **Typing help**: `_suggest` completions and corrections, fuzzy `match`, `match_bool_prefix`.
+- **Typing help**: `_suggest` completions and corrections, fuzzy `match`, `match_bool_prefix`. In searches, `suggest` with `term` and `phrase`; `completion` is refused.
+- **Looking into queries**: `_explain`, `_validate/query`, `profile`, `_termvectors`, `_field_caps`, and `_rank_eval` to measure how good results are. `_search/template` fills in Mustache templates, inline or stored.
 - **Access control**: API keys with read, write and admin roles, stored hashed in the bucket. Deleting and updating documents takes the write role, deleting an index the admin role.
 - **No bucket reads on the query path**: the newest splits that fit are kept on local disk and memory-mapped (`--disk-cache-mb`, 8 GiB by default; 0 turns it off), the rest go through a memory cache, and manifests are refreshed in the background.
 - **Hit counts as in Elasticsearch**: exact up to 10,000 by default, `"track_total_hits": true` for exact totals.
