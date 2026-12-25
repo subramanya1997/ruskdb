@@ -68,16 +68,18 @@ async fn vectors_in_nested_objects_are_counted_one_by_one() {
     let count = async || counted(&api).await.2;
     let has = json!({ "s": { "a": 1 } });
     let deep = json!([{ "y": [has, has] }, { "y": [has, {}], "s": { "b": 1 } }]);
-    for (id, document, all) in [
-        (1, has.clone(), 1),
-        (2, json!({ "x": [has, has, {}], "xs": { "a": 1 } }), 4),
-        (3, json!({ "x": deep, "s": { "a": 2 } }), 9),
-        // What is replaced counts until it is gone.
-        (2, json!({ "x": has }), 10),
-    ] {
-        api.ok("PUT", &format!("/i/_doc/{id}?refresh=true"), document).await;
-        assert_eq!(count().await, all, "after document {id}");
-    }
+    let documents = [
+        (1, has.clone()),
+        (2, json!({ "x": [has, has, {}], "xs": { "a": 1 } })),
+        (3, json!({ "x": deep, "s": { "a": 2 } })),
+    ];
+    let line = |(id, document)| format!("{{\"index\":{{\"_id\":\"{id}\"}}}}\n{document}\n");
+    let lines: String = documents.into_iter().map(line).collect();
+    api.ok("POST", "/i/_bulk?refresh=true", Value::String(lines)).await;
+    assert_eq!(count().await, 1 + 3 + 5);
+    // What is replaced counts until it is gone.
+    api.ok("PUT", "/i/_doc/2?refresh=true", json!({ "x": has })).await;
+    assert_eq!(count().await, 10);
     api.ok("POST", "/i/_forcemerge?max_num_segments=1", Value::Null).await;
     assert_eq!(count().await, 7);
 }
