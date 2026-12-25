@@ -172,6 +172,14 @@ pub fn router(node: Node) -> Router {
         )
         .route("/_data_stream/_stats", get(data_streams::stats_all))
         .route("/_data_stream/{name}/_stats", get(data_streams::stats))
+        .route(
+            "/_data_stream/{name}/_settings",
+            get(data_streams::get_settings).put(data_streams::put_settings),
+        )
+        .route(
+            "/_data_stream/{name}/_mappings",
+            get(data_streams::get_mappings).put(data_streams::put_mappings),
+        )
         .route("/_data_stream/_migrate/{alias}", post(data_streams::migrate))
         .route("/_data_stream/_modify", post(data_streams::modify))
         .route("/_index_template", get(templates::get_index_templates))

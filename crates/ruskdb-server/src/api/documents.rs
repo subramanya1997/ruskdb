@@ -729,7 +729,7 @@ async fn write(
         require_alias: strict_flag(params, "require_alias")?.unwrap_or(false),
         require_data_stream: strict_flag(params, "require_data_stream")?.unwrap_or(false),
     };
-    let creates = may_create.0 && input.action == Action::Create;
+    let creates = may_create.0 && matches!(input.action, Action::Create | Action::Index);
     let to = node.index_to_write(&index, goal, creates).await?;
     if let Some(within) = &to.within {
         check_write(within, &input)?;

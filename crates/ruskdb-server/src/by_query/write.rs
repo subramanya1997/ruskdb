@@ -51,8 +51,7 @@ impl Run {
         let mut written = Written { docs: hits.len(), begun, tally: Tally::default(), failures: Vec::new() };
         let target = match &request.kind {
             Kind::Copy(target) => {
-                let creates = target.create && request.may_create;
-                let to = self.node.index_to_write(&target.index, target.goal(), creates).await;
+                let to = self.node.index_to_write(&target.index, target.goal(), request.may_create).await;
                 Some(to.map_err(|error| (target.index.clone(), error)))
             }
             _ => None,

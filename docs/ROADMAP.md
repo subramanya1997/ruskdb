@@ -178,8 +178,8 @@ Goal: filtered approximate nearest-neighbour search with a cold query in single-
 - [x] `_rollover`, `_clone`, `_shrink`, `_split`
 - [x] `ruskdb-script`: Painless, Lucene expressions and Mustache templates, compared with a real server
 - [ ] Scripts where Elasticsearch takes them: `_update`, stored scripts, queries, script fields and sorts, aggregations, runtime fields, ingest pipelines, search templates
-- [x] Data streams, their aliases, `_rollover`, `_modify`, `_migrate`, `_stats`
-- [ ] Settings and mappings of a data stream that override its template, lifecycles, failure stores
+- [x] Data streams, their aliases, settings and mappings, `_rollover`, `_modify`, `_migrate`, `_stats`
+- [ ] Lifecycles and failure stores of data streams, time series
 - [x] Run Elasticsearch's own REST test suite (`scripts/es-conformance.py`)
 - [x] Get, delete and update by id
 - [ ] What stops most of that suite's tests now: field types and mapping options that are not supported (about 1,500 of 4,751), creating an index on the first write to it (350), `_refresh` (230), ingest pipelines (190), index templates (180)

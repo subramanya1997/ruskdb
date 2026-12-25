@@ -261,7 +261,7 @@ async fn run_bulk(
     }
     let mut by_index: HashMap<String, Vec<(usize, DocInput)>> = HashMap::new();
     for ((name, goal), mut docs) in by_name {
-        let creates = may_create.0 && docs.iter().any(|(_, doc)| doc.action == Action::Create);
+        let creates = may_create.0 && docs.iter().any(|(_, doc)| doc.action != Action::Delete);
         match node.index_to_write(&name, goal, creates).await {
             Ok(to) => {
                 if let Some(within) = &to.within {

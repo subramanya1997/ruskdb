@@ -132,7 +132,7 @@ impl Design {
         Self { config, aliases: BTreeMap::new() }
     }
 
-    fn add(&mut self, content: &Content) -> Result<()> {
+    pub(crate) fn add(&mut self, content: &Content) -> Result<()> {
         if let Some(settings) = &content.settings {
             settings::apply(&mut self.config, settings)?;
         }
@@ -611,7 +611,7 @@ impl Node {
     }
 
     /// Refuses a design that no index could be made from.
-    fn check_design(&self, design: &Design) -> Result<()> {
+    pub(crate) fn check_design(&self, design: &Design) -> Result<()> {
         design.config.validate()?;
         settings::check_analysis(&design.config)?;
         ruskdb_split::DocMapper::check(&design.config)?;

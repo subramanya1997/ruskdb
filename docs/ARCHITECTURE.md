@@ -208,18 +208,26 @@ A data stream is an entry in the registry: its indexes in order, of which the
 last one takes new documents, and the highest number one of them has had. A
 name of a stream is resolved like an alias, into its indexes; aliases of a
 stream belong to the stream and so need no change when it goes on. The first
-`create` for a name that a template with `data_stream` matches creates the
-stream, any other kind of write to it is refused. An index is created before it
-joins a stream and deleted after it has left, so that a stream never refers to
-an index that does not exist. A node that stops in between leaves a hidden
-index that belongs to nothing (`.ds-<stream>-<date>-<number>`); the next one
-takes the next number that is free. Of several nodes that roll a stream over at
-once, one succeeds and the others delete the index they made; those that only
-wanted to write then write to the new one. Another node may add documents to
-the previous index until it asks for the registry again (`--refresh-interval-ms`),
-which is harmless: they are part of the stream all the same. Indexes of a
-stream take one `@timestamp` per document, and use it to leave out segments a
-search for a time cannot find anything in.
+document for a name that a template with `data_stream` matches creates the
+stream, even if it is then refused: only `create` may write to one. An index is
+created before it joins a stream and deleted after it has left, so that a
+stream never refers to an index that does not exist. A node that stops in
+between leaves a hidden index that belongs to nothing
+(`.ds-<stream>-<date>-<number>`); the next one takes the next number that is
+free. Of several nodes that roll a stream over at once, one succeeds and the
+others delete the index they made; those that only wanted to write then write
+to the new one. Another node may add documents to the previous index until it
+asks for the registry again (`--refresh-interval-ms`), which is harmless: they
+are part of the stream all the same. Indexes of a stream take one `@timestamp`
+per document, and use it to leave out segments a search for a time cannot find
+anything in.
+
+The entry also holds settings and mappings the stream has itself
+(`_data_stream/{name}/_settings`, `_mappings`), which its next indexes get over
+what the template says. A refresh interval is also given to the indexes it has,
+and a number of replicas to the last one, after the entry has been changed, so
+that an index created meanwhile has them too. An index that does not let its
+settings be changed is reported, and the others are changed all the same.
 
 `_clone`, `_shrink` and `_split` all make a copy, since the number of shards is
 only a setting here. The bucket copies the files, which get new names, so
