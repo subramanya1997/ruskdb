@@ -21,7 +21,7 @@ use tantivy::query::{AllQuery, Query};
 use tantivy::schema::Field;
 
 use crate::fetch::Held;
-use crate::query::sought::{Budget, Holds, How, Mark, On, Run, Sought};
+use crate::query::sought::{Budget, Granted, Holds, How, Mark, On, Run, Sought};
 use crate::query::{Occasion, Span};
 use crate::service::QueryContext;
 
@@ -272,19 +272,28 @@ impl Planned {
             Ok(Style::Windows { .. }) if asked.matched_fields.is_empty() => vec![field],
             Ok(Style::Windows { .. }) => others().filter(|field| has_vectors(ctx, field)).collect(),
         };
+        let has_offsets = option(ctx, field, "index_options") == "offsets"
+            || option(ctx, field, "term_vector").contains("offsets");
+        // Elsewhere, Elasticsearch looks into an index of the words that it
+        // is to find, in which there are none that exclude a document.
+        let granted = Granted { matches: known, is_included: !has_offsets };
+        let by_clause = ctx.config.settings.get("highlight.weight_matches_mode.enabled");
+        let by_clause = by_clause.is_none_or(|value| *value != Value::Bool(false) && *value != "false");
+        let how = match style {
+            Ok(Style::Unified(_)) if asked.require_field_match && by_clause => How::Whole,
+            Ok(Style::Unified(_)) => How::Parts,
+            _ => How::Words,
+        };
         let mut sought: Vec<(MappedField, Sought)> = Vec::new();
         for looked_at in looked_at.into_iter().filter(|field| is_words(field)) {
             if sought.iter().any(|(known, _)| known.name == looked_at.name) {
                 continue;
             }
             let on = if asked.require_field_match { On::Field(looked_at) } else { On::Any(of_words) };
-            if let Some(found) = Sought::new(query, on, known, budget)? {
+            if let Some(found) = Sought::new(query, on, how, granted, budget)? {
                 sought.push((looked_at.clone(), found));
             }
         }
-        let by_clause = ctx.config.settings.get("highlight.weight_matches_mode.enabled");
-        let by_clause = by_clause.is_none_or(|value| *value != Value::Bool(false) && *value != "false");
-        let is_unified = matches!(style, Ok(Style::Unified(_)));
         Ok(Self {
             field: field.clone(),
             sources: std::iter::once(field.source.as_str())
@@ -293,13 +302,9 @@ impl Planned {
                 .collect(),
             asked: asked.clone(),
             sought,
-            how: match is_unified && asked.require_field_match && by_clause {
-                true => How::Whole,
-                false => How::Words,
-            },
+            how,
             style,
-            has_offsets: option(ctx, field, "index_options") == "offsets"
-                || option(ctx, field, "term_vector").contains("offsets"),
+            has_offsets,
         })
     }
 
@@ -380,7 +385,7 @@ struct Text<'a> {
     ctx: &'a QueryContext,
     planned: &'a Planned,
     values: &'a [Given<'a>],
-    /// Words that begin further into the text do not count, in units.
+    /// What begins further into the text does not count, in units.
     reach: Option<usize>,
     budget: &'a Budget,
 }
@@ -408,17 +413,17 @@ impl Text<'_> {
         words
     }
 
-    /// The words of all values, as if they were one text with something
-    /// between them that has the length of one unit.
-    fn words(&self, field: &MappedField) -> Vec<Span> {
+    /// The words of all values, up to `reach` units of each, as if they were
+    /// one text with something between them that has the length of one unit.
+    fn words(&self, field: &MappedField, reach: Option<usize>) -> Vec<Span> {
         if let [only] = self.values {
-            return self.words_of(field, only, self.reach);
+            return self.words_of(field, only, reach);
         }
         let gap = self.ctx.value_gap(field);
-        let (mut out, mut next, mut base, mut left) = (Vec::new(), 0, 0, self.reach);
+        let (mut out, mut next, mut base) = (Vec::new(), 0, 0);
         for given in self.values {
             let mut last = None;
-            for mut word in self.words_of(field, given, left) {
+            for mut word in self.words_of(field, given, reach) {
                 word.position += next;
                 word.range = base + word.range.start..base + word.range.end;
                 last = last.max(Some(word.position));
@@ -426,33 +431,50 @@ impl Text<'_> {
             }
             next = last.map_or(next, |last| last + 1 + gap);
             base += given.shown.len() + 1;
-            if let Some(units_left) = left {
-                match units_left.checked_sub(units(&given.shown) + 1) {
-                    Some(more) => left = Some(more),
-                    None => break,
-                }
-            }
         }
         out
+    }
+
+    /// The place so many units into all values, with one between them.
+    fn place(&self, mut left: usize) -> usize {
+        let mut base = 0;
+        for given in self.values {
+            match left.checked_sub(units(&given.shown) + 1) {
+                Some(more) => left = more,
+                None => return base + forth(&given.shown, left),
+            }
+            base += given.shown.len() + 1;
+        }
+        base
     }
 
     fn unified(&self, cut: Cut, holds: &mut Holds<'_>) -> Result<Vec<String>> {
         let asked = &self.planned.asked;
         let mut marks: Vec<Mark> = Vec::new();
         let mut keys = 0;
+        // Without offsets in the index, only so much of each value is read.
+        let words_to = self.reach.filter(|_| !self.planned.has_offsets);
         for (field, sought) in &self.planned.sought {
-            let words = self.words(field);
-            let found = sought.find(&words, self.planned.how, self.budget, &mut |query| holds(query))?;
+            let words = self.words(field, words_to);
+            let found = sought.find(&words, self.budget, &mut |query| holds(query))?;
             marks.extend(found.list.into_iter().map(|mark| Mark { key: mark.key + keys, ..mark }));
             keys += found.weights.len() as u32;
         }
         if self.planned.sought.len() > 1 {
             marks.sort_unstable();
         }
+        if let Some(last) = self.reach.map(|units| self.place(units)) {
+            marks.retain(|mark| mark.start <= last);
+        }
+        // Whole values are shown as they are.
+        let finished = |shown| if asked.fragments == 0 { shown } else { trimmed(shown) };
         if marks.is_empty() {
             let first = &*self.values[0].shown;
-            let shown = || self.write(first, passages::beginning(first, asked.no_match), &[]);
-            return Ok((asked.no_match > 0).then(shown).map(trimmed).into_iter().collect());
+            let beginning = passages::beginning(first, asked.no_match);
+            if asked.no_match == 0 || first[beginning.clone()].trim_matches(is_blank).is_empty() {
+                return Ok(Vec::new());
+            }
+            return Ok(vec![finished(self.write(first, beginning, &[]))]);
         }
         // Each value by itself: its passages, its marks, and how many units
         // are before it.
@@ -476,31 +498,33 @@ impl Text<'_> {
             base = end + 1;
             before += units(text) + 1;
         }
-        if asked.fragments == 0 {
-            let whole = |(text, _, marks, _): &(&str, _, &[Mark], _)| {
-                self.write(text, 0..text.len(), &merged(marks, text.len()))
-            };
-            return Ok(cuts.iter().map(whole).collect());
-        }
         let count: usize = cuts.iter().map(|(_, passages, ..)| passages.len()).sum();
-        if asked.by_score || count > asked.fragments {
+        let most = if asked.fragments == 0 { count } else { asked.fragments };
+        if asked.by_score || count > most {
+            let counts = || {
+                let mut counts = vec![0; keys as usize];
+                cuts.iter().flat_map(|(.., marks, _)| *marks).for_each(|mark| counts[mark.key as usize] += 1);
+                counts
+            };
+            let counts = (self.planned.how != How::Whole).then(counts);
+            let whole = passages::Whole { units: before - 1, counts };
             for (text, passages, marks, offset) in &mut cuts {
-                passages::score(text, passages, marks, *offset, before - 1);
+                passages::score(text, passages, marks, *offset, &whole);
             }
         }
         let all = cuts.iter().flat_map(|(text, passages, marks, _)| {
             passages.iter().map(move |passage| (*text, passage, &marks[passage.marks.clone()]))
         });
         let mut best: Vec<(usize, _)> = all.enumerate().collect();
-        if asked.by_score || count > asked.fragments {
+        if asked.by_score || count > most {
             best.sort_by(|(_, (_, a, _)), (_, (_, b, _))| b.score.total_cmp(&a.score));
-            best.truncate(asked.fragments);
+            best.truncate(most);
         }
         if !asked.by_score {
             best.sort_unstable_by_key(|(number, _)| *number);
         }
         let write = |(_, (text, passage, marks)): (usize, (&str, &Fragment, &[Mark]))| {
-            trimmed(self.write(text, passage.start..passage.end, &merged(marks, passage.end)))
+            finished(self.write(text, passage.start..passage.end, &merged(marks, passage.end)))
         };
         Ok(best.into_iter().map(write).collect())
     }
@@ -513,17 +537,15 @@ impl Text<'_> {
             let Some((field, sought)) = self.planned.sought.first() else { break };
             let text = &*given.shown;
             let words = self.words_of(field, given, self.reach);
-            let marks = sought.find(&words, How::Words, self.budget, &mut |query| holds(query))?;
+            let marks = sought.find(&words, self.budget, &mut |query| holds(query))?;
             if asked.fragments == 0 {
                 if !marks.list.is_empty() {
                     let shown = self.write(text, 0..text.len(), &merged(&marks.list, text.len()));
-                    found.push((0.0, found.len(), shown));
+                    found.push((plain::worth(&marks.list, &marks.weights), found.len(), shown));
                 }
                 continue;
             }
-            let places: Vec<Range<usize>> = words.into_iter().map(|word| word.range).collect();
-            let (mut best, count) =
-                plain::fragments(text, &places, &marks.list, &marks.weights, size, simple);
+            let (mut best, count) = plain::fragments(text, &words, &marks, size, simple);
             best.sort_by(|(_, a), (_, b)| b.score.total_cmp(&a.score));
             best.truncate(asked.fragments);
             for (number, Fragment { start, end, marks: inside, score }) in best {
@@ -535,8 +557,7 @@ impl Text<'_> {
         if found.is_empty() && asked.no_match > 0 {
             let first = &self.values[0];
             let words = self.words_of(&self.planned.field, first, self.reach);
-            let places: Vec<Range<usize>> = words.into_iter().map(|word| word.range).collect();
-            let shown = plain::beginning(&first.shown, &places, asked.no_match);
+            let shown = plain::beginning(&first.shown, &words, asked.no_match);
             return Ok(shown.map(|shown| self.write(&first.shown, shown, &[])).into_iter().collect());
         }
         match asked.by_score {
@@ -553,7 +574,7 @@ impl Text<'_> {
         let asked = &self.planned.asked;
         let mut runs: Vec<Run> = Vec::new();
         for (field, sought) in &self.planned.sought {
-            let mut found = sought.runs(&self.words(field), self.budget)?;
+            let mut found = sought.runs(&self.words(field, None), self.budget)?;
             found.truncate(asked.phrase_limit);
             runs.append(&mut found);
         }
@@ -561,22 +582,23 @@ impl Text<'_> {
             runs = joined(runs);
         }
         if runs.is_empty() {
-            let first = &*self.values[0].shown;
-            let shown = || self.write(first, windows::beginning(first, asked.no_match, edges), &[]);
-            return Ok((asked.no_match > 0).then(shown).into_iter().collect());
+            if asked.no_match == 0 {
+                return Ok(Vec::new());
+            }
+            let first = format!("{} ", self.values[0].shown);
+            let shown = windows::beginning(&first, asked.no_match, edges, self.values.len() > 1);
+            return Ok(shown.map(|shown| self.write(&first, shown, &[])).into_iter().collect());
         }
-        let text: Cow<'_, str> = match self.values {
-            [only] => Cow::Borrowed(&only.shown),
-            values => values.iter().map(|given| &*given.shown).collect::<Vec<_>>().join(" ").into(),
-        };
+        let mut text = String::with_capacity(self.values.iter().map(|given| given.shown.len() + 1).sum());
         let mut places: Vec<(usize, usize)> = Vec::with_capacity(self.values.len());
         for given in self.values {
-            let start = places.last().map_or(0, |(_, end)| end + 1);
-            places.push((start, start + given.shown.len()));
+            places.push((text.len(), text.len() + given.shown.len()));
+            text.push_str(&given.shown);
+            text.push(' ');
         }
         let marks = runs.iter().zip(0..).map(|(run, key)| Mark { start: run.start, end: run.end, key });
         let marks: Vec<Mark> = marks.collect();
-        let mut found: Vec<Fragment> = match asked.fragments {
+        let windows = match asked.fragments {
             0 => {
                 let of = |(start, end): &(usize, usize)| {
                     let first = marks.partition_point(|mark| mark.start < *start);
@@ -587,14 +609,16 @@ impl Text<'_> {
             }
             most => {
                 let most = if asked.by_score { usize::MAX } else { most };
-                let windows = windows::windows(&text, &marks, size, margin, most);
-                if let Edges::Chars(_, scan) = edges {
-                    self.budget.charge(2 * windows.len() as u64 * text.len().min(*scan) as u64)?;
-                }
-                windows::fragments(&text, &places, windows, &marks, |key| runs[key as usize].weight, edges)
+                windows::windows(&text[..text.len() - 1], &marks, size, margin, most)
             }
         };
-        if asked.by_score {
+        if let Edges::Chars(_, scan) = edges {
+            self.budget.charge(2 * windows.len() as u64 * text.len().min(*scan) as u64)?;
+        }
+        let weight = |key: u32| runs[key as usize].weight;
+        let mut found = windows::fragments(&text, &places, windows, &marks, weight, edges);
+        // Whole values stay in their order.
+        if asked.by_score && asked.fragments > 0 {
             found.sort_by(|a, b| b.score.total_cmp(&a.score));
         }
         if asked.fragments > 0 {
@@ -684,8 +708,12 @@ fn joined(mut runs: Vec<Run>) -> Vec<Run> {
     out
 }
 
+fn is_blank(c: char) -> bool {
+    c <= ' '
+}
+
 /// Without the spaces around it.
 fn trimmed(text: String) -> String {
-    let inner = text.trim_matches(|c| c <= ' ');
+    let inner = text.trim_matches(is_blank);
     if inner.len() == text.len() { text } else { inner.to_string() }
 }

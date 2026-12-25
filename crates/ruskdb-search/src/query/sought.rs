@@ -32,7 +32,7 @@ use super::scripts::ScriptScoreQuery;
 use super::similarity::FieldQuery;
 use super::stretches::Stretch;
 use super::telling::{BegunQuery, BestOf, Boosted, Named};
-use crate::fuzzy::{Blended, ScoredFuzzyQuery};
+use crate::fuzzy::{Blended, ScoredFuzzyQuery, edit_distance};
 use crate::leaf::err;
 use crate::phrase::PrunedPhraseQuery;
 use crate::term::CachedTermQuery;
@@ -52,6 +52,18 @@ pub(crate) struct Marks {
     pub list: Vec<Mark>,
     /// How much more or less than others a match counts, by its key.
     pub weights: Vec<f32>,
+    /// Where phrases are, if every word counts as itself.
+    pub phrases: Vec<Together>,
+}
+
+/// Words that were found as a phrase.
+#[derive(Debug)]
+pub(crate) struct Together {
+    /// Every word that is one of the phrase, wherever it is, in order.
+    pub words: Vec<u32>,
+    /// The first and the last position of each time that the phrase occurs,
+    /// in order.
+    pub stretches: Vec<(u32, u32)>,
 }
 
 /// A run of words that is a match, with the parts of it that were asked for.
@@ -102,8 +114,20 @@ pub(crate) enum How {
     /// What the query asks for: a phrase is one match, and clauses that have
     /// to go together only count if they do in the document.
     Whole,
-    /// Every word, where it stands as asked.
+    /// Every word, where it stands as asked. What a pattern finds counts as
+    /// one thing.
+    Parts,
+    /// The same, but every word counts as itself.
     Words,
+}
+
+/// What need not be found out about the documents that are looked at.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Granted {
+    /// They match the query.
+    pub matches: bool,
+    /// No clause excludes one of them.
+    pub is_included: bool,
 }
 
 /// Says of a query whether the document matches it.
@@ -200,46 +224,57 @@ pub(crate) struct Sought {
     leaf_weights: Vec<f32>,
     /// How many tests every word of a document has to go through.
     tests: usize,
+    how: How,
 }
 
 impl Sought {
-    /// `None` if there is nothing to find. `known` says that only documents
-    /// that match the query are looked at.
-    pub fn new(query: &dyn Query, on: On<'_>, known: bool, budget: &Budget) -> Result<Option<Self>> {
+    /// `None` if there is nothing to find.
+    pub fn new(
+        query: &dyn Query,
+        on: On<'_>,
+        how: How,
+        granted: Granted,
+        budget: &Budget,
+    ) -> Result<Option<Self>> {
         let mut making = Making {
             clauses: 0,
             on,
+            how,
+            filters: false,
+            is_included: granted.is_included,
             numbers: Numbers::default(),
             word_weights: Vec::new(),
             leaf_weights: Vec::new(),
             tests: 1,
         };
-        let root = making.node(query, None, 1.0, known);
+        let root = making.node(query, None, 1.0, granted.matches);
         let Making { numbers, word_weights, leaf_weights, tests, clauses, .. } = making;
         budget.charge(clauses)?;
         let any =
             !leaf_weights.is_empty() && !matches!(root, Node::Always | Node::Never | Node::Elsewhere(_));
-        Ok(any.then_some(Self { numbers, root, word_weights, leaf_weights, tests }))
+        Ok(any.then_some(Self { numbers, root, word_weights, leaf_weights, tests, how }))
     }
 
     /// The matches in the words of a field, which are in order.
     pub fn find<'a>(
         &'a self,
         words: &'a [Span],
-        how: How,
         budget: &'a Budget,
         holds: &'a mut Holds<'a>,
     ) -> Result<Marks> {
         budget.charge(self.tests as u64 * words.len() as u64)?;
-        let mut finding = self.finding(words, how, budget, holds);
-        match how {
+        let mut finding = self.finding(words, budget, holds);
+        match self.how {
             How::Whole => drop(finding.look(&self.root, false)?),
-            How::Words => finding.look_everywhere(&self.root)?,
+            How::Parts | How::Words => finding.look_everywhere(&self.root)?,
         }
-        let Finding { mut marks, weights, .. } = finding;
+        let Finding { mut marks, weights, phrases, .. } = finding;
         marks.sort_unstable();
-        marks.dedup();
-        Ok(Marks { list: marks, weights })
+        // What several clauses find counts for each of them.
+        if self.how != How::Whole {
+            marks.dedup();
+        }
+        Ok(Marks { list: marks, weights, phrases })
     }
 
     /// The longest runs of words that match, none of which overlap. Words
@@ -247,7 +282,7 @@ impl Sought {
     pub fn runs(&self, words: &[Span], budget: &Budget) -> Result<Vec<Run>> {
         budget.charge(self.tests as u64 * words.len() as u64)?;
         let nobody = &mut |_: &Arc<dyn Query>| Ok(false);
-        let finding = self.finding(words, How::Words, budget, nobody);
+        let finding = self.finding(words, budget, nobody);
         let mut leaves = Vec::new();
         self.root.leaves(&mut leaves);
         let mut phrases: Vec<(u32, i64, Vec<Vec<u32>>)> = Vec::new();
@@ -317,13 +352,7 @@ impl Sought {
         Ok(runs)
     }
 
-    fn finding<'a>(
-        &'a self,
-        words: &'a [Span],
-        how: How,
-        budget: &'a Budget,
-        holds: &'a mut Holds<'a>,
-    ) -> Finding<'a> {
+    fn finding<'a>(&'a self, words: &'a [Span], budget: &'a Budget, holds: &'a mut Holds<'a>) -> Finding<'a> {
         let numbered = words.iter().zip(0..);
         let mut exact: Vec<(u32, u32)> =
             numbered.filter_map(|(word, n)| Some((self.numbers.get(&word.text)?, n))).collect();
@@ -333,17 +362,26 @@ impl Sought {
             sought: self,
             words,
             exact,
-            how,
             budget,
             holds,
             marks: Vec::new(),
             names: HashMap::new(),
             weights,
+            phrases: Vec::new(),
         }
     }
 }
 
 impl Node {
+    /// Whether one of these looks for the same word.
+    fn is_among(&self, others: &[Node]) -> bool {
+        let word = |node: &Node| match node {
+            Node::Leaf(Leaf { looks: Looks::Word(Test::Is(number)), .. }) => Some(*number),
+            _ => None,
+        };
+        word(self).is_some_and(|number| others.iter().any(|other| word(other) == Some(number)))
+    }
+
     fn leaves<'a>(&'a self, out: &mut Vec<&'a Leaf>) {
         match self {
             Self::Leaf(leaf) => out.push(leaf),
@@ -357,6 +395,10 @@ impl Node {
 
 struct Making<'a> {
     on: On<'a>,
+    how: How,
+    /// Whether scores do not count here.
+    filters: bool,
+    is_included: bool,
     numbers: Numbers,
     word_weights: Vec<f32>,
     leaf_weights: Vec<f32>,
@@ -385,7 +427,7 @@ impl Making<'_> {
         if let Some(constant) = query.downcast_ref::<ConstantQuery>() {
             // A filter counts nothing for the score, but as a match.
             let score = Some(constant.score()).filter(|score| *score > 0.0).unwrap_or(1.0);
-            return self.node(constant.inner(), named, weight * score, known);
+            return self.within(true, |making| making.node(constant.inner(), named, weight * score, known));
         }
         if let Some(inner) = query.downcast_ref::<FieldQuery>() {
             return self.node(inner.inner(), named, weight, known);
@@ -409,7 +451,7 @@ impl Making<'_> {
         }
         if let Some(best) = query.downcast_ref::<BestOf>() {
             let clauses = best.each().map(|clause| (Occur::Should, clause)).collect();
-            return match self.several(clauses, 1, named, weight, known) {
+            return match self.within(false, |making| making.several(clauses, 1, named, weight, known)) {
                 Some(node) => node,
                 None => elsewhere(query, known),
             };
@@ -424,6 +466,14 @@ impl Making<'_> {
             Some(looks) => self.leaf(looks, weight),
             None => elsewhere(query, known),
         }
+    }
+
+    /// Goes into a clause in which scores do or do not count.
+    fn within<T>(&mut self, filters: bool, work: impl FnOnce(&mut Self) -> T) -> T {
+        let before = std::mem::replace(&mut self.filters, filters);
+        let out = work(self);
+        self.filters = before;
+        out
     }
 
     /// Whether this is about words that were only begun, for which a field
@@ -464,20 +514,25 @@ impl Making<'_> {
         let optional = clauses.iter().filter(|(occur, _)| *occur == Occur::Should).count();
         let least = if required == 0 { least.max(1) } else { least };
         let mut out = Several { known, least, ..Several::default() };
+        // A filter does not look at what may match or not.
+        let is_idle = self.how == How::Whole && self.filters && least == 0;
         for (occur, clause) in clauses {
             match occur {
-                Occur::MustNot if known => {}
+                Occur::Should if is_idle => {}
+                Occur::MustNot if known || self.is_included => {}
                 Occur::MustNot => out.not.push(clause.box_clone().into()),
                 Occur::Must => match self.node(clause, named, weight, known) {
                     Node::Always => {}
                     Node::Never => return Some(Node::Never),
                     Node::Elsewhere(query) => out.also.push(query),
+                    node if node.is_among(&out.all) => {}
                     node => out.all.push(node),
                 },
                 Occur::Should => match self.node(clause, named, weight, known && least == optional) {
                     Node::Always => out.least = out.least.saturating_sub(1),
                     Node::Never => {}
                     Node::Elsewhere(query) => out.or.push(query),
+                    node if least <= 1 && node.is_among(&out.any) => {}
                     node => out.any.push(node),
                 },
             }
@@ -628,13 +683,13 @@ struct Finding<'a> {
     /// The numbers of words that are looked for as they are, and where in
     /// `words` they are.
     exact: Vec<(u32, u32)>,
-    how: How,
     budget: &'a Budget,
     holds: &'a mut Holds<'a>,
     marks: Vec<Mark>,
     /// Keys of words found by a pattern.
     names: HashMap<&'a str, u32>,
     weights: Vec<f32>,
+    phrases: Vec<Together>,
 }
 
 impl<'a> Finding<'a> {
@@ -729,14 +784,23 @@ impl<'a> Finding<'a> {
                 }
             }
             Looks::Word(test) => {
-                let one_by_one = self.how == How::Words || matches!(test, Test::Near(_));
+                let one_by_one = match (self.sought.how, test) {
+                    (How::Whole, Test::Near(near)) => !near.is_prefix(),
+                    (how, _) => how == How::Words,
+                };
                 for word in self.places(test) {
-                    let key = if one_by_one { self.key_of(word, weight) } else { key };
-                    self.add(word, key);
+                    let likeness = match (self.sought.how, test) {
+                        (How::Words, Test::Near(near)) => likeness(near, &self.words[word as usize].text),
+                        _ => 1.0,
+                    };
+                    if likeness > 0.0 {
+                        let key = if one_by_one { self.key_of(word, weight * likeness) } else { key };
+                        self.add(word, key);
+                    }
                 }
             }
             Looks::Phrase(places, slop) => self.phrase(places, *slop, key, weight)?,
-            Looks::Intervals(intervals) => self.intervals(intervals, key, weight)?,
+            Looks::Intervals(intervals) => self.intervals(intervals, weight)?,
         }
         Ok(self.marks.len() > before)
     }
@@ -803,7 +867,8 @@ impl<'a> Finding<'a> {
         };
         let mut marks: Vec<(usize, usize)> = Vec::new();
         let mut single: Vec<u32> = Vec::new();
-        match (self.how, slop) {
+        let mut stretches: Vec<(u32, u32)> = Vec::new();
+        match (self.sought.how, slop) {
             (How::Whole, 0) => each_exact(&positions, &of, &offsets, |at| {
                 let last = of.len() - 1;
                 marks.push(ends(found[of[0]][at[0]], found[of[last]][at[last]]));
@@ -823,14 +888,23 @@ impl<'a> Finding<'a> {
                     true
                 });
             }
-            (How::Words, 0) => each_exact(&positions, &of, &offsets, |at| {
+            (_, 0) => each_exact(&positions, &of, &offsets, |at| {
                 single.extend(at.iter().zip(&of).map(|(n, of)| found[*of][*n]));
+                let last = of.len() - 1;
+                stretches.push((positions[of[0]][at[0]], positions[of[last]][at[last]]));
                 true
             }),
-            (How::Words, slop) => {
+            (_, slop) => {
                 let near = near(&of.iter().map(|at| &positions[*at][..]).collect::<Vec<_>>(), slop);
                 single.extend(within(found.iter().flatten().copied(), |word| self.position(word), &near));
+                stretches = near;
             }
+        }
+        if self.sought.how == How::Words && !stretches.is_empty() {
+            let mut words: Vec<u32> = found.concat();
+            words.sort_unstable();
+            stretches.sort_unstable();
+            self.phrases.push(Together { words, stretches });
         }
         self.marks.extend(marks.into_iter().map(|(start, end)| Mark { start, end, key }));
         self.add_words(single, weight);
@@ -846,12 +920,12 @@ impl<'a> Finding<'a> {
         }
     }
 
-    fn intervals(&mut self, intervals: &Intervals, key: u32, weight: f32) -> Result<()> {
+    fn intervals(&mut self, intervals: &Intervals, weight: f32) -> Result<()> {
         let mut words: Vec<u32> = Vec::new();
         intervals.each_word(false, &mut |wanted| words.extend(self.wanted(wanted)));
         words.sort_unstable();
         words.dedup();
-        if self.how == How::Words && !intervals.is_phrase() {
+        if self.sought.how != How::Whole && !intervals.is_phrase() {
             self.add_words(words, weight);
             return Ok(());
         }
@@ -862,10 +936,20 @@ impl<'a> Finding<'a> {
         };
         let found = intervals.stretches(&mut stretches).map_err(err)?;
         let found: Vec<(u32, u32)> = found.iter().map(|one| (one.start, one.end - 1)).collect();
-        let inside: Vec<u32> = within(words.into_iter(), |word| self.position(word), &found).collect();
-        match self.how {
-            How::Whole => inside.into_iter().for_each(|word| self.add(word, key)),
-            How::Words => self.add_words(inside, weight),
+        if self.sought.how != How::Whole {
+            let inside = within(words.into_iter(), |word| self.position(word), &found).collect();
+            self.add_words(inside, weight);
+            return Ok(());
+        }
+        // A word counts for each stretch that it is in.
+        for (start, end) in found {
+            let first = words.partition_point(|word| self.position(*word) < start);
+            let count = words[first..].iter().take_while(|word| self.position(**word) <= end).count();
+            self.budget.charge(count as u64)?;
+            for word in &words[first..first + count] {
+                let key = self.key_of(*word, weight);
+                self.add(*word, key);
+            }
         }
         Ok(())
     }
@@ -882,6 +966,17 @@ impl<'a> Finding<'a> {
             Wanted::Between { lower, upper, .. } => self.places(&Test::Between(lower.clone(), upper.clone())),
         }
     }
+}
+
+/// How much a word is like the one it stands for, from 0 to 1.
+fn likeness(near: &ScoredFuzzyQuery, word: &str) -> f32 {
+    let value = near.term().value();
+    let typed = value.as_str().unwrap_or_default();
+    if near.is_prefix() || typed == word {
+        return 1.0;
+    }
+    let letters = typed.chars().count().min(word.chars().count());
+    1.0 - edit_distance(typed, word) as f32 / letters.max(1) as f32
 }
 
 /// Those of some words that stand in one of these stretches, both ends of

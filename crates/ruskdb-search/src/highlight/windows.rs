@@ -46,7 +46,8 @@ impl<'a> Seeker<'a> {
             }
             Self::Sentences { starts, .. } => starts.at(at - 1).0,
             Self::Words { start, .. } => {
-                *start = word_before(text, *start, at);
+                // As if the text ended here, which may part a word.
+                *start = word_before(&text[..at], *start, at);
                 *start
             }
         }
@@ -54,7 +55,6 @@ impl<'a> Seeker<'a> {
 
     fn end(&mut self, text: &str, at: usize) -> usize {
         match self {
-            _ if at >= text.len() => at,
             Self::Chars(chars, most) => {
                 let mut after = text[at..].char_indices().take(*most);
                 after.find(|(_, c)| chars.contains(c)).map_or(at, |(n, _)| at + n)
@@ -67,6 +67,11 @@ impl<'a> Seeker<'a> {
                 *end
             }
         }
+    }
+
+    /// The same for a value that ends at `last`, with the space after it.
+    fn end_within(&mut self, text: &str, at: usize, last: usize) -> usize {
+        if at >= last { last } else { self.end(&text[..last + 1], at).min(last + 1) }
     }
 }
 
@@ -97,9 +102,10 @@ pub(super) fn windows(text: &str, marks: &[Mark], size: usize, margin: usize, mo
     out
 }
 
-/// Fragments of a text that is the values of a field one after the other,
-/// `values` being where each is in it. A window over several values is a
-/// fragment of each that has a mark.
+/// Fragments of a text that is the values of a field, each with a space
+/// after it, `values` being where they are. A window over several values is a
+/// fragment of each that has a mark. It may begin in a value before, as the
+/// edge is looked for in the whole text, but it ends with its own.
 pub(super) fn fragments(
     text: &str,
     values: &[(usize, usize)],
@@ -125,8 +131,8 @@ pub(super) fn fragments(
             }
             let score = marks[first..last].iter().map(|mark| weights(mark.key)).sum();
             out.push(Fragment {
-                start: seeker.start(text, window.start.max(*start)).max(*start),
-                end: seeker.end(text, window.end.min(*end)).min(*end),
+                start: seeker.start(text, window.start.max(*start)),
+                end: seeker.end_within(text, window.end, *end),
                 marks: first..last,
                 score,
             });
@@ -135,9 +141,17 @@ pub(super) fn fragments(
     out
 }
 
-/// What to show of a text in which nothing is marked.
-pub(super) fn beginning(text: &str, size: usize, edges: &Edges) -> Range<usize> {
-    0..Seeker::new(text, edges).end(text, forth(text, size))
+/// What to show if nothing is marked, of a text that is the first value of a
+/// field with a space after it. Of several values, the first has to be long
+/// enough.
+pub(super) fn beginning(text: &str, size: usize, edges: &Edges, several: bool) -> Option<Range<usize>> {
+    let value = text.len() - 1;
+    let is_longer = units(&text[..value]) < size;
+    if is_longer && several {
+        return None;
+    }
+    let end = Seeker::new(text, edges).end_within(text, forth(&text[..value], size), value);
+    (end > 0).then_some(0..end)
 }
 
 #[cfg(test)]
@@ -155,8 +169,14 @@ mod tests {
             .collect();
         marks.sort_unstable();
         let found = windows(text, &marks, size, 6, usize::MAX);
-        let found = fragments(text, &[(0, text.len())], found, &marks, |_| 1.0, edges);
-        found.iter().map(|fragment| text[fragment.start..fragment.end].to_string()).collect()
+        let spaced = format!("{text} ");
+        // Two values with a bar for the space between them.
+        let values = match text.find('|') {
+            Some(bar) => vec![(0, bar), (bar + 1, text.len())],
+            None => vec![(0, text.len())],
+        };
+        let found = fragments(&spaced, &values, found, &marks, |_| 1.0, edges);
+        found.iter().map(|fragment| spaced[fragment.start..fragment.end].to_string()).collect()
     }
 
     #[test]
@@ -167,6 +187,27 @@ mod tests {
         assert_eq!(shown(text, &["six", "eight"], 18, &chars), ["four five six seven eight"]);
         assert_eq!(shown(text, &["one", "twelve"], 18, &chars), ["one two three four", "eleven twelve"]);
         assert_eq!(shown(text, &["six"], 18, &Edges::Chars(vec!['x'], 3)).len(), 1);
+        // The end of the text is as good as a space.
+        assert_eq!(shown("one two three four fiveandmore", &["two"], 18, &chars), ["one two three four"]);
+        assert_eq!(shown("one two three fourandmore", &["two"], 18, &chars), ["one two three fourandmore"]);
+    }
+
+    #[test]
+    fn a_fragment_ends_with_its_value() {
+        let text = "One. Two x three|four x five. Six";
+        let chars = Edges::Chars(vec![' ', '|'], 20);
+        assert_eq!(shown(text, &["x"], 60, &chars), ["One. Two x three", "four x five. Six"]);
+        let dots = Edges::Chars(vec!['.'], 20);
+        assert_eq!(shown(text, &["x"], 60, &dots), ["One. Two x three", " Two x three|four x five. Six"]);
+    }
+
+    #[test]
+    fn a_beginning_fits_into_the_first_value() {
+        let chars = Edges::Chars(vec![' '], 20);
+        let found = |size, several| beginning("one two ", size, &chars, several);
+        assert_eq!((found(5, false), found(5, true)), (Some(0..7), Some(0..7)));
+        assert_eq!((found(7, true), found(8, true), found(8, false)), (Some(0..7), None, Some(0..7)));
+        assert_eq!(beginning(" ", 5, &chars, false), None);
     }
 
     #[test]
