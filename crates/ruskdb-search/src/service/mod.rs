@@ -20,9 +20,11 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
-use ruskdb_common::{Error, IndexConfig, KeptSource, Result};
+use ruskdb_common::{Error, FieldType, IndexConfig, KeptSource, Result};
 use ruskdb_metastore::{Access, Expand, Manifest, Metastore, SplitMeta, Target, VersionsMeta, split_key};
-use ruskdb_split::{DeletedDocs, DocMapper, SplitCache, SplitDirectory, SplitNumbers, Versions, read_error};
+use ruskdb_split::{
+    DeletedDocs, DocMapper, MappedField, SplitCache, SplitDirectory, SplitNumbers, Versions, read_error,
+};
 use ruskdb_storage::Storage;
 use serde_json::Value;
 use tantivy::schema::Schema;
@@ -43,6 +45,10 @@ pub use snapshot::Snapshot;
 pub use validate::Validated;
 pub use vectors::{Given, VectorsAsked, WordFilter};
 pub use vocabulary::SuggestResponse;
+
+/// The places between two values of a text field, unless its mapping says
+/// otherwise.
+const VALUE_GAP: usize = 100;
 
 #[derive(Debug, Clone)]
 pub struct SearchConfig {
@@ -123,6 +129,19 @@ impl QueryContext {
             Some(value) => value.as_u64().unwrap_or(default),
             None => default,
         }
+    }
+
+    /// The places between two values of a field.
+    pub fn value_gap(&self, field: &MappedField) -> usize {
+        if field.field_type != FieldType::Text {
+            return 0;
+        }
+        if !self.config.can_grow() {
+            return 1;
+        }
+        let mapping = self.config.mapping.get(&field.stored_as);
+        let given = mapping.and_then(|mapping| mapping.options.get("position_increment_gap"));
+        given.and_then(Value::as_u64).map_or(VALUE_GAP, |gap| gap as usize)
     }
 
     /// The fields whose values are copied to this one.

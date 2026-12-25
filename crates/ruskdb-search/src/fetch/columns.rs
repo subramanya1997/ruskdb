@@ -1,13 +1,16 @@
 //! Values of the documents of a page read from columns.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use ruskdb_common::{Kind, Problem, Result};
 use ruskdb_dates::DateFormat;
 use ruskdb_split::{DocNumbers, IGNORED_FIELD, Names, ROUTING_FIELD, base64_text, ip_text, read_error};
 use serde_json::Value;
 use tantivy::columnar::{BytesColumn, Column, StrColumn};
-use tantivy::{DateTime, DocId, SegmentReader};
+use tantivy::index::SegmentId;
+use tantivy::query::{EnableScoring, Query, Scorer};
+use tantivy::{DateTime, DocAddress, DocId, Searcher, SegmentReader};
 
 use crate::decimal::DecimalFormat;
 use crate::leaf::err;
@@ -213,18 +216,46 @@ pub(crate) fn show_date(nanos: i64, format: &Format) -> Value {
     }
 }
 
-/// Columns opened for one page, each once.
+/// What is opened for one page, each once: columns, and queries that are
+/// asked whether they match a hit.
 #[derive(Default)]
-pub(crate) struct Opened(HashMap<(tantivy::index::SegmentId, String), Values>);
+pub(crate) struct Opened {
+    columns: HashMap<(SegmentId, String), Values>,
+    /// By where the query is, which stays there for as long as it is here.
+    queries: HashMap<(SegmentId, usize), (Arc<dyn Query>, Box<dyn Scorer>)>,
+}
 
 impl Opened {
     pub fn get(&mut self, segment: &SegmentReader, name: &str, held: Held) -> Result<&Values> {
-        match self.0.entry((segment.segment_id(), name.to_string())) {
+        match self.columns.entry((segment.segment_id(), name.to_string())) {
             std::collections::hash_map::Entry::Occupied(found) => Ok(found.into_mut()),
             std::collections::hash_map::Entry::Vacant(free) => {
                 Ok(free.insert(Values::open(segment, name, held)?))
             }
         }
+    }
+
+    /// Whether a document matches a query.
+    pub fn holds(
+        &mut self,
+        query: &Arc<dyn Query>,
+        searcher: &Searcher,
+        DocAddress { segment_ord, doc_id: doc }: DocAddress,
+    ) -> Result<bool> {
+        let segment = searcher.segment_reader(segment_ord);
+        let key = (segment.segment_id(), Arc::as_ptr(query).cast::<()>() as usize);
+        // What looks for documents only goes forward.
+        let open = self.queries.remove(&key).filter(|(_, scorer)| scorer.doc() <= doc);
+        let (query, mut scorer) = match open {
+            Some(open) => open,
+            None => {
+                let weight = query.weight(EnableScoring::disabled_from_searcher(searcher)).map_err(err)?;
+                (query.clone(), weight.scorer(segment, 1.0).map_err(err)?)
+            }
+        };
+        let holds = scorer.doc() == doc || (scorer.doc() < doc && scorer.seek(doc) == doc);
+        self.queries.insert(key, (query, scorer));
+        Ok(holds)
     }
 
     pub fn show(

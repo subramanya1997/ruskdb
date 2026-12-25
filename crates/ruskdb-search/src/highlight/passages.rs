@@ -178,10 +178,10 @@ mod tests {
 
     #[test]
     fn long_sentences_are_cut_between_words() {
-        let text = "one two three four x five six seven eight nine ten x eleven twelve";
+        let text = "zero one two three x four five seven eight nine ten x eleven twelve";
         assert_eq!(
             cut(text, Cut::Sentences(Some(18))),
-            [" three four x five six :1", " nine ten x eleven :1"]
+            ["zero one two three x:1", "seven eight nine ten x:1"]
         );
         // Characters count, not bytes.
         let wide = text.replace('e', "\u{4e00}");
@@ -192,8 +192,8 @@ mod tests {
 
     #[test]
     fn a_word_at_the_beginning_counts_more() {
-        let text = "x a. b x.";
-        let marks = [Mark { start: 0, end: 1, key: 0 }, Mark { start: 7, end: 8, key: 0 }];
+        let text = "x a. Bb x.";
+        let marks = [Mark { start: 0, end: 1, key: 0 }, Mark { start: 8, end: 9, key: 0 }];
         let mut found = passages(text, &marks, Cut::Sentences(None));
         score(text, &mut found, &marks, 0, text.len());
         assert!(found[0].score > found[1].score);

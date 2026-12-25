@@ -13,7 +13,7 @@ mod column;
 mod decimal;
 mod metric;
 mod moving;
-mod options;
+pub(crate) mod options;
 mod order;
 mod partial;
 mod pipeline;

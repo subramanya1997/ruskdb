@@ -279,10 +279,10 @@ impl SearchService {
             let named = named.iter().map(|(name, query)| (name.clone(), query.box_clone())).collect();
             let explain =
                 section.explain.then(|| Scoring { query: query.box_clone(), passes: Arc::default() });
-            sections.insert(number, Arc::new(Fetcher::new(&ctx, index, &section, explain, named)?));
+            sections.insert(number, Arc::new(Fetcher::new(&ctx, index, &section, explain, named, now)?));
         }
         // What an alias hides is no reason to highlight anything.
-        let fetcher = Arc::new(Fetcher::new(&ctx, index, asked, explain, named)?);
+        let fetcher = Arc::new(Fetcher::new(&ctx, index, asked, explain, named, now)?);
         let aggs = match aggs {
             Some(aggs) => {
                 let (config, builder, filter) = (&ctx.config, &ctx.builder, part.filter.as_deref());

@@ -39,7 +39,7 @@ use tantivy::tokenizer::{TextAnalyzer, TokenizerManager};
 
 pub(crate) use self::constant::narrowed;
 use self::kinds::is_searched_by_pattern;
-pub(crate) use self::options::{Fuzziness, ON_SHARDS, scalar_text};
+pub(crate) use self::options::{ON_SHARDS, scalar_text};
 use self::options::{Options, illegal, not_yet, token, unfit, unreadable};
 use self::pattern::boosted;
 use self::positions::Wanted;
@@ -204,27 +204,6 @@ impl QueryBuilder {
     fn has_positions(&self, field: Field) -> bool {
         let entry = self.mapper.schema().get_field_entry(field);
         entry.field_type().get_index_record_option().is_some_and(|option| option.has_positions())
-    }
-
-    /// Each token of a value of field `name`, as it was indexed, with the
-    /// byte range it came from.
-    pub(crate) fn token_spans(&self, name: &str, text: &str) -> Vec<(usize, usize, String)> {
-        if let Some(analyzer) = self.mapper.index_analyzer(name) {
-            let words = analyzer.words(text).into_iter();
-            if let Some(Part::Shingles(size)) = self.part(name) {
-                let words = words.map(|t| (t.position, (t.start, t.end), t.text)).collect();
-                let words = kinds::shingled(words, size, |first, last| (first.0, last.1)).into_iter();
-                return words.map(|(_, (start, end), text)| (start, end, text)).collect();
-            }
-            return words.map(|t| (t.start, t.end, t.text)).collect();
-        }
-        let mut analyzer = self.analyzer.clone();
-        let mut stream = analyzer.token_stream(text);
-        let mut out = Vec::new();
-        while let Some(token) = stream.next() {
-            out.push((token.offset_from, token.offset_to, token.text.clone()));
-        }
-        out
     }
 
     /// The fields a `fields` list names, with their boosts. `name^2` sets a

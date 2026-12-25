@@ -425,7 +425,7 @@ mod tests {
             ("Dr. No came. he left.  so", vec!["Dr. ", "No came. he left.  ", "so"]),
             ("He said \"no.\" Then (yes.) 3. 4", vec!["He said \"no.\" ", "Then (yes.) 3. 4"]),
             ("a line\nand another.\nThen", vec!["a line\nand another.\n", "Then"]),
-            ("a. (b) c. (3) d. - e", vec!["a. ", "(b) c. (3) d. ", "- e"]),
+            ("a. (b) c. (3) d. - e", vec!["a. ", "(b) c. (3) d. - e"]),
             ("one\u{2029}two.\u{2029}three", vec!["one\u{2029}", "two.\u{2029}", "three"]),
             ("\u{4e2d}\u{3002}\u{6587}\u{ff01}", vec!["\u{4e2d}\u{3002}", "\u{6587}\u{ff01}"]),
             ("\u{915}\u{964} \u{916}", vec!["\u{915}\u{964} ", "\u{916}"]),

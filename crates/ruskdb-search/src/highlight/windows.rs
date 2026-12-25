@@ -1,13 +1,11 @@
 //! Fragments of a fixed size with the marks in the middle, moved to the
 //! nearest boundary: the `fvh` highlighter.
 
+use std::ops::Range;
+
 use super::boundaries::{Sentences, word_before, word_end};
 use super::passages::{back, forth, units};
 use super::{Fragment, Mark};
-
-/// Left before the first mark of a window while looking for more marks that
-/// fit into it.
-const MARGIN: usize = 6;
 
 /// Where a fragment may begin and end.
 #[derive(Debug, Clone, PartialEq)]
@@ -73,8 +71,15 @@ impl<'a> Seeker<'a> {
 }
 
 /// Windows of `size` units over the marks of a text, at most so many. The
-/// marks are in order and do not overlap.
-pub(super) fn windows(text: &str, marks: &[Mark], size: usize, most: usize) -> Vec<Fragment> {
+/// marks are in order and do not overlap. While looking for more marks that
+/// fit into a window, a `margin` is left before the first.
+pub(super) fn windows(
+    text: &str,
+    marks: &[Mark],
+    size: usize,
+    margin: usize,
+    most: usize,
+) -> Vec<Fragment> {
     let mut out: Vec<Fragment> = Vec::new();
     // Where the last window ends.
     let mut floor = 0;
@@ -84,7 +89,7 @@ pub(super) fn windows(text: &str, marks: &[Mark], size: usize, most: usize) -> V
             next += 1;
             continue;
         }
-        let start = floor + back(&text[floor..mark.start], MARGIN);
+        let start = floor + back(&text[floor..mark.start], margin);
         let end = mark.end.max(start + forth(&text[start..], size));
         let inside = 1 + marks[next + 1..].iter().take_while(|mark| mark.end <= end).count();
         let last = marks[next + inside - 1].end;
@@ -136,6 +141,11 @@ pub(super) fn fragments(
     out
 }
 
+/// What to show of a text in which nothing is marked.
+pub(super) fn beginning(text: &str, size: usize, edges: &Edges) -> Range<usize> {
+    0..Seeker::new(text, edges).end(text, forth(text, size))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -150,7 +160,7 @@ mod tests {
             })
             .collect();
         marks.sort_unstable();
-        let found = windows(text, &marks, size, usize::MAX);
+        let found = windows(text, &marks, size, 6, usize::MAX);
         let found = fragments(text, &[(0, text.len())], found, &marks, |_| 1.0, edges);
         found.iter().map(|fragment| text[fragment.start..fragment.end].to_string()).collect()
     }
@@ -160,7 +170,7 @@ mod tests {
         let text = "one two three four five six seven eight nine ten eleven twelve";
         let chars = Edges::Chars(vec![' '], 20);
         assert_eq!(shown(text, &["six"], 18, &chars), ["four five six seven eight"]);
-        assert_eq!(shown(text, &["six", "eight"], 18, &chars), ["five six seven eight"]);
+        assert_eq!(shown(text, &["six", "eight"], 18, &chars), ["four five six seven eight"]);
         assert_eq!(shown(text, &["one", "twelve"], 18, &chars), ["one two three four", "eleven twelve"]);
         assert_eq!(shown(text, &["six"], 18, &Edges::Chars(vec!['x'], 3)).len(), 1);
     }

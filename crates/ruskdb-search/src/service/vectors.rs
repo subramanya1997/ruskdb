@@ -22,8 +22,6 @@ use crate::fetch::Document;
 use crate::leaf::{err, for_all};
 use crate::response::single;
 
-/// Positions between the last word of a value and the first of the next.
-const VALUE_GAP: usize = 100;
 
 /// Postings read to count how often the words of a document occur.
 const MOST_POSTINGS: u64 = 100_000_000;
@@ -154,7 +152,7 @@ fn places(
     analyzer: Option<&Analyzer>,
     values: &[String],
 ) -> Places {
-    let is_text = mapped.field_type == FieldType::Text;
+    let gap = ctx.value_gap(mapped);
     let mut words = Places::new();
     let (mut next, mut offset) = (0, 0);
     for value in values {
@@ -180,7 +178,7 @@ fn places(
         }
         offset += units(value.len()) + 1;
         if let Some(last) = last {
-            next = last + 1 + if is_text { VALUE_GAP } else { 0 };
+            next = last + 1 + gap;
         }
     }
     words

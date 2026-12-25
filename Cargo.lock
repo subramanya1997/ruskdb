@@ -2257,6 +2257,7 @@ dependencies = [
  "base64 0.22.1",
  "futures",
  "hmac",
+ "icu_properties",
  "levenshtein_automata",
  "moka",
  "parking_lot",

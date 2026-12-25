@@ -12,12 +12,13 @@ use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 use tantivy::query::{EnableScoring, Explanation, Query, Scorer};
 use tantivy::schema::{Schema, Value as _};
-use tantivy::{DocAddress, TantivyDocument};
+use tantivy::{DocAddress, DocId, TantivyDocument};
 
 use crate::describe::with_names;
-use crate::highlight::Highlighter;
+use crate::highlight::{Highlighter, Place};
 use crate::leaf::{SplitStats, err};
 use crate::profile::{Clock, Step};
+use crate::query::sought::Holds;
 use crate::request::{SearchRequest, SourceFilter, StoredFields};
 use crate::rescore::{self, Scoring};
 use crate::response::{About, Hit, single};
@@ -55,13 +56,14 @@ pub(crate) struct Fetcher {
 
 impl Fetcher {
     /// `explain` is what scores are made of, if that is to be told, and
-    /// `named` are the clauses to report on.
+    /// `named` are the clauses to report on. `now` is when the search began.
     pub fn new(
         ctx: &Arc<QueryContext>,
         index: &str,
         request: &SearchRequest,
         explain: Option<Scoring>,
         mut named: Vec<(String, Box<dyn Query>)>,
+        now: i128,
     ) -> Result<Self> {
         let limit = ctx.number_setting("max_docvalue_fields_search", MAX_COLUMNS);
         let wanted: usize = request.docvalue_fields.iter().map(|asked| ColumnAsked::count(asked, ctx)).sum();
@@ -106,7 +108,7 @@ impl Fetcher {
             named,
             named_scores: request.named_scores,
             highlighter: match &request.highlight {
-                Some(spec) => Some(Highlighter::new(builder, spec, request.query.as_ref())?),
+                Some(spec) => Some(Highlighter::new(ctx, spec, request.query.as_ref(), now)?),
                 None => None,
             },
             clock: request.profile.then(Clock::default),
@@ -163,7 +165,8 @@ impl Fetcher {
             score: candidate.score,
             ..Hit::default()
         };
-        self.read_source(mapper.source_of(&stored), mapper.held_apart(&stored), &mut hit)?;
+        let mut holds = |query: &Arc<dyn Query>| opened.holds(query, split.searcher(), address);
+        self.read_source(mapper.source_of(&stored), mapper.held_apart(&stored), doc, &mut holds, &mut hit)?;
         // What `fields` shows is not shown again as `docvalue_fields` would,
         // but values that are stored are followed by those.
         let from_source: Vec<String> = match self.columns.is_empty() {
@@ -270,7 +273,14 @@ impl Fetcher {
 
     /// Fills in everything that comes from the source, or from the values
     /// that are held `apart` from it.
-    fn read_source(&self, raw: Option<&str>, apart: Option<&str>, hit: &mut Hit) -> Result<()> {
+    fn read_source(
+        &self,
+        raw: Option<&str>,
+        apart: Option<&str>,
+        doc: DocId,
+        holds: &mut Holds<'_>,
+        hit: &mut Hit,
+    ) -> Result<()> {
         if let (true, None, Some(raw)) = (self.with_source, &self.filter, raw) {
             hit.source = Some(RawValue::from_string(raw.to_string()).map_err(Error::internal)?);
         }
@@ -281,8 +291,9 @@ impl Fetcher {
         }
         let held = self.timed(Step::Source, || Held::new(raw, apart));
         if let Some(highlighter) = &self.highlighter {
+            let place = Place { index: &self.index, doc };
             hit.highlight =
-                self.timed(Step::Highlight, || highlighter.highlight(&self.ctx.builder, &held))?;
+                self.timed(Step::Highlight, || highlighter.highlight(&self.ctx, &held, place, holds))?;
         }
         if self.fields.reads_source() {
             (hit.fields, hit.ignored_values) =

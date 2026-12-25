@@ -94,15 +94,17 @@ impl ScoredFuzzyQuery {
 
     /// Whether a word is within reach.
     pub(crate) fn takes(&self, word: &str) -> bool {
-        let typed = self.term.value().as_str().unwrap_or_default().to_string();
+        let value = self.term.value();
+        let typed = value.as_str().unwrap_or_default();
         if self.reach.prefix {
-            return word.starts_with(&typed);
+            return word.starts_with(typed);
         }
-        let (letters, edits) = (typed.chars().count(), usize::from(self.reach.edits));
+        let edits = usize::from(self.reach.edits);
+        // No letter has more than four bytes.
         typed == word
-            || (letters.abs_diff(word.chars().count()) <= edits
-                && self.starts_alike(&typed, word)
-                && distance(&typed, word, self.reach.swaps) <= edits)
+            || (typed.len().abs_diff(word.len()) <= 4 * edits
+                && self.starts_alike(typed, word)
+                && is_near(typed, word, edits, self.reach.swaps))
     }
 
     /// Words that start with `term`, scored like the words they are.
@@ -337,11 +339,6 @@ impl Query for Blended {
 
 /// Edits from `a` to `b`, where swapping two neighbouring letters is one.
 pub(crate) fn edit_distance(a: &str, b: &str) -> usize {
-    distance(a, b, true)
-}
-
-/// The same, if such `swaps` are one, and not two.
-fn distance(a: &str, b: &str, swaps: bool) -> usize {
     let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
     let mut before: Vec<usize> = Vec::new();
     let mut previous: Vec<usize> = (0..=b.len()).collect();
@@ -350,7 +347,7 @@ fn distance(a: &str, b: &str, swaps: bool) -> usize {
         for j in 1..=b.len() {
             let cost = usize::from(a[i - 1] != b[j - 1]);
             current[j] = (previous[j] + 1).min(current[j - 1] + 1).min(previous[j - 1] + cost);
-            if swaps && i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
                 current[j] = current[j].min(before[j - 2] + 1);
             }
         }
@@ -360,9 +357,71 @@ fn distance(a: &str, b: &str, swaps: bool) -> usize {
     previous[b.len()]
 }
 
+/// Whether `b` is at most so many edits from `a`, where such a swap counts
+/// as one only if `swaps` says so. Takes no longer than a comparison for
+/// each edit, however long they are.
+fn is_near(a: &str, b: &str, edits: usize, swaps: bool) -> bool {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    if a.len().abs_diff(b.len()) > edits {
+        return false;
+    }
+    let far = edits + 1;
+    // Whatever is further from the diagonal is out of reach.
+    let around = |i: usize| i.saturating_sub(edits)..=(i + edits).min(b.len());
+    let mut before = vec![far; b.len() + 2];
+    let mut previous = before.clone();
+    around(0).for_each(|j| previous[j] = j);
+    let mut current = before.clone();
+    for i in 1..=a.len() {
+        let columns = around(i);
+        let first = *columns.start();
+        if first > 0 {
+            current[first - 1] = far;
+        }
+        for j in columns {
+            current[j] = if j == 0 {
+                i
+            } else {
+                let cost = usize::from(a[i - 1] != b[j - 1]);
+                let one = (previous[j] + 1).min(current[j - 1] + 1).min(previous[j - 1] + cost);
+                match swaps && i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                    true => one.min(before[j - 2] + 1),
+                    false => one,
+                }
+            };
+            // The next row looks one further.
+            current[j + 1] = far;
+        }
+        std::mem::swap(&mut before, &mut previous);
+        std::mem::swap(&mut previous, &mut current);
+    }
+    previous[b.len()] <= edits
+}
+
 #[cfg(test)]
 mod tests {
-    use super::edit_distance;
+    use rand::Rng;
+
+    use super::{edit_distance, is_near};
+
+    #[test]
+    fn nearness_agrees_with_the_distance() {
+        let mut random = rand::rng();
+        for _ in 0..20_000 {
+            let mut word = || -> String {
+                let letters = random.random_range(0..9);
+                (0..letters).map(|_| ['a', 'b', '\u{e9}'][random.random_range(0..3)]).collect()
+            };
+            let (a, b) = (word(), word());
+            for edits in 0..3 {
+                assert_eq!(is_near(&a, &b, edits, true), edit_distance(&a, &b) <= edits, "{a} {b} {edits}");
+            }
+        }
+        assert!(is_near("ab", "ba", 1, true) && !is_near("ab", "ba", 1, false));
+        assert!(is_near("ab", "ba", 2, false));
+        let long = "x".repeat(1_000_000);
+        assert!(is_near(&long, &format!("{long}y"), 2, true) && !is_near(&long, &long.replace('x', "y"), 2, true));
+    }
 
     #[test]
     fn a_swap_is_one_edit() {

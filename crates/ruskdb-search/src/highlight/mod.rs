@@ -1,0 +1,690 @@
+//! Highlighting: fragments of a hit's fields with what matched marked.
+//!
+//! What to mark is read from the query, per field, and found again in the
+//! text of the field, which is taken apart as it was when it was indexed.
+//! Nothing extra is stored in the index for this.
+
+mod boundaries;
+mod passages;
+mod plain;
+mod request;
+mod windows;
+
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+
+use ruskdb_common::{FieldType, Kind, Problem, Result};
+use ruskdb_split::{MappedField, Scalar};
+use serde_json::{Map, Value};
+use tantivy::query::{AllQuery, Query};
+use tantivy::schema::Field;
+
+use crate::fetch::Held;
+use crate::query::Span;
+use crate::query::sought::{Budget, Holds, How, Mark, On, Run, Sought};
+use crate::service::QueryContext;
+
+use passages::{Cut, forth, units};
+pub use request::HighlightSpec;
+use request::{Asked, Reach, Scanner};
+use windows::Edges;
+
+/// Fragments that may be asked for and units of a text that are analyzed,
+/// unless the index says otherwise.
+const MAX_FRAGMENTS: u64 = 10_000;
+const MAX_ANALYZED: u64 = 1_000_000;
+
+/// What all hits of an index in one answer may take: about 500 MB of text,
+/// or a quarter of that in fragments.
+const EFFORT: u64 = 1_000_000_000;
+const EFFORT_TO_READ: u64 = 2;
+const EFFORT_TO_WRITE: u64 = 8;
+
+/// Read beyond the last word that counts, as what follows a word may say
+/// where it ends.
+const LOOK_AHEAD: usize = 256;
+
+fn illegal(reason: impl Into<String>) -> Problem {
+    Problem::bad("illegal_argument_exception", reason)
+}
+
+/// A part of a text to show, in bytes.
+#[derive(Debug, Clone)]
+struct Fragment {
+    start: usize,
+    end: usize,
+    /// Which of the marks are in it.
+    marks: Range<usize>,
+    score: f32,
+}
+
+/// How to cut a text into fragments.
+enum Style {
+    Unified(Cut),
+    Plain { size: usize, simple: bool },
+    Windows { size: usize, margin: usize, edges: Edges },
+}
+
+/// A field to highlight.
+struct Planned {
+    field: MappedField,
+    /// The fields of a document that have its values.
+    sources: Vec<String>,
+    asked: Asked,
+    /// What to look for, by the field whose words are looked at.
+    sought: Vec<(MappedField, Sought)>,
+    how: How,
+    /// The style, or why there is none, which is said once there is a hit.
+    style: Result<Style, Problem>,
+    /// Whether the index knows where the words are, so that a text may have
+    /// any length.
+    has_offsets: bool,
+}
+
+/// A value of a document, and as it is shown.
+struct Given<'v> {
+    value: &'v Value,
+    shown: Cow<'v, str>,
+}
+
+/// Marks what matched in the fields of hits, for one request.
+pub(crate) struct Highlighter {
+    fields: Vec<Planned>,
+    /// Units of a text that are analyzed.
+    limit: usize,
+    budget: Budget,
+}
+
+/// The hit whose fields are highlighted.
+#[derive(Clone, Copy)]
+pub(crate) struct Place<'a> {
+    pub index: &'a str,
+    pub doc: u32,
+}
+
+/// An option of the mapping of a field, or of the field that brings it.
+fn option<'c>(ctx: &'c QueryContext, field: &MappedField, key: &str) -> &'c str {
+    let own = match field.part {
+        Some(_) => field.name.rsplit_once('.').map_or("", |(name, _)| name),
+        None => &field.name,
+    };
+    ctx.config.mapping.get(own).and_then(|mapping| mapping.text(key)).unwrap_or_default()
+}
+
+fn has_vectors(ctx: &QueryContext, field: &MappedField) -> bool {
+    option(ctx, field, "term_vector").starts_with("with_positions_offsets")
+}
+
+fn is_words(field: &MappedField) -> bool {
+    matches!(field.field_type, FieldType::Text | FieldType::Keyword)
+}
+
+impl Highlighter {
+    /// `query` is the one that all hits match, at the moment that is `now`.
+    pub fn new(
+        ctx: &QueryContext,
+        spec: &HighlightSpec,
+        query: Option<&Value>,
+        now: i128,
+    ) -> Result<Self> {
+        let mapper = ctx.builder.mapper();
+        let budget = Budget::new(EFFORT);
+        let build = |dsl: &Value| ctx.builder.build_to_mark(dsl, now);
+        let query = match query {
+            Some(query) if !spec.fields.is_empty() => build(query)?,
+            _ => Box::new(AllQuery) as Box<dyn Query>,
+        };
+        let of_words: HashSet<Field> =
+            mapper.all().iter().filter(|field| is_words(field)).map(|field| field.field).collect();
+        let most = ctx.number_setting("highlight.max_number_of_fragments", MAX_FRAGMENTS);
+        let mut fields: Vec<Planned> = Vec::new();
+        let mut places: HashMap<&str, usize> = HashMap::new();
+        for (name, asked) in &spec.fields {
+            if asked.fragments as u64 > most {
+                return Err(illegal(format!(
+                    "The number of fragments requested for highlighting field [{name}] is [{}] but the maximum \
+                     allowed is [{most}]. This maximum can be set by changing the \
+                     [index.highlight.max_number_of_fragments] index level setting.",
+                    asked.fragments
+                ))
+                .into());
+            }
+            let own = asked.query.as_ref().map(build).transpose()?;
+            let known = own.is_none();
+            let query = own.as_ref().unwrap_or(&query);
+            for field in mapper.matching(name) {
+                if name.contains('*') && !fits_pattern(ctx, field, asked) {
+                    continue;
+                }
+                let planned = Planned::new(ctx, field, asked, &**query, known, &of_words, &budget)?;
+                if planned.style.is_ok() && planned.sought.is_empty() && asked.no_match == 0 {
+                    continue;
+                }
+                // Of several requests for a field, the last one counts.
+                match places.get(field.name.as_str()) {
+                    Some(at) => fields[*at] = planned,
+                    None => {
+                        places.insert(&field.name, fields.len());
+                        fields.push(planned);
+                    }
+                }
+            }
+        }
+        let limit = ctx.number_setting("highlight.max_analyzed_offset", MAX_ANALYZED);
+        Ok(Self { fields, limit: usize::try_from(limit).unwrap_or(usize::MAX), budget })
+    }
+
+    /// `{"field": ["fragment", ...]}` for the fields that matched. `holds`
+    /// says whether the hit matches a query.
+    pub fn highlight(
+        &self,
+        ctx: &QueryContext,
+        held: &Held<'_>,
+        place: Place<'_>,
+        holds: &mut Holds<'_>,
+    ) -> Result<Option<Value>> {
+        let mut out = Map::new();
+        for planned in &self.fields {
+            let style = planned.style.as_ref().map_err(Clone::clone)?;
+            if !is_words(&planned.field) {
+                continue;
+            }
+            let values = planned.values(held);
+            if values.is_empty() {
+                continue;
+            }
+            let bytes: usize = values.iter().map(|given| given.shown.len()).sum();
+            self.budget.charge(bytes as u64 * EFFORT_TO_READ)?;
+            let reach = self.reach(planned, style, &values, place)?;
+            let text = Text { ctx, planned, values: &values, reach, budget: &self.budget };
+            let fragments = match style {
+                Style::Unified(cut) => text.unified(*cut, holds)?,
+                Style::Plain { size, simple } => text.plain(*size, *simple, holds)?,
+                Style::Windows { size, margin, edges } => text.windows(*size, *margin, edges)?,
+            };
+            let written: usize = fragments.iter().map(String::len).sum();
+            self.budget.charge(written as u64 * EFFORT_TO_WRITE)?;
+            if !fragments.is_empty() {
+                out.insert(planned.field.name.clone(), fragments.into());
+            }
+        }
+        Ok((!out.is_empty()).then_some(Value::Object(out)))
+    }
+
+    /// How far into the values words count, unless all do. Refuses values
+    /// that are too long.
+    fn reach(
+        &self,
+        planned: &Planned,
+        style: &Style,
+        values: &[Given<'_>],
+        place: Place<'_>,
+    ) -> Result<Option<usize>> {
+        let reach = match planned.asked.reach {
+            None => None,
+            Some(Reach::Limit) => Some(self.limit),
+            Some(Reach::Units(units)) => Some(units),
+        };
+        let lengths = values.iter().map(|given| units(&given.shown));
+        let length = match style {
+            Style::Windows { .. } => return Ok(None),
+            Style::Unified(_) if planned.has_offsets => return Ok(reach),
+            Style::Unified(_) => lengths.sum::<usize>() + values.len() - 1,
+            Style::Plain { .. } => lengths.max().unwrap_or(0),
+        };
+        if length <= self.limit || reach.is_some_and(|units| units <= self.limit) {
+            return Ok(reach);
+        }
+        Err(illegal(format!(
+            "The length [{length}] of field [{}] in doc[{}]/index[{}] exceeds the \
+             [index.highlight.max_analyzed_offset] limit [{}]. With a [max_analyzed_offset] in the request that \
+             is not above the limit, only the beginning of long values is looked at.",
+            planned.field.name, place.doc, place.index, self.limit
+        ))
+        .into())
+    }
+}
+
+/// Whether a field that a pattern stands for can be highlighted.
+fn fits_pattern(ctx: &QueryContext, field: &MappedField, asked: &Asked) -> bool {
+    let is_plain = matches!(field.kind, Kind::Text | Kind::Keyword);
+    is_plain && (asked.kind.as_deref() != Some("fvh") || has_vectors(ctx, field))
+}
+
+impl Planned {
+    fn new(
+        ctx: &QueryContext,
+        field: &MappedField,
+        asked: &Asked,
+        query: &dyn Query,
+        known: bool,
+        of_words: &HashSet<Field>,
+        budget: &Budget,
+    ) -> Result<Self> {
+        let style = style(ctx, field, asked);
+        let mapper = ctx.builder.mapper();
+        let others = || asked.matched_fields.iter().filter_map(|name| mapper.mapped(name));
+        let looked_at: Vec<&MappedField> = match &style {
+            Err(_) => Vec::new(),
+            Ok(Style::Plain { .. }) => vec![field],
+            Ok(Style::Unified(_)) => std::iter::once(field).chain(others()).collect(),
+            Ok(Style::Windows { .. }) if asked.matched_fields.is_empty() => vec![field],
+            Ok(Style::Windows { .. }) => others().filter(|field| has_vectors(ctx, field)).collect(),
+        };
+        let mut sought: Vec<(MappedField, Sought)> = Vec::new();
+        for looked_at in looked_at.into_iter().filter(|field| is_words(field)) {
+            if sought.iter().any(|(known, _)| known.name == looked_at.name) {
+                continue;
+            }
+            let on = if asked.require_field_match { On::Field(looked_at) } else { On::Any(of_words) };
+            if let Some(found) = Sought::new(query, on, known, budget)? {
+                sought.push((looked_at.clone(), found));
+            }
+        }
+        let by_clause = ctx.config.settings.get("highlight.weight_matches_mode.enabled");
+        let by_clause = by_clause.is_none_or(|value| *value != Value::Bool(false) && *value != "false");
+        let is_unified = matches!(style, Ok(Style::Unified(_)));
+        Ok(Self {
+            field: field.clone(),
+            sources: std::iter::once(field.source.as_str())
+                .chain(ctx.copied_to(&field.name))
+                .map(str::to_owned)
+                .collect(),
+            asked: asked.clone(),
+            sought,
+            how: match is_unified && asked.require_field_match && by_clause {
+                true => How::Whole,
+                false => How::Words,
+            },
+            style,
+            has_offsets: option(ctx, field, "index_options") == "offsets"
+                || option(ctx, field, "term_vector").contains("offsets"),
+        })
+    }
+
+    /// The values of the field that are in the index.
+    fn values<'v>(&self, held: &'v Held<'_>) -> Vec<Given<'v>> {
+        let given = held.stored(&self.field).unwrap_or_else(|| {
+            self.sources.iter().flat_map(|source| held.source.values(source)).collect()
+        });
+        let shown = |value: &'v Value| match value {
+            Value::String(text) if self.field.field_type == FieldType::Text => Some(text.as_str().into()),
+            value => match (self.field.taken(value), value) {
+                (Ok(Some(Scalar::Text(_))), Value::String(text)) => Some(text.as_str().into()),
+                (Ok(Some(Scalar::Text(instead))), Value::Null) => Some(instead.into()),
+                (Ok(Some(Scalar::Text(_))), value) => Some(value.to_string().into()),
+                _ => None,
+            },
+        };
+        given.into_iter().filter_map(|value| Some(Given { value, shown: shown(value)? })).collect()
+    }
+}
+
+fn style(ctx: &QueryContext, field: &MappedField, asked: &Asked) -> Result<Style, Problem> {
+    let name = &field.name;
+    match asked.kind.as_deref() {
+        None | Some("unified") => {
+            if !asked.matched_fields.is_empty() && !asked.require_field_match {
+                let reason = "Matched fields are not supported when [require_field_match] is set to [false]";
+                return Err(illegal(reason));
+            }
+            Ok(Style::Unified(match asked.scanner {
+                Some(Scanner::Chars) => return Err(illegal("Invalid boundary scanner type: chars")),
+                Some(Scanner::Word) => Cut::Words,
+                _ => Cut::Sentences(usize::try_from(asked.size).ok().filter(|size| *size > 0)),
+            }))
+        }
+        Some("plain") => {
+            let simple = match asked.fragmenter.as_deref() {
+                Some("simple") => true,
+                None | Some("span") => false,
+                Some(other) => {
+                    let reason = format!("unknown fragmenter option [{other}] for the field [{name}]");
+                    return Err(illegal(reason));
+                }
+            };
+            let whole = if simple { 0 } else { usize::MAX };
+            Ok(Style::Plain { size: usize::try_from(asked.size).unwrap_or(whole), simple })
+        }
+        Some("fvh") => {
+            if !has_vectors(ctx, field) {
+                return Err(illegal(format!(
+                    "the field [{name}] should be indexed with term vector with position offsets to be used \
+                     with fast vector highlighter"
+                )));
+            }
+            let margin = usize::try_from(asked.margin).map_err(|_| {
+                illegal(format!("margin({}) is too small. It must be 0 or higher.", asked.margin))
+            })?;
+            let least = margin.saturating_mul(3).max(1);
+            let size = usize::try_from(asked.size).unwrap_or(0);
+            if size < least && asked.fragments > 0 {
+                let reason =
+                    format!("fragCharSize({}) is too small. It must be {least} or higher.", asked.size);
+                return Err(illegal(reason));
+            }
+            let edges = match asked.scanner {
+                Some(Scanner::Sentence) => Edges::Sentences,
+                Some(Scanner::Word) => Edges::Words,
+                _ => Edges::Chars(asked.boundary_chars.clone(), asked.boundary_max_scan),
+            };
+            Ok(Style::Windows { size, margin, edges })
+        }
+        Some(other) => Err(illegal(format!("unknown highlighter type [{other}] for the field [{name}]"))),
+    }
+}
+
+/// The values of a field of a hit.
+struct Text<'a> {
+    ctx: &'a QueryContext,
+    planned: &'a Planned,
+    values: &'a [Given<'a>],
+    /// Words that begin further into the text do not count, in units.
+    reach: Option<usize>,
+    budget: &'a Budget,
+}
+
+impl Text<'_> {
+    /// The words that `field` makes of a value, up to `reach` units.
+    fn words_of(&self, field: &MappedField, given: &Given<'_>, reach: Option<usize>) -> Vec<Span> {
+        let text = &*given.shown;
+        if field.field_type == FieldType::Keyword {
+            let taken = field.taken(given.value).ok().flatten();
+            let Some(Scalar::Text(word)) = taken else { return Vec::new() };
+            return vec![Span { text: word, position: 0, range: 0..text.len(), joined: false }];
+        }
+        let last = reach.map_or(text.len(), |units| forth(text, units));
+        let ahead = last.saturating_add(LOOK_AHEAD);
+        let space = |(at, c): (usize, char)| (at >= ahead && c.is_whitespace()).then_some(at);
+        let end = if ahead < text.len() { text.char_indices().find_map(space) } else { None };
+        let mut words = self.ctx.builder.spans_of_index(field, None, &text[..end.unwrap_or(text.len())]);
+        words.retain(|Span { range, .. }| {
+            range.start < range.end
+                && range.start <= last
+                && text.is_char_boundary(range.start)
+                && text.is_char_boundary(range.end)
+        });
+        words
+    }
+
+    /// The words of all values, as if they were one text with something
+    /// between them that has the length of one unit.
+    fn words(&self, field: &MappedField) -> Vec<Span> {
+        if let [only] = self.values {
+            return self.words_of(field, only, self.reach);
+        }
+        let gap = self.ctx.value_gap(field);
+        let (mut out, mut next, mut base, mut left) = (Vec::new(), 0, 0, self.reach);
+        for given in self.values {
+            let mut last = None;
+            for mut word in self.words_of(field, given, left) {
+                word.position += next;
+                word.range = base + word.range.start..base + word.range.end;
+                last = last.max(Some(word.position));
+                out.push(word);
+            }
+            next = last.map_or(next, |last| last + 1 + gap);
+            base += given.shown.len() + 1;
+            if let Some(units_left) = left {
+                match units_left.checked_sub(units(&given.shown) + 1) {
+                    Some(more) => left = Some(more),
+                    None => break,
+                }
+            }
+        }
+        out
+    }
+
+    fn unified(&self, cut: Cut, holds: &mut Holds<'_>) -> Result<Vec<String>> {
+        let asked = &self.planned.asked;
+        let mut marks: Vec<Mark> = Vec::new();
+        let mut keys = 0;
+        for (field, sought) in &self.planned.sought {
+            let words = self.words(field);
+            let found = sought.find(&words, self.planned.how, self.budget, &mut |query| holds(query))?;
+            marks.extend(found.list.into_iter().map(|mark| Mark { key: mark.key + keys, ..mark }));
+            keys += found.weights.len() as u32;
+        }
+        if self.planned.sought.len() > 1 {
+            marks.sort_unstable();
+        }
+        if marks.is_empty() {
+            let first = &*self.values[0].shown;
+            let shown = || self.write(first, passages::beginning(first, asked.no_match), &[]);
+            return Ok((asked.no_match > 0).then(shown).map(trimmed).into_iter().collect());
+        }
+        // Each value by itself: its passages, its marks, and how many units
+        // are before it.
+        let mut cuts: Vec<(&str, Vec<Fragment>, &[Mark], usize)> = Vec::new();
+        let (mut rest, mut base, mut before) = (&mut marks[..], 0, 0);
+        for given in self.values {
+            let text = &*given.shown;
+            let end = base + text.len();
+            let (own, others) = rest.split_at_mut(rest.partition_point(|mark| mark.start < end));
+            rest = others;
+            for mark in &mut *own {
+                mark.start -= base;
+                mark.end = (mark.end - base).min(text.len());
+            }
+            if !own.is_empty() {
+                let whole = Fragment { start: 0, end: text.len(), marks: 0..own.len(), score: 0.0 };
+                let passages = if asked.fragments == 0 { vec![whole] } else { passages::passages(text, own, cut) };
+                cuts.push((text, passages, own, before));
+            }
+            base = end + 1;
+            before += units(text) + 1;
+        }
+        if asked.fragments == 0 {
+            let whole = |(text, _, marks, _): &(&str, _, &[Mark], _)| {
+                self.write(text, 0..text.len(), &merged(marks, text.len()))
+            };
+            return Ok(cuts.iter().map(whole).collect());
+        }
+        let count: usize = cuts.iter().map(|(_, passages, ..)| passages.len()).sum();
+        if asked.by_score || count > asked.fragments {
+            for (text, passages, marks, offset) in &mut cuts {
+                passages::score(text, passages, marks, *offset, before - 1);
+            }
+        }
+        let all = cuts.iter().flat_map(|(text, passages, marks, _)| {
+            passages.iter().map(move |passage| (*text, passage, &marks[passage.marks.clone()]))
+        });
+        let mut best: Vec<(usize, _)> = all.enumerate().collect();
+        if asked.by_score || count > asked.fragments {
+            best.sort_by(|(_, (_, a, _)), (_, (_, b, _))| b.score.total_cmp(&a.score));
+            best.truncate(asked.fragments);
+        }
+        if !asked.by_score {
+            best.sort_unstable_by_key(|(number, _)| *number);
+        }
+        let write = |(_, (text, passage, marks)): (usize, (&str, &Fragment, &[Mark]))| {
+            trimmed(self.write(text, passage.start..passage.end, &merged(marks, passage.end)))
+        };
+        Ok(best.into_iter().map(write).collect())
+    }
+
+    fn plain(&self, size: usize, simple: bool, holds: &mut Holds<'_>) -> Result<Vec<String>> {
+        let asked = &self.planned.asked;
+        let mut found: Vec<(f32, usize, String)> = Vec::new();
+        let mut before = 0;
+        for given in self.values {
+            let Some((field, sought)) = self.planned.sought.first() else { break };
+            let text = &*given.shown;
+            let words = self.words_of(field, given, self.reach);
+            let marks = sought.find(&words, How::Words, self.budget, &mut |query| holds(query))?;
+            if asked.fragments == 0 {
+                if !marks.list.is_empty() {
+                    let shown = self.write(text, 0..text.len(), &merged(&marks.list, text.len()));
+                    found.push((0.0, found.len(), shown));
+                }
+                continue;
+            }
+            let places: Vec<Range<usize>> = words.into_iter().map(|word| word.range).collect();
+            let (mut best, count) =
+                plain::fragments(text, &places, &marks.list, &marks.weights, size, simple);
+            best.sort_by(|(_, a), (_, b)| b.score.total_cmp(&a.score));
+            best.truncate(asked.fragments);
+            for (number, Fragment { start, end, marks: inside, score }) in best {
+                let marks = merged(&marks.list[inside], end);
+                found.push((score, before + number, self.write(text, start..end, &marks)));
+            }
+            before += count.min(asked.fragments);
+        }
+        if found.is_empty() && asked.no_match > 0 {
+            let first = &self.values[0];
+            let words = self.words_of(&self.planned.field, first, self.reach);
+            let places: Vec<Range<usize>> = words.into_iter().map(|word| word.range).collect();
+            let shown = plain::beginning(&first.shown, &places, asked.no_match);
+            return Ok(shown.map(|shown| self.write(&first.shown, shown, &[])).into_iter().collect());
+        }
+        match asked.by_score {
+            true => found.sort_by(|a, b| b.0.total_cmp(&a.0)),
+            false => found.sort_by_key(|(_, number, _)| *number),
+        }
+        if asked.fragments > 0 {
+            found.truncate(asked.fragments);
+        }
+        Ok(found.into_iter().map(|(.., shown)| shown).collect())
+    }
+
+    fn windows(&self, size: usize, margin: usize, edges: &Edges) -> Result<Vec<String>> {
+        let asked = &self.planned.asked;
+        let mut runs: Vec<Run> = Vec::new();
+        for (field, sought) in &self.planned.sought {
+            let mut found = sought.runs(&self.words(field), self.budget)?;
+            found.truncate(asked.phrase_limit);
+            runs.append(&mut found);
+        }
+        if self.planned.sought.len() > 1 {
+            runs = joined(runs);
+        }
+        if runs.is_empty() {
+            let first = &*self.values[0].shown;
+            let shown = || self.write(first, windows::beginning(first, asked.no_match, edges), &[]);
+            return Ok((asked.no_match > 0).then(shown).into_iter().collect());
+        }
+        let text: Cow<'_, str> = match self.values {
+            [only] => Cow::Borrowed(&only.shown),
+            values => values.iter().map(|given| &*given.shown).collect::<Vec<_>>().join(" ").into(),
+        };
+        let mut places: Vec<(usize, usize)> = Vec::with_capacity(self.values.len());
+        for given in self.values {
+            let start = places.last().map_or(0, |(_, end)| end + 1);
+            places.push((start, start + given.shown.len()));
+        }
+        let marks = runs.iter().zip(0..).map(|(run, key)| Mark { start: run.start, end: run.end, key });
+        let marks: Vec<Mark> = marks.collect();
+        let mut found: Vec<Fragment> = match asked.fragments {
+            0 => {
+                let of = |(start, end): &(usize, usize)| {
+                    let first = marks.partition_point(|mark| mark.start < *start);
+                    let last = marks.partition_point(|mark| mark.start < *end);
+                    Fragment { start: *start, end: *end, marks: first..last, score: 0.0 }
+                };
+                places.iter().map(of).filter(|value| !value.marks.is_empty()).collect()
+            }
+            most => {
+                let most = if asked.by_score { usize::MAX } else { most };
+                let windows = windows::windows(&text, &marks, size, margin, most);
+                if let Edges::Chars(_, scan) = edges {
+                    self.budget.charge(2 * windows.len() as u64 * text.len().min(*scan) as u64)?;
+                }
+                windows::fragments(&text, &places, windows, &marks, |key| runs[key as usize].weight, edges)
+            }
+        };
+        if asked.by_score {
+            found.sort_by(|a, b| b.score.total_cmp(&a.score));
+        }
+        if asked.fragments > 0 {
+            found.truncate(asked.fragments);
+        }
+        let write = |Fragment { start, end, marks, .. }: Fragment| {
+            let parts = runs[marks].iter().flat_map(|run| run.parts.iter().map(|part| (*part, run.number)));
+            let within = parts.filter(|((from, to), _)| *from >= start && *from < end && from < to);
+            let clipped: Vec<_> = within.map(|((from, to), n)| (from, to.min(end), n)).collect();
+            self.write(&text, start..end, &clipped)
+        };
+        Ok(found.into_iter().map(write).collect())
+    }
+
+    /// Writes a part of a text with tags around some places, which are in
+    /// order. Of several tags, each number has its own.
+    fn write(&self, text: &str, shown: Range<usize>, places: &[(usize, usize, u32)]) -> String {
+        let asked = &self.planned.asked;
+        let tag = |tags: &'_ [String], number: u32| match tags.len() {
+            0 => String::new(),
+            many => tags[number as usize % many].clone(),
+        };
+        let mut out = String::with_capacity(shown.len() + 16 * places.len());
+        let put = |part: &str, out: &mut String| match asked.html {
+            true => part.chars().for_each(|c| match c {
+                '&' => out.push_str("&amp;"),
+                '<' => out.push_str("&lt;"),
+                '>' => out.push_str("&gt;"),
+                '"' => out.push_str("&quot;"),
+                '\'' => out.push_str("&#x27;"),
+                '/' => out.push_str("&#x2F;"),
+                c => out.push(c),
+            }),
+            false => out.push_str(part),
+        };
+        let mut at = shown.start;
+        for &(start, end, number) in places {
+            put(&text[at..start], &mut out);
+            out.push_str(&tag(&asked.pre_tags, number));
+            put(&text[start..end], &mut out);
+            out.push_str(&tag(&asked.post_tags, number));
+            at = end;
+        }
+        put(&text[at..shown.end], &mut out);
+        out
+    }
+}
+
+/// Where to put tags for marks that may overlap, none of them behind `end`.
+fn merged(marks: &[Mark], end: usize) -> Vec<(usize, usize, u32)> {
+    let mut out: Vec<(usize, usize, u32)> = Vec::with_capacity(marks.len());
+    for mark in marks {
+        match out.last_mut() {
+            Some(last) if mark.start < last.1 => last.1 = last.1.max(mark.end),
+            _ => out.push((mark.start, mark.end, 0)),
+        }
+    }
+    out.iter_mut().for_each(|place| place.1 = place.1.min(end));
+    out
+}
+
+/// Runs that were found in several fields, those that overlap as one.
+fn joined(mut runs: Vec<Run>) -> Vec<Run> {
+    runs.sort_by_key(|run| (run.start, run.end));
+    let mut out: Vec<Run> = Vec::with_capacity(runs.len());
+    for run in runs {
+        match out.last_mut() {
+            Some(last) if run.start < last.end => {
+                last.end = last.end.max(run.end);
+                last.weight += run.weight;
+                last.parts.extend(run.parts);
+            }
+            _ => out.push(run),
+        }
+    }
+    for run in &mut out {
+        run.parts.sort_unstable();
+        let mut parts: Vec<(usize, usize)> = Vec::with_capacity(run.parts.len());
+        for part in run.parts.drain(..) {
+            match parts.last_mut() {
+                Some(last) if part.0 < last.1 => last.1 = last.1.max(part.1),
+                _ => parts.push(part),
+            }
+        }
+        run.parts = parts;
+    }
+    out
+}
+
+/// Without the spaces around it.
+fn trimmed(text: String) -> String {
+    let inner = text.trim_matches(|c| c <= ' ');
+    if inner.len() == text.len() { text } else { inner.to_string() }
+}
