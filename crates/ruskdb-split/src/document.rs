@@ -576,25 +576,22 @@ impl DocMapper {
         Ok(())
     }
 
-    /// Adds one value to the field that has it and to its sub-fields. Of a
-    /// point, those that are no points themselves get the geohash.
+    /// Adds one value to the field that has it and to its sub-fields. Those of
+    /// a point get the geohash of what it was read as, if it was.
     fn give<'a>(&'a self, node: &'a Node, value: &Value, draft: &mut Draft<'a>) -> Result<()> {
         if !node.point || node.fields.len() < 2 {
             return node.fields.iter().try_for_each(|number| self.add(*number, value, draft));
         }
-        let own = node.fields.iter().map(|number| &self.fields[*number]).find(|field| !field.sub_field);
-        let hash = match own.map(|field| field.taken(value)) {
-            Some(Ok(Some(Scalar::Point(point)))) => Some(Value::String(geohash(point, usize::MAX))),
-            _ => None,
-        };
-        for number in &node.fields {
-            match (self.fields[*number].kind, &hash) {
-                (Kind::GeoPoint, _) => self.add(*number, value, draft)?,
-                (_, Some(hash)) => self.add(*number, hash, draft)?,
-                _ => {}
+        let mut hash = None;
+        for number in node.fields.iter().filter(|number| !self.fields[**number].sub_field) {
+            self.add(*number, value, draft)?;
+            if let Ok(Some(Scalar::Point(point))) = self.fields[*number].taken(value) {
+                hash = Some(Value::String(geohash(point, usize::MAX)));
             }
         }
-        Ok(())
+        let Some(hash) = hash else { return Ok(()) };
+        let mut others = node.fields.iter().filter(|number| self.fields[**number].sub_field);
+        others.try_for_each(|number| self.add(*number, &hash, draft))
     }
 
     /// Adds to the number of objects in lists, of which a document may only

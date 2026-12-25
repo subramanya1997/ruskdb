@@ -458,3 +458,34 @@ async fn a_list_is_one_point_or_has_several() {
         assert_eq!(new.is_ok(), strict.is_ok(), "{value}: {new:?}");
     }
 }
+
+#[tokio::test]
+async fn sub_fields_get_what_the_point_was_read_as() {
+    let api = Api::new();
+    let subs = json!({
+        "n": { "type": "geo_point", "null_value": "1,1" }, "m": { "type": "geo_point" },
+        "k": { "type": "keyword" },
+    });
+    let fields = json!({
+        "s": { "type": "geo_point", "fields": subs },
+        "t": { "type": "geo_point", "fields": subs, "null_value": "2,2" },
+    });
+    api.ok("PUT", "/f", json!({ "mappings": { "properties": fields } })).await;
+    let (point, hash) = ("4.987654164433479, 3.1234565377235413", "s0fhr5frjy4h");
+    let (two, two_hash) = ("1.9999998807907104, 1.9999998807907104", "s037ms06g7h0");
+    for (document, expected) in [
+        (json!({ "s": null }), json!({})),
+        (json!({ "s": [null] }), json!({})),
+        (
+            json!({ "s": [null, [3.123456789, 4.987654321]] }),
+            json!({ "s.n": [point], "s.m": [point], "s.k": [hash] }),
+        ),
+        (json!({ "t": null }), json!({ "t.n": [two], "t.m": [two], "t.k": [two_hash] })),
+    ] {
+        api.ok("PUT", "/f/_doc/1?refresh", document.clone()).await;
+        let names = ["s.n", "s.m", "s.k", "t.n", "t.m", "t.k"];
+        let answer = api.ok("POST", "/f/_search", json!({ "docvalue_fields": names })).await;
+        let found = answer["hits"]["hits"][0].get("fields").cloned().unwrap_or(json!({}));
+        assert_eq!(found, expected, "{document}");
+    }
+}
