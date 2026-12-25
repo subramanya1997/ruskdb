@@ -7,8 +7,9 @@
 //! environment keeps are emptied, which breaks the circles.
 //!
 //! What a run leaves in its environment belongs to that environment, and is
-//! looked at once more when that is dropped. Only the state of a scripted
-//! aggregation outlives the environments of the scripts that work on it.
+//! looked at once more when that is dropped. Only what the scripts of a
+//! scripted metric keep belongs to all of them. As that may be a lot, it is not
+//! looked through after every run.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
@@ -71,15 +72,30 @@ pub(crate) fn disown(owner: u32) {
         at.map(|at| states.swap_remove(at))
     });
     drop(old);
-    let suspects = TRACKED.with_borrow_mut(|all| {
-        let (own, others) = std::mem::take(all).into_iter().partition(|t| t.owner == owner);
-        *all = others;
-        own
-    });
+    let suspects = take_from(owner);
     let states = STATES.with_borrow(|states| states.clone());
     let heir = states.first().map_or(0, |(owner, _)| *owner);
     let roots: Vec<&Value> = states.iter().map(|(_, value)| value).collect();
     sweep(suspects, &roots, heir);
+}
+
+fn take_from(owner: u32) -> Vec<Tracked> {
+    TRACKED.with_borrow_mut(|all| {
+        let (own, others) = std::mem::take(all).into_iter().partition(|t| t.owner == owner);
+        *all = others;
+        own
+    })
+}
+
+/// Lets go of what an owner has and no kept value refers to. Returns how many
+/// containers are left.
+pub(crate) fn tidy(owner: u32) -> usize {
+    let own = take_from(owner);
+    let others = tracked();
+    let states = STATES.with_borrow(|states| states.clone());
+    let roots: Vec<&Value> = states.iter().map(|(_, value)| value).collect();
+    sweep(own, &roots, owner);
+    tracked() - others
 }
 
 pub(crate) fn track_list(list: &Rc<List>) {

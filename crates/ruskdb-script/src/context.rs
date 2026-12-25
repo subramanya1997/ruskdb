@@ -1,6 +1,8 @@
 //! What scripts are for. The use decides which variables and functions a
 //! script has, and what becomes of its result.
 
+use std::rc::Rc;
+
 use crate::types::{self, ClassId, Ty, ty};
 use crate::value::Value;
 
@@ -320,7 +322,7 @@ impl Context {
 pub(crate) struct Globals {
     pub score: f64,
     /// Parameters the script names by constants, by number.
-    pub constants: Box<[Value]>,
+    pub constants: Rc<[Value]>,
     pub params: Value,
     pub doc: Value,
     pub stored: Value,
@@ -374,6 +376,6 @@ impl Globals {
         [&self.params, &self.doc, &self.term_stats, &self.value, &self.subject, &self.second]
             .into_iter()
             .chain(&self.similarity)
-            .chain(&self.constants)
+            .chain(self.constants.iter())
     }
 }

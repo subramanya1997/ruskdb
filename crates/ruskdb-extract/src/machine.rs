@@ -2,12 +2,16 @@
 //! around or refer back. It counts its steps, so that no expression can keep
 //! a thread for long.
 
-use regex_syntax::hir::ClassUnicode;
+use std::sync::Arc;
+
+use regex_syntax::hir::{ClassUnicode, ClassUnicodeRange};
 
 use crate::syntax::{Assert, Flavour, Greed, Node, Parsed};
 
 /// Operations a compiled expression may have.
 const LONGEST: usize = 200_000;
+/// Steps in which one is compiled. Repetitions of nothing add no operations.
+const MOST_WORK: usize = 1_000_000;
 /// Things to come back to that may be remembered at once.
 const MOST_WAYS: usize = 1 << 20;
 
@@ -41,7 +45,9 @@ enum Op {
 #[derive(Debug)]
 pub(crate) struct Program {
     ops: Vec<Op>,
-    classes: Vec<ClassUnicode>,
+    classes: Vec<Arc<ClassUnicode>>,
+    /// How many ranges they have, those that several share counted once.
+    ranges: usize,
     /// Two for each group, and those of the loops.
     slots: usize,
     groups: usize,
@@ -59,6 +65,8 @@ impl Program {
     /// Bytes it takes, roughly.
     pub fn room(&self) -> usize {
         self.ops.len() * size_of::<Op>()
+            + self.classes.len() * size_of::<Arc<ClassUnicode>>()
+            + self.ranges * size_of::<ClassUnicodeRange>()
     }
 
     pub fn new(parsed: &Parsed, flavour: Flavour) -> Result<Program, String> {
@@ -66,11 +74,12 @@ impl Program {
         let mut program = Program {
             ops: Vec::new(),
             classes: Vec::new(),
+            ranges: parsed.ranges,
             slots: groups * 2,
             groups,
             unicode_words: flavour == Flavour::Ruby,
         };
-        program.add(&parsed.node)?;
+        program.add(&parsed.node, &mut 0)?;
         program.op(Op::Done)?;
         Ok(program)
     }
@@ -83,7 +92,11 @@ impl Program {
         Ok(self.ops.len() - 1)
     }
 
-    fn add(&mut self, node: &Node) -> Result<(), String> {
+    fn add(&mut self, node: &Node, work: &mut usize) -> Result<(), String> {
+        *work += 1;
+        if *work > MOST_WORK {
+            return Err("the expression is too large".to_string());
+        }
         match node {
             Node::Empty => {}
             Node::Char(c) => drop(self.op(Op::Char(*c))?),
@@ -93,16 +106,16 @@ impl Program {
             }
             Node::Assert(assert) => drop(self.op(Op::Assert(*assert))?),
             Node::Back(group) => drop(self.op(Op::Back(*group))?),
-            Node::All(nodes) => nodes.iter().try_for_each(|node| self.add(node))?,
+            Node::All(nodes) => nodes.iter().try_for_each(|node| self.add(node, work))?,
             Node::Any(nodes) => {
                 let mut ends = Vec::new();
                 for (i, node) in nodes.iter().enumerate() {
                     if i + 1 == nodes.len() {
-                        self.add(node)?;
+                        self.add(node, work)?;
                         break;
                     }
                     let split = self.op(Op::Split(0, 0))?;
-                    self.add(node)?;
+                    self.add(node, work)?;
                     ends.push(self.op(Op::Jump(0))?);
                     self.ops[split] = Op::Split(split + 1, self.ops.len());
                 }
@@ -111,25 +124,25 @@ impl Program {
             }
             Node::Group(number, node) => {
                 self.op(Op::Save(number * 2))?;
-                self.add(node)?;
+                self.add(node, work)?;
                 self.op(Op::Save(number * 2 + 1))?;
             }
             Node::Atomic(node) => {
                 let begin = self.op(Op::Done)?;
-                self.add(node)?;
+                self.add(node, work)?;
                 self.op(Op::Done)?;
                 self.ops[begin] = Op::Atomic(self.ops.len());
             }
             Node::Look { behind, wanted, node } => {
                 let behind = match behind {
                     true => {
-                        let (least, most) = width(node);
+                        let (least, most) = width(node, work);
                         Some((least, most.unwrap_or(usize::MAX)))
                     }
                     false => None,
                 };
                 let begin = self.op(Op::Done)?;
-                self.add(node)?;
+                self.add(node, work)?;
                 if behind.is_some() {
                     self.op(Op::Here)?;
                 }
@@ -137,17 +150,26 @@ impl Program {
                 self.ops[begin] = Op::Look { behind, wanted: *wanted, then: self.ops.len() };
             }
             Node::Repeat { node, min, max, greed: Greed::Possessive } => {
-                let node = Node::Repeat { node: node.clone(), min: *min, max: *max, greed: Greed::Greedy };
-                self.add(&Node::Atomic(Box::new(node)))?;
+                let begin = self.op(Op::Done)?;
+                self.repeat(node, *min, *max, Greed::Greedy, work)?;
+                self.op(Op::Done)?;
+                self.ops[begin] = Op::Atomic(self.ops.len());
             }
-            Node::Repeat { node, min, max, greed } => self.repeat(node, *min, *max, *greed)?,
+            Node::Repeat { node, min, max, greed } => self.repeat(node, *min, *max, *greed, work)?,
         }
         Ok(())
     }
 
-    fn repeat(&mut self, node: &Node, min: u32, max: Option<u32>, greed: Greed) -> Result<(), String> {
+    fn repeat(
+        &mut self,
+        node: &Node,
+        min: u32,
+        max: Option<u32>,
+        greed: Greed,
+        work: &mut usize,
+    ) -> Result<(), String> {
         for _ in 0..min {
-            self.add(node)?;
+            self.add(node, work)?;
         }
         let split = |first, second| match greed {
             Greed::Lazy => Op::Split(second, first),
@@ -156,7 +178,7 @@ impl Program {
         let Some(max) = max else {
             // A loop around something that can be empty must not go on
             // forever.
-            let guard = (width(node).0 == 0).then(|| {
+            let guard = (width(node, work).0 == 0).then(|| {
                 self.slots += 1;
                 self.slots - 1
             });
@@ -164,7 +186,7 @@ impl Program {
             if let Some(slot) = guard {
                 self.op(Op::Save(slot))?;
             }
-            self.add(node)?;
+            self.add(node, work)?;
             if let Some(slot) = guard {
                 self.op(Op::Moved(slot))?;
             }
@@ -175,7 +197,7 @@ impl Program {
         let mut splits = Vec::new();
         for _ in min..max {
             splits.push(self.op(Op::Done)?);
-            self.add(node)?;
+            self.add(node, work)?;
         }
         let end = self.ops.len();
         splits.into_iter().for_each(|at| self.ops[at] = split(at + 1, end));
@@ -205,25 +227,26 @@ impl Program {
 
 /// The least and the most characters something matches, or none if there is
 /// no bound.
-fn width(node: &Node) -> (usize, Option<usize>) {
+fn width(node: &Node, work: &mut usize) -> (usize, Option<usize>) {
+    *work += 1;
     match node {
         Node::Char(_) | Node::Class(_) => (1, Some(1)),
         Node::Empty | Node::Assert(_) | Node::Look { .. } => (0, Some(0)),
         Node::Back(_) => (0, None),
-        Node::All(nodes) => nodes.iter().map(width).fold((0, Some(0)), |(least, most), (l, m)| {
-            (least.saturating_add(l), most.zip(m).map(|(a, b)| a.saturating_add(b)))
-        }),
-        Node::Any(nodes) => {
-            let widths = || nodes.iter().map(width);
-            let most = widths().map(|(_, most)| most).collect::<Option<Vec<_>>>();
-            (
-                widths().map(|(least, _)| least).min().unwrap_or(0),
-                most.map(|most| most.into_iter().max().unwrap_or(0)),
-            )
+        Node::All(nodes) => {
+            nodes.iter().map(|node| width(node, work)).fold((0, Some(0)), |(least, most), (l, m)| {
+                (least.saturating_add(l), most.zip(m).map(|(a, b)| a.saturating_add(b)))
+            })
         }
-        Node::Group(_, node) | Node::Atomic(node) => width(node),
+        Node::Any(nodes) => {
+            let widths = nodes.iter().map(|node| width(node, work));
+            let joined =
+                widths.reduce(|(least, most), (l, m)| (least.min(l), most.zip(m).map(|(a, b)| a.max(b))));
+            joined.unwrap_or((0, Some(0)))
+        }
+        Node::Group(_, node) | Node::Atomic(node) => width(node, work),
         Node::Repeat { node, min, max, .. } => {
-            let (least, most) = width(node);
+            let (least, most) = width(node, work);
             let most = most.and_then(|most| match (most, max) {
                 (0, _) => Some(0),
                 (_, None) => None,

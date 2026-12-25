@@ -1,5 +1,7 @@
 //! Reads regular expressions as Java and Ruby write them.
 
+use std::sync::Arc;
+
 use regex_syntax::hir::{Class, ClassUnicode, ClassUnicodeRange, HirKind};
 
 /// Whose rules an expression follows. `gsub` and the like have Java's, and
@@ -34,7 +36,8 @@ pub(crate) enum Assert {
 pub(crate) enum Node {
     Empty,
     Char(char),
-    Class(ClassUnicode),
+    /// Shared, as repetitions are written out in the end.
+    Class(Arc<ClassUnicode>),
     Assert(Assert),
     All(Vec<Node>),
     Any(Vec<Node>),
@@ -60,12 +63,20 @@ pub(crate) struct Parsed {
     pub node: Node,
     /// The names of the groups, where they have any. The first is the whole.
     pub groups: Vec<Option<String>>,
+    /// How many ranges of characters its classes have.
+    pub ranges: usize,
 }
 
 /// Groups inside each other. Both engines walk the tree recursively.
 const DEEP: u32 = 100;
 /// Repetitions of one thing.
 const MOST: u32 = 10_000;
+/// Characters of an expression.
+const LONGEST: usize = 256 << 10;
+/// Groups an expression may have. Each match has to remember them all.
+const MOST_GROUPS: usize = 1000;
+/// Ranges in all classes together. A few letters can stand for hundreds.
+const MOST_RANGES: usize = 256 << 10;
 
 #[derive(Clone, Copy, Default)]
 struct Flags {
@@ -83,6 +94,7 @@ struct Parser<'a> {
     flavour: Flavour,
     flags: Flags,
     groups: Vec<Option<String>>,
+    ranges: usize,
     depth: u32,
 }
 
@@ -90,8 +102,11 @@ type Read<T> = Result<T, String>;
 
 pub(crate) fn parse(source: &str, flavour: Flavour) -> Read<Parsed> {
     let flags = Flags { lines: flavour == Flavour::Ruby, ..Flags::default() };
+    if source.len() > LONGEST {
+        return Err(format!("the expression has more than {LONGEST} characters"));
+    }
     let chars = source.chars().collect();
-    let mut parser = Parser { source, chars, at: 0, flavour, flags, groups: vec![None], depth: 0 };
+    let mut parser = Parser { source, chars, at: 0, flavour, flags, groups: vec![None], ranges: 0, depth: 0 };
     let node = parser.alternatives()?;
     if parser.at < parser.chars.len() {
         let at = parser.at.saturating_sub(1);
@@ -101,7 +116,7 @@ pub(crate) fn parse(source: &str, flavour: Flavour) -> Read<Parsed> {
     if let Some(missing) = highest_reference(&node).filter(|group| *group >= groups) {
         return Err(format!("there is no group {missing} to refer back to"));
     }
-    Ok(Parsed { node, groups: parser.groups })
+    Ok(Parsed { node, groups: parser.groups, ranges: parser.ranges })
 }
 
 fn highest_reference(node: &Node) -> Option<usize> {
@@ -263,8 +278,11 @@ impl Parser<'_> {
         let Some(c) = self.next() else { return Ok(Node::Empty) };
         Ok(match c {
             '(' => return self.group(begin),
-            '[' => Node::Class(self.class()?),
-            '.' => Node::Class(self.dot()),
+            '[' => {
+                let class = self.class()?;
+                return self.one_of(class);
+            }
+            '.' => return self.one_of(self.dot()),
             '^' if self.flags.lines => Node::Assert(Assert::LineStart),
             '^' => Node::Assert(Assert::TextStart),
             '$' if self.flags.lines => Node::Assert(Assert::LineEnd),
@@ -276,10 +294,23 @@ impl Parser<'_> {
         })
     }
 
+    fn count(&mut self, class: &ClassUnicode) -> Read<()> {
+        self.ranges += class.ranges().len();
+        match self.ranges > MOST_RANGES {
+            true => Err("the expression is too large".to_string()),
+            false => Ok(()),
+        }
+    }
+
+    fn one_of(&mut self, class: ClassUnicode) -> Read<Node> {
+        self.count(&class)?;
+        Ok(Node::Class(Arc::new(class)))
+    }
+
     fn literal(&self, c: char) -> Node {
         if self.flags.any_case && c.is_ascii_alphabetic() {
             let both = [c.to_ascii_lowercase(), c.to_ascii_uppercase()];
-            return Node::Class(ClassUnicode::new(both.map(|c| ClassUnicodeRange::new(c, c))));
+            return Node::Class(Arc::new(ClassUnicode::new(both.map(|c| ClassUnicodeRange::new(c, c)))));
         }
         Node::Char(c)
     }
@@ -309,6 +340,9 @@ impl Parser<'_> {
     }
 
     fn group(&mut self, begin: usize) -> Read<Node> {
+        if self.groups.len() > MOST_GROUPS {
+            return Err(format!("the expression has more than {MOST_GROUPS} groups"));
+        }
         if !self.take("?") {
             let number = self.groups.len();
             self.groups.push(None);
@@ -430,7 +464,8 @@ impl Parser<'_> {
             'R' => {
                 self.at += 1;
                 let one = ranges(&[('\n', '\r'), ('\u{85}', '\u{85}'), ('\u{2028}', '\u{2029}')]);
-                Ok(Node::Any(vec![Node::All(vec![Node::Char('\r'), Node::Char('\n')]), Node::Class(one)]))
+                let one = self.one_of(one)?;
+                Ok(Node::Any(vec![Node::All(vec![Node::Char('\r'), Node::Char('\n')]), one]))
             }
             'Q' if !ruby => {
                 self.at += 1;
@@ -445,10 +480,10 @@ impl Parser<'_> {
                 Ok(Node::All(nodes))
             }
             'G' | 'X' => Err(format!("\\{c} is not supported")),
-            _ => Ok(match self.escaped()? {
-                Escaped::Char(c) => self.literal(c),
-                Escaped::Class(class) => Node::Class(class),
-            }),
+            _ => match self.escaped()? {
+                Escaped::Char(c) => Ok(self.literal(c)),
+                Escaped::Class(class) => self.one_of(class),
+            },
         }
     }
 
@@ -593,6 +628,8 @@ impl Parser<'_> {
         }
         let negated = self.take("^");
         let mut class = ClassUnicode::empty();
+        // Single characters and ranges, to be sorted once.
+        let mut ones = Vec::new();
         // The left sides of `&&`.
         let mut both: Option<ClassUnicode> = None;
         let mut first = true;
@@ -610,7 +647,11 @@ impl Parser<'_> {
                     let plain = match plain {
                         "xdigit" => "XDigit".to_string(),
                         "ascii" => "ASCII".to_string(),
-                        name => name[..1.min(name.len())].to_ascii_uppercase() + name.get(1..).unwrap_or(""),
+                        // As it stands, if the first is not a letter of ASCII.
+                        name => match name.split_at_checked(1) {
+                            Some((first, rest)) => first.to_ascii_uppercase() + rest,
+                            None => name.to_string(),
+                        },
                     };
                     let known = posix(&plain).filter(|_| self.take(":]"));
                     let Some(mut known) = known else {
@@ -627,6 +668,7 @@ impl Parser<'_> {
                     None
                 }
                 '&' if self.take("&") => {
+                    class.union(&ClassUnicode::new(ones.drain(..)));
                     let left = std::mem::replace(&mut class, ClassUnicode::empty());
                     match &mut both {
                         Some(both) => both.intersect(&left),
@@ -637,7 +679,7 @@ impl Parser<'_> {
                 '\\' if self.flavour == Flavour::Java && self.take("Q") => {
                     while self.peek().is_some() && !self.take("\\E") {
                         let c = self.next().unwrap_or_default();
-                        class.push(ClassUnicodeRange::new(c, c));
+                        ones.push(ClassUnicodeRange::new(c, c));
                     }
                     None
                 }
@@ -645,6 +687,7 @@ impl Parser<'_> {
                 '\\' => match self.escaped()? {
                     Escaped::Char(c) => Some(c),
                     Escaped::Class(known) => {
+                        self.count(&known)?;
                         class.union(&known);
                         None
                     }
@@ -665,8 +708,9 @@ impl Parser<'_> {
                     Some('\\') => match self.escaped()? {
                         Escaped::Char(c) => c,
                         Escaped::Class(known) => {
+                            self.count(&known)?;
                             class.union(&known);
-                            class.push(ClassUnicodeRange::new('-', '-'));
+                            ones.push(ClassUnicodeRange::new('-', '-'));
                             low
                         }
                     },
@@ -677,8 +721,9 @@ impl Parser<'_> {
                     return Err(self.wrong("Illegal character range", self.at - 1));
                 }
             }
-            class.push(ClassUnicodeRange::new(low, high));
+            ones.push(ClassUnicodeRange::new(low, high));
         }
+        class.union(&ClassUnicode::new(ones));
         if let Some(both) = both {
             class.intersect(&both);
         }

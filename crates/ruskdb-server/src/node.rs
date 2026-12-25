@@ -17,7 +17,7 @@ use tokio::sync::Semaphore;
 use crate::api::settings;
 use crate::auth::KeyStore;
 use crate::by_query;
-use crate::cluster::Transient;
+use crate::cluster::{Transient, metric_rules};
 use crate::counters::AllCounters;
 use crate::identity::Identity;
 use crate::pipelines::Workshop;
@@ -151,6 +151,8 @@ impl Node {
         let identity = Arc::new(Identity::new(&config.name, config.http_address.clone()));
         config.search.node = identity.id.clone();
         let search = SearchService::new(storage.clone(), metastore.clone(), config.search.clone());
+        let transient = Transient::default();
+        search.restrict_metrics(metric_rules(&metastore, &transient, config.search.manifest_staleness));
         let auth = config.admin_key.as_deref().map(|key| Arc::new(KeyStore::new(storage.clone(), key)));
         let results = (config.result_cache_bytes > 0).then(|| {
             moka::sync::Cache::builder()
@@ -169,7 +171,7 @@ impl Node {
             config: Arc::new(config),
             identity,
             counters: AllCounters::default(),
-            transient: Transient::default(),
+            transient,
             tasks: Tasks::default(),
             workshop: Arc::default(),
             pages: Arc::new(Semaphore::new(by_query::PAGES)),

@@ -1,6 +1,6 @@
 //! Scripts as they are written down.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -30,5 +30,37 @@ impl StoredScripts {
             Problem::new(404, "resource_not_found_exception", reason)
         };
         self.scripts.get(id).ok_or_else(missing)
+    }
+}
+
+/// Which scripts scripted metrics may have.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum MetricScripts {
+    /// Nobody has found out, so there may be none.
+    #[default]
+    Unknown,
+    All,
+    /// Those with one of these sources or, if they are stored, names.
+    Only {
+        inline: BTreeSet<String>,
+        stored: BTreeSet<String>,
+    },
+}
+
+impl MetricScripts {
+    pub fn allows_inline(&self, source: &str) -> bool {
+        match self {
+            MetricScripts::Unknown => false,
+            MetricScripts::All => true,
+            MetricScripts::Only { inline, .. } => inline.contains(source),
+        }
+    }
+
+    pub fn allows_stored(&self, id: &str) -> bool {
+        match self {
+            MetricScripts::Unknown => false,
+            MetricScripts::All => true,
+            MetricScripts::Only { stored, .. } => stored.contains(id),
+        }
     }
 }
