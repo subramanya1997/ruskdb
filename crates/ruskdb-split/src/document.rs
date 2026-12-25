@@ -582,13 +582,11 @@ impl DocMapper {
             if keyed.len() > MAX_WORD {
                 return refuse(too_long(&with_keys.name, &keyed));
             }
-            if draft.repeats(with_keys.field, &keyed, draft.counts[number]) {
-                return Ok(());
+            for (field, word) in [(field.field, &word[..]), (with_keys.field, &keyed)] {
+                if !draft.repeats(field, word, draft.counts[number]) {
+                    draft.doc.add_text(field, word);
+                }
             }
-            if !draft.repeats(field.field, &word, draft.counts[number]) {
-                draft.doc.add_text(field.field, &word);
-            }
-            draft.doc.add_text(with_keys.field, &keyed);
             draft.counts[number] += 1;
             draft.keyed_bytes += keyed.len();
             if draft.keyed_bytes > MOST_WITH_KEYS {
@@ -768,14 +766,10 @@ impl DocMapper {
                 let why = too_long(&mapped.name, word);
                 return Err(unreadable(&mapped.name, mapped.kind, draft.id, value, why));
             }
-            if self.tree.exact
-                && mapped.field_type == FieldType::Keyword
-                && !mapped.kept
-                && draft.repeats(field, word, draft.counts[number])
-            {
-                return Ok(());
+            let is_word = self.tree.exact && mapped.field_type == FieldType::Keyword;
+            if !(is_word && draft.repeats(field, word, draft.counts[number])) {
+                draft.doc.add_text(field, word);
             }
-            draft.doc.add_text(field, word);
             draft.counts[number] += 1;
             return Ok(());
         }
