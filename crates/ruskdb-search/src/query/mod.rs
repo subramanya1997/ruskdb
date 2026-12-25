@@ -49,6 +49,7 @@ use self::options::{Options, illegal, not_yet, token, unfit, unreadable};
 use self::pattern::boosted;
 use self::positions::{PositionalQuery, Shape};
 use crate::scripts::Fields;
+use crate::together::Together;
 
 /// Clauses in all of a query, and words a pattern may stand for where each
 /// is looked up on its own. Elasticsearch's limit depends on its memory.
@@ -514,6 +515,23 @@ impl QueryBuilder {
     /// on `timestamp_field`, derived from `range` clauses that every hit
     /// must satisfy. Used to skip splits without opening them.
     /// Conservative: when in doubt it returns an unbounded side.
+    /// Whether scores may depend on how common words are. It says so unless
+    /// it is sure.
+    pub(crate) fn weighs_words(&self, dsl: &Value) -> bool {
+        let Ok((kind, body)) = single_entry(dsl, "query") else { return true };
+        let any = |clauses: &str| match body.get(clauses) {
+            None | Some(Value::Null) => false,
+            Some(Value::Array(all)) => all.iter().any(|clause| self.weighs_words(clause)),
+            Some(one) => self.weighs_words(one),
+        };
+        match kind {
+            _ if self.is_old() => true,
+            "match_all" | "match_none" | "constant_score" | "range" | "exists" | "ids" | "terms" => false,
+            "bool" => any("must") || any("should"),
+            _ => true,
+        }
+    }
+
     pub fn time_bounds(&self, dsl: &Value, timestamp_field: &str, now: i128) -> (Option<i64>, Option<i64>) {
         let Ok((kind, body)) = single_entry(dsl, "query") else {
             return (None, None);
@@ -635,6 +653,8 @@ pub(crate) struct Occasion {
     pub scripts: Arc<StoredScripts>,
     /// What is told if something goes wrong when the query runs.
     pub mishap: Mishap,
+    /// The splits it is run on.
+    pub together: Arc<Together>,
 }
 
 impl Occasion {
@@ -653,6 +673,13 @@ struct Building<'a> {
     clauses: Cell<usize>,
     depth: Cell<usize>,
     named: RefCell<Vec<(String, Box<dyn Query>)>>,
+}
+
+impl Building<'_> {
+    /// Those the query is run on.
+    fn splits(&self) -> &Arc<Together> {
+        &self.occasion.together
+    }
 }
 
 /// Fields every document has in Elasticsearch and that are not kept in a
@@ -806,10 +833,17 @@ impl Building<'_> {
     }
 }
 
+/// Whether a query is about where words stand.
+pub(crate) fn is_positional(query: &dyn Query) -> bool {
+    query.is::<PositionalQuery<phrases::Phrase>>()
+        || query.is::<PositionalQuery<intervals::Intervals>>()
+        || query.is::<PositionalQuery<shingles::ShingledWord>>()
+}
+
 /// What a query on where words stand asks for, as Lucene writes it.
 pub(crate) fn positions_text(query: &dyn Query, schema: &Schema) -> Option<String> {
     fn text<S: Shape>(query: &dyn Query, schema: &Schema) -> Option<String> {
-        query.downcast_ref::<PositionalQuery<S>>().map(|query| query.0.text(schema))
+        query.downcast_ref::<PositionalQuery<S>>().map(|query| query.shape().text(schema))
     }
     text::<phrases::Phrase>(query, schema)
         .or_else(|| text::<intervals::Intervals>(query, schema))

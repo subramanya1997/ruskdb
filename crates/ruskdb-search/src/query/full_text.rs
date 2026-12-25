@@ -33,6 +33,7 @@ use crate::fuzzy::{Reach, ScoredFuzzyQuery};
 use crate::limits::{fields_named, parse_query_string};
 use crate::phrase::PrunedPhraseQuery;
 use crate::term::CachedTermQuery;
+use crate::together::Together;
 
 /// How much two typed words standing side by side in a document add to
 /// its score, as a share of the phrase's own score.
@@ -71,7 +72,12 @@ fn shingles_beside_words(expansion: Option<Expansion>) -> Option<Sizes> {
 const LONGEST_SHINGLE: usize = 16;
 
 /// The word of the first step with the shingles that begin with it, if any.
-fn shingled_word(field: Field, steps: &[Vec<Piece>], sizes: Sizes) -> Option<Box<dyn Query>> {
+fn shingled_word(
+    field: Field,
+    steps: &[Vec<Piece>],
+    sizes: Sizes,
+    splits: &Arc<Together>,
+) -> Option<Box<dyn Query>> {
     let mut words: Vec<Term> = Vec::new();
     let mut expected = None;
     for step in steps.iter().take(sizes.max.min(LONGEST_SHINGLE)) {
@@ -87,12 +93,19 @@ fn shingled_word(field: Field, steps: &[Vec<Piece>], sizes: Sizes) -> Option<Box
         return None;
     }
     let next = words.split_off(1);
-    Some(Box::new(PositionalQuery(ShingledWord { word: words.remove(0), next, min: sizes.min })))
+    let word = ShingledWord { word: words.remove(0), next, min: sizes.min };
+    Some(PositionalQuery::boxed(word, splits))
 }
 
 /// Words in these places and the shingles of all that are neighbours, if
 /// there are any.
-fn shingled_phrase(field: Field, words: &Way, sizes: Sizes, slop: u32) -> Option<Box<dyn Query>> {
+fn shingled_phrase(
+    field: Field,
+    words: &Way,
+    sizes: Sizes,
+    slop: u32,
+    splits: &Arc<Together>,
+) -> Option<Box<dyn Query>> {
     let term = |(at, words): &(usize, Wanted)| match words {
         Wanted::These(terms) if terms.len() == 1 => Some((*at, terms[0].clone())),
         _ => None,
@@ -106,7 +119,7 @@ fn shingled_phrase(field: Field, words: &Way, sizes: Sizes, slop: u32) -> Option
     let times = if slop == 0 { 1 + sizes.within(runs[0]) as u32 } else { 1 };
     let place = |(at, words): &(usize, Wanted)| Place { offset: *at as u32, words: words.clone() };
     let phrase = Phrase { field, places: words.iter().map(place).collect(), slop, times };
-    Some(ShingledPhrase::boxed(terms, sizes, Box::new(PositionalQuery(phrase))))
+    Some(ShingledPhrase::boxed(terms, sizes, PositionalQuery::boxed(phrase, splits), splits))
 }
 
 /// How the words of a text are looked for.
@@ -155,8 +168,9 @@ impl<'a> Matching<'a> {
         })
     }
 
-    pub fn near(&self, term: Term, edits: u8) -> Box<dyn Query> {
-        let near = Box::new(ScoredFuzzyQuery::new(term, Reach { edits, ..self.reach }));
+    pub fn near(&self, term: Term, edits: u8, splits: &Arc<Together>) -> Box<dyn Query> {
+        let reach = Reach { edits, ..self.reach };
+        let near = Box::new(ScoredFuzzyQuery::new(term, reach, splits));
         if self.flat { ConstantQuery::boxed(near, 1.0) } else { near }
     }
 }
@@ -264,7 +278,7 @@ impl Building<'_> {
                 FieldType::Keyword if edits > 0 => {
                     self.whole_words(name, "fuzzy")?;
                     let text = self.index.keyword(name, text);
-                    Ok(matching.near(Term::from_field_text(field, &text), edits))
+                    Ok(matching.near(Term::from_field_text(field, &text), edits, self.splits()))
                 }
                 FieldType::Keyword => self.exact(name, value),
                 _ if matching.fuzziness != Fuzziness::Exact && !self.index.is_old() => {
@@ -362,7 +376,9 @@ impl Building<'_> {
                     let sizes = (min.max(typed_min), max.min(typed_max));
                     match self.index.is_old() {
                         true => side_by_side(&steps, field, sizes, as_phrase),
-                        false => side_by_side(&steps, field, sizes, ShingledPhrase::single),
+                        false => side_by_side(&steps, field, sizes, |words| {
+                            ShingledPhrase::single(words, self.splits())
+                        }),
                     }
                 }
                 _ => Vec::new(),
@@ -372,7 +388,7 @@ impl Building<'_> {
             }
             let query = Box::new(BooleanQuery::new(wanted.into_iter().map(|q| (occur, q)).collect()));
             return Ok(match shingles_beside_words(index_expansion).filter(|_| !self.index.is_old()) {
-                Some(sizes) => ShingledQuery::boxed(field, sizes, query),
+                Some(sizes) => ShingledQuery::boxed(field, sizes, query, self.splits()),
                 None => query,
             });
         }
@@ -383,6 +399,7 @@ impl Building<'_> {
         let finder = Finder {
             field,
             matching,
+            splits: self.splits(),
             indexed: index_expansion,
             searched: search_expansion,
             alone: steps.len() == 1 && self.index.is_old(),
@@ -393,7 +410,7 @@ impl Building<'_> {
         } else {
             let steps = written_out(steps.clone());
             let last = steps.len().saturating_sub(1);
-            let shingled = |n: usize| shingled_word(field, &steps[n..], shared?);
+            let shingled = |n: usize| shingled_word(field, &steps[n..], shared?, self.splits());
             let shingled: Vec<_> = (0..steps.len()).map(shingled).collect();
             let each = steps.into_iter().enumerate().zip(shingled);
             each.map(|((n, step), shingled)| {
@@ -411,7 +428,7 @@ impl Building<'_> {
         let nothing = clauses.is_empty();
         let query = self.together(clauses, matching)?;
         let query = match sizes {
-            Some(sizes) => ShingledQuery::boxed(field, sizes, query),
+            Some(sizes) => ShingledQuery::boxed(field, sizes, query, self.splits()),
             None => query,
         };
         // Indexed as words and phrases, and searched the same way: typed
@@ -530,7 +547,7 @@ impl Building<'_> {
         let index_expansion = self.index.mapper.index_expansion(name);
         let sizes = shingles_beside_words(index_expansion).filter(|_| !self.index.is_old());
         let long = |query| match sizes {
-            Some(sizes) => ShingledQuery::boxed(field, sizes, query),
+            Some(sizes) => ShingledQuery::boxed(field, sizes, query, self.splits()),
             None => query,
         };
         if plain {
@@ -541,7 +558,9 @@ impl Building<'_> {
                 None => self.index.mapper.search_expansion(name),
             };
             let shared = sizes.zip(shingles_beside_words(expansion)).map(|(a, b)| a.shared(b));
-            if let Some(phrase) = shared.and_then(|sizes| shingled_phrase(field, &words, sizes, slop)) {
+            if let Some(phrase) =
+                shared.and_then(|sizes| shingled_phrase(field, &words, sizes, slop, self.splits()))
+            {
                 return Ok(long(phrase));
             }
             return Ok(long(self.placed(field, words, slop)));
@@ -580,7 +599,9 @@ impl Building<'_> {
                     Some(only) => CachedTermQuery::boxed(only, IndexRecordOption::WithFreqs),
                     None => Box::new(EmptyQuery),
                 },
-                Wanted::Like { matcher, most, .. } => PatternQuery::boxed(field, matcher, Rewrite::Top(most)),
+                Wanted::Like { matcher, most, .. } => {
+                    PatternQuery::boxed(field, matcher, Rewrite::Top(most), self.splits())
+                }
                 _ => unreachable!("no other words are typed"),
             };
         }
@@ -594,12 +615,8 @@ impl Building<'_> {
             return Box::new(PrunedPhraseQuery::new(terms));
         }
         let place = |(at, words)| Place { offset: at as u32, words };
-        Box::new(PositionalQuery(Phrase {
-            field,
-            places: words.into_iter().map(place).collect(),
-            slop,
-            times: 1,
-        }))
+        let places = words.into_iter().map(place).collect();
+        PositionalQuery::boxed(Phrase { field, places, slop, times: 1 }, self.splits())
     }
 
     /// What was typed, step by step, with all the ways to write each. The

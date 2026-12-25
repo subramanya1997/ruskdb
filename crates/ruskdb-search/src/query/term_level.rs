@@ -670,22 +670,20 @@ impl Building<'_> {
             self.whole_words(name, "fuzzy")?;
             let text = self.as_indexed(name, scalar_text(value)?)?;
             let reach = Reach { same, expansions, swaps, ..Reach::edits(fuzziness.edits(&text)) };
-            let near = ScoredFuzzyQuery::new(Term::from_field_text(field, &text), reach);
+            let near =
+                |reach| ScoredFuzzyQuery::new(Term::from_field_text(field, &text), reach, self.splits());
             Ok(match rewrite {
                 Some(Rewrite::Constant | Rewrite::ConstantFew | Rewrite::TopConstant(_)) => {
-                    ConstantQuery::boxed(Box::new(near), 1.0)
+                    ConstantQuery::boxed(Box::new(near(reach)), 1.0)
                 }
                 Some(Rewrite::Top(_) | Rewrite::Scored) => {
                     return Err(super::not_yet("[fuzzy] with a [rewrite] that scores every word on its own"));
                 }
                 Some(Rewrite::TopBlended(most)) => {
                     let expansions = expansions.min(most);
-                    Box::new(ScoredFuzzyQuery::new(
-                        Term::from_field_text(field, &text),
-                        Reach { expansions, ..reach },
-                    ))
+                    Box::new(near(Reach { expansions, ..reach }))
                 }
-                None => self.index.scored(name, Box::new(near)),
+                None => self.index.scored(name, Box::new(near(reach))),
             })
         })?;
         self.finish(&options, query)

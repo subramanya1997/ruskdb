@@ -5,7 +5,7 @@ use std::sync::Arc;
 use ruskdb_common::Result;
 use tantivy::query::{AutomatonWeight, BooleanQuery, BoostQuery, EmptyQuery, EnableScoring, Query, Weight};
 use tantivy::schema::{Field, IndexRecordOption};
-use tantivy::{Searcher, TantivyError, Term};
+use tantivy::{Searcher, SegmentReader, TantivyError, Term};
 
 use super::MAX_CLAUSES;
 use super::automaton::Matcher;
@@ -14,6 +14,7 @@ use super::options::failed_to_create;
 use super::scripts::ScriptScoreQuery;
 use crate::fuzzy::Blended;
 use crate::term::CachedTermQuery;
+use crate::together::{Choice, Segments, Together};
 
 /// The `rewrite` option: what the words found contribute to the score.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,12 +66,26 @@ pub(crate) struct PatternQuery {
     field: Field,
     matcher: Arc<Matcher>,
     rewrite: Rewrite,
+    /// The words that count, with the documents that hold them.
+    chosen: Choice<Vec<(Term, u64)>>,
 }
 
 impl PatternQuery {
-    pub fn boxed(field: Field, matcher: impl Into<Arc<Matcher>>, rewrite: Rewrite) -> Box<dyn Query> {
-        let query = Box::new(Self { field, matcher: matcher.into(), rewrite });
-        if rewrite == Rewrite::Constant { ConstantQuery::boxed(query, 1.0) } else { query }
+    pub fn boxed(
+        field: Field,
+        matcher: impl Into<Arc<Matcher>>,
+        rewrite: Rewrite,
+        splits: &Arc<Together>,
+    ) -> Box<dyn Query> {
+        let matcher = matcher.into();
+        match rewrite {
+            // All words do.
+            Rewrite::Constant => ConstantQuery::boxed(
+                Box::new(Self { field, matcher, rewrite, chosen: Choice::default() }),
+                1.0,
+            ),
+            _ => Box::new(Self { field, matcher, rewrite, chosen: splits.choice() }),
+        }
     }
 
     pub fn field(&self) -> Field {
@@ -83,28 +98,32 @@ impl PatternQuery {
     }
 
     fn some(&self, searcher: &Searcher) -> tantivy::Result<Box<dyn Query>> {
-        let words = words(searcher, self.field, &self.matcher, self.rewrite.limit() + 1)?;
-        combined(words, self.rewrite)
+        let limit = self.rewrite.limit() + 1;
+        let words = self.chosen.of(searcher, |segments| words(segments, self.field, &self.matcher, limit))?;
+        combined(&words, self.rewrite)
     }
 }
 
 /// The words of a field that match, in order and with the documents that
 /// hold them, no more than `limit`.
 pub(crate) fn words(
-    searcher: &Searcher,
+    segments: &Segments<'_>,
     field: Field,
     matcher: &Matcher,
     limit: usize,
 ) -> tantivy::Result<Vec<(Term, u64)>> {
     let mut found: std::collections::BTreeMap<Vec<u8>, u64> = Default::default();
-    for segment in searcher.segment_readers() {
+    let first_of = |segment: &SegmentReader| {
         let inverted = segment.inverted_index(field)?;
         let mut stream = inverted.terms().search(matcher).into_stream()?;
-        let mut taken = 0;
-        while taken < limit && stream.advance() {
-            *found.entry(stream.key().to_vec()).or_default() += u64::from(stream.value().doc_freq);
-            taken += 1;
+        let mut first = Vec::new();
+        while first.len() < limit && stream.advance() {
+            first.push((stream.key().to_vec(), u64::from(stream.value().doc_freq)));
         }
+        Ok(first)
+    };
+    for (word, held) in segments.each(first_of)?.into_iter().flatten() {
+        *found.entry(word).or_default() += held;
     }
     let term = |(word, held): (Vec<u8>, u64)| {
         Some((Term::from_field_text(field, std::str::from_utf8(&word).ok()?), held))
@@ -113,15 +132,13 @@ pub(crate) fn words(
 }
 
 /// One query for all of some words.
-fn combined(mut words: Vec<(Term, u64)>, rewrite: Rewrite) -> tantivy::Result<Box<dyn Query>> {
-    if words.len() > rewrite.limit() {
-        if matches!(rewrite, Rewrite::ConstantFew | Rewrite::Scored) {
-            return Err(TantivyError::InvalidArgument(format!("maxClauseCount is set to {MAX_CLAUSES}")));
-        }
-        words.truncate(rewrite.limit());
+fn combined(words: &[(Term, u64)], rewrite: Rewrite) -> tantivy::Result<Box<dyn Query>> {
+    if words.len() > rewrite.limit() && matches!(rewrite, Rewrite::ConstantFew | Rewrite::Scored) {
+        return Err(TantivyError::InvalidArgument(format!("maxClauseCount is set to {MAX_CLAUSES}")));
     }
+    let words = &words[..words.len().min(rewrite.limit())];
     let most_common = words.iter().map(|(_, held)| *held).max().unwrap_or(0);
-    let each = words.into_iter().map(|(term, _)| {
+    let each = words.iter().map(|(term, _)| {
         let word = CachedTermQuery::boxed(term.clone(), IndexRecordOption::WithFreqs);
         match rewrite {
             Rewrite::TopConstant(_) => ConstantQuery::boxed(word, 1.0),

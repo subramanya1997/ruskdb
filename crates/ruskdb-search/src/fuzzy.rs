@@ -23,6 +23,8 @@ use tantivy::query::{
 use tantivy::schema::{Field, IndexRecordOption};
 use tantivy::{Searcher, SegmentReader, TantivyError, Term};
 
+use crate::together::{Choice, Segments, Together};
+
 /// At most this many indexed words stand in for one typed word, closest
 /// first and then most common first. Elasticsearch's default is the same.
 pub(crate) const MAX_EXPANSIONS: usize = 50;
@@ -73,30 +75,18 @@ pub(crate) struct Word {
 static SEGMENT_WORDS: LazyLock<moka::sync::Cache<SegmentWord, Arc<Words>>> =
     LazyLock::new(|| moka::sync::Cache::builder().max_capacity(100_000).build());
 
+/// Words with their number of edits, and the number of documents that hold
+/// the most common of them.
+pub(crate) type Expansions = (Vec<(Term, usize)>, u64);
+
+/// The indexed words that stand in for a typed one.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) struct ScoredFuzzyQuery {
-    term: Term,
-    reach: Reach,
+pub(crate) struct Near {
+    pub term: Term,
+    pub reach: Reach,
 }
 
-impl ScoredFuzzyQuery {
-    pub(crate) fn new(term: Term, reach: Reach) -> Self {
-        Self { term, reach }
-    }
-
-    pub(crate) fn term(&self) -> &Term {
-        &self.term
-    }
-
-    pub(crate) fn is_prefix(&self) -> bool {
-        self.reach.prefix
-    }
-
-    /// Words that start with `term`, scored like the words they are.
-    pub(crate) fn prefix(term: Term) -> Self {
-        Self { term, reach: Reach { prefix: true, ..Reach::edits(0) } }
-    }
-
+impl Near {
     fn flat(&self) -> FuzzyTermQuery {
         match self.reach.prefix {
             true => FuzzyTermQuery::new_prefix(self.term.clone(), 0, true),
@@ -155,25 +145,28 @@ impl ScoredFuzzyQuery {
         Ok(words)
     }
 
-    /// The indexed words within reach, with how many edits away each is,
-    /// and the number of documents holding the most common of them.
-    pub(crate) fn expansions(&self, searcher: &Searcher) -> tantivy::Result<(Vec<(Term, usize)>, u64)> {
+    /// Those of all segments together.
+    pub(crate) fn expansions(&self, segments: &Segments<'_>) -> tantivy::Result<Expansions> {
         let field = self.term.field();
         let typed = self.term.value().as_str().unwrap_or_default().to_string();
+        // Segments never change, so what a word expands to in one is worked
+        // out once and remembered.
+        let key = |segment: &SegmentReader| (segment.segment_id(), field, typed.clone(), self.reach);
+        let known: Option<Vec<_>> = segments.iter().map(|segment| SEGMENT_WORDS.get(&key(segment))).collect();
+        let by_segment = match known {
+            Some(known) => known,
+            None => segments.each(|segment| {
+                if let Some(words) = SEGMENT_WORDS.get(&key(segment)) {
+                    return Ok(words);
+                }
+                let words = Arc::new(self.closest(segment, &typed)?);
+                SEGMENT_WORDS.insert(key(segment), words.clone());
+                Ok(words)
+            })?,
+        };
         // Word to (edits, documents holding it).
         let mut found: HashMap<String, (usize, u64)> = HashMap::new();
-        for segment in searcher.segment_readers() {
-            // Segments never change, so what a word expands to in one is
-            // worked out once and remembered.
-            let key = (segment.segment_id(), field, typed.clone(), self.reach);
-            let words = match SEGMENT_WORDS.get(&key) {
-                Some(words) => words,
-                None => {
-                    let words = Arc::new(self.closest(segment, &typed)?);
-                    SEGMENT_WORDS.insert(key, words.clone());
-                    words
-                }
-            };
+        for words in by_segment {
             for word in words.iter() {
                 match found.get_mut(&word.text) {
                     Some(entry) => entry.1 += word.doc_freq,
@@ -192,6 +185,36 @@ impl ScoredFuzzyQuery {
     }
 }
 
+/// Documents with one of the words near a typed one.
+#[derive(Debug, Clone)]
+pub(crate) struct ScoredFuzzyQuery {
+    near: Near,
+    chosen: Choice<Expansions>,
+}
+
+impl ScoredFuzzyQuery {
+    pub(crate) fn new(term: Term, reach: Reach, splits: &Arc<Together>) -> Self {
+        Self { near: Near { term, reach }, chosen: splits.choice() }
+    }
+
+    /// Words that start with `term`, scored like the words they are.
+    pub(crate) fn prefix(term: Term, splits: &Arc<Together>) -> Self {
+        Self::new(term, Reach { prefix: true, ..Reach::edits(0) }, splits)
+    }
+
+    pub(crate) fn term(&self) -> &Term {
+        &self.near.term
+    }
+
+    pub(crate) fn is_prefix(&self) -> bool {
+        self.near.reach.prefix
+    }
+
+    fn expansions(&self, searcher: &Searcher) -> tantivy::Result<Arc<Expansions>> {
+        self.chosen.of(searcher, |segments| self.near.expansions(segments))
+    }
+}
+
 impl Query for ScoredFuzzyQuery {
     fn weight(&self, enable_scoring: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
         let (searcher, statistics) = match enable_scoring {
@@ -200,53 +223,55 @@ impl Query for ScoredFuzzyQuery {
             // same documents as ranking does: the same expansions, which
             // are remembered, where walking the dictionary again is not.
             EnableScoring::Disabled { searcher_opt: Some(searcher), .. } => {
-                let (expansions, _) = self.expansions(searcher)?;
-                if self.reach.prefix && expansions.len() == MAX_EXPANSIONS {
+                let (expansions, _) = &*self.expansions(searcher)?;
+                if self.near.reach.prefix && expansions.len() == MAX_EXPANSIONS {
                     // Ranking also matches the words beyond these.
-                    return self.flat().weight(enable_scoring);
+                    return self.near.flat().weight(enable_scoring);
                 }
                 let any: Vec<Box<dyn Query>> = expansions
-                    .into_iter()
-                    .map(|(term, _)| crate::term::CachedTermQuery::boxed(term, IndexRecordOption::Basic))
+                    .iter()
+                    .map(|(term, _)| {
+                        crate::term::CachedTermQuery::boxed(term.clone(), IndexRecordOption::Basic)
+                    })
                     .collect();
                 return match any.len() {
                     0 => EmptyQuery.weight(enable_scoring),
                     _ => BooleanQuery::union(any).weight(enable_scoring),
                 };
             }
-            EnableScoring::Disabled { .. } if self.reach.is_plain() => {
-                return self.flat().weight(enable_scoring);
+            EnableScoring::Disabled { .. } if self.near.reach.is_plain() => {
+                return self.near.flat().weight(enable_scoring);
             }
             EnableScoring::Disabled { .. } => {
                 return Err(TantivyError::InvalidArgument("the words near a word need a searcher".into()));
             }
         };
-        let length = self.term.value().as_str().unwrap_or_default().chars().count().max(1);
+        let length = self.near.term.value().as_str().unwrap_or_default().chars().count().max(1);
         // Older indexes keep the scores they have always given.
         let old = searcher.schema().get_field("_field_names").is_err();
-        let (expansions, doc_freq) = self.expansions(searcher)?;
-        let blended = SameFrequency { inner: statistics, field: self.term.field(), doc_freq };
+        let (expansions, doc_freq) = &*self.expansions(searcher)?;
+        let blended = SameFrequency { inner: statistics, field: self.near.term.field(), doc_freq: *doc_freq };
         let enable_scoring = EnableScoring::Enabled { searcher, statistics_provider: &blended };
         let expanded: Vec<Box<dyn Query>> = expansions
-            .into_iter()
+            .iter()
             .map(|(term, edits)| {
                 let found = term.value().as_str().unwrap_or_default().chars().count().max(1);
                 let shorter = if old { length } else { length.min(found) };
-                let exact = crate::term::CachedTermQuery::always(term, IndexRecordOption::WithFreqs);
+                let exact = crate::term::CachedTermQuery::always(term.clone(), IndexRecordOption::WithFreqs);
                 match edits {
                     0 => exact,
                     // As Elasticsearch weights them: a share lost per edit.
                     _ => {
-                        let share = (1.0 - edits as f32 / shorter as f32).max(0.0);
+                        let share = (1.0 - *edits as f32 / shorter as f32).max(0.0);
                         Box::new(BoostQuery::new(exact, share)) as Box<dyn Query>
                     }
                 }
             })
             .collect();
-        if self.reach.prefix && expanded.len() == MAX_EXPANSIONS {
+        if self.near.reach.prefix && expanded.len() == MAX_EXPANSIONS {
             // More words start this way than are scored one by one; the
             // rest still match, below any of those.
-            let rest = BoostQuery::new(Box::new(self.flat()), REST_OF_PREFIX_SCORE);
+            let rest = BoostQuery::new(Box::new(self.near.flat()), REST_OF_PREFIX_SCORE);
             let scored = DisjunctionMaxQuery::new(expanded).weight(enable_scoring)?;
             let rest = rest.weight(enable_scoring)?;
             return Ok(Box::new(BooleanWeight::with_minimum_number_should_match(
@@ -263,7 +288,7 @@ impl Query for ScoredFuzzyQuery {
     }
 
     fn query_terms<'a>(&'a self, visitor: &mut dyn FnMut(&'a Term, bool)) {
-        visitor(&self.term, false);
+        visitor(&self.near.term, false);
     }
 }
 

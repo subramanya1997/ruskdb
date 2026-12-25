@@ -2,6 +2,7 @@
 
 mod capabilities;
 mod contexts;
+mod everywhere;
 mod failures;
 mod finish;
 mod gather;
@@ -29,6 +30,7 @@ use tantivy::schema::Schema;
 use tantivy::{Executor, Index, ReloadPolicy, Searcher};
 use tokio::sync::OnceCell;
 
+use self::everywhere::Everywhere;
 use crate::aggs;
 use crate::leaf::SplitStats;
 use crate::query::{QueryBuilder, changes_with_time};
@@ -258,11 +260,13 @@ struct Moment<'a> {
     now: i128,
     /// What the last hit of the page before was ranked by.
     after: Option<&'a [SortValue]>,
+    /// The splits of all indexes, where scores go by them together.
+    everywhere: Option<&'a Everywhere<'a>>,
 }
 
 impl Moment<'_> {
     fn begin() -> Self {
-        Self { started: Instant::now(), now: crate::query::now(), after: None }
+        Self { started: Instant::now(), now: crate::query::now(), after: None, everywhere: None }
     }
 }
 

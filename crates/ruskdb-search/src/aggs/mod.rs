@@ -191,6 +191,10 @@ impl Request {
 }
 
 impl Bound {
+    pub fn needs_scores(&self) -> bool {
+        tree::any_needs_scores(&self.aggs)
+    }
+
     /// Has every aggregation measured from here on.
     pub fn measure(&mut self) {
         self.meters = Some(Meters::new(self.request.count));
