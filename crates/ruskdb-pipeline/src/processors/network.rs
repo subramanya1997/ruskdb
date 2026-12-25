@@ -1,6 +1,7 @@
 //! `network_direction` and `registered_domain`: what addresses and names of
 //! hosts tell about a connection.
 
+use std::borrow::Cow;
 use std::net::IpAddr;
 
 use psl::{Psl, Type};
@@ -57,19 +58,16 @@ pub fn network_direction(options: &mut Options, _: &mut Making) -> Made {
 }
 
 impl Direction {
-    fn networks(&self, document: &Document) -> Result<Option<Vec<String>>> {
+    fn networks<'a>(&self, document: &'a Document) -> Result<Option<Cow<'a, [Value]>>> {
         let field = match &self.networks {
             Networks::Given(texts) => {
-                return texts.iter().map(|text| text.render(document)).collect::<Result<_>>().map(Some);
+                let texts = texts.iter().map(|text| text.render(document).map(Value::Str));
+                return texts.collect::<Result<Vec<_>>>().map(|texts| Some(texts.into()));
             }
             Networks::Field(field) => field,
         };
-        let text = |item: &Value| match item {
-            Value::Str(text) => Ok(text.clone()),
-            other => Err(class_cast(other.class(), "java.lang.String")),
-        };
         match document.get(field) {
-            Ok(Value::List(items)) => items.iter().map(text).collect::<Result<_>>().map(Some),
+            Ok(Value::List(items)) => Ok(Some(items.as_slice().into())),
             Ok(Value::Null) => Ok(None),
             Ok(other) => Err(not_castable(field, other, "java.util.ArrayList")),
             Err(_) if self.ignore_missing => Ok(None),
@@ -77,6 +75,8 @@ impl Direction {
         }
     }
 
+    /// Looks at no more than it takes: a document without one of the
+    /// addresses may have anything in place of the others.
     fn between(&self, document: &Document) -> Result<Option<&'static str>> {
         let Some(networks) = self.networks(document)? else { return Ok(None) };
         let ip = |path: &Path| match document.get(path) {
@@ -86,7 +86,8 @@ impl Direction {
             Err(_) if self.ignore_missing => Ok(None),
             Err(why) => Err(why),
         };
-        let (Some(source), Some(target)) = (ip(&self.source)?, ip(&self.target)?) else { return Ok(None) };
+        let Some(source) = ip(&self.source)? else { return Ok(None) };
+        let Some(target) = ip(&self.target)? else { return Ok(None) };
         Ok(Some(match (is_internal(source, &networks)?, is_internal(target, &networks)?) {
             (true, true) => "internal",
             (true, false) => "outbound",
@@ -107,9 +108,16 @@ impl Processor for Direction {
     }
 }
 
-fn is_internal(address: &str, networks: &[String]) -> Result<bool> {
-    let address = read_ip(address)?.to_canonical();
+fn is_internal(address: &str, networks: &[Value]) -> Result<bool> {
+    let mut read = None;
     for network in networks {
+        let Value::Str(network) = network else {
+            return Err(class_cast(network.class(), "java.lang.String"));
+        };
+        let address = match read {
+            Some(address) => address,
+            None => *read.insert(read_ip(address)?.to_canonical()),
+        };
         if is_in(address, network)? {
             return Ok(true);
         }
@@ -328,13 +336,13 @@ mod tests {
             ("fe80::/10", "fe80::1"),
             ("8.8.8.8", "8.8.8.8"),
         ] {
-            let found = addresses.iter().filter(|ip| is_internal(ip, &[network.to_string()]).unwrap());
+            let found = addresses.iter().filter(|ip| is_internal(ip, &[network.into()]).unwrap());
             assert_eq!(found.copied().collect::<Vec<_>>().join(" "), inside, "{network}");
         }
         for broken in
             ["nope", "", "10.0.0.0/33", "10.0.0.0/", "10.0.0.0/8/9", "::1/129", "::ffff:10.0.0.0/104"]
         {
-            assert!(is_internal("10.0.0.1", &[broken.to_string()]).is_err(), "{broken}");
+            assert!(is_internal("10.0.0.1", &[broken.into()]).is_err(), "{broken}");
         }
     }
 }

@@ -381,7 +381,7 @@ impl Node {
     pub(crate) async fn write_counted(
         &self,
         index: &str,
-        docs: Vec<DocInput>,
+        docs: Arc<Vec<DocInput>>,
         terms: Terms<'_>,
     ) -> Result<Vec<ItemResult>> {
         let doing = self.doing(index, Some(Count::IndexingNow));

@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use ruskdb_common::{Error, Problem, Result};
+use ruskdb_common::{Error, Problem, Result, Routing};
 use ruskdb_ingest::{DocInput, ItemResult, Outcome, Terms, Together, conflict};
 use ruskdb_metastore::names::Destination;
 use ruskdb_search::Hit;
@@ -14,7 +14,7 @@ use super::response::{Failure, Tally};
 use super::run::{LARGE, Run};
 use crate::api::{describe, replicas};
 use crate::pipelines::{Arrived, End, Sent};
-use crate::streams::admit;
+use crate::streams::{admit, may_be_logs};
 
 /// Documents that go through pipelines together. They have a limited time for
 /// that, however many more there are.
@@ -83,6 +83,15 @@ impl Run {
         }
         let mut sent = Vec::new();
         for (name, docs) in changes.docs {
+            let is_new = matches!(request.kind, Kind::Copy(_)) && may_be_logs(&name);
+            if let (true, Some(first)) = (is_new, docs.first())
+                && let Err(error) =
+                    self.node.log_streams().await?.check(&name, first, std::iter::empty(), None)
+            {
+                let ids = docs.into_iter().map(|doc| doc.id);
+                written.fail_all(&name, ids, &error, request.options.proceed);
+                continue;
+            }
             match self.node.own_pipelines(&name).await {
                 Ok(own) => sent.extend(docs.into_iter().map(|input| {
                     let plan = own.plan(request.pipeline.as_deref(), &input);
@@ -101,17 +110,48 @@ impl Run {
                 *self.operation.cancelled.lock() = Some(why);
                 return Err(Problem::bad("task_cancelled_exception", why).into());
             }
-            let some = sent.by_ref().take(IN_PIPELINES).collect();
-            for Arrived { name, input, end, .. } in self.node.through_pipelines(some).await? {
+            let some: Vec<Sent> = sent.by_ref().take(IN_PIPELINES).collect();
+            let found_by: Vec<Option<String>> = match request.kind {
+                Kind::Update => some.iter().map(|sent| sent.input.routing.clone()).collect(),
+                _ => vec![None; some.len()],
+            };
+            for (found_by, arrived) in found_by.into_iter().zip(self.node.through_pipelines(some).await?) {
+                let Arrived { name, input, end, .. } = arrived;
                 match end {
+                    End::Write if self.leads_elsewhere(&name, &input, found_by.as_deref()).await? => {
+                        let id = input.id.unwrap_or_default();
+                        let why = "its pipelines route it to where there is no such document";
+                        let conflict = conflict(&name, "_na_", &id, why);
+                        written.fail_all(&name, [Some(id)], &conflict, request.options.proceed);
+                    }
                     End::Write => docs.entry(name).or_default().push(input),
                     // Done with, and one of those that were asked for.
                     End::Drop => written.tally.updated += 1,
-                    End::Fail(error) => written.fail_all(&name, [input.id], &error, request.options.proceed),
+                    End::Fail(failure) => {
+                        written.fail_all(&name, [input.id], &failure.error, request.options.proceed);
+                    }
                 }
             }
         }
         Ok(Changes { docs, noops: 0 })
+    }
+
+    /// Whether a document that is to be updated could not be found any more by
+    /// what led to it, as pipelines have given it another routing value.
+    async fn leads_elsewhere(&self, index: &str, input: &DocInput, found_by: Option<&str>) -> Result<bool> {
+        let routing = input.routing.as_deref();
+        if !matches!(self.operation.request.kind, Kind::Update) || routing == found_by {
+            return Ok(false);
+        }
+        match self.node.manifest(index).await {
+            Ok(manifest) => {
+                let id = input.id.as_deref().unwrap_or_default();
+                Ok(!Routing::of(&manifest.config).leads_to(id, found_by, routing))
+            }
+            // Which is dealt with when it is written.
+            Err(Error::NotFound(_)) => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     async fn write_changes(&self, changes: Changes, promptly: bool, written: &mut Written) {
@@ -200,7 +240,7 @@ impl Run {
         self.check_copies(index, docs.len()).await?;
         if let Kind::Copy(_) = self.operation.request.kind {
             let terms = Terms { uuid: None, together, copies: true };
-            return self.node.write_on(index, docs, self.operation.request.may_create, terms).await;
+            return self.node.write_on(index, docs.into(), self.operation.request.may_create, terms).await;
         }
         // Not to an index that has got the name since, nor to create one. A
         // pipeline may have sent them to one that was not searched, where they
@@ -214,7 +254,8 @@ impl Run {
             });
             return Ok(conflicts.collect());
         };
-        self.node.write_on(index, docs, false, Terms { uuid: Some(uuid), together, copies: false }).await
+        let terms = Terms { uuid: Some(uuid), together, copies: false };
+        self.node.write_on(index, docs.into(), false, terms).await
     }
 
     /// There is one copy of the data that anybody here knows of.

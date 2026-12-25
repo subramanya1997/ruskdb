@@ -25,12 +25,14 @@ use crate::aggs;
 use crate::describe::describe;
 use crate::fetch::Fetcher;
 use crate::highlight::HighlightSpec;
-use crate::knn::NearestQuery;
+use crate::knn::{NearestQuery, RankedQuery};
 use crate::leaf::{self, CountPlan, Known, LeafRequest, LeafResponse, Limits, Separate};
 use crate::profile::{Profile, Times};
 use crate::query::mishap::{Abandoned, Mishap};
 use crate::query::telling::Boosted;
-use crate::query::{Built, Occasion, boosted, calls_stored_scripts, everything_scored, narrowed};
+use crate::query::{
+    Built, Occasion, boosted, calls_stored_scripts, everything_scored, has_fleeting_fields, narrowed,
+};
 use crate::ranking::{Absent, By, Held, Key, Ranking, SortValue};
 use crate::request::{Rescore, SearchRequest, Slice, TrackTotal};
 use crate::rescore::{self, Pass, Scoring};
@@ -144,7 +146,7 @@ fn share(slice: &Slice, mapper: &DocMapper, hashes: &IdHashes) -> Result<Option<
         Some(mapped)
             if mapped.fast && mapped.runtime.is_none() && Held::of(mapped).is_some_and(Held::is_number) =>
         {
-            Ok(Some(share(ShareBy::Column(field.to_string()))))
+            Ok(Some(share(ShareBy::Column(mapped.name.clone()))))
         }
         Some(_) => Err(illegal(format!("cannot load numeric doc values on {field}"))),
     }
@@ -171,14 +173,16 @@ impl Queries {
     /// The parts of a request they are made of.
     fn sources(request: &SearchRequest) -> impl Iterator<Item = &Value> {
         let rescoring = request.rescore.iter().filter_map(Rescore::query);
-        request.query.iter().chain(&request.post_filter).chain(rescoring)
+        let explaining = request.found_by.iter().filter(|_| request.explain);
+        request.query.iter().chain(&request.post_filter).chain(rescoring).chain(explaining)
     }
 
     /// All parts of a request that have queries in them, also those that
     /// have no say in what is found.
     fn all_sources(request: &SearchRequest) -> impl Iterator<Item = &Value> {
         let marking = request.highlight.iter().flat_map(HighlightSpec::queries);
-        Self::sources(request).chain(&request.aggs).chain(marking)
+        let marked = request.found_by.iter().filter(|_| request.highlight.is_some());
+        Self::sources(request).chain(&request.aggs).chain(marking).chain(marked)
     }
 
     fn build(
@@ -191,7 +195,10 @@ impl Queries {
         let asked = request.query.as_ref().map(build).transpose()?;
         let Built { query, mut named } = match request.knn.is_empty() {
             true => asked.unwrap_or_else(Built::everything),
-            false => joined(asked, request, nearest),
+            false => {
+                let by = request.found_by.as_ref().filter(|_| request.explain).map(build).transpose()?;
+                joined(asked, request, nearest, by.map(|by| by.query))
+            }
         };
         let post_filter = request.post_filter.as_ref().map(build).transpose()?;
         let post_filter = post_filter.map(|built| {
@@ -227,18 +234,30 @@ pub(super) fn filtered(request: &SearchRequest, filter: &Value) -> SearchRequest
 }
 
 /// What the query of a request finds, if it has one, and what its `knn`
-/// sections have found, each with the sum of its scores.
-fn joined(asked: Option<Built>, request: &SearchRequest, nearest: &Sections) -> Built {
+/// sections have found, each with the sum of its scores. `by` is what others
+/// have found that by.
+fn joined(
+    asked: Option<Built>,
+    request: &SearchRequest,
+    nearest: &Sections,
+    mut by: Option<Box<dyn Query>>,
+) -> Built {
     let (mut any, mut named): (Vec<Box<dyn Query>>, _) = Default::default();
     if let Some(asked) = asked {
         any.push(everything_scored(asked.query));
         named = asked.named;
     }
     for (knn, found) in request.knn.iter().zip(&nearest.found) {
-        let query = boosted(Box::new(NearestQuery(found.clone())), knn.boost);
+        let found = NearestQuery(found.clone());
+        let query: Box<dyn Query> = match by.take() {
+            Some(by) => Box::new(RankedQuery { ranked: found, by }),
+            None => boosted(Box::new(found), knn.boost),
+        };
         named.extend(knn.name.clone().map(|name| (name, query.box_clone())));
         any.push(query);
     }
+    let found = nearest.named.iter().map(|(name, found)| (name.clone(), NearestQuery(found.clone())));
+    named.extend(found.map(|(name, found)| (name, Box::new(found) as Box<dyn Query>)));
     let query = match any.len() {
         1 => any.remove(0),
         _ => Box::new(BooleanQuery::union(any)),
@@ -297,6 +316,7 @@ impl Job<'_> {
             let fields = if section.fields.is_empty() { &asked.fields } else { &section.fields };
             let section = SearchRequest {
                 query: asked.query.clone(),
+                found_by: asked.found_by.clone(),
                 knn: asked.knn.clone(),
                 named_scores: asked.named_scores,
                 fields: fields.clone(),
@@ -586,7 +606,10 @@ impl SearchService {
         let needs_all = aggs.as_ref().is_some_and(|aggs| aggs.request.needs_all_splits);
         let by_place = request.slice.as_ref().filter(|_| limits.share.is_none());
         let limits = Limits { places: by_place.map(|slice| places(slice, end)), ..limits };
-        splits.retain(|Placed { split, .. }| needs_all || overlaps(split.time_range, bounds));
+        let has_any = |number: &usize| nearest.only.as_ref().is_none_or(|only| only.contains(number));
+        splits.retain(|Placed { number, split, .. }| {
+            needs_all || (overlaps(split.time_range, bounds) && has_any(number))
+        });
         // A slice is a part of the same search, with the same scores.
         let everyone = splits.clone();
         if let Some(slice) = &limits.places {
@@ -618,6 +641,7 @@ impl SearchService {
                     && top_k == 0
                     && limits.is_none()
                     && !aggs.is_fleeting()
+                    && !has_fleeting_fields(&ctx.config.mapping)
                     && !request.profile
                     // Which words count may change with the other splits.
                     && !beside.together.is_needed() =>

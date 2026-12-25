@@ -13,7 +13,7 @@ use crate::value::Value;
 
 pub(super) fn install(b: &mut Builder) {
     b.class(types::DOC_FUNCTIONS).fixed("Field field(String)", |vm, a| match a[0].as_str() {
-        Ok(name) => Ok(Value::obj(NewField(vm.docs.find(name)?))),
+        Ok(name) => Ok(Value::obj(NewField(vm.docs.given(name)?))),
         Err(_) => Err(null_pointer("Cannot invoke \"Object.toString()\" because \"key\" is null")),
     });
     b.class(types::FIELD)

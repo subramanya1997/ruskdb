@@ -20,6 +20,8 @@ mod left_out;
 mod lookups;
 #[path = "vectors/older.rs"]
 mod older;
+#[path = "vectors/retrievers.rs"]
+mod retrievers;
 #[path = "vectors/totals.rs"]
 mod totals;
 #[path = "vectors/values.rs"]
@@ -335,6 +337,19 @@ async fn profiles_count_comparisons() {
     let clause = json!({ "profile": true, "query": { "match_all": {} } });
     let answer = api.ok("POST", "/a/_search", clause).await;
     assert!(answer["profile"]["shards"][0].get("dfs").is_none());
+
+    // A retriever is a section by another name, unless it has parts: how
+    // those have found something is not told. What is deleted is passed over.
+    api.ok("DELETE", "/a/_doc/1?refresh=true", Value::Null).await;
+    let retriever = json!({ "knn": section(json!([])) });
+    let pass = json!({ "query": { "rescore_query": { "match_all": {} } }, "window_size": 5 });
+    let parts = json!({ "rescorer": { "retriever": retriever, "rescore": pass } });
+    for (retriever, compared) in [(retriever, json!(7)), (parts, Value::Null)] {
+        let answer = api.ok("POST", "/a/_search", json!({ "profile": true, "retriever": retriever })).await;
+        assert_eq!(answer["hits"]["hits"][0]["_id"], "0");
+        let dfs = &answer["profile"]["shards"][0]["dfs"];
+        assert_eq!(dfs["knn"][0]["vector_operations_count"], compared);
+    }
 }
 
 /// Vectors are left out of sources unless somebody asks for them, and never

@@ -375,3 +375,22 @@ pub(crate) fn text_for_json(value: &Value) -> Option<String> {
 pub(crate) fn is_exception(id: ClassId) -> bool {
     id.is_a(EXCEPTION)
 }
+
+/// Whether a script may give another answer the next time it is run on the
+/// same documents: if it names anything that goes by the clock or by chance.
+/// Says yes too often rather than not often enough.
+pub fn may_change(source: &str) -> bool {
+    const CHANGING: &[&str] = &[
+        "DSTSavings",
+        "Date",
+        "currentTimeMillis",
+        "getDSTSavings",
+        "getRawOffset",
+        "nanoTime",
+        "rawOffset",
+        "shuffle",
+    ];
+    let mut words = source.split(|c: char| !(c.is_alphanumeric() || c == '_'));
+    // `Random`, `random` and `randomUUID` as well.
+    words.any(|word| CHANGING.contains(&word) || word.contains("andom"))
+}

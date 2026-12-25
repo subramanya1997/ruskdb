@@ -224,6 +224,7 @@ pub(crate) fn said(option: &str, value: Option<&Value>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Dynamic;
 
     fn settled(mapping: Value) -> Result<Value> {
         FieldMapping::defined("v", mapping).map(|field| serde_json::to_value(field).unwrap())
@@ -292,17 +293,17 @@ mod tests {
         let sparse = field(json!({ "type": "sparse_vector" }));
         let changed = field(json!({ "type": "sparse_vector", "index_options": { "prune": false } }));
         let mut merged = sparse.clone();
-        merged.merge(&changed, "v").unwrap();
+        merged.merge(&changed, "v", Dynamic::True).unwrap();
         assert_eq!(merged, changed);
         assert_eq!(FeatureOptions::of(&merged).unwrap().pruning, None);
         assert_eq!(FeatureOptions::of(&sparse).unwrap().pruning, Some(Pruning::default()));
 
         let mut feature = field(json!({ "type": "rank_feature" }));
         let worse = field(json!({ "type": "rank_feature", "positive_score_impact": false }));
-        let error = feature.merge(&worse, "v").unwrap_err().to_string();
+        let error = feature.merge(&worse, "v", Dynamic::True).unwrap_err().to_string();
         assert!(error.contains("[positive_score_impact] from [true] to [false]"), "{error}");
         let filled = field(json!({ "type": "rank_feature", "null_value": 3 }));
-        let error = feature.merge(&filled, "v").unwrap_err().to_string();
+        let error = feature.merge(&filled, "v", Dynamic::True).unwrap_err().to_string();
         assert!(error.contains("[null_value] from [null] to [3.0]"), "{error}");
     }
 }

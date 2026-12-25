@@ -2,6 +2,7 @@
 //! taken from the source whenever somebody asks for them.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use ruskdb_common::{Error, FieldMapping, Kind, Problem, Result, StoredScripts};
 use ruskdb_dates::DateFormat;
@@ -33,19 +34,61 @@ pub struct FieldScript {
 /// How a field is read, and from where.
 pub(crate) type Definition = (Reading, RuntimeField);
 
+/// A runtime field that shows what documents of another index have. They are
+/// those that have in one of their fields what this document has in one of its
+/// own.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Lookup {
+    pub target_index: String,
+    /// The field of this document.
+    pub input_field: String,
+    /// The field of the others.
+    pub target_field: String,
+    /// What to show of them, and in which format.
+    pub fetch_fields: Vec<(String, Option<String>)>,
+    pub meta: BTreeMap<String, String>,
+}
+
+impl Lookup {
+    fn read(options: &Map<String, Value>) -> Self {
+        let text = |options: &Map<String, Value>, name: &str| {
+            options.get(name).and_then(Value::as_str).map(str::to_string)
+        };
+        let own = |name: &str| text(options, name).unwrap_or_default();
+        let fields = options.get("fetch_fields").and_then(Value::as_array).into_iter().flatten();
+        let fields = fields.filter_map(Value::as_object);
+        Self {
+            target_index: own("target_index"),
+            input_field: own("input_field"),
+            target_field: own("target_field"),
+            fetch_fields: fields.filter_map(|one| Some((text(one, "field")?, text(one, "format")))).collect(),
+            meta: meta(options),
+        }
+    }
+}
+
+/// The runtime fields of a mapping or a request.
+#[derive(Debug, Default)]
+pub(crate) struct Defined {
+    pub fields: BTreeMap<String, Definition>,
+    pub lookups: BTreeMap<String, Arc<Lookup>>,
+}
+
 fn illegal(reason: impl Into<String>) -> Error {
     Problem::bad("illegal_argument_exception", reason).into()
 }
 
 /// The fields that these definitions, which have been settled, stand for.
 /// Compiles their scripts, which may take a moment.
-pub(crate) fn define<'a>(
-    definitions: impl Iterator<Item = (&'a String, &'a Value)>,
-) -> Result<BTreeMap<String, Definition>> {
-    let mut fields = BTreeMap::new();
+pub(crate) fn define<'a>(definitions: impl Iterator<Item = (&'a String, &'a Value)>) -> Result<Defined> {
+    let Defined { mut fields, mut lookups } = Defined::default();
     for (name, definition) in definitions {
         let Value::Object(options) = definition else { continue };
         let kind = options.get("type").and_then(Value::as_str).unwrap_or_default();
+        if kind == Kind::Lookup.name() {
+            lookups.insert(name.clone(), Arc::new(Lookup::read(options)));
+            continue;
+        }
         let script = script(kind, options)?;
         let Some(Value::Object(members)) = options.get("fields") else {
             fields.insert(
@@ -60,7 +103,7 @@ pub(crate) fn define<'a>(
             fields.insert(format!("{name}.{member}"), field);
         }
     }
-    Ok(fields)
+    Ok(Defined { fields, lookups })
 }
 
 fn meta(options: &Map<String, Value>) -> BTreeMap<String, String> {
@@ -89,6 +132,9 @@ fn reading(name: &str, options: &Map<String, Value>) -> Result<Reading> {
     let text = |option: &str| options.get(option).and_then(Value::as_str);
     let kind = text("type").unwrap_or_default();
     let not_yet = || Error::invalid(format!("runtime field [{name}]: type [{kind}] is not supported yet"));
+    if kind == Kind::Lookup.name() {
+        return Err(illegal(format!("[{name}] cannot be a [lookup], as its values come from a script")));
+    }
     let known = Kind::parse(kind).ok_or_else(not_yet)?;
     let field_type = known.field_type().ok_or_else(not_yet)?;
     let pattern = text("format").unwrap_or(DATE_FORMAT);
