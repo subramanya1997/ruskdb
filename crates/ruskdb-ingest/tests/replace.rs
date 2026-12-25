@@ -573,8 +573,9 @@ fn item(i: usize) -> Value {
         doc["part"] = json!(format!("AB-{i}-01"));
     }
     if i % 25 == 1 {
-        // Of a length that is only known roughly.
-        doc["about"] = json!(["made", "of", "brass", "and"].repeat(10 + i % 30).join(" "));
+        // Lengths above 40 words are kept roughly, and odd ones never as they are.
+        let words = ["made", "of", "brass", "and"].iter().cycle().take(43 + 2 * (i * 7 % 45));
+        doc["about"] = json!(words.copied().collect::<Vec<_>>().join(" "));
     }
     doc
 }
