@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
 
 use ruskdb_common::{MetricScripts, Problem, Result};
-use ruskdb_script::{Asked, Column, Context, Given, Host, Metric, Sent, Values, Which};
+use ruskdb_script::{Asked, Column, Context, Given, Host, Metric, Refusal, Sent, Values, Which};
 use serde_json::{Map, Value};
 
 use crate::aggs::answer::{Answer, Finishing, object};
@@ -135,7 +135,7 @@ impl ScriptedMetric {
             Given { script: &last, params: &combine.params },
             &self.params,
             &host,
-            &mishap.flag(),
+            &mishap.as_stop(),
         );
         let sent = metric.combine(0)?;
         Ok(self.fresh.get_or_init(|| sent).clone())
@@ -150,7 +150,7 @@ impl Host for Nothing {
         Ok(None)
     }
 
-    fn read(&self, _: usize, _: u32, _: &mut Values) -> std::result::Result<(), String> {
+    fn read(&self, _: usize, _: u32, _: &mut Values) -> std::result::Result<(), Refusal> {
         Ok(())
     }
 }

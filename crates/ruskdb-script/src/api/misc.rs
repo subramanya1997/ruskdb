@@ -119,7 +119,14 @@ fn install_exceptions(b: &mut Builder) {
 
 fn exception(class: ClassId, a: &[Value]) -> Value {
     let message = a.first().and_then(|m| m.to_text().ok().filter(|_| !m.is_null()));
-    Value::obj(Caught(crate::error::Exception { class, message, pos: None, cause: None, explained: None }))
+    Value::obj(Caught(crate::error::Exception {
+        class,
+        message,
+        pos: None,
+        cause: None,
+        explained: None,
+        inner: None,
+    }))
 }
 
 fn message(_: &mut Vm, a: &[Value]) -> Result {

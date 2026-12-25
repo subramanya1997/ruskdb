@@ -158,6 +158,11 @@ const PARTS: &[(&str, bool)] = &[
     ("transport", false),
 ];
 
+/// Those of Elasticsearch's modules whose work is done here too. Clients look
+/// for some of them.
+const MODULES: &[&str] =
+    &["aggregations", "analysis-common", "lang-expression", "lang-mustache", "lang-painless", "reindex"];
+
 fn describe(node: &Node, parts: &str, params: &Params) -> Value {
     let who = &node.identity;
     let wants = |part: &str| parts.split(',').any(|wanted| wanted == "_all" || wanted == part);
@@ -209,7 +214,8 @@ fn describe(node: &Node, parts: &str, params: &Params) -> Value {
     }
     if wants("plugins") {
         out["plugins"] = json!([]);
-        out["modules"] = json!([]);
+        let module = |name: &&str| json!({ "name": name, "version": node.version() });
+        out["modules"] = MODULES.iter().map(module).collect();
     }
     if wants("_all") {
         out["total_indexing_buffer_in_bytes"] = node.config.ingest.writer_memory_bytes.into();

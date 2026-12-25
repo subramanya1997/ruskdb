@@ -271,7 +271,7 @@ impl Bound for BoundStats {
     }
 
     fn collector(&self, segment: &Segment<'_>, _: Subs) -> Result<Box<dyn Collector>> {
-        let column = self.values.open(segment.reader)?;
+        let column = self.values.open(segment)?;
         let held = column.held();
         fn boxed<T: Tally + 'static>(
             column: Column,
@@ -535,7 +535,7 @@ impl<T: Tally> Collector for StatsCollector<T> {
         self.fetched.only_values = matches!(block.owners, Owners::All(_));
         // A set of strings has each once; numbers are a list.
         match held {
-            Held::Word | Held::Address => self.column.fetch_distinct(block.docs, &mut self.fetched),
+            Held::Word | Held::Address => self.column.fetch_kept(block.docs, &mut self.fetched),
             _ => self.column.fetch(block.docs, &mut self.fetched),
         }
         let fetched = &self.fetched;

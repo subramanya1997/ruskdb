@@ -2411,6 +2411,7 @@ dependencies = [
  "ruskdb-common",
  "ruskdb-dates",
  "ruskdb-geo",
+ "ruskdb-script",
  "ruskdb-storage",
  "ruskdb-testkit",
  "ruskdb-vector",

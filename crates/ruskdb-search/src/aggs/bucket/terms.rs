@@ -285,7 +285,7 @@ impl Bound for BoundTerms {
     }
 
     fn collector(&self, segment: &Segment<'_>, subs: Subs) -> Result<Box<dyn Collector>> {
-        let column = self.values.open(segment.reader)?;
+        let column = self.values.open(segment)?;
         let allowed = self.filter.allowed(&column, &self.values.format)?;
         let zeros = self.zeros.then(|| segment.reader.max_doc());
         TermsCollector::boxed(column.possible(), &self.order, &self.sizes, segment, subs, zeros, |subs| {

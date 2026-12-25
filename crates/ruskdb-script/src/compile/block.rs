@@ -209,6 +209,10 @@ impl<'a> Compiler<'a> {
     /// An expression whose value nobody reads, which only makes sense if it
     /// also does something.
     fn effect(&mut self, value: &'a Expr) -> Compiled<Node> {
+        if let ExprKind::Name(_) = &value.kind {
+            // Whether there is one comes first.
+            self.expr(value, None)?;
+        }
         let what = super::assign::describe(&value.kind);
         let problem = match &value.kind {
             ExprKind::Assign(..)

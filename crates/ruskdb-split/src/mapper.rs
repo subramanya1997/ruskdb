@@ -1,17 +1,18 @@
 //! Turns an index mapping into a tantivy schema, and says how each field is
 //! indexed and queried.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ops::Bound;
+use std::sync::Arc;
 
 use ruskdb_analysis::{Analyzer, Expansion, Registry, TantivyAnalyzer};
 use ruskdb_common::{
     DOC_COUNT, Error, FieldMapping, FieldType, IndexConfig, IndexMode, KeptSource, Kind, Leaf, Part, Problem,
-    Result, Routing, SourceFilter, TIMESTAMP, java_text, mapping_error,
+    Result, Routing, SourceFilter, TIMESTAMP, java_text, mapping_error, settle_runtime,
 };
 use ruskdb_dates::{DateError, DateFormat};
 use ruskdb_geo::Rules;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use tantivy::schema::{
     BytesOptions, DateOptions, DateTimePrecision, FAST, Field, INDEXED, IndexRecordOption, IpAddrOptions,
     NumericOptions, STORED, STRING, Schema, SchemaBuilder, TEXT, TextFieldIndexing, TextOptions, Value as _,
@@ -26,6 +27,8 @@ use crate::flattened::{Flat, with_keys};
 use crate::infer::{as_problem, check_templates};
 use crate::left_out::{LeftOut, left_out, with_vectors};
 use crate::numbers::{IGNORED_FIELD, PLACE_FIELD, ROUTING_FIELD};
+use crate::runtime::{Definition, FieldScript, RuntimeField, calculation, define};
+use crate::scripted::Calculated;
 use crate::series::{self, Series, dimension_keys};
 use crate::values::{DATE_FORMAT, DATE_NANOS_FORMAT, Reading, Scalar};
 use crate::vectors::VectorField;
@@ -95,6 +98,11 @@ pub struct MappedField {
     pub(crate) keeps_original: bool,
     /// The fields that get a copy of the values.
     copy_to: Vec<String>,
+    /// For runtime fields, of which `field` says nothing: they are not in
+    /// the index.
+    pub runtime: Option<Arc<RuntimeField>>,
+    /// Makes the values when a document is indexed.
+    pub script: Option<Arc<FieldScript>>,
     /// Whether its values say which series a document belongs to.
     pub dimension: bool,
     /// For flattened fields: the keys of which that is so.
@@ -107,6 +115,45 @@ impl MappedField {
     /// Whether its values are those of an object's keys.
     pub fn is_flattened(&self) -> bool {
         self.flat.is_some()
+    }
+
+    fn computed(name: &str, (reading, runtime): Definition, nowhere: Field) -> Self {
+        Self {
+            name: name.to_string(),
+            source: name.to_string(),
+            sub_field: false,
+            kind: reading.kind,
+            field_type: reading.field_type,
+            field: nowhere,
+            upper: None,
+            cells: None,
+            stored_as: name.to_string(),
+            indexed: false,
+            fast: true,
+            kept: false,
+            stored: false,
+            held_apart: false,
+            part: None,
+            splits_queries: false,
+            counts_gaps: false,
+            flat: None,
+            reading,
+            null_value: None,
+            ignore_above: None,
+            ignore_malformed: true,
+            index_analyzer: None,
+            inspected: None,
+            search_analyzer: None,
+            search_quote_analyzer: None,
+            normalizer: None,
+            keeps_original: false,
+            copy_to: Vec::new(),
+            dimension: false,
+            dimension_keys: Vec::new(),
+            metric: None,
+            runtime: Some(Arc::new(runtime)),
+            script: None,
+        }
     }
 
     /// A column of words that no mapping mentions.
@@ -144,6 +191,8 @@ impl MappedField {
             dimension: false,
             dimension_keys: Vec::new(),
             metric: None,
+            runtime: None,
+            script: None,
         })
     }
 
@@ -166,13 +215,19 @@ impl MappedField {
             _ => self.reading.read(value)?,
         };
         let Some(Scalar::Text(text)) = taken else { return Ok(taken) };
-        if self.ignore_above.is_some_and(|max| text.encode_utf16().count() > max) {
+        if self.is_too_long(&text) {
             return Err("longer than [ignore_above]".into());
         }
         Ok(Some(Scalar::Text(match &self.normalizer {
             Some(normalizer) => normalizer.normalize(&text),
             None => text,
         })))
+    }
+
+    /// Whether a word is left out for its length, which is counted the way
+    /// Java does.
+    pub(crate) fn is_too_long(&self, text: &str) -> bool {
+        self.ignore_above.is_some_and(|max| text.len() > max && text.encode_utf16().count() > max)
     }
 
     /// How many words a text has, for a field that holds only that.
@@ -214,23 +269,30 @@ pub struct SystemFields {
     pub place: Field,
 }
 
+/// Cheap to clone.
+#[derive(Clone)]
 pub struct DocMapper {
     schema: Schema,
     id: Field,
     source: Field,
     system: Option<SystemFields>,
     doc_count: Option<Field>,
-    pub(crate) fields: Vec<MappedField>,
-    names: HashMap<String, usize>,
-    pub(crate) vectors: Vec<VectorField>,
-    pub(crate) features: Vec<FeatureField>,
+    /// What documents are indexed as.
+    pub(crate) fields: Arc<Vec<MappedField>>,
+    names: Arc<HashMap<String, usize>>,
+    pub(crate) vectors: Arc<Vec<VectorField>>,
+    pub(crate) features: Arc<Vec<FeatureField>>,
     /// For each flattened field what holds its values with their keys.
-    pub(crate) with_keys: HashMap<String, MappedField>,
+    pub(crate) with_keys: Arc<HashMap<String, MappedField>>,
+    /// The fields that scripts make of the others, if there are any.
+    pub(crate) calculated: Option<Arc<Calculated>>,
+    /// Fields for searches alone, which hide others of the same name.
+    pub(crate) runtime: Arc<BTreeMap<String, MappedField>>,
     pub(crate) timestamp: Option<Field>,
     /// The number of the field that each document has to have one value for.
     pub(crate) required_time: Option<usize>,
     tokenizers: TokenizerManager,
-    registry: Registry,
+    registry: Arc<Registry>,
     routing: Routing,
     kept_source: KeptSource,
     pub(crate) left_out: Vec<LeftOut>,
@@ -238,8 +300,8 @@ pub struct DocMapper {
     pub(crate) with_vectors: Option<SourceFilter>,
     format: u32,
     mode: IndexMode,
-    pub(crate) tree: Tree,
-    pub(crate) series: Option<Series>,
+    pub(crate) tree: Arc<Tree>,
+    pub(crate) series: Option<Arc<Series>>,
 }
 
 /// The name an analyzer is registered under with tantivy.
@@ -255,10 +317,6 @@ fn whole() -> TextOptions {
         .set_fieldnorms(false);
     TextOptions::default().set_indexing_options(indexing)
 }
-
-/// Options that change what is found or returned in ways not built yet.
-/// Better no index than one that quietly behaves differently.
-const NOT_YET: &[&str] = &["script", "on_script_error"];
 
 /// A setting of the index that fields may override.
 pub(crate) fn setting(config: &IndexConfig, name: &str) -> Option<Value> {
@@ -380,9 +438,6 @@ impl Fields<'_> {
         let Some(field_type) = mapping.kind.field_type() else {
             return Err(not_yet(format!("type [{}]", mapping.kind.name())));
         };
-        if let Some(option) = NOT_YET.iter().find(|option| mapping.options.contains_key(**option)) {
-            return Err(not_yet(format!("[{option}]")));
-        }
         match mapping.text("similarity") {
             None | Some("BM25") => {}
             Some(other) => {
@@ -506,6 +561,8 @@ impl Fields<'_> {
             keeps_original: normalizer.as_ref().is_some_and(|normalizer| !skips_original(normalizer)),
             copy_to: targets.into_iter().flatten().filter_map(|t| t.as_str().map(str::to_owned)).collect(),
             normalizer,
+            runtime: None,
+            script: calculation(mapping)?.map(Arc::new),
             dimension: is_series && mapping.flag("time_series_dimension", false),
             dimension_keys: match is_series {
                 true => dimension_keys(mapping).map(str::to_owned).collect(),
@@ -729,13 +786,14 @@ impl DocMapper {
             routing: builder.add_text_field(ROUTING_FIELD, whole() | FAST),
             place: builder.add_u64_field(PLACE_FIELD, FAST),
         });
+        let runtime = define(config.mapping.runtime())?.into_iter();
+        let runtime =
+            runtime.map(|(name, field)| (name.clone(), MappedField::computed(&name, field, source)));
         let series = match grows {
             true => Series::new(config, |name| builder.add_text_field(name, TextOptions::default() | FAST))?,
             false => None,
         };
-        if config.mapping.runtime().next().is_some() {
-            return Err(Error::invalid("runtime fields are not supported yet"));
-        }
+        let series = series.map(Arc::new);
         let mut leaves = config.mapping.leaves();
         // The fields that were there before documents came to be counted.
         let mut older = None;
@@ -782,6 +840,9 @@ impl DocMapper {
             owners.into_iter().for_each(|owner| fields[owner].held_apart = true);
         }
         let left_out = left_out(config, &kept_source, &vectors, &features);
+        // No source has them.
+        let calculated = fields.iter_mut().filter(|field| field.script.is_some());
+        calculated.for_each(|field| field.held_apart = field.stored);
         let timestamp =
             config.timestamp_field.as_ref().and_then(|ts| names.get(ts)).map(|n| fields[*n].field);
         let required_time = config.mapping.wants_timestamp().then(|| names.get(TIMESTAMP).copied()).flatten();
@@ -791,16 +852,18 @@ impl DocMapper {
             source,
             system,
             doc_count,
-            tree: Tree::new(config, &fields, &vectors, &features)?,
-            fields,
-            names,
-            vectors,
-            features,
-            with_keys,
+            tree: Arc::new(Tree::new(config, &fields, &vectors, &features)?),
+            calculated: Calculated::new(&config.name, &fields).map(Arc::new),
+            fields: Arc::new(fields),
+            names: Arc::new(names),
+            vectors: Arc::new(vectors),
+            features: Arc::new(features),
+            with_keys: Arc::new(with_keys),
+            runtime: Arc::new(runtime.collect()),
             timestamp,
             required_time,
             tokenizers,
-            registry,
+            registry: Arc::new(registry),
             format: config.format,
             mode: config.mode(),
             routing: Routing::of(config),
@@ -830,6 +893,18 @@ impl DocMapper {
         })
     }
 
+    /// The same with the runtime fields that a request brings along.
+    pub fn with_runtime(&self, definitions: &Map<String, Value>) -> Result<Self> {
+        let settled = definitions.iter().map(|(name, one)| Ok((name, settle_runtime(name, one)?.into())));
+        let settled = settled.collect::<Result<Vec<(&String, Value)>>>()?;
+        let mut runtime = BTreeMap::clone(&self.runtime);
+        for (name, field) in define(settled.iter().map(|(name, field)| (*name, field)))? {
+            self.check_shadow(&name)?;
+            runtime.insert(name.clone(), MappedField::computed(&name, field, self.source));
+        }
+        Ok(Self { runtime: Arc::new(runtime), ..self.clone() })
+    }
+
     /// Refuses a mapping that documents have made grow if it cannot work.
     pub fn check_grown(config: &IndexConfig) -> Result<()> {
         series::check(config)?;
@@ -855,28 +930,43 @@ impl DocMapper {
         &self.tokenizers
     }
 
+    /// The place among `fields` of what documents are indexed as.
+    pub(crate) fn number(&self, name: &str) -> Option<usize> {
+        self.names.get(name).copied()
+    }
+
     /// All there is to know about a field.
     pub fn mapped(&self, name: &str) -> Option<&MappedField> {
-        self.names.get(name).map(|n| &self.fields[*n])
+        self.runtime.get(name).or_else(|| self.names.get(name).map(|n| &self.fields[*n]))
     }
 
     /// A field of vectors.
     pub fn vector(&self, name: &str) -> Option<&VectorField> {
-        self.vectors.iter().find(|field| *field.name == *name)
+        self.vectors().find(|field| *field.name == *name)
     }
 
-    /// All fields of vectors.
-    pub fn vectors(&self) -> &[VectorField] {
+    /// The fields of vectors, without those that runtime fields hide.
+    pub fn vectors(&self) -> impl Iterator<Item = &VectorField> {
+        self.vectors.iter().filter(|field| !self.runtime.contains_key(&*field.name))
+    }
+
+    /// The fields of vectors in documents.
+    pub fn given_vectors(&self) -> &[VectorField] {
         &self.vectors
     }
 
     /// A field of features.
     pub fn feature_field(&self, name: &str) -> Option<&FeatureField> {
-        self.features.iter().find(|field| *field.name == *name)
+        self.feature_fields().find(|field| *field.name == *name)
     }
 
-    /// All fields of features.
-    pub fn feature_fields(&self) -> &[FeatureField] {
+    /// The fields of features, without those that runtime fields hide.
+    pub fn feature_fields(&self) -> impl Iterator<Item = &FeatureField> {
+        self.features.iter().filter(|field| !self.runtime.contains_key(&*field.name))
+    }
+
+    /// The fields of features in documents.
+    pub fn given_features(&self) -> &[FeatureField] {
         &self.features
     }
 
@@ -1028,7 +1118,7 @@ impl DocMapper {
         let inside = move |field: &&MappedField| {
             !field.sub_field && field.name.strip_prefix(name).is_some_and(|rest| rest.starts_with('.'))
         };
-        let object = self.mapped(name).is_none().then(|| self.fields.iter().filter(inside));
+        let object = self.mapped(name).is_none().then(|| self.all().filter(inside));
         self.mapped(name).into_iter().chain(object.into_iter().flatten())
     }
 
@@ -1036,25 +1126,25 @@ impl DocMapper {
     pub fn matching<'a>(&'a self, pattern: &'a str) -> impl Iterator<Item = &'a MappedField> {
         let named = self.mapped(pattern);
         let matching = move |field: &&MappedField| ruskdb_common::glob(pattern, &field.name);
-        let others = pattern.contains('*').then(|| self.fields.iter().filter(matching));
+        let others = pattern.contains('*').then(|| self.all().filter(matching));
         named.into_iter().chain(others.into_iter().flatten())
     }
 
-    /// Every mapped field, sub-fields included.
-    pub fn all(&self) -> &[MappedField] {
-        &self.fields
+    /// Every field there is, sub-fields included.
+    pub fn all(&self) -> impl Iterator<Item = &MappedField> {
+        let hidden = |field: &&MappedField| self.runtime.contains_key(&field.name);
+        self.fields.iter().filter(move |field| !hidden(field)).chain(self.runtime.values())
     }
 
-    /// Every mapped field, sub-fields included, with its type and whether
-    /// it is a sub-field.
-    pub fn fields(&self) -> impl Iterator<Item = (&str, FieldType, bool)> {
-        self.fields.iter().map(|f| (f.name.as_str(), f.field_type, f.sub_field))
+    /// Those that are made when they are asked for.
+    pub fn runtime_fields(&self) -> impl Iterator<Item = &MappedField> {
+        self.runtime.values()
     }
 
     /// Every `text` field that is not a sub-field, the default targets of a
     /// `query_string`.
     pub fn text_fields(&self) -> Vec<Field> {
-        let text = self.fields.iter().filter(|f| f.field_type == FieldType::Text && !f.sub_field);
+        let text = self.all().filter(|f| f.field_type == FieldType::Text && !f.sub_field);
         text.filter(|f| f.indexed).map(|f| f.field).collect()
     }
 }

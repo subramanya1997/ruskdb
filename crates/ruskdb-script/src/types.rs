@@ -48,6 +48,9 @@ classes! {
     PAINLESS_EXPLAIN "org.elasticsearch.painless.PainlessExplainError": ERROR;
     CIRCUIT_BREAKING "org.elasticsearch.common.breaker.CircuitBreakingException": ERROR;
     TASK_CANCELLED "org.elasticsearch.tasks.TaskCancelledException": ERROR;
+    // That of a runtime field. Caught, it could be made to fail again and
+    // again, each time with limits of its own.
+    SCRIPT_EXCEPTION "org.elasticsearch.script.ScriptException": ERROR;
     EXCEPTION "java.lang.Exception":;
     RUNTIME_EXCEPTION "java.lang.RuntimeException": EXCEPTION;
     ILLEGAL_ARGUMENT "java.lang.IllegalArgumentException": RUNTIME_EXCEPTION;
@@ -99,6 +102,7 @@ classes! {
     ITERATOR "java.util.Iterator":;
     LIST_ITERATOR "java.util.ListIterator": ITERATOR;
     PRIMITIVE_ITERATOR "java.util.PrimitiveIterator": ITERATOR;
+    SPLITERATOR "java.util.Spliterator":;
     COLLECTION "java.util.Collection": ITERABLE;
     LIST "java.util.List": COLLECTION;
     QUEUE "java.util.Queue": COLLECTION;
@@ -381,6 +385,7 @@ const INTERFACES: &[ClassId] = &[
     ITERATOR,
     LIST_ITERATOR,
     PRIMITIVE_ITERATOR,
+    SPLITERATOR,
     COLLECTION,
     LIST,
     QUEUE,
@@ -419,6 +424,7 @@ const HIDDEN: &[ClassId] = &[
     PAINLESS_EXPLAIN,
     CIRCUIT_BREAKING,
     TASK_CANCELLED,
+    SCRIPT_EXCEPTION,
     WRONG_METHOD_TYPE,
     PATTERN_SYNTAX,
     ES_PARSE,

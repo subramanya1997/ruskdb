@@ -73,6 +73,53 @@ async fn documents_define_the_fields_they_bring() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn new_fields_can_be_runtime_fields() {
+    let mapped = json!({ "dynamic": "runtime", "runtime": { "code": { "type": "keyword" } }, "properties": {
+        "in": { "properties": {}, "dynamic": "true" },
+        "to": { "type": "keyword", "copy_to": ["copy", "in.copy"] },
+    }});
+    let cluster = with_mapping(mapped).await;
+    write(
+        &cluster,
+        &[
+            json!({ "_id": "1", "size": 5, "at": "2026-02-03", "part": { "of": [true] }, "code": 7 }),
+            // Whatever comes later has to do with what is there.
+            json!({ "_id": "2", "size": "big", "in": { "size": 5 }, "to": "x" }),
+        ],
+    )
+    .await;
+    write(&cluster, &[json!({ "_id": "3", "size": "7", "more": 0.5 })]).await;
+    let text = json!({ "type": "text", "fields": { "keyword": { "type": "keyword", "ignore_above": 256 } } });
+    let expected = json!({
+        "dynamic": "runtime",
+        "runtime": {
+            "code": { "type": "keyword" }, "copy": { "type": "keyword" }, "size": { "type": "long" },
+            "at": { "type": "date" }, "part.of": { "type": "boolean" }, "more": { "type": "double" },
+        },
+        "properties": {
+            "in": { "dynamic": "true", "properties": { "size": { "type": "long" }, "copy": text } },
+            "to": { "type": "keyword", "copy_to": ["copy", "in.copy"] },
+        },
+    });
+    assert_eq!(mapping(&cluster).await, expected);
+    assert_eq!(found(&cluster, json!({ "range": { "size": { "gte": 5 } } })).await, ["1", "3"]);
+    assert_eq!(found(&cluster, json!({ "term": { "part.of": true } })).await, ["1"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn runtime_fields_count_for_the_limit() {
+    let mut config = config(json!({ "dynamic": "runtime" }));
+    config.settings.insert("mapping.total_fields.limit".into(), "2".into());
+    let cluster = TestCluster::new();
+    cluster.create_index(config).await;
+    let docs = [json!({ "_id": "1", "a": 1, "b": 2 }), json!({ "_id": "2", "a": 1, "c": 2 })];
+    let items = cluster.ingest_docs("things", &docs).await.unwrap();
+    assert!(items[0].error.is_none(), "{items:?}");
+    let why = items[1].error.as_ref().unwrap().to_string();
+    assert!(why.contains("Limit of total fields [2] has been exceeded"), "{why}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn splits_from_before_and_after_are_merged() {
     let cluster = with_mapping(json!({})).await;
     write(&cluster, &[json!({ "_id": "1", "a": "one two" }), json!({ "_id": "2", "a": "two" })]).await;

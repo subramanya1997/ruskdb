@@ -1,7 +1,7 @@
 //! The parts of a stored document, parsed no further than they are needed.
 
 use std::cell::OnceCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use ruskdb_common::Kind;
 use ruskdb_geo::points_in;
@@ -15,12 +15,14 @@ pub(crate) struct Held<'a> {
     pub source: Document<'a>,
     /// Values the source may not have.
     apart: Document<'a>,
+    /// Values that scripts have made, by the names of the fields.
+    made: HashMap<String, Vec<Value>>,
 }
 
 impl<'a> Held<'a> {
     pub fn new(source: Option<&'a str>, apart: Option<&'a str>) -> Self {
         let read = |raw: Option<&'a str>| Document::new(raw.unwrap_or("{}"));
-        Self { source: read(source), apart: read(apart) }
+        Self { source: read(source), apart: read(apart), made: HashMap::new() }
     }
 
     /// What is held apart under this name.
@@ -28,8 +30,16 @@ impl<'a> Held<'a> {
         self.apart.values(name)
     }
 
-    /// The values that are held apart for a field, if there are any.
+    /// With the values of some fields by their names.
+    pub fn with(self, made: HashMap<String, Vec<Value>>) -> Self {
+        Self { made, ..self }
+    }
+
+    /// The values of a field that are not in the source, if there are any.
     pub fn stored(&self, field: &MappedField) -> Option<Vec<&Value>> {
+        if let Some(made) = self.made.get(&field.name) {
+            return Some(made.iter().collect());
+        }
         let there = field.stored && self.apart.fields.contains_key(&field.stored_as);
         there.then(|| self.apart.given(field, &field.stored_as))
     }

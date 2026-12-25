@@ -20,6 +20,7 @@ use crate::query::kinds::ColumnPattern;
 use crate::query::pattern::PatternQuery;
 use crate::query::phrases::{Phrase, Place};
 use crate::query::positions::{PositionalQuery, Shape, Wanted};
+use crate::query::runtime::RuntimeQuery;
 use crate::query::same_word::SameWordQuery;
 use crate::query::scripts::ScriptScoreQuery;
 use crate::query::shingles::{ShingledPhrase, ShingledQuery, ShingledWord};
@@ -311,6 +312,12 @@ impl<'a> Making<'a> {
             }
             intervals.each_word(true, &mut |words| drop(self.test(words)));
             return Some(Looks::Intervals(intervals.clone()));
+        }
+        if let Some(query) = query.downcast_ref::<RuntimeQuery>() {
+            if matches!(self.on, On::Field(field) if field.name != query.field()) {
+                return None;
+            }
+            return query.wanted().map(|words| Looks::Word(self.test(&words)));
         }
         if let Some(query) = query.downcast_ref::<SameWordQuery>() {
             return self.any_of(query.terms().iter(), named);
