@@ -288,28 +288,40 @@ hold:
   has announced itself in the pass directly before.
 - A time in the future is never old. If the clock of the bucket has not gone on
   like that of the process since the last pass, the pass is left out; so is the
-  first one of a node.
+  first one of a node, and any while the clock of the node differs from that of
+  the bucket by more than a minute.
 - The index is taken out of the stream in one conditional change of the
   registry, by what the stream and the settings of the cluster say at that
-  moment. The change also notes its name and uuid as to be deleted. Only then it
-  is deleted, if it still has that uuid; a node that stops in between leaves the
-  note to the others. Every deletion is logged with the index, its age and the
-  retention.
+  moment. The same change notes its name, its uuid and the time, so whoever
+  stops after it leaves the rest to the others.
+- It is deleted after waiting for as long as replaced splits stay in the bucket
+  (five minutes, and what a node may know the registry late by), so five to ten
+  minutes after it has left its stream. Until then it is a hidden index of its
+  own that takes no documents. Whoever began to read it through its stream is
+  done by then or has pinned it, so short scrolls need no pin for this. If nodes
+  keep replaced splits for different times the shortest counts, here as there.
+- The deletion is conditional on that note and the uuid. Putting the index into
+  a stream again takes the note back, and so does deleting it by hand. To delete
+  it, a node first seals the note, after which that is refused, and looks for
+  pins then. Whoever opens a scroll or a point in time on such an index by its
+  own name pins it at once and looks for the seal after. So one of the two sees
+  the other. Every deletion is logged with the index, its age and the retention.
 - An index that somebody has blocked, in whatever way, or closed stays, with a
   warning in the log and in `_health_report`. Elasticsearch deletes some of them.
   This is looked at once more in the very change that deletes the index. Nothing
   can be cloned, shrunk or split that is not blocked for writes, so what is
   being copied that way stays as well.
-- An index with a pin stays: a scroll or a point in time that lasts for some
-  minutes, or an operation by query. `_reindex` pins the indexes of data streams
-  that it reads from the beginning. Shorter searches leave no trace that other
-  nodes could see, so they do not keep an index. A pin that is made in the very
-  moment in which an index is given up comes too late, and what needs it fails.
+- An index with a pin stays in its stream: a scroll or a point in time that
+  lasts for more than some minutes, or an operation by query.
   Snapshots, once there are any, will have to pin what they are made of.
 - An index that names a policy (`index.lifecycle.name`) is left alone, unless it
   does not prefer that (`index.lifecycle.prefer_ilm`): there are no such policies
   here, but whoever named one did not ask for this. An index of time series stays
   until its time is over.
+
+`_lifecycle/explain` says how old an index is by what is counted here: for one
+that was put into its stream, `generation_time` is the time since its last
+change, not since its creation as in Elasticsearch.
 
 `downsampling` is kept for streams that are not time series, for which it means
 nothing, and refused for those that are. `frozen_after` changes nothing: old
@@ -689,7 +701,9 @@ object whose name says until when, and whoever removes old splits lists the
 pins first. It ends by itself, so a node that dies leaves nothing behind for
 good. A context stays for a day at most without being used and for seven days
 in all, and an index can be held at some 500 versions at a time. Clocks of
-nodes may differ by a minute.
+nodes may differ by a minute. Before a node removes pins that have ended, or
+splits that were replaced long enough ago, it asks the bucket for the time, so
+one whose clock is ahead takes nothing away too early.
 
 ### Compaction
 
