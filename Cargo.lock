@@ -2105,6 +2105,10 @@ name = "ruskdb-analysis"
 version = "0.0.1"
 dependencies = [
  "fancy-regex",
+ "frostem",
+ "icu_properties",
+ "regex",
+ "regex-automata",
  "ruskdb-common",
  "rust-stemmers",
  "serde_json",
