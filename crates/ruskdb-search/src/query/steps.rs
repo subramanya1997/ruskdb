@@ -172,10 +172,8 @@ impl Building<'_> {
             let ways = typed.ways.into_iter().map(|way| self.placed(finder.field, way, 0));
             return Ok(Box::new(DisjunctionMaxQuery::new(ways.collect())));
         }
-        // The beginning of a word is taken as it is typed, and a word that a
-        // rule knows is no typo.
-        let as_it_is = begun || !phrases.is_empty();
-        let edits = |word: &str| if as_it_is { 0 } else { matching.fuzziness.edits(word) };
+        // The beginning of a word is taken as it is typed.
+        let edits = |word: &str| if begun { 0 } else { matching.fuzziness.edits(word) };
         let word = |word: &str| finder.word(word, edits(word), begun);
         let phrases = phrases.into_iter().map(|words| finder.phrase(words, word));
         let mut each: Vec<_> = words.iter().copied().map(word).chain(phrases).collect();
