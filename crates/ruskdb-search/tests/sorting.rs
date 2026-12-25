@@ -232,3 +232,42 @@ async fn pages_begin_after_computed_dates() {
         }
     }
 }
+
+/// Dates that are compared as numbers are still written as dates.
+#[tokio::test(flavor = "multi_thread")]
+async fn dates_sorted_as_numbers_stay_dates() {
+    for format in [2, 3] {
+        let config = json!({ "name": "a", "format": format, "mapping": { "properties": {
+            "d": { "type": "date" }, "n": { "type": "date_nanos" }
+        } } });
+        let cluster = TestCluster::new();
+        cluster.create_index(serde_json::from_value(config).unwrap()).await;
+        let docs = [2, 4].map(|n| {
+            let day = format!("2020-01-0{n}");
+            json!({ "_id": n.to_string(), "d": day, "n": day })
+        });
+        cluster.ingest_docs("a", &docs).await.unwrap();
+        cluster.ingest_docs("a", &[json!({ "_id": "none" })]).await.unwrap();
+        let sorted = async |field: &str, format: Option<&str>, after: Option<&str>| {
+            let mut body = json!({ "sort": [{ field: { "numeric_type": "long" } }] });
+            if let Some(format) = format {
+                body["sort"][0][field]["format"] = format.into();
+            }
+            if let Some(after) = after {
+                body["search_after"] = json!([after]);
+            }
+            let page = cluster.search("a", body).await.unwrap();
+            page.hits.iter().map(|hit| hit.sort[0].clone()).collect::<Vec<_>>()
+        };
+        let millis = [json!(1_577_923_200_000_i64), json!(1_578_096_000_000_i64), json!(i64::MAX)];
+        assert_eq!(sorted("d", None, None).await, millis);
+        assert_eq!(sorted("d", None, Some("2020-01-03")).await, millis[1..]);
+        assert_eq!(sorted("d", None, Some("1577923200000")).await, millis[1..]);
+        for field in ["d", "n"] {
+            let written = [json!("02.01.2020"), json!("04.01.2020"), Value::Null];
+            assert_eq!(sorted(field, Some("dd.MM.yyyy"), None).await, written);
+            assert_eq!(sorted(field, Some("dd.MM.yyyy"), Some("03.01.2020")).await, written[1..]);
+            assert_eq!(sorted(field, Some("dd.MM.yyyy"), Some("02.01.2020||+1d")).await, written[1..]);
+        }
+    }
+}

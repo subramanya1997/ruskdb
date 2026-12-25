@@ -210,6 +210,7 @@ pub fn required_role(method: &Method, path: &str) -> Option<Role> {
                 | "_alias"
                 | "_aliases"
                 | "_data_stream"
+                | "_streams"
                 | "_scripts",
             ),
             _,
@@ -247,6 +248,7 @@ pub fn required_role(method: &Method, path: &str) -> Option<Role> {
         "_field_caps",
         "_mtermvectors",
         "_rank_eval",
+        "_disk_usage",
     ];
     if SEARCHES.contains(&last) || matches!(*method, Method::GET | Method::HEAD) {
         return Some(Role::Read);
@@ -393,6 +395,7 @@ mod tests {
             (Method::GET, "/logs"),
             (Method::HEAD, "/logs"),
             (Method::GET, "/logs/_stats"),
+            (Method::POST, "/logs/_disk_usage"),
             (Method::GET, "/_cat/indices"),
             (Method::GET, "/_cat/aliases/a"),
             (Method::GET, "/_stats/docs"),
@@ -432,6 +435,8 @@ mod tests {
             (Method::GET, "/_index_template/a"),
             (Method::GET, "/_data_stream/logs"),
             (Method::GET, "/_data_stream/logs/_stats"),
+            (Method::GET, "/_data_stream/logs/_options"),
+            (Method::GET, "/_streams/status"),
             (Method::GET, "/logs/_mapping/field/a"),
             (Method::POST, "/_resolve/index/logs"),
             (Method::GET, "/_scripts/a"),
@@ -483,6 +488,10 @@ mod tests {
             (Method::PUT, "/_cluster/settings"),
             (Method::POST, "/_cluster/reroute"),
             (Method::PUT, "/_data_stream/logs/_settings"),
+            (Method::PUT, "/_data_stream/logs/_options"),
+            (Method::DELETE, "/_data_stream/logs/_options"),
+            (Method::POST, "/_streams/logs.otel/_enable"),
+            (Method::POST, "/_streams/logs.otel/_disable"),
             (Method::PUT, "/_data_stream/logs/_mappings"),
             (Method::POST, "/_cluster/voting_config_exclusions"),
             (Method::DELETE, "/_cluster/voting_config_exclusions"),

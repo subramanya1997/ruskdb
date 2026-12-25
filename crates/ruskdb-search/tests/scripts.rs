@@ -478,3 +478,97 @@ async fn what_is_wrong_with_a_script_is_told() {
         assert_eq!(failure(&boats, body.clone()).await.1, wanted, "{body}");
     }
 }
+
+/// `field('name')` as a list, for each document by its id.
+async fn given(cluster: &TestCluster, name: &str, shown: &str) -> Value {
+    let script = format!("def l = []; for (x in field('{name}')) l.add({shown}); l");
+    let body = json!({ "script_fields": { "l": { "script": script } } });
+    let found = cluster.search("plain", body).await.unwrap_or_else(|error| panic!("{name}: {error}"));
+    found.hits.into_iter().map(|hit| (hit.id, hit.fields.get("l").cloned().unwrap_or_default())).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fields_without_a_column_are_read_from_the_source() {
+    let cluster = TestCluster::new();
+    let plain = |kind: &str| json!({ "type": kind, "doc_values": false });
+    let fields = json!({
+        "text": { "type": "text", "fields": { "low": { "type": "keyword", "normalizer": "lowercase",
+                                                       "doc_values": false } } },
+        "word": { "type": "keyword", "doc_values": false, "null_value": "none", "ignore_above": 4 },
+        "n": plain("long"),
+        "half": { "type": "scaled_float", "scaling_factor": 2, "doc_values": false },
+        "at": plain("date"),
+        "place": plain("geo_point"),
+        "yes": plain("boolean"),
+        "ip": plain("ip"),
+        "from": { "type": "long", "copy_to": ["n"] },
+        "in": { "properties": { "n": plain("integer") } },
+    });
+    let config = json!({ "name": "plain", "format": 3, "mapping": { "properties": fields } });
+    cluster.create_index(serde_json::from_value::<IndexConfig>(config).unwrap()).await;
+    let docs = [
+        json!({ "_id": "a", "text": ["Two Words", "A", "A"], "word": ["b", null, "b", "much too long"],
+                "n": [3, "1", 3], "from": 2, "half": [1.3, 1], "at": "2024-05-06T07:08:09.123456Z",
+                "place": [[2, 1], "3,4"], "yes": [true, false, "true"], "ip": "::1",
+                "in": [{ "n": 5 }, { "n": 4 }] }),
+        json!({ "_id": "b", "n": 7 }),
+    ];
+    cluster.ingest_docs("plain", &docs).await.unwrap();
+
+    // Sorted as a column would be, which has each word only once.
+    for (name, shown, a, b) in [
+        ("text", "x", json!(["A", "Two Words"]), Value::Null),
+        ("text.low", "x", json!(["a", "two words"]), Value::Null),
+        ("word", "x", json!(["b", "none"]), Value::Null),
+        ("n", "x", json!([1, 2, 3, 3]), json!([7])),
+        ("half", "x", json!([1.0, 1.5]), Value::Null),
+        ("at", "x.toInstant().toEpochMilli()", json!([1714979289123i64]), Value::Null),
+        ("place", "Math.round(x.lat * 1000)", json!([1000, 3000]), Value::Null),
+        ("yes", "x", json!([false, true, true]), Value::Null),
+        ("in.n", "x", json!([4, 5]), Value::Null),
+    ] {
+        assert_eq!(given(&cluster, name, shown).await, json!({ "a": a, "b": b }), "{name}");
+    }
+
+    // In whatever a script is for, and for several fields at once.
+    for (script, expected) in [
+        ("field('n').get(0) > 2", vec!["b"]),
+        ("field('n').size() + field('text').size() + field('in.n').size() == 8", vec!["a"]),
+        ("field('nope').isEmpty() && field('text').isEmpty()", vec!["b"]),
+    ] {
+        let found = cluster.search("plain", json!({ "query": { "script": { "script": script } } })).await;
+        assert_eq!(ids(&found.unwrap()), expected, "{script}");
+    }
+    let body = json!({ "size": 0, "aggs": { "t": { "terms": { "script": "field('text').get('-')" } } } });
+    let found = cluster.search("plain", body).await.unwrap().aggregations.unwrap();
+    assert_eq!(found["t"]["buckets"][0]["key"], "-");
+
+    // `doc` still wants a column, and so do addresses.
+    for script in ["field('n').size() + doc['n'].size()", "doc['text'].size()", "field('ip').size()"] {
+        let body = json!({ "script_fields": { "x": { "script": script } } });
+        assert!(cluster.search("plain", body).await.is_err(), "{script}");
+    }
+}
+
+/// Such a script has no loop that would look at the time.
+#[tokio::test(flavor = "multi_thread")]
+async fn reading_sources_ends_with_the_time_for_a_search() {
+    let cluster = TestCluster::new();
+    let fields = json!({ "n": { "type": "long", "doc_values": false } });
+    let config =
+        json!({ "name": "long", "format": 3, "mapping": { "dynamic": false, "properties": fields } });
+    cluster.create_index(serde_json::from_value::<IndexConfig>(config).unwrap()).await;
+    let numbers: Vec<u32> = (0..2_000).collect();
+    let docs: Vec<Value> = (0..300).map(|n| json!({ "n": numbers, "id": n })).collect();
+    cluster.ingest_docs("long", &docs).await.unwrap();
+
+    let body =
+        json!({ "size": 0, "timeout": "20ms", "query": { "script": { "script": "field('n').get(1) < 0" } } });
+    let began = Instant::now();
+    let whole = json!({ "size": 0, "query": { "script": { "script": "field('n').get(1) < 0" } } });
+    assert!(!cluster.search("long", whole).await.unwrap().timed_out);
+    let all = began.elapsed();
+    let began = Instant::now();
+    assert!(cluster.search("long", body).await.unwrap().timed_out);
+    assert!(began.elapsed() < all, "{:?} of {all:?}", began.elapsed());
+}

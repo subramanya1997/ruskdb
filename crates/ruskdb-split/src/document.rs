@@ -5,17 +5,18 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use ruskdb_common::{
     DOC_COUNT, Dynamic, Error, FieldMapping, FieldType, IndexConfig, KeptSource, Kind, METADATA, Mapping,
-    NewFields, Problem, Result, TIMESTAMP, java_text, token,
+    NewFields, Problem, Result, TIMESTAMP, java_text, only_a_name, token,
 };
-use ruskdb_geo::{Point, geohash, is_point_list};
+use ruskdb_geo::{NOT_NUMBERS, Point, geohash, points_in};
 use serde_json::{Map, Value};
 use tantivy::schema::{Field, Value as _};
 use tantivy::tokenizer::PreTokenizedString;
 use tantivy::{DateTime, TantivyDocument};
 
+use crate::constant::{self, ConstantField};
 use crate::features::{self, FeatureField};
 use crate::flattened::{Found, Keyed, MOST_WITH_KEYS, each_value};
-use crate::infer::{Inference, not_allowed};
+use crate::infer::{Inference, full_name, not_allowed};
 use crate::mapper::{DocMapper, Inspected, MappedField, without_words};
 use crate::ranges::ip_at;
 use crate::scripted::{Made, Tally};
@@ -58,17 +59,32 @@ pub(crate) struct Node {
     fields: Vec<usize>,
     /// The field of vectors it is.
     vector: Option<usize>,
+    /// The fields of one value for all documents that the values found here
+    /// are for.
+    constants: Vec<usize>,
     /// The fields that take its values for features.
     features: Vec<usize>,
     /// Paths of the fields that get a copy of the values.
     copy_to: Vec<String>,
     /// Whether it is a field, though maybe one nothing is indexed of.
     pub(crate) leaf: bool,
+    /// Whether it only is another name for a field, which takes no values.
+    alias: bool,
+    /// Whether new fields in it tell time series apart.
+    dimensions: bool,
     /// Whether that field takes objects. Its `children` are the keys that
     /// have fields of their own.
     pub(crate) flat: bool,
     /// Whether that field has points, one of which can be a list.
     pub(crate) point: bool,
+    /// Whether that field takes no lists of several, as positions of a series.
+    single: bool,
+    /// Whether one of its values can be an object.
+    pub(crate) takes_objects: bool,
+    /// How long the path of the object is that it lies in, if the names of
+    /// that object's fields have dots. Such a field can be a leaf and have
+    /// `children` as well.
+    pub(crate) dotted: Option<usize>,
     /// What becomes of keys that are not among `children`.
     dynamic: Dynamic,
     pub(crate) disabled: bool,
@@ -80,29 +96,45 @@ pub(crate) struct Node {
 impl Node {
     fn at(&mut self, path: &str) -> &mut Node {
         path.split('.').fold(self, |node, part| {
-            let dynamic = node.dynamic;
-            node.children.entry(part.to_string()).or_insert_with(|| Node { dynamic, ..Node::default() })
+            let (dynamic, dotted, dimensions) = (node.dynamic, node.dotted, node.dimensions);
+            let new = || Node { dynamic, dotted, dimensions, ..Node::default() };
+            node.children.entry(part.to_string()).or_insert_with(new)
         })
+    }
+
+    /// The numbers of the field that has the values, and of its sub-fields.
+    pub(crate) fn fields(&self) -> impl Iterator<Item = usize> {
+        self.fields.iter().copied()
     }
 
     pub(crate) fn find(&self, path: &str) -> Option<&Node> {
         path.split('.').try_fold(self, |node, part| node.children.get(part))
     }
 
+    /// Whether an object found here is one of fields, not a value.
+    pub(crate) fn holds_fields(&self) -> bool {
+        !self.leaf || (if self.dotted.is_some() { !self.takes_objects } else { !self.children.is_empty() })
+    }
+
     /// Takes over what the mapping says about objects and copies.
-    /// `keep` holds where the mapping says nothing about it.
-    fn describe(&mut self, name: &str, mapping: &FieldMapping, keep: Keep) -> Result<()> {
-        if matches!(mapping.kind, Kind::Nested | Kind::Passthrough) {
-            let kind = mapping.kind.name();
-            return Err(Error::invalid(format!("field [{name}]: type [{kind}] is not supported yet")));
-        }
-        if !mapping.flag("subobjects", true) || mapping.text("subobjects").is_some() {
-            return Err(Error::invalid(format!("field [{name}]: [subobjects] is not supported yet")));
+    /// `keep` holds where the mapping says nothing about it, and `before` is
+    /// how long the path of this object is.
+    fn describe(&mut self, name: &str, mapping: &FieldMapping, keep: Keep, before: usize) -> Result<()> {
+        if mapping.kind == Kind::Nested {
+            return Err(Error::invalid(format!("field [{name}]: type [nested] is not supported yet")));
         }
         let node = self.at(name);
         node.leaf = !mapping.kind.is_object();
+        node.alias = mapping.is_alias();
+        node.dimensions = mapping.has_dimensions();
         node.flat = mapping.kind == Kind::Flattened;
         node.point = mapping.kind == Kind::GeoPoint;
+        node.single = node.point && mapping.text("time_series_metric").is_some();
+        node.takes_objects = node.flat || node.point || mapping.kind.ends().is_some();
+        let length = before + usize::from(before > 0) + name.len();
+        if mapping.is_dotted() {
+            node.dotted = Some(length);
+        }
         node.disabled = !mapping.flag("enabled", true);
         if let Some(dynamic) = mapping.dynamic() {
             node.dynamic = dynamic;
@@ -112,7 +144,7 @@ impl Node {
         node.copy_to = targets.into_iter().flatten().filter_map(|t| t.as_str().map(str::to_owned)).collect();
         // Parents first, so that children inherit from them.
         for (name, field) in &mapping.properties {
-            node.describe(name, field, keep)?;
+            node.describe(name, field, keep, length)?;
         }
         Ok(())
     }
@@ -215,6 +247,18 @@ fn listed(items: &[Value], everywhere: bool) -> u64 {
     items.iter().map(count).sum()
 }
 
+/// Refuses a key that no field can have for its name.
+pub(crate) fn check_key(key: &str) -> Result<()> {
+    if !key.split('.').any(|part| part.trim().is_empty()) {
+        return Ok(());
+    }
+    let why = match key.is_empty() {
+        true => "field name cannot be an empty string".to_string(),
+        false => format!("field name cannot contain only whitespace: ['{key}']"),
+    };
+    Err(refused(format!("failed to parse: {why}"), why))
+}
+
 /// Does something to the fields of the object at `path`. Objects on the way
 /// to it are put there, unless nothing comes of it.
 fn within(
@@ -239,23 +283,22 @@ impl Tree {
         config: &IndexConfig,
         fields: &[MappedField],
         vectors: &[VectorField],
+        constants: &[ConstantField],
         features: &[FeatureField],
     ) -> Result<Self> {
-        let Mapping { properties, options } = &config.mapping;
-        if options.get("subobjects").is_some_and(|v| v != &Value::Bool(true)) {
-            return Err(Error::invalid("[subobjects] is not supported yet"));
-        }
+        let Mapping { properties, .. } = &config.mapping;
         let said = |keep: Option<&Value>| Keep::parse(&keep?.as_str()?.to_ascii_lowercase());
         let mut root = Node {
             dynamic: config.dynamic(),
             disabled: !config.mapping.flag("enabled", true),
+            dotted: config.mapping.is_dotted().then_some(0),
             keep: said(config.mapping.options.get("synthetic_source_keep")).unwrap_or_default(),
             ..Node::default()
         };
         let keep = config.setting("mapping.synthetic_source_keep");
         let keep = said(keep.as_deref()).unwrap_or_default();
         for (name, field) in properties {
-            root.describe(name, field, keep)?;
+            root.describe(name, field, keep, 0)?;
         }
         for (number, form) in forms(fields) {
             root.at(&fields[number].name).form = form;
@@ -266,6 +309,9 @@ impl Tree {
         }
         for (number, field) in vectors.iter().enumerate() {
             root.at(&field.name).vector = Some(number);
+        }
+        for (number, field) in constants.iter().enumerate() {
+            root.at(&field.source).constants.push(number);
         }
         for (number, field) in features.iter().enumerate() {
             root.at(&field.source).features.push(number);
@@ -524,12 +570,8 @@ impl DocMapper {
         draft: &mut Draft<'a>,
     ) -> Result<()> {
         for (key, value) in object {
-            if self.tree.exact && key.split('.').any(|part| part.trim().is_empty()) {
-                let why = match key.is_empty() {
-                    true => "field name cannot be an empty string".to_string(),
-                    false => format!("field name cannot contain only whitespace: ['{key}']"),
-                };
-                return Err(refused(format!("failed to parse: {why}"), why));
+            if self.tree.exact {
+                check_key(key)?;
             }
             self.entry(node, path, key, value, draft)?;
         }
@@ -547,7 +589,7 @@ impl DocMapper {
     ) -> Result<()> {
         let (name, rest) = key.split_once('.').map_or((key, None), |(name, rest)| (name, Some(rest)));
         let Some(child) = node.children.get(name) else {
-            return self.unmapped(node.dynamic, path, key, value, draft);
+            return self.unknown(node, path, key, value, draft);
         };
         if child.disabled {
             return match value {
@@ -561,12 +603,13 @@ impl DocMapper {
         }
         path.push_str(name);
         let done = match rest {
+            _ if child.alias => Err(only_a_name("write", path)),
             Some(rest) if child.flat => self.flatten(child, path, Some(rest), value, draft),
-            Some(rest) if !child.features.is_empty() => {
+            Some(rest) if !child.features.is_empty() && child.dotted.is_none() => {
                 let object = Value::Object(Map::from_iter([(rest.to_string(), value.clone())]));
                 self.found(child, path, &object, draft)
             }
-            Some(rest) if child.children.is_empty() && child.leaf => {
+            Some(rest) if child.children.is_empty() && child.leaf && child.dotted.is_none() => {
                 self.wrong_shape(child, rest, value, draft)
             }
             Some(rest) => self.entry(child, path, rest, value, draft),
@@ -591,7 +634,20 @@ impl DocMapper {
             return self.found_features(node, value, draft);
         }
         match value {
-            Value::Array(items) if !(node.point && is_point_list(items)) => {
+            Value::Array(_) if node.point => points_in(value).enumerate().try_for_each(|(at, point)| {
+                if node.single && at > 0 {
+                    let why = format!("field type for [{path}] does not accept more than single value");
+                    return Err(refused(format!("failed to parse: {why}"), why));
+                }
+                match point {
+                    Ok(point) => {
+                        self.count_listed(point.is_object().into(), draft)?;
+                        self.give_and_copy(node, path, point, draft)
+                    }
+                    Err(list) => self.refuse_list(node, list, draft),
+                }
+            }),
+            Value::Array(items) => {
                 for item in items {
                     self.count_listed(item.is_object().into(), draft)?;
                     self.found(node, path, item, draft)?;
@@ -599,20 +655,10 @@ impl DocMapper {
                 Ok(())
             }
             Value::Object(_) if node.flat => self.flatten(node, path, None, value, draft),
-            Value::Object(object) if !node.leaf || !node.children.is_empty() => {
-                self.object(node, path, object, draft)
-            }
-            _ if node.leaf => {
-                self.give(node, value, draft)?;
-                if !value.is_null() {
-                    for target in &node.copy_to {
-                        if node.point && !value.is_string() {
-                            return Err(not_copied(path, &node.copy_to));
-                        }
-                        self.copy(target, value, draft)?;
-                    }
-                }
-                Ok(())
+            Value::Object(object) if node.holds_fields() => self.object(node, path, object, draft),
+            _ if node.leaf => self.give_and_copy(node, path, value, draft),
+            _ if node.dotted.is_some_and(|before| before < path.len()) => {
+                self.unknown(node, path, "", value, draft)
             }
             Value::Null => Ok(()),
             _ if self.tree.exact => Err(not_an_object(path)),
@@ -620,23 +666,74 @@ impl DocMapper {
         }
     }
 
-    /// Adds one value to the field that has it and to its sub-fields. Of a
-    /// point, those that are no points themselves get the geohash.
+    /// Adds one value to the field at `path`, and where that is copied to.
+    fn give_and_copy<'a>(
+        &'a self,
+        node: &'a Node,
+        path: &str,
+        value: &Value,
+        draft: &mut Draft<'a>,
+    ) -> Result<()> {
+        self.give(node, value, draft)?;
+        if value.is_null() {
+            return Ok(());
+        }
+        for target in &node.copy_to {
+            if node.point && !value.is_string() {
+                return Err(not_copied(path, &node.copy_to));
+            }
+            self.copy(target, value, draft)?;
+        }
+        Ok(())
+    }
+
+    /// A list among the values for points that is none.
+    fn refuse_list<'a>(&'a self, node: &'a Node, list: &Value, draft: &mut Draft<'a>) -> Result<()> {
+        let own = node.fields.iter().map(|number| &self.fields[*number]).find(|field| !field.sub_field);
+        let Some(field) = own else { return Ok(()) };
+        if !field.ignore_malformed {
+            return Err(unreadable(&field.name, field.kind, draft.id, list, NOT_NUMBERS.into()));
+        }
+        draft.ignored.insert(Cow::Borrowed(&field.name));
+        Ok(())
+    }
+
+    /// Adds one value to the field that has it and to its sub-fields. Those of
+    /// a point get the geohash of what it was read as, if it was.
     fn give<'a>(&'a self, node: &'a Node, value: &Value, draft: &mut Draft<'a>) -> Result<()> {
+        self.compare(node, value, draft)?;
         if !node.point || node.fields.len() < 2 {
             return node.fields.iter().try_for_each(|number| self.add(*number, value, draft));
         }
-        let own = node.fields.iter().map(|number| &self.fields[*number]).find(|field| !field.sub_field);
-        let hash = match own.map(|field| field.taken(value)) {
-            Some(Ok(Some(Scalar::Point(point)))) => Some(Value::String(geohash(point, usize::MAX))),
-            _ => None,
-        };
-        for number in &node.fields {
-            match (self.fields[*number].kind, &hash) {
-                (Kind::GeoPoint, _) => self.add(*number, value, draft)?,
-                (_, Some(hash)) => self.add(*number, hash, draft)?,
-                _ => {}
+        let mut hash = None;
+        for number in node.fields.iter().filter(|number| !self.fields[**number].sub_field) {
+            self.add(*number, value, draft)?;
+            if let Ok(Some(Scalar::Point(point))) = self.fields[*number].taken(value) {
+                hash = Some(Value::String(geohash(point, usize::MAX)));
             }
+        }
+        let Some(hash) = hash else { return Ok(()) };
+        let mut others = node.fields.iter().filter(|number| self.fields[**number].sub_field);
+        others.try_for_each(|number| self.add(*number, &hash, draft))
+    }
+
+    /// Compares a value with that of the constant fields it is for. The first
+    /// value there is becomes the one of the index.
+    fn compare(&self, node: &Node, value: &Value, draft: &mut Draft<'_>) -> Result<()> {
+        for number in &node.constants {
+            let field = &self.constants[*number];
+            if field.is_sub_field() && value.is_null() {
+                continue;
+            }
+            let Some(told) = field.take(draft.id, value)? else { continue };
+            let (parent, key) = field.name.rsplit_once('.').unwrap_or(("", &field.name));
+            within(&mut draft.missing.properties, parent, |fields| {
+                if let Some(first) = fields.get(key) {
+                    return constant::take(&field.name, first, draft.id, value).map(drop);
+                }
+                fields.insert(key.to_string(), told);
+                Ok(())
+            })?;
         }
         Ok(())
     }
@@ -742,12 +839,15 @@ impl DocMapper {
             return Ok(());
         }
         let object = Value::Object(Map::from_iter([(rest.to_string(), value.clone())]));
+        node.vector.map_or(Ok(()), |number| self.add_vector(number, &object, draft))?;
+        self.compare(node, &object, draft)?;
         node.fields.iter().try_for_each(|number| self.add(*number, &object, draft))
     }
 
     fn copy<'a>(&'a self, target: &str, value: &Value, draft: &mut Draft<'a>) -> Result<()> {
         let root = &self.tree.root;
         match root.find(target) {
+            Some(Node { alias: true, .. }) => Err(only_a_name("copy", target)),
             Some(Node { vector: Some(number), .. }) => self.add_vector(*number, value, draft),
             Some(node) => {
                 self.add_features(node, value, draft)?;
@@ -755,6 +855,50 @@ impl DocMapper {
             }
             None => self.entry(root, &mut String::new(), target, value, draft),
         }
+    }
+
+    /// What is at `key`, or at `path` itself if that is empty, where the
+    /// mapping has nothing.
+    fn unknown(
+        &self,
+        node: &Node,
+        path: &str,
+        key: &str,
+        value: &Value,
+        draft: &mut Draft<'_>,
+    ) -> Result<()> {
+        let Some(before) = node.dotted else { return self.unmapped(node.dynamic, path, key, value, draft) };
+        // The object that it lies in, and the rest of its path.
+        let (parent, inside) = path.split_at(before);
+        let inside = [inside.trim_start_matches('.'), key];
+        let name = inside.into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(".");
+        let full = if parent.is_empty() { name.clone() } else { format!("{parent}.{name}") };
+        let is_sub_field = self.number(&full).is_some_and(|number| self.fields[number].sub_field);
+        if is_sub_field || self.is_other_name(&full) {
+            return Ok(());
+        }
+        match (node.dynamic, &self.tree.inference) {
+            (Dynamic::Strict, Some(rules)) if !value.is_object() && rules.is_runtime(&full) => Ok(()),
+            (Dynamic::Strict, _) => Err(not_allowed(parent, &name).into()),
+            (dynamic @ (Dynamic::True | Dynamic::Runtime), Some(inference)) => {
+                self.count_new(value, draft)?;
+                let NewFields { properties, runtime } = &mut draft.missing;
+                let (taken, brought) = (&self.others, &mut draft.brought);
+                let mut finder =
+                    inference.finder(draft.id, taken, node.dimensions, runtime, brought, &mut draft.ignored);
+                within(properties, parent, |fields| finder.add_dotted(fields, dynamic, parent, &name, value))
+            }
+            _ => self.unmapped(node.dynamic, parent, &name, value, draft),
+        }
+    }
+
+    /// Counts the objects in lists of something that is not mapped yet.
+    fn count_new(&self, value: &Value, draft: &mut Draft<'_>) -> Result<()> {
+        if self.tree.max_listed_objects == u64::MAX {
+            return Ok(());
+        }
+        let value = std::slice::from_ref(value);
+        self.count_listed(listed(value, true) - u64::from(value[0].is_object()), draft)
     }
 
     /// How many documents this one stands for.
@@ -821,8 +965,19 @@ impl DocMapper {
         if self.tree.exact && parent.is_empty() && key == DOC_COUNT {
             return self.stands_for(value, draft);
         }
+        // The field of that name lies in a `passthrough` object.
+        if !self.others.is_empty() {
+            let name = if parent.is_empty() { key.to_owned() } else { format!("{parent}.{key}") };
+            if self.is_other_name(&name) {
+                return Ok(());
+            }
+        }
         match (dynamic, &self.tree.inference) {
-            (Dynamic::Strict, Some(rules)) if !value.is_object() && rules.is_runtime(parent, key) => Ok(()),
+            (Dynamic::Strict, Some(rules))
+                if !value.is_object() && !key.contains('.') && rules.is_runtime(&full_name(parent, key)) =>
+            {
+                Ok(())
+            }
             (Dynamic::Strict, _) => {
                 let name = key.split('.').next().unwrap_or(key);
                 let path = if parent.is_empty() { key.to_string() } else { format!("{parent}.{key}") };
@@ -831,12 +986,11 @@ impl DocMapper {
                 Err(why.into())
             }
             (Dynamic::True | Dynamic::Runtime, Some(inference)) => {
-                if self.tree.max_listed_objects != u64::MAX {
-                    let value = std::slice::from_ref(value);
-                    self.count_listed(listed(value, true) - u64::from(value[0].is_object()), draft)?;
-                }
+                self.count_new(value, draft)?;
                 let NewFields { properties, runtime } = &mut draft.missing;
-                let mut finder = inference.finder(draft.id, runtime, &mut draft.brought, &mut draft.ignored);
+                let (taken, brought) = (&self.others, &mut draft.brought);
+                let mut finder =
+                    inference.finder(draft.id, taken, false, runtime, brought, &mut draft.ignored);
                 within(properties, parent, |fields| finder.add(fields, dynamic, parent, key, value))
             }
             _ => match &self.series {
@@ -873,7 +1027,7 @@ impl DocMapper {
             });
         }
         self.add_features(node, value, draft)?;
-        node.fields.iter().try_for_each(|number| self.add(*number, value, draft))?;
+        self.give(node, value, draft)?;
         match (value, node.features.first()) {
             (Value::Null, _) => Ok(()),
             (Value::Object(_), Some(number)) if !node.copy_to.is_empty() => {
@@ -896,28 +1050,29 @@ impl DocMapper {
     }
 
     fn add_vector(&self, number: usize, value: &Value, draft: &mut Draft<'_>) -> Result<()> {
+        let field = &self.vectors[number];
+        if draft.vectors.iter().any(|vector| vector.field == field.name) {
+            let why = format!(
+                "Field [{}] of type [dense_vector] doesn't support indexing multiple values for the same field in \
+                 the same document",
+                field.name
+            );
+            return Err(refused(format!("failed to parse: {why}"), why));
+        }
         if value.is_null() {
             return Ok(());
         }
-        match vectors::take(&self.vectors[number], draft.id, value)? {
-            Taken::Vector(vector) if draft.vectors.iter().any(|other| other.field == vector.field) => {
-                let why = format!(
-                    "Field [{}] of type [dense_vector] doesn't support indexing multiple values for the same \
-                     field in the same document",
-                    vector.field
-                );
-                Err(refused(format!("failed to parse: {why}"), why))
-            }
+        match vectors::take(field, draft.id, value)? {
             Taken::Vector(vector) => {
                 draft.vectors.push(vector);
                 Ok(())
             }
             // The first vector there is says how long they are.
-            Taken::Completed(field) => {
-                let name = &self.vectors[number].name;
+            Taken::Completed(completed) => {
+                let name = &field.name;
                 let (parent, key) = name.rsplit_once('.').unwrap_or(("", name));
                 within(&mut draft.missing.properties, parent, |fields| {
-                    fields.insert(key.to_string(), field);
+                    fields.insert(key.to_string(), completed);
                     Ok(())
                 })
             }

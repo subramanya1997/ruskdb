@@ -4,6 +4,7 @@ mod columns;
 mod document;
 mod features;
 mod fields;
+mod lookups;
 mod vectors;
 
 use std::collections::HashMap;
@@ -13,7 +14,7 @@ use ruskdb_common::{DOC_COUNT, Error, KeptSource, MODE_FIELD, Problem, Result};
 use ruskdb_script::Context;
 use ruskdb_split::{DocNumbers, SplitNumbers, read_error};
 use serde_json::value::RawValue;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use tantivy::query::{EnableScoring, Explanation, Query, Scorer};
 use tantivy::schema::{Schema, Value as _};
 use tantivy::{DocAddress, DocId, TantivyDocument};
@@ -38,6 +39,8 @@ pub(crate) use document::{Document, Held, values_at};
 pub(crate) use features::no_column;
 pub(crate) use fields::stored_values;
 use fields::{FieldPlan, StoredPlan};
+use lookups::LookupPlan;
+pub(crate) use lookups::Sought;
 use vectors::VectorPlan;
 pub(crate) use vectors::is_long;
 
@@ -66,6 +69,7 @@ pub(crate) struct Fetcher {
     reshapes: bool,
     columns: Vec<ColumnAsked>,
     vectors: VectorPlan,
+    lookups: Option<LookupPlan>,
     scripts: Vec<Scripted>,
     version: bool,
     seq_no: bool,
@@ -147,6 +151,8 @@ impl Fetcher {
         named.reverse();
         named.sort_by(|a, b| a.0.cmp(&b.0));
         named.dedup_by(|a, b| a.0 == b.0);
+        let count = named.len();
+        named.sort_by_key(|(name, _)| place_of_name(name, count));
         let (vectors, filter) = VectorPlan::resolve(request, ctx)?;
         Ok(Self {
             ctx: ctx.clone(),
@@ -161,6 +167,7 @@ impl Fetcher {
                 && *builder.mapper().kept_source() != KeptSource::Synthetic,
             columns,
             vectors,
+            lookups: LookupPlan::resolve(&request.fields, ctx, index, occasion)?,
             scripts,
             version: request.version,
             seq_no: request.seq_no_primary_term,
@@ -195,6 +202,7 @@ impl Fetcher {
             || self.about
             || self.columns.iter().any(ColumnAsked::is_number)
             || self.fields.system.iter().any(|name| name == "_version")
+            || self.lookups.as_ref().is_some_and(LookupPlan::needs_numbers)
     }
 
     /// Loads one hit. Call from a blocking thread.
@@ -208,6 +216,9 @@ impl Fetcher {
         self.timed(Step::Whole, || {
             let mut hit = self.read(split, numbers, candidate, opened)?;
             self.run_scripts(split, candidate, opened, &mut hit);
+            if let Some(lookups) = &self.lookups {
+                hit.sought = lookups.read(split, numbers, candidate, opened)?;
+            }
             Ok(hit)
         })
     }
@@ -366,7 +377,7 @@ impl Fetcher {
 
     fn name_clauses(&self, split: &SplitStats, hits: &mut [(&Candidate, &mut Hit)]) -> Result<()> {
         let scoring = EnableScoring::enabled_from_statistics_provider(split, split.searcher());
-        let mut matched: Vec<Map<String, Value>> = vec![Map::new(); hits.len()];
+        let mut matched: Vec<Vec<(String, Value)>> = vec![Vec::new(); hits.len()];
         for (name, query) in &self.named {
             let weight = query.weight(scoring).map_err(err)?;
             let mut open: Option<(u32, Box<dyn Scorer>)> = None;
@@ -378,13 +389,13 @@ impl Fetcher {
                 }
                 let Some((_, scorer)) = &mut open else { continue };
                 if scorer.doc() == doc || (scorer.doc() < doc && scorer.seek(doc) == doc) {
-                    matched.insert(name.clone(), single(scorer.score()));
+                    matched.push((name.clone(), single(scorer.score())));
                 }
             }
         }
         for ((_, hit), matched) in hits.iter_mut().zip(matched).filter(|(_, matched)| !matched.is_empty()) {
             hit.matched_queries = Some(match self.named_scores {
-                true => Value::Object(matched),
+                true => Value::Object(matched.into_iter().collect()),
                 false => matched.into_iter().map(|(name, _)| Value::from(name)).collect(),
             });
         }
@@ -440,6 +451,14 @@ impl Fetcher {
         }
         Ok(())
     }
+}
+
+/// Where the reference has a name among `count` others: the order of a hash
+/// table of Java, which clients see in the list of the clauses that match.
+fn place_of_name(name: &str, count: usize) -> u32 {
+    let places = (count * 4).div_ceil(3).next_power_of_two().max(16) as u32;
+    let hash = name.encode_utf16().fold(0u32, |hash, unit| hash.wrapping_mul(31).wrapping_add(unit.into()));
+    (hash ^ hash >> 16) & (places - 1)
 }
 
 /// Fills in what the scores of hits are made of.

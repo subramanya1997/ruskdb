@@ -517,7 +517,7 @@ async fn read(
             let Some(vectors) = vectors.field(&field) else { continue };
             let mut vectors = VectorReader::new(vectors.clone())?;
             for (at, doc) in of_segment {
-                match vectors.of(doc.doc_id)? {
+                match vectors.of(doc.doc_id)?.map(|vector| vector.numbers) {
                     Some(Numbers::Floats(numbers)) => found.push((*at, numbers)),
                     Some(Numbers::Bytes(numbers)) => {
                         found.push((*at, numbers.into_iter().map(f32::from).collect()));

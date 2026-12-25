@@ -1,8 +1,9 @@
 //! Clauses about points on the earth.
 
-use ruskdb_common::{FieldType, Problem, Result, java_text};
-use ruskdb_geo::{Area, Block, GridError, Point, Polygon, geohash_block, geohash_corners, is_point_list};
-use ruskdb_geo::{metres_of, read_unchecked, tile_block};
+use ruskdb_common::{FieldType, Problem, Result};
+use ruskdb_geo::{
+    Area, Block, GridError, Point, Polygon, geohash_block, metres_of, point_of_geohash, tile_block,
+};
 use ruskdb_split::MappedField;
 use serde_json::{Map, Value};
 use tantivy::query::{EmptyQuery, Query};
@@ -10,7 +11,7 @@ use tantivy::query::{EmptyQuery, Query};
 use super::Building;
 use super::options::{Options, illegal, not_a_number, not_yet, on_shard, token};
 use super::options::{scalar_text, unfit, unreadable};
-use crate::geo::{Beyond, WithinQuery, around, asked_point, invalid, no_point, off_the_earth, unit};
+use crate::geo::{Beyond, Sides, WithinQuery, around, asked_point, invalid, no_point, off_the_earth, unit};
 
 fn unexpected(clause: &str, name: &str) -> ruskdb_common::Error {
     if clause == "geo_polygon" {
@@ -46,6 +47,30 @@ fn not_created(before: &str, why: String) -> ruskdb_common::Error {
 
 fn failed_to_create(why: String) -> ruskdb_common::Error {
     not_created("failed to create query: ", why)
+}
+
+/// Where a circle has its centre. Unlike elsewhere, an object may name a cell.
+fn centre(field: &str, value: &Value) -> Result<Point> {
+    let given = match value {
+        Value::Object(given) => given,
+        Value::Number(number) => return Ok(asked_point(&Value::String(number.to_string()))?),
+        value => return Ok(asked_point(value)?),
+    };
+    if !given.keys().all(|key| matches!(&**key, "lat" | "lon" | "geohash")) {
+        return Err(unsupported("geo_distance", field));
+    }
+    let mut others = given.clone();
+    match others.remove("geohash") {
+        None | Some(Value::Null) => Ok(asked_point(&Value::Object(others))?),
+        // The later one would count, and their order is not known here.
+        Some(_) if !others.is_empty() => {
+            Err(not_yet("[geo_distance] with a [geohash] beside [lat] or [lon]"))
+        }
+        Some(cell) => {
+            let cell = scalar_text(&cell).map_err(|_| unsupported("geo_distance", field))?;
+            Ok(point_of_geohash(&cell).map_err(no_point)?)
+        }
+    }
 }
 
 /// The one field that a clause names beside its options.
@@ -97,7 +122,13 @@ impl Building<'_> {
         let clause = options.clause;
         let is_polygon = clause == "geo_polygon";
         let ignores = options.flag("ignore_unmapped", false)?;
+        let unsupported = |kind: &str| {
+            unfit(format!("Field [{name}] is of unsupported type [{kind}] for [{clause}] query"))
+        };
         let Some(field) = self.index.mapped(name) else {
+            if self.index.mapper.lookup(name).is_some() {
+                return Err(unsupported("lookup"));
+            }
             let kind = if is_polygon { "geo_point" } else { "geo" };
             return if ignores {
                 Ok(None)
@@ -107,13 +138,10 @@ impl Building<'_> {
         };
         let is_refused = is_polygon && field.runtime.is_some();
         if field.field_type != FieldType::Point || is_refused {
-            return Err(unfit(match is_polygon {
-                true => format!("field [{name}] is not a geo_point field"),
-                false => format!(
-                    "Field [{name}] is of unsupported type [{}] for [{clause}] query",
-                    self.type_name(name)
-                ),
-            }));
+            return Err(match is_polygon {
+                true => unfit(format!("field [{name}] is not a geo_point field")),
+                false => unsupported(self.type_name(name)),
+            });
         }
         if !field.indexed && !field.fast {
             return Err(failed_to_create(format!(
@@ -171,14 +199,7 @@ impl Building<'_> {
         let Some((name, value)) = field_beside(&options, &KNOWN)? else {
             return Err(illegal("fieldName must not be null or empty"));
         };
-        let value = match value {
-            Value::Number(number) => &Value::String(number.to_string()),
-            Value::Object(point) if !point.keys().all(|key| matches!(&**key, "lat" | "lon" | "geohash")) => {
-                return Err(unsupported("geo_distance", name));
-            }
-            value => value,
-        };
-        let mut centre = asked_point(value)?;
+        let mut centre = centre(name, value)?;
         if beyond != Beyond::IsRefused {
             centre = around(centre)?;
         } else if let Some((what, value)) = off_the_earth(centre) {
@@ -194,13 +215,19 @@ impl Building<'_> {
         let options = Options::body(CLAUSE, body)?;
         let nothing = || no_point(format!("failed to parse [{CLAUSE}] query. bounding box not provided"));
         let (name, sides) = match field_beside(&options, &["validation_method", "ignore_unmapped"])? {
-            Some((name, Value::Object(sides))) => (name, Sides::read(sides)?),
+            Some((name, Value::Object(sides))) => {
+                let sides = Sides::read(sides).map_err(|problem| match problem.kind {
+                    "number_format_exception" => problem.into(),
+                    _ => unparsed(CLAUSE, problem.reason),
+                })?;
+                (name, sides)
+            }
             Some((_, Value::Null | Value::Array(_))) | None => return Err(nothing().into()),
             Some((name, _)) => return Err(unexpected(CLAUSE, name)),
         };
-        let (beyond, sides) = (beyond(&options)?, sides.complete()?);
+        let (beyond, sides) = (beyond(&options)?, complete(sides)?);
         let (south_west, north_east) = match beyond {
-            Beyond::GoesAround => sides.around()?,
+            Beyond::GoesAround => corners_around(sides)?,
             Beyond::IsRefused | Beyond::IsTaken => {
                 let Sides { top, left, bottom, right } = sides;
                 let ends = [
@@ -323,122 +350,37 @@ fn blocks_text(name: &str, area: &Area) -> String {
     area.blocks().iter().map(text).collect::<Vec<_>>().join(" ")
 }
 
-/// Where a box ends. Not a number where that is not known.
-#[derive(Debug, Clone, Copy)]
-struct Sides {
-    top: f64,
-    left: f64,
-    bottom: f64,
-    right: f64,
+/// The sides, if all are known and go together.
+fn complete(sides: Sides) -> Result<Sides> {
+    let Sides { top, left, bottom, right } = sides;
+    for (name, side) in [
+        ("top latitude", top),
+        ("bottom latitude", bottom),
+        ("left longitude", left),
+        ("right longitude", right),
+    ] {
+        if !side.is_finite() {
+            let shown = if side.is_nan() { "NaN".into() } else { format!("{side:?}") };
+            return Err(illegal(format!("{name} is invalid: {shown}")));
+        }
+    }
+    if top < bottom {
+        return Err(illegal(format!("top is below bottom corner: {top:?} vs. {bottom:?}")));
+    }
+    Ok(sides)
 }
 
-impl Sides {
-    fn read(given: &Map<String, Value>) -> Result<Self> {
-        const CLAUSE: &str = "geo_bounding_box";
-        let mut sides = Self { top: f64::NAN, left: f64::NAN, bottom: f64::NAN, right: f64::NAN };
-        for (name, value) in given {
-            let Sides { top, left, bottom, right } = &mut sides;
-            let (lat, lon) = match name.as_str() {
-                "wkt" if given.len() > 1 => {
-                    return Err(unparsed(
-                        CLAUSE,
-                        "failed to parse bounding box. Conflicting definition found using well-known text and \
-                         explicit corners.",
-                    ));
-                }
-                "wkt" => {
-                    let text = value.as_str().and_then(box_of_text);
-                    return text.ok_or_else(|| unparsed(CLAUSE, "failed to parse WKT bounding box"));
-                }
-                "top" => (Some((top, true)), None),
-                "bottom" => (Some((bottom, false)), None),
-                "left" => (None, Some((left, false))),
-                "right" => (None, Some((right, true))),
-                "top_left" => (Some((top, true)), Some((left, false))),
-                "top_right" => (Some((top, true)), Some((right, true))),
-                "bottom_left" => (Some((bottom, false)), Some((left, false))),
-                "bottom_right" => (Some((bottom, false)), Some((right, true))),
-                other => {
-                    let why = format!("failed to parse bounding box. unexpected field [{other}]");
-                    return Err(unparsed(CLAUSE, why));
-                }
-            };
-            let (low, high) = match (&lat, &lon) {
-                (Some(_), Some(_)) => corner(value).map_err(|why| unparsed(CLAUSE, why))?,
-                _ => {
-                    let number = value.as_f64().or_else(|| value.as_str()?.trim().parse().ok());
-                    let number = number.ok_or_else(|| not_a_number(&java_text(value)))?;
-                    (Point::new(number, number), Point::new(number, number))
-                }
-            };
-            if let Some((side, is_high)) = lat {
-                *side = if is_high { high.lat } else { low.lat };
-            }
-            if let Some((side, is_high)) = lon {
-                *side = if is_high { high.lon } else { low.lon };
-            }
-        }
-        Ok(sides)
+/// The south-western and the north-eastern corner of a box, on the earth. Once
+/// around it is the same as all of it.
+fn corners_around(sides: Sides) -> Result<(Point, Point)> {
+    let Sides { top, left, bottom, right } = sides;
+    let is_all = right > left && (right - left) % 360.0 == 0.0;
+    // Going over a pole, a corner gets to the other side of the earth.
+    let north_west = around(Point::new(top, if is_all { 0.0 } else { left }))?;
+    let south_east = around(Point::new(bottom, if is_all { 0.0 } else { right }))?;
+    if north_west.lat < south_east.lat {
+        return Err(failed_to_create("max y cannot be less than min y".into()));
     }
-
-    fn complete(self) -> Result<Self> {
-        let Self { top, left, bottom, right } = self;
-        for (name, side) in [
-            ("top latitude", top),
-            ("bottom latitude", bottom),
-            ("left longitude", left),
-            ("right longitude", right),
-        ] {
-            if !side.is_finite() {
-                let shown = if side.is_nan() { "NaN".into() } else { format!("{side:?}") };
-                return Err(illegal(format!("{name} is invalid: {shown}")));
-            }
-        }
-        if top < bottom {
-            return Err(illegal(format!("top is below bottom corner: {top:?} vs. {bottom:?}")));
-        }
-        Ok(self)
-    }
-
-    /// Its south-western and its north-eastern corner, on the earth. Once
-    /// around it is the same as all of it.
-    fn around(self) -> Result<(Point, Point)> {
-        let Self { top, left, bottom, right } = self;
-        let is_all = right > left && (right - left) % 360.0 == 0.0;
-        // Going over a pole, a corner gets to the other side of the earth.
-        let north_west = around(Point::new(top, if is_all { 0.0 } else { left }))?;
-        let south_east = around(Point::new(bottom, if is_all { 0.0 } else { right }))?;
-        let (west, east) = if is_all { (-180.0, 180.0) } else { (north_west.lon, south_east.lon) };
-        Ok((Point::new(south_east.lat, west), Point::new(north_west.lat, east)))
-    }
-}
-
-/// A corner of a box, twice. If it is a cell, the box begins and ends with
-/// it: then these are the first and the last corner of the cell.
-fn corner(value: &Value) -> Result<(Point, Point), String> {
-    if let Value::String(text) = value
-        && !text.contains(',')
-        && !text.to_ascii_lowercase().contains("point")
-    {
-        return geohash_corners(text);
-    }
-    if value.as_array().is_some_and(|items| !is_point_list(items)) {
-        return Err("numeric value expected".into());
-    }
-    read_unchecked(value, false).map(|point| (point, point))
-}
-
-/// `BBOX (left, right, top, bottom)`.
-fn box_of_text(text: &str) -> Option<Sides> {
-    let text = text.trim();
-    let (name, rest) = text.split_at_checked(4)?;
-    let inside = rest.trim().strip_prefix('(')?.strip_suffix(')')?;
-    let numbers = inside.split(',').take(5).map(|number| number.trim().parse::<f64>().ok());
-    let numbers: Vec<f64> = numbers.collect::<Option<_>>()?;
-    match numbers[..] {
-        [left, right, top, bottom] if name.eq_ignore_ascii_case("bbox") => {
-            Some(Sides { top, left, bottom, right })
-        }
-        _ => None,
-    }
+    let (west, east) = if is_all { (-180.0, 180.0) } else { (north_west.lon, south_east.lon) };
+    Ok((Point::new(south_east.lat, west), Point::new(north_west.lat, east)))
 }

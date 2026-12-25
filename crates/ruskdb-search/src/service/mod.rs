@@ -2,6 +2,8 @@
 
 mod capabilities;
 mod contexts;
+mod disk_usage;
+mod elsewhere;
 mod everywhere;
 mod failures;
 mod finish;
@@ -14,11 +16,12 @@ mod possible;
 mod retrievers;
 mod snapshot;
 mod suggestions;
+mod trial;
 mod validate;
 mod vectors;
 mod vocabulary;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
@@ -41,11 +44,11 @@ use tantivy::{Executor, Index, ReloadPolicy, Searcher};
 use tokio::sync::OnceCell;
 
 use self::everywhere::Everywhere;
-use crate::aggs;
+use crate::aggs::{self, MAX_BUCKETS};
 use crate::leaf::SplitStats;
 use crate::query::constants::asks_index_name;
 use crate::query::mishap::Mishap;
-use crate::query::{QueryBuilder, changes_with_time};
+use crate::query::{QueryBuilder, changes_with_time, has_fleeting_fields};
 use crate::ranking::SortValue;
 use crate::request::{RuntimeMappings, SearchRequest, SourceFilter, StoredFields, TrackTotal};
 use crate::response::{Hit, SearchResponse};
@@ -54,8 +57,10 @@ use crate::suggest::Vocabulary;
 use crate::turn;
 
 pub use capabilities::FieldsAsked;
+pub use disk_usage::{DiskUsage, FieldUsage};
 pub use snapshot::Snapshot;
-pub use validate::Validated;
+pub use trial::Trial;
+pub use validate::{Validated, Validation};
 pub use vectors::{Given, VectorsAsked, WordFilter};
 pub use vocabulary::SuggestResponse;
 
@@ -122,8 +127,6 @@ pub(crate) struct QueryContext {
     pub number: Option<u64>,
     pub config: Arc<IndexConfig>,
     pub builder: QueryBuilder,
-    /// The fields whose values are copied to another, by that one.
-    copies: BTreeMap<String, Vec<String>>,
     /// Fields that sources are returned without unless they are asked for.
     pub long_fields: Vec<String>,
 }
@@ -132,27 +135,19 @@ impl QueryContext {
     fn new(config: &IndexConfig) -> Result<Self> {
         static LAST: AtomicU64 = AtomicU64::new(0);
         let number = LAST.fetch_add(1, Relaxed);
-        let mut copies: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for leaf in config.mapping.leaves() {
-            let targets = leaf.field.options.get("copy_to").and_then(Value::as_array);
-            for target in targets.into_iter().flatten().filter_map(Value::as_str) {
-                copies.entry(target.to_string()).or_default().push(leaf.path.clone());
-            }
-        }
         let builder = QueryBuilder::for_index(config)?;
         let long = config.mapping.leaves().into_iter().filter(|leaf| crate::fetch::is_long(leaf.field.kind));
         let long_fields = match builder.mapper().system_fields() {
             Some(_) => long.map(|leaf| leaf.path).collect(),
             None => Vec::new(),
         };
-        Ok(Self { number: Some(number), config: Arc::new(config.clone()), builder, copies, long_fields })
+        Ok(Self { number: Some(number), config: Arc::new(config.clone()), builder, long_fields })
     }
 
     fn with_runtime(&self, definitions: &Map<String, Value>) -> Result<Self> {
         let builder = self.builder.with_runtime(definitions)?;
-        let (config, copies, long_fields) =
-            (self.config.clone(), self.copies.clone(), self.long_fields.clone());
-        Ok(Self { number: None, config, builder, copies, long_fields })
+        let (config, long_fields) = (self.config.clone(), self.long_fields.clone());
+        Ok(Self { number: None, config, builder, long_fields })
     }
 
     /// A setting of the index that is a number, which may be given as text.
@@ -179,7 +174,7 @@ impl QueryContext {
 
     /// The fields whose values are copied to this one.
     pub fn copied_to(&self, name: &str) -> impl Iterator<Item = &str> {
-        self.copies.get(name).into_iter().flatten().map(String::as_str)
+        self.builder.fields().copied_to(name)
     }
 }
 
@@ -259,11 +254,12 @@ struct Inner {
     /// How far scrolls have come, and what has been closed, by the key of
     /// the context.
     contexts_seen: moka::sync::Cache<String, contexts::Remembered>,
-    metric_rules: OnceLock<MetricRules>,
+    metric_rules: OnceLock<Rule<MetricScripts>>,
+    bucket_rule: OnceLock<Rule<usize>>,
 }
 
-/// Finds out which scripts scripted metrics may have at the moment.
-pub type MetricRules = Box<dyn Fn() -> BoxFuture<'static, Result<MetricScripts>> + Send + Sync>;
+/// Finds out what a setting of the cluster is at the moment.
+pub type Rule<T> = Box<dyn Fn() -> BoxFuture<'static, Result<T>> + Send + Sync>;
 
 /// Which indexes a search is about: an expression, and how it is taken.
 #[derive(Debug, Clone, Copy)]
@@ -315,11 +311,22 @@ struct Moment<'a> {
     after: Option<&'a [SortValue]>,
     /// The splits of all indexes, where scores go by them together.
     everywhere: Option<&'a Everywhere<'a>>,
+    /// The lookups it is made for, if it is for any.
+    behind: Option<elsewhere::Behind<'a>>,
+    /// How many the answer may have.
+    most_buckets: usize,
 }
 
 impl Moment<'_> {
     fn begin() -> Self {
-        Self { started: Instant::now(), now: crate::query::now(), after: None, everywhere: None }
+        Self {
+            started: Instant::now(),
+            now: crate::query::now(),
+            after: None,
+            everywhere: None,
+            behind: None,
+            most_buckets: MAX_BUCKETS,
+        }
     }
 }
 
@@ -368,14 +375,21 @@ impl SearchService {
                 id_hashes: IdHashes::default(),
                 contexts_seen: contexts::Remembered::cache(),
                 metric_rules: OnceLock::new(),
+                bucket_rule: OnceLock::new(),
             }),
         }
     }
 
     /// Restricts the scripts of scripted metrics, for good. Without rules any
     /// may run.
-    pub fn restrict_metrics(&self, rules: MetricRules) {
+    pub fn restrict_metrics(&self, rules: Rule<MetricScripts>) {
         let _ = self.inner.metric_rules.set(rules);
+    }
+
+    /// Limits how many buckets an answer may have, for good. It never has
+    /// more than [`MAX_BUCKETS`].
+    pub fn limit_buckets(&self, rule: Rule<usize>) {
+        let _ = self.inner.bucket_rule.set(rule);
     }
 
     /// Drops every open split reader and every local split copy, so the
@@ -634,6 +648,13 @@ impl SearchService {
         }))
     }
 
+    async fn most_buckets(&self, aggs: Option<&Arc<aggs::Request>>) -> Result<usize> {
+        match self.inner.bucket_rule.get() {
+            Some(rule) if aggs.is_some_and(|aggs| aggs.has_buckets) => Ok(rule().await?.min(MAX_BUCKETS)),
+            _ => Ok(MAX_BUCKETS),
+        }
+    }
+
     /// The versions and sequence numbers in an open split of an index.
     async fn numbers(&self, index: &str, split: &OpenSplit) -> Result<Arc<SplitNumbers>> {
         let Numbers { first_seq_no, versions, opened } = &*split.numbers;
@@ -748,6 +769,10 @@ impl SearchService {
         for target in self.resolve(scope).await? {
             let found = self.inner.metastore.manifest_of(&target, &scope.expand, staleness).await?;
             let Some(manifest) = found else { continue };
+            // What lookups show changes with other indexes.
+            if has_fleeting_fields(&manifest.config.mapping) {
+                return Ok(None);
+            }
             out.push_str(&format!("{}@{};", target.index, state_of(&manifest)));
             if let Some(filter) = &target.filter {
                 if changes_with_time(filter) {
@@ -781,8 +806,9 @@ impl SearchService {
         let aggs = aggs.as_ref();
         self.settled(scope, || async {
             let moment = Moment::begin();
-            let parts = self.parts(scope).await?;
-            self.search_with(&parts, request, aggs, moment).await
+            // Both may have to ask the bucket.
+            let (parts, most_buckets) = tokio::try_join!(self.parts(scope), self.most_buckets(aggs))?;
+            self.search_with(&parts, request, aggs, Moment { most_buckets, ..moment }).await
         })
         .await
     }

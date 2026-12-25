@@ -2,6 +2,7 @@
 //!
 //! Everything other crates need to agree on lives here, and nothing else.
 
+mod constant;
 mod error;
 mod features;
 mod glob;
@@ -9,6 +10,7 @@ mod kind;
 mod mapping;
 mod mode;
 pub mod murmur3;
+mod names;
 mod routing;
 mod runtime;
 mod script;
@@ -23,14 +25,16 @@ use std::fmt::Write;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+pub use constant::MOST_CONSTANT_BYTES;
 pub use error::{Cause, Detail, Error, FailedShard, Problem, Result};
 pub use features::{FeatureOptions, Pruning};
 pub use glob::glob;
 pub use kind::{FieldType, Kind, mapping_error};
 pub use mapping::{
-    DOC_COUNT, Dynamic, FieldMapping, Leaf, METADATA, Mapping, NewFields, Part, TIMESTAMP, java_text,
+    DOC_COUNT, Dynamic, FieldMapping, Leaf, METADATA, Mapping, NewFields, Part, TIMESTAMP, arrange, java_text,
 };
 pub use mode::{IndexMode, MODE_FIELD};
+pub use names::only_a_name;
 pub use routing::Routing;
 pub use runtime::{is_runtime_type, settle_runtime};
 pub use script::{MetricScripts, ScriptSource, StoredScripts};
@@ -297,13 +301,17 @@ impl IndexConfig {
         }
         // The mapping is written anew with each commit, and every node holds
         // it. Elasticsearch has no such limit.
-        let names = |mapping: &Mapping| mapping.leaves().iter().map(|leaf| leaf.path.len()).sum::<usize>();
+        let names = |mapping: &Mapping| {
+            let own = mapping.leaves().iter().map(|leaf| leaf.path.len()).sum::<usize>();
+            own + mapping.other_names().iter().map(|(name, path)| name.len() + path.len()).sum::<usize>()
+        };
         let now = names(&mapping);
         if now > MAX_NAMES_BYTES && now > names(&self.mapping) {
             let most = MAX_NAMES_BYTES >> 20;
             let reason = format!("The names of all fields together are longer than {most} MiB");
             return Err(Problem::bad("illegal_argument_exception", reason).into());
         }
+        mapping.check_names()?;
         self.mapping = mapping;
         self.settle_time();
         self.settle();

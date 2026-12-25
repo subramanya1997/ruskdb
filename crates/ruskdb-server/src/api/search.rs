@@ -6,9 +6,7 @@ use axum::extract::{Path, State};
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
 use ruskdb_common::{Error, Problem, Result};
-use ruskdb_search::{
-    Params, SearchRequest, SearchResponse, TrackTotal, View, asks_lookup, changes_with_time,
-};
+use ruskdb_search::{Params, SearchRequest, SearchResponse, TrackTotal, View, changes_with_time};
 use serde_json::{Value, json};
 
 use super::ApiResult;
@@ -73,9 +71,7 @@ pub(super) async fn answer(
         return Ok(json_bytes(found, "hit"));
     }
     let body = asked.search()?;
-    // The versions are of the indexes that are searched, and a vector may be
-    // taken from another.
-    if changes_with_time(&body) || changes_with_time(&Value::String(options)) || asks_lookup(&body) {
+    if changes_with_time(&body) || changes_with_time(&Value::String(options)) {
         key = None;
     }
     let mut request = SearchRequest::from_json(&body)?;
@@ -86,6 +82,14 @@ pub(super) async fn answer(
         // Answered from the cache, it would not be counted in them, and take
         // no time.
         key = None;
+    }
+    if key.is_some() && !request.indices_boost.is_empty() {
+        // Another name may come to stand for another index.
+        let searched = node.search.resolve(scope).await?;
+        let is_searched = |name: &str| searched.iter().any(|target| *target.index == *name);
+        if !request.indices_boost.iter().all(|(name, _)| is_searched(name)) {
+            key = None;
+        }
     }
     check_point_in_time(&request, named.as_deref(), &asked.params)?;
     let doing = match &request.point_in_time {

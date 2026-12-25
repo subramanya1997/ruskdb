@@ -130,8 +130,10 @@ pub struct Encoded {
     pub magnitude: f32,
 }
 
-/// How far the square of the length of a vector may be from 1.
+/// How far the square of the length of a vector may be from 1, and how far if
+/// its numbers may have been rounded to 16 bits.
 const UNIT_TOLERANCE: f32 = 1e-3;
+const ROUNDED_UNIT_TOLERANCE: f32 = 2e-2;
 
 impl Numbers {
     /// How many dimensions a vector of these has.
@@ -199,9 +201,13 @@ impl Space {
                 preview(numbers)
             ));
         }
+        let tolerance = match self.element {
+            Element::Bfloat16 => ROUNDED_UNIT_TOLERANCE,
+            _ => UNIT_TOLERANCE,
+        };
         if self.similarity == Similarity::DotProduct
             && self.element.is_float()
-            && (squares - 1.0).abs() > UNIT_TOLERANCE
+            && (squares - 1.0).abs() > tolerance
         {
             return Err(format!(
                 "The [dot_product] similarity can only be used with unit-length vectors.{}",
@@ -358,6 +364,10 @@ mod tests {
         assert!(check(Similarity::Cosine, &[1e30, 1e30]).unwrap_err().ends_with("[1.0E30, 1.0E30]"));
         assert!(check(Similarity::DotProduct, &[1.001, 0.0]).is_err());
         assert!(check(Similarity::DotProduct, &[1.0001, 0.0]).is_ok());
+        let rounded = Space { element: Element::Bfloat16, similarity: Similarity::DotProduct, dims: 2 };
+        let check_rounded = |x: f32| rounded.check(&Numbers::Floats(vec![x, 0.0]));
+        assert!([0.991, 1.0, 1.009].into_iter().all(|x| check_rounded(x).is_ok()));
+        assert!([0.989, 1.011].into_iter().all(|x| check_rounded(x).is_err()));
         assert_eq!(check(Similarity::L2Norm, &[3.0, 4.0]), Ok(5.0));
         let bits = space(Element::Bit, Similarity::L2Norm, 16);
         assert!(bits.check(&Numbers::Bytes(vec![0, 0])).is_ok());

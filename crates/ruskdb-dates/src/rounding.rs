@@ -103,6 +103,11 @@ impl Rounding {
         Ok(Rounding { interval, zone, offset })
     }
 
+    /// The same buckets where they were not moved, and how far they were.
+    pub fn split_offset(&self) -> (Rounding, i64) {
+        (Rounding { offset: 0, ..self.clone() }, self.offset)
+    }
+
     /// How long every bucket is, if they are all the same.
     pub fn even(&self) -> Option<i64> {
         match self.interval {

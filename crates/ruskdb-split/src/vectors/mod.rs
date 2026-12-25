@@ -42,6 +42,8 @@ pub struct DocVector {
     pub field: Arc<str>,
     pub space: Space,
     pub vector: Encoded,
+    /// Whether its length is kept though comparing does not take it.
+    pub keeps_length: bool,
 }
 
 /// Why a value is no vector.
@@ -96,8 +98,8 @@ pub(crate) fn take(field: &VectorField, id: &str, value: &Value) -> Result<Taken
             ),
         }));
     }
-    let vector = space.encode(&numbers).map_err(unfit)?;
-    Ok(Taken::Vector(DocVector { field: name.clone(), space, vector }))
+    let (keeps_length, vector) = (vector.keeps_lengths(), space.encode(&numbers).map_err(unfit)?);
+    Ok(Taken::Vector(DocVector { field: name.clone(), space, vector, keeps_length }))
 }
 
 /// Reads the numbers of a vector in a document. How many there are to be is

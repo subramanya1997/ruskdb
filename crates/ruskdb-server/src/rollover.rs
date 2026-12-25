@@ -7,7 +7,7 @@ use std::time::Duration;
 use ruskdb_common::{Error, Problem, Result};
 use ruskdb_metastore::aliases::{Aliases, Change};
 use ruskdb_metastore::names::date_name;
-use ruskdb_metastore::{Access, Manifest, Streams, now_ms};
+use ruskdb_metastore::{Access, Manifest, Row, Streams, now_ms};
 
 use crate::Node;
 use crate::aliases::is_an_alias;
@@ -77,7 +77,8 @@ impl Measure {
 /// What rolling over came to, or would.
 #[derive(Debug)]
 pub struct RolledOver {
-    pub old: String,
+    /// There is none before the first failure of a data stream.
+    pub old: Option<String>,
     pub new: String,
     pub done: bool,
     /// It will be done when the next document is written.
@@ -88,7 +89,10 @@ pub struct RolledOver {
 
 /// Whether the conditions together say that it is time, and which are met.
 fn judge(conditions: &[Condition], old: &Manifest) -> (bool, BTreeMap<String, bool>) {
-    let now = now_ms();
+    judge_at(conditions, old, now_ms())
+}
+
+pub(crate) fn judge_at(conditions: &[Condition], old: &Manifest, now: u64) -> (bool, BTreeMap<String, bool>) {
     let met = |condition: &Condition| condition.is_met(old, now);
     let (required, sufficient): (Vec<&Condition>, Vec<&Condition>) =
         conditions.iter().partition(|condition| condition.required);
@@ -118,27 +122,44 @@ impl Node {
     pub async fn roll_over_stream(
         &self,
         name: &str,
+        row: Row,
         conditions: &[Condition],
         lazy: bool,
         dry_run: bool,
     ) -> Result<RolledOver> {
         let stream = self.stream(name).await?;
-        let old = self.metastore.refresh(&stream.last().index).await?;
-        old.check(Access::ReadMetadata)?;
-        let (is_time, conditions) = judge(conditions, &old);
+        let (is_time, conditions, old) = match stream.row(row).last() {
+            Some(last) => {
+                let old = self.metastore.refresh(&last.index).await?;
+                old.check(Access::ReadMetadata)?;
+                let (is_time, conditions) = judge(conditions, &old);
+                (is_time, conditions, Some(last.index.clone()))
+            }
+            None if !conditions.is_empty() => {
+                let reason =
+                    "Rolling over/initializing an empty failure store is only supported without conditions.";
+                return Err(Problem::new(500, "illegal_state_exception", reason).into());
+            }
+            None => (true, BTreeMap::new(), None),
+        };
         let mut outcome = RolledOver {
-            old: old.config.name.clone(),
-            new: name_today(name, stream.generation + 1)?,
+            old,
+            new: name_today(name, row, stream.generation + 1)?,
             done: is_time && !lazy && !dry_run,
             postponed: lazy && !dry_run,
             conditions,
         };
         if outcome.postponed {
-            let edit = |streams: &mut Streams| streams.change(name, |stream| stream.rollover_on_write = true);
+            let edit = |streams: &mut Streams| {
+                streams.change(name, |stream| match row {
+                    Row::Data => stream.rollover_on_write = true,
+                    Row::Failures => stream.failures.rollover_on_write = true,
+                })
+            };
             self.metastore.registry().update(edit).await?;
         }
         if outcome.done {
-            outcome.new = self.move_on(name, &stream).await?;
+            outcome.new = self.move_on(name, row, &stream).await?;
         }
         Ok(outcome)
     }
@@ -165,7 +186,7 @@ impl Node {
 
         let (is_time, conditions) = judge(conditions, &old);
         let outcome = RolledOver {
-            old: old.config.name.clone(),
+            old: Some(old.config.name.clone()),
             new,
             done: is_time && !dry_run,
             postponed: false,
@@ -173,7 +194,7 @@ impl Node {
         };
         if outcome.done {
             self.go_on_with(alias, &old, explicit, &given, request).await?;
-            tracing::info!(alias, old = outcome.old, new = outcome.new, "rolled over");
+            tracing::info!(alias, old = outcome.old.as_deref(), new = outcome.new, "rolled over");
         }
         Ok(outcome)
     }

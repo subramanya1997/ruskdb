@@ -117,9 +117,60 @@ pub(crate) struct Times {
     pub rescoring: Vec<(Duration, Duration)>,
 }
 
+/// What it took to find the nearest to a vector in one index.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Effort {
+    /// Reading what was asked for, and making a query of the filter.
+    pub planning: Duration,
+    /// Opening splits.
+    pub opening: Duration,
+    pub splits: usize,
+    /// Finding out which vectors count, and how many there were to choose
+    /// from.
+    pub choosing: Duration,
+    pub vectors: usize,
+    pub comparing: Duration,
+    pub compared: usize,
+    /// All that came after planning, as the clock on the wall has it.
+    pub searching: Duration,
+    /// Making a query of what was found.
+    pub keeping: Duration,
+}
+
+impl Effort {
+    /// Adds what was done at the same time.
+    pub fn add(&mut self, other: Self) {
+        self.opening += other.opening;
+        self.splits += other.splits;
+        self.choosing += other.choosing;
+        self.vectors += other.vectors;
+        self.comparing += other.comparing;
+        self.compared += other.compared;
+    }
+
+    fn show(&self, query: &Described) -> Value {
+        let query = timed_query(query, |part| match part {
+            "create_weight" => (self.planning, 1),
+            "build_scorer" => (self.opening, self.splits),
+            "next_doc" => (self.choosing, self.vectors),
+            "score" => (self.comparing, self.compared),
+            _ => Spent::default(),
+        });
+        let collector = json!({
+            "name": "TopScoreDocCollector", "reason": "search_top_hits", "time_in_nanos": nanos(self.searching),
+        });
+        json!({
+            "vector_operations_count": self.compared, "query": [query],
+            "rewrite_time": nanos(self.keeping), "collector": [collector],
+        })
+    }
+}
+
 /// What a search did in one index.
 #[derive(Debug, Default)]
 pub(crate) struct Profile {
+    /// What each `knn` section did before.
+    pub sections: Vec<(Described, Effort)>,
     pub query: Described,
     /// The query of each rescorer, and how many hits it looks at.
     pub passes: Vec<(Described, usize)>,
@@ -130,8 +181,8 @@ pub(crate) struct Profile {
     pub aggregates: bool,
 }
 
-/// What Elasticsearch times apart for each query. All but opening and
-/// matching is 0 here: iterating and scoring are one.
+/// What Elasticsearch times apart for each query. Of most queries, all but
+/// opening and matching is 0 here: iterating and scoring are one.
 const PARTS: [&str; 11] = [
     "advance",
     "build_scorer",
@@ -150,20 +201,26 @@ fn nanos(time: Duration) -> Value {
     json!(time.as_nanos() as u64)
 }
 
-fn timed_query(query: &Described, opening: Spent, matching: Spent) -> Value {
+fn timed_query(query: &Described, spent: impl Fn(&str) -> Spent) -> Value {
     let mut breakdown = Map::new();
+    let mut all = Duration::ZERO;
     for part in PARTS {
-        let (time, times) = match part {
-            "build_scorer" => opening,
-            "next_doc" => matching,
-            _ => Spent::default(),
-        };
+        let (time, times) = spent(part);
+        all += time;
         breakdown.insert(part.into(), nanos(time));
         breakdown.insert(format!("{part}_count"), json!(times));
     }
     json!({
-        "type": query.kind, "description": query.text, "time_in_nanos": nanos(opening.0 + matching.0),
-        "breakdown": breakdown,
+        "type": query.kind, "description": query.text, "time_in_nanos": nanos(all), "breakdown": breakdown,
+    })
+}
+
+/// The same where opening and matching are all that is timed.
+fn matched_query(query: &Described, opening: Spent, matching: Spent) -> Value {
+    timed_query(query, |part| match part {
+        "build_scorer" => opening,
+        "next_doc" => matching,
+        _ => Spent::default(),
     })
 }
 
@@ -172,11 +229,11 @@ impl Profile {
     pub fn show(&self, node: &str, index: &str, fetch: Option<&Clock>) -> Value {
         let times = &self.times;
         let matching = (times.matching, self.matches as usize);
-        let mut queries = vec![timed_query(&self.query, (times.opening, self.splits), matching)];
+        let mut queries = vec![matched_query(&self.query, (times.opening, self.splits), matching)];
         let mut rescorers = Vec::new();
         for (at, ((query, window), (scoring, whole))) in self.passes.iter().zip(&times.rescoring).enumerate()
         {
-            let mut shown = timed_query(query, Spent::default(), (*scoring, *window));
+            let mut shown = matched_query(query, Spent::default(), (*scoring, *window));
             shown["debug"] = json!({ "rescorer": at });
             queries.push(shown);
             let kind = if query.kind == "ScriptScoreQuery" { "script" } else { "query" };
@@ -199,6 +256,11 @@ impl Profile {
             "searches": [{ "query": queries, "rewrite_time": nanos(times.planning), "collector": collectors }],
             "aggregations": [],
         });
+        if !self.sections.is_empty() {
+            let sections: Vec<Value> =
+                self.sections.iter().map(|(query, effort)| effort.show(query)).collect();
+            shard["dfs"] = json!({ "knn": sections });
+        }
         if !rescorers.is_empty() {
             shard["rescore"] = rescorers.into();
         }

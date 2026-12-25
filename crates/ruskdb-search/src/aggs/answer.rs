@@ -8,7 +8,7 @@ use ruskdb_common::Result;
 use ruskdb_script::Env;
 use serde_json::{Map, Value, json};
 
-use super::block::check_buckets;
+use super::block::check_buckets_of;
 use super::bucket::significant::Known;
 use super::compare::Comparison;
 use super::metric::top::Found;
@@ -99,12 +99,19 @@ pub(crate) struct Finishing<'a> {
     /// Those that have run, by where they are asked for.
     pub scripts: RefCell<HashMap<*const Scripted, Rc<RefCell<Env>>>>,
     buckets: Cell<usize>,
+    most_buckets: usize,
 }
 
 impl<'a> Finishing<'a> {
-    pub fn new(shapes: &'a [Shape], comparison: &'a Comparison, occasion: &'a Occasion) -> Self {
+    pub fn new(
+        shapes: &'a [Shape],
+        comparison: &'a Comparison,
+        occasion: &'a Occasion,
+        most_buckets: usize,
+    ) -> Self {
         let pace = RefCell::new(Pace::new());
-        Self { shapes, comparison, occasion, pace, scripts: RefCell::default(), buckets: Cell::new(0) }
+        let (scripts, buckets) = Default::default();
+        Self { shapes, comparison, occasion, pace, scripts, buckets, most_buckets }
     }
 
     /// What an aggregation wanted to know of other documents.
@@ -128,7 +135,7 @@ impl<'a> Finishing<'a> {
     /// Takes note of buckets that will be in the answer.
     pub fn add_buckets(&self, count: usize) -> Result<()> {
         self.buckets.set(self.buckets.get().saturating_add(count));
-        check_buckets(self.buckets.get())
+        check_buckets_of(self.buckets.get(), self.most_buckets)
     }
 }
 

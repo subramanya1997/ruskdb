@@ -6,9 +6,8 @@ use std::sync::Arc;
 
 use ruskdb_common::{DOC_COUNT, Error, FieldType, Kind, MODE_FIELD, Problem, Result, java_text};
 use ruskdb_dates::{DateFormat, TimeZone};
-use ruskdb_geo::{Rules, read_point};
 use ruskdb_script::{Asked, Context};
-use ruskdb_split::{Reading, parse_ip};
+use ruskdb_split::{ConstantField, Reading, parse_ip};
 use serde_json::Value;
 use tantivy::columnar::MonotonicallyMappableToU64;
 
@@ -16,11 +15,13 @@ use super::bucket::histogram::Limits;
 use super::bucket::range::Range;
 use super::column::{Column, Filler};
 use super::made::Maker;
+use super::meter::Meters;
 use super::options::{Options, no_number, not_yet, refused};
 use super::tree::Segment;
 use super::value::{Format, Held};
 use super::valued::Valued;
 use crate::decimal::Decimal;
+use crate::geo::{asked_point, invalid, off_the_earth};
 use crate::query::Occasion;
 use crate::ranking::Ranking;
 use crate::scripts::{Computed, Ready};
@@ -35,6 +36,8 @@ pub(crate) struct Binding<'a> {
     /// What documents have to match to be there at all.
     pub filter: Option<&'a Value>,
     pub occasion: &'a Occasion,
+    /// If the time is to be measured.
+    pub meters: Option<&'a Arc<Meters>>,
     pub needs: Cell<Needs>,
 }
 
@@ -66,6 +69,8 @@ pub(crate) enum Accepts {
     Dates,
     Words,
     Addresses,
+    /// Points on the earth.
+    Points,
     Anything,
     /// The same, where only counts whether there is a value. That is also
     /// known of ranges.
@@ -79,6 +84,8 @@ impl Accepts {
             Accepts::Numbers | Accepts::Dates => held.is_number() || held.is_date() || held == Held::Boolean,
             Accepts::Words => held == Held::Word,
             Accepts::Addresses => held == Held::Address,
+            // No script makes any.
+            Accepts::Points => false,
             Accepts::Anything | Accepts::Presence => true,
         }
     }
@@ -155,6 +162,27 @@ pub(crate) fn time_zone(zone: &str) -> Result<TimeZone> {
     TimeZone::parse(zone).map_err(|e| refused(e.to_string()))
 }
 
+/// Reads `missing`.
+fn stand_in(options: &Options<'_>) -> Result<Option<Value>> {
+    match options.get("missing") {
+        Some(value @ (Value::Array(_) | Value::Object(_))) => {
+            let kind = super::options::token(value);
+            let reason = format!("[{}] missing doesn't support values of type: {kind}", options.kind());
+            Err(Problem::bad("x_content_parse_exception", reason).into())
+        }
+        missing => Ok(missing.cloned()),
+    }
+}
+
+/// The raw value of the point that stands in for missing ones.
+fn point_of(missing: &Value) -> Result<Filler> {
+    let point = asked_point(missing)?;
+    match off_the_earth(point) {
+        Some(wrong) => Err(refused(invalid(wrong))),
+        None => Ok(Filler::Raw(point.held().to_u64())),
+    }
+}
+
 impl Source {
     /// Reads the options every aggregation over a field or a script has.
     pub fn parse(options: &Options<'_>) -> Result<Self> {
@@ -186,14 +214,6 @@ impl Source {
 
     /// The same without a script. There may be no field either.
     pub fn parse_field(options: &Options<'_>) -> Result<Self> {
-        let missing = match options.get("missing") {
-            Some(value @ (Value::Array(_) | Value::Object(_))) => {
-                let kind = super::options::token(value);
-                let reason = format!("[{}] missing doesn't support values of type: {kind}", options.kind());
-                return Err(Problem::bad("x_content_parse_exception", reason).into());
-            }
-            missing => missing.cloned(),
-        };
         let zone = match options.get("time_zone") {
             None => None,
             Some(Value::Number(hours)) => {
@@ -211,11 +231,24 @@ impl Source {
         Ok(Self {
             field: options.text("field")?.map(str::to_owned),
             script: None,
-            missing,
+            missing: stand_in(options)?,
             format: options.text("format")?.map(str::to_owned),
             zone,
             kind: value_type(options)?,
         })
+    }
+
+    /// The options of aggregations that only take points. Errors say `shown`
+    /// is where they have them from.
+    pub fn of_points(options: &Options<'_>, shown: &str) -> Result<Self> {
+        let field = options.text("field")?.map(str::to_owned);
+        let source =
+            Self { field, missing: stand_in(options)?, kind: value_type(options)?, ..Self::default() };
+        if source.field.is_none() {
+            let reason = format!("Required one of fields [{shown}], but none were specified.");
+            return Err(refused(reason));
+        }
+        Ok(source)
     }
 
     pub fn of_field(field: &str) -> Self {
@@ -304,9 +337,7 @@ impl Source {
                 if matches!(accepts, Accepts::Anything | Accepts::Presence | Accepts::Words) =>
             {
                 let same = if name == MODE_FIELD { mapper.mode().name() } else { binding.index };
-                let filler = Some(Filler::Text(same.to_owned()));
-                let (stored, held, format) = (Held::Word, Held::Word, Format::Plain);
-                return Ok(Values { column: None, maker: None, kind: None, stored, held, filler, format });
+                return Ok(Values::same(same));
             }
             "_id" => return Err(refused(crate::ranking::no_id_column(mapper))),
             DOC_COUNT | "_routing" | "_source" => {
@@ -316,6 +347,9 @@ impl Source {
             }
             "_seq_no" | "_version" => return Err(not_yet(format!("[{name}] in an aggregation"))),
             _ => {}
+        }
+        if let Some(constant) = mapper.constant(name) {
+            return self.bind_constant(constant, accepts, agg, zone);
         }
         if let Some(kind) = mapper.special(name) {
             let as_words = matches!(accepts, Accepts::Anything | Accepts::Presence | Accepts::Words);
@@ -329,7 +363,7 @@ impl Source {
                 Kind::DenseVector => {
                     format!("Field [{name}] of type [dense_vector] is not supported for aggregation [{agg}]")
                 }
-                kind => crate::fetch::no_column(kind),
+                kind => crate::fetch::no_column(name, kind),
             }));
         }
         let holder = mapper.holder(name);
@@ -366,7 +400,8 @@ impl Source {
                 if kind == Some(Kind::IpRange) { Held::Address } else { Held::Long }
             }
             FieldType::Point
-                if accepts == Accepts::Presence || matches!(agg, "value_count" | "cardinality") =>
+                if matches!(accepts, Accepts::Presence | Accepts::Points)
+                    || matches!(agg, "value_count" | "cardinality") =>
             {
                 Held::Long
             }
@@ -387,17 +422,23 @@ impl Source {
             }
         };
         let type_name = kind.map_or("keyword", Kind::name);
+        let computed = Computed::of(name, binding.ctx.builder.fields(), binding.occasion);
         let (column, name) = match &holder {
             Some((field, column)) => (column.to_string(), field.name.as_str()),
             None => (name.to_owned(), name),
         };
-        if !accepts.takes(held) {
+        let taken = match accepts {
+            Accepts::Points => field_type == FieldType::Point,
+            accepts => accepts.takes(held),
+        };
+        if !taken {
             return Err(refused(format!(
                 "Field [{name}] of type [{type_name}] is not supported for aggregation [{agg}]"
             )));
         }
         if let Some(shown) = self.kind.as_deref().and_then(shown_value_type) {
             let fits = match shown {
+                _ if field_type == FieldType::Point => false,
                 "string" => held == Held::Word,
                 "date" => held.is_date(),
                 "ip" => held == Held::Address,
@@ -416,7 +457,6 @@ impl Source {
         if zone.is_some() && !held.is_date() && accepts != Accepts::Dates {
             return Err(no_custom("time zones"));
         }
-        let computed = Computed::of(name, binding.ctx.builder.fields(), binding.occasion);
         let format = match (held, &self.format) {
             (held, pattern) if held.is_date() => {
                 let own = match &computed {
@@ -434,14 +474,40 @@ impl Source {
             _ => Format::Plain,
         };
         let (filler, read) = match &self.missing {
-            Some(missing) if field_type == FieldType::Point => {
-                let point = read_point(missing, Rules::default()).map_err(refused)?;
-                (Some(Filler::Raw(point.held().to_u64())), held)
-            }
+            Some(missing) if field_type == FieldType::Point => (Some(point_of(missing)?), held),
             _ => self.filler(held, &format)?,
         };
         let (column, maker) = (Some(column), computed.map(Maker::Field));
         Ok(Values { column, maker, kind, stored: held, held: read, filler, format })
+    }
+
+    fn bind_constant(
+        &self,
+        constant: &ConstantField,
+        accepts: Accepts,
+        agg: &str,
+        zone: Option<TimeZone>,
+    ) -> Result<Values> {
+        let field = format!("[{}] of type [{}]", constant.name, Kind::ConstantKeyword.name());
+        if !matches!(accepts, Accepts::Anything | Accepts::Presence | Accepts::Words) {
+            return Err(refused(format!("Field {field} is not supported for aggregation [{agg}]")));
+        }
+        for (given, what) in [(self.format.is_some(), "formats"), (zone.is_some(), "time zones")] {
+            if given {
+                return Err(refused(format!("Field {field} does not support custom {what}")));
+            }
+        }
+        if let Some(shown) = self.kind.as_deref().and_then(shown_value_type).filter(|kind| *kind != "string")
+        {
+            return Err(refused(format!(
+                "Field type [{}] is incompatible with specified value_type [{shown}]",
+                Kind::ConstantKeyword.name()
+            )));
+        }
+        match constant.value() {
+            Some(value) => Ok(Values::same(value)),
+            None => self.bind_unmapped(accepts, zone),
+        }
     }
 
     /// The same for histograms of a field whose values are ranges, with how
@@ -454,7 +520,7 @@ impl Source {
         if !field.fast {
             return Err(crate::ranking::no_column(mapper, binding.index, name));
         }
-        let kind = field.kind.name();
+        let (name, kind) = (field.name.as_str(), field.kind.name());
         let is_date = ends.kind == Kind::Date;
         if accepts == Accepts::Dates && !is_date {
             return Err(refused(format!("Expected date range type but found range type [{kind}]")));
@@ -492,6 +558,11 @@ impl Source {
     }
 
     fn bind_unmapped(&self, accepts: Accepts, zone: Option<TimeZone>) -> Result<Values> {
+        if accepts == Accepts::Points {
+            let filler = self.missing.as_ref().map(point_of).transpose()?;
+            let (stored, held, format) = (Held::Long, Held::Long, Format::Plain);
+            return Ok(Values { column: None, maker: None, kind: None, stored, held, filler, format });
+        }
         let held = match (self.kind.as_deref(), accepts) {
             (Some("date"), _) | (None, Accepts::Dates) => Held::Date,
             (Some("boolean"), _) => Held::Boolean,
@@ -590,6 +661,13 @@ pub(crate) fn parse_number(value: &Value, format: &Format) -> Result<f64> {
 }
 
 impl Values {
+    /// The same text for every document.
+    fn same(text: &str) -> Self {
+        let filler = Some(Filler::Text(text.to_owned()));
+        let (stored, held, format) = (Held::Word, Held::Word, Format::Plain);
+        Self { column: None, maker: None, kind: None, stored, held, filler, format }
+    }
+
     pub fn open(&self, segment: &Segment<'_>) -> Result<Column> {
         let column = match (&self.maker, &self.column) {
             (Some(maker), _) => segment.sight.column(maker, self.stored, segment)?,

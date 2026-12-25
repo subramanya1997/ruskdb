@@ -30,7 +30,9 @@ use crate::leaf::{self, CountPlan, Known, LeafRequest, LeafResponse, Limits, Sep
 use crate::profile::{Profile, Times};
 use crate::query::mishap::{Abandoned, Mishap};
 use crate::query::telling::Boosted;
-use crate::query::{Built, Occasion, boosted, calls_stored_scripts, everything_scored, narrowed};
+use crate::query::{
+    Built, Occasion, boosted, calls_stored_scripts, everything_scored, has_fleeting_fields, narrowed,
+};
 use crate::ranking::{Absent, By, Held, Key, Ranking, SortValue};
 use crate::request::{Rescore, SearchRequest, Slice, TrackTotal};
 use crate::rescore::{self, Pass, Scoring};
@@ -144,7 +146,7 @@ fn share(slice: &Slice, mapper: &DocMapper, hashes: &IdHashes) -> Result<Option<
         Some(mapped)
             if mapped.fast && mapped.runtime.is_none() && Held::of(mapped).is_some_and(Held::is_number) =>
         {
-            Ok(Some(share(ShareBy::Column(field.to_string()))))
+            Ok(Some(share(ShareBy::Column(mapped.name.clone()))))
         }
         Some(_) => Err(illegal(format!("cannot load numeric doc values on {field}"))),
     }
@@ -331,13 +333,10 @@ impl Job<'_> {
         let aggs = match self.aggs {
             Some(aggs) => {
                 let (number, filter) = (self.number as u64, self.filter);
-                let (occasion, needs) = (self.beside, Default::default());
-                let binding = aggs::Binding { index, number, ctx, filter, occasion, needs };
-                let mut bound = aggs.bind(&binding, self.only_index)?;
-                if self.request.profile {
-                    bound.measure();
-                }
-                Some(Arc::new(bound))
+                let meters = self.request.profile.then(|| aggs.meters());
+                let (occasion, meters, needs) = (self.beside, meters.as_ref(), Default::default());
+                let binding = aggs::Binding { index, number, ctx, filter, occasion, meters, needs };
+                Some(Arc::new(aggs.bind(&binding, self.only_index)?))
             }
             None => None,
         };
@@ -460,7 +459,7 @@ impl SearchService {
             return Err(Stop::Index(gone.clone()));
         }
         let inner = &self.inner;
-        let Moment { started, now, after, everywhere } = moment;
+        let Moment { started, now, after, everywhere, .. } = moment;
         let manifest = &part.manifest;
         let filtered = part.filter.as_ref().map(|filter| filtered(asked, filter));
         let request = filtered.as_ref().unwrap_or(asked);
@@ -511,6 +510,7 @@ impl SearchService {
         let mut profile = request.profile.then(|| {
             let schema = ctx.builder.mapper().schema();
             Profile {
+                sections: nearest.efforts.clone(),
                 times: Times { planning: planning.elapsed(), ..Times::default() },
                 query: describe(plan.hits_query.as_ref().unwrap_or(&plan.query).as_ref(), schema),
                 passes: plan.passes.iter().map(|pass| pass.described(schema)).collect(),
@@ -641,6 +641,7 @@ impl SearchService {
                     && top_k == 0
                     && limits.is_none()
                     && !aggs.is_fleeting()
+                    && !has_fleeting_fields(&ctx.config.mapping)
                     && !request.profile
                     // Which words count may change with the other splits.
                     && !beside.together.is_needed() =>

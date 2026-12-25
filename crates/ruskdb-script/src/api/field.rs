@@ -13,7 +13,7 @@ use crate::value::Value;
 
 pub(super) fn install(b: &mut Builder) {
     b.class(types::DOC_FUNCTIONS).fixed("Field field(String)", |vm, a| match a[0].as_str() {
-        Ok(name) => Ok(Value::obj(NewField(vm.docs.find(name)?))),
+        Ok(name) => Ok(Value::obj(NewField(vm.docs.given(name)?))),
         Err(_) => Err(null_pointer("Cannot invoke \"Object.toString()\" because \"key\" is null")),
     });
     b.class(types::FIELD)
@@ -80,7 +80,8 @@ pub(super) fn install(b: &mut Builder) {
         });
     b.class(types::DENSE_VECTOR_FIELD)
         .method("DenseVector get()", |_, a| {
-            let none = || Value::obj(Vector { numbers: Box::default(), elements: Elements::Floats });
+            let none =
+                || Value::obj(Vector { numbers: Box::default(), elements: Elements::Floats, length: None });
             Ok(field(&a[0])?.get(0).unwrap_or_else(none))
         })
         .method("DenseVector get(DenseVector)", first);

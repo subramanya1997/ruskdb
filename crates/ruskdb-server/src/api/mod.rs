@@ -12,6 +12,7 @@ mod cluster;
 mod conditions;
 mod contexts;
 mod data_streams;
+mod disk_usage;
 mod documents;
 mod error;
 mod field_caps;
@@ -19,6 +20,7 @@ mod health;
 mod index;
 mod ingest;
 mod keys;
+mod log_streams;
 mod maintain;
 mod manage;
 mod msearch;
@@ -38,6 +40,7 @@ mod shape;
 mod shards;
 mod simulate;
 mod stats;
+mod stream_options;
 mod tasks;
 mod templates;
 mod tree;
@@ -94,7 +97,7 @@ pub fn router(node: Node) -> Router {
         .route("/_ruskdb/keys/{id}", axum::routing::delete(keys::delete_key))
         .route("/_ui", get(ui))
         .route("/{index}/_suggest", get(keys::suggest).post(keys::suggest))
-        .route("/{index}/_disk_usage", get(keys::disk_usage))
+        .route("/{index}/_disk_usage", get(disk_usage::brief).post(disk_usage::analyze))
         .route("/{index}", get(index::get_index).put(index::create_index).delete(index::delete_index))
         .route("/{index}/_analyze", get(analyze::analyze_in).post(analyze::analyze_in))
         .route("/{index}/_bulk", post(bulk::bulk_into).put(bulk::bulk_into))
@@ -203,7 +206,14 @@ pub fn router(node: Node) -> Router {
             "/_data_stream/{name}/_mappings",
             get(data_streams::get_mappings).put(data_streams::put_mappings),
         )
+        .route(
+            "/_data_stream/{name}/_options",
+            get(stream_options::get).put(stream_options::put).delete(stream_options::delete),
+        )
         .route("/_data_stream/_migrate/{alias}", post(data_streams::migrate))
+        .route("/_streams/status", get(log_streams::status))
+        .route("/_streams/{name}/_enable", post(log_streams::enable))
+        .route("/_streams/{name}/_disable", post(log_streams::disable))
         .route("/_data_stream/_modify", post(data_streams::modify))
         .route("/_index_template", get(templates::get_index_templates))
         .route(

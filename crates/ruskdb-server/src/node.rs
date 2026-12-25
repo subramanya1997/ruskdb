@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use ruskdb_common::{Error, IndexConfig, Result};
 use ruskdb_ingest::{Action, DocInput, IngestConfig, IngestService, ItemResult, Terms, Upsert};
+use ruskdb_metastore::streams::{FAILURES_PREFIX, PREFIX};
 use ruskdb_metastore::{Access, Alias, Manifest, Metastore};
 use ruskdb_search::{SearchConfig, SearchService};
 use ruskdb_split::SplitCache;
@@ -17,7 +18,7 @@ use tokio::sync::Semaphore;
 use crate::api::settings;
 use crate::auth::KeyStore;
 use crate::by_query;
-use crate::cluster::{Transient, metric_rules};
+use crate::cluster::{Transient, bucket_rule, metric_rules};
 use crate::counters::AllCounters;
 use crate::identity::Identity;
 use crate::pipelines::Workshop;
@@ -51,6 +52,9 @@ pub struct NodeConfig {
     pub http_address: Option<String>,
     /// Says that it is Elasticsearch, for clients that insist on that.
     pub es_compatible_info: bool,
+    /// Has data streams go on with new indexes and deletes their old ones, as
+    /// their lifecycles say. `keep_to_lifecycles` does that.
+    pub lifecycles: bool,
 }
 
 impl NodeConfig {
@@ -68,6 +72,7 @@ impl NodeConfig {
             name: "ruskdb".into(),
             http_address: None,
             es_compatible_info: false,
+            lifecycles: true,
         }
     }
 
@@ -152,7 +157,9 @@ impl Node {
         config.search.node = identity.id.clone();
         let search = SearchService::new(storage.clone(), metastore.clone(), config.search.clone());
         let transient = Transient::default();
-        search.restrict_metrics(metric_rules(&metastore, &transient, config.search.manifest_staleness));
+        let staleness = config.search.manifest_staleness;
+        search.restrict_metrics(metric_rules(&metastore, &transient, staleness));
+        search.limit_buckets(bucket_rule(&metastore, &transient, staleness));
         let auth = config.admin_key.as_deref().map(|key| Arc::new(KeyStore::new(storage.clone(), key)));
         let results = (config.result_cache_bytes > 0).then(|| {
             moka::sync::Cache::builder()
@@ -200,7 +207,7 @@ impl Node {
         self.settle_aliases(&manifest, &aliases).await?;
         let config = &manifest.config;
         tracing::info!(index = %config.name, "index created");
-        if !config.name.starts_with(ruskdb_metastore::streams::PREFIX) {
+        if ![PREFIX, FAILURES_PREFIX].iter().any(|prefix| config.name.starts_with(prefix)) {
             warnings::about_dots(settings::provided_name(config));
         }
         if config.name.starts_with('.') && !config.is_hidden() {
@@ -220,14 +227,19 @@ impl Node {
 
     /// Writes documents. An index that does not exist is created, if there is
     /// something to put into it and `may_create` says so.
-    pub async fn write(&self, index: &str, docs: Vec<DocInput>, may_create: bool) -> Result<Vec<ItemResult>> {
+    pub async fn write(
+        &self,
+        index: &str,
+        docs: Arc<Vec<DocInput>>,
+        may_create: bool,
+    ) -> Result<Vec<ItemResult>> {
         self.write_on(index, docs, may_create, Terms::default()).await
     }
 
     pub async fn write_on(
         &self,
         index: &str,
-        docs: Vec<DocInput>,
+        docs: Arc<Vec<DocInput>>,
         may_create: bool,
         terms: Terms<'_>,
     ) -> Result<Vec<ItemResult>> {
@@ -275,9 +287,15 @@ impl Node {
             Err(e) => return Err(e),
         }
         self.take_out_of_stream(index).await?;
+        self.delete_exactly(index, None).await
+    }
+
+    /// Deletes an index that is in no stream, if it still is the one that is
+    /// meant.
+    pub(crate) async fn delete_exactly(&self, index: &str, uuid: Option<&str>) -> Result<()> {
         // Let writes that have arrived finish, so none of them fails.
         self.ingest.close_index(index).await;
-        self.metastore.delete_index(index).await?;
+        self.metastore.delete_exactly(index, uuid).await?;
         self.search.forget_index(index);
         if let Err(error) = self.forget_aliases(index).await {
             tracing::warn!(index, %error, "could not remove the aliases of a deleted index");
