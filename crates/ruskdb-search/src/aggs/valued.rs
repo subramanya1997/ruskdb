@@ -112,7 +112,6 @@ impl Reader {
         Some(Ok(match held {
             Held::Word => self.results.strings().map(|text| Scalar::Text(text.into_owned())).collect(),
             Held::Double => self.results.doubles().iter().map(|number| Scalar::Double(*number)).collect(),
-            Held::Boolean => return Some(longs.map(|number| flag(*number)).collect()),
             Held::Date => longs.map(|millis| date(*millis)).collect(),
             _ => longs.map(|number| Scalar::Long(*number)).collect(),
         }))
@@ -129,9 +128,8 @@ impl Given {
         score: f32,
     ) -> Option<Result<Vec<Scalar>, Refusal>> {
         let mut values = Vec::new();
-        match held {
-            // A document has each word once.
-            Held::Word => self.column.fetch_distinct(&[doc], &mut self.fetched),
+        match self.column.held() {
+            Held::Word | Held::Address => self.column.fetch_kept(&[doc], &mut self.fetched),
             _ => self.column.fetch(&[doc], &mut self.fetched),
         }
         for raw in &self.fetched.raws {
@@ -190,11 +188,4 @@ fn date(millis: i64) -> Scalar {
 /// The number that a column of [`Held::Date`] has for a date.
 pub(super) fn date_count(nanos: i128) -> i64 {
     (nanos / NANOS_PER_MILLI) as i64
-}
-
-fn flag(number: i64) -> Result<Scalar, Refusal> {
-    match number {
-        0 | 1 => Ok(Scalar::Boolean(number == 1)),
-        _ => Err(Refusal::Because(format!("Unsupported script value [{number}], expected a boolean"))),
-    }
 }

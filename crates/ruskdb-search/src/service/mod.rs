@@ -13,6 +13,7 @@ mod lookups;
 mod maintenance;
 mod nearest;
 mod possible;
+mod retrievers;
 mod snapshot;
 mod suggestions;
 mod trial;
@@ -334,6 +335,8 @@ struct Moment<'a> {
     after: Option<&'a [SortValue]>,
     /// The splits of all indexes, where scores go by them together.
     everywhere: Option<&'a Everywhere<'a>>,
+    /// All indexes, where aggregations need to know what fields others have.
+    others: &'a [Arc<QueryContext>],
     /// The lookups it is made for, if it is for any.
     behind: Option<elsewhere::Behind<'a>>,
     /// How many the answer may have.
@@ -347,6 +350,7 @@ impl Moment<'_> {
             now: crate::query::now(),
             after: None,
             everywhere: None,
+            others: &[],
             behind: None,
             most_buckets: MAX_BUCKETS,
         }
@@ -837,6 +841,7 @@ impl SearchService {
     ) -> Result<SearchResponse> {
         request.validate()?;
         let scope = scope.into();
+        let request = &*request.unwrapped();
         let boosted = self.boosted(scope.expand, request).await?;
         let request = boosted.as_ref().unwrap_or(request);
         if let Some(pit) = &request.point_in_time {

@@ -62,7 +62,8 @@ impl Aggregation for WeightedAvg {
 
     fn finish(&self, part: Partial, agg: &Agg, finishing: &Finishing<'_>) -> Result<Answer> {
         let part = if let Partial::Weighted(part) = part { part } else { Weighted::default() };
-        Ok(Answer::number("weighted_avg", part.get(), &finishing.shape(agg).format))
+        let format = &finishing.shape(agg).format;
+        Ok(Answer::number_if(part.weight.get() != 0.0, "weighted_avg", part.get(), format))
     }
 
     fn numbers(&self) -> Numbers {
@@ -104,8 +105,8 @@ struct WeightedCollector {
     weight: Column,
     values: Fetched,
     weights: Fetched,
-    /// The weight of each document of a block, or no number.
-    by_place: Vec<f64>,
+    /// The weight of each document of a block that has one.
+    by_place: Vec<Option<f64>>,
     all: Vec<(bool, Weighted)>,
     lease: Lease,
 }
@@ -120,7 +121,7 @@ impl Collector for WeightedCollector {
         self.value.fetch(block.docs, &mut self.values);
         self.weight.fetch(block.docs, &mut self.weights);
         self.by_place.clear();
-        self.by_place.resize(block.docs.len(), f64::NAN);
+        self.by_place.resize(block.docs.len(), None);
         let mut held = vec![false; if self.weight.is_multivalued() { block.docs.len() } else { 0 }];
         for (i, &raw) in self.weights.raws.iter().enumerate() {
             let at = self.weights.at(i);
@@ -130,12 +131,11 @@ impl Collector for WeightedCollector {
                      weights-per-doc into a single value.",
                 ));
             }
-            self.by_place[at] = self.weight.held().number(raw);
+            self.by_place[at] = Some(self.weight.held().number(raw));
         }
         for (i, &raw) in self.values.raws.iter().enumerate() {
             let at = self.values.at(i);
-            let weight = self.by_place[at];
-            if !weight.is_nan() {
+            if let Some(weight) = self.by_place[at] {
                 let (any, all) = &mut self.all[block.owners.of(at) as usize];
                 *any = true;
                 all.sum.add(self.value.held().number(raw) * weight);

@@ -13,6 +13,7 @@ use crate::index_err;
 use crate::mapper::DocMapper;
 use crate::numbers::{place, places};
 use crate::scratch::ScratchDirectory;
+use crate::tokens::TokenCounts;
 
 /// The objects of one level that go into one segment.
 #[derive(Default)]
@@ -122,6 +123,8 @@ pub fn write_objects(
     let mut files = Vec::new();
     for (number, metas) in metas.into_iter().enumerate().filter(|(_, metas)| !metas.is_empty()) {
         let level = &levels[number];
+        let mut meta = combine_metas(metas)?;
+        TokenCounts::default().record(&mut meta)?;
         let segments = documents.iter().zip(&ids).filter_map(|(documents, ids)| {
             let around = level.above.map_or(Some(documents), |above| ids[above].as_ref());
             Some((around?.clone(), ids[number].clone()?))
@@ -130,7 +133,7 @@ pub fn write_objects(
             path: level.path.to_string(),
             above: level.above.map(|above| levels[above].path.to_string()),
             segments: segments.collect::<BTreeMap<_, _>>(),
-            meta: combine_metas(metas)?,
+            meta,
         });
     }
     if files.is_empty() {

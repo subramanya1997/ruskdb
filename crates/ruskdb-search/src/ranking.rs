@@ -480,17 +480,17 @@ impl Key {
         let as_long = is_date && key.numeric_type == Some(NumericType::Long);
         let held = match key.numeric_type {
             None => native.as_read(),
+            // They would not fit.
+            Some(NumericType::Long | NumericType::Date) if native == Held::Unsigned => native,
             Some(NumericType::Long) => Held::Long,
             Some(NumericType::Double) => Held::Double,
             Some(NumericType::Date) => Held::Millis,
             Some(NumericType::DateNanos) => Held::Nanos,
         };
-        if key.numeric_type.is_some_and(|to| {
-            let to_date = matches!(to, NumericType::Date | NumericType::DateNanos);
-            to_date && !is_date
-        }) {
+        // Numbers count as milliseconds.
+        if key.numeric_type == Some(NumericType::DateNanos) && !is_date {
             return Err(illegal(format!(
-                "[numeric_type] cannot make dates of the [{}] field [{}]",
+                "[numeric_type] cannot make nanoseconds of the [{}] field [{}]",
                 kind.name(),
                 key.field
             )));

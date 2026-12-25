@@ -559,8 +559,11 @@ impl Worker {
             }
             (draft.writer.clone(), draft.vectors.clone())
         };
-        let mut together = Vec::with_capacity(held.documents.len());
-        for (place, Document { doc, vectors, .. }) in held.documents {
+        let mut documents = held.documents;
+        // The last step of a chain need not be one that writes.
+        documents.sort_by_key(|(place, _)| *place);
+        let mut together = Vec::with_capacity(documents.len());
+        for (place, Document { doc, vectors, .. }) in documents {
             if let (Some(place), false) = (place, vectors.is_empty()) {
                 spool.lock().add(place, vectors)?;
             }

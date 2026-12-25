@@ -119,6 +119,8 @@ pub async fn merge_splits(
         // Every split's segment files now sit side by side (names are unique
         // UUIDs); write one meta.json that lists all of their segments.
         let mut counts = TokenCounts::default();
+        // Segments of splits that may have a wrong number of words.
+        let mut uncounted = HashSet::new();
         let mut parsed = Vec::with_capacity(unpacked.len());
         let mut nested = NestedParts::default();
         // The commit that wrote each segment, unless it has been merged.
@@ -132,8 +134,14 @@ pub async fn merge_splits(
             let meta = apply_deletes(&files.meta, dropped, &scratch)?;
             nested.add(files.levels.as_deref())?;
             let mut meta: serde_json::Value = serde_json::from_slice(&meta).map_err(|e| err(&e))?;
-            counts.extend(TokenCounts::of_meta(&meta));
+            let own_counts = TokenCounts::of_meta(&meta);
             if let Some(segments) = meta["segments"].as_array_mut() {
+                for id in segments.iter().filter_map(|segment| segment["segment_id"].as_str()) {
+                    let segment = SegmentId::from_uuid_string(id).map_err(|e| err(&e))?;
+                    if !own_counts.knows(segment) {
+                        uncounted.insert(segment);
+                    }
+                }
                 segments.retain(|segment| {
                     let id = segment["segment_id"].as_str().unwrap_or_default().replace('-', "");
                     let docs = segment["max_doc"].as_u64().unwrap_or(0);
@@ -147,6 +155,7 @@ pub async fn merge_splits(
                     !is_dead
                 });
             }
+            counts.extend(own_counts);
             parsed.push(meta);
         }
         let combined = combine_metas(parsed)?;
@@ -214,7 +223,7 @@ pub async fn merge_splits(
                     let vectors: Vec<Part<'_>> = vectors.collect::<Result<_>>()?;
                     join_vectors(&scratch, &merged.id().uuid_string(), merged.max_doc(), &vectors)?;
                 }
-                if group.iter().any(|s| shrunk.contains(s) || counts.covers(*s)) {
+                if group.iter().any(|s| shrunk.contains(s) || counts.covers(*s) || uncounted.contains(s)) {
                     to_count.extend(merged.map(|segment| segment.id()));
                 }
             }
@@ -225,7 +234,7 @@ pub async fn merge_splits(
             table.write(&scratch, &id.uuid_string())?;
         }
         for segment in index.searchable_segments().map_err(|e| err(&e))? {
-            if to_count.contains(&segment.id()) {
+            if to_count.contains(&segment.id()) || uncounted.contains(&segment.id()) {
                 counts.count(&SegmentReader::open(&segment).map_err(|e| err(&e))?)?;
             }
         }

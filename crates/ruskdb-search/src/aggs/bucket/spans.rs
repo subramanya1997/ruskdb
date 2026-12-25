@@ -5,9 +5,9 @@ use ruskdb_common::Result;
 use ruskdb_split::{Reading, Span};
 use tantivy::columnar::MonotonicallyMappableToU64;
 
-use super::histogram::{Limits, Steps};
+use super::histogram::{Limits, Steps, check_between};
 use super::tally::{Codes, Tally};
-use crate::aggs::block::{Block, Collector, MAX_BUCKETS, Subs, check_buckets};
+use crate::aggs::block::{Block, Collector, Subs, check_buckets};
 use crate::aggs::column::Fetched;
 use crate::aggs::options::refused;
 use crate::aggs::partial::Partial;
@@ -94,14 +94,7 @@ impl Buckets {
     /// Runs `with` on the buckets from one to another, of which there may be
     /// no more than an answer can have.
     fn walk(&self, first: Key, last: &Key, mut with: impl FnMut(&Key)) -> Result<()> {
-        if let (Key::Double(first), Key::Double(last)) = (&first, last)
-            && first != last
-        {
-            // Far from zero, one step more may be no step at all.
-            let steps = last.get() - first.get();
-            let few = steps < MAX_BUCKETS as f64 && first.get() + 1.0 > first.get();
-            check_buckets(if few { steps as usize + 1 } else { usize::MAX })?;
-        }
+        check_between(&first, last)?;
         let mut count = 0;
         let mut next = Some(first).filter(|first| first <= last);
         while let Some(key) = next {

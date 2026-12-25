@@ -481,13 +481,12 @@ impl SearchService {
             match sign_of(own, level.map_or(mapper, |level| &level.mapper)) {
                 Some(sign) => wanted.push((path.clone(), level.map(|level| level.path.clone()), sign)),
                 None if path == DOC_COUNT => {}
-                // Nor does one that waits for its first value.
-                None if mapper.constant(path).is_some_and(|field| field.value().is_none()) => {}
                 // Every document has these, and every index those.
                 None if found.metadata
                     && !has_documents
                     && !matches!(path.as_str(), "_index" | MODE_FIELD) => {}
-                // Not known, so it is not left out.
+                // Not known, so it is not left out. Nor is a constant, even if
+                // it waits for its value.
                 None => {
                     filled.insert(path.clone());
                 }

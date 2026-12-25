@@ -465,6 +465,31 @@ async fn hits_show_the_objects_that_matched() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn retrievers_show_the_objects_that_matched() {
+    let api = shop().await;
+    let red = json!({ "nested": {
+        "path": "items",
+        "query": { "match": { "items.t": { "query": "red", "_name": "word" } } },
+        "inner_hits": { "_source": false, "highlight": { "fields": { "items.t": {} } } },
+    } });
+    let shown = async |body: Value| {
+        let answer = api.ok("POST", "/s/_search", body).await;
+        let hits = answer["hits"]["hits"].as_array().unwrap().clone();
+        hits.iter().map(|hit| (hit["_id"].clone(), hit["inner_hits"].clone())).collect::<Vec<_>>()
+    };
+    let expected = shown(json!({ "query": red })).await;
+    let marked = "/items/hits/hits/0/highlight/items.t/0";
+    let marked: Vec<_> = expected.iter().map(|(_, sections)| sections.pointer(marked).unwrap()).collect();
+    assert_eq!(marked, ["<em>red</em>", "<em>red</em> <em>red</em> dog"]);
+    let standard = json!({ "standard": { "query": red } });
+    let again = json!({ "window_size": 5, "query": { "rescore_query": { "match_all": {} } } });
+    let rescored = json!({ "rescorer": { "retriever": standard, "rescore": again } });
+    for retriever in [standard, rescored] {
+        assert_eq!(shown(json!({ "retriever": retriever })).await, expected, "{retriever}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn objects_show_the_version_of_their_document() {
     let api = shop().await;
     let document = json!({ "n": 2, "items": { "q": 5, "parts": { "p": "x", "w": 7 } } });

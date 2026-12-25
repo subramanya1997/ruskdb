@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use ruskdb_common::{Error, Result};
 use tantivy::query::{EmptyScorer, EnableScoring, Explanation, Query, Scorer, Weight};
-use tantivy::{DocId, DocSet, Score, Searcher, SegmentReader, TERMINATED, TantivyError};
+use tantivy::{DocId, DocSet, Score, Searcher, SegmentReader, TERMINATED, TantivyError, Term};
 
 use super::{Nearest, Sought, VectorReader, scan};
 use crate::query::mishap::Mishap;
@@ -33,6 +33,49 @@ impl Weight for NearestQuery {
             Ok(at) => Ok(Explanation::new("within top k documents", docs[at].1)),
             Err(_) => Err(no_match(doc)),
         }
+    }
+}
+
+/// The same with what they were found by, to explain it.
+#[derive(Debug)]
+pub(crate) struct RankedQuery {
+    pub ranked: NearestQuery,
+    pub by: Box<dyn Query>,
+}
+
+impl Clone for RankedQuery {
+    fn clone(&self) -> Self {
+        Self { ranked: self.ranked.clone(), by: self.by.box_clone() }
+    }
+}
+
+impl Query for RankedQuery {
+    fn weight(&self, scoring: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
+        Ok(Box::new(RankedWeight { ranked: self.ranked.clone(), by: self.by.weight(scoring)? }))
+    }
+
+    fn query_terms<'a>(&'a self, visitor: &mut dyn FnMut(&'a Term, bool)) {
+        self.by.query_terms(visitor);
+    }
+}
+
+struct RankedWeight {
+    ranked: NearestQuery,
+    by: Box<dyn Weight>,
+}
+
+impl Weight for RankedWeight {
+    fn scorer(&self, reader: &SegmentReader, boost: Score) -> tantivy::Result<Box<dyn Scorer>> {
+        self.ranked.scorer(reader, boost)
+    }
+
+    fn explain(&self, reader: &SegmentReader, doc: DocId) -> tantivy::Result<Explanation> {
+        let score = Weight::explain(&self.ranked, reader, doc)?.value();
+        let mut told = Explanation::new("the score its retrievers gave it, after it was found by:", score);
+        // Documents may have been put there that it does not match.
+        let by = self.by.explain(reader, doc);
+        told.add_detail(by.unwrap_or_else(|_| Explanation::new("no match in the query", 0.0)));
+        Ok(told)
     }
 }
 
