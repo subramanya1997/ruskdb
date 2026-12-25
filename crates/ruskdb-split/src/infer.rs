@@ -320,7 +320,14 @@ impl Inference {
         let Some(template) = self.templates.iter().find(|t| t.matches(path, name, detected)) else {
             return Ok(None);
         };
-        FieldMapping::defined(path, filled(&template.mapping, name, kind)).map(Some)
+        let mut mapping = filled(&template.mapping, name, kind);
+        // A template that leaves the type open is for values, too. What objects
+        // do not take is for the fields in them.
+        let is_open = mapping["type"] == "object" && template.mapping.get("type") != Some(&mapping["type"]);
+        if let Some(options) = mapping.as_object_mut().filter(|_| is_open) {
+            options.retain(|option, _| option == "type" || Kind::Object.takes(option));
+        }
+        FieldMapping::defined(path, mapping).map(Some)
     }
 
     /// Whether a new list at `path` is to have points. What else the template
@@ -571,6 +578,29 @@ mod tests {
             }
             assert!(found.get("none").is_none(), "{found}");
         }
+        // Objects have some of the options, and leave the others to the fields in them.
+        for (rule, object, inner) in [
+            (json!({ "doc_values": false }), json!({}), json!({ "doc_values": false })),
+            (json!({ "type": "{dynamic_type}", "store": true }), json!({}), json!({ "store": true })),
+            (
+                json!({ "synthetic_source_keep": "all", "index": false }),
+                json!({ "synthetic_source_keep": "all" }),
+                json!({ "synthetic_source_keep": "all", "index": false }),
+            ),
+        ] {
+            let rules = json!({ "dynamic_templates": [{ "all": { "match": "*", "mapping": rule } }] });
+            for document in [json!({ "o": { "z": 1 } }), json!({ "o": [{ "z": 1 }] })] {
+                let found = inferred(rules.clone(), document);
+                let (mut object, mut inner) = (object.clone(), inner.clone());
+                inner["type"] = json!("long");
+                object["properties"] = json!({ "z": inner });
+                assert_eq!(found, json!({ "o": object }));
+            }
+        }
+        let off =
+            json!({ "dynamic_templates": [{ "all": { "match": "*", "mapping": { "enabled": false } } }] });
+        let found = inferred(off, json!({ "o": { "z": 1 } }));
+        assert_eq!(found, json!({ "o": { "type": "object", "enabled": false } }));
         // And points still are.
         let rule = json!({ "match": "p*", "mapping": { "type": "geo_{name}int", "index": false } });
         let found = inferred(json!({ "dynamic_templates": [{ "p": rule }] }), json!({ "po": [1.5, 2.5] }));
