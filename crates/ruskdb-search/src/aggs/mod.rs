@@ -161,6 +161,10 @@ impl Request {
 }
 
 impl Bound {
+    pub fn needs_scores(&self) -> bool {
+        tree::any_needs_scores(&self.aggs)
+    }
+
     /// The order of the documents an aggregation returns.
     pub fn ranking(&self, number: usize) -> Option<&Ranking> {
         self.shapes.get(number)?.ranking.as_deref()

@@ -257,6 +257,12 @@ impl SearchRequest {
         }
         self.scroll = params.get("scroll").map(|time| time_value("scroll", time)).transpose()?;
         self.cacheable = params.flag("request_cache")? == Some(true);
+        match params.text("search_type") {
+            None => {}
+            Some("query_then_fetch") => self.scores_across = false,
+            Some("dfs_query_then_fetch") => self.scores_across = true,
+            Some(kind) => return Err(Error::invalid(format!("No search type for [{kind}]"))),
+        }
         self.check_hints(params)?;
         if params.flag("rest_total_hits_as_int")? == Some(true) {
             self.total_as_int = true;
@@ -280,11 +286,6 @@ impl SearchRequest {
     fn check_hints(&self, params: &Params) -> Result<()> {
         for name in ["request_cache", "ccs_minimize_roundtrips"] {
             params.flag(name)?;
-        }
-        if let Some(kind) = params.text("search_type")
-            && !matches!(kind, "query_then_fetch" | "dfs_query_then_fetch")
-        {
-            return Err(Error::invalid(format!("No search type for [{kind}]")));
         }
         if let Some(preference) = params.text("preference") {
             check_preference(preference)?;

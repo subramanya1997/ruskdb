@@ -183,7 +183,7 @@ impl Building<'_> {
         rewrite: Rewrite,
     ) -> Result<Box<dyn Query>> {
         if self.index.is_old() || self.index.in_dictionary(name)? {
-            return Ok(PatternQuery::boxed(field, matcher, rewrite));
+            return Ok(PatternQuery::boxed(field, matcher, rewrite, self.splits()));
         }
         Ok(ConstantQuery::boxed(Box::new(ColumnPattern { name: name.into(), matcher: matcher.into() }), 1.0))
     }

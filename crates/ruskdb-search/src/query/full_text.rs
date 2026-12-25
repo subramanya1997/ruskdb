@@ -8,7 +8,7 @@ use serde_json::Value;
 use tantivy::Term;
 use tantivy::query::{
     AllQuery, BooleanQuery, BoostQuery, DisjunctionMaxQuery, EmptyQuery, FuzzyTermQuery, Occur,
-    PhrasePrefixQuery, PhraseQuery, Query, QueryParser, QueryParserError, TermQuery,
+    PhrasePrefixQuery, PhraseQuery, Query, QueryParser, QueryParserError,
 };
 use tantivy::schema::{Field, IndexRecordOption};
 
@@ -29,6 +29,7 @@ use crate::fuzzy::{Reach, SameWordQuery, ScoredFuzzyQuery};
 use crate::limits::{fields_named, parse_query_string};
 use crate::phrase::PrunedPhraseQuery;
 use crate::term::CachedTermQuery;
+use crate::together::Together;
 
 /// How much two typed words standing side by side in a document add to
 /// its score, as a share of the phrase's own score.
@@ -97,8 +98,9 @@ impl<'a> Matching<'a> {
         })
     }
 
-    fn near(&self, term: Term, edits: u8) -> Box<dyn Query> {
-        let near = Box::new(ScoredFuzzyQuery::new(term, Reach { edits, ..self.reach }));
+    fn near(&self, term: Term, edits: u8, splits: &Arc<Together>) -> Box<dyn Query> {
+        let reach = Reach { edits, ..self.reach };
+        let near = Box::new(ScoredFuzzyQuery::new(term, reach, splits));
         if self.flat { ConstantQuery::boxed(near, 1.0) } else { near }
     }
 }
@@ -205,7 +207,7 @@ impl Building<'_> {
                 }
                 FieldType::Keyword if edits > 0 => {
                     let text = self.index.keyword(name, text);
-                    Ok(matching.near(Term::from_field_text(field, &text), edits))
+                    Ok(matching.near(Term::from_field_text(field, &text), edits, self.splits()))
                 }
                 FieldType::Keyword => self.exact(name, value),
                 _ if matching.fuzziness != Fuzziness::Exact && !self.index.is_old() => {
@@ -306,17 +308,7 @@ impl Building<'_> {
                 _ => Box::new(BooleanQuery::new(wanted.into_iter().map(|q| (occur, q)).collect())),
             });
         }
-        // One word on its own is best as tantivy's term query, which skips
-        // postings by their best score. Among several, the lookup of where
-        // each word's postings are is what costs, and that is remembered.
-        let alone = steps.len() == 1;
-        let word = |text: &str| -> Box<dyn Query> {
-            let option = IndexRecordOption::WithFreqs;
-            match alone && self.index.is_old() {
-                true => Box::new(TermQuery::new(term(text), option)),
-                false => CachedTermQuery::boxed(term(text), option),
-            }
-        };
+        let word = |text: &str| CachedTermQuery::boxed(term(text), IndexRecordOption::WithFreqs);
         // One piece on its own. `first` is false for the extra tokens of a
         // step, which are never typed text and so are matched as they are.
         let single = |piece: &Piece, first: bool, is_last: bool| -> Box<dyn Query> {
@@ -337,7 +329,7 @@ impl Building<'_> {
                         _ => (min..=max).contains(&length).then(|| text.clone()),
                     };
                     match typed {
-                        Some(prefix) => Box::new(ScoredFuzzyQuery::prefix(term(&prefix))),
+                        Some(prefix) => Box::new(ScoredFuzzyQuery::prefix(term(&prefix), self.splits())),
                         None => Box::new(EmptyQuery),
                     }
                 }
@@ -349,7 +341,7 @@ impl Building<'_> {
                         // Near misses score like the words they turn out to
                         // be, a little lower per edit, so exact matches
                         // rank first.
-                        (false, _) => matching.near(term(text), edits),
+                        (false, _) => matching.near(term(text), edits, self.splits()),
                     }
                 }
                 // Synonyms: the best of the ways to say it. One of several
@@ -555,7 +547,9 @@ impl Building<'_> {
                     Some(only) => CachedTermQuery::boxed(only, IndexRecordOption::WithFreqs),
                     None => Box::new(EmptyQuery),
                 },
-                Wanted::Like { matcher, most, .. } => PatternQuery::boxed(field, matcher, Rewrite::Top(most)),
+                Wanted::Like { matcher, most, .. } => {
+                    PatternQuery::boxed(field, matcher, Rewrite::Top(most), self.splits())
+                }
                 _ => unreachable!("no other words are typed"),
             };
         }
@@ -569,7 +563,8 @@ impl Building<'_> {
             return Box::new(PrunedPhraseQuery::new(terms));
         }
         let place = |(at, words)| Place { offset: at as u32, words };
-        Box::new(PositionalQuery(Phrase { field, places: words.into_iter().map(place).collect(), slop }))
+        let places = words.into_iter().map(place).collect();
+        PositionalQuery::boxed(Phrase { field, places, slop }, self.splits())
     }
 
     /// What was typed, step by step, with all the ways to write each. The

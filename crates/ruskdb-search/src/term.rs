@@ -11,7 +11,10 @@
 //! score when terms are added up for a top-k, and its type is not public,
 //! so that case is left to tantivy. The cached path is used where that
 //! skipping does not apply: counting and aggregating (every match is
-//! visited, no scores), and the expansions of a typo-tolerant word.
+//! visited, no scores), the expansions of a typo-tolerant word, and fields
+//! that keep no lengths or no frequencies. For those tantivy does not know
+//! the best score of a block and takes it to be nothing, so blocks that
+//! hold hits would be skipped.
 
 use std::fmt;
 use std::sync::LazyLock;
@@ -21,9 +24,10 @@ use tantivy::index::SegmentId;
 use tantivy::postings::TermInfo;
 use tantivy::postings::{Postings, SegmentPostings};
 use tantivy::query::{Bm25Weight, EmptyScorer, EnableScoring, Explanation, Query, Scorer, TermQuery, Weight};
-use tantivy::schema::IndexRecordOption;
-use tantivy::{DocId, DocSet, Score, SegmentReader, TantivyError, Term};
+use tantivy::schema::{IndexRecordOption, Schema};
+use tantivy::{DocId, DocSet, Score, Searcher, SegmentReader, TERMINATED, TantivyError, Term};
 
+use crate::query::constant::first_of_same;
 use crate::query::similarity::{FieldStats, with_field_stats};
 
 /// Where a term's postings are in a segment, or that it has none.
@@ -45,7 +49,8 @@ impl fmt::Debug for CachedTermQuery {
 }
 
 impl CachedTermQuery {
-    /// Cached when counting; tantivy's term query when scoring.
+    /// Cached when counting; tantivy's term query when scoring, for a field
+    /// whose postings it can skip.
     pub(crate) fn boxed(term: Term, option: IndexRecordOption) -> Box<dyn Query> {
         Box::new(Self { term, option, always: false })
     }
@@ -64,7 +69,7 @@ impl CachedTermQuery {
 impl Query for CachedTermQuery {
     fn weight(&self, enable_scoring: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
         let (similarity, scoring) = match enable_scoring {
-            EnableScoring::Enabled { .. } if !self.always => {
+            EnableScoring::Enabled { searcher, .. } if !self.always && can_skip(searcher, &self.term) => {
                 let query = TermQuery::new(self.term.clone(), self.option);
                 return with_field_stats(enable_scoring, self.term.field(), |scoring| query.weight(scoring));
             }
@@ -77,7 +82,9 @@ impl Query for CachedTermQuery {
         };
         // Frequencies are only for scoring.
         let option = if scoring { self.option } else { IndexRecordOption::Basic };
-        Ok(Box::new(CachedTermWeight { term: self.term.clone(), option, similarity, scoring }))
+        let is_flat = scoring && !kept(enable_scoring.schema(), &self.term).has_freq();
+        let flat = is_flat.then(|| similarity.score(FieldNormReader::fieldnorm_to_id(1), 1));
+        Ok(Box::new(CachedTermWeight { term: self.term.clone(), option, similarity, scoring, flat }))
     }
 
     fn query_terms<'a>(&'a self, visitor: &mut dyn FnMut(&'a Term, bool)) {
@@ -85,11 +92,25 @@ impl Query for CachedTermQuery {
     }
 }
 
+/// What the postings of a term's field hold.
+fn kept(schema: &Schema, term: &Term) -> IndexRecordOption {
+    let kind = schema.get_field_entry(term.field()).field_type();
+    kind.get_index_record_option().unwrap_or(IndexRecordOption::Basic)
+}
+
+/// Whether tantivy knows the best score of a block of postings.
+fn can_skip(searcher: &Searcher, term: &Term) -> bool {
+    let schema = searcher.schema();
+    schema.get_field_entry(term.field()).has_fieldnorms() && kept(schema, term).has_freq()
+}
+
 struct CachedTermWeight {
     term: Term,
     option: IndexRecordOption,
     similarity: Bm25Weight,
     scoring: bool,
+    /// The score of every match, if they all have the same.
+    flat: Option<Score>,
 }
 
 impl CachedTermWeight {
@@ -132,7 +153,8 @@ impl Weight for CachedTermWeight {
             && scorer.doc() <= doc
             && scorer.seek(doc) == doc
         {
-            return Ok(Explanation::new("term score", scorer.score()));
+            let length = scorer.norms.fieldnorm_id(doc);
+            return Ok(scorer.similarity.explain(length, scorer.postings.term_freq()));
         }
         Err(TantivyError::InvalidArgument(format!("document #{doc} does not match")))
     }
@@ -142,6 +164,36 @@ impl Weight for CachedTermWeight {
             Some(alive) => Ok(self.scorer(reader, 1.0)?.count(alive)),
             None => Ok(self.term_info(reader)?.map_or(0, |info| info.doc_freq)),
         }
+    }
+
+    fn for_each_pruning(
+        &self,
+        threshold: Score,
+        reader: &SegmentReader,
+        callback: &mut dyn FnMut(DocId, Score) -> Score,
+    ) -> tantivy::Result<()> {
+        let mut scorer = self.scorer(reader, 1.0)?;
+        match self.flat {
+            Some(score) => first_of_same(&mut *scorer, score, threshold, callback),
+            None => each_above(&mut *scorer, threshold, callback),
+        }
+        Ok(())
+    }
+}
+
+/// Documents that score better than the threshold, which rises.
+fn each_above(
+    scorer: &mut dyn Scorer,
+    mut threshold: Score,
+    callback: &mut dyn FnMut(DocId, Score) -> Score,
+) {
+    let mut doc = scorer.doc();
+    while doc != TERMINATED {
+        let score = scorer.score();
+        if score > threshold {
+            threshold = callback(doc, score);
+        }
+        doc = scorer.advance();
     }
 }
 

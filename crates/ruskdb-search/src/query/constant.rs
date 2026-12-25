@@ -129,24 +129,28 @@ impl Weight for ConstantWeight {
 
     fn for_each_pruning(
         &self,
-        mut threshold: Score,
+        threshold: Score,
         reader: &SegmentReader,
         callback: &mut dyn FnMut(DocId, Score) -> Score,
     ) -> tantivy::Result<()> {
-        if self.score <= threshold {
-            return Ok(());
-        }
-        let mut scorer = self.inner.scorer(reader, 1.0)?;
-        let mut doc = scorer.doc();
-        while doc != TERMINATED {
-            threshold = callback(doc, self.score);
-            // No other match is better than those there are.
-            if self.score <= threshold {
-                break;
-            }
-            doc = scorer.advance();
+        if self.score > threshold {
+            first_of_same(&mut *self.inner.scorer(reader, 1.0)?, self.score, threshold, callback);
         }
         Ok(())
+    }
+}
+
+/// Documents that all score the same, until that is not enough any more.
+pub(crate) fn first_of_same(
+    docs: &mut dyn DocSet,
+    score: Score,
+    mut threshold: Score,
+    callback: &mut dyn FnMut(DocId, Score) -> Score,
+) {
+    let mut doc = docs.doc();
+    while doc != TERMINATED && score > threshold {
+        threshold = callback(doc, score);
+        doc = docs.advance();
     }
 }
 

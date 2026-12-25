@@ -16,14 +16,15 @@ use tantivy::fieldnorm::FieldNormReader;
 use tantivy::postings::{Postings, SegmentPostings};
 use tantivy::query::{EmptyScorer, EnableScoring, Explanation, Query, Scorer, Weight};
 use tantivy::schema::{Field, IndexRecordOption};
-use tantivy::{DocId, DocSet, Score, Searcher, SegmentReader, TERMINATED, TantivyError, Term};
+use tantivy::{DocId, DocSet, Score, SegmentReader, TERMINATED, TantivyError, Term};
 
 use super::automaton::Matcher;
 use super::constant::no_match;
 use super::pattern::words;
 use super::similarity::{FieldStats, Similarity, lengths};
-use crate::fuzzy::ScoredFuzzyQuery;
+use crate::fuzzy::Near;
 use crate::phrase::catch_up;
+use crate::together::{Choice, Segments, Together};
 
 /// Words that may stand in one place.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -37,7 +38,7 @@ pub(super) enum Wanted {
         too_many: TooMany,
     },
     /// Those a few letters away from a word.
-    Near(ScoredFuzzyQuery),
+    Near(Near),
     /// Those from one word to another, at most so many.
     Between {
         field: Field,
@@ -56,19 +57,19 @@ pub(super) enum TooMany {
 
 impl Wanted {
     /// The words there are.
-    pub fn resolve(&self, searcher: &Searcher) -> tantivy::Result<Self> {
+    pub fn resolve(&self, segments: &Segments<'_>) -> tantivy::Result<Self> {
         let (mut found, most, too_many): (Vec<Term>, usize, TooMany) = match self {
             Self::These(_) => return Ok(self.clone()),
             Self::Near(near) => {
-                let (found, _) = near.expansions(searcher)?;
+                let (found, _) = near.expansions(segments)?;
                 return Ok(Self::These(found.into_iter().map(|(term, _)| term).collect()));
             }
             Self::Like { field, matcher, most, too_many } => {
-                let found = words(searcher, *field, matcher, most + 1)?;
+                let found = words(segments, *field, matcher, most + 1)?;
                 (found.into_iter().map(|(term, _)| term).collect(), *most, *too_many)
             }
             Self::Between { field, lower, upper, most } => {
-                (between(searcher, *field, lower, upper, most + 1)?, *most, TooMany::Refuse)
+                (between(segments, *field, lower, upper, most + 1)?, *most, TooMany::Refuse)
             }
         };
         if found.len() > most && too_many == TooMany::Refuse {
@@ -77,6 +78,10 @@ impl Wanted {
         }
         found.truncate(most);
         Ok(Self::These(found))
+    }
+
+    pub fn is_open(&self) -> bool {
+        !matches!(self, Self::These(_))
     }
 
     pub fn terms(&self) -> &[Term] {
@@ -89,14 +94,14 @@ impl Wanted {
 
 /// The first words of a field from `lower` to `upper`.
 fn between(
-    searcher: &Searcher,
+    segments: &Segments<'_>,
     field: Field,
     lower: &Bound<String>,
     upper: &Bound<String>,
     limit: usize,
 ) -> tantivy::Result<Vec<Term>> {
     let mut found = BTreeSet::new();
-    for segment in searcher.segment_readers() {
+    for segment in segments.iter() {
         let inverted = segment.inverted_index(field)?;
         let range = inverted.terms().range();
         let range = match lower {
@@ -248,7 +253,10 @@ pub(super) trait Shape: Debug + Clone + Send + Sync + 'static {
     fn field(&self) -> Option<Field>;
 
     /// The same with every pattern replaced by the words it stands for.
-    fn resolve(&self, searcher: &Searcher) -> tantivy::Result<Self>;
+    fn resolve(&self, segments: &Segments<'_>) -> tantivy::Result<Self>;
+
+    /// Whether there are patterns in it.
+    fn is_open(&self) -> bool;
 
     /// The words of a resolved shape, each as often as it counts.
     fn terms(&self) -> Vec<Term>;
@@ -257,7 +265,18 @@ pub(super) trait Shape: Debug + Clone + Send + Sync + 'static {
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct PositionalQuery<S>(pub S);
+pub(super) struct PositionalQuery<S> {
+    shape: S,
+    resolved: Choice<S>,
+}
+
+impl<S: Shape> PositionalQuery<S> {
+    pub fn boxed(shape: S, splits: &Arc<Together>) -> Box<dyn Query> {
+        // Where every word is known there is nothing to choose.
+        let resolved = if shape.is_open() { splits.choice() } else { Choice::default() };
+        Box::new(Self { shape, resolved })
+    }
+}
 
 enum Rank {
     /// As a word that occurs so often.
@@ -276,7 +295,7 @@ impl<S: Shape> Query for PositionalQuery<S> {
         let Some(searcher) = scoring.searcher() else {
             return Err(TantivyError::InvalidArgument("where words stand needs a searcher".into()));
         };
-        let shape = self.0.resolve(searcher)?;
+        let shape = S::clone(&*self.resolved.of(searcher, |segments| self.shape.resolve(segments))?);
         let rank = match (&scoring, shape.field()) {
             (EnableScoring::Disabled { .. }, _) => None,
             (_, None) => Some(Rank::Closeness),

@@ -5,13 +5,14 @@ use std::sync::Arc;
 
 use ruskdb_script::{Summary, TermStats};
 use tantivy::postings::{Postings, SegmentPostings};
-use tantivy::query::{BooleanQuery, Occur, Query};
+use tantivy::query::{Bm25StatisticsProvider, BooleanQuery, Occur, Query};
 use tantivy::schema::{IndexRecordOption, Type};
-use tantivy::{DocId, DocSet, Searcher, SegmentReader, TERMINATED, Term};
+use tantivy::{DocId, DocSet, SegmentReader, TERMINATED, Term};
 
 use super::constant::ConstantQuery;
 use super::scripts::ScriptScoreQuery;
 use super::similarity::FieldQuery;
+use crate::together::Segments;
 
 /// The words of a query, and how common they are.
 #[derive(Debug)]
@@ -69,21 +70,26 @@ fn postings(segment: &SegmentReader, term: &Term) -> tantivy::Result<Option<Segm
 
 impl Words {
     /// Reads how often each word occurs, so only for scripts that ask.
-    pub fn of(query: &dyn Query, searcher: &Searcher) -> tantivy::Result<Self> {
+    pub fn of(
+        query: &dyn Query,
+        statistics: &dyn Bm25StatisticsProvider,
+        segments: &Segments<'_>,
+    ) -> tantivy::Result<Self> {
         let mut terms = BTreeSet::new();
         collect(query, &mut terms);
         let (mut doc_freq, mut total_term_freq) = (Summary::default(), Summary::default());
         for term in &terms {
-            let mut total = 0;
-            for segment in searcher.segment_readers() {
-                let Some(mut postings) = postings(segment, term)? else { continue };
+            let total = segments.each(|segment| {
+                let mut total = 0;
+                let Some(mut postings) = postings(segment, term)? else { return Ok(total) };
                 while postings.doc() != TERMINATED {
                     total += u64::from(postings.term_freq());
                     postings.advance();
                 }
-            }
-            add(&mut doc_freq, searcher.doc_freq(term)? as f64);
-            add(&mut total_term_freq, total as f64);
+                Ok(total)
+            })?;
+            add(&mut doc_freq, statistics.doc_freq(term)? as f64);
+            add(&mut total_term_freq, total.into_iter().sum::<u64>() as f64);
         }
         Ok(Self { terms: terms.into_iter().collect(), doc_freq, total_term_freq })
     }

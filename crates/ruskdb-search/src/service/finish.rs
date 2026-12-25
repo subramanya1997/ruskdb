@@ -19,6 +19,7 @@ use crate::profile::Step;
 use crate::ranking::{PLACE_BITS, Ranking, SortValue, is_fraction};
 use crate::request::{NumericType, SearchRequest, TrackTotal};
 use crate::response::{Hit, SearchResponse, SearchStats};
+use crate::together::Split;
 use crate::top::{self, Candidate};
 
 /// A hit of the page: the index it is in, its split there, and the rest.
@@ -55,6 +56,11 @@ impl SearchService {
             return self.search_in_turn(parts, request, moment).await;
         }
         let request = &*self.comparable(parts, request, moment)?;
+        let everywhere = match request.scores_across && parts.len() > 1 {
+            true => Some(self.all_splits(parts).await),
+            false => None,
+        };
+        let moment = Moment { everywhere: everywhere.as_deref(), ..moment };
         let (found, failures) = match self.gather_all(parts, request, aggs, moment).await? {
             All::Done(response) => return Ok(*response),
             All::Gathered(found, failures) => (found, failures),
@@ -63,6 +69,28 @@ impl SearchService {
         response.failures.extend(failures);
         response.took = moment.started.elapsed();
         Ok(response)
+    }
+
+    /// The splits of each index, open. An index that cannot be read has none:
+    /// what is wrong with it comes to light when it is searched.
+    async fn all_splits(&self, parts: &[Part]) -> Vec<Vec<Arc<Split>>> {
+        let opened = AtomicUsize::new(0);
+        let open_all = async |part: &Part| {
+            if part.gone.is_some() {
+                return Ok(Vec::new());
+            }
+            let ctx = self.context(&part.manifest)?;
+            let (index, schema) = (part.manifest.config.name.as_str(), ctx.builder.mapper().schema());
+            let mut splits = Vec::with_capacity(part.manifest.splits.len());
+            for some in part.manifest.splits.chunks(self.inner.config.split_concurrency.max(1)) {
+                let opening = some.iter().map(|split| self.reader(index, split, schema, &opened));
+                let open = futures::future::try_join_all(opening).await?;
+                splits.extend(open.iter().map(|open| open.stats.split().clone()));
+            }
+            Ok::<_, Error>(splits)
+        };
+        let all = futures::future::join_all(parts.iter().map(open_all)).await;
+        all.into_iter().map(Result::unwrap_or_default).collect()
     }
 
     /// Has each index search on its own, and tells which could not.

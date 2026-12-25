@@ -82,6 +82,8 @@ pub struct SearchRequest {
     pub search_after: Option<Vec<Value>>,
     /// Report scores even if hits are not ranked by them.
     pub track_scores: bool,
+    /// Score by how common words are in all indexes together, not in each.
+    pub scores_across: bool,
     pub aggs: Option<Value>,
     pub include_source: bool,
     /// Which fields of `_source` to return; `None` returns it whole.
@@ -149,6 +151,7 @@ impl Default for SearchRequest {
             sorts_by_score: false,
             search_after: None,
             track_scores: false,
+            scores_across: false,
             aggs: None,
             include_source: true,
             source_filter: None,

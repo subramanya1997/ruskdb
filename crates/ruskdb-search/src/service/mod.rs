@@ -37,6 +37,7 @@ use crate::request::{SearchRequest, SourceFilter, StoredFields, TrackTotal};
 use crate::response::{Hit, SearchResponse};
 use crate::restrict::IdHashes;
 use crate::suggest::Vocabulary;
+use crate::together::Split;
 use crate::turn;
 
 pub use capabilities::FieldsAsked;
@@ -255,11 +256,13 @@ struct Moment<'a> {
     now: i128,
     /// What the last hit of the page before was ranked by.
     after: Option<&'a [SortValue]>,
+    /// All splits of each index, where scores go by all indexes together.
+    everywhere: Option<&'a [Vec<Arc<Split>>]>,
 }
 
 impl Moment<'_> {
     fn begin() -> Self {
-        Self { started: Instant::now(), now: crate::query::now(), after: None }
+        Self { started: Instant::now(), now: crate::query::now(), after: None, everywhere: None }
     }
 }
 

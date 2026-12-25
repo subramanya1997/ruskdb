@@ -45,6 +45,7 @@ pub(crate) use self::options::{Fuzziness, ON_SHARDS, scalar_text};
 use self::options::{Options, illegal, not_yet, token, unfit, unreadable};
 use self::pattern::boosted;
 use crate::scripts::Fields;
+use crate::together::Together;
 
 /// Clauses in all of a query, and words a pattern may stand for where each
 /// is looked up on its own. Elasticsearch's limit depends on its memory.
@@ -620,6 +621,8 @@ pub(crate) struct Occasion {
     pub scripts: Arc<StoredScripts>,
     /// What is told if something goes wrong when the query runs.
     pub mishap: Mishap,
+    /// The splits it is run on.
+    pub together: Arc<Together>,
 }
 
 impl Occasion {
@@ -638,6 +641,13 @@ struct Building<'a> {
     clauses: Cell<usize>,
     depth: Cell<usize>,
     named: RefCell<Vec<(String, Box<dyn Query>)>>,
+}
+
+impl Building<'_> {
+    /// Those the query is run on.
+    fn splits(&self) -> &Arc<Together> {
+        &self.occasion.together
+    }
 }
 
 /// Fields every document has in Elasticsearch and that are not kept in a
