@@ -37,10 +37,11 @@ export function IndexTable() {
                 >
                   {row.index}
                 </Link>
+                {row.error && <p className="text-sm text-destructive">{row.error}</p>}
               </TableCell>
               <TableCell className="text-right font-mono tabular-nums">{formatCount(row["docs.count"])}</TableCell>
               <TableCell className="text-right font-mono tabular-nums">{formatBytes(row["store.size"])}</TableCell>
-              <TableCell className="text-right font-mono tabular-nums">{row.splits}</TableCell>
+              <TableCell className="text-right font-mono tabular-nums">{row.splits ?? "-"}</TableCell>
             </TableRow>
           ))}
         </TableBody>

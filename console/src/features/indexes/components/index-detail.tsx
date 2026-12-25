@@ -31,7 +31,7 @@ export function IndexDetail({ name }: { name: string }) {
   if (definition.error) return <ErrorNote error={definition.error} />;
 
   const properties = Object.entries(definition.data?.mappings.properties ?? {});
-  const timestampField = definition.data?.settings.timestamp_field;
+  const timestampField = definition.data?.settings.index.timestamp_field;
   const query = `?name=${encodeURIComponent(name)}`;
 
   return (
@@ -55,7 +55,7 @@ export function IndexDetail({ name }: { name: string }) {
           <>
             <Stat label="Documents" value={formatCount(stats.data.docs.count)} />
             <Stat label="Size in storage" value={formatBytes(stats.data.store.size_in_bytes)} />
-            <Stat label="Splits" value={formatCount(stats.data.splits.count)} detail="Fewer is faster to search" />
+            <Stat label="Splits" value={formatCount(stats.data.segments.count)} detail="Fewer is faster to search" />
           </>
         ) : (
           [0, 1, 2].map((i) => <Skeleton key={i} className="h-24" />)

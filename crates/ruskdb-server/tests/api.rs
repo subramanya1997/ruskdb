@@ -128,7 +128,7 @@ async fn index_lifecycle() {
     let settings = &body["logs"]["settings"]["index"];
     assert_eq!((&settings["timestamp_field"], &settings["number_of_shards"]), (&json!("ts"), &json!("1")));
 
-    let (status, body) = api.get("/_cat/indices").await;
+    let (status, body) = api.get("/_cat/indices?format=json").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body[0]["index"], "logs");
     assert_eq!(body[0]["docs.count"], "0");
@@ -137,7 +137,7 @@ async fn index_lifecycle() {
     assert_eq!((status, body["acknowledged"].as_bool()), (StatusCode::OK, Some(true)));
     assert_eq!(api.get("/logs").await.0, StatusCode::NOT_FOUND);
     assert_eq!(api.call(Method::DELETE, "/logs", "").await.0, StatusCode::NOT_FOUND);
-    assert_eq!(api.get("/_cat/indices").await.1, json!([]));
+    assert_eq!(api.get("/_cat/indices?format=json").await.1, json!([]));
     // The name is free again.
     assert_eq!(api.put("/logs", json!({})).await.0, StatusCode::OK);
 }
@@ -164,7 +164,11 @@ async fn create_index_validation() {
     }
     let (status, _, _) = api.call(Method::PUT, "/logs", "{ not json").await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(api.get("/_cat/indices").await.1, json!([]), "failed creates leave nothing behind");
+    assert_eq!(
+        api.get("/_cat/indices?format=json").await.1,
+        json!([]),
+        "failed creates leave nothing behind"
+    );
     // An empty body creates an index with no mapped fields.
     let (status, _, _) = api.call(Method::PUT, "/empty", "").await;
     assert_eq!(status, StatusCode::OK);
@@ -198,8 +202,8 @@ async fn bulk_ingest_then_search() {
     assert_eq!(body["count"], infos);
 
     let (_, stats) = api.get("/logs/_stats").await;
-    assert_eq!(stats["docs"]["count"], 200);
-    assert_eq!(stats["splits"]["count"], 1);
+    let stats = &stats["_all"]["primaries"];
+    assert_eq!((&stats["docs"]["count"], &stats["segments"]["count"]), (&json!(200), &json!(1)));
     assert!(stats["store"]["size_in_bytes"].as_u64().unwrap() > 0);
 }
 
@@ -318,6 +322,37 @@ async fn repeated_searches_are_answered_from_the_result_cache_until_the_index_ch
         assert_eq!(headers["x-ruskdb-cache"], "miss", "{path} {body}");
         let (_, _, headers) = api.call(Method::POST, path, body).await;
         assert_eq!(headers["x-ruskdb-cache"], second, "{path} {body}");
+    }
+
+    // Whatever the URL says makes it another request.
+    for options in [
+        "size=1",
+        "from=1",
+        "q=status:200",
+        "q=status:200%0Asize=1",
+        "q=status:200&size=1",
+        "sort=status",
+        "_source=false",
+        "_source_includes=level",
+        "rest_total_hits_as_int=true",
+        "track_total_hits=false",
+        "version=true",
+        "seq_no_primary_term=true",
+        "filter_path=hits.total",
+        "expand_wildcards=all",
+    ] {
+        let path = format!("{logs}?{options}");
+        for expected in ["miss", "hit"] {
+            let (status, answer, headers) = api.call(Method::POST, &path, body).await;
+            let seen = (status, headers["x-ruskdb-cache"].to_str().unwrap());
+            assert_eq!(seen, (StatusCode::OK, expected), "{options} {answer}");
+        }
+    }
+    for options in ["q=know+now", "request_cache=false"] {
+        for _ in 0..2 {
+            let (_, _, headers) = api.call(Method::POST, &format!("{logs}?{options}"), body).await;
+            assert_eq!(headers["x-ruskdb-cache"], "miss", "{options}");
+        }
     }
 
     // Bad requests are not cached as answers.
@@ -486,17 +521,32 @@ async fn search_request_forms_and_errors() {
     let buckets = body["aggregations"]["levels"]["buckets"].as_array().unwrap();
     assert_eq!(buckets.iter().map(|b| b["doc_count"].as_u64().unwrap()).sum::<u64>(), 40);
 
-    for (body, needle) in [
-        (json!({ "size": 20000 }), "from + size"),
-        (json!({ "sort": [{ "message": "asc" }] }), "Fielddata is disabled on [message] in [logs]"),
-        (json!({ "suggest": {} }), "unsupported search option"),
-        (json!({ "aggs": { "a": { "terms": { "field": "level" }, "bogus": 1 } } }), "aggregations"),
+    // What is wrong with the request itself, and what does not go with the
+    // index: that is for each index to say.
+    let (invalid, failed) = ("illegal_argument_exception", "search_phase_execution_exception");
+    for (body, kind, cause, needle) in [
+        (json!({ "size": 20000 }), failed, invalid, "from + size"),
+        (
+            json!({ "sort": [{ "message": "asc" }] }),
+            failed,
+            invalid,
+            "Fielddata is disabled on [message] in [logs]",
+        ),
+        (json!({ "sort": ["nope"] }), failed, "query_shard_exception", "No mapping found for [nope]"),
+        (json!({ "sugest": {} }), "parsing_exception", "parsing_exception", "[sugest]"),
+        (
+            json!({ "aggs": { "a": { "terms": { "field": "level" }, "bogus": 1 } } }),
+            invalid,
+            invalid,
+            "aggregations",
+        ),
     ] {
         let (status, response) = api.post("/logs/_search", body.clone()).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body} -> {response}");
-        assert_eq!(error_type(&response), "illegal_argument_exception");
-        assert!(response["error"]["reason"].as_str().unwrap().contains(needle), "{response}");
-        assert_eq!(response["error"]["root_cause"][0]["type"], "illegal_argument_exception");
+        assert_eq!(error_type(&response), kind, "{body} -> {response}");
+        let root = &response["error"]["root_cause"][0];
+        assert_eq!(root["type"], cause, "{response}");
+        assert!(root["reason"].as_str().unwrap().contains(needle), "{response}");
     }
     let (status, body) = api.post("/logs/_search", json!({ "query": { "nope": {} } })).await;
     assert_eq!((status, error_type(&body)), (StatusCode::BAD_REQUEST, "parsing_exception"));
@@ -522,7 +572,7 @@ async fn force_merge_and_cache_controls() {
     for _ in 0..3 {
         api.bulk("/logs/_bulk", &bulk_lines(&generator.docs(20))).await;
     }
-    assert_eq!(api.get("/logs/_stats").await.1["splits"]["count"], 3);
+    assert_eq!(api.get("/logs/_stats").await.1["_all"]["total"]["segments"]["count"], 3);
 
     // Compaction is disabled on this node, so force-merge is a no-op...
     let (status, body) = api.post("/logs/_forcemerge", json!({})).await;
@@ -652,7 +702,7 @@ async fn data_survives_a_restart_on_local_storage() {
     let (_, body) =
         api.post("/logs/_search", json!({ "query": { "term": { "level": "info" } }, "size": 1 })).await;
     assert!(body["hits"]["total"]["value"].as_u64().unwrap() > 0);
-    assert_eq!(api.get("/_cat/indices").await.1[0]["index"], "logs");
+    assert_eq!(api.get("/_cat/indices?format=json").await.1[0]["index"], "logs");
 }
 
 #[test]
@@ -720,7 +770,7 @@ async fn api_keys_enforce_roles() {
     assert_eq!(api.with_key(None, Method::GET, "/_cluster/health", Value::Null).await.0, StatusCode::OK);
     assert_eq!(api.with_key(None, Method::GET, "/_ui", Value::Null).await.0, StatusCode::OK);
     for (method, path) in [
-        (Method::GET, "/_cat/indices"),
+        (Method::GET, "/_cat/indices?format=json"),
         (Method::PUT, "/logs"),
         (Method::GET, "/_ruskdb/keys"),
         (Method::POST, "/logs/_search"),
@@ -730,12 +780,12 @@ async fn api_keys_enforce_roles() {
         assert_eq!(error_type(&body), "security_exception");
     }
     assert_eq!(
-        api.with_key(Some("wrong-key"), Method::GET, "/_cat/indices", Value::Null).await.0,
+        api.with_key(Some("wrong-key"), Method::GET, "/_cat/indices?format=json", Value::Null).await.0,
         StatusCode::UNAUTHORIZED
     );
     // A prefix of the right key is still wrong.
     assert_eq!(
-        api.with_key(Some(&ADMIN_KEY[..10]), Method::GET, "/_cat/indices", Value::Null).await.0,
+        api.with_key(Some(&ADMIN_KEY[..10]), Method::GET, "/_cat/indices?format=json", Value::Null).await.0,
         StatusCode::UNAUTHORIZED
     );
 
@@ -765,7 +815,7 @@ async fn api_keys_enforce_roles() {
     let cases = [
         ("read", Method::POST, "/logs/_search", search.clone(), true),
         ("read", Method::GET, "/logs/_count", Value::Null, true),
-        ("read", Method::GET, "/_cat/indices", Value::Null, true),
+        ("read", Method::GET, "/_cat/indices?format=json", Value::Null, true),
         ("read", Method::POST, "/logs/_doc", doc.clone(), false),
         ("read", Method::GET, "/logs/_doc/none", Value::Null, true),
         ("read", Method::GET, "/logs/_source/none", Value::Null, true),
@@ -869,17 +919,20 @@ async fn api_keys_are_listed_revoked_and_stored_hashed() {
     assert!(!stored.contains(&key) && stored.contains("\"hash\""));
     let hash = serde_json::from_str::<Value>(&stored).unwrap()["hash"].as_str().unwrap().to_owned();
     assert_eq!(
-        api.with_key(Some(&hash), Method::GET, "/_cat/indices", Value::Null).await.0,
+        api.with_key(Some(&hash), Method::GET, "/_cat/indices?format=json", Value::Null).await.0,
         StatusCode::UNAUTHORIZED
     );
 
-    assert_eq!(api.with_key(Some(&key), Method::GET, "/_cat/indices", Value::Null).await.0, StatusCode::OK);
+    assert_eq!(
+        api.with_key(Some(&key), Method::GET, "/_cat/indices?format=json", Value::Null).await.0,
+        StatusCode::OK
+    );
     assert_eq!(
         api.with_key(admin, Method::DELETE, &format!("/_ruskdb/keys/{id}"), Value::Null).await.0,
         StatusCode::OK
     );
     assert_eq!(
-        api.with_key(Some(&key), Method::GET, "/_cat/indices", Value::Null).await.0,
+        api.with_key(Some(&key), Method::GET, "/_cat/indices?format=json", Value::Null).await.0,
         StatusCode::UNAUTHORIZED
     );
     assert_eq!(
@@ -1101,7 +1154,7 @@ async fn an_index_recreated_under_its_name_starts_from_nothing() {
         assert_eq!(api.call(Method::DELETE, "/things", "").await.0, StatusCode::OK);
         assert_eq!(api.get("/things/_count").await.0, StatusCode::NOT_FOUND);
         assert_eq!(api.post("/_all/_search", json!({})).await.1["hits"]["total"]["value"], 0);
-        assert_eq!(api.get("/_cat/indices").await.1, json!([]));
+        assert_eq!(api.get("/_cat/indices?format=json").await.1, json!([]));
     }
 }
 
@@ -1285,7 +1338,7 @@ async fn one_damaged_index_leaves_the_others_alone() {
     api.put("/logs/_doc/1", json!({ "status": 1 })).await;
     let manifest = "indexes/broken/manifest/00000000000000000001.json";
     api.node.storage.put(manifest, "{\"cut".into()).await.unwrap();
-    let (status, rows) = api.get("/_cat/indices").await;
+    let (status, rows) = api.get("/_cat/indices?format=json").await;
     assert_eq!(status, StatusCode::OK);
     let health: Vec<_> = rows.as_array().unwrap().iter().map(|r| (&r["index"], &r["health"])).collect();
     assert_eq!(health, [(&json!("broken"), &json!("red")), (&json!("logs"), &json!("green"))]);

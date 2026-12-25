@@ -79,7 +79,7 @@ returns completions for the last word and a correction for misspelt ones.
 - **Hit counts as in Elasticsearch**: exact up to 10,000 by default, `"track_total_hits": true` for exact totals.
 - **Built for many requests on few cores**: repeated searches are answered from a response cache until an index they searched changes (`--result-cache-mb`); where each term's postings are, what a misspelt word expands to and aggregations over a whole split are remembered; hits are filtered and highlighted without parsing the whole stored document; `--search-threads` bounds the cores searches use. `cargo run --release -p ruskdb-bench --bin loadtest` sends searches at a fixed rate and reports percentiles.
 - **Bounded queries**: nesting of query strings and the size of patterns have limits, so that one small request cannot hold a core for minutes.
-- **Operations**: structured logs (`--log-format json`), request ids, slow-query log, per-query I/O accounting.
+- **Operations**: structured logs (`--log-format json`), request ids, slow-query log, per-query I/O accounting; `_cat`, `_stats`, `_cluster` and `_nodes` in the shape of Elasticsearch. `--es-compatible-info` makes a node answer as Elasticsearch 9, which its official clients insist on.
 
 ## Layout
 

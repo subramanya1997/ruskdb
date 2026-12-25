@@ -1,0 +1,620 @@
+//! Runs a search across the splits of an index.
+
+mod failures;
+mod finish;
+mod gather;
+mod inner;
+mod maintenance;
+mod vocabulary;
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::time::{Duration, Instant};
+
+use parking_lot::Mutex;
+use ruskdb_common::{Error, IndexConfig, Result};
+use ruskdb_metastore::{Access, Expand, Manifest, Metastore, SplitMeta, Target, VersionsMeta, split_key};
+use ruskdb_split::{DeletedDocs, DocMapper, SplitCache, SplitDirectory, SplitNumbers, Versions, read_error};
+use ruskdb_storage::Storage;
+use serde_json::Value;
+use tantivy::aggregation::intermediate_agg_result::IntermediateAggregationResults;
+use tantivy::schema::Schema;
+use tantivy::{Executor, Index, ReloadPolicy, Searcher};
+use tokio::sync::OnceCell;
+
+use crate::leaf::SplitStats;
+use crate::query::{QueryBuilder, changes_with_time};
+use crate::request::{SearchRequest, SourceFilter, TrackTotal};
+use crate::response::{Hit, SearchResponse};
+use crate::suggest::Vocabulary;
+
+pub use vocabulary::SuggestResponse;
+
+#[derive(Debug, Clone)]
+pub struct SearchConfig {
+    /// How stale a cached manifest may be before it is revalidated. Writes
+    /// made through the same node are visible immediately regardless.
+    pub manifest_staleness: Duration,
+    /// Splits searched at once per request.
+    pub split_concurrency: usize,
+    /// Open split readers kept for reuse.
+    pub max_open_splits: u64,
+    /// Threads that search the segments of a split in parallel, shared by
+    /// all requests.
+    pub search_threads: usize,
+    /// Split searches and hit fetches that may use a core at once, across
+    /// all requests. More than the machine has cores only makes every
+    /// request slower; the rest wait their turn, in arrival order.
+    pub max_concurrent_searches: usize,
+    /// Hits read from the bucket at once, across all requests. Each keeps a
+    /// thread waiting, and those that are left serve every other search.
+    pub max_remote_fetches: usize,
+    /// Bucket reads issued at once while warming a cold query.
+    pub warm_up_concurrency: usize,
+    /// Download every live split into the block cache ahead of queries, so
+    /// no query waits on the bucket. Needs a cache as large as the index.
+    pub preload_splits: bool,
+    /// Local disk copies of splits, read through memory mapping. Background
+    /// maintenance fills it with the newest splits that fit.
+    pub split_cache: Option<Arc<SplitCache>>,
+}
+
+impl Default for SearchConfig {
+    fn default() -> Self {
+        let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+        Self {
+            manifest_staleness: Duration::from_secs(1),
+            split_concurrency: cores * 2,
+            max_open_splits: 4096,
+            search_threads: cores,
+            max_concurrent_searches: cores,
+            max_remote_fetches: 256,
+            warm_up_concurrency: 64,
+            preload_splits: false,
+            split_cache: None,
+        }
+    }
+}
+
+pub(crate) struct QueryContext {
+    pub config: IndexConfig,
+    pub builder: QueryBuilder,
+    /// The fields whose values are copied to another, by that one.
+    copies: BTreeMap<String, Vec<String>>,
+}
+
+impl QueryContext {
+    fn new(config: &IndexConfig) -> Result<Self> {
+        let mut copies: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for leaf in config.mapping.leaves() {
+            let targets = leaf.field.options.get("copy_to").and_then(Value::as_array);
+            for target in targets.into_iter().flatten().filter_map(Value::as_str) {
+                copies.entry(target.to_string()).or_default().push(leaf.path.clone());
+            }
+        }
+        let builder = QueryBuilder::for_index(config)?;
+        Ok(Self { config: config.clone(), builder, copies })
+    }
+
+    /// A setting of the index that is a number, which may be given as text.
+    pub fn number_setting(&self, name: &str, default: u64) -> u64 {
+        match self.config.settings.get(name) {
+            Some(Value::String(text)) => text.parse().unwrap_or(default),
+            Some(value) => value.as_u64().unwrap_or(default),
+            None => default,
+        }
+    }
+
+    /// The fields whose values are copied to this one.
+    pub fn copied_to(&self, name: &str) -> impl Iterator<Item = &str> {
+        self.copies.get(name).into_iter().flatten().map(String::as_str)
+    }
+}
+
+/// An open split: its reader, the directory under it (to switch it to a
+/// local copy later), and statistics gathered from it so far.
+#[derive(Clone)]
+struct OpenSplit {
+    searcher: Searcher,
+    directory: SplitDirectory,
+    stats: Arc<SplitStats>,
+    numbers: Arc<Numbers>,
+}
+
+/// The versions and sequence numbers in a split, which most searches do not
+/// ask for.
+struct Numbers {
+    first_seq_no: u64,
+    versions: Option<VersionsMeta>,
+    opened: OnceCell<Arc<SplitNumbers>>,
+}
+
+/// The state of an index and the views of its splits.
+type LiveSplits = (String, Arc<std::collections::HashSet<String>>);
+
+/// Identifies the state of an index of a given name: which index of that
+/// name it is, and its version.
+fn state_of(manifest: &Manifest) -> String {
+    format!("{}@{}", manifest.uuid, manifest.version)
+}
+
+struct Inner {
+    storage: Storage,
+    metastore: Metastore,
+    config: SearchConfig,
+    /// By [`SplitMeta::view`]. Splits and lists of what is deleted from them
+    /// are immutable, so an open reader never goes stale.
+    readers: moka::future::Cache<String, OpenSplit>,
+    /// Views of live splits per index as of the manifest version last seen, to
+    /// close readers of splits that have been merged away.
+    live: Mutex<HashMap<String, LiveSplits>>,
+    contexts: Mutex<HashMap<String, Arc<QueryContext>>>,
+    /// Aggregations over all of a split, by (view, aggregations).
+    whole_aggs: moka::sync::Cache<(String, String), Arc<IntermediateAggregationResults>>,
+    /// Turns at the cores, see `SearchConfig::max_concurrent_searches`.
+    cores: tokio::sync::Semaphore,
+    /// Turns at waiting for the bucket, see `SearchConfig::max_remote_fetches`.
+    remote_fetches: Arc<tokio::sync::Semaphore>,
+    /// Turns at building queries that take a while to build.
+    slow_builds: tokio::sync::Semaphore,
+    /// One pool for every split, so parallelism is bounded by cores and not
+    /// by how many splits happen to be open.
+    pool: Arc<rayon::ThreadPool>,
+    /// Threads that only wait on the bucket, for warm-up reads. Kept apart
+    /// from `pool` so waiting never takes a core from searching.
+    io_pool: Arc<rayon::ThreadPool>,
+    /// Terms already warmed, per split, so warm queries skip warm-up.
+    warmed: moka::sync::Cache<(String, tantivy::Term, bool), ()>,
+    /// Splits already downloaded into the block cache.
+    preloaded: Mutex<std::collections::HashSet<String>>,
+    /// Vocabularies by (index, field, state of the index).
+    vocabularies: moka::future::Cache<(String, String, String), Arc<Vocabulary>>,
+}
+
+/// Which indexes a search is about: an expression, and how it is taken.
+#[derive(Debug, Clone, Copy)]
+pub struct Scope<'a> {
+    pub expression: &'a str,
+    pub expand: Expand,
+}
+
+impl<'a> From<&'a str> for Scope<'a> {
+    fn from(expression: &'a str) -> Self {
+        Self { expression, expand: Expand::DOCUMENTS }
+    }
+}
+
+impl<'a> From<&'a String> for Scope<'a> {
+    fn from(expression: &'a String) -> Self {
+        expression.as_str().into()
+    }
+}
+
+/// An index a search is about, as it is now.
+#[derive(Clone)]
+struct Part {
+    manifest: Arc<Manifest>,
+    /// Only documents that match are to be seen.
+    filter: Option<Arc<Value>>,
+}
+
+/// When a search takes place.
+#[derive(Clone, Copy)]
+struct Moment {
+    started: Instant,
+    /// What `now` stands for, in nanoseconds since the epoch.
+    now: i128,
+}
+
+impl Moment {
+    fn begin() -> Self {
+        Self { started: Instant::now(), now: crate::query::now() }
+    }
+}
+
+#[derive(Clone)]
+pub struct SearchService {
+    inner: Arc<Inner>,
+}
+
+fn join_err(e: tokio::task::JoinError) -> Error {
+    Error::Internal(format!("search task failed: {e}"))
+}
+
+impl SearchService {
+    pub fn new(storage: Storage, metastore: Metastore, config: SearchConfig) -> Self {
+        let readers = moka::future::Cache::builder().max_capacity(config.max_open_splits).build();
+        let cores = tokio::sync::Semaphore::new(config.max_concurrent_searches.max(1));
+        let remote_fetches = Arc::new(tokio::sync::Semaphore::new(config.max_remote_fetches.max(1)));
+        let slow_builds = tokio::sync::Semaphore::new((config.max_concurrent_searches / 2).max(1));
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(config.search_threads.max(1))
+            .thread_name(|i| format!("ruskdb-search-{i}"))
+            .build()
+            .expect("search thread pool");
+        let io_pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(config.warm_up_concurrency.max(1))
+            .thread_name(|i| format!("ruskdb-io-{i}"))
+            .build()
+            .expect("io thread pool");
+        Self {
+            inner: Arc::new(Inner {
+                storage,
+                metastore,
+                config,
+                readers,
+                live: Mutex::default(),
+                contexts: Mutex::default(),
+                whole_aggs: moka::sync::Cache::builder().max_capacity(10_000).build(),
+                cores,
+                remote_fetches,
+                slow_builds,
+                pool: Arc::new(pool),
+                io_pool: Arc::new(io_pool),
+                warmed: moka::sync::Cache::builder().max_capacity(200_000).build(),
+                preloaded: Mutex::default(),
+                vocabularies: moka::future::Cache::builder().max_capacity(64).build(),
+            }),
+        }
+    }
+
+    /// Drops every open split reader and every local split copy, so the
+    /// next search starts from the bucket. With `keep_local_files`, local
+    /// copies are only set aside until [`resume_local`](Self::resume_local),
+    /// which lets a benchmark alternate cold and warm runs without
+    /// downloading the index each time.
+    pub async fn clear_readers(&self, keep_local_files: bool) {
+        if let Some(cache) = &self.inner.config.split_cache {
+            match keep_local_files {
+                true => cache.set_suspended(true),
+                false => cache.clear(),
+            }
+        }
+        self.inner.readers.invalidate_all();
+        self.inner.readers.run_pending_tasks().await;
+        self.inner.warmed.invalidate_all();
+        self.inner.warmed.run_pending_tasks();
+        self.inner.preloaded.lock().clear();
+        self.inner.live.lock().clear();
+    }
+
+    /// Puts local split copies back in use and reopens readers on them.
+    pub async fn resume_local(&self) {
+        let Some(cache) = &self.inner.config.split_cache else { return };
+        if cache.is_suspended() {
+            cache.set_suspended(false);
+            self.inner.readers.invalidate_all();
+            self.inner.readers.run_pending_tasks().await;
+        }
+    }
+
+    /// Runs [`prewarm`](Self::prewarm) for every index.
+    pub async fn prewarm_all(&self) -> Result<usize> {
+        let mut loaded = 0;
+        for index in self.inner.metastore.list_indexes().await? {
+            match self.prewarm(&index).await {
+                Ok(opened) => loaded += opened,
+                // Deleted meanwhile.
+                Err(Error::NotFound(_)) => {}
+                // One index in trouble does not concern the others.
+                Err(Error::Internal(error)) => tracing::warn!(index, error, "prewarm failed"),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(loaded)
+    }
+
+    /// Forgets cached state for an index. Call when the index is deleted.
+    pub fn forget_index(&self, index: &str) {
+        self.inner.metastore.names_changed();
+        self.inner.contexts.lock().remove(index);
+        self.inner.live.lock().remove(index);
+        if let Some(cache) = &self.inner.config.split_cache {
+            cache.remove_index(index);
+        }
+    }
+
+    /// Refuses a query that could not be run on an index like this.
+    pub fn check_query(&self, config: &IndexConfig, query: &Value) -> Result<()> {
+        QueryBuilder::new(DocMapper::new(config)?).build(query).map(|_| ())
+    }
+
+    /// Closes readers of splits that left the index since the manifest
+    /// version last seen. Searches already running keep theirs.
+    async fn observe(&self, manifest: &Manifest) {
+        let name = &manifest.config.name;
+        let state = state_of(manifest);
+        let previous = {
+            let mut live = self.inner.live.lock();
+            match live.get(name) {
+                Some((seen, _)) if *seen == state => return,
+                _ => {}
+            }
+            let views = Arc::new(manifest.splits.iter().map(SplitMeta::view).collect());
+            live.insert(name.clone(), (state, views)).map(|(_, views)| views)
+        };
+        let Some(previous) = previous else { return };
+        let now = self.inner.live.lock().get(name).map(|(_, views)| views.clone());
+        for view in previous.iter().filter(|view| now.as_ref().is_none_or(|now| !now.contains(*view))) {
+            self.inner.readers.invalidate(view).await;
+            // The data of a split that has only lost documents stays loaded.
+            let id = view.split('@').next().unwrap_or(view);
+            if !manifest.splits.iter().any(|s| s.id == id) {
+                self.inner.preloaded.lock().remove(id);
+            }
+        }
+    }
+
+    fn context(&self, manifest: &Manifest) -> Result<Arc<QueryContext>> {
+        let name = &manifest.config.name;
+        if let Some(ctx) = self.inner.contexts.lock().get(name)
+            && ctx.config == manifest.config
+        {
+            return Ok(ctx.clone());
+        }
+        let ctx = Arc::new(QueryContext::new(&manifest.config)?);
+        self.inner.contexts.lock().insert(name.clone(), ctx.clone());
+        Ok(ctx)
+    }
+
+    /// The open reader of a split, with every field of `schema`: one that was
+    /// opened when the mapping had fewer is opened again.
+    async fn reader(
+        &self,
+        index: &str,
+        split: &SplitMeta,
+        schema: &Schema,
+        opened: &AtomicUsize,
+    ) -> Result<OpenSplit> {
+        for _ in 0..MAX_REOPENINGS {
+            let known = self.reader_with(index, split, schema, opened).await?;
+            if known.searcher.schema().num_fields() >= schema.num_fields() {
+                return Ok(known);
+            }
+            self.inner.readers.invalidate(&split.view()).await;
+        }
+        Err(Error::Unavailable(format!("the mapping of [{index}] is changing too fast to search it")))
+    }
+
+    async fn reader_with(
+        &self,
+        index: &str,
+        split: &SplitMeta,
+        schema: &Schema,
+        opened: &AtomicUsize,
+    ) -> Result<OpenSplit> {
+        let inner = &self.inner;
+        let schema = schema.clone();
+        inner
+            .readers
+            .try_get_with(split.view(), async {
+                let key = split_key(index, &split.id);
+                let local = inner.config.split_cache.as_ref().and_then(|cache| cache.get(index, &split.id));
+                let directory = match local {
+                    Some(local) if local.len() as u64 == split.size_bytes => {
+                        SplitDirectory::open_local(inner.storage.clone(), &key, split.footer_offset, local)?
+                    }
+                    _ => {
+                        opened.fetch_add(1, Relaxed);
+                        SplitDirectory::open(
+                            inner.storage.clone(),
+                            &key,
+                            split.size_bytes,
+                            split.footer_offset,
+                        )
+                        .await?
+                    }
+                };
+                let deletes = match &split.deletes {
+                    Some(meta) => Some(inner.metastore.read_deletes(index, meta, DeletedDocs::read).await?),
+                    None => None,
+                };
+                let pool = inner.pool.clone();
+                let (searcher, stats, directory) = tokio::task::spawn_blocking(move || {
+                    let err = |e: tantivy::TantivyError| read_error(e);
+                    let directory = match deletes {
+                        Some(deleted) => directory.with_deletes(&deleted)?,
+                        None => directory,
+                    };
+                    let directory = directory.with_schema(&schema)?;
+                    let mut index = Index::open(directory.clone()).map_err(err)?;
+                    // Tantivy hops onto the pool even for one segment,
+                    // which costs more than a selective query takes.
+                    if index.searchable_segment_ids().map_err(err)?.len() > 1 {
+                        index.set_executor(Executor::ThreadPool(pool));
+                    }
+                    let reader =
+                        index.reader_builder().reload_policy(ReloadPolicy::Manual).try_into().map_err(err)?;
+                    let searcher = reader.searcher();
+                    let stats = SplitStats::new(searcher.clone())?;
+                    Ok::<_, Error>((searcher, Arc::new(stats), directory))
+                })
+                .await
+                .map_err(join_err)??;
+                let numbers = Arc::new(Numbers {
+                    first_seq_no: split.first_seq_no,
+                    versions: split.versions.clone(),
+                    opened: OnceCell::new(),
+                });
+                Ok::<_, Error>(OpenSplit { searcher, directory, stats, numbers })
+            })
+            .await
+            .map_err(|e: Arc<Error>| (*e).clone())
+    }
+
+    /// A turn at keeping a thread waiting for the bucket. It goes with the
+    /// work, which carries on when whoever asked for it has gone.
+    async fn remote_turn(&self) -> Result<tokio::sync::OwnedSemaphorePermit> {
+        self.inner.remote_fetches.clone().acquire_owned().await.map_err(Error::internal)
+    }
+
+    /// The versions and sequence numbers in an open split of an index.
+    async fn numbers(&self, index: &str, split: &OpenSplit) -> Result<Arc<SplitNumbers>> {
+        let Numbers { first_seq_no, versions, opened } = &*split.numbers;
+        let open = async || {
+            let versions = match versions {
+                None => Versions::default(),
+                Some(VersionsMeta::Few(runs)) => Versions::from_runs(runs),
+                Some(VersionsMeta::Listed(id)) => {
+                    self.inner.metastore.read_list(index, id, Versions::from_bytes).await?
+                }
+            };
+            let (first_seq_no, split) = (*first_seq_no, split.clone());
+            let turn = match split.directory.is_local() {
+                true => None,
+                false => Some(self.remote_turn().await?),
+            };
+            tokio::task::spawn_blocking(move || {
+                let _turn = turn;
+                let segments = split.searcher.segment_readers();
+                SplitNumbers::open(&split.directory, segments, first_seq_no, versions).map(Arc::new)
+            })
+            .await
+            .map_err(join_err)?
+        };
+        opened.get_or_try_init(open).await.cloned()
+    }
+
+    pub async fn count(&self, scope: impl Into<Scope<'_>>, query: Option<serde_json::Value>) -> Result<u64> {
+        let request = SearchRequest { query, size: 0, track_total: TrackTotal::Exact, ..Default::default() };
+        Ok(self.search(scope, &request).await?.total)
+    }
+
+    /// Those of the documents with these ids that exist, by id. `source` says
+    /// which fields of them to return, all or some; `None` returns no field.
+    /// What another node has written is known `max_staleness` after it was
+    /// acknowledged, and at once if that is zero.
+    pub async fn documents(
+        &self,
+        index: &str,
+        ids: Vec<String>,
+        source: Option<Option<SourceFilter>>,
+        max_staleness: Duration,
+    ) -> Result<HashMap<String, Hit>> {
+        // This is what makes searching it see the latest. It also knows no
+        // index of a name that searching would take for a pattern.
+        self.inner.metastore.manifest(index, max_staleness).await?;
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut request = SearchRequest {
+            size: ids.len(),
+            query: Some(serde_json::json!({ "ids": { "values": ids } })),
+            include_source: source.is_some(),
+            source_filter: source.flatten(),
+            about: true,
+            ..Default::default()
+        };
+        loop {
+            let response = self.search(index, &request).await?;
+            // Several of one id, in an index from before ids were unique.
+            // Then the last counts, so all of them are needed.
+            match usize::try_from(response.total).map_err(Error::internal)? {
+                total if total > request.size => request.size = total,
+                _ => return Ok(response.hits.into_iter().map(|hit| (hit.id.clone(), hit)).collect()),
+            }
+        }
+    }
+
+    /// The indexes a search is about, see [`Metastore::resolve`].
+    pub async fn resolve(&self, scope: impl Into<Scope<'_>>) -> Result<Vec<Target>> {
+        let (scope, staleness) = (scope.into(), self.inner.config.manifest_staleness);
+        self.inner.metastore.resolve(scope.expression, &scope.expand, staleness).await
+    }
+
+    /// The indexes a search is about with the version of each, and what
+    /// aliases leave of them, as one string. Two searches that see the same
+    /// string see the same data. `None` if that depends on the time.
+    pub async fn versions(&self, scope: impl Into<Scope<'_>>) -> Result<Option<String>> {
+        let (scope, staleness) = (scope.into(), self.inner.config.manifest_staleness);
+        let mut out = String::new();
+        for target in self.resolve(scope).await? {
+            let found = self.inner.metastore.manifest_of(&target, &scope.expand, staleness).await?;
+            let Some(manifest) = found else { continue };
+            out.push_str(&format!("{}@{};", target.index, state_of(&manifest)));
+            if let Some(filter) = &target.filter {
+                if changes_with_time(filter) {
+                    return Ok(None);
+                }
+                out.push_str(&format!("{filter};"));
+            }
+        }
+        Ok(Some(out))
+    }
+
+    /// Searches one index or several (see [`resolve`](Self::resolve)).
+    /// Across indexes the hits are ranked together, totals add up and
+    /// aggregations are merged, exactly as across the splits of one index.
+    pub async fn search(
+        &self,
+        scope: impl Into<Scope<'_>>,
+        request: &SearchRequest,
+    ) -> Result<SearchResponse> {
+        request.validate()?;
+        let scope = scope.into();
+        self.settled(scope, || async {
+            let moment = Moment::begin();
+            let parts = self.parts(scope).await?;
+            self.search_in(&parts, request, moment).await
+        })
+        .await
+    }
+
+    /// The indexes a search is about, as they are now.
+    async fn parts(&self, scope: Scope<'_>) -> Result<Vec<Part>> {
+        let targets = self.resolve(scope).await?;
+        let (metastore, staleness) = (&self.inner.metastore, self.inner.config.manifest_staleness);
+        let parts = futures::future::try_join_all(targets.iter().map(|target| async move {
+            let found = metastore.manifest_of(target, &scope.expand, staleness).await?;
+            let Some(manifest) = found else { return Ok::<_, Error>(None) };
+            manifest.check(Access::Read)?;
+            self.observe(&manifest).await;
+            Ok(Some(Part { manifest, filter: target.filter.clone() }))
+        }))
+        .await?;
+        Ok(parts.into_iter().flatten().collect())
+    }
+
+    /// Runs a search again if it failed and the data has changed: its splits
+    /// may have been removed under it, by deleting the index or by a merge on
+    /// another node this one had not heard of.
+    async fn settled<T, F>(&self, scope: Scope<'_>, run: impl Fn() -> F) -> Result<T>
+    where
+        F: Future<Output = Result<T>>,
+    {
+        let metastore = &self.inner.metastore;
+        let targets = self.resolve(scope).await?;
+        let known = |targets: &[Target]| -> Vec<Option<Arc<Manifest>>> {
+            targets.iter().map(|target| metastore.cached(&target.index)).collect()
+        };
+        let before = known(&targets);
+        let error = match run().await {
+            Err(error @ (Error::Storage(_) | Error::Index(_) | Error::Internal(_))) => error,
+            result => return result,
+        };
+        // What a pattern stands for may have changed as well.
+        metastore.names_changed();
+        let targets_now = match self.resolve(scope).await {
+            Ok(targets) => targets,
+            Err(e @ Error::NotFound(_)) => return Err(e),
+            Err(_) => return Err(error),
+        };
+        for target in &targets_now {
+            match metastore.refresh(&target.index).await {
+                Ok(_) => {}
+                Err(Error::NotFound(_)) if !target.named => metastore.names_changed(),
+                Err(e @ Error::NotFound(_)) => return Err(e),
+                Err(_) => return Err(error),
+            }
+        }
+        let same = before.iter().zip(known(&targets)).all(|(before, now)| match (before, &now) {
+            (Some(before), Some(now)) => Arc::ptr_eq(before, now),
+            _ => false,
+        });
+        if same && targets == targets_now { Err(error) } else { run().await }
+    }
+}
+
+/// Times the reader of a split is opened again because the mapping has grown.
+const MAX_REOPENINGS: usize = 8;

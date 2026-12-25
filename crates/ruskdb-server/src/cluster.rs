@@ -126,7 +126,8 @@ impl Node {
     }
 
     /// Changes settings, given as `{"persistent": {...}, "transient": {...}}`.
-    pub async fn change_settings(&self, body: &Value) -> Result<()> {
+    /// Returns those that have been given a value, of each kind.
+    pub async fn change_settings(&self, body: &Value) -> Result<(Settings, Settings)> {
         let persistent = read_changes("persistent", body.get("persistent"))?;
         let transient = read_changes("transient", body.get("transient"))?;
         if persistent.is_empty() && transient.is_empty() {
@@ -141,7 +142,10 @@ impl Node {
             self.metastore.registry().update(edit).await?;
         }
         make(&mut self.transient.write(), &transient);
-        Ok(())
+        let given = |changes: Changes| {
+            changes.into_iter().filter_map(|(name, value)| Some((name, value?))).collect::<Settings>()
+        };
+        Ok((given(persistent), given(transient)))
     }
 
     async fn setting(&self, name: &str) -> Result<String> {

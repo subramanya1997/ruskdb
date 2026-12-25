@@ -107,16 +107,19 @@ impl Problem {
 
     /// This, having come up while searching the `index` with that uuid.
     pub fn in_search(self, index: &str, uuid: &str) -> Self {
-        let this = match self.kind {
-            "query_shard_exception" => self.with("index_uuid", uuid).with("index", index),
-            _ => self,
-        };
-        let mut problem = Problem::new(this.status, ALL_SHARDS_FAILED, "all shards failed")
-            .with("phase", "query")
-            .with("grouped", true);
-        let failed = Detail::FailedShard { index: index.to_string(), problem: Box::new(this.clone()) };
-        problem.details.push(("failed_shards".into(), failed));
-        problem.because(this)
+        Self::of_shards(vec![FailedShard::new(self, index, uuid)], "query", "all shards failed")
+    }
+
+    /// The error of a search that came to nothing because of what went wrong
+    /// in these indexes.
+    pub fn of_shards(failed: Vec<FailedShard>, phase: &str, reason: &str) -> Self {
+        let first = failed.first().map(|shard| shard.reason.clone());
+        let status = first.as_ref().map_or(400, |first| first.status);
+        let mut problem =
+            Problem::new(status, ALL_SHARDS_FAILED, reason).with("phase", phase).with("grouped", true);
+        problem.details.push(("failed_shards".into(), Detail::FailedShards(failed)));
+        problem.cause = first.map(Box::new);
+        problem
     }
 
     /// What it says under `root_cause`: itself, or what caused it, without
@@ -125,6 +128,18 @@ impl Problem {
         match &self.cause {
             Some(cause) if self.kind == ALL_SHARDS_FAILED || !FOREIGN.contains(&cause.kind) => cause.root(),
             _ => self,
+        }
+    }
+
+    /// The same, where each index of a search may have its own.
+    fn roots(&self) -> Vec<&Problem> {
+        let failed = self.details.iter().find_map(|(_, detail)| match detail {
+            Detail::FailedShards(failed) if !failed.is_empty() => Some(failed),
+            _ => None,
+        });
+        match failed {
+            Some(failed) => failed.iter().map(|shard| shard.reason.root()).collect(),
+            None => vec![self.root()],
         }
     }
 
@@ -145,7 +160,8 @@ impl Problem {
                 }
 
                 let mut out = serializer.serialize_map(None)?;
-                out.serialize_entry("root_cause", &[Alone(self.0.root())])?;
+                let roots: Vec<Alone<'_>> = self.0.roots().into_iter().map(Alone).collect();
+                out.serialize_entry("root_cause", &roots)?;
                 self.0.describe(&mut out)?;
                 if let Some(cause) = self.0.told_cause() {
                     out.serialize_entry("caused_by", cause)?;
@@ -180,28 +196,36 @@ impl Serialize for Problem {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Detail {
     Value(Value),
-    /// The part of an index that could not be searched. Here it is one.
-    FailedShard {
-        index: String,
-        problem: Box<Problem>,
-    },
+    /// The indexes that could not be searched.
+    FailedShards(Vec<FailedShard>),
 }
 
 impl Serialize for Detail {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        #[derive(serde::Serialize)]
-        struct Shard<'a> {
-            shard: u32,
-            index: &'a str,
-            node: &'a str,
-            reason: &'a Problem,
-        }
         match self {
             Self::Value(value) => value.serialize(serializer),
-            Self::FailedShard { index, problem } => {
-                [Shard { shard: 0, index, node: "ruskdb", reason: problem }].serialize(serializer)
-            }
+            Self::FailedShards(failed) => failed.serialize(serializer),
         }
+    }
+}
+
+/// An index that could not be searched. Here it is one shard.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct FailedShard {
+    shard: u32,
+    index: String,
+    node: &'static str,
+    reason: Problem,
+}
+
+impl FailedShard {
+    /// That `reason` came up in the `index` with that uuid.
+    pub fn new(reason: Problem, index: &str, uuid: &str) -> Self {
+        let reason = match reason.kind {
+            "query_shard_exception" => reason.with("index_uuid", uuid).with("index", index),
+            _ => reason,
+        };
+        Self { shard: 0, index: index.to_string(), node: "ruskdb", reason }
     }
 }
 
@@ -236,5 +260,10 @@ mod tests {
         assert_eq!(told["failed_shards"][0]["reason"]["index"], "logs");
         assert_eq!(told["root_cause"][0]["type"], "query_shard_exception");
         assert!(told["caused_by"].is_null());
+        let failed = ["a", "b"].map(|index| FailedShard::new(Problem::bad("x", index), index, "u"));
+        let failed = Problem::of_shards(failed.to_vec(), "query", "all shards failed");
+        let told = serde_json::to_value(failed.with_root()).unwrap();
+        let roots = told["root_cause"].as_array().unwrap();
+        assert_eq!(roots.iter().map(|root| &root["reason"]).collect::<Vec<_>>(), ["a", "b"]);
     }
 }
