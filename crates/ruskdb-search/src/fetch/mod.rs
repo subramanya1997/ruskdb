@@ -364,7 +364,8 @@ impl Fetcher {
             let values = opened.show(segment, column, doc, None)?;
             hit.fields.insert(column.name.clone(), values.into());
         }
-        self.vectors.read(split.searcher(), segment, doc, opened, &mut hit.fields)?;
+        let Hit { fields, ignored_values, .. } = &mut hit;
+        self.vectors.read(split.searcher(), segment, doc, opened, fields, ignored_values)?;
         if let Some(source) = hit.source.take() {
             hit.source = Some(self.vectors.spell_out(source)?);
         }

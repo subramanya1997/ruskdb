@@ -23,7 +23,7 @@ use crate::{DocMapper, FeatureField, VectorField};
 
 /// Says whether what is returned as the source lacks vectors, unless they are
 /// asked for.
-const LEAVES_OUT: &str = "mapping.exclude_source_vectors";
+pub(crate) const LEAVES_OUT: &str = "mapping.exclude_source_vectors";
 
 /// Whether an index returns the source of its documents with all vectors in
 /// it, as it was written.

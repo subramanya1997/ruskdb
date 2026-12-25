@@ -447,7 +447,7 @@ impl Inference {
             None => default,
         };
         let field = if is_dimension && !field.is_alias() { field.as_dimension()? } else { field };
-        Ok(Found::Field(field))
+        Ok(Found::Field(self.settled(field)))
     }
 
     /// The template that was chosen for a field, or else the first one that is
@@ -494,7 +494,7 @@ impl Inference {
             if template.is_runtime {
                 return Ok(None);
             }
-            let field = template.field(path, name, detected)?;
+            let field = self.settled(template.field(path, name, detected)?);
             return Ok(Some(field).filter(|field| field.kind == Kind::DenseVector));
         }
         if as_runtime {
@@ -502,7 +502,14 @@ impl Inference {
         }
         let looks_like_one =
             VECTOR_LENGTHS.contains(&items.len()) && first.is_f64() && items.iter().all(Value::is_number);
-        looks_like_one.then(|| FieldMapping::new(Kind::DenseVector).with_dims(items.len(), path)).transpose()
+        let field = || self.settled(FieldMapping::new(Kind::DenseVector)).with_dims(items.len(), path);
+        looks_like_one.then(field).transpose()
+    }
+
+    /// A new field with what the mode of the index makes of it.
+    fn settled(&self, mut field: FieldMapping) -> FieldMapping {
+        field.settle_element(self.index.mode().element());
+        field
     }
 
     /// The type of a value as templates call it, and what it becomes if none

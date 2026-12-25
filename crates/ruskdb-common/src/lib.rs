@@ -270,8 +270,10 @@ impl IndexConfig {
     /// Adds `new` to the mapping. Returns whether that changed anything.
     pub fn grow(&mut self, new: &Mapping) -> Result<bool> {
         self.check_shape(new)?;
+        let mut new = new.clone();
+        new.settle_elements(self.mode().element());
         let mut mapping = self.mapping.clone();
-        mapping.merge(new)?;
+        mapping.merge(&new)?;
         if mapping == self.mapping {
             return Ok(false);
         }

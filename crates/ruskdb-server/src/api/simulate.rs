@@ -158,6 +158,7 @@ impl Target {
         if let Some(addition) = addition {
             overlay_values(&mut mapping, addition.clone());
             changed = Mapping::from_request(&mapping).map(|mapping| config.mapping = mapping);
+            config.mapping.settle_elements(config.mode().element());
         }
         let is_empty = mapping.as_object().is_none_or(serde_json::Map::is_empty);
         let mapping = if is_empty { nothing() } else { json!({ "_doc": mapping }).to_string() };

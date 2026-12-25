@@ -1353,6 +1353,10 @@ An index without vectors has no such file, and nothing looks for one.
   by document, so that one is held apart from the source, with the weights as
   the index has them. With `exclude_source_vectors: false` a mapping means
   what it says, and what it leaves out is gone with the next update.
+- **`index.mode: vectordb_document`** is an ordinary index with other
+  defaults: vectors are `bfloat16` where a mapping does not name an
+  `element_type`, which takes half the room, and it does not return them
+  unasked, whatever the settings say.
 - **Scripts** read the same file, a window of documents at a time, and compare
   vectors with functions of their own (`cosineSimilarity`, `dotProduct`,
   `l1norm`, `l2norm`, `hamming`).
