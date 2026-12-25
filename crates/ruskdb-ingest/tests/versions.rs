@@ -167,9 +167,14 @@ async fn routing_stays_with_the_document() {
     run(&cluster, vec![routed(index("a", 1)), index("b", 1), routed(index("c", 1))]).await;
     run(&cluster, vec![update("a", 2), index("c", 2)]).await;
     merge_all(&cluster).await;
-    let routing: Vec<Option<String>> =
-        all(&cluster, &["a", "b", "c"]).await.into_values().map(|(_, about)| about.routing).collect();
-    assert_eq!(routing, [Some("north".into()), None, None]);
+    let routing = async || -> Vec<Option<String>> {
+        all(&cluster, &["a", "b", "c"]).await.into_values().map(|(_, about)| about.routing).collect()
+    };
+    assert_eq!(routing().await, [Some("north".into()), None, None]);
+    // Unless an update brings another one that leads there.
+    let south = |input| DocInput { routing: Some("south".into()), ..input };
+    run(&cluster, vec![south(update("a", 3)), south(update("b", 3))]).await;
+    assert_eq!(routing().await, [Some("south".into()), Some("south".into()), None]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
