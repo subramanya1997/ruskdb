@@ -171,15 +171,15 @@ impl Script {
 
     /// Something to run the script in, with its parameters: a JSON object or
     /// null. Every thread needs its own.
-    pub fn env<'h>(&self, params: &Json) -> Env<'h> {
+    pub fn env(&self, params: &Json) -> Env {
         Env::new(self.clone(), params)
     }
 }
 
 /// Everything one thread needs to run a script again and again.
-pub struct Env<'h> {
+pub struct Env {
     script: Script,
-    vm: Vm<'h>,
+    vm: Vm,
     limits: Limits,
     owner: u32,
     /// Memory in use on this thread before anything of the script was.
@@ -255,8 +255,8 @@ pub struct TermStats {
     pub term_positions: Summary,
 }
 
-impl<'h> Env<'h> {
-    fn new(script: Script, params: &Json) -> Env<'h> {
+impl Env {
+    fn new(script: Script, params: &Json) -> Env {
         let baseline = meter::live();
         let owner = cycles::new_owner();
         let _owned = cycles::own(owner);
@@ -295,7 +295,7 @@ impl<'h> Env<'h> {
     // What the script sees.
 
     /// Gives access to the documents of a segment.
-    pub fn bind(&mut self, host: &'h dyn Host) {
+    pub fn bind(&mut self, host: Rc<dyn Host>) {
         self.vm.docs.bind(host);
     }
 
@@ -423,7 +423,7 @@ impl<'h> Env<'h> {
         self.vm.globals.subject = Record::value(types::TOKEN, values);
     }
 
-    fn set(&mut self, global: Global, make: impl FnOnce(&mut Vm<'h>) -> Value) {
+    fn set(&mut self, global: Global, make: impl FnOnce(&mut Vm) -> Value) {
         let _owned = cycles::own(self.owner);
         let value = make(&mut self.vm);
         self.vm.globals.set(global, value);
@@ -494,7 +494,7 @@ impl<'h> Env<'h> {
 
     /// Runs something within the limits, and turns what goes wrong into the
     /// error callers see.
-    fn guarded<T>(&mut self, run: impl FnOnce(&mut Vm<'h>) -> Ran<T>) -> Result<T, Box<ScriptError>> {
+    fn guarded<T>(&mut self, run: impl FnOnce(&mut Vm) -> Ran<T>) -> Result<T, Box<ScriptError>> {
         let _owned = cycles::own(self.owner);
         let since = cycles::tracked();
         let _limits = meter::enter(&self.limits, self.baseline);
@@ -538,7 +538,7 @@ impl<'h> Env<'h> {
     }
 }
 
-impl Drop for Env<'_> {
+impl Drop for Env {
     fn drop(&mut self) {
         self.vm.globals = Globals::default();
         self.state = None;
