@@ -369,4 +369,8 @@ async fn writes_can_be_rehearsed() {
     let (status, answer) =
         api.call("POST", "/_ingest/_simulate", json!({ "docs": [{ "_source": {} }] })).await;
     assert_eq!((status, reason(&answer)), (400, "Validation Failed: 1: index is missing;"));
+    let many: Vec<Value> =
+        (0..101).map(|n| json!({ "_index": format!("many-{n}"), "_source": {} })).collect();
+    let (status, answer) = api.call("POST", "/_ingest/_simulate", json!({ "docs": many })).await;
+    assert_eq!((status, reason(&answer)), (400, "the documents are for more than 100 indexes"));
 }

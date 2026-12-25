@@ -12,7 +12,7 @@ use axum::http::Uri;
 use axum::response::Response;
 use ruskdb_common::{Error, IndexConfig, Mapping, Problem, Result, StoredScripts};
 use ruskdb_ingest::{Condition, DocInput, Rehearsal};
-use ruskdb_pipeline::{MAX_TIME, Map, Pipeline, Value, write_map, write_text};
+use ruskdb_pipeline::{MAX_TIME, MOST_ROOM, Map, Pipeline, Value, write_map, write_text};
 use serde_json::json;
 
 use super::ingest::{answer, check_dates, no_body, not_a, object, required};
@@ -25,6 +25,8 @@ use crate::templates::{Templates, overlay_values};
 
 /// Bytes of an answer, which has the mapping with every document.
 const LARGEST_ANSWER: usize = 512 << 20;
+/// Indexes of one request, each of which is kept with all its fields.
+const MOST_INDEXES: usize = 100;
 
 /// What a request wants to know.
 struct Asked {
@@ -49,6 +51,13 @@ fn members(body: &mut Map, name: &str) -> Result<Vec<(String, Value)>> {
         None | Some(Value::Null) => Ok(Vec::new()),
         Some(Value::Map(members)) => Ok(members.into_iter().collect()),
         Some(other) => Err(not_a("map", name, &other)),
+    }
+}
+
+fn enough_indexes(count: usize) -> Result<()> {
+    match count > MOST_INDEXES {
+        true => Err(Error::invalid(format!("the documents are for more than {MOST_INDEXES} indexes"))),
+        false => Ok(()),
     }
 }
 
@@ -89,10 +98,15 @@ fn read(body: &Bytes, index: Option<&str>, scripts: &StoredScripts) -> Result<As
         Some(other) => return Err(not_a("list", "docs", &other)),
     };
     let mut pipelines = HashMap::new();
+    let (mut room, until) = (0, Instant::now() + MAX_TIME);
     for (name, config) in members(&mut body, "pipeline_substitutions")? {
         let Value::Map(config) = config else { return Err(not_a("map", &name, &config)) };
         check_dates(&config)?;
         let pipeline = Pipeline::new(&name, &config, scripts)?;
+        room += pipeline.room;
+        if room > MOST_ROOM || Instant::now() > until {
+            return Err(Error::invalid("[pipeline_substitutions] is too large to be compiled"));
+        }
         pipelines.insert(name, Arc::new(pipeline));
     }
     let mut json = |name: &str| -> Result<Vec<(String, serde_json::Value)>> {
@@ -277,6 +291,7 @@ async fn try_out(
             // What is wrong with an index is told with its documents.
             let own = node.destination(&name, instead.templates.as_ref(), Own::of).await.unwrap_or_default();
             known.insert(name.clone(), own);
+            enough_indexes(known.len())?;
         }
         let plan = known[&name].plan(pipeline, &input);
         sent.push(Sent { name, input, plan });
@@ -288,6 +303,7 @@ async fn try_out(
             let config = |config: &IndexConfig| config.clone();
             let index = node.destination(&document.name, instead.templates.as_ref(), config).await;
             indexes.insert(document.name.clone(), index);
+            enough_indexes(indexes.len())?;
         }
     }
     let mapping = asked.mapping;
