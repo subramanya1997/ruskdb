@@ -16,6 +16,7 @@ use super::automaton::{
 };
 use super::constant::ConstantQuery;
 use super::flags::FlagQuery;
+use super::lookups::TermsLookup;
 use super::options::{
     Fuzziness, Options, failed_to_create, field_clause, illegal, one_field, scalar_text, token, unfit,
     unreadable,
@@ -23,7 +24,7 @@ use super::options::{
 use super::pattern::Rewrite;
 use super::ranges::Relation;
 use super::regexp::{self, Flags};
-use super::{Building, QueryBuilder, dates};
+use super::{Building, Clauses, QueryBuilder, dates};
 use crate::fuzzy::{MAX_EXPANSIONS, Reach, ScoredFuzzyQuery};
 use crate::term::CachedTermQuery;
 
@@ -469,7 +470,11 @@ impl Building<'_> {
         };
         let values = match values {
             Value::Array(values) => values,
-            // Taken care of before the query is built, if it is right.
+            // Taken care of before the query is built, if it is run.
+            Value::Object(_) if TermsLookup::read(values).is_some() => match self.occasion.nearest {
+                Clauses::Unasked => &Vec::new(),
+                _ => return Err(super::not_yet("[terms] with a lookup in this place")),
+            },
             Value::Object(lookup) => return Err(wrong_lookup(lookup)),
             _ => return Err(unreadable(format!("[terms] query does not support [{name}]"))),
         };
@@ -829,20 +834,17 @@ pub(super) fn union(mut each: Vec<Box<dyn Query>>) -> Box<dyn Query> {
 
 /// What is wrong with a `terms` lookup nobody took care of.
 fn wrong_lookup(lookup: &Map<String, Value>) -> Error {
+    let cannot_read =
+        |why: String| Problem::bad("x_content_parse_exception", format!("[terms_lookup] {why}")).into();
     let known = ["index", "id", "path", "routing"];
     if let Some((key, _)) = lookup.iter().find(|(key, _)| !known.contains(&key.as_str())) {
-        return unreadable(format!("[terms_lookup] unknown field [{key}]"));
+        return cannot_read(format!("unknown field [{key}]"));
     }
-    let missing: Vec<&str> =
-        ["id", "path"].into_iter().filter(|key| lookup.get(*key).is_none_or(Value::is_null)).collect();
-    if !missing.is_empty() {
-        return illegal(format!("Required [{}]", missing.join(", ")));
+    let is_wrong = |(_, value): &(&String, &Value)| !value.is_string() && !value.is_null();
+    if let Some((key, value)) = lookup.iter().find(is_wrong) {
+        return cannot_read(format!("{key} doesn't support values of type: {}", token(value)));
     }
-    match lookup.get("index") {
-        None | Some(Value::Null) => illegal("Required [index]"),
-        Some(Value::String(_)) => super::not_yet("[terms] with a lookup in this place"),
-        Some(other) => {
-            unreadable(format!("[terms_lookup] index doesn't support values of type: {}", token(other)))
-        }
-    }
+    let is_missing = |key: &&str| lookup.get(*key).is_none_or(Value::is_null);
+    let missing: Vec<&str> = ["index", "id", "path"].into_iter().filter(is_missing).collect();
+    illegal(format!("Required [{}]", missing.join(", ")))
 }

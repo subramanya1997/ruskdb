@@ -14,7 +14,9 @@ mod full_text;
 pub(crate) mod functions;
 mod intervals;
 mod kinds;
+pub(crate) mod lookups;
 pub(crate) mod mishap;
+pub(crate) mod nearness;
 mod options;
 pub(crate) mod parts;
 pub(crate) mod pattern;
@@ -591,7 +593,8 @@ impl QueryBuilder {
         };
         match kind {
             _ if self.is_old() => true,
-            "match_all" | "match_none" | "constant_score" | "range" | "exists" | "ids" | "terms" => false,
+            "match_all" | "match_none" | "constant_score" | "distance_feature" | "range" | "exists"
+            | "ids" | "terms" => false,
             "bool" => any("must") || any("should"),
             _ => true,
         }
@@ -670,6 +673,8 @@ pub fn changes_with_time(request: &Value) -> bool {
     match request {
         Value::String(text) => says_now(text),
         Value::Array(items) => items.iter().any(changes_with_time),
+        // What is in a document of another index may have changed.
+        Value::Object(object) if ["index", "id", "path"].iter().all(|key| object.contains_key(*key)) => true,
         Value::Object(object) => object.iter().any(|(key, value)| {
             (key == "random_score" && value.get("seed").is_none_or(Value::is_null))
                 || (matches!(key.as_str(), "gauss" | "exp" | "linear") && lacks_origin(value))
@@ -791,6 +796,7 @@ const CLAUSES: &[&str] = &[
     "constant_score",
     "dense_vector",
     "dis_max",
+    "distance_feature",
     "exists",
     "function_score",
     "fuzzy",
@@ -869,6 +875,7 @@ impl Building<'_> {
             "match_phrase_prefix" => self.match_phrase_prefix(body),
             "multi_match" => self.multi_match(body),
             "dis_max" => self.dis_max(body),
+            "distance_feature" => self.distance_feature(body),
             "constant_score" => self.constant_score(body),
             "boosting" => self.boosting(body),
             "function_score" => self.function_score(body),

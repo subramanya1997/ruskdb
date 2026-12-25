@@ -291,3 +291,54 @@ async fn a_list_finds_an_index_newer_than_the_listing() {
     assert_eq!(names(&search, "orders,-nothing").await, ["orders"]);
     assert!(matches!(search.resolve("orders,nothing").await, Err(Error::NotFound(_))));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn terms_are_taken_from_a_document_of_another_index() {
+    let cluster = shop().await;
+    cluster.create_index(index_config("lists", &[], None)).await;
+    let lists = [
+        json!({ "_id": "1", "a": [{ "brands": ["Apollo", null] }, { "brands": "Spears" }] }),
+        json!({ "_id": "2", "sums": [3, 15.0] }),
+    ];
+    cluster.ingest_docs("lists", &lists).await.unwrap();
+    let from = |id: &str, path: &str| json!({ "index": "lists", "id": id, "path": path });
+    let brand = |id: &str| json!({ "terms": { "brand": from(id, "a.brands") } });
+    let wanted = ["o1", "o3", "p1", "p3"];
+    assert_eq!(ids(hits(&cluster, "shop-*", json!({ "query": brand("1") })).await), wanted);
+    let sums = json!({ "terms": { "amount": from("2", "sums") } });
+    assert_eq!(ids(hits(&cluster, "shop-*", json!({ "query": sums })).await), ["o3", "p2"]);
+    // Neither the document nor the field needs to be there.
+    for id in ["2", "3"] {
+        assert_eq!(hits(&cluster, "shop-*", json!({ "query": brand(id) })).await, []);
+        let others = json!({ "bool": { "must_not": brand(id) } });
+        assert_eq!(hits(&cluster, "shop-*", json!({ "query": others })).await.len(), 6);
+    }
+
+    // Everywhere else that a query may stand.
+    let body = json!({
+        "post_filter": brand("1"),
+        "aggs": {
+            "one": { "filter": brand("1") },
+            "each": { "filters": { "filters": { "x": brand("1"), "y": sums } } },
+        },
+        "rescore": { "query": { "rescore_query": brand("1"), "rescore_query_weight": 5 } },
+    });
+    let answer = cluster.search("shop-*", body.clone()).await.unwrap().to_json();
+    assert_eq!(answer["hits"]["total"]["value"], 4);
+    assert_eq!(answer["hits"]["max_score"], 6.0);
+    assert_eq!(answer["aggregations"]["one"]["doc_count"], 4);
+    assert_eq!(answer["aggregations"]["each"]["buckets"]["y"]["doc_count"], 2);
+    // What the list says next time is not known.
+    assert!(ruskdb_search::changes_with_time(&body));
+
+    let missing = json!({ "terms": { "brand": { "index": "none", "id": "1", "path": "a" } } });
+    let error = cluster.search("shop-*", json!({ "query": missing })).await.unwrap_err();
+    assert!(
+        matches!(&error, Error::NotFound(_)) || format!("{error:?}").contains("no such index"),
+        "{error:?}"
+    );
+    let many: Vec<Value> = (0..101).map(|n| brand(&n.to_string())).collect();
+    let error =
+        cluster.search("shop-*", json!({ "query": { "bool": { "should": many } } })).await.unwrap_err();
+    assert!(format!("{error:?}").contains("more than 100 documents"), "{error:?}");
+}

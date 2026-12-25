@@ -451,8 +451,9 @@ impl SearchService {
         let looked_up = self.body_looked_up(body, scope.expand).await?;
         let filled = match &looked_up {
             Some(body) => {
-                let SearchRequest { query, knn, post_filter, rescore, .. } = SearchRequest::from_json(body)?;
-                Some(SearchRequest { query, knn, post_filter, rescore, ..request.clone() })
+                let SearchRequest { query, knn, post_filter, rescore, aggs, .. } =
+                    SearchRequest::from_json(body)?;
+                Some(SearchRequest { query, knn, post_filter, rescore, aggs, ..request.clone() })
             }
             None => None,
         };

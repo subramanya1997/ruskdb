@@ -41,7 +41,10 @@ impl SearchService {
     ) -> Result<Vec<Validated>> {
         let everything = json!({ "match_all": {} });
         let query = query.unwrap_or(&everything);
-        let parts = self.parts(scope.into()).await?;
+        let scope = scope.into();
+        let looked_up = self.body_looked_up(query, scope.expand).await?;
+        let query = looked_up.as_ref().unwrap_or(query);
+        let parts = self.parts(scope).await?;
         if parts.is_empty() {
             // It has to make sense all the same.
             let index = IndexConfig { name: "none".into(), ..IndexConfig::default() };

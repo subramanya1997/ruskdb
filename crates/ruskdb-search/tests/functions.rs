@@ -1,4 +1,4 @@
-//! `function_score`.
+//! `function_score` and `distance_feature`.
 
 use ruskdb_common::IndexConfig;
 use ruskdb_ingest::{Action, DocInput};
@@ -155,22 +155,71 @@ async fn functions_change_scores() {
         ),
     ] {
         body["query"] = json!({ "match": { "t": "red" } });
-        let query = json!({ "function_score": body });
-        let found = scores(&cluster, &query).await;
-        let near =
-            |(a, b): (&(usize, f64), &(usize, f64))| a.0 == b.0 && (a.1 - b.1).abs() <= 1e-4 * b.1.max(1e-9);
-        let same = found.len() == wanted.len() && found.iter().zip(&wanted).all(near);
-        assert!(same, "{query}: {found:?} instead of {wanted:?}");
+        check(&cluster, &json!({ "function_score": body }), &wanted).await;
+    }
+}
 
-        // A filter finds the same, and an explanation comes to the same.
-        let filtered = scores(&cluster, &json!({ "bool": { "filter": query } })).await;
-        assert!(filtered.iter().map(|(id, _)| id).eq(found.iter().map(|(id, _)| id)), "{query}");
-        let explained = cluster.search("p", json!({ "query": query, "explain": true })).await.unwrap();
-        for hit in explained.hits {
-            let explained = serde_json::to_value(&hit).unwrap()["_explanation"]["value"].as_f64().unwrap();
-            let score = f64::from(hit.score.unwrap());
-            assert!((explained - score).abs() <= 1e-5 * score, "{query}: {explained} for {score}");
-        }
+async fn check(cluster: &TestCluster, query: &Value, wanted: &[(usize, f64)]) {
+    let found = scores(cluster, query).await;
+    let near =
+        |(a, b): (&(usize, f64), &(usize, f64))| a.0 == b.0 && (a.1 - b.1).abs() <= 1e-4 * b.1.max(1e-9);
+    let same = found.len() == wanted.len() && found.iter().zip(wanted).all(near);
+    assert!(same, "{query}: {found:?} instead of {wanted:?}");
+
+    // A filter finds the same, and an explanation comes to the same.
+    let filtered = scores(cluster, &json!({ "bool": { "filter": query } })).await;
+    assert!(filtered.iter().map(|(id, _)| id).eq(found.iter().map(|(id, _)| id)), "{query}");
+    let explained = cluster.search("p", json!({ "query": query, "explain": true })).await.unwrap();
+    for hit in explained.hits {
+        let explained = serde_json::to_value(&hit).unwrap()["_explanation"]["value"].as_f64().unwrap();
+        let score = f64::from(hit.score.unwrap());
+        assert!((explained - score).abs() <= 1e-5 * score, "{query}: {explained} for {score}");
+    }
+}
+
+/// These scores are also those of Elasticsearch.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_nearer_counts_for_more() {
+    let cluster = small().await;
+    let near = |options: Value| {
+        let mut clause = json!({ "field": "d", "origin": "2024-01-02T12:00:00Z", "pivot": "2d" });
+        clause.as_object_mut().unwrap().extend(options.as_object().unwrap().clone());
+        json!({ "distance_feature": clause })
+    };
+    let half = near(json!({ "boost": 0.5 }));
+    for (query, wanted) in [
+        (near(json!({})), vec![(0, 0.5714267), (1, 0.4444456), (2, 0.7999963)]),
+        (near(json!({ "boost": 3 })), vec![(0, 1.71428), (1, 1.333337), (2, 2.399989)]),
+        // A day goes on until its end.
+        (near(json!({ "origin": "2024-01-04" })), vec![(0, 0.3333333), (1, 1.0), (2, 0.4)]),
+        (
+            near(json!({ "origin": "2024-01-01||+1M/M", "pivot": "36h" })),
+            vec![(0, 0.02439024), (1, 0.02608696), (2, 0.04918033)],
+        ),
+        (
+            json!({ "bool": { "must": { "match": { "t": "red" } }, "should": half } }),
+            vec![(0, 0.6741712), (1, 0.7418816), (3, 0.2531242)],
+        ),
+        (near(json!({ "field": "zz" })), vec![]),
+    ] {
+        check(&cluster, &query, &wanted).await;
+    }
+    for (options, wanted) in [
+        (
+            json!({ "field": "n" }),
+            "Illegal data type of [integer]![distance_feature] query can only be run on",
+        ),
+        (json!({ "pivot": "0d" }), "pivotDistance must be > 0, got 0"),
+        (json!({ "pivot": "-1d" }), "-1d"),
+        (json!({ "pivot": "2" }), "unit is missing or unrecognized"),
+        (json!({ "pivot": 2 }), "pivot doesn't support values of type: VALUE_NUMBER"),
+        (json!({ "pivot": null, "origin": null }), "Required [origin, pivot]"),
+        (json!({ "origin": "soon" }), "failed to parse date field [soon]"),
+        (json!({ "scale": 1 }), "unknown field [scale]"),
+    ] {
+        let query = near(options);
+        let error = cluster.search("p", json!({ "query": query })).await.unwrap_err();
+        assert!(format!("{error:?}").contains(wanted), "{query}: {error:?}");
     }
 }
 

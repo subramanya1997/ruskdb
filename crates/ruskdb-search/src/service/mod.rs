@@ -7,6 +7,7 @@ mod failures;
 mod finish;
 mod gather;
 mod inner;
+mod lookups;
 mod maintenance;
 mod nearest;
 mod possible;
@@ -670,10 +671,10 @@ impl SearchService {
         if let Some(pit) = &request.point_in_time {
             return self.search_at(pit, request).await;
         }
-        let aggs = request.aggs.as_ref().map(aggs::Request::parse).transpose()?.map(Arc::new);
-        let aggs = aggs.as_ref();
         let looked_up = self.looked_up(request, scope.expand).await?;
         let request = looked_up.as_ref().unwrap_or(request);
+        let aggs = request.aggs.as_ref().map(aggs::Request::parse).transpose()?.map(Arc::new);
+        let aggs = aggs.as_ref();
         self.settled(scope, || async {
             let moment = Moment::begin();
             let parts = self.parts(scope).await?;
