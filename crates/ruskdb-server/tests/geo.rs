@@ -398,3 +398,63 @@ async fn what_is_far_away_counts_for_less() {
         assert!(status == 400 && answer.to_string().contains(reason), "{about}: {answer}");
     }
 }
+
+/// Answers to documents that each have one value for `p`: the points that
+/// are indexed, or the reason why it is refused.
+async fn read_as(api: &Api, index: &str, value: &Value) -> Result<(Vec<[f64; 2]>, bool), String> {
+    let (status, answer) = api.call("PUT", &format!("/{index}/_doc/1?refresh"), json!({ "p": value })).await;
+    if status != 200 && status != 201 {
+        assert_eq!(status, 400, "{value}: {answer}");
+        return Err(answer.to_string());
+    }
+    let body = json!({ "docvalue_fields": ["p"] });
+    let answer = api.ok("POST", &format!("/{index}/_search"), body).await;
+    let hit = &answer["hits"]["hits"][0];
+    let round = |n: &str| (n.parse::<f64>().unwrap() * 1000.0).round() / 1000.0;
+    let points = hit["fields"]["p"].as_array().into_iter().flatten().map(|point| {
+        let (lat, lon) = point.as_str().unwrap().split_once(", ").unwrap();
+        [round(lon), round(lat)]
+    });
+    Ok((points.collect(), hit["_ignored"] == json!(["p"])))
+}
+
+#[tokio::test]
+async fn a_list_is_one_point_or_has_several() {
+    let api = Api::new();
+    for (index, soft) in [("strict", false), ("soft", true)] {
+        let fields = json!({ "p": { "type": "geo_point", "ignore_malformed": soft } });
+        api.ok("PUT", &format!("/{index}"), json!({ "mappings": { "properties": fields } })).await;
+    }
+    for (value, points, reason) in [
+        (json!([1, "2"]), json!([[1.0, 2.0]]), None),
+        (json!(["1", "2"]), json!([[-180.0, -45.0], [-135.0, -90.0]]), None),
+        (json!([[1, 2], [3, 4, 5], null, "6,7"]), json!([[1.0, 2.0], [3.0, 4.0], [7.0, 6.0]]), None),
+        (json!([]), json!([]), None),
+        (json!([["1", "2"]]), json!([]), Some("numeric value expected")),
+        (json!([[1, "2"]]), json!([]), Some("numeric value expected")),
+        (json!([[1, 2], ["3", "4"]]), json!([[1.0, 2.0]]), Some("numeric value expected")),
+        (json!([[[1, 2], [3, 4]], [5, 6]]), json!([[5.0, 6.0]]), Some("numeric value expected")),
+        (json!([[{ "lat": 1, "lon": 2 }]]), json!([]), Some("numeric value expected")),
+        (json!([[null]]), json!([]), Some("numeric value expected")),
+        (json!([[], [1, 2]]), json!([[1.0, 2.0]]), Some("at least two values")),
+        (json!([[1, 2], 3, 4]), json!([[1.0, 2.0]]), Some("geo_point expected")),
+    ] {
+        let points: Vec<[f64; 2]> = serde_json::from_value(points).unwrap();
+        let (mut found, is_ignored) = read_as(&api, "soft", &value).await.unwrap();
+        found.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        assert_eq!((found, is_ignored), (points, reason.is_some()), "{value}");
+        let strict = read_as(&api, "strict", &value).await;
+        match reason {
+            None => assert!(strict.is_ok(), "{value}: {strict:?}"),
+            Some(reason) => {
+                assert!(strict.as_ref().is_err_and(|why| why.contains(reason)), "{value}: {strict:?}")
+            }
+        }
+        // A field that is new has the same rules.
+        let rules = json!([{ "p": { "match": "p", "mapping": { "type": "geo_point" } } }]);
+        let _ = api.call("DELETE", "/new", Value::Null).await;
+        api.ok("PUT", "/new", json!({ "mappings": { "dynamic_templates": rules } })).await;
+        let new = read_as(&api, "new", &value).await;
+        assert_eq!(new.is_ok(), strict.is_ok(), "{value}: {new:?}");
+    }
+}

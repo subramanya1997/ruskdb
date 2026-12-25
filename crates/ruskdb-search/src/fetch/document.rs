@@ -69,7 +69,7 @@ impl<'a> Document<'a> {
     /// The same as `field` takes them: a point may be a list.
     pub fn given(&self, field: &MappedField, path: &str) -> Vec<&Value> {
         match field.kind {
-            Kind::GeoPoint => self.at(path).into_iter().flat_map(points_in).collect(),
+            Kind::GeoPoint => self.at(path).into_iter().flat_map(points_in).flatten().collect(),
             _ => self.values(path),
         }
     }

@@ -226,7 +226,8 @@ impl<'v> Source<'v> {
         let kept = node.keep == Keep::All || (node.keep == Keep::Arrays && listed);
         match value {
             _ if node.point && among_others && !node.disabled && (kept || node.form == Form::Given) => {
-                let points = points_in(value).into_iter().filter(|point| !point.is_null());
+                let points = points_in(value).map(|point| point.unwrap_or_else(|list| list));
+                let points = points.filter(|point| !point.is_null());
                 points.for_each(|point| out.give_point(name, point));
             }
             _ if node.disabled || kept => out.give(name, value),

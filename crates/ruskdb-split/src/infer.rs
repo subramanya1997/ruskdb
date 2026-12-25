@@ -11,7 +11,7 @@ use ruskdb_common::{
     mapping_error, name_length, name_too_long,
 };
 use ruskdb_dates::DateFormat;
-use ruskdb_geo::points_in;
+use ruskdb_geo::{NOT_NUMBERS, points_in};
 use serde_json::{Map, Value, json};
 
 use crate::document::{no_object, not_an_object, unreadable};
@@ -498,9 +498,13 @@ impl Finder<'_, '_> {
         }
         if field.kind == Kind::GeoPoint {
             let reading = reading(&self.rules.index, path, field)?;
-            return points_in(value).into_iter().filter(|point| !point.is_null()).try_for_each(|point| {
-                let read = reading.read(point).map(|_| ());
-                read.map_err(|why| unreadable(path, field.kind, self.id, point, why))
+            return points_in(value).try_for_each(|point| {
+                let (value, read) = match point {
+                    Ok(Value::Null) => return Ok(()),
+                    Ok(point) => (point, reading.read(point).map(|_| ())),
+                    Err(list) => (list, Err(NOT_NUMBERS.into())),
+                };
+                read.map_err(|why| unreadable(path, field.kind, self.id, value, why))
             });
         }
         if let Some(flat) = Flat::of(field) {

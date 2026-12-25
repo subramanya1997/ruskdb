@@ -7,7 +7,7 @@ use ruskdb_common::{
     DOC_COUNT, Dynamic, Error, FieldMapping, FieldType, IndexConfig, KeptSource, Kind, METADATA, Mapping,
     Problem, Result, TIMESTAMP, java_text, token,
 };
-use ruskdb_geo::{Point, geohash, is_point_list};
+use ruskdb_geo::{NOT_NUMBERS, Point, geohash, points_in};
 use serde_json::{Map, Value};
 use tantivy::schema::{Field, Value as _};
 use tantivy::{DateTime, TantivyDocument};
@@ -519,7 +519,14 @@ impl DocMapper {
             return self.found_vector(number, node, value, draft);
         }
         match value {
-            Value::Array(items) if !(node.point && is_point_list(items)) => {
+            Value::Array(_) if node.point => points_in(value).try_for_each(|point| match point {
+                Ok(point) => {
+                    self.count_listed(point.is_object().into(), draft)?;
+                    self.give_and_copy(node, path, point, draft)
+                }
+                Err(list) => self.refuse_list(node, list, draft),
+            }),
+            Value::Array(items) => {
                 for item in items {
                     self.count_listed(item.is_object().into(), draft)?;
                     self.found(node, path, item, draft)?;
@@ -530,22 +537,43 @@ impl DocMapper {
             Value::Object(object) if !node.leaf || !node.children.is_empty() => {
                 self.object(node, path, object, draft)
             }
-            _ if node.leaf => {
-                self.give(node, value, draft)?;
-                if !value.is_null() {
-                    for target in &node.copy_to {
-                        if node.point && !value.is_string() {
-                            return Err(not_copied(path, &node.copy_to));
-                        }
-                        self.copy(target, value, draft)?;
-                    }
-                }
-                Ok(())
-            }
+            _ if node.leaf => self.give_and_copy(node, path, value, draft),
             Value::Null => Ok(()),
             _ if self.tree.exact => Err(not_an_object(path)),
             _ => Ok(()),
         }
+    }
+
+    /// Adds one value to the field at `path`, and where that is copied to.
+    fn give_and_copy<'a>(
+        &'a self,
+        node: &'a Node,
+        path: &str,
+        value: &Value,
+        draft: &mut Draft<'a>,
+    ) -> Result<()> {
+        self.give(node, value, draft)?;
+        if value.is_null() {
+            return Ok(());
+        }
+        for target in &node.copy_to {
+            if node.point && !value.is_string() {
+                return Err(not_copied(path, &node.copy_to));
+            }
+            self.copy(target, value, draft)?;
+        }
+        Ok(())
+    }
+
+    /// A list among the values for points that is none.
+    fn refuse_list<'a>(&'a self, node: &'a Node, list: &Value, draft: &mut Draft<'a>) -> Result<()> {
+        let own = node.fields.iter().map(|number| &self.fields[*number]).find(|field| !field.sub_field);
+        let Some(field) = own else { return Ok(()) };
+        if !field.ignore_malformed {
+            return Err(unreadable(&field.name, field.kind, draft.id, list, NOT_NUMBERS.into()));
+        }
+        draft.ignored.insert(Cow::Borrowed(&field.name));
+        Ok(())
     }
 
     /// Adds one value to the field that has it and to its sub-fields. Of a

@@ -27,19 +27,23 @@ pub fn is_point_list(items: &[Value]) -> bool {
     items.first().is_some_and(Value::is_number)
 }
 
-/// What stands for one point each in a value of a document: a list may be a
-/// point or have several.
-pub fn points_in(value: &Value) -> Vec<&Value> {
-    fn collect<'v>(value: &'v Value, out: &mut Vec<&'v Value>) {
-        match value {
-            Value::Array(items) if !is_point_list(items) => items.iter().for_each(|item| collect(item, out)),
-            value => out.push(value),
-        }
-    }
-    let mut out = Vec::new();
-    collect(value, &mut out);
-    out
+/// What stands for one point each in a value of a document: a list is a point
+/// or has several. Lists among several have to have numbers and nothing else.
+/// The others are errors, whatever [`read_point`] makes of them.
+pub fn points_in(value: &Value) -> impl Iterator<Item = Result<&Value, &Value>> {
+    let several = match value {
+        Value::Array(items) if !is_point_list(items) => Some(items),
+        _ => None,
+    };
+    let alone = several.is_none().then_some(Ok(value));
+    let is_wrong = |item: &Value| item.as_array().is_some_and(|items| !items.iter().all(Value::is_number));
+    let each =
+        several.into_iter().flatten().map(move |item| if is_wrong(item) { Err(item) } else { Ok(item) });
+    alone.into_iter().chain(each)
 }
+
+/// What is wrong with such a list.
+pub const NOT_NUMBERS: &str = "numeric value expected";
 
 /// The one point that `value` stands for, or why it stands for none:
 /// `{"lat": 1, "lon": 2}`, `"1,2"`, `[2, 1]`, `"POINT (2 1)"`, a geohash or
@@ -224,17 +228,22 @@ mod tests {
 
     #[test]
     fn a_list_is_one_point_or_several() {
-        for (value, points) in [
-            (json!([1, 2]), json!([[1, 2]])),
-            (json!([[1, 2], [3, 4]]), json!([[1, 2], [3, 4]])),
-            (
-                json!(["1,2", { "lat": 1, "lon": 2 }, [[3, 4]], null]),
-                json!(["1,2", { "lat": 1, "lon": 2 }, [3, 4], null]),
-            ),
-            (json!("1,2"), json!(["1,2"])),
-            (json!([]), json!([])),
+        for (value, points, wrong) in [
+            (json!([1, 2]), json!([[1, 2]]), json!([])),
+            (json!([1, "2"]), json!([[1, "2"]]), json!([])),
+            (json!([[1, 2], [3, 4]]), json!([[1, 2], [3, 4]]), json!([])),
+            (json!(["1,2", { "lat": 1 }, [], null, 5]), json!(["1,2", { "lat": 1 }, [], null, 5]), json!([])),
+            (json!([[1, "2"], ["1"], [[3, 4]], [5, 6]]), json!([[5, 6]]), json!([[1, "2"], ["1"], [[3, 4]]])),
+            (json!("1,2"), json!(["1,2"]), json!([])),
+            (json!([]), json!([]), json!([])),
         ] {
-            assert_eq!(json!(points_in(&value)), points, "{value}");
+            let (fine, others): (Vec<_>, Vec<_>) = points_in(&value).partition(Result::is_ok);
+            assert_eq!(json!(fine.into_iter().flatten().collect::<Vec<_>>()), points, "{value}");
+            assert_eq!(
+                json!(others.into_iter().filter_map(Result::err).collect::<Vec<_>>()),
+                wrong,
+                "{value}"
+            );
         }
     }
 
