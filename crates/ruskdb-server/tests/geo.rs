@@ -517,3 +517,131 @@ async fn sub_fields_get_what_the_point_was_read_as() {
         assert_eq!(found, expected, "{document}");
     }
 }
+
+#[tokio::test]
+async fn documents_score_by_how_near_they_are() {
+    let api = Api::new();
+    let fields = json!({
+        "p": { "type": "geo_point" }, "k": { "type": "keyword" }, "bare": { "type": "geo_point", "doc_values": false },
+    });
+    api.ok("PUT", "/f", json!({ "mappings": { "properties": fields } })).await;
+    let points = [
+        json!({ "p": [-71.34, 41.12] }),
+        json!({ "p": [-71.30, 41.15] }),
+        json!({ "p": [[-80, 41], [-71.34, 41.13]] }),
+        json!({ "k": "none" }),
+        json!({ "p": [108.65, -41.12] }),
+    ];
+    for (id, document) in points.into_iter().enumerate() {
+        api.ok("PUT", &format!("/f/_doc/{id}?refresh"), document).await;
+    }
+    let search = async |body: Value| {
+        let answer = api.ok("POST", "/f/_search", body).await;
+        let hits = answer["hits"]["hits"].as_array().unwrap().clone();
+        let score = |hit: &Value| hit["_score"].as_f64().unwrap() as f32;
+        hits.iter().map(|hit| (hit["_id"].as_str().unwrap().to_string(), score(hit))).collect::<Vec<_>>()
+    };
+    let near = |origin: Value, pivot: &str| json!({ "field": "p", "origin": origin, "pivot": pivot });
+    let place = json!([-71.35, 41.12]);
+    // Scores of Elasticsearch 9.6.
+    for (origin, pivot, scores) in [
+        (place.clone(), "1km", [0.54416835, 0.41803837, 0.15738851, 4.9959748e-05]),
+        (json!("41.12,-71.35"), "2000", [0.7048044, 0.5896009, 0.2719718, 9.9914505e-05]),
+        (json!("drm3btev3e86"), "1 km", [1.0, 0.47349408, 0.17459373, 4.9961836e-05]),
+        (json!({ "lat": 41.12, "lon": -71.35 }), "20000km", [0.9999581, 0.9999304, 0.9997324, 0.49981114]),
+    ] {
+        let found = search(json!({ "query": { "distance_feature": near(origin, pivot) } })).await;
+        let ids: Vec<&str> = found.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, ["0", "2", "1", "4"], "{pivot}");
+        for ((id, score), expected) in found.iter().zip(scores) {
+            assert!((score - expected).abs() <= expected * 1e-6, "{pivot} {id}: {score} {expected}");
+        }
+    }
+    let found = search(
+        json!({ "query": { "bool": { "filter": { "distance_feature": near(place.clone(), "1km") } } } }),
+    );
+    assert_eq!(found.await.iter().map(|(_, score)| *score).collect::<Vec<_>>(), [0.0; 4]);
+
+    let mut boosted = near(place.clone(), "1km");
+    boosted["boost"] = 2.into();
+    let query = json!({ "query": { "distance_feature": boosted } });
+    let told = api.ok("GET", "/f/_explain/0", query.clone()).await;
+    assert!((told["explanation"]["value"].as_f64().unwrap() - 1.0883367).abs() < 1e-6, "{told}");
+    let told = api.ok("GET", "/f/_validate/query?explain=true", query).await;
+    let text =
+        "(LatLonPointDistanceFeatureQuery(field=,originLat=41.12,originLon=-71.35,pivotDistance=1000.0))^2.0";
+    assert_eq!(told["explanations"][0]["explanation"], text);
+
+    for (field, origin, pivot, reason) in [
+        ("p", place.clone(), "0km", "pivotDistance must be > 0, got 0.0"),
+        ("p", place.clone(), "-1km", "pivotDistance must be > 0, got -1000.0"),
+        ("p", place.clone(), "1xx", "For input string"),
+        ("p", place.clone(), "Infinity", "For input string"),
+        ("p", json!("x y"), "1km", "unsupported symbol [ ] in geohash [x y]"),
+        ("p", json!([[1, 2]]), "1km", "failed to parse field [origin]"),
+        ("p", json!([200, 10]), "1km", "invalid longitude 200.0"),
+        ("p", json!(5), "1km", "Illegal type"),
+        ("bare", place.clone(), "1km", "is not supported yet"),
+        ("k", place.clone(), "1km", "Illegal data type of [keyword]"),
+    ] {
+        let clause = json!({ "field": field, "origin": origin, "pivot": pivot });
+        let body = json!({ "query": { "distance_feature": clause } });
+        let (status, answer) = api.call("POST", "/f/_search", body).await;
+        assert!(status == 400 && answer.to_string().contains(reason), "{clause}: {answer}");
+    }
+}
+
+#[tokio::test]
+async fn the_nearest_are_the_same_whether_all_are_scored_or_not() {
+    let api = Api::new();
+    for (index, several) in [("one", false), ("many", true)] {
+        api.ok(
+            "PUT",
+            &format!("/{index}"),
+            json!({ "mappings": { "properties": { "p": { "type": "geo_point" } } } }),
+        )
+        .await;
+        let mut state = 7u64;
+        let mut number = |most: f64| {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (state >> 40) as f64 / (1u64 << 24) as f64 * 2.0 * most - most
+        };
+        let mut lines = String::new();
+        for id in 0..4000 {
+            // Half of them close to each other, and some without a point.
+            let mut point = |near: bool| match near {
+                true => json!([10.0 + number(0.5), 50.0 + number(0.5)]),
+                false => json!([number(180.0), number(90.0)]),
+            };
+            let document = match id % 40 {
+                39 => json!({}),
+                _ if several => json!({ "p": [point(id % 2 == 0), point(false)] }),
+                _ => json!({ "p": point(id % 2 == 0) }),
+            };
+            lines += &format!("{}\n{document}\n", json!({ "index": { "_id": id.to_string() } }));
+        }
+        let (status, answer) = api.text("POST", &format!("/{index}/_bulk?refresh"), lines).await;
+        assert!(status == 200 && answer.contains(r#""errors":false"#), "{index}: {status}");
+        for (origin, pivot) in [
+            (json!([10, 50]), "1km"),
+            (json!([10, 50]), "5000km"),
+            (json!([10.4, 49.6]), "1m"),
+            (json!([180, 0]), "100km"),
+            (json!([0, 90]), "20000km"),
+        ] {
+            let query =
+                json!({ "distance_feature": { "field": "p", "origin": origin, "pivot": pivot, "boost": 3 } });
+            let search = async |more: Value| {
+                let mut body = json!({ "query": query, "size": 25, "_source": false });
+                body.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+                api.ok("POST", &format!("/{index}/_search"), body).await["hits"]["hits"].clone()
+            };
+            let best = search(json!({ "track_total_hits": false })).await;
+            assert_eq!(best.as_array().unwrap().len(), 25);
+            assert_eq!(best, search(json!({ "track_total_hits": true })).await, "{index} {origin} {pivot}");
+            // Aggregations need every document.
+            let all = json!({ "aggs": { "n": { "value_count": { "field": "p" } } } });
+            assert_eq!(best, search(all).await, "{index} {origin} {pivot}");
+        }
+    }
+}

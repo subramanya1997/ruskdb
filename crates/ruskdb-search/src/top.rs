@@ -310,11 +310,11 @@ impl Scan<'_> {
     fn segment(&self, segment: &SegmentReader, column: &KeyColumn) -> Result<SegmentTop> {
         match column {
             KeyColumn::Distance(Some(distances)) if !self.descending => {
-                let mut nearest = Nearest::new(distances);
+                let mut nearest = Nearest::default();
                 self.keys(segment, |doc, best| {
                     let worst = best.peek().filter(|_| best.len() >= self.k).map(|Reverse((rank, _))| *rank);
                     let worst = worst.max(self.threshold).map(|rank| key_f64(!rank));
-                    nearest.of(doc, worst).map(f64_key)
+                    nearest.of(distances, doc, worst).map(f64_key)
                 })
             }
             column if column.is_multi() => self.keys(segment, |doc, _| column.extreme(doc, self.largest)),

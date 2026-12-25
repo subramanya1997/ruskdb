@@ -953,8 +953,10 @@ nothing else.
   counted over all splits before the query runs, in the same step in which the
   nearest vectors are found. Elasticsearch counts within a shard, and an index
   is one shard here.
-- `distance_feature` is no such field: it reads the column of a date and
-  scores every document that has one, as Elasticsearch does.
+- `distance_feature` is no such field: it reads the column of a date or of
+  points and scores every document that has one, as Elasticsearch does. If
+  only the best hits are wanted, the distances of points that are farther away
+  than the worst of these are not worked out.
 
 ### Hybrid search
 
