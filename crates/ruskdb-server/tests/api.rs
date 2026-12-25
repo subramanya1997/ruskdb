@@ -256,10 +256,7 @@ async fn several_indexes_and_several_searches_in_one_request() {
         (&responses[3]["status"], error_type(&responses[3])),
         (&json!(404), "index_not_found_exception")
     );
-    assert_eq!(
-        (&responses[4]["status"], error_type(&responses[4])),
-        (&json!(400), "illegal_argument_exception")
-    );
+    assert_eq!((&responses[4]["status"], error_type(&responses[4])), (&json!(400), "parsing_exception"));
     assert!(body["took"].is_u64());
 
     // Without an index in the path, headers must name one, or all are searched.
@@ -363,7 +360,10 @@ async fn bulk_reports_each_item_in_order() {
     assert_eq!(items.len(), 5);
     assert_eq!(
         items[0]["index"],
-        json!({ "_index": "logs", "_id": "a", "result": "created", "status": 201 })
+        json!({
+            "_index": "logs", "_id": "a", "_version": 1, "result": "created", "_seq_no": 0, "_primary_term": 1,
+            "_shards": { "total": 2, "successful": 1, "failed": 0 }, "status": 201
+        })
     );
     assert_eq!(items[1]["create"]["_index"], "other");
     assert_eq!(items[1]["create"]["_id"], "7");
@@ -467,7 +467,6 @@ async fn search_request_forms_and_errors() {
     assert_eq!(buckets.iter().map(|b| b["doc_count"].as_u64().unwrap()).sum::<u64>(), 40);
 
     for (body, needle) in [
-        (json!({ "query": { "nope": {} } }), "unsupported query type"),
         (json!({ "size": 20000 }), "from + size"),
         (json!({ "sort": [{ "message": "asc" }] }), "Fielddata is disabled on [message] in [logs]"),
         (json!({ "suggest": {} }), "unsupported search option"),
@@ -479,6 +478,14 @@ async fn search_request_forms_and_errors() {
         assert!(response["error"]["reason"].as_str().unwrap().contains(needle), "{response}");
         assert_eq!(response["error"]["root_cause"][0]["type"], "illegal_argument_exception");
     }
+    let (status, body) = api.post("/logs/_search", json!({ "query": { "nope": {} } })).await;
+    assert_eq!((status, error_type(&body)), (StatusCode::BAD_REQUEST, "parsing_exception"));
+    assert_eq!(body["error"]["reason"], "unknown query [nope]");
+    // What a shard finds wrong is told as in Elasticsearch, with the index.
+    let (status, body) = api.post("/logs/_search", json!({ "query": { "term": { "status": "x" } } })).await;
+    assert_eq!((status, error_type(&body)), (StatusCode::BAD_REQUEST, "search_phase_execution_exception"));
+    let cause = &body["error"]["root_cause"][0];
+    assert_eq!((&cause["type"], &cause["index"]), (&json!("query_shard_exception"), &json!("logs")));
     let (status, _, _) = api.call(Method::POST, "/logs/_search", "{ broken").await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     let (status, body) = api.get("/missing/_search").await;
@@ -986,9 +993,15 @@ async fn writing_an_id_again_replaces_the_document() {
     assert_eq!(write(Method::PUT, "/logs/_create/2", 6).await, (201, created.clone(), None));
     assert_eq!(write(Method::PUT, "/logs/_doc/3?op_type=create", 7).await, (201, created, None));
     // What cannot be honoured is refused, not ignored.
-    for option in ["if_seq_no=1&if_primary_term=1", "version=3", "version_type=external", "op_type=delete"] {
+    for (option, status, expected) in [
+        ("if_seq_no=1&if_primary_term=1", 409, "version_conflict_engine_exception"),
+        ("version=3", 400, "action_request_validation_exception"),
+        ("version_type=external", 400, "action_request_validation_exception"),
+        ("op_type=delete", 400, "illegal_argument_exception"),
+        ("refresh=maybe", 400, "illegal_argument_exception"),
+    ] {
         let (code, _, kind) = write(Method::PUT, &format!("/logs/_doc/1?{option}"), 8).await;
-        assert_eq!((code, kind.as_deref()), (400, Some("illegal_argument_exception")), "{option}");
+        assert_eq!((code, kind.as_deref()), (status, Some(expected)), "{option}");
     }
     let (_, found) = api.post("/logs/_search", json!({ "sort": [{ "status": "asc" }] })).await;
     let statuses: Vec<&Value> =
@@ -1027,7 +1040,7 @@ async fn writing_an_id_again_replaces_the_document() {
         ("updated", 200),
         ("version_conflict_engine_exception", 409),
         ("created", 201),
-        ("illegal_argument_exception", 400),
+        ("version_conflict_engine_exception", 409),
         ("document_parsing_exception", 400),
         ("illegal_argument_exception", 400),
         ("version_conflict_engine_exception", 409),
@@ -1282,6 +1295,21 @@ async fn blank_headers_mean_the_index_in_the_path() {
     assert_eq!(body["responses"][1]["status"], 200, "{body}");
 }
 
+/// An answer without what is said about versions and copies.
+fn plain(mut answer: Value) -> Value {
+    match &mut answer {
+        Value::Object(members) => {
+            for name in ["_version", "_seq_no", "_primary_term", "_shards", "forced_refresh"] {
+                members.remove(name);
+            }
+            members.values_mut().for_each(|member| *member = plain(member.take()));
+        }
+        Value::Array(items) => items.iter_mut().for_each(|item| *item = plain(item.take())),
+        _ => {}
+    }
+    answer
+}
+
 /// Two documents to read: `1` with nested fields and a long number, and `2`.
 async fn api_with_documents() -> Api {
     let api = Api::new();
@@ -1305,7 +1333,8 @@ async fn text(api: &Api, method: Method, path: &str, body: &str) -> (u16, String
 async fn documents_are_read_by_id() {
     let api = api_with_documents().await;
     let source = r#"{"status":1,"big":12345678901234567890123,"o":{"x":[1.10,2],"y":"z"},"level":"info"}"#;
-    let whole = format!(r#"{{"_index":"logs","_id":"1","found":true,"_source":{source}}}"#);
+    let numbers = r#""_version":1,"_seq_no":0,"_primary_term":1"#;
+    let whole = format!(r#"{{"_index":"logs","_id":"1",{numbers},"found":true,"_source":{source}}}"#);
     for options in ["", "?realtime=false", "?_source=true", "?refresh=true&preference=_local&routing=a"] {
         let answer = text(&api, Method::GET, &format!("/logs/_doc/1{options}"), "").await;
         assert_eq!(answer, (200, whole.clone()), "{options}");
@@ -1325,7 +1354,7 @@ async fn documents_are_read_by_id() {
         assert_eq!(api.get(&format!("/logs/_source/1?{options}")).await.1, expected, "{options}");
     }
     let (_, body) = api.get("/logs/_doc/1?_source=false").await;
-    assert_eq!(body, json!({ "_index": "logs", "_id": "1", "found": true }));
+    assert_eq!(plain(body), json!({ "_index": "logs", "_id": "1", "found": true }));
     assert_eq!(api.get("/logs/_source/1?_source=false").await.0, StatusCode::BAD_REQUEST);
 
     // Not there.
@@ -1351,7 +1380,7 @@ async fn documents_are_read_by_id() {
         assert_eq!(text(&api, Method::HEAD, path, "").await, (expected, String::new()), "{path}");
     }
     // What would not be honoured.
-    for option in ["version=1", "version_type=external", "stored_fields=status", "realtime=maybe"] {
+    for option in ["version=x", "version_type=other", "if_seq_no=-1", "realtime=maybe"] {
         for path in ["/logs/_doc/1", "/logs/_source/1"] {
             let (status, body) = api.get(&format!("{path}?{option}")).await;
             assert_eq!((status, error_type(&body)), (StatusCode::BAD_REQUEST, "illegal_argument_exception"));
@@ -1398,7 +1427,7 @@ async fn many_documents_are_read_at_once() {
         { "_index": "orders", "_id": "1", "found": true, "_source": { "status": 100, "level": "paid" } },
         { "_index": "logs", "_id": "2", "found": true, "_source": { "status": 2 } },
     ]);
-    let mut docs = body["docs"].clone();
+    let mut docs = plain(body["docs"].clone());
     let error = docs[3]["error"].take();
     assert_eq!(docs, expected);
     for error in [&error, &error["root_cause"][0]] {
@@ -1412,8 +1441,9 @@ async fn many_documents_are_read_at_once() {
     let ids = format!(r#"{{"ids":[{long},"1",12345678901234567890124]}}"#);
     let (_, body) = text(&api, Method::GET, "/logs/_mget?_source=big", &ids).await;
     let expected = concat!(
-        r#"{"docs":[{"_index":"logs","_id":"12345678901234567890123","found":true,"_source":{}},"#,
-        r#"{"_index":"logs","_id":"1","found":true,"_source":{"big":12345678901234567890123}},"#,
+        r#"{"docs":[{"_index":"logs","_id":"12345678901234567890123","_version":1,"_seq_no":2,"#,
+        r#""_primary_term":1,"found":true,"_source":{}},{"_index":"logs","_id":"1","_version":1,"#,
+        r#""_seq_no":0,"_primary_term":1,"found":true,"_source":{"big":12345678901234567890123}},"#,
         r#"{"_index":"logs","_id":"12345678901234567890124","found":false}]}"#
     );
     assert_eq!(body, expected);
@@ -1430,7 +1460,7 @@ async fn many_documents_are_read_at_once() {
             "/_mget",
             json!({ "docs": [{ "_id": "1" }, { "_index": "logs" }] }),
             invalid,
-            " 1: index is missing for doc 0; 2: id is missing for doc 1;",
+            " 1: index is missing for doc 0;2: id is missing for doc 1;",
         ),
         (
             "/logs/_mget",
@@ -1444,15 +1474,9 @@ async fn many_documents_are_read_at_once() {
         ("/logs/_mget", json!({ "ids": "1" }), "illegal_argument_exception", "malformed"),
         (
             "/logs/_mget",
-            json!({ "docs": [{ "_id": "1", "version": 1 }] }),
+            json!({ "docs": [{ "_id": "1", "parent": "2" }] }),
             "illegal_argument_exception",
-            "[version] is not supported",
-        ),
-        (
-            "/logs/_mget",
-            json!({ "docs": [{ "_id": "1", "stored_fields": ["a"] }] }),
-            "illegal_argument_exception",
-            "[stored_fields] is not supported",
+            "[parent] is not supported",
         ),
     ] {
         let (status, answer) = api.post(path, body).await;
@@ -1466,12 +1490,16 @@ async fn documents_are_deleted_by_id() {
     let api = api_with_documents().await;
     let delete = async |path: &str| {
         let (status, body, _) = api.call(Method::DELETE, path, "").await;
-        (status.as_u16(), body)
+        (status.as_u16(), plain(body))
     };
-    // Not if it depends on something that is not known.
-    for option in ["if_seq_no=1&if_primary_term=1", "version=3", "version_type=external"] {
+    // Not if it depends on something that is not so.
+    for (option, expected) in [
+        ("if_seq_no=1&if_primary_term=1", (409, "version_conflict_engine_exception")),
+        ("version=3", (400, "action_request_validation_exception")),
+        ("version_type=external", (400, "action_request_validation_exception")),
+    ] {
         let (status, body) = delete(&format!("/logs/_doc/1?{option}")).await;
-        assert_eq!((status, error_type(&body)), (400, "illegal_argument_exception"), "{option}");
+        assert_eq!((status, error_type(&body)), expected, "{option}");
     }
     assert_eq!(api.get("/logs/_count").await.1["count"], 2);
     let deleted = json!({ "_index": "logs", "_id": "1", "result": "deleted" });
@@ -1492,7 +1520,7 @@ async fn documents_are_updated_by_id() {
     let result = |id: &str, result: &str| json!({ "_index": "logs", "_id": id, "result": result });
     let update = async |path: &str, body: Value| {
         let (status, body) = api.post(&format!("/logs/_update/{path}"), body).await;
-        (status.as_u16(), body)
+        (status.as_u16(), plain(body))
     };
     let changes = json!({ "doc": { "status": 7, "o": { "y": "new" } } });
     assert_eq!(update("1", changes.clone()).await, (200, result("1", "updated")));
@@ -1541,11 +1569,9 @@ async fn documents_are_updated_by_id() {
         ("3", json!({ "doc": {}, "doc_as_upsert": "yes" }), "[doc_as_upsert] must be true or false"),
         ("3", json!({ "script": "ctx._source.status++" }), "[script] is not supported"),
         ("3", json!({ "doc": {}, "scripted_upsert": true }), "[scripted_upsert] is not supported"),
-        ("3", json!({ "doc": {}, "if_seq_no": 1 }), "[if_seq_no] is not supported"),
         ("3", json!({ "dac": {} }), "[UpdateRequest] unknown field [dac] did you mean [doc]?"),
         ("3", json!({ "status": 1 }), "[UpdateRequest] unknown field [status]"),
         ("3", json!([]), "malformed update"),
-        ("3?if_seq_no=1&if_primary_term=1", json!({ "doc": { "status": 0 } }), "[if_seq_no]"),
     ] {
         let (status, answer) = update(path, body).await;
         assert_eq!((status, error_type(&answer)), (400, "illegal_argument_exception"), "{needle}: {answer}");
@@ -1578,9 +1604,6 @@ async fn bulk_deletes_and_updates_in_order() {
         r#"{"doc":{"level":"y"},"doc_as_upsert":true}"#,
         r#"{"create":{"_id":"3"}}"#,
         r#"{"status":30}"#,
-        r#"{"delete":{}}"#,
-        r#"{"update":{}}"#,
-        r#"{"doc":{}}"#,
         r#"{"update":{"_id":"3"}}"#,
         r#"{"script":"x"}"#,
         r#"{"update":{"_id":"3"}}"#,
@@ -1610,25 +1633,19 @@ async fn bulk_deletes_and_updates_in_order() {
         ("update", "document_missing_exception", 404),
         ("update", "created", 201),
         ("create", "version_conflict_engine_exception", 409),
-        ("delete", "illegal_argument_exception", 400),
-        ("update", "illegal_argument_exception", 400),
         ("update", "illegal_argument_exception", 400),
         ("update", "document_parsing_exception", 400),
-        ("delete", "illegal_argument_exception", 400),
+        ("delete", "version_conflict_engine_exception", 409),
         ("delete", "index_not_found_exception", 404),
         ("delete", "deleted", 200),
     ];
     assert_eq!(items, expected.map(|(action, what, status)| (action.into(), what.into(), status)));
-    let get = |i: usize| &body["items"][i]["update"]["get"];
-    assert_eq!(get(3), &json!({ "found": true, "_source": { "status": 20, "level": "x" } }));
-    assert_eq!(get(4), &json!({ "found": true, "_source": { "status": 20 } }));
+    let get = |i: usize| plain(body["items"][i]["update"]["get"].clone());
+    assert_eq!(get(3), json!({ "found": true, "_source": { "status": 20, "level": "x" } }));
+    assert_eq!(get(4), json!({ "found": true, "_source": { "status": 20 } }));
     assert!(get(6).is_null());
-    assert_eq!(
-        body["items"][0]["delete"],
-        json!({
-            "_index": "logs", "_id": "2", "result": "deleted", "status": 200
-        })
-    );
+    let deleted = json!({ "_index": "logs", "_id": "2", "result": "deleted", "status": 200 });
+    assert_eq!(plain(body["items"][0]["delete"].clone()), deleted);
 
     let (_, body) = api.post("/logs/_mget", json!({ "ids": ["1", "2", "3"] })).await;
     let sources: Vec<&Value> = (0..3).map(|i| &body["docs"][i]["_source"]).collect();
@@ -1641,6 +1658,155 @@ async fn bulk_deletes_and_updates_in_order() {
     let (_, body) = api.bulk("/logs/_bulk?_source=true", &lines.map(String::from)).await;
     assert_eq!(body["errors"], false, "{body}");
     assert_eq!(body["items"][1]["update"]["get"]["_source"], json!({ "level": "y" }));
+}
+
+/// The version, the sequence number and the reason of an answer.
+fn told(body: &Value) -> (Option<u64>, Option<u64>, &str) {
+    let reason = body["error"]["reason"].as_str().unwrap_or_default();
+    (body["_version"].as_u64(), body["_seq_no"].as_u64(), reason)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn writes_tell_and_heed_versions() {
+    let api = api_with_documents().await;
+    let call = async |method: Method, path: &str, body: Value| {
+        let (status, body, _) = api.call(method, path, body.to_string()).await;
+        (status.as_u16(), body)
+    };
+    let doc = json!({ "status": 5 });
+    let (status, body) = call(Method::PUT, "/logs/_doc/1?refresh=true", doc.clone()).await;
+    let expected = json!({
+        "_index": "logs", "_id": "1", "_version": 2, "result": "updated", "forced_refresh": true,
+        "_shards": { "total": 2, "successful": 1, "failed": 0 }, "_seq_no": 2, "_primary_term": 1
+    });
+    assert_eq!((status, body), (200, expected));
+    // Nothing to do, so nowhere done.
+    let update = json!({ "doc": doc, "_source": true });
+    let (_, body) = call(Method::POST, "/logs/_update/1?refresh=true", update).await;
+    let expected = json!({
+        "_index": "logs", "_id": "1", "_version": 2, "result": "noop",
+        "_shards": { "total": 0, "successful": 0, "failed": 0 }, "_seq_no": 2, "_primary_term": 1,
+        "get": { "_seq_no": 2, "_primary_term": 1, "found": true, "_source": { "status": 5 } }
+    });
+    assert_eq!(body, expected);
+
+    let conflict = "[1]: version conflict, required seqNo [0], primary term [1]. current document has seqNo [2] \
+                    and primary term [1]";
+    for (method, path, body) in [
+        (Method::PUT, "/logs/_doc/1", json!({})),
+        (Method::DELETE, "/logs/_doc/1", json!({})),
+        (Method::POST, "/logs/_update/1", json!({ "doc": {} })),
+    ] {
+        let path = format!("{path}?if_seq_no=0&if_primary_term=1");
+        let (status, body) = call(method, &path, body).await;
+        assert_eq!((status, told(&body)), (409, (None, None, conflict)), "{path}");
+        assert_eq!((&body["error"]["index"], &body["error"]["shard"]), (&json!("logs"), &json!("0")));
+    }
+    let of_body = json!({ "doc": { "status": 6 }, "if_seq_no": 2, "if_primary_term": 1 });
+    let (status, body) = call(Method::POST, "/logs/_update/1", of_body).await;
+    assert_eq!((status, told(&body)), (200, (Some(3), Some(3), "")));
+
+    let (status, body) = call(Method::PUT, "/logs/_doc/e?version=7&version_type=external", doc.clone()).await;
+    assert_eq!((status, body["_version"].as_u64()), (201, Some(7)));
+    let (status, body) = call(Method::PUT, "/logs/_doc/e?version=7&version_type=external", doc.clone()).await;
+    let conflict = "[e]: version conflict, current version [7] is higher or equal to the one provided [7]";
+    assert_eq!((status, told(&body).2), (409, conflict));
+    let same = "/logs/_doc/e?version=7&version_type=external_gte";
+    assert_eq!(call(Method::PUT, same, doc.clone()).await.0, 200);
+
+    // Contradictions, of which there may be several.
+    for (path, needle) in [
+        (
+            "/logs/_doc/1?version=3",
+            "1: internal versioning can not be used for optimistic concurrency control",
+        ),
+        ("/logs/_doc/1?version_type=external", "illegal version value [-3] for version type [EXTERNAL]"),
+        ("/logs/_doc/1?if_seq_no=3", "ifSeqNo is set, but primary term is [0]"),
+        ("/logs/_doc/1?if_primary_term=3", "ifSeqNo is unassigned, but primary term is [3]"),
+        ("/logs/_create/1?if_seq_no=3&if_primary_term=1", "create operations do not support compare and set"),
+        ("/logs/_create/1?version=3", "create operations do not support explicit versions"),
+        ("/logs/_doc/1?if_seq_no=x", "Failed to parse long parameter [if_seq_no] with value [x]"),
+        ("/logs/_doc/1?if_seq_no=-1", "sequence numbers must be non negative. got [-1]."),
+        ("/logs/_doc/1?version_type=other", "No version type match [other]"),
+    ] {
+        let (status, body) = call(Method::PUT, path, doc.clone()).await;
+        assert_eq!(status, 400, "{path}");
+        assert!(told(&body).2.contains(needle), "{path}: {body}");
+    }
+    // One in a bulk request is enough for none of it to be done.
+    let lines = [
+        r#"{"index":{"_id":"new"}}"#,
+        r#"{"status":1}"#,
+        r#"{"index":{"_id":"1","if_seq_no":4}}"#,
+        r#"{"status":1}"#,
+        r#"{"delete":{}}"#,
+    ];
+    let (status, body) = api.bulk("/logs/_bulk", &lines.map(String::from)).await;
+    let reason = "Validation Failed: 1: ifSeqNo is set, but primary term is [0];2: id is missing;";
+    assert_eq!((status, told(&body).2), (StatusCode::BAD_REQUEST, reason));
+    assert_eq!(api.get("/logs/_doc/new").await.0, StatusCode::NOT_FOUND);
+    let lines = [
+        r#"{"index":{"_id":"1","if_seq_no":0,"if_primary_term":1}}"#,
+        r#"{"status":1}"#,
+        r#"{"index":{"_id":"e","version":9,"version_type":"external","routing":7}}"#,
+        r#"{"status":1}"#,
+    ];
+    let (_, body) = api.bulk("/logs/_bulk?refresh=true", &lines.map(String::from)).await;
+    let items = &body["items"];
+    assert_eq!((&items[0]["index"]["status"], &items[1]["index"]["_version"]), (&json!(409), &json!(9)));
+    assert_eq!(items[1]["index"]["forced_refresh"], true);
+    assert_eq!(api.get("/logs/_doc/e").await.1["_routing"], "7");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reads_heed_versions_and_stored_fields() {
+    let api = Api::new();
+    let mappings = json!({ "properties": {
+        "name": { "type": "keyword", "store": true },
+        "o": { "properties": { "n": { "type": "integer", "store": true } } },
+        "other": { "type": "keyword" }
+    } });
+    api.put("/things", json!({ "mappings": mappings })).await;
+    let doc = json!({ "name": ["a", 7], "o": [{ "n": 1 }, { "n": 2 }], "other": "x" });
+    api.put("/things/_doc/1?routing=north", doc.clone()).await;
+    let stored = json!({ "name": ["a", "7"], "o.n": [1, 2] });
+    for (options, fields, source) in [
+        ("stored_fields=name,o.n,other,none", stored.clone(), Value::Null),
+        ("stored_fields=name,o.n,_source", stored, doc.clone()),
+        ("stored_fields=name&_source=other", json!({ "name": ["a", "7"] }), json!({ "other": "x" })),
+        ("stored_fields=_routing", Value::Null, Value::Null),
+        ("version=1", Value::Null, doc.clone()),
+    ] {
+        let (status, body) = api.get(&format!("/things/_doc/1?{options}")).await;
+        assert_eq!(
+            (status, &body["fields"], &body["_source"]),
+            (StatusCode::OK, &fields, &source),
+            "{options}"
+        );
+        assert_eq!(body["_routing"], "north");
+    }
+    let conflict = "[1]: version conflict, current version [1] is different than the one provided [2]";
+    for path in ["/things/_doc/1?version=2", "/things/_source/1?version=2&version_type=external"] {
+        let (status, body) = api.get(path).await;
+        assert_eq!((status, told(&body).2), (StatusCode::CONFLICT, conflict), "{path}");
+    }
+    assert_eq!(api.get("/things/_doc/2?version=2").await.0, StatusCode::NOT_FOUND);
+    let docs = json!({ "docs": [
+        { "_id": "1", "stored_fields": "name" },
+        { "_id": "1", "stored_fields": ["o.n", "_source"] },
+        { "_id": "1", "version": 2 },
+        { "_id": "1", "_source": "other" },
+        { "_id": "1" },
+    ] });
+    let (_, body) = api.post("/things/_mget?stored_fields=o.n", docs).await;
+    let docs = &body["docs"];
+    let fields: Vec<&Value> = (0..5).map(|i| &docs[i]["fields"]).collect();
+    let numbers = json!({ "o.n": [1, 2] });
+    assert_eq!(fields, [&json!({ "name": ["a", "7"] }), &numbers, &Value::Null, &numbers, &numbers]);
+    let sources: Vec<&Value> = (0..5).map(|i| &docs[i]["_source"]).collect();
+    let other = json!({ "other": "x" });
+    assert_eq!(sources, [&Value::Null, &doc, &Value::Null, &other, &Value::Null]);
+    assert_eq!(docs[2]["error"]["reason"], conflict);
 }
 
 /// Naming one document over and over, or many different things to do, costs a

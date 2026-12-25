@@ -117,6 +117,8 @@ fn rejects_malformed_clauses_with_useful_messages() {
         (json!({ "range": { "status": { "from": 1 } } }), "[range] query does not support [from]"),
         (json!({ "range": { "ts": { "gte": "now-1x" } } }), "now-1x"),
         (json!({ "range": { "ts": { "gte": 1, "time_zone": "Mars" } } }), "Mars"),
+        (json!({ "range": { "_seq_no": { "gte": 1 } } }), "[_seq_no] is not supported yet"),
+        (json!({ "exists": { "field": "_seq_no" } }), "[_seq_no] is not supported yet"),
         (json!({ "exists": {} }), "must be provided with a [field]"),
         (json!({ "prefix": { "status": "1" } }), "Can only use prefix queries on"),
         (json!({ "regexp": { "level": "a(" } }), "unexpected end-of-string"),

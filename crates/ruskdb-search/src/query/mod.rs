@@ -105,13 +105,12 @@ pub(crate) fn single_entry<'a>(value: &'a Value, what: &str) -> Result<(&'a str,
     }
 }
 
+/// The field of a clause, its main value, and its options as they are.
+type BuiltClause<'a> = (&'a str, &'a Value, Option<&'a Map<String, Value>>);
+
 /// A clause body split into its field, its main value, and any options. For
 /// looking at a query that has been built, and so is known to be right.
-pub(crate) fn field_and_body<'a>(
-    body: &'a Value,
-    clause: &str,
-    key: &str,
-) -> Result<(&'a str, &'a Value, Option<&'a Map<String, Value>>)> {
+pub(crate) fn field_and_body<'a>(body: &'a Value, clause: &str, key: &str) -> Result<BuiltClause<'a>> {
     let (field, value) = single_entry(body, clause)?;
     match value {
         Value::Object(options) => match options.get(key) {
@@ -180,9 +179,11 @@ impl QueryBuilder {
     }
 
     fn field(&self, name: &str) -> Result<(Field, FieldType)> {
-        self.mapper
-            .field(name)
-            .ok_or_else(|| Problem::bad(UNMAPPED, format!("no mapping found for field [{name}]")).into())
+        match self.mapper.field(name) {
+            Some(field) => Ok(field),
+            None if NOT_SEARCHED.contains(&name) => Err(not_yet(format!("searching the field [{name}]"))),
+            None => Err(Problem::bad(UNMAPPED, format!("no mapping found for field [{name}]")).into()),
+        }
     }
 
     /// Each token of a value of field `name`, as it was indexed, with the
@@ -482,6 +483,10 @@ struct Building<'a> {
     depth: Cell<usize>,
     named: RefCell<Vec<(String, Box<dyn Query>)>>,
 }
+
+/// Fields every document has in Elasticsearch and that are not kept in a
+/// form that can be searched here.
+const NOT_SEARCHED: &[&str] = &["_index", "_primary_term", "_seq_no", "_tier", "_version"];
 
 /// Clauses Elasticsearch has and this does not, yet.
 const NOT_YET: &[&str] = &[

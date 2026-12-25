@@ -111,6 +111,9 @@ impl QueryBuilder {
             return Ok(Box::new(AllQuery));
         }
         let mut each: Vec<Box<dyn Query>> = Vec::new();
+        if super::NOT_SEARCHED.contains(&name) {
+            self.field(name)?;
+        }
         if self.mapper.mapped(name).is_none() && self.mapper.field(name).is_some() {
             each.push(Box::new(ExistsQuery::new(name.to_string(), false)));
         }
@@ -166,7 +169,11 @@ impl Building<'_> {
         name: &str,
         make: impl FnOnce() -> Result<Box<dyn Query>>,
     ) -> Result<Box<dyn Query>> {
-        if self.index.mapper.field(name).is_none() { Ok(Box::new(EmptyQuery)) } else { make() }
+        match self.index.field(name) {
+            Err(Error::Problem(problem)) if problem.kind == super::UNMAPPED => Ok(Box::new(EmptyQuery)),
+            Err(error) => Err(error),
+            Ok(_) => make(),
+        }
     }
 
     /// A query matching documents whose field equals `value` exactly.

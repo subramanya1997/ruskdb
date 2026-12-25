@@ -7,15 +7,16 @@ use ruskdb_analysis::{Analyzer, Expansion, Registry, TantivyAnalyzer};
 use ruskdb_common::{Error, FieldMapping, FieldType, IndexConfig, Kind, Leaf, Result};
 use ruskdb_dates::{DateError, DateFormat};
 use serde_json::Value;
-use tantivy::IndexSettings;
 use tantivy::schema::{
     DateOptions, DateTimePrecision, FAST, Field, INDEXED, IndexRecordOption, IpAddrOptions, NumericOptions,
     STORED, STRING, Schema, SchemaBuilder, TEXT, TextFieldIndexing, TextOptions,
 };
 use tantivy::store::{Compressor, ZstdCompressor};
 use tantivy::tokenizer::TokenizerManager;
+use tantivy::{IndexSettings, TantivyDocument};
 
 use crate::document::Tree;
+use crate::numbers::{IGNORED_FIELD, PLACE_FIELD, ROUTING_FIELD};
 use crate::values::{DATE_FORMAT, Reading, Scalar};
 
 pub const ID_FIELD: &str = "_id";
@@ -81,9 +82,8 @@ pub struct SystemFields {
     /// Names of the fields with values that were left out.
     pub ignored: Field,
     pub routing: Field,
-    pub seq_no: Field,
-    pub primary_term: Field,
-    pub version: Field,
+    /// See [`PLACE_FIELD`].
+    pub place: Field,
 }
 
 pub struct DocMapper {
@@ -352,11 +352,9 @@ impl DocMapper {
         let source = builder.add_text_field(SOURCE_FIELD, TextOptions::default().set_stored());
         let system = grows.then(|| SystemFields {
             field_names: builder.add_text_field("_field_names", whole()),
-            ignored: builder.add_text_field("_ignored", whole() | FAST),
-            routing: builder.add_text_field("_routing", whole() | FAST),
-            seq_no: builder.add_i64_field("_seq_no", INDEXED | FAST),
-            primary_term: builder.add_i64_field("_primary_term", FAST),
-            version: builder.add_i64_field("_version", FAST),
+            ignored: builder.add_text_field(IGNORED_FIELD, whole() | FAST),
+            routing: builder.add_text_field(ROUTING_FIELD, whole() | FAST),
+            place: builder.add_u64_field(PLACE_FIELD, FAST),
         });
         if config.mapping.runtime().next().is_some() {
             return Err(Error::invalid("runtime fields are not supported yet"));
@@ -475,6 +473,20 @@ impl DocMapper {
     /// `None` for an index from before they were kept.
     pub fn system_fields(&self) -> Option<SystemFields> {
         self.system
+    }
+
+    /// Records the place of a document among the operations of its commit.
+    pub fn set_place(&self, doc: &mut TantivyDocument, place: u64) {
+        if let Some(system) = &self.system {
+            doc.add_u64(system.place, place);
+        }
+    }
+
+    /// Records what a document is to be routed by.
+    pub fn set_routing(&self, doc: &mut TantivyDocument, routing: &str) {
+        if let Some(system) = &self.system {
+            doc.add_text(system.routing, routing);
+        }
     }
 
     /// The tantivy field and type for a field name.

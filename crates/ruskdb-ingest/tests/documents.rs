@@ -22,7 +22,7 @@ fn body(id: &str, status: i64) -> String {
 }
 
 fn input(id: &str, raw: impl Into<String>, action: Action) -> DocInput {
-    DocInput { id: Some(id.into()), raw: raw.into(), action }
+    DocInput { id: Some(id.into()), raw: raw.into(), action, ..Default::default() }
 }
 
 fn delete(id: &str) -> DocInput {

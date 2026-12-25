@@ -175,6 +175,8 @@ pub struct SearchRequest {
     pub track_total: TrackTotal,
     /// Fields to return fragments of, with the matched words marked.
     pub highlight: Option<crate::highlight::HighlightSpec>,
+    /// Whether to return what is known about a document besides its JSON.
+    pub about: bool,
 }
 
 impl Default for SearchRequest {
@@ -189,6 +191,7 @@ impl Default for SearchRequest {
             source_filter: None,
             track_total: TrackTotal::Exact,
             highlight: None,
+            about: false,
         }
     }
 }
@@ -302,6 +305,18 @@ pub struct Hit {
     pub sort: Option<Value>,
     /// Field name to marked fragments, when the request asked for them.
     pub highlight: Option<Value>,
+    /// If the request asked for it.
+    pub about: Option<About>,
+}
+
+/// What is known about a document besides its JSON.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct About {
+    pub version: u64,
+    pub seq_no: u64,
+    pub routing: Option<String>,
+    /// Fields with values that could not be indexed.
+    pub ignored: Vec<String>,
 }
 
 /// What it cost to answer, for logs and benchmarks.

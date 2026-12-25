@@ -15,7 +15,7 @@
 //! otherwise search those documents and, on their next write, bring them
 //! back for good.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -72,7 +72,43 @@ pub struct SplitMeta {
     pub created_at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deletes: Option<DeletesMeta>,
+    /// The sequence number of the first operation of the commit that wrote
+    /// this split. For a merged one the split itself has them.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub first_seq_no: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub versions: Option<VersionsMeta>,
 }
+
+/// Which documents of a split have another version than 1, by their place
+/// among the operations of the commit.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VersionsMeta {
+    /// Runs of neighbours with the same: (first, how many, version).
+    Few(Vec<(u64, u64, u64)>),
+    /// The same in an object of its own, kept with the lists of deleted
+    /// documents.
+    Listed(String),
+}
+
+/// Remembers that a document was deleted, so that one written soon after,
+/// under the same `_id`, continues its versions, and so that a write which
+/// comes late is recognised by the lower version it has.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Tombstone {
+    pub id: String,
+    /// Of the deletion.
+    pub version: u64,
+    pub at_ms: u64,
+}
+
+/// How long a deletion is remembered.
+const REMEMBERED_FOR: Duration = Duration::from_secs(60);
+
+/// Room for remembered deletions in a manifest, which is written anew with
+/// every commit. When it is used up the oldest are forgotten early.
+const TOMBSTONE_BYTES: usize = 32 << 10;
 
 impl SplitMeta {
     /// Whether every document in this split is known to hold at most one
@@ -88,6 +124,16 @@ impl SplitMeta {
             None => self.id.clone(),
             Some(deletes) => format!("{}@{}", self.id, deletes.id),
         }
+    }
+
+    /// The objects kept beside this split: which of its documents are
+    /// deleted, and which versions they have.
+    pub fn lists(&self) -> impl Iterator<Item = &String> {
+        let versions = self.versions.as_ref().and_then(|versions| match versions {
+            VersionsMeta::Listed(id) => Some(id),
+            VersionsMeta::Few(_) => None,
+        });
+        self.deletes.iter().map(|deletes| &deletes.id).chain(versions)
     }
 }
 
@@ -121,6 +167,12 @@ pub struct Manifest {
     pub deleted: bool,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub deleted_at_ms: u64,
+    /// The sequence number of the next operation.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub next_seq_no: u64,
+    /// The latest deletions, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tombstones: Vec<Tombstone>,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -184,8 +236,45 @@ impl Manifest {
     /// Whether an object of this id, a split or a list of deleted documents,
     /// is in use or waiting to be removed.
     pub fn refers_to(&self, id: &str) -> bool {
-        self.splits.iter().any(|s| s.id == id || s.deletes.as_ref().is_some_and(|d| d.id == id))
+        self.splits.iter().any(|s| s.id == id || s.lists().any(|list| list == id))
             || self.retired.iter().chain(&self.retired_deletes).any(|r| r.id == id)
+    }
+
+    /// Has `count` operations take the next sequence numbers. Returns the
+    /// first of them.
+    pub fn take_seq_nos(&mut self, count: u64) -> u64 {
+        // Documents from before there were numbers count as having 0.
+        let first = if self.splits.is_empty() { self.next_seq_no } else { self.next_seq_no.max(1) };
+        self.next_seq_no = first + count;
+        first
+    }
+
+    /// The version of the deletion of a document that is remembered.
+    pub fn deleted_version(&self, id: &str) -> Option<u64> {
+        let since = now_ms().saturating_sub(REMEMBERED_FOR.as_millis() as u64);
+        self.tombstones.iter().rev().find(|t| t.id == id && t.at_ms >= since).map(|t| t.version)
+    }
+
+    /// Remembers deletions, given with their versions, and forgets those of
+    /// documents that have been `written` again and those too long ago.
+    pub fn remember_deleted(&mut self, deleted: Vec<(String, u64)>, written: impl Fn(&str) -> bool) {
+        if self.tombstones.is_empty() && deleted.is_empty() {
+            return;
+        }
+        let at_ms = now_ms();
+        let since = at_ms.saturating_sub(REMEMBERED_FOR.as_millis() as u64);
+        let again: HashSet<&str> = deleted.iter().map(|(id, _)| id.as_str()).collect();
+        self.tombstones.retain(|t| t.at_ms >= since && !again.contains(&*t.id) && !written(&t.id));
+        self.tombstones.extend(deleted.into_iter().map(|(id, version)| Tombstone { id, version, at_ms }));
+        let mut room = TOMBSTONE_BYTES;
+        let fits = |t: &&Tombstone| {
+            // With the names of its members and two numbers.
+            let left = room.checked_sub(t.id.len() + 72);
+            room = left.unwrap_or(0);
+            left.is_some()
+        };
+        let kept = self.tombstones.iter().rev().take_while(fits).count();
+        self.tombstones.drain(..self.tombstones.len() - kept);
     }
 
     /// Documents still stored in splits although they have been deleted.
@@ -292,6 +381,8 @@ impl Metastore {
             uuid: ulid::Ulid::new().to_string().to_lowercase(),
             deleted: false,
             deleted_at_ms: 0,
+            next_seq_no: 0,
+            tombstones: Vec::new(),
         };
         // Losing the race for this version means someone else created it.
         if !self.write(&manifest).await? {
@@ -418,11 +509,17 @@ impl Metastore {
 
     /// Stores a list of deleted documents, for a split about to refer to it.
     pub async fn write_deletes(&self, index: &str, count: u64, list: Bytes) -> Result<DeletesMeta> {
+        self.write_list(index, list).await.map(|id| DeletesMeta { id, count })
+    }
+
+    /// Stores what a split about to refer to it is to be read with. Returns
+    /// the id it has been given.
+    pub async fn write_list(&self, index: &str, list: Bytes) -> Result<String> {
         known_name(index)?;
-        let meta = DeletesMeta { id: ulid::Ulid::new().to_string().to_lowercase(), count };
-        self.storage.put(&deletes_key(index, &meta.id), list.clone()).await?;
-        self.deletes.insert(meta.id.clone(), list);
-        Ok(meta)
+        let id = ulid::Ulid::new().to_string().to_lowercase();
+        self.storage.put(&deletes_key(index, &id), list.clone()).await?;
+        self.deletes.insert(id.clone(), list);
+        Ok(id)
     }
 
     /// Reads a list of deleted documents. Ingest, search and compaction of a
@@ -434,15 +531,25 @@ impl Metastore {
         meta: &DeletesMeta,
         parse: impl FnOnce(&[u8], u64) -> Result<T>,
     ) -> Result<T> {
-        if let Some(list) = self.deletes.get(&meta.id) {
-            return parse(&list, meta.count);
+        self.read_list(index, &meta.id, |list| parse(list, meta.count)).await
+    }
+
+    /// The same for any object stored with [`write_list`](Self::write_list).
+    pub async fn read_list<T>(
+        &self,
+        index: &str,
+        id: &str,
+        parse: impl FnOnce(&[u8]) -> Result<T>,
+    ) -> Result<T> {
+        if let Some(list) = self.deletes.get(id) {
+            return parse(&list);
         }
-        let key = deletes_key(index, &meta.id);
+        let key = deletes_key(index, id);
         // Not `NotFound`, which is for an index that does not exist.
         let missing = || Error::Storage(format!("object {key} is missing"));
         let list = self.storage.get(&key).await?.ok_or_else(missing)?;
-        let parsed = parse(&list, meta.count)?;
-        self.deletes.insert(meta.id.clone(), list);
+        let parsed = parse(&list)?;
+        self.deletes.insert(id.to_string(), list);
         Ok(parsed)
     }
 
@@ -472,6 +579,7 @@ impl Metastore {
             m.splits.clear();
             m.retired.clear();
             m.retired_deletes.clear();
+            m.tombstones.clear();
             m.deleted = true;
             m.deleted_at_ms = now_ms();
             Ok(())
@@ -486,7 +594,7 @@ impl Metastore {
         if let Some(last) = last {
             let splits = last.splits.iter().map(|s| &s.id).chain(last.retired.iter().map(|r| &r.id));
             objects.extend(splits.map(|id| split_key(index, id)));
-            let deletes = last.splits.iter().filter_map(|s| s.deletes.as_ref()).map(|d| &d.id);
+            let deletes = last.splits.iter().flat_map(SplitMeta::lists);
             let deletes = deletes.chain(last.retired_deletes.iter().map(|r| &r.id));
             objects.extend(deletes.map(|id| deletes_key(index, id)));
         }
@@ -512,6 +620,8 @@ impl Metastore {
             uuid: String::new(),
             deleted: true,
             deleted_at_ms: now_ms(),
+            next_seq_no: 0,
+            tombstones: Vec::new(),
         };
         if !self.write(&tombstone).await? {
             return Err(outrun(index));
@@ -637,6 +747,8 @@ mod tests {
             multi_valued_fields: None,
             created_at_ms: 0,
             deletes: None,
+            first_seq_no: 0,
+            versions: None,
         }
     }
 
@@ -923,6 +1035,8 @@ mod tests {
             uuid: "u".into(),
             deleted: false,
             deleted_at_ms: 0,
+            next_seq_no: 0,
+            tombstones: Vec::new(),
         };
         let bytes = encode(&manifest).unwrap();
         serde_json::from_slice::<First>(&bytes).unwrap();

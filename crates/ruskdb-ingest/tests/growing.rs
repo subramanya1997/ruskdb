@@ -124,6 +124,7 @@ async fn updates_define_fields_too() {
         id: Some(id.into()),
         raw: doc.to_string(),
         action: Action::Update(Update { upsert, ..Default::default() }),
+        ..Default::default()
     };
     let items = cluster
         .ingest

@@ -2,6 +2,7 @@
 //! endpoints for operations and benchmarking.
 
 mod bulk;
+mod conditions;
 mod documents;
 mod error;
 mod index;
