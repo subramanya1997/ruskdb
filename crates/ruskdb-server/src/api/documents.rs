@@ -273,8 +273,16 @@ impl<'a> Document<'a> {
     }
 }
 
-/// The index a name stands for, and the JSON of the document in it with its
-/// version.
+/// A document as its index has it.
+pub(super) struct Found {
+    pub version: u64,
+    /// Its JSON, as far as the index keeps that.
+    pub source: Option<String>,
+    /// The values of fields that are stored by themselves.
+    pub stored: Map<String, Value>,
+}
+
+/// The index a name stands for, and the document in it.
 pub(super) async fn look_up(
     node: &Node,
     index: &str,
@@ -282,20 +290,16 @@ pub(super) async fn look_up(
     realtime: Option<&str>,
     routing: Option<String>,
     version: Option<i64>,
-) -> Result<(String, Option<(u64, String)>), Error> {
+) -> Result<(String, Option<Found>), Error> {
     let params = realtime.map(|realtime| ("realtime".to_string(), realtime.to_string()));
-    let (index, hit) =
-        read(node, index, id, &params.into_iter().collect(), Source::Whole, Vec::new()).await?;
+    let params = params.into_iter().collect();
+    let (index, hit) = read(node, index, id, &params, Source::Whole, vec!["*".into()]).await?;
     let reading = Reading { version, routing, ..Reading::default() };
     let document = Document::new(node, &index, id, hit.as_ref(), &reading)?;
-    let Some(version) = document.version else { return Ok((index, None)) };
-    let source = document.source.ok_or_else(|| {
-        Error::invalid(format!(
-            "the words of [{id}] are not known: index [{index}] does not keep the source of documents"
-        ))
-    })?;
-    let found = (version, source.get().to_string());
-    Ok((index, Some(found)))
+    let source = document.source.map(|source| source.get().to_string());
+    let found = document.version.map(|version| (version, source));
+    let stored = hit.map(|hit| hit.fields).unwrap_or_default();
+    Ok((index, found.map(|(version, source)| Found { version, source, stored })))
 }
 
 /// The index a name stands for, and the document in it.
