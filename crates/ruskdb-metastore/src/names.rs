@@ -1045,6 +1045,7 @@ mod tests {
                 allow_custom_routing: false,
                 rollover_on_write: false,
                 own: Default::default(),
+                lifecycle: None,
                 failures: Default::default(),
             };
             let create = |streams: &mut Streams| streams.create(name, stream.clone());

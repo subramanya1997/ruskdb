@@ -5,7 +5,7 @@ use std::time::Duration;
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
-use ruskdb_common::{Error, IndexMode, Problem, Result, TIMESTAMP, java_text};
+use ruskdb_common::{Error, IndexConfig, IndexMode, Problem, Result, TIMESTAMP, java_text};
 use ruskdb_metastore::names::{check_plain, is_an_alias};
 use ruskdb_metastore::streams::no_such_stream;
 use ruskdb_metastore::{Backing, Expand, Own, Row, Stream};
@@ -15,12 +15,14 @@ use serde_json::{Value, json};
 
 use super::conditions::validation_failed;
 use super::error::describe;
+use super::lifecycle::{add_policy, managed_by};
 use super::options::{Params, expand, flag, strict_flag};
 use super::settings::{describe_given, flatten_in_full, nest};
 use super::{ApiResult, json_body};
 use crate::Node;
 use crate::streams::{
-    ActionKind, Aging, LARGEST, MOST_DOCS, Outlook, Reach, StreamAction, joined, next_mode, reach,
+    ActionKind, Aging, Limits, Outlook, Reach, StreamAction, describe as describe_lifecycle, joined,
+    lifecycle_of, next_config, reach,
 };
 use crate::templates::problem;
 use crate::units::size_text;
@@ -85,49 +87,34 @@ pub(super) async fn select(
     Ok(chosen.into_iter().map(|(name, stream)| (name.to_string(), stream.clone())).collect())
 }
 
-/// The failure store of a stream, whose lifecycle is the only one there is
-/// here.
-async fn failure_store(node: &Node, name: &str, stream: &Stream, defaults: bool) -> Result<Value> {
+/// The failure store of a stream.
+async fn failure_store(
+    node: &Node,
+    name: &str,
+    stream: &Stream,
+    limits: &Limits,
+    defaults: bool,
+) -> Result<Value> {
     let store = &stream.failures;
     let enabled = node.keeps_failures(name, store.options.as_ref()).await?;
-    let aging = Aging::of(store.options.as_ref())?;
-    let managed_by = if aging.is_some() { "Data stream lifecycle" } else { "Unmanaged" };
+    let own = lifecycle_of(stream, Row::Failures);
+    let aging = Aging::of(name, Row::Failures, own, limits)?;
     let indexes = store.indexes.iter().map(|Backing { index, uuid, .. }| {
-        json!({ "index_name": index, "index_uuid": uuid, "managed_by": managed_by })
+        json!({ "index_name": index, "index_uuid": uuid, "managed_by": managed_by(None, aging.as_ref()) })
     });
     let mut out = json!({
         "enabled": enabled,
         // The first failure makes the first index.
-        "rollover_on_write": store.rollover_on_write || (enabled && store.indexes.is_empty()),
+        "rollover_on_write": store.rollover_on_write || store.indexes.is_empty(),
         "indices": indexes.collect::<Vec<_>>(),
     });
-    let lifecycle = store.options.as_ref().and_then(|options| options.lifecycle.as_ref());
-    if !enabled && lifecycle.is_none() && store.indexes.is_empty() {
-        return Ok(out);
+    if enabled || own.is_some() || !store.indexes.is_empty() {
+        out["lifecycle"] = describe_lifecycle(own, aging.as_ref(), defaults);
     }
-    let mut described = json!({ "enabled": aging.is_some() });
-    if let Some(retention) = lifecycle.and_then(|lifecycle| lifecycle.data_retention.as_ref()) {
-        described["data_retention"] = retention.clone().into();
-    }
-    if let Some(aging) = aging {
-        let by = if aging.is_own { "data_stream_configuration" } else { "default_failures_retention" };
-        described["effective_retention"] = aging.retention.into();
-        described["retention_determined_by"] = by.into();
-        if defaults {
-            described["rollover"] = json!({
-                "min_docs": 1,
-                "max_primary_shard_docs": MOST_DOCS,
-                "max_primary_shard_size": LARGEST.0,
-                "max_age": format!("{} [automatic]", aging.max_age),
-            });
-        }
-    }
-    out["lifecycle"] = described;
     Ok(out)
 }
 
-/// `GET /_data_stream/{names}`. Nothing manages the age of the indexes with
-/// documents here, so none of them is managed.
+/// `GET /_data_stream/{names}`.
 pub(super) async fn get(
     State(node): State<Node>,
     Path(names): Path<String>,
@@ -135,41 +122,43 @@ pub(super) async fn get(
 ) -> ApiResult {
     let templates = node.templates().await?;
     let staleness = node.config.search.manifest_staleness;
+    let (limits, defaults) = (node.limits(staleness).await?, flag(&params, "include_defaults"));
     let mut out = Vec::new();
     for (name, stream) in chosen(&node, &names, &params).await? {
         let mut status = "GREEN";
-        let mut modes = Vec::with_capacity(stream.indexes.len());
+        let aging = Aging::of(&name, Row::Data, stream.lifecycle.as_ref(), &limits)?;
+        let mut indexes = Vec::with_capacity(stream.indexes.len());
+        let mut last_mode = IndexMode::Standard;
         let mut periods = Vec::new();
-        for Backing { index, .. } in &stream.indexes {
+        for Backing { index, uuid, .. } in &stream.indexes {
             let manifest = node.metastore.manifest(index, staleness).await;
             if matches!(manifest, Err(Error::Internal(_))) {
                 status = "RED";
             }
-            modes.push(manifest.as_ref().map_or(IndexMode::Standard, |manifest| manifest.config.mode()));
-            if let Ok(manifest) = manifest {
-                periods.extend(Period::of(&manifest.config)?);
-            }
-        }
-        let failure_store = failure_store(&node, &name, &stream, flag(&params, "include_defaults")).await?;
-        let next = next_mode(&templates, &name, &stream.own);
-        let mode = next.or(modes.last().copied()).unwrap_or(IndexMode::Standard);
-        let indexes = stream.indexes.iter().zip(&modes).map(|(Backing { index, uuid, .. }, mode)| {
-            json!({
+            let config = manifest.as_ref().ok().map(|manifest| &manifest.config);
+            last_mode = config.map_or(IndexMode::Standard, IndexConfig::mode);
+            let mut described = json!({
                 "index_name": index,
                 "index_uuid": uuid,
-                "prefer_ilm": true,
-                "managed_by": "Unmanaged",
-                "index_mode": mode.name(),
-            })
-        });
+                "managed_by": managed_by(config, aging.as_ref()),
+                "index_mode": last_mode.name(),
+            });
+            add_policy(&mut described, config);
+            indexes.push(described);
+            if let Some(config) = config {
+                periods.extend(Period::of(config)?);
+            }
+        }
+        let failure_store = failure_store(&node, &name, &stream, &limits, defaults).await?;
+        let next = next_config(&templates, &name, &stream.own);
+        let mode = next.as_ref().map_or(last_mode, IndexConfig::mode);
         let mut described = json!({
             "name": name,
             "timestamp_field": { "name": TIMESTAMP },
-            "indices": indexes.collect::<Vec<_>>(),
+            "indices": indexes,
             "generation": stream.generation,
             "status": status,
-            "next_generation_managed_by": "Unmanaged",
-            "prefer_ilm": true,
+            "next_generation_managed_by": managed_by(next.as_ref(), aging.as_ref()),
             "hidden": stream.hidden,
             "system": false,
             "allow_custom_routing": stream.allow_custom_routing,
@@ -180,6 +169,11 @@ pub(super) async fn get(
             "mappings": stream.own.mappings.unwrap_or_else(|| json!({})),
             "failure_store": failure_store,
         });
+        add_policy(&mut described, next.as_ref());
+        if stream.lifecycle.is_some() {
+            let lifecycle = describe_lifecycle(stream.lifecycle.as_ref(), aging.as_ref(), defaults);
+            described["lifecycle"] = lifecycle;
+        }
         if let Some((template, about)) = templates.matching(&name, false) {
             described["template"] = template.as_str().into();
             if let Some(meta) = &about.meta {
