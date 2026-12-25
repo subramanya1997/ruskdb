@@ -418,7 +418,7 @@ pub(super) async fn stats(State(node): State<Node>, Query(params): Query<Params>
         }),
     };
     let configs = || found.iter().map(|manifest| &manifest.config);
-    let is_well = damaged.is_empty() && configs().all(|config| config.unusable.is_none());
+    let is_well = damaged.is_empty() && configs().all(|config| config.closed || config.unusable.is_none());
     let mut mappings = mappings(configs().map(|config| &config.mapping));
     mappings["source_modes"] = source_modes(&found).into();
     let mut indices = json!({
