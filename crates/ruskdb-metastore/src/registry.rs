@@ -12,21 +12,21 @@
 //! ```
 //! # use ruskdb_metastore::{Registry, Section};
 //! #[derive(Default, serde::Serialize, serde::Deserialize)]
-//! struct Scripts(std::collections::BTreeMap<String, String>);
+//! struct Notes(std::collections::BTreeMap<String, String>);
 //!
-//! impl Section for Scripts {
-//!     const NAME: &'static str = "scripts";
+//! impl Section for Notes {
+//!     const NAME: &'static str = "notes";
 //! }
 //!
 //! # async fn example(registry: &Registry) -> ruskdb_common::Result<()> {
 //! registry
-//!     .update(|scripts: &mut Scripts| {
-//!         scripts.0.insert("half".into(), "doc.n / 2".into());
+//!     .update(|notes: &mut Notes| {
+//!         notes.0.insert("monday".into(), "more disks".into());
 //!         Ok(())
 //!     })
 //!     .await?;
-//! let scripts = registry.read::<Scripts>(std::time::Duration::from_secs(60)).await?;
-//! assert_eq!(scripts.0["half"], "doc.n / 2");
+//! let notes = registry.read::<Notes>(std::time::Duration::from_secs(60)).await?;
+//! assert_eq!(notes.0["monday"], "more disks");
 //! # Ok(())
 //! # }
 //! ```
@@ -43,7 +43,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use parking_lot::RwLock;
-use ruskdb_common::{Error, Result};
+use ruskdb_common::{Error, Result, StoredScripts};
 use ruskdb_storage::Storage;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -65,6 +65,10 @@ pub trait Section: Serialize + DeserializeOwned + Default + Send + Sync + 'stati
     /// Its name there, for good: another name is another section, and what
     /// was in this one is no longer found.
     const NAME: &'static str;
+}
+
+impl Section for StoredScripts {
+    const NAME: &'static str = "scripts";
 }
 
 #[derive(Serialize, Deserialize)]

@@ -21,6 +21,7 @@ ruskdb-common.workspace = true
 ruskdb-dates.workspace = true
 ruskdb-ingest.workspace = true
 ruskdb-metastore.workspace = true
+ruskdb-script.workspace = true
 ruskdb-search.workspace = true
 ruskdb-split.workspace = true
 ruskdb-storage.workspace = true

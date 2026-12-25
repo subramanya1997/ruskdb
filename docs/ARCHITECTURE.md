@@ -436,7 +436,7 @@ The rest of what a search product expects, by milestone:
 `ruskdb-script` compiles and runs Painless, Lucene expressions and Mustache
 templates. It knows nothing of the rest: whoever runs a script implements
 `Host`, which finds a field by name once per segment and then reads its values
-document by document. Nothing calls it yet.
+document by document.
 
 - **Compiling** resolves what it can: variables to slots, methods to
   functions, arithmetic to the types the source declares. What is left is a
@@ -450,6 +450,14 @@ document by document. Nothing calls it yet.
   lists and maps, steps of work, and nesting of the source, of calls and of
   values are bounded as well. A script reaches no file, no network and no
   environment, only the clock and what the host hands it.
+- **Requests** name a stored script or bring their own. Stored ones are a
+  section of the cluster's registry, read only when a request asks for one by
+  name. What has been compiled is kept, up to 128 MiB, so that a million
+  updates by the same script compile it once.
+- **Updates** run their script where the changes of a document are worked out,
+  right before the commit, so it sees the document as it then is. If another
+  writer was faster, the script runs again. All scripts of one request may
+  take 30 seconds together.
 - **Regular expressions** run on the `regex` crate, in linear time. Lookaround,
   back references, possessive quantifiers and atomic groups are refused when
   the script is compiled.
@@ -550,8 +558,9 @@ traffic it unlocks:
 
 - Index management: create, get, delete, open and close, mappings, settings,
   blocks, aliases, templates, rollover, copies.
-- Ingest: `_bulk`, `_doc`, `_create`, `_update` (without scripts).
+- Ingest: `_bulk`, `_doc`, `_create`, `_update`.
 - Single documents: `_doc`, `_source`, `_mget`.
+- Stored scripts: `_scripts`, `_script_context`, `_script_language`.
 - Search: `match`, `match_phrase`, `term`, `terms`, `range`, `bool`,
   `query_string`, `exists`; `from`/`size`, `sort`, `search_after`.
 - Aggregations: `terms`, `date_histogram`, `histogram`, `range`, metrics,

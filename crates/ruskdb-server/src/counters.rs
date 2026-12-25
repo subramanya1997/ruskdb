@@ -302,7 +302,7 @@ impl Node {
                 Outcome::Deleted => deleted += 1,
                 Outcome::Missing if item.error.is_none() => deleted += 1,
                 Outcome::Missing => {}
-                Outcome::Unchanged => noops += 1,
+                Outcome::Unchanged | Outcome::Declined => noops += 1,
                 Outcome::Exists | Outcome::Conflict => (failed, conflicts) = (failed + 1, conflicts + 1),
                 Outcome::Invalid | Outcome::Failed => failed += 1,
             }

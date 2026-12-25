@@ -174,7 +174,16 @@ pub fn required_role(method: &Method, path: &str) -> Option<Role> {
     match (parts.next(), parts.next()) {
         (Some("_index_template"), Some("_simulate" | "_simulate_index")) => return Some(Role::Read),
         (Some("_resolve"), _) => return Some(Role::Read),
-        (Some("_index_template" | "_component_template" | "_template" | "_alias" | "_aliases"), _) => {
+        // Trying a script out leaves nothing behind.
+        (Some("_scripts"), Some("painless")) if path == "/_scripts/painless/_execute" => {
+            return Some(Role::Read);
+        }
+        (
+            Some(
+                "_index_template" | "_component_template" | "_template" | "_alias" | "_aliases" | "_scripts",
+            ),
+            _,
+        ) => {
             return Some(reading_or(Role::Admin));
         }
         _ => {}
@@ -339,6 +348,8 @@ mod tests {
             (Method::GET, "/_index_template/a"),
             (Method::GET, "/logs/_mapping/field/a"),
             (Method::POST, "/_resolve/index/logs"),
+            (Method::GET, "/_scripts/a"),
+            (Method::POST, "/_scripts/painless/_execute"),
             (Method::POST, "/_index_template/_simulate/a"),
             (Method::POST, "/_index_template/_simulate_index/a"),
         ] {
@@ -384,6 +395,9 @@ mod tests {
             (Method::POST, "/logs/_close"),
             (Method::POST, "/_cache/clear"),
             (Method::PUT, "/_index_template/a"),
+            (Method::PUT, "/_scripts/_search"),
+            (Method::POST, "/_scripts/a/_execute"),
+            (Method::DELETE, "/_scripts/painless"),
             (Method::PUT, "/_component_template/_bulk"),
             (Method::DELETE, "/_template/_search"),
             (Method::PUT, "/logs/_alias/a"),

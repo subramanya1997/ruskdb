@@ -1637,22 +1637,27 @@ async fn documents_are_updated_by_id() {
     assert_eq!(body["get"]["_source"], json!({ "status": 7, "level": "x" }));
 
     // Nothing of what is refused changes anything.
-    for (path, body, needle) in [
-        ("3", json!({}), "[doc]"),
-        ("3", json!({ "doc": null }), "[doc]"),
-        ("3", json!({ "upsert": {} }), "[doc]"),
-        ("3", json!({ "doc": [1] }), "[doc] must be a JSON object"),
-        ("3", json!({ "doc": {}, "upsert": 1 }), "[upsert] must be a JSON object"),
-        ("3", json!({ "doc": {}, "doc_as_upsert": "yes" }), "[doc_as_upsert] must be true or false"),
-        ("3", json!({ "script": "ctx._source.status++" }), "[script] is not supported"),
-        ("3", json!({ "doc": {}, "scripted_upsert": true }), "[scripted_upsert] is not supported"),
-        ("3", json!({ "dac": {} }), "[UpdateRequest] unknown field [dac] did you mean [doc]?"),
-        ("3", json!({ "status": 1 }), "[UpdateRequest] unknown field [status]"),
-        ("3", json!([]), "malformed update"),
+    let missing = "Validation Failed: 1: script or doc is missing;";
+    let twice = "Validation Failed: 1: can't provide both script and doc;";
+    let flag = "[UpdateRequest] failed to parse field [doc_as_upsert]";
+    for (body, needle) in [
+        (json!({}), missing),
+        (json!({ "upsert": {} }), missing),
+        (json!({ "doc": {}, "script": "1" }), twice),
+        (json!({ "doc": null }), "[UpdateRequest] doc doesn't support values of type: VALUE_NULL"),
+        (json!({ "doc": [1] }), "[UpdateRequest] doc doesn't support values of type: START_ARRAY"),
+        (
+            json!({ "doc": {}, "upsert": 1 }),
+            "[UpdateRequest] upsert doesn't support values of type: VALUE_NUMBER",
+        ),
+        (json!({ "doc": {}, "doc_as_upsert": "yes" }), flag),
+        (json!({ "script": 5 }), "[UpdateRequest] script doesn't support values of type: VALUE_NUMBER"),
+        (json!({ "dac": {} }), "[UpdateRequest] unknown field [dac] did you mean [doc]?"),
+        (json!({ "status": 1 }), "[UpdateRequest] unknown field [status]"),
+        (json!([]), "[UpdateRequest] Expected START_OBJECT but was: START_ARRAY"),
     ] {
-        let (status, answer) = update(path, body).await;
-        assert_eq!((status, error_type(&answer)), (400, "illegal_argument_exception"), "{needle}: {answer}");
-        assert!(answer["error"]["reason"].as_str().unwrap().contains(needle), "{needle}: {answer}");
+        let (status, answer) = update("3", body).await;
+        assert_eq!((status, &answer["error"]["reason"]), (400, &json!(needle)), "{answer}");
     }
     let (status, answer) = update("3", json!({ "doc": { "status": "many" } })).await;
     assert_eq!((status, error_type(&answer)), (400, "document_parsing_exception"), "{answer}");
