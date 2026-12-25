@@ -323,6 +323,14 @@ impl Inference {
         FieldMapping::defined(path, filled(&template.mapping, name, kind)).map(Some)
     }
 
+    /// Whether a new list at `path` is to have points. What else the template
+    /// says may not be for lists or objects, and is not asked here.
+    fn makes_points(&self, path: &str, name: &str) -> bool {
+        let template = self.templates.iter().find(|t| t.matches(path, name, "object"));
+        let kind = template.and_then(|template| template.mapping.get("type"));
+        kind.is_some_and(|kind| fill_in(kind, name, "object") == Kind::GeoPoint.name())
+    }
+
     /// What the field at `path` with this value is to be.
     fn field(&self, path: &str, name: &str, value: &Value) -> Result<FieldMapping> {
         let (detected, default) = self.detect(value);
@@ -418,12 +426,11 @@ impl Finder<'_, '_> {
         if let Value::Array(items) = value {
             vector = self.rules.vector(&path, key, items)?;
             // Otherwise only for points it matters what a list is as a whole.
-            let kind = match fields.get(key) {
-                Some(known) => Some(known.kind),
-                None => self.rules.templated(&path, key, "object", "object")?.map(|field| field.kind),
+            let has_points = match fields.get(key) {
+                Some(known) => known.kind == Kind::GeoPoint,
+                None => self.rules.makes_points(&path, key),
             };
-            let is_point = kind == Some(Kind::GeoPoint) && !items.is_empty();
-            if vector.is_none() && !is_point {
+            if vector.is_none() && (!has_points || items.is_empty()) {
                 return items.iter().try_for_each(|item| self.add(fields, parent, key, item));
             }
         }
@@ -530,6 +537,44 @@ mod tests {
             rules.finder("1", &mut brought, &mut ignored).add(&mut fields, "", key, value).unwrap();
         }
         serde_json::to_value(&fields).unwrap()
+    }
+
+    #[test]
+    fn templates_may_have_options_that_lists_do_not() {
+        let document = json!({ "t": ["x"], "n": [1, 2], "b": [true], "none": [], "d": ["2020-01-01"] });
+        for (key, option, rule) in [
+            (
+                "doc_values",
+                json!(false),
+                json!({ "match_mapping_type": "*", "mapping": { "type": "{dynamic_type}" } }),
+            ),
+            (
+                "index",
+                json!(false),
+                json!({ "match_mapping_type": "*", "mapping": { "type": "{dynamic_type}" } }),
+            ),
+            (
+                "store",
+                json!(true),
+                json!({ "match_mapping_type": "*", "mapping": { "type": "{dynamicType}" } }),
+            ),
+            ("index", json!(false), json!({ "match": "*", "mapping": {} })),
+        ] {
+            let mut rule = rule;
+            rule["mapping"][key] = option.clone();
+            let found = inferred(json!({ "dynamic_templates": [{ "all": rule }] }), document.clone());
+            let kinds = json!({ "t": "text", "n": "long", "b": "boolean", "d": "date" });
+            for (name, kind) in kinds.as_object().unwrap() {
+                assert_eq!(found[name]["type"], *kind, "{rule}");
+                // Text has no such option to begin with.
+                assert!(name == "t" || found[name][key] == option, "{rule} {found}");
+            }
+            assert!(found.get("none").is_none(), "{found}");
+        }
+        // And points still are.
+        let rule = json!({ "match": "p*", "mapping": { "type": "geo_{name}int", "index": false } });
+        let found = inferred(json!({ "dynamic_templates": [{ "p": rule }] }), json!({ "po": [1.5, 2.5] }));
+        assert_eq!(found, json!({ "po": { "type": "geo_point", "index": false } }));
     }
 
     #[test]
