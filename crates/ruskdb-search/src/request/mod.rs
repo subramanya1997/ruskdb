@@ -25,7 +25,7 @@ pub use order::{read, read_template};
 pub use params::Params;
 pub use parse::time_value;
 pub use retriever::Retriever;
-pub(crate) use retriever::{Action, Diversify, Pin, Step, window};
+pub(crate) use retriever::{Action, Diversify, Fusion, Pin, Source, Step, window};
 pub use ruskdb_common::SourceFilter;
 pub use sort::{Missing, Mode, NestedSort, NumericType, ScriptKind, SortDistance, SortKey, SortScript};
 

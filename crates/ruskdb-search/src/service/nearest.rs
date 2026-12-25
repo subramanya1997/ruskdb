@@ -546,10 +546,13 @@ impl SearchService {
         let mut filled = self.sections_looked_up(request, expand, taken).await?;
         if let Some(retriever) = &request.retriever {
             let mut retriever = Retriever::clone(retriever);
-            if let Some(base) = self.sections_looked_up(&retriever.base, expand, taken).await? {
-                *retriever.base = base;
+            let (searches, passes) = retriever.searches();
+            for search in searches {
+                if let Some(filled) = self.sections_looked_up(search, expand, taken).await? {
+                    *search = filled;
+                }
             }
-            for dsl in retriever.passes().filter_map(Rescore::query_mut) {
+            for dsl in passes.into_iter().filter_map(Rescore::query_mut) {
                 self.fill_in(dsl, expand, taken).await?;
             }
             filled.get_or_insert_with(|| request.clone()).retriever = Some(Arc::new(retriever));

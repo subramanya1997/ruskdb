@@ -7,10 +7,7 @@ use ruskdb_common::{Error, FieldType, Part, Problem, Result};
 use ruskdb_split::MappedField;
 use serde_json::Value;
 use tantivy::Term;
-use tantivy::query::{
-    AllQuery, BooleanQuery, EmptyQuery, Occur, PhrasePrefixQuery, PhraseQuery, Query, QueryParser,
-    QueryParserError,
-};
+use tantivy::query::{AllQuery, BooleanQuery, EmptyQuery, Occur, Query, QueryParser, QueryParserError};
 use tantivy::schema::{Field, IndexRecordOption};
 
 use super::Building;
@@ -553,7 +550,7 @@ impl Building<'_> {
                 CachedTermQuery::boxed(only, IndexRecordOption::WithFreqs)
             }
             _ if slop == 0 => Box::new(PrunedPhraseQuery::new(terms)),
-            _ => FieldQuery::boxed(field, Box::new(PhraseQuery::new_with_offset_and_slop(terms, slop))),
+            _ => FieldQuery::loose(field, terms, slop),
         })
     }
 
@@ -830,11 +827,7 @@ impl Building<'_> {
         Ok(match terms.len() {
             0 => self.nothing_typed(all_if_empty),
             1 => BegunQuery::boxed(terms.pop().expect("length checked").1, 0),
-            _ => {
-                let mut query = PhrasePrefixQuery::new_with_offset(terms);
-                query.set_max_expansions(expansions);
-                FieldQuery::boxed(field, Box::new(query))
-            }
+            _ => FieldQuery::begun(field, terms, expansions),
         })
     }
 

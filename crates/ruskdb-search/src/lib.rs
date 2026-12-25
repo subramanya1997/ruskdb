@@ -8,6 +8,7 @@ mod decimal;
 mod describe;
 mod features;
 mod fetch;
+mod fusion;
 mod fuzzy;
 mod geo;
 mod highlight;

@@ -1486,6 +1486,43 @@ async fn what_matches_is_marked() {
     }
 }
 
+/// Expected is what Elasticsearch 9.6 answers.
+#[tokio::test]
+async fn what_all_documents_have_is_shown_only_where_nothing_matches() {
+    let api = Api::new();
+    let constant = |value: &str| json!({ "type": "constant_keyword", "value": value });
+    let mapping = json!({ "mappings": { "properties": {
+        "c": constant("red fox. A dog & cat"), "other": { "type": "alias", "path": "c" },
+        "t": { "type": "text", "fields": { "c": constant("the same") } },
+        "k": { "type": "keyword" }, "later": { "type": "constant_keyword" }
+    } } });
+    api.create("a", mapping).await;
+    api.fill("a", &[vec![json!({ "k": "x" })]]).await;
+    let shown = async |query: Value, kind: &str, options: Value| {
+        let fields =
+            json!({ "c": options, "other": options, "t.c": options, "later": options, "o*": options });
+        let highlight = json!({ "type": kind, "fields": fields });
+        let answer = api.search("/a/_search", json!({ "query": query, "highlight": highlight })).await;
+        answer["hits"]["hits"][0].get("highlight").cloned().unwrap_or_default()
+    };
+    let all = json!({ "match_all": {} });
+    let least = json!({ "no_match_size": 7 });
+    let begun = json!({ "c": ["red fox."], "other": ["red fox."], "t.c": ["the same"] });
+    assert_eq!(shown(all.clone(), "unified", least.clone()).await, begun);
+    // This one shows whole words or nothing.
+    assert_eq!(shown(all.clone(), "plain", least).await, Value::Null);
+    let whole =
+        json!({ "c": ["red fox. A dog & cat"], "other": ["red fox. A dog & cat"], "t.c": ["the same"] });
+    assert_eq!(shown(all, "plain", json!({ "no_match_size": 20 })).await, whole);
+    // It is not looked for, so it is not marked.
+    let own = json!({ "match": { "c": "red fox. A dog & cat" } });
+    assert_eq!(shown(own, "unified", json!({})).await, Value::Null);
+    let body = json!({ "highlight": { "type": "fvh", "fields": { "other": {} } } });
+    let (status, answer) = api.refused("/a/_search", body).await;
+    let why = answer["error"]["root_cause"][0]["reason"].as_str().unwrap();
+    assert!(status == 400 && why.starts_with("the field [c] should be indexed with term vector"), "{answer}");
+}
+
 #[tokio::test]
 async fn an_index_that_cannot_be_highlighted_fails_alone() {
     let api = with_marks(60).await;

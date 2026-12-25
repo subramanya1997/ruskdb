@@ -523,7 +523,7 @@ impl QueryBuilder {
     /// The words that `analyzer` makes of a text, or the default one.
     fn taken_apart(&self, analyzer: Option<&Analyzer>, text: &str) -> Vec<Span> {
         if let Some(analyzer) = analyzer {
-            let words = analyzer.words(text).into_iter();
+            let words = analyzer.words_in_place(text).into_iter();
             return words
                 .map(|word| Span {
                     position: word.position,

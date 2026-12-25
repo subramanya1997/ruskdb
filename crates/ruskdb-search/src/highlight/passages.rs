@@ -82,11 +82,12 @@ pub(super) fn passages(text: &str, marks: &[Mark], cut: Cut) -> Few<Fragment> {
             Some((sentences, size)) => {
                 let marked = &text[mark.start..mark.end];
                 // A phrase may go from one sentence into the next. It belongs to
-                // the one that has what is just before its middle.
-                let half = (units(marked) / 2).max(1);
-                let middle = mark.start + forth(marked, half);
-                match (sentences.at(mark.start + forth(marked, half - 1)), *size) {
-                    (sentence, None) => sentence,
+                // the one that has what is just before its middle, and a single
+                // sentence goes on if the middle is at its end.
+                let half = units(marked) / 2;
+                let middle = mark.start + forth(marked, half.max(1));
+                match (sentences.at(mark.start + forth(marked, half.max(1) - 1)), *size) {
+                    ((start, _), None) => (start, sentences.at(mark.start + forth(marked, half)).1),
                     ((start, end), Some(size)) if is_longer(&text[start..end], size) => {
                         around(text, middle, size, start.max(floor), end)
                     }
@@ -229,10 +230,18 @@ mod tests {
             let found = passages(text, &[mark], Cut::Sentences(size));
             assert_eq!(&text[found[0].start..found[0].end], "a! bcdef two. ", "{size:?}");
         }
-        let text = "Alpha beta. One abc! def two. Omega.";
-        let mark = Mark { start: text.find("abc").unwrap(), end: text.find(" two").unwrap(), key: 0 };
-        let found = passages(text, &[mark], Cut::Sentences(None));
-        assert_eq!(&text[found[0].start..found[0].end], "One abc! def");
+        // The middle is the first letter of the second sentence.
+        for (marked, size, expected) in [
+            ("abc! def", None, "One abc! def"),
+            ("a! bbb", None, "One a! bbb two. "),
+            ("a! bbb", Some(14), "One a! bbb"),
+        ] {
+            let text = format!("Alpha beta. One {marked} two. Omega.");
+            let start = text.find(marked).unwrap();
+            let mark = Mark { start, end: start + marked.len(), key: 0 };
+            let found = passages(&text, &[mark], Cut::Sentences(size));
+            assert_eq!(&text[found[0].start..found[0].end], expected, "{marked} {size:?}");
+        }
     }
 
     #[test]

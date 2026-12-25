@@ -204,6 +204,17 @@ impl MappedField {
         })
     }
 
+    /// A field with the same value in every document, as one that has it as a
+    /// word. There is nothing of it in the index, so `nowhere` stands for
+    /// any field whose words are not looked for.
+    pub fn of_constant(config: &IndexConfig, constant: &ConstantField, nowhere: Field) -> Result<Self> {
+        Ok(Self {
+            kind: Kind::ConstantKeyword,
+            fast: false,
+            ..Self::of_words(config, &constant.name, nowhere)?
+        })
+    }
+
     /// `value` as something to look for in this field. `None` if no document
     /// can have it.
     pub fn wanted(&self, value: &Value) -> Result<Option<Scalar>, String> {
