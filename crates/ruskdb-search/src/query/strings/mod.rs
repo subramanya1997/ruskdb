@@ -282,7 +282,11 @@ impl Asked<'_> {
         }
         let fields = self.fields_of(field)?;
         if self.kind == Kind::CrossFields && fields.len() > 1 {
-            return Err(not_yet(format!("[{}] type [cross_fields] with several fields", self.clause)));
+            let value = Value::from(text);
+            // Fields in which there is nothing left of it do not count.
+            let matching = Matching { all_if_empty: false, ..self.matching.clone() };
+            let query = self.building.across(&fields, &value, &matching, self.tie_breaker)?;
+            return Ok(query.map(Made::One));
         }
         if let ([(name, _)], Some(_)) = (&fields[..], &self.time_zone)
             && matches!(self.building.home(name).mapper.field(name), Some((_, FieldType::Date)))

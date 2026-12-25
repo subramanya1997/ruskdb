@@ -120,6 +120,8 @@ pub struct MappedField {
     /// For text whose queries are analyzed differently from its documents.
     search_analyzer: Option<Analyzer>,
     search_quote_analyzer: Option<Analyzer>,
+    /// The name of what a query on its words is analyzed by.
+    searched_as: Option<Box<str>>,
     /// For keywords.
     pub(crate) normalizer: Option<Analyzer>,
     /// For keywords: whether a synthetic source has the values as they were
@@ -202,6 +204,7 @@ impl MappedField {
             shingled: None,
             search_analyzer: None,
             search_quote_analyzer: None,
+            searched_as: None,
             normalizer: None,
             keeps_original: false,
             copy_to: Vec::new(),
@@ -250,6 +253,7 @@ impl MappedField {
             shingled: None,
             search_analyzer: None,
             search_quote_analyzer: None,
+            searched_as: None,
             normalizer: None,
             keeps_original: false,
             copy_to: Vec::new(),
@@ -581,7 +585,7 @@ impl Fields<'_> {
         let in_field = |e: Error| in_field(name, e);
         let grows = self.config.can_grow();
         let (mut index_analyzer, mut search_analyzer, mut normalizer) = (None, None, None);
-        let mut search_quote_analyzer = None;
+        let (mut search_quote_analyzer, mut searched_as) = (None, None);
         if field_type == FieldType::Text || mapping.kind == Kind::TokenCount {
             let custom =
                 |name: &'static str| self.config.analysis.analyzer.contains_key(name).then_some(name);
@@ -593,11 +597,13 @@ impl Fields<'_> {
             let for_queries = mapping.text("search_analyzer");
             let for_queries =
                 for_queries.or_else(|| given.is_none().then(|| custom("default_search")).flatten());
+            searched_as = for_queries.or(given).map(Box::from);
             search_analyzer = for_queries.map(analyzer).transpose()?;
             search_quote_analyzer = mapping.text("search_quote_analyzer").map(analyzer).transpose()?;
         }
         if field_type == FieldType::Keyword {
             let given = mapping.text("normalizer");
+            searched_as = given.map(Box::from);
             let find = |n: &str| {
                 let unknown = || mapping_error(format!("normalizer [{n}] not found for field [{name}]"));
                 self.registry.find_normalizer(n).map_err(in_field)?.ok_or_else(unknown)
@@ -724,6 +730,7 @@ impl Fields<'_> {
             shingled: None,
             search_analyzer,
             search_quote_analyzer,
+            searched_as,
             keeps_original: normalizer.as_ref().is_some_and(|normalizer| !skips_original(normalizer)),
             copy_to: targets.into_iter().flatten().filter_map(|t| t.as_str().map(str::to_owned)).collect(),
             normalizer,
@@ -1492,6 +1499,19 @@ impl DocMapper {
     /// default one.
     pub fn search_analyzer(&self, name: &str) -> Option<&Analyzer> {
         self.mapped(name).and_then(|f| f.search_analyzer.as_ref().or(f.index_analyzer.as_ref()))
+    }
+
+    /// The name of what a query on the words of a field is analyzed by.
+    /// Fields that share it have the same words.
+    pub fn searched_as(&self, name: &str) -> &str {
+        match self.mapped(name) {
+            Some(field) if field.field_type != FieldType::Text && field.splits_queries => "whitespace",
+            Some(field) if field.field_type != FieldType::Text => {
+                field.searched_as.as_deref().unwrap_or("keyword")
+            }
+            Some(field) => field.searched_as.as_deref().unwrap_or("default"),
+            None => "keyword",
+        }
     }
 
     /// The same for phrases.

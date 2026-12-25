@@ -139,7 +139,7 @@ impl Scorer for SameWordScorer {
 const WINDOW: usize = 4096;
 
 /// The documents that hold any of some words, and how often.
-struct AnyOf {
+pub(super) struct AnyOf {
     /// Those with documents after the window.
     postings: Vec<SegmentPostings>,
     /// A bit for each document of the window that holds a word.
@@ -154,7 +154,7 @@ struct AnyOf {
 }
 
 impl AnyOf {
-    fn new(postings: Vec<SegmentPostings>) -> Self {
+    pub fn new(postings: Vec<SegmentPostings>) -> Self {
         let size = postings.iter().fold(0, |sum: u32, postings| sum.saturating_add(postings.doc_freq()));
         let (held, frequencies) = (Box::new([0; WINDOW / 64]), Box::new([0; WINDOW]));
         let mut any = Self { postings, held, frequencies, start: 0, doc: 0, size };
@@ -162,7 +162,15 @@ impl AnyOf {
         any
     }
 
-    fn frequency(&self) -> u32 {
+    pub fn doc(&self) -> DocId {
+        self.doc
+    }
+
+    pub fn size(&self) -> u32 {
+        self.size
+    }
+
+    pub fn frequency(&self) -> u32 {
         self.frequencies[(self.doc - self.start) as usize]
     }
 
@@ -190,7 +198,7 @@ impl AnyOf {
 
     /// The first document at or after `target`, never one before the
     /// current one.
-    fn seek_to(&mut self, target: DocId) -> DocId {
+    pub fn seek_to(&mut self, target: DocId) -> DocId {
         if target <= self.doc {
             return self.doc;
         }

@@ -13,7 +13,9 @@ use crate::geo::{LyingQuery, WithinQuery};
 use crate::knn::{NearestQuery, RankedQuery, VectorQuery};
 use crate::nested::query::NestedQuery;
 use crate::phrase::PrunedPhraseQuery;
+use crate::query::across::AnyFieldQuery;
 use crate::query::bitmap::BitmapQuery;
+use crate::query::combined::OneTextQuery;
 use crate::query::constant::ConstantQuery;
 use crate::query::covering::CoveringQuery;
 use crate::query::distance_text;
@@ -94,6 +96,11 @@ pub(crate) fn value_of(term: &Term) -> String {
 
 fn term(term: &Term, schema: &Schema) -> String {
     format!("{}:{}", schema.get_field_name(term.field()), value_of(term))
+}
+
+/// What stands after something that counts for more or less.
+fn raised(boost: f32) -> String {
+    if boost == 1.0 { String::new() } else { format!("^{boost:?}") }
 }
 
 fn phrase(terms: &[Term], end: &str, schema: &Schema) -> String {
@@ -229,6 +236,18 @@ fn with_parts(query: &dyn Query, schema: &Schema) -> Described {
         let texts = joined(query.each().map(|clause| describe(clause, schema)), ", ");
         let text = format!("CoveringQuery(queries=[{texts}], minimumNumberMatch={})", query.least());
         return Described::new("CoveringQuery", text);
+    }
+    if let Some(query) = query.downcast_ref::<AnyFieldQuery>() {
+        let word = |(word, boost): &(Term, f32)| term(word, schema) + &raised(*boost);
+        let terms: Vec<String> = query.words().iter().map(word).collect();
+        return Described::new("BlendedTermQuery", format!("blended(terms:[{}])", terms.join(", ")));
+    }
+    if let Some(query) = query.downcast_ref::<OneTextQuery>() {
+        let field = |(field, weight)| schema.get_field_name(field).to_string() + &raised(weight);
+        let fields: Vec<String> = query.fields().map(field).collect();
+        let words: Vec<String> = query.words().iter().map(value_of).collect();
+        let text = format!("CombinedFieldQuery(({})({}))", fields.join(" "), words.join(" "));
+        return Described::new("CombinedFieldQuery", text);
     }
     if let Some(query) = query.downcast_ref::<SameWordQuery>() {
         let terms: Vec<String> = query.terms().iter().map(|word| term(word, schema)).collect();

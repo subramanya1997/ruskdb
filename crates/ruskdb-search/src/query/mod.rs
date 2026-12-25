@@ -5,9 +5,11 @@
 //! [`Building`] one request: what time it is, what has been spent on it and
 //! which clauses have names.
 
+pub(crate) mod across;
 pub(crate) mod automaton;
 mod beginnings;
 pub(crate) mod bitmap;
+pub(crate) mod combined;
 pub(crate) mod compound;
 pub(crate) mod constant;
 pub(crate) mod constants;
@@ -1049,6 +1051,7 @@ const CLAUSES: &[&str] = &[
     "bitmap_terms",
     "bool",
     "boosting",
+    "combined_fields",
     "constant_score",
     "dense_vector",
     "dis_max",
@@ -1197,6 +1200,7 @@ impl Building<'_> {
             "match_phrase" => self.match_phrase(body),
             "match_phrase_prefix" => self.match_phrase_prefix(body),
             "multi_match" => self.multi_match(body),
+            "combined_fields" => self.combined_fields(body),
             "dis_max" => self.dis_max(body),
             "constant_score" => self.constant_score(body),
             "boosting" => self.boosting(body),

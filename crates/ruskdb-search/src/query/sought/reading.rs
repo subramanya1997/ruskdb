@@ -12,6 +12,8 @@ use super::{How, Leaf, Levels, Looks, Node, Numbers, On, Several, Test};
 use crate::fuzzy::{Blended, Near, ScoredFuzzyQuery};
 use crate::phrase::PrunedPhraseQuery;
 use crate::query::NestedQuery;
+use crate::query::across::AnyFieldQuery;
+use crate::query::combined::OneTextQuery;
 use crate::query::compound::DemotingQuery;
 use crate::query::constant::ConstantQuery;
 use crate::query::covering::CoveringQuery;
@@ -115,6 +117,9 @@ impl<'a> Making<'a> {
                 Some(node) => node,
                 None => self.elsewhere(query, known),
             };
+        }
+        if let Some(any) = query.downcast_ref::<AnyFieldQuery>() {
+            return self.node(&*any.best(&vec![1; any.words().len()]), named, weight, known);
         }
         if let Some(best) = query.downcast_ref::<BestOf>() {
             let clauses = best.each().map(|clause| (Occur::Should, clause)).collect();
@@ -450,6 +455,9 @@ impl<'a> Making<'a> {
         }
         if let Some(query) = query.downcast_ref::<SameWordQuery>() {
             return self.any_of(query.terms().iter(), named);
+        }
+        if let Some(query) = query.downcast_ref::<OneTextQuery>() {
+            return self.any_of(query.terms(), named);
         }
         let mut terms = Vec::new();
         query.query_terms(&mut |term, _| terms.push(term));

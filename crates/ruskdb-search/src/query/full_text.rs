@@ -295,10 +295,16 @@ impl Building<'_> {
         value: &Value,
         matching: &Matching<'_>,
     ) -> Result<Box<dyn Query>> {
+        let Found { each, beside } = self.found_in(name, value, matching)?;
+        Ok(with_beside(self.together(each, matching)?, beside))
+    }
+
+    /// What finds each word of a text in a field.
+    pub(super) fn found_in(&self, name: &str, value: &Value, matching: &Matching<'_>) -> Result<Found> {
         let field_type = self.index.type_of(name)?;
         self.searchable(name, if matching.prefix_last { "match_bool_prefix" } else { "match" })?;
         if field_type == FieldType::Text {
-            return self.match_text(name, self.index.field(name)?.0, value, matching);
+            return self.words_of(name, self.index.field(name)?.0, value, matching);
         }
         // Everything else is one value, unless the clause brings its own
         // idea of what a word is.
@@ -352,13 +358,13 @@ impl Building<'_> {
             }
         };
         if matching.analyzer.is_none() && !splits {
-            return one(value, true);
+            return Ok(Found::plain(vec![one(value, true)?]));
         }
         let words: Vec<String> = words;
         let last = words.len().saturating_sub(1);
         let each = words.into_iter().enumerate();
         let each: Result<Vec<_>> = each.map(|(n, word)| one(&Value::String(word), n == last)).collect();
-        self.together(each?, matching)
+        Ok(Found::plain(each?))
     }
 
     /// What is typed with mistakes is a word.
@@ -401,17 +407,6 @@ impl Building<'_> {
         }
         let clauses = each.into_iter().map(|query| (occur, query)).collect();
         Ok(combined(clauses, required))
-    }
-
-    fn match_text(
-        &self,
-        name: &str,
-        field: Field,
-        value: &Value,
-        matching: &Matching<'_>,
-    ) -> Result<Box<dyn Query>> {
-        let Found { each, beside } = self.words_of(name, field, value, matching)?;
-        Ok(with_beside(self.together(each, matching)?, beside))
     }
 
     /// What finds each word of a text.
@@ -929,6 +924,10 @@ impl Building<'_> {
         matching.lenient = options.flag("lenient", everywhere)?;
         let asked = options.has("lenient");
         let tie_breaker = options.float("tie_breaker")?;
+        if kind == "cross_fields" && !self.index.is_old() {
+            let query = self.across(&fields, value, &matching, tie_breaker.unwrap_or(0.0))?;
+            return self.finish(&options, query.unwrap_or_else(|| self.nothing_typed(matching.all_if_empty)));
+        }
         let analyzer = matching.analyzer.as_ref();
         let mut queries: Vec<Box<dyn Query>> = Vec::new();
         let mut everything = !fields.is_empty();

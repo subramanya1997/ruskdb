@@ -93,6 +93,7 @@ async fn scores_do_not_depend_on_splits() {
         json!({ "query": { "multi_match": {
             "query": "brass elbow", "fields": ["title", "about"], "type": "cross_fields"
         } } }),
+        json!({ "query": { "combined_fields": { "query": "brass elbow", "fields": ["title^2", "about"] } } }),
         json!({ "query": { "match": { "title": { "query": "valvs glov", "fuzziness": "AUTO" } } } }),
         json!({ "query": { "fuzzy": { "title": { "value": "valvs" } } } }),
         json!({ "query": { "prefix": { "title": { "value": "gl", "rewrite": "top_terms_10" } } } }),
