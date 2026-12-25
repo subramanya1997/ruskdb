@@ -1,11 +1,13 @@
 //! The REST API: an Elasticsearch-compatible subset plus a few `/_ruskdb`
 //! endpoints for operations and benchmarking.
 
+mod asked;
 mod bulk;
 mod documents;
 mod error;
 mod index;
 mod keys;
+mod msearch;
 mod search;
 mod settings;
 mod shape;
@@ -35,8 +37,8 @@ pub fn router(node: Node) -> Router {
         .route("/_mget", get(documents::mget_all).post(documents::mget_all))
         .route("/_search", get(search::search_all).post(search::search_all))
         .route("/_count", get(search::count_all).post(search::count_all))
-        .route("/_msearch", get(search::msearch_all).post(search::msearch_all))
-        .route("/{index}/_msearch", get(search::msearch).post(search::msearch))
+        .route("/_msearch", get(msearch::msearch_all).post(msearch::msearch_all))
+        .route("/{index}/_msearch", get(msearch::msearch).post(msearch::msearch))
         .route("/_ruskdb/stats", get(storage_stats))
         .route("/_ruskdb/cache/clear", post(clear_caches))
         .route("/_ruskdb/cache/warm", post(warm_caches))

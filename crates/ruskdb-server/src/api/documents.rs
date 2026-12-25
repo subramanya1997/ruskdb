@@ -18,7 +18,7 @@ use serde_json::Value;
 use serde_json::value::RawValue;
 
 use super::error::{classify, describe, error_body};
-use super::search::MAX_MSEARCH;
+use super::msearch::MAX_MSEARCH;
 use super::{ApiError, ApiResult};
 use crate::Node;
 use crate::auth::MayCreate;

@@ -1,7 +1,8 @@
 //! Parsing search requests and shaping responses.
 
 use ruskdb_common::Error;
-use ruskdb_search::{SearchRequest, SortSpec};
+use ruskdb_search::SearchRequest;
+use ruskdb_search::request::{Missing, Mode, SortKey};
 use serde_json::{Value, json};
 
 fn parse(body: Value) -> Result<SearchRequest, Error> {
@@ -13,7 +14,7 @@ fn defaults() {
     for body in [Value::Null, json!({})] {
         let request = parse(body).unwrap();
         assert_eq!((request.from, request.size), (0, 10));
-        assert!(request.query.is_none() && request.sort.is_none() && request.aggs.is_none());
+        assert!(request.query.is_none() && request.sort.is_empty() && request.aggs.is_none());
         assert!(request.include_source);
         assert!(request.is_match_all());
     }
@@ -30,8 +31,6 @@ fn match_all_detection() {
 fn paging_and_limits() {
     let request = parse(json!({ "from": 20, "size": 5 })).unwrap();
     assert_eq!((request.from, request.size), (20, 5));
-    assert!(parse(json!({ "from": 9990, "size": 10 })).is_ok());
-    assert!(parse(json!({ "from": 9991, "size": 10 })).is_err());
     assert!(parse(json!({ "size": -1 })).is_err());
     assert!(parse(json!({ "size": "ten" })).is_err());
     assert_eq!(parse(json!({ "size": 0 })).unwrap().size, 0);
@@ -40,7 +39,7 @@ fn paging_and_limits() {
 #[test]
 fn sort_forms() {
     let sort = |body: Value| parse(json!({ "sort": body })).map(|r| r.sort);
-    let by = |field: &str, descending| Some(SortSpec { field: field.into(), descending });
+    let by = |field: &str, descending| vec![SortKey::by(field, descending)];
     assert_eq!(sort(json!("ts")).unwrap(), by("ts", false));
     assert_eq!(sort(json!(["ts"])).unwrap(), by("ts", false));
     assert_eq!(sort(json!([{ "ts": "desc" }])).unwrap(), by("ts", true));
@@ -48,15 +47,27 @@ fn sort_forms() {
     assert_eq!(sort(json!([{ "ts": { "order": "desc" } }])).unwrap(), by("ts", true));
     assert_eq!(sort(json!([{ "ts": {} }])).unwrap(), by("ts", false));
     // Relevance is the default ordering, expressed as no sort.
-    assert_eq!(sort(json!("_score")).unwrap(), None);
-    assert_eq!(sort(json!([{ "_score": "desc" }])).unwrap(), None);
-    assert_eq!(sort(json!([])).unwrap(), None);
+    assert_eq!(sort(json!("_score")).unwrap(), []);
+    assert_eq!(sort(json!([{ "_score": "desc" }])).unwrap(), []);
+    assert_eq!(sort(json!([])).unwrap(), []);
 
-    assert!(sort(json!([{ "_score": "asc" }])).is_err());
-    assert!(sort(json!(["a", "b"])).is_err());
+    assert_eq!(sort(json!([{ "_score": "asc" }])).unwrap(), by("_score", false));
+    assert_eq!(sort(json!(["a", "_score"])).unwrap(), [by("a", false), by("_score", true)].concat());
+    let options = json!([{ "a": { "missing": "_first", "mode": "max", "unmapped_type": "long" } }]);
+    let key = SortKey {
+        missing: Missing::First,
+        mode: Some(Mode::Max),
+        unmapped_type: Some("long".into()),
+        ..SortKey::by("a", false)
+    };
+    assert_eq!(sort(options).unwrap(), [key]);
+
     assert!(sort(json!([{ "ts": "sideways" }])).is_err());
+    assert!(sort(json!([{ "ts": { "mood": "max" } }])).is_err());
     assert!(sort(json!([{ "ts": 1 }])).is_err());
     assert!(sort(json!(7)).is_err());
+    let many: Vec<String> = (0..1000).map(|n| format!("f{n}")).collect();
+    assert!(sort(json!(many)).is_err());
 }
 
 #[test]
@@ -70,9 +81,8 @@ fn options() {
     assert!(request.aggs.is_some());
     assert!(parse(json!({ "aggs": {} })).unwrap().aggs.is_some());
     assert!(parse(json!({ "_source": ["a"] })).unwrap().source_filter.is_some());
-    assert!(
-        matches!(parse(json!({ "highlight": {} })), Err(Error::InvalidRequest(m)) if m.contains("highlight"))
-    );
+    assert!(parse(json!({ "highlight": {} })).is_ok());
+    assert!(matches!(parse(json!({ "sise": 1 })), Err(Error::Problem(p)) if p.reason.contains("[sise]")));
     assert!(parse(json!([1])).is_err());
 }
 

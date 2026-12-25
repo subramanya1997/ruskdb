@@ -164,7 +164,7 @@ async fn hit_counts_are_capped_only_where_counting_is_extra_work() {
     let default = cluster.search("logs", union(json!({}))).await.unwrap();
     assert_eq!((default.total, default.total_is_lower_bound), (10_000, true));
     assert_eq!(ids(&default), ids(&exact));
-    assert_eq!(default.to_json("logs")["hits"]["total"], json!({ "value": 10_000, "relation": "gte" }));
+    assert_eq!(default.to_json()["hits"]["total"], json!({ "value": 10_000, "relation": "gte" }));
 
     let capped = cluster.search("logs", union(json!({ "track_total_hits": 100 }))).await.unwrap();
     assert_eq!((capped.total, capped.total_is_lower_bound), (100, true));

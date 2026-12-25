@@ -1,0 +1,1043 @@
+//! The best documents of a split, by any keys and one per group if asked.
+//!
+//! Within a segment every value is turned into a number that is larger the
+//! better the document ranks: columns of text rank by their ordinals. Only
+//! the best of each segment are turned back into values, to be compared
+//! with those of other segments.
+//!
+//! Two orders have ways of their own: one numeric key reads as few segments
+//! as possible, and the order in which documents are held stops as soon as
+//! there are enough.
+
+use std::cmp::{Ordering, Reverse};
+use std::collections::{BTreeSet, BinaryHeap, HashMap};
+use std::net::Ipv6Addr;
+
+use rayon::prelude::*;
+use ruskdb_common::{Error, Problem, Result};
+use ruskdb_split::read_error;
+use tantivy::columnar::{Cardinality, Column, DynamicColumn, HasAssociatedColumnType, StrColumn};
+use tantivy::query::{EnableScoring, Query, Weight};
+use tantivy::{DateTime, DocAddress, DocId, DocSet, SegmentReader, TERMINATED};
+
+use crate::leaf::{SplitStats, err, for_all};
+use crate::ranking::{Absent, By, Held, Key, Ranking, SortValue};
+use crate::request::Mode;
+
+/// A document that may make it onto the page.
+#[derive(Debug, Clone)]
+pub(crate) struct Candidate {
+    /// One for each key; none if ranked by score alone.
+    pub keys: Vec<SortValue>,
+    pub score: Option<f32>,
+    pub doc: DocAddress,
+    /// The value it shares with the rest of its group.
+    pub group: Option<SortValue>,
+}
+
+/// What to look for.
+pub(crate) struct Wanted<'a> {
+    pub ranking: &'a Ranking,
+    /// Return one document for each value of this.
+    pub collapse: Option<&'a Key>,
+    pub k: usize,
+    /// How many documents the index has before those of this split.
+    pub base: u64,
+}
+
+pub(crate) struct Top {
+    pub hits: Vec<Candidate>,
+    /// How many documents matched, if that came to light.
+    pub matched: Option<u64>,
+    /// The best score of any match, if the ranking tracks scores.
+    pub max_score: Option<f32>,
+}
+
+/// With `count`, the number of matches is always found out.
+pub(crate) fn top(
+    split: &SplitStats,
+    query: &dyn Query,
+    wanted: &Wanted<'_>,
+    pool: &rayon::ThreadPool,
+    count: bool,
+) -> Result<Top> {
+    if wanted.collapse.is_none() && !wanted.ranking.scores() {
+        if let Some((key, held)) = one_number(wanted.ranking) {
+            return by_number(split, query, wanted.k, key, held, pool, count);
+        }
+        if let [Key { by: By::Place, descending: false, .. }] = wanted.ranking.keys.as_slice()
+            && !count
+        {
+            return in_place(split, query, wanted);
+        }
+    }
+    by_any(split, query, wanted, pool, count)
+}
+
+fn weight(split: &SplitStats, query: &dyn Query, scored: bool) -> Result<Box<dyn Weight>> {
+    let searcher = split.searcher();
+    query
+        .weight(match scored {
+            true => EnableScoring::enabled_from_statistics_provider(split, searcher),
+            false => EnableScoring::disabled_from_searcher(searcher),
+        })
+        .map_err(err)
+}
+
+/// Orders the best hits of several parts of an index together and keeps `k`
+/// of them. Ties go by where the documents are.
+pub(crate) fn merge<T>(
+    ranking: &Ranking,
+    mut hits: Vec<T>,
+    k: usize,
+    of: impl Fn(&T) -> &Candidate,
+    place: impl Fn(&T) -> (usize, usize, DocAddress),
+) -> Vec<T> {
+    hits.sort_by(|a, b| {
+        let (one, two) = (of(a), of(b));
+        let (one, two) =
+            ((&one.keys[..], one.score.unwrap_or(0.0)), (&two.keys[..], two.score.unwrap_or(0.0)));
+        ranking.compare(one, two).then_with(|| place(a).cmp(&place(b)))
+    });
+    let mut seen = std::collections::HashSet::new();
+    if hits.iter().any(|hit| of(hit).group.is_some()) {
+        hits.retain(|hit| match &of(hit).group {
+            Some(group) => seen.insert(format!("{group:?}")),
+            None => true,
+        });
+    }
+    hits.truncate(k);
+    hits
+}
+
+// ---------------------------------------------------------------------------
+// Numbers that keep the order of what they stand for.
+
+/// Maps a float to an integer with the same ordering (and back).
+fn f64_key(value: f64) -> i64 {
+    let bits = value.to_bits() as i64;
+    bits ^ (((bits >> 63) as u64) >> 1) as i64
+}
+
+fn key_f64(key: i64) -> f64 {
+    f64::from_bits((key ^ (((key >> 63) as u64) >> 1) as i64) as u64)
+}
+
+/// Maps an unsigned number to a signed one with the same ordering (and back).
+fn u64_key(value: u64) -> i64 {
+    (value ^ (1 << 63)) as i64
+}
+
+fn key_u64(key: i64) -> u64 {
+    key as u64 ^ (1 << 63)
+}
+
+fn ip_key(ip: Ipv6Addr) -> i128 {
+    (u128::from(ip) ^ (1 << 127)) as i128
+}
+
+fn key_ip(key: i128) -> Ipv6Addr {
+    Ipv6Addr::from(key as u128 ^ (1 << 127))
+}
+
+fn millis(date: DateTime) -> i64 {
+    date.into_timestamp_nanos().div_euclid(1_000_000)
+}
+
+/// Whether some document may have several values.
+fn is_multi<T: PartialOrd + Copy + std::fmt::Debug + Send + Sync + 'static>(column: &Column<T>) -> bool {
+    column.get_cardinality() == Cardinality::Multivalued
+}
+
+/// Empty if no document of the segment has a value, or none could when it
+/// was written.
+fn column<T>(segment: &SegmentReader, name: &str) -> Result<Column<T>>
+where
+    T: PartialOrd + Default + HasAssociatedColumnType,
+    DynamicColumn: Into<Option<Column<T>>>,
+{
+    let column = segment.fast_fields().column_opt(name).map_err(err)?;
+    Ok(column.unwrap_or_else(|| Column::build_empty_column(segment.max_doc())))
+}
+
+// ---------------------------------------------------------------------------
+// One numeric key.
+
+/// The key, if there is only one and it is as simple as they come.
+fn one_number(ranking: &Ranking) -> Option<(&Key, Held)> {
+    let [key] = ranking.keys.as_slice() else { return None };
+    let By::Column(native) = key.by else { return None };
+    let simple = native.is_number()
+        && native == key.held
+        && ranking.after.is_none()
+        && key.absent == Absent::Last
+        && matches!(key.mode, None | Some(Mode::Min | Mode::Max));
+    simple.then_some((key, native))
+}
+
+/// A sort column whose values are exposed as order-preserving integers.
+enum KeyColumn {
+    Long(Column<i64>),
+    Unsigned(Column<u64>),
+    Boolean(Column<bool>),
+    Millis(Column<DateTime>),
+    Nanos(Column<DateTime>),
+    Double(Column<f64>),
+}
+
+impl KeyColumn {
+    fn open(segment: &SegmentReader, name: &str, held: Held) -> Result<Self> {
+        Ok(match held {
+            Held::Unsigned => KeyColumn::Unsigned(column(segment, name)?),
+            Held::Boolean => KeyColumn::Boolean(column(segment, name)?),
+            Held::Millis => KeyColumn::Millis(column(segment, name)?),
+            Held::Nanos => KeyColumn::Nanos(column(segment, name)?),
+            Held::Double | Held::Float => KeyColumn::Double(column(segment, name)?),
+            _ => KeyColumn::Long(column(segment, name)?),
+        })
+    }
+
+    /// Smallest and largest key in the segment.
+    fn bounds(&self) -> (i64, i64) {
+        match self {
+            KeyColumn::Long(c) => (c.min_value(), c.max_value()),
+            KeyColumn::Unsigned(c) => (u64_key(c.min_value()), u64_key(c.max_value())),
+            KeyColumn::Boolean(c) => (c.min_value().into(), c.max_value().into()),
+            KeyColumn::Millis(c) => (millis(c.min_value()), millis(c.max_value())),
+            KeyColumn::Nanos(c) => {
+                (c.min_value().into_timestamp_nanos(), c.max_value().into_timestamp_nanos())
+            }
+            KeyColumn::Double(c) => (f64_key(c.min_value()), f64_key(c.max_value())),
+        }
+    }
+
+    fn is_multi(&self) -> bool {
+        match self {
+            KeyColumn::Long(c) => is_multi(c),
+            KeyColumn::Unsigned(c) => is_multi(c),
+            KeyColumn::Boolean(c) => is_multi(c),
+            KeyColumn::Millis(c) | KeyColumn::Nanos(c) => is_multi(c),
+            KeyColumn::Double(c) => is_multi(c),
+        }
+    }
+
+    fn key(&self, doc: DocId) -> Option<i64> {
+        match self {
+            KeyColumn::Long(c) => c.first(doc),
+            KeyColumn::Unsigned(c) => c.first(doc).map(u64_key),
+            KeyColumn::Boolean(c) => c.first(doc).map(i64::from),
+            KeyColumn::Millis(c) => c.first(doc).map(millis),
+            KeyColumn::Nanos(c) => c.first(doc).map(DateTime::into_timestamp_nanos),
+            KeyColumn::Double(c) => c.first(doc).map(f64_key),
+        }
+    }
+
+    /// The largest or the smallest of several.
+    fn extreme(&self, doc: DocId, largest: bool) -> Option<i64> {
+        let pick = |keys: &mut dyn Iterator<Item = i64>| if largest { keys.max() } else { keys.min() };
+        match self {
+            KeyColumn::Long(c) => pick(&mut c.values_for_doc(doc)),
+            KeyColumn::Unsigned(c) => pick(&mut c.values_for_doc(doc).map(u64_key)),
+            KeyColumn::Boolean(c) => pick(&mut c.values_for_doc(doc).map(i64::from)),
+            KeyColumn::Millis(c) => pick(&mut c.values_for_doc(doc).map(millis)),
+            KeyColumn::Nanos(c) => pick(&mut c.values_for_doc(doc).map(DateTime::into_timestamp_nanos)),
+            KeyColumn::Double(c) => pick(&mut c.values_for_doc(doc).map(f64_key)),
+        }
+    }
+}
+
+/// What one segment contributes to a sorted top-k.
+struct SegmentTop {
+    /// `(rank, doc)`, where a larger rank is a better hit.
+    valued: Vec<(i64, DocId)>,
+    /// Matching documents without a value, in doc order, at most k.
+    missing: Vec<DocId>,
+    /// Every matching document in the segment, whether kept or not.
+    matched: u64,
+}
+
+struct Scan<'a> {
+    weight: &'a dyn Weight,
+    descending: bool,
+    /// Which of several values counts.
+    largest: bool,
+    k: usize,
+    threshold: Option<i64>,
+    want_missing: bool,
+}
+
+impl Scan<'_> {
+    fn segment(&self, segment: &SegmentReader, column: &KeyColumn) -> Result<SegmentTop> {
+        match column.is_multi() {
+            true => self.keys(segment, |doc| column.extreme(doc, self.largest)),
+            false => self.keys(segment, |doc| column.key(doc)),
+        }
+    }
+
+    fn keys(&self, segment: &SegmentReader, key_of: impl Fn(DocId) -> Option<i64>) -> Result<SegmentTop> {
+        let Scan { k, descending, threshold, want_missing, .. } = *self;
+        // Min-heap on (rank, earlier doc wins), holding the best k so far.
+        let mut heap: BinaryHeap<Reverse<(i64, Reverse<DocId>)>> = BinaryHeap::with_capacity(k + 1);
+        let mut missing = Vec::new();
+        let mut matched = 0u64;
+        let alive = segment.alive_bitset();
+        self.weight
+            .for_each_no_score(segment, &mut |docs: &[DocId]| {
+                for &doc in docs {
+                    if alive.is_some_and(|alive| alive.is_deleted(doc)) {
+                        continue;
+                    }
+                    matched += 1;
+                    let Some(key) = key_of(doc) else {
+                        if want_missing && missing.len() < k {
+                            missing.push(doc);
+                        }
+                        continue;
+                    };
+                    let rank = if descending { key } else { !key };
+                    if threshold.is_some_and(|t| rank < t) {
+                        continue;
+                    }
+                    if heap.len() < k {
+                        heap.push(Reverse((rank, Reverse(doc))));
+                    } else if heap.peek().is_some_and(|Reverse((worst, _))| rank > *worst) {
+                        // Docs arrive in increasing order, so on equal rank the
+                        // one already held is the earlier doc and stays.
+                        heap.pop();
+                        heap.push(Reverse((rank, Reverse(doc))));
+                    }
+                }
+            })
+            .map_err(err)?;
+        let valued = heap.into_iter().map(|Reverse((rank, Reverse(doc)))| (rank, doc)).collect();
+        Ok(SegmentTop { valued, missing, matched })
+    }
+}
+
+/// Top `k` matching documents ordered by a numeric or date field.
+///
+/// Segments are visited best-first in waves. Once k hits are held, a segment
+/// whose best possible value is worse than the k-th is never opened. On
+/// data that arrives in time order this turns "newest N" from a scan of
+/// everything into a scan of the newest segment.
+fn by_number(
+    split: &SplitStats,
+    query: &dyn Query,
+    k: usize,
+    key: &Key,
+    held: Held,
+    pool: &rayon::ThreadPool,
+    count: bool,
+) -> Result<Top> {
+    let searcher = split.searcher();
+    let descending = key.descending;
+    let weight = weight(split, query, false)?;
+    let rank_of = |key: i64| if descending { key } else { !key };
+    let largest = match key.mode {
+        Some(mode) => mode == Mode::Max,
+        None => descending,
+    };
+
+    let mut segments = Vec::with_capacity(searcher.segment_readers().len());
+    for (ord, segment) in searcher.segment_readers().iter().enumerate() {
+        let column = KeyColumn::open(segment, &key.field, held)?;
+        let (min, max) = column.bounds();
+        let best = rank_of(if descending { max } else { min });
+        segments.push((best, ord as u32, segment, column));
+    }
+    segments.sort_by_key(|(best, ord, ..)| (Reverse(*best), *ord));
+
+    let mut top: Vec<(i64, u32, DocId)> = Vec::new();
+    let mut missing: Vec<(u32, DocId)> = Vec::new();
+    let mut matched = 0u64;
+    // Segments never scanned, which still have to be counted.
+    let mut skipped: Vec<&SegmentReader> = Vec::new();
+    let wave = pool.current_num_threads().max(1);
+    let mut done = false;
+    for chunk in segments.chunks(wave) {
+        let threshold = (top.len() >= k).then(|| top[k - 1].0);
+        // Strictly worse only: an equal value could still win its tie-break.
+        let (candidates, passed): (Vec<_>, Vec<_>) =
+            chunk.iter().partition(|(best, ..)| !done && threshold.is_none_or(|t| *best >= t));
+        skipped.extend(passed.into_iter().map(|(_, _, segment, _)| *segment));
+        if candidates.is_empty() {
+            // Segments are sorted best-first, so none after this qualifies.
+            done = true;
+            continue;
+        }
+        let scan = Scan { weight: &*weight, descending, largest, k, threshold, want_missing: top.len() < k };
+        let scanned = for_all(pool, &candidates, |(_, ord, segment, column)| {
+            scan.segment(segment, column).map(|found| (*ord, found))
+        })?;
+        for (ord, found) in scanned {
+            matched += found.matched;
+            top.extend(found.valued.into_iter().map(|(rank, doc)| (rank, ord, doc)));
+            missing.extend(found.missing.into_iter().map(|doc| (ord, doc)));
+        }
+        top.sort_by_key(|&(rank, ord, doc)| (Reverse(rank), ord, doc));
+        top.truncate(k);
+    }
+    let matched = count_skipped(matched, &*weight, &skipped, pool, count)?;
+
+    let value = |rank: i64| {
+        let key = if descending { rank } else { !rank };
+        match held {
+            Held::Unsigned => SortValue::Unsigned(key_u64(key)),
+            Held::Double | Held::Float => SortValue::Double(key_f64(key)),
+            _ => SortValue::Long(key),
+        }
+    };
+    let hit = |key: SortValue, ord: u32, doc: DocId| Candidate {
+        keys: vec![key],
+        score: None,
+        doc: DocAddress::new(ord, doc),
+        group: None,
+    };
+    let mut hits: Vec<Candidate> = top.into_iter().map(|(rank, ord, doc)| hit(value(rank), ord, doc)).collect();
+    if hits.len() < k {
+        missing.sort();
+        let room = k - hits.len();
+        let absent = key.absent_value();
+        hits.extend(missing.into_iter().take(room).map(|(ord, doc)| hit(absent.clone(), ord, doc)));
+    }
+    Ok(Top { hits, matched, max_score: None })
+}
+
+/// The matches in the segments that were scanned are known; the rest are
+/// counted without reading their values, if somebody wants to know.
+fn count_skipped(
+    matched: u64,
+    weight: &dyn Weight,
+    skipped: &[&SegmentReader],
+    pool: &rayon::ThreadPool,
+    count: bool,
+) -> Result<Option<u64>> {
+    if skipped.is_empty() {
+        return Ok(Some(matched));
+    }
+    if !count {
+        return Ok(None);
+    }
+    let counts = for_all(pool, skipped, |segment| Ok(u64::from(weight.count(segment).map_err(err)?)))?;
+    Ok(Some(matched + counts.into_iter().sum::<u64>()))
+}
+
+// ---------------------------------------------------------------------------
+// The order in which documents are held.
+
+/// Takes the first `k` matches, from where the last page ended.
+fn in_place(split: &SplitStats, query: &dyn Query, wanted: &Wanted<'_>) -> Result<Top> {
+    let weight = weight(split, query, false)?;
+    let after = match wanted.ranking.after.as_deref() {
+        Some([SortValue::Long(after)]) => Some(*after),
+        _ => None,
+    };
+    let mut hits = Vec::new();
+    let mut base = wanted.base as i64;
+    for (ord, segment) in split.searcher().segment_readers().iter().enumerate() {
+        let first = base;
+        base += i64::from(segment.max_doc());
+        // The first document of the segment that comes after.
+        let start = after.map_or(0, |after| after.saturating_add(1).saturating_sub(first).max(0));
+        if start >= i64::from(segment.max_doc()) {
+            continue;
+        }
+        let mut scorer = weight.scorer(segment, 1.0).map_err(err)?;
+        let mut doc = scorer.doc();
+        if doc < start as DocId {
+            doc = scorer.seek(start as DocId);
+        }
+        while doc != TERMINATED {
+            if segment.alive_bitset().is_none_or(|alive| alive.is_alive(doc)) {
+                hits.push(Candidate {
+                    keys: vec![SortValue::Long(first + i64::from(doc))],
+                    score: None,
+                    doc: DocAddress::new(ord as u32, doc),
+                    group: None,
+                });
+                if hits.len() >= wanted.k {
+                    return Ok(Top { hits, matched: None, max_score: None });
+                }
+            }
+            doc = scorer.advance();
+        }
+    }
+    Ok(Top { hits, matched: None, max_score: None })
+}
+
+// ---------------------------------------------------------------------------
+// Any keys.
+
+/// Reads one key of the documents of a segment.
+struct Lane<'a> {
+    key: &'a Key,
+    source: Source,
+    /// The rank of documents without a value.
+    absent: i128,
+}
+
+enum Source {
+    Score,
+    /// The place of the segment's first document.
+    Place(u64),
+    /// The same for every document.
+    Same(SortValue),
+    Long(Column<i64>),
+    Unsigned(Column<u64>),
+    Boolean(Column<bool>),
+    Date(Column<DateTime>),
+    Double(Column<f64>),
+    Ip(Column<Ipv6Addr>),
+    Text(StrColumn),
+}
+
+impl<'a> Lane<'a> {
+    fn open(segment: &SegmentReader, key: &'a Key, place: u64) -> Result<Self> {
+        let name = key.field.as_str();
+        let source = match &key.by {
+            By::Score => Source::Score,
+            By::Place => Source::Place(place),
+            By::Index(name) => Source::Same(SortValue::Text(name.clone())),
+            By::Nothing => Source::Same(key.absent_value()),
+            By::Column(native) => match native {
+                Held::Int | Held::Long => Source::Long(column(segment, name)?),
+                Held::Unsigned => Source::Unsigned(column(segment, name)?),
+                Held::Boolean => Source::Boolean(column(segment, name)?),
+                Held::Millis | Held::Nanos => Source::Date(column(segment, name)?),
+                Held::Double | Held::Float => Source::Double(column(segment, name)?),
+                Held::Ip => match segment.fast_fields().column_opt(name).map_err(err)? {
+                    Some(column) => Source::Ip(column),
+                    None => Source::Same(key.absent_value()),
+                },
+                Held::Text => match segment.fast_fields().str(name).map_err(err)? {
+                    Some(column) => Source::Text(column),
+                    None => Source::Same(key.absent_value()),
+                },
+            },
+        };
+        let mut lane = Self { key, source, absent: 0 };
+        lane.absent = lane.rank_of(&key.absent_value())?;
+        Ok(lane)
+    }
+
+    /// Larger for documents that come first.
+    fn direct(&self, ascending: i128) -> i128 {
+        if self.key.descending { ascending } else { !ascending }
+    }
+
+    /// The rank a document with this value has.
+    fn rank_of(&self, value: &SortValue) -> Result<i128> {
+        if let Source::Same(own) = &self.source {
+            // All of them have rank zero.
+            return Ok(match self.key.compare(value, own) {
+                Ordering::Less => 1,
+                Ordering::Equal => 0,
+                Ordering::Greater => -1,
+            });
+        }
+        let ascending = match value {
+            SortValue::Missing if self.key.absent == Absent::First => return Ok(i128::MAX),
+            SortValue::Missing => return Ok(i128::MIN),
+            SortValue::Score(score) => f64_key(f64::from(*score)).into(),
+            SortValue::Long(n) => i128::from(*n),
+            SortValue::Unsigned(n) => i128::from(*n),
+            SortValue::Double(n) => f64_key(*n).into(),
+            SortValue::Ip(ip) => ip_key(*ip),
+            SortValue::Text(text) => match &self.source {
+                // Between two ordinals, if the segment does not have it.
+                Source::Text(column) => {
+                    use tantivy::columnar::TermOrdHit;
+                    match column.dictionary().term_ord_or_next(text).map_err(read_error)? {
+                        TermOrdHit::Exact(ord) => 2 * i128::from(ord),
+                        TermOrdHit::Next(ord) => 2 * i128::from(ord) - 1,
+                    }
+                }
+                _ => return Err(Error::internal("text compared with numbers")),
+            },
+        };
+        Ok(self.direct(ascending))
+    }
+
+    fn value_of(&self, rank: i128) -> Result<SortValue> {
+        if let Source::Same(own) = &self.source {
+            return Ok(own.clone());
+        }
+        let ascending = self.direct(rank);
+        Ok(match (&self.source, self.key.held) {
+            (Source::Score, _) => SortValue::Score(key_f64(ascending as i64) as f32),
+            (Source::Text(_) | Source::Ip(_), _) if matches!(rank, i128::MIN | i128::MAX) => SortValue::Missing,
+            (Source::Ip(_), _) => SortValue::Ip(key_ip(ascending)),
+            // What stands in for a missing value need not be in the segment.
+            (Source::Text(_), _) if ascending & 1 == 1 => self.key.absent_value(),
+            (Source::Text(column), _) => {
+                let mut text = String::new();
+                column.ord_to_str((ascending / 2) as u64, &mut text).map_err(read_error)?;
+                SortValue::Text(text)
+            }
+            (_, Held::Unsigned) => SortValue::Unsigned(ascending as u64),
+            (_, Held::Double | Held::Float) => SortValue::Double(key_f64(ascending as i64)),
+            _ => SortValue::Long(ascending as i64),
+        })
+    }
+
+    fn rank(&self, doc: DocId, score: f32) -> i128 {
+        match self.ascending(doc, score) {
+            Some(ascending) => self.direct(ascending),
+            None => self.absent,
+        }
+    }
+
+    #[inline]
+    fn ascending(&self, doc: DocId, score: f32) -> Option<i128> {
+        match &self.source {
+            Source::Score => Some(f64_key(f64::from(score)).into()),
+            Source::Place(first) => Some(i128::from(first + u64::from(doc))),
+            // Zero, whichever way it is turned.
+            Source::Same(_) => Some(self.direct(0)),
+            Source::Long(column) => self.pick(column, doc, |n| self.whole(n)),
+            Source::Unsigned(column) => self.pick(column, doc, |n| match self.key.held {
+                Held::Unsigned => n.into(),
+                Held::Double | Held::Float => f64_key(n as f64).into(),
+                _ => i64::try_from(n).unwrap_or(i64::MAX).into(),
+            }),
+            Source::Boolean(column) => self.pick(column, doc, |n| self.whole(n.into())),
+            Source::Date(column) => self.pick(column, doc, |date| self.date(date)),
+            Source::Double(column) => self.pick(column, doc, |n| match self.key.held {
+                Held::Double | Held::Float => f64_key(n).into(),
+                _ => (n as i64).into(),
+            }),
+            Source::Ip(column) => self.pick(column, doc, ip_key),
+            Source::Text(column) => self.pick(column.ords(), doc, |ord| 2 * i128::from(ord)),
+        }
+    }
+
+    fn whole(&self, n: i64) -> i128 {
+        match self.key.held {
+            Held::Double | Held::Float => f64_key(n as f64).into(),
+            _ => n.into(),
+        }
+    }
+
+    fn date(&self, date: DateTime) -> i128 {
+        match (self.key.held, &self.key.by) {
+            (Held::Millis, _) => millis(date).into(),
+            (Held::Nanos, _) | (_, By::Column(Held::Nanos)) => self.whole(date.into_timestamp_nanos()),
+            _ => self.whole(millis(date)),
+        }
+    }
+
+    /// The value that counts, of those a document has.
+    fn pick<T>(&self, column: &Column<T>, doc: DocId, to: impl Fn(T) -> i128) -> Option<i128>
+    where
+        T: PartialOrd + Copy + std::fmt::Debug + Send + Sync + 'static,
+    {
+        if !is_multi(column) {
+            return column.first(doc).map(to);
+        }
+        let values = column.values_for_doc(doc).map(to);
+        match (self.key.mode, self.key.descending) {
+            (Some(Mode::Min), _) | (None, false) => values.min(),
+            (Some(Mode::Max), _) | (None, true) => values.max(),
+            (Some(mode), _) => combined(mode, values.collect(), self.key.held),
+        }
+    }
+
+    /// The best rank a document of the segment may have, and the worst.
+    fn bounds(&self) -> (i128, i128) {
+        const ANY: (i128, i128) = (i128::MAX, i128::MIN);
+        if !matches!(self.key.mode, None | Some(Mode::Min | Mode::Max)) {
+            return ANY;
+        }
+        let (cardinality, min, max) = match &self.source {
+            Source::Long(c) => (c.get_cardinality(), self.whole(c.min_value()), self.whole(c.max_value())),
+            Source::Date(c) => (c.get_cardinality(), self.date(c.min_value()), self.date(c.max_value())),
+            Source::Double(c) if matches!(self.key.held, Held::Double | Held::Float) => {
+                (c.get_cardinality(), f64_key(c.min_value()).into(), f64_key(c.max_value()).into())
+            }
+            Source::Place(first) => {
+                // As far as is known here; documents after the last do no harm.
+                let last = first + u64::from(DocId::MAX);
+                (Cardinality::Full, i128::from(*first), i128::from(last))
+            }
+            _ => return ANY,
+        };
+        let (one, two) = (self.direct(min), self.direct(max));
+        let (best, worst) = (one.max(two), one.min(two));
+        match cardinality {
+            Cardinality::Full => (best, worst),
+            _ => (best.max(self.absent), worst.min(self.absent)),
+        }
+    }
+}
+
+/// Several values made one the way Elasticsearch does.
+fn combined(mode: Mode, mut values: Vec<i128>, held: Held) -> Option<i128> {
+    if values.is_empty() {
+        return None;
+    }
+    values.sort_unstable();
+    let n = values.len();
+    let middle = |to: &dyn Fn(i128) -> f64| match n % 2 {
+        0 => (to(values[n / 2 - 1]) + to(values[n / 2])) / 2.0,
+        _ => to(values[n / 2]),
+    };
+    if matches!(held, Held::Double | Held::Float) {
+        let to = |key: i128| key_f64(key as i64);
+        let sum: f64 = values.iter().map(|key| to(*key)).sum();
+        return Some(f64_key(match mode {
+            Mode::Sum => sum,
+            Mode::Avg => sum / n as f64,
+            _ => middle(&to),
+        })
+        .into());
+    }
+    let sum: i128 = values.iter().sum();
+    let round = |n: f64| (n + 0.5).floor() as i128;
+    Some(match mode {
+        Mode::Sum => sum.clamp(i64::MIN.into(), u64::MAX.into()),
+        Mode::Avg if n > 1 => round(sum as f64 / n as f64),
+        Mode::Avg => sum,
+        _ if n % 2 == 1 => values[n / 2],
+        _ => round(middle(&|key| key as f64)),
+    })
+}
+
+/// A document with its ranks. The greatest is the best.
+#[derive(Debug, Clone, PartialEq)]
+struct Entry {
+    first: i128,
+    rest: Box<[i128]>,
+    doc: DocId,
+    score: f32,
+    /// The rank of the value it shares with its group, if it has one.
+    group: Option<i128>,
+}
+
+impl Eq for Entry {}
+
+impl Ord for Entry {
+    fn cmp(&self, other: &Self) -> Ordering {
+        let ranks = self.first.cmp(&other.first).then_with(|| self.rest.cmp(&other.rest));
+        ranks.then_with(|| other.doc.cmp(&self.doc))
+    }
+}
+
+impl PartialOrd for Entry {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// The best entries so far.
+enum Best {
+    Each(BinaryHeap<Reverse<Entry>>),
+    /// The best of each group, and the groups by their value.
+    Groups(BTreeSet<Entry>, HashMap<Option<i128>, Entry>),
+}
+
+impl Best {
+    fn add(&mut self, entry: Entry, k: usize) {
+        match self {
+            Best::Each(heap) => {
+                if heap.len() >= k {
+                    if heap.peek().is_some_and(|Reverse(worst)| entry <= *worst) {
+                        return;
+                    }
+                    heap.pop();
+                }
+                heap.push(Reverse(entry));
+            }
+            Best::Groups(sorted, groups) => {
+                // A group that is not held had nothing better before, or
+                // was pushed out by better ones: this is its best so far.
+                match groups.get(&entry.group) {
+                    Some(held) if entry <= *held => return,
+                    Some(held) => {
+                        sorted.remove(held);
+                    }
+                    None if sorted.len() >= k => match sorted.first().cloned() {
+                        Some(worst) if entry > worst => {
+                            sorted.remove(&worst);
+                            groups.remove(&worst.group);
+                        }
+                        _ => return,
+                    },
+                    None => {}
+                }
+                sorted.insert(entry.clone());
+                groups.insert(entry.group, entry);
+            }
+        }
+    }
+
+    /// The worst rank that still counts, once there are enough.
+    fn floor(&self, k: usize) -> Option<i128> {
+        match self {
+            Best::Each(heap) if heap.len() >= k => heap.peek().map(|Reverse(worst)| worst.first),
+            Best::Groups(sorted, _) if sorted.len() >= k => sorted.first().map(|worst| worst.first),
+            _ => None,
+        }
+    }
+
+    fn into_vec(self) -> Vec<Entry> {
+        match self {
+            Best::Each(heap) => heap.into_iter().map(|Reverse(entry)| entry).collect(),
+            Best::Groups(sorted, _) => sorted.into_iter().collect(),
+        }
+    }
+}
+
+struct Segment<'a> {
+    ord: u32,
+    reader: &'a SegmentReader,
+    lanes: Vec<Lane<'a>>,
+    group: Option<Lane<'a>>,
+    after: Option<Vec<i128>>,
+    best: i128,
+}
+
+/// What a segment had to offer.
+struct Scanned {
+    hits: Vec<Candidate>,
+    matched: u64,
+    max_score: f32,
+}
+
+impl Segment<'_> {
+    fn scan(
+        &self,
+        weight: &dyn Weight,
+        scored: bool,
+        k: usize,
+        mut floor: Option<i128>,
+    ) -> Result<Scanned> {
+        let mut best = match &self.group {
+            Some(_) => Best::Groups(BTreeSet::new(), HashMap::new()),
+            None => Best::Each(BinaryHeap::with_capacity(k + 1)),
+        };
+        let alive = self.reader.alive_bitset();
+        let (first, rest) = self.lanes.split_first().ok_or_else(|| Error::internal("nothing to rank by"))?;
+        let mut matched = 0u64;
+        let mut max_score = f32::NEG_INFINITY;
+        let mut several = None;
+        let mut visit = |doc: DocId, score: f32| {
+            if alive.is_some_and(|alive| alive.is_deleted(doc)) {
+                return;
+            }
+            matched += 1;
+            max_score = max_score.max(score);
+            let rank = first.rank(doc, score);
+            if floor.is_some_and(|floor| rank < floor) {
+                return;
+            }
+            if self.after.as_ref().is_some_and(|after| rank > after[0]) {
+                return;
+            }
+            let others: Box<[i128]> = rest.iter().map(|lane| lane.rank(doc, score)).collect();
+            if self.after.as_ref().is_some_and(|after| (rank, &others[..]) >= (after[0], &after[1..])) {
+                return;
+            }
+            let group = match &self.group {
+                Some(group) => {
+                    if group.has_several(doc) {
+                        several.get_or_insert(doc);
+                    }
+                    group.ascending(doc, score)
+                }
+                None => None,
+            };
+            best.add(Entry { first: rank, rest: others, doc, score, group }, k);
+            floor = floor.max(best.floor(k));
+        };
+        if scored {
+            weight.for_each(self.reader, &mut visit).map_err(err)?;
+        } else {
+            weight
+                .for_each_no_score(self.reader, &mut |docs| docs.iter().for_each(|doc| visit(*doc, 0.0)))
+                .map_err(err)?;
+        }
+        if let Some(doc) = several {
+            let reason = format!("failed to extract doc:{doc}, the grouping field must be single valued");
+            return Err(Problem::bad("illegal_state_exception", reason).into());
+        }
+        let mut entries = best.into_vec();
+        entries.sort_unstable_by(|a, b| b.cmp(a));
+        let hits = entries.into_iter().map(|entry| self.candidate(entry, scored)).collect::<Result<_>>()?;
+        Ok(Scanned { hits, matched, max_score })
+    }
+
+    fn candidate(&self, entry: Entry, scored: bool) -> Result<Candidate> {
+        let ranks = std::iter::once(entry.first).chain(entry.rest.iter().copied());
+        let keys = self.lanes.iter().zip(ranks).map(|(lane, rank)| lane.value_of(rank));
+        let group = match (&self.group, entry.group) {
+            (Some(lane), Some(ascending)) => Some(lane.value_of(lane.direct(ascending))?),
+            (Some(_), None) => Some(SortValue::Missing),
+            (None, _) => None,
+        };
+        Ok(Candidate {
+            keys: keys.collect::<Result<_>>()?,
+            score: scored.then_some(entry.score),
+            doc: DocAddress::new(self.ord, entry.doc),
+            group,
+        })
+    }
+}
+
+impl Lane<'_> {
+    fn has_several(&self, doc: DocId) -> bool {
+        fn more<T>(column: &Column<T>, doc: DocId) -> bool
+        where
+            T: PartialOrd + Copy + std::fmt::Debug + Send + Sync + 'static,
+        {
+            is_multi(column) && column.values_for_doc(doc).nth(1).is_some()
+        }
+        match &self.source {
+            Source::Long(column) => more(column, doc),
+            Source::Unsigned(column) => more(column, doc),
+            Source::Double(column) => more(column, doc),
+            Source::Text(column) => more(column.ords(), doc),
+            _ => false,
+        }
+    }
+}
+
+fn by_any(
+    split: &SplitStats,
+    query: &dyn Query,
+    wanted: &Wanted<'_>,
+    pool: &rayon::ThreadPool,
+    count: bool,
+) -> Result<Top> {
+    let k = wanted.k;
+    let ranking = wanted.ranking;
+    let scored = ranking.scores();
+    let weight = weight(split, query, scored)?;
+    let by_score = [Key::score()];
+    let keys: &[Key] = if ranking.keys.is_empty() { &by_score } else { &ranking.keys };
+
+    let mut segments = Vec::new();
+    let mut skipped: Vec<&SegmentReader> = Vec::new();
+    let mut place = wanted.base;
+    for (ord, reader) in split.searcher().segment_readers().iter().enumerate() {
+        let lanes = keys.iter().map(|key| Lane::open(reader, key, place)).collect::<Result<Vec<_>>>()?;
+        place += u64::from(reader.max_doc());
+        let after = match &ranking.after {
+            Some(after) => {
+                let ranks = lanes.iter().zip(after).map(|(lane, value)| lane.rank_of(value));
+                Some(ranks.collect::<Result<Vec<_>>>()?)
+            }
+            None => None,
+        };
+        let (best, worst) = lanes[0].bounds();
+        // Every document of the segment comes before what is wanted. Only the
+        // best score might still be in it.
+        if !ranking.track_scores && after.as_ref().is_some_and(|after| worst > after[0]) {
+            skipped.push(reader);
+            continue;
+        }
+        let group = wanted.collapse.map(|key| Lane::open(reader, key, place)).transpose()?;
+        segments.push(Segment { ord: ord as u32, reader, lanes, group, after, best });
+    }
+    segments.sort_by_key(|segment| (Reverse(segment.best), segment.ord));
+
+    // Ranks of text mean nothing outside their segment.
+    let comparable = !matches!(keys[0].by, By::Column(Held::Text | Held::Ip) | By::Nothing | By::Index(_));
+    let wave = match segments.first() {
+        Some(segment) if comparable && segment.best != i128::MAX => pool.current_num_threads().max(1),
+        _ => segments.len().max(1),
+    };
+    let mut hits: Vec<Candidate> = Vec::new();
+    let mut matched = 0u64;
+    let mut max_score = f32::NEG_INFINITY;
+    let mut floor: Option<i128> = None;
+    for chunk in segments.chunks(wave) {
+        let (open, passed): (Vec<_>, Vec<_>) =
+            chunk.iter().partition(|segment| floor.is_none_or(|floor| segment.best >= floor));
+        skipped.extend(passed.into_iter().map(|segment| segment.reader));
+        let found = match open.as_slice() {
+            [] => continue,
+            [only] => vec![only.scan(&*weight, scored, k, floor)?],
+            _ => pool.install(|| {
+                open.par_iter().map(|segment| segment.scan(&*weight, scored, k, floor)).collect::<Result<_>>()
+            })?,
+        };
+        for found in found {
+            hits.extend(found.hits);
+            matched += found.matched;
+            max_score = max_score.max(found.max_score);
+        }
+        hits = merge(ranking, hits, k, |hit| hit, |hit| (0, 0, hit.doc));
+        if comparable
+            && !ranking.track_scores
+            && hits.len() >= k
+            && let Some(last) = hits.last()
+        {
+            let value = match ranking.keys.is_empty() {
+                true => SortValue::Score(last.score.unwrap_or(0.0)),
+                false => last.keys[0].clone(),
+            };
+            floor = Some(open[0].lanes[0].rank_of(&value)?);
+        }
+    }
+    if ranking.keys.is_empty() {
+        hits.iter_mut().for_each(|hit| hit.keys.clear());
+    }
+    let max_score = Some(max_score).filter(|score| ranking.track_scores && score.is_finite());
+    let matched = count_skipped(matched, &*weight, &skipped, pool, count)?;
+    Ok(Top { hits, matched, max_score })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn float_keys_preserve_order_and_round_trip() {
+        let values = [
+            f64::NEG_INFINITY,
+            -1e300,
+            -2.5,
+            -1.0,
+            -f64::MIN_POSITIVE,
+            -0.0,
+            0.0,
+            1e-300,
+            1.0,
+            2.5,
+            f64::INFINITY,
+        ];
+        for pair in values.windows(2) {
+            assert!(f64_key(pair[0]) <= f64_key(pair[1]), "{} vs {}", pair[0], pair[1]);
+        }
+        for value in values {
+            assert_eq!(key_f64(f64_key(value)).to_bits(), value.to_bits());
+        }
+        assert!(f64_key(-1.0) < f64_key(1.0));
+    }
+
+    #[test]
+    fn several_values_become_one() {
+        let whole = |mode, values: &[i128]| combined(mode, values.to_vec(), Held::Long);
+        assert_eq!(whole(Mode::Sum, &[1, 2, 4]), Some(7));
+        assert_eq!(whole(Mode::Avg, &[1, 2]), Some(2), "halves round up");
+        assert_eq!(whole(Mode::Avg, &[-1, -2]), Some(-1));
+        assert_eq!(whole(Mode::Median, &[9, 1, 5]), Some(5));
+        assert_eq!(whole(Mode::Median, &[9, 1, 5, 6]), Some(6));
+        assert_eq!(whole(Mode::Sum, &[]), None);
+        let keys = [1.5, 2.0].map(|n| i128::from(f64_key(n)));
+        let mean = combined(Mode::Avg, keys.to_vec(), Held::Double).unwrap();
+        assert_eq!(key_f64(mean as i64), 1.75);
+    }
+
+    #[test]
+    fn groups_keep_their_best_and_make_room_for_better_ones() {
+        let entry = |first, doc, group| Entry { first, rest: Box::new([]), doc, score: 0.0, group: Some(group) };
+        let mut best = Best::Groups(BTreeSet::new(), HashMap::new());
+        for (first, doc, group) in [(1, 0, 7), (5, 1, 8), (3, 2, 9), (9, 3, 7), (4, 4, 9), (4, 5, 8)] {
+            best.add(entry(first, doc, group), 2);
+        }
+        let mut held: Vec<_> = best.into_vec().into_iter().map(|e| (e.first, e.doc, e.group)).collect();
+        held.sort();
+        assert_eq!(held, [(5, 1, Some(8)), (9, 3, Some(7))]);
+    }
+}

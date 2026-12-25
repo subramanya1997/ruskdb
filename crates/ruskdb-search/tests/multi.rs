@@ -58,7 +58,7 @@ async fn shop() -> TestCluster {
 }
 
 async fn hits(cluster: &TestCluster, indexes: &str, body: Value) -> Vec<(String, String)> {
-    let response = cluster.search(indexes, body).await.unwrap().to_json(indexes);
+    let response = cluster.search(indexes, body).await.unwrap().to_json();
     let hits = response["hits"]["hits"].as_array().unwrap();
     hits.iter()
         .map(|h| (h["_index"].as_str().unwrap().to_string(), h["_id"].as_str().unwrap().to_string()))
@@ -102,7 +102,7 @@ async fn hits_are_ranked_counted_and_paged_together() {
     let found: Vec<(&str, &str)> = response.hits.iter().map(|h| (h.index.as_str(), h.id.as_str())).collect();
     assert!(found.contains(&("shop-products", "p1")) && found.contains(&("shop-orders", "o1")), "{found:?}");
     // Each hit comes back with its own index's document.
-    let json = response.to_json("shop-*");
+    let json = response.to_json();
     let o1 = json["hits"]["hits"].as_array().unwrap().iter().find(|h| h["_id"] == "o1").unwrap();
     assert_eq!(
         (o1["_index"].as_str(), o1["_source"]["customer"].as_str()),
@@ -114,7 +114,7 @@ async fn hits_are_ranked_counted_and_paged_together() {
         .search("shop-*", json!({ "query": query, "_source": ["name", "customer"], "size": 20 }))
         .await
         .unwrap()
-        .to_json("shop-*");
+        .to_json();
     for hit in slim["hits"]["hits"].as_array().unwrap() {
         let source = hit["_source"].as_object().unwrap();
         assert!(source.contains_key("name") && !source.contains_key("amount"), "{source:?}");
@@ -150,7 +150,7 @@ async fn sorting_aggregating_and_highlighting_across_indexes() {
         )
         .await
         .unwrap()
-        .to_json("shop-*");
+        .to_json();
     let buckets = response["aggregations"]["brands"]["buckets"].as_array().unwrap();
     let apollo = buckets.iter().find(|b| b["key"] == "Apollo").unwrap();
     assert_eq!(apollo["doc_count"], 3);
@@ -161,7 +161,7 @@ async fn sorting_aggregating_and_highlighting_across_indexes() {
         .search("shop-*", json!({ "size": 0, "aggs": { "brands": { "terms": { "field": "brand" } } } }))
         .await
         .unwrap()
-        .to_json("shop-*");
+        .to_json();
     let buckets = everything["aggregations"]["brands"]["buckets"].as_array().unwrap();
     assert_eq!(buckets.iter().find(|b| b["key"] == "Apollo").unwrap()["doc_count"], 3);
 
@@ -172,7 +172,7 @@ async fn sorting_aggregating_and_highlighting_across_indexes() {
         )
         .await
         .unwrap()
-        .to_json("shop-*");
+        .to_json();
     let fragments: Vec<&str> = marked["hits"]["hits"]
         .as_array()
         .unwrap()

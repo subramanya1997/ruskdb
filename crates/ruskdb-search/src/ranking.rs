@@ -1,0 +1,561 @@
+//! What hits are ranked by: a `sort` section resolved against the mapping
+//! of an index, and the values it gives documents.
+
+use std::cmp::Ordering;
+use std::net::Ipv6Addr;
+
+use ruskdb_common::{Error, FieldType, Kind, Problem, Result, java_text};
+use ruskdb_dates::DateFormat;
+use ruskdb_split::{DocMapper, Scalar, ip_text, parse_ip};
+use serde_json::Value;
+
+use crate::request::{Missing, Mode, NumericType, SortKey};
+use crate::response::single;
+
+/// What a hit is ranked by, for one key. Numbers of documents without a
+/// value are the extreme ones that put them where they belong, as in
+/// Elasticsearch.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum SortValue {
+    Missing,
+    Score(f32),
+    Long(i64),
+    Unsigned(u64),
+    Double(f64),
+    Text(String),
+    Ip(Ipv6Addr),
+}
+
+impl SortValue {
+    /// Ascending order. Values that cannot be compared are equal; whether
+    /// there are any is checked beforehand.
+    fn compare(&self, other: &Self) -> Ordering {
+        use SortValue::{Double, Ip, Long, Score, Text, Unsigned};
+        let number = |value: &Self| match value {
+            Score(n) => f64::from(*n),
+            Long(n) => *n as f64,
+            Unsigned(n) => *n as f64,
+            Double(n) => *n,
+            _ => f64::NAN,
+        };
+        match (self, other) {
+            (Long(a), Long(b)) => a.cmp(b),
+            (Unsigned(a), Unsigned(b)) => a.cmp(b),
+            (Text(a), Text(b)) => a.cmp(b),
+            (Ip(a), Ip(b)) => a.cmp(b),
+            _ => number(self).partial_cmp(&number(other)).unwrap_or(Ordering::Equal),
+        }
+    }
+}
+
+/// How the values of a field are held and compared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Held {
+    /// Whole numbers of up to 32 bits.
+    Int,
+    Long,
+    Unsigned,
+    Boolean,
+    Millis,
+    Nanos,
+    Double,
+    /// Numbers of up to 32 bits, with a fraction.
+    Float,
+    Text,
+    Ip,
+}
+
+impl Held {
+    pub(crate) fn of(kind: Kind) -> Option<Self> {
+        Some(match kind {
+            Kind::Integer | Kind::Short | Kind::Byte => Held::Int,
+            Kind::Float | Kind::HalfFloat => Held::Float,
+            Kind::DateNanos => Held::Nanos,
+            kind => match kind.field_type()? {
+                FieldType::Text => return None,
+                FieldType::Keyword => Held::Text,
+                FieldType::Long => Held::Long,
+                FieldType::UnsignedLong => Held::Unsigned,
+                FieldType::Double => Held::Double,
+                FieldType::Boolean => Held::Boolean,
+                FieldType::Date => Held::Millis,
+                FieldType::Ip => Held::Ip,
+            },
+        })
+    }
+
+    pub(crate) fn is_number(self) -> bool {
+        !matches!(self, Held::Text | Held::Ip)
+    }
+
+    /// The name for it in errors about fields that do not go together.
+    fn sort_type(self) -> &'static str {
+        match self {
+            Held::Int => "INT",
+            Held::Double => "DOUBLE",
+            Held::Float => "FLOAT",
+            Held::Text | Held::Ip => "STRING",
+            _ => "LONG",
+        }
+    }
+
+    /// The greatest or the least value there is.
+    fn extreme(self, greatest: bool) -> SortValue {
+        match (self, greatest) {
+            (Held::Int, true) => SortValue::Long(i32::MAX.into()),
+            (Held::Int, false) => SortValue::Long(i32::MIN.into()),
+            (Held::Unsigned, true) => SortValue::Unsigned(u64::MAX),
+            (Held::Unsigned, false) => SortValue::Unsigned(0),
+            (Held::Double | Held::Float, true) => SortValue::Double(f64::INFINITY),
+            (Held::Double | Held::Float, false) => SortValue::Double(f64::NEG_INFINITY),
+            (Held::Text | Held::Ip, _) => SortValue::Missing,
+            (_, true) => SortValue::Long(i64::MAX),
+            (_, false) => SortValue::Long(i64::MIN),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum By {
+    Score,
+    /// The place of a document in its index.
+    Place,
+    /// The values of a column, held as given.
+    Column(Held),
+    /// The name of the index.
+    Index(String),
+    /// A field this index does not have.
+    Nothing,
+}
+
+/// Where a document without a value goes.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Absent {
+    First,
+    Last,
+    As(SortValue),
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Key {
+    pub field: String,
+    pub by: By,
+    pub descending: bool,
+    pub absent: Absent,
+    /// `None`: the value that comes first in the order asked for.
+    pub mode: Option<Mode>,
+    /// What the values are compared as.
+    pub held: Held,
+    /// How dates are written.
+    pub format: Option<DateFormat>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Ranking {
+    /// None ranks by score, best first.
+    pub keys: Vec<Key>,
+    /// Only what comes after these values is wanted.
+    pub after: Option<Vec<SortValue>>,
+    /// Report scores even though no key needs them.
+    pub track_scores: bool,
+}
+
+fn illegal(reason: impl Into<String>) -> Error {
+    Problem::bad("illegal_argument_exception", reason).into()
+}
+
+fn query_shard(reason: impl Into<String>) -> Error {
+    Problem::bad("query_shard_exception", reason).into()
+}
+
+fn not_a_number(text: &str) -> Error {
+    Problem::bad("number_format_exception", format!("For input string: \"{text}\"")).into()
+}
+
+impl Key {
+    fn new(field: &str, by: By, held: Held, descending: bool) -> Self {
+        Self { field: field.into(), by, descending, absent: Absent::Last, mode: None, held, format: None }
+    }
+
+    /// The best score first.
+    pub(crate) fn score() -> Self {
+        Self::new("_score", By::Score, Held::Float, true)
+    }
+
+    fn resolve(key: &SortKey, mapper: &DocMapper, index: &str) -> Result<Self> {
+        let plain = |by: By, held: Held| Self::new(&key.field, by, held, key.descending);
+        match key.field.as_str() {
+            "_score" => return Ok(plain(By::Score, Held::Float)),
+            "_doc" | "_shard_doc" => return Ok(plain(By::Place, Held::Long)),
+            "_index" => return Ok(plain(By::Index(index.to_string()), Held::Text)),
+            "_id" => {
+                return Err(illegal("Fielddata access on the _id field is disallowed: it has no column"));
+            }
+            _ => {}
+        }
+        let (by, native, kind) = match mapper.mapped(&key.field) {
+            Some(field) => {
+                let held = Held::of(field.kind).filter(|_| field.fast);
+                let held = held.ok_or_else(|| no_column(mapper, index, &key.field))?;
+                (By::Column(held), held, field.kind)
+            }
+            None => match (key.field.as_str(), mapper.system_fields(), &key.unmapped_type) {
+                ("_seq_no" | "_version" | "_primary_term", Some(_), _) => {
+                    (By::Column(Held::Long), Held::Long, Kind::Long)
+                }
+                ("_ignored", Some(_), _) => (By::Column(Held::Text), Held::Text, Kind::Keyword),
+                (_, _, Some(kind)) => {
+                    let named = Kind::parse(kind)
+                        .ok_or_else(|| illegal(format!("No mapper found for type [{kind}]")))?;
+                    // What cannot be sorted by has no order to put it in.
+                    let held = Held::of(named).ok_or_else(|| {
+                        illegal(format!("[unmapped_type] does not support fields of type [{kind}]"))
+                    })?;
+                    (By::Nothing, held, named)
+                }
+                _ => {
+                    return Err(query_shard(format!(
+                        "No mapping found for [{}] in order to sort on",
+                        key.field
+                    )));
+                }
+            },
+        };
+        let is_date = matches!(native, Held::Millis | Held::Nanos);
+        if !native.is_number() {
+            if matches!(key.mode, Some(Mode::Sum | Mode::Avg | Mode::Median)) {
+                return Err(query_shard("we only support AVG, MEDIAN and SUM on number based fields"));
+            }
+            if key.numeric_type.is_some() {
+                return Err(query_shard(format!(
+                    "[numeric_type] option cannot be set on a non-numeric field, got {}",
+                    kind.name()
+                )));
+            }
+        }
+        let held = match key.numeric_type {
+            None => native,
+            Some(NumericType::Long) => Held::Long,
+            Some(NumericType::Double) => Held::Double,
+            Some(NumericType::Date) => Held::Millis,
+            Some(NumericType::DateNanos) => Held::Nanos,
+        };
+        if key.numeric_type.is_some_and(|to| {
+            let to_date = matches!(to, NumericType::Date | NumericType::DateNanos);
+            to_date && !is_date
+        }) {
+            return Err(illegal(format!(
+                "[numeric_type] cannot make dates of the [{}] field [{}]",
+                kind.name(),
+                key.field
+            )));
+        }
+        let format = match &key.format {
+            Some(pattern) if is_date => {
+                Some(DateFormat::parse_pattern(pattern).map_err(|why| illegal(why.to_string()))?)
+            }
+            Some(_) if native.is_number() => {
+                return Err(illegal(format!(
+                    "[format] is supported for dates only, and [{}] is of type [{}]",
+                    key.field,
+                    kind.name()
+                )));
+            }
+            Some(_) => {
+                return Err(illegal(format!(
+                    "Field [{}] of type [{}] does not support custom formats",
+                    key.field,
+                    kind.name()
+                )));
+            }
+            None => None,
+        };
+        let absent = match &key.missing {
+            Missing::Last => Absent::Last,
+            Missing::First => Absent::First,
+            Missing::Value(value) => Absent::As(stand_in(value, held)?),
+        };
+        Ok(Self { absent, mode: key.mode, format, ..plain(by, held) })
+    }
+
+    /// What documents are grouped by, one of each group being shown.
+    pub(crate) fn of_groups(field: &str, mapper: &DocMapper) -> Result<Self> {
+        let Some(mapped) = mapper.mapped(field) else {
+            return Err(illegal(format!("no mapping found for `{field}` in order to collapse on")));
+        };
+        let held = Held::of(mapped.kind).filter(|held| {
+            !matches!(held, Held::Boolean | Held::Millis | Held::Nanos | Held::Ip) && mapped.kind != Kind::Text
+        });
+        match held {
+            None => Err(illegal(format!(
+                "collapse is not supported for the field [{field}] of the type [{}]",
+                mapped.kind.name()
+            ))),
+            Some(_) if !mapped.fast => {
+                Err(illegal(format!("cannot collapse on field `{field}` without `doc_values`")))
+            }
+            Some(held) => Ok(Self::new(field, By::Column(held), held, true)),
+        }
+    }
+
+    /// The value of documents that have none.
+    pub(crate) fn absent_value(&self) -> SortValue {
+        match &self.absent {
+            Absent::As(value) => value.clone(),
+            absent => self.held.extreme((*absent == Absent::Last) != self.descending),
+        }
+    }
+
+    /// Orders so that the best hit comes first.
+    pub(crate) fn compare(&self, a: &SortValue, b: &SortValue) -> Ordering {
+        let first = self.absent == Absent::First;
+        match (a == &SortValue::Missing, b == &SortValue::Missing) {
+            (true, true) => Ordering::Equal,
+            (true, false) if first => Ordering::Less,
+            (true, false) => Ordering::Greater,
+            (false, true) if first => Ordering::Greater,
+            (false, true) => Ordering::Less,
+            (false, false) if self.descending => b.compare(a),
+            (false, false) => a.compare(b),
+        }
+    }
+
+    /// A value given in `search_after`.
+    fn after(&self, value: &Value, at: usize, mapper: &DocMapper) -> Result<SortValue> {
+        let failed = || illegal(format!("Failed to parse search_after value for field [{}].", self.field));
+        if value.is_null() {
+            return match (self.held.is_number(), self.format.is_some()) {
+                (false, _) => Ok(SortValue::Missing),
+                // Where dates are written out, one that is missing is null.
+                (true, true) => Ok(self.absent_value()),
+                (true, false) => Err(illegal(format!(
+                    "[search_after] value at position {at} cannot be null for sort field [{}] of type [{}].",
+                    self.field,
+                    self.held.sort_type()
+                ))),
+            };
+        }
+        let text = java_text(value);
+        Ok(match self.held {
+            _ if self.by == By::Score => SortValue::Score(text.parse().map_err(|_| failed())?),
+            Held::Text => SortValue::Text(text),
+            Held::Ip => SortValue::Ip(parse_ip(&text).ok_or_else(failed)?),
+            Held::Double | Held::Float => SortValue::Double(text.parse().map_err(|_| failed())?),
+            Held::Unsigned => SortValue::Unsigned(text.parse().map_err(|_| failed())?),
+            Held::Boolean if text == "true" => SortValue::Long(1),
+            Held::Boolean if text == "false" => SortValue::Long(0),
+            Held::Millis | Held::Nanos if value.is_string() => {
+                // In the format it was written in, which is the field's own
+                // unless the sort has one.
+                let nanos = match (&self.format, mapper.mapped(&self.field)) {
+                    (Some(format), _) => {
+                        format.parse(&text, None).ok().and_then(|nanos| i64::try_from(nanos).ok())
+                    }
+                    (None, Some(field)) => match field.wanted(value) {
+                        Ok(Some(Scalar::Date(nanos))) => Some(nanos),
+                        _ => None,
+                    },
+                    (None, None) => None,
+                };
+                let nanos = nanos.ok_or_else(|| {
+                    Error::from(Problem::bad(
+                        "parse_exception",
+                        format!("failed to parse date field [{text}] of [search_after]"),
+                    ))
+                })?;
+                SortValue::Long(if self.held == Held::Millis { nanos.div_euclid(1_000_000) } else { nanos })
+            }
+            _ => SortValue::Long(match (text.parse::<i64>(), text.parse::<f64>()) {
+                (Ok(n), _) => n,
+                (_, Ok(n)) if n.is_finite() => n as i64,
+                _ => return Err(failed()),
+            }),
+        })
+    }
+
+    /// A value the way Elasticsearch shows it.
+    pub(crate) fn show(&self, value: &SortValue) -> Value {
+        match value {
+            SortValue::Missing => Value::Null,
+            SortValue::Score(score) => single(*score),
+            SortValue::Long(n) => match &self.format {
+                Some(_) if *value == self.held.extreme(true) || *value == self.held.extreme(false) => Value::Null,
+                Some(format) => {
+                    let nanos = i128::from(*n) * if self.held == Held::Nanos { 1 } else { 1_000_000 };
+                    format.format(nanos, None).map_or(Value::Null, Value::from)
+                }
+                None => (*n).into(),
+            },
+            SortValue::Unsigned(n) => (*n).into(),
+            SortValue::Double(n) if n.is_infinite() => {
+                if *n > 0.0 { "Infinity".into() } else { "-Infinity".into() }
+            }
+            SortValue::Double(n) if self.held == Held::Float => single(*n as f32),
+            SortValue::Double(n) => (*n).into(),
+            SortValue::Text(text) => text.clone().into(),
+            SortValue::Ip(ip) => ip_text(*ip).into(),
+        }
+    }
+}
+
+/// The `missing` value of a sort, which for numbers has to be one.
+fn stand_in(value: &Value, held: Held) -> Result<SortValue> {
+    let text = java_text(value);
+    let number = |text: &str| text.trim().parse::<f64>().map_err(|_| not_a_number(text));
+    Ok(match held {
+        Held::Text => SortValue::Text(text),
+        Held::Ip => SortValue::Ip(
+            parse_ip(&text).ok_or_else(|| illegal(format!("'{text}' is not an IP string literal.")))?,
+        ),
+        Held::Double | Held::Float => SortValue::Double(number(&text)?),
+        Held::Unsigned => match text.trim().parse() {
+            Ok(n) => SortValue::Unsigned(n),
+            Err(_) => SortValue::Unsigned(number(&text)? as u64),
+        },
+        _ => match text.trim().parse() {
+            Ok(n) => SortValue::Long(n),
+            Err(_) => SortValue::Long(number(&text)? as i64),
+        },
+    })
+}
+
+impl Ranking {
+    pub(crate) fn resolve(
+        keys: &[SortKey],
+        after: Option<&[Value]>,
+        track_scores: bool,
+        mapper: &DocMapper,
+        index: &str,
+    ) -> Result<Self> {
+        let keys: Vec<Key> =
+            keys.iter().map(|key| Key::resolve(key, mapper, index)).collect::<Result<_>>()?;
+        let after = match after {
+            None => None,
+            Some(_) if keys.is_empty() => return Err(illegal("Sort must contain at least one field.")),
+            Some(values) if values.len() != keys.len() => {
+                return Err(illegal(format!(
+                    "search_after has {} value(s) but sort has {}.",
+                    values.len(),
+                    keys.len()
+                )));
+            }
+            Some(values) => {
+                let read = keys.iter().zip(values).enumerate();
+                Some(read.map(|(at, (key, value))| key.after(value, at, mapper)).collect::<Result<_>>()?)
+            }
+        };
+        Ok(Self { keys, after, track_scores })
+    }
+
+    /// Whether hits carry a score.
+    pub(crate) fn scores(&self) -> bool {
+        self.keys.is_empty() || self.track_scores || self.keys.iter().any(|key| key.by == By::Score)
+    }
+
+    /// Orders two hits, each given by its sort values and score, so that the
+    /// best comes first.
+    pub(crate) fn compare(&self, a: (&[SortValue], f32), b: (&[SortValue], f32)) -> Ordering {
+        if self.keys.is_empty() {
+            return b.1.total_cmp(&a.1);
+        }
+        let mut each = self.keys.iter().zip(a.0.iter().zip(b.0)).map(|(key, (a, b))| key.compare(a, b));
+        each.find(|ordering| ordering.is_ne()).unwrap_or(Ordering::Equal)
+    }
+
+    /// Checks that the hits of two indexes can be ranked together.
+    pub(crate) fn goes_with(&self, other: &Self) -> Result<(), Problem> {
+        for (a, b) in self.keys.iter().zip(&other.keys) {
+            let (one, two) = (a.held.sort_type(), b.held.sort_type());
+            let reason = if (a.held == Held::Unsigned) != (b.held == Held::Unsigned) {
+                "Can't do sort across indices, as a field has [unsigned_long] type in one index, and different \
+                 type in another index!"
+                    .to_string()
+            } else if a.held.is_number() != b.held.is_number() || (a.held == Held::Ip) != (b.held == Held::Ip) {
+                format!(
+                    "Can't sort on field [{}]; the field has incompatible sort types: [{one}] and [{two}] across \
+                     shards!",
+                    a.field
+                )
+            } else {
+                continue;
+            };
+            return Err(Problem::bad("illegal_argument_exception", reason));
+        }
+        Ok(())
+    }
+
+    /// Which keys show whole numbers with a fraction, because some of the
+    /// indexes hold others.
+    pub(crate) fn widen(rankings: &[&Ranking]) -> Vec<bool> {
+        let keys = rankings.first().map_or(0, |ranking| ranking.keys.len());
+        let is_double = |held: Held| matches!(held, Held::Double | Held::Float);
+        (0..keys)
+            .map(|at| {
+                let doubles = rankings.iter().filter(|ranking| is_double(ranking.keys[at].held)).count();
+                doubles > 0 && doubles < rankings.len()
+            })
+            .collect()
+    }
+}
+
+/// The error for a field whose values cannot be read document by document.
+pub(crate) fn no_column(mapper: &DocMapper, index: &str, name: &str) -> Error {
+    let kind = mapper.mapped(name).map_or("keyword", |field| field.kind.name());
+    illegal(match mapper.field(name) {
+        Some((_, FieldType::Text)) => format!(
+            "Fielddata is disabled on [{name}] in [{index}]. Text fields cannot be sorted or aggregated on; use a \
+             keyword field instead."
+        ),
+        _ => format!(
+            "Can't load fielddata on [{name}] because fielddata is unsupported on fields of type [{kind}]. Use doc \
+             values instead."
+        ),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(held: Held, descending: bool, absent: Absent) -> Key {
+        Key { absent, ..Key::new("f", By::Column(held), held, descending) }
+    }
+
+    #[test]
+    fn missing_values_go_where_they_are_told() {
+        for held in [Held::Int, Held::Long, Held::Unsigned, Held::Double, Held::Text, Held::Ip] {
+            let present = match held {
+                Held::Text => SortValue::Text("x".into()),
+                Held::Ip => SortValue::Ip(Ipv6Addr::LOCALHOST),
+                Held::Double => SortValue::Double(5.0),
+                Held::Unsigned => SortValue::Unsigned(5),
+                _ => SortValue::Long(5),
+            };
+            for descending in [false, true] {
+                for (absent, wanted) in [(Absent::Last, Ordering::Less), (Absent::First, Ordering::Greater)] {
+                    let key = key(held, descending, absent);
+                    let missing = key.absent_value();
+                    assert_eq!(key.compare(&present, &missing), wanted, "{key:?}");
+                    assert_eq!(key.compare(&missing, &present), wanted.reverse(), "{key:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn values_are_shown_as_their_type() {
+        let show = |held, value| key(held, false, Absent::Last).show(&value).to_string();
+        assert_eq!(show(Held::Float, SortValue::Double(1.1f32.into())), "1.1");
+        assert_eq!(show(Held::Double, SortValue::Double(f64::INFINITY)), "\"Infinity\"");
+        assert_eq!(show(Held::Int, key(Held::Int, false, Absent::Last).absent_value()), "2147483647");
+        assert_eq!(show(Held::Text, SortValue::Missing), "null");
+        assert_eq!(show(Held::Double, SortValue::Long(3)), "3");
+    }
+
+    #[test]
+    fn numbers_of_different_types_compare() {
+        let key = key(Held::Long, false, Absent::Last);
+        assert_eq!(key.compare(&SortValue::Long(3), &SortValue::Double(3.5)), Ordering::Less);
+        assert_eq!(key.compare(&SortValue::Double(3.5), &SortValue::Long(4)), Ordering::Less);
+    }
+}
