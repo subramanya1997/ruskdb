@@ -141,7 +141,7 @@ impl<'a> Compiler<'a> {
                 match self.variable(name) {
                     Some(variable) => Ok((Place::Global(variable.global), variable.ty)),
                     None if self.class_named(target).is_some() => {
-                        let ty = Ty::named(name, 0).unwrap_or(ty::DEF);
+                        let ty = self.ty_named(name, 0).unwrap_or(ty::DEF);
                         invalid(
                             pos,
                             format!("invalid assignment: cannot write a value to a static type [{ty}]"),

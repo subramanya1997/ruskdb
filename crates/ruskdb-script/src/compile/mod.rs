@@ -7,7 +7,7 @@ use crate::ast::{self, Expr, ExprKind, Source};
 use crate::context::{Context, Global, Variable};
 use crate::error::{CompileError, Compiled, NOWHERE, compile_error};
 use crate::ir::{Function, Node, Op, Program, Uses};
-use crate::types::{ILLEGAL_ARGUMENT, Ty, ty};
+use crate::types::{self, ILLEGAL_ARGUMENT, Ty, ty};
 
 mod assign;
 mod block;
@@ -127,11 +127,23 @@ fn reads_params_by_name(source: &Source) -> bool {
     !bare
 }
 
+/// The type of a name. `Metadata` is another class in every context.
+fn ty_named(context: Context, name: &str, dims: u8) -> Option<Ty> {
+    let named = Ty::named(name, dims)?;
+    match named.base {
+        types::Base::Class(types::METADATA) => {
+            context.metadata().map(|class| Ty { base: types::Base::Class(class), dims })
+        }
+        _ => Some(named),
+    }
+}
+
 impl<'a> Compiler<'a> {
     fn declare_functions(&mut self) -> Compiled<()> {
         for function in &self.source.functions {
             let key = (function.name.as_str(), function.params.len());
-            let known = |name: &ast::TypeName, role: &str| match Ty::named(&name.name, name.dims) {
+            let known = |name: &ast::TypeName, role: &str| match ty_named(self.context, &name.name, name.dims)
+            {
                 Some(ty) => Ok(ty),
                 None => {
                     let message = format!(
@@ -224,8 +236,12 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    fn ty_named(&self, name: &str, dims: u8) -> Option<Ty> {
+        ty_named(self.context, name, dims)
+    }
+
     fn class_named(&self, expr: &Expr) -> Option<Ty> {
-        Ty::named(&self.path(expr)?, 0).filter(|ty| ty.class().is_some())
+        self.ty_named(&self.path(expr)?, 0).filter(|ty| ty.class().is_some())
     }
 
     /// The path if it is neither a class nor something in one.
@@ -238,7 +254,7 @@ impl<'a> Compiler<'a> {
     }
 
     fn type_named(&self, name: &ast::TypeName, pos: u32) -> Compiled<Ty> {
-        match Ty::named(&name.name, name.dims) {
+        match self.ty_named(&name.name, name.dims) {
             Some(ty) => Ok(ty),
             None => compile_error(ILLEGAL_ARGUMENT, pos, format!("Not a type [{}].", name.name)),
         }
