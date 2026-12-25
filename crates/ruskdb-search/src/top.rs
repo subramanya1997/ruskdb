@@ -184,7 +184,7 @@ fn one_number(ranking: &Ranking) -> Option<(&Key, Held)> {
     let [key] = ranking.keys.as_slice() else { return None };
     let native = match &key.by {
         By::Column(native) => *native,
-        By::Distance(_) => key.held,
+        By::Distance(asked) if asked.computed.is_none() => key.held,
         _ => return None,
     };
     let simple = native.is_number()
@@ -792,6 +792,7 @@ impl Lane {
         match &self.source {
             Source::Script(run) => run.lock().rest(),
             Source::Computed(reader) => reader.lock().rest(),
+            Source::Distance(distances) => distances.rest(),
             _ => {}
         }
     }

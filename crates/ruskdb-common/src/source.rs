@@ -171,6 +171,8 @@ pub struct SourceFilter {
     /// Whether to leave out vectors that are not named; if nothing is said it
     /// depends on the index.
     pub exclude_vectors: Option<bool>,
+    /// Paths of fields that are kept whatever the others say.
+    pub always: Vec<String>,
 }
 
 impl SourceFilter {
@@ -244,7 +246,7 @@ impl SourceFilter {
             }
             out.push_str(&serde_json::to_string(key).map_err(Error::internal)?);
             out.push(':');
-            let any = match kept == Kept::Wanted && !reaches_into(&self.excludes, &path) {
+            let any = match kept == Kept::Wanted && self.keeps_whole(&path) {
                 true => {
                     out.push_str(value.get());
                     true
@@ -321,7 +323,31 @@ impl SourceFilter {
         Value::Object(self.object(object, ""))
     }
 
+    /// Whether nothing of the field at `path` is left out.
+    pub fn keeps_whole(&self, path: &str) -> bool {
+        self.is_always_kept(path) || self.wants(path) == Kept::Wanted && !reaches_into(&self.excludes, path)
+    }
+
+    fn is_always_kept(&self, path: &str) -> bool {
+        self.always.iter().any(|always| always == path)
+    }
+
+    /// Whether the field at `path` is left out with all that is in it.
+    pub fn drops(&self, path: &str) -> bool {
+        self.keeps(path) == Kept::Not
+    }
+
     fn keeps(&self, path: &str) -> Kept {
+        if self.is_always_kept(path) {
+            return Kept::Wanted;
+        }
+        match self.wants(path) {
+            Kept::Not if reaches_into(&self.always, path) => Kept::Perhaps,
+            kept => kept,
+        }
+    }
+
+    fn wants(&self, path: &str) -> Kept {
         // Named itself, or inside something named.
         let names = |pattern: &String| {
             glob(pattern, path)

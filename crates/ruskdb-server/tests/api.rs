@@ -324,6 +324,30 @@ async fn repeated_searches_are_answered_from_the_result_cache_until_the_index_ch
         assert_eq!(headers["x-ruskdb-cache"], second, "{path} {body}");
     }
 
+    // Nor is what depends on a document of another index.
+    let vectors = json!({ "mappings": { "properties": { "v": { "type": "dense_vector", "dims": 2 } } } });
+    api.put("/vectors", vectors.clone()).await;
+    api.put("/asked", vectors).await;
+    for (id, v) in [("1", [0, 1]), ("2", [1, 0])] {
+        api.put(&format!("/vectors/_doc/{id}"), json!({ "v": v })).await;
+    }
+    let lookup = json!({ "lookup": { "index": "asked", "id": "it", "path": "v" } });
+    let knn = json!({ "field": "v", "k": 1, "query_vector_builder": lookup });
+    let again = json!({ "window_size": 1, "query": { "rescore_query": { "match_all": {} } } });
+    let rescorer = json!({ "retriever": { "knn": knn }, "rescore": again });
+    for body in [
+        json!({ "knn": knn }),
+        json!({ "query": { "bool": { "must": [{ "knn": knn }] } } }),
+        json!({ "retriever": { "knn": knn } }),
+        json!({ "retriever": { "rescorer": rescorer } }),
+    ] {
+        for (v, expected) in [([0, 1], "1"), ([1, 0], "2")] {
+            api.put("/asked/_doc/it", json!({ "v": v })).await;
+            let (_, found, _) = api.call(Method::POST, "/vectors/_search", &body.to_string()).await;
+            assert_eq!(found["hits"]["hits"][0]["_id"], expected, "{body}");
+        }
+    }
+
     // Whatever the URL says makes it another request.
     for options in [
         "size=1",

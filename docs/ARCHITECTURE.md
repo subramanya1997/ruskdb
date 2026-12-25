@@ -455,6 +455,12 @@ are therefore held in memory while they are small, together up to 8 MB, and
 only larger ones go to the scratch directory, without being synced: a disk
 that is busy or slow to sync does not hold up small batches.
 
+Hits that are equally good come in the order in which their documents are
+kept, which is that of the request, for documents that updates wrote as for
+others. With several indexing threads this holds for its first 128
+documents. Those after them are written in groups, each in order, and the
+groups follow each other in the order in which they arrived at a thread.
+
 The write-ahead log (milestone 6) changes more than ack latency. Following
 turbopuffer and Elasticsearch serverless, queries will read the unindexed
 log tail directly, so freshness no longer depends on how often splits are
@@ -838,7 +844,10 @@ document by document.
   after the other: queries judge them last, sorting and `fields` read them as
   if they were columns, and for aggregations a column is made in memory of the
   documents that matched. Queries, sorting and aggregations see no difference
-  but the time it takes: there is no index to skip documents by.
+  but the time it takes: there is no index to skip documents by. Points are
+  rounded as a column would, and only `fields` shows them as the script has
+  them. What aggregations find in a split is not kept for later requests when
+  runtime fields are involved.
 - **Fields with a script** (`ruskdb-split/src/scripted.rs`) are calculated when
   a document is indexed, right after its other fields are known, and stored
   like any other. A script may read a field that another one makes; then that
@@ -921,6 +930,13 @@ An index without vectors has no such file, and nothing looks for one.
   (`index.mapping.exclude_source_vectors`). They are kept as they were
   written, so nothing is lost to rounding when a document is updated or
   copied. `fields` and `docvalue_fields` read the file of vectors.
+  A mapping whose `_source` is to be kept without its vectors (`includes`,
+  `excludes`) saves the space, and loses none: they are read from the file of
+  vectors and put back into the source when a document is updated or copied,
+  or when they are asked for. The index has a `sparse_vector` by token and not
+  by document, so that one is held apart from the source, with the weights as
+  the index has them. With `exclude_source_vectors: false` a mapping means
+  what it says, and what it leaves out is gone with the next update.
 - **Scripts** read the same file, a window of documents at a time, and compare
   vectors with functions of their own (`cosineSimilarity`, `dotProduct`,
   `l1norm`, `l2norm`, `hamming`).

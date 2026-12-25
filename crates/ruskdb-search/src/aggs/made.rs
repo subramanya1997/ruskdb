@@ -208,8 +208,9 @@ fn record(writer: &mut ColumnarWriter, doc: DocId, value: &Scalar, making: &Maki
             writer.record_datetime(doc, NAME, DateTime::from_timestamp_nanos(count));
         }
         Scalar::Ip(address) => writer.record_ip_addr(doc, NAME, *address),
+        Scalar::Point(point) => writer.record_numerical(doc, NAME, point.held()),
         // Nothing that is made is any of these.
-        Scalar::Binary(_) | Scalar::Point(_) | Scalar::Range(_) => {}
+        Scalar::Binary(_) | Scalar::Range(_) => {}
     }
 }
 

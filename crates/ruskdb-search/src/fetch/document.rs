@@ -25,6 +25,11 @@ impl<'a> Held<'a> {
         Self { source: read(source), apart: read(apart), made: HashMap::new() }
     }
 
+    /// What is held apart under this name.
+    pub fn apart(&self, name: &str) -> Vec<&Value> {
+        self.apart.values(name)
+    }
+
     /// With the values of some fields by their names.
     pub fn with(self, made: HashMap<String, Vec<Value>>) -> Self {
         Self { made, ..self }

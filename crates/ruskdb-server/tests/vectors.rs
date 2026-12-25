@@ -12,6 +12,8 @@ use tower::ServiceExt;
 
 #[path = "vectors/features.rs"]
 mod features;
+#[path = "vectors/left_out.rs"]
+mod left_out;
 #[path = "vectors/retrievers.rs"]
 mod retrievers;
 
