@@ -44,7 +44,8 @@ impl SearchService {
         moment: Moment<'_>,
     ) -> Result<SearchResponse> {
         let aggs = request.aggs.as_ref().map(aggs::Request::parse).transpose()?.map(Arc::new);
-        self.search_with(parts, request, aggs.as_ref(), moment).await
+        let most_buckets = self.most_buckets(aggs.as_ref()).await?;
+        self.search_with(parts, request, aggs.as_ref(), Moment { most_buckets, ..moment }).await
     }
 
     /// The same with the aggregations of the request.
@@ -311,9 +312,10 @@ impl SearchService {
                 gathered.iter().filter_map(|found| found.aggs.clone()).collect();
             let merged = aggs.merge(contributed).map_err(failures::in_reduction)?;
             let comparison = self.compare(parts, request, aggs.lookups(&merged)?, moment).await?;
+            let most_buckets = moment.most_buckets;
             let mut answers = match aggs.has_scripts {
-                true => self.finish_with_scripts(aggs, merged, bound, comparison).await,
-                false => aggs.finish(merged, &bound, &comparison, &Occasion::default()),
+                true => self.finish_with_scripts(aggs, merged, bound, comparison, most_buckets).await,
+                false => aggs.finish(merged, &bound, &comparison, &Occasion::default(), most_buckets),
             }
             .map_err(failures::in_reduction)?;
             self.fetch_for(&mut answers, &gathered).await?;
@@ -335,12 +337,13 @@ impl SearchService {
         parts: Vec<aggs::Partial>,
         bound: Vec<Arc<aggs::Bound>>,
         comparison: aggs::Comparison,
+        most_buckets: usize,
     ) -> Result<aggs::Answers> {
         let mishap = Mishap::with_deadline(Some(aggs::deadline()));
         let _work = Abandoned(mishap.clone());
         let scripts = self.scripts_if(aggs.calls_scripts).await?;
         let (aggs, occasion) = (aggs.clone(), Occasion { scripts, mishap, ..Occasion::default() });
-        self.compute(move || aggs.finish(parts, &bound, &comparison, &occasion)).await?
+        self.compute(move || aggs.finish(parts, &bound, &comparison, &occasion, most_buckets)).await?
     }
 
     /// Loads the hits of the final page only, each with the mapping of its

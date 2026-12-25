@@ -304,8 +304,9 @@ async fn hits_tell_how_they_came_about() {
     assert_eq!(hits(&answer).len(), 10);
     for hit in hits(&answer) {
         let n: usize = hit["_id"].as_str().unwrap().parse().unwrap();
-        let mut names = Vec::from_iter((n < 4).then_some("small"));
-        names.extend(["word", "x"].into_iter().take(if n > 0 { 2 } else { 1 }));
+        // As a hash table of Java has them.
+        let names = [("small", n < 4), ("x", n > 0), ("word", true)];
+        let names: Vec<&str> = names.into_iter().filter(|(_, fits)| *fits).map(|(name, _)| name).collect();
         assert_eq!(hit["matched_queries"], json!(names), "{n}");
         let (score, told) = (hit["_score"].as_f64().unwrap(), hit["_explanation"]["value"].as_f64().unwrap());
         assert!((score - told).abs() < 1e-5, "{n}: {score} {told}");

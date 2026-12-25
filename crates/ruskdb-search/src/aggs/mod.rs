@@ -32,6 +32,7 @@ use ruskdb_common::Result;
 use serde_json::Value;
 
 pub(crate) use answer::{Answers, Style};
+pub use block::MAX_BUCKETS;
 pub(crate) use block::check_buckets;
 pub(crate) use collect::{Bound, Collected, Place};
 pub(crate) use compare::{Comparison, Lookup};
@@ -78,6 +79,8 @@ pub(crate) struct Request {
     pub calls_scripts: bool,
     /// Whether the cluster may restrict which scripts these are.
     pub has_scripted_metrics: bool,
+    /// Whether the answer may have more buckets than were asked for.
+    pub has_buckets: bool,
     /// Whether each document counts once, whatever it stands for.
     counts_once: bool,
 }
@@ -91,7 +94,7 @@ impl Request {
         let (mut count, mut has_hits) = (0, false);
         let (mut needs_all_splits, mut wants_sketches) = (false, false);
         let (mut has_scripts, mut calls_scripts) = (false, false);
-        let mut has_scripted_metrics = false;
+        let (mut has_scripted_metrics, mut has_buckets) = (false, false);
         level.each(&mut |agg| {
             count = count.max(agg.number + 1);
             has_hits |= agg.what.section().is_some();
@@ -99,6 +102,7 @@ impl Request {
             needs_all_splits |= agg.what.needs_all_splits();
             wants_sketches |= agg.subs.pipelines.iter().any(|sub| sub.kind == "cumulative_cardinality");
             has_scripted_metrics |= agg.what.is_scripted_metric();
+            has_buckets |= agg.what.has_buckets();
             let of_pipelines = agg.subs.pipelines.iter().filter_map(|sub| sub.what.script());
             for script in of_pipelines.map(Scripted::asked).chain(agg.what.scripts()) {
                 has_scripts = true;
@@ -115,6 +119,7 @@ impl Request {
             has_scripts,
             calls_scripts,
             has_scripted_metrics,
+            has_buckets,
             counts_once: false,
         }
     }
@@ -163,14 +168,16 @@ impl Request {
         }
     }
 
-    /// The answers. `bound` are all indexes that were searched, and
-    /// `comparison` is what [`lookups`](Self::lookups) found.
+    /// The answers, with at most so many buckets. `bound` are all indexes
+    /// that were searched, and `comparison` is what
+    /// [`lookups`](Self::lookups) found.
     pub fn finish(
         &self,
         parts: Vec<Partial>,
         bound: &[Arc<Bound>],
         comparison: &Comparison,
         occasion: &Occasion,
+        most_buckets: usize,
     ) -> Result<Answers> {
         // Words, addresses and numbers cannot be told in one answer.
         let mut mixed = None;
@@ -207,7 +214,7 @@ impl Request {
             mapped.next().or(known.clone().next()).cloned().unwrap_or_default()
         };
         let shapes: Vec<Shape> = (0..self.count).map(shape).collect();
-        self.level.finish(parts, &Finishing::new(&shapes, comparison, occasion))
+        self.level.finish(parts, &Finishing::new(&shapes, comparison, occasion, most_buckets))
     }
 
     /// What to show of documents, by number of the aggregation that returns

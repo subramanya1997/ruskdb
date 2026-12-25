@@ -18,6 +18,7 @@ fn config(name: &str) -> IndexConfig {
         "day": { "type": "date" },
         "short": { "type": "date", "format": "yyyy-MM-dd" },
         "exact": { "type": "date_nanos" },
+        "narrow": { "type": "date", "format": "date_hour_minute_second_millis" },
         "ip": { "type": "ip" },
         "note": { "type": "text" },
     });
@@ -164,6 +165,17 @@ async fn moments_are_milliseconds_and_written_like_their_field() {
     let Error::Problem(problem) = error else { panic!("{error:?}") };
     let reason = &problem.cause.as_ref().unwrap_or(&problem).reason;
     assert!(reason.ends_with("of type [date] is not supported for aggregation [boxplot]"), "{reason}");
+
+    // Two of these add up to a year that the format cannot write.
+    let late = json!({ "day": docs[0]["day"], "short": "9000-01-01", "narrow": "9000-01-01T00:00:00.000" });
+    cluster.ingest_docs("days", &[late.clone(), late]).await.unwrap();
+    let stats = |field: &str| json!({ "aggs": { "a": { "stats": { "field": field } } } });
+    let answers = cluster.search("days", stats("short")).await.unwrap().aggregations.unwrap();
+    assert!(answers["a"]["sum_as_string"].as_str().unwrap().starts_with("+16"), "{answers}");
+    let error = format!("{:?}", cluster.search("days", stats("narrow")).await.unwrap_err());
+    let reason = "Cannot format stat [sum] with format [DocValueFormat.DateTime(format[date_hour_minute_second_millis] \
+                  locale[en], Z, MILLISECONDS)]";
+    assert!(error.contains(reason), "{error}");
 }
 
 /// Numbers may differ in what adding in another order loses.

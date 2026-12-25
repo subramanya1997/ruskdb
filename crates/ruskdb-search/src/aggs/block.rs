@@ -13,8 +13,9 @@ use super::partial::Partial;
 /// Documents handed on at once. Their values fit in the first level cache.
 pub(crate) const BLOCK: usize = 1024;
 
-/// Buckets one request may return, Elasticsearch's `search.max_buckets`.
-pub(crate) const MAX_BUCKETS: usize = 65_536;
+/// Buckets one request may return, unless `search.max_buckets` says less.
+/// This is also what splits may tell of at once.
+pub const MAX_BUCKETS: usize = 65_536;
 
 /// Memory the collectors of one request may hold at a time.
 const MAX_BYTES: u64 = 500 << 20;
@@ -417,11 +418,16 @@ impl Later {
 
 /// The error for an answer with more buckets than anyone may ask for.
 pub(crate) fn check_buckets(count: usize) -> Result<()> {
-    if count <= MAX_BUCKETS {
+    check_buckets_of(count, MAX_BUCKETS)
+}
+
+pub(crate) fn check_buckets_of(count: usize, most: usize) -> Result<()> {
+    if count <= most {
         return Ok(());
     }
     let reason = format!(
-        "Trying to create too many buckets. Must be less than or equal to: [{MAX_BUCKETS}] but was [{count}]."
+        "Trying to create too many buckets. Must be less than or equal to: [{most}] but was [{count}]. This limit \
+         can be set by changing the [search.max_buckets] cluster level setting."
     );
-    Err(Problem::bad("too_many_buckets_exception", reason).with("max_buckets", MAX_BUCKETS).into())
+    Err(Problem::bad("too_many_buckets_exception", reason).with("max_buckets", most).into())
 }

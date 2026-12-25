@@ -965,6 +965,38 @@ async fn settings_of_the_cluster_reach_other_nodes() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn answers_have_as_many_buckets_as_the_cluster_allows() {
+    let dir = tempfile::tempdir().unwrap();
+    let bucket = dir.path().to_str().unwrap();
+    let (a, b) = (node_on(bucket, |_| {}), node_on(bucket, |_| {}));
+    let mapping = json!({ "properties": { "w": { "type": "keyword" }, "n": { "type": "long" } } });
+    a.ok("PUT", "/words", json!({ "mappings": mapping })).await;
+    for n in 0..4 {
+        a.ok("PUT", &format!("/words/_doc/{n}?refresh"), json!({ "w": format!("w{n}"), "n": n / 2 })).await;
+    }
+    let most = async |most: Value| {
+        a.ok("PUT", "/_cluster/settings", json!({ "persistent": { "search.max_buckets": most } })).await;
+    };
+    // Four words, and one number in each of them.
+    let words = json!({ "terms": { "field": "w" }, "aggs": { "n": { "terms": { "field": "n" } } } });
+    let search = json!({ "size": 0, "aggs": { "words": words, "all": { "max": { "field": "n" } } } });
+    for (limit, fits) in [(json!(7), false), (json!(8), true), (json!(0), false), (json!(null), true)] {
+        most(limit.clone()).await;
+        let (status, answer) = b.call("POST", "/words/_search?request_cache=false", search.clone()).await;
+        assert_eq!(status < 300, fits, "{limit}: {answer}");
+        if !fits {
+            let cause = &answer["error"]["caused_by"];
+            assert_eq!(
+                (&cause["type"], &cause["max_buckets"]),
+                (&json!("too_many_buckets_exception"), &limit)
+            );
+        }
+    }
+    most(json!(0)).await;
+    b.ok("POST", "/words/_search", json!({ "aggs": { "all": { "max": { "field": "n" } } } })).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_state_shows_only_what_was_asked_for() {
     let api = Api::new();
     api.ok("PUT", "/a", json!({ "aliases": { "x": {} }, "settings": { "index.blocks.read_only": true } }))
