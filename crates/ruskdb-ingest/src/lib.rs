@@ -19,7 +19,7 @@ use std::time::Duration;
 use parking_lot::Mutex;
 use ruskdb_common::{Error, Mapping, Problem, Result};
 use ruskdb_metastore::{Access, Manifest, Metastore, SplitMeta};
-use ruskdb_split::{Built, DocMapper, NewFields, SplitCache};
+use ruskdb_split::{Built, DocMapper, NewFields, Objects, SplitCache};
 use ruskdb_storage::Storage;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -276,12 +276,13 @@ impl PreparedBatch {
                 None => batch.prepare(&id, input),
             };
             let (outcome, error) = match prepared {
-                Ok((write, doc, missing)) => {
+                Ok(Prepared { write, doc, objects, missing }) => {
                     if !missing.is_empty() && (found.add_missing(&missing) || !refused.is_empty()) {
                         batch.missing.push((number, missing));
                     }
                     batch.source_bytes += input.raw.len();
-                    batch.operations.push(indexer::Operation { id: id.clone(), write, input: number, doc });
+                    let operation = indexer::Operation { id: id.clone(), write, input: number, doc, objects };
+                    batch.operations.push(operation);
                     (Outcome::Created, None)
                 }
                 Err(e) => (Outcome::Invalid, Some(e)),
@@ -291,11 +292,7 @@ impl PreparedBatch {
         batch
     }
 
-    fn prepare(
-        &mut self,
-        id: &str,
-        input: &DocInput,
-    ) -> Result<(indexer::Write, Option<tantivy::TantivyDocument>, NewFields)> {
+    fn prepare(&mut self, id: &str, input: &DocInput) -> Result<Prepared> {
         let mapper = self.mapper.clone();
         mapper.routing().check(id, input.routing.as_deref())?;
         let write = match (&input.action, &input.id) {
@@ -308,7 +305,7 @@ impl PreparedBatch {
                     patch::check(&input.raw)?;
                 }
                 // Which fields that brings is seen when it is applied.
-                return Ok((indexer::Write::Update, None, NewFields::new()));
+                return Ok(Prepared::without(indexer::Write::Update));
             }
             (Action::Delete | Action::Update(_), None) => {
                 return Err(Error::invalid("an _id is required to delete or update a document"));
@@ -323,23 +320,39 @@ impl PreparedBatch {
         if write == indexer::Write::Delete {
             // It may take a look at the document.
             let plain = input.condition.is_none() && !mapper.routing().matters();
-            return Ok((if plain { write } else { indexer::Write::Update }, None, NewFields::new()));
+            return Ok(Prepared::without(if plain { write } else { indexer::Write::Update }));
         }
-        let Built { mut doc, times, missing } = build(&self.mapper, id, &input.raw, &mut self.multi_valued)?;
+        let Built { mut doc, times, missing, objects } =
+            build(&self.mapper, id, &input.raw, &mut self.multi_valued)?;
         // What comes of it depends on the document there is.
         if input.condition.is_some() {
-            return Ok((indexer::Write::Update, None, missing));
+            return Ok(Prepared { missing, ..Prepared::without(indexer::Write::Update) });
         }
         if let Some(routing) = &input.routing {
             self.mapper.set_routing(&mut doc, routing);
         }
         self.time_range = indexer::merge_time_range(self.time_range, times);
-        Ok((write, Some(doc), missing))
+        Ok(Prepared { write, doc: Some(doc), objects, missing })
     }
 
     /// Operations left after refusing those that cannot be carried out.
     pub fn num_valid(&self) -> usize {
         self.operations.len()
+    }
+}
+
+/// What is to be written for an input.
+struct Prepared {
+    write: indexer::Write,
+    doc: Option<tantivy::TantivyDocument>,
+    objects: Vec<Objects>,
+    missing: NewFields,
+}
+
+impl Prepared {
+    /// What brings no document, or one that is yet to be made.
+    fn without(write: indexer::Write) -> Self {
+        Self { write, doc: None, objects: Vec::new(), missing: NewFields::new() }
     }
 }
 

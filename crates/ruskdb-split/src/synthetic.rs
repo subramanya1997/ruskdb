@@ -51,7 +51,8 @@ impl Keep {
 }
 
 /// The forms of the `fields` that are not sub-fields, by their numbers.
-pub(crate) fn forms(fields: &[MappedField]) -> Vec<(usize, Form)> {
+/// `targets` are the fields that get copies of values.
+pub(crate) fn forms(fields: &[MappedField], targets: &HashSet<&str>) -> Vec<(usize, Form)> {
     let column = |field: &MappedField| field.fast && !field.keeps_original;
     // A text field's own values are as good as those of its first sub-field
     // that has all of them.
@@ -61,13 +62,12 @@ pub(crate) fn forms(fields: &[MappedField]) -> Vec<(usize, Form)> {
             keywords.entry(field.source.as_str()).or_insert(number);
         }
     }
-    // A field whose values go elsewhere too, or come from elsewhere, does not
-    // have just those that were given for it.
-    let targets: HashSet<&str> = fields.iter().flat_map(|field| field.copies()).collect();
     let form = |(number, field): (usize, &MappedField)| {
         let (stored, own) =
             (Form::Stored { field: number }, Form::Column { field: number, sub_field: false });
         let form = match field.kind {
+            // A field whose values go elsewhere too, or come from elsewhere,
+            // does not have just those that were given for it.
             _ if field.copies().next().is_some() || targets.contains(field.name.as_str()) => Form::Given,
             Kind::Keyword if field.keeps_original => Form::Given,
             Kind::Keyword | Kind::Text if field.stored => stored,
@@ -126,6 +126,8 @@ enum Slot<'v> {
     Values(&'v Node, Vec<&'v Value>),
     /// The objects of a flattened field, or what is at a key of one.
     Flat(&'v Node, Vec<(Option<&'v str>, &'v Value)>),
+    /// Objects that are indexed one by one, and so stay apart.
+    Nested(Vec<Object<'v>>),
 }
 
 impl<'v> Object<'v> {
@@ -135,6 +137,7 @@ impl<'v> Object<'v> {
             Entry::Occupied(mut found) => match found.get_mut() {
                 Slot::Given(values) | Slot::Values(_, values) | Slot::Object(_, values) => values.push(value),
                 Slot::Flat(_, values) => values.push((None, value)),
+                Slot::Nested(_) => {}
             },
         }
     }
@@ -144,6 +147,19 @@ impl<'v> Object<'v> {
         match self.0.entry(name.to_string()).or_insert_with(|| Slot::Flat(node, Vec::new())) {
             Slot::Flat(_, values) => values.push((key, value)),
             Slot::Given(values) | Slot::Values(_, values) | Slot::Object(_, values) => values.push(value),
+            Slot::Nested(_) => {}
+        }
+    }
+
+    /// One more of the nested objects `name`. `None` if something else is
+    /// there.
+    fn nested(&mut self, name: &str) -> Option<&mut Self> {
+        match self.0.entry(name.to_string()).or_insert_with(|| Slot::Nested(Vec::new())) {
+            Slot::Nested(objects) => {
+                objects.push(Self::default());
+                objects.last_mut()
+            }
+            _ => None,
         }
     }
 
@@ -174,6 +190,12 @@ struct Source<'v> {
 }
 
 impl<'v> Source<'v> {
+    /// The fields that the numbers of a node stand for.
+    fn fields(&self, node: &Node) -> &'v [MappedField] {
+        let nested = node.level.and_then(|number| self.mapper.levels().get(number));
+        nested.map_or(self.mapper, |level| &level.mapper).all()
+    }
+
     /// The fields of an object. `listed` says whether it is in a list.
     fn object(&self, node: &'v Node, object: &'v Map<String, Value>, listed: bool, out: &mut Object<'v>) {
         for (key, value) in object {
@@ -187,8 +209,9 @@ impl<'v> Source<'v> {
             (None, None) => out.give(name, value),
             (Some(child), None) => self.found(child, name, value, listed, out),
             (Some(child), Some(rest)) if !child.disabled && !child.leaf && child.keep != Keep::All => {
-                match out.object(name) {
-                    Some(object) => self.entry(child, rest, value, listed, object),
+                let object = if child.nested { out.nested(name) } else { out.object(name) };
+                match object {
+                    Some(object) => self.entry(child, rest, value, listed && !child.nested, object),
                     None => out.give(key, value),
                 }
             }
@@ -204,7 +227,7 @@ impl<'v> Source<'v> {
     /// The value of a field or an object that is mapped.
     fn found(&self, node: &'v Node, name: &str, value: &'v Value, listed: bool, out: &mut Object<'v>) {
         let listed = listed || value.is_array();
-        let kept = node.keep == Keep::All || (node.keep == Keep::Arrays && listed);
+        let kept = node.keep == Keep::All || (node.keep == Keep::Arrays && listed && !node.nested);
         match value {
             _ if node.disabled || kept => out.give(name, value),
             _ if node.leaf && node.form == Form::Given => {
@@ -221,7 +244,12 @@ impl<'v> Source<'v> {
                         values.push(value);
                     }
                     Slot::Flat(_, values) => values.push((None, value)),
+                    Slot::Nested(_) => {}
                 },
+            },
+            Value::Object(fields) if node.nested => match out.nested(name) {
+                Some(object) => self.object(node, fields, false, object),
+                None => out.give(name, value),
             },
             Value::Object(fields) => match out.object(name) {
                 Some(object) => self.object(node, fields, listed, object),
@@ -242,6 +270,12 @@ impl<'v> Source<'v> {
                 Slot::Given(values) => as_given(values)?,
                 Slot::Values(node, values) => self.values(node, values)?,
                 Slot::Flat(node, values) => self.flat(node, values)?,
+                Slot::Nested(objects) => {
+                    let empty = || Value::Object(Map::new());
+                    let written = objects.into_iter().map(|object| self.write(object).unwrap_or_else(empty));
+                    let mut written: Vec<Value> = written.collect();
+                    if written.len() == 1 { written.pop()? } else { written.into() }
+                }
             };
             Some((name, value))
         });
@@ -253,7 +287,7 @@ impl<'v> Source<'v> {
     /// after them those of the keys with fields of their own.
     fn flat(&self, node: &'v Node, values: Vec<(Option<&'v str>, &'v Value)>) -> Option<Value> {
         let Form::Column { field, .. } = node.form else { return None };
-        let field = &self.mapper.all()[field];
+        let field = &self.fields(node)[field];
         let mut words: BTreeMap<String, (Vec<String>, Vec<String>)> = BTreeMap::new();
         let mut own = Object::default();
         for (before, value) in values {
@@ -302,7 +336,7 @@ impl<'v> Source<'v> {
         };
         let (mut held, mut left_out) = (Vec::new(), Vec::new());
         let (Form::Column { field, .. } | Form::Stored { field }) = node.form else { return None };
-        let field = &self.mapper.all()[field];
+        let field = &self.fields(node)[field];
         for value in values {
             let is_text = matches!(field.field_type, FieldType::Keyword | FieldType::Text);
             let taken = match (value, is_text) {
@@ -571,5 +605,26 @@ mod tests {
         assert_eq!(rewrite(&mapping, Some("arrays"), &given.to_string()), given);
         let kept = json!({ "synthetic_source_keep": "all", "properties": {} });
         assert_eq!(rewrite(&kept, None, r#"{"b":[{}]}"#), json!({ "b": [{}] }));
+    }
+
+    #[test]
+    fn nested_objects_stay_apart() {
+        let mapping = json!({ "properties": { "a": { "type": "nested", "properties": {
+            "n": { "type": "long" },
+            "b": { "type": "nested", "properties": { "k": { "type": "keyword" } } },
+        } } } });
+        for (given, expected) in [
+            (r#"{"a":[{"n":[3,1]},{"n":2}]}"#, json!({ "a": [{ "n": [1, 3] }, { "n": 2 }] })),
+            (r#"{"a":[{"n":1}]}"#, json!({ "a": { "n": 1 } })),
+            (
+                r#"{"a":[{"b":[{"k":"y"},{"k":["b","a"]}]},{}]}"#,
+                json!({ "a": [{ "b": [{ "k": "y" }, { "k": ["a", "b"] }] }, {}] }),
+            ),
+            (r#"{"a.b.k":"x"}"#, json!({ "a": { "b": { "k": "x" } } })),
+            (r#"{"a":[]}"#, json!({})),
+        ] {
+            assert_eq!(rewrite(&mapping, None, given), expected, "{given}");
+            assert_eq!(rewrite(&mapping, Some("none"), given), expected, "{given}");
+        }
     }
 }

@@ -346,34 +346,31 @@ impl FieldMapping {
     fn merge(&mut self, new: &FieldMapping, path: &str) -> Result<()> {
         let conflict = |reason: String| Error::from(Problem::bad("illegal_argument_exception", reason));
         if self.kind != new.kind {
-            // Naming fields of an object says nothing about its type.
-            let only_names =
-                new.kind == Kind::Object && self.kind == Kind::Nested && !new.properties.is_empty();
-            if !only_names {
-                return Err(conflict(match (self.kind.is_object(), new.kind.is_object()) {
-                    (true, true) => {
-                        format!("object mapping [{path}] can't be changed from nested to non-nested")
-                    }
-                    (false, true) => {
-                        format!("can't merge a non object mapping [{path}] with an object mapping")
-                    }
-                    (true, false) => {
-                        format!("can't merge a non object mapping [{path}] with an object mapping")
-                    }
-                    _ => format!(
-                        "mapper [{path}] cannot be changed from type [{}] to [{}]",
-                        self.kind.name(),
-                        new.kind.name()
-                    ),
-                }));
-            }
+            return Err(conflict(match (self.kind.is_object(), new.kind.is_object()) {
+                (true, true) => {
+                    format!("can't merge a non-nested mapping [{path}] with a nested mapping")
+                }
+                (false, true) => {
+                    format!("can't merge a non object mapping [{path}] with an object mapping")
+                }
+                (true, false) => {
+                    format!("can't merge a non object mapping [{path}] with an object mapping")
+                }
+                _ => format!(
+                    "mapper [{path}] cannot be changed from type [{}] to [{}]",
+                    self.kind.name(),
+                    new.kind.name()
+                ),
+            }));
         }
         if self.kind.is_object() {
             for (option, value) in &new.options {
                 if option != "dynamic" && self.options.get(option) != Some(value) {
-                    return Err(conflict(format!(
-                        "the [{option}] parameter can't be updated for the object mapping [{path}]"
-                    )));
+                    let what = match option.starts_with("include_in_") {
+                        true => "on a nested object mapping".to_string(),
+                        false => format!("for the object mapping [{path}]"),
+                    };
+                    return Err(conflict(format!("the [{option}] parameter can't be updated {what}")));
                 }
                 self.options.insert(option.clone(), value.clone());
             }

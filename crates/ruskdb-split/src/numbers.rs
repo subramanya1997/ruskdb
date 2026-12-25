@@ -297,11 +297,11 @@ impl SegmentNumbers<'_> {
 
 /// `None` for an index from before places were recorded. All documents of a
 /// commit then have the number of its first operation.
-fn places(segment: &SegmentReader) -> Result<Option<Column<u64>>> {
+pub(crate) fn places(segment: &SegmentReader) -> Result<Option<Column<u64>>> {
     segment.fast_fields().column_opt::<u64>(PLACE_FIELD).map_err(read_error)
 }
 
-fn place(places: &Column<u64>, doc: DocId) -> u64 {
+pub(crate) fn place(places: &Column<u64>, doc: DocId) -> u64 {
     places.first(doc).unwrap_or(0)
 }
 

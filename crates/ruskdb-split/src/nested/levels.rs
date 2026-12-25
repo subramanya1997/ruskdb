@@ -1,0 +1,107 @@
+//! What there is to know about the levels of an index.
+
+use std::sync::Arc;
+
+use ruskdb_analysis::Registry;
+use ruskdb_common::{Error, IndexConfig, Result};
+use tantivy::TantivyDocument;
+use tantivy::schema::Field;
+
+use crate::document::Frame;
+use crate::mapper::DocMapper;
+
+/// The objects at one nested path.
+pub struct Level {
+    pub path: Arc<str>,
+    /// The number of the level around it. `None` if that is the documents.
+    pub above: Option<usize>,
+    /// Turns an object into what is indexed. Its fields have their full names.
+    pub mapper: Arc<DocMapper>,
+    /// How the values get to the level around it and to the documents, if
+    /// these have them too.
+    pub(crate) to_above: Option<Copies>,
+    pub(crate) to_documents: Option<Copies>,
+    in_documents: bool,
+}
+
+/// Fields that are in two schemas.
+#[derive(Default)]
+pub(crate) struct Copies {
+    /// For each field of the one its number in the other.
+    fields: Vec<Option<Field>>,
+    /// The same for mapped fields, by their numbers in the mappers.
+    numbers: Vec<(usize, usize)>,
+}
+
+impl Copies {
+    fn between(from: &DocMapper, to: &DocMapper) -> Self {
+        let mut copies = Self { fields: vec![None; from.schema().num_fields()], numbers: Vec::new() };
+        for (number, field) in from.fields.iter().enumerate() {
+            let Some(other) = to.number_of(&field.name) else { continue };
+            copies.numbers.push((number, other));
+            for (field, other) in from.columns_of(field).zip(to.columns_of(&to.fields[other])) {
+                copies.fields[field.field_id() as usize] = Some(other);
+            }
+        }
+        copies
+    }
+
+    pub fn carry(&self, from: &Frame<'_>, to: &mut Frame<'_>) {
+        for (field, value) in from.doc.field_values() {
+            if let Some(other) = self.fields[field.field_id() as usize] {
+                to.doc.add_field_value(other, value);
+            }
+        }
+        for (number, other) in &self.numbers {
+            to.counts[*other] = to.counts[*other].saturating_add(from.counts[*number]);
+        }
+    }
+}
+
+impl Level {
+    pub(crate) fn all(config: &IndexConfig, registry: &Arc<Registry>) -> Result<Vec<Self>> {
+        let mut levels: Vec<Self> = Vec::new();
+        for nested in config.mapping.nested() {
+            if !config.can_grow() {
+                let why = "type [nested] needs an index created by a later version of RuskDB";
+                return Err(Error::invalid(format!("field [{}]: {why}", nested.path)));
+            }
+            let config = IndexConfig {
+                mapping: config.mapping.of_objects(&nested.path),
+                timestamp_field: None,
+                ..config.clone()
+            };
+            let mut mapper = DocMapper::of_level(&config, registry.clone())?;
+            mapper.fields.iter_mut().for_each(|field| field.held_apart = false);
+            let above = nested.above.filter(|_| nested.in_above).map(|above| &levels[above].mapper);
+            levels.push(Self {
+                path: nested.path.into(),
+                above: nested.above,
+                to_above: above.map(|above| Copies::between(&mapper, above)),
+                to_documents: None,
+                in_documents: nested.in_documents || (nested.in_above && nested.above.is_none()),
+                mapper: Arc::new(mapper),
+            });
+        }
+        Ok(levels)
+    }
+
+    /// Once there is a mapper for the documents.
+    pub(crate) fn known_to(mut self, documents: &DocMapper) -> Self {
+        self.to_documents = self.in_documents.then(|| Copies::between(&self.mapper, documents));
+        self
+    }
+
+    /// Whether what is at `path` is in these objects, or is them.
+    pub fn has(&self, path: &str) -> bool {
+        path.strip_prefix(&*self.path).is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+    }
+}
+
+/// The objects of a document at one nested path, in their order.
+pub struct Objects {
+    pub path: Arc<str>,
+    /// Each with the number of the one it is in, among the objects of the
+    /// document at the level above. 0 if that is the documents.
+    pub docs: Vec<(u32, TantivyDocument)>,
+}

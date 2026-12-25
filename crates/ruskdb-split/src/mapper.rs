@@ -1,8 +1,10 @@
 //! Turns an index mapping into a tantivy schema, and says how each field is
 //! indexed and queried.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ops::Bound;
+use std::sync::Arc;
 
 use ruskdb_analysis::{Analyzer, Expansion, Registry, TantivyAnalyzer};
 use ruskdb_common::{
@@ -22,6 +24,7 @@ use tantivy::{IndexSettings, TantivyDocument};
 use crate::document::{Node, Tree};
 use crate::flattened::{Flat, with_keys};
 use crate::infer::{as_problem, check_templates};
+use crate::nested::Level;
 use crate::numbers::{IGNORED_FIELD, PLACE_FIELD, ROUTING_FIELD};
 use crate::values::{DATE_FORMAT, DATE_NANOS_FORMAT, Reading, Scalar};
 
@@ -169,11 +172,12 @@ pub struct DocMapper {
     /// The number of the field that each document has to have one value for.
     pub(crate) required_time: Option<usize>,
     tokenizers: TokenizerManager,
-    registry: Registry,
+    registry: Arc<Registry>,
     routing: Routing,
     kept_source: KeptSource,
     format: u32,
     pub(crate) tree: Tree,
+    pub(crate) levels: Vec<Level>,
 }
 
 /// The name an analyzer is registered under with tantivy.
@@ -293,7 +297,7 @@ fn not_yet(name: &str, what: String) -> Error {
 /// Builds the fields of a schema.
 struct Fields<'a> {
     config: &'a IndexConfig,
-    registry: Registry,
+    registry: Arc<Registry>,
     tokenizers: TokenizerManager,
     builder: SchemaBuilder,
     fields: Vec<MappedField>,
@@ -577,6 +581,20 @@ fn value_gap(mapping: &FieldMapping) -> usize {
 impl DocMapper {
     pub fn new(config: &IndexConfig) -> Result<Self> {
         config.validate()?;
+        let registry = Arc::new(Registry::new(&config.analysis)?);
+        let levels = Level::all(config, &registry)?;
+        let mut mapper = match config.mapping.of_documents() {
+            Cow::Borrowed(_) => Self::of_level(config, registry)?,
+            Cow::Owned(mapping) => Self::of_level(&IndexConfig { mapping, ..config.clone() }, registry)?,
+        };
+        mapper.tree = Tree::new(config, &mapper, &levels)?;
+        mapper.levels = levels.into_iter().map(|level| level.known_to(&mapper)).collect();
+        Ok(mapper)
+    }
+
+    /// For the documents, or the objects of a nested field, that have just
+    /// what the mapping in `config` says.
+    pub(crate) fn of_level(config: &IndexConfig, registry: Arc<Registry>) -> Result<Self> {
         let mut builder = Schema::builder();
         let grows = config.can_grow();
         let id = builder.add_text_field(ID_FIELD, if grows { whole() | STORED } else { STRING | STORED });
@@ -600,7 +618,7 @@ impl DocMapper {
         }
         let mut fields = Fields {
             config,
-            registry: Registry::new(&config.analysis)?,
+            registry,
             tokenizers: TokenizerManager::default(),
             builder,
             fields: Vec::with_capacity(leaves.len()),
@@ -628,7 +646,8 @@ impl DocMapper {
             id,
             source,
             system,
-            tree: Tree::new(config, &fields)?,
+            tree: Tree::default(),
+            levels: Vec::new(),
             fields,
             names,
             with_keys,
@@ -653,11 +672,35 @@ impl DocMapper {
             return Err(mapping_error(format!("Failed to parse mapping: {reason}")));
         }
         config.mapping.check_timestamp()?;
+        config.mapping.check_copies()?;
         Self::new(config).and_then(|_| check_templates(config)).map_err(|cause| {
             let cause = as_problem(cause);
             let reason = format!("Failed to parse mapping: {}", cause.reason);
             Problem::bad("mapper_parsing_exception", reason).because(cause).into()
         })
+    }
+
+    /// The nested objects, each level after the one around it.
+    pub fn levels(&self) -> &[Level] {
+        &self.levels
+    }
+
+    /// The objects at a nested path.
+    pub fn level(&self, path: &str) -> Option<&Level> {
+        self.levels.iter().find(|level| &*level.path == path)
+    }
+
+    /// The innermost nested objects that what is at `path` is in, or that are
+    /// there.
+    pub fn level_around(&self, path: &str) -> Option<&Level> {
+        self.levels.iter().filter(|level| level.has(path)).max_by_key(|level| level.path.len())
+    }
+
+    /// Fields of the schema and of those of nested objects. More of them tell
+    /// a later mapper of an index from an earlier one.
+    pub fn num_fields(&self) -> usize {
+        let nested = self.levels.iter().map(|level| level.mapper.schema.num_fields());
+        self.schema.num_fields() + nested.sum::<usize>() + self.levels.len()
     }
 
     /// How new splits of this index are written. Documents are most of an
@@ -682,6 +725,16 @@ impl DocMapper {
     /// All there is to know about a field.
     pub fn mapped(&self, name: &str) -> Option<&MappedField> {
         self.names.get(name).map(|n| &self.fields[*n])
+    }
+
+    pub(crate) fn number_of(&self, name: &str) -> Option<usize> {
+        self.names.get(name).copied()
+    }
+
+    /// The fields of the schema that the values of a field go to.
+    pub(crate) fn columns_of(&self, field: &MappedField) -> impl Iterator<Item = Field> + use<> {
+        let with_keys = self.with_keys.get(&field.name).map(|holder| holder.field);
+        [Some(field.field), field.upper, with_keys].into_iter().flatten()
     }
 
     /// The analyzer for queries on a text field, if it does not use the

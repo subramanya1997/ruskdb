@@ -1,7 +1,8 @@
 //! JSON documents to what is indexed of them.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ops::Range;
 
 use ruskdb_common::{
     Dynamic, Error, FieldMapping, FieldType, IndexConfig, KeptSource, Kind, METADATA, Mapping, Problem,
@@ -13,6 +14,7 @@ use tantivy::{DateTime, TantivyDocument};
 use crate::flattened::{Found, Keyed, MOST_WITH_KEYS, each_value};
 use crate::infer::{Inference, not_allowed};
 use crate::mapper::{DocMapper, MappedField};
+use crate::nested::{Level, Objects};
 use crate::ranges::ip_at;
 use crate::synthetic::{Form, Keep, forms};
 use crate::values::Scalar;
@@ -30,9 +32,13 @@ pub struct Built {
     /// What has to be added to the mapping first. The document is then to be
     /// built again: as it is, it lacks these.
     pub missing: NewFields,
+    /// Its nested objects, those of each level after those of the one around
+    /// it. Levels it has none of are left out.
+    pub objects: Vec<Objects>,
 }
 
 /// The mapped names, by their parts.
+#[derive(Default)]
 pub(crate) struct Tree {
     pub(crate) root: Node,
     inference: Option<Inference>,
@@ -41,12 +47,20 @@ pub(crate) struct Tree {
     exact: bool,
     /// Objects that the lists of a document may hold.
     max_listed_objects: u64,
+    /// Objects in nested fields that a document may have.
+    max_nested_objects: u64,
 }
 
 #[derive(Default)]
 pub(crate) struct Node {
     pub(crate) children: HashMap<String, Node>,
-    /// The fields that index the values found here.
+    /// The number of the nested level this belongs to. `None` for that of the
+    /// documents.
+    pub(crate) level: Option<usize>,
+    /// Whether the objects here are what makes up that level.
+    pub(crate) nested: bool,
+    /// The fields that index the values found here, by their numbers in the
+    /// mapper of the level.
     fields: Vec<usize>,
     /// Paths of the fields that get a copy of the values.
     copy_to: Vec<String>,
@@ -66,8 +80,12 @@ pub(crate) struct Node {
 impl Node {
     fn at(&mut self, path: &str) -> &mut Node {
         path.split('.').fold(self, |node, part| {
-            let dynamic = node.dynamic;
-            node.children.entry(part.to_string()).or_insert_with(|| Node { dynamic, ..Node::default() })
+            let (dynamic, level) = (node.dynamic, node.level);
+            node.children.entry(part.to_string()).or_insert_with(|| Node {
+                dynamic,
+                level,
+                ..Node::default()
+            })
         })
     }
 
@@ -76,9 +94,16 @@ impl Node {
     }
 
     /// Takes over what the mapping says about objects and copies.
-    /// `keep` holds where the mapping says nothing about it.
-    fn describe(&mut self, name: &str, mapping: &FieldMapping, keep: Keep) -> Result<()> {
-        if matches!(mapping.kind, Kind::Nested | Kind::Passthrough) {
+    /// `keep` holds where the mapping says nothing about it, and `levels`
+    /// counts the nested ones.
+    fn describe(
+        &mut self,
+        name: &str,
+        mapping: &FieldMapping,
+        keep: Keep,
+        levels: &mut Range<usize>,
+    ) -> Result<()> {
+        if mapping.kind == Kind::Passthrough {
             let kind = mapping.kind.name();
             return Err(Error::invalid(format!("field [{name}]: type [{kind}] is not supported yet")));
         }
@@ -86,6 +111,9 @@ impl Node {
             return Err(Error::invalid(format!("field [{name}]: [subobjects] is not supported yet")));
         }
         let node = self.at(name);
+        if mapping.kind == Kind::Nested {
+            (node.level, node.nested) = (levels.next(), true);
+        }
         node.leaf = !mapping.kind.is_object();
         node.flat = mapping.kind == Kind::Flattened;
         node.disabled = !mapping.flag("enabled", true);
@@ -97,9 +125,34 @@ impl Node {
         node.copy_to = targets.into_iter().flatten().filter_map(|t| t.as_str().map(str::to_owned)).collect();
         // Parents first, so that children inherit from them.
         for (name, field) in &mapping.properties {
-            node.describe(name, field, keep)?;
+            node.describe(name, field, keep, levels)?;
         }
         Ok(())
+    }
+}
+
+/// What is found of a document, or of one of its nested objects.
+pub(crate) struct Frame<'a> {
+    level: Option<usize>,
+    mapper: &'a DocMapper,
+    pub(crate) doc: TantivyDocument,
+    /// How many values each field has got.
+    pub(crate) counts: Vec<u32>,
+}
+
+impl<'a> Frame<'a> {
+    fn new(level: Option<usize>, mapper: &'a DocMapper) -> Self {
+        Self { level, mapper, doc: TantivyDocument::new(), counts: vec![0; mapper.fields.len()] }
+    }
+
+    /// Records which fields have a value.
+    fn name_fields(&mut self) {
+        let Some(system) = self.mapper.system_fields() else { return };
+        for (field, count) in self.mapper.fields.iter().zip(&self.counts) {
+            if field.kept && *count > 0 {
+                self.doc.add_text(system.field_names, &field.name);
+            }
+        }
     }
 }
 
@@ -107,10 +160,15 @@ impl Node {
 struct Draft<'a> {
     id: &'a str,
     written: Written<'a>,
-    doc: TantivyDocument,
+    /// What the values being read belong to.
+    here: Frame<'a>,
+    /// What that is in: the document, and nested objects from the outermost
+    /// inwards.
+    around: Vec<Frame<'a>>,
+    /// The nested objects that are done, by the number of their level.
+    objects: Vec<Vec<(u32, TantivyDocument)>>,
+    num_objects: u64,
     times: Option<(i64, i64)>,
-    /// How many values each field has got.
-    counts: Vec<u32>,
     ignored: BTreeSet<Cow<'a, str>>,
     missing: NewFields,
     /// How many fields `missing` counts for.
@@ -162,7 +220,7 @@ fn within(fields: &mut NewFields, path: &str, add: impl FnOnce(&mut NewFields) -
 }
 
 impl Tree {
-    pub fn new(config: &IndexConfig, fields: &[MappedField]) -> Result<Self> {
+    pub fn new(config: &IndexConfig, documents: &DocMapper, levels: &[Level]) -> Result<Self> {
         let Mapping { properties, options } = &config.mapping;
         if options.get("subobjects").is_some_and(|v| v != &Value::Bool(true)) {
             return Err(Error::invalid("[subobjects] is not supported yet"));
@@ -175,19 +233,43 @@ impl Tree {
             ..Node::default()
         };
         let keep = said(config.settings.get("mapping.synthetic_source_keep")).unwrap_or_default();
+        let mut numbers = 0..levels.len();
         for (name, field) in properties {
-            root.describe(name, field, keep)?;
+            root.describe(name, field, keep, &mut numbers)?;
         }
-        for (number, form) in forms(fields) {
-            root.at(&fields[number].name).form = form;
-        }
-        let owners = fields.iter().enumerate().filter(|(_, field)| field.stored_as == field.name);
-        for (number, field) in owners {
-            root.at(&field.source).fields.push(number);
+        let mappers = || {
+            let nested = levels.iter().enumerate().map(|(number, level)| (Some(number), &*level.mapper));
+            std::iter::once((None, documents)).chain(nested)
+        };
+        // Those that come from deeper levels are left to what is copied from
+        // there.
+        let targets: HashSet<&str> =
+            mappers().flat_map(|(_, mapper)| &mapper.fields).flat_map(MappedField::copies).collect();
+        for (level, mapper) in mappers() {
+            let fields = &mapper.fields;
+            for (number, form) in forms(fields, &targets) {
+                let node = root.at(&fields[number].name);
+                if node.level == level {
+                    node.form = form;
+                }
+            }
+            let owners = fields.iter().enumerate().filter(|(_, field)| field.stored_as == field.name);
+            for (number, field) in owners {
+                let node = root.at(&field.source);
+                if node.level == level {
+                    node.fields.push(number);
+                }
+            }
         }
         let exact = config.can_grow();
         let inference = exact.then(|| Inference::new(config)).transpose()?;
-        Ok(Self { root, inference, exact, max_listed_objects: config.max_listed_objects() })
+        Ok(Self {
+            root,
+            inference,
+            exact,
+            max_listed_objects: config.max_listed_objects(),
+            max_nested_objects: config.max_nested_objects(),
+        })
     }
 }
 
@@ -288,37 +370,38 @@ impl DocMapper {
         value: &Value,
         multi_valued: &mut BTreeSet<String>,
     ) -> Result<Built> {
-        let mut draft = self.read(id, raw, value)?;
+        let draft = self.read(id, raw, value)?;
         if let Some(number) = self.required_time {
-            let times = draft.counts[number];
+            let times = draft.here.counts[number];
             if times != 1 {
                 let what = if times == 0 { "is missing" } else { "encountered multiple values" };
                 let why = format!("data stream timestamp field [{TIMESTAMP}] {what}");
                 return Err(refused(format!("failed to parse: {why}"), why));
             }
         }
-        draft.doc.add_text(self.id_field(), id);
+        let mut frame = draft.here;
+        frame.doc.add_text(self.id_field(), id);
         let source = self.keep(raw.into(), Some(value))?;
         if !draft.apart.is_empty() {
-            draft.doc.add_text(self.source_field(), source.unwrap_or_default());
-            draft.doc.add_text(self.source_field(), Value::Object(draft.apart).to_string());
+            frame.doc.add_text(self.source_field(), source.unwrap_or_default());
+            frame.doc.add_text(self.source_field(), Value::Object(draft.apart).to_string());
         } else if let Some(source) = source {
-            draft.doc.add_text(self.source_field(), source);
+            frame.doc.add_text(self.source_field(), source);
         }
-        for (field, count) in self.fields.iter().zip(&draft.counts) {
+        for (field, count) in self.fields.iter().zip(&frame.counts) {
             if *count > 1 && !multi_valued.contains(&field.name) {
                 multi_valued.insert(field.name.clone());
             }
-            if let (Some(system), true, true) = (self.system_fields(), field.kept, *count > 0) {
-                draft.doc.add_text(system.field_names, &field.name);
-            }
         }
+        frame.name_fields();
         if let Some(system) = self.system_fields() {
             for name in &draft.ignored {
-                draft.doc.add_text(system.ignored, name.as_ref());
+                frame.doc.add_text(system.ignored, name.as_ref());
             }
         }
-        Ok(Built { doc: draft.doc, times: draft.times, missing: draft.missing })
+        let objects = self.levels.iter().zip(draft.objects).filter(|(_, docs)| !docs.is_empty());
+        let objects = objects.map(|(level, docs)| Objects { path: level.path.clone(), docs }).collect();
+        Ok(Built { doc: frame.doc, times: draft.times, missing: draft.missing, objects })
     }
 
     fn read<'a>(&'a self, id: &'a str, raw: &'a str, value: &Value) -> Result<Draft<'a>> {
@@ -329,9 +412,11 @@ impl DocMapper {
         let mut draft = Draft {
             id,
             written: Written::new(raw),
-            doc: TantivyDocument::new(),
+            here: Frame::new(None, self),
+            around: Vec::new(),
+            objects: Vec::new(),
+            num_objects: 0,
             times: None,
-            counts: vec![0; self.fields.len()],
             ignored: BTreeSet::new(),
             missing: NewFields::new(),
             brought: 0,
@@ -400,6 +485,9 @@ impl DocMapper {
         }
         path.push_str(name);
         let done = match rest {
+            Some(rest) if child.nested => {
+                self.nested(child, draft, |draft| self.entry(child, path, rest, value, draft))
+            }
             Some(rest) if child.flat => {
                 let object = Value::Object(Map::from_iter([(rest.to_string(), value.clone())]));
                 self.found(child, path, &object, draft)
@@ -433,6 +521,9 @@ impl DocMapper {
             Value::Object(_) if node.flat => {
                 node.fields.iter().try_for_each(|number| self.flatten(node, *number, path, value, draft))
             }
+            Value::Object(object) if node.nested => {
+                self.nested(node, draft, |draft| self.object(node, path, object, draft))
+            }
             Value::Object(object) if !node.leaf || !node.children.is_empty() => {
                 self.object(node, path, object, draft)
             }
@@ -451,6 +542,47 @@ impl DocMapper {
             _ if self.tree.exact => Err(not_an_object(path)),
             _ => Ok(()),
         }
+    }
+
+    /// Reads an object of the level that begins at `node`.
+    fn nested<'a>(
+        &'a self,
+        node: &Node,
+        draft: &mut Draft<'a>,
+        read: impl FnOnce(&mut Draft<'a>) -> Result<()>,
+    ) -> Result<()> {
+        let Some((number, level)) = node.level.and_then(|number| Some((number, self.levels.get(number)?)))
+        else {
+            return Ok(());
+        };
+        draft.num_objects += 1;
+        let limit = self.tree.max_nested_objects;
+        if draft.num_objects > limit {
+            let reason = format!(
+                "The number of nested documents has exceeded the allowed limit of [{limit}]. This limit can be \
+                 set by changing the [index.mapping.nested_objects.limit] index level setting."
+            );
+            return Err(Problem::bad("document_parsing_exception", reason).into());
+        }
+        if draft.objects.is_empty() {
+            draft.objects.resize_with(self.levels.len(), Vec::new);
+        }
+        let outer = std::mem::replace(&mut draft.here, Frame::new(node.level, &level.mapper));
+        draft.around.push(outer);
+        read(draft)?;
+        let Some(outer) = draft.around.pop() else { return Ok(()) };
+        let mut object = std::mem::replace(&mut draft.here, outer);
+        if let Some(copies) = &level.to_above {
+            copies.carry(&object, &mut draft.here);
+        }
+        if let Some(copies) = &level.to_documents {
+            copies.carry(&object, draft.around.first_mut().unwrap_or(&mut draft.here));
+        }
+        object.name_fields();
+        // The one it is in comes after all that are done at its level.
+        let parent = level.above.map_or(0, |above| draft.objects[above].len());
+        draft.objects[number].push((parent as u32, object.doc));
+        Ok(())
     }
 
     /// Adds to the number of objects in lists, of which a document may only
@@ -479,8 +611,9 @@ impl DocMapper {
         object: &Value,
         draft: &mut Draft<'a>,
     ) -> Result<()> {
-        let field = &self.fields[number];
-        let (Some(flat), Some(with_keys)) = (field.flat, self.with_keys.get(&field.name)) else {
+        let mapper = draft.here.mapper;
+        let field = &mapper.fields[number];
+        let (Some(flat), Some(with_keys)) = (field.flat, mapper.with_keys.get(&field.name)) else {
             return Ok(());
         };
         let (exact, used) = (self.tree.exact, field.indexed || field.fast);
@@ -508,9 +641,9 @@ impl DocMapper {
             if keyed.len() > MAX_WORD {
                 return refuse(too_long(&with_keys.name, &keyed));
             }
-            draft.doc.add_text(field.field, &word);
-            draft.doc.add_text(with_keys.field, &keyed);
-            draft.counts[number] += 1;
+            draft.here.doc.add_text(field.field, &word);
+            draft.here.doc.add_text(with_keys.field, &keyed);
+            draft.here.counts[number] += 1;
             draft.keyed_bytes += keyed.len();
             if draft.keyed_bytes > MOST_WITH_KEYS {
                 let most = MOST_WITH_KEYS >> 20;
@@ -538,10 +671,22 @@ impl DocMapper {
     }
 
     fn copy<'a>(&'a self, target: &str, value: &Value, draft: &mut Draft<'a>) -> Result<()> {
-        match self.tree.root.find(target) {
-            Some(node) => node.fields.iter().try_for_each(|number| self.add(*number, value, draft)),
-            None => self.unmapped(self.tree.root.dynamic, "", target, value, draft),
+        let Some(node) = self.tree.root.find(target) else {
+            return self.unmapped(self.tree.root.dynamic, "", target, value, draft);
+        };
+        let add =
+            |draft: &mut Draft<'a>| node.fields.iter().try_for_each(|number| self.add(*number, value, draft));
+        if node.level == draft.here.level {
+            return add(draft);
         }
+        let Some(at) = draft.around.iter().position(|frame| frame.level == node.level) else {
+            let why = format!("cannot copy a value to [{target}], which is in other nested objects");
+            return Err(refused(format!("failed to parse: {why}"), why));
+        };
+        std::mem::swap(&mut draft.here, &mut draft.around[at]);
+        let done = add(draft);
+        std::mem::swap(&mut draft.here, &mut draft.around[at]);
+        done
     }
 
     /// A key the mapping does not have, in the object at `parent`.
@@ -573,10 +718,10 @@ impl DocMapper {
 
     /// Adds one value to one field.
     fn add<'a>(&'a self, number: usize, value: &Value, draft: &mut Draft<'a>) -> Result<()> {
-        let before = draft.counts[number];
+        let before = draft.here.counts[number];
         self.index(number, value, draft)?;
-        let field = &self.fields[number];
-        if !field.held_apart || draft.counts[number] == before {
+        let field = &draft.here.mapper.fields[number];
+        if !field.held_apart || draft.here.counts[number] == before {
             return Ok(());
         }
         draft.apart_bytes += value.as_str().map_or(size_of::<Value>(), str::len);
@@ -594,7 +739,8 @@ impl DocMapper {
     }
 
     fn index<'a>(&'a self, number: usize, value: &Value, draft: &mut Draft<'a>) -> Result<()> {
-        let mapped = &self.fields[number];
+        let mapper = draft.here.mapper;
+        let mapped = &mapper.fields[number];
         let is_null = value.is_null();
         let value = match (value, &mapped.null_value) {
             (Value::Null, None) => return Ok(()),
@@ -613,8 +759,8 @@ impl DocMapper {
         if let (Some(text), Kind::TokenCount) = (text, mapped.kind) {
             let count = mapped.count(text);
             let count = count.map_err(|why| unreadable(&mapped.name, mapped.kind, draft.id, value, why))?;
-            draft.doc.add_i64(field, count);
-            draft.counts[number] += 1;
+            draft.here.doc.add_i64(field, count);
+            draft.here.counts[number] += 1;
             return Ok(());
         }
         // Bytes nobody can ask for.
@@ -636,8 +782,8 @@ impl DocMapper {
                 let why = too_long(&mapped.name, word);
                 return Err(unreadable(&mapped.name, mapped.kind, draft.id, value, why));
             }
-            draft.doc.add_text(field, word);
-            draft.counts[number] += 1;
+            draft.here.doc.add_text(field, word);
+            draft.here.counts[number] += 1;
             return Ok(());
         }
         let read = match (mapped.reading.read(value), &mapped.null_value) {
@@ -655,34 +801,34 @@ impl DocMapper {
             Err(why) => return Err(unreadable(&mapped.name, mapped.kind, draft.id, value, why)),
         };
         match scalar {
-            Scalar::Text(text) => draft.doc.add_text(field, text),
-            Scalar::Long(n) => draft.doc.add_i64(field, n),
-            Scalar::UnsignedLong(n) => draft.doc.add_u64(field, n),
-            Scalar::Double(n) => draft.doc.add_f64(field, n),
-            Scalar::Boolean(b) => draft.doc.add_bool(field, b),
-            Scalar::Ip(ip) => draft.doc.add_ip_addr(field, ip),
-            Scalar::Binary(bytes) => draft.doc.add_bytes(field, &bytes),
+            Scalar::Text(text) => draft.here.doc.add_text(field, text),
+            Scalar::Long(n) => draft.here.doc.add_i64(field, n),
+            Scalar::UnsignedLong(n) => draft.here.doc.add_u64(field, n),
+            Scalar::Double(n) => draft.here.doc.add_f64(field, n),
+            Scalar::Boolean(b) => draft.here.doc.add_bool(field, b),
+            Scalar::Ip(ip) => draft.here.doc.add_ip_addr(field, ip),
+            Scalar::Binary(bytes) => draft.here.doc.add_bytes(field, &bytes),
             // The two columns have as many values for each document, in the
             // same order.
             Scalar::Range(span) => {
                 let ends = [(Some(field), span.from), (mapped.upper, span.to)];
                 for (field, place) in ends.into_iter().filter_map(|(field, place)| Some((field?, place))) {
                     match mapped.kind {
-                        Kind::IpRange => draft.doc.add_ip_addr(field, ip_at(place)),
-                        _ => draft.doc.add_i64(field, place as i64),
+                        Kind::IpRange => draft.here.doc.add_ip_addr(field, ip_at(place)),
+                        _ => draft.here.doc.add_i64(field, place as i64),
                     }
                 }
             }
             Scalar::Date(nanos) => {
-                draft.doc.add_date(field, DateTime::from_timestamp_nanos(nanos));
-                if Some(field) == self.timestamp {
+                draft.here.doc.add_date(field, DateTime::from_timestamp_nanos(nanos));
+                if Some(field) == mapper.timestamp {
                     let time = nanos.div_euclid(1000);
                     let (first, last) = draft.times.unwrap_or((time, time));
                     draft.times = Some((first.min(time), last.max(time)));
                 }
             }
         }
-        draft.counts[number] += 1;
+        draft.here.counts[number] += 1;
         Ok(())
     }
 }

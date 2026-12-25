@@ -6,6 +6,7 @@ mod error;
 mod glob;
 mod kind;
 mod mapping;
+mod nested;
 mod routing;
 mod script;
 mod shape;
@@ -22,6 +23,7 @@ pub use error::{Cause, Error, FailedShard, Problem, Result};
 pub use glob::glob;
 pub use kind::{FieldType, Kind, mapping_error};
 pub use mapping::{Dynamic, FieldMapping, Leaf, METADATA, Mapping, Part, TIMESTAMP, java_text};
+pub use nested::NestedPath;
 pub use routing::Routing;
 pub use script::{ScriptSource, StoredScripts};
 pub use shape::{names, parsing, token, unknown_key};
@@ -93,6 +95,11 @@ const MAX_FIELDS: u64 = 1000;
 
 /// Objects within objects, unless the index says otherwise.
 const MAX_DEPTH: u64 = 20;
+
+/// Fields of type `nested`, and objects in those of a document, unless the
+/// index says otherwise.
+const MAX_NESTED_PATHS: u64 = 100;
+const MAX_NESTED_OBJECTS: u64 = 10_000;
 
 /// Largest the full names of all fields may be together.
 const MAX_NAMES_BYTES: usize = 4 << 20;
@@ -177,6 +184,16 @@ impl IndexConfig {
         self.number("mapping.array_objects.limit").unwrap_or(usual)
     }
 
+    /// Fields of type `nested` that a mapping may have.
+    pub fn max_nested_paths(&self) -> u64 {
+        self.number("mapping.nested_fields.limit").unwrap_or(MAX_NESTED_PATHS)
+    }
+
+    /// Objects in fields of type `nested` that a document may have.
+    pub fn max_nested_objects(&self) -> u64 {
+        self.number("mapping.nested_objects.limit").unwrap_or(MAX_NESTED_OBJECTS)
+    }
+
     /// Characters that the name of a field may have, if that is limited.
     pub fn max_name(&self) -> Option<u64> {
         self.number("mapping.field_name_length.limit")
@@ -207,6 +224,7 @@ impl IndexConfig {
         if mapping.depth() as u64 > self.max_depth() {
             return Err(mapping::in_mapping(mapping::too_deep(self.max_depth())));
         }
+        mapping.check_nested(self.max_nested_paths()).map_err(mapping::in_mapping)?;
         self.max_name().map_or(Ok(()), |max| check(&mapping.properties, max))
     }
 
@@ -261,6 +279,9 @@ impl IndexConfig {
         if mapping.num_fields() > self.mapping.num_fields() && mapping.num_fields() as u64 > limit {
             let reason = format!("Limit of total fields [{limit}] has been exceeded");
             return Err(Problem::bad("illegal_argument_exception", reason).into());
+        }
+        if mapping.nested().len() > self.mapping.nested().len() {
+            mapping.check_nested(self.max_nested_paths())?;
         }
         // The mapping is written anew with each commit, and every node holds
         // it. Elasticsearch has no such limit.

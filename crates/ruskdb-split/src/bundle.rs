@@ -26,6 +26,7 @@ use tantivy::{Index, ReloadPolicy};
 use crate::deletes::DeletedDocs;
 use crate::directory::RecordingDirectory;
 use crate::index_err;
+use crate::nested::{LEVELS_FILE, LevelDirectory, LevelsFile, path_of_links};
 use crate::numbers::{HOT_TABLE_BYTES, table_path};
 use crate::scratch::ScratchDirectory;
 
@@ -140,26 +141,22 @@ fn write_split(scratch: &ScratchDirectory, out: &mut impl Write) -> Result<Layou
     names.extend(metas.list_segment_files());
     let tables = metas.segments.iter().map(|segment| table_path(&segment.id().uuid_string()));
     names.extend(tables);
-    names.retain(|name| scratch.has(name));
-    names.sort();
-
-    // Replay what a searcher does on open, recording every byte range read.
-    let reader = index.reader_builder().reload_policy(ReloadPolicy::Manual).try_into().map_err(index_err)?;
-    let searcher: tantivy::Searcher = reader.searcher();
-    for segment in searcher.segment_readers() {
-        for (field, entry) in index.schema().fields() {
-            if entry.is_indexed() {
-                segment.inverted_index(field).map_err(index_err)?;
-            }
-        }
-        segment.get_store_reader(1).map_err(index_err)?;
-        let table = table_path(&segment.segment_id().uuid_string());
-        if scratch.get_file_handle(&table).is_ok_and(|table| table.len() as u64 <= HOT_TABLE_BYTES) {
-            recorder.atomic_read(&table).map_err(index_err)?;
+    replay(&index, scratch, &recorder, table_path)?;
+    let levels = Path::new(LEVELS_FILE);
+    if scratch.has(levels) {
+        names.push(levels.to_path_buf());
+        let file = LevelsFile::parse(&recorder.atomic_read(levels).map_err(index_err)?)?;
+        for level in file.levels {
+            let meta = level.meta.to_string().into_bytes();
+            let index = Index::open(LevelDirectory::with_meta(recorder.clone(), meta)).map_err(index_err)?;
+            names.extend(index.load_metas().map_err(index_err)?.list_segment_files());
+            names.extend(level.segments.values().map(|segment| path_of_links(segment)));
+            replay(&index, scratch, &recorder, path_of_links)?;
         }
     }
+    names.retain(|name| scratch.has(name));
+    names.sort();
     let recorded = recorder.take();
-    drop(searcher);
 
     let mut written = 0u64;
     let mut files = Vec::with_capacity(names.len());
@@ -218,6 +215,32 @@ fn write_split(scratch: &ScratchDirectory, out: &mut impl Write) -> Result<Layou
     Ok(Layout { size_bytes: written, footer_offset, num_docs })
 }
 
+/// Does what a searcher does when it opens an index, so that every range of
+/// bytes that takes is recorded. `beside` has the name of the file that goes
+/// with each segment.
+fn replay(
+    index: &Index,
+    scratch: &ScratchDirectory,
+    recorder: &RecordingDirectory,
+    beside: fn(&str) -> PathBuf,
+) -> Result<()> {
+    let reader = index.reader_builder().reload_policy(ReloadPolicy::Manual).try_into().map_err(index_err)?;
+    let searcher: tantivy::Searcher = reader.searcher();
+    for segment in searcher.segment_readers() {
+        for (field, entry) in index.schema().fields() {
+            if entry.is_indexed() {
+                segment.inverted_index(field).map_err(index_err)?;
+            }
+        }
+        segment.get_store_reader(1).map_err(index_err)?;
+        let table = beside(&segment.segment_id().uuid_string());
+        if scratch.get_file_handle(&table).is_ok_and(|table| table.len() as u64 <= HOT_TABLE_BYTES) {
+            recorder.atomic_read(&table).map_err(index_err)?;
+        }
+    }
+    Ok(())
+}
+
 /// Marks `deleted` as deleted in the index files a split was unpacked to, so
 /// merging leaves those documents out. `meta` is what unpacking returned;
 /// the result takes its place.
@@ -233,42 +256,67 @@ pub fn apply_deletes(meta: &[u8], deleted: &DeletedDocs, scratch: &ScratchDirect
     Ok(changed)
 }
 
-/// Writes a split's index files into `scratch`, except `meta.json`, which is
-/// returned so the caller can combine several splits into one index.
-pub fn unpack_split(data: &[u8], footer_offset: u64, scratch: &ScratchDirectory) -> Result<Vec<u8>> {
-    let (footer, _) = Footer::parse(&data[footer_offset as usize..])?;
-    let mut meta = None;
-    for file in &footer.files {
-        let bytes = &data[file.start as usize..file.end as usize];
-        if file.name == "meta.json" {
-            meta = Some(bytes.to_vec());
-        } else {
-            scratch.put(Path::new(&file.name), bytes.to_vec()).map_err(index_err)?;
+/// The files of a split that others have by the same name.
+#[derive(Debug, Default)]
+pub struct Unpacked {
+    /// `meta.json`
+    pub meta: Vec<u8>,
+    /// What it says about its nested objects, if it has any.
+    pub levels: Option<Vec<u8>>,
+}
+
+impl Unpacked {
+    /// Where to put the file `name`, if it is one of them.
+    fn place(&mut self, name: &str) -> Option<&mut Vec<u8>> {
+        match name {
+            "meta.json" => Some(&mut self.meta),
+            LEVELS_FILE => Some(self.levels.insert(Vec::new())),
+            _ => None,
         }
     }
-    meta.ok_or_else(|| Error::Index("split has no meta.json".into()))
+
+    fn complete(self) -> Result<Self> {
+        match self.meta.is_empty() {
+            true => Err(Error::Index("split has no meta.json".into())),
+            false => Ok(self),
+        }
+    }
+}
+
+/// Writes a split's index files into `scratch`, except those that are returned
+/// so the caller can combine several splits into one index.
+pub fn unpack_split(data: &[u8], footer_offset: u64, scratch: &ScratchDirectory) -> Result<Unpacked> {
+    let (footer, _) = Footer::parse(&data[footer_offset as usize..])?;
+    let mut unpacked = Unpacked::default();
+    for file in &footer.files {
+        let bytes = &data[file.start as usize..file.end as usize];
+        match unpacked.place(&file.name) {
+            Some(place) => *place = bytes.to_vec(),
+            None => scratch.put(Path::new(&file.name), bytes.to_vec()).map_err(index_err)?,
+        }
+    }
+    unpacked.complete()
 }
 
 /// Like [`unpack_split`], reading the split from a local file without
 /// loading it into memory.
-pub fn unpack_split_file(split: &Path, footer_offset: u64, scratch: &ScratchDirectory) -> Result<Vec<u8>> {
+pub fn unpack_split_file(split: &Path, footer_offset: u64, scratch: &ScratchDirectory) -> Result<Unpacked> {
     let mut source = File::open(split).map_err(index_err)?;
     let mut tail = Vec::new();
     source.seek(SeekFrom::Start(footer_offset)).map_err(index_err)?;
     source.read_to_end(&mut tail).map_err(index_err)?;
     let (footer, _) = Footer::parse(&tail)?;
     drop(tail);
-    let mut meta = None;
+    let mut unpacked = Unpacked::default();
     for file in &footer.files {
         source.seek(SeekFrom::Start(file.start)).map_err(index_err)?;
         let mut section = (&mut source).take(file.end - file.start);
-        if file.name == "meta.json" {
-            let mut bytes = Vec::new();
-            section.read_to_end(&mut bytes).map_err(index_err)?;
-            meta = Some(bytes);
-        } else {
-            scratch.receive(Path::new(&file.name), file.end - file.start, &mut section)?;
+        match unpacked.place(&file.name) {
+            Some(place) => {
+                section.read_to_end(place).map_err(index_err)?;
+            }
+            None => scratch.receive(Path::new(&file.name), file.end - file.start, &mut section)?,
         }
     }
-    meta.ok_or_else(|| Error::Index("split has no meta.json".into()))
+    unpacked.complete()
 }

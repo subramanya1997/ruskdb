@@ -19,7 +19,7 @@ use std::time::Duration;
 use futures::StreamExt;
 use parking_lot::Mutex;
 use ruskdb_common::{Error, Mapping, Problem, Result};
-use ruskdb_split::{Built, DocMapper, DocNumbers, Names, NewFields, ROUTING_FIELD, read_error};
+use ruskdb_split::{Built, DocMapper, DocNumbers, Names, NewFields, Objects, ROUTING_FIELD, read_error};
 use tantivy::{DocAddress, TantivyDocument};
 use tokio::sync::{Semaphore, oneshot};
 
@@ -435,7 +435,7 @@ impl Worker {
                 End::Kept => None,
                 End::Removed(change) | End::Written { change, .. } => Some(*change),
             };
-            if let End::Written { mut doc, times, bytes, routing, change } = end
+            if let End::Written { mut doc, objects, times, bytes, routing, change } = end
                 && missing.is_empty()
             {
                 if let Some(place) = change.place {
@@ -449,9 +449,13 @@ impl Worker {
                 let writer = {
                     let mut draft = self.draft.lock();
                     if draft.is_none() {
-                        *draft = Some(indexer::open(&self.ctx, &self.mapper)?);
+                        *draft = Some(indexer::open(&self.ctx, self.mapper.clone())?);
                     }
-                    draft.as_ref().expect("opened above").writer.clone()
+                    let draft = draft.as_mut().expect("opened above");
+                    if let Some(place) = change.place.filter(|_| !objects.is_empty()) {
+                        draft.objects.insert(place, objects);
+                    }
+                    draft.writer.clone()
                 };
                 writer.add_document(doc).map_err(|e| Error::Index(e.to_string()))?;
             }
@@ -548,6 +552,7 @@ enum End {
     Removed(Change),
     Written {
         doc: TantivyDocument,
+        objects: Vec<Objects>,
         times: Option<(i64, i64)>,
         bytes: usize,
         routing: Option<String>,
@@ -769,7 +774,7 @@ fn work_out(
             End::Removed(Change { place: None, version, remember: true })
         }
         (true, Some(now)) => match built.map_or_else(|| build(now.raw.as_deref().unwrap_or_default()), Ok) {
-            Ok(Built { doc, times, .. }) => {
+            Ok(Built { doc, objects, times, .. }) => {
                 let place = match now.seq_no {
                     SeqNo::Place(place) => Some(place),
                     SeqNo::Known(_) => None,
@@ -777,7 +782,7 @@ fn work_out(
                 let version = NewVersion::Exactly(now.version);
                 let change = Change { place, version, remember: false };
                 let bytes = now.raw.map_or(0, |raw| raw.len());
-                End::Written { doc, times, bytes, routing: now.routing, change }
+                End::Written { doc, objects, times, bytes, routing: now.routing, change }
             }
             // Checked before it got here. If it fails all the same, none of
             // it has happened.

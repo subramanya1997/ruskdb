@@ -13,6 +13,7 @@ mod grow;
 mod infer;
 mod local;
 mod mapper;
+mod nested;
 mod numbers;
 mod ranges;
 mod scratch;
@@ -22,15 +23,17 @@ mod values;
 mod written;
 
 pub use bundle::{
-    BuiltSplit, BuiltSplitFile, apply_deletes, build_split, build_split_file, unpack_split, unpack_split_file,
+    BuiltSplit, BuiltSplitFile, Unpacked, apply_deletes, build_split, build_split_file, unpack_split,
+    unpack_split_file,
 };
 pub use deletes::DeletedDocs;
 pub use directory::SplitDirectory;
 pub use document::{Built, NewFields};
 pub use flattened::{Keyed, column_and_key, value_range};
-pub use grow::{complete_lengths, widest_schema};
+pub use grow::{check_files, combine_metas, complete_lengths};
 pub use local::{SplitCache, SplitCacheStats};
 pub use mapper::{DocMapper, ID_FIELD, MappedField, SOURCE_FIELD, SystemFields, upper_ends};
+pub use nested::{Level, Links, MergedSegment, NestedParts, Objects, SplitLevel, write_objects};
 pub use numbers::{
     DocNumbers, IGNORED_FIELD, Names, PLACE_FIELD, ROUTING_FIELD, SegmentTable, SplitNumbers, Versions,
 };
