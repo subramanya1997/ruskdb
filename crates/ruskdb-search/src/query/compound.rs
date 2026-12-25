@@ -192,8 +192,8 @@ fn in_field(key: &str, error: Error) -> Error {
 #[derive(Debug, Clone)]
 pub(super) struct DemotingQuery {
     pub positive: Arc<dyn Query>,
-    negative: Arc<dyn Query>,
-    factor: Score,
+    pub negative: Arc<dyn Query>,
+    pub factor: Score,
 }
 
 impl Query for DemotingQuery {

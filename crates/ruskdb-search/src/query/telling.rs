@@ -10,6 +10,7 @@ use tantivy::query::{
 use tantivy::{Score, Term};
 
 use super::guarded::best_of;
+use super::handed_down::handed_down;
 use super::positions::Wanted;
 use super::scripts::asks_script;
 
@@ -36,8 +37,13 @@ impl Boosted {
 
 impl Query for Boosted {
     fn weight(&self, scoring: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
-        let inner = self.inner.weight(scoring)?;
-        Ok(if scoring.is_scoring_enabled() { Box::new(BoostWeight::new(inner, self.boost)) } else { inner })
+        if !scoring.is_scoring_enabled() {
+            return self.inner.weight(scoring);
+        }
+        match handed_down(self.inner(), self.boost) {
+            Some(query) => query.weight(scoring),
+            None => Ok(Box::new(BoostWeight::new(self.inner.weight(scoring)?, self.boost))),
+        }
     }
 
     fn query_terms<'a>(&'a self, visitor: &mut dyn FnMut(&'a Term, bool)) {

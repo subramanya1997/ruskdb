@@ -19,7 +19,7 @@ use self::decay::{Decay, DecayHere};
 use self::factor::{Factor, FactorHere};
 pub(super) use self::numbers::{FieldColumn, Numbers};
 use self::random::{Random, RandomHere};
-use super::constant::{no_match, unscored};
+use super::constant::{ConstantQuery, no_match, unscored};
 use super::mishap::Mishap;
 use super::pattern::boosted;
 use super::scripts::{ScoreRun, ScoreScript, asks_script};
@@ -102,6 +102,10 @@ pub(crate) struct FunctionScoreQuery {
 impl FunctionScoreQuery {
     /// A boost goes to the query. The functions count as they are.
     pub fn boosted(&self, boost: Score) -> Box<dyn Query> {
+        if boost == 0.0 {
+            // As good as a filter, in which nothing is boosted.
+            return ConstantQuery::boxed(Box::new(self.clone()), 0.0);
+        }
         Box::new(Self { query: boosted(self.query.box_clone(), boost).into(), ..self.clone() })
     }
 
@@ -454,8 +458,8 @@ impl<C: TwoSteps> FunctionScoreSteps<C> {
 
 impl<C: TwoSteps> TwoSteps for FunctionScoreSteps<C> {
     fn propose(&mut self, target: DocId) -> DocId {
-        let is_over = |part: &PartHere| matches!(&part.function, Here::Script(run) if run.is_over());
         self.known = None;
+        let is_over = |part: &PartHere| matches!(&part.function, Here::Script(run) if run.is_over());
         self.at = match self.is_over || self.parts.iter().any(is_over) {
             true => TERMINATED,
             false => self.inner.propose(target),

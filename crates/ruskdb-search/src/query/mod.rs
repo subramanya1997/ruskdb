@@ -19,6 +19,7 @@ mod full_text;
 pub(crate) mod functions;
 mod geo;
 pub(crate) mod guarded;
+mod handed_down;
 mod intervals;
 mod kinds;
 pub(crate) mod lookups;
