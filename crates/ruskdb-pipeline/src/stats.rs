@@ -56,14 +56,16 @@ pub struct PipelineCounters {
     /// became of them.
     pub taken: AtomicU64,
     pub made: AtomicU64,
-    /// Its processors, by kind and tag, in their order.
+    /// Its processors in their order. What they do about failures is part of
+    /// what they do.
     pub steps: Vec<(StepName, Arc<Counter>)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StepName {
     pub kind: &'static str,
-    pub tag: Option<String>,
+    /// The kind, with the tag and the pipeline that it calls.
+    pub label: String,
 }
 
 /// The counters of all pipelines of a node.

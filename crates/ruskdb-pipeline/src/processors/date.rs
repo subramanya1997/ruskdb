@@ -34,9 +34,10 @@ enum Format {
 #[derive(Debug, Clone)]
 struct Pattern {
     format: DateFormat,
-    /// The same with a year before it, if it has none. Java takes such dates
-    /// to be of this year.
-    with_year: Option<DateFormat>,
+    /// The same with a year before it, if it has none, and with what else is
+    /// missing of the first of January. Elasticsearch takes such dates to be
+    /// of this year.
+    completed: Option<(DateFormat, &'static str)>,
 }
 
 /// Which year it is, and when it was looked up.
@@ -70,9 +71,16 @@ impl Format {
 
     fn pattern(pattern: &str) -> Format {
         let compiled = compile(pattern).map(|format| {
-            let parts = pattern.split("||").map(|part| format!("uuuu {part}")).collect::<Vec<_>>();
-            let with_year = (!format.says_year()).then(|| compile(&parts.join("||")).ok()).flatten();
-            Box::new(Pattern { format, with_year })
+            let (before, missing) = match format.says_date() {
+                [true, ..] => ("", ""),
+                [_, true, true] => ("uuuu ", " "),
+                [_, false, true] => ("uuuu MM ", " 01 "),
+                [_, true, false] => ("uuuu dd ", " 01 "),
+                [_, false, false] => ("uuuu MM dd ", " 01 01 "),
+            };
+            let parts = pattern.split("||").map(|part| format!("{before}{part}")).collect::<Vec<_>>();
+            let completed = (!before.is_empty()).then(|| compile(&parts.join("||")).ok()).flatten();
+            Box::new(Pattern { format, completed: completed.map(|format| (format, missing)) })
         });
         Format::Pattern(compiled)
     }
@@ -101,10 +109,12 @@ impl Format {
                 Ok((i128::from(base) - 10) * NANOS + i128::from(nanos / 1_000_000 * 1_000_000))
             }
             Format::Pattern(compiled) => {
-                let Pattern { format, with_year } = &**compiled.as_ref().map_err(Clone::clone)?;
+                let Pattern { format, completed } = &**compiled.as_ref().map_err(Clone::clone)?;
                 locale.allows(format)?;
-                let read = match with_year {
-                    Some(format) => format.parse(&format!("{} {text}", this_year(zone)), Some(zone)),
+                let read = match completed {
+                    Some((format, missing)) => {
+                        format.parse(&format!("{}{missing}{text}", this_year(zone)), Some(zone))
+                    }
                     None => format.parse(text, Some(zone)),
                 };
                 read.map_err(|_| {

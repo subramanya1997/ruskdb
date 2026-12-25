@@ -1,6 +1,5 @@
 //! Pipelines as they are written down, made ready to run.
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use ruskdb_common::{Problem, StoredScripts};
@@ -27,6 +26,8 @@ pub struct Pipeline {
     pub on_failure: Vec<Step>,
     /// None if its runs are not counted.
     pub counters: Option<Arc<PipelineCounters>>,
+    /// Bytes that compiled expressions take in it.
+    pub room: usize,
 }
 
 /// A processor with everything around it.
@@ -52,7 +53,8 @@ pub struct Condition {
 
 /// What processors can refer to when they are made.
 pub struct Making<'a> {
-    pub scripts: &'a StoredScripts,
+    /// None if stored ones are not to be looked for.
+    scripts: Option<&'a StoredScripts>,
     steps: usize,
     /// Bytes that compiled expressions take so far.
     room: usize,
@@ -62,6 +64,16 @@ impl Pipeline {
     /// Reads a pipeline. The error is about the first processor that is
     /// wrong and has the others with it.
     pub fn new(id: &str, config: &Map, scripts: &StoredScripts) -> Result<Pipeline> {
+        Self::read(id, config, Some(scripts))
+    }
+
+    /// Reads a pipeline that was fine once. Scripts that it calls by name may
+    /// be gone since, which shows when it comes to them.
+    pub fn again(id: &str, config: &Map) -> Result<Pipeline> {
+        Self::read(id, config, None)
+    }
+
+    fn read(id: &str, config: &Map, scripts: Option<&StoredScripts>) -> Result<Pipeline> {
         let mut options = Options::new(config.clone());
         let access = match options.text_if_any("field_access_pattern")?.as_deref() {
             None | Some("classic") => Access::Classic,
@@ -90,43 +102,24 @@ impl Pipeline {
             let reason = format!("pipeline [{id}] cannot have an empty on_failure option defined");
             return Err(Problem::bad("parse_exception", reason));
         }
-        Ok(Pipeline { id: id.to_string(), access, steps, on_failure, counters: None })
+        Ok(Pipeline { id: id.to_string(), access, steps, on_failure, counters: None, room: making.room })
     }
 
     /// Has the runs of this pipeline counted from now on.
     pub fn counted(mut self, stats: &Stats) -> Pipeline {
-        fn each(steps: &mut [Step], visit: &mut impl FnMut(&mut Step)) {
-            for step in steps {
-                visit(step);
-                each(&mut step.on_failure, visit);
+        let name = |step: &Step| {
+            let mut label = step.kind.to_string();
+            for part in [&step.what.calls(), &step.tag].into_iter().flatten() {
+                label = label + ":" + part;
             }
+            StepName { kind: step.kind, label }
+        };
+        let counters = stats.counters(&self.id, self.steps.iter().map(name).collect());
+        for (step, (_, counter)) in self.steps.iter_mut().zip(&counters.steps) {
+            step.counter = Some(counter.clone());
         }
-        let mut names = Vec::new();
-        let mut name = |step: &mut Step| names.push(StepName { kind: step.kind, tag: step.tag.clone() });
-        each(&mut self.steps, &mut name);
-        each(&mut self.on_failure, &mut name);
-        let counters = stats.counters(&self.id, names);
-        let mut counted = counters.steps.iter().map(|(_, counter)| counter.clone());
-        let mut count = |step: &mut Step| step.counter = counted.next();
-        each(&mut self.steps, &mut count);
-        each(&mut self.on_failure, &mut count);
         self.counters = Some(counters);
         self
-    }
-
-    /// The kinds of processors in it, wherever they stand.
-    pub fn kinds(&self) -> HashSet<&'static str> {
-        fn collect(steps: &[Step], kinds: &mut HashSet<&'static str>) {
-            for step in steps {
-                kinds.insert(step.kind);
-                collect(&step.on_failure, kinds);
-                collect(step.what.inner(), kinds);
-            }
-        }
-        let mut kinds = HashSet::new();
-        collect(&self.steps, &mut kinds);
-        collect(&self.on_failure, &mut kinds);
-        kinds
     }
 }
 
@@ -236,7 +229,16 @@ impl Making<'_> {
             }
             _ => wrapped_illegal(why),
         })?;
-        match script.compile(self.scripts, context) {
+        let nothing_stored;
+        let scripts = match self.scripts {
+            Some(scripts) => scripts,
+            None if script.is_stored() => return Ok(script),
+            None => {
+                nothing_stored = StoredScripts::default();
+                &nothing_stored
+            }
+        };
+        match script.compile(scripts, context) {
             Err(why) if !(script.is_stored() && context == Context::ProcessorConditional) => Err(why),
             _ => Ok(script),
         }

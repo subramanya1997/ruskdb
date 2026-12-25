@@ -77,14 +77,20 @@ impl Processor for Call {
     fn run(&self, document: &mut Document, run: &mut Run) -> Result<Flow, Failed> {
         let name = self.name.render(document)?;
         let done = if run.may_run(&name)? { run.named(&name, document)? } else { None };
+        let reason = || format!("Pipeline processor configured for non-existent pipeline [{name}]");
         match done {
             Some(flow) => Ok(flow),
-            None if self.ignore_missing => Ok(Flow::Next),
-            None => {
-                let reason = format!("Pipeline processor configured for non-existent pipeline [{name}]");
-                Err(thrown("illegal_state_exception", reason).into())
+            None if self.ignore_missing => {
+                run.excuse(illegal(reason()), document)?;
+                Ok(Flow::Next)
             }
+            None if run.is_watched() => Err(illegal(reason()).into()),
+            None => Err(thrown("illegal_state_exception", reason()).into()),
         }
+    }
+
+    fn calls(&self) -> Option<String> {
+        Some(self.name.render(&Document::default()).unwrap_or_default())
     }
 }
 
@@ -93,7 +99,7 @@ impl Processor for Call {
 #[derive(Debug)]
 struct ForEach {
     field: Path,
-    step: [Step; 1],
+    step: Step,
     ignore_missing: bool,
 }
 
@@ -102,7 +108,7 @@ pub fn foreach(options: &mut Options, making: &mut Making) -> Made {
     let step = options.needed("processor")?;
     let ignore_missing = options.flag("ignore_missing", false)?;
     let step = making.only_step("processor", step)?;
-    Ok(Box::new(ForEach { field: Path::new(&field)?, step: [step], ignore_missing }))
+    Ok(Box::new(ForEach { field: Path::new(&field)?, step, ignore_missing }))
 }
 
 const VALUE: &str = "_value";
@@ -113,7 +119,7 @@ impl ForEach {
     fn one(&self, value: Value, document: &mut Document, run: &mut Run) -> Result<Value> {
         document.ingest.insert(VALUE.to_string(), value);
         // What went wrong went wrong here, to those who handle it.
-        let flow = run.unseen(|run| run.step(&self.step[0], document)).map_err(|failed| failed.problem)?;
+        let flow = run.unseen(|run| run.step(&self.step, document)).map_err(|failed| failed.problem)?;
         if flow == Flow::Drop {
             let reason = "a document cannot be dropped for one of the values in it";
             return Err(thrown("null_pointer_exception", reason));
@@ -181,9 +187,5 @@ impl Processor for ForEach {
         }
         document.set(&self.field, done?)?;
         Ok(Flow::Next)
-    }
-
-    fn inner(&self) -> &[Step] {
-        &self.step
     }
 }

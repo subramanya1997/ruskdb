@@ -48,14 +48,21 @@ enum Holder<'a> {
 }
 
 impl Document {
-    pub fn new(index: &str, id: Option<&str>, source: Map) -> Document {
+    /// Fails if the source has members that are metadata.
+    pub fn new(index: &str, id: Option<&str>, source: Map) -> Result<Document> {
+        let odd = METADATA.iter().filter_map(|key| Some(format!("{key}:{}", source.get(*key)?.show())));
+        let mut odd: Vec<String> = odd.collect();
+        odd.sort();
+        if !odd.is_empty() {
+            return Err(illegal(format!("unexpected metadata [{}] in source", odd.join(", "))));
+        }
         let mut meta = Map::new();
         meta.insert("_index".into(), index.into());
         if let Some(id) = id {
             meta.insert("_id".into(), id.into());
         }
         let size = source.values().map(Value::weight).sum();
-        Document { meta, source, size, ..Document::default() }
+        Ok(Document { meta, source, size, ..Document::default() })
     }
 
     pub fn source(&self) -> &Map {
@@ -549,7 +556,7 @@ mod tests {
 
     fn document(text: &str) -> Document {
         let Value::Map(source) = read(text).unwrap() else { panic!("{text}") };
-        Document::new("i", Some("1"), source)
+        Document::new("i", Some("1"), source).unwrap()
     }
 
     fn path(text: &str) -> Path {

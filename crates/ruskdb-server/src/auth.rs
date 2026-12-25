@@ -180,6 +180,12 @@ pub fn required_role(method: &Method, path: &str) -> Option<Role> {
         (Some("_scripts"), Some("painless")) if path == "/_scripts/painless/_execute" => {
             return Some(Role::Read);
         }
+        // Trying a pipeline out leaves nothing behind either. One could be
+        // called `_simulate`, but not be stored under that name.
+        (Some("_ingest"), Some("pipeline")) if path.ends_with("/_simulate") && *method == Method::POST => {
+            return Some(Role::Read);
+        }
+        (Some("_ingest"), _) => return Some(reading_or(Role::Admin)),
         // Continuing and ending searches, which are in the path or the body.
         (Some("_search"), Some("scroll")) | (Some("_pit"), None) => return Some(Role::Read),
         (Some("_validate"), Some("query")) | (Some("_render"), Some("template")) => return Some(Role::Read),
@@ -412,6 +418,12 @@ mod tests {
             (Method::POST, "/_resolve/index/logs"),
             (Method::GET, "/_scripts/a"),
             (Method::POST, "/_scripts/painless/_execute"),
+            (Method::GET, "/_ingest/pipeline"),
+            (Method::GET, "/_ingest/pipeline/a"),
+            (Method::POST, "/_ingest/pipeline/_simulate"),
+            (Method::POST, "/_ingest/pipeline/a/_simulate"),
+            (Method::GET, "/_ingest/processor/grok"),
+            (Method::GET, "/_info/ingest"),
             (Method::POST, "/_index_template/_simulate/a"),
             (Method::POST, "/_index_template/_simulate_index/a"),
         ] {
@@ -474,6 +486,10 @@ mod tests {
             (Method::PUT, "/_scripts/_search"),
             (Method::POST, "/_scripts/a/_execute"),
             (Method::DELETE, "/_scripts/painless"),
+            (Method::PUT, "/_ingest/pipeline/a"),
+            (Method::PUT, "/_ingest/pipeline/_simulate"),
+            (Method::PUT, "/_ingest/pipeline/_doc"),
+            (Method::DELETE, "/_ingest/pipeline/_search"),
             (Method::PUT, "/_data_stream/logs"),
             (Method::PUT, "/_data_stream/_search"),
             (Method::DELETE, "/_data_stream/_bulk"),

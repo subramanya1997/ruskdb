@@ -9,6 +9,21 @@ use crate::warnings::warn;
 
 pub(super) type Params = HashMap<String, String>;
 
+/// Refuses parameters that an endpoint does not have, besides those that say
+/// what the answer looks like.
+pub(super) fn only_known(path: &str, params: &Params, known: &[&str]) -> Result<()> {
+    let shared = ["pretty", "human", "error_trace", "filter_path", "format"];
+    let is_known = |name: &str| known.contains(&name) || shared.contains(&name);
+    let mut others: Vec<String> =
+        params.keys().filter(|name| !is_known(name)).map(|name| format!("[{name}]")).collect();
+    others.sort();
+    if others.is_empty() {
+        return Ok(());
+    }
+    let word = if others.len() == 1 { "parameter" } else { "parameters" };
+    Err(Error::invalid(format!("request [{path}] contains unrecognized {word}: {}", others.join(", "))))
+}
+
 /// Whether a parameter that is on or off is on. Naming it is enough.
 pub(super) fn flag(params: &Params, name: &str) -> bool {
     params.get(name).is_some_and(|value| value != "false")

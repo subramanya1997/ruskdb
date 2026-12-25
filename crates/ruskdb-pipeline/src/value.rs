@@ -6,6 +6,7 @@
 use std::fmt::Write;
 
 use indexmap::IndexMap;
+use ruskdb_common::Problem;
 
 pub type Map = IndexMap<String, Value>;
 
@@ -247,6 +248,27 @@ pub struct Unreadable {
     pub column: usize,
     /// None if the text just ends.
     pub why: Option<String>,
+}
+
+impl Unreadable {
+    /// What Elasticsearch says about such a text.
+    pub fn of(self, text: &str) -> Problem {
+        let (line, column) = (self.line, self.column);
+        let shown: String = text.chars().take(500).collect();
+        let place = format!("\n at [Source: (String)\"{shown}\"; line: {line}, column: {column}]");
+        let (kinds, reason, cause) = match self.why {
+            None => (
+                ["x_content_e_o_f_exception", "json_e_o_f_exception"],
+                "Unexpected end of file".to_string(),
+                format!("Unexpected end-of-input{place}"),
+            ),
+            Some(why) => {
+                let why = format!("{why}{place}");
+                (["x_content_parse_exception", "json_parse_exception"], why.clone(), why)
+            }
+        };
+        Problem::bad(kinds[0], format!("[{line}:{column}] {reason}")).because(Problem::bad(kinds[1], cause))
+    }
 }
 
 /// Reads text that is one JSON value.

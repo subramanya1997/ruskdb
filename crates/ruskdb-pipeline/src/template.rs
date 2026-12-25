@@ -249,7 +249,7 @@ mod tests {
         let source =
             r#"{"a.b":1,"a":{"b":2,"c":{"d":[1,"x",{"y":null}]}},"q":"\"\n","n":null,"f":1e20,"_x":7}"#;
         let Value::Map(source) = read(source).unwrap() else { panic!() };
-        let mut document = Document::new("i", Some("1"), source);
+        let mut document = Document::new("i", Some("1"), source).unwrap();
         document.ingest.insert("timestamp".into(), "now".into());
         for name in [
             "a.b",

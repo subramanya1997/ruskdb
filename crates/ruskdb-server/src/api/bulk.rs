@@ -166,10 +166,13 @@ fn parse_bulk(
         };
         let line = match op {
             "delete" => "",
-            _ => lines
-                .next()
-                .map(|(_, line)| line)
-                .ok_or_else(|| Error::invalid(format!("action on line {} has no document", number + 1)))?,
+            _ => match lines.next() {
+                Some((_, line)) => line,
+                // Elasticsearch passes over a last action without a document.
+                None if body.ends_with('\n') => break,
+                // This one may have been cut off.
+                None => return Err(Error::invalid("The bulk request must be terminated by a newline [\\n]")),
+            },
         };
         let option = |name: &str| match meta.get(name) {
             None | Some(Value::Null) => None,

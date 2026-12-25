@@ -43,9 +43,14 @@ pub fn parse_bytes(text: &str) -> Result<i64, Problem> {
             None => outside(format!("Values greater than {} bytes are not supported", i64::MAX)),
         };
     }
-    let is_fraction = number.contains('.') && !number.ends_with('.') && power > 0;
-    match number.parse::<f64>().ok().filter(|_| is_fraction) {
-        Some(number) => Ok((number * factor as f64) as i64),
+    let decimals = number.split_once('.').map_or(0, |(_, decimals)| decimals.len());
+    match number.parse::<f64>().ok().filter(|number| number.is_finite() && power > 0) {
+        Some(parsed) if parsed < 0.0 => Err(refused("")),
+        Some(_) if decimals > 2 => Err(Problem::bad(
+            "parse_exception",
+            format!("failed to parse setting [Ingest Field] with more than two decimals in value [{text}]"),
+        )),
+        Some(parsed) => Ok((parsed * factor as f64).ceil() as i64),
         None => {
             let why = format!("For input string: \"{number}\"");
             Err(refused("").because(Problem::bad("number_format_exception", why)))
@@ -59,10 +64,13 @@ mod tests {
 
     #[test]
     fn sizes() {
-        for (text, bytes) in [("1.5kb", 1536), ("3G", 3 << 30), (" 5 kb ", 5120), ("-1", -1), ("0b", 0)] {
+        for (text, bytes) in
+            [("1.5kb", 1536), ("3G", 3 << 30), (" 5 kb ", 5120), ("-1", -1), ("0b", 0), ("1.1kb", 1127)]
+        {
             assert_eq!(parse_bytes(text).unwrap(), bytes);
         }
-        for text in ["12", "", "kb", "1.5b", "-5kb", "9999999pb", "1zb", "nanb", "infb"] {
+        for text in ["12", "", "kb", "1.5b", "-5kb", "9999999pb", "1zb", "nanb", "infkb", "-1.5kb", "1.234kb"]
+        {
             assert!(parse_bytes(text).is_err(), "{text}");
         }
     }

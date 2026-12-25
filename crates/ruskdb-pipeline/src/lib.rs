@@ -27,7 +27,7 @@
 //! let config = map(r#"{"processors":[{"grok":{"field":"line","patterns":["%{IP:ip} %{INT:ms:int}"]}}]}"#);
 //! let scripts = Default::default();
 //! let pipeline = Pipeline::new("times", &config, &scripts)?;
-//! let mut document = Document::new("logs", Some("1"), map(r#"{"line":"10.0.0.1 37"}"#));
+//! let mut document = Document::new("logs", Some("1"), map(r#"{"line":"10.0.0.1 37"}"#))?;
 //! let flow = Run::new(&NoOthers, &scripts).pipeline(&pipeline, &mut document)?;
 //! assert_eq!(flow, Flow::Next);
 //! let mut json = String::new();

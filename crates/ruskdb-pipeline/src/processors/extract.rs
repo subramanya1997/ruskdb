@@ -17,7 +17,7 @@ use crate::path::Path;
 use crate::pipeline::Making;
 use crate::run::{Failed, Flow, Run};
 use crate::template::Field;
-use crate::value::{Map, Unreadable, Value, read_first};
+use crate::value::{Map, Value, read_first};
 
 #[derive(Debug)]
 struct GrokStep {
@@ -26,6 +26,8 @@ struct GrokStep {
     /// Where the values go, by the names in the patterns.
     targets: BTreeMap<String, Path>,
     trace: bool,
+    /// Texts have to match, but nothing is taken from them.
+    validate_only: bool,
     ignore_missing: bool,
 }
 
@@ -46,6 +48,7 @@ pub fn grok(options: &mut Options, making: &mut Making) -> Made {
     let patterns =
         options.list("patterns")?.ok_or_else(|| wrong("patterns", "required property is missing"))?;
     let trace = options.flag("trace_match", false)?;
+    let validate_only = options.flag("validate_only", false)?;
     let ignore_missing = options.flag("ignore_missing", false)?;
     let ecs = match options.text_if_any("ecs_compatibility")?.as_deref() {
         None | Some("disabled") => false,
@@ -76,7 +79,7 @@ pub fn grok(options: &mut Options, making: &mut Making) -> Made {
     making.takes(grok.room())?;
     let targets = grok.names().map(|name| Ok((name.to_string(), Path::new(name)?)));
     let targets = targets.collect::<Result<_>>()?;
-    Ok(Box::new(GrokStep { field: Path::new(&field)?, grok, targets, trace, ignore_missing }))
+    Ok(Box::new(GrokStep { field: Path::new(&field)?, grok, targets, trace, validate_only, ignore_missing }))
 }
 
 /// The value of a group, as the type that the pattern asks for.
@@ -105,7 +108,7 @@ impl Processor for GrokStep {
             return Err(illegal(reason).into());
         };
         let mut values: Vec<(&Path, Value)> = Vec::new();
-        for group in &found {
+        for group in found.iter().filter(|_| !self.validate_only) {
             let Some(path) = self.targets.get(group.name) else { continue };
             let value = typed(group)?;
             match values.iter_mut().find(|(known, _)| known.text == path.text) {
@@ -235,6 +238,9 @@ fn trimmed_by<'t>(text: &'t str, by: &Option<Expression>) -> Result<std::borrow:
 impl Processor for KeyValue {
     fn run(&self, document: &mut Document, run: &mut Run) -> Result<Flow, Failed> {
         let path = self.field.path(document)?;
+        if !self.ignore_missing && !document.has(&path) {
+            return Err(illegal(format!("field [{}] doesn't exist", path.text)).into());
+        }
         let Some(text) = document.text(&path, self.ignore_missing)? else { return Ok(Flow::Next) };
         let target = self.target.as_ref().map(|target| target.path(document)).transpose()?;
         let start = target.map_or(String::new(), |target| format!("{}.", target.text)) + &self.prefix;
@@ -429,21 +435,6 @@ pub fn json(options: &mut Options, _: &mut Making) -> Made {
     Ok(Box::new(Json { field: Path::new(&field)?, target, to_root, merge, allow_duplicates, strict }))
 }
 
-/// What Elasticsearch says about text that is not JSON.
-fn not_json(text: &str, why: Unreadable) -> Problem {
-    let (line, column) = (why.line, why.column);
-    let shown: String = text.chars().take(500).collect();
-    let place = format!("\n at [Source: (String)\"{shown}\"; line: {line}, column: {column}]");
-    match why.why {
-        None => {
-            Problem::bad("x_content_e_o_f_exception", format!("[{line}:{column}] Unexpected end of file"))
-                .because(Problem::bad("json_e_o_f_exception", format!("Unexpected end-of-input{place}")))
-        }
-        Some(why) => Problem::bad("x_content_parse_exception", format!("[{line}:{column}] {why}{place}"))
-            .because(Problem::bad("json_parse_exception", format!("{why}{place}"))),
-    }
-}
-
 impl Json {
     fn read(&self, value: &Value) -> Result<Value> {
         if value.is_null() {
@@ -457,14 +448,14 @@ impl Json {
                 &shown
             }
         };
-        let (value, rest) = read_first(text, self.allow_duplicates).map_err(|why| not_json(text, why))?;
+        let (value, rest) = read_first(text, self.allow_duplicates).map_err(|why| why.of(text))?;
         if self.strict && !rest.is_empty() {
             let reason =
                 format!("The input {text} is not valid JSON and the strict_json_parsing parameter is true");
             let problem = illegal(reason);
             return Err(match read_first(rest, false) {
                 Ok(_) => problem,
-                Err(why) => problem.because(not_json(rest, why)),
+                Err(why) => problem.because(why.of(rest)),
             });
         }
         Ok(value)

@@ -7,7 +7,7 @@ use ruskdb_common::Problem;
 use crate::config::Options;
 use crate::document::Document;
 use crate::error::Result;
-use crate::pipeline::{Making, Step};
+use crate::pipeline::Making;
 use crate::run::{Failed, Flow, Run};
 
 mod convert;
@@ -22,9 +22,9 @@ mod text;
 pub trait Processor: Debug + Send + Sync {
     fn run(&self, document: &mut Document, run: &mut Run) -> Result<Flow, Failed>;
 
-    /// The processors it holds.
-    fn inner(&self) -> &[Step] {
-        &[]
+    /// The pipeline it calls, as far as that is known without a document.
+    fn calls(&self) -> Option<String> {
+        None
     }
 }
 

@@ -13,6 +13,7 @@ pub mod logging;
 mod machine;
 mod manage;
 mod node;
+mod pipelines;
 mod resize;
 mod rollover;
 mod streams;

@@ -98,21 +98,33 @@ impl Dissect {
         }
         let mut rest = text.strip_prefix(self.start.as_str())?;
         let mut found: Vec<(&Key, &str)> = Vec::new();
-        for (at, key) in self.keys.iter().enumerate() {
-            let last = at + 1 == self.keys.len();
+        let mut keys = self.keys.iter();
+        while let Some(key) = keys.next() {
             if key.delimiter.is_empty() {
                 // Without a delimiter only the last key can end anywhere.
-                if !last {
+                if keys.len() > 0 {
                     return None;
                 }
                 found.push((key, rest));
                 break;
             }
-            let (value, after) = rest.split_once(key.delimiter.as_str())?;
+            let delimiter = key.delimiter.as_str();
+            let (value, after) = rest.split_once(delimiter)?;
             found.push((key, value));
             rest = after;
-            while key.padded && rest.starts_with(key.delimiter.as_str()) {
-                rest = &rest[key.delimiter.len()..];
+            // The same delimiter again belongs to the padding, or else to a
+            // key without a value, whatever should stand behind that one.
+            let mut padded = key.padded;
+            while let Some(after) = rest.strip_prefix(delimiter) {
+                if !padded {
+                    let Some(empty) = keys.next() else { break };
+                    found.push((empty, ""));
+                    padded = empty.padded;
+                    if keys.len() == 0 {
+                        return Some(self.result(&found));
+                    }
+                }
+                rest = after;
             }
         }
         Some(self.result(&found))
@@ -196,6 +208,10 @@ mod tests {
         assert_eq!(show("%{a->} %{b}", "", "x    y"), "a=x;b=y");
         assert_eq!(show("%{a} %{b}", "", "xy"), "-");
         assert_eq!(show("%{a},%{b},%{c}", "", "1,,3"), "a=1;b=;c=3");
+        assert_eq!(show("%{a},%{b} %{c}", "", "1,,2 3"), "a=1;b=;c=2 3");
+        assert_eq!(show("%{a},%{b->},%{c}", "", "1,,,3"), "a=1;b=;c=3");
+        assert_eq!(show("%{a} %{b}", "", "x  y"), "a=x;b=");
+        assert_eq!(show("%{a},%{b},", "", "1,,"), "a=1;b=");
         assert_eq!(show("%{?a} %{} %{b}", "", "1 2 3"), "b=3");
         assert_eq!(show("%{a}, %{b};", "", "1, 2"), "-");
     }

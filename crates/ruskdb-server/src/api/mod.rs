@@ -17,6 +17,7 @@ mod error;
 mod field_caps;
 mod health;
 mod index;
+mod ingest;
 mod keys;
 mod maintain;
 mod manage;
@@ -230,6 +231,7 @@ pub fn router(node: Node) -> Router {
                 .delete(templates::delete_legacy_template),
         )
         .merge(about_scripts())
+        .merge(about_pipelines())
         .route("/_refresh", get(maintain::refresh_all).post(maintain::refresh_all))
         .route("/{index}/_refresh", get(maintain::refresh).post(maintain::refresh))
         .route("/_flush", get(maintain::flush_all).post(maintain::flush_all))
@@ -310,6 +312,16 @@ fn about_scripts() -> Router<Node> {
             get(scripts::get).put(scripts::put).post(scripts::put).delete(scripts::delete),
         )
         .route("/_scripts/{id}/{context}", put(scripts::put_for).post(scripts::put_for))
+}
+
+fn about_pipelines() -> Router<Node> {
+    Router::new()
+        .route("/_ingest/pipeline", get(ingest::get_all))
+        .route("/_ingest/pipeline/{id}", get(ingest::get).put(ingest::put).delete(ingest::delete))
+        .route("/_ingest/pipeline/_simulate", get(ingest::simulate).post(ingest::simulate))
+        .route("/_ingest/pipeline/{id}/_simulate", get(ingest::simulate_known).post(ingest::simulate_known))
+        .route("/_ingest/processor/grok", get(ingest::grok))
+        .route("/_info/{targets}", get(nodes::totals))
 }
 
 fn tables() -> Router<Node> {

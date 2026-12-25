@@ -19,6 +19,7 @@ use crate::by_query;
 use crate::cluster::Transient;
 use crate::counters::AllCounters;
 use crate::identity::Identity;
+use crate::pipelines::Workshop;
 use crate::tasks::Tasks;
 use crate::templates::Content;
 use crate::warnings;
@@ -92,6 +93,8 @@ pub struct Node {
     pub(crate) transient: Transient,
     /// What takes a while and is going on.
     pub(crate) tasks: Tasks,
+    /// Pipelines that are ready to run, and what they have done here.
+    pub(crate) workshop: Arc<Workshop>,
     /// Turns at holding a page of documents, for what goes through many.
     pub(crate) pages: Arc<Semaphore>,
     /// Finished search responses by (indexes, their versions, request).
@@ -155,6 +158,7 @@ impl Node {
             counters: AllCounters::default(),
             transient: Transient::default(),
             tasks: Tasks::default(),
+            workshop: Arc::default(),
             pages: Arc::new(Semaphore::new(by_query::PAGES)),
             results,
         })

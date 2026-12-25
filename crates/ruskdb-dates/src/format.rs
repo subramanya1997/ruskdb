@@ -82,15 +82,22 @@ impl DateFormat {
         &self.pattern
     }
 
-    /// Whether every pattern has a year, so that a text says which one.
-    pub fn says_year(&self) -> bool {
-        let is_year = |field: Field| matches!(field, Field::YearOfEra | Field::Year | Field::WeekYear);
-        let says = |item: &Item| match item {
-            Item::Number { field, .. } => is_year(*field) || *field == Field::JulianDay,
-            Item::ShortYear { .. } => true,
-            _ => false,
+    /// Whether every pattern has a year, a month and a day of the month, so
+    /// that a text says which ones.
+    pub fn says_date(&self) -> [bool; 3] {
+        use Field::*;
+        let years = [YearOfEra, Year, WeekYear, JulianDay];
+        let months = [Quarter, Month, DayOfYear, JulianDay, Week];
+        let days = [Day, DayOfYear, JulianDay, AlignedWeek, Week, WeekOfMonth];
+        let says = |fields: &[Field]| {
+            let says = |item: &Item| match item {
+                Item::Number { field, .. } | Item::Text { field, .. } => fields.contains(field),
+                Item::ShortYear { field, .. } => fields.contains(field),
+                _ => false,
+            };
+            self.all_items(|items| has(items, &says))
         };
-        self.all_items(|items| has(items, &says))
+        [says(&years), says(&months), says(&days)]
     }
 
     /// Whether it has names of months, days or parts of the day, which
@@ -103,7 +110,8 @@ impl DateFormat {
     fn all_items(&self, holds: impl Fn(&[Item]) -> bool) -> bool {
         self.readers.iter().all(|reader| match reader {
             Reader::Pattern { items, .. } => holds(items),
-            // They start with the year and have no names.
+            // They start with the year, may leave out the rest and have no
+            // names.
             _ => holds(&[Item::ShortYear { field: Field::Year, reserved: 0 }]),
         })
     }

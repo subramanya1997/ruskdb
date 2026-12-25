@@ -23,6 +23,8 @@ pub const MAX_TIME: Duration = Duration::from_secs(30);
 /// waiting to be written, and that a simulation may keep.
 pub const MAX_ROOM: usize = 512 << 20;
 
+const CIRCLE: &str = "graph_structure_exception";
+
 /// Finds pipelines by name.
 pub trait Pipelines {
     fn find(&self, id: &str) -> Result<Option<Arc<Pipeline>>>;
@@ -204,18 +206,21 @@ impl<'r> Run<'r> {
     pub fn may_run(&self, id: &str) -> Result<bool> {
         let there = self.pipelines.find(id)?.is_some();
         if there && self.stack.iter().any(|running| running == id) {
-            return Err(crate::error::thrown(
-                "graph_structure_exception",
-                format!("Cycle detected for pipeline: {id}"),
-            ));
+            return Err(crate::error::thrown(CIRCLE, format!("Cycle detected for pipeline: {id}")));
         }
         if self.stack.len() >= MOST_NESTED {
             return Err(crate::error::thrown(
-                "graph_structure_exception",
+                CIRCLE,
                 format!("Too many nested pipelines. Cannot have more than {MOST_NESTED} nested pipelines"),
             ));
         }
         Ok(there)
+    }
+
+    /// Whether someone looks on. Elasticsearch words some errors otherwise
+    /// then.
+    pub fn is_watched(&self) -> bool {
+        self.seen.is_some()
     }
 
     pub fn running(&self) -> Option<&str> {
@@ -324,7 +329,10 @@ impl<'r> Run<'r> {
         };
         let ignored = step.ignore_failure && self.over.is_none();
         let status = if ignored { Status::ErrorIgnored } else { Status::Error };
-        let inner_told = tells_itself && self.seen.as_ref().is_some_and(|seen| seen.len() > place + 1);
+        // Of pipelines that call each other in a circle only that is told.
+        let inner_told = tells_itself
+            && failed.problem.kind != CIRCLE
+            && self.seen.as_ref().is_some_and(|seen| seen.len() > place + 1);
         if !inner_told {
             if tells_itself && let Some(seen) = &mut self.seen {
                 seen.truncate(place);
@@ -371,6 +379,16 @@ impl<'r> Run<'r> {
             document: document.cloned(),
         });
         self.keep(256 + document.map_or(0, Document::size))
+    }
+
+    /// Tells those who look on that a processor had nothing to do, and that
+    /// this is fine.
+    pub fn excuse(&mut self, why: Problem, document: &Document) -> Result<()> {
+        let Some(last) = self.seen.as_mut().and_then(|seen| seen.last_mut()) else { return Ok(()) };
+        last.status = Status::ErrorIgnored;
+        last.error = Some(why);
+        last.document = Some(document.clone());
+        self.keep(document.size())
     }
 
     // Scripts.
