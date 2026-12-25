@@ -798,6 +798,13 @@ An index without vectors has no such file, and nothing looks for one.
   (`index.mapping.exclude_source_vectors`). They are kept as they were
   written, so nothing is lost to rounding when a document is updated or
   copied. `fields` and `docvalue_fields` read the file of vectors.
+  A mapping whose `_source` is to be kept without its vectors (`includes`,
+  `excludes`) saves the space, and loses none: they are read from the file of
+  vectors and put back into the source when a document is updated or copied,
+  or when they are asked for. The index has a `sparse_vector` by token and not
+  by document, so that one is held apart from the source, with the weights as
+  the index has them. With `exclude_source_vectors: false` a mapping means
+  what it says, and what it leaves out is gone with the next update.
 - **Scripts** read the same file, a window of documents at a time, and compare
   vectors with functions of their own (`cosineSimilarity`, `dotProduct`,
   `l1norm`, `l2norm`, `hamming`).

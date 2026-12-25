@@ -102,6 +102,7 @@ impl Source {
             includes: includes.or(named).map(names).unwrap_or_default(),
             excludes: excludes.map(names).unwrap_or_default(),
             exclude_vectors,
+            ..SourceFilter::default()
         };
         Ok(Some(if filter == SourceFilter::default() { Self::Whole } else { Self::Fields(filter) }))
     }

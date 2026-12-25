@@ -12,6 +12,7 @@ pub mod features;
 mod flattened;
 mod grow;
 mod infer;
+mod left_out;
 mod local;
 mod mapper;
 mod numbers;
@@ -33,6 +34,7 @@ pub use document::{Built, NewFields};
 pub use features::FeatureField;
 pub use flattened::{Keyed, column_and_key, value_range, without_keys};
 pub use grow::{complete_lengths, widest_schema};
+pub use left_out::{LeftOut, returns_as_written};
 pub use local::{SplitCache, SplitCacheStats};
 pub use mapper::{DocMapper, ID_FIELD, MappedField, SOURCE_FIELD, SystemFields, upper_ends};
 pub use numbers::{

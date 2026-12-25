@@ -7,7 +7,7 @@ use std::ops::Bound;
 use ruskdb_analysis::{Analyzer, Expansion, Registry, TantivyAnalyzer};
 use ruskdb_common::{
     DOC_COUNT, Error, FieldMapping, FieldType, IndexConfig, IndexMode, KeptSource, Kind, Leaf, Part, Problem,
-    Result, Routing, TIMESTAMP, java_text, mapping_error,
+    Result, Routing, SourceFilter, TIMESTAMP, java_text, mapping_error,
 };
 use ruskdb_dates::{DateError, DateFormat};
 use ruskdb_geo::Rules;
@@ -24,6 +24,7 @@ use crate::document::{Node, Tree};
 use crate::features::FeatureField;
 use crate::flattened::{Flat, with_keys};
 use crate::infer::{as_problem, check_templates};
+use crate::left_out::{LeftOut, left_out, with_vectors};
 use crate::numbers::{IGNORED_FIELD, PLACE_FIELD, ROUTING_FIELD};
 use crate::series::{self, Series, dimension_keys};
 use crate::values::{DATE_FORMAT, DATE_NANOS_FORMAT, Reading, Scalar};
@@ -224,6 +225,9 @@ pub struct DocMapper {
     registry: Registry,
     routing: Routing,
     kept_source: KeptSource,
+    pub(crate) left_out: Vec<LeftOut>,
+    /// See [`keep_for_update`](Self::keep_for_update).
+    pub(crate) with_vectors: Option<SourceFilter>,
     format: u32,
     mode: IndexMode,
     pub(crate) tree: Tree,
@@ -728,6 +732,7 @@ impl DocMapper {
                 stored.filter_map(|field| names.get(&field.stored_as)).copied().collect();
             owners.into_iter().for_each(|owner| fields[owner].held_apart = true);
         }
+        let left_out = left_out(config, &kept_source, &vectors, &features);
         let timestamp =
             config.timestamp_field.as_ref().and_then(|ts| names.get(ts)).map(|n| fields[*n].field);
         let required_time = config.mapping.wants_timestamp().then(|| names.get(TIMESTAMP).copied()).flatten();
@@ -750,7 +755,9 @@ impl DocMapper {
             format: config.format,
             mode: config.mode(),
             routing: Routing::of(config),
+            with_vectors: with_vectors(&kept_source, &left_out),
             kept_source,
+            left_out,
             series,
         })
     }

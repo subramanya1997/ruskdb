@@ -23,6 +23,11 @@ impl<'a> Held<'a> {
         Self { source: read(source), apart: read(apart) }
     }
 
+    /// What is held apart under this name.
+    pub fn apart(&self, name: &str) -> Vec<&Value> {
+        self.apart.values(name)
+    }
+
     /// The values that are held apart for a field, if there are any.
     pub fn stored(&self, field: &MappedField) -> Option<Vec<&Value>> {
         let there = field.stored && self.apart.fields.contains_key(&field.stored_as);

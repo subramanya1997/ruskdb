@@ -212,7 +212,9 @@ impl Fetcher {
             score: candidate.score,
             ..Hit::default()
         };
-        self.read_source(mapper.source_of(&stored), mapper.held_apart(&stored), &mut hit)?;
+        let vector = |name: &str| opened.vector(split.searcher(), segment, name, doc);
+        let source = self.vectors.put_back(mapper, &stored, vector)?;
+        self.read_source(source.as_deref(), mapper.held_apart(&stored), &mut hit)?;
         // What `fields` shows is not shown again as `docvalue_fields` would,
         // but values that are stored are followed by those.
         let from_source: Vec<String> = match self.columns.is_empty() {

@@ -213,23 +213,19 @@ impl Documents {
         Ok(named.column.get_or_init(|| column))
     }
 
-    fn vector(&self, named: &Named, doc: DocId) -> Result<Option<Numbers>, String> {
+    fn vector(&self, named: &Named, doc: DocId) -> ruskdb_common::Result<Option<Numbers>> {
         let Some(segment) = &self.segment else { return Ok(None) };
         let vectors = match named.vectors.get() {
             Some(vectors) => vectors,
             None => {
-                let open = || {
-                    let id = segment.segment_id();
-                    let searcher = self.splits.with(id)?;
-                    let vectors = SegmentVectors::open(searcher.index().directory(), &id.uuid_string())?;
-                    vectors.field(&named.name).cloned().map(VectorReader::new).transpose()
-                };
-                let vectors = open().map_err(|error| self.unreadable(error))?;
+                let id = segment.segment_id();
+                let searcher = self.splits.with(id)?;
+                let vectors = SegmentVectors::open(searcher.index().directory(), &id.uuid_string())?;
+                let vectors = vectors.field(&named.name).cloned().map(VectorReader::new).transpose()?;
                 named.vectors.get_or_init(|| vectors.map(RefCell::new))
             }
         };
-        let Some(vectors) = vectors else { return Ok(None) };
-        vectors.borrow_mut().of(doc).map_err(|error| self.unreadable(error))
+        vectors.as_ref().map_or(Ok(None), |vectors| vectors.borrow_mut().of(doc))
     }
 
     fn document(&self, doc: DocId) -> Result<Option<TantivyDocument>, String> {
@@ -281,7 +277,7 @@ impl Host for Documents {
             return Ok(());
         }
         if named.held.is_none() {
-            match self.vector(&named, doc)? {
+            match self.vector(&named, doc).map_err(|error| self.unreadable(error))? {
                 Some(Numbers::Floats(floats)) => out.push_vector(&floats),
                 Some(Numbers::Bytes(bytes)) => {
                     out.push_vector(&bytes.into_iter().map(f32::from).collect::<Vec<_>>());
@@ -369,8 +365,18 @@ impl Host for Documents {
         }
         let Some(stored) = self.document(doc)? else { return Ok(None) };
         // Where it is not kept there is an empty one.
-        let source = self.fields.mapper.source_of(&stored).unwrap_or("{}");
-        Ok(Some(Cow::Owned(source.to_owned())))
+        let mapper = &self.fields.mapper;
+        let source = mapper.source_of(&stored).unwrap_or("{}");
+        let vector = |name: &str| match self.column(name).map_err(Error::Internal)? {
+            Some(Column { id, .. }) => {
+                let named = self.named.borrow()[id].clone();
+                self.vector(&named, doc)
+            }
+            None => Ok(None),
+        };
+        let source = mapper.put_back(source, mapper.held_apart(&stored), mapper.left_out(), vector);
+        let source = source.map_err(|error| self.unreadable(error))?;
+        Ok(Some(Cow::Owned(source.into_owned())))
     }
 
     /// As Java hashes the name of an index and the number of a shard.
