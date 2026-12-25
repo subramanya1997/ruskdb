@@ -67,7 +67,7 @@ fn read(given: &Value, space: Space) -> Result<Numbers, String> {
     };
     let items = match given {
         Value::String(text) => {
-            let numbers = ruskdb_vector::decode(text, element, Some(wanted))?;
+            let numbers = ruskdb_vector::decode_query(text, element, wanted)?;
             return fits(numbers.dims(element)).map(|()| numbers);
         }
         Value::Array(items) => &items[..],

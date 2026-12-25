@@ -305,25 +305,15 @@ fn read_index(value: Value, element: Element, dims: Option<usize>, path: &str) -
     } else if matches!(name, "bbq_hnsw" | "bbq_flat") || bits == Some(1) {
         out.insert("rescore_vector".into(), json!({"oversample": 3.0}));
     }
-    // Said about any of them, as long as it is not wanted.
-    if let Some(value) = given.remove("on_disk_rescore") {
-        let wanted = match &value {
-            Value::Bool(wanted) => *wanted,
-            Value::String(text) if text == "true" => true,
-            Value::String(text) if text == "false" => false,
-            other => {
-                return Err(refused(format!(
-                    "Failed to parse value [{}] as only [true] or [false] are allowed.",
-                    java_text(other)
-                )));
-            }
-        };
-        if wanted && !takes("on_disk_rescore") {
+    // Said about any of them, the first as long as it is not wanted.
+    for option in ["on_disk_rescore", "on_disk_merge"] {
+        if !given.remove(option).map_or(Ok(false), |value| flag(&value))? {
+            continue;
+        }
+        if option == "on_disk_rescore" && !takes(option) {
             return Err(refused("on_disk_rescore is only supported for indexed and quantized vector types"));
         }
-        if wanted {
-            out.insert("on_disk_rescore".into(), true.into());
-        }
+        out.insert(option.into(), true.into());
     }
     if !given.is_empty() {
         let given: Vec<String> =
@@ -350,6 +340,20 @@ fn read_index(value: Value, element: Element, dims: Option<usize>, path: &str) -
         }
     }
     Ok(Value::Object(out))
+}
+
+/// Whether something is wanted, which `null` leaves open.
+fn flag(value: &Value) -> Result<bool> {
+    match value {
+        Value::Null => Ok(false),
+        Value::Bool(wanted) => Ok(*wanted),
+        Value::String(text) if text == "true" => Ok(true),
+        Value::String(text) if text == "false" => Ok(false),
+        other => Err(refused(format!(
+            "Failed to parse value [{}] as only [true] or [false] are allowed.",
+            java_text(other)
+        ))),
+    }
 }
 
 fn read_oversample(value: &Value) -> Result<f64> {
@@ -485,6 +489,11 @@ mod tests {
                     "cluster_size": 384, "flat_index_threshold": -1, "default_visit_percentage": 0.0, "bits": 4,
                     "on_disk_rescore": true}}),
             ),
+            (
+                json!({"index_options": {"type": "flat", "on_disk_merge": true, "on_disk_rescore": null}}),
+                json!({"index": true, "similarity": "cosine",
+                    "index_options": {"type": "flat", "on_disk_merge": true}}),
+            ),
         ] {
             let found = field(given.clone()).unwrap();
             assert_eq!(Value::Object(found.options.clone()), wanted, "{given}");
@@ -513,6 +522,10 @@ mod tests {
             (
                 json!({"index_options": {"type": "int8_hnsw", "rescore_vector": {"oversample": 0.5}}}),
                 "oversample must be greater than 1 or exactly 0",
+            ),
+            (
+                json!({"index_options": {"type": "flat", "on_disk_merge": 1}}),
+                "parse value [1] as only [true]",
             ),
             (json!({"dims": 5, "index_options": {"type": "int4_flat"}}), "even dimensions; provided=5"),
             (json!({"dims": 5, "index_options": {"type": "bbq_flat"}}), "fewer than 64; provided=5"),

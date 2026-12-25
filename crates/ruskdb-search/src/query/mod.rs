@@ -70,6 +70,9 @@ struct Settings {
     max_regex_length: usize,
     /// Values of a `terms` clause.
     max_terms_count: usize,
+    /// Whether a field that is not mapped is one nobody has a value in,
+    /// rather than a mistake.
+    takes_unmapped: bool,
 }
 
 impl Settings {
@@ -82,6 +85,10 @@ impl Settings {
         Self {
             max_regex_length: number("max_regex_length", 1000).min(MAX_REGEX_LENGTH),
             max_terms_count: number("max_terms_count", 65_536),
+            takes_unmapped: config
+                .settings
+                .get("query.parse.allow_unmapped_fields")
+                .is_none_or(|value| value.as_bool() != Some(false) && value.as_str() != Some("false")),
         }
     }
 }
@@ -162,7 +169,10 @@ pub(crate) struct Span {
 
 impl QueryBuilder {
     pub fn new(mapper: DocMapper) -> Self {
-        Self::with_settings(mapper, Settings { max_regex_length: 1000, max_terms_count: 65_536 })
+        Self::with_settings(
+            mapper,
+            Settings { max_regex_length: 1000, max_terms_count: 65_536, takes_unmapped: true },
+        )
     }
 
     /// For an index as it is set up.
@@ -197,6 +207,9 @@ impl QueryBuilder {
                 Err(refused(format!("Field [{name}] of type [dense_vector] doesn't support term queries")))
             }
             None if NOT_SEARCHED.contains(&name) => Err(not_yet(format!("searching the field [{name}]"))),
+            None if !self.settings.takes_unmapped => {
+                Err(unfit(format!("No field mapping can be found for the field with name [{name}]")))
+            }
             None => Err(Problem::bad(UNMAPPED, format!("no mapping found for field [{name}]")).into()),
         }
     }

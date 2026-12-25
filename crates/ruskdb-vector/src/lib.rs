@@ -11,7 +11,7 @@ mod score;
 mod text;
 
 pub use score::Scorer;
-pub use text::{decode, encode};
+pub use text::{decode, decode_query, encode};
 
 /// What the numbers of a vector are held as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

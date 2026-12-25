@@ -32,6 +32,7 @@ impl QueryBuilder {
             Some(field) => Ok(Some((&field.name, &field.vector))),
             None => match self.field(name) {
                 Err(Error::Problem(problem)) if problem.kind == UNMAPPED => Ok(None),
+                Err(error) if self.mapper().mapped(name).is_none() => Err(error),
                 _ => Err(refused("[knn] queries are only supported on [dense_vector] fields")),
             },
         }

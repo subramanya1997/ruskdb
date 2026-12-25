@@ -168,7 +168,12 @@ impl Building<'_> {
     }
 
     pub(super) fn term_clause(&self, body: &Value) -> Result<Box<dyn Query>> {
-        let (name, value, options) = field_clause("term", body, "value", &["case_insensitive"])?;
+        // The value goes by two names.
+        let key = match one_field("term", body)?.1 {
+            Value::Object(map) if !map.contains_key("value") && map.contains_key("term") => "term",
+            _ => "value",
+        };
+        let (name, value, options) = field_clause("term", body, key, &["case_insensitive"])?;
         let any_case = options.flag("case_insensitive", false)?;
         let query = self.lenient_field(name, || {
             if any_case { self.any_case(name, value) } else { self.exact(name, value) }

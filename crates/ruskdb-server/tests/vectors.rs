@@ -278,3 +278,63 @@ async fn sources_keep_their_vectors_to_themselves() {
     let copied = api.ok("GET", "/to/_mapping", Value::Null).await;
     assert_eq!(copied["to"]["mappings"]["properties"]["v"]["type"], "float");
 }
+
+/// Text is read as what it can stand for, which in a first document decides
+/// how many dimensions there are.
+#[tokio::test(flavor = "multi_thread")]
+async fn vectors_may_be_written_as_text() {
+    let api = Api::new();
+    let fields = json!({ "b": { "type": "dense_vector", "element_type": "byte" }, "v": { "type": "dense_vector", "dims": 3 } });
+    api.ok("PUT", "/t", json!({ "mappings": { "properties": fields } })).await;
+    api.ok("PUT", "/t/_doc/1", json!({ "b": "0102", "v": "P4AAAEAAAABAQAAA" })).await;
+    let mapped = api.ok("GET", "/t/_mapping", Value::Null).await;
+    assert_eq!(mapped["t"]["mappings"]["properties"]["b"]["dims"], 3);
+    let shown = api.ok("POST", "/t/_search", json!({ "fields": ["b", "v"] })).await;
+    let shown = &shown["hits"]["hits"][0]["fields"];
+    assert_eq!((&shown["b"], &shown["v"]), (&json!([-45, 93, 54]), &json!([1.0, 2.0, 3.0])));
+
+    let near =
+        |field: &str, to: &str| json!({ "query": { "knn": { "field": field, "query_vector": to, "k": 1 } } });
+    for (field, to) in [("b", "d35d36"), ("b", "0102"), ("v", "010203"), ("v", "P4AAAEAAAABAQAAA")] {
+        let found = api.found("/t", &near(field, to)).await;
+        assert!(found.len() == 1 && (found[0].1 - 1.0).abs() < 1e-6, "{field} {to}: {found:?}");
+    }
+    let (status, answer) = api.call("POST", "/t/_search", near("v", "0102")).await;
+    assert_eq!(status, 400);
+    assert!(answer.to_string().contains("dimensions [2] than the expected [3]"), "{answer}");
+}
+
+/// An index may want to hear of fields it does not have.
+#[tokio::test(flavor = "multi_thread")]
+async fn unmapped_fields_are_empty_or_mistakes() {
+    let api = Api::new();
+    let strict = json!({ "settings": { "index.query.parse.allow_unmapped_fields": false },
+        "mappings": { "properties": { "n": { "type": "integer" } } } });
+    api.ok("PUT", "/strict", strict).await;
+    api.ok("PUT", "/lenient", json!({})).await;
+    for index in ["strict", "lenient"] {
+        api.ok("PUT", &format!("/{index}/_doc/1"), json!({ "n": 1 })).await;
+    }
+    let knn = json!({ "field": "none", "query_vector": [1, 2], "k": 1, "num_candidates": 1 });
+    for body in [
+        json!({ "knn": knn }),
+        json!({ "query": { "knn": knn } }),
+        json!({ "query": { "term": { "none": { "term": "x" } } } }),
+        json!({ "query": { "match": { "none": "x" } } }),
+        json!({ "query": { "range": { "none": { "gte": 1 } } } }),
+        json!({ "query": { "bool": { "should": [{ "prefix": { "none": "x" } }] } } }),
+    ] {
+        assert_eq!(api.found("/lenient", &body).await, [], "{body}");
+        let (status, answer) = api.call("POST", "/strict/_search", body.clone()).await;
+        let reason = &answer["error"]["root_cause"][0]["reason"];
+        assert_eq!(
+            (status, reason),
+            (400, &json!("No field mapping can be found for the field with name [none]")),
+            "{body}: {answer}"
+        );
+    }
+    let there = json!({ "query": { "bool": { "must_not": [{ "exists": { "field": "none" } }] } } });
+    assert_eq!(api.found("/strict", &there).await.len(), 1);
+    let known = json!({ "query": { "term": { "n": { "term": 1 } } } });
+    assert_eq!(api.found("/strict", &known).await.len(), 1);
+}
