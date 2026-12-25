@@ -6,26 +6,21 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use ruskdb_common::{Error, Result};
 use ruskdb_metastore::Expand;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::ApiResult;
 use super::asked::{Asked, expand};
+use super::tasks::opaque_id;
 use crate::Node;
-use crate::by_query::{self, Kind, Request};
-
-/// What the client calls its request.
-pub(super) fn opaque_id(headers: &HeaderMap) -> Option<String> {
-    headers.get("x-opaque-id").and_then(|id| id.to_str().ok()).map(str::to_owned)
-}
+use crate::auth::MayCreate;
+use crate::by_query::{self, Begun, Kind, Request};
 
 async fn run(node: &Node, request: Request, headers: &HeaderMap) -> ApiResult<Response> {
-    let (kind, waits) = (request.kind.clone(), request.options.wait);
-    let (id, running) = by_query::start(node, request, opaque_id(headers))?;
-    if !waits {
-        return Ok(Json(json!({ "task": id })).into_response());
-    }
-    // It goes on if the client does not wait that long.
-    let response = running.await.map_err(Error::internal)??;
+    let kind = request.kind.clone();
+    let response = match by_query::start(node, request, opaque_id(headers)).await? {
+        Begun::InBackground(id) => return Ok(Json(json!({ "task": id })).into_response()),
+        Begun::Awaited(running) => running.await.map_err(Error::internal)??,
+    };
     let status = StatusCode::from_u16(response.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     Ok((status, Json(response.describe(Some(&kind)))).into_response())
 }
@@ -53,4 +48,15 @@ pub(super) async fn update(
     asked: Asked,
 ) -> ApiResult<Response> {
     run(&node, read(Kind::Update, &index, &asked)?, &headers).await
+}
+
+/// `POST /_reindex`.
+pub(super) async fn copy(
+    State(node): State<Node>,
+    MayCreate(may_create): MayCreate,
+    headers: HeaderMap,
+    asked: Asked,
+) -> ApiResult<Response> {
+    let body = if asked.body.is_empty() { Value::Null } else { asked.json()? };
+    run(&node, Request::read_copy(&asked.path, &asked.params, body, may_create)?, &headers).await
 }

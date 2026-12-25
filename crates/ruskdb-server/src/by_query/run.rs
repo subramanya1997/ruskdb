@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use parking_lot::Mutex;
 use ruskdb_common::{Error, Result};
-use ruskdb_search::request::{Slice, SortKey};
+use ruskdb_search::request::{self, Slice, SortKey};
 use ruskdb_search::{Hit, Scope, SearchRequest, Snapshot, TrackTotal};
 use serde_json::Value;
 use tokio::task::JoinSet;
@@ -108,10 +108,25 @@ impl Operation {
         }
     }
 
+    /// Copies must not end up among what is being copied.
+    async fn check_target(&self, node: &Node, snapshot: &Snapshot) -> Result<()> {
+        let Kind::Copy(target) = &self.request.kind else { return Ok(()) };
+        match node.index_to_write(&target.index, target.require_alias).await {
+            Ok(index) if snapshot.indexes().any(|source| source == index) => {
+                let reason = format!("reindex cannot write into an index its reading from [{index}]");
+                Err(request::failed(&[reason]))
+            }
+            Err(error) if target.require_alias => Err(error),
+            // If there is something wrong with it, every document will say so.
+            _ => Ok(()),
+        }
+    }
+
     pub async fn run(self: &Arc<Self>, node: Node, task: Arc<Task>) -> Result<Response> {
         let started = Instant::now();
         let scope = Scope { expression: &self.request.indexes, expand: self.request.expand };
         let snapshot = node.search.snapshot(scope, PAUSE).await?;
+        self.check_target(&node, &snapshot).await?;
         let run = Arc::new(Run { node, operation: self.clone(), snapshot, task });
         let parts = futures::future::join_all(self.slices.iter().map(|part| run.go_through(part))).await;
         parts.into_iter().collect::<Result<()>>()?;

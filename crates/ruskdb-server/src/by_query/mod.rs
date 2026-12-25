@@ -13,6 +13,7 @@
 //!
 //! It runs as a task of the node, whether or not the client waits for it.
 
+mod copy;
 mod request;
 mod response;
 mod run;
@@ -21,11 +22,11 @@ mod write;
 
 use std::sync::Arc;
 
-use ruskdb_common::Result;
+use ruskdb_common::{Error, Result};
 use tokio::task::JoinHandle;
 
 pub(crate) use request::{Kind, Request, per_second};
-pub(crate) use response::Response;
+pub(crate) use response::{Response, speed};
 use run::Operation;
 
 use crate::Node;
@@ -49,27 +50,36 @@ fn about(request: &Request, opaque_id: Option<String>) -> About {
     About { action, description, cancellable: true, opaque_id }
 }
 
-/// Begins an operation and returns the id of its task. It is seen through
-/// whether or not anybody waits for it.
-pub(crate) fn start(
-    node: &Node,
-    request: Request,
-    opaque_id: Option<String>,
-) -> Result<(String, JoinHandle<Result<Response>>)> {
-    let about = about(&request, opaque_id);
+/// An operation that has begun.
+pub(crate) enum Begun {
+    /// It is seen through even if nobody waits for it to the end.
+    Awaited(JoinHandle<Result<Response>>),
+    /// The id of its task, by which its result can be asked for.
+    InBackground(String),
+}
+
+pub(crate) async fn start(node: &Node, request: Request, opaque_id: Option<String>) -> Result<Begun> {
+    let (about, waits) = (about(&request, opaque_id), request.options.wait);
     let operation = Arc::new(Operation::new(request));
-    let task = node.tasks.begin(&node.identity.id, about, operation.clone())?;
-    let (id, node) = (task.id.clone(), node.clone());
-    let running = tokio::spawn(async move {
-        let result = operation.run(node, task.clone()).await;
-        let tells = task.progress.status().unwrap_or_default();
+    let registered = node.tasks.begin(&node.identity.id, about, operation.clone())?;
+    let (task, own) = (registered.clone(), node.clone());
+    let work = async move {
+        let result = operation.run(own, task.clone()).await;
+        let status = task.progress.status().unwrap_or_default();
         match &result {
-            Ok(_) => tracing::info!(task = task.id, what = task.about.description, status = %tells, "done"),
+            Ok(_) => tracing::info!(task = task.id, what = task.about.description, %status, "done"),
             Err(error) => {
-                tracing::warn!(task = task.id, what = task.about.description, %error, status = %tells, "failed");
+                tracing::warn!(task = task.id, what = task.about.description, %error, %status, "failed");
             }
         }
         result
-    });
-    Ok((id, running))
+    };
+    if waits {
+        return Ok(Begun::Awaited(tokio::spawn(async move {
+            let _registered = registered;
+            work.await
+        })));
+    }
+    let work = async move { serde_json::to_value(work.await?.describe(None)).map_err(Error::internal) };
+    Ok(Begun::InBackground(node.in_background(registered, work).await?))
 }

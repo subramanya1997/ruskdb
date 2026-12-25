@@ -262,6 +262,9 @@ impl Node {
         if let Err(error) = self.metastore.registry().purge(SWEEP_GRACE).await {
             tracing::warn!(%error, "could not remove old versions of the registry");
         }
+        if let Err(error) = self.sweep_tasks().await {
+            tracing::warn!(%error, "could not look through the records of tasks");
+        }
         let is_there = |name: &str| self.metastore.cached(name).is_some_and(|manifest| !manifest.deleted);
         self.counters.retain(is_there);
         for name in self.metastore.list_names().await? {

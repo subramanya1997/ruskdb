@@ -73,8 +73,9 @@ pub(super) enum Of<'a> {
     Kind(&'a Kind),
 }
 
-/// As short as it was written: the next `f64` has many more digits.
-fn short(per_second: f32) -> Value {
+/// Documents per second as they are written, as short as they were: the next
+/// `f64` has many more digits.
+pub(crate) fn speed(per_second: f32) -> Value {
     match per_second.is_finite() {
         true => per_second.to_string().parse::<f64>().unwrap_or_default().into(),
         false => json!(-1.0),
@@ -111,7 +112,7 @@ impl Status {
             put("throttled", time_text(whole_millis(self.waited)).into());
         }
         put("throttled_millis", (self.waited.as_millis() as u64).into());
-        put("requests_per_second", short(self.per_second));
+        put("requests_per_second", speed(self.per_second));
         if let Some(why) = self.cancelled {
             put("canceled", why.into());
         }

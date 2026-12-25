@@ -7,7 +7,7 @@ use ruskdb_search::{Params, SearchRequest, TrackTotal};
 use serde_json::{Map, Value};
 
 /// Documents in a page, unless the request says otherwise.
-const PAGE: usize = 1000;
+pub(super) const PAGE: usize = 1000;
 /// Slices one operation may be split into.
 const MAX_SLICES: u32 = 1024;
 
@@ -79,7 +79,7 @@ pub(crate) struct Options {
 }
 
 /// Options in the URL of every operation.
-const COMMON: &[&str] = &[
+pub(super) const COMMON: &[&str] = &[
     "max_docs",
     "refresh",
     "requests_per_second",

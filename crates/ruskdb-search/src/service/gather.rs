@@ -190,7 +190,7 @@ impl SearchService {
             None => None,
         };
         // Documents asked for by id are as many as there are ids.
-        if !request.about {
+        if !request.about || request.page_bytes.is_some() {
             check_windows(ctx, request).map_err(Stop::Index)?;
         }
         let mapper = ctx.builder.mapper();

@@ -1,5 +1,8 @@
 //! What a node is doing that takes a while: how far it has come, and how to
-//! end it.
+//! end it. What goes on without anybody waiting for it is also known to the
+//! other nodes, see [`records`].
+
+mod records;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -11,6 +14,8 @@ use ruskdb_common::{Error, Result};
 use ruskdb_metastore::now_ms;
 use serde_json::{Value, json};
 use tokio::sync::watch;
+
+pub(crate) use records::{Id, Record};
 
 /// Tasks that may run at once. Each costs memory, however slow it is.
 const MAX_RUNNING: usize = 1000;
@@ -114,13 +119,9 @@ impl Task {
 #[derive(Default)]
 struct Inner {
     last: AtomicU64,
-    running: Mutex<Running>,
-}
-
-#[derive(Default)]
-struct Running {
-    tasks: BTreeMap<u64, Arc<Task>>,
-    stopping: bool,
+    running: Mutex<BTreeMap<u64, Arc<Task>>>,
+    /// Changed only while `running` is held.
+    stopping: watch::Sender<bool>,
 }
 
 /// The tasks of a node.
@@ -143,7 +144,7 @@ impl std::ops::Deref for Registered {
 
 impl Drop for Registered {
     fn drop(&mut self) {
-        self.tasks.0.running.lock().tasks.remove(&self.task.number);
+        self.tasks.0.running.lock().remove(&self.task.number);
         self.task.ended.send_replace(true);
     }
 }
@@ -168,30 +169,35 @@ impl Tasks {
     pub fn begin(&self, node: &str, about: About, progress: Arc<dyn Progress>) -> Result<Registered> {
         let task = Arc::new(self.unlisted(node, about, progress));
         let mut running = self.0.running.lock();
-        if running.stopping {
+        if *self.0.stopping.borrow() {
             return Err(Error::Unavailable(BY_SHUTDOWN.into()));
         }
-        if running.tasks.len() >= MAX_RUNNING {
+        if running.len() >= MAX_RUNNING {
             let reason = format!("too many tasks are running, at most [{MAX_RUNNING}] may at once");
             return Err(ruskdb_common::Problem::new(429, "es_rejected_execution_exception", reason).into());
         }
-        running.tasks.insert(task.number, task.clone());
+        running.insert(task.number, task.clone());
         Ok(Registered { task, tasks: self.clone() })
     }
 
     pub fn running(&self) -> Vec<Arc<Task>> {
-        self.0.running.lock().tasks.values().cloned().collect()
+        self.0.running.lock().values().cloned().collect()
     }
 
     pub fn get(&self, number: u64) -> Option<Arc<Task>> {
-        self.0.running.lock().tasks.get(&number).cloned()
+        self.0.running.lock().get(&number).cloned()
     }
 
     /// Ends every task that can be, and lets no other begin.
     pub fn stop(&self) {
-        let mut running = self.0.running.lock();
-        running.stopping = true;
-        running.tasks.values().for_each(|task| task.cancel(BY_SHUTDOWN));
+        let running = self.0.running.lock();
+        self.0.stopping.send_replace(true);
+        running.values().for_each(|task| task.cancel(BY_SHUTDOWN));
+    }
+
+    /// Returns once the node is about to stop, which may be never.
+    pub async fn until_stopping(&self) {
+        let _ = self.0.stopping.subscribe().wait_for(|stopping| *stopping).await;
     }
 
     /// Waits for what [`stop`](Self::stop) has ended.

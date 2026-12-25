@@ -30,6 +30,7 @@ pub(crate) mod settings;
 mod shape;
 mod shards;
 mod stats;
+mod tasks;
 mod templates;
 mod tree;
 
@@ -45,6 +46,7 @@ use serde_json::{Value, json};
 pub(crate) use error::describe;
 pub use error::{ApiError, classify};
 pub(crate) use settings::replicas;
+pub(crate) use tasks::who;
 
 use crate::Node;
 
@@ -106,6 +108,12 @@ pub fn router(node: Node) -> Router {
         .route("/{index}/_count", get(search::count).post(search::count))
         .route("/{index}/_delete_by_query", post(by_query::delete))
         .route("/{index}/_update_by_query", post(by_query::update))
+        .route("/_reindex", post(by_query::copy).get(tasks::list_copying))
+        .route("/_reindex/{id}", get(tasks::get_copying))
+        .route("/_reindex/{id}/_cancel", post(tasks::cancel_copying))
+        .route("/_reindex/{id}/_rethrottle", post(tasks::rethrottle))
+        .route("/_delete_by_query/{id}/_rethrottle", post(tasks::rethrottle))
+        .route("/_update_by_query/{id}/_rethrottle", post(tasks::rethrottle))
         .route("/_stats", get(stats::all))
         .route("/_stats/{metrics}", get(stats::all_metrics))
         .route("/{index}/_stats", get(stats::of_index))
@@ -234,10 +242,10 @@ fn about_the_cluster() -> Router<Node> {
         .route("/_nodes/{names}/stats", get(nodes::stats_of))
         .route("/_nodes/{names}/stats/{metrics}", get(nodes::stats_of_metrics))
         .route("/_nodes/{names}/stats/{metrics}/{of_indexes}", get(nodes::stats_of_index_metrics))
-        .route("/_tasks", get(nodes::tasks))
-        .route("/_tasks/_cancel", post(nodes::cancel_tasks))
-        .route("/_tasks/{id}", get(nodes::task))
-        .route("/_tasks/{id}/_cancel", post(nodes::task))
+        .route("/_tasks", get(tasks::list))
+        .route("/_tasks/_cancel", post(tasks::cancel_all))
+        .route("/_tasks/{id}", get(tasks::get))
+        .route("/_tasks/{id}/_cancel", post(tasks::cancel))
 }
 
 fn tables() -> Router<Node> {

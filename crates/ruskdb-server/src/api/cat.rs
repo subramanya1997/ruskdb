@@ -17,6 +17,7 @@ use super::stats::Wanted;
 use super::{ApiResult, settings, shards};
 use crate::Node;
 use crate::counters::{Count, Tally};
+use crate::tasks::Record;
 
 type Columns = &'static [(&'static str, &'static str, &'static str)];
 
@@ -703,7 +704,7 @@ const TASKS: Columns = &[
     ("node", "n", "+what the node calls itself"),
     ("version", "v", "version of RuskDB"),
     ("x_opaque_id", "x", "what the request was marked with"),
-    ("description", "desc", "more about it; nothing in this case"),
+    ("description", "desc", "more about it"),
 ];
 
 pub(super) async fn tasks(
@@ -712,29 +713,33 @@ pub(super) async fn tasks(
     headers: HeaderMap,
 ) -> ApiResult<Response> {
     let rows = async || {
-        let Some(task) = super::nodes::listing(&node, &params, &headers) else { return Ok(Vec::new()) };
-        let text = |name: &str| Cell::from(task[name].as_str());
-        let (id, started) = (&task["id"], task["start_time_in_millis"].as_u64().unwrap_or(0));
-        let nanos = task["running_time_in_nanos"].as_u64().unwrap_or(0);
-        let who = &node.identity;
-        Ok(vec![vec![
-            id.as_u64().into(),
-            text("action"),
-            format!("{}:{id}", who.id).into(),
-            "-".into(),
-            text("type"),
-            started.into(),
-            time_of_day(started)?,
-            nanos.into(),
-            crate::units::time_text(nanos.into()).into(),
-            who.id.clone().into(),
-            who.ip().into(),
-            port(&node).into(),
-            who.name.clone().into(),
-            env!("CARGO_PKG_VERSION").into(),
-            task["headers"]["X-Opaque-Id"].as_str().into(),
-            text("description"),
-        ]])
+        let row = |record: &Record| {
+            let task = &record.task;
+            let text = |name: &str| Cell::from(task[name].as_str());
+            let started = task["start_time_in_millis"].as_u64().unwrap_or(0);
+            let nanos = task["running_time_in_nanos"].as_u64().unwrap_or(0);
+            let address = record.who["ip"].as_str().unwrap_or_default();
+            let (ip, port) = address.rsplit_once(':').unwrap_or((address, ""));
+            Ok(vec![
+                task["id"].as_u64().into(),
+                text("action"),
+                record.id().into(),
+                "-".into(),
+                text("type"),
+                started.into(),
+                time_of_day(started)?,
+                nanos.into(),
+                crate::units::time_text(nanos.into()).into(),
+                record.node().into(),
+                ip.into(),
+                Some(port).filter(|port| !port.is_empty()).into(),
+                record.who["name"].as_str().into(),
+                env!("CARGO_PKG_VERSION").into(),
+                task["headers"]["X-Opaque-Id"].as_str().into(),
+                text("description"),
+            ])
+        };
+        super::tasks::listed(&node, &params, &headers).await?.iter().map(row).collect()
     };
     let mut columns = columns(TASKS);
     if let Some(description) = columns.last_mut().filter(|_| flag(&params, "detailed")) {
