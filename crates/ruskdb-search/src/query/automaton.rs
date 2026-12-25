@@ -575,11 +575,23 @@ pub(crate) fn prefixes(texts: &[&str], any_case: bool, effort: &mut Effort) -> R
     Ok(nfa.finish(whole, effort)?.called(text))
 }
 
-/// `text` itself, in any case.
-pub(crate) fn any_case(text: &str, effort: &mut Effort) -> Result<Matcher, TooComplex> {
+/// `text` in any case, after `before` just as it is. It may go on if
+/// `is_beginning`.
+pub(crate) fn any_case(
+    before: &str,
+    text: &str,
+    is_beginning: bool,
+    effort: &mut Effort,
+) -> Result<Matcher, TooComplex> {
     let mut nfa = Nfa::new();
-    let whole = nfa.text(text, true)?;
-    Ok(nfa.finish(whole, effort)?.called(text))
+    let called = if is_beginning { format!("{before}{text}*") } else { format!("{before}{text}") };
+    let (before, text) = (nfa.text(before, false)?, nfa.text(text, true)?);
+    let mut whole = nfa.then(before, text);
+    if is_beginning {
+        let rest = nfa.any_text()?;
+        whole = nfa.then(whole, rest);
+    }
+    Ok(nfa.finish(whole, effort)?.called(called))
 }
 
 /// `*` is any text, `?` any letter, and `\` makes the next letter literal.
@@ -648,7 +660,11 @@ mod tests {
             assert!(!matches(pattern, word), "{pattern} {word}");
         }
         assert!(wildcard("QU?ck*", true).unwrap().matches("quICKly"));
-        assert!(any_case("É", &mut Effort::new(100)).unwrap().matches("é"));
+        assert!(any_case("", "É", false, &mut Effort::new(100)).unwrap().matches("é"));
+        let begun = any_case("K\0", "ab", true, &mut Effort::new(100)).unwrap();
+        for (word, fits) in [("K\0Abc", true), ("k\0abc", false), ("K\0a", false), ("K\0", false)] {
+            assert_eq!(begun.matches(word), fits, "{word:?}");
+        }
         assert!(prefix("QU", true).unwrap().matches("quick"));
         assert!(!prefix("QU", false).unwrap().matches("quick"));
     }

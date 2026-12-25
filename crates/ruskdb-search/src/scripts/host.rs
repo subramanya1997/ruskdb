@@ -12,7 +12,6 @@ use ruskdb_split::{
     DocMapper, ID_FIELD, IGNORED_FIELD, MappedField, ROUTING_FIELD, ip_text, read_error, to_half,
 };
 use serde_json::Value;
-use tantivy::columnar::StrColumn;
 use tantivy::schema::Value as _;
 use tantivy::store::StoreReader;
 use tantivy::{DateTime, DocId, SegmentReader, TantivyDocument};
@@ -20,6 +19,7 @@ use tantivy::{DateTime, DocId, SegmentReader, TantivyDocument};
 use crate::fetch::{Held as Stored, Values as Opened, stored_values};
 use crate::query::mishap::Mishap;
 use crate::ranking::Held;
+use crate::texts::Texts;
 
 /// Blocks of stored documents a script has at hand.
 const STORE_BLOCKS: usize = 2;
@@ -35,11 +35,11 @@ pub(crate) struct Fields {
 }
 
 impl Fields {
-    /// How a field is held and what scripts take it for, or why its values
-    /// cannot be read document by document.
-    fn find(&self, name: &str) -> Result<Option<(Held, FieldKind)>, String> {
+    /// The column of a field, how it is held and what scripts take it for, or
+    /// why its values cannot be read document by document.
+    fn find<'a>(&'a self, name: &'a str) -> Result<Option<(Cow<'a, str>, Held, FieldKind)>, String> {
         match name {
-            "_index" | IGNORED_FIELD => return Ok(Some((Held::Text, FieldKind::Keyword))),
+            "_index" | IGNORED_FIELD => return Ok(Some((name.into(), Held::Text, FieldKind::Keyword))),
             ID_FIELD => {
                 return Err(
                     "Fielddata access on the _id field is disallowed, you can re-enable it by updating \
@@ -55,10 +55,11 @@ impl Fields {
             }
             _ => {}
         }
-        let Some(field) = self.mapper.mapped(name) else { return Ok(None) };
+        let Some((field, column)) = self.mapper.holder(name) else { return Ok(None) };
+        let name = field.name.as_str();
         match Held::of(field.kind).filter(|_| field.fast) {
             Some(held) => match kind_of(field) {
-                Some(kind) => Ok(Some((held, kind))),
+                Some(kind) => Ok(Some((column, held, kind))),
                 None => Err(format!("the range field [{name}] cannot be read by scripts yet")),
             },
             None if field.field_type == FieldType::Text => Err(format!(
@@ -104,6 +105,8 @@ fn kind_of(field: &MappedField) -> Option<FieldKind> {
 /// A field a script has named.
 struct Named {
     name: Box<str>,
+    /// The name to open its column by.
+    column_name: Box<str>,
     held: Held,
     kind: FieldKind,
     /// Opened once a value is asked for.
@@ -177,7 +180,7 @@ impl Documents {
         }
         let column = match &self.segment {
             Some(segment) => {
-                Opened::open(segment, &named.name, named.held).map_err(|e| self.unreadable(e))?
+                Opened::open(segment, &named.column_name, named.held).map_err(|e| self.unreadable(e))?
             }
             None => Opened::None,
         };
@@ -197,19 +200,17 @@ impl Documents {
         store.get(doc).map(Some).map_err(|error| self.unreadable(read_error(error)))
     }
 
-    fn word(&self, named: &Named, column: &StrColumn, ord: u64) -> Result<Rc<str>, String> {
-        if let Some(word) = named.words.borrow().get(&ord) {
+    fn word(&self, named: &Named, column: &Texts, code: u64) -> Result<Rc<str>, String> {
+        if let Some(word) = named.words.borrow().get(&code) {
             return Ok(word.clone());
         }
-        let mut word = String::new();
-        column.ord_to_str(ord, &mut word).map_err(|e| self.unreadable(read_error(e)))?;
-        let word: Rc<str> = word.into();
+        let word: Rc<str> = column.text(code).map_err(|error| self.unreadable(error))?.into();
         let mut words = named.words.borrow_mut();
         if words.len() >= MAX_WORDS {
             words.clear();
         }
         if word.len() <= MAX_WORD_LEN {
-            words.insert(ord, word.clone());
+            words.insert(code, word.clone());
         }
         Ok(word)
     }
@@ -221,9 +222,10 @@ impl Host for Documents {
         if let Some(id) = all.iter().position(|named| &*named.name == name) {
             return Ok(Some(Column { id, kind: all[id].kind }));
         }
-        let Some((held, kind)) = self.fields.find(name)? else { return Ok(None) };
+        let Some((column_name, held, kind)) = self.fields.find(name)? else { return Ok(None) };
+        let column_name = column_name.into();
         let (column, words) = (OnceCell::new(), RefCell::default());
-        all.push(Rc::new(Named { name: name.into(), held, kind, column, words }));
+        all.push(Rc::new(Named { name: name.into(), column_name, held, kind, column, words }));
         Ok(Some(Column { id: all.len() - 1, kind }))
     }
 
@@ -257,7 +259,7 @@ impl Host for Documents {
             Opened::Ip(column) => each_once(column.values_for_doc(doc), |ip| out.push_str(&ip_text(*ip))),
             Opened::Text(column) => {
                 let mut read = Ok(());
-                each_once(column.term_ords(doc), |ord| match (&read, self.word(&named, column, *ord)) {
+                each_once(column.codes(doc), |code| match (&read, self.word(&named, column, *code)) {
                     (Ok(()), Ok(word)) => out.push_str(&word),
                     (Ok(()), Err(why)) => read = Err(why),
                     _ => {}

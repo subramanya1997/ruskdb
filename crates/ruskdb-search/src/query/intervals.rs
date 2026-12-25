@@ -614,15 +614,16 @@ impl Building<'_> {
     /// The field that a rule is about, or none if it is not mapped.
     fn field_of(&self, name: &str, options: &Options<'_>) -> Result<Option<(String, Field)>> {
         let name = options.text("use_field")?.unwrap_or_else(|| name.to_string());
-        let Some((field, field_type)) = self.index.mapper.field(&name) else {
-            return self.index.field(&name).map(|_| None).or_else(|error| match error {
-                ruskdb_common::Error::Problem(problem) if problem.kind == super::UNMAPPED => Ok(None),
-                error => Err(error),
-            });
+        let (field, field_type) = match self.index.field(&name) {
+            Err(ruskdb_common::Error::Problem(problem)) if problem.kind == super::UNMAPPED => {
+                return Ok(None);
+            }
+            field => field?,
         };
         if field_type != FieldType::Text {
+            let holder = self.index.mapped(&name).map_or(&name, |field| &field.name);
             return Err(failed_to_create(format!(
-                "Can only use interval queries on text fields - not on [{name}] which is of type [{}]",
+                "Can only use interval queries on text fields - not on [{holder}] which is of type [{}]",
                 self.type_name(&name)
             )));
         }

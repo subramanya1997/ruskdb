@@ -2,11 +2,20 @@
 //! others, as a number to rank it by.
 
 use ruskdb_common::Result;
+use ruskdb_script::{Context, Env};
 
+use crate::aggs::answer::Finishing;
 use crate::aggs::options::{Options, not_yet, refused};
+use crate::aggs::script::Scripted;
+
+/// What terms are ranked by.
+pub(super) enum Heuristic {
+    Formula(Formula),
+    Script(Scripted),
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) enum Heuristic {
+pub(super) enum Formula {
     /// How much its share grows, times how many times as large it gets.
     Jlh,
     MutualInformation(Compared),
@@ -59,18 +68,49 @@ impl Heuristic {
                 })
             };
             chosen = Some(match name {
-                "jlh" => Self::Jlh,
-                "mutual_information" => Self::MutualInformation(compared()?),
-                "chi_square" => Self::ChiSquare(compared()?),
-                "gnd" => Self::Gnd { superset: superset()? },
-                "percentage" => Self::Percentage,
+                "jlh" => Self::Formula(Formula::Jlh),
+                "mutual_information" => Self::Formula(Formula::MutualInformation(compared()?)),
+                "chi_square" => Self::Formula(Formula::ChiSquare(compared()?)),
+                "gnd" => Self::Formula(Formula::Gnd { superset: superset()? }),
+                "percentage" => Self::Formula(Formula::Percentage),
+                "script_heuristic" => Self::Script(Scripted::parse(&own, Context::ScriptHeuristic)?),
                 name => return Err(not_yet(format!("[{name}] in [{}]", options.kind()))),
             });
             own.done()?;
         }
-        Ok(chosen.unwrap_or(Self::Jlh))
+        Ok(chosen.unwrap_or(Self::Formula(Formula::Jlh)))
     }
 
+    pub fn script(&self) -> Option<&Scripted> {
+        match self {
+            Self::Formula(_) => None,
+            Self::Script(script) => Some(script),
+        }
+    }
+
+    /// What computes the scores of an answer.
+    pub fn scores<'a>(&'a self, finishing: &'a Finishing<'_>) -> Result<Box<Scores<'a>>> {
+        Ok(match self {
+            Self::Formula(formula) => Box::new(|counts| Ok(formula.score(counts))),
+            Self::Script(script) => {
+                let mut script = script.start(finishing)?;
+                Box::new(move |Counts { found, all_found, known, all_known }| {
+                    let put = |env: &mut Env| {
+                        env.set_count("_subset_freq", found);
+                        env.set_count("_subset_size", all_found);
+                        env.set_count("_superset_freq", known);
+                        env.set_count("_superset_size", all_known);
+                    };
+                    script.with(put, Env::run_double)
+                })
+            }
+        })
+    }
+}
+
+type Scores<'a> = dyn FnMut(Counts) -> Result<f64> + 'a;
+
+impl Formula {
     /// Only what is above zero is worth showing.
     pub fn score(self, counts: Counts) -> f64 {
         let Counts { found, all_found, known, all_known } = counts;

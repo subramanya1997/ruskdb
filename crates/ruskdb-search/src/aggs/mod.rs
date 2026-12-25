@@ -12,13 +12,14 @@ mod collect;
 mod column;
 mod compare;
 mod decimal;
+mod meter;
 mod metric;
-mod moving;
 mod options;
 mod order;
 mod partial;
 mod pipeline;
 mod registry;
+mod script;
 mod slots;
 mod source;
 mod tree;
@@ -35,14 +36,17 @@ pub(crate) use collect::{Bound, Collected, Place};
 pub(crate) use compare::{Comparison, Lookup};
 pub(crate) use metric::top::{Address, Found, hit_json};
 pub(crate) use partial::Partial;
+pub(crate) use script::deadline;
 pub(crate) use source::Binding;
 
 use answer::Finishing;
+use meter::Meters;
 use options::refused;
 use source::Shape;
 use tree::Level;
 use value::Held;
 
+use crate::query::Occasion;
 use crate::ranking::Ranking;
 use crate::request::SearchRequest;
 
@@ -60,6 +64,10 @@ pub(crate) struct Request {
     /// Whether the answer for a split can change although its documents do
     /// not: with time, or with the splits before it.
     pub is_fleeting: bool,
+    /// Whether scripts finish the answers, and whether any of them is one of
+    /// the cluster's.
+    pub has_scripts: bool,
+    pub calls_scripts: bool,
 }
 
 impl Request {
@@ -70,14 +78,30 @@ impl Request {
     fn of(level: Level, mut is_fleeting: bool) -> Self {
         let (mut count, mut has_hits) = (0, false);
         let (mut needs_all_splits, mut wants_sketches) = (false, false);
+        let (mut has_scripts, mut calls_scripts) = (false, false);
         level.each(&mut |agg| {
             count = count.max(agg.number + 1);
             has_hits |= agg.what.section().is_some();
             is_fleeting |= agg.what.is_tied_to_place();
             needs_all_splits |= agg.what.needs_all_splits();
             wants_sketches |= agg.subs.pipelines.iter().any(|sub| sub.kind == "cumulative_cardinality");
+            for script in
+                agg.subs.pipelines.iter().filter_map(|sub| sub.what.script()).chain(agg.what.script())
+            {
+                has_scripts = true;
+                calls_scripts |= script.is_stored();
+            }
         });
-        Self { level, count, has_hits, needs_all_splits, wants_sketches, is_fleeting }
+        Self {
+            level,
+            count,
+            has_hits,
+            needs_all_splits,
+            wants_sketches,
+            is_fleeting,
+            has_scripts,
+            calls_scripts,
+        }
     }
 
     /// Looks up the fields in an index, `only_index` if it is the only one.
@@ -95,7 +119,7 @@ impl Request {
             Some(filter) => Some(binding.ctx.builder.build_on(filter, binding.occasion)?.query),
             None => None,
         };
-        Ok(Bound { request: self.clone(), aggs, everything, shapes, only_index })
+        Ok(Bound { request: self.clone(), aggs, everything, shapes, only_index, meters: None })
     }
 
     /// Joins what splits or indexes have found.
@@ -112,7 +136,13 @@ impl Request {
 
     /// The answers. `bound` are all indexes that were searched, and
     /// `comparison` is what [`lookups`](Self::lookups) found.
-    pub fn finish(&self, parts: Vec<Partial>, bound: &[&Bound], comparison: &Comparison) -> Result<Answers> {
+    pub fn finish(
+        &self,
+        parts: Vec<Partial>,
+        bound: &[Arc<Bound>],
+        comparison: &Comparison,
+        occasion: &Occasion,
+    ) -> Result<Answers> {
         // Words, addresses and numbers cannot be told in one answer.
         let mut mixed = None;
         self.level.each(&mut |agg| {
@@ -148,7 +178,7 @@ impl Request {
             mapped.next().or(known.clone().next()).cloned().unwrap_or_default()
         };
         let shapes: Vec<Shape> = (0..self.count).map(shape).collect();
-        self.level.finish(parts, &Finishing::new(&shapes, comparison))
+        self.level.finish(parts, &Finishing::new(&shapes, comparison, occasion))
     }
 
     /// What to show of documents, by number of the aggregation that returns
@@ -161,6 +191,11 @@ impl Request {
 }
 
 impl Bound {
+    /// Has every aggregation measured from here on.
+    pub fn measure(&mut self) {
+        self.meters = Some(Meters::new(self.request.count));
+    }
+
     /// The order of the documents an aggregation returns.
     pub fn ranking(&self, number: usize) -> Option<&Ranking> {
         self.shapes.get(number)?.ranking.as_deref()

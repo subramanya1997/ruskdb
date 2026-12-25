@@ -1,12 +1,13 @@
 //! Calls, lambdas and references to methods.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
+
+use ruskdb_extract::{Dissect, Grok, Naming};
 
 use crate::api::{self, Code, Method};
 use crate::ast::{Expr, Stmt, StmtKind, TypeName};
-use crate::dissect::Dissect;
 use crate::error::{Compiled, NOWHERE};
-use crate::grok::Grok;
 use crate::ir::{Node, Op};
 use crate::ready::{Extractor, Ready};
 use crate::types::{self, ClassId, Ty, ty};
@@ -87,14 +88,16 @@ impl<'a> Compiler<'a> {
             texts.push(self.program.strings[text as usize].clone());
         }
         let (inner, made) = if name == "grok" {
-            let grok = Grok::new(&texts[0])
+            let grok = Grok::new(&[&texts[0]], &BTreeMap::new(), Naming::Legacy)
                 .map_err(|why| format!("error compiling grok pattern [{}]: {why}", texts[0]));
             ("illegal_argument_exception", grok.map(|grok| Extractor::Grok(Arc::new(grok))))
         } else {
             let separator = texts.get(1).map_or("", |text| text);
             (
                 "pattern_parse_exception",
-                Dissect::new(&texts[0], separator).map(|dissect| Extractor::Dissect(Arc::new(dissect))),
+                Dissect::new(&texts[0], separator)
+                    .map(|dissect| Extractor::Dissect(Arc::new(dissect)))
+                    .map_err(|malformed| malformed.reason),
             )
         };
         match made {

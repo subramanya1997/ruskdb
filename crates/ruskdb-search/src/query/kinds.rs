@@ -92,6 +92,11 @@ impl Building<'_> {
 
     /// Refuses a clause that would have to look at several words at once.
     pub(super) fn whole_words(&self, name: &str, clause: &str) -> Result<()> {
+        if matches!(clause, "wildcard" | "regexp" | "fuzzy") && self.index.mapper.keyed(name).is_some() {
+            return Err(failed_to_create(format!(
+                "[{clause}] queries are not currently supported on keyed [flattened] fields."
+            )));
+        }
         match self.index.part(name) {
             None => Ok(()),
             Some(_) => Err(not_yet(format!("[{clause}] on the field [{name}]"))),
@@ -187,7 +192,9 @@ impl Building<'_> {
         if self.index.is_old() || self.index.in_dictionary(name)? {
             return Ok(PatternQuery::boxed(field, matcher, rewrite));
         }
-        Ok(ConstantQuery::boxed(Box::new(ColumnPattern { name: name.into(), matcher: matcher.into() }), 1.0))
+        // That of a key is in the column with all of them.
+        let name = self.index.mapper.keyed(name).map_or(name, |keyed| keyed.field.stored_as.as_str()).into();
+        Ok(ConstantQuery::boxed(Box::new(ColumnPattern { name, matcher: matcher.into() }), 1.0))
     }
 }
 
