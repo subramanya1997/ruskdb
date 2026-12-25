@@ -8,8 +8,10 @@ mod bulk;
 mod cat;
 mod cluster;
 mod conditions;
+mod contexts;
 mod documents;
 mod error;
+mod field_caps;
 mod index;
 mod keys;
 mod maintain;
@@ -17,6 +19,7 @@ mod manage;
 mod msearch;
 mod nodes;
 mod options;
+mod queries;
 mod resize;
 mod resolve;
 mod rollover;
@@ -56,6 +59,15 @@ pub fn router(node: Node) -> Router {
         .route("/_bulk", post(bulk::bulk).put(bulk::bulk))
         .route("/_mget", get(documents::mget_all).post(documents::mget_all))
         .route("/_search", get(search::search_all).post(search::search_all))
+        .route("/_search/scroll", get(contexts::scroll).post(contexts::scroll).delete(contexts::clear_scroll))
+        .route(
+            "/_search/scroll/{id}",
+            get(contexts::scroll_by_path)
+                .post(contexts::scroll_by_path)
+                .delete(contexts::clear_scroll_by_path),
+        )
+        .route("/_pit", post(contexts::open_without_index).delete(contexts::close))
+        .route("/{index}/_pit", post(contexts::open))
         .route("/_count", get(search::count_all).post(search::count_all))
         .route("/_msearch", get(msearch::msearch_all).post(msearch::msearch_all))
         .route("/{index}/_msearch", get(msearch::msearch).post(msearch::msearch))
@@ -83,6 +95,11 @@ pub fn router(node: Node) -> Router {
         .route("/{index}/_source/{id}", get(documents::get_source))
         .route("/{index}/_mget", get(documents::mget).post(documents::mget))
         .route("/{index}/_search", get(search::search).post(search::search))
+        .route("/_field_caps", get(field_caps::of_all).post(field_caps::of_all))
+        .route("/{index}/_field_caps", get(field_caps::of).post(field_caps::of))
+        .route("/_validate/query", get(queries::validate_all).post(queries::validate_all))
+        .route("/{index}/_validate/query", get(queries::validate).post(queries::validate))
+        .route("/{index}/_explain/{id}", get(queries::explain).post(queries::explain))
         .route("/{index}/_count", get(search::count).post(search::count))
         .route("/_stats", get(stats::all))
         .route("/_stats/{metrics}", get(stats::all_metrics))

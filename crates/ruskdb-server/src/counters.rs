@@ -287,6 +287,13 @@ impl Node {
         Doing::new(counters, Some(Count::QueriesNow))
     }
 
+    /// The same for the next page of a scroll, or a point in time.
+    pub(crate) async fn searching_held(&self, id: &str) -> Doing {
+        let indexes = self.search.indexes_held(id).await.unwrap_or_default();
+        let counters = indexes.iter().filter_map(|index| self.counters_of(index)).collect();
+        Doing::new(counters, Some(Count::QueriesNow))
+    }
+
     /// Writes documents to an index there is, and counts them.
     pub(crate) async fn write_counted(&self, index: &str, docs: Vec<DocInput>) -> Result<Vec<ItemResult>> {
         let doing = self.doing(index, Some(Count::IndexingNow));
