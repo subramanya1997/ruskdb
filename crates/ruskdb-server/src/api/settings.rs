@@ -192,6 +192,14 @@ pub(super) fn apply(config: &mut IndexConfig, settings: &Value) -> Result<()> {
     Ok(())
 }
 
+/// How many copies an index is said to have besides the first.
+pub(super) fn replicas(config: &IndexConfig) -> u64 {
+    let given = config.settings.get("number_of_replicas");
+    given
+        .and_then(|given| given.as_str().map_or_else(|| given.as_u64(), |text| text.parse().ok()))
+        .unwrap_or(1)
+}
+
 /// All settings of an index by their full names.
 fn full(manifest: &Manifest, defaults: bool) -> Map<String, Value> {
     let config = &manifest.config;

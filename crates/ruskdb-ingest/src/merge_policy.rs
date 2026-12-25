@@ -208,6 +208,8 @@ mod tests {
             multi_valued_fields: None,
             created_at_ms: 0,
             deletes: None,
+            first_seq_no: 0,
+            versions: None,
         }
     }
 

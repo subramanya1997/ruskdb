@@ -25,6 +25,7 @@ pub use compactor::{MergeOptions, MergeReport, collect_garbage, merge_splits};
 pub use ids::SplitLookup;
 pub use indexer::CommitReport;
 pub use merge_policy::MergePolicy;
+pub use publish::conflict;
 
 #[derive(Debug, Clone)]
 pub struct IngestConfig {
@@ -87,7 +88,29 @@ pub struct DocInput {
     /// The JSON of the document, or for an update of the fields to change.
     pub raw: String,
     pub action: Action,
+    /// What has to be so for it to be carried out.
+    pub condition: Option<Condition>,
+    /// Kept with the document. It has no bearing on where that is.
+    pub routing: Option<String>,
 }
+
+/// What has to be so for an operation to be carried out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Condition {
+    /// The document there is has these numbers.
+    SeqNo { seq_no: u64, primary_term: u64 },
+    /// The document there is, or its deletion if that was a moment ago, has a
+    /// lower version than this one, which the new one is to have.
+    External {
+        version: u64,
+        /// The same version is fine as well.
+        or_equal: bool,
+    },
+}
+
+/// The primary term of every document. It would go up with each change of
+/// the node that decides on the order of writes, and there is none.
+pub const PRIMARY_TERM: u64 = 1;
 
 /// What to do with a document.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -159,6 +182,10 @@ pub struct ItemResult {
     pub error: Option<Error>,
     /// The document an update left, if that was asked for.
     pub source: Option<String>,
+    /// The version and the sequence number of what the operation left, unless
+    /// there is an error.
+    pub version: u64,
+    pub seq_no: u64,
 }
 
 /// Parsed, validated operations. Building this is the CPU-heavy part of
@@ -220,7 +247,7 @@ impl PreparedBatch {
                 }
                 Err(e) => (Outcome::Invalid, Some(e)),
             };
-            batch.items.push(ItemResult { id, outcome, error, source: None });
+            batch.items.push(ItemResult { id, outcome, error, source: None, version: 0, seq_no: 0 });
         }
         batch
     }
@@ -234,7 +261,7 @@ impl PreparedBatch {
             (Action::Index | Action::Create, None) => indexer::Write::New,
             (Action::Index, Some(_)) => indexer::Write::Replace,
             (Action::Create, Some(_)) => indexer::Write::Create,
-            (Action::Delete, Some(_)) => return Ok((indexer::Write::Delete, None, NewFields::new())),
+            (Action::Delete, Some(_)) => indexer::Write::Delete,
             (Action::Update(update), Some(_)) => {
                 patch::check(&input.raw)?;
                 let mut missing = Mapping::default();
@@ -254,7 +281,27 @@ impl PreparedBatch {
                 return Err(Error::invalid("an _id is required to delete or update a document"));
             }
         };
-        let Built { doc, timestamp, missing } = build(&self.mapper, id, &input.raw, &mut self.multi_valued)?;
+        let external = matches!(input.condition, Some(Condition::External { .. }));
+        if external && self.mapper.system_fields().is_none() {
+            let reason = "an index created by an earlier version of RuskDB does not keep versions: it has to be \
+                          created again for them to be given";
+            return Err(Error::invalid(reason));
+        }
+        if input.condition.is_some() && write == indexer::Write::Delete {
+            return Ok((indexer::Write::Update, None, NewFields::new()));
+        }
+        if write == indexer::Write::Delete {
+            return Ok((write, None, NewFields::new()));
+        }
+        let Built { mut doc, timestamp, missing } =
+            build(&self.mapper, id, &input.raw, &mut self.multi_valued)?;
+        // What comes of it depends on the document there is.
+        if input.condition.is_some() {
+            return Ok((indexer::Write::Update, None, missing));
+        }
+        if let Some(routing) = &input.routing {
+            self.mapper.set_routing(&mut doc, routing);
+        }
         self.time_range = indexer::merge_time_range(self.time_range, timestamp.map(|t| (t, t)));
         Ok((write, Some(doc), missing))
     }
@@ -490,7 +537,7 @@ impl IngestService {
         if !handle.mappers.include(&mapper) {
             return Err(publish::recreated(index));
         }
-        let tx = handle.tx.clone();
+        let (tx, uuid) = (handle.tx.clone(), handle.uuid.clone());
         drop(handle);
         tx.send(indexer::Batch { mapper, operations, inputs, source_bytes, time_range, multi_valued, ack })
             .await
@@ -512,10 +559,12 @@ impl IngestService {
             });
             item.outcome = done.outcome;
             item.source = done.source;
+            item.version = done.version;
+            item.seq_no = done.seq_no.after(0);
             item.error = match done.outcome {
                 Outcome::Exists => {
-                    let id = &item.id;
-                    Some(Error::Conflict(format!("[{id}]: version conflict, document already exists")))
+                    let why = format!("document already exists (current version [{}])", done.version);
+                    Some(publish::conflict(index, &uuid, &item.id, why))
                 }
                 _ => done.error,
             };
