@@ -277,6 +277,25 @@ async fn sections_and_clauses_find_so_many() {
     assert_eq!((ids(hits(&page)), &page["_shards"]["failed"]), (vec!["a7".to_string()], &json!(1)));
 }
 
+/// A clause on a field without a graph finds every vector, unless better ones
+/// are to be picked among the candidates that were compared by less.
+#[tokio::test(flavor = "multi_thread")]
+async fn flat_fields_are_found_as_a_whole() {
+    let api = Api::new();
+    for (kind, found_again) in [("flat", 5), ("int8_flat", 2), ("int4_flat", 2), ("hnsw", 2)] {
+        let index = format!("/{kind}");
+        api.ok("PUT", &index, mapping(kind)).await;
+        let doc = |n: u32| (n.to_string(), Doc { vector: Some(vec![n as f32; DIMS]), n });
+        api.write(kind, &(0..5).map(doc).collect::<Vec<_>>()).await;
+        let mut knn = json!({ "field": "v", "query_vector": vec![0; DIMS], "k": 2, "num_candidates": 4 });
+        let once = if kind == "hnsw" { 2 } else { 5 };
+        assert_eq!(api.found(&index, &json!({ "query": { "knn": knn } })).await.len(), once, "{kind}");
+        knn["rescore_vector"] = json!({ "oversample": 2 });
+        assert_eq!(api.found(&index, &json!({ "query": { "knn": knn } })).await.len(), found_again, "{kind}");
+        assert_eq!(api.found(&index, &json!({ "knn": knn })).await.len(), 2, "{kind}");
+    }
+}
+
 /// Vectors are left out of sources unless somebody asks for them, and never
 /// when documents are written again.
 #[tokio::test(flavor = "multi_thread")]
