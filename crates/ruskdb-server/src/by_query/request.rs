@@ -2,6 +2,7 @@
 
 use ruskdb_common::{Error, Problem, Result, java_text};
 use ruskdb_metastore::Expand;
+use ruskdb_script::Asked;
 use ruskdb_search::request::{self, StoredFields, time_value};
 use ruskdb_search::{Params, SearchRequest, TrackTotal};
 use serde_json::{Map, Value};
@@ -61,6 +62,10 @@ pub(crate) struct Request {
     pub options: Options,
     /// Whether an index may be created for the copies.
     pub may_create: bool,
+    /// What makes other documents of those that are found.
+    pub script: Option<Asked>,
+    /// Whether the versions they have are of concern to it.
+    pub tells_versions: bool,
 }
 
 /// What all operations can be told.
@@ -195,6 +200,36 @@ pub(super) fn max_docs_in(body: &mut Map<String, Value>) -> Result<Option<i64>> 
     }
 }
 
+/// The script of an update. Mistakes in it are told in other words than
+/// elsewhere.
+fn read_script(given: &Value) -> Result<Option<Asked>> {
+    let unreadable = |reason: String| Err(Problem::bad("parse_exception", reason).into());
+    let members = match given {
+        Value::Null => return Ok(None),
+        Value::String(_) => return Ok(Some(Asked::read(given)?)),
+        Value::Object(members) => members,
+        _ => return Err(Error::invalid("Script value should be a String or a Map")),
+    };
+    for (name, value) in members {
+        let (fits, kind) = match name.as_str() {
+            "source" | "inline" | "id" | "stored" | "lang" => (value.is_string(), "String"),
+            "params" | "options" => (value.is_object(), "Map"),
+            _ => return unreadable(format!("Unsupported field [{name}]")),
+        };
+        if !fits {
+            return unreadable(format!("Value must be of type {kind}: [{name}]"));
+        }
+    }
+    let has = |names: [&str; 2]| names.iter().any(|name| members.contains_key(*name));
+    match (has(["source", "inline"]), has(["id", "stored"])) {
+        (false, false) => unreadable("Expected one of [source] or [id] fields, but found none".into()),
+        (false, true) if members.contains_key("lang") => {
+            Err(Error::invalid("[lang] cannot be specified for stored scripts"))
+        }
+        _ => Ok(Some(Asked::read(given)?)),
+    }
+}
+
 /// What a search comes to that goes through all it finds: the rest of it
 /// makes no difference to that, though it has to be right.
 pub(super) fn all_found(asked: SearchRequest, wrong: &mut Vec<String>) -> Result<SearchRequest> {
@@ -256,14 +291,14 @@ impl Request {
                 useless.join(", ")
             )));
         }
-        let (mut max, mut conflicts, mut sized) = (None, None, false);
+        let (mut max, mut conflicts, mut sized, mut script) = (None, None, false, None);
         let mut search = match body {
             Value::Object(mut body) => {
                 max = max_docs_in(&mut body)?;
                 conflicts = body.remove("conflicts").map(|given| java_text(&given));
                 sized = body.contains_key("size");
-                if kind == Kind::Update && body.contains_key("script") {
-                    return Err(Error::invalid("[script] is not supported yet"));
+                if kind == Kind::Update {
+                    script = body.remove("script").as_ref().map(read_script).transpose()?.flatten();
                 }
                 SearchRequest::from_json(&Value::Object(body))?
             }
@@ -307,14 +342,14 @@ impl Request {
         if search.slice.is_some() && options.slices > 1 {
             wrong.push("can't specify both manual and automatic slicing at the same time".into());
         }
-        let first = search.terminate_after;
+        let (first, tells_versions) = (search.terminate_after, search.version);
         let mut search = all_found(search, &mut wrong)?;
         request::invalid(&wrong)?;
         if kind == Kind::Delete {
             (search.include_source, search.source_filter) = (false, None);
         }
         let (indexes, may_create) = (indexes.to_string(), false);
-        Ok(Self { kind, indexes, expand, search, first, options, may_create })
+        Ok(Self { kind, indexes, expand, search, first, options, may_create, script, tells_versions })
     }
 }
 
@@ -360,8 +395,19 @@ mod tests {
             let found = refused(Kind::Delete, url, body);
             assert!(found.contains(why), "{found}");
         }
-        let script = json!({ "script": "ctx.op = 'noop'" });
-        assert!(refused(Kind::Update, &[], &script).contains("[script] is not supported yet"));
+        let script = json!({ "script": { "source": "ctx.op = 'noop'" }, "version": true });
+        let asked = read(Kind::Update, &[], script).unwrap();
+        assert!(asked.script.is_some() && asked.tells_versions);
+        for (script, why) in [
+            (json!(7), "should be a String or a Map"),
+            (json!({}), "Expected one of [source] or [id]"),
+            (json!({ "source": "1", "x": 1 }), "Unsupported field [x]"),
+            (json!({ "source": 1 }), "must be of type String: [source]"),
+            (json!({ "id": "a", "lang": "painless" }), "[lang] cannot be specified"),
+        ] {
+            let found = refused(Kind::Update, &[], &json!({ "script": script }));
+            assert!(found.contains(why), "{found}");
+        }
         assert!(refused(Kind::Update, &[("pipeline", "p")], &json!({})).contains("not supported yet"));
     }
 }

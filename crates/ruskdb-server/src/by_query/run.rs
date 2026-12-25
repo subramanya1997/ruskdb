@@ -7,9 +7,11 @@ use std::time::Duration;
 
 use parking_lot::Mutex;
 use ruskdb_common::{Error, Result};
+use ruskdb_ingest::Rewriter;
 use ruskdb_search::request::{self, Slice, SortKey};
 use ruskdb_search::{Hit, Scope, SearchRequest, Snapshot, TrackTotal};
 use serde_json::Value;
+use tokio::sync::{OnceCell, Semaphore};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
@@ -24,7 +26,7 @@ use crate::tasks::{Progress, Task};
 /// more anyway.
 const LARGE: usize = 10_000;
 /// The sources of a page.
-const PAGE_BYTES: usize = 8 << 20;
+pub(super) const PAGE_BYTES: usize = 8 << 20;
 /// Pages of one slice that are being written at once.
 const AT_ONCE: usize = 8;
 /// Failures that are told one by one, if a page does not have more documents.
@@ -41,7 +43,7 @@ pub(super) struct Operation {
     per_second: Mutex<f32>,
     failures: Mutex<Vec<Failure>>,
     timed_out: AtomicBool,
-    cancelled: Mutex<Option<&'static str>>,
+    pub cancelled: Mutex<Option<&'static str>>,
 }
 
 /// A slice of an operation, or all of it.
@@ -127,7 +129,17 @@ impl Operation {
         let scope = Scope { expression: &self.request.indexes, expand: self.request.expand };
         let snapshot = node.search.snapshot(scope, PAUSE).await?;
         self.check_target(&node, &snapshot).await?;
-        let run = Arc::new(Run { node, operation: self.clone(), snapshot, task });
+        // As many as there are slices, but half of the cores at most.
+        let cores = std::thread::available_parallelism().map_or(1, |cores| cores.get());
+        let run = Arc::new(Run {
+            node,
+            operation: self.clone(),
+            snapshot,
+            task,
+            rewriter: OnceCell::new(),
+            scripts: Semaphore::new(self.slices.len().min(cores.div_ceil(2))),
+            stop_scripts: Arc::default(),
+        });
         let parts = futures::future::join_all(self.slices.iter().map(|part| run.go_through(part))).await;
         parts.into_iter().collect::<Result<()>>()?;
         Ok(Response {
@@ -159,7 +171,12 @@ pub(super) struct Run {
     pub node: Node,
     pub operation: Arc<Operation>,
     pub snapshot: Snapshot,
-    task: Arc<Task>,
+    pub task: Arc<Task>,
+    /// The script of the operation, once there is a document for it.
+    pub rewriter: OnceCell<Arc<Rewriter>>,
+    /// Turns at running it.
+    pub scripts: Semaphore,
+    pub stop_scripts: Arc<AtomicBool>,
 }
 
 /// Pages of a slice that are being written.

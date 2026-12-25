@@ -2,6 +2,7 @@
 
 use ruskdb_common::{Error, Problem, Result, java_text};
 use ruskdb_metastore::Expand;
+use ruskdb_script::Asked;
 use ruskdb_search::request;
 use ruskdb_search::{Params, SearchRequest};
 use serde_json::{Map, Value};
@@ -150,7 +151,14 @@ impl Request {
         let conflicts = body.remove("conflicts").map_or(Ok(false), |given| proceeds(&java_text(&given)));
         let proceed = conflicts.map_err(in_field("conflicts"))?;
         let max = max_docs_in(&mut body).map_err(in_field("max_docs"))?;
-        let script = body.remove("script").is_some();
+        let script = match body.remove("script") {
+            // A bare text would do elsewhere.
+            Some(Value::String(_)) => {
+                let reason = "[reindex] script doesn't support values of type: VALUE_STRING";
+                return Err(Problem::bad("x_content_parse_exception", reason).into());
+            }
+            script => script.map(|script| Asked::read_field("reindex", "script", &script)).transpose()?,
+        };
         unknown_field("reindex", &body)?;
 
         let options = match Options::read(params, max, proceed) {
@@ -195,11 +203,9 @@ impl Request {
             error => error,
         })?;
         request::invalid(&wrong)?;
-        if script {
-            return Err(Error::invalid("[script] is not supported yet"));
-        }
+        let tells_versions = target.external.is_some();
         let (kind, expand) = (Kind::Copy(target), Expand::DOCUMENTS);
-        Ok(Self { kind, indexes, expand, search, first, options, may_create })
+        Ok(Self { kind, indexes, expand, search, first, options, may_create, script, tells_versions })
     }
 }
 
@@ -242,7 +248,8 @@ mod tests {
             (json!({ "source": { "index": "a", "_source": false }, "dest": to }), "_source:false is not"),
             (json!({ "source": from, "dest": { "index": "b", "routing": "x" } }), "routing must be unset"),
             (json!({ "source": from, "dest": to, "max_docs": 0 }), "failed to parse field [max_docs]"),
-            (json!({ "source": from, "dest": to, "script": "1" }), "[script] is not supported yet"),
+            (json!({ "source": from, "dest": to, "script": "1" }), "values of type: VALUE_STRING"),
+            (json!({ "source": from, "dest": to, "script": {} }), "failed to parse field [script]"),
             (json!({ "source": from, "dest": { "index": "b", "pipeline": "p" } }), "[pipeline] is not"),
             (json!({ "source": host("http://h:1"), "dest": to }), "[h:1] not whitelisted"),
             (json!({ "source": host("h"), "dest": to }), "[host] must be of the form"),

@@ -356,3 +356,95 @@ async fn tasks_go_on_by_themselves() {
     assert_eq!((&task["completed"], &task["response"]["canceled"]), (&json!(true), &answer["canceled"]));
     assert_eq!(one.call("POST", "/a/_update_by_query", Value::Null).await.0, 503);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scripts_decide_what_becomes_of_documents() {
+    let api = Api::new();
+    api.fill("a", 30).await;
+    let update = |source: &str| json!({ "script": { "source": source, "params": { "add": 100 } } });
+    let script = "if (ctx._source.n < 5) { ctx.op = 'delete' } else if (ctx._source.even) { ctx.op = 'noop' } \
+                  else { ctx._source.n += params.add; ctx._source.v = ctx._version }";
+    let answer = api.ok("POST", "/a/_update_by_query?slices=3&scroll_size=4", update(script)).await;
+    assert_eq!(counted(&answer, ["total", "deleted", "noops", "updated"]), [30, 5, 12, 13]);
+    let changed = api.ok("GET", "/a/_doc/7", Value::Null).await;
+    assert_eq!(changed["_source"], json!({ "n": 107, "even": false, "v": -1 }));
+
+    // One mistake, and nothing of its page is written.
+    let fails = "if (ctx._source.n == 8) { throw new IllegalArgumentException('no') } ctx._source.n = 0";
+    let (status, answer) = api.call("POST", "/a/_update_by_query", update(fails)).await;
+    assert_eq!((status, &answer["error"]["type"]), (400, &json!("script_exception")), "{answer}");
+    assert_eq!(answer["error"]["caused_by"]["reason"], "no");
+    assert_eq!(api.count("a", json!({ "term": { "n": 0 } })).await, 0);
+    // It is compiled for the first document, so not here.
+    let mut nothing = update("a b");
+    nothing["query"] = json!({ "term": { "n": 1000 } });
+    assert_eq!(api.ok("POST", "/a/_update_by_query", nothing).await["total"], 0);
+    assert!(api.refused("POST", "/a/_update_by_query", update("a b")).await.1.contains("compile error"));
+
+    let stored = json!({ "script": { "lang": "painless", "source": "ctx._source.n = params.n" } });
+    api.ok("PUT", "/_scripts/set", stored).await;
+    let by_name = json!({ "script": { "id": "set", "params": { "n": 5 } } });
+    assert_eq!(api.ok("POST", "/a/_update_by_query", by_name.clone()).await["updated"], 25);
+    assert_eq!(api.count("a", json!({ "term": { "n": 5 } })).await, 25);
+    api.ok("DELETE", "/_scripts/set", Value::Null).await;
+    assert_eq!(api.refused("POST", "/a/_update_by_query", by_name).await.0, 404);
+
+    // Large documents are written before there are too many of them.
+    let grows = update("String s = 'x'; for (int i = 0; i < 19; i++) { s += s } ctx._source.s = s");
+    assert_eq!(api.ok("POST", "/a/_update_by_query", grows).await["updated"], 25);
+
+    // A script that does not end does so with its task.
+    let endless = json!({ "script": "while (System.currentTimeMillis() > 0) {}" });
+    let begun = api.ok("POST", "/a/_update_by_query?wait_for_completion=false", endless).await;
+    let id = begun["task"].as_str().unwrap();
+    while api.ok("GET", &format!("/_tasks/{id}"), Value::Null).await["task"]["status"]["batches"] == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    api.ok("POST", &format!("/_tasks/{id}/_cancel"), Value::Null).await;
+    let ended = api.ok("GET", &format!("/_tasks/{id}?wait_for_completion=true"), Value::Null).await;
+    assert_eq!(ended["error"]["type"], "task_cancelled_exception", "{ended}");
+    assert_eq!(ended["task"]["status"]["canceled"], "by user request");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scripts_decide_where_copies_go() {
+    let api = Api::new();
+    for n in 1..=4 {
+        let path = format!("/a/_doc/{n}?version=5&version_type=external&routing=r");
+        api.ok("PUT", &path, json!({ "n": n })).await;
+    }
+    let copy = |dest: Value, source: &str| json!({ "source": { "index": "a" }, "dest": dest, "script": { "source": source } });
+    let script = "if (ctx._source.n == 1) { ctx._index = 'c'; ctx._id = 'x'; ctx._routing = null } \
+                  else if (ctx._source.n == 2) { ctx._id = null; ctx._version = null } \
+                  else if (ctx._source.n == 3) { ctx._version += 4 }";
+    let to = json!({ "index": "b", "version_type": "external", "routing": "=q" });
+    assert_eq!(api.ok("POST", "/_reindex", copy(to.clone(), script)).await["created"], 4);
+    let moved = api.ok("GET", "/c/_doc/x", Value::Null).await;
+    assert_eq!((&moved["_version"], moved.get("_routing")), (&json!(5), None));
+    for (id, version) in [(3, 9), (4, 5)] {
+        let copied = api.ok("GET", &format!("/b/_doc/{id}?routing=q"), Value::Null).await;
+        assert_eq!((&copied["_version"], &copied["_routing"]), (&json!(version), &json!("q")));
+    }
+    assert_eq!(api.count("b", all()["query"].clone()).await, 3);
+    assert_eq!(api.call("GET", "/b/_doc/2", Value::Null).await.0, 404);
+
+    let plain = json!({ "index": "b" });
+    let deletes = copy(plain.clone(), "ctx.op = ctx._source.n > 2 ? 'delete' : 'noop'");
+    let answer = api.ok("POST", "/_reindex", deletes).await;
+    assert_eq!(counted(&answer, ["deleted", "noops"]), [2, 2]);
+    let (one, long) = ("1: id is missing;2: id is missing;", "x".repeat(600));
+    for (dest, script, why) in [
+        (&plain, "ctx._id = null; ctx.op = 'delete'", one),
+        (&plain, "ctx._version = 3", "1: internal versioning can not be used"),
+        (&to, "ctx._id = null", "1: an id must be provided if version type or value are set;"),
+        (&to, "ctx._version = -5", "illegal version value [-5] for version type [EXTERNAL]"),
+        (&plain, "ctx._id = ''", "must not be empty"),
+        (&plain, &format!("ctx._id = '{long}'"), "is too long, must be no longer than 512 bytes"),
+    ] {
+        let (status, reason) = api.refused("POST", "/_reindex", copy(dest.clone(), script)).await;
+        assert!(status == 400 && reason.contains(why), "{script}: {status} {reason}");
+    }
+    let (status, answer) =
+        api.call("POST", "/_reindex", copy(plain.clone(), "ctx._index = 'NO' + ctx._id")).await;
+    assert_eq!((status, answer["failures"].as_array().unwrap().len()), (400, 4), "{answer}");
+}

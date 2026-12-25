@@ -45,6 +45,7 @@ use futures::FutureExt;
 use ruskdb_common::{Error, Result};
 use serde_json::{Value, json};
 
+pub(crate) use conditions::{Operation, Versioning, check_id};
 pub(crate) use error::describe;
 pub use error::{ApiError, classify};
 pub(crate) use settings::replicas;

@@ -13,6 +13,7 @@
 //!
 //! It runs as a task of the node, whether or not the client waits for it.
 
+mod change;
 mod copy;
 mod request;
 mod response;
@@ -42,10 +43,12 @@ pub(crate) const COPY: &str = "indices:data/write/reindex";
 
 fn about(request: &Request, opaque_id: Option<String>) -> About {
     let indexes = request.indexes.split(',').collect::<Vec<_>>().join(", ");
+    // Its text and parameters are for those who sent it.
+    let script = if request.script.is_some() { " updated with a script" } else { "" };
     let (action, description) = match &request.kind {
         Kind::Delete => (DELETE, format!("delete-by-query [{indexes}]")),
-        Kind::Update => (UPDATE, format!("update-by-query [{indexes}]")),
-        Kind::Copy(target) => (COPY, format!("reindex from [{indexes}] to [{}]", target.index)),
+        Kind::Update => (UPDATE, format!("update-by-query [{indexes}]{script}")),
+        Kind::Copy(target) => (COPY, format!("reindex from [{indexes}]{script} to [{}]", target.index)),
     };
     About { action, description, cancellable: true, opaque_id }
 }

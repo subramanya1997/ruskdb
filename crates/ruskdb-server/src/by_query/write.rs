@@ -1,12 +1,11 @@
 //! Writing a page of documents.
 
-use std::collections::BTreeMap;
-
 use ruskdb_common::{Error, Problem, Result};
-use ruskdb_ingest::{Action, Condition, DocInput, ItemResult, Outcome, PRIMARY_TERM};
+use ruskdb_ingest::{DocInput, ItemResult, Outcome};
 use ruskdb_search::Hit;
 
-use super::request::{Copies, Kind, Routing};
+use super::change::Changes;
+use super::request::{Copies, Kind};
 use super::response::{Failure, Tally};
 use super::run::Run;
 use crate::api::{describe, replicas};
@@ -43,55 +42,47 @@ impl Written {
 
 impl Run {
     pub(super) async fn write(&self, hits: Vec<Hit>) -> Result<Written> {
-        let request = &self.operation.request;
         let mut written = Written { docs: hits.len(), tally: Tally::default(), failures: Vec::new() };
-        let target = match &request.kind {
-            Kind::Copy(target) => Some(
-                self.node
-                    .index_to_write(&target.index, target.require_alias)
-                    .await
-                    .map_err(|error| (target.index.clone(), error)),
-            ),
-            _ => None,
-        };
-        let mut by_index: BTreeMap<String, Vec<DocInput>> = BTreeMap::new();
-        for hit in hits {
-            let index = match &target {
-                Some(Ok(index) | Err((index, _))) => index.clone(),
-                None => hit.index.clone(),
-            };
-            match change(&request.kind, hit)? {
-                Some(doc) => by_index.entry(index).or_default().push(doc),
-                None => written.tally.noops += 1,
-            }
+        let mut hits = hits.into_iter();
+        while hits.len() > 0 && written.failures.is_empty() {
+            let changes = self.change(&mut hits).await?;
+            written.tally.noops += changes.noops;
+            self.write_changes(changes, &mut written).await;
         }
-        let refused = target.and_then(Result::err).map(|(_, error)| error);
-        let writes = by_index.into_iter().map(|(index, docs)| {
-            let refused = refused.clone();
-            async move {
-                let ids: Vec<String> = docs.iter().filter_map(|doc| doc.id.clone()).collect();
-                let results = match refused {
-                    Some(error) => Err(error),
-                    None => self.write_to(&index, docs).await,
-                };
-                (index, ids, results)
+        Ok(written)
+    }
+
+    async fn write_changes(&self, changes: Changes, written: &mut Written) {
+        let writes = changes.docs.into_iter().map(|(name, docs)| async move {
+            let ids: Vec<Option<String>> = docs.iter().map(|doc| doc.id.clone()).collect();
+            let index = match &self.operation.request.kind {
+                Kind::Copy(target) => self.node.index_to_write(&name, target.require_alias).await,
+                _ => Ok(name.clone()),
+            };
+            match index {
+                Ok(index) => {
+                    let results = self.write_to(&index, docs).await;
+                    (index, ids, results)
+                }
+                Err(error) => (name, ids, Err(error)),
             }
         });
-        let proceed = request.options.proceed;
+        let proceed = self.operation.request.options.proceed;
         for (index, ids, results) in futures::future::join_all(writes).await {
+            // Those without an id have just been given one.
+            let ids = ids.into_iter().map(Option::unwrap_or_default);
             match results {
                 Ok(results) => {
-                    for (id, result) in ids.into_iter().zip(&results) {
+                    for (id, result) in ids.zip(&results) {
                         written.count(&index, id, result, proceed);
                     }
                 }
                 Err(error) => {
                     let cause = describe(&error);
-                    ids.into_iter().for_each(|id| written.fail(&index, id, cause.clone(), proceed));
+                    ids.for_each(|id| written.fail(&index, id, cause.clone(), proceed));
                 }
             }
         }
-        Ok(written)
     }
 
     async fn write_to(&self, index: &str, docs: Vec<DocInput>) -> Result<Vec<ItemResult>> {
@@ -127,34 +118,4 @@ impl Run {
         );
         Err(Problem::new(503, "unavailable_shards_exception", reason).into())
     }
-}
-
-/// What is to be written for a document that was found, if anything is. This
-/// is where a script or a pipeline would have its say.
-fn change(kind: &Kind, hit: Hit) -> Result<Option<DocInput>> {
-    let about = hit.about.ok_or_else(|| Error::internal("a hit without its version"))?;
-    let raw = match (kind.reads_source(), hit.source) {
-        (false, _) => String::new(),
-        (true, Some(source)) => String::from(Box::<str>::from(source)),
-        (true, None) => {
-            return Err(Error::invalid(format!("[{}][{}] didn't store _source", hit.index, hit.id)));
-        }
-    };
-    let as_found = Some(Condition::SeqNo { seq_no: about.seq_no, primary_term: PRIMARY_TERM });
-    let (action, condition, routing) = match kind {
-        Kind::Delete => (Action::Delete, as_found, about.routing),
-        Kind::Update => (Action::Index, as_found, about.routing),
-        Kind::Copy(target) => {
-            let action = if target.create { Action::Create } else { Action::Index };
-            let version = about.version;
-            let condition = target.external.map(|or_equal| Condition::External { version, or_equal });
-            let routing = match &target.routing {
-                Routing::Keep => about.routing,
-                Routing::Discard => None,
-                Routing::Set(routing) => Some(routing.clone()),
-            };
-            (action, condition, routing)
-        }
-    };
-    Ok(Some(DocInput { id: Some(hit.id), raw, action, condition, routing }))
 }

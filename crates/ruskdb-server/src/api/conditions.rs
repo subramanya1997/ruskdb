@@ -8,7 +8,7 @@ use super::documents::MAX_ID_BYTES;
 
 /// What is to be done with a document.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Operation {
+pub(crate) enum Operation {
     Index,
     Create,
     Delete,
@@ -21,16 +21,17 @@ pub(super) enum Operation {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum VersionType {
+    #[default]
     Internal,
     External,
     ExternalOrEqual,
 }
 
 /// The options about versions of a write, or of reading a document.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct Versioning {
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Versioning {
     if_seq_no: Option<u64>,
     if_primary_term: u64,
     version: Option<i64>,
@@ -47,6 +48,17 @@ pub(super) fn number(name: &str, value: &str) -> Result<i64, Error> {
 }
 
 impl Versioning {
+    /// The new document is to have this version. It is one from elsewhere if
+    /// `external` says whether the same version may be there already.
+    pub(crate) fn of(version: i64, external: Option<bool>) -> Self {
+        let version_type = match external {
+            None => VersionType::Internal,
+            Some(false) => VersionType::External,
+            Some(true) => VersionType::ExternalOrEqual,
+        };
+        Self { version: Some(version), version_type, ..Self::default() }
+    }
+
     /// `option` looks up one of the parameters of the URL, or of a bulk
     /// action.
     pub(super) fn read(option: impl Fn(&str) -> Option<String>) -> Result<Self, Error> {
@@ -84,7 +96,7 @@ impl Versioning {
 
     /// The condition these options come to. What is wrong with them is added
     /// to `problems`.
-    pub(super) fn condition(
+    pub(crate) fn condition(
         &self,
         operation: Operation,
         has_id: bool,
@@ -159,7 +171,7 @@ impl Versioning {
 }
 
 /// Adds to `problems` if there cannot be a document with this `_id`.
-pub(super) fn check_id(
+pub(crate) fn check_id(
     id: Option<&str>,
     operation: Operation,
     problems: &mut Vec<String>,
