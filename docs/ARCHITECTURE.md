@@ -1142,19 +1142,18 @@ nothing else.
 
 Hybrid search improves result quality rather than latency: text search finds
 exact words and identifiers, vector search finds meaning, and combining them
-beats either alone. A single request carries both a `query` and a `knn`
-clause. Both run concurrently against the same splits and share one filter
-bitmap, then fuse:
+beats either alone. There are three ways to say it, in the words of
+Elasticsearch:
 
-- **Reciprocal rank fusion** (default): combines by rank, needs no tuning,
-  and is immune to BM25 and cosine scores living on different scales.
-- **Weighted linear combination** over normalised scores, when the caller
-  wants control.
-- **Rescore** hook: an optional second pass over the fused top-N, for a
-  cross-encoder or custom scoring served outside RuskDB.
+- **`query` and `knn` in one request.** A document has the sum of both scores.
+  That is only as good as the two scales are alike.
+- **An `rrf` retriever** combines two or more lists by rank (reciprocal rank
+  fusion). It needs no tuning, and scales do not matter.
+- **A `linear` retriever** adds up scores, normalized if wanted and with a
+  weight for each list, when the caller wants control.
 
-The request shape follows Elasticsearch's `knn` search option and `rrf`
-retriever so existing client code carries over.
+A `rescorer` retriever around any of them, or `rescore` beside the first,
+scores the best once more. How the retrievers work is told below.
 
 ### Points on the earth
 
@@ -1217,31 +1216,43 @@ A `geo_grid` query with `geohex` is refused.
 A `retriever` says what finds documents, and may be made of others. `standard`
 and `knn` find them; on their own they are another way to write the `query`,
 `knn`, `sort` and so on of a search, and that is what they are turned into
-before anything else happens. `rescorer`, `diversify` and `pinned` work on
-what one other retriever has found, so together they form a chain:
+before anything else happens. `rrf` and `linear` make one list of what several
+others find. `rescorer`, `diversify` and `pinned` work on what one other
+retriever has found. So together they form a tree, whose branches are chains:
 
-1. The search at its beginning runs in all indexes and returns the best
-   documents, as many as the next part wants to look at. Filters of later
-   parts are filters of this search.
+1. The search at the beginning of a branch runs in all indexes and returns the
+   best documents, as many as the next part wants to look at. Filters of later
+   parts are filters of these searches. Up to four branches run at once.
 2. Each part makes another list of the list before it. `rescorer` is a search
    with that list in the place of its query. `diversify` reads the vectors of
    the documents and picks one after the other, each as unlike those before it
    as `lambda` wants (maximal marginal relevance); it compares 128 MB of
    vectors at most. `pinned` looks its documents up by id and puts them first.
-3. The last list is what the search that was asked for then runs on: hits,
+3. Where branches meet, each document gets a share from every list it is in,
+   among the first `rank_window_size` of each. For `rrf` that is
+   `weight / (rank_constant + rank)`, for `linear` the weight times the score.
+   Scores can be normalized before that, for each list by itself: `minmax`
+   makes them go from 0 to 1, or gives all of them 1 if they are the same, and
+   `l2_norm` divides them by the root of the sum of their squares. The shares
+   are added up, those below `min_score` left out, and as many as before kept.
+   With a `query` in the place of `retrievers`, there is one list: that of a
+   `multi_match` of the type `most_fields`.
+4. The last list is what the search that was asked for then runs on: hits,
    pages, groups, `post_filter`, `highlight` and all that is fetched. Only the
    splits that the documents are in are looked at.
 
-The total and the aggregations are about everything the first search matches,
-and the pinned documents, not only about the list; of a `knn` retriever that
-is the documents it has found. A search that wants aggregations, or a total
-that `post_filter`, a slice or pinned documents change, therefore counts in a
-search of its own. With a `min_score` above zero, of the request or of the
-first search, only the list counts, or with pinned documents those and all
-that have the score.
+The total and the aggregations are about everything that any of the first
+searches matches, and the pinned documents, not only about the list; of a
+`knn` retriever that is the documents it has found. A search that wants
+aggregations, or a total that several branches, `post_filter`, a slice or
+pinned documents change, therefore counts in a search of its own. With a
+`min_score` above zero, of the request or of a merged list, only the list
+counts. So it does if the search before a `rescorer` or `diversify` has one.
+`pinned` right after such a search counts what has the score and what it puts
+first.
 
-`rrf`, `linear`, `rule`, `text_similarity_reranker` and `random_reranker` are
-not supported yet and are refused.
+A retriever may have 64 parts. `rule`, `text_similarity_reranker` and
+`random_reranker` are not supported yet and are refused.
 
 What is different from Elasticsearch:
 
@@ -1257,8 +1268,13 @@ What is different from Elasticsearch:
   they score 0 and not 1, and over a `standard` without a query it works.
 - What is accepted there without an effect is refused: `min_score` of `knn`,
   `rescorer`, `diversify` and `pinned`.
-- Not supported yet, and refused: `indices_boost` and `inner_hits` with the
-  three parts that work on a list, `query_vector_builder` of `diversify`,
+- `rrf` and `linear` follow what is documented. They need a licence there, so
+  they could not be held against each other. Not documented is that documents
+  with the same score come in the order of their places in the index, that all
+  get 1 from `minmax` if they have the same score, and how errors are worded.
+  There are no `semantic_text` fields, so a `query` is only about words.
+- Not supported yet, and refused: `indices_boost` and `inner_hits` with
+  retrievers that work on lists, `query_vector_builder` of `diversify`,
   `pinned` with the lowest score first, and retrievers in requests that change
   documents by a query.
 - Errors say the same with other words, without the line and the column.
