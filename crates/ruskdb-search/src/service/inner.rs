@@ -35,7 +35,12 @@ impl SearchService {
             };
             // Boxed, as this is a search within a search.
             let found = Box::pin(self.search_in(manifests, &inner, Instant::now())).await?;
-            let result = InnerResult { total: found.total, max_score: found.max_score, hits: found.hits };
+            let result = InnerResult {
+                total: found.total,
+                total_as_int: request.total_as_int,
+                max_score: found.max_score,
+                hits: found.hits,
+            };
             Ok::<_, ruskdb_common::Error>((at, section.name.clone(), result))
         });
         let searches: Vec<_> = searches.collect();

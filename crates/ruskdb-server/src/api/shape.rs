@@ -31,9 +31,9 @@ pub(super) fn flag(value: &str) -> Result<bool> {
     match value {
         "" | "true" => Ok(true),
         "false" => Ok(false),
-        other => {
-            Err(Error::invalid(format!("Failed to parse value [{other}] as only [true] or [false] are allowed.")))
-        }
+        other => Err(Error::invalid(format!(
+            "Failed to parse value [{other}] as only [true] or [false] are allowed."
+        ))),
     }
 }
 
@@ -106,9 +106,11 @@ impl Shape {
         if self.filters() && !failed {
             let starts = |paths: &[Vec<String>]| (0..paths.len()).map(|path| (path, 0)).collect::<Vec<_>>();
             if !self.includes.is_empty() {
-                node = keep(node, &self.includes, &starts(&self.includes)).unwrap_or(Node::Object(Vec::new()));
+                node =
+                    keep(node, &self.includes, &starts(&self.includes)).unwrap_or(Node::Object(Vec::new()));
             }
-            node = leave_out(node, &self.excludes, &starts(&self.excludes)).unwrap_or(Node::Object(Vec::new()));
+            node =
+                leave_out(node, &self.excludes, &starts(&self.excludes)).unwrap_or(Node::Object(Vec::new()));
         }
         let mut out = String::with_capacity(body.len());
         match (self.yaml, self.pretty) {
@@ -177,7 +179,8 @@ fn keep<'a>(node: Node<'a>, paths: &[Vec<String>], places: &Places) -> Option<No
             (!kept.is_empty()).then_some(Node::Object(kept))
         }
         Node::Array(items) => {
-            let kept: Vec<Node<'a>> = items.into_iter().filter_map(|item| keep(item, paths, places)).collect();
+            let kept: Vec<Node<'a>> =
+                items.into_iter().filter_map(|item| keep(item, paths, places)).collect();
             (!kept.is_empty()).then_some(Node::Array(kept))
         }
         Node::Scalar(_) => None,
@@ -288,7 +291,10 @@ mod tests {
             ("nothing", "{}"),
             ("_shards.*,-_shards.total", r#"{"_shards":{"failed":0}}"#),
             ("-hits,-_shards.*", r#"{"took":1,"none":[]}"#),
-            ("-hits.hits.*,-took,-none", r#"{"_shards":{"total":1,"failed":0},"hits":{"total":{"value":4}}}"#),
+            (
+                "-hits.hits.*,-took,-none",
+                r#"{"_shards":{"total":1,"failed":0},"hits":{"total":{"value":4}}}"#,
+            ),
             ("-**", "{}"),
             ("**", body),
             ("hits.**,-**.hits,-**.value,took", r#"{"took":1}"#),

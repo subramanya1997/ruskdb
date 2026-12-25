@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use ruskdb_common::{Error, Result};
 use ruskdb_metastore::Manifest;
+use ruskdb_split::SplitNumbers;
 use serde_json::{Value, json};
 use tantivy::aggregation::intermediate_agg_result::IntermediateAggregationResults;
 
@@ -35,7 +36,7 @@ impl SearchService {
         let mut failures = Vec::new();
         for (outcome, manifest) in futures::future::join_all(searches).await.into_iter().zip(manifests) {
             match outcome {
-                Ok(Outcome::Done(response)) => return Ok(response),
+                Ok(Outcome::Done(response)) => return Ok(*response),
                 Ok(Outcome::Gathered(gathered)) => found.push(*gathered),
                 Err(Stop::Request(error)) => return Err(error),
                 Err(Stop::Index(problem)) => failures.push(Failure::new(manifest, problem)),
@@ -59,6 +60,7 @@ impl SearchService {
         let mut response = SearchResponse {
             indexes: manifests.len(),
             total_untracked: request.track_total == TrackTotal::No,
+            total_as_int: request.total_as_int,
             terminated_early: request.terminate_after.map(|_| false),
             ..SearchResponse::default()
         };
@@ -153,27 +155,28 @@ impl SearchService {
         struct Target {
             fetcher: Arc<Fetcher>,
             open: OpenSplit,
+            numbers: Option<Arc<SplitNumbers>>,
             hit: Candidate,
         }
         impl Target {
             fn load(&self, opened: &mut Opened) -> Result<Hit> {
-                self.fetcher.load(&self.open.stats, &self.hit, opened)
+                self.fetcher.load(&self.open.stats, self.numbers.as_deref(), &self.hit, opened)
             }
         }
         if page.is_empty() {
             return Ok(Vec::new());
         }
-        let targets: Vec<Target> = page
-            .iter()
-            .map(|(at, (split, hit))| {
-                let found = &gathered[*at];
-                Target {
-                    fetcher: found.fetcher.clone(),
-                    open: found.splits[split].clone(),
-                    hit: hit.clone(),
-                }
-            })
-            .collect();
+        let mut targets: Vec<Target> = Vec::with_capacity(page.len());
+        for (at, (split, hit)) in page {
+            let found = &gathered[*at];
+            let open = found.splits[split].clone();
+            // Read once for each split, and kept.
+            let numbers = match found.fetcher.needs_numbers() {
+                true => Some(self.numbers(found.fetcher.index(), &open).await?),
+                false => None,
+            };
+            targets.push(Target { fetcher: found.fetcher.clone(), open, numbers, hit: hit.clone() });
+        }
         if targets.iter().all(|target| target.open.directory.is_local()) {
             // Everything is in local memory: one hop, no waiting on anything.
             let _turn = self.inner.cores.acquire().await.map_err(Error::internal)?;
@@ -188,7 +191,9 @@ impl SearchService {
         // split, so on a cold cache they wait on the bucket concurrently
         // instead of one after another.
         let fetches = targets.into_iter().map(|target| async move {
-            tokio::task::spawn_blocking(move || target.load(&mut Opened::default())).await.map_err(join_err)?
+            tokio::task::spawn_blocking(move || target.load(&mut Opened::default()))
+                .await
+                .map_err(join_err)?
         });
         futures::future::try_join_all(fetches).await
     }

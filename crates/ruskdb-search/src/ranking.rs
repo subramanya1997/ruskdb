@@ -200,8 +200,9 @@ impl Key {
                 (By::Column(held), held, field.kind)
             }
             None => match (key.field.as_str(), mapper.system_fields(), &key.unmapped_type) {
-                ("_seq_no" | "_version" | "_primary_term", Some(_), _) => {
-                    (By::Column(Held::Long), Held::Long, Kind::Long)
+                // Kept beside the splits, not in a column.
+                (name @ ("_seq_no" | "_version" | "_primary_term"), Some(_), _) => {
+                    return Err(illegal(format!("sorting by [{name}] is not supported yet")));
                 }
                 ("_ignored", Some(_), _) => (By::Column(Held::Text), Held::Text, Kind::Keyword),
                 (_, _, Some(kind)) => {
@@ -284,7 +285,8 @@ impl Key {
             return Err(illegal(format!("no mapping found for `{field}` in order to collapse on")));
         };
         let held = Held::of(mapped.kind).filter(|held| {
-            !matches!(held, Held::Boolean | Held::Millis | Held::Nanos | Held::Ip) && mapped.kind != Kind::Text
+            !matches!(held, Held::Boolean | Held::Millis | Held::Nanos | Held::Ip)
+                && mapped.kind != Kind::Text
         });
         match held {
             None => Err(illegal(format!(
@@ -379,7 +381,9 @@ impl Key {
             SortValue::Missing => Value::Null,
             SortValue::Score(score) => single(*score),
             SortValue::Long(n) => match &self.format {
-                Some(_) if *value == self.held.extreme(true) || *value == self.held.extreme(false) => Value::Null,
+                Some(_) if *value == self.held.extreme(true) || *value == self.held.extreme(false) => {
+                    Value::Null
+                }
                 Some(format) => {
                     let nanos = i128::from(*n) * if self.held == Held::Nanos { 1 } else { 1_000_000 };
                     format.format(nanos, None).map_or(Value::Null, Value::from)
@@ -388,7 +392,11 @@ impl Key {
             },
             SortValue::Unsigned(n) => (*n).into(),
             SortValue::Double(n) if n.is_infinite() => {
-                if *n > 0.0 { "Infinity".into() } else { "-Infinity".into() }
+                if *n > 0.0 {
+                    "Infinity".into()
+                } else {
+                    "-Infinity".into()
+                }
             }
             SortValue::Double(n) if self.held == Held::Float => single(*n as f32),
             SortValue::Double(n) => (*n).into(),
@@ -470,7 +478,8 @@ impl Ranking {
                 "Can't do sort across indices, as a field has [unsigned_long] type in one index, and different \
                  type in another index!"
                     .to_string()
-            } else if a.held.is_number() != b.held.is_number() || (a.held == Held::Ip) != (b.held == Held::Ip) {
+            } else if a.held.is_number() != b.held.is_number() || (a.held == Held::Ip) != (b.held == Held::Ip)
+            {
                 format!(
                     "Can't sort on field [{}]; the field has incompatible sort types: [{one}] and [{two}] across \
                      shards!",

@@ -7,7 +7,7 @@ mod fields;
 use std::sync::Arc;
 
 use ruskdb_common::{Error, Problem, Result};
-use ruskdb_split::read_error;
+use ruskdb_split::{DocNumbers, SplitNumbers, read_error};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 use tantivy::query::{EnableScoring, Explanation, Query};
@@ -16,10 +16,9 @@ use tantivy::{DocSet, TantivyDocument};
 
 use crate::highlight::Highlighter;
 use crate::leaf::{SplitStats, err};
-use crate::ranking::Held;
 use crate::request::{SearchRequest, SourceFilter, StoredFields};
 use crate::rescore::{self, Pass};
-use crate::response::{Hit, single};
+use crate::response::{About, Hit, single};
 use crate::service::QueryContext;
 use crate::top::Candidate;
 
@@ -28,8 +27,8 @@ pub(crate) use columns::{Opened, SystemColumns};
 pub(crate) use document::Document;
 use fields::FieldPlan;
 
-/// Values that are read from columns for one hit at most.
-const MAX_COLUMNS: usize = 100;
+/// Fields that may be read from columns, unless the index says otherwise.
+const MAX_COLUMNS: u64 = 100;
 
 /// What to load of each hit from one index.
 pub(crate) struct Fetcher {
@@ -42,6 +41,7 @@ pub(crate) struct Fetcher {
     columns: Vec<ColumnAsked>,
     version: bool,
     seq_no: bool,
+    about: bool,
     explain: Option<(Box<dyn Query>, Vec<Pass>)>,
     named: Vec<(String, Box<dyn Query>)>,
     named_scores: bool,
@@ -50,23 +50,23 @@ pub(crate) struct Fetcher {
 
 impl Fetcher {
     pub fn new(ctx: &Arc<QueryContext>, index: &str, request: &SearchRequest) -> Result<Self> {
-        let mut columns: Vec<ColumnAsked> = Vec::new();
-        for asked in &request.docvalue_fields {
-            columns.extend(ColumnAsked::resolve(asked, ctx, index)?);
-        }
-        if columns.len() > MAX_COLUMNS {
+        let limit = ctx.number_setting("max_docvalue_fields_search", MAX_COLUMNS);
+        let wanted: usize = request.docvalue_fields.iter().map(|asked| ColumnAsked::count(asked, ctx)).sum();
+        if wanted as u64 > limit {
             return Err(Problem::bad(
                 "illegal_argument_exception",
                 format!(
-                    "Trying to retrieve too many docvalue_fields. Must be less than or equal to: [{MAX_COLUMNS}] \
-                     but was [{}]. This limit can be set by changing the [index.max_docvalue_fields_search] index \
-                     level setting.",
-                    columns.len()
+                    "Trying to retrieve too many docvalue_fields. Must be less than or equal to: [{limit}] but was \
+                     [{wanted}]. This limit can be set by changing the [index.max_docvalue_fields_search] index \
+                     level setting."
                 ),
             )
             .into());
         }
-        let has_versions = ctx.builder.mapper().system_fields().is_some();
+        let mut columns: Vec<ColumnAsked> = Vec::new();
+        for asked in &request.docvalue_fields {
+            columns.extend(ColumnAsked::resolve(asked, ctx, index)?);
+        }
         let builder = &ctx.builder;
         let explain = match (request.explain, &request.query) {
             (false, _) => None,
@@ -94,8 +94,9 @@ impl Fetcher {
             filter: request.source_filter.clone(),
             fields: FieldPlan::resolve(&request.fields, ctx)?,
             columns,
-            version: request.version && has_versions,
-            seq_no: request.seq_no_primary_term && has_versions,
+            version: request.version,
+            seq_no: request.seq_no_primary_term,
+            about: request.about,
             explain,
             named,
             named_scores: request.named_scores,
@@ -106,7 +107,28 @@ impl Fetcher {
         })
     }
 
-    pub fn load(&self, split: &SplitStats, candidate: &Candidate, opened: &mut Opened) -> Result<Hit> {
+    pub fn index(&self) -> &str {
+        &self.index
+    }
+
+    /// Whether versions or sequence numbers are wanted, which are read apart
+    /// from everything else.
+    pub fn needs_numbers(&self) -> bool {
+        self.version
+            || self.seq_no
+            || self.about
+            || self.columns.iter().any(ColumnAsked::is_number)
+            || self.fields.system.iter().any(|name| name == "_version")
+    }
+
+    /// Loads one hit. Call from a blocking thread.
+    pub fn load(
+        &self,
+        split: &SplitStats,
+        numbers: Option<&SplitNumbers>,
+        candidate: &Candidate,
+        opened: &mut Opened,
+    ) -> Result<Hit> {
         let mapper = self.ctx.builder.mapper();
         let address = candidate.doc;
         let segment = split.searcher().segment_reader(address.segment_ord);
@@ -121,25 +143,22 @@ impl Fetcher {
             ..Hit::default()
         };
         if let Some(raw) = text(mapper.source_field()) {
-            self.from_source(raw, &mut hit)?;
+            self.read_source(raw, &mut hit)?;
         }
         if mapper.system_fields().is_some() && self.with_id {
             let system = split.system_columns()?;
             let at = address.segment_ord as usize;
-            if let Some(Some(ignored)) = system.ignored.get(at) {
-                hit.ignored = ignored.texts(doc)?;
-            }
-            if let Some(Some(routing)) = system.routing.get(at) {
-                hit.routing = routing.texts(doc)?.pop();
-            }
+            hit.ignored = system.ignored[at].of(doc)?;
+            hit.routing = system.routing[at].of(doc)?.pop();
         }
-        let mut number = |name: &str| Ok::<_, Error>(opened.get(segment, name, Held::Long)?.long(doc));
-        if self.version {
-            hit.version = number("_version")?;
-        }
-        if self.seq_no {
-            hit.seq_no = number("_seq_no")?;
-            hit.primary_term = number("_primary_term")?;
+        let numbers = numbers.map(|numbers| Ok::<_, Error>(numbers.of(segment)?.get(doc))).transpose()?;
+        if let Some(DocNumbers { version, seq_no }) = numbers {
+            hit.version = self.version.then_some(version);
+            hit.seq_no = self.seq_no.then_some(seq_no);
+            if self.about {
+                let (routing, ignored) = (hit.routing.clone(), hit.ignored.clone());
+                hit.about = Some(About { version, seq_no, routing, ignored });
+            }
         }
         for name in &self.fields.system {
             let values: Vec<Value> = match name.as_str() {
@@ -147,19 +166,14 @@ impl Fetcher {
                 "_index" => vec![self.index.clone().into()],
                 "_ignored" => hit.ignored.iter().cloned().map(Value::from).collect(),
                 "_routing" => hit.routing.iter().cloned().map(Value::from).collect(),
-                name => match mapper.system_fields() {
-                    Some(_) => opened.get(segment, name, Held::Long)?.long(doc).map(Value::from),
-                    None => None,
-                }
-                .into_iter()
-                .collect(),
+                _ => numbers.iter().map(|numbers| numbers.version.into()).collect(),
             };
             if !values.is_empty() {
                 hit.fields.insert(name.clone(), values.into());
             }
         }
         for column in &self.columns {
-            let values = opened.show(segment, column, doc)?;
+            let values = opened.show(segment, column, doc, numbers)?;
             if !values.is_empty() {
                 hit.fields.insert(column.name.clone(), values.into());
             }
@@ -190,7 +204,7 @@ impl Fetcher {
     }
 
     /// Fills in everything that comes from the source.
-    fn from_source(&self, raw: String, hit: &mut Hit) -> Result<()> {
+    fn read_source(&self, raw: String, hit: &mut Hit) -> Result<()> {
         let whole = self.with_source && self.filter.is_none();
         if self.highlighter.is_none() && !self.fields.reads_source() && (whole || !self.with_source) {
             if whole {

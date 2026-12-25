@@ -28,9 +28,10 @@ pub struct Hit {
     /// Those values, if their fields were asked for.
     pub ignored_values: Map<String, Value>,
     pub routing: Option<String>,
-    pub version: Option<i64>,
-    pub seq_no: Option<i64>,
-    pub primary_term: Option<i64>,
+    pub version: Option<u64>,
+    pub seq_no: Option<u64>,
+    /// If the request asked for it.
+    pub about: Option<About>,
     /// Names of the queries that matched, or their scores by name.
     pub matched_queries: Option<Value>,
     pub explanation: Option<Value>,
@@ -38,10 +39,26 @@ pub struct Hit {
     pub inner: Vec<(String, InnerResult)>,
 }
 
+/// What is known about a document besides its JSON.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct About {
+    pub version: u64,
+    pub seq_no: u64,
+    pub routing: Option<String>,
+    /// Fields with values that could not be indexed.
+    pub ignored: Vec<String>,
+}
+
+/// Writes to an index are put in order by the bucket, so no primary ever
+/// takes over from another.
+const PRIMARY_TERM: u64 = 1;
+
 /// Hits within a hit.
 #[derive(Debug, Default)]
 pub struct InnerResult {
     pub total: u64,
+    /// See [`SearchResponse::total_as_int`].
+    pub total_as_int: bool,
     pub max_score: Option<f32>,
     pub hits: Vec<Hit>,
 }
@@ -83,6 +100,8 @@ pub struct SearchResponse {
     pub total_is_lower_bound: bool,
     /// The request did not want to know the total.
     pub total_untracked: bool,
+    /// The total is to be written as a plain number.
+    pub total_as_int: bool,
     pub max_score: Option<f32>,
     pub hits: Vec<Hit>,
     pub aggregations: Option<Value>,
@@ -99,8 +118,6 @@ pub struct SearchResponse {
 /// How to write a response.
 #[derive(Debug, Clone, Default)]
 pub struct View {
-    /// The total as a plain number.
-    pub total_as_int: bool,
     /// Sections to add at the end.
     pub more: Vec<(&'static str, Value)>,
 }
@@ -166,11 +183,17 @@ struct Section<'a>(&'a InnerResult);
 impl Serialize for Section<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut out = serializer.serialize_map(Some(1))?;
-        out.serialize_entry("hits", &Hits {
-            total: Some(json!({ "value": self.0.total, "relation": "eq" })),
-            max_score: self.0.max_score,
-            hits: &self.0.hits,
-        })?;
+        out.serialize_entry(
+            "hits",
+            &Hits {
+                total: Some(match self.0.total_as_int {
+                    true => json!(self.0.total),
+                    false => json!({ "value": self.0.total, "relation": "eq" }),
+                }),
+                max_score: self.0.max_score,
+                hits: &self.0.hits,
+            },
+        )?;
         out.end()
     }
 }
@@ -197,8 +220,9 @@ impl Serialize for Hit {
         if !self.hide_id {
             out.serialize_entry("_id", &self.id)?;
         }
+        let primary_term = self.seq_no.map(|_| PRIMARY_TERM);
         for (key, value) in
-            [("_version", self.version), ("_seq_no", self.seq_no), ("_primary_term", self.primary_term)]
+            [("_version", self.version), ("_seq_no", self.seq_no), ("_primary_term", primary_term)]
         {
             if let Some(value) = value {
                 out.serialize_entry(key, &value)?;
@@ -242,7 +266,7 @@ impl Serialize for Hit {
 impl Serialize for Viewed<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let (response, view) = (self.response, self.view);
-        let total = match (response.total_untracked, view.total_as_int) {
+        let total = match (response.total_untracked, response.total_as_int) {
             (true, true) => Some(json!(-1)),
             (true, false) => None,
             (false, true) => Some(json!(response.total)),
@@ -321,17 +345,17 @@ mod tests {
     #[test]
     fn totals_in_every_view() {
         let mut response = SearchResponse { total: 7, indexes: 2, ..SearchResponse::default() };
-        let total = |response: &SearchResponse, total_as_int| {
-            let view = View { total_as_int, more: vec![("more", json!(1))] };
+        let mut total = |untracked, as_int| {
+            (response.total_untracked, response.total_as_int) = (untracked, as_int);
+            let view = View { more: vec![("more", json!(1))] };
             let text = serde_json::to_string(&response.viewed(&view)).unwrap();
             let shown: Value = serde_json::from_str(&text).unwrap();
             assert_eq!((&shown["more"], &shown["_shards"]["total"]), (&json!(1), &json!(2)));
             shown["hits"].get("total").cloned()
         };
-        assert_eq!(total(&response, true), Some(json!(7)));
-        assert_eq!(total(&response, false), Some(json!({ "value": 7, "relation": "eq" })));
-        response.total_untracked = true;
-        assert_eq!(total(&response, true), Some(json!(-1)));
-        assert_eq!(total(&response, false), None);
+        assert_eq!(total(false, true), Some(json!(7)));
+        assert_eq!(total(false, false), Some(json!({ "value": 7, "relation": "eq" })));
+        assert_eq!(total(true, true), Some(json!(-1)));
+        assert_eq!(total(true, false), None);
     }
 }

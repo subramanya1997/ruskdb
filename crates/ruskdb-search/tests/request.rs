@@ -65,7 +65,7 @@ fn sort_forms() {
     assert!(sort(json!([{ "ts": "sideways" }])).is_err());
     assert!(sort(json!([{ "ts": { "mood": "max" } }])).is_err());
     assert!(sort(json!([{ "ts": 1 }])).is_err());
-    assert!(sort(json!(7)).is_err());
+    assert!(sort(json!([7])).is_err());
     let many: Vec<String> = (0..1000).map(|n| format!("f{n}")).collect();
     assert!(sort(json!(many)).is_err());
 }
@@ -111,6 +111,16 @@ fn source_filters() {
         keep(json!({ "includes": ["price"], "excludes": ["price.tiers"] })),
         json!({ "price": { "amount": 42.5, "currency": "USD" } })
     );
+
+    // Into lists of objects, and wherever a pattern may match.
+    let doc = r#"{"a":[{"b":1.10,"c":2},{"c":3}],"include":{"field1":1,"field2":2},"z":[1]}"#;
+    let keep =
+        |spec: Value| SourceFilter::from_json(&spec).unwrap().apply_to_text(doc).unwrap().get().to_string();
+    assert_eq!(keep(json!(["a.b"])), r#"{"a":[{"b":1.10}]}"#);
+    let spec = json!({ "includes": ["include"], "excludes": ["*.field2"] });
+    assert_eq!(keep(spec), r#"{"include":{"field1":1}}"#);
+    assert_eq!(keep(json!({ "excludes": ["a.c", "include"] })), r#"{"a":[{"b":1.10},{}],"z":[1]}"#);
+    assert_eq!(keep(json!({ "excludes": ["zz"] })), doc, "as it was written");
 
     let request = SearchRequest::from_json(&json!({ "_source": ["name"] })).unwrap();
     assert!(request.include_source && request.source_filter.is_some());

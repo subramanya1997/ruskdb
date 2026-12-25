@@ -272,7 +272,10 @@ mod tests {
         assert_eq!(out, r#"{"b":[1,{"x":"a\"]"}],"a":{},"no":null,"c":[[1.50,true],[]]}"#);
         let mut pretty = String::new();
         parse(TEXT).unwrap().pretty(&mut pretty, 0);
-        assert!(pretty.starts_with("{\n  \"b\" : [\n    1,\n    {\n      \"x\" : \"a\\\"]\"\n    }\n  ],"), "{pretty}");
+        assert!(
+            pretty.starts_with("{\n  \"b\" : [\n    1,\n    {\n      \"x\" : \"a\\\"]\"\n    }\n  ],"),
+            "{pretty}"
+        );
         let value = |text: &str| serde_json::from_str::<serde_json::Value>(text).unwrap();
         assert_eq!(value(&pretty), value(TEXT));
         let deep = format!("{}1{}", "[".repeat(5000), "]".repeat(5000));
@@ -288,9 +291,6 @@ mod tests {
     fn yaml_layout() {
         let mut out = String::new();
         parse(TEXT).unwrap().yaml(&mut out, 0, true);
-        assert_eq!(
-            out,
-            "b:\n- 1\n- x: \"a\\\"]\"\na: {}\n\"no\": null\nc:\n- - 1.50\n  - true\n- []"
-        );
+        assert_eq!(out, "b:\n- 1\n- x: \"a\\\"]\"\na: {}\n\"no\": null\nc:\n- - 1.50\n  - true\n- []");
     }
 }

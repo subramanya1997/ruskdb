@@ -14,32 +14,42 @@ fn walk(value: &Value, found: &mut Vec<(String, Value)>) {
         Value::Array(items) => items.iter().for_each(|item| walk(item, found)),
         Value::Object(object) => {
             for (kind, body) in object {
-                if let Some(name) = name_of(body) {
-                    found.push((name.to_string(), Value::Object(Map::from_iter([(kind.clone(), body.clone())]))));
+                let name = name_of(body);
+                if let Some((name, _)) = name {
+                    found.push((
+                        name.to_string(),
+                        Value::Object(Map::from_iter([(kind.clone(), body.clone())])),
+                    ));
                 }
-                walk(body, found);
+                // The options for a field hold no other clauses.
+                if !matches!(name, Some((_, Place::Field))) {
+                    walk(body, found);
+                }
             }
         }
         _ => {}
     }
 }
 
+/// Where in the body of a clause its name is.
+#[derive(Clone, Copy)]
+enum Place {
+    Body,
+    Field,
+}
+
 /// The name in the body of a clause, or one level down for clauses that
 /// give their options by field.
-fn name_of(body: &Value) -> Option<&str> {
-    let own = |value: &Value| value.get("_name").is_some();
-    match body.get("_name") {
-        Some(name) => name.as_str(),
-        None => {
-            // An option that is a clause has a kind around its body, so
-            // what is named right here is a field.
-            let mut inner = body.as_object()?.iter().filter(|(_, value)| own(value));
-            let (key, options) = inner.next()?;
-            match is_clause_kind(key) {
-                true => None,
-                false => options.get("_name")?.as_str(),
-            }
-        }
+fn name_of(body: &Value) -> Option<(&str, Place)> {
+    if let Some(name) = body.get("_name") {
+        return Some((name.as_str()?, Place::Body));
+    }
+    // An option that is a clause has a kind around its body, so what is
+    // named right here is a field.
+    let (key, options) = body.as_object()?.iter().find(|(_, value)| value.get("_name").is_some())?;
+    match is_clause_kind(key) {
+        true => None,
+        false => Some((options.get("_name")?.as_str()?, Place::Field)),
     }
 }
 
@@ -95,8 +105,10 @@ mod tests {
             "filter": { "range": { "n": { "gt": 1, "_name": "range" } } },
             "should": [{ "constant_score": { "filter": { "exists": { "field": "a", "_name": "has a" } } } }],
         } });
-        let mut found: Vec<(String, String)> =
-            clauses(&query).into_iter().map(|(name, q)| (name, q.as_object().unwrap().keys().next().unwrap().clone())).collect();
+        let mut found: Vec<(String, String)> = clauses(&query)
+            .into_iter()
+            .map(|(name, q)| (name, q.as_object().unwrap().keys().next().unwrap().clone()))
+            .collect();
         found.sort();
         let wanted = [("all", "bool"), ("has a", "exists"), ("range", "range"), ("title", "match")];
         assert_eq!(found, wanted.map(|(name, kind)| (name.to_string(), kind.to_string())));

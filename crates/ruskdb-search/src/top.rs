@@ -393,7 +393,8 @@ fn by_number(
         doc: DocAddress::new(ord, doc),
         group: None,
     };
-    let mut hits: Vec<Candidate> = top.into_iter().map(|(rank, ord, doc)| hit(value(rank), ord, doc)).collect();
+    let mut hits: Vec<Candidate> =
+        top.into_iter().map(|(rank, ord, doc)| hit(value(rank), ord, doc)).collect();
     if hits.len() < k {
         missing.sort();
         let room = k - hits.len();
@@ -565,7 +566,9 @@ impl<'a> Lane<'a> {
         let ascending = self.direct(rank);
         Ok(match (&self.source, self.key.held) {
             (Source::Score, _) => SortValue::Score(key_f64(ascending as i64) as f32),
-            (Source::Text(_) | Source::Ip(_), _) if matches!(rank, i128::MIN | i128::MAX) => SortValue::Missing,
+            (Source::Text(_) | Source::Ip(_), _) if matches!(rank, i128::MIN | i128::MAX) => {
+                SortValue::Missing
+            }
             (Source::Ip(_), _) => SortValue::Ip(key_ip(ascending)),
             // What stands in for a missing value need not be in the segment.
             (Source::Text(_), _) if ascending & 1 == 1 => self.key.absent_value(),
@@ -684,12 +687,14 @@ fn combined(mode: Mode, mut values: Vec<i128>, held: Held) -> Option<i128> {
     if matches!(held, Held::Double | Held::Float) {
         let to = |key: i128| key_f64(key as i64);
         let sum: f64 = values.iter().map(|key| to(*key)).sum();
-        return Some(f64_key(match mode {
-            Mode::Sum => sum,
-            Mode::Avg => sum / n as f64,
-            _ => middle(&to),
-        })
-        .into());
+        return Some(
+            f64_key(match mode {
+                Mode::Sum => sum,
+                Mode::Avg => sum / n as f64,
+                _ => middle(&to),
+            })
+            .into(),
+        );
     }
     let sum: i128 = values.iter().sum();
     let round = |n: f64| (n + 0.5).floor() as i128;
@@ -804,13 +809,7 @@ struct Scanned {
 }
 
 impl Segment<'_> {
-    fn scan(
-        &self,
-        weight: &dyn Weight,
-        scored: bool,
-        k: usize,
-        mut floor: Option<i128>,
-    ) -> Result<Scanned> {
+    fn scan(&self, weight: &dyn Weight, scored: bool, k: usize, mut floor: Option<i128>) -> Result<Scanned> {
         let mut best = match &self.group {
             Some(_) => Best::Groups(BTreeSet::new(), HashMap::new()),
             None => Best::Each(BinaryHeap::with_capacity(k + 1)),
@@ -1031,7 +1030,8 @@ mod tests {
 
     #[test]
     fn groups_keep_their_best_and_make_room_for_better_ones() {
-        let entry = |first, doc, group| Entry { first, rest: Box::new([]), doc, score: 0.0, group: Some(group) };
+        let entry =
+            |first, doc, group| Entry { first, rest: Box::new([]), doc, score: 0.0, group: Some(group) };
         let mut best = Best::Groups(BTreeSet::new(), HashMap::new());
         for (first, doc, group) in [(1, 0, 7), (5, 1, 8), (3, 2, 9), (9, 3, 7), (4, 4, 9), (4, 5, 8)] {
             best.add(entry(first, doc, group), 2);

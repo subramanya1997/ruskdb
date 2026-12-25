@@ -45,9 +45,9 @@ pub(crate) fn flag_text(text: &str) -> Result<bool> {
     match text {
         "" | "true" => Ok(true),
         "false" => Ok(false),
-        other => {
-            Err(Error::invalid(format!("Failed to parse value [{other}] as only [true] or [false] are allowed.")))
-        }
+        other => Err(Error::invalid(format!(
+            "Failed to parse value [{other}] as only [true] or [false] are allowed."
+        ))),
     }
 }
 
@@ -120,7 +120,9 @@ pub(crate) fn from(n: i64) -> Result<usize> {
 pub fn time_value(setting: &str, text: &str) -> Result<Option<Duration>> {
     let given = text.trim().to_ascii_lowercase();
     let fails = |why: &str| {
-        Error::invalid(format!("failed to parse setting [{setting}] with value [{text}] as a time value: {why}"))
+        Error::invalid(format!(
+            "failed to parse setting [{setting}] with value [{text}] as a time value: {why}"
+        ))
     };
     if given == "-1" {
         return Ok(None);

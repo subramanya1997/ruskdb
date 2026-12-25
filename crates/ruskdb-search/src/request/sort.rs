@@ -202,15 +202,16 @@ pub(crate) fn parse_sort(value: &Value) -> Result<Vec<SortKey>> {
 
 /// `sort` in the URL: `field,other:desc`.
 pub(crate) fn parse_sort_text(text: &str) -> Result<Vec<SortKey>> {
-    let keys = text.split(',').map(str::trim).filter(|key| !key.is_empty()).map(|key| match key.rsplit_once(':') {
-        Some((field, order)) => match order {
-            "asc" => SortKey::by(field, false),
-            "desc" => SortKey::by(field, true),
-            // Taken for part of nothing.
-            _ => SortKey::plain(field),
-        },
-        None => SortKey::plain(key),
-    });
+    let keys =
+        text.split(',').map(str::trim).filter(|key| !key.is_empty()).map(|key| match key.rsplit_once(':') {
+            Some((field, order)) => match order {
+                "asc" => SortKey::by(field, false),
+                "desc" => SortKey::by(field, true),
+                // Taken for part of nothing.
+                _ => SortKey::plain(field),
+            },
+            None => SortKey::plain(key),
+        });
     settle(keys.collect())
 }
 

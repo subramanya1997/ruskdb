@@ -57,10 +57,7 @@ pub(super) async fn search(
     log(&node, &index, &asked.body, &response, (gets, get_bytes));
 
     let stats = json!({ "splits": response.stats, "storage": { "gets": gets, "get_bytes": get_bytes } });
-    let view = View {
-        total_as_int: asked.params.flag("rest_total_hits_as_int")? == Some(true),
-        more: vec![("_ruskdb", stats)],
-    };
+    let view = View { more: vec![("_ruskdb", stats)] };
     let serialized = Bytes::from(serde_json::to_vec(&response.viewed(&view)).map_err(Error::internal)?);
     if let (Some(results), Some(key)) = (&node.results, key)
         && !response.timed_out

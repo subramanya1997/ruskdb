@@ -3,7 +3,7 @@
 use axum::body::Bytes;
 use axum::extract::{FromRequest, Query, Request};
 use axum::response::{IntoResponse, Response};
-use ruskdb_common::{Error, Problem, Result};
+use ruskdb_common::{Error, Result};
 use ruskdb_search::Params;
 use serde_json::Value;
 
@@ -55,14 +55,5 @@ impl Asked {
     /// The body, which may be empty.
     pub fn json(&self) -> Result<Value> {
         json_body(&self.body)
-    }
-
-    /// The body, which must be there.
-    pub fn required(&self) -> Result<Value> {
-        if self.body.is_empty() {
-            let reason = "request body or source parameter is required";
-            return Err(Problem::bad("parse_exception", reason).into());
-        }
-        self.json()
     }
 }

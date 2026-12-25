@@ -30,7 +30,8 @@ impl FieldPlan {
         let mut plan = Self::default();
         let fails = |name: &str, why: String| {
             let cause = Problem::bad("illegal_argument_exception", why.clone());
-            Problem::bad("illegal_argument_exception", format!("error fetching [{name}]: {why}")).because(cause)
+            Problem::bad("illegal_argument_exception", format!("error fetching [{name}]: {why}"))
+                .because(cause)
         };
         for asked in asked {
             let name = asked.name.as_str();
@@ -52,7 +53,7 @@ impl FieldPlan {
                     Some(_) => {
                         let kind = field.kind.name();
                         let why = format!("Field [{name}] of type [{kind}] doesn't support formats.");
-                        return Err(fails(name, why).into());
+                        return Err(fails(&asked.name, why).into());
                     }
                 };
                 // Of several requests for a field, the last one counts.
@@ -72,7 +73,11 @@ impl FieldPlan {
     }
 
     /// The values of the fields, and those that were left out of the index.
-    pub fn read(&self, document: &Document<'_>, ctx: &QueryContext) -> (Map<String, Value>, Map<String, Value>) {
+    pub fn read(
+        &self,
+        document: &Document<'_>,
+        ctx: &QueryContext,
+    ) -> (Map<String, Value>, Map<String, Value>) {
         let mapper = ctx.builder.mapper();
         let (mut found, mut ignored) = (Map::new(), Map::new());
         for (name, format) in &self.mapped {
@@ -112,7 +117,8 @@ impl FieldPlan {
             Value::Null => {}
             value if ctx.builder.mapper().mapped(path).is_none() => {
                 if self.unmapped.iter().any(|pattern| glob(pattern, path))
-                    && let Value::Array(values) = found.entry(path).or_insert_with(|| Value::Array(Vec::new()))
+                    && let Value::Array(values) =
+                        found.entry(path).or_insert_with(|| Value::Array(Vec::new()))
                 {
                     values.push(value.clone());
                 }

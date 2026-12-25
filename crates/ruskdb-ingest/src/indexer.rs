@@ -26,7 +26,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::task::JoinSet;
 
 use crate::ids::{Found, SplitLookup};
-use crate::publish::{Published, Publisher, WrittenIds};
+use crate::publish::{Change, Expected, NewVersion, Published, Publisher, WrittenIds};
 use crate::update::{Chain, Step, Updates};
 use crate::{DocInput, IngestConfig, Outcome};
 
@@ -38,6 +38,7 @@ pub(crate) enum Write {
     Create,
     Replace,
     Delete,
+    /// Depends on more than whether it exists.
     Update,
 }
 
@@ -46,7 +47,8 @@ pub(crate) struct Operation {
     pub write: Write,
     /// Where it came from, in [`Batch::inputs`].
     pub input: usize,
-    /// The document to write. Only deletions and updates have none.
+    /// The document to write. Deletions have none, and neither does what
+    /// depends on the document there is.
     pub doc: Option<TantivyDocument>,
 }
 
@@ -58,11 +60,32 @@ pub(crate) struct Done {
     pub error: Option<Error>,
     /// The document an update left, if it was asked for.
     pub source: Option<String>,
+    /// Of the document or its deletion, as it then is.
+    pub version: u64,
+    pub seq_no: SeqNo,
+}
+
+/// The sequence number of an operation or a document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SeqNo {
+    Known(u64),
+    /// That of this operation of a commit, which gets its numbers last.
+    Place(u64),
+}
+
+impl SeqNo {
+    /// The number, once that of the first operation of the commit is known.
+    pub fn after(self, first: u64) -> u64 {
+        match self {
+            Self::Known(number) => number,
+            Self::Place(place) => first + place,
+        }
+    }
 }
 
 impl From<Outcome> for Done {
     fn from(outcome: Outcome) -> Self {
-        Self { outcome, error: None, source: None }
+        Self { outcome, error: None, source: None, version: 0, seq_no: SeqNo::Known(0) }
     }
 }
 
@@ -168,18 +191,50 @@ pub(crate) struct Draft {
 struct PendingId {
     /// The document there was is gone in any case.
     replace: bool,
-    /// The draft holds a document of this id.
-    written: bool,
+    /// The operation that wrote the document of this id the draft holds.
+    written: Option<u64>,
+    /// The draft has held one, whether or not it still does.
+    came: bool,
     /// Updated at least once, so nothing is known before the commit.
     update: bool,
+    /// How many versions have come on top, if there was no document and if
+    /// there was one.
+    more: [u64; 2],
+    /// Whether there is a document by now, in either case.
+    absent: [bool; 2],
 }
 
-/// A caller and what each of its operations does, with the place of its id
-/// in [`Pending::ids`] and that of the operation in `inputs`.
+impl PendingId {
+    fn new() -> Self {
+        Self { absent: [true, false], ..Self::default() }
+    }
+
+    fn count(&mut self, write: Write) {
+        for (more, absent) in self.more.iter_mut().zip(&mut self.absent) {
+            if write != Write::Create || *absent {
+                *more += 1;
+                *absent = write == Write::Delete;
+            }
+        }
+    }
+}
+
+/// What an operation of a caller does.
+#[derive(Clone, Copy)]
+struct Written {
+    write: Write,
+    /// The place of its id in [`Pending::ids`].
+    id: usize,
+    /// Its own among the `inputs` of the caller.
+    input: usize,
+    /// Its own among the operations of the commit.
+    place: u64,
+}
+
 struct Waiter {
     ack: Ack,
     inputs: Arc<Vec<DocInput>>,
-    writes: Vec<(Write, usize, usize)>,
+    writes: Vec<Written>,
 }
 
 struct Pending {
@@ -187,6 +242,8 @@ struct Pending {
     draft: Option<Draft>,
     /// Documents in the draft whose id was made up.
     new: usize,
+    /// All but updates.
+    operations: u64,
     waiters: Vec<Waiter>,
     /// Ids given by callers, in the order they first came.
     ids: Vec<PendingId>,
@@ -272,6 +329,7 @@ async fn add(ctx: &IndexerContext, pending: &mut Option<Pending>, batch: Batch) 
     let p = pending.get_or_insert_with(|| Pending {
         draft: None,
         new: 0,
+        operations: 0,
         waiters: Vec::new(),
         ids: Vec::new(),
         known: HashMap::new(),
@@ -283,36 +341,46 @@ async fn add(ctx: &IndexerContext, pending: &mut Option<Pending>, batch: Batch) 
     let mut writes = Vec::with_capacity(batch.operations.len());
     // To the draft: the id whose document goes, and the one that comes.
     let mut changes = Vec::with_capacity(batch.operations.len());
-    for Operation { id, write, input, doc } in batch.operations {
+    for Operation { id, write, input, mut doc } in batch.operations {
+        let place = p.operations;
+        if let Some(doc) = &mut doc {
+            batch.mapper.set_place(doc, place);
+        }
         if write == Write::New {
             p.new += 1;
-            writes.push((write, 0, input));
+            p.operations += 1;
+            writes.push(Written { write, id: 0, input, place });
             changes.push((None, doc));
             continue;
         }
         let number = p.known.get(&id).copied().unwrap_or_else(|| {
-            p.ids.push(PendingId::default());
+            p.ids.push(PendingId::new());
             p.known.insert(id.clone(), p.ids.len() - 1);
             p.ids.len() - 1
         });
-        writes.push((write, number, input));
+        writes.push(Written { write, id: number, input, place });
         let state = &mut p.ids[number];
         if state.update {
             continue;
         }
-        let before = state.written.then(|| Term::from_field_text(id_field, &id));
+        if write != Write::Update {
+            p.operations += 1;
+            state.count(write);
+        }
+        let before = state.written.map(|_| Term::from_field_text(id_field, &id));
         match write {
             // Exists since a moment ago.
-            Write::Create if state.written => {}
+            Write::Create if state.written.is_some() => {}
             Write::New | Write::Create | Write::Replace => {
                 state.replace |= write == Write::Replace;
-                state.written = true;
+                state.written = Some(place);
+                state.came = true;
                 changes.push((before, doc));
             }
             Write::Delete | Write::Update => {
                 state.replace |= write == Write::Delete;
                 state.update |= write == Write::Update;
-                state.written = false;
+                state.written = None;
                 if before.is_some() {
                     changes.push((before, None));
                 }
@@ -395,27 +463,31 @@ async fn commit(
     permit: OwnedSemaphorePermit,
     pending: Pending,
 ) {
-    let Pending { draft, new, waiters, ids, known, .. } = pending;
+    let Pending { draft, new, operations, waiters, ids, known, .. } = pending;
     let mut chains: Vec<Chain> = Vec::new();
     let mut sorted = Vec::with_capacity(known.len());
     let mut chain_of = HashMap::new();
     let mut expected = HashMap::new();
+    let mut changes = HashMap::with_capacity(known.len());
     for (id, number) in &known {
-        if ids[*number].update {
+        let state = &ids[*number];
+        if state.update {
             chain_of.insert(*number, chains.len());
             chains.push(Chain { id: id.clone(), steps: Vec::new() });
             continue;
         }
         sorted.push(id.clone());
-        if !ids[*number].replace {
-            expected.insert(id.clone(), Vec::new());
+        if !state.replace {
+            expected.insert(id.clone(), Expected { places: Vec::new(), deleted_version: None });
         }
+        let version = NewVersion::Later(state.more);
+        changes.insert(id.clone(), Change { place: state.written, version, remember: state.came });
     }
     // Whether a caller has to be told what came of an update as well.
     let mut updates_too = vec![false; waiters.len()];
     if !chains.is_empty() {
         for (number, waiter) in waiters.iter().enumerate() {
-            for (place, (write, id, input)) in waiter.writes.iter().enumerate() {
+            for (place, Written { write, id, input, .. }) in waiter.writes.iter().enumerate() {
                 if let (true, Some(chain)) = (*write != Write::New, chain_of.get(id)) {
                     let step = Step { inputs: waiter.inputs.clone(), input: *input, waiter: number, place };
                     chains[*chain].steps.push(step);
@@ -425,8 +497,10 @@ async fn commit(
         }
     }
     sorted.sort_unstable();
-    let written = WrittenIds { ids: Arc::new(sorted), expected, ..Default::default() };
-    let draft = draft.filter(|_| new > 0 || ids.iter().any(|id| id.written));
+    let written = WrittenIds { ids: Arc::new(sorted), expected, changes, operations };
+    let draft = draft.filter(|_| new > 0 || ids.iter().any(|id| id.written.is_some()));
+    // An index from before versions were kept has only first ones.
+    let versioned = ctx.mappers.now().system_fields().is_some();
     let callers = waiters.len();
     let others = async {
         let published = match draft {
@@ -434,27 +508,35 @@ async fn commit(
             draft => publish(ctx, draft, &written, HashMap::new(), callers).await.map_err(Arc::new),
         };
         // As if the operations had been carried out one after the other.
-        let mut exists = vec![false; ids.len()];
+        let mut now = vec![(false, 0u64); ids.len()];
         if let Ok(published) = &published {
-            for number in published.existed.iter().filter_map(|id| known.get(id)) {
-                exists[*number] = true;
+            for (exists, versions) in [(false, &published.deleted_versions), (true, &published.existed)] {
+                for (id, version) in versions {
+                    if let Some(number) = known.get(id) {
+                        now[*number] = (exists, *version);
+                    }
+                }
             }
         }
         let mut waiting = HashMap::new();
         for (number, waiter) in waiters.into_iter().enumerate() {
-            let results = waiter.writes.iter().map(|&(write, number, _)| {
-                if let Err(error) = &published {
-                    return Err(error.clone());
-                }
-                let before =
-                    write != Write::New && std::mem::replace(&mut exists[number], write != Write::Delete);
-                Ok(Done::from(match (write, before) {
+            let results = waiter.writes.iter().map(|&Written { write, id, place, .. }| {
+                let published = published.as_ref().map_err(Arc::clone)?;
+                let mut new = (false, 0);
+                let (exists, version) = if write == Write::New { &mut new } else { &mut now[id] };
+                let outcome = match (write, *exists) {
                     (Write::Create, true) => Outcome::Exists,
                     (Write::Delete, true) => Outcome::Deleted,
                     (Write::Delete, false) => Outcome::Missing,
                     (_, true) => Outcome::Updated,
                     (_, false) => Outcome::Created,
-                }))
+                };
+                if outcome != Outcome::Exists {
+                    *exists = write != Write::Delete;
+                    *version = if versioned { version.saturating_add(1) } else { 1 };
+                }
+                let seq_no = SeqNo::Known(published.first_seq_no + place);
+                Ok(Done { version: *version, seq_no, ..outcome.into() })
             });
             let results: Vec<_> = results.collect();
             if updates_too[number] {
@@ -575,6 +657,8 @@ async fn publish_split(
         multi_valued_fields: Some(multi_valued.into_iter().collect()),
         created_at_ms: now_ms(),
         deletes: None,
+        first_seq_no: 0,
+        versions: None,
     };
     let publisher = ctx.publisher();
 

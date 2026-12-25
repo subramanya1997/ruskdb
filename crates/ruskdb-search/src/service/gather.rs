@@ -49,7 +49,7 @@ pub(super) struct Gathered {
 
 pub(super) enum Outcome {
     /// Answered without searching; only for a single index.
-    Done(SearchResponse),
+    Done(Box<SearchResponse>),
     Gathered(Box<Gathered>),
 }
 
@@ -57,18 +57,9 @@ fn illegal(reason: String) -> Problem {
     Problem::bad("illegal_argument_exception", reason)
 }
 
-/// A setting of an index that is a number, which may be given as text.
-pub(super) fn number_setting(ctx: &QueryContext, name: &str, default: u64) -> u64 {
-    match ctx.config.settings.get(name) {
-        Some(Value::String(text)) => text.parse().unwrap_or(default),
-        Some(value) => value.as_u64().unwrap_or(default),
-        None => default,
-    }
-}
-
 /// Refuses pages that would keep too much in memory.
 fn check_windows(ctx: &QueryContext, request: &SearchRequest) -> Result<(), Problem> {
-    let limit = number_setting(ctx, "max_result_window", MAX_RESULT_WINDOW);
+    let limit = ctx.number_setting("max_result_window", MAX_RESULT_WINDOW);
     let window = (request.from + request.size) as u64;
     if window > limit {
         return Err(illegal(match request.scrolls {
@@ -83,7 +74,7 @@ fn check_windows(ctx: &QueryContext, request: &SearchRequest) -> Result<(), Prob
             ),
         }));
     }
-    let limit = number_setting(ctx, "max_rescore_window", limit);
+    let limit = ctx.number_setting("max_rescore_window", limit);
     match request.rescore.iter().find(|pass| pass.window as u64 > limit) {
         Some(pass) => Err(illegal(format!(
             "Rescore window [{}] is too large. It must be less than [{limit}]. This limit can be set by changing \
@@ -121,7 +112,12 @@ struct Plan {
 impl SearchService {
     /// Checks a request against the mapping, before touching a split: a bad
     /// request fails the same way on an empty index as on a full one.
-    async fn plan(&self, ctx: &Arc<QueryContext>, index: &str, request: &SearchRequest) -> Result<Plan, Stop> {
+    async fn plan(
+        &self,
+        ctx: &Arc<QueryContext>,
+        index: &str,
+        request: &SearchRequest,
+    ) -> Result<Plan, Stop> {
         let build = |dsl: &Value| -> Result<Box<dyn Query>> { ctx.builder.build(dsl) };
         let mut query = match &request.query {
             Some(dsl) if crate::limits::takes_a_while(dsl) => {
@@ -155,8 +151,8 @@ impl SearchService {
             Some(collapse) => {
                 if after.is_some() && !matches!(&request.sort[..], [key] if key.field == collapse.field) {
                     return Err(Stop::Index(illegal(
-                        "collapse field and sort field must be the same when use `collapse` in conjunction with \
-                         `search_after`"
+                        "Cannot use [collapse] in conjunction with [search_after] unless the search is sorted on \
+                         the same field. Multiple sort fields are not allowed."
                             .into(),
                     )));
                 }
@@ -238,7 +234,7 @@ impl SearchService {
             && let Some(plan) = TermsFromDictionary::detect(aggs_json, ctx.builder.mapper())
         {
             let response = self.terms_from_dictionary(index, manifest, plan, stats, started).await?;
-            return Ok(Outcome::Done(response));
+            return Ok(Outcome::Done(Box::new(response)));
         }
 
         let bounds = match (&request.query, &ctx.config.timestamp_field) {
@@ -344,7 +340,9 @@ impl SearchService {
                 found.timed_out = true;
                 continue;
             };
-            found.total += leaf.total;
+            if known_total.is_none() {
+                found.total += leaf.total;
+            }
             found.capped |= leaf.total_capped;
             found.cut_short |= leaf.cut_short;
             found.max_score = max_of(found.max_score, leaf.max_score);
@@ -359,7 +357,8 @@ impl SearchService {
         }
         // Ties break on split and document order, so paging is stable.
         let place = |(split, hit): &(usize, Candidate)| (0, *split, hit.doc);
-        found.candidates = top::merge(&ranking, std::mem::take(&mut found.candidates), top_k, |hit| &hit.1, place);
+        found.candidates =
+            top::merge(&ranking, std::mem::take(&mut found.candidates), top_k, |hit| &hit.1, place);
         if !passes.is_empty() && !found.candidates.is_empty() {
             let mut candidates = std::mem::take(&mut found.candidates);
             let open = found.splits.clone();
@@ -433,8 +432,11 @@ impl SplitSearch {
         if let Some(key) = &kept
             && let Some(aggs) = inner.whole_aggs.get(key)
         {
-            let found =
-                LeafResponse { total: split.num_docs, aggs: Some((*aggs).clone()), ..LeafResponse::default() };
+            let found = LeafResponse {
+                total: split.num_docs,
+                aggs: Some((*aggs).clone()),
+                ..LeafResponse::default()
+            };
             return Ok(Leaf { number, found: Some((open, found)) });
         }
         let _turn = inner.cores.acquire().await.map_err(Error::internal)?;
@@ -507,8 +509,11 @@ impl TimeOrder {
         let mut next = 0;
         while next < splits.len() {
             let end = (next + wave).min(splits.len());
-            let batch: Vec<Placed> =
-                splits[next..end].iter().filter(|placed| self.may_help(&placed.split, kth)).cloned().collect();
+            let batch: Vec<Placed> = splits[next..end]
+                .iter()
+                .filter(|placed| self.may_help(&placed.split, kth))
+                .cloned()
+                .collect();
             next = end;
             if batch.is_empty() {
                 continue;

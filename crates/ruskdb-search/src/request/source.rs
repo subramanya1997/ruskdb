@@ -50,36 +50,85 @@ impl SourceFilter {
     }
 
     /// The wanted ones of a document's fields, as they were written. Only
-    /// objects that are wanted in part are taken apart.
+    /// what is wanted in part is taken apart.
     pub(crate) fn pick(&self, fields: &BTreeMap<String, &RawValue>) -> Result<Box<RawValue>> {
-        let mut out = String::from("{");
-        let mut add = |key: &str, value: &str| -> Result<()> {
-            if out.len() > 1 {
+        let mut out = String::new();
+        self.pick_fields(fields, "", &mut out)?;
+        RawValue::from_string(out).map_err(Error::internal)
+    }
+
+    /// Writes an object with the wanted ones of its fields. Returns whether
+    /// there are any.
+    fn pick_fields(
+        &self,
+        fields: &BTreeMap<String, &RawValue>,
+        prefix: &str,
+        out: &mut String,
+    ) -> Result<bool> {
+        out.push('{');
+        let start = out.len();
+        for (key, value) in fields {
+            let path = if prefix.is_empty() { key.clone() } else { format!("{prefix}.{key}") };
+            let kept = self.keeps(&path);
+            if kept == Kept::Not {
+                continue;
+            }
+            let before = out.len();
+            if before > start {
                 out.push(',');
             }
             out.push_str(&serde_json::to_string(key).map_err(Error::internal)?);
             out.push(':');
-            out.push_str(value);
-            Ok(())
-        };
-        for (key, value) in fields {
-            let kept = self.keeps(key);
-            if kept == Kept::Not {
-                continue;
-            }
-            if !value.get().starts_with(['{', '[']) || (kept == Kept::Wanted && !self.reaches_into(key)) {
-                if kept == Kept::Wanted {
-                    add(key, value.get())?;
+            let any = match kept == Kept::Wanted && !self.reaches_into(&path) {
+                true => {
+                    out.push_str(value.get());
+                    true
                 }
-                continue;
-            }
-            let parsed: Value = serde_json::from_str(value.get()).map_err(Error::internal)?;
-            if let Some(part) = self.part(&parsed, key, kept == Kept::Wanted) {
-                add(key, &part.to_string())?;
+                false => self.pick_value(value.get(), &path, kept == Kept::Wanted, out)?,
+            };
+            if !any {
+                out.truncate(before);
             }
         }
+        let any = out.len() > start;
         out.push('}');
-        RawValue::from_string(out).map_err(Error::internal)
+        Ok(any)
+    }
+
+    /// Writes what is wanted of a value, and returns whether that is
+    /// anything. If the value itself is `wanted`, it is there even if all
+    /// that is in it is excluded.
+    fn pick_value(&self, raw: &str, path: &str, wanted: bool, out: &mut String) -> Result<bool> {
+        match raw.as_bytes().first() {
+            Some(b'{') => {
+                let fields: BTreeMap<String, &RawValue> =
+                    serde_json::from_str(raw).map_err(Error::internal)?;
+                Ok(self.pick_fields(&fields, path, out)? || wanted)
+            }
+            Some(b'[') => {
+                let items: Vec<&RawValue> = serde_json::from_str(raw).map_err(Error::internal)?;
+                out.push('[');
+                let start = out.len();
+                for item in items {
+                    let before = out.len();
+                    if before > start {
+                        out.push(',');
+                    }
+                    if !self.pick_value(item.get(), path, wanted, out)? {
+                        out.truncate(before);
+                    }
+                }
+                let any = out.len() > start;
+                out.push(']');
+                Ok(any || wanted)
+            }
+            _ => {
+                if wanted {
+                    out.push_str(raw);
+                }
+                Ok(wanted)
+            }
+        }
     }
 
     /// `source` with only the wanted fields.
@@ -91,7 +140,8 @@ impl SourceFilter {
     fn keeps(&self, path: &str) -> Kept {
         // Named itself, or inside something named.
         let names = |pattern: &String| {
-            glob(pattern, path) || path.strip_prefix(pattern.as_str()).is_some_and(|rest| rest.starts_with('.'))
+            glob(pattern, path)
+                || path.strip_prefix(pattern.as_str()).is_some_and(|rest| rest.starts_with('.'))
         };
         if self.excludes.iter().any(names) {
             return Kept::Not;
@@ -136,7 +186,8 @@ impl SourceFilter {
                 (wanted || !part.is_empty()).then_some(Value::Object(part))
             }
             Value::Array(items) => {
-                let part: Vec<Value> = items.iter().filter_map(|item| self.part(item, path, wanted)).collect();
+                let part: Vec<Value> =
+                    items.iter().filter_map(|item| self.part(item, path, wanted)).collect();
                 (wanted || !part.is_empty()).then_some(Value::Array(part))
             }
             scalar => wanted.then(|| scalar.clone()),

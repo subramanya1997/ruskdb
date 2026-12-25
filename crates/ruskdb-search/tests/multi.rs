@@ -140,7 +140,8 @@ async fn sorting_aggregating_and_highlighting_across_indexes() {
     assert_eq!(ids_in_order(&by_amount), ["o1", "o2", "p1", "o3"]);
     // The same field as a number in one index and a keyword in another.
     let mixed = c.search("shop-products,notes", json!({ "sort": [{ "amount": "desc" }] })).await;
-    assert!(matches!(mixed, Err(Error::InvalidRequest(m)) if m.contains("different types")));
+    let Err(Error::Problem(problem)) = mixed else { panic!("{mixed:?}") };
+    assert!(problem.cause.unwrap().reason.contains("incompatible sort types"));
 
     let response = c
         .search(

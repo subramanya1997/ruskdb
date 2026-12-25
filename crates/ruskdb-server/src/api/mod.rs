@@ -3,6 +3,7 @@
 
 mod asked;
 mod bulk;
+mod conditions;
 mod documents;
 mod error;
 mod index;

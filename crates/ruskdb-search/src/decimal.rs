@@ -92,6 +92,13 @@ impl DecimalFormat {
             true => "\u{221e}".to_string(),
             false => half_even(number.abs(), self.fraction.1),
         };
+        let given = digits.split_once('.').map_or(0, |(_, fraction)| fraction.len());
+        if given < self.fraction.0 && !number.is_infinite() {
+            if given == 0 {
+                digits.push('.');
+            }
+            digits.push_str(&"0".repeat(self.fraction.0 - given));
+        }
         if let Some((_, fraction)) = digits.split_once('.') {
             let spare = fraction.len() - self.fraction.0.min(fraction.len());
             let zeros = fraction.bytes().rev().take(spare).take_while(|b| *b == b'0').count();
@@ -166,7 +173,7 @@ mod tests {
             ("#.0", 1.25, "1.2"),
             ("#.0", 1.35, "1.4"),
             ("0.###", 2.0, "2"),
-            ("0.###", 2.71828, "2.718"),
+            ("0.###", 1.23456, "1.235"),
             ("000", 7.0, "007"),
             ("#", 0.0, "0"),
             ("#,##0.00", 1234567.891, "1,234,567.89"),

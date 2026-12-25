@@ -140,7 +140,9 @@ impl Params {
         }
         if let Some(operator) = self.text("default_operator") {
             if !["and", "or"].iter().any(|known| operator.eq_ignore_ascii_case(known)) {
-                return Err(Error::invalid(format!("[default_operator] must be [and] or [or], got [{operator}]")));
+                return Err(Error::invalid(format!(
+                    "[default_operator] must be [and] or [or], got [{operator}]"
+                )));
             }
             options.insert("default_operator".into(), json!(operator));
         }
@@ -244,8 +246,10 @@ impl SearchRequest {
                 &json!({ field: { "text": text, "term": term } }),
             )?);
         }
+        self.scrolls = params.text("scroll").is_some();
         self.check_hints(params)?;
         if params.flag("rest_total_hits_as_int")? == Some(true) {
+            self.total_as_int = true;
             // One number cannot say "at least".
             match self.track_total {
                 TrackTotal::Enough => self.track(true),

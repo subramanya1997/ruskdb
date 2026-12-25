@@ -14,13 +14,14 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use ruskdb_common::{Error, IndexConfig, Result, glob};
-use ruskdb_metastore::{Manifest, Metastore, SplitMeta, split_key};
-use ruskdb_split::{DeletedDocs, DocMapper, SplitCache, SplitDirectory, read_error};
+use ruskdb_metastore::{Manifest, Metastore, SplitMeta, VersionsMeta, split_key};
+use ruskdb_split::{DeletedDocs, DocMapper, SplitCache, SplitDirectory, SplitNumbers, Versions, read_error};
 use ruskdb_storage::Storage;
 use serde_json::Value;
 use tantivy::aggregation::intermediate_agg_result::IntermediateAggregationResults;
 use tantivy::schema::Schema;
 use tantivy::{Executor, Index, ReloadPolicy, Searcher};
+use tokio::sync::OnceCell;
 
 use crate::leaf::SplitStats;
 use crate::query::QueryBuilder;
@@ -92,6 +93,15 @@ impl QueryContext {
         Ok(Self { config: config.clone(), builder, copies })
     }
 
+    /// A setting of the index that is a number, which may be given as text.
+    pub fn number_setting(&self, name: &str, default: u64) -> u64 {
+        match self.config.settings.get(name) {
+            Some(Value::String(text)) => text.parse().unwrap_or(default),
+            Some(value) => value.as_u64().unwrap_or(default),
+            None => default,
+        }
+    }
+
     /// The fields whose values are copied to this one.
     pub fn copied_to(&self, name: &str) -> impl Iterator<Item = &str> {
         self.copies.get(name).into_iter().flatten().map(String::as_str)
@@ -105,6 +115,15 @@ struct OpenSplit {
     searcher: Searcher,
     directory: SplitDirectory,
     stats: Arc<SplitStats>,
+    numbers: Arc<Numbers>,
+}
+
+/// The versions and sequence numbers in a split, which most searches do not
+/// ask for.
+struct Numbers {
+    first_seq_no: u64,
+    versions: Option<VersionsMeta>,
+    opened: OnceCell<Arc<SplitNumbers>>,
 }
 
 /// The state of an index and the views of its splits.
@@ -373,10 +392,37 @@ impl SearchService {
                 })
                 .await
                 .map_err(join_err)??;
-                Ok::<_, Error>(OpenSplit { searcher, directory, stats })
+                let numbers = Arc::new(Numbers {
+                    first_seq_no: split.first_seq_no,
+                    versions: split.versions.clone(),
+                    opened: OnceCell::new(),
+                });
+                Ok::<_, Error>(OpenSplit { searcher, directory, stats, numbers })
             })
             .await
             .map_err(|e: Arc<Error>| (*e).clone())
+    }
+
+    /// The versions and sequence numbers in an open split of an index.
+    async fn numbers(&self, index: &str, split: &OpenSplit) -> Result<Arc<SplitNumbers>> {
+        let Numbers { first_seq_no, versions, opened } = &*split.numbers;
+        let open = async || {
+            let versions = match versions {
+                None => Versions::default(),
+                Some(VersionsMeta::Few(runs)) => Versions::from_runs(runs),
+                Some(VersionsMeta::Listed(id)) => {
+                    self.inner.metastore.read_list(index, id, Versions::from_bytes).await?
+                }
+            };
+            let (first_seq_no, split) = (*first_seq_no, split.clone());
+            tokio::task::spawn_blocking(move || {
+                let segments = split.searcher.segment_readers();
+                SplitNumbers::open(&split.directory, segments, first_seq_no, versions).map(Arc::new)
+            })
+            .await
+            .map_err(join_err)?
+        };
+        opened.get_or_try_init(open).await.cloned()
     }
 
     pub async fn count(&self, index: &str, query: Option<serde_json::Value>) -> Result<u64> {
@@ -406,6 +452,7 @@ impl SearchService {
             query: Some(serde_json::json!({ "ids": { "values": ids } })),
             include_source: source.is_some(),
             source_filter: source.flatten(),
+            about: true,
             ..Default::default()
         };
         loop {

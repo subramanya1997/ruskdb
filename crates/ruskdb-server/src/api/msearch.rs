@@ -96,13 +96,11 @@ pub(super) async fn msearch(
         Some(n) => (n as usize).min(MAX_MSEARCH),
         None => MAX_MSEARCH,
     };
-    let as_int = params.flag("rest_total_hits_as_int")? == Some(true);
     if asked.body.is_empty() {
         let reason = "request body or source parameter is required";
         return Err(Error::from(Problem::bad("parse_exception", reason)).into());
     }
-    let text =
-        std::str::from_utf8(&asked.body).map_err(|_| Error::invalid("the body is not valid UTF-8"))?;
+    let text = std::str::from_utf8(&asked.body).map_err(|_| Error::invalid("the body is not valid UTF-8"))?;
     // A header line may be empty, so blank lines count, except at the end.
     let lines: Vec<&str> = text.trim_end().lines().collect();
     if lines.is_empty() {
@@ -118,14 +116,12 @@ pub(super) async fn msearch(
         lines.chunks(2).map(|pair| search(&node, &index, params, pair[0], pair[1])).collect();
     let results: Vec<Result<SearchResponse, Error>> =
         futures::stream::iter(searches).buffered(at_once).collect().await;
-    let view = View { total_as_int: as_int, more: vec![("status", json!(200))] };
+    let view = View { more: vec![("status", json!(200))] };
     let responses: Vec<_> = results
         .iter()
         .map(|result| match result {
             Ok(response) => Ok(response.viewed(&view)),
-            Err(error) => {
-                Err(json!({ "error": error_body(error), "status": classify(error).0.as_u16() }))
-            }
+            Err(error) => Err(json!({ "error": error_body(error), "status": classify(error).0.as_u16() })),
         })
         .collect();
     let answers = Answers { took: started.elapsed().as_millis() as u64, responses: Responses(&responses) };

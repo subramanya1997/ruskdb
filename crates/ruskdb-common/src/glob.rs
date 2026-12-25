@@ -23,9 +23,15 @@ mod tests {
 
     #[test]
     fn stars_stand_for_anything() {
-        for (pattern, name) in
-            [("a", "a"), ("*", ""), ("*", "abc"), ("a*", "a"), ("*c", "abc"), ("a*b*c", "a-b-b-c"), ("**", "x")]
-        {
+        for (pattern, name) in [
+            ("a", "a"),
+            ("*", ""),
+            ("*", "abc"),
+            ("a*", "a"),
+            ("*c", "abc"),
+            ("a*b*c", "a-b-b-c"),
+            ("**", "x"),
+        ] {
             assert!(glob(pattern, name), "{pattern} {name}");
         }
         for (pattern, name) in [("a", "ab"), ("", "a"), ("a*b", "a"), ("ab*b", "ab"), ("*a*", "bcd")] {

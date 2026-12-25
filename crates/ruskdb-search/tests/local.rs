@@ -169,27 +169,32 @@ async fn hit_counts_are_capped_only_where_counting_is_extra_work() {
     let capped = cluster.search("logs", union(json!({ "track_total_hits": 100 }))).await.unwrap();
     assert_eq!((capped.total, capped.total_is_lower_bound), (100, true));
     let untracked = cluster.search("logs", union(json!({ "track_total_hits": false }))).await.unwrap();
-    assert!(untracked.total_is_lower_bound);
+    assert!(untracked.total_untracked);
     assert_eq!(ids(&untracked), ids(&exact));
 
     // A limit the matches do not reach leaves the count exact.
     let roomy = cluster.search("logs", union(json!({ "track_total_hits": 1_000_000 }))).await.unwrap();
     assert_eq!((roomy.total, roomy.total_is_lower_bound), (exact.total, false));
 
-    // Counts that cost nothing stay exact whatever the limit: one term,
+    // Counts that cost nothing stay exact unless there is a limit: one term,
     // everything, a set of values, and the count endpoint.
     for query in [
-        json!({ "query": { "match": { "message": generator.word(0) } }, "track_total_hits": 10 }),
-        json!({ "query": { "term": { "level": "info" } }, "track_total_hits": 10 }),
-        json!({ "track_total_hits": 10 }),
-        json!({ "query": { "terms": { "status": [200, 500] } }, "track_total_hits": 10 }),
+        json!({ "query": { "match": { "message": generator.word(0) } } }),
+        json!({ "query": { "term": { "level": "info" } } }),
+        json!({}),
+        json!({ "query": { "terms": { "status": [200, 500] } } }),
     ] {
-        let mut exact_query = query.clone();
-        exact_query["track_total_hits"] = true.into();
-        let limited = cluster.search("logs", query.clone()).await.unwrap();
-        let exact = cluster.search("logs", exact_query).await.unwrap();
-        assert!(exact.total > 10, "{query}");
-        assert_eq!((limited.total, limited.total_is_lower_bound), (exact.total, false), "{query}");
+        let with = |limit: Value| {
+            let mut body = query.clone();
+            body["track_total_hits"] = limit;
+            body
+        };
+        let exact = cluster.search("logs", with(true.into())).await.unwrap().total;
+        assert!(exact > 10, "{query}");
+        for (body, expected) in [(query.clone(), (exact, false)), (with(10.into()), (10, true))] {
+            let found = cluster.search("logs", body.clone()).await.unwrap();
+            assert_eq!((found.total, found.total_is_lower_bound), expected, "{body}");
+        }
     }
     let counted =
         cluster.search.count("logs", Some(json!({ "match": { "message": any_of } }))).await.unwrap();

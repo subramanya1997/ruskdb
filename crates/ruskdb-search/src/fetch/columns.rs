@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use ruskdb_common::{Kind, Problem, Result};
 use ruskdb_dates::DateFormat;
-use ruskdb_split::{ip_text, read_error};
+use ruskdb_split::{DocNumbers, IGNORED_FIELD, Names, ROUTING_FIELD, ip_text, read_error};
 use serde_json::Value;
 use tantivy::columnar::{Column, StrColumn};
 use tantivy::{DateTime, DocId, SegmentReader};
@@ -47,6 +47,20 @@ pub(crate) struct ColumnAsked {
 }
 
 impl ColumnAsked {
+    /// Whether the values are among the numbers that are kept beside a
+    /// split.
+    pub fn is_number(&self) -> bool {
+        matches!(self.name.as_str(), "_seq_no" | "_version")
+    }
+
+    /// How many fields a name or pattern stands for.
+    pub fn count(asked: &FieldAsked, ctx: &QueryContext) -> usize {
+        match asked.name.starts_with('_') {
+            true => 1,
+            false => ctx.builder.mapper().matching(&asked.name).count(),
+        }
+    }
+
     /// The fields that a name or pattern stands for. Those that are not
     /// mapped are left out.
     pub fn resolve(asked: &FieldAsked, ctx: &QueryContext, index: &str) -> Result<Vec<Self>> {
@@ -132,13 +146,6 @@ impl Values {
         ords.into_iter().map(text).collect()
     }
 
-    pub fn long(&self, doc: DocId) -> Option<i64> {
-        match self {
-            Self::Long(column) => column.first(doc),
-            _ => None,
-        }
-    }
-
     fn show(&self, doc: DocId, format: &Format) -> Result<Vec<Value>> {
         let whole = |n: i64| match format {
             Format::Decimal(format) => format.write(n as f64).into(),
@@ -207,26 +214,31 @@ impl Opened {
         }
     }
 
-    pub fn show(&mut self, segment: &SegmentReader, asked: &ColumnAsked, doc: DocId) -> Result<Vec<Value>> {
+    pub fn show(
+        &mut self,
+        segment: &SegmentReader,
+        asked: &ColumnAsked,
+        doc: DocId,
+        numbers: Option<DocNumbers>,
+    ) -> Result<Vec<Value>> {
+        match (asked.name.as_str(), numbers) {
+            ("_seq_no", Some(numbers)) => return Ok(vec![numbers.seq_no.into()]),
+            ("_version", Some(numbers)) => return Ok(vec![numbers.version.into()]),
+            _ => {}
+        }
         self.get(segment, &asked.name, asked.held)?.show(doc, &asked.format)
     }
 }
 
-/// What is known about every document besides its source, by segment, where
-/// any document has it.
+/// What is known about every document besides its source, by segment.
 pub(crate) struct SystemColumns {
-    pub ignored: Vec<Option<Values>>,
-    pub routing: Vec<Option<Values>>,
+    pub ignored: Vec<Names>,
+    pub routing: Vec<Names>,
 }
 
 impl SystemColumns {
     pub fn open(segments: &[SegmentReader]) -> Result<Self> {
-        let open = |name: &str| -> Result<Vec<Option<Values>>> {
-            let columns = segments.iter().map(|segment| Values::open(segment, name, Held::Text));
-            columns
-                .map(|column| Ok(Some(column?).filter(|column| !matches!(column, Values::None))))
-                .collect()
-        };
-        Ok(Self { ignored: open("_ignored")?, routing: open("_routing")? })
+        let open = |field| segments.iter().map(|segment| Names::open(segment, field)).collect::<Result<_>>();
+        Ok(Self { ignored: open(IGNORED_FIELD)?, routing: open(ROUTING_FIELD)? })
     }
 }

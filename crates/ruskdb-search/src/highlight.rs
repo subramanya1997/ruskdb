@@ -366,6 +366,6 @@ mod tests {
         assert_eq!(spec.fields.len(), 2);
         let body = spec.fields.iter().find(|(n, _)| n == "body").unwrap().1;
         assert_eq!((body.fragment_size, body.fragments), (50, 0));
-        assert!(HighlightSpec::from_json(&serde_json::json!({})).is_err());
+        assert!(HighlightSpec::from_json(&serde_json::json!({ "fields": 1 })).is_err());
     }
 }

@@ -249,7 +249,7 @@ async fn source_is_returned_verbatim_or_omitted() {
     let json = response.to_json();
     assert_eq!(json["hits"]["hits"][0]["_source"]["year"], 1965);
     assert_eq!(json["hits"]["total"]["value"], 1);
-    assert_eq!(json["_shards"]["total"], 3);
+    assert_eq!(json["_shards"]["total"], 1);
 
     let without =
         c.search("books", json!({ "query": { "term": { "_id": "dune" } }, "_source": false })).await.unwrap();
@@ -537,8 +537,7 @@ async fn field_sorts_match_a_brute_force_sort() {
                     )
                     .await
                     .unwrap();
-                let got: Vec<f64> =
-                    response.hits.iter().map(|h| h.sort[0].as_f64().unwrap()).collect();
+                let got: Vec<f64> = response.hits.iter().map(|h| h.sort[0].as_f64().unwrap()).collect();
                 let want: Vec<f64> = expected.iter().skip(from).take(size).copied().collect();
                 assert_eq!(got, want, "{query} sorted by {field} {order} from {from}");
                 assert_eq!(response.total as usize, expected.len(), "{query}");

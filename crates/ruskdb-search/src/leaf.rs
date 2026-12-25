@@ -232,7 +232,8 @@ impl Limits {
             let mut start = base;
             let mut ranges = Ranges::new();
             for segment in segments {
-                let within = |place: u64| place.saturating_sub(start).min(u64::from(segment.max_doc())) as DocId;
+                let within =
+                    |place: u64| place.saturating_sub(start).min(u64::from(segment.max_doc())) as DocId;
                 ranges.insert(segment.segment_id(), within(places.start)..within(places.end));
                 start += u64::from(segment.max_doc());
             }

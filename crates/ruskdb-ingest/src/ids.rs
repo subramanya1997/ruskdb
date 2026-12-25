@@ -11,8 +11,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ruskdb_common::{Error, Result};
-use ruskdb_metastore::{Metastore, SplitMeta, split_key};
-use ruskdb_split::{DeletedDocs, ID_FIELD, SplitCache, SplitDirectory, read_error};
+use ruskdb_metastore::{Metastore, SplitMeta, VersionsMeta, split_key};
+use ruskdb_split::{DeletedDocs, ID_FIELD, SplitCache, SplitDirectory, SplitNumbers, Versions, read_error};
 use ruskdb_storage::Storage;
 use tantivy::schema::{Field, IndexRecordOption, Value};
 use tantivy::{DocAddress, DocId, DocSet, Index, ReloadPolicy, Searcher, TERMINATED, TantivyDocument, Term};
@@ -60,17 +60,34 @@ impl Filter {
     }
 }
 
-/// Where documents are in one split: (segment, document), by id. An index
-/// from before ids were unique may hold several documents of one id.
-pub(crate) type Found = HashMap<String, Vec<(String, DocId)>>;
+/// A document found in a split.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct At {
+    pub segment: String,
+    pub doc: DocId,
+    pub version: u64,
+}
+
+/// Where documents are in one split, by id. An index from before ids were
+/// unique may hold several documents of one id.
+pub(crate) type Found = HashMap<String, Vec<At>>;
+
+/// A split open for reading.
+#[derive(Clone)]
+pub(crate) struct Opened {
+    /// Every document of the split, deleted or not.
+    pub searcher: Searcher,
+    pub numbers: Arc<SplitNumbers>,
+}
 
 /// Splits open for looking up ids, shared by the indexers and compactions of
-/// a node. Splits never change, so nothing here is ever invalidated.
+/// a node. Splits never change once they are committed, so nothing here has
+/// to be read again.
 pub struct SplitLookup {
     storage: Storage,
     metastore: Metastore,
     split_cache: Option<Arc<SplitCache>>,
-    open: moka::future::Cache<String, Searcher>,
+    open: moka::future::Cache<String, Opened>,
     filters: moka::future::Cache<String, Arc<Filter>>,
     lists: moka::future::Cache<String, Arc<DeletedDocs>>,
 }
@@ -104,7 +121,7 @@ impl SplitLookup {
         }
     }
 
-    /// Lets go of splits that are no longer part of the index.
+    /// Lets go of splits that are not, or no longer, part of the index.
     pub(crate) async fn forget(&self, splits: &[SplitMeta]) {
         for split in splits {
             self.open.invalidate(&split.id).await;
@@ -125,8 +142,15 @@ impl SplitLookup {
         local.is_some_and(|local| local.len() as u64 == split.size_bytes)
     }
 
-    /// Reads every document of the split, deleted or not.
-    pub(crate) async fn searcher(&self, index: &str, split: &SplitMeta) -> Result<Searcher> {
+    pub(crate) async fn versions(&self, index: &str, split: &SplitMeta) -> Result<Versions> {
+        match &split.versions {
+            None => Ok(Versions::default()),
+            Some(VersionsMeta::Few(runs)) => Ok(Versions::from_runs(runs)),
+            Some(VersionsMeta::Listed(id)) => self.metastore.read_list(index, id, Versions::from_bytes).await,
+        }
+    }
+
+    pub(crate) async fn opened(&self, index: &str, split: &SplitMeta) -> Result<Opened> {
         let open = async {
             let key = split_key(index, &split.id);
             let local = self.split_cache.as_ref().and_then(|cache| cache.get(index, &split.id));
@@ -137,11 +161,16 @@ impl SplitLookup {
                 }
                 _ => SplitDirectory::open(storage, &key, split.size_bytes, split.footer_offset).await?,
             };
+            let versions = self.versions(index, split).await?;
+            let first_seq_no = split.first_seq_no;
             tokio::task::spawn_blocking(move || {
-                let index = Index::open(directory).map_err(read_error)?;
+                let index = Index::open(directory.clone()).map_err(read_error)?;
                 let reader = index.reader_builder().reload_policy(ReloadPolicy::Manual);
                 let reader: tantivy::IndexReader = reader.try_into().map_err(read_error)?;
-                Ok(reader.searcher())
+                let searcher = reader.searcher();
+                let segments = searcher.segment_readers();
+                let numbers = SplitNumbers::open(&directory, segments, first_seq_no, versions)?;
+                Ok(Opened { searcher, numbers: Arc::new(numbers) })
             })
             .await
             .map_err(Error::internal)?
@@ -155,8 +184,8 @@ impl SplitLookup {
         if ids.is_empty() {
             return Ok(Found::new());
         }
-        let searcher = self.searcher(index, split).await?;
-        let reading = searcher.clone();
+        let opened = self.opened(index, split).await?;
+        let reading = opened.searcher.clone();
         let build = async {
             tokio::task::spawn_blocking(move || filter_of(&reading)).await.map_err(Error::internal)?
         };
@@ -165,7 +194,7 @@ impl SplitLookup {
         tokio::task::spawn_blocking(move || {
             let likely: Vec<&str> =
                 ids.iter().map(String::as_str).filter(|id| filter.may_contain(id)).collect();
-            if likely.is_empty() { Ok(Found::new()) } else { locate(&searcher, &likely) }
+            if likely.is_empty() { Ok(Found::new()) } else { locate(&opened, &likely) }
         })
         .await
         .map_err(Error::internal)?
@@ -190,7 +219,7 @@ impl SplitLookup {
         split: &SplitMeta,
         docs: DeletedDocs,
     ) -> Result<Vec<String>> {
-        let searcher = self.searcher(index, split).await?;
+        let searcher = self.opened(index, split).await?.searcher;
         tokio::task::spawn_blocking(move || {
             let field = id_field(&searcher)?;
             let segments = searcher.segment_readers().iter().enumerate();
@@ -232,17 +261,21 @@ fn filter_of(searcher: &Searcher) -> Result<Arc<Filter>> {
     Ok(Arc::new(filter))
 }
 
-fn locate(searcher: &Searcher, ids: &[&str]) -> Result<Found> {
+fn locate(opened: &Opened, ids: &[&str]) -> Result<Found> {
+    let Opened { searcher, numbers } = opened;
     let field = id_field(searcher)?;
     let mut found = Found::new();
     for segment in searcher.segment_readers() {
+        let versions = (!numbers.all_first_versions()).then(|| numbers.of(segment)).transpose()?;
         let name = segment.segment_id().uuid_string();
         let inverted = segment.inverted_index(field).map_err(read_error)?;
         let mut record = |id: &str, info: &tantivy::postings::TermInfo| -> Result<()> {
             let mut docs =
                 inverted.read_postings_from_terminfo(info, IndexRecordOption::Basic).map_err(read_error)?;
             while docs.doc() != TERMINATED {
-                found.entry(id.to_string()).or_default().push((name.clone(), docs.doc()));
+                let doc = docs.doc();
+                let version = versions.as_ref().map_or(1, |versions| versions.get(doc).version);
+                found.entry(id.to_string()).or_default().push(At { segment: name.clone(), doc, version });
                 docs.advance();
             }
             Ok(())

@@ -11,9 +11,7 @@ use std::time::Duration;
 use ruskdb_common::{Error, Problem, Result};
 use serde_json::Value;
 
-pub use options::{
-    Collapse, FieldAsked, InnerHits, PointInTime, Rescore, ScoreMode, Slice, StoredFields,
-};
+pub use options::{Collapse, FieldAsked, InnerHits, PointInTime, Rescore, ScoreMode, Slice, StoredFields};
 pub use params::Params;
 pub use parse::time_value;
 pub use sort::{Missing, Mode, NumericType, SortKey};
@@ -83,10 +81,15 @@ pub struct SearchRequest {
     pub stored_fields: Option<StoredFields>,
     pub fields: Vec<FieldAsked>,
     pub docvalue_fields: Vec<FieldAsked>,
+    /// Whether to return all that is known about a document besides its JSON,
+    /// for reading documents by id.
+    pub about: bool,
     pub version: bool,
     pub seq_no_primary_term: bool,
     pub explain: bool,
     pub track_total: TrackTotal,
+    /// Write totals as plain numbers.
+    pub total_as_int: bool,
     /// Fields to return fragments of, with the matched words marked.
     pub highlight: Option<crate::highlight::HighlightSpec>,
     /// Applies to the hits but not to the aggregations.
@@ -130,10 +133,12 @@ impl Default for SearchRequest {
             stored_fields: None,
             fields: Vec::new(),
             docvalue_fields: Vec::new(),
+            about: false,
             version: false,
             seq_no_primary_term: false,
             explain: false,
             track_total: TrackTotal::Exact,
+            total_as_int: false,
             highlight: None,
             post_filter: None,
             min_score: None,
@@ -220,7 +225,10 @@ impl SearchRequest {
             ("stats", Value::Array(_)) => {}
             ("ext" | "runtime_mappings", Value::Object(options)) if options.is_empty() => {}
             ("script_fields", Value::Object(fields)) if fields.is_empty() => {}
-            ("ext" | "runtime_mappings" | "script_fields" | "knn" | "retriever" | "rank", Value::Object(_))
+            (
+                "ext" | "runtime_mappings" | "script_fields" | "knn" | "retriever" | "rank",
+                Value::Object(_),
+            )
             | ("knn", Value::Array(_)) => {
                 return Err(Error::invalid(format!("[{key}] is not supported yet")));
             }
@@ -243,6 +251,7 @@ impl SearchRequest {
 
     /// Checks what no option can tell on its own.
     pub fn validate(&self) -> Result<()> {
+        self.refuse_unsupported()?;
         let mut wrong: Vec<&str> = Vec::new();
         if self.search_after.is_some() && self.from > 0 {
             wrong.push("[from] parameter must be set to 0 when [search_after] is used");
@@ -256,13 +265,32 @@ impl SearchRequest {
         invalid(&wrong)
     }
 
+    /// An option that is understood but not acted on is an error, never a
+    /// surprise in the results.
+    fn refuse_unsupported(&self) -> Result<()> {
+        let sliced_by_field = self.slice.as_ref().is_some_and(|slice| slice.field.is_some());
+        let unsupported = [
+            ("suggest", self.suggest.as_ref().is_some_and(|suggest| !suggest.is_empty())),
+            ("profile", self.profile),
+            ("pit", self.point_in_time.is_some()),
+            ("scroll", self.scrolls),
+            ("slice.field", sliced_by_field),
+            ("typed_keys", self.typed_keys && self.aggs.is_some()),
+        ];
+        match unsupported.iter().find(|(_, asked)| *asked) {
+            Some((name, _)) => Err(Error::invalid(format!("[{name}] is not supported yet"))),
+            None => Ok(()),
+        }
+    }
+
     /// True when the query matches every document.
     pub fn is_match_all(&self) -> bool {
         match &self.query {
             None => true,
             Some(q) => q.as_object().is_some_and(|o| {
                 o.len() == 1
-                    && o.get("match_all").is_some_and(|options| options.as_object().is_none_or(|o| o.is_empty()))
+                    && o.get("match_all")
+                        .is_some_and(|options| options.as_object().is_none_or(|o| o.is_empty()))
             }),
         }
     }

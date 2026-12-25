@@ -166,8 +166,18 @@ impl InnerHits {
                     _ => return Err(x_content("[inner_hits] name must be text")),
                 },
                 // The rest is a search like any other, but for these.
-                "from" | "size" | "sort" | "_source" | "fields" | "docvalue_fields" | "stored_fields"
-                | "highlight" | "explain" | "version" | "seq_no_primary_term" | "track_scores" => {
+                "from"
+                | "size"
+                | "sort"
+                | "_source"
+                | "fields"
+                | "docvalue_fields"
+                | "stored_fields"
+                | "highlight"
+                | "explain"
+                | "version"
+                | "seq_no_primary_term"
+                | "track_scores" => {
                     request.read(option, value)?;
                 }
                 "collapse" => request.collapse = Some(Collapse::nested(value)?),
@@ -308,7 +318,10 @@ pub(super) fn indices_boost(value: &Value) -> Result<Vec<(String, f32)>> {
     let mut boosts = Vec::new();
     for item in items {
         let Value::Object(boost) = item else {
-            return Err(parsing(format!("Expected [START_OBJECT] in [indices_boost] but found [{}]", token(item))));
+            return Err(parsing(format!(
+                "Expected [START_OBJECT] in [indices_boost] but found [{}]",
+                token(item)
+            )));
         };
         for (name, boost) in boost {
             match boost.as_f64() {

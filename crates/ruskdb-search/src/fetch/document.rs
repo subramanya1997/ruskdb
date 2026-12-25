@@ -21,7 +21,7 @@ impl<'a> Document<'a> {
     }
 
     pub fn top(&self) -> impl Iterator<Item = (&str, &Value)> {
-        self.parsed.iter().map(|(key, _)| (key.as_str(), self.value(key)))
+        self.parsed.keys().map(|key| (key.as_str(), self.value(key)))
     }
 
     fn value(&self, key: &str) -> &Value {
