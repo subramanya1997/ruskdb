@@ -640,6 +640,7 @@ class Run:
         have touched is looked at, besides indexes."""
         ask, used = self.server.request, " ".join(self.apis)
         if self.options.plain_wipe:
+            ask("DELETE", "/_data_stream/*?expand_wildcards=all")
             for row in ask("GET", "/_cat/indices?format=json&expand_wildcards=all").parsed or []:
                 ask("DELETE", "/" + urllib.parse.quote(row["index"], safe=""))
         else:
@@ -754,7 +755,7 @@ def main():
     parser.add_argument("--out", help="write every result to this JSON file")
     parser.add_argument("--ignore-prerequisites", action="store_true")
     parser.add_argument("--strict-header", action="store_true")
-    parser.add_argument("--plain-wipe", action="store_true", help="clean up with only _cat/indices and DELETE /{index}")
+    parser.add_argument("--plain-wipe", action="store_true", help="clean up index by index, for servers that take no DELETE /*")
     parser.add_argument("--assume", default="", help="APIs to answer with an empty success if the server has no route")
     parser.add_argument("--timeout", type=float, default=30)
     options = parser.parse_args()

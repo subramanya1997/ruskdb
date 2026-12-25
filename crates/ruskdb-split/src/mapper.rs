@@ -7,7 +7,7 @@ use std::ops::Bound;
 use ruskdb_analysis::{Analyzer, Expansion, Registry, TantivyAnalyzer};
 use ruskdb_common::{
     Error, FieldMapping, FieldType, IndexConfig, KeptSource, Kind, Leaf, Part, Problem, Result, Routing,
-    java_text, mapping_error,
+    TIMESTAMP, java_text, mapping_error,
 };
 use ruskdb_dates::{DateError, DateFormat};
 use serde_json::Value;
@@ -147,6 +147,8 @@ pub struct DocMapper {
     pub(crate) fields: Vec<MappedField>,
     names: HashMap<String, usize>,
     pub(crate) timestamp: Option<Field>,
+    /// The number of the field that each document has to have one value for.
+    pub(crate) required_time: Option<usize>,
     tokenizers: TokenizerManager,
     registry: Registry,
     routing: Routing,
@@ -529,6 +531,7 @@ impl DocMapper {
             fields.iter().enumerate().map(|(n, field)| (field.name.clone(), n)).collect();
         let timestamp =
             config.timestamp_field.as_ref().and_then(|ts| names.get(ts)).map(|n| fields[*n].field);
+        let required_time = config.mapping.wants_timestamp().then(|| names.get(TIMESTAMP).copied()).flatten();
         Ok(Self {
             schema: builder.build(),
             id,
@@ -538,6 +541,7 @@ impl DocMapper {
             fields,
             names,
             timestamp,
+            required_time,
             tokenizers,
             registry,
             format: config.format,
@@ -550,6 +554,7 @@ impl DocMapper {
     /// further than [`new`](Self::new), which has to take what there is.
     pub fn check(config: &IndexConfig) -> Result<()> {
         config.validate()?;
+        config.mapping.check_timestamp()?;
         Self::new(config).and_then(|_| check_templates(config)).map_err(|cause| {
             let cause = as_problem(cause);
             let reason = format!("Failed to parse mapping: {}", cause.reason);

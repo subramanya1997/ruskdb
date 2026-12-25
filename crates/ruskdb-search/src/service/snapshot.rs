@@ -30,6 +30,12 @@ impl Snapshot {
     pub fn indexes(&self) -> impl Iterator<Item = &str> {
         self.parts.iter().map(|part| part.manifest.config.name.as_str())
     }
+
+    /// Which index of this name is meant: another may have taken its place.
+    pub fn uuid_of(&self, index: &str) -> Option<&str> {
+        let mut parts = self.parts.iter().map(|part| &part.manifest);
+        parts.find(|manifest| manifest.config.name == index).map(|manifest| manifest.uuid.as_str())
+    }
 }
 
 impl SearchService {
@@ -54,7 +60,7 @@ impl SearchService {
         snapshot: &Snapshot,
         request: &SearchRequest,
     ) -> Result<SearchResponse> {
-        self.keep(snapshot).await?;
+        self.keep_snapshot(snapshot).await?;
         let mut request = request.clone();
         request.all_or_nothing = true;
         // Slices are for searches that go on, which this is.
@@ -69,8 +75,9 @@ impl SearchService {
         }
     }
 
-    /// Holds a snapshot for longer if it is time to.
-    async fn keep(&self, snapshot: &Snapshot) -> Result<()> {
+    /// Holds a snapshot for longer if it is time to. Every search does so;
+    /// this is for pauses that take longer than was said at the beginning.
+    pub async fn keep_snapshot(&self, snapshot: &Snapshot) -> Result<()> {
         let mut context = snapshot.context.lock().clone();
         let left = context.until.saturating_sub(now_ms());
         if u128::from(left) > snapshot.keep_alive.as_millis() / 2 {

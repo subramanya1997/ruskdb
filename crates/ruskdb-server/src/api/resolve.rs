@@ -6,9 +6,9 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use ruskdb_common::{Error, FieldMapping, Kind, METADATA, Mapping};
+use ruskdb_common::{Error, FieldMapping, Kind, METADATA, Mapping, TIMESTAMP};
 use ruskdb_metastore::names::{aliases_of, date_name, matches};
-use ruskdb_metastore::{Access, Expand, now_ms};
+use ruskdb_metastore::{Access, Expand, Stream, now_ms};
 use serde_json::{Map, Value, json};
 
 use super::ApiResult;
@@ -26,8 +26,8 @@ const MODES: &[&str] = &[
     "vectordb_columnar",
 ];
 
-/// `GET /_resolve/index/{name}`: the indexes and aliases that an expression
-/// names.
+/// `GET /_resolve/index/{name}`: the indexes, aliases and data streams that an
+/// expression names.
 pub(super) async fn resolve_index(
     State(node): State<Node>,
     Path(expression): Path<String>,
@@ -47,7 +47,7 @@ pub(super) async fn resolve_index(
     // Says what is wrong with the expression.
     metastore.resolve(&expression, &expand, staleness).await?;
     let everything = metastore.find("*", &Expand::EVERYTHING, staleness).await?;
-    let aliases = metastore.aliases(staleness).await?;
+    let (aliases, streams) = (metastore.aliases(staleness).await?, metastore.streams(staleness).await?);
     let mut members: BTreeMap<String, Vec<&str>> = BTreeMap::new();
     let mut hidden: BTreeSet<String> = BTreeSet::new();
     for manifest in &everything {
@@ -58,6 +58,13 @@ pub(super) async fn resolve_index(
             members.entry(name).or_default().push(&manifest.config.name);
         }
     }
+    for (stream, about) in streams.iter() {
+        for (name, _) in aliases.of(stream, &about.id) {
+            let indexes = about.indexes.iter().map(|backing| backing.index.as_str());
+            members.entry(name.to_string()).or_default().extend(indexes);
+        }
+    }
+    let mut chosen: BTreeMap<&str, &Stream> = BTreeMap::new();
 
     let (mut indexes, mut named) = (BTreeSet::new(), BTreeSet::new());
     for part in expression.split(',') {
@@ -71,6 +78,7 @@ pub(super) async fn resolve_index(
         if exclude {
             indexes.retain(|index: &&str| !matches(name, index));
             named.retain(|alias: &&String| !matches(name, alias));
+            chosen.retain(|stream, _| !matches(name, stream));
             continue;
         }
         let dotted = name.starts_with('.');
@@ -79,6 +87,11 @@ pub(super) async fn resolve_index(
             let state = if config.closed { expand.closed } else { expand.open };
             if !is_pattern || state && (expand.hidden || dotted || !config.is_hidden()) {
                 indexes.insert(&config.name);
+            }
+        }
+        for (stream, about) in streams.iter().filter(|(stream, _)| matches(name, stream)) {
+            if !is_pattern || expand.hidden || !about.hidden || (dotted && stream.starts_with('.')) {
+                chosen.insert(stream, about);
             }
         }
         for alias in members.keys().filter(|alias| matches(name, alias)) {
@@ -104,12 +117,20 @@ pub(super) async fn resolve_index(
             if !aliases.is_empty() {
                 out["aliases"] = aliases.into();
             }
+            if let Some((stream, _)) = streams.of(&config.name) {
+                out["data_stream"] = stream.into();
+            }
             out
         })
         .collect();
     let named: Vec<Value> =
         named.into_iter().map(|alias| json!({ "name": alias, "indices": members[alias] })).collect();
-    Ok(Json(json!({ "indices": indexes, "aliases": named, "data_streams": [] })))
+    let chosen = chosen.into_iter().map(|(name, stream)| {
+        let indexes: Vec<&str> = stream.indexes.iter().map(|backing| backing.index.as_str()).collect();
+        json!({ "name": name, "backing_indices": indexes, "timestamp_field": TIMESTAMP })
+    });
+    let chosen: Vec<Value> = chosen.collect();
+    Ok(Json(json!({ "indices": indexes, "aliases": named, "data_streams": chosen })))
 }
 
 /// What holds for a field where its mapping says nothing.

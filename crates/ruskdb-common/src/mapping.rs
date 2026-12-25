@@ -574,6 +574,9 @@ const ROOT_OPTIONS: &[&str] = &[
     "subobjects",
 ];
 
+/// The field with the time of a document of a data stream.
+pub const TIMESTAMP: &str = "@timestamp";
+
 /// Objects within objects, whatever the limit of an index. Each takes two
 /// levels of the JSON a mapping is stored as, and that can only be read again
 /// if it has less than 128.
@@ -656,6 +659,35 @@ impl Mapping {
 
     pub fn flag(&self, option: &str, default: bool) -> bool {
         self.options.get(option).and_then(Value::as_bool).unwrap_or(default)
+    }
+
+    /// Whether every document has to have one [`TIMESTAMP`], as those of data
+    /// streams do.
+    pub fn wants_timestamp(&self) -> bool {
+        let option = self.options.get("_data_stream_timestamp").and_then(|option| option.get("enabled"));
+        option.is_some_and(|enabled| *enabled == true || enabled == "true")
+    }
+
+    /// Refuses a mapping that wants a [`TIMESTAMP`] and has no field for it
+    /// that can be searched by.
+    pub fn check_timestamp(&self) -> Result<()> {
+        if !self.wants_timestamp() {
+            return Ok(());
+        }
+        let refuse =
+            |why: &str| Err(Error::invalid(format!("data stream timestamp field [{TIMESTAMP}] {why}")));
+        match self.get(TIMESTAMP) {
+            None => refuse("does not exist"),
+            Some(field) if !matches!(field.kind, Kind::Date | Kind::DateNanos) => {
+                refuse(&format!("is of type [{}], but [date,date_nanos] is expected", field.kind.name()))
+            }
+            Some(field) if !field.flag("doc_values", true) => refuse("doesn't have doc values"),
+            Some(field) if !field.flag("index", true) => refuse("is not indexed"),
+            Some(field) if field.options.contains_key("null_value") => {
+                refuse("has disallowed [null_value] attribute specified")
+            }
+            Some(_) => Ok(()),
+        }
     }
 
     /// Runtime fields as they were declared, by name.

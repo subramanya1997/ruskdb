@@ -27,7 +27,7 @@ use crate::ranking::{Absent, By, Held, Key, Ranking, SortValue};
 use crate::request::{SearchRequest, Slice, TrackTotal};
 use crate::rescore::{self, Pass, Scoring};
 use crate::response::{SearchResponse, SearchStats};
-use crate::restrict::Share;
+use crate::restrict::{IdHashes, Share, ShareBy};
 use crate::top::{self, Candidate};
 
 /// Hits a page may reach down to, unless the index says otherwise.
@@ -68,7 +68,8 @@ fn illegal(reason: String) -> Problem {
 fn check_windows(ctx: &QueryContext, request: &SearchRequest) -> Result<(), Problem> {
     let limit = ctx.number_setting("max_result_window", MAX_RESULT_WINDOW);
     let window = (request.from + request.size) as u64;
-    if window > limit {
+    let bounded = request.page_bytes.is_some() && request.scroll.is_none();
+    if window > limit && !bounded {
         return Err(illegal(match request.scroll.is_some() {
             true => format!(
                 "Batch size is too large, size must be less than or equal to: [{limit}] but was [{window}]. The \
@@ -108,17 +109,20 @@ fn places(slice: &Slice, all: u64) -> Range<u64> {
     at(slice.id)..at(slice.id + 1)
 }
 
-/// The share of a slice by a field. Without one, or by what every document
-/// has one of, slices are of places.
-fn share(slice: &Slice, mapper: &DocMapper) -> Result<Option<Share>, Problem> {
+/// The share of a slice by a field. Without one, or by the place in the order
+/// of writes, slices are of places, which go together only if they are of the
+/// same state of the index.
+fn share(slice: &Slice, mapper: &DocMapper, hashes: &IdHashes) -> Result<Option<Share>, Problem> {
+    let share = |by| Share { by, id: slice.id, max: slice.max };
     let field = match slice.field.as_deref() {
-        None | Some("_id" | "_seq_no") => return Ok(None),
+        None | Some("_seq_no") => return Ok(None),
+        Some("_id") => return Ok(Some(share(ShareBy::Id(hashes.clone())))),
         Some(field) => field,
     };
     match mapper.mapped(field) {
         None => Err(illegal(format!("field {field} not found"))),
         Some(mapped) if mapped.fast && Held::of(mapped.kind).is_some_and(Held::is_number) => {
-            Ok(Some(Share { field: field.to_string(), id: slice.id, max: slice.max }))
+            Ok(Some(share(ShareBy::Column(field.to_string()))))
         }
         Some(_) => Err(illegal(format!("cannot load numeric doc values on {field}"))),
     }
@@ -186,7 +190,7 @@ impl SearchService {
             None => None,
         };
         // Documents asked for by id are as many as there are ids.
-        if !request.about {
+        if !request.about || request.page_bytes.is_some() {
             check_windows(ctx, request).map_err(Stop::Index)?;
         }
         let mapper = ctx.builder.mapper();
@@ -263,7 +267,7 @@ impl SearchService {
             }
         }
         let share = match &request.slice {
-            Some(slice) => share(slice, ctx.builder.mapper()).map_err(Stop::Index)?,
+            Some(slice) => share(slice, ctx.builder.mapper(), &inner.id_hashes).map_err(Stop::Index)?,
             None => None,
         };
         let limits =

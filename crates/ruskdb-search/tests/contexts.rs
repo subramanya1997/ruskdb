@@ -296,3 +296,58 @@ async fn a_snapshot_is_gone_through_without_missing_anything() {
     let request = SearchRequest::from_json(&body).unwrap();
     assert!(fresh.search.search_snapshot(&snapshot, &request).await.is_err());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn slices_by_id_stay_the_same() {
+    let [node, other] = nodes().await;
+    let slices = || async {
+        let snapshot = node.search.snapshot("whole", Duration::from_secs(60)).await.unwrap();
+        let mut slices = Vec::new();
+        for id in 0..3 {
+            let body = json!({ "size": 100, "slice": { "field": "_id", "id": id, "max": 3 } });
+            let request = SearchRequest::from_json(&body).unwrap();
+            let page = node.search.search_snapshot(&snapshot, &request).await.unwrap();
+            let mut ids: Vec<String> = page.hits.into_iter().map(|hit| hit.id).collect();
+            ids.sort();
+            slices.push(ids);
+        }
+        slices
+    };
+    let before = slices().await;
+    assert_eq!(before.iter().map(Vec::len).sum::<usize>(), 36);
+    assert!(before.iter().all(|ids| ids.len() > 3), "{before:?}");
+    change_everything(&other).await;
+    node.metastore.refresh("whole").await.unwrap();
+    let mut after = slices().await;
+    after.iter_mut().for_each(|ids| ids.retain(|id| id != "new"));
+    assert_eq!(after, before);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pages_end_once_they_have_their_bytes() {
+    for node in [TestCluster::new(), TestCluster::with_split_cache(1 << 30)] {
+        node.create_index(index_config("a", &[("n", FieldType::Long)], None)).await;
+        for split in 0..3 {
+            let documents: Vec<Value> = (0..50).map(|n| json!({ "n": split * 50 + n })).collect();
+            node.ingest_docs("a", &documents).await.unwrap();
+        }
+        let snapshot = node.search.snapshot("a", Duration::from_secs(60)).await.unwrap();
+        let body = json!({ "sort": "_shard_doc", "size": 20_000, "track_total_hits": false });
+        let mut request = SearchRequest::from_json(&body).unwrap();
+        request.page_bytes = Some(100);
+        let mut found = Vec::new();
+        loop {
+            let page = node.search.search_snapshot(&snapshot, &request).await.unwrap();
+            let Some(last) = page.hits.last() else { break };
+            request.search_after = Some(last.sort.clone());
+            let sources: Vec<&str> = page.hits.iter().map(|hit| hit.source.as_ref().unwrap().get()).collect();
+            // Those from afar are asked for together.
+            let bytes: usize = sources[1..].iter().map(|source| source.len()).sum();
+            assert!(node.split_cache.is_none() || bytes < 100, "{sources:?}");
+            found.extend(
+                sources.iter().map(|source| serde_json::from_str::<Value>(source).unwrap()["n"].clone()),
+            );
+        }
+        assert_eq!(json!(found), json!((0..150).collect::<Vec<_>>()));
+    }
+}

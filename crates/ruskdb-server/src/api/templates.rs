@@ -13,11 +13,13 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use super::aliases::read_aliases;
+use super::bulk::token;
 use super::options::{Params, flag};
 use super::{ApiResult, json_body, settings};
 use crate::Node;
 use crate::templates::{
-    ComponentTemplate, Content, IndexTemplate, LegacyTemplate, Templates, failed_validation, invalid_template,
+    ComponentTemplate, Content, IndexTemplate, LegacyTemplate, StreamTemplate, Templates, failed_validation,
+    invalid_template, problem,
 };
 use crate::warnings::{about_source_mode, warn};
 
@@ -167,7 +169,7 @@ fn read_index_template(name: &str, body: &Map<String, Value>) -> Result<IndexTem
                 let reason = "[registry_installed] is a system-managed field and cannot be set by a user";
                 return Err(Error::invalid(reason));
             }
-            "data_stream" => return Err(Error::invalid("[data_stream] in a template is not supported yet")),
+            "data_stream" => template.data_stream = Some(read_stream_template(value)?),
             "created_date_millis" | "modified_date_millis" => {
                 let property = key.trim_end_matches("_millis");
                 let why = format!("provided a template property which is managed by the system: {property}");
@@ -180,6 +182,28 @@ fn read_index_template(name: &str, body: &Map<String, Value>) -> Result<IndexTem
     if template.index_patterns.is_empty() {
         return Err(Error::invalid("There must be at least one pattern, zero given"));
     }
+    Ok(template)
+}
+
+fn read_stream_template(value: &Value) -> Result<StreamTemplate> {
+    let Value::Object(options) = value else {
+        let reason = format!("[index_template] data_stream doesn't support values of type: {}", token(value));
+        return Err(Problem::bad("x_content_parse_exception", reason).into());
+    };
+    let mut template = StreamTemplate::default();
+    let mut read = |(key, value): (&String, &Value)| {
+        let read = Reader { what: "data_stream_template", key, value };
+        match key.as_str() {
+            "hidden" => template.hidden = read.boolean()?,
+            "allow_custom_routing" => template.allow_custom_routing = read.boolean()?,
+            _ => return Err(read.unknown(&[])),
+        }
+        Ok(())
+    };
+    options.iter().try_for_each(&mut read).map_err(|cause| {
+        let reason = "[index_template] failed to parse field [data_stream]";
+        Problem::bad("x_content_parse_exception", reason).because(problem(cause))
+    })?;
     Ok(template)
 }
 

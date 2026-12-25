@@ -12,16 +12,19 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ruskdb_common::{CURRENT_FORMAT, Error, IndexConfig, Mapping, Problem, Result};
+use ruskdb_common::{
+    CURRENT_FORMAT, Error, FieldMapping, IndexConfig, Kind, Mapping, Problem, Result, TIMESTAMP,
+};
 use ruskdb_metastore::aliases::validate_alias_name;
 use ruskdb_metastore::names::{date_name, matches};
-use ruskdb_metastore::{Alias, Manifest, Section, now_ms};
+use ruskdb_metastore::{Alias, Manifest, Section, Streams, now_ms};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 pub(crate) use self::merge::overlay_values;
 use crate::Node;
 use crate::api::settings;
+use crate::streams::only_creates;
 use crate::warnings::{DYNAMIC_TEMPLATES, about_dots, about_doubles, about_source_mode};
 
 /// Name patterns one template may have.
@@ -51,6 +54,13 @@ pub struct ComponentTemplate {
     pub modified_date_millis: u64,
 }
 
+/// What a template says about the data streams it makes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamTemplate {
+    pub hidden: bool,
+    pub allow_custom_routing: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct IndexTemplate {
     pub index_patterns: Vec<String>,
@@ -65,6 +75,9 @@ pub struct IndexTemplate {
     pub version: Option<i64>,
     #[serde(default, rename = "_meta", skip_serializing_if = "Option::is_none")]
     pub meta: Option<Value>,
+    /// It makes data streams and no indexes of their own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_stream: Option<StreamTemplate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_auto_create: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -277,6 +290,21 @@ impl Templates {
             .max_by_key(|(_, template)| template.priority.unwrap_or(0))
     }
 
+    /// The data streams whose next index is made by this template.
+    fn streams_of<'a>(&self, template: &str, streams: &'a Streams) -> Vec<&'a str> {
+        let is_its_own = |name: &&str| self.matching(name, false).is_some_and(|(found, _)| found == template);
+        streams.iter().map(|(name, _)| name).filter(is_its_own).collect()
+    }
+
+    /// Those of the data streams that could not go on.
+    fn without_template<'a>(&self, mut streams: Vec<&'a str>) -> Vec<&'a str> {
+        let has_one = |name: &str| {
+            self.matching(name, false).is_some_and(|(_, template)| template.data_stream.is_some())
+        };
+        streams.retain(|name| !has_one(name));
+        streams
+    }
+
     fn legacy_matching(&self, index: &str, hidden: bool) -> Vec<&LegacyTemplate> {
         let applies =
             |patterns: &[String]| matches_any(patterns, index) && !(hidden && matches_all(patterns));
@@ -289,11 +317,19 @@ impl Templates {
     /// What an index template gives on its own.
     pub fn compose(&self, index: &str, template: &IndexTemplate) -> Result<Design> {
         let mut design = Design::new(index);
+        if template.data_stream.is_some() {
+            let time = FieldMapping::new(Kind::Date);
+            design.config.mapping.properties.insert(TIMESTAMP.into(), time);
+        }
         for component in template.composed_of.iter().filter_map(|name| self.component.get(name)) {
             design.add(&component.template)?;
         }
         if let Some(content) = &template.template {
             design.add(content)?;
+        }
+        if template.data_stream.is_some() {
+            let options = &mut design.config.mapping.options;
+            options.insert("_data_stream_timestamp".into(), json!({ "enabled": true }));
         }
         Ok(design)
     }
@@ -303,7 +339,13 @@ impl Templates {
         let mut asked = Design::new(index);
         asked.add(request)?;
         let hidden = asked.config.is_hidden();
-        if let Some((_, template)) = self.matching(index, hidden) {
+        if let Some((name, template)) = self.matching(index, hidden) {
+            if template.data_stream.is_some() {
+                return Err(Error::invalid(format!(
+                    "cannot create index with name [{index}], because it matches with template [{name}] that \
+                     creates data streams only, use create data stream api instead"
+                )));
+            }
             let mut design = self.compose(index, template)?;
             design.add(request)?;
             return Ok(design);
@@ -508,7 +550,7 @@ fn no_such_template(name: String) -> Error {
     Problem::new(404, "index_template_missing_exception", reason).into()
 }
 
-fn problem(error: Error) -> Problem {
+pub(crate) fn problem(error: Error) -> Problem {
     match error {
         Error::Problem(problem) => *problem,
         error => Problem::bad("illegal_argument_exception", error.to_string()),
@@ -532,20 +574,30 @@ impl Node {
     ) -> Result<Arc<Manifest>> {
         if automatic {
             let templates = self.templates().await?;
+            self.check_automatic(&templates, index).await?;
             let template = templates.matching(index, false).map(|(_, template)| template);
-            let allowed = template.and_then(|template| template.allow_auto_create);
-            if let (Some(template), Some(false)) = (template, allowed) {
-                let patterns = template.index_patterns.join(", ");
-                let what = format!("composable template [{patterns}] forbids index auto creation");
-                return Err(Error::NotFound(format!("index [{what}]")));
+            if template.is_some_and(|template| template.data_stream.is_some()) {
+                return Err(only_creates());
             }
-            self.require_creation(index, allowed).await?;
         }
         let design = self.design(index, request).await?;
         let created = self.create_index_with(design.config, design.aliases).await?;
         let place = format!("index [{}]", created.config.name);
         about_doubles(created.config.mapping.options.get(DYNAMIC_TEMPLATES), &place);
         Ok(created)
+    }
+
+    /// Refuses to create an index or a data stream because of documents that
+    /// are written to it, if that is not wanted.
+    pub(crate) async fn check_automatic(&self, templates: &Templates, name: &str) -> Result<()> {
+        let template = templates.matching(name, false).map(|(_, template)| template);
+        let allowed = template.and_then(|template| template.allow_auto_create);
+        if let (Some(template), Some(false)) = (template, allowed) {
+            let patterns = template.index_patterns.join(", ");
+            let what = format!("composable template [{patterns}] forbids index auto creation");
+            return Err(Error::NotFound(format!("index [{what}]")));
+        }
+        self.require_creation(name, allowed).await
     }
 
     /// What creating an index leads to. A name with a date in it is kept for
@@ -596,9 +648,24 @@ impl Node {
                 error => error,
             })?;
         }
+        let streams = self.metastore.streams(Duration::ZERO).await?;
         let edit = |all: &mut Templates| {
+            let served = all.streams_of(name, &streams);
             all.put_index(name, template.clone(), create)?;
-            self.check_template(all, name, &all.index[name])
+            self.check_template(all, name, &all.index[name])?;
+            let orphans = all.without_template(served);
+            if orphans.is_empty() {
+                return Ok(());
+            }
+            let IndexTemplate { index_patterns, priority, data_stream, .. } = &all.index[name];
+            Err(Error::invalid(format!(
+                "composable template [{name}] with index patterns [{}], priority [{}]{} would cause data streams \
+                 [{}] to no longer match a data stream template",
+                index_patterns.join(", "),
+                priority.unwrap_or(0),
+                if data_stream.is_none() { " and no data stream configuration" } else { "" },
+                orphans.join(", ")
+            )))
         };
         self.metastore.registry().update(edit).await?;
         template.index_patterns.iter().for_each(|pattern| about_dots(pattern));
@@ -647,10 +714,20 @@ impl Node {
     }
 
     pub async fn delete_index_templates(&self, names: &str) -> Result<()> {
+        let streams = self.metastore.streams(Duration::ZERO).await?;
         let edit = |all: &mut Templates| {
             let doomed = named(all.index.keys(), names, no_such_template)?;
+            let served = doomed.iter().flat_map(|name| all.streams_of(name, &streams)).collect();
             all.index.retain(|name, _| !doomed.contains(name));
-            Ok(())
+            let orphans = all.without_template(served);
+            if orphans.is_empty() {
+                return Ok(());
+            }
+            Err(Error::invalid(format!(
+                "unable to remove composable templates [{}] as they are in use by a data streams [{}]",
+                doomed.join(", "),
+                orphans.join(", ")
+            )))
         };
         self.metastore.registry().update(edit).await
     }

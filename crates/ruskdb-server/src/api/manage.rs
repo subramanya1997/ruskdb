@@ -13,12 +13,15 @@ use super::settings::Update;
 use super::{ApiResult, json_body};
 use crate::Node;
 use crate::manage::Block;
+use crate::streams::Goal;
 use crate::warnings::about_source_mode;
 
 /// To change something there has to be something.
 const CHANGED: Expand = Expand { allow_no_indices: false, ..Expand::INDEXES };
 /// Patterns match indexes whether they are open or not.
 const OPEN_OR_CLOSED: Expand = Expand { closed: true, ..Expand::INDEXES };
+/// The indexes of data streams only by their own names.
+const EACH: Expand = Expand { streams: false, ..OPEN_OR_CLOSED };
 
 /// `PUT /{index}/_mapping`: adds fields, and changes what may change.
 pub(super) async fn put_mapping(
@@ -35,7 +38,7 @@ pub(super) async fn put_mapping(
     about_source_mode(&body);
     let expand = expand(&params, CHANGED)?;
     let index = match flag(&params, "write_index_only") {
-        true => node.index_to_write(&index, false).await?,
+        true => node.index_to_write(&index, Goal::default(), false).await?.index.into_owned(),
         false => index,
     };
     node.grow_mapping(&index, &expand, &mapping).await?;
@@ -81,7 +84,7 @@ pub(super) async fn close(
 ) -> ApiResult {
     check_waiting(&params)?;
     node.require_names(&index).await?;
-    let closed = node.set_closed(&index, &expand(&params, OPEN_OR_CLOSED)?, true).await?;
+    let closed = node.set_closed(&index, &expand(&params, EACH)?, true).await?;
     let any = !closed.is_empty();
     let closed: Map<String, Value> =
         closed.into_iter().map(|index| (index, json!({ "closed": true }))).collect();
@@ -120,7 +123,7 @@ pub(super) async fn add_block(
 ) -> ApiResult {
     let block = read_block(&block)?;
     node.require_names(&index).await?;
-    let all = node.set_block(&index, &expand(&params, OPEN_OR_CLOSED)?, block, true).await?;
+    let all = node.set_block(&index, &expand(&params, EACH)?, block, true).await?;
     let new: Vec<Value> = all
         .into_iter()
         .filter(|(_, changed)| *changed)
@@ -137,7 +140,7 @@ pub(super) async fn remove_block(
 ) -> ApiResult {
     let block = read_block(&block)?;
     node.require_names(&index).await?;
-    let all = node.set_block(&index, &expand(&params, OPEN_OR_CLOSED)?, block, false).await?;
+    let all = node.set_block(&index, &expand(&params, EACH)?, block, false).await?;
     let all: Vec<Value> =
         all.into_iter().map(|(index, _)| json!({ "name": index, "unblocked": true })).collect();
     Ok(Json(json!({ "acknowledged": true, "indices": all })))

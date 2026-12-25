@@ -1,6 +1,7 @@
 //! Putting together what the indexes of a search have found.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use ruskdb_common::{Error, FailedShard, Problem, Result};
 use ruskdb_split::SplitNumbers;
@@ -157,10 +158,11 @@ impl SearchService {
         let depth = if request.size == 0 { 0 } else { request.from + request.size };
         let candidates =
             top::merge(&ranking, candidates, depth, |(_, (_, hit))| hit, |(at, hit)| place_of(*at, hit));
-        let page: Vec<Placed> = candidates.into_iter().skip(request.from).collect();
+        let mut page: Vec<Placed> = candidates.into_iter().skip(request.from).collect();
 
+        response.hits = self.fetch_page(&gathered, &page, request.page_bytes).await?;
+        page.truncate(response.hits.len());
         response.last = page.last().map(|(_, (_, hit))| hit.keys.clone());
-        response.hits = self.fetch_page(&gathered, &page).await?;
         show_sort_values(&gathered, &page, &mut response.hits);
         if let (Some(collapse), Some(asked)) = (&collapse, &request.collapse) {
             for (hit, (_, (_, candidate))) in response.hits.iter_mut().zip(&page) {
@@ -191,11 +193,17 @@ impl SearchService {
     }
 
     /// Loads the hits of the final page only, each with the mapping of its
-    /// own index.
-    async fn fetch_page(&self, gathered: &[Gathered], page: &[Placed]) -> Result<Vec<Hit>> {
+    /// own index. Once their sources have `most` bytes the rest is left out.
+    async fn fetch_page(
+        &self,
+        gathered: &[Gathered],
+        page: &[Placed],
+        most: Option<usize>,
+    ) -> Result<Vec<Hit>> {
         if page.is_empty() {
             return Ok(Vec::new());
         }
+        let room = Room { most: most.unwrap_or(usize::MAX), used: AtomicUsize::new(0) };
         let targets = page.iter().map(|(at, (split, hit))| async move {
             let found = &gathered[*at];
             let open = found.splits[split].clone();
@@ -214,7 +222,13 @@ impl SearchService {
             let _turn = self.inner.cores.acquire().await.map_err(Error::internal)?;
             return tokio::task::spawn_blocking(move || {
                 let mut opened = Opened::default();
-                let hits = targets.iter().map(|target| target.load(&mut opened)).collect::<Result<_>>()?;
+                let mut hits = Vec::with_capacity(targets.len());
+                for (at, target) in targets.iter().enumerate() {
+                    match room.load(target, at == 0, &mut opened)? {
+                        Some(hit) => hits.push(hit),
+                        None => break,
+                    }
+                }
                 if accounts { account(&targets, hits) } else { Ok(hits) }
             })
             .await
@@ -223,20 +237,21 @@ impl SearchService {
         // One task per document: each load is an independent read from the
         // split, so on a cold cache they wait on the bucket concurrently
         // instead of one after another.
-        let targets = Arc::new(targets);
+        let (targets, room) = (Arc::new(targets), Arc::new(room));
         let fetches = (0..targets.len()).map(|at| {
-            let targets = targets.clone();
+            let (targets, room) = (targets.clone(), room.clone());
             async move {
                 let turn = self.remote_turn().await?;
                 tokio::task::spawn_blocking(move || {
                     let _turn = turn;
-                    targets[at].load(&mut Opened::default())
+                    room.load(&targets[at], at == 0, &mut Opened::default())
                 })
                 .await
                 .map_err(join_err)?
             }
         });
         let hits = futures::future::try_join_all(fetches).await?;
+        let hits = hits.into_iter().map_while(|hit| hit).collect();
         if !accounts {
             return Ok(hits);
         }
@@ -282,6 +297,24 @@ struct Target {
 impl Target {
     fn load(&self, opened: &mut Opened) -> Result<Hit> {
         self.fetcher.load(&self.open.stats, self.numbers.as_deref(), &self.hit, opened)
+    }
+}
+
+/// How many bytes the sources of a page may have, and have so far.
+struct Room {
+    most: usize,
+    used: AtomicUsize,
+}
+
+impl Room {
+    /// `None` if there is no room for it. There is for the first.
+    fn load(&self, target: &Target, first: bool, opened: &mut Opened) -> Result<Option<Hit>> {
+        if self.used.load(Relaxed) >= self.most && !first {
+            return Ok(None);
+        }
+        let hit = target.load(opened)?;
+        self.used.fetch_add(hit.source.as_ref().map_or(0, |source| source.get().len()), Relaxed);
+        Ok(Some(hit))
     }
 }
 

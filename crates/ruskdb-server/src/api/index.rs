@@ -77,7 +77,9 @@ pub(super) async fn get_index(
     }
     let wants = |feature: &str| features.is_empty() || features.contains(&feature);
     let view = View::of(&params);
-    let aliases = node.metastore.aliases(node.config.search.manifest_staleness).await?;
+    let staleness = node.config.search.manifest_staleness;
+    let (aliases, streams) = (node.metastore.aliases(staleness), node.metastore.streams(staleness));
+    let (aliases, streams) = (aliases.await?, streams.await?);
     let describe = |manifest: &Manifest| {
         let mut out = json!({ "aliases": {}, "mappings": {}, "settings": {} });
         if wants("aliases") {
@@ -92,6 +94,9 @@ pub(super) async fn get_index(
             if let Some(defaults) = defaults {
                 out["defaults"] = defaults;
             }
+        }
+        if let Some((stream, _)) = streams.of(&manifest.config.name) {
+            out["data_stream"] = stream.into();
         }
         Ok(Some(out))
     };

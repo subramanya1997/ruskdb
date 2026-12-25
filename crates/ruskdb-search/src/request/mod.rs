@@ -122,6 +122,10 @@ pub struct SearchRequest {
     pub typed_keys: bool,
     /// Fail if any index does, rather than answer from the others.
     pub all_or_nothing: bool,
+    /// End the page once its sources have this many bytes, whatever `size`
+    /// says, though not before its first hit. What a page may hold is then
+    /// not limited by the index.
+    pub page_bytes: Option<usize>,
 }
 
 impl Default for SearchRequest {
@@ -164,6 +168,7 @@ impl Default for SearchRequest {
             named_scores: false,
             typed_keys: false,
             all_or_nothing: false,
+            page_bytes: None,
         }
     }
 }
@@ -347,9 +352,9 @@ pub fn invalid(wrong: &[impl AsRef<str>]) -> Result<()> {
 
 /// An error that lists everything that is wrong.
 pub fn failed(wrong: &[impl AsRef<str>]) -> Error {
-    let mut reason = String::from("Validation Failed:");
+    let mut reason = String::from("Validation Failed: ");
     for (n, what) in wrong.iter().enumerate() {
-        reason.push_str(&format!(" {}: {};", n + 1, what.as_ref()));
+        reason.push_str(&format!("{}: {};", n + 1, what.as_ref()));
     }
     Problem::bad("action_request_validation_exception", reason).into()
 }

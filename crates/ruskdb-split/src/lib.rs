@@ -13,6 +13,7 @@ mod infer;
 mod local;
 mod mapper;
 mod numbers;
+mod scratch;
 mod tokens;
 mod values;
 mod written;
@@ -29,6 +30,7 @@ pub use mapper::{DocMapper, ID_FIELD, MappedField, SOURCE_FIELD, SystemFields};
 pub use numbers::{
     DocNumbers, IGNORED_FIELD, Names, PLACE_FIELD, ROUTING_FIELD, SegmentTable, SplitNumbers, Versions,
 };
+pub use scratch::ScratchDirectory;
 pub use tokens::TokenCounts;
 pub use values::{Reading, Scalar, base64_text, ip_text, parse_ip};
 
