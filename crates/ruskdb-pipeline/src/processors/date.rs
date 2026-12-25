@@ -28,23 +28,15 @@ enum Format {
     UnixMillis,
     /// Seconds and nanoseconds in hexadecimal digits, by atomic clocks.
     Tai64n,
-    Pattern(Result<Box<Pattern>, Problem>),
+    Pattern(Result<Box<DateFormat>, Problem>),
 }
 
-#[derive(Debug, Clone)]
-struct Pattern {
-    format: DateFormat,
-    /// The same with a year before it, if it has none, and with what else is
-    /// missing of the first of January. Elasticsearch takes such dates to be
-    /// of this year.
-    completed: Option<(DateFormat, &'static str)>,
-}
-
-/// Which year it is, and when it was looked up.
-fn this_year(zone: &TimeZone) -> String {
+/// Which year it is, in UTC.
+fn this_year() -> i64 {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |now| now.as_nanos() as i128);
     static YEAR: LazyLock<Option<DateFormat>> = LazyLock::new(|| DateFormat::parse_pattern("uuuu").ok());
-    YEAR.as_ref().and_then(|year| year.format(now, Some(zone)).ok()).unwrap_or_else(|| "1970".into())
+    let year = YEAR.as_ref().and_then(|year| year.format(now, None).ok());
+    year.and_then(|year| year.parse().ok()).unwrap_or(1970)
 }
 
 /// What is wrong with a pattern, twice over as Elasticsearch has it.
@@ -56,6 +48,18 @@ fn invalid_format(pattern: &str, why: impl std::fmt::Display) -> Problem {
 
 fn compile(pattern: &str) -> Result<DateFormat, Problem> {
     DateFormat::parse_pattern(pattern).map_err(|why| invalid_format(pattern, why))
+}
+
+/// A format to write dates with. In which language they were read makes no
+/// difference to that.
+fn compile_output(pattern: &str) -> Result<DateFormat, Problem> {
+    let format = compile(pattern)?.with_locale(Locale::Root);
+    match format.writes_zone_names() {
+        true => {
+            Err(illegal(format!("full names of time zones in the format [{pattern}] are not supported yet")))
+        }
+        false => Ok(format),
+    }
 }
 
 impl Format {
@@ -70,19 +74,7 @@ impl Format {
     }
 
     fn pattern(pattern: &str) -> Format {
-        let compiled = compile(pattern).map(|format| {
-            let (before, missing) = match format.says_date() {
-                [true, ..] => ("", ""),
-                [_, true, true] => ("uuuu ", " "),
-                [_, false, true] => ("uuuu MM ", " 01 "),
-                [_, true, false] => ("uuuu dd ", " 01 "),
-                [_, false, false] => ("uuuu MM dd ", " 01 01 "),
-            };
-            let parts = pattern.split("||").map(|part| format!("{before}{part}")).collect::<Vec<_>>();
-            let completed = (!before.is_empty()).then(|| compile(&parts.join("||")).ok()).flatten();
-            Box::new(Pattern { format, completed: completed.map(|format| (format, missing)) })
-        });
-        Format::Pattern(compiled)
+        Format::Pattern(compile(pattern).map(Box::new))
     }
 
     /// The moment a text means, in nanoseconds.
@@ -109,15 +101,10 @@ impl Format {
                 Ok((i128::from(base) - 10) * NANOS + i128::from(nanos / 1_000_000 * 1_000_000))
             }
             Format::Pattern(compiled) => {
-                let Pattern { format, completed } = &**compiled.as_ref().map_err(Clone::clone)?;
+                let format = compiled.as_ref().map_err(Clone::clone)?;
                 locale.allows(format)?;
-                let read = match completed {
-                    Some((format, missing)) => {
-                        format.parse(&format!("{}{missing}{text}", this_year(zone)), Some(zone))
-                    }
-                    None => format.parse(text, Some(zone)),
-                };
-                read.map_err(|_| {
+                // Elasticsearch takes dates without a year to be of this one.
+                format.parse_in(text, Some(zone), this_year()).map_err(|_| {
                     let reason =
                         format!("failed to parse date field [{text}] with format [{}]", format.pattern());
                     Problem::bad("stackless_date_time_exception", reason)
@@ -128,9 +115,10 @@ impl Format {
 }
 
 /// Formats that had to be read from a template, for the next document.
-static FORMATS: LazyLock<Cache<String, Arc<Format>>> = LazyLock::new(|| Cache::new(1000));
+static FORMATS: LazyLock<Cache<String, Arc<Result<DateFormat, Problem>>>> =
+    LazyLock::new(|| Cache::new(1000));
 
-/// The language of names in dates. Only English ones are known here.
+/// The language of names in dates to read. Only English ones are known here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Language(String);
 
@@ -184,16 +172,15 @@ impl Reader {
             let locale = Language(locale.clone());
             for format in &formats {
                 if let Format::Pattern(Ok(pattern)) = format {
-                    locale.allows(&pattern.format).map_err(|why| wrong("locale", why.reason))?;
+                    locale.allows(pattern).map_err(|why| wrong("locale", why.reason))?;
                 }
             }
         }
         Ok(Reader { field, formats, zone, fixed, locale })
     }
 
-    /// The date in the field, with the time zone and language it was read
-    /// with.
-    fn read(&self, document: &Document) -> Result<(i128, TimeZone, Language)> {
+    /// The date in the field, and the time zone it was read with.
+    fn read(&self, document: &Document) -> Result<(i128, TimeZone)> {
         let text = document.get(&self.field)?.show();
         let failed = |why: Option<Problem>| {
             let problem = illegal(format!("unable to parse date [{text}]"));
@@ -213,7 +200,7 @@ impl Reader {
         for format in &self.formats {
             let read = zone.clone().and_then(|zone| Ok((format.read(&text, &zone, &locale)?, zone)));
             match read {
-                Ok((nanos, zone)) => return Ok((nanos, zone, locale)),
+                Ok(found) => return Ok(found),
                 Err(why) => wrong.push(why),
             }
         }
@@ -241,18 +228,17 @@ pub fn date(options: &mut Options, _: &mut Making) -> Made {
         options.texts("formats")?.ok_or_else(|| wrong("formats", "required property is missing"))?;
     let output = options.text_if_any("output_format")?;
     let output = output.as_deref().unwrap_or(ISO);
-    let output = compile(output)
+    let output = compile_output(output)
         .map_err(|why| wrapped_illegal(illegal(format!("invalid output format [{output}]")).because(why)))?;
     options.put("field", field);
     let reader = Reader::new(options, formats)?;
     let target = Path::new(target.as_deref().unwrap_or("@timestamp"))?;
-    Ok(Box::new(Date { reader, target, output: output.with_locale(Locale::English) }))
+    Ok(Box::new(Date { reader, target, output }))
 }
 
 impl Processor for Date {
     fn run(&self, document: &mut Document, _: &mut Run) -> Result<Flow, Failed> {
-        let (nanos, zone, locale) = self.reader.read(document)?;
-        locale.allows(&self.output)?;
+        let (nanos, zone) = self.reader.read(document)?;
         let text = self.output.format(nanos, Some(&zone)).map_err(|why| illegal(why.to_string()))?;
         document.set(&self.target, text)?;
         Ok(Flow::Next)
@@ -281,14 +267,10 @@ pub fn date_index_name(options: &mut Options, _: &mut Making) -> Made {
 
 impl Processor for DateIndexName {
     fn run(&self, document: &mut Document, _: &mut Run) -> Result<Flow, Failed> {
-        let (nanos, zone, locale) = self.reader.read(document)?;
+        let (nanos, zone) = self.reader.read(document)?;
         let pattern = self.format.render(document)?;
-        let format = match FORMATS.get_with(pattern.clone(), || Arc::new(Format::pattern(&pattern))).as_ref()
-        {
-            Format::Pattern(compiled) => compiled.clone().map(|pattern| pattern.format)?,
-            _ => return Err(illegal("no format for the name of an index").into()),
-        };
-        locale.allows(&format)?;
+        let format = FORMATS.get_with(pattern.clone(), || Arc::new(compile_output(&pattern)));
+        let format = Result::as_ref(&format).map_err(Clone::clone)?;
         let date = format.format(nanos, Some(&zone)).map_err(|why| illegal(why.to_string()))?;
         let prefix = self.prefix.as_ref().map(|prefix| prefix.render(document)).transpose()?;
         let rounding = self.rounding.render(document)?;

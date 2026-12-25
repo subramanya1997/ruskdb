@@ -1,6 +1,8 @@
 # The patterns whose fields have the names of the Elastic Common Schema. They
 # were written for RuskDB.
 
+URIHOST %{IPORHOST}(?::%{POSINT})?
+
 # Logs of Unix.
 SYSLOGPROG %{PROG:process.name}(?:\[%{POSINT:process.pid:int}\])?
 SYSLOGFACILITY <%{NONNEGINT:log.syslog.facility.code:int}.%{NONNEGINT:log.syslog.priority:int}>

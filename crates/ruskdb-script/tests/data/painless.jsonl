@@ -2032,10 +2032,10 @@
 {"source": "def x = grok('^%{WINPATH:a}$').extract('C:\\\\a\\\\b'); emit(x == null ? 'none' : x.toString())", "context": "keyword_field", "result": ["{a=C:\\a\\b}"]}
 {"source": "def x = grok('^%{PATH:a}$').extract('/a/b'); emit(x == null ? 'none' : x.toString())", "context": "keyword_field", "result": ["{a=/a/b}"]}
 {"source": "def x = grok('^%{URIPROTO:a}$').extract('https'); emit(x == null ? 'none' : x.toString())", "context": "keyword_field", "result": ["{a=https}"]}
-{"source": "def x = grok('^%{URIHOST:a}$').extract('a.b:80'); emit(x == null ? 'none' : x.toString())", "context": "keyword_field", "result": ["{a=a.b:80, port=80}"], "differs": "to do"}
+{"source": "def x = grok('^%{URIHOST:a}$').extract('a.b:80'); emit(x == null ? 'none' : x.toString())", "context": "keyword_field", "result": ["{a=a.b:80, port=80}"]}
 {"source": "def x = grok('^%{URIPATH:a}$').extract('/a/b%20c'); emit(x == null ? 'none' : x.toString())", "context": "keyword_field", "result": ["{a=/a/b%20c}"]}
 {"source": "def x = grok('^%{URIPARAM:a}$').extract('?a=b&c=d'); emit(x == null ? 'none' : x.toString())", "context": "keyword_field", "result": ["{a=?a=b&c=d}"]}
-{"source": "def x = grok('^%{URI:a}$').extract('http://u:p@a.b:80/x?y=z'); emit(x == null ? 'none' : x.toString())", "context": "keyword_field", "result": ["{a=http://u:p@a.b:80/x?y=z, port=80}"], "differs": "to do"}
+{"source": "def x = grok('^%{URI:a}$').extract('http://u:p@a.b:80/x?y=z'); emit(x == null ? 'none' : x.toString())", "context": "keyword_field", "result": ["{a=http://u:p@a.b:80/x?y=z, port=80}"]}
 {"source": "def x = grok('^%{MONTH:a}$').extract('January'); emit(x == null ? 'none' : x.toString())", "context": "keyword_field", "result": ["{a=January}"]}
 {"source": "def x = grok('^%{MONTH:a}$').extract('Jan'); emit(x == null ? 'none' : x.toString())", "context": "keyword_field", "result": ["{a=Jan}"]}
 {"source": "def x = grok('^%{MONTHNUM:a}$').extract('01'); emit(x == null ? 'none' : x.toString())", "context": "keyword_field", "result": ["{a=01}"]}
