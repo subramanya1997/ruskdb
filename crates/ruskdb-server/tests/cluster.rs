@@ -76,6 +76,9 @@ async fn shards_are_where_they_are() {
     assert_eq!((number("shards"), number("shards.undesired")), (1, 0));
     assert_eq!(number("disk.used") + number("disk.avail"), number("disk.total"));
     assert_eq!(api.get("/_cat/allocation/other?format=json").await, json!([]));
+    let nodes = api.get("/_cat/nodes?format=json&bytes=b&h=dt,dup").await;
+    assert_eq!(nodes[0]["dt"], table[0]["disk.total"]);
+    assert!((0.0..=100.0).contains(&nodes[0]["dup"].as_str().unwrap().parse::<f64>().unwrap()), "{nodes}");
 
     let cancel = json!({ "commands": [{ "cancel": { "index": "well", "shard": 0, "node": node } }] });
     assert_eq!(api.ok("POST", "/_cluster/reroute", Value::Null).await, json!({ "acknowledged": true }));

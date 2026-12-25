@@ -631,6 +631,10 @@ pub(super) async fn component_templates_called(
     show(&params, &headers, columns(COMPONENT_TEMPLATES), rows).await
 }
 
+fn size(bytes: Option<u64>) -> Cell {
+    bytes.map_or(Cell::Empty, Cell::Size)
+}
+
 const NODES: Columns = &[
     ("id", "id,nodeId", "made up when the node started"),
     ("pid", "p", "id of its process"),
@@ -638,6 +642,10 @@ const NODES: Columns = &[
     ("port", "po", "port clients reach it at"),
     ("http_address", "http", "address and port clients reach it at"),
     ("version", "v", "version of RuskDB"),
+    ("disk.total", "dt,diskTotal", "size of the disk it works on"),
+    ("disk.used", "du,diskUsed", "space taken there, by whatever it is"),
+    ("disk.avail", "d,da,disk,diskAvail", "space it may still take there"),
+    ("disk.used_percent", "dup,diskUsedPercent", "how much of that disk is taken"),
     ("heap.percent", "hp,heapPercent", "+always empty: there is no heap of a fixed size"),
     ("ram.percent", "rp,ramPercent", "+how much of the memory of the machine is in use"),
     ("cpu", "", "+always empty: it is not measured"),
@@ -659,7 +667,8 @@ pub(super) async fn nodes(
     all.extend(statistics_columns(false));
     let rows = async || {
         let who = &node.identity;
-        let machine = crate::machine::look();
+        let machine = machine::look();
+        let disk = machine::disk(&node.config.ingest.data_dir);
         let id = match strict_flag(&params, "full_id")?.unwrap_or(false) {
             true => who.id.clone(),
             false => who.id.chars().take(4).collect(),
@@ -672,6 +681,10 @@ pub(super) async fn nodes(
             port(&node).into(),
             who.http_address.as_deref().into(),
             env!("CARGO_PKG_VERSION").into(),
+            size(disk.map(|disk| disk.total)),
+            size(disk.map(|disk| disk.used())),
+            size(disk.map(|disk| disk.available)),
+            disk.map(|disk| format!("{:.2}", 100.0 * disk.used() as f64 / disk.total.max(1) as f64)).into(),
             Cell::Empty,
             machine.memory.map(|memory| memory.used_percent()).into(),
             Cell::Empty,
@@ -803,7 +816,6 @@ pub(super) async fn allocation_of(
         let all: Tally = node.tally_all().await?;
         let who = &node.identity;
         let disk = machine::disk(&node.config.ingest.data_dir);
-        let size = |bytes: Option<u64>| bytes.map_or(Cell::Empty, Cell::Size);
         Ok(vec![vec![
             all[Count::Shards].into(),
             0u64.into(),
