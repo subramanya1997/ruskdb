@@ -471,6 +471,21 @@ does not grow with the number of indexes.
    and partial aggregation state.
 5. Merge, then fetch `_source` only for the final hits.
 
+Hits of different splits are ranked against each other, so their scores must
+mean the same. What a word is worth goes by how common it is in all splits
+that are searched, not in the one it was found in, and so does which words
+stand in for a mistyped one or for a prefix. A search by score therefore opens
+all its splits before it looks into the first. How documents are spread over
+splits, and when those are merged, makes no difference to scores. Good to know:
+
+- Splits that pruning by time leaves out do not count, so the same words are
+  worth something else in a search of the last hour.
+- Documents whose text comes to no words do not count for how rare a word is,
+  nor for how long texts are.
+- Each index of a search counts by itself, as each shard does in
+  Elasticsearch. With `search_type=dfs_query_then_fetch` all of them count
+  together.
+
 In a cluster, the node receiving the request assigns each split to a searcher
 by rendezvous hashing on the split id, so the same split lands on the same
 node and finds a warm cache.
@@ -492,6 +507,10 @@ A field costs what its type needs and what its mapping asks for, no more: an
 index that uses none of the types below has the same fields and files as if
 they did not exist.
 
+- `date`: milliseconds in a column, so that any year from 1 to 9999 and beyond
+  has a place and a time has the precision Elasticsearch gives it.
+  `date_nanos` counts nanoseconds, which ends in 2262. Indexes made before
+  format 3 count nanoseconds in both, and are read as such.
 - `binary`: base64 text, read only if `doc_values` or `store` is asked for.
   With `doc_values` the bytes are a column, for `exists` and
   `docvalue_fields`. It cannot be searched, nor sorted by.
@@ -528,6 +547,17 @@ they did not exist.
   of the documents, so a key that is used a lot is better off with a field of
   its own, which `properties` gives it. The keys and values of a document may
   have 64 MiB, and objects go 20 deep unless `depth_limit` says otherwise.
+- `geo_point`: 64 bits per point in a column, the upper half for the latitude
+  and the lower for the longitude, in the same steps as Lucene, so what comes
+  back has the same digits as in Elasticsearch: a point is at most a
+  centimetre off. With `index`, a hidden field named like the field with
+  `..cells` behind it has the cell of a grid that each point is in, 1.2 km
+  high and up to 2.4 km wide. Cells close to each other are mostly close in the
+  dictionary, for queries to go through the few that they touch instead of
+  through all points. Both together take 10 to 13 bytes per point. With
+  `ignore_malformed`, a list that is broken as such is left out as a whole.
+  Distances are calculated with the tables that Lucene has, and are the same
+  to the last digit on every machine.
 
 ### What is kept of a source
 
@@ -800,7 +830,10 @@ What makes queries fast, in rough order of payoff:
    doc counts with zero I/O.
 2. **Stop early.** For "newest first" queries, search splits in time order
    and stop once the top-k cannot change. Within a split, block-max WAND
-   skips posting blocks that cannot reach the current k-th score.
+   skips posting blocks that cannot reach the current k-th score, which all
+   splits of a search share. The best score of a block was judged by the
+   average length when it was written, so the k-th score is lowered by how far
+   that is from the average now.
 3. **Cache at three levels.** Blocks (memory, then NVMe), per-split partial
    results keyed by (split id, query), and the manifest. Splits are
    immutable, so cached per-split results never go stale; a repeated
@@ -852,6 +885,7 @@ stays out: moving shards between nodes, and searches across clusters.
 | `ruskdb-metastore` | Manifest versions, put-if-absent commits, epochs |
 | `ruskdb-split` | Split file format, hotcache, tantivy `Directory` |
 | `ruskdb-analysis` | Analyzers, tokenizer filters, synonym sets |
+| `ruskdb-geo` | Points: the forms they are written in, how they are held, distances |
 | `ruskdb-script` | Painless, Lucene expressions and Mustache templates |
 | `ruskdb-vector` | Clustered vector index: training, quantization, scan, rerank |
 | `ruskdb-ingest` | Group commit, split building, compaction |

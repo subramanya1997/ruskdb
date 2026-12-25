@@ -190,6 +190,14 @@ impl Members<'_> {
         self
     }
 
+    /// Makes the last method return a class that has no name of its own.
+    fn returning(self, class: ClassId) -> Self {
+        if let Some(method) = self.builder.methods.last_mut() {
+            method.returns = ty::class(class);
+        }
+        self
+    }
+
     /// A method, declared as in Java: `char charAt(int)`.
     fn method(self, signature: &'static str, code: Native) -> Self {
         self.add(signature, false, Code::Native(code))

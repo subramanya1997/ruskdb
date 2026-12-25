@@ -2,6 +2,7 @@
 //! fan-out across splits, and merging of hits and aggregations.
 
 mod aggs;
+mod best;
 mod context;
 mod decimal;
 mod describe;
@@ -27,6 +28,7 @@ pub mod suggest;
 mod suggesters;
 mod term;
 mod texts;
+mod together;
 mod top;
 mod turn;
 mod words;

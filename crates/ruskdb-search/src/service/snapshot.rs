@@ -1,7 +1,7 @@
 //! The state of indexes for something that goes through them page by page
 //! and must miss nothing: updates and deletions by query, and copies.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use parking_lot::Mutex;
 use ruskdb_common::{Error, Result};
@@ -70,7 +70,7 @@ impl SearchService {
         request.slice = slice;
         // Whoever writes sources somewhere would lose what is left out.
         request.source_filter.get_or_insert_default().exclude_vectors.get_or_insert(false);
-        let moment = Moment { started: Instant::now(), now: snapshot.now, after: None };
+        let moment = Moment { now: snapshot.now, ..Moment::begin() };
         let response = self.search_in(&snapshot.parts, &request, moment).await?;
         match response.failures.is_empty() {
             true => Ok(response),

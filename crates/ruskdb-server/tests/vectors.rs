@@ -416,3 +416,38 @@ async fn scripts_and_vectors_go_together() {
         assert_eq!(api.call("POST", "/a/_search", search).await.0, 400);
     }
 }
+
+/// A filter that chooses its words chooses them among all splits, as a query
+/// does.
+#[tokio::test(flavor = "multi_thread")]
+async fn filters_choose_their_words_among_all_splits() {
+    let api = Api::new();
+    let mut mapping = mapping("hnsw");
+    mapping["mappings"]["properties"]["w"] = json!({ "type": "text" });
+    api.ok("PUT", "/words", mapping).await;
+    let vector = [0.5; DIMS];
+    for (id, word) in ["cart", "care", "card", "cart"].into_iter().enumerate() {
+        // Each is a split of its own.
+        let doc = json!({ "v": vector, "w": format!("red {word}") });
+        api.ok("PUT", &format!("/words/_doc/{id}?refresh=true"), doc).await;
+    }
+    let fuzzy = json!({ "fuzzy": { "w": { "value": "cars", "max_expansions": 1 } } });
+    let prefix = json!({ "match_phrase_prefix": { "w": { "query": "red ca", "max_expansions": 1 } } });
+    for (filter, wanted) in [
+        // The most frequent of the words that are as near.
+        (fuzzy.clone(), vec!["0", "3"]),
+        (json!({ "bool": { "must_not": [fuzzy] } }), vec!["1", "2"]),
+        // The first one of them all.
+        (prefix, vec!["2"]),
+    ] {
+        let section = json!({ "field": "v", "query_vector": vector, "k": 4, "filter": filter });
+        for body in
+            [json!({ "query": filter }), json!({ "knn": section }), json!({ "query": { "knn": section } })]
+        {
+            let found = api.found("/words", &body).await;
+            let mut ids: Vec<&str> = found.iter().map(|(id, _)| id.as_str()).collect();
+            ids.sort_unstable();
+            assert_eq!(ids, wanted, "{body}");
+        }
+    }
+}

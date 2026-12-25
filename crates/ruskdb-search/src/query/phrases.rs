@@ -4,9 +4,10 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 
 use tantivy::schema::{Field, Schema};
-use tantivy::{DocId, Score, Searcher, SegmentReader, TantivyError, Term};
+use tantivy::{DocId, Score, SegmentReader, TantivyError, Term};
 
 use super::positions::{Pattern, Shape, Wanted, Words, seek_all};
+use crate::together::Segments;
 
 /// Places of a loose phrase that may share words. Each time one of them
 /// goes on, it is compared with all others.
@@ -58,8 +59,12 @@ impl Shape for Phrase {
         Some(self.field)
     }
 
-    fn resolve(&self, searcher: &Searcher) -> tantivy::Result<Self> {
-        let place = |place: &Place| Ok(Place { offset: place.offset, words: place.words.resolve(searcher)? });
+    fn is_open(&self) -> bool {
+        self.places.iter().any(|place| place.words.is_open())
+    }
+
+    fn resolve(&self, segments: &Segments<'_>) -> tantivy::Result<Self> {
+        let place = |place: &Place| Ok(Place { offset: place.offset, words: place.words.resolve(segments)? });
         let places = self.places.iter().map(place).collect::<tantivy::Result<Vec<Place>>>()?;
         let sets: Vec<&[Term]> = places.iter().map(|place| place.words.terms()).collect();
         if self.slop > 0 && repeats(&sets).iter().any(|group| group.len() > MAX_REPEATS) {

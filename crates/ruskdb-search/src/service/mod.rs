@@ -2,6 +2,7 @@
 
 mod capabilities;
 mod contexts;
+mod everywhere;
 mod failures;
 mod finish;
 mod gather;
@@ -16,7 +17,7 @@ mod vectors;
 mod vocabulary;
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -30,6 +31,7 @@ use tantivy::schema::Schema;
 use tantivy::{Executor, Index, ReloadPolicy, Searcher};
 use tokio::sync::OnceCell;
 
+use self::everywhere::Everywhere;
 use crate::aggs;
 use crate::leaf::SplitStats;
 use crate::query::{QueryBuilder, changes_with_time};
@@ -99,6 +101,8 @@ impl Default for SearchConfig {
 }
 
 pub(crate) struct QueryContext {
+    /// Another one each time a mapping or a setting has changed.
+    pub number: u64,
     pub config: IndexConfig,
     pub builder: QueryBuilder,
     /// The fields whose values are copied to another, by that one.
@@ -109,6 +113,8 @@ pub(crate) struct QueryContext {
 
 impl QueryContext {
     fn new(config: &IndexConfig) -> Result<Self> {
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        let number = LAST.fetch_add(1, Relaxed);
         let mut copies: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for leaf in config.mapping.leaves() {
             let targets = leaf.field.options.get("copy_to").and_then(Value::as_array);
@@ -122,7 +128,7 @@ impl QueryContext {
             Some(_) => long.map(|leaf| leaf.path).collect(),
             None => Vec::new(),
         };
-        Ok(Self { config: config.clone(), builder, copies, long_fields })
+        Ok(Self { number, config: config.clone(), builder, copies, long_fields })
     }
 
     /// A setting of the index that is a number, which may be given as text.
@@ -266,11 +272,13 @@ struct Moment<'a> {
     now: i128,
     /// What the last hit of the page before was ranked by.
     after: Option<&'a [SortValue]>,
+    /// The splits of all indexes, where scores go by them together.
+    everywhere: Option<&'a Everywhere<'a>>,
 }
 
 impl Moment<'_> {
     fn begin() -> Self {
-        Self { started: Instant::now(), now: crate::query::now(), after: None }
+        Self { started: Instant::now(), now: crate::query::now(), after: None, everywhere: None }
     }
 }
 

@@ -10,6 +10,7 @@ use ruskdb_common::{
     TIMESTAMP, java_text, mapping_error,
 };
 use ruskdb_dates::{DateError, DateFormat};
+use ruskdb_geo::Rules;
 use serde_json::Value;
 use tantivy::schema::{
     BytesOptions, DateOptions, DateTimePrecision, FAST, Field, INDEXED, IndexRecordOption, IpAddrOptions,
@@ -54,6 +55,8 @@ pub struct MappedField {
     pub stored_as: String,
     /// For ranges: the column of the upper ends. `field` has the lower ones.
     pub(crate) upper: Option<Field>,
+    /// For points: the cells they lie in, by which they are looked up.
+    pub cells: Option<Field>,
     /// Whether its values can be looked up.
     pub indexed: bool,
     /// Whether each document's values can be read from a column.
@@ -271,15 +274,23 @@ pub(crate) fn reading(config: &IndexConfig, name: &str, mapping: &FieldMapping) 
             scaling_factor,
             lenient: false,
             date_unit: None,
+            nanos_per_count: 1,
             format,
             ends: None,
+            points: Rules::default(),
         }))
     });
+    let points = Rules {
+        takes_height: mapping.flag("ignore_z_value", true),
+        wraps: ignores_malformed(config, mapping),
+    };
     Ok(Reading {
         kind: mapping.kind,
+        nanos_per_count: if grows && mapping.kind == Kind::Date { 1_000_000 } else { 1 },
         field_type,
         coerce,
         ends,
+        points,
         scaling_factor,
         lenient: !grows,
         date_unit: (!grows).then(|| {
@@ -390,6 +401,8 @@ impl Fields<'_> {
             self.shared.entry(key).or_insert(self.fields.len());
         }
         let upper = (field_type == FieldType::Range).then(|| self.column_of_ends(&upper_ends(name), mapping));
+        let cells = (field_type == FieldType::Point && indexed)
+            .then(|| self.builder.add_u64_field(&cells(name), NumericOptions::default().set_indexed()));
         let above = || setting(self.config, "ignore_above");
         let limit = mapping.options.get("ignore_above").cloned().or_else(above);
         // The normalizer that is built in only changes the case.
@@ -406,6 +419,7 @@ impl Fields<'_> {
             field,
             stored_as,
             upper,
+            cells,
             indexed,
             fast,
             kept: !fast && (indexed || mapping.flag("store", false)),
@@ -462,9 +476,15 @@ impl Fields<'_> {
         indexed: bool,
         fast: bool,
     ) -> Result<Field> {
+        // Nobody asks how many numbers a field has.
+        let counted = self.config.format < 3;
         let numeric = || {
             let options = NumericOptions::default();
-            let options = if indexed { options | INDEXED } else { options };
+            let options = match indexed {
+                true if counted => options | INDEXED,
+                true => options.set_indexed(),
+                false => options,
+            };
             if fast { options | FAST } else { options }
         };
         Ok(match field_type {
@@ -514,12 +534,14 @@ impl Fields<'_> {
                 // Looked up as terms, dates are cut to seconds. So they are
                 // looked up in the column, which then has to be there.
                 let fast = fast || indexed;
+                // Newer formats have a `date` as a number of milliseconds,
+                // of which nothing is to be cut off.
                 let precision = match mapping.kind {
-                    Kind::DateNanos => DateTimePrecision::Nanoseconds,
-                    _ => DateTimePrecision::Milliseconds,
+                    Kind::Date if !self.config.can_grow() => DateTimePrecision::Milliseconds,
+                    _ => DateTimePrecision::Nanoseconds,
                 };
                 let mut options = DateOptions::default().set_precision(precision);
-                if indexed {
+                if indexed && !self.config.can_grow() {
                     options = options.set_indexed();
                 }
                 if fast {
@@ -542,6 +564,11 @@ impl Fields<'_> {
                 self.builder.add_bytes_field(name, if fast { options.set_fast() } else { options })
             }
             FieldType::Range => self.column_of_ends(name, mapping),
+            // The cells only tell which points to look at.
+            FieldType::Point => {
+                let options = NumericOptions::default();
+                self.builder.add_i64_field(name, if indexed || fast { options | FAST } else { options })
+            }
         })
     }
 
@@ -566,6 +593,11 @@ impl Fields<'_> {
 /// can be called so, as none has an empty part in its name.
 pub fn upper_ends(name: &str) -> String {
     format!("{name}..to")
+}
+
+/// The field with the cells that the points in the field `name` lie in.
+fn cells(name: &str) -> String {
+    format!("{name}..cells")
 }
 
 fn norms(mapping: &FieldMapping) -> bool {

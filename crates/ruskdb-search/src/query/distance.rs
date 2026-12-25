@@ -217,7 +217,7 @@ impl<O: Origin> Scorer for DistanceScorer<O> {
 pub(crate) struct Moment {
     field: String,
     at: i64,
-    /// Nanoseconds in the unit.
+    /// How far apart two numbers of the column are that differ by one unit.
     unit: i64,
 }
 
@@ -288,21 +288,25 @@ impl Building<'_> {
                 ))
             };
             let Some(field) = self.index.mapped(&name) else { return Err(unfit(self.type_name(&name))) };
-            let unit = match field.reading().kind {
+            // Nanoseconds in the unit that distances are counted in.
+            let unit: i128 = match field.reading().kind {
                 Kind::Date => 1_000_000,
                 Kind::DateNanos => 1,
+                Kind::GeoPoint => return Err(not_yet(format!("[{CLAUSE}] on [geo_point] fields"))),
                 other => return Err(unfit(other.name())),
             };
             if !field.fast {
                 return Err(not_yet(format!("[{CLAUSE}] on the field [{name}], which has no [doc_values],")));
             }
             let pivot = ruskdb_dates::duration(&pivot, PIVOT).map_err(|why| refused(why.to_string()))?;
-            let pivot = pivot / i128::from(unit);
+            let pivot = pivot / unit;
             if pivot <= 0 {
                 return Err(refused(format!("pivotDistance must be > 0, got {pivot}")));
             }
-            let at = self.origin_of(field, origin)?.div_euclid(unit.into());
+            let at = self.origin_of(field, origin)?.div_euclid(unit);
             let at = at.clamp(i64::MIN.into(), i64::MAX.into()) as i64;
+            // A column of an older index counts nanoseconds in any case.
+            let unit = (unit / field.reading().date_of_count(1)).max(1) as i64;
             Ok(Box::new(DistanceQuery {
                 origin: Moment { field: field.stored_as.clone(), at, unit },
                 pivot: pivot as f64,

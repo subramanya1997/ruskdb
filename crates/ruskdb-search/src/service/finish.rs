@@ -10,6 +10,7 @@ use ruskdb_common::{Error, FailedShard, Kind, Problem, Result};
 use ruskdb_split::SplitNumbers;
 use serde_json::{Value, json};
 
+use super::everywhere::Everywhere;
 use super::failures::{self, Stop};
 use super::gather::{Gathered, Outcome, max_of, place_of};
 use super::nearest::Sections;
@@ -58,6 +59,10 @@ impl SearchService {
             return self.search_in_turn(parts, request, moment).await;
         }
         let request = &*self.comparable(parts, request, moment)?;
+        let everywhere = Everywhere::new(parts, request, moment);
+        // A search within another goes by what that goes by.
+        let across = (request.scores_across && parts.len() > 1).then_some(&everywhere);
+        let moment = Moment { everywhere: moment.everywhere.or(across), ..moment };
         let (found, failures) = match self.gather_all(parts, request, aggs, moment).await? {
             All::Done(response) => return Ok(*response),
             All::Gathered(found, failures) => (found, failures),

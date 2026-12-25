@@ -25,6 +25,7 @@ use crate::query::mishap::{Abandoned, Mishap};
 use crate::query::{Built, Clauses, Occasion, calls_stored_scripts, in_filter, narrowed};
 use crate::request::{Rescore, SearchRequest, SourceFilter};
 use crate::response::Hit;
+use crate::together::Together;
 use crate::turn;
 
 /// Bytes of vectors compared in one turn at a core, or read from the bucket
@@ -75,6 +76,8 @@ impl Hits {
 struct Filter {
     query: Option<Box<dyn Query>>,
     bounds: (Option<i64>, Option<i64>),
+    /// The splits it is run on, once they are open.
+    together: Arc<Together>,
 }
 
 impl Hunt<'_> {
@@ -161,6 +164,8 @@ impl Hunt<'_> {
     async fn filter(&self, knn: &Knn) -> Result<Filter, Stop> {
         let mut query: Option<Box<dyn Query>> = None;
         let mut both: Vec<Value> = Vec::new();
+        // The filter chooses its words among the splits it is run on.
+        let together = Arc::<Together>::default();
         for (filters, own) in [
             (&knn.filter[..], true),
             (self.part.filter.as_deref().map_or(&[][..], std::slice::from_ref), false),
@@ -173,6 +178,7 @@ impl Hunt<'_> {
                 true => self.known(&filters.iter().collect::<Vec<_>>()).await?,
                 false => self.occasion.clone(),
             };
+            let occasion = Occasion { together: together.clone(), ..occasion };
             let Built { query: built, .. } =
                 self.built(&dsl, &occasion).await.map_err(|stop| match stop {
                     Stop::Request(error) if own => Stop::Request(in_filter(error)),
@@ -191,7 +197,7 @@ impl Hunt<'_> {
             }
             _ => (None, None),
         };
-        Ok(Filter { query, bounds })
+        Ok(Filter { query, bounds, together })
     }
 
     /// The `wanted` documents of the index that are nearest, the best first.
@@ -219,6 +225,19 @@ impl Hunt<'_> {
         let concurrency = service.inner.config.split_concurrency.max(1);
         let mut splits: Vec<(u32, SplitMeta)> = (0..).zip(manifest.splits.iter().cloned()).collect();
         splits.retain(|(_, split)| overlaps(split.time_range, filter.bounds));
+        if filter.together.is_needed() {
+            let schema = ctx.builder.mapper().schema();
+            let (index, opened) = (&manifest.config.name, AtomicUsize::new(0));
+            let opening = splits.iter().map(|(_, split)| service.reader(index, split, schema, &opened));
+            let open: Vec<OpenSplit> = futures::stream::iter(opening.collect::<Vec<_>>())
+                .buffered(concurrency)
+                .try_collect()
+                .await?;
+            let is_local = open.iter().all(|open| open.directory.is_local());
+            let pool = if is_local { &service.inner.pool } else { &service.inner.io_pool };
+            let open = open.iter().map(|open| open.stats.split().clone()).collect();
+            filter.together.open(open, Vec::new(), pool.clone(), mishap.clone());
+        }
         let mut best = Best::new(wanted);
         let mut segments = HashMap::new();
         let mut units = Vec::new();

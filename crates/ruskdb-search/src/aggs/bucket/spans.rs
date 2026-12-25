@@ -228,8 +228,10 @@ mod tests {
             scaling_factor: 1.0,
             format: DateFormat::parse_pattern("epoch_millis").unwrap(),
             date_unit: None,
+            nanos_per_count: 1,
             lenient: false,
             ends: None,
+            points: Default::default(),
         };
         Buckets { how, ends, limits, listed: None, places: 0 }
     }

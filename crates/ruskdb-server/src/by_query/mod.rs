@@ -84,10 +84,10 @@ pub(crate) async fn start(node: &Node, request: Request, opaque_id: Option<Strin
         result
     };
     if waits {
-        return Ok(Begun::Awaited(tokio::spawn(async move {
+        return Ok(Begun::Awaited(tokio::spawn(crate::warnings::along(async move {
             let _registered = registered;
             work.await
-        })));
+        }))));
     }
     let work = async move { serde_json::to_value(work.await?.describe(None)).map_err(Error::internal) };
     Ok(Begun::InBackground(node.in_background(registered, work).await?))

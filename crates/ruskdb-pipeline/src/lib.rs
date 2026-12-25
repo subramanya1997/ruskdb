@@ -53,6 +53,7 @@ mod template;
 mod value;
 
 pub use document::{Document, METADATA};
+pub use error::CIRCULAR;
 pub use pipeline::{Condition, Pipeline, Step};
 pub use processors::names;
 pub use run::{Failed, Flow, MAX_ROOM, MAX_TIME, Pipelines, Run, Seen, Status};

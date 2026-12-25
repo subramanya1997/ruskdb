@@ -5,9 +5,11 @@ use std::sync::Arc;
 
 use ruskdb_common::{FieldType, Kind, Problem, Result, java_text};
 use ruskdb_dates::{DateFormat, TimeZone};
+use ruskdb_geo::{Rules, read_point};
 use ruskdb_split::{Reading, parse_ip};
 use serde_json::Value;
 use tantivy::SegmentReader;
+use tantivy::columnar::MonotonicallyMappableToU64;
 
 use super::bucket::histogram::Limits;
 use super::bucket::range::Range;
@@ -214,8 +216,11 @@ impl Source {
             FieldType::UnsignedLong => Held::Unsigned,
             FieldType::Double => Held::Double,
             FieldType::Boolean => Held::Boolean,
-            FieldType::Date if kind == Some(Kind::DateNanos) => Held::DateNanos,
-            FieldType::Date => Held::Date,
+            FieldType::Date => match mapped.map(|field| (field.kind, field.reading().nanos_per_count)) {
+                Some((Kind::DateNanos, _)) => Held::DateNanos,
+                Some((_, 1)) => Held::OldDate,
+                _ => Held::Date,
+            },
             FieldType::Ip => Held::Address,
             FieldType::Binary
                 if matches!(accepts, Accepts::Anything | Accepts::Presence | Accepts::Words) =>
@@ -228,11 +233,16 @@ impl Source {
                 }
                 if kind == Some(Kind::IpRange) { Held::Address } else { Held::Long }
             }
+            FieldType::Point
+                if accepts == Accepts::Presence || matches!(agg, "value_count" | "cardinality") =>
+            {
+                Held::Long
+            }
             FieldType::Range if matches!(agg, "value_count" | "cardinality") => {
                 let kind = kind.map_or("range", Kind::name);
                 return Err(not_yet(format!("[{agg}] of the field [{name}] of type [{kind}]")));
             }
-            FieldType::Range => {
+            FieldType::Range | FieldType::Point => {
                 let kind = kind.map_or("range", Kind::name);
                 return Err(refused(format!(
                     "Field [{name}] of type [{kind}] is not supported for aggregation [{agg}]"
@@ -283,18 +293,25 @@ impl Source {
             return Err(no_custom("time zones"));
         }
         let format = match (held, &self.format) {
-            (Held::Date | Held::DateNanos, pattern) => {
+            (held, pattern) if held.is_date() => {
                 let own = binding.ctx.config.mapping.get(name).and_then(|field| field.text("format"));
                 let pattern = pattern.as_deref().or(own).unwrap_or(default_date_format(kind));
                 Format::date(date_format(pattern)?, zone)
             }
             (Held::Boolean | Held::Word | Held::Address, Some(_)) => return Err(no_custom("formats")),
+            (_, Some(_)) if field_type == FieldType::Point => return Err(no_custom("formats")),
             (Held::Boolean, None) => Format::Boolean,
             (Held::Unsigned, None) => Format::Unsigned,
             (Held::Long | Held::Unsigned | Held::Double, Some(pattern)) => decimal(pattern)?,
             _ => Format::Plain,
         };
-        let (filler, read) = self.filler(held, &format)?;
+        let (filler, read) = match &self.missing {
+            Some(missing) if field_type == FieldType::Point => {
+                let point = read_point(missing, Rules::default()).map_err(refused)?;
+                (Some(Filler::Raw(point.held().to_u64())), held)
+            }
+            _ => self.filler(held, &format)?,
+        };
         Ok(Values { column: Some(column), kind, stored: held, held: read, filler, format })
     }
 

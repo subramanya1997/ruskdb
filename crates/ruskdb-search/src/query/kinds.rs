@@ -51,7 +51,7 @@ pub(super) fn is_searched_by_default(field: &MappedField) -> bool {
 /// Whether a clause that names fields with a pattern looks into this one:
 /// what comes with another field says nothing that field does not.
 pub(super) fn is_searched_by_pattern(field: &MappedField) -> bool {
-    field.part.is_none() && field.field_type != FieldType::Binary
+    field.part.is_none() && !matches!(field.field_type, FieldType::Binary | FieldType::Point)
 }
 
 impl QueryBuilder {
@@ -100,8 +100,13 @@ impl Building<'_> {
             }
             _ if features.is_some() => Ok(()),
             (FieldType::Binary, "term") => Err(failed_to_create("Binary fields do not support searching")),
-            (FieldType::Binary, clause) => Err(failed_to_create(format!(
-                "Field [{name}] of type [binary] does not support {clause} queries"
+            (FieldType::Point, "term") => Err(failed_to_create(format!(
+                "Geometry fields do not support exact searching, use dedicated geometry queries instead: \
+                 [{name}]"
+            ))),
+            (FieldType::Binary | FieldType::Point, clause) => Err(failed_to_create(format!(
+                "Field [{name}] of type [{}] does not support {clause} queries",
+                self.type_name(name)
             ))),
             _ => Ok(()),
         }
@@ -175,7 +180,9 @@ impl Building<'_> {
     ) -> Result<Box<dyn Query>> {
         let field = self.index.field(name)?.0;
         let complete = if prefix_last { steps.len().saturating_sub(1) } else { steps.len() };
-        let mut each = side_by_side(&steps[..complete], field, (size, size), ShingledPhrase::single);
+        let mut each = side_by_side(&steps[..complete], field, (size, size), |words| {
+            ShingledPhrase::single(words, self.splits())
+        });
         if prefix_last && let Some(first) = steps.len().checked_sub(size) {
             let mut words = Vec::with_capacity(size);
             let mut expected = None;
@@ -207,7 +214,7 @@ impl Building<'_> {
         rewrite: Rewrite,
     ) -> Result<Box<dyn Query>> {
         if self.index.is_old() || self.index.in_dictionary(name)? {
-            return Ok(PatternQuery::boxed(field, matcher, rewrite));
+            return Ok(PatternQuery::boxed(field, matcher, rewrite, self.splits()));
         }
         // That of a key is in the column with all of them.
         let name = self.index.mapper.keyed(name).map_or(name, |keyed| keyed.field.stored_as.as_str()).into();

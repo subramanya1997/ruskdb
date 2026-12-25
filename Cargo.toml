@@ -19,6 +19,7 @@ ruskdb-script = { path = "crates/ruskdb-script" }
 ruskdb-analysis = { path = "crates/ruskdb-analysis" }
 ruskdb-dates = { path = "crates/ruskdb-dates" }
 ruskdb-extract = { path = "crates/ruskdb-extract" }
+ruskdb-geo = { path = "crates/ruskdb-geo" }
 ruskdb-pipeline = { path = "crates/ruskdb-pipeline" }
 ruskdb-vector = { path = "crates/ruskdb-vector" }
 ruskdb-testkit = { path = "crates/ruskdb-testkit" }
