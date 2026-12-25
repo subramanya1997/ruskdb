@@ -1,6 +1,6 @@
 //! Every type of aggregation there is, by name.
 
-use ruskdb_common::{Error, Problem, Result};
+use ruskdb_common::Result;
 
 use super::bucket::auto::AutoHistogram;
 use super::bucket::composite::Composite;
@@ -99,6 +99,8 @@ const MISSING: &[&str] = &[
     "change_point",
     "children",
     "frequent_item_sets",
+    "geo_line",
+    "geohex_grid",
     "inference",
     "moving_percentiles",
     "nested",
@@ -108,12 +110,6 @@ const MISSING: &[&str] = &[
     "roaring_bitmap",
     "t_test",
 ];
-
-/// What Elasticsearch says to those it only has for a fee.
-fn unlicensed(feature: &'static str) -> Error {
-    let reason = format!("current license is non-compliant for [{feature}]");
-    Problem::new(403, "security_exception", reason).with("license.expired.feature", feature).into()
-}
 
 /// Reads the options of an aggregation called `name`. `None` if there is no
 /// such `kind`.
@@ -155,8 +151,6 @@ pub(crate) fn parse(kind: &str, name: &str, options: &Options<'_>) -> Result<Opt
         "geohash_grid" | "geotile_grid" => agg(Grid::parse(kind, name, options)?),
         "geo_bounds" => leaf(Points::bounds(options)?),
         "geo_centroid" => leaf(Points::centroid(options)?),
-        "geohex_grid" => Err(unlicensed("geo-hex-agg")),
-        "geo_line" => Err(unlicensed("geo-line-agg")),
         "histogram" => agg(Histogram::numbers(name, options)?),
         "date_histogram" => agg(Histogram::dates(name, options)?),
         "auto_date_histogram" => agg(AutoHistogram::parse(name, options)?),
