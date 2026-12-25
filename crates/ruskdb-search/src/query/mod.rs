@@ -17,7 +17,9 @@ pub(crate) mod pattern;
 mod phrases;
 mod positions;
 pub(crate) mod regexp;
+pub(crate) mod same_word;
 pub(crate) mod similarity;
+mod steps;
 mod stretches;
 mod term_level;
 

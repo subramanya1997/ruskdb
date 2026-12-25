@@ -13,9 +13,10 @@ use tantivy_common::BitSet;
 
 use super::automaton::Matcher;
 use super::constant::{ConstantQuery, no_match};
-use super::full_text::{Typed, side_by_side};
+use super::full_text::Typed;
 use super::options::{failed_to_create, not_yet};
 use super::pattern::{PatternQuery, Rewrite};
+use super::steps::side_by_side;
 use super::{Building, QueryBuilder};
 use crate::phrase::PrunedPhraseQuery;
 

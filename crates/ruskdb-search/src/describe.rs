@@ -8,10 +8,11 @@ use tantivy::query::{
 };
 use tantivy::schema::{Field, Schema, Type};
 
-use crate::fuzzy::{SameWordQuery, ScoredFuzzyQuery};
+use crate::fuzzy::ScoredFuzzyQuery;
 use crate::phrase::PrunedPhraseQuery;
 use crate::query::constant::ConstantQuery;
 use crate::query::pattern::PatternQuery;
+use crate::query::same_word::SameWordQuery;
 use crate::query::similarity::FieldQuery;
 use crate::term::CachedTermQuery;
 
@@ -255,6 +256,7 @@ mod tests {
 
         assert_eq!(text(&AllQuery), "*:*");
         assert_eq!(text(&PrunedPhraseQuery::new(vec![(0, word("a")), (1, word("b"))])), "title:\"a b\"");
+        assert_eq!(text(&*SameWordQuery::boxed(vec![word("a"), word("b")])), "Synonym(title:a title:b)");
         assert_eq!(text(&*sizes(Bound::Included(four()), Bound::Unbounded)), "size:[4 TO *]");
         assert_eq!(text(&*sizes(Bound::Unbounded, Bound::Excluded(four()))), "size:[* TO 4}");
         assert_eq!(text(&ExistsQuery::new("tag".into(), false)), "FieldExistsQuery [field=tag]");
